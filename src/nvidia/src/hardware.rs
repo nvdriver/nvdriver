@@ -37,6 +37,7 @@ pub struct ChipTuple {
     pub implementation: u32,
     pub soc: u32,
 }
+
 /// Ex-mining CMP cards unlocked for full CUDA compute, P2P, and (on CMP 100-210 GV100)
 /// 1107 MHz HBM2 overclocking without mining-only driver locks.
 pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
@@ -706,6 +707,8 @@ mod tests {
                     return Some(p);
                 }
             }
+            // Kepler rows are a deliberate post-580 extension (470.256.02
+            // baseline); they sit after CMP_UNLOCK exactly as `product` does.
             generic
                 .or_else(|| CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == d))
                 .or_else(|| POST_580_PRODUCTS.iter().find(|p| p.device == d))

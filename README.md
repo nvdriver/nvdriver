@@ -46,6 +46,7 @@ userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorc
 | **Blackwell 2** (GB202–GB207: RTX 50, RTX PRO Blackwell) | GSP-RM | Partial hardware coverage: boot, `nvidia-smi` and CUDA community-verified on `master` (RTX 5090, RTX 5080, RTX 5070 Ti, RTX 5060 Ti, RTX 5060); Vulkan and display in bring-up |
 | **Pascal** (GP100–GP108) | pre-GSP, native | Partial hardware coverage |
 | **Maxwell 1 / 2** (GM107/GM108, GM200–GM206) | pre-GSP, native | Partial hardware bring-up |
+| **Kepler** (GK104/GK106/GK107, GK107M) | pre-GSP display only | Recognition, VRAM sizing, display/KMS/fbdev scanout on GK107M (GT 750M Mac Edition); pre-GSP compute/RM HAL not ported (engine startup refuses `-EOPNOTSUPP`; the RM char device with `runtime_engines=0` attaches without engine init and is the path for display, the owner device refuses) |
 | **Hopper, Blackwell 1, Rubin** | GSP-RM | Wired and verified offline; no silicon yet |
 | **Tegra** (Jetson AGX Xavier) | SoC | Offline HALs; silicon bring-up pending |
 
@@ -85,6 +86,8 @@ rollback) is [docs/INSTALL.md](docs/INSTALL.md). This section shows which pieces
 | Your GPU | Driver path | Firmware | Desktop |
 |---|---|---|---|
 | Maxwell, Pascal | pre-GSP (native Rust) | pre-GSP firmware packs, extracted by `./install.sh` from the installed stock `580.178.04` package | see the [matrix](docs/GPU_SUPPORT_MATRIX.md) |
+| Kepler (GK104/GK106/GK107) | pre-GSP display only (native Rust) | none for display; pre-GSP compute firmware not ported | see the [matrix](docs/GPU_SUPPORT_MATRIX.md); display requires the RM-node path with `hardware_inventory=1 runtime_engines=0` |
+| Kepler (GK104/GK106/GK107) | pre-GSP display only (native Rust) | none for display; pre-GSP compute firmware not ported | see the [matrix](docs/GPU_SUPPORT_MATRIX.md) |
 | Volta (GV100) | pre-GSP (native Rust) | `gv100.fw`, extracted by `./install.sh` from the same package, or by hand ([steps](docs/INSTALL.md#volta-gv100-on-bare-metal)) | Tesla V100: datacenter card, no display; Quadro GV100 / TITAN V: display scaffolding, scanout pending ([matrix](docs/GPU_SUPPORT_MATRIX.md)) |
 | Turing, Ampere, Ada, Hopper, Blackwell | GSP-RM | stock `580.178.04` `gsp_*.bin`, copied by `./install.sh` from the installed stock package. Ada also needs four R580 boot files, see below | [Stage 1 or Stage 2](docs/DESKTOP.md) |
 

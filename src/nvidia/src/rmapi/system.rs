@@ -385,7 +385,13 @@ impl GpuTable {
             };
             let mut flags = IdFlags {
                 primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
-                mobile: gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile),
+                mobile: (gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile))
+                    // [O] stock 470.256.02 reports gpuFlags MOBILE (bit 2) on this
+                    // GK107M GT 750M Mac Edition (10de:0fe9).
+                    || gpu
+                        .facts
+                        .as_ref()
+                        .is_some_and(|f| f.pci_device_id >> 16 == 0x0fe9),
                 ..IdFlags::default()
             };
             flags.set_zero_fb(gpu.facts.as_ref().and_then(|f| f.zero_fb_display));
@@ -732,7 +738,11 @@ impl GpuTable {
         self.gpus
             .iter()
             .flatten()
-            .find(|gpu| gpu.facts.as_ref().is_some_and(|f| &f.uuid == uuid))
+            .find(|gpu| {
+                gpu.facts
+                    .as_ref()
+                    .is_some_and(|f| f.gid_uuid(gpu.card.gpu_id) == *uuid)
+            })
             .map(|gpu| (gpu.card.minor_number, gpu.card.gpu_id))
     }
     /// PCI BAR0 physical base address of a GPU, if present and non-zero.
@@ -857,6 +867,19 @@ impl SystemView for GpuTable {
     }
     fn cpu_info(&self) -> Option<HostCpuInfo> {
         self.props.cpu_info_valid.then_some(self.props.cpu_info)
+    }
+    fn chipset_ids(&self) -> [u16; 8] {
+        let c = &self.props.chipset;
+        [
+            c.vendor,
+            c.device,
+            c.subsystem_vendor,
+            c.subsystem_device,
+            c.bridge_vendor,
+            c.bridge_device,
+            c.bridge_subsystem_vendor,
+            c.bridge_subsystem_device,
+        ]
     }
     /// `gpumgrGetGpuInitStatus` (620.85.02 `gpu_mgr.c:2774-2786`): the first slot, in index order, whose
     /// `gpuId` matches; a free slot holds `INVALID_ID` and keeps the init record of the GPU it last held.
@@ -1004,10 +1027,12 @@ pub fn wait_open_complete(bytes: &mut [u8]) -> i32 {
 /// `memblock_size` from `ESC_SYS_PARAMS`, `numa_mem_addr = 0`, `numa_mem_size = 0`,
 /// `use_auto_online = 0`, `offline_addresses.numEntries = 0`.
 pub fn numa_info(memblock_size: u64, bytes: &mut [u8]) -> i32 {
-    if bytes.len() != 0x230 {
-        return EINVAL;
-    }
-    let num_entries = crate::le::idx::u32(bytes, 0x228);
+    let num_entries_offset = match bytes.len() {
+        0x230 => 0x228,
+        0x228 => 0x220, // 470's 552-byte NV_ESC_NUMA_INFO
+        _ => return EINVAL,
+    };
+    let num_entries = crate::le::idx::u32(bytes, num_entries_offset);
     if num_entries > 64 {
         return EBUSY;
     }
@@ -1017,7 +1042,7 @@ pub fn numa_info(memblock_size: u64, bytes: &mut [u8]) -> i32 {
     crate::le::idx::put_u64(bytes, 0x10, 0);
     crate::le::idx::put_u64(bytes, 0x18, 0);
     bytes[0x20] = 0;
-    crate::le::idx::put_u32(bytes, 0x228, 0);
+    crate::le::idx::put_u32(bytes, num_entries_offset, 0);
     0
 }
 

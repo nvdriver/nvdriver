@@ -503,6 +503,7 @@ fn old_hs(release: Release, which: u8) -> Hs {
          sigs_off: parsed.sigs_off, patched: true }
 }
 
+@OWED_REPLY@
 struct Ga10xGsp {
     pci: *mut c_void,
     release: Release,
@@ -514,6 +515,7 @@ struct Ga10xGsp {
     frts: Hs,
     vbios: *mut u8,
     gmc: bool,
+    owed_ctrl: OwedReply,
 }
 
 impl Ga10xGsp {
@@ -522,7 +524,7 @@ impl Ga10xGsp {
             pci: 7usize as *mut c_void, release, fw_family: family, dma: LinuxDma,
             booter_load: old_hs(release, 0), booter_unload: old_hs(release, 1),
             fwsec_sb: unsafe { core::mem::zeroed() }, frts: unsafe { core::mem::zeroed() },
-            vbios: ptr::null_mut(), gmc: false,
+            vbios: ptr::null_mut(), gmc: false, owed_ctrl: OwedReply::None,
         }
     }
 
@@ -603,7 +605,7 @@ mod attach {
     use super::nv_rs_core::gpu::chip_arch::BootId;
     use core::{cell::Cell, ptr};
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
-                EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
+                OwedReply, EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
 
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;

@@ -50,7 +50,7 @@ struct nv_rs_kms_memory {
     u32 page_count, cpu_cache;
     void *kmap_addr;
 };
-struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; struct mutex gem_lock; };
+struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; struct mutex gem_lock; u32 gpu_id; };
 struct drm_device { int unused; };
 struct drm_gem_object { struct drm_device *dev; };
 struct nv_rs_gem_object {
@@ -73,7 +73,14 @@ static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev,
     return nv_dev->kms_dev;
 }
 static void nv_rs_kms_exit(int idx) { assert(idx == 7); sections--; }
+static bool nv_rs_modeset_kepler_shadow_supported(u32 gpu_id) { (void)gpu_id; return false; }
 static struct sg_table table;
+static struct sg_table *nv_rs_gem_kepler_shadow_sg_table(struct drm_gem_object *obj,
+                                                         struct nv_rs_gem_object *nv_gem,
+                                                         struct nv_rs_kms_memory *mem) {
+    (void)obj; (void)nv_gem; (void)mem;
+    return ERR_PTR(-EOPNOTSUPP);
+}
 static struct sg_table *drm_prime_pages_to_sg(struct drm_device *dev, struct page **pages, unsigned int count) {
     assert(dev && pages && count);
     table = (struct sg_table) { pages, count };

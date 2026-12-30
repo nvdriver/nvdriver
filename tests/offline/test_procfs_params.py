@@ -82,6 +82,15 @@ class ProcfsParams(unittest.TestCase):
         self.assertEqual(self.render("warnings-readme"), self.golden("warnings-README.golden"))
         self.assertEqual(self.render("patches-readme"), self.golden("patches-README.golden"))
 
+    def test_procfs_exists_for_compat_major_nodes_without_runtime_engines(self):
+        rmapi_src = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text(encoding="utf-8")
+        start = rmapi_src.index("static void nv_rs_proc_init(void)")
+        body = rmapi_src[start:rmapi_src.index("\n}", start)]
+        self.assertIn(
+            "if (!nv_rs_runtime_engines() && !nv_rs_rmapi_owns_standard_nodes())",
+            body,
+        )
+
     def test_device_file_params_and_initial_devnode_mode(self):
         out = self.render("device-file-options").splitlines()
         self.assertIn("DeviceFileUID: 1000", out)

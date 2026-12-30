@@ -10,6 +10,7 @@
 #include <linux/ioctl.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/wait.h>
 
 struct sg_table;
 struct module;
@@ -62,6 +63,7 @@ struct nv_rs_kms_gpu_caps {
 	u64 bar1_phys;
 	u64 bar1_size;
 	void *os_device_ptr;
+	u64 vram_user_last;
 };
 
 /* Must match nv_gpu_info_t / NvGpuInfo in src/nvidia/src/gpu/display.rs. */
@@ -213,6 +215,8 @@ struct nv_rs_kms_memory {
 	bool bar1_drain_failed;
 	u64 bar1_revoke_pass;
 	u64 bar1_restore_done_pass;
+	u32 bar1_vmap_count;
+	wait_queue_head_t bar1_vmap_wq;
 	struct mutex bar1_revoke_lock;
 	struct list_head bar1_revokers;
 	u32 rm_mem_handle;
@@ -226,6 +230,14 @@ struct nv_rs_kms_memory {
 	u32 surface_layout;        /* 0 = BlockLinear, 1 = Pitch (NvKmsSurfaceMemoryLayout) */
 	u32 log2_gobs_per_block_y; /* Imported blockLinear.log2GobsPerBlock.y */
 	u32 pitch_in_blocks;       /* Imported blockLinear.pitchInBlocks (64B GOB units) */
+};
+
+/* One output gamma LUT entry, matching struct drm_color_lut (u16 R, G, B). */
+struct nv_rs_kms_color_lut {
+	u16 red;
+	u16 green;
+	u16 blue;
+	u16 reserved;
 };
 
 struct nv_rs_kms_head_commit {
@@ -254,10 +266,21 @@ struct nv_rs_kms_head_commit {
 	s32 cursor_y;
 	u32 cursor_w;
 	u32 cursor_h;
+	u32 cursor_pitch;     /* Cursor framebuffer pitch in bytes (packed = w * 4) */
+	u32 cursor_format;    /* DRM_FORMAT_* fourcc (ARGB8888 only on Kepler) */
+	u32 cursor_offset;    /* Cursor framebuffer offset within the GEM object */
+	u32 cursor_blend;     /* DRM_MODE_BLEND_* (PREMULTI or COVERAGE) */
+	u64 cursor_modifier;  /* DRM_FORMAT_MOD_* (LINEAR or INVALID on Kepler) */
 	u8  audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
 	u8  audio_eld_len;
 	u8  audio_max_freq;
 	u8  audio_pad[2];
+	/* DRM CRTC GAMMA_LUT blob contents (NULL/0 disables the output LUT).  The
+	 * pointer is valid for the duration of commit_head(). */
+	const struct nv_rs_kms_color_lut *gamma_lut;
+	u32 gamma_lut_size;
+	u8  gamma_lut_changed;
+	u8  gamma_lut_pad[3];
 };
 
 struct nv_rs_kms_device;
@@ -285,7 +308,11 @@ struct nv_rs_kms_ops {
 	int (*set_drm_callbacks)(const struct nv_rs_kms_drm_callbacks *cb);
 
 	int (*open_device)(u32 gpu_id, struct nv_rs_kms_device **out_dev);
-	void (*close_device)(struct nv_rs_kms_device *dev);
+	/* Returns 0 only when the display is confirmed stopped and every scanout
+	 * VRAM token it could return was returned. A nonzero result means the
+	 * caller must retain framebuffer/memory ownership: the modeset module
+	 * quarantined or retained the unresolved resources. */
+	int (*close_device)(struct nv_rs_kms_device *dev);
 
 	int (*get_gpu_caps)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_gpu_caps *out_caps);
@@ -319,7 +346,8 @@ struct nv_rs_kms_ops {
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
 	/* The GPU goes: system memory keeps its pages and kernel mapping for the consumers still holding them, and
-	 * leaves the device; free_memory(NULL, mem) frees it later. Video memory is freed at once. */
+	 * leaves the device; free_memory(NULL, mem) frees it later. Video memory is released only once display DMA
+	 * quiescence is confirmed; otherwise the entry is retained/quarantined until a later start confirms it. */
 	void (*disown_memory)(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem);
 
@@ -364,6 +392,15 @@ struct nv_rs_kms_ops {
 	/* 0 and the caps (os_device_ptr set) of a GPU that nvidia_rs has bound and whose removal has not begun, without
 	 * opening it; else -ENODEV. An open_device() error does not tell whether the GPU is there. */
 	int (*query_bound_gpu)(u32 gpu_id, struct nv_rs_kms_gpu_caps *out_caps);
+	/* Retry/recheck hardware readiness before an enabled commit. Disables
+	 * always succeed even when no commit path was ever installed. */
+	int (*prepare_head)(struct nv_rs_kms_device *dev, u32 head, bool enable);
+	/* fbdev-private scoped mapping of pre-GSP static BAR1 video memory.
+	 * The shared GEM vmap callback refuses all BAR1 video memory. */
+	int (*fbdev_vmap)(struct nv_rs_kms_device *dev,
+			  struct nv_rs_kms_memory *mem, void **out_addr);
+	void (*fbdev_vunmap)(struct nv_rs_kms_device *dev,
+			     struct nv_rs_kms_memory *mem, void *addr);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,

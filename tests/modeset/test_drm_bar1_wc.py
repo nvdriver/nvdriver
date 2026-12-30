@@ -34,8 +34,10 @@ class DrmBar1WriteCombined(unittest.TestCase):
                           "mutex_unlock(&mem->bar1_lock)", "&nv_rs_gem_bar1_vm_ops")
 
     def test_unmapped_before_the_memory_is_freed(self):
-        # one tab: for every kind of object, not inside the fence context's if
-        self.assertIn("\n\tnv_rs_gem_unmap_bar1_wc(nv_gem);\n\tnv_kms.free_memory(", body("nv_rs_gem_release_kms"))
+        self.assertIn("\n\tnv_rs_gem_unmap_bar1_wc(nv_gem);", body("nv_rs_gem_detach_bar1_mappings"))
+        self.assert_order(body("nv_rs_gem_release_kms"),
+                          "nv_rs_gem_detach_bar1_mappings(nv_gem)",
+                          "nv_kms.free_memory(kms, mem)")
 
     def test_unmap_takes_the_mapping_once(self):
         self.assertRegex(body("nv_rs_gem_unmap_bar1_wc"),
@@ -50,7 +52,10 @@ class DrmBar1WriteCombined(unittest.TestCase):
         self.assert_order(body("nv_rs_gem_commit_bar1"), "nv_rs_gem_unmap_bar1_wc_until(nv_gem, has_deadline, deadline)")
 
     def test_removal_releases_through_the_shared_function(self):
-        self.assert_order(body("nv_rs_drm_detach_kms"), "nv_rs_gem_zap_mappings(", "nv_rs_gem_release_kms(")
+        text = body("nv_rs_drm_detach_kms")
+        self.assert_order(text, "nv_rs_gem_zap_mappings(", "nv_rs_gem_detach_bar1_mappings(",
+                          "nv_kms.close_device(kms)")
+        self.assertIn("nv_rs_gem_release_kms(nv_gem, kms)", text)
 
 
 if __name__ == "__main__":

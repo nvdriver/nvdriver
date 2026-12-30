@@ -86,7 +86,7 @@ pub fn finish(io: &mut impl ToolsIo, command: u32, block: &mut [u8], stage: Opti
     if !copies_user_memory(command) {
         return;
     }
-    let Some(route) = ioctl::route_of(command) else {
+    let Some(route) = ioctl::route_active(command) else {
         return;
     };
     if block.len() != route.size || get32(block, route.status) != status::OK.0 {

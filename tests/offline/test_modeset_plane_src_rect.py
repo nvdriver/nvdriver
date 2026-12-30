@@ -60,6 +60,9 @@ typedef uint64_t u64;
 #define GFP_KERNEL 0
 #define kzalloc(size, flags) ((void)(flags), calloc(1, size))
 #define kfree free
+#define pr_info_ratelimited(...) ((void)0)
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define INIT_LIST_HEAD(list) do { (list)->next = (list); (list)->prev = (list); } while (0)
 
 struct nv_rs_kms_head_commit {
     u32 fb_width;
@@ -77,10 +80,11 @@ enum drm_plane_type {
 };
 
 #define DRM_PLANE_NO_SCALING (1 << 16)
+#define DRM_FORMAT_MOD_LINEAR 0ULL
 
 struct drm_format_info { unsigned int num_planes, hsub, vsub, cpp; };
 struct drm_mode_fb_cmd2 {
-    u32 width, height, flags, handles[4], pitches[4], offsets[4];
+    u32 width, height, pixel_format, flags, handles[4], pitches[4], offsets[4];
     u64 modifier[4];
 };
 struct drm_gem_object { u64 size; int refs; };
@@ -98,6 +102,8 @@ enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0, NV_RS_GEM_DMABUF = 1, NV_RS_GEM_USERM
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_kms_memory {
     u8 block_linear;
+    u8 is_vidmem;
+    u8 no_scanout;
     u8 has_surface_params;
     u32 surface_layout;
     u32 log2_gobs_per_block_y;
@@ -105,17 +111,24 @@ struct nv_rs_kms_memory {
 };
 #include "nv_rs_surface_valid.h"
 #define DRM_FORMAT_MOD_INVALID NV_RS_DRM_MOD_INVALID
+struct list_head { struct list_head *next, *prev; };
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     enum nv_rs_gem_kind kind;
+    struct nv_rs_kms_device *nv_dev;
+    bool kms_disowned;
     struct nv_rs_kms_memory *kms_mem;
     struct sg_table *import_sgt;
 };
 struct nv_rs_drm_fb {
     struct drm_framebuffer base;
     struct nv_rs_gem_object *nv_gem;
+    u64 plane_modifiers[4];
     bool has_modifier;
     bool has_unscannable_import;
+    bool retained;
+    u32 retained_mask;
+    struct list_head retained_link;
 };
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
@@ -123,6 +136,7 @@ struct nv_rs_drm_device {
     struct {
         uint8_t display_present;
         u32 window_channel_class;
+        u32 disp_class;
         u8 generic_page_kind;
         u8 page_kind_generation;
         u8 sector_layout;
@@ -184,6 +198,7 @@ static void drm_gem_object_put(struct drm_gem_object *obj) {
 struct drm_plane_state {
     struct drm_crtc *crtc;
     struct drm_framebuffer *fb;
+    bool visible;
     u32 src_x, src_y, src_w, src_h;
     s32 crtc_x, crtc_y;
     u32 crtc_w, crtc_h;
@@ -459,7 +474,7 @@ int main(void) {
     struct drm_device dev = make_turing_plus_dev(0xc67eU);
     struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev };
     struct drm_plane_state ps = {
-        .crtc = &crtc, .fb = &fb.base,
+        .crtc = &crtc, .fb = &fb.base, .visible = true,
         .src_x = 1920U << 16, .src_y = 0U,
         .src_w = 1920U << 16, .src_h = 1080U << 16,
         .crtc_w = 1920U, .crtc_h = 1080U,
@@ -797,6 +812,52 @@ int main(void) {
                             DRM_MODE_FB_MODIFIERS, 0ULL, &linear_m, 0, 0, -EINVAL);
     }
 
+    /* Kepler pitch-linear primary scanout needs a 256-byte pitch; a 32x32
+     * cursor FB with pitch 128 must register and validate as a cursor. */
+    {
+        struct drm_device kdev = {
+            .nv = {
+                .kms_dev = &live_kms_dev,
+                .modifiers = { 0ULL, DRM_FORMAT_MOD_NV_BL, DRM_FORMAT_MOD_INVALID },
+                .caps = {
+                    .display_present = 1,
+                    .window_channel_class = 0x917cU,
+                    .disp_class = 0x9170U,
+                },
+            },
+        };
+        struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+        struct nv_rs_kms_memory kmem = { .block_linear = 0U, .is_vidmem = 1U };
+        struct nv_rs_gem_object gem = {
+            .base = { .size = 64ULL * 1024ULL * 1024ULL },
+            .kind = NV_RS_GEM_NVKMS,
+            .kms_mem = &kmem,
+        };
+        struct drm_file file = { .objects = { &gem, NULL } };
+        struct drm_mode_fb_cmd2 cmd = {
+            .width = 32U, .height = 32U,
+            .handles = { 1U }, .pitches = { 128U },
+        };
+        struct drm_framebuffer *kfb = nv_rs_fb_create(&kdev, &file, &format, &cmd);
+        assert(!IS_ERR(kfb));
+        struct drm_crtc crtc = { 0 };
+        struct drm_crtc_state cs = { 0 };
+        struct drm_plane kp = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &kdev };
+        struct drm_plane kc = { .type = DRM_PLANE_TYPE_CURSOR, .dev = &kdev };
+        struct drm_plane_state kps = {
+            .crtc = &crtc, .fb = kfb,
+            .src_x = 0U, .src_y = 0U,
+            .src_w = 32U << 16, .src_h = 32U << 16,
+            .crtc_w = 32U, .crtc_h = 32U,
+        };
+        nv_rs_drm_atomic_state_t kst = { .ps = &kps, .cs = &cs };
+        assert(nv_rs_plane_atomic_check(&kp, &kst) == -EINVAL);
+        assert(nv_rs_plane_atomic_check(&kc, &kst) == 0);
+        drm_gem_object_put(kfb->obj[0]);
+        free(kfb);
+        assert(gem.base.refs == 0);
+    }
+
     /* Unscannable imported multi-segment dma-buf FB: fb_create succeeds even with
      * non-64B pitch or misaligned offset; primary returns -EINVAL. */
     check_unscannable_import_fb(8U, 8U, 32U, 0U, DRM_MODE_FB_MODIFIERS, 0ULL);
@@ -925,6 +986,17 @@ int main(void) {
         fb.base.width = 1920U; fb.base.height = 0x10000U; fb.base.pitches[0] = 3840U;
         assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
     }
+    /* Detached or fb-less plane state clears stale visibility. */
+    ps.src_x = 0;
+    ps.src_w = 1920U << 16;
+    ps.crtc = NULL;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+    assert(!ps.visible);
+    ps.crtc = &crtc;
+    ps.visible = true;
+    ps.fb = NULL;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+    assert(!ps.visible);
     assert(kms_depth == 0 && kms_enter_calls == kms_exit_calls);
     return 0;
 }
@@ -940,6 +1012,7 @@ class TestModesetPlaneSrcRect(unittest.TestCase):
                 extract_function(modeset_src, "static int nvdisp_win_resolve_src_rect("),
                 extract_function(drm_src, "static bool nv_rs_has_window("),
                 extract_function(drm_src, "static bool nv_rs_import_scannable("),
+                extract_function(drm_src, "static int nv_rs_fb_validate_gem_kms("),
                 extract_function(drm_src, "static int nv_rs_drm_resolve_fb_layout("),
                 extract_function(drm_src, "static struct drm_framebuffer *nv_rs_fb_create("),
                 extract_function(drm_src, "static int nv_rs_plane_atomic_check("),

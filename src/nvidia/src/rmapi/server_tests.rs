@@ -4032,6 +4032,22 @@ fn internal_resource_is_found_by_its_nvoc_class() {
     }
 }
 
+#[test]
+fn client_sole_gpu_reports_only_one_distinct_gpu() {
+    let mut server = Server::<4, 0>::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    assert_eq!(server.client_sole_gpu(root), None);
+    server.record_client_gpu(root, 0x100);
+    assert_eq!(server.client_sole_gpu(root), Some(0x100));
+    server.record_client_gpu(root, 0x100);
+    assert_eq!(server.client_sole_gpu(root), Some(0x100));
+    server.record_client_gpu(root, 0x200);
+    assert_eq!(server.client_sole_gpu(root), None);
+}
+
 /// `cliresCtrlCmdSystemGetPrivilegedStatus_IMPL` (620.85.02 `client_resource.c:5116-5146`): PRIV_USER (1) from
 /// administrator up, KERNEL_HANDLE (2) for the kernel, PRIV_HANDLE (4) for an administrator's client that is not
 /// `NV01_ROOT_NON_PRIV`.

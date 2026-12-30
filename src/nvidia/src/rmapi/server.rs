@@ -716,7 +716,7 @@ pub fn unprivileged_since_r615(cmd: u32) -> bool {
 pub fn extra_control_size_matches(cmd: u32, size: u32) -> bool {
     match abi::current() {
         abi::Abi::R580 => resized_control_matches(cmd, size),
-        abi::Abi::Gmc => false,
+        abi::Abi::R470 | abi::Abi::Gmc => false,
     }
 }
 
@@ -1012,7 +1012,7 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
     // uses the active versioned profile; keep its own table and precedence.
     let global = match abi {
         abi::Abi::R580 => crate::rmapi::control_lookup::first_by_id(cmd),
-        abi::Abi::Gmc => t.methods.iter().find(|method| method.id == cmd),
+        abi::Abi::R470 | abi::Abi::Gmc => t.methods.iter().find(|method| method.id == cmd),
     };
     if let Some(method) = global {
         return Some(method);
@@ -1145,6 +1145,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub fn client_owner(&self, handle: u32) -> Option<u64> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.owner)
+    }
+    /// The one GPU `handle` has touched, or `None` when it has none, several, or overflowed its GPU set.
+    pub fn client_sole_gpu(&self, handle: u32) -> Option<u32> {
+        let slot = self.client_slot(handle)?;
+        let client = self.clients[slot]?;
+        if client.gpus_overflow {
+            return None;
+        }
+        let mut found = 0u32;
+        for gpu in client.gpus {
+            if gpu == 0 || gpu == found {
+                continue;
+            }
+            if found != 0 {
+                return None;
+            }
+            found = gpu;
+        }
+        (found != 0).then_some(found)
     }
     /// Collects the handles of all clients allocated through `owner` into `out`,
     /// returning the number written (capped at `out.len()`).
@@ -1347,9 +1366,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if class == CLIENT_CLASS_ID {
             return ShareSource::Client;
         }
-        // the NVOC id was stored from the R580 descriptors (`resources::lookup`) under every interface, so its
-        // ancestry is R580's too: a profile's table names some classes by other ids, or not at all
-        let ancestors = abi::tables(abi::Abi::R580).ancestors;
+        // 470 stores its own NVOC ids; the other interfaces keep the R580 ids.
+        let ancestors = if abi::current() == abi::Abi::R470 {
+            abi::tables(abi::Abi::R470).ancestors
+        } else {
+            abi::tables(abi::Abi::R580).ancestors
+        };
         let gpu = class == GPU_RESOURCE_CLASS_ID
             || ancestors
                 .binary_search_by(|entry| entry.0.cmp(&class))
@@ -1749,7 +1771,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return Err(status::INVALID_OBJECT_PARENT);
         }
-        let Some(descriptor) = resources::lookup(class) else {
+        let Some(descriptor) = allocation_descriptor(class) else {
             return Err(status::INVALID_CLASS);
         };
         let handle = if *dst_handle == 0 {
@@ -2441,7 +2463,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             // are never read as R580 fields.
             let r620_channel = expected == r620_translate::SIZE_580_CHANNEL_ALLOC
                 && params.len() == r620_translate::SIZE_620_CHANNEL_ALLOC;
-            if !r620_channel {
+            // 470's class table gives events 32 bytes, but nvidia_rs_modeset.ko still
+            // sends its 580-shaped 24-byte NV0005 block from the kernel (stock divergence
+            // SD-1951g). Its fields decode with the legacy layout (`event::fixup`/
+            // `event::construct`).
+            let r470_kernel_event = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                && caller.is_kernel()
+                && expected == 32
+                && params.len() == 24
+                && matches!(request.class, 0x05 | 0x78 | 0x79 | 0x7e);
+            if !r620_channel && !r470_kernel_event {
                 return status::INVALID_ARGUMENT;
             }
         }
@@ -2452,7 +2483,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let euid = objects.caller_euid();
             return self.alloc_client(caller, request, params, euid);
         }
-        let Some(descriptor) = resources::lookup(request.class) else {
+        let Some(descriptor) = allocation_descriptor(request.class) else {
             return status::INVALID_CLASS;
         };
         let Some(client_slot) = self.client_slot(request.root) else {
@@ -2644,7 +2675,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             // An internal child the failed constructor left in place under an object that exists (not the failed
             // object, nor a child of it) is recorded as on success: its handle stays taken and its parent frees it.
             for (child, parent, class) in pending.iter().take(count) {
-                let Some(descriptor) = resources::lookup(*class) else {
+                let Some(descriptor) = allocation_descriptor(*class) else {
                     continue;
                 };
                 let child = ObjectRef {
@@ -2691,7 +2722,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             // Room was held for every granted child; a class without a record (no constructor asks for one) or a
             // slot gone missing is not skipped: the new object and the children inserted so far are freed again,
             // its destructor undoing what the constructor did, and the allocation fails.
-            let child = resources::lookup(*class).zip(self.resources.alloc_slot());
+            let child = allocation_descriptor(*class).zip(self.resources.alloc_slot());
             let Some((descriptor, child_slot)) = child else {
                 self.build_free_order(request.root, Some(slot), objects);
                 self.destroy_listed(Some(slot), objects);
@@ -2745,9 +2776,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle: u32,
         class: u32,
     ) -> NvStatus {
-        let Some(descriptor) = resources::lookup(class).or_else(|| {
+        let Some(descriptor) = allocation_descriptor(class).or_else(|| {
             matches!(class, 0xc76f | 0xcb6f)
-                .then(|| resources::lookup(0xc56f))
+                .then(|| allocation_descriptor(0xc56f))
                 .flatten()
         }) else {
             return status::INVALID_CLASS;
@@ -3510,6 +3541,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             && request.params_size == 64
         {
             &SYNTH_CMD_0B06
+        } else if request.cmd == crate::rmapi::gpu::CMD_GPU_INFO_V1
+            && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
+            && request.params_size == 16
+        {
+            // 580.178.04 removed GPU_GET_INFO (V1) from the subdevice export table but
+            // still serves the 16-byte converter form; the synthetic entry sizes it.
+            &SYNTH_CMD_2080_0101
         } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_FB_INFO_V1)
@@ -3719,6 +3757,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_GPUS_POWER_STATUS => client::gpus_power_status(system, params),
             client::CMD_GPU_INIT_STATUS => client::gpu_init_status(system, params),
             client::CMD_SYNC_GPU_BOOST_INFO => client::sync_gpu_boost_info(params),
+            // R470 `0x104` `NV0000_CTRL_SYSTEM_GET_CHIPSET_INFO` (148 bytes; 152 in 580).
+            crate::rmapi::ctrl_ext7::CMD_ROOT_0104
+                if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 =>
+            {
+                client::chipset_info_r470(system, params)
+            }
+            crate::rmapi::ctrl_ext7::CMD_ROOT_0104 => {
+                crate::rmapi::ctrl_ext7::dispatch(request.cmd, params)
+                    .unwrap_or(status::NOT_SUPPORTED)
+            }
             // CPU-RM answers that need no state, as the extended batch recorded them: PLATFORM_TYPE is DESKTOP
             // (0; `cliresCtrlCmdSystemGetPlatformType_IMPL`, 620.85.02 `client_resource.c:1364`, no platform
             // property is ever set), the GPS sensor queries are stubs that write nothing
@@ -3771,9 +3819,20 @@ fn active_internal_class(class: u32, internal_class: u32) -> u32 {
     let active = abi::current();
     match active {
         abi::Abi::R580 => internal_class,
-        abi::Abi::Gmc => {
+        abi::Abi::R470 | abi::Abi::Gmc => {
             abi::resource_in(active, class).map_or(internal_class, |d| d.internal_class)
         }
+    }
+}
+
+/// The resource descriptor of `class` for allocation, duplication and internal children under
+/// the active interface. 470 has its own resource list (channel-group and other internal NVOC
+/// ids differ); the 580 and GMCAPI paths keep nvdriver's descriptors.
+fn allocation_descriptor(class: u32) -> Option<&'static ResourceDescriptor> {
+    if abi::current() == abi::Abi::R470 {
+        abi::resource_in(abi::Abi::R470, class)
+    } else {
+        resources::lookup(class)
     }
 }
 

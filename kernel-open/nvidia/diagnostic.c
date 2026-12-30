@@ -217,38 +217,41 @@ static int __init nvidia_rs_init(void)
     int status;
     protocol_version = nv_rs_protocol_version();
     if (nv_rs_gpu_capabilities() != 0 || nv_rs_state_align() > ARCH_KMALLOC_MINALIGN ||
-        nv_rs_device_size() > 1048576 || nv_rs_file_size() > 65536)
+        nv_rs_device_size() > 1048576 || nv_rs_file_size() > 65536) {
+        pr_err("nvidia_rs: ABI guard: caps=%llu align=%zu dev=%zu file=%zu\n",
+               (unsigned long long)nv_rs_gpu_capabilities(), nv_rs_state_align(),
+               nv_rs_device_size(), nv_rs_file_size());
         return -EINVAL;
+    }
     if (run_selftest && (status = nv_rs_event_selftest()))
         return status;
     nv_rs_device_state = kzalloc(nv_rs_device_size(), GFP_KERNEL);
     if (!nv_rs_device_state)
         return -ENOMEM;
     status = nv_rs_device_init(nv_rs_device_state);
-    if (status) { kfree(nv_rs_device_state); return status; }
+    if (status) { pr_err("nvidia_rs: device_init %d\n", status); kfree(nv_rs_device_state); return status; }
     status=nv_rs_file_cleanup_queue_init(&nv_rs_file_cleanup_queue);
-    if (status) { kfree(nv_rs_device_state); return status; }
+    if (status) { pr_err("nvidia_rs: file_cleanup_queue_init %d\n", status); kfree(nv_rs_device_state); return status; }
     status=nv_rs_event_workqueue_init();
-    if(status)goto fail_queue;
+    if(status) { pr_err("nvidia_rs: event_workqueue_init %d\n", status); goto fail_queue; }
     status = nv_rs_software_manager_init();
     if (status) {
         int unwind_err = nv_rs_software_manager_shutdown();
-        if (unwind_err)
-            pr_warn("nvidia_rs: partial software manager unwind failed (%d)\n", unwind_err);
+        pr_err("nvidia_rs: software_manager_init %d (unwind %d)\n", status, unwind_err);
         goto fail_event_wq;
     }
     /* RM API control node and UVM node: registered before the PCI driver. */
     status = nv_rs_rmapi_node_init();
-    if (status) goto fail_software_manager;
+    if (status) { pr_err("nvidia_rs: rmapi_node_init %d\n", status); goto fail_software_manager; }
     status = nv_rs_uvm_node_init();
-    if (status) { nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    if (status) { pr_err("nvidia_rs: uvm_node_init %d\n", status); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
     status = nv_rs_sriov_reveal_init();
-    if (status) { nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    if (status) { pr_err("nvidia_rs: sriov_reveal_init %d\n", status); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
     status = nv_rs_pci_driver_register();
-    if (status) { nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    if (status) { pr_err("nvidia_rs: pci_driver_register %d\n", status); nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
     /* Publish fops only after every owning subsystem is initialized. */
     status=misc_register(&nv_rs_control);
-    if (status) { nv_rs_pci_driver_unregister(); nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    if (status) { pr_err("nvidia_rs: misc_register %d\n", status); nv_rs_pci_driver_unregister(); nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
     /* Commit module init once no fallible step remains so GV100 tuning and
      * recovery reservations stay disabled during init-error unwind windows. */
     nv_rs_gpu_module_init_commit();

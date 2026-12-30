@@ -294,13 +294,11 @@ impl VersionStore {
         self.copy_slot(&self.override_buf, &self.override_len, out)
     }
 
-    /// `driver_version=auto` with a pre-GSP GPU (Maxwell..Volta) present: R590+ userspace
-    /// dropped those GPUs, so the only userspace that can drive one is R580. Reports
-    /// [`PRE_GSP_AUTO_DRIVER_VERSION`] instead of the `gsp_abi`-derived default, but only
-    /// while nothing has been negotiated (the reported version still equals the configured
-    /// one and no auto-mode negotiation has run). The configured version is left alone because it also selects GSP-RM firmware.
-    /// Returns whether the reported version changed.
-    pub fn prefer_pre_gsp_auto_default(&self) -> bool {
+    /// `driver_version=auto` with a pre-GSP GPU present: report `version` instead of the
+    /// `gsp_abi`-derived default, but only while nothing has been negotiated (the reported
+    /// version still equals the configured one and no auto-mode negotiation has run). The
+    /// configured version is left alone because it also selects GSP-RM firmware.
+    pub fn prefer_auto_default(&self, version: &[u8]) -> bool {
         if !self.is_auto_mode() {
             return false;
         }
@@ -309,12 +307,63 @@ impl VersionStore {
         let mut cfg = [0u8; 64];
         let cfg_len = self.copy_configured(&mut cfg);
         if !crate::le::idx::eq(&cur[..cur_len], &cfg[..cfg_len])
-            || crate::le::idx::eq(&cur[..cur_len], PRE_GSP_AUTO_DRIVER_VERSION)
+            || crate::le::idx::eq(&cur[..cur_len], version)
         {
             return false;
         }
-        self.set_override(PRE_GSP_AUTO_DRIVER_VERSION);
+        self.set_override(version);
         true
+    }
+
+    /// Reports [`PRE_GSP_AUTO_DRIVER_VERSION`] on a pre-GSP GPU.
+    pub fn prefer_pre_gsp_auto_default(&self) -> bool {
+        self.prefer_auto_default(PRE_GSP_AUTO_DRIVER_VERSION)
+    }
+
+    /// Reports [`KEPLER_AUTO_DRIVER_VERSION`] on a Kepler GPU (stock divergence SD-1951c).
+    pub fn prefer_kepler_auto_default(&self) -> bool {
+        self.prefer_auto_default(KEPLER_AUTO_DRIVER_VERSION)
+    }
+
+    /// Whether the raw override or configured string names the 470 interface; does not call
+    /// [`Self::copy_version`], whose default fallback consults `abi::current()`.
+    fn slot_names_470(&self, buf: &[AtomicU8; 64], len_atom: &AtomicUsize) -> bool {
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let len = len_atom.load(Ordering::Relaxed).min(MAX_DRIVER_VERSION_LEN);
+            let b0 = buf[0].load(Ordering::Relaxed);
+            let b1 = buf[1].load(Ordering::Relaxed);
+            let b2 = buf[2].load(Ordering::Relaxed);
+            let b3 = if len > 3 {
+                buf[3].load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return len >= 3
+                    && b0 == b'4'
+                    && b1 == b'7'
+                    && b2 == b'0'
+                    && (len == 3 || b3 == b'.');
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    pub fn active_is_470(&self) -> bool {
+        if self.override_len.load(Ordering::Relaxed) != 0 {
+            return self.slot_names_470(&self.override_buf, &self.override_len);
+        }
+        if self.configured_len.load(Ordering::Relaxed) != 0 {
+            return self.slot_names_470(&self.configured_buf, &self.configured_len);
+        }
+        false
     }
 
     pub fn sync_auto_booted(&self, version: &[u8]) {
@@ -500,14 +549,29 @@ impl VersionStore {
     }
 }
 
-/// The userspace release that still supports pre-GSP GPUs (R590+ dropped Maxwell..Volta).
+/// The userspace release that still supports Maxwell, Pascal and Volta (R590+ dropped them).
 pub const PRE_GSP_AUTO_DRIVER_VERSION: &[u8] = b"580.178.04";
+/// The userspace release for Kepler: the last NVIDIA release supporting GK10x (470.256.02).
+///
+/// stock divergence SD-1951c: stock 580.178.04's auto default is the 580 interface; Kepler
+/// has no 580 driver, so auto reports the matching 470.256.02 interface instead.
+pub const KEPLER_AUTO_DRIVER_VERSION: &[u8] = b"470.256.02";
 
 static GLOBAL_VERSION_STORE: VersionStore = VersionStore::new();
 
 /// See [`VersionStore::prefer_pre_gsp_auto_default`].
 pub fn prefer_pre_gsp_auto_driver_version() -> bool {
     GLOBAL_VERSION_STORE.prefer_pre_gsp_auto_default()
+}
+
+/// See [`VersionStore::prefer_kepler_auto_default`].
+pub fn prefer_kepler_auto_driver_version() -> bool {
+    GLOBAL_VERSION_STORE.prefer_kepler_auto_default()
+}
+
+/// Whether the active reported/configured version selects the 470 interface.
+pub fn active_driver_is_r470() -> bool {
+    GLOBAL_VERSION_STORE.active_is_470()
 }
 
 pub fn global_version_store() -> &'static VersionStore {
@@ -547,7 +611,8 @@ pub fn driver_version_major_supported(version: &[u8]) -> bool {
     if v.is_empty() || crate::le::idx::eq(v, b"auto") {
         return true;
     }
-    version_matches_major(v, b"580")
+    version_matches_major(v, b"470")
+        || version_matches_major(v, b"580")
         || version_matches_major(v, b"615")
         || version_matches_major(v, b"620")
         || version_matches_major(v, b"621")
@@ -768,6 +833,11 @@ pub trait SystemView {
     /// when host CPU facts were not probed (0x102 returns `NOT_SUPPORTED`).
     fn cpu_info(&self) -> Option<HostCpuInfo> {
         None
+    }
+    /// 0x104 chipset IDs: chipset vendor/device, chipset subsystem vendor/device,
+    /// host-bridge vendor/device, and host-bridge subsystem vendor/device.
+    fn chipset_ids(&self) -> [u16; 8] {
+        [0xffff; 8]
     }
     /// System property +0x7e (RM test-only code enabled).
     fn test_only_code(&self) -> bool {
@@ -1041,9 +1111,11 @@ pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// 0x214 `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS` (384 bytes): `gpuIds[32]`, `excludedGpuIds[32]`
 /// and a third array at 0x100 that is written only for the listed GPUs.
 pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
-    if params.len() < 384 {
+    // 470's block is 256 bytes (two 32-entry arrays); 580 appends a third array at 0x100.
+    if params.len() < 256 || (params.len() < 384 && params.len() != 256) {
         return status::INVALID_PARAM_STRUCT;
     }
+    let has_extra = params.len() >= 384;
     let (mut listed, mut excluded) = (0, 0);
     for index in 0..MAX_GPUS {
         let Some(gpu) = system.probed(index) else {
@@ -1054,7 +1126,9 @@ pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
             excluded += 1;
         } else {
             put(params, 4 * listed, gpu.gpu_id);
-            put(params, 0x100 + 4 * listed, gpu.extra);
+            if has_extra {
+                put(params, 0x100 + 4 * listed, gpu.extra);
+            }
             listed += 1;
         }
     }
@@ -1096,9 +1170,14 @@ pub fn attach_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 
 /// 0x127 `NV0000_CTRL_CMD_P2P_GET_CAPS_V2` (`_nv019707rm` [A][O], 176 bytes).
 pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
-    if params.len() < 176 {
+    // 470.256.02 `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PARAMS` is 160 bytes:
+    // p2pCapsStatus[8] at +0x90 and the `busPeerIds` pointer at +0x98. 580 added
+    // the PCI_BAR1 status byte and `busEgmPeerIds`, growing it to 176 bytes.
+    let r470_layout = params.len() == 160;
+    if !r470_layout && params.len() < 176 {
         return status::INVALID_PARAM_STRUCT;
     }
+    let status_len = if r470_layout { 8 } else { 12 };
     let raw_count = get(params, 0x80) as usize;
     if raw_count == 0 || raw_count > MAX_GPUS {
         return status::INVALID_ARGUMENT;
@@ -1119,7 +1198,10 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
         // Observed on stock Tesla V100 (`0000:1a:00.0`): caps=0x67, status[2,3,7,8]=5.
         put(params, 0x84, 0x67);
         const SINGLE_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 0, 0, 5, 5, 0, 0, 0];
-        crate::le::idx::copy(&mut params[0x90..0x9c], &SINGLE_STATUS);
+        crate::le::idx::copy(
+            &mut params[0x90..0x90 + status_len],
+            &SINGLE_STATUS[..status_len],
+        );
     } else {
         let mut all_nvlink = true;
         let mut all_p2p_allowed = true;
@@ -1145,7 +1227,10 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             put(params, 0x88, 0x30); // p2pOptimalReadCEs
             put(params, 0x8c, 0x30); // p2pOptimalWriteCEs
             const NVLINK_STATUS: [u8; 12] = [0, 0, 0, 0, 0, 5, 0, 5, 5, 0, 0, 0];
-            crate::le::idx::copy(&mut params[0x90..0x9c], &NVLINK_STATUS);
+            crate::le::idx::copy(
+                &mut params[0x90..0x90 + status_len],
+                &NVLINK_STATUS[..status_len],
+            );
         } else if all_p2p_allowed {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
@@ -1159,14 +1244,20 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                 };
             put(params, 0x84, peer_caps);
             const PEER_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0];
-            crate::le::idx::copy(&mut params[0x90..0x9c], &PEER_STATUS);
+            crate::le::idx::copy(
+                &mut params[0x90..0x90 + status_len],
+                &PEER_STATUS[..status_len],
+            );
         } else {
             // PCIe P2P disabled (`force_p2p=0`) or blocked by a translating IOMMU where
             // raw physical BAR0/BAR1 peer DMA would fault: report P2P unsupported so CUDA
             // cleanly falls back to host-staged transfers.
             put(params, 0x84, 0);
             const NO_P2P_STATUS: [u8; 12] = [5; 12];
-            crate::le::idx::copy(&mut params[0x90..0x9c], &NO_P2P_STATUS);
+            crate::le::idx::copy(
+                &mut params[0x90..0x90 + status_len],
+                &NO_P2P_STATUS[..status_len],
+            );
         }
     }
     status::OK
@@ -1383,13 +1474,17 @@ pub fn active_device_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStat
 /// reports host CPU type, cache geometry, and core topology probed from the host OS.
 /// Returns `NOT_SUPPORTED` when host CPU facts are unavailable rather than fabricating data.
 pub fn system_cpu_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
-    if params.len() < 108 {
+    let r470 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470;
+    let len = if r470 { 88 } else { 108 };
+    if params.len() < len {
         return status::INVALID_PARAM_STRUCT;
     }
     let Some(info) = system.cpu_info() else {
         return status::NOT_SUPPORTED;
     };
-    crate::le::idx::zero(&mut params[..108]);
+    // stock divergence SD-1951h: 470 stock returns its core CPUID table values,
+    // while nvdriver reports the host OS probe facts in the 470 layout.
+    crate::le::idx::zero(&mut params[..len]);
     put(params, 0x00, info.cpu_type);
     put(params, 0x04, info.capabilities);
     put(params, 0x08, info.clock_mhz);
@@ -1400,9 +1495,57 @@ pub fn system_cpu_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     put(params, 0x1c, info.num_physical_cpus);
     crate::le::idx::copy(&mut params[0x20..0x54], &info.name);
     put(params, 0x54, info.family);
-    put(params, 0x58, info.model);
-    params[0x5c] = info.stepping;
-    put(params, 0x60, info.cores_on_die);
+    if !r470 {
+        put(params, 0x58, info.model);
+        params[0x5c] = info.stepping;
+        put(params, 0x60, info.cores_on_die);
+    }
+    status::OK
+}
+
+/// PCI vendor name as 470's `_nv040465rm` table gives it; unknown vendors use the
+/// 470 fallback string truncated to seven bytes by `_nv035336rm` ("Unknow" [O]).
+fn chipset_vendor_name(vendor: u16) -> &'static [u8] {
+    match vendor {
+        0x8086 => b"Intel",
+        0x10de => b"NVIDIA",
+        0x1002 | 0x1022 => b"AMD",
+        _ => b"Unknow",
+    }
+}
+
+/// Chipset name as 470's `_nv014456rm` table gives it; other IDs use the same 470
+/// fallback ("Unknow" [O]).
+fn chipset_name(vendor: u16, device: u16) -> &'static [u8] {
+    match (vendor, device) {
+        (0x8086, 0x8c4b) => b"SharkBay-HM87",
+        _ => b"Unknow",
+    }
+}
+
+/// Writes `text` and its terminating NUL at `offset`, leaving the remaining bytes of
+/// the 32-byte field as the caller sent them (`_nv000801rm`).
+fn put_chipset_string(params: &mut [u8], offset: usize, text: &[u8]) {
+    let len = text.len().min(31);
+    crate::le::idx::copy(&mut params[offset..offset + len], &text[..len]);
+    params[offset + len] = 0;
+}
+
+/// 470 `0x104` `NV0000_CTRL_SYSTEM_GET_CHIPSET_INFO` (148 bytes, `_nv014815rm`):
+/// the chipset and host-bridge PCI IDs, `sliBondId` and four name strings.
+pub fn chipset_info_r470<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 148 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let ids = system.chipset_ids();
+    for (index, &id) in ids.iter().enumerate() {
+        crate::le::idx::put_u16(params, index * 2, id);
+    }
+    put(params, 16, 0);
+    put_chipset_string(params, 20, chipset_vendor_name(ids[0]));
+    put_chipset_string(params, 52, chipset_vendor_name(ids[2]));
+    put_chipset_string(params, 84, chipset_name(ids[0], ids[1]));
+    put_chipset_string(params, 116, b"Unknow");
     status::OK
 }
 
@@ -1447,6 +1590,16 @@ pub fn sync_gpu_boost_info(params: &mut [u8]) -> NvStatus {
 /// external class (`resource_desc.c`). The reply is built in a zeroed copy, so a 33rd class fails with
 /// INVALID_STATE before anything is written.
 pub fn system_classlist(interface: abi::Abi, params: &mut [u8]) -> NvStatus {
+    if interface == abi::Abi::R470 {
+        // 470 `_nv014816rm` takes the 68-byte (16-slot) block and, with an attached
+        // GPU, writes `{ numClasses = 1, classes[0] = 0x30f1 }` and no further slot.
+        if params.len() < 68 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        put(params, 0, 1);
+        put(params, 4, 0x30f1);
+        return status::OK;
+    }
     const MAX: usize = 32;
     if params.len() < 4 + 4 * MAX {
         return status::INVALID_PARAM_STRUCT;
@@ -3741,6 +3894,65 @@ pub(crate) mod tests {
 
     /// `classGetSystemClasses` (620.85.02 `client_resource.c:1204`): the 580.178.04 table's 17 client-parented
     /// classes, sorted, behind a zeroed reply.
+    /// 470 `0x127` uses the 160-byte pre-PCI_BAR1 layout: p2pCapsStatus[8] at
+    /// +0x90 and the `busPeerIds` pointer at +0x98, which must stay untouched.
+    #[test]
+    fn r470_p2p_get_caps_accepts_the_160_byte_layout() {
+        struct OneGpu;
+        impl SystemView for OneGpu {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                (i == 0).then_some(AttachedGpu {
+                    gpu_id: 0x1a00,
+                    gpu_instance: 0,
+                    device_instance: 0,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+        }
+        let mut buf = [0xa5u8; 160];
+        put(&mut buf, 0, 0x1a00);
+        put(&mut buf, 0x80, 1);
+        let pointer = 0x1122_3344_5566_7788u64;
+        buf[0x98..0xa0].copy_from_slice(&pointer.to_le_bytes());
+        assert_eq!(p2p_get_caps_v2(&OneGpu, &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x84), 0x67);
+        assert_eq!(&buf[0x90..0x98], &[0, 0, 5, 5, 0, 0, 0, 5]);
+        assert_eq!(&buf[0x98..0xa0], &pointer.to_le_bytes());
+        let mut short = [0xa5u8; 159];
+        put(&mut short, 0, 0x1a00);
+        put(&mut short, 0x80, 1);
+        assert_eq!(
+            p2p_get_caps_v2(&OneGpu, &mut short),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
+    /// 470 `0x108` is the 68-byte (16-slot) block; `_nv014816rm` writes the
+    /// single system class 0x30f1 and leaves the remaining slots unchanged.
+    #[test]
+    fn r470_system_classlist_uses_the_68_byte_block() {
+        let mut block = [0xa5u8; 68];
+        assert_eq!(system_classlist(abi::Abi::R470, &mut block), status::OK);
+        assert_eq!(get(&block, 0), 1);
+        assert_eq!(get(&block, 4), 0x30f1);
+        assert!(block[8..].iter().all(|byte| *byte == 0xa5));
+        let mut short = [0xa5u8; 67];
+        assert_eq!(
+            system_classlist(abi::Abi::R470, &mut short),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
     #[test]
     fn system_classlist_lists_the_client_children_sorted() {
         let mut block = [0xa5u8; 132];

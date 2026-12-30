@@ -485,6 +485,7 @@ extern void *mock_param_s2idle_keep_gpu(void);
 extern void *mock_param_sleep_save_vram(void);
 extern int mock_param_set_sleep_save_vram(const char *val);
 extern void *mock_param_pci_target(void);
+extern void *mock_param_nv_rs_pci_core_pm(void);
 
 struct nv_rs_pci {
     int refcount;
@@ -696,6 +697,7 @@ static void reset_mock(void)
     *(unsigned int *)mock_param_rtd3_delay_ms() = 500;
     *(int *)mock_param_s2idle_keep_gpu() = 0;
     *(int *)mock_param_sleep_save_vram() = 0;
+    *(bool *)mock_param_nv_rs_pci_core_pm() = false;
     pm_suspend_target_state = PM_SUSPEND_ON;
 }
 
@@ -1779,6 +1781,20 @@ static void test_runtime_pm_suspend_resume(void)
     assert(M.modeset_resume_calls == 1);
     assert_binding_attr(&pdev, M.registered_drv, "system_resume_failed", "0\n");
     assert_binding_attr(&pdev, M.registered_drv, "resume_count", "1\n");
+
+    /* Direct retry with PCI-core PM enabled and the device left enabled in D3hot still
+     * restores D0 before checking BAR0, while configuration restore stays gated. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    *(bool *)mock_param_nv_rs_pci_core_pm() = true;
+    pdev.enabled = true;
+    pdev.current_state = PCI_D3hot;
+    pdev.state_saved = true;
+    assert(pm->runtime_resume(&pdev.dev) == 0);
+    assert(M.set_power_state_calls == 1 && M.last_power_state == PCI_D0);
+    assert(pdev.current_state == PCI_D0);
+    assert(M.restore_state_calls == 0 && pdev.state_saved == true);
 }
 
 int main(void)

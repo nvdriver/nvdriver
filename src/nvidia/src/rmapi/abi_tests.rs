@@ -139,6 +139,7 @@ fn resized_controls_differ_between_the_tables() {
     }
     // Display ABI size helpers agree with both 580 and every compiled-in GMCAPI profile.
     assert_eq!(abi::dp_get_caps_param_size(Abi::R580), 60);
+    assert_eq!(abi::dp_get_caps_param_size(Abi::R470), 52);
     assert_eq!(abi::dp_get_caps_param_size(Abi::Gmc), 64);
     assert_eq!(abi::system_get_active_param_size(Abi::R580), 16);
     assert_eq!(abi::system_get_active_param_size(Abi::Gmc), 20);
@@ -280,6 +281,46 @@ fn binary_api_objects_pass_everything_through() {
     assert_eq!(abi::binary_api(Abi::Gmc, 0x2082), Some(true));
     assert_eq!(abi::binary_api(Abi::Gmc, 0x2080), None);
     assert_eq!(abi::binary_api(Abi::R580, 0x2081), None);
+}
+
+#[test]
+fn r470_alloc_sizes_and_wire_status_offsets() {
+    use crate::rmapi::node::status_offset;
+    assert_eq!(abi::parameter_size_in(Abi::R470, 0xa06f, true), Ok(312));
+    assert_eq!(
+        abi::parameter_size_in(Abi::R470, 0xa06f, false),
+        Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(abi::parameter_size_in(Abi::R470, 0xa06c, true), Ok(16));
+    assert_eq!(abi::parameter_size_in(Abi::R470, 0xa0c0, true), Ok(16));
+    assert_eq!(abi::parameter_size_in(Abi::R470, 0xa0c0, false), Ok(0));
+    assert_eq!(abi::parameter_size_in(Abi::R470, 0xa0b5, true), Ok(8));
+    assert_eq!(abi::parameter_size_in(Abi::R470, 0xa0b5, false), Ok(0));
+    assert_eq!(abi::parameter_size_in(Abi::R470, 0x5, true), Ok(32));
+    assert_eq!(abi::parameter_size_in(Abi::Gmc, 0xa06c, true), Ok(28));
+    let copy = abi::resource_in(Abi::R470, 0xa0b5).unwrap();
+    assert_eq!(copy.flags, 0x73);
+    assert!(copy.multi_instance && !copy.any_parent && !copy.required);
+    let channel = abi::resource_in(Abi::R470, 0xa06f).unwrap();
+    assert_eq!(channel.free_priority, 1);
+
+    for (abi, escape, size, offset) in [
+        (Abi::R580, 0x2b, 32, 28),
+        (Abi::R580, 0x2b, 40, 28),
+        (Abi::R580, 0x2b, 48, 40),
+        (Abi::R470, 0x2b, 32, 24),
+        (Abi::R470, 0x2b, 40, 32),
+        (Abi::R580, 0x2a, 32, 28),
+        (Abi::R470, 0x2a, 32, 28),
+    ] {
+        abi::set_thread_override(Some(abi));
+        assert_eq!(
+            status_offset(escape, size),
+            Some(offset),
+            "{abi:?} {escape:#x} {size}"
+        );
+        abi::set_thread_override(None);
+    }
 }
 
 #[test]

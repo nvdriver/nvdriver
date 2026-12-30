@@ -42,6 +42,8 @@ pub mod gpu;
 mod gv100_clock_steps;
 mod hdmi_frl;
 pub mod kepler470_abi;
+mod kepler470_control;
+pub mod kepler470_resources;
 mod kepler470_tables;
 pub mod l2_layout;
 mod maxwell_limits;

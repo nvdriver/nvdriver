@@ -123,6 +123,721 @@ file is the current entry point; go to the history file for detail on any item.
   invocation that satisfies both hosts keeps the user's HOME inside a single root wrapper:
   `sudo env HOME=/home/<user> PATH="/home/<user>/.cargo/bin:$PATH" SKIP_VOLTA_FOREVER=1 MODPROBE_ARGS="..." ./install.sh`.
 
+## 0-K. Kepler GK107M bring-up, phases A–B3 (2026-12-07..08)
+
+Second hardware target next to the V100/VFIO work: a MacBook Pro (`mbp113`, `root@10.10.5.74`) with a
+GK107M `10de:0fe9`, 2 GiB, bound to nouveau. Port is from **470.256.02** (580.178.04 drops Kepler), same
+REA-first rules as the rest of the repo. Plan of record: `evidence/kepler-470/PORT-PLAN.md`; analysis:
+`evidence/kepler-470/REA.md`.
+
+- **Phase A (done, live-verified):** FB geometry/VRAM sizing. Per-FBPA `CSTATUS` sum
+  (`0x11020c` + `0x11120c`, `[16:0]` MiB `<<20`) = 2 GiB, enable bound = PTOP `NUM_FBPAS` (`0x2243c` = 2).
+  Kepler sizing runs only behind `hardware_inventory=1`; the production Kepler open is still a pure
+  `-EOPNOTSUPP` refusal with zero BAR0 access.
+- **B1 PMC (verify-only):** GK107 never writes `PMC_ENABLE`/`INTR_ENABLE` in 470; silicon confirms
+  `0x140`/`0x144` = 0 and `0x200` = `0xfc37b1ff` (devinit-programmed).
+- **B2 PFB/FB (verify-only):** 470's device/FB HAL ctor chain installs no FBPA/MC aperture writes; the six
+  constant PFB writes are MMU/L2 plumbing (Phase C). Inherited state read back: `0x100c80` = 0x00208000,
+  `0x100cac` = 0x018554e2, `0x100cb0` = 0x20000006.
+- **B3 SEC2 (closed verify-only, 2026-12-08):** SEC2 is not instantiated on GK107. 470's engine-list getter
+  for chipinfo `w10 = 0x11` is `_nv020449rm` (8 rows), which has no `0x28c40800` row; silicon's
+  `NV_PTOP_DEVICE_INFO` enumerates exactly those 8 device types and no SEC2; the SEC2 window `0x87000`
+  reads `0xbadf1100`. Kepler GR firmware is therefore the host-pushed FECS/GPCCS load of B4.
+- **New probe method:** read-only userspace BAR0 (`gists/kepler_bar0_read.py`, mmap of `resource0`) needs
+  no unbind, no module load and leaves the desktop alone; its values match the driver-read inventory.
+- **Incident 2026-12-08:** probe #6 (the bind/unbind variant) unbound nouveau while `gnome-shell` was still
+  exiting; the kernel oopsed and `panic_on_oops=1` rebooted `mbp113` by itself. No data lost, machine
+  recovered clean. Root cause and the now-hard-failing session gate:
+  `reports/incident-2026-12-08-mbp113-probe6-reboot.md`.
+- **Display milestone (2026-12-09): GK107M reaches `card0` + `fb0` + fbcon** with the standalone
+  `nvidia_rs`/`nvidia_rs_modeset`/`nvidia_rs_drm` stack (`runtime_engines=0`): attach registers and the
+  display fuse are read (`(fuse & 1) == 0`), the B8.4 GK107 profile reports `display_present=1` /
+  `max_heads=4`, `nvidia-drmdrmfb` registers, fbcon takes over, and a userspace `fb0` `mmap`
+  write/readback succeeds. Console output is verified at the pixel level: writing to `/dev/tty0`
+  changes 2,556 bytes in the `fb0` mapping, which already holds 83,928 nonzero bytes after unblank.
+  Because Kepler reports no physical connectors, the connector is the virtual
+  DP fallback and `kms_hw_commit_head` is a no-op — **scanout is emulated, no Kepler display register is
+  written** (real scanout is the next phase, B9). One real bug fixed: the device was published to
+  `nv_rs_drm_devices` after `nv_rs_drm_setup_fbdev()`, so the synthetic vblank had no device during fbcon
+  takeover and every commit waited out the 100 ms timeout; probe #8 is clean. Details: `REA.md` §B8.7,
+  `PORT-PLAN.md`, `live-probe-7/8-drm.log`, `live-probe-9-console.log`.
+- **Incident 2026-12-09:** probe #7 (detached) loaded the modules *before* the nouveau unbind and did not
+  stop the user session; the machine panicked/rebooted at the unbind. The immediately following manual run
+  with the correct order (session stopped and verified, unbind nouveau, then insmod) was clean, as was
+  probe #8 with the gates: `reports/incident-2026-12-09-mbp113-probe7-reboot.md`.
+- **B9/B1 (in progress, 2026-12-10..12):** real scanout is being brought up as run-N experiments.
+  Run-10 fixed the PCI bus-master root cause (`COMMAND` `0003`->`0007`, PB fetch works) and proved the
+  push encoding (`(1<<18) | (method & 0xfffc)`, `push = 3 | dma>>8`) and the 917D head/base method map.
+  Run-11 proved the decisive window direction: pushbuffer methods land in the **0x660000 (asy/pending)**
+  window, while `0x640000` is the **applied (arm)** window the raster generator uses; its "nothing
+  landed" readback had read the arm window. The interlocked UPDATE never latched because B1 treated
+  `PUT==GET` as completion (the channel drains the UPDATE word, then waits) and only acked supervisor 1,
+  leaving supervisor 2 pending. Run-12 (built, gate green, offline validation pending) services the full
+  `gf119_disp_super` handshake (W1C `0x6100ac`, RG/SOR divider body, clear `0x6101d4+head*0x800`, write
+  `0x6101d0=0x80000000`) and polls `0x6404xx` for the pushed OR/control for up to 2 s; it also dumps both
+  windows plus the SOR/VPLL clocks at `b1-init`. New params: `kep_super_full`, `kep_latch_wait`,
+  `kep_super_ack`, `kep_no_interlock`. Evidence: `REA.md` "Run 11 results and a corrected window
+  direction"; harness `gists/kepler_b1_bringup.sh`.
+- **Run-13 Boot A (2026-12-12, `kep_super_full=1 kep_vpll_prog=1 kep_sor_restore=0`):** VPLL
+  programming works and is silicon-verified — B1 computed 106441 kHz → M=1/N=42/P=11/fN=0x1BAD and the
+  readback is exact (`rb ctl 0x100 coef 0xb2a01 fn 0x1bad0000`), matching the gt215 fractional-path model
+  bit-for-bit. Super 2.1/2.2 ran, "applied after 2 ms". **But rgpos is FROZEN 0/0 at every probe**
+  (b1-init, post-commit, wait_idle core/base, all 4 heads) — so the VPLL rate is not the sole freeze
+  cause (hypothesis (a) eliminated). The head latch window `0x640408` ctrl is `0x31ec6000`, bit-identical
+  to healthy bound-state (head-ctrl-enable hypothesis eliminated); pcfg/sz/st/par/dma all match.
+  Remaining diffs vs healthy: OR polarity `0x148` (NHSYNC) vs `0x150` (NVSYNC), +0x3c/+0x64/+0x78 bit 16,
+  and +0x48/+0x4c/+0x5c = 0 (cursor/LUT methods B1 never writes; healthy has cursor enabled
+  `0x640480=0x89000000`). **Committed mode is 1440x900** (raster 1904x932 @ 106.441 MHz, a valid
+  standard timing, so not evidence of a bad EDID by itself). The harness `EDID_HEX` equals the
+  panel's `eDP-1-edid.bin` (2880x1800 @ 337.75 MHz), but our in-kernel DRM EDID parser mis-read the
+  DTD as 2624x176 @ 28 Hz, so DRM's modelist/first-mode behaviour still needs a separate parser fix;
+  the 1440x900 preference on the GNOME desktop is the user's own setting, not a bug. SOR2 unbind
+  corruption is confirmed live in-module
+  (`0x61d004=0x10000001`, `0x61d00c=0x1000301`, p2 `0x9c840` vs anchor `0x1c840`, dpctrl `0xf4000` vs
+  `0xf4001`); post-commit clksor SOR2 `0xa80040` never gets the healthy `0x03a90040` applied. Core
+  channel wedges during post-commit restore (GET pinned 0x130, PUT 0x200→0x300) — second commit cannot
+  drain yet. Log: `evidence/kepler-470/display-state/run-13-bootA.log`.
+- **Run-14 / run-15 (2026-12-14, `kep_dump_ranges=1` + run-15 `kep_super_full=1 kep_vpll_prog=1
+  kep_sor_restore=1`, `log_buf_len=4M`):** full healthy-capture BAR0 diff survey is in place
+  (`KepB1R` lines + `gists/kepler_range_diff.py`; harness verdict excludes `KepB1R`, commit
+  `b546ef43`) with a fresh bound-nouveau baseline `display-state/healthy-run14.txt`. Run-14's "no B1
+  ready" was ring-buffer eviction (128 KB), not a driver failure. Run-15 (4 MB) reached B1 ready and
+  mapped the whole chain: rgpos is already `0/0` on **all four heads** at b1-init (the nouveau
+  unbind/stop leaves the raster stopped, so B1 must re-enable it); the core push stalls at GET
+  `0x30` after six method+data pairs, next method `0x40410` never fetched; `wait_idle core` times
+  out; supervisor 2 finally runs 4.2 s late because `0x6100ac` bit 31 (`0x80000000`) was never acked
+  by `kep_super_service()` (which only tested bits 0:2); `wait_idle base` times out; commit `-16`.
+  At the stall **77 words in `0x616000:0x618000` are zero across all four heads** vs 4 at b1-init, so
+  something in our commit path wipes the head sideband block — new mechanical lead. Run-13 vs run-15:
+  run-13 did service super 2 in ~2 ms and landed the full head programming yet rgpos stayed frozen,
+  so the commit programming is not the only blocker. Also corrected: clksor/rgclk bits 6/7 are a
+  self-toggling divider-update handshake (`0x612200` and `0x612300` flip together), not a mode
+  select. And the missing `nv50_disp_super_2_2_dp` block is confirmed: re-deriving it against
+  healthy silicon reproduces `0x616610=0x08000009`, `0x616620=0x74`, `0x616624=0x57d` exactly, and
+  470 has the same writers (`_nv037988rm`/`_nv037978rm`). Evidence: `run-14*.log`,
+  `run-15*.log/-dmesg.txt`, `REA.md` run-14/15 section.
+- **Run-16 (built, offline gate green, awaiting silicon):** ports the DP 2.2 block behind
+  `kep_super_dp` (default 1), acks `0x6100ac` bit 31 like `gf119_disp_intr` behind `kep_super_ack31`
+  (default 1), and adds four independent silicon discriminators — `kep_native_timing` (push the
+  healthy 2880x1800 timing/337.75 MHz/OR `0x150` instead of the 1440x900 mode),
+  `kep_restore_globals` (`0x610058/0x610074/0x6101e0`), `kep_sor_reassert` (rewrite the SOR2 anchor
+  set after the core kick) — plus `kep_dump_ranges=2` per-step dumps to bisect the `0x616000` wipe.
+- **Run-17 (2026-12-14, `kep_native_timing=1 kep_vpll_prog=0 kep_dump_ranges=2`, build `5d84261a`):**
+  first **completed** run with supervisor 2 + DP 2.2 live. (a) The two `kep_sor_full_restore`
+  attempts **hard-reset mbp113** right after `super 2.1` programmed live VPLL0 (`0x614140`) — coef/fN
+  writes land and read back exact, then a chipset-watchdog reset with **no oops/panic/trace**
+  (`panic_on_oops=0`, no `/sys/class/watchdog`): reprogramming the PLL that drives the panel under
+  scanout wedges the display engine. Run-16 survived only because its 2.1 was a no-op; healthy nouveau
+  never reprograms VPLL0. **`kep_vpll_prog` default `1->0`**; the SOR-link handshake is exonerated (the
+  wedge is in 2.1, before the post-kick SOR block). (b) **`kep_native_timing=1` closes the 337.75-vs-
+  106.441 MHz mismatch from the head side** and the head **latches**: arm==asy bit-for-bit the healthy
+  baseline (`or 0x150 ctrl 0x31ec6000 rast 0x73c0be0 pclk 0x1421a7f0 ...`), the arm mirror latches
+  (run-13/15 left it at b1-init) and HEAD_CONTROL bits 28/13 no longer drop (`0x31ec6000`, not
+  `0x21ec4000`); DP 2.2 ran on the native clock (`khz 337750 ... h 116 v 1405 wm 9` = healthy
+  `0x74/0x57d/0x08000009`). (c) **rgpos still `0/0` everywhere**, flip `-16` (no vsync): `0x616348/4c`
+  match healthy, only the position counters `0x616340/44` are stuck — head is programmed+latched but the
+  raster generator is never **started**. Evidence: `run-17-native.log`, `REA.md` run-17 section.
+- **Run-18 (2026-12-15, offline only — IED decode + `0x610000` block diff; no hardware run):**
+  `gists/kepler_vbios_ied.py` (new) decodes the board's VBIOS IED scripts. (a) **Hypothesis (2) closed:**
+  the eDP panel is OUTP type 0x0006 (idx12–15); its OnInt3 (0x6036) is a 0-write `0x71` DONE no-op and its
+  OnInt2 (→sub 0x600b) writes only non-display `0xd6xx`, a `COPY_NV_REG 0x61c10c→0x616600` with dmask 0x1fc
+  (bits 2–8, not bit 0), SOR0 sideband `0x61c030/0x61c040-7c` (already match healthy) and VGA — so the
+  skipped IED scripts do **not** carry the rgpos gate. (b) **`0x610000` block lead — REFUTED:** the full
+  block diff shows B1 leaves `0x610058/0x610074/0x610088/0x6100bc/0x6100c0` at 0 and `0x6100a0` at `0x3`
+  (healthy `0x1ffff`), but this block is the display **interrupt/supervisor** block — the driver defines
+  `0x610088=INTR_STATUS`, `0x610090=INTR_MASK`, `0x6100a0=INTR_ERR`, `0x6100b0=INTR_ENABLE`,
+  `0x6100ac=SUPER_INTR` — and B1's init already sets it (`MASK=0, ERR=0, ENABLE=0x307` + per-channel ERR
+  bits, `nvidia_rs_modeset.c:2746-2748`). 470's `_nv017261rm`/`_nv017234rm` pair is an interrupt
+  mask/enable sequence, so the diff is interrupt *status* — a **consequence** of the rgpos freeze, not its
+  cause. The block is exonerated as the rgpos gate. Evidence: `REA.md` run-18 section.
+- **Run-21 / run-22 / run-23 (2026-12-15): THE RASTER GATE IS FOUND AND SCANOUT IS LIVE.**
+  Run-21 ran a single-boot candidate battery (`kep_go`, one bit per candidate, a 20 ms `rgpos` probe
+  before/after each) with the head already fully latched. **Only bit 0 of the SOR DP control `0x61d10c`
+  started the raster**: `dpctrl 0xf4000 -> 0xf4001` and rgpos went `0/0 -> v 479 / h 1590` in the same
+  probe, while the SOR power cycle, the OffInt2 residue clear (which did restore `0x61d034` to the healthy
+  `0x3e8`), the head-side mirror `0x616600` bit 0, the core-channel present/semaphore words, the full SOR
+  anchor rewrite and a 10x supervisor rerun were each insufficient — and each also unnecessary once the
+  SOR bit was set. The head mirror was still `0xf4000` when the raster started, so the SOR copy is the one
+  that matters. The unbind leaves the bit clear because `g94_sor_dp_power` clears it and the panel's VBIOS
+  OffInt2 writes `0x61c00c = (x & ~1) | 1`; only g94's TMDS `war_2` and RM's `_nv038003rm` set it back.
+  Implemented as `kep_dp_enable` (default 1: `0x61d10c |= 1`, `0x616600 |= 1`), called at the end of
+  `kms_kepler_sor_up` and in super 2.2's `war_2` slot. **Run-22** (no levers at all) shows rgpos `RUNNING`
+  at both post-commit sites (`v 83->755`, `v 14->692`) and the SOR power words settling on the healthy
+  `0x61d004=0x1 / 0x61d008=0x800600`. Live healthy reads taken the same day show the head engine block is
+  now bit-identical (`0x616304=0x00040020`, `0x616308=0`, `0x61630c=0x58008000`, `0x616310=0x8959e6`),
+  with only the cosmetic `0x610490` bit 31 (channel armed, `PUT==GET`) and the base-surface `offset0`
+  placement left. **Run-23** re-ran the normal path with the harness verdict rewritten to require the
+  raster and the SOR dp bit: **`VERDICT: B1-SCANOUT-LIVE`**, 13/13 checks OK. Evidence:
+  `display-state/run-21-stream.txt`, `run-22-stream.txt`, `run-23-{stream,verdict}.txt`, `REA.md` run-21/22/23
+  sections. **Open:** physical confirmation on the panel (register path is live; backlight/link state has not
+  been observed), plus the core-channel active-bit fidelity gap and the EDID parser bug.
+- **Run-24 (2026-12-15): REFUSED-with-cause — nouveau's own unbind wedged the core channel.**
+  The run reported `B1-NOT-CONFIRMED` but nothing of ours had executed: `gf119_disp_core_fini` (nouveau's
+  teardown) timed out polling `0x610490 & 0x001e0000` and left bit 31 set (`0xcb0d009b` vs run-23's clean
+  `0x490a009b`). B1's `kms_kepler_chan_init` logged `still busy cb0d009b` and carried on, the base channel
+  then stalled (`put 0x80 get 0x70`), the flip failed `-16` three times, the raster never started, and
+  cleanup rebooted. It was the first run started with fbcon live on a freshly painted 1440x900 console.
+  **Fixes:** `kms_kepler_chan_init` now returns `-EBUSY` on a stuck bit 31 (parity with
+  `gf119_disp_core_init`/`gf119_disp_dmac_init`), and the harness blanks the console before unbind plus
+  gates the handoff on post-unbind `0x610490` bit 31 (`STOP: HANDOFF DIRTY`, exit 7). Evidence:
+  `display-state/run-24-{stream,runner.out,verdict.txt}`, `REA.md` run-24 section.
+- **Fetch proof (2026-12-15, offline): head CRC notifier (`kep_crc_probe`, default 0).**
+  The 917D head binds `crc907d`, so `SET_CONTEXT_DMA_CRC`/`SET_CRC_CONTROL` (head offsets `0x038`/`0x030`)
+  work on our class. A 4 KiB VRAM ring with its own dmaobj handle is bound at b1-init; the commit pushes
+  the two methods; `gists/kepler_crc_probe.py` maps BAR1 and decodes the ring, `kepler_fb_paint.py --invert`
+  paints a second image. Differential proof: static image → stable CRC; repaint → different CRC ⇒ the head
+  fetches the surface. Harness verdict adds `crc notifier written` + `crc tracks surface` when samples are
+  present. Not yet run on hardware.
+- **Run-28 / run-29 (2026-12-15): CRC fetch proof is 17/17 `[T]`; the gap is link/sink side.**
+  Run-28 (`kep_crc_probe=1`, park 12:51-13:06) passed all 17 checks including the three CRC ones:
+  `written 243,255,255`, `last_crc 0x3d5df80f -> 0x36442428` across a repaint, stable for a static
+  image; the ring holds 200 identical entries per static image and 16/20 distinct per paint - the head
+  fetches and checksums the committed surface. User observation during the park: panel black/dark with
+  the backlight on (241/1023). Run-29 same verdict (`last_crc 0xfc2ba933 -> 0x62642400`) plus the first
+  DPCD probe attempt, which reported "no AUX channel answered" - **that verdict is void**: the probe
+  ioremapped one page at `bar0_phys + 0xe000` but then added the *absolute* AUX register offsets
+  (`0xe4c0..`), so every access landed ~`bar0 + 0x1c4xx` in an unrelated vmalloc region (no oops; the
+  handshake polls returned clean failures, which made it look like a coherent "no sink" result). The
+  probe also *wrote* into that region; the harness reboot restored state. Evidence:
+  `display-state/run-28-{runner.out,stream.txt}`, `run-29-{runner.out,stream.txt}`, `REA.md`
+  run-28/29 section.
+- **Run-29 post-mortem fix (built 2026-12-15, `nvidia_rs_modeset.ko` md5 `04dfd1f7`):** the diag map
+  now covers `bar0 + 0x0000..0xf000` (`NV_KEP_DIAG_SIZE`, GPIO block included) and the register
+  defines stay absolute, so `kep_aux + OFF` addresses `OFF` directly. Each AUX channel logs
+  pad/ctrl/stat before+after, rc and 16 raw DPCD bytes; success test aligned to nouveau's
+  `g94_i2c_aux_xfer` (rc=0 unless stat bits 0x100/0xe00; plausibility of rev/rate/lanes is the accept
+  criterion). New `kep_panel_power` (default 0) drives VBIOS PANEL_POWER (line 3, defs=1) high with
+  `gf119_gpio_drive`'s sequence + the `0xd604` latch + 300 ms, with a GPIO dump before and after.
+  VBIOS decoders added: `gists/kepler_vbios_gpio.py` (32 entries, PANEL_POWER line 3 defs=1; the unk1
+  lines match healthy `0xd740 = 0c 11 12 13` exactly) and `gists/kepler_vbios_i2c.py` (CCB @ 0x55a4,
+  four NVIO_AUX ent10-13 with `auxch == share` 0..3, matching `gf119_i2c .aux = 4` - the probe's
+  single-`ch` pairing is correct on this board). Healthy-boot baselines captured with the panel both
+  idle-blanked and unblanked: GPIO block identical in both (line 3 `0xd61c = 0x7000`, out=1), AUX
+  idle in both. `autodpcd` is a non-issue on GF119 (no `.aux_autodpcd` in gf119/gk104 i2c; healthy
+  `0xe4f8` bit 16 clear).
+- **Run-30 (executed 2026-12-15 16:47, analyzed): panel power exonerated; ch1 is the panel channel
+  and it answers.** GPIO line 3 was `0x7000` (out=1) *pre-probe* — identical to healthy boot, so the
+  `kep_panel_power` drive was a no-op and the "panel unpowered" hypothesis is dead. Per-channel AUX
+  attribution worked: **ch1 asserts sink-detect (STAT bit 28) and completed the read** — rc 0, no
+  timeout/error bits, 16 bytes `11 0a 84 41 00 00 01 c0 02 00 00 00 0f 01 00 00`; ch0/ch2/ch3 clean
+  -ENXIO with STAT 0/`0x100`, exactly the healthy idle values. Decoded: rev `0x11`, max link rate
+  `0x0a` (2.7 Gbps HBR — what 2880x1800@60 4-lane eDP needs), byte 2 `0x84` = 4 lanes in bits 3:0 +
+  bit 7. The strict caps gate (whole byte <= 4) rejected `0x84`, so the probe stopped before dumping
+  the rest of the map; "plausible" is not "proven" — run-31 decides via internal consistency.
+  Cleanup ooped nouveau on rebind (`nv50_disp_chan_mthd+0x17` NULL deref after `disp: chid 1 ...
+  INVALID_STATE mthd 0080`) — pstore proves runs 28/29/30 **all** end that way; our fini matches
+  `gf119_disp_core_fini` exactly and the reference itself times out on this board, so run-31 skips the
+  rebind (`REBIND_NOUVEAU=0`) and takes the synced clean reboot. Run-30 verdict lines were lost to the
+  panic (dirty pages); harness now `sync`s after the verdict. Evidence:
+  `display-state/run-30-{kernel.log,runner.out,stream.txt}`, `run-30-pstore/`, `REA.md` run-30 section.
+- **Run-31 (executed 2026-12-15 19:59, analyzed): the caps are real — panel is 4-lane HBR eDP 1.1,
+  asleep in D3, AUX fully working.** ch1 passed the relaxed gate (`rev 0x11 rate 0xa lanes 0x84`),
+  the 0x000 re-read was bit-identical (0/16 differ), and the full map is internally consistent:
+  0x100/0x101 (`0a 84`) mirror the caps registers exactly (incl. the quirky bit 7 in both — the
+  panel's own encoding, not bus corruption); 0x200 SINK_COUNT=1; **0x600 = `0x02` = SET_POWER D3**
+  (asleep, AUX alive); 0x700 = eDP 1.1 (= DPCD rev 0x11); 0x720 DISPLAY_CONTROL all-zero (backlight
+  off). Different addresses returned different contents (no aliasing). **`11 0a 84 41` is the
+  panel's real DPCD** — the decision tree's "consistent" branch fires. fini parity confirmed live
+  (ch0 CTRL `0x00000000` post-xfer, was `0x01100000` in run-30). GPIO line 3 `0x7000` pre/post
+  (stable); line 4 moved `0x208a`->`0x608a` under the drive (VBIOS ent4 `func=0x00 unk0=0x8a`,
+  undefined func, not a VBIOS backlight line — recorded). Cleanup took the new `REBIND_NOUVEAU=0`
+  path cleanly: no oops, no new pstore, no D-state, taint back to 12801. Evidence:
+  `display-state/run-31-{kernel.log,runner.out,stream.txt}`, `REA.md` run-31 section.
+- **Run-31 verdict-artifact fix (harness):** the single FAIL ("crc tracks surface",
+  `0xffffffff -> 0xffffffff`) was a stale-data bug: `CRC_VRAM` was extracted with `tail -1` over
+  the *cumulative* log, so run-31 (which drops `kep_crc_probe=1`; proven in run-28/29) resurrected
+  run-30's notifier address and the probe read freed VRAM (all-1s). Every raster/scanout check
+  passed (raster RUNNING 12/16, SOR dpctrl bit 0 `0xf4001`, commit reached B1) — the
+  `B1-NOT-CONFIRMED` verdict was not a regression. Fixed: the extraction now slices the current
+  run's section (same rule as the verdict parser); verified on a synthetic two-section log.
+- **Ghidra 32 G heap unblocks 470 REA (2026-12-15), then closed to free RAM.** The 41 MB 470
+  `nv-kernel.o_binary` OOM'd the headless JVM at the launcher's 12 G default on first auto-analysis.
+  Host has 31 G RAM + 47 G zram/swapfile, cgroup `memory.max=unlimited`; raised `GHIDRA_HEADLESS_MAXMEM`
+  to 32 G in both `toolchain/rea-mcp` (default) and `.opencode/opencode.json` (`rea.environment`),
+  REA server respawned and picked it up, `ghidra.startup_timeout_ms` re-raised to 1 h. `_nv016163rm`
+  (eDP power-sequencer config) decompiled clean: reads `RmEdpBlenByAuxEnable` (→ AUX-backlight flag
+  `+0x1954`), `RMEdpPowerOnToMLTimeMs` (default **210 ms**), `RmPanelPwrOnToBlenEnByAuxMs` (default
+  210 ms +10), `RmPanelBlenDsByAuxToPwrOffMs` (10 ms) — so 470 **does** have an AUX-backlight path and
+  the power-on→ML / power→backlight timing knobs. `_nv023732rm` is a GPU-internal RM block (GUID{1,2}
+  dispatch, offsets 0x4a8/0x600/0x4b8/0x770/0x77c), **not** the sink DPCD wake. The wake itself is the
+  DP 1.1 spec sequence (`drm_dp_link_power_up`: read 0x600, `&=~0x3`, `|=D0`, write, wait 1–2 ms).
+  **Caveat:** a 32 G Ghidra heap thrashed the inference server into zram and dropped token throughput
+  to ~5 t/s, so REA was **closed** (`close_binary`, JVM gone, swap 41 G→7.9 G) and the objdump surface
+  (`dis470.txt` + `reloc470.txt` + `dis470_index.py`) carries the rest. Evidence: `REA.md` 32 G section.
+- **Run-32 (executed 2026-12-16 02:51, analyzed): WAKE WORKS — panel D3→D0 on the first poll;
+  harness verdict B1-SCANOUT-LIVE; backlight writes AUX-ACKed but not latched (no caps, as
+  run-31 predicted).** `nvidia_rs_modeset.c` gains `kep_edp_wake` (module param), `kep_aux_write` (mirror of
+  `kep_aux_read`), `kep_dpcd_read_map` (shared map dump; `kep_dpcd_dump` now returns the answering
+  channel), `kep_edp_backlight` + `kep_edp_wake_run`. On the channel the probe answers on (run-31: ch1):
+  read 0x600 → clear 0x3 / set D0 → write → msleep(2) → poll 0x600 ×10 for D0; re-dump the map; then
+  the `drm_edp_backlight_enable`-order backlight attempt (mode 0x721=DPCD, brightness 0x722/0x723=full,
+  enable 0x720 bit 0), each written + read back. Backlight is an explicit experiment (this panel
+  advertises no DPCD backlight caps, run-31). Success criterion = **panel wakes D3→D0 (0x600→0x01)**,
+  not "panel lights up" (main-link training is a later run). `kep_aux_xfer` fills a whole 16-byte block
+  on every read, so all wake/backlight reads use a 16-byte `rbuf`. Built clean (no warnings), gate
+  kernel-module checks green, deployed (modeset .ko md5 `2bbaa3bc1d7f7a642e74e5f58e58d3e1`), runner
+  `tmp/runner-run32.sh` (`kep_dpcd_probe=1 kep_panel_power=1 kep_edp_wake=1`, `PARK=0 REBIND_NOUVEAU=0`).
+  **Verdict [T]: success.** Wake: `read 0x600 = 02` (D3) → `write 0x600 = 01 rc 0` → `poll 0:
+  0x600 = 01` → "panel is D0 after 0 poll(s)" → `final 0x600 = 01 (D0)` (kernel ts `[24578.471..480]`;
+  the cumulative log's 8 copies are `dmesg_cap` re-captures of the one-shot event — identical
+  timestamps, one physical wake). Post-wake map diff: **0x600 `02`→`01` (the criterion)**; 0x200
+  block `01 00 00 00 80` → `01 00 33 33 80` — 0x202/0x203 (LANE0_1/LANE2_3_STATUS) gain bits 0+1
+  (CR_DONE + CHANNEL_EQ_DONE per pair), bit 2 (SYMBOL_LOCKED) and 0x204 bit 0
+  (INTERLANE_ALIGN_DONE) stay clear → receiver powered up, **main link NOT trained** (expected;
+  run-33); bits 4-5 in `33` are reserved-in-1.1a panel quirks (same family as the bit-7 quirks in
+  0x002/0x101/0x204). Caps/link/backlight regs unchanged. Harness: **B1-SCANOUT-LIVE, all checks
+  OK** (raster RUNNING 8/12, SOR dpctrl `0xf4001`, head geometry = base 1440x900, bounds 0x20301).
+  Backlight: caps 0x700 all-zero; 0x721=02, 0x722/0x723=ff ff, 0x720=01 all AUX-ACKed (`wrc 0`)
+  but readbacks all `00` — the panel doesn't latch them; 0x720 stays `00`. This panel's backlight
+  is not DPCD-driven (470's `+0x1954` AUX-blen path also assumes panel-side caps; no VBIOS GPIO
+  backlight line found) — open item, does not gate scanout proof. Probe era (ts > 20000 s) has
+  zero WARN/oops in the full dmesg; boot-era WARNs are i915 `hsw_enable_pc8` + the known nouveau
+  vblank WARN. Cleanup: runner rc=0, clean reboot 02:52, taint 12801, no D-state, no pstore newer
+  than Dec 15 13:48 UTC (run-32 boot was 23:51 UTC). Evidence: `display-state/run-32-{section.log,
+  dmesg.txt}` (dmesg = `dmesg-post-commit` = `dmesg-final`, md5 `cedf765b`),
+  `runner-20261216-025129.out`, `runner-launch32.log`, `stream-20261216-025129.txt`; `REA.md`
+  run-32 section.
+- **Gate note (run-32):** `validate_all.sh` Rust tally **2632 passed / 0 failed** (baseline) and
+  `test_kernel_module_gate` **PASS** (the gate that validates the .ko). One step, `gsp_firmware_store`,
+  fails **104/110** — a standalone Python suite for `tools/install_gsp_firmware.py` (580/620 GSP
+  firmware installer, Turing+); it never reads `nvidia_rs_modeset.c`, so the Kepler change cannot
+  affect it. The failures are this sandbox's filesystem/ownership/lock behaviour vs the firmware-store
+  tests (`privileged firmware path is not root-controlled` on temp paths, initramfs/lock ops) — an
+  environment/test incompatibility, not a regression and not a run-32 blocker. `/tmp` is a correct
+  1777 sticky, umask 0022. Recorded, not chased.
+- **Run-33 (2026-12-16 09:44 UTC) — main-link training `[T]`: the link trains to exactly the state
+  nouveau left it in, so training was not the blocker.** New `kep_dp_train=1` / `kep_dp_tp=2` ran the
+  DP 1.1 3.5.1.2 sequence on ch1 after the proven wake: TP1 → TP2 → TP3 (fallback) → off, with the
+  GPU pattern in `0x61c110 + sor*0x800` (mask `0x1f1f1f1f`, 0x10 idle, 1..3 = TP1..TP3) verified
+  against 470 `_nv018296rm`. Register readbacks on silicon: `0x50505050` idle → `0x41414141` TP1 →
+  `0x42424242` TP2 → `0x43434343` TP3 → `0x50505050` off (each byte = preserved `0x40` bit | pattern).
+  Sink: `0x202/0x203 = 33 33` at TP1 and TP2 (CR + channel EQ done per pair), `0x204 = 00`, and TP3
+  cleared the whole block to `00` (TPS3 unsupported — DPCD rev `0x11`, no TPS3 bit) before TP-off
+  restored `33 33 80`. **SYMBOL_LOCKED and INTERLANE_ALIGN_DONE are never set — not by our TP1/TP2
+  and not by nouveau's own training** (run-32 read the same `33 33 80` on a nouveau-trained panel),
+  so those two bits are not implemented by this sink and the run-33 criterion was wrong for it.
+  Verdict: the state we produce is byte-identical to the bound-healthy state → "link never trained"
+  is no longer the leading explanation; the gap is downstream. DPCD display control is now closed
+  (`0x00d = 0x01` advertises no `DISPLAY_CONTROL_CAP`, which is why run-32's `0x720` never latched).
+  Cleanup: runner rc=0, taint 12801, no D-state, clean reboot. Evidence:
+  `display-state/run-33-{section.log,stream.txt,runner.out}`; `REA.md` run-33 section. Gate:
+  **2632/0**, `test_kernel_module_gate` PASS. Module md5 `cec82f5d`.
+- **Next:** run-34 separates "black frame" from "no transmission". (a) The sink reports CR+EQ done on
+  its own once it is in D0 (it read `0x202/0x203 = 00 00` in D3 and `33 33` the moment run-32 woke
+  it), so a dead transmitter is unlikely and the panel may simply be showing a black surface: the
+  harness proves the head *fetches* the committed surface (CRC changes on repaint) but never proves
+  the surface is non-black, and the registered DRM fbdev has no console attached — so fill it with a
+  known pattern and check both the CRC and the panel. (b) Dump GPU-side DP transmit status
+  (`0x61d140`, `0x61d150`, `0x61d1b8`, `0x61d1e4`) plus the full SOR2 window `0x61d000..0x61d01c`
+  after training and diff against the bound-healthy anchors; if the transmitter says not-ready, REA
+  470 `_nv038303rm` / `_nv038275rm` / `_nv038411rm` (they read exactly `0x61c1e4` bit 31,
+  `0x61c150` bit 0 + per-lane bits 8-11, `0x61c144` bit 0) for the pre-transmit enable this driver
+  is missing.
+- **Run-37 → run-38 (2026-12-16): the SOR restore was applied *before* the reset, not after.**
+  Run-37 proved the `kep_head_state_word` OOB fix (no fault, taint stays 12801, raster `RUNNING`, CRC
+  ring 8 entries / 4 distinct) and the panel stayed black. The step dumps show why the anchor restore
+  could not help: the core channel's `SOR_SET_CONTROL` (method `0x660240`) resets the GPU-side link as
+  part of the commit, so every post-kick read is `0x61d004 = 0`, `0x613300 = 0`; the SOR came back only
+  at the *next* commit's `sor_up` seconds later, and that commit's kick cleared it again. Run-37's
+  `-EBUSY` verdict lines are a false negative: the base channel lags `0x50..0x90` bytes behind PUT at
+  every dump but advances by exactly one commit's bytes per kick (supervisor-gated interlock), and
+  `kep_b1_wait_idle_disc` requires exact `GET == PUT`, so it gives up while the image is applied.
+  Fix (run-38): `kep_b1_link_up()` runs `kms_kepler_sor_up` + anchor/link restore **after** the channel
+  traffic (on both the success and `-EBUSY` paths) and then the one-shot `kep_dpcd_dump` /
+  `kep_edp_wake_run` / `kep_dp_train_run`, which run-37 never reached. Parameter set = run-37 +
+  `kep_sor_full_restore=1`. Module md5 `3890e672`. Evidence lands in `tmp/run38/` and
+  `tmp/cam38/`.
+- **Run-39..53 (2026-12-16..17):** GPU-side chain fully verified on Kepler (raster running,
+  scanout live, CRC fetch proof passes on repaint, SOR2 TX words match, sink awake in D0, AUX
+  working); panel remains dark because the DP main link never trains the sink. Run-50 refuted the
+  isolated clksor bit-16 lever (dead SOR block; removed). Run-51 baseline (`kep_go=0`,
+  `kep_dp_train=1`) completed 70+ AUX transactions; manual training never moved the sink off its
+  power-on 0x33 default and all camera frames read the black floor. Run-52 added `kep_dp_scripts=1`
+  to replay this board's gk107-vbios.rom output idx 4 (OR2/SOR2 eDP) scripts in nouveau order; it
+  hard-hung the GPU/PCIe on the 6th DPCD map read (0x720) with lanes unpowered (netconsole capture
+  `tmp/netconsole-capture-run3.txt`). Run-53 powered the lanes before the dump
+  (`kep_sor_dp_power`): first dump + D3->D0 wake completed (16 AUX transactions), then the
+  post-wake map hung on the 17th transaction (0x700) and the box self-reset; reason unrecorded
+  (non-persistent journal, no pstore/crash). Run-54 matches run-51's pre-dump link state by also
+  calling `kep_sor_dp_enable` before the dump (diff was SOR dpctrl/head bit 0 clear in run-53).
+  Run-54 (enable before dump) hung at the first AUX transaction; run-55 restored run-51's exact
+  link-up ordering (dp_tail=true always) and hung even earlier -- mid `step-kick-core` BAR0 dump,
+  before any AUX -- pointing at nondeterministic fragility of the bring-up state, not the ordering.
+  The USB camera dropped to full-speed/160x120 during the reset cycles and stopped enumerating
+  after an xHCI rebind; a clean reboot restored it (480M, 1920x1080). Run-56 (same .ko 2561cae7
+  unchanged) got furthest of the scripts runs: ch1 answered with real caps (rev 0x11), full map
+  read, `write 0x600 = 01` completed, then hung before the wake poll -- same wake code/state as
+  run-51, whose next read succeeded, so the hang point is nondeterministic. Run-57 A/B'd the
+  PCIe-ASPM hypothesis (endpoint had latched `DevSta CorrErr+/UnsupReq+`, AER `CESta
+  AdvNonFatalErr+ HeaderOF+`, link hardware-limited to 2.5GT/s x8 by root port 00:01.0): sysfs
+  `link/{l0s_aspm,l1_aspm}` disable verified effective twice (`LnkCtl: ASPM Disabled`) -- and the
+  box **still** froze, earlier than run-56 (mid `gpio post-power` BAR0 read, ~1 s after drm
+  insmod, before any AUX). ASPM-only hypothesis refuted. Run-58 (dump-off A/B:
+  `kep_dump_ranges=0`, everything else = run-57) got furthest of any scripts run -- past the wake
+  ("panel is D0 after 0 poll(s)", 0x200 CR/EQ bits `33 33` latched) into the backlight sequence,
+  then froze at `edp blen caps 0x700`. The BAR0 dump hypothesis is dead: runs 49/50 COMPLETED
+  with the full 16-22k-line dump live (it lives in the dmesg streams, not the harness logs), and
+  run-58 hung with it off. **The real correlation is the code path**: runs 49/50/51 (legacy
+  `kep_dp_train=1`) completed; runs 52-58 (all `kep_dp_scripts=1`) hung at varying points of the
+  EDP/AUX/BAR0 commit region, never before it, never on the legacy path. Run-59
+  (legacy params on the CURRENT .ko) COMPLETED -- B1-SCANOUT-LIVE, run-51's transcript
+  shape exactly -- so the platform is not dead and the shared code did not regress.
+  Diffing run-58 vs run-59 captures: the first 108 lines are byte-identical except the
+  cosmetic channel-init push/PUT values; and run-60 (scripts + record fixes: harness
+  syncs at phase boundaries, stdbuf -oL stream) froze again one line earlier (post-wake
+  map 0x720). The paradox: kep_dp_scripts/kep_dp_train gate ONLY post-wake code (no
+  refs in dpcd_dump/edp_wake_run/edp_backlight), so the pre-freeze code and captured
+  values are identical across configs -- yet scripts is 0/9 and legacy 4/4 (Fisher
+  p~0.0002), and scripts_train never ran before any freeze. Either (a) a hidden
+  variable (hardware/panel state at insmod, inherited across resets) or (b) a
+  high-probability stochastic EDP-region freeze + re-run-pattern artifact. Run-61
+  discriminates: legacy params again on the post-60-freeze boot (completes -> (a),
+  freeze -> (b)). All freezes are silent whole-machine resets (~46 s to reset fits
+  panic=30+POST, not hung_task's 120 s). Note: dmesg streams/rsyslog/harness log all
+  stop ~12-17 s BEFORE the freeze (page-cache writeback outlives it); netconsole is
+  the only record that reaches the freeze point -- /var/log/kern.log (186 MB, survives
+  reboots) is a new persistent record source. Evidence: runs 39..60 in
+  `evidence/kepler-470/REA.md`; netconsole
+  `tmp/netconsole-capture-run{3,53,54,55,56,57,58,59,60}.txt`; artifacts `tmp/run5x*/`,
+  `tmp/run60/`.
+- **Runs 62-66 + root-cause (2026-12-17..18): scanout is live and the panel shows content, but the
+  pattern is scrambled -- the FB ctxdma object is written in the gf119 (Maxwell) format and scanout is
+  "linear" (kind 0), and neither is right for GK107.** Run-64 (`.ko` md5
+  `8772051155e4a896206d116f6d0efd82`) was the first `B1-SCANOUT-LIVE` with a recognizable image;
+  run-66 (half backlight 512, user directive) quantified it: RED (51.2%,30.0%), GRN (57.5%,54.1%),
+  BLU (49.9%,81.0%) present but fragmented/scattered, checker drift corr ~0.06, rainbow washed --
+  i.e. the fetch reads the right bytes at the wrong addresses (an address permutation), not garbage
+  or zeros. Differential diagnosis (this session):
+  1. **Object format (corrected).** 470 REA + `rea-projects/ref/nouveau` settled this: GK107 is
+     chipset `0x0e7` (`>= 0xd0`), `nve7_chipset` uses `gf119_dma_new`, and `dispnv50/wndw.c:86-115`
+     selects **gf119 ctxdma args** for chipset `>= 0xd0` (the gf100 args apply only to `< 0xd0`). A
+     gf119 ctxdma (24 bytes) is `{flags0=(kind<<20)|(page<<6)|0x09 @0x00, start>>8@0x04,
+     limit>>8@0x08, 0@0x0c, 0@0x10, 0@0x14}`; explicit-VRAM FB uses page `0x09` (LP/VRAM), kind in
+     bits 27:20, handle `0xfb000000|kind`. The size==0 non-VM dummy uses PITCH kind 0 + page SP
+     `(1<<6)` -> flags0 `0x49`, handle `0xf0000001`; it is not a gf100 `flags5` object. The earlier
+     gf100-format hypothesis (below, superseded) was wrong: run-67's `INVALID_ARG` was the hardware
+     rejecting that gf100-format object at `mthd 0xc0 data 0xfb0000fe`.
+  2. **Layout.** Page kind 0 ("pitch/linear") is remapped to 0xfe ("generic", Fermi-Volta) by
+     `drm_fourcc_canonicalize_nvidia_format_mod` and is unusable with block-linear; the only
+     hardware-proven scanout config on this panel (mutter) is blocklinear kind 0xfe. The layout
+     decision is kind-driven (`nv50_wndw_atomic_check_acquire`: kind!=0 -> BLOCKLINEAR,
+     blockh=tile_mode>>4, blocks=pitch/64; kind==0 -> PITCH). Run-66 used gf119 kind 0 + PITCH
+     storage -- the object was accepted, so the image fetched, but with the wrong surface layout.
+  3. **Blocklinear geometry (authoritative: `drm_fourcc.h` 933-1081 + `dispnv50/tile.h` +
+     `nouveau_check_bl_size`).** GOB = 64B x 8 rows = 512B (Fermi+); block = 1 GOB wide x 2^h GOBs
+     tall (h = storage BLOCK_HEIGHT = modifier log2gob); blocks tile a 2D grid of (pitch/64) cols x
+     ceil(height/(8*2^h)) rows; **bl_size = cols*rows*2^h*512 including partial-block-row padding --
+     the FB allocation must be >= that**. Within a GOB: 16B x 2-row sectors in Z-shape (Morton) over
+     the 4x4 sector grid. Mutter's modifier `0x3000000004fe014` decodes to BLOCK_LINEAR_2D(c=0,s=0,
+     g=0,k=0xfe,h=4); its live FB (debugfs `obj size=5898240`) confirms bl_size = 90 cols * 8 rows *
+     16 * 512. For our pitch 5888 (92 cols): 92*8*16*512 = **6,029,312 B**, now allocated by
+     `nv_rs_dumb_create` (was 5,300,224 B).
+  4. **Storage word verified.** Mutter's live base storage `0x00005a04` = blockh 4 | ((5760/64)<<8) |
+     layout 0; run-66's `0x01001700` = blockh 0 | ((5888>>8)<<8) | layout 1. The commit-path
+     `storage = blockh | pitch_field | (layout<<24)` is correct for both. For our pitch 5888 the
+     target blocklinear storage is `0x00005c04`.
+  5. **BAR1 is paged under nouveau** (2 GB VRAM behind a 256 MB window): a write test through
+     `resource1`+0x1BA0000 returns changing garbage (`bad0ac4x`), so the "paint mutter's live FB via
+     BAR1" oracle is shelved; `gem_names` is empty (nouveau FB BOs are nameless) so the GEM-mmap route
+     has no handle to grab. The hardware oracle is therefore the driver path itself (our `/dev/fb0`
+     mmap -> bar1_phys, proven in run-64/66).
+  - **mutter healthy config (hardware-proven reference):** FB @ VRAM 0x1BA0000 (flips with 0x3F80000),
+    pitch 5760, blockh 4, params A2B10G10R10 `0x0000d100`, handle `0xfb0000fe`, FB ctxdma
+    `flags0=0x3F890030` start 0 limit ram_user-1 flags5 0; base storage blocklinear `0x00005a04`.
+  - **Run-67 result (2026-12-18, `.ko` md5 `c25ce23c` modeset / `3ecf829e` drm / `52f0091f` rs):**
+    all commit attempts used the erroneous gf100-format FB object; every attempt failed at
+    `Kepler B1 wait_idle base: ch1 stat 0x40c0 [INVALID_ARG] mthd 0xc0 data 0xfb0000fe code 0x4
+    errintr 0x2 intr 0x2 uev 0x0 sup 0x0`, then `apply timeout` and `head 0 flip commit failed
+    (-16)`; panel black from `cam67-7` onward; verdict `B1-NOT-CONFIRMED`. The run did prove
+    `FBIOPUT_VSCREENINFO` with `FB_ACTIVATE_FORCE` re-triggers the commit even when the var is
+    unchanged (repeated commit attempts at every phase marker). Evidence: remote
+    `/root/kepler-b1/{runner-20261218-150148.out,stream-20261218-150148.txt,harness-run67.log}`.
+  - **Run-68 design (patched gf119 + blocklinear):** `kep_ctxdma_write` writes the gf119 24-byte
+    object; RAMHT binds core `0xf0000001`/flags0 `0x49`, FB pitch `0xfb000000`/flags0 `0x9`, and FB
+    kind `0xfe` `0xfb0000fe`/flags0 `0xfe000009`. `kep_fetch_variant` (0644, default 2): 0 = gf119
+    kind-0 + PITCH/linear storage (run-66 scramble control), 1/2 = gf119 kind-0xfe + BLOCKLINEAR
+    storage blockh 4. Phase runner `tmp/runner-run68.sh` sets knob -> paints linear or tiled ->
+    forces a full commit -> logs explicit `shown`/`end` markers -> holds ~9 s; target-first order:
+    blocklin-2 bars, grad-bl-2 gradient, ruler-bl-2 ruler, lin-0 control, grad-lin-0 control,
+    final-bars.
+  - **Painter:** `gists/fb_tiled_paint.py` (new) writes NVIDIA BLOCK_LINEAR_2D addressing into
+    /dev/fb0 with flags for the under-specified parts (Morton orientation x/y, block-grid row/col, GOB
+    order top/bot, sector-line top/bot); the canonical variant is verified offline as a clean bijection
+    (1440x900 @ pitch 5888 blockh 4 -> 1,296,000 unique offsets, 0 collisions, 0 OOB, bl_size
+    6,029,312). Patterns: bars/checker/gradient/white/black/solid/ruler.
+  - **Camera oracle** (half backlight 512): start the camera loop BEFORE the first phase; decode with
+    ffmpeg -> numpy on mbp113 (the sandbox has no ffmpeg/PIL/numpy); classify the 8 bar strips by hue.
+    A correct formula gives clean saturated bars; a wrong one gives a characteristic scramble that the
+    gradient/ruler pattern resolves. Analyzer: `tmp/analyze_run68.py` (fixed bbox X0=60 X1=1514
+    Y0=40 Y1=989 from `tmp/measure66.py`; phase hold windows from shown/end markers).
+  - **Build validation for run-68 (2026-12-18):** full `make -C /workspace modules` rebuilt the Rust
+    archive with `-Z cf-protection=branch`/rethunk/retpoline/SLS; `tools/check_kernel_module.py`
+    passed (`ibt_gate_enforced: true`, 0 data reloc targets without endbr, max stack 1016);
+    `NV_RS_KERNEL_IBT=1 python3 tests/kernel-module-gate/test_gate_cases.py` passed 14 tests
+    (`kernel_module_gate_cases_passed: 37`). Rebuilt modules were copied to `/root/kepler-b1`; remote
+    md5s match local (`nvidia_rs.ko 52f0091f...`, modeset `c25ce23c...`, drm `3ecf829e...`,
+    peermem `db492e54...`). Clean reboot before run-68: taint 12801, nouveau bound, no D-state.
+  - **Run-68 result `[T]` (2026-12-18, same deployed modules):** harness ran 15:36:39..15:40:49
+    and auto-rebooted cleanly at 15:40:48 (`REBIND_NOUVEAU=0`; no nvidia modules left loaded;
+    taint 12801 = unsigned/externally-built/forced-unload bits only, no oops bit; the transient
+    `(udev-worker)` D-states after reboot are `synchronize_rcu_normal` and clear). The gf119
+    driver path works: every phase's B1 apply completed `after 0 ms` with no
+    `INVALID_ARG`/timeout; `Kepler B1 ready`, `alloc_memory(6029312)`,
+    `dumb_create 1440x900 bpp 32 pitch 5888 size 6029312`,
+    `fbcon: nvidia-drmdrmfb (fb0) is primary device`, `head0 landed ... base size 0x38405a0
+    params 0xcf00 storage 0x5c04 offset 0x0`, raster RUNNING, six phase apply groups.
+    **Visual result: not rainbow yet.** Stable camera frames after every `phase ... shown`
+    marker are ~RGB(4.5,4.8,5.0), bright>100 1.9%, with bright pixels clustered in small
+    console-text-like glyph areas (32x8 cell map row 1 and centre). Bright frames occur only
+    before/around the commit while the harness/runner was painting: cam68-15 (15:37:11, bbox
+    RGB 100.7/98.0/104.9), cam68-33 (15:37:49, 37.7/36.2/38.7), cam68-44 (15:38:12,
+    127.6/123.5/135.2). Root cause `[T]`/`[D]`: `/sys/class/vtconsole/vtcon1` ("(M) frame
+    buffer device", bind=1) is fbcon; each `FBIOPUT_VSCREENINFO`+`FB_ACTIVATE_FORCE` commit
+    makes fbcon redraw the console text over the painted BO, wiping the test pattern and
+    leaving only sparse glyphs on black. Evidence: remote `/root/kepler-b1/
+    {runner-20261218-153639.out,stream-20261218-153639.txt,harness-run68.log,
+    analyze-run68.txt}` and `cam68-*.jpg`.
+  - **Run-69 design (2026-12-18):** same validated run-68 modules. Runner
+    `tmp/runner-run69.sh` unbinds the framebuffer vtconsole (`echo 0 > vtcon*/bind` when
+    name contains "frame buffer") after the harness parks scanout, then each phase sets
+    `kep_fetch_variant`, **commits first**, and **paints after commit** so the pattern is the
+    last write to the scanned BO. Phases (target first, explicit shown/end markers): blocklin-
+    white-2 (7 s) -> blocklin-bars-2 (9 s) -> grad-bl-2 (9 s) -> ruler-bl-2 (9 s) ->
+    lin-white-0 (6 s) -> lin-bars-0 (9 s) -> grad-lin-0 (9 s) -> final-bars (12 s). Analyzer
+    `tmp/analyze_run69.py` auto-detects the lit panel bbox from the white phase
+    (`detect_bbox`, 1% inset) and reports computed numpy/ffmpeg stats only.
+  - **Run-69 result `[T]` (2026-12-18, 15:57:21..16:01:31 rc=0, clean auto-reboot):**
+    blocklinear variant 2 works visibly: `cam69-21` (`blocklin-bars-2`) and
+    `cam69-53` (`final-bars`) show 8 vertical bars in correct W/Y/C/G/M/R/B/K order
+    and positions; gradient (`cam69-28..30`) matches R=x/G=y; ruler (`cam69-33..36`)
+    has high detail (`hdiff 18.2, vdiff 22.3`); white (`cam69-18`) is bright/uniform
+    (mean RGB ~223, bright>100 96-97%). Colors in `analyze-run69.txt` looked washed
+    because the USB camera resets to default `saturation=45` on reboot. Desktop
+    pure-color camera oracle: at sat45 center RGB white (245,246,243), yellow
+    (235,243,139), cyan (136,255,252), green (60,246,133), magenta (254,142,238),
+    red (255,15,20), blue (89,138,249), black (0,0,0); at sat128 white
+    (243,247,241), yellow (248,248,6), cyan (40,256,256), green (4,256,34), magenta
+    (256,70,256), red (255,42,0), blue (9,162,256), black (0,0,0) — fully explains
+    run-69 bar/gradient colors. Linear variant 0 (`lin-bars-0`,
+    `cam69-42..45`) is high-frequency pixel noise (`vdiff 54.6, hdiff 6.0`);
+    `grad-lin-0` noisy; its `lin-white-0` is bright only because uniform white is
+    layout-invariant. Blocklinear variant 2 is the proven mutter-parity target.
+  - **Run-70 design (2026-12-18):** same validated modules; runner
+    `tmp/runner-run70.sh` explicitly sets camera `saturation=128 exposure=300
+    gain=2 white_balance_automatic=1` (logged), captures blocklin-white-2 ->
+    blocklin-bars-2 -> grad-bl-2 -> ruler-bl-2 -> lin-bars-0 control -> final-bars.
+    Desktop oracle at those settings: white (233,236,225), yellow (250,229,0),
+    cyan (21,255,255), green (0,255,22), magenta (255,47,255), red (253,28,0),
+    blue (0,141,255), black (0,0,0). Analyzer `tmp/analyze_run70.py`.
+  - **Run-70 result `[T]` (2026-12-18, 16:23:55..16:28:14 rc=0, clean auto-reboot):**
+    analyzer output `evidence/kepler-470/dumps/analyze-run70.txt` (remote
+    `/root/kepler-b1/analyze-run70.txt`, frames `cam70-*`). Blocklinear variant 2
+    rainbow bars pass at sat128: `blocklin-bars-2` frames 26-29 and `final-bars`
+    frames 48-53 both score **8/8** strips `WYCGMRBK` (final-bars f48: W
+    `(205,195,234)`, Y `(239,208,3)`, C `(28,248,246)`, G `(1,251,88)`, M
+    `(241,47,243)`, R `(239,10,12)`, B `(9,77,238)`, K `(0,1,7)`); the 32x8
+    color-class map shows 8 clean vertical bars in order/position. Blocklinear
+    white (`blocklin-white-2` frames 21-23) RGBmean ~(203,202,225), lum ~205,
+    bright>100 96.2%; `grad-bl-2` frames 32-35 fit R~x slope 275.6 R2 0.645 / G~y
+    slope 256.5 R2 0.687; `ruler-bl-2` frames 38-41 has high horizontal/vertical
+    detail (lum std 47.0). Linear variant 0 control (`lin-bars-0` frames 43-45)
+    still scores 1/8 all `W` (scrambled, no bars), kept as non-target control.
+    Harness auto-rebooted mbp113 cleanly (up 1 min, taint 12801, no D-state,
+    nouveau rebound to `0000:01:00.0`).
+  - **Rebased runs 71-73 (`[T]`, 2026-12-18):** after rebasing onto
+    `origin/master` (`c25c91a1`), run-71/72 failed at
+    `modeset_vram_alloc` with `-12` (`Kepler B1 disabled (-12)`) because
+    upstream scrub-on-free (#1579/#1477) makes allocation call
+    `zero_granted_video`; Kepler has no active `LiveEngine`, so
+    `grant_client_video` returned `ScrubGrant::Fallback` and
+    `scrub_video_memory_for_kind` returned `INVALID_STATE`. Added the pre-GSP
+    Kepler PRAMIN CPU-zero provider (`nv_rs_rmapi_kepler_pci_get` +
+    `pramin_zero_checked`, gated on boot0 Kepler arch); run-73 then proved
+    `VRAM alloc 6029312 bytes at 0x0 (BAR1 0x80000000)` and `Kepler B1 ready`
+    (zero provider succeeded), but hit a second rebase regression:
+    upstream 5ef9c10a5 `kms_prepare_scanout` demanded a GSP ctxdma for a
+    pre-GSP VRAM FB and failed `fb_create ... failed -22`, so fbdev had no
+    `fb0` and all painted frames were black. Fixed by gating
+    `kms_prepare_scanout` on `dev->caps.is_gsp_rm` (pre-GSP scanout programs
+    the physical VRAM offset directly). Run-73 evidence:
+    `evidence/kepler-470/dumps/analyze-run73.txt`, `harness-run73.log`,
+    `runner-20261218-184112.out`, `stream-20261218-184112.txt`; clean
+    auto-reboot (taint 12801, nouveau rebound, no D-state).
+  - **Run-74 post-rebase rainbow verification `[T]` (2026-12-18,
+    18:49:56..18:54:05 rc=0, clean auto-reboot):** same runner/analyzer
+    (`tmp/runner-run74.sh`, `tmp/analyze_run74.py`) with the
+    `kms_prepare_scanout` pre-GSP gate built into `nvidia_rs_modeset.ko` md5
+    `77c737660a6c5ccc605d9c5ee02d3fd6`. `fb_create` now succeeds, `/dev/fb0`
+    is present, and all six `fb-commit` phases run cleanly. Blocklinear
+    variant 2 rainbow bars pass **8/8** `WYCGMRBK` in `blocklin-bars-2`
+    (frames 21-24) and `final-bars` (frames 44-48; f48: W `(204,194,232)`, Y
+    `(238,208,3)`, C `(28,248,246)`, G `(1,250,87)`, M `(242,47,243)`, R
+    `(240,10,12)`, B `(8,77,238)`, K `(0,1,7)`); `blocklin-white-2` frames
+    17-18 RGBmean ~(205,202,223), lum ~205, bright>100 96.0%; `grad-bl-2`
+    frames 28-30 fit R~x slope 276.2 R2 0.649 / G~y slope 258.9 R2 0.697;
+    `ruler-bl-2` frames 34-37 lum std 47.0; `lin-bars-0` frames 39-40 remain
+    the scrambled 1/8 `W` control. Evidence:
+    `evidence/kepler-470/dumps/analyze-run74.txt`, `harness-run74.log`,
+    `runner-20261218-184956.out`, `stream-20261218-184956.txt`; clean
+    auto-reboot (taint 12801, nouveau rebound, no D-state). Awaiting user
+    visual confirmation of the panel at the parked final bars.
+  - **Runs 75-84 `[T]` (2026-12-19..21): blocklinear `rm` layout and clean
+    stage transitions.** The painter (`gists/fb_tiled_paint.py`) writes the
+    pre-Turing block-linear surface with the `rm` intra-GOB formula
+    (`--layout blocklinear --formula rm`, `cols=ceil(pitch/64)`,
+    `block_rows=8<<blockh`, `block_bytes=8192`), and the harness forces
+    blocklinear variant 2 (`kep_fetch_variant=2`, handle `0xfb0000fe`,
+    kind 0xfe, blockh 4). Paint-before-commit plus a single commit on the
+    first phase removed the garbage screens that appeared between phases;
+    later phases repaint live without a modeset. Linear/PITCH scanout
+    remains broken (run-80/81 `diag-lin5760` corruption), so the shipped
+    default stays forced blocklinear variant 2. Run-83 `kepler_fb_dump.py`
+    read `/dev/fb0` bit-perfect (0 mismatches, `visible_zero=0` in every
+    phase) yet the camera still showed fixed dark dashes (run-84 white:
+    813 dark blobs / 19,047 dark camera px).
+  - **Run-85 `[T]` (2026-12-21 15:11:16..15:17:28 rc=0, clean auto-reboot):
+    full-shadow fbdev flush removes the fixed dark dashes.** Root cause
+    (code review + run-85 A/B): `/dev/fb0` mmap is the `drm_fbdev_ttm`
+    vmalloc shadow (`info->screen_buffer`), not the GEM buffer. The stock
+    damage blitter copies `width*cpp` bytes per row, steps by
+    `fb->pitches[0]`, and stops at `fb_height`, so for this 1440x900
+    blocklinear surface (pitch 5888, GEM footprint 6029312) it never copies
+    the 128-byte tail of each 5888-byte linear row (`off % 5888 >= 5760`)
+    nor the final block row (`off >= 900*5888 = 5299200`): 33,568 logical
+    px (2.59%) stay allocation-zero in GEM and scan out as the observed
+    16x2 dash lattice. That is also why the shadow readback was bit-perfect
+    and nouveau's linear fbdev has no dashes. Fix in
+    `kernel-open/nvidia-drm/nvidia_rs_drm.c`: wrap
+    `drm_fbdev_ttm_driver_fbdev_probe` and install an `fb_dirty` that
+    vmapps the client buffer under `helper->lock` and copies the whole
+    shadow (`min(gem->size, info->fix.smem_len)`) byte-for-byte; the shadow
+    is exactly the linear-addressed image the blocklinear fetch reads, so
+    every blocklinear byte is covered. Gated on
+    `NV_RS_DRM_FBDEV_FULL_DIRTY` (TTM helper + iosys-map); otherwise the
+    stock `DRM_FBDEV_TTM_DRIVER_OPS` path is unchanged. `nvidia_rs_drm.ko`
+    md5 `052aea0b8e9bb442c7f1a90e6e791b6c`. Evidence:
+    `tmp/remote85/runner.out` (shadow `mismatches=0 visible_zero=0` in all
+    four phases), `cam85-bl-{bars,white,gray,bars-final}-{1,2,3}.ppm`;
+    homography-fit logical-space analysis: white dark(<140) fell from 6,150
+    px (run-84) to 27 px (bottom-right border only, min lum 89), gray shows
+    only camera/backlight vignetting, bars are `WYCGMRBK` with inner-bar
+    dev>200 = 0.00% (2 px total), black bar pure. Health after reboot:
+    taint 12801, nouveau bound to `0000:01:00.0`, no D-state tasks.
+    `tools/validate_all.sh` (`NV_RS_SKIP_LIVE=1`) passes every
+    code-relevant step incl. `make modules`/`check_kernel_module`; the only
+    failures are the pre-existing sandbox ones (`guest`, `guest_iommu`,
+    `result_gate`, `run_guest_report`, `gsp_firmware_store`), identical to
+    run-79c.
+  - **Runs 86-96 `[T]` (2026-12-21..22): fetch-address probes and the root
+    cause of the scanout mismatch.** Run-86 repeated the full pattern sweep
+    on the blocklinear `rm` path (bw/rainbow/grayscale/checker/gradient and
+    bottom/bottomrows/gobrows/padmagenta) and still saw bar-boundary zigzag
+    and bottom-edge teeth. Runs 87-90 added within-block `probe_bitK`, whole
+    allocation `addrbitK` (white iff bit K of absolute word N), and x/y
+    stripe isolation (`xstripeN`/`ystripeN`, zoom 1); the output words were
+    not the linear `y*pitch+x` formula. Runs 91-92 switched the base storage
+    to PITCH (`kep_fetch_variant=0`; run-92 passed it at insmod so the
+    bring-up commit itself landed `storage 0x1001700`, pitch field 23 =
+    5888) and painted linearly. Runs 93-95 repeated the absolute `addrbitK`
+    probes on that PITCH surface with `kep_zoom=8` (180x112 source rect
+    magnified 8x so each source pixel is resolvable on camera). Run-95
+    decoded a systematic bit permutation of the fetch word address A for
+    expected word E = y*1472 + x: A bits 0..7 = E 0..7, A bits 8..13 = E
+    bits [12,13,8,9,10,11], A bits 14..17 = E 14..17 (byte bits 10..15
+    rotated by 4); row base words y=0..7 were 0, 5312, 11392, 1344, 7424,
+    12736, 2688, 8768. That is not a spatial offset: it is a memory-kind
+    address swizzle. Root cause found 2026-12-22 `[A]`: `nv_rs_dumb_create`
+    requested `block_linear=1`, so `kms_alloc_memory` allocated the fbdev
+    VRAM with pre-Turing PTE kind `0xfe` (generic block-linear) even when the
+    base surface was programmed MEMORY_LAYOUT_PITCH with the kind-0 ctxdma
+    `0xfb000000`; the kind-0xfe page layout then permutes the linear fetch.
+    Stock parity (`nouveau_display_dumb_create` -> `nouveau_gem_new(...,
+    tile_flags=0)`, kind 0 / mode 0, `nv50_wndw_atomic_check_acquire` PITCH
+    branch) and stock 470's own linear console surface (`storage 0x01001700`,
+    format A8R8G8B8) both use kind-0 linear dumb buffers. Run-96 painted the
+    linear shadow against the blocklinear variant with the uncommitted
+    rm-scatter `fb_dirty` (`nvidia_rs_drm.ko` md5
+    `94cfdd28226cfc7828a1b006ffbae478`) and showed ~16-px vertical stripes
+    and 64-row gradient plateaus, confirming the blocklinear kind mismatch
+    as well. Fix (out for run-97): `nv_rs_dumb_create` allocates linear kind
+    0 (`block_linear=0`, size `PAGE_ALIGN(pitch*height)`, no block-linear
+    footprint pad); `kms_kepler_b1_commit_head` derives PITCH/BLOCKLINEAR,
+    blockh and ctxdma handle from the committed fb's modifier / GEM
+    `block_linear` flag (mirroring `nv50_wndw_atomic_check_acquire`) instead
+    of the removed `kep_fetch_variant` knob; `fb_dirty` is the HEAD full
+    linear shadow flush (the uncommitted rm-scatter hunk was reverted);
+    `gists/fb_tiled_paint.py` no longer crashes on `ruler` under
+    `--layout linear`. Health after run-96 auto-reboot: taint 12801,
+    nouveau bound to `0000:01:00.0`, no D-state tasks.
+  - **Run-97 `[T]` (2026-12-22, rc=0, clean auto-reboot):** the first
+    linear-dumb attempt exposed one more detail: fbdev FBs arrive with
+    `has_modifier == false`, so `commit->fb_modifier` is
+    `DRM_FORMAT_MOD_INVALID` (`0x00ffffffffffffff`), not 0; the fallback branch
+    left `blockh = 4` on a pitch-linear allocation and pushed base storage
+    `0x01001704`. The base channel rejected it (`ch1 stat 0x440c [INVALID_ARG]
+    mthd 0x40c data 0x01001704`), the head never latched (`apply-timeout`,
+    `head 0 flip commit failed (-16)`), and every camera frame was stale/black.
+    Fix: derive `block_linear` from the GEM for both INVALID and absent
+    modifiers and force `blockh = 0` whenever the layout is PITCH. Rerun as
+    run-98.
+  - **Runs 98-106 `[T]` (2026-12-22..23): linear dumb fix, big-page swizzle
+    root cause, and clean full pattern sweep.** Run-98 confirmed the linear
+    kind-0 fbdev allocation lands PITCH storage `0x01001700` (pitch 23) with
+    no base-channel rejection, but scanout still showed wrong bar order and
+    scrambled stripes. Runs 99-104 isolated modifiers/ctxdma kind and probed
+    absolute fetch word bits under `kep_zoom`; run-105 root-caused the
+    permutation `[A]`: the GF119 display ctxdma page field (flags0 bit 6) was
+    LP (0), so Kepler applied its 64 KiB big-page address swizzle inside every
+    page (measured word-address bits 8..13 rotated right by 2: A8=L12,
+    A9=L13, A10=L8, A11=L9, A12=L10, A13=L11; matches UVM
+    `big_page.swizzling`), while our identity-BAR1 VRAM is written
+    unswizzled. Stock 470/nouveau use LP because their BO mappings apply the
+    same big-page swizzle. Fix: set bit 6 (PAGE_SP) on all VRAM display
+    ctxdmas (`NV_KEP_DMA_FLAGS0_VRAM(kind) = ((kind)<<20)|0x49`, matching
+    `NV_KEP_DMA_FLAGS0_VRAM_SP`); fb_dirty is the full linear shadow flush
+    (the unused block-linear GOB scatter branch was dropped). Run-106 full
+    23-pattern sweep (`tmp/runner-run106.sh`, modules md5
+    `d477dbd319ba6a7c12e0ed8ecd8543ea`/`982c2ab9e5997e743dcfb7e90e591dfc`)
+    finished rc=0 and auto-rebooted clean (drv=nouveau, taint 12801, no
+    D-state tasks): all patterns clean -- BW edges straight (edge std <=0.56
+    px, no periodic 16/64/128-px components), xs08/xs16 spacing
+    7.995/16.002 px, ys08/16/32/64 spacing 7.99/15.98/31.96/63.92 px,
+    checkers 0 wrong cells (ch32 0/984; ch16 2/4116 border outliers), bar
+    order WYCGMRBK, rainbow/gradient smooth, bottom magenta band continuous
+    x=420..1780 thickness median 6 px (min 4 max 8) with no teeth, and
+    bottomrows/gobrows/padmagenta free of zig-zag artifacts.
+- **Build env (2026-12-15):** the sandbox's apt repos have no `linux-headers-*`/`linux-kbuild-*` for
+  7.3.4+deb13, so the build tree was copied from mbp113 and now lives **persistently** at
+  `/workspace/tmp/kernbuild/{src,lib}` (its `scripts/` symlink is relative, layout preserved). The
+  amd64 headers' top-level `Makefile` had two baked-in absolute paths (`KBUILD_OUTPUT=` + the common
+  tree `include`), rewritten to the persistent location. `/lib/modules/7.3.4+deb13-amd64/{build,source}`
+  are symlinks into it (volatile path - recreate after a container restart; `validate_all.sh` uses
+  that path). `pahole` v1.30 is required for the BTF link step (installed; cache the .deb in
+  `/workspace/tmp/` - the apt lists die with the container). Build:
+  `make -C /workspace/tmp/kernbuild/src/linux-headers-7.3.4+deb13-amd64 M=/workspace/kernel-open modules`.
+- **Open items (Kepler, recorded, not blocking):** the EDID/mode-source parser bug (panel DTD
+  decodes 2624x176@28Hz vs real 2880x1800@60; `kep_native_timing=1` hardcodes the healthy raster /
+  337.75 MHz); the core-channel `0x610490` bit 31 cosmetic gap after pushes; B4 FECS/GPCCS
+  (`0x409100`/`0x41a100`); panel backlight not DPCD-driven (run-32: writes AUX-ACKed but not
+  latched, no caps; run-33 closed it — `0x00d = 0x01` has no `DISPLAY_CONTROL_CAP` — so it is
+  PWM/VBIOS-side); this sink also never implements `SYMBOL_LOCKED` / `INTERLANE_ALIGN_DONE`
+  (run-33), so those bits must not be used as a training criterion on this panel; the nouveau-side
+  vblank WARN (present every boot, also in run-32's dmesg; unrelated to nvidia_rs).
+- **REA toolchain relocation (2026-12-14):** the container wipe removed `/opt/rea` + `/opt/ghidra`; the
+  toolchain is rebuilt under the persistent workspace — Temurin JDK 25.0.5.1 → `/workspace/toolchain/jdk`,
+  Ghidra 12.2 → `/workspace/ghidra`, Node 22.23.4 + `rea-agents` 7.1.0 →
+  `/workspace/toolchain` (launcher `/workspace/toolchain/rea-mcp`). Everything lives under
+  `/workspace/toolchain`; `/workspace/rea` no longer exists. (The legacy Python venv with
+  `pyghidra` 3.2.0 / `rea-mcp` 0.1.76 was removed 2026-12-16: nothing imported `pyghidra`
+  after the move to `rea-agents`, and its only remaining reference was a gist subprocess.) **`rea-agents` replaces the Python `rea-mcp` as the `rea`
+  MCP server**: 285 tools vs 84, and `.opencode/opencode.json` now launches
+  `/workspace/toolchain/rea-mcp mcp`. Two environment defects fixed on the way: the distribution Node
+  20 is below `rea-agents`' engine bound (the wrapper pins Node 22), and the flattened Ghidra tree had
+  lost every POSIX execute bit, so the provider reported `executable_missing` for the native decompiler
+  until the `#!`/ELF files were `chmod +x` (69 files). Verified end-to-end on the real target:
+  `decompile nv-modeset-kernel.o_binary --procedure 0x283e00` returns the 470 RG-divider pseudo-code.
+  `/toolchain/` is git-excluded; see `rea-projects/README.md`.
+
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
 Sections 0-P and 0-615 below are the branch history (`nv615`, `nv615-renew`, `ada-profiles`); this is how that work

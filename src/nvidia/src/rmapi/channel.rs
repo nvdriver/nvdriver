@@ -41,21 +41,29 @@ use nv_rs_abi::NvStatus;
 pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
+pub const CLASS_CHANNEL_KEPLER_A: u32 = 0xa06f;
+pub const CLASS_CHANNEL_KEPLER_B: u32 = 0xa16f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
+pub const CLASS_COMPUTE_KEPLER: u32 = 0xa0c0;
 pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
 pub const CLASS_COMPUTE_MAXWELL_B: u32 = 0xb1c0;
 pub const CLASS_COMPUTE_PASCAL_A: u32 = 0xc0c0;
 pub const CLASS_COMPUTE_PASCAL_B: u32 = 0xc1c0;
 pub const CLASS_COPY: u32 = 0xc3b5;
+pub const CLASS_COPY_KEPLER: u32 = 0xa0b5;
 pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
 pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
 pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
+pub const CLASS_GRAPHICS_KEPLER: u32 = 0xa097;
 pub const CLASS_TWOD: u32 = 0x902d;
-/// `KEPLER_INLINE_TO_MEMORY_B`: a graphics engine class, as `0x902d` (stock class database, `ENG_GR`).
+/// `KEPLER_INLINE_TO_MEMORY_A` (470 GK107 lists `0xa040`) and
+/// `KEPLER_INLINE_TO_MEMORY_B` (`0xa140`): graphics engine classes, as `0x902d`
+/// (stock class database, `ENG_GR`).
+pub const CLASS_I2M_A: u32 = 0xa040;
 pub const CLASS_I2M: u32 = 0xa140;
 pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
 pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
@@ -71,6 +79,7 @@ pub const fn is_compute_class(class: u32) -> bool {
     matches!(
         class,
         CLASS_COMPUTE
+            | CLASS_COMPUTE_KEPLER
             | CLASS_COMPUTE_MAXWELL_A
             | CLASS_COMPUTE_MAXWELL_B
             | CLASS_COMPUTE_PASCAL_A
@@ -78,27 +87,38 @@ pub const fn is_compute_class(class: u32) -> bool {
     )
 }
 
-/// Compute classes from Pascal (`0xc0c0`/`0xc1c0`) through Blackwell (`0xc3c0..=0xcfc0`):
-/// the MMU-v2 compute classes stock 580.196.07 `_nv041217rm` (`kgrobjSetComputeMmio`) ->
-/// `_nv041180rm` (`kgrobjGetClassType == 3`) gives a DMA-mappable 4 KiB `SMSKED_MESSAGE`
-/// MMIO page. Maxwell (`0xb0c0`/`0xb1c0`) stays excluded until `LiveEngine` supports
+/// Compute classes from Kepler (`0xa0c0`) and Pascal (`0xc0c0`/`0xc1c0`) through Blackwell
+/// (`0xc3c0..=0xcfc0`): the compute classes stock gives a DMA-mappable 4 KiB `SMSKED_MESSAGE`
+/// MMIO page. 470 userspace maps a Kepler `0xa0c0` object this way while creating a Vulkan
+/// device (`[O]` `vkCreateDevice` issues `NV_ESC_RM_MAP_MEMORY_DMA` with `hMemory` = its
+/// `0xa0c0` handle). Maxwell (`0xb0c0`/`0xb1c0`) stays excluded until `LiveEngine` supports
 /// MMU-v1 VRAM mappings (`map_space_vram_with_flags`).
 #[inline]
 pub const fn is_compute_mmio_class(class: u32) -> bool {
-    matches!(class, CLASS_COMPUTE_PASCAL_A | CLASS_COMPUTE_PASCAL_B)
-        || (class & 0xff == 0xc0 && class >= 0xc3c0 && class <= 0xcfc0)
+    matches!(
+        class,
+        CLASS_COMPUTE_KEPLER | CLASS_COMPUTE_PASCAL_A | CLASS_COMPUTE_PASCAL_B
+    ) || (class & 0xff == 0xc0 && class >= 0xc3c0 && class <= 0xcfc0)
 }
 
 #[inline]
 pub const fn is_gr_class(class: u32) -> bool {
-    is_compute_class(class) || matches!(class, CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M)
+    is_compute_class(class)
+        || matches!(
+            class,
+            CLASS_3D_VOLTA | CLASS_GRAPHICS_KEPLER | CLASS_TWOD | CLASS_I2M_A | CLASS_I2M
+        )
 }
 
 #[inline]
 pub const fn is_copy_class(class: u32) -> bool {
     matches!(
         class,
-        CLASS_COPY | CLASS_COPY_MAXWELL | CLASS_COPY_PASCAL_A | CLASS_COPY_PASCAL_B
+        CLASS_COPY
+            | CLASS_COPY_KEPLER
+            | CLASS_COPY_MAXWELL
+            | CLASS_COPY_PASCAL_A
+            | CLASS_COPY_PASCAL_B
     )
 }
 /// Internal classes the constructors allocate themselves: the two graphics context
@@ -113,6 +133,9 @@ pub const CMD_PREEMPT: u32 = 0xa06c_0105;
 pub const CMD_CHANNEL_LIST: u32 = 0x80_170d;
 pub const CMD_SET_CHANNEL_PROPERTIES: u32 = 0x80_170f;
 pub const CMD_CLASS_ENGINE_ID: u32 = 0x906f_0101;
+/// 470.256.02 alias of `0x906f0101` (`_nv028765rm` tail-jumps the channel HAL's
+/// `getClassEngineID` slot, the same operation the 580 handler `_nv039929rm` runs).
+pub const CMD_CLASS_ENGINE_ID_R470: u32 = 0xa06f_0101;
 pub const CMD_CHANNEL_SCHEDULE: u32 = 0xa06f_0103;
 pub const CMD_CHANNEL_BIND: u32 = 0xa06f_0104;
 pub const CMD_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0108;
@@ -139,6 +162,10 @@ pub struct PromoteEntry {
 pub const GROUP_PARAMS: usize = 20;
 pub const SHARE_PARAMS: usize = 12;
 pub const CHANNEL_PARAMS: usize = 368;
+/// 470.256.02 `NV_CHANNEL_ALLOC_PARAMS` is 0x138 bytes: it ends at
+/// `SubProcessID` (+0x12c) and has none of the 580 confidential-compute IV,
+/// nonce or `tpcConfigID` tail (+0x130..+0x170).
+pub const CHANNEL_PARAMS_R470: usize = 0x138;
 
 /// `NV0080_CTRL_FIFO_GET_CHANNELLIST_INVALID_CHANNEL`.
 pub const INVALID_CHANNEL: u32 = 0xffff_ffff;
@@ -229,6 +256,10 @@ pub const ENGDESC_GR0: u32 = 0xd334_df00;
 pub const ENGDESC_COPY: u32 = 0x793c_eb00;
 pub const ENGDESC_NVDEC: u32 = 0x8f99_e100;
 pub const ENGDESC_NVENC: u32 = 0xe97b_6c00;
+/// `ENG_SW`: a software channel child such as `GF100_DISP_SW` (0x9072).
+pub const ENGDESC_SW: u32 = 0x95a6_f500;
+/// `NV2080_ENGINE_TYPE_SW`, as `0x906f0101` reports for a software child.
+pub const ENGINE_SW: u32 = 0x22;
 /// `NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN`: the default of
 /// `KernelChannel+0x38c`.
 pub const NOTIFY_WORK_SUBMIT_TOKEN: u32 = 1;
@@ -336,6 +367,21 @@ pub trait Engine {
     /// made. Precondition for `true`: level 6 (KernelFifo and OBJFIFO loaded: CHID
     /// manager, engine table, runlist buffers, scheduling enabled).
     fn present(&self, gpu: u32) -> bool;
+
+    /// Notifies the engine that a DMA mapping now covers `[va, va + length)` backed by
+    /// `backing` at `offset` within that backing (`SD-1951f` synthetic Kepler execution).
+    fn kepler_dma_map(
+        &mut self,
+        _gpu: u32,
+        _va: u64,
+        _length: u64,
+        _offset: u64,
+        _backing: Backing,
+    ) {
+    }
+
+    /// Notifies the engine that the DMA mapping of `[va, va + length)` was removed.
+    fn kepler_dma_unmap(&mut self, _gpu: u32, _va: u64, _length: u64) {}
 
     /// The ids of the kernel channels and groups alive on the GPU
     /// (`kfifoChidMgrAllocChid_IMPL` isolation domain HOST_KERNEL; group bitmap
@@ -2312,6 +2358,9 @@ pub struct Object {
     pub engine_descriptor: u32,
     /// The NV2080 engine type 0x906f0101 reports.
     pub engine: u32,
+    /// Unique 16-bit class id of an `ENG_SW` child within its channel
+    /// (`pObject->classID` / `KernelChannel+0x2f8 nextObjectClassID`); 0 otherwise.
+    pub class_id: u16,
     /// Names this object for as long as the driver is loaded: its handle can be used again.
     pub serial: u64,
 }
@@ -2478,10 +2527,20 @@ impl<A: RmAlloc> Default for Table<A> {
     }
 }
 
-/// `NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS` (3 bytes): bEnable, bSkipSubmit, bSkipEnable.
+/// `NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS`: bEnable and bSkipSubmit, plus bSkipEnable in
+/// the 3-byte 580/620 layout. 470.256.02 sends only the 2-byte `{ bEnable, bSkipSubmit }`
+/// form (the 470 export table gives `param_size = 2` for `0xa06f0103`); its missing
+/// bSkipEnable is treated as false.
 fn schedule_param_values(params: &[u8]) -> Option<(bool, bool, bool)> {
-    let bytes = params.first_chunk::<3>()?;
-    Some((bytes[0] != 0, bytes[1] != 0, bytes[2] != 0))
+    let r470 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470;
+    let min = if r470 { 2 } else { 3 };
+    if params.len() < min {
+        return None;
+    }
+    let enable = params[0] != 0;
+    let skip_submit = params[1] != 0;
+    let skip_enable = params.len() >= 3 && params[2] != 0;
+    Some((enable, skip_submit, skip_enable))
 }
 
 fn word(params: &[u8], offset: usize) -> u32 {
@@ -2943,7 +3002,12 @@ impl<A: RmAlloc> Table<A> {
         request: &GroupRequest,
     ) -> NvStatus {
         let params = request.params;
-        if params.len() < GROUP_PARAMS {
+        let min_params = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+            16
+        } else {
+            GROUP_PARAMS
+        };
+        if params.len() < min_params {
             return status::INVALID_ARGUMENT;
         }
         let (space_handle, engine_type) = (word(params, 8), word(params, 12));
@@ -3287,7 +3351,12 @@ impl<A: RmAlloc> Table<A> {
         owner_of: &dyn Fn(u32) -> Option<u64>,
         request: &mut ChannelRequest,
     ) -> NvStatus {
-        if request.params.len() < CHANNEL_PARAMS {
+        let min_params = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+            CHANNEL_PARAMS_R470
+        } else {
+            CHANNEL_PARAMS
+        };
+        if request.params.len() < min_params {
             return status::INVALID_ARGUMENT;
         }
         let flags = word(request.params, 0x14);
@@ -3331,7 +3400,8 @@ impl<A: RmAlloc> Table<A> {
             let mut group_params = [0u8; GROUP_PARAMS];
             put(&mut group_params, 0, error);
             put(&mut group_params, 8, space_handle);
-            put(&mut group_params, 12, word(request.params, 0x16c));
+            // `NV_CHANNEL_ALLOC_PARAMS::engineType` is at +0x80 in 470 and 580.
+            put(&mut group_params, 12, word(request.params, 0x80));
             let result = self.group_alloc(
                 engine,
                 resolver,
@@ -3387,7 +3457,7 @@ impl<A: RmAlloc> Table<A> {
         // or modifying any channel/runlist state: Pascal's has six bits, and
         // GM107's `NV_RAMRL_ENTRY_TSG_LENGTH_MAX` is 0x20.
         let max_members = match request.class {
-            CLASS_CHANNEL_MAXWELL => 32,
+            CLASS_CHANNEL_KEPLER_A | CLASS_CHANNEL_KEPLER_B | CLASS_CHANNEL_MAXWELL => 32,
             CLASS_CHANNEL_PASCAL => 63,
             _ => MAX_GROUP_CHANNELS,
         };
@@ -3553,7 +3623,13 @@ impl<A: RmAlloc> Table<A> {
         let mut pascal_bar1_userd = false;
         let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) =
             if userd_memory == 0 {
-                if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+                if matches!(
+                    request.class,
+                    CLASS_CHANNEL_KEPLER_A
+                        | CLASS_CHANNEL_KEPLER_B
+                        | CLASS_CHANNEL_MAXWELL
+                        | CLASS_CHANNEL_PASCAL
+                ) {
                     let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
                     let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
                         match engine.pascal_userd_slot(request.gpu, id) {
@@ -3661,12 +3737,23 @@ impl<A: RmAlloc> Table<A> {
                     }
                 }
             };
-        if pascal_bar1_userd
+        let internal_block_empty = userd_memory == 0
             && !self.channels.iter().flatten().any(|channel| {
                 channel.gpu == request.gpu && channel.id / CHID_BLOCK == id / CHID_BLOCK
-            })
-        {
-            let cleared = engine.clear_pascal_userd_block(request.gpu, userd);
+            });
+        if pascal_bar1_userd {
+            if internal_block_empty {
+                let cleared = engine.clear_pascal_userd_block(request.gpu, userd);
+                if cleared != status::OK {
+                    cleanup_rm_group(self, engine);
+                    return cleared;
+                }
+            }
+        } else if internal_block_empty && userd_aperture == Aperture::Video {
+            // A fresh 4 KiB USERD block may be mapped as a whole page and reused
+            // by a new owner: clear it before any slot in it is exposed. Per-slot
+            // clearing still runs in build_channel.
+            let cleared = engine.userd_clear(request.gpu, userd & !0xfff, 0x1000);
             if cleared != status::OK {
                 cleanup_rm_group(self, engine);
                 return cleared;
@@ -3813,8 +3900,14 @@ impl<A: RmAlloc> Table<A> {
         }
         put(request.params, 0x84, cid);
         // Reserved output fields: hPhysChannelGroup, internalFlags, the two notifier
-        // descriptors, ProcessID, SubProcessID and the confidential-compute words.
-        for byte in request.params[0xf0..0x168].iter_mut() {
+        // descriptors, ProcessID and SubProcessID. 470 ends at +0x138, so its tail
+        // stops before the 580 confidential-compute words.
+        let zero_end = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+            0x130
+        } else {
+            0x168
+        };
+        for byte in request.params[0xf0..zero_end].iter_mut() {
             *byte = core::hint::black_box(0);
         }
         status::OK
@@ -4191,6 +4284,52 @@ impl<A: RmAlloc> Table<A> {
         status::OK
     }
 
+    /// The lowest nonzero class id unused by an `ENG_SW` child of `channel`.
+    fn next_sw_class_id(&self, client: u32, channel: u32) -> Option<u16> {
+        // The slab holds at most `OBJECTS` live objects, so the lowest unused
+        // candidate is at most `OBJECTS + 1`; one pass marks all used ids in
+        // that range instead of rescanning the slab for every candidate.
+        const WORDS: usize = OBJECTS.div_ceil(64) + 1;
+        let limit = WORDS * 64;
+        // `black_box`: a constant array initializer becomes a memset libcall.
+        let zero = core::hint::black_box(0u64);
+        let mut used = [zero; WORDS];
+        for object in self.objects.iter().flatten() {
+            if object.client == client
+                && object.channel == channel
+                && object.engine_descriptor == ENGDESC_SW
+                && object.class_id != 0
+                && usize::from(object.class_id) < limit
+            {
+                let id = usize::from(object.class_id);
+                used[id / 64] |= 1u64 << (id % 64);
+            }
+        }
+        let mut candidate = 1usize;
+        while candidate < limit {
+            if used[candidate / 64] & (1u64 << (candidate % 64)) == 0 {
+                return Some(candidate as u16);
+            }
+            candidate += 1;
+        }
+        // Only reachable if the slab capacity grows past OBJECTS; keep the
+        // same lowest-unused and exhaustion behavior.
+        let mut candidate = limit as u32;
+        while candidate <= u32::from(u16::MAX) {
+            let used = self.objects.iter().flatten().any(|object| {
+                object.client == client
+                    && object.channel == channel
+                    && object.engine_descriptor == ENGDESC_SW
+                    && u32::from(object.class_id) == candidate
+            });
+            if !used {
+                return Some(candidate as u16);
+            }
+            candidate += 1;
+        }
+        None
+    }
+
     /// 0xc3c0 and 0xc3b5: `chandesConstruct_IMPL`, then the class constructor.
     #[inline(never)]
     pub fn object_alloc(
@@ -4237,6 +4376,11 @@ impl<A: RmAlloc> Table<A> {
             // Without full parameters the class is looked up by its id alone
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
+            c if c == crate::rmapi::gpu::CLASS_GF100_DISP_SF_USER
+                && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 =>
+            {
+                (ENGDESC_SW, ENGINE_SW)
+            }
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
             CLASS_NVDEC_GM107 | CLASS_NVDEC_GP100 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
@@ -4277,24 +4421,41 @@ impl<A: RmAlloc> Table<A> {
         ) {
             return status::NOT_SUPPORTED;
         }
-        // kfifoRunlistSetIdByEngine.
-        let Some(runlist) = engine.engine_runlist(ch_gpu, engine_type) else {
-            return status::INVALID_ARGUMENT;
+        let sw_child = descriptor == ENGDESC_SW;
+        let class_id = if sw_child {
+            // kchannelRegisterChild: nextObjectClassID starts at 0 and is incremented for
+            // each ENG_SW child until a value unused by a live child of this channel is found.
+            let Some(class_id) = self.next_sw_class_id(request.client, request.parent) else {
+                return status::INSUFFICIENT_RESOURCES;
+            };
+            class_id
+        } else {
+            0
         };
-        // A group in subcontext mode (!legacy) only accepts engines on the graphics runlist.
-        if self
-            .group(request.client, ch_group)
-            .is_some_and(|group| !group.legacy)
-            && engine.engine_runlist(ch_gpu, ENGINE_GR0) != Some(runlist)
-        {
-            return status::INVALID_ARGUMENT;
+        let mut runlist = 0;
+        if !sw_child {
+            // kfifoRunlistSetIdByEngine.
+            let Some(found) = engine.engine_runlist(ch_gpu, engine_type) else {
+                return status::INVALID_ARGUMENT;
+            };
+            runlist = found;
+            // A group in subcontext mode (!legacy) only accepts engines on the graphics runlist.
+            if self
+                .group(request.client, ch_group)
+                .is_some_and(|group| !group.legacy)
+                && engine.engine_runlist(ch_gpu, ENGINE_GR0) != Some(runlist)
+            {
+                return status::INVALID_ARGUMENT;
+            }
         }
         let Some(slot_idx) = self.objects.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
-        let result = self.set_runlist(request.client, request.parent, runlist);
-        if result != status::OK {
-            return result;
+        if !sw_child {
+            let result = self.set_runlist(request.client, request.parent, runlist);
+            if result != status::OK {
+                return result;
+            }
         }
         if is_gr_class(request.class) {
             let Some(group) = self.group(request.client, ch_group) else {
@@ -4329,7 +4490,7 @@ impl<A: RmAlloc> Table<A> {
             if result != status::OK {
                 return result;
             }
-        } else if request.class == CLASS_NVDEC || request.class == CLASS_NVENC {
+        } else if !sw_child && (request.class == CLASS_NVDEC || request.class == CLASS_NVENC) {
             let result =
                 engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
             if result != status::OK {
@@ -4344,6 +4505,7 @@ impl<A: RmAlloc> Table<A> {
             class: request.class,
             engine_descriptor: descriptor,
             engine: engine_type,
+            class_id,
             serial: self.object_serial,
         });
         status::OK
@@ -5606,7 +5768,14 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::OBJECT_NOT_FOUND;
         };
-        put(params, 4, object.class);
+        // kchannelGetClassEngineID_GM107: for ENG_SW children the SET_OBJECT class field is
+        // the per-channel software class id, while classID stays the external class id.
+        let class_engine_id = if object.engine_descriptor == ENGDESC_SW {
+            u32::from(object.class_id)
+        } else {
+            object.class & 0xffff
+        };
+        put(params, 4, class_engine_id);
         put(params, 8, object.class);
         put(params, 12, object.engine);
         status::OK
@@ -7476,6 +7645,30 @@ mod unit_tests {
         fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> NvStatus {
             status::OK
         }
+    }
+
+    #[test]
+    fn software_child_class_ids_skip_occupied_ids_and_wrap_past_65535() {
+        let mut table = Table::new();
+        let insert = |table: &mut Table, handle: u32, class_id: u16| {
+            let slot = table.objects.alloc_slot().expect("object slot");
+            table.objects[slot] = Some(Object {
+                client: 1,
+                handle,
+                channel: 2,
+                class: crate::rmapi::gpu::CLASS_GF100_DISP_SF_USER,
+                engine_descriptor: ENGDESC_SW,
+                engine: ENGINE_SW,
+                class_id,
+                serial: u64::from(handle),
+            });
+        };
+        insert(&mut table, 3, u16::MAX);
+        assert_eq!(table.next_sw_class_id(1, 2), Some(1));
+        insert(&mut table, 4, 1);
+        assert_eq!(table.next_sw_class_id(1, 2), Some(2));
+        insert(&mut table, 5, 2);
+        assert_eq!(table.next_sw_class_id(1, 2), Some(3));
     }
 
     #[test]

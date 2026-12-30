@@ -524,6 +524,48 @@ pub fn one_fb_region(params: &mut [u8], first: u64, last: u64, performance: u32)
     status::OK
 }
 
+/// `0x20801320` (`FB_GET_FB_REGION_INFO`, 776 B) on GK107 under R470: `_nv038785rm`
+/// uses the 470 48-byte entry layout (base, limit, reserved, performance, flags,
+/// 16 blacklist bytes; the last byte of each entry is left untouched) [O on GK107M].
+#[inline(never)]
+pub fn fb_region_info_470(params: &mut [u8], last: u64, performance: u32) -> NvStatus {
+    if params.len() < 0x308 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put_u32(params, 0, 1);
+    for (index, entry) in params[8..0x308]
+        .as_chunks_mut::<0x30>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let used = index == 0;
+        put_u64(entry, 0, 0);
+        put_u64(entry, 8, if used { last } else { 0 });
+        put_u64(entry, 0x10, 0);
+        put_u32(entry, 0x18, if used { performance } else { 0 });
+        entry[0x1c] = u8::from(used);
+        entry[0x1d] = u8::from(used);
+        entry[0x1e] = 0;
+        fill_slice(&mut entry[0x1f..0x2f], u8::from(!used));
+    }
+    status::OK
+}
+
+/// `0x20801206` (`GR_GET_ZCULL_INFO`, 40 B) on GK107 under R470: `_nv039055rm` copies
+/// the 40-byte per-chip ZCULL record from the graphics static info table [O on GK107M].
+#[inline(never)]
+pub fn gr_1206_gk107(params: &mut [u8]) -> NvStatus {
+    const ZCULL_INFO: [u32; 10] = [32, 32, 1024, 2048, 32, 128, 768, 16, 32, 64];
+    if params.len() < ZCULL_INFO.len() * 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    for (i, &value) in ZCULL_INFO.iter().enumerate() {
+        put_u32(params, i * 4, value);
+    }
+    status::OK
+}
+
 /// `0x20802503` (`_nv057605rm`): `u32@0 > 0x100` -> `INVALID_PARAM_STRUCT`, `0` -> `OK`,
 /// else checks entries for non-zero -> `INVALID_ARGUMENT`.
 #[inline(never)]

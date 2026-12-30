@@ -94,6 +94,7 @@ struct nv_rs_kms_pb {
 struct nv_rs_kms_gpu_caps {
     u32 core_channel_class;
     u32 cursor_channel_class;
+    u32 disp_class;
 };
 
 struct nv_rs_kms_head_state {
@@ -114,6 +115,9 @@ struct nv_rs_kms_device {
     u32 num_heads;
     struct nv_rs_kms_gpu_caps caps;
     struct nv_rs_kms_head_state heads[4];
+    bool kep_b1_ready;
+    u8 *kep_bar0;
+    bool kep_head_submitted[4];
 };
 
 static struct nv_rs_kms_device g_dev;

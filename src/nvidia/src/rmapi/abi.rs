@@ -25,6 +25,8 @@ use crate::rmapi::control_table::{ControlMethod, ANCESTORS, METHODS};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Abi {
     R580,
+    /// The 470.256.02 legacy-RM interface used by pre-GSP Kepler cards.
+    R470,
     /// A GMCAPI-generation release: the active driver profile's interface.
     Gmc,
 }
@@ -53,6 +55,8 @@ pub fn current() -> Abi {
     }
     if crate::profile::active().is_some() {
         Abi::Gmc
+    } else if crate::rmapi::client::active_driver_is_r470() {
+        Abi::R470
     } else {
         Abi::R580
     }
@@ -85,9 +89,23 @@ pub const IDENTITY_580: Identity = Identity {
     official_changelist: crate::rmapi::client::CHANGELIST,
 };
 
+/// 470.256.02 identity (`_nv014814rm`): version, release, branch, title and changelist.
+pub const IDENTITY_470: Identity = Identity {
+    driver_version: b"470.256.02",
+    driver_version_z: b"470.256.02\0",
+    version: b"rel/gpu_drv/r470/r475_06-1708",
+    version_z: b"rel/gpu_drv/r470/r475_06-1708\0",
+    branch: b"r475_06",
+    title: b"Private r475_06 rel/gpu_drv/r470/r475_06-1708 unknown",
+    title_z: b"Private r475_06 rel/gpu_drv/r470/r475_06-1708 unknown\0",
+    changelist: 0x020a_7587,
+    official_changelist: 0x020a_7587,
+};
+
 pub fn identity(abi: Abi) -> &'static Identity {
     match abi {
         Abi::R580 => &IDENTITY_580,
+        Abi::R470 => &IDENTITY_470,
         Abi::Gmc => &crate::profile::current().identity,
     }
 }
@@ -110,6 +128,12 @@ pub fn tables(abi: Abi) -> Tables {
             extra: crate::rmapi::server::OPEN_RM_DISP_METHODS,
             ancestors: &ANCESTORS,
             resources: &resources::RESOURCES,
+        },
+        Abi::R470 => Tables {
+            methods: &crate::rmapi::kepler470_control::METHODS,
+            extra: &[],
+            ancestors: &crate::rmapi::kepler470_control::ANCESTORS,
+            resources: &crate::rmapi::kepler470_resources::RESOURCES,
         },
         Abi::Gmc => {
             let t = &crate::profile::current().tables;
@@ -143,6 +167,7 @@ pub fn gr_info_max_size() -> usize {
 pub fn gr_info_max_size_in(abi: Abi) -> usize {
     match abi {
         Abi::R580 => 0x3a,
+        Abi::R470 => 0x30,
         Abi::Gmc => crate::profile::current().layout.rm.gr_info_max_size as usize,
     }
 }
@@ -151,7 +176,7 @@ pub fn gr_info_max_size_in(abi: Abi) -> usize {
 /// GMCAPI release (0x48 in 615.71.09).
 pub fn gpu_info_max_list_size() -> usize {
     match current() {
-        Abi::R580 => 0x46,
+        Abi::R580 | Abi::R470 => 0x46,
         Abi::Gmc => crate::profile::current().layout.rm.gpu_info_max_list_size as usize,
     }
 }
@@ -196,6 +221,7 @@ pub const fn control_list_refused(
 pub const fn dp_get_caps_param_size(abi: Abi) -> u32 {
     match abi {
         Abi::R580 => 60,
+        Abi::R470 => 52,
         Abi::Gmc => 64,
     }
 }
@@ -205,7 +231,7 @@ pub const fn dp_get_caps_param_size(abi: Abi) -> u32 {
 /// (`620.73.04` `ctrl0073system.h:664-670`, which appended `staleSorIndex`).
 pub const fn system_get_active_param_size(abi: Abi) -> u32 {
     match abi {
-        Abi::R580 => 16,
+        Abi::R580 | Abi::R470 => 16,
         Abi::Gmc => 20,
     }
 }
@@ -226,6 +252,7 @@ pub fn parameter_size_in(
 ) -> Result<u32, nv_rs_abi::NvStatus> {
     match abi {
         Abi::R580 => resources::parameter_size(class, pointer_nonnull),
+        Abi::R470 => kepler470_parameter_size(class, pointer_nonnull),
         Abi::Gmc => {
             let desc = resource_in(abi, class).ok_or(nv_rs_abi::NvStatus::INVALID_CLASS)?;
             if desc.required && !pointer_nonnull {
@@ -238,6 +265,26 @@ pub fn parameter_size_in(
             })
         }
     }
+}
+
+/// The 470 allocation parameter size of `class`: its resource descriptor's size and
+/// required-pointer policy (same rules as [`resources::parameter_size`]).
+pub fn kepler470_parameter_size(
+    class: u32,
+    pointer_nonnull: bool,
+) -> Result<u32, nv_rs_abi::NvStatus> {
+    let desc = crate::rmapi::kepler470_resources::RESOURCES
+        .iter()
+        .find(|r| r.class == class)
+        .ok_or(nv_rs_abi::NvStatus::INVALID_CLASS)?;
+    if desc.required && !pointer_nonnull {
+        return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(if desc.required || pointer_nonnull {
+        desc.parameter_size
+    } else {
+        0
+    })
 }
 
 /// `RM_GSS_LEGACY_MASK` / `RM_GSS_LEGACY_MASK_PRIVILEGED` (interface/deprecated/rmapi_deprecated.h).
@@ -313,7 +360,7 @@ pub fn binary_api(abi: Abi, class: u32) -> Option<bool> {
 /// here, not a proof of an equal layout.
 pub fn native_body_applies(abi: Abi, cmd: u32, size: u32) -> bool {
     match abi {
-        Abi::R580 => true,
+        Abi::R580 | Abi::R470 => true,
         // a GSS-legacy command is GSP-RM's alone in the 615 RM; never a 580 body.
         // `0x2080_01a3` (`GET_GPU_FABRIC_PROBE_INFO`, flags 0x118, CPU-RM local) grew from 56 to
         // 320 bytes in 615/620/621, keeping `NvU8 state` at offset 0 where `0` is `UNSUPPORTED`

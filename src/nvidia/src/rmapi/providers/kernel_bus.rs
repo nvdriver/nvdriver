@@ -14,7 +14,7 @@ const CAP_EXPLICIT_CACHE_FLUSH: u8 = 0x40;
 const CAP_CPU_WRITE_WAR: u8 = 0x20;
 const VENDOR_NVIDIA: u16 = 0x10de;
 
-/// The chipset inputs: the first host bridge of the machine.
+/// The chipset inputs: the chipset (ISA/LPC bridge) and first host bridge of the machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chipset {
     /// Chipset object +0x6a.
@@ -22,6 +22,13 @@ pub struct Chipset {
     /// Chipset object +0xaa and +0xa8: PCI vendor and device id of the first host bridge.
     pub bridge_vendor: u16,
     pub bridge_device: u16,
+    /// PCI IDs of the chipset (ISA/LPC bridge), its subsystem, and the host bridge subsystem.
+    pub vendor: u16,
+    pub device: u16,
+    pub subsystem_vendor: u16,
+    pub subsystem_device: u16,
+    pub bridge_subsystem_vendor: u16,
+    pub bridge_subsystem_device: u16,
 }
 
 impl Chipset {
@@ -31,6 +38,12 @@ impl Chipset {
             io_coherent: true,
             bridge_vendor: 0,
             bridge_device: 0,
+            vendor: 0xffff,
+            device: 0xffff,
+            subsystem_vendor: 0xffff,
+            subsystem_device: 0xffff,
+            bridge_subsystem_vendor: 0xffff,
+            bridge_subsystem_device: 0xffff,
         }
     }
 }
@@ -64,6 +77,7 @@ mod tests {
             io_coherent: true,
             bridge_vendor: 0x8086,
             bridge_device: 0x800,
+            ..Chipset::new()
         };
         assert_eq!(host_caps(&chipset, true), [0, 0, 0]);
         assert_eq!(host_caps(&Chipset::new(), false), [0, 0, 0]);

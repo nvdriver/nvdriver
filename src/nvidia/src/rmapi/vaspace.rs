@@ -220,7 +220,14 @@ pub fn construct(
     format: MmuFormat,
     default_big: u32,
 ) -> Result<Constructed, NvStatus> {
-    if params.len() < PARAMS_BYTES {
+    // 470.256.02's `NV_VASPACE_ALLOCATION_PARAMETERS` is 48 bytes (no `pasid` at +48);
+    // the fields read here end at `vaBase` (+40..48).
+    let min_params = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+        PARAMS_BYTES - 8
+    } else {
+        PARAMS_BYTES
+    };
+    if params.len() < min_params {
         return Err(status::INVALID_ARGUMENT);
     }
     let (index, flags) = (word(params, 0), word(params, 4));
@@ -291,7 +298,14 @@ pub fn construct(
         _ => return Err(status::INVALID_STATE),
     };
     put_quad(params, 40, space.start);
-    put_quad(params, 8, space.size());
+    // 470.256.02's VaSpaceApi constructor writes `vaSize = vasLimit + 1` (the limit
+    // getter at +0xb0 plus one), not the span from `vasStart`; 580 writes the span.
+    let size = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+        space.limit.wrapping_add(1)
+    } else {
+        space.size()
+    };
+    put_quad(params, 8, size);
     Ok(bound)
 }
 
@@ -476,6 +490,42 @@ mod tests {
         put_quad(&mut params, 40, base);
         params
     }
+    /// 470.256.02's `NV_VASPACE_ALLOCATION_PARAMETERS` stops at `vaBase` (48 bytes);
+    /// 580's block has `pasid` at +48 and keeps the 56-byte minimum.
+    #[test]
+    fn r470_vaspaces_are_48_bytes_and_580_requires_56() {
+        use crate::rmapi::abi::{self, Abi};
+        let mut short = [0u8; 48];
+        put(&mut short, 0, 0);
+        put(&mut short, 4, 0);
+        put_quad(&mut short, 40, 0x1000);
+        abi::set_thread_override(Some(Abi::R470));
+        let r470 = construct(&mut short, 2, None, MmuFormat::Ver1, BIG_PAGE_128K);
+        abi::set_thread_override(Some(Abi::R580));
+        let r580_short = construct(&mut short, 2, None, MmuFormat::Ver1, BIG_PAGE_128K);
+        abi::set_thread_override(None);
+        assert!(matches!(r470, Ok(Constructed::New(_))));
+        assert_eq!(r580_short.err(), Some(status::INVALID_ARGUMENT));
+    }
+
+    #[test]
+    fn r470_vaspaces_report_limit_plus_one_as_size() {
+        use crate::rmapi::abi::{self, Abi};
+        abi::set_thread_override(Some(Abi::R470));
+        for flags in [0u32, FLAG_EXTERNALLY_OWNED] {
+            let mut params = block(0, flags, 0, 0x500_0000);
+            let Ok(Constructed::New(space)) =
+                construct(&mut params, 2, None, MmuFormat::Ver1, BIG_PAGE_128K)
+            else {
+                panic!("refused");
+            };
+            assert_eq!(space.start, 0x500_0000);
+            assert_eq!(space.limit, 0xff_ffff_ffff);
+            assert_eq!(quad(&params, 8), 0x100_0000_0000);
+        }
+        abi::set_thread_override(None);
+    }
+
     #[test]
     fn workload_address_spaces() {
         // The channel space: externally owned with page faulting, base 0x1000.

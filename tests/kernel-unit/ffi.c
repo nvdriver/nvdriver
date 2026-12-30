@@ -307,6 +307,33 @@ u64 nv_rs_clock_monotonic_ns(void)
 /* Host stand-in for clock_adapter.c: one 4 ms tick (HZ=250), the same order as a kernel jiffy. */
 u64 nv_rs_clock_tick_resolution_ns(void) { return 4000000; }
 
+/* No live GPU node in the kernel-unit host harness: the Kepler PRAMIN scrub
+ * provider fails closed with INVALID_STATE. The fixtures run serially. */
+struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get(u32 gpu_id)
+{
+    (void)gpu_id;
+    return NULL;
+}
+
+struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get_exact(u32 gpu_id, unsigned int generation)
+{
+    (void)gpu_id;
+    (void)generation;
+    return NULL;
+}
+
+int nv_rs_rmapi_kepler_generation(u32 gpu_id, unsigned int *out_generation)
+{
+    (void)gpu_id;
+    if (out_generation)
+        *out_generation = 0;
+    return 0;
+}
+
+void nv_rs_rmapi_kepler_scrub_lock(void) {}
+void nv_rs_rmapi_kepler_scrub_unlock(void) {}
+void nv_rs_kepler_stub_kick(void) {}
+
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
     void *p = NULL;
@@ -640,6 +667,18 @@ u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu, u64 token, u64 offset, u64 *v
     (void)offset;
     need_fake_sem("nv_rs_rmapi_os_kernel_read_u64_status");
     *value = fake_sem_value;
+    return 0;
+}
+u32 nv_rs_rmapi_os_scan_rustmark(u64 token, u64 offset, u64 length, u64 *offs_out,
+                                 u32 max_outs, u32 *words_out, u32 *best_time_out)
+{
+    (void)token;
+    (void)offset;
+    (void)length;
+    (void)offs_out;
+    (void)max_outs;
+    (void)words_out;
+    (void)best_time_out;
     return 0;
 }
 u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes, size_t length)

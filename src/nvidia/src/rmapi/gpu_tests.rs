@@ -146,6 +146,18 @@ fn alloc_for_client(
     class: u32,
     params: &[u8],
 ) -> (u32, u32) {
+    let (status, handle, _) = alloc_for_client_with_reply(node, who, client, parent, class, params);
+    (status, handle)
+}
+
+fn alloc_for_client_with_reply(
+    node: &mut Node,
+    who: &Caller,
+    client: u32,
+    parent: u32,
+    class: u32,
+    params: &[u8],
+) -> (u32, u32, Vec<u8>) {
     let mut request = [0u8; 0x30];
     request[0..4].copy_from_slice(&client.to_le_bytes());
     request[4..8].copy_from_slice(&parent.to_le_bytes());
@@ -156,9 +168,10 @@ fn alloc_for_client(
         escape: escape::RM_ALLOC,
         control_node: true,
     };
-    let (result, top) = escape_call(node, &call, &request, &mut params.to_vec());
+    let mut reply = params.to_vec();
+    let (result, top) = escape_call(node, &call, &request, &mut reply);
     assert_eq!(result, 0);
-    (word(&top, 40), word(&top, 8))
+    (word(&top, 40), word(&top, 8), reply)
 }
 
 fn device_block(client: u32) -> [u8; 56] {
@@ -803,8 +816,33 @@ const V1_BIG_128K: BigPageCaps = (
 ///
 /// The big page size of a space that names none differs inside the family. GM20x keeps
 /// 64 KiB (not measured on silicon; its instance block selects the size per space,
-/// `ChipProfile::supports_per_vas_big_page`). GM10x is in
-/// `gm10x_spaces_that_name_no_big_page_get_128k`.
+/// `ChipProfile::supports_per_vas_big_page`). GK107 stock answers 128 KiB like GM10x.
+#[test]
+fn kepler_gk107_va_spaces_match_stock() {
+    let replies = va_replies(0x0e72_90a2, 0x0fe9);
+    assert_eq!(
+        replies.default_caps,
+        (
+            40,
+            27,
+            [0x2000, 0x800_0000, 0x4_0000, 0x800_0000],
+            0x2_0000,
+            0x2_1000
+        )
+    );
+    assert_eq!(
+        replies.big_page_caps,
+        [
+            V1_BIG_128K,
+            V1_BIG_128K,
+            V1_BIG_128K,
+            V1_BIG_64K,
+            V1_BIG_128K
+        ]
+    );
+}
+
+/// Base big page rule regression for Maxwell chips and GM10x.
 #[test]
 fn maxwell_va_spaces_are_40_bits_wide() {
     for (boot0, device_id, default_big) in [
@@ -1014,6 +1052,7 @@ fn gm10x_spaces_that_name_no_big_page_get_128k() {
 fn default_big_page_follows_the_per_space_big_page_profile() {
     use crate::gpu::legacy_hal::chip::profile_for_arch_impl;
     for (boot0, device_id) in [
+        (0x0e72_90a2u32, 0x0fe9u16), // GK107M
         (0x1170_00a2u32, 0x1380u16),
         (0x1180_00a1, 0x1340),
         (0x1200_00a1, 0x17c8),
@@ -9951,8 +9990,9 @@ fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
         Some((0x0003_f000_0000, 0x0003_f0f1_ffff))
     );
 
-    // 2. 3-tier VRAM sizing: Maxwell (sum of per-FBPA CSTATUS 0x11020c + i * 0x1000, NOT the
-    //    broadcast 0x10f20c), Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
+    // 2. Tiered VRAM sizing: Kepler (sum of per-FBPA CSTATUS 0x11020c + i * 0x1000 over the
+    //    PTOP NUM_FBPAS partitions), Maxwell (same sum, NOT the broadcast 0x10f20c),
+    //    Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
     assert_eq!(
         read_vram_bytes_for_family(ArchFamily::Maxwell2, |r| {
             Some(match r {
@@ -12779,6 +12819,38 @@ fn kernel_event_callbacks_0x78_and_0x7e_require_kernel_caller_and_allow_disp_com
     assert_eq!(rec78.class, 0x78);
     assert_eq!(rec78.callback_fn, 0xffff_ffff_c002_0000);
     assert_eq!(rec78.callback_arg, 0);
+
+    // 4. Under R470 the kernel modeset hotplug event still allocates the 24-byte block:
+    // reading the 32-byte layout's data pointer at +0x18 must not index past its end.
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let mut r470_ex = [0u8; 24];
+    r470_ex[0..4].copy_from_slice(&kclient.to_le_bytes());
+    r470_ex[8..12].copy_from_slice(&0x7eu32.to_le_bytes());
+    r470_ex[12..16].copy_from_slice(&0x70u32.to_le_bytes());
+    r470_ex[16..24].copy_from_slice(&os.ex_ptr.to_le_bytes());
+    assert_eq!(
+        alloc64(
+            &mut node,
+            &mut os,
+            kcaller,
+            kclient,
+            0x73,
+            0x9004,
+            0x05,
+            &mut r470_ex,
+            &mut writes
+        ),
+        0
+    );
+    let r470_rec = node
+        .classes
+        .events
+        .event(kclient, 0x9004)
+        .expect("R470 24-byte 0x7e registered");
+    assert_eq!(r470_rec.class, 0x7e);
+    assert_eq!(r470_rec.callback_fn, os.func);
+    assert_eq!(r470_rec.callback_arg, os.arg);
+    crate::rmapi::abi::set_thread_override(None);
 }
 
 /// A CPU-only callback reservation (`NV9010_VBLANK_CALLBACK`) takes no children: a kernel callback event (`0x78`),
@@ -30045,6 +30117,102 @@ mod pr10_tests {
             u64::from_le_bytes(user_top[32..40].try_into().unwrap()),
             0x1_0fff_ffffu64 - 0x1000_0000
         );
+    }
+
+    #[test]
+    fn r470_memory_allocs_pass_the_shorter_470_parameter_blocks() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1076u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(79, true, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+        let mut vas = [0u8; 48];
+        vas[40..48].copy_from_slice(&0x0500_0000u64.to_le_bytes());
+        let (st, space) = alloc(&mut node, &who, dev, 0x90f1, &vas);
+        assert_eq!(st, 0);
+
+        // 0x4a ALLOC_SIZE selects class 0x50a0 (120-byte block under 470).
+        let mut heap = [0u8; 0xb8];
+        heap[0..4].copy_from_slice(&cl.to_le_bytes());
+        heap[4..8].copy_from_slice(&dev.to_le_bytes());
+        heap[8..12].copy_from_slice(&2u32.to_le_bytes());
+        heap[12..16].copy_from_slice(&space.to_le_bytes());
+        heap[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes()); // owner
+        heap[0x2c..0x30].copy_from_slice(&0x5c00_1234u32.to_le_bytes()); // hMemory
+        heap[0x34..0x38].copy_from_slice(&0x0008_4400u32.to_le_bytes()); // HANDLE_PROVIDED | LAZY | VIRTUAL
+        heap[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_VID_HEAP_CONTROL,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &call,
+                &mut heap,
+                &mut [],
+                &mut [],
+                &mut writes
+            ),
+            0
+        );
+        assert_eq!(word(&heap, 0x14), status::OK.0);
+        assert!(node.classes.memory.find(cl, 0x5c00_1234).is_some());
+
+        // 0x27 class 0x3e system allocation: 120-byte 470 block instead of 128.
+        let mut sys_top = [0u8; 0x38];
+        sys_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        sys_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        sys_top[8..12].copy_from_slice(&0x3e99u32.to_le_bytes());
+        sys_top[12..16].copy_from_slice(&memory::CLASS_SYSTEM.to_le_bytes());
+        sys_top[32..40].copy_from_slice(&0x3fffu64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_ALLOC_MEMORY,
+                &mut sys_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(node.server.object(cl, 0x3e99).is_some());
+
+        // 0x27 class 0x40 ALLOC_NONE uses class 0xc2, 8 bytes under 470 instead of 24.
+        let mut c2_top = [0u8; 0x38];
+        c2_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        c2_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        c2_top[8..12].copy_from_slice(&0x40c2u32.to_le_bytes());
+        c2_top[12..16].copy_from_slice(&memory::CLASS_VIDEO.to_le_bytes());
+        c2_top[16..20].copy_from_slice(&(1u32 << 16).to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_ALLOC_MEMORY,
+                &mut c2_top,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(node.server.object(cl, 0x40c2).unwrap().class, 0xc2);
+        assert!(u64::from_le_bytes(c2_top[32..40].try_into().unwrap()) > 0);
+
+        crate::rmapi::abi::set_thread_override(None);
     }
 
     #[test]
@@ -49156,4 +49324,891 @@ fn subdevice_event_routes_tesla_p4_only_to_os_nonstall() {
         );
         assert_eq!(rc, expect_ce4, "{boot0:#x}/{pci_id:#x}");
     }
+}
+
+#[test]
+fn kepler_is_a_pre_gsp_physical_device() {
+    // GK107 silicon: PMC_BOOT_0 = 0x0e7290a2 (arch 0x0e, impl 7).
+    let gk107 = GpuFacts::new(0x0e72_90a2, 0x0fe9_10de, 0, 0xa2);
+    assert_eq!(gk107.arch()[0], 0x0e0);
+    assert!(gk107.is_pre_gsp());
+    // GK104/GK106 share arch 0x0e. They are refused by the boot path, but
+    // the RM API facts must still classify them as pre-GSP so the attach
+    // handshake reads the display fuse exactly as it does for Volta.
+    let gk104 = GpuFacts::new(0x0e40_00a1, 0x1180_10de, 0, 0xa1);
+    assert_eq!(gk104.arch()[0], 0x0e0);
+    assert!(gk104.is_pre_gsp());
+    // Turing is driven through GSP-RM and must not take the pre-GSP path.
+    let tu102 = GpuFacts::new(0x1620_00a1, 0x1e04_10de, 0, 0xa1);
+    assert!(!tu102.is_pre_gsp());
+}
+
+/// 470's `NV503B_ALLOC_PARAMETERS` is the 32-byte prefix of 580's 72-byte block: the
+/// handler accepts it and leaves the absent EGM/BAR1 output words alone.
+#[test]
+fn r470_nv50_p2p_alloc_takes_the_32_byte_prefix() {
+    let (mut node, _call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    let who = caller(0, false, 1);
+    let mut p = [0u8; 32];
+    p[0..4].copy_from_slice(&subdevice.to_le_bytes());
+    p[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    p[16..24].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    p[24..28].copy_from_slice(&0x1000u32.to_le_bytes());
+    p[28..32].copy_from_slice(&1u32.to_le_bytes());
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let (st, handle, reply) =
+        alloc_for_client_with_reply(&mut node, &who, 0xc1d0_0000, owner, CLASS_P2P, &p);
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    assert_ne!(handle, 0);
+    assert_eq!(
+        &reply[16..],
+        &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x10, 0, 0, 1, 0, 0, 0]
+    );
+}
+
+/// 470 GK107 `CE_GET_CAPS` (0x20802a01) and `CE_GET_CAPS_V2` (0x20802a03), as stock
+/// 470.256.02 answers them [O] on the GT 750M Mac Edition: COPY0 is async (0x0360),
+/// COPY2 is GRCE (0x0361), COPY1/COPY3 answer NOT_SUPPORTED, and types outside the
+/// 9..=18 copy-engine range answer INVALID_ARGUMENT.
+#[test]
+fn kepler_r470_ce_get_caps_matches_stock_copy_engines() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let cases = [
+        (9u32, 0u32, 0x0360u16),
+        (11, 0, 0x0361),
+        (10, status::NOT_SUPPORTED.0, 0),
+        (12, status::NOT_SUPPORTED.0, 0),
+        (0x40, status::INVALID_ARGUMENT.0, 0),
+        (0, status::INVALID_ARGUMENT.0, 0),
+    ];
+    for (engine, want_status, want_cap) in cases {
+        let mut v2 = [0xaau8; 8];
+        v2[..4].copy_from_slice(&engine.to_le_bytes());
+        let st = capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [owner, subdevice],
+            0x2080_2a03,
+            &mut v2,
+            &mut [],
+        );
+        assert_eq!(st, want_status, "2a03 engine {engine}");
+        if want_status == 0 {
+            assert_eq!(
+                u16::from_le_bytes([v2[4], v2[5]]),
+                want_cap,
+                "engine {engine}"
+            );
+            assert_eq!(v2[6..], [0xaa; 2]);
+        } else {
+            assert_eq!(v2[4..], [0xaa; 4], "engine {engine}");
+        }
+        let mut v1 = [0u8; 16];
+        v1[..4].copy_from_slice(&engine.to_le_bytes());
+        v1[4..8].copy_from_slice(&2u32.to_le_bytes());
+        v1[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut nested = [0xaau8; 2];
+        let st = capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [owner, subdevice],
+            0x2080_2a01,
+            &mut v1,
+            &mut nested,
+        );
+        assert_eq!(st, want_status, "2a01 engine {engine}");
+        if want_status == 0 {
+            assert_eq!(u16::from_le_bytes(nested), want_cap, "engine {engine}");
+        } else {
+            assert_eq!(nested, [0xaa; 2], "engine {engine}");
+        }
+    }
+    crate::rmapi::abi::set_thread_override(None);
+}
+
+/// 470 GK107 `GPU_GET_ENGINES` (0x20800123) and `GPU_GET_ENGINES_V2` (0x20800170), as
+/// stock 470.256.02 answers them [O] on the GT 750M Mac Edition: GR0, COPY0, COPY2,
+/// VP, PPP, NVDEC0, NVENC0 and SW, without COPY1, NVENC1/2 or SEC2.
+#[test]
+fn kepler_r470_engine_lists_match_stock() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let want = [0x1u32, 0x9, 0xb, 0x1e, 0x20, 0x13, 0x1b, 0x22];
+
+    let mut v1 = [0u8; 16];
+    v1[..4].copy_from_slice(&32u32.to_le_bytes());
+    v1[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0xa5u8; 4 * 32];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        0x2080_0123,
+        &mut v1,
+        &mut nested,
+    );
+    assert_eq!(st, 0);
+    assert_eq!(word(&v1, 0), want.len() as u32);
+    for (i, &engine) in want.iter().enumerate() {
+        assert_eq!(word(&nested, 4 * i), engine, "entry {i}");
+    }
+    assert!(nested[4 * want.len()..].iter().all(|&b| b == 0xa5));
+
+    let mut v2 = [0u8; 156];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        0x2080_0170,
+        &mut v2,
+        &mut [],
+    );
+    assert_eq!(st, 0);
+    assert_eq!(word(&v2, 0), want.len() as u32);
+    for (i, &engine) in want.iter().enumerate() {
+        assert_eq!(word(&v2, 4 + 4 * i), engine, "entry {i}");
+    }
+    crate::rmapi::abi::set_thread_override(None);
+}
+
+/// 470 GK107 `0x20801227` GR_GET_CAPS_V2: stock 470.256.02 answers the GK107 table
+/// (`b062...0465048000`, bCapsPopulated at +0x28) [O].
+#[test]
+fn kepler_r470_gr_caps_match_stock() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let mut params = [0u8; 48];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        CMD_GR_CAPS_V2,
+        &mut params,
+        &mut [],
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    assert_eq!(
+        &params[..23],
+        &hex("b062000000000001000000100108001010000465048000")[..]
+    );
+    assert_eq!(params[0x28], 1);
+    assert!(params[23..0x28].iter().all(|&b| b == 0));
+    assert!(params[0x29..].iter().all(|&b| b == 0));
+}
+
+/// 470 GK107 `0x20801206` GR_GET_ZCULL_INFO: stock 470.256.02 returns the fixed GK107
+/// 40-byte ZCULL geometry record and OK [O].
+#[test]
+fn kepler_r470_zcull_info_matches_stock() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let mut params = [0x5au8; 40];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        0x2080_1206,
+        &mut params,
+        &mut [],
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    let want = [32u32, 32, 1024, 2048, 32, 128, 768, 16, 32, 64];
+    for (i, &value) in want.iter().enumerate() {
+        assert_eq!(word(&params, 4 * i), value, "word {i}");
+    }
+}
+
+/// 470 GK107 `0x20801315` FB_GET_GPU_CACHE_INFO: stock 470.256.02 returns a 24-byte
+/// reply whose first four words are zero and last two are `0xffffffff` [O].
+#[test]
+fn kepler_r470_fb_cache_info_matches_stock() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let mut params = [0xaau8; 24];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        0x2080_1315,
+        &mut params,
+        &mut [],
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    for i in 0..4 {
+        assert_eq!(word(&params, 4 * i), 0, "word {i}");
+    }
+    assert_eq!(word(&params, 16), u32::MAX);
+    assert_eq!(word(&params, 20), u32::MAX);
+}
+
+/// 470 GK107 `0x20801320` FB_GET_FB_REGION_INFO: stock 470.256.02 returns one
+/// 48-byte region entry (base 0, limit `total - 0x03040000 - 1`, performance 2,
+/// supportCompressed/ISO true, 16 blacklist bytes) and marks the remaining entries
+/// with 16 refused surface bytes [O].
+#[test]
+fn kepler_r470_fb_region_info_matches_stock() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    node.gpus.facts_mut(0xb300).unwrap().vram_total_bytes = 2u64 << 30;
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let mut params = [0u8; 776];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        0x2080_1320,
+        &mut params,
+        &mut [],
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    assert_eq!(word(&params, 0), 1);
+    assert_eq!(&params[8..16], &[0u8; 8]);
+    assert_eq!(&params[16..24], &0x7cfb_ffffu64.to_le_bytes());
+    assert_eq!(&params[24..32], &[0u8; 8]);
+    assert_eq!(word(&params, 32), 2);
+    assert_eq!(&params[36..39], &[1, 1, 0]);
+    assert!(params[39..55].iter().all(|&b| b == 0));
+    for index in 1..16 {
+        let base = 8 + index * 0x30;
+        assert_eq!(&params[base..base + 24], &[0u8; 24], "entry {index}");
+        assert_eq!(word(&params, base + 24), 0);
+        assert_eq!(&params[base + 28..base + 31], &[0, 0, 0]);
+        assert!(params[base + 31..base + 47].iter().all(|&b| b == 1));
+    }
+}
+
+/// 470 GK107 `0x20800147` GPU_GET_ENGINE_PARTNERLIST: stock 470.256.02 answers
+/// GR0 + Kepler GPFIFO (`0xa06f`) with COPY2 (11) as its single partner [O].
+#[test]
+fn kepler_r470_engine_partnerlist_matches_stock() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let mut params = [0u8; 144];
+    params[..4].copy_from_slice(&1u32.to_le_bytes());
+    params[4..8].copy_from_slice(&0xa06fu32.to_le_bytes());
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        0x2080_0147,
+        &mut params,
+        &mut [],
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    assert_eq!(word(&params, 12), 1);
+    assert_eq!(word(&params, 16), 11);
+    assert!(params[20..].iter().all(|&b| b == 0));
+}
+
+/// 470 GK107 `0x20801208` GR_CTXSW_ZCULL_BIND: stock 470.256.02 returns OK and
+/// leaves the 24-byte request unchanged [O].
+#[test]
+fn kepler_r470_ctxsw_zcull_bind_succeeds_unchanged() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let params_before = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let mut params = [0u8; 24];
+    params[..8].copy_from_slice(&params_before);
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        0x2080_1208,
+        &mut params,
+        &mut [],
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    assert_eq!(&params[..8], &params_before);
+    assert!(params[8..].iter().all(|&b| b == 0));
+}
+
+/// 470 GK107 `0x20802a02` CE_GET_CE_PCE_MASK: stock 470.256.02 reports PCE mask 1
+/// for COPY0 (9) and 4 for COPY2 (11) [O].
+#[test]
+fn kepler_r470_ce_pce_mask_matches_stock() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    for (engine, mask) in [(9u32, 1u32), (11, 4)] {
+        let mut params = [0xaau8; 8];
+        params[..4].copy_from_slice(&engine.to_le_bytes());
+        let st = capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [owner, subdevice],
+            0x2080_2a02,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(st, 0, "engine {engine}");
+        assert_eq!(word(&params, 4), mask, "engine {engine}");
+    }
+    let mut missing = [0u8; 8];
+    missing[..4].copy_from_slice(&10u32.to_le_bytes());
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        0x2080_2a02,
+        &mut missing,
+        &mut [],
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, status::NOT_SUPPORTED.0);
+}
+
+/// 470 GK107 `0x00801707` FIFO_GET_ENGINE_CONTEXT_PROPERTIES: stock 470.256.02's
+/// per-engine alignment/size table and status codes [O].
+#[test]
+fn kepler_r470_engine_context_properties_match_stock() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, device, _subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let ok = [
+        (0u32, 0x11c00u32),
+        (8, 0x10900),
+        (9, 0xf00),
+        (10, 0x100000),
+        (16, 0x1000),
+        (17, 0x3000),
+        (18, 0x8000),
+        (19, 0x2c8c0),
+        (24, 0x80000),
+    ];
+    for (engine, size) in ok {
+        let mut params = [0u8; 12];
+        params[..4].copy_from_slice(&engine.to_le_bytes());
+        let st = capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [owner, device],
+            0x0080_1707,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(st, 0, "engine {engine}");
+        assert_eq!(word(&params, 4), 0x1000, "engine {engine}");
+        assert_eq!(word(&params, 8), size, "engine {engine}");
+    }
+    for (engine, want) in [
+        (1u32, status::NOT_SUPPORTED.0),
+        (7, status::NOT_SUPPORTED.0),
+        (11, status::NOT_SUPPORTED.0),
+        (15, status::NOT_SUPPORTED.0),
+        (20, status::INVALID_ARGUMENT.0),
+        (23, status::INVALID_ARGUMENT.0),
+        (25, status::INVALID_ARGUMENT.0),
+        (26, status::INVALID_ARGUMENT.0),
+    ] {
+        let mut params = [0xa5u8; 12];
+        params[..4].copy_from_slice(&engine.to_le_bytes());
+        let st = capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [owner, device],
+            0x0080_1707,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(st, want, "engine {engine}");
+        assert_eq!(&params[4..], &[0xa5u8; 8], "engine {engine}");
+    }
+    crate::rmapi::abi::set_thread_override(None);
+}
+
+/// 470 GK107 `0x800292` V2 and `0x800201` V1 return the same 43-class list as
+/// stock 470.256.02 [O] (the V2 inline list and the V1 nested list).
+#[test]
+fn kepler_r470_class_list_matches_stock() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, device, _subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    node.gpus.facts_mut(0xb300).unwrap().display_fuse = Some(DisplayFuse { jtag: 0, fuse: 0 });
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let want = class_db::R470_GK107_CLASSES;
+
+    let mut v2 = [0u8; 468];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, device],
+        0x80_0292,
+        &mut v2,
+        &mut [],
+    );
+    assert_eq!(st, 0);
+    assert_eq!(word(&v2, 0) as usize, want.len());
+    for (index, &class) in want.iter().enumerate() {
+        assert_eq!(word(&v2, 4 + 4 * index), class);
+    }
+
+    let mut v1 = [0u8; 16];
+    v1[..4].copy_from_slice(&(want.len() as u32).to_le_bytes());
+    v1[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0xa5u8; 4 * 43];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, device],
+        0x80_0201,
+        &mut v1,
+        &mut nested,
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    assert_eq!(word(&v1, 0) as usize, want.len());
+    for (index, &class) in want.iter().enumerate() {
+        assert_eq!(word(&nested, 4 * index), class);
+    }
+}
+
+/// GK107's display fuse word 0x21c04 reads the unimplemented sentinel 0xbadf_1000;
+/// stock 470 still admits display RM objects, so the attach stores it as present [O].
+#[test]
+fn kepler_display_fuse_sentinel_is_present() {
+    let (mut node, _call, _owner, _device, _subdevice) =
+        pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    let mut values = [0u32; super::node::ATTACH_REGISTERS.len()];
+    values[1] = 0xbadf_1000;
+    node.gpu_attach_registers(0, &values).unwrap();
+    let facts = node.gpus.facts_mut(0xb300).unwrap();
+    assert_eq!(facts.display_fuse, Some(DisplayFuse { jtag: 0, fuse: 0 }));
+    assert!(facts.allows_display_rm_class(0x73));
+    assert!(facts.allows_display_rm_class(0x9170));
+}
+
+/// 470 GK107 CLK public-domain queries (`0x20801009`, `0x2080100a`, `0x20801001`)
+/// match stock 470.256.02 replies observed through hashcat/CUDA [O].
+#[test]
+fn kepler_r470_clk_queries_match_stock() {
+    let mut domains = [0u8; 8];
+    assert_eq!(super::gpu::clk_470_01009(&mut domains), status::OK);
+    assert_eq!(&domains, &[0, 0, 0, 0, 0x0d, 0, 0, 0]);
+
+    let mut info = [0u8; 16];
+    info[4..8].copy_from_slice(&2u32.to_le_bytes());
+    info[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0u8; 32];
+    nested[0..4].copy_from_slice(&1u32.to_le_bytes());
+    nested[16..20].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        super::gpu::clk_470_0100a(&mut info, &mut nested),
+        status::OK
+    );
+    assert_eq!(&info[..4], &[0, 0, 0, 0]);
+    let entry0 = [1, 0, 0, 0, 0, 0x10, 0, 0, 1, 0, 0, 0, 0x32, 0, 0, 0];
+    let entry1 = [4, 0, 0, 0, 0x10, 0, 0, 0, 1, 0, 0, 0, 0x64, 0, 0, 0];
+    assert_eq!(&nested[..16], &entry0);
+    assert_eq!(&nested[16..], &entry1);
+
+    let mut clock = [0u8; 8];
+    assert_eq!(super::gpu::clk_470_01001(&mut clock), status::OK);
+    assert_eq!(
+        u32::from_le_bytes(clock[0..4].try_into().unwrap()),
+        0x001d_f7f0
+    );
+    let mut type1 = [0u8; 8];
+    type1[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(super::gpu::clk_470_01001(&mut type1), status::OK);
+    assert_eq!(
+        u32::from_le_bytes(type1[0..4].try_into().unwrap()),
+        0x001d_f7f0
+    );
+}
+
+/// 470 GK107 PERF replies used by libcuda clock/device enumeration match stock [O].
+#[test]
+fn kepler_r470_perf_queries_match_stock() {
+    let mut info = [0u8; 32];
+    info[0..4].copy_from_slice(&0x400u32.to_le_bytes());
+    info[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+    info[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0u8; 32];
+    nested[0..4].copy_from_slice(&0x1000u32.to_le_bytes());
+    nested[16..20].copy_from_slice(&0x10u32.to_le_bytes());
+    assert_eq!(
+        super::gpu::perf_470_2016(&mut info, &mut nested),
+        status::OK
+    );
+    assert_eq!(
+        u32::from_le_bytes(nested[8..12].try_into().unwrap()),
+        1_851_000
+    );
+    assert_eq!(
+        u32::from_le_bytes(nested[16 + 8..16 + 12].try_into().unwrap()),
+        2_508_000
+    );
+    assert_eq!(u32::from_le_bytes(nested[4..8].try_into().unwrap()), 0);
+    assert_eq!(
+        u32::from_le_bytes(nested[16 + 12..16 + 16].try_into().unwrap()),
+        0
+    );
+
+    let mut flags = [0xaau8; 4];
+    assert_eq!(super::gpu::perf_470_2084(&mut flags), status::OK);
+    assert_eq!(flags, [0; 4]);
+    let mut mode = [0xaau8; 4];
+    assert_eq!(super::gpu::perf_470_2209(&mut mode), status::OK);
+    assert_eq!(u32::from_le_bytes(mode), 5);
+}
+
+/// 470 `0x104` chipset info on the MacBook Pro: PCI scan ids of the HM87 LPC and
+/// Crystal Well host bridge, with the 470 vendor/chipset names [O].
+#[test]
+fn kepler_r470_chipset_info_matches_stock() {
+    let (mut node, _call, _owner, _device, _subdevice) =
+        pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    {
+        let c = &mut node.gpus.props.chipset;
+        c.vendor = 0x8086;
+        c.device = 0x8c4b;
+        c.subsystem_vendor = 0x8086;
+        c.subsystem_device = 0x7270;
+        c.bridge_vendor = 0x8086;
+        c.bridge_device = 0x0d04;
+        c.bridge_subsystem_vendor = 0x106b;
+        c.bridge_subsystem_device = 0x012f;
+    }
+    let mut params = [0u8; 148];
+    assert_eq!(
+        super::client::chipset_info_r470(&node.gpus, &mut params),
+        status::OK
+    );
+    assert_eq!(
+        &params[..16],
+        &[
+            0x86, 0x80, 0x4b, 0x8c, 0x86, 0x80, 0x70, 0x72, 0x86, 0x80, 0x04, 0x0d, 0x6b, 0x10,
+            0x2f, 0x01
+        ]
+    );
+    assert_eq!(&params[16..20], &[0, 0, 0, 0]);
+    assert_eq!(params[20..26], *b"Intel\0");
+    assert_eq!(params[52..58], *b"Intel\0");
+    assert_eq!(params[84..98], *b"SharkBay-HM87\0");
+    assert_eq!(params[116..123], *b"Unknow\0");
+}
+
+/// 470 GK107 display caps queries `0x50700701` and `0x730101`: both carry a caps
+/// pointer at +8 and stock writes 0x24 (1 byte) and 0xc1,0x00 (2 bytes) [O].
+#[test]
+fn kepler_r470_display_caps_nested_match_stock() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, device, _subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    node.gpus.facts_mut(0xb300).unwrap().display_fuse = Some(DisplayFuse { jtag: 0, fuse: 0 });
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let (res, display) = alloc(&mut node, &call.caller, device, 0x9170, &[]);
+    assert_eq!(res, 0);
+    let (res, display_common) = alloc(&mut node, &call.caller, device, 0x73, &[]);
+    assert_eq!(res, 0);
+    let mut params = [0u8; 16];
+    params[4..8].copy_from_slice(&1u32.to_le_bytes());
+    params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0xaa; 1];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, display],
+        0x5070_0701,
+        &mut params,
+        &mut nested,
+    );
+    assert_eq!(st, 0);
+    assert_eq!(nested, [0x24]);
+    assert_eq!(word(&params, 4), 1);
+    assert_eq!(&params[8..16], &0x1000u64.to_le_bytes());
+
+    let mut params = [0u8; 16];
+    params[..4].copy_from_slice(&2u32.to_le_bytes());
+    params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0xaa; 2];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, display_common],
+        0x0073_0101,
+        &mut params,
+        &mut nested,
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    assert_eq!(nested, [0xc1, 0]);
+    assert_eq!(word(&params, 0), 2);
+    assert_eq!(&params[8..16], &0x1000u64.to_le_bytes());
+}
+
+/// 470 GK107 `0x20800161` (`_nv038896rm`): zeroes all 952 bytes and returns OK [O].
+#[test]
+fn kepler_r470_gpu_0161_zeroes_the_reply() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let mut params = [0xaau8; 952];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        0x2080_0161,
+        &mut params,
+        &mut [],
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    assert!(params.iter().all(|&b| b == 0));
+}
+
+/// 470 GK107 names: stock 470.256.02 answers short name "GK107" and long name
+/// "NVIDIA GeForce GT 750M" (without "Mac Edition") on 10de:0fe9 [O].
+#[test]
+fn kepler_r470_short_name_matches_stock() {
+    let facts = GpuFacts::new(0x0e72_90a2, 0x0fe9_10de, 0, 0xa2);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let mut short = [0xaa; 64];
+    assert_eq!(gpu_short_name_string(&facts, &mut short), status::OK);
+    let mut long = [0u8; 132];
+    assert_eq!(gpu_name_string(&facts, &mut long), status::OK);
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(&short[..6], b"GK107\0");
+    assert!(short[6..].iter().all(|&b| b == 0));
+    assert_eq!(&long[..4], &[0; 4]);
+    assert_eq!(&long[4..27], b"NVIDIA GeForce GT 750M\0");
+    assert!(long[27..].iter().all(|&b| b == 0));
+}
+
+/// 470 GK107 `0x20801201` GR_GET_INFO: stock 470.256.02's 48-entry answer [O].
+#[test]
+fn kepler_r470_gr_info_matches_stock() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let mut params = [0u8; 32];
+    params[..4].copy_from_slice(&48u32.to_le_bytes());
+    params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0u8; 8 * 48];
+    for i in 0..48u32 {
+        nested[8 * i as usize..8 * i as usize + 4].copy_from_slice(&i.to_le_bytes());
+    }
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        0x2080_1201,
+        &mut params,
+        &mut nested,
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    let want = [
+        1, 0, 0, 0x200, 0, 0x10, 0, 1, 2, 2, 0, 0, 0x300, 0x40, 0x20, 0xa0, 0xa0, 0x20, 0x20, 0, 4,
+        4, 4, 2, 1, 4, 1, 4, 1, 0x180, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 1, 1, 1, 0,
+    ];
+    for (i, &value) in want.iter().enumerate() {
+        assert_eq!(word(&nested, 8 * i), i as u32, "entry {i}");
+        assert_eq!(word(&nested, 8 * i + 4), value, "entry {i}");
+    }
+}
+
+/// 470 GK107 `0x20803002` NVLINK_GET_STATUS: stock 470.256.02 returns a zeroed
+/// 5896-byte reply and OK [O].
+#[test]
+fn kepler_r470_nvlink_status_is_zero() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let mut params = [0xaau8; 5896];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        0x2080_3002,
+        &mut params,
+        &mut [],
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    assert!(params.iter().all(|&b| b == 0));
+}
+
+/// 470 GK107 `GET_ZBC_CLEAR_TABLE_SIZE` (0x90960106): `_nv041313rm`'s e39 == 0
+/// fallback writes (indexStart, indexEnd) = (1, 15) and leaves the table type in place.
+#[test]
+fn kepler_r470_zbc_clear_table_size_is_one_to_fifteen() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let (rc, zbc) = alloc(&mut node, &call.caller, subdevice, 0x9096, &[]);
+    assert_eq!(rc, 0);
+    for table in [1u32, 2, 3, 0] {
+        let mut params = [0xa5u8; 12];
+        params[8..12].copy_from_slice(&table.to_le_bytes());
+        let st = capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [owner, zbc],
+            0x9096_0106,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(st, 0);
+        assert_eq!(&params[..4], &1u32.to_le_bytes());
+        assert_eq!(&params[4..8], &15u32.to_le_bytes());
+        assert_eq!(&params[8..], &table.to_le_bytes());
+    }
+    let mut entry = [0xa5u8; 56];
+    entry[0x2c..0x30].copy_from_slice(&7u32.to_le_bytes());
+    entry[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+    let sent = entry;
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, zbc],
+        0x9096_0107,
+        &mut entry,
+        &mut [],
+    );
+    assert_eq!(st, 0);
+    assert_eq!(entry, sent, "the GK10x fallback writes no entry");
+    crate::rmapi::abi::set_thread_override(None);
+}
+/// `GPU_GET_INFO` (0x20800101, V1) shares the V2 index validation and values under
+/// R580 while keeping the legacy 0x21/0x26 answers 470 userspace asks for.
+#[test]
+fn kepler_r470_and_r580_gpu_info_v1_use_the_active_abi_index_set() {
+    use super::channel::NoEngine;
+
+    let ask = |node: &mut Node, call: &Call, owner: u32, subdevice: u32, idx: u32| -> (u32, u32) {
+        let mut params = [0u8; 16];
+        params[0..4].copy_from_slice(&1u32.to_le_bytes());
+        params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut nested = [0xa5u8; 8];
+        nested[0..4].copy_from_slice(&idx.to_le_bytes());
+        let st = capability_control(
+            node,
+            &mut NoEngine,
+            call,
+            [owner, subdevice],
+            0x2080_0101,
+            &mut params,
+            &mut nested,
+        );
+        (st, word(&nested, 4))
+    };
+
+    // GK107 on 470: userspace's 0x11/0x21/0x22/0x26/0x27/0x2a/0x37 queries stay
+    // accepted with their 470 values; 0x48 is rejected (70-entry list).
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    for idx in [
+        0x11u32, 0x20, 0x21, 0x22, 0x26, 0x27, 0x2a, 0x31, 0x37, 0x45,
+    ] {
+        assert_eq!(
+            ask(&mut node, &call, owner, subdevice, idx).0,
+            0,
+            "{idx:#x}"
+        );
+    }
+    // Exact values stock 470.256.02 answered on the GT 750M Mac Edition [O].
+    for (idx, want) in [
+        (0x11u32, 0u32),
+        (0x21, 0),
+        (0x22, 0),
+        (0x26, u32::MAX),
+        (0x27, 0),
+        (0x2a, 0),
+        (0x37, 1),
+    ] {
+        assert_eq!(
+            ask(&mut node, &call, owner, subdevice, idx),
+            (0, want),
+            "{idx:#x}"
+        );
+    }
+    for idx in [0x23u32, 0x24, 0x48] {
+        assert_eq!(
+            ask(&mut node, &call, owner, subdevice, idx).0,
+            if idx == 0x48 {
+                status::INVALID_ARGUMENT.0
+            } else {
+                status::NOT_SUPPORTED.0
+            },
+            "{idx:#x}"
+        );
+    }
+
+    // GV100 on 580: 0x23/0x24 return the PDI, 0x20/0x21/0x26/0x48 are rejected.
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+    node.gpus.facts_mut(0xb300).unwrap().gp100_pdi = Some(0x1234_5678_9abc);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R580));
+    assert_eq!(
+        ask(&mut node, &call, owner, subdevice, 0x23),
+        (0, 0x5678_9abc)
+    );
+    assert_eq!(ask(&mut node, &call, owner, subdevice, 0x24), (0, 0x1234));
+    assert_eq!(ask(&mut node, &call, owner, subdevice, 0x27).0, 0);
+    for idx in [0x20u32, 0x21, 0x26, 0x48] {
+        assert_eq!(
+            ask(&mut node, &call, owner, subdevice, idx).0,
+            status::INVALID_ARGUMENT.0,
+            "{idx:#x}"
+        );
+    }
+    // With no PDI available V2 ends the list with NOT_SUPPORTED; V1 now does too.
+    node.gpus.facts_mut(0xb300).unwrap().gp100_pdi = None;
+    assert_eq!(
+        ask(&mut node, &call, owner, subdevice, 0x23).0,
+        status::NOT_SUPPORTED.0
+    );
+    crate::rmapi::abi::set_thread_override(None);
 }

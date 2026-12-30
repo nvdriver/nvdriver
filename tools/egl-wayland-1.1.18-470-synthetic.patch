@@ -1,0 +1,360 @@
+diff -ruN a/include/wayland-eglsurface-internal.h b/include/wayland-eglsurface-internal.h
+--- a/include/wayland-eglsurface-internal.h	2025-01-14 18:45:42.000000000 +0000
++++ b/include/wayland-eglsurface-internal.h	2026-12-28 16:19:22.000000000 +0000
+@@ -216,6 +216,12 @@
+ EGLBoolean wlEglSurfaceRef(WlEglDisplay *display, WlEglSurface *surface);
+ void wlEglSurfaceUnref(WlEglSurface *surface);
+ 
++/* 470.256.02's libnvidia-vulkan-producer allocates the 1.1.7 WlEglSurface and
++ * calls the old wlEglInitializeSurfaceExport ABI.  Map that pointer to the
++ * current surface object for the duration of the surface. */
++WlEglSurface *wlEglTranslateLegacySurface(WlEglSurface *surface);
++WlEglSurface *wlEglTakeLegacySurface(WlEglSurface *surface);
++
+ EGLint wlEglHandleImageStreamEvents(WlEglSurface *surface);
+ 
+ #ifdef __cplusplus
+diff -ruN a/src/wayland-egldevice.c b/src/wayland-egldevice.c
+--- a/src/wayland-egldevice.c	2025-01-14 18:45:42.000000000 +0000
++++ b/src/wayland-egldevice.c	2026-12-28 16:06:02.000000000 +0000
+@@ -92,11 +92,10 @@
+ 
+     renderName = data->egl.queryDeviceString(devDpy->eglDevice,
+                                              EGL_DRM_RENDER_NODE_FILE_EXT);
+-    if (!renderName) {
+-        goto fail;
+-    }
+-    if (stat(renderName, &render_sb) != 0) {
+-        goto fail;
++    if (!renderName || stat(renderName, &render_sb) != 0) {
++        /* 470.256.02 lacks EGL_EXT_device_drm_render_node; fall back to the
++         * primary-node dev_t. */
++        render_sb = sb;
+     }
+ 
+     devDpy->dev = sb.st_rdev;
+diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
+--- a/src/wayland-eglsurface.c	2025-01-14 18:45:42.000000000 +0000
++++ b/src/wayland-eglsurface.c	2026-12-28 16:25:25.000000000 +0000
+@@ -70,10 +70,102 @@
+ validateSurfaceAttrib(EGLAttrib attrib,
+                       EGLAttrib value);
+ 
++
++/* Exact 1.1.7 WlEglSurface layout expected by 470.256.02's vulkan producer. */
++typedef struct WlEglSurfaceLegacyCtxRec {
++    EGLBoolean              isOffscreen;
++    EGLSurface              eglSurface;
++    EGLStreamKHR            eglStream;
++    void                   *wlStreamResource;
++    EGLBoolean              isAttached;
++    int                     useDamageThread;
++    pthread_t               damageThreadId;
++    EGLSyncKHR              damageThreadSync;
++    int                     damageThreadFlush;
++    int                     damageThreadShutdown;
++    EGLuint64KHR            framesProduced;
++    EGLuint64KHR            framesFinished;
++    EGLuint64KHR            framesProcessed;
++    struct wl_list          link;
++} WlEglSurfaceLegacyCtx;
++
++typedef struct WlEglSurfaceLegacyRec {
++    WlEglDisplay *wlEglDpy;
++    EGLConfig     eglConfig;
++    EGLint       *attribs;
++    EGLBoolean    pendingSwapIntervalUpdate;
++    struct wl_egl_window *wlEglWin;
++    long int              wlEglWinVer;
++    struct wl_surface    *wlSurface;
++    int                   width, height;
++    int                   dx, dy;
++    WlEglSurfaceLegacyCtx ctx;
++    struct wl_list        oldCtxList;
++    EGLint                swapInterval;
++    EGLint                fifoLength;
++    struct wl_callback   *throttleCallback;
++    struct wl_event_queue *wlEventQueue;
++    struct wl_list        link;
++    EGLBoolean            isSurfaceProducer;
++    unsigned int          refCount;
++    EGLBoolean            isDestroyed;
++    pthread_mutex_t       mutexLock;
++} WlEglSurfaceLegacy;
++
++_Static_assert(sizeof(WlEglSurfaceLegacy) == 0x120, "470 vulkan producer surface size changed");
++
++struct WlEglLegacySurfaceMap {
++    WlEglSurfaceLegacy *legacy;
++    WlEglSurface       *real;
++    struct WlEglLegacySurfaceMap *next;
++};
++
++static pthread_mutex_t legacySurfaceMapLock = PTHREAD_MUTEX_INITIALIZER;
++static struct WlEglLegacySurfaceMap *legacySurfaceMap;
++
++WlEglSurface *wlEglTranslateLegacySurface(WlEglSurface *surface)
++{
++    struct WlEglLegacySurfaceMap *entry;
++    WlEglSurface *real = surface;
++
++    pthread_mutex_lock(&legacySurfaceMapLock);
++    for (entry = legacySurfaceMap; entry; entry = entry->next) {
++        if ((WlEglSurface *)entry->legacy == surface) {
++            real = entry->real;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&legacySurfaceMapLock);
++    return real;
++}
++
++WlEglSurface *wlEglTakeLegacySurface(WlEglSurface *surface)
++{
++    struct WlEglLegacySurfaceMap **link, *entry;
++    WlEglSurface *real = surface;
++
++    pthread_mutex_lock(&legacySurfaceMapLock);
++    for (link = &legacySurfaceMap; (entry = *link) != NULL; link = &entry->next) {
++        if ((WlEglSurface *)entry->legacy == surface) {
++            real = entry->real;
++            *link = entry->next;
++            free(entry);
++            break;
++        }
++    }
++    pthread_mutex_unlock(&legacySurfaceMapLock);
++    return real;
++}
++
+ static EGLint
+ assignWlEglSurfaceAttribs(WlEglSurface *surface,
+                           const EGLAttrib *attribs); 
+ 
++static bool
++wlEglInitializeSurfaceCommon(WlEglDisplay *display,
++                             WlEglSurface *surface,
++                             EGLConfig config);
++
+ EGLBoolean wlEglIsWlEglSurfaceForDisplay(WlEglDisplay *display, WlEglSurface *surface)
+ {
+     WlEglSurface *surf;
+@@ -1353,13 +1445,20 @@
+ 
+         params = zwp_linux_dmabuf_v1_create_params(wrapper);
+ 
++        uint64_t sendModifier = modifier;
++        if (display->primeRenderOffload && (modifier >> 56) == 0x03) {
++            /* The synthetic Kepler VRAM shadow is pitch-linear; do not tell an
++             * Intel/GBM compositor to import it with an NVIDIA block-linear
++             * modifier it does not advertise. */
++            sendModifier = DRM_FORMAT_MOD_LINEAR;
++        }
+         zwp_linux_buffer_params_v1_add(params,
+                                        fd,
+                                        0, /* XXX support planar formats */
+                                        offset,
+                                        stride,
+-                                       modifier >> 32,
+-                                       modifier & 0xffffffff);
++                                       sendModifier >> 32,
++                                       sendModifier & 0xffffffff);
+ 
+         /*
+          * Before sending the format, check if we are ignoring alpha due to a
+@@ -1578,7 +1677,9 @@
+     EGLAttrib             aux;
+     EGLenum               event;
+     EGLint                err = EGL_SUCCESS;
+-    EGLTime               timeout = surface->wlSyncobjSurf ? EGL_FOREVER : 0;
++    /* 470 produces stream images asynchronously; wait for the image instead
++     * of failing the swap when the non-blocking queue is momentarily empty. */
++    EGLTime               timeout = surface->ctx.wlStreamResource ? 0 : EGL_FOREVER;
+ 
+     if (surface->ctx.wlStreamResource) {
+         /* Not a local stream */
+@@ -1603,6 +1704,12 @@
+             err = EGL_SUCCESS;
+             break;
+         } else if (err == EGL_FALSE) {
++            if (data->egl.getError() == EGL_SUCCESS) {
++                /* 470 returns EGL_FALSE (with no EGL error) when the
++                 * non-blocking event queue is empty. */
++                err = EGL_SUCCESS;
++                break;
++            }
+             /* XXX Pick the right error code */
+             err = EGL_BAD_SURFACE;
+             break;
+@@ -1813,6 +1920,15 @@
+         goto fail;
+     }
+ 
++    /* For a PRIME-offload Wayland buffer, 470 ignores the compositor's format
++     * feedback when exporting and defaults to NVIDIA block-linear. Ask the
++     * local stream consumer for linear so the exported dmabuf matches the
++     * generic linear modifier sent to the compositor. */
++    if (display->primeRenderOffload) {
++        static const EGLuint64KHR linearModifier = DRM_FORMAT_MOD_LINEAR;
++        numModifiers = 1;
++        modifiers = (EGLuint64KHR *)&linearModifier;
++    }
+     /* Now create the local EGLImage consumer */
+     if (!data->egl.streamImageConsumerConnect(dpy,
+                                               surface->ctx.eglStream,
+@@ -2024,6 +2140,7 @@
+ 
+     /* Check whether we should use a damage thread */
+     surface->ctx.useDamageThread =
++                    !display->primeRenderOffload &&
+                     !surface->wlSyncobjSurf &&
+                     display->devDpy->exts.stream_fifo_synchronous &&
+                     display->devDpy->exts.stream_sync &&
+@@ -2154,7 +2271,9 @@
+         goto fail;
+     }
+ 
+-    surface->wlEglDpy = display;
++    if (!wlEglInitializeSurfaceCommon(display, surface, NULL)) {
++        goto fail;
++    }
+     surface->width = width;
+     surface->height = height;
+     surface->wlSurface = native_surface;
+@@ -2169,8 +2288,6 @@
+         surface->presentFeedbackQueue = wl_display_create_queue(display->nativeDpy);
+     }
+ 
+-    surface->refCount = 1;
+-
+     if (!wlEglInitializeMutex(&surface->mutexLock)) {
+         goto fail;
+     }
+@@ -2196,7 +2313,6 @@
+     }
+ 
+     wl_list_insert(&display->wlEglSurfaceList, &surface->link);
+-    wl_list_init(&surface->oldCtxList);
+ 
+     if (surface->ctx.wlStreamResource) {
+         /* Set client's pendingSwapIntervalUpdate for updating client's
+@@ -2246,6 +2362,58 @@
+     return surface;
+ }
+ 
++WL_EXPORT
++EGLBoolean wlEglInitializeSurfaceExport(WlEglSurface *legacy_surface)
++{
++    WlEglSurfaceLegacy *legacy = (WlEglSurfaceLegacy *)legacy_surface;
++    struct WlEglLegacySurfaceMap *entry;
++    WlEglSurface *surface;
++
++    if (!legacy || !legacy->wlEglDpy) {
++        return EGL_FALSE;
++    }
++
++    surface = wlEglCreateSurfaceExport((EGLDisplay)legacy->wlEglDpy,
++                                       legacy->width,
++                                       legacy->height,
++                                       legacy->wlSurface,
++                                       legacy->fifoLength);
++    if (!surface) {
++        return EGL_FALSE;
++    }
++
++    surface->eglConfig = legacy->eglConfig;
++    surface->attribs = legacy->attribs;
++    surface->wlEglWin = legacy->wlEglWin;
++    surface->wlEglWinVer = legacy->wlEglWinVer;
++    surface->dx = legacy->dx;
++    surface->dy = legacy->dy;
++    surface->swapInterval = legacy->swapInterval;
++    surface->fifoLength = legacy->fifoLength;
++    surface->isSurfaceProducer = legacy->isSurfaceProducer;
++
++    entry = calloc(1, sizeof(*entry));
++    if (!entry) {
++        wlEglDestroySurfaceHook((EGLDisplay)legacy->wlEglDpy, (EGLSurface)surface);
++        return EGL_FALSE;
++    }
++    entry->legacy = legacy;
++    entry->real = surface;
++
++    pthread_mutex_lock(&legacySurfaceMapLock);
++    entry->next = legacySurfaceMap;
++    legacySurfaceMap = entry;
++    pthread_mutex_unlock(&legacySurfaceMapLock);
++
++    /* Producer reads ctx.eglStream at the 1.1.7 offset right after this call. */
++    legacy->ctx.eglStream = surface->ctx.eglStream;
++    legacy->ctx.wlStreamResource = surface->ctx.wlStreamResource;
++    legacy->ctx.isAttached = surface->ctx.isAttached;
++    legacy->pendingSwapIntervalUpdate = surface->pendingSwapIntervalUpdate;
++
++    return EGL_TRUE;
++}
++
+ void
+ wlEglReallocSurface(WlEglDisplay *display, WlEglPlatformData *pData, WlEglSurface *surface)
+ {
+@@ -3017,6 +3185,7 @@
+ {
+     WlEglDisplay *display = wlEglAcquireDisplay(dpy);
+     EGLint ret = EGL_FALSE;
++    WlEglSurface *real;
+ 
+     if (!display) {
+         return EGL_FALSE;
+@@ -3028,9 +3197,12 @@
+         goto done;
+     }
+ 
+-    ret = wlEglDestroySurface(dpy, eglSurface);
++    real = wlEglTakeLegacySurface((WlEglSurface *)eglSurface);
++    ret = wlEglDestroySurface(dpy, (EGLSurface)real);
+     if (!ret) {
+         wlEglSetError(display->data, EGL_BAD_SURFACE);
++    } else if ((WlEglSurface *)eglSurface != real) {
++        free(eglSurface);
+     }
+ 
+ done:
+diff -ruN a/src/wayland-eglswap.c b/src/wayland-eglswap.c
+--- a/src/wayland-eglswap.c	2025-01-14 18:45:42.000000000 +0000
++++ b/src/wayland-eglswap.c	2026-12-28 16:19:22.000000000 +0000
+@@ -58,6 +58,7 @@
+     if (!display) {
+         return EGL_FALSE;
+     }
++    eglSurface = (EGLSurface)wlEglTranslateLegacySurface((WlEglSurface *)eglSurface);
+     pthread_mutex_lock(&display->mutex);
+ 
+     data = display->data;
+@@ -254,7 +255,12 @@
+ 
+ WL_EXPORT
+ EGLBoolean wlEglPrePresentExport(WlEglSurface *surface) {
+-    WlEglDisplay *display = wlEglAcquireDisplay((WlEglDisplay *)surface->wlEglDpy);
++    WlEglDisplay *display;
++    surface = wlEglTranslateLegacySurface(surface);
++    if (!surface) {
++        return EGL_FALSE;
++    }
++    display = wlEglAcquireDisplay((WlEglDisplay *)surface->wlEglDpy);
+     if (!display) {
+         return EGL_FALSE;
+     }
+@@ -378,7 +384,12 @@
+ EGLBoolean wlEglPostPresentExport2(WlEglSurface *surface,
+                                    uint64_t presentId,
+                                    void *presentInfo) {
+-    WlEglDisplay      *display = wlEglAcquireDisplay((WlEglDisplay *)surface->wlEglDpy);
++    WlEglDisplay      *display;
++    surface = wlEglTranslateLegacySurface(surface);
++    if (!surface) {
++        return EGL_FALSE;
++    }
++    display = wlEglAcquireDisplay((WlEglDisplay *)surface->wlEglDpy);
+     WlEglPlatformData *data    = NULL;
+     EGLBoolean         res     = EGL_TRUE;
+ 

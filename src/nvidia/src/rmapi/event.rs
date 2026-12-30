@@ -33,6 +33,10 @@ pub const CLASS_KERNEL_CALLBACK_EX: u32 = 0x7e;
 pub const EVENT_CLASS_ID: u32 = 0xa4_ecfc;
 /// `NV0005_ALLOC_PARAMETERS`: hParentClient, hSrcResource, hClass, notifyIndex, data.
 pub const PARAMS: usize = 24;
+/// 470.256.02 `NV0005_ALLOC_PARAMETERS` is 32 bytes: after `hSrcResource` it has a
+/// reserved word at +0x8, `hClass` at +0xc, `notifyIndex` at +0x10, four bytes of
+/// padding at +0x14 and `data` aligned at +0x18.
+pub const PARAMS_R470: usize = 0x20;
 
 pub const NOTIFY_INDEX_MASK: u32 = 0xffff;
 pub const FLAG_CLIENT_RM: u32 = 0x0400_0000;
@@ -170,11 +174,15 @@ pub fn fixup(
     params: &mut [u8],
     is_event: &dyn Fn(u32) -> bool,
 ) -> NvStatus {
+    // 470 userspace uses the 32-byte parameter block, but nvdriver's own kernel
+    // (modeset hotplug event, node-level tests) still builds the 24-byte one.
+    let wide =
+        crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 && params.len() >= PARAMS_R470;
     if params.len() < PARAMS {
         return status::OK;
     }
     if *class == CLASS_EVENT {
-        *class = word(params, 8);
+        *class = word(params, if wide { 0xc } else { 8 });
     }
     put(params, 4, *parent);
     // No event under another client than its source: the object goes under the client.
@@ -340,6 +348,8 @@ impl<A: RmAlloc> Table<A> {
         source: &dyn Fn(u32) -> Option<(Source, u32)>,
     ) -> NvStatus {
         let params = &mut *request.params;
+        let wide = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+            && params.len() >= PARAMS_R470;
         if params.len() < PARAMS {
             return status::INVALID_ARGUMENT;
         }
@@ -353,8 +363,11 @@ impl<A: RmAlloc> Table<A> {
             }
             _ => return status::INVALID_CLASS,
         }
-        let (notifier_client, source_handle, notify_index) =
-            (word(params, 0), word(params, 4), word(params, 12));
+        let (notifier_client, source_handle, notify_index) = (
+            word(params, 0),
+            word(params, 4),
+            word(params, if wide { 0x10 } else { 12 }),
+        );
         if notifier_client != 0 && notifier_client != request.client {
             // A source under another client (serverGetClientUnderLock): not implemented.
             return status::NOT_SUPPORTED;
@@ -366,7 +379,8 @@ impl<A: RmAlloc> Table<A> {
         let (record_serial, callback_fn, callback_arg) = match request.class {
             CLASS_OS_EVENT => {
                 // osUserHandleToKernelPtr: the descriptor names an OS event record of the client.
-                let fd = crate::le::idx::u64(params, 16);
+                let data_offset = if wide { 0x18 } else { 16 };
+                let fd = crate::le::idx::u64(params, data_offset);
                 let Some(record) = u32::try_from(fd)
                     .ok()
                     .and_then(|fd| self.record(request.client, fd))
@@ -376,7 +390,7 @@ impl<A: RmAlloc> Table<A> {
                 (record.serial, 0, 0)
             }
             CLASS_KERNEL_CALLBACK => {
-                let func = crate::le::idx::u64(params, 16);
+                let func = crate::le::idx::u64(params, if wide { 0x18 } else { 16 });
                 if func == 0 {
                     return status::INVALID_ARGUMENT;
                 }
@@ -413,7 +427,7 @@ impl<A: RmAlloc> Table<A> {
             return status::INSUFFICIENT_RESOURCES;
         };
         if request.class == CLASS_OS_EVENT {
-            crate::le::idx::put_u64(params, 16, record_serial);
+            crate::le::idx::put_u64(params, if wide { 0x18 } else { 16 }, record_serial);
         }
         *slot = Some(Event {
             client: request.client,
@@ -485,6 +499,94 @@ pub fn fast_nonstall_may_mutate(escape: u32, top: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 470 userspace sends the 32-byte parameter block while nvdriver's kernel hotplug
+    /// event still uses the 24-byte one. Both layouts must decode their own fields
+    /// without slicing past the end of the 24-byte block.
+    #[test]
+    fn r470_event_params_decode_wide_and_legacy_blocks() {
+        use crate::rmapi::abi::{self, Abi};
+
+        let client = 0xc1d0_0001u32;
+        let mut table = Table::<DefaultAlloc>::new();
+        let mut os_top = [0u8; ESCAPE_BYTES];
+        put(&mut os_top, 0, client);
+        put(&mut os_top, 8, 14);
+        table.alloc_os_event(1, &mut os_top).unwrap();
+        let serial = table.record(client, 14).unwrap().serial;
+
+        abi::set_thread_override(Some(Abi::R470));
+
+        // 32-byte 0x05 request: hClass at +0xc, notifyIndex at +0x10, data at +0x18.
+        let mut wide = [0u8; PARAMS_R470];
+        put(&mut wide, 0, client);
+        put(&mut wide, 0xc, CLASS_OS_EVENT);
+        put(&mut wide, 0x10, 9);
+        wide[0x18..0x20].copy_from_slice(&14u64.to_le_bytes());
+        let mut class = CLASS_EVENT;
+        let mut parent = 0xbeef_4901u32;
+        assert_eq!(
+            fixup(client, &mut parent, &mut class, &mut wide, &|c| {
+                c == CLASS_OS_EVENT
+            }),
+            status::OK
+        );
+        assert_eq!(class, CLASS_OS_EVENT);
+        assert_eq!(word(&wide, 4), parent);
+        let source = |handle: u32| (handle == 0xbeef_4901).then_some((Source::Notifier, 0xb300));
+        let mut req = Request {
+            client,
+            handle: 0xbeef_0400,
+            class,
+            kernel: false,
+            kernel_cb_ex: None,
+            params: &mut wide,
+        };
+        assert_eq!(table.construct(&mut req, &source), status::OK);
+        assert_eq!(
+            u64::from_le_bytes(wide[0x18..0x20].try_into().unwrap()),
+            serial
+        );
+        let wide_event = table.event(client, 0xbeef_0400).unwrap();
+        assert_eq!(wide_event.source, 0xbeef_4901);
+        assert_eq!(wide_event.notify_index, 9);
+        assert_eq!(wide_event.record, serial);
+
+        // 24-byte 0x7e request: hClass at +8, notifyIndex at +0xc, callback data at +0x10.
+        let mut legacy = [0u8; PARAMS];
+        put(&mut legacy, 0, client);
+        put(&mut legacy, 8, CLASS_KERNEL_CALLBACK_EX);
+        put(&mut legacy, 12, FLAG_NONSTALL_INTR | 0x0c);
+        let ptr = 0xffff_8880_0000_7770u64;
+        legacy[16..24].copy_from_slice(&ptr.to_le_bytes());
+        let mut class = CLASS_EVENT;
+        let mut parent = 0xbeef_502du32;
+        assert_eq!(
+            fixup(client, &mut parent, &mut class, &mut legacy, &|c| {
+                c == CLASS_KERNEL_CALLBACK_EX
+            }),
+            status::OK
+        );
+        assert_eq!(class, CLASS_KERNEL_CALLBACK_EX);
+        assert_eq!(word(&legacy, 4), parent);
+        let mut req = Request {
+            client,
+            handle: 0xbeef_0401,
+            class,
+            kernel: true,
+            kernel_cb_ex: Some((0xffff_ffff_c002_2220, 0xffff_8880_1234_5678)),
+            params: &mut legacy,
+        };
+        let substream =
+            |handle: u32| (handle == 0xbeef_502d).then_some((Source::Subdevice, 0xb300));
+        assert_eq!(table.construct(&mut req, &substream), status::OK);
+        let legacy_event = table.event(client, 0xbeef_0401).unwrap();
+        assert_eq!(legacy_event.callback_fn, 0xffff_ffff_c002_2220);
+        assert_eq!(legacy_event.callback_arg, 0xffff_8880_1234_5678);
+        assert!(legacy_event.nonstall);
+
+        abi::set_thread_override(None);
+    }
 
     #[test]
     fn alloc_os_event_serial_wraps_safely_skipping_zero_and_active() {

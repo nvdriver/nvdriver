@@ -212,7 +212,17 @@ pub const KEPLER_FBPA_CSTATUS_MB_MASK: u32 = MAXWELL_FBPA_CSTATUS_MB_MASK;
 /// silicon, where probe #2 measured two 1024 MiB FBPAs = 2 GiB. Recheck it before
 /// admitting GK208.
 /// Returns `None` on an unreadable/`0xbadf....` register, zero or absurd
-/// topology counts, or an empty sum; no synthetic fallback.
+/// topology counts, an empty sum, or a total outside [`VRAM_BYTES_PLAUSIBLE`];
+/// no synthetic fallback.
+///
+/// Known limitation (FBPA-disabled GK107M): `NV_PTOP_SCAL_NUM_FBPAS` (`0x2243c`) is treated
+/// as the sole enable source and every counted partition's `NV_PFBPA_CSTATUS`
+/// (`0x11020c`/`0x11120c` + stride) is summed. There is no field hardware/register evidence
+/// for a GK107M with one FBPA disabled (the relevant `0x2243c`, `0x22554`, `0x11020c`,
+/// `0x11120c` values were never captured in that configuration), so whether a disabled
+/// partition remains counted in `NUM_FBPAS` or still reports a nonzero CSTATUS is unknown.
+/// On such a board this routine could therefore over-report VRAM; no speculative fuse-mask
+/// assumption is applied, and the caller still refuses implausible totals.
 pub fn read_kepler_fb_bytes(mut read32: impl FnMut(u32) -> Option<u32>) -> Option<u64> {
     let mut rd = |reg: u32| read32(reg).filter(|&v| v != 0xffff_ffff && (v >> 20) != 0xbad);
     let num_fbps = rd(KEPLER_NUM_FBPS)?;
@@ -229,7 +239,8 @@ pub fn read_kepler_fb_bytes(mut read32: impl FnMut(u32) -> Option<u32>) -> Optio
         let reg = KEPLER_FBPA_CSTATUS.checked_add(fbpa.checked_mul(KEPLER_FBPA_STRIDE)?)?;
         total_mb += u64::from(rd(reg)? & KEPLER_FBPA_CSTATUS_MB_MASK);
     }
-    (total_mb != 0).then_some(total_mb << 20)
+    let bytes = total_mb << 20;
+    VRAM_BYTES_PLAUSIBLE.contains(&bytes).then_some(bytes)
 }
 
 /// Lower + upper range of `0x100ce0` as GM10x/GM20x RM programs it (`_nv046003rm`): lower
@@ -587,6 +598,10 @@ pub const STOCK_GM107_4G_RESERVED_BYTES: u64 = 0x03cc_0000;
 /// one was not measured.
 pub const STOCK_GM107_2G_RESERVED_BYTES: u64 = 0x0365_0000;
 
+/// Stock 470.256.02 on the 2 GiB GK107M (GeForce GT 750M): `HEAP_SIZE` / CUDA
+/// `total_mem` reserves `0x0304_0000`, the same top carveout as its FB region info [O].
+pub const STOCK_GK107_2G_RESERVED_BYTES: u64 = 0x0304_0000;
+
 /// Legacy top guard: the topmost bytes below `vram_bytes` that the internal downward
 /// allocator never uses (placement/PMU/WPR surfaces).
 pub const LEGACY_TOP_GUARD_BYTES: u64 = 48 * 1024 * 1024;
@@ -614,10 +629,13 @@ pub const fn legacy_internal_reserve_bytes(chip: ChipId, vram_bytes: u64) -> u64
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     let gm107 = matches!(chip, ChipId::Gm107);
+    let gk107 = matches!(chip, ChipId::Gk107);
     if matches!(chip, ChipId::Gp104) && vram_bytes == 7680 * MIB {
         STOCK_GP104_7680M_RESERVED_BYTES
     } else if vram_bytes == 6 * GIB {
         STOCK_GP106_6G_RESERVED_BYTES
+    } else if gk107 && vram_bytes == 2 * GIB {
+        STOCK_GK107_2G_RESERVED_BYTES
     } else if gm107 && vram_bytes == 8 * GIB {
         STOCK_GM107_8G_RESERVED_BYTES
     } else if gm107 && vram_bytes == 4 * GIB {
@@ -1679,7 +1697,7 @@ mod tests {
             // The guard gives way, not the internal window.
             assert_eq!(cursor, floor + LEGACY_INTERNAL_WINDOW_MIN_BYTES);
             assert!(cursor < bytes);
-            // Measured on GM107 only: every other chip of that size keeps the heuristic.
+            // Measured on GM107 (and GK107 below): other chips of that size keep the heuristic.
             for chip in [
                 ChipId::Gm108,
                 ChipId::Gm200,
@@ -1713,6 +1731,28 @@ mod tests {
             legacy_internal_reserve_bytes(ChipId::Gm107, (8 << 30) - 0x1000),
             512 << 20
         );
+    }
+
+    #[test]
+    fn legacy_window_matches_stock_gk107m_total_mem() {
+        let bytes = 2u64 << 30;
+        let (cursor, floor, video_last) = legacy_vram_window(ChipId::Gk107, bytes);
+        let total_mem = bytes - STOCK_GK107_2G_RESERVED_BYTES;
+        assert_eq!(floor, total_mem);
+        assert_eq!(video_last + 1, floor);
+        assert_eq!(bytes - floor, 0x0304_0000);
+        // 1999.75 MiB heap, matching stock 470's 1999 MB CUDA total.
+        assert_eq!(floor >> 10, 2_047_744);
+        assert_eq!(cursor, floor + LEGACY_INTERNAL_WINDOW_MIN_BYTES);
+        assert!(cursor < bytes);
+        // Other Kepler chips keep the heuristic.
+        for chip in [ChipId::Gk104, ChipId::Gk106] {
+            assert_eq!(
+                legacy_internal_reserve_bytes(chip, bytes),
+                (bytes / 8) & !0xfff,
+                "{chip:?}"
+            );
+        }
     }
 
     #[test]
@@ -2310,6 +2350,28 @@ mod tests {
                 0x0002_2554 => Some(0xffff_fffe),
                 0x0011_020c => Some(0x400),
                 _ => None,
+            }),
+            None
+        );
+        // Totals outside VRAM_BYTES_PLAUSIBLE reject (below 64 MiB / above 4 TiB).
+        assert_eq!(
+            read_vram_bytes(VramSizing::Kepler, |reg| match reg {
+                0x0002_2438 => Some(1),
+                0x0002_243c => Some(2),
+                0x0002_2554 => Some(0),
+                0x0011_020c => Some(8),
+                0x0011_120c => Some(8),
+                _ => None,
+            }),
+            None
+        );
+        assert_eq!(
+            read_vram_bytes(VramSizing::Kepler, |reg| match reg {
+                0x0002_2438 => Some(1),
+                0x0002_243c => Some(33),
+                0x0002_2554 => Some(0),
+                0x0011_020c => Some(KEPLER_FBPA_CSTATUS_MB_MASK),
+                _ => Some(KEPLER_FBPA_CSTATUS_MB_MASK),
             }),
             None
         );

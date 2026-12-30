@@ -189,6 +189,8 @@ pub const CMD_DISP50_0404: u32 = 0x5070_0404;
 pub const CMD_DISP50_0458: u32 = 0x5070_0458;
 /// `_nv026900rm` (1608 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_DISP50_0620: u32 = 0x5070_0620;
+/// `_nv018979rm` (16 B): 470 display system caps query, writes one caps byte through +8.
+pub const CMD_DISP50_0701: u32 = 0x5070_0701;
 /// `_nv042314rm` (0 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_DBG_0301: u32 = 0x83de_0301;
 /// `_nv042313rm` (0 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).

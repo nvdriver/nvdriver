@@ -619,6 +619,8 @@ struct nv_rs_kms_memory {
     bool bar1_revoked;
     bool bar1_suspended;
     bool bar1_peer_suspended;
+    u32 bar1_vmap_count;
+    int bar1_vmap_wq;
 };
 struct nv_rs_kms_semsurf { int id; };
 struct nv_rs_kms_semsurf_waiter { int id; };
@@ -2355,12 +2357,14 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
+                extract_function(source, "static bool kms_bar1_vmap_idle("),
                 extract_function(source, "static int kms_zap_mem_bar1_revokers_until("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_release_sysmem_pages("),
                 extract_function(source, "static void kms_release_sysmem_dma("),
                 extract_function(source, "static void kms_retain_mem_entry("),
-                extract_function(source, "static void kms_free_memory_entry("),
+                extract_function(source, "static bool kms_kepler_mem_may_retain("),
+                extract_function(source, "static bool kms_free_memory_entry("),
                 "static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; (void)e; }",
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd_ex("),
@@ -2425,6 +2429,9 @@ static inline void list_del_init(struct list_head *e) { list_del(e); INIT_LIST_H
          pos = container_of(pos->member.next, __typeof__(*pos), member))
 
 struct page { int dummy; };
+struct sg_table;
+struct device;
+typedef int spinlock_t;
 typedef struct { int64_t v; } atomic64_t;
 static atomic64_t nv_rs_kms_handle_gen = { 1 };
 static inline int64_t atomic64_inc_return(atomic64_t *a) { return ++a->v; }
@@ -2435,9 +2442,11 @@ static inline void mutex_init(struct mutex *m) { m->locked = 0; m->lock_count = 
 static inline void mutex_destroy(struct mutex *m) { (void)m; }
 static inline void mutex_lock(struct mutex *m) { m->locked++; m->lock_count++; }
 static inline void mutex_unlock(struct mutex *m) { m->locked--; }
-typedef struct { int locked; } spinlock_t;
 #define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
+#define atomic_read(p) (*(p))
+#define init_waitqueue_head(wq) do { (void)(wq); } while (0)
+#define wait_event(wq, cond) do { (void)(wq); if (!(cond)) abort(); } while (0)
 
 struct ida { uint64_t bits[1024]; };
 static int live_ida_slots = 0;
@@ -2481,7 +2490,7 @@ static inline bool kms_mutex_lock_until(struct mutex *lock, unsigned long deadli
     return true;
 }
 
-struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
+struct nv_rs_kms_gpu_caps { u32 window_channel_class; u32 disp_class; u8 is_gsp_rm; };
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
     u8 pte_kind; u8 bar1_mappable; u8 pad[6];
@@ -2501,6 +2510,8 @@ struct nv_rs_kms_memory {
     u64 vram_offset; u64 vram_token; u64 bar1_phys; u64 bar1_cookie;
     bool bar1_revoked; bool bar1_suspended; bool bar1_peer_suspended; bool bar1_zap_done;
     bool bar1_drain_failed; u64 bar1_revoke_pass;
+    u32 bar1_vmap_count;
+    int bar1_vmap_wq;
     struct mutex bar1_lock; struct mutex bar1_revoke_lock;
     struct list_head bar1_revokers;
     u32 rm_mem_handle; u32 rm_ctxdma_handle;
@@ -2528,6 +2539,9 @@ struct nv_rs_kms_mem_entry {
     bool bar1_put_queued;
     u32 quarantine_gpu_id;
     u32 quarantine_h_client;
+    bool vram_retained;
+    u32 retained_gpu;
+    int kep_hw_ref;
 };
 static int nv_rs_kms_disowned_lock;
 static int nv_rs_kms_quarantined_lock;
@@ -2541,12 +2555,12 @@ static int kms_quarantine_work;
 #define queue_delayed_work(wq, w, d) do { (void)(wq); (void)(w); (void)(d); } while (0)
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_disp_ready; bool hw_channels_ready;
+    bool rm_disp_ready; bool hw_channels_ready; bool kep_quiesce_confirmed;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
+    spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
-    int retained_mem_lock;
     u64 bar1_revoke_epoch;
     bool bar1_quiesced;
     struct ida fb_slot_ida;
@@ -2600,6 +2614,7 @@ static int nv_rs_modeset_bar1_map(u32 gpu_id, u64 off, u64 size, u64 *out_phys, 
     return -1;
 }
 static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) { (void)gpu_id; (void)cookie; }
+static void kms_retain_vidmem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; (void)e; }
 static int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_mem,
                                                  struct page ***out_pages, u32 *out_cnt,
                                                  u64 *out_size, u32 *out_cache, u64 *out_token) {
@@ -2641,7 +2656,7 @@ static void dma_unmap_sgtable(void *dev, void *sgt, int direction, int attrs) {
 }
 static void sg_free_table(void *sgt) { (void)sgt; assert(false); }
 static void put_device(void *dev) { (void)dev; assert(false); }
-static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; }
+static int nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; return 1; }
 """ + "\n" + funcs + r"""
 int run_tests(void) {
     struct nv_rs_kms_device dev;
@@ -2661,6 +2676,7 @@ int run_tests(void) {
     dev.win_ready[0] = true;
     dev.win_ready[1] = true;
     dev.caps.window_channel_class = 0xc67eU;
+    dev.caps.is_gsp_rm = 1;
     INIT_LIST_HEAD(&dev.mem_list);
     INIT_LIST_HEAD(&dev.retained_mem_list);
 
@@ -2715,6 +2731,18 @@ int run_tests(void) {
     if (rc != 0 || mems[2]->rm_ctxdma_handle != 0U || live_ctx_handles != 1)
         return 10;
     dev.caps.window_channel_class = 0xc67eU;
+
+    /* pre-GSP (Kepler) VRAM has no GSP ContextDma to bind: no-op with 0 */
+    dev.caps.is_gsp_rm = 0;
+    {
+        int lock_count = dev.scanout_bind_lock.lock_count;
+        rc = kms_prepare_scanout(&dev, mems[2]);
+        if (rc != 0 || mems[2]->rm_ctxdma_handle != 0U ||
+            live_ctx_handles != 1 ||
+            dev.scanout_bind_lock.lock_count != lock_count)
+            return 48;
+    }
+    dev.caps.is_gsp_rm = 1;
 
     /* !scanout_vram_valid VRAM rejected with -EINVAL */
     query_rm_mem_rc = -1;
@@ -2899,6 +2927,8 @@ int run_tests(void) {
                 extract_function(source, "static void *nv_rs_kms_pages_vmap("),
                 extract_function(source, "static int nv_rs_gem_vmap_locked("),
                 extract_function(source, "static void nv_rs_gem_vunmap("),
+                extract_function(source, "static void nv_rs_gem_detach_bar1_mappings("),
+                extract_function(source, "static void nv_rs_gem_release_kms("),
                 extract_function(source, "static struct dma_buf *nv_rs_gem_prime_export("),
                 extract_function(source, "static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext("),
                 extract_function(source, "static bool nv_rs_has_window("),
@@ -2935,12 +2965,15 @@ typedef unsigned int pgprot_t;
 #define NV_RS_HAVE_DRM_IOSYS_MAP 1
 #define READ_ONCE(x) (__atomic_load_n(&(x), __ATOMIC_RELAXED))
 #define WRITE_ONCE(x, v) (__atomic_store_n(&(x), (v), __ATOMIC_RELAXED))
+#define pr_info_ratelimited(...) ((void)0)
+#define pr_debug(...) ((void)0)
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define ERR_PTR(err) ((void *)(intptr_t)(err))
 #define ERR_CAST(ptr) ((void *)(ptr))
 #define PTR_ERR(ptr) ((long)(intptr_t)(ptr))
 #define IS_ERR(ptr) ((uintptr_t)(ptr) >= (uintptr_t)-4095L)
 #define PAGE_SHIFT 12
+#define HZ 1000
 typedef long long loff_t;
 
 struct list_head { struct list_head *next, *prev; };
@@ -2948,6 +2981,12 @@ static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = 
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     struct list_head *p = h->prev;
     n->next = h; n->prev = p; p->next = n; h->prev = n;
+}
+static inline void list_del(struct list_head *e) {
+    e->prev->next = e->next; e->next->prev = e->prev;
+}
+static inline void list_del_init(struct list_head *e) {
+    list_del(e); INIT_LIST_HEAD(e);
 }
 typedef struct { int dummy; } spinlock_t;
 #define spin_lock_init(l) do { (void)(l); } while (0)
@@ -3030,6 +3069,7 @@ static inline void iosys_map_clear(struct iosys_map *m) {
 }
 
 struct nv_rs_kms_bar1_revoker {
+    struct list_head link;
     int (*revoke)(struct nv_rs_kms_bar1_revoker *, unsigned long, bool);
     int (*commit)(struct nv_rs_kms_bar1_revoker *, bool, bool, unsigned long);
     int (*restore)(struct nv_rs_kms_bar1_revoker *, bool, unsigned long);
@@ -3061,7 +3101,9 @@ struct nv_rs_kms_memory {
     bool bar1_revoked;
     bool bar1_suspended;
     bool bar1_peer_suspended;
+    bool bar1_drain_failed;
     struct mutex bar1_lock;
+    struct mutex bar1_revoke_lock;
     u32 rm_ctxdma_handle;
     struct page **pages;
     void *kmap_addr;
@@ -3071,7 +3113,7 @@ static pgprot_t nv_rs_kms_pages_prot(const struct nv_rs_kms_memory *m, pgprot_t 
     return p;
 }
 
-enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0 };
+enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0, NV_RS_GEM_PRIME_FENCE_CTX = 1 };
 struct drm_vma_offset_node { unsigned long start; };
 static inline unsigned long drm_vma_node_start(const struct drm_vma_offset_node *n) {
     return n->start;
@@ -3086,7 +3128,7 @@ struct drm_gem_object {
     struct drm_vma_offset_node vma_node;
 };
 static const int nv_rs_gem_object_funcs = 0;
-struct nv_rs_drm_gpu_caps { bool display_present; u32 window_channel_class; };
+struct nv_rs_drm_gpu_caps { bool display_present; u32 window_channel_class; u8 is_gsp_rm; };
 struct nv_rs_drm_device {
     struct drm_device *dev;
     struct pci_dev *pdev;
@@ -3129,6 +3171,7 @@ struct nv_rs_gem_object {
     struct nv_rs_kms_memory *kms_mem;
     struct sg_table *fbdev_sgt;
     struct nv_rs_kms_bar1_revoker bar1_revoker;
+    bool bar1_revoker_attached;
     bool is_fbdev_client;
     bool fbdev_vmap_revoked;
     unsigned int fbdev_vmap_active;
@@ -3146,6 +3189,7 @@ static int iounmap_calls = 0;
 static int zap_calls = 0;
 static int prime_export_calls = 0;
 static int live_kms_mems = 0;
+static int free_memory_calls = 0;
 static int tracked_gems = 0;
 static int dma_mapped_count = 0;
 static int mock_sgt_alloc_err = 0;
@@ -3204,6 +3248,24 @@ static int nv_rs_gem_unmap_bar1_wc_until(struct nv_rs_gem_object *nv_gem,
     (void)has_deadline;
     (void)deadline;
     return 0;
+}
+static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem) {
+    (void)nv_gem;
+}
+static bool nv_rs_vidmem_has_live_dmabuf(struct nv_rs_gem_object *nv_gem) {
+    (void)nv_gem;
+    return false;
+}
+static int nv_rs_gem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev,
+                                 unsigned long deadline, bool permanent) {
+    (void)rev; (void)deadline; (void)permanent;
+    return 0;
+}
+static void nv_rs_gem_detach_bar1_revoker(struct nv_rs_gem_object *nv_gem) {
+    (void)nv_gem;
+}
+static void nv_rs_prime_fence_unmap_bar1(struct nv_rs_gem_object *nv_gem) {
+    (void)nv_gem;
 }
 static struct dma_buf *drm_gem_prime_export(struct drm_gem_object *obj, int flags) {
     (void)obj; (void)flags;
@@ -3341,6 +3403,7 @@ static void mock_kms_free_memory(struct nv_rs_kms_device *kms,
     mutex_destroy(&m->bar1_lock);
     free(m);
     live_kms_mems--;
+    free_memory_calls++;
 }
 
 static struct {
@@ -3353,8 +3416,9 @@ static struct {
 
 static int drm_gem_object_init(struct drm_device *dev, struct drm_gem_object *obj,
                                size_t size) {
-    (void)dev; (void)size;
+    (void)dev;
     obj->refs = 1;
+    obj->size = size;
     return 0;
 }
 
@@ -3442,11 +3506,26 @@ static void *revoke_worker(void *arg) {
     return NULL;
 }
 
+struct release_thread_arg {
+    struct nv_rs_gem_object *gem;
+    struct nv_rs_kms_device *kms;
+    volatile int release_started;
+    volatile int release_finished;
+};
+
+static void *release_worker(void *arg) {
+    struct release_thread_arg *a = (struct release_thread_arg *)arg;
+    a->release_started = 1;
+    nv_rs_gem_release_kms(a->gem, a->kms);
+    a->release_finished = 1;
+    return NULL;
+}
+
 int run_fbdev_ttm_tests(void) {
     struct pci_dev mock_pdev = { .dev = { .dummy = 1 } };
     struct nv_rs_drm_device nv_dev = {
         .pdev = &mock_pdev,
-        .caps = { .display_present = true, .window_channel_class = 0xc67eU },
+        .caps = { .display_present = true, .window_channel_class = 0xc67eU, .is_gsp_rm = 1 },
     };
     struct drm_file kernel_fp = { .filp = NULL };
     struct drm_file other_kernel_fp = { .filp = NULL };
@@ -3782,9 +3861,76 @@ int run_fbdev_ttm_tests(void) {
     return 0;
 }
 
+static int run_release_kms_drain_test(void)
+{
+    struct pci_dev mock_pdev = { .dev = { .dummy = 1 } };
+    struct nv_rs_drm_device nv_dev = {
+        .pdev = &mock_pdev,
+        .caps = { .display_present = true, .window_channel_class = 0xc67eU, .is_gsp_rm = 1 },
+    };
+    struct drm_file kernel_fp = { .filp = NULL };
+    struct drm_fb_helper fbh = { .client = { .file = &kernel_fp } };
+    struct drm_device dev = { .dev_private = &nv_dev, .fb_helper = &fbh };
+    struct drm_mode_create_dumb args;
+    struct nv_rs_gem_object *gem;
+    struct nv_rs_kms_device *kms = (struct nv_rs_kms_device *)(uintptr_t)0x1ULL;
+    struct iosys_map map;
+    struct release_thread_arg rarg;
+    struct timespec ts;
+    pthread_t th;
+    int wait_rc = 0, prev_frees = free_memory_calls, prev_unmaps = iounmap_calls;
+    bool blocked;
+
+    nv_dev.dev = &dev;
+    memset(&args, 0, sizeof(args));
+    args.width = 1024;
+    args.height = 768;
+    args.bpp = 32;
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0)
+        return 1;
+    gem = last_created_gem;
+    if (!gem || !gem->is_fbdev_client || !gem->kms_mem->is_vidmem)
+        return 2;
+    memset(&map, 0, sizeof(map));
+    if (nv_rs_gem_vmap_locked(gem, &map) != 0 || gem->fbdev_vmap_active != 1U)
+        return 3;
+
+    memset(&rarg, 0, sizeof(rarg));
+    rarg.gem = gem;
+    rarg.kms = kms;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+        return 4;
+    if (pthread_create(&th, NULL, release_worker, &rarg) != 0)
+        return 5;
+    ts.tv_sec += 5;
+    pthread_mutex_lock(&nv_rs_fbdev_vmap_wq.m);
+    while (nv_rs_fbdev_vmap_wq.waiters == 0U && wait_rc == 0)
+        wait_rc = pthread_cond_timedwait(&nv_rs_fbdev_vmap_wq.waiting_c,
+                                         &nv_rs_fbdev_vmap_wq.m, &ts);
+    pthread_mutex_unlock(&nv_rs_fbdev_vmap_wq.m);
+    blocked = rarg.release_started && !rarg.release_finished &&
+              free_memory_calls == prev_frees && gem->kms_mem != NULL;
+    nv_rs_gem_vunmap(&gem->base, &map);
+    pthread_join(th, NULL);
+    if (wait_rc != 0 || !blocked || !rarg.release_finished)
+        return 6;
+    if (free_memory_calls != prev_frees + 1 || gem->kms_mem != NULL ||
+        gem->fbdev_vmap_active != 0U || gem->fbdev_bar1_io != NULL ||
+        iounmap_calls != prev_unmaps + 1)
+        return 7;
+    drm_gem_object_put(&gem->base);
+    if (live_kms_mems != 0 || tracked_gems != 0)
+        return 8;
+    return 0;
+}
+
 int main(void)
 {
-    return run_fbdev_ttm_tests();
+    int rc = run_fbdev_ttm_tests();
+    if (rc != 0)
+        return rc;
+    rc = run_release_kms_drain_test();
+    return rc == 0 ? 0 : 100 + rc;
 }
 """
         )

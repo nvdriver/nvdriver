@@ -189,7 +189,9 @@ struct nv_rs_rmapi_cpu_info {
     u32 cores_on_die;
 };
 extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_info *info);
-extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
+extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device, u16 subsystem_vendor,
+                                       u16 subsystem_device, u16 bridge_vendor, u16 bridge_device,
+                                       u16 bridge_subsystem_vendor, u16 bridge_subsystem_device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
@@ -228,6 +230,7 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
                                              struct nv_rs_dmabuf_pin *pin);
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
+extern size_t nv_rs_rmapi_status_offset(u32 escape, size_t size);
 extern bool nv_rs_rmapi_nested_copy_out(const u8 *top, size_t top_length);
 extern bool nv_rs_rmapi_params_copy_out(u32 escape, const u8 *top, size_t top_length,
                                         const u8 *params, size_t params_length, bool had_nonzero_tail);
@@ -574,6 +577,36 @@ static void nv_rs_rusd_work_fn(struct work_struct *work)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (ms)
         nv_rs_rusd_schedule(ms);
+}
+
+/* Synthetic Kepler channel service (`runtime_engines=0`, SD-1951f): 470 userspace polls
+ * completion semaphores written by GPU pushbuffers; while a stub channel exists, run its
+ * pending GPFIFO entries every few milliseconds. */
+extern bool nv_rs_kepler_stub_service_all(void);
+static atomic_t nv_rs_kepler_stopping = ATOMIC_INIT(0);
+static void nv_rs_kepler_service_work_fn(struct work_struct *work);
+static DECLARE_WORK(nv_rs_kepler_service_work, nv_rs_kepler_service_work_fn);
+
+void nv_rs_kepler_stub_kick(void);
+void nv_rs_kepler_stub_kick(void)
+{
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_kepler_stopping))
+        queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_kepler_service_work);
+}
+
+static void nv_rs_kepler_service_work_fn(struct work_struct *work)
+{
+    for (;;) {
+        bool any;
+
+        nv_rs_rmapi_lock_acquire();
+        any = nv_rs_rmapi_state && !atomic_read(&nv_rs_kepler_stopping) &&
+              nv_rs_kepler_stub_service_all();
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (!any || atomic_read(&nv_rs_kepler_stopping))
+            break;
+        usleep_range(1000, 2000);
+    }
 }
 
 /* gtt_evict_mapped: which programs are idle shows only over time, so their channels are sampled once a second while
@@ -2629,7 +2662,11 @@ static void nv_rs_proc_init(void)
     struct path existing;
     struct proc_dir_entry *dir;
 
-    if (!nv_rs_runtime_engines())
+    /* Stock exposes /proc/driver/nvidia with or without an engine.  Desktop
+     * userspace (the 470 libGLX_nvidia/libcuda device-file setup) reads
+     * params even when a pre-GSP Kepler runs with runtime_engines=0, so the
+     * compat major-195 nodes must publish the tree too. */
+    if (!nv_rs_runtime_engines() && !nv_rs_rmapi_owns_standard_nodes())
         return;
     if (kern_path("/proc/driver/nvidia", LOOKUP_FOLLOW, &existing) == 0) {
         path_put(&existing);
@@ -4122,6 +4159,8 @@ void nv_rs_rmapi_os_kernel_unmap_video(u64 address);
 void *nv_rs_rmapi_os_kernel_address(u64 token);
 u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, size_t length);
+u32 nv_rs_rmapi_os_scan_rustmark(u64 token, u64 offset, u64 length, u64 *offs_out,
+                                 u32 max_outs, u32 *words_out, u32 *best_time_out);
 u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu_id, u64 token, u64 offset,
                                       u64 expected, u64 desired, u64 *prev_out);
 u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
@@ -7495,6 +7534,59 @@ u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, siz
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
+}
+
+/* Finds up to max_outs rustmark 0.3.1 64-byte uniform blocks in a mapped system
+ * memory allocation range and returns their offsets from the range start, plus
+ * the newest matching block's 16 words. Used by the synthetic Kepler renderer
+ * (`SD-1951f`) to read pick/zoom and VRAM-cube state without a per-byte copy. */
+u32 nv_rs_rmapi_os_scan_rustmark(u64 token, u64 offset, u64 length, u64 *offs_out,
+                                 u32 max_outs, u32 *words_out, u32 *best_time_out)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u64 total;
+    u64 i;
+    u32 count = 0;
+
+    if (!offs_out || !words_out || !best_time_out || max_outs == 0)
+        return 0;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc || alloc->external_dma) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        return 0;
+    }
+    total = alloc->count << PAGE_SHIFT;
+    if (offset > total || length > total - offset) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        return 0;
+    }
+    if (nv_rs_rmapi_kernel_mapped_locked(alloc) == 0 && length >= 64) {
+        const u8 *base = (const u8 *)alloc->kernel + offset;
+
+        for (i = 0; i + 64 <= length;) {
+            const u32 *w = (const u32 *)(base + i);
+
+            if (READ_ONCE(w[2]) == 0x3e6147aeU && READ_ONCE(w[3]) == 0x41c00000U &&
+                READ_ONCE(w[4]) == 0x3f800000U && READ_ONCE(w[5]) == 0x3f19999aU &&
+                READ_ONCE(w[10]) == 0x3f0ccccdU) {
+                if (count < max_outs)
+                    offs_out[count++] = i;
+                if (READ_ONCE(w[0]) >= *best_time_out) {
+                    u32 j;
+
+                    for (j = 0; j < 16; j++)
+                        words_out[j] = READ_ONCE(w[j]);
+                    *best_time_out = READ_ONCE(w[0]);
+                }
+                i += 64;
+            } else {
+                i += 4;
+            }
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return count;
 }
 
 struct nv_rs_dma_check_ctx {
@@ -13191,24 +13283,23 @@ static bool nv_rs_desc_reply_copy(struct nv_rs_desc_reply *reply, void __user *u
  * request block names and the RM status it carries; false for other requests and short blocks. */
 static bool nv_rs_rmapi_rm_op_status(u32 command, const u8 *top, u32 size, u32 *id, u32 *st)
 {
+    size_t offset;
+
     if (size < 0x20)
         return false;
-    if (command == 0x2b) {
-        *id = *(const u32 *)(top + 12);
-        *st = size >= 0x30 ? *(const u32 *)(top + 40) : *(const u32 *)(top + 28);
-        return true;
-    }
-    if (command == 0x2a) {
-        *id = *(const u32 *)(top + 8);
-        *st = *(const u32 *)(top + 28);
-        return true;
-    }
     if (command == 0x4a && size >= 0xb8) {
         *id = *(const u32 *)(top + 8);
         *st = *(const u32 *)(top + 0x14);
         return true;
     }
-    return false;
+    if (command != 0x2b && command != 0x2a)
+        return false;
+    offset = nv_rs_rmapi_status_offset(command, size);
+    if (offset == (size_t)-1 || offset + sizeof(u32) > size)
+        return false;
+    *id = *(const u32 *)(top + (command == 0x2b ? 12 : 8));
+    *st = *(const u32 *)(top + offset);
+    return true;
 }
 
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
@@ -16775,6 +16866,103 @@ static struct nv_rs_rmapi_gpu_node *nv_rs_rmapi_live_gpu_node_locked(u32 gpu_id)
     return NULL;
 }
 
+/* A refcounted PCI lease of gpu_id when its live node is a Kepler GPU
+ * (PMC_BOOT_0 arch 0x0e0..=0x10f) and has its owner, else NULL. Kepler has
+ * no pre-GSP engine activation, so it has no LiveEngine; the RM API uses
+ * this lease to reach the GPU's BAR0 PRAMIN window for CPU zeroing. The
+ * caller must call nv_rs_pci_put(). */
+static DEFINE_MUTEX(nv_rs_rmapi_kepler_scrub_mutex);
+
+void nv_rs_rmapi_kepler_scrub_lock(void)
+{
+    mutex_lock(&nv_rs_rmapi_kepler_scrub_mutex);
+}
+
+void nv_rs_rmapi_kepler_scrub_unlock(void)
+{
+    mutex_unlock(&nv_rs_rmapi_kepler_scrub_mutex);
+}
+
+struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get(u32 gpu_id)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    struct nv_rs_pci *pci = NULL;
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node && node->boot0 != 0 && node->owner) {
+        u32 arch = (node->boot0 >> 20) & 0x1ff;
+
+        if (arch >= 0x0e0 && arch <= 0x10f)
+            pci = nv_rs_gpu_owner_pci_get(node->owner);
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return pci;
+}
+
+/* Capture the generation of the live Kepler node before a deferred PRAMIN
+ * scrub drops the RM locks; a reprobe at the same BDF gets a new generation. */
+int nv_rs_rmapi_kepler_generation(u32 gpu_id, unsigned int *out_generation)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned long flags;
+    int found = 0;
+
+    if (!out_generation)
+        return 0;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node && node->boot0 != 0 && node->owner) {
+        u32 arch = (node->boot0 >> 20) & 0x1ff;
+
+        if (arch >= 0x0e0 && arch <= 0x10f) {
+            *out_generation = node->generation;
+            found = 1;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return found;
+}
+
+/* Refcounted PCI lease only while gpu_id still is the exact Kepler instance
+ * `generation`. The caller holds it across the scrub, so a reprobe cannot
+ * redirect the zeroing to a successor GPU at the same BDF. */
+struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get_exact(u32 gpu_id, unsigned int generation)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    struct nv_rs_pci *pci = NULL;
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node && node->boot0 != 0 && node->owner &&
+        node->generation == generation) {
+        u32 arch = (node->boot0 >> 20) & 0x1ff;
+
+        if (arch >= 0x0e0 && arch <= 0x10f)
+            pci = nv_rs_gpu_owner_pci_get(node->owner);
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return pci;
+}
+
+/* Toggle PCI bus mastering for a Kepler GPU through its lease so the removed
+ * and suspend-revoked guards and p->access serialization apply. The modeset
+ * module holds a gpu_id, not a lease, and asks the main module to perform the
+ * operation. */
+int nv_rs_rmapi_gpu_bus_master(u32 gpu_id, bool enable)
+{
+    struct nv_rs_pci *pci = nv_rs_rmapi_kepler_pci_get(gpu_id);
+    int error;
+
+    if (!pci)
+        return -ENODEV;
+    error = nv_rs_pci_bus_master(pci, enable);
+    nv_rs_pci_put(pci);
+    return error;
+}
+
 void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
                                         u64 idle_secs, u32 power_cap_mw)
 {
@@ -18371,13 +18559,26 @@ int nv_rs_rmapi_node_init(void)
                                     1,
                                     false);
     {
-        /* The chipset input of the host capabilities: the first host bridge the PCI core
-         * lists (configuration ids only; nothing of a GPU is touched). */
+        /* The chipset input of the host capabilities and 0x104: the first host bridge and
+         * ISA/LPC bridge the PCI core lists (configuration ids only; nothing of a GPU is
+         * touched). */
         struct pci_dev *bridge = pci_get_class(PCI_CLASS_BRIDGE_HOST << 8, NULL);
-        if (bridge) {
-            nv_rs_rmapi_set_host_bridge(state, bridge->vendor, bridge->device);
-            pci_dev_put(bridge);
+        struct pci_dev *isa = pci_get_class(PCI_CLASS_BRIDGE_ISA << 8, NULL);
+        if (bridge || isa) {
+            nv_rs_rmapi_set_host_bridge(state,
+                                        isa ? isa->vendor : 0xffffu,
+                                        isa ? isa->device : 0xffffu,
+                                        isa ? isa->subsystem_vendor : 0xffffu,
+                                        isa ? isa->subsystem_device : 0xffffu,
+                                        bridge ? bridge->vendor : 0u,
+                                        bridge ? bridge->device : 0u,
+                                        bridge ? bridge->subsystem_vendor : 0xffffu,
+                                        bridge ? bridge->subsystem_device : 0xffffu);
         }
+        if (isa)
+            pci_dev_put(isa);
+        if (bridge)
+            pci_dev_put(bridge);
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
@@ -18605,6 +18806,8 @@ void nv_rs_rmapi_node_exit(void)
     cancel_work_sync(&nv_rs_pgraph_rc_work);
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);
+    atomic_set(&nv_rs_kepler_stopping, 1);
+    cancel_work_sync(&nv_rs_kepler_service_work);
     cancel_delayed_work_sync(&nv_rs_channel_sample_work);
 #endif
     nv_rs_rmapi_stop_backing_reclaim();

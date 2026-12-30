@@ -343,7 +343,7 @@ fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
 /// repeat this control in a loop, so a listener holds one slot at most. A callback the full
 /// queue refuses is marked on its event and queued by the next deferred pass
 /// ([`retry_host_engine_notifications`]).
-fn notify_host_engine_list(
+pub(crate) fn notify_host_engine_list(
     events: &mut nv_rs_core::rmapi::event::Table<impl nv_rs_core::rmapi::slab::RmAlloc>,
     gpu: u32,
     h_event: u32,
@@ -18420,7 +18420,7 @@ mod tests {
                 pad: [0; 6],
             };
             // SAFETY: as above
-            let st = unsafe { crate::rmapi_node::modeset_vram_alloc(1, 4 << 20, 0, 0, &mut out) };
+            let st = unsafe { crate::rmapi_node::modeset_vram_alloc(1, 4 << 20, 0, 0, &mut out, false) };
             assert_eq!((st, out.size), (0, 4 << 20));
             assert_eq!(pma(), (SEQ + 6, HEAP - (6 << 20)));
             // SAFETY: as above

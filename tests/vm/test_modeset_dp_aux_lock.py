@@ -241,7 +241,7 @@ class DpAuxLockTests(unittest.TestCase):
             run_probe(probe, "modeset_dp_aux_lock")
 
     def test_close_cancels_the_hotplug_work_after_its_callback(self):
-        close = extract_function(MODESET_SOURCE.read_text(), "static void kms_put_device_locked(")
+        close = extract_function(MODESET_SOURCE.read_text(), "static int kms_put_device_locked(")
         unregister = close.index("nv_rs_modeset_unregister_irq_callback((u32)dev->hotplug_irq_slot)")
         cancel = close.index("cancel_work_sync(&dev->hotplug_work)")
         self.assertLess(unregister, cancel)

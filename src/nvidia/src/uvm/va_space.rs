@@ -2620,17 +2620,25 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         block: &[u8],
     ) -> Result<NvStatus, Unavailable> {
         let (base, length, offset) = (get64(block, 0), get64(block, 8), get64(block, 0x10));
-        let count = get64(block, 0x2418);
+        let r470 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470;
+        // `gpuAttributesCount` / `rmCtrlFd` / `hClient` / `hMemory` follow the
+        // 32-entry attribute array in 470, the 256-entry one in 580.
+        let (count_offset, fd_offset, client_offset, object_offset) = if r470 {
+            (0x498, 0x4a0, 0x4a4, 0x4a8)
+        } else {
+            (0x2418, 0x2420, 0x2424, 0x2428)
+        };
+        let count = get64(block, count_offset);
         let memory = RmUserObject {
-            control_fd: get32(block, 0x2420) as i32,
-            client: get32(block, 0x2424),
-            object: get32(block, 0x2428),
+            control_fd: get32(block, fd_offset) as i32,
+            client: get32(block, client_offset),
+            object: get32(block, object_offset),
             kernel_pin: false,
         };
         if range_invalid(base, length, PAGE_SIZE_4K) {
             return Ok(status::INVALID_ADDRESS);
         }
-        if count == 0 || count > ioctl::MAX_GPUS as u64 {
+        if count == 0 || count > ioctl::active_max_gpus() as u64 {
             return Ok(status::INVALID_ARGUMENT);
         }
         let end = base + length - 1;
@@ -3576,11 +3584,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend: &mut impl Backend,
         block: &[u8],
     ) -> Result<NvStatus, Unavailable> {
-        let (base, length, count) = (get64(block, 0), get64(block, 8), get64(block, 0x2410));
+        let count_offset = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+            0x490
+        } else {
+            0x2410
+        };
+        let (base, length, count) = (get64(block, 0), get64(block, 8), get64(block, count_offset));
         if range_invalid(base, length, PAGE_SIZE) {
             return Ok(status::INVALID_ADDRESS);
         }
-        if count > ioctl::MAX_GPUS as u64 {
+        if count > ioctl::active_max_gpus() as u64 {
             return Ok(status::INVALID_ARGUMENT);
         }
         let end = base + length - 1;
@@ -4506,7 +4519,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let base = get64(block, 0);
         let length = get64(block, 8);
         let proc_uuid = uuid(block, 16);
-        let cpu_nid = get32(block, 32) as i32;
+        let cpu_nid = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+            // `UVM_SET_PREFERRED_LOCATION_PARAMS` in 470 ends at `rmStatus` (+0x20);
+            // there is no `preferredCpuNumaNode` field.
+            -1
+        } else {
+            get32(block, 32) as i32
+        };
         if !self.is_managed_range(base, length) {
             return status::INVALID_ADDRESS;
         }

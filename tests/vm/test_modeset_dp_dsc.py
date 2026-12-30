@@ -1870,15 +1870,29 @@ DRM_CLOCK_TEST_HEADER = r"""
 #include <string.h>
 
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 
+#define DRM_FORMAT_MOD_INVALID UINT64_MAX
+#define NV_RS_GEM_NVKMS 0
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
 struct drm_device { int dummy; };
 struct drm_format_info { u32 format; };
-struct drm_framebuffer { const struct drm_format_info *format; };
-struct drm_plane_state { struct drm_framebuffer *fb; };
-struct drm_plane { struct drm_plane_state *state; };
-struct drm_crtc { struct drm_device *dev; struct drm_plane *primary; };
+struct drm_framebuffer {
+    const struct drm_format_info *format;
+    u64 modifier;
+    u32 pitches[4];
+    u32 offsets[4];
+    u32 width, height;
+};
+struct nv_rs_kms_memory { u8 block_linear; };
+struct nv_rs_gem_object { int kind; struct nv_rs_kms_memory *kms_mem; bool kms_disowned; };
+struct nv_rs_drm_fb { bool has_modifier; struct nv_rs_gem_object *nv_gem; };
+struct drm_plane_state { struct drm_framebuffer *fb; struct drm_crtc *crtc; bool visible; };
+struct drm_plane { struct drm_plane_state *state; int type; };
+struct drm_crtc { struct drm_device *dev; struct drm_plane *primary, *cursor; };
+struct nv_rs_drm_crtc { struct drm_crtc base; u32 head; };
 struct drm_connector_state { struct drm_crtc *crtc; };
 struct drm_connector { struct drm_device *dev; struct drm_connector_state *state; };
 struct drm_display_mode {
@@ -1889,13 +1903,25 @@ struct drm_display_mode {
 };
 enum drm_mode_status { MODE_OK = 0, MODE_CLOCK_HIGH = 1, MODE_CLOCK_LOW = 2 };
 #define NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST 1
+struct drm_color_lut {
+    u16 red, green, blue, reserved;
+};
+struct drm_property_blob {
+    u32 length;
+};
+static inline int drm_color_lut_size(const struct drm_property_blob *blob) {
+    return (int)(blob->length / sizeof(struct drm_color_lut));
+}
 struct drm_crtc_state {
     bool enable;
     bool active;
     bool async_flip;
     bool needs_modeset;
     struct drm_display_mode adjusted_mode;
+    struct drm_property_blob *gamma_lut;
+    bool color_mgmt_changed;
 };
+#define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 typedef struct drm_crtc_state nv_rs_drm_atomic_state_t;
 
 struct nv_rs_kms_device { int dummy; };
@@ -1908,6 +1934,7 @@ struct nv_rs_kms_mode_timings {
 struct nv_rs_kms_gpu_caps {
     u8  display_present;
     u32 core_channel_class;
+    u32 disp_class;
 };
 struct nv_rs_kms_connector_info {
     u32 dpy_id, type, sor_index;
@@ -1927,10 +1954,18 @@ struct nv_rs_kms_ops {
                          u32 connector_type, u32 sor_index,
                          const struct nv_rs_kms_mode_timings *mode,
                          u32 fb_format);
+    int (*prepare_head)(struct nv_rs_kms_device *dev, u32 head, bool enable);
 };
 
 static struct nv_rs_kms_ops nv_kms;
 static struct nv_rs_drm_device mock_nv_dev;
+static u32 mock_prepare_head_calls;
+static int mock_prepare_head_rc;
+static int mock_prepare_head(struct nv_rs_kms_device *dev, u32 head, bool enable) {
+    (void)dev; (void)head; (void)enable;
+    mock_prepare_head_calls++;
+    return mock_prepare_head_rc;
+}
 static struct drm_plane_state *mock_new_ps;
 static struct drm_plane_state *mock_old_ps;
 static u32 mock_validate_calls;
@@ -1963,6 +1998,8 @@ static void nv_rs_kms_exit(int idx) { (void)idx; }
 static struct nv_rs_drm_connector *to_nv_conn(struct drm_connector *c) {
     return (struct nv_rs_drm_connector *)((char *)c - offsetof(struct nv_rs_drm_connector, base));
 }
+#define to_nv_crtc(c) ((struct nv_rs_drm_crtc *)(c))
+#define to_nv_fb(f) ((struct nv_rs_drm_fb *)(f))
 static struct drm_crtc_state *drm_atomic_get_new_crtc_state(nv_rs_drm_atomic_state_t *s,
                                                             struct drm_crtc *c) {
     (void)c;
@@ -1978,9 +2015,16 @@ static struct drm_plane_state *drm_atomic_get_new_plane_state(nv_rs_drm_atomic_s
     (void)s; (void)p;
     return mock_new_ps;
 }
+static int nv_rs_fb_validate_scanout(struct nv_rs_drm_device *nv_dev,
+                                     struct nv_rs_kms_device *kms,
+                                     struct drm_framebuffer *fb) {
+    (void)nv_dev; (void)kms; (void)fb;
+    return 0;
+}
 static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
+                                             struct nv_rs_kms_device *kms,
                                              struct drm_plane_state *ps) {
-    (void)nv_dev; (void)ps;
+    (void)nv_dev; (void)kms; (void)ps;
     return true;
 }
 static struct drm_plane_state *drm_atomic_get_old_plane_state(nv_rs_drm_atomic_state_t *s,
@@ -2002,6 +2046,10 @@ int main(void) {
         .active = true,
         .adjusted_mode = { .hdisplay = 3840, .vdisplay = 2160, .clock = 2331750 },
     };
+    struct nv_rs_kms_device dummy_kms = {0};
+
+    nv_kms.prepare_head = mock_prepare_head;
+    mock_nv_dev.kms_dev = &dummy_kms;
 
     /* Ada (C77D < C97D): 2,331,750 kHz exceeds 31-bit single-head limit -> -EINVAL. */
     mock_nv_dev.caps.display_present = 1;
@@ -2037,6 +2085,19 @@ int main(void) {
     st.adjusted_mode.clock = -1;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
 
+    /* GAMMA_LUT accepts 256/1024 entries; other sizes fail closed. */
+    st.adjusted_mode.clock = 148500;
+    {
+        struct drm_property_blob gamma = { .length = 100U * sizeof(struct drm_color_lut) };
+        st.gamma_lut = &gamma;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+        gamma.length = 256U * sizeof(struct drm_color_lut);
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        gamma.length = 1024U * sizeof(struct drm_color_lut);
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        st.gamma_lut = NULL;
+    }
+
     /* Connector mode_valid mirrors pre-C97D 31-bit filter so 4K@240Hz is pruned
      * before atomic modeset, letting userspace auto-select 4K@120Hz DSC. */
     struct nv_rs_drm_connector nv_conn;
@@ -2068,14 +2129,13 @@ int main(void) {
 
     /* Major C4IM5: Both mode_valid and atomic_check delegate link/DSC feasibility to
      * nv_kms.validate_mode, while steady-state page flips skip RM/AUX round-trips! */
-    struct nv_rs_kms_device dummy_kms = {0};
     struct drm_connector_state cs = { .crtc = &crtc };
     struct drm_format_info fmt8 = { .format = 0x34325258U };
     struct drm_format_info fmt10 = { .format = 0x30335258U };
     struct drm_framebuffer fb8 = { .format = &fmt8 };
     struct drm_framebuffer fb10 = { .format = &fmt10 };
-    struct drm_plane_state ps8 = { .fb = &fb8 };
-    struct drm_plane_state ps10 = { .fb = &fb10 };
+    struct drm_plane_state ps8 = { .fb = &fb8, .crtc = &crtc, .visible = true };
+    struct drm_plane_state ps10 = { .fb = &fb10, .crtc = &crtc, .visible = true };
     struct drm_plane prim = { .state = &ps8 };
     crtc.primary = &prim;
     mock_nv_dev.kms_dev = &dummy_kms;
@@ -2083,6 +2143,7 @@ int main(void) {
     mock_nv_dev.connectors[0] = nv_conn;
     mock_nv_dev.connectors[0].base.state = &cs;
     nv_kms.validate_mode = mock_validate_mode;
+    nv_kms.prepare_head = mock_prepare_head;
 
     /* mode_valid rejects unavailable DSC with MODE_CLOCK_HIGH */
     mock_validate_calls = 0U;
@@ -2110,6 +2171,59 @@ int main(void) {
     mock_new_ps = &ps10;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
     assert(mock_validate_calls == 1U && mock_validate_last_fmt == 0x30335258U);
+
+    /* Kepler (disp_class 0x9170): an active CRTC requires a visible primary
+     * plane attached to it, so drm_framebuffer_remove() gets -EINVAL and
+     * retries with the CRTC disabled instead of failing in atomic_flush. */
+    mock_validate_rc = 0;
+    mock_old_ps = &ps8;
+    mock_new_ps = &ps8;
+    st.needs_modeset = false;
+    mock_nv_dev.caps.disp_class = 0x9170U;
+    crtc.primary = &prim;
+    prim.state = &ps8;
+    ps8.fb = &fb8;
+    ps8.crtc = &crtc;
+    ps8.visible = true;
+    mock_validate_calls = 0U;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    assert(mock_validate_calls == 0U);
+
+    /* Missing primary plane. */
+    crtc.primary = NULL;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    crtc.primary = &prim;
+
+    /* Detached primary framebuffer. */
+    ps8.fb = NULL;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    ps8.fb = &fb8;
+
+    /* Primary plane not attached to this CRTC. */
+    ps8.crtc = NULL;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    ps8.crtc = &crtc;
+
+    /* Invisible primary plane. */
+    ps8.visible = false;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    ps8.visible = true;
+
+    /* No plane state in this commit: fall back to primary->state. */
+    mock_new_ps = NULL;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    prim.state = NULL;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    prim.state = &ps8;
+    mock_new_ps = &ps8;
+
+    /* Disable retry pass (enable=false, primary fb already removed) passes. */
+    crtc.primary = NULL;
+    st.enable = false;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    st.enable = true;
+    st.active = false;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
     return 0;
 }
 """
@@ -2325,8 +2439,8 @@ CLOSE_CHANNEL_FIELDS = r"""
 
 
 def close_device(source):
-    signature = "static void kms_put_device_locked(struct nv_rs_kms_device *dev)\n{"
-    return extract_function(source, signature) + "\n" + extract_function(source, "static void kms_close_device(")
+    signature = "static int kms_put_device_locked(struct nv_rs_kms_device *dev)\n{"
+    return extract_function(source, signature) + "\n" + extract_function(source, "static int kms_close_device(")
 
 
 def close_dependencies(source):
@@ -2337,9 +2451,17 @@ def close_dependencies(source):
 #define detach_pushbuf true
 #define atomic_read(p) (*(p))
 #define atomic64_read(p) (*(p))
+static int kms_kepler_quarantine_process(u32 gpu_id) { (void)gpu_id; return 0; }
+static bool kms_kepler_mem_may_retain(struct nv_rs_kms_device *dev,
+                                      struct nv_rs_kms_mem_entry *entry) {
+    return dev && dev->caps.disp_class == 0x9170U &&
+           !dev->kep_quiesce_confirmed &&
+           atomic_read(&entry->kep_hw_ref) != 0;
+}
 #define nv_rs_irq_stats_dump() ((void)0)
 #define nv_rs_modeset_dma_park(...) abort()
 #define nv_rs_modeset_gsp_detach_pushbuf(...) (abort(), 0U)
+#define EBUSY 16
 #define writel(...) abort()
 #define udelay(us) ((void)(us))
 #define usleep_range(lo, hi) ((void)(lo), (void)(hi))
@@ -2966,12 +3088,20 @@ static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
          &pos->member != (head); \\
          pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
-struct nv_rs_kms_mem_entry {{ struct list_head link; }};
+struct nv_rs_kms_memory {{ bool is_vidmem; }};
+struct nv_rs_kms_mem_entry {{
+    struct list_head link;
+    struct nv_rs_kms_memory mem;
+    bool vram_retained;
+    u32 retained_gpu;
+    int kep_hw_ref;
+}};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
     bool retiring;
+    bool kep_unquiesced;
     u64 seq;
     u32 gpu_id;
     u32 h_client;
@@ -3008,7 +3138,7 @@ struct nv_rs_kms_device {{
     u32 gpu_id;
     u32 h_client;
     bool rm_open;
-    bool hw_channels_ready, dp_manual_enabled;
+    bool hw_channels_ready, dp_manual_enabled, kep_quiesce_confirmed;
     u32 ca_boot_dpy, ca_boot_head;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class; }} caps;
 {CLOSE_CHANNEL_FIELDS}
@@ -3083,9 +3213,14 @@ static void cancel_work_sync(int *w) {{ (void)w; }}
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{
     (void)d; (void)f; (void)h; (void)a;
 }}
-static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
+static bool kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
+    (void)d; (void)e;
+    return true;
+}}
+static void kms_retain_vidmem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
     (void)d; (void)e;
 }}
+static void kms_kepler_retained_mem_process(u32 gpu_id) {{ (void)gpu_id; }}
 static void iounmap(void __iomem *p) {{ (void)p; log_ev_push(EV_IOUNMAP, 0U); }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
     assert(b && b->os_handle != NULL);
@@ -3125,6 +3260,8 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     dev->dsc_teardown_fec_ready_mask &= ~dpy_id;
     return true;
 }}
+static bool kms_kepler_b1_quiesce(struct nv_rs_kms_device *dev) {{ (void)dev; return true; }}
+static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev) {{ (void)dev; }}
 
 {mark_fn}
 {pending_fn}
@@ -3145,6 +3282,7 @@ static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
     INIT_LIST_HEAD(&d->retained_mem_list);
     d->session_retention = calloc(1, sizeof(*d->session_retention));
     assert(d->session_retention != NULL);
+    INIT_LIST_HEAD(&d->session_retention->retained_mem_list);
     d->refcount = 1U;
     d->gpu_id = 0x10U;
     d->h_client = 0xc1d00000U;
@@ -3352,7 +3490,7 @@ struct nv_rs_kms_device {{
     bool has_physical_connectors;
     bool connector_probe_ok;
     u32 num_heads;
-    struct {{ u32 max_sors; }} caps;
+    struct {{ u32 max_sors, disp_class; }} caps;
     u32 dsc_teardown_sink_mask;
     u32 hdmi_pending_disable_mask;
     u32 dsc_teardown_fec_mask;
@@ -3397,6 +3535,7 @@ static void test_mutex_lock(pthread_mutex_t *m) {{
 #define mutex_lock(m) test_mutex_lock(m)
 #define mutex_unlock(m) pthread_mutex_unlock(m)
 /* as the default virtual_display=1 */
+static char *virtual_edid_hex;
 static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ return dev->has_physical_connectors ? 0U : 1U; }}
 static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
     (void)t; (void)dt; *internal = 0U; return NV_RS_KMS_CONN_DP;
@@ -3552,7 +3691,13 @@ int main(void) {{
     assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 0U);
     assert(dev.has_physical_connectors && dev.connector_probe_ok);
     mock_supported_mask = 0U; /* a GPU without displays keeps its virtual connector */
+    virtual_edid_hex = NULL;
     assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U && conns[0].connected);
+    assert(conns[0].type == NV_RS_KMS_CONN_DP && conns[0].internal == 0U);
+    virtual_edid_hex = (char *)"panel-edid";
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U && conns[0].connected);
+    assert(conns[0].type == NV_RS_KMS_CONN_EDP && conns[0].internal == 1U);
+    virtual_edid_hex = NULL;
     assert(!dev.has_physical_connectors);
     mock_supported_mask = 0x2000U;
     mock_connected_mask = 0U;
@@ -3730,12 +3875,20 @@ static bool mock_teardown_return = true;
     pthread_mutex_unlock(&(wq)->m); \\
 }} while (0)
 
-struct nv_rs_kms_mem_entry {{ struct list_head link; }};
+struct nv_rs_kms_memory {{ bool is_vidmem; }};
+struct nv_rs_kms_mem_entry {{
+    struct list_head link;
+    struct nv_rs_kms_memory mem;
+    bool vram_retained;
+    u32 retained_gpu;
+    int kep_hw_ref;
+}};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
     bool retiring;
+    bool kep_unquiesced;
     u64 seq;
     u32 gpu_id;
     u32 h_client;
@@ -3772,7 +3925,7 @@ struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
-    bool rm_open, hw_channels_ready, is_placeholder, removing;
+    bool rm_open, hw_channels_ready, is_placeholder, removing, kep_quiesce_confirmed;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_teardown_sleep_mask;
@@ -3835,6 +3988,7 @@ static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{
     }}
     return 0;
 }}
+static int nv_rs_modeset_query_gpu_caps_v2(u32 g, struct nv_rs_kms_gpu_caps *c) {{ return nv_rs_modeset_query_gpu_caps(g, c); }}
 static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return rm_open_fails ? -EAGAIN : 0; }}
 static bool probe_channels;
 static u32 fail_head, irq_calls, gpu_closes, client_frees, dma_frees;
@@ -3875,7 +4029,9 @@ static void cancel_work_sync(int *w) {{ (void)w; }}
 #define kms_virtual_timer_fini(hs) ((void)(hs))
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{ (void)d;(void)f;(void)h;(void)a; }}
 static bool kms_bar1_quiesce_active_locked(u32 gpu_id) {{ (void)gpu_id; return false; }}
-static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
+static bool kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; return true; }}
+static void kms_retain_vidmem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
+static void kms_kepler_retained_mem_process(u32 gpu_id) {{ (void)gpu_id; }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
     if (probe_channels) {{
         assert(b->os_handle && client_frees);
@@ -3933,6 +4089,9 @@ static int nv_rs_nvkms_dpy_attr_set(u32 r, u32 dpy, u32 attr, s64 val) {{
 static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *d) {{ return d->dsc_teardown_sink_mask; }}
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ return kms_dp_pending_dsc_mask_locked(d); }}
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 s, u32 f, u32 r) {{ d->dsc_teardown_sink_mask |= s | f | r; }}
+static int kms_kepler_b1_init(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
+static bool kms_kepler_b1_quiesce(struct nv_rs_kms_device *d) {{ (void)d; return true; }}
+static void kms_kepler_b1_fini(struct nv_rs_kms_device *d) {{ (void)d; }}
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *h) {{ return h->hw_dsc_enabled || h->hw_detach_pending; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)dev; (void)hs; (void)pre_modeset;
@@ -4547,10 +4706,11 @@ struct nv_rs_kms_device {{
     bool rm_open; u32 gpu_id;
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool dp_manual_enabled;
+    bool kep_b1_ready, kep_commit_warned;
     int commit_lock; u32 h_client;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
     struct {{
-        u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors;
+        u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors, disp_class;
         u8 generic_page_kind, page_kind_generation, sector_layout;
         bool is_gsp_rm;
     }} caps;
@@ -4580,6 +4740,10 @@ struct nv_rs_kms_head_commit {{
 struct nv_rs_kms_mem_entry {{ u32 pad; struct nv_rs_kms_memory mem; u8 scanout_vram_valid; }};
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 {unresolved_fn}
+static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *d,
+                                    const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)c; return 0;
+}}
 static bool mock_make_room_ok = true;
 static bool mock_win_room_ok = true;
 static bool mock_core_room_ok = true;
@@ -4840,6 +5004,7 @@ static bool ca_multi, ca_rgb8;
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
 static void kms_vblank_sem_start(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
+static int kms_prepare_head_locked(struct nv_rs_kms_device *d, u32 h, bool e) {{ (void)d; (void)h; (void)e; return 0; }}
 {extract_function(source, "static int kms_commit_head(")}
 
 int main(void) {{
@@ -4857,6 +5022,7 @@ int main(void) {{
     dev.caps.core_channel_class = 0xc77dU;
     dev.caps.window_channel_class = 0xc67eU;
     dev.caps.max_sors = 4U;
+    dev.caps.disp_class = 0xc770U;
     dev.disp_bar0 = bar0;
     dev.core_pb.cpu_va = &pb;
 
@@ -6212,7 +6378,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev) {{
     *out_dev = &mock_dev_virt;
     return 0;
 }}
-static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; mock_closed_count++; }}
+static int kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; mock_closed_count++; return 0; }}
 static int kms_find_device_instance_strict(u32 gpu_id, u32 *out_inst) {{
     for (u32 i = 0; i < mock_gpu_count; i++) {{
         if (mock_gpu_ids[i] == gpu_id) {{
@@ -7472,9 +7638,10 @@ struct nv_rs_kms_device {{
     bool rm_open; u32 gpu_id;
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool dp_manual_enabled;
+    bool kep_b1_ready, kep_commit_warned;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
     struct {{
-        u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors;
+        u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors, disp_class;
         u8 generic_page_kind, page_kind_generation, sector_layout;
         bool is_gsp_rm;
     }} caps;
@@ -7660,6 +7827,10 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
 {KMS_HW_DETACH_HEAD_CORE_STUB}
 {KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB}
+static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *d,
+                                     const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)c; return 0;
+}}
 
 #define BIT(n) (1U << (n))
 #define msleep(ms) ((void)(ms))

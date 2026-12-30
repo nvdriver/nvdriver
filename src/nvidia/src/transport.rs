@@ -10,21 +10,52 @@ use nv_rs_abi::{
 pub const RM_ALLOC_LEGACY_IOCTL: u32 = 0xc020462b;
 /// NVOS21 (32-byte wrapper) and NVOS64 (48-byte wrapper) are separate formats,
 /// not a native/compat distinction. Both are used unchanged on i386/x86_64.
+///
+/// Under the 470 legacy interface the same two lengths carry older layouts:
+/// 32-byte NVOS21 has `status` at +24 and no `paramsSize`, and 40-byte NVOS64
+/// has `pRightsRequested` at +24 and `status` at +32. 580.178.04's 32-byte
+/// NVOS21 has `paramsSize` at +24 and `status` at +28.
 pub fn decode_alloc(top: &[u8]) -> Result<RmAlloc, TransportError> {
-    if top.len() == 48 {
-        return Ok(RmAlloc::decode(top).expect("fixed length"));
-    }
-    if top.len() != 32 {
-        return Err(TransportError::TopLength {
-            expected: 48,
-            actual: top.len(),
-        });
-    }
     let mut expanded = [0u8; 48];
-    crate::le::idx::copy(&mut expanded[..24], &top[..24]);
-    crate::le::idx::copy(&mut expanded[32..36], &top[24..28]);
-    crate::le::idx::copy(&mut expanded[40..44], &top[28..32]);
-    Ok(RmAlloc::decode(&expanded).expect("fixed length"))
+    match top.len() {
+        48 => Ok(RmAlloc::decode(top).expect("fixed length")),
+        32 | 40 if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 => {
+            crate::le::idx::copy(&mut expanded[..24], &top[..24]);
+            if top.len() == 40 {
+                crate::le::idx::copy(&mut expanded[24..32], &top[24..32]);
+                crate::le::idx::put_u32(&mut expanded, 40, crate::le::idx::u32(top, 32));
+            } else {
+                crate::le::idx::put_u32(&mut expanded, 40, crate::le::idx::u32(top, 24));
+            }
+            Ok(RmAlloc::decode(&expanded).expect("fixed length"))
+        }
+        32 | 40 => {
+            crate::le::idx::copy(&mut expanded[..24], &top[..24]);
+            crate::le::idx::copy(&mut expanded[32..36], &top[24..28]);
+            crate::le::idx::copy(&mut expanded[40..44], &top[28..32]);
+            Ok(RmAlloc::decode(&expanded).expect("fixed length"))
+        }
+        actual => Err(TransportError::TopLength {
+            expected: 48,
+            actual,
+        }),
+    }
+}
+
+fn encode_legacy_alloc(top: &mut [u8], encoded: &[u8; 48]) {
+    if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+        crate::le::idx::copy(&mut top[..24], &encoded[..24]);
+        if top.len() == 40 {
+            crate::le::idx::copy(&mut top[24..32], &encoded[24..32]);
+            crate::le::idx::put_u32(top, 32, crate::le::idx::u32(encoded, 40));
+        } else {
+            crate::le::idx::put_u32(top, 24, crate::le::idx::u32(encoded, 40));
+        }
+    } else {
+        crate::le::idx::copy(&mut top[..24], &encoded[..24]);
+        crate::le::idx::copy(&mut top[24..28], &encoded[32..36]);
+        crate::le::idx::copy(&mut top[28..32], &encoded[40..44]);
+    }
 }
 pub trait RmBackend {
     /// Read-only validation before the OS adapter follows nested user pointers.
@@ -141,7 +172,17 @@ pub fn dispatch<B: RmBackend>(
         }
         RM_ALLOC_IOCTL | RM_ALLOC_LEGACY_IOCTL => {
             let legacy = request == RM_ALLOC_LEGACY_IOCTL;
-            top_length(top, if legacy { 32 } else { 48 })?;
+            let valid = if legacy {
+                matches!(top.len(), 32 | 40)
+            } else {
+                top.len() == 48
+            };
+            if !valid {
+                return Err(TransportError::TopLength {
+                    expected: if legacy { 32 } else { 48 },
+                    actual: top.len(),
+                });
+            }
             let mut args = decode_alloc(top).expect("length checked");
             // Linux escape.c forces all userspace root classes to ROOT_CLIENT.
             if matches!(args.class, 0 | 1 | 0x41) {
@@ -164,9 +205,7 @@ pub fn dispatch<B: RmBackend>(
             let mut encoded = [0u8; 48];
             args.encode(&mut encoded).expect("fixed buffer");
             if legacy {
-                crate::le::idx::copy(&mut top[..24], &encoded[..24]);
-                crate::le::idx::copy(&mut top[24..28], &encoded[32..36]);
-                crate::le::idx::copy(&mut top[28..32], &encoded[40..44]);
+                encode_legacy_alloc(top, &encoded);
             } else {
                 crate::le::idx::copy(&mut top[..44], &encoded[..44]);
             }
@@ -393,6 +432,61 @@ mod tests {
         assert!(dispatch(RM_ALLOC_IOCTL, &mut top, Some(&mut params), &mut b).is_err());
         let mut wrong = [0u8; 48];
         assert!(dispatch(RM_ALLOC_LEGACY_IOCTL, &mut wrong, None, &mut b).is_err());
+    }
+    #[test]
+    fn r470_legacy_allocation_wire_layouts() {
+        use crate::rmapi::abi::{set_thread_override, Abi};
+        set_thread_override(Some(Abi::R470));
+        let mut backend = Backend {
+            calls: 0,
+            status: NvStatus(0x57),
+        };
+        // 40-byte NVOS64: rights at +24, status at +32, padding +36..40 kept.
+        let mut top = [0u8; 40];
+        top[12..16].copy_from_slice(&0xa0b5u32.to_le_bytes());
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        top[32..36].copy_from_slice(&0xdeadu32.to_le_bytes());
+        top[36..40].fill(0xa5);
+        let mut params = [0u8; 8];
+        assert_eq!(
+            dispatch(
+                RM_ALLOC_LEGACY_IOCTL,
+                &mut top,
+                Some(&mut params),
+                &mut backend
+            ),
+            Ok(NvStatus(0x57))
+        );
+        assert_eq!(u32::from_le_bytes(top[8..12].try_into().unwrap()), 0x1234);
+        assert_eq!(u32::from_le_bytes(top[24..28].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(top[28..32].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(top[32..36].try_into().unwrap()), 0x57);
+        assert_eq!(&top[36..40], &[0xa5; 4]);
+        assert_eq!(params[0], 7);
+        assert_eq!(decode_alloc(&top).unwrap().status, 0x57);
+        assert_eq!(decode_alloc(&top).unwrap().rights, 0);
+
+        // 32-byte NVOS21: status at +24, no paramsSize, trailing +28..32 kept.
+        let mut top = [0u8; 32];
+        top[12..16].copy_from_slice(&0xc3b5u32.to_le_bytes());
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&0xdeadu32.to_le_bytes());
+        top[28..32].fill(0xa5);
+        assert_eq!(
+            dispatch(
+                RM_ALLOC_LEGACY_IOCTL,
+                &mut top,
+                Some(&mut params),
+                &mut backend
+            ),
+            Ok(NvStatus(0x57))
+        );
+        assert_eq!(u32::from_le_bytes(top[8..12].try_into().unwrap()), 0x1234);
+        assert_eq!(u32::from_le_bytes(top[24..28].try_into().unwrap()), 0x57);
+        assert_eq!(&top[28..32], &[0xa5; 4]);
+        assert_eq!(decode_alloc(&top).unwrap().status, 0x57);
+        assert_eq!(decode_alloc(&top).unwrap().params_size, 0);
+        set_thread_override(None);
     }
     #[test]
     fn free_preserves_backend_failure_and_rejects_nested() {

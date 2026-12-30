@@ -10,6 +10,7 @@ pub mod kepler_channel_group;
 pub mod kepler_pfifo_2a04;
 pub mod kepler_pfifo_2a08;
 pub mod kepler_ramfc;
+pub mod kepler_stub;
 pub mod load;
 pub mod lpwr;
 pub mod preempt;

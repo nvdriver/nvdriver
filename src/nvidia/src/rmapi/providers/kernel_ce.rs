@@ -201,6 +201,9 @@ impl CeMapping {
     /// GP100..GP108) when the GV100 9-PCE crossbar register set does not apply.
     pub fn default_for_arch(arch: [u32; 3]) -> Option<Self> {
         match arch[0] {
+            // Kepler GK107 (470.256.02, 10de:0fe9): stock 470 engine list and CE_GET_CAPS
+            // expose COPY0 and COPY2 (present=0x05); COPY1 is not a usable copy engine.
+            0x0e0 if arch[1] == 7 => Some(Self::from_present_mask(0x05, 0)),
             // Maxwell1 (GM107/GM108): async CE0 + GRCE CE2 (present=0x05; stock 580 M10 #245).
             0x110 => Some(Self::from_present_mask(0x05, 0)),
             // Maxwell2: GM206 exposes CE0 + GRCE CE2 (0x05); GM200/GM204 expose CE0/CE1 + CE2 (0x07).
@@ -268,7 +271,7 @@ impl CeMapping {
         let all = (1u32 << REGISTERS.len()) - 1;
         let grce = all & !((1u32 << PCE_COUNT) - 1);
         match arch[0] {
-            0x110 | 0x120 => 0,
+            0x0e0 | 0x110 | 0x120 => 0,
             0x130 | 0x150 => ((1u32 << Self::pce_window(arch).0) - 1) | grce,
             _ => all,
         }
@@ -307,7 +310,7 @@ impl CeMapping {
         values: &[u32; PCE_COUNT + GRCE_COUNT],
     ) -> Option<Self> {
         match arch[0] {
-            0x110 | 0x120 => Self::default_for_arch(arch),
+            0x0e0 | 0x110 | 0x120 => Self::default_for_arch(arch),
             0x130 | 0x150 => {
                 let (pce_count, max_lce) = Self::pce_window(arch);
                 Self::decode_partial_pce(arch, values, pce_count, max_lce)
@@ -470,8 +473,20 @@ pub fn engines(stage: Stage, params: &mut [u8]) -> NvStatus {
 }
 
 pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvStatus {
+    engines_inline(engine_types(arch, stage), params)
+}
+
+/// The engine types that 470.256.02 `GPU_GET_ENGINES` (`0x20800123`, `_nv038878rm`) and
+/// `GPU_GET_ENGINES_V2` (`0x20800170`, `_nv038877rm`) return for GK107: `[O]` the list
+/// stock 470.256.02 gives through both controls on the GT 750M Mac Edition (10de:0fe9),
+/// GR0, COPY0, COPY2, VP, PPP, NVDEC0, NVENC0 and SW. The 580 class database instead
+/// lists COPY0/COPY1 and three encoders plus SEC2 on this Kepler part.
+pub const R470_GK107_ENGINES: [u32; 8] = [0x1, 0x9, 0xb, 0x1e, 0x20, 0x13, 0x1b, 0x22];
+
+/// The inline `0x20800170` reply: the count, then one NV2080 engine type per entry.
+pub fn engines_inline(types: impl Iterator<Item = u32> + Clone, params: &mut [u8]) -> NvStatus {
     let mut count = 0usize;
-    for reported in engine_types(arch, stage) {
+    for reported in types {
         let offset = 4 + 4 * count;
         if offset + 4 > params.len() {
             return status::INVALID_STATE;
@@ -536,6 +551,13 @@ pub fn engines_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gk107_copy_topology_keeps_zero_and_two() {
+        let values = [0xbadf_1000; PCE_COUNT + GRCE_COUNT];
+        let mapping = CeMapping::from_registers_for_arch([0x0e0, 7, 0xa2], &values).unwrap();
+        assert_eq!(mapping.stubbed(), 0x1fa);
+        assert_eq!(CeMapping::words_used([0x0e0, 7, 0xa2]), 0);
+    }
     #[test]
     fn tegra194_keeps_the_legacy_video_engine_list() {
         let mut block = [0xa5; ENGINES_BYTES];

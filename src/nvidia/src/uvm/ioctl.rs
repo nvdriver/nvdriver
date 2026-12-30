@@ -127,6 +127,19 @@ pub const MAX_GPUS: usize = 0x100;
 /// `sizeof(UvmGpuMappingAttributes)`: UUID (16 bytes), mapping type, caching type, format
 /// type, element bits, compression type.
 pub const ATTRIBUTES_SIZE: usize = 0x24;
+/// `UVM_MAX_GPUS` in 470.256.02: `NV_MAX_DEVICES` was 32 there, while 580 has 256.
+pub const MAX_GPUS_R470: usize = 0x20;
+/// `UVM_MAX_GPUS` of the active RM interface.
+pub fn active_max_gpus() -> usize {
+    max_gpus_in(crate::rmapi::abi::current())
+}
+/// `UVM_MAX_GPUS` of `abi`.
+pub const fn max_gpus_in(abi: crate::rmapi::abi::Abi) -> usize {
+    match abi {
+        crate::rmapi::abi::Abi::R470 => MAX_GPUS_R470,
+        _ => MAX_GPUS,
+    }
+}
 /// `UVM_INIT_FLAGS_MASK` (DISABLE_HMM | MULTI_PROCESS_SHARING_MODE), 580.178.04 `uvm_types.h:69-71`.
 pub const INIT_FLAGS_MASK: u64 = 3;
 pub const INIT_FLAGS_MULTI_PROCESS_SHARING_MODE: u64 = 2;
@@ -392,9 +405,44 @@ pub fn route_580(command: u32) -> Option<&'static Route> {
     })
 }
 
+/// 470.256.02 `UVM_MAP_EXTERNAL_ALLOCATION_PARAMS`: `UVM_MAX_GPUS` is 32, so the
+/// attribute array and everything after it sit 0x1f80 bytes earlier than in 580.
+pub const UVM_MAP_EXTERNAL_ALLOCATION_R470: Route = route(
+    0x21,
+    "UVM_MAP_EXTERNAL_ALLOCATION",
+    0x4b0,
+    0x4ac,
+    true,
+    true,
+);
+/// 470.256.02 `UVM_ALLOC_SEMAPHORE_POOL_PARAMS` with `UVM_MAX_GPUS` 32.
+pub const UVM_ALLOC_SEMAPHORE_POOL_R470: Route =
+    route(0x44, "UVM_ALLOC_SEMAPHORE_POOL", 0x4a0, 0x498, true, true);
+/// 470.256.02 `UVM_SET_PREFERRED_LOCATION_PARAMS`: no `preferredCpuNumaNode` field,
+/// so `rmStatus` is at +0x20.
+pub const UVM_SET_PREFERRED_LOCATION_R470: Route =
+    route(0x2a, "UVM_SET_PREFERRED_LOCATION", 0x28, 0x20, true, false);
+/// 470.256.02 `UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_PARAMS`: `tablePtr`, `count`,
+/// `rmStatus` at +0x0c (580 has an extra 4-byte word before `rmStatus`).
+pub const UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_R470: Route = route(
+    0x40,
+    "UVM_TOOLS_GET_PROCESSOR_UUID_TABLE",
+    0x10,
+    0x0c,
+    true,
+    false,
+);
+
 /// The route of `command` under the active RM API (see `rmapi::abi`).
 pub fn route_in(abi: crate::rmapi::abi::Abi, command: u32) -> Option<&'static Route> {
     match abi {
+        crate::rmapi::abi::Abi::R470 => match command {
+            UVM_MAP_EXTERNAL_ALLOCATION => Some(&UVM_MAP_EXTERNAL_ALLOCATION_R470),
+            UVM_ALLOC_SEMAPHORE_POOL => Some(&UVM_ALLOC_SEMAPHORE_POOL_R470),
+            UVM_SET_PREFERRED_LOCATION => Some(&UVM_SET_PREFERRED_LOCATION_R470),
+            UVM_TOOLS_GET_PROCESSOR_UUID_TABLE => Some(&UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_R470),
+            _ => route_580(command),
+        },
         crate::rmapi::abi::Abi::R580 => route_580(command),
         // a GMCAPI release: the profile's routes (blocks that changed, new commands), its removed commands
         // unknown, everything else as 580.178.04 (`tools/driver_profile.py`, from the release's `uvm_ioctl.h`)

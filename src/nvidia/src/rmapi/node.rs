@@ -42,6 +42,15 @@ pub mod nvos46 {
     pub const KIND_OVERRIDE: usize = 0x28;
     pub const DMA_OFFSET: usize = 0x30;
     pub const STATUS: usize = 0x38;
+    /// 470.256.02's `NVOS46_PARAMETERS` is the 56-byte pre-`flags2` layout: no
+    /// `flags2`/`kindOverride`, `dmaOffset` at +0x28 and status at +0x30.
+    pub const R470_DMA_OFFSET: usize = 0x28;
+}
+
+/// Whether `top` is the 470 56-byte `NVOS46_PARAMETERS` layout instead of the 580
+/// 64-byte layout.
+const fn nvos46_r470(top: &[u8]) -> bool {
+    top.len() == 0x38
 }
 
 /// Result for an escape that the dispatcher accepts but that has no body in this slice.
@@ -415,12 +424,16 @@ fn parse_version_major(bytes: &[u8]) -> Option<u32> {
 
 /// Offset of the NV status in the escape block, by escape and block size.
 pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
+    let r470 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470;
     match (escape, size) {
         (escape::RM_ALLOC_MEMORY, 0x38) => Some(40),
         (escape::RM_ALLOC_OBJECT, 0x14) => Some(0x10),
         (escape::RM_FREE, 0x10) => Some(12),
         (escape::RM_CONTROL, 0x20) => Some(28),
-        (escape::RM_ALLOC, 0x20) => Some(28),
+        // 470.256.02 32-byte NVOS21: status at +24 (no paramsSize); 40-byte NVOS64:
+        // pRightsRequested at +24, status at +32. 580 keeps +28 for both legacy sizes.
+        (escape::RM_ALLOC, 0x20) => Some(if r470 { 24 } else { 28 }),
+        (escape::RM_ALLOC, 0x28) => Some(if r470 { 32 } else { 28 }),
         (escape::RM_ALLOC, 0x30) => Some(40),
         (escape::RM_CONFIG_GET, 0x14) => Some(0x10),
         (escape::RM_CONFIG_SET, 0x18) => Some(0x14),
@@ -437,7 +450,13 @@ pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
         (escape::RM_GET_EVENT_DATA, 0x10) => Some(0x0c),
         (escape::RM_ALLOC_CONTEXT_DMA2, 0x38) => Some(0x30),
         (0x57, 0x40) => Some(0x38),
+        // 470.256.02 userspace still sends the pre-flags2 `NVOS46_PARAMETERS` layout:
+        // 56 bytes with dmaOffset at +0x28 and status at +0x30.
+        (0x57, 0x38) => Some(0x30),
         (0x58, 0x30) => Some(0x28),
+        // 470.256.02 uses `NVOS47_PARAMETERS_v03_00` (40 B): flags at +0x10,
+        // dmaOffset at +0x18, status at +0x20; there is no `size` field.
+        (0x58, 0x28) => Some(0x20),
         (escape::RM_BIND_CONTEXT_DMA, 0x10) => Some(0x0c),
         (escape::RM_UPDATE_DEVICE_MAPPING_INFO, 0x28) => Some(32),
         (escape::LOCKLESS_DIAGNOSTIC, 0x3c34) => Some(0x04),
@@ -1422,6 +1441,64 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return None;
         }
         let cmd = word(top, 8);
+        if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+            // 470 CE_GET_CAPS (0x20802a01, 16 bytes): params[8] is a user pointer to the
+            // 2-byte caps table; stock fills it through that pointer (`_nv038650rm`).
+            if cmd == 0x2080_2a01 && params.len() == 16 && word(params, 4) == 2 {
+                let ptr = quad(params, 8);
+                return (ptr != 0).then_some(Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 2,
+                });
+            }
+            // 470 CLK_GET_PUBLIC_DOMAIN_INFO (0x2080100a, 16 bytes): params[8] points to
+            // `count` 16-byte public-domain records, read in and written back.
+            if cmd == crate::rmapi::gpu::CMD_CLK_470_0100A && params.len() == 16 {
+                let count = word(params, 4);
+                let ptr = quad(params, 8);
+                return (count != 0 && count <= 64 && ptr != 0).then_some(Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 16 * count as usize,
+                });
+            }
+            // 470 PERF_GET (0x20802016, 32 bytes): params[0x18] points to `count`
+            // (params[0x10]) 16-byte clock-domain records, read in and written back.
+            if cmd == crate::rmapi::gpu::CMD_PERF_470_2016 && params.len() == 32 {
+                let count = word(params, 0x10);
+                let ptr = quad(params, 0x18);
+                return (count != 0 && count <= 64 && ptr != 0).then_some(Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 16 * count as usize,
+                });
+            }
+            // 470 display caps queries take a user pointer in a 16-byte block and write
+            // the caps bytes through it (0x50700701: 1 byte; 0x00730101: 2 bytes).
+            if cmd == crate::rmapi::ctrl_ext8::CMD_DISP50_0701
+                && params.len() == 16
+                && word(params, 4) == 1
+            {
+                let ptr = quad(params, 8);
+                return (ptr != 0).then_some(Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 1,
+                });
+            }
+            if cmd == crate::rmapi::ctrl_ext9::CMD_DISP73_0101
+                && params.len() == 16
+                && word(params, 0) == 2
+            {
+                let ptr = quad(params, 8);
+                return (ptr != 0).then_some(Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 2,
+                });
+            }
+        }
         if cmd == channel::CMD_CHANNEL_LIST && params.len() == 24 {
             let count = word(params, 0);
             return (count != 0 && count <= CHANNEL_LIST_MAX).then(|| Nested {
@@ -1559,7 +1636,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let ptr = quad(params, 8);
             // R580 copies a short table before the converter checks its exact size.
             let max = match crate::rmapi::abi::current() {
-                crate::rmapi::abi::Abi::R580 => crate::rmapi::gpu::MSENC_CAPS_TBL_SIZE as u32,
+                crate::rmapi::abi::Abi::R470 | crate::rmapi::abi::Abi::R580 => {
+                    crate::rmapi::gpu::MSENC_CAPS_TBL_SIZE as u32
+                }
                 crate::rmapi::abi::Abi::Gmc => 64,
             };
             return (len != 0 && len <= max && ptr != 0).then_some(Nested {
@@ -1981,6 +2060,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     ) -> NvStatus {
         let sent = word(top, 44);
         let result = self.map_memory_580(os, caller, top);
+        if result == status::OK && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+            // 470 returns the caller's NVOS33 flags unchanged [O].
+            set_word(top, 44, sent);
+        }
         if self.userspace_from_r620_for(file_owner, caller.owner) {
             set_word(
                 top,
@@ -2560,9 +2643,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mem_offset = quad(top, 0x10);
         let req_len = quad(top, 0x18);
         let flags = word(top, 0x20);
-        let _flags2 = word(top, nvos46::FLAGS2);
-        let kind_override = word(top, nvos46::KIND_OVERRIDE);
-        let in_va = quad(top, nvos46::DMA_OFFSET);
+        let old_layout = nvos46_r470(top);
+        if !old_layout {
+            let _flags2 = word(top, nvos46::FLAGS2);
+        }
+        let kind_override = if old_layout {
+            0
+        } else {
+            word(top, nvos46::KIND_OVERRIDE)
+        };
+        let dma_offset = if old_layout {
+            nvos46::R470_DMA_OFFSET
+        } else {
+            nvos46::DMA_OFFSET
+        };
+        let in_va = quad(top, dma_offset);
         // Verified against 580.196.07 `dmaAllocMap_IMPL` (`0x242177`, `0x242192`) and
         // `virtmemMapTo_IMPL` (`0x2ffd1c`):
         // - bit 15 (`0x0000_8000`): NVOS46_FLAGS_DMA_OFFSET_FIXED (bit 29 is REUSE_ALLOC)
@@ -2936,10 +3031,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// The stand-in memory object that lets `NV_ESC_RM_MAP_MEMORY_DMA` map a compute object
-    /// (`*_COMPUTE_A/B`, class `0xc0c0`/`0xc1c0` and `0xc3c0..=0xcfc0`), as stock 580.196.07
-    /// `_nv041217rm` (`kgrobjSetComputeMmio`) -> `_nv041180rm` and `_nv041209rm`
-    /// (`kgrobjGetMemInterMapParams`) allow on MMU-v2 GPUs: one 4 KiB page of kind
-    /// SMSKED_MESSAGE whose address the GPU ignores. The object owns no video memory, so its
+    /// (`0xa0c0` Kepler and `*_COMPUTE_A/B`, class `0xc0c0`/`0xc1c0` and `0xc3c0..=0xcfc0`), as
+    /// stock `kgrobjSetComputeMmio` (`_nv041217rm` in 580.196.07) allows: one 4 KiB page of
+    /// kind SMSKED_MESSAGE whose address the GPU ignores. The object owns no video memory, so its
     /// backing has zero bytes and nothing is pinned, scrubbed or released for it. `None` for
     /// every other handle, which keeps `INVALID_OBJECT_HANDLE`.
     pub fn compute_mmio_object(
@@ -3993,7 +4087,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let backing = plan.mem.backing;
         if st == status::OK {
-            set_quad(top, nvos46::DMA_OFFSET, plan.out_va);
+            let dma_offset = if nvos46_r470(top) {
+                nvos46::R470_DMA_OFFSET
+            } else {
+                nvos46::DMA_OFFSET
+            };
+            set_quad(top, dma_offset, plan.out_va);
             if plan.map_len_aligned != 0 {
                 let record = crate::rmapi::gpu::DmaMapRecord {
                     client: plan.client,
@@ -4024,8 +4123,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return status::OK;
                 }
                 match self.classes.record_dma_map(record) {
-                    Ok(Some(old)) => {
-                        if let Some(old_backing) = old.phys_backing {
+                    Ok(old) => {
+                        if let Some(old) = old
+                            && let Some(old_backing) = old.phys_backing
+                        {
                             self.classes.unpin_and_release_backing(
                                 os,
                                 engine,
@@ -4034,8 +4135,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 old_backing,
                             );
                         }
+                        engine.kepler_dma_map(
+                            plan.gpu,
+                            plan.va_aligned,
+                            plan.map_len_aligned,
+                            plan.mem_off_aligned,
+                            backing,
+                        );
                     }
-                    Ok(None) => {}
                     Err(rec_st) => {
                         let undo = if !engine.has_engine() {
                             status::OK
@@ -4133,7 +4240,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let dma = word(top, 8);
         let memory = word(top, 12);
         let in_va = quad(top, 0x18);
-        let size = quad(top, 0x20);
+        // 470's `NVOS47_PARAMETERS_v03_00` has no size field: +0x20 is the status,
+        // so a 40-byte unmap always removes the whole mapping.
+        let size = if top.len() == 0x28 {
+            0
+        } else {
+            quad(top, 0x20)
+        };
         let (va_space_handle, virt_range) =
             match self.classes.memory.find(client, dma).map(|m| m.backing) {
                 Some(Backing::Virtual { space, range, .. }) => (space, range),
@@ -4222,6 +4335,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .classes
             .consume_dma_map(client, dma, rec.memory, va, unmap_size)
         {
+            engine.kepler_dma_unmap(rec.gpu, va, unmap_size);
             if removed_full {
                 if let Some(b) = removed_rec.phys_backing {
                     self.classes.unpin_and_release_backing(
@@ -4238,6 +4352,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             self.classes.retry_pending_native_root_releases(engine);
         }
         status::OK
+    }
+
+    /// The active interface's allocation parameter block for `class`, clipped to `block`.
+    /// 470's `NV_MEMORY_ALLOCATION_PARAMS` is 120 bytes (no `numaNode`) where 580's is 128,
+    /// and its `0xc2` block is 8 bytes where 580's is 24; internal 128-byte builders pass the
+    /// exact slice `Server::alloc` checks.
+    fn active_alloc_params(class: u32, block: &mut [u8]) -> &mut [u8] {
+        match crate::rmapi::abi::parameter_size(class, true) {
+            Ok(len) if (len as usize) <= block.len() => &mut block[..len as usize],
+            _ => block,
+        }
     }
 
     /// `NV_ESC_RM_VID_HEAP_CONTROL` (`0x4a`, `NVOS32_PARAMETERS` 0xb8 bytes, status at `+0x14`):
@@ -4382,9 +4507,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     engine,
                     nested: &mut [],
                 };
+                let params = Self::active_alloc_params(class, &mut block);
                 let st = self
                     .server
-                    .alloc(caller, &mut req, true, &mut block, &mut bound);
+                    .alloc(caller, &mut req, true, params, &mut bound);
                 let out_attr = word(&block, 24);
                 let mut out_fmt = word(&block, 32);
                 // On Turing+ (GSP-RM) GPUs, choose exact uncompressed VRAM PTE kind matching
@@ -4631,8 +4757,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     engine,
                     nested: &mut [],
                 };
+                let params = Self::active_alloc_params(0xc2, &mut p);
                 self.server
-                    .alloc(caller, &mut alloc, true, &mut p, &mut bound)
+                    .alloc(caller, &mut alloc, true, params, &mut bound)
             };
             if result == status::OK {
                 set_word(top, 8, alloc.new);
@@ -4721,9 +4848,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             engine,
             nested: &mut [],
         };
+        let params = Self::active_alloc_params(class, &mut block);
         let result = self
             .server
-            .alloc(caller, &mut alloc, true, &mut block, &mut bound);
+            .alloc(caller, &mut alloc, true, params, &mut bound);
         if result != status::OK {
             return result;
         }
@@ -5403,13 +5531,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
-                let legacy = top.len() == 0x20;
+                let has_flags = top.len() == 0x30;
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
                     new: word(top, 8),
                     class,
-                    flags: if legacy { 0 } else { word(top, 36) },
+                    flags: if has_flags { word(top, 36) } else { 0 },
                 };
                 // rmapiFixupAllocParams: an Event-class request gets its source handle,
                 // and possibly another class and parent, before the server sees it.
@@ -7060,7 +7188,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 st
             }
             CMD_OS_UNIX_GET_EXPORT_OBJECT_INFO => {
-                if params.len() != 80 {
+                // 470 `_nv014794rm` uses the 76-byte layout: deviceInstance +4,
+                // maxObjects u16 +8, metadata[64] +0xa (no gpuInstanceId field).
+                // 580 has gpuInstanceId +8, maxObjects +0xc and metadata +0xe (80 B).
+                let r470 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470;
+                let expected = if r470 { 76 } else { 80 };
+                if params.len() != expected {
                     return status::INVALID_PARAM_STRUCT;
                 }
                 let fd = word(params, 0) as i32;
@@ -7077,13 +7210,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return status::INVALID_PARAMETER;
                 };
                 set_word(params, 4, info.device_instance);
-                set_word(params, 8, info.gpu_instance_id);
                 let max_bytes = info.max_objects.to_le_bytes();
-                params[12] = max_bytes[0];
-                params[13] = max_bytes[1];
+                let metadata_offset = if r470 {
+                    params[8] = max_bytes[0];
+                    params[9] = max_bytes[1];
+                    10
+                } else {
+                    set_word(params, 8, info.gpu_instance_id);
+                    params[12] = max_bytes[0];
+                    params[13] = max_bytes[1];
+                    14
+                };
                 let mut i = 0;
                 while i < 64 {
-                    params[14 + i] = info.metadata[i];
+                    params[metadata_offset + i] = info.metadata[i];
                     i += 1;
                 }
                 status::OK
@@ -7430,6 +7570,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.server.client_owner(client) == Some(owner)
     }
 
+    /// The single GPU `client` has touched, or `None` when unknown or mixed.
+    pub fn client_sole_gpu(&self, client: u32) -> Option<u32> {
+        self.server.client_sole_gpu(client)
+    }
+
     /// Collects up to `out.len()` live client handles owned by `owner` into `out` and returns
     /// the number of handles written. Results are capped by `out.len()` and may be a partial
     /// list when more clients exist, with no separate truncation indicator; callers that need
@@ -7560,9 +7705,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .display_fuse
                 .filter(|_| failed(values[0]))
                 .map(|old| old.jtag);
+            // Kepler (GK107) has no fuse block: 0x21c04 reads the unimplemented sentinel
+            // 0xbadf_1000 while 470's display HAL treats the display as present [O].
+            let fuse = if facts.is_kepler() && values[1] == 0xbadf_1000 {
+                0
+            } else {
+                values[1]
+            };
             facts.display_fuse = Some(DisplayFuse {
                 jtag: jtag.unwrap_or(values[0]),
-                fuse: values[1],
+                fuse,
             });
         }
         facts.attach_regs_attempted = true;
@@ -10184,6 +10336,68 @@ mod version_negotiation_tests {
             0
         );
         assert_eq!(word(&exp_top, 28), status::OK.0);
+
+        // 0x3d08 GET_EXPORT_OBJECT_INFO: 580 layout (80 B) and 470 layout (76 B:
+        // deviceInstance +4, maxObjects u16 +8, metadata[64] +0xa).
+        let fd_index = node.exports.find_fd(os.export_owner).unwrap();
+        {
+            let info = node.exports.fds[fd_index].as_mut().unwrap();
+            info.gpu_instance_id = 0x1122_3344;
+            let mut i = 0;
+            while i < 64 {
+                info.metadata[i] = (i as u8) ^ 0x5a;
+                i += 1;
+            }
+        }
+        let info = node.exports.fds[fd_index].unwrap();
+        let get_info = |node: &mut ControlNode<0, 0>,
+                        os: &mut TrackOs,
+                        eng: &mut NoEngine,
+                        writes: &mut UserWrites,
+                        params: &mut [u8]|
+         -> u32 {
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, kms_client);
+            set_word(&mut top, 4, kms_client);
+            set_word(&mut top, 8, CMD_OS_UNIX_GET_EXPORT_OBJECT_INFO);
+            set_quad(&mut top, 16, 0x1000);
+            set_word(&mut top, 24, params.len() as u32);
+            set_word(params, 0, 42);
+            let rc = node.execute_full(
+                os,
+                eng,
+                &Call {
+                    caller: caller_for(kms_owner),
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                },
+                &mut top,
+                params,
+                &mut [],
+                writes,
+            );
+            assert_eq!(rc, 0);
+            word(&top, 28)
+        };
+        let mut p580 = [0xa5u8; 80];
+        assert_eq!(
+            get_info(&mut node, &mut os, &mut eng, &mut writes, &mut p580),
+            status::OK.0
+        );
+        assert_eq!(word(&p580, 4), info.device_instance);
+        assert_eq!(word(&p580, 8), info.gpu_instance_id);
+        assert_eq!(u16::from_le_bytes([p580[12], p580[13]]), info.max_objects);
+        assert_eq!(&p580[14..78], &info.metadata[..]);
+        assert_eq!(&p580[78..80], &[0xa5, 0xa5]);
+        let mut p470 = [0xa5u8; 76];
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+        let st = get_info(&mut node, &mut os, &mut eng, &mut writes, &mut p470);
+        crate::rmapi::abi::set_thread_override(None);
+        assert_eq!(st, status::OK.0);
+        assert_eq!(word(&p470, 4), info.device_instance);
+        assert_eq!(u16::from_le_bytes([p470[8], p470[9]]), info.max_objects);
+        assert_eq!(&p470[10..74], &info.metadata[..]);
+        assert_eq!(&p470[74..76], &[0xa5, 0xa5]);
 
         // Free temporary handle h_tmp: export FD pin must keep OsToken(0xCAFE) alive.
         let mut free_top = [0u8; 16];

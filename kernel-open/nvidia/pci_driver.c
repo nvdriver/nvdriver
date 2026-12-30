@@ -661,11 +661,20 @@ static void nv_rs_pm_mark_runtime_suspended_for_retry(struct device *dev,
     }
 }
 
+/* Opt-in: let the Linux PCI core take the device through D3hot on system
+ * suspend instead of doing it by hand here. */
+static bool nv_rs_pci_core_pm;
+module_param(nv_rs_pci_core_pm, bool, 0644);
+MODULE_PARM_DESC(nv_rs_pci_core_pm,
+                 "Let the PCI core handle system-suspend D3hot/power-state transitions");
+
 static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev, bool runtime)
 {
     pci_power_t state;
     int error;
 
+    if (nv_rs_pci_core_pm && !runtime)
+        return 0;
     pci_clear_master(pdev);
     error = nv_rs_pci_save_state_master_disabled(pdev);
     if (pci_is_enabled(pdev))
@@ -756,7 +765,8 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
 
     if (!owner)
         return 0;
-    nv_rs_pm_flush_runtime_err_recovery(owner);
+    if (!nv_rs_pci_core_pm)
+        nv_rs_pm_flush_runtime_err_recovery(owner);
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_suspend_begin(gpu, action,
                                           nv_rs_gpu_owner_runtime_active(owner), &gpu_id);
@@ -849,12 +859,15 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
     }
 
     pci_set_power_state(pdev, PCI_D0);
-    pci_restore_state(pdev);
-    error = pci_enable_device_mem(pdev);
-    if (error) {
-        dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
-        nv_rs_pm_return_to_d3hot(pdev, false);
-        return -EIO;
+    if (!nv_rs_pci_core_pm)
+        pci_restore_state(pdev);
+    if (!pci_is_enabled(pdev)) {
+        error = pci_enable_device_mem(pdev);
+        if (error) {
+            dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
+            nv_rs_pm_return_to_d3hot(pdev, false);
+            return -EIO;
+        }
     }
     pci_clear_master(pdev);
     error = nv_rs_gpu_pm_verify_alive(gpu);
@@ -889,20 +902,17 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
             return -EIO;
         }
     }
-    /* A diagnostic-only GPU keeps Bus Master off, so its DMA stays revoked too. */
-    if (!nv_rs_gpu_is_diagnostic_only(gpu)) {
-        was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
-        error = nv_rs_pci_bus_master(lease, true);
-        if (error) {
-            if (was_revoked)
-                nv_rs_pci_revoke_bus_master_for_suspend(lease);
-            nv_rs_pci_put(lease);
-            dev_err(dev,
-                    "PM resume Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); leaving device in D3hot with bus mastering disabled\n",
-                    gpu_id, error);
-            nv_rs_pm_return_to_d3hot(pdev, true);
-            return -EIO;
-        }
+    was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
+    error = nv_rs_pci_bus_master(lease, true);
+    if (error) {
+        if (was_revoked)
+            nv_rs_pci_revoke_bus_master_for_suspend(lease);
+        nv_rs_pci_put(lease);
+        dev_err(dev,
+                "PM resume Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); leaving device in D3hot with bus mastering disabled\n",
+                gpu_id, error);
+        nv_rs_pm_return_to_d3hot(pdev, true);
+        return -EIO;
     }
     nv_rs_pci_put(lease);
     if (out_was_revoked)
@@ -923,7 +933,8 @@ static int nv_rs_pm_do_resume(struct device *dev)
 
     if (!owner)
         return 0;
-    nv_rs_pm_flush_runtime_err_recovery(owner);
+    if (!nv_rs_pci_core_pm)
+        nv_rs_pm_flush_runtime_err_recovery(owner);
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_resume_begin(gpu, &flags, &gpu_id);
     if (decision < 0)

@@ -45,6 +45,16 @@ pub const REGISTERS: [u32; 2] = [JTAG_REGISTER, DISPLAY_FUSE_REGISTER];
 /// `NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE`: the capacity the handler `_nv022202rm` declares.
 pub const CLASS_LIST_CAPACITY: u32 = 200;
 
+/// 470.256.02 `0x800201` GPU_GET_CLASSLIST on GK107: `[O]` the 43 classes stock
+/// 470.256.02 returns on the GT 750M Mac Edition, including the two adjacent
+/// 0xa0b5 copy-engine entries, in the order the handler lists them.
+pub const R470_GK107_CLASSES: [u32; 43] = [
+    0x73, 0x9170, 0x917a, 0x917b, 0x917c, 0x917d, 0x917e, 0x90ec, 0x9171, 0x9068, 0x7d, 0xc572,
+    0x9074, 0x5080, 0x907f, 0x844c, 0x902d, 0x50a0, 0x9096, 0x90e1, 0x90e6, 0x90e7, 0x85b6, 0x9067,
+    0x90f1, 0xa080, 0xa081, 0xa082, 0x60, 0x503b, 0x503c, 0x75, 0x90b7, 0x95b1, 0x95b2, 0x90b3,
+    0xa0b5, 0xa0b5, 0xa06f, 0x9072, 0xa097, 0xa040, 0xa0c0,
+];
+
 /// What the attach-time fuse query of the display engines read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayFuse {
