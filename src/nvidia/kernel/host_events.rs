@@ -12,9 +12,11 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
-use crate::ga10x_events::{fast_post_nonstall, post, rd, wr, wr_rc, MSI_REARM, SLOT_FIFO};
+use crate::ga10x_events::{
+    fast_post_nonstall, post, rd, wr, wr_rc, MSI_REARM, SLOT_FIFO, SLOT_NVDEC0, SLOT_NVENC0, SLOT_SEC2,
+};
 use crate::ga10x_gsp::{self, EINVAL, ENODEV};
-use crate::irq::{IrqCallbacks, HANDLED, NONE, WAKE_THREAD};
+use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
 use crate::rmapi_engine::EngineArchMode;
 use nv_rs_core::fifo::load::INTERRUPT as PFIFO_INTR_0;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
@@ -172,9 +174,77 @@ static ENTRIES: Table = Table([EMPTY; MAX_ENTRIES]);
 const PMC_INTR_NONSTALL: u32 = 0x104;
 const PMC_INTR_EN_SET_NONSTALL: u32 = 0x164;
 const PMC_INTR_EN_CLEAR_NONSTALL: u32 = 0x184;
+const PMC_INTR_EN_NONSTALL: u32 = 0x144;
+const ESTALE: i32 = -116;
 /// More interrupts than this in a row, within a second, that leave PFIFO pending mask it until an owner reopen (stock
 /// divergence SD-221).
 const FIFO_LEFT_LIMIT: u32 = 10_000;
+
+/// The FIFO interrupt lock of a bound IRQ owner. The callbacks hold only the PCI token, not a `GpuLease`.
+struct FifoIrqGuard {
+    pci: *mut c_void,
+    flags: usize,
+}
+
+impl FifoIrqGuard {
+    fn acquire(pci: *mut c_void) -> Self {
+        // SAFETY: `pci` is the live adapter token of this bound IRQ owner.
+        let flags = unsafe { nv_rs_pci_fifo_irq_lock(pci) };
+        Self { pci, flags }
+    }
+}
+
+impl Drop for FifoIrqGuard {
+    fn drop(&mut self) {
+        // SAFETY: matches the lock in `acquire` on the same live token.
+        unsafe { nv_rs_pci_fifo_irq_unlock(self.pci, self.flags) };
+    }
+}
+
+/// Rejects PRI fault words on every register sample taken by `gp104_nonstall`.
+struct P4IrqTopIo(*mut c_void);
+
+impl nv_rs_core::gpu::registers::RegisterIo for P4IrqTopIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        let value = crate::rmapi_engine::IrqTopIo(self.0).read32(offset)?;
+        if is_pri_fault_word(value) {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        Ok(value)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        crate::rmapi_engine::IrqTopIo(self.0).write32(offset, value)
+    }
+}
+
+/// Maps the slots of `gp104_nonstall` (11 to 15) to the shared slots.
+fn translate_p4_events(p4_events: u32) -> u32 {
+    let mut out = p4_events & 0x1f;
+    for (from, to) in [
+        (11, SLOT_FIFO),
+        (12, SLOT_NVENC0),
+        (13, SLOT_NVENC0 + 1),
+        (14, SLOT_SEC2),
+        (15, SLOT_NVDEC0),
+    ] {
+        if p4_events & (1 << from) != 0 {
+            out |= 1 << to;
+        }
+    }
+    out
+}
+
+/// Masks all GP104 non-stall sources. `Ok(true)` when the readback confirms it, `Ok(false)` when bits stay on.
+fn mask_p4_checked(pci: *mut c_void) -> Result<bool, ()> {
+    use nv_rs_core::gpu::registers::RegisterIo;
+    let _guard = FifoIrqGuard::acquire(pci);
+    let mut io = P4IrqTopIo(pci);
+    nonstall::set_enabled(&mut io, true, false).map_err(|_| ())?;
+    io.read32(PMC_INTR_EN_NONSTALL)
+        .map(|enabled| enabled == 0)
+        .map_err(|_| ())
+}
 
 impl HostEvents {
     /// The PMC non-stall bits: GR and the copy engines (LCE) from `NV_PTOP_DEVICE_INFO`, which does not list PFIFO.
@@ -579,7 +649,18 @@ pub(crate) fn owner_closed(owner: *mut c_void) {
             e.pci.store(core::ptr::null_mut(), Ordering::Release);
         }
     }
-    for &(gpu, irqs, posts, busy) in notes.iter().take(noted) {
+    for (i, &(gpu, irqs, posts, busy)) in notes.iter().take(noted).enumerate() {
+        // The C adapter drops its PCI reference after this call, so the token is still valid here.
+        if !dirty_p4[i].is_null() && mask_p4_checked(dirty_p4[i]) != Ok(true) {
+            ga10x_gsp::error(
+                core::ptr::null_mut(),
+                b"host events: P4 non-stall mask unconfirmed at owner close (GPU, interrupts, posts, busy retries)\0",
+                u64::from(gpu),
+                irqs,
+                posts,
+                busy,
+            );
+        }
         // no device name: the PCI token may be gone with the owner's reference
         ga10x_gsp::note(
             core::ptr::null_mut(),
