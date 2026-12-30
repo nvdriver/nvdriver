@@ -7,7 +7,7 @@
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
 use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
-use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
@@ -818,6 +818,7 @@ struct LiveIrqContext {
     total_serviced: AtomicU32,
     pfifo_left: AtomicU32,
     pgraph_fifo_restore_pending: AtomicBool,
+    pfifo_sched_err_state: AtomicU16,
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
     hub_paused_for_capacity: AtomicBool,
@@ -840,6 +841,7 @@ impl LiveIrqContext {
             total_serviced: AtomicU32::new(0),
             pfifo_left: AtomicU32::new(0),
             pgraph_fifo_restore_pending: AtomicBool::new(false),
+            pfifo_sched_err_state: AtomicU16::new(0),
             sm_errors: SmErrors::new(),
             hub_paused_for_capacity: AtomicBool::new(false),
             quarantined_hub_fault: AtomicQuarantinedHubFault::new(),
@@ -974,6 +976,8 @@ impl LiveIrqContext {
         self.pfifo_left.store(servicer.pfifo_left, Ordering::Release);
         self.pgraph_fifo_restore_pending
             .store(servicer.pgraph_fifo_restore_pending, Ordering::Release);
+        self.pfifo_sched_err_state
+            .store(servicer.packed_sched_err_state(), Ordering::Release);
         self.pci.store(pci, Ordering::Release);
     }
 
@@ -983,6 +987,10 @@ impl LiveIrqContext {
     }
 
     fn load_servicer(&self) -> StormGuardedServicer {
+        let (pfifo_last_sched_err, pfifo_sched_err_streak, pfifo_sched_err_rc_sent) =
+            StormGuardedServicer::unpack_sched_err_state(
+                self.pfifo_sched_err_state.load(Ordering::Acquire),
+            );
         StormGuardedServicer {
             active_mask: self.active_mask.load(Ordering::Acquire),
             stuck_mask: self.stuck_mask.load(Ordering::Acquire),
@@ -991,6 +999,9 @@ impl LiveIrqContext {
             pgraph_fifo_restore_pending: self.pgraph_fifo_restore_pending.load(Ordering::Acquire),
             hub_paused_for_capacity: self.hub_paused_for_capacity.load(Ordering::Acquire),
             quarantined_hub_fault: self.quarantined_hub_fault.load(),
+            pfifo_last_sched_err,
+            pfifo_sched_err_streak,
+            pfifo_sched_err_rc_sent,
         }
     }
 
@@ -1062,6 +1073,9 @@ impl LiveIrqContext {
                     // or commits an unpaused/active state while hardware notifications stay
                     // masked.
                     retry_servicer.quarantined_hub_fault = servicer.quarantined_hub_fault;
+                    retry_servicer.pfifo_last_sched_err = servicer.pfifo_last_sched_err;
+                    retry_servicer.pfifo_sched_err_streak = servicer.pfifo_sched_err_streak;
+                    retry_servicer.pfifo_sched_err_rc_sent = servicer.pfifo_sched_err_rc_sent;
                     if servicer.stuck_mask != 0 {
                         retry_servicer.stuck_mask |= servicer.stuck_mask;
                         retry_servicer.active_mask &= !servicer.stuck_mask;
@@ -1110,6 +1124,8 @@ impl LiveIrqContext {
                     .store(final_servicer.hub_paused_for_capacity, Ordering::Release);
                 self.pgraph_fifo_restore_pending
                     .store(final_servicer.pgraph_fifo_restore_pending, Ordering::Release);
+                self.pfifo_sched_err_state
+                    .store(final_servicer.packed_sched_err_state(), Ordering::Release);
                 if outcome.stuck_mask != 0 && final_servicer.active_mask == 0 {
                     self.armed.store(false, Ordering::SeqCst);
                 }
@@ -1159,6 +1175,8 @@ impl LiveIrqContext {
                 .store(preserve_hub_pause, Ordering::Release);
             self.pgraph_fifo_restore_pending
                 .store(fifo_restore_pending, Ordering::Release);
+            self.pfifo_sched_err_state
+                .store(retry_servicer.packed_sched_err_state(), Ordering::Release);
             let _ = self.mask_stall_under_top_lock(pci, base_servicer.active_mask);
             self.armed.store(false, Ordering::SeqCst);
         }

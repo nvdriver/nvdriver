@@ -1058,6 +1058,19 @@ pub const PCCSR_CHANNEL_INST_BASE: u32 = 0x0080_0000;
 pub const GV100_PBDMA_COUNT: u32 = 14;
 /// `_nv028072rm`: `NV_PFIFO_INTR_SCHED_ERROR_CODE_CTXSW_TIMEOUT` (`0x0a`).
 pub const PFIFO_SCHED_ERROR_CTXSW_TIMEOUT: u32 = 0x0a;
+/// `NV_PFIFO_INTR_SCHED_ERROR_CODE_RL_REQ_TIMEOUT` (`0x0c`, GV100/GP10x `dev_fifo.ref`).
+pub const PFIFO_SCHED_ERROR_RL_REQ_TIMEOUT: u32 = 0x0c;
+/// `NV_PFIFO_INTR_SCHED_ERROR_CODE_NEW_RUNLIST` (`0x0d`, GV100/GP10x `dev_fifo.ref`):
+/// clears on each IRQ pass and can re-assert across passes when GR/runlist state is wedged.
+pub const PFIFO_SCHED_ERROR_NEW_RUNLIST: u32 = 0x0d;
+/// Consecutive IRQ passes observing the same repeating `SCHED_ERROR` (`0x0c`/`0x0d`)
+/// before escalating once to Xid 8 RC recovery.
+pub const PFIFO_REPEAT_SCHED_ERR_RC_THRESHOLD: u8 = 4;
+/// Consecutive IRQ passes observing the same repeating `SCHED_ERROR` (`0x0c`/`0x0d`)
+/// before quarantining `PMC_BIT_PFIFO` out of `active_mask` while keeping other sources armed.
+pub const PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD: u8 = 16;
+const SCHED_ERR_RC_SENT_BIT: u8 = 0x80;
+const SCHED_ERR_STREAK_MASK: u8 = 0x7f;
 /// NVIDIA Xid 8 (`ROBUST_CHANNEL_FIFO_ERROR_IDLE_TIMEOUT` / `CTXSW_TIMEOUT`).
 pub const XID_FIFO_CTXSW_TIMEOUT: u32 = 8;
 /// NVIDIA Xid 31 (`ROBUST_CHANNEL_FIFO_ERROR_MMU_ERR_FLT`).
@@ -1811,6 +1824,20 @@ pub struct StormGuardedServicer {
     /// so neither retries nor fallback polling recapture an unchanged stuck latch, and cleared
     /// once a confirming read proves the latch cleared or transitioned to a distinct fault.
     pub quarantined_hub_fault: Option<NonReplayableMmuFault>,
+    /// Last repeating `PFIFO_INTR_SCHED_ERROR` code (`0x0c`/`0x0d`) observed across IRQ passes.
+    pub pfifo_last_sched_err: u8,
+    /// Consecutive IRQ passes observing `pfifo_last_sched_err` without intervening
+    /// non-`SCHED_ERROR` PFIFO progress (clamped to `0..=127`).
+    pub pfifo_sched_err_streak: u8,
+    /// `true` once the current repeating `SCHED_ERROR` streak has recorded its single Xid 8
+    /// RC escalation into the fatal-fault sink.
+    pub pfifo_sched_err_rc_sent: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PfifoPassSummary {
+    serviced: u32,
+    last_sched_err: Option<u32>,
 }
 
 impl StormGuardedServicer {
@@ -1823,7 +1850,59 @@ impl StormGuardedServicer {
             pgraph_fifo_restore_pending: false,
             hub_paused_for_capacity: false,
             quarantined_hub_fault: None,
+            pfifo_last_sched_err: 0,
+            pfifo_sched_err_streak: 0,
+            pfifo_sched_err_rc_sent: false,
         }
+    }
+
+    /// Packs `(pfifo_last_sched_err, pfifo_sched_err_streak, pfifo_sched_err_rc_sent)`
+    /// into a single `u16` for lock-free atomic persistence across IRQ callbacks.
+    #[inline]
+    pub const fn packed_sched_err_state(&self) -> u16 {
+        let low = (self.pfifo_sched_err_streak & SCHED_ERR_STREAK_MASK)
+            | if self.pfifo_sched_err_rc_sent {
+                SCHED_ERR_RC_SENT_BIT
+            } else {
+                0
+            };
+        ((self.pfifo_last_sched_err as u16) << 8) | (low as u16)
+    }
+
+    /// Unpacks `(pfifo_last_sched_err, pfifo_sched_err_streak, pfifo_sched_err_rc_sent)`
+    /// previously produced by [`Self::packed_sched_err_state`].
+    #[inline]
+    pub const fn unpack_sched_err_state(packed: u16) -> (u8, u8, bool) {
+        let code = (packed >> 8) as u8;
+        let low = (packed & 0xff) as u8;
+        (
+            code,
+            low & SCHED_ERR_STREAK_MASK,
+            (low & SCHED_ERR_RC_SENT_BIT) != 0,
+        )
+    }
+
+    #[inline]
+    fn reset_pfifo_sched_err_streak(&mut self) {
+        self.pfifo_last_sched_err = 0;
+        self.pfifo_sched_err_streak = 0;
+        self.pfifo_sched_err_rc_sent = false;
+    }
+
+    fn record_pfifo_ctxsw_timeout(
+        current_ctx: u32,
+        outcome: &mut ServiceOutcome,
+        sink: &mut impl FatalFaultSink,
+    ) {
+        let summary = PgraphExceptionSummary {
+            current_ctx,
+            ..PgraphExceptionSummary::default()
+        };
+        if outcome.fatal_xid == 0 {
+            outcome.fatal_xid = XID_FIFO_CTXSW_TIMEOUT;
+            outcome.fatal_inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
+        }
+        sink.record(summary, XID_FIFO_CTXSW_TIMEOUT);
     }
 
     /// The same service without `pfifo_left`. On a GV100 the non-stall interrupt acknowledges
@@ -2087,6 +2166,7 @@ impl StormGuardedServicer {
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
         budget: &mut u8,
+        pass: &mut PfifoPassSummary,
     ) -> Result<(bool, bool), NvStatus> {
         let mut drained = false;
         let mut deferred_for_batch = false;
@@ -2146,10 +2226,14 @@ impl StormGuardedServicer {
                 unserviced_fifo |= 0x0000_0001;
             }
             let mut defer_sched_bit = false;
+            let mut sched_err_word: Option<u32> = None;
             if (fifo & 0x0000_0100) != 0 {
                 let sched_err = read_non_pri_fault(io, PFIFO_INTR_SCHED_ERROR)?;
                 match sched_err {
-                    Some(v) => outcome.pfifo_sched_error = v,
+                    Some(v) => {
+                        outcome.pfifo_sched_error = v;
+                        sched_err_word = Some(v);
+                    }
                     None => unserviced_fifo |= 0x0000_0100,
                 }
                 if sched_err.is_some_and(|v| (v & 0xff) == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT) {
@@ -2158,15 +2242,8 @@ impl StormGuardedServicer {
                         unserviced_fifo |= 0x0000_0100;
                         deferred_for_batch = true;
                     } else {
-                        let summary = PgraphExceptionSummary {
-                            current_ctx: read_non_pri_fault(io, FECS_CURRENT_CTX)?.unwrap_or(0),
-                            ..PgraphExceptionSummary::default()
-                        };
-                        if outcome.fatal_xid == 0 {
-                            outcome.fatal_xid = XID_FIFO_CTXSW_TIMEOUT;
-                            outcome.fatal_inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
-                        }
-                        sink.record(summary, XID_FIFO_CTXSW_TIMEOUT);
+                        let current_ctx = read_non_pri_fault(io, FECS_CURRENT_CTX)?.unwrap_or(0);
+                        Self::record_pfifo_ctxsw_timeout(current_ctx, outcome, sink);
                     }
                 }
             }
@@ -2190,6 +2267,12 @@ impl StormGuardedServicer {
                 serviced_fifo &= !PFIFO_INTR_0_PBDMA_INTR;
             }
             outcome.pfifo_serviced |= serviced_fifo;
+            pass.serviced |= serviced_fifo;
+            if (serviced_fifo & 0x0000_0100) != 0
+                && let Some(v) = sched_err_word
+            {
+                pass.last_sched_err = Some(v);
+            }
             if pbdma_incomplete {
                 // Report unreadable/incomplete PBDMA device service as a PFIFO error
                 // so the storm breaker does not classify PFIFO as stuck while the
@@ -2239,6 +2322,7 @@ impl StormGuardedServicer {
         pfifo_drained: &mut bool,
         pfifo_deferred_for_batch: &mut bool,
         pfifo_budget: &mut u8,
+        pfifo_pass: &mut PfifoPassSummary,
     ) -> Result<(), NvStatus> {
         while (*remaining & PMC_BIT_PFIFO) != 0 {
             if *pfifo_deferred_for_batch {
@@ -2259,7 +2343,7 @@ impl StormGuardedServicer {
                 break;
             }
             let (drained2, deferred2) = Self::tag_err(
-                self.drain_pfifo_intr(io, outcome, sink, pfifo_budget),
+                self.drain_pfifo_intr(io, outcome, sink, pfifo_budget, pfifo_pass),
                 outcome,
                 PMC_BIT_PFIFO,
             )?;
@@ -2327,10 +2411,11 @@ impl StormGuardedServicer {
         }
         let mut pfifo_budget = MAX_PFIFO_DRAIN_PASSES;
         let mut pfifo_err: Option<NvStatus> = None;
+        let mut pfifo_pass = PfifoPassSummary::default();
         let (mut pfifo_drained, mut pfifo_deferred_for_batch) =
             if (self.active_mask & PMC_BIT_PFIFO) != 0 {
                 match Self::tag_err(
-                    self.drain_pfifo_intr(io, outcome, sink, &mut pfifo_budget),
+                    self.drain_pfifo_intr(io, outcome, sink, &mut pfifo_budget, &mut pfifo_pass),
                     outcome,
                     PMC_BIT_PFIFO,
                 ) {
@@ -2551,6 +2636,7 @@ impl StormGuardedServicer {
                     &mut pfifo_drained,
                     &mut pfifo_deferred_for_batch,
                     &mut pfifo_budget,
+                    &mut pfifo_pass,
                 )
             {
                 recheck_pfifo_err = Some(e);
@@ -2601,6 +2687,50 @@ impl StormGuardedServicer {
         }
         if let Some(e) = recheck_pfifo_err {
             return Err(e);
+        }
+        // Cross-IRQ repeating SCHED_ERROR storm breaker: codes 0x0d (`NEW_RUNLIST`) and
+        // 0x0c (`RL_REQ_TIMEOUT`) clear on each IRQ pass and can re-assert across separate
+        // passes when GR/runlist state is wedged. Escalate once at streak >= 4 to Xid 8 RC
+        // recovery when sink capacity permits, and quarantine ONLY `PMC_BIT_PFIFO` at
+        // streak >= 16 so independent sources (`PMC_BIT_PGRAPH`, `PMC_BIT_HUB`) stay armed.
+        if (self.active_mask & PMC_BIT_PFIFO) != 0 && !pfifo_deferred_for_batch {
+            if (pfifo_pass.serviced & 0x0000_0100) != 0 {
+                let code = pfifo_pass.last_sched_err.map_or(0, |v| (v & 0xff) as u8);
+                let repeating = code == PFIFO_SCHED_ERROR_NEW_RUNLIST as u8
+                    || code == PFIFO_SCHED_ERROR_RL_REQ_TIMEOUT as u8;
+                if repeating {
+                    if code == self.pfifo_last_sched_err {
+                        self.pfifo_sched_err_streak = self
+                            .pfifo_sched_err_streak
+                            .saturating_add(1)
+                            .min(SCHED_ERR_STREAK_MASK);
+                    } else {
+                        self.pfifo_last_sched_err = code;
+                        self.pfifo_sched_err_streak = 1;
+                        self.pfifo_sched_err_rc_sent = false;
+                    }
+                    if self.pfifo_sched_err_streak >= PFIFO_REPEAT_SCHED_ERR_RC_THRESHOLD
+                        && !self.pfifo_sched_err_rc_sent
+                        && sink.can_accept()
+                    {
+                        let cur_ctx = read_non_pri_fault(io, FECS_CURRENT_CTX)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(0);
+                        Self::record_pfifo_ctxsw_timeout(cur_ctx, outcome, sink);
+                        self.pfifo_sched_err_rc_sent = true;
+                    }
+                    if self.pfifo_sched_err_streak >= PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD {
+                        remaining |= PMC_BIT_PFIFO;
+                    }
+                } else {
+                    self.reset_pfifo_sched_err_streak();
+                }
+            } else if pfifo_pass.serviced != 0 {
+                // Non-SCHED_ERROR PFIFO progress resets the repeating error streak; pure
+                // PGRAPH/HUB/PMU/THERM passes (and retries after W1C clear) leave it intact.
+                self.reset_pfifo_sched_err_streak();
+            }
         }
         if remaining != 0 {
             self.active_mask &= !remaining;
@@ -6631,5 +6761,169 @@ mod tests {
         assert_eq!(svc2.quarantined_hub_fault, None);
         assert_eq!(sink2.faults.len(), 4);
         assert_eq!(sink2.faults[3], (f2, XID_MMU_FAULT));
+    }
+
+    #[test]
+    fn repeating_pfifo_sched_error_escalates_once_and_quarantines_only_pfifo() {
+        struct CapSink {
+            cap: usize,
+            records: std::vec::Vec<(PgraphExceptionSummary, u32)>,
+        }
+        impl FatalFaultSink for CapSink {
+            fn can_accept(&mut self) -> bool {
+                self.records.len() < self.cap
+            }
+            fn record(&mut self, summary: PgraphExceptionSummary, xid: u32) {
+                self.records.push((summary, xid));
+            }
+        }
+
+        // Packed state round-trip (code, clamped streak, rc_sent).
+        let mut s = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        s.pfifo_last_sched_err = PFIFO_SCHED_ERROR_NEW_RUNLIST as u8;
+        s.pfifo_sched_err_streak = 16;
+        s.pfifo_sched_err_rc_sent = true;
+        assert_eq!(
+            StormGuardedServicer::unpack_sched_err_state(s.packed_sched_err_state()),
+            (PFIFO_SCHED_ERROR_NEW_RUNLIST as u8, 16, true)
+        );
+
+        // 1. Repeating NEW_RUNLIST (0x0d): passes 1..3 clean, pass 4 records Xid 8 once,
+        //    passes 5..15 do not duplicate, pass 16 quarantines ONLY PMC_BIT_PFIFO.
+        let mut gpu = FakeGpu::new();
+        gpu.set(FECS_CURRENT_CTX, (1 << 31) | 0x0001_2345);
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut sink = CapSink {
+            cap: 8,
+            records: std::vec::Vec::new(),
+        };
+        for pass in 1..=PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD {
+            gpu.set(PFIFO_INTR_0, 0x0000_0100);
+            gpu.set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST);
+            let mut out = ServiceOutcome::default();
+            svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+                .unwrap();
+            if pass < PFIFO_REPEAT_SCHED_ERR_RC_THRESHOLD {
+                assert_eq!(sink.records.len(), 0);
+                assert_eq!(out.fatal_xid, 0);
+                assert_eq!(out.stuck_mask, 0);
+            } else if pass == PFIFO_REPEAT_SCHED_ERR_RC_THRESHOLD {
+                assert_eq!(sink.records.len(), 1);
+                assert_eq!(sink.records[0].1, XID_FIFO_CTXSW_TIMEOUT);
+                assert_eq!(out.fatal_xid, XID_FIFO_CTXSW_TIMEOUT);
+                assert_eq!(out.fatal_inst_ptr, 0x0001_2345u64 << 12);
+                assert_eq!(out.stuck_mask, 0);
+            } else if pass < PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD {
+                assert_eq!(sink.records.len(), 1);
+                assert_eq!(out.stuck_mask, 0);
+            } else {
+                assert_eq!(sink.records.len(), 1);
+                assert_eq!(out.stuck_mask, PMC_BIT_PFIFO);
+                assert_eq!(svc.stuck_mask, PMC_BIT_PFIFO);
+                assert_eq!(svc.active_mask, PMC_BIT_PGRAPH);
+                assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+                assert_eq!(gpu.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
+            }
+        }
+
+        // 2. Interleaved pure-PGRAPH passes preserve streak; non-SCHED_ERROR PFIFO progress
+        //    resets it; switching 0x0d -> 0x0c starts a fresh streak at 1.
+        let mut gpu2 = FakeGpu::new();
+        let mut svc2 = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut sink2 = CapSink {
+            cap: 8,
+            records: std::vec::Vec::new(),
+        };
+        for _ in 0..3 {
+            gpu2.set(PFIFO_INTR_0, 0x0000_0100);
+            gpu2.set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST);
+            let mut out = ServiceOutcome::default();
+            svc2.thread_service_into_with_sink(&mut gpu2, &mut out, &mut sink2)
+                .unwrap();
+        }
+        assert_eq!(svc2.pfifo_sched_err_streak, 3);
+        // Pure PGRAPH-only pass leaves streak intact.
+        gpu2.set(PGRAPH_INTR, 0x0000_0001);
+        let mut out_gr = ServiceOutcome::default();
+        svc2.thread_service_into_with_sink(&mut gpu2, &mut out_gr, &mut sink2)
+            .unwrap();
+        assert_eq!(svc2.pfifo_sched_err_streak, 3);
+        // Shared-outcome retry with PFIFO_INTR_0 == 0 neither double-counts nor resets.
+        let mut shared_out = ServiceOutcome {
+            pfifo_serviced: 0x0000_0100,
+            pfifo_sched_error: PFIFO_SCHED_ERROR_NEW_RUNLIST,
+            ..ServiceOutcome::default()
+        };
+        svc2.thread_service_into_with_sink(&mut gpu2, &mut shared_out, &mut sink2)
+            .unwrap();
+        assert_eq!(svc2.pfifo_sched_err_streak, 3);
+        assert_eq!(sink2.records.len(), 0);
+        // Switching to RL_REQ_TIMEOUT (0x0c) starts a fresh streak at 1.
+        gpu2.set(PFIFO_INTR_0, 0x0000_0100);
+        gpu2.set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_RL_REQ_TIMEOUT);
+        let mut out_sw = ServiceOutcome::default();
+        svc2.thread_service_into_with_sink(&mut gpu2, &mut out_sw, &mut sink2)
+            .unwrap();
+        assert_eq!(
+            svc2.pfifo_last_sched_err,
+            PFIFO_SCHED_ERROR_RL_REQ_TIMEOUT as u8
+        );
+        assert_eq!(svc2.pfifo_sched_err_streak, 1);
+        // Non-SCHED_ERROR PFIFO progress (RUNLIST_EVENT) clears the streak.
+        gpu2.set(PFIFO_INTR_0, PFIFO_INTR_0_RUNLIST_EVENT);
+        gpu2.set(PFIFO_INTR_RUNLIST, 0x1);
+        let mut out_rl = ServiceOutcome::default();
+        svc2.thread_service_into_with_sink(&mut gpu2, &mut out_rl, &mut sink2)
+            .unwrap();
+        assert_eq!(svc2.pfifo_last_sched_err, 0);
+        assert_eq!(svc2.pfifo_sched_err_streak, 0);
+        assert!(!svc2.pfifo_sched_err_rc_sent);
+
+        // 3. Sink backpressure at pass 4 defers Xid 8 to pass 5 when capacity opens,
+        //    and a permanently full sink still quarantines PMC_BIT_PFIFO at pass 16.
+        let mut gpu3 = FakeGpu::new();
+        let mut svc3 = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut sink3 = CapSink {
+            cap: 0,
+            records: std::vec::Vec::new(),
+        };
+        for _ in 0..PFIFO_REPEAT_SCHED_ERR_RC_THRESHOLD {
+            gpu3.set(PFIFO_INTR_0, 0x0000_0100);
+            gpu3.set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_RL_REQ_TIMEOUT);
+            let mut out = ServiceOutcome::default();
+            svc3.thread_service_into_with_sink(&mut gpu3, &mut out, &mut sink3)
+                .unwrap();
+        }
+        assert_eq!(svc3.pfifo_sched_err_streak, 4);
+        assert!(!svc3.pfifo_sched_err_rc_sent);
+        assert_eq!(sink3.records.len(), 0);
+        sink3.cap = 2;
+        gpu3.set(PFIFO_INTR_0, 0x0000_0100);
+        gpu3.set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_RL_REQ_TIMEOUT);
+        let mut out5 = ServiceOutcome::default();
+        svc3.thread_service_into_with_sink(&mut gpu3, &mut out5, &mut sink3)
+            .unwrap();
+        assert_eq!(svc3.pfifo_sched_err_streak, 5);
+        assert!(svc3.pfifo_sched_err_rc_sent);
+        assert_eq!(sink3.records.len(), 1);
+        assert_eq!(sink3.records[0].1, XID_FIFO_CTXSW_TIMEOUT);
+
+        // Permanently full sink (cap == 0) must still reach quarantine at streak == 16.
+        let mut gpu4 = FakeGpu::new();
+        let mut svc4 = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut full_sink = CapSink {
+            cap: 0,
+            records: std::vec::Vec::new(),
+        };
+        for _ in 0..PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD {
+            gpu4.set(PFIFO_INTR_0, 0x0000_0100);
+            gpu4.set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_RL_REQ_TIMEOUT);
+            let mut out = ServiceOutcome::default();
+            svc4.thread_service_into_with_sink(&mut gpu4, &mut out, &mut full_sink)
+                .unwrap();
+        }
+        assert_eq!(svc4.stuck_mask, PMC_BIT_PFIFO);
+        assert_eq!(svc4.active_mask, PMC_BIT_PGRAPH);
+        assert_eq!(full_sink.records.len(), 0);
     }
 }
