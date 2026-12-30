@@ -14422,8 +14422,9 @@ unsafe fn rc_recover_fault_inner(
                     let (gr, fecs, eng_s) = eng.rc_diag_snapshot(pre_reset_in_flight);
                     // No TSG teardown occurred: preserve any repeating PFIFO SCHED_ERROR
                     // streak / breaker quarantine across both immediate and deferred
-                    // post-GR0-reset refreshes.
-                    eng.set_pfifo_sched_preserve_on_refresh(true);
+                    // post-GR0-reset refreshes, without overwriting a pending confirmed
+                    // teardown clearance from an earlier recovery.
+                    eng.note_pfifo_sched_channel_miss();
                     if !pre_reset_in_flight && irq_quiesced {
                         refresh_ok = eng.refresh_pgraph_irq_servicer(true, &mut follow_up_faults);
                     }
@@ -14483,8 +14484,8 @@ unsafe fn rc_recover_fault_inner(
                     };
                     // Preserve repeating PFIFO SCHED_ERROR streak / quarantine until TSG
                     // preemption, runlist removal, and channel unbind are all confirmed;
-                    // clear and allow PFIFO rearm once teardown is confirmed.
-                    eng.set_pfifo_sched_preserve_on_refresh(!teardown_confirmed);
+                    // latch a pending confirmed clearance once teardown is confirmed.
+                    eng.note_pfifo_sched_teardown_result(teardown_confirmed);
                     if !diag.3 {
                         refresh_ok = if irq_quiesced {
                             eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults)

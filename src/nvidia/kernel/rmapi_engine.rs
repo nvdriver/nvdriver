@@ -2580,6 +2580,23 @@ fn invalidate_gv100_bar1_pci(pci: *mut c_void, pdb: u64) -> Result<(), NvStatus>
     uflush_checked_pci(pci, BUS_FLUSH_REG, 3)
 }
 
+/// Policy for repeating `PFIFO_INTR_SCHED_ERROR` (`0x0c`/`0x0d`) state across the
+/// next IRQ servicer rebuild (`refresh_pgraph_irq_servicer` / `arm_pgraph_irq_capturing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PfifoSchedRefreshPolicy {
+    /// Default / cold activation: clear PFIFO scheduler-error state on rebuild.
+    ClearOnRefresh,
+    /// A confirmed TSG teardown is awaiting a successful rebuild (for example across
+    /// an in-flight GR0 reset or failed refresh retry): clear PFIFO scheduler-error
+    /// state and quarantine on the next successful rebuild, and do not allow a later
+    /// channel-miss recovery to overwrite this pending clearance.
+    PendingConfirmedClear,
+    /// Teardown was unconfirmed (or a channel miss occurred with no pending confirmed
+    /// clearance): preserve `(code, streak, rc_sent)` and any scheduler-breaker
+    /// `PMC_BIT_PFIFO` quarantine across rebuilds.
+    Preserve,
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
@@ -2682,13 +2699,9 @@ pub struct LiveEngine {
     /// True when `PGRAPH_INTR` was acknowledged on the polled or disarmed IRQ path but
     /// confirming `NV_PGRAPH_FIFO` (`0x400500`) bit 0 restored is still pending.
     pub pgraph_fifo_restore_pending: bool,
-    /// When `true`, `refresh_pgraph_irq_servicer` / `arm_pgraph_irq_capturing` preserve
-    /// the repeating `PFIFO_INTR_SCHED_ERROR` (`0x0c`/`0x0d`) streak, `rc_sent`, and any
-    /// prior `PMC_BIT_PFIFO` quarantine across rebuilds because RC teardown was not
-    /// confirmed (preemption, runlist removal, or unbind unconfirmed, or channel miss).
-    /// Cleared to `false` on confirmed TSG teardown or fresh runtime activation so PFIFO
-    /// can be rearmed with a clean streak.
-    pub pfifo_sched_preserve_on_refresh: bool,
+    /// Policy for repeating `PFIFO_INTR_SCHED_ERROR` (`0x0c`/`0x0d`) state across
+    /// `refresh_pgraph_irq_servicer` / `arm_pgraph_irq_capturing` rebuilds.
+    pub pfifo_sched_refresh_policy: PfifoSchedRefreshPolicy,
     pub irq_handle: *mut c_void,
     pub bound_irq_handle: *mut c_void,
     pub bound_irq_gen: u64,
@@ -3026,7 +3039,7 @@ impl LiveEngine {
             quarantined_hub_fault: AtomicQuarantinedHubFault::new(),
             irq_armed: false,
             pgraph_fifo_restore_pending: false,
-            pfifo_sched_preserve_on_refresh: false,
+            pfifo_sched_refresh_policy: PfifoSchedRefreshPolicy::ClearOnRefresh,
             irq_handle: core::ptr::null_mut(),
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
@@ -3450,17 +3463,42 @@ impl LiveEngine {
         ok
     }
 
-    /// Probes a fresh `StormGuardedServicer` while all PMC sources remain masked.
-    /// On GV100, enables `PFB_NISO_INTR_EN_SET` for non-replayable HUB faults unless
-    /// Configures whether the next IRQ servicer rebuild preserves repeating
-    /// `PFIFO_INTR_SCHED_ERROR` (`0x0c`/`0x0d`) state and any `PMC_BIT_PFIFO` quarantine
-    /// (`true` when RC teardown is unconfirmed or no channel matched; `false` after
-    /// confirmed TSG preemption + runlist removal + unbind so PFIFO can be rearmed).
+    /// Records that a live TSG's RC teardown completed (confirmed or unconfirmed):
+    /// confirmed teardown latches `PendingConfirmedClear` until a rebuild succeeds,
+    /// while unconfirmed teardown switches to `Preserve`.
     #[inline]
-    pub fn set_pfifo_sched_preserve_on_refresh(&mut self, preserve: bool) {
-        self.pfifo_sched_preserve_on_refresh = preserve;
+    pub fn note_pfifo_sched_teardown_result(&mut self, teardown_confirmed: bool) {
+        self.pfifo_sched_refresh_policy = if teardown_confirmed {
+            PfifoSchedRefreshPolicy::PendingConfirmedClear
+        } else {
+            PfifoSchedRefreshPolicy::Preserve
+        };
     }
 
+    /// Records a channel-miss recovery (no live TSG matched): preserves any active
+    /// repeating `PFIFO_INTR_SCHED_ERROR` streak / breaker quarantine unless an
+    /// earlier confirmed teardown is still awaiting its deferred/retried rebuild.
+    #[inline]
+    pub fn note_pfifo_sched_channel_miss(&mut self) {
+        if self.pfifo_sched_refresh_policy != PfifoSchedRefreshPolicy::PendingConfirmedClear {
+            self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::Preserve;
+        }
+    }
+
+    #[inline]
+    fn preserve_pfifo_sched_on_refresh(&self) -> bool {
+        self.pfifo_sched_refresh_policy == PfifoSchedRefreshPolicy::Preserve
+    }
+
+    #[inline]
+    fn settle_pfifo_sched_after_successful_refresh(&mut self) {
+        if self.pfifo_sched_refresh_policy == PfifoSchedRefreshPolicy::PendingConfirmedClear {
+            self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::ClearOnRefresh;
+        }
+    }
+
+    /// Probes a fresh `StormGuardedServicer` while all PMC sources remain masked.
+    /// On GV100, enables `PFB_NISO_INTR_EN_SET` for non-replayable HUB faults unless
     /// `preserve_hub_state` carries forward an existing HUB quarantine or capacity pause.
     /// `preserve_pfifo_sched_state` carries forward the repeating `PFIFO_INTR_SCHED_ERROR`
     /// (`0x0c`/`0x0d`) code, streak, `rc_sent`, and any prior `PMC_BIT_PFIFO` quarantine
@@ -3629,10 +3667,13 @@ impl LiveEngine {
         let (servicer, drained) = self.probe_pgraph_only_servicer(
             follow_up,
             false,
-            self.pfifo_sched_preserve_on_refresh,
+            self.preserve_pfifo_sched_on_refresh(),
             &mut outcome,
         );
         self.irq_servicer = servicer;
+        if drained {
+            self.settle_pfifo_sched_after_successful_refresh();
+        }
         let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
         if raw.is_null() || r#gen == 0 {
             if !drained {
@@ -3933,7 +3974,7 @@ impl LiveEngine {
         let (servicer, drained) = self.probe_pgraph_only_servicer(
             Some(batch),
             true,
-            self.pfifo_sched_preserve_on_refresh,
+            self.preserve_pfifo_sched_on_refresh(),
             &mut outcome,
         );
         self.irq_servicer = servicer;
@@ -3972,6 +4013,7 @@ impl LiveEngine {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
             return false;
         }
+        self.settle_pfifo_sched_after_successful_refresh();
         // While a live IRQ handle is bound, the caller resets the retry counter only
         // after `rearm_irq_handle` succeeds (or re-masks all PMC sources and retries if
         // rearm fails). When no live IRQ handle is bound, refresh is the final step.
@@ -8690,7 +8732,7 @@ impl LiveEngine {
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.store_quarantined_hub_fault(None);
         self.pgraph_fifo_restore_pending = false;
-        self.pfifo_sched_preserve_on_refresh = false;
+        self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::ClearOnRefresh;
         if let Some(irq) = self.live_irq_ctx() {
             irq.pgraph_fifo_restore_pending
                 .store(false, Ordering::Release);
@@ -41947,7 +41989,7 @@ mod tests {
             if let Some(ctx) = eng.live_irq_ctx() {
                 ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
             }
-            eng.set_pfifo_sched_preserve_on_refresh(true);
+            eng.note_pfifo_sched_teardown_result(false);
             let mut batch = FatalFaultBatch::new(eng.gpu_id);
             assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
             assert_eq!(
@@ -41984,7 +42026,7 @@ mod tests {
             if let Some(ctx) = eng.live_irq_ctx() {
                 ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, io_quarantined);
             }
-            eng.set_pfifo_sched_preserve_on_refresh(true);
+            eng.note_pfifo_sched_channel_miss();
             assert!(eng.refresh_pgraph_irq_servicer(true, &mut batch));
             assert_eq!(eng.irq_servicer.stuck_mask, 0);
             assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
@@ -42005,16 +42047,40 @@ mod tests {
             assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 16);
             assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
 
-            // 4. Confirmed teardown (`preserve = false`) clears scheduler-error state and
-            //    rearms PMC_BIT_PFIFO cleanly.
-            eng.set_pfifo_sched_preserve_on_refresh(false);
+            // 4. Confirmed teardown whose refresh is deferred (`PendingConfirmedClear`)
+            //    must NOT be overwritten by a later channel-miss recovery: the deferred
+            //    refresh still clears the scheduler-breaker PFIFO quarantine and settles
+            //    back to `ClearOnRefresh`.
+            eng.note_pfifo_sched_teardown_result(true);
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::PendingConfirmedClear
+            );
+            eng.note_pfifo_sched_channel_miss();
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::PendingConfirmedClear
+            );
             assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::ClearOnRefresh
+            );
             assert_eq!(eng.irq_servicer.pfifo_last_sched_err, 0);
             assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
             assert!(!eng.irq_servicer.pfifo_sched_err_rc_sent);
             assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
             assert_eq!(eng.irq_servicer.stuck_mask, 0);
             assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+
+            // 5. After settlement (`ClearOnRefresh`), a subsequent channel miss with no
+            //    pending clearance transitions back to `Preserve` (e.g. for an in-flight
+            //    GR0 reset's deferred refresh).
+            eng.note_pfifo_sched_channel_miss();
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::Preserve
+            );
         });
     }
 
