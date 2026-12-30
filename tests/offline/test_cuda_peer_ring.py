@@ -4,8 +4,9 @@ import os
 from pathlib import Path
 import signal
 import subprocess
-import tempfile
 import sys
+import tempfile
+import time
 import unittest
 
 try:
@@ -16,6 +17,25 @@ except ImportError:
     from _process_group import run_process_group
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _pid_is_live(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    rparen = stat.rfind(")")
+    if rparen != -1:
+        fields = stat[rparen + 2:].split()
+        if fields and fields[0] in ("Z", "X", "x"):
+            return False
+    return True
 
 
 def build_probe(directory, name):
@@ -97,9 +117,12 @@ unittest.main()
                 self.assertFalse((Path(directory) / "continued").exists())
                 pids = [int(p) for p in (Path(directory) / "pids").read_text(encoding="utf-8").split()]
                 self.assertEqual(len(pids), 2)
+                deadline = time.monotonic() + 2.0
                 for pid in pids:
-                    with self.assertRaises(ProcessLookupError, msg=f"compiler group pid {pid} survived"):
-                        os.kill(pid, 0)
+                    while _pid_is_live(pid):
+                        if time.monotonic() >= deadline:
+                            self.fail(f"compiler group pid {pid} survived")
+                        time.sleep(0.02)
             finally:
                 pids_file = Path(directory) / "pids"
                 if pids_file.exists():
@@ -134,9 +157,11 @@ try:
     except KeyboardInterrupt:
         os.close(write_fd)
         write_fd = None
-        assert Path("received").exists(), "child did not receive SIGTERM"
+        if not Path("received").exists():
+            raise AssertionError("child did not receive SIGTERM")
         readable, _, _ = select.select([read_fd], [], [], 0.5)
-        assert readable == [read_fd] and os.read(read_fd, 1) == b"", "child group survived deferred SIGINT"
+        if readable != [read_fd] or os.read(read_fd, 1) != b"":
+            raise AssertionError("child group survived deferred SIGINT")
         Path("resent_after_reap").touch()
     else:
         raise AssertionError("expected deferred KeyboardInterrupt after cleanup")
