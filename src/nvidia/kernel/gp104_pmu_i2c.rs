@@ -2833,6 +2833,8 @@ mod tests {
             fn fixture_gp104_set_stage1_sim(on: bool, pmu_sctl: u32);
             fn fixture_gp104_set_pmu_sctl(sctl: u32);
             fn fixture_gp104_set_fail_write_offset(off: u64);
+            fn fixture_prom_set(bytes: *const u8, size: usize);
+            fn fixture_pci_bdf_set(bus: u8, dev: u8, func: u8);
             fn fixture_gp104_sec2_starts_count() -> u32;
             fn fixture_gp104_pmu_unloads_count() -> u32;
             fn fixture_gp104_pmu_pri_resets_count() -> u32;
@@ -4915,6 +4917,7 @@ mod tests {
                         1,
                         true,
                         Some(0x0012_3400),
+                        None,
                     ),
                     Err(-22)
                 );
@@ -4929,6 +4932,7 @@ mod tests {
                         1,
                         true,
                         Some(0x0012_3400),
+                        None,
                     ),
                     Err(-5)
                 );
@@ -5157,16 +5161,16 @@ mod tests {
                 info.device,
                 info.boot0,
             );
-            // SAFETY: serialized by `_pool`; `_rmapi_node` exclusively owns the test `Node`.
-            // Mark the synthetic GP106M test GPU as confirmed InfoROM-absent (no PROM ROM image
-            // is mocked by `fixture_gp104_enable`; the full PROM/RI absence scan is covered in
-            // `rmapi_node::legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end`).
+            // Serve a clean InfoROM-absent GP106 VBIOS chain (`code 0` + `0x70 BV`, no `RI`)
+            // through PROM so `stage1_vram_carve_constraints` exercises the real live
+            // `seed_legacy_inforom` -> `read_legacy_inforom` -> `apply_live_inforom_retired_pages`
+            // verification path on every activation.
+            let gp106_rom = crate::rmapi_node::test_gp106_vbios_chain(b"BV");
+            // SAFETY: serialized by `_pool`; `gp106_rom` outlives every activation in this test
+            // and cleanup clears the PROM pointer, BDF, and GPU ID sentinel before returning.
             unsafe {
-                let mut absent_pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
-                absent_pbl.confirmed_absent = true;
-                (*_rmapi_node.node)
-                    .gpus
-                    .set_pbl_entries(test_gpu_id, &absent_pbl);
+                fixture_pci_bdf_set(1, 0, 0);
+                fixture_prom_set(gp106_rom.as_ptr(), gp106_rom.len());
                 nv_rs_test_pci_gpu_id_set(test_gpu_id);
             }
 
@@ -5366,8 +5370,13 @@ mod tests {
                     assert_eq!(pins, 0);
                 }
             }
-            // SAFETY: restore thread-local mock GPU ID sentinel before dropping `_rmapi_node`.
-            unsafe { nv_rs_test_pci_gpu_id_set(u32::MAX) };
+            // SAFETY: restore thread-local mock GPU ID, BDF, and PROM fixture pointer before
+            // dropping `gp106_rom` and `_rmapi_node`.
+            unsafe {
+                fixture_prom_set(core::ptr::null(), 0);
+                fixture_pci_bdf_set(0, 0, 0);
+                nv_rs_test_pci_gpu_id_set(u32::MAX);
+            }
         }
 
         #[test]

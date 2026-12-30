@@ -3254,6 +3254,142 @@ where
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn register_pascal_cold_irq(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+) -> Result<Option<PublishedColdIrq>, i32> {
+    // Reserve the deferred-close slot OUTSIDE `LockedGpuRegisters` so any
+    // table-full reclamation runs without violating the register-lock order.
+    let reserved_slot = crate::irq::reserve_deferred_close_slot(pci);
+    // SAFETY: caller's live `GpuLease` keeps `pci` valid and sleepable context holds no register lock.
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut g) => {
+            let reg_res = match reserved_slot {
+                // SAFETY: `g` holds exclusive BAR0 register I/O for `lease`'s live GPU
+                // and `slot` was reserved outside `LockedGpuRegisters`.
+                Ok(slot) => unsafe { ColdRegistration::register_with_slot(&mut g, slot) },
+                Err(err) => Err(err),
+            };
+            match reg_res {
+                Ok(irq) => {
+                    drop(g);
+                    Ok(Some(PublishedColdIrq::new(pci, irq)))
+                }
+                Err(err) => {
+                    // SAFETY: `lease` keeps `pci` valid for diagnostic notes.
+                    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32) };
+                    // Verify ALL PMC interrupt enable banks (bank 0 including
+                    // PFIFO/PGRAPH/HUB AND bank 1) are masked before entering
+                    // degraded polled-only fallback without a cold IRQ owner.
+                    if let Err(mask_status) =
+                        nv_rs_core::gpu::gv100_irq_service::StormGuardedServicer::mask_all(&mut g)
+                    {
+                        // Cannot confirm all PMC interrupt banks are masked: fail
+                        // closed instead of entering degraded polled-only mode.
+                        restore_retained_memory_baselines(lease, pci, &mut g);
+                        drop(g);
+                        return Err(if mask_status == NvStatus(0xf) {
+                            -19
+                        } else {
+                            status_errno(mask_status)
+                        });
+                    }
+                    // Degraded polled-only fallback: `NOTE_LEGACY_IRQ_FAIL` is recorded,
+                    // all PMC enable banks (`0x140 == 0 && 0x144 == 0`) are verified
+                    // masked so no unowned interrupt can fire, no cold IRQ owner is
+                    // published, and activation continues with polled PFIFO/PGRAPH
+                    // servicing (`0x2080_1702` / deferred poll).
+                    drop(g);
+                    Ok(None)
+                }
+            }
+        }
+        Err(err) => {
+            // Cannot lock register IO to confirm Pascal's replayable-fault
+            // interrupt is masked: fail closed instead of activating runtime.
+            // Because register IO is unavailable here (e.g. `-ENODEV` on device
+            // removal), any opt-in HBM/GDDR5X tuning baseline cannot be restored
+            // on this open and remains retained in `lease` /
+            // `RETAINED_GDDR5X_BASELINES` so the next open retries restoration
+            // before applying any new tuning.
+            // SAFETY: `lease` keeps `pci` valid for diagnostic notes.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32) };
+            Err(err)
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn start_legacy_pmu_i2c_session(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    fw: &Result<LoadedPack, firmware_pack::Error>,
+    probed_vram_bytes: Option<u64>,
+    vram_bytes: u64,
+    pmu_i2c_err: &mut Option<i32>,
+) -> Option<crate::gp104_pmu_i2c::Session> {
+    let mut retired_pages =
+        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
+    let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(
+        crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
+    );
+    // SAFETY: caller holds `ApiGuard` (`nv_rs_rm_api_lock`) and `lease` keeps `pci` valid.
+    let constraints_ok = unsafe {
+        crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
+            pci,
+            &mut retired_pages.0,
+            &mut reserved_ranges.0,
+        )
+    };
+    let res = crate::gp104_pmu_i2c::Session::start(
+        lease,
+        fw,
+        probed_vram_bytes,
+        vram_bytes,
+        constraints_ok.then_some(retired_pages.0.as_slice()),
+        reserved_ranges.0.as_slice(),
+    );
+    match res {
+        Ok(session) => Some(session),
+        Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
+        Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
+            *pmu_i2c_err = Some(err);
+            None
+        }
+    }
+}
+
+#[inline(never)]
+fn apply_pascal_gddr5x_timings_for_start(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    if let Some(pending) = load_retained_gddr5x_baseline(pci) {
+        if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &pending).is_ok() {
+            clear_retained_gddr5x_baseline(pci);
+        } else {
+            return Err(-5);
+        }
+    }
+    match apply_opt_in_gddr5x_timings(pci, guard) {
+        Gddr5xApplyOutcome::Unchanged => {}
+        Gddr5xApplyOutcome::Applied(snap) => {
+            retain_gddr5x_baseline(pci, snap);
+        }
+        Gddr5xApplyOutcome::RollbackFailed(snap) => {
+            retain_gddr5x_baseline(pci, snap);
+            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
+                clear_retained_gddr5x_baseline(pci);
+            }
+            return Err(-5);
+        }
+    }
+    Ok(())
+}
+
 #[inline(never)]
 pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -3263,7 +3399,7 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
     flush_word: Option<u32>,
     gp100_baseline: Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>,
 ) -> Result<(), i32> {
-    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
+    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, pre_gsp_boot};
 
     // Kepler GK10x is recognized (admission, identity, classes, VRAM sizing),
     // but the 470.256.02 pre-GSP HAL (devinit, MMU/TLB, FIFO, GR/FECS/PMU/ACR
@@ -3617,26 +3753,7 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
     // `RETAINED_GDDR5X_BASELINES` (outliving this call) and MUST be restored before any
     // new tuning or ACR/FECS bring-up.
     if profile.id.is_pascal() {
-        if let Some(pending) = load_retained_gddr5x_baseline(pci) {
-            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &pending).is_ok() {
-                clear_retained_gddr5x_baseline(pci);
-            } else {
-                return Err(-5);
-            }
-        }
-        match apply_opt_in_gddr5x_timings(pci, &mut guard) {
-            Gddr5xApplyOutcome::Unchanged => {}
-            Gddr5xApplyOutcome::Applied(snap) => {
-                retain_gddr5x_baseline(pci, snap);
-            }
-            Gddr5xApplyOutcome::RollbackFailed(snap) => {
-                retain_gddr5x_baseline(pci, snap);
-                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
-                    clear_retained_gddr5x_baseline(pci);
-                }
-                return Err(-5);
-            }
-        }
+        apply_pascal_gddr5x_timings_for_start(pci, &mut guard)?;
     }
 
     // What ACR answered, or `None` when it did not run.
@@ -3644,170 +3761,36 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
     let mut fault_intr_on = false;
     #[cfg(not(nv_rs_edu_guest))]
     let mut stage1_allow_hw_unload = true;
-    let init_res: Result<(u64, bool, bool), i32> = (|| {
-        let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
-        let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
-        // CE0 serves runlist 4 and CE2 shares runlist 0 with GR0 on the GTX 750 Ti, the Quadro
-        // K1200, the Tesla M10, the GTX 850M and the Quadro M2000M.
-        if runtime
-            && profile.id == ChipId::Gm107
-            && matches!(pci_device, 0x1380 | 0x1391 | 0x13b0 | 0x13bc | 0x13bd)
-        {
-            mc_load::enable_gm107_copy_engines(&mut McRegisters(&mut guard))
-                .map_err(status_errno)?;
-        }
-        // GM10x (GM107/GM108) lacks GM20x's per-VAS big-page bit (0x100c80 bit 11) and
-        // selects 128 KiB big pages globally at init (`_nv045759rm`, #1337): clear `0x100c80`
-        // bit 0 and set broadcast LTC `0x17e264` bit 1 before any page directory is bound.
-        if runtime && profile.id.is_maxwell_gen1() {
-            nv_rs_core::gpu::legacy_hal::mmu_v1::init_gm10x_big_page_128k(
-                profile.id,
-                &mut McRegisters(&mut guard),
-            )
-            .map_err(status_errno)?;
-        }
-        // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
-        //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
-        //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
-        #[cfg_attr(nv_rs_edu_guest, allow(unused_mut))]
-        let mut gp106_pmu_ls_ready = false;
-        #[cfg(not(nv_rs_edu_guest))]
-        let mut stage1_wpr_owned = false;
-        #[cfg(nv_rs_edu_guest)]
-        let _ = flush_word;
-        match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
-            Ok(plan) => {
-                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
-                let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
-                let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
-                #[cfg(not(nv_rs_edu_guest))]
-                if profile.id == ChipId::Gp106 {
-                    // Enforce WPR1 ownership and Pascal flush-address restoration before
-                    // EVERY GP106 ACR path (Stage 1 or legacy fallback, runtime or diagnostic).
-                    if let Err(err) = crate::gp106_acr_boot::prepare_gp106_acr_preconditions(
-                        &mut guard, flush_word,
-                    ) {
-                        acr = Some(Err(err));
-                        return Err(err);
-                    }
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                let ran_gp106_stage1 = if runtime && profile.id == ChipId::Gp106 {
-                    let stage1_input =
-                        match select_gp106_stage1_fw(gp106_stage1_fw.as_ref(), vram_bytes) {
-                            Ok(input) => input,
-                            Err(err) => {
-                                acr = Some(Err(err));
-                                return Err(err);
-                            }
-                        };
-                    if let Some((fw, vram)) = stage1_input {
-                        match crate::gp106_acr_boot::run_stage1_acr(
-                            &mut guard,
-                            &legacy_fw,
-                            gp104_runtime_fw.as_ref(),
-                            fw,
-                            vram,
-                            flush_word,
-                            stage1_constraints_ok.then_some(stage1_retired_pages.0.as_slice()),
-                            stage1_reserved_ranges.0.as_slice(),
-                        ) {
-                            Ok(Some(res)) => {
-                                gp106_pmu_ls_ready = res.has_pmu && res.pmu_ls_ready;
-                                stage1_wpr_owned = res.wpr1_locked;
-                                // SAFETY: `pci` is the live token of `lease`.
-                                unsafe {
-                                    nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, res.mailbox0)
-                                };
-                                acr = Some(if res.wpr1_locked {
-                                    Ok(res.mailbox0)
-                                } else {
-                                    Err(-5)
-                                });
-                                true
-                            }
-                            Ok(None) => false,
-                            Err(err) => {
-                                stage1_allow_hw_unload = err.sec2_stopped;
-                                acr = Some(Err(err.errno));
-                                return Err(err.errno);
-                            }
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                #[cfg(nv_rs_edu_guest)]
-                let ran_gp106_stage1 = false;
-                if !ran_gp106_stage1 {
-                    if let Ok(loaded) = &legacy_fw {
-                        if let Ok(pack) = loaded.pack() {
-                            let result = run_legacy_acr_hs_falcon(
-                                &mut guard,
-                                &pack,
-                                profile.id,
-                                plan.falcon_base,
-                            );
-                            if let Ok(mb0) = result {
-                                // SAFETY: `pci` is the live token of `lease`.
-                                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
-                            }
-                            acr = Some(result);
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                // GM107/GM108: ACR not supported (`0x56`), proceed cleanly without ACR.
-                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0) };
-            }
-        }
-
-        // 2. PMU PRI engine reset (`_nv052252rm` on GP102..GP108: `0x10a3c0` + 10 readbacks).
-        //    Skip if Stage 1 SEC2 HS ACR already authenticated and loaded PMU into LS mode.
-        if profile.pmu_pri_reset && !gp106_pmu_ls_ready {
-            let mut pmu_ops = [MmioOp::Read32 { reg: 0 }; 11];
-            if let Ok(n) = pre_gsp_boot::pmu_pri_reset_mmio(profile.id, false, &mut pmu_ops) {
-                let _ = exec_legacy_mmio_ops(&mut guard, &pmu_ops[..n])?;
-            }
-        }
-
-        // 3. Pascal `0xb069` single-queue replayable fault interrupt (`_nv040696rm`: `0x160 = 0x200`).
-        if profile.id.is_pascal() {
-            if let Ok(op) =
-                mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, true)
-            {
-                fault_intr_on = true;
-                let _ = exec_legacy_mmio_ops(&mut guard, &[op])?;
-            }
-        }
-
-        // 4. GM107 non-secure FECS/GPCCS netlist boot (`0x1147e08` in `gm20x.fw`, `_nv032796rm`)
-        //    or FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        //    If netlist boot fails and cleanup confirms a quiescent GR state, fall through
-        //    to the legacy discovery path below so init is no worse than master.
-        let netlist_ctx_size = if let Some(netlist) = gm107_netlist.as_ref() {
-            boot_gm107_netlist_fecs(pci, &mut guard, netlist)?
-        } else {
-            None
+    let init_res = {
+        let init_inp = LegacyAcrFecsInputs {
+            pci,
+            profile,
+            runtime,
+            pci_device,
+            flush_word,
+            vram_bytes,
+            legacy_fw: &legacy_fw,
+            gm107_netlist: gm107_netlist.as_ref(),
+            #[cfg(not(nv_rs_edu_guest))]
+            gp104_runtime_fw: gp104_runtime_fw.as_ref(),
+            #[cfg(not(nv_rs_edu_guest))]
+            gp106_stage1_fw: gp106_stage1_fw.as_ref(),
+            #[cfg(not(nv_rs_edu_guest))]
+            stage1_retired_pages: stage1_constraints_ok.then_some(stage1_retired_pages.0.as_slice()),
+            #[cfg(not(nv_rs_edu_guest))]
+            stage1_reserved_ranges: stage1_reserved_ranges.0.as_slice(),
         };
-        let main_ctx_size = if let Some(sz) = netlist_ctx_size {
-            sz
-        } else {
-            pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?
-        };
-        unsafe {
-            nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
-            nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
-        }
-        #[cfg(not(nv_rs_edu_guest))]
-        let out = (main_ctx_size, netlist_ctx_size.is_some(), stage1_wpr_owned);
-        #[cfg(nv_rs_edu_guest)]
-        let out = (main_ctx_size, netlist_ctx_size.is_some(), false);
-        Ok(out)
-    })();
+        run_legacy_acr_and_fecs_init(
+            &mut guard,
+            &init_inp,
+            &mut acr,
+            &mut fault_intr_on,
+            #[cfg(not(nv_rs_edu_guest))]
+            &mut stage1_allow_hw_unload,
+        )
+    };
+    #[cfg(not(nv_rs_edu_guest))]
+    drop((stage1_retired_pages, stage1_reserved_ranges));
     let (main_ctx_size, gm107_netlist_booted, stage1_wpr_owned) = match init_res {
         Ok(triple) => triple,
         Err(err) => {
@@ -3885,62 +3868,7 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
             // before `_api` so teardown runs `deactivate_runtime` -> drop `_api` ->
             // clear `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
             let _pascal_irq = if profile.id.is_pascal() {
-                // Reserve the deferred-close slot OUTSIDE `LockedGpuRegisters` so any
-                // table-full reclamation runs without violating the register-lock order.
-                let reserved_slot = crate::irq::reserve_deferred_close_slot(pci);
-                match lease.lock_register_io() {
-                    Ok(mut g) => {
-                        let reg_res = match reserved_slot {
-                            Ok(slot) => ColdRegistration::register_with_slot(&mut g, slot),
-                            Err(err) => Err(err),
-                        };
-                        match reg_res {
-                            Ok(irq) => {
-                                drop(g);
-                                Some(PublishedColdIrq::new(pci, irq))
-                            }
-                            Err(err) => {
-                                nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
-                                // Verify ALL PMC interrupt enable banks (bank 0 including
-                                // PFIFO/PGRAPH/HUB AND bank 1) are masked before entering
-                                // degraded polled-only fallback without a cold IRQ owner.
-                                if let Err(mask_status) =
-                                    nv_rs_core::gpu::gv100_irq_service::StormGuardedServicer::mask_all(
-                                        &mut g,
-                                    )
-                                {
-                                    // Cannot confirm all PMC interrupt banks are masked: fail
-                                    // closed instead of entering degraded polled-only mode.
-                                    restore_retained_memory_baselines(lease, pci, &mut g);
-                                    drop(g);
-                                    return Err(if mask_status == NvStatus(0xf) {
-                                        -19
-                                    } else {
-                                        status_errno(mask_status)
-                                    });
-                                }
-                                // Degraded polled-only fallback: `NOTE_LEGACY_IRQ_FAIL` is recorded,
-                                // all PMC enable banks (`0x140 == 0 && 0x144 == 0`) are verified
-                                // masked so no unowned interrupt can fire, no cold IRQ owner is
-                                // published, and activation continues with polled PFIFO/PGRAPH
-                                // servicing (`0x2080_1702` / deferred poll).
-                                drop(g);
-                                None
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        // Cannot lock register IO to confirm Pascal's replayable-fault
-                        // interrupt is masked: fail closed instead of activating runtime.
-                        // Because register IO is unavailable here (e.g. `-ENODEV` on device
-                        // removal), any opt-in HBM/GDDR5X tuning baseline cannot be restored
-                        // on this open and remains retained in `lease` /
-                        // `RETAINED_GDDR5X_BASELINES` so the next open retries restoration
-                        // before applying any new tuning.
-                        nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
-                        return Err(err);
-                    }
-                }
+                register_pascal_cold_irq(lease, pci)?
             } else {
                 None
             };
@@ -3986,36 +3914,14 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
-                (Some(_), Some(fw)) if !stage1_wpr_owned => {
-                    let mut retired_pages = crate::kernel_vec::AutoKernelVec(
-                        crate::kernel_vec::KernelVec::<u64>::new(),
-                    );
-                    let mut reserved_ranges =
-                        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<
-                            nv_rs_core::gpu::pmu_i2c::ReservedRange,
-                        >::new());
-                    let constraints_ok = crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
-                        pci,
-                        &mut retired_pages.0,
-                        &mut reserved_ranges.0,
-                    );
-                    let res = crate::gp104_pmu_i2c::Session::start(
-                        lease,
-                        fw,
-                        probed_vram_bytes,
-                        vram_bytes,
-                        constraints_ok.then_some(retired_pages.0.as_slice()),
-                        reserved_ranges.0.as_slice(),
-                    );
-                    match res {
-                        Ok(session) => Some(session),
-                        Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
-                        Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
-                            pmu_i2c_err = Some(err);
-                            None
-                        }
-                    }
-                }
+                (Some(_), Some(fw)) if !stage1_wpr_owned => start_legacy_pmu_i2c_session(
+                    lease,
+                    pci,
+                    fw,
+                    probed_vram_bytes,
+                    vram_bytes,
+                    &mut pmu_i2c_err,
+                ),
                 _ => None,
             };
             let mut park_err: Option<i32> = pmu_i2c_err;
@@ -4352,6 +4258,206 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
         Err(-95)
     }
 }
+
+struct LegacyAcrFecsInputs<'a> {
+    pci: *mut core::ffi::c_void,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    runtime: bool,
+    pci_device: u16,
+    flush_word: Option<u32>,
+    vram_bytes: Option<u64>,
+    legacy_fw: &'a Result<LoadedPack, firmware_pack::Error>,
+    gm107_netlist: Option<&'a Gm107NetlistStorage>,
+    #[cfg(not(nv_rs_edu_guest))]
+    gp104_runtime_fw: Option<&'a Result<LoadedPack, firmware_pack::Error>>,
+    #[cfg(not(nv_rs_edu_guest))]
+    gp106_stage1_fw: Option<&'a Result<crate::gp106_acr_boot::Gp106Stage1Firmware, i32>>,
+    #[cfg(not(nv_rs_edu_guest))]
+    stage1_retired_pages: Option<&'a [u64]>,
+    #[cfg(not(nv_rs_edu_guest))]
+    stage1_reserved_ranges: &'a [nv_rs_core::gpu::pmu_i2c::ReservedRange],
+}
+
+/// Keeps ACR/PMU/FECS bring-up stack temporaries (`PtopDeviceInfo`, `pmu_ops`, WPR ops,
+/// and Stage 1 ACR call spills) out of `boot_maxwell_pascal_pre_gsp_inner`'s stack frame
+/// so the kernel module stays comfortably within the 1,024-byte per-function stack gate.
+#[inline(never)]
+fn run_legacy_acr_and_fecs_init(
+    guard: &mut LockedGpuRegisters,
+    inp: &LegacyAcrFecsInputs<'_>,
+    acr: &mut Option<Result<u32, i32>>,
+    fault_intr_on: &mut bool,
+    #[cfg(not(nv_rs_edu_guest))] stage1_allow_hw_unload: &mut bool,
+) -> Result<(u64, bool, bool), i32> {
+    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
+
+    let pci = inp.pci;
+    let profile = inp.profile;
+    let runtime = inp.runtime;
+    let pci_device = inp.pci_device;
+    let flush_word = inp.flush_word;
+    let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
+    let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
+    // CE0 serves runlist 4 and CE2 shares runlist 0 with GR0 on the GTX 750 Ti, the Quadro
+    // K1200, the Tesla M10, the GTX 850M and the Quadro M2000M.
+    if runtime
+        && profile.id == ChipId::Gm107
+        && matches!(pci_device, 0x1380 | 0x1391 | 0x13b0 | 0x13bc | 0x13bd)
+    {
+        mc_load::enable_gm107_copy_engines(&mut McRegisters(guard)).map_err(status_errno)?;
+    }
+    // GM10x (GM107/GM108) lacks GM20x's per-VAS big-page bit (0x100c80 bit 11) and
+    // selects 128 KiB big pages globally at init (`_nv045759rm`, #1337): clear `0x100c80`
+    // bit 0 and set broadcast LTC `0x17e264` bit 1 before any page directory is bound.
+    if runtime && profile.id.is_maxwell_gen1() {
+        nv_rs_core::gpu::legacy_hal::mmu_v1::init_gm10x_big_page_128k(
+            profile.id,
+            &mut McRegisters(guard),
+        )
+        .map_err(status_errno)?;
+    }
+    // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
+    //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
+    //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
+    #[cfg_attr(nv_rs_edu_guest, allow(unused_mut))]
+    let mut gp106_pmu_ls_ready = false;
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut stage1_wpr_owned = false;
+    #[cfg(nv_rs_edu_guest)]
+    let _ = flush_word;
+    match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
+        Ok(plan) => {
+            // SAFETY: caller's live `GpuLease` keeps `pci` valid for the diagnostic note.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
+            let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
+            let _ = exec_legacy_mmio_ops(guard, &wpr_ops)?;
+            #[cfg(not(nv_rs_edu_guest))]
+            if profile.id == ChipId::Gp106 {
+                // Enforce WPR1 ownership and Pascal flush-address restoration before
+                // EVERY GP106 ACR path (Stage 1 or legacy fallback, runtime or diagnostic).
+                if let Err(err) =
+                    crate::gp106_acr_boot::prepare_gp106_acr_preconditions(guard, flush_word)
+                {
+                    *acr = Some(Err(err));
+                    return Err(err);
+                }
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            let ran_gp106_stage1 = if runtime && profile.id == ChipId::Gp106 {
+                let stage1_input =
+                    match select_gp106_stage1_fw(inp.gp106_stage1_fw, inp.vram_bytes) {
+                        Ok(input) => input,
+                        Err(err) => {
+                            *acr = Some(Err(err));
+                            return Err(err);
+                        }
+                    };
+                if let Some((fw, vram)) = stage1_input {
+                    match crate::gp106_acr_boot::run_stage1_acr(
+                        guard,
+                        inp.legacy_fw,
+                        inp.gp104_runtime_fw,
+                        fw,
+                        vram,
+                        flush_word,
+                        inp.stage1_retired_pages,
+                        inp.stage1_reserved_ranges,
+                    ) {
+                        Ok(Some(res)) => {
+                            gp106_pmu_ls_ready = res.has_pmu && res.pmu_ls_ready;
+                            stage1_wpr_owned = res.wpr1_locked;
+                            // SAFETY: caller's live `GpuLease` keeps `pci` valid.
+                            unsafe {
+                                nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, res.mailbox0)
+                            };
+                            *acr = Some(if res.wpr1_locked {
+                                Ok(res.mailbox0)
+                            } else {
+                                Err(-5)
+                            });
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            *stage1_allow_hw_unload = err.sec2_stopped;
+                            *acr = Some(Err(err.errno));
+                            return Err(err.errno);
+                        }
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            #[cfg(nv_rs_edu_guest)]
+            let ran_gp106_stage1 = false;
+            if !ran_gp106_stage1 {
+                if let Ok(loaded) = inp.legacy_fw {
+                    if let Ok(pack) = loaded.pack() {
+                        let result =
+                            run_legacy_acr_hs_falcon(guard, &pack, profile.id, plan.falcon_base);
+                        if let Ok(mb0) = result {
+                            // SAFETY: caller's live `GpuLease` keeps `pci` valid.
+                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                        }
+                        *acr = Some(result);
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            // GM107/GM108: ACR not supported (`0x56`), proceed cleanly without ACR.
+            // SAFETY: caller's live `GpuLease` keeps `pci` valid.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0) };
+        }
+    }
+
+    // 2. PMU PRI engine reset (`_nv052252rm` on GP102..GP108: `0x10a3c0` + 10 readbacks).
+    //    Skip if Stage 1 SEC2 HS ACR already authenticated and loaded PMU into LS mode.
+    if profile.pmu_pri_reset && !gp106_pmu_ls_ready {
+        let mut pmu_ops = [MmioOp::Read32 { reg: 0 }; 11];
+        if let Ok(n) = pre_gsp_boot::pmu_pri_reset_mmio(profile.id, false, &mut pmu_ops) {
+            let _ = exec_legacy_mmio_ops(guard, &pmu_ops[..n])?;
+        }
+    }
+
+    // 3. Pascal `0xb069` single-queue replayable fault interrupt (`_nv040696rm`: `0x160 = 0x200`).
+    if profile.id.is_pascal() {
+        if let Ok(op) =
+            mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, true)
+        {
+            *fault_intr_on = true;
+            let _ = exec_legacy_mmio_ops(guard, &[op])?;
+        }
+    }
+
+    // 4. GM107 non-secure FECS/GPCCS netlist boot (`0x1147e08` in `gm20x.fw`, `_nv032796rm`)
+    //    or FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
+    //    If netlist boot fails and cleanup confirms a quiescent GR state, fall through
+    //    to the legacy discovery path below so init is no worse than master.
+    let netlist_ctx_size = if let Some(netlist) = inp.gm107_netlist {
+        boot_gm107_netlist_fecs(pci, guard, netlist)?
+    } else {
+        None
+    };
+    let main_ctx_size = if let Some(sz) = netlist_ctx_size {
+        sz
+    } else {
+        pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(guard, ops))?
+    };
+    // SAFETY: caller's live `GpuLease` keeps `pci` valid.
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
+        nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    let out = (main_ctx_size, netlist_ctx_size.is_some(), stage1_wpr_owned);
+    #[cfg(nv_rs_edu_guest)]
+    let out = (main_ctx_size, netlist_ctx_size.is_some(), false);
+    Ok(out)
+}
+
 
 /// Resolves the effective opt-in downward VRAM ceiling (MiB) for `pci`, honoring
 /// per-BDF `vram_limit_mb_map` overrides over the global `vram_limit_mb` (#174).

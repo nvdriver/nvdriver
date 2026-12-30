@@ -430,7 +430,20 @@ static int fixture_gp104_read(u64 offset,u32 *value)
   if(offset==0x10a044 || offset==0x10a10c){*value=0;return 0;}
   if(offset==0x10a100){*value=fixture_gp104_pmu_cpuctl;return 0;}
   if(offset==0x409240 || offset==0x41a240){*value=1;return 0;}
-  if(offset>=0x300000 && offset<0x400000){*value=0xffffffffu;return 0;}
+  if(offset==0x4 || offset==0x9a050c){*value=0;return 0;}
+  if(offset>=0x300000 && offset<0x400000){
+   if(fixture_prom_bytes){
+    size_t at=(size_t)(offset-0x300000);
+    if(at+4<=fixture_prom_size){
+     *value=(u32)fixture_prom_bytes[at]|(u32)fixture_prom_bytes[at+1]<<8|
+      (u32)fixture_prom_bytes[at+2]<<16|(u32)fixture_prom_bytes[at+3]<<24;
+    } else {
+     *value=0;
+    }
+    return 0;
+   }
+   *value=0xffffffffu;return 0;
+  }
  }
  if(offset==0x10a240){*value=fixture_gp104_pmu_sctl_cur;return 0;}
  if(offset==0x1700){

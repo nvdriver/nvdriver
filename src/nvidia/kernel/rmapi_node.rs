@@ -10484,7 +10484,7 @@ fn test_finish_rom_img_checksum(rom: &mut [u8], at: usize, len: usize) {
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-fn test_gp106_vbios_chain(kind_0x70: &[u8; 2]) -> std::vec::Vec<u8> {
+pub(crate) fn test_gp106_vbios_chain(kind_0x70: &[u8; 2]) -> std::vec::Vec<u8> {
     let mut rom = std::vec![0xffu8; 0x2000];
     // Image 0: legacy x86 VBIOS (`code_type = 0`, 2 KiB = 4 blocks).
     rom[0..0x800].fill(0);
