@@ -248,7 +248,8 @@ def extract_production(bringup_path: Path) -> str:
         assert source.count(check) == 1, check
     bar1 = (bringup_path.parent / "bar1_bringup.rs").read_text(encoding="utf-8")
     gate = bar1[bar1.index("        // The first wait below lets the opener go on.\n"):]
-    gate = gate[:gate.index("        let startup = startup.and_then(")].replace("io.registers", "io")
+    assert gate.index("        let startup = startup.map(") < gate.index("        let startup = startup.and_then(")
+    gate = gate[:gate.index("        let startup = startup.map(")].replace("io.registers", "io")
     chunks.append(
         "fn bar1_pre_park_gate(startup: Result<(), i32>, io: &mut PmuIo<'_, '_>,\n"
         "    on_active: &dyn Fn(&mut PmuIo<'_, '_>) -> bool) -> Result<(), i32> {\n"

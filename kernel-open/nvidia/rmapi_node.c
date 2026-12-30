@@ -986,6 +986,11 @@ struct nv_rs_rmapi_gpu_node {
     bool pm_bar1_committed;
     u64 pm_bar1_gen;
     u64 runtime_bar1_seq;
+    /* Observation only. A nonzero ticket belongs to one bring-up on this binding. */
+    u64 bar1_sample_ticket;
+    u64 bar1_sample_runtime_seq;
+    u64 bar1_sample_bytes;
+    bool bar1_sample_verified;
     u64 runtime_dmabuf_gen;
     u64 userd_rollback_seq;
     u64 dyn_bar1_rollback_seq;
@@ -11688,6 +11693,7 @@ static int nv_rs_rmapi_revoke_runtime_userd_op_gen(u32 gpu_id, bool pm_lost, u32
         if (node->live && node->gpu_id == gpu_id) {
             matched = true;
             if (pm_lost) {
+                node->bar1_sample_ticket = 0;
                 node->userd_runtime_quiescing = false;
                 node->userd_pm_lost = true;
             } else if (node->userd_runtime_live && !node->userd_pm_lost &&
@@ -13920,6 +13926,95 @@ void nv_rs_rmapi_note_kernel_status(u32 escape, u32 id, u32 status)
                             escape, id, current->comm, task_pid_nr(current), status);
 }
 
+/* These helpers hold only the GPU slot lock, including on a cold sysfs read. */
+static struct nv_rs_rmapi_gpu_node *nv_rs_rmapi_bar1_sample_node(
+    const struct nv_rs_gpu_owner *owner)
+{
+    int i;
+
+    lockdep_assert_held(&nv_rs_rmapi_gpu_dev_lock);
+    /* A worker can start as soon as the RM node is visible, before PCI probe
+     * has saved the minor in the owner. The RM slot already has the owner. */
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (node->live && node->owner == owner && node->pdev)
+            return node;
+    }
+    return NULL;
+}
+
+static bool nv_rs_rmapi_bar1_sample_available(const struct nv_rs_rmapi_gpu_node *node)
+{
+    return !node->dyn_bar1_pm_lost && !node->pm_bar1_committed;
+}
+
+static bool nv_rs_rmapi_bar1_sample_current(const struct nv_rs_rmapi_gpu_node *node)
+{
+    return node->bar1_sample_ticket &&
+           node->bar1_sample_runtime_seq == node->runtime_bar1_seq &&
+           nv_rs_rmapi_bar1_sample_available(node);
+}
+
+u64 nv_rs_rmapi_bar1_sample_begin(const struct nv_rs_gpu_owner *owner)
+{
+    static u64 last_ticket;
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned long flags;
+    u64 ticket = 0;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_bar1_sample_node(owner);
+    if (node && nv_rs_rmapi_bar1_sample_available(node) && last_ticket != U64_MAX) {
+        ticket = ++last_ticket;
+        node->bar1_sample_ticket = ticket;
+        node->bar1_sample_runtime_seq = node->runtime_bar1_seq;
+        node->bar1_sample_verified = false;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return ticket;
+}
+
+void nv_rs_rmapi_bar1_sample_update(u64 ticket, const u64 *verified_bytes)
+{
+    unsigned long flags;
+    int i;
+
+    if (!ticket)
+        return;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (!node->live || node->bar1_sample_ticket != ticket)
+            continue;
+        if (!verified_bytes) {
+            node->bar1_sample_ticket = 0;
+        } else if (nv_rs_rmapi_bar1_sample_current(node) && !node->bar1_sample_verified) {
+            node->bar1_sample_bytes = *verified_bytes;
+            node->bar1_sample_verified = true;
+        }
+        break;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+int nv_rs_rmapi_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 *bytes)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned long flags;
+    int error = -ENODATA;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_bar1_sample_node(owner);
+    if (node && nv_rs_rmapi_bar1_sample_current(node) && node->bar1_sample_verified) {
+        *bytes = node->bar1_sample_bytes;
+        error = 0;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return error;
+}
+
 static void nv_rs_rmapi_bar1_publish_state(u32 gpu_id, bool runtime_live, u64 static_end)
 {
     struct pci_dev *pdev = NULL;
@@ -13980,6 +14075,7 @@ void nv_rs_rmapi_bar1_static_clear(u32 gpu_id)
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
 
         if (node->live && node->gpu_id == gpu_id && !node->dyn_bar1_pm_lost) {
+            node->bar1_sample_ticket = 0;
             node->dyn_bar1_runtime_live = false;
             node->dyn_bar1_configured = false;
             node->dyn_bar1_static_end = 0;
@@ -14723,6 +14819,7 @@ void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id)
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
 
         if (node->live && node->gpu_id == gpu_id) {
+            node->bar1_sample_ticket = 0;
             slot = i;
             generation = node->generation;
             break;
@@ -16667,6 +16764,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->dyn_bar1_static_end = 0;
         node->pm_bar1_committed = false;
         node->runtime_bar1_seq = 0;
+        node->bar1_sample_ticket = 0;
         node->runtime_dmabuf_gen = 0;
         node->userd_rollback_seq = 0;
         node->dyn_bar1_rollback_seq = 0;
@@ -17032,6 +17130,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_reserved_minors |= 1u << (unsigned int)minor;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].live = false;
+        nv_rs_rmapi_gpu_nodes[minor].bar1_sample_ticket = 0;
         dropped_wb_ho = nv_rs_wb_ho_take_gpu_node_locked(&nv_rs_rmapi_gpu_nodes[minor],
                                                          &dropped_gsp_gpu);
         nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_runtime_live = false;

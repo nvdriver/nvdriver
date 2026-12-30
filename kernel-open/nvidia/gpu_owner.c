@@ -31,6 +31,7 @@
 #include "nv_rs_wq.h"
 #include "hwmon_adapter.h"
 #include "gpu_owner.h"
+#include "rmapi_node.h"
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
@@ -45,13 +46,6 @@ static inline int nv_rs_gpu_pm_verify_alive(void *storage)
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 #endif
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
-extern void nv_rs_rmapi_restore_runtime_bar1(u32 gpu_id);
-extern u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id);
-extern void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
-extern void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
-extern u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id);
-extern bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen);
-extern bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id);
 
 enum nv_rs_worker_state {
     NV_RS_WORKER_STOPPED = 0,
@@ -2310,6 +2304,52 @@ const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner)
         return "stopping";
     }
     return NULL;
+}
+
+u64 nv_rs_runtime_bar1_sample_begin(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (!owner || READ_ONCE(owner->runtime_task) != current)
+        return 0;
+    return nv_rs_rmapi_bar1_sample_begin(owner);
+}
+
+void nv_rs_runtime_bar1_sample_publish(u64 ticket, u64 bytes)
+{
+    nv_rs_rmapi_bar1_sample_update(ticket, &bytes);
+}
+
+void nv_rs_runtime_bar1_sample_retire(u64 ticket)
+{
+    nv_rs_rmapi_bar1_sample_update(ticket, NULL);
+}
+
+static bool nv_rs_gpu_owner_saved_runtime_ready(const struct nv_rs_gpu_owner *owner)
+{
+    return smp_load_acquire(&owner->worker_state) == NV_RS_WORKER_STARTED &&
+           !nv_rs_gpu_pm_is_suspended(owner->gpu) &&
+           !nv_rs_gpu_pm_is_runtime_suspended(owner->gpu) &&
+           !nv_rs_gpu_pm_has_resume_failed(owner->gpu) &&
+           !nv_rs_gpu_owner_aer_recovering(owner);
+}
+
+static int nv_rs_gpu_owner_finish_read(const struct nv_rs_gpu_owner *owner, int error)
+{
+    if (error)
+        return error;
+
+    /* Sample readiness again after loading the saved value. In particular, PCI AER
+     * closes admission before the runtime can withdraw its publication. */
+    smp_rmb();
+    return nv_rs_gpu_owner_saved_runtime_ready(owner) ? 0 : -ENODATA;
+}
+
+int nv_rs_gpu_owner_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 *bytes)
+{
+    if (!nv_rs_gpu_owner_saved_runtime_ready(owner))
+        return -ENODATA;
+    return nv_rs_gpu_owner_finish_read(owner, nv_rs_rmapi_read_bar1_static_bytes(owner, bytes));
 }
 
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner)

@@ -739,6 +739,8 @@ static struct {
     bool stop_before_runtime_ready;
     struct nv_rs_gpu_owner *aer_before_runtime_ready;
     enum mock_hwmon_state aer_hwmon_state;
+    bool bar1_trigger_aer;
+    unsigned int bar1_reads;
 } M;
 
 static void reset_mock(void)
@@ -786,6 +788,8 @@ static void reset_mock(void)
     __atomic_store_n(&M.hwmon_state, MOCK_HWMON_RETIRED, __ATOMIC_RELEASE);
     M.stop_before_runtime_ready = false;
     M.aer_before_runtime_ready = NULL;
+    M.bar1_trigger_aer = false;
+    M.bar1_reads = 0;
 }
 
 /* Time / completion / kthread / kernel primitive implementations */
@@ -1207,6 +1211,25 @@ int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci, void (*fn)(void
 bool nv_rs_gpu_pm_is_suspended(const void *storage) { (void)storage; return M.pm_is_suspended; }
 bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage) { (void)storage; return M.pm_is_runtime_suspended; }
 bool nv_rs_gpu_pm_has_resume_failed(const void *storage) { (void)storage; return M.pm_has_resume_failed; }
+u64 nv_rs_rmapi_bar1_sample_begin(const struct nv_rs_gpu_owner *owner)
+{
+    assert(owner == M.worker_state_owner);
+    return 7;
+}
+void nv_rs_rmapi_bar1_sample_update(u64 ticket, const u64 *bytes)
+{
+    assert(ticket == 7);
+    assert(!bytes || *bytes == 0);
+}
+int nv_rs_rmapi_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 *bytes)
+{
+    assert(owner == M.worker_state_owner && M.rmapi_lock_depth == 0);
+    M.bar1_reads++;
+    *bytes = 0;
+    if (M.bar1_trigger_aer)
+        nv_rs_gpu_owner_set_aer_recovering(M.worker_state_owner, true);
+    return 0;
+}
 int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return 0; }
 u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return 0; }
 bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id) { (void)gpu_id; return false; }
@@ -1290,6 +1313,9 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
     assert(nv_rs_pci_power_get(M.active_pci) == 0);
     nv_rs_rm_api_lock();
     assert(nv_rs_is_runtime_kthread() == true);
+    u64 ticket = nv_rs_runtime_bar1_sample_begin(M.active_pci);
+    assert(ticket == 7);
+    nv_rs_runtime_bar1_sample_publish(ticket, 0);
     nv_rs_runtime_set_short_wait(M.active_pci, true);
     for (;;) {
         int ev = nv_rs_runtime_park_wait(M.active_pci);
@@ -1297,6 +1323,7 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
             if (__atomic_exchange_n(&M.first_open_ignore_stop_once, false, __ATOMIC_ACQ_REL)) {
                 wait_for_completion(&M.worker_allow_exit);
             }
+            nv_rs_runtime_bar1_sample_retire(ticket);
             nv_rs_rm_api_unlock();
             nv_rs_pci_power_put(M.active_pci);
             return ev;
@@ -1642,6 +1669,10 @@ static void test_runtime_kthread_and_requests(void)
 
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
     assert(!nv_rs_gpu_owner_aer_recovering(NULL));
+    u64 bar1_bytes = 1;
+    assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
+    assert(bar1_bytes == 1 && !M.bar1_reads);
+    assert(nv_rs_runtime_bar1_sample_begin(&pci) == 0);
     assert(M.first_open_calls == 0 && pci.power_refs == 0);
 
     /* AER recovering blocks runtime_start with -EAGAIN; suspended blocks with -EIO. */
@@ -1664,6 +1695,21 @@ static void test_runtime_kthread_and_requests(void)
     assert(nv_rs_gpu_owner_runtime_active(owner) == true);
     assert(mock_hwmon_state() == MOCK_HWMON_READY);
     assert(nv_rs_is_runtime_kthread() == false);
+    assert(nv_rs_runtime_bar1_sample_begin(&pci) == 0);
+    assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == 0 && bar1_bytes == 0);
+    bool *pm_gates[] = { &M.pm_is_suspended, &M.pm_is_runtime_suspended, &M.pm_has_resume_failed };
+    for (size_t i = 0; i < ARRAY_SIZE(pm_gates); i++) {
+        *pm_gates[i] = true;
+        assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
+        *pm_gates[i] = false;
+    }
+    assert(M.bar1_reads == 1);
+    M.bar1_trigger_aer = true;
+    assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
+    M.bar1_trigger_aer = false;
+    assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
+    assert(M.bar1_reads == 2);
+    nv_rs_gpu_owner_set_aer_recovering(owner, false);
 
     /* Normal GR reset round-trip */
     assert(nv_rs_runtime_request_gr_reset(&pci) == 0);
@@ -1695,6 +1741,7 @@ static void test_runtime_kthread_and_requests(void)
     assert(nv_rs_gpu_owner_runtime_stop_bounded(owner, 25) == false);
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopping") == 0);
     assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+    assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
     assert(nv_rs_gpu_owner_runtime_active(owner) == true);
     assert(nv_rs_gpu_owner_runtime_start(owner) == -EBUSY);
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopping") == 0);

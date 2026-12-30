@@ -2219,6 +2219,16 @@ static ssize_t nv_rs_emit_worker_state(const struct nv_rs_gpu_owner *owner, char
     return state ? sysfs_emit(buf, "%s\n", state) : -ENODATA;
 }
 NV_RS_BINDING_ATTR_RO(worker_state, nv_rs_emit_worker_state(owner, buf));
+
+/* Read the current runtime's saved BAR1 observation (stock divergence SD-5029). */
+static ssize_t nv_rs_emit_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, char *buf)
+{
+    u64 bytes;
+    int error = nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bytes);
+
+    return error ? error : sysfs_emit(buf, "%llu\n", (unsigned long long)bytes);
+}
+NV_RS_BINDING_ATTR_RO(bar1_static_bytes, nv_rs_emit_bar1_static_bytes(owner, buf));
 #undef NV_RS_BINDING_ATTR_RO
 
 static struct attribute *nv_rs_binding_attrs[] = {
@@ -2229,6 +2239,7 @@ static struct attribute *nv_rs_binding_attrs[] = {
     &dev_attr_resume_count.attr,
     &dev_attr_aer_recovering.attr,
     &dev_attr_worker_state.attr,
+    &dev_attr_bar1_static_bytes.attr,
     NULL
 };
 static const struct attribute_group nv_rs_binding_group = {

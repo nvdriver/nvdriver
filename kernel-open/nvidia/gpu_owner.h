@@ -151,6 +151,12 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 /* Snapshot of the dedicated worker lifecycle. The caller holds the owner alive. */
 const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner);
+/* Only the runtime worker can acquire a ticket. Zero bytes is a valid sample. */
+u64 nv_rs_runtime_bar1_sample_begin(struct nv_rs_pci *pci);
+void nv_rs_runtime_bar1_sample_publish(u64 ticket, u64 bytes);
+void nv_rs_runtime_bar1_sample_retire(u64 ticket);
+/* The PCI device group pins the owner throughout the read. */
+int nv_rs_gpu_owner_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 *bytes);
 /* Set while the runtime worker is parked: it holds its GpuLease, but no runtime-PM reference. The
  * worker clears it before it drops the lease, so read it after the reference count. */
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner);
