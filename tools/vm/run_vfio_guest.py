@@ -3134,15 +3134,13 @@ def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> in
     sum of the GPUs' BAR sizes, rounded up to a power of two, so that each BAR fits at its
     natural alignment. A 128 GiB BAR1 (RTX PRO 6000 Blackwell Server Edition) needs 512 GiB.
 
-    Two to seven GPUs get 128 GiB each (256 to 512 GiB in all): SeaBIOS does not fit two 16 GiB
-    BAR1s and their bridge windows in 128 GiB. The floor for eight stays 512 GiB, because QEMU
-    moves guest RAM to 1 TiB on AMD hosts once the end of the hole reaches 1012 GiB.
-    At the default 6 GiB RAM, four or more GPUs need a 40-bit guest (the hole ends above
-    512 GiB), so a 39-bit Intel host refuses them unless NV_RS_VM_CPU is set."""
+    Two or three GPUs get 128 GiB each (256 or 384 GiB): SeaBIOS does not fit two 16 GiB BAR1s
+    and their bridge windows in 64 GiB per card. Four to seven keep 64 GiB per card, so the
+    default 6 GiB RAM guest stays at 39 bits and a 39-bit Intel host still accepts it."""
     count = len(bdfs)
     floor = max(64, 64 * count)
-    if count > 1:
-        floor = max(floor, min(512, max(256, 128 * count)))
+    if count in (2, 3):
+        floor = max(floor, 128 * count)
     total = 0
     for bdf in bdfs:
         try:
@@ -3174,7 +3172,9 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
 
     Clamped to at least 39 bits (512 GiB) so single/small-GPU guests fit inside a 39-bit
     host DMAR aperture, while expanding automatically for large multi-GPU guests (e.g.
-    8 GPUs -> 512 GiB PCI hole + 16 GiB RAM -> 40 bits, the hole ends at 532 GiB)."""
+    8 GPUs -> 512 GiB PCI hole + 16 GiB RAM -> 40 bits, the hole ends at 532 GiB).
+    QEMU moves guest RAM to 1 TiB on AMD hosts once the hole ends at or past 1012 GiB, so
+    such a guest needs 41 bits."""
     ram_gb = (max(0, ram_mb) + 1023) // 1024
     hole = max(0, hole64_gb)
     if hole > 0:
@@ -3184,6 +3184,8 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
     else:
         top_gb = max(1, ram_gb + 4)
     bits = 30 + (top_gb - 1).bit_length()
+    if top_gb >= 1012:
+        bits = max(bits, 41)
     return max(DEFAULT_PHYS_BITS_LIMIT, bits)
 
 
@@ -3814,7 +3816,7 @@ def run_self_check() -> int:
             "missing kmod resolution",
         )
 
-    # 4b. PCI hole floor: 64 GiB for one GPU, 128 GiB each from two, never above 512 GiB for eight.
+    # 4b. PCI hole floor: 64 GiB for one GPU, 128 GiB each for two or three, 512 GiB for eight.
     with tempfile.TemporaryDirectory() as td:
         _check(hole64_gb_for(["0000:0a:00.0"], sysfs=td) == 64, "hole floor for one GPU is 64 GiB")
         _check(hole64_gb_for(["0000:0a:00.0", "0000:0b:00.0"], sysfs=td) == 256,
