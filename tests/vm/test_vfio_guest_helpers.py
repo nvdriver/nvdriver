@@ -619,6 +619,23 @@ class SharedGroupValidationTests(unittest.TestCase):
             # a device the tool cannot see at all is never released
             self.assertFalse(vfio.released_group_member("0000:ff:00.0", sys_root=sys_root))
 
+    def test_released_group_member_fails_closed_when_the_device_vanishes_mid_check(self) -> None:
+        # TOCTOU: the device directory disappears between the existence check at the top of
+        # released_group_member() and the readlink() of its driver symlink. The readlink then
+        # raises the same FileNotFoundError an unbound device produces, and must NOT pass the
+        # member off as released: a device that is gone is not one the host has let go of.
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage(sys_root, {"0000:0b:00.0": "vfio-pci"})
+            victim = sys_root / "bus/pci/devices" / "0000:0b:00.0"
+
+            def vanish_then_raise(path, *args, **kwargs):
+                shutil.rmtree(victim)  # the device departs after the exists() check, before the read
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+
+            with mock.patch.object(vfio.os, "readlink", vanish_then_raise):
+                self.assertFalse(vfio.released_group_member("0000:0b:00.0", sys_root=sys_root))
+
 
 class GuestCpuTests(unittest.TestCase):
     """The guest must clamp its physical address width to the host IOMMU aperture.

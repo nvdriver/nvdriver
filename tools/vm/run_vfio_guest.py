@@ -596,12 +596,16 @@ def bindable_members(bdf: str, members: Sequence[str]) -> List[str]:
 def released_group_member(bdf: str, *, sys_root: Path = Path("/sys")) -> bool:
     """Whether another member of the GPU's IOMMU group is out of the host's hands, by the kernel's own rule for a
     viable VFIO group: no driver, `vfio-pci` or `pci-stub`, or a PCI bridge on `pcieport`. False when unreadable."""
-    if not (sys_root / "bus/pci/devices" / bdf).exists():
+    device = sys_root / "bus/pci/devices" / bdf
+    if not device.exists():
         return False
     try:
-        driver = os.path.basename(os.readlink(sys_root / "bus/pci/devices" / bdf / "driver"))
+        driver = os.path.basename(os.readlink(device / "driver"))
     except FileNotFoundError:
-        return True
+        # No `driver` symlink means unbound, which the kernel's rule counts as released -- but only while the
+        # device itself is still there. If it vanished between the existence check above and this readlink, the
+        # same FileNotFoundError arrives and must fail closed: a gone device is not a released one.
+        return device.exists()
     except OSError:
         return False
     if driver == "pcieport":
