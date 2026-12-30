@@ -229,16 +229,16 @@ impl OpenLoop {
         celsius: Option<i32>,
         mut delay_us: impl FnMut(&mut I, u32),
     ) -> Result<(), Error> {
-        let boot = ndiv(self.boot[0]);
-        let core = match celsius {
-            Some(celsius) if celsius <= COOL_C => self.wanted,
-            Some(celsius) if celsius < HOT_C => self.now.min(self.target),
-            _ => boot,
-        };
         if let Some(ends) = self.restoring {
             self.check_restored(io, ends)?;
             self.restore_all(io, &mut delay_us)?;
         }
+        // After the restore, which sets `now`: between the two temperatures the clock stays where it is.
+        let core = match celsius {
+            Some(celsius) if celsius <= COOL_C => self.wanted,
+            Some(celsius) if celsius < HOT_C => self.now.min(self.target),
+            _ => ndiv(self.boot[0]),
+        };
         self.go(io, core, &mut delay_us)
     }
 
@@ -695,7 +695,9 @@ mod tests {
 
     #[test]
     fn the_clocks_settle_after_a_restore_that_broke_off() {
-        for (celsius, multipliers) in [(HOT_C, [32, 60, 60, 65]), (40, [80, 77, 79, 72])] {
+        let boot = [32, 60, 60, 65];
+        // 75 is between the two temperatures: the restored clocks do not rise again there.
+        for (celsius, multipliers) in [(HOT_C, boot), (75, boot), (40, [80, 77, 79, 72])] {
             let (mut card, mut clocks) = restore_broken_off();
             card.writes.clear();
             clocks.settle(&mut card, Some(celsius), nap).unwrap();
