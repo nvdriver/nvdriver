@@ -583,11 +583,12 @@ class Hole64Tests(unittest.TestCase):
             (d / "resource").write_text("\n".join(lines + ["0x0 0x0 0x0"] * (13 - len(lines))) + "\n")
         return td
 
-    def test_small_bars_keep_64g_per_gpu(self) -> None:
+    def test_small_bars_keep_64g_for_one_gpu(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = self._sysfs(td, {"0000:01:00.0": [16 << 20, 256 << 20, 0, 32 << 20]})
             self.assertEqual(vfio.hole64_gb_for(["0000:01:00.0"], sysfs=root), 64)
-            self.assertEqual(vfio.hole64_gb_for([], sysfs=root), 64)
+            # an empty or multi-GPU list takes the larger floor, not the one-GPU 64
+            self.assertEqual(vfio.hole64_gb_for([], sysfs=root), 256)
 
     def test_gb202_server_edition_128g_bar1(self) -> None:
         # RTX PRO 6000 Blackwell Server Edition: 64-bit BAR0 64 MiB, BAR1 128 GiB, BAR3 32 MiB.
@@ -616,11 +617,20 @@ class Hole64Tests(unittest.TestCase):
 
     def test_unreadable_resource_falls_back(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            self.assertEqual(vfio.hole64_gb_for(["0000:02:00.0", "0000:03:00.0"], sysfs=td), 128)
+            # two GPUs with no readable BARs still take the multi-GPU floor
+            self.assertEqual(vfio.hole64_gb_for(["0000:02:00.0", "0000:03:00.0"], sysfs=td), 256)
             bad = Path(td) / "0000:04:00.0"
             bad.mkdir()
             (bad / "resource").write_text("0x2000000000\nnot-hex 0x0 0x0\n")
             self.assertEqual(vfio.hole64_gb_for(["0000:04:00.0"], sysfs=td), 64)
+
+    def test_two_16g_bar1_cards_get_at_least_256g(self) -> None:
+        # SeaBIOS does not fit two 16 GiB BAR1s (the P100s) and their bridge windows
+        # in the old 128 GiB floor: two or more cards take max(256, 128 * cards).
+        p100 = [16 << 20, 0, 16 << 30, 0, 32 << 20]
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:0a:00.0": p100, "0000:0b:00.0": p100})
+            self.assertEqual(vfio.hole64_gb_for(["0000:0a:00.0", "0000:0b:00.0"], sysfs=root), 256)
 
 
 class HostApertureTests(unittest.TestCase):

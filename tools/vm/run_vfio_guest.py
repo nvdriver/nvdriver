@@ -3130,10 +3130,11 @@ def _bar_sizes(bdf: str, sysfs: str) -> Iterable[int]:
 
 
 def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> int:
-    """Size in GiB of the guest 64-bit PCI hole: at least 64 GiB per GPU, and at least twice the
-    sum of the GPUs' BAR sizes, rounded up to a power of two, so that each BAR fits at its
-    natural alignment. A 128 GiB BAR1 (RTX PRO 6000 Blackwell Server Edition) needs 512 GiB."""
-    floor = max(64, 64 * len(bdfs))
+    """Size in GiB of the guest 64-bit PCI hole: at least 64 GiB for one GPU, 128 GiB each
+    (and 256 GiB) for more, and at least twice the sum of the GPUs' BAR sizes, rounded up to a
+    power of two, so that each BAR fits at its natural alignment. A 128 GiB BAR1 (RTX PRO 6000 Blackwell Server Edition) needs 512 GiB."""
+    # SeaBIOS does not fit two 16 GiB BAR1s and their bridge windows in 128 GiB.
+    floor = 64 if len(bdfs) == 1 else max(256, 128 * len(bdfs))
     total = 0
     for bdf in bdfs:
         try:
