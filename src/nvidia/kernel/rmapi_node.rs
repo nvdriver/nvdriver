@@ -12305,10 +12305,12 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     // A removed GPU gets no other try: below, or in `retire_removed_pci_engine`, its stop is confirmed.
                     && !nv_rs_pci_is_removed(pci)
                 {
-                    let translations_valid =
-                        !(&*ptr::addr_of!(LIVE_ENGINES)).bar1_translations_torndown(gpu_id);
+                    let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+                    engines.mark_retirement_pending(gpu_id);
+                    publish_retirement_pending_locked(engines);
+                    let translations_valid = !engines.bar1_translations_torndown(gpu_id);
                     nv_rs_rmapi_node_unlock();
-                    if translations_valid {
+                    if translations_valid && !crate::rmapi_engine::pci_aer_mmio_blocked(pci) {
                         nv_rs_rmapi_rollback_runtime_bar1_seq(gpu_id, restore_seq);
                     }
                     nv_rs_rm_api_lock();
@@ -12348,7 +12350,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             }
             publish_retirement_pending_locked(&*ptr::addr_of!(LIVE_ENGINES));
             nv_rs_rmapi_node_unlock();
-            if !retired && translations_valid {
+            if !retired && translations_valid && !crate::rmapi_engine::pci_aer_mmio_blocked(pci) {
                 nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id, restore_seq);
             } else if retired {
                 #[cfg(all(not(feature = "host"), not(test)))]
@@ -12946,39 +12948,85 @@ pub(crate) fn with_uvm_backing_and_uvm_lock<T>(run: impl FnOnce() -> T) -> T {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-static RETIREMENT_PENDING_SLOT_GPU: [core::sync::atomic::AtomicU32;
+static RETIREMENT_PENDING_SLOT_GPU: [core::sync::atomic::AtomicU64;
     crate::rmapi_engine::MAX_LIVE_GPUS] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; crate::rmapi_engine::MAX_LIVE_GPUS];
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::rmapi_engine::MAX_LIVE_GPUS];
+
+#[cfg(not(nv_rs_edu_guest))]
+const AER_RETIREMENT_DEFERRED: u64 = 1 << 32;
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn publish_retirement_pending_locked(engines: &LiveEnginePool) {
     for (idx, slot) in RETIREMENT_PENDING_SLOT_GPU.iter().enumerate() {
-        slot.store(
-            engines.retirement_pending_gpu_at(idx),
-            core::sync::atomic::Ordering::Release,
-        );
+        let gpu = u64::from(engines.retirement_pending_gpu_at(idx));
+        let deferred = if gpu != 0 && engines.aer_retirement_deferred_at(idx) {
+            AER_RETIREMENT_DEFERRED
+        } else {
+            0
+        };
+        slot.store(gpu | deferred, core::sync::atomic::Ordering::Release);
     }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_rmapi_runtime_retirement_pending(gpu_id: u32) -> bool {
+pub extern "C" fn nv_rs_rmapi_runtime_retirement_pending(gpu_id: u32, allow_frozen_defer: bool) -> bool {
     if gpu_id == 0 {
         return false;
     }
     // Lock-free per-slot snapshot updated under `nv_rs_rmapi_node_lock` so
     // contention from another GPU never stalls AER or falsely reports this GPU
     // as still retiring.
-    RETIREMENT_PENDING_SLOT_GPU
-        .iter()
-        .any(|slot| slot.load(core::sync::atomic::Ordering::Acquire) == gpu_id)
+    RETIREMENT_PENDING_SLOT_GPU.iter().any(|slot| {
+        let state = slot.load(core::sync::atomic::Ordering::Acquire);
+        state as u32 == gpu_id && (!allow_frozen_defer || state & AER_RETIREMENT_DEFERRED == 0)
+    })
         || crate::ga10x::retirement_pending(gpu_id)
 }
 
 #[cfg(nv_rs_edu_guest)]
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_rmapi_runtime_retirement_pending(_gpu_id: u32) -> bool {
+pub extern "C" fn nv_rs_rmapi_runtime_retirement_pending(_gpu_id: u32, _allow_frozen_defer: bool) -> bool {
     false
+}
+
+/// Finishes the retained CPU-RM teardown after reset, while AER still owns
+/// admission and PCI Bus Master remains disabled.
+///
+/// # Safety
+/// The PCI callback owns a live lease, verified BAR0 and cleared Bus Master.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_aer_finish_retirement(
+    pci: *mut core::ffi::c_void,
+    gpu_id: u32,
+) -> bool {
+    let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
+        return false;
+    };
+    // SAFETY: slot_reset holds neither RM lock. Keep RM API before the node lock.
+    let Some(_api) = (unsafe { crate::adapter_start::ApiGuard::try_acquire() }) else {
+        return false;
+    };
+    // SAFETY: slot_reset does not hold the node lock and both guards stay on this task.
+    let Some(_guard) = (unsafe { RmapiNodeLockGuard::try_acquire() }) else {
+        return false;
+    };
+    if nv_rs_rmapi_runtime_retirement_pending(gpu_id, true) {
+        return false;
+    }
+    // SAFETY: the guard serializes access to both pools, and C keeps the PCI lease pinned.
+    unsafe {
+        prepare_runtime_start(
+            RMAPI_NODE_PTR.as_mut(),
+            &mut KernelOs,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            gpu_id,
+            pci,
+            generation,
+        )
+        .is_ok()
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

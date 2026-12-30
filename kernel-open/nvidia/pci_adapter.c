@@ -22,6 +22,7 @@
 #include <linux/kref.h>
 #include <linux/atomic.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-map-ops.h>
@@ -737,7 +738,7 @@ bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
  * proof. Older PCI cores still report a frozen channel inside slot_reset. */
 static bool nv_rs_pci_mmio_unavailable(struct nv_rs_pci *p)
 {
-    return nv_rs_pci_is_removed(p) || READ_ONCE(p->aer_mmio_blocked);
+    return nv_rs_pci_is_removed(p) || nv_rs_pci_is_aer_mmio_blocked(p);
 }
 
 static bool nv_rs_pci_lock_mmio(struct nv_rs_pci *p)
@@ -1152,6 +1153,11 @@ void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *p, bool blocked)
 {
     if (p)
         WRITE_ONCE(p->aer_mmio_blocked, blocked);
+}
+
+bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *p)
+{
+    return p && READ_ONCE(p->aer_mmio_blocked);
 }
 
 static int nv_rs_pci_confirm_removed_dma_locked(struct nv_rs_pci *p)
@@ -1846,10 +1852,18 @@ void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
 
 /* Match the PM generation/revocation ordering for an admitted diagnostic
  * open, or serialize the final Bus Master clear with pre-AER PCI access. */
-bool nv_rs_pci_aer_try_quiesce(struct nv_rs_pci *p, bool revoke_dma)
+bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *p, bool revoke_dma,
+                                 unsigned long deadline)
 {
-    if (!p || !mutex_trylock(&p->access))
+    if (!p)
         return false;
+    while (!mutex_trylock(&p->access)) {
+        if (time_after_eq(jiffies, deadline))
+            return false;
+        /* A short sleep lets an ordinary register access finish without
+         * spending a full scheduler tick from the frozen-link budget. */
+        usleep_range(200, 400);
+    }
     if (revoke_dma)
         nv_rs_pci_revoke_bus_master_locked(p);
     else

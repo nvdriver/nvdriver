@@ -287,11 +287,19 @@ static inline void kfree(const void *p) { free((void *)p); }
 #endif
 """
 
+MOCK_JIFFIES_H = """#ifndef _MOCK_LINUX_JIFFIES_H
+#define _MOCK_LINUX_JIFFIES_H
+#define jiffies 0UL
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+#endif
+"""
+
 MOCK_DELAY_H = """\
 #ifndef _MOCK_LINUX_DELAY_H
 #define _MOCK_LINUX_DELAY_H
 static inline void udelay(unsigned long us) { (void)us; }
 static inline void msleep(unsigned int ms) { (void)ms; }
+static inline void usleep_range(unsigned long lo, unsigned long hi) { (void)lo; (void)hi; }
 #endif
 """
 
@@ -1286,7 +1294,7 @@ static void test_retention_and_aer_recovery_hooks(void)
     assert(nv_rs_pci_write32_pair_boot(p, 0x10, 1, 0x14, 2) == -ENODEV);
     assert(nv_rs_pci_store_queue_word(p, &qword, 2, false) == -ENODEV && qword == 3);
     assert(nv_rs_pci_aer_restore_bus_master(p) == -ENODEV);
-    assert(nv_rs_pci_aer_try_quiesce(p, true));
+    assert(nv_rs_pci_aer_quiesce_until(p, true, 0));
     assert(nv_rs_pci_is_suspend_dma_revoked(p) && !(pdev.pci_command & PCI_COMMAND_MASTER));
     assert(*(u32 *)(g_bar0_mem + 0x10) == U32_MAX);
     nv_rs_pci_set_aer_mmio_blocked(p, false);
@@ -1366,6 +1374,7 @@ class PciAdapterKernelHostTests(unittest.TestCase):
                 "workqueue.h": MOCK_WORKQUEUE_H,
                 "slab.h": MOCK_SLAB_H,
                 "delay.h": MOCK_DELAY_H,
+                "jiffies.h": MOCK_JIFFIES_H,
                 "io.h": MOCK_IO_H,
                 "io-64-nonatomic-lo-hi.h": MOCK_EMPTY_H,
                 "string.h": MOCK_EMPTY_H,

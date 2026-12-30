@@ -32,7 +32,9 @@ Existing entries keep their original numbers.
 - **nvdriver:** On a frozen link, rejects BAR I/O immediately and allows 250 ms for the bounded waits in
   `error_detected`. Reopens BAR I/O for the liveness check in `slot_reset` only after retirement, any
   diagnostic DMA quarantine, and peer containment succeed. A permanent failure closes the PCI lease
-  before requesting worker retirement.
+  before requesting worker retirement. A frozen CPU-RM engine that joined its Linux IRQ handlers can
+  retain its backing through reset and finish teardown after BAR0 verification with Bus Master off.
+  A GSP session whose DMA teardown cannot be confirmed remains quarantined.
 - **Why:** The PCI error thread has to reach every affected device promptly while DMA and BAR1 remain contained.
 - **Stock's likely reason:** Unknown.
 - **Suspect it when:** A frozen GPU is disconnected after a short retirement or mapping-drain timeout.

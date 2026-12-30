@@ -888,9 +888,11 @@ void nv_rs_pci_put(struct nv_rs_pci *pci) { pci->refcount--; }
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { (void)pci; }
 void nv_rs_pci_close_access(struct nv_rs_pci *pci) { (void)pci; }
 void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked) { (void)pci; (void)blocked; }
-bool nv_rs_pci_aer_try_quiesce(struct nv_rs_pci *pci, bool revoke_dma)
+bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *pci) { (void)pci; return false; }
+bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id) { (void)pci; (void)gpu_id; return false; }
+bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *pci, bool revoke_dma, unsigned long deadline)
 {
-    (void)pci; (void)revoke_dma;
+    (void)pci; (void)revoke_dma; (void)deadline;
     return true;
 }
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { (void)pci; return false; }
@@ -1123,7 +1125,7 @@ void nv_rs_rmapi_commit_pm_bar1_suspend(u32 gpu_id) { (void)gpu_id; }
 int nv_rs_rmapi_commit_pm_bar1_suspend_bounded(u32 gpu_id, unsigned long dl) { (void)gpu_id; (void)dl; return 0; }
 void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long dl, bool restore_runtime, u64 expected_pm_gen, u64 expected_runtime_seq) { (void)gpu_id; (void)dl; (void)restore_runtime; (void)expected_pm_gen; (void)expected_runtime_seq; }
 void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id) { (void)gpu_id; }
-bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id) { (void)gpu_id; return false; }
+bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id, bool allow_defer) { (void)gpu_id; (void)allow_defer; return false; }
 int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned long dl) {
     (void)gpu_id;
     (void)dl;

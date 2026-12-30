@@ -64,6 +64,8 @@ unsigned fixture_dma_close_count(void) { return fixture_dma_closes; }
 unsigned fixture_dma_sync_cpu_count(void) { return fixture_dma_sync_cpus; }
 void fixture_fail_context_closes(unsigned count){fixture_close_failures=count;}
 void fixture_fail_unmaps(unsigned count){fixture_unmap_failures=count;}
+bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *p) { return p && p->aer_mmio_blocked; }
+void fixture_pci_set_aer_mmio_blocked(struct nv_rs_pci *p, bool blocked) { p->aer_mmio_blocked = blocked; }
 void fixture_pci_remove(void *value){((struct nv_rs_pci*)value)->removed=true;}
 static bool fixture_dma_pending;
 void fixture_set_dma_pending(bool pending){fixture_dma_pending=pending;}
@@ -424,7 +426,7 @@ int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p,u64 generation)
 int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
 {
  fixture_register_calls++;
- if(p->removed)return -ENODEV;
+ if(p->removed || p->aer_mmio_blocked)return -ENODEV;
  if(offset==0x88004){*value=p->bus_master ? 4 : 0;return 0;}
  if(fixture_mmio_enabled) {
   if(fixture_mmio_fail_after_write_enabled&&fixture_mmio_fail_after_write_armed&&offset==fixture_mmio_fail_after_write_offset){fixture_mmio_fail_after_write_enabled=false;fixture_mmio_fail_after_write_armed=false;return -EIO;}

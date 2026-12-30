@@ -53,6 +53,8 @@ unsafe extern "C" {
         generation: u64,
     ) -> i32;
     pub(crate) fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn nv_rs_pci_is_aer_mmio_blocked(pci: *mut c_void) -> bool;
     fn nv_rs_pci_function_present(
         pci: *mut c_void,
         domain: u32,

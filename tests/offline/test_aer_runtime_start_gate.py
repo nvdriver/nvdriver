@@ -610,7 +610,7 @@ static bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsi
     stop_saw_frozen = o->pci->aer_mmio_blocked;
     if (retire_on_mmio_error) {
         u32 reg;
-        return nv_rs_pci_read32(o->pci, 0, &reg) == -ENODEV;
+        assert(nv_rs_pci_read32(o->pci, 0, &reg) == -ENODEV);
     }
     return stop_result && !o->runtime_lock.locked;
 }
@@ -618,7 +618,14 @@ static void pci_clear_master(struct pci_dev *p) { (void)p; bus_master = false; m
 static void nv_rs_open_trace(const char *s) { (void)s; }
 #define NV_RS_DMABUF_BLOCK_AER 1
 #define HZ 1000
-static unsigned long jiffies;
+static unsigned long jiffies, release_access_at;
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+static void usleep_range(unsigned long lo, unsigned long hi)
+{
+    assert(lo <= hi);
+    if (++jiffies == release_access_at)
+        mutex_unlock(&aer_owner->pci->access);
+}
 static bool drain_ok;
 static bool retirement_pending;
 static int native_drain_error;
@@ -631,7 +638,7 @@ static int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *p, unsigned long d,
 static int nv_rs_dmabuf_commit_pdev_suspend_bounded(struct pci_dev *p, unsigned long d) { (void)p; (void)d; return 0; }
 static void nv_rs_dmabuf_restore_aer_pdev(struct pci_dev *p) { (void)p; restore_calls++; }
 static void nv_rs_rmapi_block_pm_bar1_admission(u32 id) { (void)id; }
-static bool nv_rs_rmapi_runtime_retirement_pending(u32 id) { (void)id; return retirement_pending; }
+static bool nv_rs_rmapi_runtime_retirement_pending(u32 id, bool allow_defer) { (void)id; (void)allow_defer; return retirement_pending; }
 static void nv_rs_rmapi_schedule_revoke_lost(u32 id) { (void)id; revoke_lost_calls++; }
 static unsigned long bar1_deadline;
 static int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 id, bool lost, unsigned long d)
@@ -765,6 +772,27 @@ int main(void)
     bar1_deadline = 0;
     rc = nv_rs_aer_error_detected(&pdev, pci_channel_io_frozen);
     assert(rc == PCI_ERS_RESULT_DISCONNECT && pci.removed && !drain_ok && bar1_deadline == 0);
+    /* Exercise the real access drain with a transient holder and a wedged
+     * holder on each channel state. The worker has already returned. */
+    diagnostic_lock_available = true;
+    diagnostic_quarantine_ready = true;
+    retire_on_mmio_error = false;
+    for (int state = pci_channel_io_normal; state <= pci_channel_io_frozen; state++) {
+        pci.removed = false;
+        pci.aer_mmio_blocked = false;
+        pci.access.locked = true;
+        unsigned long started = jiffies;
+        release_access_at = started + 1;
+        rc = nv_rs_aer_error_detected(&pdev, state);
+        assert(rc == PCI_ERS_RESULT_NEED_RESET && jiffies == release_access_at && !pci.removed);
+        pci.access.locked = true;
+        started = jiffies;
+        release_access_at = 0;
+        rc = nv_rs_aer_error_detected(&pdev, state);
+        assert(rc == PCI_ERS_RESULT_DISCONNECT && pci.removed && pci.access.locked);
+        assert(jiffies - started == stop_ms);
+        pci.access.locked = false;
+    }
     return 0;
 }
 """
@@ -788,11 +816,12 @@ class GpuLifecycleAndAerTests(unittest.TestCase):
             owner.function("static int nv_rs_open_admission("),
             owner.function("static int open_gpu_locked("),
             adapter.function("bool nv_rs_pci_is_removed("),
+            adapter.function("bool nv_rs_pci_is_aer_mmio_blocked("),
             adapter.function("static bool nv_rs_pci_mmio_unavailable("),
             adapter.function("static bool nv_rs_pci_lock_mmio("),
             adapter.function("void nv_rs_pci_close_access("),
             adapter.function("void nv_rs_pci_set_aer_mmio_blocked("),
-            adapter.function("bool nv_rs_pci_aer_try_quiesce("),
+            adapter.function("bool nv_rs_pci_aer_quiesce_until("),
             adapter.function("static int nv_rs_pci_access("),
             adapter.function("int nv_rs_pci_read32("),
             adapter.function("int nv_rs_pci_write32("),
