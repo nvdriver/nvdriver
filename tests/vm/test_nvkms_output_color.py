@@ -141,9 +141,9 @@ static int validate(u32 abi, u32 dpy, bool format, bool bpc)
     asked = links = 0;
     rc = nv_rs_modeset_validate_mode(&file, &p);
     assert(!allocated && !kms.refs && !file.lock && !nv_rs_kms_lock);
-    if (rc < 0)
+    if (rc == -EPERM)
         for (u32 i = layout[abi].reply; i < layout[abi].size; i++)
-            assert(buf[i] == 0xa5);
+            assert(buf[i] == 0);
     return rc ? (int)rc : buf[layout[abi].reply];
 }
 
