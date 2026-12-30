@@ -92,6 +92,14 @@ void record(struct nv_rs_pci *pci, unsigned char tag)
     trace[length] = 0;
 }
 
+void nv_rs_hwmon_publish_gv100_thermal_limits(struct nv_rs_pci *pci, int32_t max_mc,
+                                              int32_t crit_mc, bool thermal1_sets_max)
+{
+    assert(active->runtime_ready && active->runtime_parked && !active->runtime_stopping);
+    assert(max_mc == 88031 && crit_mc == 90062 && thermal1_sets_max);
+    record(pci, 'B');
+}
+
 #define completion_done(p) (*(p))
 #define nv_rs_gpu_pm_is_suspended(gpu) ((gpu)->suspended)
 #define nv_rs_gpu_pm_has_resume_failed(gpu) ((gpu)->resume_failed)
@@ -479,22 +487,22 @@ static bool run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool rem
 void run_cases(void)
 {
     static const struct scenario cases[] = {
-        {"park, tick, competing wakes, bounded stop", "ARWTGgNHhghLDFXOJ", .result = 0},
-        {"GR callback fails", "ARWTGgNHhghLDFXOJ", .fail_gr = true},
+        {"park, tick, competing wakes, bounded stop", "ARWBTGgNHhghLDFXOJ", .result = 0},
+        {"GR callback fails", "ARWBTGgNHhghLDFXOJ", .fail_gr = true},
         {"activation fails", "DFEX", .activate = -16, .result = -16},
         {"revoked before ready", "ADFEX", .revoke = -19, .result = -19},
         {"revoked and cleanup fails", "ADCSQFEX", .revoke = -19, .cleanup = -16,
          .slots = 0x63, .teardown = -22, .result = -19},
-        {"late cleanup and slots fail", "ARWTGgNHhghLDCSQFXOJ", .cleanup = -16, .slots = 0x63,
+        {"late cleanup and slots fail", "ARWBTGgNHhghLDCSQFXOJ", .cleanup = -16, .slots = 0x63,
          .teardown = -22, .result = -16, .injected_join = -4, .expected_error = -16},
-        {"late slots fail", "ARWTGgNHhghLDSQFXOJ", .slots = 0x63, .result = -5, .expected_error = -5},
-        {"stage teardown fails", "ARWTGgNHhghLDFXOJ", .teardown = -22, .result = -22, .expected_error = -22},
-        {"late join fails", "ARWTGgNHhghLDFXOJ", .injected_join = -4, .expected_error = -4},
+        {"late slots fail", "ARWBTGgNHhghLDSQFXOJ", .slots = 0x63, .result = -5, .expected_error = -5},
+        {"stage teardown fails", "ARWBTGgNHhghLDFXOJ", .teardown = -22, .result = -22, .expected_error = -22},
+        {"late join fails", "ARWBTGgNHhghLDFXOJ", .injected_join = -4, .expected_error = -4},
         {"unparked success", "EX", .unparked = true},
-        {"incomplete PMU steps", "ARWTGgNHhghLDFXOJ", .incomplete = true,
+        {"incomplete PMU steps", "ARWBTGgNHhghLDFXOJ", .incomplete = true,
          .result = -5, .expected_error = -5},
-        {"HSHUB callback fails", "ARWTGgNHhghLDFXOJ", .fail_hshub = true},
-        {"AER retires staged hwmon samples", "ARWTGgNHhghLDFXOJ", .aer = true},
+        {"HSHUB callback fails", "ARWBTGgNHhghLDFXOJ", .fail_hshub = true},
+        {"AER retires staged hwmon samples", "ARWBTGgNHhghLDFXOJ", .aer = true},
         {"revoked and teardown fails", "ADFEX", .revoke = -19, .teardown = -22, .result = -22},
     };
     struct pm_state pm = {0};

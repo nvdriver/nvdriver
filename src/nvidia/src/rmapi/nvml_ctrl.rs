@@ -3168,6 +3168,31 @@ pub struct ThermalEventRegs {
     pub evt_thermal1_20718: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100HwmonLimits {
+    pub max_mc: i32,
+    pub crit_mc: i32,
+    pub thermal1_sets_max: bool,
+}
+
+/// The PCIe boards with GPU_MAX on calibrated TSENSE provider 6.
+pub const fn is_qualified_pcie_gv100(device: u16) -> bool {
+    matches!(device, 0x1dba | 0x1db4)
+}
+
+/// Read the THERMAL_1 comparator level from the stock GV100 event class
+/// (`_nv058847rm`, `_nv059325rm`) and its enable word (`_nv059319rm`).
+/// A disabled comparator contributes zero even if its trigger bit is set.
+pub fn gv100_thermal1_alarm(mut read: impl FnMut(u64) -> Option<u32>) -> Option<bool> {
+    const EVENT_CLASS: u32 = 0x13f0_7fff;
+    const THERMAL_1: u32 = 1 << 6; // RM event 0x0d, threshold 0x20718
+    let mut checked =
+        |offset| read(offset).filter(|&word| !crate::gpu::bar0_poll::is_pri_fault_word(word));
+    let enabled = checked(EVENT_USE)?;
+    let level = checked(THERM_EVENT_TRIGGER)?;
+    Some(level & enabled & EVENT_CLASS & THERMAL_1 != 0)
+}
+
 impl ThermalEventRegs {
     /// Reads the `NV_THERM` threshold and offset registers from BAR0.
     ///
@@ -3222,7 +3247,7 @@ impl ThermalEventRegs {
     /// `_nv058936rm`, and `_nv059298rm`.
     #[inline]
     pub fn decode_nv_therm_temp_fxp(reg: u32) -> i32 {
-        (((reg << 15) as i32) >> 18) << 3
+        NvTemp::from_tsense_raw(reg).0
     }
 
     /// Decodes one `0x20808546` event from captured `NV_THERM` registers, matching
@@ -3295,6 +3320,49 @@ impl ThermalEventRegs {
         }
         Some((temp_fxp as u32, factor_a, factor_b, flags))
     }
+
+    /// Returns the slowdown and shutdown pair in millidegrees on GV100's average die scale.
+    /// The caller supplies the complete policy and register capture from the same activation.
+    pub fn gv100_hwmon_limits(&self, policy: &VbiosThermalPolicy) -> Option<Gv100HwmonLimits> {
+        use crate::gpu::hwmon_telemetry::{
+            fxp24_8_to_millic, THERMAL_EVENT_SHUTDOWN, THERMAL_EVENT_SLOWDOWN,
+        };
+
+        let offset = policy.hotspot_offset_fxp;
+        if policy.policy_mask == 0 || matches!(offset, 0 | VbiosThermalPolicy::NO_HOTSPOT_OFFSET) {
+            return None;
+        }
+        let average = |event| {
+            let (raw, _, _, flags) = self.decode_event(event, false, false)?;
+            let (avg, domain) = gv100_thermal_event_domain(raw, flags, false, Some(offset));
+            let avg = avg as i32;
+            (matches!(domain, 5 | 7) && avg > 0).then_some(avg)
+        };
+        // Match NVML's minimum across the three slowdown events, with no RM fallback.
+        let other = average(0x0a)?.min(average(0x0c)?);
+        let thermal1 = average(THERMAL_EVENT_SLOWDOWN)?;
+        let shutdown = average(THERMAL_EVENT_SHUTDOWN)?;
+        let slowdown = other.min(thermal1);
+        (slowdown <= shutdown).then_some(Gv100HwmonLimits {
+            max_mc: fxp24_8_to_millic(slowdown),
+            crit_mc: fxp24_8_to_millic(shutdown),
+            thermal1_sets_max: thermal1 < other,
+        })
+    }
+}
+
+/// `_nv058647rm` converts hotspot domains 4/6 and average domains 5/7.
+fn gv100_thermal_event_domain(
+    temp_fxp: u32,
+    flags: u8,
+    apply_offset: bool,
+    offset: Option<u32>,
+) -> (u32, u8) {
+    match (offset, apply_offset, flags) {
+        (Some(o), false, 4 | 6) => (temp_fxp.wrapping_sub(o), flags + 1),
+        (Some(o), true, 5 | 7) => (temp_fxp.wrapping_add(o), flags - 1),
+        _ => (temp_fxp, flags),
+    }
 }
 
 /// 0x20808546 `_nv058647rm` -> `_nv016237rm` (`NV2080_CTRL_CMD_THERMAL_GENERIC_CTRL` /
@@ -3362,11 +3430,8 @@ fn thermal_event_ctrl_for_gpu(
                         .filter(|&o| o != VbiosThermalPolicy::NO_HOTSPOT_OFFSET)
                 })
                 .flatten();
-            let (temp_fxp, flags) = match (offset, apply_offset, flags) {
-                (Some(o), false, 4 | 6) => (temp_fxp.wrapping_sub(o), flags + 1),
-                (Some(o), true, 5 | 7) => (temp_fxp.wrapping_add(o), flags - 1),
-                _ => (temp_fxp, flags),
-            };
+            let (temp_fxp, flags) =
+                gv100_thermal_event_domain(temp_fxp, flags, apply_offset, offset);
             put(params, 0x04, temp_fxp);
             put(params, 0x0c, factor_a);
             put(params, 0x10, factor_b);
@@ -5420,10 +5485,10 @@ fn thermal_channel_status_inner(
     offset_sw_for: impl Fn(usize) -> i32,
     params: &mut [u8],
 ) -> NvStatus {
-    if params.len() < 1832 {
+    let Some(requested) = thermal_channel_status_request(params) else {
         return status::INVALID_PARAM_STRUCT;
-    }
-    let eff = eff_mask(get(params, 4));
+    };
+    let eff = eff_mask(requested);
     if zero_when_empty && eff == 0 {
         zero_slice(params);
         return status::OK;
@@ -5431,18 +5496,29 @@ fn thermal_channel_status_inner(
     if temp_celsius <= 0 {
         return status::NOT_SUPPORTED;
     }
+    let die = NvTemp::from_celsius(temp_celsius).0;
+    write_thermal_channel_status(params, eff, |ch| die.saturating_add(offset_sw_for(ch)))
+}
+
+fn thermal_channel_status_request(params: &[u8]) -> Option<u32> {
+    (params.len() >= crate::gpu::hwmon_telemetry::LEN_THERMAL_CHANNEL_GET_STATUS)
+        .then(|| get(params, 4))
+}
+
+/// The validated 1832-byte reply fits all 32 slots. Each sample is already signed 24.8.
+fn write_thermal_channel_status(
+    params: &mut [u8],
+    mask: u32,
+    sample: impl Fn(usize) -> i32,
+) -> NvStatus {
     zero_slice(params);
     put(params, 0, 0x1);
-    put(params, 4, eff);
-    let temp_fxp = temp_celsius << 8;
+    put(params, 4, mask);
     for ch in 0..32usize {
-        if (eff & (1u32 << ch)) != 0 {
+        if mask & (1 << ch) != 0 {
             let base = 0x28 + ch * 0x38;
-            if base + 8 <= params.len() {
-                put(params, base, 0x1);
-                let ch_temp = temp_fxp.saturating_add(offset_sw_for(ch)) as u32;
-                put(params, base + 4, ch_temp);
-            }
+            put(params, base, 0x1);
+            put(params, base + 4, sample(ch) as u32);
         }
     }
     status::OK
@@ -5511,10 +5587,9 @@ pub fn thermal_channel_status_with_tables(
 /// never report a fabricated GPU die temperature.
 #[inline(never)]
 pub fn thermal_channel_status_gp100(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
-    if params.len() < 1832 {
+    let Some(req_mask) = thermal_channel_status_request(params) else {
         return status::INVALID_PARAM_STRUCT;
-    }
-    let req_mask = get(params, 4);
+    };
     thermal_channel_status_inner(
         temp_celsius,
         req_mask != 0,
@@ -5524,25 +5599,39 @@ pub fn thermal_channel_status_gp100(temp_celsius: i32, params: &mut [u8]) -> NvS
     )
 }
 
-/// 0x2080853b on a GV100: the memory channel (28 of [`thermal_channel_info`]) reports
-/// `memory_celsius`. Without that reading it is not in the mask of the reply. NVML looks only there,
-/// and would show 0 C otherwise.
+/// GV100 0x2080853b reports HBM2 on channel 28 and the qualified PCIe hotspot on channel 1.
+/// Omit missing readings from the mask so NVML does not report them as measured zeroes.
 #[inline(never)]
 pub fn thermal_channel_status_gv100(
-    temp_celsius: i32,
-    memory_celsius: Option<u8>,
+    gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
+    const HOTSPOT: usize = 1;
     const MEMORY: usize = 28;
-    let absent = u32::from(memory_celsius.is_none()) << MEMORY;
-    let above_gpu = memory_celsius.map_or(0, |memory| i32::from(memory) - temp_celsius);
-    thermal_channel_status_inner(
-        temp_celsius,
-        false,
-        |mask| mask & !absent,
-        |channel| if channel == MEMORY { above_gpu << 8 } else { 0 },
-        params,
-    )
+    let Some(requested) = thermal_channel_status_request(params) else {
+        return status::INVALID_PARAM_STRUCT;
+    };
+    let qualified = gpu.is_physical() && is_qualified_pcie_gv100((gpu.pci_device_id >> 16) as u16);
+    // stock divergence SD-5059: the worker samples hotspot and HBM2 independently of the die.
+    let die = (gpu.temp_celsius > 0).then(|| NvTemp::from_celsius(gpu.temp_celsius));
+    let hotspot = if qualified { gpu.gv100_hotspot } else { die };
+    let memory = gpu.hbm_celsius.map(|t| NvTemp::from_celsius(i32::from(t)));
+    let die_channels = !((1 << HOTSPOT) | (1 << MEMORY));
+    let available = (if die.is_some() { die_channels } else { 0 })
+        | (u32::from(hotspot.is_some()) << HOTSPOT)
+        | (u32::from(memory.is_some()) << MEMORY);
+    let mask = requested & available;
+    if mask == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    write_thermal_channel_status(params, mask, |ch| {
+        match ch {
+            HOTSPOT => hotspot,
+            MEMORY => memory,
+            _ => die,
+        }
+        .map_or(0, |temp| temp.0)
+    })
 }
 
 /// 0x2080853b for an attached GPU, supplying decoded VBIOS channel/device tables and live
@@ -18154,6 +18243,132 @@ mod tests {
         rom[perf_off + 0x50..perf_off + 0x54].copy_from_slice(&slot50_val.to_le_bytes());
         rom[table_off..table_off + table.len()].copy_from_slice(table);
         rom
+    }
+
+    #[test]
+    fn gv100_hwmon_thermal_limits_require_a_complete_new_policy_and_event_capture() {
+        // Post-init PCIe threshold words: Quadro GV100 and Tesla V100, respectively.
+        for (slowdown, expected) in [(0x0260_6700, 88_000), (0x0260_6600, 87_000)] {
+            let regs = ThermalEventRegs {
+                shutdown_20054: 0x0864_6900,
+                offset_204a0: 0x1400, // SW offset differs from the VBIOS hotspot offset.
+                offset_206f8: 0,
+                evt_ext_overt_2070c: 0x0e60_6900,
+                evt_thermal0_20714: 0x0e60_6800,
+                evt_thermal1_20718: slowdown,
+            };
+            let table = [
+                0x10, 10, 28, 1, 0xff, 0xff, 0xff, 0xe0, 1, 0xff, // 15 C hotspot offset
+                1, 0, 0, 0x0a, 0, 0x0a, 0, 0x0a, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ];
+            let mut rom = build_prom_with_thermal_policy(0x300, 0x300, &table);
+            bit_header_at(&mut rom, 0x100, 12, 6, 2, true);
+            crate::le::idx::copy(&mut rom[0x112..0x118], &[b'i', 2, 0x60, 0, 0, 5]);
+            let decode = |rom: &[u8], fault: Option<(u64, Option<u32>)>| {
+                let mut policy = VbiosThermalPolicy::EMPTY;
+                let mut read = prom_reader(rom);
+                try_read_prom_vbios_thermal_policy_into(
+                    true,
+                    true,
+                    |at| match fault {
+                        Some((addr, result)) if at == addr => result,
+                        _ => Some(read(at)),
+                    },
+                    &mut policy,
+                )
+                .then_some(policy)
+            };
+            let policy = decode(&rom, None).unwrap();
+            assert_eq!(
+                regs.gv100_hwmon_limits(&policy),
+                Some(Gv100HwmonLimits {
+                    max_mc: expected,
+                    crit_mc: 90_000,
+                    thermal1_sets_max: true
+                })
+            );
+            for fault in [None, Some(0xbadf_1002)] {
+                // A late required row read fails after the offset has already been decoded.
+                assert!(decode(&rom, Some((PROM_BASE + 0x320, fault))).is_none());
+            }
+            assert_eq!(regs.gv100_hwmon_limits(&VbiosThermalPolicy::EMPTY), None);
+            for offset in [0u16, 255 * 32, 110 * 32] {
+                crate::le::idx::put_u16(&mut rom, 0x307, offset);
+                assert_eq!(regs.gv100_hwmon_limits(&decode(&rom, None).unwrap()), None);
+            }
+            for word in [0, u32::MAX, 0xbadf_1002, 0x0220_6700] {
+                let invalid_slow = ThermalEventRegs {
+                    evt_thermal1_20718: word,
+                    ..regs
+                };
+                let invalid_crit = ThermalEventRegs {
+                    shutdown_20054: word,
+                    ..regs
+                };
+                assert_eq!(invalid_slow.gv100_hwmon_limits(&policy), None);
+                assert_eq!(invalid_crit.gv100_hwmon_limits(&policy), None);
+            }
+            let already_average = ThermalEventRegs {
+                evt_thermal1_20718: 0x0270_0000 | ((expected as u32 / 1000) << 8),
+                shutdown_20054: 0x0874_5a00,
+                ..regs
+            };
+            assert_eq!(
+                already_average.gv100_hwmon_limits(&policy),
+                Some(Gv100HwmonLimits {
+                    max_mc: expected,
+                    crit_mc: 90_000,
+                    thermal1_sets_max: true
+                })
+            );
+            let fractional = ThermalEventRegs {
+                evt_thermal1_20718: slowdown + 0x10,
+                shutdown_20054: 0x0864_6918,
+                ..regs
+            };
+            let offset_fraction = VbiosThermalPolicy {
+                hotspot_offset_fxp: policy.hotspot_offset_fxp + 8,
+                ..policy
+            };
+            assert_eq!(
+                fractional.gv100_hwmon_limits(&offset_fraction),
+                Some(Gv100HwmonLimits {
+                    max_mc: expected + 31,
+                    crit_mc: 90_062,
+                    thermal1_sets_max: true
+                })
+            );
+            let earlier_slowdown = ThermalEventRegs {
+                evt_thermal0_20714: 0x0e60_6500,
+                ..regs
+            };
+            assert_eq!(
+                earlier_slowdown.gv100_hwmon_limits(&policy),
+                Some(Gv100HwmonLimits {
+                    max_mc: 86_000,
+                    crit_mc: 90_000,
+                    thermal1_sets_max: false
+                })
+            );
+            let tied = ThermalEventRegs {
+                evt_thermal0_20714: slowdown,
+                ..regs
+            };
+            assert_eq!(
+                tied.gv100_hwmon_limits(&policy),
+                Some(Gv100HwmonLimits {
+                    max_mc: expected,
+                    crit_mc: 90_000,
+                    thermal1_sets_max: false
+                })
+            );
+            let reversed = ThermalEventRegs {
+                shutdown_20054: 0x0864_6400,
+                ..regs
+            };
+            assert_eq!(reversed.gv100_hwmon_limits(&policy), None);
+        }
     }
 
     /// Table headers of GV100 boards and `_nv059219rm`; a Tesla V100 PCIe answers like stock [O].

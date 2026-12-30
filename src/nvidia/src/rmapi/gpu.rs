@@ -3140,6 +3140,7 @@ pub struct GpuFacts {
     pub temp_celsius: i32,
     /// Temperature of the hottest HBM2 stack of a GV100, `None` when unknown (`hbm_temperature`).
     pub hbm_celsius: Option<u8>,
+    pub gv100_hotspot: Option<crate::gpu::thermal_power::NvTemp>,
     /// `gpu+0x915` (GPU initialized / attached on hardware, used by `0x208001b2` `_nv057839rm`).
     pub gpu_initialized: bool,
     /// Hardware SHA-1 GPU UUID computed from `0x2125c..0x21274` + `0x0` + `0xa00` (`_nv048788rm`)
@@ -3653,6 +3654,7 @@ impl GpuFacts {
             // never report a synthetic healthy temperature to chassis fan daemons).
             temp_celsius: 0,
             hbm_celsius: None,
+            gv100_hotspot: None,
             gpu_initialized: false,
             uuid: [0; 16],
             gpu_name: [0; 64],
@@ -18613,11 +18615,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_gp100(gpu.temp_celsius, params)
             }
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gv100() => {
-                crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(
-                    gpu.temp_celsius,
-                    gpu.hbm_celsius,
-                    params,
-                )
+                crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(gpu, params)
             }
             CMD_THERMAL_CHANNEL_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_for_gpu(gpu, params)

@@ -169,6 +169,7 @@ def extract_production(bringup_path: Path) -> str:
         body = body.replace("crate::clock::", "clock::")
         body = body.replace("fan_cooler_words(io.registers)", "fan_cooler_words(&mut io.registers)")
         body = body.replace("runtime_hwmon_hbm_temperature(io.registers,", "runtime_hwmon_hbm_temperature(&mut io.registers,")
+        body = body.replace("runtime_gv100_thermal_status(io.registers,", "runtime_gv100_thermal_status(&mut io.registers,")
         if name == "runtime_hwmon_hbm_temperature":
             body = body.replace("regs: &mut LockedGpuRegisters", "regs: &mut Reg")
         # The host fixture owns its registers. The kernel PmuIo borrows them.

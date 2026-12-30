@@ -10655,6 +10655,55 @@ fn gsp_fb_info_v2_bar1_avail_matches_stock_cpu_rm_cap() {
 }
 
 #[test]
+fn gv100_pcie_thermal_channel_one_uses_the_signed_provider_sample() {
+    use crate::gpu::thermal_power::NvTemp;
+    let mut gpu = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    const HBM: u32 = 1 << 28;
+    let fractional = Some(NvTemp(-8));
+    for (die, hotspot, hbm, request, expected) in [
+        (42, None, None, 3, 1),
+        (42, None, None, 2, 0),
+        (42, fractional, None, 3, 3),
+        (42, Some(NvTemp(54 * 256 + 8)), None, 3, 3),
+        (0, fractional, None, 2, 2),
+        (0, fractional, None, 3, 2),
+        (-1, Some(NvTemp(0)), Some(55), HBM | 7, HBM | 2),
+        (0, None, Some(0), HBM | 3, HBM),
+        (0, None, None, 3, 0),
+        (0, fractional, Some(55), 1, 0),
+        (0, None, Some(55), 2, 0),
+        (42, Some(NvTemp(i32::MIN)), None, 2, 2),
+    ] {
+        let facts = gpu.facts();
+        facts.temp_celsius = die;
+        facts.gv100_hotspot = hotspot;
+        facts.hbm_celsius = hbm;
+        let mut reply = std::vec![0xa5; 1832];
+        crate::le::idx::put_u32(&mut reply, 4, request);
+        let before = reply.clone();
+        let result = gpu.control(CMD_THERMAL_CHANNEL_GET_STATUS, &mut reply);
+        if expected == 0 {
+            assert_eq!(result, status::NOT_SUPPORTED.0);
+            assert_eq!(reply, before);
+            continue;
+        }
+        assert_eq!(result, status::OK.0);
+        assert_eq!(word(&reply, 4), expected);
+        for (channel, temp) in [
+            (0, die << 8),
+            (1, hotspot.map_or(0, |temp| temp.0)),
+            (28, i32::from(hbm.unwrap_or(0)) << 8),
+        ] {
+            let base = 0x28 + channel * 0x38;
+            let present = expected & (1 << channel) != 0;
+            assert_eq!(word(&reply, base), u32::from(present));
+            let expected_temp = if present { temp } else { 0 };
+            assert_eq!(word(&reply, base + 4) as i32, expected_temp);
+        }
+    }
+}
+
+#[test]
 fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
     use crate::rmapi::nvml_ctrl;
     // 1. Newly constructed GpuFacts must NOT fabricate a plausible healthy temperature (30/35 C):
