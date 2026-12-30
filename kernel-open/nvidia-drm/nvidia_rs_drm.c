@@ -750,6 +750,7 @@ static int nv_rs_gem_unmap_bar1_wc_until(struct nv_rs_gem_object *nv_gem,
 	return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) unmap cannot return -EBUSY */
 static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem)
 {
 	(void)nv_rs_gem_unmap_bar1_wc_until(nv_gem, false, 0);
@@ -1114,6 +1115,7 @@ static int nv_rs_prime_fence_unmap_bar1_until(struct nv_rs_gem_object *nv_gem,
 	return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) prime fence BAR1 unmap cannot return -EBUSY */
 static void nv_rs_prime_fence_unmap_bar1(struct nv_rs_gem_object *nv_gem)
 {
 	(void)nv_rs_prime_fence_unmap_bar1_until(nv_gem, false, 0);
@@ -1215,6 +1217,7 @@ static int nv_rs_fbdev_unmap_bar1_until(struct nv_rs_gem_object *nv_gem,
 	return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) fbdev BAR1 unmap cannot return -EBUSY */
 static void nv_rs_fbdev_unmap_bar1(struct nv_rs_gem_object *nv_gem)
 {
 	(void)nv_rs_fbdev_unmap_bar1_until(nv_gem, true, false, 0);

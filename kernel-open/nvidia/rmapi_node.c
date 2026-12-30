@@ -122,6 +122,7 @@ struct nv_rs_rmapi_gpu {
     u32 boot0;
     u32 pci_class;
     u32 reserved_minors;
+    struct nv_rs_pcie_port ports[2];
 };
 struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; u8 inline_data[64]; bool use_inline; };
 struct nv_rs_os_desc_pin {
@@ -2129,11 +2130,12 @@ static int nv_rs_proc_gpu_memory_show(struct seq_file *m, void *v)
 static int nv_rs_proc_gpu_registry_show(struct seq_file *m, void *v)
 {
     (void)v;
-    seq_printf(m, "RuntimeEngines=%u\nLivePciIrq=%u\nDynBar1P2P=%u\nUnlockAdaTensor=%u\nUnlockNvencSessions=%u\nDisableCudaP2=%u\nGpcClkOffsetMhz=%d\nMemClkOffsetMhz=%d\nGpcClkMaxMhz=%u\nDisableEcc=%u\nUnprivProfiling=%u\nIdlePstate=%u\nIdlePstateDelayS=%u\nIdlePstateGpcKhz=%u\n",
+    seq_printf(m, "RuntimeEngines=%u\nLivePciIrq=%u\nDynBar1P2P=%u\nUnlockAdaTensor=%u\nUnlockAdaTpc=%u\nUnlockNvencSessions=%u\nDisableCudaP2=%u\nGpcClkOffsetMhz=%d\nMemClkOffsetMhz=%d\nGpcClkMaxMhz=%u\nDisableEcc=%u\nUnprivProfiling=%u\nIdlePstate=%u\nIdlePstateDelayS=%u\nIdlePstateGpcKhz=%u\n",
                nv_rs_runtime_engines() ? 1u : 0u,
                nv_rs_live_pci_irq() ? 1u : 0u,
                nv_rs_dyn_bar1_p2p() ? 1u : 0u,
                nv_rs_unlock_ada_tensor() ? 1u : 0u,
+               nv_rs_unlock_ada_tpc() ? 1u : 0u,
                nv_rs_unlock_nvenc_sessions() ? 1u : 0u,
                nv_rs_disable_cuda_p2() ? 1u : 0u,
                nv_rs_gpc_clk_offset_mhz(),
@@ -11533,6 +11535,7 @@ static int nv_rs_rmapi_revoke_userd_locked_until(struct nv_rs_rmapi_file *contex
     return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) USERD revoke cannot return -EBUSY */
 static void nv_rs_rmapi_revoke_userd_locked(struct nv_rs_rmapi_file *context)
 {
     (void)nv_rs_rmapi_revoke_userd_locked_until(context, false, 0, NULL);
@@ -11776,6 +11779,7 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
     return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) USERD ready cannot return -EBUSY */
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
 {
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, verified_pm_resume, false, 0,
@@ -11786,6 +11790,7 @@ void nv_rs_rmapi_runtime_userd_ready_seq(u32 gpu_id, u64 expected_seq)
 {
     if (!expected_seq)
         return;
+    /* silent-ok: unbounded (has_deadline=false) USERD ready cannot return -EBUSY */
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, false, 0,
                                                 false, 0, true, expected_seq, NULL);
 }
@@ -11813,6 +11818,7 @@ bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen)
 {
     bool matched = false;
 
+    /* silent-ok: unbounded (has_deadline=false) USERD ready cannot return -EBUSY */
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, true, false, 0,
                                                 true, expected_pm_gen, false, 0,
                                                 &matched);
@@ -13532,6 +13538,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
              * 0x2080012f (NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS) and 0x20808546
              * (NV2080_CTRL_CMD_THERMAL_EVENT_TEMP) returning 0x56 (NV_ERR_NOT_SUPPORTED) are
              * expected on non-ECC / VBIOS-subset SKUs, so suppress their routine dmesg chatter. */
+            /* cmd=0x20809037 (6,024 B) with size=1 -> 0x1f is skipped for any caller: nvidia-powerd
+             * 580.178.04 has a sampler that sends it about once a second. */
             if (st == 0x56u &&
                 ((request.command == 0x2b && (id == 0xc639u || id == 0xc640u)) ||
                  (request.command == 0x2a && (id == 0x2080a61du || id == 0x2080852fu)))) {
@@ -13548,6 +13556,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             else if (st != 0 && request.command == 0x2a && id != 0x2080182a && id != 0x00de0001 &&
                      id != 0x2080a637 && id != 0x20808165 &&
                      !(id == 0x00000215u && st == 0x1fu && *(u32 *)(top + 24) == 128u) &&
+                     !(id == 0x20809037u && st == 0x1fu && *(u32 *)(top + 24) == 1u) &&
                      !((id == 0x2080012fu || id == 0x20808546u) && st == 0x56u) &&
                      !((id == 0x90960101u || id == 0x90960102u ||
                         id == 0x90960104u || id == 0x90960105u) && st == 0x80u))
@@ -14007,6 +14016,7 @@ static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadli
     return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) cancel_quiesce cannot return -EBUSY */
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32 gpu_id)
 {
     (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, false, 0, false, 0);
@@ -14016,6 +14026,7 @@ void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32 gpu_id, u64 expected_seq)
 {
     if (!expected_seq)
         return;
+    /* silent-ok: unbounded (has_deadline=false) cancel_quiesce cannot return -EBUSY */
     (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, false, 0,
                                                     true, expected_seq);
 }
@@ -14280,6 +14291,7 @@ static int nv_rs_rmapi_revoke_dyn_bar1_matching_locked_until(bool by_cookie, u32
     return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) dyn_bar1 revoke cannot return -EBUSY */
 static void nv_rs_rmapi_revoke_dyn_bar1_matching_locked(bool by_cookie, u32 gpu_id, u64 cookie,
                                                         bool by_minor, int minor,
                                                         unsigned int generation)
@@ -14437,10 +14449,12 @@ static void nv_rs_pm_bar1_rollback_work_fn(struct work_struct *work)
     if (!nv_rs_rmapi_pm_bar1_gen_matches(gpu_id, node_slot, generation, expected_pm_gen))
         return;
     if (ops & NV_RS_PM_ROLLBACK_USERD_READY)
+        /* silent-ok: unbounded (has_deadline=false) USERD ready rollback cannot return -EBUSY */
         (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, false, 0,
                                                     true, expected_pm_gen,
                                                     true, expected_runtime_seq, NULL);
     if (ops & NV_RS_PM_ROLLBACK_CANCEL_QUIESCE)
+        /* silent-ok: unbounded (has_deadline=false) cancel_quiesce rollback cannot return -EBUSY */
         (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0,
                                                         true, expected_pm_gen,
                                                         true, expected_runtime_seq);
@@ -15138,7 +15152,11 @@ static int nv_rs_rmapi_commit_bar1_with_op_until(u32 gpu_id, u32 op,
 
 static void nv_rs_rmapi_commit_bar1_with_op(u32 gpu_id, u32 op)
 {
-    (void)nv_rs_rmapi_commit_bar1_with_op_until(gpu_id, op, false, 0);
+    int err = nv_rs_rmapi_commit_bar1_with_op_until(gpu_id, op, false, 0);
+
+    if (err)
+        pr_warn("nvidia_rs: unbounded BAR1 commit op %u failed for gpu 0x%x (%d)\n",
+                op, gpu_id, err);
 }
 
 static void nv_rs_rmapi_set_pm_bar1_committed(u32 gpu_id, bool committed)
@@ -15362,7 +15380,11 @@ u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id)
 
 void nv_rs_rmapi_restore_runtime_bar1(u32 gpu_id)
 {
-    (void)nv_rs_notify_modeset_bar1_op(gpu_id, NV_RS_BAR1_OP_RESTORE_RUNTIME);
+    int err = nv_rs_notify_modeset_bar1_op(gpu_id, NV_RS_BAR1_OP_RESTORE_RUNTIME);
+
+    if (err)
+        pr_warn("nvidia_rs: unbounded runtime BAR1 restore failed for gpu 0x%x (%d)\n",
+                gpu_id, err);
 }
 
 void nv_rs_rmapi_revoke_native_dmabufs(u32 gpu_id, bool revoke_static)
@@ -16544,6 +16566,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .subsystem_vendor = desc->subsystem_vendor, .subsystem = desc->subsystem,
         .revision = desc->revision, .boot0 = desc->boot0,
         .pci_class = desc->pci_class,
+        .ports = { desc->ports[0], desc->ports[1] },
     };
     gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
     nv_rs_rmapi_lock_acquire();
@@ -16827,8 +16850,21 @@ void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
+static struct nv_rs_pcie_port nv_rs_rmapi_pcie_port(const struct pci_dev *port)
+{
+    if (!port)
+        return (struct nv_rs_pcie_port){ 0 };
+    return (struct nv_rs_pcie_port){
+        .vendor = port->vendor,
+        .device = port->device,
+        .id = (((u32)pci_domain_nr(port->bus) & 0xffffU) << 16) |
+              ((u32)port->bus->number << 8) | PCI_SLOT(port->devfn),
+    };
+}
+
 int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs_gpu_owner *owner)
 {
+    struct pci_dev *port = pci_upstream_bridge(pdev);
     struct nv_rs_rmapi_gpu_desc desc = {
         .dev = &pdev->dev,
         .domain = pci_domain_nr(pdev->bus),
@@ -16850,6 +16886,10 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs
         .bar2_size = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 2)),
         .boot0 = boot0,
         .primary = nv_rs_rmapi_primary_device(pdev),
+        .ports = {
+            nv_rs_rmapi_pcie_port(port),
+            nv_rs_rmapi_pcie_port(port ? pci_upstream_bridge(port) : NULL),
+        },
         .owner = owner,
     };
     return nv_rs_rmapi_node_gpu_add_desc(&desc);
