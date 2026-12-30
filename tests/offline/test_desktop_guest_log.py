@@ -32,7 +32,7 @@ class DesktopGuestLogTests(unittest.TestCase):
               mock.patch.object(Path, "write_text", side_effect=OSError("disk full")) as write,
               redirect_stdout(output)):
             self.assertEqual(scope["main"](), 1)
-        write.assert_called_once_with("serial output")
+        write.assert_called_once_with("serial output", encoding="utf-8")
         report = json.loads(output.getvalue())
         self.assertFalse(report["passed"])
         self.assertEqual(report["exit_code"], 0)
