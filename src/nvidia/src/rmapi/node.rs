@@ -2094,7 +2094,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 )
                             }))
                     {
-                        // Internal Pascal USERD on GP100/GP104/GP106 requires the driver-owned
+                        // Internal Pascal USERD on GP100/GP104/GP106/GP107 requires the driver-owned
                         // BAR1 pool (`pascal_bar1_userd`). Caller-owned contiguous video USERD
                         // (`!channel.internal_userd`) proceeds through object extent validation
                         // to `os.map_video_with_cookie`, which maps through BAR1 when BAR1
