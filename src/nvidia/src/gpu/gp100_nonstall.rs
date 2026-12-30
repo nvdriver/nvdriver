@@ -197,7 +197,6 @@ pub mod note {
     pub const PBDMA_DEVICE: u32 = 0x4c47_03ff;
 }
 
-use super::bar0_poll::is_pri_fault_word;
 pub use crate::gpu::intr_routing::{flags, pack_seen, rate_tick, PtopError, Routing};
 
 impl Routing {
