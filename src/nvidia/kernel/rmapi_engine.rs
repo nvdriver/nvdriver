@@ -594,6 +594,11 @@ fn wake_replayable_fault_worker() {
     unsafe { nv_rs_uvm_fault_poll_start() };
 }
 
+fn wake_cancelled_fault_worker() {
+    // SAFETY: the caller holds the RM API node lock and the C shim only schedules fault work.
+    unsafe { nv_rs_uvm_fault_poll_cancels() };
+}
+
 /// Caller holds the RM API node lock, so no worker pass overlaps a change in ring ownership.
 fn serviced_fault_ring(on: bool) {
     if on {
@@ -3443,12 +3448,13 @@ impl LiveEngine {
         idle
     }
 
-    /// Services pending GV100 replayable MMU faults from the hardware ring.
+    /// Services the hardware ring if requested and delivers ready software cancellations.
     /// Caller must serialize with `nv_rs_uvm_lock`.
     #[inline(never)]
-    pub fn service_replayable_faults(
+    fn service_replayable_faults(
         &mut self,
         mapper: &mut impl FaultPageMapper,
+        drain_ring: bool,
         deliver_cancelled: bool,
     ) -> Option<ServiceSummary> {
         if !self.active
@@ -3459,9 +3465,8 @@ impl LiveEngine {
         {
             return None;
         }
-        // The ring is stock's. A cancel that completed before the take still reaches RC recovery: until then
-        // the MMU_NACK of its channel waits, so nothing else stops that channel.
-        if uvm_owns_fault_intr(self.gpu_id) {
+        // An armed ring or a ring owned by stock can still have completed cancels awaiting RC recovery.
+        if !drain_ring {
             return self.fault_ring.take_ready_cancelled(deliver_cancelled);
         }
         // SAFETY: `fault_ring_cpu` is a live coherent allocation of `fault_ring_entries` 32-byte
@@ -15686,6 +15691,9 @@ impl Engine for LiveEngine {
                     }
                 });
             });
+            if self.fault_ring.has_ready_cancelled() {
+                wake_cancelled_fault_worker();
+            }
         }
         // Queued now, a fault gets a number from before the start.
         if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell())
@@ -16550,8 +16558,7 @@ impl LiveEnginePool {
     /// nvidia_rs services no ring. It leaves stock's rings alone, and drops this reason when none waits.
     fn keep_fault_worker(&self) {
         if self.has_ready_cancelled() {
-            // SAFETY: only queues the fault worker.
-            unsafe { nv_rs_uvm_fault_poll_cancels() };
+            wake_cancelled_fault_worker();
         }
     }
 
@@ -16604,18 +16611,15 @@ impl LiveEnginePool {
             let idx = (start + step) % MAX_LIVE_GPUS;
             let eng = &mut self.engines[idx];
             if eng.active && eng.fault_ring.enabled {
-                let stock_owned = uvm_owns_fault_intr(eng.gpu_id);
-                if !stock_owned {
-                    if eng.replayable_irq_context().is_some_and(|irq| {
+                let drain_ring = !uvm_owns_fault_intr(eng.gpu_id)
+                    && !eng.replayable_irq_context().is_some_and(|irq| {
                         irq.hub_irq_available() && irq.replayable_armed.load(Ordering::Acquire)
-                    }) {
-                        // An armed ring will request a pass from its own interrupt.
-                        continue;
-                    }
+                    });
+                if drain_ring {
                     let _ = eng.mask_replayable_fault_irq();
                 }
                 let deliver = total.first_cancelled.is_none();
-                if let Some(s) = eng.service_replayable_faults(mapper, deliver) {
+                if let Some(s) = eng.service_replayable_faults(mapper, drain_ring, deliver) {
                     any = true;
                     total.raw_fetched = total.raw_fetched.saturating_add(s.raw_fetched);
                     total.coalesced_count = total.coalesced_count.saturating_add(s.coalesced_count);
@@ -16631,7 +16635,7 @@ impl LiveEnginePool {
                         self.replayable_cancel_cursor = (idx + 1) % MAX_LIVE_GPUS;
                     }
                 }
-                keep_polling |= !stock_owned && !eng.rearm_replayable_fault_irq();
+                keep_polling |= drain_ring && !eng.rearm_replayable_fault_irq();
             }
         }
         (any.then_some((total, cancelled_gpu_id)), keep_polling)
@@ -37599,6 +37603,65 @@ mod tests {
         mock.with(|m| m.read_seq.insert(PUT, [2, 2, 3].into()));
         assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, true));
         assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(false));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_armed_replayable_ring_delivers_software_cancellations() {
+        const GPU: u32 = 0x0e00;
+        const INST: u64 = 0x7_fc12_0000;
+        const VA: u64 = 0x7000;
+        const SLOT: usize = MAX_LIVE_GPUS - 2;
+        const PUT: u64 = nv_rs_core::uvm::replayable_faults::FAULT_BUFFER_PUT as u64;
+        let mock = MockPraminGuard::install();
+        let irq = &LIVE_IRQ_CONTEXTS[SLOT];
+        irq.sync_from_engine(mock.pci(), GPU, 1, StormGuardedServicer::new(GV100_LIVE_IRQ_MASK));
+        irq.armed.store(true, Ordering::Release);
+        irq.replayable_armed.store(true, Ordering::Release);
+
+        let mut ring = [[0; 8]; 8];
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[SLOT], GPU, mock.pci(), &mut ring);
+        pool.engines[SLOT].irq_ctx_slot = SLOT as u8;
+        mock.with(|m| m.read_seq.insert(PUT, [0].into()));
+
+        let check_delivery = |pool: &mut LiveEnginePool, expected_inst| {
+            assert!(pool.has_ready_cancelled());
+            let (serviced, keep_polling) = pool.poll_replayable_faults(&mut RejectAllFaults);
+            let (summary, gpu) = serviced.expect("the armed ring still owes software delivery");
+            let fault = summary.first_cancelled.unwrap();
+            assert_eq!((gpu, fault.inst_ptr, fault.page_va), (GPU, expected_inst, VA));
+            assert_eq!((summary.raw_fetched, summary.replay_issued), (0, ReplayType::None));
+            assert!(!pool.has_ready_cancelled());
+            assert!(!keep_polling);
+            assert!(irq.replayable_armed.load(Ordering::Acquire));
+            assert_eq!(pool.replayable_cancel_cursor, SLOT + 1);
+        };
+
+        // RC requeues an identity after one pass has rearmed the interrupt.
+        assert!(pool.requeue_replayable_cancelled(GPU, INST, VA));
+        check_delivery(&mut pool, INST);
+
+        // A stopped channel's unread fatal packet queues an unattributable fault.
+        mock.with(|m| {
+            assert_eq!(m.read_seq[&PUT].len(), 1);
+            m.read_seq.insert(PUT, [1].into());
+        });
+        let packet = pool.engines[SLOT].fault_ring_cpu.cast::<[u32; 8]>();
+        // SAFETY: packet points to the first entry of the live ring installed above.
+        unsafe { packet.write_volatile(fatal_replayable_fault_packet(INST, VA)) };
+        CANCELS_WANT_WORKER.set(false);
+        pool.end_mmu_faults(GPU, INST);
+        assert!(CANCELS_WANT_WORKER.replace(false));
+        check_delivery(&mut pool, 0);
+        assert_eq!(pool.poll_replayable_faults(&mut RejectAllFaults), (None, false));
+        mock.with(|m| {
+            assert_eq!(m.read_seq[&PUT].len(), 1);
+            assert!(m.reg_writes.is_empty());
+        });
+        irq.replayable_armed.store(false, Ordering::Release);
+        irq.armed.store(false, Ordering::Release);
+        irq.pci.store(core::ptr::null_mut(), Ordering::Release);
     }
 
     #[cfg(not(nv_rs_edu_guest))]
