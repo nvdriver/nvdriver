@@ -89,7 +89,7 @@ pub(super) fn running(firmware: Firmware) -> SignedGr {
         topology,
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
-        session: on_heap().unwrap(),
+        held: on_heap().unwrap(),
     }
 }
 
