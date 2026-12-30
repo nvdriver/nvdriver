@@ -3135,8 +3135,7 @@ def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> in
     natural alignment. A 128 GiB BAR1 (RTX PRO 6000 Blackwell Server Edition) needs 512 GiB.
 
     Two or three GPUs get 128 GiB each (256 or 384 GiB): SeaBIOS does not fit two 16 GiB BAR1s
-    and their bridge windows in 64 GiB per card. Four to seven keep 64 GiB per card, so the
-    default 6 GiB RAM guest stays at 39 bits and a 39-bit Intel host still accepts it."""
+    and their bridge windows in 64 GiB per card. Four to seven keep 64 GiB per card."""
     count = len(bdfs)
     floor = max(64, 64 * count)
     if count in (2, 3):
@@ -3172,15 +3171,14 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64, amd_hos
 
     Clamped to at least 39 bits (512 GiB) so single/small-GPU guests fit inside a 39-bit
     host DMAR aperture, while expanding automatically for large multi-GPU guests (e.g.
-    8 GPUs -> 512 GiB PCI hole + 16 GiB RAM -> 40 bits, the hole ends at 532 GiB).
+    8 GPUs -> 512 GiB PCI hole + 16 GiB RAM -> 40 bits / 1024 GiB).
     QEMU moves guest RAM to 1 TiB on AMD hosts once the hole ends at or past 1012 GiB, so
     on an AMD host (`amd_host`) such a guest needs 41 bits. Intel hosts do not get that floor."""
     ram_gb = (max(0, ram_mb) + 1023) // 1024
     hole = max(0, hole64_gb)
     if hole > 0:
-        # The hole starts just above guest RAM + 4 GiB low MMIO, at 1 GiB granularity (assumed;
-        # QEMU's rounding is not checked in this repo).
-        hole_base = ram_gb + 4
+        # QEMU aligns the 64-bit PCI hole above guest RAM + 4 GiB low MMIO.
+        hole_base = ((ram_gb + 4 + hole - 1) // hole) * hole
         top_gb = hole_base + hole
     else:
         top_gb = max(1, ram_gb + 4)
