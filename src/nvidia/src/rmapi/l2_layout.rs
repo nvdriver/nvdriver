@@ -165,9 +165,20 @@ mod tests {
         assert_eq!(L2Layout::read(0x110, |_| panic!("should not read")), None);
         assert_eq!(L2Layout::read(0x160, |_| panic!("should not read")), None);
 
-        // PRI fault (0xbad.....), u32::MAX, and invalid bounds return None.
-        assert_eq!(L2Layout::read(0x140, |_| Some(0xbadf_1200)), None);
-        assert_eq!(L2Layout::read(0x140, |_| Some(u32::MAX)), None);
+        // PRI fault (0xbad.....) and u32::MAX on fuse registers are rejected independently of
+        // count/slice bounds.
+        for reg in [FUSE_FBP, FUSE_LTC_FBP] {
+            for fault in [0xbadf_1200, u32::MAX] {
+                assert_eq!(
+                    L2Layout::read(0x140, |o| if o == reg {
+                        Some(fault)
+                    } else {
+                        sample_regs(o, true)
+                    }),
+                    None
+                );
+            }
+        }
         assert_eq!(
             L2Layout::read(0x140, |o| match o {
                 NUM_FBPS => Some(0),
@@ -185,6 +196,7 @@ mod tests {
         assert_eq!(
             L2Layout::read(0x140, |o| match o {
                 NUM_LTC_PER_FBP => Some(9),
+                CBC_PARAM => Some(3 << 28), // 27 slices (< 32) so only ltcs > 8 rejects
                 _ => sample_regs(o, true),
             }),
             None
@@ -206,6 +218,14 @@ mod tests {
         assert_eq!(layout.partition(2), [0b00, 0]);
         assert_eq!(layout.partition(3), [0b01, 0xff]);
         assert_eq!(layout.partition(8), [0, 0]);
+
+        // Disabled FBP suppresses slice_mask to 0 even if its LTC fuse still shows an enabled bit.
+        let disabled_fbp = L2Layout::read(0x140, |o| match o {
+            x if x == FUSE_LTC_FBP + 8 => Some(0b10),
+            _ => sample_regs(o, true),
+        })
+        .unwrap();
+        assert_eq!(disabled_fbp.partition(2), [0b01, 0]);
 
         // FBPAs enabled = !0b0010_0100 & 0xff = 0b1101_1011 -> pairs [11, 10, 01, 11]
         assert_eq!(layout.partition_fbpas(0), Some(0b11));
