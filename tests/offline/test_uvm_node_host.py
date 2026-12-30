@@ -315,6 +315,7 @@ MOCK_HEADERS: dict[str, str] = {
             u64 dma_mask;
             u64 bus_dma_limit;
             bool swiotlb_force;
+            bool translating_iommu;
             bool is_pci;
             int numa_node;
             int refs;
@@ -1724,6 +1725,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.gpu_dev_map[gpu_id]->refs > 0);
         M.default_dma_calls++;
     }
+    bool nv_rs_dev_has_translating_iommu(struct device *dev) { return dev && dev->translating_iommu; }
     size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
     {
         assert(M.rmapi_node_locked == 0);
@@ -2882,8 +2884,21 @@ TEST_HARNESS_C = textwrap.dedent(
         dev.bus_dma_limit = bounce_phys - 1;
         assert(nv_rs_uvm_cpu_to_dma(1, p_bounce) == 0);
         assert(M.dma_map_calls == maps_before && dev.refs == 0);
-        dev.bus_dma_limit = 0;
+        /* Behind a translating IOMMU the IOVA is allocated under the mask, so a page above the physical limit still maps;
+         * swiotlb_force still rejects it */
+        dev.translating_iommu = true;
+        dev.bus_dma_limit = bounce_phys - 1;
+        maps_before = M.dma_map_calls;
+        dev.swiotlb_force = true;
+        assert(nv_rs_uvm_cpu_to_dma(1, p_bounce) == 0);
+        assert(M.dma_map_calls == maps_before && dev.refs == 0);
+        dev.swiotlb_force = false;
+        assert(nv_rs_uvm_cpu_to_dma(1, p_bounce) != 0);
+        assert(M.dma_map_calls == maps_before + 1 && dev.refs == 1);
         nv_rs_uvm_free_pt_page(p_bounce);
+        assert(dev.refs == 0);
+        dev.translating_iommu = false;
+        dev.bus_dma_limit = 0;
 
         /* Multi-batch retire (>16 entries) */
         void *bulk[20];

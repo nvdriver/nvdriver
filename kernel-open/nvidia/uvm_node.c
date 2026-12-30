@@ -946,8 +946,11 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     if (!dev)
         return (u64)PFN_PHYS(page_to_pfn(page));
     /* Reject pages swiotlb would bounce: nothing syncs a bounce copy between CPU and GPU
-     * (same rule as nv_rs_uvm_alloc_pt_page_for_dev and nv_rs_hmm_dma_map). */
-    if (!nv_rs_uvm_dma_maps_directly(dev, (u64)PFN_PHYS(page_to_pfn(page)))) {
+     * (same rule as nv_rs_uvm_alloc_pt_page_for_dev and nv_rs_hmm_dma_map). The physical
+     * limit only applies without a translating IOMMU, which allocates IOVAs under the mask. */
+    if (is_swiotlb_force_bounce(dev) ||
+        (!nv_rs_dev_has_translating_iommu(dev) &&
+         !nv_rs_uvm_dma_maps_directly(dev, (u64)PFN_PHYS(page_to_pfn(page))))) {
         put_device(dev);
         return 0;
     }
