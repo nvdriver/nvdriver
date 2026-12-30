@@ -33,19 +33,16 @@ def build_probe(directory, name):
 
 
 class CompilerTests(unittest.TestCase):
-    def test_sigterm_during_build_stops_unittest(self):
-        with tempfile.TemporaryDirectory() as directory:
-            compiler = Path(directory) / "fake compiler"
-            compiler.write_text(
-                "#!/bin/sh\n"
-                "trap 'touch received; exit 0' TERM\n"
-                "kill -TERM \"$PPID\"\n"
-                "sleep 3 &\n"
-                "wait\n",
-                encoding="utf-8",
-            )
-            compiler.chmod(0o700)
-            script = """
+    @staticmethod
+    def _write_fake_compiler(directory, body):
+        compiler = Path(directory) / "fake compiler"
+        compiler.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        compiler.chmod(0o700)
+        return compiler
+
+    @staticmethod
+    def _run_build_unittest(directory, compiler):
+        script = """
 import unittest
 from pathlib import Path
 from test_cuda_peer_ring import build_probe
@@ -59,16 +56,106 @@ class Build(unittest.TestCase):
 
 unittest.main()
 """
-            result = run_process_group(
-                [sys.executable, "-c", script],
-                cwd=directory,
-                env=dict(os.environ, CC=str(compiler), PYTHONPATH=str(Path(__file__).resolve().parent)),
-                capture_output=True,
-                timeout=10,
+        return run_process_group(
+            [sys.executable, "-c", script],
+            cwd=directory,
+            env=dict(os.environ, CC=str(compiler), PYTHONPATH=str(Path(__file__).resolve().parent)),
+            capture_output=True,
+            timeout=10,
+        )
+
+    def test_sigterm_during_build_stops_unittest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            compiler = self._write_fake_compiler(
+                directory,
+                "trap 'touch received; exit 0' TERM\n"
+                "kill -TERM \"$PPID\"\n"
+                "sleep 3 &\n"
+                "wait\n",
             )
+            result = self._run_build_unittest(directory, compiler)
             self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
             self.assertTrue((Path(directory) / "received").exists())
             self.assertFalse((Path(directory) / "continued").exists())
+
+    def test_sigint_during_sigterm_cleanup_reaps_compiler_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            compiler = self._write_fake_compiler(
+                directory,
+                "trap 'touch received; kill -INT \"$PPID\"; sleep 30' TERM\n"
+                "sleep 30 </dev/null >/dev/null 2>&1 &\n"
+                "child=$!\n"
+                "printf '%s %s\\n' \"$$\" \"$child\" > pids\n"
+                "exec >/dev/null 2>&1\n"
+                "kill -TERM \"$PPID\"\n"
+                "wait\n",
+            )
+            try:
+                result = self._run_build_unittest(directory, compiler)
+                self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
+                self.assertTrue((Path(directory) / "received").exists())
+                self.assertFalse((Path(directory) / "continued").exists())
+                pids = [int(p) for p in (Path(directory) / "pids").read_text(encoding="utf-8").split()]
+                self.assertEqual(len(pids), 2)
+                for pid in pids:
+                    with self.assertRaises(ProcessLookupError, msg=f"compiler group pid {pid} survived"):
+                        os.kill(pid, 0)
+            finally:
+                pids_file = Path(directory) / "pids"
+                if pids_file.exists():
+                    for pid in (int(p) for p in pids_file.read_text(encoding="utf-8").split()):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+    def test_sigint_during_grace_cleanup_is_deferred_and_resent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            compiler = self._write_fake_compiler(
+                directory,
+                "trap 'touch received; kill -INT \"$PPID\"; sleep 30' TERM\n"
+                "sleep 30 &\n"
+                "wait\n",
+            )
+            script = """
+import os, select, sys
+from pathlib import Path
+from _process_group import run_process_group
+
+read_fd, write_fd = os.pipe()
+try:
+    try:
+        run_process_group(
+            [sys.argv[1]],
+            timeout=0.4,
+            termination_grace=0.5,
+            pass_fds=(write_fd,),
+        )
+    except KeyboardInterrupt:
+        os.close(write_fd)
+        write_fd = None
+        assert Path("received").exists(), "child did not receive SIGTERM"
+        readable, _, _ = select.select([read_fd], [], [], 0.5)
+        assert readable == [read_fd] and os.read(read_fd, 1) == b"", "child group survived deferred SIGINT"
+        Path("resent_after_reap").touch()
+    else:
+        raise AssertionError("expected deferred KeyboardInterrupt after cleanup")
+finally:
+    if write_fd is not None:
+        os.close(write_fd)
+    os.close(read_fd)
+"""
+            result = run_process_group(
+                [sys.executable, "-c", script, str(compiler)],
+                cwd=directory,
+                env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent)),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((Path(directory) / "received").exists())
+            self.assertTrue((Path(directory) / "resent_after_reap").exists())
 
 
 class PeerRingTests(unittest.TestCase):
