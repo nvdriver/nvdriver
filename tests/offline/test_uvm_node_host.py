@@ -2870,6 +2870,21 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(dev.refs == 0);
         nv_rs_uvm_free_pt_page(p1);
 
+        /* Non-directly-mappable pages (swiotlb_force or above DMA limit) fail cleanly without mapping */
+        void *p_bounce = NULL;
+        u64 bounce_phys = 0;
+        assert(nv_rs_uvm_alloc_pt_page(&bounce_phys, &p_bounce) == 0);
+        maps_before = M.dma_map_calls;
+        dev.swiotlb_force = true;
+        assert(nv_rs_uvm_cpu_to_dma(1, p_bounce) == 0);
+        assert(M.dma_map_calls == maps_before && dev.refs == 0);
+        dev.swiotlb_force = false;
+        dev.bus_dma_limit = bounce_phys - 1;
+        assert(nv_rs_uvm_cpu_to_dma(1, p_bounce) == 0);
+        assert(M.dma_map_calls == maps_before && dev.refs == 0);
+        dev.bus_dma_limit = 0;
+        nv_rs_uvm_free_pt_page(p_bounce);
+
         /* Multi-batch retire (>16 entries) */
         void *bulk[20];
         checks_before = M.default_dma_calls;
