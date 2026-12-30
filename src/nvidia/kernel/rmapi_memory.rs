@@ -108,6 +108,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_revoke_bar1_cookie(gpu_id: u32, bar1_cookie: u64);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_current_euid() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, length: u64, address: *mut u64)
         -> u32;
     fn nv_rs_rmapi_os_kernel_map_register(
@@ -953,6 +955,11 @@ impl OsMemory for KernelOs {
     fn kernel_write(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         alloc_locked_kernel_write(gpu, pages, offset, bytes)
     }
+    fn kernel_write_retries_busy(&self) -> bool {
+        // The C provider copies DMA data back before releasing the allocation
+        // lock (SD-32); subsequent locked writes are not refused by an unmap.
+        true
+    }
     fn kernel_read(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &mut [u8]) -> NvStatus {
         alloc_locked_kernel_read(gpu, pages, offset, bytes)
     }
@@ -1018,6 +1025,16 @@ impl OsMemory for KernelOs {
             0 => Ok(prev),
             error => Err(NvStatus(error)),
         }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn supports_semsurf_callbacks(&self, _gpu: u32) -> bool {
+        !crate::ga10x_events::SEMSURF_KCB.is_stopped()
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn schedule_semsurf_work(&mut self) {
+        // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only schedules
+        // the RMAPI node's delayed event work item.
+        unsafe { nv_rs_rmapi_engine_events_later() };
     }
     fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
         read_kernel_callback_ex_ptr(addr)
@@ -2666,6 +2683,7 @@ mod tests {
 
     #[test]
     fn ffi_uvm_cpu_dma_shrinks_after_peak_and_frees_when_idle() {
+        use crate::kernel_vec::test_oom::RESERVE_ONE_CALLS;
         use nv_rs_core::rmapi::alloc_registry::{
             UVM_DMA_EMPTY_KEEP_CAP, UVM_DMA_SHRINK_FLOOR_CAP, UVM_DMA_SHRINK_RETRY_BASE_INSERTS,
         };
@@ -2697,6 +2715,8 @@ mod tests {
             // 1. Grow slab to 4,096 slots (well into vmalloc territory).
             let dev_a = 0xdead_0001usize as *mut c_void;
             let dev_b = 0xdead_0002usize as *mut c_void;
+            let reserves = || RESERVE_ONE_CALLS.with(core::cell::Cell::get);
+            let cold = reserves();
             for i in 1..=4096usize {
                 let cpu = (i * 0x1000) as *mut c_void;
                 let page = (0x8000_0000 + i * 0x40) as *mut c_void;
@@ -2709,6 +2729,8 @@ mod tests {
             }
             assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
             assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 4096);
+            // Only the ten capacities 8, 16, ... 4096 need a reservation.
+            assert_eq!(reserves() - cold, 10);
 
             // 2. Pop all transient dev_a entries leaving 2 persistent dev_b entries (e.g. uvmch staging).
             //    Slab must compact from 4,096 down to 1,024 (the target at live_count 512) and then
@@ -2774,6 +2796,7 @@ mod tests {
             // 5. Sustained OOM during shrink bounds retries logarithmically via occupancy
             //    watermark instead of retrying on every subsequent pop, while still allowing
             //    allocation-free full release (`target_cap == 0`) once `live_count` hits 0.
+            let warm = reserves();
             for i in 1..=4096usize {
                 let cpu = (i * 0x1000) as *mut c_void;
                 let page = (0xa000_0000 + i * 0x40) as *mut c_void;
@@ -2784,6 +2807,8 @@ mod tests {
                 );
             }
             assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+            // The eight slots from step 4 were reused before growing.
+            assert_eq!(reserves() - warm, 9);
             {
                 let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
                 crate::kernel_vec::test_oom::reset_attempts();

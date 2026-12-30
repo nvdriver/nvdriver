@@ -25,6 +25,7 @@ import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,9 @@ GSP_INIT_RE = re.compile(r"ga10x:[ \t]*GSP-RM (up|init failed):[^\r\n]*")
 GSP_RESULT_RE = re.compile(r"\bresult[ \t]+([0-9a-fA-F]{1,16})[ \t]+([0-9a-fA-F]{1,8})(?=[ \t]|$)")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
 PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
+# `PASS: <name>[ - <detail>]` as cuda_dmabuf_uvm_export_test.c prints it: the name may hold spaces. `FAIL: ...`
+# stays with the unparsed failures, its text is often an expression.
+COLON_LINE_RE = re.compile(r"^\s*(PASS|SKIP):\s+(.+?)(?: -(?: (.*))?)?$")
 
 # driver_version / cuda_version are NOT here: both arms run the same host userspace (580.178.04), so any difference is real.
 VOLATILE_SMI_FIELDS = {
@@ -190,10 +194,15 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
         s = raw_line.strip()
         m = PARITY_LINE_RE.match(s)
         sm = None if m else SMOKE_LINE_RE.match(s)
+        if not (m or sm):
+            m = COLON_LINE_RE.match(s)
         if sm:
             name = sm.group(1) or sm.group(3) or sm.group(4)
             status = "FAIL" if sm.group(2) == "FAIL" or sm.group(4) else "PASS"
             detail = sm.group(5).strip()
+            # The producer sorts and prints exactly one successful reply from each worker.
+            if name == "MULTIPROC_2X" and status == "PASS" and detail != "[(1, 'OK'), (2, 'OK')]":
+                status = "FAIL"
             m = None
         unparsed = not (m or sm) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
         dm = DEVICE_LINE_RE.match(s)
@@ -207,7 +216,9 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             elif unparsed:
                 name, status, detail = "FAIL_UNPARSED", "FAIL", s
             n = occurrences[name] = occurrences.get(name, 0) + 1
-            key = name if n == 1 else f"{name}#{n}"
+            # Reserve # for occurrence suffixes, including in literal colon-form names.
+            escaped = name.replace("%", "%25").replace("#", "%23")
+            key = escaped if n == 1 else f"{escaped}#{n}"
             checks[key] = {"status": status, "detail": detail}
     gsp_match = GSP_INIT_RE.search(log_text)
     # Older logs used "up" even on failure. Require both the success label
@@ -659,10 +670,16 @@ def uvm_problem(stock_report: Any) -> tuple[bool | None, dict[str, Any] | None]:
     cfg = stock_report.get("config")
     cmd = cfg.get("cmd") if isinstance(cfg, dict) else ""
     cmd = cmd if isinstance(cmd, str) else ""  # a malformed field is just "not the default suite"
+    staged = rec.get("uvm_staged") is True
+    detail = (
+        "nvidia-uvm.ko was staged but the guest did not confirm loading it"
+        if staged
+        else "the stock arm ran WITHOUT UVM (nvidia-uvm.ko missing from its module directory)"
+    )
     if resolve_default_workload_cmd() in cmd:
-        return False, {"field": "stock.uvm_loaded", "problem": "the default suite needs UVM and the stock arm ran without nvidia-uvm.ko: refused"}
+        return False, {"field": "stock.uvm_loaded", "problem": f"the default suite needs UVM and {detail}: refused"}
     return False, {"field": "stock.uvm_loaded", "problem": (
-        "custom command: the stock arm ran WITHOUT UVM (nvidia-uvm.ko missing from its module directory), "
+        f"custom command: {detail}, "
         "so the rust arm was not compared against a stock baseline that could serve UVM: not a pass")}
 
 
@@ -1121,6 +1138,12 @@ def run_vfio_arm(
             stop_err = ""  # any other way out: ask a running runner to stop, never KILL it; an exited one is read as it is
             if proc.poll() is None:
                 _out, stop_err = _stop_runner(proc, signal.SIGTERM)
+            else:
+                # The runner exited before communicate() finished. A surviving child may
+                # still hold the write ends, so close both readers without waiting for EOF.
+                for pipe in (proc.stdout, proc.stderr):
+                    with suppress(OSError):  # a close error must not hide a live child
+                        pipe.close()
             runner = _read_report(report_out)  # what the runner says about its teardown outranks the error in flight
             outcome = runner_outcome(runner, proc.returncode, signal.SIGTERM)
             if outcome in ("live", "live_unknown"):

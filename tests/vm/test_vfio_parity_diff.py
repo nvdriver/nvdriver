@@ -649,6 +649,18 @@ class VfioParityDiffTests(unittest.TestCase):
         for mut in (("deadbeef01", "deadbeef02"), ("n 7", "n 8")):
             self.assertFalse(_compare({"state": "passed", "passed": True}, unit + tele, {"state": "passed", "passed": True}, unit.replace(*mut) + tele)["passed"], mut)
 
+    def test_multiproc_smoke_requires_both_workers_even_when_logs_match(self) -> None:
+        run = {"state": "passed", "passed": True}
+        for workers, passed in (
+            ("[(1, 'OK'), (2, 'OK')]", True),
+            ("[(1, 'OK'), (1, 'OK')]", False),
+            ("[(1, 'OK')]", False),
+            ("[(1, 'OK'), (2, 'BAD')]", False),
+        ):
+            with self.subTest(workers=workers):
+                log = f"MULTIPROC_2X: OK {workers}\nGA10X_CUDA_SMOKE_PASS\n" + _smi_block("1 MHz")
+                self.assertEqual(_compare(run, log, run, log)["passed"], passed)
+
     def test_device_identity_and_hwmon_gaps_decide_the_verdict(self) -> None:
         tele = _smi_block("1 MHz")
         dev = "DEVICE: NVIDIA GeForce RTX 4070 Laptop GPU sm_89 vram_mib=7621\nPASS a\n"
@@ -866,13 +878,27 @@ class VfioParityDiffTests(unittest.TestCase):
             rep = {"bdfs": ["0000:01:00.0"], "config": cfg, **ok}
             return _ca({**rep, "stock": stock_rec}, log, rep, log)
         self.assertTrue(run({"uvm_loaded": True})["passed"])
-        suite = run({"uvm_loaded": False}, cmd=vdiff.build_guest_probe_command(vdiff.resolve_default_workload_cmd()))  # as recorded
+        default_cmd = vdiff.build_guest_probe_command(vdiff.resolve_default_workload_cmd())  # as recorded
+        suite = run({"uvm_loaded": False}, cmd=default_cmd)
         custom = run({"uvm_loaded": False})
         for res, word in ((suite, "default suite"), (custom, "WITHOUT UVM")):
             self.assertFalse(res["passed"])
             self.assertIs(res["stock_uvm_loaded"], False)
             self.assertTrue(any(d["field"] == "stock.uvm_loaded" and word in d["problem"] for d in res["strict_diffs"]), res["strict_diffs"])
-        for rec in (None, {}, {"uvm_loaded": None}, {"uvm_loaded": "yes"}, {"uvm_loaded": 1}):
+        for res, extra in (
+            (run({"uvm_staged": True, "uvm_loaded": False}), "custom command"),
+            (run({"uvm_staged": True, "uvm_loaded": False}, cmd=default_cmd), "default suite"),
+        ):
+            self.assertFalse(res["passed"])
+            self.assertIs(res["stock_uvm_loaded"], False)
+            self.assertTrue(any(
+                d["field"] == "stock.uvm_loaded"
+                and extra in d["problem"]
+                and "did not confirm loading" in d["problem"]
+                and "WITHOUT UVM" not in d["problem"]
+                for d in res["strict_diffs"]
+            ), res["strict_diffs"])
+        for rec in (None, {}, {"uvm_loaded": None}, {"uvm_staged": True, "uvm_loaded": None}, {"uvm_loaded": "yes"}, {"uvm_loaded": 1}):
             res = run(rec)
             self.assertFalse(res["passed"], rec)
             self.assertIsNone(res["stock_uvm_loaded"])
@@ -2052,6 +2078,49 @@ class LastRoundTests(unittest.TestCase):
             self.assertFalse(self._cmp(log, log)["passed"], line)
         self.assertEqual(vdiff.parse_workload_summary("FAILED to open\n")["counts"]["fail"], 0)  # not a result line
 
+    def test_colon_names_preserve_smoke_failures_and_occurrences(self) -> None:
+        log = "PASS: FAIL x\nSKIP: FAIL y\nPASS x\nFAIL x\nPASS: x#2\nPASS: x%232"
+        checks = vdiff.parse_workload_summary(log)["checks"]
+        self.assertEqual(len(checks), 6)
+        for key in ("PASS", "SKIP", "x#2"):
+            self.assertEqual(checks[key]["status"], "FAIL")
+
+    def test_colon_lines_keep_the_whole_check_name(self) -> None:
+        # Names and details as tools/cuda_dmabuf_uvm_export_test.c prints them.
+        lines = ["PASS: export whole allocation - fd=9 status=0x0 errno=0",
+                 "PASS: dma-buf size - lseek(SEEK_END)=4194304",
+                 "PASS: dma-buf reads what CUDA wrote - 4 MiB match",
+                 "PASS: export 1 MiB sub-range at +1 MiB - fd=10 status=0x0"]
+        self.assertEqual(vdiff.parse_workload_summary("\n".join(lines))["checks"], {
+            "export whole allocation": {"status": "PASS", "detail": "fd=9 status=0x0 errno=0"},
+            "dma-buf size": {"status": "PASS", "detail": "lseek(SEEK_END)=4194304"},
+            "dma-buf reads what CUDA wrote": {"status": "PASS", "detail": "4 MiB match"},
+            "export 1 MiB sub-range at +1 MiB": {"status": "PASS", "detail": "fd=10 status=0x0"},
+        })
+        tele = _smi_block("1 MHz")
+        stock = "\n".join(lines) + "\n" + tele
+        self.assertTrue(self._cmp(stock, stock)["passed"])
+        for index, name in ((0, "export whole allocation"), (3, "export 1 MiB sub-range at +1 MiB")):
+            for rust_line, status in (("", None), (f"SKIP: {name} - no peer", "SKIP")):
+                rust = [*lines[:index], rust_line, *lines[index + 1:]]
+                res = self._cmp(stock, "\n".join(rust) + "\n" + tele)
+                self.assertFalse(res["passed"], rust_line)
+                self.assertEqual(res["check_regressions"], [{"check": name, "stock": "PASS", "rust": status}])
+
+    def test_other_result_line_shapes_keep_their_meaning(self) -> None:
+        for line, checks in (
+            ("PASS export whole - x", {"export": {"status": "PASS", "detail": "whole - x"}}),  # no colon: first word
+            ("SKIP: vulkaninfo not installed", {"vulkaninfo not installed": {"status": "SKIP", "detail": ""}}),
+            ("PASS: a-b +1 -", {"a-b +1": {"status": "PASS", "detail": ""}}),  # an empty detail loses its blank
+            ("FAIL: cuInit(0) -> CUresult=1", {"FAIL_UNPARSED": {"status": "FAIL", "detail": "FAIL: cuInit(0) -> CUresult=1"}}),
+            ("PASS:", {}),
+        ):
+            self.assertEqual(vdiff.parse_workload_summary(line + "\n")["checks"], checks, line)
+        skips = "SKIP: export whole allocation - no peer\n" + _smi_block("1 MHz")
+        res = self._cmp(skips, skips)  # skips alone prove nothing
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["not_exercised"], ["export whole allocation"])
+
     def test_the_smi_gpu_attribute_is_not_overwritten_by_a_child_of_that_name(self) -> None:
         xml = '<nvidia_smi_log><gpu id="{}"><gpu_id>same</gpu_id><x>1</x></gpu></nvidia_smi_log>'
         ids = [vdiff.parse_nvidia_smi_xml(xml.format(i))["gpus"][0]["gpu_id"] for i in ("00:04.0", "00:05.0")]
@@ -2268,13 +2337,28 @@ class LastRoundTests(unittest.TestCase):
                         else:
                             raise AssertionError("the runner stub did not exit")
                         raise ValueError("boom")
-            with mock.patch.object(vdiff, "RUN_VFIO", stub), mock.patch.object(vdiff, "_stop_runner", return_value=("", "")) as stop, \
+
+            popen = subprocess.Popen
+            pipes = []
+
+            def start(*args, **kwargs):
+                proc = popen(*args, **kwargs)
+                for pipe in (proc.stdout, proc.stderr):
+                    self.addCleanup(pipe.close)
+                    pipes.append(pipe)
+                return proc
+
+            with mock.patch.object(vdiff, "RUN_VFIO", stub), mock.patch.object(vdiff.subprocess, "Popen", start), \
+                    mock.patch.object(popen, "communicate") as drain, \
+                    mock.patch.object(vdiff, "_stop_runner", return_value=("", "")) as stop, \
                     self.assertRaises(vdiff._rvg().QemuStillRunning) as cm:
                 vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "w", timeout=5, rombar_off=False, romfile=None,
                                    stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
                                    arm_dir=arm, flag=Boom())
-            self.assertEqual([k["pid"] for k in cm.exception.children], [4242])
+            self.assertEqual(cm.exception.children, [{"role": "qemu", "pid": 4242, "holds_lock": True}])
             stop.assert_not_called()  # the runner had exited: the already-exited branch ran, nothing was signalled
+            drain.assert_not_called()  # a surviving child may keep the pipe writers open
+            self.assertEqual([pipe.closed for pipe in pipes], [True, True])
 
     def test_rust_module_sha256_mismatch_with_ignored_inputs_is_rejected(self) -> None:
         cfg = {
