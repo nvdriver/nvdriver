@@ -322,3 +322,49 @@ descendant.wait(timeout=6)
         finally:
             signal.signal(signal.SIGINT, prev_int)
             signal.signal(signal.SIGTERM, prev_term)
+
+    def test_restore_handlers_blocks_signals_and_recovers_between_entries(self):
+        from _process_group import _restore_handlers
+
+        prev_int = signal.getsignal(signal.SIGINT)
+        prev_term = signal.getsignal(signal.SIGTERM)
+        term_calls = []
+
+        def custom_term(sig, _frame):
+            term_calls.append(sig)
+
+        def stale_handler(_sig, _frame):
+            return None
+
+        signal.signal(signal.SIGINT, stale_handler)
+        signal.signal(signal.SIGTERM, stale_handler)
+        orig_signal = signal.signal
+        raised_between = False
+
+        def raise_after_first(sig, handler):
+            nonlocal raised_between
+            res = orig_signal(sig, handler)
+            if not raised_between:
+                raised_between = True
+                raise KeyboardInterrupt()
+            return res
+
+        try:
+            with (
+                patch.object(signal, "signal", side_effect=raise_after_first),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                _restore_handlers(
+                    {
+                        signal.SIGINT: signal.default_int_handler,
+                        signal.SIGTERM: custom_term,
+                    }
+                )
+            self.assertTrue(raised_between)
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+            self.assertIs(signal.getsignal(signal.SIGTERM), custom_term)
+            signal.raise_signal(signal.SIGTERM)
+            self.assertEqual(term_calls, [signal.SIGTERM])
+        finally:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)

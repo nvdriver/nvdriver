@@ -9,21 +9,41 @@ import time
 
 
 def _restore_handlers(handlers):
+    items = [
+        (signum, handler)
+        for signum, handler in handlers.items()
+        if handler is not None
+    ]
+    if not items:
+        return
+    # Restore SIGINT last so SIGINT remains deferred while earlier handlers
+    # are restored even on platforms without pthread_sigmask.
+    items = [i for i in items if i[0] != signal.SIGINT] + [
+        i for i in items if i[0] == signal.SIGINT
+    ]
+    prev_mask = None
+    if hasattr(signal, "pthread_sigmask"):
+        prev_mask = signal.pthread_sigmask(
+            signal.SIG_BLOCK, {signum for signum, _ in items}
+        )
     first_exc = None
-    for signum, handler in handlers.items():
-        if handler is None:
-            continue
-        while True:
+    idx = 0
+    try:
+        while idx < len(items):
             try:
+                signum, handler = items[idx]
                 signal.signal(signum, handler)
-                break
+                idx += 1
             except (KeyboardInterrupt, SystemExit) as exc:
                 if first_exc is None:
                     first_exc = exc
             except Exception as exc:
                 if first_exc is None:
                     first_exc = exc
-                break
+                idx += 1
+    finally:
+        if prev_mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
     if first_exc is not None:
         raise first_exc
 
