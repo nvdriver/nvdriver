@@ -4151,32 +4151,49 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 
 		/* Snapshot the display engine exactly as we hand it back, so the
 		 * next driver's alloc timeout can be correlated with what we left
-		 * behind (SOR still clocking, head raster armed, PUT/GET skew). */
-		pr_info("nvidia_rs_modeset: teardown core put=%u get=0x%08x\n",
-			dev->core_put, readl(dev->disp_bar0 + 0x004U));
+		 * behind (SOR still clocking, head raster armed, PUT/GET skew).
+		 * Keep the MMIO reads outside pr_debug() so disabled dynamic-debug
+		 * builds preserve the exact register-read sequence. */
+		{
+			u32 core_get = readl(dev->disp_bar0 + 0x004U);
+
+			pr_debug("nvidia_rs_modeset: teardown core put=%u get=0x%08x\n",
+				dev->core_put, core_get);
+		}
 		for (hh = 0; hh < NV_RS_KMS_MAX_HEADS; hh++) {
 			void __iomem *wctrl = dev->disp_bar0 + 0x10000U +
 					      hh * NV_UDISP_CHANNEL_STRIDE;
 
-			if (dev->win_ready[hh])
-				pr_info("nvidia_rs_modeset: teardown win %u put=%u get=0x%08x\n",
-					hh, dev->win_put[hh], readl(wctrl + 0x004U));
+			if (dev->win_ready[hh]) {
+				u32 win_get = readl(wctrl + 0x004U);
+
+				pr_debug("nvidia_rs_modeset: teardown win %u put=%u get=0x%08x\n",
+					hh, dev->win_put[hh], win_get);
+			}
 		}
-		for (s = 0; s < 4U; s++)
-			pr_info("nvidia_rs_modeset: teardown SOR[%u] ctrl=0x%08x\n", s,
-				readl(dev->disp_bar0 + 0x0300U + s * 0x20U));
+		for (s = 0; s < 4U; s++) {
+			u32 sor_ctrl = readl(dev->disp_bar0 + 0x0300U + s * 0x20U);
+
+			pr_debug("nvidia_rs_modeset: teardown SOR[%u] ctrl=0x%08x\n",
+				s, sor_ctrl);
+		}
 		for (hh = 0; hh < NV_RS_KMS_MAX_HEADS; hh++) {
 			void __iomem *hb = dev->disp_bar0 + 0x2000U + hh * 0x400U;
+			u32 r00 = readl(hb + 0x0000U);
+			u32 r04 = readl(hb + 0x0004U);
+			u32 r08 = readl(hb + 0x0008U);
+			u32 r20 = readl(hb + 0x0020U);
+			u32 r74 = readl(hb + 0x0074U);
 
-			pr_info("nvidia_rs_modeset: teardown head %u r00=0x%08x r04=0x%08x r08=0x%08x r20=0x%08x r74=0x%08x\n",
-				hh, readl(hb + 0x0000U), readl(hb + 0x0004U),
-				readl(hb + 0x0008U), readl(hb + 0x0020U),
-				readl(hb + 0x0074U));
+			pr_debug("nvidia_rs_modeset: teardown head %u r00=0x%08x r04=0x%08x r08=0x%08x r20=0x%08x r74=0x%08x\n",
+				hh, r00, r04, r08, r20, r74);
 		}
 		if (dev->disp_fe && dev->rm_disp_ready) {
-			pr_info("nvidia_rs_modeset: teardown FE pbclient cfg=0x%08x addr=0x%08x\n",
-				readl(dev->disp_fe + 0x10010U),
-				readl(dev->disp_fe + 0x10014U));
+			u32 fe_cfg = readl(dev->disp_fe + 0x10010U);
+			u32 fe_addr = readl(dev->disp_fe + 0x10014U);
+
+			pr_debug("nvidia_rs_modeset: teardown FE pbclient cfg=0x%08x addr=0x%08x\n",
+				fe_cfg, fe_addr);
 		}
 	}
 
@@ -4189,7 +4206,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		struct nv_rs_kms_head_state *hs = &dev->heads[i];
 
-		pr_info("nvidia_rs_modeset: teardown vblank head %d hw=%llu sw=%u enabled=%d\n",
+		pr_debug("nvidia_rs_modeset: teardown vblank head %d hw=%llu sw=%u enabled=%d\n",
 			i,
 			(unsigned long long)atomic64_read(&hs->hw_vblank_seq),
 			hs->vblank_seq,
@@ -4242,25 +4259,31 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			 * scanned out, the stock driver's own core-channel alloc (class 0xc57d)
 			 * fails with NV_ERR_TIMEOUT 0x65.  Channels are allocated with fixed
 			 * pseudo handles, so they can be freed by handle without a descriptor. */
+#define KMS_LOG_CHANNEL_STATUS(status, ...) do { \
+	if (status) \
+		pr_info(__VA_ARGS__); \
+	else \
+		pr_debug(__VA_ARGS__); \
+} while (0)
 			if (detach_pushbuf && dev->rm_disp_ready) {
 				u32 rc;
 
 				rc = nv_rs_modeset_gsp_detach_pushbuf(dev->gpu_id, h_client,
 								      dev->caps.core_channel_class, 0U);
-				pr_info("nvidia_rs_modeset: teardown detach core class=0x%x rc=0x%x\n",
+				KMS_LOG_CHANNEL_STATUS(rc, "nvidia_rs_modeset: teardown detach core class=0x%x rc=0x%x\n",
 					dev->caps.core_channel_class, rc);
 				for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 					if (dev->win_ready[i]) {
 						rc = nv_rs_modeset_gsp_detach_pushbuf(
 							dev->gpu_id, h_client,
 							dev->caps.window_channel_class, (u32)i);
-						pr_info("nvidia_rs_modeset: teardown detach win %d rc=0x%x\n", i, rc);
+						KMS_LOG_CHANNEL_STATUS(rc, "nvidia_rs_modeset: teardown detach win %d rc=0x%x\n", i, rc);
 					}
 					if (dev->cursor_ready[i]) {
 						rc = nv_rs_modeset_gsp_detach_pushbuf(
 							dev->gpu_id, h_client,
 							dev->caps.cursor_channel_class, (u32)i);
-						pr_info("nvidia_rs_modeset: teardown detach cursor %d rc=0x%x\n", i, rc);
+						KMS_LOG_CHANNEL_STATUS(rc, "nvidia_rs_modeset: teardown detach cursor %d rc=0x%x\n", i, rc);
 					}
 				}
 			}
@@ -4271,22 +4294,23 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 					if (dev->cursor_ready[i]) {
 						rc = kms_rm_free_status(h_client, NV_KMS_H_NVDISPLAY,
 									NV_KMS_H_CURSOR_CH_BASE + (u32)i);
-						pr_info("nvidia_rs_modeset: teardown free cursor %d rc=0x%x\n",
+						KMS_LOG_CHANNEL_STATUS(rc, "nvidia_rs_modeset: teardown free cursor %d rc=0x%x\n",
 							i, rc);
 					}
 					if (dev->win_ready[i]) {
 						rc = kms_rm_free_status(h_client, NV_KMS_H_NVDISPLAY,
 								    NV_KMS_H_WIN_CH_BASE + (u32)i);
-						pr_info("nvidia_rs_modeset: teardown free win %d rc=0x%x\n",
+						KMS_LOG_CHANNEL_STATUS(rc, "nvidia_rs_modeset: teardown free win %d rc=0x%x\n",
 							i, rc);
 					}
 				}
 				if (dev->core_ch_ready) {
 					rc = kms_rm_free_status(h_client, NV_KMS_H_NVDISPLAY,
 								NV_KMS_H_CORE_CH);
-					pr_info("nvidia_rs_modeset: teardown free core rc=0x%x\n", rc);
+					KMS_LOG_CHANNEL_STATUS(rc, "nvidia_rs_modeset: teardown free core rc=0x%x\n", rc);
 				}
 			}
+#undef KMS_LOG_CHANNEL_STATUS
 			pending_mask = kms_dp_pending_dsc_mask(dev);
 			if (need_quiesce && dev->hw_channels_ready && dev->caps.disp_class != 0) {
 				/* Free NvDisplay (parent of Core/Window/Cursor channels) before
@@ -4325,10 +4349,14 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 						break;
 					usleep_range(5000, 10000);
 				}
-				pr_info("nvidia_rs_modeset: teardown client free rc=0x%x tries=%u\n",
-					root_st, tries);
 				root_freed = (root_st == 0U ||
 					      root_st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */);
+				if (!root_freed)
+					pr_info("nvidia_rs_modeset: teardown client free rc=0x%x tries=%u\n",
+						root_st, tries);
+				else
+					pr_debug("nvidia_rs_modeset: teardown client free rc=0x%x tries=%u\n",
+						root_st, tries);
 				if (root_freed)
 					unquiesced_mask = 0U;
 				client_freed = root_freed;
@@ -4358,11 +4386,13 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			 * register returns the new value. */
 			(void)readl(dev->disp_fe + 0x10014U);
 			usleep_range(200, 500);
-			pr_info("nvidia_rs_modeset: teardown FE pbclient cfg 0x%08x->0x%08x addr 0x%08x->0x%08x\n",
-				cfg_before,
-				readl(dev->disp_fe + 0x10010U),
-				addr_before,
-				readl(dev->disp_fe + 0x10014U));
+			{
+				u32 cfg_after = readl(dev->disp_fe + 0x10010U);
+				u32 addr_after = readl(dev->disp_fe + 0x10014U);
+
+				pr_debug("nvidia_rs_modeset: teardown FE pbclient cfg 0x%08x->0x%08x addr 0x%08x->0x%08x\n",
+					cfg_before, cfg_after, addr_before, addr_after);
+			}
 		}
 		if (dev->disp_fe) {
 			iounmap(dev->disp_fe);
