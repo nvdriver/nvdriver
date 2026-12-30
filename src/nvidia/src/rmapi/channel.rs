@@ -2400,6 +2400,9 @@ pub struct Channel {
     pub physical: u32,
     /// `bIsContextBound` (KernelChannel+0x28e): set by UVM's `bind_channel_resources`.
     pub context_bound: bool,
+    /// The channel had no `ENGINE_GR0` object when it became [context-bound](Self::context_bound), so
+    /// UVM installed no graphics context. Objects that come or go later do not change that.
+    pub bound_without_graphics: bool,
     /// Physical channel +0x3d8: disables that an enable has not undone yet.
     pub disables: u32,
     /// Physical channel +0x378: bound, enabled, member of the submitted runlist.
@@ -4101,6 +4104,7 @@ impl<A: RmAlloc> Table<A> {
             entries,
             physical,
             context_bound: false,
+            bound_without_graphics: false,
             disables: 0,
             bound: false,
             enabled: false,
@@ -4754,8 +4758,8 @@ impl<A: RmAlloc> Table<A> {
             if external_space
                 && engine.gr_ctx_needs_gr_object(ch_gpu)
                 && self
-                    .channel_info(request.client, request.parent)
-                    .is_some_and(|info| info.context_bound && !info.has_graphics_object)
+                    .channel(request.client, request.parent)
+                    .is_some_and(|channel| channel.bound_without_graphics)
             {
                 return status::INVALID_STATE;
             }
@@ -8058,8 +8062,12 @@ impl<A: RmAlloc> Table<A> {
     /// `bIsContextBound`: `nvGpuOpsBindChannelResources` sets it, `nvGpuOpsStopChannel`
     /// clears it. Returns false when the client has no such channel.
     pub fn set_context_bound(&mut self, client: u32, channel: u32, bound: bool) -> bool {
+        let graphics = self.has_graphics_object(client, channel);
         match self.channel_mut(client, channel) {
             Some(channel) => {
+                if bound != channel.context_bound {
+                    channel.bound_without_graphics = bound && !graphics;
+                }
                 channel.context_bound = bound;
                 true
             }
@@ -8078,6 +8086,7 @@ impl<A: RmAlloc> Table<A> {
         match self.channel_mut(client, channel) {
             Some(channel) => {
                 channel.context_bound = false;
+                channel.bound_without_graphics = false;
                 channel.set_enabled(false);
                 true
             }
@@ -8102,11 +8111,13 @@ impl<A: RmAlloc> Table<A> {
             space: channel.space,
             instance: channel.instance,
             context_bound: channel.context_bound,
-            has_graphics_object: self.objects.iter().flatten().any(|object| {
-                object.client == client
-                    && object.channel == channel.handle
-                    && object.engine == ENGINE_GR0
-            }),
+            has_graphics_object: self.has_graphics_object(client, channel.handle),
+        })
+    }
+
+    fn has_graphics_object(&self, client: u32, channel: u32) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            object.client == client && object.channel == channel && object.engine == ENGINE_GR0
         })
     }
 
@@ -8519,6 +8530,7 @@ mod unit_tests {
                 enable_owed: false,
                 compute_preemption_restore_pending: false,
                 context_bound: false,
+                bound_without_graphics: false,
                 rm_group: 0,
                 retire_pending: false,
                 fault_rc_queued: None,
@@ -8932,6 +8944,7 @@ mod unit_tests {
             enable_owed: false,
             compute_preemption_restore_pending: false,
             context_bound: false,
+            bound_without_graphics: false,
             rm_group: 0,
             retire_pending: false,
             fault_rc_queued: None,
@@ -9242,6 +9255,7 @@ mod unit_tests {
             enable_owed: false,
             compute_preemption_restore_pending: false,
             context_bound: false,
+            bound_without_graphics: false,
             rm_group: 0,
             retire_pending: false,
             fault_rc_queued: None,
@@ -9490,6 +9504,7 @@ mod unit_tests {
                 enable_owed: false,
                 compute_preemption_restore_pending: false,
                 context_bound: false,
+                bound_without_graphics: false,
                 rm_group: 0,
                 retire_pending: false,
                 fault_rc_queued: None,
@@ -9750,6 +9765,7 @@ mod unit_tests {
             enable_owed: false,
             compute_preemption_restore_pending: false,
             context_bound: false,
+            bound_without_graphics: false,
             rm_group: 0,
             retire_pending: false,
             fault_rc_queued: None,
@@ -9838,6 +9854,7 @@ mod unit_tests {
             enable_owed: false,
             compute_preemption_restore_pending: false,
             context_bound: false,
+            bound_without_graphics: false,
             rm_group: 0,
             retire_pending: false,
             fault_rc_queued: None,
@@ -10202,6 +10219,7 @@ mod unit_tests {
             enable_owed: false,
             compute_preemption_restore_pending: false,
             context_bound: false,
+            bound_without_graphics: false,
             rm_group: 0,
             retire_pending: false,
             fault_rc_queued: None,
@@ -10255,6 +10273,7 @@ mod unit_tests {
             enable_owed: false,
             compute_preemption_restore_pending: false,
             context_bound: false,
+            bound_without_graphics: false,
             rm_group: 0,
             retire_pending: false,
             fault_rc_queued: None,
@@ -10391,6 +10410,7 @@ mod unit_tests {
                     enable_owed: false,
                     compute_preemption_restore_pending: false,
                     context_bound: true,
+                    bound_without_graphics: false,
                     rm_group: 0,
                     retire_pending: false,
                     fault_rc_queued: None,
