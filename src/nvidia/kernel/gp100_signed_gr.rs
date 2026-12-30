@@ -880,6 +880,10 @@ pub(super) fn start(
     // A stop posted during the last step must not report a running engine.
     if started.is_ok() {
         if let Err(error) = step_gate(pci) {
+            // The last step already wrote the region, so stop it here and let
+            // `start_failed`/`finish` retry anything that remains while keeping
+            // the stop request as the error.
+            let _ = secure_boot::stop(guard, session.get(), Some(images.unload));
             started = Err(error);
         }
     }
