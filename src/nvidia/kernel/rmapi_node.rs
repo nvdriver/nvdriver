@@ -25984,7 +25984,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                     // and stay refused). The deferred mapper is GSP-RM only, so a pre-GSP
                     // export resolves eagerly, the dynamic window on small-BAR1 boards
                     // through `GpuHybridBar1Ops`. An unestablished window is refused.
-                    let is_gv100 = (&*ptr::addr_of!(LIVE_ENGINES))
+                    // SAFETY: The caller holds `nv_rs_rmapi_lock` (see `# Safety`), which serializes
+                    // all `LIVE_ENGINES` access, so this shared borrow is the only live one.
+                    let is_gv100 = unsafe { &*ptr::addr_of!(LIVE_ENGINES) }
                         .by_gpu(obj.gpu)
                         .is_some_and(|e| {
                             e.arch_mode == crate::rmapi_engine::EngineArchMode::VoltaGv100
