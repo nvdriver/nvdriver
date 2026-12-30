@@ -25,7 +25,7 @@ Existing entries keep their original numbers.
 
 ## UVM
 
-### SD-242 — Retain mappings if STOP_CHANNEL was never submitted
+### SD-1622 — Retain mappings if STOP_CHANNEL was never submitted
 
 - **Stock** NVIDIA 580.178.04 asserts the STOP_CHANNEL and graphics EVICT_CTX results in
   `nv_gpu_ops.c` lines 10960–10988. The UVM wrapper in `nv_uvm_interface.c` lines 1431–1438

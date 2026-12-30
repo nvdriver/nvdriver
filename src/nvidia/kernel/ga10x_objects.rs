@@ -4451,7 +4451,7 @@ pub(crate) fn stop_channel(
             crate::gsp_route::retry_native_drain();
         }
     }
-    // stock divergence SD-242. An ordered EVICT reply can only witness a
+    // stock divergence SD-1622. An ordered EVICT reply can only witness a
     // STOP that was submitted. Otherwise UVM must retain the mappings.
     let outcome = if stop_unsent { ChannelStop::Unconfirmed } else { r.outcome() };
     if outcome == ChannelStop::Unconfirmed {
