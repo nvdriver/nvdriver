@@ -625,21 +625,27 @@ class Hole64Tests(unittest.TestCase):
 
     def test_two_16g_bar1_cards_get_at_least_256g(self) -> None:
         # SeaBIOS does not fit two 16 GiB BAR1s (the P100s) and their bridge windows
-        # in the old 64 GiB per-card floor: two or three cards take 128 GiB each.
+        # in the old 64 GiB per-card floor: two to seven cards take 128 GiB each.
         p100 = [16 << 20, 0, 16 << 30, 0, 32 << 20]
         with tempfile.TemporaryDirectory() as td:
             root = self._sysfs(td, {"0000:0a:00.0": p100, "0000:0b:00.0": p100})
             self.assertEqual(vfio.hole64_gb_for(["0000:0a:00.0", "0000:0b:00.0"], sysfs=root), 256)
 
     def test_floor_by_gpu_count(self) -> None:
-        # Two and three GPUs take 128 GiB each; four to seven keep 64 GiB each; eight keep 512 GiB.
+        # One GPU keeps 64 GiB; two to seven take 128 GiB each (at least 256, at most 512);
+        # eight and more keep 64 GiB each (512 GiB at eight).
         with tempfile.TemporaryDirectory() as td:
             floors = {n: vfio.hole64_gb_for([f"0000:{bus:02x}:00.0" for bus in range(n)], sysfs=td)
                       for n in range(1, 10)}
-        self.assertEqual(floors, {1: 64, 2: 256, 3: 384, 4: 256, 5: 320, 6: 384, 7: 448, 8: 512, 9: 576})
+        self.assertEqual(floors, {1: 64, 2: 256, 3: 384, 4: 512, 5: 512, 6: 512, 7: 512, 8: 512, 9: 576})
         ram_gb = 16
         self.assertLess(4 + ram_gb + floors[8], 1012)
-        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=ram_gb * 1024, hole64_gb=floors[8]), 40)
+        # The hole is aligned to its own size above the RAM, so the guest width follows the
+        # floor: 512 GiB hole + 16 GiB RAM ends at 1024 GiB (40 bits); the 576 GiB floor of
+        # nine GPUs ends at 1152 GiB (41 bits).
+        bits = {n: vfio.required_guest_phys_bits(ram_mb=ram_gb * 1024, hole64_gb=floors[n])
+                for n in range(1, 10)}
+        self.assertEqual(bits, {1: 39, 2: 39, 3: 40, 4: 40, 5: 40, 6: 40, 7: 40, 8: 40, 9: 41})
 
     def test_amd_relocation_needs_41_bits(self) -> None:
         # The hole is aligned to its size and ends at top_gb. At top_gb of 1012 GiB and above, QEMU moves
@@ -666,14 +672,14 @@ class Hole64Tests(unittest.TestCase):
             self.assertFalse(vfio.host_is_amd(cpuinfo=str(Path(td, "missing"))))
 
     def test_default_ram_phys_bits_by_gpu_count(self) -> None:
-        # Default 6 GiB RAM: the hole is aligned to its size. One, two and four GPUs need 39 bits;
-        # three, five to seven and eight need 40 bits (see HostApertureTests).
+        # Default 6 GiB RAM: the hole is aligned to its size. One and two GPUs need 39 bits;
+        # three to eight need 40 bits (see HostApertureTests).
         with tempfile.TemporaryDirectory() as td:
             bits = {n: vfio.required_guest_phys_bits(
                         ram_mb=6144,
                         hole64_gb=vfio.hole64_gb_for([f"0000:{bus:02x}:00.0" for bus in range(n)], sysfs=td))
                     for n in range(1, 9)}
-        self.assertEqual(bits, {1: 39, 2: 39, 3: 40, 4: 39, 5: 40, 6: 40, 7: 40, 8: 40})
+        self.assertEqual(bits, {1: 39, 2: 39, 3: 40, 4: 40, 5: 40, 6: 40, 7: 40, 8: 40})
 
 
 class HostApertureTests(unittest.TestCase):

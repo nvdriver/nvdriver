@@ -3134,12 +3134,14 @@ def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> in
     sum of the GPUs' BAR sizes, rounded up to a power of two, so that each BAR fits at its
     natural alignment. A 128 GiB BAR1 (RTX PRO 6000 Blackwell Server Edition) needs 512 GiB.
 
-    Two or three GPUs get 128 GiB each (256 or 384 GiB): SeaBIOS does not fit two 16 GiB BAR1s
-    and their bridge windows in 64 GiB per card. Four to seven keep 64 GiB per card."""
+    One GPU keeps the 64 GiB floor. Two to seven GPUs take 128 GiB per card, at least 256 and
+    at most 512 GiB: SeaBIOS does not fit two 16 GiB BAR1s and their bridge windows in 64 GiB
+    per card. Eight and more keep 64 GiB per card (512 GiB at eight), because QEMU moves guest
+    RAM to 1 TiB on AMD hosts once the hole would end past ~1012 GiB."""
     count = len(bdfs)
     floor = max(64, 64 * count)
-    if count in (2, 3):
-        floor = max(floor, 128 * count)
+    if 2 <= count <= 7:
+        floor = min(512, max(256, 128 * count))
     total = 0
     for bdf in bdfs:
         try:
