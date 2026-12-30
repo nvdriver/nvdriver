@@ -50461,3 +50461,277 @@ fn subdevice_event_routes_tesla_p4_only_to_os_nonstall() {
         assert_eq!(rc, expect_ce4, "{boot0:#x}/{pci_id:#x}");
     }
 }
+
+/// GP102 (Tesla P40 `10de:1b38` and GTX 1080 Ti `10de:1b06`): attach slot 22 substitutes
+/// `0x9a_0470` (`_nv044321rm`), and `0x2080_012f` reports Disabled (not Enabled) on P40 when
+/// `0x9a_0470` bit 0 is clear even if `0x9a_050c` reads `0x1011` [O][D].
+#[test]
+fn gp102_ecc_status_uses_9a0470_and_reports_p40_disabled() {
+    use crate::gpu::gp100_inforom::Gp100InfoRom;
+    use crate::rmapi::node::ATTACH_ECC_CONTROL;
+    use crate::rmapi::nvml_ctrl::tests::{prom_reader, prom_with_token};
+
+    static EEN: Gp100InfoRom = Gp100InfoRom {
+        found: true,
+        een_valid: true,
+        een_on: Some(false),
+        ..Gp100InfoRom::EMPTY
+    };
+
+    // Attach slot 22 maps to `0x9a_0470` on GP102 and stays `0x9a_050c` on GV100 / GP100.
+    let (p40_node, _, _, _, _) = pre_gsp_caps_node(0x1320_00a1, 0x1b38);
+    assert_eq!(
+        p40_node.gpu_attach_register(0, ATTACH_ECC_CONTROL),
+        Some(0x9a_0470)
+    );
+    let (v100_node, _, _, _, _) = pre_gsp_caps_node(0x1400_00a1, 0x1db5);
+    assert_eq!(
+        v100_node.gpu_attach_register(0, ATTACH_ECC_CONTROL),
+        Some(0x9a_050c)
+    );
+    let (p100_node, _, _, _, _) = pre_gsp_caps_node(0x1300_00a1, 0x15f8);
+    assert_eq!(
+        p100_node.gpu_attach_register(0, ATTACH_ECC_CONTROL),
+        Some(0x9a_050c)
+    );
+
+    // Reuse the shared `nvml_ctrl` BIT `'i'` PROM fixture for open (Tesla P40), closed (1080 Ti),
+    // and absent (v1 info token without ECC gate) gates.
+    let open_prom = prom_with_token(b'i', 2, 0x44, 0x01);
+    let closed_prom = prom_with_token(b'i', 2, 0x44, 0xfe);
+    let missing_prom = prom_with_token(b'i', 1, 0x44, 0x01);
+
+    let read_state = |ctrl_470: u32, prom: &[u8]| {
+        crate::rmapi::nvml_ctrl::read_gp102_ecc_units(ctrl_470, |addr: u64| match addr {
+            0x9a_050c => Some(0x1011),
+            _ => Some(prom_reader(prom)(addr)),
+        })
+        .unwrap()
+    };
+
+    // Tesla P40 with ECC disabled: `0x2080_012f` returns OK with units 3..6 supported=1, enabled=0
+    // and units 0..1 (FBPA/L2) zeroed.
+    let off_state = read_state(0x2000_0020, &open_prom);
+    assert_eq!(off_state.units, Some(false));
+    assert_eq!(off_state.vbios_ecc_capable, Some(Some(true)));
+    let (st_off, reply_off) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.update_ecc_enabled(0x2000_0020);
+            f.apply_gp102_ecc_state(off_state);
+            f.gp100_inforom = Some(&EEN);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_off, 0);
+    for off in [0x00usize, 0x28] {
+        assert_eq!(word(&reply_off, off), 0, "fbpa/l2 off {off:#x}");
+    }
+    for off in [0x78usize, 0xa0, 0xc8, 0xf0] {
+        assert_eq!(word(&reply_off, off), 0x0001_0000, "unit off {off:#x}");
+    }
+
+    // Tesla P40 with ECC enabled (live P40 `0x9a_0470 = 0x2000_0021`, `0x9a_050c = 0x1011`):
+    // `0x2080_012f` returns OK with enabled=1, scrubComplete=1, supported=1.
+    let on_state = read_state(0x2000_0021, &open_prom);
+    assert_eq!(on_state.units, Some(true));
+    assert_eq!(on_state.vbios_ecc_capable, Some(Some(true)));
+    let (st_on, reply_on) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.update_ecc_enabled(0x2000_0021);
+            f.apply_gp102_ecc_state(on_state);
+            f.gp100_inforom = Some(&EEN);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_on, 0);
+    for off in [0x00usize, 0x28, 0x78, 0xa0, 0xc8, 0xf0] {
+        assert_eq!(word(&reply_on, off), 0x0001_0101, "unit on {off:#x}");
+    }
+
+    // Tesla P40 with `0x9a_0470` bit 0 set (`0x2000_0021`) but `0x9a_050c` bit 4 clear (`0x1001`):
+    // stock `_nv044618rm` leaves all ECC units disabled, so `CMD_GPU_ECC_STATUS` reports disabled
+    // units (`enabled=0, scrubComplete=0`) when `EEN` is valid and `NOT_SUPPORTED` without `EEN`.
+    let scrub_clear_state =
+        crate::rmapi::nvml_ctrl::read_gp102_ecc_units(0x2000_0021, |addr| match addr {
+            0x9a_050c => Some(0x1001),
+            _ => panic!("must exit before PROM when 0x9a_050c bit 4 is clear"),
+        })
+        .unwrap();
+    assert_eq!(scrub_clear_state.units, Some(false));
+    assert_eq!(scrub_clear_state.vbios_ecc_capable, None);
+    let (st_sc, reply_sc) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.update_ecc_enabled(0x2000_0021);
+            f.apply_gp102_ecc_state(scrub_clear_state);
+            f.gp100_inforom = Some(&EEN);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_sc, 0);
+    for off in [0x00usize, 0x28] {
+        assert_eq!(word(&reply_sc, off), 0, "scrub-clear fbpa/l2 {off:#x}");
+    }
+    for off in [0x78usize, 0xa0, 0xc8, 0xf0] {
+        assert_eq!(
+            word(&reply_sc, off),
+            0x0001_0000,
+            "scrub-clear unit {off:#x}"
+        );
+    }
+    let (st_sc_no_een, _) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.update_ecc_enabled(0x2000_0021);
+            f.apply_gp102_ecc_state(scrub_clear_state);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_sc_no_een, status::NOT_SUPPORTED.0);
+
+    // GTX 1080 Ti (closed VBIOS gate): `apply_gp102_ecc_state` propagates `Some(false)` from the
+    // PROM gate without any manual `vbios_ecc_capable` override, so `0x2080_012f` returns
+    // `NOT_SUPPORTED` whether `vbios_ecc_capable` started as `None` or stale `Some(true)` and
+    // whether `0x9a_0470` bit 0 is clear or set.
+    for ctrl in [0x2000_0020u32, 0x2000_0021] {
+        let geforce_state = read_state(ctrl, &closed_prom);
+        assert_eq!(geforce_state.units, None, "{ctrl:#x}");
+        assert_eq!(
+            geforce_state.vbios_ecc_capable,
+            Some(Some(false)),
+            "{ctrl:#x}"
+        );
+        // When VBIOS acquisition has not resolved a gate (`None`), a closed PROM gate populates
+        // `vbios_ecc_capable = Some(false)` and keeps `0x2080_012f` at `NOT_SUPPORTED`.
+        let (st_gf, _) = subdevice_control_with(
+            0x1320_00a1,
+            0x1b06,
+            |f| {
+                f.vbios_ecc_capable = None;
+                f.update_ecc_enabled(ctrl);
+                f.apply_gp102_ecc_state(geforce_state);
+                assert_eq!(f.vbios_ecc_capable, Some(false));
+            },
+            CMD_GPU_ECC_STATUS,
+            std::vec![0u8; 1464],
+        );
+        assert_eq!(st_gf, 0x56, "{ctrl:#x}");
+    }
+
+    // Absent VBIOS gate (`Some(None)`) with ECC on (`0x2000_0021`): when no closed gate was
+    // established (e.g., `vbios_ecc_capable == None`), `0x2080_012f` returns OK (`_nv044618rm`
+    // `0x477bb8`); when VBIOS acquisition already resolved a closed gate (e.g., ACPI), an absent
+    // PROM gate preserves `Some(false)` and keeps `0x2080_012f` at `NOT_SUPPORTED`.
+    let absent_on = read_state(0x2000_0021, &missing_prom);
+    assert_eq!(absent_on.units, Some(true));
+    assert_eq!(absent_on.vbios_ecc_capable, Some(None));
+    let (st_abs_on, reply_abs_on) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.vbios_ecc_capable = None;
+            f.update_ecc_enabled(0x2000_0021);
+            f.apply_gp102_ecc_state(absent_on);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_abs_on, 0);
+    assert_eq!(word(&reply_abs_on, 0x00), 0x0001_0101);
+    let (st_abs_acpi_closed, _) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.vbios_ecc_capable = Some(false);
+            f.update_ecc_enabled(0x2000_0021);
+            f.apply_gp102_ecc_state(absent_on);
+            assert_eq!(f.vbios_ecc_capable, Some(false));
+            assert_eq!(f.gv100_ecc_units, None);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_abs_acpi_closed, status::NOT_SUPPORTED.0);
+    // Conflicting resolved closed ACPI gate (`Some(false)`) vs open PROM gate (`open_prom`,
+    // `0x2000_0021`): the resolved ACPI gate takes precedence, keeping `vbios_ecc_capable =
+    // Some(false)`, `gv100_ecc_units = None`, and `CMD_GPU_ECC_STATUS = NOT_SUPPORTED`.
+    let (st_conflict_acpi, _) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.vbios_ecc_capable = Some(false);
+            f.update_ecc_enabled(0x2000_0021);
+            f.apply_gp102_ecc_state(on_state);
+            assert_eq!(f.vbios_ecc_capable, Some(false));
+            assert_eq!(f.gv100_ecc_units, None);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_conflict_acpi, status::NOT_SUPPORTED.0);
+
+    // Absent VBIOS gate with ECC off (`0x2000_0020`) and valid `EEN` still returns `NOT_SUPPORTED`,
+    // matching a closed VBIOS gate (`_nv037353rm` requires an open gate to load `EEN`).
+    let absent_off = read_state(0x2000_0020, &missing_prom);
+    assert_eq!(absent_off.units, None);
+    assert_eq!(absent_off.vbios_ecc_capable, Some(None));
+    let (st_abs_off, _) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.update_ecc_enabled(0x2000_0020);
+            f.apply_gp102_ecc_state(absent_off);
+            f.gp100_inforom = Some(&EEN);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_abs_off, status::NOT_SUPPORTED.0);
+
+    // `disable_ecc=1` (`ecc_report_disabled = true`) suppresses `0x2080_012f` (`NOT_SUPPORTED`)
+    // even when hardware `0x9a_0470` bit 0 is set (`ecc_enabled == true`), valid `EEN` is loaded,
+    // and the VBIOS gate is open — preserving hardware `ecc_enabled` for retired-page selection.
+    let mut preserved_hw_ecc = false;
+    let (st_dis, _) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.update_ecc_enabled(0x2000_0021);
+            f.ecc_report_disabled = true;
+            f.gv100_ecc_units = None;
+            f.gp100_inforom = Some(&EEN);
+            f.vbios_ecc_capable = Some(true);
+            preserved_hw_ecc = f.ecc_enabled;
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert!(preserved_hw_ecc);
+    assert_eq!(st_dis, status::NOT_SUPPORTED.0);
+    // Non-GP102 (GV100) keeps its existing SD-113 `ecc_enabled` fallback when `gv100_ecc_units` is `None`.
+    let (st_v100, reply_v100) = subdevice_control_with(
+        0x1400_00a1,
+        0x1db5,
+        |f| {
+            f.update_ecc_enabled(0x1011);
+            f.ecc_report_disabled = true;
+            f.gv100_ecc_units = None;
+            f.gp100_inforom = Some(&EEN);
+            f.vbios_ecc_capable = Some(true);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_v100, 0);
+    assert_eq!(word(&reply_v100, 0x00), 0x0001_0101);
+}
