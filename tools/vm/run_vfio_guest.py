@@ -3510,6 +3510,13 @@ def run_self_check() -> int:
             "missing kmod resolution",
         )
 
+    # 4b. Stock drm preload: Debian ships drm.ko.xz; the line falls back to it and stays best-effort.
+    _drm_line = stock_drm_preload_line("6.12.0-test")
+    _check("xz -dc /usr/lib/modules/6.12.0-test/kernel/drivers/gpu/drm/drm.ko.xz" in _drm_line
+           and _drm_line.endswith("2>/dev/null || true")
+           and "&&" not in _drm_line.split("{", 1)[0],
+           "stock drm preload falls back to drm.ko.xz")
+
     # 5. Active /dev/nvidia* holder scan: detects holders, tolerates vanishing pids, fails closed on errors.
     with tempfile.TemporaryDirectory() as td:
         proc = Path(td)
