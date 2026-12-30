@@ -6471,3 +6471,15 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a userspace client calls `NV2080_CTRL_CMD_PERF_BOOST` with `ACQUIRE_CUDA` and a finite `1..=3600` s duration and fails with `NV_ERR_NOT_SUPPORTED`.
 - **Code:** `src/nvidia/src/gpu/gp107_boost.rs` (`State::control`).
 - **Status:** open.
+
+## GP102 Tesla P40 LPWR/PG RPC builders and post-GR idle ordering
+
+### SD-4778: Standalone GP102 P40 LPWR/PG RPC module and deferred post-GR idle entry
+
+- **Stock (with source):** 580.178.04 (`nv-kernel.o_binary` `_nv050686rm` `0x8fd3ea..0x8fd423` for `0x0000_d2f0` idle threshold [D], plus the 2026-12-27 Tesla P40 `10de:1b38` VBIOS `86.02.4E.00.01` capture `p40-mclk-mmiotrace-20261227/mmiotrace.txt` `L760119..L761594` for LPWR/PG init, thresholds, and idle masks and `L874154` for PERF `0x13/0x0a` P8 notify [O]; raw 1.38 GB trace kept off-tree) initializes PMU LPWR (`0x06/0x00`, `0x06/0x19`, `0x06/0x13`, `0x06/0x01`, `0x06/0x20`, `0x06/0x02`) and PG (`0x03/0x06`, `0x03/0x09`, `0x03/0x12`) controllers for GR-RPPG (`ctrl 0`, idle mask `0x0124_022c`) and MSCG (`ctrl 4`, init mask `0x000a_44a3`, active mask `0x000a_04a3`) during RM state load, pairing `PERF` state notifications (`0x13/0x0a`, `0xd4` B) with `PG_CTRL_ALLOW`/`DISALLOW` transitions (`0x03/0x04`, `0x03/0x05`).
+- **nvdriver:** `gp10x_lpwr` lands the stock 580.178.04 GP102 P40 LPWR/PG/PERF RPC wire builders, `PG_CTRL_INIT` `statsDmemOffset` parser, and `LpwrGateController` as a standalone `no_std` core module without runtime wiring yet. `LpwrGateController` explicitly defers P8 idle entry and `PG_CTRL_ALLOW` until after GR/FECS/GPCCS, golden image, BLCG/SLCG, CE, events, and MCLK SEQ1 bring-up complete (`mark_gr_ready`), disallows active controllers before any MCLK P0 switch, P0 raise, or teardown, and latches fail-closed on LPWR init failure.
+- **Why:** On live Tesla P40 silicon, issuing P8 idle / `PG_CTRL_ALLOW` during early PMU session start (before GR and MCLK SEQ1 initialization completed) caused bring-up failure, whereas deferring to the first post-GR idle tick restored clean wake/sleep and 0-Xid operation. Landing the pure wire builders and ordering state machine standalone allows independent verification ahead of Pascal PMU runtime wiring.
+- **Stock's likely reason:** stock coordinates LPWR/PG registration across the full RM OBJLPWR/OBJGR/OBJPERF state-load graph so `PG_CTRL_ALLOW` never executes before GR and memory-clock engines are ready.
+- **Suspect it when:** runtime PMU integration attempts to arm LPWR before GR bring-up finishes, or when comparing empty-card idle power before runtime wiring and MSCG residency work are complete.
+- **Code:** `src/nvidia/src/gpu/gp10x_lpwr.rs` (`LpwrGateController`, `build_lpwr_*`, `build_pg_ctrl_*`, `write_perf_state_notify_rpc`).
+- **Status:** open (standalone core module; runtime wiring follows Pascal PMU upstreaming).

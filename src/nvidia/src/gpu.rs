@@ -155,6 +155,7 @@ pub mod gp107_clock_vfe;
 pub mod gp107_clock_vin;
 pub mod gp107_voltage;
 pub mod gp10x_boost3_governor;
+pub mod gp10x_lpwr;
 pub mod gp10x_mclk_p0;
 pub mod gr_fecs_start;
 pub mod gr_global_buffers;
