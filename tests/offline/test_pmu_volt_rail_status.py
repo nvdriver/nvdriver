@@ -149,6 +149,15 @@ def extract_tick(source: str) -> str:
     after = body.index(end, hbm)
     assert not re.search(r"gv100_p0_boost|PmuIo|parts_ptr", body[hbm:after])
     body = body[:hbm] + body[after:]
+    # Tag writes only inside each clock operation, including its failure handling.
+    for phase, start, end in [
+        ("retune", "let gpc_step = p0_state.clamp_notice.retune_with_cap_dirty(", "if gpc_step.report_clamp {"),
+        ("thermal", "p0_state.boost_dirty |=", "st.max_gpc_ndiv = saved_max;"),
+    ]:
+        first = body.index(start)
+        last = body.index(end, first)
+        body = (body[:first] + f'io.registers.clock_phase = "{phase}";\n'
+                + body[first:last] + 'io.registers.clock_phase = "";\n' + body[last:])
     fields = source[source.index("struct TickAux {"):]
     fields = fields[:fields.index("\n}") + 2]
     fields = re.sub(r"    (?:\w*hbm\w*|prev_ecc_\w+|known_subp_dbe|seen_instability_epoch): .*\n", "", fields)

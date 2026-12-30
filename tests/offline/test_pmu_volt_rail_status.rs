@@ -181,6 +181,8 @@ struct Reg {
     p0_register_writes: Vec<u32>,
     /// Each write to the GPC clock, and the rail at that time.
     gpc_writes: Vec<(u16, u32)>,
+    clock_phase: &'static str,
+    phase_writes: Vec<(&'static str, u16, u32)>,
     hbm_celsius: Cell<Option<u8>>,
     hbm_reads: Cell<usize>,
     hbm_delay_ns: Cell<u64>,
@@ -198,6 +200,7 @@ impl RegisterIo for Reg {
             }
         }
         self.temp_reads += usize::from(offset == gv100_p0_boost::THERM_TEMP_C);
+        if offset == nv_rs_core::gpu::registers::PCFG_BASE { return Reg::read32(self, offset); }
         if self.clocks.contains_key(&offset) || matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
             return Reg::read32(self, offset);
         }
@@ -221,7 +224,9 @@ impl RegisterIo for Reg {
             return Ok(());
         }
         if offset == GPC_REQUEST {
-            self.gpc_writes.push(((value >> 4) as u16 & 0x1ff, self.rail_uv()));
+            let write = ((value >> 4) as u16 & 0x1ff, self.rail_uv());
+            self.gpc_writes.push(write);
+            self.phase_writes.push((self.clock_phase, write.0, write.1));
         }
         // Only the PMU moves the rail: a direct write to its PWM is lost.
         if matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
@@ -257,6 +262,8 @@ impl Default for Reg {
             clocks: BTreeMap::new(),
             p0_register_writes: Vec::new(),
             gpc_writes: Vec::new(),
+            clock_phase: "",
+            phase_writes: Vec::new(),
             hbm_celsius: Cell::new(None),
             hbm_reads: Cell::new(0),
             hbm_delay_ns: Cell::new(0),
@@ -6207,6 +6214,7 @@ fn runtime_ask_requires_clean_initial_final_and_reconciled_gets() {
 }
 
 /// Heat lowers an overclock, and ends while the rail evidence is missing (`None`) or too low. The next ordinary
+/// retune leaves GPC alone after a known-rail descent. After a temporary descent on an unknown rail, the power step of the
 /// retune writes the capped clock and keeps it as the ceiling. The clock must still come back.
 #[test]
 fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
@@ -6237,6 +6245,7 @@ fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
                 }
                 None => run.tick_aux.live_volt_uv = None,
             }
+            io.registers.phase_writes.clear();
             io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 50);
             while run.p0_state.restore.as_ref().unwrap().tier != ThermalTier::Full {
                 tick_once(io, &mut run);
@@ -6246,14 +6255,24 @@ fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
             let max = run.p0_state.restore.as_ref().unwrap().max_gpc_ndiv;
             assert_eq!((run.p0_state.boost_dirty, io.registers.gpc_ndiv(), max), (false, 180, 190), "{case}");
             run.p0_state.boost_dirty = true;
-            io.registers.gpc_writes.clear();
+            if rail.is_some() {
+                assert!(io.registers.phase_writes.contains(&("thermal", 172, 750_000)), "{case}");
+                let mut thermal = io.registers.phase_writes.iter().filter(|w| w.0 == "thermal");
+                assert!(thermal.all(|w| w.1 <= 172), "{case}");
+            }
+            io.registers.phase_writes.clear();
             while run.p0_state.boost_dirty {
                 tick_once(io, &mut run);
             }
-            // The retune went down to the capped clock and replaced the saved ceiling. The power step of the same tick
-            // measures the rail and goes up again, within the power ceiling of the hot spell. The target is kept.
+            // Only the unknown-rail row descends in retune. The power step brings it back to a ceiling of 180.
             let max = run.p0_state.restore.as_ref().unwrap().max_gpc_ndiv;
-            assert!(io.registers.gpc_writes.iter().any(|w| w.0 <= 172), "{case}");
+            let mut retune = io.registers.phase_writes.iter().filter(|w| w.0 == "retune").peekable();
+            if rail.is_some() {
+                assert!(retune.next().is_none(), "{case}");
+            } else {
+                assert!(retune.peek().is_some(), "{case}");
+                assert!(retune.all(|w| w.1 <= 172), "{case}");
+            }
             assert_eq!((io.registers.gpc_ndiv(), max, run.tick_aux.last_target_gpc), (180, 180, 190), "{case}");
             io.copy_out_power = vec![(0, 100_000)];
             if silent_s != 0 {
