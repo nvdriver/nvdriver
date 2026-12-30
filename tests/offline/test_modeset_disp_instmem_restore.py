@@ -24,8 +24,42 @@ class ModesetDispInstmemRestoreTests(unittest.TestCase):
     def setUp(self) -> None:
         self.source = MODESET_C.read_text(encoding="utf-8")
 
+    def teardown_slice(self) -> str:
+        # This branch splits the heavy teardown out of kms_put_device_locked
+        # (kms_teardown_display_hw_locked); the FE save/clear, the channel
+        # detach and free, and the client free live there, not inline in the
+        # put.  The signature spans two lines, and other retained-session
+        # helpers follow the function, so the slice is brace-balanced from
+        # the definition itself.
+        source = self.source
+        start = -1
+        where = 0
+        # Skip the forward declaration near the removal callback: the
+        # definition's signature is followed by an opening brace.
+        while True:
+            start = source.find("static void kms_teardown_display_hw_locked(", where)
+            if start < 0:
+                break
+            sig_end = source.find(")", start)
+            if source[sig_end + 1:sig_end + 3] == "\n{":
+                break
+            where = start + 1
+        self.assertGreater(start, 0, "teardown function not found")
+        i = source.find("{", start)
+        depth, k = 0, i
+        while k < len(source):
+            if source[k] == "{":
+                depth += 1
+            elif source[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    return source[start:k + 1]
+            k += 1
+        self.fail("teardown function does not balance")
+        return ""
+
     def test_teardown_saves_before_clearing(self) -> None:
-        put_fn = extract_function(self.source, "static void kms_put_device_locked(")
+        put_fn = self.teardown_slice()
         save_pos = put_fn.find("kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before)")
         clear_pos = put_fn.find("writel(0U, dev->disp_fe + 0x10010U)")
         self.assertGreater(save_pos, 0, "teardown must keep the pointer it is about to clear")
@@ -54,7 +88,7 @@ class ModesetDispInstmemRestoreTests(unittest.TestCase):
         self.assertIn("if (cfg == 0U)\n\t\treturn;", fn)
 
     def test_teardown_clears_fe_after_rm_free_and_before_dma_free(self) -> None:
-        put_fn = extract_function(self.source, "static void kms_put_device_locked(")
+        put_fn = self.teardown_slice()
         detach_pos = put_fn.find("nv_rs_modeset_gsp_detach_pushbuf(")
         rm_free_pos = put_fn.find("kms_rm_free_status(h_client, 0, h_client)")
         save_pos = put_fn.find("kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before)")
@@ -65,6 +99,38 @@ class ModesetDispInstmemRestoreTests(unittest.TestCase):
         self.assertGreater(save_pos, rm_free_pos, "FE_PBCLIENT must stay live through detach and RmFree")
         self.assertGreater(clear_pos, save_pos)
         self.assertGreater(dma_free_pos, clear_pos, "FE_PBCLIENT must stop before pushbuffer DMA is freed")
+
+    def test_retained_records_carry_the_live_client_identity(self) -> None:
+        # A record published by final close after removal must store the
+        # preserved effective identity: dev->h_client is already 0 on that
+        # path, and identity 0 can never be confirmed by RM (the core
+        # release-by-client scan ignores client zero), so the record would
+        # wait for a GPU-stop verdict instead of a client confirmation.
+        put_fn = self.teardown_slice()
+        effective_pos = put_fn.find("u32 effective_client = h_client ? h_client : dev->unconfirmed_client_on_remove;")
+        assign_pos = put_fn.find("ret->h_client = effective_client;")
+        self.assertGreater(effective_pos, 0, "effective identity computation not found in teardown")
+        self.assertGreater(assign_pos, effective_pos, "the retained record must store the effective identity")
+        self.assertNotIn("ret->h_client = h_client;", put_fn,
+                         "the record must never store the cleared dev->h_client")
+
+    def test_notifier_parks_before_the_retained_record_publishes(self) -> None:
+        # The notify_pb park must precede the record's publication: an opener
+        # racing past the removal mark can confirm the client and release the
+        # record at any moment after publication, and its release-by-client
+        # scan must find the notifier already parked or the notifier outlives
+        # the only record that can free it. The park must also follow the
+        # retained-session retry, whose confirmation decides park-vs-free.
+        put_fn = self.teardown_slice()
+        retry_pos = put_fn.find("root_freed = kms_retire_retained_sessions(dev->gpu_id, true,")
+        park_pos = put_fn.find("kms_dma_release(&dev->notify_pb, dev->gpu_id, effective_client, root_freed)")
+        publish_pos = put_fn.find("list_add_tail(&ret->link, &nv_rs_retained_session_list)")
+        self.assertGreater(retry_pos, 0, "retained-session retry not found in teardown")
+        self.assertGreater(park_pos, retry_pos, "the park must reflect the post-retry confirmation state")
+        self.assertGreater(publish_pos, 0, "record publication not found in teardown")
+        self.assertLess(park_pos, publish_pos, "the notifier must park before the record is published")
+        self.assertNotIn("kms_dma_release(&dev->notify_pb, dev->gpu_id, client_h, client_freed)", put_fn,
+                         "the park must not use the stale pre-retry snapshot")
 
     def test_saved_pointer_persists_in_core_module_across_modeset_reload(self) -> None:
         exports = EXPORTS_C.read_text(encoding="utf-8")

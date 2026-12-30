@@ -66,7 +66,14 @@ class ModesetCoreNotifierBindTests(unittest.TestCase):
         # kms_core_update_sync() relies on it: no notifier, no hw_channels_ready.
         self.assertEqual(re.findall(r"core_init_ok = (\w+)", init_fn), ["false", "nvdisp_pb_wait_idle"])
         self.assertLess(init_fn.index("if (dev->notify_ready && dev->disp_bar0 &&"), not_c9_pos)
-        self.assertEqual(re.findall(r"hw_channels_ready = (\w+);", source), ["core_init_ok", "false"])
+        # The synchronous removal teardown (kms_teardown_display_hw_locked) clears
+        # hw_channels_ready in both its client and clientless branches, so the
+        # source carries three clears besides the init assignment; only the
+        # init may ever promote it.
+        self.assertEqual(
+            re.findall(r"hw_channels_ready = (\w+);", source),
+            ["core_init_ok"] + ["false"] * 3,
+        )
 
 
 if __name__ == "__main__":
