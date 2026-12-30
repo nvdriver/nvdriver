@@ -3365,7 +3365,16 @@ impl LiveEngine {
         servicer.pgraph_fifo_restore_pending = self.pgraph_fifo_restore_pending;
         if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             if (init_mask & PMC_BIT_HUB) != 0 {
-                let _ = self.write32(PFB_NISO_INTR_EN_SET, GV100_HUB_NON_REPLAYABLE_INTR_MASK);
+                if self
+                    .write32(PFB_NISO_INTR_EN_SET, GV100_HUB_NON_REPLAYABLE_INTR_MASK)
+                    .is_err()
+                {
+                    servicer.active_mask &= !PMC_BIT_HUB;
+                    servicer.stuck_mask |= PMC_BIT_HUB;
+                    *outcome = ServiceOutcome::default();
+                    outcome.error_source_mask = PMC_BIT_HUB;
+                    return (servicer, false);
+                }
             } else {
                 let _ = self.write32(PFB_NISO_INTR_EN_CLEAR, GV100_HUB_NON_REPLAYABLE_INTR_MASK);
             }
@@ -37491,5 +37500,27 @@ mod tests {
         assert!(!servicer.pgraph_fifo_restore_pending);
         assert!(!eng.pgraph_fifo_restore_pending);
         assert!(mock.with(|m| m.reg_writes.contains(&(0x40_0500, 1))));
+    }
+
+    #[test]
+    fn probe_pgraph_only_servicer_propagates_gv100_hub_niso_enable_error() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x1002;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.irq_ctx_slot = 0;
+
+        mock.with(|m| {
+            m.fail_reg_writes.push(u64::from(PFB_NISO_INTR_EN_SET));
+            m.reg_writes.clear();
+        });
+        let mut outcome = ServiceOutcome::default();
+        let (servicer, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
+        assert!(!drained);
+        assert_eq!(servicer.active_mask & PMC_BIT_HUB, 0);
+        assert_ne!(servicer.stuck_mask & PMC_BIT_HUB, 0);
+        assert_eq!(outcome.error_source_mask, PMC_BIT_HUB);
     }
 }
