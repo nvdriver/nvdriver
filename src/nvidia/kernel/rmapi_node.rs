@@ -13040,8 +13040,8 @@ fn aer_retry_until<T>(deadline_ns: u64, mut attempt: impl FnMut() -> Option<T>) 
     }
 }
 
-/// Finishes the retained CPU-RM teardown after reset, while AER still owns
-/// admission and PCI Bus Master remains disabled.
+/// Finishes retained CPU-RM teardown while AER owns admission. Bus Master is
+/// off at entry and on success, with a temporary window for MMU flushes.
 ///
 /// # Safety
 /// The PCI callback owns a live lease, verified BAR0 and cleared Bus Master.
