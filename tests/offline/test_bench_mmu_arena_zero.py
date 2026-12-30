@@ -84,21 +84,27 @@ worker.wait()
        while time.monotonic()<ready_deadline:
         if pid_file.exists():
          break
+        if proc.poll() is not None:
+         raise AssertionError(
+          f'git worktree add exited with {proc.returncode} before writing worker.pid'
+         )
         time.sleep(0.02)
        else:
         raise AssertionError('post-checkout hook did not write worker.pid before timeout started')
       except BaseException:
-       try:
-        os.killpg(proc.pid,signal.SIGKILL)
-       except ProcessLookupError:
-        pass
+       if proc.returncode is None:
+        try:
+         os.killpg(proc.pid,signal.SIGKILL)
+        except ProcessLookupError:
+         pass
        for stream in (proc.stdin,proc.stdout,proc.stderr):
         if stream is not None:
          stream.close()
-       try:
-        proc.wait(timeout=5)
-       except subprocess.TimeoutExpired:
-        pass
+       if proc.returncode is None:
+        try:
+         proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+         pass
        raise
      return proc
     pid=None
