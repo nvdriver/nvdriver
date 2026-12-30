@@ -714,14 +714,17 @@ class HostApertureTests(unittest.TestCase):
     def test_three_gpus_need_40_bits_at_default_ram(self) -> None:
         # Three GPUs at default 6 GiB RAM: 384 GiB hole aligned to 384, ending at 768 GiB, so 40 bits.
         # A 39-bit DMAR refuses it; a 40-bit DMAR (MGAW field 39) accepts it.
-        with tempfile.TemporaryDirectory() as sysfs, tempfile.TemporaryDirectory() as cls:
+        # Each _dmar() call builds its own dmar0/, so the 39- and 40-bit apertures need their own trees.
+        with tempfile.TemporaryDirectory() as sysfs, contextlib.ExitStack() as stack:
+            cls39 = stack.enter_context(tempfile.TemporaryDirectory())
+            cls40 = stack.enter_context(tempfile.TemporaryDirectory())
             bits = vfio.required_guest_phys_bits(
                 ram_mb=6144,
                 hole64_gb=vfio.hole64_gb_for([f"0000:{bus:02x}:00.0" for bus in range(3)], sysfs=sysfs))
             self.assertEqual(bits, 40)
             with self.assertRaisesRegex(RuntimeError, "40-bit.*39-bit"):
-                vfio.check_host_aperture(bits, sys_class=self._dmar(cls, ["d2008c40660462"]))
-            vfio.check_host_aperture(bits, sys_class=self._dmar(cls, ["d2008c40670462"]))
+                vfio.check_host_aperture(bits, sys_class=self._dmar(cls39, ["d2008c40660462"]))
+            vfio.check_host_aperture(bits, sys_class=self._dmar(cls40, ["d2008c40670462"]))
 
     def test_intel_single_gpu_944g_ram_passes_40_bit_aperture(self) -> None:
         # One GPU, 944 GiB RAM, 64 GiB hole: 40 bits on Intel. A 40-bit DMAR (MGAW field 39) accepts it.
