@@ -1398,9 +1398,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(offset) = status_offset(escape, top.len()) else {
             return true;
         };
-        word(top, offset) == 0
-            || server::control_info(word(top, 8))
-                .is_some_and(|method| method.flags & server::RMCTRL_COPYOUT_ON_ERROR != 0)
+        word(top, offset) == 0 || server::control_copies_out_on_error(word(top, 8))
     }
 
     /// Stock 580.178.04 TU102 and AD102 return the cleared GET_CAPS header despite
@@ -1830,6 +1828,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // The legacy shares of a channel group, by its GPU. Read here: `rollback` holds the engine.
+        let group = self.classes.channels.group(src_client, src_handle);
+        let shares =
+            channel::legacy_share_count(group.map_or(0, |group| engine.max_subcontexts(group.gpu)));
         let obj = match self.server.commit_dup(validated, &mut dst_handle) {
             Ok(obj) => obj,
             Err(st) => return st,
@@ -1896,7 +1898,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return st;
         }
         if src_entry.kind == Kind::ChannelGroup {
-            let st = self.copy_channel_group(src_client, src_handle, &obj, same_device);
+            let st = self.copy_channel_group(src_client, src_handle, &obj, same_device, shares);
             if st != status::OK {
                 rollback(self);
                 return st;
@@ -1911,7 +1913,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`): `copy` refers to the same group, with its own
-    /// internal children. After a failure the caller frees `copy`, and with it what is made here.
+    /// internal children. After a failure the caller frees `copy`, and with it what is made here. `shares`: how many
+    /// legacy shares a handle has on the group's chip.
     #[inline(never)]
     fn copy_channel_group(
         &mut self,
@@ -1919,6 +1922,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         copy: &server::ObjectRef,
         same_device: bool,
+        shares: usize,
     ) -> NvStatus {
         let Some(source) = self.classes.channels.group(client, handle) else {
             return status::INVALID_STATE;
@@ -1928,8 +1932,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::NOT_SUPPORTED;
         }
         // Stock copies the two legacy shares too, and one that the client freed is not there. So no copy
-        // makes its own shares with an id that a share of the client took.
-        if source.legacy_shares.is_some_and(|own| own.contains(&0)) {
+        // makes its own shares with an id that a share of the client took. An ASYNC share that the chip does not have
+        // is not missing: "Some chips won't have an ASYNC kctxshare" (kernel_channel_group_api.c, 580.178.04).
+        let mut own = source.legacy_shares.into_iter().flatten().take(shares);
+        if own.any(|share| share == 0) {
             return status::OBJECT_NOT_FOUND;
         }
         let mut children = [0; 2];

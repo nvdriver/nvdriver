@@ -14568,6 +14568,21 @@ impl Engine for LiveEngine {
         !self.arch_mode.is_legacy_8b_runlist()
     }
 
+    fn mmu_v1_chip(&self, _gpu: u32) -> Option<ChipId> {
+        match self.arch_mode {
+            EngineArchMode::Maxwell(chip) => Some(chip),
+            _ => None,
+        }
+    }
+
+    fn max_subcontexts(&self, _gpu: u32) -> u32 {
+        let chip = match self.arch_mode {
+            EngineArchMode::Maxwell(chip) | EngineArchMode::Pascal(chip) => Some(chip),
+            EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => None,
+        };
+        nv_rs_core::rmapi::channel::max_subcontexts_for_chip(chip)
+    }
+
     fn default_page_dir(&mut self, _gpu: u32) -> Option<u64> {
         self.ensure_rm_default_pdb()
     }
@@ -18701,6 +18716,17 @@ impl Engine for LiveEnginePool {
     fn services_replayable_faults(&mut self, gpu: u32) -> bool {
         self.by_gpu_mut(gpu)
             .is_none_or(|e| e.services_replayable_faults(gpu))
+    }
+
+    fn mmu_v1_chip(&self, gpu: u32) -> Option<ChipId> {
+        self.by_gpu(gpu).and_then(|e| e.mmu_v1_chip(gpu))
+    }
+
+    fn max_subcontexts(&self, gpu: u32) -> u32 {
+        self.by_gpu(gpu).map_or(
+            nv_rs_core::rmapi::channel::MAX_SUBCONTEXTS,
+            |e| e.max_subcontexts(gpu),
+        )
     }
 
     fn method_buffers_alloc(&mut self, gpu: u32, group: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
@@ -41807,5 +41833,25 @@ mod tests {
         assert_eq!(servicer.active_mask & PMC_BIT_HUB, 0);
         assert_ne!(servicer.stuck_mask & PMC_BIT_HUB, 0);
         assert_eq!(outcome.error_source_mask, PMC_BIT_HUB);
+    }
+
+    #[test]
+    fn engine_mmu_v1_chip_and_subcontext_limits_match_stock() {
+        let cases = [
+            (EngineArchMode::Maxwell(ChipId::Gm107), Some(ChipId::Gm107), 1),
+            (EngineArchMode::Maxwell(ChipId::Gm108), Some(ChipId::Gm108), 1),
+            (EngineArchMode::Maxwell(ChipId::Gm200), Some(ChipId::Gm200), 2),
+            (EngineArchMode::Maxwell(ChipId::Gm204), Some(ChipId::Gm204), 2),
+            (EngineArchMode::Maxwell(ChipId::Gm206), Some(ChipId::Gm206), 2),
+            (EngineArchMode::Pascal(ChipId::Gp100), None, 2),
+            (EngineArchMode::Pascal(ChipId::Gp106), None, 2),
+            (EngineArchMode::VoltaGv100, None, nv_rs_core::rmapi::channel::MAX_SUBCONTEXTS),
+        ];
+        for (mode, want_chip, want_limit) in cases {
+            let mut engine = LiveEngine::new();
+            engine.arch_mode = mode;
+            assert_eq!(Engine::mmu_v1_chip(&engine, 0), want_chip, "{mode:?}");
+            assert_eq!(Engine::max_subcontexts(&engine, 0), want_limit, "{mode:?}");
+        }
     }
 }

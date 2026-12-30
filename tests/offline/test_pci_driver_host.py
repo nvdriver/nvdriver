@@ -353,6 +353,8 @@ struct nv_rs_gpu_owner {
     struct nv_rs_pci *lease;
     u32 chip_id;
     const char *worker_state;
+    u64 bar1_bytes;
+    bool bar1_verified;
     bool aer_recovering;
     bool diag_locked;
     bool diagnostic_only;
@@ -595,6 +597,10 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable)
     pci->bm_enabled = enable;
     return 0;
 }
+int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *pci)
+{
+    return nv_rs_pci_bus_master(pci, true);
+}
 static int mock_pm_holds_retire_calls = 0;
 void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *pci) { (void)pci; mock_pm_holds_retire_calls++; }
 static int mock_flr_ret = 0;
@@ -689,6 +695,13 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned in
     return mock_worker_stop_ok;
 }
 void nv_rs_open_trace(const char *where) { (void)where; }
+int nv_rs_gpu_owner_read_bar1_static_bytes(const struct nv_rs_gpu_owner *o, u64 *bytes)
+{
+    if (!o->bar1_verified)
+        return -ENODATA;
+    *bytes = o->bar1_bytes;
+    return 0;
+}
 bool nv_rs_runtime_engines(void) { return true; }
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}
@@ -965,6 +978,7 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_acpi_unreg_calls == 1 && mock_owner_remove_calls == 1 && mock_lease.refcount == 0);
     assert_binding_attr(&pdev, mock_registered_driver, "chip_id", NULL);
     assert_binding_attr(&pdev, mock_registered_driver, "worker_state", NULL);
+    assert_binding_attr(&pdev, mock_registered_driver, "bar1_static_bytes", NULL);
     mock_owner_reg_open_ret = 0;
 
     /* Healthy probe */
@@ -977,6 +991,12 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert_binding_attr(&pdev, mock_registered_driver, "resume_count", "0\n");
     assert_binding_attr(&pdev, mock_registered_driver, "aer_recovering", "0\n");
     assert_binding_attr(&pdev, mock_registered_driver, "worker_state", "stopped\n");
+    assert_binding_attr_result(&pdev, mock_registered_driver, "bar1_static_bytes", NULL, -ENODATA);
+    mock_owner.bar1_verified = true;
+    assert_binding_attr(&pdev, mock_registered_driver, "bar1_static_bytes", "0\n");
+    mock_owner.bar1_bytes = 1ULL << 34;
+    assert_binding_attr(&pdev, mock_registered_driver, "bar1_static_bytes", "17179869184\n");
+    mock_owner.bar1_verified = false;
     pdev.driver = mock_registered_driver;
 
     /* SR-IOV configure validation & enable/disable */

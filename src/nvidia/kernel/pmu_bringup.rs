@@ -630,6 +630,9 @@ struct Persist {
     /// the PMU took this session's groups; cleared again by `cleanup` and by a PMU halt.
     #[cfg(not(nv_rs_edu_guest))]
     status_shape: Option<(u32, u16)>,
+    /// This session's uploaded ROM identifies the two labelled PCIe inputs.
+    #[cfg(not(nv_rs_edu_guest))]
+    pcie_input_rails: bool,
     /// Every built request since the first group got a complete and regular reply (`pmu_send_built`).
     #[cfg(not(nv_rs_edu_guest))]
     replies_clean: bool,
@@ -737,6 +740,7 @@ impl Persist {
                 (&raw mut (*place).nvdec_pending).write(false);
                 (&raw mut (*place).volt_pacing).write(pmu_volt::VoltAskPacing::new());
                 (&raw mut (*place).status_shape).write(None);
+                (&raw mut (*place).pcie_input_rails).write(false);
                 (&raw mut (*place).replies_clean).write(false);
                 (&raw mut (*place).power_pacing).write(Default::default());
                 (&raw mut (*place).input_limits).write(Default::default());
@@ -5311,9 +5315,12 @@ struct TickAux {
 #[repr(u32)]
 enum HwmonChannel {
     Hbm,
+    Power,
     Die,
     Hotspot,
     MaxAlarm,
+    PcieSlot,
+    PcieExt,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5321,6 +5328,14 @@ impl HwmonChannel {
     fn publish(self, gpu_id: u32, id: u64, acquired_ns: u64, sample: Option<impl Into<i64>>) {
         if id != 0 {
             nv_rs_hwmon_worker_update(gpu_id, self, id, acquired_ns, sample.is_some(), sample.map_or(0, Into::into));
+        }
+    }
+
+    fn pcie(rail: nv_rs_core::gpu::gv100_pmu_tables::PcieInputRail) -> Self {
+        use nv_rs_core::gpu::gv100_pmu_tables::PcieInputRail;
+        match rail {
+            PcieInputRail::Slot => Self::PcieSlot,
+            PcieInputRail::External => Self::PcieExt,
         }
     }
 }
@@ -6894,6 +6909,7 @@ fn cleanup(
         let persist = parts.persist.as_ptr();
         drop((*persist).pmu_vbios.take());
         (*persist).status_shape = None;
+        (*persist).pcie_input_rails = false;
         (*persist).volt_groups_loaded = None;
         (*persist).volt_standard_loaded = false;
         (*persist).clk_groups_loaded = false;
@@ -7592,6 +7608,54 @@ fn pmu_power_read_blocked(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
     })
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn publish_hwmon_power(gpu_id: u32, acquisition: u64, acquired_ns: u64, power_mw: Option<u32>) {
+    // COPY_OUT can distinguish a measured zero from an unreadable record.
+    let sample =
+        power_mw.filter(|&mw| mw == 0 || nv_rs_core::gpu::thermal_power::is_valid_power_mw(mw));
+    HwmonChannel::Power.publish(gpu_id, acquisition, acquired_ns, sample);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn begin_hwmon_pcie_inputs(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> [u64; 2] {
+    use gv100_pmu_tables::PcieInputRail;
+
+    if !*field!(io, pcie_input_rails) {
+        return [0; 2];
+    }
+    PcieInputRail::ALL.map(|rail| nv_rs_hwmon_worker_begin(gpu_id, HwmonChannel::pcie(rail)))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn publish_hwmon_pcie_inputs(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    acquisitions: [u64; 2],
+    acquired_ns: u64,
+    copy_out_ok: bool,
+) {
+    use gv100_pmu_tables::PcieInputRail;
+
+    for (rail, acquisition) in PcieInputRail::ALL.into_iter().zip(acquisitions) {
+        if acquisition == 0 {
+            continue;
+        }
+        let mw = if copy_out_ok {
+            rail.decode_mw(|offset| {
+                let mut word = [0u8; 4];
+                io.surface_at(offset, word.len())
+                    .and_then(|at| io.bar2_read_bytes(at, &mut word))
+                    .ok()?;
+                Some(nv_rs_core::le::idx::u32(&word, 0))
+            })
+        } else {
+            None
+        };
+        HwmonChannel::pcie(rail).publish(gpu_id, acquisition, acquired_ns, mw);
+    }
+}
+
 /// One live board-power read (mW) for the monitor tick. None until the PMU took this
 /// session's groups.
 ///
@@ -7611,16 +7675,19 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         return None;
     }
     let retry = field!(io, power_pacing).has_failed() && !field!(io, power_pacing).is_cut();
+    // SAFETY: The locked registers retain a live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let blocked = pmu_power_read_blocked(io);
     if let (true, Some((_, cpuctl))) = (retry, blocked) {
         // Not recorded: the wait does not grow, and the first due tick after the late reply reads. But
         // the PMU can have halted since the last try.
-        // SAFETY: the locked GPU registers provide the live PCI token.
-        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         pmu_handle_halted_cpuctl(io, gpu_id, cpuctl);
         return None;
     }
-    let full_ns = crate::clock::LinuxClock.monotonic_ns() + (TICK_PMU_US - 100_000) * 1000;
+    let acquisition = nv_rs_hwmon_worker_begin(gpu_id, HwmonChannel::Power);
+    let pcie_acquisitions = begin_hwmon_pcie_inputs(io, gpu_id);
+    let acquired_ns = crate::clock::LinuxClock.monotonic_ns();
+    let full_ns = acquired_ns + (TICK_PMU_US - 100_000) * 1000;
     let cut_short = field!(io, budget).is_some_and(|budget| budget.spent(full_ns));
     let (mut st, cpuctl) = if let Some(blocked) = blocked {
         blocked
@@ -7630,7 +7697,8 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         (0x8000_00c0, 0)
     };
     let mut unread = 0;
-    let record = if st == 0 && cpuctl & 0x10 == 0 {
+    let copy_out_ok = st == 0 && cpuctl & 0x10 == 0;
+    let record = if copy_out_ok {
         pmu_power_record(io, mask).map_err(|err| (st, unread) = (err.0, 1)).ok()
     } else {
         None
@@ -7648,20 +7716,25 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     } else {
         field!(io, power_pacing).record(now_ns, record.is_some());
     }
-    if record.is_none() {
+    let halted = if record.is_none() {
         if st == pmu_fbq::TIMEOUT.0 {
             // A voltage request later in this tick would block this thread a second time.
             field!(io, volt_pacing).record(now_ns, false);
         }
-        // SAFETY: the locked GPU registers provide the live PCI token.
-        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         if !retry && !cut {
             // SAFETY: the logger consumes only scalar values.
             unsafe { nv_rs_pmu_power_log(gpu_id, 8, st, cpuctl, unread) };
         }
-        pmu_handle_halted_cpuctl(io, gpu_id, cpuctl);
+        pmu_handle_halted_cpuctl(io, gpu_id, cpuctl)
+    } else {
+        false
+    };
+    let power_mw = record.map(|(mw, _)| mw);
+    if !halted {
+        publish_hwmon_power(gpu_id, acquisition, acquired_ns, power_mw);
+        publish_hwmon_pcie_inputs(io, gpu_id, pcie_acquisitions, acquired_ns, copy_out_ok);
     }
-    record.map(|(mw, _)| mw)
+    power_mw
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -7864,6 +7937,8 @@ fn runtime_pmu_power_upload_groups(io: &mut PmuIo<'_, '_>) -> Option<(u32, u16, 
     let saved = *field!(io, budget);
     *field!(io, budget) = None;
     let res = pmu_upload_groups_sequence(io, gpu_id, &vb);
+    *field!(io, pcie_input_rails) = !field!(io, transport).has_failed()
+        && res.is_some_and(|(mask, _, _)| gv100_pmu_tables::verified_pcie_input_rails(&vb, mask));
     *field!(io, budget) = saved;
     res
 }
@@ -8049,7 +8124,15 @@ fn pmu_handle_halted_cpuctl(io: &mut PmuIo<'_, '_>, gpu_id: u32, cpuctl: u32) ->
     *field!(io, clk_groups_loaded) = false;
     *field!(io, perf_loaded) = false;
     *field!(io, clock_notice) = None;
-    field!(io, power_pacing).record(crate::clock::LinuxClock.monotonic_ns(), false);
+    let now_ns = crate::clock::LinuxClock.monotonic_ns();
+    field!(io, power_pacing).record(now_ns, false);
+    // Another PMU request may detect the halt after a good COPY_OUT. Since
+    // status_shape is gone, no later power tick will clear the cached value.
+    let acquisition = nv_rs_hwmon_worker_begin(gpu_id, HwmonChannel::Power);
+    publish_hwmon_power(gpu_id, acquisition, now_ns, None);
+    let pcie_acquisitions = begin_hwmon_pcie_inputs(io, gpu_id);
+    *field!(io, pcie_input_rails) = false;
+    publish_hwmon_pcie_inputs(io, gpu_id, pcie_acquisitions, now_ns, false);
     true
 }
 

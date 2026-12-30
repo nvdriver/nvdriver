@@ -6229,8 +6229,9 @@ pub fn pmgr_pwr_monitor_info(params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x2080a613 `_nv058590rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS`, 16916 bytes):
-/// Reports live board power draw in milliwatts and accumulated energy in millijoules
-/// (`stock divergence SD-3278`).
+/// Reports live board power in milliwatts and writes `energy_mj` into both energy tuples.
+/// On GV100 and physical Maxwell/Pascal, the caller supplies a worker-lifetime estimate
+/// from power samples (`stock divergence SD-3278`). The RM layout has no estimate flag.
 #[inline(never)]
 pub fn pmgr_pwr_monitor_status_with_energy(
     power_mw: u32,

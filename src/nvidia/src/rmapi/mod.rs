@@ -57,6 +57,7 @@ pub mod power_log;
 pub mod prom_copy;
 pub mod providers;
 pub mod r620_translate;
+pub(crate) mod resource_lookup;
 pub mod rusd;
 pub mod server;
 pub mod slab;

@@ -8095,6 +8095,12 @@ mod recovery_tests {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct Gv100RuntimeFacts {
+    pub(crate) thermal_limits: Option<nv_rs_core::rmapi::nvml_ctrl::Gv100HwmonLimits>,
+    pub(crate) bar1_static_bytes: Option<u64>,
+}
+
 /// # Safety
 /// `pci` is a live PCI handle. Caller holds the RM API lock and may take the node lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -8103,12 +8109,13 @@ pub(crate) unsafe fn activate_runtime(
     main_ctx_size: u64,
     bar1_base: u64,
     bar1_bytes: u64,
+    initial_bar1_verified: bool,
     use_dynamic_bar1: bool,
     vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
     bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
-) -> Result<Option<nv_rs_core::rmapi::nvml_ctrl::Gv100HwmonLimits>, i32> {
+) -> Result<Gv100RuntimeFacts, i32> {
     // SAFETY: Caller holds the RM API lock, which keeps the node and PCI registration live.
     // The guard serializes node and engine access and is dropped before BAR1 publication.
     unsafe {
@@ -8162,20 +8169,33 @@ pub(crate) unsafe fn activate_runtime(
         } else {
             bar1_bytes
         };
+        let bar1_static_bytes = engines.by_gpu(gpu_id).and_then(|engine| {
+            if use_dynamic_bar1 && engine.has_dynamic_bar1() {
+                // This GV100 runtime left the root sparse before setting up
+                // dynamic BAR1. No static identity mapping was installed.
+                Some(0)
+            } else if initial_bar1_verified && engine.bar1_identity_base != 0 {
+                // The extension is set only after its own successful invalidate.
+                Some(engine.bar1_ext_bytes.max(engine.bar1_identity_bytes))
+            } else {
+                None
+            }
+        });
         drop(node_guard);
         if dynamic_bar1 {
             mark_dyn_bar1_ready(gpu_id, static_end);
         } else if static_end != 0 {
             mark_bar1_static_ready(gpu_id, static_end);
         }
-        finish_runtime_activation(
+        let thermal_limits = finish_runtime_activation(
             node_ptr,
             pci,
             gpu_id,
             clamped_vram,
             (pma_base, pma_limit),
             nvlink_ready,
-        )
+        )?;
+        Ok(Gv100RuntimeFacts { thermal_limits, bar1_static_bytes })
     }
 }
 

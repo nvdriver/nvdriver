@@ -163,6 +163,13 @@ impl HwmonSample {
         true
     }
 
+    /// Drop shunt telemetry from a decoded sample, keeping board power and the other channels.
+    pub fn drop_pin_telemetry(&mut self) {
+        self.valid_mask &= !VALID_PIN_TELEMETRY;
+        self.pin_valid_mask = 0;
+        self.pin_time_valid = 0;
+    }
+
     /// Builds a field-masked snapshot containing ONLY measurements that actually
     /// arrived from a live poll. Unavailable (`None`) fields keep their `valid_mask`
     /// bit cleared so `/sys/class/hwmon` returns `-ENODATA` instead of publishing

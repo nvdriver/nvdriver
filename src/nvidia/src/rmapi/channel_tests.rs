@@ -98,6 +98,10 @@ pub(super) struct RecordingEngine {
     pub no_replayable_faults: bool,
     /// Result of `native_space_pdb` for a native explicit VA space (None: not supported).
     pub native_pdb: Option<u64>,
+    /// Maxwell MMU v1 chip (`None` for Pascal/Volta MMU v2).
+    pub mmu_v1_chip: Option<crate::gpu::legacy_hal::chip::ChipId>,
+    /// Per-chip subcontext limit (`1` GM10x, `2` GM20x–GP10x, `64` GV100+).
+    pub max_subcontexts: u32,
     pascal_pool: Option<u64>,
     default_pdb: Option<u64>,
     ce2_runlist: Option<u32>,
@@ -162,6 +166,8 @@ impl Default for RecordingEngine {
             dummy: None,
             no_replayable_faults: false,
             native_pdb: None,
+            mmu_v1_chip: None,
+            max_subcontexts: channel::MAX_SUBCONTEXTS,
             pascal_pool: None,
             default_pdb: None,
             ce2_runlist: None,
@@ -304,6 +310,12 @@ impl Engine for RecordingEngine {
     }
     fn services_replayable_faults(&mut self, _: u32) -> bool {
         !self.no_replayable_faults
+    }
+    fn mmu_v1_chip(&self, _: u32) -> Option<crate::gpu::legacy_hal::chip::ChipId> {
+        self.mmu_v1_chip
+    }
+    fn max_subcontexts(&self, _: u32) -> u32 {
+        self.max_subcontexts
     }
     fn instance_begin(&mut self, _: u32, instance: Instance, phase: Phase) -> NvStatus {
         self.log
@@ -2024,6 +2036,224 @@ fn channel_without_serviced_replayable_faults_has_no_fault_replay_bits() {
     assert_eq!(
         world.engine.word(block, 0x2a0 + 16 * 0x3f),
         Some(0xfdf6_4c00)
+    );
+}
+
+#[test]
+fn maxwell_gm107_writes_v1_pdb_skips_subcontext_table_and_uses_limit_1() {
+    let mut world = World::new();
+    world.engine.mmu_v1_chip = Some(crate::gpu::legacy_hal::chip::ChipId::Gm107);
+    world.engine.max_subcontexts = 1;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(NOTIFIER, SPACE, channel::ENGINE_GR0),
+            )
+            .0,
+        0
+    );
+    // Stock GM107 (`_nv040325rm`, limit 1): ASYNC share on an empty group succeeds with VEID 0.
+    let (st, reply) = world.alloc(
+        TSG,
+        SHARE,
+        channel::CLASS_SHARE,
+        &share_params(SPACE, channel::SHARE_ASYNC, 0),
+    );
+    assert_eq!(st, 0);
+    assert_eq!(u32::from_le_bytes(reply[8..12].try_into().unwrap()), 0);
+    // A second share in the same group exhausts the 1-subcontext heap (`NO_MEMORY`).
+    const SHARE_EXTRA: u32 = 0x5c00_0098;
+    assert_eq!(
+        world
+            .alloc(
+                TSG,
+                SHARE_EXTRA,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, channel::SHARE_SYNC, 0),
+            )
+            .0,
+        status::NO_MEMORY.0
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let block = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    // GM107 `_nv040835rm`: no PDB_VER2, no bit 11, no fault replay, 40-bit VA limit at 0x208.
+    assert_eq!(world.engine.word(block, 0x200), Some(0xfdf6_4000));
+    assert_eq!(world.engine.word(block, 0x204), Some(0x7));
+    assert_eq!(world.engine.word(block, 0x208), Some(0xffff_ffff));
+    assert_eq!(world.engine.word(block, 0x20c), Some(0xff));
+    // Volta SCG subcontext table (0x298..0x6a0) stays untouched.
+    assert!(
+        !world
+            .engine
+            .words
+            .keys()
+            .any(|&(addr, off)| addr == block && (0x298..0x6a0).contains(&off)),
+        "MMU v1 channel must not write Volta subcontext table"
+    );
+
+    // Legacy mode on GM107 (`kchangrpapiSetLegacyMode`, limit 1): creates SYNC share only;
+    // an ASYNC channel fails OBJECT_NOT_FOUND while the group stays in legacy mode, and a SYNC
+    // channel succeeds on it afterwards.
+    const TSG_LEG: u32 = 0x5c00_0099;
+    const CH_ASYNC: u32 = 0x5c00_009a;
+    const CH_SYNC: u32 = 0x5c00_009b;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_LEG,
+                channel::CLASS_GROUP,
+                &group_params(NOTIFIER, SPACE, channel::ENGINE_GR0),
+            )
+            .0,
+        0
+    );
+    let mut async_legacy = ChannelParams::workload(1, NOTIFIER, 0);
+    async_legacy.flags = (1 << 28) | (1 << 4);
+    assert_eq!(
+        world.channel(TSG_LEG, CH_ASYNC, &async_legacy).0,
+        status::OBJECT_NOT_FOUND.0
+    );
+    // Only the SYNC share's id is taken, and there is no second one for a share of the client.
+    let table = &world.node.classes.channels;
+    let group = table.group(world.client, TSG_LEG).unwrap();
+    assert!(group.legacy && group.subcontexts == 1);
+    let params = share_params(SPACE, channel::SHARE_ASYNC, 0);
+    assert_eq!(
+        world
+            .alloc(TSG_LEG, SHARE_EXTRA, channel::CLASS_SHARE, &params)
+            .0,
+        status::NO_MEMORY.0
+    );
+    assert_eq!(
+        world
+            .channel(TSG_LEG, CH_SYNC, &ChannelParams::workload(2, NOTIFIER, 0))
+            .0,
+        0
+    );
+}
+
+#[test]
+fn maxwell_gm200_uses_limit_2_bit11_and_rejects_oversized_pdb_without_leaks() {
+    let mut world = World::new();
+    world.engine.mmu_v1_chip = Some(crate::gpu::legacy_hal::chip::ChipId::Gm200);
+    world.engine.max_subcontexts = 2;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(NOTIFIER, 0, channel::ENGINE_GR0),
+            )
+            .0,
+        0
+    );
+    // Stock GM200 (`_nv040327rm`, limit 2): ASYNC gets VEID 1, SYNC gets VEID 0, third fails NO_MEMORY.
+    let (st_a, reply_a) = world.alloc(
+        TSG,
+        SHARE,
+        channel::CLASS_SHARE,
+        &share_params(SPACE, channel::SHARE_ASYNC, 0),
+    );
+    assert_eq!(st_a, 0);
+    assert_eq!(u32::from_le_bytes(reply_a[8..12].try_into().unwrap()), 1);
+    const SHARE_SYNC: u32 = 0x5c00_009c;
+    const SHARE_THIRD: u32 = 0x5c00_009d;
+    let (st_s, reply_s) = world.alloc(
+        TSG,
+        SHARE_SYNC,
+        channel::CLASS_SHARE,
+        &share_params(SPACE, channel::SHARE_SYNC, 0),
+    );
+    assert_eq!(st_s, 0);
+    assert_eq!(u32::from_le_bytes(reply_s[8..12].try_into().unwrap()), 0);
+    assert_eq!(
+        world
+            .alloc(
+                TSG,
+                SHARE_THIRD,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, channel::SHARE_ASYNC, 0),
+            )
+            .0,
+        status::NO_MEMORY.0
+    );
+    // GM200 `_nv040836rm`: 64 KiB VAS sets bit 11 (0x800).
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let block = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(world.engine.word(block, 0x200), Some(0xfdf6_4800));
+    assert_eq!(world.engine.word(block, 0x204), Some(0x7));
+
+    // Register a >= 40-bit PDB and confirm channel alloc rejects cleanly without leaking.
+    const CH_BAD: u32 = 0x5c00_009e;
+    assert_eq!(
+        world.node.classes.set_page_directory(
+            world.client,
+            SPACE,
+            Some(PageDir {
+                address: 1u64 << 40,
+                entries: 4,
+                sysmem: false,
+            }),
+        ),
+        status::OK
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(
+                TSG,
+                CH_BAD,
+                &ChannelParams::workload(1, NOTIFIER, SHARE_SYNC)
+            )
+            .0,
+        status::INVALID_ADDRESS.0
+    );
+    let log = world.engine.take();
+    let allocs = log
+        .iter()
+        .filter(|l| l.starts_with("instance-alloc"))
+        .count();
+    let frees = log
+        .iter()
+        .filter(|l| l.starts_with("instance-free"))
+        .count();
+    assert_eq!(
+        allocs, frees,
+        "oversized PDB failure must free instance block: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|l| l.starts_with("begin ")),
+        "oversized PDB must reject before instance_begin: {log:?}"
     );
 }
 

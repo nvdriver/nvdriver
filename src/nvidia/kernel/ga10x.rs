@@ -2967,11 +2967,7 @@ impl Ga10xGpu {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
         let b = self.scratch(h + len).map_err(|e| (e, false))?;
-        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| (EINVAL, false));
-        w(b, 0, client)?;
-        w(b, 4, object)?;
-        w(b, 8, cmd)?;
-        w(b, 16, len as u32)?;
+        rm_control_header(b, client, object, cmd, len as u32, 0)?;
         fw::copy(&mut b[h..], params);
         Ok(h + len)
     }
@@ -3252,10 +3248,7 @@ impl Ga10xGpu {
     ) -> Result<(u32, Option<&[u8]>), (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
         let b = self.scratch(h + len).map_err(|e| (e, false))?;
-        fw::wr32(b, 0, client).map_err(|_| (EINVAL, false))?;
-        fw::wr32(b, 4, object).map_err(|_| (EINVAL, false))?;
-        fw::wr32(b, 8, cmd).map_err(|_| (EINVAL, false))?;
-        fw::wr32(b, 16, len as u32).map_err(|_| (EINVAL, false))?;
+        rm_control_header(b, client, object, cmd, len as u32, 0)?;
         if let Err(st) = fill(&mut b[h..h + len]) {
             return Ok((st, None));
         }
@@ -3471,11 +3464,8 @@ impl Ga10xGpu {
         let b = self
             .scratch(h + len)
             .map_err(|e| (SubdevCtrlErr::Transport, e as u32))?;
-        fw::wr32(b, 0, client).map_err(|_| (SubdevCtrlErr::Transport, 0))?;
-        fw::wr32(b, 4, object).map_err(|_| (SubdevCtrlErr::Transport, 0))?;
-        fw::wr32(b, 8, cmd).map_err(|_| (SubdevCtrlErr::Transport, 0))?;
-        fw::wr32(b, 16, len as u32).map_err(|_| (SubdevCtrlErr::Transport, 0))?;
-        fw::wr32(b, 20, flags).map_err(|_| (SubdevCtrlErr::Transport, 0))?;
+        rm_control_header(b, client, object, cmd, len as u32, flags)
+            .map_err(|_| (SubdevCtrlErr::Transport, 0))?;
         fill(&mut b[h..h + len]);
         let (res, n) = self
             .rpc_scratch(function::GSP_RM_CONTROL, h + len)
@@ -8745,6 +8735,15 @@ pub(crate) fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
     matches!(r, Ok(TIMEOUT) | Err((_, true)))
 }
 
+/// Writes the `rpc_gsp_rm_control_v03_00` request header, `rmapiRpcFlags` (+0x14) included, into zeroed `b`.
+fn rm_control_header(b: &mut [u8], client: u32, object: u32, cmd: u32, len: u32, extra_flags: u32) -> Result<(), (i32, bool)> {
+    let flags = extra_flags | fw::control_rpc_flags(cmd);
+    for (o, v) in [(0, client), (4, object), (8, cmd), (16, len), (20, flags)] {
+        fw::wr32(b, o, v).map_err(|_| (EINVAL, false))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
     if res != 0 {
         return Some(res);
@@ -9448,6 +9447,36 @@ mod tests {
         let mut params = [0; 8];
         assert_eq!(rm_control_reply(0, &reply, 0x2080_0a48, &mut params, ControlHeader::Optional), Ok((0x40, false)));
         assert_eq!(params, [0; 8]);
+    }
+
+    #[test]
+    fn control_request_asks_for_error_output_of_copyout_on_error_controls() {
+        ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let id = 0x0007_0a02;
+            with_test_control_gpu(id, gsp, || {
+                let g = get(id).unwrap();
+                let (client, object) = (0xc1d0_0001, 0xcaf0_0002);
+                for (cmd, len, flags) in [(0x0073_1343, 28, 1), (0x0073_1341, 48, 1), (0x0073_1360, 24, 0)] {
+                    let params = &[0xa5; 48][..len];
+                    let n = g.rm_control_request(client, object, cmd, params).unwrap();
+                    assert_eq!(n, 40 + len);
+                    // SAFETY: the fixture owns SCRATCH_BYTES and the checked request fits in it.
+                    let b = unsafe { core::slice::from_raw_parts(g.scratch, n) };
+                    let header = core::array::from_fn(|i| fw::rd32(b, 4 * i).unwrap());
+                    assert_eq!(header, [client, object, cmd, 0, len as u32, flags, 0, 0, 0, 0], "{cmd:#x}");
+                    assert_eq!(&b[40..], params);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn control_header_keeps_serialization_and_copyout_bits() {
+        let mut b = [0; RM_CONTROL_HEADER_BYTES];
+        for (cmd, flags) in [(0x402c_0105, 2), (0x0073_1343, 3)] {
+            rm_control_header(&mut b, 1, 2, cmd, 0, 2).unwrap();
+            assert_eq!(fw::rd32(&b, 20), Ok(flags));
+        }
     }
 
     #[test]

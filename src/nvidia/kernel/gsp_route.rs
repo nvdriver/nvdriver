@@ -6264,6 +6264,7 @@ fn forward_r620_resized_gsp(
     let gsp_status = r.map(|(st, _)| st).ok();
     let mut r620_pwr_rails = None;
     let mut r620_therm_map = None;
+    let mut mirrored = None;
     let st = match fw::route_control_reply(r) {
         Some(Ok(v580)) => {
             if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
@@ -6297,7 +6298,7 @@ fn forward_r620_resized_gsp(
                     mirror_volt_rail,
                     &mut sample,
                 ) {
-                    crate::rmapi_node::publish_hwmon_sample(gpu_id, &sample);
+                    mirrored = Some(sample);
                 }
             }
             st
@@ -6314,6 +6315,14 @@ fn forward_r620_resized_gsp(
             ST_NOT_SUPPORTED
         }
     };
+    // The reply borrows `g` until the match ends. Polling may have resumed while GET_STATUS
+    // was outstanding, so recheck the rail bindings before publishing the shunts.
+    if let Some(mut sample) = mirrored {
+        if shunts.0.is_some() && g.hwmon_pwr_rails_for_mirror().is_none() {
+            sample.drop_pin_telemetry();
+        }
+        crate::rmapi_node::publish_hwmon_sample(gpu_id, &sample);
+    }
     if let Some((mask, rails)) = r620_pwr_rails {
         g.record_hwmon_pwr_rails(mask, rails);
     }
