@@ -2243,6 +2243,8 @@ static void test_pin_publication_delay(void)
           "expired pins-only mirror preserves fresh voltage");
     CHECK(read_power() == -ENODATA, "pins-only mirrors did not refresh board power");
 
+    /* Let the 2000 ms refresh interval elapse since the poll above. */
+    mock_jiffies += 1000;
     /* The poll's board reading predates its independent shunt measurement. */
     mock_set_hwmon_poll_ms(2000);
     mock_sample.valid_mask |= NV_RS_HWMON_VALID_POWER;
