@@ -3503,6 +3503,26 @@ impl LiveEngine {
         };
     }
 
+    /// Records the outcome of a live-TSG RC teardown for the engine-wide repeating
+    /// `PFIFO_INTR_SCHED_ERROR` policy. Confirmed teardowns latch `PendingConfirmedClear`
+    /// only when the recovered runlist confirms hardware TSG preemption
+    /// (`runlist_confirms_preempt`) or this recovery just drained the last previously
+    /// unconfirmed channel on the GPU (`drained_prior_unconfirmed`); a skipped-preempt
+    /// video runlist (1..=5) with no prior unconfirmed state leaves the policy untouched
+    /// so it neither clears an active PFIFO quarantine prematurely nor wedges `ClearOnRefresh`
+    /// into `Preserve`.
+    #[inline]
+    pub fn note_pfifo_sched_teardown_outcome(
+        &mut self,
+        teardown_confirmed: bool,
+        runlist_confirms_preempt: bool,
+        drained_prior_unconfirmed: bool,
+    ) {
+        if !teardown_confirmed || runlist_confirms_preempt || drained_prior_unconfirmed {
+            self.note_pfifo_sched_teardown_result(teardown_confirmed);
+        }
+    }
+
     /// Records a channel-miss recovery (no live TSG matched): preserves any active
     /// repeating `PFIFO_INTR_SCHED_ERROR` streak / breaker quarantine unless an
     /// earlier confirmed teardown is still awaiting its deferred/retried rebuild.
@@ -42195,6 +42215,39 @@ mod tests {
             assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
             assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
             assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
+
+            // 8. A skipped-preempt video runlist (1..=5) with no prior unconfirmed
+            //    channel must neither clear an active `Preserve` quarantine nor wedge
+            //    `ClearOnRefresh` into `Preserve`, while draining a prior unconfirmed
+            //    channel still latches `PendingConfirmedClear`.
+            eng.note_pfifo_sched_teardown_outcome(true, false, false);
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::ClearOnRefresh
+            );
+            eng.irq_servicer = seeded;
+            if let Some(ctx) = eng.live_irq_ctx() {
+                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
+            }
+            eng.note_pfifo_sched_teardown_result(false);
+            eng.note_pfifo_sched_teardown_outcome(true, false, false);
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::Preserve
+            );
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
+            eng.note_pfifo_sched_teardown_outcome(true, false, true);
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::PendingConfirmedClear
+            );
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            assert_eq!(eng.irq_servicer.stuck_mask, 0);
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::ClearOnRefresh
+            );
         });
     }
 

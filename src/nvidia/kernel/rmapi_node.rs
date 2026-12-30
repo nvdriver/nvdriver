@@ -14452,6 +14452,8 @@ unsafe fn rc_recover_fault_inner(
                         true
                     };
                     eng.rc_shared_gr_capture_vetoed = pre_clear_vetoed;
+                    let had_unconfirmed_before =
+                        node.classes.channels.has_unconfirmed_recovery(gpu_id);
                     let res_with_conf = node
                         .classes
                         .channels
@@ -14468,6 +14470,10 @@ unsafe fn rc_recover_fault_inner(
                             && !node.classes.channels.has_unconfirmed_recovery(gpu_id);
                     let res =
                         res_with_conf.map(|(chid, gid, rl, written, _)| (chid, gid, rl, written));
+                    let runlist_confirms_preempt = res.is_some_and(|(_, _, rl, _)| {
+                        use nv_rs_core::rmapi::channel::Engine;
+                        eng.confirms_preempt(gpu_id, rl)
+                    });
                     let cancel_mmu = !deferred
                         && !mmu_already_cancelled
                         && xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
@@ -14488,8 +14494,13 @@ unsafe fn rc_recover_fault_inner(
                     };
                     // Preserve repeating PFIFO SCHED_ERROR streak / quarantine until TSG
                     // preemption, runlist removal, and channel unbind are all confirmed;
-                    // latch a pending confirmed clearance once teardown is confirmed.
-                    eng.note_pfifo_sched_teardown_result(teardown_confirmed);
+                    // skipped-preempt video runlists (1..=5) without prior unconfirmed
+                    // state leave the policy unchanged.
+                    eng.note_pfifo_sched_teardown_outcome(
+                        teardown_confirmed,
+                        runlist_confirms_preempt,
+                        had_unconfirmed_before,
+                    );
                     if !diag.3 {
                         refresh_ok = if irq_quiesced {
                             eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults)
