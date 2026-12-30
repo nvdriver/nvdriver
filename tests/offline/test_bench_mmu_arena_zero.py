@@ -15,9 +15,32 @@ try:
 except ImportError:
  from git_isolation import fixture_env
 
-spec=importlib.util.spec_from_file_location('bench',Path(__file__).resolve().parents[2]/'tools/bench_mmu_arena_zero.py')
+SCRIPT=Path(__file__).resolve().parents[2]/'tools/bench_mmu_arena_zero.py'
+spec=importlib.util.spec_from_file_location('bench',SCRIPT)
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
 class ReviewRegressionTests(unittest.TestCase):
+ def _assert_pid_stopped(self,pid,label,timeout=2.0):
+  pid_int=int(pid)
+  deadline=time.monotonic()+timeout
+  while time.monotonic()<deadline:
+   try:
+    os.kill(pid_int,0)
+   except ProcessLookupError:
+    return True
+   except PermissionError:
+    pass
+   else:
+    try:
+     stat=Path(f'/proc/{pid_int}/stat').read_text(encoding='utf-8')
+    except (FileNotFoundError,ProcessLookupError):
+     return True
+    rparen=stat.rfind(')')
+    if rparen!=-1:
+     fields=stat[rparen+2:].split()
+     if fields and fields[0] in ('Z','X','x'):
+      return True
+   time.sleep(0.02)
+  self.fail(f'{label} {pid_int} survived')
  def test_failed_build_removes_only_its_baseline_worktree(self):
   def record_git(cmd, **kwargs):
    if cmd[2] == 'add':
@@ -122,18 +145,7 @@ worker.wait()
      self.assertFalse(workspace.exists())
      self.assertNotIn(os.fsencode(workspace),git('worktree','list','--porcelain').stdout)
      pid=pid_file.read_text().strip()
-     deadline=time.monotonic()+1
-     while time.monotonic()<deadline:
-      probe=subprocess.run(['ps','-o','stat=','-p',pid],capture_output=True,text=True,timeout=1)
-      state=probe.stdout.strip()
-      if probe.stderr.strip() or probe.returncode not in (0,1):
-       self.fail(f'ps probe failed (rc={probe.returncode}): {probe.stderr.strip()}')
-      if (probe.returncode==1 and not state) or (probe.returncode==0 and state.startswith('Z')):
-       confirmed_gone=True
-       break
-      time.sleep(0.01)
-     else:
-      self.fail(f'descendant {pid} survived timeout')
+     confirmed_gone=self._assert_pid_stopped(pid,'descendant')
     finally:
      if not confirmed_gone:
       if pid is None and pid_file.exists():
@@ -185,6 +197,77 @@ worker.wait()
      self.assertIn(str(workspace/'baseline'),stderr.getvalue())
     else:
      self.assertIn(str(workspace/'baseline'),str(raised.exception))
+ def test_sigterm_during_build_stops_detached_child_group(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   pid_file=Path(tmp)/'pids'
+   tmp_pid=Path(tmp)/'pids.tmp'
+   fake_cargo=Path(tmp)/'fake_cargo.py'
+   fake_cargo.write_text(
+    'import os, subprocess, sys\n'
+    'from pathlib import Path\n'
+    'worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+    f'Path({str(tmp_pid)!r}).write_text(f"{{os.getpid()}} {{worker.pid}}\\n")\n'
+    f'os.replace({str(tmp_pid)!r}, {str(pid_file)!r})\n'
+    'worker.wait()\n',
+    encoding='utf-8',
+   )
+   runner=(
+    'import importlib.util, signal, sys\n'
+    'signal.signal(signal.SIGTERM, signal.SIG_DFL)\n'
+    f'spec = importlib.util.spec_from_file_location("bench", {str(SCRIPT)!r})\n'
+    'mod = importlib.util.module_from_spec(spec)\n'
+    'spec.loader.exec_module(mod)\n'
+    f'mod._run_cargo_build([sys.executable, {str(fake_cargo)!r}], None)\n'
+   )
+   proc=subprocess.Popen(
+    [sys.executable,'-c',runner],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    start_new_session=True,
+   )
+   pids=[]
+   stopped=set()
+   try:
+    ready_deadline=time.monotonic()+5.0
+    while time.monotonic()<ready_deadline:
+     if pid_file.exists():
+      break
+     if proc.poll() is not None:
+      _,stderr=proc.communicate(timeout=2)
+      self.fail(f'runner exited early with {proc.returncode}: {stderr}')
+     time.sleep(0.02)
+    else:
+     self.fail('fake cargo did not write pids before timeout')
+    pids=[int(p) for p in pid_file.read_text(encoding='utf-8').split()]
+    self.assertEqual(len(pids),2)
+    os.killpg(proc.pid,signal.SIGTERM)
+    _,stderr=proc.communicate(timeout=5)
+    self.assertEqual(proc.returncode,128+signal.SIGTERM,stderr)
+    for pid in pids:
+     self._assert_pid_stopped(pid,'build group pid')
+     stopped.add(pid)
+   finally:
+    if proc.returncode is None:
+     try:
+      os.killpg(proc.pid,signal.SIGKILL)
+     except ProcessLookupError:
+      pass
+     try:
+      proc.communicate(timeout=5)
+     except subprocess.TimeoutExpired:
+      pass
+    for stream in (proc.stdout,proc.stderr):
+     if stream is not None:
+      stream.close()
+    if not pids and pid_file.exists():
+     pids=[int(p) for p in pid_file.read_text(encoding='utf-8').split() if p.isdigit()]
+    for pid in pids:
+     if pid not in stopped:
+      try:
+       os.kill(pid,signal.SIGKILL)
+      except ProcessLookupError:
+       pass
  def test_counts(self):
   self.assertEqual(mod.validated_counts({(64,4096,1)}),(64,4096,1))
   for counts in [set(),{(1,1,1),(2,1,1)}]:
