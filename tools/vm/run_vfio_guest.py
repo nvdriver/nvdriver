@@ -3175,17 +3175,27 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64, amd_hos
     host DMAR aperture, while expanding automatically for large multi-GPU guests (e.g.
     8 GPUs -> 512 GiB PCI hole + 16 GiB RAM -> 40 bits / 1024 GiB).
     QEMU moves guest RAM to 1 TiB on AMD hosts once the hole ends at or past 1012 GiB, so
-    on an AMD host (`amd_host`) such a guest needs 41 bits. Intel hosts do not get that floor."""
+    on an AMD host (`amd_host`) the width is computed from the relocated layout: RAM at
+    [1 TiB, 1 TiB + RAM) with the hole aligned above it. That ends at 2048 GiB for a 512 GiB
+    hole with 16 GiB RAM (41 bits) and past 2 TiB for 1280 GiB RAM with a 64 GiB hole
+    (42 bits). Intel hosts do not get that relocation."""
     ram_gb = (max(0, ram_mb) + 1023) // 1024
     hole = max(0, hole64_gb)
     if hole > 0:
         # QEMU aligns the 64-bit PCI hole above guest RAM + 4 GiB low MMIO.
         hole_base = ((ram_gb + 4 + hole - 1) // hole) * hole
         top_gb = hole_base + hole
+        if amd_host and top_gb >= 1012:
+            # QEMU moves guest RAM to 1 TiB on AMD hosts once the hole ends at or past
+            # 1012 GiB: RAM sits at [1 TiB, 1 TiB + ram_gb) and the hole is aligned above
+            # it, so recompute the top instead of clamping to a fixed width.
+            hole_base = ((1024 + ram_gb + 4 + hole - 1) // hole) * hole
+            top_gb = hole_base + hole
     else:
         top_gb = max(1, ram_gb + 4)
     bits = 30 + (top_gb - 1).bit_length()
-    if amd_host and top_gb >= 1012:
+    if amd_host and hole == 0 and top_gb >= 1012:
+        # No hole to relocate, but keep the previous AMD floor for very large RAM guests.
         bits = max(bits, 41)
     return max(DEFAULT_PHYS_BITS_LIMIT, bits)
 

@@ -649,10 +649,18 @@ class Hole64Tests(unittest.TestCase):
 
     def test_amd_relocation_needs_41_bits(self) -> None:
         # The hole is aligned to its size and ends at top_gb. At top_gb of 1012 GiB and above, QEMU moves
-        # RAM to 1 TiB on AMD hosts, so the guest needs 41 bits. A 512 GiB hole with 16 GiB RAM ends at 1024.
+        # RAM to 1 TiB on AMD hosts, so the width is recomputed from the relocated layout: RAM at
+        # [1 TiB, 1 TiB + RAM) with the hole aligned above it. A 512 GiB hole with 16 GiB RAM relocates
+        # to end at 2048 GiB: 41 bits.
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=16 * 1024, hole64_gb=512, amd_host=True), 41)
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=256, amd_host=True), 41)
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=300 * 1024, hole64_gb=256, amd_host=True), 40)
+
+    def test_amd_relocation_past_2tib_needs_42_bits(self) -> None:
+        # 1280 GiB RAM + 64 GiB hole on AMD: the pre-relocation hole ends at 1408 GiB (41 bits),
+        # but QEMU moves guest RAM to 1 TiB, so the hole is aligned above 1024 + 1280 + 4 GiB
+        # and ends at 2432 GiB, past 2 TiB: 42 bits, not a clamp to 41.
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=1280 * 1024, hole64_gb=64, amd_host=True), 42)
 
     def test_41_bits_is_amd_only(self) -> None:
         # Intel hosts keep the computed width at the same RAM and hole that AMD raises to 41 bits.
