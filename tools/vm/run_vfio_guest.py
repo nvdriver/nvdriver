@@ -3806,6 +3806,12 @@ def run_self_check() -> int:
             "missing kmod resolution",
         )
 
+    # 4b. PCI hole floor: one GPU keeps 64 GiB; two or more take the larger of 256 and 128 per card.
+    with tempfile.TemporaryDirectory() as td:
+        _check(hole64_gb_for(["0000:0a:00.0"], sysfs=td) == 64, "hole floor for one GPU is 64 GiB")
+        _check(hole64_gb_for(["0000:0a:00.0", "0000:0b:00.0"], sysfs=td) == 256,
+               "hole floor for two GPUs is 256 GiB")
+
     # 5. Active /dev/nvidia* holder scan: detects holders, tolerates vanishing pids, fails closed on errors.
     with tempfile.TemporaryDirectory() as td:
         proc = Path(td)
