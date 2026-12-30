@@ -507,7 +507,10 @@ impl InternalVramPlan {
 ///   `+ (64 KiB if has_display else 0) + 64 KiB /* CE scrub + boot margin */`
 /// - `headroom = (slots * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)`, `slots` = 128 with a
 ///   display and the whole heap behind BAR1, else 40; in that second case `stock_reserved_heap` instead, where set
-///   (clamped the same way), so that the area is what the stock CPU-RM withholds (heuristic sizing
+///   (clamped the same way), so that the area is what the stock CPU-RM withholds. A desktop keeps the 128-slot
+///   formula even then: the area also holds every client's page tables, instance blocks and USERD, which stock places
+///   anywhere in the heap and which cannot use a lent client-heap chunk (SD-102), and a desktop's many graphics
+///   clients fill stock's reserve with them (heuristic sizing
 ///   target for GR context sets and kernel VAS page tables, not a capacity guarantee or admission
 ///   limit: clamping to `[24 MiB, 256 MiB]` means larger context sets or denser 4 KiB page-table
 ///   workloads can still exhaust the pool earlier)
@@ -594,7 +597,10 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
         return None;
     };
 
-    // A desktop's parallel shader workers hold 3 contexts each; a small BAR1 has no room for the larger pool.
+    // A desktop's parallel shader workers hold 3 contexts each; a small BAR1 has no room for the larger pool. A desktop
+    // keeps it even with a model of stock's reserved heap: lent client-heap chunks take only context buffers (SD-102),
+    // and its graphics clients' page tables, instance blocks and USERD alone outgrow stock's reserve (48 `vkcube` on an
+    // 8 GiB AD107 laptop: the 102 MiB reserve filled, page-table pages were refused and the compositor faulted).
     let ctx_slots = if spec.has_display && spec.bar1_usable >= align_down(heap_end, PAGE_2M) {
         GR_CTX_DESKTOP_SLOTS
     } else {
@@ -2841,6 +2847,56 @@ pub fn rpc_large_dropped(records: usize, k: usize, pushed: bool) -> core::ops::R
 pub const RPC_LARGE_MAX_RECORDS: usize = 4;
 /// Slots of the transport's stale ring: (function, sequence) of replies that are dropped when they come.
 pub const RPC_STALE_SLOTS: usize = 8;
+
+/// The one request per transport whose caller gave the RM API node's lock away while GSP-RM answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Parked {
+    #[default]
+    Free,
+    Sent {
+        ticket: u32,
+        function: u32,
+        seq: u32,
+        deadline_ns: u64,
+    },
+    /// `len` reply bytes wait in the transport's park buffer.
+    Answered {
+        ticket: u32,
+        result: u32,
+        len: usize,
+    },
+    /// A read of GSP-RM's queue failed with `errno` before the reply came.
+    Failed { ticket: u32, errno: i32 },
+}
+
+impl Parked {
+    pub fn is_reply(&self, reply_function: u32, reply_seq: u32) -> bool {
+        matches!(*self, Self::Sent { function, seq, .. } if (function, seq) == (reply_function, reply_seq))
+    }
+
+    pub fn is_sent(&self, of: u32) -> bool {
+        matches!(*self, Self::Sent { ticket, .. } if ticket == of)
+    }
+
+    /// Whether `of` still waits for its reply at `now_ns`.
+    pub fn pending(&self, of: u32, now_ns: u64) -> bool {
+        matches!(*self, Self::Sent { ticket, deadline_ns, .. } if ticket == of && now_ns < deadline_ns)
+    }
+
+    /// Takes the request `of` out; `None` when it is not here (the transport was started again).
+    pub fn take(&mut self, of: u32) -> Option<Self> {
+        match *self {
+            Self::Sent { ticket, .. }
+            | Self::Answered { ticket, .. }
+            | Self::Failed { ticket, .. }
+                if ticket == of =>
+            {
+                Some(core::mem::take(self))
+            }
+            _ => None,
+        }
+    }
+}
 
 /// What the receive of a large RPC does after reply record k of n payload bytes lands at got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8747,6 +8803,32 @@ mod tests {
     }
 
     #[test]
+    fn a_parked_request_waits_for_its_own_reply_until_its_deadline() {
+        let sent = Parked::Sent {
+            ticket: 7,
+            function: 76,
+            seq: 5,
+            deadline_ns: 100,
+        };
+        assert!(sent.is_reply(76, 5));
+        assert!(!sent.is_reply(76, 4) && !sent.is_reply(10, 5) && !Parked::Free.is_reply(76, 5));
+        assert!(sent.pending(7, 99) && !sent.pending(7, 100) && !sent.pending(6, 99));
+        let answered = Parked::Answered {
+            ticket: 7,
+            result: 0,
+            len: 4,
+        };
+        assert!(!answered.pending(7, 0) && !answered.is_reply(76, 5));
+        for mut parked in [sent, answered] {
+            let before = parked;
+            assert_eq!(parked.take(6), None);
+            assert_eq!(parked.take(7), Some(before));
+            assert_eq!(parked, Parked::Free);
+            assert_eq!(parked.take(7), None);
+        }
+    }
+
+    #[test]
     fn ga10x_large_rpc_stale_ring_holds_the_marks() {
         let abi = GspAbiVersion::R580;
         assert_eq!(rpc_records(2 * MAX_ELEMENT_BYTES, abi), 3);
@@ -8973,8 +9055,15 @@ mod tests {
             fn read(&mut self, reg: u32) -> u32 {
                 self.0[reg as usize]
             }
-            fn write(&mut self, reg: u32, val: u32) {
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                val: u32,
+                before_write: impl FnOnce(),
+            ) -> core::result::Result<(), i32> {
+                before_write();
                 self.0[reg as usize] = val;
+                Ok(())
             }
         }
         struct SimMem {
@@ -9645,7 +9734,8 @@ mod tests {
         );
         assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
         let tail = &body[at[4]..];
-        assert!(tail.contains("ga10x_disarm_scrub(gpu_id)"));
+        assert!(tail.contains("scrubber_off(gpu_id, g)"));
+        assert!(glue_fn(src, "fn scrubber_off(").contains("ga10x_disarm_scrub(gpu_id)"));
     }
 
     /// The body after `open` (`"fn name("`) in `src`, up to the first top-level `}`.

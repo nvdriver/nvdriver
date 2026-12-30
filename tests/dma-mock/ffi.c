@@ -3,12 +3,14 @@
 #define nv_rs_dma_context_close fixture_dma_context_close_inner
 #define nv_rs_dma_unmap fixture_dma_unmap_inner
 #define nv_rs_dma_release fixture_dma_release_inner
+#define nv_rs_dma_sync_cpu fixture_dma_sync_cpu_inner
 #define nv_rs_pci_is_removed fixture_pci_is_removed
 #define nv_rs_pci_put fixture_pci_put
 #include "../../kernel-open/nvidia/dma_adapter.c"
 #undef nv_rs_dma_context_close
 #undef nv_rs_dma_unmap
 #undef nv_rs_dma_release
+#undef nv_rs_dma_sync_cpu
 #undef nv_rs_pci_is_removed
 #undef nv_rs_pci_put
 
@@ -22,8 +24,8 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enabled)
     pci->bus_master = enabled;
     return 0;
 }
-static unsigned fixture_close_failures;
-static unsigned fixture_dma_unmaps, fixture_dma_release_calls, fixture_dma_closes;
+static unsigned fixture_close_failures, fixture_unmap_failures;
+static unsigned fixture_dma_unmaps, fixture_dma_release_calls, fixture_dma_closes, fixture_dma_sync_cpus;
 int nv_rs_dma_context_close(struct nv_rs_dma_context *context)
 {
     fixture_dma_closes++;
@@ -35,6 +37,7 @@ int nv_rs_dma_unmap(struct nv_rs_dma_context *context,
                     const struct nv_rs_dma_mapping *mapping)
 {
     fixture_dma_unmaps++;
+    if (fixture_unmap_failures) { fixture_unmap_failures--; return -EBUSY; }
     return fixture_dma_unmap_inner(context, backing, mapping);
 }
 int nv_rs_dma_release(struct nv_rs_dma_context *context,
@@ -43,14 +46,24 @@ int nv_rs_dma_release(struct nv_rs_dma_context *context,
     fixture_dma_release_calls++;
     return fixture_dma_release_inner(context, backing);
 }
+int nv_rs_dma_sync_cpu(struct nv_rs_dma_context *context,
+                       const struct nv_rs_dma_backing *backing,
+                       const struct nv_rs_dma_mapping *mapping,
+                       u64 offset, u64 bytes)
+{
+    fixture_dma_sync_cpus++;
+    return fixture_dma_sync_cpu_inner(context, backing, mapping, offset, bytes);
+}
 void fixture_dma_counts_reset(void)
 {
-    fixture_dma_unmaps = fixture_dma_release_calls = fixture_dma_closes = 0;
+    fixture_dma_unmaps = fixture_dma_release_calls = fixture_dma_closes = fixture_dma_sync_cpus = 0;
 }
 unsigned fixture_dma_unmap_count(void) { return fixture_dma_unmaps; }
 unsigned fixture_dma_release_count(void) { return fixture_dma_release_calls; }
 unsigned fixture_dma_close_count(void) { return fixture_dma_closes; }
+unsigned fixture_dma_sync_cpu_count(void) { return fixture_dma_sync_cpus; }
 void fixture_fail_context_closes(unsigned count){fixture_close_failures=count;}
+void fixture_fail_unmaps(unsigned count){fixture_unmap_failures=count;}
 void fixture_pci_remove(void *value){((struct nv_rs_pci*)value)->removed=true;}
 static bool fixture_dma_pending;
 void fixture_set_dma_pending(bool pending){fixture_dma_pending=pending;}
@@ -384,12 +397,24 @@ int nv_rs_pci_write32(struct nv_rs_pci *p,u64 offset,u32 value)
  if(offset!=0x50)return -EINVAL;
  fixture_register_value=value;return 0;
 }
-int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p,u64 offset,u32 value)
+int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *p,u64 offset,u32 value,
+                                                   void (*before_write)(void *),void *ctx)
 {
  if(!p || (offset & 3))return -EINVAL;
  if(p->removed)return -ENODEV;
  if(nv_rs_pci_is_suspend_dma_revoked(p))return -EIO;
+ if(!fixture_mmio_enabled && !fixture_gp104_enabled && !fixture_vram_enabled &&
+    !(fixture_fault_size_enabled && offset==0x100e34) &&
+    !(fixture_bind_enabled && offset==0x1714) &&
+    !(fixture_tlb_enabled && (offset==0x100cb8 || offset==0x100cec || offset==0x100cbc || offset==0x70000)) &&
+    offset!=0x50)
+  return -EINVAL;
+ if(before_write)before_write(ctx);
  return nv_rs_pci_write32(p,offset,value);
+}
+int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p,u64 offset,u32 value)
+{
+ return nv_rs_pci_write32_after_unless_suspend_revoked(p,offset,value,NULL,NULL);
 }
 
 /* Device producer model targets the last actual coherent allocation. The test

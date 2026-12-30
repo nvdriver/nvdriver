@@ -117,8 +117,10 @@ extern u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_ou
                                                u64 *cancelled_va_out);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         bool mmu_already_cancelled, u32 *ch_out, u32 *tsg_out,
-                                        u32 *diag_out, bool *retry_out);
+                                        u32 *diag_out, bool *stale_out, bool *retry_out);
 extern void nv_rs_rmapi_requeue_replayable_cancelled(u32 gpu_id, u64 inst_ptr, u64 page_va);
+extern bool nv_rs_rmapi_has_ready_cancelled(void);
+extern bool nv_rs_rmapi_owes_take_backfill(void);
 
 static DEFINE_MUTEX(nv_rs_uvm_lock);
 static unsigned int nv_rs_uvm_proc_live;
@@ -151,6 +153,11 @@ static bool nv_rs_uvm_proc_reap_pending(void)
 {
     return READ_ONCE(nv_rs_uvm_proc_dying) || READ_ONCE(nv_rs_uvm_proc_dying_root);
 }
+
+/* Every supported kernel exports it, but before Linux 6.4 linux/namei.h declares it only where a distribution
+ * backported that (Ubuntu 22.04 did; RHEL 9 and Debian 12 did not). Repeating the declaration is valid C. */
+int vfs_path_lookup(struct dentry *dentry, struct vfsmount *mnt, const char *name, unsigned int flags,
+                    struct path *path);
 
 /* Whether driver/nvidia-uvm already exists in the global procfs tree (for example from a
  * loaded nvidia-uvm.ko). Every procfs mount shows the same proc_dir_entry tree, so look it
@@ -254,6 +261,22 @@ void nv_rs_uvm_unlock(void)
     mutex_unlock(&nv_rs_uvm_lock);
 }
 
+/* Both locks, waiting for a managed mmap, for a change it must see whole: stock nvidia-uvm.ko taking or giving back a
+ * GPU's replayable fault interrupt (`nv_rs_uvm_iface_own_page_fault_intr`), whose eager managed mappings follow it. */
+void nv_rs_uvm_lock_both(void);
+void nv_rs_uvm_unlock_both(void);
+
+void nv_rs_uvm_lock_both(void)
+{
+    nv_rs_uvm_lock_with_node(false);
+}
+
+void nv_rs_uvm_unlock_both(void)
+{
+    mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_unlock();
+}
+
 bool nv_rs_uvm_drain_deferred_work(void)
 {
     bool pending;
@@ -278,19 +301,25 @@ void nv_rs_uvm_schedule_deferred_drain(void)
 {
     schedule_work(&nv_rs_uvm_drain_work);
 }
-/* Why the fault poll worker runs: the legacy fault rings (GV100 and the managed ranges on demand) and the GA10x
- * R620 replayable buffers registered with GSP-RM (`uvm_r620`, counted in `nv_rs_uvm_fault_poll_r620_count`). The
- * worker runs while either is set, so a stop meant for the legacy rings (the last ring nvidia_rs services disabled
- * or taken by stock nvidia-uvm.ko, `serviced_fault_ring` in rmapi_engine.rs) does not strand a buffer GSP-RM still
- * writes. Changed only under
- * `nv_rs_uvm_fault_poll_mutex`, a leaf lock the worker never takes. */
+/* Why the fault poll worker runs: the legacy fault rings (GV100 and the managed ranges on demand) and the GA10x R620
+ * replayable buffers registered with GSP-RM (`uvm_r620`, counted in `nv_rs_uvm_fault_poll_r620_count`). The worker
+ * runs while any reason is set, so a stop meant for the legacy rings (the last ring nvidia_rs services disabled or
+ * taken by stock nvidia-uvm.ko, `serviced_fault_ring` in rmapi_engine.rs) does not strand a buffer GSP-RM still
+ * writes. The third reason: a cancelled fault of a legacy ring still waits for its delivery while stock nvidia-uvm.ko
+ * may own every ring (`keep_fault_worker` in rmapi_engine.rs). The fourth: a take by stock left managed pages out,
+ * which a pass still has to map (`owe_take_backfill` there). Changed under `nv_rs_uvm_fault_poll_mutex`, a leaf lock
+ * the worker never takes, except that the worker clears the third and the fourth reason itself, under the RM API node
+ * lock, which their setters hold too. */
 #define NV_RS_UVM_FAULT_POLL_LEGACY 1
 #define NV_RS_UVM_FAULT_POLL_R620 2
+#define NV_RS_UVM_FAULT_POLL_CANCEL 4
+#define NV_RS_UVM_FAULT_POLL_BACKFILL 8
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static DEFINE_MUTEX(nv_rs_uvm_fault_poll_mutex);
 /* Held by the worker across one pass and its fault recovery, under the RM API node lock, with the legacy reason read
- * inside it: a legacy stop that leaves the worker running for R620 takes it once after clearing the reason, so no pass
- * that saw the reason set is still in flight when the stop returns (stock nvidia-uvm.ko may own the ring next). */
+ * inside it: a legacy stop that leaves the worker running for another reason takes it once after clearing the legacy
+ * one, so no pass that saw it set is still in flight when the stop returns (stock nvidia-uvm.ko may own the ring
+ * next). */
 static DEFINE_MUTEX(nv_rs_uvm_fault_legacy_mutex);
 static u32 nv_rs_uvm_fault_poll_r620_count;
 /* The R620 fault service mutex (the core's Lock::FaultService, stock's per-GPU ISR lock, UVM_LOCK_ORDER_ISR): below
@@ -334,6 +363,8 @@ void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
 u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
+void nv_rs_uvm_fault_poll_cancels(void);
+void nv_rs_uvm_fault_poll_backfill(void);
 void nv_rs_uvm_fault_poll_stop(void);
 void nv_rs_uvm_fault_poll_r620(bool on);
 void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
@@ -384,10 +415,14 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
         {
             u32 chid = 0, tsg_id = 0, diag[3] = {0, 0, 0}, notified = 0;
             bool legacy;
-            bool retry = false;
+            bool stale = false, retry = false;
 
             mutex_lock(&nv_rs_uvm_fault_legacy_mutex);
-            legacy = (atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_LEGACY) != 0;
+            /* a pass for the cancels or the pages of a take alone serves only them: every ring left is stock's, which
+             * it leaves alone */
+            legacy = (atomic_read(&nv_rs_uvm_fault_poll_active) &
+                      (NV_RS_UVM_FAULT_POLL_LEGACY | NV_RS_UVM_FAULT_POLL_CANCEL |
+                       NV_RS_UVM_FAULT_POLL_BACKFILL)) != 0;
             if (mutex_trylock(&nv_rs_uvm_lock)) {
                 raw = nv_rs_uvm_service_replayable_faults(legacy, &mapped, &replays,
                                                           &cancelled_gpu_id,
@@ -401,13 +436,20 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
                  * surfacing this identity, so channel recovery must not issue another global
                  * all-VA MMU cancel or clear unrelated pending HUB faults. */
                 notified = nv_rs_rmapi_rc_recover_fault(cancelled_gpu_id, cancelled_inst_ptr,
-                                                        31, true, &chid, &tsg_id, diag, &retry);
+                                                        31, true, &chid, &tsg_id, diag,
+                                                        &stale, &retry);
                 if (retry) {
                     nv_rs_rmapi_requeue_replayable_cancelled(cancelled_gpu_id,
                                                              cancelled_inst_ptr,
                                                              cancelled_va);
                 }
             }
+            if ((atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_CANCEL) &&
+                !nv_rs_rmapi_has_ready_cancelled())
+                atomic_andnot(NV_RS_UVM_FAULT_POLL_CANCEL, &nv_rs_uvm_fault_poll_active);
+            if ((atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_BACKFILL) &&
+                !nv_rs_rmapi_owes_take_backfill())
+                atomic_andnot(NV_RS_UVM_FAULT_POLL_BACKFILL, &nv_rs_uvm_fault_poll_active);
             mutex_unlock(&nv_rs_uvm_fault_legacy_mutex);
             nv_rs_rmapi_node_unlock();
             if (raw > 0) {
@@ -416,7 +458,13 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
             }
             if (retry)
                 break;
-            if (cancelled_inst_ptr != 0) {
+            if (stale) {
+                pr_info_ratelimited("NVRM: GPU %04x:%02x:%02x.0: another fault of a channel that its Xid 31 stopped: FaultVA 0x%llx (inst=0x%llx)\n",
+                                    (cancelled_gpu_id >> 16) & 0xffffu, (cancelled_gpu_id >> 8) & 0xffu,
+                                    cancelled_gpu_id & 0xffu,
+                                    (unsigned long long)cancelled_va,
+                                    (unsigned long long)cancelled_inst_ptr);
+            } else if (cancelled_inst_ptr != 0) {
                 pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): 31, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
                        (cancelled_gpu_id >> 16) & 0xffffu, (cancelled_gpu_id >> 8) & 0xffu,
                        cancelled_gpu_id & 0xffu,
@@ -453,34 +501,55 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 
 /* Caller holds `nv_rs_uvm_fault_poll_mutex`. The worker is queued while a reason is set and cancelled (waiting for
  * a running pass) once none is. */
-static void nv_rs_uvm_fault_poll_set_locked(int active)
+static void nv_rs_uvm_fault_poll_set_locked(void)
 {
-    if (nv_rs_uvm_fault_poll_closed)
-        active = 0;
-    atomic_set(&nv_rs_uvm_fault_poll_active, active);
-    if (active)
+    if (nv_rs_uvm_fault_poll_closed) {
+        atomic_set(&nv_rs_uvm_fault_poll_active, 0);
+        cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
+        return;
+    }
+    if (atomic_read(&nv_rs_uvm_fault_poll_active))
         queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
     else
         cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
 }
 
-/* The legacy fault rings want the worker. */
-void nv_rs_uvm_fault_poll_start(void)
+static void nv_rs_uvm_fault_poll_want(int reason)
 {
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
-    nv_rs_uvm_fault_poll_set_locked(atomic_read(&nv_rs_uvm_fault_poll_active) |
-                                    NV_RS_UVM_FAULT_POLL_LEGACY);
+    if (!nv_rs_uvm_fault_poll_closed)
+        atomic_or(reason, &nv_rs_uvm_fault_poll_active);
+    nv_rs_uvm_fault_poll_set_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
-/* No legacy fault ring wants the worker any more: it stops unless an R620 buffer is still registered, and then
- * passes without the legacy rings. Either way no pass that may service them is in flight on return: the cancel
- * waits for a running one, or, with the worker kept for R620, `nv_rs_uvm_fault_legacy_mutex` does. */
+/* The legacy fault rings want the worker. */
+void nv_rs_uvm_fault_poll_start(void)
+{
+    nv_rs_uvm_fault_poll_want(NV_RS_UVM_FAULT_POLL_LEGACY);
+}
+
+/* A cancelled fault waits for its delivery. Caller holds the RM API node lock. */
+void nv_rs_uvm_fault_poll_cancels(void)
+{
+    nv_rs_uvm_fault_poll_want(NV_RS_UVM_FAULT_POLL_CANCEL);
+}
+
+/* A take by stock nvidia-uvm.ko left managed pages out. Caller holds the RM API node lock. */
+void nv_rs_uvm_fault_poll_backfill(void)
+{
+    nv_rs_uvm_fault_poll_want(NV_RS_UVM_FAULT_POLL_BACKFILL);
+}
+
+/* No legacy fault ring wants the worker any more: it stops unless an R620 buffer is still registered, a cancelled
+ * fault still waits or a take still owes pages. Then its passes leave the legacy rings alone, and only deliver such
+ * faults and map such pages. Either way no pass that may service the rings is in flight on return: the cancel waits
+ * for a running one, or, with the worker kept, `nv_rs_uvm_fault_legacy_mutex` does. */
 void nv_rs_uvm_fault_poll_stop(void)
 {
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
-    nv_rs_uvm_fault_poll_set_locked(atomic_read(&nv_rs_uvm_fault_poll_active) &
-                                    ~NV_RS_UVM_FAULT_POLL_LEGACY);
+    atomic_andnot(NV_RS_UVM_FAULT_POLL_LEGACY, &nv_rs_uvm_fault_poll_active);
+    nv_rs_uvm_fault_poll_set_locked();
     if (atomic_read(&nv_rs_uvm_fault_poll_active)) {
         mutex_lock(&nv_rs_uvm_fault_legacy_mutex);
         mutex_unlock(&nv_rs_uvm_fault_legacy_mutex);
@@ -488,20 +557,25 @@ void nv_rs_uvm_fault_poll_stop(void)
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
+/* Caller holds `nv_rs_uvm_fault_poll_mutex`. Updates the R620 bit without disturbing concurrent worker clears. */
+static void nv_rs_uvm_fault_poll_r620_update_locked(void)
+{
+    if (nv_rs_uvm_fault_poll_r620_count > 0 && !nv_rs_uvm_fault_poll_closed)
+        atomic_or(NV_RS_UVM_FAULT_POLL_R620, &nv_rs_uvm_fault_poll_active);
+    else
+        atomic_andnot(NV_RS_UVM_FAULT_POLL_R620, &nv_rs_uvm_fault_poll_active);
+}
+
 /* One GA10x R620 replayable buffer registered with GSP-RM (`on`), or unregistered: the worker runs while any is. */
 void nv_rs_uvm_fault_poll_r620(bool on)
 {
-    int active;
-
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
     if (on)
         nv_rs_uvm_fault_poll_r620_count++;
     else if (nv_rs_uvm_fault_poll_r620_count > 0)
         nv_rs_uvm_fault_poll_r620_count--;
-    active = atomic_read(&nv_rs_uvm_fault_poll_active) & ~NV_RS_UVM_FAULT_POLL_R620;
-    if (nv_rs_uvm_fault_poll_r620_count > 0)
-        active |= NV_RS_UVM_FAULT_POLL_R620;
-    nv_rs_uvm_fault_poll_set_locked(active);
+    nv_rs_uvm_fault_poll_r620_update_locked();
+    nv_rs_uvm_fault_poll_set_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
@@ -509,15 +583,10 @@ void nv_rs_uvm_fault_poll_r620(bool on)
  * invalidation that cannot finish without quiescence). The worker sees the reason cleared on its next check. */
 void nv_rs_uvm_fault_poll_r620_abandon(void)
 {
-    int active;
-
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
     if (nv_rs_uvm_fault_poll_r620_count > 0)
         nv_rs_uvm_fault_poll_r620_count--;
-    active = atomic_read(&nv_rs_uvm_fault_poll_active) & ~NV_RS_UVM_FAULT_POLL_R620;
-    if (nv_rs_uvm_fault_poll_r620_count > 0)
-        active |= NV_RS_UVM_FAULT_POLL_R620;
-    atomic_set(&nv_rs_uvm_fault_poll_active, active);
+    nv_rs_uvm_fault_poll_r620_update_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
@@ -526,7 +595,7 @@ static void nv_rs_uvm_fault_poll_shutdown(void)
 {
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
     nv_rs_uvm_fault_poll_closed = true;
-    nv_rs_uvm_fault_poll_set_locked(0);
+    nv_rs_uvm_fault_poll_set_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
@@ -556,8 +625,10 @@ static DEFINE_MUTEX(nv_rs_uvm_cpu_dma_lock);
 void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
     struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+    /* On each CPU page's first DMA map, check the current mask and the GPU's
+     * default width in the same locked lookup. */
     if (dev)
-        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id));
+        nv_rs_rmapi_gpu_ensure_default_dma(gpu_id);
     return dev;
 }
 
@@ -1269,6 +1340,10 @@ struct nv_rs_hmm_block {
     /* a CPU invalidation callback is retiring pages of this block and drops nv_rs_hmm_lock between retries, so the
      * fault worker requeues its pages rather than mapping them meanwhile (nv_rs_uvm_hmm_invalidate) */
     unsigned int invalidating;
+    /* how many CPU invalidations retired pages of this block; not a migration's of the driver's own, which the notifier
+     * skips. A migration that sees it change does not map what it moved: the CPU mapping it moved may be gone, and the
+     * video page is then free once the migration ends (nv_rs_uvm_hmm_migrate) */
+    u64 invalidations;
     /* the tree lost its video memory before its GPU's DMA was confirmed stopped: its pages are held until
      * nv_rs_uvm_hmm_gpu_quiesced */
     bool lost;
@@ -1502,6 +1577,7 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
     first = (start - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
     last = (end - 1 - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
     block->invalidating++;
+    block->invalidations++;
     for (;;) {
         pass_start = jiffies;
         if (nv_rs_uvm_hmm_retire_pass(block, first, last))
@@ -2583,7 +2659,7 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
 {
     struct nv_rs_hmm_block *block = d->block;
     u64 page = (d->addr >> PAGE_SHIFT) & (NV_RS_HMM_BLOCK_PAGES - 1);
-    u64 vid = d->vid, src = 0, stale = 0, old_pfn;
+    u64 vid = d->vid, src = 0, stale = 0, old_pfn, invalidations;
     void *dev = NULL;
     u32 res;
     int what, err;
@@ -2593,9 +2669,14 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
      * retiring is not mapped into meanwhile (nv_rs_uvm_hmm_map queues the page again); both under nv_rs_hmm_lock */
     nv_rs_hmm_lock();
     held = test_bit(page, block->held) || block->invalidating;
+    invalidations = block->invalidations;
     nv_rs_hmm_unlock();
     if (held)
         return;
+    /* an invalidation counted above changes the page tables before the page is isolated; a later one, counted, may
+     * drop the migration entry and with it the page's only mapping (MADV_DONTNEED of another thread takes mmap_lock
+     * for read too) */
+    nv_rs_hmm_notifier_settle(block->notifier);
     what = nv_rs_hmm_migrate_setup(d->mig, d->devmem, d->mm, d->addr, block);
     if (what < 0)
         return;
@@ -2715,10 +2796,10 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
         } else {
             res = nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, false, NULL);
         }
-    } else if (block->invalidating) {
-        /* an invalidation started since: the page moves, its fault waits for the pass after the invalidation. A
-         * UVM_MIGRATE succeeds unmapped: stock's invalidation waits for the block lock its migration holds and then
-         * unmaps the page it mapped, which leaves the same state */
+    } else if (block->invalidating || block->invalidations != invalidations) {
+        /* an invalidation started since, and may have ended: the page moves, its fault waits for the pass after the
+         * invalidation. A UVM_MIGRATE succeeds unmapped: stock's invalidation waits for the block lock its migration
+         * holds and then unmaps the page it mapped, which leaves the same state */
         res = d->api ? NV_RS_HMM_NOT_MAPPED :
                        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, true, NULL);
         if (test_bit(page, block->mapped))
