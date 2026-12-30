@@ -402,25 +402,43 @@ with tempfile.TemporaryDirectory() as t:
     subprocess.run(["cc", "-Wall", "-Werror", "-x", "c", "-", "-o", exe],
                    input=model, text=True, check=True)
     subprocess.run([exe], check=True)
+def require(condition, message):
+    # Explicit check: `assert` is removed under python -O / PYTHONOPTIMIZE.
+    if not condition:
+        raise AssertionError(message)
+
+
 remove = body(pci, "static void nv_rs_remove(")
-assert remove.index("nv_rs_peer_withdraw_provider(") < remove.index("nv_rs_rmapi_node_gpu_remove(")
-assert "nv_peer_pair_suspended(" in body(uvm, "static int nv_peer_map_locked(")
+require(remove.index("nv_rs_peer_withdraw_provider(") < remove.index("nv_rs_rmapi_node_gpu_remove("),
+        "peer withdrawal must precede RM node removal")
+require("nv_peer_pair_suspended(" in body(uvm, "static int nv_peer_map_locked("),
+        "map admission must check the PM pair hold")
 for name in ("nv_rs_pm_do_suspend", "nv_rs_pmops_runtime_suspend"):
-    assert "nv_rs_peer_pm_busy(pdev)" in body(pci, "static int " + name + "(")
+    require("nv_rs_peer_pm_busy(pdev)" in body(pci, "static int " + name + "("),
+            name + " must refuse PM while peer leases exist")
 aer = body(pci, "static pci_ers_result_t nv_rs_aer_error_detected(")
 # The admission mutex can be held by a sleeping map on a different GPU pair.
 clear_master = "pci_clear_master(pdev)"
 gate_at = aer.index("nv_rs_peer_block_endpoint(pdev)")
-assert aer.index("nv_rs_gpu_owner_set_aer_recovering(owner, true)") < aer.index(clear_master)
-assert aer.index(clear_master) < aer.index("nv_rs_dmabuf_block_pdev_reason(")
-assert aer.index("nv_rs_rmapi_block_pm_bar1_admission(") < aer.index("nv_rs_gpu_owner_trylock_diagnostic_open(") < gate_at
-assert aer.count("nv_rs_gpu_owner_runtime_stop_bounded(") == 1
-assert gate_at < aer.index("nv_rs_gpu_owner_runtime_stop_bounded(")
-assert aer.index("nv_rs_gpu_owner_runtime_stop_bounded(") < aer.rindex(clear_master)
+require(aer.index("nv_rs_gpu_owner_set_aer_recovering(owner, true)") < aer.index(clear_master),
+        "AER must mark recovery before clearing bus master")
+require(aer.index(clear_master) < aer.index("nv_rs_dmabuf_block_pdev_reason("),
+        "AER must clear bus master before the DMA-BUF block")
+require(aer.index("nv_rs_rmapi_block_pm_bar1_admission(")
+        < aer.index("nv_rs_gpu_owner_trylock_diagnostic_open(") < gate_at,
+        "AER must close BAR1 admission before the peer gate")
+require(aer.count("nv_rs_gpu_owner_runtime_stop_bounded(") == 1,
+        "AER must call the runtime stop exactly once")
+require(gate_at < aer.index("nv_rs_gpu_owner_runtime_stop_bounded("),
+        "peer gate must close before the runtime stop")
+require(aer.index("nv_rs_gpu_owner_runtime_stop_bounded(") < aer.rindex(clear_master),
+        "runtime stop must precede the final bus-master clear")
 reset = body(pci, "static pci_ers_result_t nv_rs_aer_slot_reset(")
-assert "nv_rs_peer_block_endpoint(pdev)" in reset
+require("nv_rs_peer_block_endpoint(pdev)" in reset,
+        "slot reset must refuse while peer DMA is active")
 resume = body(pci, "static void nv_rs_aer_resume(")
-assert resume.index("nv_rs_rmapi_restore_bar1_suspend(") < resume.index("nv_rs_gpu_owner_set_aer_recovering(")
+require(resume.index("nv_rs_rmapi_restore_bar1_suspend(") < resume.index("nv_rs_gpu_owner_set_aer_recovering("),
+        "resume must restore BAR1 before clearing recovery")
 print("PASS native DMA reservations, 976 to 2000 Strata mappings and withdrawal accounting")
 print("PASS busy PM refusal preserves leases, fatal transitions remain terminal")
 

@@ -1828,6 +1828,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     }
     let pages = [(c.inst, 0x1000), chan_take_falcon(g, i)];
     let was_pending = c.alloc_pending;
+    let was_deferred = c.free_deferred;
     let old_client = c.client;
     let old_userd_mem = c.userd_mem;
     let old_err_mem = c.err_mem;
@@ -1873,9 +1874,9 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     g.objs.chan_mem_remove(old_client, old_err_mem);
     g.objs.shrink_chan_end();
     g.mem.retire_channel_pages(&pages);
-    // A pending channel has no mirror to wake parked peer mappings.
-    // This also covers a confirmed FREE of its parent or client.
-    if was_pending {
+    // A pending or deferred channel has no mirror event to wake parked peer
+    // mappings. This also covers a confirmed FREE of its parent or client.
+    if was_pending || was_deferred {
         crate::gsp_route::retry_native_drain();
     }
 }

@@ -307,6 +307,7 @@ MOCK_PCI_H = """\
 #include <linux/sysfs.h>
 
 #define PCI_ANY_ID (~0u)
+#define PCI_VENDOR_ID_NVIDIA 0x10de
 #define PCI_BASE_CLASS_DISPLAY 0x03u
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MASTER 0x0004
@@ -333,6 +334,7 @@ struct bus_type { const char *name; };
 extern struct bus_type pci_bus_type;
 
 struct device {
+    struct kobject kobj;
     const char *init_name;
     int lock_held;
     u32 pm_driver_flags;
@@ -498,6 +500,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_pci *lease;
     const char *worker_state;
     int gpu_state_token;
+    int rm_minor;
     bool aer_recovering;
 };
 
@@ -946,6 +949,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
                            struct nv_rs_gpu_owner **out) {
     (void)info;
     M.owner_obj.lease = pci;
+    M.owner_obj.rm_minor = -1;
     M.owner_obj.worker_state = "stopped";
     *out = &M.owner_obj;
     return 0;

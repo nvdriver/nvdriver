@@ -19246,7 +19246,7 @@ impl Engine for LiveEnginePool {
         // modeset fallback can still see the last published video region.
         crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu)
             != crate::gsp_quarantine::PM_QUARANTINE_NONE
-            || crate::ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::unclean(g))
+            || crate::ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::client_may_write(g))
     }
 
     /// Background scrub-on-free hook. Dispatches to the GSP CE scrubber only when the
