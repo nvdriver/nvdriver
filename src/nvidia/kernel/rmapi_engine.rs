@@ -8684,14 +8684,13 @@ impl LiveEngine {
         }
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        let priv_flag = mmu_v2::pte_privilege_flag(self.uses_privileged_global_ctx_ptes());
         let st = self.map_ptes_in_pdb(pde3, &ranges, pages, false, |range, page| {
             mmu_v2::make_pte_4k(
                 globals[range].1 + page * mmu_v2::PAGE_4K,
                 true,
                 Protection::ReadWriteAtomic,
                 true,
-            ) | priv_flag
+            ) | mmu_v2::PTE_PRIVILEGE_TRUE
         });
         if st != status::OK {
             return Err(st);
@@ -13587,6 +13586,8 @@ impl LiveEngine {
         self.pascal_userd_bar1.is_some()
     }
 
+    /// Whether the driver-owned golden instance block maps the global GR buffers privileged. Client
+    /// address spaces map them privileged on every V2 MMU, GV100 included.
     pub(crate) const fn uses_privileged_global_ctx_ptes(&self) -> bool {
         self.arch_mode.is_pascal()
     }
@@ -17244,8 +17245,6 @@ impl Engine for LiveEngine {
             let global_ranges = globals.map(|(va, phys, size)| {
                 (va, if phys == 0 { 0 } else { size / mmu_v2::PAGE_4K })
             });
-            let global_priv_flag =
-                mmu_v2::pte_privilege_flag(self.uses_privileged_global_ctx_ptes());
             if let Err(st) = self.ensure_v2_ranges_unmapped_or_matching(
                 pde3,
                 &global_ranges,
@@ -17255,7 +17254,7 @@ impl Engine for LiveEngine {
                         true,
                         Protection::ReadWriteAtomic,
                         true,
-                    ) | global_priv_flag
+                    ) | mmu_v2::PTE_PRIVILEGE_TRUE
                 },
             ) {
                 if !was_active {
@@ -28556,7 +28555,7 @@ mod tests {
             true,
             nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
             true,
-        ) | nv_rs_core::uvm::mmu_v2::pte_privilege_flag(eng.uses_privileged_global_ctx_ptes());
+        ) | nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE;
         assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
         eng.clear_and_free();
 
@@ -28608,7 +28607,7 @@ mod tests {
             true,
             nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
             true,
-        ) | nv_rs_core::uvm::mmu_v2::pte_privilege_flag(eng.uses_privileged_global_ctx_ptes());
+        ) | nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE;
         assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
         eng.clear_and_free();
     }
