@@ -41,6 +41,12 @@ def read_bundle(path):
                                 or not isinstance(context.get("llm_mismatches"), list)
                                 or any(backend not in ("cuda", "vulkan") for backend in context["llm_mismatches"])):
         raise ValueError("invalid comparison context")
+    if len(runs) == 2 and context is not None:
+        # Keep differences found before redaction (such as PCI addresses),
+        # but a stale saved comparison cannot override the captures themselves.
+        visible = bench.comparison_context(*runs)
+        context["hardware_mismatch"] |= visible["hardware_mismatch"]
+        context["llm_mismatches"] = sorted(set(context["llm_mismatches"]).union(visible["llm_mismatches"]))
     return runs, effect, context
 
 
@@ -129,10 +135,14 @@ def unavailable_reason(entry, run, case):
 
 def render_combined(bundles):
     pairs = []
+    unpaired = []
     names = set()
     for path, runs, effect, context in bundles:
+        if len(runs) != 2:
+            continue
         by_module = {run["driver"]["module"]: run for run in runs}
         if by_module.keys() != set(bench.MODULES):
+            unpaired.append(path.as_posix())
             continue
         stock, candidate = (by_module[module] for module in bench.MODULES)
         driver = candidate["driver"]
@@ -145,11 +155,15 @@ def render_combined(bundles):
         names.update(rows)
     pairs.sort(key=lambda pair: pair[:3])
 
-    lines = ["# Combined driver benchmark results", "",
-             "Values are medians. Delta is nvidia_rs / stock. Bracketed numbers refer to the notes.", ""]
+    lines = ["# Combined driver benchmark results", ""]
+    if unpaired:
+        lines.extend(("Two-run bundles without one stock and one nvidia_rs capture:", ""))
+        lines.extend(f'- <a href="{quote(path)}">{escape(path)}</a>' for path in sorted(unpaired))
+        lines.append("")
     if not pairs:
-        return "# Combined driver benchmark results\n\nNo paired stock and nvidia_rs results.\n"
+        return "\n".join(lines + ["No paired stock and nvidia_rs results."]) + "\n"
 
+    lines.extend(("Values are medians. Delta is nvidia_rs / stock. Bracketed numbers refer to the notes.", ""))
     notes = {}
 
     def unavailable(reasons, label="n/a"):

@@ -8,7 +8,7 @@ import re
 RMAPI_USER_CHECKS = (460, 476)  # No heap (MSI), then GTT spill, mmap grants and VMA lifetime (INTx).
 RMAPI_BATCH_EXTRA_CHECKS = 2
 # Assertions of tests/vm/gp100_profile.c.
-GP100_CHECKS = 80
+GP100_CHECKS = 89
 
 
 def _exact_int(record, field, expected):
@@ -135,6 +135,8 @@ def validate_guest_results(results, serial, iommu):
 def validate_gp100_result(serial, iommu):
     """The last module load of a boot, which runs the GP100 profile and nothing else."""
     errors = []
+    if "NV_RS_VM_GP100_LOAD_OR_UNLOAD_FAIL" in serial:
+        errors.append("guest reported a GP100 load or unload failure")
     domain = "true" if iommu else "false"
     expected = f'{{"checks":{GP100_CHECKS},"iommu_dma_domain":{domain},"gpu_parity":false}}'
     found = re.findall(r"NV_RS_VM_GP100_PASS ([^\r\n]*)", serial)

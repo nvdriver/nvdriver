@@ -111,7 +111,7 @@ impl PromSelection {
         implementation: u32,
         runtime: RuntimeVariant,
     ) -> Result<Self, NvStatus> {
-        if architecture != 0x13 {
+        if !super::inforom_locate::mounts_ri_inforom(architecture << 4, implementation) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         Self::select(architecture, implementation, runtime)?;
@@ -212,7 +212,7 @@ impl PromSelection {
     ) -> Result<(), NvStatus> {
         for (index, chunk) in destination.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let value = io.read32(PROM_BASE + offset + (index as u32) * 4)?;
-            chunk.copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u32(chunk, 0, value);
         }
         Ok(())
     }
@@ -286,6 +286,9 @@ mod tests {
         assert!(ordinary.max_bytes() < GV100_VBIOS_CAPACITY);
         assert!(ordinary.max_bytes() < 0x45000);
         assert_eq!(inforom.max_bytes(), GV100_VBIOS_CAPACITY);
+        assert!(PromSelection::select_for_inforom(0x11, 7, RuntimeVariant::PfMonolithic).is_ok());
+        assert!(PromSelection::select_for_inforom(0x11, 8, RuntimeVariant::PfMonolithic).is_err());
+        assert!(PromSelection::select_for_inforom(0x12, 4, RuntimeVariant::PfMonolithic).is_err());
         assert!(PromSelection::select_for_inforom(0x16, 2, RuntimeVariant::PfMonolithic).is_err());
         assert!(PromSelection::select_for_inforom(0x14, 0, RuntimeVariant::PfMonolithic).is_err());
     }

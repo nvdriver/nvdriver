@@ -109,10 +109,7 @@ pub fn boot_class_list_probe(
     let Some(b) = reply.filter(|_| status == 0) else {
         return Ok(None);
     };
-    let word = |i: usize| {
-        b.get(4 * i..4 * i + 4)
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-    };
+    let word = |i: usize| crate::le::get::u32(b, 4 * i);
     let n = (word(0).unwrap_or(0) as usize).min(CLASSLIST_MAX);
     Ok(Some((1..=n).any(|i| word(i) == Some(PMU_CLASS))))
 }
@@ -149,6 +146,22 @@ pub fn kept(eng: Eng, engines: &impl Engines) -> bool {
         }
         Eng::Reported(report) => report.present(engines),
     }
+}
+
+/// The R580 firmware list can include classes owned solely by GSP or OBJVMMU.
+/// Use the CPU database's unconditional removals only for those engines. Keep
+/// unknown classes and classes shared with any other engine in firmware order.
+pub fn retain_580_firmware_class(db: &[(u32, Eng)], engines: &impl Engines, class: u32) -> bool {
+    let mut found = false;
+    for &(id, eng) in db {
+        if id == class {
+            if !matches!(eng, Eng::Gsp | Eng::Vmmu) || kept(eng, engines) {
+                return true;
+            }
+            found = true;
+        }
+    }
+    !found
 }
 
 /// `gpuGetClassList(.., ENG_INVALID)` over `db` with the removals above, into `out`. Returns the number of

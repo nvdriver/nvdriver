@@ -517,16 +517,20 @@ pub const fn gv100_vram_window_with_reserve(vram_usable: u64, reserve_mb: u32) -
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// Maximum number of retired 4 KiB pages tracked per GPU in the runtime window: up to two
+/// distinct PFNs (ECC-on and ECC-off) per InfoROM PBL entry (stock divergence SD-237).
+pub const RETIRED_PAGES_MAX: usize = INFOROM_PBL_MAX_ENTRIES * 2;
+
 /// The retired 4 KiB pages of one GPU, which the runtime window goes around (stock divergence SD-125).
 pub struct RetiredPages {
     count: usize,
-    pages: [u64; INFOROM_PBL_MAX_ENTRIES],
+    pages: [u64; RETIRED_PAGES_MAX],
 }
 
 impl RetiredPages {
     pub const EMPTY: Self = Self {
         count: 0,
-        pages: [0; INFOROM_PBL_MAX_ENTRIES],
+        pages: [0; RETIRED_PAGES_MAX],
     };
 
     /// Takes the pages of `gpu` from the `(gpu, address)` list of the client heap
@@ -853,13 +857,15 @@ fn the_refusal_names_the_cold_post_option_only_where_it_can_help() {
     let names = |chip, device, on| has(chip, device, on, "pascal_cold_post_unverified");
     assert!(names(Gp107, 0x1c81, false));
     assert!(names(Gp106, 0x1c20, false));
-    assert!(names(Gp102, 0x1b38, false)); // Tesla P40: unverified GP102 opt-in
-    assert!(!names(Gp102, 0x1b38, true)); // already on
+    assert!(names(Gp102, 0x1b07, false)); // P102-100: unverified GP102 opt-in
+    assert!(!names(Gp102, 0x1b07, true)); // already on
     assert!(!names(Gp107, 0x1c81, true)); // already on
     assert!(!names(Gp104, 0x1b80, false)); // GTX 1080: refused with the option too
     assert!(!names(Gp102, 0x1b06, false)); // GTX 1080 Ti: verified by default
+    assert!(!names(Gp102, 0x1b38, false)); // Tesla P40: verified by default
     assert!(!names(Gp104, 0x1b81, false)); // GTX 1070: verified by default
     assert!(!names(Gp104, 0x1b06, false)); // mismatched verified device: refused with opt-in too
+    assert!(!names(Gp104, 0x1b38, false)); // mismatched verified device: refused with opt-in too
     assert!(!names(Gp102, 0x1b81, false)); // mismatched verified device: refused with opt-in too
     assert!(!names(Gp100, 0x15f8, false));
     let p100 = |chip, device, on| has(chip, device, on, "gp100_cold_post");
@@ -1187,6 +1193,26 @@ mod tests {
                 assert_eq!(block, expected.map(at), "{cursor:#x} {bytes} {align}");
             }
         }
+    }
+
+    #[test]
+    fn retired_pages_tracks_128_union_entries_in_runtime_window() {
+        let mut retired = RetiredPages::EMPTY;
+        let at = |page: u64| page << 12;
+        let mut pages = std::vec::Vec::new();
+        for i in 0..128u64 {
+            pages.push((7u32, at(0x100 + i)));
+        }
+        retired.load(7, &pages);
+        // Entry 65 (0x140) and entry 128 (0x17f) must both be avoided, not silently dropped.
+        assert_eq!(
+            retired.block_below(at(0x141), at(1), at(1), at(0)),
+            Some(at(0xff))
+        );
+        assert_eq!(
+            retired.block_below(at(0x180), at(1), at(1), at(0)),
+            Some(at(0xff))
+        );
     }
 
     #[test]

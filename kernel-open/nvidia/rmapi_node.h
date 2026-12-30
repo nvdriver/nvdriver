@@ -10,6 +10,13 @@ struct pci_dev;
 struct nv_rs_gpu_owner;
 struct nv_rs_pci;
 
+/* A PCIe port above a GPU, all zero when there is none. `id` has the format of a GPU id.
+ * Mirrors `PciePort` in src/nvidia/src/rmapi/gpu.rs. */
+struct nv_rs_pcie_port {
+    u16 vendor, device;
+    u32 id;
+};
+
 /* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */
 struct nv_rs_rmapi_gpu_desc {
     struct device *dev;
@@ -35,6 +42,8 @@ struct nv_rs_rmapi_gpu_desc {
     /* PDB_PROP_GPU_PRIMARY_DEVICE: the boot VGA device or the GPU of a firmware framebuffer console
      * (bit 0 of nv_rs_rmapi_gpu.reserved, the BOOT_MASTER bit of the GPU id info). */
     u8 primary;
+    /* The port above the GPU and the port above that one. */
+    struct nv_rs_pcie_port ports[2];
     int (*read32)(void *cookie, u64 offset, u32 *value);
     void (*release)(void *cookie);
     void *cookie;
@@ -83,15 +92,53 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+void nv_rs_rmapi_node_release_power_slot(u32 gpu_id);
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);
 bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);
 #endif
 bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
-void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
+enum nv_rs_bar1_op {
+    NV_RS_BAR1_OP_QUIESCE_SUSPEND = 0,
+    NV_RS_BAR1_OP_COMMIT_PM_SUSPEND = 1,
+    NV_RS_BAR1_OP_RESTORE_SUSPEND = 2,
+    NV_RS_BAR1_OP_REVOKE_LOST = 3,
+    NV_RS_BAR1_OP_REVOKE_DYN = 4,
+    NV_RS_BAR1_OP_QUIESCE_RUNTIME = 5,
+    NV_RS_BAR1_OP_COMMIT_RUNTIME = 6,
+    NV_RS_BAR1_OP_RESTORE_RUNTIME = 7,
+};
+
+int nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
+int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned long deadline);
+int nv_rs_rmapi_quiesce_runtime_bar1(u32 gpu_id);
+int nv_rs_rmapi_quiesce_runtime_bar1_seq(u32 gpu_id, u64 *out_seq);
+void nv_rs_rmapi_commit_pm_bar1_suspend(u32 gpu_id);
+int nv_rs_rmapi_commit_pm_bar1_suspend_bounded(u32 gpu_id, unsigned long deadline);
+u64 nv_rs_rmapi_commit_runtime_bar1(u32 gpu_id);
+void nv_rs_rmapi_restore_bar1_suspend(u32 gpu_id);
+u64 nv_rs_rmapi_pm_bar1_begin(u32 gpu_id, u64 *runtime_seq_out);
+void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
+                                          bool restore_runtime, u64 expected_pm_gen,
+                                          u64 expected_runtime_seq);
+void nv_rs_rmapi_restore_runtime_bar1(u32 gpu_id);
+u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id);
+void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
+void nv_rs_rmapi_rollback_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
+void nv_rs_rmapi_block_pm_bar1_admission(u32 gpu_id);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
+void nv_rs_rmapi_runtime_userd_ready_seq(u32 gpu_id, u64 expected_seq);
+u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id);
+bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen);
+void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id);
+void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end);
+void nv_rs_rmapi_bar1_static_ready(u32 gpu_id, u64 static_end);
+void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32 gpu_id);
+void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32 gpu_id, u64 expected_seq);
+void nv_rs_rmapi_revoke_native_dmabufs(u32 gpu_id, bool revoke_static);
 bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
+bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id);
 bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out);
 void nv_rs_rmapi_drop_revoked_dmabuf_pins(u32 gpu_id);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
@@ -99,15 +146,17 @@ void nv_rs_rmapi_file_post(u64 owner);
 bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
+void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id);
 bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_engine_events_later(void);
 u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry);
 void nv_rs_rmapi_pgraph_rc_release_slots(u32 gpu_id, u64 reservation_epoch, u32 slots);
 void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id);
+void nv_rs_rmapi_pgraph_rc_request_poll_delayed(u32 gpu_id, u32 delay_ms);
 void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                           u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr,
-                                          u64 reservation_epoch);
+                                          u64 restarts, u64 reservation_epoch);
 void nv_rs_rmapi_purge_pgraph_rc_gpu(u32 gpu_id);
 void nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(u32 gpu_id, u64 inst_ptr);
 #else
@@ -127,6 +176,10 @@ void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 u64 nv_rs_rmapi_os_file_owner(struct file *filp);
 u32 nv_rs_rmapi_os_ns_pid(u32 pid);
+bool nv_rs_rmapi_os_in_init_pid_ns(void);
+u64 nv_rs_rmapi_os_get_pid(u32 pid);
+void nv_rs_rmapi_os_put_pid(u64 handle);
+u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle);
 u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
 void nv_rs_rmapi_os_release_cap(u64 token);
 /* external_client: the open counts as an external kernel client (nvidia_dev_get without reset_aware). */
@@ -134,9 +187,11 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client);
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client);
 void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause);
 void nv_rs_rmapi_fail_user_mappings(u32 gpu_id);
+int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head);
 
 /* gtt_evict is in effect: video memory may move to system memory. */
 bool nv_rs_rmapi_gtt_evict_enabled(void);
+bool nv_rs_rmapi_lock_park_enabled(void);
 /* gtt_evict_mapped is in effect: mapped video memory may move to system memory. */
 bool nv_rs_rmapi_evict_mapped_enabled(void);
 size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap);

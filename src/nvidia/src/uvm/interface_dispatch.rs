@@ -114,6 +114,7 @@ impl UvmGpuDescriptor {
             0x1db6 => b"Tesla V100-PCIE-32GB",
             0x1db8 => b"Tesla V100-SXM3-32GB",
             0x1dba => b"Quadro GV100\0\0\0\0\0\0\0\0",
+            0x1df0 => b"Tesla PG500-216\0\0\0\0\0",
             _ if fb_size_bytes <= 16 * 1024 * 1024 * 1024 => b"Tesla V100-SXM2-16GB",
             _ => b"Tesla V100-SXM2-32GB",
         };
@@ -1016,6 +1017,8 @@ struct RetainedChannelSlot {
     va_space_handle: u64,
     user_client: u32,
     user_channel: u32,
+    gpu_id: Option<u32>,
+    instance_id: u64,
     owner: BridgeOwner,
     stopped: bool,
     bound_resources: u32,
@@ -1792,12 +1795,34 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         vidmem_aperture: bool,
         pasid: u32,
     ) -> Result<u64, NvStatus> {
+        self.set_page_directory_after(
+            va_space,
+            phys_address,
+            num_entries,
+            vidmem_aperture,
+            pasid,
+            || Ok(()),
+        )
+    }
+
+    /// Publishes the page directory only after `confirm` succeeds so a failed
+    /// hardware-owner update leaves the previously published root intact.
+    pub fn set_page_directory_after(
+        &mut self,
+        va_space: u64,
+        phys_address: u64,
+        num_entries: u32,
+        vidmem_aperture: bool,
+        pasid: u32,
+        confirm: impl FnOnce() -> Result<(), NvStatus>,
+    ) -> Result<u64, NvStatus> {
         if num_entries == 0 || (phys_address & 0xfff) != 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         self.check_address_space_active(va_space)?;
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
+                confirm()?;
                 slot.last_vidmem_pde3 = slot.vidmem_recovery_pde3();
                 slot.page_dir = Some(UvmPageDirectoryRoot {
                     phys: phys_address,
@@ -2780,6 +2805,37 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         )
     }
 
+    fn retained_channel_index(&self, retained_channel: u64) -> Option<usize> {
+        self.retained_channels
+            .iter()
+            .position(|slot| slot.is_some_and(|c| c.handle == retained_channel))
+    }
+
+    /// Records the resolved `(gpu_id, instance_id)` identity for a retained user channel.
+    pub fn set_retained_channel_identity(
+        &mut self,
+        retained_channel: u64,
+        gpu_id: Option<u32>,
+        instance_id: u64,
+    ) {
+        if let Some(idx) = self.retained_channel_index(retained_channel)
+            && let Some(slot) = self.retained_channels[idx].as_mut()
+        {
+            slot.gpu_id = gpu_id;
+            slot.instance_id = instance_id;
+        }
+    }
+
+    /// Returns `(user_client, user_channel, gpu_id, instance_id)` for a retained user channel.
+    pub fn retained_channel_stop_info(
+        &self,
+        retained_channel: u64,
+    ) -> Option<(u32, u32, Option<u32>, u64)> {
+        let idx = self.retained_channel_index(retained_channel)?;
+        let c = self.retained_channels[idx]?;
+        Some((c.user_client, c.user_channel, c.gpu_id, c.instance_id))
+    }
+
     /// Returns the 16-byte GPU UUID for a UVM device handle.
     pub fn device_uuid(&self, device: u64) -> Option<[u8; 16]> {
         self.device_gpu(device).ok().map(|g| g.uuid)
@@ -2918,6 +2974,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     va_space_handle: va_space,
                     user_client,
                     user_channel,
+                    gpu_id: None,
+                    instance_id: 0,
                     owner,
                     stopped: false,
                     bound_resources: 0,
@@ -3920,9 +3978,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if status != NvStatus::OK {
             return status;
         }
-        for (o, &i) in output.iter_mut().zip(input.iter()) {
-            *o = core::hint::black_box(i);
-        }
+        crate::le::idx::copy(output, input);
         NvStatus::OK
     }
 
@@ -3939,9 +3995,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        for (o, &i) in output.iter_mut().zip(input.iter()) {
-            *o = core::hint::black_box(i);
-        }
+        crate::le::idx::copy(output, input);
         NvStatus::OK
     }
 
@@ -3955,9 +4009,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        for b in auth_tag.iter_mut() {
-            *b = core::hint::black_box(0);
-        }
+        crate::le::idx::zero(auth_tag);
         NvStatus::OK
     }
 
@@ -4873,6 +4925,54 @@ mod tests {
             reg.set_page_directory(vas, 0x10_0000, 512, true, 0),
             Ok(0x10_0000)
         );
+        // Validation errors reject before invoking the hardware confirmation closure.
+        let mut called = false;
+        assert_eq!(
+            reg.set_page_directory_after(vas, 0x20_0001, 256, false, 1, || {
+                called = true;
+                Ok(())
+            }),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(!called);
+        assert_eq!(
+            reg.set_page_directory_after(vas + 99, 0x20_0000, 256, false, 1, || {
+                called = true;
+                Ok(())
+            }),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
+        assert!(!called);
+
+        // A failed hardware confirmation leaves the published root and recovery PDE3 intact.
+        let timeout = crate::rmapi::status::TIMEOUT;
+        assert_eq!(
+            reg.set_page_directory_after(vas, 0x20_0000, 256, false, 1, || Err(timeout)),
+            Err(timeout)
+        );
+        let slot = reg
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == vas)
+            .unwrap();
+        assert_eq!(
+            (
+                slot.page_dir,
+                slot.last_vidmem_pde3,
+                slot.page_dir_entries,
+                slot.page_dir_pasid,
+            ),
+            (
+                Some(UvmPageDirectoryRoot {
+                    phys: 0x10_0000,
+                    vidmem: true,
+                }),
+                0,
+                512,
+                0,
+            )
+        );
         assert_eq!(reg.unset_page_directory(vas), NvStatus::OK);
 
         assert_eq!(
@@ -5379,6 +5479,8 @@ mod tests {
         assert!(d16.name.starts_with(b"Tesla V100-SXM2-16GB\0"));
         assert_eq!(d32.fb_size_bytes, 32 * 1024 * 1024 * 1024);
         assert!(d32.name.starts_with(b"Tesla V100-SXM2-32GB\0"));
+        let pg500 = UvmGpuDescriptor::tesla_v100(uuid32, 0x1df0 << 16, 32 * 1024 * 1024 * 1024);
+        assert!(pg500.name.starts_with(b"Tesla PG500-216\0"));
 
         // Sub-1 GiB clamped VRAM limits must be preserved (never expanded to 32 GiB), while
         // fb_size_bytes == 0 retains the 32 GiB unknown-size fallback.
@@ -6625,5 +6727,30 @@ mod tests {
         assert_eq!(lower, [8 * GIB]);
         assert_eq!(reg.pma_free_pages(device, &lower, GIB), NvStatus::OK);
         assert_eq!(reg.pma_free_pages(device, &upper, PAGE_2M), NvStatus::OK);
+    }
+
+    #[test]
+    fn retained_channel_identity_round_trips_through_stop_info() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x91; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 << 30))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(device, 0, 1 << 40, false).unwrap();
+        let rch = reg
+            .retain_channel(vas, 0xc1d0_1111, 0xaaaa_2222, BridgeOwner::default())
+            .unwrap();
+        assert_eq!(
+            reg.retained_channel_stop_info(rch),
+            Some((0xc1d0_1111, 0xaaaa_2222, None, 0))
+        );
+        reg.set_retained_channel_identity(rch, Some(3), 42);
+        assert_eq!(
+            reg.retained_channel_stop_info(rch),
+            Some((0xc1d0_1111, 0xaaaa_2222, Some(3), 42))
+        );
+        assert_eq!(reg.release_channel(rch), NvStatus::OK);
+        assert_eq!(reg.retained_channel_stop_info(rch), None);
     }
 }
