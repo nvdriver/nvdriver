@@ -1302,18 +1302,7 @@ impl ReplayableFaultRing {
         if !self.enabled || self.max_entries == 0 || (self.max_entries as usize) > ring.len() {
             return Ok(false);
         }
-        if self.pending_get_sync
-            || self.pending_replay_start
-            || self.pending_cancel_global
-            || self.cancelled_ready_len > 0
-        {
-            return Ok(true);
-        }
-        if self.cached_get != self.cached_put {
-            return Ok(true);
-        }
-        let idx = self.cached_get as usize;
-        if idx < ring.len() && FaultPacket::is_valid_raw(&ring[idx]) {
+        if self.has_pending_without_put(ring) {
             return Ok(true);
         }
         let put = self.read_put(io)?;
@@ -1322,6 +1311,22 @@ impl ReplayableFaultRing {
         }
         self.cached_put = put.index % self.max_entries;
         Ok(self.cached_get != self.cached_put)
+    }
+
+    /// Known work and the coherent ring's next packet can be checked without a BAR0 PUT read.
+    pub fn has_pending_without_put(&self, ring: &[[u32; 8]]) -> bool {
+        if self.pending_get_sync
+            || self.pending_replay_start
+            || self.pending_cancel_global
+            || self.cancelled_ready_len > 0
+        {
+            return true;
+        }
+        if self.cached_get != self.cached_put {
+            return true;
+        }
+        let idx = self.cached_get as usize;
+        ring.get(idx).is_some_and(FaultPacket::is_valid_raw)
     }
 
     /// Fetches up to `out_batch.len()` coalesced faults (or at most `max_raw` raw entries)

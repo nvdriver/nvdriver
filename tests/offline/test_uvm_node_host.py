@@ -1894,9 +1894,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_out,
                                             u32 *replays_out, u32 *cancelled_gpu_id_out,
-                                            u64 *cancelled_inst_ptr_out, u64 *cancelled_va_out)
+                                            u64 *cancelled_inst_ptr_out, u64 *cancelled_va_out,
+                                            bool *keep_legacy_polling_out)
     {
-        (void)legacy;
+        *keep_legacy_polling_out = legacy;
         M.replayable_calls++;
         *pages_mapped_out = 1;
         *replays_out = 1;

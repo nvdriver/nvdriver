@@ -114,7 +114,8 @@ extern u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_ou
                                                u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
                                                u64 *cancelled_inst_ptr_out,
-                                               u64 *cancelled_va_out);
+                                               u64 *cancelled_va_out,
+                                               bool *keep_legacy_polling_out);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         bool mmu_already_cancelled, u32 *ch_out, u32 *tsg_out,
                                         u32 *diag_out, bool *stale_out, bool *retry_out);
@@ -301,15 +302,15 @@ void nv_rs_uvm_schedule_deferred_drain(void)
 {
     schedule_work(&nv_rs_uvm_drain_work);
 }
-/* Why the fault poll worker runs: the legacy fault rings (GV100 and the managed ranges on demand) and the GA10x R620
+/* Why the fault poll worker runs: managed ranges or known work on legacy rings (GV100), and the GA10x R620
  * replayable buffers registered with GSP-RM (`uvm_r620`, counted in `nv_rs_uvm_fault_poll_r620_count`). The worker
  * runs while any reason is set, so a stop meant for the legacy rings (the last ring nvidia_rs services disabled or
  * taken by stock nvidia-uvm.ko, `serviced_fault_ring` in rmapi_engine.rs) does not strand a buffer GSP-RM still
  * writes. The third reason: a cancelled fault of a legacy ring still waits for its delivery while stock nvidia-uvm.ko
  * may own every ring (`keep_fault_worker` in rmapi_engine.rs). The fourth: a take by stock left managed pages out,
  * which a pass still has to map (`owe_take_backfill` there). Changed under `nv_rs_uvm_fault_poll_mutex`, a leaf lock
- * the worker never takes, except that the worker clears the third and the fourth reason itself, under the RM API node
- * lock, which their setters hold too. */
+ * the worker never takes. The worker clears the legacy reason under both the RM API node and UVM locks so a new
+ * ring or managed mapping cannot lose its wake. It clears cancel/backfill under the RM API node lock. */
 #define NV_RS_UVM_FAULT_POLL_LEGACY 1
 #define NV_RS_UVM_FAULT_POLL_R620 2
 #define NV_RS_UVM_FAULT_POLL_CANCEL 4
@@ -426,10 +427,15 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
                       (NV_RS_UVM_FAULT_POLL_LEGACY | NV_RS_UVM_FAULT_POLL_CANCEL |
                        NV_RS_UVM_FAULT_POLL_BACKFILL)) != 0;
             if (mutex_trylock(&nv_rs_uvm_lock)) {
+                bool keep_legacy_polling = false;
+
                 raw = nv_rs_uvm_service_replayable_faults(legacy, &mapped, &replays,
                                                           &cancelled_gpu_id,
                                                           &cancelled_inst_ptr,
-                                                          &cancelled_va);
+                                                          &cancelled_va,
+                                                          &keep_legacy_polling);
+                if (legacy && !keep_legacy_polling)
+                    atomic_andnot(NV_RS_UVM_FAULT_POLL_LEGACY, &nv_rs_uvm_fault_poll_active);
                 mutex_unlock(&nv_rs_uvm_lock);
             }
             has_cancelled = (cancelled_inst_ptr != 0 || cancelled_gpu_id != 0);
@@ -444,6 +450,8 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
                     nv_rs_rmapi_requeue_replayable_cancelled(cancelled_gpu_id,
                                                              cancelled_inst_ptr,
                                                              cancelled_va);
+                    if (nv_rs_rmapi_has_ready_cancelled())
+                        atomic_or(NV_RS_UVM_FAULT_POLL_CANCEL, &nv_rs_uvm_fault_poll_active);
                 }
             }
             if ((atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_CANCEL) &&
@@ -525,7 +533,7 @@ static void nv_rs_uvm_fault_poll_want(int reason)
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
-/* The legacy fault rings want the worker. */
+/* A managed range or known replayable work wants the worker. */
 void nv_rs_uvm_fault_poll_start(void)
 {
     nv_rs_uvm_fault_poll_want(NV_RS_UVM_FAULT_POLL_LEGACY);

@@ -77,11 +77,12 @@ static void nv_rs_rmapi_node_unlock(void) { node_locked = false; }
 static u32 cancels, delivered;
 /* Passes until the pages that a take left out are mapped. */
 static u32 owed_passes;
-static bool busy, second;
+static bool busy, second, managed_ranges;
 static u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *mapped, u32 *replays, u32 *gpu,
-                                               u64 *inst, u64 *va)
+                                               u64 *inst, u64 *va, bool *keep_legacy_polling)
 {
     (void)mapped; (void)replays;
+    *keep_legacy_polling = legacy && managed_ranges;
     if (legacy && owed_passes)
         owed_passes--;
     if (legacy && cancels) {
@@ -123,6 +124,15 @@ static void tick(void)
 }
 int main(void)
 {
+    assert(!queued && !nv_rs_uvm_fault_poll_active);
+    managed_ranges = true;
+    nv_rs_uvm_fault_poll_start();
+    tick();
+    assert(queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_LEGACY);
+    managed_ranges = false;
+    tick();
+    assert(!queued && !nv_rs_uvm_fault_poll_active);
+
     /* Stock took the only ring: the legacy stop leaves the worker to the cancels. */
     nv_rs_uvm_fault_poll_start();
     cancels = 2;
@@ -135,12 +145,14 @@ int main(void)
     tick();
     assert(delivered == 2 && !cancels && !queued && !nv_rs_uvm_fault_poll_active);
     /* With a serviced ring the worker goes on for that one only. */
+    managed_ranges = true;
     nv_rs_uvm_fault_poll_start();
     cancels = 1;
     nv_rs_uvm_fault_poll_cancels();
     tick();
     assert(delivered == 3 && queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_LEGACY);
     nv_rs_uvm_fault_poll_stop();
+    managed_ranges = false;
     assert(!queued);
     /* A second page of a run that its Xid 31 ended: a line, but no second Xid. */
     assert(strstr(xid, "31, Channel") && !note[0]);
@@ -193,6 +205,16 @@ int main(void)
     assert(interleave_clear_mask == 0);
     assert(nv_rs_uvm_fault_poll_active == 0 && queued);
     queued = false;
+
+    /* A retry from the last legacy pass is kept even when the last range is gone. */
+    nv_rs_uvm_fault_poll_start();
+    cancels = 1;
+    busy = true;
+    tick();
+    assert(queued && cancels == 1 && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_CANCEL);
+    busy = false;
+    tick();
+    assert(!queued && !cancels && !nv_rs_uvm_fault_poll_active);
     return 0;
 }
 """

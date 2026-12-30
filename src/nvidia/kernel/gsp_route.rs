@@ -10829,7 +10829,7 @@ fn has_async_waiters(node: &Node) -> bool {
     }
     let rm_async = rm_semsurf || mem_mappers()[..mem_mappers_hi()].iter().any(MemMapper::has_work);
     HAS_RM_SEMSURF_OR_MM_WAITERS.store(rm_async, core::sync::atomic::Ordering::Release);
-    rm_async || FAST_SEMSURF_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
+    rm_async
 }
 
 /// Builds the hardirq non-stall fast-post table (`entries[..entry_count]` for OS-events and
@@ -14417,7 +14417,7 @@ fn pump_fast_semsurf_waiters_inner(
 /// Fast-path no-op (single atomic load) when no lock-decoupled waiters exist.
 #[inline(never)]
 pub(crate) fn pump_fast_semsurf_waiters(gpu: u32) {
-    if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+    if !fast_semsurf_has_waiters() {
         return;
     }
     let _ = pump_fast_semsurf_waiters_inner(
@@ -14427,6 +14427,11 @@ pub(crate) fn pump_fast_semsurf_waiters(gpu: u32) {
         true,
         &mut AllocLockedSemMem,
     );
+}
+
+/// Fast controls publish and retire waiters without rebuilding the RM event snapshot.
+pub(crate) fn fast_semsurf_has_waiters() -> bool {
+    FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
 }
 
 /// Lock-decoupled fast path for `nv_rs_modeset_semsurf_read`.
@@ -24872,6 +24877,23 @@ mod tests {
             slots,
         }));
 
+        // The snapshot has no RM work. Fast waiter insert and retirement change IRQ
+        // fallback immediately, without publishing a new snapshot in either direction.
+        sync_fast_nonstall_table(node);
+        let fast_post = || crate::ga10x_events::fast_post_nonstall(rec.gpu, 1);
+        assert_eq!(fast_post(), 0);
+        let mut reg = [0u8; 32];
+        reg[8..16].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(client, 0x104, 0x00da_0003, &mut reg, false, &mut fast_os),
+            Some(0)
+        );
+        assert_eq!(fast_post(), 1);
+        fast_os.wr64(0x1001, 0, 10);
+        assert!(pump_fast_semsurf_waiters_inner(Some(rec.gpu), None, false, true, &mut fast_os));
+        assert_eq!(fast_post(), 0);
+        fast_os.wr64(0x1001, 0, 0);
+
         // A. Older RM waiter (wait=10, new=11) + newer fast waiter (wait=10, new=12):
         //    overflowed unregister MUST defer to RM so older RM waiter (11) is removed,
         //    leaving newer fast waiter (12) intact.
@@ -24895,11 +24917,7 @@ mod tests {
                 .register_semsurf_waiter(&rec, mk_rm_waiter(10, 11), &mut rm_os),
             status::OK
         );
-        let mut reg = [0u8; 32];
-        reg[0..8].copy_from_slice(&0u64.to_le_bytes());
-        reg[8..16].copy_from_slice(&10u64.to_le_bytes());
         reg[16..24].copy_from_slice(&12u64.to_le_bytes());
-        reg[24..32].copy_from_slice(&0u64.to_le_bytes());
         assert_eq!(
             fast_semsurf_control_with(client, 0x104, 0x00da_0003, &mut reg, false, &mut fast_os),
             Some(0)
@@ -25021,7 +25039,7 @@ mod tests {
         assert!(has_async_waiters(&node));
         assert!(FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
         assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 40, 0));
-        assert!(has_async_waiters(&node)); // fast surface still published
+        assert!(!has_async_waiters(&node)); // fast surface still published, with no waiters
         assert!(!FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
 
         // E. The deferred pass shares SEMSURF_KCB between refused HOST engine callbacks and RM

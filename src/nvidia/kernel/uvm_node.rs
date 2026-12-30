@@ -6,6 +6,7 @@ use crate::rmapi_node;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_node::pci_dma_retained_on_exit as gpu_dma_retained;
 use core::ffi::{c_char, c_void};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::channel::PageDir;
@@ -67,7 +68,6 @@ unsafe extern "C" {
         first_dma: u64,
         count: u32,
     ) -> i32;
-    fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_r620(on: bool);
     fn nv_rs_uvm_fault_poll_r620_abandon();
     fn nv_rs_uvm_schedule_deferred_drain();
@@ -5682,6 +5682,11 @@ impl Backend for KernelUvmBackend {
         if st == status::OK {
             tree.pdb_detached = false;
             tree.quarantine_unset_pending = false;
+            let gpu = tree.gpu_id;
+            // A GPU VA space added after mmap can now fault on its owner's existing ranges.
+            if gpu_can_service_eager_replayable_faults(gpu) && gpu_has_managed_fault_range(gpu) {
+                crate::rmapi_engine::start_fault_poll_for_managed_range();
+            }
         }
         Ok(st)
     }
@@ -6718,10 +6723,6 @@ impl Backend for KernelUvmBackend {
         if vma.is_null() {
             return Ok(status::INVALID_STATE);
         }
-        // SAFETY: reads two flags of each slot of a static array and follows no pointer. `.mmap` does not hold the RM
-        // API node lock, so a flag can change right after: it only decides whether the fault poll is started below, and
-        // that worker looks again under both locks.
-        let any_on_demand = unsafe { rmapi_node::is_replayable_fault_buffer_enabled() };
         let eager = {
             // SAFETY: caller holds `nv_rs_uvm_lock`; borrow ends before rollback/free.
             let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
@@ -6843,10 +6844,8 @@ impl Backend for KernelUvmBackend {
             pages: pages as u32,
             cpu_pages: ptr_array,
         };
-        if any_on_demand {
-            // SAFETY: only queues the fault worker.
-            unsafe { nv_rs_uvm_fault_poll_start() };
-        }
+        MANAGED_FAULT_RANGES_PRESENT.store(true, Ordering::SeqCst);
+        crate::rmapi_engine::start_fault_poll_for_managed_range();
         Ok(status::OK)
     }
 
@@ -6858,6 +6857,7 @@ impl Backend for KernelUvmBackend {
             .find(|e| e.active && e.owner == owner && e.base == base)
         {
             free_managed_range_slot(slot, false);
+            update_managed_fault_ranges_present(table.as_slice());
         }
         Ok(())
     }
@@ -7217,6 +7217,28 @@ fn next_closed_owner() -> u16 {
 }
 
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
+
+// RM ring activation holds the RM lock without the UVM lock. It uses this presence hint
+// to schedule a pass, which checks actual range and tree ownership before touching BAR0.
+static MANAGED_FAULT_RANGES_PRESENT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn managed_fault_ranges_present() -> bool {
+    MANAGED_FAULT_RANGES_PRESENT.load(Ordering::SeqCst)
+}
+
+fn update_managed_fault_ranges_present(ranges: &[ManagedRange]) {
+    MANAGED_FAULT_RANGES_PRESENT.store(ranges.iter().any(|range| range.active), Ordering::SeqCst);
+}
+
+fn gpu_has_managed_fault_range(gpu: u32) -> bool {
+    // SAFETY: both tables are serialized by the caller's UVM lock, with no mutable borrow.
+    let (ranges, trees) = unsafe { (&*ptr::addr_of!(MANAGED_RANGES), &*ptr::addr_of!(PAGE_TREES)) };
+    ranges.iter().any(|range| {
+        range.active && trees.iter().any(|tree| {
+            tree.gpu_id == gpu && takes_owner_mappings(tree, range.owner)
+        })
+    })
+}
 
 /// Semaphore pools and managed ranges allocate all their kernel pages at once. Admit
 /// `request` bytes under the host-RAM budget, counting the live pools and ranges (pending
@@ -7906,6 +7928,7 @@ fn close_eager_range(owner: usize, start: u64, end: u64) -> NvStatus {
             free_managed_range_slot(slot, false);
         }
     }
+    update_managed_fault_ranges_present(table.as_slice());
     status::OK
 }
 
@@ -7916,6 +7939,7 @@ fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
             free_managed_range_slot(slot, rmapi_lock_held);
         }
     }
+    update_managed_fault_ranges_present(table.as_slice());
 }
 
 /// On-demand `FaultPageMapper` bridging GV100 replayable MMU faults to `MANAGED_RANGES`
@@ -8135,7 +8159,7 @@ pub(crate) fn fault_poll_r620_abandon() {
 /// Returns the raw fault packet count serviced in this pass.
 ///
 /// # Safety
-/// Caller holds `nv_rs_uvm_lock`; `pages_mapped_out` and `replays_out` are optional writable pointers.
+/// Caller holds `nv_rs_uvm_lock`; all non-null output pointers are writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
     legacy: bool,
@@ -8144,7 +8168,9 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
     cancelled_gpu_id_out: *mut u32,
     cancelled_inst_ptr_out: *mut u64,
     cancelled_va_out: *mut u64,
+    keep_legacy_polling_out: *mut bool,
 ) -> u32 {
+    // SAFETY: caller holds the RM node and UVM locks and provides writable non-null outputs.
     unsafe {
         if !cancelled_gpu_id_out.is_null() {
             ptr::write(cancelled_gpu_id_out, 0);
@@ -8158,16 +8184,19 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
         // the legacy rings are skipped once none wants the worker (the last ring nvidia_rs services disabled or taken
         // by stock nvidia-uvm.ko) while an R620 buffer keeps it running; a ring stock owns is skipped in the pass
-        let serviced = if legacy {
+        let (serviced, keep_legacy_polling) = if legacy {
             with_rmapi_lock(|| {
                 rmapi_node::retry_take_backfills(|gpu| {
                     map_managed_for_take(gpu, true) == TakeBackfill::Complete
                 });
-                rmapi_node::service_replayable_faults(&mut mapper)
+                rmapi_node::service_replayable_faults(&mut mapper, gpu_has_managed_fault_range)
             })
         } else {
-            None
+            (None, false)
         };
+        if !keep_legacy_polling_out.is_null() {
+            ptr::write(keep_legacy_polling_out, keep_legacy_polling);
+        }
         // GA10x/AD10x under GSP-RM: the replayable buffers `uvm_r620` registered (none unless uvm_r620_faults=2) whose
         // pushes need the BAR0 window; the others are passed after the RM API node lock ([`nv_rs_uvm_service_r620`])
         let r620 = with_rmapi_lock(r620_poll);

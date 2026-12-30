@@ -271,7 +271,6 @@ unsafe extern "C" {
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_rmapi_alloc_fails(fails: bool);
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-    fn nv_rs_rmapi_fast_post_nonstall(gpu_id: u32, mask: u32) -> u32;
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_fast_nonstall_reset();
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -12481,16 +12480,6 @@ pub(crate) unsafe fn uvm_bind_channel_resources(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn is_replayable_fault_buffer_enabled() -> bool {
-    unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).any_fault_buffer_enabled() }
-}
-
-#[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn is_replayable_fault_buffer_enabled() -> bool {
-    false
-}
-
-#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gpu_replayable_fault_buffer_enabled(gpu_id: u32) -> bool {
     unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).gpu_fault_buffer_enabled(gpu_id) }
 }
@@ -12561,8 +12550,10 @@ pub(crate) unsafe fn retry_take_backfills(_backfill: impl FnMut(u32) -> bool) {}
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn service_replayable_faults(
     mapper: &mut impl nv_rs_core::uvm::replayable_faults::FaultPageMapper,
-) -> Option<(nv_rs_core::uvm::replayable_faults::ServiceSummary, u32)> {
-    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).service_all_replayable_faults(mapper) }
+    has_managed_ranges: impl FnMut(u32) -> bool,
+) -> (Option<(nv_rs_core::uvm::replayable_faults::ServiceSummary, u32)>, bool) {
+    // SAFETY: the caller holds the RM API node lock, which serializes LIVE_ENGINES access.
+    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).poll_replayable_faults(mapper, has_managed_ranges) }
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -12593,8 +12584,9 @@ pub extern "C" fn nv_rs_modeset_retire_gpu(_gpu_id: u32) -> bool {
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn service_replayable_faults(
     _mapper: &mut impl nv_rs_core::uvm::replayable_faults::FaultPageMapper,
-) -> Option<(nv_rs_core::uvm::replayable_faults::ServiceSummary, u32)> {
-    None
+    _has_managed_ranges: impl FnMut(u32) -> bool,
+) -> (Option<(nv_rs_core::uvm::replayable_faults::ServiceSummary, u32)>, bool) {
+    (None, false)
 }
 
 /// Performs Robust Channel (RC) fault recovery for a cancelled/fatal MMU fault under
@@ -15167,7 +15159,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
         }
         fn record_seen(&mut self, _slot: usize) {}
         fn fast_post_nonstall(&mut self, engine_slots: u32) -> u32 {
-            unsafe { nv_rs_rmapi_fast_post_nonstall(self.gpu_id, engine_slots) }
+            crate::ga10x_events::fast_post_nonstall(self.gpu_id, engine_slots)
         }
         fn queue_pending(&mut self, rm_slots: u32) {
             self.queued_pending |= rm_slots;

@@ -1886,23 +1886,33 @@ impl StormGuardedServicer {
     /// uncertain post-write `0x140` readback retries the clear once and wakes the IRQ
     /// thread for bounded recovery rather than dropping the wake with sources masked.
     pub fn top_half(&self, io: &mut impl RegisterIo) -> Result<bool, NvStatus> {
+        self.top_half_with_status(io).map(|(wake, _)| wake)
+    }
+
+    /// Also returns the raw stall status sampled by the top half, if it read the register.
+    pub fn top_half_with_status(
+        &self,
+        io: &mut impl RegisterIo,
+    ) -> Result<(bool, Option<u32>), NvStatus> {
         if self.active_mask == 0 {
-            return Ok(false);
+            return Ok((false, None));
         }
         let intr = io.read32(PMC_INTR_0)?;
         if is_pri_fault_word(intr) {
             return Err(NvStatus(0x40));
         }
         if (intr & self.active_mask) == 0 {
-            return Ok(false);
+            return Ok((false, Some(intr)));
         }
         io.write32(PMC_INTR_EN_CLEAR_0, self.active_mask)?;
         match io.read32(PMC_INTR_EN_0) {
-            Ok(en) if !is_pri_fault_word(en) && (en & self.active_mask) == 0 => Ok(true),
+            Ok(en) if !is_pri_fault_word(en) && (en & self.active_mask) == 0 => {
+                Ok((true, Some(intr)))
+            }
             _ => {
                 let _ = io.write32(PMC_INTR_EN_CLEAR_0, self.active_mask);
                 let _ = io.read32(PMC_INTR_EN_0);
-                Ok(true)
+                Ok((true, Some(intr)))
             }
         }
     }
