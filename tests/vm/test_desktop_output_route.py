@@ -383,6 +383,7 @@ static uint32_t g_gpu_id = 7, g_page_kind = 0xfe, g_page_gen = 0;
 static int scanout_active, atomic_enable_cnt, atomic_disable_cnt;
 static int blob_cnt, fb_cnt, dumb_cnt, pending_flip, nvkms_cmd59_head = -1;
 static uint64_t pending_cookie;
+static uint32_t evo_unsupported_cmd = 10;
 
 static int evo_open(const char *path, int flags, ...) {
     (void)flags;
@@ -554,7 +555,12 @@ static int evo_ioctl(int fd, unsigned long op, ...) {
         case 9: case 15: case 22: case 25: case 35: case 36: case 50: case 54:
             errno = ENODEV; return -1;
         case 10: case 12: case 14: case 37:
-            errno = EOPNOTSUPP; return -1;
+            if (q->cmd == evo_unsupported_cmd) {
+                errno = EOPNOTSUPP; return -1;
+            }
+            if (q->cmd == 14)
+                memset(b + 20, 0, 16); /* idle reply: no head busy */
+            return 0;
         case 11: case 44:
             errno = EOPNOTSUPP; return -1;
         case 13:
@@ -584,19 +590,31 @@ static int evo_ioctl(int fd, unsigned long op, ...) {
 int main(void) {
     struct smoke_result r;
 
-    /* 1. EVO physical GPU: -EOPNOTSUPP on cmds 10/12/14/37 accepted, scanout enabled around cmd 59 on crtc_mask head 1 */
-    memset(&r, 0, sizeof(r));
-    r.first_crtc_id = 42; r.crtc_mask = 0x2; r.first_connector_id = 55;
-    r.first_mode.hdisplay = 1920; r.first_mode.vdisplay = 1080;
-    assert(check_dev_info(mock_drm_fd, &r) == 1);
-    assert(evo_page_kind(&r) == 1);
-    assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 1);
-    assert(nvkms_cmd59_head == 1);
-    assert(atomic_enable_cnt == 1 && atomic_disable_cnt == 1 && !scanout_active);
-    assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);
+    /* 1. EVO physical GPU: each of cmds 10/12/14/37 may be the lone -EOPNOTSUPP and must still pass.
+     * Scanout is enabled around cmd 59 on the selected CRTC; cmd 59 uses the hardware head 0. */
+    {
+        static const uint32_t evo_cmds[] = {10, 12, 14, 37};
+        size_t k;
+
+        for (k = 0; k < sizeof(evo_cmds) / sizeof(evo_cmds[0]); k++) {
+            evo_unsupported_cmd = evo_cmds[k];
+            ms_open_seq = 0; next_ev_fd = -1; nvkms_cmd59_head = -1;
+            atomic_enable_cnt = atomic_disable_cnt = 0;
+            memset(&r, 0, sizeof(r));
+            r.first_crtc_id = 42; r.crtc_mask = 0x2; r.first_connector_id = 55;
+            r.first_mode.hdisplay = 1920; r.first_mode.vdisplay = 1080;
+            assert(check_dev_info(mock_drm_fd, &r) == 1);
+            assert(evo_page_kind(&r) == 1);
+            assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 1);
+            assert(nvkms_cmd59_head == 0);
+            assert(atomic_enable_cnt == 1 && atomic_disable_cnt == 1 && !scanout_active);
+            assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);
+        }
+    }
 
     /* 2. Non-EVO physical GPU: -EOPNOTSUPP on cmd 10 must still fail */
     g_page_kind = 0x00; g_page_gen = 2;
+    evo_unsupported_cmd = 10;
     ms_open_seq = 0; next_ev_fd = -1;
     memset(&r, 0, sizeof(r));
     r.first_crtc_id = 42; r.crtc_mask = 0x2; r.first_connector_id = 55;
