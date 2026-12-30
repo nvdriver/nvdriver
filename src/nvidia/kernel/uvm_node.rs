@@ -6,7 +6,6 @@ use crate::rmapi_node;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_node::pci_dma_retained_on_exit as gpu_dma_retained;
 use core::ffi::{c_char, c_void};
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::channel::PageDir;
@@ -5682,11 +5681,6 @@ impl Backend for KernelUvmBackend {
         if st == status::OK {
             tree.pdb_detached = false;
             tree.quarantine_unset_pending = false;
-            let gpu = tree.gpu_id;
-            // A GPU VA space added after mmap can now fault on its owner's existing ranges.
-            if gpu_can_service_eager_replayable_faults(gpu) && gpu_has_managed_fault_range(gpu) {
-                crate::rmapi_engine::start_fault_poll_for_managed_range();
-            }
         }
         Ok(st)
     }
@@ -6844,8 +6838,6 @@ impl Backend for KernelUvmBackend {
             pages: pages as u32,
             cpu_pages: ptr_array,
         };
-        MANAGED_FAULT_RANGES_PRESENT.store(true, Ordering::SeqCst);
-        crate::rmapi_engine::start_fault_poll_for_managed_range();
         Ok(status::OK)
     }
 
@@ -6857,7 +6849,6 @@ impl Backend for KernelUvmBackend {
             .find(|e| e.active && e.owner == owner && e.base == base)
         {
             free_managed_range_slot(slot, false);
-            update_managed_fault_ranges_present(table.as_slice());
         }
         Ok(())
     }
@@ -7217,28 +7208,6 @@ fn next_closed_owner() -> u16 {
 }
 
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
-
-// RM ring activation holds the RM lock without the UVM lock. It uses this presence hint
-// to schedule a pass, which checks actual range and tree ownership before touching BAR0.
-static MANAGED_FAULT_RANGES_PRESENT: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn managed_fault_ranges_present() -> bool {
-    MANAGED_FAULT_RANGES_PRESENT.load(Ordering::SeqCst)
-}
-
-fn update_managed_fault_ranges_present(ranges: &[ManagedRange]) {
-    MANAGED_FAULT_RANGES_PRESENT.store(ranges.iter().any(|range| range.active), Ordering::SeqCst);
-}
-
-fn gpu_has_managed_fault_range(gpu: u32) -> bool {
-    // SAFETY: both tables are serialized by the caller's UVM lock, with no mutable borrow.
-    let (ranges, trees) = unsafe { (&*ptr::addr_of!(MANAGED_RANGES), &*ptr::addr_of!(PAGE_TREES)) };
-    ranges.iter().any(|range| {
-        range.active && trees.iter().any(|tree| {
-            tree.gpu_id == gpu && takes_owner_mappings(tree, range.owner)
-        })
-    })
-}
 
 /// Semaphore pools and managed ranges allocate all their kernel pages at once. Admit
 /// `request` bytes under the host-RAM budget, counting the live pools and ranges (pending
@@ -7928,7 +7897,6 @@ fn close_eager_range(owner: usize, start: u64, end: u64) -> NvStatus {
             free_managed_range_slot(slot, false);
         }
     }
-    update_managed_fault_ranges_present(table.as_slice());
     status::OK
 }
 
@@ -7939,7 +7907,6 @@ fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
             free_managed_range_slot(slot, rmapi_lock_held);
         }
     }
-    update_managed_fault_ranges_present(table.as_slice());
 }
 
 /// On-demand `FaultPageMapper` bridging GV100 replayable MMU faults to `MANAGED_RANGES`
@@ -8189,7 +8156,7 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
                 rmapi_node::retry_take_backfills(|gpu| {
                     map_managed_for_take(gpu, true) == TakeBackfill::Complete
                 });
-                rmapi_node::service_replayable_faults(&mut mapper, gpu_has_managed_fault_range)
+                rmapi_node::service_replayable_faults(&mut mapper)
             })
         } else {
             (None, false)

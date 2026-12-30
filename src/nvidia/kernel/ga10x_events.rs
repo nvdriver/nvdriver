@@ -134,6 +134,8 @@ pub(crate) fn spin_then_sleep_pause(spins: &mut u32) {
 pub(crate) fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
     // SAFETY: `nv_rs_rmapi_fast_post_nonstall` is provided by the C shim and safe to call from IRQ context.
     let remaining = unsafe { nv_rs_rmapi_fast_post_nonstall(gpu, mask) };
+    // Pair with the registering thread's fence before its second semaphore load.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     if crate::gsp_route::fast_semsurf_has_waiters() {
         mask
     } else {

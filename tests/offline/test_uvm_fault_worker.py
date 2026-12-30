@@ -65,6 +65,9 @@ static bool in_worker;
 #define mutex_lock(m) assert(!in_worker || (m) != &nv_rs_uvm_fault_poll_mutex)
 #define mutex_unlock(m) ((void)(m))
 #define mutex_trylock(m) (true)
+#define DEFINE_SPINLOCK(n) int n
+#define spin_lock(l) assert((*(l))++ == 0)
+#define spin_unlock(l) assert((*(l))-- == 1)
 #define queue_delayed_work(wq, work, delay) (queued = true)
 #define cancel_delayed_work_sync(work) (queued = false)
 #define pr_info(...) ((void)0)
@@ -77,12 +80,18 @@ static void nv_rs_rmapi_node_unlock(void) { node_locked = false; }
 static u32 cancels, delivered;
 /* Passes until the pages that a take left out are mapped. */
 static u32 owed_passes;
-static bool busy, second, managed_ranges;
+static bool busy, second, pending_replay, notify_during_pass;
+void nv_rs_uvm_fault_poll_start(void);
 static u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *mapped, u32 *replays, u32 *gpu,
                                                u64 *inst, u64 *va, bool *keep_legacy_polling)
 {
     (void)mapped; (void)replays;
-    *keep_legacy_polling = legacy && managed_ranges;
+    *keep_legacy_polling = legacy && pending_replay;
+    if (notify_during_pass) {
+        notify_during_pass = false;
+        assert(legacy);
+        nv_rs_uvm_fault_poll_start();
+    }
     if (legacy && owed_passes)
         owed_passes--;
     if (legacy && cancels) {
@@ -96,7 +105,8 @@ static u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *mapped, u32 *re
 static u32 nv_rs_rmapi_rc_recover_fault(u32 gpu, u64 inst, u32 xid, bool cancelled, u32 *ch,
                                         u32 *tsg, u32 *diag, bool *stale, bool *retry)
 {
-    (void)gpu; (void)inst; (void)xid; (void)cancelled; (void)ch; (void)tsg; (void)diag;
+    assert(gpu == 7 && inst == 0x1000 && xid == 31 && cancelled);
+    (void)ch; (void)tsg; (void)diag;
     *stale = second;
     *retry = busy;
     delivered += !busy;
@@ -125,11 +135,19 @@ static void tick(void)
 int main(void)
 {
     assert(!queued && !nv_rs_uvm_fault_poll_active);
-    managed_ranges = true;
+    pending_replay = true;
     nv_rs_uvm_fault_poll_start();
     tick();
     assert(queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_LEGACY);
-    managed_ranges = false;
+    pending_replay = false;
+    tick();
+    assert(!queued && !nv_rs_uvm_fault_poll_active);
+
+    /* A notification during an empty pass must survive its transition to idle. */
+    nv_rs_uvm_fault_poll_start();
+    notify_during_pass = true;
+    tick();
+    assert(queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_LEGACY);
     tick();
     assert(!queued && !nv_rs_uvm_fault_poll_active);
 
@@ -145,14 +163,14 @@ int main(void)
     tick();
     assert(delivered == 2 && !cancels && !queued && !nv_rs_uvm_fault_poll_active);
     /* With a serviced ring the worker goes on for that one only. */
-    managed_ranges = true;
+    pending_replay = true;
     nv_rs_uvm_fault_poll_start();
     cancels = 1;
     nv_rs_uvm_fault_poll_cancels();
     tick();
     assert(delivered == 3 && queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_LEGACY);
     nv_rs_uvm_fault_poll_stop();
-    managed_ranges = false;
+    pending_replay = false;
     assert(!queued);
     /* A second page of a run that its Xid 31 ended: a line, but no second Xid. */
     assert(strstr(xid, "31, Channel") && !note[0]);
@@ -206,7 +224,7 @@ int main(void)
     assert(nv_rs_uvm_fault_poll_active == 0 && queued);
     queued = false;
 
-    /* A retry from the last legacy pass is kept even when the last range is gone. */
+    /* A cancelled replayable fault still reaches Xid 31 after the ring is idle. */
     nv_rs_uvm_fault_poll_start();
     cancels = 1;
     busy = true;
@@ -234,6 +252,7 @@ class UvmFaultWorker(unittest.TestCase):
 
         code = [part(r"(?:^#define NV_RS_UVM_FAULT_POLL_\w+ \d+\n)+"),
                 part(r"^static atomic_t nv_rs_uvm_fault_poll_active[^\n]*"),
+                part(r"^static DEFINE_SPINLOCK\(nv_rs_uvm_fault_poll_irq_lock\);"),
                 function("static void nv_rs_uvm_fault_work_fn(struct work_struct *work)"),
                 function("static void nv_rs_uvm_fault_poll_set_locked("),
                 function("static void nv_rs_uvm_fault_poll_want("),

@@ -14662,6 +14662,8 @@ fn fast_semsurf_control_with(
             }
             // Re-check after lowering monitoredFenceThreshold to close the lost-IRQ window
             // if the GPU wrote `>= wait_val` right before threshold lowering became visible.
+            // Pair waiter publication with the IRQ's fence before its waiter-count load.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             if let Ok(cur2) = read_fast_semsurf_value(&pin.rec, index, os) {
                 if cur2 >= wait_val {
                     let need_write = new_val != 0 && new_val > cur2;

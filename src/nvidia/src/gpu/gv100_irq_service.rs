@@ -195,8 +195,7 @@ pub const PFB_NISO_INTR_MMU_NONREPLAYABLE_FAULT_NOTIFY: u32 = 1 << 29;
 /// matching stock 580.178.04 `kgmmuServicePriFaults_GV100` `bNonReplayBufDis` handling).
 pub const PFB_NISO_INTR_MMU_OTHER_FAULT_NOTIFY: u32 = 1 << 31;
 /// HUB non-replayable/PRI MMU fault interrupt bits enabled on live GV100 (`bit 31 | bit 29`,
-/// stock divergence SD-2209). Deliberately leaves bit 27 (`HUB_INTR_REPLAYABLE = 0x0800_0000`)
-/// masked so polled replayable faults in queue 1 never trigger `PMC_BIT_HUB` IRQ storms.
+/// stock divergence SD-2209). The owner of replayable queue 1 controls bit 27 separately.
 pub const GV100_HUB_NON_REPLAYABLE_INTR_MASK: u32 =
     PFB_NISO_INTR_MMU_OTHER_FAULT_NOTIFY | PFB_NISO_INTR_MMU_NONREPLAYABLE_FAULT_NOTIFY;
 
@@ -2317,9 +2316,9 @@ impl StormGuardedServicer {
         self.thread_service_inner(io, outcome, sink, false)
     }
 
-    fn thread_service_inner(
+    fn thread_service_inner<I: RegisterIo>(
         &mut self,
-        io: &mut impl RegisterIo,
+        io: &mut I,
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
         reenable: bool,
@@ -2392,7 +2391,12 @@ impl StormGuardedServicer {
         let mut hub_io_failed = false;
         let mut hub_last_fault: Option<NonReplayableMmuFault> = self.quarantined_hub_fault;
         if (self.active_mask & PMC_BIT_HUB) != 0 {
-            match io.read32(PFB_NISO_INTR) {
+            match io.read32(PFB_NISO_INTR).and_then(|hub_intr| {
+                if !is_pri_fault_word(hub_intr) {
+                    io.defer_replayable_fault_irq(Some(hub_intr))?;
+                }
+                Ok(hub_intr)
+            }) {
                 Err(_) => {
                     // Contain HUB register read failures (and PRI/bus-loss reads) to
                     // PMC_BIT_HUB so PFIFO and PGRAPH stall interrupts stay armed and serviceable.
@@ -2524,7 +2528,7 @@ impl StormGuardedServicer {
         // recovery ring has no capacity, a newly arrived distinct HUB fault, or a racing
         // PGRAPH/PFIFO interrupt arriving after its leaf drained to 0.
         let active_mask = self.active_mask;
-        let resolve_hub_remaining = |io: &mut _, remaining: &mut u32, hub_io_failed: &mut bool| {
+        let resolve_hub_remaining = |io: &mut I, remaining: &mut u32, hub_io_failed: &mut bool| {
             if *hub_io_failed && (active_mask & PMC_BIT_HUB) != 0 {
                 *remaining |= PMC_BIT_HUB;
                 return;
@@ -2538,6 +2542,27 @@ impl StormGuardedServicer {
             }
             if hub_stuck_latch {
                 return;
+            }
+            // A queue-1 fault may have arrived since the first NISO read. Mask it
+            // before deciding whether a different HUB source is still stuck.
+            match io.defer_replayable_fault_irq(None) {
+                Ok(true) => match io.read32(PMC_INTR_0) {
+                    Ok(pmc) if !is_pri_fault_word(pmc) => {
+                        *remaining &= pmc | !PMC_BIT_HUB;
+                        if (*remaining & PMC_BIT_HUB) == 0 {
+                            return;
+                        }
+                    }
+                    _ => {
+                        *hub_io_failed = true;
+                        return;
+                    }
+                },
+                Ok(false) => {}
+                Err(_) => {
+                    *hub_io_failed = true;
+                    return;
+                }
             }
             match peek_non_replayable_mmu_fault(io) {
                 Ok(Some(fresh)) if hub_last_fault != Some(fresh) => {
