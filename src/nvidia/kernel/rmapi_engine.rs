@@ -10063,6 +10063,155 @@ impl LiveEngine {
     /// either as sole occupant, or in multi-client mode ONLY when hardware proves GR0 is
     /// physically stuck on the faulting TSG and no uncaptured fatal PGRAPH exception is pending.
     #[inline(never)]
+    fn rc_recover_preempt_timeout_pascal(
+        &mut self,
+        runlist: u32,
+        allow_shared_gr_reset: bool,
+        is_faulting_context: Option<&dyn Fn(u64) -> bool>,
+    ) -> bool {
+        const ERR_EBUSY: i32 = -16;
+        const ERR_EINPROGRESS: i32 = -115;
+        let rl_bit = 1u32 << (runlist & 31);
+        let Some(orig_disabled) = self.pause_runlist_for_rc(runlist) else {
+            return false;
+        };
+        if runlist == 0 {
+            if is_gr_reset_in_flight(self.pci) {
+                self.defer_sched_restore_after_gr_reset();
+                return false;
+            }
+            let fecs_ctx = self.pci_read32_checked(0x40_9b00).ok();
+            let hw_gr_stuck = self.is_hw_gr0_stuck();
+            let gr_stuck = hw_gr_stuck || allow_shared_gr_reset;
+            let fecs_belongs_to_faulting =
+                fecs_ctx
+                    .zip(is_faulting_context)
+                    .is_some_and(|(ctx, pred)| {
+                        !is_pri_fault_word(ctx)
+                            && (ctx & 0x8000_0000) != 0
+                            && pred(u64::from(ctx & 0x0fff_ffff) << 12)
+                    });
+            // If GR0 is physically stuck on the dying/faulting TSG's own context with an
+            // unacknowledged PGRAPH exception (e.g. a SM/TPC exception on the dying process),
+            // clear that TSG's own PGRAPH exception before deciding whether to reset GR0 so
+            // a dying process cannot permanently veto its own recovery. Never touch PGRAPH
+            // exceptions when another client's context is resident on GR0.
+            if !allow_shared_gr_reset
+                && fecs_belongs_to_faulting
+                && hw_gr_stuck
+                && self.has_unacknowledged_pgraph_intr()
+            {
+                let _ = self.rc_clear_pgraph_exceptions();
+            }
+            let uncaptured_pgraph_exc = !allow_shared_gr_reset
+                && (self.rc_shared_gr_capture_vetoed || self.has_unacknowledged_pgraph_intr());
+            let may_reset = !uncaptured_pgraph_exc
+                && match (fecs_ctx, is_faulting_context) {
+                    (Some(ctx), Some(pred)) => nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr(
+                        allow_shared_gr_reset,
+                        ctx,
+                        gr_stuck,
+                        pred,
+                    ),
+                    (Some(ctx), None) => {
+                        allow_shared_gr_reset
+                            && !is_pri_fault_word(ctx)
+                            && (gr_stuck || (ctx & 0x8000_0000) != 0)
+                    }
+                    (None, _) => allow_shared_gr_reset && gr_stuck,
+                };
+            if !may_reset {
+                let _ = self.restore_runlist_after_rc(0, orig_disabled);
+                return false;
+            }
+            // SAFETY: `self.pci` is the live PCI device pointer bound to this engine while active,
+            // and `nv_rs_runtime_request_gr_reset` serializes runtime GR0 resets internally.
+            let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+            if reset_rc != 0 {
+                if reset_rc == ERR_EBUSY
+                    || reset_rc == ERR_EINPROGRESS
+                    || is_gr_reset_in_flight(self.pci)
+                {
+                    self.defer_sched_restore_after_gr_reset();
+                } else {
+                    let _ = self.restore_runlist_after_rc(0, orig_disabled);
+                }
+                return false;
+            }
+            let cur_ctx = self.rd32(0x40_9b00);
+            if cur_ctx != u32::MAX {
+                self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
+            }
+            let pgraph_cleared = self.rc_clear_pgraph_exceptions();
+            self.clear_pfifo_pbdma_intrs();
+            self.wr32(0x2a30, 0);
+            self.wr32(0x262c, rl_bit);
+            self.wr32(MMU_INVALIDATE_PDB_REG, 0);
+            self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
+            self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
+            for _ in 0..10_000 {
+                let v = self.rd32(MMU_INVALIDATE_REG);
+                if v == u32::MAX || (v & 0x8000_0000) == 0 {
+                    break;
+                }
+            }
+            self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+            for _ in 0..50_000 {
+                let v = self.rd32(RUNLIST_PREEMPT_REG);
+                if v == u32::MAX || (v & rl_bit) == 0 {
+                    break;
+                }
+                // SAFETY: `nv_rs_os_busy_us` performs a bounded 1 us busy-wait with no pointer dereference.
+                unsafe { nv_rs_os_busy_us(1) };
+            }
+            let bus_ok = self.flush_bus_checked().is_ok();
+            let restored = self.restore_runlist_after_rc(0, orig_disabled);
+            let preempt = self.rd32(TSG_PREEMPT_REG);
+            let eng_rl = self.rd32(0x2284);
+            return restored
+                && pgraph_cleared
+                && bus_ok
+                && preempt != u32::MAX
+                && (preempt & (1 << 20)) == 0
+                && eng_rl != u32::MAX
+                && (eng_rl & (1 << 20)) == 0;
+        }
+        // Non-GR0 Pascal runlist (CE): clear PFIFO/PBDMA fault latches, invalidate MMU TLB,
+        // preempt the runlist, and restore scheduling.
+        self.clear_pfifo_pbdma_intrs();
+        let eng_reg = 0x2a30u64 + u64::from(runlist & 31) * 4;
+        self.wr32(eng_reg, 0);
+        self.wr32(0x262c, rl_bit);
+        self.wr32(MMU_INVALIDATE_PDB_REG, 0);
+        self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
+        self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
+        for _ in 0..10_000 {
+            let v = self.rd32(MMU_INVALIDATE_REG);
+            if v == u32::MAX || (v & 0x8000_0000) == 0 {
+                break;
+            }
+        }
+        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+        for _ in 0..50_000 {
+            let v = self.rd32(RUNLIST_PREEMPT_REG);
+            if v == u32::MAX || (v & rl_bit) == 0 {
+                break;
+            }
+            // SAFETY: `nv_rs_os_busy_us` performs a bounded 1 us busy-wait with no pointer dereference.
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        let bus_ok = self.flush_bus_checked().is_ok();
+        let restored = self.restore_runlist_after_rc(runlist, orig_disabled);
+        let preempt = self.rd32(TSG_PREEMPT_REG);
+        let eng_rl = self.rd32(0x2284u64 + 8 * u64::from(runlist & 31));
+        restored
+            && bus_ok
+            && preempt != u32::MAX
+            && (preempt & (1 << 20)) == 0
+            && eng_rl != u32::MAX
+            && (eng_rl & (1 << 20)) == 0
+    }
+
     fn rc_recover_preempt_timeout_local(
         &mut self,
         runlist: u32,
@@ -10071,7 +10220,17 @@ impl LiveEngine {
     ) -> bool {
         const ERR_EBUSY: i32 = -16;
         const ERR_EINPROGRESS: i32 = -115;
-        if self.pci.is_null() || self.arch_mode != EngineArchMode::VoltaGv100 {
+        if self.pci.is_null() {
+            return false;
+        }
+        if self.arch_mode.is_pascal() {
+            return self.rc_recover_preempt_timeout_pascal(
+                runlist,
+                allow_shared_gr_reset,
+                is_faulting_context,
+            );
+        }
+        if self.arch_mode != EngineArchMode::VoltaGv100 {
             return false;
         }
         let pmc_mask = if self.ce_topo_hw_dirty {
@@ -45357,6 +45516,115 @@ mod tests {
             engine.arch_mode = mode;
             assert_eq!(Engine::mmu_v1_chip(&engine, 0), want_chip, "{mode:?}");
             assert_eq!(Engine::max_subcontexts(&engine, 0), want_limit, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn pascal_gp102_rc_recover_preempt_timeout_resets_gr0_and_protects_other_clients() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+
+        let fault_inst = 0x1_7c4a_8000u64;
+        let fault_ctx_word = 0x8000_0000u32 | ((fault_inst >> 12) as u32);
+        let other_ctx_word = 0x8000_0000u32 | ((0x1_7c40_0000u64 >> 12) as u32);
+        let is_faulting = |inst: u64| inst == fault_inst;
+
+        // 1. Sole client (allow_shared_gr_reset = true): resets GR0, clears FECS_CURRENT_CTX
+        //    valid bit, uses Pascal global MMU TLB invalidate (0x8000_00c3), restores SCHED_DISABLE.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x900b_d00b);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+            m.plain_regs.insert(0x40_0100, 0);
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.reg_writes.clear();
+        });
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        assert!(
+            mock.with(|m| m.reg_writes.contains(&(0x40_9b00, fault_ctx_word & 0x7fff_ffff))),
+            "Pascal preempt recovery must clear FECS_CURRENT_CTX valid bit"
+        );
+        assert!(
+            mock.with(|m| m.reg_writes.contains(&(MMU_INVALIDATE_REG, 0x8000_00c3))),
+            "Pascal preempt recovery must use Pascal global MMU TLB invalidate 0x8000_00c3"
+        );
+
+        // 2. Multi-client shared GR0 (allow_shared_gr_reset = false) with GR0 stuck on the dying
+        //    TSG's own context AND an unacknowledged PGRAPH exception (big-stall-1820 case):
+        //    clears the dying TSG's PGRAPH exception and resets GR0.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x900b_d00b);
+            m.plain_regs.insert(0x40_0100, 0);
+            // First two reads see NV_PGRAPH_INTR_EXCEPTION (check + W1C ack), then cleared.
+            m.read_seq.insert(
+                0x40_0100,
+                std::collections::VecDeque::from([0x0020_0000, 0x0020_0000, 0]),
+            );
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+            m.reg_writes.clear();
+        });
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
+        assert!(
+            mock.with(|m| m.reg_writes.contains(&(0x40_0100, 0x0020_0000))),
+            "dying TSG's own PGRAPH exception must be acknowledged before shared GR0 reset"
+        );
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 3. Multi-client shared GR0 with ANOTHER client's context resident on GR0 MUST NOT reset
+        //    GR0 and MUST NOT clear the other client's PGRAPH exception.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.read_seq.remove(&0x40_0100);
+            m.plain_regs.insert(0x40_9b00, other_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x40_0100, 0x0020_0000);
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert!(
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| off == 0x40_0100)),
+            "must never acknowledge another client's PGRAPH exception"
+        );
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 4. In-flight GR0 reset defers SCHED_DISABLE restore and returns false without re-entry.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe {
+            nv_rs_test_gr_reset_set_in_flight(true);
+            nv_rs_test_gr_reset_arm(true, 0);
+        }
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        // SAFETY: host-test-only GR reset mock cleanup serialized by `MockPraminGuard`.
+        unsafe {
+            nv_rs_test_gr_reset_set_in_flight(false);
+            nv_rs_test_gr_reset_arm(false, 0);
         }
     }
 }
