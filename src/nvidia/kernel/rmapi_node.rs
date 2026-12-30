@@ -23541,6 +23541,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) use build_versions::current_tgid;
+
+#[cfg(not(nv_rs_edu_guest))]
 mod build_versions {
     use core::{ffi::c_void, num::NonZeroU32, ptr};
     use nv_rs_core::rmapi::build_versions::BuildVersions;
@@ -23565,8 +23568,14 @@ mod build_versions {
     static mut VERSIONS: BuildVersions<TgidRef, super::kernel_alloc::KernelAlloc> =
         BuildVersions::new();
 
+    /// The calling process's borrowed `struct pid`, for identity comparisons during this call.
+    pub(crate) fn current_tgid() -> *mut c_void {
+        // SAFETY: current holds the reference and false takes no extra one.
+        unsafe { nv_rs_rmapi_current_tgid(false) }
+    }
+
     pub(super) unsafe fn lookup() -> Option<u32> {
-        let tgid = unsafe { nv_rs_rmapi_current_tgid(false) };
+        let tgid = current_tgid();
         unsafe { (&*ptr::addr_of!(VERSIONS)).lookup(|process| process.0 == tgid) }
     }
 

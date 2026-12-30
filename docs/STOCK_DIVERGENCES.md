@@ -4898,6 +4898,30 @@ Existing entries keep their original numbers.
 
 ## FIFO and PBDMA
 
+### SD-5258: the GSP route checks the clients in FIFO_DISABLE_CHANNELS before sending it
+
+- **Stock:** [S] 580.178.04 `kernel_fifo_ctrl.c:747-783` refuses a non-kernel caller's non-null
+  `pRunlistPreemptEvent` with `NV_ERR_INSUFFICIENT_PERMISSIONS`. On a GSP client it otherwise calls
+  `NV_RM_RPC_CONTROL`. That handler does not check the count or the listed clients. A null event
+  selects synchronous preemption (`ctrl2080fifo.h:310-355`).
+- **nvdriver:** On every GPU using `gsp_route`, including GMC, the native inline subdevice request
+  gets the same user event check. A kernel event gives `NV_ERR_NOT_SUPPORTED`. With a null event,
+  more than 64 channels gives `NV_ERR_INVALID_ARGUMENT`. For a user request each listed client needs
+  a live root on this GPU belonging to the same file owner or the calling process, else
+  `NV_ERR_INSUFFICIENT_PERMISSIONS`. A kernel caller may name other clients. A transport error
+  gives `NV_ERR_INVALID_STATE` without a host retry. A lost reply leaves the channel state unknown.
+- **Why:** The route cannot translate a host kernel event into a GSP event. Both arrays have 64
+  entries. Firmware checks are unknown. Guess: firmware could read past the block or let one
+  process stop, restart or rewind another's channels.
+- **Stock's likely reason:** Guess: CPU-RM leaves list validation to the physical RM that owns the channels.
+- **Suspect it when:** An event or client list gives 0x1b, a kernel event gives 0x56, a bad size or
+  excessive count gives 0x1f, or a transport failure gives 0x40. With mapped eviction enabled
+  (SD-243, off by default), a memory move can send a restart for a channel the application disabled.
+  The driver does not track application stops. Guess: the restart could clear the application's stop.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`pre_for_file`, comment `stock divergence SD-5258`),
+  `src/nvidia/kernel/ga10x_objects.rs` (`set_space_running`).
+- **Status:** open. Host route test with mock 580 replies. Not run on hardware or 615/620 firmware.
+
 ### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA
 
 - **Stock:** `KernelFifo+0x288` returns `0x2004 & 0xff` before the engine list exists (`_nv040335rm`, 580.178.04
