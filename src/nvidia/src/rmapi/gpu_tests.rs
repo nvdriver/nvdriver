@@ -41170,6 +41170,75 @@ fn gm107_shows_the_clocks_that_stock_shows() {
     assert_eq!(refused, status::INVALID_ARGUMENT.0);
 }
 
+/// The clock rate and the memory clock rate in kHz as libcuda 580.178.04 reads them (`0x471de0`, `0x477400`), or
+/// `None` where it gives `CUDA_ERROR_NOT_FOUND`: a domain that `0x20809064` names has to be in the mask of
+/// `0x20809001`.
+fn cuda_clock_rates(sub: &mut Gp100Subdevice) -> Option<[u32; 2]> {
+    let mut ask = |cmd: u32, size: usize, request: &[(usize, u32)]| {
+        let mut params = std::vec![0u8; size];
+        for &(at, value) in request {
+            params[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(sub.control(cmd, &mut params), 0, "{cmd:#x}");
+        params
+    };
+    let public = ask(CMD_CLK_GET_PUBLIC_DOMAINS, 8, &[]);
+    assert_eq!(word(&public, 4) & 5, 5);
+    let info = ask(
+        CMD_CLK_GET_PUBLIC_DOMAIN_INFO,
+        520,
+        &[(4, 2), (8, 1), (24, 4)],
+    );
+    let [graphics, memory] = [8, 24].map(|at| (word(&info, at + 4), word(&info, at + 12)));
+    let all = word(&ask(CMD_CLK_GET_DOMAINS, 8, &[]), 0);
+    if all & graphics.0 == 0 || all & memory.0 == 0 {
+        return None;
+    }
+    let caps = ask(CMD_PERF_GET_CAPS, 4, &[]);
+    let state = if caps[2] != 0 { 0x200 } else { 0x400 };
+    let clocks = ask(
+        CMD_PERF_GET_VIRTUAL_PSTATE_INFO,
+        532,
+        &[(0, state), (16, 2), (20, graphics.0), (36, memory.0)],
+    );
+    Some([(28, graphics.1), (44, memory.1)].map(|(at, percent)| word(&clocks, at) * percent / 100))
+}
+
+/// The clock rates that CUDA gave with stock on a GTX 750 Ti [O].
+#[test]
+fn cuda_finds_the_clock_rates_of_a_gm107() {
+    let mut sub = gtx_750_ti_with_clock_tables();
+    assert_eq!(cuda_clock_rates(&mut sub), Some([1_084_500, 2_700_000]));
+    // The masks of a Tesla M10 [O].
+    let masks = [0u8, 1].map(|kind| {
+        let mut params = std::vec![0, 0, 0, 0, kind, 0, 0, 0];
+        assert_eq!(sub.control(CMD_CLK_GET_DOMAINS, &mut params), 0);
+        word(&params, 0)
+    });
+    assert_eq!(masks, [0xd_d030, 0x9_d010]);
+}
+
+/// On each chip libcuda finds the domains that `0x20809064` names in the mask of `0x20809001`.
+#[test]
+fn cuda_finds_the_clock_domains_of_each_chip() {
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1380_10de), // GM107 without clock tables
+        (0x1180_00a2, 0x1340_10de), // GM108
+        (0x1200_00a1, 0x17c8_10de), // GM200
+        (0x1240_00a1, 0x13c2_10de), // GM204
+        (0x1300_00a1, 0x15f8_10de), // GP100
+        (0x1320_00a1, 0x1b06_10de), // GP102
+        (0x1320_00a1, 0x1b38_10de), // GP102, Tesla P40
+        (0x1340_00a1, 0x1b81_10de), // GP104
+        (0x1340_00a1, 0x1bb3_10de), // GP104, Tesla P4
+        (0x1400_00a1, 0x1db5_10de), // GV100
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let rates = cuda_clock_rates(&mut sub);
+        assert!(rates.is_some_and(|[clock, _]| clock != 0), "{pci:#x}");
+    }
+}
+
 /// A GM107 whose clock tables were not all read, and each other chip, keeps the older form in all of
 /// these controls.
 #[test]
