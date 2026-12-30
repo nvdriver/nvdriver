@@ -27259,9 +27259,9 @@ mod pr10_tests {
             phys_backing: Some(source.backing),
             pending_cleanup: false,
             hw_mapped: true,
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: false,
-            made: DmaMapMade::new(0, 8),
+            made: DmaMapMade::new(0, 8, 0),
         };
         assert!(classes.memory.pin_export(source.gpu, source.backing));
         assert_eq!(classes.record_dma_map(rec), Ok(None));
@@ -27367,19 +27367,62 @@ mod pr10_tests {
         }
     }
 
+    /// Binds all of `source` as `exec_mm_map` leaves it.
+    fn bind(
+        node: &mut Node,
+        os: &mut TestOs,
+        eng: &mut TestEngine,
+        source: &memory::Object,
+        at: (u32, u64),
+    ) {
+        let (size, backing) = (source.size, source.backing);
+        let pin = node
+            .admit_mem_mapper_dma_map(
+                os,
+                eng,
+                source.client,
+                at.0,
+                source.gpu,
+                0x9000,
+                SPACE,
+                at.1,
+                size,
+                source.gpu,
+                size,
+                backing,
+            )
+            .unwrap();
+        let bound = BoundMemory {
+            memory: source.handle,
+            resolved_mem: source.handle,
+            made: DmaMapMade::new(0, 0x0008_0000, 6),
+        };
+        assert_eq!(
+            node.complete_mem_mapper_dma_map(os, eng, pin, true, Ok(bound)),
+            Ok(true)
+        );
+    }
+
     #[test]
-    fn memory_that_the_rm_api_mapped_moves_with_all_its_mappings_and_returns() {
-        for undo in [false, true] {
+    fn mapped_and_bound_memory_moves_with_all_its_mappings_and_returns() {
+        for (undo, binds) in [(false, 0), (true, 0), (false, 1), (false, 2), (true, 2)] {
             let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
             let heap = node.gpus.facts(source.gpu).unwrap().video.unwrap();
+            for (i, at) in [(0x5001, 0x20_0000), (0x5002, 0x40_0000)]
+                .into_iter()
+                .enumerate()
+            {
+                if i < binds {
+                    bind(&mut node, &mut os, &mut eng, &source, at);
+                } else {
+                    rm_map(&mut node.classes, &source, at, SPACE);
+                }
+            }
             let (classes, gpu) = (&mut node.classes, source.gpu);
             let mut pins = crate::rmapi::slab::DynVec::new();
             let any = |_: &memory::Object, held: &[u32]| {
                 held.is_empty().then_some(0).ok_or(memory::Stay::InUse)
             };
-            for at in [(0x5001, 0x20_0000), (0x5002, 0x40_0000)] {
-                rm_map(classes, &source, at, SPACE);
-            }
             assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(false));
             assert_eq!(
                 movable_bytes(classes, &eng, gpu, &|_, _| Err(memory::Stay::InUse)),
@@ -27432,6 +27475,69 @@ mod pr10_tests {
             assert_eq!(os.freed_pages.len(), 1);
             assert!(!classes.memory.has_backing_ref(gpu, host.backing));
         }
+    }
+
+    /// A program with sparse resources goes on binding and unbinding while its memory is away.
+    #[test]
+    fn bound_memory_returns_after_binds_and_unbinds_while_it_was_away() {
+        const P: u64 = 0x1000;
+        let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+        let (gpu, size) = (source.gpu, source.size);
+        let heap = node.gpus.facts(gpu).unwrap().video.unwrap();
+        let mut pins = crate::rmapi::slab::DynVec::new();
+        let any = |_: &memory::Object, _: &[u32]| Ok(0);
+        bind(&mut node, &mut os, &mut eng, &source, (0x5001, 0x20_0000));
+        let moved = node
+            .classes
+            .move_mapped(&mut os, &mut eng, gpu, &mut pins, &any)
+            .unwrap()
+            .unwrap();
+        node.classes.finish_mapped(&mut os, &mut eng, &moved);
+        let away = node
+            .classes
+            .memory
+            .find(source.client, source.handle)
+            .unwrap();
+        assert_eq!(away.backing, moved.target);
+        bind(&mut node, &mut os, &mut eng, &away, (0x5002, 0x40_0000));
+        let middle = 0x20_0000 + P..0x20_0000 + 2 * P;
+        let space = (gpu, 0x9000, SPACE);
+        assert_eq!(
+            node.unbind_mem_mapper(
+                &mut os,
+                &mut eng,
+                (source.client, 0x5001),
+                space,
+                middle,
+                || Ok(())
+            ),
+            Ok(())
+        );
+        eng.scrub_done = Some(u32::MAX >> 1);
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        let back = node
+            .classes
+            .return_mapped(&mut os, &mut eng, gpu, heap, &mut pins, &any)
+            .unwrap()
+            .expect("its return has not ended");
+        let mut maps: Vec<_> = node
+            .classes
+            .dma_maps_of(&source)
+            .map(|rec| {
+                assert_eq!(rec.phys_backing, Some(source.backing));
+                (rec.va, rec.size, rec.made.unwrap().page)
+            })
+            .collect();
+        maps.sort_unstable();
+        let expected = [
+            (0x20_0000, P, 0),
+            (0x20_0000 + 2 * P, size - 2 * P, 2),
+            (0x40_0000, size, 0),
+        ];
+        assert_eq!(maps, expected);
+        node.classes.finish_mapped(&mut os, &mut eng, &back);
+        assert!(!node.classes.memory.has_backing_ref(gpu, away.backing));
+        assert_eq!(os.freed_pages.len(), 1);
     }
 
     #[test]
@@ -46715,4 +46821,130 @@ fn thermal_policy_status_852b_matches_stock_layout_and_edge_cases() {
         assert_eq!(slot(&b, i), want);
     }
     assert!(w(&b, 0x19c) == u32::MAX && w(&b, 0x1a0) == u32::MAX && w(&b, 0x240) == u32::MAX);
+}
+
+#[test]
+fn vbios_fan_policy_1_0_matches_stock_0x20808532() {
+    use super::nvml_ctrl::{
+        fan_policy_get_info as info, try_read_prom_vbios_fan_policies_into as parse_pol,
+        VbiosFanPolicies, VbiosTableRef, LEN_FAN_POLICY_GET_INFO as LEN,
+    };
+    use crate::le::idx::{put_u16, put_u32, u32 as w};
+    let mk_prom = |sz: u16, cooler: &[u8], pol: &[u8], exp: u32| {
+        let mut p = std::vec![0u8; 0x1400];
+        if exp != 0 {
+            for (o, ty) in [(0usize, 0u8), (0x800, 3)] {
+                p[o..o + 2].copy_from_slice(&[0x55, 0xaa]);
+                p[o + 0x18] = 0x40;
+                p[o + 0x40..o + 0x44].copy_from_slice(b"PCIR");
+                (p[o + 0x50], p[o + 0x54]) = (4, ty);
+            }
+        }
+        p[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+        p[0x10c..0x112].copy_from_slice(&[b'P', 2, sz as u8, (sz >> 8) as u8, 0x20, 2]);
+        p[0x10b] = 0u8.wrapping_sub(p[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
+        #[rustfmt::skip]
+        let slots = [(0x5c, 0x278, cooler, 0x400), (0x60, 0x27c, pol, 0x500 + exp)];
+        for (min, slot, src, base) in slots {
+            if sz >= min && !src.is_empty() {
+                put_u32(&mut p, slot, base);
+                let at = (base + if base >= 0x800 { 0x800 } else { 0 }) as usize;
+                p[at..at + src.len()].copy_from_slice(src);
+            }
+        }
+        p
+    };
+    let rd = |b: &[u8], a: u64| {
+        let o = usize::try_from(a.checked_sub(0x30_0000)?).ok()?;
+        (o + 4 <= b.len()).then(|| w(b, o))
+    };
+    let parse = |b: &[u8], pri, dst: &mut _| parse_pol(|a| rd(b, a), pri, dst);
+    // 1. Tesla P4 board.rom passive cooler (`0x30910`) -> OK untouched & `+0x5c` never read.
+    let (mut p4_c, mut p4_p) = ([0u8; 4 + 0x1a], [0u8; 5 + 0x35]);
+    p4_c[..4].copy_from_slice(&[0x10, 4, 0x1a, 1]);
+    p4_p[..10].copy_from_slice(&[0x10, 5, 0x35, 1, 0xff, 0, 1, 0, 0xc8, 0]);
+    let (p4_rom, mut pol) = (mk_prom(0x60, &p4_c, &p4_p, 0), VbiosFanPolicies::EMPTY);
+    let no_5c = |a| {
+        (a != 0x30_027c && a < 0x30_0500)
+            .then(|| rd(&p4_rom, a))
+            .flatten()
+    };
+    assert!(parse_pol(no_5c, true, &mut pol) && pol.read && !pol.is_valid());
+    let (mut buf, mut short) = ([0xa5u8; LEN], [0x5au8; LEN - 1]);
+    assert!(info(Some(&pol), &mut buf) == status::OK && buf.iter().all(|&b| b == 0xa5));
+    assert!(info(Some(&pol), &mut short) == status::INVALID_PARAM_STRUCT && short[0] == 0x5a);
+    // 2. Active Pascal coolers (slots 0 & 2) + Fan Policy 1.0 (`hsz=6`, `esz=0x36` 3b1w12d1b).
+    let (mut act_c, mut act_p) = ([0u8; 4 + 3 * 0x16], [0u8; 6 + 3 * 0x36]);
+    act_c[..4].copy_from_slice(&[0x10, 4, 0x16, 3]);
+    (act_c[4], act_c[48]) = (2, 1);
+    put_u32(&mut act_c, 18, 1000 | (3000 << 16));
+    put_u32(&mut act_c, 62, 500 | (2000 << 16));
+    act_p[..6].copy_from_slice(&[0x10, 6, 0x36, 3, 2, 0]);
+    let (e0, e2) = (6usize, 6 + 2 * 0x36);
+    #[rustfmt::skip]
+    let rows = [(e0, [1, 6, 0, 0xc8, 0], 5000, 0xff, 3), (e2, [1, 1, 2, 0xe8, 3], 250, 4, 7)];
+    for (e, h, hold, t, ch) in rows {
+        act_p[e..e + 5].copy_from_slice(&h);
+        put_u16(&mut act_p, e + 0x2f, hold);
+        (act_p[e + 0x31], act_p[e + 0x35]) = (t, ch);
+    }
+    let act_prom = mk_prom(0x60, &act_c, &act_p, 0);
+    assert!(parse(&act_prom, true, &mut pol) && pol.is_valid());
+    let leaked: &'static VbiosFanPolicies = std::boxed::Box::leak(std::boxed::Box::new(pol));
+    #[rustfmt::skip]
+    let (st, out) = subdevice_control_with(0x1340_00a1, 0x1bb3, move |f| f.vbios_fan_policies = Some(VbiosTableRef::Static(leaked)), super::ctrl_ext4::CMD_THERM_8532, std::vec![0xa5; LEN]);
+    assert!(st == 0 && out[0] == 0xff && w(&out, 4) == 5 && w(&out, 8) == 5);
+    assert!(out[1..4] == [0xa5; 3] && out[0x0c..0x10] == [1, 2, 0, 0xa5]);
+    #[rustfmt::skip]
+    let (w0, w2) = (
+        [1, 3, 0xa5, 0xa5, 0, 0xa5, 0xc8, 0, 0xa5, 1, 1, 1, 0x88, 0x13, 0xff, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5],
+        [1, 7, 0xa5, 0xa5, 2, 0xa5, 0xe8, 3, 0xa5, 0, 0, 0, 0xfa, 0, 4, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5],
+    );
+    assert!(out[0x10..0x24] == w0 && out[0x24..0x38].iter().all(|&b| b == 0xa5));
+    assert!(out[0x38..0x4c] == w2 && out[0x4c..].iter().all(|&b| b == 0xa5));
+    // 3. `hsz=4` + `esz=0x21` (`3b1w7d`) + expansion-ROM shift, and `hsz=5` + `esz=0x35`.
+    let (mut s21, mut s35, mut dst) = ([0u8; 4 + 0x21], [0u8; 5 + 0x35], VbiosFanPolicies::EMPTY);
+    s21[..9].copy_from_slice(&[0x10, 4, 0x21, 1, 1, 0, 0, 0x64, 0]);
+    s35[..10].copy_from_slice(&[0x10, 5, 0x35, 1, 0xff, 1, 0, 0, 0x32, 0]);
+    s35[5 + 0x2f..5 + 0x32].copy_from_slice(&[0xb0, 4, 2]);
+    #[rustfmt::skip]
+    let cases = [(&s21[..], 0x400, false, [0, 0xff], [0, 0xff, 0x64, 0, 1, 0, 0, 0]), (&s35[..], 0, true, [0xff, 0xff], [0, 0xff, 0x32, 0, 1, 2, 0xb0, 4])];
+    for (tbl, exp, pri, hdr, ent) in cases {
+        let r = mk_prom(0x60, &act_c, tbl, exp);
+        assert!(parse(&r, pri, &mut dst) && dst.header == hdr && dst.entries[0] == ent);
+    }
+    // 4. Short BIT 'P' tokens (`0x58`, `0x5c`), duplicate short trailing token, and zero policy ptr.
+    let mut dup = act_prom.clone();
+    (dup[0x10a], dup[0x10b]) = (2, dup[0x10b].wrapping_sub(1));
+    dup[0x112..0x118].copy_from_slice(&[b'P', 2, 0x58, 0, 0x20, 2]);
+    assert!(parse(&dup, true, &mut dst) && dst == pol);
+    for (sz, z) in [(0x58u16, false), (0x5c, false), (0x60, true)] {
+        let r = mk_prom(sz, &act_c, if z { &[] } else { &act_p }, 0);
+        assert!(parse(&r, true, &mut dst) && dst.read && !dst.is_valid());
+    }
+    // 5. Malformed (`ver`, `esz`, `e2` cooler/period/stop, `def`/`arb`, `slot >= 16`) & fault rollback.
+    #[rustfmt::skip]
+    let muts = [(0, 0x20), (2, 0x20), (e2 + 2, 1), (e2 + 3, 0), (e2 + 1, 4), (e0 + 0x2f, 0), (5, 2), (4, 1), (5, 1)];
+    let mut check_bad = |tbl: &[u8]| {
+        dst = pol;
+        let r = mk_prom(0x60, &act_c, tbl, 0);
+        assert!(!parse(&r, true, &mut dst) && dst == VbiosFanPolicies::EMPTY);
+    };
+    for (at, v) in muts {
+        let mut t = act_p;
+        t[at] = v;
+        if at == e2 + 3 || at == e0 + 0x2f {
+            t[at + 1] = 0;
+        }
+        check_bad(&t);
+    }
+    let mut s17 = [0u8; 4 + 17 * 0x21];
+    s17[..4].copy_from_slice(&[0x10, 4, 0x21, 17]);
+    s17[532..537].copy_from_slice(&[1, 0, 0, 100, 0]);
+    check_bad(&s17);
+    for f in [None, Some(0xbad0_0100)] {
+        dst = pol;
+        let rd_f = |a| if a < 0x30_0510 { rd(&act_prom, a) } else { f };
+        assert!(!parse_pol(rd_f, true, &mut dst) && dst == VbiosFanPolicies::EMPTY);
+    }
 }

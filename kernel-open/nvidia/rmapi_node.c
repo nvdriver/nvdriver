@@ -89,6 +89,7 @@
 #include "registry_adapter.h"
 #include "rmapi_node.h"
 #include "nv_rs_trace_emit.h"
+#include "nv_rs_pci_id.h"
 #include "uvm_node.h"
 #ifdef CONFIG_PROC_FS
 #ifdef __has_include
@@ -11591,6 +11592,24 @@ static bool nv_rs_mutex_lock_until(struct mutex *lock, unsigned long deadline)
     return true;
 }
 
+/* Takes `outer`, then `inner`; false with neither held when the deadline passes first. */
+static bool nv_rs_mutex_lock_pair(struct mutex *outer, struct mutex *inner,
+                                  bool has_deadline, unsigned long deadline)
+{
+    if (!has_deadline) {
+        mutex_lock(outer);
+        mutex_lock(inner);
+        return true;
+    }
+    if (!time_after(deadline, jiffies) || !nv_rs_mutex_lock_until(outer, deadline))
+        return false;
+    if (!nv_rs_mutex_lock_until(inner, deadline)) {
+        mutex_unlock(outer);
+        return false;
+    }
+    return true;
+}
+
 static bool nv_rs_bar1_gen_live(int slot, u32 gpu_id, unsigned int generation)
 {
     unsigned long flags;
@@ -11624,18 +11643,9 @@ static int nv_rs_rmapi_revoke_runtime_userd_op_gen(u32 gpu_id, bool pm_lost, u32
     if (has_gen && !nv_rs_bar1_gen_live(target_slot, gpu_id, target_gen))
         return 0;
 
-    if (has_deadline) {
-        if (!time_after(deadline, jiffies) ||
-            !nv_rs_mutex_lock_until(&nv_rs_rmapi_userd_revoke_lock, deadline))
-            return -EBUSY;
-        if (!nv_rs_mutex_lock_until(&nv_rs_rmapi_userd_lock, deadline)) {
-            mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
-            return -EBUSY;
-        }
-    } else {
-        mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
-        mutex_lock(&nv_rs_rmapi_userd_lock);
-    }
+    if (!nv_rs_mutex_lock_pair(&nv_rs_rmapi_userd_revoke_lock, &nv_rs_rmapi_userd_lock,
+                               has_deadline, deadline))
+        return -EBUSY;
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
@@ -11733,18 +11743,9 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
     if (out_matched)
         *out_matched = false;
 
-    if (has_deadline) {
-        if (!time_after(deadline, jiffies) ||
-            !nv_rs_mutex_lock_until(&nv_rs_rmapi_userd_revoke_lock, deadline))
-            return -EBUSY;
-        if (!nv_rs_mutex_lock_until(&nv_rs_rmapi_userd_lock, deadline)) {
-            mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
-            return -EBUSY;
-        }
-    } else {
-        mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
-        mutex_lock(&nv_rs_rmapi_userd_lock);
-    }
+    if (!nv_rs_mutex_lock_pair(&nv_rs_rmapi_userd_revoke_lock, &nv_rs_rmapi_userd_lock,
+                               has_deadline, deadline))
+        return -EBUSY;
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
@@ -13985,18 +13986,9 @@ static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadli
     unsigned long flags;
     int i;
 
-    if (has_deadline) {
-        if (!time_after(deadline, jiffies) ||
-            !nv_rs_mutex_lock_until(&nv_rs_dyn_bar1_revoke_lock, deadline))
-            return -EBUSY;
-        if (!nv_rs_mutex_lock_until(&nv_rs_dyn_bar1_lock, deadline)) {
-            mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
-            return -EBUSY;
-        }
-    } else {
-        mutex_lock(&nv_rs_dyn_bar1_revoke_lock);
-        mutex_lock(&nv_rs_dyn_bar1_lock);
-    }
+    if (!nv_rs_mutex_lock_pair(&nv_rs_dyn_bar1_revoke_lock, &nv_rs_dyn_bar1_lock,
+                               has_deadline, deadline))
+        return -EBUSY;
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
@@ -14948,18 +14940,9 @@ static int nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost, u32 op,
     if (has_gen && !nv_rs_bar1_gen_live(target_slot, gpu_id, target_gen))
         return 0;
 
-    if (has_deadline) {
-        if (!time_after(deadline, jiffies) ||
-            !nv_rs_mutex_lock_until(&nv_rs_dyn_bar1_revoke_lock, deadline))
-            return -EBUSY;
-        if (!nv_rs_mutex_lock_until(&nv_rs_dyn_bar1_lock, deadline)) {
-            mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
-            return -EBUSY;
-        }
-    } else {
-        mutex_lock(&nv_rs_dyn_bar1_revoke_lock);
-        mutex_lock(&nv_rs_dyn_bar1_lock);
-    }
+    if (!nv_rs_mutex_lock_pair(&nv_rs_dyn_bar1_revoke_lock, &nv_rs_dyn_bar1_lock,
+                               has_deadline, deadline))
+        return -EBUSY;
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
@@ -15064,18 +15047,9 @@ static int nv_rs_rmapi_commit_bar1_with_op_until(u32 gpu_id, u32 op,
     unsigned long flags;
     int err, i;
 
-    if (has_deadline) {
-        if (!time_after(deadline, jiffies) ||
-            !nv_rs_mutex_lock_until(&nv_rs_rmapi_userd_revoke_lock, deadline))
-            return -EBUSY;
-        if (!nv_rs_mutex_lock_until(&nv_rs_rmapi_userd_lock, deadline)) {
-            mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
-            return -EBUSY;
-        }
-    } else {
-        mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
-        mutex_lock(&nv_rs_rmapi_userd_lock);
-    }
+    if (!nv_rs_mutex_lock_pair(&nv_rs_rmapi_userd_revoke_lock, &nv_rs_rmapi_userd_lock,
+                               has_deadline, deadline))
+        return -EBUSY;
     {
         bool userd_locked = true;
 
@@ -16857,8 +16831,7 @@ static struct nv_rs_pcie_port nv_rs_rmapi_pcie_port(const struct pci_dev *port)
     return (struct nv_rs_pcie_port){
         .vendor = port->vendor,
         .device = port->device,
-        .id = (((u32)pci_domain_nr(port->bus) & 0xffffU) << 16) |
-              ((u32)port->bus->number << 8) | PCI_SLOT(port->devfn),
+        .id = nv_rs_pci_dev_id32(port),
     };
 }
 
