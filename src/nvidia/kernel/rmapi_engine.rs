@@ -10939,6 +10939,9 @@ impl LiveEngine {
         if !self.finish_cloned_context(vram) {
             let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
                 active: false,
+                retire_unconfirmed: false,
+                release_requested: false,
+                join_recovery_pending: false,
                 group_id: 0,
                 vram,
             });
@@ -14089,6 +14092,7 @@ impl LiveEngine {
             };
         }
         self.gr_ctx_count = sizes.len();
+        self.gr_golden_ready = saved;
         saved
     }
 
@@ -38294,7 +38298,7 @@ mod tests {
         // refuses cleanly (`-95`, `has_pascal_userd_bar1() == false`): probed activation
         // must carry on in degraded mode (matching master) rather than aborting runtime.
         assert_eq!(
-            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true),
+            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true, None),
             Ok(())
         );
         assert!(eng.active);
@@ -38305,7 +38309,7 @@ mod tests {
 
         // Unprobed / `< 256 MiB`-clamped admission also explicitly marks degraded driver-USERD mode.
         assert_eq!(
-            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false),
+            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false, None),
             Ok(())
         );
         assert!(eng.active);
@@ -38332,7 +38336,7 @@ mod tests {
             });
             let mut eng = LiveEngine::new();
             assert_eq!(
-                eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true),
+                eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true, None),
                 Ok(())
             );
             assert!(eng.active);
@@ -38373,7 +38377,7 @@ mod tests {
             });
             let mut eng = LiveEngine::new();
             assert_eq!(
-                eng.activate_legacy(73, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true),
+                eng.activate_legacy(73, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true, None),
                 Err(-5)
             );
             assert!(!eng.active);
@@ -38429,7 +38433,7 @@ mod tests {
         // rewrite `BAR1_BLOCK` and preserves the `-EBUSY` quarantine while hardware remains modified.
         mock.with(|m| m.fail_bar1_write = false);
         assert_eq!(
-            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false),
+            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false, None),
             Err(-16)
         );
         assert_eq!(mock.with(|m| m.bar1_block), 0x8000_0008);
@@ -38444,7 +38448,7 @@ mod tests {
         assert_eq!(mock.with(|m| m.bar1_block), 0);
         assert!(!pool.has_retained_recovery(GPU));
         assert_eq!(
-            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false),
+            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false, None),
             Ok(())
         );
         pool.clear_and_free();
@@ -41271,6 +41275,7 @@ mod tests {
             ]
         );
 
+        assert!(eng.gr_golden_ready);
         let golden = eng.gr_ctx_vram;
         mock.with(|m| {
             for offset in [0x10, 0x28, 0x84, 0xa4, 0xf8, 0x25fc] {
@@ -41330,15 +41335,10 @@ mod tests {
         let eng = pool.by_gpu_mut(81).unwrap();
         assert!(!eng.has_signed_gr());
         assert_eq!((eng.gr_ctx_count, eng.gr_ctx_sizes[0].size), (2, 0x2600));
-        let golden = eng.gr_ctx_vram;
-        mock.with(|m| {
-            m.vram.insert(golden + 0x10, 0xdead);
-        });
-        let (vram, _) = eng.gr_context_buffer_for_group(3, &IdleRunlists).unwrap();
-        mock.with(|m| {
-            assert_eq!(m.fecs_last_method, 0);
-            assert_eq!(m.vram.get(&(vram + 0x10)), Some(&0xdead));
-        });
+        // No golden image was saved, so no channel gets a copy of the zeroed buffer.
+        assert!(!eng.gr_golden_ready);
+        assert_eq!(eng.gr_context_buffer_for_group(3, &IdleRunlists), Ok((0, 0)));
+        assert_eq!(mock.with(|m| m.fecs_last_method), 0);
         assert!(pool.deactivate_gpu(81));
         pool.clear_and_free();
     }
