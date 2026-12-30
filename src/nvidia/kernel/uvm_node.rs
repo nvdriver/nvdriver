@@ -8171,6 +8171,7 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
         // GA10x/AD10x under GSP-RM: the replayable buffers `uvm_r620` registered (none unless uvm_r620_faults=2) whose
         // pushes need the BAR0 window; the others are passed after the RM API node lock ([`nv_rs_uvm_service_r620`])
         let r620 = with_rmapi_lock(r620_poll);
+        #[cfg(not(nv_rs_edu_guest))]
         r620_hmm_finish_cancelling();
         if let Some((summary, cancelled_gpu_id)) = serviced {
             if !pages_mapped_out.is_null() {
