@@ -535,6 +535,91 @@ class IommuGroupValidationTests(unittest.TestCase):
                 )
 
 
+class SharedGroupValidationTests(unittest.TestCase):
+    """`--shared-group`: a GPU behind a PCIe switch (the four P100s of a Dell C4130 share one
+    IOMMU group with their switch) may be tested together, but only once the host has let go
+    of every other member of the group: no driver, `vfio-pci` or `pci-stub`, or a PCI bridge
+    on `pcieport`. A member a host driver still uses keeps the group refused, and without
+    `shared_group` a foreign member is refused as before."""
+
+    GPU = "0000:0a:00.0"
+    # the switch's downstream ports, another P100, and an unrelated non-bridge device
+    GROUP = ["0000:09:08.0", "0000:09:09.0", GPU, "0000:0b:00.0", "0000:08:00.1"]
+    CLASSES = {"0000:09:08.0": "0x060400", "0000:09:09.0": "0x060400", GPU: "0x030200",
+               "0000:0b:00.0": "0x030200", "0000:08:00.1": "0x088000"}
+
+    def _stage(self, sys_root: Path, drivers: dict[str, str]) -> None:
+        (sys_root / "drivers").mkdir(parents=True, exist_ok=True)
+        for bdf, cls in self.CLASSES.items():
+            d = sys_root / "bus/pci/devices" / bdf
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "class").write_text(cls + "\n")
+            link = d / "driver"
+            link.unlink(missing_ok=True)
+            if drivers.get(bdf):
+                link.symlink_to(sys_root / "drivers" / drivers[bdf])
+
+    def _switch_ports_on_pcieport(self, sys_root: Path) -> None:
+        for bdf in ("0000:09:08.0", "0000:09:09.0"):
+            link = sys_root / "bus/pci/devices" / bdf / "driver"
+            link.unlink(missing_ok=True)
+            link.symlink_to(sys_root / "drivers/pcieport")
+
+    def _accepts(self, sys_root: Path, shared: bool) -> list[str]:
+        return vfio.validate_iommu_group(self.GPU, self.GROUP, sys_root=sys_root, shared_group=shared)
+
+    def test_released_neighbours_are_accepted_only_with_shared_group(self) -> None:
+        # the switch ports stay on pcieport (bridges: released); the other P100 cycles
+        # through every state the kernel's own VFIO-group rule accepts, then refuses.
+        for driver, want in (("vfio-pci", True), ("pci-stub", True), ("", True),
+                             ("nvidia", False), ("plx_dma", False)):
+            with self.subTest(driver=driver or "unbound"), tempfile.TemporaryDirectory() as td:
+                sys_root = Path(td)
+                self._stage(sys_root, {"0000:0b:00.0": driver})
+                self._switch_ports_on_pcieport(sys_root)
+                if want:
+                    self.assertEqual(self._accepts(sys_root, True), sorted(self.GROUP))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        self._accepts(sys_root, True)
+                # without --shared-group a foreign member is refused whatever its driver
+                with self.assertRaises(RuntimeError):
+                    self._accepts(sys_root, False)
+
+    def test_shared_group_refuses_a_non_bridge_on_pcieport(self) -> None:
+        # pcieport counts as released only for a PCI bridge (class 0x0604); a 3D
+        # controller left on pcieport is still a member the host has not let go of.
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage(sys_root, {"0000:0b:00.0": ""})
+            self._switch_ports_on_pcieport(sys_root)
+            link = sys_root / "bus/pci/devices" / "0000:08:00.1" / "driver"
+            link.symlink_to(sys_root / "drivers/pcieport")
+            with self.assertRaises(RuntimeError):
+                self._accepts(sys_root, True)
+
+    def test_shared_group_refuses_a_member_missing_from_sysfs(self) -> None:
+        # a group member the tool cannot see at all fails closed, never passes as released
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage(sys_root, {})
+            shutil.rmtree(sys_root / "bus/pci/devices" / "0000:08:00.1")
+            self._switch_ports_on_pcieport(sys_root)
+            with self.assertRaises(RuntimeError):
+                self._accepts(sys_root, True)
+
+    def test_released_group_member_reads_the_kernel_rule_directly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage(sys_root, {"0000:0b:00.0": "vfio-pci", "0000:08:00.1": "nvidia"})
+            self._switch_ports_on_pcieport(sys_root)
+            self.assertTrue(vfio.released_group_member("0000:0b:00.0", sys_root=sys_root))
+            self.assertTrue(vfio.released_group_member("0000:09:08.0", sys_root=sys_root))
+            self.assertFalse(vfio.released_group_member("0000:08:00.1", sys_root=sys_root))
+            # a device the tool cannot see at all is never released
+            self.assertFalse(vfio.released_group_member("0000:ff:00.0", sys_root=sys_root))
+
+
 class GuestCpuTests(unittest.TestCase):
     """The guest must clamp its physical address width to the host IOMMU aperture.
 
