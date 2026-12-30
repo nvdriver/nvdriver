@@ -2546,7 +2546,7 @@ impl StormGuardedServicer {
             // A queue-1 fault may have arrived since the first NISO read. Mask it
             // before deciding whether a different HUB source is still stuck.
             match io.defer_replayable_fault_irq(None) {
-                Ok(true) => match io.read32(PMC_INTR_0) {
+                Ok(_) => match io.read32(PMC_INTR_0) {
                     Ok(pmc) if !is_pri_fault_word(pmc) => {
                         *remaining &= pmc | !PMC_BIT_HUB;
                         if (*remaining & PMC_BIT_HUB) == 0 {
@@ -2558,7 +2558,6 @@ impl StormGuardedServicer {
                         return;
                     }
                 },
-                Ok(false) => {}
                 Err(_) => {
                     *hub_io_failed = true;
                     return;
