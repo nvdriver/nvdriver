@@ -3498,6 +3498,28 @@ Existing entries keep their original numbers.
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
 
+### SD-1085 — PCIe P2P uses the Intel erratum device IDs and compares complete root-port addresses
+
+- **Stock** [A] — 580.178.04 `_nv049874rm+0x313..+0x3ac` compares the PCI domain and bus of root ports
+  with vendor `8086` and device IDs `0e02–0e0b`, `2f01–2f0b`, `3408–3411`, `3420–3421`,
+  `3c02–3c0b` or `6f01–6f0b`. A mismatch sets both read/write capability statuses to
+  `IOH_TOPOLOGY_NOT_SUPPORTED` (3). `_nv049075rm` obtains the root port by walking the hierarchy.
+  The native PCIe path reaches the topology check before consulting the `ForceP2P` read/write flags
+  that `_nv039104rm` initializes. `_nv019448rm` and `_nv058012rm` separately check switch and chipset
+  allowlists, GPU products and passthrough mode.
+- **nvdriver** — When both root ports are known and either matches the device list, different full PCI
+  addresses block raw BAR PCIe peer access and report capability status 3. GPUs under the same switch
+  share a root port. The PCIe path remains available to eligible GeForce, Quadro and VFIO passthrough GPUs.
+- **Why** — Stock's domain/bus comparison distinguishes separate I/O hubs. On gpumax, `00:02.0` and
+  `00:03.0` are separate `8086:6f08` root ports on domain 0, bus 0. The full comparison covers that
+  routing path and applies the same protection to a mixed pair with one affected root port.
+  The stock allowlists limit entries to validated platforms and products. We preserve peer access
+  for eligible GPUs on physical and virtual switches.
+- **Symptom** — A PCIe peer caps query for a guarded pair returns zero caps with status 3 for reads and
+  writes. On gpumax, a cross-root-port peer DMA previously caused fatal AER Completion Timeout on
+  `0000:00:03.0`. A same-switch query can still return `0x47`.
+- **Code and status** — Active in `PciePort::blocks_cross_root_p2p` and `GpuTable::pcie_p2p_status`.
+
 ### SD-273: ThirdPartyP2P registration used to accept overlapping ranges on different handles
 - **Stock:** 580.178.04 `third_party_p2p_ctrl.c` and `third_party_p2p.c` keep registrations by memory handle and in
   a tree of their virtual address ranges per ThirdPartyP2P object. Siblings on the same device can register

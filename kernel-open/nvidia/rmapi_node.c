@@ -89,7 +89,6 @@
 #include "registry_adapter.h"
 #include "rmapi_node.h"
 #include "nv_rs_trace_emit.h"
-#include "nv_rs_pci_id.h"
 #include "uvm_node.h"
 #ifdef CONFIG_PROC_FS
 #ifdef __has_include
@@ -124,6 +123,7 @@ struct nv_rs_rmapi_gpu {
     u32 pci_class;
     u32 reserved_minors;
     struct nv_rs_pcie_port ports[2];
+    struct nv_rs_pcie_port root_port;
 };
 struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; u8 inline_data[64]; bool use_inline; };
 struct nv_rs_os_desc_pin {
@@ -16718,6 +16718,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .revision = desc->revision, .boot0 = desc->boot0,
         .pci_class = desc->pci_class,
         .ports = { desc->ports[0], desc->ports[1] },
+        .root_port = desc->root_port,
     };
     gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
     nv_rs_rmapi_lock_acquire();
@@ -17002,14 +17003,14 @@ void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
-static struct nv_rs_pcie_port nv_rs_rmapi_pcie_port(const struct pci_dev *port)
+static struct nv_rs_pcie_port nv_rs_rmapi_pcie_port(struct pci_dev *port)
 {
     if (!port)
         return (struct nv_rs_pcie_port){ 0 };
     return (struct nv_rs_pcie_port){
         .vendor = port->vendor,
         .device = port->device,
-        .id = nv_rs_pci_dev_id32(port),
+        .bdf = ((u32)pci_domain_nr(port->bus) << 16) | pci_dev_id(port),
     };
 }
 
@@ -17041,6 +17042,7 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs
             nv_rs_rmapi_pcie_port(port),
             nv_rs_rmapi_pcie_port(port ? pci_upstream_bridge(port) : NULL),
         },
+        .root_port = nv_rs_rmapi_pcie_port(pcie_find_root_port(port)),
         .owner = owner,
     };
     return nv_rs_rmapi_node_gpu_add_desc(&desc);

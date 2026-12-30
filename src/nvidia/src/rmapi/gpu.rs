@@ -5586,11 +5586,35 @@ pub const fn is_multi_gpu_board(pci_device_id: u32, pci_subsystem_id: u32) -> bo
 pub struct PciePort {
     pub vendor: u16,
     pub device: u16,
-    /// Address in the format of a GPU id: `domain << 16 | bus << 8 | device`.
-    pub id: u32,
+    /// PCI segment and requester ID: `domain << 16 | bus << 8 | devfn`.
+    pub bdf: u32,
 }
 
 impl PciePort {
+    pub const ABSENT: Self = Self {
+        vendor: 0,
+        device: 0,
+        bdf: 0,
+    };
+
+    /// The Intel root-port device IDs checked by stock 580.178.04 `_nv049874rm`.
+    const fn has_cross_root_p2p_erratum(self) -> bool {
+        self.vendor == 0x8086
+            && (matches!(
+                self.device,
+                0x0e02..=0x0e0b | 0x3408..=0x3411 | 0x3420..=0x3421 | 0x3c02..=0x3c0b
+            ) || matches!(self.device & !0x4000, 0x2f01..=0x2f0b))
+    }
+
+    /// A shared switch is below a single root port and does not exercise this path.
+    pub(super) const fn blocks_cross_root_p2p(self, peer: Self) -> bool {
+        // Stock divergence SD-1085: compare full BDFs and guard either affected endpoint.
+        self.vendor != 0
+            && peer.vendor != 0
+            && self.bdf != peer.bdf
+            && (self.has_cross_root_p2p_erratum() || peer.has_cross_root_p2p_erratum())
+    }
+
     /// `IS_SUPPORTED_PCIE_SWITCH` (`pcie_switch_ref.h`, 580.95.05).
     const fn is_supported_switch(self) -> bool {
         match self.vendor {
@@ -5614,7 +5638,9 @@ impl PciePort {
 /// to a supported switch (`clFindBrdgUpstreamPort_IMPL`).
 pub const fn board_id(gpu_id: u32, multi_gpu_board: bool, ports: [PciePort; 2]) -> u32 {
     if multi_gpu_board && ports[0].is_supported_switch() && ports[1].is_supported_switch() {
-        ports[1].id
+        let bdf = ports[1].bdf;
+        // Board IDs use the GPU ID encoding, which omits the PCI function.
+        (bdf & !0xff) | ((bdf & 0xff) >> 3)
     } else {
         gpu_id
     }

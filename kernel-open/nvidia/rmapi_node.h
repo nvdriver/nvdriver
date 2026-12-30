@@ -14,7 +14,7 @@ struct nv_rs_pci;
  * Mirrors `PciePort` in src/nvidia/src/rmapi/gpu.rs. */
 struct nv_rs_pcie_port {
     u16 vendor, device;
-    u32 id;
+    u32 bdf; /* PCI segment and requester ID */
 };
 
 /* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */
@@ -44,6 +44,7 @@ struct nv_rs_rmapi_gpu_desc {
     u8 primary;
     /* The port above the GPU and the port above that one. */
     struct nv_rs_pcie_port ports[2];
+    struct nv_rs_pcie_port root_port;
     int (*read32)(void *cookie, u64 offset, u32 *value);
     void (*release)(void *cookie);
     void *cookie;
