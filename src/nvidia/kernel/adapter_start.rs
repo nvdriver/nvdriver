@@ -3848,7 +3848,22 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
-        let vram_bytes = vram_bytes.ok_or(-5)?;
+        let stage1_retire =
+            stage1_wpr_owned.then_some((gp106_stage1_fw.as_ref(), gp104_runtime_fw.as_ref()));
+        let Some(vram_bytes) = vram_bytes else {
+            // SAFETY: `lease` keeps `pci` live and `guard` was dropped above.
+            unsafe {
+                unwind_legacy_runtime_start_failure(
+                    lease,
+                    pci,
+                    profile.id.is_pascal(),
+                    gm107_netlist_booted,
+                    stage1_retire,
+                    true,
+                );
+            }
+            return Err(-5);
+        };
         unsafe extern "C" {
             fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
         }
@@ -3868,7 +3883,23 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
             // before `_api` so teardown runs `deactivate_runtime` -> drop `_api` ->
             // clear `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
             let _pascal_irq = if profile.id.is_pascal() {
-                register_pascal_cold_irq(lease, pci)?
+                match register_pascal_cold_irq(lease, pci) {
+                    Ok(irq) => irq,
+                    Err(err) => {
+                        // Runtime activation has not started, so allow hardware WPR1 unload
+                        // while preserving the original IRQ/mask error (and retaining the
+                        // recovery obligation if retirement fails).
+                        unwind_legacy_runtime_start_failure(
+                            lease,
+                            pci,
+                            true,
+                            gm107_netlist_booted,
+                            stage1_retire,
+                            true,
+                        );
+                        return Err(err);
+                    }
+                }
             } else {
                 None
             };
@@ -3887,28 +3918,14 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
             ) {
                 // The runtime stop below never runs, so take back here what this start changed,
                 // in the same order.
-                if profile.id.is_pascal()
-                    && let Ok(mut guard) = lease.lock_register_io()
-                {
-                    restore_retained_memory_baselines(lease, pci, &mut guard);
-                    mask_pascal_fault_intr(&mut guard);
-                }
-                // The activation error is the one to return; an unload that failed or was skipped is
-                // in the log.
-                let _ = unload_gm107_netlist_fecs(
+                unwind_legacy_runtime_start_failure(
                     lease,
                     pci,
+                    profile.id.is_pascal(),
                     gm107_netlist_booted,
+                    stage1_retire,
                     failure.retirement.is_ok(),
                 );
-                if stage1_wpr_owned {
-                    let _ = crate::gp106_acr_boot::retire_stage1_wpr1(
-                        lease,
-                        gp106_stage1_fw.as_ref(),
-                        gp104_runtime_fw.as_ref(),
-                        failure.retirement.is_ok(),
-                    );
-                }
                 return Err(failure.error);
             }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
@@ -4256,6 +4273,42 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
         Ok(())
     } else {
         Err(-95)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+type Stage1RetireHandles<'a> = (
+    Option<&'a Result<crate::gp106_acr_boot::Gp106Stage1Firmware, i32>>,
+    Option<&'a Result<LoadedPack, firmware_pack::Error>>,
+);
+
+/// Restores retained memory baselines, masks Pascal's replayable fault interrupt,
+/// and unwinds GM107 netlist FECS / GP106 Stage 1 WPR1 on any error path after
+/// `run_legacy_acr_and_fecs_init` succeeds and before the runtime loop runs.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn unwind_legacy_runtime_start_failure(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    is_pascal: bool,
+    gm107_netlist_booted: bool,
+    stage1_retire: Option<Stage1RetireHandles<'_>>,
+    allow_hw_unload: bool,
+) {
+    // SAFETY: caller's live `GpuLease` keeps `pci` valid and sleepable context holds no register lock.
+    if is_pascal && let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+        restore_retained_memory_baselines(lease, pci, &mut guard);
+        mask_pascal_fault_intr(&mut guard);
+    }
+    // The caller preserves and returns its own start error; any unload failure or skip is logged.
+    let _ = unload_gm107_netlist_fecs(lease, pci, gm107_netlist_booted, allow_hw_unload);
+    if let Some((stage1_fw, runtime_fw)) = stage1_retire {
+        let _ = crate::gp106_acr_boot::retire_stage1_wpr1(
+            lease,
+            stage1_fw,
+            runtime_fw,
+            allow_hw_unload,
+        );
     }
 }
 

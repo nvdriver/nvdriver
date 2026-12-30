@@ -2833,6 +2833,7 @@ mod tests {
             fn fixture_gp104_set_stage1_sim(on: bool, pmu_sctl: u32);
             fn fixture_gp104_set_pmu_sctl(sctl: u32);
             fn fixture_gp104_set_fail_write_offset(off: u64);
+            fn fixture_gp104_set_fecs_ctx_ok(ok: bool);
             fn fixture_prom_set(bytes: *const u8, size: usize);
             fn fixture_pci_bdf_set(bus: u8, dev: u8, func: u8);
             fn fixture_gp104_sec2_starts_count() -> u32;
@@ -5369,6 +5370,88 @@ mod tests {
                     assert_eq!(pci_close, 0);
                     assert_eq!(pins, 0);
                 }
+            }
+
+            // Fault injection: if Stage 1 ACR succeeds and cold Pascal IRQ setup then
+            // fails closed on PMC bank-1 mask write (`0x184`), `boot_maxwell_pascal_pre_gsp`
+            // must retire Stage 1 WPR1 + flush page cleanly and preserve the IRQ error (`-5`).
+            // SAFETY: serialized host fixture with synthetic firmware pointers valid for block.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_firmware_clear_paths();
+                fixture_firmware_set(core::ptr::null(), 0);
+                for &(path, bytes) in files {
+                    fixture_firmware_register(path.as_ptr(), bytes.as_ptr(), bytes.len());
+                }
+
+                fixture_gp104_enable(info.boot0, 0x2, 0x206, true);
+                fixture_gp104_set_wpr_words(0, 0, 0, 0);
+                fixture_gp104_set_pramin_window(0x0001_7fc0, false, 0);
+                fixture_gp104_set_stage1_sim(true, 0x1);
+                fixture_gp104_set_fecs_ctx_ok(true);
+                fixture_gp104_set_fail_write_offset(0x0000_0184);
+
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let mut reg_key = crate::gpu_registry::Key::invalid();
+                assert_eq!(
+                    crate::gpu_registry::nv_rs_gpu_registry_publish(gpu, pci, &mut reg_key),
+                    0
+                );
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                fixture_gp104_reset_counters();
+
+                let boot_res = crate::adapter_start::boot_maxwell_pascal_pre_gsp(
+                    &lease,
+                    gp106_profile,
+                    1,
+                    true,
+                );
+                let sec2_starts = fixture_gp104_sec2_starts_count();
+                let pmu_unloads = fixture_gp104_pmu_unloads_count();
+                let final_flush = fixture_gp104_flush_word_value();
+                let recovery_clean = lease.gp104_pmu_i2c_recovery().is_clean();
+
+                fixture_gp104_set_fail_write_offset(0);
+                fixture_gp104_set_fecs_ctx_ok(false);
+                drop(lease);
+                assert_eq!(
+                    crate::gpu_registry::nv_rs_gpu_registry_retire(gpu, &reg_key),
+                    0
+                );
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                let pci_close = fixture_pci_close(pci);
+                let pins = fixture_module_pins();
+                let live_dma = fixture_live_dma();
+                fixture_gp104_disable();
+                fixture_firmware_clear_paths();
+
+                assert_eq!(boot_res, Err(-5));
+                assert_eq!(sec2_starts, 1);
+                assert_eq!(pmu_unloads, 1);
+                assert_eq!(final_flush, 0);
+                assert!(recovery_clean);
+                assert_eq!(live_dma, 0);
+                assert_eq!(pci_close, 0);
+                assert_eq!(pins, 0);
             }
             // SAFETY: restore thread-local mock GPU ID, BDF, and PROM fixture pointer before
             // dropping `gp106_rom` and `_rmapi_node`.
