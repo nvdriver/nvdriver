@@ -1631,8 +1631,14 @@ impl ReplayableFaultRing {
                 if fault.inst_ptr == 0 && fault.fault_type == SCRUBBED_FAULT_TYPE {
                     continue;
                 }
+                // A fatal fault of the first fetch comes back after the replay: it is already queued and counted.
+                let counted = confirmed
+                    && cancelled > 0
+                    && self.contains_cancelled(fault, usize::from(self.cancelled_len));
                 if fault.is_fatal {
-                    cancelled += 1;
+                    if !counted {
+                        cancelled += 1;
+                    }
                     if first_cancelled.is_none() {
                         first_cancelled = Some(*fault);
                     }
@@ -1668,7 +1674,9 @@ impl ReplayableFaultRing {
                     }
                     FaultMapResult::NoRange if !confirmed => unconfirmed = true,
                     FaultMapResult::NoRange | FaultMapResult::Cancel => {
-                        cancelled += 1;
+                        if !counted {
+                            cancelled += 1;
+                        }
                         if first_cancelled.is_none() {
                             first_cancelled = Some(*fault);
                         }
@@ -1682,13 +1690,13 @@ impl ReplayableFaultRing {
             // The faults to confirm may belong to any PDB.
             self.pending_replay_start = true;
             self.record_pending_replay_pdb(None, true);
-            if cancelled > 0 {
-                // The owed cancel names no fault: it goes out before anything is fetched again.
-                break;
-            }
+            // A cancel owed for a fatal fault of this batch waits for the confirming fetch: `REPLAY_CANCEL_GLOBAL` names
+            // no fault, so it would also cancel the faults that are not confirmed yet, without queueing their identity.
+            // The fatal faults keep their queue slots, and at least the slot of one unconfirmed fault is free.
+            let refetch_cap = fetch_cap.min(self.free_cancel_slots());
             // On an error the replay, and the GET if it was not written, stay owed to `finish_service_flush`.
             let Ok(Some(again)) =
-                self.flush_and_refetch(io, ring, &mut scratch[..fetch_cap], max_raw)
+                self.flush_and_refetch(io, ring, &mut scratch[..refetch_cap], max_raw)
             else {
                 break;
             };
@@ -2331,6 +2339,92 @@ mod tests {
             .copied()
             .collect();
         assert_eq!(mmu, [REPLAY_START_ALL, CANCEL_GLOBAL]);
+    }
+
+    /// One channel has a real bad access, another a fatal packet. The global cancel ends both, so both need their
+    /// recovery. The replay that confirms the first brings the second back too, and it is counted once.
+    #[test]
+    fn a_fault_without_a_range_beside_a_fatal_one_keeps_its_identity() {
+        let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let fatal = make_pkt(0x3_fbfd_8000, 0x7f00_0000_0000, 3, 0, true);
+        for batch in [[bad, fatal], [fatal, bad]] {
+            let (out, mut gpu, mut ring_state) = pass_with_refaults(&batch, &batch, 8);
+            assert_eq!(out.cancelled, 2);
+            let mmu: Vec<_> = gpu
+                .inner
+                .writes
+                .iter()
+                .filter(|w| w.0 == MMU_INVALIDATE)
+                .copied()
+                .collect();
+            assert_eq!(mmu, [REPLAY_START_ALL, CANCEL_GLOBAL]);
+            let next = ring_state
+                .service_batch(
+                    &mut gpu,
+                    &mut [[0u32; 8]; 8],
+                    &mut [CoalescedFault::empty(); 8],
+                    &mut OneLivePage,
+                )
+                .unwrap();
+            let mut insts = [out, next].map(|pass| pass.first_cancelled.unwrap().inst_ptr);
+            insts.sort_unstable();
+            assert_eq!(insts, [0x3_fbfd_4000, 0x3_fbfd_8000]);
+            assert!(!ring_state.has_ready_cancelled());
+        }
+    }
+
+    /// The fatal fault is cancelled whether or not it comes back; the stale one beside it is not.
+    #[test]
+    fn a_stale_fault_beside_a_fatal_one_is_not_cancelled() {
+        let stale = make_pkt(0x3_fbfd_4000, 0x7efe_1800_0000, 2, 0, true);
+        let fatal = make_pkt(0x3_fbfd_8000, 0x7f00_0000_0000, 3, 0, true);
+        for after in [&[][..], &[fatal][..]] {
+            let (out, gpu, ring_state) = pass_with_refaults(&[stale, fatal], after, 8);
+            assert_eq!(out.cancelled, 1);
+            assert_eq!(out.first_cancelled.unwrap().inst_ptr, 0x3_fbfd_8000);
+            assert!(gpu.inner.writes.contains(&CANCEL_GLOBAL));
+            assert!(!ring_state.has_ready_cancelled());
+        }
+    }
+
+    /// The fetch that confirms takes no more faults than the queue has slots left after the fatal one, so none that it
+    /// takes loses its place.
+    #[test]
+    fn the_confirming_fetch_leaves_the_slot_of_the_fatal_fault_alone() {
+        let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let other = make_pkt(0x3_fbfd_c000, 0xdead_beef_1000, 2, 0, true);
+        let fatal = make_pkt(0x3_fbfd_8000, 0x7f00_0000_0000, 3, 0, true);
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 2,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        for slot in 0..MAX_QUEUED_CANCELLED_FAULTS as u64 - 2 {
+            let mut waiting = CoalescedFault::empty();
+            waiting.inst_ptr = 0x1000 * (slot + 1);
+            assert!(ring_state.enqueue_cancelled(&waiting));
+        }
+        let mut buf = [[0u32; 8]; 8];
+        buf[..4].copy_from_slice(&[fatal, bad, bad, other]);
+        gpu.inner.put = 2;
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let out = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                false,
+            )
+            .unwrap();
+        assert_eq!(out.cancelled, 2);
+        assert_eq!(gpu.inner.get, 3);
+        assert_eq!(ring_state.free_cancel_slots(), 0);
+        assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
+        assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_8000));
     }
 
     /// A live fault that the first fetch left in the ring is dropped by the flush, and served once, when the replay

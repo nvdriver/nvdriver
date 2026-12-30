@@ -2208,9 +2208,10 @@ Existing entries keep their original numbers.
   confirms every fatal fault: it flushes the buffer, waits on the replay tracker, fetches again and cancels what came
   back. `fault_buffer_flush_locked` spins until a packet that the GPU has not finished writing is valid.
 - **nvdriver:** on GV100 and GP100 only a fault that no live range covers is confirmed. A packet that the GPU marked
-  fatal, and a page that has a range but cannot be mapped, are cancelled at once. After the replay the pass polls
+  fatal, and a page that has a range but cannot be mapped, are cancelled without confirmation. If the same batch holds a
+  fault to confirm, their cancel waits for that fetch, because the cancel is global. After the replay the pass polls
   GET and PUT at most `REFAULT_PUT_READS` times, then the fetch reads PUT once more. If nothing came, or if the flush met
-  an unfinished packet, it cancels nothing and the next pass starts over.
+  an unfinished packet, it cancels no unconfirmed fault and the next pass starts over.
 - **Why:** the replay is a register write and has no tracker to wait on, and the pass must not spin without a limit under
   the UVM lock. An access that still waits faults again after each replay, so a later pass finds it.
 - **Stock's likely reason:** Guess: its pushes end with a semaphore, so it can wait for the replay itself.
