@@ -41869,7 +41869,7 @@ fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
     p4.facts().vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
         base_gpc_khz: 885_500,
         boost_gpc_khz: 1_113_500,
-        cuda_max_gpc_khz: 1_113_500,
+        cuda_max_gpc_khz: 1_531_000,
         p0_gpc_max_khz: 1_531_000,
         p0_mclk_khz: 3_003_000,
     });
@@ -41891,8 +41891,8 @@ fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
     assert_eq!(p4.control(CMD_PERF_VPSTATES_GET_INFO, &mut vp_info), 0);
     assert_eq!(half(&vp_info, 0x4c + 6), 885);
     assert_eq!(half(&vp_info, 0x4c + 6 + 16), 3003);
-    assert_eq!(half(&vp_info, 0x154 + 6), 1113);
-    assert_eq!(half(&vp_info, 0x364 + 6), 1531);
+    assert_eq!(half(&vp_info, 0x154 + 6), 1531);
+    assert_eq!(half(&vp_info, 0x364 + 6), 1113);
 
     let mut vp_ctrl = std::vec![0u8; 34720];
     assert_eq!(p4.control(CMD_PERF_VPSTATES_GET_CONTROL, &mut vp_ctrl), 0);
@@ -41900,6 +41900,37 @@ fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
     assert_eq!(half(&vp_ctrl, 0x28 + 6 + 8), 3003);
     assert_eq!(half(&vp_ctrl, 0xb0 + 6), 1113);
     assert_eq!(half(&vp_ctrl, 0x1c0 + 6), 1531);
+
+    // Quadro P4000 (GP104): entry 1 (`0x3f = 1`) carries `cuda_max` (1708 MHz), entry 3 turbo (1480 MHz).
+    let mut p4000 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb1_10de);
+    p4000.facts().vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 1_202_000,
+        boost_gpc_khz: 1_480_000,
+        cuda_max_gpc_khz: 1_708_500,
+        p0_gpc_max_khz: 1_759_000,
+        p0_mclk_khz: 3_802_000,
+    });
+    p4000.facts().vbios_no_customer_boost = false;
+    let mut p4k_info = std::vec![0u8; 67396];
+    assert_eq!(p4000.control(CMD_PERF_VPSTATES_GET_INFO, &mut p4k_info), 0);
+    assert_eq!(p4k_info[0x3f], 1);
+    assert_eq!(half(&p4k_info, 0x154 + 6), 1708);
+    assert_eq!(half(&p4k_info, 0x364 + 6), 1480);
+
+    // GT 1030 (GP108): no customer boost clears byte 0x3f to 0xff while keeping turbo in entry 3.
+    let mut gt1030 = Gp100Subdevice::with_chip(0x1380_00a1, 0x1d01_10de);
+    gt1030.facts().vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 1_151_500,
+        boost_gpc_khz: 1_430_000,
+        cuda_max_gpc_khz: 0,
+        p0_gpc_max_khz: 1_911_500,
+        p0_mclk_khz: 1_050_000,
+    });
+    gt1030.facts().vbios_no_customer_boost = true;
+    let mut gt_info = std::vec![0u8; 67396];
+    assert_eq!(gt1030.control(CMD_PERF_VPSTATES_GET_INFO, &mut gt_info), 0);
+    assert_eq!(gt_info[0x3f], 0xff);
+    assert_eq!(half(&gt_info, 0x364 + 6), 1430);
 }
 
 #[test]
