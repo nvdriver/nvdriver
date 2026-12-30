@@ -29,7 +29,9 @@ python3() {
     case "$*" in
         tests/offline/test_dev_health_module_state.py) [ "$FAILED_STEP" != early_validation ] ;;
         tests/offline/test_generation_integration.py) return 0 ;;
-        tools/vm/run_guest.py) [ "$FAILED_STEP" != guest ] ;;
+        tools/vm/run_guest.py|"tools/vm/run_guest.py "*)
+            printf '%s\n' "$*"
+            [ "${2:-}" = --iommu ] || [ "$FAILED_STEP" != guest ] ;;
         tools/build_compat32_probe.py*) [ "$FAILED_STEP" != compat32_build ] ;;
         *) return 0 ;;
     esac
@@ -98,10 +100,16 @@ class GuestStepTests(unittest.TestCase):
         self.assertIn("SKIP guest_iommu (initramfs build failed)", result.stdout)
 
     def test_direct_guest_failure_does_not_suppress_iommu_result(self):
-        result, _ = self.simulate("guest")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("FAIL guest ", result.stdout)
-        self.assertIn("PASS guest_iommu\n", result.stdout)
+        for tcg, suffix in (("0", ""), ("1", " --tcg")):
+            with self.subTest(tcg=tcg):
+                result, root = self.simulate("guest", extra_env={"NV_RS_VM_TCG": tcg})
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("FAIL guest ", result.stdout)
+                self.assertIn("PASS guest_iommu\n", result.stdout)
+                logs = root / "target/validate-logs"
+                for step, mode in (("guest", ""), ("guest_iommu", " --iommu")):
+                    command = (logs / f"{step}.log").read_text(encoding="utf-8")
+                    self.assertEqual(command, f"tools/vm/run_guest.py{mode}{suffix}\n")
 
     def test_earlier_failure_stops_before_live_control(self):
         result, root = self.simulate("early_validation")
