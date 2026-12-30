@@ -41,6 +41,9 @@ fn serve_gv100_sw_method(_: &mut LiveEngine, _: u32, _: u32, _: ()) -> Result<Op
     Ok(None)
 }
 
+// Only for a GP100 with its PFIFO interrupt sources on.
+fn rearm_mmu_fault(_: &mut LiveEngine) -> Result<bool, NvStatus> { Ok(true) }
+
 struct Pci {
     status: VecDeque<Option<u32>>,
     fail_write_reg: Option<u64>,
@@ -87,7 +90,7 @@ struct LiveEngine {
     gpu_id: u32,
     arch_mode: EngineArchMode,
     pgraph_fifo_restore_pending: bool,
-    pgraph_unread_noted: u32,
+    pfifo_saved: bool,
 }
 
 #[derive(PartialEq)]
@@ -131,7 +134,7 @@ fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
         gpu_id: 0,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
-        pgraph_unread_noted: 0,
+        pfifo_saved: false,
     }
     .service_interrupts_outcome(&mut FatalFaultBatch);
     pci.accesses
@@ -176,7 +179,7 @@ fn sw_method_write_error_restores_fifo_and_returns_retryable() {
         gpu_id: 0,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
-        pgraph_unread_noted: 0,
+        pfifo_saved: false,
     };
     assert_eq!(eng.service_interrupts_outcome(&mut FatalFaultBatch), PfifoPollOutcome::RetryableIoError);
     let writes: Vec<_> = pci.accesses.iter().copied().filter(|&(op, _, _)| op == 'w').collect();
@@ -192,7 +195,7 @@ fn pending_fifo_restore_debt_retries_when_pgraph_intr_is_zero() {
         gpu_id: 0,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: true,
-        pgraph_unread_noted: 0,
+        pfifo_saved: false,
     };
     assert_eq!(eng.service_interrupts_outcome(&mut FatalFaultBatch), PfifoPollOutcome::Complete);
     assert!(!eng.pgraph_fifo_restore_pending);
@@ -212,7 +215,7 @@ fn budget_exhaustion_returns_budget_exhausted() {
         gpu_id: 0,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
-        pgraph_unread_noted: 0,
+        pfifo_saved: false,
     };
     assert_eq!(eng.service_interrupts_outcome(&mut FatalFaultBatch), PfifoPollOutcome::BudgetExhausted);
 }
