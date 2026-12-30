@@ -3265,6 +3265,31 @@ fn only_memory_from_after_the_context_creation_is_the_programs() {
     assert!(!server.is_program_memory(0x1234, 0x5c00_008f), "no client");
 }
 
+#[test]
+fn older_context_ready_generation_does_not_overwrite_newer_boundary() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let c = client(&mut server, &mut objects);
+    let gen_a = server.begin_context_ready(c);
+    let gen_b = server.begin_context_ready(c);
+    assert!(gen_b > gen_a && gen_a != 0);
+
+    // B publishes first with handle 20; A completes later with handle 10 -> 20 stays library memory.
+    server.context_ready_at(c, 20, gen_b);
+    server.context_ready_at(c, 10, gen_a);
+    assert!(!server.is_program_memory(c, 20));
+    assert!(server.is_program_memory(c, 21));
+
+    // A later synchronous enable also supersedes an older deferred enable.
+    let gen_c = server.begin_context_ready(c);
+    server.context_ready(c, 40);
+    server.context_ready_at(c, 30, gen_c);
+    assert!(!server.is_program_memory(c, 40));
+    assert!(server.is_program_memory(c, 41));
+}
+
 /// The CLIENT targets of `NV_ESC_RM_SHARE` stop at 16 per resource: a 17th compose grant to a new client is
 /// refused and leaves the earlier grants in place, a grant to a client already named needs no entry whatever that
 /// policy's mask, and a plain share starts the list over.
@@ -4104,4 +4129,8 @@ fn dp_set_msa_properties_v1_control_info_and_nested_plan_match_openrm() {
     assert_eq!(plan.input, ptr);
     assert_eq!(plan.output, ptr);
     assert_eq!(plan.len, 26);
+
+    // Serialized requests are refused by the core, so the debug pointer is never planned.
+    top[12..16].copy_from_slice(&crate::rmapi::server::CONTROL_FLAG_SERIALIZED.to_le_bytes());
+    assert!(ControlNode::<4, 16>::nested_plan(&top, &params).is_none());
 }
