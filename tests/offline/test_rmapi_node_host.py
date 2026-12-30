@@ -121,6 +121,7 @@ MOCK_HEADERS: dict[str, str] = {
         #endif
 
         #define GFP_KERNEL 0u
+        #define GFP_NOWAIT 0x2u
         #define GFP_ATOMIC 1u
         #define __GFP_ZERO 2u
         #define __GFP_NOWARN 4u
@@ -554,6 +555,9 @@ MOCK_HEADERS: dict[str, str] = {
         static inline void complete_all(struct completion *c) { c->done = 1; }
         static inline bool completion_done(struct completion *c) { return c->done != 0; }
         static inline void wait_for_completion(struct completion *c) { assert(c->done != 0); }
+        static inline unsigned long wait_for_completion_timeout(struct completion *c, unsigned long t) {
+            return c->done ? (t ? t : 1UL) : 0UL;
+        }
 
         typedef struct { int wakes; } wait_queue_head_t;
         typedef struct { int dummy; } wait_queue_entry_t;
@@ -1110,13 +1114,21 @@ MOCK_HEADERS: dict[str, str] = {
             struct work_struct *last_queued_work;
             struct delayed_work *last_delayed_work;
             bool run_work_inline;
+            int active_workqueues;
 
-            /* Power holds, dmabuf pin-drop & user IO mapping tracking */
+            /* Power holds, PCI handles, dmabuf pin-drop & user IO mapping tracking */
             int pci_power_holds;
             int pci_power_get_calls;
             int pci_power_put_calls;
+            int pci_handle_refs;
             int dmabuf_drop_pins_calls;
             struct pci_dev *last_dmabuf_drop_pdev;
+            int remap_pfn_range_calls;
+            struct vm_area_struct *last_remap_vma;
+            unsigned long last_remap_addr;
+            unsigned long last_remap_pfn;
+            unsigned long last_remap_size;
+            pgprot_t last_remap_prot;
             int vmf_insert_pfn_calls;
             unsigned long last_vmf_pfn;
             int unmap_mapping_range_calls;
@@ -1145,6 +1157,7 @@ MOCK_HEADERS: dict[str, str] = {
         static inline bool time_before(unsigned long a, unsigned long b) { return time_after(b, a); }
         static inline bool time_after_eq(unsigned long a, unsigned long b) { return (long)(a - b) >= 0; }
         static inline void msleep(unsigned int ms) { M.jiffies_val += ms; }
+        static inline signed long schedule_timeout_uninterruptible(signed long t) { (void)t; return 0; }
         static inline void udelay(unsigned long us) { (void)us; }
         static inline void usleep_range(unsigned long a, unsigned long b) { (void)a; (void)b; }
         static inline bool capable(int cap) { (void)cap; return true; }
@@ -1175,6 +1188,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define spin_lock_irqsave(l, f) _spin_lock_irqsave((l), &(f))
         #define spin_unlock_irqrestore(l, f) _spin_unlock_irqrestore((l), (f))
         void down_read(struct rw_semaphore *s);
+        int down_read_trylock(struct rw_semaphore *s);
         void up_read(struct rw_semaphore *s);
         void down_write(struct rw_semaphore *s);
         void up_write(struct rw_semaphore *s);
@@ -1265,6 +1279,7 @@ MOCK_HEADERS: dict[str, str] = {
         struct device *get_device(struct device *dev);
         void put_device(struct device *dev);
         struct pci_dev *pci_dev_get(struct pci_dev *pdev);
+        static inline struct pci_dev *pci_upstream_bridge(struct pci_dev *pdev) { (void)pdev; return NULL; }
         void pci_dev_put(struct pci_dev *pdev);
         struct pci_dev *pci_get_class(unsigned int class, struct pci_dev *from);
         struct pci_dev *pci_get_domain_bus_and_slot(int domain, unsigned int bus, unsigned int devfn);
@@ -1407,6 +1422,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/lockdep.h": '#include "mock_rmapi_state.h"\n',
     "linux/miscdevice.h": '#include "mock_rmapi_state.h"\n',
     "linux/mm.h": '#include "mock_rmapi_state.h"\n',
+    "linux/mm_types.h": '#include "mock_rmapi_state.h"\n',
     "linux/module.h": '#include "mock_rmapi_state.h"\n',
     "linux/mutex.h": '#include "mock_rmapi_state.h"\n',
     "linux/namei.h": '#include "mock_rmapi_state.h"\n',
@@ -1594,7 +1610,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.active_cdevs == 0);
         assert(M.active_misc_devs == 0);
         assert(M.active_shrinkers == 0);
+        assert(M.active_workqueues == 0);
         assert(M.pci_power_holds == 0);
+        assert(M.pci_handle_refs == 0);
         assert(!M.mock_io_map_valid);
         assert(M.live_allocs == 0);
         assert(M.current_mm.mm_count == 0);
@@ -1631,6 +1649,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void _spin_lock_irqsave(spinlock_t *l, unsigned long *f) { *f = 0; spin_lock(l); }
     void _spin_unlock_irqrestore(spinlock_t *l, unsigned long f) { (void)f; spin_unlock(l); }
     void down_read(struct rw_semaphore *s) { assert(s->writer == 0); s->readers++; M.active_rwsem_reads++; }
+    int down_read_trylock(struct rw_semaphore *s) {
+        if (s->writer != 0) return 0;
+        s->readers++; M.active_rwsem_reads++; return 1;
+    }
     void up_read(struct rw_semaphore *s) { assert(s->readers > 0); s->readers--; M.active_rwsem_reads--; }
     void down_write(struct rw_semaphore *s) { assert(s->readers == 0 && s->writer == 0); s->writer = 1; M.active_rwsem_writes++; }
     void up_write(struct rw_semaphore *s) { assert(s->writer == 1); s->writer = 0; M.active_rwsem_writes--; }
@@ -1770,9 +1792,15 @@ MOCK_SUPPORT_C = textwrap.dedent(
 
     /* ---- Workqueues ---- */
     struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned int flags, int max_active, ...) {
-        (void)fmt; (void)flags; (void)max_active; return &g_wq;
+        (void)fmt; (void)flags; (void)max_active;
+        M.active_workqueues++;
+        return &g_wq;
     }
-    void destroy_workqueue(struct workqueue_struct *wq) { (void)wq; drain_pending_works(); }
+    void destroy_workqueue(struct workqueue_struct *wq) {
+        assert(wq != NULL && M.active_workqueues > 0);
+        M.active_workqueues--;
+        drain_pending_works();
+    }
     bool queue_work(struct workqueue_struct *wq, struct work_struct *work) {
         (void)wq;
         M.last_queued_work = work;
@@ -2181,7 +2209,13 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     int remap_pfn_range(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn,
                         unsigned long size, pgprot_t prot) {
-        (void)vma; (void)addr; (void)pfn; (void)size; (void)prot; return 0;
+        M.remap_pfn_range_calls++;
+        M.last_remap_vma = vma;
+        M.last_remap_addr = addr;
+        M.last_remap_pfn = pfn;
+        M.last_remap_size = size;
+        M.last_remap_prot = prot;
+        return 0;
     }
     vm_fault_t vmf_insert_pfn(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn) {
         (void)vma; (void)addr; (void)pfn; return VM_FAULT_NOPAGE;
@@ -2255,9 +2289,17 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o) { if (o) o->starts++; return 0; }
     int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) { if (o) o->stops++; return 0; }
     struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) {
-        return o ? &M.owner_pci_stub : NULL;
+        if (!o)
+            return NULL;
+        M.pci_handle_refs++;
+        return &M.owner_pci_stub;
     }
-    void nv_rs_pci_put(struct nv_rs_pci *pci) { (void)pci; }
+    void nv_rs_pci_put(struct nv_rs_pci *pci) {
+        if (!pci)
+            return;
+        assert(M.pci_handle_refs > 0);
+        M.pci_handle_refs--;
+    }
     struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return pci ? pci->dev : NULL; }
     int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar) { (void)pdev; return (int)bar; }
     bool nv_rs_pci_resizable_bar_enabled(void) { return false; }
@@ -2328,6 +2370,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return -EOPNOTSUPP;
     }
     void nv_rs_dmabuf_revoke_pdev(struct pci_dev *p, struct nv_rs_dmabuf_removal *r) { (void)p; (void)r; }
+    void nv_rs_dmabuf_revoke_all_pdev(struct pci_dev *p) { (void)p; }
     void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *p) { (void)p; }
     void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *p, u64 se) { (void)p; (void)se; }
     void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *p) {
@@ -2335,6 +2378,23 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.last_dmabuf_drop_pdev = p;
     }
     void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *r) { (void)r; }
+    int nv_rs_dmabuf_aer_init(void) { return 0; }
+    void nv_rs_dmabuf_flush_aer_invalidations(void) {}
+    int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *p, unsigned long d, bool perm) {
+        (void)p; (void)d; (void)perm; return 0;
+    }
+    u64 nv_rs_dmabuf_block_pdev_runtime(struct pci_dev *p, bool *was_held) {
+        (void)p;
+        if (was_held) *was_held = false;
+        return 1ULL;
+    }
+    void nv_rs_dmabuf_mark_runtime_committed(struct pci_dev *p, u64 gen) { (void)p; (void)gen; }
+    bool nv_rs_dmabuf_rollback_runtime_bounded(struct pci_dev *p, unsigned long d, u64 gen) {
+        (void)p; (void)d; (void)gen; return true;
+    }
+    bool nv_rs_dmabuf_restore_runtime_bounded(struct pci_dev *p, unsigned long d, u64 gen) {
+        (void)p; (void)d; (void)gen; return true;
+    }
     void nv_rs_dmabuf_flush_unpins(void) {}
 
     bool nv_rs_acpi_nvpcf_present(void) { return false; }
@@ -2347,6 +2407,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     bool nv_rs_live_pci_irq(void) { return false; }
     bool nv_rs_dyn_bar1_p2p(void) { return false; }
     bool nv_rs_unlock_ada_tensor(void) { return false; }
+    bool nv_rs_unlock_ada_tpc(void) { return false; }
     bool nv_rs_unlock_nvenc_sessions(void) { return false; }
     bool nv_rs_disable_cuda_p2(void) { return false; }
     int nv_rs_gpc_clk_offset_mhz(void) { return 0; }
@@ -3109,6 +3170,11 @@ TEST_HARNESS_C = textwrap.dedent(
         u64 e4 = nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id, true);
         assert(e4 != 0);
         nv_rs_rmapi_pgraph_rc_release_slots(gpu_id, e4, 1);
+        /* Verify release_slots restored full 64-slot capacity before GPU removal */
+        for (int i = 0; i < 64; i++)
+            assert(nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id, false) != 0);
+        assert(nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id, false) == 0);
+        nv_rs_rmapi_purge_pgraph_rc_gpu(gpu_id);
         assert(nv_rs_rmapi_handle_rc_fault(gpu_id, 0x400000ULL, 0xdead0000ULL, 31u) == 0);
         assert(M.rc_recover_fault_calls == 1);
 
@@ -3213,6 +3279,7 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.pci_power_holds == 1);
         assert(M.mock_io_map_valid);
 
+        assert(M.remap_pfn_range_calls == 0);
         struct vm_area_struct vma;
         memset(&vma, 0, sizeof(vma));
         vma.vm_start = 0x70000000UL;
@@ -3220,6 +3287,14 @@ TEST_HARNESS_C = textwrap.dedent(
         vma.vm_flags = VM_SHARED;
         vma.vm_file = &gpu_file;
         assert(gpu_misc->fops->mmap(&gpu_file, &vma) == 0);
+        assert(M.remap_pfn_range_calls == 1);
+        assert(M.last_remap_vma == &vma);
+        assert(M.last_remap_addr == 0x70000000UL);
+        assert(M.last_remap_pfn == (0xd0001000ULL >> PAGE_SHIFT));
+        assert(M.last_remap_size == 2 * PAGE_SIZE);
+        assert(pgprot_val(M.last_remap_prot) ==
+               pgprot_val(pgprot_noncached(vm_get_page_prot(VM_SHARED))));
+        assert(pgprot_val(M.last_remap_prot) == pgprot_val(vma.vm_page_prot));
         assert(vma.vm_ops != NULL && vma.vm_ops->fault != NULL);
 
         struct vm_fault vmf;
