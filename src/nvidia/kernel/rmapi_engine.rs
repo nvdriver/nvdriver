@@ -3602,9 +3602,10 @@ impl LiveEngine {
         let prev_hub_quarantined =
             preserve_hub_state && (self.irq_servicer.stuck_mask & PMC_BIT_HUB) != 0;
         let prev_hub_paused = preserve_hub_state && self.irq_servicer.hub_paused_for_capacity;
-        let prev_pfifo_quarantined = preserve_pfifo_sched_state
-            && self.irq_servicer.pfifo_sched_err_quarantined
-            && (self.irq_servicer.stuck_mask & PMC_BIT_PFIFO) != 0;
+        // The packed breaker flag is authoritative: a failed arm publishes it without the
+        // stuck mask, and a retry must still re-quarantine PFIFO rather than re-admit it.
+        let prev_pfifo_quarantined =
+            preserve_pfifo_sched_state && self.irq_servicer.pfifo_sched_err_quarantined;
         let prev_quarantined_hub_fault = if prev_hub_quarantined || prev_hub_paused {
             self.load_quarantined_hub_fault()
         } else {
