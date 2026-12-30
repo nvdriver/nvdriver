@@ -3167,24 +3167,25 @@ def use_pcie_switch(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> 
     return True
 
 
-def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
+def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64, amd_host: bool = False) -> int:
     """Minimum guest physical address width needed for RAM + aligned 64-bit PCI hole.
 
     Clamped to at least 39 bits (512 GiB) so single/small-GPU guests fit inside a 39-bit
     host DMAR aperture, while expanding automatically for large multi-GPU guests (e.g.
     8 GPUs -> 512 GiB PCI hole + 16 GiB RAM -> 40 bits, the hole ends at 532 GiB).
     QEMU moves guest RAM to 1 TiB on AMD hosts once the hole ends at or past 1012 GiB, so
-    such a guest needs 41 bits."""
+    on an AMD host (`amd_host`) such a guest needs 41 bits. Intel hosts do not get that floor."""
     ram_gb = (max(0, ram_mb) + 1023) // 1024
     hole = max(0, hole64_gb)
     if hole > 0:
-        # QEMU rounds the 64-bit PCI hole start up to 1 GiB, just above guest RAM + 4 GiB low MMIO.
+        # The hole starts just above guest RAM + 4 GiB low MMIO, at 1 GiB granularity (assumed;
+        # QEMU's rounding is not checked in this repo).
         hole_base = ram_gb + 4
         top_gb = hole_base + hole
     else:
         top_gb = max(1, ram_gb + 4)
     bits = 30 + (top_gb - 1).bit_length()
-    if top_gb >= 1012:
+    if amd_host and top_gb >= 1012:
         bits = max(bits, 41)
     return max(DEFAULT_PHYS_BITS_LIMIT, bits)
 
@@ -3206,6 +3207,16 @@ def host_iommu_aperture_bits(bdfs: Iterable[str] = (), *, sys_class: str = "/sys
             continue
         widths.append(((cap >> 16) & 0x3f) + 1)
     return min(widths, default=None)
+
+
+def host_is_amd(*, cpuinfo: str = "/proc/cpuinfo") -> bool:
+    """True when the host CPU vendor is AMD. Unreadable cpuinfo counts as not AMD."""
+    try:
+        text = Path(cpuinfo).read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return False
+    return any(line.split(":", 1)[-1].strip() == "AuthenticAMD"
+               for line in text.splitlines() if line.startswith("vendor_id"))
 
 
 def check_host_aperture(guest_bits: int, bdfs: Iterable[str] = (), *, sys_class: str = "/sys/class/iommu",
@@ -3233,7 +3244,7 @@ def guest_cpu(*, ram_mb: int = 4096, hole64_gb: int = 64) -> str:
     override = os.environ.get("NV_RS_VM_CPU")
     if override is not None:
         return override
-    limit_bits = required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb)
+    limit_bits = required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb, amd_host=host_is_amd())
     return f"host,host-phys-bits=on,host-phys-bits-limit={limit_bits}"
 
 
@@ -4232,7 +4243,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
 
     hole64_gb = hole64_gb_for(bdfs)
     if cpu_override is None:
-        check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
+        check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb, amd_host=host_is_amd()),
+                            bdfs)
     stock_series = MEDIATED_GUEST_SERIES if args.mediated_vf else None
     if args.mediated_vf:
         try:

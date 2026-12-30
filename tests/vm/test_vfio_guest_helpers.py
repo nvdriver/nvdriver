@@ -644,10 +644,25 @@ class Hole64Tests(unittest.TestCase):
     def test_amd_relocation_needs_41_bits(self) -> None:
         # The hole ends at 4 GiB + RAM + floor. At 1012 GiB and above, QEMU moves RAM to 1 TiB on AMD
         # hosts, so the guest needs 41 bits. Three GPUs at 630 GiB RAM end at 1018 GiB.
-        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=384), 41)
-        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=628 * 1024, hole64_gb=380), 41)
-        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=628 * 1024, hole64_gb=379), 40)
-        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=256), 40)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=384, amd_host=True), 41)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=628 * 1024, hole64_gb=380, amd_host=True), 41)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=628 * 1024, hole64_gb=379, amd_host=True), 40)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=256, amd_host=True), 40)
+
+    def test_41_bits_is_amd_only(self) -> None:
+        # Intel hosts keep the computed width at the same RAM and hole that AMD raises to 41 bits.
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=384), 40)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=944 * 1024, hole64_gb=64), 40)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=944 * 1024, hole64_gb=64, amd_host=True), 41)
+
+    def test_host_is_amd_reads_cpuinfo_vendor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            info = Path(td, "cpuinfo")
+            info.write_text("processor\t: 0\nvendor_id\t: AuthenticAMD\n")
+            self.assertTrue(vfio.host_is_amd(cpuinfo=str(info)))
+            info.write_text("processor\t: 0\nvendor_id\t: GenuineIntel\n")
+            self.assertFalse(vfio.host_is_amd(cpuinfo=str(info)))
+            self.assertFalse(vfio.host_is_amd(cpuinfo=str(Path(td, "missing"))))
 
     def test_default_ram_phys_bits_by_gpu_count(self) -> None:
         # Default 6 GiB RAM: the hole ends at 10 GiB + floor. Up to seven GPUs stay at 39 bits, which
@@ -703,6 +718,18 @@ class HostApertureTests(unittest.TestCase):
                 hole64_gb=vfio.hole64_gb_for([f"0000:{bus:02x}:00.0" for bus in range(3)], sysfs=sysfs))
             self.assertEqual(bits, 39)
             vfio.check_host_aperture(bits, sys_class=self._dmar(cls, ["d2008c40660462"]))
+
+    def test_intel_single_gpu_944g_ram_passes_40_bit_aperture(self) -> None:
+        # One GPU, 944 GiB RAM, 64 GiB hole: 40 bits on Intel. A 40-bit DMAR (MGAW field 39) accepts it.
+        # The same guest on AMD needs 41 bits and is refused by that aperture.
+        with tempfile.TemporaryDirectory() as cls:
+            root = self._dmar(cls, ["d2008c40670462"])
+            bits = vfio.required_guest_phys_bits(ram_mb=944 * 1024, hole64_gb=64)
+            self.assertEqual(bits, 40)
+            vfio.check_host_aperture(bits, sys_class=root)
+            with self.assertRaisesRegex(RuntimeError, "41-bit.*40-bit"):
+                vfio.check_host_aperture(
+                    vfio.required_guest_phys_bits(ram_mb=944 * 1024, hole64_gb=64, amd_host=True), sys_class=root)
 
     @staticmethod
     def _sysfs(td: str, units: dict[str, str], owners: dict[str, str]) -> tuple[str, str]:
