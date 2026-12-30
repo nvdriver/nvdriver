@@ -16,8 +16,9 @@ class ModesetR620IoctlTests(unittest.TestCase):
     def setUp(self) -> None:
         self.source = MODESET_SOURCE.read_text(encoding="utf-8")
 
-    def test_remap_uses_file_abi_and_rejects_unmapped_commands(self) -> None:
-        # The Rust cmd_from_615 tests cover the command table, including 62 and 63+.
+    def test_remap_uses_file_abi_and_maps_through_580_table(self) -> None:
+        # Source-shape check only: it does not run the remap. The command table, including
+        # the 62 and 63+ boundary, is covered by the Rust cmd_from_615 tests.
         ioctl = function_body(self.source, "static long nv_rs_modeset_ioctl(")
         self.assertIn("since_615 = nv_rs_kms_cmd_since_615(f, &p);", ioctl)
         self.assertIn("if (since_615) {", ioctl)

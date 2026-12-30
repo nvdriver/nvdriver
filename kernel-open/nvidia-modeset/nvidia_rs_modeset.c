@@ -10804,24 +10804,20 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	}
 	mutex_unlock(&f->lock);
 
+	memset(&head, 0, sizeof(head));
+	head.status = NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS;
+	head.device_handle = handle;
+	head.subdevice_mask = 1u;
+	head.num_heads = num_heads;
+	head.num_disps = num_disps;
+	if (num_disps > 0)
+		head.disp_handles[0] = 1u;
 	if (abi == NV_RS_KMS_CLIENT_620) {
-		memset(&head620, 0, sizeof(head620));
-		head620.status = NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS;
-		head620.device_handle = handle;
-		head620.num_heads = num_heads;
-		head620.num_disps = num_disps;
-		if (num_disps > 0)
-			head620.disp_handles[0] = 1u;
+		/* 620 dropped subdevice_mask: copy the fields before it, then the fields after it. */
+		memcpy(&head620, &head, 2 * sizeof(u32));
+		memcpy(&head620.num_heads, &head.num_heads, sizeof(head620) - 2 * sizeof(u32));
 		memcpy(zeros, &head620, sizeof(head620));
 	} else {
-		memset(&head, 0, sizeof(head));
-		head.status = NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS;
-		head.device_handle = handle;
-		head.subdevice_mask = 1u;
-		head.num_heads = num_heads;
-		head.num_disps = num_disps;
-		if (num_disps > 0)
-			head.disp_handles[0] = 1u;
 		memcpy(zeros, &head, sizeof(head));
 	}
 
