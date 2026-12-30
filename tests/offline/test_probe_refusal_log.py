@@ -60,12 +60,25 @@ static struct nv_rs_gpu_owner gpu;
 static int nv_rs_gpu_owner_create(struct nv_rs_pci *lease, struct nv_rs_probe_info *info, struct nv_rs_gpu_owner **owner) {
     (void)lease; (void)info; *owner = &gpu; return create_error;
 }
-static int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev) { (void)pdev; return 0; }
-static void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) { (void)pdev; }
+static struct pci_dev *registered;
+static int provider_error, owner_removed;
+static int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev) {
+    assert(!registered);
+    registered = pdev;
+    return 0;
+}
+static void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) {
+    assert(registered == pdev);
+    registered = NULL;
+}
+static int nv_rs_peer_provider_init(struct pci_dev *pdev) {
+    assert(registered == pdev);
+    return provider_error;
+}
 static int nv_rs_acpi_power_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 static void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
 static int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner) { (void)owner; return 0; }
-static void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner) { (void)owner; }
+static void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner) { assert(owner == &gpu); owner_removed++; }
 static struct nv_rs_gpu_owner *bound_owner;
 static void pci_set_drvdata(struct pci_dev *pdev, void *data) { (void)pdev; bound_owner = data; }
 static int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs_gpu_owner *owner) {
@@ -99,8 +112,12 @@ int main(void) {
     assert(strstr(logged, "error -12"));
     logged[0] = 0;
     create_error = 0;
+    provider_error = -EBUSY;
+    assert(nv_rs_probe(&pdev, NULL) == -EBUSY);
+    assert(owner_removed == 1 && released == 2 && !bound_owner && !registered);
+    provider_error = 0;
     assert(nv_rs_probe(&pdev, NULL) == 0 && released == 2);
-    assert(bound_owner == &gpu);
+    assert(bound_owner == &gpu && registered == &pdev);
     assert(!strstr(logged, "not bound"));
     return 0;
 }

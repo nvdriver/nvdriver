@@ -302,18 +302,13 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         goto fail_lease;
     }
     error = nv_rs_peer_provider_init(pdev);
-    if (error) {
-        nv_rs_gpu_owner_remove(owner);
-        return error;
-    }
+    if (error) goto fail_owner;
     if (nv_rs_acpi_power_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register ACPI power notifier\n");
     error = nv_rs_gpu_owner_register_open(owner);
     if (error) {
         nv_rs_acpi_power_unregister(pdev);
-        nv_rs_gpu_owner_remove(owner);
-        nv_rs_dmabuf_unregister_block_pdev(pdev);
-        return error;
+        goto fail_owner;
     }
     pci_set_drvdata(pdev, owner);
 #ifdef CONFIG_PM_SLEEP
@@ -365,6 +360,10 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
 #endif
     return 0;
+fail_owner:
+    nv_rs_gpu_owner_remove(owner);
+    nv_rs_dmabuf_unregister_block_pdev(pdev);
+    return error;
 fail_lease:
     nv_rs_pci_mark_removed(lease);
     nv_rs_pci_put(lease);
