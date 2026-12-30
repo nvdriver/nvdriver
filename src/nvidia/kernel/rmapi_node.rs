@@ -13611,11 +13611,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let pes_masks = engines
             .by_gpu_mut(gpu_id)
             .and_then(|engine| engine.gp100_pes_masks());
-        // Before the node lock is dropped, so before a client sees the engine.
-        if let (true, Some(engine)) = (signed_gr.is_some(), engines.by_gpu_mut(gpu_id)) {
-            engine.channels_closed = true;
-        }
-        let (_legacy_cursor, legacy_floor, legacy_video_last) = window;
+        let (_legacy_cursor, legacy_floor, legacy_video_last) =
+            nv_rs_core::mmu::vram::legacy_vram_window(profile.id, total_vram);
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
         let (legacy_video_last, legacy_pma_base, legacy_pma_limit) =
             nv_rs_core::mmu::vram::uvm_pma_layout(
