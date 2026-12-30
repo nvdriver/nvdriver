@@ -637,6 +637,50 @@ class SharedGroupValidationTests(unittest.TestCase):
                 self.assertFalse(vfio.released_group_member("0000:0b:00.0", sys_root=sys_root))
 
 
+class SharedGroupLockSetTests(unittest.TestCase):
+    """The `--shared-group` lock set covers the whole IOMMU group, not just the requested
+    functions: two concurrent runs targeting different members of one group (e.g. two P100s
+    behind a shared PLX switch) must acquire the same locks, or they race on group-wide VFIO
+    ownership with disjoint lock sets."""
+
+    # one IOMMU group: the switch's downstream ports, two P100s and their .1 HDA functions
+    GROUP = ["0000:09:08.0", "0000:0a:00.0", "0000:0a:00.1", "0000:0b:00.0", "0000:0b:00.1"]
+
+    def _stage(self, sys_root: Path, groups: dict[str, list[str]]) -> None:
+        for members in groups.values():
+            for m in members:
+                (sys_root / "bus/pci/devices" / m).mkdir(parents=True, exist_ok=True)
+        for gid, members in groups.items():
+            gdir = sys_root / "iommu_groups" / gid / "devices"
+            gdir.mkdir(parents=True)
+            for m in members:
+                (gdir / m).symlink_to(sys_root / "bus/pci/devices" / m, target_is_directory=True)
+                (sys_root / "bus/pci/devices" / m / "iommu_group").symlink_to(
+                    sys_root / "iommu_groups" / gid, target_is_directory=True)
+
+    def test_two_targets_in_one_group_take_identical_locks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage(sys_root, {"7": self.GROUP})
+            # Run A targets the first P100, run B the second: their binding plans differ, but
+            # the lock sets must be the same group-wide set, so the two runs serialize on it.
+            lock_a = vfio.shared_group_lock_set(
+                ["0000:0a:00.0"], ["0000:0a:00.0", "0000:0a:00.1"], sys_root=sys_root)
+            lock_b = vfio.shared_group_lock_set(
+                ["0000:0b:00.0"], ["0000:0b:00.0", "0000:0b:00.1"], sys_root=sys_root)
+            self.assertEqual(lock_a, sorted(self.GROUP))
+            self.assertEqual(lock_a, lock_b)
+
+    def test_target_without_an_iommu_group_fails_closed(self) -> None:
+        # a target the tool cannot map to a group is refused before any lock is taken
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage(sys_root, {"7": self.GROUP})
+            (sys_root / "bus/pci/devices" / "0000:ff:00.0").mkdir(parents=True)  # no iommu_group link
+            with self.assertRaises(RuntimeError):
+                vfio.shared_group_lock_set(["0000:ff:00.0"], [], sys_root=sys_root)
+
+
 class GuestCpuTests(unittest.TestCase):
     """The guest must clamp its physical address width to the host IOMMU aperture.
 

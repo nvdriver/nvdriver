@@ -653,6 +653,15 @@ def validate_iommu_group(
     return ordered
 
 
+def iommu_group_members(bdf: str, *, sys_root: Path = Path("/sys")) -> List[str]:
+    """Every member of `bdf`'s IOMMU group, by sysfs, sorted. RuntimeError when the device has no
+    IOMMU group at all (the IOMMU is off, or the device is gone), so callers fail closed."""
+    iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
+    if not iommu_dir.exists():
+        raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
+    return sorted(p.name for p in iommu_dir.iterdir())
+
+
 def char_device(path: str | Path) -> Optional[int]:
     """Device number of the character device at `path`, None when it is something else."""
     info = os.stat(path)
@@ -995,11 +1004,8 @@ def validate_vfio_targets(
         # Hard safety guard: verify target is an NVIDIA GPU before inspecting or touching sysfs.
         validate_nvidia_gpu_device(bdf, sys_root=sys_root)
 
-        iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
-        if not iommu_dir.exists():
-            raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
         members = validate_iommu_group(
-        bdf, [p.name for p in iommu_dir.iterdir()], sys_root=sys_root, shared_group=shared_group)
+        bdf, iommu_group_members(bdf, sys_root=sys_root), sys_root=sys_root, shared_group=shared_group)
 
         # Only the GPU's own same-slot functions get bound to vfio-pci. An upstream PCI
         # bridge validate_iommu_group accepted into the group (e.g. a shared root port) stays
@@ -1390,6 +1396,19 @@ def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
 # the state comes from decide_state(): "not confirmed gone" (errored, with the PID, whatever else happened) beats a signal
 # (interrupted) beats an exception (refused before the guest started, else errored) beats timed_out;
 # a run that ended before the guest boot marker is errored; only then passed/failed.
+def shared_group_lock_set(bdfs: Sequence[str], planned: Iterable[str], *, sys_root: Path = Path("/sys")) -> List[str]:
+    """The lock set for a `--shared-group` run: every member of every requested BDF's IOMMU group joins
+    `planned`, not only the functions being bound. Two concurrent runs targeting different members of one
+    group (e.g. two P100s behind a shared PLX switch) would otherwise take disjoint locks and race on
+    group-wide VFIO ownership; with this set they take the same locks, and the second run is refused while
+    the first holds them. Group membership is revalidated under those locks by `ensure_all_vfio_bound()`,
+    which rebuilds the plans (and re-runs `validate_iommu_group()`, released-member checks included)."""
+    locked = set(planned) | set(bdfs)
+    for bdf in bdfs:
+        locked.update(iommu_group_members(bdf, sys_root=sys_root))
+    return sorted(locked)
+
+
 def lock_all(bdfs: Iterable[str], sys_root: Path = Path("/sys")) -> List[int]:
     """Lock every device in sorted, deduplicated order; on a failure close what was taken and raise."""
     fds: List[int] = []
@@ -4348,7 +4367,14 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             bdfs, force_unbind=args.force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs or None,
             vfio_driver=args.vfio_driver, shared_group=args.shared_group
         )
-    lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
+    planned = {d for plan in plans for d in plan} | set(bdfs)
+    if args.shared_group:
+        # Serialize on the whole IOMMU group, not just the requested functions: two concurrent --shared-group
+        # runs on different members of one group would take disjoint locks and race on group-wide VFIO
+        # ownership. Membership is revalidated under these locks by ensure_all_vfio_bound().
+        lock_set = shared_group_lock_set(bdfs, planned, sys_root=sys_root)
+    else:
+        lock_set = sorted(planned)
     companions: Dict[str, List[str]] = {}
     if args.with_companions:
         companions = {bdf: [m for m in plan if m != bdf] for bdf, plan in zip(bdfs, plans, strict=True)}
