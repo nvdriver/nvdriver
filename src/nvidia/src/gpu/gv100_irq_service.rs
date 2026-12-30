@@ -2703,12 +2703,18 @@ mod tests {
     fn read_pri_retry_recovers_on_second_read_and_reports_persistent_fault() {
         let mut faulted = false;
         let mut io = PriSeqIo([0xbadf_1200, 0x1234_5678].into());
-        assert_eq!(read_pri_retry(&mut io, PGRAPH_INTR, &mut faulted), Ok(0x1234_5678));
+        assert_eq!(
+            read_pri_retry(&mut io, PGRAPH_INTR, &mut faulted),
+            Ok(0x1234_5678)
+        );
         assert!(faulted);
 
         let mut faulted = false;
         let mut io = PriSeqIo([0xbadf_1200, 0xbadf_1200].into());
-        assert_eq!(read_pri_retry(&mut io, PGRAPH_INTR, &mut faulted), Ok(0xbadf_1200));
+        assert_eq!(
+            read_pri_retry(&mut io, PGRAPH_INTR, &mut faulted),
+            Ok(0xbadf_1200)
+        );
         assert!(faulted);
 
         let mut faulted = false;

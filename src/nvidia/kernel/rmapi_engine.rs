@@ -1555,6 +1555,11 @@ pub(crate) unsafe fn rearm_irq_handle(handle: *mut c_void) -> i32 {
     if rc == 0 || rc == IRQ_ARM_PARTIAL {
         set_irq_handle_quiesced(handle, false);
     }
+    // stock divergence SD-3993: the temporary callback runs with owner_arm == false.
+    // Defer here after nv_rs_irq_arm_with releases the top lock and transition mutex.
+    if rc == IRQ_ARM_PARTIAL {
+        defer_partial_stall_arm(handle);
+    }
     rc
 }
 
@@ -18935,6 +18940,29 @@ mod tests {
     #[test]
     fn gv100_pending_stall_partial_arm_recovers_hub() {
         check_gv100_stall_recovery(false);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_partial_recovery_rearm_schedules_another_stall_retry() {
+        with_gv100_pending_stall(false, |eng, irq| {
+            // The fixture consumed the initial arm's retry. Fail the temporary arm too.
+            let owner = eng.irq_handle;
+            // SAFETY: The fixture holds the engine lock and owns the bound IRQ.
+            assert_eq!(unsafe { quiesce_irq_handle(owner) }, 0);
+            NOTES.take();
+            DELAYED_POLL_CALLS.take();
+            FAILED_WRITE.store(u64::from(PMC_INTR_EN_SET_0), Ordering::Relaxed);
+            // SAFETY: The owner is quiesced and the register model remains live.
+            let rc = unsafe { rearm_irq_handle(owner) };
+            FAILED_WRITE.store(0, Ordering::Relaxed);
+            assert_eq!(rc, IRQ_ARM_PARTIAL);
+            assert!(!is_irq_handle_quiesced(owner));
+            assert_eq!(irq.pfifo(|p| p.enabled), [0, PMC_BIT_PFIFO | PMC_BIT_PGRAPH]);
+            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+            assert_eq!(DELAYED_POLL_CALLS.take(), [(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]);
+            assert_eq!(NOTES.take(), [(NOTE_IRQ_STORM, STALL_ARM_REFUSED as u32)]);
+        });
     }
 
     #[cfg(not(nv_rs_edu_guest))]
