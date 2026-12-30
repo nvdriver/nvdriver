@@ -101,6 +101,27 @@ const fn ndiv(word: u32) -> u16 {
     ((word & NDIV) >> 4) as u16
 }
 
+/// Puts one request back to `word` if it is not there, and reads it back. The settle time follows every
+/// write, also one that fails, so that a move which comes next starts after it.
+fn restore<I: RegisterIo>(
+    io: &mut I,
+    request: u32,
+    word: u32,
+    delay_us: &mut impl FnMut(&mut I, u32),
+) -> Result<(), Error> {
+    if io.read32(request)? == word {
+        return Ok(());
+    }
+    let written = io.write32(request, word);
+    delay_us(io, SETTLE_US);
+    written?;
+    let kept = io.read32(request)?;
+    if kept != word {
+        return Err(Error::Request(request, kept));
+    }
+    Ok(())
+}
+
 impl OpenLoop {
     /// Reads what the VBIOS left and refuses any other word. Writes nothing. `wanted` is limited to
     /// [`MAX_NDIV`].
@@ -214,7 +235,8 @@ impl OpenLoop {
         self.go(io, core, &mut delay_us)
     }
 
-    /// Puts the requests back as they were found, also after an error of a move.
+    /// Puts the requests back as they were found, also after an error of a move. Every request is tried,
+    /// and the first error is returned.
     pub fn stop<I: RegisterIo>(
         &mut self,
         io: &mut I,
@@ -224,15 +246,11 @@ impl OpenLoop {
         // The steps end early where a move broke off, and there is no step to make if that was the first
         // one. Lower is safe in one move, so write every request that is not back yet and look.
         let _ = self.go(io, boot, &mut delay_us);
+        let mut result: Result<(), Error> = Ok(());
         for (clock, word) in CLOCKS.iter().zip(self.boot) {
-            if io.read32(clock.request)? != word {
-                io.write32(clock.request, word)?;
-                let kept = io.read32(clock.request)?;
-                if kept != word {
-                    return Err(Error::Request(clock.request, kept));
-                }
-            }
+            result = result.and(restore(io, clock.request, word, &mut delay_us));
         }
+        result?;
         (self.now, self.target) = (boot, boot);
         Ok(())
     }
@@ -563,5 +581,38 @@ mod tests {
         card.stuck = Some(CLOCKS[0].request);
         let error = Error::Request(CLOCKS[0].request, card.words[&CLOCKS[0].request]);
         assert_eq!(clocks.stop(&mut card, nap), Err(error));
+    }
+
+    #[test]
+    fn a_restore_is_settled_before_the_next_write_after_a_step_broke_off() {
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        card.break_after_write = Some((CLOCKS[0].request, 36));
+        // How many writes came before each delay.
+        let mut naps = vec![];
+        let mut count = |card: &mut Card, us| {
+            assert_eq!(us, SETTLE_US);
+            naps.push(card.writes.len());
+        };
+        assert!(clocks.settle(&mut card, Some(40), &mut count).is_err());
+        // The next step fails on its first read, and then the core clock is put back.
+        card.unread = Some(CLOCKS[0].request);
+        clocks.stop(&mut card, &mut count).unwrap();
+        assert_eq!(naps.last(), Some(&card.writes.len()));
+        assert_eq!(card.multipliers(), [32, 60, 60, 65]);
+    }
+
+    #[test]
+    fn a_failed_read_does_not_leave_the_other_requests_moved() {
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        for clock in &CLOCKS[1..] {
+            card.words.insert(clock.request, 0x0020_064c);
+        }
+        card.unread = Some(CLOCKS[1].request);
+        let error = Error::Register(NvStatus(0x51));
+        assert_eq!(clocks.stop(&mut card, nap), Err(error));
+        assert_eq!(card.words[&CLOCKS[2].request], VBIOS[2]);
+        assert_eq!(card.words[&CLOCKS[3].request], VBIOS[3]);
     }
 }
