@@ -801,6 +801,7 @@ static struct {
     bool signed_gr_live;
     bool first_open_cancel_blocks;
     int signed_gr_cancel_calls;
+    int signed_gr_publish_cancel_calls;
     int signed_gr_clear_calls;
     int signed_gr_active_polls;
     int signed_gr_handoff_polls;
@@ -863,6 +864,7 @@ static void reset_mock(void)
     M.signed_gr_live = false;
     M.first_open_cancel_blocks = false;
     M.signed_gr_cancel_calls = 0;
+    M.signed_gr_publish_cancel_calls = 0;
     M.signed_gr_clear_calls = 0;
     M.signed_gr_active_polls = 0;
     M.signed_gr_handoff_polls = 0;
@@ -1310,6 +1312,11 @@ u32 nv_rs_ga10x_sync_laptop_tgp_overrides(void) { return M.laptop_tgp_sync_res; 
 
 enum system_states system_state = SYSTEM_RUNNING;
 u32 nv_rs_gp100_stop_reason(struct nv_rs_pci *pci) { (void)pci; return 0; }
+void nv_rs_pci_publish_signed_gr_cancel(struct nv_rs_pci *pci) {
+    (void)pci;
+    M.signed_gr_cancel = true;
+    M.signed_gr_publish_cancel_calls++;
+}
 void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *pci) {
     (void)pci;
     M.signed_gr_cancel = true;
@@ -1556,7 +1563,7 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
         if (M.stop_before_runtime_ready) {
             /* The start caller owns runtime_lock while it waits for first open. */
             assert(!nv_rs_gpu_owner_runtime_stop_bounded(M.worker_state_owner, 0));
-            assert(M.signed_gr_cancel && M.signed_gr_cancel_calls > 0);
+            assert(M.signed_gr_cancel && M.signed_gr_publish_cancel_calls > 0);
             assert(mock_hwmon_state() == MOCK_HWMON_STAGED);
         }
     }
@@ -2247,20 +2254,24 @@ static void test_runtime_kthread_and_requests(void)
     /* Shutdown quiesce posts cancellation and waits until the signed start leaves. */
     M.signed_gr_cancel = false;
     M.signed_gr_cancel_calls = 0;
+    M.signed_gr_publish_cancel_calls = 0;
     M.signed_gr_active_polls = 3;
     nv_rs_gpu_owner_quiesce_signed_gr(owner);
     assert(M.signed_gr_cancel && M.signed_gr_cancel_calls == 1);
+    assert(M.signed_gr_publish_cancel_calls == 0);
     assert(M.signed_gr_active_polls == 0);
 
     /* With the firmware phase already returned (active clear), the handoff to
      * runtime readiness still keeps shutdown from clearing Bus Master. */
     M.signed_gr_cancel = false;
     M.signed_gr_cancel_calls = 0;
+    M.signed_gr_publish_cancel_calls = 0;
     M.signed_gr_active_polls = 0;
     M.signed_gr_handoff_polls = 3;
     M.signed_gr_live = false;
     nv_rs_gpu_owner_quiesce_signed_gr(owner);
     assert(M.signed_gr_cancel && M.signed_gr_cancel_calls == 1);
+    assert(M.signed_gr_publish_cancel_calls == 0);
     assert(M.signed_gr_handoff_polls == 0);
     assert(!nv_rs_gpu_owner_runtime_active(owner));
 
@@ -2268,7 +2279,7 @@ static void test_runtime_kthread_and_requests(void)
      * is still live in the worker: quiesce must retire it before returning. */
     M.first_open_runs_runtime_loop = true;
     assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
-    M.signed_gr_live = true;
+    assert(M.signed_gr_live);
     M.signed_gr_cancel_calls = 0;
     M.signed_gr_handoff_polls = 2;
     nv_rs_gpu_owner_quiesce_signed_gr(owner);
