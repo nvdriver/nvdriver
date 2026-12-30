@@ -505,7 +505,7 @@ sudo rmmod nvidia_rs
 
 ### `Failed to initialize NVML: GPU access blocked by the operating system`
 
-Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == "live"` before opening `/dev/nvidia0`. When `nvidia_rs.ko` owns the major-195 nodes (`/dev/nvidiactl`, `/dev/nvidia0`), through the standard registration or `compat_chardev_major=1` (the Stage 1 desktop scripts), it presents `/sys/module/nvidia` itself as a link to `/sys/module/nvidia_rs`. Check with `cat /sys/module/nvidia/initstate` (prints `live`).
+Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == "live"` before opening `/dev/nvidia0`. When `nvidia_rs.ko` owns the major-195 nodes (`/dev/nvidiactl`, `/dev/nvidia0`), through the standard registration or `compat_chardev_major=1` (the Stage 1 desktop scripts), it presents `/sys/module/nvidia` itself as a link to `/sys/module/nvidia_rs`. Check with `cat /sys/module/nvidia/initstate` (prints `live`). While the link exists, `/sys/module/nvidia/version` is the release the driver presents (the one in `/proc/driver/nvidia/version`), because Flatpak names its GL runtime after it; `modinfo -F version nvidia_rs` still gives nvdriver's own version.
 
 When it does not own those nodes, `/sys/module/nvidia` does not exist unless presented via a mount namespace:
 

@@ -1613,6 +1613,75 @@ int nv_rs_chrdev_add(struct cdev *cdev, const struct file_operations *fops, dev_
 
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 
+/* The driver version the module serves, as /proc/driver/nvidia/version reports it: RM's own version when it
+ * answers, else the profile picked at probe, else the gsp_abi default. `ver` holds `len` bytes. */
+static void nv_rs_active_driver_version(char *ver, size_t len)
+{
+    size_t got = 0;
+
+    memset(ver, 0, len);
+    if (nv_rs_rmapi_state) {
+        nv_rs_rmapi_lock_acquire();
+        got = nv_rs_rmapi_get_driver_version(ver, len);
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
+    if (got == 0 || ver[0] == '\0')
+        strscpy(ver, nv_rs_profile_version[0] ? nv_rs_profile_version : (gsp_abi == 580) ? "580.178.04" : "620.73.04",
+                len);
+}
+
+/* The `version` file of our module directory while /sys/module/nvidia names it. Flatpak takes the name of its GL
+ * runtime from /sys/module/nvidia/version, which stock nvidia.ko sets to its release, so this gives the release
+ * /proc/driver/nvidia/version reports instead of our own MODULE_VERSION (still in `modinfo`). */
+#if defined(NV_RS_MODULE_ATTR_SHOW_CONST) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0))
+static ssize_t nv_rs_sysfs_version_show(const struct module_attribute *attr, struct module_kobject *mk, char *buf)
+#else
+static ssize_t nv_rs_sysfs_version_show(struct module_attribute *attr, struct module_kobject *mk, char *buf)
+#endif
+{
+    char ver[64];
+
+    (void)attr;
+    (void)mk;
+    nv_rs_active_driver_version(ver, sizeof(ver));
+    return sysfs_emit(buf, "%s\n", ver);
+}
+
+static struct module_attribute nv_rs_sysfs_version = __ATTR(version, 0444, nv_rs_sysfs_version_show, NULL);
+
+static void nv_rs_sysfs_nvidia_add(void)
+{
+    struct kobject *module = &THIS_MODULE->mkobj.kobj;
+    int tries = 5;
+
+    if (!module->parent || sysfs_create_link_nowarn(module->parent, module, "nvidia") != 0)
+        return;
+    nv_rs_sysfs_nvidia_linked = true;
+    /* Removal is by name, so this takes away the MODULE_VERSION file the module loader made. */
+    sysfs_remove_file(module, &nv_rs_sysfs_version.attr);
+    /* Only memory can be missing here, and the loader's file cannot be put back without the same allocation. */
+    while (sysfs_create_file(module, &nv_rs_sysfs_version.attr) != 0) {
+        if (--tries == 0) {
+            pr_warn("nvidia_rs: no /sys/module/nvidia/version; flatpak apps will not find the NVIDIA GL runtime\n");
+            return;
+        }
+        msleep(20);
+    }
+}
+
+/* Waits for a running read of `version`, which takes nv_rs_rmapi_lock: call it without that lock and before the RM
+ * state goes away. The module loader's own removal of `version` later finds nothing, which it accepts. */
+static void nv_rs_sysfs_nvidia_remove(void)
+{
+    struct kobject *module = &THIS_MODULE->mkobj.kobj;
+
+    if (!nv_rs_sysfs_nvidia_linked)
+        return;
+    sysfs_remove_file(module, &nv_rs_sysfs_version.attr);
+    sysfs_remove_link(module->parent, "nvidia");
+    nv_rs_sysfs_nvidia_linked = false;
+}
+
 #ifdef CONFIG_PROC_FS
 #ifdef LINUX_COMPILER
 #define NV_RS_COMPILER_STRING LINUX_COMPILER
@@ -1690,23 +1759,6 @@ static void nv_rs_caps_chrdev_exit(void)
 }
 
 static unsigned int nv_rs_parse_major_version(const char *s);
-
-/* The driver version the module serves, as /proc/driver/nvidia/version reports it: RM's own version when it
- * answers, else the profile picked at probe, else the gsp_abi default. `ver` holds `len` bytes. */
-static void nv_rs_active_driver_version(char *ver, size_t len)
-{
-    size_t got = 0;
-
-    memset(ver, 0, len);
-    if (nv_rs_rmapi_state) {
-        nv_rs_rmapi_lock_acquire();
-        got = nv_rs_rmapi_get_driver_version(ver, len);
-        mutex_unlock(&nv_rs_rmapi_lock);
-    }
-    if (got == 0 || ver[0] == '\0')
-        strscpy(ver, nv_rs_profile_version[0] ? nv_rs_profile_version : (gsp_abi == 580) ? "580.178.04" : "620.73.04",
-                len);
-}
 
 static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 {
@@ -18581,12 +18633,8 @@ int nv_rs_rmapi_node_init(void)
          * 615 on before any open) is gated on access("/sys/module/nvidia/initstate"). Present that name
          * whenever this module owns the major-195 nodes, through the standard or the compat
          * (compat_chardev_major, Stage 1 desktop) registration. */
-        if (nv_rs_rmapi_owns_standard_nodes() && THIS_MODULE->mkobj.kobj.parent) {
-            if (sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
-                                         &THIS_MODULE->mkobj.kobj, "nvidia") == 0) {
-                nv_rs_sysfs_nvidia_linked = true;
-            }
-        }
+        if (nv_rs_rmapi_owns_standard_nodes())
+            nv_rs_sysfs_nvidia_add();
         nv_rs_proc_init();
     }
     return result;
@@ -18681,10 +18729,7 @@ void nv_rs_rmapi_node_exit(void)
     }
     nv_rs_proc_exit();
     nv_rs_rmapi_dyn_bar1_exit_drain();
-    if (nv_rs_sysfs_nvidia_linked && THIS_MODULE->mkobj.kobj.parent) {
-        sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia");
-        nv_rs_sysfs_nvidia_linked = false;
-    }
+    nv_rs_sysfs_nvidia_remove();
     if (nv_rs_chrdev_gpu_registered) {
         cdev_del(&nv_rs_rmapi_gpu_cdev);
         unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);

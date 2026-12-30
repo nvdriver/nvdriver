@@ -350,6 +350,7 @@ def main():
         mod_sha = hashlib.sha256(mod_path.read_bytes()).hexdigest()
     except OSError:
         mod_sha = None
+    stock = pathlib.Path('/sys/module/nvidia')
     report = {
         'scope': 'Live execution of isolated Rust control module, not GPU/CUDA behavior. No proprietary kernel implementation used by these ioctls.',
         'passed': bool(checks) and all(c['passed'] for c in checks),
@@ -357,8 +358,10 @@ def main():
         'indeterminate': [c['check'] for c in checks if c.get('indeterminate')],
         'checks': checks,
         'module_sha256': mod_sha,
-        'loaded_module_version': _read_optional_text(pathlib.Path('/sys/module/nvidia_rs/version'), 'unknown'),
-        'original_nvidia_version': _read_optional_text(pathlib.Path('/sys/module/nvidia/version'), 'unloaded'),
+        # which build is loaded; its `version` file is the driver release it presents while /sys/module/nvidia links to it
+        'loaded_module_srcversion': _read_optional_text(pathlib.Path('/sys/module/nvidia_rs/srcversion'), 'unknown'),
+        'presented_driver_version': _read_optional_text(pathlib.Path('/sys/module/nvidia_rs/version'), 'unknown') if stock.is_symlink() else 'unloaded',
+        'original_nvidia_version': 'unloaded' if stock.is_symlink() else _read_optional_text(stock / 'version', 'unloaded'),
     }
     print(json.dumps(report, indent=2))
     return 0 if report['passed'] else 1

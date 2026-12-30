@@ -102,6 +102,12 @@ ifeq ($(shell grep -Eq 'MODULE_INFO\(import_ns,[[:space:]]*ns\)' $(NV_RS_MODULE_
 ccflags-y += -DNV_RS_HAVE_MODULE_IMPORT_NS_STR
 endif
 
+# module_attribute.show takes a const attribute since 6.14.
+NV_RS_MODULE_ATTR_SHOW_DECL := (*show)(const struct module_attribute
+ifeq ($(shell grep -Fq '$(NV_RS_MODULE_ATTR_SHOW_DECL)' $(NV_RS_MODULE_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_MODULE_ATTR_SHOW_CONST
+endif
+
 NV_RS_HRTIMER_H := $(srctree)/include/linux/hrtimer.h
 ifeq ($(shell grep -q 'hrtimer_setup' $(NV_RS_HRTIMER_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_HRTIMER_SETUP
