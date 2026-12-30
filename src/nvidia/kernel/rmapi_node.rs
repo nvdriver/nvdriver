@@ -14421,6 +14421,9 @@ unsafe fn rc_recover_fault_inner(
                 let (res, (gr_st, fecs_ctx, eng_st, gr_in_flight)) = if channel_miss {
                     let (gr, fecs, eng_s) = eng.rc_diag_snapshot(pre_reset_in_flight);
                     if !pre_reset_in_flight && irq_quiesced {
+                        // No TSG teardown occurred: preserve any repeating PFIFO
+                        // SCHED_ERROR streak / quarantine across the stuck-source refresh.
+                        eng.set_pfifo_sched_preserve_on_refresh(true);
                         refresh_ok = eng.refresh_pgraph_irq_servicer(true, &mut follow_up_faults);
                     }
                     (None, (gr, fecs, eng_s, pre_reset_in_flight))
@@ -14447,11 +14450,18 @@ unsafe fn rc_recover_fault_inner(
                         true
                     };
                     eng.rc_shared_gr_capture_vetoed = pre_clear_vetoed;
-                    let res = node.classes.channels.rc_recover_by_instance(
-                        eng, &mut os, gpu_id, inst_ptr, xid_code,
-                        1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
-                    );
+                    let res_with_conf = node
+                        .classes
+                        .channels
+                        .rc_recover_by_instance_with_confirmation(
+                            eng, &mut os, gpu_id, inst_ptr, xid_code,
+                            1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
+                        );
                     eng.rc_shared_gr_capture_vetoed = false;
+                    let teardown_confirmed =
+                        res_with_conf.is_some_and(|(_, _, _, _, confirmed)| confirmed);
+                    let res =
+                        res_with_conf.map(|(chid, gid, rl, written, _)| (chid, gid, rl, written));
                     let cancel_mmu = !deferred
                         && !mmu_already_cancelled
                         && xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
@@ -14470,6 +14480,10 @@ unsafe fn rc_recover_fault_inner(
                             Some(&mut follow_up_faults),
                         )
                     };
+                    // Preserve repeating PFIFO SCHED_ERROR streak / quarantine until TSG
+                    // preemption, runlist removal, and channel unbind are all confirmed;
+                    // clear and allow PFIFO rearm once teardown is confirmed.
+                    eng.set_pfifo_sched_preserve_on_refresh(!teardown_confirmed);
                     if !diag.3 {
                         refresh_ok = if irq_quiesced {
                             eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults)

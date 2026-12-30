@@ -1254,6 +1254,9 @@ pub struct ServiceOutcome {
     pub pfifo_serviced: u32,
     pub pfifo_bind_error: u32,
     pub pfifo_sched_error: u32,
+    /// `true` once this logical IRQ (across drain iterations and transient-I/O retries)
+    /// has already advanced the repeating `PFIFO_INTR_SCHED_ERROR` (`0x0c`/`0x0d`) streak.
+    pub pfifo_sched_err_counted: bool,
     pub pfifo_chsw_error: u32,
     pub pfifo_lb_error: u32,
     pub pbdma_id_mask: u32,
@@ -1902,6 +1905,9 @@ impl StormGuardedServicer {
     /// Updates repeating `PFIFO_INTR_SCHED_ERROR` (`0x0c` / `0x0d`) streak state at the
     /// exact point `PFIFO_INTR_0` acknowledges an iteration, so early I/O errors later in
     /// the pass preserve acknowledged progress without recounting `ServiceOutcome`.
+    /// Advances the same-code streak at most once per logical IRQ (`outcome.pfifo_sched_err_counted`),
+    /// preventing a multi-iteration drain burst inside a single IRQ from reaching cross-IRQ
+    /// thresholds prematurely.
     fn account_acknowledged_pfifo(
         &mut self,
         io: &mut impl RegisterIo,
@@ -1917,6 +1923,7 @@ impl StormGuardedServicer {
         // pass/iteration as a repeating SCHED_ERROR) resets the repeating error streak.
         if (acct_fifo & !0x0000_0100) != 0 {
             self.reset_pfifo_sched_err_streak();
+            outcome.pfifo_sched_err_counted = false;
             return;
         }
         let code = sched_err_word.map_or(0, |v| (v & 0xff) as u8);
@@ -1924,17 +1931,20 @@ impl StormGuardedServicer {
             || code == PFIFO_SCHED_ERROR_RL_REQ_TIMEOUT as u8;
         if !repeating {
             self.reset_pfifo_sched_err_streak();
+            outcome.pfifo_sched_err_counted = false;
             return;
         }
-        if code == self.pfifo_last_sched_err {
+        if code != self.pfifo_last_sched_err {
+            self.pfifo_last_sched_err = code;
+            self.pfifo_sched_err_streak = 1;
+            self.pfifo_sched_err_rc_sent = false;
+            outcome.pfifo_sched_err_counted = true;
+        } else if !outcome.pfifo_sched_err_counted {
             self.pfifo_sched_err_streak = self
                 .pfifo_sched_err_streak
                 .saturating_add(1)
                 .min(SCHED_ERR_STREAK_MASK);
-        } else {
-            self.pfifo_last_sched_err = code;
-            self.pfifo_sched_err_streak = 1;
-            self.pfifo_sched_err_rc_sent = false;
+            outcome.pfifo_sched_err_counted = true;
         }
         if self.pfifo_sched_err_streak >= PFIFO_REPEAT_SCHED_ERR_RC_THRESHOLD
             && !self.pfifo_sched_err_rc_sent
@@ -2725,11 +2735,15 @@ impl StormGuardedServicer {
         if let Some(e) = recheck_pfifo_err {
             return Err(e);
         }
-        // Cross-IRQ repeating SCHED_ERROR quarantine: once streak reaches 16 (and no
-        // unserviced PBDMA/SCHED fault is deferred waiting on sink capacity), quarantine
-        // ONLY `PMC_BIT_PFIFO` so independent sources (`PMC_BIT_PGRAPH`, `PMC_BIT_HUB`) stay armed.
+        // Cross-IRQ repeating SCHED_ERROR quarantine: once a repeating error counted on
+        // this logical IRQ reaches streak 16 (and no unserviced PBDMA/SCHED fault is
+        // deferred waiting on sink capacity), quarantine ONLY `PMC_BIT_PFIFO` so
+        // independent sources (`PMC_BIT_PGRAPH`, `PMC_BIT_HUB`) stay armed. Requiring
+        // `outcome.pfifo_sched_err_counted` ensures a quiet pass or recovery probe with
+        // a carried streak >= 16 does not quarantine PFIFO without a new repeating error.
         if (self.active_mask & PMC_BIT_PFIFO) != 0
             && !pfifo_deferred_for_batch
+            && outcome.pfifo_sched_err_counted
             && self.pfifo_sched_err_streak >= PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD
         {
             remaining |= PMC_BIT_PFIFO;
@@ -7087,5 +7101,83 @@ mod tests {
             .unwrap();
         assert_eq!(svc7.pfifo_sched_err_streak, 16);
         assert_eq!(svc7.stuck_mask, 0);
+        // Quiet pass with carried streak 16 and no new SCHED_ERROR must not quarantine PFIFO.
+        gpu7.set(PFIFO_INTR_0, 0);
+        let mut out_quiet = ServiceOutcome::default();
+        svc7.thread_service_into_with_sink(&mut gpu7, &mut out_quiet, &mut sink7)
+            .unwrap();
+        assert_eq!(svc7.pfifo_sched_err_streak, 16);
+        assert_eq!(svc7.stuck_mask, 0);
+        // Next logical IRQ with a new repeating 0x0d and no deferral quarantines PFIFO.
+        gpu7.set(PFIFO_INTR_0, 0x0000_0100);
+        gpu7.set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST);
+        let mut out_q = ServiceOutcome::default();
+        svc7.thread_service_into_with_sink(&mut gpu7, &mut out_q, &mut sink7)
+            .unwrap();
+        assert_eq!(svc7.pfifo_sched_err_streak, 17);
+        assert_eq!(svc7.stuck_mask, PMC_BIT_PFIFO);
+        assert_eq!(svc7.active_mask, PMC_BIT_PGRAPH);
+
+        // 8. A multi-iteration drain burst inside a single logical IRQ (16 back-to-back
+        //    0x0d acknowledgements that then drain to 0) advances the streak at most ONCE,
+        //    never triggering Xid 8 or PFIFO quarantine in one IRQ.
+        struct BurstSchedGpu {
+            inner: FakeGpu,
+            burst_remaining: u8,
+        }
+        impl RegisterIo for BurstSchedGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)?;
+                if offset == PFIFO_INTR_0 && (value & 0x0000_0100) != 0 && self.burst_remaining > 0
+                {
+                    self.burst_remaining -= 1;
+                    if self.burst_remaining > 0 {
+                        self.inner.set(PFIFO_INTR_0, 0x0000_0100);
+                        self.inner
+                            .set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST);
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut burst_gpu = BurstSchedGpu {
+            inner: FakeGpu::new(),
+            burst_remaining: PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD,
+        };
+        burst_gpu.inner.set(PFIFO_INTR_0, 0x0000_0100);
+        burst_gpu
+            .inner
+            .set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST);
+        let mut burst_svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut burst_sink = CapSink {
+            cap: 8,
+            records: std::vec::Vec::new(),
+        };
+        let mut burst_out = ServiceOutcome::default();
+        burst_svc
+            .thread_service_into_with_sink(&mut burst_gpu, &mut burst_out, &mut burst_sink)
+            .unwrap();
+        assert_eq!(burst_gpu.burst_remaining, 0);
+        assert_eq!(burst_svc.pfifo_sched_err_streak, 1);
+        assert!(!burst_svc.pfifo_sched_err_rc_sent);
+        assert_eq!(burst_sink.records.len(), 0);
+        assert_eq!(burst_svc.stuck_mask, 0);
+        assert_eq!(burst_svc.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+
+        // Retry with the same `ServiceOutcome` after an early error must also not
+        // advance the streak a second time even if another 0x0d arrives during retry.
+        early_gpu.fail_on_read = 0;
+        early_gpu.inner.set(PFIFO_INTR_0, 0x0000_0100);
+        early_gpu
+            .inner
+            .set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST);
+        early_svc
+            .thread_service_into_with_sink(&mut early_gpu, &mut shared_retry_out, &mut early_sink)
+            .unwrap();
+        assert_eq!(early_svc.pfifo_sched_err_streak, 4);
+        assert_eq!(early_sink.records.len(), 1);
     }
 }

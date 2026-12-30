@@ -2675,6 +2675,13 @@ pub struct LiveEngine {
     /// True when `PGRAPH_INTR` was acknowledged on the polled or disarmed IRQ path but
     /// confirming `NV_PGRAPH_FIFO` (`0x400500`) bit 0 restored is still pending.
     pub pgraph_fifo_restore_pending: bool,
+    /// When `true`, `refresh_pgraph_irq_servicer` / `arm_pgraph_irq_capturing` preserve
+    /// the repeating `PFIFO_INTR_SCHED_ERROR` (`0x0c`/`0x0d`) streak, `rc_sent`, and any
+    /// prior `PMC_BIT_PFIFO` quarantine across rebuilds because RC teardown was not
+    /// confirmed (preemption, runlist removal, or unbind unconfirmed, or channel miss).
+    /// Cleared to `false` on confirmed TSG teardown or fresh runtime activation so PFIFO
+    /// can be rearmed with a clean streak.
+    pub pfifo_sched_preserve_on_refresh: bool,
     pub irq_handle: *mut c_void,
     pub bound_irq_handle: *mut c_void,
     pub bound_irq_gen: u64,
@@ -3012,6 +3019,7 @@ impl LiveEngine {
             quarantined_hub_fault: AtomicQuarantinedHubFault::new(),
             irq_armed: false,
             pgraph_fifo_restore_pending: false,
+            pfifo_sched_preserve_on_refresh: false,
             irq_handle: core::ptr::null_mut(),
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
@@ -3437,7 +3445,21 @@ impl LiveEngine {
 
     /// Probes a fresh `StormGuardedServicer` while all PMC sources remain masked.
     /// On GV100, enables `PFB_NISO_INTR_EN_SET` for non-replayable HUB faults unless
+    /// Configures whether the next IRQ servicer rebuild preserves repeating
+    /// `PFIFO_INTR_SCHED_ERROR` (`0x0c`/`0x0d`) state and any `PMC_BIT_PFIFO` quarantine
+    /// (`true` when RC teardown is unconfirmed or no channel matched; `false` after
+    /// confirmed TSG preemption + runlist removal + unbind so PFIFO can be rearmed).
+    #[inline]
+    pub fn set_pfifo_sched_preserve_on_refresh(&mut self, preserve: bool) {
+        self.pfifo_sched_preserve_on_refresh = preserve;
+    }
+
     /// `preserve_hub_state` carries forward an existing HUB quarantine or capacity pause.
+    /// `preserve_pfifo_sched_state` carries forward the repeating `PFIFO_INTR_SCHED_ERROR`
+    /// (`0x0c`/`0x0d`) code, streak, `rc_sent`, and any prior `PMC_BIT_PFIFO` quarantine
+    /// while RC teardown remains unconfirmed (so a stuck TSG reaches streak 16 instead of
+    /// resetting every 4 IRQs). Confirmed teardown (`false`) or cold activation resets that
+    /// state so PFIFO can be rearmed cleanly.
     /// If the combined probe fails solely inside `PFIFO` (e.g. unreadable PBDMA slot),
     /// retries with `PFIFO` quarantined so healthy `PGRAPH` (and GV100 `HUB`) interrupts
     /// stay armed. Always carries `pgraph_fifo_restore_pending` across.
@@ -3445,12 +3467,15 @@ impl LiveEngine {
         &mut self,
         follow_up: Option<&mut FatalFaultBatch>,
         preserve_hub_state: bool,
+        preserve_pfifo_sched_state: bool,
         outcome: &mut ServiceOutcome,
     ) -> (StormGuardedServicer, bool) {
         self.adopt_irq_pgraph_fifo_restore_debt();
         let prev_hub_quarantined =
             preserve_hub_state && (self.irq_servicer.stuck_mask & PMC_BIT_HUB) != 0;
         let prev_hub_paused = preserve_hub_state && self.irq_servicer.hub_paused_for_capacity;
+        let prev_pfifo_quarantined =
+            preserve_pfifo_sched_state && (self.irq_servicer.stuck_mask & PMC_BIT_PFIFO) != 0;
         let prev_quarantined_hub_fault = if prev_hub_quarantined || prev_hub_paused {
             self.load_quarantined_hub_fault()
         } else {
@@ -3463,12 +3488,23 @@ impl LiveEngine {
             // `resume_gv100_hub_irq_if_paused()` runs after the RC worker releases slot capacity.
             init_mask &= !PMC_BIT_HUB;
         }
+        if prev_pfifo_quarantined {
+            init_mask &= !PMC_BIT_PFIFO;
+        }
         let mut servicer =
             StormGuardedServicer::new(init_mask).leaving_pfifo(self.channel_intr_bit());
         if prev_hub_quarantined {
             servicer.stuck_mask |= PMC_BIT_HUB;
         } else if prev_hub_paused {
             servicer.hub_paused_for_capacity = true;
+        }
+        if prev_pfifo_quarantined {
+            servicer.stuck_mask |= PMC_BIT_PFIFO;
+        }
+        if preserve_pfifo_sched_state {
+            servicer.pfifo_last_sched_err = self.irq_servicer.pfifo_last_sched_err;
+            servicer.pfifo_sched_err_streak = self.irq_servicer.pfifo_sched_err_streak;
+            servicer.pfifo_sched_err_rc_sent = self.irq_servicer.pfifo_sched_err_rc_sent;
         }
         servicer.quarantined_hub_fault = prev_quarantined_hub_fault;
         servicer.pgraph_fifo_restore_pending = self.pgraph_fifo_restore_pending;
@@ -3512,6 +3548,9 @@ impl LiveEngine {
             pgraph_only.hub_paused_for_capacity = servicer.hub_paused_for_capacity;
             pgraph_only.quarantined_hub_fault = servicer.quarantined_hub_fault;
             pgraph_only.pgraph_fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
+            pgraph_only.pfifo_last_sched_err = servicer.pfifo_last_sched_err;
+            pgraph_only.pfifo_sched_err_streak = servicer.pfifo_sched_err_streak;
+            pgraph_only.pfifo_sched_err_rc_sent = servicer.pfifo_sched_err_rc_sent;
             if run(self, &mut pgraph_only, outcome, &mut batch) {
                 servicer = pgraph_only;
                 drained = true;
@@ -3577,7 +3616,12 @@ impl LiveEngine {
             return false;
         }
         let mut outcome = ServiceOutcome::default();
-        let (servicer, drained) = self.probe_pgraph_only_servicer(follow_up, false, &mut outcome);
+        let (servicer, drained) = self.probe_pgraph_only_servicer(
+            follow_up,
+            false,
+            self.pfifo_sched_preserve_on_refresh,
+            &mut outcome,
+        );
         self.irq_servicer = servicer;
         let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
         if raw.is_null() || r#gen == 0 {
@@ -3876,7 +3920,12 @@ impl LiveEngine {
             return false;
         }
         let mut outcome = ServiceOutcome::default();
-        let (servicer, drained) = self.probe_pgraph_only_servicer(Some(batch), true, &mut outcome);
+        let (servicer, drained) = self.probe_pgraph_only_servicer(
+            Some(batch),
+            true,
+            self.pfifo_sched_preserve_on_refresh,
+            &mut outcome,
+        );
         self.irq_servicer = servicer;
         self.quarantined_hub_fault
             .store(servicer.quarantined_hub_fault);
@@ -8631,9 +8680,11 @@ impl LiveEngine {
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.store_quarantined_hub_fault(None);
         self.pgraph_fifo_restore_pending = false;
+        self.pfifo_sched_preserve_on_refresh = false;
         if let Some(irq) = self.live_irq_ctx() {
             irq.pgraph_fifo_restore_pending
                 .store(false, Ordering::Release);
+            irq.pfifo_sched_err_state.store(0, Ordering::Release);
             irq.sm_errors.clear();
         }
     }
@@ -41822,7 +41873,7 @@ mod tests {
             m.reg_writes.clear();
         });
         let mut outcome = ServiceOutcome::default();
-        let (servicer, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
+        let (servicer, drained) = eng.probe_pgraph_only_servicer(None, false, false, &mut outcome);
         assert!(drained);
         assert_eq!(servicer.active_mask, PMC_BIT_PGRAPH);
         assert_eq!(servicer.stuck_mask, PMC_BIT_PFIFO);
@@ -41846,11 +41897,95 @@ mod tests {
             m.reg_writes.clear();
         });
         let mut outcome = ServiceOutcome::default();
-        let (servicer, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
+        let (servicer, drained) = eng.probe_pgraph_only_servicer(None, false, false, &mut outcome);
         assert!(!drained);
         assert_eq!(servicer.active_mask & PMC_BIT_HUB, 0);
         assert_ne!(servicer.stuck_mask & PMC_BIT_HUB, 0);
         assert_eq!(outcome.error_source_mask, PMC_BIT_HUB);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn recovery_refresh_preserves_pfifo_sched_state_when_unconfirmed_and_clears_when_confirmed() {
+        use nv_rs_core::gpu::gv100_irq_service::PFIFO_SCHED_ERROR_NEW_RUNLIST;
+
+        with_pascal_cold_irq_fixture(|mock, pci, _lease| {
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 0x1062;
+            eng.pci = pci;
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+            eng.irq_ctx_slot = 0;
+
+            mock.with(|m| {
+                m.plain_regs.insert(0x0, 0x1360_00a1);
+                m.plain_regs.insert(0x2100, 0);
+                m.plain_regs.insert(0x40_0100, 0);
+                m.plain_regs.insert(0x40_0500, 1);
+                m.plain_regs.insert(u64::from(PMC_INTR_0), 0);
+                m.plain_regs.insert(u64::from(PMC_INTR_EN_0), 0);
+                m.plain_regs.insert(u64::from(PMC_INTR_EN_0) + 4, 0);
+            });
+
+            // 1. Unconfirmed teardown (`preserve = true`) carries streak=4, rc_sent=true
+            //    across both `refresh_pgraph_irq_servicer` and `arm_pgraph_irq_capturing`.
+            let mut seeded = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            seeded.pfifo_last_sched_err = PFIFO_SCHED_ERROR_NEW_RUNLIST as u8;
+            seeded.pfifo_sched_err_streak = 4;
+            seeded.pfifo_sched_err_rc_sent = true;
+            eng.irq_servicer = seeded;
+            if let Some(ctx) = eng.live_irq_ctx() {
+                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
+            }
+            eng.set_pfifo_sched_preserve_on_refresh(true);
+            let mut batch = FatalFaultBatch::new(eng.gpu_id);
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            assert_eq!(
+                eng.irq_servicer.pfifo_last_sched_err,
+                PFIFO_SCHED_ERROR_NEW_RUNLIST as u8
+            );
+            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 4);
+            assert!(eng.irq_servicer.pfifo_sched_err_rc_sent);
+            assert_eq!(eng.irq_servicer.stuck_mask, 0);
+            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            assert!(eng.arm_pgraph_irq_capturing(Some(&mut batch)));
+            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 4);
+            assert!(eng.irq_servicer.pfifo_sched_err_rc_sent);
+
+            // 2. Carried streak=16 without a prior PFIFO quarantine and with no new error
+            //    during the probe must NOT quarantine PFIFO.
+            seeded.pfifo_sched_err_streak = 16;
+            eng.irq_servicer = seeded;
+            if let Some(ctx) = eng.live_irq_ctx() {
+                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
+            }
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 16);
+            assert_eq!(eng.irq_servicer.stuck_mask, 0);
+            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+
+            // 3. Prior PFIFO quarantine is preserved when teardown is unconfirmed.
+            seeded.active_mask = PMC_BIT_PGRAPH;
+            seeded.stuck_mask = PMC_BIT_PFIFO;
+            eng.irq_servicer = seeded;
+            if let Some(ctx) = eng.live_irq_ctx() {
+                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
+            }
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
+            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PGRAPH);
+            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 16);
+
+            // 4. Confirmed teardown (`preserve = false`) clears scheduler-error state and
+            //    rearms PMC_BIT_PFIFO cleanly.
+            eng.set_pfifo_sched_preserve_on_refresh(false);
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            assert_eq!(eng.irq_servicer.pfifo_last_sched_err, 0);
+            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
+            assert!(!eng.irq_servicer.pfifo_sched_err_rc_sent);
+            assert_eq!(eng.irq_servicer.stuck_mask, 0);
+            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        });
     }
 
     #[test]

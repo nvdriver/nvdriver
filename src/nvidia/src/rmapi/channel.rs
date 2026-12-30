@@ -6271,6 +6271,29 @@ impl<A: RmAlloc> Table<A> {
         xid_code: u32,
         engine_type: u16,
     ) -> Option<(u32, u32, u32, u32)> {
+        self.rc_recover_by_instance_with_confirmation(
+            engine,
+            os,
+            gpu,
+            instance_address,
+            xid_code,
+            engine_type,
+        )
+        .map(|(chid, gid, rl, written, _)| (chid, gid, rl, written))
+    }
+
+    /// Returns `Some((fault_chid, group_id, runlist, notified_channels, teardown_confirmed))`,
+    /// where `teardown_confirmed` is `true` only when every live TSG member was disabled and
+    /// TSG preemption, runlist removal, and channel unbind were all confirmed by hardware.
+    pub fn rc_recover_by_instance_with_confirmation(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        instance_address: u64,
+        xid_code: u32,
+        engine_type: u16,
+    ) -> Option<(u32, u32, u32, u32, bool)> {
         let mut found: Option<(u32, u32, u32, u32)> = None;
         for ch in self.channels.iter().flatten() {
             if Self::is_live_rc_channel(ch, gpu, instance_address) {
@@ -6430,7 +6453,7 @@ impl<A: RmAlloc> Table<A> {
             (xid_code, engine_type, Some(fault_chid)),
             &mut delivery,
         );
-        Some((fault_chid, group_id, runlist, delivery.written))
+        Some((fault_chid, group_id, runlist, delivery.written, all_unbound))
     }
 
     /// Attempts queued notifications before runtime invalidation, consuming each queue marker.
