@@ -658,6 +658,18 @@ pub struct ReplayableFaultRing {
     cancelled_head: u8,
     cancelled_len: u8,
     cancelled_ready_len: u8,
+    /// Identities of `NoRange` faults that a drain pass confirmed (they came back after a flush
+    /// and a replay) but held back from `REPLAY_CANCEL_GLOBAL`, because the ring still held unread
+    /// packets a global cancel would end without their identity queued. They take no
+    /// recovery-queue slot while held. The drain cancels them once it can make no more progress —
+    /// a pass that confirms no new identity, i.e. the refetch has cycled past every reachable
+    /// waiting access, or the carry is full — so confirmed work is never deferred for ever while
+    /// the ring keeps refaulting (the livelock of CodeRabbit comment 5098211254).
+    carried: [CancelledFault; MAX_QUEUED_CANCELLED_FAULTS],
+    carried_len: u8,
+    /// A `NoRange` identity was held back by the drain on an earlier pass: the next pass either
+    /// confirms more (and keeps holding) or confirms nothing new (and cancels what is held).
+    drain_stalled: bool,
 }
 
 impl Default for ReplayableFaultRing {
@@ -695,6 +707,9 @@ impl ReplayableFaultRing {
             cancelled_head: 0,
             cancelled_len: 0,
             cancelled_ready_len: 0,
+            carried: [CancelledFault::empty(); MAX_QUEUED_CANCELLED_FAULTS],
+            carried_len: 0,
+            drain_stalled: false,
         }
     }
 
@@ -730,6 +745,8 @@ impl ReplayableFaultRing {
         self.cancelled_head = 0;
         self.cancelled_len = 0;
         self.cancelled_ready_len = 0;
+        self.carried_len = 0;
+        self.drain_stalled = false;
     }
 
     /// Resets all software state to match [`Self::new`] in place, avoiding large
@@ -749,6 +766,10 @@ impl ReplayableFaultRing {
         self.clear_pending_cancel();
         self.pending_get_sync = false;
         for slot in &mut self.cancelled_queue {
+            slot.inst_ptr = core::hint::black_box(0);
+            slot.page_va = core::hint::black_box(0);
+        }
+        for slot in &mut self.carried {
             slot.inst_ptr = core::hint::black_box(0);
             slot.page_va = core::hint::black_box(0);
         }
@@ -793,6 +814,42 @@ impl ReplayableFaultRing {
         };
         self.cancelled_len = (len + 1) as u8;
         true
+    }
+
+    /// Holds back the identity of a `NoRange` fault a drain pass confirmed but could not cancel
+    /// (the ring still held unread packets). Takes no recovery-queue slot. Returns `true` when the
+    /// identity is new, so the carry grew: a pass that confirms nothing new has cycled the refetch
+    /// past every reachable waiting access, and the held set can cancel.
+    fn carry_cancelled(&mut self, fault: &CoalescedFault) -> bool {
+        let len = usize::from(self.carried_len);
+        for slot in self.carried.iter().take(len) {
+            if slot.inst_ptr == fault.inst_ptr && slot.page_va == fault.page_va {
+                return false;
+            }
+        }
+        if len >= MAX_QUEUED_CANCELLED_FAULTS {
+            return false;
+        }
+        self.carried[len] = CancelledFault {
+            inst_ptr: fault.inst_ptr,
+            page_va: fault.page_va,
+        };
+        self.carried_len = (len + 1) as u8;
+        true
+    }
+
+    /// Hands the held-back identities to the recovery queue when the bounded drain cancel goes
+    /// out, so `REPLAY_CANCEL_GLOBAL` ends accesses whose identity is then queued. An identity the
+    /// queue already holds is dropped; one the full queue cannot take is reported missing through
+    /// the NACK path, the bounded loss of a waiting set larger than the queue.
+    fn drain_carried_to_queue(&mut self) {
+        let len = usize::from(self.carried_len);
+        for offset in 0..len {
+            let fault = self.carried[offset].to_coalesced();
+            let _ = self.enqueue_cancelled(&fault);
+        }
+        self.carried_len = 0;
+        self.drain_stalled = false;
     }
 
     /// Whether a cancelled fault of a channel that `is_member` accepts still waits for its recovery.
@@ -1616,6 +1673,13 @@ impl ReplayableFaultRing {
 
         // Set once the batch holds only faults that came back after a flush and a replay.
         let mut confirmed = false;
+        // Whether the drain ended because every fault is accounted for, as opposed to the ring
+        // refusing to empty (`flush_and_refetch` could not discard the unread packets). Only the
+        // former lets the held-back drain cancel go out.
+        let mut confirm_complete = false;
+        // Whether this pass carried a `NoRange` identity the hold-back did not hold yet. A drain
+        // pass that carries nothing new has sent the refetch past every reachable waiting access.
+        let mut carry_grew = false;
         // Whether the current batch had a serviceable fault, so that it needs a replay.
         let mut serviced = false;
         let mut raw_fetched = fetched.raw_fetched;
@@ -1676,8 +1740,18 @@ impl ReplayableFaultRing {
                         }
                     }
                     FaultMapResult::NoRange if !confirmed => unconfirmed = true,
-                    // Not cancelled: the replay this pass issues makes a still-waiting access fault again.
-                    FaultMapResult::NoRange if unread => {}
+                    // Not cancelled yet: the replay this pass issues makes a still-waiting access
+                    // fault again, and the global cancel would end the unread accesses too. The
+                    // identity is confirmed (it came back after a flush and a replay), so it is
+                    // carried instead of dropped: it does not take a recovery-queue slot, and the
+                    // held set cancels once the drain can make no more progress, rather than
+                    // deferring for ever.
+                    FaultMapResult::NoRange if unread => {
+                        if self.carry_cancelled(fault) {
+                            carry_grew = true;
+                        }
+                        self.drain_stalled = true;
+                    }
                     FaultMapResult::NoRange | FaultMapResult::Cancel => {
                         if !counted {
                             cancelled += 1;
@@ -1690,6 +1764,7 @@ impl ReplayableFaultRing {
                 }
             }
             if !unconfirmed {
+                confirm_complete = true;
                 break;
             }
             // The faults to confirm may belong to any PDB.
@@ -1721,15 +1796,36 @@ impl ReplayableFaultRing {
         // Record required MMU replay/cancel work BEFORE issuing hardware writes so a
         // FIFO, ACK, or FB-flush timeout retains all unfinished replay/cancel steps and
         // every cancelled fault identity for retry on the next pass.
-        if cancelled > 0 {
+        // Bounded drain: a pass that confirmed no new identity has sent the refetch past every
+        // reachable waiting access, so holding the confirmed range-less identities back any
+        // longer only defers them for ever while the ring keeps refaulting. Move them to the
+        // recovery queue and cancel; a full carry cancels too, it can hold no more.
+        let drain_cancel = confirmed
+            && confirm_complete
+            && self.drain_stalled
+            && (!carry_grew || self.carried_len as usize >= MAX_QUEUED_CANCELLED_FAULTS);
+        if drain_cancel {
+            self.drain_carried_to_queue();
+        }
+        if cancelled > 0 || drain_cancel {
             self.pending_cancel_global = true;
-            self.pending_cancel_count = self.pending_cancel_count.saturating_add(cancelled);
+            // The drain cancel delivers every queued identity, the held ones included, so the
+            // count is the queue length; the pass's own cancels are a subset of it.
+            self.pending_cancel_count = if drain_cancel {
+                self.pending_cancel_count.max(u32::from(self.cancelled_len))
+            } else {
+                self.pending_cancel_count.saturating_add(cancelled)
+            };
             if self.pending_first_cancelled.is_none() {
                 self.pending_first_cancelled = first_cancelled;
             }
         }
-        // The replay of `flush_and_refetch` serves a batch in which nothing came back.
-        if (cancelled == 0 || serviced) && !(confirmed && fetched.raw_fetched == 0) {
+        // The replay of `flush_and_refetch` serves a batch in which nothing came back. A drain
+        // cancel ends the waiting accesses like any other cancel, so it suppresses the replay
+        // the same way.
+        if ((cancelled == 0 && !drain_cancel) || serviced)
+            && !(confirmed && fetched.raw_fetched == 0)
+        {
             self.pending_replay_start = true;
             let target_pdb = if multi_pdb { None } else { single_pdb };
             self.record_pending_replay_pdb(target_pdb, multi_pdb);
@@ -2462,18 +2558,22 @@ mod tests {
     }
 
     /// Capacity one over repeated passes (CodeRabbit's ask on the Major livelock): two range-less accesses, the
-    /// confirming fetch reads only the first, and the second stays unread. The first is never cancelled while the
-    /// second is unread, but every replay brings both back, so across passes the second is eventually read and
-    /// confirmed, and then both reach RC recovery. At this head the guard defers the confirmed first fault for as long
-    /// as any packet is unread, which a repeated replay never clears: nothing is ever cancelled.
+    /// confirming fetch reads only one packet, and the other stays unread. Every replay brings both back, and every
+    /// slot the refetch can reach holds a valid packet, so across passes each access is confirmed by a refetch, and
+    /// then both reach RC recovery. At this head the guard defers every confirmed fault for as long as any packet is
+    /// unread, which a repeated replay never clears: nothing is ever cancelled.
     #[test]
     fn a_fault_without_a_range_beside_an_unread_one_is_cancelled_across_passes() {
         let first = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
         let second = make_pkt(0x3_fbfd_8000, 0xdead_beef_1000, 2, 0, true);
         let ring_size = 8u32;
+        // Every slot the refetch can reach holds a valid packet, so a fetch never stalls on a slot the GPU has not
+        // written: the two accesses alternate as the one confirmed packet. `second` sits at the slot the replay's
+        // refaults reach on the second pass, so both are confirmed before the drain can stall.
+        let template = [first, first, first, first, first, second, first, first];
         let mut gpu = RefaultGpu {
             inner: MockGpu::new(),
-            refaults: 2,
+            refaults: 0,
             refaults_each: 2,
             put_mod: ring_size,
             info: 0,
@@ -2485,13 +2585,13 @@ mod tests {
             .unwrap();
         let mut buf = [[0u32; 8]; 8];
         gpu.inner.put = 1;
-        let mut scratch = [CoalescedFault::empty(); 8];
+        // Capacity one: the confirming fetch reads a single packet, the other stays unread.
+        let mut scratch = [CoalescedFault::empty(); 1];
         let mut seen_first = false;
         let mut seen_second = false;
         for _pass in 0..16 {
-            // Restore the packets the previous pass read, so the replay's refaults are found again.
-            buf[0] = first;
-            buf[1] = second;
+            // Restore every packet the previous pass read or discarded, so the replay's refaults are found again.
+            buf.copy_from_slice(&template);
             gpu.inner.writes.clear();
             let out = ring_state
                 .service_batch_with_cancel_delivery(
@@ -2522,11 +2622,14 @@ mod tests {
     /// The Major livelock (CodeRabbit comment 5098211254) at the queue's capacity: more range-less accesses wait than
     /// the cancelled-fault queue can hold, so every fetch is capped below the number of distinct accesses and a packet
     /// is always left unread. The guard defers every confirmed access while any is unread, so at this head nothing is
-    /// ever cancelled and the passes replay forever. With the accesses brought back by every replay, a bounded number
-    /// of passes must still bring them all to RC recovery.
+    /// ever cancelled and the passes replay forever. With the accesses brought back by every replay, the bounded drain
+    /// must still bring every identity the queue can hold to RC recovery. The queue holds 16, so of the 17 distinct
+    /// accesses at most 16 can be recovered: the 17th is the bounded overflow loss `REPLAY_CANCEL_GLOBAL` cannot avoid
+    /// (its access is ended without its identity queued, and the NACK path reports it missing), not a shown hang.
     #[test]
     fn more_range_less_faults_than_the_queue_holds_still_reach_recovery() {
         const N: u32 = 17;
+        let expected = MAX_QUEUED_CANCELLED_FAULTS.min(N as usize);
         let ring_size = 2 * N;
         let pkts: Vec<[u32; 8]> = (0..N)
             .map(|i| {
@@ -2560,7 +2663,9 @@ mod tests {
         }
         gpu.inner.put = N;
         let mut scratch = [CoalescedFault::empty(); 32];
-        let mut recovered = 0u32;
+        // Distinct `(inst_ptr, page_va)` identities RC recovery has taken, so a fix that recovers
+        // one access and loses the rest cannot pass (CodeRabbit's Minor).
+        let mut recovered: Vec<(u64, u64)> = Vec::new();
         for _pass in 0..64 {
             for (slot, pkt) in buf[..ring_size as usize]
                 .iter_mut()
@@ -2568,7 +2673,7 @@ mod tests {
             {
                 *slot = *pkt;
             }
-            let out = ring_state
+            ring_state
                 .service_batch_with_cancel_delivery(
                     &mut gpu,
                     &mut buf,
@@ -2577,14 +2682,35 @@ mod tests {
                     false,
                 )
                 .unwrap();
-            recovered = recovered.saturating_add(out.cancelled);
-            if ring_state.has_cancelled(&|_| true) {
+            // Hand every identity whose cancel the hardware completed to RC recovery, as the
+            // engine does, and keep the distinct ones.
+            while let Some(summary) = ring_state.take_ready_cancelled(true) {
+                let fault = summary.first_cancelled.unwrap();
+                let id = (fault.inst_ptr, fault.page_va);
+                if !recovered.contains(&id) {
+                    recovered.push(id);
+                }
+            }
+            if recovered.len() >= expected {
                 break;
             }
         }
+        // Every recovered identity is one of the waiting accesses, and none is recovered twice.
         assert!(
-            ring_state.has_cancelled(&|_| true),
-            "no range-less access reached RC recovery in 64 passes"
+            recovered.iter().all(|(inst, va)| {
+                (0..N).any(|i| {
+                    *inst == 0x3_fbfd_4000 + u64::from(i) * 0x1000
+                        && *va == 0xdead_beef_0000 + u64::from(i) * 0x1000
+                })
+            }),
+            "a recovered identity is not one of the waiting accesses"
+        );
+        assert_eq!(
+            recovered.len(),
+            expected,
+            "the bounded drain recovered {} of the {} identities the queue can hold",
+            recovered.len(),
+            expected
         );
     }
 
