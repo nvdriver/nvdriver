@@ -191,6 +191,7 @@ static void gpu_lifetime(struct nv_rs_pci *pci)
  os_event_checks=vm_os_event(lease);CHECK(os_event_checks==32);
  CHECK(vm_first_open_cpu_state(lease)==0);
  CHECK(!nv_rs_gpu_owner_register_open(owner));
+ nv_rs_gpu_owner_enable_open(owner);
  snprintf(node,sizeof(node),"/dev/nvidia-rs-%s",dev_name(nv_rs_pci_device(pci)));
  error=vm_pci_power_usage(pci);
  irq_before=pdev->irq;

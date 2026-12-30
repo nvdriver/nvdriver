@@ -25,7 +25,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     struct task_struct *runtime_task;
     struct pm_state *gpu;
-    bool open_removing, aer_recovering;
+    bool open_ready, open_removing, aer_recovering;
     bool runtime_gr_reset_spin, runtime_gr_reset_lock, runtime_hshub_lock;
     int runtime_gr_reset_rc, runtime_hshub_rc;
     u64 runtime_hshub_pending_seq, runtime_hshub_claimed_seq, runtime_hshub_done_seq;
@@ -372,7 +372,7 @@ static void check_admission(struct pm_state *pm)
 {
     // No worker task here, so the task fallback cannot hide a missing gate.
     struct nv_rs_pci pci = {.id = 1};
-    struct nv_rs_gpu_owner owner = {.pci = &pci, .gpu = pm};
+    struct nv_rs_gpu_owner owner = {.open_ready = true, .pci = &pci, .gpu = pm};
     active = &owner;
     owner.open_removing = true;
     assert(open_gpu_locked(&owner) == -ENODEV);
@@ -404,7 +404,7 @@ static void check_refused(const struct nv_rs_gpu_owner *owner, unsigned answers)
 static void check_late_requests(struct nv_rs_pci *pci)
 {
     struct task_struct worker = {0};
-    struct nv_rs_gpu_owner owner = {.pci = pci, .runtime_task = &worker, .runtime_parked = true};
+    struct nv_rs_gpu_owner owner = {.open_ready = true, .pci = pci, .runtime_task = &worker, .runtime_parked = true};
     active = nv_rs_runtime_owners[1] = &owner;
     current = &worker;
     // A request that the worker will not see any more is not posted, and its caller does not wait.
@@ -454,7 +454,7 @@ static bool run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool rem
 {
     struct task_struct worker = {0};
     struct nv_rs_gpu_owner owner = {
-        .pci = target, .runtime_task = &worker, .gpu = pm,
+        .open_ready = true, .pci = target, .runtime_task = &worker, .gpu = pm,
         .runtime_error = 1,
         .runtime_hshub_pending_cfg = {1, 2, 3, 4},
     };

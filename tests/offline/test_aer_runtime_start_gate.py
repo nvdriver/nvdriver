@@ -553,7 +553,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci; void *gpu; struct mutex runtime_lock;
     struct completion runtime_stopped; atomic_t runtime_starting;
     struct task_struct *runtime_task; bool runtime_started;
-    bool runtime_stopping; bool aer_recovering; bool aer_quarantine_queued; bool open_removing; int key;
+    bool runtime_stopping; bool aer_recovering; bool aer_quarantine_queued; bool open_ready; bool open_removing; int key;
 };
 static struct nv_rs_gpu_owner *aer_owner;
 static bool diagnostic_lock_available = true;
@@ -665,7 +665,7 @@ int main(void)
     struct pci_dev pdev = { 0 };
     u32 reg = 0;
     struct nv_rs_pci pci = { .pdev = &pdev, .bar0 = &reg, .length = sizeof(reg) };
-    struct nv_rs_gpu_owner owner = { .pci = &pci, .gpu = &pci };
+    struct nv_rs_gpu_owner owner = { .pci = &pci, .gpu = &pci, .open_ready = true };
     int rc;
     aer_owner = &owner;
 

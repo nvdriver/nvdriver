@@ -29,6 +29,9 @@
 #include <linux/pm_runtime.h>
 #include <linux/workqueue.h>
 #include <linux/vgaarb.h>
+#ifdef NV_RS_HAVE_LINUX_APERTURE_H
+#include <linux/aperture.h>
+#endif
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 #include <asm/video.h>
 #endif
@@ -107,9 +110,12 @@ static void nv_rs_pci_set_saved_rebar_size(struct resource *saved, int size)
 }
 
 static bool enable_resizable_bar = true;
+static bool remove_conflicting_fb;
 #ifndef NV_RS_PCI_HOST_FIXTURE
 module_param(enable_resizable_bar, bool, 0444);
 MODULE_PARM_DESC(enable_resizable_bar, "Automatically resize PCIe BAR1 to the largest supported ReBAR aperture (default: 1; skipped on primary boot display or framebuffer-claimed BAR1)");
+module_param(remove_conflicting_fb, bool, 0444);
+MODULE_PARM_DESC(remove_conflicting_fb, "Remove conflicting firmware framebuffers (efifb/efidrm/simpledrm/vesafb) on admitted GPUs during probe (default: 0; blanks firmware console on compute-only hosts without nvidia_rs_drm)");
 #endif
 
 bool nv_rs_pci_resizable_bar_enabled(void)
@@ -124,6 +130,68 @@ static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
         return true;
 #endif
     return vga_default_device() == pdev;
+}
+
+static bool nv_rs_pci_has_fb_child(struct pci_dev *pdev)
+{
+#if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR) || defined(NV_RS_PCI_TEST_SRIOV)
+    const int bar1 = nv_rs_pci_bar_index(pdev, 1);
+    const int bar3 = nv_rs_pci_bar_index(pdev, 2);
+    return pdev->resource[bar1].child != NULL || pdev->resource[bar3].child != NULL;
+#else
+    (void)pdev;
+    return false;
+#endif
+}
+
+static bool nv_rs_pci_is_active_display_or_fb(struct pci_dev *pdev)
+{
+    return nv_rs_pci_is_primary_display(pdev) || nv_rs_pci_has_fb_child(pdev);
+}
+
+void nv_rs_pci_remove_conflicting_fb(struct pci_dev *pdev)
+{
+    if (!pdev)
+        return;
+    if (!remove_conflicting_fb) {
+        if (nv_rs_pci_has_fb_child(pdev)) {
+            if (nv_rs_pci_is_primary_display(pdev)) {
+                dev_info(&pdev->dev,
+                         "nvdriver: child resource claims BAR1/BAR3 on primary display (e.g. firmware framebuffer); set remove_conflicting_fb=1 on headless hosts if first open fails (#1838)\n");
+            } else {
+                dev_info(&pdev->dev,
+                         "nvdriver: child resource claims BAR1/BAR3 on non-primary GPU; unbind any conflicting firmware framebuffer manually if first open fails (#1838)\n");
+            }
+        }
+        return;
+    }
+    /* aperture_remove_conflicting_pci_devices() invokes global sysfb_disable()
+     * on affected kernels, so restrict handoff to the primary boot display GPU
+     * rather than inferring framebuffer ownership from an arbitrary BAR child
+     * on a secondary device. */
+    if (!nv_rs_pci_is_primary_display(pdev)) {
+        if (nv_rs_pci_has_fb_child(pdev)) {
+            dev_warn(&pdev->dev,
+                     "nvdriver: skipping remove_conflicting_fb on non-primary GPU with BAR1/BAR3 child resource to avoid disturbing the primary console; unbind firmware framebuffer manually if needed\n");
+        }
+        return;
+    }
+#if defined(NV_RS_PCI_TEST_REBAR) || (defined(NV_RS_HAVE_LINUX_APERTURE_H) && IS_ENABLED(CONFIG_APERTURE_HELPERS))
+    {
+        int err = aperture_remove_conflicting_pci_devices(pdev, "nvidia_rs");
+        if (err) {
+            dev_warn(&pdev->dev,
+                     "nvdriver: failed to remove conflicting firmware framebuffers (%d)\n",
+                     err);
+        } else {
+            dev_info(&pdev->dev,
+                     "nvdriver: ran conflicting firmware framebuffer handoff for PCI device\n");
+        }
+    }
+#else
+    dev_warn(&pdev->dev,
+             "nvdriver: remove_conflicting_fb=1 requested, but this kernel build lacks <linux/aperture.h> or CONFIG_APERTURE_HELPERS; unbind firmware framebuffer manually\n");
+#endif
 }
 
 #if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_SRIOV)
@@ -1362,9 +1430,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                     old_size > target_bar1_size &&
                     target_supported &&
                     (!host || !host->preserve_config)) {
-                    if (nv_rs_pci_is_primary_display(pdev) ||
-                        pdev->resource[bar1].child != NULL ||
-                        pdev->resource[bar3].child != NULL) {
+                    if (nv_rs_pci_is_active_display_or_fb(pdev)) {
                         dev_info(&pdev->dev,
                                  "nvdriver: skipping SR-IOV BAR1 shrink on active primary/framebuffer GPU\n");
                     } else {
@@ -1497,9 +1563,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                         if (host && host->preserve_config) {
                             pr_warn("nvidia_rs: %s: unassigned SR-IOV VF BARs (mem=%d pref=%d) cannot be repaired while host bridge preserve_config is set\n",
                                     pci_name(pdev), need_mem ? 1 : 0, need_pref ? 1 : 0);
-                        } else if (nv_rs_pci_is_primary_display(pdev) ||
-                                   pdev->resource[bar1].child != NULL ||
-                                   pdev->resource[bar3].child != NULL) {
+                        } else if (nv_rs_pci_is_active_display_or_fb(pdev)) {
                             dev_warn(&pdev->dev,
                                      "nvidia_rs: unassigned SR-IOV VF BARs (mem=%d pref=%d) skipped on active primary/framebuffer GPU\n",
                                      need_mem ? 1 : 0, need_pref ? 1 : 0);
@@ -1561,9 +1625,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 int old_size = pci_rebar_bytes_to_size(bar1_len);
                 struct pci_host_bridge *host = pci_find_host_bridge(pdev->bus);
                 if (old_size >= 0 && requested > old_size && (!host || !host->preserve_config)) {
-                    if (nv_rs_pci_is_primary_display(pdev) ||
-                        pdev->resource[bar1].child != NULL ||
-                        pdev->resource[bar3].child != NULL) {
+                    if (nv_rs_pci_is_active_display_or_fb(pdev)) {
                         dev_info(&pdev->dev,
                                  "nvdriver: skipping BAR1 ReBAR resize on active primary/framebuffer GPU\n");
                     } else {

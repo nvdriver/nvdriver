@@ -31,7 +31,7 @@ struct nv_rs_gpu_owner { int unused; };
 struct nv_rs_pci { int unused; };
 struct nv_rs_probe_info { u32 boot0, boot1, boot42; unsigned short vendor, device, subvendor, subdevice; };
 static char logged[512];
-static int create_error, released;
+static int create_error, released, fb_removed;
 __attribute__((format(printf, 2, 3))) static void record(struct device *dev, const char *fmt, ...) {
     va_list args;
     (void)dev;
@@ -60,11 +60,23 @@ static struct nv_rs_gpu_owner gpu;
 static int nv_rs_gpu_owner_create(struct nv_rs_pci *lease, struct nv_rs_probe_info *info, struct nv_rs_gpu_owner **owner) {
     (void)lease; (void)info; *owner = &gpu; return create_error;
 }
+static void nv_rs_pci_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; fb_removed++; }
 static int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev) { (void)pdev; return 0; }
 static void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) { (void)pdev; }
 static int nv_rs_acpi_power_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 static void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
-static int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner) { (void)owner; return 0; }
+static int register_error, registered, enabled;
+static int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner) {
+    (void)owner;
+    assert(!fb_removed && !enabled);
+    registered = !register_error;
+    return register_error;
+}
+static void nv_rs_gpu_owner_enable_open(struct nv_rs_gpu_owner *owner) {
+    (void)owner;
+    assert(registered && fb_removed == 1);
+    enabled++;
+}
 static void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner) { (void)owner; }
 static struct nv_rs_gpu_owner *bound_owner;
 static void pci_set_drvdata(struct pci_dev *pdev, void *data) { (void)pdev; bound_owner = data; }
@@ -95,17 +107,21 @@ int main(void) {
     struct pci_dev pdev = { .class = 0x030200, .vendor = 0x10de, .device = 0x13bd,
                             .subsystem_vendor = 0x10de, .subsystem_device = 0x1160 };
     create_error = -ENODEV;
-    assert(nv_rs_probe(&pdev, NULL) == -ENODEV && released == 1);
+    assert(nv_rs_probe(&pdev, NULL) == -ENODEV && released == 1 && fb_removed == 0);
     assert(strstr(logged, "10de:13bd") && strstr(logged, "10de:1160") && strstr(logged, "0x117000a2"));
     assert(strstr(logged, "error -19"));
     logged[0] = 0;
     create_error = -ENOMEM;
-    assert(nv_rs_probe(&pdev, NULL) == -ENOMEM && released == 2);
+    assert(nv_rs_probe(&pdev, NULL) == -ENOMEM && released == 2 && fb_removed == 0);
     assert(!bound_owner);
     assert(strstr(logged, "error -12"));
     logged[0] = 0;
     create_error = 0;
-    assert(nv_rs_probe(&pdev, NULL) == 0 && released == 2);
+    register_error = -ENOMEM;
+    assert(nv_rs_probe(&pdev, NULL) == -ENOMEM && !fb_removed && !enabled);
+    assert(!bound_owner);
+    register_error = 0;
+    assert(nv_rs_probe(&pdev, NULL) == 0 && released == 2 && fb_removed == 1 && enabled == 1);
     assert(bound_owner == &gpu);
     assert(!strstr(logged, "not bound"));
     return 0;
