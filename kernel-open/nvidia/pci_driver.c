@@ -2074,9 +2074,10 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         goto err_disable;
     }
 
-    if (was_frozen && nv_rs_rmapi_runtime_retirement_pending(gpu_id, false)) {
+    if (was_frozen) {
         if (!nv_rs_aer_bus_master_disabled(pdev) ||
-            !nv_rs_rmapi_aer_finish_retirement(lease, gpu_id, timeout_ms)) {
+            !nv_rs_rmapi_aer_finish_retirement(lease, gpu_id, timeout_ms) ||
+            !nv_rs_aer_bus_master_disabled(pdev)) {
             dev_err(&pdev->dev,
                     "nvidia_rs: AER slot_reset could not complete frozen engine retirement with Bus Master disabled (gpu_id=0x%08x)\n",
                     gpu_id);

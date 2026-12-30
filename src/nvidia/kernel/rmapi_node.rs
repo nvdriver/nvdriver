@@ -7147,7 +7147,7 @@ pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> 
             } else {
                 Some(unsafe { &mut *node_ptr })
             };
-            prepare_runtime_start(node, &mut KernelOs, engines, gpu_id, pci, generation)
+            prepare_runtime_start(node, &mut KernelOs, engines, gpu_id, pci, generation, false)
         } else {
             Err(-16)
         };
@@ -7216,8 +7216,9 @@ pub(crate) fn prepare_runtime_start(
     gpu_id: u32,
     pci: *mut core::ffi::c_void,
     generation: u64,
+    after_aer_reset: bool,
 ) -> Result<bool, i32> {
-    let recovered = check_runtime_recovery(engines, gpu_id, pci, generation)?;
+    let recovered = check_runtime_recovery_mode(engines, gpu_id, pci, generation, after_aer_reset)?;
     if let Some(node) = node
         && engines.by_gpu(gpu_id).is_none()
     {
@@ -7232,17 +7233,28 @@ pub(crate) fn prepare_runtime_start(
     Ok(recovered)
 }
 
-#[cfg(not(nv_rs_edu_guest))]
+#[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) fn check_runtime_recovery(
     engines: &mut LiveEnginePool,
     gpu_id: u32,
     pci: *mut core::ffi::c_void,
     generation: u64,
 ) -> Result<bool, i32> {
+    check_runtime_recovery_mode(engines, gpu_id, pci, generation, false)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn check_runtime_recovery_mode(
+    engines: &mut LiveEnginePool,
+    gpu_id: u32,
+    pci: *mut core::ffi::c_void,
+    generation: u64,
+    after_aer_reset: bool,
+) -> Result<bool, i32> {
     if !engines.has_retained_recovery(gpu_id) {
         return Ok(false);
     }
-    if !engines.retry_retained_recovery(gpu_id, pci, generation) {
+    if !engines.retry_retained_recovery(gpu_id, pci, generation, after_aer_reset) {
         return Err(-16);
     }
     Ok(true)
@@ -13041,9 +13053,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_aer_finish_retirement(
     gpu_id: u32,
     timeout_ms: u32,
 ) -> bool {
-    let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
-        return false;
-    };
     let deadline_ns = crate::clock::LinuxClock
         .monotonic_ns()
         .saturating_add(u64::from(timeout_ms) * 1_000_000);
@@ -13056,6 +13065,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_aer_finish_retirement(
     {
         return false;
     }
+    if !nv_rs_rmapi_runtime_retirement_pending(gpu_id, false) {
+        return true;
+    }
+    let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
+        return false;
+    };
     let try_api = || {
         // SAFETY: The callback holds neither RM lock and the guard stays on this task.
         unsafe { crate::adapter_start::ApiGuard::try_acquire() }
@@ -13082,6 +13097,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_aer_finish_retirement(
             gpu_id,
             pci,
             generation,
+            true,
         )
         .inspect(|_| {
             if let Some(node) = node {

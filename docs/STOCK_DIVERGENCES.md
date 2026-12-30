@@ -33,7 +33,10 @@ Existing entries keep their original numbers.
   `error_detected`. Reopens BAR I/O for the liveness check in `slot_reset` only after retirement, any
   diagnostic DMA quarantine, and peer containment succeed. A permanent failure closes the PCI lease
   before requesting worker retirement. A frozen CPU-RM engine that joined its Linux IRQ handlers can
-  retain its backing through reset and finish teardown after BAR0 verification with Bus Master off.
+  retain its backing through reset and stop its DMA producers after BAR0 verification with Bus Master off.
+  Deferred GV100 BAR1 teardown then enables Bus Master only for the remaining MMU flushes to a
+  pinned flush page. AER admission and suspend DMA revocation stay in force, and Bus Master is
+  disabled and drained before the flush page is released or PCI recovery restores normal DMA.
   Slot reset drains deferred cold IRQ closes and verifies both PMC interrupt enable banks
   before releasing the retained engine.
   The post-reset RM lock wait is bounded. Confirmed retirement releases retained eviction

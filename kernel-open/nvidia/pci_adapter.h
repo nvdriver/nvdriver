@@ -81,6 +81,7 @@ void nv_rs_pci_retained_dma_unregister(void);
 /* Enable returns -EIO only after attempting to set PCI_COMMAND_MASTER. */
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
 int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *pci);
+int nv_rs_pci_aer_enable_mmu_flush(struct nv_rs_pci *pci);
 bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *pci, bool revoke_dma,
                                  unsigned long deadline);
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *pci, u64 expected_gen);

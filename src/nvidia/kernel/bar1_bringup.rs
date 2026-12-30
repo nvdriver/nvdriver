@@ -819,7 +819,8 @@ impl DeferredRuntimeHold {
     pub(crate) fn finish_deferred_runtime_hold(
         &mut self,
         pci: *mut c_void,
-        retire_engine: impl FnOnce() -> bool,
+        after_aer_reset: bool,
+        retire_engine: impl FnOnce(Option<&mut dyn FnMut() -> Result<(), i32>>) -> bool,
     ) -> Result<(), i32> {
         let state = self.state();
         if let Some(flush) = state.flush.as_mut() {
@@ -827,7 +828,10 @@ impl DeferredRuntimeHold {
             if command == u32::MAX {
                 return Err(-5);
             }
-            if command & PCI_BUS_MASTER != 0 {
+            if after_aer_reset {
+                // A failed earlier window must restore its flush address and keep DMA off.
+                flush.master_was_on = false;
+            } else if command & PCI_BUS_MASTER != 0 {
                 flush.master_was_on = true;
                 flush.retire_disabled_master = false;
             } else if !flush.retire_disabled_master {
@@ -843,31 +847,39 @@ impl DeferredRuntimeHold {
             default_us: state.default_us,
             deadline_ns: 0,
         };
-        if !state.space.is_bound() && !state.space.needs_destroy() {
+        if !after_aer_reset && !state.space.is_bound() && !state.space.needs_destroy() {
             return retire_engine_and_bar2(
                 &mut state.deferred_fifo_unload,
                 &mut state.deferred_post_unload_skip_reset,
                 &mut state.bar2_disable_pending,
                 &mut state.space,
                 &mut io,
-                retire_engine,
+                || retire_engine(None),
             );
         }
         let flush = state.flush.insert(RuntimeFlush::new(pci)?);
-        let result = flush.program(pci).and_then(|()| {
+        let result = (|| {
+            if after_aer_reset {
+                if flush.master_was_on {
+                    return Err(-5);
+                }
+            } else {
+                flush.program(pci, false)?;
+            }
             io.restore_window().map_err(|_| -5)?;
+            let mut enable_aer_flush = || flush.program(pci, true);
             retire_engine_and_bar2(
                 &mut state.deferred_fifo_unload,
                 &mut state.deferred_post_unload_skip_reset,
                 &mut state.bar2_disable_pending,
                 &mut state.space,
                 &mut io,
-                retire_engine,
+                || retire_engine(after_aer_reset.then_some(&mut enable_aer_flush)),
             )?;
             state.space_torndown = true;
             release_runtime_space(&mut state.space, &mut state.mapped_va, &state.plan, &mut io)
                 .map_err(|_| -5)
-        });
+        })();
         state.retire_flush(pci)?;
         result
     }
@@ -996,7 +1008,7 @@ impl RuntimeFlush {
         })
     }
 
-    fn program(&mut self, pci: *mut c_void) -> Result<(), i32> {
+    fn program(&mut self, pci: *mut c_void, after_aer_reset: bool) -> Result<(), i32> {
         let address = self.mapping.ok_or(-5)?.address;
         let reg = u64::from(FLUSH_ADDRESS_REGISTER);
         let value = (address >> FLUSH_ADDRESS_SHIFT) as u32;
@@ -1006,8 +1018,15 @@ impl RuntimeFlush {
             return Err(-5);
         }
         if !self.master_was_on {
-            // SAFETY: `pci` is a live `nv_rs_pci` adapter token for the active deferred runtime hold.
-            let error = unsafe { nv_rs_pci_bus_master(pci, true) };
+            // SAFETY: The live PCI token is pinned. The AER callback reaches this only after
+            // verifying that the engine cannot submit DMA and the flush target is pinned.
+            let error = unsafe {
+                if after_aer_reset {
+                    crate::pci::nv_rs_pci_aer_enable_mmu_flush(pci)
+                } else {
+                    nv_rs_pci_bus_master(pci, true)
+                }
+            };
             if error != 0 {
                 return Err(error);
             }

@@ -681,6 +681,7 @@ void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume) { (void)gpu_id; (void)verified_pm_resume; }
 void nv_rs_rmapi_hwmon_registered(u32 gpu_id) { (void)gpu_id; }
 static bool mock_engine_pending, mock_engine_frozen_deferred, mock_engine_retry_fail;
+static bool mock_cold_irq_pending;
 static int mock_engine_retry_calls;
 bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id, bool allow_defer)
 {
@@ -691,12 +692,13 @@ bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id, unsign
 {
     (void)gpu_id;
     assert(timeout_ms == 10000);
-    assert(mock_engine_pending && mock_engine_frozen_deferred);
+    assert(!mock_engine_pending || mock_engine_frozen_deferred);
     assert(!pci->removed && !pci->aer_mmio_blocked);
     assert(!pci->bm_enabled && !(pci->pdev->pci_command & PCI_COMMAND_MASTER));
     mock_engine_retry_calls++;
     if (mock_engine_retry_fail)
         return false;
+    mock_cold_irq_pending = false;
     mock_engine_pending = false;
     return true;
 }
@@ -1275,9 +1277,11 @@ static void test_aer_recovery(void)
     mock_lease.suspend_dma_revoked = true;
     mock_lease.bm_enabled = false;
     mock_lease.aer_mmio_blocked = true;
+    mock_cold_irq_pending = true;
     mock_rmapi_engine_events_calls = 0;
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_RECOVERED);
     assert(!mock_lease.aer_mmio_blocked && mock_owner.aer_recovering);
+    assert(mock_engine_retry_calls == 1 && !mock_cold_irq_pending && !mock_engine_pending);
     assert(mock_lease.suspend_dma_revoked && !mock_lease.bm_enabled && mock_rmapi_engine_events_calls == 0);
 
     /* 7. slot_reset: full GPU clears suspend DMA revocation, restores bus master, schedules events */
@@ -1297,9 +1301,9 @@ static void test_aer_recovery(void)
     mock_engine_pending = true;
     mock_engine_frozen_deferred = true;
     assert(eh->error_detected(&pdev, pci_channel_io_frozen) == PCI_ERS_RESULT_NEED_RESET);
-    assert(mock_engine_retry_calls == 0 && mock_engine_pending);
+    assert(mock_engine_retry_calls == 1 && mock_engine_pending);
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_RECOVERED);
-    assert(mock_engine_retry_calls == 1 && !mock_engine_pending && mock_lease.bm_enabled);
+    assert(mock_engine_retry_calls == 2 && !mock_engine_pending && mock_lease.bm_enabled);
     eh->resume(&pdev);
     assert(!mock_owner.aer_recovering);
 
@@ -1308,7 +1312,7 @@ static void test_aer_recovery(void)
     mock_engine_retry_fail = true;
     assert(eh->error_detected(&pdev, pci_channel_io_frozen) == PCI_ERS_RESULT_NEED_RESET);
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
-    assert(mock_engine_retry_calls == 2 && mock_engine_pending && !mock_lease.bm_enabled && mock_lease.removed);
+    assert(mock_engine_retry_calls == 3 && mock_engine_pending && !mock_lease.bm_enabled && mock_lease.removed);
     mock_access_closed_before_disable = NULL;
     mock_engine_pending = false;
     mock_registered_driver->remove(&pdev);

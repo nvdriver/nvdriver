@@ -1270,6 +1270,7 @@ static void test_retention_and_aer_recovery_hooks(void)
     init_pdev(&pdev, &bus, false);
     assert(nv_rs_pci_retained_dma_register() == 0 && M.bus_notifiers_registered == 1);
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL && !nv_rs_pci_is_aer_recovering(p));
+    assert(nv_rs_pci_aer_enable_mmu_flush(p) == -EACCES && !(pdev.pci_command & PCI_COMMAND_MASTER));
     u32 qword = 1;
     /* The gate can be published while a pre-AER enable owns access. */
     aer_during_set_master = p;
@@ -1296,9 +1297,15 @@ static void test_retention_and_aer_recovery_hooks(void)
     assert(nv_rs_pci_aer_restore_bus_master(p) == -ENODEV);
     assert(nv_rs_pci_aer_quiesce_until(p, true, 0));
     assert(nv_rs_pci_is_suspend_dma_revoked(p) && !(pdev.pci_command & PCI_COMMAND_MASTER));
+    assert(nv_rs_pci_aer_enable_mmu_flush(p) == -EACCES);
     assert(*(u32 *)(g_bar0_mem + 0x10) == U32_MAX);
     nv_rs_pci_set_aer_mmio_blocked(p, false);
     assert(nv_rs_pci_read32(p, 0x10, &value) == 0 && value == U32_MAX);
+    assert(nv_rs_pci_aer_enable_mmu_flush(p) == 0 && (pdev.pci_command & PCI_COMMAND_MASTER));
+    assert(nv_rs_pci_is_aer_recovering(p) && nv_rs_pci_is_suspend_dma_revoked(p));
+    assert(nv_rs_pci_bus_master(p, true) == -EACCES);
+    assert(nv_rs_pci_aer_enable_mmu_flush(p) == -EACCES);
+    assert(nv_rs_pci_bus_master(p, false) == 0 && !(pdev.pci_command & PCI_COMMAND_MASTER));
     assert(nv_rs_pci_clear_suspend_dma_revoked(p));
     assert(nv_rs_pci_bus_master(p, true) == -EACCES);
 

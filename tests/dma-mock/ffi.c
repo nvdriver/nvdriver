@@ -16,13 +16,36 @@
 
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return !pci || fixture_pci_is_removed(pci); }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { if (pci) fixture_pci_put(pci); }
+static atomic_bool fixture_dma_revoked;
 
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enabled)
 {
-    if (nv_rs_pci_is_removed(pci))
+    if (nv_rs_pci_is_removed(pci) || (enabled && pci->aer_mmio_blocked))
         return -ENODEV;
+    if (enabled && (pci->aer_recovering || pci->suspend_dma_revoked || atomic_load(&fixture_dma_revoked)))
+        return -EACCES;
     pci->bus_master = enabled;
     return 0;
+}
+int nv_rs_pci_aer_enable_mmu_flush(struct nv_rs_pci *pci)
+{
+    if (nv_rs_pci_is_removed(pci) || !pci->aer_recovering ||
+        pci->aer_mmio_blocked || pci->bus_master)
+        return -EACCES;
+    pci->bus_master = true;
+    return 0;
+}
+void fixture_pci_set_aer_recovering(struct nv_rs_pci *pci, bool recovering)
+{
+    pci->aer_recovering = recovering;
+    if (recovering)
+        pci->bus_master = false;
+}
+void fixture_pci_set_suspend_dma_revoked(struct nv_rs_pci *pci, bool revoked)
+{
+    pci->suspend_dma_revoked = revoked;
+    if (revoked)
+        pci->bus_master = false;
 }
 static unsigned fixture_close_failures, fixture_unmap_failures;
 static unsigned fixture_dma_unmaps, fixture_dma_release_calls, fixture_dma_closes, fixture_dma_sync_cpus;
@@ -393,7 +416,6 @@ int nv_rs_pci_bridge_identity_present(u32 expected_vid_did,u64 expected_dsn)
  if(expected_vid_did==0||expected_vid_did==~0u)return -22;
  return 0;
 }
-static atomic_bool fixture_dma_revoked;
 static atomic_uint fixture_dma_revoke_after;
 void fixture_suspend_dma_revoke(bool revoked)
 {
@@ -408,7 +430,7 @@ void fixture_suspend_dma_revoke_after(unsigned checks)
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p)
 {
  if(!p)return false;
- if(atomic_load(&fixture_dma_revoked))return true;
+ if(p->suspend_dma_revoked || atomic_load(&fixture_dma_revoked))return true;
  unsigned left=atomic_load(&fixture_dma_revoke_after);
  while(left){
   if(atomic_compare_exchange_weak(&fixture_dma_revoke_after,&left,left-1)){

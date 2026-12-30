@@ -1916,13 +1916,22 @@ u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p)
     mutex_unlock(&p->access);
     return generation;
 }
-static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable, bool aer_restore)
+enum nv_rs_bus_master_enable {
+    NV_RS_BUS_MASTER_NORMAL,
+    NV_RS_BUS_MASTER_AER_RESTORE,
+    NV_RS_BUS_MASTER_AER_FLUSH,
+};
+
+static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable,
+                                       enum nv_rs_bus_master_enable mode)
 {
     int error = 0;
 
     if (enable ? nv_rs_pci_mmio_unavailable(p) : nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
-    } else if (enable && (p->suspend_dma_revoked || (!aer_restore && nv_rs_pci_is_aer_recovering(p)))) {
+    } else if (enable &&
+               ((p->suspend_dma_revoked && mode != NV_RS_BUS_MASTER_AER_FLUSH) ||
+                (mode == NV_RS_BUS_MASTER_NORMAL && nv_rs_pci_is_aer_recovering(p)))) {
         error = -EACCES;
     } else if (enable) {
         u16 cmd;
@@ -1939,7 +1948,8 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable, bool ae
         /* AER can publish containment while this caller holds access.
          * Undo an enable that crossed the gate even if AER could not join us. */
         if (nv_rs_pci_mmio_unavailable(p) ||
-            (!aer_restore && nv_rs_pci_is_aer_recovering(p))) {
+            (mode == NV_RS_BUS_MASTER_NORMAL && nv_rs_pci_is_aer_recovering(p)) ||
+            (mode == NV_RS_BUS_MASTER_AER_FLUSH && !nv_rs_pci_is_aer_recovering(p))) {
             pci_clear_master(p->pdev);
             error = -EIO;
         } else if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) ||
@@ -1981,7 +1991,7 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     if (!p)
         return -EINVAL;
     mutex_lock(&p->access);
-    error = nv_rs_pci_bus_master_locked(p, enable, false);
+    error = nv_rs_pci_bus_master_locked(p, enable, NV_RS_BUS_MASTER_NORMAL);
     mutex_unlock(&p->access);
     return error;
 }
@@ -1992,10 +2002,33 @@ int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *p)
     if (!p)
         return -EINVAL;
     mutex_lock(&p->access);
-    error = nv_rs_pci_bus_master_locked(p, true, true);
+    error = nv_rs_pci_bus_master_locked(p, true, NV_RS_BUS_MASTER_AER_RESTORE);
     mutex_unlock(&p->access);
     return error;
 }
+
+/* Stock divergence SD-1086. Slot reset has stopped the engine's DMA producers and installed a pinned
+ * MMU flush target. Keep both AER and suspend admission gates closed. */
+int nv_rs_pci_aer_enable_mmu_flush(struct nv_rs_pci *p)
+{
+    int error = -EACCES;
+    u16 cmd;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_aer_recovering(p) &&
+        !nv_rs_pci_mmio_unavailable(p) &&
+        !pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) &&
+        cmd != U16_MAX && !(cmd & PCI_COMMAND_MASTER)) {
+        error = nv_rs_pci_bus_master_locked(p, false, NV_RS_BUS_MASTER_NORMAL);
+        if (!error)
+            error = nv_rs_pci_bus_master_locked(p, true, NV_RS_BUS_MASTER_AER_FLUSH);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p, u64 expected_gen)
 {
     int error = -ESTALE;
@@ -2004,7 +2037,7 @@ int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p, u64 expected_gen)
         return -EINVAL;
     mutex_lock(&p->access);
     if (p->suspend_dma_gen == expected_gen)
-        error = nv_rs_pci_bus_master_locked(p, false, false);
+        error = nv_rs_pci_bus_master_locked(p, false, NV_RS_BUS_MASTER_NORMAL);
     mutex_unlock(&p->access);
     return error;
 }
