@@ -13010,19 +13010,21 @@ pub extern "C" fn nv_rs_rmapi_runtime_retirement_pending(_gpu_id: u32, _allow_fr
     false
 }
 
-/// Retry a nonblocking acquisition until the slot-reset lock deadline.
+/// Retry a slot-reset operation while it still has time to make progress.
 #[cfg(not(nv_rs_edu_guest))]
-fn aer_wait_for_rm_lock<T>(deadline_ns: u64, mut try_lock: impl FnMut() -> Option<T>) -> Option<T> {
+fn aer_retry_until<T>(deadline_ns: u64, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
     loop {
-        let remaining_ns = deadline_ns.saturating_sub(crate::clock::LinuxClock.monotonic_ns());
-        if remaining_ns == 0 {
+        if crate::clock::LinuxClock.monotonic_ns() >= deadline_ns {
             return None;
         }
-        if let Some(lock) = try_lock() {
-            return Some(lock);
+        if let Some(result) = attempt() {
+            return Some(result);
         }
-        // SAFETY: slot_reset can sleep and failed attempts hold neither RM lock.
-        unsafe { nv_rs_os_sleep_us(remaining_ns.div_ceil(1_000).min(1_000) as u32) };
+        let remaining_ns = deadline_ns.saturating_sub(crate::clock::LinuxClock.monotonic_ns());
+        if remaining_ns != 0 {
+            // SAFETY: slot_reset can sleep and failed attempts hold neither RM lock.
+            unsafe { nv_rs_os_sleep_us(remaining_ns.div_ceil(1_000).min(1_000) as u32) };
+        }
     }
 }
 
@@ -13045,11 +13047,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_aer_finish_retirement(
     let deadline_ns = crate::clock::LinuxClock
         .monotonic_ns()
         .saturating_add(u64::from(timeout_ms) * 1_000_000);
+    // The runtime worker has dropped its cold registration. A concurrent close
+    // must finish its node-lock callback before retirement can use the IRQ state.
+    if aer_retry_until(deadline_ns, || {
+        crate::irq::retry_deferred_cold_irq_closes_for_pci(pci).ok()
+    })
+    .is_none()
+    {
+        return false;
+    }
     let try_api = || {
         // SAFETY: The callback holds neither RM lock and the guard stays on this task.
         unsafe { crate::adapter_start::ApiGuard::try_acquire() }
     };
-    let Some((api, guard)) = aer_wait_for_rm_lock(deadline_ns, || {
+    let Some((api, guard)) = aer_retry_until(deadline_ns, || {
         let api = try_api()?;
         // SAFETY: The API lock precedes the node lock. On failure, drop API before retrying.
         let node = unsafe { RmapiNodeLockGuard::try_acquire() }?;
@@ -13088,7 +13099,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_aer_finish_retirement(
         #[cfg(any(test, not(feature = "host")))]
         // SAFETY: The lease pins the GPU and both RM guards have been dropped.
         unsafe { nv_rs_rmapi_revoke_native_dmabufs(gpu_id, true) };
-        if let Some(_api) = aer_wait_for_rm_lock(deadline_ns, try_api) {
+        if let Some(_api) = aer_retry_until(deadline_ns, try_api) {
             // SAFETY: The API lock serializes UVM registry access and the node lock is released.
             unsafe { reclaim_recovered_engine_backings() };
         } else {

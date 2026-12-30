@@ -1656,7 +1656,9 @@ struct nv_rs_test_irq_slot {
     bool closing;
     struct nv_rs_irq_ops ops;
     void *context;
+    void *pci;
 };
+bool nv_rs_pci_is_aer_mmio_blocked(void *pci);
 #define NV_RS_TEST_IRQ_SLOTS 40u
 static struct nv_rs_test_irq_slot test_irq_slots[NV_RS_TEST_IRQ_SLOTS];
 
@@ -1884,6 +1886,11 @@ int nv_rs_irq_quiesce(void *ptr)
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
     if (s->closing)
         return -ENODEV;
+    if (s->pci && nv_rs_pci_is_aer_mmio_blocked(s->pci)) {
+        s->armed = false;
+        s->mask_required = true;
+        return -EAGAIN;
+    }
     bool was_armed = s->armed;
     bool need_mask = was_armed || s->mask_required;
     if (need_mask) {
@@ -2834,7 +2841,6 @@ int nv_rs_irq_cold_capabilities(void *pci, bool query_msix, u32 *msix_vectors,
 int nv_rs_irq_register_cold_pci(void *pci, u32 msi_config, u32 admitted_msix_vectors,
     bool msi_capable, bool legacy_irq_present, void **out)
 {
-    (void)pci;
     (void)msi_config;
     (void)admitted_msix_vectors;
     (void)msi_capable;
@@ -2848,6 +2854,8 @@ int nv_rs_irq_register_cold_pci(void *pci, u32 msi_config, u32 admitted_msix_vec
         return fixture_cold_irq_error;
     }
     *out = nv_rs_test_irq_alloc();
+    if (*out)
+        as_test_irq(*out)->pci = pci;
     return 0;
 }
 void nv_rs_irq_msix_boot_timeout(void *pci, uint8_t progress)

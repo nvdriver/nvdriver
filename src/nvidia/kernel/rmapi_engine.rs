@@ -2575,6 +2575,8 @@ pub struct LiveEngine {
     retirement_pending: bool,
     #[cfg(not(nv_rs_edu_guest))]
     aer_retirement_deferred: bool,
+    /// All-bank PMC masking still needs verification even after the Linux IRQ owner closes.
+    aer_irq_mask_pending: bool,
     #[cfg(not(nv_rs_edu_guest))]
     removing_pci: *mut c_void,
     uvm_lifetime: u64,
@@ -2950,6 +2952,7 @@ impl LiveEngine {
             retirement_pending: false,
             #[cfg(not(nv_rs_edu_guest))]
             aer_retirement_deferred: false,
+            aer_irq_mask_pending: false,
             #[cfg(not(nv_rs_edu_guest))]
             removing_pci: core::ptr::null_mut(),
             uvm_lifetime: 0,
@@ -3786,6 +3789,9 @@ impl LiveEngine {
 
     #[inline(never)]
     fn disarm_pgraph_irq_inner(&mut self, clear_deferred: bool) -> bool {
+        if self.aer_irq_mask_pending && self.pci.is_null() {
+            return false;
+        }
         let handle = self.irq_handle;
         // If a prior all-bank mask failure fail-closed `handle`, re-verify all PMC
         // banks and clear `all_bank_fail_closed` BEFORE calling `nv_rs_irq_quiesce`
@@ -3834,7 +3840,7 @@ impl LiveEngine {
         // inhibit) and retain `self.irq_handle` / `self.irq_armed` so
         // `deactivate()` and `retry_deferred_retirement_with_pci` never skip
         // deferred teardown while any PMC bank may remain enabled.
-        if was_armed
+        if (was_armed || self.aer_irq_mask_pending)
             && !self.pci.is_null()
             && !pci_is_removed(self.pci)
             && StormGuardedServicer::mask_all(self).is_err()
@@ -3857,6 +3863,7 @@ impl LiveEngine {
             clear_gr_reset_deferred(self.gpu_id);
         }
         self.irq_armed = false;
+        self.aer_irq_mask_pending = false;
         true
     }
 
@@ -11368,14 +11375,17 @@ impl LiveEngine {
         !self.active && !self.runtime_bar1_reserved && !self.has_retirement_work()
     }
 
+    fn irq_retirement_pending(&self) -> bool {
+        !self.irq_handle.is_null() || self.irq_armed || self.aer_irq_mask_pending
+    }
+
     fn has_retirement_work(&self) -> bool {
         #[cfg(not(nv_rs_edu_guest))]
         if self.deferred_bar1.is_some() || !self.removing_pci.is_null() {
             return true;
         }
         self.retirement_pending
-            || !self.irq_handle.is_null()
-            || self.irq_armed
+            || self.irq_retirement_pending()
             || self.pt_quiescence_unconfirmed()
             || self.has_pascal_userd_bar1()
             || self.has_bar1_pinned_vram()
@@ -11385,8 +11395,7 @@ impl LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
     fn retry_retirement_inner(&mut self, pci: *mut c_void, stop_fault_poll: bool) -> (bool, bool) {
         if !self.active
-            && self.irq_handle.is_null()
-            && !self.irq_armed
+            && !self.irq_retirement_pending()
             && !self.pt_quiescence_unconfirmed()
             && !self.has_pascal_userd_bar1()
             && !self.has_bar1_pinned_vram()
@@ -11439,6 +11448,7 @@ impl LiveEngine {
         if self.pci.is_null() || pci_is_removed(self.pci) || !pci_aer_mmio_blocked(self.pci) {
             return false;
         }
+        self.aer_irq_mask_pending |= self.irq_retirement_pending() || !self.bound_irq_handle.is_null();
         self.aer_retirement_deferred = if self.irq_handle.is_null() {
             !self.irq_armed
         } else {
@@ -16968,6 +16978,7 @@ impl LiveEnginePool {
         engine.scrub_ce.retire_pending = false;
         engine.scrub_ce.init_retry_pending = false;
         engine.irq_armed = false;
+        engine.aer_irq_mask_pending = false;
         engine.irq_handle = core::ptr::null_mut();
         engine.bound_irq_handle = core::ptr::null_mut();
         engine.bound_irq_gen = 0;
@@ -21990,7 +22001,6 @@ mod tests {
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
-            fn fixture_pci_set_aer_mmio_blocked(pci: *mut c_void, blocked: bool);
         }
         // SAFETY: the fixture constructs a new host-only lease.
         let pci = unsafe { fixture_pci_create() };
@@ -40393,6 +40403,7 @@ mod tests {
         fn fixture_access_count() -> u32;
         fn fixture_access(i: u32, kind: *mut u32, offset: *mut u64, value: *mut u32) -> bool;
         fn fixture_cold_irq_set(enabled: bool, register_error: i32);
+        fn fixture_pci_set_aer_mmio_blocked(pci: *mut c_void, blocked: bool);
         fn fixture_mmio_enable();
         fn fixture_mmio_disable();
     }
@@ -41320,6 +41331,85 @@ mod tests {
             drop(lease);
             // SAFETY: releases the test-prepared `KernelGpu` after dropping `lease`.
             unsafe { nv_rs_gpu_release_driver(gpu) };
+        });
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    #[test]
+    fn frozen_aer_slot_reset_closes_cold_irq_and_masks_both_pmc_banks() {
+        use crate::{irq, rmapi_node as rn};
+        use nv_rs_core::gpu::gv100_irq_service::PMC_INTR_EN_1;
+
+        let _pool = rn::lock_test_engine_pool();
+        let _time = HostTimeStopped::new();
+        let _live_irq = LivePciIrqGuard::enable();
+        let node = rn::test_rmapi_node();
+        let gpu = rn::add_test_gpu(node.node, 0x7c, 0x1c20, 0x1360_00a1);
+        crate::gpu_registry::with_test_published_gpu(|pci, generation| {
+            let mock = MockPraminGuard::install_for(pci);
+            mock.with(|m| m.forward_gsp_irq_regs = true);
+            // SAFETY: The fixture owns this published PCI lease and the shared IRQ model.
+            let cold = unsafe {
+                fixture_gsp_regs(true);
+                fixture_gsp_regs_of(pci);
+                fixture_mmio_enable();
+                fixture_cold_irq_set(true, 0);
+                let lease = crate::gpu_registry::acquire_by_generation(generation).unwrap();
+                let mut regs = lease.lock_register_io().unwrap();
+                irq::ColdRegistration::register(&mut regs).unwrap()
+            };
+            set_cold_irq_handle(pci, cold.raw_ptr());
+            // SAFETY: The test exclusively holds the engine pool, and cold owns the live IRQ.
+            unsafe {
+                let engine = &mut (*rn::test_engine_pool()).engines[0];
+                assert!(engine.available());
+                engine.irq_ctx_slot = 0;
+                engine.gpu_id = gpu;
+                engine.pci = pci;
+                engine.pci_generation = generation;
+                engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+                engine.active = true;
+                assert!(engine.arm_pgraph_irq());
+                assert_eq!(engine.irq_handle, cold.raw_ptr());
+                // Unmanaged sources in both banks survive the cold owner's partial mask.
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x160, PMC_BIT_HUB), 0);
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x164, 1), 0);
+            }
+            rn::nv_rs_test_pci_gpu_id_set(gpu);
+            mock.with(|m| m.aer_mmio_blocked = true);
+            // SAFETY: The live PCI fixture is frozen and this task holds the RM API guard.
+            unsafe {
+                fixture_pci_set_aer_mmio_blocked(pci, true);
+                let _api = crate::adapter_start::ApiGuard::try_acquire().unwrap();
+                assert_eq!(rn::deactivate_runtime(pci), Err(-5));
+            }
+            rn::nv_rs_test_pci_gpu_id_set(u32::MAX);
+            set_cold_irq_handle(pci, core::ptr::null_mut());
+            drop(cold);
+            assert!(irq::has_deferred_cold_irq_closes_for_pci(pci));
+            assert!(!rn::nv_rs_rmapi_runtime_retirement_pending(gpu, true));
+
+            mock.with(|m| m.aer_mmio_blocked = false);
+            // SAFETY: The live fixture models readable BAR0 and cleared Bus Master.
+            // Keep the close stub busy first, then allow it to complete under the same reset state.
+            unsafe {
+                assert!(!rn::nv_rs_rmapi_aer_finish_retirement(pci, gpu, 2));
+                assert!(irq::has_deferred_cold_irq_closes_for_pci(pci));
+                assert!(rn::nv_rs_rmapi_runtime_retirement_pending(gpu, false));
+                fixture_pci_set_aer_mmio_blocked(pci, false);
+                assert!(rn::nv_rs_rmapi_aer_finish_retirement(pci, gpu, 100));
+                let mut enabled = u32::MAX;
+                assert_eq!(nv_rs_pci_read32_irq(pci, u64::from(PMC_INTR_EN_0), &mut enabled), 0);
+                assert_eq!(enabled, 0);
+                assert_eq!(nv_rs_pci_read32_irq(pci, u64::from(PMC_INTR_EN_1), &mut enabled), 0);
+                assert_eq!(enabled, 0);
+                (*rn::test_engine_pool()).clear_test_engine();
+                fixture_cold_irq_set(false, 0);
+                fixture_mmio_disable();
+                fixture_gsp_regs(false);
+            }
+            assert!(!irq::has_deferred_cold_irq_closes_for_pci(pci));
+            assert!(!rn::nv_rs_rmapi_runtime_retirement_pending(gpu, false));
         });
     }
 
