@@ -85,6 +85,7 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_pm_parked;
     bool runtime_short_wait;
+    bool runtime_idle_poll;
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_drain_ok;
@@ -104,6 +105,7 @@ struct nv_rs_gpu_owner {
 /* TickPace::FAST_TICKS (thermal_power.rs) is the ratio of the two. */
 #define NV_RS_RUNTIME_TICK_MS 200
 #define NV_RS_RUNTIME_FAST_TICK_MS 50
+#define NV_RS_RUNTIME_IDLE_POLL_NS NSEC_PER_MSEC
 
 static bool nv_rs_gpu_owner_pm_lost_verified(struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
@@ -1767,14 +1769,18 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
      * live power-cap enforcement (#853) converges within <= 2 s while idle
      * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks.
      * nv_rs_runtime_set_short_wait() makes it 50 ms. */
-    wait_event_idle_timeout(owner->runtime_wq,
-                            READ_ONCE(owner->runtime_stop_req) ||
-                                atomic_read(&owner->runtime_gr_reset_state) == 1 ||
-                                READ_ONCE(owner->runtime_hshub_pending_seq) !=
-                                    READ_ONCE(owner->runtime_hshub_done_seq),
-                            msecs_to_jiffies(owner->runtime_short_wait ?
+#define RUNTIME_REQUEST_PENDING() (READ_ONCE(owner->runtime_stop_req) || \
+    atomic_read(&owner->runtime_gr_reset_state) == 1 || \
+    READ_ONCE(owner->runtime_hshub_pending_seq) != READ_ONCE(owner->runtime_hshub_done_seq))
+    if (owner->runtime_idle_poll)
+        __wait_event_hrtimeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(),
+                               ns_to_ktime(NV_RS_RUNTIME_IDLE_POLL_NS), TASK_IDLE);
+    else
+        wait_event_idle_timeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(),
+                                msecs_to_jiffies(owner->runtime_short_wait ?
                                                  NV_RS_RUNTIME_FAST_TICK_MS :
                                                  NV_RS_RUNTIME_TICK_MS));
+#undef RUNTIME_REQUEST_PENDING
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
@@ -1792,14 +1798,15 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     return 0;
 }
 
-/* Shortens the waits of nv_rs_runtime_park_wait() while the GV100 power governor steps the clock
- * down (stock divergence SD-186). Only the runtime worker itself sets and reads the flag. */
-void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast)
+/* Only the runtime worker sets and reads these wait flags. */
+void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast, bool idle_poll)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
 
-    if (owner && READ_ONCE(owner->runtime_task) == current)
+    if (owner && READ_ONCE(owner->runtime_task) == current) {
         owner->runtime_short_wait = fast;
+        owner->runtime_idle_poll = idle_poll;
+    }
 }
 
 int nv_rs_runtime_park(struct nv_rs_pci *pci)
@@ -2213,6 +2220,7 @@ retry_runtime_start:
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_short_wait = false;
+    owner->runtime_idle_poll = false;
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stopping, false);
     atomic_set(&owner->runtime_gr_reset_state, 0);

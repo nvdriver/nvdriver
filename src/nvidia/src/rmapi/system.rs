@@ -11,9 +11,11 @@ use crate::rmapi::client::{
 use crate::rmapi::clock_log::ClockLog;
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
 use crate::rmapi::power_log::PowerLog;
+use crate::rmapi::providers::kernel_ce::LCE_COUNT;
 use crate::rmapi::server::Caller;
 use crate::rmapi::status;
 use crate::rmapi::util_log::UtilLog;
+use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::{CardInfo, NvStatus};
 
 pub const EINVAL: i32 = -22;
@@ -23,6 +25,7 @@ pub const ENOENT: i32 = -2;
 pub const ENOMEM: i32 = -12;
 
 const NO_SLOT: u8 = u8::MAX;
+const GV100_FIRST_PEER_LCE: usize = 4;
 
 pub const ESC_CARD_INFO: u32 = 0xc8;
 pub const ESC_CHECK_VERSION_STR: u32 = 0xd2;
@@ -90,6 +93,9 @@ pub struct GpuTable {
     /// (`gpumgrUnregisterGpuId`, `gpu_mgr.c:812-832`, leaves both fields). Indexed like `gpus`, whose slots
     /// are taken and freed as stock's are (the first free one on add).
     init_status: [Option<NvStatus>; MAX_GPUS],
+    /// The peer reserved on each GV100 LCE by _nv039751rm. System controls
+    /// share this table under the RMAPI lock and receive it by shared reference.
+    nvlink_ce_peers: [[AtomicU32; LCE_COUNT - GV100_FIRST_PEER_LCE]; MAX_GPUS],
     /// Per-GPU utilisation readings since the last activation (`0x20802096`).
     util_logs: [UtilLog; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
@@ -122,6 +128,9 @@ impl GpuTable {
             clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
             power_logs: [const { PowerLog::EMPTY }; MAX_GPUS],
             init_status: [None; MAX_GPUS],
+            nvlink_ce_peers: [const {
+                [const { AtomicU32::new(INVALID_ID) }; LCE_COUNT - GV100_FIRST_PEER_LCE]
+            }; MAX_GPUS],
             util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
@@ -138,6 +147,7 @@ impl GpuTable {
         let slot = self.gpus.iter().position(Option::is_none).ok_or(ENOSPC)?;
         let position = self.len();
         self.board_ids[slot] = gpu.card.gpu_id;
+        self.clear_nvlink_ce_peers(slot);
         self.gpus[slot] = Some(gpu);
         self.order[position] = slot as u8;
         let mut i = 0usize;
@@ -636,8 +646,16 @@ impl GpuTable {
     /// Marks a single registered GPU's CE mapping as `Invalidated` so the next refresh
     /// reconciles its published mapping from live BAR0 CE registers.
     pub fn invalidate_ce_for_gpu(&mut self, gpu_id: u32) {
-        if let Some(facts) = self.facts_mut(gpu_id) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id)
+            && let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut())
+        {
             facts.ce = super::gpu::CeState::Invalidated;
+            self.clear_nvlink_ce_peers(slot);
+        }
+    }
+    fn clear_nvlink_ce_peers(&mut self, slot: usize) {
+        for peer in &mut self.nvlink_ce_peers[slot] {
+            *peer.get_mut() = INVALID_ID;
         }
     }
     /// At a runtime start of `gpu_id` without NVLink training: a GV100's published CE map
@@ -667,8 +685,16 @@ impl GpuTable {
     /// a CE map without NVLink, so its mask goes. The other GPUs keep theirs, because their CE map
     /// stays as it was programmed, as on stock. A GP100 keeps the mask it read at its first open.
     pub fn drop_nvlinks_of(&mut self, gpu_id: u32) {
-        for gpu in self.gpus.iter_mut().flatten() {
+        for (gpu, ce_peers) in self.gpus.iter_mut().zip(&mut self.nvlink_ce_peers) {
+            let Some(gpu) = gpu else {
+                continue;
+            };
             let own = gpu.card.gpu_id == gpu_id;
+            for peer in ce_peers {
+                if own || *peer.get_mut() == gpu_id {
+                    *peer.get_mut() = INVALID_ID;
+                }
+            }
             let Some(facts) = gpu.facts.as_mut() else {
                 continue;
             };
@@ -932,6 +958,52 @@ impl SystemView for GpuTable {
             }
         }
         mask
+    }
+    fn nvlink_optimal_ce_mask(&self, local_gpu: u32, remote_gpu: u32) -> Option<u32> {
+        let slot = self.slot_of_gpu(local_gpu)?;
+        let facts = self.gpus[slot].as_ref()?.facts.as_ref()?;
+        if !facts.is_gv100() {
+            return None;
+        }
+        let super::gpu::CeState::Loaded(mapping) = &facts.ce else {
+            return Some(0);
+        };
+
+        // 580.178.04 _nv039751rm (direct NVLink): use an assigned peer LCE
+        // first. Otherwise reserve the first exact-width LCE, the first
+        // narrower LCE, or the largest remaining LCE, in that order.
+        let links = self.nvlink_link_mask(local_gpu, remote_gpu).count_ones();
+        let peers = &self.nvlink_ce_peers[slot];
+        let mut exact = None;
+        let mut narrower = None;
+        let mut largest = None;
+        let mut largest_width = 0;
+        for (index, peer) in peers.iter().enumerate() {
+            let lce = GV100_FIRST_PEER_LCE + index;
+            let width = mapping.pce_mask_for_lce(lce).count_ones();
+            if width == 0 {
+                continue;
+            }
+            match peer.load(Ordering::Relaxed) {
+                id if id == remote_gpu => return Some(1 << lce),
+                INVALID_ID => {}
+                _ => continue,
+            }
+            if width > largest_width {
+                largest_width = width;
+                largest = Some(index);
+            }
+            if width == links {
+                exact.get_or_insert(index);
+            } else if width < links {
+                narrower.get_or_insert(index);
+            }
+        }
+        let Some(index) = exact.or(narrower).or(largest) else {
+            return Some(0);
+        };
+        peers[index].store(remote_gpu, Ordering::Relaxed);
+        Some(1 << (GV100_FIRST_PEER_LCE + index))
     }
     fn fabric(&self) -> [bool; 3] {
         self.props.fabric

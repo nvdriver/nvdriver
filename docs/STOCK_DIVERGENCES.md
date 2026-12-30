@@ -6014,6 +6014,21 @@ Existing entries keep their original numbers.
 
 ## GP10x Boost 3.0 power-cap governor
 
+### SD-1087: The GV100 runtime worker polls for copy activity in P8
+
+- **Stock:** On bridged Quadro GV100 NV4 and NV3, stock 580.196.07 restored full NVLink copy bandwidth from idle [O].
+  The 580.178.04 Perf HAL includes the copy engines in the graphics-busy mask and monitors framebuffer busy separately
+  (`_nv050376rm`, `_nv050377rm`, `_nv050379rm`) [A]. The stock wake trigger and delay were not recovered.
+- **nvdriver:** During NVLink-capable P8, the host runtime worker checks both raw busy counters at 1 ms intervals.
+  It starts the existing P0 transition when either counter advances and keeps the regular governor cadence
+  while the counters stay still.
+- **Why:** User-mode submissions can ring the GPU directly. A hardware busy counter captures a copy that starts
+  and finishes between host reads, including framebuffer activity on the peer.
+- **Stock's likely reason:** A hardware-side activity signal can react without waiting for a host timer.
+- **Suspect it when:** very short copies begin at the P8 clock, or an idle NVLink board wakes due to framebuffer activity.
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs`, comment `stock divergence SD-1087`.
+- **Status:** open.
+
 ### SD-3973: Standalone EMA-damped 40 Hz power-cap governor and 20 ms PMGR sampling
 
 - **Stock:** 580.178.04 runs Boost 3.0 power-cap regulation inside the LS PMU falcon with VBIOS-configured power policies and `samplingPeriodms = 100` on `PMGR_PWR_CHANNEL_GROUP` (observed in GP102 mmiotrace L754551-L761790).

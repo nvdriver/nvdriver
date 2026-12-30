@@ -3489,6 +3489,72 @@ fn pcie_p2p_requires_registered_endpoints() {
 }
 
 #[test]
+fn gv100_p2p_caps_share_the_live_peer_ce_assignment() {
+    use crate::gpu::nvlink::NvlinkLiveLinkInfo;
+    use crate::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE;
+    use crate::le::idx::put_u32;
+    use crate::rmapi::client::{p2p_caps_matrix, p2p_get_caps_v2};
+
+    for (record, count, links) in [(5, 2, 2), (6, 2, 3), (7, 2, 4), (8, 2, 6), (11, 4, 2)] {
+        let ids = &[0x0400, 0x0600, 0x0700, 0x0800][..count];
+        let topology = &GV100_PCE2LCE_TOPOLOGY_TABLE[record];
+        let mut node = Box::new(Node::new());
+        for (index, &id) in ids.iter().enumerate() {
+            let mut gpu = v100(index as u32);
+            gpu.card.gpu_id = id;
+            let facts = gpu.facts.as_mut().unwrap();
+            facts.ce = CeState::Loaded(CeMapping {
+                pce2lce: topology.pce2lce,
+                grce: topology.grce_config,
+            });
+            for (link, peer) in facts.nvlink_links.iter_mut().zip(
+                ids.iter()
+                    .copied()
+                    .filter(|&peer| peer != id)
+                    .flat_map(|peer| core::iter::repeat_n(peer, links)),
+            ) {
+                *link = NvlinkLiveLinkInfo {
+                    active: true,
+                    remote_gpu_id: peer,
+                    remote_link: 0,
+                };
+            }
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(index as u32).unwrap();
+        }
+
+        let pair = |a, b| {
+            let mut caps = [0; 176];
+            put_u32(&mut caps, 0, a);
+            put_u32(&mut caps, 4, b);
+            put_u32(&mut caps, 0x80, 2);
+            assert_eq!(p2p_get_caps_v2(&node.gpus, &mut caps), status::OK);
+            assert_eq!(word(&caps, 0x84), 0x1b);
+            (word(&caps, 0x88), word(&caps, 0x8c))
+        };
+        for (peer_index, &peer) in ids[1..].iter().rev().enumerate() {
+            let mask = 0x10 << peer_index;
+            assert_eq!(pair(ids[0], peer), (mask, mask), "topology {record}");
+        }
+
+        let mut matrix = [0; 1352];
+        put_u32(&mut matrix, 0, count as u32);
+        for (index, &id) in ids.iter().enumerate() {
+            put_u32(&mut matrix, 8 + 4 * index, id);
+        }
+        assert_eq!(p2p_caps_matrix(&node.gpus, &mut matrix), status::OK);
+        for (column, &peer) in ids[1..].iter().enumerate() {
+            let offset = 4 * (column + 1);
+            let mask = 0x10 << (count - 2 - column);
+            assert_eq!(word(&matrix, 72 + offset), 0x1b);
+            assert_eq!(word(&matrix, 328 + offset), mask);
+            assert_eq!(word(&matrix, 584 + offset), mask);
+            assert_eq!(pair(ids[0], peer), (mask, mask));
+        }
+    }
+}
+
+#[test]
 fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
     use crate::rmapi::client::{p2p_caps_matrix, p2p_get_caps_v2};
     const IDS: [u32; 2] = [0x0500, 0x0600];

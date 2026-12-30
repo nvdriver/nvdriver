@@ -96,7 +96,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_runtime_set_short_wait(pci: *mut c_void, fast: bool);
+    fn nv_rs_runtime_set_short_wait(pci: *mut c_void, fast: bool, idle_poll: bool);
     fn nv_rs_v100_hbm_ndiv() -> u32;
     fn nv_rs_v100_hbm_ndiv_gen() -> u32;
     fn nv_rs_v100_hbm_ndiv_map_gen() -> u32;
@@ -3325,6 +3325,14 @@ fn run_runtime_engines(
                                 let mut on_tick = |regs: &mut LockedGpuRegisters, tick_aux: &mut TickAux| {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     let tick_start_ns = crate::clock::LinuxClock.monotonic_ns();
+                                    // Stock divergence SD-1087: poll the GV100 PMU's raw
+                                    // GR/CE and FB busy counts during NVLink-capable P8.
+                                    let idle_poll = tick_aux.idle_poll_deadline_ns != 0;
+                                    let hw_active = idle_poll && tick_aux.idle_wake_watch.activity(regs);
+                                    let early = idle_poll && tick_start_ns < tick_aux.idle_poll_deadline_ns;
+                                    if early && (!hw_active || tick_aux.wake_pending) {
+                                        return;
+                                    }
                                     #[cfg(not(nv_rs_edu_guest))]
                                     set_parts_budget(parts_ptr, p0_state.tick_budget());
                                     let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
@@ -3350,7 +3358,7 @@ fn run_runtime_engines(
                                     if lock_changed {
                                         tick_aux.last_clock_lock_epoch = cur_lock_epoch;
                                     }
-                                    let is_1hz_tick = tick_aux.tick_pace.start();
+                                    let is_1hz_tick = !early && tick_aux.tick_pace.start();
                                     let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);
                                     let target_pl_mw =
                                         crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
@@ -3365,7 +3373,7 @@ fn run_runtime_engines(
                                     } else {
                                         reported_pl_mw
                                     };
-                                    if is_1hz_tick || lock_changed {
+                                    if is_1hz_tick || lock_changed || hw_active || tick_aux.wake_pending {
                                     // Live sysfs & voltage-cap P0 retuning: only run while the
                                     // idle governor is Active so a LowPower idle GPU (555 MHz /
                                     // NDIV 74) is never woken or ramped by a derated PWM cap or
@@ -4177,7 +4185,7 @@ fn run_runtime_engines(
                                             idle_enabled,
                                             unsafe { nv_rs_idle_pstate_delay_s() },
                                             util_pct,
-                                            activity_seen || tick_aux.wake_pending,
+                                            activity_seen || hw_active || tick_aux.wake_pending,
                                             idle_ndiv,
                                             active_ndiv,
                                             is_1hz_tick,
@@ -5190,10 +5198,15 @@ fn run_runtime_engines(
                                     // Over the limit: the next tick comes after 50 ms (stock
                                     // divergence SD-186).
                                     let fast = power_capping && tick_aux.power_cap_gov.wants_fast_tick();
-                                    if tick_aux.tick_pace.set_fast(fast) {
+                                    let poll_idle_next = nvlink_ready
+                                        && tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::LowPower;
+                                    if tick_aux.tick_pace.set_fast(fast) || idle_poll != poll_idle_next {
                                         // SAFETY: `regs` retains the live PCI handle, and this is the
                                         // runtime worker.
-                                        unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) };
+                                        unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast, poll_idle_next) };
+                                    }
+                                    if !poll_idle_next || !idle_poll {
+                                        tick_aux.idle_wake_watch = pmu_pmgr::IdleWakeWatch::default();
                                     }
                                     runtime_hwmon_die_temperature(regs, this_gpu_id);
                                     #[cfg(not(nv_rs_edu_guest))]
@@ -5253,6 +5266,12 @@ fn run_runtime_engines(
                                     }
                                     #[cfg(not(nv_rs_edu_guest))]
                                     set_parts_budget(parts_ptr, None);
+                                    tick_aux.idle_poll_deadline_ns = if poll_idle_next {
+                                        crate::clock::LinuxClock.monotonic_ns()
+                                            .saturating_add(u64::from(tick_aux.tick_pace.interval_us()) * 1_000)
+                                    } else {
+                                        0
+                                    };
                                 };
                                 let mut on_hshub_update = |regs: &mut LockedGpuRegisters,
                                                            c0: u32,
@@ -5360,6 +5379,8 @@ fn run_runtime_engines(
 struct TickAux {
     tick_pace: nv_rs_core::gpu::thermal_power::TickPace,
     busy_watch: pmu_pmgr::BusyWatch,
+    idle_wake_watch: pmu_pmgr::IdleWakeWatch,
+    idle_poll_deadline_ns: u64,
     wake_pending: bool,
     wake_fallback_cap: u16,
     pending_idle_volt_ndiv: u16,
@@ -5566,6 +5587,8 @@ fn runtime_init_tick_aux(
     let aux = field!(io, tick_aux).write(TickAux {
         tick_pace: nv_rs_core::gpu::thermal_power::TickPace::default(),
         busy_watch: pmu_pmgr::BusyWatch::default(),
+        idle_wake_watch: pmu_pmgr::IdleWakeWatch::default(),
+        idle_poll_deadline_ns: 0,
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,

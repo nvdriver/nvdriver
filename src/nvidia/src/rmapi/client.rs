@@ -810,6 +810,11 @@ pub trait SystemView {
     fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
         0
     }
+    /// The local GV100's optimal copy-engine mask for this peer. Zero means the
+    /// GPU has no usable assignment. None selects the existing non-GV100 policy.
+    fn nvlink_optimal_ce_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> Option<u32> {
+        None
+    }
     /// Whether the GPU's chip has peer ids for extended GPU memory (GH100 and later).
     fn has_egm_peer_ids(&self, _gpu_id: u32) -> bool {
         false
@@ -1141,9 +1146,17 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
         if all_nvlink {
             // Active GV100 NVLink 2.0 P2P: READ (0x01) | WRITE (0x02) | NVLINK (0x08) | ATOMICS (0x10).
             put(params, 0x84, 0x1b);
-            // Optimal 2-PCE NVLink P2P LCEs on GV100 (`LCE 4` = PCE 2+3, `LCE 5` = PCE 4+5).
-            put(params, 0x88, 0x30); // p2pOptimalReadCEs
-            put(params, 0x8c, 0x30); // p2pOptimalWriteCEs
+            // _nv000117rm calls the NVLink CE HAL on the first GPU only for
+            // queries of up to two GPUs. A larger group has no pairwise hints.
+            let ce_mask = if gpu_count == 2 {
+                system
+                    .nvlink_optimal_ce_mask(get(params, 0), get(params, 4))
+                    .unwrap_or(0x30)
+            } else {
+                0
+            };
+            put(params, 0x88, ce_mask); // p2pOptimalReadCEs
+            put(params, 0x8c, ce_mask); // p2pOptimalWriteCEs
             const NVLINK_STATUS: [u8; 12] = [0, 0, 0, 0, 0, 5, 0, 5, 5, 0, 0, 0];
             crate::le::idx::copy(&mut params[0x90..0x9c], &NVLINK_STATUS);
         } else if all_p2p_allowed {
@@ -1635,13 +1648,13 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
                 };
                 if nvl_mask != 0 {
                     // Active GV100 NVLink 2.0 peer: READ | WRITE | NVLINK | ATOMICS (0x1b).
-                    // Dual-V100 NV6 (6 links to 1 peer, #165): LCE 4 has 5 PCEs (`0x10`).
-                    // Multi-peer SXM2 mesh (2 links/peer): LCE 4 + LCE 5 (`0x30`).
-                    let ce_mask = if nvl_mask.count_ones() >= 6 {
-                        0x10
-                    } else {
-                        0x30
-                    };
+                    let ce_mask = system.nvlink_optimal_ce_mask(id_a, id_b).unwrap_or(
+                        if nvl_mask.count_ones() >= 6 {
+                            0x10
+                        } else {
+                            0x30
+                        },
+                    );
                     put(params, 72 + 4 * idx, 0x1b);
                     put(params, 328 + 4 * idx, ce_mask); // p2pOptimalReadCEs
                     put(params, 584 + 4 * idx, ce_mask); // p2pOptimalWriteCEs
