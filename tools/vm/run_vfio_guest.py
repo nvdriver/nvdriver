@@ -3130,11 +3130,17 @@ def _bar_sizes(bdf: str, sysfs: str) -> Iterable[int]:
 
 
 def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> int:
-    """Size in GiB of the guest 64-bit PCI hole: at least 64 GiB for one GPU, 128 GiB each
-    (and 256 GiB) for more, and at least twice the sum of the GPUs' BAR sizes, rounded up to a
-    power of two, so that each BAR fits at its natural alignment. A 128 GiB BAR1 (RTX PRO 6000 Blackwell Server Edition) needs 512 GiB."""
-    # SeaBIOS does not fit two 16 GiB BAR1s and their bridge windows in 128 GiB.
-    floor = 64 if len(bdfs) == 1 else max(256, 128 * len(bdfs))
+    """Size in GiB of the guest 64-bit PCI hole: at least 64 GiB per GPU, and at least twice the
+    sum of the GPUs' BAR sizes, rounded up to a power of two, so that each BAR fits at its
+    natural alignment. A 128 GiB BAR1 (RTX PRO 6000 Blackwell Server Edition) needs 512 GiB.
+
+    Two to seven GPUs get 128 GiB each (256 to 512 GiB in all): SeaBIOS does not fit two 16 GiB
+    BAR1s and their bridge windows in 128 GiB. The floor for eight stays 512 GiB, because QEMU
+    moves guest RAM to 1 TiB on AMD hosts once the end of the hole reaches 1012 GiB."""
+    count = len(bdfs)
+    floor = max(64, 64 * count)
+    if count > 1:
+        floor = max(floor, min(512, max(256, 128 * count)))
     total = 0
     for bdf in bdfs:
         try:
@@ -3806,11 +3812,13 @@ def run_self_check() -> int:
             "missing kmod resolution",
         )
 
-    # 4b. PCI hole floor: one GPU keeps 64 GiB; two or more take the larger of 256 and 128 per card.
+    # 4b. PCI hole floor: 64 GiB for one GPU, 128 GiB each from two, never above 512 GiB for eight.
     with tempfile.TemporaryDirectory() as td:
         _check(hole64_gb_for(["0000:0a:00.0"], sysfs=td) == 64, "hole floor for one GPU is 64 GiB")
         _check(hole64_gb_for(["0000:0a:00.0", "0000:0b:00.0"], sysfs=td) == 256,
                "hole floor for two GPUs is 256 GiB")
+        _check(hole64_gb_for([f"0000:{bus:02x}:00.0" for bus in range(8)], sysfs=td) == 512,
+               "hole floor for eight GPUs stays 512 GiB")
 
     # 5. Active /dev/nvidia* holder scan: detects holders, tolerates vanishing pids, fails closed on errors.
     with tempfile.TemporaryDirectory() as td:

@@ -587,8 +587,7 @@ class Hole64Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = self._sysfs(td, {"0000:01:00.0": [16 << 20, 256 << 20, 0, 32 << 20]})
             self.assertEqual(vfio.hole64_gb_for(["0000:01:00.0"], sysfs=root), 64)
-            # an empty or multi-GPU list takes the larger floor, not the one-GPU 64
-            self.assertEqual(vfio.hole64_gb_for([], sysfs=root), 256)
+            self.assertEqual(vfio.hole64_gb_for([], sysfs=root), 64)
 
     def test_gb202_server_edition_128g_bar1(self) -> None:
         # RTX PRO 6000 Blackwell Server Edition: 64-bit BAR0 64 MiB, BAR1 128 GiB, BAR3 32 MiB.
@@ -631,6 +630,17 @@ class Hole64Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = self._sysfs(td, {"0000:0a:00.0": p100, "0000:0b:00.0": p100})
             self.assertEqual(vfio.hole64_gb_for(["0000:0a:00.0", "0000:0b:00.0"], sysfs=root), 256)
+
+    def test_floor_grows_per_gpu_and_stays_below_the_amd_relocation(self) -> None:
+        # QEMU moves the RAM above 4 GiB to 1 TiB on AMD hosts when the hole ends at or past
+        # 1012 GiB; the guest would then need 42 bits. The default eight-GPU guest stays below.
+        with tempfile.TemporaryDirectory() as td:
+            floors = {n: vfio.hole64_gb_for([f"0000:{bus:02x}:00.0" for bus in range(n)], sysfs=td)
+                      for n in range(1, 10)}
+        self.assertEqual(floors, {1: 64, 2: 256, 3: 384, 4: 512, 5: 512, 6: 512, 7: 512, 8: 512, 9: 576})
+        ram_gb = 16
+        self.assertLess(4 + ram_gb + floors[8], 1012)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=ram_gb * 1024, hole64_gb=floors[8]), 40)
 
 
 class HostApertureTests(unittest.TestCase):
