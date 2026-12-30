@@ -27,11 +27,14 @@ Existing entries keep their original numbers.
 
 ### SD-3224: a fault hold keeps GV100 scheduling paused and requeues recovery by channel group
 
-- **Stock:** 580.178.04 reports Xid 62 for a halted power management unit (`_nv052650rm`, `0xa1875a`). It has no such
-  hold.
-- **nvdriver:** a per-GPU flag refuses channel enables and keeps the paused runlists disabled through engine close and
-  memory clock restore, and a helper queues one recovery per running channel group. No runtime path sets the flag or
-  calls the helper yet.
+- **Stock:** 580.178.04 reports Xid 62 on PMU halt (`_nv052650rm`, `0xa1875a`) without a hold. FIFO load writes
+  the context-switch timeout and enables runlists (`_nv027753rm`, `0x5543cb` calls `_nv027803rm`).
+- **nvdriver:** a per-GPU hold blocks scheduling through engine close, HBM restore and FIFO load. Only the offline
+  fixture supplies a fault timestamp. The tick requests pause and best-effort preemption, then journals P0 and lowers
+  clocks only after verified pause. Live timestamps and channel Xid 62 delivery are deferred.
+  Scheduler reservations precede BAR1 admission and use separate storage. Active holds also retain an HBM slot for
+  retirement to record only HBM guard debt. Reopen needs PMU readiness, old runtime and IRQ retirement, and verified
+  scheduler readback. HBM pause debt survives until verified restoration. Non-runlist bits are preserved.
 - **Why:** an engine close or a clock restore must not restart scheduling while a fault is still being recovered.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** channel enables fail with INVALID_STATE after a PMU fault.

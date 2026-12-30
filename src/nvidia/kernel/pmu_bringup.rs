@@ -3322,6 +3322,11 @@ fn run_runtime_engines(
                                             &mut p0_state.pmu_volt_loaded,
                                             tick_aux,
                                         );
+                                        if tick_aux.fault_time_ns.is_some() {
+                                            stop_runtime_on_fault(pio.registers, this_gpu_id, tick_aux, &mut p0_state);
+                                            set_parts_budget(parts_ptr, None);
+                                            return;
+                                        }
                                     }
                                     let (gpc_lock, cur_lock_epoch) =
                                         crate::rmapi_node::gpu_locked_gpc_clocks(this_gpu_id);
@@ -5275,6 +5280,9 @@ fn run_runtime_engines(
 
 #[cfg(not(nv_rs_edu_guest))]
 struct TickAux {
+    // The offline fault fixture supplies this until a live source is wired in.
+    fault_time_ns: Option<u64>,
+    fault_preempt_pending: Option<u32>,
     tick_pace: nv_rs_core::gpu::thermal_power::TickPace,
     busy_watch: pmu_pmgr::BusyWatch,
     wake_pending: bool,
@@ -5470,6 +5478,8 @@ fn runtime_init_tick_aux(
     // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
     crate::rmapi_node::reset_live_energy_mj(init_gpu_id);
     let aux = field!(io, tick_aux).write(TickAux {
+        fault_time_ns: None,
+        fault_preempt_pending: None,
         tick_pace: nv_rs_core::gpu::thermal_power::TickPace::default(),
         busy_watch: pmu_pmgr::BusyWatch::default(),
         wake_pending: false,
@@ -5505,6 +5515,43 @@ fn runtime_init_tick_aux(
     seed_power_cap_gov(io, ina3221_loc.is_some(), &mut aux.power_cap_gov, applied_gpc_ndiv);
     // Fill missing baselines without absorbing errors seen during the clock raise.
     poll_and_publish_ecc(io.registers, history, true);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stop_runtime_on_fault(
+    regs: &mut LockedGpuRegisters,
+    gpu_id: u32,
+    tick: &mut TickAux,
+    p0: &mut RuntimeP0State,
+) {
+    use nv_rs_core::gpu::{fault_stop, gv100_p0_boost as p0_clock};
+
+    // Stock divergence SD-3224. Block new enables before pausing the hardware.
+    if !crate::rmapi_node::hold_sched_for_fault(gpu_id)
+        && !crate::rmapi_node::sched_fault_held(gpu_id)
+    {
+        return;
+    }
+    // Keep preemption best effort. Only a confirmed pause permits a clock change.
+    if !fault_stop::stop_runlists(regs, &mut tick.fault_preempt_pending).pause.paused {
+        return;
+    }
+    if regs.reserve_gv100_recovery_slot()
+        && let Some(saved) = regs.retained_gv100_p0().or(p0.baseline)
+    {
+        // Journal the original requests before even the first down-ramp write.
+        regs.retain_gv100_p0(saved);
+        p0.restore = Some(saved);
+        let floor = p0_clock::SavedP0State {
+            orig_ndiv: saved.orig_ndiv.map(|ndiv| ndiv.min(p0_clock::MIN_SAFE_GPC_NDIV)),
+            ..saved
+        };
+        // SAFETY: Short clock settling delay in the runtime worker.
+        let _ = p0_clock::lower_gv100_p0_clocks_to_baseline(regs, floor, &mut |us| unsafe {
+            nv_rs_os_busy_us(us)
+        });
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5694,6 +5741,15 @@ fn runtime_prepare_ce_and_video(
         nv_rs_core::gpu::video_falcon::boot_selected_video_engines(io.registers, video_mask)
     {
         io.parts.notes.note(0x5649_0001, vrep.ready_mask);
+    }
+    // SAFETY: The register guard holds the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    if crate::rmapi_node::sched_fault_held(gpu_id)
+        && (pmu_transport_unavailable(field!(io, transport))
+            || !crate::rmapi_node::release_runtime_fault_hold(gpu_id, io.registers))
+    {
+        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
+        return false;
     }
     true
 }

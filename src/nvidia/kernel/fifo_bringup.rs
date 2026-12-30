@@ -616,6 +616,12 @@ impl<R: RegisterIo> lpwr::Services for FifoIo<'_, R> {
 }
 
 impl<R: FifoRegisters> load::Services for FifoIo<'_, R> {
+    #[cfg(not(nv_rs_edu_guest))]
+    fn inherited_sched_mask(&self) -> u32 {
+        // SAFETY: FIFO load holds the register guard for the PCI token in Notes.
+        unsafe { crate::rmapi_node::fifo_sched_mask(self.notes.0) }
+    }
+
     /// As at levels 4 and 5: the interval on the Linux monotonic clock,
     /// without the thread-state timeout and the flags of _nv059509rm.
     fn timeout_start(&mut self, microseconds: u32) -> Result<(), NvStatus> {

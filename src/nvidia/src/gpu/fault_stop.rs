@@ -1,7 +1,6 @@
 //! Stops GPU work on a GV100 after a power-balancing or PMU fault.
 //!
-//! Nothing here talks to the PMU or takes a lock; the caller lowers the clock and sets the
-//! runlist fault hold before calling [`stop_runlists`].
+//! The caller sets the fault hold before [`stop_runlists`] and manages the clock separately.
 
 use super::{
     bar0_poll::is_pri_fault_word,
@@ -52,9 +51,11 @@ pub fn stop_runlists(io: &mut impl RegisterIo, pending: &mut Option<u32>) -> Sto
 /// An unconfirmed release refuses startup even if the original mask can be restored.
 pub fn release_runlists(io: &mut impl RegisterIo, keep: u32) -> bool {
     let pause = pause_gv100_runlists(io);
-    let Some(original) = pause.readback.filter(|_| pause.paused) else {
+    let (Some(original), Some(runlists), true) = (pause.readback, pause.runlists, pause.paused)
+    else {
         return false;
     };
+    let keep = keep | (original & !runlists);
     if original == keep {
         return true;
     }

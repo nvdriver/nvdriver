@@ -1,4 +1,4 @@
-#![allow(dead_code)] // The real slot also holds PFIFO state, which this fixture leaves clear.
+#![allow(dead_code)] // Extracts the slot implementation, including accessors for other callers.
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_core::gpu::hbm_clock::HbmBackoffReason;
 
@@ -60,4 +60,36 @@ fn a_zero_pci_key_owns_a_slot_and_reclaims_it_on_removal() {
 #[test]
 fn a_missing_pci_token_does_not_get_a_slot() {
     assert!(!reserve_hbm_instability_slot(u32::MAX));
+    assert!(!hold_sched_for_fault(u32::MAX));
+}
+
+#[test]
+fn independent_tables_preserve_active_holds_and_reclaim_hbm_debt() {
+    let hbm = nv_rs_core::rmapi::client::MAX_GPUS as u32;
+    let sched = 2 * hbm;
+    for id in 0..sched {
+        assert!(reserve_fault_sched_slot(id) && !has_hbm_instability_slot(id));
+    }
+    assert!(!hold_sched_for_fault(sched) && !has_hbm_instability_slot(sched));
+    for id in 0..hbm {
+        assert!(reserve_hbm_instability_slot(id));
+    }
+    reset_hbm_instability_slot(sched - 1);
+    for id in [hbm, sched] {
+        assert!(!hold_sched_for_fault(id) && !sched_fault_held(id));
+    }
+    assert!(reserve_fault_sched_slot(sched - 1) && !reserve_fault_sched_slot(sched));
+
+    assert!(hold_sched_for_fault(0));
+    reset_hbm_instability_slot(0);
+    assert!(!reserve_fault_sched_slot(sched) && !reserve_hbm_instability_slot(hbm));
+    assert_eq!((hbm_sched_held_mask(0), hbm_sched_held_mask(1)), (u32::MAX, 0));
+    assert!(or_hbm_sched_pause_mask(0, 32) && clear_sched_fault_hold(0));
+    reset_hbm_instability_slot(0);
+    assert_eq!(hbm_sched_non_fault_held_mask(0), 32);
+    assert!(reserve_fault_sched_slot(sched) && !reserve_hbm_instability_slot(hbm));
+    set_hbm_sched_pause_mask(0, 0);
+    for id in 0..=sched {
+        reset_hbm_instability_slot(id);
+    }
 }

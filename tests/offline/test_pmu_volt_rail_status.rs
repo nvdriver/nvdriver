@@ -174,6 +174,9 @@ struct Reg {
     fan_events: u32,
     fan_reads: usize,
     recovery_reserves: usize,
+    fault_reservation: Option<bool>,
+    fail_sched_pause: bool,
+    p0_journal: Option<SavedP0State>,
     /// The clock and temperature registers, for the tests that set clocks.
     clocks: BTreeMap<u32, u32>,
     p0_register_writes: Vec<u32>,
@@ -208,9 +211,16 @@ impl RegisterIo for Reg {
         })
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if self.fail_sched_pause && offset == nv_rs_core::fifo::load::SCHEDULING_DISABLE {
+            return Err(pmu_fbq::INVALID_STATE);
+        }
         let naflls = [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC];
+        let clock_request = naflls.iter().any(|base| offset == base + NAFLL_OFF_SW_FREQ_REQ);
+        if clock_request && self.fault_reservation == Some(true) {
+            assert!(self.p0_journal.is_some());
+        }
         if matches!(offset, VID0_PWM_0 | VID0_PWM_1 | gv100_p0_boost::LDIV_0 | gv100_p0_boost::LDIV_1)
-            || naflls.iter().any(|base| offset == base + NAFLL_OFF_SW_FREQ_REQ)
+            || clock_request
         {
             self.p0_register_writes.push(offset);
         }
@@ -251,6 +261,9 @@ impl Default for Reg {
             fan_events: 0x60,
             fan_reads: 0,
             recovery_reserves: 0,
+            fault_reservation: None,
+            fail_sched_pause: false,
+            p0_journal: None,
             clocks: BTreeMap::new(),
             p0_register_writes: Vec::new(),
             gpc_writes: Vec::new(),
@@ -288,9 +301,11 @@ impl Reg {
         gv100_p0_boost::vid_pwm_to_rail_uv(self.pwm0.get(), self.pwm1.get()).unwrap()
     }
 
-    fn retain_gv100_p0(&mut self, _: SavedP0State) {}
+    fn retain_gv100_p0(&mut self, saved: SavedP0State) {
+        if self.fault_reservation.is_some() { self.p0_journal = Some(saved); }
+    }
 
-    fn clear_retained_gv100_p0(&mut self) {}
+    fn clear_retained_gv100_p0(&mut self) { self.p0_journal = None; }
 
     fn retain_gv100_idle_pcie_gen(&mut self, _: nv_rs_core::gpu::pcie_bif::PcieSpeed) {}
 
@@ -309,12 +324,12 @@ impl Reg {
     }
 
     fn retained_gv100_p0(&self) -> Option<SavedP0State> {
-        None
+        self.p0_journal
     }
 
     fn reserve_gv100_recovery_slot(&mut self) -> bool {
         self.recovery_reserves += 1;
-        true
+        self.fault_reservation.unwrap_or(true)
     }
 
     fn release_clean_gv100_recovery_slot(&mut self) {
@@ -624,6 +639,11 @@ mod pmu_pmgr {
 
 mod rmapi_node {
     use super::*;
+    thread_local! { pub static FAULT_HELD: Cell<Option<bool>> = const { Cell::new(None) }; }
+    pub fn hold_sched_for_fault(_: u32) -> bool {
+        FAULT_HELD.get() == Some(false) && FAULT_HELD.replace(Some(true)) == Some(false)
+    }
+    pub fn sched_fault_held(_: u32) -> bool { FAULT_HELD.get() == Some(true) }
     pub fn vbios_memory_power_policy(rom: &[u8]) -> Option<nv_rs_core::gpu::thermal_power::ThermalPowerPolicy> {
         use nv_rs_core::rmapi::nvml_ctrl::{VbiosThermalPolicy, read_prom_vbios_thermal_policy_into};
         let mut policy = VbiosThermalPolicy::EMPTY;
@@ -4078,6 +4098,8 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<
     let step = runtime_startup_p0_boost(regs, start_ndiv, supported, boot_volt_cap, &mut p0_state, &mut None);
     SHORT_WAIT.set(false);
     let mut tick_aux = TickAux {
+        fault_time_ns: None,
+        fault_preempt_pending: None,
         tick_pace: Default::default(),
         busy_watch: Default::default(),
         wake_pending: false,
@@ -6365,6 +6387,49 @@ fn startup_and_reload_use_the_board_limit_without_clock_tables() {
             assert_eq!((runtime_startup_pmu_volt_and_pmgr(io, target, true, &mut st, &mut Ok(())).0, io.set_rpcs.is_empty()), (ok, !ok), "{saved}/{live}/{lo}/{debt:?}");
             if let Some(d) = pending.filter(|_| !ok) { assert_eq!((io.registers.retained_gv100_pmu_volt(), pmu_exec_volt_set_strict(io, 0, d.target_uv), io.set_rpcs.is_empty()), (Some(d), (Err(pmu_fbq::INVALID_STATE), false, false), true)); }
             else { teardown_gv100_p0_and_volt(io, None, st.baseline.as_ref(), st.touched, st.pending_pmu_volt.as_ref(), st.pmu_volt_loaded); assert_eq!((io.registers.rail_uv(), io.registers.retained_gv100_pmu_volt()), (debt.map_or(live, |d| d.1), None)); }
+        });
+    }
+}
+
+#[test]
+fn runtime_fault_journals_p0_before_downclock_and_skips_the_governor() {
+    use nv_rs_core::fifo::{load::SCHEDULING_DISABLE, preempt::PREEMPT};
+
+    for (handoff, reserved) in [(false, true), (true, false), (true, true)] {
+        runtime_case(800_000, |io| {
+            rmapi_node::FAULT_HELD.set(handoff.then_some(false));
+            let mut run = started(io, 0);
+            let saved = run.p0_state.baseline.as_mut().unwrap();
+            saved.orig_ndiv = [160; 4];
+            let saved = *saved;
+            let initial_restore = run.p0_state.restore;
+            let voltage = (io.set_rpcs.len(), io.registers.pwm_writes);
+            let xbar = NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ;
+            let clocks = &mut io.registers.clocks;
+            clocks.extend((0..64).map(|i| (0x2_2700 + i * 4, 0)));
+            clocks.extend([
+                (0x2_2700, 0x12), // PTOP runlist 0
+                (SCHEDULING_DISABLE, 0),
+                (PREEMPT, 0),
+                (xbar, 160 << 4),
+                (GPC_REQUEST, 172 << 4),
+            ]);
+            io.registers.fault_reservation = Some(reserved);
+            run.tick_aux.fault_time_ns = Some(1);
+            for refuses_pause in [true, false] {
+                io.registers.fail_sched_pause = refuses_pause;
+                tick(io, &mut run);
+                let paused = handoff && !refuses_pause;
+                let lowered = paused && reserved;
+                assert_eq!(rmapi_node::sched_fault_held(0), handoff);
+                assert_eq!(io.registers.clocks[&SCHEDULING_DISABLE], u32::from(paused));
+                assert_eq!(io.registers.clocks[&PREEMPT], u32::from(handoff));
+                assert_eq!(io.registers.gpc_ndiv(), if lowered { 74 } else { 172 });
+                assert_eq!((io.registers.clocks[&xbar] >> 4) & 0x1ff, if lowered { 74 } else { 160 });
+                assert_eq!(io.registers.p0_journal, lowered.then_some(saved));
+                assert_eq!(run.p0_state.restore, lowered.then_some(saved).or(initial_restore));
+                assert_eq!((io.set_rpcs.len(), io.registers.pwm_writes), voltage);
+            }
         });
     }
 }

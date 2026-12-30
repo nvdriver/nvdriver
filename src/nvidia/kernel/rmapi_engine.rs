@@ -3926,7 +3926,7 @@ impl LiveEngine {
     }
 
     /// Returns `NV_PFIFO_SCHED_DISABLE` (`0x2630`) bits that must not be re-enabled by
-    /// RMAPI/RC/CE while an HBM pause or unknown-clock guard is active on this GPU.
+    /// RMAPI/RC/CE while a fault hold, HBM pause or unknown-clock guard is active on this GPU.
     /// All callers run under `nv_rs_rmapi_lock`.
     fn hbm_sched_held(&self) -> u32 {
         #[cfg(not(nv_rs_edu_guest))]
@@ -3961,7 +3961,12 @@ impl LiveEngine {
     fn clear_sched_disable_mask(&self, mask: u32) -> bool {
         let hbm_held = self.hbm_sched_held();
         let hbm_owned = self.hbm_sched_pause_owned();
-        let guard_only = mask & hbm_held & !hbm_owned;
+        #[cfg(not(nv_rs_edu_guest))]
+        let hbm_only = crate::rmapi_node::hbm_sched_non_fault_held_mask(self.gpu_id);
+        #[cfg(nv_rs_edu_guest)]
+        let hbm_only = hbm_held;
+        // A fault-only bit is released by the fault owner after retirement (SD-3224).
+        let guard_only = mask & hbm_only & !hbm_owned;
         let rc_pre_disabled =
             self.scrub_ce.pending_sched_restore_mask & self.scrub_ce.pending_sched_orig_mask;
         let handoff = guard_only & !rc_pre_disabled;
@@ -16801,6 +16806,10 @@ impl LiveEnginePool {
             && engine.has_retirement_work()
     }
 
+    pub(crate) fn has_runtime_or_recovery(&self, gpu_id: u32) -> bool {
+        self.by_gpu(gpu_id).is_some() || self.has_retained_recovery(gpu_id)
+    }
+
     pub(crate) fn has_retained_recovery(&self, gpu_id: u32) -> bool {
         self.engines.iter().any(|engine| Self::retains_recovery(engine, gpu_id))
     }
@@ -19759,7 +19768,7 @@ impl Engine for LiveEnginePool {
     }
 
     fn space_active(&self, gpu: u32, pdb_phys: u64, space_id: u64) -> bool {
-        if self.by_gpu(gpu).is_some() || self.has_retained_recovery(gpu) {
+        if self.has_runtime_or_recovery(gpu) {
             return true;
         }
         #[cfg(not(nv_rs_edu_guest))]
@@ -40141,9 +40150,12 @@ mod tests {
         assert!(slot.has_retirement_work());
         assert!(!slot.available());
 
+        assert!(pool.has_runtime_or_recovery(0x7777));
+        assert!(!pool.has_runtime_or_recovery(0x7778));
         // Once the deferred close retires `owner`, `on_irq_owner_closed` clears handles,
         // live lookup, and deferred GR-reset state and returns the inactive slot to `available()`.
         pool.on_irq_owner_closed(owner);
+        assert!(!pool.has_runtime_or_recovery(0x7777));
         let slot = &pool.engines[0];
         assert!(slot.irq_handle.is_null());
         assert!(lookup_live_irq_handle(0x7777).is_null());
@@ -41562,7 +41574,7 @@ mod tests {
     fn fault_hold_keeps_runlists_off_refuses_enable_and_clear_restores() {
         use crate::rmapi_node as rn;
         let (_lock, mock) = (rn::lock_test_engine_pool(), MockPraminGuard::install());
-        for (gpu, fault) in [(0x6100, false), (0x6200, true)] {
+        for (gpu, fault, hbm) in [(0x6100, false, true), (0x6200, true, false), (0x6400, true, true)] {
             let mut eng = LiveEngine::new();
             (eng.pci, eng.gpu_id) = (mock.pci(), gpu);
             mock.with(|m| m.sched_disabled = 1);
@@ -41579,15 +41591,23 @@ mod tests {
                     ),
                     status::INVALID_STATE
                 );
-            } else {
+            }
+            if hbm {
                 rn::set_hbm_sched_guard_mask(gpu, 1);
             }
+            let hbm_mask = u32::from(hbm);
             assert!(eng.clear_sched_disable_mask(1));
-            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu)), (1, 1));
+            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu)), (1, hbm_mask));
             crate::pmu_bringup::restore_hbm_pfifo_sched(&mut eng, mock.pci(), gpu, 3);
-            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu), eng.hbm_sched_held() != 0), (u32::from(fault), u32::from(fault), fault));
+            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu), eng.hbm_sched_held() != 0), (u32::from(fault), u32::from(fault) & hbm_mask, fault));
             if fault {
-                assert!(rn::clear_sched_fault_hold(gpu) && !rn::clear_sched_fault_hold(gpu) && !rn::sched_fault_held(gpu));
+                mock.with(|m| m.plain_regs.remove(&0x2_2700));
+                assert!(!rn::release_runtime_fault_hold(gpu, &mut eng));
+                assert!(rn::sched_fault_held(gpu));
+                assert_eq!(mock.with(|m| m.sched_disabled), 1);
+                mock.with(|m| m.plain_regs.insert(0x2_2700, 0x12)); // PTOP enum for runlist 0.
+                assert!(rn::release_runtime_fault_hold(gpu, &mut eng));
+                assert_eq!(eng.hbm_sched_held(), hbm_mask);
                 crate::pmu_bringup::restore_hbm_pfifo_sched(&mut eng, mock.pci(), gpu, 3);
                 assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu), eng.hbm_sched_held()), (0, 0, 0));
                 let dummy = Instance {

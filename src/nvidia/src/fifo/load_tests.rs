@@ -28,6 +28,7 @@ struct Model {
     /// The bus function at OBJBUS+220 runs `bus_stage::load_slot_220` instead
     /// of leaving the oracle's token.
     real_bus: bool,
+    inherited_mask: Option<u32>,
 }
 impl Model {
     fn new() -> Self {
@@ -39,6 +40,7 @@ impl Model {
             policy: None,
             events: Vec::new(),
             real_bus: false,
+            inherited_mask: None,
         }
     }
     fn pop(list: &mut Vec<u32>, default: u32) -> u32 {
@@ -61,6 +63,9 @@ impl RegisterIo for Model {
         Ok(value)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if self.inherited_mask.is_some() && offset == SCHEDULING_DISABLE {
+            self.reads.insert(offset, vec![value]);
+        }
         self.events.push(format!("w:{offset:x}:{value:x}"));
         Ok(())
     }
@@ -248,6 +253,10 @@ impl lpwr::Services for Model {
     }
 }
 impl Services for Model {
+    fn inherited_sched_mask(&self) -> u32 {
+        self.inherited_mask.unwrap_or(0)
+    }
+
     fn timeout_start(&mut self, microseconds: u32) -> Result<(), NvStatus> {
         self.events.push(format!("ts:{microseconds:x}:0"));
         Ok(())
@@ -350,7 +359,7 @@ struct Case {
 }
 
 /// Fields of an L or V row after the kind.
-fn case(records: &[EngineRecord], fields: &[&str]) -> Case {
+fn load_case(records: &[EngineRecord], fields: &[&str]) -> Case {
     let gpu = words(fields[3]);
     let lpwr = (fields[4] != "-").then(|| words(fields[4]));
     let config = words(fields[5]);
@@ -652,7 +661,7 @@ fn compare_original_fifo_load() {
                 assert_eq!(runlist_count(&records), Ok(13));
             }
             "L" | "V" => {
-                let mut case = case(&records, &fields);
+                let mut case = load_case(&records, &fields);
                 let (result, stored) = run(&records, &mut case);
                 let expected: Vec<u32> = words(fields[14]).iter().map(|v| *v as u32).collect();
                 let expected_events: Vec<&str> = fields[16].split(' ').collect();
@@ -706,6 +715,29 @@ fn compare_original_fifo_load() {
                             "line {}",
                             line + 1
                         );
+                    }
+                }
+                if line + 1 == 328 {
+                    for inherited in [0, 1, 8, 9, 0x1fff] {
+                        let mut held = load_case(&records, &fields);
+                        held.model.inherited_mask = Some(inherited);
+                        let expected_mask = 0x8000 | inherited;
+                        held.model
+                            .reads
+                            .insert(SCHEDULING_DISABLE, vec![expected_mask]);
+                        assert_eq!(run(&records, &mut held).0, result);
+                        assert_eq!(held.model.reads[&SCHEDULING_DISABLE], [expected_mask]);
+                        // This row has an early timeout override. All 15 disables must
+                        // precede the final timeout write, including with every list held.
+                        let events = &held.model.events;
+                        let timeout = events
+                            .iter()
+                            .rposition(|e| e.starts_with("w:2a0c:"))
+                            .unwrap();
+                        let sched_write = |e: &String| e.starts_with("w:2630:");
+                        let disables = events[..timeout].iter().filter(|e| sched_write(e)).count();
+                        let enables = events[timeout + 1..].iter().any(sched_write);
+                        assert_eq!((disables, enables), (15, inherited != 0x1fff));
                     }
                 }
                 counts[0] += 1;

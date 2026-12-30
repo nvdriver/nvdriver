@@ -39,10 +39,14 @@ class StartupBudgetTests(unittest.TestCase):
             "impl Start<'_> { fn run(&mut self, guard: &mut Registers, loaded: (), reload: ()) {",
             between("        if self.steps & STEP_FILLS", "\n}\n") + "\n}",
             "fn run_runtime_engines(io: &mut PmuIo, nvdec_wpr_addr: Option<u64>,"
-            " _: (), _: (), _: (), _: &mut ()) {",
+            " _: (), _: (), _: (), runtime_result: &mut Result<(), RuntimeHoldError>) {",
             runtime.split("let mut nvlink_ready", 1)[0],
-            between("let video_mask = runtime_video_mask", "\n    true\n}"),
-            "    steady_state(io); }",
+            "let (nvlink_ready, hbm_verified, fan_alive) = (false, true, true);",
+            between("let ce_ready = runtime_prepare_ce_and_video(", "let now =", runtime),
+            "    steady_state(io); } }",
+            "fn runtime_prepare_ce_and_video(io: &mut PmuIo, _: bool, skip_nvdec: bool,"
+            " _: bool, _: bool, runtime_result: &mut Result<(), RuntimeHoldError>) -> bool {",
+            between("let video_mask = runtime_video_mask", "\n}\n") + "\n}",
             "fn reset_budget(mut reset_io: &mut PmuIo, loaded: ()) -> bool {",
             between("*field!(reset_io, budget) = Some", "// Clear PFIFO TRIGGER"),
             "    fecs_ok }",
