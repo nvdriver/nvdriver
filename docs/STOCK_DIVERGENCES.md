@@ -5623,6 +5623,31 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`sampled_thermal_channel_mask`, `resolve_channel_offset_sw_fxp`).
 - **Status:** open.
 
+### SD-5059: PCIe GV100 publishes a worker-cached hotspot and a threshold-matched hwmon alarm
+
+- **Stock:** 580.178.04 routes `0x2080853b` through `_nv058639rm` to the thermal channel status path.
+  The VBIOS GPU_MAX channel on PCIe Quadro GV100 and Tesla V100 16 GiB selects thermal device 0,
+  provider 6. `_nv059303rm` decodes the signed, calibrated reading at `0x20478`. Stock's
+  `_nv059319rm`, `_nv059351rm` and `_nv059325rm` select enabled thermal event levels using
+  `0x20798` and `0x20780` and the event mask set by `_nv058847rm`.
+- **nvdriver:** the existing worker reads provider 6 once per tick. RM channel 1 takes its signed
+  24.8 result from a two-second cache. Hwmon serves the same sample as signed millidegrees Celsius
+  in `temp2_input` with label `hotspot`. `temp1_max_alarm` is read-only on the two PCIe profiles.
+  A sample requires a fresh activation policy in which event `0x0d` (THERMAL_1, trigger bit 6) is
+  the unique minimum behind `temp1_max`. A disabled comparator yields 0. Cold, failed, expired,
+  halted or retired cache samples yield `ENODATA` in hwmon. An unavailable hotspot is omitted from
+  the RM result mask. The dedicated shutdown threshold and HBM2 have no verified corresponding
+  comparator readout, so `temp1_crit_alarm` and `temp3_crit` are absent.
+- **Why:** the worker avoids synchronous device access from sysfs and reuses one TSENSE sample for RM.
+  It reads only the enable and non-clearing level words for the alarm. Interrupt pending at
+  `0x2078c` is outside this sampling path.
+- **Stock's likely reason:** the thermal objects support other sensor providers and PMU-managed
+  status and event delivery, including consumers of the interrupt acknowledgment path.
+- **Suspect it when:** channel 1 is missing immediately after activation or a PMU halt, or
+  `temp1_max_alarm` remains unavailable on a board whose minimum slowdown threshold is elsewhere.
+- **Code:** `pmu_bringup.rs`, `rmapi_node.rs`, `nvml_ctrl.rs` (`thermal_channel_status_gv100`),
+  and `hwmon_adapter.c`. **Status:** open.
+
 ### SD-250: R620's `FB_GET_REMAPPED_BANKS` on 580 GSP-RM is NOT_SUPPORTED on every GPU
 - **Stock:** 620.85.02 exports `0x20801361` as `NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS` (8,208 B, flags 0x58:
   NON_PRIVILEGED, ROUTE_TO_PHYSICAL; `g_subdevice_nvoc.c:10622-10635`) and CPU-RM sends it to 620 GSP-RM. Its handler

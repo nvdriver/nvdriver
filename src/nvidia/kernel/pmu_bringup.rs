@@ -5119,6 +5119,13 @@ fn run_runtime_engines(
                                         &mut p0_state.pmu_volt_loaded,
                                         tick_aux,
                                     );
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    {
+                                        let halted = with_parts_transport(
+                                            parts_ptr, pmu_fbq::Transport::is_falcon_halted,
+                                        );
+                                        runtime_gv100_thermal_status(regs, this_gpu_id, !halted);
+                                    }
                                     // SAFETY: `regs` retains the live PCI handle. Parked ticks
                                     // use trylock so an RM ioctl waiting for this worker can proceed.
                                     unsafe {
@@ -5302,6 +5309,8 @@ struct TickAux {
 enum HwmonChannel {
     Hbm,
     Die,
+    Hotspot,
+    MaxAlarm,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5320,7 +5329,7 @@ impl HwmonChannel {
 fn runtime_hwmon_die_temperature(regs: &mut LockedGpuRegisters, gpu_id: u32) {
     use nv_rs_core::gpu::{
         hwmon_telemetry::fxp24_8_to_millic,
-        thermal_power::{DieSensor, NV_THERM_TEMP1_SENSOR_TSENSE_BASE},
+        thermal_power::gv100_tsense,
     };
 
     let acquisition = nv_rs_hwmon_worker_begin(gpu_id, HwmonChannel::Die);
@@ -5328,12 +5337,40 @@ fn runtime_hwmon_die_temperature(regs: &mut LockedGpuRegisters, gpu_id: u32) {
         return;
     }
     let acquired_ns = crate::clock::LinuxClock.monotonic_ns();
-    let temp_mc = regs
-        .read32(NV_THERM_TEMP1_SENSOR_TSENSE_BASE + 5 * 4)
-        .ok()
-        .and_then(|raw| DieSensor::Indexed.decode(raw))
+    let temp_mc = gv100_tsense(5, |offset| regs.read32(offset).ok())
         .map(|temp| fxp24_8_to_millic(temp.0));
     HwmonChannel::Die.publish(gpu_id, acquisition, acquired_ns, temp_mc);
+}
+
+/// Sample GPU_MAX and the threshold-matched comparator on the existing worker tick.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_gv100_thermal_status(regs: &mut LockedGpuRegisters, gpu_id: u32, live: bool) {
+    use nv_rs_core::{
+        gpu::{hwmon_telemetry::fxp24_8_to_millic, thermal_power::gv100_tsense},
+        rmapi::nvml_ctrl::{is_qualified_pcie_gv100, gv100_thermal1_alarm},
+    };
+
+    let live = match regs.device_id() {
+        Ok(device) if is_qualified_pcie_gv100(device) => live && !regs.suspending(),
+        Ok(_) => return,
+        Err(_) => false,
+    };
+    // Unlike the hwmon-only die sample, GPU_MAX also feeds RM without hwmon
+    // admission. Date this acquisition separately, including on a late PMU halt.
+    let hotspot_id = nv_rs_hwmon_worker_begin(gpu_id, HwmonChannel::Hotspot);
+    let alarm_id = nv_rs_hwmon_worker_begin(gpu_id, HwmonChannel::MaxAlarm);
+    let acquired_ns = crate::clock::LinuxClock.monotonic_ns();
+    // Provider 6 already includes hardware calibration. The ROM channel is identity-scaled.
+    let hotspot = live.then(|| gv100_tsense(6, |offset| regs.read32(offset).ok())).flatten();
+    crate::rmapi_node::set_live_gv100_hotspot(gpu_id, acquired_ns, hotspot);
+    let alarm = (live && alarm_id != 0)
+        .then(|| gv100_thermal1_alarm(|offset| regs.read32(offset as u32).ok()))
+        .flatten();
+    HwmonChannel::Hotspot.publish(
+        gpu_id, hotspot_id, acquired_ns, hotspot.map(|temp| fxp24_8_to_millic(temp.0)),
+    );
+    HwmonChannel::MaxAlarm.publish(gpu_id, alarm_id, acquired_ns, alarm);
 }
 
 /// Reads and publishes the temperature of the HBM2. stock divergence SD-230: from the CPU.
@@ -5409,6 +5446,8 @@ fn runtime_init_tick_aux(
     let live_volt_uv = live_volt_uv.filter(|_| !field!(io, transport).has_failed());
     let init_power_ns = crate::clock::LinuxClock.monotonic_ns();
     runtime_hwmon_die_temperature(io.registers, init_gpu_id);
+    let halted = field!(io, transport).is_falcon_halted();
+    runtime_gv100_thermal_status(io.registers, init_gpu_id, !halted);
     // SAFETY: Startup holds the RM API lock before parking, and io retains the live PCI handle.
     unsafe {
         crate::rmapi_node::update_live_telemetry(

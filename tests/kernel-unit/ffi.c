@@ -873,6 +873,11 @@ void nv_rs_hwmon_worker_update(u32 gpu_id, u32 channel,
     (void)gpu_id; (void)channel; (void)acquisition; (void)acquired_ns; (void)valid; (void)value;
 }
 
+void nv_rs_hwmon_publish_gv100_thermal_limits(void *pci, int32_t max_mc, int32_t crit_mc, bool thermal1_sets_max)
+{
+    (void)pci; (void)max_mc; (void)crit_mc; (void)thermal1_sets_max;
+}
+
 struct nv_rs_hwmon_sample_head {
     u32 valid_mask;
     int32_t temp_mc;

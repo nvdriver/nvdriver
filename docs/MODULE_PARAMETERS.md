@@ -111,6 +111,20 @@ The GDDR5X VRAM gate records the available raw filenames in `hwmon_before` and `
 power observation at or below 2 kW, a positive reported cap, and the existing thermal comparison. An expired,
 unreadable, or malformed `power1_input` fails that check when the attribute exists.
 
+On Quadro GV100 and Tesla V100 PCIe 16 GiB, `temp1_max` and `temp1_crit` report the board's
+slowdown and shutdown thresholds in millidegrees Celsius on the average die temperature scale.
+The worker publishes both from the validated VBIOS policy and event registers read during activation.
+Reads use the saved limits for that runtime at either polling setting. The files return `ENODATA`
+until a valid pair is published and after the worker retires or the device is lost.
+
+On those boards, `temp2_input` reports the calibrated maximum GPU temperature in millidegrees
+Celsius and `temp2_label` reads `hotspot`. The runtime worker reads TSENSE provider 6 once per tick.
+`temp1_max_alarm` reads the enabled THERMAL_1 comparator level when that event supplies the unique
+minimum behind `temp1_max`. It returns 0 for a clear or disabled comparator. Both channels
+read from the worker cache and return `ENODATA` when their samples are unavailable. The board
+profiles have no verified status for the dedicated shutdown or HBM2 critical threshold, so
+`temp1_crit_alarm` and `temp3_crit` are absent.
+
 ```sh
 # Tune GV100 GPC NAFLL clock live (takes effect within 1 s, no reload)
 echo 160 | sudo tee /sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv   # 1200 MHz

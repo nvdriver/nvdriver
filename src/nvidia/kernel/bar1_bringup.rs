@@ -56,6 +56,7 @@ use nv_rs_core::{
     },
 };
 
+// SAFETY: The declarations match the PCI, runtime and hwmon C adapters.
 unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
@@ -66,6 +67,10 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_hwmon_publish_gv100_thermal_limits(
+        pci: *mut c_void, max_mc: i32, crit_mc: i32, thermal1_sets_max: bool,
+    );
     fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
     fn nv_rs_runtime_hshub_get_args(pci: *mut c_void, out_cfg4: *mut u32);
     fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
@@ -1383,12 +1388,21 @@ pub(crate) fn run_runtime_hold(
         } else {
             startup
         };
-        let startup = startup.and_then(|()| {
+        let startup = startup.and_then(|mut limits| {
             // SAFETY: `pci` is a live `nv_rs_pci` token owned by `guard`, and `cfg` is a valid
             // 4-element `[u32; 4]` out-buffer for `nv_rs_runtime_hshub_get_args`.
+            // Only this worker holds the limits, and the owner joins it before restarting.
             unsafe {
                 loop {
-                    match nv_rs_runtime_park_wait(pci) {
+                    let event = nv_rs_runtime_park_wait(pci);
+                    if event > 0
+                        && let Some(limits) = limits.take()
+                    {
+                        nv_rs_hwmon_publish_gv100_thermal_limits(
+                            pci, limits.max_mc, limits.crit_mc, limits.thermal1_sets_max,
+                        );
+                    }
+                    match event {
                         0 => break Ok(()),
                         error if error < 0 => break Err(error),
                         1 => {
