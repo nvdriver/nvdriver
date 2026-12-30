@@ -44,12 +44,16 @@ class ReviewRegressionTests(unittest.TestCase):
  def test_failed_build_removes_only_its_baseline_worktree(self):
   def record_git(cmd, **kwargs):
    if cmd[2] == 'add':
-    (Path(cmd[4]) / 'src/nvidia').mkdir(parents=True)
+    (Path(cmd[4]) / mod.SRC).parent.mkdir(parents=True)
+    (Path(cmd[4]) / mod.SRC).write_bytes(b'source\n')
+
+  def record_check_output(cmd, **kwargs):
+   return b'source\n' if cmd[0] == 'git' and cmd[1] == 'show' else 'base'
 
   with (
    patch.object(sys, 'argv', ['bench_mmu_arena_zero.py', 'HEAD']),
    patch.object(mod.os, 'sched_getaffinity', create=True, return_value={0}),
-   patch.object(mod.subprocess, 'check_output', return_value='base'),
+   patch.object(mod.subprocess, 'check_output', side_effect=record_check_output),
    patch.object(mod, 'run_process_group', side_effect=record_git) as git,
    patch.object(mod, '_run_cargo_build', side_effect=RuntimeError('test build failure')),
    self.assertRaisesRegex(RuntimeError, 'test build failure'),
@@ -268,6 +272,14 @@ worker.wait()
        os.kill(pid,signal.SIGKILL)
       except ProcessLookupError:
        pass
+ def test_source_mismatch_is_rejected(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)
+   (root/mod.SRC).parent.mkdir(parents=True)
+   (root/mod.SRC).write_bytes(b'modified\n')
+   with patch.object(mod.subprocess,'check_output',return_value=b'pinned\n'):
+    with self.assertRaisesRegex(ValueError,'differs from HEAD'):
+     mod.verify_source(root,'HEAD')
  def test_counts(self):
   self.assertEqual(mod.validated_counts({(64,4096,1)}),(64,4096,1))
   for counts in [set(),{(1,1,1),(2,1,1)}]:
