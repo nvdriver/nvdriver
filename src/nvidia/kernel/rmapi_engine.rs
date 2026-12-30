@@ -22,7 +22,7 @@ use nv_rs_core::gpu::gv100_irq_service::{
     ServiceOutcome, StormGuardedServicer, GV100_HUB_NON_REPLAYABLE_INTR_MASK, GV100_LIVE_IRQ_MASK,
     PFB_NISO_INTR, PFB_NISO_INTR_EN_CLEAR, PFB_NISO_INTR_EN_SET, PFIFO_INTR_0_PBDMA_INTR,
     PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT, PMC_BIT_HUB, PMC_BIT_PFIFO,
-    PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_CLEAR_0, PMC_INTR_EN_SET_0,
+    PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_1, PMC_INTR_EN_CLEAR_0, PMC_INTR_EN_SET_0,
     XID_FIFO_CTXSW_TIMEOUT, XID_MMU_FAULT, XID_PBDMA_ERROR, XID_PBDMA_PUSHBUFFER_CRC_MISMATCH,
     XVE_EOI,
 };
@@ -3773,8 +3773,26 @@ impl LiveEngine {
         self.disarm_pgraph_irq_inner(true)
     }
 
+    fn mask_pmc_for_disarm(&mut self) -> Result<(), NvStatus> {
+        if !matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
+            return StormGuardedServicer::mask_all(self);
+        }
+        // Maxwell has three writable NV_PMC_INTR_EN registers. Pascal introduced
+        // the clear aliases and moved Maxwell's read-only NV_PMC_INTR_FBPA at 0x180.
+        const MAXWELL_INTR_ENABLE: [u32; 3] = [PMC_INTR_EN_0, PMC_INTR_EN_1, 0x148];
+        for reg in MAXWELL_INTR_ENABLE {
+            self.write32(reg, 0)?;
+        }
+        for reg in MAXWELL_INTR_ENABLE {
+            if self.read32(reg)? != 0 {
+                return Err(status::INVALID_STATE);
+            }
+        }
+        Ok(())
+    }
+
     /// If `handle` has an uncleared all-bank PMC fail-closed latch on a live GPU,
-    /// re-verifies all PMC banks are masked via `StormGuardedServicer::mask_all`,
+    /// re-verifies all PMC banks are masked
     /// and clears `all_bank_fail_closed` only once masking is confirmed (leaving
     /// `handle` fail-closed and returning `false` otherwise).
     pub(crate) fn recover_all_bank_fail_closed(&mut self, handle: *mut c_void) -> bool {
@@ -3783,7 +3801,7 @@ impl LiveEngine {
         if !latched || self.pci.is_null() || pci_is_removed(self.pci) {
             return true;
         }
-        if StormGuardedServicer::mask_all(self).is_err() && !pci_is_removed(self.pci) {
+        if self.mask_pmc_for_disarm().is_err() && !pci_is_removed(self.pci) {
             self.fail_closed_cold_owner_if_present(handle);
             return false;
         }
@@ -3847,7 +3865,7 @@ impl LiveEngine {
         if (was_armed || self.aer_irq_mask_pending)
             && !self.pci.is_null()
             && !pci_is_removed(self.pci)
-            && StormGuardedServicer::mask_all(self).is_err()
+            && self.mask_pmc_for_disarm().is_err()
             && !pci_is_removed(self.pci)
         {
             self.fail_closed_cold_owner_if_present(handle);
@@ -20918,7 +20936,10 @@ mod tests {
             let mut state = m.borrow_mut();
             let p = state.as_mut()?;
             if let Some(trace) = p.aer_bus_master_trace.as_mut()
-                && matches!(offset, RUNLIST_PREEMPT_REG | MMU_INVALIDATE_REG | 0x180 | 0x184 | 0x100e48)
+                && matches!(
+                    offset,
+                    RUNLIST_PREEMPT_REG | MMU_INVALIDATE_REG | 0x140 | 0x144 | 0x148 | 0x180 | 0x184 | 0x100e48
+                )
             {
                 let mut command = 0;
                 // SAFETY: The mock token belongs to a live test PCI lease and command is a u32 out-value.
@@ -21999,6 +22020,20 @@ mod tests {
                 m.aer_mmio_blocked = false;
                 m.require_sysmem_flush = true;
                 m.aer_bus_master_trace = Some(Vec::new());
+                m.plain_regs.extend([(0x140, 1), (0x144, 2), (0x148, 3)]);
+                m.latching_regs.extend([0x140, 0x144]);
+            });
+            // Bank 2 still reads enabled after the write, so keep the flush window closed.
+            assert!(!pool.retry_retained_recovery(gpu, pci, generation, true));
+            assert!(pool.engines[0].aer_flush.is_none());
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(0));
+            mock.with(|m| {
+                let trace = m.aer_bus_master_trace.as_ref().unwrap();
+                assert!(!trace.iter().any(|&(_, master)| master));
+                assert!(m.tlb_commands.is_empty());
+                assert_eq!(m.sysmem_flush_addr, 0);
+                assert_eq!(m.plain_regs[&0x148], 3);
+                m.latching_regs.push(0x148);
             });
             crate::bar1_bringup::set_fail_bus_master_disable_after_clear_for_test(true);
             assert!(!pool.retry_retained_recovery(gpu, pci, generation, true));
@@ -22006,6 +22041,15 @@ mod tests {
             mock.with(|m| {
                 assert_ne!(m.sysmem_flush_addr, 0);
                 assert!(m.tlb_flushes > 0);
+                let trace = m.aer_bus_master_trace.as_ref().unwrap();
+                let first_flush = trace.iter().position(|op| *op == (MMU_INVALIDATE_REG, true)).unwrap();
+                for reg in [0x140, 0x144, 0x148] {
+                    let last_write = trace.iter().rposition(|&(offset, _)| offset == reg).unwrap();
+                    assert_eq!(trace[last_write], (reg, false));
+                    assert!(last_write < first_flush);
+                    assert_eq!(m.plain_regs[&reg], 0);
+                }
+                assert!(!trace.iter().any(|&(offset, _)| matches!(offset, 0x180 | 0x184)));
             });
             assert!(pool.engines[0].aer_flush.is_some());
             assert_eq!(pool.retirement_pending_gpu_at(0), gpu);
@@ -41536,7 +41580,6 @@ mod tests {
     #[test]
     fn frozen_aer_slot_reset_closes_cold_irq_and_masks_both_pmc_banks() {
         use crate::{irq, rmapi_node as rn};
-        use nv_rs_core::gpu::gv100_irq_service::PMC_INTR_EN_1;
 
         let _pool = rn::lock_test_engine_pool();
         let _time = HostTimeStopped::new();

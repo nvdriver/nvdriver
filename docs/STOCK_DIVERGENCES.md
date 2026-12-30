@@ -38,8 +38,9 @@ Existing entries keep their original numbers.
   including on Maxwell and Pascal engines without a deferred BAR1 hold. AER admission and suspend
   DMA revocation stay in force. Bus Master is disabled and drained before the flush page is released
   or PCI recovery restores normal DMA. If the drain fails, the engine keeps the flush page pinned.
-  Slot reset drains deferred cold IRQ closes and verifies both PMC interrupt enable banks
-  before releasing the retained engine.
+  Slot reset drains deferred cold IRQ closes and verifies the PMC interrupt masks before opening
+  the flush window. Maxwell clears its three interrupt enable registers directly. Pascal and
+  GV100 use the clear aliases for the stall and non-stall banks.
   The post-reset RM lock wait is bounded. Confirmed retirement releases retained eviction
   reservations, revokes suspended static BAR1 DMA-BUFs before resume permits access again,
   and triggers reclamation of retired UVM backing.
