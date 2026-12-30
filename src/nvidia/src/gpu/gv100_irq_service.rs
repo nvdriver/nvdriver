@@ -2688,6 +2688,35 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    struct PriSeqIo(std::collections::VecDeque<u32>);
+
+    impl RegisterIo for PriSeqIo {
+        fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+            Ok(self.0.pop_front().unwrap_or(0))
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_pri_retry_recovers_on_second_read_and_reports_persistent_fault() {
+        let mut faulted = false;
+        let mut io = PriSeqIo([0xbadf_1200, 0x1234_5678].into());
+        assert_eq!(read_pri_retry(&mut io, PGRAPH_INTR, &mut faulted), Ok(0x1234_5678));
+        assert!(faulted);
+
+        let mut faulted = false;
+        let mut io = PriSeqIo([0xbadf_1200, 0xbadf_1200].into());
+        assert_eq!(read_pri_retry(&mut io, PGRAPH_INTR, &mut faulted), Ok(0xbadf_1200));
+        assert!(faulted);
+
+        let mut faulted = false;
+        let mut io = PriSeqIo([0x0000_0040].into());
+        assert_eq!(read_pri_retry(&mut io, PGRAPH_INTR, &mut faulted), Ok(0x40));
+        assert!(!faulted);
+    }
+
     struct FakeGpu {
         regs: BTreeMap<u32, u32>,
         stuck_pmc: u32,

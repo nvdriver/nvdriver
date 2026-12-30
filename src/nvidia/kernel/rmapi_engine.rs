@@ -953,6 +953,10 @@ impl LiveIrqContext {
     }
 
     fn program_stall_locked(&self, pci: *mut c_void, healthy: u32) -> i32 {
+        // Nothing healthy and no PGRAPH clear owed: return before touching hardware, as before.
+        if healthy == 0 && !self.pgraph_clear_owed.load(Ordering::Acquire) {
+            return -5;
+        }
         self.armed.store(healthy != 0, Ordering::SeqCst);
         if healthy != 0 && Self::enable_managed_stall_locked(pci, healthy).is_ok() {
             return 0;
@@ -1551,7 +1555,6 @@ pub(crate) unsafe fn rearm_irq_handle(handle: *mut c_void) -> i32 {
     if rc == 0 || rc == IRQ_ARM_PARTIAL {
         set_irq_handle_quiesced(handle, false);
     }
-    if rc == IRQ_ARM_PARTIAL { defer_partial_stall_arm(handle); }
     rc
 }
 
@@ -3454,9 +3457,12 @@ impl LiveEngine {
         };
         let mut batch = follow_up;
         let mut drained = run(self, &mut servicer, outcome, &mut batch);
+        // One PFIFO quarantine pass, as the old fallback did; a repeated PFIFO report then ends the loop.
+        let mut pfifo_fallback = true;
         loop {
             match outcome.error_source_mask {
-                PMC_BIT_PFIFO if !drained => {
+                PMC_BIT_PFIFO if !drained && pfifo_fallback => {
+                    pfifo_fallback = false;
                     servicer.active_mask &= !PMC_BIT_PFIFO;
                     servicer.stuck_mask |= PMC_BIT_PFIFO;
                 }
