@@ -13400,8 +13400,10 @@ impl LiveEngine {
         };
         self.active = false;
         self.retirement_pending = false;
-        self.signed_gr = false;
         if quiesced {
+            // Only a quiesced GR keeps no golden image to run channels on; an unconfirmed one keeps
+            // its signed state, so a retry still takes the GP100 reset fallbacks.
+            self.signed_gr = false;
             self.gr_ctx_vram = 0;
             self.gr_golden_ready = false;
             self.shared_globals_retained_in_default = false;
@@ -14458,6 +14460,7 @@ impl LiveEngine {
     }
 
     /// Whether channels run on a GP100 whose FECS and GPCCS this driver started.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn has_signed_gr(&self) -> bool {
         self.signed_gr
     }
@@ -38670,13 +38673,13 @@ mod tests {
     #[test]
     fn pascal_userd_bar1_clean_refusal_continues_in_degraded_mode_on_probed_and_unprobed() {
         let mock = MockPraminGuard::install();
-        let gp106 = legacy_hal::chip::profile_for_chip(ChipId::Gp106);
+        let gp104 = legacy_hal::chip::profile_for_chip(ChipId::Gp104);
         let mut eng = LiveEngine::new();
         // With PFIFO bit cleared in mock `PMC_ENABLE` (`0`), `init_pascal_userd_bar1`
         // refuses cleanly (`-95`, `has_pascal_userd_bar1() == false`): probed activation
         // must carry on in degraded mode (matching master) rather than aborting runtime.
         assert_eq!(
-            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true, None),
+            eng.activate_legacy(72, mock.pci(), gp104, 0x1000, 0x1_8000_0000, true, None),
             Ok(())
         );
         assert!(eng.active);
@@ -38687,7 +38690,7 @@ mod tests {
 
         // Unprobed / `< 256 MiB`-clamped admission also explicitly marks degraded driver-USERD mode.
         assert_eq!(
-            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false, None),
+            eng.activate_legacy(72, mock.pci(), gp104, 0x1000, 0x1_8000_0000, false, None),
             Ok(())
         );
         assert!(eng.active);
@@ -38698,7 +38701,7 @@ mod tests {
 
     #[test]
     fn activate_legacy_rolls_back_partial_pascal_bar1_modification() {
-        let gp106 = legacy_hal::chip::profile_for_chip(ChipId::Gp106);
+        let gp104 = legacy_hal::chip::profile_for_chip(ChipId::Gp104);
 
         // Case 1: `bind_pascal_userd_bar1` writes `BAR1_BLOCK` (0x1704) and then fails
         // TLB invalidation; rollback restores `BAR1_BLOCK` to 0 and activation continues
@@ -38714,7 +38717,7 @@ mod tests {
             });
             let mut eng = LiveEngine::new();
             assert_eq!(
-                eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true, None),
+                eng.activate_legacy(72, mock.pci(), gp104, 0x1000, 0x1_8000_0000, true, None),
                 Ok(())
             );
             assert!(eng.active);
@@ -38755,7 +38758,7 @@ mod tests {
             });
             let mut eng = LiveEngine::new();
             assert_eq!(
-                eng.activate_legacy(73, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true, None),
+                eng.activate_legacy(73, mock.pci(), gp104, 0x1000, 0x1_8000_0000, true, None),
                 Err(-5)
             );
             assert!(!eng.active);
@@ -38775,19 +38778,19 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
-    fn gp106_startup_failed_bar1_rollback_preserves_quarantine_until_explicit_recovery() {
+    fn gp104_startup_failed_bar1_rollback_preserves_quarantine_until_explicit_recovery() {
         const GPU: u32 = 76;
         let mock = MockPraminGuard::install();
-        let gp106 = legacy_hal::chip::profile_for_chip(ChipId::Gp106);
+        let gp104 = legacy_hal::chip::profile_for_chip(ChipId::Gp104);
         let mut pool = LiveEnginePool::new();
         {
-            // Simulate a GP106 startup attempt that programmed `BAR1_BLOCK` and then hit an
+            // Simulate a GP104 startup attempt that programmed `BAR1_BLOCK` and then hit an
             // activation error whose rollback `restore_pascal_userd_bar1()` write also failed.
             let eng = &mut pool.engines[0];
             eng.gpu_id = GPU;
             eng.pci = mock.pci();
             eng.pci_generation = 1;
-            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
             eng.pascal_userd_bar1 = Some(PascalUserdBar1 {
                 data: 0x4000,
                 bytes: 0x10_0000,
@@ -38811,7 +38814,7 @@ mod tests {
         // rewrite `BAR1_BLOCK` and preserves the `-EBUSY` quarantine while hardware remains modified.
         mock.with(|m| m.fail_bar1_write = false);
         assert_eq!(
-            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false, None),
+            pool.activate_legacy(GPU, mock.pci(), gp104, 0x1000, 0x1_8000_0000, false, None),
             Err(-16)
         );
         assert_eq!(mock.with(|m| m.bar1_block), 0x8000_0008);
@@ -38826,7 +38829,7 @@ mod tests {
         assert_eq!(mock.with(|m| m.bar1_block), 0);
         assert!(!pool.has_retained_recovery(GPU));
         assert_eq!(
-            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false, None),
+            pool.activate_legacy(GPU, mock.pci(), gp104, 0x1000, 0x1_8000_0000, false, None),
             Ok(())
         );
         pool.clear_and_free();
