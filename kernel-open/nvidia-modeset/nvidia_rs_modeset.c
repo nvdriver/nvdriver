@@ -3205,9 +3205,44 @@ static bool kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu,
 
 		st = kms_rm_free_status(h_client, 0, h_client);
 		if (st == 0U || st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
+			u32 rel_gpu = target->gpu_id;
+
 			if (match_client != 0U && h_client == match_client)
 				match_confirmed = true;
 			kms_retained_session_release(target);
+			/* One confirmed destroy covers the whole client: any
+			 * OTHER record of this GPU/client releases from this same
+			 * confirmation, because a second RM free of the destroyed
+			 * handle answers INVALID_OBJECT_HANDLE (0x33) and would
+			 * leave that record pinned until a firmware-stop
+			 * verdict. */
+			for (;;) {
+				struct nv_rs_kms_retained_session *dup = NULL;
+				unsigned long dup_flags;
+
+				mutex_lock(&nv_rs_kms_lock);
+				list_for_each_entry(s, &nv_rs_retained_session_list,
+						    link) {
+					if (s->gpu_id == rel_gpu &&
+					    s->h_client == h_client && !s->retiring) {
+						dup = s;
+						break;
+					}
+				}
+				if (dup) {
+					dup->retiring = true;
+					spin_lock_irqsave(&nv_rs_kms_closing_lock,
+							  dup_flags);
+					list_add_tail(&dup->retiring_link,
+						      &nv_rs_kms_retiring_sessions);
+					spin_unlock_irqrestore(&nv_rs_kms_closing_lock,
+							       dup_flags);
+				}
+				mutex_unlock(&nv_rs_kms_lock);
+				if (!dup)
+					break;
+				kms_retained_session_release(dup);
+			}
 		} else {
 			unsigned long flags;
 
@@ -4750,6 +4785,8 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 				pr_warn("nvidia_rs_modeset: root RM FREE failed for client 0x%x; retaining channel DMA and unquiesced DSC mask 0x%x\n",
 					effective_client, unquiesced_mask);
 				if (ret) {
+					bool confirmed_meanwhile = false;
+
 					INIT_LIST_HEAD(&ret->link);
 					INIT_LIST_HEAD(&ret->retiring_link);
 					INIT_LIST_HEAD(&ret->retained_mem_list);
@@ -4785,8 +4822,42 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 						       sizeof(dev->win_pb[i]));
 					}
 					mutex_lock(&nv_rs_kms_lock);
-					list_add_tail(&ret->link, &nv_rs_retained_session_list);
+					/* The confirmation recheck and the publication
+					 * decision share this lock section: a retirement
+					 * that confirmed the client's destruction between
+					 * the recheck above and this point has cleared
+					 * unconfirmed_client_on_remove, and a destroyed
+					 * client must not be re-parked into a new record
+					 * (its free would answer INVALID_OBJECT_HANDLE
+					 * and the record would pin these resources until
+					 * a firmware-stop verdict). */
+					if (h_client == 0U &&
+					    dev->unconfirmed_client_on_remove == 0U) {
+						confirmed_meanwhile = true;
+					} else {
+						list_add_tail(&ret->link, &nv_rs_retained_session_list);
+					}
 					mutex_unlock(&nv_rs_kms_lock);
+					if (confirmed_meanwhile) {
+						u32 skip_gpu = ret->gpu_id;
+						u32 skip_client = ret->h_client;
+
+						ret->remove_dev = NULL;
+						if (ret->core_pb.os_handle)
+							nv_rs_modeset_dma_free(&ret->core_pb);
+						for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+							if (ret->crc_notifier_buf[i].os_handle)
+								nv_rs_modeset_dma_free(
+									&ret->crc_notifier_buf[i]);
+							if (ret->win_pb[i].os_handle)
+								nv_rs_modeset_dma_free(&ret->win_pb[i]);
+						}
+						kms_release_retained_mem_list(&ret->retained_mem_list,
+									      skip_gpu);
+						nv_rs_modeset_dma_release_client(skip_gpu,
+										 skip_client);
+						kfree(ret);
+					}
 				}
 			}
 			dev->dsc_teardown_sink_mask = 0U;
