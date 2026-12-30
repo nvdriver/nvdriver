@@ -1054,6 +1054,17 @@ impl ReplayableFaultRing {
         let mut cancelled = 0u32;
         let mut first_cancelled = None;
         if self.pending_cancel_global {
+            // `REPLAY_CANCEL_GLOBAL` names no fault: it ends every waiting access, the carried
+            // ones included. A flush that fetches nothing still owes the drain — hand the held-back
+            // identities to the recovery queue before the cancel goes out, so an access it ends has
+            // its identity queued, and count them with the queue it delivers (the ready prefix was
+            // delivered by an earlier cancel and is not counted again). The pass that fetches
+            // already drained the carry, so this is a no-op there.
+            if self.carried_len > 0 {
+                self.drain_carried_to_queue();
+                let covered = self.cancelled_len.saturating_sub(self.cancelled_ready_len);
+                self.pending_cancel_count = self.pending_cancel_count.max(u32::from(covered));
+            }
             issue_mmu_invalidate(io, None, ReplayType::CancelGlobal)?;
             let queued = usize::from(self.cancelled_len);
             self.acked_cancel = Some(AckedCancel {
@@ -2985,6 +2996,94 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out.cancelled, 1);
+    }
+
+    /// A global cancel an earlier timeout retained still owes its `REPLAY_CANCEL_GLOBAL`, which ends
+    /// every waiting access, the carried ones included. A pass with no new cancel of its own must
+    /// still drain the carry into the recovery queue before the retained cancel goes out, or the
+    /// carried identities end without their identities queued.
+    #[test]
+    fn a_retained_global_cancel_drains_the_carry() {
+        let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let more = make_pkt(0x3_fbfd_c000, 0xdead_beef_1000, 2, 0, true);
+        let unread = make_pkt(0x3_fbfd_d000, 0xdead_beef_2000, 2, 0, true);
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 3,
+            refaults_each: 0,
+            put_mod: 0,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        // An earlier global cancel timed out before its flush: the retained flag still owes it.
+        ring_state.pending_cancel_global = true;
+        // The first fetch reads `bad`; the confirming fetch, capped at two, reads `bad` and `more`
+        // again and leaves `unread` in the ring, so both are carried and the carry grew without
+        // filling. No fatal fault is in the batch: the pass owes no new cancel of its own.
+        let mut buf = [[0u32; 8]; 8];
+        buf[..4].copy_from_slice(&[bad, bad, more, unread]);
+        gpu.inner.put = 1;
+        let mut scratch = [CoalescedFault::empty(); 2];
+        let out = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                false,
+            )
+            .unwrap();
+        // The retained cancel goes out and ends the carried accesses, so both identities are in
+        // the recovery queue when it does, and the count is the queue it delivers.
+        assert!(gpu.inner.writes.contains(&CANCEL_GLOBAL));
+        assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
+        assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_c000));
+        assert_eq!(out.cancelled, 2);
+    }
+
+    /// The carry-aware count is the newly covered work, not the whole queue: identities an earlier
+    /// cancel already completed (ready in the queue, not yet delivered) are not counted again in
+    /// this pass's summary, which the engine aggregates into its total.
+    #[test]
+    fn the_carry_aware_count_excludes_already_ready_identities() {
+        let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let more = make_pkt(0x3_fbfd_c000, 0xdead_beef_1000, 2, 0, true);
+        let unread = make_pkt(0x3_fbfd_d000, 0xdead_beef_2000, 2, 0, true);
+        let fatal = make_pkt(0x3_fbfd_8000, 0x7f00_0000_0000, 3, 0, true);
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 3,
+            refaults_each: 0,
+            put_mod: 0,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        // One identity an earlier global cancel already completed: ready in the queue, not yet
+        // delivered. The pass below adds the fatal fault and drains the two carried identities.
+        let mut earlier = CoalescedFault::empty();
+        earlier.inst_ptr = 0x1000;
+        assert!(ring_state.enqueue_cancelled(&earlier));
+        ring_state.cancelled_ready_len = 1;
+        let mut buf = [[0u32; 8]; 8];
+        buf[..5].copy_from_slice(&[bad, fatal, bad, more, unread]);
+        gpu.inner.put = 2;
+        let mut scratch = [CoalescedFault::empty(); 2];
+        let out = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                false,
+            )
+            .unwrap();
+        // The count is the three newly covered identities, not the four the queue now holds: the
+        // ready one was counted by the earlier cancel that completed it.
+        assert_eq!(out.cancelled, 3);
     }
 
     #[test]
