@@ -8,6 +8,8 @@
 //!
 //! This raises the multipliers and leaves both voltage regulators alone. So it stops at a clock that
 //! the stock driver runs at the voltage that a P100 boots with, see [`MAX_NDIV`].
+//!
+//! Moving these clocks without the PMU is stock divergence SD-5140.
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -26,9 +28,11 @@ pub const COOL_C: i32 = 70;
 const BOOT_0: u32 = 0;
 /// Bits 31:20 of `BOOT_0`, and the implementation below them: GP100.
 const GP100: u32 = 0x130;
-/// Bits 3:2 of a request: 3 = the multiplier of bits 12:4 is used as it is.
-const FIXED: u32 = 3 << 2;
 const NDIV: u32 = 0x1ff << 4;
+/// The four requests as the VBIOS of a Tesla P100 PCIe 16 GB leaves them [O], in the order of `CLOCKS`.
+/// Only these words are taken for the boot clocks. Another card's VBIOS, or a clock that an earlier
+/// driver left elevated, is refused: its words would be the ones that stop() restores.
+const VBIOS: [u32; 4] = [0x0020_020c, 0x0020_03cc, 0x0020_03cc, 0x0020_041c];
 /// How far one move takes the core clock.
 const STEP: u16 = 4;
 /// Between two moves. A frequency lock loop of GV100 settles within this time (`gv100_p0_boost`).
@@ -84,8 +88,9 @@ impl From<NvStatus> for Error {
 pub struct OpenLoop {
     /// The requests as the VBIOS left them.
     boot: [u32; CLOCKS.len()],
-    /// The multiplier of the core clock now.
-    now: u16,
+    /// The request of each clock as it was last written, or as it was found. A write that broke off
+    /// after it was issued counts as written, so the next move starts from what the card holds.
+    last: [u32; CLOCKS.len()],
     /// The one that was asked for.
     wanted: u16,
 }
@@ -95,36 +100,37 @@ const fn ndiv(word: u32) -> u16 {
 }
 
 impl OpenLoop {
-    /// Reads what the VBIOS left. Writes nothing. `wanted` is limited to [`MAX_NDIV`].
+    /// Reads what the VBIOS left and refuses any other word. Writes nothing. `wanted` is limited to
+    /// [`MAX_NDIV`].
     pub fn find<I: RegisterIo>(io: &mut I, wanted: u16) -> Result<Self, Error> {
         let chip = io.read32(BOOT_0)?;
         if chip >> 20 != GP100 {
             return Err(Error::Chip(chip));
         }
         let mut boot = [0; CLOCKS.len()];
-        for (clock, word) in CLOCKS.iter().zip(&mut boot) {
-            *word = io.read32(clock.request)?;
-            // A clock that something else moves, or one that is too fast already.
-            if *word & FIXED != FIXED || !(1..=MAX_NDIV).contains(&ndiv(*word)) {
-                return Err(Error::Request(clock.request, *word));
+        for (index, word) in boot.iter_mut().enumerate() {
+            let request = CLOCKS[index].request;
+            *word = io.read32(request)?;
+            // A clock that something else moves, or that an earlier driver left elevated.
+            if *word != VBIOS[index] {
+                return Err(Error::Request(request, *word));
             }
-        }
-        // The VBIOS leaves the core clock below the other three. If it is not, then an earlier driver has
-        // moved it and these are not the words to go back to.
-        let now = ndiv(boot[0]);
-        if boot[1..].iter().any(|&word| ndiv(word) <= now) {
-            return Err(Error::Request(CLOCKS[0].request, boot[0]));
         }
         Ok(Self {
             boot,
-            now,
-            wanted: wanted.min(MAX_NDIV).max(now),
+            last: boot,
+            wanted: wanted.min(MAX_NDIV).max(ndiv(boot[0])),
         })
     }
 
     /// The multiplier of the core clock now.
     pub const fn ndiv(&self) -> u16 {
-        self.now
+        self.now()
+    }
+
+    /// The multiplier of the core clock as it was last written.
+    const fn now(&self) -> u16 {
+        ndiv(self.last[0])
     }
 
     /// The request of clock `index` for a core clock: never below what the VBIOS left.
@@ -136,23 +142,23 @@ impl OpenLoop {
 
     /// One move. The clocks that follow rise before the core clock and fall after it.
     fn step<I: RegisterIo>(&mut self, io: &mut I, core: u16) -> Result<(), Error> {
-        let up = core > self.now;
+        let up = core > self.now();
         for n in 0..CLOCKS.len() {
             let index = if up { CLOCKS.len() - 1 - n } else { n };
-            let (request, old) = (CLOCKS[index].request, self.word(index, self.now));
-            let found = io.read32(request)?;
+            let request = CLOCKS[index].request;
             let new = self.word(index, core);
+            let found = io.read32(request)?;
             // A move that broke off has left some of the clocks at the new multiplier.
-            if found != old && found != new {
+            if found != self.last[index] && found != new {
                 return Err(Error::Request(request, found));
             }
             io.write32(request, new)?;
+            self.last[index] = new;
             let kept = io.read32(request)?;
             if kept != new {
                 return Err(Error::Request(request, kept));
             }
         }
-        self.now = core;
         Ok(())
     }
 
@@ -162,11 +168,11 @@ impl OpenLoop {
         core: u16,
         delay_us: &mut impl FnMut(&mut I, u32),
     ) -> Result<(), Error> {
-        while self.now != core {
-            let next = if core > self.now {
-                core.min(self.now + STEP)
+        while self.now() != core {
+            let next = if core > self.now() {
+                core.min(self.now() + STEP)
             } else {
-                core.max(self.now.saturating_sub(STEP))
+                core.max(self.now().saturating_sub(STEP))
             };
             self.step(io, next)?;
             delay_us(io, SETTLE_US);
@@ -185,7 +191,7 @@ impl OpenLoop {
         let boot = ndiv(self.boot[0]);
         let core = match celsius {
             Some(celsius) if celsius <= COOL_C => self.wanted,
-            Some(celsius) if celsius < HOT_C => self.now,
+            Some(celsius) if celsius < HOT_C => self.now(),
             _ => boot,
         };
         self.go(io, core, &mut delay_us)
@@ -210,7 +216,7 @@ impl OpenLoop {
                 }
             }
         }
-        self.now = boot;
+        self.last = self.boot;
         Ok(())
     }
 }
@@ -224,10 +230,10 @@ mod tests {
 
     /// The words of a Tesla P100 PCIe 16 GB after its VBIOS [O].
     const FOUND: [(u32, u32); 4] = [
-        (0x13_2a58, 0x0020_020c),
-        (0x13_6258, 0x0020_03cc),
-        (0x13_6458, 0x0020_03cc),
-        (0x13_6e58, 0x0020_041c),
+        (CLOCKS[0].request, VBIOS[0]),
+        (CLOCKS[1].request, VBIOS[1]),
+        (CLOCKS[2].request, VBIOS[2]),
+        (CLOCKS[3].request, VBIOS[3]),
     ];
 
     struct Card {
@@ -235,6 +241,10 @@ mod tests {
         writes: Vec<(u32, u32)>,
         /// This register drops its writes.
         stuck: Option<u32>,
+        /// The write to this register lands, and its next read fails.
+        break_after_write: Option<u32>,
+        /// This register's next read fails.
+        unread: Option<u32>,
     }
 
     impl Card {
@@ -245,6 +255,8 @@ mod tests {
                 words,
                 writes: vec![],
                 stuck: None,
+                break_after_write: None,
+                unread: None,
             }
         }
 
@@ -255,6 +267,10 @@ mod tests {
 
     impl RegisterIo for Card {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if self.unread == Some(offset) {
+                self.unread = None;
+                return Err(NvStatus(0x51));
+            }
             Ok(self.words[&offset])
         }
 
@@ -266,6 +282,10 @@ mod tests {
             self.writes.push((offset, value));
             if self.stuck != Some(offset) {
                 self.words.insert(offset, value);
+            }
+            if self.break_after_write == Some(offset) {
+                self.break_after_write = None;
+                self.unread = Some(offset);
             }
             Ok(())
         }
@@ -397,6 +417,22 @@ mod tests {
         assert_eq!(clocks.settle(&mut card, Some(40), nap), Err(error));
         clocks.stop(&mut card, nap).unwrap();
         assert_eq!(card.multipliers(), [32, 60, 60, 65]);
+    }
+
+    #[test]
+    fn a_failed_readback_of_the_core_clock_is_settled_from_the_word_it_holds() {
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        card.break_after_write = Some(CLOCKS[0].request);
+        let error = Error::Register(NvStatus(0x51));
+        assert_eq!(clocks.settle(&mut card, Some(40), nap), Err(error));
+        assert_eq!((clocks.ndiv(), card.multipliers()[0]), (36, 36));
+        // Hot again: down to the VBIOS's clocks from where the core is.
+        clocks.settle(&mut card, Some(HOT_C), nap).unwrap();
+        assert_eq!((clocks.ndiv(), card.multipliers()), (32, [32, 60, 60, 65]));
+        // Cool again: up to the wanted clock.
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        assert_eq!((clocks.ndiv(), card.multipliers()), (80, [80, 77, 79, 72]));
     }
 
     #[test]
