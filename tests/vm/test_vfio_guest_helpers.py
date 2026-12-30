@@ -642,6 +642,16 @@ class Hole64Tests(unittest.TestCase):
         self.assertLess(4 + ram_gb + floors[8], 1012)
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=ram_gb * 1024, hole64_gb=floors[8]), 40)
 
+    def test_default_ram_phys_bits_by_gpu_count(self) -> None:
+        # Default 6 GiB RAM: the hole ends at 10 GiB + floor. Three GPUs stay at 39 bits; four or more
+        # need 40 bits, which a 39-bit Intel aperture refuses (see HostApertureTests).
+        with tempfile.TemporaryDirectory() as td:
+            bits = {n: vfio.required_guest_phys_bits(
+                        ram_mb=6144,
+                        hole64_gb=vfio.hole64_gb_for([f"0000:{bus:02x}:00.0" for bus in range(n)], sysfs=td))
+                    for n in range(1, 9)}
+        self.assertEqual(bits, {1: 39, 2: 39, 3: 39, 4: 40, 5: 40, 6: 40, 7: 40, 8: 40})
+
 
 class HostApertureTests(unittest.TestCase):
     """The guest address width must fit the host IOMMU aperture, checked before any vfio handoff."""
@@ -677,6 +687,15 @@ class HostApertureTests(unittest.TestCase):
                 vfio.check_host_aperture(40, sys_class=root)
         with tempfile.TemporaryDirectory() as td:
             vfio.check_host_aperture(57, sys_class=td)
+
+    def test_three_gpus_pass_a_39_bit_aperture_at_default_ram(self) -> None:
+        # Three GPUs at default 6 GiB RAM: 384 GiB hole ending at 394 GiB, which fits 39 bits.
+        with tempfile.TemporaryDirectory() as sysfs, tempfile.TemporaryDirectory() as cls:
+            bits = vfio.required_guest_phys_bits(
+                ram_mb=6144,
+                hole64_gb=vfio.hole64_gb_for([f"0000:{bus:02x}:00.0" for bus in range(3)], sysfs=sysfs))
+            self.assertEqual(bits, 39)
+            vfio.check_host_aperture(bits, sys_class=self._dmar(cls, ["d2008c40660462"]))
 
     @staticmethod
     def _sysfs(td: str, units: dict[str, str], owners: dict[str, str]) -> tuple[str, str]:

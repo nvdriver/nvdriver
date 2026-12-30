@@ -3136,7 +3136,9 @@ def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> in
 
     Two to seven GPUs get 128 GiB each (256 to 512 GiB in all): SeaBIOS does not fit two 16 GiB
     BAR1s and their bridge windows in 128 GiB. The floor for eight stays 512 GiB, because QEMU
-    moves guest RAM to 1 TiB on AMD hosts once the end of the hole reaches 1012 GiB."""
+    moves guest RAM to 1 TiB on AMD hosts once the end of the hole reaches 1012 GiB.
+    At the default 6 GiB RAM, four or more GPUs need a 40-bit guest (the hole ends above
+    512 GiB), so a 39-bit Intel host refuses them unless NV_RS_VM_CPU is set."""
     count = len(bdfs)
     floor = max(64, 64 * count)
     if count > 1:
@@ -3172,12 +3174,12 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
 
     Clamped to at least 39 bits (512 GiB) so single/small-GPU guests fit inside a 39-bit
     host DMAR aperture, while expanding automatically for large multi-GPU guests (e.g.
-    8 GPUs -> 512 GiB PCI hole + 16 GiB RAM -> 40 bits / 1024 GiB)."""
+    8 GPUs -> 512 GiB PCI hole + 16 GiB RAM -> 40 bits, the hole ends at 532 GiB)."""
     ram_gb = (max(0, ram_mb) + 1023) // 1024
     hole = max(0, hole64_gb)
     if hole > 0:
-        # QEMU aligns the 64-bit PCI hole above guest RAM + 4 GiB low MMIO.
-        hole_base = ((ram_gb + 4 + hole - 1) // hole) * hole
+        # QEMU rounds the 64-bit PCI hole start up to 1 GiB, just above guest RAM + 4 GiB low MMIO.
+        hole_base = ram_gb + 4
         top_gb = hole_base + hole
     else:
         top_gb = max(1, ram_gb + 4)
