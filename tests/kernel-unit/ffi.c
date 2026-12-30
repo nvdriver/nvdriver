@@ -1578,6 +1578,7 @@ static int test_irq_quiesce_rc = 0;
 static int test_irq_arm_rc = 0;
 static u32 test_irq_quiesce_calls = 0;
 static u32 test_irq_arm_calls = 0;
+static bool test_irq_all_bank_fail_closed = false;
 void nv_rs_test_irq_ctl_arm(bool armed, int quiesce_rc, int arm_rc)
 {
     test_irq_ctl_armed = armed;
@@ -1585,6 +1586,7 @@ void nv_rs_test_irq_ctl_arm(bool armed, int quiesce_rc, int arm_rc)
     test_irq_arm_rc = arm_rc;
     test_irq_quiesce_calls = 0;
     test_irq_arm_calls = 0;
+    test_irq_all_bank_fail_closed = false;
 }
 u32 nv_rs_test_irq_quiesce_calls(void) { return test_irq_quiesce_calls; }
 u32 nv_rs_test_irq_arm_calls(void) { return test_irq_arm_calls; }
@@ -1742,6 +1744,11 @@ int nv_rs_irq_quiesce(void *ptr)
 int nv_rs_irq_arm(void *ptr) { return nv_rs_irq_arm_with(ptr, NULL, NULL); }
 int nv_rs_irq_fail_closed(void *ptr)
 {
+    if (test_irq_ctl_armed) {
+        (void)ptr;
+        test_irq_all_bank_fail_closed = true;
+        return -EIO;
+    }
     if (irq_regs) {
         (void)ptr;
         return -EIO;
@@ -1757,6 +1764,11 @@ int nv_rs_irq_fail_closed(void *ptr)
 
 void nv_rs_irq_clear_all_bank_fail_closed(void *ptr)
 {
+    if (test_irq_ctl_armed) {
+        (void)ptr;
+        test_irq_all_bank_fail_closed = false;
+        return;
+    }
     if (irq_regs) {
         (void)ptr;
         return;
@@ -1767,6 +1779,10 @@ void nv_rs_irq_clear_all_bank_fail_closed(void *ptr)
 
 bool nv_rs_irq_is_all_bank_fail_closed(void *ptr)
 {
+    if (test_irq_ctl_armed) {
+        (void)ptr;
+        return test_irq_all_bank_fail_closed;
+    }
     if (irq_regs) {
         (void)ptr;
         return false;

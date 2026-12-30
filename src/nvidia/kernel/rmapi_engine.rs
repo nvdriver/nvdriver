@@ -1525,6 +1525,108 @@ pub(crate) unsafe fn fail_closed_irq_handle(handle: *mut c_void) {
     }
 }
 
+/// Masks both PMC interrupt enable banks (`0x140`/`0x144`) over `pci` and records
+/// `NOTE_IRQ_STORM(-EIO)` if either bank fails to verify masked.
+fn mask_all_pmc_irqs_or_note_pci(pci: *mut c_void) -> bool {
+    let mut io = IrqCheckedIo(pci, None);
+    if StormGuardedServicer::mask_all(&mut io).is_err() {
+        // SAFETY: `pci` is live while the caller holds `nv_rs_rmapi_lock` on an active GPU.
+        unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+        return false;
+    }
+    true
+}
+
+/// Resolves either the explicitly known cold/bound IRQ owner or the published
+/// cold IRQ handle for `pci`.
+#[cfg(not(nv_rs_edu_guest))]
+fn resolve_cold_owner_for_pci(pci: *mut c_void, known_owner: *mut c_void) -> *mut c_void {
+    if !known_owner.is_null() {
+        known_owner
+    } else if !pci.is_null() {
+        lookup_cold_irq_handle(pci).0
+    } else {
+        core::ptr::null_mut()
+    }
+}
+
+/// Fail-closes the resolved cold/bound IRQ owner (`nv_rs_irq_fail_closed`) so an
+/// unarmed or unbound owner cannot keep returning `IRQ_NONE` against unmasked
+/// PMC sources (including Pascal `PMC_BIT_HUB`).
+fn fail_closed_cold_owner_for_pci(pci: *mut c_void, known_owner: *mut c_void) {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let owner = resolve_cold_owner_for_pci(pci, known_owner);
+        // SAFETY: `owner` is either null (no-op) or the live published cold/bound IRQ handle.
+        unsafe { fail_closed_irq_handle(owner) };
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (pci, known_owner);
+}
+
+/// Clears the resolved C owner's `all_bank_fail_closed` latch once all PMC
+/// interrupt banks have been verified masked.
+fn clear_all_bank_fail_closed_for_pci(pci: *mut c_void, known_owner: *mut c_void) {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let owner = resolve_cold_owner_for_pci(pci, known_owner);
+        // SAFETY: `owner` is null (no-op) or the live published cold/bound IRQ handle for `pci`.
+        unsafe { crate::irq::clear_all_bank_fail_closed(owner) };
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (pci, known_owner);
+}
+
+/// Masks both PMC interrupt enable banks (`0x140`/`0x144`) and, if masking
+/// cannot be verified on a live GPU, fail-closes the resolved cold/bound IRQ
+/// owner (`nv_rs_irq_fail_closed`) so an unarmed owner cannot keep returning
+/// `IRQ_NONE` against unmasked sources.
+fn mask_all_or_fail_close_owner_for_pci(pci: *mut c_void, known_owner: *mut c_void) -> bool {
+    if mask_all_pmc_irqs_or_note_pci(pci) {
+        clear_all_bank_fail_closed_for_pci(pci, known_owner);
+        return true;
+    }
+    fail_closed_cold_owner_for_pci(pci, known_owner);
+    false
+}
+
+/// Masks all PMC interrupt sources when rearming a quiesced IRQ owner fails
+/// or is deferred. Returns `false` if all-bank PMC masking fails to verify on
+/// a live device (and fail-closes `irq_handle` / the cold owner).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn mask_all_after_rearm_failure_pci(pci: *mut c_void, irq_handle: *mut c_void) -> bool {
+    if pci.is_null() || pci_is_removed(pci) {
+        return true;
+    }
+    mask_all_or_fail_close_owner_for_pci(pci, irq_handle)
+}
+
+/// Rearms a quiesced live IRQ handle and resets refresh retry accounting on
+/// success. On rearm failure, verifies all PMC banks are masked (fail-closing
+/// `irq_handle` if masking fails) and schedules a bounded delayed retry.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and `irq_handle` / `pci` belong to `gpu_id`
+/// (with `irq_handle` currently quiesced).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn finish_quiesced_irq_rearm(
+    gpu_id: u32,
+    irq_handle: *mut c_void,
+    pci: *mut c_void,
+) {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` and `irq_handle` is a live quiesced handle.
+    let rearm_err = unsafe { rearm_irq_handle(irq_handle) };
+    if rearm_err != 0 {
+        // SAFETY: Caller guarantees `pci` is the GPU's live PCI handle or null.
+        unsafe { note_irq_rearm_failure(pci, rearm_err) };
+        let _ = mask_all_after_rearm_failure_pci(pci, irq_handle);
+        defer_irq_refresh_retry(gpu_id, pci);
+        return;
+    }
+    reset_irq_refresh_retries(gpu_id);
+}
+
 pub(crate) unsafe fn is_irq_all_bank_fail_closed(handle: *mut c_void) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
     {
@@ -3498,75 +3600,30 @@ impl LiveEngine {
     /// or is deferred. Returns `false` if all-bank PMC masking fails to verify on
     /// a live device (caller must fail-closed disarm the C IRQ owner).
     #[cfg(not(nv_rs_edu_guest))]
-    pub(crate) fn mask_all_after_rearm_failure(&mut self) -> bool {
-        if self.pci.is_null() || pci_is_removed(self.pci) {
-            return true;
-        }
-        self.mask_all_or_fail_close_cold_owner(self.irq_handle)
-    }
-
-    /// Masks both PMC interrupt enable banks (`0x140`/`0x144`) and records
-    /// `NOTE_IRQ_STORM(-EIO)` if either bank fails to verify masked.
-    fn mask_all_pmc_irqs_or_note(&mut self) -> bool {
-        if StormGuardedServicer::mask_all(self).is_err() {
-            // SAFETY: `self.pci` is live while `self.active` holds.
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
-            return false;
-        }
-        true
-    }
-
-    /// Resolves either the explicitly known cold/bound IRQ owner or the published
-    /// cold IRQ handle for `self.pci`.
-    #[cfg(not(nv_rs_edu_guest))]
-    fn resolve_cold_owner(&self, known_owner: *mut c_void) -> *mut c_void {
-        if !known_owner.is_null() {
-            known_owner
-        } else if !self.pci.is_null() {
-            lookup_cold_irq_handle(self.pci).0
-        } else {
-            core::ptr::null_mut()
-        }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn mask_all_after_rearm_failure(&self) -> bool {
+        mask_all_after_rearm_failure_pci(self.pci, self.irq_handle)
     }
 
     /// Fail-closes the published cold IRQ owner (`nv_rs_irq_fail_closed`) so an
     /// unarmed or unbound owner cannot keep returning `IRQ_NONE` against unmasked
     /// PMC sources (including Pascal `PMC_BIT_HUB`).
     fn fail_closed_cold_owner_if_present(&self, known_owner: *mut c_void) {
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            let owner = self.resolve_cold_owner(known_owner);
-            // SAFETY: `owner` is either null (no-op) or the live published cold IRQ handle.
-            unsafe { fail_closed_irq_handle(owner) };
-        }
-        #[cfg(nv_rs_edu_guest)]
-        let _ = known_owner;
+        fail_closed_cold_owner_for_pci(self.pci, known_owner);
     }
 
     /// Clears the C owner's `all_bank_fail_closed` latch once all PMC interrupt
     /// banks have been verified masked.
     fn clear_all_bank_fail_closed_if_present(&self, known_owner: *mut c_void) {
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            let owner = self.resolve_cold_owner(known_owner);
-            // SAFETY: `owner` is null (no-op) or the live published cold IRQ handle for `self.pci`.
-            unsafe { crate::irq::clear_all_bank_fail_closed(owner) };
-        }
-        #[cfg(nv_rs_edu_guest)]
-        let _ = known_owner;
+        clear_all_bank_fail_closed_for_pci(self.pci, known_owner);
     }
 
     /// Masks both PMC interrupt enable banks (`0x140`/`0x144`) and, if masking
     /// cannot be verified on a live GPU, fail-closes the published cold IRQ
     /// owner (`nv_rs_irq_fail_closed`) so an unarmed owner cannot keep returning
     /// `IRQ_NONE` against unmasked sources.
-    fn mask_all_or_fail_close_cold_owner(&mut self, known_owner: *mut c_void) -> bool {
-        if self.mask_all_pmc_irqs_or_note() {
-            self.clear_all_bank_fail_closed_if_present(known_owner);
-            return true;
-        }
-        self.fail_closed_cold_owner_if_present(known_owner);
-        false
+    fn mask_all_or_fail_close_cold_owner(&self, known_owner: *mut c_void) -> bool {
+        mask_all_or_fail_close_owner_for_pci(self.pci, known_owner)
     }
 
     #[inline]
@@ -11938,8 +11995,9 @@ impl LiveEngine {
     /// quiesced by an outer caller, quiesces it before running `f` — even if `PMC_BIT_HUB` (or
     /// all stall banks) recently left `active_mask`, because `live_irq_thread` publishes
     /// `active_mask` before queuing its captured `FatalFaultBatch`. Preserves already-quiesced
-    /// callers' state, fails closed (`None`) on quiesce failure, and rearms only when this call
-    /// acquired the quiesce.
+    /// callers' state, fails closed (`None`) and schedules a delayed refresh/rearm on quiesce
+    /// failure, and rearms via [`finish_quiesced_irq_rearm`] (which masks all PMC banks and
+    /// schedules a delayed refresh/rearm on failure) only when this call acquired the quiesce.
     #[inline]
     fn with_gv100_hub_latch_exclusive<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
         if self.pci.is_null() {
@@ -11955,6 +12013,7 @@ impl LiveEngine {
                 // in-flight `live_irq_thread` before touching the shared HUB latch or
                 // cancelling queued RC faults.
                 if unsafe { quiesce_irq_handle(self.irq_handle) } != 0 {
+                    defer_irq_refresh_retry(self.gpu_id, self.pci);
                     return None;
                 }
                 acquired_quiesce_handle = self.irq_handle;
@@ -11966,11 +12025,10 @@ impl LiveEngine {
         #[cfg(not(nv_rs_edu_guest))]
         if !acquired_quiesce_handle.is_null() {
             // SAFETY: `acquired_quiesce_handle` was quiesced by this call above and stays
-            // valid until `disarm_pgraph_irq` under `nv_rs_rmapi_lock`.
-            let err = unsafe { rearm_irq_handle(acquired_quiesce_handle) };
-            if err != 0 {
-                // SAFETY: `self.pci` is non-null (checked at entry) and live for this engine.
-                unsafe { note_irq_rearm_failure(self.pci, err) };
+            // valid until `disarm_pgraph_irq` under `nv_rs_rmapi_lock`; `self.pci` is
+            // non-null (checked at entry) and live for this engine.
+            unsafe {
+                finish_quiesced_irq_rearm(self.gpu_id, acquired_quiesce_handle, self.pci);
             }
         }
         Some(result)
@@ -34763,7 +34821,10 @@ mod tests {
         }
         assert!(!is_irq_handle_quiesced(fake_irq_handle));
 
-        // 8b. Quiesce failure -> returns false (keeps block quarantined) and skips rearm.
+        // 8b. Quiesce failure -> returns false (keeps block quarantined), skips rearm,
+        //     and schedules a delayed refresh/rearm retry.
+        clear_gr_reset_deferred(eng.gpu_id);
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
         // SAFETY: host-test-only IRQ control hook returning -EIO on quiesce.
         unsafe { nv_rs_test_irq_ctl_arm(true, -5, 0) };
         assert!(!eng.retire_gv100_mmu_fault_for_inst(0x0000_0003_abcd_0000));
@@ -34772,11 +34833,26 @@ mod tests {
             assert_eq!(nv_rs_test_irq_quiesce_calls(), 1);
             assert_eq!(nv_rs_test_irq_arm_calls(), 0);
         }
+        assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(
+                v.borrow().as_slice(),
+                &[(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]
+            );
+            v.borrow_mut().clear();
+        });
+        clear_gr_reset_deferred(eng.gpu_id);
 
-        // 8c. All stall banks quarantined (`active_mask == 0`, rearm returns -EIO) -> still
-        //     quiesces once to drain any in-flight IRQ thread and keeps quiesced state on -EIO.
+        // 8c. Rearm failure (e.g. enable readback error or all stall banks quarantined) ->
+        //     quiesces once, keeps quiesced state on -EIO, masks all PMC banks, and schedules
+        //     a delayed refresh/rearm so ordinary `instance_free` never strands interrupts off.
         LIVE_IRQ_CONTEXTS[0].active_mask.store(0, Ordering::Release);
         LIVE_IRQ_CONTEXTS[0].armed.store(false, Ordering::Release);
+        mock.with(|m| {
+            m.plain_regs.insert(0x140, 0);
+            m.plain_regs.insert(0x144, 0);
+            m.reg_writes.clear();
+        });
         // SAFETY: host-test-only IRQ control hook returning 0 on quiesce and -EIO on arm.
         unsafe { nv_rs_test_irq_ctl_arm(true, 0, -5) };
         assert!(eng.retire_gv100_mmu_fault_for_inst(0x0000_0003_abcd_0000));
@@ -34784,8 +34860,50 @@ mod tests {
         unsafe {
             assert_eq!(nv_rs_test_irq_quiesce_calls(), 1);
             assert_eq!(nv_rs_test_irq_arm_calls(), 1);
+            assert!(!is_irq_all_bank_fail_closed(fake_irq_handle));
         }
         assert!(is_irq_handle_quiesced(fake_irq_handle));
+        assert!(mock_writes_to(0x180).contains(&u32::MAX));
+        assert!(mock_writes_to(0x184).contains(&u32::MAX));
+        assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(
+                v.borrow().as_slice(),
+                &[(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]
+            );
+            v.borrow_mut().clear();
+        });
+
+        // 8c-ii. Rearm failure when all-bank PMC masking also fails -> fail-closes the IRQ
+        //        handle AND still schedules a delayed refresh/rearm retry.
+        set_irq_handle_quiesced(fake_irq_handle, false);
+        clear_gr_reset_deferred(eng.gpu_id);
+        mock.with(|m| {
+            m.plain_regs.insert(0x140, 0);
+            m.plain_regs.insert(0x144, 1);
+        });
+        // SAFETY: host-test-only IRQ control hook returning 0 on quiesce and -EIO on arm.
+        unsafe { nv_rs_test_irq_ctl_arm(true, 0, -5) };
+        assert!(eng.retire_gv100_mmu_fault_for_inst(0x0000_0003_abcd_0000));
+        // SAFETY: reads host-test-only counters and fail-closed flag armed above.
+        unsafe {
+            assert_eq!(nv_rs_test_irq_quiesce_calls(), 1);
+            assert_eq!(nv_rs_test_irq_arm_calls(), 1);
+            assert!(is_irq_all_bank_fail_closed(fake_irq_handle));
+        }
+        assert!(is_irq_handle_quiesced(fake_irq_handle));
+        assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(
+                v.borrow().as_slice(),
+                &[(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]
+            );
+            v.borrow_mut().clear();
+        });
+        clear_gr_reset_deferred(eng.gpu_id);
+        mock.with(|m| {
+            m.plain_regs.insert(0x144, 0);
+        });
 
         // 8d. Outer caller already quiesced -> preserves quiesced state (zero quiesce/rearm).
         // SAFETY: resets IRQ hook counters while handle stays quiesced.
