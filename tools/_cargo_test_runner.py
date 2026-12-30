@@ -42,24 +42,27 @@ def _group_alive(pgid):
 
 
 def _cleanup_process_group(proc, grace):
+    reaped = proc.returncode is not None
+    if reaped and not _group_alive(proc.pid):
+        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
     deadline = time.monotonic() + grace
-    reaped = False
     # Never reap the leader before the last group signal.
-    try:
-        if callable(getattr(os, "waitid", None)):
-            while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                time.sleep(min(0.02, remaining))
-        else:
-            time.sleep(grace)
-    except ChildProcessError:
-        reaped = True
+    if not reaped:
+        try:
+            if callable(getattr(os, "waitid", None)):
+                while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.02, remaining))
+            else:
+                time.sleep(grace)
+        except ChildProcessError:
+            reaped = True
     if reaped:
         # A reaped leader no longer pins the group ID; the group keeps it reserved
         # only while members live, so wait for them and signal only a live group.
@@ -116,11 +119,13 @@ def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CA
         if in_main:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 prev = signal.getsignal(sig)
-                if prev is not signal.SIG_IGN:
+                if prev not in (signal.SIG_IGN, None):
                     prev_handlers[sig] = prev
                     signal.signal(sig, _on_signal)
         if in_main and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
-            prev_handlers[signal.SIGCHLD] = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            prev_chld = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            if prev_chld is not None:
+                prev_handlers[signal.SIGCHLD] = prev_chld
         proc = subprocess.Popen(
             [sys.executable, "-c", _GROUP_LEADER, str(child.fileno()), *cmd],
             pass_fds=(child.fileno(),), start_new_session=True,
@@ -157,26 +162,49 @@ def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CA
                     if pending_signal is not None and proc.returncode is None:
                         _cleanup_process_group(proc, grace)
                     else:
-                        proc.wait()
+                        if proc.returncode is None and callable(getattr(os, "waitid", None)):
+                            try:
+                                os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+                            except ChildProcessError:
+                                pass
+                        if pending_signal is not None and proc.returncode is None:
+                            _cleanup_process_group(proc, grace)
+                        else:
+                            proc.wait()
+                            if pending_signal is not None and _group_alive(proc.pid):
+                                _cleanup_process_group(proc, grace)
             except BaseException:
                 # Clean up even if the leader was already reaped: its group may still have members.
                 if proc is not None:
                     _cleanup_process_group(proc, grace)
                 raise
         finally:
-            if signal.SIGCHLD in prev_handlers:
-                signal.signal(signal.SIGCHLD, prev_handlers[signal.SIGCHLD])
             restore_exc = None
-            for sig, prev in prev_handlers.items():
-                if sig == signal.SIGCHLD:
-                    continue
-                while True:
-                    try:
-                        signal.signal(sig, prev)
-                        break
-                    except BaseException as exc:
-                        if restore_exc is None:
-                            restore_exc = exc
+            restore_sigs = [s for s in (signal.SIGTERM, signal.SIGINT) if s in prev_handlers]
+            old_mask = None
+            if in_main and restore_sigs and hasattr(signal, "pthread_sigmask"):
+                old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, restore_sigs)
+            try:
+                for sig in (signal.SIGCHLD, signal.SIGTERM, signal.SIGINT):
+                    if sig not in prev_handlers:
+                        continue
+                    prev = prev_handlers[sig]
+                    if prev is None:
+                        continue
+                    while True:
+                        try:
+                            signal.signal(sig, prev)
+                            break
+                        except (KeyboardInterrupt, SystemExit) as exc:
+                            if restore_exc is None:
+                                restore_exc = exc
+                        except Exception as exc:
+                            if restore_exc is None:
+                                restore_exc = exc
+                            break
+            finally:
+                if old_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
         if pending_signal is not None:
             _raise_signal(pending_signal)
         if restore_exc is not None:

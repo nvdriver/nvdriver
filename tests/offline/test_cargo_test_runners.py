@@ -32,15 +32,29 @@ def _write_fake_cargo(directory: Path, body: str) -> Path:
     return script
 
 
-def _write_surviving_descendant_cargo(
-    directory: Path, leader_pid_file: Path, desc_pid_file: Path
-) -> Path:
-    desc_code = (
+def _sigterm_ignoring_descendant_code(desc_pid_file: Path) -> str:
+    return (
         f"import os, pathlib, signal, time; "
         f"signal.signal(signal.SIGTERM, signal.SIG_IGN); "
         f"pathlib.Path({str(desc_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
         f"time.sleep(60)"
     )
+
+
+def _force_kill_descendant_in_group(desc_pid: int | None, pgid: int | None) -> None:
+    if desc_pid is None or pgid is None or not _is_pid_running(desc_pid):
+        return
+    try:
+        if os.getpgid(desc_pid) == pgid:
+            os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _write_surviving_descendant_cargo(
+    directory: Path, leader_pid_file: Path, desc_pid_file: Path
+) -> Path:
+    desc_code = _sigterm_ignoring_descendant_code(desc_pid_file)
     return _write_fake_cargo(
         directory,
         f"""
@@ -206,21 +220,36 @@ class CargoTestRunnersTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             desc_pid_file = tmp_path / "desc.pid"
-            desc_code = (
-                f"import os, pathlib, signal, time; "
-                f"signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"pathlib.Path({str(desc_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
-                f"time.sleep(60)"
-            )
+            desc_code = _sigterm_ignoring_descendant_code(desc_pid_file)
             leader_code = (
                 f"import subprocess, sys; "
                 f"subprocess.Popen([sys.executable, '-c', {desc_code!r}])"
             )
             proc = subprocess.Popen([sys.executable, "-c", leader_code], start_new_session=True)
-            desc_pid = _wait_pid_file(desc_pid_file)
-            proc.wait(timeout=5)
-            runner._cleanup_process_group(proc, 0.5)
-            self.assertTrue(_wait_pid_gone(desc_pid), "reaped leader must not skip group cleanup")
+            desc_pid: int | None = None
+            desc_gone = False
+            try:
+                desc_pid = _wait_pid_file(desc_pid_file)
+                proc.wait(timeout=5)
+                runner._cleanup_process_group(proc, 0.5)
+                desc_gone = _wait_pid_gone(desc_pid)
+                self.assertTrue(desc_gone, "reaped leader must not skip group cleanup")
+            finally:
+                if proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                elif not desc_gone:
+                    if desc_pid is None and desc_pid_file.exists():
+                        text = desc_pid_file.read_text(encoding="utf-8").strip()
+                        if text:
+                            desc_pid = int(text)
+                    _force_kill_descendant_in_group(desc_pid, proc.pid)
 
     def test_cancel_after_cargo_reaped(self):
         runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
@@ -351,6 +380,92 @@ class CargoTestRunnersTest(unittest.TestCase):
             self.assertTrue(sent_second)
             self.assertEqual(signal.getsignal(signal.SIGINT), prev_sigint)
             self.assertTrue(_wait_pid_gone(_wait_pid_file(desc_pid_file)))
+
+    def test_cancel_during_final_reap_still_kills_surviving_descendant(self):
+        runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            desc_pid_file = tmp_path / "desc.pid"
+            desc_code = _sigterm_ignoring_descendant_code(desc_pid_file)
+            fake = _write_fake_cargo(
+                tmp_path,
+                f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {desc_code!r}])\nsys.exit(0)\n",
+            )
+            real_popen = subprocess.Popen
+            desc_pid: int | None = None
+            desc_gone = False
+            leader_pgid: int | None = None
+
+            def popen_with_signal_during_wait(*args, **kwargs):
+                nonlocal leader_pgid
+                proc = real_popen(*args, **kwargs)
+                leader_pgid = proc.pid
+                real_wait = proc.wait
+
+                def wait_with_signal(timeout=None):
+                    nonlocal desc_pid
+                    desc_pid = _wait_pid_file(desc_pid_file)
+                    rc = real_wait(timeout=timeout)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return rc
+
+                proc.wait = wait_with_signal
+                return proc
+
+            try:
+                with (
+                    mock.patch.object(os, "waitid", None, create=True),
+                    mock.patch.object(subprocess, "Popen", side_effect=popen_with_signal_during_wait),
+                    self.assertRaises(SystemExit) as ctx,
+                ):
+                    runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.2)
+                self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
+                self.assertIsNotNone(desc_pid)
+                desc_gone = _wait_pid_gone(desc_pid)
+                self.assertTrue(desc_gone, "signal during final reap must still kill surviving descendant")
+            finally:
+                if not desc_gone:
+                    _force_kill_descendant_in_group(desc_pid, leader_pgid)
+
+    def test_handler_restore_handles_none_and_persistent_errors_without_spinning(self):
+        runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = _write_fake_cargo(Path(tmp), "import sys\nsys.exit(0)\n")
+            real_getsignal = signal.getsignal
+            real_signal = signal.signal
+
+            # External non-Python handler (getsignal returns None) must not be overwritten or spin.
+            def getsignal_none_for_term(sig):
+                if sig == signal.SIGTERM:
+                    return None
+                return real_getsignal(sig)
+
+            with mock.patch.object(signal, "getsignal", side_effect=getsignal_none_for_term):
+                runner.run_cargo_test(str(ok), Path(tmp) / "Cargo.toml", timeout=5)
+
+            # A persistent TypeError during handler restoration must terminate rather than spin forever.
+            prev_term = real_getsignal(signal.SIGTERM)
+            prev_int = real_getsignal(signal.SIGINT)
+            restore_attempts = 0
+
+            def failing_restore(sig, handler):
+                nonlocal restore_attempts
+                if sig == signal.SIGTERM and handler == prev_term:
+                    restore_attempts += 1
+                    raise TypeError("simulated persistent restore error")
+                return real_signal(sig, handler)
+
+            try:
+                with (
+                    mock.patch.object(signal, "signal", side_effect=failing_restore),
+                    self.assertRaises(TypeError),
+                ):
+                    runner.run_cargo_test(str(ok), Path(tmp) / "Cargo.toml", timeout=5)
+                self.assertEqual(restore_attempts, 1)
+                self.assertEqual(real_getsignal(signal.SIGINT), prev_int)
+            finally:
+                real_signal(signal.SIGTERM, prev_term)
+                real_signal(signal.SIGINT, prev_int)
 
 
 if __name__ == "__main__":
