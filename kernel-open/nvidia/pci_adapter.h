@@ -108,10 +108,12 @@ bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *pci);
  * readiness or returns, so quiesce waits for activation too. When readiness is
  * reached, signed_gr_live stays set until the runtime worker's open returns, so
  * quiesce can retire a session that became ready after its bounded stop timed out.
- * The nonblocking publisher posts the same stop request without taking p->access,
- * so a bounded stop never waits behind a DMA drain held under that mutex; begin and
- * step still observe it through the release/acquire publication. */
+ * The nonblocking publisher and clear post the stop request and its clear without
+ * taking p->access, so a bounded stop never waits behind a DMA drain held under
+ * that mutex; begin and step still observe them through the release/acquire
+ * publication. */
 void nv_rs_pci_publish_signed_gr_cancel(struct nv_rs_pci *pci);
+void nv_rs_pci_publish_signed_gr_clear_cancel(struct nv_rs_pci *pci);
 void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *pci);
 void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *pci);
 int nv_rs_pci_signed_gr_begin(struct nv_rs_pci *pci);
