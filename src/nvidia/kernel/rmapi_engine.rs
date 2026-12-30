@@ -15474,8 +15474,14 @@ impl Engine for LiveEngine {
         if wait {
             if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
                 let st = self.gv100_wait_group_off(group & 0xfff, timeout_us);
-                self.flush_bus();
-                return st;
+                let flush = self.flush_bus_checked();
+                if st != status::OK {
+                    return st;
+                }
+                if let Err(flush_st) = flush {
+                    return flush_st;
+                }
+                return status::OK;
             }
             if self.arch_mode.is_legacy_8b_runlist() {
                 let st = self.maxwell_wait_preempt(group, timeout_us);
