@@ -67,6 +67,18 @@ descendant.wait(timeout=6)
         self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
         self.assertIn(self.child.returncode, (-signal.SIGTERM, -signal.SIGKILL))
 
+    def test_sigterm_during_failed_popen_replays_cancellation(self):
+        def fail_spawn(*_args, **_kwargs):
+            signal.raise_signal(signal.SIGTERM)
+            raise FileNotFoundError("gcc")
+
+        with (
+            patch.object(subprocess, "Popen", side_effect=fail_spawn),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            oracle._run_bounded(["missing-gcc"], timeout=3)
+        self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
+
     def test_interruption_kills_group_before_propagating(self):
         self.assert_cleanup(KeyboardInterrupt())
 
@@ -75,7 +87,7 @@ descendant.wait(timeout=6)
             self.assert_cleanup(subprocess.TimeoutExpired(["gcc"], 120))
         sleep.assert_called_once_with(0.25)
 
-    def _run_sigterm_during_grace(self, call_fn, expected_exc):
+    def _run_sigterm_during_grace(self, call_fn, expected_exc, *, extra_signals=()):
         events = []
         proc = Mock(pid=1234, returncode=None, stdin=None, stdout=Mock(), stderr=None)
         proc.communicate.side_effect = subprocess.TimeoutExpired(["gcc"], 120)
@@ -85,6 +97,8 @@ descendant.wait(timeout=6)
 
         def terminate_during_grace(_seconds):
             events.append(("sleep", _seconds))
+            for sig in extra_signals:
+                signal.raise_signal(sig)
             signal.raise_signal(signal.SIGTERM)
 
         with (
@@ -144,6 +158,36 @@ descendant.wait(timeout=6)
                 ("wait", {"timeout": 1}),
                 ("close",),
                 ("kill", os.getpid(), signal.SIGTERM),
+            ],
+        )
+
+    def test_returning_sigterm_handler_during_grace_preserves_deferred_sigint(self):
+        from _process_group import run_process_group
+
+        term_calls = []
+        prev_int = signal.getsignal(signal.SIGINT)
+        prev_term = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, lambda sig, _frame: term_calls.append(sig))
+        try:
+            _, events = self._run_sigterm_during_grace(
+                lambda: run_process_group(["gcc"], timeout=120, termination_grace=0.25),
+                subprocess.TimeoutExpired,
+                extra_signals=(signal.SIGINT,),
+            )
+        finally:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+        self.assertEqual(term_calls, [signal.SIGTERM])
+        self.assertEqual(
+            events,
+            [
+                ("killpg", 1234, signal.SIGTERM),
+                ("sleep", 0.25),
+                ("killpg", 1234, signal.SIGKILL),
+                ("wait", {"timeout": 1}),
+                ("close",),
+                ("kill", os.getpid(), signal.SIGINT),
             ],
         )
 

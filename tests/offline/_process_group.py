@@ -254,11 +254,14 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
             signum = None
             try:
                 try:
-                    with _defer_cancellation() as pending:
-                        proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
-                    if pending:
-                        handler, pending_signum, frame = pending[0]
-                        handler(pending_signum, frame)
+                    pending = []
+                    try:
+                        with _defer_cancellation() as pending:
+                            proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
+                    finally:
+                        if pending:
+                            handler, pending_signum, frame = pending[0]
+                            handler(pending_signum, frame)
                     arm(on_terminate=defer_sigint)
                     stdout, stderr = _communicate(proc, input, timeout)
                     succeeded = True
@@ -296,8 +299,13 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
                                 stream.close()
                 if signum is None and cleanup_pending:
                     handler, pending_signum, frame = cleanup_pending[0]
-                    suppress_sigint_resend(True)
-                    handler(pending_signum, frame)
+                    try:
+                        handler(pending_signum, frame)
+                    except BaseException:
+                        suppress_sigint_resend(True)
+                        raise
+                    if disarm() is not None:
+                        suppress_sigint_resend(True)
 
     result = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     if check:
