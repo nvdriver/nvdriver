@@ -88,9 +88,11 @@ impl From<NvStatus> for Error {
 pub struct OpenLoop {
     /// The requests as the VBIOS left them.
     boot: [u32; CLOCKS.len()],
-    /// The request of each clock as it was last written, or as it was found. A write that broke off
-    /// after it was issued counts as written, so the next move starts from what the card holds.
-    last: [u32; CLOCKS.len()],
+    /// The multiplier of the core clock before the last move.
+    now: u16,
+    /// Where that move goes. While it is not `now`, a move has broken off, and each clock is at the
+    /// one or at the other.
+    target: u16,
     /// The one that was asked for.
     wanted: u16,
 }
@@ -116,21 +118,18 @@ impl OpenLoop {
                 return Err(Error::Request(request, *word));
             }
         }
+        let now = ndiv(boot[0]);
         Ok(Self {
             boot,
-            last: boot,
-            wanted: wanted.min(MAX_NDIV).max(ndiv(boot[0])),
+            now,
+            target: now,
+            wanted: wanted.min(MAX_NDIV).max(now),
         })
     }
 
-    /// The multiplier of the core clock now.
-    pub const fn ndiv(&self) -> u16 {
-        self.now()
-    }
-
-    /// The multiplier of the core clock as it was last written.
-    const fn now(&self) -> u16 {
-        ndiv(self.last[0])
+    /// The multiplier of the core clock now: the higher one while a move has broken off.
+    pub fn ndiv(&self) -> u16 {
+        self.now.max(self.target)
     }
 
     /// The request of clock `index` for a core clock: never below what the VBIOS left.
@@ -140,20 +139,34 @@ impl OpenLoop {
         boot & !NDIV | u32::from(share.max(ndiv(boot))) << 4
     }
 
-    /// One move. The clocks that follow rise before the core clock and fall after it.
-    fn step<I: RegisterIo>(&mut self, io: &mut I, core: u16) -> Result<(), Error> {
-        let up = core > self.now();
+    /// One move, from `now` to `target`. The clocks that follow rise before the core clock and fall
+    /// after it. After an error `target` stays, for [`go`](Self::go) to finish.
+    fn step<I: RegisterIo>(
+        &mut self,
+        io: &mut I,
+        delay_us: &mut impl FnMut(&mut I, u32),
+    ) -> Result<(), Error> {
+        let moved = self.write(io);
+        // Also after an error: some of the clocks may have moved, and the next move can come at once.
+        delay_us(io, SETTLE_US);
+        moved?;
+        self.now = self.target;
+        Ok(())
+    }
+
+    /// The four requests of a [`step`](Self::step).
+    fn write<I: RegisterIo>(&self, io: &mut I) -> Result<(), Error> {
+        let up = self.target > self.now;
         for n in 0..CLOCKS.len() {
             let index = if up { CLOCKS.len() - 1 - n } else { n };
-            let request = CLOCKS[index].request;
-            let new = self.word(index, core);
+            let (request, old) = (CLOCKS[index].request, self.word(index, self.now));
             let found = io.read32(request)?;
+            let new = self.word(index, self.target);
             // A move that broke off has left some of the clocks at the new multiplier.
-            if found != self.last[index] && found != new {
+            if found != old && found != new {
                 return Err(Error::Request(request, found));
             }
             io.write32(request, new)?;
-            self.last[index] = new;
             let kept = io.read32(request)?;
             if kept != new {
                 return Err(Error::Request(request, kept));
@@ -168,14 +181,18 @@ impl OpenLoop {
         core: u16,
         delay_us: &mut impl FnMut(&mut I, u32),
     ) -> Result<(), Error> {
-        while self.now() != core {
-            let next = if core > self.now() {
-                core.min(self.now() + STEP)
+        // Whichever way a move went that broke off, the clocks are its two ends: finish it downwards.
+        (self.now, self.target) = (self.now.max(self.target), self.now.min(self.target));
+        if self.now != self.target {
+            self.step(io, delay_us)?;
+        }
+        while self.now != core {
+            self.target = if core > self.now {
+                core.min(self.now + STEP)
             } else {
-                core.max(self.now().saturating_sub(STEP))
+                core.max(self.now.saturating_sub(STEP))
             };
-            self.step(io, next)?;
-            delay_us(io, SETTLE_US);
+            self.step(io, delay_us)?;
         }
         Ok(())
     }
@@ -191,7 +208,7 @@ impl OpenLoop {
         let boot = ndiv(self.boot[0]);
         let core = match celsius {
             Some(celsius) if celsius <= COOL_C => self.wanted,
-            Some(celsius) if celsius < HOT_C => self.now(),
+            Some(celsius) if celsius < HOT_C => self.now.min(self.target),
             _ => boot,
         };
         self.go(io, core, &mut delay_us)
@@ -216,7 +233,7 @@ impl OpenLoop {
                 }
             }
         }
-        self.last = self.boot;
+        (self.now, self.target) = (boot, boot);
         Ok(())
     }
 }
@@ -241,8 +258,8 @@ mod tests {
         writes: Vec<(u32, u32)>,
         /// This register drops its writes.
         stuck: Option<u32>,
-        /// The write to this register lands, and its next read fails.
-        break_after_write: Option<u32>,
+        /// The write of this multiplier to this register lands, and the next read of it fails.
+        break_after_write: Option<(u32, u16)>,
         /// This register's next read fails.
         unread: Option<u32>,
     }
@@ -283,7 +300,7 @@ mod tests {
             if self.stuck != Some(offset) {
                 self.words.insert(offset, value);
             }
-            if self.break_after_write == Some(offset) {
+            if self.break_after_write == Some((offset, ndiv(value))) {
                 self.break_after_write = None;
                 self.unread = Some(offset);
             }
@@ -384,6 +401,8 @@ mod tests {
             (CLOCKS[2].request, 0xbadf_1100),
             (CLOCKS[1].request, 0x0020_000c),
             (CLOCKS[0].request, 0x0020_050c), // left at NDIV 80
+            (CLOCKS[0].request, 0x0020_024c), // left after one step, below the other three
+            (CLOCKS[3].request, 0x0020_042c),
         ] {
             let mut card = Card::new();
             card.words.insert(register, word);
@@ -423,7 +442,7 @@ mod tests {
     fn a_failed_readback_of_the_core_clock_is_settled_from_the_word_it_holds() {
         let mut card = Card::new();
         let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
-        card.break_after_write = Some(CLOCKS[0].request);
+        card.break_after_write = Some((CLOCKS[0].request, 36));
         let error = Error::Register(NvStatus(0x51));
         assert_eq!(clocks.settle(&mut card, Some(40), nap), Err(error));
         assert_eq!((clocks.ndiv(), card.multipliers()[0]), (36, 36));
@@ -433,6 +452,107 @@ mod tests {
         // Cool again: up to the wanted clock.
         clocks.settle(&mut card, Some(40), nap).unwrap();
         assert_eq!((clocks.ndiv(), card.multipliers()), (80, [80, 77, 79, 72]));
+    }
+
+    /// The readback of clock `index` fails at `multiplier` on the way up or, from the top, on the way
+    /// down.
+    fn broken_off(index: usize, multiplier: u16, down: bool) -> (Card, OpenLoop) {
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        if down {
+            clocks.settle(&mut card, Some(40), nap).unwrap();
+        }
+        card.break_after_write = Some((CLOCKS[index].request, multiplier));
+        let celsius = if down { HOT_C } else { 40 };
+        let error = Err(Error::Register(NvStatus(0x51)));
+        assert_eq!(clocks.settle(&mut card, Some(celsius), nap), error);
+        (card, clocks)
+    }
+
+    #[test]
+    fn a_hot_card_goes_back_after_a_readback_failed() {
+        let moves = [
+            (0, 36, false),
+            (0, 80, false),
+            (1, 77, false),
+            (0, 76, true),
+            (3, 68, true),
+        ];
+        for (index, multiplier, down) in moves {
+            for celsius in [Some(HOT_C), None] {
+                let (mut card, mut clocks) = broken_off(index, multiplier, down);
+                clocks.settle(&mut card, celsius, nap).unwrap();
+                assert_eq!((clocks.ndiv(), card.multipliers()), (32, [32, 60, 60, 65]));
+            }
+            // Neither hot nor cool: not above either end of the move.
+            let (mut card, mut clocks) = broken_off(index, multiplier, down);
+            let before = card.multipliers()[0];
+            clocks.settle(&mut card, Some(HOT_C - 1), nap).unwrap();
+            assert!(card.multipliers()[0] <= before);
+            assert_eq!(clocks.ndiv(), card.multipliers()[0]);
+            clocks.settle(&mut card, Some(40), nap).unwrap();
+            assert_eq!(card.multipliers(), [80, 77, 79, 72]);
+        }
+    }
+
+    #[test]
+    fn the_core_clock_falls_first_when_a_move_that_broke_off_is_finished() {
+        let (mut card, mut clocks) = broken_off(0, 80, false);
+        card.writes.clear();
+        clocks.settle(&mut card, None, nap).unwrap();
+        assert!(card
+            .writes
+            .chunks(4)
+            .all(|step| step[0].0 == CLOCKS[0].request));
+    }
+
+    #[test]
+    fn finishing_a_move_does_not_overwrite_a_request_of_something_else() {
+        let (mut card, mut clocks) = broken_off(0, 80, false);
+        card.words.insert(CLOCKS[0].request, 0x0020_04dc); // between the ends of the move
+        card.writes.clear();
+        let error = Err(Error::Request(CLOCKS[0].request, 0x0020_04dc));
+        assert_eq!(clocks.settle(&mut card, None, nap), error);
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), error);
+        assert!(card.writes.is_empty());
+    }
+
+    #[test]
+    fn a_write_that_did_not_land_is_made_again() {
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        // The core clock drops one decrease.
+        card.stuck = Some(CLOCKS[0].request);
+        let error = Error::Request(CLOCKS[0].request, 0x0020_050c);
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
+        assert_eq!((clocks.ndiv(), card.multipliers()[0]), (80, 80));
+        card.stuck = None;
+        clocks.settle(&mut card, Some(HOT_C), nap).unwrap();
+        assert_eq!((clocks.ndiv(), card.multipliers()), (32, [32, 60, 60, 65]));
+        // And one increase.
+        card.stuck = Some(CLOCKS[2].request);
+        assert!(clocks.settle(&mut card, Some(40), nap).is_err());
+        card.stuck = None;
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        assert_eq!(card.multipliers(), [80, 77, 79, 72]);
+    }
+
+    #[test]
+    fn the_clocks_settle_after_a_move_that_broke_off_too() {
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        card.break_after_write = Some((CLOCKS[0].request, 40));
+        // How many writes came before each delay.
+        let mut naps = vec![];
+        let mut count = |card: &mut Card, us| {
+            assert_eq!(us, SETTLE_US);
+            naps.push(card.writes.len());
+        };
+        assert!(clocks.settle(&mut card, Some(40), &mut count).is_err());
+        clocks.settle(&mut card, Some(HOT_C), &mut count).unwrap();
+        // Two moves up, the second of them broken off, and two down.
+        assert_eq!(naps, [4, 8, 12, 16]);
     }
 
     #[test]
