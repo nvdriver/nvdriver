@@ -1030,6 +1030,11 @@ struct nv_rs_kms_retained_session {
 	u64 seq;
 	u32 gpu_id;
 	u32 h_client;
+	/* Device whose removal published this record (NULL otherwise), protected
+	 * by nv_rs_kms_lock.  A confirming retirement clears the device's
+	 * unconfirmed_client_on_remove through this back-link; the link is
+	 * cleared before the device is freed (kms_put_device_locked). */
+	struct nv_rs_kms_device *remove_dev;
 	u32 unquiesced_sink_mask;
 	u32 unquiesced_fec_mask;
 	u32 unquiesced_fec_ready_mask;
@@ -3046,6 +3051,20 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 	list_del_init(&s->retiring_link);
 	spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 	list_del_init(&s->link);
+	/* RM confirmed this record's client destroyed (or the firmware stop
+	 * verdict did).  Clear the removal-time state on the device that
+	 * published it, so its final close releases the surviving entries
+	 * instead of publishing a new record for an already-destroyed
+	 * client.  A back-link still set here points at a live device: the
+	 * device's destruction clears its back-links under this same lock
+	 * before freeing the device. */
+	if (s->remove_dev) {
+		struct nv_rs_kms_device *rdev = s->remove_dev;
+
+		s->remove_dev = NULL;
+		if (rdev->unconfirmed_client_on_remove == s->h_client)
+			rdev->unconfirmed_client_on_remove = 0U;
+	}
 	kms_dp_retain_masks_locked(s->gpu_id, s->unquiesced_sink_mask,
 				   s->unquiesced_fec_mask,
 				   s->unquiesced_fec_ready_mask);
@@ -4406,11 +4425,19 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 	{
 		u32 unquiesced_mask = 0U;
 		u32 h_client = dev->h_client;
-		bool root_freed = (dev->unconfirmed_client_on_remove == 0U);
-		u32 effective_client = h_client ? h_client : dev->unconfirmed_client_on_remove;
+		bool root_freed;
+		u32 effective_client;
 		/* Set when the final-close re-check below itself confirmed the recorded
 		 * client's destruction. */
 		bool direct_confirmed = false;
+
+		/* The removal-time record's retirement clears this state through the
+		 * record's back-link under nv_rs_kms_lock; read it under the same
+		 * lock. */
+		mutex_lock(&nv_rs_kms_lock);
+		root_freed = (dev->unconfirmed_client_on_remove == 0U);
+		effective_client = h_client ? h_client : dev->unconfirmed_client_on_remove;
+		mutex_unlock(&nv_rs_kms_lock);
 
 		if (h_client != 0U) {
 			u32 pending_mask;
@@ -4599,6 +4626,22 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 			 * confirms destruction. */
 			root_freed = kms_retire_retained_sessions(dev->gpu_id, true,
 								  effective_client);
+			if (!root_freed && h_client == 0U) {
+				/* A concurrent retirement of the removal-time record
+				 * can confirm the client itself, clearing the device
+				 * state through the record's back-link: wait out any
+				 * in-flight retirement of this GPU and re-read under
+				 * the lock that clears it, so an already-destroyed
+				 * client is never parked into a new record.  Only
+				 * the removal path records the client here; a live
+				 * close's h_client != 0 does not. */
+				wait_event(nv_rs_kms_close_wq,
+					   !kms_has_retiring_session(dev->gpu_id));
+				mutex_lock(&nv_rs_kms_lock);
+				if (dev->unconfirmed_client_on_remove == 0U)
+					root_freed = true;
+				mutex_unlock(&nv_rs_kms_lock);
+			}
 			if (root_freed)
 				dev->unconfirmed_client_on_remove = 0U;
 		} else if (direct_confirmed) {
@@ -4713,6 +4756,11 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 					list_splice_init(&retained_mem, &ret->retained_mem_list);
 					ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
 					ret->gpu_id = dev->gpu_id;
+					/* Removal-time records keep the device
+					 * back-link; a later confirming retirement
+					 * clears its unconfirmed_client_on_remove
+					 * (kms_retained_session_release). */
+					ret->remove_dev = release_vram_entries ? NULL : dev;
 					/* The live client identity, never the cleared dev->h_client:
 					 * after removal h_client is 0 here, and a record published
 					 * with identity 0 can never be confirmed by RM (the core
@@ -4807,6 +4855,18 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	mutex_destroy(&dev->commit_lock);
 	for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
 		mutex_destroy(&dev->dp_aux_lock[i]);
+	/* Any removal-time record still parked keeps no pointer to this device:
+	 * a later retirement must not clear fields of freed memory. */
+	mutex_lock(&nv_rs_kms_lock);
+	{
+		struct nv_rs_kms_retained_session *s;
+
+		list_for_each_entry(s, &nv_rs_retained_session_list, link) {
+			if (s->remove_dev == dev)
+				s->remove_dev = NULL;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
 	/* Records never transferred to the retained-session list (a normal
 	 * open/close cycle allocates both at open and publishes neither):
 	 * free them here. Transferred records were cleared from the device
