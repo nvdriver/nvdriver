@@ -6395,3 +6395,23 @@ Existing entries keep their original numbers.
 - **Suspect it when:** A client experiences a GSP device `FREE` timeout and retired device mirrors remain until later reconciliation or client close.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`free_device`, `mark_retiring`, comment `Stock divergence SD-5166`).
 - **Status:** open.
+
+### SD-3845: ClockThermal zeroes extended GPU thermal device bytes where stock capture contains nonzero padding
+
+- **Stock:** In the captured 580.178.04 GP107 PMU `THERM_DEVICE` (`BOARD_OBJ_GRP` class `0x22`) payload `group_14_22_03c4b0.bin` (verified in `gp107_clock_thermal::tests::gp107_clock_thermal_matches_stock`), byte offsets `6..=8` and `0x0a..=0x17` inside the single type-1 GPU thermal device row carry nonzero bytes outside the active type-1 fields. Based on the type-1 descriptor layout, those nonzero bytes are inferred to be uninitialized storage carried over from the caller's buffer rather than populated fields.
+- **nvdriver:** `gp107_clock_thermal::ClockThermal::serialize_devices` zeroes the entire `DEVICE_GROUP_BYTES` buffer (including row offsets `6..=8` and `0x0a..=0x17`) before writing the type-1 GPU thermal device record.
+- **Why:** deterministic, zero-initialized kernel payloads avoid leaking stack/heap bytes into PMU DMEM and make offline golden comparisons reproducible.
+- **Stock's likely reason:** stock PMU firmware ignores trailing bytes beyond the type-1 device fields.
+- **Suspect it when:** a future Pascal board or PMU firmware version inspects extended bytes in a type-1 `THERM_DEVICE` entry.
+- **Code:** `src/nvidia/src/gpu/gp107_clock_thermal.rs` (`ClockThermal::serialize_devices`).
+- **Status:** open.
+
+### SD-3845b: `gp107_boost::State::control` returns `NOT_SUPPORTED` for finite 1–3600 s CUDA boost requests
+
+- **Stock:** 580.178.04 `_nv050336rm` (`NV2080_CTRL_CMD_PERF_BOOST`) accepts both permanent (`0xffffffff`) and finite (`1..=3600` seconds) `ACQUIRE_CUDA` boost requests.
+- **nvdriver:** `gp107_boost::State::control` supports permanent `ACQUIRE_CUDA` (`0xffffffff`) and `CLEAR_CUDA` (`0`), returning `NvStatus::INVALID_ARGUMENT` for durations above `3600` seconds (matching stock) and `NvStatus::NOT_SUPPORTED` for finite `1..=3600` second acquisitions.
+- **Why:** compute workloads (CUDA/Strata) use permanent boost leases held across context lifetime; finite wall-clock timer leases are deferred to avoid introducing untimed or unexercised countdown expiry paths before the runtime wiring lands.
+- **Stock's likely reason:** stock exposes finite-duration boost hints for short-lived workstation/display burst clients alongside permanent compute leases.
+- **Suspect it when:** a userspace client calls `NV2080_CTRL_CMD_PERF_BOOST` with `ACQUIRE_CUDA` and a finite `1..=3600` s duration and fails with `NV_ERR_NOT_SUPPORTED`.
+- **Code:** `src/nvidia/src/gpu/gp107_boost.rs` (`State::control`).
+- **Status:** open.
