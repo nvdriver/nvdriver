@@ -41,7 +41,7 @@ HWMON_END = "NV_PARITY_HWMON_END"
 # ga10x_cuda_smoke.py output: `NAME: OK ...`, `GA10X_CUDA_SMOKE_PASS`, `GA10X_CUDA_SMOKE_FAIL: <why>`.
 # Custom workloads can also report `NAME: FAIL ...` (including mixed-case or punctuation in NAME).
 SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK|FAIL)\b|(GA10X_CUDA_SMOKE_PASS)$|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
-NAMED_FAIL_RE = re.compile(r"^([A-Za-z0-9_.-]+):\s+FAIL\b\s*(.*)$")
+NAMED_FAIL_RE = re.compile(r"^([A-Za-z0-9_.-]+):\s+FAIL(?=\s|$)\s*(.*)$")
 BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
 GSP_INIT_RE = re.compile(r"ga10x:[ \t]*GSP-RM (up|init failed):[^\r\n]*")
 GSP_RESULT_RE = re.compile(r"\bresult[ \t]+([0-9a-fA-F]{1,16})[ \t]+([0-9a-fA-F]{1,8})(?=[ \t]|$)")

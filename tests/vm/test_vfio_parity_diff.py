@@ -843,10 +843,27 @@ class VfioParityDiffTests(unittest.TestCase):
         meta = vdiff.parse_workload_summary(
             "DEVICE: NVIDIA Tesla V100: FAIL-safe\n"
             "GPU-UUID: 0000:b3:00.0: FAIL closed\n"
+            "read-mode: FAIL-safe enabled\n"
         )
         self.assertEqual(meta["counts"]["fail"], 0)
         self.assertEqual(meta["checks"]["DEVICE"], {"status": "INFO", "detail": "NVIDIA Tesla V100: FAIL-safe"})
         self.assertNotIn("GPU-UUID: 0000:b3:00.0", meta["checks"])
+        self.assertNotIn("read-mode", meta["checks"])
+        failsafe_parity = _compare(
+            ok, "PASS a\nread-mode: FAIL-safe enabled\n" + tele,
+            ok, "PASS a\nread-mode: FAIL-safe enabled\n" + tele,
+        )
+        self.assertTrue(failsafe_parity["passed"])
+        self.assertEqual(failsafe_parity["stock"]["metrics"]["workload_counts"]["fail"], 0)
+        self.assertEqual(failsafe_parity["rust"]["metrics"]["workload_counts"]["fail"], 0)
+        for line, expected_detail in (
+            ("read-mode: FAIL reason\n", "reason"),
+            ("read-mode: FAIL\n", ""),
+        ):
+            with self.subTest(line=line):
+                parsed = vdiff.parse_workload_summary(line)
+                self.assertEqual(parsed["counts"]["fail"], 1)
+                self.assertEqual(parsed["checks"]["read-mode"], {"status": "FAIL", "detail": expected_detail})
 
     def test_parse_num_unit_converts_to_the_fields_canonical_unit(self) -> None:
         self.assertEqual(vdiff._parse_num_unit("8188 MiB"), 8188.0)
