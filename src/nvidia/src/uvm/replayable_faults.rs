@@ -1623,6 +1623,9 @@ impl ReplayableFaultRing {
 
         loop {
             let mut unconfirmed = false;
+            // Packets the GPU wrote past GET that no fetch has read yet (an error counts as unread). A global cancel
+            // would end their accesses too, and their identities would not be queued.
+            let unread = confirmed && self.read_cursors(io).map_or(true, |(get, put)| get != put);
             for fault in &scratch[..fetched.coalesced_count] {
                 // An entry scrubbed by `invalidate_unread_ring_inst`: its channel is gone, so the GPU
                 // has no fault left to cancel for it. `REPLAY_CANCEL_GLOBAL` has no target and would
@@ -1673,6 +1676,8 @@ impl ReplayableFaultRing {
                         }
                     }
                     FaultMapResult::NoRange if !confirmed => unconfirmed = true,
+                    // Not cancelled: the replay this pass issues makes a still-waiting access fault again.
+                    FaultMapResult::NoRange if unread => {}
                     FaultMapResult::NoRange | FaultMapResult::Cancel => {
                         if !counted {
                             cancelled += 1;
@@ -2388,7 +2393,7 @@ mod tests {
     }
 
     /// The fetch that confirms takes no more faults than the queue has slots left after the fatal one, so none that it
-    /// takes loses its place.
+    /// takes loses its place. A fault read while another is still unread is not cancelled.
     #[test]
     fn the_confirming_fetch_leaves_the_slot_of_the_fatal_fault_alone() {
         let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
@@ -2420,11 +2425,27 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(out.cancelled, 2);
+        // The unread `other` is left for the replay: only the fatal fault is cancelled, and its slot is kept.
+        assert_eq!(out.cancelled, 1);
         assert_eq!(gpu.inner.get, 3);
-        assert_eq!(ring_state.free_cancel_slots(), 0);
-        assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
+        assert_eq!(ring_state.free_cancel_slots(), 1);
+        assert!(!ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
         assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_8000));
+    }
+
+    /// Capacity one: the confirming fetch reads the first of two range-less accesses. The second is still unread, so
+    /// the first is not cancelled: the global cancel would end the second too, with its identity not queued.
+    #[test]
+    fn a_fault_without_a_range_beside_an_unread_one_is_not_cancelled() {
+        let first = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let second = make_pkt(0x3_fbfd_8000, 0xdead_beef_1000, 2, 0, true);
+        let (out, gpu, ring_state) = pass_with_refaults(&[first], &[first, second], 1);
+        assert_eq!(out.cancelled, 0);
+        assert_eq!(out.first_cancelled, None);
+        assert_eq!(out.replay_issued, ReplayType::Start);
+        assert!(!gpu.inner.writes.contains(&CANCEL_GLOBAL));
+        assert_eq!(gpu.inner.get, 2);
+        assert!(!ring_state.has_ready_cancelled());
     }
 
     /// A live fault that the first fetch left in the ring is dropped by the flush, and served once, when the replay
