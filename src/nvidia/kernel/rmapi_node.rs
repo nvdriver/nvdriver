@@ -1058,6 +1058,17 @@ pub(crate) fn publish_hwmon_sample(
     TEST_HWMON_SAMPLE.with(|last| *last.borrow_mut() = Some(sample.clone()));
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn invalidate_voltage_for_hwmon(gpu_id: u32) {
+    #[cfg(not(test))]
+    // SAFETY: The adapter validates the GPU slot and serializes with readers.
+    unsafe {
+        nv_rs_hwmon_invalidate_volt(gpu_id);
+    }
+    #[cfg(test)]
+    let _ = gpu_id;
+}
+
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
 /// The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -9051,7 +9062,7 @@ pub(crate) unsafe fn update_live_telemetry(
         #[cfg(not(test))]
         {
             if invalidate_hwmon_volt {
-                nv_rs_hwmon_invalidate_volt(gpu_id);
+                invalidate_voltage_for_hwmon(gpu_id);
             }
             if invalidate_hwmon_mem_clk {
                 nv_rs_hwmon_invalidate_mem_clk(gpu_id);
