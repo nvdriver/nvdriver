@@ -103,10 +103,10 @@ On every distribution, the QEMU steps use KVM and need read/write access to
 `NV_RS_VM_ACCEL=tcg` for the check to use software emulation, which is slower.
 
 Both KVM and TCG need a non-empty kernel image matching the guest module build.
-The initramfs builder tries `/usr/lib/modules/$(uname -r)/vmlinuz` and then
-`/boot/vmlinuz-$(uname -r)`. If neither is readable and you cannot read the
-latter with `sudo -n cat`, set `NV_RS_VMLINUZ` to the path of a readable
-matching image before running the check.
+The initramfs builder tries `/usr/lib/modules/${KERNEL_UNAME:-$(uname -r)}/vmlinuz`
+and then `/boot/vmlinuz-${KERNEL_UNAME:-$(uname -r)}`. If neither is readable and
+you cannot read the latter with `sudo -n cat`, set `NV_RS_VMLINUZ` to the path of
+a readable matching image before running the check.
 
 ### NixOS
 
