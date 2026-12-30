@@ -35633,6 +35633,125 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
+    fn gv100_resume_hub_post_cap_non_replayable_mmu_fault_pri_error_vs_clear() {
+        let _guard = crate::rmapi_node::lock_test_engine_pool();
+        with_uflush_pci(|mock, pci| {
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 0x0000_b300;
+            eng.runtime_gen = 7;
+            eng.pci = pci;
+            eng.irq_ctx_slot = 0;
+            eng.irq_armed = true;
+
+            let eighth_fault = NonReplayableMmuFault {
+                fault_va: 0x0000_0002_1000_7000,
+                inst_ptr: 0x0000_0003_abcd_0000,
+                fault_info: 0x4444_0001,
+                fault_status: 0x8000_0002,
+            };
+
+            let setup_eight_faults = |post_cap_status: u32| {
+                RC_RING_FULL.with(|f| f.set(false));
+                SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+                mock.with(|m| {
+                    m.plain_regs.insert(0x10_0e60, post_cap_status);
+                    m.read_seq.insert(
+                        0x10_0e60,
+                        std::collections::VecDeque::from([0x8000_0002u32; 8]),
+                    );
+                    m.read_seq.insert(
+                        0x10_0e4c,
+                        std::collections::VecDeque::from([
+                            0x1000_0000,
+                            0x1000_1000,
+                            0x1000_2000,
+                            0x1000_3000,
+                            0x1000_4000,
+                            0x1000_5000,
+                            0x1000_6000,
+                            0x1000_7000,
+                        ]),
+                    );
+                    m.plain_regs.insert(0x10_0e4c, 0x1000_7000);
+                    m.plain_regs.insert(0x10_0e50, 0x0000_0002);
+                    m.plain_regs.insert(0x10_0e54, 0xabcd_0000);
+                    m.plain_regs.insert(0x10_0e58, 0x0000_0003);
+                    m.plain_regs.insert(0x10_0e5c, 0x4444_0001);
+                    m.fail_reg_writes.clear();
+                    m.fail_reg_writes.push(u64::from(PFB_NISO_INTR));
+                    m.reg_writes.clear();
+                });
+            };
+
+            // 1. Post-cap confirming read returns a PRI error word (`0xbadf_1100`):
+            //    must NOT treat it as `latch_clear`, must quarantine HUB before attempting
+            //    `PFB_NISO_INTR` clear while retaining the eighth fault snapshot, and a later
+            //    poll seeing the eighth latch unchanged must not re-queue it.
+            eng.irq_servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            eng.irq_servicer.hub_paused_for_capacity = true;
+            eng.quarantined_hub_fault.store(None);
+            LIVE_IRQ_CONTEXTS[0].sync_from_engine(
+                eng.pci,
+                eng.gpu_id,
+                eng.runtime_gen,
+                eng.irq_servicer,
+            );
+            LIVE_IRQ_CONTEXTS[0].armed.store(true, Ordering::Release);
+            setup_eight_faults(0xbadf_1100);
+            assert!(!eng.resume_gv100_hub_irq_if_paused());
+            assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 8);
+            assert!(mock_writes_to(u64::from(PFB_NISO_INTR)).is_empty());
+            assert!(!eng.irq_servicer.hub_paused_for_capacity);
+            assert_eq!(eng.irq_servicer.stuck_mask & PMC_BIT_HUB, PMC_BIT_HUB);
+            assert_eq!(eng.load_quarantined_hub_fault(), Some(eighth_fault));
+            assert_eq!(
+                LIVE_IRQ_CONTEXTS[0].quarantined_hub_fault.load(),
+                Some(eighth_fault)
+            );
+            mock.with(|m| {
+                m.read_seq.remove(&0x10_0e60);
+                m.read_seq.remove(&0x10_0e4c);
+                m.plain_regs.insert(0x10_0e60, eighth_fault.fault_status);
+            });
+            eng.queue_gv100_non_replayable_mmu_fault();
+            assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 8);
+
+            // 2. Post-cap confirming read returns genuine clear (`0`), followed by a failing
+            //    `PFB_NISO_INTR` write that forces HUB quarantine: `latch_clear = true` drops
+            //    the saved snapshot on quarantine.
+            eng.irq_servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            eng.irq_servicer.hub_paused_for_capacity = true;
+            eng.quarantined_hub_fault.store(None);
+            LIVE_IRQ_CONTEXTS[0].sync_from_engine(
+                eng.pci,
+                eng.gpu_id,
+                eng.runtime_gen,
+                eng.irq_servicer,
+            );
+            setup_eight_faults(0);
+            assert!(!eng.resume_gv100_hub_irq_if_paused());
+            assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 8);
+            assert!(!mock_writes_to(u64::from(PFB_NISO_INTR)).is_empty());
+            assert!(!eng.irq_servicer.hub_paused_for_capacity);
+            assert_eq!(eng.irq_servicer.stuck_mask & PMC_BIT_HUB, PMC_BIT_HUB);
+            assert_eq!(eng.load_quarantined_hub_fault(), None);
+            assert_eq!(LIVE_IRQ_CONTEXTS[0].quarantined_hub_fault.load(), None);
+
+            mock.with(|m| {
+                m.read_seq.remove(&0x10_0e60);
+                m.read_seq.remove(&0x10_0e4c);
+                m.fail_reg_writes.clear();
+            });
+            LIVE_IRQ_CONTEXTS[0].armed.store(false, Ordering::Release);
+            eng.irq_ctx_slot = u8::MAX;
+            eng.irq_armed = false;
+            eng.clear_and_free();
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
     fn retire_removed_pci_makes_retirement_pending_active_slot_available() {
         const GPU_ID: u32 = 0x51a0;
         let mock = MockPraminGuard::install();

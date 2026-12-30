@@ -1179,10 +1179,10 @@ pub fn peek_non_replayable_mmu_fault(
     use crate::gpu::bar0_poll::is_pri_fault_word;
 
     let fstat = io.read32(MMU_FAULT_STATUS)?;
-    if fstat == u32::MAX {
+    if is_pri_fault_word(fstat) {
         return Err(NvStatus(0x0000_0065));
     }
-    if is_pri_fault_word(fstat) || (fstat & MMU_FAULT_STATUS_VALID) == 0 {
+    if (fstat & MMU_FAULT_STATUS_VALID) == 0 {
         return Ok(None);
     }
     let addr_lo = io.read32(MMU_FAULT_ADDR_LO)?;
@@ -5349,7 +5349,10 @@ mod tests {
         ] {
             gpu.set(reg, 0xbadf_1100);
         }
-        assert_eq!(poll_non_replayable_mmu_fault(&mut gpu).unwrap(), None);
+        assert_eq!(
+            poll_non_replayable_mmu_fault(&mut gpu),
+            Err(NvStatus(0x0000_0065))
+        );
         assert_eq!(gpu.read32(MMU_FAULT_STATUS).unwrap(), 0xbadf_1100);
 
         // Valid aligned low addresses (including aperture/engine bits) must NOT be rejected.
