@@ -1080,7 +1080,8 @@ def stock_drm_preload_line(kver: str) -> str:
     Best-effort on purpose: CONFIG_DRM is built in on PVE and several distro kernels, so
     `drm.ko` does not exist there, and a hard `insmod ... && \\` chain aborts the whole stock
     arm before `nvidia.ko` is ever tried."""
-    return f"insmod /usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko 2>/dev/null || true"
+    drm = f"/usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko"
+    return f"insmod {drm} 2>/dev/null || {{ xz -dc {drm}.xz > /tmp/drm.ko && insmod /tmp/drm.ko; }} 2>/dev/null || true"
 
 
 def resolve_host_kmod_kind(kbase: Path, rel_ko: str, builtin_lines: Optional[set[str]] = None) -> Tuple[str, Optional[Path]]:

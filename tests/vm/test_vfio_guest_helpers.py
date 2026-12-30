@@ -2321,8 +2321,21 @@ class StockLoadBlockTests(unittest.TestCase):
         self.assertTrue(line.startswith("insmod "))
         self.assertIn("/usr/lib/modules/6.8.12-30-pve/kernel/drivers/gpu/drm/drm.ko", line)
         self.assertIn("2>/dev/null || true", line)
-        # A hard `insmod ... &&` chain aborts the arm where CONFIG_DRM is built in (PVE).
-        self.assertNotIn("&&", line)
+        # A hard `insmod ... &&` chain aborts the arm where CONFIG_DRM is built in (PVE):
+        # the first insmod must be followed by `||`, never by `&&`.
+        first = line.split("{", 1)[0]
+        self.assertNotIn("&&", first)
+        self.assertIn("||", first)
+
+    def test_drm_insmod_falls_back_to_the_compressed_module(self) -> None:
+        # Debian ships drm.ko.xz, not drm.ko: the line must decompress and load the xz
+        # module before giving up, still best-effort.
+        kver = "6.12.48+deb13-amd64"
+        drm = f"/usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko"
+        line = vfio.stock_drm_preload_line(kver)
+        self.assertIn(f"insmod {drm} 2>/dev/null ||", line)
+        self.assertIn(f"xz -dc {drm}.xz > /tmp/drm.ko && insmod /tmp/drm.ko", line)
+        self.assertTrue(line.endswith("2>/dev/null || true"))
 
 
 class StageBusyboxTests(unittest.TestCase):
