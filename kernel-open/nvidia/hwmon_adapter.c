@@ -707,12 +707,15 @@ static bool nv_rs_hwmon_pin_stamp_for_sample(const struct nv_rs_hwmon_sample *sa
 
         /* Sample both clocks under the lock so the wait counts once.
          * Remove the request fraction before rounding elapsed time up.
-         * Subtract milliseconds modulo 2^32 across a clock wrap. */
+         * Subtract milliseconds modulo 2^32 across a clock wrap. A request
+         * time ahead of now wraps to a huge age, so it must not be incremented
+         * back into range. */
         received = jiffies;
         now_ns = ktime_get_ns();
         now_ms = div_u64(now_ns, NSEC_PER_MSEC);
         age_ms = (u32)now_ms - sample->pin_time_ms;
-        if (now_ns - now_ms * NSEC_PER_MSEC > (sample->pin_time_valid - 1) * 4000ULL)
+        if (age_ms < NV_RS_HWMON_PIN_MAX_AGE_MS &&
+            now_ns - now_ms * NSEC_PER_MSEC > (sample->pin_time_valid - 1) * 4000ULL)
             age_ms++;
     } else {
         age_ms = sample->pin_acq_age_ms;

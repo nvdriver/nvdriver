@@ -1652,6 +1652,22 @@ static void test_pin_request_order(void)
     unregister_delayed_shunt();
 }
 
+static void test_pin_future_request(void)
+{
+    register_delayed_shunt();
+    /* The request is 1 ms ahead of the clock with a 0.5 ms fraction. The
+     * age must not wrap to zero and count as fresh. */
+    mock_jiffies = 1000;
+    mock_clock_offset_ns = 500000;
+    mock_sample.pin_time_valid = 2;
+    mock_sample.pin_time_ms = 1001;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_NONE,
+          "future request time does not bind mirrored shunts");
+    mock_clock_offset_ns = 0;
+    unregister_delayed_shunt();
+}
+
 static struct pci_dev init_pci_dev(struct pci_bus *bus, unsigned int devfn, u16 device)
 {
     return (struct pci_dev){ .bus = bus, .devfn = devfn, .dev.is_pci = 1,
@@ -3346,6 +3362,7 @@ int main(void)
     test_mirrored_board_power_age();
     test_pin_provider_delay();
     test_pin_request_order();
+    test_pin_future_request();
     test_gv100_worker_startup();
     test_gv100_worker_hbm();
     test_gv100_worker_voltage_lifecycle();
