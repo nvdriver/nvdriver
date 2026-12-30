@@ -2690,6 +2690,7 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
                                      u64 deadline_ns, const u64 *first_offset, u32 first_value)
 {
     int error = 0;
+    bool timed_out = false;
     unsigned long flags = 0;
     if (!p || (offset & 3) || (first_offset && (*first_offset & 3))) return -EINVAL;
     mutex_lock(&p->access);
@@ -2705,7 +2706,7 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
              (first_offset && *first_offset > p->length - 4))
         error = -ERANGE;
     else if (deadline_ns != U64_MAX && ktime_get_ns() > deadline_ns)
-        error = -ETIMEDOUT;
+        timed_out = true;
     else {
         if (before_write)
             before_write(ctx);
@@ -2716,6 +2717,12 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
     if (boot)
         raw_spin_unlock_irqrestore(&p->aer_publish_lock, flags);
     mutex_unlock(&p->access);
+    if (timed_out) {
+        dev_warn_ratelimited(&p->pdev->dev,
+                             "Boot deadline expired before BAR0 write at offset %#llx\n",
+                             (unsigned long long)offset);
+        return -ETIMEDOUT;
+    }
     return error;
 }
 int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value,

@@ -169,6 +169,7 @@ static int config_read_error;
 static int dev_infos,dev_warns;
 #define dev_info(d,...) ((void)(d),++dev_infos)
 #define dev_warn(d,...) ((void)(d),++dev_warns)
+#define dev_warn_ratelimited dev_warn
 #ifdef NV_RS_PCI_TEST_REBAR
 /* Only the ReBAR paths log errors. */
 static int dev_errs;
