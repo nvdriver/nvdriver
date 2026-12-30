@@ -785,7 +785,8 @@ struct nv_peer_buf {
  * The mutually exclusive lab and probe modes use the first 20 entries. */
 #define NV_PEER_PAIRS 5
 #define NV_PEER_ROUTES (2 * NV_PEER_PAIRS)
-#define NV_PEER_DMA_LIMIT 1024
+/* Shared across all native routes and requester page trees. */
+#define NV_PEER_DMA_LIMIT 2048
 #define NV_PEER_RESERVE 16
 static struct nv_peer_buf *nv_peer_slots[NV_PEER_ROUTES * NV_PEER_DMA_LIMIT];
 static atomic_t nv_peer_attached[NV_PEER_ROUTES];
@@ -1193,8 +1194,11 @@ static int nv_peer_native_slot(int route, unsigned int mask)
             count++;
         charged += max(count, NV_PEER_RESERVE);
     }
-    if (charged > NV_PEER_DMA_LIMIT)
+    if (charged > NV_PEER_DMA_LIMIT) {
+        pr_info_ratelimited("nvidia_rs: TU116 peer DMA capacity exhausted (route=%d, requested=%u including reserves, limit=%d)\n",
+                            route, charged, NV_PEER_DMA_LIMIT);
         return -1;
+    }
 
     first = route * NV_PEER_DMA_LIMIT;
     for (i = first; i < first + NV_PEER_DMA_LIMIT; i++)

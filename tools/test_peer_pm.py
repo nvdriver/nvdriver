@@ -54,6 +54,7 @@ static int nv_peer_active;
 #define dma_buf_put(buf) ((void)0)
 #define dev_info(...) ((void)0)
 #define dev_info_ratelimited(...) ((void)0)
+#define pr_info_ratelimited(...) ((void)0)
 static unsigned long nv_peer_pm_holds;
 static int provider_calls;
 #define BIT(n) (1UL << (n))
@@ -125,8 +126,12 @@ static void capacity(void)
 {
     struct bus buses[] = {{0x21}, {0x25}, {0x26}, {0x27}, {0x28}, {0x29}};
     struct pci_dev gpu[6], *hub = &gpu[5];
+    enum {
+        shared = NV_PEER_DMA_LIMIT - NV_PEER_ROUTES * NV_PEER_RESERVE,
+        max_direction = shared + NV_PEER_RESERVE,
+    };
     /* One full module plus the shared capacity reused after withdrawal. */
-    struct nv_peer_buf cookies[1024 + 864] = {0};
+    struct nv_peer_buf cookies[NV_PEER_DMA_LIMIT + shared] = {0};
     unsigned used = 0;
 
     for (int i = 0; i < 6; i++)
@@ -158,34 +163,60 @@ static void capacity(void)
     for (int i = 0; i < 5; i++)
         nv_rs_uvm_peer_unmap(old[i].requester, &old[i], 0, 0);
 
-    /* Six-card Strata distribution, with all hub requests on one pair. */
+    /* Unbound, with all hub requests on one pair. This formerly filled
+     * the shared capacity with four unused directions. */
     for (int i = 0; i < 275; i++)
         publish(&cookies[used++], hub, gpu);
     for (int i = 0; i < 5; i++)
         for (int j = 0; j < 137; j++)
             publish(&cookies[used++], &gpu[i], hub);
-    assert(used == 960 && nv_peer_native_slot(0, 31) < 0);
+    assert(used == 960 && nv_peer_attached[0] == 275);
+    while (used) {
+        struct nv_peer_buf *p = &cookies[--used];
+        nv_rs_uvm_peer_unmap(p->requester, p, 0, 0);
+    }
+
+    /* Strata UD-IQ3_S reached 976 mappings with three unused directions.
+     * Split the 282 hub requests across its two active directions. The
+     * next 28->29 mapping used to fail during the final 5->4 handoff. */
+    for (int i = 0; i < 282; i++)
+        publish(&cookies[used++], hub, &gpu[3 + i % 2]);
+    for (int i = 0; i < 5; i++)
+        for (int j = 0; j < (i == 4 ? 106 : 147); j++)
+            publish(&cookies[used++], &gpu[i], hub);
+    assert(used == 976);
+    int last = nv_peer_slot(true, 0x28, 0x29);
+    assert(nv_peer_native_slot(last, 31) >= 0);
+    publish(&cookies[used++], &gpu[4], hub);
+    /* Grow past the old module cap and keep all three reserves intact. */
+    while (used < NV_PEER_DMA_LIMIT - 3 * NV_PEER_RESERVE) {
+        publish(&cookies[used], &gpu[used % 5], hub);
+        used++;
+    }
+    assert(used == 2000 && nv_peer_native_slot(last, 31) < 0);
+    assert(nv_peer_native_slot(0, 31) >= 0);
     /* A requester with outbound DMA only must still refuse reset. */
     mutex_unlock(&nv_peer_gate);
-    assert(nv_rs_peer_block_endpoint(&gpu[4]));
+    assert(nv_rs_peer_block_endpoint(&gpu[2]));
     nv_peer_blocked = 0;
     mutex_lock(&nv_peer_gate);
     while (used) {
         struct nv_peer_buf *p = &cookies[--used];
         nv_rs_uvm_peer_unmap(p->requester, p, 0, 0);
     }
+    assert(!nv_peer_active && unmaps == ARRAY_SIZE(old) + 960 + 2000 && detaches == unmaps);
 
     /* Saturate one direction, then claim all nine other reserves. */
-    while (used < 880)
+    while (used < max_direction)
         publish(&cookies[used++], hub, gpu);
     assert(nv_peer_native_slot(0, 31) < 0 && nv_peer_native_slot(0, 1) >= 0);
     for (int i = 1; i < 10; i++) {
         struct pci_dev *outer = &gpu[i % 5];
-        for (int j = 0; j < 16; j++)
+        for (int j = 0; j < NV_PEER_RESERVE; j++)
             publish(&cookies[used++], i < 5 ? hub : outer, i < 5 ? outer : hub);
         assert(nv_peer_native_slot(i, 31) < 0);
     }
-    assert(used == 1024 && !nv_rs_peer_withdraw_dma(cookies));
+    assert(used == NV_PEER_DMA_LIMIT && !nv_rs_peer_withdraw_dma(cookies));
     mutex_unlock(&nv_peer_gate);
     assert(nv_rs_peer_block_endpoint(gpu));
     mutex_lock(&nv_peer_gate);
@@ -194,20 +225,20 @@ static void capacity(void)
     assert(nv_rs_peer_withdraw_dma(cookies) && nv_rs_peer_withdraw_dma(cookies));
     assert(!nv_rs_peer_dma_drainable(cookies));
     assert(nv_rs_peer_drainable(cookies) && !nv_rs_peer_valid(cookies));
-    assert(nv_peer_attached[0] == 879 && nv_peer_refs[0] == 896);
+    assert(nv_peer_attached[0] == max_direction - 1 && nv_peer_refs[0] == max_direction + NV_PEER_RESERVE);
     publish(&cookies[used++], hub, &gpu[1]);
-    assert(nv_peer_native_slot(1, 31) < 0 && nv_peer_active == 1025);
+    assert(nv_peer_native_slot(1, 31) < 0 && nv_peer_active == NV_PEER_DMA_LIMIT + 1);
     nv_rs_uvm_peer_unmap(hub, cookies, 0, 0);
-    assert(!nv_peer_registered(cookies) && nv_rs_peer_valid(&cookies[1024]));
-    assert(nv_peer_native_slot(1, 31) < 0 && nv_peer_attached[0] == 879);
+    assert(!nv_peer_registered(cookies) && nv_rs_peer_valid(&cookies[NV_PEER_DMA_LIMIT]));
+    assert(nv_peer_native_slot(1, 31) < 0 && nv_peer_attached[0] == max_direction - 1);
     /* Withdraw the entire route. The remaining healthy direction can
      * borrow every shared slot while the old cookies stay registered. */
-    for (int i = 1; i < 880; i++)
+    for (int i = 1; i < max_direction; i++)
         assert(nv_rs_peer_withdraw_dma(&cookies[i]));
-    assert(!nv_peer_attached[0] && nv_peer_refs[0] == 895);
+    assert(!nv_peer_attached[0] && nv_peer_refs[0] == max_direction + NV_PEER_RESERVE - 1);
     while (used < ARRAY_SIZE(cookies))
         publish(&cookies[used++], hub, &gpu[1]);
-    assert(nv_peer_native_slot(1, 31) < 0 && nv_peer_attached[1] == 880);
+    assert(nv_peer_native_slot(1, 31) < 0 && nv_peer_attached[1] == max_direction);
     while (used > 1) {
         struct nv_peer_buf *p = &cookies[--used];
         nv_rs_uvm_peer_unmap(p->requester, p, 0, 0);
@@ -216,7 +247,7 @@ static void capacity(void)
         assert(!nv_peer_attached[i]);
     for (int i = 0; i < 9; i++)
         assert(!nv_peer_inbound[i] && !nv_peer_outbound[i] && !nv_peer_refs[i]);
-    assert(!nv_peer_active && unmaps == ARRAY_SIZE(old) + 960 + ARRAY_SIZE(cookies) && detaches == unmaps);
+    assert(!nv_peer_active && unmaps == ARRAY_SIZE(old) + 960 + 2000 + ARRAY_SIZE(cookies) && detaches == unmaps);
     mutex_unlock(&nv_peer_gate);
 }
 
@@ -387,7 +418,7 @@ assert gate_at < aer.index("nv_rs_gpu_owner_runtime_stop_bounded(")
 assert aer.index("nv_rs_gpu_owner_runtime_stop_bounded(") < aer.rindex(clear_master)
 reset = body(pci, "static pci_ers_result_t nv_rs_aer_slot_reset(")
 assert "nv_rs_peer_block_endpoint(pdev)" in reset
-print("PASS native DMA reservations, six-GPU distribution and withdrawal accounting")
+print("PASS native DMA reservations, 976 to 2000 Strata mappings and withdrawal accounting")
 print("PASS busy PM refusal preserves leases, fatal transitions remain terminal")
 
 # Exercise the real lease and AER callback. At the peer gate, interleave

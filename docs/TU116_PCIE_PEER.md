@@ -74,12 +74,18 @@ the owner's backing. The query grants no peer access and supplies no
 requester DMA address. Creating peer page-table entries still requires
 an allowed route.
 
-The module allows up to 1,024 simultaneous native DMA attachments. It
+The module allows up to 2,048 simultaneous native DMA attachments. It
 reserves 16 for each enabled direction. With all five pairs enabled,
-864 more are shared, so one direction can use at most 880. Disabled
-pairs consume no reserve. Clients on the same direction share its
-allowance. A request can still exceed the available shared capacity or
-the separate limit of 1,024 leases per requester page tree.
+1,888 more are shared, so one direction can use at most 1,904 across
+clients and page trees. Disabled pairs consume no reserve. Each requester
+page tree still has a separate limit of 1,024 leases.
+
+For example, the six-GPU Strata configuration uses seven directions.
+When each has at least 16 attachments, the three idle directions keep
+48 slots in reserve, leaving 2,000 for the active directions. A single
+CUDA allocation can require several attachments. If the shared limit
+blocks a mapping, the kernel logs a rate-limited
+`TU116 peer DMA capacity exhausted` message.
 
 A quarantined attachment counts against its direction until DMA detach.
 Confirmed withdrawal returns its DMA capacity immediately. The cookie
