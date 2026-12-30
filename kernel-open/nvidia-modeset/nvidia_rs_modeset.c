@@ -10813,9 +10813,13 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	if (num_disps > 0)
 		head.disp_handles[0] = 1u;
 	if (abi == NV_RS_KMS_CLIENT_620) {
-		/* 620 dropped subdevice_mask: copy the fields before it, then the fields after it. */
-		memcpy(&head620, &head, 2 * sizeof(u32));
-		memcpy(&head620.num_heads, &head.num_heads, sizeof(head620) - 2 * sizeof(u32));
+		/* 620 dropped subdevice_mask: assign each field so no copy crosses a member boundary. */
+		memset(&head620, 0, sizeof(head620));
+		head620.status = head.status;
+		head620.device_handle = head.device_handle;
+		head620.num_heads = head.num_heads;
+		head620.num_disps = head.num_disps;
+		memcpy(head620.disp_handles, head.disp_handles, sizeof(head620.disp_handles));
 		memcpy(zeros, &head620, sizeof(head620));
 	} else {
 		memcpy(zeros, &head, sizeof(head));
