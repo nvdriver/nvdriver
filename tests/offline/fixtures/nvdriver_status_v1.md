@@ -44,3 +44,9 @@ They model known facts about the session or source ABI. These fields describe
 the fixture inputs and do not name new sysfs attributes. A change between the
 two resume counts invalidates the reading. `acquired_at_ns` in the input supplies
 a known producer time for a valid sample.
+
+`cold` and `stale` are consumer-side labels. The headless reader keeps no session
+memory, so for these inputs it reports the raw `ENODATA` gap as `unavailable`.
+The replay test checks that real outcome. The fixture's `before_first_sample`,
+`previous_acquired_at_ns` and `freshness_limit_ns` inputs are context for a
+consumer that keeps state across reads.

@@ -214,9 +214,14 @@ class NvdriverStatusConsumerFixtureTests(unittest.TestCase):
                     actual = _run_status(sysfs, "--hbm2", TARGET_BDF)["sample"]
 
                 expected = dict(sample)
-                # The kernel exposes ENODATA and omits the producer time.
+                # cold and stale need session memory (first sample, previous acquisition time)
+                # that a headless read does not have. The reader reports the raw ENODATA gap
+                # as unavailable, so check that real outcome rather than the consumer label.
                 if expected["state"] in {"cold", "stale"}:
+                    self.assertEqual(inputs.get("errno"), "ENODATA")
+                    self.assertEqual((actual["state"], actual.get("errno")), ("unavailable", "ENODATA"))
                     expected["state"] = "unavailable"
+                # The kernel exposes ENODATA and omits the producer time.
                 expected.pop("acquired_at_ns", None)
                 self.assertEqual(actual, expected)
 
