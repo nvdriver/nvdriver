@@ -38,7 +38,49 @@ def _group_alive(pgid):
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        return True
     return True
+
+
+def _group_has_live_members(pgid):
+    """Return True if any live member of `pgid` exists, False if none, or None if unknown."""
+    if not _group_alive(pgid):
+        return False
+    if not sys.platform.startswith("linux") or not os.path.isfile("/proc/self/stat"):
+        return None
+    try:
+        entries = os.scandir("/proc")
+    except OSError:
+        return None
+    with entries:
+        for entry in entries:
+            if not (entry.name.isascii() and entry.name.isdigit()):
+                continue
+            pid = int(entry.name)
+            try:
+                if os.getpgid(pid) != pgid:
+                    continue
+                with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as stat_file:
+                    stat = stat_file.read()
+            except OSError:
+                continue
+            rparen = stat.rfind(")")
+            if rparen == -1:
+                continue
+            fields = stat[rparen + 2 :].split()
+            if len(fields) < 18:
+                continue
+            try:
+                pgrp = int(fields[2])
+                num_threads = int(fields[17])
+            except ValueError:
+                continue
+            if pgrp != pgid:
+                continue
+            if fields[0] not in ("Z", "X", "x") or num_threads > 1:
+                return True
+    return False
 
 
 def _cleanup_process_group(proc, grace):
@@ -48,28 +90,40 @@ def _cleanup_process_group(proc, grace):
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
-        pass
-    deadline = time.monotonic() + grace
-    # Never reap the leader before the last group signal.
-    if not reaped:
-        try:
-            if callable(getattr(os, "waitid", None)):
-                while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    time.sleep(min(0.02, remaining))
-            else:
-                time.sleep(grace)
-        except ChildProcessError:
-            reaped = True
-    if reaped:
-        # A reaped leader no longer pins the group ID; the group keeps it reserved
-        # only while members live, so wait for them and signal only a live group.
-        while _group_alive(proc.pid) and time.monotonic() < deadline:
-            time.sleep(0.02)
-        if not _group_alive(proc.pid):
+        if reaped:
             return
+    deadline = time.monotonic() + grace
+    has_waitid = callable(getattr(os, "waitid", None))
+    # Never reap the leader before the last group signal.
+    while True:
+        leader_exited = reaped
+        if not reaped and has_waitid:
+            try:
+                leader_exited = (
+                    os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+                )
+            except ChildProcessError:
+                reaped = True
+                leader_exited = True
+
+        if reaped and not _group_alive(proc.pid):
+            # A reaped leader no longer pins the group ID; never signal a dead group.
+            return
+        if (leader_exited or not has_waitid) and _group_has_live_members(proc.pid) is False:
+            break
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.02, remaining))
+
+    if not _group_alive(proc.pid):
+        if not reaped:
+            try:
+                proc.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                pass
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
