@@ -95,8 +95,8 @@ pub struct OpenLoop {
     target: u16,
     /// The one that was asked for.
     wanted: u16,
-    /// [`stop`](Self::stop) has started to write the VBIOS's words in one move and not finished.
-    restoring: bool,
+    /// While the VBIOS's words are written in one move, the ends of the move before: `now` and `target`.
+    restoring: Option<[u16; 2]>,
 }
 
 const fn ndiv(word: u32) -> u16 {
@@ -147,7 +147,7 @@ impl OpenLoop {
             now,
             target: now,
             wanted: wanted.min(MAX_NDIV).max(now),
-            restoring: false,
+            restoring: None,
         })
     }
 
@@ -235,8 +235,8 @@ impl OpenLoop {
             Some(celsius) if celsius < HOT_C => self.now.min(self.target),
             _ => boot,
         };
-        if self.restoring {
-            self.check_restored(io)?;
+        if let Some(ends) = self.restoring {
+            self.check_restored(io, ends)?;
             self.restore_all(io, &mut delay_us)?;
         }
         self.go(io, core, &mut delay_us)
@@ -244,47 +244,50 @@ impl OpenLoop {
 
     /// Puts the requests back as they were found, also after an error of a move. The core clock goes back
     /// first: if it does not take its word, the others stay where they are and the error is returned.
-    /// Otherwise every other request is tried, and the first error is returned.
+    /// Otherwise every other request is tried, and the first error is returned. The next [`settle`](Self::settle)
+    /// then finishes the restore before it moves a clock.
     pub fn stop<I: RegisterIo>(
         &mut self,
         io: &mut I,
         mut delay_us: impl FnMut(&mut I, u32),
     ) -> Result<(), Error> {
-        let boot = ndiv(self.boot[0]);
         // The steps end early where a move broke off, and there is no step to make if that was the first
-        // one. Lower is safe in one move, so write every request that is not back yet and look.
-        let _ = self.go(io, boot, &mut delay_us);
+        // one. Lower is safe in one move, so write every request that is not back yet and look. A restore
+        // that broke off is only finished: a step would change what the requests may hold.
+        if self.restoring.is_none() {
+            let _ = self.go(io, ndiv(self.boot[0]), &mut delay_us);
+        }
         self.restore_all(io, &mut delay_us)
     }
 
-    /// Writes the VBIOS's words in one move. Until all of them are back, `now` and `target` do not say
-    /// what every request holds.
+    /// Writes the VBIOS's words in one move. Once the core clock is back, `now` and `target` say so, also
+    /// when another request then fails.
     fn restore_all<I: RegisterIo>(
         &mut self,
         io: &mut I,
         delay_us: &mut impl FnMut(&mut I, u32),
     ) -> Result<(), Error> {
-        self.restoring = true;
+        self.restoring.get_or_insert([self.now, self.target]);
         // The others fall after the core clock, never before it.
         restore(io, CLOCKS[0].request, self.boot[0], delay_us)?;
+        let boot = ndiv(self.boot[0]);
+        (self.now, self.target) = (boot, boot);
         let mut result: Result<(), Error> = Ok(());
         for (clock, word) in CLOCKS.iter().zip(self.boot).skip(1) {
             result = result.and(restore(io, clock.request, word, delay_us));
         }
         result?;
-        let boot = ndiv(self.boot[0]);
-        (self.now, self.target) = (boot, boot);
-        self.restoring = false;
+        self.restoring = None;
         Ok(())
     }
 
     /// Whether every request still holds a word of this driver after a restore that broke off: one of
-    /// the last move's two ends, or the VBIOS's. Writes nothing.
-    fn check_restored<I: RegisterIo>(&self, io: &mut I) -> Result<(), Error> {
+    /// the two `ends` of the move before, or the VBIOS's. Writes nothing.
+    fn check_restored<I: RegisterIo>(&self, io: &mut I, ends: [u16; 2]) -> Result<(), Error> {
         for (index, clock) in CLOCKS.iter().enumerate() {
             let found = io.read32(clock.request)?;
-            let ends = [self.now, self.target].map(|core| self.word(index, core));
-            if found != self.boot[index] && !ends.contains(&found) {
+            let words = ends.map(|core| self.word(index, core));
+            if found != self.boot[index] && !words.contains(&found) {
                 return Err(Error::Request(clock.request, found));
             }
         }
@@ -623,6 +626,24 @@ mod tests {
         card.stuck = None;
         clocks.settle(&mut card, Some(HOT_C), nap).unwrap();
         assert_eq!((clocks.ndiv(), card.multipliers()), (32, [32, 60, 60, 65]));
+    }
+
+    #[test]
+    fn the_recorded_core_clock_is_the_vbios_one_after_another_request_fails_to_restore() {
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        card.stuck = Some(CLOCKS[2].request);
+        let error = Error::Request(CLOCKS[2].request, card.words[&CLOCKS[2].request]);
+        assert_eq!(clocks.stop(&mut card, nap), Err(error));
+        assert_eq!(clocks.ndiv(), 32);
+        // The next settle finishes the restore first, and that request still does not move.
+        assert!(clocks.settle(&mut card, Some(40), nap).is_err());
+        card.stuck = None;
+        clocks.stop(&mut card, nap).unwrap();
+        assert_eq!(card.multipliers(), [32, 60, 60, 65]);
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        assert_eq!(card.multipliers(), [80, 77, 79, 72]);
     }
 
     #[test]
