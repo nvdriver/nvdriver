@@ -167,6 +167,11 @@ mod tests {
         })
     }
 
+    fn assert_fault_cpu_live(expected: u32) {
+        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, expected);
+    }
+
     #[test]
     fn construct_rejects_non_process_context_and_oom() {
         let _restore = reset_guard();
@@ -176,9 +181,7 @@ mod tests {
         // SAFETY: Configures the single-threaded mock process-context flag.
         unsafe { fixture_event_process(false) };
         assert_eq!(SystemOs::construct(logical).err(), Some(-11));
-        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
-        let live = unsafe { fixture_fault_cpu_live() };
-        assert_eq!(live, 0);
+        assert_fault_cpu_live(0);
         // SAFETY: Configures the single-threaded mock process-context flag.
         unsafe { fixture_event_process(true) };
 
@@ -186,19 +189,15 @@ mod tests {
         // SAFETY: Configures the single-threaded mock CPU allocator fixture.
         unsafe { fixture_fault_cpu_fail_alloc(true) };
         assert_eq!(SystemOs::construct(logical).err(), Some(-12));
-        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
-        let live = unsafe { fixture_fault_cpu_live() };
-        assert_eq!(live, 0);
+        assert_fault_cpu_live(0);
     }
 
     #[test]
     fn reference_try_clone_and_close_enforce_refcount_context_and_retry_semantics() {
-        let _restore = reset_guard();
         let logical = NonZeroU64::new(0x0020_1000).unwrap();
         let mut os = SystemOs::construct(logical).expect("construct SystemOs");
-        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
-        let live = unsafe { fixture_fault_cpu_live() };
-        assert_eq!(live, 1);
+        let _restore = reset_guard();
+        assert_fault_cpu_live(1);
 
         let r1 = os.reference().expect("first OsReference");
         assert_eq!(r1.logical_base(), logical);
@@ -216,13 +215,19 @@ mod tests {
         assert_eq!(os.close(), Err(-16));
         drop(r2);
 
+        // Reverse drop order: drop the clone first and verify the original keeps refcount live.
+        let r3 = os.reference().expect("second OsReference");
+        let r4 = r3.try_clone().expect("clone second OsReference");
+        assert_eq!(os.close(), Err(-16));
+        drop(r4);
+        assert_eq!(os.close(), Err(-16));
+        drop(r3);
+
         // Non-process context blocks close() with -11 without freeing storage.
         // SAFETY: Configures the single-threaded mock process-context flag.
         unsafe { fixture_event_process(false) };
         assert_eq!(os.close(), Err(-11));
-        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
-        let live = unsafe { fixture_fault_cpu_live() };
-        assert_eq!(live, 1);
+        assert_fault_cpu_live(1);
         // SAFETY: Configures the single-threaded mock process-context flag.
         unsafe { fixture_event_process(true) };
 
@@ -230,13 +235,9 @@ mod tests {
         // SAFETY: Configures the single-threaded mock CPU allocator fixture.
         unsafe { fixture_fault_cpu_fail_free(1) };
         assert_eq!(os.close(), Err(-11));
-        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
-        let live = unsafe { fixture_fault_cpu_live() };
-        assert_eq!(live, 1);
+        assert_fault_cpu_live(1);
         assert_eq!(os.close(), Ok(()));
-        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
-        let live = unsafe { fixture_fault_cpu_live() };
-        assert_eq!(live, 0);
+        assert_fault_cpu_live(0);
 
         // Idempotent close and post-close reference rejection (-19).
         assert_eq!(os.close(), Ok(()));
