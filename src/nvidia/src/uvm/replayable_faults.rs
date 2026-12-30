@@ -1804,14 +1804,23 @@ impl ReplayableFaultRing {
             && confirm_complete
             && self.drain_stalled
             && (!carry_grew || self.carried_len as usize >= MAX_QUEUED_CANCELLED_FAULTS);
-        if drain_cancel {
+        // Every pass that issues a global cancel moves the carried identities to the recovery
+        // queue first: `REPLAY_CANCEL_GLOBAL` names no fault, so it ends every waiting access,
+        // the carried ones included. A carried identity left behind would have its access ended
+        // without its identity queued. A fatal fault of the batch owes a global cancel even when
+        // the drain hold-back is not yet satisfied, so the drain runs for any cancel pass, not
+        // only for the drain cancel.
+        let cancel_pass = cancelled > 0 || drain_cancel;
+        let carried_queued = cancel_pass && self.carried_len > 0;
+        if cancel_pass {
             self.drain_carried_to_queue();
         }
-        if cancelled > 0 || drain_cancel {
+        if cancel_pass {
             self.pending_cancel_global = true;
-            // The drain cancel delivers every queued identity, the held ones included, so the
-            // count is the queue length; the pass's own cancels are a subset of it.
-            self.pending_cancel_count = if drain_cancel {
+            // The cancel delivers every queued identity, the drained ones included, so the count
+            // is the queue length; the pass's own cancels are a subset of it. Without a drain the
+            // count stays the pass's own cancels.
+            self.pending_cancel_count = if carried_queued || drain_cancel {
                 self.pending_cancel_count.max(u32::from(self.cancelled_len))
             } else {
                 self.pending_cancel_count.saturating_add(cancelled)
@@ -2500,7 +2509,9 @@ mod tests {
     }
 
     /// The fetch that confirms takes no more faults than the queue has slots left after the fatal one, so none that it
-    /// takes loses its place. A fault read while another is still unread is not cancelled.
+    /// takes loses its place. The fault it confirms while `other` is still unread is carried, but the global cancel
+    /// the fatal fault owes ends its access, so the carry is drained into the recovery queue before the cancel goes
+    /// out: the carried identity reaches RC recovery with everything else the cancel delivers.
     #[test]
     fn the_confirming_fetch_leaves_the_slot_of_the_fatal_fault_alone() {
         let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
@@ -2534,12 +2545,63 @@ mod tests {
                 false,
             )
             .unwrap();
-        // The unread `other` is left for the replay: only the fatal fault is cancelled, and its slot is kept.
-        assert_eq!(out.cancelled, 1);
+        // The unread `other` is left for the replay, so the confirming fetch reads only the one slot the
+        // fatal fault left free. The carried `bad` is drained into the queue before the global cancel the
+        // fatal fault owes ends its access, so the cancel delivers the whole queue and `bad` reaches recovery.
+        assert_eq!(out.cancelled, MAX_QUEUED_CANCELLED_FAULTS as u32);
         assert_eq!(gpu.inner.get, 3);
-        assert_eq!(ring_state.free_cancel_slots(), 1);
-        assert!(!ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
+        assert_eq!(ring_state.free_cancel_slots(), 0);
+        assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
         assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_8000));
+    }
+
+    /// The global cancel a fatal fault owes must not orphan a carried identity (CodeRabbit comment
+    /// 5100390453). The confirming refetch confirms two range-less accesses but leaves a packet
+    /// unread, so both are carried and the drain hold-back is not yet satisfied. The fatal fault in
+    /// the batch still owes `REPLAY_CANCEL_GLOBAL`, which names no fault and ends every waiting
+    /// access, the carried ones included: the carry is drained into the recovery queue before the
+    /// cancel goes out, so both identities reach RC recovery. (The unread packet's own access is the
+    /// bounded loss of a waiting set the refetch could not reach; it stays in the ring for the next
+    /// pass.)
+    #[test]
+    fn a_fatal_fault_does_not_orphan_carried_identities() {
+        let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let more = make_pkt(0x3_fbfd_c000, 0xdead_beef_1000, 2, 0, true);
+        let unread = make_pkt(0x3_fbfd_d000, 0xdead_beef_2000, 2, 0, true);
+        let fatal = make_pkt(0x3_fbfd_8000, 0x7f00_0000_0000, 3, 0, true);
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 3,
+            refaults_each: 0,
+            put_mod: 0,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        // The first fetch reads `bad` and the fatal fault; the confirming fetch, capped at two by the
+        // batch, reads `bad` and `more` again and leaves `unread` in the ring, so both are carried.
+        let mut buf = [[0u32; 8]; 8];
+        buf[..5].copy_from_slice(&[bad, fatal, bad, more, unread]);
+        gpu.inner.put = 2;
+        let mut scratch = [CoalescedFault::empty(); 2];
+        let out = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                false,
+            )
+            .unwrap();
+        // The global cancel the fatal fault owes ends the carried accesses, so both carried
+        // identities are in the recovery queue when it goes out, next to the fatal fault's. The
+        // count is the whole queue the cancel delivers.
+        assert!(gpu.inner.writes.contains(&CANCEL_GLOBAL));
+        assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
+        assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_c000));
+        assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_8000));
+        assert_eq!(out.cancelled, 3);
     }
 
     /// Capacity one: the confirming fetch reads the first of two range-less accesses. The second is still unread, so

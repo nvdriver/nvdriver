@@ -2211,12 +2211,19 @@ Existing entries keep their original numbers.
   fatal, and a page that has a range but cannot be mapped, are cancelled without confirmation. If the same batch holds a
   fault to confirm, their cancel waits for that fetch, because the cancel is global. After the replay the pass polls
   GET and PUT at most `REFAULT_PUT_READS` times, then the fetch reads PUT once more. If nothing came, or if the flush met
-  an unfinished packet, it cancels no unconfirmed fault and the next pass starts over.
+  an unfinished packet, the pass cancels no unconfirmed fault itself; but a fatal fault in the same batch still owes its
+  global cancel, which goes out and ends the unconfirmed access too, and that access is left without a queued identity.
+  A confirmed range-less identity read while the ring still holds unread packets is held in a carry that takes no
+  recovery-queue slot, and the carry is moved into the recovery queue before any global cancel ends its access. The
+  recovery queue holds 16 identities, so when more range-less accesses wait than the queue holds, the global cancel —
+  which names no fault — ends them all at once, but only 16 reach recovery and the rest are ended without a recovery
+  identity. Stock's handling of a waiting set larger than the queue is unverified.
 - **Why:** the replay is a register write and has no tracker to wait on, and the pass must not spin without a limit under
   the UVM lock. An access that still waits faults again after each replay, so a later pass finds it.
 - **Stock's likely reason:** Guess: its pushes end with a semaphore, so it can wait for the replay itself.
 - **Suspect it when:** a bad managed-memory access hangs its channel and never gets Xid 31, or a healthy channel gets
-  Xid 31 for a page whose range is still live.
+  Xid 31 for a page whose range is still live, or a fault burst leaves more range-less accesses waiting than the 16-slot
+  recovery queue holds and the accesses past the sixteenth are reported missing instead of reaching recovery.
 - **Code:** `src/nvidia/src/uvm/replayable_faults.rs` (`flush_and_refetch`, comment `stock divergence SD-4964`).
 - **Status:** open.
 
