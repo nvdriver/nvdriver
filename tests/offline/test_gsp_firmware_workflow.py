@@ -1,9 +1,26 @@
 """Check the dedicated firmware workflow's path filters without running it."""
-from fnmatch import fnmatchcase
 from pathlib import Path
+import re
 import unittest
 
 import yaml
+
+
+def github_glob_matches(pattern, path):
+    """Match a workflow path filter the way GitHub does: `*` stays in one segment, `**` crosses them."""
+    regex = ""
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**", i):
+            regex += ".*"
+            i += 2
+        elif pattern[i] == "*":
+            regex += "[^/]*"
+            i += 1
+        else:
+            regex += re.escape(pattern[i])
+            i += 1
+    return re.fullmatch(regex, path) is not None
 
 
 class GspFirmwareWorkflowTests(unittest.TestCase):
@@ -18,6 +35,12 @@ class GspFirmwareWorkflowTests(unittest.TestCase):
         commands = [step["run"].strip() for step in steps if "run" in step]
         self.assertIn("python3 tests/offline/test_gsp_firmware_store.py", commands)
 
+    def test_single_star_does_not_cross_directories(self):
+        fixture = "tests/firmware-store/request.c"
+        moved_inside = "tests/firmware-store/renamed/request.c"
+        self.assertTrue(github_glob_matches("tests/firmware-store/*", fixture))
+        self.assertFalse(github_glob_matches("tests/firmware-store/*", moved_inside))
+
     def test_fixture_deletion_and_rename_paths_select_firmware_tests(self):
         triggers = self.workflow["on"]
         fixture = "tests/firmware-store/request.c"
@@ -29,5 +52,5 @@ class GspFirmwareWorkflowTests(unittest.TestCase):
                 with self.subTest(trigger=trigger, paths=paths):
                     # The checked patterns are literals or recursive directory globs.
                     self.assertTrue(any(
-                        fnmatchcase(path, pattern) for path in paths for pattern in filters
+                        github_glob_matches(pattern, path) for path in paths for pattern in filters
                     ))
