@@ -44,10 +44,14 @@
 //! The core body is `crate::gpu::gv100::load::register_policy` — the
 //! oracle-checked translation of _nv030976rm -> _nv031034rm -> _nv031133/134
 //! (reports/gpu-gv100-register-policy.txt) — run in the original Bif ->
-//! BifAux order. The SLCG register 0x884ec is not loaded: the trace shows it
-//! read-only in the following segment, and its stock caller is not known
-//! yet. The segment's PCIe/XVE programming (the AER masks and the rest) is
-//! outside this provider.
+//! BifAux order. The SLCG register 0x884ec is not loaded: between the two
+//! BLCG table writes, the stock OBJBIF function (_nv017632rm) may call its
+//! per-chip child callback (slot +108 of the object at GPU+22c8, selected by
+//! _nv005862rm) with table 0x0, and on a GV100 (chip index 0x23) that
+//! callback is _nv019295rm, which only returns and writes nothing
+//! (`child_callback_108` in `gv100_register_policy`). The trace agrees:
+//! 0x884ec is read-only in the following segment. The segment's PCIe/XVE
+//! programming (the AER masks and the rest) is outside this provider.
 //!
 //! Declared differences from the traced run:
 //! - The provider reads each register's original value once before writing

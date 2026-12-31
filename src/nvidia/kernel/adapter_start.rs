@@ -1791,8 +1791,10 @@ impl<'a> StageOwner<'a> {
         #[cfg(not(nv_rs_edu_guest))]
         if self.level >= 3 && outcome == Ok(NvStatus::OK) {
             match crate::gv100_objbus_load::Gv100CgMode::from_param(self.gv100_cg) {
-                // The SLCG register 0x884ec is not loaded: the trace shows
-                // it read-only, and its stock caller is not known yet.
+                // The SLCG register 0x884ec is not loaded: on a GV100 the
+                // stock OBJBIF child callback for it (_nv019295rm, selected
+                // by _nv005862rm) only returns and writes nothing; the trace
+                // shows 0x884ec read-only in the following segment.
                 Some(mode @ crate::gv100_objbus_load::Gv100CgMode::Objbif) => {
                     Self::run_gv100_cg_provider(
                         guard,
