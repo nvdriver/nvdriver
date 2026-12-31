@@ -187,19 +187,13 @@ pub fn run_supervisor<I: RegisterIo>(
                     }
                 }
             }
-            for_changed_heads(
-                io,
-                &changes,
-                &mut result,
-                |io, head, khz| steps.attach(io, head, khz),
-            );
+            for_changed_heads(io, &changes, &mut result, |io, head, khz| {
+                steps.attach(io, head, khz)
+            });
         } else if (pending & irq_regs::SV_INTR_SV3) != 0 {
-            for_changed_heads(
-                io,
-                &changes,
-                &mut result,
-                |io, head, khz| steps.finish(io, head, khz),
-            );
+            for_changed_heads(io, &changes, &mut result, |io, head, khz| {
+                steps.finish(io, head, khz)
+            });
         }
     }
 
