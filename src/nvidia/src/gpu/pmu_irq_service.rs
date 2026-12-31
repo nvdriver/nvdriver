@@ -178,6 +178,12 @@ pub fn service<S: Io>(
     io.write32(IRQSCLR, pass.pending)?;
     if serviced {
         if !transport.is_ready() {
+            // Pascal startup owns the firmware INIT status. The queue was
+            // never constructed on error, so skip the head and tail reads.
+            if transport.is_pascal() && pass.init.is_some_and(|status| status != NvStatus::OK) {
+                pass.after = pending(io)?;
+                return Ok(pass);
+            }
             // The original calls through the unbuilt message queue here.
             return Err(INVALID_STATE);
         }

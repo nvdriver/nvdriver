@@ -830,6 +830,12 @@ impl Transport {
         t.set_pascal_command_heads();
         t
     }
+
+    /// True when this transport is configured with Pascal (`GP10x`) command heads.
+    #[inline(always)]
+    pub fn is_pascal(&self) -> bool {
+        self.command_heads == [GP10X_HPQ_HEAD, GP10X_LPQ_HEAD]
+    }
 }
 
 impl Transport {
