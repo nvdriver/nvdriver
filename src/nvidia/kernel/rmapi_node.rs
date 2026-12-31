@@ -95,6 +95,8 @@ unsafe extern "C" {
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_volt(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn nv_rs_hwmon_invalidate_temp(gpu_id: u32);
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_temp_limits(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
     #[cfg(not(any(test, feature = "host")))]
@@ -1362,6 +1364,8 @@ std::thread_local! {
     #[cfg(feature = "host")]
     pub(crate) static TEST_HWMON_TEMP_LIMITS_INVALIDATED: core::cell::Cell<Option<u32>> =
         const { core::cell::Cell::new(None) };
+    pub(crate) static TEST_HWMON_TEMP_INVALIDATED: core::cell::Cell<Option<u32>> =
+        const { core::cell::Cell::new(None) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1453,6 +1457,20 @@ pub(crate) fn invalidate_voltage_for_hwmon(gpu_id: u32) {
     let _ = gpu_id;
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn invalidate_temp_for_hwmon(gpu_id: u32) {
+    #[cfg(not(test))]
+    // SAFETY: The adapter validates the GPU slot and serializes with readers.
+    unsafe {
+        nv_rs_hwmon_invalidate_temp(gpu_id);
+    }
+    #[cfg(all(test, feature = "host"))]
+    TEST_HWMON_TEMP_INVALIDATED.with(|last| last.set(Some(gpu_id)));
+    #[cfg(all(test, not(feature = "host")))]
+    let _ = gpu_id;
+}
+
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
 /// The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -1491,6 +1509,9 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         );
         sample.set_thermal_limit_mc(ht::THERMAL_EVENT_SLOWDOWN, temp_max_mc);
         sample.set_thermal_limit_mc(ht::THERMAL_EVENT_SHUTDOWN, temp_crit_mc);
+        if temp_c.is_some() && valid_temp_c.is_none() {
+            invalidate_temp_for_hwmon(gpu_id);
+        }
         if sample.valid_mask != 0 {
             nv_rs_hwmon_update_sample(gpu_id, &sample);
         }
@@ -11216,20 +11237,23 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
             (pub_gpu, pub_mask, pub_temp_mc),
             (p40_gpu, VALID_TEMP, 65_000)
         );
-        // Absent reading (None) keeps prior facts intact and publishes nothing.
+        // Absent reading (None) keeps prior facts intact and neither publishes nor invalidates temp.
+        TEST_HWMON_TEMP_INVALIDATED.with(|last| last.set(None));
         ga10x_publish_telemetry(p40_gpu, None, None, None, None, None, None, 0, 0, 0);
         assert_eq!(
             (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
             Some(65)
         );
         assert_eq!(fixture_hwmon_update_sample_calls(), 9);
-        // Rejected reading (0 or 151) clears prior known_temp_celsius and does not publish VALID_TEMP.
+        assert_eq!(TEST_HWMON_TEMP_INVALIDATED.with(|last| last.get()), None);
+        // Rejected reading (0 or 151) clears prior known_temp_celsius and invalidates cached hwmon temp.
         for rejected in [0u32, 151u32] {
             (*node)
                 .gpus
                 .facts_mut(p40_gpu)
                 .unwrap()
                 .set_temp_celsius(Some(65));
+            TEST_HWMON_TEMP_INVALIDATED.with(|last| last.set(None));
             ga10x_publish_telemetry(
                 p40_gpu,
                 Some(rejected),
@@ -11247,6 +11271,10 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
                 None
             );
             assert_eq!(fixture_hwmon_update_sample_calls(), 9);
+            assert_eq!(
+                TEST_HWMON_TEMP_INVALIDATED.with(|last| last.get()),
+                Some(p40_gpu)
+            );
         }
     }
 }

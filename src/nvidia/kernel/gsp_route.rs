@@ -7425,6 +7425,8 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
                 }
                 if let Some(valid_c) = valid {
                     sample.set_temp_c(valid_c);
+                } else {
+                    crate::rmapi_node::invalidate_temp_for_hwmon(gpu_id);
                 }
             }
         }
@@ -37086,19 +37088,32 @@ mod tests {
             buf
         };
 
-        // Valid 65 C reply populates GpuFacts.
+        // Valid 65 C reply populates GpuFacts without invalidating cached temp.
+        crate::rmapi_node::TEST_HWMON_TEMP_INVALIDATED.with(|last| last.set(None));
         let r65 = make_0513(0x1500, 0, 65);
         sync_hwmon_from_gsp_reply(&mut node, gpu, 0x2080_0513, &r65);
         assert_eq!(node.gpus.facts(gpu).unwrap().known_temp_celsius(), Some(65));
+        assert_eq!(
+            crate::rmapi_node::TEST_HWMON_TEMP_INVALIDATED.with(|last| last.get()),
+            None
+        );
 
         // An unrelated 0x2080_0513 reply (e.g. 0x500 sensor count, no 0x1500 reading) preserves facts.
         let r_other = make_0513(0x500, 0, 1);
         sync_hwmon_from_gsp_reply(&mut node, gpu, 0x2080_0513, &r_other);
         assert_eq!(node.gpus.facts(gpu).unwrap().known_temp_celsius(), Some(65));
+        assert_eq!(
+            crate::rmapi_node::TEST_HWMON_TEMP_INVALIDATED.with(|last| last.get()),
+            None
+        );
 
-        // A present-but-out-of-range 0x1500 reading (151 C) must clear the stale 65 C fact.
+        // A present-but-out-of-range 0x1500 reading (151 C) clears stale facts and invalidates hwmon temp.
         let r151 = make_0513(0x1500, 0, 151);
         sync_hwmon_from_gsp_reply(&mut node, gpu, 0x2080_0513, &r151);
         assert_eq!(node.gpus.facts(gpu).unwrap().known_temp_celsius(), None);
+        assert_eq!(
+            crate::rmapi_node::TEST_HWMON_TEMP_INVALIDATED.with(|last| last.get()),
+            Some(gpu)
+        );
     }
 }
