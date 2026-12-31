@@ -16578,15 +16578,27 @@ static void nv_rs_rmapi_fast_nonstall_reset(void)
     spin_unlock_irqrestore(&nv_rs_fast_nonstall_lock, flags);
 }
 
-/* Marks the C fast-post snapshot temporarily not-ready before mutating Rust event/action
- * state so any concurrent hardirq falls back to the IRQ thread under `nv_rs_rmapi_lock`. */
-void nv_rs_rmapi_nonstall_fast_invalidate(void);
-void nv_rs_rmapi_nonstall_fast_invalidate(void)
+/* The caller is about to change the event state of the Rust side, under `nv_rs_rmapi_lock`, and replaces the table
+ * when it is done (`nv_rs_rmapi_nonstall_fast_sync`). Until then a hard interrupt keeps posting from the previous
+ * snapshot table (stock divergence SD-4349): the change is some program's allocation or free, it can take long (it
+ * zeroes video memory), and no other program's event may wait for it. (Stock inserts, removes, and traverses single
+ * entries under the engine list's own spinlock and never stops posting: event_notification.c,
+ * `_gpuEngineEventNotificationInsert`.) The interrupt's thread runs for every slot in that window so kernel callbacks
+ * and async waiters are serviced, while OS notifications follow snapshot visibility: a newly registered OS listener
+ * can miss a concurrent hardirq post until `nv_rs_rmapi_nonstall_fast_sync` publishes the updated table (the ready
+ * path sets no unposted bit for general OS-notification replay), and a retiring listener can continue to be selected
+ * and posted (data-less) on each hardirq until replacement or release-time purge (file pending bits coalesce only
+ * unconsumed wakeups).
+ * `off`: nothing is posted any more, the node goes. */
+void nv_rs_rmapi_nonstall_fast_invalidate(bool off);
+void nv_rs_rmapi_nonstall_fast_invalidate(bool off)
 {
     unsigned long flags;
 
     spin_lock_irqsave(&nv_rs_fast_nonstall_lock, flags);
-    nv_rs_fast_nonstall_ready = false;
+    nv_rs_fast_nonstall_has_async = true;
+    if (off)
+        nv_rs_fast_nonstall_ready = false;
     spin_unlock_irqrestore(&nv_rs_fast_nonstall_lock, flags);
 }
 
