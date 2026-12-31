@@ -5,8 +5,6 @@
 int nv_rs_platform_driver_register(void) { return 0; }
 void nv_rs_platform_driver_unregister(void) {}
 #else
-// SPDX-License-Identifier: MIT
-/* Opt-in Tegra194 internal GV11B (0x15b, nvidia,gv11b) platform driver shim. */
 #ifdef NV_RS_PLATFORM_HOST_FIXTURE
 #include <limits.h>
 #include <stdarg.h>
