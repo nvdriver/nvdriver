@@ -2545,23 +2545,18 @@ impl StormGuardedServicer {
             }
             // A queue-1 fault may have arrived since the first NISO read. Mask it
             // before deciding whether a different HUB source is still stuck.
-            match io.defer_replayable_fault_irq(None) {
-                Ok(_) => match io.read32(PMC_INTR_0) {
-                    Ok(pmc) if !is_pri_fault_word(pmc) => {
-                        *remaining &= pmc | !PMC_BIT_HUB;
-                        if (*remaining & PMC_BIT_HUB) == 0 {
-                            return;
-                        }
-                    }
-                    _ => {
-                        *hub_io_failed = true;
-                        return;
-                    }
-                },
-                Err(_) => {
-                    *hub_io_failed = true;
-                    return;
-                }
+            if io.defer_replayable_fault_irq(None).is_err() {
+                *hub_io_failed = true;
+                return;
+            }
+            // A failed PMC reread leaves the previous assertion in place. Check the
+            // HUB latch itself before treating that assertion as a stuck source.
+            if let Ok(pmc) = io.read32(PMC_INTR_0)
+                && !is_pri_fault_word(pmc)
+                && (pmc & PMC_BIT_HUB) == 0
+            {
+                *remaining &= !PMC_BIT_HUB;
+                return;
             }
             match peek_non_replayable_mmu_fault(io) {
                 Ok(Some(fresh)) if hub_last_fault != Some(fresh) => {
@@ -6476,6 +6471,77 @@ mod tests {
             .unwrap();
         assert_eq!(stuck_out.stuck_mask, PMC_BIT_HUB);
         assert_eq!(stuck_out.rearmed_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn failed_pmc_reread_keeps_fresh_hub_fault_armed() {
+        struct LateHubGpu {
+            gpu: FakeGpu,
+            first_niso_read: bool,
+            pmc_reads: u32,
+            reread: Result<u32, NvStatus>,
+        }
+        impl RegisterIo for LateHubGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let latched = self.gpu.get(MMU_FAULT_STATUS) & MMU_FAULT_STATUS_VALID != 0;
+                match offset {
+                    PFB_NISO_INTR if self.first_niso_read => {
+                        self.first_niso_read = false;
+                        self.gpu.set(MMU_FAULT_STATUS, MMU_FAULT_STATUS_VALID);
+                        Ok(0)
+                    }
+                    PFB_NISO_INTR if latched => Ok(PFB_NISO_INTR_MMU_OTHER_FAULT_NOTIFY),
+                    PMC_INTR_0 => {
+                        self.pmc_reads += 1;
+                        match self.pmc_reads {
+                            2 => self.reread,
+                            _ if latched => Ok(PMC_BIT_HUB),
+                            _ => Ok(0),
+                        }
+                    }
+                    _ => self.gpu.read32(offset),
+                }
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.gpu.write32(offset, value)
+            }
+        }
+
+        for reread in [Err(NvStatus(0x40)), Ok(0xbad0_0000)] {
+            for unreadable_latch in [false, true] {
+                let mut io = LateHubGpu {
+                    gpu: FakeGpu::new(),
+                    first_niso_read: true,
+                    pmc_reads: 0,
+                    reread,
+                };
+                io.gpu.set(MMU_FAULT_ADDR_LO, 0x1234_5000);
+                io.gpu.set(
+                    MMU_FAULT_INST_LO,
+                    if unreadable_latch { u32::MAX } else { 0x8000 },
+                );
+                let mut svc = StormGuardedServicer::new(GV100_LIVE_IRQ_MASK);
+                let first = svc.thread_service(&mut io).unwrap();
+                assert_eq!(io.pmc_reads, 2);
+                assert!(first.non_replayable_mmu_fault.is_none());
+                assert_ne!(io.gpu.get(MMU_FAULT_STATUS) & MMU_FAULT_STATUS_VALID, 0);
+                if unreadable_latch {
+                    assert_eq!(first.stuck_mask, PMC_BIT_HUB);
+                    assert_eq!(first.rearmed_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+                } else {
+                    assert_eq!(first.stuck_mask, 0);
+                    assert_eq!(first.rearmed_mask, GV100_LIVE_IRQ_MASK);
+                    let second = svc.thread_service(&mut io).unwrap();
+                    assert_eq!(
+                        second.non_replayable_mmu_fault.unwrap().fault_va,
+                        0x1234_5000
+                    );
+                    assert_eq!(second.stuck_mask, 0);
+                    assert_eq!(io.gpu.get(MMU_FAULT_STATUS) & MMU_FAULT_STATUS_VALID, 0);
+                }
+            }
+        }
     }
 
     #[test]
