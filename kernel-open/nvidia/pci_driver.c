@@ -85,6 +85,15 @@ static void nv_rs_pm_queue_modeset_resume(struct nv_rs_gpu_owner *owner);
 #define NV_RS_PM_QUARANTINE_NONE             0u
 #define NV_RS_PM_QUARANTINE_PERMANENT        2u
 #define NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS 3u
+
+/* The modeset module asks before it hands out memory: what a program maps on such a GPU is never freed (stock
+ * divergence SD-182). BOOT_IN_PROGRESS, in which frees are refused too, normally passes and refuses no buffer. */
+bool nv_rs_modeset_gpu_quarantined(u32 gpu_id);
+bool nv_rs_modeset_gpu_quarantined(u32 gpu_id)
+{
+    return nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_PERMANENT;
+}
+
 #ifdef NV_RS_PCI_TEST_EDU
 static char *pci_target = "";
 #else

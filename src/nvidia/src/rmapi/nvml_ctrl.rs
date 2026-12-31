@@ -306,7 +306,11 @@ pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, 
 /// stack buffer (kernel frames are capped at 1 KiB), like `read_prom_bios_version`.
 #[inline(never)]
 pub fn read_prom_vbios_ecc_capable(rd32: impl FnMut(u64) -> u32) -> Option<bool> {
-    read_prom_vbios_ecc_gate(rd32, &mut 0, &mut 0)
+    let mut word = 0;
+    let gate = read_prom_vbios_ecc_gate(rd32, &mut word, &mut 0);
+    (!crate::gpu::bar0_poll::is_pri_fault_word(word))
+        .then_some(gate)
+        .flatten()
 }
 
 /// [`read_prom_vbios_ecc_capable`], with the gate byte's word in `word` and the token data's PROM offset in `data`.
@@ -317,25 +321,72 @@ fn read_prom_vbios_ecc_gate(
 ) -> Option<bool> {
     const TOKEN_INFO: u8 = 0x69;
     const ECC_FLAGS_BYTE: u32 = 0x43;
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
+    // Permit arbitrary pre-BIT option-ROM bytecode (`0xbad*` or erased `0xffff_ffff`) before a
+    // valid BIT header; only treat a scan-time PRI-fault word as fatal when no BIT header is found
+    // (the located header and all consumed BIT tokens are strictly checked below via `checked_u8`).
+    let mut scan_fault = None;
+    let header = prom_bit_header(&mut |addr| {
+        let w = rd32(addr);
+        if crate::gpu::bar0_poll::is_pri_fault_word(w) {
+            scan_fault.get_or_insert(w);
+        }
+        w
+    });
+    let Some((bit_off, _, _, _)) = header else {
+        if let Some(fault) = scan_fault {
+            *word = fault;
+        }
+        return None;
+    };
+    fn checked_u8(rd32: &mut impl FnMut(u64) -> u32, word: &mut u32, off: u32) -> Option<u8> {
+        let w = rd32(PROM_BASE + u64::from(off & !3));
+        if crate::gpu::bar0_poll::is_pri_fault_word(w) {
+            *word = w;
+            return None;
+        }
+        Some((w >> ((off & 3) * 8)) as u8)
+    }
+    // Re-parse the located BIT header through `checked_u8` so the metadata used for token
+    // traversal (`hdr_sz`, `tok_sz`, `tok_cnt`) comes strictly from PRI-fault-validated reads.
+    // If re-parsing an already-located header fails or yields invalid sizes/count, mark `*word`
+    // faulty so callers treat it as a transient read failure rather than an absent VBIOS gate.
+    let Some(hdr) = crate::gpu::rom_bit::BitDirHeader::read_with(
+        &mut |at| checked_u8(&mut rd32, word, at as u32),
+        bit_off as usize,
+        PROM_BYTES as usize,
+    )
+    .filter(|h| (1..=64).contains(&h.token_count) && h.has_valid_sizes()) else {
+        if !crate::gpu::bar0_poll::is_pri_fault_word(*word) {
+            *word = u32::MAX;
+        }
+        return None;
+    };
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_offsets(hdr);
+    for off in bit_off + 12..bit_off + hdr_sz {
+        checked_u8(&mut rd32, word, off)?;
+    }
     let mut gate_set = false;
     let mut gate_bit = false;
     let mut i = 0u32;
     while i < tok_cnt {
         let p = bit_off + hdr_sz + i * tok_sz;
         i += 1;
-        if prom_u8(&mut rd32, p) != TOKEN_INFO {
+        if checked_u8(&mut rd32, word, p)? != TOKEN_INFO {
             continue;
         }
-        let version = prom_u8(&mut rd32, p + 1);
+        let version = checked_u8(&mut rd32, word, p + 1)?;
         if version > 2 {
             continue;
         }
         let size = u32::from(u16::from_le_bytes([
-            prom_u8(&mut rd32, p + 2),
-            prom_u8(&mut rd32, p + 3),
+            checked_u8(&mut rd32, word, p + 2)?,
+            checked_u8(&mut rd32, word, p + 3)?,
         ]));
-        let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
+        let dptr = read_bit_token_pointer_with(
+            &mut |at| checked_u8(&mut rd32, word, at as u32),
+            p as usize,
+            tok_sz as usize,
+        )?;
         if dptr >= PROM_BYTES || size > PROM_BYTES - dptr {
             continue;
         }
@@ -394,6 +445,84 @@ pub fn read_gv100_ecc_units(
         0 => (gate == Some(true)).then_some(false),
         _ => None,
     }
+}
+
+/// Authoritative GP102 DRAM ECC state returned by [`read_gp102_ecc_units`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp102EccState {
+    /// Unit enable state for `GpuFacts::gv100_ecc_units`.
+    pub units: Option<bool>,
+    /// PROM VBIOS ECC gate observation: `Some(Some(true))` open, `Some(Some(false))` closed,
+    /// `Some(None)` absent gate, or `None` when PROM was not sampled (`0x9a_050c` bit 4 early
+    /// exit).
+    pub vbios_ecc_capable: Option<Option<bool>>,
+}
+
+/// GP102 (Tesla P40 / GTX 1080 Ti): evaluates DRAM ECC unit status and the PROM VBIOS ECC gate
+/// from a validated `0x9a_0470` (`ecc_ctrl`) word (`GpuFacts::ecc_control_register`).
+///
+/// Returns `None` on a transient register/PROM read failure or PRI error word (caller preserves
+/// previously cached state), or `Some(Gp102EccState)` where:
+/// - `units == Some(true)` with DRAM ECC on, `0x9a_050c` bit 4 set, and an open or absent VBIOS
+///   gate (`_nv044618rm` `0x477bb8` bypasses the gate when `OBJVBIOS+0x2c2 == 0` [D], matching
+///   `read_gv100_ecc_units`);
+/// - `units == Some(false)` when all ECC units are definitively disabled: either DRAM ECC is off
+///   with a present open VBIOS gate (`_nv037353rm` requires the gate to load `EEN` [D]), or DRAM
+///   ECC is on with `0x9a_050c` bit 4 clear (stock `_nv044317rm` `0x485165..0x485172` leaves
+///   `OBJFB+0x1330 = 0`, causing `_nv044618rm` `0x477b30..0x477b43` -> `0x477e3e..0x477eac` to
+///   return early with all unit enable flags zeroed [D]);
+/// - `units == None` on a closed VBIOS gate (with `vbios_ecc_capable == Some(false)`) or absent
+///   gate with ECC off.
+///
+/// Callers skip this function when `disable_ecc=1`.
+///
+/// Stock 580.178.04 dispatches `OBJFB+0x368` to `_nv044321rm` on Pascal (`_nv005937rm`
+/// `0xbb507d..0xbb50a1`) [D], which reads DRAM ECC enable from `0x9a_0470` bit 0
+/// (`_nv044321rm` `0x493050..0x49309c`) [D]. `_nv044317rm` (`0x485120..0x485179`) then checks
+/// bit 4 of `0x9a_050c`, and `_nv044618rm` (`0x477bb4..0x477bdc`) checks the VBIOS ECC gate [D].
+/// On live GP102 silicon (Tesla P40 `10de:1b38` and GTX 1080 Ti `10de:1b06`) with ECC off,
+/// `0x9a_050c` reads `0x1011` (bit 0 and bit 4 both set) while `0x9a_0470` reads `0x2000_0020`
+/// (bit 0 clear) [O]. GP102 clears `OBJFB+0x1332` (no LTC ECC, `_nv005807rm`) [D], so sharing
+/// the validated `0x9a_0470` sample with `refresh_ecc_enabled` guarantees that NVML
+/// (`0x2080_012f`), UVM, and retired-page selection never observe diverging ECC states.
+#[inline(never)]
+pub fn read_gp102_ecc_units(
+    ecc_ctrl: u32,
+    mut rd32: impl FnMut(u64) -> Option<u32>,
+) -> Option<Gp102EccState> {
+    const FBPA_ECC_SCRUB_STATUS: u64 = 0x9a_050c;
+    let known = |word: &u32| !crate::gpu::bar0_poll::is_pri_fault_word(*word);
+    if !known(&ecc_ctrl) {
+        return None;
+    }
+    let ecc_on = ecc_ctrl & 1 != 0;
+    if ecc_on {
+        // Stock `_nv044317rm` (`0x485165..0x485172`) checks `0x9a_050c` bit 4 before
+        // `_nv044618rm` (`0x477b30..0x477b43` -> `0x477e3e..0x477eac`) leaves all ECC units
+        // disabled and returns early when bit 4 is clear [D].
+        let scrub = rd32(FBPA_ECC_SCRUB_STATUS).filter(known)?;
+        if scrub & 0x10 == 0 {
+            return Some(Gp102EccState {
+                units: Some(false),
+                vbios_ecc_capable: None,
+            });
+        }
+    }
+    let (mut status, mut gate_word) = (PromReadStatus::default(), 0);
+    let gate = read_prom_vbios_ecc_gate(status.reader(&mut rd32), &mut gate_word, &mut 0);
+    let gate = status.finish(Some(gate))?;
+    if !known(&gate_word) {
+        return None;
+    }
+    let units = if ecc_on {
+        (gate != Some(false)).then_some(true)
+    } else {
+        (gate == Some(true)).then_some(false)
+    };
+    Some(Gp102EccState {
+        units,
+        vbios_ecc_capable: Some(gate),
+    })
 }
 
 /// What `0x20800133` answers: the configured ECC mode (pending in NVML) and the default mode, or the status. The
@@ -11591,6 +11720,20 @@ impl VbiosVoltDevices {
     }
 }
 
+/// Resets a [`VbiosVoltDevices`] slot in place without synthesizing `memset`.
+#[inline(never)]
+pub fn reset_vbios_volt_devices(dst: &mut VbiosVoltDevices) {
+    dst.reset();
+}
+
+/// Copies a [`VbiosVoltDevices`] table into `dst` without synthesizing `memcpy`.
+#[inline(never)]
+pub fn copy_vbios_volt_devices(dst: &mut VbiosVoltDevices, src: &VbiosVoltDevices) {
+    dst.obj_mask = src.obj_mask;
+    crate::le::idx::copy(&mut dst.entries_le, &src.entries_le);
+    crate::le::idx::copy(&mut dst.switch_delay_us_le, &src.switch_delay_us_le);
+}
+
 /// Decodes VBIOS Voltage Device Table 1.0 PWM entries (`24..=31`-byte rows, `_nv000275rm` +
 /// `_nv060941rm` + `_nv060679rm`) after verifying the `_nv060808rm` rail/device/policy chain;
 /// resets `out` and fails closed on any unmodelled entry type/format, invalid field, or read fault.
@@ -13425,7 +13568,7 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
     use super::*;
 
@@ -13475,7 +13618,7 @@ mod tests {
 
     /// PROM with a BIT header at 0x1b0 holding one token `(id, version, size, ptr)` whose
     /// data starts at 0x400 with byte 0x43 = `flags`.
-    fn prom_with_token(id: u8, version: u8, size: u16, flags: u8) -> [u8; 0x600] {
+    pub(crate) fn prom_with_token(id: u8, version: u8, size: u16, flags: u8) -> [u8; 0x600] {
         let mut prom = [0u8; 0x600];
         prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
         prom[0x1b8] = 12;
@@ -13603,7 +13746,7 @@ mod tests {
         assert_eq!(read_prom_perf_test_spec(|_| 0), None);
     }
 
-    fn prom_reader(prom: &[u8]) -> impl FnMut(u64) -> u32 + '_ {
+    pub(crate) fn prom_reader(prom: &[u8]) -> impl FnMut(u64) -> u32 + '_ {
         move |addr| {
             let off = (addr - 0x30_0000) as usize;
             if off + 4 <= prom.len() {
@@ -13872,6 +14015,249 @@ mod tests {
         for readout in mixed.chain([u32::MAX, 0xbad0_0000, 0xbadf_0100]) {
             let units = read(Some(readout), CONTROL, &open, None);
             assert_eq!(units, None, "{readout:#x}");
+        }
+    }
+
+    /// GP102 (`_nv044321rm`): DRAM ECC state comes from `0x9a_0470` bit 0, gated by `0x9a_050c`
+    /// bit 4 (`_nv044317rm`) when enabled and by the VBIOS ECC gate. Live P40/1080 Ti traces
+    /// show `0x9a_0470 = 0x2000_0020` and `0x9a_050c = 0x1011` with ECC off [O].
+    #[test]
+    fn gp102_ecc_units_match_stock_9a0470_and_vbios_gate() {
+        let open = prom_with_token(b'i', 2, 0x44, 0x01);
+        let closed = prom_with_token(b'i', 2, 0x44, 0xfe);
+        let missing = prom_with_token(b'i', 1, 0x44, 0x01);
+        let (mut blank, mut fault) = (open, open);
+        blank[0x440..0x444].fill(0xff);
+        fault[0x1c0] = 0x02;
+        fault[0x444..0x448].copy_from_slice(&0xbadf_1100u32.to_le_bytes());
+
+        let mut token_fault_prom = open;
+        token_fault_prom[0x1bc..0x1c0].copy_from_slice(&0xbadf_1100u32.to_le_bytes());
+        let mut hdr_fault_prom = open;
+        hdr_fault_prom[0x1b0..0x1b4].copy_from_slice(&0xbadf_1100u32.to_le_bytes());
+        // 16-byte BIT header where `prom_bit_header` parses the signature, but header tail bytes
+        // 12..16 hold a PRI-fault word (`0xbadf_1100`) before the token table at `0x1c0`.
+        let mut hdr_tail_fault_prom = [0u8; 0x600];
+        hdr_tail_fault_prom[0x1b0..0x1bc]
+            .copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 16, 6, 1, 0]);
+        hdr_tail_fault_prom[0x1bc..0x1c0].copy_from_slice(&0xbadf_1100u32.to_le_bytes());
+        hdr_tail_fault_prom[0x1c0..0x1c6].copy_from_slice(&[b'i', 2, 0x44, 0, 0x00, 0x04]);
+        hdr_tail_fault_prom[0x443] = 0x01;
+        // Legitimate erased flash (`0xffff_ffff`) and unrelated `0xbad*` option-ROM payload words
+        // before a valid BIT header must still succeed on GP102 and GV100.
+        let mut erased_prefix_open = open;
+        erased_prefix_open[0..0x100].fill(0xff);
+        let mut bad_prefix_open = open;
+        bad_prefix_open[0x80..0x84].copy_from_slice(&0xbadf_1100u32.to_le_bytes());
+
+        let state = |units, vbios_ecc_capable| {
+            Some(Gp102EccState {
+                units,
+                vbios_ecc_capable,
+            })
+        };
+        let read = |ctrl_470: u32, status_50c: Option<u32>, prom: &[u8], fail: Option<u64>| {
+            read_gp102_ecc_units(ctrl_470, |addr| match addr {
+                0x9a_0470 => panic!("must reuse supplied 0x9a_0470 sample"),
+                0x9a_050c => status_50c,
+                _ => (fail != Some(addr)).then(|| prom_reader(prom)(addr)),
+            })
+        };
+        // Live Tesla P40 ECC-on (`0x2000_0021`) and ECC-off (`0x2000_0020`) words.
+        const ON: u32 = 0x2000_0021;
+        const OFF: u32 = 0x2000_0020;
+        const SCRUB_OK: Option<u32> = Some(0x1011);
+
+        let proms = [
+            &open,
+            &missing,
+            &closed,
+            &blank,
+            &fault,
+            &token_fault_prom,
+            &hdr_fault_prom,
+            &hdr_tail_fault_prom,
+        ];
+        assert_eq!(
+            proms.map(|prom| read(ON, SCRUB_OK, prom, None)),
+            [
+                state(Some(true), Some(Some(true))),
+                state(Some(true), Some(None)),
+                state(None, Some(Some(false))),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+        // Live P40 ECC off (open gate -> units Some(false)) vs missing/closed gate (units None ->
+        // NOT_SUPPORTED in `ecc_units_enabled`) vs blank/PRI-fault PROM gate or token header
+        // (None = transient failure), even when `0x9a_050c` reads `0x1011`.
+        assert_eq!(
+            proms.map(|prom| read(OFF, SCRUB_OK, prom, None)),
+            [
+                state(Some(false), Some(Some(true))),
+                state(None, Some(None)),
+                state(None, Some(Some(false))),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+        for ctrl in [ON, OFF] {
+            assert_eq!(read(ctrl, SCRUB_OK, &open, Some(PROM_BASE)), None);
+        }
+        // Bit 4 of `0x9a_050c` is checked before PROM for ECC on and ignored for ECC off.
+        let mut first_read = None;
+        assert_eq!(
+            read_gp102_ecc_units(ON, |addr| {
+                first_read.get_or_insert(addr);
+                match addr {
+                    0x9a_050c => Some(0x10),
+                    _ => Some(prom_reader(&open)(addr)),
+                }
+            }),
+            state(Some(true), Some(Some(true)))
+        );
+        assert_eq!(first_read, Some(0x9a_050c));
+        assert_eq!(
+            read_gp102_ecc_units(ON, |addr| match addr {
+                0x9a_050c => Some(0x1001),
+                _ => panic!("must exit before PROM when 0x9a_050c bit 4 is clear"),
+            }),
+            state(Some(false), None)
+        );
+        for scrub in [None, Some(u32::MAX), Some(0xbadf_1110)] {
+            assert_eq!(
+                read_gp102_ecc_units(ON, |addr| match addr {
+                    0x9a_050c => scrub,
+                    _ => panic!("must exit before PROM when 0x9a_050c read fails"),
+                }),
+                None,
+                "{scrub:x?}"
+            );
+            assert_eq!(
+                read(OFF, scrub, &open, None),
+                state(Some(false), Some(Some(true))),
+                "{scrub:x?}"
+            );
+        }
+        // Erased flash (`0xffff_ffff`) and unrelated `0xbad*` pre-BIT option-ROM words before a
+        // valid BIT header still succeed on both GP102 and GV100.
+        let gv100 = |readout: u32, prom: &[u8]| {
+            read_gv100_ecc_units(false, |addr| match addr {
+                0x40_9660 => Some(readout),
+                0x9a_050c => Some(0x1011),
+                _ => Some(prom_reader(prom)(addr)),
+            })
+        };
+        for prefix_prom in [&erased_prefix_open, &bad_prefix_open] {
+            assert_eq!(
+                read(ON, SCRUB_OK, prefix_prom, None),
+                state(Some(true), Some(Some(true)))
+            );
+            assert_eq!(
+                read(OFF, SCRUB_OK, prefix_prom, None),
+                state(Some(false), Some(Some(true)))
+            );
+            assert_eq!(gv100(0x3_f000, prefix_prom), Some(true));
+            assert_eq!(gv100(0, prefix_prom), Some(false));
+        }
+        // Token and BIT-header PRI faults return `None` on GV100 as well.
+        for bad_prom in [&token_fault_prom, &hdr_fault_prom, &hdr_tail_fault_prom] {
+            assert_eq!(gv100(0x3_f000, bad_prom), None);
+            assert_eq!(gv100(0, bad_prom), None);
+        }
+        // Stateful MMIO reader: a transient shifted-size header read on the initial scan followed
+        // by clean reads on re-parse must use the validated closed-gate header (never turning a
+        // closed gate into an absent gate or enabled units on GP102 or GV100).
+        let mut gp102_hdr_reads = 0u32;
+        assert_eq!(
+            read_gp102_ecc_units(ON, |addr| match addr {
+                0x9a_050c => SCRUB_OK,
+                a if a == PROM_BASE + 0x1b8 => {
+                    gp102_hdr_reads += 1;
+                    if gp102_hdr_reads <= 3 {
+                        Some(0x0001_0618) // bogus hdr_sz=24 shifting past token `'i'`
+                    } else {
+                        Some(prom_reader(&closed)(a))
+                    }
+                }
+                _ => Some(prom_reader(&closed)(addr)),
+            }),
+            state(None, Some(Some(false)))
+        );
+        let mut gv100_hdr_reads = 0u32;
+        assert_eq!(
+            read_gv100_ecc_units(false, |addr| match addr {
+                0x40_9660 => Some(0x3_f000),
+                0x9a_050c => Some(0x1011),
+                a if a == PROM_BASE + 0x1b8 => {
+                    gv100_hdr_reads += 1;
+                    if gv100_hdr_reads <= 3 {
+                        Some(0x0001_0618)
+                    } else {
+                        Some(prom_reader(&closed)(a))
+                    }
+                }
+                _ => Some(prom_reader(&closed)(addr)),
+            }),
+            None
+        );
+        // Reverse stateful MMIO reader: valid closed-gate initial scan followed by an invalid
+        // non-PRI zero token count on re-parse must fail transiently (`None`) on GP102 and GV100.
+        let mut gp102_bad_reparse = 0u32;
+        assert_eq!(
+            read_gp102_ecc_units(ON, |addr| match addr {
+                0x9a_050c => SCRUB_OK,
+                a if a == PROM_BASE + 0x1b8 => {
+                    gp102_bad_reparse += 1;
+                    if gp102_bad_reparse <= 3 {
+                        Some(prom_reader(&closed)(a))
+                    } else {
+                        Some(0x0000_060c) // hdr_sz=12, tok_sz=6, tok_cnt=0 (invalid non-PRI)
+                    }
+                }
+                _ => Some(prom_reader(&closed)(addr)),
+            }),
+            None
+        );
+        let mut gv100_bad_reparse = 0u32;
+        assert_eq!(
+            read_gv100_ecc_units(false, |addr| match addr {
+                0x40_9660 => Some(0x3_f000),
+                0x9a_050c => Some(0x1011),
+                a if a == PROM_BASE + 0x1b8 => {
+                    gv100_bad_reparse += 1;
+                    if gv100_bad_reparse <= 3 {
+                        Some(prom_reader(&closed)(a))
+                    } else {
+                        Some(0x0000_060c)
+                    }
+                }
+                _ => Some(prom_reader(&closed)(addr)),
+            }),
+            None
+        );
+        // `read_prom_vbios_ecc_capable` also rejects a PRI-faulted or blank gate word (`None`)
+        // so acquisition never caches a faulted read as a resolved closed gate.
+        let mut pri_closed_gate = open;
+        pri_closed_gate[0x440..0x444].copy_from_slice(&0xbad0_0000u32.to_le_bytes());
+        assert_eq!(
+            read_prom_vbios_ecc_capable(prom_reader(&pri_closed_gate)),
+            None
+        );
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&blank)), None);
+        // PRI faults in `ecc_ctrl` return `None` without touching `rd32`.
+        for bad_ctrl in [u32::MAX, 0xbad0_0000, 0xbadf_0100] {
+            assert_eq!(
+                read_gp102_ecc_units(bad_ctrl, |_| panic!()),
+                None,
+                "{bad_ctrl:#x}"
+            );
         }
     }
 

@@ -51,6 +51,63 @@ On Fedora/Nobara, running the QEMU EDU and sandboxed offline steps in
 `guest_build` fails linking `rmapi_user_test` with `cannot find -lc`),
 `busybox`, `qemu-system-x86-core`, and `bubblewrap`.
 
+On Debian/Ubuntu the same steps need `qemu-system-x86`, `busybox-static` and
+`bubblewrap`. Debian 12 also needs `libdrm-dev`, because its kernel headers
+package leaves out `drm/drm.h`.
+
+On x86-64, RHEL 9 and its rebuilds can run the offline check too (checked on
+Rocky Linux 9, not on RHEL itself), with four differences from Fedora:
+
+- The tools need Python 3.10 or newer and the default `python3` is 3.9: install
+  `python3.12`
+- `glibc-static` is in the CRB repository and `busybox` in EPEL
+- The QEMU package is `qemu-kvm`, and its program is `/usr/libexec/qemu-kvm`
+- The scripts call `python3` and `qemu-system-x86_64`, so put both names first
+  in `PATH`
+
+Enable the two repositories on Rocky Linux:
+
+```sh
+sudo dnf install -y epel-release dnf-plugins-core
+sudo dnf config-manager --set-enabled crb
+```
+
+Or on RHEL 9:
+
+```sh
+sudo subscription-manager repos --enable "codeready-builder-for-rhel-9-$(arch)-rpms"
+sudo dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
+```
+
+Then on either one:
+
+```sh
+sudo dnf install -y \
+  python3.12 libasan libubsan glibc-static busybox qemu-kvm bubblewrap
+mkdir -p ~/nvdriver-bin
+ln -s /usr/bin/python3.12 ~/nvdriver-bin/python3
+ln -s /usr/libexec/qemu-kvm ~/nvdriver-bin/qemu-system-x86_64
+```
+
+After Step 2, run the check from the repository root:
+
+```sh
+PATH=~/nvdriver-bin:$PATH bash tools/validate_all.sh --offline
+```
+
+With binutils 2.35 (RHEL 9), two duplicate-section-name cases of
+`test_kernel_module_gate` fail. That is a known failure, not a setup error.
+
+On every distribution, the QEMU steps use KVM and need read/write access to
+`/dev/kvm` (for example through the `kvm` group). On a machine without it, set
+`NV_RS_VM_ACCEL=tcg` for the check to use software emulation, which is slower.
+
+Both KVM and TCG need a non-empty kernel image matching the guest module build.
+The initramfs builder tries `/usr/lib/modules/${KERNEL_UNAME:-$(uname -r)}/vmlinuz`
+and then `/boot/vmlinuz-${KERNEL_UNAME:-$(uname -r)}`. If neither is readable and
+you cannot read the latter with `sudo -n cat`, set `NV_RS_VMLINUZ` to the path of
+a readable matching image before running the check.
+
 ### NixOS
 
 NixOS does not populate `/lib/modules/$(uname -r)/build` or writable `/lib/modules` / `/etc/modprobe.d` paths like conventional FHS distributions. Enter a build shell that includes the matching kernel development tree (replace `linuxPackages` with your configured `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):
