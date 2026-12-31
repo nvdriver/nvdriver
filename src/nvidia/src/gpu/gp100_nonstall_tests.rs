@@ -451,7 +451,8 @@ fn rearm_enables_the_stall_bit_after_one_clean_service() {
         Rearm {
             enabled: true,
             services: 1,
-            races: 0
+            races: 0,
+            faulted: false,
         }
     );
     assert_eq!(n, 1);
@@ -470,7 +471,8 @@ fn rearm_services_a_trap_that_arrived_after_the_service_instead_of_parking_it() 
         Rearm {
             enabled: true,
             services: 2,
-            races: 1
+            races: 1,
+            faulted: false,
         }
     );
     assert_eq!(n, 2);
@@ -486,7 +488,8 @@ fn rearm_takes_back_a_trap_that_raced_the_enable() {
         Rearm {
             enabled: true,
             services: 2,
-            races: 1
+            races: 1,
+            faulted: false,
         }
     );
     assert_eq!(
@@ -639,19 +642,32 @@ fn top_and_rearm_treat_pri_fault_words_as_faulted() {
         );
     }
 
-    // Persistent non-u32::MAX PRI fault on first PMC_INTR_STALL read keeps stall masked (no enable write, no fake races).
+    // Non-u32::MAX PRI fault on first PMC_INTR_STALL read stops retrying after 1 service (no enable write, no fake races).
     let mut io = Script::new(&[0xbadf_5000 | GR]);
     let r = service_and_rearm(&mut io, GR, 4, |_| {});
-    assert!(!r.enabled);
-    assert_eq!((r.services, r.races), (4, 0));
+    assert_eq!(
+        r,
+        Rearm {
+            enabled: false,
+            services: 1,
+            races: 0,
+            faulted: true,
+        }
+    );
     assert!(io.wrote().is_empty());
 
-    // Clean first read followed by PRI-faulted post-enable read re-masks stall without counting a fake race.
+    // Clean first read followed by PRI-faulted post-enable read re-masks stall and stops retrying after 1 service.
     let mut io = Script::new(&[0, 0xbadf_5000]);
-    let mut r = Rearm::default();
-    service_and_rearm_after_service(&mut io, GR, &mut r);
-    assert!(!r.enabled);
-    assert_eq!((r.services, r.races), (1, 0));
+    let r = service_and_rearm(&mut io, GR, 4, |_| {});
+    assert_eq!(
+        r,
+        Rearm {
+            enabled: false,
+            services: 1,
+            races: 0,
+            faulted: true,
+        }
+    );
     assert_eq!(
         io.wrote(),
         &[(PMC_INTR_EN_SET_STALL, GR), (PMC_INTR_EN_CLEAR_STALL, GR)]

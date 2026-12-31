@@ -415,6 +415,16 @@ pub struct Rearm {
     pub services: u32,
     /// Times the bit was pending again after a service or after the enable.
     pub races: u32,
+    /// A non-`u32::MAX` PRI fault was read from `NV_PMC_INTR(0)`, so the bit stays masked/parked
+    /// without retrying further services.
+    pub faulted: bool,
+}
+
+impl Rearm {
+    /// Whether the rearm loop should run another service pass.
+    pub const fn should_retry(&self, rounds: u32) -> bool {
+        !self.enabled && !self.faulted && self.services < rounds
+    }
 }
 
 /// IRQ thread (or `MC_SERVICE_INTERRUPTS`), with the RM API node lock held, while our PGRAPH
@@ -442,7 +452,7 @@ pub fn service_and_rearm<B: Bar0>(
     if stall_mask == 0 {
         return r;
     }
-    while !r.enabled && r.services < rounds {
+    while r.should_retry(rounds) {
         service(io);
         service_and_rearm_after_service(io, stall_mask, &mut r);
     }
@@ -462,6 +472,7 @@ pub fn service_and_rearm_after_service<B: Bar0>(io: &mut B, stall_mask: u32, r: 
     let p = io.rd(PMC_INTR_STALL);
     if p != u32::MAX && is_pri_fault_word(p) {
         // Unknown stall state on a non-bus-loss PRI fault: keep masked so the caller parks it.
+        r.faulted = true;
         return;
     }
     if p != u32::MAX && p & stall_mask != 0 {
@@ -475,7 +486,9 @@ pub fn service_and_rearm_after_service<B: Bar0>(io: &mut B, stall_mask: u32, r: 
         return;
     }
     io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
-    if !is_pri_fault_word(p) {
+    if is_pri_fault_word(p) {
+        r.faulted = true;
+    } else {
         r.races += 1;
     }
 }
