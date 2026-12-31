@@ -24,9 +24,15 @@
 
 #define SMOKE_EXIT_DRM_ONLY 3
 
+/* Debian 12 has no <drm/drm.h>: its libdrm-dev installs the same headers under <libdrm/>. */
+#if __has_include(<drm/drm.h>)
 #include <drm/drm.h>
-#include <dirent.h>
 #include <drm/drm_mode.h>
+#else
+#include <libdrm/drm.h>
+#include <libdrm/drm_mode.h>
+#endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/ioctl.h>
@@ -1500,6 +1506,14 @@ static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t d
 /* PCI devices root; a variable only so a test can point it at a temporary tree */
 static const char *pci_devices_root = "/sys/bus/pci/devices";
 
+static int format_sysfs_attr_path(char *path, size_t path_size, const char *root,
+				  const char *dev, const char *attr)
+{
+	int n = snprintf(path, path_size, "%s/%s/%s", root, dev, attr);
+
+	return (n < 0 || (size_t)n >= path_size) ? -1 : 0;
+}
+
 /* NVIDIA display-class PCI functions (vendor 0x10de, class 0x03xxxx); -1 when anything could not be read */
 static int count_nvidia_display_functions(const char *root)
 {
@@ -1521,7 +1535,8 @@ static int count_nvidia_display_functions(const char *root)
 			break;
 		if (e->d_name[0] == '.')
 			continue;
-		snprintf(path, sizeof(path), "%s/%s/vendor", root, e->d_name);
+		if (format_sysfs_attr_path(path, sizeof(path), root, e->d_name, "vendor") < 0)
+			goto bad;
 		f = fopen(path, "r");
 		if (!f || !fgets(vendor, sizeof(vendor), f)) {
 			if (f)
@@ -1534,7 +1549,8 @@ static int count_nvidia_display_functions(const char *root)
 			goto bad;
 		if (v != 0x10de)
 			continue;
-		snprintf(path, sizeof(path), "%s/%s/class", root, e->d_name);
+		if (format_sysfs_attr_path(path, sizeof(path), root, e->d_name, "class") < 0)
+			goto bad;
 		f = fopen(path, "r");
 		if (!f || !fgets(cls, sizeof(cls), f)) {
 			if (f)
@@ -2012,12 +2028,12 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 				MS_FAIL(41);
 		}
 		{
-			uint32_t stop[4], i;
+			uint32_t stop[4], j;
 
 			memcpy(stop, idle + 20, sizeof(stop));
 			/* Nothing is queued here, so a head still busy after 2 s is a wedged channel. */
-			for (i = 0; i < 4; i++)
-				if (stop[i] != 0)
+			for (j = 0; j < 4; j++)
+				if (stop[j] != 0)
 					MS_FAIL(41);
 		}
 
