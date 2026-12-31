@@ -2295,7 +2295,11 @@ static void test_runtime_kthread_and_requests(void)
     assert(M.signed_gr_handoff_polls == 0);
     assert(M.signed_gr_cancel_calls == 1);
     assert(!M.signed_gr_live);
-    assert(!M.signed_gr_cancel);
+    /* The shutdown path posts the cancellation and leaves it posted: quiesce
+     * retires the worker through runtime_stop_detail, which does not clear it.
+     * A later open clears it before starting its fresh worker, and only the
+     * bounded-stop path clears it on its own way out. */
+    assert(M.signed_gr_cancel);
     assert(!nv_rs_gpu_owner_runtime_active(owner));
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
     assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
