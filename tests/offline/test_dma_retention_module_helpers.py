@@ -1,5 +1,5 @@
 """Offline unit tests for DMA-retention sysfs, policy, workspace, journal, and lock helpers."""
-import fcntl, os, subprocess, tempfile, unittest
+import fcntl, gzip, hashlib, lzma, os, subprocess, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -266,6 +266,136 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, repr(bad)); self.assertIn("unrecognized nvdriver activation journal", r.stderr, repr(bad))
         self.write_stub("sudo", "exit 1"); snap.write_text("v3 disk /tmp/s 1:2 -\n")
         self.assertNotEqual(self.run_sh(f'activation_via_sudo=1 activation_configure_journal "{restore}" && activation_via_sudo=1 activation_read_journal').returncode, 0)
+
+    def test_exchange_module_directories_and_copy_module_image(self):
+        src, dst = self.tmp / "src_dir", self.tmp / "dst_dir"
+        src.mkdir(); (src / "tag").write_text("from-src\n")
+        res = self.run_sh(f'exchange_module_directories "{src}" "{dst}"')
+        self.assertEqual((res.returncode, src.exists(), (dst / "tag").read_text()), (0, False, "from-src\n"), res.stderr)
+        src.mkdir(); (src / "tag").write_text("new-src\n")
+        wrap_log = self.tmp / "wrap.log"
+        self.write_stub("wrapcmd", f'printf "%s\\n" "$1" > "{wrap_log}"; exec "$@"')
+        ex = self.run_sh(f'exchange_module_directories "{src}" "{dst}" wrapcmd')
+        self.assertEqual((ex.returncode, (src / "tag").read_text(), (dst / "tag").read_text(), wrap_log.read_text().strip()), (0, "from-src\n", "new-src\n", "python3"), ex.stderr)
+        reg = self.tmp / "reg_file"; reg.write_text("x")
+        for bad in ("exchange_module_directories", f'exchange_module_directories "{src}"', f'exchange_module_directories "" "{dst}"', f'exchange_module_directories "{src}" ""', f'exchange_module_directories "{self.tmp}/absent" "{dst}"', f'exchange_module_directories "{reg}" "{dst}"', f'exchange_module_directories "{src}" "{reg}"'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+        self.assertTrue(reg.is_file() and dst.is_dir())
+
+        img_dir = self.tmp / "imgs"; img_dir.mkdir()
+        raw, gz, xz, zst, out = img_dir / "m.ko", img_dir / "m.ko.gz", img_dir / "m.ko.xz", img_dir / "m.ko.zst", img_dir / "out.ko"
+        raw.write_bytes(b"ELF-KO-DATA"); gz.write_bytes(gzip.compress(b"GZ-KO-DATA")); xz.write_bytes(lzma.compress(b"XZ-KO-DATA")); zst.write_bytes(b"ZST-KO-DATA")
+        self.write_stub("zstd", 'shift 2; cat -- "$1"')
+        for src_img, expected in ((raw, b"ELF-KO-DATA"), (gz, b"GZ-KO-DATA"), (xz, b"XZ-KO-DATA"), (zst, b"ZST-KO-DATA")):
+            r = self.run_sh(f'copy_module_image "{src_img}" "{out}"')
+            self.assertEqual((r.returncode, out.read_bytes()), (0, expected), (src_img, r.stderr))
+        corrupt = img_dir / "bad.ko.gz"; corrupt.write_bytes(b"not-gzip"); bad_out = img_dir / "bad_out.ko"
+        self.assertNotEqual(self.run_sh(f'copy_module_image "{corrupt}" "{bad_out}"').returncode, 0)
+        self.assertFalse(bad_out.exists())
+        keep_out = img_dir / "keep_out.ko"; keep_out.write_bytes(b"KEEP-EXISTING")
+        self.assertNotEqual(self.run_sh(f'copy_module_image "{corrupt}" "{keep_out}"').returncode, 0)
+        self.assertEqual((keep_out.read_bytes(), list(img_dir.glob(".copy_module_image.*"))), (b"KEEP-EXISTING", []))
+        dash_dir = img_dir / "-dir"; dash_dir.mkdir()
+        r_dash = self.run_sh(f'cd "{img_dir}" && copy_module_image m.ko.gz -dir/out.ko')
+        self.assertEqual((r_dash.returncode, (dash_dir / "out.ko").read_bytes()), (0, b"GZ-KO-DATA"), r_dash.stderr)
+        other = img_dir / "other.ko"; other.write_bytes(b"OTHER-TARGET")
+        dst_sym = img_dir / "dst_sym.ko"; os.symlink(other, dst_sym)
+        r_sym = self.run_sh(f'copy_module_image "{raw}" "{dst_sym}"')
+        self.assertEqual((r_sym.returncode, dst_sym.is_symlink(), dst_sym.read_bytes(), other.read_bytes()), (0, False, b"ELF-KO-DATA", b"OTHER-TARGET"), r_sym.stderr)
+        cp_ran = self.tmp / "cp.ran"
+        cp_stub = self.write_stub("cp", f': > "{cp_ran}"; while [ "$#" -gt 1 ]; do shift; done; printf PARTIAL > "$1"; exit 1')
+        try:
+            self.assertNotEqual(self.run_sh(f'copy_module_image "{raw}" "{keep_out}"').returncode, 0)
+            self.assertEqual((cp_ran.exists(), keep_out.read_bytes(), list(img_dir.glob(".copy_module_image.*"))), (True, b"KEEP-EXISTING", []))
+        finally:
+            cp_stub.unlink()
+        r_rep = self.run_sh(f'copy_module_image "{raw}" "{keep_out}"')
+        self.assertEqual((r_rep.returncode, keep_out.read_bytes()), (0, b"ELF-KO-DATA"), r_rep.stderr)
+        gz_orig = gz.read_bytes(); gz_link = img_dir / "link.ko.gz"; os.symlink(gz, gz_link)
+        for alias in (gz, gz_link):
+            self.assertNotEqual(self.run_sh(f'copy_module_image "{gz}" "{alias}"').returncode, 0, alias)
+            self.assertEqual(gz.read_bytes(), gz_orig, alias)
+        for bad in (f'copy_module_image "{raw}"', f'copy_module_image "{raw}" "{img_dir}"', f'copy_module_image "{img_dir}/missing.ko" "{bad_out}"'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
+    def test_module_and_running_module_build_id(self):
+        self.write_stub("objcopy", 'while [ "$#" -gt 2 ]; do shift; done; case "$(cat -- "$1")" in FAIL) exit 1;; EMPTY) : > "$2";; *) cat -- "$1" > "$2";; esac')
+        note = self.sysfs / "nvidia_rs" / "notes" / ".note.gnu.build-id"
+        note.parent.mkdir(parents=True); note.write_bytes(b"BUILDID-1234")
+        mod_ok, mod_gz, mod_diff, mod_empty, mod_fail = (self.tmp / n for n in ("ok.ko", "ok.ko.gz", "diff.ko", "empty.ko", "fail.ko"))
+        mod_ok.write_bytes(b"BUILDID-1234"); mod_gz.write_bytes(gzip.compress(b"BUILDID-1234"))
+        mod_diff.write_bytes(b"OTHER-ID"); mod_empty.write_bytes(b"EMPTY"); mod_fail.write_bytes(b"FAIL")
+        self.assertEqual(self.run_sh(f'module_matches_build_id "{mod_ok}" "{note}"').returncode, 0)
+        self.assertEqual(self.run_sh(f'module_matches_build_id "{mod_gz}" "{note}"').returncode, 0)
+        self.assertEqual(self.run_sh(f'module_matches_build_id "{mod_diff}" "{note}"').returncode, 1)
+        for bad in (f'module_matches_build_id "{mod_empty}" "{note}"', f'module_matches_build_id "{mod_fail}" "{note}"', f'module_matches_build_id "{mod_ok}" "{self.tmp}/absent"', f'running_module_matches_build missing_mod "{mod_ok}"', f'running_module_matches_build "../nvidia_rs" "{mod_ok}"'):
+            self.assertEqual(self.run_sh(bad).returncode, 2, bad)
+        self.assertEqual(self.run_sh(f'running_module_matches_build nvidia_rs "{mod_ok}"').returncode, 0)
+        self.assertEqual(self.run_sh(f'running_module_matches_build nvidia_rs "{mod_gz}"').returncode, 0)
+        self.assertEqual(self.run_sh(f'running_module_matches_build nvidia_rs "{mod_diff}"').returncode, 1)
+
+    def test_pair_member_hashes_and_record_install(self):
+        pdir = self.tmp / "pair"; pdir.mkdir()
+        self.assertNotEqual(self.run_sh(f'dma_retention_pair_member "{pdir}" nvidia_rs').returncode, 0)
+        core, ret = pdir / "nvidia_rs.ko", pdir / "nvidia_rs_dma_retention.ko"
+        core.write_bytes(b"core-img"); ret.write_bytes(b"ret-img")
+        res = self.run_sh(f'dma_retention_pair_member "{pdir}" nvidia_rs')
+        self.assertEqual((res.returncode, res.stdout.strip()), (0, str(core)), res.stderr)
+        zst_ret = pdir / "nvidia_rs_dma_retention.ko.zst"; zst_ret.write_bytes(b"zst-img")
+        self.assertNotEqual(self.run_sh(f'dma_retention_pair_member "{pdir}" nvidia_rs_dma_retention').returncode, 0)
+        ret.unlink()
+        res_z = self.run_sh(f'dma_retention_pair_member "{pdir}" nvidia_rs_dma_retention')
+        self.assertEqual((res_z.returncode, res_z.stdout.strip()), (0, str(zst_ret)), res_z.stderr)
+        (pdir / "dirmod.ko").mkdir()
+        ext_mod = self.tmp / "ext.ko"; ext_mod.write_bytes(b"ext"); os.symlink(ext_mod, pdir / "symmod.ko")
+        for bad in (f'dma_retention_pair_member "{pdir}" dirmod', f'dma_retention_pair_member "{pdir}" symmod', f'dma_retention_pair_member "{pdir}" "bad*name"', f'dma_retention_pair_member "{pdir}" "a/b"'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
+        dash_p = self.tmp / "-follow"; dash_p.mkdir(); (dash_p / "nvidia_rs.ko").write_bytes(b"dash")
+        r_dp = self.run_sh(f'cd "{self.tmp}" && dma_retention_pair_member -follow nvidia_rs')
+        self.assertEqual((r_dp.returncode, r_dp.stdout.strip()), (0, "./-follow/nvidia_rs.ko"), r_dp.stderr)
+        ret.write_bytes(b"ret-img")
+        exp_hashes = f"{hashlib.sha256(b'core-img').hexdigest()}  nvidia_rs.ko\n{hashlib.sha256(b'ret-img').hexdigest()}  nvidia_rs_dma_retention.ko\n"
+        h = self.run_sh(f'dma_retention_pair_hashes "{pdir}"')
+        self.assertEqual((h.returncode, h.stdout), (0, exp_hashes), h.stderr)
+        cd_alt = self.tmp / "cdalt"; (cd_alt / "pair").mkdir(parents=True)
+        h_cd = self.run_sh(f'cd "{self.tmp}" && CDPATH="{cd_alt}" dma_retention_pair_hashes pair')
+        self.assertEqual((h_cd.returncode, h_cd.stdout), (0, exp_hashes), h_cd.stderr)
+        dash_h = self.tmp / "-"; dash_h.mkdir(); (dash_h / "nvidia_rs.ko").write_bytes(b"core-img"); (dash_h / "nvidia_rs_dma_retention.ko").write_bytes(b"ret-img")
+        h_dash = self.run_sh(f'cd "{self.tmp}" && OLDPWD="{cd_alt}" dma_retention_pair_hashes -')
+        self.assertEqual((h_dash.returncode, h_dash.stdout), (0, exp_hashes), h_dash.stderr)
+        hc = self.run_sh(f'dma_retention_pair_hashes "{pdir}" nvidia_rs.ko nvidia_rs_dma_retention.ko.zst')
+        self.assertEqual(hc.returncode, 0, hc.stderr); self.assertIn("nvidia_rs_dma_retention.ko.zst", hc.stdout)
+        self.assertNotEqual(self.run_sh(f'dma_retention_pair_hashes "{self.tmp}/nope"').returncode, 0)
+        for bad_args in (f'"{pdir}" symmod.ko nvidia_rs_dma_retention.ko', f'"{pdir}" nvidia_rs.ko ../ext.ko', f'"{pdir}" nvidia_rs.ko missing.ko'):
+            bh = self.run_sh(f"dma_retention_pair_hashes {bad_args}")
+            self.assertEqual((bh.returncode != 0, bh.stdout), (True, ""), bad_args)
+
+        entry = self.tmp / "entry" / "nested"; marker = entry / "dma-retention-install.paired"
+        self.write_stub("sudo", 'exec "$@"')
+        r_inst = self.run_sh(f'record_dma_retention_install "{entry}" sudo')
+        self.assertEqual((r_inst.returncode, marker.exists(), marker.stat().st_mode & 0o777, marker.read_bytes()), (0, True, 0o644, b""), r_inst.stderr)
+        dir_entry = self.tmp / "dir_entry"; (dir_entry / "dma-retention-install.paired").mkdir(parents=True)
+        self.assertNotEqual(self.run_sh(f'record_dma_retention_install "{dir_entry}"').returncode, 0)
+        self.assertNotEqual(self.run_sh('record_dma_retention_install ""').returncode, 0)
+
+    def test_insmod_with_supported_nvdriver_args(self):
+        log = self.tmp / "insmod.log"
+        self.write_stub("insmod", f': > "{log}"; for a in "$@"; do printf "%s\\n" "$a" >> "{log}"; done')
+        self.write_stub("modinfo", "exit 99")
+        fast = self.run_sh("insmod_with_supported_nvdriver_args /m/nvidia_rs.ko")
+        self.assertEqual((fast.returncode, log.read_text().splitlines()), (0, ["/m/nvidia_rs.ko"]), fast.stderr)
+        self.assertNotEqual(self.run_sh("insmod_with_supported_nvdriver_args /m/nvidia_rs.ko foo=1").returncode, 0)
+        self.write_stub("modinfo", 'printf "other_param:desc\\n"')
+        filt = self.run_sh('insmod_with_supported_nvdriver_args /m/nvidia_rs.ko uvm_sysfs_compat=1 uvm-sysfs-compat uvm_sysfs-compat=1 uvm-sysfs_compat=0 "msg=a b" \'q="a b"\' ok=2')
+        self.assertEqual((filt.returncode, log.read_text().splitlines()), (0, ["/m/nvidia_rs.ko", 'msg="a b"', 'q="a b"', "ok=2"]), filt.stderr)
+        only = self.run_sh("insmod_with_supported_nvdriver_args /m/nvidia_rs.ko uvm_sysfs_compat=1")
+        self.assertEqual((only.returncode, log.read_text().splitlines()), (0, ["/m/nvidia_rs.ko"]), only.stderr)
+        for modinfo_param in ("uvm_sysfs_compat", "uvm-sysfs-compat", "uvm_sysfs-compat"):
+            self.write_stub("modinfo", f'printf "{modinfo_param}:Enable compat\\n"')
+            kept = self.run_sh('insmod_with_supported_nvdriver_args /m/nvidia_rs.ko uvm_sysfs_compat=1 uvm-sysfs-compat uvm_sysfs-compat=1 "msg=x y"')
+            self.assertEqual((kept.returncode, log.read_text().splitlines()), (0, ["/m/nvidia_rs.ko", "uvm_sysfs_compat=1", "uvm-sysfs-compat", "uvm_sysfs-compat=1", 'msg="x y"']), kept.stderr)
+        self.assertNotEqual(self.run_sh('insmod_with_supported_nvdriver_args ""').returncode, 0)
 
 
 if __name__ == "__main__":

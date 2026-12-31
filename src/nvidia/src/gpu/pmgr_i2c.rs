@@ -682,7 +682,8 @@ pub const fn ina3221_channel_mw_fxp8_8(shunt_raw: u16, bus_raw: u16, shunt_fxp8_
     let bus_mv = ((bus_raw >> 3) as u64) * 8;
     // I (mA) = V_shunt (uV) / (R_shunt_fxp8_8 / 256 mOhm) = (V_shunt * 256) / R_shunt_fxp8_8.
     let current_ma = (shunt_uv * 256) / (shunt_fxp8_8 as u64);
-    ((bus_mv * current_ma) / 1_000) as u32
+    // Rounded to nearest, as in the PMU firmware of stock 580.178.04 (`0x139e5`).
+    ((bus_mv * current_ma + 500) / 1_000) as u32
 }
 
 #[cfg(test)]
