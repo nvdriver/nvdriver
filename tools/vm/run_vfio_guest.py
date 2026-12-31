@@ -1122,11 +1122,10 @@ def ensure_all_vfio_bound(
     if expect_lock_set is not None:
         # Revalidate the full group membership under the locks, not only the bindable plans: the
         # plans cover the same-slot members, so a foreign device that joined the group after the
-        # locks were taken leaves them unchanged while sitting outside the acquired lock set.
-        locked_now: set[str] = set(bdfs) | {dev for plan in plans for dev in plan}
-        for bdf in bdfs:
-            locked_now.update(iommu_group_members(bdf, sys_root=sys_root))
-        if sorted(locked_now) != sorted(set(expect_lock_set)):
+        # locks were taken leaves them unchanged while sitting outside the acquired lock set. The
+        # lock set is rebuilt with the same shared_group_lock_set() the caller computed the original
+        # one from -- one construction of the union in one place (AGENTS.md section 4).
+        if shared_group_lock_set(bdfs, (dev for plan in plans for dev in plan), sys_root=sys_root) != sorted(set(expect_lock_set)):
             raise RuntimeError(
                 "the IOMMU group membership changed after the PCI locks were taken; nothing was unbound")
     if not (sys_root / "bus/pci/drivers" / vfio_driver).exists() and any(
