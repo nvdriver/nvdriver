@@ -20,13 +20,13 @@ use super::gk104_gr_data::{
     GK104_GRCTX_PPC, GK104_GRCTX_TPC, GK104_GRCTX_ZCULL, GK104_GR_MMIO,
 };
 use super::gr_golden::{
-    fecs_unload_ctx, inst_block_word_vidmem, is_pri_error, Io, CWD_FS, CWD_GPC_TPC_ID_BASE,
-    FECS_CTXSW_RESET_CTL, FECS_MAILBOX0, FECS_MAILBOX0_CLEAR, FECS_METHOD_DATA, FECS_METHOD_PUSH,
-    FE_BUNDLE_ADDR, FE_BUNDLE_CONFIG, FE_BUNDLE_DATA, FE_CTXSW_HALT_REG, FE_CTXSW_USER_STATE,
-    FE_METHOD_ADDR, FE_METHOD_DATA, GPCS_GCC_RM_PAGEPOOL, GPCS_GCC_RM_PAGEPOOL_BASE, GPC_STRIDE,
-    GPC_UNICAST_BASE, GR_CUR_CTX, GR_STATUS, PD_GPC_TPC_ID_BASE, PMC_ENABLE, PMC_ENABLE_GR,
-    PPC_IN_GPC_BASE, PPC_STRIDE, SCC_RM_BUNDLE_CB_BASE, SCC_RM_BUNDLE_CB_SIZE, SCC_RM_PAGEPOOL,
-    SCC_RM_PAGEPOOL_BASE, TIMEOUT, TPC_IN_GPC_BASE, TPC_STRIDE,
+    inst_block_word_vidmem, is_pri_error, Io, CWD_FS, CWD_GPC_TPC_ID_BASE, FECS_CTXSW_RESET_CTL,
+    FECS_MAILBOX0, FECS_MAILBOX0_CLEAR, FECS_METHOD_DATA, FECS_METHOD_PUSH, FE_BUNDLE_ADDR,
+    FE_BUNDLE_CONFIG, FE_BUNDLE_DATA, FE_CTXSW_HALT_REG, FE_CTXSW_USER_STATE, FE_METHOD_ADDR,
+    FE_METHOD_DATA, GPCS_GCC_RM_PAGEPOOL, GPCS_GCC_RM_PAGEPOOL_BASE, GPC_STRIDE, GPC_UNICAST_BASE,
+    GR_CUR_CTX, GR_STATUS, PD_GPC_TPC_ID_BASE, PMC_ENABLE, PMC_ENABLE_GR, PPC_IN_GPC_BASE,
+    PPC_STRIDE, SCC_RM_BUNDLE_CB_BASE, SCC_RM_BUNDLE_CB_SIZE, SCC_RM_PAGEPOOL, SCC_RM_PAGEPOOL_BASE,
+    TIMEOUT, TPC_IN_GPC_BASE, TPC_STRIDE,
 };
 use super::legacy_hal::pre_gsp_boot::{FECS_FALCON_BASE, GPCCS_FALCON_BASE};
 
@@ -451,6 +451,10 @@ pub fn init_pgraph_and_fecs<I: Io>(
     dummy_vram_phys: u64,
     topo: &mut Gk104GrTopology,
 ) -> Result<u32, NvStatus> {
+    if dummy_vram_phys == 0 || dummy_vram_phys & 0xff != 0 || dummy_vram_phys >> 40 != 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+
     // 1. Pulse PGRAPH reset via NV_PMC_ENABLE bit 12 so PGRAPH/FECS/GPCCS start clean.
     mask32(io, PMC_ENABLE, PMC_ENABLE_GR, 0)?;
     let _ = io.read32(PMC_ENABLE);
@@ -614,12 +618,17 @@ fn init_zcull<I: Io>(io: &mut I, topo: &Gk104GrTopology) {
     io.write32(gpc_bcast(0x3fd4), magic_gpc918);
 }
 
-/// Generates and saves the GK104 golden GR context image into the VRAM buffer bound at
-/// `inst_phys + 0x210/+0x214` (mapped in the scratch channel's MMU v1 VA space).
-///
-/// Programs `BUNDLE_CB`, `PAGEPOOL`, and `ATTRIB_CB` at the shared fixed VAs so every client
-/// channel that maps those global buffers at the same VAs inherits them directly from the
-/// saved golden image.
+/// Failure details from [`generate_golden_context`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoldenContextError {
+    /// Primary failure status from the golden context sequence.
+    pub status: NvStatus,
+    /// True when FECS may have made the scratch channel current and cleanup
+    /// could not confirm that the scratch context was unloaded and GR is idle.
+    /// Callers must quiesce/reset GR before releasing scratch state.
+    pub unload_failed: bool,
+}
+
 /// What the golden sequence has changed so far, so a failure can put it back.
 #[derive(Default)]
 struct GoldenProgress {
@@ -629,6 +638,50 @@ struct GoldenProgress {
     halt: Option<u32>,
 }
 
+fn validate_golden_addrs(
+    inst_phys: u64,
+    bundle_va: u64,
+    pagepool_va: u64,
+    attrib_va: u64,
+) -> Result<(), NvStatus> {
+    if inst_phys == 0
+        || inst_phys & 0xfff != 0
+        || inst_phys >> 40 != 0
+        || bundle_va == 0
+        || bundle_va & 0xff != 0
+        || bundle_va >> 40 != 0
+        || pagepool_va == 0
+        || pagepool_va & 0xff != 0
+        || pagepool_va >> 40 != 0
+        || attrib_va == 0
+        || attrib_va & 0xfff != 0
+        || attrib_va >> 40 != 0
+    {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
+/// Attempts to unload a bound GK104 `hubgk104` scratch channel context and confirms
+/// that `GR_CUR_CTX` bit 31 is clear (and not a PRI fault word) and GR is idle.
+fn retire_scratch_context<I: Io>(io: &mut I) -> bool {
+    if mask32(io, 0x40_9b04, 0x8000_0000, 0).is_err() {
+        return false;
+    }
+    io.write32(FECS_FALCON_BASE, 0x100);
+    let poll_ok = poll_mask_eq(io, GR_CUR_CTX, 0x8000_0000, 0, 200_000).is_ok();
+    let cur = io.read32(GR_CUR_CTX);
+    let retired = !is_pri_error(cur) && (cur & 0x8000_0000) == 0;
+    let idle_ok = wait_gr_idle(io).is_ok();
+    poll_ok && retired && idle_ok
+}
+
+/// Generates and saves the GK104 golden GR context image into the VRAM buffer bound at
+/// `inst_phys + 0x210/+0x214` (mapped in the scratch channel's MMU v1 VA space).
+///
+/// Programs `BUNDLE_CB`, `PAGEPOOL`, and `ATTRIB_CB` at the shared fixed VAs so every client
+/// channel that maps those global buffers at the same VAs inherits them directly from the
+/// saved golden image.
 pub fn generate_golden_context<I: Io>(
     io: &mut I,
     topo: &Gk104GrTopology,
@@ -636,15 +689,12 @@ pub fn generate_golden_context<I: Io>(
     bundle_va: u64,
     pagepool_va: u64,
     attrib_va: u64,
-) -> Result<(), NvStatus> {
-    // The VAs are written as `>> 8` (pagepool, bundle) and `>> 12` (attrib) into fields that
-    // hold 40-bit addresses. Refuse anything misaligned or wider before the first MMIO write.
-    if pagepool_va & 0xff != 0
-        || bundle_va & 0xff != 0
-        || attrib_va & 0xfff != 0
-        || [bundle_va, pagepool_va, attrib_va].iter().any(|&va| va >> 40 != 0)
-    {
-        return Err(NvStatus::INVALID_ARGUMENT);
+) -> Result<(), GoldenContextError> {
+    if let Err(status) = validate_golden_addrs(inst_phys, bundle_va, pagepool_va, attrib_va) {
+        return Err(GoldenContextError {
+            status,
+            unload_failed: false,
+        });
     }
     let mut progress = GoldenProgress::default();
     let res = golden_context_steps(
@@ -656,7 +706,7 @@ pub fn generate_golden_context<I: Io>(
         attrib_va,
         &mut progress,
     );
-    if res.is_err() {
+    if let Err(status) = res {
         // Put back what the golden sequence changed: `0x260` on, FE in auto mode, and the
         // HALT value it cleared once that value has been read.
         io.write32(0x00_0260, 1);
@@ -664,15 +714,15 @@ pub fn generate_golden_context<I: Io>(
         if let Some(halt) = progress.halt {
             io.write32(FE_CTXSW_HALT_REG, halt);
         }
-        // FECS may have made the scratch channel current before the failure: retire it, as
-        // `gr_golden` does. The original error is kept. If retirement fails, the scratch
-        // context may stay live; this function has no separate return for that.
-        if progress.bound {
-            let _ = fecs_unload_ctx(io, inst_phys);
-            let _ = wait_gr_idle(io);
-        }
+        // FECS may have made the scratch channel current before the failure: retire it
+        // via the GK104 `hubgk104` unload path and report if retirement is unconfirmed.
+        let unload_failed = progress.bound && !retire_scratch_context(io);
+        return Err(GoldenContextError {
+            status,
+            unload_failed,
+        });
     }
-    res
+    Ok(())
 }
 
 fn golden_context_steps<I: Io>(
@@ -781,7 +831,8 @@ fn golden_context_steps<I: Io>(
     // 4. Trigger context unload so FECS saves the golden image into `inst + 0x210`.
     mask32(io, 0x40_9b04, 0x8000_0000, 0)?;
     io.write32(FECS_FALCON_BASE, 0x100);
-    poll_mask_eq(io, GR_CUR_CTX, 0x8000_0000, 0, 200_000)
+    poll_mask_eq(io, GR_CUR_CTX, 0x8000_0000, 0, 200_000)?;
+    wait_gr_idle(io)
 }
 
 fn generate_floorsweep<I: Io>(io: &mut I, topo: &Gk104GrTopology) -> Result<(), NvStatus> {
@@ -905,6 +956,7 @@ mod tests {
 
     struct MockBar0 {
         fecs_ready: bool,
+        ctx_bound: bool,
         unloaded: bool,
         sm_report_mask: u32,
         cfg_override: Option<u32>,
@@ -920,6 +972,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 fecs_ready: false,
+                ctx_bound: false,
                 unloaded: false,
                 sm_report_mask: 0,
                 cfg_override: None,
@@ -968,7 +1021,10 @@ mod tests {
                 0x40_9804 => 0x0004_8000,
                 PMC_ENABLE => PMC_ENABLE_GR,
                 FE_CTXSW_HALT_REG => self.halt_value,
-                GR_CUR_CTX => self.cur_ctx_override.unwrap_or(0),
+                GR_CUR_CTX => {
+                    let default = if self.ctx_bound { 0x8000_0000 } else { 0 };
+                    self.cur_ctx_override.unwrap_or(default)
+                }
                 _ => 0,
             }
         }
@@ -978,10 +1034,14 @@ mod tests {
             if reg == 0x40_9100 && val == 2 {
                 self.fecs_ready = true;
             }
+            if reg == FECS_METHOD_PUSH && val == 1 {
+                self.ctx_bound = true;
+            }
             if reg == SM_ESR_REPORT_MASK {
                 self.sm_report_mask = val;
             }
             if reg == FECS_FALCON_BASE && val == 0x100 {
+                self.ctx_bound = false;
                 self.unloaded = true;
             }
         }
@@ -1096,17 +1156,18 @@ mod tests {
         io.halt_value = 0x1234_0000;
         // A topology that fails in the floorsweep, after HALT was saved and cleared.
         topo.tpc_total = 32;
-        assert_eq!(
-            generate_golden_context(
-                &mut io,
-                &topo,
-                0x20_0000,
-                0x1_0000_6000,
-                0x1_0020_0000,
-                0x1_0100_0000,
-            ),
-            Err(INVALID_STATE)
-        );
+        let err = generate_golden_context(
+            &mut io,
+            &topo,
+            0x20_0000,
+            0x1_0000_6000,
+            0x1_0020_0000,
+            0x1_0100_0000,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, INVALID_STATE);
+        assert!(!err.unload_failed);
+        assert!(io.unloaded);
         assert_eq!(io.last_write(FE_CTXSW_HALT_REG), Some(0x1234_0000));
         assert_eq!(io.last_write(0x00_0260), Some(1));
     }
@@ -1117,17 +1178,18 @@ mod tests {
         let mut topo = Gk104GrTopology::empty();
         init_pgraph_and_fecs(&mut io, 0x10_0000, &mut topo).expect("init_pgraph_and_fecs");
         io.pri_reg = Some(FE_CTXSW_USER_STATE);
-        assert_eq!(
-            generate_golden_context(
-                &mut io,
-                &topo,
-                0x20_0000,
-                0x1_0000_6000,
-                0x1_0020_0000,
-                0x1_0100_0000,
-            ),
-            Err(INVALID_STATE)
-        );
+        let err = generate_golden_context(
+            &mut io,
+            &topo,
+            0x20_0000,
+            0x1_0000_6000,
+            0x1_0020_0000,
+            0x1_0100_0000,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, INVALID_STATE);
+        assert!(!err.unload_failed);
+        assert!(!io.unloaded);
         assert_eq!(io.last_write(FE_CTXSW_USER_STATE), Some(0x10));
     }
 
@@ -1136,52 +1198,62 @@ mod tests {
         let mut io = MockBar0::new();
         let mut topo = Gk104GrTopology::empty();
         init_pgraph_and_fecs(&mut io, 0x10_0000, &mut topo).expect("init_pgraph_and_fecs");
+        // Keep GR_CUR_CTX bit 31 stuck set so cleanup unload cannot confirm retirement.
+        io.cur_ctx_override = Some(0x8000_0000);
         // Fails in the floorsweep, after the scratch channel was made current.
         topo.tpc_total = 32;
-        assert_eq!(
-            generate_golden_context(
-                &mut io,
-                &topo,
-                0x20_0000,
-                0x1_0000_6000,
-                0x1_0020_0000,
-                0x1_0100_0000,
-            ),
-            Err(INVALID_STATE)
-        );
-        // Retirement issues a FECS bind (mailbox clear 0x30); the golden sequence never clears with 0x30.
-        assert!(io.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x30)));
+        let err = generate_golden_context(
+            &mut io,
+            &topo,
+            0x20_0000,
+            0x1_0000_6000,
+            0x1_0020_0000,
+            0x1_0100_0000,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, INVALID_STATE);
+        assert!(err.unload_failed);
+        assert!(io.unloaded);
     }
 
     #[test]
     fn golden_refuses_unencodable_va_before_any_write() {
         let mut io = MockBar0::new();
         let topo = Gk104GrTopology::empty();
-        // Attrib VA wider than 40 bits.
-        assert_eq!(
-            generate_golden_context(
-                &mut io,
-                &topo,
-                0x20_0000,
-                0x1_0000_6000,
-                0x1_0020_0000,
-                0x1_0100_0000 | (1 << 40),
-            ),
-            Err(NvStatus::INVALID_ARGUMENT)
-        );
-        // Pagepool VA not aligned to 256 bytes.
-        assert_eq!(
-            generate_golden_context(
-                &mut io,
-                &topo,
-                0x20_0000,
-                0x1_0000_6000,
-                0x1_0020_0080,
-                0x1_0100_0000,
-            ),
-            Err(NvStatus::INVALID_ARGUMENT)
-        );
-        assert!(io.writes.is_empty());
+        let cases = [
+            (0, 0x1_0000_6000, 0x1_0020_0000, 0x1_0100_0000),
+            (0x20_0100, 0x1_0000_6000, 0x1_0020_0000, 0x1_0100_0000),
+            (1u64 << 40, 0x1_0000_6000, 0x1_0020_0000, 0x1_0100_0000),
+            (0x20_0000, 0, 0x1_0020_0000, 0x1_0100_0000),
+            (0x20_0000, 0x1_0000_6004, 0x1_0020_0000, 0x1_0100_0000),
+            (0x20_0000, 1u64 << 40, 0x1_0020_0000, 0x1_0100_0000),
+            (0x20_0000, 0x1_0000_6000, 0, 0x1_0100_0000),
+            (0x20_0000, 0x1_0000_6000, 0x1_0020_0080, 0x1_0100_0000),
+            (0x20_0000, 0x1_0000_6000, 1u64 << 40, 0x1_0100_0000),
+            (0x20_0000, 0x1_0000_6000, 0x1_0020_0000, 0),
+            (0x20_0000, 0x1_0000_6000, 0x1_0020_0000, 0x1_0100_0100),
+            (0x20_0000, 0x1_0000_6000, 0x1_0020_0000, 0x1_0100_0000 | (1 << 40)),
+        ];
+        for (inst, b, p, a) in cases {
+            io.writes.clear();
+            let err = generate_golden_context(&mut io, &topo, inst, b, p, a).unwrap_err();
+            assert_eq!(err.status, NvStatus::INVALID_ARGUMENT);
+            assert!(!err.unload_failed);
+            assert!(io.writes.is_empty());
+        }
+    }
+
+    #[test]
+    fn init_pgraph_rejects_unencodable_dummy_vram_before_any_write() {
+        for bad_phys in [0, 0x10_0001, 1u64 << 40] {
+            let mut io = MockBar0::new();
+            let mut topo = Gk104GrTopology::empty();
+            assert_eq!(
+                init_pgraph_and_fecs(&mut io, bad_phys, &mut topo),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+            assert!(io.writes.is_empty());
+        }
     }
 
     #[test]
@@ -1224,14 +1296,16 @@ mod tests {
         let mut topo = Gk104GrTopology::empty();
         init_pgraph_and_fecs(&mut io, 0x10_0000, &mut topo).expect("init_pgraph_and_fecs");
         io.cur_ctx_override = Some(0xbadf_1100);
-        let res = generate_golden_context(
+        let err = generate_golden_context(
             &mut io,
             &topo,
             0x20_0000,
             0x1_0000_6000,
             0x1_0020_0000,
             0x1_0100_0000,
-        );
-        assert_eq!(res, Err(TIMEOUT));
+        )
+        .unwrap_err();
+        assert_eq!(err.status, TIMEOUT);
+        assert!(err.unload_failed);
     }
 }
