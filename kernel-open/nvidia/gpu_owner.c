@@ -2966,8 +2966,8 @@ static void retry_worker(struct work_struct *work)
 }
 int nv_rs_gpu_owner_queue_init(void)
 {
-    /* Non-GPL: system_wq and flush_workqueue are EXPORT_SYMBOL. */
-    cleanup_queue = system_wq;
+    /* Non-GPL: flush_workqueue is EXPORT_SYMBOL, so the shared system queue is used. */
+    cleanup_queue = NV_RS_SYSTEM_PERCPU_WQ;
     return 0;
 }
 void nv_rs_gpu_owner_queue_destroy(void)
