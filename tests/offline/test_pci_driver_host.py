@@ -880,6 +880,12 @@ bool nv_rs_gpu_owner_aer_quarantine_diagnostic(struct nv_rs_gpu_owner *o, unsign
     return true;
 }
 u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return mock_quarantine_state; }
+u32 nv_rs_gpu_pm_quarantine_state_for_pci(u32 gpu_id, struct nv_rs_pci *lease, bool nonblocking)
+{
+    (void)lease;
+    (void)nonblocking;
+    return nv_rs_gpu_pm_quarantine_state(gpu_id);
+}
 int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) { (void)gpu_id; mock_retry_retained_calls++; return 0; }
 int nv_rs_gpu_pm_verify_alive(void *storage)
 {
@@ -1606,6 +1612,8 @@ def _write_mock_headers(inc_dir: Path) -> None:
             "#ifndef _MOCK_LINUX_JIFFIES_H\n"
             "#define _MOCK_LINUX_JIFFIES_H\n"
             "#define HZ 250UL\n"
+            "#define time_before(a, b) ((long)((a) - (b)) < 0)\n"
+            "#define jiffies_to_msecs(j) ((unsigned int)(j))\n"
             "static const unsigned long jiffies = 100UL;\n"
             "#endif\n"
         ),

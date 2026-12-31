@@ -3336,12 +3336,16 @@ int main(void) {{
 
     def test_disconnect_probe_generation_guards_new_dsc_cleanup(self):
         source = MODESET_SOURCE.read_text()
+        abi = MODESET_SOURCE.with_name("nv_rs_kms_abi.h").read_text()
         nv0073_macros = "\n".join(
             line
-            for line in source.splitlines()
+            for line in (source + abi).splitlines()
             if line.startswith("#define NV0073_CMD_SYSTEM_GET_")
             or line.startswith("#define NV0073_CMD_SPECIFIC_GET_")
             or line.startswith("#define NV_KMS_H_DISP_COMMON ")
+            or line.startswith("#define NVDISP_SOR_PROTO_")
+            or line.startswith("#define NV_RS_KMS_SOR_PROTO_")
+            or line.startswith("#define NV_RS_KMS_OR_TYPE_SOR ")
         )
         bump_fn = extract_function(
             source, "static u32 kms_dp_sink_bump_obs_locked("
@@ -3383,8 +3387,6 @@ typedef uint64_t u64;
 #define NV_RS_KMS_CONN_HDMI                 2U
 #define NV_RS_KMS_CONN_EDP                  3U
 #define NV_RS_OR_TYPE_SOR                   2U
-#define NVDISP_SOR_PROTO_DP_A               0x8U
-#define NVDISP_SOR_PROTO_DP_B               0x9U
 
 struct nv0073_get_supported_params {{ u32 sub_device_instance, display_mask, display_mask_ddc; }};
 struct nv0073_get_connect_state_params {{ u32 sub_device_instance, flags, display_mask, retry_time_ms; }};
@@ -3399,6 +3401,7 @@ struct nv_rs_kms_connector_info {{
     u32 dpy_id, physical_index, sor_index, possible_heads, type;
     u8 display_type, connected, internal;
     u32 physical_location, or_type, or_protocol, or_location;
+    u32 ddc_partners;
 }};
 #define WRITE_ONCE(x, v) ((x) = (v))
 struct nv_rs_kms_device {{

@@ -197,7 +197,7 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
                 unread.set(true);
                 return None;
             };
-            if strict.get() && filter_pri_faults && is_fault_word(word) {
+            if strict.get() && filter_pri_faults && super::bar0_poll::is_pri_error_word(word) {
                 unread.set(true);
                 return None;
             }
@@ -274,7 +274,7 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
             return Err(VbiosError::Bounds);
         }
         let word = (self.read)(at & !3).ok_or(VbiosError::Unread)?;
-        if self.filter_pri_faults && is_fault_word(word) {
+        if self.filter_pri_faults && super::bar0_poll::is_pri_error_word(word) {
             return Err(VbiosError::Unread);
         }
         Ok(word)
@@ -488,10 +488,6 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
 
 fn u16_of(low: u8, high: u8) -> u16 {
     u16::from(low) | u16::from(high) << 8
-}
-
-fn is_fault_word(word: u32) -> bool {
-    word & 0xfff0_0000 == 0xbad0_0000
 }
 
 fn image_chain(read: &mut impl FnMut(usize) -> Option<u8>) -> (u32, u32) {
