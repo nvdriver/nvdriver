@@ -29,7 +29,7 @@
 //!   first display's lock group, revisits saved requests on lock-group creation,
 //!   disables on lock-group teardown, and removes overlapping requests on modeset.
 
-use super::{EINVAL, EPERM};
+use super::EPERM;
 use crate::le::idx;
 
 /// Stock 580.178.04 `NVKMS_IOCTL_SET_FLIPLOCK_GROUP` command index.
@@ -68,12 +68,17 @@ pub const fn linux_ioctl_result(ok: bool) -> i32 {
     }
 }
 
-/// Validates outer ioctl parameters for 580.178.04 `SET_FLIPLOCK_GROUP` before
-/// copying the 324-byte request buffer.
+/// Validates inner `nvKmsIoctl` parameters for 580.178.04 `SET_FLIPLOCK_GROUP`
+/// before copying the 324-byte request buffer.
+///
+/// In stock 580.178.04 (`analysis/closed-driver-580/fliplock.md`), both an
+/// inner descriptor size mismatch (`size != 328`) and a failed inner copy from
+/// a null address return `false` from `nvKmsIoctl`, which `nvkms_unlocked_ioctl`
+/// converts to `-EPERM` (`-1`). `-EINVAL` is reserved for an absent file context.
 #[inline]
 pub const fn validate_ioctl_params_580(address: u64, size: u32) -> Result<(), i32> {
     if address == 0 || size != SET_FLIPLOCK_GROUP_SIZE_580 {
-        return Err(EINVAL);
+        return Err(EPERM);
     }
     Ok(())
 }
@@ -1047,9 +1052,9 @@ mod tests {
         // `analysis/closed-driver-580/fliplock_oracle.py`.
         assert_eq!(
             validate_ioctl_params_580(0, SET_FLIPLOCK_GROUP_SIZE_580),
-            Err(EINVAL)
+            Err(EPERM)
         );
-        assert_eq!(validate_ioctl_params_580(0x1000, 324), Err(EINVAL));
+        assert_eq!(validate_ioctl_params_580(0x1000, 324), Err(EPERM));
         assert_eq!(
             validate_ioctl_params_580(0x1000, SET_FLIPLOCK_GROUP_SIZE_580),
             Ok(())
