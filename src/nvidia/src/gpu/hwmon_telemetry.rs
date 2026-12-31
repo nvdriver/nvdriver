@@ -221,7 +221,7 @@ impl HwmonSample {
         }
     }
 
-    /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `1..=150` °C.
+    /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `-40..=150` °C.
     pub fn set_temp_c(&mut self, c: i32) {
         if (super::thermal_power::DIE_TEMP_MIN_C..=150).contains(&c) {
             self.temp_mc = c * 1000;

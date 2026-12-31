@@ -8684,6 +8684,7 @@ pub fn parse_thermal_system_execute_v2_raw_temp_c(params: &[u8]) -> Option<u32> 
         return None;
     }
     let count = (get(params, 20) as usize).min(32);
+    let mut first_invalid: Option<u32> = None;
     for i in 0..count {
         let base = 24 + 44 * i;
         if get(params, base) != 0 || get(params, base + 4) == 0 {
@@ -8694,10 +8695,16 @@ pub fn parse_thermal_system_execute_v2_raw_temp_c(params: &[u8]) -> Option<u32> 
         // 0x1500 = NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE (arg 0 = GPU sensor).
         // Do not match 0x101 (GET_INFO_TARGET_TYPE) or 0x301 (GET_INFO_PROVIDER_TYPE).
         if opcode == 0x1500 && arg == 0 {
-            return Some(get(params, base + 16));
+            let temp = get(params, base + 16);
+            if crate::gpu::hwmon_telemetry::gsp_valid_temp_c(temp).is_some() {
+                return Some(temp);
+            }
+            if first_invalid.is_none() {
+                first_invalid = Some(temp);
+            }
         }
     }
-    None
+    first_invalid
 }
 
 /// Extracts live GPU temperature in degrees C from a successful
@@ -14935,6 +14942,24 @@ pub(crate) mod tests {
             put(&mut q, 24 + 16, val);
             assert_eq!(parse_thermal_system_execute_v2_raw_temp_c(&q), None);
             assert_eq!(parse_thermal_system_execute_v2_temp_c(&q), None);
+        }
+        // Multi-instruction reply: an invalid 151 C reading followed by a valid 65 C reading
+        // still selects the first valid reading (65 C) on both raw and filtered parsers.
+        {
+            let mut q = [0u8; 1432];
+            put(&mut q, 0, 1);
+            put(&mut q, 8, 0x2c);
+            put(&mut q, 20, 2);
+            for (i, val) in [151u32, 65u32].into_iter().enumerate() {
+                let base = 24 + 44 * i;
+                put(&mut q, base, 0);
+                put(&mut q, base + 4, 1);
+                put(&mut q, base + 8, 0x1500);
+                put(&mut q, base + 12, 0);
+                put(&mut q, base + 16, val);
+            }
+            assert_eq!(parse_thermal_system_execute_v2_raw_temp_c(&q), Some(65));
+            assert_eq!(parse_thermal_system_execute_v2_temp_c(&q), Some(65));
         }
         for invalid in [0u32, 151u32] {
             let mut q = [0u8; 1432];
