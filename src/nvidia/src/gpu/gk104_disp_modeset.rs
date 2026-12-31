@@ -130,14 +130,15 @@ impl VbiosOutput {
         (low != 0).then(|| low.trailing_zeros() + 1)
     }
 
-    /// The output's entry in the BIT `'U'` display script table (`v0x21`) for `head`.
+    /// The output's entry in the BIT `'U'` display script table (`v0x20` or `v0x21`) for `head`.
     fn script_entry(&self, rom: &[u8], head: u8) -> Option<ScriptEntry> {
         if head >= HEADS {
             return None;
         }
         let table_link = self.table_link()?;
         let table = token_table(rom, BitTokenId::Display as u8)?;
-        if *rom.get(table)? != DISPLAY_TABLE_VERSION {
+        let ver = *rom.get(table)?;
+        if !matches!(ver, 0x20 | DISPLAY_TABLE_VERSION) {
             return None;
         }
         let header = usize::from(*rom.get(table.checked_add(1)?)?);
@@ -154,12 +155,20 @@ impl VbiosOutput {
             if at != 0
                 && at.checked_add(entry_header)? <= rom.len()
                 && le::get::u16(rom, at)? == u16::from(self.kind)
-                && (le::get::u32(rom, at.checked_add(2)?)? & wanted) == wanted
             {
-                return Some(ScriptEntry {
-                    at,
-                    header: entry_header,
-                });
+                let raw_mask = le::get::u32(rom, at.checked_add(2)?)?;
+                // `nouveau` `nvbios_outp_parse`: v0x20 entries omit link bits and match any link.
+                let entry_mask = if ver == 0x20 {
+                    raw_mask | 0x00c0
+                } else {
+                    raw_mask
+                };
+                if (entry_mask & wanted) == wanted {
+                    return Some(ScriptEntry {
+                        at,
+                        header: entry_header,
+                    });
+                }
             }
         }
         None
@@ -283,9 +292,14 @@ impl ScriptEntry {
     }
 }
 
-/// What the caller knows about the display being set up.
-#[derive(Clone, Copy, Debug)]
+/// Per-output display metadata keyed by `(sor, link)` so multi-head passes and
+/// SOR switches never run an output's VBIOS script with another output's AUX
+/// port or connector type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputSetup {
+    pub sor: u8,
+    /// `1` (Link A / dual-link) or `2` (Link B).
+    pub link: u8,
     pub connector_type: u8,
     pub aux_port: Option<u8>,
     /// From DisplayPort link training; zero for TMDS.
@@ -294,10 +308,10 @@ pub struct OutputSetup {
     pub bits_per_pixel: u8,
 }
 
-/// [`SupervisorSteps`] for a board's ROM and one display setup.
+/// [`SupervisorSteps`] for a board's ROM and per-output display setups.
 pub struct ModesetSteps<'a> {
     pub rom: &'a [u8],
-    pub setup: OutputSetup,
+    pub setups: &'a [OutputSetup],
 }
 
 struct Attached {
@@ -305,6 +319,16 @@ struct Attached {
     control: SorControl,
     output: VbiosOutput,
     entry: ScriptEntry,
+}
+
+impl Attached {
+    const fn link(&self) -> u8 {
+        if matches!(self.control.protocol, 2 | 9) {
+            2
+        } else {
+            1
+        }
+    }
 }
 
 impl ModesetSteps<'_> {
@@ -337,18 +361,55 @@ impl ModesetSteps<'_> {
         Ok(None)
     }
 
-    fn context(&self, head: u8, to: &Attached) -> ScriptContext {
+    fn setup_for(&self, to: &Attached) -> Option<&OutputSetup> {
+        let link = to.link();
+        self.setups
+            .iter()
+            .find(|s| s.sor == to.sor && s.link == link)
+    }
+
+    fn context(&self, head: u8, to: &Attached, setup: Option<&OutputSetup>) -> ScriptContext {
         ScriptContext {
             head: Some(head),
             or: Some(to.sor),
-            link: Some(if matches!(to.control.protocol, 2 | 9) {
-                2
-            } else {
-                1
-            }),
-            connector_type: Some(self.setup.connector_type),
-            aux_port: self.setup.aux_port,
+            link: Some(to.link()),
+            connector_type: setup.map(|s| s.connector_type),
+            aux_port: setup.and_then(|s| s.aux_port),
             dp_flags: to.output.dp_flags(self.rom),
+        }
+    }
+
+    /// Validates an assembled output + its matching `OutputSetup` against DCB
+    /// DP limits (`dp_max_lanes`, `dp_max_bw`), DP watermark, or GK104's 340 MHz
+    /// TMDS ceiling. Shared by `set_pixel_clock` and `attach` so invalid setups
+    /// fail before VPLL programming or script execution.
+    fn validate_attach(
+        &self,
+        to: &Attached,
+        khz: u32,
+    ) -> Result<(&OutputSetup, Option<u32>), NvStatus> {
+        let setup = self.setup_for(to).ok_or(OBJECT_NOT_FOUND)?;
+        if to.output.kind == DCB_DP {
+            if setup.lanes == 0
+                || setup.lanes > to.output.dp_max_lanes
+                || setup.link_bw == 0
+                || setup.link_bw > to.output.dp_max_bw
+            {
+                return Err(INVALID_ARGUMENT);
+            }
+            let wm = supervisor::dp_watermark(
+                khz,
+                u32::from(setup.bits_per_pixel),
+                setup.lanes,
+                setup.link_bw,
+            )
+            .ok_or(INVALID_ARGUMENT)?;
+            Ok((setup, Some(wm)))
+        } else {
+            if khz > TMDS_MAX_KHZ {
+                return Err(INVALID_ARGUMENT);
+            }
+            Ok((setup, None))
         }
     }
 
@@ -357,6 +418,7 @@ impl ModesetSteps<'_> {
         io: &mut I,
         head: u8,
         to: &Attached,
+        setup: &OutputSetup,
         which: usize,
         khz: u32,
     ) -> Result<(), NvStatus> {
@@ -365,7 +427,7 @@ impl ModesetSteps<'_> {
             .entry
             .clock_script(self.rom, to.control.protocol, flags, which, khz)
             .ok_or(OBJECT_NOT_FOUND)?;
-        run_script(self.rom, script, self.context(head, to), io)
+        run_script(self.rom, script, self.context(head, to, Some(setup)), io)
     }
 }
 
@@ -378,12 +440,18 @@ impl<I: ScriptHost> SupervisorSteps<I> for ModesetSteps<'_> {
             return Ok(());
         };
         let script = from.entry.detach(self.rom, stage).ok_or(OBJECT_NOT_FOUND)?;
-        run_script(self.rom, script, self.context(head, &from), io)
+        // Only pass connector/AUX metadata matching the detaching output itself;
+        // never borrow another output's AUX port or connector type.
+        let setup = self.setup_for(&from);
+        run_script(self.rom, script, self.context(head, &from, setup), io)
     }
 
     fn set_pixel_clock(&mut self, io: &mut I, head: u8, khz: u32) -> Result<(), NvStatus> {
         if head >= HEADS || khz == 0 {
             return Err(INVALID_ARGUMENT);
+        }
+        if let Some(to) = self.attached(io, head, true)? {
+            let _ = self.validate_attach(&to, khz)?;
         }
         let limits = gk104_vpll::vpll_limits(self.rom, head).ok_or(OBJECT_NOT_FOUND)?;
         gk104_vpll::program(io, &limits, khz).map(|_| ())
@@ -396,27 +464,9 @@ impl<I: ScriptHost> SupervisorSteps<I> for ModesetSteps<'_> {
         if khz == 0 {
             return Err(INVALID_ARGUMENT);
         }
-        // Validate DisplayPort watermark or GK104 TMDS clock ceiling upfront before
-        // running scripts or programming dividers so unsupported requests leave
-        // hardware untouched.
-        let dp_wm = if to.output.kind == DCB_DP {
-            Some(
-                supervisor::dp_watermark(
-                    khz,
-                    u32::from(self.setup.bits_per_pixel),
-                    self.setup.lanes,
-                    self.setup.link_bw,
-                )
-                .ok_or(INVALID_ARGUMENT)?,
-            )
-        } else {
-            if khz > TMDS_MAX_KHZ {
-                return Err(INVALID_ARGUMENT);
-            }
-            None
-        };
+        let (setup, dp_wm) = self.validate_attach(&to, khz)?;
 
-        self.run_clock_script(io, head, &to, 0, khz)?;
+        self.run_clock_script(io, head, &to, setup, 0, khz)?;
         // `nouveau` never sets a raster generator divider for SOR outputs.
         supervisor::set_rg_divider(io, head, 0)?;
 
@@ -440,7 +490,8 @@ impl<I: ScriptHost> SupervisorSteps<I> for ModesetSteps<'_> {
         if khz == 0 {
             return Err(INVALID_ARGUMENT);
         }
-        self.run_clock_script(io, head, &to, 1, khz)
+        let setup = self.setup_for(&to).ok_or(OBJECT_NOT_FOUND)?;
+        self.run_clock_script(io, head, &to, setup, 1, khz)
     }
 }
 
@@ -572,11 +623,23 @@ mod tests {
         rom
     }
 
-    const SETUP: OutputSetup = OutputSetup {
+    const SETUP_DP: OutputSetup = OutputSetup {
+        sor: 2,
+        link: 1,
         connector_type: 0x46,
         aux_port: Some(1),
         lanes: 4,
         link_bw: 0x0a,
+        bits_per_pixel: 24,
+    };
+
+    const SETUP_TMDS: OutputSetup = OutputSetup {
+        sor: 1,
+        link: 1,
+        connector_type: 0x30,
+        aux_port: None,
+        lanes: 0,
+        link_bw: 0,
         bits_per_pixel: 24,
     };
 
@@ -622,14 +685,23 @@ mod tests {
             (DCB_TMDS, 2, 3, 0)
         );
         assert_eq!(tmds.dp_flags(&rom), None);
+
+        // BIT 'U' v0x20 display table: entries omit link bits (0x00c0 clear) and match any link.
+        let mut rom_v20 = rom.clone();
+        rom_v20[0x200] = 0x20;
+        // Clear link bits (bits 7:6) from SOR 2's entry mask at 0x222.
+        let raw_mask = u32::from_le_bytes(rom_v20[0x222..0x226].try_into().unwrap());
+        put(&mut rom_v20, 0x222, &(raw_mask & !0x00c0).to_le_bytes());
+        assert!(output.script_entry(&rom_v20, 0).is_some());
     }
 
     #[test]
     fn steps_run_the_matching_script_and_program_dp_and_tmds_dividers() {
         let rom = board();
+        let setups = [SETUP_DP, SETUP_TMDS];
         let mut steps = ModesetSteps {
             rom: &rom,
-            setup: SETUP,
+            setups: &setups,
         };
         let mut io = Host::default();
         // Assembled SOR 2: head 0, DP link A. Nothing armed.
@@ -656,6 +728,28 @@ mod tests {
         io.regs.insert(0x0064_0240, 0x0801);
         steps.detach(&mut io, 0, 1).unwrap();
         assert_eq!(io.writes, [(0x0061_0004, 1)]);
+
+        // Detaching an armed output whose setup is absent does NOT borrow another
+        // output's connector/AUX port: an OP_AUXCH (0x98) script fails closed with
+        // STATUS_BAD_SCRIPT instead of writing to another output's AUX port.
+        let mut dpcd_detach_rom = rom.clone();
+        put(
+            &mut dpcd_detach_rom,
+            0x300,
+            &[0x98, 0x00, 0x01, 0x00, 0x00, 1, 0xff, 0, 0x71],
+        );
+        let only_tmds = [SETUP_TMDS];
+        let mut isolated = ModesetSteps {
+            rom: &dpcd_detach_rom,
+            setups: &only_tmds,
+        };
+        let mut iso_io = Host::default();
+        iso_io.regs.insert(0x0064_0240, 0x0801);
+        assert_eq!(
+            isolated.detach(&mut iso_io, 0, 1),
+            Err(crate::gpu::gk104_vbios_script::STATUS_BAD_SCRIPT)
+        );
+        assert!(iso_io.writes.is_empty());
 
         // Single-link TMDS on SOR 1 (standard clock <= 340 MHz).
         let mut io = Host::default();
@@ -692,10 +786,20 @@ mod tests {
             ]
         );
 
-        // An output the ROM does not describe is refused.
+        // An output the ROM does not describe is refused, and an assembled output
+        // missing a matching OutputSetup entry is refused with OBJECT_NOT_FOUND.
         io.regs.insert(0x0066_0220, 0);
         io.regs.insert(0x0066_0240, 0x0101);
         assert_eq!(steps.attach(&mut io, 0, 154_000), Err(OBJECT_NOT_FOUND));
+        let mut empty_steps = ModesetSteps {
+            rom: &rom,
+            setups: &[],
+        };
+        io.regs.insert(0x0066_0240, 0x0801);
+        assert_eq!(
+            empty_steps.attach(&mut io, 0, 154_000),
+            Err(OBJECT_NOT_FOUND)
+        );
     }
 
     #[test]
@@ -735,29 +839,55 @@ mod tests {
         assert_eq!(entry.clock_script(&bad_clk, 8, 0, 0, 154_000), None);
 
         // Bad head, bad detach stage, zero clock on attached head, and bad DP setup
-        // fail closed before writing hardware registers.
-        let bad_setup = OutputSetup { lanes: 3, ..SETUP };
-        let mut steps = ModesetSteps {
-            rom: &rom,
-            setup: bad_setup,
-        };
-        let mut io = Host::default();
-        io.regs.insert(0x0066_0240, 0x0801);
-        io.regs.insert(0x0064_0240, 0x0801);
-        assert_eq!(steps.detach(&mut io, 0, 0), Err(INVALID_ARGUMENT));
-        assert_eq!(steps.detach(&mut io, 0, 3), Err(INVALID_ARGUMENT));
-        assert_eq!(steps.detach(&mut io, HEADS, 1), Err(INVALID_ARGUMENT));
-        assert_eq!(
-            steps.set_pixel_clock(&mut io, HEADS, 154_000),
-            Err(INVALID_ARGUMENT)
-        );
-        assert_eq!(steps.set_pixel_clock(&mut io, 0, 0), Err(INVALID_ARGUMENT));
-        assert_eq!(steps.attach(&mut io, 0, 0), Err(INVALID_ARGUMENT));
-        assert_eq!(steps.attach(&mut io, 0, 154_000), Err(INVALID_ARGUMENT));
-        assert_eq!(steps.finish(&mut io, 0, 0), Err(INVALID_ARGUMENT));
-        assert!(io.writes.is_empty());
+        // (including lanes=3 or link_bw > dp_max_bw) fail closed before VPLL or
+        // script/register writes.
+        for bad_setup in [
+            OutputSetup {
+                lanes: 3,
+                ..SETUP_DP
+            },
+            OutputSetup {
+                link_bw: 0x1e, // exceeds board's dp_max_bw = 0x14
+                ..SETUP_DP
+            },
+            OutputSetup {
+                lanes: 5, // exceeds board's dp_max_lanes = 4
+                ..SETUP_DP
+            },
+        ] {
+            let setups = [bad_setup];
+            let mut steps = ModesetSteps {
+                rom: &rom,
+                setups: &setups,
+            };
+            let mut io = Host::default();
+            io.regs.insert(0x0066_0240, 0x0801);
+            io.regs.insert(0x0064_0240, 0x0801);
+            assert_eq!(steps.detach(&mut io, 0, 0), Err(INVALID_ARGUMENT));
+            assert_eq!(steps.detach(&mut io, 0, 3), Err(INVALID_ARGUMENT));
+            assert_eq!(steps.detach(&mut io, HEADS, 1), Err(INVALID_ARGUMENT));
+            assert_eq!(
+                steps.set_pixel_clock(&mut io, HEADS, 154_000),
+                Err(INVALID_ARGUMENT)
+            );
+            assert_eq!(steps.set_pixel_clock(&mut io, 0, 0), Err(INVALID_ARGUMENT));
+            assert_eq!(
+                steps.set_pixel_clock(&mut io, 0, 154_000),
+                Err(INVALID_ARGUMENT)
+            );
+            assert_eq!(steps.attach(&mut io, 0, 0), Err(INVALID_ARGUMENT));
+            assert_eq!(steps.attach(&mut io, 0, 154_000), Err(INVALID_ARGUMENT));
+            assert_eq!(steps.finish(&mut io, 0, 0), Err(INVALID_ARGUMENT));
+            assert!(io.writes.is_empty());
+        }
 
         // Detached head with khz == 0 is a no-op in attach/finish (turning a head off).
+        let setups = [SETUP_DP];
+        let mut steps = ModesetSteps {
+            rom: &rom,
+            setups: &setups,
+        };
+        let mut io = Host::default();
         io.regs.insert(0x0066_0240, 0);
         assert_eq!(steps.attach(&mut io, 0, 0), Ok(()));
         assert_eq!(steps.finish(&mut io, 0, 0), Ok(()));
