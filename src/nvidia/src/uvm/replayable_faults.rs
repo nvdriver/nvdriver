@@ -861,10 +861,22 @@ impl ReplayableFaultRing {
     /// out, so `REPLAY_CANCEL_GLOBAL` ends accesses whose identity is then queued. An identity the
     /// queue already holds is dropped; one the full queue cannot take is reported missing through
     /// the NACK path, the bounded loss of a waiting set larger than the queue.
-    fn drain_carried_to_queue(&mut self) {
+    ///
+    /// Each identity is re-checked against the mapping state before it is queued: a path outside
+    /// the fault ring (a managed-range map, a take backfill) may have mapped its page since it was
+    /// carried, and then the access never refaults, so no fetch released the carry. A carried
+    /// identity whose page now maps is released instead of queued: RC recovery must not be asked
+    /// for a channel whose access is already resolved.
+    fn drain_carried_to_queue(&mut self, mapper: &mut impl FaultPageMapper) {
         let len = usize::from(self.carried_len);
         for offset in 0..len {
             let fault = self.carried[offset].to_coalesced();
+            if matches!(
+                mapper.map_fault_page(&fault),
+                FaultMapResult::Mapped { .. } | FaultMapResult::AlreadyMapped { .. }
+            ) {
+                continue;
+            }
             let _ = self.enqueue_cancelled(&fault);
         }
         self.carried_len = 0;
@@ -1048,6 +1060,7 @@ impl ReplayableFaultRing {
     fn flush_pending_replays(
         &mut self,
         io: &mut impl RegisterIo,
+        mapper: &mut impl FaultPageMapper,
         deliver_cancelled: bool,
     ) -> Result<(ReplayType, u32, Option<CoalescedFault>), NvStatus> {
         let mut issued = self.issue_pending_replay(io)?;
@@ -1061,7 +1074,7 @@ impl ReplayableFaultRing {
             // delivered by an earlier cancel and is not counted again). The pass that fetches
             // already drained the carry, so this is a no-op there.
             if self.carried_len > 0 {
-                self.drain_carried_to_queue();
+                self.drain_carried_to_queue(mapper);
                 let covered = self.cancelled_len.saturating_sub(self.cancelled_ready_len);
                 self.pending_cancel_count = self.pending_cancel_count.max(u32::from(covered));
             }
@@ -1098,6 +1111,7 @@ impl ReplayableFaultRing {
     fn finish_service_flush(
         &mut self,
         io: &mut impl RegisterIo,
+        mapper: &mut impl FaultPageMapper,
         deliver_cancelled: bool,
     ) -> Result<(ReplayType, u32, Option<CoalescedFault>), NvStatus> {
         let mut get_sync_err: Option<NvStatus> = None;
@@ -1113,7 +1127,7 @@ impl ReplayableFaultRing {
         let replays_before = self.total_replays;
         let (replay_issued, cancelled, flushed_cancelled) =
             if self.pending_replay_start || self.pending_cancel_global {
-                match self.flush_pending_replays(io, deliver_cancelled) {
+                match self.flush_pending_replays(io, mapper, deliver_cancelled) {
                     Ok(res) => res,
                     Err(err) => {
                         if deliver_cancelled && self.has_ready_cancelled() {
@@ -1687,7 +1701,7 @@ impl ReplayableFaultRing {
         };
         if fetched.raw_fetched == 0 {
             let (replay_issued, cancelled, first_cancelled) =
-                self.finish_service_flush(io, deliver_cancelled)?;
+                self.finish_service_flush(io, mapper, deliver_cancelled)?;
             return Ok(ServiceSummary {
                 raw_fetched: 0,
                 coalesced_count: 0,
@@ -1851,7 +1865,7 @@ impl ReplayableFaultRing {
         let cancel_pass = cancelled > 0 || drain_cancel || self.pending_cancel_global;
         let carried_queued = cancel_pass && self.carried_len > 0;
         if cancel_pass {
-            self.drain_carried_to_queue();
+            self.drain_carried_to_queue(mapper);
         }
         if cancel_pass {
             self.pending_cancel_global = true;
@@ -1880,7 +1894,7 @@ impl ReplayableFaultRing {
             self.record_pending_replay_pdb(target_pdb, multi_pdb);
         }
         let (mut replay_issued, cancelled, first_cancelled) =
-            self.finish_service_flush(io, deliver_cancelled)?;
+            self.finish_service_flush(io, mapper, deliver_cancelled)?;
         if confirmed && replay_issued == ReplayType::None {
             replay_issued = ReplayType::Start;
         }
@@ -2923,6 +2937,86 @@ mod tests {
         assert_eq!(ring_state.carried_len, 0);
         assert!(!ring_state.drain_stalled);
         assert!(!gpu.inner.writes.contains(&CANCEL_GLOBAL));
+    }
+
+    /// A carried identity is re-checked against the mapping state when a retained global cancel
+    /// drains it: the page may have mapped through a path outside the fault ring since the carry
+    /// (the access then never refaults, so no fetch released it). The identity is released, not
+    /// queued — RC recovery is not asked for a channel whose access is already resolved — while the
+    /// cancel still goes out.
+    #[test]
+    fn a_retained_cancel_rechecks_the_carry_before_queueing() {
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 0,
+            refaults_each: 0,
+            put_mod: 0,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        // Carried while no range covered the page; a map outside the ring resolved it since, so
+        // the access never came back and the carry still holds it.
+        let mut carried = CoalescedFault::empty();
+        carried.inst_ptr = 0x3_fbfd_4000;
+        carried.page_va = 0x7000_0000;
+        assert!(ring_state.carry_cancelled(&carried));
+        ring_state.pending_cancel_global = true;
+        let mut buf = [[0u32; 8]; 8];
+        let mut scratch = [CoalescedFault::empty(); 8];
+        ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                false,
+            )
+            .unwrap();
+        assert!(gpu.inner.writes.contains(&CANCEL_GLOBAL));
+        assert!(!ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
+        assert_eq!(ring_state.carried_len, 0);
+    }
+
+    /// The re-check covers the drain of a cancel pass over a fetched batch too: a fatal fault owes
+    /// the global cancel and its identity is queued, but a carried identity whose page now maps is
+    /// released instead, so RC recovery is not requested for its resolved access.
+    #[test]
+    fn a_cancel_pass_rechecks_the_carry_before_queueing() {
+        let fatal = make_pkt(0x3_fbfd_8000, 0x7f00_0000_0000, 3, 0, true);
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 0,
+            refaults_each: 0,
+            put_mod: 0,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut carried = CoalescedFault::empty();
+        carried.inst_ptr = 0x3_fbfd_4000;
+        carried.page_va = 0x7000_0000;
+        assert!(ring_state.carry_cancelled(&carried));
+        let mut buf = [[0u32; 8]; 8];
+        buf[0] = fatal;
+        gpu.inner.put = 1;
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let out = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                false,
+            )
+            .unwrap();
+        assert_eq!(out.cancelled, 1);
+        assert!(gpu.inner.writes.contains(&CANCEL_GLOBAL));
+        assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_8000));
+        assert!(!ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
+        assert_eq!(ring_state.carried_len, 0);
     }
 
     /// A global cancel retained from an earlier pass takes the carried identities to the recovery queue before it goes
