@@ -338,3 +338,207 @@ with_dma_retention_lock() (
     acquire_dma_retention_lock "" || return 1
     if ( "$@" ) 8<&-; then return 0; else return "$?"; fi
 )
+
+exchange_module_directories() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    source=$1 destination=$2; shift 2
+    "$@" python3 - "$source" "$destination" <<'PYTHON'
+import ctypes, os, stat, sys
+source, destination = map(os.fsencode, sys.argv[1:])
+if not stat.S_ISDIR(os.lstat(source).st_mode):
+    raise NotADirectoryError(source)
+if os.path.lexists(destination):
+    if not stat.S_ISDIR(os.lstat(destination).st_mode):
+        raise NotADirectoryError(destination)
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    libc.renameat2.restype = ctypes.c_int
+    if libc.renameat2(-100, source, -100, destination, 2) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"could not exchange installed module directories: {os.strerror(err)}")
+else:
+    os.rename(source, destination)
+PYTHON
+)
+
+copy_module_image() (
+    [ "$#" -eq 2 ] && [ -f "$1" ] && [ -n "$2" ] && [ ! -d "$2" ] || return 1
+    [ ! -e "$2" ] || [ "$(stat -L -c '%d:%i' -- "$1")" != "$(stat -L -c '%d:%i' -- "$2")" ] || return 1
+    tmp=$(mktemp -- "$(dirname -- "$2")/.copy_module_image.XXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    case "$1" in
+        *.ko.gz)  gzip -dc -- "$1" > "$tmp" || return 1 ;;
+        *.ko.xz)  xz -dc -- "$1" > "$tmp" || return 1 ;;
+        *.ko.zst) zstd -dc -- "$1" > "$tmp" || return 1 ;;
+        *)        cp -f -- "$1" "$tmp" || return 1 ;;
+    esac
+    chmod 0644 -- "$tmp" && mv -fT -- "$tmp" "$2"
+)
+
+module_matches_build_id() (
+    [ "$#" -eq 2 ] && [ -f "$1" ] && [ -r "$1" ] && [ -r "$2" ] && [ ! -d "$2" ] || return 2
+    work=$(mktemp -d) || return 2
+    trap 'rm -rf -- "$work"' EXIT
+    module=$1
+    case "$module" in
+        *.ko.gz|*.ko.xz|*.ko.zst) copy_module_image "$module" "$work/module.ko" || return 2; module=$work/module.ko ;;
+    esac
+    objcopy --only-section=.note.gnu.build-id -O binary -- "$module" "$work/note" || return 2
+    [ -s "$work/note" ] || return 2
+    cmp -s -- "$work/note" "$2"
+)
+
+_is_valid_module_name() { case "${1:-}" in ''|.|..|*[!_[:alnum:].-]*) return 1 ;; esac; }
+
+running_module_matches_build() {
+    [ "$#" -eq 2 ] && [ -n "$2" ] && _is_valid_module_name "$1" || return 2
+    require_loaded_module_build_id "$1" || return 2
+    module_matches_build_id "$2" "$nvdriver_sysfs_module_root/$1/notes/.note.gnu.build-id"
+}
+
+dma_retention_pair_member() (
+    [ "$#" -eq 2 ] && [ -n "$1" ] && [ -d "$1" ] && _is_valid_module_name "$2" || return 1
+    dir=$1 name=$2
+    case "$dir" in /*) ;; *) dir=./$dir ;; esac
+    module=$(find -H "$dir" -mindepth 1 -maxdepth 1 \
+        \( -name "$name.ko" -o -name "$name.ko.gz" -o -name "$name.ko.xz" -o -name "$name.ko.zst" \) -print) || return 1
+    case "$module" in ''|*'
+'*) echo "Expected one installed $name module in $dir." >&2; return 1 ;; esac
+    [ ! -L "$module" ] && [ -f "$module" ] || { echo "Expected one installed $name module in $dir." >&2; return 1; }
+    printf '%s\n' "$module"
+)
+
+dma_retention_pair_hashes() (
+    [ "$#" -ge 1 ] && [ "$#" -le 3 ] && [ -n "$1" ] || exit 1
+    dir=$1 core=${2:-nvidia_rs.ko} retention=${3:-nvidia_rs_dma_retention.ko}
+    case "$dir" in /*) ;; *) dir=./$dir ;; esac
+    CDPATH='' cd -P -- "$dir" || exit 1
+    for f in "$core" "$retention"; do
+        case "$f" in ''|.|..|*/*) exit 1 ;; esac
+        [ ! -L "$f" ] && [ -f "$f" ] || exit 1
+    done
+    sha256sum -- "$core" "$retention"
+)
+
+record_dma_retention_install() (
+    [ "$#" -ge 1 ] && [ -n "$1" ] || return 1
+    entry_dir=$1; shift
+    "$@" install -D -T -m 0644 -- /dev/null "$entry_dir/dma-retention-install.paired"
+)
+
+insmod_with_supported_nvdriver_args() (
+    [ "$#" -ge 1 ] && [ -n "$1" ] || return 1
+    module=$1; shift
+    if [ "$#" -eq 0 ]; then insmod "$module"; return; fi
+    parameters=$(modinfo -p -- "$module") || return 1
+    compat=0
+    if printf '%s\n' "$parameters" | tr '-' '_' | grep -q '^uvm_sysfs_compat:'; then compat=1; fi
+    for arg do
+        shift
+        arg_name=$(printf '%s\n' "${arg%%=*}" | tr '-' '_')
+        [ "$arg_name" != uvm_sysfs_compat ] || [ "$compat" = 1 ] || continue
+        case "$arg" in
+            *=\"*\") ;;
+            *=*[[:space:]]*) arg="${arg%%=*}=\"${arg#*=}\"" ;;
+        esac
+        set -- "$@" "$arg"
+    done
+    insmod "$module" "$@"
+)
+
+restore_saved_module() {
+    [ "$#" -ge 3 ] && [ "$#" -le 4 ] && [ -n "$1" ] && [ -d "$1" ] && _is_valid_module_name "$2" &&
+        [ ! -L "$1/$2.ko" ] && [ -f "$1/$2.ko" ] || return 1
+    with_saved_module_parameters "$1" "$3" "${4:-}" insmod_with_supported_nvdriver_args "$1/$2.ko"
+}
+
+stage_dma_retention_pair() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] && [ -d "$1" ] && [ -d "$2" ] || return 1
+    source=$1 dest=$2; shift 2
+    [ "$(stat -L -c '%d:%i' -- "$source")" != "$(stat -L -c '%d:%i' -- "$dest")" ] || return 1
+    tmp=''
+    trap '[ -z "$tmp" ] || "$@" rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    hashes=$(dma_retention_pair_hashes "$source") || return 1
+    record_dma_retention_install "$dest" "$@" || return 1
+    for f in nvidia_rs.ko nvidia_rs_dma_retention.ko; do
+        tmp=$dest/.$f.$$
+        "$@" rm -f -- "$tmp" && "$@" install -m 0644 -T -- "$source/$f" "$tmp" &&
+            "$@" mv -fT -- "$tmp" "$dest/$f" || return 1
+        tmp=''
+    done
+    installed_hashes=$(dma_retention_pair_hashes "$dest") || return 1
+    if [ "$hashes" != "$installed_hashes" ]; then
+        echo "ABORT: installed modules in $dest differ from the source pair in $source." >&2; return 1
+    fi
+    tmp=$dest/.dma-retention-pair.sha256.$$
+    "$@" rm -f -- "$tmp" && printf '%s\n' "$hashes" | "$@" tee -- "$tmp" >/dev/null &&
+        "$@" chmod 0644 -- "$tmp" && "$@" mv -fT -- "$tmp" "$dest/dma-retention-pair.sha256" || return 1
+    tmp=''
+)
+
+stage_nvdriver_companions() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -d "$1" ] || return 1
+    dest=$1; shift
+    nl='
+'
+    seen=$nl
+    for file do
+        base=${file##*/}
+        case "$base" in ''|.|..|*"$nl"*) return 1 ;; esac
+        case "$seen" in *"$nl$base$nl"*) return 1 ;; esac
+        seen="$seen$base$nl"
+        [ ! -L "$file" ] && [ -f "$file" ] && [ ! -d "$dest/$base" ] || return 1
+    done
+    tmp=''
+    trap '[ -z "$tmp" ] || rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    for file do
+        base=${file##*/}
+        tmp=$(mktemp -- "$dest/.stage_companion.XXXXXX") || return 1
+        install -m 0644 -T -- "$file" "$tmp" && cmp -s -- "$file" "$tmp" && mv -fT -- "$tmp" "$dest/$base" || return 1
+        tmp=''
+    done
+)
+
+verify_dma_retention_pair() (
+    if [ "$#" -ge 1 ] && [ "$#" -le 3 ] && [ -n "$1" ] && [ -d "$1" ] &&
+        [ ! -L "$1/dma-retention-pair.sha256" ] && [ -f "$1/dma-retention-pair.sha256" ] &&
+        hashes=$(dma_retention_pair_hashes "$@") &&
+        printf '%s\n' "$hashes" | cmp -s -- "$1/dma-retention-pair.sha256" -; then
+        return 0
+    fi
+    echo "ABORT: nvidia_rs and nvidia_rs_dma_retention do not match the staged pair in ${1:-}; restage both modules." >&2
+    return 1
+)
+
+copy_verified_dma_retention_pair() (
+    [ "$#" -ge 2 ] && [ "$#" -le 4 ] && [ -n "$1" ] && [ -n "$2" ] && [ -d "$1" ] && [ -d "$2" ] || return 1
+    source=$1 dest=$2 module=${3:-nvidia_rs.ko} retention=${4:-nvidia_rs_dma_retention.ko}
+    for f in "$module" "$retention"; do case "$f" in ''|.|..|*/*) return 1 ;; esac; done
+    [ ! -L "$source/dma-retention-pair.sha256" ] && [ -f "$source/dma-retention-pair.sha256" ] || return 1
+    verify_dma_retention_pair "$source" "$module" "$retention" || return 1
+    for f in "$module" "$retention" dma-retention-pair.sha256; do
+        [ ! -d "$dest/$f" ] || return 1
+        [ ! -e "$dest/$f" ] || [ "$(stat -L -c '%d:%i' -- "$source/$f")" != "$(stat -L -c '%d:%i' -- "$dest/$f")" ] || return 1
+    done
+    tmp=''
+    trap '[ -z "$tmp" ] || rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    for f in "$module" "$retention" dma-retention-pair.sha256; do
+        tmp=$(mktemp -- "$dest/.copy_pair.XXXXXX") || return 1
+        cp -f -- "$source/$f" "$tmp" && chmod 0644 -- "$tmp" && mv -fT -- "$tmp" "$dest/$f" || return 1
+        tmp=''
+    done
+    verify_dma_retention_pair "$dest" "$module" "$retention"
+)
+
+remove_introduced_retention() {
+    if [ "$#" -ne 1 ] || [ -z "$1" ] || ! running_module_matches_build nvidia_rs_dma_retention "$1"; then
+        echo "ABORT: loaded DMA retention module does not match the replacement image." >&2; return 1
+    fi
+    if ! retention_has_refcount 0; then
+        echo "ABORT: cannot remove DMA retention without a zero reference count." >&2; return 1
+    fi
+    rmmod nvidia_rs_dma_retention
+}
