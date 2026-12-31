@@ -433,7 +433,7 @@ fn read_edid_block(
     block: &mut [u8; 128],
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
-    let res = aux_xfer_ack_retry(
+    let opened = aux_xfer_ack_retry(
         io,
         port,
         DP_AUX_CMD_I2C_WRITE_MOT,
@@ -441,9 +441,12 @@ fn read_edid_block(
         &[start_offset],
         &mut [],
         (16, &mut *delay_us),
-    )
-    .and_then(|_| read_edid_block_body(io, port, block, delay_us));
-    if res.is_err() {
+    );
+    // BUSY_RETRY means the opening write never acquired the channel, so no MOT
+    // transaction is open and a STOP would end another owner's transaction.
+    let never_acquired = opened == Err(BUSY_RETRY);
+    let res = opened.and_then(|_| read_edid_block_body(io, port, block, delay_us));
+    if res.is_err() && !never_acquired {
         // Best-effort I2C STOP (MOT=0 address-only) so the sink is not left
         // mid-transaction; preserve the original error regardless of cleanup.
         crate::discard::status(aux_i2c_stop(io, port, 0x50));
