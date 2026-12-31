@@ -8265,15 +8265,25 @@ impl LiveEngine {
         self.runlist_skips_tsg_preempt(runlist).then_some(runlist)
     }
 
-    /// Whether the TSGs of `runlist` are not preempted through `TSG_PREEMPT`.
+    /// Whether the TSGs of `runlist` are not preempted through `TSG_PREEMPT`. GV100 preempts all of
+    /// its runlists: its video falcons run firmware that keeps the context of a channel that is gone
+    /// (`CURCTX` bit 30), and the next channel at the same instance address is then never loaded.
     fn runlist_skips_tsg_preempt(&mut self, runlist: u8) -> bool {
+        if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+            return false;
+        }
         let copy_runlist_mask =
             if matches!(runlist, 1..=5) && matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
                 self.maxwell_copy_runlist_mask()
             } else {
                 0
             };
-        legacy_fifo::skips_tsg_preempt(self.arch_mode.is_maxwell(), runlist, copy_runlist_mask)
+        legacy_fifo::skips_tsg_preempt(
+            self.arch_mode.is_legacy_8b_runlist(),
+            self.arch_mode.is_maxwell(),
+            runlist,
+            copy_runlist_mask,
+        )
     }
 
     /// Enables (GV100 command bit) or disables `channel` in CCSR. A word that cannot be read (or
@@ -15433,8 +15443,8 @@ impl Engine for LiveEngine {
         // hardware TSG_PREEMPT (0x2634) without running decode/encode falcon firmware.
         // PTOP-confirmed copy-engine runlists are the exception; malformed/unreadable PTOP
         // leaves the video guard in place.
-        // Everything else MUST use real hardware TSG_PREEMPT (0x2634), the video runlists of a
-        // GV100 too: without it a video falcon keeps the context of a channel that is gone.
+        // Note: GR0 (runlist 0) and LCEs CE2..CE8 (runlists 6..=12) MUST use real hardware
+        // TSG_PREEMPT (0x2634).
         if let Some(rl_u8) = self.tsg_preempt_skipped_runlist(group) {
             let rl = rl_u8 as u32;
             let rl_bit = 1u32 << (rl & 31);
@@ -23134,7 +23144,7 @@ mod tests {
     }
 
     /// The runlist decides whether a preempt is a confirmation. Runlists 1 to 5 have none on Maxwell,
-    /// unless PTOP names a copy engine there.
+    /// unless PTOP names a copy engine there, and none on GSP-RM. GV100 confirms on all of them.
     #[test]
     fn a_preempt_confirms_nothing_on_a_runlist_that_skips_it() {
         let mock = MockPraminGuard::install();
@@ -23152,6 +23162,7 @@ mod tests {
             (EngineArchMode::Pascal(ChipId::Gp100), &[]),
             (EngineArchMode::Pascal(ChipId::Gp104), &[]),
             (EngineArchMode::VoltaGv100, &[]),
+            (EngineArchMode::GspRm(ArchFamily::Ampere), &[1, 2, 3, 4, 5]),
         ] {
             pool.engines[0].arch_mode = mode;
             for runlist in 0..=6 {
@@ -23211,7 +23222,8 @@ mod tests {
     }
 
     /// The cleanup of a retired channel on a video runlist does not cycle the runlist's scheduling:
-    /// a restore that is lost there is recorded nowhere. It preempts, except on a video runlist of Maxwell.
+    /// a restore that is lost there is recorded nowhere. On runlist 0 it preempts, and on a video runlist
+    /// it preempts only on GV100.
     #[test]
     fn retired_channel_cleanup_cycles_no_video_runlist() {
         // NV2080_ENGINE_TYPE_GR0 and _NVDEC0.
@@ -23219,6 +23231,7 @@ mod tests {
             (EngineArchMode::Maxwell(ChipId::Gm200), 1, 0),
             (EngineArchMode::Maxwell(ChipId::Gm200), 0x13, 1),
             (EngineArchMode::VoltaGv100, 0x13, 1),
+            (EngineArchMode::GspRm(ArchFamily::Ampere), 0x13, 1),
         ] {
             let mock = MockPraminGuard::install();
             let mut pool = LiveEnginePool::new();
