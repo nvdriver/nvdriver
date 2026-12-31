@@ -1976,11 +1976,21 @@ impl StormGuardedServicer {
                 .min(SCHED_ERR_STREAK_MASK);
             outcome.pfifo_sched_err_counted = true;
         }
-        // stock divergence SD-5148: escalate repeating 0x0c/0x0d once to Xid 8 at streak 4.
+        // stock divergence SD-5148: escalate repeating 0x0c/0x0d once to Xid 8 at streak 4
+        // using a valid `FECS_CURRENT_CTX` (bit 31 VALID + non-zero instance pointer) as a
+        // candidate hint; downstream RC recovery (`rmapi_node::unproven_ctxsw_timeout` ->
+        // `gr_ctxsw_timeout_confirmed` / `gr_switch_is_stuck_on`) verifies `NV_PFIFO_ENGINE_STATUS`
+        // before tearing down any resident graphics TSG so unrelated healthy channels are spared.
         if self.pfifo_sched_err_streak >= PFIFO_REPEAT_SCHED_ERR_RC_THRESHOLD
             && !self.pfifo_sched_err_rc_sent
             && sink.can_accept()
             && let Ok(Some(cur_ctx)) = read_non_pri_fault(io, FECS_CURRENT_CTX)
+            && (PgraphExceptionSummary {
+                current_ctx: cur_ctx,
+                ..PgraphExceptionSummary::default()
+            })
+            .faulting_inst_ptr()
+            .is_some()
         {
             Self::record_pfifo_ctxsw_timeout(cur_ctx, outcome, sink);
             self.pfifo_sched_err_rc_sent = true;
@@ -6953,6 +6963,7 @@ mod tests {
         // 3. Sink backpressure at pass 4 defers Xid 8 to pass 5 when capacity opens,
         //    and a permanently full sink still quarantines PMC_BIT_PFIFO at pass 16.
         let mut gpu3 = FakeGpu::new();
+        gpu3.set(FECS_CURRENT_CTX, (1 << 31) | 0x0003_3333);
         let mut svc3 = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         let mut sink3 = CapSink {
             cap: 0,
@@ -7344,5 +7355,141 @@ mod tests {
         assert!(!pbdma_early_svc.pfifo_sched_err_rc_sent);
         assert_eq!(pbdma_early_sink.records.len(), 1);
         assert_eq!(pbdma_early_sink.records[0].1, XID_PBDMA_ERROR);
+
+        // 10. Invalid/unloaded FECS_CURRENT_CTX (0 or bit 31 set with zero pointer) at
+        //     streak 4 must NOT emit an unattributed Xid 8 or latch `pfifo_sched_err_rc_sent`;
+        //     once a valid FECS_CURRENT_CTX appears, Xid 8 fires once.
+        let mut inv_gpu = FakeGpu::new();
+        inv_gpu.set(FECS_CURRENT_CTX, 0);
+        let mut inv_svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut inv_sink = CapSink {
+            cap: 4,
+            records: std::vec::Vec::new(),
+        };
+        for pass in 1..=5 {
+            if pass == 5 {
+                inv_gpu.set(FECS_CURRENT_CTX, 0x8000_0000);
+            }
+            inv_gpu.set(PFIFO_INTR_0, 0x0000_0100);
+            inv_gpu.set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_RL_REQ_TIMEOUT);
+            let mut out = ServiceOutcome::default();
+            inv_svc
+                .thread_service_into_with_sink(&mut inv_gpu, &mut out, &mut inv_sink)
+                .unwrap();
+            assert_eq!(inv_sink.records.len(), 0);
+            assert!(!inv_svc.pfifo_sched_err_rc_sent);
+        }
+        inv_gpu.set(FECS_CURRENT_CTX, (1 << 31) | 0x0007_7777);
+        inv_gpu.set(PFIFO_INTR_0, 0x0000_0100);
+        inv_gpu.set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_RL_REQ_TIMEOUT);
+        let mut inv_valid_out = ServiceOutcome::default();
+        inv_svc
+            .thread_service_into_with_sink(&mut inv_gpu, &mut inv_valid_out, &mut inv_sink)
+            .unwrap();
+        assert_eq!(inv_sink.records.len(), 1);
+        assert_eq!(inv_sink.records[0].1, XID_FIFO_CTXSW_TIMEOUT);
+        assert_eq!(inv_valid_out.fatal_inst_ptr, 0x0007_7777u64 << 12);
+        assert!(inv_svc.pfifo_sched_err_rc_sent);
+
+        // 11. With PMC_BIT_HUB enabled in `active_mask` (GV100 live mask), 16-pass PFIFO
+        //     quarantine masks ONLY PMC_BIT_PFIFO while keeping both PMC_BIT_PGRAPH and
+        //     PMC_BIT_HUB armed so subsequent HUB non-replayable MMU faults still deliver.
+        struct HubCapSink {
+            cap: usize,
+            records: std::vec::Vec<(PgraphExceptionSummary, u32)>,
+            mmu_faults: std::vec::Vec<(NonReplayableMmuFault, u32)>,
+        }
+        impl FatalFaultSink for HubCapSink {
+            fn can_accept(&mut self) -> bool {
+                self.records.len() + self.mmu_faults.len() < self.cap
+            }
+            fn record(&mut self, summary: PgraphExceptionSummary, xid: u32) {
+                self.records.push((summary, xid));
+            }
+            fn record_mmu_fault(&mut self, fault: NonReplayableMmuFault, xid: u32) {
+                self.mmu_faults.push((fault, xid));
+            }
+        }
+        struct HubFakeGpu {
+            inner: FakeGpu,
+            niso_intr: u32,
+            mmu_status: u32,
+        }
+        impl RegisterIo for HubFakeGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PMC_INTR_0 => {
+                        let mut v = self.inner.read32(PMC_INTR_0)?;
+                        if self.niso_intr != 0 {
+                            v |= PMC_BIT_HUB;
+                        }
+                        Ok(v)
+                    }
+                    PFB_NISO_INTR => Ok(self.niso_intr),
+                    MMU_FAULT_STATUS => Ok(self.mmu_status),
+                    _ => self.inner.read32(offset),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == MMU_FAULT_STATUS && (value & MMU_FAULT_STATUS_VALID) != 0 {
+                    self.mmu_status = 0;
+                    self.niso_intr = 0;
+                    return Ok(());
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut hub_gpu = HubFakeGpu {
+            inner: FakeGpu::new(),
+            niso_intr: 0,
+            mmu_status: 0,
+        };
+        hub_gpu.inner.set(FECS_CURRENT_CTX, (1 << 31) | 0x0008_8888);
+        let mut hub_svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
+        let mut hub_sink = HubCapSink {
+            cap: 8,
+            records: std::vec::Vec::new(),
+            mmu_faults: std::vec::Vec::new(),
+        };
+        for pass in 1..=PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD {
+            hub_gpu.inner.set(PFIFO_INTR_0, 0x0000_0100);
+            hub_gpu
+                .inner
+                .set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST);
+            let mut out = ServiceOutcome::default();
+            hub_svc
+                .thread_service_into_with_sink(&mut hub_gpu, &mut out, &mut hub_sink)
+                .unwrap();
+            if pass == PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD {
+                assert_eq!(out.stuck_mask, PMC_BIT_PFIFO);
+                assert_eq!(hub_svc.stuck_mask, PMC_BIT_PFIFO);
+                assert_eq!(hub_svc.active_mask, PMC_BIT_PGRAPH | PMC_BIT_HUB);
+                assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH | PMC_BIT_HUB);
+                assert!(hub_svc.pfifo_sched_err_quarantined);
+            }
+        }
+        // Inject a post-quarantine GV100 HUB non-replayable MMU fault and verify delivery:
+        let hub_fault_inst = 0x0009_9000u64;
+        let hub_fault_addr = 0x0000_0001_2345_6000u64;
+        hub_gpu.niso_intr = PFB_NISO_INTR_MMU_OTHER_FAULT_NOTIFY;
+        hub_gpu.mmu_status = MMU_FAULT_STATUS_VALID;
+        hub_gpu.inner.set(MMU_FAULT_INST_LO, hub_fault_inst as u32);
+        hub_gpu
+            .inner
+            .set(MMU_FAULT_INST_HI, (hub_fault_inst >> 32) as u32);
+        hub_gpu.inner.set(MMU_FAULT_ADDR_LO, hub_fault_addr as u32);
+        hub_gpu
+            .inner
+            .set(MMU_FAULT_ADDR_HI, (hub_fault_addr >> 32) as u32);
+        hub_gpu.inner.set(MMU_FAULT_INFO, 0x8000_0005);
+        let mut hub_out = ServiceOutcome::default();
+        hub_svc
+            .thread_service_into_with_sink(&mut hub_gpu, &mut hub_out, &mut hub_sink)
+            .unwrap();
+        assert_eq!(hub_out.stuck_mask, PMC_BIT_PFIFO);
+        assert_eq!(hub_out.rearmed_mask, PMC_BIT_PGRAPH | PMC_BIT_HUB);
+        assert_eq!(hub_sink.records.len(), 1);
+        assert_eq!(hub_sink.mmu_faults.len(), 1);
+        assert_eq!(hub_sink.mmu_faults[0].1, XID_MMU_FAULT);
     }
 }

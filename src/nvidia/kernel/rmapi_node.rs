@@ -15272,12 +15272,15 @@ unsafe fn rc_recover_fault_inner(
                             1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
                         );
                     eng.rc_shared_gr_capture_vetoed = false;
-                    // Only clear the engine-wide repeating PFIFO SCHED_ERROR policy once
-                    // this TSG's teardown is confirmed AND no other TSG (live or retiring)
-                    // on `gpu_id` still has an unconfirmed recovery.
-                    let teardown_confirmed =
-                        res_with_conf.is_some_and(|(_, _, _, _, confirmed)| confirmed)
-                            && !node.classes.channels.has_unconfirmed_recovery(gpu_id);
+                    // Track *this* TSG's hardware teardown confirmation separately from
+                    // whether unrelated TSGs on `gpu_id` still carry unconfirmed
+                    // recoveries so a confirmed hardware-preempting teardown can clear
+                    // `PreserveChannelMiss` down to `PreserveUnconfirmedTeardown` instead
+                    // of leaving `PreserveChannelMiss` stuck after those other TSGs drain.
+                    let this_teardown_confirmed =
+                        res_with_conf.is_some_and(|(_, _, _, _, confirmed)| confirmed);
+                    let other_unconfirmed_remain =
+                        node.classes.channels.has_unconfirmed_recovery(gpu_id);
                     let res =
                         res_with_conf.map(|(chid, gid, rl, written, _)| (chid, gid, rl, written));
                     let runlist_confirms_preempt = res.is_some_and(|(_, _, rl, _)| {
@@ -15308,7 +15311,8 @@ unsafe fn rc_recover_fault_inner(
                     // Skipped-preempt runlists without prior unconfirmed state under
                     // `ClearOnRefresh` leave the policy unchanged.
                     eng.note_pfifo_sched_teardown_outcome(
-                        teardown_confirmed,
+                        this_teardown_confirmed,
+                        other_unconfirmed_remain,
                         runlist_confirms_preempt,
                         had_unconfirmed_before,
                     );
