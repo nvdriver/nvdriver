@@ -163,14 +163,18 @@ fn dcb_gpio_entries(rom: &[u8]) -> Result<&[[u8; 5]], FanRefusal> {
 }
 
 fn lookup_dcb_gpio(entries: &[[u8; 5]], target_func: u8) -> Result<(u8, bool), FanRefusal> {
+    let mut found: Option<(u8, bool)> = None;
     for row in entries {
         if row[1] == target_func {
+            if found.is_some() {
+                return Err(FanRefusal::DcbGpio);
+            }
             let pin = row[0] & 0x3f;
             let log0 = (row[4] & 0x30) >> 4;
-            return Ok((pin, (log0 & 1) != 0));
+            found = Some((pin, (log0 & 1) != 0));
         }
     }
-    Err(FanRefusal::DcbGpio)
+    found.ok_or(FanRefusal::DcbGpio)
 }
 
 fn bit_perf_table<'a>(rom: &'a [u8], token: &[u8], ptr_off: usize) -> Result<&'a [u8], FanRefusal> {
@@ -286,9 +290,15 @@ impl FanTables {
             return Err(FanRefusal::CoolerEntry);
         }
 
-        let gpio = dcb_gpio_entries(rom)?;
-        let (tach_pin, _) = lookup_dcb_gpio(gpio, tach_func)?;
-        let (_, pwm_inverted) = lookup_dcb_gpio(gpio, pwm_func)?;
+        if tach_func == pwm_func {
+            return Err(FanRefusal::DcbGpio);
+        }
+        let gpio_entries = dcb_gpio_entries(rom)?;
+        let (tach_pin, _) = lookup_dcb_gpio(gpio_entries, tach_func)?;
+        let (pwm_pin, pwm_inverted) = lookup_dcb_gpio(gpio_entries, pwm_func)?;
+        if tach_pin == pwm_pin {
+            return Err(FanRefusal::DcbGpio);
+        }
 
         Ok(CoolerEntry {
             cooler_type: row[0],
@@ -400,14 +410,23 @@ impl FanTables {
         })
     }
 
-    #[inline(never)]
-    pub fn serialize_cooler(&self, out: &mut [u8]) -> Result<(), NvStatus> {
-        if out.len() != COOLER_GROUP_BYTES {
+    fn init_group_payload(
+        out: &mut [u8],
+        expected_len: usize,
+        class_id: u8,
+    ) -> Result<(), NvStatus> {
+        if out.len() != expected_len {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         idx::zero(out);
-        write_boardobjgrp_e32_header(out, CLASS_COOLER, 1, 1);
+        write_boardobjgrp_e32_header(out, class_id, 1, 1);
         out[1] = 0xff;
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub fn serialize_cooler(&self, out: &mut [u8]) -> Result<(), NvStatus> {
+        Self::init_group_payload(out, COOLER_GROUP_BYTES, CLASS_COOLER)?;
 
         let c = &self.cooler;
         let obj = &mut out[COOLER_HEADER_BYTES..COOLER_HEADER_BYTES + COOLER_OBJECT_BYTES];
@@ -432,12 +451,7 @@ impl FanTables {
 
     #[inline(never)]
     pub fn serialize_policy(&self, out: &mut [u8]) -> Result<(), NvStatus> {
-        if out.len() != POLICY_GROUP_BYTES {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        idx::zero(out);
-        write_boardobjgrp_e32_header(out, CLASS_POLICY, 1, 1);
-        out[1] = 0xff;
+        Self::init_group_payload(out, POLICY_GROUP_BYTES, CLASS_POLICY)?;
         out[0x0c] = 1;
 
         let p = &self.policy;
@@ -893,14 +907,76 @@ mod tests {
     }
 
     #[test]
+    fn gpio_alias_and_duplicate_function_refusals() {
+        // Tachometer function aliasing PWM function (0x09) refuses cleanly with DcbGpio.
+        let mut alias_cooler = OUR_VBIOS_COOLER_TABLE;
+        alias_cooler[4 + 4] = DCB_GPIO_FUNC_FAN;
+        let only_pwm_gpio = [[0x10, 0x09, 0x00, 0x80, 0xbf]];
+        let rom_alias_func =
+            build_synthetic_rom(&alias_cooler, &OUR_VBIOS_POLICY_TABLE, &only_pwm_gpio);
+        assert_eq!(
+            FanTables::from_rom(
+                &rom_alias_func,
+                PCI_ID_GTX_1080_TI,
+                EXPECTED_PWM_CONFIG,
+                EXPECTED_THERM_REF
+            ),
+            Err(FanRefusal::DcbGpio)
+        );
+
+        // Distinct tach/PWM functions sharing the same physical GPIO pin refuse cleanly.
+        let same_pin_gpio = [
+            [0x10, 0x3d, 0x00, 0x18, 0xef],
+            [0x10, 0x09, 0x00, 0x80, 0xbf],
+        ];
+        let rom_same_pin = build_synthetic_rom(
+            &OUR_VBIOS_COOLER_TABLE,
+            &OUR_VBIOS_POLICY_TABLE,
+            &same_pin_gpio,
+        );
+        assert_eq!(
+            FanTables::from_rom(
+                &rom_same_pin,
+                PCI_ID_GTX_1080_TI,
+                EXPECTED_PWM_CONFIG,
+                EXPECTED_THERM_REF
+            ),
+            Err(FanRefusal::DcbGpio)
+        );
+
+        // Duplicate GPIO entries advertising the same function (ambiguous polarity) refuse cleanly.
+        let dup_pwm_gpio = [
+            [0x0d, 0x3d, 0x00, 0x18, 0xef],
+            [0x10, 0x09, 0x00, 0x80, 0xbf],
+            [0x11, 0x09, 0x00, 0x80, 0xaf],
+        ];
+        let rom_dup_gpio = build_synthetic_rom(
+            &OUR_VBIOS_COOLER_TABLE,
+            &OUR_VBIOS_POLICY_TABLE,
+            &dup_pwm_gpio,
+        );
+        assert_eq!(
+            FanTables::from_rom(
+                &rom_dup_gpio,
+                PCI_ID_GTX_1080_TI,
+                EXPECTED_PWM_CONFIG,
+                EXPECTED_THERM_REF
+            ),
+            Err(FanRefusal::DcbGpio)
+        );
+    }
+
+    #[test]
     fn load_rpc_encodes_load_and_unload() {
-        let load = build_load_rpc(true);
-        assert_eq!(load[1], UNIT_FAN);
-        assert_eq!(load[2], FUNC_LOAD);
-        assert_eq!(load[0x10], 1);
-        let unload = build_load_rpc(false);
-        assert_eq!(unload[1], UNIT_FAN);
-        assert_eq!(unload[2], FUNC_LOAD);
-        assert_eq!(unload[0x10], 0);
+        let expected_load: [u8; 20] = [
+            0x00, 0x12, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        ];
+        let expected_unload: [u8; 20] = [
+            0x00, 0x12, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(build_load_rpc(true), expected_load);
+        assert_eq!(build_load_rpc(false), expected_unload);
     }
 }
