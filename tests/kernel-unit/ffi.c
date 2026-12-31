@@ -1092,11 +1092,13 @@ void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entr
         abort();
 }
 
-void nv_rs_rmapi_nonstall_fast_invalidate(void)
+void nv_rs_rmapi_nonstall_fast_invalidate(bool off)
 {
     if (pthread_mutex_lock(&fast_nonstall_lock))
         abort();
-    fast_nonstall_ready = false;
+    fast_nonstall_has_async = true;
+    if (off)
+        fast_nonstall_ready = false;
     if (pthread_mutex_unlock(&fast_nonstall_lock))
         abort();
 }

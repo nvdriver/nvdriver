@@ -20809,7 +20809,7 @@ mod tests {
         /// For each listener: its slots in the high half, the GPU in the low half, and its file.
         #[allow(clashing_extern_declarations)]
         fn nv_rs_rmapi_nonstall_fast_sync(of: *const [u64; 2], n: u32, gpus: *const c_void, m: u32, waiters: bool, full: bool);
-        fn nv_rs_rmapi_nonstall_fast_invalidate();
+        fn nv_rs_rmapi_nonstall_fast_invalidate(off: bool);
         fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
         fn nv_rs_test_fast_nonstall_reset();
     }
@@ -20937,10 +20937,10 @@ mod tests {
             assert_eq!((irq.top(), irq.acknowledged()), ((crate::irq::HANDLED, [1, 1, 0]), None), "{word:#x}");
         }
         assert_eq!(irq.top(), (crate::irq::HANDLED, [2, 2, 0]));
-        // While the list of listeners is not ready, the interrupt thread has to post.
+        // While the list of listeners is switched off, the interrupt thread has to post.
         irq.pfifo(|p| p.pending = 0x8000_0000);
         // SAFETY: a call into the fixture.
-        unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
+        unsafe { nv_rs_rmapi_nonstall_fast_invalidate(true) };
         assert_eq!(irq.top(), (WAKE_THREAD, [2, 2, 0]));
         // It gives the RM node the HOST engine's slot (28), once, and leaves nothing for a retry.
         let handed_over = || {
@@ -20979,7 +20979,7 @@ mod tests {
         // SAFETY: calls into the fixture: the list of listeners is not ready, and the lock of the node is taken.
         unsafe {
             fixture_gp102_engine_events_set(-16);
-            nv_rs_rmapi_nonstall_fast_invalidate();
+            nv_rs_rmapi_nonstall_fast_invalidate(true);
         }
         assert_eq!(irq.top().0, WAKE_THREAD);
         // SAFETY: `new` bound the interrupt.
@@ -21234,7 +21234,7 @@ mod tests {
                     irq.pfifo(|p| (p.pending, p.stays) = (channel, channel));
                     for _ in 1..sticky { irq.top(); }
                     // SAFETY: the fixture owns the listeners. Save the last HOST event for the thread.
-                    unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
+                    unsafe { nv_rs_rmapi_nonstall_fast_invalidate(true) };
                     assert_eq!(irq.top().0, WAKE_THREAD);
                     assert_eq!(irq.acknowledged(), Some(channel));
                 }

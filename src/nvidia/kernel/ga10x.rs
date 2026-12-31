@@ -22,6 +22,7 @@ use crate::pci::{
 };
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
+use nv_rs_core::uvm::r620_nonreplay::{self, RunlistBases};
 use nv_rs_core::gpu::{nvlink_gsp, nvlink_gsp_ctrl};
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
@@ -1288,6 +1289,9 @@ pub(crate) struct Ga10xGpu {
     pub runlist_valid: [bool; 0x40],
     /// BAR0 offset of the channel RAM of GR0's runlist (`gsp_device_info::gr0_chram_base`), 0 when unknown.
     pub gr0_chram: u32,
+    /// Where the channel RAM of each runlist is, on Ampere and later (the first `runlist_bases_len`).
+    pub runlist_bases: [RunlistBases; 64],
+    pub runlist_bases_len: usize,
     /// GR0 got quiet for the sleep that begins (`nv_rs_ga10x_sleep_quiesce`), so its state may be saved.
     pub sleep_ready: bool,
     /// The programs' channels were stopped and are not known to run again: their BAR mappings stay away.
@@ -2818,6 +2822,17 @@ impl Ga10xGpu {
         }
         // SAFETY: `gsp` is not null, and the transport lives as long as this GPU's state; the caller has the GPU
         unsafe { (*self.gsp).reserved_gmc }
+    }
+
+    /// GA102 to GA107.
+    pub(crate) fn ga10x_family(&self) -> bool {
+        if self.gsp.is_null() {
+            return false;
+        }
+        // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, a heap allocation of its own that teardown (`fini`,
+        // `abandon_dma`) frees only after it set the pointer to null; this shared read holds it only for the call.
+        let family = unsafe { (*self.gsp).fw_family };
+        family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x
     }
 
     pub(crate) fn turing(&self) -> bool {
@@ -4826,6 +4841,7 @@ impl Ga10xGpu {
         };
         let mut p = crate::ga10x_mem::params(len)?;
         self.num_engines = 0;
+        self.runlist_bases_len = 0;
         let mut count = 0usize;
         let mut base = 0u32;
         let diagnostic = unsafe { (*self.gsp).provenance_enabled() };
@@ -4843,6 +4859,11 @@ impl Ga10xGpu {
             if let Some(base) = nv_rs_core::gpu::gsp_device_info::gr0_chram_base(b, layout, page.consumed) {
                 self.gr0_chram = base;
             }
+            nv_rs_core::gpu::gsp_device_info::for_each_runlist_pri_base(b, layout, page.consumed, |runlist, runlist_pri_base, chram_pri_base| {
+                // There are fewer runlists than places. One that finds none stays unknown, and its channels unread.
+                r620_nonreplay::push_bases(&mut self.runlist_bases, &mut self.runlist_bases_len,
+                    RunlistBases { runlist, runlist_pri_base, chram_pri_base });
+            });
             if diagnostic {
                 if page.reported != page.consumed || page.missing_header_fields != 0
                     || page.incomplete_entries != 0 || page.wide_ids != 0
@@ -5103,6 +5124,14 @@ impl Ga10xGpu {
         nvlink_gsp_ctrl::encode_status(&state, gpu_id, Some(lc), |_| None, params)
             .ok_or(nv_rs_core::rmapi::status::INVALID_ARGUMENT.0)
     }
+    /// BAR0 offset of the channel RAM of the runlist of `NV2080_ENGINE_TYPE_*` `engine`, whose channel ids count per
+    /// runlist. `None` when not known, as on Turing, which has one channel RAM for all.
+    pub(crate) fn engine_chram(&self, engine: u32) -> Option<u32> {
+        let runlist = self.engine_topology().observed_runlist(engine)?;
+        let known = &self.runlist_bases[..self.runlist_bases_len];
+        r620_nonreplay::bases_of(known, u32::from(runlist)).map(|bases| bases.chram_pri_base).filter(|base| *base != 0)
+    }
+
     /// Whether a channel of GR0's runlist keeps the engine busy (`NV_CHRAM_CHANNEL_ENG_BUSY`). Work that waits for a
     /// semaphore does not. Without the address of the channel RAM the answer is yes. `seen` collects the status bits of
     /// all channels.

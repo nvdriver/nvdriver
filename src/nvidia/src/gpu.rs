@@ -39,6 +39,7 @@ pub mod clock_gating_feature_tables;
 mod clock_gating_gm200_tables;
 #[cfg(test)]
 mod clock_gating_gm200_tests;
+pub mod clock_gating_gp104_tables;
 pub mod clock_gating_providers;
 pub mod clock_gating_tables;
 pub mod clock_inputs;
@@ -140,6 +141,7 @@ pub mod gp106_upload;
 pub mod gp106_wpr;
 pub mod gp107_acr;
 pub mod gp10x_boost3_governor;
+pub mod gp10x_mclk_p0;
 pub mod gr_fecs_start;
 pub mod gr_global_buffers;
 pub mod gr_golden;
