@@ -10128,8 +10128,9 @@ impl LiveEngine {
         };
         if runlist == 0 {
             if is_gr_reset_in_flight(self.pci) {
-                // `pause_runlist_for_rc(0)` only records `pending_sched_restore_mask` bit 0
-                // when `!orig_disabled`, so deferred retry preserves an initially disabled runlist.
+                // `pause_runlist_for_rc(0)` journals both `pending_sched_restore_mask` and
+                // `pending_sched_orig_mask` for bit 0, so deferred retry preserves
+                // an initially disabled runlist.
                 self.defer_sched_restore_after_gr_reset();
                 return false;
             }
@@ -45813,8 +45814,8 @@ mod tests {
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
 
         // 9b. When runlist 0 was ALREADY disabled before recovery (`orig_disabled = true`),
-        //     `-EBUSY` deferral must NOT record `pending_sched_restore_mask` bit 0 and
-        //     `retry_pending_rc_sched_restores()` must keep runlist 0 disabled.
+        //     `-EBUSY` deferral journals `orig_disabled = true` in `pending_sched_orig_mask`
+        //     and `retry_pending_rc_sched_restores()` restores (keeps) runlist 0 disabled.
         // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
         unsafe { nv_rs_test_gr_reset_arm(true, -16) };
         mock.with(|m| {
@@ -45822,8 +45823,10 @@ mod tests {
             m.plain_regs.insert(0x40_9b00, fault_ctx_word);
         });
         assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
-        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
+        assert_ne!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
+        assert_ne!(eng.scrub_ce.pending_sched_orig_mask & 1, 0);
         assert!(!eng.retry_pending_rc_sched_restores());
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
 
         // 9c. Persistently asserted RUNLIST_PREEMPT bit (`1 << 2`) exhausts polling, returns
