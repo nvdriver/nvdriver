@@ -8,7 +8,19 @@
 //!   L177261-L177264 register preconditions; L779229-L779518 class 0x16; L780056-L780353 class 0x17;
 //!   L780420-L780690 load; L1110730-L1110995 unload)
 
-use super::{gp10x_mclk_p0::PCI_ID_GTX_1080_TI, pmu_pmgr::write_boardobjgrp_e32_header, rom_bit};
+use super::{
+    dcb_gpio::{decode_dcb41_gpio_entry, DcbGpioEntry},
+    fan_cooler::{
+        policy_curve::{
+            write_fan_policy_curve, FanPolicyCurvePoint, FAN_POLICY_CURVE_BYTES,
+            FAN_POLICY_CURVE_OFFSET,
+        },
+        rom_percent_q16,
+    },
+    gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
+    pmu_pmgr::write_boardobjgrp_e32_header,
+    rom_bit,
+};
 use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
@@ -126,10 +138,6 @@ fn le24(bytes: &[u8], off: usize) -> u32 {
     u32::from(idx::u16(bytes, off)) | (u32::from(bytes[off + 2]) << 16)
 }
 
-fn pct_to_ufxp16_16(pct: u8) -> u32 {
-    ((u32::from(pct) << 16) + 50) / 100
-}
-
 fn sfxp11_5_to_24_8(raw: i16) -> i32 {
     i32::from(raw) << 3
 }
@@ -153,7 +161,7 @@ fn dcb_gpio_entries(rom: &[u8]) -> Result<&[[u8; 5]], FanRefusal> {
     let &[0x41, hdr_len, count, 5, ..] = gpio_tbl else {
         return Err(FanRefusal::DcbGpio);
     };
-    if hdr_len < 4 || count == 0 || count > 64 {
+    if hdr_len < 6 || count == 0 || count > 64 {
         return Err(FanRefusal::DcbGpio);
     }
     let start = usize::from(hdr_len);
@@ -162,17 +170,17 @@ fn dcb_gpio_entries(rom: &[u8]) -> Result<&[[u8; 5]], FanRefusal> {
     Ok(body.as_chunks::<5>().0)
 }
 
-fn lookup_dcb_gpio(entries: &[[u8; 5]], target_func: u8) -> Result<(u8, bool), FanRefusal> {
-    let mut found: Option<(u8, bool)> = None;
+fn lookup_dcb_gpio(entries: &[[u8; 5]], target_func: u8) -> Result<DcbGpioEntry, FanRefusal> {
+    let mut found: Option<DcbGpioEntry> = None;
     for row in entries {
-        if row[1] == target_func {
-            if found.is_some() {
-                return Err(FanRefusal::DcbGpio);
-            }
-            let pin = row[0] & 0x3f;
-            let log0 = (row[4] & 0x30) >> 4;
-            found = Some((pin, (log0 & 1) != 0));
+        let entry = decode_dcb41_gpio_entry(idx::u32(row, 0), row[4]);
+        if entry.skip || entry.func != target_func {
+            continue;
         }
+        if found.is_some() {
+            return Err(FanRefusal::DcbGpio);
+        }
+        found = Some(entry);
     }
     found.ok_or(FanRefusal::DcbGpio)
 }
@@ -294,11 +302,20 @@ impl FanTables {
             return Err(FanRefusal::DcbGpio);
         }
         let gpio_entries = dcb_gpio_entries(rom)?;
-        let (tach_pin, _) = lookup_dcb_gpio(gpio_entries, tach_func)?;
-        let (pwm_pin, pwm_inverted) = lookup_dcb_gpio(gpio_entries, pwm_func)?;
-        if tach_pin == pwm_pin {
+        let tach_entry = lookup_dcb_gpio(gpio_entries, tach_func)?;
+        let pwm_entry = lookup_dcb_gpio(gpio_entries, pwm_func)?;
+        // Traced GP102 SCI_FAN routing: GPIO pin 16, standard output mode (`out_hw_enum == 0`),
+        // with both off/on output enables set (`_nv059910rm` / mmiotrace L779229).
+        if tach_entry.pin == pwm_entry.pin
+            || pwm_entry.pin != 16
+            || pwm_entry.out_hw_enum != 0
+            || pwm_entry.off_enable != 1
+            || pwm_entry.on_enable != 1
+        {
             return Err(FanRefusal::DcbGpio);
         }
+        let tach_pin = tach_entry.pin;
+        let pwm_inverted = pwm_entry.active_low;
 
         Ok(CoolerEntry {
             cooler_type: row[0],
@@ -369,6 +386,7 @@ impl FanTables {
             || pwm_mid_pct > pwm_high_pct
             || pwm_high_pct > 100
             || curve_flags != 0
+            || tj_low < 0
             || tj_low >= tj_mid
             || tj_mid >= tj_high
             || rpm_low > rpm_mid
@@ -436,10 +454,18 @@ impl FanTables {
         obj[0x08] = c.tach_pin;
         idx::put_u32(obj, 0x0c, u32::from(c.rpm_min));
         idx::put_u32(obj, 0x10, u32::from(c.rpm_max));
-        idx::put_u32(obj, 0x14, pct_to_ufxp16_16(c.pwm_min_pct));
-        idx::put_u32(obj, 0x18, pct_to_ufxp16_16(c.pwm_max_pct));
+        idx::put_u32(obj, 0x14, rom_percent_q16(c.pwm_min_pct));
+        idx::put_u32(obj, 0x18, rom_percent_q16(c.pwm_max_pct));
         idx::put_u32(obj, 0x1c, c.pwm_period);
-        idx::put_u32(obj, 0x20, c.therm_ref);
+        idx::put_u32(
+            obj,
+            0x20,
+            if c.max_fan_hold_ms == 0 {
+                0
+            } else {
+                c.therm_ref
+            },
+        );
         idx::put_u32(obj, 0x24, 0x0001_0000);
         let hold_ticks = ((u64::from(c.max_fan_hold_ms) * 1_000_000) >> 10) as u32;
         idx::put_u32(obj, 0x28, hold_ticks);
@@ -455,21 +481,23 @@ impl FanTables {
         out[0x0c] = 1;
 
         let p = &self.policy;
-        let tj_low = sfxp11_5_to_24_8(p.tj_low);
-        let tj_mid = sfxp11_5_to_24_8(p.tj_mid);
-        let tj_high = sfxp11_5_to_24_8(p.tj_high);
-        let dt0 = (tj_mid - tj_low) as u64;
-        let dt1 = (tj_high - tj_mid) as u64;
-
-        let pwm_low = pct_to_ufxp16_16(p.pwm_low_pct);
-        let pwm_mid = pct_to_ufxp16_16(p.pwm_mid_pct);
-        let pwm_high = pct_to_ufxp16_16(p.pwm_high_pct);
-
-        // RM computes SFXP16.16 PWM slope then shifts << 8 to SFXP8.24 for PMU.
-        let pwm_slope0 = ((((u64::from(pwm_mid - pwm_low) << 8) + dt0 / 2) / dt0) as u32) << 8;
-        let pwm_slope1 = ((((u64::from(pwm_high - pwm_mid) << 8) + dt1 / 2) / dt1) as u32) << 8;
-        let rpm_slope0 = (((u64::from(p.rpm_mid - p.rpm_low) << 16) + dt0 / 2) / dt0) as u32;
-        let rpm_slope1 = (((u64::from(p.rpm_high - p.rpm_mid) << 16) + dt1 / 2) / dt1) as u32;
+        let curve = [
+            FanPolicyCurvePoint {
+                temperature_q5: p.tj_low as u16,
+                pwm_percent: p.pwm_low_pct,
+                rpm: p.rpm_low,
+            },
+            FanPolicyCurvePoint {
+                temperature_q5: p.tj_mid as u16,
+                pwm_percent: p.pwm_mid_pct,
+                rpm: p.rpm_mid,
+            },
+            FanPolicyCurvePoint {
+                temperature_q5: p.tj_high as u16,
+                pwm_percent: p.pwm_high_pct,
+                rpm: p.rpm_high,
+            },
+        ];
 
         let obj = &mut out[POLICY_HEADER_BYTES..POLICY_HEADER_BYTES + POLICY_OBJECT_BYTES];
         obj[0x00] = p.policy_type;
@@ -483,13 +511,11 @@ impl FanTables {
         obj[0x1d] = p.iir_filter_power;
         idx::put_u32(obj, 0x20, sfxp11_5_to_24_8(p.iir_filter_width_lower) as u32);
         idx::put_u32(obj, 0x24, sfxp11_5_to_24_8(p.iir_filter_width_upper) as u32);
-        idx::put_u32(obj, 0x28, tj_mid as u32);
-        idx::put_u32(obj, 0x2c, pwm_mid);
-        idx::put_u32(obj, 0x30, u32::from(p.rpm_mid));
-        idx::put_u32(obj, 0x34, pwm_slope0);
-        idx::put_u32(obj, 0x38, rpm_slope0);
-        idx::put_u32(obj, 0x3c, pwm_slope1);
-        idx::put_u32(obj, 0x40, rpm_slope1);
+        let curve_dst: &mut [u8; FAN_POLICY_CURVE_BYTES] = (&mut obj
+            [FAN_POLICY_CURVE_OFFSET..FAN_POLICY_CURVE_OFFSET + FAN_POLICY_CURVE_BYTES])
+            .try_into()
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        write_fan_policy_curve(curve_dst, curve).ok_or(NvStatus::INVALID_ARGUMENT)?;
         obj[0x60] = p.fan_stop_power_topology_idx;
         Ok(())
     }
@@ -675,10 +701,10 @@ mod tests {
         policy_tbl[5 + 0x1d..5 + 0x1f].copy_from_slice(&(85i16 * 32).to_le_bytes());
         policy_tbl[5 + 0x1f..5 + 0x21].copy_from_slice(&3000u16.to_le_bytes());
 
-        // Different tach pin (pin 12) and non-inverted fan PWM (`log0 = 2`, bit 0 clear).
+        // Different tach pin (pin 12) and non-inverted fan PWM (`on_data = 1`, bit 6 set -> active_low = false).
         let gpio = [
             [0x0c, 0x3d, 0x00, 0x18, 0xef],
-            [0x10, 0x09, 0x00, 0x80, 0xaf],
+            [0x10, 0x09, 0x00, 0x80, 0xff],
         ];
         let rom = build_synthetic_rom(&cooler_tbl, &policy_tbl, &gpio);
         let tables = FanTables::from_rom(
@@ -695,8 +721,8 @@ mod tests {
         assert_eq!(cooler[0x18], 12);
         assert_eq!(idx::u32(&cooler, 0x1c), 800);
         assert_eq!(idx::u32(&cooler, 0x20), 3000);
-        assert_eq!(idx::u32(&cooler, 0x24), pct_to_ufxp16_16(20));
-        assert_eq!(idx::u32(&cooler, 0x28), pct_to_ufxp16_16(95));
+        assert_eq!(idx::u32(&cooler, 0x24), rom_percent_q16(20));
+        assert_eq!(idx::u32(&cooler, 0x28), rom_percent_q16(95));
         assert_eq!(idx::u32(&cooler, 0x30), EXPECTED_THERM_REF);
         assert_eq!(
             idx::u32(&cooler, 0x38),
@@ -978,5 +1004,106 @@ mod tests {
         ];
         assert_eq!(build_load_rpc(true), expected_load);
         assert_eq!(build_load_rpc(false), expected_unload);
+    }
+
+    #[test]
+    fn gpio_skip_header_routing_and_zero_hold_rules() {
+        let base_rom = build_synthetic_rom(
+            &OUR_VBIOS_COOLER_TABLE,
+            &OUR_VBIOS_POLICY_TABLE,
+            &OUR_GPIO_ENTRIES,
+        );
+
+        // GPIO v4.1 header length < 6 (e.g. 5) must be refused (matches dcb_gpio.rs).
+        let mut short_gpio_hdr = base_rom.clone();
+        short_gpio_hdr[0xc1] = 5;
+        assert_eq!(
+            FanTables::from_rom(
+                &short_gpio_hdr,
+                PCI_ID_GTX_1080_TI,
+                EXPECTED_PWM_CONFIG,
+                EXPECTED_THERM_REF
+            ),
+            Err(FanRefusal::DcbGpio)
+        );
+
+        // Skipped GPIO entry (bit 6 set on byte 0: 0x0d | 0x40 = 0x4d) must be ignored.
+        let skipped_tach_gpio = [
+            [0x4d, 0x3d, 0x00, 0x18, 0xef],
+            [0x10, 0x09, 0x00, 0x80, 0xbf],
+        ];
+        let rom_skipped = build_synthetic_rom(
+            &OUR_VBIOS_COOLER_TABLE,
+            &OUR_VBIOS_POLICY_TABLE,
+            &skipped_tach_gpio,
+        );
+        assert_eq!(
+            FanTables::from_rom(
+                &rom_skipped,
+                PCI_ID_GTX_1080_TI,
+                EXPECTED_PWM_CONFIG,
+                EXPECTED_THERM_REF
+            ),
+            Err(FanRefusal::DcbGpio)
+        );
+
+        // PWM GPIO entry on an unexpected pin (pin 15) or non-zero out_hw_enum (0x5c) must be refused.
+        let wrong_pin_gpio = [
+            [0x0d, 0x3d, 0x00, 0x18, 0xef],
+            [0x0f, 0x09, 0x00, 0x80, 0xbf],
+        ];
+        let rom_wrong_pin = build_synthetic_rom(
+            &OUR_VBIOS_COOLER_TABLE,
+            &OUR_VBIOS_POLICY_TABLE,
+            &wrong_pin_gpio,
+        );
+        assert_eq!(
+            FanTables::from_rom(
+                &rom_wrong_pin,
+                PCI_ID_GTX_1080_TI,
+                EXPECTED_PWM_CONFIG,
+                EXPECTED_THERM_REF
+            ),
+            Err(FanRefusal::DcbGpio)
+        );
+
+        let wrong_sel_gpio = [
+            [0x0d, 0x3d, 0x00, 0x18, 0xef],
+            [0x10, 0x09, 0x5c, 0x80, 0xbf],
+        ];
+        let rom_wrong_sel = build_synthetic_rom(
+            &OUR_VBIOS_COOLER_TABLE,
+            &OUR_VBIOS_POLICY_TABLE,
+            &wrong_sel_gpio,
+        );
+        assert_eq!(
+            FanTables::from_rom(
+                &rom_wrong_sel,
+                PCI_ID_GTX_1080_TI,
+                EXPECTED_PWM_CONFIG,
+                EXPECTED_THERM_REF
+            ),
+            Err(FanRefusal::DcbGpio)
+        );
+
+        // Zero max_fan_hold_ms clears the MAXFAN event mask (obj+0x20 == 0, matching fan_cooler.rs).
+        let mut zero_hold_cooler = OUR_VBIOS_COOLER_TABLE;
+        zero_hold_cooler[4 + 0x14..4 + 0x16].copy_from_slice(&0u16.to_le_bytes());
+        let rom_zero_hold = build_synthetic_rom(
+            &zero_hold_cooler,
+            &OUR_VBIOS_POLICY_TABLE,
+            &OUR_GPIO_ENTRIES,
+        );
+        let tables = FanTables::from_rom(
+            &rom_zero_hold,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+        let mut cooler = std::vec![0u8; COOLER_GROUP_BYTES];
+        tables.serialize_cooler(&mut cooler).unwrap();
+        assert_eq!(idx::u32(&cooler, COOLER_HEADER_BYTES + 0x20), 0);
+        assert_eq!(idx::u32(&cooler, COOLER_HEADER_BYTES + 0x28), 0);
     }
 }
