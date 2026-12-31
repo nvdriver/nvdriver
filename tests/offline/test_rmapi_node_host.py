@@ -1253,6 +1253,7 @@ MOCK_HEADERS: dict[str, str] = {
         void __iomem *ioremap_wc(phys_addr_t phys, size_t size);
         void iounmap(volatile void __iomem *addr);
         u32 readl(const volatile void __iomem *addr);
+        void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count);
         void writel(u32 val, volatile void __iomem *addr);
 
         void __module_get(struct module *m);
@@ -1802,6 +1803,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         kfree((const void *)addr);
     }
     u32 readl(const volatile void __iomem *addr) { return *(const volatile u32 *)addr; }
+    void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count) {
+        for (size_t i = 0; i < count; i++) ((u8 *)dst)[i] = ((const volatile u8 *)src)[i];
+    }
     void writel(u32 val, volatile void __iomem *addr) { *(volatile u32 *)addr = val; }
 
     void __module_get(struct module *m) { m->refs++; M.total_mod_refs++; }
@@ -2775,6 +2779,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_rmapi_prepare_alloc(bool cn, const u8 *top, size_t tl, u64 *addr, size_t *len) {
         (void)cn; (void)top; (void)tl; *addr = 0; *len = 0; return 0;
     }
+    bool nv_rs_nvenc_stats_pass(void *node) { (void)node; return false; }
     int nv_rs_rmapi_nested_plan(u32 esc, void *n, u64 o, u64 fo, const u8 *top, size_t tl, const u8 *p, size_t pl,
                                 u64 *in, u64 *out, size_t *len) {
         (void)esc; (void)n; (void)o; (void)fo; (void)top; (void)tl; (void)p; (void)pl; *in = 0; *out = 0; *len = 0; return 0;
