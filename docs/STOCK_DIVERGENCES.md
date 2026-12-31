@@ -745,7 +745,7 @@ Existing entries keep their original numbers.
 - **Why:** [A] A forced 128 KiB alignment fits an aligned run but exceeds a 64 KiB scatter frame.
   Applying a NONCONTIGUOUS default there can turn a working allocation into INVALID_ARGUMENT.
   Keeping the existing Device copy preserves callers that use the duplicate.
-- **Stock's likely reason:** Separate classes let RM check extended memory support independently.
+- **Stock's likely reason:** Guess: separate classes let RM check extended memory support independently.
 - **Suspect it when:** A USE_EGM heap request succeeds on ordinary VRAM or two Device handles give
   different placement after SET on just one of them.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`prepare_video_request`) and `node.rs` (`dup_object`).
