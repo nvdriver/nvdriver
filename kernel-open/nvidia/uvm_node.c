@@ -4953,7 +4953,7 @@ bool nv_rs_uvm_pt_location_vid(void)
 static bool uvm_sysfs_compat = true;
 module_param(uvm_sysfs_compat, bool, 0444);
 MODULE_PARM_DESC(uvm_sysfs_compat,
-                 "Expose /sys/module/nvidia_uvm and the nvidia-uvm device major for built-in UVM when nvidia_rs owns major 195 (default 1; set 0 to disable)");
+                 "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195; needs a build with NV_RS_GPL_SYSFS (default 1; set 0 to disable)");
 static bool __attribute__((unused)) nv_rs_sysfs_nvidia_uvm_linked;
 static bool nv_rs_uvm_proc_module_nb_registered;
 
