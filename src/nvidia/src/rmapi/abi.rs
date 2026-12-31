@@ -129,7 +129,10 @@ pub fn resource(class: u32) -> Option<&'static ResourceDescriptor> {
 }
 
 pub fn resource_in(abi: Abi, class: u32) -> Option<&'static ResourceDescriptor> {
-    tables(abi).resources.iter().find(|r| r.class == class)
+    match abi {
+        Abi::R580 => crate::rmapi::resource_lookup::first_by_class(class),
+        Abi::Gmc => tables(abi).resources.iter().find(|r| r.class == class),
+    }
 }
 
 /// `NV2080_CTRL_GR_INFO_MAX_SIZE` (= `NV0080_CTRL_GR_INFO_MAX_SIZE`): the longest GR_GET_INFO list the
@@ -172,6 +175,21 @@ pub const fn embedded_words_refused(count: u32, list: u64) -> bool {
 /// the last two.
 pub const fn embedded_entries_refused(count: u32, list: u64, entry_bytes: u32) -> bool {
     (count == 0) != (list == 0) || count > EMBEDDED_COPY_MAX / entry_bytes
+}
+
+/// Check the embedded list before either the server or a direct GSP route answers the control.
+pub const fn control_list_refused(
+    count: u32,
+    list: u64,
+    entry_bytes: u32,
+    skip_copy: bool,
+) -> bool {
+    if skip_copy {
+        // stock divergence SD-124: Node::nested_plan does not map a longer list.
+        list != 0 && count > EMBEDDED_COPY_MAX / entry_bytes
+    } else {
+        embedded_entries_refused(count, list, entry_bytes)
+    }
 }
 
 /// Parameter-block size of `NV0073_CTRL_CMD_DP_GET_CAPS` (`0x0073_1369`) under `abi`:
@@ -304,10 +322,14 @@ pub fn native_body_applies(abi: Abi, cmd: u32, size: u32) -> bool {
         // 320 bytes in 615/620/621, keeping `NvU8 state` at offset 0 where `0` is `UNSUPPORTED`
         // (`subdevice_ctrl_gpu_kernel.c:3291-3295`), so nvdriver's body (`gpu::fabric_probe_info`: `state` only)
         // matches both.
+        // `0x0041_0103` (`GET_SURFACE_PHYS_ATTR`, CPU-RM local) is not in 580's table; nvdriver's body is the
+        // 620.85.02 one (`gpu::surface_phys_attr`).
         Abi::Gmc => {
             !gss_legacy(abi, cmd)
                 && if cmd == crate::rmapi::gpu::CMD_GPU_GET_FABRIC_PROBE_STATE {
                     size == crate::rmapi::r620_translate::SIZE_620_GPU_FABRIC_PROBE_INFO as u32
+                } else if cmd == crate::rmapi::memory::CMD_MEM_SURFACE_PHYS_ATTR {
+                    size == crate::rmapi::memory::SURFACE_PHYS_ATTR_PARAMS
                 } else {
                     crate::rmapi::server::control_info_in(Abi::R580, cmd)
                         .is_some_and(|m| m.param_size == size)
