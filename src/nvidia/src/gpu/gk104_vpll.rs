@@ -127,10 +127,10 @@ pub fn calculate(limits: &VpllLimits, khz: u32) -> Option<VpllCoefficients> {
     if p == 0 || vco < u64::from(limits.vco_min) || vco > u64::from(limits.vco_max) {
         return None;
     }
-    let high = ((refclk + input_min) / input_min).min(u64::from(limits.m.1));
-    let low = ((refclk + input_max) / input_max)
-        .max(u64::from(limits.m.0))
-        .max(1);
+    // `input_min <= refclk / m <= input_max` requires
+    // `ceil(refclk / input_max) <= m <= floor(refclk / input_min)`.
+    let high = (refclk / input_min).min(u64::from(limits.m.1));
+    let low = refclk.div_ceil(input_max).max(u64::from(limits.m.0)).max(1);
     for m in low..=high {
         let product = vco.checked_mul(m)?;
         let mut n = product / refclk;
@@ -312,6 +312,21 @@ mod tests {
 
     #[test]
     fn invalid_or_impossible_limits_are_refused_without_overflow() {
+        // m=2 gives refclk/m = 13_500 kHz < input_min (25_000 kHz) and must be refused.
+        let m_below_input_min = VpllLimits {
+            m: (2, 255),
+            ..K4200
+        };
+        assert_eq!(calculate(&m_below_input_min, 154_000), None);
+
+        // refclk == input_max == 27_000 kHz at m=1 lies on the inclusive upper bound.
+        let at_input_max = VpllLimits {
+            input_max: 27_000,
+            m: (1, 1),
+            ..K4200
+        };
+        assert_eq!(calculate(&at_input_max, 154_000).map(|c| c.m), Some(1));
+
         let min_m_above_high = VpllLimits {
             m: (10, 20),
             ..K4200
