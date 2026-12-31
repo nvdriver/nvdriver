@@ -273,10 +273,11 @@ class TestHbm2Comparison(unittest.TestCase):
     def test_malformed_rm_without_hwmon_is_not_skipped(self):
         capture = paired_capture(rm_only_sample(None), rm_only_sample(False), rm_only_sample([]))
         rows = compare_record(import_paired_capture(capture))["rows"]
-        self.assertEqual([row["capture_index"] for row in rows], [1, 2])
+        self.assertEqual([row["capture_index"] for row in rows], [0, 1, 2])
         for row in rows:
             self.assertEqual(row["verdict"], "rejected")
             self.assertIn("malformed pair", row["reason"])
+        self.assertIn("RM reply is null", rows[0]["reason"])
 
     def test_capture_preserves_all_observations_and_uses_raw_channel(self):
         sample = matched_archive_sample()

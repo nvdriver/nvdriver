@@ -220,6 +220,7 @@ def import_paired_capture(capture):
     for index, sample in enumerate(capture["sample"]):
         phase = sample["phase"]
         rm = sample.get("rm")
+        reply_error = None
         if "card" in sample and "bdf" in sample:
             cards[sample["bdf"]] = sample["card"]
         if "hwmon" in sample:
@@ -228,9 +229,11 @@ def import_paired_capture(capture):
         elif phase == "after_stop":
             observations = [(sample["bdf"], sample["temp3_input"]),
                             (sample["peer_bdf"], sample["peer_temp3_input"])]
-        elif rm is not None:
+        elif "rm" in sample:
             validate_bdf(sample["bdf"])
             observations = [(sample["bdf"], None)]
+            if rm is None:
+                reply_error = "malformed pair: RM reply is null without hwmon output"
         else:
             continue  # identity, trace, workload verification and other non-observation events
         elapsed = sample["elapsed_ms"]
@@ -249,6 +252,8 @@ def import_paired_capture(capture):
                     row["output_bracket_mc"] = [sample["temp3_before_rm"], sample["temp3_after_rm"]]
             except (KeyError, OverflowError, TypeError, ValueError) as exc:
                 row["capture_error"] = f"malformed pair: {exc}"
+            if reply_error is not None:
+                row["capture_error"] = reply_error
             if phase == "after_stop" and bdf == sample["bdf"]:
                 row["expected_errno"] = "ENOENT"
             initial_cold = phase == "before_attach" and (
