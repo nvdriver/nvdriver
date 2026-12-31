@@ -5779,7 +5779,7 @@ impl Ga10xGpu {
             let _ = fw::wr32(b, 20, 1);
             let _ = fw::wr32(b, 24 + 8, 0x1500);
             match self.rm_control(c, s, 0x2080_0513, b) {
-                Ok(0) => temp_c = nvml_ctrl::parse_thermal_system_execute_v2_temp_c(b),
+                Ok(0) => temp_c = nvml_ctrl::parse_thermal_system_execute_v2_raw_temp_c(b),
                 Ok(_) => {}
                 Err(_) => transport_ok = false,
             }

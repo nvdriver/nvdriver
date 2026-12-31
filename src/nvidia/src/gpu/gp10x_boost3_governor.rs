@@ -25,6 +25,7 @@
 
 use super::chip_arch::BootId;
 use super::hbm_clock::{find_byte, parse_dec_u32 as parse_dec_u32_strict, rfind_byte};
+use super::thermal_power::{DIE_TEMP_MAX_C, DIE_TEMP_MIN_C};
 use crate::le;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
@@ -1522,7 +1523,11 @@ impl Boost3Governor {
             };
         }
         let (temp_c, power_mw) = match (fault, temp_c, power_mw) {
-            (Boost3FaultKind::None, Some(t), Some(p)) => (t, p),
+            (Boost3FaultKind::None, Some(t), Some(p))
+                if (DIE_TEMP_MIN_C..=DIE_TEMP_MAX_C).contains(&t) =>
+            {
+                (t, p)
+            }
             _ => {
                 let newly_latched =
                     self.record_fault_state(safe_idx, fault == Boost3FaultKind::TransitionError);
@@ -4514,6 +4519,34 @@ mod tests {
             );
             assert!(!out.fail_closed, "cold temp {temp:?} must not fail closed");
             assert!(!out.latched, "cold temp {temp:?} must not latch");
+        }
+        // Out-of-range temperatures outside DIE_TEMP_MIN_C..=DIE_TEMP_MAX_C fail closed
+        // instead of entering the boost ramp-up path.
+        for bad in [
+            Some(DIE_TEMP_MIN_C - 1),
+            Some(DIE_TEMP_MAX_C + 1),
+            Some(i32::MIN),
+        ] {
+            let mut g = Boost3Governor::new();
+            g.reset_at(10);
+            let out = g.step_checked(
+                bad,
+                Some(120_000),
+                Boost3FaultKind::None,
+                19,
+                18,
+                250_000,
+                84,
+                false,
+            );
+            assert!(
+                out.fail_closed,
+                "out-of-range temp {bad:?} must fail closed"
+            );
+            assert_eq!(
+                out.target_idx, 0,
+                "out-of-range temp {bad:?} must fail closed to rated"
+            );
         }
         assert!(
             gov.current_idx() > 0,

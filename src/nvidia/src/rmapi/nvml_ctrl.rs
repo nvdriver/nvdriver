@@ -2477,6 +2477,8 @@ pub fn thermal_system_execute_v2_opt(temp_celsius: Option<i32>, params: &mut [u8
                 put(params, base + 20, 127); // 0 to 127 C
                 (16, 0)
             }
+            // Stock ctrl2080thermal.h: NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPERANDS
+            // defines `NvS32 value`, so two's-complement `c as u32` preserves signed readings.
             (0x1500, 0) if let Some(c) = temp_celsius => (16, c as u32),
             _ => {
                 left = true;
@@ -8673,9 +8675,11 @@ pub fn perf_vpstates_control_gp100(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// Extracts live GPU temperature in degrees C from a successful
-/// `0x2080_0513` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`) reply.
-pub fn parse_thermal_system_execute_v2_temp_c(params: &[u8]) -> Option<u32> {
+/// Extracts the raw executed `0x1500` arg-0 reading from a successful
+/// `0x2080_0513` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`) reply without
+/// range filtering, so callers can distinguish a present-but-invalid sensor
+/// reading (`Some(0)` / `Some(151)`) from an absent `0x1500` instruction (`None`).
+pub fn parse_thermal_system_execute_v2_raw_temp_c(params: &[u8]) -> Option<u32> {
     if params.len() < 1432 || get(params, 0) != 1 || get(params, 8) != 0x2c {
         return None;
     }
@@ -8687,16 +8691,20 @@ pub fn parse_thermal_system_execute_v2_temp_c(params: &[u8]) -> Option<u32> {
         }
         let opcode = get(params, base + 8);
         let arg = get(params, base + 12);
-        // 0x1500 = NV2080_CTRL_THERMAL_SYSTEM_GET_CURRENT_TEMP_OPCODE (arg 0 = GPU sensor).
+        // 0x1500 = NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE (arg 0 = GPU sensor).
         // Do not match 0x101 (GET_INFO_TARGET_TYPE) or 0x301 (GET_INFO_PROVIDER_TYPE).
         if opcode == 0x1500 && arg == 0 {
-            let temp = get(params, base + 16);
-            if (1..=150).contains(&temp) {
-                return Some(temp);
-            }
+            return Some(get(params, base + 16));
         }
     }
     None
+}
+
+/// Extracts live GPU temperature in degrees C from a successful
+/// `0x2080_0513` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`) reply.
+pub fn parse_thermal_system_execute_v2_temp_c(params: &[u8]) -> Option<u32> {
+    parse_thermal_system_execute_v2_raw_temp_c(params)
+        .filter(|&temp| crate::gpu::hwmon_telemetry::gsp_valid_temp_c(temp).is_some())
 }
 
 /// Extracts `(event_id, temp_c)` from a successful
@@ -14925,6 +14933,23 @@ pub(crate) mod tests {
             put(&mut q, 24 + 8, op);
             put(&mut q, 24 + 12, arg);
             put(&mut q, 24 + 16, val);
+            assert_eq!(parse_thermal_system_execute_v2_raw_temp_c(&q), None);
+            assert_eq!(parse_thermal_system_execute_v2_temp_c(&q), None);
+        }
+        for invalid in [0u32, 151u32] {
+            let mut q = [0u8; 1432];
+            put(&mut q, 0, 1);
+            put(&mut q, 8, 0x2c);
+            put(&mut q, 20, 1);
+            put(&mut q, 24, 0);
+            put(&mut q, 24 + 4, 1);
+            put(&mut q, 24 + 8, 0x1500);
+            put(&mut q, 24 + 12, 0);
+            put(&mut q, 24 + 16, invalid);
+            assert_eq!(
+                parse_thermal_system_execute_v2_raw_temp_c(&q),
+                Some(invalid)
+            );
             assert_eq!(parse_thermal_system_execute_v2_temp_c(&q), None);
         }
 

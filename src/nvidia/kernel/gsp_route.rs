@@ -7418,14 +7418,13 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
         }
         ht::CMD_THERMAL_EVENT_TEMP => mirror_thermal_event(params, &mut sample),
         0x2080_0513 => {
-            if let Some(c) = nvml_ctrl::parse_thermal_system_execute_v2_temp_c(params) {
+            if let Some(c) = nvml_ctrl::parse_thermal_system_execute_v2_raw_temp_c(params) {
                 let valid = ht::gsp_valid_temp_c(c);
                 if let Some(f) = node.gpus.facts_mut(gpu_id) {
                     f.set_temp_celsius(valid);
                 }
                 if let Some(valid_c) = valid {
-                    sample.temp_mc = valid_c * 1000;
-                    sample.valid_mask |= ht::VALID_TEMP;
+                    sample.set_temp_c(valid_c);
                 }
             }
         }
@@ -37035,5 +37034,71 @@ mod tests {
             },
         );
         clear_pending_roots_gpu(gpu);
+    }
+
+    #[test]
+    fn hwmon_gsp_reply_clears_stale_temp_on_out_of_range_0513_reply() {
+        let gpu = 0x0007_0a19;
+        let mut node = Node::new();
+        node.gpus
+            .add(nv_rs_core::rmapi::system::Gpu {
+                card: nv_rs_abi::CardInfo {
+                    valid: 0,
+                    pci_info: nv_rs_abi::PciInfo {
+                        domain: 0,
+                        bus: 7,
+                        slot: 0,
+                        function: 0,
+                        vendor_id: 0x10de,
+                        device_id: 0x2204,
+                    },
+                    gpu_id: gpu,
+                    interrupt_line: 0,
+                    reg_address: 0,
+                    reg_size: 0x100_0000,
+                    fb_address: 0,
+                    fb_size: 0,
+                    minor_number: 0,
+                    dev_name: [0; 10],
+                },
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(nv_rs_core::rmapi::gpu::GpuFacts::new(
+                    0x1720_00a1,
+                    0x2204_10de,
+                    0x10de,
+                    0xa1,
+                )),
+                opens: 0,
+            })
+            .unwrap();
+        let make_0513 = |opcode: u32, arg: u32, val: u32| {
+            let mut buf = std::vec![0u8; 1432];
+            wr(&mut buf, 0, 1);
+            wr(&mut buf, 8, 0x2c);
+            wr(&mut buf, 20, 1);
+            wr(&mut buf, 24, 0);
+            wr(&mut buf, 24 + 4, 1);
+            wr(&mut buf, 24 + 8, opcode);
+            wr(&mut buf, 24 + 12, arg);
+            wr(&mut buf, 24 + 16, val);
+            buf
+        };
+
+        // Valid 65 C reply populates GpuFacts.
+        let r65 = make_0513(0x1500, 0, 65);
+        sync_hwmon_from_gsp_reply(&mut node, gpu, 0x2080_0513, &r65);
+        assert_eq!(node.gpus.facts(gpu).unwrap().known_temp_celsius(), Some(65));
+
+        // An unrelated 0x2080_0513 reply (e.g. 0x500 sensor count, no 0x1500 reading) preserves facts.
+        let r_other = make_0513(0x500, 0, 1);
+        sync_hwmon_from_gsp_reply(&mut node, gpu, 0x2080_0513, &r_other);
+        assert_eq!(node.gpus.facts(gpu).unwrap().known_temp_celsius(), Some(65));
+
+        // A present-but-out-of-range 0x1500 reading (151 C) must clear the stale 65 C fact.
+        let r151 = make_0513(0x1500, 0, 151);
+        sync_hwmon_from_gsp_reply(&mut node, gpu, 0x2080_0513, &r151);
+        assert_eq!(node.gpus.facts(gpu).unwrap().known_temp_celsius(), None);
     }
 }
