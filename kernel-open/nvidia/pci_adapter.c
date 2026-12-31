@@ -8,7 +8,7 @@
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/version.h>
-#ifndef NV_RS_PCI_HOST_FIXTURE
+#ifdef KBUILD_MODNAME
 static inline int nv_rs_pci_ext_cap(struct pci_dev *pdev, int cap)
 {
     u32 header = 0;
@@ -75,8 +75,17 @@ static inline struct pci_host_bridge *nv_rs_pci_host_bridge(struct pci_bus *bus)
         bus = bus->parent;
     return bus->bridge ? container_of(bus->bridge, struct pci_host_bridge, dev) : NULL;
 }
+#else
+#define nv_rs_pci_ext_cap(pdev, cap) pci_find_ext_capability((pdev), (cap))
+#define nv_rs_pci_total_vfs(pdev) pci_sriov_get_totalvfs(pdev)
+#define nv_rs_pci_num_vfs(pdev) pci_num_vf(&(pdev)->dev)
+#define nv_rs_pci_ktime_raw_ns() ktime_get_ns()
+#define nv_rs_pci_present(pdev) pci_device_is_present(pdev)
+#define nv_rs_pci_host_bridge(bus) pci_find_host_bridge(bus)
 #endif
+#ifdef KBUILD_MODNAME
 #include <generated/utsrelease.h>
+#endif
 #include <linux/bitops.h>
 #include <linux/string.h>
 #include <linux/io.h>
@@ -201,7 +210,11 @@ static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
 #ifdef NV_RS_PCI_HOST_FIXTURE
     return vga_default_device() == pdev;
 #else
+#ifdef KBUILD_MODNAME
     return (pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) != 0;
+#else
+    return vga_default_device() == pdev;
+#endif
 #endif
 }
 
@@ -372,7 +385,7 @@ struct nv_rs_pci {
     bool pm_holds_retired;
     struct task_struct *pm_resuming_task;
     struct task_struct *pm_resuming_rt_task;
-#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     struct work_struct pm_runtime_err_work;
     struct mutex pm_runtime_err_lock;
     atomic_t pm_runtime_err_stopping;
@@ -911,7 +924,7 @@ void nv_rs_pci_pm_resume_set_rt_task(struct nv_rs_pci *p, struct task_struct *ta
     smp_store_release(&p->pm_resuming_rt_task, task);
 }
 
-#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
 static bool nv_rs_pci_pm_runtime_err_pending(struct nv_rs_pci *p)
 {
     return !atomic_read(&p->pm_runtime_err_stopping) &&
@@ -1022,7 +1035,7 @@ int nv_rs_pci_power_get(struct nv_rs_pci *p)
         return -ENODEV;
     dev = &p->pdev->dev;
     if (!nv_rs_pci_is_pm_resume_caller(p)) {
-#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
         bool retried = false;
 
 retry_power_get:
@@ -1071,7 +1084,7 @@ retry_power_get:
         (void)dev;
 #endif
     } else {
-#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
         pm_runtime_get_noresume(dev);
 #else
         (void)dev;
@@ -1086,7 +1099,7 @@ retry_power_get:
     mutex_unlock(&p->access);
 
     if (error) {
-#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
         pm_runtime_put_noidle(dev);
 #endif
     }
@@ -1095,7 +1108,7 @@ retry_power_get:
 
 void nv_rs_pci_power_put(struct nv_rs_pci *p)
 {
-#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     /* A synchronous operation must not invoke an idle callback while it holds
      * the GPU operation mutex. The lifecycle owner controls idle scheduling. */
     pm_runtime_put_noidle(&p->pdev->dev);
@@ -1108,7 +1121,7 @@ int nv_rs_pci_dev_power_get_if_active(struct pci_dev *pdev)
 {
     if (!pdev)
         return -ENODEV;
-#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
 #ifdef NV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE
     return pm_runtime_get_if_active(&pdev->dev, true);
 #else
@@ -1121,7 +1134,7 @@ int nv_rs_pci_dev_power_get_if_active(struct pci_dev *pdev)
 
 bool nv_rs_pci_dev_pm_may_need_wake(struct pci_dev *pdev)
 {
-#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     struct nv_rs_pci *p;
     bool recovering = false;
 
@@ -1147,7 +1160,7 @@ void nv_rs_pci_dev_power_put_autosuspend(struct pci_dev *pdev)
 {
     if (!pdev)
         return;
-#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     pm_runtime_mark_last_busy(&pdev->dev);
     pm_runtime_put_autosuspend(&pdev->dev);
 #endif
@@ -1164,7 +1177,7 @@ void nv_rs_pci_power_get_noresume(struct nv_rs_pci *p)
 {
     if (!p || !p->pdev)
         return;
-#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     pm_runtime_get_noresume(&p->pdev->dev);
 #endif
 }
@@ -1346,7 +1359,7 @@ static struct notifier_block retained_dma_notifier = {
 };
 int nv_rs_pci_retained_dma_register(void)
 {
-#ifdef NV_RS_GPL_BUS_NOTIFIER
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_BUS_NOTIFIER)
     return bus_register_notifier(&pci_bus_type, &retained_dma_notifier);
 #else
     return 0;
@@ -1354,7 +1367,7 @@ int nv_rs_pci_retained_dma_register(void)
 }
 void nv_rs_pci_retained_dma_unregister(void)
 {
-#ifdef NV_RS_GPL_BUS_NOTIFIER
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_BUS_NOTIFIER)
     bus_unregister_notifier(&pci_bus_type, &retained_dma_notifier);
 #endif
 }
@@ -1799,7 +1812,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     nv_rs_pci_configure_relaxed_ordering(p);
     mutex_init(&p->access);
     spin_lock_init(&p->aer_publish_lock);
-#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
     mutex_init(&p->pm_runtime_err_lock);
     atomic_set(&p->pm_runtime_err_stopping, 0);
@@ -2269,7 +2282,7 @@ static void nv_rs_pci_finish_witness(struct pci_dev *pdev, void __iomem *scratch
  * reset. The caller holds the device lock (pci_dev_trylock()) and keeps the function runtime-resumed. */
 int nv_rs_pci_flr_unbound(struct pci_dev *pdev)
 {
-#if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_GPL_FLR)
+#if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_FLR)
     (void)pdev;
     return -EOPNOTSUPP;
 #else

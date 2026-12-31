@@ -239,15 +239,15 @@ static inline void nv_rs_pci_claim_bus_event(struct pci_dev *pdev, unsigned long
 }
 
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
-EXPORT_SYMBOL_GPL(nvdriver_pci_dma_reserve_slot);
-EXPORT_SYMBOL_GPL(nvdriver_pci_dma_return_slot);
-EXPORT_SYMBOL_GPL(nvdriver_pci_dma_reserved_count);
-EXPORT_SYMBOL_GPL(nvdriver_pci_drain_dma);
-EXPORT_SYMBOL_GPL(nvdriver_pci_reap_claim_dma);
-EXPORT_SYMBOL_GPL(nvdriver_pci_release_claim);
-EXPORT_SYMBOL_GPL(nvdriver_pci_recover_claim);
-EXPORT_SYMBOL_GPL(nvdriver_pci_has_retained_claim);
-EXPORT_SYMBOL_GPL(nvdriver_pci_release_retained_after_flr);
+EXPORT_SYMBOL(nvdriver_pci_dma_reserve_slot);
+EXPORT_SYMBOL(nvdriver_pci_dma_return_slot);
+EXPORT_SYMBOL(nvdriver_pci_dma_reserved_count);
+EXPORT_SYMBOL(nvdriver_pci_drain_dma);
+EXPORT_SYMBOL(nvdriver_pci_reap_claim_dma);
+EXPORT_SYMBOL(nvdriver_pci_release_claim);
+EXPORT_SYMBOL(nvdriver_pci_recover_claim);
+EXPORT_SYMBOL(nvdriver_pci_has_retained_claim);
+EXPORT_SYMBOL(nvdriver_pci_release_retained_after_flr);
 
 static int nv_rs_pci_claim_notify(struct notifier_block *notifier, unsigned long event, void *data)
 {
