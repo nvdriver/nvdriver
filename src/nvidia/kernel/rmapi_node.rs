@@ -2850,6 +2850,8 @@ pub(crate) fn pascal_userd_bar1_active(gpu_id: u32) -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn pascal_userd_bar1_window_end(gpu_id: u32) -> Option<u64> {
+    // SAFETY: `LIVE_ENGINES` is read only through a shared reference here, the same access as
+    // `pascal_userd_bar1_active` above; the returned value holds no reference into it.
     unsafe {
         (*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)

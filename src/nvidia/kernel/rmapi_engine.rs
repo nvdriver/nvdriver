@@ -13472,6 +13472,7 @@ impl LiveEngine {
         // to VRAM through BAR1 (e.g. the display framebuffer at offset 0) do not
         // fault on an unmapped 2 MiB PDE0 slot: index 0 and 2..=127, i.e.
         // VA 0..2 MiB and 4..256 MiB. Index 1 stays the USERD pool.
+        // Stock divergence SD-5257 (see docs/STOCK_DIVERGENCES.md).
         if !maxwell {
             use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::{
                 encode_pde_multi, encode_pte, Aperture, PdeMultiParams, PteParams,
@@ -13496,7 +13497,8 @@ impl LiveEngine {
                         comptagline: 0,
                         kind: 0,
                     });
-                    self.pramin_write64(pt + page * 8, word & !(3 << 1));
+                    self.pramin_write64_checked(pt + page * 8, word & !(3 << 1))
+                        .map_err(|_| -5)?;
                 }
                 let dual = encode_pde_multi(PdeMultiParams {
                     aperture_big: Aperture::Invalid,
@@ -13506,7 +13508,8 @@ impl LiveEngine {
                     vol_small: false,
                     addr_small: pt,
                 });
-                self.pramin_write64(table + 3 * Span::PAGE + u64::from(idx) * 16 + 8, dual[1]);
+                self.pramin_write64_checked(table + 3 * Span::PAGE + u64::from(idx) * 16 + 8, dual[1])
+                    .map_err(|_| -5)?;
                 pt += Span::PAGE;
             }
         }

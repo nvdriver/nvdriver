@@ -5366,6 +5366,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_mem_entry *entry;
 	u64 aligned_size, max_bytes;
 	u32 page_count, i;
+	bool pascal_window_reject = false;
 
 	if (!dev || size == 0)
 		return NULL;
@@ -5449,6 +5450,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				/* Pascal: the BAR1 identity window ends at 256 MiB; a buffer
 				 * above it cannot use bar1_phys. Free it and fall through. */
 				if (kms_bar1_outside_pascal_window(dev, vram_off, vram_size)) {
+					pascal_window_reject = true;
 					if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
 						ida_free(&dev->fb_slot_ida, slot);
 					goto rm_path_fallthrough;
@@ -5507,6 +5509,7 @@ rm_path_fallthrough:
 		if (va_rc == 0 && va.size >= aligned_size) {
 			if (kms_bar1_outside_pascal_window(dev, va.vram_offset, va.size)) {
 				nv_rs_modeset_vram_free(dev->gpu_id, va.token);
+				pascal_window_reject = true;
 				goto vram_path_fallthrough;
 			}
 			u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
@@ -5642,6 +5645,14 @@ vram_path_fallthrough:
 			kms_free_memory_entry(dev, entry);
 			return NULL;
 		}
+	}
+	/* Pascal: a buffer moved off the BAR1 window is sysmem now; it must still have a bound
+	 * ctxdma or the flip would skip its surface binding and report success. */
+	if (pascal_window_reject && !entry->mem.no_scanout &&
+	    dev->caps.window_channel_class < 0xc97eU &&
+	    entry->mem.rm_ctxdma_handle == 0U) {
+		kms_free_memory_entry(dev, entry);
+		return NULL;
 	}
 
 	mutex_lock(&nv_rs_kms_lock);
