@@ -381,8 +381,8 @@ impl ModesetSteps<'_> {
 
     /// Validates an assembled output + its matching `OutputSetup` against DCB
     /// DP limits (`dp_max_lanes`, `dp_max_bw`), DP watermark, or GK104's 340 MHz
-    /// TMDS ceiling. Shared by `set_pixel_clock` and `attach` so invalid setups
-    /// fail before VPLL programming or script execution.
+    /// TMDS ceiling. Shared by `set_pixel_clock`, `attach` and `finish` so invalid
+    /// setups fail before VPLL programming or script execution.
     fn validate_attach(
         &self,
         to: &Attached,
@@ -490,7 +490,7 @@ impl<I: ScriptHost> SupervisorSteps<I> for ModesetSteps<'_> {
         if khz == 0 {
             return Err(INVALID_ARGUMENT);
         }
-        let setup = self.setup_for(&to).ok_or(OBJECT_NOT_FOUND)?;
+        let (setup, _) = self.validate_attach(&to, khz)?;
         self.run_clock_script(io, head, &to, setup, 1, khz)
     }
 }
@@ -878,8 +878,24 @@ mod tests {
             assert_eq!(steps.attach(&mut io, 0, 0), Err(INVALID_ARGUMENT));
             assert_eq!(steps.attach(&mut io, 0, 154_000), Err(INVALID_ARGUMENT));
             assert_eq!(steps.finish(&mut io, 0, 0), Err(INVALID_ARGUMENT));
+            // finish runs OnInt3 only after the same setup validation as attach.
+            assert_eq!(steps.finish(&mut io, 0, 154_000), Err(INVALID_ARGUMENT));
             assert!(io.writes.is_empty());
         }
+
+        // HDMI 2.0 (> 340 MHz) TMDS is refused by finish too, before OnInt3 runs.
+        let tmds_setups = [SETUP_TMDS];
+        let mut tmds_steps = ModesetSteps {
+            rom: &rom,
+            setups: &tmds_setups,
+        };
+        let mut io = Host::default();
+        io.regs.insert(0x0066_0220, 0x0101);
+        assert_eq!(
+            tmds_steps.finish(&mut io, 0, 594_000),
+            Err(INVALID_ARGUMENT)
+        );
+        assert!(io.writes.is_empty());
 
         // Detached head with khz == 0 is a no-op in attach/finish (turning a head off).
         let setups = [SETUP_DP];
