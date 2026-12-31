@@ -10126,49 +10126,37 @@ impl LiveEngine {
                 self.defer_sched_restore_after_gr_reset();
                 return false;
             }
-            let fecs_ctx = self.pci_read32_checked(0x40_9b00).ok();
+            let fecs_ctx = self
+                .pci_read32_checked(0x40_9b00)
+                .ok()
+                .filter(|&v| !is_pri_fault_word(v));
             let hw_gr_stuck = self.is_hw_gr0_stuck();
-            let gr_stuck = hw_gr_stuck || allow_shared_gr_reset;
             let fecs_belongs_to_faulting =
                 fecs_ctx
                     .zip(is_faulting_context)
                     .is_some_and(|(ctx, pred)| {
-                        !is_pri_fault_word(ctx)
-                            && (ctx & 0x8000_0000) != 0
-                            && pred(u64::from(ctx & 0x0fff_ffff) << 12)
+                        (ctx & 0x8000_0000) != 0 && pred(u64::from(ctx & 0x0fff_ffff) << 12)
                     });
-            // If GR0 is physically stuck on the dying/faulting TSG's own context with an
-            // unacknowledged PGRAPH exception (and capture is not vetoed), clear that TSG's
-            // own PGRAPH exception before deciding whether to reset GR0 so a dying process
-            // cannot permanently veto its own recovery. Never touch PGRAPH exceptions when
-            // capture is vetoed or another client's context is resident on GR0.
-            let mut pgraph_preclear_failed = false;
-            if !allow_shared_gr_reset
-                && !self.rc_shared_gr_capture_vetoed
-                && fecs_belongs_to_faulting
-                && hw_gr_stuck
-                && self.has_unacknowledged_pgraph_intr()
-                && !self.rc_clear_pgraph_exceptions()
-            {
-                pgraph_preclear_failed = true;
-            }
+            // In shared mode, an unacknowledged PGRAPH exception blocks reset unless GR0 is
+            // already physically stuck on the dying TSG's own context (and capture is not vetoed);
+            // the exception itself is acknowledged only after GR0 reset succeeds, so an unsupported
+            // or failed reset leaves PGRAPH exception state untouched.
             let uncaptured_pgraph_exc = self.rc_shared_gr_capture_vetoed
                 || (!allow_shared_gr_reset
-                    && (pgraph_preclear_failed || self.has_unacknowledged_pgraph_intr()));
+                    && !(fecs_belongs_to_faulting && hw_gr_stuck)
+                    && self.has_unacknowledged_pgraph_intr());
             let may_reset = !uncaptured_pgraph_exc
                 && match (fecs_ctx, is_faulting_context) {
                     (Some(ctx), Some(pred)) => nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr(
                         allow_shared_gr_reset,
                         ctx,
-                        gr_stuck,
+                        hw_gr_stuck,
                         pred,
                     ),
                     (Some(ctx), None) => {
-                        allow_shared_gr_reset
-                            && !is_pri_fault_word(ctx)
-                            && (gr_stuck || (ctx & 0x8000_0000) != 0)
+                        allow_shared_gr_reset && (hw_gr_stuck || (ctx & 0x8000_0000) != 0)
                     }
-                    (None, _) => allow_shared_gr_reset && gr_stuck,
+                    (None, _) => false,
                 };
             if !may_reset {
                 let _ = self.restore_runlist_after_rc(0, orig_disabled);
@@ -10189,12 +10177,18 @@ impl LiveEngine {
                 return false;
             }
             let cur_ctx = self.rd32(0x40_9b00);
-            let fecs_cleared = !is_pri_fault_word(cur_ctx)
-                && self.write32(0x40_9b00, cur_ctx & 0x7fff_ffff).is_ok();
-            // Never run the force-all PGRAPH clear while capture is vetoed: it would erase the
-            // uncaptured exception evidence the veto preserves. Report the recovery as failed.
-            let pgraph_cleared =
-                !self.rc_shared_gr_capture_vetoed && self.rc_clear_pgraph_exceptions();
+            let cur_ctx_owned = !is_pri_fault_word(cur_ctx)
+                && (allow_shared_gr_reset
+                    || (cur_ctx & 0x8000_0000) == 0
+                    || is_faulting_context
+                        .is_some_and(|pred| pred(u64::from(cur_ctx & 0x0fff_ffff) << 12)));
+            let fecs_cleared =
+                cur_ctx_owned && self.write32(0x40_9b00, cur_ctx & 0x7fff_ffff).is_ok();
+            // Never run the force-all PGRAPH clear while capture is vetoed or if another client's
+            // context unexpectedly appeared on FECS. Report recovery as failed.
+            let pgraph_cleared = cur_ctx_owned
+                && !self.rc_shared_gr_capture_vetoed
+                && self.rc_clear_pgraph_exceptions();
             let rl_ok = self.finish_pascal_rc_runlist(0, orig_disabled);
             return fecs_cleared && pgraph_cleared && rl_ok;
         }
@@ -45914,6 +45908,75 @@ mod tests {
         });
         assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
         assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 1 << 2);
+
+        // 10. Sole-client recovery fails closed when pre-reset FECS read is a PRI fault or
+        //     when GR0 is idle with no valid FECS context (`hw_gr_stuck == false`).
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        for bad_fecs in [0xbadf_0001u32, u32::MAX, 0u32] {
+            mock.with(|m| {
+                m.sched_disabled = 0;
+                m.read_seq.remove(&0x40_9b00);
+                m.plain_regs.insert(0x40_9b00, bad_fecs);
+                m.plain_regs.insert(0x40_0700, 0);
+                m.plain_regs.insert(0x2640, 0);
+                m.reg_writes.clear();
+            });
+            assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+            // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+            assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+            assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        }
+
+        // 11. Shared-GR0 recovery with a pending PGRAPH exception on the faulting TSG leaves
+        //     `PGRAPH_INTR` untouched when `nv_rs_runtime_request_gr_reset` returns `-EOPNOTSUPP`.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, -95) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.read_seq.remove(&0x40_0100);
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x900b_d00b);
+            m.plain_regs.insert(0x40_0100, 0x0020_0000);
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert!(
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| off == 0x40_0100)),
+            "failed/unsupported GR0 reset must not pre-clear PGRAPH_INTR"
+        );
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 12. Shared-GR0 recovery refuses to clear FECS or PGRAPH exceptions if the post-reset
+        //     FECS context belongs to another client.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.read_seq.insert(
+                0x40_9b00,
+                std::collections::VecDeque::from([fault_ctx_word, other_ctx_word]),
+            );
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x900b_d00b);
+            m.plain_regs.insert(0x40_0100, 0x0020_0000);
+            m.plain_regs
+                .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert!(
+            !mock.with(|m| m
+                .reg_writes
+                .iter()
+                .any(|&(off, _)| off == 0x40_9b00 || off == 0x40_0100)),
+            "must not clear FECS or PGRAPH_INTR when post-reset FECS holds another client's ctx"
+        );
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
 
         // SAFETY: host-test-only GR reset mock cleanup serialized by `MockPraminGuard`.
         unsafe {
