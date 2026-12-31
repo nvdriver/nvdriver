@@ -62,8 +62,9 @@ pub const GK104_AUX_DEFER_DELAY_US: u32 = 400;
 
 const GK104_AUX_CTL_OWN_REQUEST: u32 = 0x0010_0000;
 const GK104_AUX_CTL_OWN_REPLY: u32 = 0x0100_0000;
-const GK104_AUX_CTL_OWN_MASK: u32 = 0x0030_0000;
-const GK104_AUX_CTL_OWN_REPLY_MASK: u32 = 0x0300_0000;
+/// Full 3-bit `NV_PMGR_DP_AUXCTL_SEMA_REQUEST` (`22:20`) and `SEMA_GRANT` (`26:24`) fields.
+const GK104_AUX_CTL_OWN_MASK: u32 = 0x0070_0000;
+const GK104_AUX_CTL_OWN_REPLY_MASK: u32 = 0x0700_0000;
 /// Bits that must be clear before requesting channel ownership (`g94_i2c_aux_init`).
 /// Covers the whole ownership field, so a request bit held by another owner counts as busy.
 const GK104_AUX_CTL_IDLE_MASK: u32 =
@@ -74,6 +75,7 @@ const GK104_AUX_CTL_REQUEST_MASK: u32 = 0x0001_f1ff;
 const GK104_AUX_PAD_MODE_MASK: u32 = 0x0000_c003;
 const GK104_AUX_PAD_MODE_AUX: u32 = 0x0000_0002;
 
+pub const DP_AUX_CMD_I2C_WRITE: u8 = 0x0;
 pub const DP_AUX_CMD_I2C_READ: u8 = 0x1;
 pub const DP_AUX_CMD_I2C_WRITE_MOT: u8 = 0x4;
 pub const DP_AUX_CMD_I2C_READ_MOT: u8 = 0x5;
@@ -112,13 +114,27 @@ const fn aux_base(port: u8) -> u32 {
     NV_PMGR_DP_AUX_BASE_GK104 + (port as u32) * NV_PMGR_DP_AUX_STRIDE_GK104
 }
 
-/// Powers up the GF119/GK104 hybrid pad in DisplayPort AUX mode (`SPARE bit 0 = 0`,
-/// `PADCTL bit 0 = 0 (AUX), bit 1 = 1 (AUX_INPUT_RCV)`).
-pub fn aux_powerup(io: &mut impl RegisterIo, port: u8) -> Result<(), NvStatus> {
+#[inline]
+fn aux_base_checked(port: u8) -> Result<u32, NvStatus> {
     if port >= GK104_AUX_PORTS {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    let b = aux_base(port);
+    Ok(aux_base(port))
+}
+
+#[inline]
+const fn aux_cmd_matches_direction(cmd: u8, is_write: bool) -> bool {
+    match cmd {
+        DP_AUX_CMD_I2C_WRITE | DP_AUX_CMD_I2C_WRITE_MOT | DP_AUX_CMD_NATIVE_WRITE => is_write,
+        DP_AUX_CMD_I2C_READ | DP_AUX_CMD_I2C_READ_MOT | DP_AUX_CMD_NATIVE_READ => !is_write,
+        _ => false,
+    }
+}
+
+/// Powers up the GF119/GK104 hybrid pad in DisplayPort AUX mode (`SPARE bit 0 = 0`,
+/// `PADCTL bit 0 = 0 (AUX), bit 1 = 1 (AUX_INPUT_RCV)`).
+pub fn aux_powerup(io: &mut impl RegisterIo, port: u8) -> Result<(), NvStatus> {
+    let b = aux_base_checked(port)?;
     let spare = read32_checked(io, b + GK104_AUX_HYBRID_SPARE)?;
     io.write32(b + GK104_AUX_HYBRID_SPARE, spare & !1)?;
     let pad = read32_checked(io, b + GK104_AUX_HYBRID_PADCTL)?;
@@ -130,10 +146,8 @@ pub fn aux_powerup(io: &mut impl RegisterIo, port: u8) -> Result<(), NvStatus> {
 
 /// Returns `true` if the DisplayPort sink on `port` (`0..4`) asserts HPD (`AUX_STAT bit 28`).
 pub fn aux_hpd_plugged(io: &mut impl RegisterIo, port: u8) -> Result<bool, NvStatus> {
-    if port >= GK104_AUX_PORTS {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
-    let stat = read32_checked(io, aux_base(port) + GK104_AUX_STAT)?;
+    let b = aux_base_checked(port)?;
+    let stat = read32_checked(io, b + GK104_AUX_STAT)?;
     Ok((stat & GK104_AUX_STAT_HPD_PLUGGED) != 0)
 }
 
@@ -148,9 +162,9 @@ fn aux_release(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
 
 /// Takes the AUX channel from hardware/firmware (`nouveau` `g94_i2c_aux_init`).
 ///
-/// Waits for `TRANSACTREQ` and the ownership request/reply bits (`0x0331_0000`) to clear
-/// before writing `OWN_REQUEST`, and releases `OWN_REQUEST` on any poll error or
-/// timeout so the channel is never left claimed on failure.
+/// Waits for `TRANSACTREQ` and the 3-bit ownership request/grant fields (`0x0771_0000`)
+/// to clear before writing `OWN_REQUEST`, and releases `OWN_REQUEST` on any poll error
+/// or timeout so the channel is never left claimed on failure.
 fn aux_acquire(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
     let mut ctl = 0u32;
     let mut idle = false;
@@ -197,24 +211,25 @@ pub fn aux_xfer(
     write_data: &[u8],
     read_out: &mut [u8],
 ) -> Result<u32, NvStatus> {
+    let b = aux_base_checked(port)?;
     let both_empty = write_data.is_empty() && read_out.is_empty();
     let both_non_empty = !write_data.is_empty() && !read_out.is_empty();
-    if port >= GK104_AUX_PORTS
-        || cmd > 0xf
-        || addr >= (1 << 20)
+    let is_write = !write_data.is_empty();
+    if addr >= (1 << 20)
         || write_data.len() > 16
         || read_out.len() > 16
         || both_empty
         || both_non_empty
+        || !aux_cmd_matches_direction(cmd, is_write)
     {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    let len = if !write_data.is_empty() {
+    let len = if is_write {
         write_data.len()
     } else {
         read_out.len()
     };
-    aux_transact(io, aux_base(port), cmd, addr, len, write_data, read_out)
+    aux_transact(io, b, cmd, addr, len, write_data, read_out)
 }
 
 /// Acquires the channel, runs one request, then releases it. A request error wins
@@ -383,15 +398,8 @@ pub fn aux_dpcd_write(
 /// The channel is acquired first. If another owner holds it, `aux_acquire`
 /// returns `BUSY_RETRY` without writing, so no STOP is sent and no grant is released.
 fn aux_i2c_stop(io: &mut impl RegisterIo, port: u8, addr: u32) -> Result<u32, NvStatus> {
-    aux_transact(
-        io,
-        aux_base(port),
-        DP_AUX_CMD_I2C_READ,
-        addr,
-        0,
-        &[],
-        &mut [],
-    )
+    let b = aux_base_checked(port)?;
+    aux_transact(io, b, DP_AUX_CMD_I2C_READ, addr, 0, &[], &mut [])
 }
 
 fn read_edid_block_body(
@@ -462,11 +470,17 @@ fn read_edid_block(
     res
 }
 
-/// Reads a 128-byte (or 256-byte with 1 CTA/CEA extension) EDID over I2C-over-AUX (`0x50`).
+/// Reads a 128-byte (or 256-byte with 1 valid VESA EDID extension) EDID over
+/// I2C-over-AUX (`0x50`).
 ///
 /// Validates the 8-byte EDID 1.4 header (`00 ff ff ff ff ff ff 00`) and 8-bit checksum
-/// before copying into `out`. Propagates hard transport/PRI errors on both base and
-/// optional extension blocks while leaving `out` untouched on error.
+/// before copying into `out`. When an optional extension block is advertised
+/// (`base[126] >= 1`), validates both its extension tag and checksum; if the
+/// extension is unreadable (`INVALID_DATA`) or invalid, falls back to a self-consistent
+/// 128-byte base EDID with `out[126] = 0` and an updated `out[127]` checksum (and
+/// clamps `out[126] = 1` with updated checksum when returning 256 bytes for a display
+/// that advertised more than one extension). Hard transport/PRI errors propagate and
+/// leave `out` untouched.
 pub fn aux_read_edid(
     io: &mut impl RegisterIo,
     port: u8,
@@ -490,18 +504,36 @@ pub fn aux_read_edid(
     if base[126] >= 1 {
         let mut ext = [0u8; 128];
         match read_edid_block(io, port, 128, &mut ext, &mut delay_us) {
-            Ok(()) if edid_checksum(&ext) == 0 => {
+            Ok(()) if is_valid_edid_ext_tag(ext[0]) && edid_checksum(&ext) == 0 => {
+                set_edid_ext_count(&mut base, 1);
                 le::idx::copy(&mut out[0..128], &base);
                 le::idx::copy(&mut out[128..256], &ext);
                 return Ok(256);
             }
-            Ok(()) | Err(INVALID_DATA) => {}
+            Ok(()) | Err(INVALID_DATA) => {
+                set_edid_ext_count(&mut base, 0);
+            }
             Err(err) => return Err(err),
         }
     }
 
     le::idx::copy(&mut out[0..128], &base);
     Ok(128)
+}
+
+/// Known VESA EDID 1.4 extension block tags (rejects `0x00` all-zero blocks).
+const fn is_valid_edid_ext_tag(tag: u8) -> bool {
+    matches!(tag, 0x02 | 0x10 | 0x40 | 0x50 | 0x60 | 0x70 | 0xf0 | 0xff)
+}
+
+/// Updates the advertised extension count in `base[126]` while preserving the
+/// 8-bit base-block checksum in `base[127]`.
+fn set_edid_ext_count(base: &mut [u8; 128], count: u8) {
+    let old = base[126];
+    if old != count {
+        base[126] = count;
+        base[127] = base[127].wrapping_add(old.wrapping_sub(count));
+    }
 }
 
 const fn edid_checksum(block: &[u8]) -> u8 {
@@ -749,6 +781,11 @@ mod tests {
         ctl_read: u32,
         ctl_reads: usize,
         fail_ctl_read_at: Option<usize>,
+        /// Number of `AUX_CTL` reads after `OWN_REQUEST` before `OWN_REPLY` appears.
+        grant_delay_reads: usize,
+        grant_pending: usize,
+        /// When true, `OWN_REPLY` is never granted after `OWN_REQUEST`.
+        withhold_grant: bool,
         last_ctl_write: u32,
         ctl_writes: usize,
         stat: u32,
@@ -776,6 +813,9 @@ mod tests {
                 ctl_read: 0,
                 ctl_reads: 0,
                 fail_ctl_read_at: None,
+                grant_delay_reads: 0,
+                grant_pending: 0,
+                withhold_grant: false,
                 last_ctl_write: 0,
                 ctl_writes: 0,
                 stat: GK104_AUX_STAT_REPLY_ACK,
@@ -801,6 +841,12 @@ mod tests {
                     self.ctl_reads += 1;
                     if self.fail_ctl_read_at == Some(self.ctl_reads) {
                         return Err(NvStatus(0x59));
+                    }
+                    if self.grant_pending > 0 {
+                        self.grant_pending -= 1;
+                        if self.grant_pending == 0 {
+                            self.ctl_read = GK104_AUX_CTL_OWN_REPLY;
+                        }
                     }
                     Ok(self.ctl_read)
                 }
@@ -848,8 +894,16 @@ mod tests {
                 self.ctl_writes += 1;
                 if (value & GK104_AUX_CTL_OWN_MASK) == 0 {
                     self.ctl_read = 0;
+                    self.grant_pending = 0;
                 } else if (value & GK104_AUX_CTL_OWN_MASK) == GK104_AUX_CTL_OWN_REQUEST {
-                    self.ctl_read = GK104_AUX_CTL_OWN_REPLY;
+                    if self.withhold_grant {
+                        self.ctl_read = GK104_AUX_CTL_OWN_REQUEST;
+                    } else if self.grant_delay_reads > 0 {
+                        self.ctl_read = GK104_AUX_CTL_OWN_REQUEST;
+                        self.grant_pending = self.grant_delay_reads;
+                    } else {
+                        self.ctl_read = GK104_AUX_CTL_OWN_REPLY;
+                    }
                 }
                 if (value & GK104_AUX_CTL_TRANSACTREQ) != 0 {
                     self.ctl_attempts += 1;
@@ -917,8 +971,32 @@ mod tests {
             aux_xfer(&mut regs, 4, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf),
             Err(NvStatus::INVALID_ARGUMENT)
         );
+        // Unsupported opcodes and command/buffer direction mismatches are rejected
+        // before touching MMIO.
+        for bad_cmd in [0x2, 0x3, 0x6, 0xa, 0xf, 0x10] {
+            assert_eq!(
+                aux_xfer(&mut regs, 1, bad_cmd, 0, &[], &mut buf),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+            assert_eq!(
+                aux_xfer(&mut regs, 1, bad_cmd, 0, &[1], &mut []),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+        }
         assert_eq!(
-            aux_xfer(&mut regs, 1, 0x10, 0, &[], &mut buf),
+            aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_WRITE, 0, &[], &mut buf),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            aux_xfer(&mut regs, 1, DP_AUX_CMD_I2C_WRITE_MOT, 0x50, &[], &mut buf),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_READ, 0, &[1], &mut []),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            aux_xfer(&mut regs, 1, DP_AUX_CMD_I2C_READ, 0x50, &[1], &mut []),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(
@@ -931,24 +1009,38 @@ mod tests {
         );
         assert_eq!(regs.ctl_writes, 0);
 
-        // Busy channel (TRANSACTREQ or stale OWN_REPLY set) fails with BUSY_RETRY
-        // before writing OWN_REQUEST.
-        regs.ctl_read = GK104_AUX_CTL_OWN_REPLY | GK104_AUX_CTL_TRANSACTREQ;
-        assert_eq!(
-            aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf),
-            Err(BUSY_RETRY)
-        );
-        assert_eq!(regs.ctl_writes, 0);
+        // Busy channel (TRANSACTREQ, 3-bit SEMA_REQUEST bit 22, or 3-bit SEMA_GRANT
+        // bit 26) fails with BUSY_RETRY before writing OWN_REQUEST.
+        for busy in [
+            GK104_AUX_CTL_OWN_REPLY | GK104_AUX_CTL_TRANSACTREQ,
+            GK104_AUX_CTL_OWN_REQUEST,
+            0x0040_0000,
+            0x0400_0000,
+        ] {
+            regs.ctl_read = busy;
+            assert_eq!(
+                aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf),
+                Err(BUSY_RETRY)
+            );
+            assert_eq!(regs.ctl_writes, 0);
+            assert_eq!(regs.ctl_read, busy);
+        }
 
-        // Another owner's request bit alone (no reply, no TRANSACTREQ) is busy too:
-        // we must not claim the channel or release its request bit.
-        regs.ctl_read = GK104_AUX_CTL_OWN_REQUEST;
+        // Delayed ownership grant succeeds after polling, and a withheld grant
+        // times out while releasing OWN_REQUEST.
+        let mut delayed = MockGk104Aux::new([0u8; 256]);
+        delayed.grant_delay_reads = 3;
+        assert!(aux_xfer(&mut delayed, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf).is_ok());
+        assert!(delayed.ctl_reads >= 5);
+        assert_eq!(delayed.last_ctl_write & GK104_AUX_CTL_OWN_MASK, 0);
+
+        let mut withheld = MockGk104Aux::new([0u8; 256]);
+        withheld.withhold_grant = true;
         assert_eq!(
-            aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf),
-            Err(BUSY_RETRY)
+            aux_xfer(&mut withheld, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf),
+            Err(TIMEOUT)
         );
-        assert_eq!(regs.ctl_writes, 0);
-        assert_eq!(regs.ctl_read, GK104_AUX_CTL_OWN_REQUEST);
+        assert_eq!(withheld.last_ctl_write & GK104_AUX_CTL_OWN_MASK, 0);
 
         // Acquisition poll read error attempts release and preserves poll error.
         let mut regs = MockGk104Aux::new([0u8; 256]);
@@ -1073,6 +1165,36 @@ mod tests {
         assert!(regs.last_address_only);
         assert_eq!(regs.last_ctl_write & GK104_AUX_CTL_OWN_MASK, 0);
         assert_eq!(untouched, [0x5a; 256]);
+
+        // All-zero extension block (tag 0x00, checksum 0), unknown extension tag
+        // with valid checksum, and bad-checksum extension all fall back to a
+        // self-consistent 128-byte EDID (`out[126] == 0`, valid checksum).
+        let mut zero_ext = make_test_edid(true);
+        zero_ext[128..256].fill(0);
+        let mut unknown_tag_ext = make_test_edid(true);
+        unknown_tag_ext[128..256].fill(0);
+        unknown_tag_ext[128] = 0x99;
+        unknown_tag_ext[255] = 0u8.wrapping_sub(0x99);
+        let mut corrupt_ext = make_test_edid(true);
+        corrupt_ext[255] ^= 1;
+        for bad_ext in [zero_ext, unknown_tag_ext, corrupt_ext] {
+            let mut regs = MockGk104Aux::new(bad_ext);
+            let mut out = [0x5a; 256];
+            assert_eq!(aux_read_edid(&mut regs, 1, &mut out, |_| {}), Ok(128));
+            assert_eq!(out[126], 0);
+            assert_eq!(edid_checksum(&out[..128]), 0);
+        }
+
+        // Advertising 2 extensions returns 256 bytes with `out[126]` clamped to 1
+        // and the base checksum re-balanced.
+        let mut two_ext = make_test_edid(true);
+        two_ext[126] = 2;
+        two_ext[127] = two_ext[127].wrapping_sub(1);
+        let mut regs = MockGk104Aux::new(two_ext);
+        let mut out = [0u8; 256];
+        assert_eq!(aux_read_edid(&mut regs, 1, &mut out, |_| {}), Ok(256));
+        assert_eq!(out[126], 1);
+        assert_eq!(edid_checksum(&out[..128]), 0);
 
         // Opening MOT write NACK exhaustion sends address-only I2C STOP and preserves
         // INVALID_DATA.
