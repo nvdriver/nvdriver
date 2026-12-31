@@ -11,6 +11,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ord
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
+use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gp100_cold_post;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
@@ -1943,6 +1944,7 @@ static LIVE_IRQ_OPS: IrqCallbacks = IrqCallbacks {
     thread: live_irq_thread,
 };
 
+const NOTE_CILP_APPLY_FAILED: u32 = 0x4349_0001;
 const NOTE_GOLDEN: u32 = 0x474f_0001;
 const NOTE_GOLDEN_STEP: u32 = 0x474f_0002;
 const NOTE_GOLDEN_MB0: u32 = 0x474f_0003;
@@ -7893,7 +7895,7 @@ impl LiveEngine {
                     },
                 )
             }),
-            |engine| engine.preempt_group_checked(gpu, hw_tsg_id),
+            |engine, _| engine.preempt_group_checked(gpu, hw_tsg_id),
         );
         group_status(group_status(stopped, own), enabled)
     }
@@ -10178,6 +10180,54 @@ impl LiveEngine {
         ScrubCeOutcome::Done
     }
 
+    /// Writes a compute preemption mode into a GR MAIN image and flushes the bus.
+    fn write_main_compute_preempt(&self, vram: u64, mode: u32) -> NvStatus {
+        if self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        self.pramin_write32_checked(
+            vram + u64::from(nv_rs_core::rmapi::channel::MAIN_COMPUTE_PREEMPT_OFFSET),
+            mode,
+        )
+        .and_then(|()| self.flush_bus_checked())
+        .err()
+        .unwrap_or(status::OK)
+    }
+
+    /// Writes a group's stored compute mode into its freshly created MAIN image. The
+    /// image is not active yet, so the group cannot run with it. The 0x20801210 control
+    /// that stored the mode already returned OK and cannot see this failure: the image
+    /// then runs the default mode. The creation path runs once per image, so the note
+    /// is not repeated for later lookups. Only a GV100 stores a mode for this write
+    /// (`v100_cilp`); other chips keep the image untouched, as with the parameter off.
+    fn apply_stored_compute_preempt(&mut self, vram: u64, mode: u32) {
+        if mode == 0 || self.arch_mode != EngineArchMode::VoltaGv100 {
+            return;
+        }
+        let st = self.write_main_compute_preempt(vram, mode);
+        if st != status::OK {
+            // SAFETY: `pci` is this engine's PCI device pointer (the callee returns
+            // early on null); the note only prints through dev_info and touches no
+            // other memory.
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_CILP_APPLY_FAILED, st.0) };
+        }
+    }
+
+    /// The MAIN image of a group in VRAM, `None` before it is made. `STATE_IN_USE` while the image
+    /// is being retired: the GPU may still load or save it.
+    fn group_main_image(&self, group_id: u32) -> Result<Option<u64>, NvStatus> {
+        match self
+            .tsg_gr_ctxs
+            .iter()
+            .find(|slot| slot.active && slot.group_id == group_id)
+        {
+            Some(slot) if slot.retire_unconfirmed || slot.release_requested => {
+                Err(status::STATE_IN_USE)
+            }
+            slot => Ok(slot.map(|slot| slot.vram)),
+        }
+    }
+
     /// Returns a per-TSG GR MAIN context buffer in VRAM, initializing it on first use by
     /// copying the immutable FECS-saved golden context image (`gr_ctx_vram`, `_nv033210rm`).
     /// Propagates `NV_ERR_TIMEOUT` (`0x65`) when a timed-out CE scrub/copy cannot be retired so
@@ -10187,18 +10237,14 @@ impl LiveEngine {
         &mut self,
         group_id: u32,
         runlists: Option<&dyn RunlistOwner>,
+        compute_preempt_mode: u32,
     ) -> Result<(u64, u64), NvStatus> {
         let main_sz = self.gr_ctx_sizes[0].size;
         if self.gr_ctx_vram == 0 || !self.gr_golden_ready || main_sz == 0 {
             return Ok((0, 0));
         }
-        for slot in self.tsg_gr_ctxs.iter() {
-            if slot.active && slot.group_id == group_id {
-                if slot.retire_unconfirmed || slot.release_requested {
-                    return Err(status::STATE_IN_USE);
-                }
-                return Ok((slot.vram, main_sz));
-            }
+        if let Some(vram) = self.group_main_image(group_id)? {
+            return Ok((vram, main_sz));
         }
         if self.scrub_ce.retire_pending
             && !runlists.is_some_and(|rl| self.stop_scrub_ce(rl))
@@ -10239,6 +10285,7 @@ impl LiveEngine {
                     return Err(NvStatus(0x65));
                 }
             }
+            self.apply_stored_compute_preempt(vram, compute_preempt_mode);
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
                 active: true,
                 retire_unconfirmed: false,
@@ -10292,6 +10339,7 @@ impl LiveEngine {
                 return Err(NvStatus(0x65));
             }
         }
+        self.apply_stored_compute_preempt(vram, compute_preempt_mode);
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
             retire_unconfirmed: false,
@@ -10308,8 +10356,9 @@ impl LiveEngine {
         &mut self,
         group_id: u32,
         runlists: &dyn RunlistOwner,
+        compute_preempt_mode: u32,
     ) -> Result<(u64, u64), NvStatus> {
-        self.gr_context_buffer_for_group_inner(group_id, Some(runlists))
+        self.gr_context_buffer_for_group_inner(group_id, Some(runlists), compute_preempt_mode)
     }
 
     #[inline]
@@ -16348,7 +16397,7 @@ impl Engine for LiveEngine {
             s.active && !s.retire_unconfirmed && !s.release_requested && s.group_id == object.group
         });
         let (ctx_vram, main_sz) =
-            match self.gr_context_buffer_for_group_inner(object.group, None) {
+            match self.gr_context_buffer_for_group_inner(object.group, None, object.compute_preempt_mode) {
                 Ok(pair) if pair.0 != 0 && pair.1 != 0 => pair,
                 Ok(_) => return status::INVALID_STATE,
                 Err(st) => return st,
@@ -16595,6 +16644,30 @@ impl Engine for LiveEngine {
             }
         }
         status::OK
+    }
+
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
+        // An engine that is not active yet has no image either.
+        if !self.active || gpu != self.gpu_id {
+            return Err(status::NOT_SUPPORTED);
+        }
+        Ok(self.group_main_image(group)?.is_some())
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        if !self.active || gpu != self.gpu_id {
+            return status::NOT_SUPPORTED;
+        }
+        match self.group_main_image(group) {
+            Ok(Some(vram)) => self.write_main_compute_preempt(vram, mode as u32),
+            Ok(None) => status::NOT_SUPPORTED,
+            Err(refused) => refused,
+        }
     }
 
     fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> NvStatus {
@@ -19761,6 +19834,24 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
+        self.by_gpu(gpu)
+            .ok_or(status::NOT_SUPPORTED)?
+            .gp107_has_gr_main(gpu, group)
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.gp107_write_compute_preemption(gpu, group, mode),
+            None => status::NOT_SUPPORTED,
+        }
+    }
+
     fn scrub_video_memory(
         &mut self,
         gpu: u32,
@@ -20666,30 +20757,32 @@ mod tests {
         -19
     }
 
+    /// Whether BAR2 of `pci` answers: that of the PRAMIN mock, or one mapped by `nv_rs_pci_bar2_map`.
+    fn mock_bar2_answers(pci: *mut c_void) -> bool {
+        ACTIVE_MOCK_PCI.with(|c| c.get() == pci)
+            && MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| !p.removed))
+            // SAFETY: compares the pointer with the one last mapped.
+            || unsafe { fixture_pci_bar2_mapped(pci) }
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_pci_bar2_read32(pci: *mut c_void, _offset: u64, value: *mut u32) -> i32 {
-        if ACTIVE_MOCK_PCI.with(|c| c.get() == pci)
-            && MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| !p.removed))
-        {
-            if !value.is_null() {
-                unsafe { *value = 0 };
-            }
-            return 0;
+        if !mock_bar2_answers(pci) {
+            return -19;
         }
-        -19
+        if !value.is_null() {
+            unsafe { *value = 0 };
+        }
+        0
     }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_pci_bar2_write32(pci: *mut c_void, _offset: u64, _value: u32) -> i32 {
-        if ACTIVE_MOCK_PCI.with(|c| c.get() == pci)
-            && MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| !p.removed))
-        {
-            return 0;
-        }
-        -19
+        if mock_bar2_answers(pci) { 0 } else { -19 }
     }
 
     unsafe extern "C" {
+        fn fixture_pci_bar2_mapped(pci: *mut c_void) -> bool;
         fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
         fn nv_rs_test_gr_reset_calls() -> u32;
         fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
@@ -24975,6 +25068,204 @@ mod tests {
             eng.video_notify_write(0x100, u64::MAX, 1, &[1]),
             status::INVALID_ARGUMENT
         );
+        eng.clear_and_free();
+    }
+
+    /// The opt-in compute preemption write lands on MAIN+0x84 of the group's context
+    /// image; a group without one writes nothing.
+    #[test]
+    fn compute_preempt_mode_writes_main_0x84_of_the_group() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.gpu_id = 0x100;
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        let vram = 0x2_0000u64;
+        assert!(eng
+            .tsg_gr_ctxs
+            .push(TsgGrCtx {
+                active: true,
+                retire_unconfirmed: false,
+                release_requested: false,
+                join_recovery_pending: false,
+                group_id: 7,
+                vram,
+            })
+            .is_some());
+        assert_eq!(eng.gp107_write_compute_preemption(0x100, 7, ComputePreemptMode::Cilp), status::OK);
+        mock.with(|p| {
+            assert_eq!(p.vram.get(&(vram + 0x84)).copied(), Some(2));
+        });
+        assert_eq!(
+            eng.gp107_write_compute_preemption(0x100, 8, ComputePreemptMode::Cilp),
+            status::NOT_SUPPORTED
+        );
+        // A read of all ones: the card does not answer, and the image keeps its mode.
+        mock.with(|p| p.win = u32::MAX);
+        assert_eq!(
+            eng.gp107_write_compute_preemption(0x100, 7, ComputePreemptMode::Cta),
+            status::INVALID_STATE
+        );
+        mock.with(|p| {
+            assert_eq!(p.vram.get(&(vram + 0x84)).copied(), Some(2));
+        });
+        eng.active = false;
+        assert_eq!(
+            eng.gp107_write_compute_preemption(0x100, 7, ComputePreemptMode::Cta),
+            status::NOT_SUPPORTED
+        );
+        eng.active = true;
+        eng.clear_and_free();
+    }
+
+    /// The GPU may still use an image that is being retired: it is no image to write, by either mark.
+    #[test]
+    fn a_retiring_main_image_gets_no_compute_preempt_write() {
+        for (retire_unconfirmed, release_requested) in [(true, false), (false, true)] {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.pci = mock.pci();
+            eng.gpu_id = 0x100;
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            let vram = 0x2_0000u64;
+            assert!(eng
+                .tsg_gr_ctxs
+                .push(TsgGrCtx {
+                    active: true,
+                    retire_unconfirmed,
+                    release_requested,
+                    join_recovery_pending: false,
+                    group_id: 7,
+                    vram,
+                })
+                .is_some());
+            assert_eq!(eng.gp107_has_gr_main(0x100, 7), Err(status::STATE_IN_USE));
+            assert_eq!(eng.gp107_has_gr_main(0x100, 8), Ok(false));
+            assert_eq!(
+                eng.gp107_write_compute_preemption(0x100, 7, ComputePreemptMode::Cilp),
+                status::STATE_IN_USE
+            );
+            mock.with(|p| assert_eq!(p.vram.get(&(vram + 0x84)), None));
+            eng.clear_and_free();
+        }
+    }
+
+    /// The pool routes a compute preemption write to the engine of that GPU, and a GPU
+    /// without an engine gets no write.
+    #[test]
+    fn pool_routes_the_compute_preempt_write_to_its_gpu_engine() {
+        let mock = MockPraminGuard::install();
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        // SAFETY: the test pool is a live static, and `_lock` keeps other tests out of it.
+        let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+        pool.engines[0] = LiveEngine::new();
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = 0x100;
+        pool.engines[0].pci = mock.pci();
+        pool.engines[0].arch_mode = EngineArchMode::VoltaGv100;
+        let vram = 0x2_0000u64;
+        assert!(pool.engines[0]
+            .tsg_gr_ctxs
+            .push(TsgGrCtx {
+                active: true,
+                retire_unconfirmed: false,
+                release_requested: false,
+                join_recovery_pending: false,
+                group_id: 7,
+                vram,
+            })
+            .is_some());
+        assert_eq!(pool.gp107_has_gr_main(0x100, 7), Ok(true));
+        assert_eq!(pool.gp107_has_gr_main(0x100, 8), Ok(false));
+        assert_eq!(pool.gp107_has_gr_main(0x101, 7), Err(status::NOT_SUPPORTED));
+        assert_eq!(pool.gp107_write_compute_preemption(0x100, 7, ComputePreemptMode::Cilp), status::OK);
+        mock.with(|p| {
+            assert_eq!(p.vram.get(&(vram + 0x84)).copied(), Some(2));
+        });
+        assert_eq!(
+            pool.gp107_write_compute_preemption(0x101, 7, ComputePreemptMode::Cilp),
+            status::NOT_SUPPORTED
+        );
+        pool.engines[0].clear_and_free();
+        pool.engines[0] = LiveEngine::new();
+    }
+
+    /// The first creation of a group's MAIN image writes the group's stored compute
+    /// mode into it; a later lookup of the same image writes nothing.
+    #[test]
+    fn first_group_context_creation_writes_the_stored_compute_mode() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.gpu_id = 0x100;
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.gr_ctx_vram = 0x10_0000;
+        eng.gr_ctx_sizes[0] = ContextBuffer {
+            size: 0x1000,
+            alignment: 0x1000,
+        };
+        eng.gr_ctx_count = 1;
+        eng.gr_golden_ready = true;
+        struct DummyRunlists;
+        impl RunlistOwner for DummyRunlists {
+            fn submit_runlist(&self, _: &mut dyn Engine, _: u32, _: u32) -> NvStatus {
+                status::OK
+            }
+        }
+        let runlists = DummyRunlists;
+        let (vram, size) = eng
+            .gr_context_buffer_for_group(7, &runlists, 2)
+            .expect("a context image");
+        assert_eq!(size, 0x1000);
+        mock.with(|p| assert_eq!(p.vram.get(&(vram + 0x84)).copied(), Some(2)));
+        // A later lookup returns the same image and does not write it again.
+        mock.with(|p| {
+            p.vram.insert(vram + 0x84, 0x55);
+        });
+        assert_eq!(
+            eng.gr_context_buffer_for_group(7, &runlists, 2).expect("the same image").0,
+            vram
+        );
+        mock.with(|p| assert_eq!(p.vram.get(&(vram + 0x84)).copied(), Some(0x55)));
+        // A reused inactive slot gets the same golden copy and mode write.
+        let reused = 0x4_0000u64;
+        assert!(eng
+            .tsg_gr_ctxs
+            .push(TsgGrCtx {
+                active: false,
+                retire_unconfirmed: false,
+                release_requested: false,
+                join_recovery_pending: false,
+                group_id: 0,
+                vram: reused,
+            })
+            .is_some());
+        assert_eq!(
+            eng.gr_context_buffer_for_group(8, &runlists, 1)
+                .expect("a reused slot")
+                .0,
+            reused
+        );
+        mock.with(|p| assert_eq!(p.vram.get(&(reused + 0x84)).copied(), Some(1)));
+        eng.clear_and_free();
+    }
+
+    /// A group stored with a mode on a non-GV100 chip (`gp100_cilp`) gets no MAIN+0x84 write at
+    /// image creation: the compute mode write belongs to the GV100 `v100_cilp` option only.
+    #[test]
+    fn a_stored_compute_mode_is_not_written_on_a_non_gv100_chip() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.gpu_id = 0x100;
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        let vram = 0x2_0000u64;
+        eng.apply_stored_compute_preempt(vram, 2);
+        mock.with(|p| assert_eq!(p.vram.get(&(vram + 0x84)), None));
         eng.clear_and_free();
     }
 
@@ -31253,6 +31544,147 @@ mod tests {
         assert_eq!(test_system_root_backings(), 0);
     }
 
+    /// The first UVM bind of a group writes the compute mode stored by 0x20801210 into
+    /// the new MAIN image, and the parameter off writes nothing.
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn lookup_channel_writes_the_stored_compute_mode_into_a_new_image() {
+        use nv_rs_core::rmapi::{
+            channel::{self, ContextBuffer},
+            gpu::Bound,
+            memory::{self, NoOs},
+            server::{Caller, ObjectRef, Objects, Scope},
+        };
+
+        let mock = MockPraminGuard::install();
+        let _fixture = UvmFfiFixture::new();
+        let rm = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: `rm` owns the initialized node for the whole test.
+        let node = unsafe { &mut *rm.node };
+        let gpu_id = UvmFfiFixture::GPU_ID;
+        UvmFfiFixture::add_rm_gpu(node);
+        node.gpus.props.v100_cilp = true;
+        let client = 1;
+        let (dev, vas) = (2u32, 3u32);
+        let (group, share, first_channel, first_userd) = (5u32, 6u32, 7u32, 8u32);
+        let (group2, share2, second_channel, second_userd) = (0x15u32, 0x16u32, 0x17u32, 0x18u32);
+        {
+            // SAFETY: the test pool is a live static, and `_fixture` keeps other tests out of it.
+            let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+            let eng = &mut pool.engines[0];
+            let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+            eng.active = true;
+            eng.gpu_id = gpu_id;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.num_channels = 4096;
+            eng.vram_floor = floor;
+            eng.vram_cursor = cursor;
+            eng.gr_ctx_vram = 0x10_0000;
+            eng.gr_ctx_sizes[0] = ContextBuffer {
+                size: 0x1000,
+                alignment: 0x1000,
+            };
+            eng.gr_ctx_count = 1;
+            eng.gr_golden_ready = true;
+            for handle in [first_userd, second_userd] {
+                let address = eng.alloc_vram(0x1000, 0x1000).unwrap();
+                node.classes
+                    .memory
+                    .insert(memory::Object {
+                        client,
+                        handle,
+                        gpu: gpu_id,
+                        size: 0x1000,
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                        backing: memory::Backing::Video {
+                            offset: address,
+                            bytes: 0x1000,
+                            page: 0x1000,
+                            pte_kind: 0,
+                            scatter_id: 0,
+                        },
+                    })
+                    .unwrap();
+            }
+            let mut bound = Bound {
+                classes: &mut node.classes,
+                gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
+                os: &mut NoOs,
+                engine: eng,
+                nested: &mut [],
+            };
+            let caller = Caller {
+                owner: 1,
+                pid: 0,
+                admin: true,
+                gpu_access: 1,
+                pinned: false,
+            };
+            let scope = Scope {
+                caller: &caller,
+                owner_of: &|_| Some(1),
+                isolation_of: &|_| Some(1),
+                internal: &|_, class| Some(0x100 + class),
+            };
+            let mut construct = |parent, handle, class, params: &mut [u8]| {
+                let object = ObjectRef {
+                    client,
+                    handle,
+                    parent,
+                    class,
+                    internal_class: class,
+                };
+                assert_eq!(
+                    bound.construct(
+                        &object,
+                        nv_rs_core::resources::lookup(class).unwrap(),
+                        params,
+                        &scope
+                    ),
+                    status::OK
+                );
+            };
+            construct(client, dev, 0x80, &mut [0; 0x38]);
+            construct(dev, vas, 0x90f1, &mut [0; 0x38]);
+            for (group, share, channel, userd) in [
+                (group, share, first_channel, first_userd),
+                (group2, share2, second_channel, second_userd),
+            ] {
+                let mut group_params = [0; channel::GROUP_PARAMS];
+                group_params[12..16].copy_from_slice(&1u32.to_le_bytes());
+                construct(dev, group, channel::CLASS_GROUP, &mut group_params);
+                let mut share_params = [0; channel::SHARE_PARAMS];
+                share_params[..4].copy_from_slice(&vas.to_le_bytes());
+                construct(group, share, channel::CLASS_SHARE, &mut share_params);
+                let mut channel_params = [0; channel::CHANNEL_PARAMS];
+                channel_params[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
+                channel_params[0x10..0x14].copy_from_slice(&1024u32.to_le_bytes());
+                channel_params[0x18..0x1c].copy_from_slice(&share.to_le_bytes());
+                channel_params[0x20..0x24].copy_from_slice(&userd.to_le_bytes());
+                construct(group, channel, channel::CLASS_CHANNEL, &mut channel_params);
+            }
+        }
+        for slot in node.classes.channels.groups.iter_mut().flatten() {
+            slot.compute_preemption = ComputePreemptMode::Cilp;
+        }
+        let (_, _, _, _, first, size) =
+            // SAFETY: the fixture holds the node and pool; no other reference is used in the call.
+            unsafe { crate::rmapi_node::lookup_channel(client, first_channel) }.expect("a bind");
+        assert_eq!(size, 0x1000);
+        mock.with(|p| assert_eq!(p.vram.get(&(first + 0x84)).copied(), Some(2)));
+        // The parameter off: the second group's new image keeps the default.
+        node.gpus.props.v100_cilp = false;
+        let (_, _, _, _, second, _) =
+            // SAFETY: the fixture holds the node and pool; no other reference is used in the call.
+            unsafe { crate::rmapi_node::lookup_channel(client, second_channel) }.expect("a bind");
+        assert_ne!(first, second);
+        mock.with(|p| assert_ne!(p.vram.get(&(second + 0x84)).copied(), Some(2)));
+    }
+
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
     fn uvm_channel_allocate_ffi_rejects_hardware_binding_to_system_root() {
@@ -35761,6 +36193,7 @@ mod tests {
             first_in_group: true,
             unbind_instance: true,
             release_rm_ctx: true,
+            compute_preempt_mode: 0,
             restore_enable: false,
             joining_scheduled_group: false,
         };
@@ -35787,7 +36220,7 @@ mod tests {
         assert!(eng.bound_gr_instances.is_empty());
         assert!(eng.tsg_gr_ctxs.is_empty());
         assert_eq!(eng.gr_object_alloc(1, &join_obj), status::NOT_SUPPORTED);
-        assert_eq!(eng.gr_context_buffer_for_group_inner(1, None), Ok((0, 0)));
+        assert_eq!(eng.gr_context_buffer_for_group_inner(1, None, 0), Ok((0, 0)));
         let ext_obj = GrObject {
             external_space: true,
             ..rm_obj
@@ -35820,7 +36253,7 @@ mod tests {
         assert!(eng.has_retained_rm_gr_ctx_in_pdb(1, 0x40_0000));
         assert!(!eng.has_retained_rm_gr_ctx_in_pdb(1, 0x80_0000));
         assert_eq!(
-            eng.gr_context_buffer_for_group_inner(7, None),
+            eng.gr_context_buffer_for_group_inner(7, None, 0),
             Err(status::STATE_IN_USE)
         );
     }
@@ -35954,6 +36387,7 @@ mod tests {
                 first_in_group: true,
                 unbind_instance: true,
                 release_rm_ctx: true,
+                compute_preempt_mode: 0,
                 restore_enable: false,
                 joining_scheduled_group: false,
             };
@@ -36677,6 +37111,7 @@ mod tests {
                 first_in_group: true,
                 unbind_instance: true,
                 release_rm_ctx: true,
+                compute_preempt_mode: 0,
                 restore_enable: false,
                 joining_scheduled_group: false,
             };
@@ -36706,6 +37141,26 @@ mod tests {
             mock.with(|m| m.sched_disabled = 0);
             eng.gr_object_free(gpu_id, &obj1);
             assert!(eng.group_id_available(gpu_id, 4));
+
+            // A graphics object that makes the MAIN image writes the group's stored compute mode at
+            // MAIN+0x84; mode 0 leaves the word of the golden image.
+            let golden_mode = eng.pramin_read32(eng.gr_ctx_vram + 0x84);
+            for (mode, word) in [(2, 2), (1, 1), (0, golden_mode)] {
+                let obj = GrObject {
+                    compute_preempt_mode: mode,
+                    ..obj1
+                };
+                assert_eq!(eng.gr_object_alloc(gpu_id, &obj), status::OK);
+                let main = eng
+                    .tsg_gr_ctxs
+                    .iter()
+                    .find(|slot| slot.active && slot.group_id == 4)
+                    .map(|slot| slot.vram)
+                    .expect("the group's image");
+                assert_eq!(eng.pramin_read32(main + 0x84), word, "mode {mode}");
+                eng.gr_object_free(gpu_id, &obj);
+                assert!(eng.group_id_available(gpu_id, 4));
+            }
 
             // Failed scheduler restore retains `pending_runlist_reenable_mask` and retries cleanly.
             mock.with(|m| m.fail_sched_restore_write = true);

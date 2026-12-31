@@ -558,6 +558,9 @@ void nv_rs_uvm_kchan_unlock(u32 port)
     if (port < 8 && pthread_mutex_unlock(&uvm_kchan_lock[port]))
         abort();
 }
+static u32 gsp_bar2_window;
+void fixture_gsp_bar2_window(u32 mode) { gsp_bar2_window = mode; }
+u32 nv_rs_gsp_bar2_window_param(void) { return gsp_bar2_window; }
 u32 nv_rs_uvm_r620_faults_param(void) { return 0; }
 static pthread_mutex_t uvm_r620_fault_lock = PTHREAD_MUTEX_INITIALIZER;
 void nv_rs_uvm_r620_fault_lock(void)
@@ -784,12 +787,6 @@ u64 nv_rs_current_thread_token(void)
 {
     static _Thread_local unsigned char token;
     return (u64)(uintptr_t)&token;
-}
-static int nv_rs_test_tgid_sentinel;
-void *nv_rs_rmapi_current_tgid(bool retain)
-{
-    (void)retain;
-    return &nv_rs_test_tgid_sentinel;
 }
 static int fixture_gp102_ee_rc;
 static u32 fixture_gp102_ee_posts;
@@ -1403,6 +1400,16 @@ static _Thread_local struct {
     int nice;
     bool has_desktop_cap;
 } test_current_task;
+
+void *nv_rs_rmapi_current_tgid(bool retain)
+{
+    static int sentinel;
+
+    (void)retain;
+    if (test_current_task.active)
+        return (void *)(uintptr_t)(NV_RS_TEST_PID_TAG | test_current_task.tgid);
+    return &sentinel;
+}
 
 void nv_rs_test_set_current_task(
     bool active, u32 tgid, u64 start_time, u32 uid, int nice, bool has_desktop_cap)
@@ -2083,6 +2090,7 @@ UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_map, void *, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
 /* A failing BAR1 window read (`fixture_bar1_read_fails`): `nv_rs_pci_bar1_wc_read64` returns the code while set. */
 static int bar1_read_rc;
@@ -2229,8 +2237,8 @@ int nv_rs_pci_bar1_wc_write_words(void *pci, u64 rel_off, const u32 *words, u32 
         log_access('W', rel_off + 4u * i, words[i]);
     return 0;
 }
-/* Off the store, a window whose word at window offset `o` reads `0x5 << 60 | o / 8`: a test of the block read sees the
- * offset, the count and the order of the words it gets. */
+/* Off the store, a window whose word at offset `o` of the kernel-side area reads `0x5 << 60 | o / 8`: a test of the
+ * block read sees the offset, the count and the order of the words it gets. */
 int nv_rs_pci_bar1_wc_read_block(void *pci, u64 rel_off, u64 *vals, u32 count)
 {
     if (!bar1_store_on) {
@@ -2304,6 +2312,15 @@ int nv_rs_pci_bar1_wc_write_vram_ptes(void *pci, u64 rel_off, u64 phys_start, u6
     log_access('P', rel_off, count);
     return 0;
 }
+/* The BAR2 mapping: 'm' with the offset it starts at, 'u' when it goes. */
+int nv_rs_pci_bar2_wc_map(void *pci, u64 start, u64 bytes) { (void)pci; log_access('m', start, (u32)bytes); return 0; }
+void nv_rs_pci_bar2_wc_unmap(void *pci) { (void)pci; log_access('u', 0, 0); }
+/* The uncached BAR2 mapping the probe reads through. Its reads and writes (nv_rs_pci_bar2_read32/write32) are the Rust mock's in rmapi_engine.rs, which asks for the mapping. */
+static bool bar2_mapped; /* the test GPU's pci is NULL */
+static void *bar2_mapped_pci;
+int nv_rs_pci_bar2_map(void *pci, u64 bytes) { (void)bytes; bar2_mapped = true; bar2_mapped_pci = pci; return 0; }
+void nv_rs_pci_bar2_unmap(void *pci) { if (bar2_mapped_pci == pci) bar2_mapped = false; }
+bool fixture_pci_bar2_mapped(void *pci) { return bar2_mapped && bar2_mapped_pci == pci; }
 void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }
 static bool gsp_regs_refuse(void *pci) { return pci && pci != gsp_regs_pci; }
 struct nv_rs_pci;
@@ -2465,6 +2482,11 @@ static _Thread_local bool evict_mapped;
 void fixture_evict_mapped(bool on);
 void fixture_evict_mapped(bool on) { evict_mapped = on; }
 bool nv_rs_rmapi_evict_mapped_enabled(void) { return evict_mapped; }
+void nv_rs_rmapi_hold_out(u32 tgid);
+static _Thread_local u32 held_out;
+void nv_rs_rmapi_hold_out(u32 tgid) { held_out = tgid; }
+u32 fixture_held_out(void);
+u32 fixture_held_out(void) { return held_out; }
 static _Thread_local bool lock_park;
 void fixture_lock_park(bool on);
 void fixture_lock_park(bool on) { lock_park = on; }

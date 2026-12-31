@@ -187,6 +187,8 @@ bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 i
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
 void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id);
+/* Whether the device sits behind a translating IOMMU domain, which allocates DMA addresses under its mask. */
+bool nv_rs_dev_has_translating_iommu(struct device *dev);
 bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_engine_events_later(void);

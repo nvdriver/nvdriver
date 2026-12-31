@@ -177,6 +177,8 @@ MOCK_JIFFIES_H = """\
 #define _MOCK_LINUX_JIFFIES_H
 #define HZ 250UL
 #define jiffies 100UL
+#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define jiffies_to_msecs(j) ((unsigned int)(j))
 static inline unsigned long msecs_to_jiffies(const unsigned int m) { return m; }
 #endif
 """
@@ -1223,6 +1225,12 @@ bool nv_rs_gpu_owner_aer_quarantine_diagnostic(struct nv_rs_gpu_owner *o, unsign
 }
 void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id) { (void)gpu_id; M.forget_heap_zero_calls++; }
 u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return M.quarantine_state; }
+u32 nv_rs_gpu_pm_quarantine_state_for_pci(u32 gpu_id, struct nv_rs_pci *lease, bool nonblocking)
+{
+    (void)lease;
+    (void)nonblocking;
+    return nv_rs_gpu_pm_quarantine_state(gpu_id);
+}
 int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) { (void)gpu_id; M.retry_retained_calls++; return 0; }
 
 /* GA10x sleep_save_vram / s2idle exports */
