@@ -215,7 +215,8 @@ impl Segments {
             .filter(|index| index.checked_mul(4).is_some_and(|end| end < record.len()))
             .ok_or(Error::Descriptor)?;
         // Intentional hardening (SD-3844): cap checked application descriptors so the
-        // pairwise overlap check below stays strictly O(1) bounded against crafted inputs.
+        // pairwise overlap check below is bounded: at most 3 + 2 * 32 = 67 segments, i.e.
+        // at most 2,211 pair comparisons. The check is O(n^2) in the segment count, not O(1).
         const MAX_CHECKED_APPLICATIONS: usize = 32;
         if image_bytes.is_some() && count > MAX_CHECKED_APPLICATIONS {
             return Err(Error::Descriptor);
