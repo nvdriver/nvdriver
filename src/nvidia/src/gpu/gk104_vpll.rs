@@ -148,12 +148,21 @@ pub fn calculate(limits: &VpllLimits, khz: u32) -> Option<VpllCoefficients> {
         let vco = u64::from(khz).checked_mul(u64::from(p))?;
         for m in m_low..=m_high {
             let product = vco.checked_mul(m)?;
-            let mut n = product / refclk;
-            if product % refclk < refclk / 2 {
-                n = n.saturating_sub(1);
-            }
+            let q = product / refclk;
+            let rem = product % refclk;
+            let mut n = if rem < refclk / 2 {
+                q.saturating_sub(1)
+            } else {
+                q
+            };
             if n < u64::from(limits.n.0) {
-                continue;
+                // If decrementing `q` pushed `n` below `n.0`, try the equivalent
+                // negative-fraction encoding `(q, fraction - 8192)` when in range.
+                if rem < refclk / 2 && q >= u64::from(limits.n.0) && q <= u64::from(limits.n.1) {
+                    n = q;
+                } else {
+                    continue;
+                }
             }
             if n > u64::from(limits.n.1) {
                 break;
@@ -353,6 +362,26 @@ mod tests {
             }
         );
         assert_eq!(output(c), 108_000);
+
+        // When `q - 1` falls below `n.0`, the equivalent negative-fraction
+        // encoding `(q, -4096)` hits 81_000 kHz exactly within `n=(30, 30)`.
+        let exact_n = VpllLimits {
+            m: (1, 1),
+            n: (30, 30),
+            p: (10, 10),
+            ..K4200
+        };
+        let c = calculate(&exact_n, 81_000).expect("N=30 signed-fraction solution");
+        assert_eq!(
+            c,
+            VpllCoefficients {
+                m: 1,
+                n: 30,
+                p: 10,
+                fraction: 0xf000,
+            }
+        );
+        assert_eq!(output(c), 81_000);
     }
 
     #[test]
