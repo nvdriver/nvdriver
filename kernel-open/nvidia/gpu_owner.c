@@ -147,6 +147,7 @@ u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation)
     return attempt;
 }
 
+#ifdef KBUILD_MODNAME
 static inline u32 nv_rs_rotr32(u32 x, unsigned int n)
 {
     return (x >> n) | (x << (32 - n));
@@ -241,6 +242,33 @@ static int provenance_hash(const u8 *data, size_t size, u8 *digest)
     }
     return 0;
 }
+#else
+static int provenance_hash(const u8 *data, size_t size, u8 *digest)
+{
+    int error = -EOPNOTSUPP;
+#if IS_REACHABLE(CONFIG_CRYPTO_HASH)
+    if (size <= UINT_MAX) {
+        struct crypto_shash *tfm = crypto_alloc_shash("sha256", 0, 0);
+        if (IS_ERR(tfm)) {
+            error = PTR_ERR(tfm);
+        } else {
+            struct shash_desc *desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
+            if (!desc) {
+                error = -ENOMEM;
+            } else {
+                desc->tfm = tfm;
+                error = crypto_shash_digest(desc, data, (unsigned int)size, digest);
+                kfree(desc);
+            }
+            crypto_free_shash(tfm);
+        }
+    } else {
+        error = -EOVERFLOW;
+    }
+#endif
+    return error;
+}
+#endif
 
 /* The caller owns immutable CPU bytes through return; this does not read a
  * device or acquire firmware. Never publish a partial digest on failure. */

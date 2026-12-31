@@ -6420,3 +6420,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** A client experiences a GSP device `FREE` timeout and retired device mirrors remain until later reconciliation or client close.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`free_device`, `mark_retiring`, comment `Stock divergence SD-5166`).
 - **Status:** open.
+
+### SD-5221: Default non-GPL module builds disable kernel hwmon device registration
+
+- **Stock:** 580.178.04 exposes telemetry through RM/NVML (and `nvdriver`'s `hwmon_adapter.c` optionally registers a Linux `hwmon` device via `EXPORT_SYMBOL_GPL` `hwmon_device_register_with_info` and `sysfs_emit`).
+- **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds compile `hwmon_adapter.c` against its disabled stub unless `-DNV_RS_GPL_HWMON=1` is passed; RM/procfs telemetry paths remain active.
+- **Why:** Required for #5214 (`LicenseRef-MITNC-1.1` module licensing) so `nvidia_rs.ko` imports zero `EXPORT_SYMBOL_GPL` kernel symbols.
+- **Stock's likely reason:** Upstream Linux exports `hwmon_device_register_with_info` as `EXPORT_SYMBOL_GPL`.
+- **Suspect it when:** `lm-sensors` or `/sys/class/hwmon/` does not show a `nvidia_rs` hwmon node on a default non-GPL build.
+- **Code:** `kernel-open/nvidia/hwmon_adapter.c` (`stock divergence SD-5221`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_HWMON=1`).
