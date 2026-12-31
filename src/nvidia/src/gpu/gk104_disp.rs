@@ -4,10 +4,17 @@
 //! Offline clean-room `#![no_std]` module — nothing calls it yet, and Kepler
 //! runtime admission remains fail-closed (`-EOPNOTSUPP`).
 //!
-//! Follows MIT-licensed `nouveau` `subdev/i2c/auxg94.c`, `subdev/i2c/padg94.c`,
-//! and `engine/disp/gf119.c`. Reuses [`super::bar0_poll::read32_checked`] for
-//! control/status register reads and [`super::evo_pushbuf::irq_regs`] for shared
-//! EVO supervisor interrupt offsets.
+//! Follows NVIDIA's published PMGR DP AUX hardware register layout
+//! (`NVIDIA/open-gpu-doc` `manuals/turing/tu104/dev_pmgr.ref.txt`:
+//! `NV_PMGR_DP_AUXCTL` `CMDLEN` `7:0`, `ADDRESS_ONLY` `8:8`, `CMD` `15:12`,
+//! `TRANSACTREQ` `16:16`, `SEMA_REQUEST` `22:20`, `SEMA_GRANT` `26:24`,
+//! `RESET` `31:31`) and MIT-licensed `nouveau` `subdev/i2c/auxg94.c`,
+//! `subdev/i2c/padg94.c`, and `engine/disp/gf119.c` for GF119/GK104 base
+//! offsets (`0x0000_e4c0`, stride `0x50`). Closed-driver REA against the
+//! Kepler oracle (`470.256.02` `nv-kernel.o_binary`, since `580.178.04` has
+//! no Kepler HAL) is pending before any runtime wiring. Reuses
+//! [`super::bar0_poll::read32_checked`] for control/status register reads and
+//! [`super::evo_pushbuf::irq_regs`] for shared EVO supervisor interrupt offsets.
 
 use nv_rs_abi::NvStatus;
 
@@ -36,7 +43,10 @@ pub const GK104_AUX_HYBRID_PADCTL: u32 = 0x40;
 pub const GK104_AUX_HYBRID_SPARE: u32 = 0x4c;
 
 pub const GK104_AUX_CTL_TRANSACTREQ: u32 = 1 << 16;
-/// Zero-byte address-only AUX request bit (`nouveau` `auxg94.c`: `0x0000_0100`).
+/// Zero-byte address-only AUX request bit (`NV_PMGR_DP_AUXCTL_ADDRESS_ONLY`,
+/// bit `8:8` in NVIDIA `open-gpu-doc` `tu104/dev_pmgr.ref.txt`; identical
+/// `0x0000_0100` encoding in `nouveau` `auxg94.c`; pending R470 `470.256.02`
+/// closed-driver REA before runtime wiring).
 pub const GK104_AUX_CTL_ADDRESS_ONLY: u32 = 1 << 8;
 pub const GK104_AUX_CTL_RESET: u32 = 1 << 31;
 pub const GK104_AUX_STAT_HPD_PLUGGED: u32 = 1 << 28;
@@ -351,11 +361,18 @@ pub fn aux_dpcd_write(
 }
 
 /// Sends a zero-byte address-only I2C-over-AUX STOP (`DP_AUX_CMD_I2C_READ` with
-/// MOT cleared and `GK104_AUX_CTL_ADDRESS_ONLY` set, per `nouveau` `auxg94.c`)
-/// to terminate an open MOT transaction after an early error exit.
+/// MOT cleared and `GK104_AUX_CTL_ADDRESS_ONLY` set, matching VESA DP 1.2+
+/// I2C-over-AUX STOP, `NV_PMGR_DP_AUXCTL_ADDRESS_ONLY` bit `8:8`, and `nouveau`
+/// `auxg94.c`) to terminate an open MOT transaction after an early error exit.
 fn aux_i2c_stop(io: &mut impl RegisterIo, port: u8, addr: u32) -> Result<u32, NvStatus> {
     let b = aux_base(port);
-    aux_acquire(io, b)?;
+    // If the failing transfer left our own RM semaphore latched (e.g. a
+    // transient `aux_release` error) with no transaction in flight, reuse it
+    // directly so cleanup both sends the STOP and retries releasing RM ownership.
+    let cur = read32_checked(io, b + GK104_AUX_CTL)?;
+    if (cur & GK104_AUX_CTL_IDLE_MASK) != GK104_AUX_CTL_OWN_REPLY {
+        aux_acquire(io, b)?;
+    }
     let res = aux_request(io, b, DP_AUX_CMD_I2C_READ, addr, 0, &[], &mut []);
     let rel = aux_release(io, b);
     match res {
@@ -414,7 +431,7 @@ fn read_edid_block(
     block: &mut [u8; 128],
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
-    let _ = aux_xfer_ack_retry(
+    let res = aux_xfer_ack_retry(
         io,
         port,
         DP_AUX_CMD_I2C_WRITE_MOT,
@@ -422,8 +439,8 @@ fn read_edid_block(
         &[start_offset],
         &mut [],
         (16, &mut *delay_us),
-    )?;
-    let res = read_edid_block_body(io, port, block, delay_us);
+    )
+    .and_then(|_| read_edid_block_body(io, port, block, delay_us));
     if res.is_err() {
         // Best-effort I2C STOP (MOT=0 address-only) so the sink is not left
         // mid-transaction; preserve the original error regardless of cleanup.
@@ -703,6 +720,7 @@ mod tests {
         edid_off: usize,
         dpcd_addr: u32,
         last_cmd: u8,
+        last_address_only: bool,
         data_in: [u32; 4],
         padctl: u32,
         spare: u32,
@@ -729,6 +747,7 @@ mod tests {
                 edid_off: 0,
                 dpcd_addr: 0,
                 last_cmd: 0,
+                last_address_only: false,
                 data_in: [0; 4],
                 padctl: 0x2462,
                 spare: 1,
@@ -813,7 +832,8 @@ mod tests {
                 if (value & GK104_AUX_CTL_TRANSACTREQ) != 0 {
                     self.ctl_attempts += 1;
                     self.last_cmd = ((value >> 12) & 0xf) as u8;
-                    if (value & GK104_AUX_CTL_ADDRESS_ONLY) != 0 {
+                    self.last_address_only = (value & GK104_AUX_CTL_ADDRESS_ONLY) != 0;
+                    if self.last_address_only {
                         self.last_recv = 0;
                         return Ok(());
                     }
@@ -1005,6 +1025,36 @@ mod tests {
             Err(INVALID_DATA)
         );
         assert_eq!(regs.last_cmd, DP_AUX_CMD_I2C_READ);
+        assert!(regs.last_address_only);
+        assert_eq!(untouched, [0x5a; 256]);
+
+        // Opening MOT write ACKed whose release fails still sends address-only I2C STOP
+        // (reusing the held RM semaphore and releasing it) and preserves the error.
+        let mut regs = MockGk104Aux::new(edid);
+        regs.fail_ctl_read_at = Some(5);
+        let mut untouched = [0x5a; 256];
+        assert_eq!(
+            aux_read_edid(&mut regs, 1, &mut untouched, |_| {}),
+            Err(NvStatus(0x59))
+        );
+        assert_eq!(regs.last_cmd, DP_AUX_CMD_I2C_READ);
+        assert!(regs.last_address_only);
+        assert_eq!(regs.last_ctl_write & GK104_AUX_CTL_OWN_MASK, 0);
+        assert_eq!(untouched, [0x5a; 256]);
+
+        // Opening MOT write NACK exhaustion sends address-only I2C STOP and preserves
+        // INVALID_DATA.
+        let mut regs = MockGk104Aux::new(edid);
+        regs.stat = 0x0001_0000;
+        let mut nack_delays = 0u32;
+        let mut untouched = [0x5a; 256];
+        assert_eq!(
+            aux_read_edid(&mut regs, 1, &mut untouched, |us| nack_delays += us),
+            Err(INVALID_DATA)
+        );
+        assert_eq!(nack_delays, 15 * GK104_AUX_DEFER_DELAY_US);
+        assert_eq!(regs.last_cmd, DP_AUX_CMD_I2C_READ);
+        assert!(regs.last_address_only);
         assert_eq!(untouched, [0x5a; 256]);
     }
 }
