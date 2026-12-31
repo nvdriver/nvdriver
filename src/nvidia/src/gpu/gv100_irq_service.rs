@@ -2231,12 +2231,12 @@ impl StormGuardedServicer {
         res
     }
 
-    fn read_remaining_pmc(&self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
+    fn read_remaining_pmc(io: &mut impl RegisterIo, active_mask: u32) -> Result<u32, NvStatus> {
         let raw = io.read32(PMC_INTR_0)?;
         if is_pri_fault_word(raw) {
             return Err(NvStatus(0x40));
         }
-        Ok(raw & self.active_mask)
+        Ok(raw & active_mask)
     }
 
     fn evaluate_remaining_pfifo(
@@ -2274,7 +2274,11 @@ impl StormGuardedServicer {
             )?;
             *pfifo_drained = drained2;
             *pfifo_deferred_for_batch = deferred2;
-            *remaining = Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
+            *remaining = Self::tag_err(
+                Self::read_remaining_pmc(io, self.active_mask),
+                outcome,
+                self.active_mask,
+            )?;
         }
         Ok(())
     }
@@ -2545,14 +2549,22 @@ impl StormGuardedServicer {
             }
             // A queue-1 fault may have arrived since the first NISO read. Mask it
             // before deciding whether a different HUB source is still stuck.
-            if io.defer_replayable_fault_irq(None).is_err() {
-                *hub_io_failed = true;
-                return;
-            }
-            // A failed PMC reread leaves the previous assertion in place. Check the
-            // HUB latch itself before treating that assertion as a stuck source.
-            if let Ok(pmc) = io.read32(PMC_INTR_0)
-                && !is_pri_fault_word(pmc)
+            let replayable_masked = match io.defer_replayable_fault_irq(None) {
+                Ok(masked) => masked,
+                Err(_) => {
+                    *hub_io_failed = true;
+                    return;
+                }
+            };
+            // Confirm the earlier assertion once more if it may predate the mask.
+            // If both samples fail, the HUB latch can still establish a fresh fault.
+            let pmc = Self::read_remaining_pmc(io, active_mask);
+            let pmc = if replayable_masked && pmc.is_err() {
+                Self::read_remaining_pmc(io, active_mask)
+            } else {
+                pmc
+            };
+            if let Ok(pmc) = pmc
                 && (pmc & PMC_BIT_HUB) == 0
             {
                 *remaining &= !PMC_BIT_HUB;
@@ -2568,7 +2580,11 @@ impl StormGuardedServicer {
                 }
             }
         };
-        let mut remaining = Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
+        let mut remaining = Self::tag_err(
+            Self::read_remaining_pmc(io, self.active_mask),
+            outcome,
+            self.active_mask,
+        )?;
         let mut recheck_pfifo_err: Option<NvStatus> = None;
         loop {
             if recheck_pfifo_err.is_none()
@@ -2620,8 +2636,11 @@ impl StormGuardedServicer {
                         ever_drained_pgraph |= drained2;
                         pgraph_deferred_for_batch = deferred2;
                         pgraph_recheck_budget_ex = !drained2 && pgraph_budget == 0 && last_real_ex2;
-                        remaining =
-                            Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
+                        remaining = Self::tag_err(
+                            Self::read_remaining_pmc(io, self.active_mask),
+                            outcome,
+                            self.active_mask,
+                        )?;
                         continue;
                     }
                 }
@@ -6540,6 +6559,64 @@ mod tests {
                     assert_eq!(second.stuck_mask, 0);
                     assert_eq!(io.gpu.get(MMU_FAULT_STATUS) & MMU_FAULT_STATUS_VALID, 0);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn late_replayable_hub_fault_gets_one_confirmation_after_failed_pmc_reread() {
+        struct LateReplayableGpu {
+            gpu: FakeGpu,
+            samples: std::collections::VecDeque<Result<u32, NvStatus>>,
+            masked: bool,
+        }
+        impl RegisterIo for LateReplayableGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PMC_INTR_0 {
+                    assert_eq!(self.masked, self.samples.len() < 3);
+                    return self.samples.pop_front().expect("unexpected PMC read");
+                }
+                self.gpu.read32(offset)
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.gpu.write32(offset, value)
+            }
+
+            fn defer_replayable_fault_irq(
+                &mut self,
+                hub_status: Option<u32>,
+            ) -> Result<bool, NvStatus> {
+                if let Some(status) = hub_status {
+                    assert_eq!(status, 0);
+                    return Ok(false);
+                }
+                assert_eq!(self.samples.len(), 2);
+                assert!(!self.masked);
+                self.masked = true;
+                Ok(true)
+            }
+        }
+
+        for unavailable in [Err(NvStatus(0x40)), Ok(0xbad0_0000)] {
+            for (confirmation, stuck) in [
+                (Ok(0), 0),
+                (unavailable, PMC_BIT_HUB),
+                (Ok(PMC_BIT_HUB), PMC_BIT_HUB),
+            ] {
+                let mut io = LateReplayableGpu {
+                    gpu: FakeGpu::new(),
+                    samples: [Ok(PMC_BIT_HUB), unavailable, confirmation].into(),
+                    masked: false,
+                };
+                let mut svc = StormGuardedServicer::new(GV100_LIVE_IRQ_MASK);
+                let outcome = svc.thread_service(&mut io).unwrap();
+                assert!(io.masked);
+                assert!(io.samples.is_empty());
+                assert!(outcome.non_replayable_mmu_fault.is_none());
+                assert_eq!(outcome.stuck_mask, stuck);
+                assert_eq!(outcome.rearmed_mask, GV100_LIVE_IRQ_MASK & !stuck);
+                assert_eq!(io.gpu.get(PMC_INTR_EN_0), outcome.rearmed_mask);
             }
         }
     }
