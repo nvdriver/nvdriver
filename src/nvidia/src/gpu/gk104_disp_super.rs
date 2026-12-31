@@ -62,9 +62,11 @@ fn record_err(dst: &mut Result<(), NvStatus>, res: Result<(), NvStatus>) {
     }
 }
 
-/// Acknowledges a supervisor interrupt in `NV_PDISP_DSI_RM_INTR_SV` (`0x6100ac`),
-/// W1C-clearing any non-SV bits as `gf119_disp_intr` does, and returns the pending
-/// stop mask (`SV1 | SV2 | SV3`, bits `2:0`).
+/// Acknowledges the lowest pending supervisor stop in `NV_PDISP_DSI_RM_INTR_SV`
+/// (`0x6100ac`), W1C-clearing any non-SV bits as `gf119_disp_intr` does, and
+/// returns that single stop bit (`SV1`, `SV2`, or `SV3`) or `0`. Any higher
+/// simultaneously pending SV stop bits remain latched in hardware for the next
+/// interrupt pass so [`run_supervisor`] never drops a stop.
 pub fn ack_supervisor_irq(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     let dispatch = read32_checked(io, irq_regs::NV_PDISP_DSI_RM_INTR_DISPATCH)?;
     if (dispatch & irq_regs::DISPATCH_SV_BIT) == 0 {
@@ -78,10 +80,11 @@ pub fn ack_supervisor_irq(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     if other != 0 {
         io.write32(irq_regs::NV_PDISP_DSI_RM_INTR_SV, other)?;
     }
-    if pending != 0 {
-        io.write32(irq_regs::NV_PDISP_DSI_RM_INTR_SV, pending)?;
+    let stop = pending & pending.wrapping_neg();
+    if stop != 0 {
+        io.write32(irq_regs::NV_PDISP_DSI_RM_INTR_SV, stop)?;
     }
-    Ok(pending)
+    Ok(stop)
 }
 
 /// Pixel clock of `head` in the assembled state, in kHz (`0` when off).
@@ -116,6 +119,22 @@ pub fn sor_control(
         heads: (ctrl & 0xf) as u8,
         protocol: ((ctrl >> 8) & 0xf) as u8,
     })
+}
+
+fn for_changed_heads<I: RegisterIo>(
+    io: &mut I,
+    changes: &[u32; HEADS as usize],
+    result: &mut Result<(), NvStatus>,
+    mut f: impl FnMut(&mut I, u8, u32) -> Result<(), NvStatus>,
+) {
+    for head in 0..HEADS {
+        if (changes[usize::from(head)] & HEAD_OUTPUT_CHANGE) != 0 {
+            match assembled_pixel_khz(io, head) {
+                Ok(khz) => record_err(result, f(io, head, khz)),
+                Err(err) => record_err(result, Err(err)),
+            }
+        }
+    }
 }
 
 /// Handles the lowest pending stop in `pending` (`SV1`/`SV2`/`SV3`), then releases the engine.
@@ -168,23 +187,19 @@ pub fn run_supervisor<I: RegisterIo>(
                     }
                 }
             }
-            for head in 0..HEADS {
-                if (changes[usize::from(head)] & HEAD_OUTPUT_CHANGE) != 0 {
-                    match assembled_pixel_khz(io, head) {
-                        Ok(khz) => record_err(&mut result, steps.attach(io, head, khz)),
-                        Err(err) => record_err(&mut result, Err(err)),
-                    }
-                }
-            }
+            for_changed_heads(
+                io,
+                &changes,
+                &mut result,
+                |io, head, khz| steps.attach(io, head, khz),
+            );
         } else if (pending & irq_regs::SV_INTR_SV3) != 0 {
-            for head in 0..HEADS {
-                if (changes[usize::from(head)] & HEAD_OUTPUT_CHANGE) != 0 {
-                    match assembled_pixel_khz(io, head) {
-                        Ok(khz) => record_err(&mut result, steps.finish(io, head, khz)),
-                        Err(err) => record_err(&mut result, Err(err)),
-                    }
-                }
-            }
+            for_changed_heads(
+                io,
+                &changes,
+                &mut result,
+                |io, head, khz| steps.finish(io, head, khz),
+            );
         }
     }
 
@@ -215,12 +230,12 @@ pub fn set_sor_dp_clock(io: &mut impl RegisterIo, sor: u8) -> Result<(), NvStatu
 }
 
 /// DisplayPort watermark (`nv50_disp_super_2_2_dp` with the GF119 transfer unit
-/// of 64). `lanes` and `link_bw` (DPCD code, e.g. `0x06`, `0x0a`, `0x14`) come
-/// from link training. Returns `None` when inputs are invalid or the link cannot
-/// carry the mode.
+/// of 64). `lanes` (valid DisplayPort counts: `1`, `2`, or `4`) and `link_bw`
+/// (DPCD code, e.g. `0x06`, `0x0a`, `0x14`) come from link training. Returns
+/// `None` when inputs are invalid or the link cannot carry the mode.
 pub fn dp_watermark(khz: u32, bits_per_pixel: u32, lanes: u8, link_bw: u8) -> Option<u32> {
     const SYMBOL: u128 = 100_000;
-    if khz == 0 || bits_per_pixel == 0 || lanes == 0 || link_bw == 0 {
+    if khz == 0 || bits_per_pixel == 0 || !matches!(lanes, 1 | 2 | 4) || link_bw == 0 {
         return None;
     }
     let link_kbps = u128::from(link_bw) * 27_000;
@@ -298,6 +313,9 @@ mod tests {
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             self.writes[self.count] = (offset, value);
             self.count += 1;
+            if offset == irq_regs::NV_PDISP_DSI_RM_INTR_SV {
+                self.status &= !value;
+            }
             Ok(())
         }
     }
@@ -362,6 +380,37 @@ mod tests {
             [
                 (irq_regs::NV_PDISP_DSI_RM_INTR_SV, 0x100),
                 (irq_regs::NV_PDISP_DSI_RM_INTR_SV, 0x2),
+            ]
+        );
+    }
+
+    #[test]
+    fn combined_pending_stops_ack_one_at_a_time_without_dropping_sv2() {
+        let mut io = Mock::new();
+        io.dispatch = irq_regs::DISPATCH_SV_BIT;
+        io.status = 0x103;
+        io.changes[0] = HEAD_OUTPUT_CHANGE | HEAD_CLOCK_CHANGE;
+        let mut steps = Steps::default();
+
+        // First pass acknowledges non-SV bits and SV1 only, leaving SV2 latched.
+        let stop1 = ack_supervisor_irq(&mut io).unwrap();
+        assert_eq!(stop1, irq_regs::SV_INTR_SV1);
+        assert_eq!(io.status, irq_regs::SV_INTR_SV2);
+        assert_eq!(run_supervisor(&mut io, stop1, &mut steps), Ok(()));
+
+        // Second pass acknowledges and executes SV2.
+        let stop2 = ack_supervisor_irq(&mut io).unwrap();
+        assert_eq!(stop2, irq_regs::SV_INTR_SV2);
+        assert_eq!(io.status, 0);
+        assert_eq!(run_supervisor(&mut io, stop2, &mut steps), Ok(()));
+
+        assert_eq!(
+            &steps.calls[..steps.count],
+            [
+                (b'd', 0, 1),
+                (b'd', 0, 2),
+                (b'c', 0, 154_000),
+                (b'a', 0, 154_000),
             ]
         );
     }
@@ -502,6 +551,7 @@ mod tests {
         assert_eq!(dp_watermark(154_000, 24, 4, 0x0a), Some(21));
         assert_eq!(dp_watermark(154_000, 24, 1, 0x06), None);
         assert_eq!(dp_watermark(154_000, 24, 0, 0x0a), None);
+        assert_eq!(dp_watermark(154_000, 24, 3, 0x0a), None);
         assert_eq!(dp_watermark(154_000, 0, 4, 0x0a), None);
         assert_eq!(dp_watermark(u32::MAX, u32::MAX, 1, 0x06), None);
         // 216_000 kHz at 24 bpp exactly fills 4 lanes at 0x06; 216_001 does not.
