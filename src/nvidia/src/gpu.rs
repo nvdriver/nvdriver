@@ -92,6 +92,7 @@ pub mod firmware_unpack;
 pub mod fsp;
 pub mod ga10x_gsp;
 pub mod gddr5x_timings;
+pub mod gk104_vpll;
 pub mod gm107_clock;
 pub mod gm107_clock_gating;
 pub mod gm107_gddr5_timings;
