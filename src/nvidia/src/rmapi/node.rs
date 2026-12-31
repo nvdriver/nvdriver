@@ -2103,12 +2103,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         || (!channel.internal_userd && channel.userd == 0)
                         || (channel.internal_userd
                             && self.gpus.facts(channel.gpu).is_some_and(|gpu| {
-                                crate::gpu::legacy_hal::fifo::arch_supports_pascal_userd_bar1(
-                                    gpu.arch(),
-                                )
+                                crate::gpu::legacy_hal::fifo::arch_has_bar1_userd_pool(gpu.arch())
                             }))
                     {
-                        // Internal Pascal USERD on GP100/GP104/GP106/GP107 requires the driver-owned
+                        // Internal USERD on GM107/GP100/GP104/GP106/GP107 requires the driver-owned
                         // BAR1 pool (`pascal_bar1_userd`). Caller-owned contiguous video USERD
                         // (`!channel.internal_userd`) proceeds through object extent validation
                         // to `os.map_video_with_cookie`, which maps through BAR1 when BAR1

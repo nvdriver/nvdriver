@@ -3874,20 +3874,16 @@ impl<A: RmAlloc> Table<A> {
             if userd_memory == 0 {
                 if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
                     let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                    let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
-                        match engine.pascal_userd_slot(request.gpu, id) {
-                            Ok(Some(slot)) => {
-                                pascal_bar1_userd = true;
-                                slot
-                            }
-                            Ok(None) => (slot_off, slot_off),
-                            Err(error) => {
-                                cleanup_rm_group(self, engine);
-                                return error;
-                            }
+                    let (base, userd) = match engine.pascal_userd_slot(request.gpu, id) {
+                        Ok(Some(slot)) => {
+                            pascal_bar1_userd = true;
+                            slot
                         }
-                    } else {
-                        (slot_off, slot_off)
+                        Ok(None) => (slot_off, slot_off),
+                        Err(error) => {
+                            cleanup_rm_group(self, engine);
+                            return error;
+                        }
                     };
                     (base, userd, Aperture::Video, 0, 0, None)
                 } else {

@@ -5791,6 +5791,134 @@ impl VbiosPowerTopology {
         let channel = usize::from(self.hdr_idx[0]);
         (channel < 32 && self.masks[0] >> channel & 1 != 0).then_some(channel)
     }
+
+    /// The power of a channel in mW, as the PMU firmware of stock 580.178.04 makes it on GM107
+    /// (`0x13b67`). `input` gives the power in mW of one input of a power device (`device`,
+    /// `provider`). `None`: the row or an input of it is not one that this function knows.
+    ///
+    /// - A sensor row (type 3) is one input.
+    /// - A sum row (type 1) adds sensor rows, each times the factor of its relationship.
+    ///
+    /// Then the slope (20.12, rounded to nearest) and the signed offset in mW of the row apply, and
+    /// a result below 0 is 0. Rows with a second pair of slope and offset, which is for the current,
+    /// are refused. So is a table 2.0: its rows were not checked, and its offset may be a current.
+    pub fn channel_power_mw(
+        &self,
+        channel: usize,
+        input: impl Fn(u8, u8) -> Option<u32>,
+    ) -> Option<u32> {
+        // Only a table 2.0 sets this word.
+        if self.hdr_words[2] != 0 {
+            return None;
+        }
+        match self.linear_row(channel)? {
+            (3, row) => row.sensor(&input),
+            (1, row) => {
+                let (first, last) = row.pair;
+                let mut sum = 0i64;
+                for i in usize::from(first)..=usize::from(last) {
+                    let &[kind, source] = self.rel_meta.get(i)?;
+                    if self.masks[2] >> i & 1 == 0 || kind != 0 {
+                        return None;
+                    }
+                    let (3, sensor) = self.linear_row(usize::from(source))? else {
+                        return None;
+                    };
+                    let power = i64::from(sensor.sensor(&input)?);
+                    let factor = i64::from(self.rel_param0[i] as i32);
+                    sum = sum.checked_add(times_20_12(power, factor)?)?;
+                }
+                (first <= last).then(|| row.corrected(sum))?
+            }
+            _ => None,
+        }
+    }
+
+    /// The type and the values of a channel's row, when only its first slope and offset are in use.
+    fn linear_row(&self, channel: usize) -> Option<(u8, LinearRow)> {
+        let (&[kind, _, mode], &[_, slope, offset, slope2, offset2, pair, _]) =
+            (self.ch_meta.get(channel)?, self.ch_words.get(channel)?);
+        let linear = mode == 0 && slope2 == 0x1000 && offset2 == 0;
+        (self.masks[0] >> channel & 1 != 0 && linear).then_some((
+            kind,
+            LinearRow {
+                slope,
+                offset: offset as i32,
+                pair: (pair as u8, (pair >> 8) as u8),
+            },
+        ))
+    }
+}
+
+/// `value` times a factor with 12 fraction bits, rounded to nearest.
+fn times_20_12(value: i64, factor: i64) -> Option<i64> {
+    Some(value.checked_mul(factor)?.checked_add(0x800)? >> 12)
+}
+
+/// A channel row of [`VbiosPowerTopology`]: `pair` is the power device and its input of a sensor row,
+/// and the first and last relationship of a sum row.
+struct LinearRow {
+    slope: u32,
+    offset: i32,
+    pair: (u8, u8),
+}
+
+impl LinearRow {
+    fn sensor(&self, input: &impl Fn(u8, u8) -> Option<u32>) -> Option<u32> {
+        self.corrected(i64::from(input(self.pair.0, self.pair.1)?))
+    }
+
+    fn corrected(&self, power: i64) -> Option<u32> {
+        let power = times_20_12(power, i64::from(self.slope))?.checked_add(self.offset.into())?;
+        u32::try_from(power.max(0)).ok()
+    }
+}
+
+/// The inputs of the board's INA3221 in mW; `None` for an input without a shunt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerInputs {
+    /// Index of the monitor in the VBIOS Power Sensors Table, which the topology rows name.
+    pub device: u8,
+    pub mw: [Option<u32>; 3],
+}
+
+impl PowerInputs {
+    fn get(&self, device: u8, provider: u8) -> Option<u32> {
+        (device == self.device).then_some(())?;
+        *self.mw.get(usize::from(provider))?
+    }
+}
+
+/// One reading of the board power, with the inputs that it was made from when they are known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardPower {
+    pub mw: u32,
+    pub inputs: Option<PowerInputs>,
+}
+
+impl From<u32> for BoardPower {
+    fn from(mw: u32) -> Self {
+        Self { mw, inputs: None }
+    }
+}
+
+impl BoardPower {
+    /// The power of the board's channel of `topology`, or `total_mw` when the table does not give it.
+    pub fn from_inputs(
+        total_mw: u32,
+        inputs: PowerInputs,
+        topology: Option<&VbiosPowerTopology>,
+    ) -> Self {
+        let board = topology.and_then(|t| {
+            t.channel_power_mw(t.power_channel()?, |device, input| {
+                inputs.get(device, input)
+            })
+        });
+        Self {
+            mw: board.unwrap_or(total_mw),
+            inputs: Some(inputs),
+        }
+    }
 }
 
 /// Resets a `VbiosPowerTopology` record field-by-field without emitting `memset`.
@@ -6135,7 +6263,10 @@ pub fn pmgr_pwr_monitor_status_for_gpu(
         PWR_MONITOR_TEMPLATE_ENERGY_MJ
     };
     with_power_topology(gpu, |topology| match topology {
-        Some(t) => pmgr_pwr_monitor_status_with_topology(t, gpu.live_power_mw, energy_mj, params),
+        Some(t) => {
+            let inputs = gpu.live_power_inputs.as_ref();
+            pmgr_pwr_monitor_status_with_topology(t, gpu.live_power_mw, inputs, energy_mj, params)
+        }
         None => {
             let st = pmgr_pwr_monitor_status_with_energy(gpu.live_power_mw, energy_mj, params);
             if params.len() >= LEN_PMGR_PWR_MONITOR_GET_STATUS
@@ -6150,12 +6281,13 @@ pub fn pmgr_pwr_monitor_status_for_gpu(
 
 /// 0x2080a613 on the channels of a decoded Power Topology Table. Stock 580.178.04 (`_nv051683rm`)
 /// gives each channel two equal records of power, current, voltage and energy, at `+0x10` and `+0x24`
-/// from `0x204 * channel`, and at `+8` the power of the board's channel. nvdriver has only the power of
-/// the board, so the other channels stay 0 (stock divergence SD-268).
+/// from `0x204 * channel`, and at `+8` the power of the board's channel. The other channels have a power
+/// when `inputs` and the table give one, and are 0 otherwise (stock divergence SD-268).
 #[inline(never)]
 fn pmgr_pwr_monitor_status_with_topology(
     topology: &VbiosPowerTopology,
     power_mw: u32,
+    inputs: Option<&PowerInputs>,
     energy_mj: u64,
     params: &mut [u8],
 ) -> NvStatus {
@@ -6168,6 +6300,15 @@ fn pmgr_pwr_monitor_status_with_topology(
         return status::NOT_SUPPORTED;
     }
     put(params, 0x08, power_mw);
+    if let Some(inputs) = inputs {
+        for channel in 0..32 {
+            let power =
+                topology.channel_power_mw(channel, |device, input| inputs.get(device, input));
+            for record in [0x10, 0x24] {
+                put(params, record + 0x204 * channel, power.unwrap_or(0));
+            }
+        }
+    }
     if let Some(channel) = topology.power_channel() {
         for record in [0x10, 0x24] {
             let at = record + 0x204 * channel;
@@ -12835,6 +12976,8 @@ fn prom_pwr_policy_index(
 /// (`1/256 mOhm`, e.g., `0x0500` = `5.0 mOhm`, `0x0100` = `1.0 mOhm`, `0` = disabled).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosIna3221 {
+    /// Index of the monitor in the Power Sensors Table.
+    pub device: u8,
     pub port: u8,
     pub addr_7bit: u8,
     pub shunts_fxp8_8: [u16; 3],
@@ -14133,6 +14276,7 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
             let has_nonzero = shunts_fxp8_8.iter().any(|&s| s > 0);
             if valid && has_nonzero {
                 return Some(VbiosIna3221 {
+                    device: (idx - 1) as u8,
                     port,
                     addr_7bit,
                     shunts_fxp8_8,
@@ -20091,6 +20235,7 @@ pub(crate) mod tests {
         assert_eq!(
             read_prom_vbios_ina3221(prom_reader(&prom)),
             Some(VbiosIna3221 {
+                device: 0,
                 port: 2,
                 addr_7bit: 0x40,
                 shunts_fxp8_8: [0x0500, 0x0500, 0x0500],
@@ -20106,6 +20251,7 @@ pub(crate) mod tests {
         assert_eq!(
             read_prom_vbios_ina3221(prom_reader(&prom)),
             Some(VbiosIna3221 {
+                device: 0,
                 port: 2,
                 addr_7bit: 0x40,
                 shunts_fxp8_8: [0x0500, 0x0500, 0x0500],
@@ -20118,6 +20264,7 @@ pub(crate) mod tests {
         assert_eq!(
             read_prom_vbios_ina3221(prom_reader(&prom)),
             Some(VbiosIna3221 {
+                device: 0,
                 port: 1,
                 addr_7bit: 0x40,
                 shunts_fxp8_8: [0x0500, 0x0500, 0x0500],
@@ -20148,6 +20295,7 @@ pub(crate) mod tests {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ]);
         let m10 = Some(VbiosIna3221 {
+            device: 0,
             port: 2,
             addr_7bit: 0x40,
             shunts_fxp8_8: [0x0a00, 0x0a00, 0x0500],
@@ -23237,6 +23385,138 @@ pub(crate) mod tests {
             status::INVALID_PARAM_STRUCT
         );
         assert!(short.iter().all(|&byte| byte == 0xa5));
+    }
+
+    /// The Power Topology Table 1.0 of a Tesla M10 (GM107, `10de:13bd`): two inputs of an INA3221, the
+    /// board as their sum plus 6 W, and a rail as 0.8 of the first input.
+    fn m10_topology() -> &'static VbiosPowerTopology {
+        use crate::le::idx::copy;
+        #[rustfmt::skip]
+        let rows: [[u8; 18]; 4] = [
+            [1, 0xf6, 0x00, 0x1b, 0xb7, 0, 0x4a, 0x10, 0, 0, 0x34, 0xfe, 0xff, 0xff, 0, 0, 0, 0],
+            [1, 0xf9, 0x00, 0x1b, 0xb7, 0, 0x4e, 0x10, 0, 0, 0x34, 0xfe, 0xff, 0xff, 0, 1, 0, 0],
+            [2, 0xf5, 0x00, 0x1b, 0xb7, 0, 0x00, 0x10, 0, 0, 0x70, 0x17, 0, 0, 0, 1, 0, 0],
+            [2, 0x01, 0x90, 0x05, 0x10, 0, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0],
+        ];
+        let relationships = [
+            [1, 0, 0, 0x10, 0, 0],
+            [1, 1, 0, 0x10, 0, 0],
+            [1, 0, 0xcd, 0x0c, 0, 0],
+        ];
+        let mut rom = gm107_topology_rom();
+        rom[0x406..0x406 + 15 * 18 + 6 * 6].fill(0);
+        copy(&mut rom[0x406..][..72], rows.as_flattened());
+        copy(
+            &mut rom[0x406 + 15 * 18..][..18],
+            relationships.as_flattened(),
+        );
+        topology_of(&rom).unwrap()
+    }
+
+    fn m10_inputs(first: u32, second: u32) -> PowerInputs {
+        PowerInputs {
+            device: 0,
+            mw: [Some(first), Some(second), Some(0)],
+        }
+    }
+
+    fn channels(t: &VbiosPowerTopology, inputs: PowerInputs) -> [Option<u32>; 5] {
+        core::array::from_fn(|channel| t.channel_power_mw(channel, |d, p| inputs.get(d, p)))
+    }
+
+    /// Replies of stock 580.196.07 to `0x2080a613` on eight dies of two Tesla M10, in P0 and in P8.
+    #[test]
+    fn a_tesla_m10_makes_its_board_power_from_two_inputs_as_stock_does() {
+        let mut sums = *m10_topology();
+        for channel in [0, 1] {
+            (sums.ch_words[channel][1], sums.ch_words[channel][2]) = (0x1000, 0);
+        }
+        for [first, second, board, rail] in [
+            [4157, 6642, 16799, 3326],
+            [3860, 6647, 16507, 3088],
+            [4360, 6751, 17111, 3488],
+            [1532, 935, 8467, 1226],
+            [1483, 886, 8369, 1186],
+            [1285, 937, 8222, 1028],
+        ] {
+            let inputs = m10_inputs(first, second);
+            let expected = [first, second, board, rail].map(Some);
+            assert_eq!(channels(&sums, inputs)[..4], expected);
+        }
+
+        // 40 and 28 steps of 4 mA at the bus voltage of the card in P8. Stock had 1530 to 1532 mW and
+        // 934 to 935 mW there.
+        let inputs = m10_inputs(1956, 1368);
+        let expected = [Some(1531), Some(934), Some(8465), Some(1225), None];
+        assert_eq!(channels(m10_topology(), inputs), expected);
+        let power = BoardPower::from_inputs(1956 + 1368, inputs, Some(m10_topology()));
+        assert_eq!((power.mw, power.inputs), (8465, Some(inputs)));
+    }
+
+    #[test]
+    fn a_channel_below_its_offset_has_no_power() {
+        let expected = [Some(0), Some(0), Some(6000), Some(0), None];
+        assert_eq!(channels(m10_topology(), m10_inputs(100, 0)), expected);
+    }
+
+    #[test]
+    fn a_table_with_an_unknown_row_or_input_leaves_the_sum_of_the_inputs() {
+        let inputs = m10_inputs(1956, 1368);
+        let board =
+            |t: &VbiosPowerTopology, inputs| BoardPower::from_inputs(3324, inputs, Some(t)).mw;
+        assert_eq!(board(m10_topology(), inputs), 8465);
+        assert_eq!(BoardPower::from_inputs(3324, inputs, None).mw, 3324);
+        for change in [
+            (|t| t.ch_meta[1][0] = 2) as fn(&mut VbiosPowerTopology),
+            |t| t.ch_meta[1][2] = 1,
+            |t| t.ch_words[1][3] = 0x1001,
+            |t| t.ch_words[2][4] = 1,
+            |t| t.ch_words[2][5] = 0x0001,
+            |t| t.ch_words[2][5] = 0x2000,
+            |t| t.ch_words[1][5] = 0x0300,
+            |t| t.rel_meta[1][0] = 1,
+            |t| t.rel_meta[1][1] = 2,
+            |t| t.rel_meta[1][1] = 32,
+            |t| t.masks[2] &= !2,
+            |t| t.masks[0] &= !2,
+            |t| t.hdr_idx[0] = 0xff,
+            |t| t.hdr_words[2] = 100, // a table 2.0
+        ] {
+            let mut table = *m10_topology();
+            change(&mut table);
+            assert_eq!(board(&table, inputs), 3324);
+        }
+        assert_eq!(
+            board(
+                m10_topology(),
+                PowerInputs {
+                    device: 1,
+                    ..inputs
+                }
+            ),
+            3324
+        );
+        let mut open = inputs;
+        open.mw[1] = None;
+        assert_eq!(board(m10_topology(), open), 3324);
+    }
+
+    #[test]
+    fn the_monitor_reply_has_the_power_of_each_known_channel() {
+        let mut facts = power_facts((0x1170_00a2, 0x13bd), Some(m10_topology()));
+        let inputs = m10_inputs(1956, 1368);
+        (facts.live_power_mw, facts.live_power_inputs) = (8465, Some(inputs));
+        let mut reply = std::vec![0xa5; 16916];
+        assert_eq!(
+            pmgr_pwr_monitor_status_for_gpu(&facts, &mut reply),
+            status::OK
+        );
+        #[rustfmt::skip]
+        let expected = [
+            (0x04, 0xf), (0x08, 8465), (0x10, 1531), (0x24, 1531), (0x214, 934), (0x228, 934),
+            (0x418, 8465), (0x42c, 8465), (0x61c, 1225), (0x630, 1225),
+        ];
+        assert_eq!(nonzero_words(&reply), expected);
     }
 
     /// The requests of NVML 580.178.04, each made from the reply before: the mask of the info reply is

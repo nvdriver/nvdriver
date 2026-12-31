@@ -338,3 +338,110 @@ with_dma_retention_lock() (
     acquire_dma_retention_lock "" || return 1
     if ( "$@" ) 8<&-; then return 0; else return "$?"; fi
 )
+
+exchange_module_directories() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    source=$1 destination=$2; shift 2
+    "$@" python3 - "$source" "$destination" <<'PYTHON'
+import ctypes, os, stat, sys
+source, destination = map(os.fsencode, sys.argv[1:])
+if not stat.S_ISDIR(os.lstat(source).st_mode):
+    raise NotADirectoryError(source)
+if os.path.lexists(destination):
+    if not stat.S_ISDIR(os.lstat(destination).st_mode):
+        raise NotADirectoryError(destination)
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    libc.renameat2.restype = ctypes.c_int
+    if libc.renameat2(-100, source, -100, destination, 2) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"could not exchange installed module directories: {os.strerror(err)}")
+else:
+    os.rename(source, destination)
+PYTHON
+)
+
+copy_module_image() (
+    [ "$#" -eq 2 ] && [ -f "$1" ] && [ -n "$2" ] && [ ! -d "$2" ] || return 1
+    [ ! -e "$2" ] || [ "$(stat -L -c '%d:%i' -- "$1")" != "$(stat -L -c '%d:%i' -- "$2")" ] || return 1
+    tmp=$(mktemp -- "$(dirname -- "$2")/.copy_module_image.XXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    case "$1" in
+        *.ko.gz)  gzip -dc -- "$1" > "$tmp" || return 1 ;;
+        *.ko.xz)  xz -dc -- "$1" > "$tmp" || return 1 ;;
+        *.ko.zst) zstd -dc -- "$1" > "$tmp" || return 1 ;;
+        *)        cp -f -- "$1" "$tmp" || return 1 ;;
+    esac
+    chmod 0644 -- "$tmp" && mv -fT -- "$tmp" "$2"
+)
+
+module_matches_build_id() (
+    [ "$#" -eq 2 ] && [ -f "$1" ] && [ -r "$1" ] && [ -r "$2" ] && [ ! -d "$2" ] || return 2
+    work=$(mktemp -d) || return 2
+    trap 'rm -rf -- "$work"' EXIT
+    module=$1
+    case "$module" in
+        *.ko.gz|*.ko.xz|*.ko.zst) copy_module_image "$module" "$work/module.ko" || return 2; module=$work/module.ko ;;
+    esac
+    objcopy --only-section=.note.gnu.build-id -O binary -- "$module" "$work/note" || return 2
+    [ -s "$work/note" ] || return 2
+    cmp -s -- "$work/note" "$2"
+)
+
+_is_valid_module_name() { case "${1:-}" in ''|.|..|*[!_[:alnum:].-]*) return 1 ;; esac; }
+
+running_module_matches_build() {
+    [ "$#" -eq 2 ] && [ -n "$2" ] && _is_valid_module_name "$1" || return 2
+    require_loaded_module_build_id "$1" || return 2
+    module_matches_build_id "$2" "$nvdriver_sysfs_module_root/$1/notes/.note.gnu.build-id"
+}
+
+dma_retention_pair_member() (
+    [ "$#" -eq 2 ] && [ -n "$1" ] && [ -d "$1" ] && _is_valid_module_name "$2" || return 1
+    dir=$1 name=$2
+    case "$dir" in /*) ;; *) dir=./$dir ;; esac
+    module=$(find -H "$dir" -mindepth 1 -maxdepth 1 \
+        \( -name "$name.ko" -o -name "$name.ko.gz" -o -name "$name.ko.xz" -o -name "$name.ko.zst" \) -print) || return 1
+    case "$module" in ''|*'
+'*) echo "Expected one installed $name module in $dir." >&2; return 1 ;; esac
+    [ ! -L "$module" ] && [ -f "$module" ] || { echo "Expected one installed $name module in $dir." >&2; return 1; }
+    printf '%s\n' "$module"
+)
+
+dma_retention_pair_hashes() (
+    [ "$#" -ge 1 ] && [ "$#" -le 3 ] && [ -n "$1" ] || exit 1
+    dir=$1 core=${2:-nvidia_rs.ko} retention=${3:-nvidia_rs_dma_retention.ko}
+    case "$dir" in /*) ;; *) dir=./$dir ;; esac
+    CDPATH='' cd -P -- "$dir" || exit 1
+    for f in "$core" "$retention"; do
+        case "$f" in ''|.|..|*/*) exit 1 ;; esac
+        [ ! -L "$f" ] && [ -f "$f" ] || exit 1
+    done
+    sha256sum -- "$core" "$retention"
+)
+
+record_dma_retention_install() (
+    [ "$#" -ge 1 ] && [ -n "$1" ] || return 1
+    entry_dir=$1; shift
+    "$@" install -D -T -m 0644 -- /dev/null "$entry_dir/dma-retention-install.paired"
+)
+
+insmod_with_supported_nvdriver_args() (
+    [ "$#" -ge 1 ] && [ -n "$1" ] || return 1
+    module=$1; shift
+    if [ "$#" -eq 0 ]; then insmod "$module"; return; fi
+    parameters=$(modinfo -p -- "$module") || return 1
+    compat=0
+    if printf '%s\n' "$parameters" | tr '-' '_' | grep -q '^uvm_sysfs_compat:'; then compat=1; fi
+    for arg do
+        shift
+        arg_name=$(printf '%s\n' "${arg%%=*}" | tr '-' '_')
+        [ "$arg_name" != uvm_sysfs_compat ] || [ "$compat" = 1 ] || continue
+        case "$arg" in
+            *=\"*\") ;;
+            *=*[[:space:]]*) arg="${arg%%=*}=\"${arg#*=}\"" ;;
+        esac
+        set -- "$@" "$arg"
+    done
+    insmod "$module" "$@"
+)
