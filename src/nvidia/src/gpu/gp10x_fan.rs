@@ -67,7 +67,7 @@ const PWM_SOURCE_SCI_FAN: u32 = 0x0a;
 const SCI_FAN_CLOCK_HZ: u32 = 27_000_000;
 const COOLER_SCALING_UNITY_SFXP4_12: u16 = 0x1000;
 
-/// Diagnostic code emitted via `io.note(0x4c47_0220, reason as u32)` on clean refusal.
+/// Reason for a clean refusal, returned as `Err`. Callers that record it store `reason as u32`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum FanRefusal {
@@ -250,6 +250,7 @@ impl FanTables {
 
         // Gate unexercised or ambiguous cooler fields to the traced card's values so boards
         // with unmapped flags, non-unity scaling, or non-100% maxFanPwm refuse cleanly.
+        // Stock accepts these boards; we refuse them (stock divergence SD-5281).
         let flags0 = row[1];
         let pwm_min_pct = row[2];
         let pwm_max_pct = row[3];
@@ -382,6 +383,7 @@ impl FanTables {
 
         // Unexercised fan-stop fields (`+0x21..+0x30`, `+0x32..+0x34`) and power topology index:
         // refuse cleanly rather than guessing bit layouts for semi-passive boards.
+        // Stock accepts these boards; we refuse them (stock divergence SD-5281).
         if row[0x21..0x31].iter().any(|&b| b != 0)
             || fan_stop_power_topology_idx != u8::MAX
             || row[0x32..0x35].iter().any(|&b| b != 0)
