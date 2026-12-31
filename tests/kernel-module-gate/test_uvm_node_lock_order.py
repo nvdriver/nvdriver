@@ -3571,6 +3571,9 @@ int main(void) {
 #include <stdlib.h>
 #include <string.h>
 
+/* Opt-in: the mm reference counts this harness checks exist only with the GPL mm helpers. */
+#define NV_RS_GPL_MM_REF
+
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef int32_t s32;

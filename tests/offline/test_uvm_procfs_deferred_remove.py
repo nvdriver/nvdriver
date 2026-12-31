@@ -214,9 +214,14 @@ static void flush_work(struct work_struct *work)
     pthread_mutex_unlock(&work_lock);
 }
 static void cancel_work_sync(struct work_struct *work) { assert(!work->queued && !work->running); }
+/* The delayed forms run at once: the fixture has no timers. */
+static bool queue_delayed_work(int wq, struct work_struct *work, unsigned long delay)
+{ (void)delay; return queue_work(wq, work); }
+static void flush_delayed_work(struct work_struct *work) { flush_work(work); }
+static void cancel_delayed_work_sync(struct work_struct *work) { cancel_work_sync(work); }
 static struct device the_device = { .node = 1 };
 static struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id) { (void)gpu_id; return &the_device; }
-static void put_device(struct device *dev) { (void)dev; }
+static void nv_rs_uvm_put_device(struct device *dev) { (void)dev; }
 static int dev_to_node(struct device *dev) { return dev->node; }
 static bool dev_is_pci(struct device *dev) { (void)dev; return true; }
 static int numa_mem_id(void) { return 0; }

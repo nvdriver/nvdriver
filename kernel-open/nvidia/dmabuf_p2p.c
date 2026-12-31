@@ -8,6 +8,7 @@
  * non-GPL and always enabled.
  */
 #include <linux/err.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/slab.h>

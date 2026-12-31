@@ -41,6 +41,8 @@ FIXTURE = r"""
 #define pr_info_once(...) ((void)0)
 #define pr_warn(...) ((void)0)
 #define NV_RS_UVM_PROCFS_DIR_MODE 040555
+/* Opt-in: stock detection walks module_kset, which needs the GPL-only kset_find_obj. */
+#define NV_RS_GPL_SYSFS
 
 enum module_state { MODULE_STATE_LIVE, MODULE_STATE_COMING, MODULE_STATE_GOING };
 struct kset;
@@ -83,6 +85,8 @@ struct work_struct { int queued; };
 static struct work_struct nv_rs_uvm_proc_reap_work;
 #define NV_RS_SYSTEM_DFL_WQ 0
 static bool queue_work(int wq, struct work_struct *work) { (void)wq; work->queued++; return true; }
+static bool queue_delayed_work(int wq, struct work_struct *work, unsigned long delay)
+{ (void)delay; return queue_work(wq, work); }
 static struct proc_dir_entry *nv_rs_uvm_proc_root, *nv_rs_uvm_proc_gpus, *nv_rs_uvm_proc_dying_root;
 static bool nv_rs_uvm_proc_exists, nv_rs_uvm_proc_yield;
 static unsigned int nv_rs_uvm_proc_gen;

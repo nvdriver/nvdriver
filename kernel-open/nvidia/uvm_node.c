@@ -285,7 +285,7 @@ static DECLARE_DELAYED_WORK(nv_rs_uvm_drain_work, nv_rs_uvm_drain_work_fn);
 
 void nv_rs_uvm_schedule_deferred_drain(void)
 {
-    queue_delayed_work(system_wq, &nv_rs_uvm_drain_work, 0);
+    queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_drain_work, 0);
 }
 /* Why the fault poll worker runs: notifications or retries from legacy rings (GV100), and the GA10x R620
  * replayable buffers registered with GSP-RM (`uvm_r620`, counted in `nv_rs_uvm_fault_poll_r620_count`). The worker
@@ -510,7 +510,7 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
         nv_rs_uvm_hmm_pass();
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
-        queue_delayed_work(system_wq, &nv_rs_uvm_fault_work, 1);
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
 }
 
 /* Caller holds `nv_rs_uvm_fault_poll_mutex`. The worker is queued while a reason is set and cancelled (waiting for
@@ -527,7 +527,7 @@ static void nv_rs_uvm_fault_poll_set_locked(void)
         cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
     /* An IRQ can publish work while cancel_delayed_work_sync waits. */
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
-        queue_delayed_work(system_wq, &nv_rs_uvm_fault_work, 1);
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
 }
 
 static void nv_rs_uvm_fault_poll_want(int reason)
@@ -545,7 +545,7 @@ void nv_rs_uvm_fault_poll_start(void)
     spin_lock(&nv_rs_uvm_fault_poll_irq_lock);
     if (!nv_rs_uvm_fault_poll_closed) {
         atomic_or(NV_RS_UVM_FAULT_POLL_LEGACY, &nv_rs_uvm_fault_poll_active);
-        queue_delayed_work(system_wq, &nv_rs_uvm_fault_work, 0);
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 0);
     }
     spin_unlock(&nv_rs_uvm_fault_poll_irq_lock);
 }
@@ -4636,7 +4636,7 @@ static void nv_rs_uvm_proc_reap(struct work_struct *work)
 static void nv_rs_uvm_proc_detach_gpu(u32 slot)
 {
     WRITE_ONCE(nv_rs_uvm_proc_dying, nv_rs_uvm_proc_dying | BIT(slot));
-    queue_delayed_work(system_wq, &nv_rs_uvm_proc_reap_work, 0);
+    queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_proc_reap_work, 0);
 }
 
 /* gpu_info_print_common, non-debug part. */
@@ -4658,7 +4658,7 @@ static void nv_rs_uvm_proc_root_remove(void)
 {
     if (nv_rs_uvm_proc_root) {
         WRITE_ONCE(nv_rs_uvm_proc_dying_root, nv_rs_uvm_proc_root);
-        queue_delayed_work(system_wq, &nv_rs_uvm_proc_reap_work, 0);
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_proc_reap_work, 0);
     }
     nv_rs_uvm_proc_root = NULL;
     nv_rs_uvm_proc_gpus = NULL;
@@ -4772,7 +4772,7 @@ static int nv_rs_uvm_proc_module_event(struct notifier_block *nb, unsigned long 
     }
     mutex_unlock(&nv_rs_uvm_lock);
     if (reap)
-        flush_workqueue(system_wq);
+        flush_delayed_work(&nv_rs_uvm_proc_reap_work);
     return NOTIFY_DONE;
 }
 
@@ -5004,7 +5004,7 @@ void nv_rs_uvm_node_exit(void)
     nv_rs_rmapi_node_unlock();
     nv_rs_rm_api_unlock();
     /* The procfs removals queued above, with no driver lock held. Nothing queues more now. */
-    flush_workqueue(system_wq);
+    flush_delayed_work(&nv_rs_uvm_proc_reap_work);
     /* Only now is driver/nvidia-uvm free: until here a stock nvidia_uvm coming up waits in the
      * notifier for the removal above instead of failing its proc_mkdir. */
     if (nv_rs_uvm_proc_module_nb_registered) {
