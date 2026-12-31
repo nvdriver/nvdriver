@@ -87,6 +87,20 @@ pub struct Evo917dHeadConfig {
     pub fb_height: u16,
 }
 
+const fn validate_surface(surf: &EvoCoreSurface) -> Result<(), NvStatus> {
+    if surf.width == 0 || surf.height == 0 || surf.width > 0x7fff || surf.height > 0x7fff {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    // Linear pitch layout: bit 24 = 1 (PITCH), bits [20:8] = pitch >> 8 (256-byte blocks).
+    if (surf.storage & (1 << 24)) != 0 {
+        let pitch_bytes = ((surf.storage >> 8) & 0x1fff) << 8;
+        if pitch_bytes == 0 || (surf.width as u32) * 4 > pitch_bytes {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+    }
+    Ok(())
+}
+
 /// Validates and builds a linear `A8R8G8B8` [`EvoCoreSurface`] for `NV917D`.
 pub const fn encode_linear_surface(
     ctx_dma_iso: u32,
@@ -95,29 +109,27 @@ pub const fn encode_linear_surface(
     fb_width: u16,
     fb_height: u16,
 ) -> Result<EvoCoreSurface, NvStatus> {
-    if fb_width == 0
-        || fb_height == 0
-        || fb_width > 0x7fff
-        || fb_height > 0x7fff
-        || (fb_vram_offset & 0xff) != 0
+    if (fb_vram_offset & 0xff) != 0
         || (fb_vram_offset >> 40) != 0
-        || fb_pitch_bytes == 0
         || (fb_pitch_bytes & 0xff) != 0
         || (fb_pitch_bytes >> 8) > 0x1fff
-        || (fb_width as u32) * 4 > fb_pitch_bytes
     {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     // Linear pitch layout: bit 24 = 1 (PITCH), bits [20:8] = pitch >> 8 (256-byte blocks).
     let storage = (1 << 24) | ((fb_pitch_bytes >> 8) << 8);
-    Ok(EvoCoreSurface {
+    let surf = EvoCoreSurface {
         ctx_dma_iso,
         offset_256b: (fb_vram_offset >> 8) as u32,
         width: fb_width,
         height: fb_height,
         storage,
         params: methods::EVO_HEAD_PARAMS_A8R8G8B8,
-    })
+    };
+    match validate_surface(&surf) {
+        Ok(()) => Ok(surf),
+        Err(e) => Err(e),
+    }
 }
 
 /// Atomically encodes a complete `NV917D` Core channel progressive modeset + linear
@@ -158,6 +170,8 @@ pub fn encode_evo917d_modeset(
         || cfg.vsync_end <= cfg.vsync_start
         || cfg.vtotal < cfg.vsync_end
         || cfg.vtotal > 0x7fff
+        || cfg.fb_width < cfg.hdisplay
+        || cfg.fb_height < cfg.vdisplay
     {
         return Err(EvoEncodeError::InvalidTiming);
     }
@@ -265,9 +279,7 @@ pub fn encode_evo917d_flip(
     surf: &EvoCoreSurface,
 ) -> Result<u32, EvoEncodeError> {
     let head_base = evo_head_base(head).ok_or(EvoEncodeError::InvalidHead)?;
-    if surf.width == 0 || surf.height == 0 || surf.width > 0x7fff || surf.height > 0x7fff {
-        return Err(EvoEncodeError::InvalidTiming);
-    }
+    validate_surface(surf).map_err(|_| EvoEncodeError::InvalidTiming)?;
     if pb.remaining_dwords() < FLIP_DWORDS {
         return Err(EvoEncodeError::PushBuf(PushBufError::Full));
     }
@@ -353,6 +365,29 @@ mod tests {
         // First method: SOR2_SET_CONTROL (0x240) = DP_A (8 << 8) | HEAD0 (1).
         assert_eq!(raw[0], inc_method_hdr(0x0240, 1));
         assert_eq!(raw[1], 0x0000_0801);
+        // Intermediate head control, raster timing, clock, viewport, and storage words.
+        assert_eq!(raw[2], inc_method_hdr(0x0404, 1));
+        assert_eq!(raw[3], m917d::HEAD_CTRL_OR_24BPP_RGB | (1 << 4));
+        assert_eq!(raw[4], inc_method_hdr(0x0408, 1));
+        assert_eq!(raw[5], m917d::HEAD_CTRL_PROGRESSIVE);
+        assert_eq!(raw[16], inc_method_hdr(0x0414, 1));
+        assert_eq!(raw[17], pack_xy15(2080, 1235));
+        assert_eq!(raw[18], inc_method_hdr(0x0418, 1));
+        assert_eq!(raw[19], pack_xy15(31, 5));
+        assert_eq!(raw[20], inc_method_hdr(0x041c, 1));
+        assert_eq!(raw[21], pack_xy15(111, 31));
+        assert_eq!(raw[22], inc_method_hdr(0x0420, 1));
+        assert_eq!(raw[23], pack_xy15(2031, 1231));
+        assert_eq!(raw[28], inc_method_hdr(0x0450, 1));
+        assert_eq!(raw[29], 154_000_000);
+        assert_eq!(raw[40], inc_method_hdr(0x04b8, 1));
+        assert_eq!(raw[41], pack_xy15(1920, 1200));
+        assert_eq!(raw[48], inc_method_hdr(0x0474, 1));
+        assert_eq!(raw[49], 0xfeed_0001);
+        assert_eq!(raw[50], inc_method_hdr(0x0460, 1));
+        assert_eq!(raw[51], 0x0001_0000);
+        assert_eq!(raw[54], inc_method_hdr(0x046c, 1));
+        assert_eq!(raw[55], (1 << 24) | (((1920 * 4) >> 8) << 8));
         // Final method: EVO_CORE_UPDATE (0x0080) = 0.
         assert_eq!(
             raw[MODESET_DWORDS - 2],
@@ -372,6 +407,16 @@ mod tests {
             inc_method_hdr(methods::EVO_CORE_UPDATE, 1)
         );
 
+        // Nonzero head (head 1 -> base 0x0700) encodes head-offset methods.
+        let mut flip1_raw = [0u32; FLIP_DWORDS];
+        let mut flip1_pb = PushBuf::new(&mut flip1_raw);
+        assert_eq!(
+            encode_evo917d_flip(&mut flip1_pb, 1, &surf),
+            Ok((FLIP_DWORDS * 4) as u32)
+        );
+        assert_eq!(flip1_raw[0], inc_method_hdr(0x0774, 1));
+        assert_eq!(flip1_raw[2], inc_method_hdr(0x0760, 1));
+
         let mut det_raw = [0u32; DETACH_DWORDS];
         let mut det_pb = PushBuf::new(&mut det_raw);
         let dbytes = encode_evo917d_detach(&mut det_pb, 0, 2).expect("detach encode");
@@ -382,6 +427,14 @@ mod tests {
         assert_eq!(det_raw[3], 0);
         assert_eq!(det_raw[4], inc_method_hdr(methods::EVO_CORE_UPDATE, 1));
         assert_eq!(det_raw[5], 0);
+
+        let mut det1_raw = [0u32; DETACH_DWORDS];
+        let mut det1_pb = PushBuf::new(&mut det1_raw);
+        assert_eq!(
+            encode_evo917d_detach(&mut det1_pb, 1, 2),
+            Ok((DETACH_DWORDS * 4) as u32)
+        );
+        assert_eq!(det1_raw[2], inc_method_hdr(0x0774, 1));
     }
 
     #[test]
@@ -445,5 +498,57 @@ mod tests {
             encode_evo917d_modeset(&mut PushBuf::new(&mut full), &bad),
             Err(EvoEncodeError::InvalidTiming)
         );
+
+        // Framebuffer smaller than active viewport is rejected.
+        for (fb_w, fb_h) in [(640, 480), (640, 1200), (1920, 480)] {
+            let mut bad = cfg;
+            bad.fb_width = fb_w;
+            bad.fb_height = fb_h;
+            assert_eq!(
+                encode_evo917d_modeset(&mut PushBuf::new(&mut full), &bad),
+                Err(EvoEncodeError::InvalidTiming)
+            );
+        }
+
+        // Flip validates linear-surface pitch invariants even on manually built structs.
+        let mut flip_buf = [0u32; FLIP_DWORDS];
+        let zero_pitch = EvoCoreSurface {
+            ctx_dma_iso: 1,
+            offset_256b: 0x100,
+            width: 1920,
+            height: 1200,
+            storage: 1 << 24,
+            params: methods::EVO_HEAD_PARAMS_A8R8G8B8,
+        };
+        assert_eq!(
+            encode_evo917d_flip(&mut PushBuf::new(&mut flip_buf), 0, &zero_pitch),
+            Err(EvoEncodeError::InvalidTiming)
+        );
+        let narrow_pitch = EvoCoreSurface {
+            storage: (1 << 24) | (((1920 * 4 - 256) >> 8) << 8),
+            ..zero_pitch
+        };
+        assert_eq!(
+            encode_evo917d_flip(&mut PushBuf::new(&mut flip_buf), 0, &narrow_pitch),
+            Err(EvoEncodeError::InvalidTiming)
+        );
+
+        // Short buffers for flip and detach leave the PushBuf cursor untouched.
+        let surf = encode_linear_surface(0xfeed_0001, 0x0200_0000, 1920 * 4, 1920, 1200).unwrap();
+        let mut short_flip = [0u32; FLIP_DWORDS - 1];
+        let mut short_flip_pb = PushBuf::new(&mut short_flip);
+        assert_eq!(
+            encode_evo917d_flip(&mut short_flip_pb, 0, &surf),
+            Err(EvoEncodeError::PushBuf(PushBufError::Full))
+        );
+        assert_eq!(short_flip_pb.byte_offset(), 0);
+
+        let mut short_det = [0u32; DETACH_DWORDS - 1];
+        let mut short_det_pb = PushBuf::new(&mut short_det);
+        assert_eq!(
+            encode_evo917d_detach(&mut short_det_pb, 0, 2),
+            Err(EvoEncodeError::PushBuf(PushBufError::Full))
+        );
+        assert_eq!(short_det_pb.byte_offset(), 0);
     }
 }
