@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ABI = "7.3.6-arch1-2"
 TAG = "v0.4.0"
 ASSET = f"nvdriver-{TAG}-arch-linux-x86_64.tar.zst"
+SUBPROCESS_TIMEOUT = 60
 
 
 @unittest.skipUnless(shutil.which("zstd") and shutil.which("tar"), "needs zstd and tar")
@@ -74,41 +75,74 @@ class ArchArchiveTests(unittest.TestCase):
         path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + body + "\n")
         path.chmod(0o755)
 
-    def run_builder(self, **env):
+    def run_builder(self, *, output=None, cwd=None, **env):
         return subprocess.run(
-            ["bash", str(self.script), TAG, str(self.output)],
+            ["bash", str(self.script), TAG, str(self.output if output is None else output)],
+            cwd=cwd,
             env={**self.env, **env},
             text=True,
             capture_output=True,
             check=False,
+            timeout=SUBPROCESS_TIMEOUT,
         )
 
     def test_native_archive_and_checksum(self):
         result = self.run_builder()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.log.read_text().splitlines(), ["clean", "modules"])
+        checksum_name = ASSET + ".sha256"
+        self.assertRegex(
+            (self.output / checksum_name).read_text(encoding="utf-8"),
+            rf"\A[0-9a-f]{{64}}  {re.escape(ASSET)}\n\Z",
+        )
         checksum = subprocess.run(
-            ["sha256sum", "-c", ASSET + ".sha256"], cwd=self.output, capture_output=True
+            ["sha256sum", "-c", checksum_name],
+            cwd=self.output,
+            capture_output=True,
+            check=False,
+            timeout=SUBPROCESS_TIMEOUT,
         )
         self.assertEqual(checksum.returncode, 0, checksum.stderr)
         listing = subprocess.check_output(
-            ["tar", "--zstd", "-tf", str(self.output / ASSET)], text=True
+            ["tar", "--zstd", "-tf", str(self.output / ASSET)],
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT,
         ).splitlines()
         prefix = f"usr/lib/modules/{ABI}/extramodules/"
-        self.assertEqual(
-            {line for line in listing if line.endswith(".ko.zst")},
-            {prefix + mod + ".ko.zst" for mod in self.modules},
+        self.assertCountEqual(
+            [line for line in listing if line.endswith((".ko", ".ko.zst"))],
+            [prefix + mod + ".ko.zst" for mod in self.modules],
         )
         metadata = subprocess.check_output(
             ["tar", "--zstd", "-xOf", str(self.output / ASSET), "kernel-release.txt"],
             text=True,
+            timeout=SUBPROCESS_TIMEOUT,
         )
         self.assertEqual(metadata, f"linux_package_version=7.3.6.arch1-2\nkernel_release={ABI}\n")
+        modules_root = "usr/lib/modules/"
+        kernel_trees = {
+            entry.removeprefix(modules_root).split("/", 1)[0]
+            for entry in listing
+            if entry.startswith(modules_root) and entry != modules_root
+        }
+        self.assertEqual(kernel_trees, {ABI})
         self.assertIn("LICENSE", listing)
         self.assertIn("NOTICE.txt", listing)
         for license_file in sorted((ROOT / "licenses").glob("*.txt")):
             self.assertIn(f"licenses/{license_file.name}", listing)
         self.assertEqual(sorted(p.name for p in self.output.iterdir()), [ASSET, ASSET + ".sha256"])
+        for module in self.modules:
+            member = prefix + module + ".ko.zst"
+            with self.subTest(member=member):
+                compressed = subprocess.check_output(
+                    ["tar", "--zstd", "-xOf", str(self.output / ASSET), member],
+                    timeout=SUBPROCESS_TIMEOUT,
+                )
+                self.assertTrue(compressed, f"empty compressed module: {member}")
+                payload = subprocess.check_output(
+                    ["zstd", "-dc"], input=compressed, timeout=SUBPROCESS_TIMEOUT,
+                )
+                self.assertTrue(payload, f"empty decompressed module: {member}")
 
     def test_mismatched_packages_fail_before_build(self):
         result = self.run_builder(WRONG_KERNEL="7.3.6.arch1-3")
@@ -132,14 +166,7 @@ class ArchArchiveTests(unittest.TestCase):
     def test_relative_output_directory_uses_caller_cwd(self):
         caller_dir = self.root / "caller"
         caller_dir.mkdir()
-        result = subprocess.run(
-            ["bash", str(self.script), TAG, "artifacts"],
-            cwd=caller_dir,
-            env=self.env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        result = self.run_builder(output="artifacts", cwd=caller_dir)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             sorted(p.name for p in (caller_dir / "artifacts").iterdir()),
@@ -147,14 +174,17 @@ class ArchArchiveTests(unittest.TestCase):
         )
         self.assertFalse((self.root / "artifacts").exists())
 
-    def test_existing_archive_is_preserved(self):
-        self.output.mkdir()
-        existing = self.output / ASSET
-        existing.write_bytes(b"existing")
-        result = self.run_builder()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(existing.read_bytes(), b"existing")
-        self.assertFalse(self.log.exists())
+    def test_existing_archive_or_checksum_is_preserved(self):
+        for filename in (ASSET, ASSET + ".sha256"):
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                output = Path(tmp)
+                existing = output / filename
+                existing.write_bytes(b"existing")
+                result = self.run_builder(output=output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(existing.read_bytes(), b"existing")
+                self.assertEqual(list(output.iterdir()), [existing])
+                self.assertFalse(self.log.exists())
 
 
 if __name__ == "__main__":
