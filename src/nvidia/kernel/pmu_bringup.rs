@@ -3111,6 +3111,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
     }
 }
 
+// The EDU fixture excludes the entire GV100 runtime tick, including P8 polling.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn run_runtime_engines(
@@ -3311,7 +3312,6 @@ fn run_runtime_engines(
                                     // SAFETY: startup has seeded the separate history for this hold.
                                     unsafe { (*io.parts.persist.as_ptr()).hbm_ecc.assume_init_mut() };
                                 let mut on_tick = |regs: &mut LockedGpuRegisters, tick_aux: &mut TickAux| {
-                                    #[cfg(not(nv_rs_edu_guest))]
                                     let tick_start_ns = crate::clock::LinuxClock.monotonic_ns();
                                     // Stock divergence SD-5183: poll raw GR/CE and FB busy counts
                                     // in P8 when channels or peer sessions can submit work.
