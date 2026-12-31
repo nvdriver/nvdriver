@@ -4908,7 +4908,7 @@ Existing entries keep their original numbers.
   gets the same user event check. A kernel event gives `NV_ERR_NOT_SUPPORTED`. With a null event,
   more than 64 channels gives `NV_ERR_INVALID_ARGUMENT`. For a user request each listed client needs
   a live root on this GPU belonging to the same file owner or the calling process, else
-  `NV_ERR_INSUFFICIENT_PERMISSIONS`. A kernel caller may name other clients. A transport error
+  `NV_ERR_INSUFFICIENT_PERMISSIONS`. The process counts only if it made that root itself. A kernel caller may name other clients. A transport error
   gives `NV_ERR_INVALID_STATE` without a host retry. A lost reply leaves the channel state unknown.
 - **Why:** The route cannot translate a host kernel event into a GSP event. Both arrays have 64
   entries. Firmware checks are unknown. Guess: firmware could read past the block or let one

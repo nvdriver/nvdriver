@@ -1523,6 +1523,8 @@ struct RootSlot {
     pid_token: u64,
     /// The counted `struct pid` of the root's process (`nv_rs_rmapi_os_get_pid`), dropped with the slot; 0 for none.
     pid_ref: u64,
+    /// That process itself made the root. Otherwise its number was looked up later and can be a reused one.
+    pid_is_creator: bool,
 }
 
 const EMPTY_ROOT: RootSlot = RootSlot {
@@ -1535,6 +1537,7 @@ const EMPTY_ROOT: RootSlot = RootSlot {
     owner: 0,
     pid_token: 0,
     pid_ref: 0,
+    pid_is_creator: false,
 };
 
 /// The last token given to GSP-RM as a root's `pOsPidInfo`. Tokens are not reused, so a sample of a freed root names
@@ -2160,7 +2163,7 @@ fn fifo_clients_owned(gpu: u32, owner: u64, params: &[u8], count: usize) -> bool
     (0..count).all(|i| {
         find_root_slot(gpu, rd(params, 24 + 4 * i)).is_some_and(|slot| {
             let root = &active_roots()[slot];
-            root.owner == owner || (root.pid_ref != 0 && root.pid_ref == caller)
+            root.owner == owner || (root.pid_is_creator && root.pid_ref == caller)
         })
     })
 }
@@ -2242,6 +2245,7 @@ fn add(m: Mirror) -> bool {
                 owner: m.owner,
                 pid_token: 0,
                 pid_ref: 0,
+                pid_is_creator: false,
             };
             if ri + 1 > roots_hi() {
                 set_roots_hi(ri + 1);
@@ -2996,6 +3000,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> 
         if let Some(i) = find_root_slot(g.gpu_id, client) {
             let slot = &mut roots_table()[i];
             (slot.pid_token, slot.pid_ref) = (pid_token, pid_ref);
+            slot.pid_is_creator = pid_ref != 0 && pid_ref == crate::rmapi_node::current_tgid() as u64;
             return true;
         }
     }
@@ -18969,6 +18974,35 @@ mod tests {
         unsafe { fixture_gsp_regs(false) };
     }
 
+    /// A file can pass to another process before its client gets a firmware root, and the creator's number can be
+    /// reused by then. Only a root made by the client's own process proves which process that is.
+    #[test]
+    fn only_the_creating_process_confirms_a_root() {
+        const H: usize = nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES;
+        let gpu = 0xd1e1;
+        let mut node = Node::new();
+        let user = client_of(&mut node, 4242);
+        let owner = node.server.client_owner(user).unwrap();
+        let ok = [0u8; H + nv_rs_core::gpu::kchan::CLIENT_PARAMS];
+        let replies: [(u32, &[u8]); 2] = [(fw::function::GSP_RM_ALLOC, &ok), (fw::function::GSP_RM_ALLOC, &ok)];
+        // SAFETY: a fixture switch; the kernel-unit tests run on one thread
+        unsafe { fixture_gsp_regs(true) };
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                for (task, confirmed) in [(4242, true), (4300, false)] {
+                    let _task = CurrentTaskGuard::enter(task, 0);
+                    let _root = Mirrors(gpu, user);
+                    assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                    let root = active_roots()[find_root_slot(gpu, user).unwrap()];
+                    assert_eq!((root.pid_ref as u32, root.pid_is_creator), (4242, confirmed));
+                }
+            });
+        });
+        // SAFETY: as above
+        unsafe { fixture_gsp_regs(false) };
+    }
+
     /// GSP-RM's utilisation samples go to the caller by the CPU-RM rule of the release its file negotiated: 620 returns
     /// no token, 580 leaves the reply of a caller in the init PID namespace (the fixture's) as it is.
     #[test]
@@ -27825,6 +27859,7 @@ mod tests {
             let guard = Mirrors(gpu, client);
             let slot = find_root_slot(gpu, client).unwrap();
             roots_table()[slot].pid_ref = take_pid(pid);
+            roots_table()[slot].pid_is_creator = pid != 0;
             guard
         };
         let _second = root(gpu, user, second, 0);
@@ -27832,6 +27867,8 @@ mod tests {
         let _elsewhere = root(gpu + 1, user, elsewhere, 4243);
         let _other_file = root(gpu, user + 2, other_file, 4243);
         let _no_process = root(gpu, user + 3, client + 5, 0);
+        let _late_lookup = root(gpu, user + 4, client + 6, 4243);
+        roots_table()[find_root_slot(gpu, client + 6).unwrap()].pid_is_creator = false;
 
         let fifo = (0x2080, CMD, 0);
         let mut run = |gsp: &mut crate::ga10x_gsp::Ga10xGsp, owner, (class, cmd, flags),
@@ -27887,7 +27924,7 @@ mod tests {
             wr64(&mut p, 16, 0);
             wr(&mut p, 24 + 63 * 4, other_file);
             check(user, fifo, &p, &mut [], Some(0), true);
-            for c in [0, elsewhere, client + 5, foreign] {
+            for c in [0, elsewhere, client + 5, client + 6, foreign] {
                 wr(&mut p, 24 + 63 * 4, c);
                 check(user, fifo, &p, &mut [], Some(0x1b), false);
             }
