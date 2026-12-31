@@ -2740,7 +2740,11 @@ pub(crate) mod tests {
                 0
             }
             fn nvlink_link_mask(&self, local: u32, remote: u32) -> u8 {
-                if local != remote { 2 } else { 0 }
+                if local != remote {
+                    2
+                } else {
+                    0
+                }
             }
             fn gpu_is_gv100(&self, _: u32) -> bool {
                 self.gv100
