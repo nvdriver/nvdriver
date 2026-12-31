@@ -12022,6 +12022,7 @@ fn fb_region_is_the_client_heap_as_in_stock() {
     };
     for (boot, pci, total, ltcs, heap_kib) in [
         (0x1170_00a2, 0x1380, 0x8000_0000u64, 2, 0x1f_26c0u32),
+        (0x1263_60a1, 0x1436, 0x1_0000_0000, 4, 0x3e_fcc0),
         (0x1320_00a1, 0x1b38, 0x5_a000_0000, 12, 0x165_e7c0),
         (0x1400_00a1, 0x1db5, 0x8_0000_0000, 16, 0x1fb_b000),
     ] {
