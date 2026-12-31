@@ -39,6 +39,8 @@ pub struct DisplayLayout {
     pub instance: u64,
     pub push: u64,
     pub framebuffer: u64,
+    /// Original buffer-0 address so [`Self::buffer`] round-trips `buffer(1).buffer(0)`.
+    first: u64,
     /// A second framebuffer of the same size when it fits, allowing off-screen
     /// drawing and vblank page flips.
     pub second: Option<u64>,
@@ -71,6 +73,7 @@ impl DisplayLayout {
             instance,
             push,
             framebuffer,
+            first: framebuffer,
             second: None,
             width,
             height,
@@ -94,7 +97,7 @@ impl DisplayLayout {
     /// allowed to read.
     pub fn end(&self) -> u64 {
         self.second
-            .unwrap_or(self.framebuffer)
+            .unwrap_or(self.first)
             .saturating_add(self.framebuffer_bytes())
     }
 
@@ -102,9 +105,9 @@ impl DisplayLayout {
     pub fn buffer(&self, index: u8) -> Self {
         Self {
             framebuffer: if index == 0 {
-                self.framebuffer
+                self.first
             } else {
-                self.second.unwrap_or(self.framebuffer)
+                self.second.unwrap_or(self.first)
             },
             ..*self
         }
@@ -366,6 +369,25 @@ pub trait VramWriter {
         rect: Rect,
     ) -> Result<(), NvStatus> {
         validate_layout_geometry(layout)?;
+        if layout.width == 0 || layout.height == 0 {
+            return Err(INVALID_ARGUMENT);
+        }
+        // Validate full declared source picture geometry up front so a narrow
+        // damage rect cannot slip past an undersized pitch or truncated source.
+        let full_row_bytes = usize::try_from(layout.width)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+            .ok_or(INVALID_ARGUMENT)?;
+        if pitch < full_row_bytes {
+            return Err(INVALID_ARGUMENT);
+        }
+        let full_last_row = usize::try_from(layout.height - 1).map_err(|_| INVALID_ARGUMENT)?;
+        let min_source = full_last_row
+            .checked_mul(pitch)
+            .and_then(|at| at.checked_add(full_row_bytes));
+        if min_source.is_none_or(|need| need > source.len()) {
+            return Err(INVALID_ARGUMENT);
+        }
         let width = rect.width.min(layout.width.saturating_sub(rect.x)) as usize;
         let height = rect.height.min(layout.height.saturating_sub(rect.y)) as usize;
         if width == 0 || height == 0 {
@@ -374,17 +396,6 @@ pub trait VramWriter {
         let (x, y) = (rect.x as usize, rect.y as usize);
         let x_bytes = x.checked_mul(4).ok_or(INVALID_ARGUMENT)?;
         let row_bytes = width.checked_mul(4).ok_or(INVALID_ARGUMENT)?;
-        let row_end = x_bytes.checked_add(row_bytes).ok_or(INVALID_ARGUMENT)?;
-        if row_end > pitch {
-            return Err(INVALID_ARGUMENT);
-        }
-        let last_row = y.checked_add(height - 1).ok_or(INVALID_ARGUMENT)?;
-        let last_end = last_row
-            .checked_mul(pitch)
-            .and_then(|at| at.checked_add(row_end));
-        if last_end.is_none_or(|end| end > source.len()) {
-            return Err(INVALID_ARGUMENT);
-        }
         for row in y..y + height {
             let from = row * pitch + x_bytes;
             let bytes = source.get(from..from + row_bytes).ok_or(INVALID_ARGUMENT)?;
@@ -444,6 +455,11 @@ impl<R: RegisterIo, W: WcWindow> FastMemory<R, W> {
     /// Bytes of picture data that went through BAR1 since this was made.
     pub const fn wc_bytes(&self) -> u64 {
         self.wc_bytes
+    }
+
+    #[cfg(test)]
+    fn io_mut(&mut self) -> &mut R {
+        &mut self.window.io
     }
 
     /// The four BAR1 MMU fault words, or `None` when the registers cannot be
@@ -583,12 +599,15 @@ mod tests {
         assert!(layout.end() <= 64 << 20);
         assert_eq!(layout.buffer(0).framebuffer, layout.framebuffer);
         assert_eq!(layout.buffer(1).framebuffer, second);
+        assert_eq!(layout.buffer(1).buffer(0), layout);
+        assert_eq!(layout.buffer(1).end(), layout.end());
 
         // One 3840x2160 buffer fits, two do not: single-buffer fallback.
         let big = DisplayLayout::plan(16 << 20, 48 << 20, 3840, 2160).unwrap();
         assert_eq!(big.second, None);
         assert_eq!(big.end(), big.framebuffer + big.framebuffer_bytes());
         assert_eq!(big.buffer(1).framebuffer, big.framebuffer);
+        assert_eq!(big.buffer(1).buffer(0), big);
 
         // Damage merges into its bounding box without overflowing.
         let a = Rect {
@@ -816,19 +835,26 @@ mod tests {
             .collect();
         assert_eq!(card.vram, expected);
 
-        // Short source or row extending past pitch writes nothing; outside rect is Ok(()).
+        // Short source or undersized pitch writes nothing, even for a narrow
+        // damage rect at the origin; valid source with outside rect is Ok(()).
         let mut card = Card::default();
         let mut memory = PraminMemory::new(&mut card);
+        let origin_pixel = Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
         assert_eq!(
-            memory.blit(&layout, &source[..pitch * 3], pitch, rect),
+            memory.blit(&layout, &source[..pitch * 3], pitch, origin_pixel),
             Err(INVALID_ARGUMENT)
         );
         assert_eq!(
-            memory.blit(&layout, &source, 316, rect),
+            memory.blit(&layout, &source, 316, origin_pixel),
             Err(INVALID_ARGUMENT)
         );
         let outside = Rect { x: 80, ..rect };
-        assert_eq!(memory.blit(&layout, &[], pitch, outside), Ok(()));
+        assert_eq!(memory.blit(&layout, &source, pitch, outside), Ok(()));
         assert!(card.vram.is_empty());
     }
 
@@ -955,14 +981,14 @@ mod tests {
         };
         let (mut card, mirror) = (Card::default(), Mirror::default());
 
-        // Rows 0-1 with BAR1 free, then BAR1 bound for rows 2-3.
+        // Reuse one FastMemory across the BAR1 binding change so identity is
+        // verified per write rather than cached at construction.
         let mut memory = fast(&mut card, &mirror);
         memory.blit(&layout, &source, 320, band(0, 2)).unwrap();
         assert_eq!(memory.wc_bytes(), 2 * 320);
-        card.block = BAR1_BLOCK_ENABLE | 0x1234;
-        let mut memory = fast(&mut card, &mirror);
+        memory.io_mut().block = BAR1_BLOCK_ENABLE | 0x1234;
         memory.blit(&layout, &source, 320, band(2, 2)).unwrap();
-        assert_eq!(memory.wc_bytes(), 0);
+        assert_eq!(memory.wc_bytes(), 2 * 320);
 
         let mirrored = mirror.0.borrow();
         for y in 0..4u64 {

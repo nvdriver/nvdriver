@@ -305,10 +305,12 @@ impl CoreChannel {
         io.write32(NV_PDISP_CHNPB_CORE + 4, 0x0001_0000)?;
         io.write32(NV_PDISP_CHNPB_CORE + 8, 0x0000_0001)?;
         mask(io, NV_PDISP_CHNCTL_CORE, 0x10, 0x10)?;
-        io.write32(NV_PDISP_EVO_CORE_PUT, 0)?;
-        io.write32(NV_PDISP_CHNCTL_CORE, 0x0100_0013)?;
-        if let Err(err) = poll(io, NV_PDISP_CHNCTL_CORE, |v| (v & 0x8000_0000) == 0) {
-            // Stop the channel the enable write started. A failed stop is returned
+        let started = io
+            .write32(NV_PDISP_EVO_CORE_PUT, 0)
+            .and_then(|()| io.write32(NV_PDISP_CHNCTL_CORE, 0x0100_0013))
+            .and_then(|()| poll(io, NV_PDISP_CHNCTL_CORE, |v| (v & 0x8000_0000) == 0));
+        if let Err(err) = started {
+            // Stop the channel after setting bit 0x10. A failed stop is returned
             // instead of the activation error, since the engine state is then unknown.
             stop(io)?;
             return Err(err);
@@ -418,6 +420,8 @@ mod tests {
         busy_stuck: bool,
         /// The channel keeps a pending state bit (`0x0002_0000`) set during stop.
         state_stuck: bool,
+        /// Optional `(offset, value)` whose first write fails with `INVALID_STATE`.
+        fail_write: Option<(u32, u32)>,
     }
 
     impl RegisterIo for Regs {
@@ -427,6 +431,10 @@ mod tests {
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             self.writes.push((offset, value));
+            if self.fail_write == Some((offset, value)) {
+                self.fail_write = None;
+                return Err(INVALID_STATE);
+            }
             // The flush, VBIOS release ack, channel busy bit, and SOR power change
             // complete immediately in the mock.
             let stored = if offset == UFLUSH_FB_FLUSH {
@@ -559,6 +567,23 @@ mod tests {
         };
         stuck_state.values.insert(NV_PDISP_CHNCTL_CORE, 0x0002_0013);
         assert_eq!(stop(&mut stuck_state), Err(TIMEOUT));
+
+        // Write faults on PUT or the enable write after bit 0x10 is set must
+        // still stop the channel so bit 0x10 is not left enabled.
+        for fail in [
+            (NV_PDISP_EVO_CORE_PUT, 0),
+            (NV_PDISP_CHNCTL_CORE, 0x0100_0013),
+        ] {
+            let mut fault_io = Regs {
+                fail_write: Some(fail),
+                ..Regs::default()
+            };
+            assert_eq!(
+                CoreChannel::start(&mut fault_io, &mut vram, PUSH).err(),
+                Some(INVALID_STATE)
+            );
+            assert_eq!(fault_io.values[&NV_PDISP_CHNCTL_CORE] & 0x13, 0);
+        }
     }
 
     #[test]
