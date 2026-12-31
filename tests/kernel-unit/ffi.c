@@ -2579,7 +2579,8 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_ready, u32, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_clear, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_note_kernel_status, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_drop_revoked_dmabuf_pins, u32)
+/* The host tests create no dma-bufs, so there are no revoked pins to drop. */
+void nv_rs_rmapi_drop_revoked_dmabuf_pins(u32 gpu_id) { (void)gpu_id; }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u32 *, u64 *)
 static _Thread_local bool test_page_dma_batch;
 void nv_rs_test_page_dma_batch(bool on) { test_page_dma_batch = on; }
