@@ -3325,7 +3325,7 @@ fn run_runtime_engines(
                                 let mut on_tick = |regs: &mut LockedGpuRegisters, tick_aux: &mut TickAux| {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     let tick_start_ns = crate::clock::LinuxClock.monotonic_ns();
-                                    // Stock divergence SD-1087: poll raw GR/CE and FB busy counts
+                                    // Stock divergence SD-5183: poll raw GR/CE and FB busy counts
                                     // in P8 when channels or peer sessions can submit work.
                                     let idle_poll = tick_aux.idle_poll_deadline_ns != 0;
                                     let hw_active = idle_poll
