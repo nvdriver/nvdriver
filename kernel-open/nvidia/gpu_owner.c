@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* OS allocation/workqueue adapters for Rust's final-reference cleanup protocol. */
 #include <linux/module.h>
 #include <linux/moduleparam.h>

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Linux ownership/access adapter. GPU algorithms and ordering live in Rust. */
 #ifdef NV_RS_PCI_HOST_FIXTURE
 #include "pci_mock.h"

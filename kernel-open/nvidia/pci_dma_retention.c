@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_DMA_HOST_FIXTURE)
 #include <linux/device/bus.h>
 #include <linux/dma-mapping.h>

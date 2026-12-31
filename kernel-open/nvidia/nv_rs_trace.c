@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* The nvidia_rs tracepoints (nv_rs_trace.h) and their exported emitters (nv_rs_trace_emit.h). */
 #include <linux/module.h>
 
