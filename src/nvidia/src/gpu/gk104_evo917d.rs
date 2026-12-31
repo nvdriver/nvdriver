@@ -88,6 +88,8 @@ pub struct Evo917dHeadConfig {
     pub fb_height: u16,
 }
 
+const VRAM_40BIT_LIMIT: u64 = 1u64 << 40;
+
 const fn validate_surface(surf: &EvoCoreSurface) -> Result<(), NvStatus> {
     if surf.ctx_dma_iso == 0
         || surf.width == 0
@@ -105,6 +107,12 @@ const fn validate_surface(surf: &EvoCoreSurface) -> Result<(), NvStatus> {
     }
     let pitch_bytes = ((surf.storage >> 8) & 0x1fff) << 8;
     if pitch_bytes == 0 || (surf.width as u32) * 4 > pitch_bytes {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    // Full framebuffer must stay within the 40-bit VRAM address space.
+    let start = (surf.offset_256b as u64) << 8;
+    let span = (surf.height as u64 - 1) * (pitch_bytes as u64) + (surf.width as u64) * 4;
+    if start > VRAM_40BIT_LIMIT || span > VRAM_40BIT_LIMIT - start {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     Ok(())
@@ -435,6 +443,23 @@ mod tests {
             Ok((DETACH_DWORDS * 4) as u32)
         );
         assert_eq!(det1_raw[2], inc_method_hdr(0x0774, 1));
+
+        // Nonzero-head modeset pins head << 25 in HEAD_SET_CONTROL and nhsync polarity bit 3.
+        let mut cfg1 = cfg;
+        cfg1.head = 1;
+        cfg1.nhsync = true;
+        cfg1.nvsync = false;
+        let mut raw1 = [0u32; MODESET_DWORDS];
+        let mut pb1 = PushBuf::new(&mut raw1);
+        assert_eq!(
+            encode_evo917d_modeset(&mut pb1, &cfg1),
+            Ok((MODESET_DWORDS * 4) as u32)
+        );
+        assert_eq!(raw1[1], 0x0000_0802); // DP_A | HEAD1
+        assert_eq!(raw1[2], inc_method_hdr(0x0704, 1));
+        assert_eq!(raw1[3], m917d::HEAD_CTRL_OR_24BPP_RGB | (1 << 3));
+        assert_eq!(raw1[4], inc_method_hdr(0x0708, 1));
+        assert_eq!(raw1[5], m917d::HEAD_CTRL_PROGRESSIVE | (1 << 25));
     }
 
     #[test]
@@ -459,6 +484,34 @@ mod tests {
         assert_eq!(
             encode_linear_surface(1, 0x1000, 0x20_0000, 1920, 1200),
             Err(NvStatus::INVALID_ARGUMENT)
+        );
+        // 40-bit end-of-framebuffer boundary: exact fit succeeds; 1-line and 4-byte overflows fail.
+        let exact_fit =
+            encode_linear_surface(1, (1u64 << 40) - 512, 256, 64, 2).expect("exact 40-bit fit");
+        let mut exact_flip = [0u32; FLIP_DWORDS];
+        assert_eq!(
+            encode_evo917d_flip(&mut PushBuf::new(&mut exact_flip), 0, &exact_fit),
+            Ok((FLIP_DWORDS * 4) as u32)
+        );
+        assert_eq!(
+            encode_linear_surface(1, (1u64 << 40) - 256, 256, 64, 2),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            encode_linear_surface(1, (1u64 << 40) - 256, 512, 65, 1),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let overflow_flip_surf = EvoCoreSurface {
+            ctx_dma_iso: 1,
+            offset_256b: (((1u64 << 40) - 256) >> 8) as u32,
+            width: 64,
+            height: 2,
+            storage: (1 << 24) | (1 << 8),
+            params: methods::EVO_HEAD_PARAMS_A8R8G8B8,
+        };
+        assert_eq!(
+            encode_evo917d_flip(&mut PushBuf::new(&mut exact_flip), 0, &overflow_flip_surf),
+            Err(EvoEncodeError::InvalidTiming)
         );
 
         // Short buffer leaves PushBuf cursor untouched.
