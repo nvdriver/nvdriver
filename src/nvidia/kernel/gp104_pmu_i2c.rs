@@ -5209,6 +5209,7 @@ mod tests {
                 fixture_gp104_set_pramin_window(0x0002_0000, false, 0);
                 fixture_gp104_reset_counters();
                 let cfg = VbiosIna3221 {
+                    device: 0,
                     port: 1,
                     addr_7bit: 0x40,
                     shunts_fxp8_8: [0x0500, 0, 0],
