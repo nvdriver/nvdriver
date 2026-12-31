@@ -10073,7 +10073,7 @@ impl LiveEngine {
         if mmu_submitted {
             for _ in 0..10_000 {
                 let v = self.rd32(MMU_INVALIDATE_REG);
-                if v == u32::MAX {
+                if is_pri_fault_word(v) {
                     break;
                 }
                 if (v & 0x8000_0000) == 0 {
@@ -10087,7 +10087,7 @@ impl LiveEngine {
         if preempt_submitted {
             for _ in 0..50_000 {
                 let v = self.rd32(RUNLIST_PREEMPT_REG);
-                if v == u32::MAX {
+                if is_pri_fault_word(v) {
                     break;
                 }
                 if (v & rl_bit) == 0 {
@@ -10106,9 +10106,9 @@ impl LiveEngine {
             && mmu_ok
             && preempt_ok
             && bus_ok
-            && preempt != u32::MAX
+            && !is_pri_fault_word(preempt)
             && (preempt & (1 << 20)) == 0
-            && eng_rl != u32::MAX
+            && !is_pri_fault_word(eng_rl)
             && (eng_rl & (1 << 20)) == 0
     }
 
@@ -10191,8 +10191,8 @@ impl LiveEngine {
                 return false;
             }
             let cur_ctx = self.rd32(0x40_9b00);
-            let fecs_cleared =
-                cur_ctx != u32::MAX && self.write32(0x40_9b00, cur_ctx & 0x7fff_ffff).is_ok();
+            let fecs_cleared = !is_pri_fault_word(cur_ctx)
+                && self.write32(0x40_9b00, cur_ctx & 0x7fff_ffff).is_ok();
             let pgraph_cleared = self.rc_clear_pgraph_exceptions();
             let rl_ok = self.finish_pascal_rc_runlist(0, orig_disabled);
             return fecs_cleared && pgraph_cleared && rl_ok;
@@ -45732,6 +45732,50 @@ mod tests {
             m.reg_writes.clear();
         });
         assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        assert!(
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| off == 0x40_9b00)),
+            "must not write back FECS_CURRENT_CTX on u32::MAX read"
+        );
+
+        // 8b. Post-reset non-MAX PRI fault word (0xbadf_0001) must ALSO be rejected without
+        //     writing back to FECS_CURRENT_CTX while still restoring SCHED_DISABLE.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.read_seq.insert(
+                0x40_9b00,
+                std::collections::VecDeque::from([fault_ctx_word, 0xbadf_0001]),
+            );
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        assert!(
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| off == 0x40_9b00)),
+            "must not write back FECS_CURRENT_CTX on PRI fault word"
+        );
+
+        // 9. Reset return handling: -EBUSY defers SCHED_DISABLE restore, while terminal -EIO
+        //    restores SCHED_DISABLE immediately.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, -16) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.read_seq.remove(&0x40_9b00);
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        assert_ne!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
+        assert_ne!(mock.with(|m| m.sched_disabled & 1), 0);
+        assert!(!eng.retry_pending_rc_sched_restores());
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, -5) };
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
 
         // SAFETY: host-test-only GR reset mock cleanup serialized by `MockPraminGuard`.
