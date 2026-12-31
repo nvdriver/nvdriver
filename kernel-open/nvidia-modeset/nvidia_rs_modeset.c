@@ -51,6 +51,13 @@
 #if defined(__KERNEL__) && defined(KBUILD_MODNAME)
 #include <linux/timer.h>
 
+/* timer_delete() replaced del_timer() in 6.2; both cancel without waiting. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+#define nv_rs_timer_delete(t) timer_delete(t)
+#else
+#define nv_rs_timer_delete(t) del_timer(t)
+#endif
+
 static inline struct device *nv_rs_kms_get_device(struct device *dev)
 {
 	if (dev)
@@ -1673,7 +1680,7 @@ static enum kms_virtual_delivery kms_virtual_tick(struct nv_rs_kms_head_state *h
 static void kms_virtual_timer_fn(struct timer_list *timer)
 {
 	struct nv_rs_kms_head_state *hs =
-		from_timer(hs, timer, virtual_timer);
+		container_of(timer, struct nv_rs_kms_head_state, virtual_timer);
 
 	/* Delivery of DRM events and NVKMS waiters requires process context. */
 	queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
@@ -1722,7 +1729,7 @@ static void kms_virtual_last_waiter_cancelled(struct nv_rs_kms_head_state *hs)
 	if (!kms_virtual_periodic(hs)) {
 		hs->virtual_deadline_ns = 0;
 #if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_HRTIMER)
-		del_timer(&hs->virtual_timer);
+		nv_rs_timer_delete(&hs->virtual_timer);
 #else
 		hrtimer_try_to_cancel(&hs->virtual_timer);
 #endif
@@ -11052,7 +11059,7 @@ static void kms_disable_vblank(struct nv_rs_kms_device *dev, u32 head)
 			hs->virtual_deadline_ns = 0;
 			hs->virtual_next_frame_ns = 0;
 #if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_HRTIMER)
-			del_timer(&hs->virtual_timer);
+			nv_rs_timer_delete(&hs->virtual_timer);
 #else
 			hrtimer_try_to_cancel(&hs->virtual_timer);
 #endif
@@ -13066,13 +13073,15 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
 #endif
 	if (IS_ERR(dmabuf)) {
 		struct file *cand = fget(plane0_fd);
+		long dmabuf_err = PTR_ERR(dmabuf);
 
 		dmabuf = NULL;
 		if (!cand)
 			return -EBADF;
 		if (!S_ISCHR(file_inode(cand)->i_mode) || imajor(file_inode(cand)) != 195) {
 			fput(cand);
-			return -EINVAL;
+			/* Module builds compile DMA-BUF import out; report that, not a bad FD. */
+			return dmabuf_err == -EOPNOTSUPP ? -EOPNOTSUPP : -EINVAL;
 		}
 		rm_filp = cand;
 	}

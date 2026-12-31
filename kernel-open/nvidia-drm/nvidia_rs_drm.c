@@ -1871,6 +1871,8 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 #if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_DMABUF)
 		ret = dma_buf_mmap(obj->import_attach->dmabuf, vma, vma->vm_pgoff);
 #else
+		/* Module builds: dma_buf_mmap() is GPL-only, so GEM-handle mapping of imported DMA-BUFs is withdrawn.
+		 * Clients holding the DMA-BUF fd can still map it directly. */
 		ret = -EOPNOTSUPP;
 #endif
 		if (!ret) {
@@ -3877,13 +3879,8 @@ static int nv_rs_ioctl_gem_import_userspace_memory(struct drm_device *dev,
 
 #ifdef KBUILD_MODNAME
 	mmap_read_lock(current->mm);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
-	pinned = get_user_pages((unsigned long)p->address, (unsigned long)nr_pages,
+	pinned = pin_user_pages((unsigned long)p->address, (unsigned long)nr_pages,
 				FOLL_WRITE | FOLL_LONGTERM, pages);
-#else
-	pinned = get_user_pages((unsigned long)p->address, (unsigned long)nr_pages,
-				FOLL_WRITE | FOLL_LONGTERM, pages, NULL);
-#endif
 	mmap_read_unlock(current->mm);
 #else
 	pinned = pin_user_pages_fast((unsigned long)p->address, (int)nr_pages,
