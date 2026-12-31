@@ -5504,7 +5504,29 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		return NULL;
 	}
 
-	/* Non-GPL: split_page() is EXPORT_SYMBOL_GPL; allocate order-0 pages directly. */
+#ifndef KBUILD_MODNAME
+#ifdef MAX_PAGE_ORDER
+	if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) &&
+	    get_order(aligned_size) <= MAX_PAGE_ORDER) {
+#else
+	if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) &&
+	    get_order(aligned_size) < MAX_ORDER) {
+#endif
+		unsigned int order = get_order(aligned_size);
+		struct page *base_page = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN, order);
+
+		if (base_page) {
+			unsigned int total_pages = 1U << order;
+
+			split_page(base_page, order);
+			for (i = 0; i < page_count; i++)
+				entry->mem.pages[i] = base_page + i;
+			for (; i < total_pages; i++)
+				__free_page(base_page + i);
+		}
+	}
+#endif
+	/* Non-GPL: split_page() is EXPORT_SYMBOL_GPL; allocate order-0 pages directly in module builds. */
 	if (!entry->mem.pages[0]) {
 		for (i = 0; i < page_count; i++) {
 			entry->mem.pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
