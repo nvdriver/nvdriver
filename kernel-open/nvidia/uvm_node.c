@@ -168,7 +168,7 @@ int vfs_path_lookup(struct dentry *dentry, struct vfsmount *mnt, const char *nam
  * May block on path lookup: call it with no driver locks held. */
 #ifdef KBUILD_MODNAME
 #undef NV_RS_SYSTEM_DFL_WQ
-#define NV_RS_SYSTEM_DFL_WQ system_wq
+#define NV_RS_SYSTEM_DFL_WQ NV_RS_SYSTEM_PERCPU_WQ
 #endif
 
 static inline void nv_rs_uvm_put_device(struct device *dev)
