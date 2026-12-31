@@ -322,6 +322,42 @@ if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
             self.assertEqual(self.run_policy(
                 'nvdriver_detach_install_nodes "$1" 0 0', tmp), [])
 
+    def test_trial_install_verification_requires_explicit_target_binding(self):
+        source = (ROOT / "install.sh").read_text()
+        success = 'echo "nvdriver installed and verified."'
+        start = source.index('target=$(nvdriver_effective_pci_target ', source.index('echo "== verify =="'))
+        end = source.index(success, start) + len(success)
+        verify = source[start:end]
+        fakes = """
+set -eu
+UNLOAD_STOCK=1
+nvdriver_modprobe_args=("pci_target=$1")
+nvdriver_effective_pci_target() { printf '%s\\n' "${1#pci_target=}"; }
+nvdriver_verify_target() { printf 'checked %s\\n' "$2"; [[ "$2" != "$unbound" ]]; }
+unbound=$2
+"""
+        first, second = "0000:01:00.0", "0000:02:00.0"
+        for targets, unbound, checked in (
+            (first, first, [first]),
+            (first, "", [first]),
+            (f"{first},{second}", second, [first, second]),
+            (f"{first},{second}", "", [first, second]),
+        ):
+            with self.subTest(targets=targets, unbound=unbound):
+                result = subprocess.run(
+                    ["bash", "--noprofile", "--norc", "-c", fakes + verify, "verify", targets, unbound],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.stdout.splitlines()[:len(checked)],
+                                 [f"checked {bdf}" for bdf in checked])
+                if unbound:
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(f"{unbound} is not bound to nvidia_rs", result.stderr)
+                    self.assertNotIn("installed and verified", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("installed and verified", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
