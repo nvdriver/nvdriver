@@ -281,6 +281,8 @@ pub(crate) struct Ga10xMem {
     /// Turing on the 580 GSP-RM path: the stock CPU-RM's total memory is not the client heap extent but its
     /// `memmgrCalcReservedFbSpaceHal_GM107` reservation off the GSP-RM heap (`fb_heap_gmc::turing_total_from_usable`).
     pub turing_580_total: bool,
+    /// R580 RTX 4090 CPU-RM total for reporting only. Zero keeps the client-heap fallback.
+    pub ad102_580_total: u64,
     map: *mut u64,
     pub int_used: u64,
     pub int_peak: u64,
@@ -414,16 +416,42 @@ impl PtWindow {
     }
 }
 
-/// The GPU behind `pci` is removed or its DMA was revoked (lost during a suspend, AER); null counts as removed.
+/// The GPU behind `pci` is removed, frozen by AER, or has had its DMA revoked.
 ///
 /// # Safety
 /// `pci` is null or a live PCI adapter handle.
 pub(crate) unsafe fn pci_gone(pci: *mut c_void) -> bool {
-    // SAFETY: the caller's contract; both accept null
-    unsafe { nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci) }
+    // SAFETY: the caller provides a live handle or null, which all three checks accept.
+    unsafe {
+        nv_rs_pci_is_removed(pci)
+            || crate::pci::nv_rs_pci_is_aer_mmio_blocked(pci)
+            || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci)
+    }
 }
 
 impl Ga10xMem {
+    /// R580 RTX 4090 [HW]: the static heap is the usable range before the CPU-RM
+    /// carve and reserved heap. Use the map already queried for pool sizing. The
+    /// extra kernel pool (SD-177) only reduces free memory.
+    pub fn record_ad102_580_total(&mut self, device: u16, gmc: bool, access_map: Option<u64>) {
+        use nv_rs_core::gpu::fb_heap_gmc::{cpu_rm_reserved, PmaRegions};
+        self.ad102_580_total = 0;
+        if device != 0x2684
+            || gmc
+            || self.zero_fb
+            || !self.has_display
+            || self.info.pma != Default::default()
+        {
+            return;
+        }
+        if let (Some(map), Some(region)) = (
+            access_map,
+            PmaRegions::single_region(self.info.heap_base, self.info.heap_limit),
+        ) {
+            self.ad102_580_total = region.total(map, cpu_rm_reserved(self.has_display, false), 0);
+        }
+    }
+
     /// The stock CPU-RM's `HEAP_SIZE` (CUDA's total memory); 0 when no modeled region table is available.
     /// On the 580 Turing path the region table is not decoded: derive the total from the static-info heap
     /// range and the Turing reserved heap (`fb_heap_gmc::turing_total_from_usable`).
@@ -444,6 +472,27 @@ impl Ga10xMem {
             );
         }
         0
+    }
+
+    /// The CPU side of `FB_STATS_GET` for GSP-RM's reserved `regions`, with the use of the kernel-side area
+    /// (stock divergence SD-177).
+    pub fn fb_stats(
+        &self,
+        regions: nv_rs_core::gpu::fb_heap_gmc::ReservedRegions,
+    ) -> nv_rs_core::gpu::fb_heap_gmc::FbStats {
+        let reserved = nv_rs_core::gpu::fb_heap_gmc::cpu_rm_reserved(self.has_display, self.v3);
+        nv_rs_core::gpu::fb_heap_gmc::FbStats {
+            fb_length: self.info.fb_length,
+            limit: self.vram_limit_bytes,
+            regions,
+            cut: self
+                .info
+                .pma
+                .cpu_rm_cut(self.access_map, reserved, self.pma_extra_context),
+            access_map: self.access_map,
+            extra_context: self.pma_extra_context,
+            used: self.int_used,
+        }
     }
 
     /// Shrinks the client heap to the stock CPU-RM's total when that is smaller (580 Turing): the stock reserved heap
@@ -692,6 +741,8 @@ impl Ga10xMem {
             return Err(EINVAL);
         }
         sys.alloc_dma_buf(&mut self.sys_pool, aligned)?;
+        // SAFETY: `self.sys_pool` was allocated and mapped by `sys.alloc_dma_buf` above,
+        // and `self.sys_cpu` is cleared before `sys.free_dma_buf` releases the buffer.
         let (cpu_ptr, cpu_bytes) = match unsafe {
             sys.dma()
                 .shared_cpu_ptr(&self.sys_pool.backing, &self.sys_pool.mapping)
@@ -766,6 +817,8 @@ impl Ga10xMem {
         self.sys_cpu = core::ptr::null_mut();
         self.sys_bytes = 0;
         if self.pt_wc {
+            // SAFETY: `self.pt_wc` tracks an active BAR1 WC mapping on the live PCI adapter
+            // handle `self.regs.0`, and `self.pt_wc` is cleared immediately after unmapping.
             unsafe { nv_rs_pci_bar1_wc_unmap(self.regs.0) };
             self.pt_wc = false;
         }
@@ -808,6 +861,8 @@ impl Ga10xMem {
         let rel = addr - self.int_floor;
         let end = rel.checked_add(bytes)?;
         if end <= self.sys_bytes && addr.checked_add(bytes).is_some_and(|e| e <= self.int_top) {
+            // SAFETY: `self.sys_cpu` is a non-null coherent allocation of `self.sys_bytes` bytes
+            // and `rel + bytes <= self.sys_bytes` guarantees the offset stays within that allocation.
             Some(unsafe { self.sys_cpu.add(rel as usize) })
         } else {
             None
@@ -855,7 +910,11 @@ impl Ga10xMem {
             return self
                 .sys_pool_ptr(fb, 4)
                 .filter(|_| (fb & 3) == 0)
-                .map_or(0, |p| unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
+                .map_or(0, |p| {
+                    // SAFETY: `sys_pool_ptr(fb, 4)` verified `p` is within the 4 KiB-aligned
+                    // coherent sysmem pool and `(fb & 3) == 0` guarantees 4-byte alignment.
+                    unsafe { core::ptr::read_volatile(p.cast::<u32>()) }
+                });
         }
         let a = self.window(fb);
         self.regs.rd(a)
@@ -867,6 +926,8 @@ impl Ga10xMem {
                 return Err(EINVAL);
             }
             let p = self.sys_pool_ptr(fb, 4).ok_or(EINVAL)?;
+            // SAFETY: `sys_pool_ptr(fb, 4)` verified `p` is within the 4 KiB-aligned coherent
+            // sysmem pool and `(fb & 3) == 0` guarantees 4-byte alignment.
             return Ok(unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
         }
         let a = self.try_window(fb)?;
@@ -878,6 +939,8 @@ impl Ga10xMem {
             if (fb & 3) == 0
                 && let Some(p) = self.sys_pool_ptr(fb, 4)
             {
+                // SAFETY: `sys_pool_ptr(fb, 4)` verified `p` is within the 4 KiB-aligned coherent
+                // sysmem pool and `(fb & 3) == 0` guarantees 4-byte alignment.
                 unsafe { core::ptr::write_volatile(p.cast::<u32>(), v) };
             }
             return;
@@ -892,6 +955,8 @@ impl Ga10xMem {
                 return Err(EINVAL);
             }
             let p = self.sys_pool_ptr(fb, 4).ok_or(EINVAL)?;
+            // SAFETY: `sys_pool_ptr(fb, 4)` verified `p` is within the 4 KiB-aligned coherent
+            // sysmem pool and `(fb & 3) == 0` guarantees 4-byte alignment.
             unsafe { core::ptr::write_volatile(p.cast::<u32>(), v) };
             return Ok(());
         }
@@ -910,6 +975,8 @@ impl Ga10xMem {
             {
                 let dst = p.cast::<u32>();
                 for (i, &w) in words.iter().enumerate() {
+                    // SAFETY: `sys_pool_ptr` verified all `words.len() * 4` bytes are within the
+                    // 4 KiB-aligned coherent sysmem pool and `(fb & 3) == 0` guarantees alignment.
                     unsafe { core::ptr::write_volatile(dst.add(i), w) };
                 }
             }
@@ -964,6 +1031,8 @@ impl Ga10xMem {
         }
         if self.pt_wc {
             let mut dummy = 0u64;
+            // SAFETY: `self.pt_wc` tracks an active BAR1 WC window on the live PCI adapter
+            // handle `self.regs.0`, and `&mut dummy` is a valid aligned `u64` out-parameter.
             let rc = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
             if rc != 0 {
                 return Err(rc);
@@ -1030,9 +1099,14 @@ impl Ga10xMem {
         if self.zero_fb {
             if let Some(p) = self.sys_pool_ptr(fb, 8) {
                 if (fb & 7) == 0 {
+                    // SAFETY: `sys_pool_ptr(fb, 8)` verified 8 bytes lie within the 4 KiB-aligned
+                    // coherent sysmem pool and `(fb & 7) == 0` guarantees 8-byte alignment.
                     return unsafe { core::ptr::read_volatile(p.cast::<u64>()) };
                 } else if (fb & 3) == 0 {
+                    // SAFETY: `sys_pool_ptr(fb, 8)` verified 8 bytes lie within the 4 KiB-aligned
+                    // coherent sysmem pool and `(fb & 3) == 0` guarantees 4-byte alignment for both words.
                     let lo = unsafe { core::ptr::read_volatile(p.cast::<u32>()) };
+                    // SAFETY: `p + 4` lies within the 8-byte range verified by `sys_pool_ptr(fb, 8)`.
                     let hi = unsafe { core::ptr::read_volatile(p.cast::<u32>().add(1)) };
                     return u64::from(lo) | (u64::from(hi) << 32);
                 }
@@ -1042,6 +1116,8 @@ impl Ga10xMem {
         if (fb & 7) == 0 {
             if let Some(rel) = self.pt_wc_off(fb, 8) {
                 let mut v = 0u64;
+                // SAFETY: `pt_wc_off(fb, 8)` verified `[rel, rel + 8)` lies in the mapped BAR1 WC
+                // window on live `self.regs.0`, and `&mut v` is a valid aligned `u64` out-parameter.
                 if unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, rel, &mut v) } == 0 {
                     return v;
                 }
@@ -1087,8 +1163,12 @@ impl Ga10xMem {
         if self.zero_fb {
             if let Some(p) = self.sys_pool_ptr(fb, 8) {
                 if (fb & 7) == 0 {
+                    // SAFETY: `sys_pool_ptr(fb, 8)` verified 8 bytes lie within the 4 KiB-aligned
+                    // coherent sysmem pool and `(fb & 7) == 0` guarantees 8-byte alignment.
                     unsafe { core::ptr::write_volatile(p.cast::<u64>(), v) };
                 } else if (fb & 3) == 0 {
+                    // SAFETY: `sys_pool_ptr(fb, 8)` verified 8 bytes lie within the 4 KiB-aligned
+                    // coherent sysmem pool and `(fb & 3) == 0` guarantees 4-byte alignment for both words.
                     unsafe {
                         core::ptr::write_volatile(p.cast::<u32>(), v as u32);
                         core::ptr::write_volatile(p.cast::<u32>().add(1), (v >> 32) as u32);
@@ -1184,6 +1264,8 @@ impl Ga10xMem {
             let dst = p.cast::<u32>();
             let count = (bytes / 4) as usize;
             for i in 0..count {
+                // SAFETY: `sys_pool_ptr(fb, bytes)` verified all `count * 4` bytes lie within
+                // the 4 KiB-aligned coherent sysmem pool and `(fb & 3) == 0` guarantees alignment.
                 unsafe { core::ptr::write_volatile(dst.add(i), v) };
             }
             return Ok(());
@@ -1193,6 +1275,8 @@ impl Ga10xMem {
         }
         if bytes > 0 && bytes <= u64::from(u32::MAX) * 4 {
             if let Some(rel) = self.pt_wc_off(fb, bytes) {
+                // SAFETY: `pt_wc_off(fb, bytes)` verified `[rel, rel + bytes)` lies in the mapped
+                // BAR1 WC window on live `self.regs.0` and `bytes / 4` fits in `u32`.
                 if unsafe { nv_rs_pci_bar1_wc_fill32(self.regs.0, rel, v, (bytes / 4) as u32) } == 0
                 {
                     return Ok(());
@@ -1202,8 +1286,11 @@ impl Ga10xMem {
         while bytes > 0 {
             let a = self.window(fb);
             let n = bytes.min(0x10_0000 - (fb & 0xffff));
-            let rc =
-                unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), v, (n / 4) as u32) };
+            let rc = {
+                // SAFETY: `self.regs.0` is the live PCI adapter handle and `[a, a + n)` lies inside
+                // the 1 MiB BAR0 PRAMIN window selected by `self.window(fb)`.
+                unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), v, (n / 4) as u32) }
+            };
             if rc != 0 {
                 return Err(rc);
             }
@@ -1235,11 +1322,15 @@ impl Ga10xMem {
             let out = p.cast::<u64>();
             for i in 0..count {
                 let pa = phys_start.wrapping_add(i.wrapping_mul(step_bytes));
+                // SAFETY: `sys_pool_ptr(dst, count * 8)` verified all `count` 8-byte PTE slots
+                // lie within the 4 KiB-aligned coherent sysmem pool and `(dst & 7) == 0`.
                 unsafe { core::ptr::write_volatile(out.add(i as usize), (pa >> 4) | flags) };
             }
             return Ok(());
         }
         if let Some(rel) = self.pt_wc_off(dst, count * 8) {
+            // SAFETY: `pt_wc_off(dst, count * 8)` verified `[rel, rel + count * 8)` lies in the
+            // mapped BAR1 WC window on the live PCI adapter handle `self.regs.0`.
             let rc = unsafe {
                 nv_rs_pci_bar1_wc_write_vram_ptes(
                     self.regs.0,
@@ -1256,6 +1347,8 @@ impl Ga10xMem {
         }
         let pt_bar0 = self.window(pt);
         let a = u64::from(pt_bar0 + (start_idx as u32) * 8);
+        // SAFETY: `self.regs.0` is the live PCI adapter handle and `a` is the BAR0 PRAMIN offset
+        // of the `count` PTEs within the page table selected by `self.window(pt)`.
         let rc = unsafe {
             nv_rs_ga10x_bar0_write_vram_ptes(
                 self.regs.0,
@@ -1293,11 +1386,15 @@ impl Ga10xMem {
             let p = self.sys_pool_ptr(dst, count * 8).ok_or(EINVAL)?;
             let out = p.cast::<u64>();
             for (i, &dma) in dmas.iter().enumerate() {
+                // SAFETY: `sys_pool_ptr(dst, count * 8)` verified all `dmas.len()` 8-byte PTE
+                // slots lie within the 4 KiB-aligned coherent sysmem pool and `(dst & 7) == 0`.
                 unsafe { core::ptr::write_volatile(out.add(i), (dma >> 4) | flags) };
             }
             return Ok(());
         }
         if let Some(rel) = self.pt_wc_off(dst, count * 8) {
+            // SAFETY: `pt_wc_off(dst, count * 8)` verified `[rel, rel + count * 8)` lies in the
+            // mapped BAR1 WC window on live `self.regs.0`, and `dmas` is valid for `count` reads.
             let rc = unsafe {
                 nv_rs_pci_bar1_wc_write_sysmem_ptes(
                     self.regs.0,
@@ -1313,6 +1410,8 @@ impl Ga10xMem {
         }
         let pt_bar0 = self.window(pt);
         let a = u64::from(pt_bar0 + (start_idx as u32) * 8);
+        // SAFETY: `self.regs.0` is the live PCI adapter handle, `a` is the BAR0 PRAMIN offset of
+        // the `count` PTEs, and `dmas` is valid for `count` `u64` reads during the synchronous call.
         let rc = unsafe {
             nv_rs_ga10x_bar0_write_sysmem_ptes(self.regs.0, a, dmas.as_ptr(), flags, count as u32)
         };
@@ -1335,20 +1434,27 @@ impl Ga10xMem {
             {
                 let out = p.cast::<u64>();
                 for i in 0..count as usize {
+                    // SAFETY: `sys_pool_ptr(dst, count * 8)` verified all `count` 8-byte PTE
+                    // slots lie within the 4 KiB-aligned coherent sysmem pool and `(dst & 7) == 0`.
                     unsafe { core::ptr::write_volatile(out.add(i), 0) };
                 }
             }
             return;
         }
         if let Some(rel) = self.pt_wc_off(dst, count * 8) {
+            // SAFETY: `pt_wc_off(dst, count * 8)` verified `[rel, rel + count * 8)` lies in the
+            // mapped BAR1 WC window on the live PCI adapter handle `self.regs.0`.
             if unsafe { nv_rs_pci_bar1_wc_fill32(self.regs.0, rel, 0, (count as u32) * 2) } == 0 {
                 return;
             }
         }
         let pt_bar0 = self.window(pt);
         let a = pt_bar0 + (start_idx as u32) * 8;
-        let _ =
-            unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), 0, (count as u32) * 2) };
+        let _ = {
+            // SAFETY: `self.regs.0` is the live PCI adapter handle and `a` is the BAR0 PRAMIN offset
+            // of the `count` 8-byte PTEs (`count * 2` dwords) within the page table.
+            unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), 0, (count as u32) * 2) }
+        };
     }
 
     // ---- kernel-side video memory: 4 KiB pages, first fit ----
@@ -1383,11 +1489,15 @@ impl Ga10xMem {
     }
 
     fn bit(&self, i: usize) -> bool {
+        // SAFETY: `self.map` is a non-null heap bitmap of `self.int_pages.div_ceil(64)` `u64`
+        // words and all callers pass `i < self.int_pages`.
         unsafe { *self.map.add(i / 64) >> (i % 64) & 1 != 0 }
     }
 
     fn set_bits(&mut self, start: usize, n: usize, on: bool) {
         for i in start..start + n {
+            // SAFETY: `self.map` is a non-null heap bitmap of `self.int_pages.div_ceil(64)` `u64`
+            // words, all callers pass `start + n <= self.int_pages`, and `&mut self` grants exclusive access.
             let w = unsafe { &mut *self.map.add(i / 64) };
             if on {
                 *w |= 1 << (i % 64);
@@ -1429,9 +1539,13 @@ impl Ga10xMem {
         None
     }
 
-    /// Room the area keeps for what only it can hold while context buffers have lent chunks to go to: an eighth.
+    /// Room the area keeps for what only it can hold (page tables, instance blocks, USERD) while context buffers have
+    /// lent chunks to go to: half. Every client brings its own page tables, instance blocks and USERD, and context
+    /// buffers placed in the area stay there until their objects are freed. With an eighth, 32 concurrent Vulkan
+    /// clients filled an 80 MiB area on an RTX 3060 and page-table pages were refused (`NO_MEMORY` on their memory
+    /// allocations), where stock, which places these anywhere in its heap, ran 96.
     pub fn ctx_headroom(&self) -> u64 {
-        ((self.int_pages as u64) << 12) / 8
+        ((self.int_pages as u64) << 12) / 2
     }
 
     /// `[pa, pa + bytes)` lies in the kernel-side area and in the 1:1 BAR1 window ([`Self::zero_through_bar1`]). Not
@@ -3980,6 +4094,11 @@ impl Ga10xMem {
         }
     }
 
+    /// Check the raw report before exposure policy can hide its only engine.
+    pub fn has_engine_report(&self) -> bool {
+        self.info.engine_caps.iter().any(|&word| word != 0)
+    }
+
     /// `GspStaticConfigInfo.engineCaps` by `NV2080_ENGINE_TYPE` (on an RTX 3090: GR0 1, COPY0..4 9..0xd, NVDEC0
     /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). On the RTX 3090 NVIDIA's kernel side exposes all but SEC2 and
     /// COPY4 (its GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on that card; CE4 work faults with RC 71 when a client
@@ -4087,6 +4206,7 @@ impl fw::Bar1RootIo for Ga10xMem {
     }
 
     fn flush_writes(&self) {
+        // SAFETY: `nv_rs_pci_context_wc_flush` is a stateless CPU write-combining barrier.
         unsafe { nv_rs_pci_context_wc_flush() }
     }
 
@@ -4314,7 +4434,7 @@ mod tests {
         fn fixture_gsp_reg_touched(offset: u64) -> bool;
     }
 
-    /// A 64 KiB area at 16 MiB (16 pages, one bitmap word, 8 KiB headroom) with nothing lent.
+    /// A 64 KiB area at 16 MiB (16 pages, one bitmap word, 32 KiB headroom) with nothing lent.
     fn small_area() -> Ga10xMem {
         // SAFETY: an all-zero Ga10xMem is valid (no area, no chunks); the fields the tests use are set here.
         let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
@@ -4323,7 +4443,7 @@ mod tests {
         mem.int_floor = 16 << 20;
         mem.int_top = mem.int_floor + 0x1_0000;
         mem.int_pages = 16;
-        assert_eq!(mem.ctx_headroom(), 0x2000);
+        assert_eq!(mem.ctx_headroom(), 0x8000);
         mem
     }
 
@@ -4409,7 +4529,7 @@ mod tests {
         mem.free(small, 0x8000);
         assert_eq!(mem.spill_used, 0);
         // Empty: given back only once the area alone holds the buffers and keeps its headroom
-        // (15 pages free: 16 + 2 do not fit, 4 + 2 do).
+        // (15 pages free: 16 + 8 do not fit, 4 + 8 do).
         assert_eq!(mem.spill_take_empty(&[0x1_0000]), None);
         assert_eq!(mem.spill_take_empty(&[0x4000]), Some(7));
         assert_eq!(mem.spill_take_empty(&[]), None);
@@ -4417,9 +4537,11 @@ mod tests {
         // A full chunk: context buffers take the area only down to its headroom; page tables still get it.
         assert!(mem.spill_add(lent, 8));
         assert_eq!(mem.alloc_ctx(SPILL_CHUNK, 0x1000), Some(lent));
-        let a = mem.alloc_ctx(0xc000, 0x1000).unwrap();
+        // 15 pages free, 8 of them headroom: a 7-page context buffer still fits, then none
+        assert_eq!(mem.alloc_ctx(0x8000, 0x1000), None);
+        let a = mem.alloc_ctx(0x7000, 0x1000).unwrap();
         assert_eq!(a, mem.int_floor + 0x1000);
-        assert_eq!(mem.int_free(), 0x3000);
+        assert_eq!(mem.int_free(), 0x8000);
         assert_eq!(mem.alloc_ctx(0x2000, 0x1000), None);
         assert!(mem.alloc(0x2000, 0x1000).is_some());
 
@@ -4444,19 +4566,20 @@ mod tests {
         // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
         unsafe { fixture_gsp_regs(true) };
         let mut mem = small_area();
-        // fill the area a page at a time, then free two of every four: 8 pages (32 KiB) free, in runs of two
+        // fill the area a page at a time, then free three of every four: 12 pages (48 KiB) free, in runs of three
         let held: [u64; 16] = core::array::from_fn(|_| mem.alloc(0x1000, 0x1000).unwrap());
         for (i, &pa) in held.iter().enumerate() {
-            if i % 4 < 2 {
+            if i % 4 < 3 {
                 mem.free(pa, 0x1000);
             }
         }
-        assert_eq!(mem.int_free(), 0x8000);
+        assert_eq!(mem.int_free(), 0xc000);
         // SAFETY: `map` points at the area's one bitmap word, allocated in `small_area`.
         let before = unsafe { *mem.map };
-        // three runs of two fit above the two-page headroom; a fourth would eat into it, a four-page run is nowhere
-        assert!(mem.fits(&[0x2000, 0x2000, 0x2000], false));
-        assert!(!mem.fits(&[0x2000; 4], false));
+        // one run of three fits above the eight-page headroom; a second would eat into it, a four-page run is nowhere
+        // though 4 + 8 pages are free
+        assert!(mem.fits(&[0x3000], false));
+        assert!(!mem.fits(&[0x3000; 2], false));
         assert!(!mem.fits(&[0x4000], false));
         // SAFETY: as above.
         assert_eq!(unsafe { *mem.map }, before, "a trial placement leaves nothing marked");

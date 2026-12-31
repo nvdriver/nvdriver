@@ -34,10 +34,10 @@ class Collect9pModulesTests(unittest.TestCase):
                 (base / "9p.ko").touch()
                 (base / "modules.dep").write_text(f"{compressed.name}:\n9p.ko:\n")
 
-                def kernel_path(value):
+                def kernel_path(value, base=base):
                     return base if value == "/lib/modules/fake" else Path(value)
 
-                def timeout(argv, *, stdout, check, timeout):
+                def timeout(argv, *, stdout, check, timeout, exe=exe, compressed=compressed):
                     self.assertEqual(argv, [exe, "-d", "-c", str(compressed)])
                     self.assertTrue(check)
                     self.assertEqual(timeout, 60)
@@ -117,7 +117,11 @@ class RunVgpuVkpeakTests(unittest.TestCase):
             for package, error in ((damaged, zipfile.BadZipFile), (ambiguous, ValueError)):
                 with self.subTest(error=error):
                     binary.write_bytes(b"known good")
-                    with mock.patch.object(harness, "download_file", side_effect=lambda url, p: p.write_bytes(package)):
+                    with mock.patch.object(
+                        harness,
+                        "download_file",
+                        side_effect=lambda url, p, package=package: p.write_bytes(package),
+                    ):
                         with self.assertRaises(error):
                             harness.ensure_vkpeak(cache, force_fetch=True)
                     self.assertEqual(harness.ensure_vkpeak(cache).read_bytes(), b"known good")
@@ -1021,6 +1025,46 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
         self.assertFalse(timed_out["supported"])
         self.assertFalse(timed_out["unsupported"])
         self.assertEqual(timed_out["rc"], 124)
+
+        # A capabilities message is not a measurement.
+        missing = _run_vkmark_scenario(
+            'echo "[defaults] MaxFPS: 60 FrameTime: unknown"\n'
+            'echo "Error: ExtensionNotPresent" >&2\n'
+            'exit 1'
+        )
+        self.assertTrue(missing["unsupported"])
+
+        # A scene ran before a later extension failure. A missing fallback
+        # must not turn that failure into an optional skip, in either order.
+        partial = (
+            'echo "[vertex] duration=3: FPS: 5.0 FrameTime: 200.0 ms"\n'
+            'echo "Error: ExtensionNotPresent" >&2\n'
+            'exit 1\n'
+        )
+        for backend in ("headless", "display"):
+            with self.subTest(failed_backend=backend):
+                result = _run_vkmark_scenario(
+                    f'if [ "$2" = "{backend}" ]; then\n' + partial + 'fi\n'
+                    'echo "Error: Failed to find specified window system $2" >&2\n'
+                    'exit 1'
+                )
+                self.assertEqual(result["winsys"], "display")
+                self.assertEqual(result["rc"], 1)
+                self.assertFalse(result["supported"])
+                self.assertFalse(result["unsupported"])
+
+        fallback = _run_vkmark_scenario(
+            'if [ "$2" = "headless" ]; then\n' + partial + 'fi\n'
+            'echo "Device Name: NVIDIA GeForce RTX 3060"\n'
+            'echo "[cube] duration=3: FPS: 1500 FrameTime: 0.667 ms"\n'
+            'exit 0'
+        )
+        self.assertEqual(fallback["winsys"], "display")
+        self.assertEqual(fallback["rc"], 0)
+        self.assertTrue(fallback["nvidia_renderer"])
+        self.assertTrue(fallback["supported"])
+        self.assertFalse(fallback["unsupported"])
+        self.assertEqual([s["scene"] for s in fallback["scenes"]], ["cube"])
 
     def test_guest_icd_manifest_translation_keeps_lib_paths_consistent(self) -> None:
         no_gpu_script = harness.build_init_script(
