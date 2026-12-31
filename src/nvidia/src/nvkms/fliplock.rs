@@ -126,18 +126,37 @@ pub struct FlipLockRecord {
 }
 
 /// Decoded 580.178.04 `SET_FLIPLOCK_GROUP` request (`+0..+324`).
+///
+/// Constructed via [`parse_request_580`], which enforces `1 <= count <= MAX_RECORDS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlipLockRequest {
     pub enable: bool,
-    pub records: [FlipLockRecord; MAX_RECORDS],
-    pub count: usize,
+    records: [FlipLockRecord; MAX_RECORDS],
+    count: usize,
 }
 
 impl FlipLockRequest {
+    /// Returns the number of active decoded records (`<= MAX_RECORDS`).
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Returns `true` if this request has zero active records.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
     /// Returns the active prefix of decoded records (before the first zero `disp_mask`).
     #[inline]
     pub fn active_records(&self) -> &[FlipLockRecord] {
-        &self.records[..self.count]
+        let n = if self.count > MAX_RECORDS {
+            MAX_RECORDS
+        } else {
+            self.count
+        };
+        &self.records[..n]
     }
 }
 
@@ -249,12 +268,17 @@ pub struct GroupMember {
 }
 
 /// One saved flip-lock request group in the global list (`.data + 0x180`).
+///
+/// Every field is a primitive integer or `bool` whose all-zero bit pattern
+/// represents an empty slot (`len == 0`, `has_active_lock_group == false`),
+/// so zero-initialized (`.bss` or `kzalloc`) storage is immediately valid.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlipLockGroup {
     members: [GroupMember; MAX_GROUP_MEMBERS],
     len: usize,
     /// Matched hardware lock group ID currently enabled for this request group (`+0x48`).
-    active_lock_group: Option<u32>,
+    active_lock_group_id: u32,
+    has_active_lock_group: bool,
 }
 
 impl FlipLockGroup {
@@ -264,7 +288,8 @@ impl FlipLockGroup {
             hw_head_mask: 0,
         }; MAX_GROUP_MEMBERS],
         len: 0,
-        active_lock_group: None,
+        active_lock_group_id: 0,
+        has_active_lock_group: false,
     };
 
     #[inline]
@@ -275,7 +300,22 @@ impl FlipLockGroup {
     #[inline]
     fn clear(&mut self) {
         self.len = 0;
-        self.active_lock_group = None;
+        self.active_lock_group_id = 0;
+        self.has_active_lock_group = false;
+    }
+
+    #[inline]
+    fn set_active_lock_group(&mut self, lg: Option<u32>) {
+        match lg {
+            Some(id) => {
+                self.active_lock_group_id = id;
+                self.has_active_lock_group = true;
+            }
+            None => {
+                self.active_lock_group_id = 0;
+                self.has_active_lock_group = false;
+            }
+        }
     }
 
     #[inline]
@@ -286,7 +326,8 @@ impl FlipLockGroup {
             i += 1;
         }
         self.len = src.len;
-        self.active_lock_group = src.active_lock_group;
+        self.active_lock_group_id = src.active_lock_group_id;
+        self.has_active_lock_group = src.has_active_lock_group;
     }
 
     /// Returns the populated `(disp_id, hw_head_mask)` members of this group.
@@ -298,7 +339,11 @@ impl FlipLockGroup {
     /// Returns the currently enabled hardware lock group ID, if any.
     #[inline]
     pub const fn active_lock_group(&self) -> Option<u32> {
-        self.active_lock_group
+        if self.has_active_lock_group {
+            Some(self.active_lock_group_id)
+        } else {
+            None
+        }
     }
 
     /// Returns `true` if `self` and `other` intersect on any `(disp_id, hw_head_mask)` pair.
@@ -400,12 +445,33 @@ impl Default for FlipLockTable {
 }
 
 impl FlipLockTable {
-    /// Creates an empty flip-lock group table.
+    /// Constant empty table template for `.bss` / `static` placement or
+    /// kernel-side byte-copy initialization (matching `nv_rs_rmapi_init`).
+    pub const EMPTY: Self = Self::new();
+
+    /// Creates an empty flip-lock group table for static or host storage.
+    ///
+    /// Kernel callers initializing dynamically allocated storage should use
+    /// zero-initialized (`kzalloc`) memory (every field's all-zero bit pattern
+    /// is valid and empty) or copy [`Self::EMPTY`] byte-by-byte and call
+    /// [`Self::init_in_place`], rather than materializing the ~4.7 KiB table on
+    /// the kernel stack.
     pub const fn new() -> Self {
         Self {
             slots: [FlipLockGroup::EMPTY; MAX_SAVED_GROUPS],
             scratch: FlipLockGroup::EMPTY,
         }
+    }
+
+    /// Initializes or resets all saved groups and scratch state in place without
+    /// constructing a large stack temporary or emitting `memcpy`/`memset`.
+    pub fn init_in_place(&mut self) {
+        let mut i = 0usize;
+        while i < MAX_SAVED_GROUPS {
+            self.slots[i].clear();
+            i += 1;
+        }
+        self.scratch.clear();
     }
 
     /// Returns the number of currently saved flip-lock request groups.
@@ -571,12 +637,12 @@ impl FlipLockTable {
         while i < MAX_SAVED_GROUPS {
             let group = &mut self.slots[i];
             if group.is_occupied()
-                && group.active_lock_group.is_none()
+                && group.active_lock_group().is_none()
                 && group.len > 1
                 && env.disp_lock_group(group.members[0].disp_id) == Some(lock_group_id)
                 && env.lock_group_matches(lock_group_id, group.members())
             {
-                group.active_lock_group = Some(lock_group_id);
+                group.set_active_lock_group(Some(lock_group_id));
                 env.enable_lock_group(lock_group_id, group.members());
                 enabled += 1;
             }
@@ -597,9 +663,9 @@ impl FlipLockTable {
         let mut i = 0usize;
         while i < MAX_SAVED_GROUPS {
             let group = &mut self.slots[i];
-            if group.is_occupied() && group.active_lock_group == Some(lock_group_id) {
+            if group.is_occupied() && group.active_lock_group() == Some(lock_group_id) {
                 env.disable_lock_group(lock_group_id, group.members());
-                group.active_lock_group = None;
+                group.set_active_lock_group(None);
                 disabled += 1;
             }
             i += 1;
@@ -645,7 +711,7 @@ impl FlipLockTable {
     }
 
     fn disable_and_clear_slot(slot: &mut FlipLockGroup, env: &mut impl FlipLockEnvironment) {
-        if let Some(lg) = slot.active_lock_group {
+        if let Some(lg) = slot.active_lock_group() {
             env.disable_lock_group(lg, slot.members());
         }
         slot.clear();
@@ -699,7 +765,7 @@ impl FlipLockTable {
         if !env.lock_group_matches(lg, group.members()) {
             return None;
         }
-        group.active_lock_group = Some(lg);
+        group.set_active_lock_group(Some(lg));
         env.enable_lock_group(lg, group.members());
         Some(lg)
     }
@@ -709,6 +775,9 @@ impl FlipLockTable {
         env: &impl FlipLockEnvironment,
         candidate: &mut FlipLockGroup,
     ) -> Result<(), FlipLockError> {
+        if req.count > MAX_RECORDS {
+            return Err(FlipLockError::TooManyMembers);
+        }
         let records = req.active_records();
         if records.is_empty() {
             return Err(FlipLockError::EmptyList);
@@ -1358,7 +1427,8 @@ mod tests {
         idx::put_u32(&mut buf, rec2 + 4, 1);
         idx::put_u32(&mut buf, rec2 + 8, 1);
         let req = parse_request_580(&buf).unwrap();
-        assert_eq!(req.count, 1);
+        assert_eq!(req.len(), 1);
+        assert!(!req.is_empty());
 
         let mut env = MockEnv::two_device_fixture(Some(11));
         let mut table = FlipLockTable::new();
@@ -1465,5 +1535,36 @@ mod tests {
         );
         assert!(table.is_empty());
         assert_eq!(env.disabled_calls.len(), 1);
+    }
+
+    #[test]
+    fn init_in_place_and_oversized_request_count_are_safe() {
+        let mut table = FlipLockTable::EMPTY;
+        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
+        for slot in 0..MAX_SAVED_GROUPS {
+            assert!(table.get(slot).is_none());
+        }
+
+        let mut env = MockEnv::two_device_fixture(Some(17));
+        let buf = make_req_buf(true, &[(1, 1, &[1]), (2, 1, &[1])]);
+        let out = table.submit_raw_580(&buf, &mut env).unwrap();
+        assert_eq!(out.saved_slot, Some(0));
+        assert_eq!(out.enabled_lock_group, Some(17));
+        assert_eq!(table.len(), 1);
+
+        // In-place reset clears all occupied slots without constructing a stack temporary.
+        table.init_in_place();
+        assert!(table.is_empty());
+        assert!(table.get(0).is_none());
+
+        // Defensive check: even an internally forged oversized count never panics.
+        let mut forged = parse_request_580(&buf).unwrap();
+        forged.count = MAX_RECORDS + 1;
+        assert_eq!(forged.active_records().len(), MAX_RECORDS);
+        assert_eq!(
+            table.submit(&forged, &mut env),
+            Err(FlipLockError::TooManyMembers)
+        );
     }
 }
