@@ -875,6 +875,13 @@ static void nv_rs_kms_client_dpy_attr(struct nv_rs_modeset_file *f, u32 *h, u32 
 static int nv_rs_nvkms_validate_set_dpy_attribute(u64 a, u32 s, u32 d, u32 h, u32 dpy) {
     (void)a; (void)s; (void)d; (void)h; (void)dpy; return 0;
 }
+/* The DPMS handler (PR #2000) authorizes under the ownership locks, takes a
+ * device reference, and holds it across the commit_lock wait; this harness
+ * does not model refcounts, so the reference is the device itself. */
+static struct nv_rs_kms_device *kms_dev_get(struct nv_rs_kms_device *dev) {
+    return dev;
+}
+static void kms_close_device(struct nv_rs_kms_device *dev) { (void)dev; }
 static bool nv_rs_modeset_find_conn_type(struct nv_rs_modeset_file *f, u32 d, u32 h,
                                          u32 dpy, u32 *rm, u32 *ct) {
     (void)f; (void)d; (void)h; (void)dpy;

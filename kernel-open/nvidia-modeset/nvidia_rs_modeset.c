@@ -877,6 +877,10 @@ struct nv_rs_kms_mem_entry {
 	/* Filled only when this module unloads with the entry still retained (kms_park_retained_mem_list):
 	 * the core module then owns the backing and the entry's allocation, and frees both. */
 	struct nv_rs_modeset_sysmem_park park;
+	/* GPU removal detached this entry's RM handles / BAR1 cookie / sysmem DMA
+	 * while GSP-RM was still live (kms_detach_mem_list_gpu_locked); only the
+	 * host backing remains for its surviving holders. */
+	bool gpu_detached;
 	/* Intrusive zero-allocation deferred BAR1 ref release (under kms_deferred_put_lock). */
 	struct list_head bar1_put_link;
 	struct nv_rs_kms_device *bar1_put_dev;
@@ -1023,9 +1027,21 @@ struct nv_rs_kms_retained_session {
 	struct list_head link;
 	struct list_head retiring_link;
 	bool retiring;
+	/* A same-client destroy was confirmed while this record was retiring;
+	 * protected by nv_rs_kms_lock.  Marked by the same-client sweep in
+	 * kms_retire_retained_sessions(); a free of this record that then
+	 * fails releases it on that confirmation instead of un-retiring it,
+	 * because the client is destroyed and a later retry of its handle can
+	 * only answer INVALID_OBJECT_HANDLE. */
+	bool client_confirmed;
 	u64 seq;
 	u32 gpu_id;
 	u32 h_client;
+	/* Device whose removal published this record (NULL otherwise), protected
+	 * by nv_rs_kms_lock.  A confirming retirement clears the device's
+	 * unconfirmed_client_on_remove through this back-link; the link is
+	 * cleared before the device is freed (kms_put_device_locked). */
+	struct nv_rs_kms_device *remove_dev;
 	u32 unquiesced_sink_mask;
 	u32 unquiesced_fec_mask;
 	u32 unquiesced_fec_ready_mask;
@@ -1100,6 +1116,12 @@ struct nv_rs_kms_device {
 	u64 dsc_teardown_gen;            /* bumped under nv_rs_kms_lock on cleanup/reuse */
 	struct mutex conn_probe_lock;    /* serializes RM GET_CONNECT_STATE sample + publish */
 	struct nv_rs_kms_retained_session *session_retention;
+	/* Removal-time retention: recorded when the removal's root FREE could not
+	 * be confirmed; the retained-session record published from remove_retention
+	 * is settled by the final close's confirmation. */
+	bool client_freed_on_remove;
+	u32 unconfirmed_client_on_remove;
+	struct nv_rs_kms_retained_session *remove_retention;
 	/* Intrusive zero-allocation deferred BAR1 ref release (under kms_deferred_put_lock). */
 	struct list_head bar1_put_link;
 	unsigned int bar1_deferred_puts;
@@ -2043,8 +2065,12 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 }
 
 static int kms_revoke_bar1_deadline(u32 gpu_id, bool include_static,
-				    bool permanent, bool runtime_owner,
-				    bool has_deadline, unsigned long deadline);
+				     bool permanent, bool runtime_owner,
+				     bool has_deadline, unsigned long deadline);
+static void kms_teardown_gpu_display(u32 gpu_id);
+static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
+					   bool release_vram_entries);
+static void kms_close_device(struct nv_rs_kms_device *dev);
 
 /*
  * The GPU goes (nvidia_rs's removal, before it waits for this GPU's modeset opens to be given back). No new reference
@@ -2086,7 +2112,67 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 		nv_rs_drm_cbs.gpu_remove(gpu_id);
 	up_read(&nv_rs_drm_lifecycle_rwsem);
 	nv_rs_modeset_revoke_gpu_devices(gpu_id);
+	/* Tear down the hardware display session (drain/stop FE pushbuffer client,
+	 * detach display channel pushbuffers, free display channels + RM client)
+	 * synchronously while nvidia_rs still owns a live GSP-RM session.  Any
+	 * surviving GEM/semsurf holders keep their nv_rs_kms_device reference and
+	 * host-side memory entries alive until their own release runs. */
+	kms_teardown_gpu_display(gpu_id);
 }
+static void kms_teardown_gpu_display(u32 gpu_id)
+{
+	for (;;) {
+		struct nv_rs_kms_device *dev, *target = NULL;
+
+		/* The global open/close mutex is held only for the list moves below: a
+		 * first open or a close of a device on ANOTHER GPU must not wait behind
+		 * this GPU's commit-lock wait and RM teardown.  Nothing here needs it
+		 * across the teardown: the removing table (set by nv_rs_ms_cb_remove)
+		 * refuses new opens of THIS GPU, the reference taken with the target
+		 * keeps a concurrent final close of a surviving GEM/semsurf holder to a
+		 * refcount drop (its teardown then runs from this loop's closing
+		 * kms_close_device below), and the closing-link del + wake use the
+		 * closing lock alone. */
+		mutex_lock(&nv_rs_kms_open_lock);
+		mutex_lock(&nv_rs_kms_lock);
+		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+			if (dev->gpu_id == gpu_id &&
+			    (dev->h_client != 0U || dev->rm_open ||
+			     dev->disp_bar0 || dev->disp_fe)) {
+				dev->refcount++;
+				target = dev;
+				break;
+			}
+		}
+		if (target) {
+			unsigned long flags;
+
+			list_del_init(&target->link);
+			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+			list_add_tail(&target->closing_link, &nv_rs_kms_closing_devices);
+			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&nv_rs_kms_open_lock);
+
+		if (!target)
+			break;
+		mutex_lock(&target->commit_lock);
+		kms_teardown_display_hw_locked(target, false);
+		mutex_unlock(&target->commit_lock);
+		{
+			unsigned long flags;
+
+			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+			list_del_init(&target->closing_link);
+			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
+		}
+		wake_up_all(&nv_rs_kms_close_wq);
+		kms_close_device(target);
+	}
+}
+
+
 
 static void nv_rs_ms_cb_suspend(u32 gpu_id)
 {
@@ -2972,6 +3058,20 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 	list_del_init(&s->retiring_link);
 	spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 	list_del_init(&s->link);
+	/* RM confirmed this record's client destroyed (or the firmware stop
+	 * verdict did).  Clear the removal-time state on the device that
+	 * published it, so its final close releases the surviving entries
+	 * instead of publishing a new record for an already-destroyed
+	 * client.  A back-link still set here points at a live device: the
+	 * device's destruction clears its back-links under this same lock
+	 * before freeing the device. */
+	if (s->remove_dev) {
+		struct nv_rs_kms_device *rdev = s->remove_dev;
+
+		s->remove_dev = NULL;
+		if (rdev->unconfirmed_client_on_remove == s->h_client)
+			rdev->unconfirmed_client_on_remove = 0U;
+	}
 	kms_dp_retain_masks_locked(s->gpu_id, s->unquiesced_sink_mask,
 				   s->unquiesced_fec_mask,
 				   s->unquiesced_fec_ready_mask);
@@ -3061,11 +3161,13 @@ static bool kms_release_stopped_retained_sessions(u32 gpu_id)
 	}
 }
 
-static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu)
+static bool kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu,
+					 u32 match_client)
 {
 	u64 cursor_seq = 0ULL;
 	u64 limit_seq = 0ULL;
 	bool have_limit = false;
+	bool match_confirmed = false;
 
 	for (;;) {
 		struct nv_rs_kms_retained_session *s, *target = NULL;
@@ -3110,19 +3212,83 @@ static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu)
 
 		st = kms_rm_free_status(h_client, 0, h_client);
 		if (st == 0U || st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
+			u32 rel_gpu = target->gpu_id;
+
+			if (match_client != 0U && h_client == match_client)
+				match_confirmed = true;
 			kms_retained_session_release(target);
+			/* One confirmed destroy covers the whole client: any
+			 * OTHER record of this GPU/client releases from this same
+			 * confirmation, because a second RM free of the destroyed
+			 * handle answers INVALID_OBJECT_HANDLE (0x33) and would
+			 * leave that record pinned until a firmware-stop
+			 * verdict. */
+			for (;;) {
+				struct nv_rs_kms_retained_session *dup = NULL;
+				unsigned long dup_flags;
+
+				mutex_lock(&nv_rs_kms_lock);
+				list_for_each_entry(s, &nv_rs_retained_session_list,
+						    link) {
+					if (s->gpu_id != rel_gpu ||
+					    s->h_client != h_client)
+						continue;
+					if (s->retiring) {
+						/* Its retirement is in flight; the
+						 * confirmed destroy covers it too, so
+						 * mark it instead of letting the
+						 * sweep pass it by. */
+						s->client_confirmed = true;
+						continue;
+					}
+					dup = s;
+					break;
+				}
+				if (dup) {
+					dup->retiring = true;
+					spin_lock_irqsave(&nv_rs_kms_closing_lock,
+							  dup_flags);
+					list_add_tail(&dup->retiring_link,
+						      &nv_rs_kms_retiring_sessions);
+					spin_unlock_irqrestore(&nv_rs_kms_closing_lock,
+							       dup_flags);
+				}
+				mutex_unlock(&nv_rs_kms_lock);
+				if (!dup)
+					break;
+				kms_retained_session_release(dup);
+			}
 		} else {
 			unsigned long flags;
+			bool release_now;
 
 			mutex_lock(&nv_rs_kms_lock);
-			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
-			list_del_init(&target->retiring_link);
-			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
-			target->retiring = false;
+			release_now = target->client_confirmed;
+			if (!release_now) {
+				spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+				list_del_init(&target->retiring_link);
+				spin_unlock_irqrestore(&nv_rs_kms_closing_lock,
+						       flags);
+				target->retiring = false;
+			}
 			mutex_unlock(&nv_rs_kms_lock);
+			if (release_now) {
+				/* Another retirement confirmed this client's
+				 * destroy while ours was in flight: release the
+				 * record on that confirmation.  Retrying the
+				 * destroyed handle can only answer
+				 * INVALID_OBJECT_HANDLE (0x33), so leaving it
+				 * pinned would wait for a firmware-stop
+				 * verdict.  The sweeper cannot release it
+				 * itself because the record is still ours. */
+				if (match_client != 0U && h_client == match_client)
+					match_confirmed = true;
+				kms_retained_session_release(target);
+			}
 		}
 		wake_up_all(&nv_rs_kms_close_wq);
 	}
+	return match_confirmed;
 }
 
 static bool kms_has_retiring_session_locked(u32 gpu_id)
@@ -3152,6 +3318,43 @@ static bool kms_has_retiring_session(u32 gpu_id)
 	spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 	return found;
 }
+static void kms_settle_retained_session(u32 gpu_id, u32 confirmed_client)
+{
+	for (;;) {
+		struct nv_rs_kms_retained_session *s, *target = NULL;
+		bool busy = false;
+
+		mutex_lock(&nv_rs_kms_lock);
+		list_for_each_entry(s, &nv_rs_retained_session_list, link) {
+			if (s->gpu_id != gpu_id || s->h_client != confirmed_client)
+				continue;
+			if (s->retiring) {
+				busy = true;
+				break;
+			}
+			target = s;
+			break;
+		}
+		if (target) {
+			unsigned long flags;
+
+			target->retiring = true;
+			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+			list_add_tail(&target->retiring_link, &nv_rs_kms_retiring_sessions);
+			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		if (target) {
+			kms_retained_session_release(target);
+			wake_up_all(&nv_rs_kms_close_wq);
+			return;
+		}
+		if (!busy)
+			return;
+		wait_event(nv_rs_kms_close_wq, !kms_has_retiring_session(gpu_id));
+	}
+}
+
 
 static bool kms_has_unquiesced_retained_session_locked(u32 gpu_id)
 {
@@ -3251,7 +3454,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		}
 		mutex_unlock(&nv_rs_kms_lock);
 
-		kms_retire_retained_sessions(gpu_id, true);
+		kms_retire_retained_sessions(gpu_id, true, 0U);
 		if (kms_has_closing_device(gpu_id) || kms_has_retiring_session(gpu_id)) {
 			wait_event(nv_rs_kms_close_wq,
 				   !kms_has_closing_device(gpu_id) &&
@@ -3312,6 +3515,14 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		return -ENOMEM;
 	}
 	INIT_LIST_HEAD(&dev->bar1_put_link);
+	dev->remove_retention = kzalloc(sizeof(*dev->remove_retention), GFP_KERNEL);
+	if (!dev->remove_retention) {
+		kfree(dev->session_retention);
+		kfree(dev);
+		kms_creating_drop();
+		mutex_unlock(&nv_rs_kms_open_lock);
+		return -ENOMEM;
+	}
 
 	INIT_LIST_HEAD(&dev->closing_link);
 	mutex_init(&dev->conn_probe_lock);
@@ -3369,6 +3580,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				mutex_destroy(&dev->commit_lock);
 				for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
 					mutex_destroy(&dev->dp_aux_lock[i]);
+				kfree(dev->remove_retention);
 				kfree(dev->session_retention);
 				kfree(dev);
 				kms_creating_drop();
@@ -4042,7 +4254,8 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			kfree(entry);
 			return;
 		}
-		if (!kms_release_entry_rm_handles(dev, entry, false)) {
+		if (!kms_release_entry_rm_handles(dev, entry, false) &&
+		    !(dev && dev->client_freed_on_remove)) {
 			if (dev)
 				kms_retain_mem_entry(dev, entry);
 			return;
@@ -4061,29 +4274,99 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 }
 
 /* Called with nv_rs_kms_open_lock held throughout close or open rollback. */
-static void kms_put_device_locked(struct nv_rs_kms_device *dev)
+static void kms_free_memory(struct nv_rs_kms_device *dev,
+			    struct nv_rs_kms_memory *mem);
+
+/* Detaches GPU-side RM handles / BAR1 cookies / sysmem DMA mappings on every
+ * memory entry still attached to `dev->mem_list` while GSP-RM is still live,
+ * WITHOUT freeing the entry structs or host pages that surviving DRM GEM
+ * objects continue to reference until their own release runs.  Each entry is
+ * refcount-pinned and processed outside `nv_rs_kms_lock` (matching
+ * `kms_revoke_bar1`) so zapping BAR1 VMAs or issuing RM frees never runs under
+ * `nv_rs_kms_lock`. */
+static void kms_detach_mem_list_gpu_locked(struct nv_rs_kms_device *dev)
 {
-	struct nv_rs_kms_mem_entry *entry, *tmp;
-	bool client_freed = true;
-	u32 client_h = 0;
-	int i;
+	for (;;) {
+		struct nv_rs_kms_mem_entry *entry, *target = NULL;
+
+		mutex_lock(&nv_rs_kms_lock);
+		list_for_each_entry(entry, &dev->mem_list, link) {
+			if (!entry->gpu_detached) {
+				entry->gpu_detached = true;
+				entry->mem.refcount++;
+				target = entry;
+				break;
+			}
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+
+		if (!target)
+			break;
+
+		if (target->mem.is_vidmem) {
+			void __iomem *kmap_io = NULL;
+
+			/* #1210's global revoke already permanently drained this entry
+			 * (bar1_zap_done): its revokers must not be fired a second
+			 * time by the detach.  Only entries the revoke never reached
+			 * are zapped here, and a fresh successful zap records the
+			 * same drained state. */
+			if (target->mem.bar1_phys && !target->mem.bar1_zap_done) {
+				if (kms_zap_mem_bar1_revokers_until(&target->mem,
+								    jiffies + HZ,
+								    true) != 0) {
+					/* A BAR1 revoker did not confirm the drop: leave the
+					 * BAR1 window and the RM objects intact for this entry.
+					 * It stays gpu_detached (the walk skips it now) and the
+					 * device-free path's drain-failed quarantine owns it
+					 * (#1210), exactly as for any undrained entry. */
+					continue;
+				}
+				target->mem.bar1_zap_done = true;
+			}
+			mutex_lock(&target->mem.bar1_lock);
+			if (target->mem.kmap_addr) {
+				kmap_io = (void __iomem __force *)target->mem.kmap_addr;
+				target->mem.kmap_addr = NULL;
+			}
+			mutex_unlock(&target->mem.bar1_lock);
+			if (kmap_io)
+				iounmap(kmap_io);
+			if (target->mem.bar1_cookie) {
+				nv_rs_modeset_bar1_unmap(dev->gpu_id,
+							 target->mem.bar1_cookie);
+				target->mem.bar1_cookie = 0;
+				target->mem.bar1_phys = 0;
+			}
+			(void)kms_release_entry_rm_handles(dev, target, true);
+		} else if (target->sysmem_dma_sgt) {
+			if (kms_release_entry_rm_handles(dev, target, false))
+				kms_release_sysmem_dma(target);
+		} else {
+			(void)kms_release_entry_rm_handles(dev, target, false);
+		}
+
+		kms_free_memory(dev, &target->mem);
+	}
+}
+
+static void kms_release_detached_sysmem_dma(struct nv_rs_kms_device *dev)
+{
+	struct nv_rs_kms_mem_entry *entry;
 
 	mutex_lock(&nv_rs_kms_lock);
-	if (dev->refcount > 1) {
-		dev->refcount--;
-		mutex_unlock(&nv_rs_kms_lock);
-		return;
-	}
-	dev->refcount = 0;
-	list_del_init(&dev->link);
-	{
-		unsigned long flags;
-
-		spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
-		list_add_tail(&dev->closing_link, &nv_rs_kms_closing_devices);
-		spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
+	list_for_each_entry(entry, &dev->mem_list, link) {
+		if (entry->sysmem_dma_sgt)
+			kms_release_sysmem_dma(entry);
 	}
 	mutex_unlock(&nv_rs_kms_lock);
+}
+
+static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
+					   bool release_vram_entries)
+{
+	int i;
+
 
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		atomic_set(&dev->heads[i].vblank_enabled, 0);
@@ -4105,13 +4388,19 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
 
-	mutex_lock(&nv_rs_kms_lock);
-	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
-		kms_bar1_restore_cursor_del_locked(dev, entry);
-		list_del(&entry->link);
-		kms_free_memory_entry(dev, entry);
+	if (release_vram_entries) {
+		struct nv_rs_kms_mem_entry *entry, *tmp;
+
+		mutex_lock(&nv_rs_kms_lock);
+		list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
+			kms_bar1_restore_cursor_del_locked(dev, entry);
+			list_del(&entry->link);
+			kms_free_memory_entry(dev, entry);
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+	} else {
+		kms_detach_mem_list_gpu_locked(dev);
 	}
-	mutex_unlock(&nv_rs_kms_lock);
 
 	/* Quiesce the display engine before the DMA-backed push buffers are
 	 * freed.  A ring left with in-flight methods keeps the display PBDMA
@@ -4204,7 +4493,19 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	{
 		u32 unquiesced_mask = 0U;
 		u32 h_client = dev->h_client;
-		bool root_freed = true;
+		bool root_freed;
+		u32 effective_client;
+		/* Set when the final-close re-check below itself confirmed the recorded
+		 * client's destruction. */
+		bool direct_confirmed = false;
+
+		/* The removal-time record's retirement clears this state through the
+		 * record's back-link under nv_rs_kms_lock; read it under the same
+		 * lock. */
+		mutex_lock(&nv_rs_kms_lock);
+		root_freed = (dev->unconfirmed_client_on_remove == 0U);
+		effective_client = h_client ? h_client : dev->unconfirmed_client_on_remove;
+		mutex_unlock(&nv_rs_kms_lock);
 
 		if (h_client != 0U) {
 			u32 pending_mask;
@@ -4229,9 +4530,21 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 					dev->heads[i].hw_dsc_enabled = false;
 				}
 			}
-			if (dev->disp_bar0) {
-				iounmap(dev->disp_bar0);
+			{
+				void __iomem *bar0_io;
+
+				/* A reader that took a device reference before the removal
+				 * started (kms_get_crc32) can still be inside its BAR0
+				 * check under nv_rs_kms_lock: clear the mapping under the
+				 * same lock, then unmap the saved pointer after releasing
+				 * it, so the reader either finishes first or observes
+				 * unavailable hardware. */
+				mutex_lock(&nv_rs_kms_lock);
+				bar0_io = dev->disp_bar0;
 				dev->disp_bar0 = NULL;
+				mutex_unlock(&nv_rs_kms_lock);
+				if (bar0_io)
+					iounmap(bar0_io);
 			}
 			/* Unbind every display channel from its push buffer while both the
 			 * channel and the display instance memory it reads still exist, then
@@ -4329,21 +4642,89 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 					root_st, tries);
 				root_freed = (root_st == 0U ||
 					      root_st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */);
-				if (root_freed)
+				if (root_freed) {
 					unquiesced_mask = 0U;
-				client_freed = root_freed;
-				client_h = h_client;
+					dev->unconfirmed_client_on_remove = 0U;
+					if (!release_vram_entries)
+						dev->client_freed_on_remove = true;
+				} else if (!release_vram_entries) {
+					/* Remember the unconfirmed RM client handle so final
+					 * kms_close_device() never mistakes a cleared h_client
+					 * for a confirmed client free when surviving GEM objects
+					 * park their sysmem_dma_sgt entries on retained_mem_list. */
+					dev->unconfirmed_client_on_remove = h_client;
+				}
 			}
 			dev->h_client = 0;
-		} else if (dev->disp_bar0) {
-			iounmap(dev->disp_bar0);
+			dev->hw_channels_ready = false;
+		} else {
+			void __iomem *bar0_io;
+
+			mutex_lock(&nv_rs_kms_lock);
+			bar0_io = dev->disp_bar0;
 			dev->disp_bar0 = NULL;
+			dev->hw_channels_ready = false;
+			mutex_unlock(&nv_rs_kms_lock);
+			if (bar0_io)
+				iounmap(bar0_io);
+			if (effective_client != 0U && release_vram_entries) {
+				/* Final close after synchronous GPU-remove whose client free
+				 * was unconfirmed: re-check RM (or firmware stop verdict) before
+				 * deciding whether surviving retained_mem_list entries may unmap. */
+				u32 st = kms_rm_free_status(effective_client, 0, effective_client);
+
+				root_freed = (st == 0U ||
+					      st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */);
+				if (root_freed) {
+					dev->unconfirmed_client_on_remove = 0U;
+					direct_confirmed = true;
+				}
+			}
 		}
 		/* Already-quiesced displays remain eligible for successor adoption; any
 		 * displays still unquiesced after a failed root FREE stay gated until RM
 		 * confirms teardown of h_client. */
 		kms_dp_retain_pending_cleanups(dev, root_freed ? 0U : unquiesced_mask);
-		kms_retire_retained_sessions(dev->gpu_id, true);
+		if (!root_freed && effective_client != 0U) {
+			/* The direct re-check above can miss a destroy that the
+			 * removal-time record's retry confirms a moment later:
+			 * propagate that confirmation so the surviving mappings
+			 * release instead of re-parking into another retention
+			 * record.  Keep them pinned when neither attempt
+			 * confirms destruction. */
+			root_freed = kms_retire_retained_sessions(dev->gpu_id, true,
+								  effective_client);
+			if (!root_freed && h_client == 0U) {
+				/* A concurrent retirement of the removal-time record
+				 * can confirm the client itself, clearing the device
+				 * state through the record's back-link: wait out any
+				 * in-flight retirement of this GPU and re-read under
+				 * the lock that clears it, so an already-destroyed
+				 * client is never parked into a new record.  Only
+				 * the removal path records the client here; a live
+				 * close's h_client != 0 does not. */
+				wait_event(nv_rs_kms_close_wq,
+					   !kms_has_retiring_session(dev->gpu_id));
+				mutex_lock(&nv_rs_kms_lock);
+				if (dev->unconfirmed_client_on_remove == 0U)
+					root_freed = true;
+				mutex_unlock(&nv_rs_kms_lock);
+			}
+			if (root_freed)
+				dev->unconfirmed_client_on_remove = 0U;
+		} else if (direct_confirmed) {
+			/* The direct re-check destroyed (or found destroyed) the
+			 * recorded client: settle its removal-time retained record
+			 * from THIS confirmation.  A second root FREE on the
+			 * destroyed client answers INVALID_OBJECT_HANDLE /
+			 * INVALID_CLIENT, never 0 / NV_ERR_OBJECT_NOT_FOUND, so
+			 * the retry path can never retire the record and its
+			 * unquiesced masks would gate reopens with -EBUSY until a
+			 * firmware-stop verdict. */
+			kms_settle_retained_session(dev->gpu_id, effective_client);
+		} else {
+			kms_retire_retained_sessions(dev->gpu_id, true, 0U);
+		}
 		/* Keep FE_PBCLIENT live while GSP-RM executes detach_pushbuf and RmFree
 		 * on display channels (prevents 0xffffff92 teardown RPC timeouts on TU102,
 		 * refs #2048), then save (SD-98) and stop it before pushbuffer DMA is freed. */
@@ -4368,6 +4749,20 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			iounmap(dev->disp_fe);
 			dev->disp_fe = NULL;
 		}
+		/* notify_pb is not part of the upstream retained-session set: GSP-RM
+		 * reaches it through a ctxdma of the client that is going away, so it
+		 * is parked when the client free is unconfirmed and freed when it is.
+		 * Park it BEFORE the retained record is published below: an opener
+		 * that races past the removal mark can enter
+		 * kms_retire_retained_sessions(), confirm the client, and release
+		 * the new record at any moment after publication — its
+		 * release-by-client scan must find the notifier already parked, or
+		 * the notifier would outlive the only record that can free it.
+		 * effective_client/root_freed (not the earlier client_h/client_freed
+		 * snapshot) carry the live identity and the post-retry confirmation,
+		 * so a free the retry just confirmed frees the notifier outright
+		 * instead of parking it with nobody left to release it. */
+		kms_dma_release(&dev->notify_pb, dev->gpu_id, effective_client, root_freed);
 		if (root_freed) {
 			LIST_HEAD(retained_mem);
 			unsigned long flags;
@@ -4411,17 +4806,37 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			if (has_unconfirmed) {
 				struct nv_rs_kms_retained_session *ret = dev->session_retention;
 
-				dev->session_retention = NULL;
+				if (!ret && release_vram_entries) {
+						/* Final close after a removal whose record was never
+						 * published: the removal-time owner takes it. */
+						ret = dev->remove_retention;
+						if (ret)
+							dev->remove_retention = NULL;
+					} else if (ret) {
+						dev->session_retention = NULL;
+					}
 				pr_warn("nvidia_rs_modeset: root RM FREE failed for client 0x%x; retaining channel DMA and unquiesced DSC mask 0x%x\n",
-					h_client, unquiesced_mask);
+					effective_client, unquiesced_mask);
 				if (ret) {
+					bool confirmed_meanwhile = false;
+
 					INIT_LIST_HEAD(&ret->link);
 					INIT_LIST_HEAD(&ret->retiring_link);
 					INIT_LIST_HEAD(&ret->retained_mem_list);
 					list_splice_init(&retained_mem, &ret->retained_mem_list);
 					ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
 					ret->gpu_id = dev->gpu_id;
-					ret->h_client = h_client;
+					/* Removal-time records keep the device
+					 * back-link; a later confirming retirement
+					 * clears its unconfirmed_client_on_remove
+					 * (kms_retained_session_release). */
+					ret->remove_dev = release_vram_entries ? NULL : dev;
+					/* The live client identity, never the cleared dev->h_client:
+					 * after removal h_client is 0 here, and a record published
+					 * with identity 0 can never be confirmed by RM (the core
+					 * release-by-client scan ignores client zero) — it would
+					 * wait for a GPU-stop verdict instead. */
+					ret->h_client = effective_client;
 					ret->unquiesced_sink_mask =
 						dev->dsc_teardown_sink_mask & unquiesced_mask;
 					ret->unquiesced_fec_mask =
@@ -4440,8 +4855,42 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 						       sizeof(dev->win_pb[i]));
 					}
 					mutex_lock(&nv_rs_kms_lock);
-					list_add_tail(&ret->link, &nv_rs_retained_session_list);
+					/* The confirmation recheck and the publication
+					 * decision share this lock section: a retirement
+					 * that confirmed the client's destruction between
+					 * the recheck above and this point has cleared
+					 * unconfirmed_client_on_remove, and a destroyed
+					 * client must not be re-parked into a new record
+					 * (its free would answer INVALID_OBJECT_HANDLE
+					 * and the record would pin these resources until
+					 * a firmware-stop verdict). */
+					if (h_client == 0U &&
+					    dev->unconfirmed_client_on_remove == 0U) {
+						confirmed_meanwhile = true;
+					} else {
+						list_add_tail(&ret->link, &nv_rs_retained_session_list);
+					}
 					mutex_unlock(&nv_rs_kms_lock);
+					if (confirmed_meanwhile) {
+						u32 skip_gpu = ret->gpu_id;
+						u32 skip_client = ret->h_client;
+
+						ret->remove_dev = NULL;
+						if (ret->core_pb.os_handle)
+							nv_rs_modeset_dma_free(&ret->core_pb);
+						for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+							if (ret->crc_notifier_buf[i].os_handle)
+								nv_rs_modeset_dma_free(
+									&ret->crc_notifier_buf[i]);
+							if (ret->win_pb[i].os_handle)
+								nv_rs_modeset_dma_free(&ret->win_pb[i]);
+						}
+						kms_release_retained_mem_list(&ret->retained_mem_list,
+									      skip_gpu);
+						nv_rs_modeset_dma_release_client(skip_gpu,
+										 skip_client);
+						kfree(ret);
+					}
 				}
 			}
 			dev->dsc_teardown_sink_mask = 0U;
@@ -4449,17 +4898,54 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			dev->dsc_teardown_fec_ready_mask = 0U;
 			dev->dsc_teardown_sleep_mask = 0U;
 		}
-		/* notify_pb is not part of the upstream retained-session set: GSP-RM
-		 * reaches it through a ctxdma of the client that is going away, so it
-		 * is parked when the client free is unconfirmed and freed when it is. */
-		kms_dma_release(&dev->notify_pb, dev->gpu_id, client_h, client_freed);
-		kfree(dev->session_retention);
-		dev->session_retention = NULL;
+		if (!release_vram_entries) {
+			/* If synchronous GPU-remove teardown failed to confirm the RM
+			 * client free, release any surviving sysmem_dma_sgt entries
+			 * only if the RM client free succeeded; if it did not, their
+			 * DMA mappings remain pinned until a retained-session free
+			 * confirms client destruction.  For entries whose client WAS
+			 * freed, unmap any remaining sysmem DMA now while the PCI
+			 * device is still live (leaving host pages intact for open
+			 * GEM mappings). */
+			if (dev->client_freed_on_remove) {
+				/* Move surviving sysmem_dma_sgt cleanup outside `nv_rs_kms_lock`
+				 * so we never touch `entry->sysmem_dma_sgt` inside
+				 * `kms_teardown_display_hw_locked` (and keep the fixture's
+				 * minimal `nv_rs_kms_mem_entry` mock compiling). */
+				kms_release_detached_sysmem_dma(dev);
+			}
+		}
 	}
 	if (dev->rm_open) {
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
 		dev->rm_open = false;
 	}
+}
+
+
+/* Called with nv_rs_kms_open_lock held throughout close or open rollback. */
+static void kms_put_device_locked(struct nv_rs_kms_device *dev)
+{
+	int i;
+
+	mutex_lock(&nv_rs_kms_lock);
+	if (dev->refcount > 1) {
+		dev->refcount--;
+		mutex_unlock(&nv_rs_kms_lock);
+		return;
+	}
+	dev->refcount = 0;
+	list_del_init(&dev->link);
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+		list_add_tail(&dev->closing_link, &nv_rs_kms_closing_devices);
+		spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+
+	kms_teardown_display_hw_locked(dev, true);
 	{
 		unsigned long flags;
 
@@ -4473,8 +4959,28 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	mutex_destroy(&dev->commit_lock);
 	for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
 		mutex_destroy(&dev->dp_aux_lock[i]);
+	/* Any removal-time record still parked keeps no pointer to this device:
+	 * a later retirement must not clear fields of freed memory. */
+	mutex_lock(&nv_rs_kms_lock);
+	{
+		struct nv_rs_kms_retained_session *s;
+
+		list_for_each_entry(s, &nv_rs_retained_session_list, link) {
+			if (s->remove_dev == dev)
+				s->remove_dev = NULL;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	/* Records never transferred to the retained-session list (a normal
+	 * open/close cycle allocates both at open and publishes neither):
+	 * free them here. Transferred records were cleared from the device
+	 * when they moved, and removal-time teardown keeps its record for
+	 * the surviving holders, so only the unused ones reach this point. */
+	kfree(dev->remove_retention);
+	kfree(dev->session_retention);
 	kfree(dev);
 }
+
 
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
@@ -4588,6 +5094,13 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 
 	if (!dev || !out_conns || !out_count || max_conns == 0)
 		return -EINVAL;
+	/* The removal of the GPU instance this device was opened on has begun
+	 * (kms_set_gpu_removing marked the device): report the removal, so the
+	 * caller discards the device handle instead of reading a snapshot. */
+	if (READ_ONCE(dev->removing)) {
+		*out_count = 0;
+		return -ENODEV;
+	}
 
 	head_mask = (dev->num_heads >= 32) ? 0xffffffffU : ((1U << dev->num_heads) - 1U);
 
@@ -4610,6 +5123,10 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			if (had_phys) {
 				/* Preserve physical-display classification on transient RM probe failure
 				 * so DRM hardware commits are never silently disabled. */
+				if (READ_ONCE(dev->removing)) {
+					*out_count = 0;
+					return -ENODEV;
+				}
 				*out_count = 0;
 				return -EIO;
 			}
@@ -4622,6 +5139,13 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			dev->has_physical_connectors = true;
 			dev->connector_probe_ok = true;
 			mutex_unlock(&dev->conn_probe_lock);
+			/* A removal that began after the probe above already marked the
+			 * device; report the removal, not an empty inventory, so the
+			 * caller discards the device handle. */
+			if (READ_ONCE(dev->removing)) {
+				*out_count = 0;
+				return -ENODEV;
+			}
 			pr_warn("nvidia_rs_modeset: no display channels, so displays 0x%x are not offered\n",
 				supported_mask);
 			*out_count = 0;
@@ -4695,6 +5219,11 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				msleep(conn.retry_time_ms ? min_t(u32, conn.retry_time_ms, 100U) : 20U);
 			}
 			if (!conn_state_ok) {
+				/* A removal that began mid-probe reports itself, not a probe error. */
+				if (READ_ONCE(dev->removing)) {
+					*out_count = 0;
+					return -ENODEV;
+				}
 				*out_count = 0;
 				return -EIO;
 			}
@@ -4762,6 +5291,11 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	}
 
 	if (dev->rm_disp_ready && !probe_ok) {
+		/* A removal that began mid-probe reports itself, not a probe error. */
+		if (READ_ONCE(dev->removing)) {
+			*out_count = 0;
+			return -ENODEV;
+		}
 		*out_count = 0;
 		return -EIO;
 	}
@@ -4831,6 +5365,12 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		}
 	}
 
+	/* The removal may have begun after the checks above and marked the
+	 * device; report the removal, not a stale inventory. */
+	if (READ_ONCE(dev->removing)) {
+		*out_count = 0;
+		return -ENODEV;
+	}
 	*out_count = count;
 	return 0;
 }
@@ -11809,7 +12349,7 @@ static int kms_gpu_id_for_rm_instance(const u32 *gpu_ids, u32 count,
 
 	if (count == 0)
 		return -ENODATA;
-	kms_retire_retained_sessions(0U, true);
+	kms_retire_retained_sessions(0U, true, 0U);
 	ret = kzalloc(sizeof(*ret), GFP_KERNEL);
 	if (!ret)
 		return -ENOMEM;
@@ -13236,6 +13776,7 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 	u32 num_conns = 0;
 	u32 num_disps = 0;
 	bool exists = false;
+	bool removing = false;
 	u8 reply[164] = { 0 };
 	u32 valid_dpys = 0;
 	u32 boot_dpys = 0;
@@ -13248,10 +13789,15 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 	mutex_lock(&f->lock);
 	dev = nv_rs_modeset_find_device_locked(f, req[0]);
 	if (dev) {
+		exists = true;
 		num_disps = dev->num_disps;
 		kms_dev = kms_dev_get(dev->kms_dev);
-		/* Removal can refuse the reference before it revokes the file slot. */
-		exists = kms_dev != NULL;
+		/* A slot that still holds a device while kms_dev_get() refuses it means the
+		 * GPU's removal has begun: report the handle as revoked (-ENODEV), as
+		 * nv_rs_modeset_get_device_info() does, not as a display-less device that
+		 * answers with an empty success reply. */
+		if (dev->kms_dev && !kms_dev)
+			removing = true;
 	}
 	mutex_unlock(&f->lock);
 
@@ -13262,6 +13808,8 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 			kms_close_device(kms_dev);
 		goto out;
 	}
+	if (removing)
+		return -ENODEV;
 
 	conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
 	if (!conns) {
@@ -13274,26 +13822,34 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 		int qrc = kms_query_connectors(kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS, &num_conns);
 
 		boot_dpys = kms_dev->boot_display_mask;
-		kms_close_device(kms_dev);
-		kms_dev = NULL;
+		/* The reference taken above keeps kms_dev alive; recheck removal under
+		 * nv_rs_kms_lock and publish under f->lock before dropping it.  Removal
+		 * that began while the RM probe ran must not publish the fresh inventory
+		 * or serve the cache (-ENODEV); a transient probe failure on a live
+		 * device keeps the previously cached connectors, including a confirmed
+		 * empty result. */
 		mutex_lock(&f->lock);
+		mutex_lock(&nv_rs_kms_lock);
 		dev = nv_rs_modeset_find_device_locked(f, req[0]);
-		if (dev) {
+		if (kms_dev_removing_locked(kms_dev)) {
+			qrc = -ENODEV;
+		} else if (dev) {
 			if (qrc == 0) {
 				dev->num_conns = num_conns;
 				dev->conns_valid = true;
 				if (num_conns > 0)
 					memcpy(dev->conns, conns, num_conns * sizeof(*conns));
 			} else if (dev->conns_valid) {
-				/* Keep previously cached connectors (including a confirmed empty
-				 * result) on transient RM probe failure. */
 				num_conns = dev->num_conns;
 				if (num_conns > 0)
 					memcpy(conns, dev->conns, num_conns * sizeof(*conns));
 				qrc = 0;
 			}
 		}
+		mutex_unlock(&nv_rs_kms_lock);
 		mutex_unlock(&f->lock);
+		kms_close_device(kms_dev);
+		kms_dev = NULL;
 		if (qrc != 0) {
 			kfree(conns);
 			return qrc;
@@ -13759,8 +14315,11 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 	rc = nv_rs_nvkms_validate_set_cursor_image(p->address, p->size, req[0], req[1], req[2]);
 	if (rc)
 		return rc;
-	/* Hold owner_lock -> f->lock -> commit_lock -> nv_rs_kms_lock continuously across
-	 * authorization, surface lookup, and Core cursor submission to prevent ownership TOCTOU. */
+	/* Lock order matches DPMS (commit_lock -> owner_lock -> f->lock): a DPMS write or
+	 * a removal takes commit_lock first, so waiting for it here under the ownership
+	 * locks would deadlock.  Authorize, take a device reference, and drop the
+	 * ownership locks before waiting for commit_lock; the grant and the surface are
+	 * revalidated after it, before the Core cursor submission. */
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
 	rc = nv_rs_modeset_authorize_disp_head_locked(f, req[0], req[1], req[2], false, &kms_dev);
@@ -13774,7 +14333,33 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		return -EINVAL;
 	}
+	kms_dev = kms_dev_get(kms_dev);
+	mutex_unlock(&f->lock);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	if (!kms_dev)
+		return -ENODEV;
+
 	mutex_lock(&kms_dev->commit_lock);
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	mutex_lock(&f->lock);
+	{
+		struct nv_rs_kms_device *recheck_dev = NULL;
+
+		rc = nv_rs_modeset_authorize_disp_head_locked(f, req[0], req[1], req[2],
+							      false, &recheck_dev);
+		if (rc == 0 && recheck_dev != kms_dev)
+			rc = -ENODEV;
+		if (rc == 0 && req[3] != 0 &&
+		    !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], req[3]))
+			rc = -EINVAL;
+	}
+	mutex_unlock(&f->lock);
+	if (rc) {
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		mutex_unlock(&kms_dev->commit_lock);
+		kms_close_device(kms_dev);
+		return rc;
+	}
 	mutex_lock(&nv_rs_kms_lock);
 	removing = kms_dev_removing_locked(kms_dev);
 	mutex_unlock(&nv_rs_kms_lock);
@@ -13808,9 +14393,9 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 	} else {
 		rc = -ENODEV;
 	}
-	mutex_unlock(&kms_dev->commit_lock);
-	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
+	mutex_unlock(&kms_dev->commit_lock);
+	kms_close_device(kms_dev);
 	if (rc)
 		return rc;
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 48u, &zero, sizeof(zero)))
@@ -13918,8 +14503,11 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 	in_en = req_buf[24u];
 	memcpy(&out_surf, req_buf + 40u, 4u);
 	out_en = req_buf[52u];
-	/* Hold owner_lock -> f->lock -> commit_lock -> nv_rs_kms_lock continuously across
-	 * head/display-scoped authorization, removal check, surface lookup, and Core LUT update. */
+	/* Lock order matches DPMS (commit_lock -> owner_lock -> f->lock): a DPMS write or
+	 * a removal takes commit_lock first, so waiting for it here under the ownership
+	 * locks would deadlock.  Authorize, take a device reference, and drop the
+	 * ownership locks before waiting for commit_lock; the delegated grant is
+	 * revalidated after it, before the Core LUT update. */
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
 	dev = nv_rs_modeset_find_disp_head_locked(f, req[0], req[1], req[2]);
@@ -13945,42 +14533,63 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		return -EPERM;
 	}
+	kms_dev = kms_dev_get(kms_dev);
+	mutex_unlock(&f->lock);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	if (!kms_dev)
+		return -ENODEV;
+
 	/* Serialize with concurrent DRM commits before reading the head's display binding so
 	 * a delegated caller is judged against the post-commit binding and removal state. */
 	mutex_lock(&kms_dev->commit_lock);
-	rc = nv_rs_modeset_authorize_disp_head_locked(f, req[0], req[1], req[2], true, NULL);
-	if (rc == 0) {
-		if ((in_surf != 0 &&
-		     !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], in_surf)) ||
-		    (out_surf != 0 &&
-		     !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], out_surf))) {
-			rc = -EINVAL;
-		} else if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
-			   !kms_dev->core_pb.cpu_va) {
-			rc = -ENODEV;
-		} else if (in_en != 0 || out_en != 0 || in_surf != 0 || out_surf != 0) {
-			/* Active LUT surface DMA upload requires LUT ctxdma binding; do not report fake success. */
-			rc = -ENODEV;
-		} else {
-			void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	mutex_lock(&f->lock);
+	{
+		struct nv_rs_kms_device *recheck_dev = NULL;
 
-			if (!nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
-						 &kms_dev->core_put, 8U)) {
-				rc = -EBUSY;
-			} else {
-				nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
-						NVDISP_CORE_UPDATE, 0x1U);
-				nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
-				mutex_lock(&nv_rs_kms_lock);
-				kms_dev->heads[req[2]].lut_seq++;
-				mutex_unlock(&nv_rs_kms_lock);
-				rc = 0;
-			}
+		rc = nv_rs_modeset_authorize_disp_head_locked(f, req[0], req[1], req[2],
+							      true, &recheck_dev);
+		if (rc == 0 && recheck_dev != kms_dev)
+			rc = -ENODEV;
+		if (rc == 0 &&
+		    ((in_surf != 0 &&
+		      !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], in_surf)) ||
+		     (out_surf != 0 &&
+		      !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], out_surf))))
+			rc = -EINVAL;
+	}
+	mutex_unlock(&f->lock);
+	if (rc) {
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		mutex_unlock(&kms_dev->commit_lock);
+		kms_close_device(kms_dev);
+		return rc;
+	}
+	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
+		   !kms_dev->core_pb.cpu_va) {
+		rc = -ENODEV;
+	} else if (in_en != 0 || out_en != 0 || in_surf != 0 || out_surf != 0) {
+		/* Active LUT surface DMA upload requires LUT ctxdma binding; do not report fake success. */
+		rc = -ENODEV;
+	} else {
+		void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
+
+		if (!nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
+					 &kms_dev->core_put, 8U)) {
+			rc = -EBUSY;
+		} else {
+			nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
+					NVDISP_CORE_UPDATE, 0x1U);
+			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
+			mutex_lock(&nv_rs_kms_lock);
+			kms_dev->heads[req[2]].lut_seq++;
+			mutex_unlock(&nv_rs_kms_lock);
+			rc = 0;
 		}
 	}
-	mutex_unlock(&kms_dev->commit_lock);
-	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
+	mutex_unlock(&kms_dev->commit_lock);
+	kms_close_device(kms_dev);
 	if (rc)
 		return rc;
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 68u, &zero, sizeof(zero)))
@@ -16121,9 +16730,15 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 			return -EINVAL;
 	}
 	if (req.attr == 29u) {
-		/* NV_KMS_DPY_ATTRIBUTE_DPMS (29): hold owner_lock across authorization,
-		 * hardware power control, and readable-state update (lock order:
-		 * nv_rs_modeset_owner_lock -> f->lock -> nv_rs_kms_lock). */
+		/* NV_KMS_DPY_ATTRIBUTE_DPMS (29).  Lock order matches the removal
+		 * teardown (commit_lock -> owner_lock -> f->lock): the teardown's
+		 * commit_lock section cancels vblank work that takes f->lock, so
+		 * waiting for commit_lock here under the ownership locks would
+		 * deadlock.  Authorize under the ownership locks, take a device
+		 * reference, release them before waiting for commit_lock, then
+		 * re-acquire in teardown order and revalidate the grant; owner_lock
+		 * stays held across the readable-state update and the hardware
+		 * command, so a permission revocation cannot interleave. */
 		struct nv_rs_kms_device *kms_dev = NULL;
 		struct nv_rs_kms_device_slot *dev_slot;
 		bool authorized = false;
@@ -16137,21 +16752,31 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 		     nv_rs_modeset_perm_has_dpy_locked(f, dev_slot, req.disp_handle,
 						       req.dpy_id))) {
 			authorized = true;
-			kms_dev = dev_slot->kms_dev;
+			kms_dev = kms_dev_get(dev_slot->kms_dev);
 		}
-		if (!authorized) {
-			mutex_unlock(&f->lock);
-			mutex_unlock(&nv_rs_modeset_owner_lock);
+		mutex_unlock(&f->lock);
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		if (!authorized)
 			return -EPERM;
-		}
-		if (!kms_dev) {
-			mutex_unlock(&f->lock);
-			mutex_unlock(&nv_rs_modeset_owner_lock);
+		if (!kms_dev)
 			return -ENODEV;
-		}
-		/* Serialize DPMS with kms_hw_commit_head() (lock order: owner -> f->lock -> commit_lock). */
+
 		mutex_lock(&kms_dev->commit_lock);
-		rc = nv_rs_nvkms_dpy_attr_get(rm_dev_id, req.dpy_id, 29u, &old_value);
+		mutex_lock(&nv_rs_modeset_owner_lock);
+		mutex_lock(&f->lock);
+		dev_slot = nv_rs_modeset_find_device_locked(f, req.device_handle);
+		authorized = dev_slot && dev_slot->kms_dev == kms_dev &&
+			     (nv_rs_modeset_is_owner_locked(f, dev_slot) ||
+			      nv_rs_modeset_perm_has_dpy_locked(f, dev_slot, req.disp_handle,
+							       req.dpy_id));
+		mutex_unlock(&f->lock);
+		/* Master routes DP sinks through kms_set_monitor_power_gsp (DPLib
+		 * D0/D3, DPCD 0x00600) too, so the guard this branch used to carry
+		 * for DP sinks is gone; the authorization revalidation above stays. */
+		if (!authorized)
+			rc = -EPERM;
+		else
+			rc = nv_rs_nvkms_dpy_attr_get(rm_dev_id, req.dpy_id, 29u, &old_value);
 		/* Recorded first: with no room left for the value, the monitor's power must not change. Putting the
 		 * old value back cannot fail: its entry exists by then, or it is the default and frees the new one. */
 		if (!rc)
@@ -16161,9 +16786,9 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 			if (rc)
 				(void)nv_rs_nvkms_dpy_attr_set(rm_dev_id, req.dpy_id, 29u, old_value);
 		}
-		mutex_unlock(&kms_dev->commit_lock);
-		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
+		mutex_unlock(&kms_dev->commit_lock);
+		kms_close_device(kms_dev);
 		if (rc)
 			return rc;
 		if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &zero, sizeof(zero)))
@@ -18360,7 +18985,7 @@ static void __exit nv_rs_modeset_exit(void)
 		sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_modeset");
 		nv_rs_sysfs_nvidia_modeset_linked = false;
 	}
-	kms_retire_retained_sessions(0U, false);
+	kms_retire_retained_sessions(0U, false, 0U);
 	/* A session whose root free never confirmed still owns buffers the firmware may be writing
 	 * through.  Upstream leaves them on this module's list, which the unload then destroys while
 	 * their retention slots stay consumed in the core module.  Parking hands them to that module

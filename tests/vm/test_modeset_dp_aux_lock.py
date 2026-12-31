@@ -241,7 +241,41 @@ class DpAuxLockTests(unittest.TestCase):
             run_probe(probe, "modeset_dp_aux_lock")
 
     def test_close_cancels_the_hotplug_work_after_its_callback(self):
-        close = extract_function(MODESET_SOURCE.read_text(), "static void kms_put_device_locked(")
+        # This port splits the heavy teardown out of kms_put_device_locked
+        # (kms_teardown_display_hw_locked); the hotplug cancellation and the
+        # memory-entry frees live there, not inline in the put.  The signature
+        # spans two lines, so the slice runs from it to the put definition
+        # (the comment above the forward declaration is not the boundary).
+        source = MODESET_SOURCE.read_text()
+        start = -1
+        where = 0
+        # Skip the forward declaration near the removal callback: the
+        # definition's signature is followed by an opening brace, and the
+        # slice is brace-balanced from there (other retained-session
+        # helpers follow the teardown).
+        while True:
+            start = source.find("static void kms_teardown_display_hw_locked(", where)
+            if start < 0:
+                break
+            sig_end = source.find(")", start)
+            if source[sig_end + 1:sig_end + 3] == "\n{":
+                break
+            where = start + 1
+        self.assertGreater(start, 0, "teardown function not found")
+        i = source.find("{", start)
+        depth, k = 0, i
+        end = -1
+        while k < len(source):
+            if source[k] == "{":
+                depth += 1
+            elif source[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = k + 1
+                    break
+            k += 1
+        self.assertGreater(end, start, "teardown function does not balance")
+        close = source[start:end]
         unregister = close.index("nv_rs_modeset_unregister_irq_callback((u32)dev->hotplug_irq_slot)")
         cancel = close.index("cancel_work_sync(&dev->hotplug_work)")
         self.assertLess(unregister, cancel)

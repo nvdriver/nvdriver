@@ -34,7 +34,7 @@ typedef uint8_t u8;
 #define mutex_unlock(p) ((void)(p))
 #define strscpy(out, s, size) snprintf(out, size, "%s", s)
 #include <stdio.h>
-struct nv_rs_kms_device { u32 boot_display_mask; };
+struct nv_rs_kms_device { u32 boot_display_mask; bool removing; };
 struct nv_rs_kms_connector_info { u32 dpy_id; bool connected; };
 struct nv_rs_kms_device_slot { u32 num_disps, num_conns; bool conns_valid;
     struct nv_rs_kms_device *kms_dev; struct nv_rs_kms_connector_info conns[16]; };
@@ -51,6 +51,8 @@ static int copy_to_user(void *dst, const void *src, size_t n) {
 #define copy_from_user copy_to_user
 #define kms_dev_get(d) (refuse_ref ? NULL : (d))
 #define kms_close_device(d) ((void)(d))
+static int nv_rs_kms_lock;
+static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) { return d->removing; }
 /* Mock the one-based handle check in validate_query_disp after client ABI translation. */
 #define nv_rs_nvkms_validate_query_disp(addr, size, exists, disp, count) \
     ((exists) && (disp) && (disp) <= (count) ? 0 : -EINVAL)
@@ -174,8 +176,11 @@ int discover(const char *version, u32 *buf, u32 num_disps, u32 fault_size,
                     with self.subTest(version=version, disp=disp, removing=True):
                         buf = (ctypes.c_uint32 * 43)(1, disp, *untouched)
                         rc = test.discover(version, buf, 1, 0, True, False)
-                        self.assertEqual(rc, -errno.EPERM)
-                        self.assertEqual(buf[:], [1, disp] + [0] * 41)
+                        # A slot whose device reference the removal refuses is a
+                        # revoked handle: reported as -ENODEV (as get_device_info),
+                        # no connector probe runs and the reply is left untouched.
+                        self.assertEqual(rc, -errno.ENODEV)
+                        self.assertEqual(buf[:], [1, disp] + untouched)
                     with self.subTest(version=version, disp=disp, empty=True):
                         buf = (ctypes.c_uint32 * 43)(1, disp, *untouched)
                         self.assertEqual(test.discover(version, buf, 1, 0, False, True), 0)

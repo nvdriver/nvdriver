@@ -126,6 +126,12 @@ static bool kms_dev_removing_locked(const struct nv_rs_kms_device *dev) {
     assert(nv_rs_kms_lock.held > 0);
     return dev->removing;
 }
+/* The restructured cursor handler retains the device across the lock drop;
+ * this harness does not model refcounts, so the reference is the device. */
+static struct nv_rs_kms_device *kms_dev_get(struct nv_rs_kms_device *dev) {
+    return dev->removing ? NULL : dev;
+}
+static void kms_close_device(struct nv_rs_kms_device *dev) { (void)dev; }
 
 static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
     return dev->caps.core_channel_class >= 0xc97dU;

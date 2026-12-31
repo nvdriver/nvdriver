@@ -2549,6 +2549,8 @@ struct nv_rs_kms_device {
     int retained_mem_lock;
     u64 bar1_revoke_epoch;
     bool bar1_quiesced;
+    bool client_freed_on_remove;
+    u32 unconfirmed_client_on_remove;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
 };
