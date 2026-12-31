@@ -578,12 +578,15 @@ pub fn quiesce_evo(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     }
 
     let ctl = read32_checked(io, NV_PDISP_CHNCTL_CORE)?;
-    if (ctl & (CHNCTL_CORE_CONNECT | CHNCTL_CORE_RUN)) != 0 {
+    let active = (ctl & (CHNCTL_CORE_CONNECT | CHNCTL_CORE_RUN)) != 0;
+    if active {
         io.write32(NV_PDISP_CHNCTL_CORE, ctl & !CHNCTL_CORE_CONNECT)?;
         io.write32(
             NV_PDISP_CHNCTL_CORE,
             ctl & !(CHNCTL_CORE_CONNECT | CHNCTL_CORE_RUN),
         )?;
+    }
+    if active || (ctl & CHNCTL_CORE_STATE) != 0 {
         let mut idle = false;
         for _ in 0..200_000 {
             if (read32_checked(io, NV_PDISP_CHNCTL_CORE)? & CHNCTL_CORE_STATE) == 0 {
@@ -696,6 +699,12 @@ mod tests {
         let mut io = MockPdisp::new(0, 0, 0, 0x000a_0013);
         io.stuck = true;
         assert_eq!(quiesce_evo(&mut io), Err(TIMEOUT));
+        let writes_after_first = io.count;
+        // Retrying while CONNECT/RUN are clear but STATE is still busy must still
+        // time out rather than reporting Ok(0), without repeating the control writes.
+        assert_eq!(io.ctl, 0x000a_0000);
+        assert_eq!(quiesce_evo(&mut io), Err(TIMEOUT));
+        assert_eq!(io.count, writes_after_first);
 
         for bad in [0xbadf_1000, u32::MAX] {
             let mut io = MockPdisp::new(bad, 0, 0, 0);
