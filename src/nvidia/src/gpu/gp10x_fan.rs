@@ -17,6 +17,7 @@ use super::{
         },
         rom_percent_q16,
     },
+    gp107_voltage::le24,
     gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
     pmu_pmgr::write_boardobjgrp_e32_header,
     rom_bit,
@@ -132,10 +133,6 @@ pub fn is_supported_device(pci_id: u32) -> bool {
 
 pub fn registers_match(pwm_cfg0: u32, therm_ref: u32) -> bool {
     pwm_cfg0 == EXPECTED_PWM_CONFIG && therm_ref == EXPECTED_THERM_REF
-}
-
-fn le24(bytes: &[u8], off: usize) -> u32 {
-    u32::from(idx::u16(bytes, off)) | (u32::from(bytes[off + 2]) << 16)
 }
 
 fn sfxp11_5_to_24_8(raw: i16) -> i32 {
@@ -259,7 +256,7 @@ impl FanTables {
         let scaling = idx::u16(row, 6);
         let offset = idx::u16(row, 8);
         let pwm_func = row[0x0a];
-        let pwm_freq = le24(row, 0x0b);
+        let pwm_freq = le24(&row[0x0b..0x0e]);
         let rpm_min = idx::u16(row, 0x0e);
         let rpm_max = idx::u16(row, 0x10);
         let prop_gain = idx::u16(row, 0x12);
