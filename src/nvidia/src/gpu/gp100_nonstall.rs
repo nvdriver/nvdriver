@@ -340,8 +340,8 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
     let stall = io.rd(PMC_INTR_STALL);
     let en0 = io.rd(PMC_INTR_EN_STALL);
     let raw = io.rd(PMC_INTR_NONSTALL);
-    if is_pri_fault_word(stall) || is_pri_fault_word(raw) {
-        return t; // the GPU is gone or BAR0 returned a PRI fault
+    if is_pri_fault_word(stall) || raw == u32::MAX {
+        return t; // the GPU is gone or stall BAR0 read returned a PRI fault
     }
     if stall_mask != 0 && stall & stall_mask != 0 {
         io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
@@ -353,6 +353,9 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
         if foreign != 0 {
             t.foreign = foreign;
         }
+    }
+    if is_pri_fault_word(raw) {
+        return t; // non-stall BAR0 read faulted; preserve stall handling above
     }
     let p = raw & nonstall_mask;
     if p == 0 {
@@ -457,18 +460,24 @@ pub fn service_and_rearm_after_service<B: Bar0>(io: &mut B, stall_mask: u32, r: 
     }
     r.services += 1;
     let p = io.rd(PMC_INTR_STALL);
-    if !is_pri_fault_word(p) && p & stall_mask != 0 {
+    if p != u32::MAX && is_pri_fault_word(p) {
+        // Unknown stall state on a non-bus-loss PRI fault: keep masked so the caller parks it.
+        return;
+    }
+    if p != u32::MAX && p & stall_mask != 0 {
         r.races += 1;
         return;
     }
     io.wr(PMC_INTR_EN_SET_STALL, stall_mask);
     let p = io.rd(PMC_INTR_STALL);
-    if is_pri_fault_word(p) || p & stall_mask == 0 {
+    if p == u32::MAX || (!is_pri_fault_word(p) && p & stall_mask == 0) {
         r.enabled = true;
         return;
     }
     io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
-    r.races += 1;
+    if !is_pri_fault_word(p) {
+        r.races += 1;
+    }
 }
 
 /// `note::FIRST_PARK`.

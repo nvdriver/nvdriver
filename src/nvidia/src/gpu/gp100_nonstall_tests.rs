@@ -578,7 +578,7 @@ fn top_and_rearm_treat_pri_fault_words_as_faulted() {
     let nonstall_mask = (1 << 12) | (1 << 5);
     let stall_mask = 1 << 12;
 
-    // PRI fault on PMC_INTR_STALL or PMC_INTR_NONSTALL: unclaimed, no writes.
+    // PRI fault on PMC_INTR_STALL or non-stall without stall pending: unclaimed, no writes.
     for (stall_word, raw_word) in [
         (0xbadf_5002, 0),
         (0, 0xbadf_5002),
@@ -591,6 +591,22 @@ fn top_and_rearm_treat_pri_fault_words_as_faulted() {
         let t = top(&mut io, &routing, nonstall_mask, stall_mask);
         assert_eq!(t, Top::default());
         assert!(io.writes.is_empty());
+    }
+
+    // Valid owned stall pending with a PRI-faulted PMC_INTR_NONSTALL still claims and masks stall.
+    {
+        let mut io = Mock::default();
+        io.set(PMC_INTR_STALL, stall_mask);
+        io.set(PMC_INTR_EN_STALL, stall_mask);
+        io.set(PMC_INTR_NONSTALL, 0xbadf_5002);
+        let t = top(&mut io, &routing, nonstall_mask, stall_mask);
+        assert!(t.claimed && t.stall);
+        assert_eq!(t.slots, 0);
+        assert_eq!(t.stuck, 0);
+        assert_eq!(
+            io.writes.as_slice(),
+            &[(PMC_INTR_EN_CLEAR_STALL, stall_mask)]
+        );
     }
 
     // PRI fault on PMC_INTR_EN_STALL: does not synthesize foreign stall bits.
@@ -623,9 +639,21 @@ fn top_and_rearm_treat_pri_fault_words_as_faulted() {
         );
     }
 
-    // PRI fault on PMC_INTR_STALL in service_and_rearm does not spin on fake races.
+    // Persistent non-u32::MAX PRI fault on first PMC_INTR_STALL read keeps stall masked (no enable write, no fake races).
     let mut io = Script::new(&[0xbadf_5000 | GR]);
     let r = service_and_rearm(&mut io, GR, 4, |_| {});
-    assert!(r.enabled);
+    assert!(!r.enabled);
+    assert_eq!((r.services, r.races), (4, 0));
+    assert!(io.wrote().is_empty());
+
+    // Clean first read followed by PRI-faulted post-enable read re-masks stall without counting a fake race.
+    let mut io = Script::new(&[0, 0xbadf_5000]);
+    let mut r = Rearm::default();
+    service_and_rearm_after_service(&mut io, GR, &mut r);
+    assert!(!r.enabled);
     assert_eq!((r.services, r.races), (1, 0));
+    assert_eq!(
+        io.wrote(),
+        &[(PMC_INTR_EN_SET_STALL, GR), (PMC_INTR_EN_CLEAR_STALL, GR)]
+    );
 }
