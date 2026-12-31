@@ -3320,7 +3320,8 @@ fn run_runtime_engines(
                                         && !tick_aux.wake_pending
                                         && crate::rmapi_node::gpu_idle_poll_demand(gpu_id)
                                         && tick_aux.idle_wake_watch.activity(regs);
-                                    let early = idle_poll && tick_start_ns < tick_aux.idle_poll_deadline_ns;
+                                    let early =
+                                        idle_poll && tick_start_ns < tick_aux.idle_poll_deadline_ns;
                                     if early && !hw_active {
                                         return;
                                     }
@@ -3364,7 +3365,8 @@ fn run_runtime_engines(
                                     } else {
                                         reported_pl_mw
                                     };
-                                    if is_1hz_tick || lock_changed || hw_active || tick_aux.wake_pending {
+                                    let wake_now = hw_active || tick_aux.wake_pending;
+                                    if is_1hz_tick || lock_changed || wake_now {
                                     // Live sysfs & voltage-cap P0 retuning: only run while the
                                     // idle governor is Active so a LowPower idle GPU (555 MHz /
                                     // NDIV 74) is never woken or ramped by a derated PWM cap or
@@ -5251,17 +5253,23 @@ fn run_runtime_engines(
                                         && !tick_aux.wake_pending
                                         && tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::LowPower
                                         && crate::rmapi_node::gpu_idle_poll_demand(this_gpu_id);
-                                    if tick_aux.tick_pace.set_fast(fast) || idle_poll != poll_idle_next {
+                                    let pace_changed = tick_aux.tick_pace.set_fast(fast);
+                                    if pace_changed || idle_poll != poll_idle_next {
                                         // SAFETY: `regs` retains the live PCI handle, and this is the
                                         // runtime worker.
-                                        unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast, poll_idle_next) };
+                                        unsafe {
+                                            nv_rs_runtime_set_short_wait(regs.pci_token(), fast, poll_idle_next)
+                                        };
                                     }
                                     tick_aux.idle_poll_deadline_ns = if poll_idle_next {
                                         // Board-management RPCs can move FB_BUSY and the 1 Hz
                                         // sampler resets the counters. Start after both.
                                         tick_aux.idle_wake_watch.rebaseline(regs);
-                                        crate::clock::LinuxClock.monotonic_ns()
-                                            .saturating_add(u64::from(tick_aux.tick_pace.interval_us()) * 1_000)
+                                        crate::clock::LinuxClock
+                                            .monotonic_ns()
+                                            .saturating_add(
+                                                u64::from(tick_aux.tick_pace.interval_us()) * 1_000,
+                                            )
                                     } else {
                                         0
                                     };

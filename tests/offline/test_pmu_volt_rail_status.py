@@ -410,11 +410,12 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         )
         # The governor sets the pace, and a change of it reaches the wait of the worker.
         self.assertIn("let fast = power_capping && tick_aux.power_cap_gov.wants_fast_tick();", source)
-        self.assertIn("if tick_aux.tick_pace.set_fast(fast) || idle_poll != poll_idle_next {", source)
+        self.assertIn("let pace_changed = tick_aux.tick_pace.set_fast(fast);", source)
+        self.assertIn("if pace_changed || idle_poll != poll_idle_next {", source)
         self.assertIn("nv_rs_runtime_set_short_wait(regs.pci_token(), fast, poll_idle_next)", source)
         self.assertLess(
             source.index("let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);"),
-            source.index("if is_1hz_tick || lock_changed || hw_active || tick_aux.wake_pending {"),
+            source.index("if is_1hz_tick || lock_changed || wake_now {"),
         )
         self.assertEqual((source.count("work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));"), source.count("pmu_pmgr::reset_hw_idle_counters")), (2, 0))
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")

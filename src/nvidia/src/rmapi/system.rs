@@ -626,7 +626,7 @@ impl GpuTable {
     ) -> bool {
         let mut any_remaining = false;
         for slot in 0..MAX_GPUS {
-            let Some(gpu) = self.gpus[slot].as_ref() else {
+            let Some(gpu) = self.gpus.get(slot).and_then(Option::as_ref) else {
                 continue;
             };
             let gpu_id = gpu.card.gpu_id;
