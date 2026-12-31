@@ -729,6 +729,26 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/gp104_mclk_latch.rs` (`RollbackLog::rollback`, `substate_step`, `program_substate_timing`, comment `stock divergence SD-5070`).
 - **Status:** open (handshake-cancel and post-timeout timing-restore behavior on GP104 hardware are unverified).
 
+### SD-5211: the OBJBIF BLCG table load consults a new object's policy state, not the registry words
+
+- **Stock:** the OBJBIF BLCG table load (`_nv030976rm` regions `0x0` and `0x8b000`, registers `0x884e8` and `0x8e000`) runs `_nv030976rm` -> `_nv031034rm` -> `_nv031133`/`_nv031134rm` (`reports/gpu-gv100-register-policy.txt`). `_nv031034rm(gpu, feature, descriptor)` (`ffffffffc20e2e00`, `reports/original-live-init-pt-3/kallsyms.txt:213300`) reads the registry-derived words of the GPU object: `_nv030843rm` (`ffffffffc20e4180`, bound by `_nv005978rm`, called by the post-construct routine `_nv031028rm` before the engines are created) fills GPU+6a6c (`RMPowerFeature`, `0` when absent), GPU+6a70 (`RMPowerFeature2`, `0`), GPU+6a98 (`RMClkSlowDown`, `0`), GPU+6a78 (`RMElcg`, `0`), GPU+6a80 (`RMBlcg`, `ffffffff` when present), GPU+6a84 (`RMFspg`, `0`), GPU+6a88 (`RMSlcg`, `ffffffff`), byte GPU+6d62 (`RMDisableFeatureDisablement`, stored only when present) and GPU+6d41 (`RmWar1760398 == 1`); no other store to GPU+6d62 or GPU+6d41 exists in the object (`reports/gpu-clock-gating-providers-validation.json`, item `1_feature_state_and_record`). Field 0 returns the GPU+6e8 result — bound by `_nv005982rm` to `_nv031029rm` (`ffffffffc26d66b0`), which returns `0` on GV100 — unless byte GPU+6d62 is set; field 2 looks the (feature, descriptor) pair up in the 41-row table at `.data+0x40c00`.
+- **nvdriver:** the opt-in provider (`gv100_cg=2`, #1803) runs the translation with the state a new GPU object holds before any registry read: `policy_state()` keeps GPU+6a6c and GPU+6a80 zero, GPU+6d62 clear and the GPU+22c8 -> owner +11d8 -> child +183 gate clear, so `_nv031034rm` returns the default state `0` for both regions and both tables load as enabled — the values the traced first open shows. Reading the live registry words through `read_registry_overrides` (the `gr_bringup` path) is a follow-up.
+- **Why:** the provider is an opt-in diagnostic reproduction of the traced first open; the traced machine set none of those `NVreg_` values (checked 2026-11-19), so zero inputs reproduce the traced writes exactly. Live registry reads are not wired into this path yet.
+- **Stock's likely reason:** guess: the registry words let an administrator disable or reshape the BLCG/SLCG table writes per machine; the feature state decides which table entries are written and which are zeroed.
+- **Suspect it when:** a machine where stock's `_nv030843rm` found `RMBlcg`, `RMPowerFeature` or `RMDisableFeatureDisablement` set (the `NVreg_` values present) shows nvdriver's OBJBIF load writing both tables enabled where stock writes a different set, or a `_nv031034rm` field that should come from the registry words comes from the GPU+6e8 default instead.
+- **Code:** `src/nvidia/kernel/gv100_objbus_load.rs` (`policy_state`, header comment `stock divergence SD-5211`).
+- **Status:** open.
+
+### SD-5211b: the OBJBIF BLCG table load does not persist its GPU+6d90 policy record
+
+- **Stock:** the policy path commits the state it consulted: `_nv031134rm` (24-byte rows in the table at `.data+0x41120`, `reports/gpu-gv100-error-policy-table.json`, `source_sha256 5269a23f…`) writes thirteen words at GPU+6d90 and engine field bytes at GPU+6dc4 onward; only the diagnostic dump `_nv013522rm` reads them back (`reports/gpu-clock-gating-providers-validation.json`, item `1_feature_state_and_record`, `state_written`).
+- **nvdriver:** `load_objbif` passes a local `gpu_6d90` mirror into `register_policy::apply`; the mirror is updated and dropped when the provider returns. Nothing is persisted into the object and no dump reads it.
+- **Why:** the provider is a diagnostic BAR0 write sequence whose two physical writes are the whole oracle; persisting the object record would need the object-memory surface this BAR0-only provider does not have.
+- **Stock's likely reason:** guess: the record is a debug trace of which feature state the table load used, kept for the diagnostic dump.
+- **Suspect it when:** a `_nv013522rm`-equivalent diagnostic dump taken after nvdriver's OBJBIF load shows a stale or zero GPU+6d90 record and GPU+6dc4 bytes where stock shows the policy words of the load that ran.
+- **Code:** `src/nvidia/kernel/gv100_objbus_load.rs` (`load_objbif`, comment `stock divergence SD-5211b`).
+- **Status:** open.
+
 ---
 
 ## Memory and BAR1

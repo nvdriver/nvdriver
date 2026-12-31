@@ -17,7 +17,8 @@ use nv_rs_core::gpu::{
 
 /// A register surface with a value model, write recording, read recording and
 /// fault injection: `fault_reads` registers answer with a PRI fault word,
-/// `error_reads` registers fail their read.
+/// `error_reads` registers fail their read, `error_writes` registers fail
+/// their write (the attempt is recorded; the value is not applied).
 #[derive(Default)]
 struct Fixture {
     mem: std::collections::BTreeMap<u32, u32>,
@@ -25,6 +26,7 @@ struct Fixture {
     writes: Vec<(u32, u32)>,
     fault_reads: Vec<u32>,
     error_reads: Vec<u32>,
+    error_writes: Vec<u32>,
 }
 impl RegisterIo for Fixture {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -39,6 +41,9 @@ impl RegisterIo for Fixture {
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.writes.push((offset, value));
+        if self.error_writes.contains(&offset) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         self.mem.insert(offset, value);
         Ok(())
     }
@@ -217,6 +222,42 @@ fn unrecordable_baselines_are_skipped_not_written() {
         .entry_slice()
         .iter()
         .any(|&(reg, _)| reg == 0x1c00 || reg == 0x1c04));
+}
+
+/// A write that fails after the hardware was touched still leaves its
+/// baseline recorded: the record is reserved BEFORE the write (the
+/// `apply_gm107_cg` form, #2999), so the load reports the failure and the
+/// teardown can still restore the register.
+#[test]
+fn a_failed_write_still_leaves_a_restorable_baseline() {
+    let mut fixture = fixture_with_baselines();
+    fixture.error_writes.push(0x1c00);
+    let mut saved = SavedRegs::new().expect("kernel heap");
+    // The failing write propagates: the load reports the error and stops.
+    assert_eq!(
+        load_objbus(&mut fixture, core::ptr::null_mut(), &mut saved),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    // The interrupt mask and the failing BLCG register were attempted, in
+    // trace order; nothing after the failure ran.
+    assert_eq!(
+        fixture.writes,
+        vec![(0x1140, 0x8c00_01fe), (0x1c00, 0x42)]
+    );
+    // The failed write's baseline was recorded BEFORE the write, so the
+    // record holds both registers: 2 entries, the second holding 0x1c00's
+    // pre-write value. A failed write is not a skipped one — it was
+    // attempted, so it is not counted there.
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved.skipped(), 0);
+    assert_eq!(saved.entry(0), Some((0x1140, 0x5a00_0000 | 0x1140)));
+    assert_eq!(saved.entry(1), Some((0x1c00, 0x5a00_0000 | 0x1c00)));
+    // Once the fault clears, the teardown restores the whole record —
+    // including the register whose write failed — in reverse order.
+    fixture.error_writes.clear();
+    let (restored, failed) = restore_saved_baselines(&mut fixture, &saved);
+    assert_eq!((restored, failed), (2, false));
+    assert_eq!(fixture.mem.get(&0x1c00), Some(&(0x5a00_0000 | 0x1c00)));
 }
 
 /// The record reserves its room on the kernel heap before any register is

@@ -1729,93 +1729,90 @@ impl<'a> StageOwner<'a> {
         Ok(ExecutedStatus::completed(NvStatus::OK))
     }
 
+    /// Runs one opt-in clock-gating provider (#1803): reserves the save
+    /// record on the kernel heap before any register write (the `gm107_cg`
+    /// wrapper's allocation order, #2999), loads the tables through the
+    /// provider, retains the baselines for the teardown restore, notes the
+    /// skipped writes and publishes the stage status. When the heap cannot
+    /// provide the record the provider loads nothing — no register is
+    /// written without a baseline — and the open continues: the provider is
+    /// diagnostic, never fatal.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn run_gv100_cg_provider(
+        guard: &mut LockedGpuRegisters,
+        pci: *mut core::ffi::c_void,
+        mode: crate::gv100_objbus_load::Gv100CgMode,
+        retained: &mut Option<crate::gv100_objbus_load::SavedRegs>,
+    ) {
+        let status = match crate::gv100_objbus_load::SavedRegs::new() {
+            Some(mut saved) => {
+                let status = match mode {
+                    crate::gv100_objbus_load::Gv100CgMode::Objbif => {
+                        crate::gv100_objbus_load::load_objbif(guard, &mut saved)
+                    }
+                    crate::gv100_objbus_load::Gv100CgMode::Objbus => {
+                        crate::gv100_objbus_load::load_objbus(guard, pci, &mut saved)
+                    }
+                    crate::gv100_objbus_load::Gv100CgMode::Off => Err(NvStatus::NOT_SUPPORTED),
+                };
+                let skipped = saved.skipped();
+                if !saved.is_empty() {
+                    *retained = Some(saved);
+                }
+                if skipped > 0 {
+                    // SAFETY: `pci` is the live PCI adapter token for this open.
+                    unsafe {
+                        nv_rs_bringup_note(
+                            pci,
+                            crate::gv100_objbus_load::NOTE_DIAGNOSTIC,
+                            skipped,
+                        )
+                    };
+                }
+                status
+            }
+            None => Err(NvStatus::INSUFFICIENT_RESOURCES),
+        };
+        Self::note_status(pci, crate::gv100_objbus_load::NOTE_STAGE, status);
+    }
+
     #[inline(never)]
     fn run_load(&mut self) -> Result<ExecutedStatus, NvStatus> {
         let guard = self.guard.as_mut().ok_or(NvStatus::INVALID_LOCK_STATE)?;
         let pci = self.pci_token;
         let outcome = self.mc_load_status.unwrap_or(Err(NvStatus::NOT_SUPPORTED));
-        // #1803: the stock StateLoad also loads the OBJBIF BLCG tables
-        // (_nv030976rm regions 0x0 and 0x8b000 — registers 0x884e8 and
-        // 0x8e000) in the OBJBIF function, which the traced first open runs
-        // before the OBJBUS+188 half. Opt in with gv100_cg=2, in the same
-        // form as gm107_cg (#2999): every original register value is recorded
-        // before it is written and the teardown restores them. The result is
-        // noted, never fatal. The SLCG register 0x884ec is not loaded: the
-        // trace shows it read-only, and its stock caller is not known yet.
+        // #1803: the stock StateLoad also loads the clock-gating tables: the
+        // OBJBIF BLCG tables (_nv030976rm regions 0x0 and 0x8b000 —
+        // registers 0x884e8 and 0x8e000) in the OBJBIF function, which the
+        // traced first open runs before the OBJBUS+188 half, and the OBJBUS
+        // bus-unit tables (BLCG _nv030976rm and SLCG _nv030977rm, region
+        // 0x1000) in the OBJBUS+188 half. Opt in with gv100_cg=2 (OBJBIF) or
+        // gv100_cg=1 (OBJBUS), in the same form as gm107_cg (#2999).
         #[cfg(not(nv_rs_edu_guest))]
-        if self.level >= 3
-            && outcome == Ok(NvStatus::OK)
-            && crate::gv100_objbus_load::Gv100CgMode::from_param(self.gv100_cg)
-                == Some(crate::gv100_objbus_load::Gv100CgMode::Objbif)
-        {
-            // The save record reserves its room on the kernel heap before any
-            // register write, the `gm107_cg` wrapper's allocation order
-            // (#2999). When the heap cannot provide it the provider loads
-            // nothing — no register is written without a baseline — and the
-            // open continues: the provider is diagnostic, never fatal.
-            let status = match crate::gv100_objbus_load::SavedRegs::new() {
-                Some(mut saved) => {
-                    let status = crate::gv100_objbus_load::load_objbif(guard, &mut saved);
-                    let skipped = saved.skipped();
-                    if !saved.is_empty() {
-                        self.gv100_objbif_saved = Some(saved);
-                    }
-                    if skipped > 0 {
-                        // SAFETY: `pci` is the live PCI adapter token for this open.
-                        unsafe {
-                            nv_rs_bringup_note(
-                                pci,
-                                crate::gv100_objbus_load::NOTE_DIAGNOSTIC,
-                                skipped,
-                            )
-                        };
-                    }
-                    status
+        if self.level >= 3 && outcome == Ok(NvStatus::OK) {
+            match crate::gv100_objbus_load::Gv100CgMode::from_param(self.gv100_cg) {
+                // The SLCG register 0x884ec is not loaded: the trace shows
+                // it read-only, and its stock caller is not known yet.
+                Some(mode @ crate::gv100_objbus_load::Gv100CgMode::Objbif) => {
+                    Self::run_gv100_cg_provider(
+                        guard,
+                        pci,
+                        mode,
+                        &mut self.gv100_objbif_saved,
+                    );
                 }
-                None => Err(NvStatus::INSUFFICIENT_RESOURCES),
-            };
-            Self::note_status(pci, crate::gv100_objbus_load::NOTE_STAGE, status);
-        }
-        // #1803: the stock StateLoad also loads the OBJBUS bus-unit
-        // clock-gating tables (BLCG _nv030976rm and SLCG _nv030977rm, region
-        // 0x1000) in the OBJBUS+188 half. Opt in with gv100_cg=1, in the same
-        // form as gm107_cg (#2999): every original register value is recorded
-        // before it is written and the teardown restores them. The result is
-        // noted, never fatal. The 220 half already ran in the engine reset
-        // (McReset bus_slot_220).
-        #[cfg(not(nv_rs_edu_guest))]
-        if self.level >= 3
-            && outcome == Ok(NvStatus::OK)
-            && crate::gv100_objbus_load::Gv100CgMode::from_param(self.gv100_cg)
-                == Some(crate::gv100_objbus_load::Gv100CgMode::Objbus)
-        {
-            // The save record reserves its room on the kernel heap before any
-            // register write, the `gm107_cg` wrapper's allocation order
-            // (#2999). When the heap cannot provide it the provider loads
-            // nothing — no register is written without a baseline — and the
-            // open continues: the provider is diagnostic, never fatal.
-            let status = match crate::gv100_objbus_load::SavedRegs::new() {
-                Some(mut saved) => {
-                    let status = crate::gv100_objbus_load::load_objbus(guard, pci, &mut saved);
-                    let skipped = saved.skipped();
-                    if !saved.is_empty() {
-                        self.gv100_objbus_saved = Some(saved);
-                    }
-                    if skipped > 0 {
-                        // SAFETY: `pci` is the live PCI adapter token for this open.
-                        unsafe {
-                            nv_rs_bringup_note(
-                                pci,
-                                crate::gv100_objbus_load::NOTE_DIAGNOSTIC,
-                                skipped,
-                            )
-                        };
-                    }
-                    status
+                // The 220 half already ran in the engine reset (McReset
+                // bus_slot_220).
+                Some(mode @ crate::gv100_objbus_load::Gv100CgMode::Objbus) => {
+                    Self::run_gv100_cg_provider(
+                        guard,
+                        pci,
+                        mode,
+                        &mut self.gv100_objbus_saved,
+                    );
                 }
-                None => Err(NvStatus::INSUFFICIENT_RESOURCES),
-            };
-            Self::note_status(pci, crate::gv100_objbus_load::NOTE_STAGE, status);
+                Some(crate::gv100_objbus_load::Gv100CgMode::Off) | None => {}
+            }
         }
         // Levels 7 to 9 keep BAR2 bound until their own end, so levels 5 and
         // up run inside the BAR2 step (`upper_levels`); otherwise they follow it.

@@ -58,7 +58,8 @@
 //!   GPU object before any registry read). With zero words the default
 //!   feature state is 0, so both tables load as enabled, which reproduces
 //!   the traced writes exactly. Reading the registry words through
-//!   `read_registry_overrides` (the `gr_bringup` path) is a follow-up.
+//!   `read_registry_overrides` (the `gr_bringup` path) is a follow-up
+//!   (stock divergence SD-5211).
 //! - Only region 0x1000 is provided. Any other region fails closed with
 //!   NOT_SUPPORTED rather than guessing a table.
 //! - `_nv036619rm` (`os_is_vgx_hyper`) returns false: it is an OS-level
@@ -208,12 +209,15 @@ impl<R: RegisterIo> RegisterIo for SavingIo<'_, R> {
             self.saved.skipped = self.saved.skipped.saturating_add(1);
             return Ok(());
         }
-        self.inner.write32(offset, value)?;
-        // The record reserved its room before the first write, so this slot
-        // exists and the store cannot fail (the `apply_gm107_cg` form,
-        // #2999).
+        // Record the baseline BEFORE the write: the record reserved its
+        // room above, so this slot exists and the store cannot fail (the
+        // `apply_gm107_cg` form, #2999). Recording first keeps a restorable
+        // baseline even when the write itself fails after the hardware has
+        // been touched; restoring a register the write never changed is a
+        // no-op.
         self.saved.regs.0.as_mut_slice()[self.saved.len] = (offset, orig);
         self.saved.len += 1;
+        self.inner.write32(offset, value)?;
         Ok(())
     }
 }
@@ -266,10 +270,11 @@ pub(crate) fn restore_saved_baselines<R: RegisterIo>(
 /// `NOTE_STAGE` and keeps going.
 ///
 /// The GPU+6d90 policy word the original commits before each write is an
-/// in-memory mirror here: this diagnostic provider does not persist it, and
-/// the two physical writes are the whole oracle. The register surface sees
-/// no reads from the policy path itself — only the baseline reads the save
-/// record makes (the declared difference above).
+/// in-memory mirror here: this diagnostic provider does not persist it
+/// (stock divergence SD-5211b), and the two physical writes are the whole
+/// oracle. The register surface sees no reads from the policy path itself —
+/// only the baseline reads the save record makes (the declared difference
+/// above).
 pub(crate) fn load_objbif<R: RegisterIo>(
     registers: &mut R,
     saved: &mut SavedRegs,
@@ -479,19 +484,15 @@ impl<R: RegisterIo> clock_gating::Services for ObjbusLoad<'_, R> {
 impl<R: RegisterIo> bus_stage::LoadServices for ObjbusLoad<'_, R> {
     /// _nv030976rm, the BLCG table load for the bus region.
     fn nv030976(&mut self, region: u32) -> Result<ExecutedStatus, NvStatus> {
-        if region != bus_stage::REGION {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
-        clock_gating::load_blcg(self, self.inputs(), region)?;
-        Ok(ExecutedStatus::completed(NvStatus::OK))
+        self.load_bus_region_table(region, |me| {
+            clock_gating::load_blcg(me, me.inputs(), bus_stage::REGION)
+        })
     }
     /// The function at GPU+0x5c8, the SLCG table load for the bus region.
     fn gpu_slot_5c8(&mut self, region: u32) -> Result<ExecutedStatus, NvStatus> {
-        if region != bus_stage::REGION {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
-        clock_gating::load_slcg(self, self.inputs(), region)?;
-        Ok(ExecutedStatus::completed(NvStatus::OK))
+        self.load_bus_region_table(region, |me| {
+            clock_gating::load_slcg(me, me.inputs(), bus_stage::REGION)
+        })
     }
     // The functions of the full StateLoad below are not reached from this
     // kernel call (flags 0, OBJBUS+5f0 clear, and the GPU+22c8 byte chain has
@@ -533,6 +534,22 @@ impl<R: RegisterIo> ObjbusLoad<'_, R> {
             gpu_22c8: Some(providers::GV100_OBJECT_22C8),
             gpu_6d41: false,
         }
+    }
+
+    /// Runs a clock-gating table load for the bus region only. Both stock
+    /// table loaders — `_nv030976rm` (BLCG) and the function at GPU+0x5c8
+    /// (`_nv030977rm`, SLCG) — serve this one region here; any other region
+    /// fails closed rather than guess a table.
+    fn load_bus_region_table(
+        &mut self,
+        region: u32,
+        load: impl FnOnce(&mut Self) -> Result<(), NvStatus>,
+    ) -> Result<ExecutedStatus, NvStatus> {
+        if region != bus_stage::REGION {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        load(self)?;
+        Ok(ExecutedStatus::completed(NvStatus::OK))
     }
 }
 
