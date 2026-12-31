@@ -138,7 +138,7 @@ const _: () = assert!(core::mem::size_of::<HwmonSample>() == 128);
 /// Validates a whole-degree temperature returned by GSP-RM `0x2080_0513` (`1..=150 °C`)
 /// and converts it to signed Celsius for `HwmonSample` and `GpuFacts::set_temp_celsius`.
 pub const fn gsp_valid_temp_c(c: u32) -> Option<i32> {
-    if c >= 1 && c <= 150 {
+    if matches!(c, 1..=150) {
         Some(c as i32)
     } else {
         None
