@@ -640,43 +640,47 @@ class Hole64Tests(unittest.TestCase):
         self.assertEqual(floors, {1: 64, 2: 256, 3: 384, 4: 512, 5: 512, 6: 512, 7: 512, 8: 512, 9: 576})
         ram_gb = 16
         self.assertLess(4 + ram_gb + floors[8], 1012)
-        # The hole is aligned to its own size above the RAM, so the guest width follows the
-        # floor: a 256 GiB hole + 16 GiB RAM ends at 512 GiB but is floored to 40 bits (the
-        # 39-bit aperture edge does not work for multi-GPU guests); 512 GiB hole + 16 GiB RAM
-        # ends at 1024 GiB (40 bits); the 576 GiB floor of nine GPUs ends at 1152 GiB (41 bits).
+        # The hole starts 1 GiB above the RAM + 4 GiB (QEMU's `pc_pci_hole64_start()` rounds
+        # to 1 GiB, not to the hole size), so the guest width follows the floor only through
+        # the multi-GPU minimum: a 256 GiB hole + 16 GiB RAM ends at 276 GiB but is floored to
+        # 40 bits (the 39-bit aperture edge does not work for multi-GPU guests); a 512 GiB hole
+        # ends at 532 GiB (40 bits); the 576 GiB floor of nine GPUs ends at 596 GiB (40 bits).
         bits = {n: vfio.required_guest_phys_bits(ram_mb=ram_gb * 1024, hole64_gb=floors[n])
                 for n in range(1, 10)}
-        self.assertEqual(bits, {1: 39, 2: 40, 3: 40, 4: 40, 5: 40, 6: 40, 7: 40, 8: 40, 9: 41})
+        self.assertEqual(bits, {1: 39, 2: 40, 3: 40, 4: 40, 5: 40, 6: 40, 7: 40, 8: 40, 9: 40})
 
     def test_two_v100_24g_guest_is_floored_to_40_bits(self) -> None:
         # Measured on two V100-PCIE-16GB behind a PCIe switch with 24 GiB of guest RAM: at a
         # 39-bit width the firmware left both 16 GiB BARs "failed to assign" and cuInit
         # returned 101; at 40 bits both cards were assigned and CUDA peer copies passed.
-        # The 256 GiB hole ends at exactly 512 GiB, the 39-bit edge, so the multi-GPU floor
-        # applies.
+        # The 256 GiB hole + 24 GiB RAM ends at 284 GiB; the measured 39-bit failure is why
+        # the multi-GPU floor of 40 bits applies.
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=24 * 1024, hole64_gb=256), 40)
         self.assertGreaterEqual(vfio.required_guest_phys_bits(ram_mb=24 * 1024, hole64_gb=256), 40)
 
-    def test_amd_relocation_needs_41_bits(self) -> None:
-        # The hole is aligned to its size and ends at top_gb. At top_gb of 1012 GiB and above, QEMU moves
-        # RAM to 1 TiB on AMD hosts, so the width is recomputed from the relocated layout: RAM at
-        # [1 TiB, 1 TiB + RAM) with the hole aligned above it. A 512 GiB hole with 16 GiB RAM relocates
-        # to end at 2048 GiB: 41 bits.
-        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=16 * 1024, hole64_gb=512, amd_host=True), 41)
-        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=256, amd_host=True), 41)
+    def test_amd_relocation_starts_only_when_the_hole_ends_past_1012_gib(self) -> None:
+        # The hole starts 1 GiB above the RAM + 4 GiB (QEMU's `pc_pci_hole64_start()`), so a
+        # 512 GiB hole with 16 GiB RAM ends at 532 GiB and a 256 GiB hole with 630 GiB RAM at
+        # 890 GiB: both below 1012 GiB, neither relocates, and the old hole-size alignment
+        # falsely moved both past the trigger. At 1012 GiB and above QEMU moves RAM to 1 TiB
+        # on AMD hosts and the width is recomputed from the relocated layout (the next tests).
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=16 * 1024, hole64_gb=512, amd_host=True), 40)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=256, amd_host=True), 40)
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=300 * 1024, hole64_gb=256, amd_host=True), 40)
 
     def test_amd_relocation_past_2tib_needs_42_bits(self) -> None:
-        # 1280 GiB RAM + 64 GiB hole on AMD: the pre-relocation hole ends at 1408 GiB (41 bits),
-        # but QEMU moves guest RAM to 1 TiB, so the hole is aligned above 1024 + 1280 + 4 GiB
-        # and ends at 2432 GiB, past 2 TiB: 42 bits, not a clamp to 41.
+        # 1280 GiB RAM + 64 GiB hole on AMD: the pre-relocation hole ends at 1348 GiB (41 bits),
+        # but QEMU moves guest RAM to 1 TiB, so the hole starts above 1024 + 1280 + 4 GiB
+        # and ends at 2372 GiB, past 2 TiB: 42 bits, not a clamp to 41.
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=1280 * 1024, hole64_gb=64, amd_host=True), 42)
 
     def test_41_bits_is_amd_only(self) -> None:
         # Intel hosts keep the computed width at the same RAM and hole that AMD raises to 41 bits.
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=16 * 1024, hole64_gb=512), 40)
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=256), 40)
-        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=256, amd_host=True), 41)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=256, amd_host=True), 40)
+        # 944 GiB RAM + 64 GiB hole ends at exactly 1012 GiB: Intel keeps 40 bits, AMD
+        # relocates to end at 2036 GiB and needs 41.
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=944 * 1024, hole64_gb=64), 40)
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=944 * 1024, hole64_gb=64, amd_host=True), 41)
 
@@ -690,7 +694,7 @@ class Hole64Tests(unittest.TestCase):
             self.assertFalse(vfio.host_is_amd(cpuinfo=str(Path(td, "missing"))))
 
     def test_default_ram_phys_bits_by_gpu_count(self) -> None:
-        # Default 6 GiB RAM: the hole is aligned to its size. One GPU needs 39 bits; two and
+        # Default 6 GiB RAM: the hole starts 1 GiB above it. One GPU needs 39 bits; two and
         # more are floored to 40 (the 39-bit aperture edge does not work for multi-GPU guests)
         # (see HostApertureTests).
         with tempfile.TemporaryDirectory() as td:
@@ -737,7 +741,8 @@ class HostApertureTests(unittest.TestCase):
             vfio.check_host_aperture(57, sys_class=td)
 
     def test_three_gpus_need_40_bits_at_default_ram(self) -> None:
-        # Three GPUs at default 6 GiB RAM: 384 GiB hole aligned to 384, ending at 768 GiB, so 40 bits.
+        # Three GPUs at default 6 GiB RAM: the 384 GiB hole ends at 394 GiB, so the computed
+        # 39 bits are floored to 40 for a multi-GPU guest.
         # A 39-bit DMAR refuses it; a 40-bit DMAR (MGAW field 39) accepts it.
         # Each _dmar() call builds its own dmar0/, so the 39- and 40-bit apertures need their own trees.
         with tempfile.TemporaryDirectory() as sysfs, contextlib.ExitStack() as stack:
