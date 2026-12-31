@@ -4409,6 +4409,10 @@ fn thermal_policy_control_gv100(params: &mut [u8]) -> NvStatus {
 /// (`0..=6`), from stock 580.178.04 `_nv058837rm` (`+0x8`) via `_nv016301rm` -> `_nv016313rm`.
 const DTC_PWR_POLICY_IDX: [u8; 7] = [4, 5, 10, 12, 13, 14, 15];
 
+/// Computes the `NV2080_CTRL_THERMAL_POLICY_STATUS.valueCurr` (`+0x04`, signed FXP24.8 `NvTemp`)
+/// wire word for `0x2080_852b`. That wire field has no presence bit or out-of-band sentinel, so
+/// `0` is both the exact ABI encoding of `0.0 C` (zero offset) and the pre-existing `SD-4926`
+/// zeroed fallback when temperature is unknown (non-zero `offset_sw_fxp` still disambiguates).
 fn thermal_policy_channel_temp_fxp(
     gpu: &crate::rmapi::gpu::GpuFacts,
     vc: Option<&VbiosThermalChannel>,
@@ -14919,6 +14923,8 @@ pub(crate) mod tests {
         facts.vbios_thermal_device = Some(&COLD_VD);
         assert_eq!(thermal_policy_channel_temp_fxp(&facts, Some(&vc), 0), 0);
         facts.set_temp_celsius(Some(0));
+        // Zero-offset 0 C encodes 0 (exact FXP24.8 ABI value for 0.0 C).
+        assert_eq!(thermal_policy_channel_temp_fxp(&facts, None, 0), 0);
         assert_eq!(
             thermal_policy_channel_temp_fxp(&facts, Some(&vc), 0),
             0x0200
