@@ -1853,7 +1853,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     u32 gpu_id = owner ? nv_rs_pdev_gpu_id(pdev) : 0;
     bool permanent_failure = state == pci_channel_io_perm_failure;
     bool link_down = permanent_failure || state == pci_channel_io_frozen;
-    /* Stock divergence SD-1086. Give an offline link one short budget for
+    /* Stock divergence SD-5185. Give an offline link one short budget for
      * worker retirement and peer-mapping drain before the recovery vote. */
     unsigned int stop_ms = link_down ? 250 : 10000;
     unsigned long aer_deadline = jiffies + msecs_to_jiffies(stop_ms);

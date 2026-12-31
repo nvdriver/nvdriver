@@ -2007,7 +2007,7 @@ int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *p)
     return error;
 }
 
-/* Stock divergence SD-1086. Slot reset has stopped the engine's DMA producers and installed a pinned
+/* Stock divergence SD-5185. Slot reset has stopped the engine's DMA producers and installed a pinned
  * MMU flush target. Keep both AER and suspend admission gates closed. */
 int nv_rs_pci_aer_enable_mmu_flush(struct nv_rs_pci *p)
 {

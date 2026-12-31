@@ -25,7 +25,7 @@ Existing entries keep their original numbers.
 
 ## PCI error recovery
 
-### SD-1086 — Bounded AER recovery for frozen or permanently failed links
+### SD-5185 — Bounded AER recovery for frozen or permanently failed links
 
 - **Stock:** The shipped 580.178.04 `nvidia.ko` has a null `nv_pci_driver.err_handler` (`.data+0xf10` in the
   x86-64 module, with no relocation at that field).
@@ -46,9 +46,9 @@ Existing entries keep their original numbers.
   and triggers reclamation of retired UVM backing.
   A GSP session whose DMA teardown cannot be confirmed remains quarantined.
 - **Why:** The PCI error thread has to reach every affected device promptly while DMA and BAR1 remain contained.
-- **Stock's likely reason:** Unknown.
+- **Stock's likely reason:** Guess: stock may rely on internal RM recovery and leave PCIe disconnect handling to the PCI core.
 - **Suspect it when:** A frozen GPU is disconnected after a short retirement or mapping-drain timeout.
-- **Code:** `kernel-open/nvidia/pci_driver.c` (`nv_rs_aer_error_detected`, stock divergence SD-1086).
+- **Code:** `kernel-open/nvidia/pci_driver.c` (`nv_rs_aer_error_detected`, stock divergence SD-5185).
 - **Status:** Open.
 
 ## PMU and FBQ

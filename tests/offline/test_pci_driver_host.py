@@ -1252,6 +1252,7 @@ static void test_aer_recovery(void)
     mock_enable_mem_ret = 0;
 
     /* 4. slot_reset: verify_alive failure disables device and disconnects */
+    mock_lease.removed = false; /* Start this independent reset case with an open lease. */
     mock_verify_alive_ret = -EIO;
     mock_disable_dev_calls = 0;
     mock_access_closed_before_disable = &mock_lease.removed;
@@ -1639,13 +1640,16 @@ class PciDriverHostTests(unittest.TestCase):
                 str(binary),
             ]
             subprocess.run(cmd, check=True, timeout=SUBPROCESS_TIMEOUT)
-            res = run_probe(
-                binary,
-                "pci_driver_host",
-                timeout=SUBPROCESS_TIMEOUT,
-                capture_output=True,
-                text=True,
-            )
+            try:
+                res = run_probe(
+                    binary,
+                    "pci_driver_host",
+                    timeout=SUBPROCESS_TIMEOUT,
+                    capture_output=True,
+                    text=True,
+                )
+            except subprocess.CalledProcessError as exc:
+                self.fail(f"{exc}\n{exc.stderr}")
             self.assertEqual(res.stdout.strip(), "OK")
 
 
