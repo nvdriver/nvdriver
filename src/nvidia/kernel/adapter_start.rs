@@ -2644,28 +2644,29 @@ fn run_legacy_pcie_gen_or_restore_memory_baselines(
     Ok(())
 }
 
+/// Reads the opt-in `gv100_cg` module parameter (#1803, same form as
+/// `gm107_cg`, #2999) and rejects a value no provider serves. The first-open
+/// caller runs it before the cold-IRQ admit and any PMC route write, so an
+/// invalid value fails with -EINVAL before any hardware is mutated.
+#[cfg(not(nv_rs_edu_guest))]
+fn validated_gv100_cg() -> Result<u32, i32> {
+    // SAFETY: `nv_rs_gv100_cg` takes no arguments and only returns the
+    // value of the read-only `gv100_cg` module parameter.
+    let value = unsafe { nv_rs_gv100_cg() };
+    if crate::gv100_objbus_load::Gv100CgMode::from_param(value).is_none() {
+        return Err(-22);
+    }
+    Ok(value)
+}
+
 #[inline(never)]
 fn run_first_open_stages(
     lease: &GpuLease,
     inventory: bool,
     runtime: bool,
     level: u32,
+    gv100_cg: u32,
 ) -> Result<(), i32> {
-    // Opt-in GV100 clock gating (#1803), read in the same form as gm107_cg
-    // (#2999): a value no provider serves fails the open with -EINVAL before
-    // any hardware is mutated, so this check runs before the PCIe stage.
-    #[cfg(not(nv_rs_edu_guest))]
-    let gv100_cg = {
-        // SAFETY: `nv_rs_gv100_cg` takes no arguments and only returns the
-        // value of the read-only `gv100_cg` module parameter.
-        let value = unsafe { nv_rs_gv100_cg() };
-        if crate::gv100_objbus_load::Gv100CgMode::from_param(value).is_none() {
-            return Err(-22);
-        }
-        value
-    };
-    #[cfg(nv_rs_edu_guest)]
-    let gv100_cg = 0u32;
     #[cfg(not(nv_rs_edu_guest))]
     if level >= 1 {
         unsafe { crate::rmapi_node::check_pci_runtime_recovery(lease.pci_token()) }?;
@@ -6818,6 +6819,13 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     }
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
+                // Opt-in GV100 clock gating (#1803): validated before the cold-IRQ
+                // admit and the PMC route writes below, so an invalid value fails
+                // with -EINVAL before any hardware is mutated.
+                #[cfg(not(nv_rs_edu_guest))]
+                let gv100_cg = validated_gv100_cg()?;
+                #[cfg(nv_rs_edu_guest)]
+                let gv100_cg = 0u32;
                 #[cfg(not(nv_rs_edu_guest))]
                 crate::irq::retry_deferred_cold_irq_closes_for_pci(lease.pci_token())?;
                 #[cfg(not(nv_rs_edu_guest))]
@@ -6866,7 +6874,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     drop(guard);
                     let inventory = nv_rs_hardware_inventory();
                     let (runtime, level) = resolve_bringup_mode();
-                    run_first_open_stages(&lease, inventory, runtime, level)
+                    run_first_open_stages(&lease, inventory, runtime, level, gv100_cg)
                 })?
             })?
         })();
@@ -7976,10 +7984,32 @@ mod pm_verify_tests {
         let _lease = fixture.lease();
         FIRST_OPEN_INIT_LOAD.store(0, Ordering::SeqCst);
         assert_eq!(
-            run_first_open_stages(&_lease, false, false, 1),
+            run_first_open_stages(&_lease, false, false, 1, 0),
             Err(-5)
         );
         assert_eq!(FIRST_OPEN_INIT_LOAD.load(Ordering::SeqCst), 0);
+    }
+
+    /// #1803: `gv100_cg` values no provider serves fail the open with -EINVAL
+    /// in the validation the first-open caller runs before its cold-IRQ admit
+    /// and PMC route writes; the served values (0, 1, 2) pass through.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_cg_rejects_unserved_values_before_the_open_touches_hardware() {
+        use super::validated_gv100_cg;
+
+        unsafe extern "C" {
+            safe fn fixture_gv100_cg_set(value: u32);
+        }
+        for value in [3, 4, u32::MAX] {
+            fixture_gv100_cg_set(value);
+            assert_eq!(validated_gv100_cg(), Err(-22), "gv100_cg={value}");
+        }
+        for value in [0, 1, 2] {
+            fixture_gv100_cg_set(value);
+            assert_eq!(validated_gv100_cg(), Ok(value), "gv100_cg={value}");
+        }
+        fixture_gv100_cg_set(0);
     }
 
     #[test]
