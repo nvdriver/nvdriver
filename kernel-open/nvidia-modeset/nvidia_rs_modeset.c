@@ -1027,6 +1027,13 @@ struct nv_rs_kms_retained_session {
 	struct list_head link;
 	struct list_head retiring_link;
 	bool retiring;
+	/* A same-client destroy was confirmed while this record was retiring;
+	 * protected by nv_rs_kms_lock.  Marked by the same-client sweep in
+	 * kms_retire_retained_sessions(); a free of this record that then
+	 * fails releases it on that confirmation instead of un-retiring it,
+	 * because the client is destroyed and a later retry of its handle can
+	 * only answer INVALID_OBJECT_HANDLE. */
+	bool client_confirmed;
 	u64 seq;
 	u32 gpu_id;
 	u32 h_client;
@@ -3223,11 +3230,19 @@ static bool kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu,
 				mutex_lock(&nv_rs_kms_lock);
 				list_for_each_entry(s, &nv_rs_retained_session_list,
 						    link) {
-					if (s->gpu_id == rel_gpu &&
-					    s->h_client == h_client && !s->retiring) {
-						dup = s;
-						break;
+					if (s->gpu_id != rel_gpu ||
+					    s->h_client != h_client)
+						continue;
+					if (s->retiring) {
+						/* Its retirement is in flight; the
+						 * confirmed destroy covers it too, so
+						 * mark it instead of letting the
+						 * sweep pass it by. */
+						s->client_confirmed = true;
+						continue;
 					}
+					dup = s;
+					break;
 				}
 				if (dup) {
 					dup->retiring = true;
@@ -3245,13 +3260,31 @@ static bool kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu,
 			}
 		} else {
 			unsigned long flags;
+			bool release_now;
 
 			mutex_lock(&nv_rs_kms_lock);
-			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
-			list_del_init(&target->retiring_link);
-			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
-			target->retiring = false;
+			release_now = target->client_confirmed;
+			if (!release_now) {
+				spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+				list_del_init(&target->retiring_link);
+				spin_unlock_irqrestore(&nv_rs_kms_closing_lock,
+						       flags);
+				target->retiring = false;
+			}
 			mutex_unlock(&nv_rs_kms_lock);
+			if (release_now) {
+				/* Another retirement confirmed this client's
+				 * destroy while ours was in flight: release the
+				 * record on that confirmation.  Retrying the
+				 * destroyed handle can only answer
+				 * INVALID_OBJECT_HANDLE (0x33), so leaving it
+				 * pinned would wait for a firmware-stop
+				 * verdict.  The sweeper cannot release it
+				 * itself because the record is still ours. */
+				if (match_client != 0U && h_client == match_client)
+					match_confirmed = true;
+				kms_retained_session_release(target);
+			}
 		}
 		wake_up_all(&nv_rs_kms_close_wq);
 	}
