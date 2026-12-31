@@ -933,6 +933,46 @@ Existing entries keep their original numbers.
   `stock divergence SD-5489`), `src/nvidia/kernel/adapter_start.rs` (`gp104_mclk_check_start`, `gp104_mclk_check_end`).
 - **Status:** open. Closes when a traced Tesla P4 P8 <-> P0 sequencer script is wired behind the same parameter.
 
+### SD-5201: stock writes the OBJBUS clock-gating tables blind; nvdriver saves a baseline before every write
+
+- **Stock:** the OBJBUS Load wrapper `_nv004081rm` runs the body `_nv018654rm` (StateLoad), which runs the GV100 function at OBJBUS+188, `_nv018574rm` (`reports/gpu-bus-stage-validation.json:8`; `analysis/closed-driver-580/first-open-spine.md:558`). It writes the BLCG table registers `0x1c00`/`0x1c04` through `_nv030976rm` (`ffffffffc20ebdc0`, `reports/original-live-init-pt-3/kallsyms.txt:221154`) and the SLCG registers `0x1900`..`0x191c` through the function at GPU+0x5c8, `_nv030977rm` (`ffffffffc20eaf50`, `kallsyms.txt:230792`), for region `0x1000`. The traced first open (segment 56 "OBJBUS Load", `reports/original-trace-b3-segment-map.json:2541-2548`; `reports/original-mmiotrace-b3-first/b3-bar0.txt:140573-140590`) shows 12 writes (`0x1140`, `0x1c00`=`0x42`, `0x1c04`=`0`, `0x1900`..`0x191c`=`0`) and then 6 reads (`0x1100`, `0x1140`, `0x9080`, `0x88714`, a fuse, `0x1598`) — every read after every write, and none reads `0x1c00` or `0x1c04`. An exact-register sweep of the whole 185,956-line first-open capture finds each table register written exactly once and never read. Stock writes blind.
+- **nvdriver:** the opt-in provider (`gv100_cg=1`, #1803) reads each register's original value once before writing it, records the pair, and the teardown restores every baseline in reverse order (`SavingIo`, `restore_objbus`). The write sequence itself stays the exact oracle.
+- **Why:** a diagnostic provider that changes hardware must be able to put it back; the save mechanism is the `gm107_cg` wrapper's (#2999).
+- **Stock's likely reason:** guess: the tables are load-once configuration for the bus unit's clock gating, never expected to be undone, and the registers need no read-back.
+- **Suspect it when:** a trace comparison shows nvdriver's OBJBUS load issuing baseline reads of `0x1c00`/`0x1c04` (and the SLCG registers) that stock does not, or a teardown/suspend cycle where nvdriver rewrites the table registers and stock leaves them.
+- **Code:** `src/nvidia/kernel/gv100_objbus_load.rs` (`SavingIo::write32`, comments `stock divergence SD-5201`).
+- **Status:** open.
+
+### SD-5201c: a register whose baseline cannot be recorded is skipped, never written
+
+- **Stock:** no readability check and no skip branch exists in the OBJBUS load — the trace shows the direct `W 001c00`/`W 001c04` with no PRI probe of the table registers (stock's only PRI-fault probe in the first-open capture is of register `0x2634`, segment 10, `reports/original-trace-b3-segment-map.json`).
+- **nvdriver:** `SavingIo::write32` leaves a register untouched and counts it as skipped when its baseline read fails or answers with a PRI fault word; the skipped writes are noted under `NOTE_DIAGNOSTIC` (#1803).
+- **Why:** the provider must not change a register it cannot restore — an opt-in diagnostic may not leave a bus unit in a state teardown cannot undo.
+- **Stock's likely reason:** guess: stock treats BAR0 as accessible during first open and leaves PRI-fault handling to the RC/recovery path rather than to the table loaders.
+- **Suspect it when:** a machine where a table register PRI-faults shows nvdriver's load completing with a skipped-write note where stock's load would have written the register anyway.
+- **Code:** `src/nvidia/kernel/gv100_objbus_load.rs` (`SavingIo::write32`, comments `stock divergence SD-5201c`).
+- **Status:** open.
+
+### SD-5201d: `_nv036619rm` (`os_is_vgx_hyper`) is a build-product fact here, not a runtime query
+
+- **Stock:** `_nv036619rm` (`ffffffffc2851530`, `kallsyms.txt:209605`) is a nine-byte ENDBR64 plus JMP tail-forwarder to the OS import `os_is_vgx_hyper` — it inspects no GPU, CPUID, guest/native state, PCI VF state, registry value or OBJHYPERVISOR instance (`reports/timer-timeout-vgx-analysis.txt:5`; REA of `nv-kernel.o_binary` `SHA256 5269a23f…`, text offset `0xd76460`, `reports/timer-timeout-vgx-binary-evidence.json`). In the closed distribution `kernel/nvidia/os-interface.c:1320` defines `os_is_vgx_hyper` as NV_TRUE under `NV_VGX_HYPER` — set by `VGX_BUILD`/`VGX_KVM_BUILD`/`VGX_DEVICE_VM_BUILD` (`kernel/conftest.sh:721-748`) — and NV_FALSE otherwise; the installed 580 `nvidia.ko`'s own predicate returns zero (`timer-timeout-vgx-analysis.txt:39-42`). In the OBJBUS+188 load it gates the `BUS_1538` write (`_nv018654rm`: write when OBJBUS+460 is set and the GPU+1ec0 word at 4384 is `7`, or when `_nv036619rm()` and OBJBUS+461 is set).
+- **nvdriver:** the provider's `_nv036619rm` returns false: it is an OS-level vGPU-host check with no BAR0 access, and the traced board is bare metal, so the traced run never writes `0x1538` from it.
+- **Why:** the provider models the bare-metal traced run; on a vGPU-host build the fact is a compile-time product, not something a BAR0-only provider can or should query.
+- **Stock's likely reason:** guess: the vGPU-host builds must not take paths (like the `0x1538` write and the `rm_is_supported_device` cutoffs, `reports/nvidia-580-artificial-restrictions-rea.md:162,191`) that belong to bare metal only.
+- **Suspect it when:** the provider runs on a vGPU host (a VGX build where `os_is_vgx_hyper` is NV_TRUE) with OBJBUS+461 set — stock would write `BUS_1538` and nvdriver does not.
+- **Code:** `src/nvidia/kernel/gv100_objbus_load.rs` (`ObjbusLoad::nv036619`, comment `stock divergence SD-5201d`).
+- **Status:** open.
+
+### SD-5201e: stock has OBJBUS unload entry points but no known teardown restore of the clock-gating tables
+
+- **Stock:** the OBJBUS engine lifecycle carries PreUnload `_nv004084rm` -> `_nv018657rm` (slot `0x188`) and Unload `_nv004085rm` -> `_nv018658rm` (slot `0x158`) (`reports/gpu-stage-engine-worklist.json` engines/24; `_nv018657rm` `ffffffffc1c11ee0`, `kallsyms.txt:233598`; `_nv018658rm` `ffffffffc1c10260`, `:200758`), and `gpuStateUnload` `_nv031223rm` walks the unload list calling each engine's +0x80/+0x88 slots (`analysis/closed-driver-580/first-open-spine.md:607-609`). But no analysis of what `_nv018657rm`/`_nv018658rm` do exists anywhere in the records (`analysis/closed-driver-580/first-open-spine.json:1105-1116` lists them with `"stub": null`; the open question at `first-open-spine.md:682` defers the unload dispatch), no teardown trace capture exists (the only mmiotrace capture is the first open), and the first-open sweep shows the table registers written exactly once with no later write. There is no positive evidence of a teardown restore of `0x1c00`/`0x1c04` or the SLCG registers — the statement "stock has no teardown restore" rests on that absence.
+- **nvdriver:** the teardown restores every saved baseline in reverse order (`restore_objbus`, through the shared `restore_gm107_cg`, #2999); stock's PreUnload/Unload bodies are not modeled.
+- **Why:** the opt-in provider promises to leave the bus unit as it found it; stock offers no such promise for these tables.
+- **Stock's likely reason:** guess: the tables are load-once configuration and unload does not undo them.
+- **Suspect it when:** comparing a driver-unload or suspend cycle, nvdriver's teardown writes `0x1c00`/`0x1c04` (and the SLCG registers) back to their baselines where stock's OBJBUS PreUnload/Unload leaves them as the load wrote them.
+- **Code:** `src/nvidia/kernel/adapter_start.rs` (teardown comment `stock divergence SD-5201e`), `src/nvidia/kernel/gv100_objbus_load.rs` (`restore_objbus`).
+- **Status:** open.
+
 ### SD-5211: the OBJBIF BLCG table load consults a new object's policy state, not the registry words
 
 - **Stock:** the OBJBIF BLCG table load (`_nv030976rm` regions `0x0` and `0x8b000`, registers `0x884e8` and `0x8e000`) runs `_nv030976rm` -> `_nv031034rm` -> `_nv031133`/`_nv031134rm` (`reports/gpu-gv100-register-policy.txt`). `_nv031034rm(gpu, feature, descriptor)` (`ffffffffc20e2e00`, `reports/original-live-init-pt-3/kallsyms.txt:213300`) reads the registry-derived words of the GPU object: `_nv030843rm` (`ffffffffc20e4180`, bound by `_nv005978rm`, called by the post-construct routine `_nv031028rm` before the engines are created) fills GPU+6a6c (`RMPowerFeature`, `0` when absent), GPU+6a70 (`RMPowerFeature2`, `0`), GPU+6a98 (`RMClkSlowDown`, `0`), GPU+6a78 (`RMElcg`, `0`), GPU+6a80 (`RMBlcg`, `ffffffff` when present), GPU+6a84 (`RMFspg`, `0`), GPU+6a88 (`RMSlcg`, `ffffffff`), byte GPU+6d62 (`RMDisableFeatureDisablement`, stored only when present) and GPU+6d41 (`RmWar1760398 == 1`); no other store to GPU+6d62 or GPU+6d41 exists in the object (`reports/gpu-clock-gating-providers-validation.json`, item `1_feature_state_and_record`). Field 0 returns the GPU+6e8 result — bound by `_nv005982rm` to `_nv031029rm` (`ffffffffc26d66b0`), which returns `0` on GV100 — unless byte GPU+6d62 is set; field 2 looks the (feature, descriptor) pair up in the 41-row table at `.data+0x40c00`.
