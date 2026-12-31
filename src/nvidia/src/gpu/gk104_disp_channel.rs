@@ -12,8 +12,8 @@
 //!
 //! The caller provides VRAM for the display instance block
 //! ([`INSTANCE_BYTES`], aligned to it) and the core push buffer
-//! ([`PUSH_BYTES`], aligned to it). Stopping the channel is handled separately
-//! by `gk104_disp::quiesce_evo`.
+//! ([`PUSH_BYTES`], aligned to it). A core channel whose activation fails is
+//! stopped again by [`CoreChannel::start`].
 
 use nv_rs_abi::NvStatus;
 
