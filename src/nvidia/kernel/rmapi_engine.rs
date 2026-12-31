@@ -14421,13 +14421,11 @@ impl LiveEngine {
                 self.active = false;
                 self.signed_gr = false;
                 self.gr_ctx_vram = 0;
-                if self.has_pascal_userd_bar1() {
-                    let _ = self.restore_pascal_userd_bar1();
-                }
-                self.pci = core::ptr::null_mut();
-                if self.pascal_userd_bar1.is_none() {
-                    self.gpu_id = 0;
-                }
+                // The shared failed-start rollback: it releases the flush page while
+                // `pci` still reaches the registers, restores BAR1, and when that
+                // restoration fails emits NOTE_PASCAL_USERD_BAR1_QUARANTINE and keeps
+                // the binding and the GPU identity for the retained-recovery path.
+                self.roll_back_legacy_start();
                 return Err(-5);
             }
         } else if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
