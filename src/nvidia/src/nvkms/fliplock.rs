@@ -136,52 +136,65 @@ impl FlipLockRequest {
     }
 }
 
+#[inline]
+fn decode_record_580(buf: &[u8], index: usize) -> FlipLockRecord {
+    let base = 4 + index * RECORD_BYTES;
+    let device_handle = idx::u32(buf, base);
+    let disp_mask = idx::u32(buf, base + 4);
+    let mut head_masks = [0u32; MAX_DISPS_PER_DEVICE];
+    let mut d = 0usize;
+    while d < MAX_DISPS_PER_DEVICE {
+        head_masks[d] = idx::u32(buf, base + 8 + d * 4);
+        d += 1;
+    }
+    FlipLockRecord {
+        device_handle,
+        disp_mask,
+        head_masks,
+    }
+}
+
 /// Parses the 324-byte 580.178.04 `SET_FLIPLOCK_GROUP` request buffer.
 ///
 /// Mirrors `_nv000779kms`: byte 0 selects `enable`, followed by up to 8
 /// 40-byte records (`device_handle` +0, `disp_mask` +4, `head_masks[8]` +8).
 /// The first record with `disp_mask == 0` terminates the list; an empty list
 /// is rejected with [`FlipLockError::EmptyList`].
+///
+/// Kernel callers that already hold the raw 324-byte request buffer can also
+/// call [`FlipLockTable::submit_raw_580`] directly to avoid placing a
+/// 336-byte [`FlipLockRequest`] on the kernel stack.
+#[inline(never)]
 pub fn parse_request_580(buf: &[u8]) -> Result<FlipLockRequest, FlipLockError> {
     if buf.len() < SET_FLIPLOCK_GROUP_REQ_BYTES_580 {
         return Err(FlipLockError::ShortBuffer);
     }
-    let enable = buf[0] != 0;
-    let mut records = [FlipLockRecord::default(); MAX_RECORDS];
-    let mut count = 0usize;
+    let mut req = FlipLockRequest {
+        enable: buf[0] != 0,
+        records: [FlipLockRecord {
+            device_handle: 0,
+            disp_mask: 0,
+            head_masks: [0u32; MAX_DISPS_PER_DEVICE],
+        }; MAX_RECORDS],
+        count: 0,
+    };
 
     let mut i = 0usize;
     while i < MAX_RECORDS {
-        let base = 4 + i * RECORD_BYTES;
-        let device_handle = idx::u32(buf, base);
-        let disp_mask = idx::u32(buf, base + 4);
-        if disp_mask == 0 {
+        let rec = decode_record_580(buf, i);
+        if rec.disp_mask == 0 {
             break;
         }
-        let mut head_masks = [0u32; MAX_DISPS_PER_DEVICE];
-        let mut d = 0usize;
-        while d < MAX_DISPS_PER_DEVICE {
-            head_masks[d] = idx::u32(buf, base + 8 + d * 4);
-            d += 1;
-        }
-        records[count] = FlipLockRecord {
-            device_handle,
-            disp_mask,
-            head_masks,
-        };
-        count += 1;
+        req.records[req.count] = rec;
+        req.count += 1;
         i += 1;
     }
 
-    if count == 0 {
+    if req.count == 0 {
         return Err(FlipLockError::EmptyList);
     }
 
-    Ok(FlipLockRequest {
-        enable,
-        records,
-        count,
-    })
+    Ok(req)
 }
 
 /// State of one API head (`0..4`) on a display (`display + 0x13f0 / +0x13f4`, stride `0x508`).
@@ -240,6 +253,37 @@ pub struct FlipLockGroup {
 }
 
 impl FlipLockGroup {
+    const EMPTY: Self = Self {
+        members: [GroupMember {
+            disp_id: 0,
+            hw_head_mask: 0,
+        }; MAX_GROUP_MEMBERS],
+        len: 0,
+        active_lock_group: None,
+    };
+
+    #[inline]
+    const fn is_occupied(&self) -> bool {
+        self.len > 0
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.active_lock_group = None;
+    }
+
+    #[inline]
+    fn copy_from(&mut self, src: &Self) {
+        let mut i = 0usize;
+        while i < src.len {
+            self.members[i] = src.members[i];
+            i += 1;
+        }
+        self.len = src.len;
+        self.active_lock_group = src.active_lock_group;
+    }
+
     /// Returns the populated `(disp_id, hw_head_mask)` members of this group.
     #[inline]
     pub fn members(&self) -> &[GroupMember] {
@@ -337,7 +381,11 @@ pub trait FlipLockEnvironment {
 /// Bounded `#![no_std]` table of saved flip-lock request groups (stock `.data + 0x180`).
 #[derive(Clone, Debug)]
 pub struct FlipLockTable {
-    slots: [Option<FlipLockGroup>; MAX_SAVED_GROUPS],
+    slots: [FlipLockGroup; MAX_SAVED_GROUPS],
+    /// Reusable scratch buffer for candidate construction during `submit` /
+    /// `submit_raw_580`, avoiding a 144-byte zero-initialized stack local
+    /// (`memset` libcall) in kernel builds.
+    scratch: FlipLockGroup,
 }
 
 impl Default for FlipLockTable {
@@ -350,7 +398,8 @@ impl FlipLockTable {
     /// Creates an empty flip-lock group table.
     pub const fn new() -> Self {
         Self {
-            slots: [None; MAX_SAVED_GROUPS],
+            slots: [FlipLockGroup::EMPTY; MAX_SAVED_GROUPS],
+            scratch: FlipLockGroup::EMPTY,
         }
     }
 
@@ -359,7 +408,7 @@ impl FlipLockTable {
         let mut count = 0usize;
         let mut i = 0usize;
         while i < MAX_SAVED_GROUPS {
-            if self.slots[i].is_some() {
+            if self.slots[i].is_occupied() {
                 count += 1;
             }
             i += 1;
@@ -375,8 +424,8 @@ impl FlipLockTable {
     /// Returns the saved group at `slot`, if occupied.
     #[inline]
     pub fn get(&self, slot: usize) -> Option<&FlipLockGroup> {
-        if slot < MAX_SAVED_GROUPS {
-            self.slots[slot].as_ref()
+        if slot < MAX_SAVED_GROUPS && self.slots[slot].is_occupied() {
+            Some(&self.slots[slot])
         } else {
             None
         }
@@ -388,9 +437,7 @@ impl FlipLockTable {
     /// 1. Validate all records (handles, ownership, duplicate devices, `disp_mask`
     ///    bounds, every visited display's `head_mask` and active API heads) and
     ///    build the candidate `(disp_id, hw_head_mask)` group.
-    /// 2. When `enable == true`, reserve a free slot, or else the first saved
-    ///    group that the candidate overlaps (it is removed in step 5). Reject
-    ///    only when neither exists.
+    /// 2. When `enable == true`, verify slot capacity (allocation check).
     /// 3. Check channel idleness (`_nv000073kms`) on the candidate group first,
     ///    then on every existing overlapping group (including on disable).
     ///    On any failure, leave all saved groups intact.
@@ -404,16 +451,47 @@ impl FlipLockTable {
         req: &FlipLockRequest,
         env: &mut impl FlipLockEnvironment,
     ) -> Result<SubmitOutcome, FlipLockError> {
-        let candidate = Self::validate_and_build_candidate(req, env)?;
+        let res = match Self::validate_and_build_candidate(req, env, &mut self.scratch) {
+            Ok(()) => Self::submit_candidate(&mut self.slots, req.enable, &self.scratch, env),
+            Err(err) => Err(err),
+        };
+        self.scratch.clear();
+        res
+    }
 
-        // Match stock `_nv003241kms`: when enabling, reserve/verify allocation
-        // strictly after validation and before busy checks or list mutation.
-        // A full table still takes a request that overlaps a saved group, since
-        // that group is removed below and its slot is reused.
-        let reserved_slot = if req.enable {
-            match self
-                .find_free_slot()
-                .or_else(|| self.find_overlapping_slot(&candidate))
+    /// Parses, validates, and applies a raw 324-byte 580.178.04
+    /// `SET_FLIPLOCK_GROUP` request buffer without placing a 336-byte
+    /// [`FlipLockRequest`] on the kernel stack.
+    pub fn submit_raw_580(
+        &mut self,
+        buf: &[u8],
+        env: &mut impl FlipLockEnvironment,
+    ) -> Result<SubmitOutcome, FlipLockError> {
+        if buf.len() < SET_FLIPLOCK_GROUP_REQ_BYTES_580 {
+            return Err(FlipLockError::ShortBuffer);
+        }
+        let enable = buf[0] != 0;
+        let res = match Self::validate_and_build_candidate_raw_580(buf, env, &mut self.scratch) {
+            Ok(()) => Self::submit_candidate(&mut self.slots, enable, &self.scratch, env),
+            Err(err) => Err(err),
+        };
+        self.scratch.clear();
+        res
+    }
+
+    fn submit_candidate(
+        slots: &mut [FlipLockGroup; MAX_SAVED_GROUPS],
+        enable: bool,
+        candidate: &FlipLockGroup,
+        env: &mut impl FlipLockEnvironment,
+    ) -> Result<SubmitOutcome, FlipLockError> {
+        // Reserve either a free slot or an overlapping group's slot strictly after
+        // validation and before busy checks or list mutation. A full table with no
+        // overlap fails closed with OutOfCapacity; an overlapping request can reuse
+        // its vacated slot once all idle queries succeed and overlap removal runs.
+        let target_slot = if enable {
+            match Self::find_free_slot(slots)
+                .or_else(|| Self::find_first_overlapping_slot(slots, candidate))
             {
                 Some(idx) => Some(idx),
                 None => return Err(FlipLockError::OutOfCapacity),
@@ -424,15 +502,16 @@ impl FlipLockTable {
 
         // Step 4 (`_nv000073kms`): check candidate first, then every overlapping
         // existing group (including on disable). Any failure leaves the table intact.
-        if !Self::group_channels_idle(&candidate, env) {
+        if !Self::group_channels_idle(candidate, env) {
             return Err(FlipLockError::ChannelBusy);
         }
         let mut i = 0usize;
         while i < MAX_SAVED_GROUPS {
-            if let Some(existing) = self.slots[i].as_ref() {
-                if existing.overlaps(&candidate) && !Self::group_channels_idle(existing, env) {
-                    return Err(FlipLockError::ChannelBusy);
-                }
+            if slots[i].is_occupied()
+                && slots[i].overlaps(candidate)
+                && !Self::group_channels_idle(&slots[i], env)
+            {
+                return Err(FlipLockError::ChannelBusy);
             }
             i += 1;
         }
@@ -442,21 +521,14 @@ impl FlipLockTable {
         let mut removed_overlapping = 0usize;
         let mut j = 0usize;
         while j < MAX_SAVED_GROUPS {
-            let should_remove = self.slots[j]
-                .as_ref()
-                .is_some_and(|existing| existing.overlaps(&candidate));
-            if should_remove {
-                if let Some(old) = self.slots[j].take() {
-                    if let Some(lg) = old.active_lock_group {
-                        env.disable_lock_group(lg, old.members());
-                    }
-                    removed_overlapping += 1;
-                }
+            if slots[j].is_occupied() && slots[j].overlaps(candidate) {
+                Self::disable_and_clear_slot(&mut slots[j], env);
+                removed_overlapping += 1;
             }
             j += 1;
         }
 
-        if !req.enable {
+        if !enable {
             return Ok(SubmitOutcome {
                 removed_overlapping,
                 saved_slot: None,
@@ -464,14 +536,14 @@ impl FlipLockTable {
             });
         }
 
-        // Step 6: link new candidate and attempt lock-group match (`0x2ff70`).
-        let slot = match reserved_slot {
+        // Step 6: link new candidate into the reserved (now vacant) slot and
+        // attempt lock-group match (`0x2ff70`).
+        let slot = match target_slot {
             Some(idx) => idx,
             None => return Err(FlipLockError::OutOfCapacity),
         };
-        let mut saved = candidate;
-        let enabled_lock_group = Self::try_match_and_enable(&mut saved, env);
-        self.slots[slot] = Some(saved);
+        slots[slot].copy_from(candidate);
+        let enabled_lock_group = Self::try_match_and_enable(&mut slots[slot], env);
 
         Ok(SubmitOutcome {
             removed_overlapping,
@@ -492,16 +564,16 @@ impl FlipLockTable {
         let mut enabled = 0usize;
         let mut i = 0usize;
         while i < MAX_SAVED_GROUPS {
-            if let Some(group) = self.slots[i].as_mut() {
-                if group.active_lock_group.is_none()
-                    && group.len > 1
-                    && env.disp_lock_group(group.members[0].disp_id) == Some(lock_group_id)
-                    && env.lock_group_matches(lock_group_id, group.members())
-                {
-                    group.active_lock_group = Some(lock_group_id);
-                    env.enable_lock_group(lock_group_id, group.members());
-                    enabled += 1;
-                }
+            let group = &mut self.slots[i];
+            if group.is_occupied()
+                && group.active_lock_group.is_none()
+                && group.len > 1
+                && env.disp_lock_group(group.members[0].disp_id) == Some(lock_group_id)
+                && env.lock_group_matches(lock_group_id, group.members())
+            {
+                group.active_lock_group = Some(lock_group_id);
+                env.enable_lock_group(lock_group_id, group.members());
+                enabled += 1;
             }
             i += 1;
         }
@@ -519,12 +591,11 @@ impl FlipLockTable {
         let mut disabled = 0usize;
         let mut i = 0usize;
         while i < MAX_SAVED_GROUPS {
-            if let Some(group) = self.slots[i].as_mut() {
-                if group.active_lock_group == Some(lock_group_id) {
-                    env.disable_lock_group(lock_group_id, group.members());
-                    group.active_lock_group = None;
-                    disabled += 1;
-                }
+            let group = &mut self.slots[i];
+            if group.is_occupied() && group.active_lock_group == Some(lock_group_id) {
+                env.disable_lock_group(lock_group_id, group.members());
+                group.active_lock_group = None;
+                disabled += 1;
             }
             i += 1;
         }
@@ -542,16 +613,11 @@ impl FlipLockTable {
         let mut removed = 0usize;
         let mut i = 0usize;
         while i < MAX_SAVED_GROUPS {
-            let overlaps = self.slots[i]
-                .as_ref()
-                .is_some_and(|g| g.overlaps_disp_mask(disp_id, hw_head_mask));
-            if overlaps {
-                if let Some(old) = self.slots[i].take() {
-                    if let Some(lg) = old.active_lock_group {
-                        env.disable_lock_group(lg, old.members());
-                    }
-                    removed += 1;
-                }
+            if self.slots[i].is_occupied()
+                && self.slots[i].overlaps_disp_mask(disp_id, hw_head_mask)
+            {
+                Self::disable_and_clear_slot(&mut self.slots[i], env);
+                removed += 1;
             }
             i += 1;
         }
@@ -564,26 +630,26 @@ impl FlipLockTable {
         let mut removed = 0usize;
         let mut i = 0usize;
         while i < MAX_SAVED_GROUPS {
-            let matches = self.slots[i]
-                .as_ref()
-                .is_some_and(|g| g.references_disp(disp_id));
-            if matches {
-                if let Some(old) = self.slots[i].take() {
-                    if let Some(lg) = old.active_lock_group {
-                        env.disable_lock_group(lg, old.members());
-                    }
-                    removed += 1;
-                }
+            if self.slots[i].is_occupied() && self.slots[i].references_disp(disp_id) {
+                Self::disable_and_clear_slot(&mut self.slots[i], env);
+                removed += 1;
             }
             i += 1;
         }
         removed
     }
 
-    fn find_free_slot(&self) -> Option<usize> {
+    fn disable_and_clear_slot(slot: &mut FlipLockGroup, env: &mut impl FlipLockEnvironment) {
+        if let Some(lg) = slot.active_lock_group {
+            env.disable_lock_group(lg, slot.members());
+        }
+        slot.clear();
+    }
+
+    fn find_free_slot(slots: &[FlipLockGroup; MAX_SAVED_GROUPS]) -> Option<usize> {
         let mut i = 0usize;
         while i < MAX_SAVED_GROUPS {
-            if self.slots[i].is_none() {
+            if !slots[i].is_occupied() {
                 return Some(i);
             }
             i += 1;
@@ -591,13 +657,14 @@ impl FlipLockTable {
         None
     }
 
-    fn find_overlapping_slot(&self, candidate: &FlipLockGroup) -> Option<usize> {
+    fn find_first_overlapping_slot(
+        slots: &[FlipLockGroup; MAX_SAVED_GROUPS],
+        candidate: &FlipLockGroup,
+    ) -> Option<usize> {
         let mut i = 0usize;
         while i < MAX_SAVED_GROUPS {
-            if let Some(existing) = self.slots[i].as_ref() {
-                if existing.overlaps(candidate) {
-                    return Some(i);
-                }
+            if slots[i].is_occupied() && slots[i].overlaps(candidate) {
+                return Some(i);
             }
             i += 1;
         }
@@ -635,7 +702,8 @@ impl FlipLockTable {
     fn validate_and_build_candidate(
         req: &FlipLockRequest,
         env: &impl FlipLockEnvironment,
-    ) -> Result<FlipLockGroup, FlipLockError> {
+        candidate: &mut FlipLockGroup,
+    ) -> Result<(), FlipLockError> {
         let records = req.active_records();
         if records.is_empty() {
             return Err(FlipLockError::EmptyList);
@@ -643,100 +711,17 @@ impl FlipLockTable {
 
         let mut seen_devices = [0u64; MAX_RECORDS];
         let mut seen_count = 0usize;
-        let mut candidate = FlipLockGroup::default();
+        candidate.clear();
 
         let mut r = 0usize;
         while r < records.len() {
-            let rec = records[r];
-            if rec.device_handle == 0 {
-                return Err(FlipLockError::InvalidDeviceHandle);
-            }
-            let dev = env
-                .resolve_device(rec.device_handle)
-                .ok_or(FlipLockError::InvalidDeviceHandle)?;
-            if !dev.authorized {
-                return Err(FlipLockError::PermissionDenied);
-            }
-
-            // Reject duplicate underlying devices even through distinct handles.
-            let mut s = 0usize;
-            while s < seen_count {
-                if seen_devices[s] == dev.device_id {
-                    return Err(FlipLockError::DuplicateDevice);
-                }
-                s += 1;
-            }
-            seen_devices[seen_count] = dev.device_id;
-            seen_count += 1;
-
-            // Bound `disp_mask` by `device + 0x2dc` (`num_disps`).
-            if dev.num_disps == 0 || (dev.num_disps as usize) > MAX_DISPS_PER_DEVICE {
-                return Err(FlipLockError::InvalidDispMask);
-            }
-            let valid_disp_mask = (1u32 << dev.num_disps) - 1;
-            if rec.disp_mask == 0 || (rec.disp_mask & !valid_disp_mask) != 0 {
-                return Err(FlipLockError::InvalidDispMask);
-            }
-
-            // Bound `head_mask` by `device + 0x25c` (`num_heads`, capped at 4 API heads 0..=3).
-            if dev.num_heads == 0 {
-                return Err(FlipLockError::InvalidHeadMask);
-            }
-            let max_api_heads = if dev.num_heads > MAX_API_HEADS as u32 {
-                MAX_API_HEADS as u32
-            } else {
-                dev.num_heads
-            };
-            let valid_head_mask = (1u32 << max_api_heads) - 1;
-
-            // Walk populated displays `0..num_disps` until `None` or count, checking
-            // EVERY visited display including those outside `disp_mask` (stock `_nv000779kms`).
-            let mut visited_disp_mask = 0u32;
-            let mut sd = 0usize;
-            while sd < dev.num_disps as usize {
-                let Some(disp) = dev.disps[sd] else {
-                    break;
-                };
-                if disp.device_id != dev.device_id {
-                    return Err(FlipLockError::DisplayDeviceMismatch);
-                }
-                let head_mask = rec.head_masks[sd];
-                if head_mask == 0 || (head_mask & !valid_head_mask) != 0 {
-                    return Err(FlipLockError::InvalidHeadMask);
-                }
-                // Selected API heads must be 0..=3 and active at `display + 0x13f4 + head * 0x508`.
-                let mut hw_head_mask = 0u32;
-                let mut h = 0usize;
-                while h < MAX_API_HEADS {
-                    if (head_mask & (1u32 << h)) != 0 {
-                        if !disp.api_heads[h].active {
-                            return Err(FlipLockError::InactiveHead);
-                        }
-                        // `_nv000020kms`: OR active API heads' hardware masks (`+0x13f0`).
-                        hw_head_mask |= disp.api_heads[h].hw_head_mask;
-                    }
-                    h += 1;
-                }
-                visited_disp_mask |= 1u32 << sd;
-
-                if (rec.disp_mask & (1u32 << sd)) != 0 {
-                    if candidate.len >= MAX_GROUP_MEMBERS {
-                        return Err(FlipLockError::TooManyMembers);
-                    }
-                    candidate.members[candidate.len] = GroupMember {
-                        disp_id: disp.disp_id,
-                        hw_head_mask,
-                    };
-                    candidate.len += 1;
-                }
-                sd += 1;
-            }
-
-            // Every display selected by `disp_mask` must have been populated/visited.
-            if (rec.disp_mask & !visited_disp_mask) != 0 {
-                return Err(FlipLockError::InvalidDispMask);
-            }
-
+            Self::validate_record_into_candidate(
+                &records[r],
+                env,
+                &mut seen_devices,
+                &mut seen_count,
+                candidate,
+            )?;
             r += 1;
         }
 
@@ -744,7 +729,138 @@ impl FlipLockTable {
             return Err(FlipLockError::EmptyList);
         }
 
-        Ok(candidate)
+        Ok(())
+    }
+
+    fn validate_and_build_candidate_raw_580(
+        buf: &[u8],
+        env: &impl FlipLockEnvironment,
+        candidate: &mut FlipLockGroup,
+    ) -> Result<(), FlipLockError> {
+        let mut seen_devices = [0u64; MAX_RECORDS];
+        let mut seen_count = 0usize;
+        candidate.clear();
+
+        let mut i = 0usize;
+        while i < MAX_RECORDS {
+            let rec = decode_record_580(buf, i);
+            if rec.disp_mask == 0 {
+                break;
+            }
+            Self::validate_record_into_candidate(
+                &rec,
+                env,
+                &mut seen_devices,
+                &mut seen_count,
+                candidate,
+            )?;
+            i += 1;
+        }
+
+        if candidate.len == 0 {
+            return Err(FlipLockError::EmptyList);
+        }
+
+        Ok(())
+    }
+
+    fn validate_record_into_candidate(
+        rec: &FlipLockRecord,
+        env: &impl FlipLockEnvironment,
+        seen_devices: &mut [u64; MAX_RECORDS],
+        seen_count: &mut usize,
+        candidate: &mut FlipLockGroup,
+    ) -> Result<(), FlipLockError> {
+        if rec.device_handle == 0 {
+            return Err(FlipLockError::InvalidDeviceHandle);
+        }
+        let dev = env
+            .resolve_device(rec.device_handle)
+            .ok_or(FlipLockError::InvalidDeviceHandle)?;
+        if !dev.authorized {
+            return Err(FlipLockError::PermissionDenied);
+        }
+
+        // Reject duplicate underlying devices even through distinct handles.
+        let mut s = 0usize;
+        while s < *seen_count {
+            if seen_devices[s] == dev.device_id {
+                return Err(FlipLockError::DuplicateDevice);
+            }
+            s += 1;
+        }
+        seen_devices[*seen_count] = dev.device_id;
+        *seen_count += 1;
+
+        // Bound `disp_mask` by `device + 0x2dc` (`num_disps`).
+        if dev.num_disps == 0 || (dev.num_disps as usize) > MAX_DISPS_PER_DEVICE {
+            return Err(FlipLockError::InvalidDispMask);
+        }
+        let valid_disp_mask = (1u32 << dev.num_disps) - 1;
+        if rec.disp_mask == 0 || (rec.disp_mask & !valid_disp_mask) != 0 {
+            return Err(FlipLockError::InvalidDispMask);
+        }
+
+        // Bound `head_mask` by `device + 0x25c` (`num_heads`, capped at 4 API heads 0..=3).
+        if dev.num_heads == 0 {
+            return Err(FlipLockError::InvalidHeadMask);
+        }
+        let max_api_heads = if dev.num_heads > MAX_API_HEADS as u32 {
+            MAX_API_HEADS as u32
+        } else {
+            dev.num_heads
+        };
+        let valid_head_mask = (1u32 << max_api_heads) - 1;
+
+        // Walk populated displays `0..num_disps` until `None` or count, checking
+        // EVERY visited display including those outside `disp_mask` (stock `_nv000779kms`).
+        let mut visited_disp_mask = 0u32;
+        let mut sd = 0usize;
+        while sd < dev.num_disps as usize {
+            let Some(disp) = dev.disps[sd].as_ref() else {
+                break;
+            };
+            if disp.device_id != dev.device_id {
+                return Err(FlipLockError::DisplayDeviceMismatch);
+            }
+            let head_mask = rec.head_masks[sd];
+            if head_mask == 0 || (head_mask & !valid_head_mask) != 0 {
+                return Err(FlipLockError::InvalidHeadMask);
+            }
+            // Selected API heads must be 0..=3 and active at `display + 0x13f4 + head * 0x508`.
+            let mut hw_head_mask = 0u32;
+            let mut h = 0usize;
+            while h < MAX_API_HEADS {
+                if (head_mask & (1u32 << h)) != 0 {
+                    if !disp.api_heads[h].active {
+                        return Err(FlipLockError::InactiveHead);
+                    }
+                    // `_nv000020kms`: OR active API heads' hardware masks (`+0x13f0`).
+                    hw_head_mask |= disp.api_heads[h].hw_head_mask;
+                }
+                h += 1;
+            }
+            visited_disp_mask |= 1u32 << sd;
+
+            if (rec.disp_mask & (1u32 << sd)) != 0 {
+                if candidate.len >= MAX_GROUP_MEMBERS {
+                    return Err(FlipLockError::TooManyMembers);
+                }
+                candidate.members[candidate.len] = GroupMember {
+                    disp_id: disp.disp_id,
+                    hw_head_mask,
+                };
+                candidate.len += 1;
+            }
+            sd += 1;
+        }
+
+        // Every display selected by `disp_mask` must have been populated/visited.
+        if (rec.disp_mask & !visited_disp_mask) != 0 {
+            return Err(FlipLockError::InvalidDispMask);
+        }
+
+        Ok(())
     }
 }
 
@@ -1191,7 +1307,7 @@ mod tests {
         }
         assert_eq!(table.len(), MAX_SAVED_GROUPS);
 
-        // Next enable fails with OutOfCapacity before idle checks (matches stock allocation failure).
+        // Next non-overlapping enable fails with OutOfCapacity before idle checks.
         env.idle_queries.clear();
         env.devices[0].as_mut().unwrap().disps[0]
             .as_mut()
@@ -1205,16 +1321,25 @@ mod tests {
         assert!(env.idle_queries.is_empty());
         assert_eq!(table.len(), MAX_SAVED_GROUPS);
 
-        // A full table still accepts an enable that overlaps saved slot 0 (disp 0x1000):
-        // the overlapping group is removed and its slot is reused.
+        // Repeating an overlapping enable on a full table is allowed once idle:
+        // first verify busy rejection preserves all 32 slots intact.
+        let last_disp = 0x1000 + (MAX_SAVED_GROUPS - 1) as u64;
         env.devices[0].as_mut().unwrap().disps[0]
             .as_mut()
             .unwrap()
-            .disp_id = 0x1000;
-        let overlap = parse_request_580(&make_req_buf(true, &[(1, 1, &[1])])).unwrap();
-        let out = table.submit(&overlap, &mut env).unwrap();
-        assert_eq!(out.removed_overlapping, 1);
-        assert_eq!(out.saved_slot, Some(0));
+            .disp_id = last_disp;
+        env.idle_result = false;
+        assert_eq!(
+            table.submit(&req, &mut env),
+            Err(FlipLockError::ChannelBusy)
+        );
+        assert_eq!(table.len(), MAX_SAVED_GROUPS);
+
+        // Once idle, the overlapping slot is removed and reused cleanly.
+        env.idle_result = true;
+        let replaced = table.submit(&req, &mut env).unwrap();
+        assert_eq!(replaced.removed_overlapping, 1);
+        assert_eq!(replaced.saved_slot, Some(MAX_SAVED_GROUPS - 1));
         assert_eq!(table.len(), MAX_SAVED_GROUPS);
     }
 
@@ -1268,7 +1393,7 @@ mod tests {
         let dev0 = env2.devices[0].as_mut().unwrap();
         dev0.num_disps = 8;
         dev0.num_heads = 1;
-        for sd in 0..8usize {
+        for (sd, slot) in dev0.disps.iter_mut().enumerate() {
             let mut d = DisplayView {
                 disp_id: 0x100 + sd as u64,
                 device_id: 0x10,
@@ -1279,7 +1404,7 @@ mod tests {
                 active: true,
                 hw_head_mask: 1,
             };
-            dev0.disps[sd] = Some(d);
+            *slot = Some(d);
         }
         let req9 = parse_request_580(&make_req_buf(
             true,
@@ -1290,5 +1415,50 @@ mod tests {
             table.submit(&req9, &mut env2),
             Err(FlipLockError::TooManyMembers)
         );
+    }
+
+    #[test]
+    fn submit_raw_580_matches_parsed_submit_and_error_ordering() {
+        let mut env = MockEnv::two_device_fixture(Some(9));
+        let mut table = FlipLockTable::new();
+
+        // Short buffer and empty list are rejected before any idle query.
+        assert_eq!(
+            table.submit_raw_580(&[0u8; 323], &mut env),
+            Err(FlipLockError::ShortBuffer)
+        );
+        assert_eq!(
+            table.submit_raw_580(&make_req_buf(true, &[]), &mut env),
+            Err(FlipLockError::EmptyList)
+        );
+        assert!(env.idle_queries.is_empty());
+
+        // Multi-device enable matches lock group 9 via raw 324-byte buffer.
+        let enable_buf = make_req_buf(true, &[(1, 1, &[1]), (2, 1, &[1])]);
+        let out = table.submit_raw_580(&enable_buf, &mut env).unwrap();
+        assert_eq!(
+            out,
+            SubmitOutcome {
+                removed_overlapping: 0,
+                saved_slot: Some(0),
+                enabled_lock_group: Some(9),
+            }
+        );
+        assert_eq!(table.len(), 1);
+        assert_eq!(env.enabled_calls.len(), 1);
+
+        // Disable via raw 324-byte buffer disables lock group 9 and removes slot 0.
+        let disable_buf = make_req_buf(false, &[(1, 1, &[1])]);
+        let dis = table.submit_raw_580(&disable_buf, &mut env).unwrap();
+        assert_eq!(
+            dis,
+            SubmitOutcome {
+                removed_overlapping: 1,
+                saved_slot: None,
+                enabled_lock_group: None,
+            }
+        );
+        assert!(table.is_empty());
+        assert_eq!(env.disabled_calls.len(), 1);
     }
 }
