@@ -1703,7 +1703,7 @@ void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediat
             /* Only invalidate an in-flight worker when a replacement run is guaranteed to be queued. */
             atomic_inc(&laptop_tgp_request_seq);
             cancel_delayed_work(&laptop_tgp_override_work);
-        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+            queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
         } else {
             if (force_rollback)
                 atomic_inc(&laptop_tgp_request_seq);
