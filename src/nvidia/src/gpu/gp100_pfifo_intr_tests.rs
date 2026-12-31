@@ -48,7 +48,10 @@ fn enable_pfifo_interrupts_writes_the_fifo_load_enables() {
         m.0.insert(base + 0x148, u32::MAX);
     }
     let mut saved = PfifoInterrupts::EMPTY;
-    enable_pfifo_interrupts(&mut m, &mut saved).unwrap();
+    assert!(matches!(
+        enable_pfifo_interrupts(&mut m, &mut saved),
+        PfifoEnable::Enabled
+    ));
     assert_eq!(m.rd(PFIFO_INTR_EN_0), PFIFO_INTR_ENABLE_MASK);
     assert_eq!(m.rd(PFIFO_SCHEDULER_REG), PFIFO_SCHEDULER_MASK);
     for pbdma in 0..3u32 {
@@ -73,7 +76,10 @@ fn enable_pfifo_interrupts_clamps_the_pbdma_count() {
     m.0.insert(0x2004, 0xff);
     m.0.insert(0x204, 0x1);
     let mut saved = PfifoInterrupts::EMPTY;
-    enable_pfifo_interrupts(&mut m, &mut saved).unwrap();
+    assert!(matches!(
+        enable_pfifo_interrupts(&mut m, &mut saved),
+        PfifoEnable::Enabled
+    ));
     let last = 0x40000 + 13 * 0x2000;
     assert_eq!(saved.pbdmas, PFIFO_MAX_PBDMAS);
     assert_eq!(m.rd(last + 0x10c), 0xffff_f7ff, "PBDMA 13 enabled");
@@ -81,7 +87,10 @@ fn enable_pfifo_interrupts_clamps_the_pbdma_count() {
     m.0.insert(0x2004, 0);
     let mut empty = FifoMock(HashMap::new());
     let mut saved0 = PfifoInterrupts::EMPTY;
-    enable_pfifo_interrupts(&mut empty, &mut saved0).unwrap();
+    assert!(matches!(
+        enable_pfifo_interrupts(&mut empty, &mut saved0),
+        PfifoEnable::Enabled
+    ));
     assert_eq!(saved0.pbdmas, 0);
     assert_eq!(empty.rd(0x4010c), 0, "a count of 0 enables no PBDMA");
 }
@@ -94,7 +103,10 @@ fn enable_pfifo_interrupts_keeps_pending_fifo_and_pbdma_status() {
     m.0.insert(0x40108, 0x0100_0000);
     m.0.insert(0x42148, 0x0000_0010);
     let mut saved = PfifoInterrupts::EMPTY;
-    enable_pfifo_interrupts(&mut m, &mut saved).unwrap();
+    assert!(matches!(
+        enable_pfifo_interrupts(&mut m, &mut saved),
+        PfifoEnable::Enabled
+    ));
     assert_eq!(m.rd(PFIFO_INTR_0), 0x2000_0001, "pending PFIFO status kept");
     assert_eq!(m.rd(0x40108), 0x0100_0000, "pending PBDMA INTR_0 kept");
     assert_eq!(m.rd(0x42148), 0x0000_0010, "pending PBDMA INTR_1 kept");
@@ -115,7 +127,10 @@ fn restore_pfifo_interrupts_returns_the_saved_configuration() {
     m.0.insert(0x4210c, 0xdddd_eeee);
     m.0.insert(0x4214c, 0x1111_1111);
     let mut saved = PfifoInterrupts::EMPTY;
-    enable_pfifo_interrupts(&mut m, &mut saved).unwrap();
+    assert!(matches!(
+        enable_pfifo_interrupts(&mut m, &mut saved),
+        PfifoEnable::Enabled
+    ));
     restore_pfifo_interrupts(&mut m, &saved).unwrap();
     assert_eq!(m.rd(PFIFO_SCHEDULER_REG), 0x1111_2222);
     assert_eq!(m.rd(PFIFO_INTR_EN_0), 0x3333_4444);
@@ -139,7 +154,10 @@ fn restore_pfifo_interrupts_restores_an_all_zero_saved_configuration() {
     m.0.insert(PFIFO_SCHEDULER_REG, 0);
     m.0.insert(PFIFO_INTR_EN_0, 0);
     let mut saved = PfifoInterrupts::EMPTY;
-    enable_pfifo_interrupts(&mut m, &mut saved).unwrap();
+    assert!(matches!(
+        enable_pfifo_interrupts(&mut m, &mut saved),
+        PfifoEnable::Enabled
+    ));
     assert_eq!(m.rd(PFIFO_SCHEDULER_REG), PFIFO_SCHEDULER_MASK);
     assert_eq!(m.rd(PFIFO_INTR_EN_0), PFIFO_INTR_ENABLE_MASK);
     restore_pfifo_interrupts(&mut m, &saved).unwrap();
@@ -174,14 +192,50 @@ fn enable_pfifo_interrupts_leaves_nothing_behind_on_an_error() {
     let mut m = FifoMock(regs.clone());
     m.0.insert(0x4014c, 0xbadf_1100);
     let before = m.0.clone();
-    assert!(enable_pfifo_interrupts(&mut m, &mut saved).is_err());
+    assert!(matches!(
+        enable_pfifo_interrupts(&mut m, &mut saved),
+        PfifoEnable::Clean
+    ));
     assert_eq!(m.0, before);
     let mut m = Failing(FifoMock(regs), 0x4014c);
-    assert!(enable_pfifo_interrupts(&mut m, &mut saved).is_err());
+    assert!(matches!(
+        enable_pfifo_interrupts(&mut m, &mut saved),
+        PfifoEnable::Clean
+    ));
     assert_eq!(
         [PFIFO_INTR_EN_0, 0x4010c, 0x4014c].map(|a| m.0.rd(a)),
         [5, 6, 7]
     );
+}
+
+/// A write that fails in the rollback too leaves the record: the caller keeps the saved words
+/// until a later restoration succeeds, instead of losing the original state.
+#[test]
+fn enable_pfifo_interrupts_reports_a_failed_rollback() {
+    /// Every write to `blocked` fails, so the rollback of a failed enable write fails too.
+    struct Blocked(FifoMock, u32);
+    impl RegisterIo for Blocked {
+        fn read32(&mut self, a: u32) -> Result<u32, NvStatus> {
+            self.0.read32(a)
+        }
+        fn write32(&mut self, a: u32, v: u32) -> Result<(), NvStatus> {
+            if a == self.1 {
+                return Err(NvStatus(0x40));
+            }
+            self.0.write32(a, v)
+        }
+    }
+    let mut saved = PfifoInterrupts::EMPTY;
+    let mut m = Blocked(FifoMock(HashMap::from([(PFIFO_CFG0, 1)])), 0x4014c);
+    // The enable write to 0x4014c fails and the rollback's write to the same word fails too.
+    assert!(matches!(
+        enable_pfifo_interrupts(&mut m, &mut saved),
+        PfifoEnable::Retained
+    ));
+    // The saved words still hold the values read before any write.
+    assert_eq!(saved.pbdmas, 1);
+    assert_eq!(saved.pbdma[0], [0, 0, 0]);
+    assert_eq!(saved.intr_en, 0);
 }
 
 #[test]
