@@ -3,7 +3,7 @@
 //! Offline clean-room `#![no_std]` module — nothing calls it yet, and Kepler
 //! runtime admission remains fail-closed (`-EOPNOTSUPP`).
 //!
-//! Reuses [`super::nvdisp_pushbuf::PushBuf`], [`super::evo_pushbuf::methods`],
+//! Reuses [`super::display::nvdisp_pushbuf::PushBuf`], [`super::evo_pushbuf::methods`],
 //! and [`super::evo_pushbuf::EvoCoreSurface`] so shared EVO framing and method
 //! offsets are defined once. Adds the GK104 `NV917D` progressive modeset sequence
 //! (including LUT passthrough, usage bounds, ProCamp, and scaler defaults), fast
@@ -11,10 +11,10 @@
 
 use nv_rs_abi::NvStatus;
 
+use super::display::nvdisp_pushbuf::{pack_sor_set_control, pack_xy15, PushBuf, PushBufError};
 use super::evo_pushbuf::{
     evo_head_base, evo_sor_set_control_off, methods, EvoCoreSurface, EvoEncodeError,
 };
-use super::nvdisp_pushbuf::{pack_sor_set_control, pack_xy15, PushBuf, PushBufError};
 
 /// `NV917D` EVO v2.1 method offsets and constants not already present in
 /// [`super::evo_pushbuf::methods`] (NVIDIA `open-gpu-doc` `cl917d.h` and
@@ -30,11 +30,13 @@ pub mod m917d {
     pub const HEAD_SET_BASE_CHANNEL_USAGE_BOUNDS: u32 = 0xd0;
     pub const HEAD_SET_OVERLAY_USAGE_BOUNDS: u32 = 0xd4;
 
+    pub const SOR_PROTO_LVDS_CUSTOM: u32 = 0x0;
     pub const SOR_PROTO_SINGLE_TMDS_A: u32 = 0x1;
     pub const SOR_PROTO_SINGLE_TMDS_B: u32 = 0x2;
     pub const SOR_PROTO_DUAL_TMDS: u32 = 0x5;
     pub const SOR_PROTO_DP_A: u32 = 0x8;
     pub const SOR_PROTO_DP_B: u32 = 0x9;
+    pub const SOR_PROTO_CUSTOM: u32 = 0xf;
 
     /// `HEAD_SET_CONTROL` for a progressive head; the head number goes in from
     /// bit 25 (`nouveau` `head907d_or`).
@@ -129,7 +131,16 @@ pub fn encode_evo917d_modeset(
 ) -> Result<u32, EvoEncodeError> {
     let head_base = evo_head_base(cfg.head).ok_or(EvoEncodeError::InvalidHead)?;
     let sor_off = evo_sor_set_control_off(cfg.sor).ok_or(EvoEncodeError::InvalidSor)?;
-    if cfg.sor_protocol > 0xf {
+    if !matches!(
+        cfg.sor_protocol,
+        m917d::SOR_PROTO_LVDS_CUSTOM
+            | m917d::SOR_PROTO_SINGLE_TMDS_A
+            | m917d::SOR_PROTO_SINGLE_TMDS_B
+            | m917d::SOR_PROTO_DUAL_TMDS
+            | m917d::SOR_PROTO_DP_A
+            | m917d::SOR_PROTO_DP_B
+            | m917d::SOR_PROTO_CUSTOM
+    ) {
         return Err(EvoEncodeError::InvalidSor);
     }
     let pclk_hz = cfg
@@ -306,7 +317,7 @@ pub fn encode_evo917d_detach(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::nvdisp_pushbuf::inc_method_hdr;
+    use crate::gpu::display::nvdisp_pushbuf::inc_method_hdr;
 
     fn sample_cfg() -> Evo917dHeadConfig {
         Evo917dHeadConfig {
@@ -412,12 +423,14 @@ mod tests {
             Err(EvoEncodeError::InvalidHead)
         );
 
-        let mut bad = cfg;
-        bad.sor_protocol = 0x10;
-        assert_eq!(
-            encode_evo917d_modeset(&mut PushBuf::new(&mut full), &bad),
-            Err(EvoEncodeError::InvalidSor)
-        );
+        for bad_proto in [3, 0x10] {
+            let mut bad = cfg;
+            bad.sor_protocol = bad_proto;
+            assert_eq!(
+                encode_evo917d_modeset(&mut PushBuf::new(&mut full), &bad),
+                Err(EvoEncodeError::InvalidSor)
+            );
+        }
 
         let mut bad = cfg;
         bad.pixel_clock_khz = 0;
