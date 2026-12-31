@@ -89,7 +89,9 @@ static char *ga10x_nvlink = "off";
 module_param(ga10x_nvlink, charp, 0444);
 MODULE_PARM_DESC(ga10x_nvlink, "GA10x path on GSP-RM: probe = after GSP-RM is up, send only the read-only internal "
                  "NVLink queries (discovery, IOCTRL info, links trained, link state and clocks) and log what GSP-RM "
-                 "answers; nothing is trained or kept. off (default) sends none. See docs/MODULE_PARAMETERS.md");
+                 "answers; nothing is trained or kept. status = discover NVLink as stock does and answer the "
+                 "NVLINK_GET_NVLINK_CAPS/STATUS controls from it on the kernel side (GA102-GA107). off (default) "
+                 "sends none. See docs/MODULE_PARAMETERS.md");
 
 const char *nv_rs_ga10x_nvlink(void);
 const char *nv_rs_ga10x_nvlink(void)

@@ -248,8 +248,9 @@ impl LinkMask {
 
 /// Writes a `NV2080_CTRL_NVLINK_LINK_MASK` at `off`: `lenMasks` then the words at `off + 8`, as stock's
 /// `convertBitVectorToLinkMasks` fills it (`common_nvlinkapi.c` A :1066-1074: `lenMasks` = the array's length).
-fn put_link_mask(out: &mut [u8], off: usize, words: usize, mask: LinkMask) {
-    out[off] = words as u8;
+/// Writes `lenMasks` (an `NvU32`) whole and the first `words` words; other bytes are left as they are.
+pub(super) fn put_link_mask(out: &mut [u8], off: usize, words: usize, mask: LinkMask) {
+    le::idx::put_u32(out, off, words as u32);
     for (w, &word) in mask.0.iter().enumerate().take(words) {
         le::idx::put_u64(out, off + 8 + 8 * w, word);
     }
@@ -463,6 +464,19 @@ pub fn decode_ref_clk_khz(layout: Layout, buf: &[u8]) -> Option<u32> {
     Some(le::u32(buf.get(..o.lc_bytes)?, o.lc_ref_clk_khz))
 }
 
+/// `enabledNvlpwMask` of a `GET_LINK_AND_CLOCK_INFO` answer: B only (`ctrl2080internal.h` B :5257, after the `links`
+/// mask); `None` in A, which has no such field.
+pub fn decode_enabled_nvlpw_mask(layout: Layout, buf: &[u8]) -> Option<u64> {
+    let o = layout.offsets();
+    match layout {
+        Layout::R580 => None,
+        Layout::R620 => Some(le::u64(
+            buf.get(..o.lc_bytes)?,
+            LC_LINKS + 8 + 8 * o.mask_words,
+        )),
+    }
+}
+
 /// One `NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_AND_CLOCK_VALUES` (`ctrl2080internal.h` A :5131, B :5219).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinkClock {
@@ -538,16 +552,21 @@ pub enum Mode {
     Off,
     /// [`run_probe`] once after GSP-RM is up.
     Probe,
+    /// Discovery once after GSP-RM is up, kept, and `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS` answered on the kernel side
+    /// from it (`nvlink_gsp_ctrl`).
+    Status,
 }
 
 impl Mode {
-    /// The module parameter's value: `off` (or empty, or `0`) and `probe`; anything else is `None`.
+    /// The module parameter's value: `off` (or empty, or `0`), `probe` and `status`; anything else is `None`.
     pub fn parse(value: &[u8]) -> Option<Mode> {
         let v = value.trim_ascii();
         if v.is_empty() || le::idx::eq(v, b"off") || le::idx::eq(v, b"0") {
             Some(Mode::Off)
         } else if le::idx::eq(v, b"probe") {
             Some(Mode::Probe)
+        } else if le::idx::eq(v, b"status") {
+            Some(Mode::Status)
         } else {
             None
         }

@@ -417,7 +417,16 @@ fn mode_parses_the_parameter() {
     }
     assert_eq!(Mode::parse(b"probe"), Some(Mode::Probe));
     assert_eq!(Mode::parse(b"probe\n"), Some(Mode::Probe));
-    for v in [&b"1"[..], b"on", b"Probe", b"train"] {
+    assert_eq!(Mode::parse(b"status"), Some(Mode::Status));
+    assert_eq!(Mode::parse(b" status\n"), Some(Mode::Status));
+    for v in [
+        &b"1"[..],
+        b"on",
+        b"Probe",
+        b"train",
+        b"Status",
+        b"probe,status",
+    ] {
         assert_eq!(Mode::parse(v), None, "{v:?}");
     }
 }
