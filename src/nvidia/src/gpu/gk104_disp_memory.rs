@@ -224,14 +224,19 @@ fn validate_layout_geometry(layout: &DisplayLayout) -> Result<(), NvStatus> {
 }
 
 /// VRAM access through the `PRAMIN` window, which is observed and restored on
-/// every call via [`pramin::Window`].
+/// every call via [`pramin::Window`]. A restore that fails stays pending and is
+/// completed before the next call looks at the window.
 pub struct PraminMemory<R: RegisterIo> {
     io: R,
+    window: pramin::Window,
 }
 
 impl<R: RegisterIo> PraminMemory<R> {
     pub const fn new(io: R) -> Self {
-        Self { io }
+        Self {
+            io,
+            window: pramin::Window::new(),
+        }
     }
 
     /// Reads a BAR0 register through the same access as the window.
@@ -243,15 +248,20 @@ impl<R: RegisterIo> PraminMemory<R> {
         &mut self,
         op: impl FnOnce(&mut pramin::Window, &mut Registers<'_, R>) -> Result<(), pramin::Error>,
     ) -> Result<(), NvStatus> {
+        // Finish an earlier restore before observing the window: otherwise the
+        // window's changed base would be taken as the one to put back.
+        {
+            let mut registers = Registers(&mut self.io);
+            self.window.recover(&mut registers).map_err(pramin_status)?;
+        }
         let raw = read32_checked(&mut self.io, pramin::WINDOW)?;
+        self.window.observe_window(raw).map_err(pramin_status)?;
         let mut registers = Registers(&mut self.io);
-        // A fresh window each time: its cached base must not outlive the call.
-        let mut window = pramin::Window::new();
-        window.observe_window(raw).map_err(pramin_status)?;
-        let result = op(&mut window, &mut registers);
+        let result = op(&mut self.window, &mut registers);
         if result.is_err() {
-            // Put the window back; the original failure is what matters.
-            crate::discard::status(window.recover(&mut registers));
+            // Put the window back; the original failure is what matters. If this
+            // fails too, the restore stays pending for the next call.
+            crate::discard::status(self.window.recover(&mut registers));
         }
         result.map_err(pramin_status)
     }
@@ -511,6 +521,8 @@ mod tests {
         /// `NV_PBUS_BAR1_BLOCK`, and whether reading it fails.
         block: u32,
         block_fails: bool,
+        /// Writes that succeed before every later write fails, if set.
+        fail_after: Option<usize>,
     }
 
     impl Card {
@@ -530,6 +542,12 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if let Some(left) = self.fail_after.as_mut() {
+                if *left == 0 {
+                    return Err(NvStatus(0x65));
+                }
+                *left -= 1;
+            }
             if offset == pramin::WINDOW {
                 self.window = value;
             } else {
@@ -634,8 +652,8 @@ mod tests {
             None
         );
         // Region right at the 40-bit ceiling fits one buffer without failing on optional second.
-        let top_base = VRAM_40BIT_LIMIT - 0x4_0000;
-        let top = DisplayLayout::plan(top_base, 0x4_0000, 64, 4).unwrap();
+        let top_base = VRAM_40BIT_LIMIT - 0x3_0000;
+        let top = DisplayLayout::plan(top_base, 0x3_0000, 64, 4).unwrap();
         assert_eq!(top.second, None);
         assert!(top.end() <= VRAM_40BIT_LIMIT);
     }
@@ -685,6 +703,26 @@ mod tests {
             PraminMemory::new(&mut card).read32(0x1000),
             Err(INVALID_STATE)
         );
+    }
+
+    #[test]
+    fn a_failed_window_restore_is_finished_before_the_next_window_is_observed() {
+        let mut card = Card {
+            window: 0x42,
+            ..Card::default()
+        };
+        let mut memory = PraminMemory::new(&mut card);
+        // Two window stores succeed, then the data store and the restore fail.
+        memory.io.fail_after = Some(2);
+        assert!(memory.write32(0x1234_0000, 1).is_err());
+        assert_eq!(memory.io.window, 0x1234);
+
+        // The next call restores 0x42 first, so its write lands in the right window
+        // and the window is left at 0x42, not at 0x1234.
+        memory.io.fail_after = None;
+        memory.write32(0x0010_0000, 2).unwrap();
+        assert_eq!(memory.io.window, 0x42);
+        assert_eq!(memory.io.vram.get(&0x0010_0000), Some(&2));
     }
 
     #[test]

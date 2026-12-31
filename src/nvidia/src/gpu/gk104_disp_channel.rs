@@ -145,7 +145,10 @@ impl DisplayInstance {
 
     /// Makes `bytes` of VRAM at `start` known to the core channel as `handle`.
     /// Both `start` and `bytes` must be 256-byte aligned (hardware CTXDMA
-    /// start/limit granule).
+    /// start/limit granule). A call that fails after its first write still uses
+    /// up its descriptor and table slot, and its handle stays bound: the table
+    /// entry may be live. Recover by rebuilding the instance with [`Self::new`],
+    /// which clears the table.
     pub fn bind_framebuffer(
         &mut self,
         memory: &mut impl DisplayMemory,
@@ -169,27 +172,29 @@ impl DisplayInstance {
         let word = |v: u64| u32::try_from(v >> 8).map_err(|_| INVALID_ARGUMENT);
         let words = [CTXDMA_VRAM_PITCH, word(start)?, word(limit)?, 0, 0, 0];
 
-        let offset = CTXDMA_OFFSET + self.count as u64 * CTXDMA_STRIDE;
+        // Reserve the descriptor and table slot before any write. A failed write
+        // may still have reached VRAM, so neither may be handed out again.
+        let index = self.count;
+        // Linear probing from the hash, as `nouveau` inserts.
+        let mut slot = ramht_hash(CORE_CHANNEL, handle);
+        while self.slots[..index].contains(&(slot as u16)) {
+            slot = (slot + 1) % RAMHT_SLOTS;
+        }
+        self.handles[index] = handle;
+        self.slots[index] = slot as u16;
+        self.count += 1;
+
+        let offset = CTXDMA_OFFSET + index as u64 * CTXDMA_STRIDE;
         for (i, &value) in words.iter().enumerate() {
             memory.write32(self.base + offset + i as u64 * 4, value)?;
         }
 
-        // Linear probing from the hash, as `nouveau` inserts.
-        let mut slot = ramht_hash(CORE_CHANNEL, handle);
-        while self.slots[..self.count].contains(&(slot as u16)) {
-            slot = (slot + 1) % RAMHT_SLOTS;
-        }
         let entry = self.base + RAMHT_OFFSET + slot as u64 * 8;
         // Context word: `(offset >> 4) << 13` (offset is 32-byte aligned, so `<< 9`),
         // channel id in bits 31:27, valid bit 0.
         let context = ((offset as u32) << 9) | (CORE_CHANNEL << 27) | 1;
         memory.write32(entry, handle)?;
-        memory.write32(entry + 4, context)?;
-
-        self.handles[self.count] = handle;
-        self.slots[self.count] = slot as u16;
-        self.count += 1;
-        Ok(())
+        memory.write32(entry + 4, context)
     }
 }
 
@@ -263,6 +268,13 @@ pub fn enable_supervisor_irq(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     io.write32(NV_PDISP_DSI_RM_INTR_EN0_SV, SUPERVISOR_ENABLE)
 }
 
+/// Stops the core channel and waits for it to go idle. Used when activation
+/// fails after the enable write. Its sequence is not yet checked against stock.
+fn stop(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    io.write32(NV_PDISP_CHNCTL_CORE, 0)?;
+    poll(io, NV_PDISP_CHNCTL_CORE, |v| (v & 0x8000_0000) == 0)
+}
+
 /// The running core channel. PUT and GET registers hold byte offsets.
 pub struct CoreChannel {
     push: u64,
@@ -287,7 +299,12 @@ impl CoreChannel {
         mask(io, NV_PDISP_CHNCTL_CORE, 0x10, 0x10)?;
         io.write32(NV_PDISP_EVO_CORE_PUT, 0)?;
         io.write32(NV_PDISP_CHNCTL_CORE, 0x0100_0013)?;
-        poll(io, NV_PDISP_CHNCTL_CORE, |v| (v & 0x8000_0000) == 0)?;
+        if let Err(err) = poll(io, NV_PDISP_CHNCTL_CORE, |v| (v & 0x8000_0000) == 0) {
+            // Stop the channel the enable write started. A failed stop is returned
+            // instead of the activation error, since the engine state is then unknown.
+            stop(io)?;
+            return Err(err);
+        }
         Ok(Self { push, put: 0 })
     }
 
@@ -367,12 +384,30 @@ mod tests {
         }
     }
 
+    /// VRAM that refuses every write once `allowed` writes have succeeded.
+    struct Flaky {
+        vram: Vram,
+        allowed: usize,
+    }
+
+    impl DisplayMemory for Flaky {
+        fn write32(&mut self, address: u64, value: u32) -> Result<(), NvStatus> {
+            if self.allowed == 0 {
+                return Err(TIMEOUT);
+            }
+            self.allowed -= 1;
+            self.vram.write32(address, value)
+        }
+    }
+
     /// Registers that read back what was written; GET follows PUT unless stuck.
     #[derive(Default)]
     struct Regs {
         values: BTreeMap<u32, u32>,
         writes: Vec<(u32, u32)>,
         stuck: bool,
+        /// The channel never leaves busy while enabled.
+        busy_stuck: bool,
     }
 
     impl RegisterIo for Regs {
@@ -390,6 +425,8 @@ mod tests {
                 value & !0x2
             } else if (offset & 0xffff_c7ff) == 0x0061_c004 {
                 value & 0x7fff_ffff
+            } else if offset == NV_PDISP_CHNCTL_CORE && self.busy_stuck && (value & 0x3) != 0 {
+                value | 0x8000_0000
             } else {
                 value
             };
@@ -451,6 +488,49 @@ mod tests {
             instance.bind_framebuffer(&mut vram, 0x999, 0, 0x100),
             Err(NO_MEMORY)
         );
+    }
+
+    #[test]
+    fn a_failed_binding_keeps_its_descriptor_and_slot() {
+        let mut memory = Flaky {
+            vram: Vram::default(),
+            allowed: usize::MAX,
+        };
+        let mut instance = DisplayInstance::new(&mut memory, INSTANCE).unwrap();
+        // Six descriptor words go through, then the table entry write fails.
+        memory.allowed = 6;
+        assert_eq!(
+            instance.bind_framebuffer(&mut memory, 0x10, 0x0200_0000, 0x100),
+            Err(TIMEOUT)
+        );
+        memory.allowed = usize::MAX;
+
+        // The next framebuffer takes the next descriptor, not the uncertain one.
+        instance
+            .bind_framebuffer(&mut memory, 0x11, 0x0300_0000, 0x100)
+            .unwrap();
+        assert_eq!(memory.vram.at(INSTANCE + 0x1000 + 4), 0x2_0000);
+        assert_eq!(memory.vram.at(INSTANCE + 0x1020 + 4), 0x3_0000);
+        assert_eq!(memory.vram.at(INSTANCE + 0x11 * 8), 0x11);
+        // The failed handle stays bound, so it cannot be bound twice.
+        assert_eq!(
+            instance.bind_framebuffer(&mut memory, 0x10, 0x0400_0000, 0x100),
+            Err(INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn a_channel_that_never_goes_idle_is_stopped_and_reports_timeout() {
+        let mut vram = Vram::default();
+        let mut io = Regs {
+            busy_stuck: true,
+            ..Regs::default()
+        };
+        assert_eq!(
+            CoreChannel::start(&mut io, &mut vram, PUSH).err(),
+            Some(TIMEOUT)
+        );
+        assert_eq!(io.writes.last(), Some(&(NV_PDISP_CHNCTL_CORE, 0)));
     }
 
     #[test]
