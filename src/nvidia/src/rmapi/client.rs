@@ -827,6 +827,10 @@ pub trait SystemView {
     fn nvlink_optimal_ce_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> Option<u32> {
         None
     }
+    /// Whether the GPU is a GV100, whose NVLink copy-engine masks are per peer.
+    fn gpu_is_gv100(&self, _gpu_id: u32) -> bool {
+        false
+    }
     /// Whether the GPU's chip has peer ids for extended GPU memory (GH100 and later).
     fn has_egm_peer_ids(&self, _gpu_id: u32) -> bool {
         false
@@ -1162,11 +1166,16 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             // Active GV100 NVLink 2.0 P2P: READ (0x01) | WRITE (0x02) | NVLINK (0x08) | ATOMICS (0x10).
             put(params, 0x84, 0x1b);
             // _nv000117rm calls the NVLink CE HAL on the first GPU only for
-            // queries of up to two GPUs. A larger group has no pairwise hints.
+            // queries of up to two GPUs. A larger GV100 group has no pairwise
+            // hints; other chips keep the fixed 2-PCE mask.
             let ce_mask = if gpu_count == 2 {
-                optimal_nvlink_ce_mask(system, get(params, 0), get(params, 4))
-            } else {
+                system
+                    .nvlink_optimal_ce_mask(get(params, 0), get(params, 4))
+                    .unwrap_or(0x30)
+            } else if system.gpu_is_gv100(get(params, 0)) {
                 0
+            } else {
+                0x30
             };
             put(params, 0x88, ce_mask); // p2pOptimalReadCEs
             put(params, 0x8c, ce_mask); // p2pOptimalWriteCEs
@@ -2704,6 +2713,50 @@ pub(crate) mod tests {
         assert_eq!(get(&mat, 72 + 4), 0x47); // (0,1) PCIe BAR1 P2P
         assert_eq!(get(&mat, 72 + 4 * 8), 0x47); // (1,0) PCIe BAR1 P2P
         assert_eq!(get(&mat, 72 + 4 * 9), 0x67); // (1,1) loopback
+    }
+
+    #[test]
+    fn p2p_get_caps_v2_three_gpu_nvlink_ce_mask_by_chip() {
+        struct ThreeGpus {
+            gv100: bool,
+        }
+        impl SystemView for ThreeGpus {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                (i < 3).then(|| AttachedGpu {
+                    gpu_id: 0x0100 + 0x100 * i as u32,
+                    gpu_instance: i as u32,
+                    device_instance: i as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn nvlink_link_mask(&self, local: u32, remote: u32) -> u8 {
+                if local != remote { 2 } else { 0 }
+            }
+            fn gpu_is_gv100(&self, _: u32) -> bool {
+                self.gv100
+            }
+        }
+        for (gv100, ce_mask) in [(false, 0x30), (true, 0)] {
+            let mut buf = [0u8; 176];
+            put(&mut buf, 0, 0x0100);
+            put(&mut buf, 4, 0x0200);
+            put(&mut buf, 8, 0x0300);
+            put(&mut buf, 0x80, 3);
+            assert_eq!(p2p_get_caps_v2(&ThreeGpus { gv100 }, &mut buf), status::OK);
+            assert_eq!(get(&buf, 0x84), 0x1b);
+            assert_eq!(get(&buf, 0x88), ce_mask);
+            assert_eq!(get(&buf, 0x8c), ce_mask);
+        }
     }
 
     #[test]

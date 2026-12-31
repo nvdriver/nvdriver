@@ -1014,6 +1014,9 @@ impl SystemView for GpuTable {
         }
         mask
     }
+    fn gpu_is_gv100(&self, gpu_id: u32) -> bool {
+        self.facts(gpu_id).is_some_and(GpuFacts::is_gv100)
+    }
     fn nvlink_optimal_ce_mask(&self, local_gpu: u32, remote_gpu: u32) -> Option<u32> {
         let slot = self.slot_of_gpu(local_gpu)?;
         let facts = self.gpus[slot].as_ref()?.facts.as_ref()?;
