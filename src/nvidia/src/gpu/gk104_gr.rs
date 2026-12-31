@@ -1330,7 +1330,9 @@ mod tests {
             0x1_0100_0000,
         )
         .unwrap_err();
-        assert_eq!(err.status, INVALID_STATE);
+        // Step 3's wait_gr_idle reads GR_CUR_CTX (0xbadf_1100) before step 4 and fails closed
+        // with TIMEOUT via gr_golden::wait_gr_idle.
+        assert_eq!(err.status, TIMEOUT);
         assert!(err.unload_failed);
     }
 }
