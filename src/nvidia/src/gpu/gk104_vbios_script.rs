@@ -88,7 +88,7 @@ pub fn condition_table(rom: &[u8]) -> Option<usize> {
         return None;
     }
     let data = usize::try_from(token.data_ptr).ok()?;
-    if data.checked_add(size)? > rom.len() {
+    if data == 0 || data.checked_add(size)? > rom.len() {
         return None;
     }
     let table = usize::from(le::get::u16(rom, data.checked_add(6)?)?);
@@ -589,6 +589,13 @@ mod tests {
     fn condition_table_comes_from_the_init_token() {
         assert_eq!(condition_table(&rom(&[])), Some(0x60));
         assert_eq!(condition_table(&[0u8; 64]), None);
+
+        // Null Init-token payload pointer (`data_ptr == 0`) is rejected even if
+        // ROM header bytes at offset 6..8 hold a non-zero value.
+        let mut null_ptr = rom(&[]);
+        null_ptr[6..8].copy_from_slice(&0x60u16.to_le_bytes());
+        null_ptr[0x20..0x22].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(condition_table(&null_ptr), None);
     }
 
     #[test]
