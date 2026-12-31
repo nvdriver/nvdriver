@@ -364,15 +364,12 @@ pub fn aux_dpcd_write(
 /// MOT cleared and `GK104_AUX_CTL_ADDRESS_ONLY` set, matching VESA DP 1.2+
 /// I2C-over-AUX STOP, `NV_PMGR_DP_AUXCTL_ADDRESS_ONLY` bit `8:8`, and `nouveau`
 /// `auxg94.c`) to terminate an open MOT transaction after an early error exit.
+///
+/// The channel is acquired first. If another owner holds it, `aux_acquire`
+/// returns `BUSY_RETRY` without writing, so no STOP is sent and no grant is released.
 fn aux_i2c_stop(io: &mut impl RegisterIo, port: u8, addr: u32) -> Result<u32, NvStatus> {
     let b = aux_base(port);
-    // If the failing transfer left our own RM semaphore latched (e.g. a
-    // transient `aux_release` error) with no transaction in flight, reuse it
-    // directly so cleanup both sends the STOP and retries releasing RM ownership.
-    let cur = read32_checked(io, b + GK104_AUX_CTL)?;
-    if (cur & GK104_AUX_CTL_IDLE_MASK) != GK104_AUX_CTL_OWN_REPLY {
-        aux_acquire(io, b)?;
-    }
+    aux_acquire(io, b)?;
     let res = aux_request(io, b, DP_AUX_CMD_I2C_READ, addr, 0, &[], &mut []);
     let rel = aux_release(io, b);
     match res {
@@ -1029,7 +1026,7 @@ mod tests {
         assert_eq!(untouched, [0x5a; 256]);
 
         // Opening MOT write ACKed whose release fails still sends address-only I2C STOP
-        // (reusing the held RM semaphore and releasing it) and preserves the error.
+        // (re-acquiring the idle channel first, then releasing it) and preserves the error.
         let mut regs = MockGk104Aux::new(edid);
         regs.fail_ctl_read_at = Some(5);
         let mut untouched = [0x5a; 256];
@@ -1055,6 +1052,26 @@ mod tests {
         assert_eq!(nack_delays, 15 * GK104_AUX_DEFER_DELAY_US);
         assert_eq!(regs.last_cmd, DP_AUX_CMD_I2C_READ);
         assert!(regs.last_address_only);
+        assert_eq!(untouched, [0x5a; 256]);
+    }
+
+    #[test]
+    fn aux_i2c_stop_leaves_a_channel_held_by_another_owner_alone() {
+        // OWN_REQUEST|OWN_REPLY held by someone else, no TRANSACTREQ. The opening
+        // write gets BUSY_RETRY before any CTL write, and so must the cleanup STOP.
+        let mut regs = MockGk104Aux::new(make_test_edid(false));
+        regs.ctl_read = GK104_AUX_CTL_OWN_REQUEST | GK104_AUX_CTL_OWN_REPLY;
+        let mut untouched = [0x5a; 256];
+        assert_eq!(
+            aux_read_edid(&mut regs, 1, &mut untouched, |_| {}),
+            Err(BUSY_RETRY)
+        );
+        assert_eq!(regs.ctl_writes, 0);
+        assert_eq!(regs.ctl_attempts, 0);
+        assert_eq!(
+            regs.ctl_read,
+            GK104_AUX_CTL_OWN_REQUEST | GK104_AUX_CTL_OWN_REPLY
+        );
         assert_eq!(untouched, [0x5a; 256]);
     }
 }
