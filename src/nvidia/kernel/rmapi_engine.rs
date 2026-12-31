@@ -10055,13 +10055,61 @@ impl LiveEngine {
         self.scrub_ce.pending_sched_restore_mask != 0
     }
 
-    /// Bounded single-runlist engine/PFIFO/MMU RC recovery when `preempt_group` times out during
-    /// channel teardown (`#1069`, `#994`), resetting only the LCE owned by `runlist` (never
-    /// unrelated copy engines) and returning `true` only when hardware confirms preempt/runlist clear.
-    /// On shared GR0 (`runlist == 0`), pauses runlist 0 `SCHED_DISABLE` before inspecting
-    /// `FECS_CURRENT_CTX` and resets GR0 via [`nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr`]:
-    /// either as sole occupant, or in multi-client mode ONLY when hardware proves GR0 is
-    /// physically stuck on the faulting TSG and no uncaptured fatal PGRAPH exception is pending.
+    /// Shared Pascal runlist cleanup sequence after GR0 reset (runlist 0) or for non-GR0
+    /// copy-engine runlists: clears PFIFO/PBDMA interrupts, performs global MMU TLB
+    /// invalidation (`0x8000_00c3`), preempts the runlist, flushes the bus, restores
+    /// `SCHED_DISABLE`, and requires every polled completion and status register check to pass.
+    #[inline(never)]
+    fn finish_pascal_rc_runlist(&mut self, runlist: u32, orig_disabled: bool) -> bool {
+        let rl_idx = runlist & 31;
+        let rl_bit = 1u32 << rl_idx;
+        self.clear_pfifo_pbdma_intrs();
+        self.wr32(0x2a30u64 + u64::from(rl_idx) * 4, 0);
+        self.wr32(0x262c, rl_bit);
+        self.wr32(MMU_INVALIDATE_PDB_REG, 0);
+        self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
+        self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
+        let mut mmu_ok = false;
+        for _ in 0..10_000 {
+            let v = self.rd32(MMU_INVALIDATE_REG);
+            if v == u32::MAX {
+                break;
+            }
+            if (v & 0x8000_0000) == 0 {
+                mmu_ok = true;
+                break;
+            }
+        }
+        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+        let mut preempt_ok = false;
+        for _ in 0..50_000 {
+            let v = self.rd32(RUNLIST_PREEMPT_REG);
+            if v == u32::MAX {
+                break;
+            }
+            if (v & rl_bit) == 0 {
+                preempt_ok = true;
+                break;
+            }
+            // SAFETY: `nv_rs_os_busy_us` performs a bounded 1 us busy-wait with no pointer dereference.
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        let bus_ok = self.flush_bus_checked().is_ok();
+        let restored = self.restore_runlist_after_rc(runlist, orig_disabled);
+        let preempt = self.rd32(TSG_PREEMPT_REG);
+        let eng_rl = self.rd32(0x2284u64 + 8 * u64::from(rl_idx));
+        restored
+            && mmu_ok
+            && preempt_ok
+            && bus_ok
+            && preempt != u32::MAX
+            && (preempt & (1 << 20)) == 0
+            && eng_rl != u32::MAX
+            && (eng_rl & (1 << 20)) == 0
+    }
+
+    /// Pascal (`GP100`/`GP102`/`GP104`/`GP106`/`GP107`) preempt-timeout recovery for GR0
+    /// (`runlist == 0`) and copy-engine runlists (`runlist != 0`).
     #[inline(never)]
     fn rc_recover_preempt_timeout_pascal(
         &mut self,
@@ -10071,7 +10119,6 @@ impl LiveEngine {
     ) -> bool {
         const ERR_EBUSY: i32 = -16;
         const ERR_EINPROGRESS: i32 = -115;
-        let rl_bit = 1u32 << (runlist & 31);
         let Some(orig_disabled) = self.pause_runlist_for_rc(runlist) else {
             return false;
         };
@@ -10092,11 +10139,12 @@ impl LiveEngine {
                             && pred(u64::from(ctx & 0x0fff_ffff) << 12)
                     });
             // If GR0 is physically stuck on the dying/faulting TSG's own context with an
-            // unacknowledged PGRAPH exception (e.g. a SM/TPC exception on the dying process),
-            // clear that TSG's own PGRAPH exception before deciding whether to reset GR0 so
-            // a dying process cannot permanently veto its own recovery. Never touch PGRAPH
-            // exceptions when another client's context is resident on GR0.
+            // unacknowledged PGRAPH exception (and capture is not vetoed), clear that TSG's
+            // own PGRAPH exception before deciding whether to reset GR0 so a dying process
+            // cannot permanently veto its own recovery. Never touch PGRAPH exceptions when
+            // capture is vetoed or another client's context is resident on GR0.
             if !allow_shared_gr_reset
+                && !self.rc_shared_gr_capture_vetoed
                 && fecs_belongs_to_faulting
                 && hw_gr_stuck
                 && self.has_unacknowledged_pgraph_intr()
@@ -10143,75 +10191,20 @@ impl LiveEngine {
                 self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
             }
             let pgraph_cleared = self.rc_clear_pgraph_exceptions();
-            self.clear_pfifo_pbdma_intrs();
-            self.wr32(0x2a30, 0);
-            self.wr32(0x262c, rl_bit);
-            self.wr32(MMU_INVALIDATE_PDB_REG, 0);
-            self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
-            self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
-            for _ in 0..10_000 {
-                let v = self.rd32(MMU_INVALIDATE_REG);
-                if v == u32::MAX || (v & 0x8000_0000) == 0 {
-                    break;
-                }
-            }
-            self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
-            for _ in 0..50_000 {
-                let v = self.rd32(RUNLIST_PREEMPT_REG);
-                if v == u32::MAX || (v & rl_bit) == 0 {
-                    break;
-                }
-                // SAFETY: `nv_rs_os_busy_us` performs a bounded 1 us busy-wait with no pointer dereference.
-                unsafe { nv_rs_os_busy_us(1) };
-            }
-            let bus_ok = self.flush_bus_checked().is_ok();
-            let restored = self.restore_runlist_after_rc(0, orig_disabled);
-            let preempt = self.rd32(TSG_PREEMPT_REG);
-            let eng_rl = self.rd32(0x2284);
-            return restored
-                && pgraph_cleared
-                && bus_ok
-                && preempt != u32::MAX
-                && (preempt & (1 << 20)) == 0
-                && eng_rl != u32::MAX
-                && (eng_rl & (1 << 20)) == 0;
+            let rl_ok = self.finish_pascal_rc_runlist(0, orig_disabled);
+            return pgraph_cleared && rl_ok;
         }
-        // Non-GR0 Pascal runlist (CE): clear PFIFO/PBDMA fault latches, invalidate MMU TLB,
-        // preempt the runlist, and restore scheduling.
-        self.clear_pfifo_pbdma_intrs();
-        let eng_reg = 0x2a30u64 + u64::from(runlist & 31) * 4;
-        self.wr32(eng_reg, 0);
-        self.wr32(0x262c, rl_bit);
-        self.wr32(MMU_INVALIDATE_PDB_REG, 0);
-        self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
-        self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
-        for _ in 0..10_000 {
-            let v = self.rd32(MMU_INVALIDATE_REG);
-            if v == u32::MAX || (v & 0x8000_0000) == 0 {
-                break;
-            }
-        }
-        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
-        for _ in 0..50_000 {
-            let v = self.rd32(RUNLIST_PREEMPT_REG);
-            if v == u32::MAX || (v & rl_bit) == 0 {
-                break;
-            }
-            // SAFETY: `nv_rs_os_busy_us` performs a bounded 1 us busy-wait with no pointer dereference.
-            unsafe { nv_rs_os_busy_us(1) };
-        }
-        let bus_ok = self.flush_bus_checked().is_ok();
-        let restored = self.restore_runlist_after_rc(runlist, orig_disabled);
-        let preempt = self.rd32(TSG_PREEMPT_REG);
-        let eng_rl = self.rd32(0x2284u64 + 8 * u64::from(runlist & 31));
-        restored
-            && bus_ok
-            && preempt != u32::MAX
-            && (preempt & (1 << 20)) == 0
-            && eng_rl != u32::MAX
-            && (eng_rl & (1 << 20)) == 0
+        self.finish_pascal_rc_runlist(runlist, orig_disabled)
     }
 
+    /// Bounded single-runlist engine/PFIFO/MMU RC recovery when `preempt_group` times out during
+    /// channel teardown (`#1069`, `#994`), resetting only the LCE owned by `runlist` (never
+    /// unrelated copy engines) and returning `true` only when hardware confirms preempt/runlist clear.
+    /// On shared GR0 (`runlist == 0`), pauses runlist 0 `SCHED_DISABLE` before inspecting
+    /// `FECS_CURRENT_CTX` and resets GR0 via [`nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr`]:
+    /// either as sole occupant, or in multi-client mode ONLY when hardware proves GR0 is
+    /// physically stuck on the faulting TSG and no uncaptured fatal PGRAPH exception is pending.
+    #[inline(never)]
     fn rc_recover_preempt_timeout_local(
         &mut self,
         runlist: u32,
@@ -45612,15 +45605,107 @@ mod tests {
         );
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
 
-        // 4. In-flight GR0 reset defers SCHED_DISABLE restore and returns false without re-entry.
+        // 4. Active `rc_shared_gr_capture_vetoed` refuses reset AND preserves the pending
+        //    PGRAPH exception untouched even when the faulting TSG is resident on GR0.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        eng.rc_shared_gr_capture_vetoed = true;
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.read_seq.remove(&0x40_0100);
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x900b_d00b);
+            m.plain_regs.insert(0x40_0100, 0x0020_0000);
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert!(
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| off == 0x40_0100)),
+            "capture veto must preserve uncaptured PGRAPH exception evidence"
+        );
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        eng.rc_shared_gr_capture_vetoed = false;
+
+        // 5. In-flight GR0 reset defers SCHED_DISABLE restore (keeping bit 0 disabled and
+        //    recorded in `pending_sched_restore_mask`) and returns false without re-entry.
         // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
         unsafe {
             nv_rs_test_gr_reset_set_in_flight(true);
             nv_rs_test_gr_reset_arm(true, 0);
         }
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.reg_writes.clear();
+        });
         assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
         // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_ne!(
+            eng.scrub_ce.pending_sched_restore_mask & 1,
+            0,
+            "in-flight GR0 reset must defer SCHED_DISABLE restore on runlist 0"
+        );
+        assert_ne!(mock.with(|m| m.sched_disabled & 1), 0);
+        // SAFETY: clear in-flight hook before testing CE and negative poll cases.
+        unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+        assert!(!eng.retry_pending_rc_sched_restores());
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 6. Non-GR0 Pascal CE recovery (runlist 2) clears PFIFO/PBDMA, invalidates MMU TLB,
+        //    preempts runlist 2, checks engine runlist 2 status (0x2294), and never resets GR0.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2294, 0);
+            m.reg_writes.clear();
+        });
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert!(mock.with(|m| m.reg_writes.contains(&(0x2a38, 0))));
+        assert!(mock.with(|m| m.reg_writes.contains(&(MMU_INVALIDATE_REG, 0x8000_00c3))));
+        assert!(mock.with(|m| m.reg_writes.contains(&(RUNLIST_PREEMPT_REG, 1 << 2))));
+        assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
+
+        // 7. Negative cases: invalid register reads (`u32::MAX`) or stuck MMU-invalidate /
+        //    preempt bits return false while still restoring SCHED_DISABLE.
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(MMU_INVALIDATE_REG, u32::MAX);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2294, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
+
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0x8000_0000);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2294, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
+
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, u32::MAX);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2294, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
+
         // SAFETY: host-test-only GR reset mock cleanup serialized by `MockPraminGuard`.
         unsafe {
             nv_rs_test_gr_reset_set_in_flight(false);
