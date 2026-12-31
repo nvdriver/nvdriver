@@ -13931,7 +13931,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         params: &mut [u8],
     ) -> Option<u32> {
         let params = params.first_chunk_mut::<{ memory::PARAMS }>()?;
-        let device = self.device_of(&self.find(client, parent)?)?;
+        // A Device handle may be shadowed by a newer Memory entry, so look up Device entries only.
+        let device = self.find_device(client, parent).or_else(|| {
+            let sub = self.find(client, parent).filter(|e| e.kind == Kind::Subdevice)?;
+            self.find_device(sub.client, sub.parent)
+        })?;
         // USE_EGM keeps its original physicality even on the local vidmem route (stock divergence SD-5204).
         if get(params, 28) & (1 << 24) == 0 {
             let attr = memory::default_physicality(get(params, 24), device.vidmem_physicality);
@@ -23621,5 +23625,66 @@ mod lowest_indexed_slot_tests {
             classes.set_device_vidmem_physicality(client, 0, 1),
             status::OBJECT_NOT_FOUND
         );
+    }
+
+    #[test]
+    fn video_request_finds_the_device_behind_a_shadowing_memory_entry() {
+        use crate::le::idx::{put_u32, u32 as word};
+        let mut classes: GpuClasses<64> = GpuClasses::new();
+        let client = 0xc1d0_0003;
+        let dev_h = 0x8003;
+        let sub_h = 0x2080_0003;
+        let gpu_id = 0x0c00;
+        let dev_entry = Entry {
+            client,
+            handle: dev_h,
+            parent: client,
+            kind: Kind::Device,
+            gpu_id,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            vidmem_physicality: 1,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
+            is_notifier: false,
+        };
+        assert!(classes.insert_entry(dev_entry).is_ok());
+        assert!(classes
+            .insert_entry(Entry {
+                kind: Kind::Memory,
+                vidmem_physicality: 0,
+                ..dev_entry
+            })
+            .is_ok());
+        assert!(classes
+            .insert_entry(Entry {
+                handle: sub_h,
+                kind: Kind::Subdevice,
+                parent: dev_h,
+                vidmem_physicality: 0,
+                ..dev_entry
+            })
+            .is_ok());
+        assert_eq!(classes.find(client, dev_h).map(|e| e.kind), Some(Kind::Memory));
+        for parent in [dev_h, sub_h] {
+            let mut params = [0u8; memory::PARAMS];
+            put_u32(&mut params, 24, 0);
+            assert_eq!(
+                classes.prepare_video_request(client, parent, &mut params),
+                Some(gpu_id)
+            );
+            assert_eq!(word(&params, 24), 1 << 27, "parent {parent:#x}");
+        }
     }
 }
