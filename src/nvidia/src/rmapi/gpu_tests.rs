@@ -3900,7 +3900,10 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
     }
     let attach_after = |earlier: i32, boot: u32, word: u32| {
         let mut node = open(boot);
-        node.gpus.facts_mut(0xb300).unwrap().temp_celsius = earlier;
+        node.gpus
+            .facts_mut(0xb300)
+            .unwrap()
+            .set_temp_celsius((earlier != 0).then_some(earlier));
         let mut values = [0xbadf_5040; ATTACH_REGISTERS.len()];
         values[ATTACH_TEMPERATURE] = word;
         node.gpu_attach_registers(0, &values).unwrap();
@@ -4205,7 +4208,10 @@ mod failed_attach_reads {
                 };
                 let missing = missing.collect::<std::vec::Vec<_>>();
                 assert_eq!(read(&node), missing, "{word} = {bad:#x}");
-                node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 45;
+                node.gpus
+                    .facts_mut(0xb300)
+                    .unwrap()
+                    .set_temp_celsius(Some(45));
                 let before = facts(&node);
                 let mut again = [u32::MAX; ATTACH_REGISTERS.len()];
                 for index in missing {
@@ -6158,7 +6164,7 @@ fn nvml_client_escapes_and_rm_controls() {
         bar2: 0x10_0000_0000,
         bar2_size: 32 << 20,
     });
-    facts.temp_celsius = 34;
+    facts.set_temp_celsius(Some(34));
     facts.gpu_initialized = true;
     node.gpus.add(gpu).unwrap();
     node.gpu_open(0).unwrap();
@@ -11048,7 +11054,7 @@ fn gv100_pcie_thermal_channel_one_uses_the_signed_provider_sample() {
         (42, Some(NvTemp(i32::MIN)), None, 2, 2),
     ] {
         let facts = gpu.facts();
-        facts.temp_celsius = die;
+        facts.set_temp_celsius((die > 0).then_some(die));
         facts.gv100_hotspot = hotspot;
         facts.hbm_celsius = hbm;
         let mut reply = std::vec![0xa5; 1832];
@@ -11074,6 +11080,22 @@ fn gv100_pcie_thermal_channel_one_uses_the_signed_provider_sample() {
             assert_eq!(word(&reply, base + 4) as i32, expected_temp);
         }
     }
+    // Live 0 C and sub-zero die readings recorded via set_temp_celsius are served on die channels.
+    for cold_die in [0i32, -12] {
+        let facts = gpu.facts();
+        facts.set_temp_celsius(Some(cold_die));
+        facts.gv100_hotspot = None;
+        facts.hbm_celsius = Some(55);
+        let mut reply = std::vec![0u8; 1832];
+        crate::le::idx::put_u32(&mut reply, 4, HBM | 1);
+        assert_eq!(
+            gpu.control(CMD_THERMAL_CHANNEL_GET_STATUS, &mut reply),
+            status::OK.0
+        );
+        assert_eq!(word(&reply, 4), HBM | 1);
+        assert_eq!(word(&reply, 0x28), 1);
+        assert_eq!(word(&reply, 0x28 + 4) as i32, cold_die << 8);
+    }
 }
 
 #[test]
@@ -11083,6 +11105,14 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
     //    temp_celsius starts at 0 (unknown) so fan daemons fail safe until live 0x20400 succeeds.
     let gp100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
     assert_eq!(gp100.temp_celsius, 0);
+    assert_eq!(gp100.known_temp_celsius(), None);
+    let mut cold = gp100;
+    cold.set_temp_celsius(Some(0));
+    assert_eq!(cold.known_temp_celsius(), Some(0));
+    cold.set_temp_celsius(Some(-12));
+    assert_eq!(cold.known_temp_celsius(), Some(-12));
+    cold.set_temp_celsius(None);
+    assert_eq!(cold.known_temp_celsius(), None);
     // Preserve the architecture-seeded MCLK that existing raw consumers and RM replies use.
     assert_eq!(gp100.live_mclk_khz, 715_500);
     assert_eq!(gp100.live_gpc_khz, 1_189_500);
@@ -11123,7 +11153,7 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
         (GP104, Some(48), Some(42)),
     ] {
         let mut gpu = Gp100Subdevice::with_chip(boot0, pci);
-        gpu.facts().temp_celsius = 42;
+        gpu.facts().set_temp_celsius(Some(42));
         gpu.facts().hbm_celsius = reading;
         let mut reply = std::vec![0u8; 1832];
         reply[4..8].copy_from_slice(&0x1000_0001u32.to_le_bytes());
@@ -12136,7 +12166,10 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
     node.gpu_open(0).unwrap();
     // A positive temperature: without the R620-size guard, `0x2080_853b` would reach the native
     // handler and answer OK here, so the refusal assertions below would fail on a guard regression.
-    node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 42;
+    node.gpus
+        .facts_mut(0xb300)
+        .unwrap()
+        .set_temp_celsius(Some(42));
     let who = caller(0, true, 1);
     let client = root(&mut node, &who);
     let block = device_block(client);
@@ -23394,7 +23427,7 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     p100_status[4..8].copy_from_slice(&0x3u32.to_le_bytes());
     {
         let f = p100.node.gpus.facts_mut(p100.gpu_id).unwrap();
-        f.temp_celsius = 37;
+        f.set_temp_celsius(Some(37));
         f.vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(
             &crate::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY,
         ));
@@ -23470,7 +23503,7 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     {
         let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
         f.vbios_thermal_device = Some(&P4_DEVICE);
-        f.temp_celsius = 37;
+        f.set_temp_celsius(Some(37));
         f.vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(&P4_CHANNEL));
         f.thermal_event_regs = crate::rmapi::nvml_ctrl::ThermalEventRegs::read_with(|off| {
             Some(match off {
@@ -51520,7 +51553,8 @@ fn thermal_policy_status_852b_matches_stock_layout_and_edge_cases() {
     let mut p4_dev = Dev::EMPTY;
     (p4_dev.device_mask, p4_dev.entries[0].dev_type) = (1, 1);
     let f = fm(&mut p4);
-    (f.temp_celsius, f.vbios_thermal_policy) = (44, tp_ref);
+    f.set_temp_celsius(Some(44));
+    f.vbios_thermal_policy = tp_ref;
     f.vbios_thermal_channel = ch_ref;
     f.vbios_thermal_device = Some(&*Box::leak(Box::new(p4_dev)));
     f.set_vbios_pwr_limits(PwrLimits {
@@ -51556,7 +51590,8 @@ fn thermal_policy_status_852b_matches_stock_layout_and_edge_cases() {
     assert!(call(&mut p4, &mut b, 1, 0) == 0 && slot(&b, 0).1 == 0);
     let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
     let (t41, t58) = (41 << 8, 58 << 8);
-    (fm(&mut v100).temp_celsius, fm(&mut v100).hbm_celsius) = (41, Some(58));
+    fm(&mut v100).set_temp_celsius(Some(41));
+    fm(&mut v100).hbm_celsius = Some(58);
     assert!(call(&mut v100, &mut b, 3, 0) == 0 && slot(&b, 0) == (4, t41, 300_000, 4));
     assert_eq!(slot(&b, 1), (4, t58, 300_000, 4));
     fm(&mut v100).hbm_celsius = None;

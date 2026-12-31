@@ -1480,8 +1480,9 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         if power_cap_mw != 0 {
             nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, 0, 0);
         }
+        let valid_temp_c = temp_c.filter(|&c| (1..=150).contains(&c)).map(|c| c as i32);
         let mut sample = ht::HwmonSample::from_optional_readings(
-            temp_c,
+            valid_temp_c,
             power_mw,
             gpc_khz,
             mclk_khz,
@@ -1502,8 +1503,8 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         let Some(f) = (*node_ptr).gpus.facts_mut(gpu_id) else {
             return;
         };
-        if let Some(c) = temp_c {
-            f.temp_celsius = c as i32;
+        if let Some(c) = valid_temp_c {
+            f.set_temp_celsius(Some(c));
         }
         if let Some(mw) = power_mw {
             f.live_power_mw = mw;
@@ -7832,7 +7833,7 @@ mod recovery_tests {
         unsafe { publish_vbios_thermal_channel(raw, extra2, None, true) };
         // SAFETY: `raw` is a valid test `Node` pointer.
         let fail_closed_facts = unsafe { (*raw).gpus.facts_mut(extra2) }.unwrap();
-        fail_closed_facts.temp_celsius = 45;
+        fail_closed_facts.set_temp_celsius(Some(45));
         let mut info_buf = [0u8; 1456];
         assert_eq!(
             nv_rs_core::rmapi::nvml_ctrl::thermal_channel_info_for_gpu(
@@ -10607,15 +10608,11 @@ unsafe fn poll_legacy_hwmon_for_pci_locked(
     // SAFETY: Caller guarantees `pci` is non-null/live and `nv_rs_rmapi_node_lock` is held.
     let Some(temp_c) = (unsafe { read_live_die_temp_celsius(pci, boot0) }) else {
         // Fail-safe (#141): clear stale temperature and report -EIO so hwmon drops stale cache.
-        f.temp_celsius = 0;
+        f.set_temp_celsius(None);
         return Some(-5);
     };
-    let Ok(temp_u32) = u32::try_from(temp_c) else {
-        f.temp_celsius = 0;
-        return Some(-5);
-    };
-    f.temp_celsius = temp_c;
-    out.set_temp_c(temp_u32);
+    f.set_temp_celsius(Some(temp_c));
+    out.set_temp_c(temp_c);
     // SAFETY: `pci` is live and `nv_rs_rmapi_node_lock` is held.
     if let Some(gpc_khz) = unsafe { read_live_nafll_khz(pci, boot0, 0x13_2a58) } {
         f.live_gpc_khz = gpc_khz;
@@ -10722,7 +10719,7 @@ pub(crate) unsafe fn update_live_telemetry(
         // SAFETY: `pci` was null-checked above and `node_guard` holds `nv_rs_rmapi_node_lock`.
         let temp_reading = read_live_die_temp_celsius(pci, f.boot0);
         let bar0_ok = temp_reading.is_some();
-        f.temp_celsius = temp_reading.unwrap_or(0);
+        f.set_temp_celsius(temp_reading);
         // A GV100's fan is not on this pair: it stays at "active, 0 %" on boards whose fan turns.
         // Its speed can only come from the runtime worker (stock divergence SD-145).
         if !f.is_gv100() {
@@ -10895,7 +10892,7 @@ pub(crate) unsafe fn update_live_telemetry(
         #[cfg(not(test))]
         let sample = {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
-                Some(f.temp_celsius.max(0) as u32),
+                temp_reading,
                 Some(f.live_power_mw),
                 cur_gpc_khz,
                 f.reported_mclk_khz(),
@@ -11138,7 +11135,7 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
         assert_eq!(fixture_hwmon_update_sample_calls(), 3);
 
         // Non-zero PCI transport error on PTHERM fails closed even when the register value is valid.
-        (*node).gpus.facts_mut(p40_gpu).unwrap().temp_celsius = 45;
+        (*node).gpus.facts_mut(p40_gpu).unwrap().set_temp_celsius(Some(45));
         fixture_mmio_set(0x20460, 0x2000_1e40);
         fixture_mmio_fail_read_nth(0x20460, 1);
         assert_eq!(crate::nv_rs_ga10x_hwmon_poll(p40_gpu, &mut sample), -5);
@@ -11174,6 +11171,31 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
             assert_eq!(sample.temp_mc, exp_temp_mc);
             assert_eq!(sample.gpc_mhz, exp_gpc_mhz);
             assert_eq!(fixture_hwmon_update_sample_calls(), exp_calls);
+        }
+
+        // Cold-ambient 0 C and sub-zero PTHERM readings on Tesla P40 publish valid millidegrees C
+        // and mark GpuFacts::known_temp_celsius() rather than failing closed with -EIO.
+        {
+            let engine = (*test_engine_pool()).test_engine();
+            engine.gpu_id = p40_gpu;
+            engine.active = true;
+            engine.pci = pci;
+        }
+        for (raw_temp, exp_c, exp_temp_mc, exp_calls) in [
+            (0x2000_0000u32, 0i32, 0i32, 7u32),
+            (0x2001_f400u32, -12i32, -12_000i32, 8u32),
+        ] {
+            sample = HwmonSample::default();
+            fixture_mmio_set(0x20460, raw_temp);
+            fixture_mmio_set(0x13_2a58, 0x3020_00bd);
+            assert_eq!(crate::nv_rs_ga10x_hwmon_poll(p40_gpu, &mut sample), -19);
+            assert_eq!(sample.valid_mask, VALID_TEMP | VALID_GPC_CLK);
+            assert_eq!(sample.temp_mc, exp_temp_mc);
+            assert_eq!(fixture_hwmon_update_sample_calls(), exp_calls);
+            assert_eq!(
+                (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
+                Some(exp_c)
+            );
         }
     }
 }

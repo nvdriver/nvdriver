@@ -7880,7 +7880,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(celsius) = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
             values[ATTACH_TEMPERATURE]
         }) {
-            facts.temp_celsius = celsius;
+            facts.set_temp_celsius(Some(celsius));
         }
         // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. The decoder puts a default or a fallback word in
         // place of some words, so a result replaces an earlier one only if it rests on each word of that one, and

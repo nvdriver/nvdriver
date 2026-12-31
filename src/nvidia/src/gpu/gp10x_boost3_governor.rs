@@ -1459,7 +1459,7 @@ impl Boost3Governor {
     #[allow(clippy::too_many_arguments)]
     pub fn step_with_floor(
         &mut self,
-        temp_c: Option<u32>,
+        temp_c: Option<i32>,
         power_mw: Option<u32>,
         fault: Boost3FaultKind,
         ladder_len: usize,
@@ -1490,7 +1490,7 @@ impl Boost3Governor {
     #[allow(clippy::too_many_arguments)]
     pub fn step_with_floor_and_bands(
         &mut self,
-        temp_c: Option<u32>,
+        temp_c: Option<i32>,
         power_mw: Option<u32>,
         fault: Boost3FaultKind,
         ladder_len: usize,
@@ -1604,7 +1604,7 @@ impl Boost3Governor {
             let over_mw = power_mw - power_limit_mw;
             let drop_bins = ((over_mw / drop_step) as usize).clamp(2, 6);
             cur.saturating_sub(drop_bins).max(backoff_floor).min(cap)
-        } else if temp_c >= thermal_target_c {
+        } else if temp_c >= thermal_target_c as i32 {
             self.cap_holdoff_ticks = self.cap_holdoff_ticks.max(BOOST3_SOFT_HOLDOFF_TICKS);
             self.ramp_up_div = 0;
             cur.saturating_sub(2).max(backoff_floor).min(cap)
@@ -1623,7 +1623,10 @@ impl Boost3Governor {
             self.cap_holdoff_ticks = self.cap_holdoff_ticks.max(BOOST3_DEADBAND_HOLDOFF_TICKS);
             self.ramp_up_div = 0;
             cur
-        } else if !self.in_recovery && temp_c <= thermal_target_c.saturating_sub(2) && cur < cap {
+        } else if !self.in_recovery
+            && temp_c <= thermal_target_c.saturating_sub(2) as i32
+            && cur < cap
+        {
             if self.cap_holdoff_ticks > 0 {
                 self.cap_holdoff_ticks -= 1;
                 cur
@@ -1678,7 +1681,7 @@ impl Boost3Governor {
     #[allow(clippy::too_many_arguments)]
     pub fn step_checked(
         &mut self,
-        temp_c: Option<u32>,
+        temp_c: Option<i32>,
         power_mw: Option<u32>,
         fault: Boost3FaultKind,
         ladder_len: usize,
@@ -1705,7 +1708,7 @@ impl Boost3Governor {
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
-        temp_c: Option<u32>,
+        temp_c: Option<i32>,
         power_mw: Option<u32>,
         ladder_len: usize,
         cap_idx: usize,
@@ -4493,5 +4496,28 @@ mod tests {
         gov.record_transition_failure_at(25, 10);
         assert!(gov.is_latched());
         assert_eq!(gov.current_idx(), 10);
+    }
+
+    #[test]
+    fn boost3_governor_allows_cold_zero_and_subzero_readings() {
+        let mut gov = Boost3Governor::new();
+        for temp in [Some(0), Some(-1), Some(-15), Some(-40)] {
+            let out = gov.step_checked(
+                temp,
+                Some(120_000),
+                Boost3FaultKind::None,
+                19,
+                18,
+                250_000,
+                84,
+                false,
+            );
+            assert!(!out.fail_closed, "cold temp {temp:?} must not fail closed");
+            assert!(!out.latched, "cold temp {temp:?} must not latch");
+        }
+        assert!(
+            gov.current_idx() > 0,
+            "cold ambient should still boost normally"
+        );
     }
 }

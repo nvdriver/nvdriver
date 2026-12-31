@@ -2438,6 +2438,11 @@ pub fn fb_c0e1_get_ltc_ecc_counts(
 /// set. See stock divergence SD-238 for the cache and instruction coverage.
 #[inline(never)]
 pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    thermal_system_execute_v2_opt((temp_celsius > 0).then_some(temp_celsius), params)
+}
+
+#[inline(never)]
+pub fn thermal_system_execute_v2_opt(temp_celsius: Option<i32>, params: &mut [u8]) -> NvStatus {
     if params.len() < 1432 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -2461,7 +2466,7 @@ pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStat
                 put(params, base + 20, 127); // 0 to 127 C
                 (16, 0)
             }
-            (0x1500, 0) if temp_celsius > 0 => (16, temp_celsius as u32),
+            (0x1500, 0) if let Some(c) = temp_celsius => (16, c as u32),
             _ => {
                 left = true;
                 continue;
@@ -4400,12 +4405,12 @@ fn thermal_policy_channel_temp_fxp(
         return gpu.hbm_celsius.map_or(0, |h| i32::from(h) << 8);
     }
     let ch = usize::from(ch_idx);
-    if gpu.temp_celsius <= 0 {
+    let Some(temp_c) = gpu.known_temp_celsius() else {
         return 0;
-    }
+    };
     let Some(vc) = vc else {
         return if ch_idx == 0 || (ch_idx == 1 && gpu.is_gv100()) {
-            gpu.temp_celsius << 8
+            temp_c << 8
         } else {
             0
         };
@@ -4418,7 +4423,7 @@ fn thermal_policy_channel_temp_fxp(
         gpu.vbios_thermal_device,
         gpu.thermal_event_regs.as_ref(),
     )
-    .map_or(0, |off| (gpu.temp_celsius << 8).saturating_add(off))
+    .map_or(0, |off| (temp_c << 8).saturating_add(off))
 }
 
 fn fill_thermal_policy_status_core(
@@ -5528,7 +5533,7 @@ pub fn perf_get_perf_decrease_info_a014(params: &mut [u8]) -> NvStatus {
 }
 
 fn thermal_channel_status_inner(
-    temp_celsius: i32,
+    temp_celsius: Option<i32>,
     zero_when_empty: bool,
     eff_mask: impl FnOnce(u32) -> u32,
     offset_sw_for: impl Fn(usize) -> i32,
@@ -5542,10 +5547,10 @@ fn thermal_channel_status_inner(
         zero_slice(params);
         return status::OK;
     }
-    if temp_celsius <= 0 {
+    let Some(temp_c) = temp_celsius else {
         return status::NOT_SUPPORTED;
-    }
-    let die = NvTemp::from_celsius(temp_celsius).0;
+    };
+    let die = NvTemp::from_celsius(temp_c).0;
     write_thermal_channel_status(params, eff, |ch| die.saturating_add(offset_sw_for(ch)))
 }
 
@@ -5576,6 +5581,11 @@ fn write_thermal_channel_status(
 /// 0x2080853b `_nv058639rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes).
 #[inline(never)]
 pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    thermal_channel_status_opt((temp_celsius > 0).then_some(temp_celsius), params)
+}
+
+#[inline(never)]
+pub fn thermal_channel_status_opt(temp_celsius: Option<i32>, params: &mut [u8]) -> NvStatus {
     thermal_channel_status_inner(temp_celsius, false, |req_mask| req_mask, |_| 0, params)
 }
 
@@ -5615,8 +5625,25 @@ pub fn thermal_channel_status_with_tables(
     thermal_event_regs: Option<&ThermalEventRegs>,
     params: &mut [u8],
 ) -> NvStatus {
+    thermal_channel_status_with_tables_opt(
+        (temp_celsius > 0).then_some(temp_celsius),
+        vbios_channel,
+        vbios_device,
+        thermal_event_regs,
+        params,
+    )
+}
+
+#[inline(never)]
+pub fn thermal_channel_status_with_tables_opt(
+    temp_celsius: Option<i32>,
+    vbios_channel: Option<&VbiosThermalChannel>,
+    vbios_device: Option<&VbiosThermalDevice>,
+    thermal_event_regs: Option<&ThermalEventRegs>,
+    params: &mut [u8],
+) -> NvStatus {
     let Some(vc) = vbios_channel else {
-        return thermal_channel_status(temp_celsius, params);
+        return thermal_channel_status_opt(temp_celsius, params);
     };
     let allowed = sampled_thermal_channel_mask(vc, vbios_device, thermal_event_regs);
     thermal_channel_status_inner(
@@ -5636,6 +5663,11 @@ pub fn thermal_channel_status_with_tables(
 /// never report a fabricated GPU die temperature.
 #[inline(never)]
 pub fn thermal_channel_status_gp100(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    thermal_channel_status_gp100_opt((temp_celsius > 0).then_some(temp_celsius), params)
+}
+
+#[inline(never)]
+pub fn thermal_channel_status_gp100_opt(temp_celsius: Option<i32>, params: &mut [u8]) -> NvStatus {
     let Some(req_mask) = thermal_channel_status_request(params) else {
         return status::INVALID_PARAM_STRUCT;
     };
@@ -5662,7 +5694,7 @@ pub fn thermal_channel_status_gv100(
     };
     let qualified = gpu.is_physical() && is_qualified_pcie_gv100((gpu.pci_device_id >> 16) as u16);
     // stock divergence SD-5059: the worker samples hotspot and HBM2 independently of the die.
-    let die = (gpu.temp_celsius > 0).then(|| NvTemp::from_celsius(gpu.temp_celsius));
+    let die = gpu.known_temp_celsius().map(NvTemp::from_celsius);
     let hotspot = if qualified { gpu.gv100_hotspot } else { die };
     let memory = gpu.hbm_celsius.map(|t| NvTemp::from_celsius(i32::from(t)));
     let die_channels = !((1 << HOTSPOT) | (1 << MEMORY));
@@ -5691,8 +5723,8 @@ pub fn thermal_channel_status_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     with_gpu_vbios_thermal_channel(gpu, |vc| {
-        thermal_channel_status_with_tables(
-            gpu.temp_celsius,
+        thermal_channel_status_with_tables_opt(
+            gpu.known_temp_celsius(),
             vc,
             gpu.vbios_thermal_device,
             gpu.thermal_event_regs.as_ref(),
@@ -14790,6 +14822,46 @@ pub(crate) mod tests {
         put(&mut therm, 24 + 12, 0);
         assert_eq!(thermal_system_execute_v2(50, &mut therm), status::OK);
         assert_eq!(parse_thermal_system_execute_v2_temp_c(&therm), Some(50));
+
+        // Cold-ambient 0 C and negative C report cleanly through *_opt while None stays fail-closed.
+        for cold_c in [0i32, -1, -15, -40] {
+            let mut cold_therm = [0u8; 1432];
+            put(&mut cold_therm, 0, 1);
+            put(&mut cold_therm, 8, 0x2c);
+            put(&mut cold_therm, 20, 1);
+            put(&mut cold_therm, 24 + 8, 0x1500);
+            put(&mut cold_therm, 24 + 12, 0);
+            assert_eq!(
+                thermal_system_execute_v2_opt(Some(cold_c), &mut cold_therm),
+                status::OK
+            );
+            assert_eq!(get(&cold_therm, 24 + 4), 1);
+            assert_eq!(get(&cold_therm, 24 + 16), cold_c as u32);
+
+            let mut tchs = [0u8; 1832];
+            put(&mut tchs, 4, 1);
+            assert_eq!(
+                thermal_channel_status_opt(Some(cold_c), &mut tchs),
+                status::OK
+            );
+            assert_eq!(get(&tchs, 0x28), 1);
+            assert_eq!(get(&tchs, 0x28 + 4), (cold_c as u32) << 8);
+
+            let mut gp100 = [0u8; 1832];
+            put(&mut gp100, 4, 1);
+            assert_eq!(
+                thermal_channel_status_gp100_opt(Some(cold_c), &mut gp100),
+                status::OK
+            );
+            assert_eq!(get(&gp100, 0x28), 1);
+            assert_eq!(get(&gp100, 0x28 + 4), (cold_c as u32) << 8);
+        }
+        let mut tchs_none = [0u8; 1832];
+        put(&mut tchs_none, 4, 1);
+        assert_eq!(
+            thermal_channel_status_opt(None, &mut tchs_none),
+            status::NOT_SUPPORTED
+        );
 
         // 0x101 (GET_INFO_TARGET_TYPE) and 0x301 (GET_INFO_PROVIDER_TYPE) must not be treated as temps.
         for (op, arg, val) in [(0x101u32, 1u32, 2u32), (0x301u32, 1u32, 4u32)] {
