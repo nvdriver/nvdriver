@@ -497,8 +497,8 @@ pub fn init_pgraph_and_fecs<I: Io>(
     io.write32(0x40_9ffc, 0);
     io.write32(0x40_9c14, 0x0000_3e3e);
     // Enable FECS watchdog/error interrupts and bit 0 (`INTR_UP_SET` from `hubgk104`
-    // `E_BAD_FWMTHD`, matching `nouveau` `gr/gf100.c` `gf100_gr_init_fecs_exceptions`).
-    io.write32(0x40_9c24, 0x000e_0001);
+    // `E_BAD_FWMTHD`, matching `nouveau` `gr/gk104.c` `gk104_gr_init_fecs_exceptions`).
+    io.write32(0x40_9c24, 0x000f_0001);
 
     io.write32(0x40_4000, 0xc000_0000);
     io.write32(0x40_4600, 0xc000_0000);
