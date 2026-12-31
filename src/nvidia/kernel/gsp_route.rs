@@ -7419,11 +7419,12 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
         ht::CMD_THERMAL_EVENT_TEMP => mirror_thermal_event(params, &mut sample),
         0x2080_0513 => {
             if let Some(c) = nvml_ctrl::parse_thermal_system_execute_v2_temp_c(params) {
-                if (1..=150).contains(&c) {
-                    if let Some(f) = node.gpus.facts_mut(gpu_id) {
-                        f.set_temp_celsius(Some(c as i32));
-                    }
-                    sample.temp_mc = (c as i32) * 1000;
+                let valid = (1..=150).contains(&c).then_some(c as i32);
+                if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                    f.set_temp_celsius(valid);
+                }
+                if let Some(valid_c) = valid {
+                    sample.temp_mc = valid_c * 1000;
                     sample.valid_mask |= ht::VALID_TEMP;
                 }
             }

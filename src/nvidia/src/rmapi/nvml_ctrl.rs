@@ -2436,9 +2436,20 @@ pub fn fb_c0e1_get_ltc_ecc_counts(
 /// Stock answers from its cache first. When that leaves anything over, it counts from 0 again and runs the rest in
 /// order: an instruction that fails is executed too, with its error, and ends the list unless bit 0 of the flags is
 /// set. See stock divergence SD-238 for the cache and instruction coverage.
+/// Legacy integer compatibility wrapper: treats `<= 0` as unknown (`None`).
+/// Callers with an authoritative `Option<i32>` (including live `0 °C` and sub-zero readings)
+/// use the `*_opt` entry points directly.
+const fn legacy_positive_temp_celsius(temp_celsius: i32) -> Option<i32> {
+    if temp_celsius > 0 {
+        Some(temp_celsius)
+    } else {
+        None
+    }
+}
+
 #[inline(never)]
 pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
-    thermal_system_execute_v2_opt((temp_celsius > 0).then_some(temp_celsius), params)
+    thermal_system_execute_v2_opt(legacy_positive_temp_celsius(temp_celsius), params)
 }
 
 #[inline(never)]
@@ -5581,7 +5592,7 @@ fn write_thermal_channel_status(
 /// 0x2080853b `_nv058639rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes).
 #[inline(never)]
 pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
-    thermal_channel_status_opt((temp_celsius > 0).then_some(temp_celsius), params)
+    thermal_channel_status_opt(legacy_positive_temp_celsius(temp_celsius), params)
 }
 
 #[inline(never)]
@@ -5626,7 +5637,7 @@ pub fn thermal_channel_status_with_tables(
     params: &mut [u8],
 ) -> NvStatus {
     thermal_channel_status_with_tables_opt(
-        (temp_celsius > 0).then_some(temp_celsius),
+        legacy_positive_temp_celsius(temp_celsius),
         vbios_channel,
         vbios_device,
         thermal_event_regs,
@@ -5663,7 +5674,7 @@ pub fn thermal_channel_status_with_tables_opt(
 /// never report a fabricated GPU die temperature.
 #[inline(never)]
 pub fn thermal_channel_status_gp100(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
-    thermal_channel_status_gp100_opt((temp_celsius > 0).then_some(temp_celsius), params)
+    thermal_channel_status_gp100_opt(legacy_positive_temp_celsius(temp_celsius), params)
 }
 
 #[inline(never)]

@@ -1503,8 +1503,8 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         let Some(f) = (*node_ptr).gpus.facts_mut(gpu_id) else {
             return;
         };
-        if let Some(c) = valid_temp_c {
-            f.set_temp_celsius(Some(c));
+        if temp_c.is_some() {
+            f.set_temp_celsius(valid_temp_c);
         }
         if let Some(mw) = power_mw {
             f.live_power_mw = mw;
@@ -11196,6 +11196,57 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
                 (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
                 Some(exp_c)
             );
+        }
+
+        // GA10x publish path: a rejected temperature (0 or 151) clears prior known_temp_celsius
+        // and omits VALID_TEMP, whereas an absent temperature (None) leaves prior facts intact.
+        ga10x_publish_telemetry(p40_gpu, Some(65), None, None, None, None, None, 0, 0, 0);
+        assert_eq!(
+            (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
+            Some(65)
+        );
+        assert_eq!(fixture_hwmon_update_sample_calls(), 9);
+        fixture_hwmon_update_sample_last(
+            &mut pub_gpu,
+            &mut pub_mask,
+            &mut pub_temp_mc,
+            &mut pub_gpc_mhz,
+        );
+        assert_eq!(
+            (pub_gpu, pub_mask, pub_temp_mc),
+            (p40_gpu, VALID_TEMP, 65_000)
+        );
+        // Absent reading (None) keeps prior facts intact and publishes nothing.
+        ga10x_publish_telemetry(p40_gpu, None, None, None, None, None, None, 0, 0, 0);
+        assert_eq!(
+            (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
+            Some(65)
+        );
+        assert_eq!(fixture_hwmon_update_sample_calls(), 9);
+        // Rejected reading (0 or 151) clears prior known_temp_celsius and does not publish VALID_TEMP.
+        for rejected in [0u32, 151u32] {
+            (*node)
+                .gpus
+                .facts_mut(p40_gpu)
+                .unwrap()
+                .set_temp_celsius(Some(65));
+            ga10x_publish_telemetry(
+                p40_gpu,
+                Some(rejected),
+                None,
+                None,
+                None,
+                None,
+                None,
+                0,
+                0,
+                0,
+            );
+            assert_eq!(
+                (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
+                None
+            );
+            assert_eq!(fixture_hwmon_update_sample_calls(), 9);
         }
     }
 }
