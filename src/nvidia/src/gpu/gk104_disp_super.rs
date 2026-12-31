@@ -80,7 +80,7 @@ pub fn ack_supervisor_irq(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     if other != 0 {
         io.write32(irq_regs::NV_PDISP_DSI_RM_INTR_SV, other)?;
     }
-    let stop = pending & pending.wrapping_neg();
+    let stop = pending.isolate_lowest_one();
     if stop != 0 {
         io.write32(irq_regs::NV_PDISP_DSI_RM_INTR_SV, stop)?;
     }
