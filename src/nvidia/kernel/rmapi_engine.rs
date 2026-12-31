@@ -45416,7 +45416,8 @@ mod tests {
 
         clear_gr_reset_deferred(eng.gpu_id);
         POLL_REQUESTS.with_borrow_mut(|v| v.clear());
-        // SAFETY: host test resets mock GR0 reset hook state serialized by MockPraminGuard.
+        // SAFETY: `MockPraminGuard` holds the host-test serialization mutex, so mutating
+        // the global test-only GR-reset hooks has exclusive access for the lifetime of `mock`.
         unsafe {
             nv_rs_test_gr_reset_set_in_flight(false);
             nv_rs_test_gr_reset_arm(true, 0);
@@ -45427,10 +45428,9 @@ mod tests {
         if let Some(ctx) = eng.live_irq_ctx() {
             ctx.stuck_mask.store(0, Ordering::Release);
         }
-        // SAFETY: simulate in-flight GR0 reset.
+        // SAFETY: `MockPraminGuard` exclusively serializes access to the host-test GR-reset flag.
         unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
         eng.defer_sched_restore_after_gr_reset();
-        // Reset completion must wake the worker (proving GR_RESET_DEFER_POLL is armed).
         notify_gr_reset_complete(eng.pci);
         assert_eq!(POLL_REQUESTS.with_borrow(|v| v.clone()), vec![eng.gpu_id]);
         assert!(!take_irq_rearm_after_gr_reset(eng.gpu_id));
@@ -45445,10 +45445,21 @@ mod tests {
         assert_eq!(POLL_REQUESTS.with_borrow(|v| v.clone()), vec![eng.gpu_id]);
         assert!(!take_irq_rearm_after_gr_reset(eng.gpu_id));
 
-        // Case 3: Async deferral with ONLY `LiveIrqContext::stuck_mask = PMC_BIT_PGRAPH`
-        // (while cached `eng.irq_servicer.stuck_mask == 0`) wakes the deferred poll on
-        // completion AND arms `GR_RESET_DEFER_IRQ_REARM` so post-reset completion runs
-        // both scheduler restoration and `refresh_pgraph_irq_servicer`.
+        // Case 3a: Async deferral with ONLY cached `eng.irq_servicer.stuck_mask = PMC_BIT_PGRAPH`
+        // (while `LiveIrqContext::stuck_mask == 0`) arms both poll wakeup and IRQ rearm.
+        clear_gr_reset_deferred(eng.gpu_id);
+        POLL_REQUESTS.with_borrow_mut(|v| v.clear());
+        eng.irq_servicer.stuck_mask = PMC_BIT_PGRAPH;
+        if let Some(ctx) = eng.live_irq_ctx() {
+            ctx.stuck_mask.store(0, Ordering::Release);
+        }
+        eng.defer_sched_restore_after_gr_reset();
+        notify_gr_reset_complete(eng.pci);
+        assert_eq!(POLL_REQUESTS.with_borrow(|v| v.clone()), vec![eng.gpu_id]);
+        assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+
+        // Case 3b: Async deferral with ONLY `LiveIrqContext::stuck_mask = PMC_BIT_PGRAPH`
+        // (while cached `eng.irq_servicer.stuck_mask == 0`) also wakes poll and arms IRQ rearm.
         clear_gr_reset_deferred(eng.gpu_id);
         POLL_REQUESTS.with_borrow_mut(|v| v.clear());
         eng.irq_servicer.stuck_mask = 0;
@@ -45462,7 +45473,7 @@ mod tests {
         if let Some(ctx) = eng.live_irq_ctx() {
             ctx.stuck_mask.store(0, Ordering::Release);
         }
-        // SAFETY: restore non-in-flight state.
+        // SAFETY: `MockPraminGuard` exclusively serializes access to the host-test GR-reset flag.
         unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
 
         // Case 4: Synchronous GR0 reset in `rc_recover_preempt_timeout_local` with no
@@ -45495,11 +45506,40 @@ mod tests {
         assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
         assert_eq!(POLL_REQUESTS.with_borrow(|v| v.clone()), vec![eng.gpu_id]);
 
+        // Case 5b: Refreshing after a mixed `PMC_BIT_PGRAPH | PMC_BIT_PFIFO` quarantine
+        // un-quarantines PGRAPH when PGRAPH is clear while keeping a still-stuck PFIFO
+        // source quarantined in `stuck_mask`.
+        if let Some(ctx) = eng.live_irq_ctx() {
+            ctx.active_mask.store(0, Ordering::Release);
+            ctx.stuck_mask
+                .store(PMC_BIT_PGRAPH | PMC_BIT_PFIFO, Ordering::Release);
+        }
+        eng.irq_servicer.active_mask = 0;
+        eng.irq_servicer.stuck_mask = PMC_BIT_PGRAPH | PMC_BIT_PFIFO;
+        mock.with(|m| {
+            m.plain_regs.insert(u64::from(PMC_INTR_0), PMC_BIT_PFIFO);
+            m.plain_regs.insert(0x0000_2100, 0xbadf_0001);
+            m.plain_regs.insert(0x0040_0100, 0);
+        });
+        let mut outcome = ServiceOutcome::default();
+        let (servicer, _) = eng.probe_pgraph_only_servicer(None, true, &mut outcome);
+        assert_ne!(servicer.active_mask & PMC_BIT_PGRAPH, 0);
+        assert_eq!(servicer.stuck_mask & PMC_BIT_PGRAPH, 0);
+        assert_eq!(servicer.active_mask & PMC_BIT_PFIFO, 0);
+        assert_ne!(servicer.stuck_mask & PMC_BIT_PFIFO, 0);
+        mock.with(|m| {
+            m.plain_regs.remove(&u64::from(PMC_INTR_0));
+            m.plain_regs.remove(&0x0000_2100);
+        });
+
         // Case 6: Synchronous GR0 reset failure (`reset_rc = -5`) with PGRAPH quarantined
         // must NOT arm IRQ rearm or queue a refresh poll.
         clear_gr_reset_deferred(eng.gpu_id);
         POLL_REQUESTS.with_borrow_mut(|v| v.clear());
-        // SAFETY: configure mock GR0 reset to return synchronous -EIO.
+        if let Some(ctx) = eng.live_irq_ctx() {
+            ctx.stuck_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
+        }
+        // SAFETY: `MockPraminGuard` exclusively serializes access to the host-test GR-reset hook.
         unsafe { nv_rs_test_gr_reset_arm(true, -5) };
         assert!(!eng.rc_recover_preempt_timeout_local(0, true, None));
         assert!(!take_irq_rearm_after_gr_reset(eng.gpu_id));
@@ -45509,7 +45549,7 @@ mod tests {
         // must NOT arm IRQ rearm or queue a refresh poll.
         clear_gr_reset_deferred(eng.gpu_id);
         POLL_REQUESTS.with_borrow_mut(|v| v.clear());
-        // SAFETY: restore mock GR0 reset success.
+        // SAFETY: `MockPraminGuard` exclusively serializes access to the host-test GR-reset hook.
         unsafe { nv_rs_test_gr_reset_arm(true, 0) };
         mock.with(|m| {
             m.plain_regs.insert(0x0040_0100, u32::MAX);
@@ -45518,11 +45558,26 @@ mod tests {
         assert!(!take_irq_rearm_after_gr_reset(eng.gpu_id));
         assert!(POLL_REQUESTS.with_borrow(|v| v.is_empty()));
 
+        // Case 8: Post-reset bus-flush failure (`0x0007_0000` write error) must NOT arm
+        // IRQ rearm or queue a refresh poll.
+        clear_gr_reset_deferred(eng.gpu_id);
+        POLL_REQUESTS.with_borrow_mut(|v| v.clear());
+        mock.with(|m| {
+            m.plain_regs.insert(0x0040_0100, 0);
+            m.fail_reg_writes.push(0x0007_0000);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_local(0, true, None));
+        assert!(!take_irq_rearm_after_gr_reset(eng.gpu_id));
+        assert!(POLL_REQUESTS.with_borrow(|v| v.is_empty()));
+        mock.with(|m| {
+            m.fail_reg_writes.clear();
+        });
+
         // Cleanup shared static test slot state.
         if let Some(ctx) = eng.live_irq_ctx() {
             ctx.stuck_mask.store(0, Ordering::Release);
         }
-        // SAFETY: disarm mock GR0 reset hook.
+        // SAFETY: `MockPraminGuard` exclusively serializes access to the host-test GR-reset hook.
         unsafe { nv_rs_test_gr_reset_arm(false, 0) };
         clear_gr_reset_deferred(eng.gpu_id);
         POLL_REQUESTS.with_borrow_mut(|v| v.clear());
