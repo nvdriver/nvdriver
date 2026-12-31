@@ -96,6 +96,7 @@ pub mod gk104_disp_channel;
 pub mod gk104_disp_memory;
 pub mod gk104_disp_super;
 pub mod gk104_evo917d;
+pub mod gk104_fifo;
 pub mod gk104_gr;
 mod gk104_gr_data;
 pub mod gk104_vbios_script;
