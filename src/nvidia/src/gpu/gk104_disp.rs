@@ -12,7 +12,7 @@
 use nv_rs_abi::NvStatus;
 
 use crate::le;
-use crate::rmapi::status::{BUSY_RETRY, INVALID_DATA, INVALID_STATE, OBJECT_NOT_FOUND, TIMEOUT};
+use crate::rmapi::status::{BUSY_RETRY, INVALID_DATA, OBJECT_NOT_FOUND, TIMEOUT};
 
 use super::bar0_poll::read32_checked;
 use super::evo_pushbuf::{irq_regs, EVO_MAX_HEADS};
@@ -286,6 +286,7 @@ fn aux_request(
 /// Repeats an AUX transaction up to `attempts` times on non-ACK replies (NACK/DEFER),
 /// sleeping [`GK104_AUX_DEFER_DELAY_US`] (400 µs) between retries, while propagating
 /// hard transport/PRI/timeout errors immediately. Returns the ACK `AUX_STAT` word.
+/// `retry` is `(attempts, delay_us)`.
 fn aux_xfer_ack_retry(
     io: &mut impl RegisterIo,
     port: u8,
@@ -293,9 +294,9 @@ fn aux_xfer_ack_retry(
     addr: u32,
     write_data: &[u8],
     read_out: &mut [u8],
-    attempts: usize,
-    delay_us: &mut impl FnMut(u32),
+    retry: (usize, &mut impl FnMut(u32)),
 ) -> Result<u32, NvStatus> {
+    let (attempts, delay_us) = retry;
     for attempt in 0..attempts {
         let stat = aux_xfer(io, port, cmd, addr, write_data, read_out)?;
         if (stat & GK104_AUX_STAT_REPLY_MASK) == GK104_AUX_STAT_REPLY_ACK {
@@ -324,8 +325,7 @@ pub fn aux_dpcd_read(
         dpcd_addr,
         &[],
         out,
-        8,
-        &mut delay_us,
+        (8, &mut delay_us),
     )?;
     Ok((stat & GK104_AUX_STAT_RECV_SIZE_MASK) as usize)
 }
@@ -345,8 +345,7 @@ pub fn aux_dpcd_write(
         dpcd_addr,
         data,
         &mut [],
-        8,
-        &mut delay_us,
+        (8, &mut delay_us),
     )?;
     Ok(data.len())
 }
@@ -391,8 +390,7 @@ fn read_edid_block_body(
             0x50,
             &[],
             &mut block[off..off + want],
-            16,
-            delay_us,
+            (16, &mut *delay_us),
         )?;
         let got = (stat & GK104_AUX_STAT_RECV_SIZE_MASK) as usize;
         if got == 0 {
@@ -423,8 +421,7 @@ fn read_edid_block(
         0x50,
         &[start_offset],
         &mut [],
-        16,
-        delay_us,
+        (16, &mut *delay_us),
     )?;
     let res = read_edid_block_body(io, port, block, delay_us);
     if res.is_err() {
@@ -575,6 +572,7 @@ pub fn quiesce_evo(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rmapi::status::INVALID_STATE;
 
     /// Display registers that log every write.
     struct MockPdisp {
@@ -828,8 +826,8 @@ mod tests {
                         let mut tmp = [0u8; 16];
                         let avail = (256usize.saturating_sub(self.edid_off)).min(recv);
                         le::idx::copy(&mut tmp[..avail], &self.edid[self.edid_off..]);
-                        for i in 0..4 {
-                            self.data_in[i] = le::idx::u32(&tmp, i * 4);
+                        for (i, word) in self.data_in.iter_mut().enumerate() {
+                            *word = le::idx::u32(&tmp, i * 4);
                         }
                         self.edid_off = (self.edid_off + avail).min(256);
                     } else if self.last_cmd == DP_AUX_CMD_NATIVE_READ {
