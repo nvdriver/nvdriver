@@ -753,6 +753,9 @@ static bool nv_rs_ga10x_is_primary(struct pci_dev *pdev)
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
     return video_is_primary_device(&pdev->dev);
 #else
+    /* stock divergence SD-5220: vga_default_device() is EXPORT_SYMBOL_GPL, so the
+     * ROM-shadow flag stands in for the arbiter default. Not equivalent; the
+     * maintainer must confirm this trade-off or revert it. */
     return nv_rs_pci_is_boot_vga(pdev);
 #endif
 }

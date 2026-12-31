@@ -6,7 +6,7 @@
 #include "clock_adapter.h"
 u64 nv_rs_clock_monotonic_ns(void)
 {
-    return nv_rs_ktime_coarse_ns();
+    return nv_rs_ktime_raw_ns();
 }
 u64 nv_rs_clock_tick_resolution_ns(void)
 {

@@ -95,7 +95,9 @@ int nv_rs_nano_start(struct nv_rs_nano_timer *owner,u64 ns)
      * The separate hrtimer primitive clamps u64 ns to KTIME_MAX so values
      * with bit 63 set cannot wrap into a negative ktime_t. */
 #ifdef KBUILD_MODNAME
-    mod_timer(&owner->jiffy_timer,jiffies+usecs_to_jiffies((u32)(ns/1000)));
+    /* stock divergence SD-5220: GPL hrtimer is unavailable under KBUILD_MODNAME, so
+     * the quotient saturates to u32 instead of truncating (2^32 ms would wrap to 0). */
+    mod_timer(&owner->jiffy_timer,jiffies+usecs_to_jiffies((u32)min_t(u64,ns/1000,(u64)(u32)~0U)));
 #else
     if(owner->jiffy)mod_timer(&owner->jiffy_timer,jiffies+usecs_to_jiffies((u32)(ns/1000)));
     else hrtimer_start(&owner->timer,ns_to_ktime(min_t(u64,ns,(u64)KTIME_MAX)),HRTIMER_MODE_REL);
