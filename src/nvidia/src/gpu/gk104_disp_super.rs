@@ -72,12 +72,14 @@ pub fn ack_supervisor_irq(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     }
     let status = read32_checked(io, irq_regs::NV_PDISP_DSI_RM_INTR_SV)?;
     let pending = status & irq_regs::SV_INTR_ALL;
-    if pending != 0 {
-        io.write32(irq_regs::NV_PDISP_DSI_RM_INTR_SV, pending)?;
-    }
+    // Non-SV bits go first: if this write fails, the SV stops stay pending in
+    // hardware and the interrupt fires again, so the pending mask is not lost.
     let other = status & !irq_regs::SV_INTR_ALL;
     if other != 0 {
         io.write32(irq_regs::NV_PDISP_DSI_RM_INTR_SV, other)?;
+    }
+    if pending != 0 {
+        io.write32(irq_regs::NV_PDISP_DSI_RM_INTR_SV, pending)?;
     }
     Ok(pending)
 }
@@ -222,11 +224,12 @@ pub fn dp_watermark(khz: u32, bits_per_pixel: u32, lanes: u8, link_bw: u8) -> Op
         return None;
     }
     let link_kbps = u128::from(link_bw) * 27_000;
-    let data_rate = u128::from(khz) * u128::from(bits_per_pixel) / 8 / u128::from(lanes);
-    let ratio = data_rate * SYMBOL / link_kbps;
-    if ratio > SYMBOL {
+    // Compare before the integer division so truncation cannot hide an excess.
+    if u128::from(khz) * u128::from(bits_per_pixel) > link_kbps * 8 * u128::from(lanes) {
         return None;
     }
+    let data_rate = u128::from(khz) * u128::from(bits_per_pixel) / 8 / u128::from(lanes);
+    let ratio = data_rate * SYMBOL / link_kbps;
     let value = (SYMBOL - ratio) * 64 * ratio / SYMBOL / SYMBOL + 6;
     Some(value as u32)
 }
@@ -357,8 +360,8 @@ mod tests {
         assert_eq!(
             io.written(),
             [
-                (irq_regs::NV_PDISP_DSI_RM_INTR_SV, 0x2),
                 (irq_regs::NV_PDISP_DSI_RM_INTR_SV, 0x100),
+                (irq_regs::NV_PDISP_DSI_RM_INTR_SV, 0x2),
             ]
         );
     }
@@ -501,5 +504,8 @@ mod tests {
         assert_eq!(dp_watermark(154_000, 24, 0, 0x0a), None);
         assert_eq!(dp_watermark(154_000, 0, 4, 0x0a), None);
         assert_eq!(dp_watermark(u32::MAX, u32::MAX, 1, 0x06), None);
+        // 216_000 kHz at 24 bpp exactly fills 4 lanes at 0x06; 216_001 does not.
+        assert_eq!(dp_watermark(216_000, 24, 4, 0x06), Some(6));
+        assert_eq!(dp_watermark(216_001, 24, 4, 0x06), None);
     }
 }
