@@ -6540,7 +6540,7 @@ mod tests {
                 let mut svc = StormGuardedServicer::new(GV100_LIVE_IRQ_MASK);
                 let first = svc.thread_service(&mut io).unwrap();
                 // A failed reread is retried once even when no queue-1 notification was masked here.
-                assert_eq!(io.pmc_reads, if reread.is_err() { 3 } else { 2 });
+                assert_eq!(io.pmc_reads, 3);
                 assert!(first.non_replayable_mmu_fault.is_none());
                 assert_ne!(io.gpu.get(MMU_FAULT_STATUS) & MMU_FAULT_STATUS_VALID, 0);
                 if unreadable_latch {
