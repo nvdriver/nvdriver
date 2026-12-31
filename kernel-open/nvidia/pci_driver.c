@@ -76,7 +76,7 @@ extern bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *lease, u32 gpu_i
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
-#ifdef CONFIG_PM
+#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
 static void nv_rs_pm_queue_modeset_resume(struct nv_rs_gpu_owner *owner);
 #endif
 
@@ -148,7 +148,7 @@ MODULE_PARM_DESC(sleep_save_vram, "Save the video memory and the GSP-RM state of
 
 static inline bool nv_rs_rtd3_active(void)
 {
-#ifdef CONFIG_PM
+#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
     return rtd3_enable && rtd3_delay_ms <= (unsigned int)INT_MAX;
 #else
     return false;
@@ -194,7 +194,7 @@ static void nv_rs_pci_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
 }
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
 static struct pci_driver nv_rs_driver;
 static struct workqueue_struct *nv_rs_sriov_wq;
 static DEFINE_MUTEX(nv_rs_sriov_guard_lock);
@@ -256,7 +256,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     int error, hwmon_error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
     if (nv_rs_sriov_teardown_pending(pdev)) {
         dev_info(&pdev->dev,
                  "deferring PF probe while prior deferred SR-IOV teardown is in progress\n");
@@ -283,7 +283,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     nv_rs_sriov_maybe_unhide_msix(pdev);
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
     if (nv_rs_sriov_is_armed() && nv_rs_sriov_is_target_dev(pdev) && !pdev->is_physfn) {
         dev_warn(&pdev->dev,
                  "sriov_reveal: SR-IOV is uninitialized on this device (is_physfn=0); "
@@ -324,7 +324,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     pci_set_drvdata(pdev, owner);
     nv_rs_modeset_dma_note_gpu_probe(pdev, nv_rs_pdev_gpu_id(pdev),
                                      nv_rs_gpu_owner_session_id(owner));
-#ifdef CONFIG_PM_SLEEP
+#if defined(CONFIG_PM_SLEEP) && defined(NV_RS_GPL_PM_RUNTIME)
     /* Honor nv_rs_pmops_prepare()'s return value in pci_pm_prepare() so a
      * failed system resume can disable direct_complete while cleanly
      * runtime-suspended GPUs still preserve direct_complete. */
@@ -356,7 +356,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
              nv_rs_runtime_engines()
                  ? "Rust PCI/DMA preparation complete; runtime engines armed for first open\n"
                  : "Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)\n");
-#ifdef CONFIG_PM
+#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
     /* Without rtd3_enable runtime PM stays off: probe keeps local_pci_probe's usage reference and
      * never allows runtime PM. A runtime suspend forgets the client heap zero, so RTD3 re-zeroes
      * the whole heap (~95 GiB on GB202) per resume. */
@@ -381,7 +381,7 @@ fail_lease:
     nv_rs_pci_put(lease);
     return error;
 }
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
 static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 {
     struct nv_rs_sriov_disable_work *dw =
@@ -433,14 +433,14 @@ static void nv_rs_remove(struct pci_dev *pdev)
     /* A GPU unplugged during system sleep gets no resume callback: without this its closed gate would never open. */
     nv_rs_gate_open(&pdev->dev);
     if (!owner) return;
-#ifdef CONFIG_PM
+#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
     if (nv_rs_rtd3_active()) {
         pm_runtime_get_sync(&pdev->dev);
         pm_runtime_forbid(&pdev->dev);
         pm_runtime_dont_use_autosuspend(&pdev->dev);
     }
 #endif
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
     if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
         if (pci_vfs_assigned(pdev)) {
             dev_warn(&pdev->dev,
@@ -483,7 +483,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     nv_rs_ga10x_sleep_reserve(nv_rs_pdev_gpu_id(pdev), false);
     rmapi_stop_err = nv_rs_rmapi_node_gpu_remove(pdev, &rmapi_runtime_stopped);
     pci_set_drvdata(pdev, NULL);
-#ifdef CONFIG_PM
+#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
     {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
         /* Wait for any in-flight runtime PM callback to return before canceling
@@ -553,7 +553,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     nv_rs_open_trace("remove-exit");
 }
 
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
 static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
 {
     int error;
@@ -599,7 +599,7 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
 }
 #endif
 
-#ifdef CONFIG_PM
+#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
 static bool nv_rs_pm_runtime_can_retry(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner;
@@ -1100,7 +1100,7 @@ static bool nv_rs_pm_can_save(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
            nv_rs_pm_session_alive(pdev, owner) && nv_rs_ga10x_sleep_supported(nv_rs_pdev_gpu_id(pdev));
 }
 
-#ifdef CONFIG_PM_SLEEP
+#if defined(CONFIG_PM_SLEEP) && defined(NV_RS_GPL_PM_RUNTIME)
 static int nv_rs_pmops_prepare(struct device *dev)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
@@ -1320,7 +1320,7 @@ static void nv_rs_pm_resume_last(struct device *dev, struct pci_dev *pdev, struc
     nv_rs_pm_restart_later();
 }
 
-#ifdef CONFIG_PM_SLEEP
+#if defined(CONFIG_PM_SLEEP) && defined(NV_RS_GPL_PM_RUNTIME)
 /* All devices are back and the user tasks still frozen, so nobody waits at the gate for the second try. The PM core calls
  * this after .thaw too, before the image is written. */
 static void nv_rs_pmops_complete(struct device *dev)
@@ -1792,7 +1792,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops nv_rs_pm_ops = {
-#ifdef CONFIG_PM_SLEEP
+#if defined(CONFIG_PM_SLEEP) && defined(NV_RS_GPL_PM_RUNTIME)
     .prepare         = nv_rs_pmops_prepare,
     .complete        = nv_rs_pmops_complete,
 #endif
@@ -2209,7 +2209,7 @@ static const struct pci_device_id nv_rs_ids[] = {
 #define NV_RS_DRIVER_VALUE_RO(name, format, value)                      \
     static ssize_t name##_show(struct device_driver *driver, char *buf) \
     {                                                                  \
-        return sysfs_emit(buf, format "\n", value);                     \
+        return scnprintf(buf, PAGE_SIZE, format "\n", value);                     \
     }                                                                  \
     static DRIVER_ATTR_RO(name)
 
@@ -2225,6 +2225,10 @@ NV_RS_DRIVER_VALUE_RO(owns_nvidia_procfs, "%d", nv_rs_rmapi_owns_nvidia_procfs()
  * until the module is reloaded. */
 static ssize_t release_retained_store(struct device_driver *driver, const char *buf, size_t count)
 {
+#ifndef NV_RS_GPL_FLR
+    (void)driver; (void)buf; (void)count;
+    return -EOPNOTSUPP;
+#else
     struct device *dev = bus_find_device_by_name(&pci_bus_type, NULL, buf);
     struct pci_dev *pdev;
     unsigned int freed = 0;
@@ -2249,7 +2253,7 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
         error = -EBUSY;
         goto out_put;
     }
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
     /* The FLR would take the virtual functions down with it. */
     if (pci_num_vf(pdev) > 0 || nv_rs_sriov_teardown_pending(pdev))
         error = -EBUSY;
@@ -2281,6 +2285,7 @@ out:
                  freed);
     put_device(dev);
     return error ? error : count;
+#endif /* NV_RS_GPL_FLR */
 }
 static DRIVER_ATTR_WO(release_retained);
 static struct attribute *nv_rs_driver_attrs[] = {
@@ -2312,7 +2317,7 @@ ATTRIBUTE_GROUPS(nv_rs_driver);
     static DEVICE_ATTR_RO(_name)
 
 #define NV_RS_BINDING_VALUE_RO(_name, _format, _value) \
-    NV_RS_BINDING_ATTR_RO(_name, sysfs_emit(buf, _format "\n", (_value)))
+    NV_RS_BINDING_ATTR_RO(_name, scnprintf(buf, PAGE_SIZE, _format "\n", (_value)))
 
 NV_RS_BINDING_VALUE_RO(chip_id, "0x%x", nv_rs_gpu_chip_id(nv_rs_gpu_owner_state(owner)));
 NV_RS_BINDING_VALUE_RO(diagnostic_only, "%d",
@@ -2329,7 +2334,7 @@ static ssize_t nv_rs_emit_worker_state(const struct nv_rs_gpu_owner *owner, char
 {
     const char *state = nv_rs_gpu_owner_worker_state(owner);
 
-    return state ? sysfs_emit(buf, "%s\n", state) : -ENODATA;
+    return state ? scnprintf(buf, PAGE_SIZE, "%s\n", state) : -ENODATA;
 }
 NV_RS_BINDING_ATTR_RO(worker_state, nv_rs_emit_worker_state(owner, buf));
 
@@ -2339,7 +2344,7 @@ static ssize_t nv_rs_emit_bar1_static_bytes(const struct nv_rs_gpu_owner *owner,
     u64 bytes;
     int error = nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bytes);
 
-    return error ? error : sysfs_emit(buf, "%llu\n", (unsigned long long)bytes);
+    return error ? error : scnprintf(buf, PAGE_SIZE, "%llu\n", (unsigned long long)bytes);
 }
 NV_RS_BINDING_ATTR_RO(bar1_static_bytes, nv_rs_emit_bar1_static_bytes(owner, buf));
 #undef NV_RS_BINDING_ATTR_RO
@@ -2364,7 +2369,7 @@ static ssize_t nv_rs_emit_vram(const struct nv_rs_gpu_owner *owner,
         return error;
 
     value = (const u64 *)((const char *)&snapshot + vram->offset);
-    return sysfs_emit(buf, "%llu\n", (unsigned long long)*value);
+    return scnprintf(buf, PAGE_SIZE, "%llu\n", (unsigned long long)*value);
 }
 NV_RS_BINDING_SHOW(nv_rs_vram, nv_rs_emit_vram(owner, attr, buf))
 #undef NV_RS_BINDING_SHOW
@@ -2423,34 +2428,34 @@ static const struct attribute_group *nv_rs_binding_groups[] = {
 static struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
     .sriov_configure = nv_rs_sriov_configure,
 #endif
     .shutdown = nv_rs_shutdown,
     .err_handler = &nv_rs_err_handlers,
     .groups = nv_rs_driver_groups,
     .dev_groups = nv_rs_binding_groups,
-#ifdef CONFIG_PM
+#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
     .driver.pm = &nv_rs_pm_ops,
 #endif
 };
 int nv_rs_pci_driver_register(void)
 {
     int error;
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
     nv_rs_sriov_wq = alloc_ordered_workqueue("nv_rs_sriov", 0);
     if (!nv_rs_sriov_wq)
         return -ENOMEM;
 #endif
     error = nv_rs_gpu_owner_queue_init();
     if (error) {
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
         nv_rs_sriov_drain_and_destroy_wq();
 #endif
         return error;
     }
     nv_rs_acpi_power_init();
-#ifdef CONFIG_PM
+#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
     nv_rs_pm_allow_work();
 #endif
     error = pci_register_driver(&nv_rs_driver);
@@ -2458,7 +2463,7 @@ int nv_rs_pci_driver_register(void)
         nv_rs_gsp_clk_override_exit();
         nv_rs_laptop_tgp_exit();
         nv_rs_acpi_power_exit();
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
         nv_rs_sriov_drain_and_destroy_wq();
 #endif
         nv_rs_gpu_owner_queue_destroy();
@@ -2466,7 +2471,7 @@ int nv_rs_pci_driver_register(void)
     }
     error = nv_rs_platform_driver_register();
     if (error) {
-#ifdef CONFIG_PM
+#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
         nv_rs_pm_stop_and_drain_work();
 #endif
         nv_rs_rmapi_stop_backing_reclaim();
@@ -2474,21 +2479,21 @@ int nv_rs_pci_driver_register(void)
         nv_rs_gsp_clk_override_exit();
         nv_rs_laptop_tgp_exit();
         nv_rs_acpi_power_exit();
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
         nv_rs_sriov_drain_and_destroy_wq();
 #endif
         nv_rs_gpu_owner_queue_destroy();
         nv_rs_pci_ro_exit();
         return error;
     }
-#ifdef CONFIG_PM
+#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
     (void)register_pm_notifier(&nv_rs_pm_notifier); /* cannot fail */
 #endif
     return 0;
 }
 void nv_rs_pci_driver_unregister(void)
 {
-#ifdef CONFIG_PM
+#if defined(CONFIG_PM) && defined(NV_RS_GPL_PM_RUNTIME)
     (void)unregister_pm_notifier(&nv_rs_pm_notifier);
     /* Block new queueing and drain both PM workers while nv_rs_driver is still registered. */
     nv_rs_pm_stop_and_drain_work();
@@ -2499,7 +2504,7 @@ void nv_rs_pci_driver_unregister(void)
     nv_rs_gsp_clk_override_exit();
     nv_rs_laptop_tgp_exit();
     nv_rs_acpi_power_exit();
-#ifdef CONFIG_PCI_IOV
+#if defined(CONFIG_PCI_IOV) && defined(NV_RS_GPL_SRIOV)
     nv_rs_sriov_drain_and_destroy_wq();
 #endif
     /* External GPU leases and active/unrestored GV100 P0/VOLT recovery slots

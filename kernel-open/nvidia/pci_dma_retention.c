@@ -122,7 +122,11 @@ static bool nv_rs_pci_claim_dma_config_matches(struct nv_rs_pci_claim *claim)
 {
     struct device *dev = &claim->pdev->dev;
     if (claim->dma_ops == get_dma_ops(dev) &&
+#if defined(NV_RS_GPL_IOMMU) || !defined(__KERNEL__)
         claim->dma_domain == iommu_get_domain_for_dev(dev) &&
+#else
+        claim->dma_domain == NULL &&
+#endif
         claim->dma_ranges == dev->dma_range_map)
         return true;
     dev_warn(dev, "Retained DMA cleanup refused: original DMA configuration unavailable. "
@@ -257,12 +261,18 @@ static struct notifier_block claim_notifier = {
 
 static int __init nv_rs_pci_claim_init(void)
 {
+#ifdef NV_RS_GPL_BUS_NOTIFIER
     return bus_register_notifier(&pci_bus_type, &claim_notifier);
+#else
+    return 0;
+#endif
 }
 
 static void __exit nv_rs_pci_claim_exit(void)
 {
+#ifdef NV_RS_GPL_BUS_NOTIFIER
     bus_unregister_notifier(&pci_bus_type, &claim_notifier);
+#endif
 }
 
 module_init(nv_rs_pci_claim_init);

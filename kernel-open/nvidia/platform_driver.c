@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+/* Opt-in Tegra194 internal GV11B (0x15b, nvidia,gv11b) platform driver shim. */
+#if !defined(NV_RS_PLATFORM_HOST_FIXTURE) && !defined(NV_RS_GPL_PLATFORM)
+#include "platform_driver.h"
+int nv_rs_platform_driver_register(void) { return 0; }
+void nv_rs_platform_driver_unregister(void) {}
+#else
 // SPDX-License-Identifier: MIT
 /* Opt-in Tegra194 internal GV11B (0x15b, nvidia,gv11b) platform driver shim. */
 #ifdef NV_RS_PLATFORM_HOST_FIXTURE
@@ -3201,3 +3208,5 @@ void nv_rs_platform_driver_unregister(void)
     }
     mutex_unlock(&nv_rs_retained_lock);
 }
+
+#endif /* NV_RS_PLATFORM_HOST_FIXTURE || NV_RS_GPL_PLATFORM */
