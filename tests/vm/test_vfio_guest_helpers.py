@@ -2804,6 +2804,44 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                                       vmlinuz=Path("/k"), initramfs=Path("/i"), companions={gpu: [m for m in plans[0] if m != gpu]})
             self.assertEqual(sum(f"host={aud}" in x for x in cmd), 1)  # and attached once
 
+    def test_a_foreign_device_joining_the_group_after_the_locks_is_refused(self) -> None:
+        # TOCTOU on the --shared-group lock set: a released foreign device joins the IOMMU group
+        # between shared_group_lock_set() and ensure_all_vfio_bound(). The bindable plans cover only
+        # the same-slot members, so they are unchanged and the expect_plans check alone would pass,
+        # leaving the new member outside the locks. The full-membership revalidation must refuse.
+        gpu, foreign = "0000:2b:00.0", "0000:2c:00.0"
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(sysfs, gpu, "0x10de", "0x030000", iommu_members=[gpu])
+            (sysfs / "bus/pci/drivers/vfio-pci").mkdir(parents=True)
+            (sysfs / "bus/pci/drivers/vfio-pci/bind").write_text("")
+            plans = vfio.validate_vfio_targets([gpu], sys_root=sysfs, shared_group=True)
+            lock_set = vfio.shared_group_lock_set([gpu], [d for p in plans for d in p], sys_root=sysfs)
+            self.assertEqual(lock_set, [gpu])
+            # A released foreign device (no driver) joins the group after the locks were taken.
+            self._mkdev(sysfs, foreign, "0x144d", "0x010802", iommu_members=[gpu, foreign])
+            (sysfs / "bus/pci/devices" / gpu / "iommu_group/devices" / foreign).mkdir()
+            # The plans are unchanged - shared_group accepts a released member - so expect_plans
+            # alone cannot see the new one.
+            self.assertEqual(vfio.validate_vfio_targets([gpu], sys_root=sysfs, shared_group=True), plans)
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "membership changed"):
+                    vfio.ensure_all_vfio_bound(
+                        [gpu], sys_root=sysfs, shared_group=True,
+                        expect_plans=plans, expect_lock_set=lock_set
+                    )
+            # Nothing was touched: not one bind, unbind or modprobe.
+            mock_sh.assert_not_called()
+            # With the locks taken after the foreign device joined, the same membership passes and
+            # the GPU is bound.
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                vfio.ensure_all_vfio_bound(
+                    [gpu], sys_root=sysfs, shared_group=True, expect_plans=plans,
+                    expect_lock_set=[gpu, foreign]
+                )
+            binds = [c.args[0] for c in mock_sh.call_args_list if c.args[0].endswith("/vfio-pci/bind")]
+            self.assertEqual([b.split()[1] for b in binds], [gpu])
+
     def test_accepts_nvidia_vga_and_3d_controller_with_nvidia_audio_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sysfs = Path(td)

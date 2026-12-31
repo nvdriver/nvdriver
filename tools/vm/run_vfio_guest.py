@@ -1089,12 +1089,17 @@ def ensure_all_vfio_bound(
     taint_file: Optional[Path] = None,
     audio_bdfs: dict[str, str] | None = None,
     shared_group: bool = False,
+    expect_lock_set: Optional[Iterable[str]] = None,
     vfio_driver: str = DEFAULT_VFIO_DRIVER,
 ) -> None:
     """Bind every validated same-slot member to `vfio_driver` so VFIO group ownership succeeds.
 
     The plans are rebuilt here, under the caller's locks; if they differ from `expect_plans` (the
-    ones the lock set was derived from) nothing is touched. `flag` is read before every device: a
+    ones the lock set was derived from) nothing is touched. With `expect_lock_set` (the
+    `--shared-group` lock set) the full IOMMU group membership is rebuilt too and compared against
+    it: a released foreign device that joined the group after the locks were taken is not in the
+    set, and binding on from here would leave it outside the locks that serialize the group.
+    `flag` is read before every device: a
     signal before PCI writes stops the switch at the next check, including after module loading.
     Once PCI writes start, the current device is finished before the next device's signal check. A device
     still bound to stock `nvidia` is rechecked for active clients immediately before its unbind, which
@@ -1114,6 +1119,16 @@ def ensure_all_vfio_bound(
                       if not (sys_root / "bus/pci/devices" / bdf / "iommu_group/devices" / aud).exists()}
     if expect_plans is not None and plans != expect_plans:
         raise RuntimeError("the binding plan changed after the PCI locks were taken; nothing was unbound")
+    if expect_lock_set is not None:
+        # Revalidate the full group membership under the locks, not only the bindable plans: the
+        # plans cover the same-slot members, so a foreign device that joined the group after the
+        # locks were taken leaves them unchanged while sitting outside the acquired lock set.
+        locked_now: set[str] = set(bdfs) | {dev for plan in plans for dev in plan}
+        for bdf in bdfs:
+            locked_now.update(iommu_group_members(bdf, sys_root=sys_root))
+        if sorted(locked_now) != sorted(set(expect_lock_set)):
+            raise RuntimeError(
+                "the IOMMU group membership changed after the PCI locks were taken; nothing was unbound")
     if not (sys_root / "bus/pci/drivers" / vfio_driver).exists() and any(
             bound_driver(d, sys_root=sys_root) != vfio_driver for plan in plans for d in plan):
         if taint_file is not None:  # validation ran since the caller's check: no module load after an oops
@@ -4510,7 +4525,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, flag=flag,
                                   record=phase["bindings"], expect_plans=plans, taint_file=taint_file,
                                   audio_bdfs=audio_bdfs or None, vfio_driver=args.vfio_driver,
-                                  shared_group=args.shared_group)
+                                  shared_group=args.shared_group,
+                                  expect_lock_set=lock_set if args.shared_group else None)
         else:
             validate_mediated_vf(bdfs[0], sys_root=sys_root)
             check_vfio_reset_methods(bdfs, sys_root=sys_root)
