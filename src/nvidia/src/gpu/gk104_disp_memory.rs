@@ -197,7 +197,11 @@ struct Registers<'a, R: RegisterIo>(&'a mut R);
 
 impl<R: RegisterIo> pramin::Registers for Registers<'_, R> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.0.read32(offset)
+        if offset == pramin::WINDOW {
+            read32_checked(self.0, offset)
+        } else {
+            self.0.read32(offset)
+        }
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
@@ -523,6 +527,9 @@ mod tests {
         block_fails: bool,
         /// Writes that succeed before every later write fails, if set.
         fail_after: Option<usize>,
+        /// Window read count and optional read index that returns a PRI fault.
+        window_reads: usize,
+        fault_window_read_at: Option<usize>,
     }
 
     impl Card {
@@ -534,7 +541,14 @@ mod tests {
     impl RegisterIo for &mut Card {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             Ok(match offset {
-                pramin::WINDOW => self.window,
+                pramin::WINDOW => {
+                    self.window_reads += 1;
+                    if self.fault_window_read_at == Some(self.window_reads) {
+                        0xbadf_1100
+                    } else {
+                        self.window
+                    }
+                }
                 BAR1_BLOCK if self.block_fails => return Err(NvStatus(0x0f)),
                 BAR1_BLOCK => self.block,
                 _ => self.vram.get(&self.at(offset)).copied().unwrap_or(0),
@@ -701,6 +715,34 @@ mod tests {
         assert_eq!(
             PraminMemory::new(&mut card).read32(0x1000),
             Err(INVALID_STATE)
+        );
+
+        // A PRI fault on a later `pramin::Window` register read fails closed and
+        // preserves the original window, while PRI-like VRAM payload words remain valid.
+        let mut fault_card = Card {
+            window: 0x42,
+            fault_window_read_at: Some(2),
+            ..Card::default()
+        };
+        assert_eq!(
+            PraminMemory::new(&mut fault_card).write32(0x1234_0000, 1),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(fault_card.window, 0x42);
+
+        let mut payload_card = Card {
+            window: 0x42,
+            ..Card::default()
+        };
+        payload_card.vram.insert(0x1000, 0xbadf_1100);
+        payload_card.vram.insert(0x1004, 0xffff_ffff);
+        assert_eq!(
+            PraminMemory::new(&mut payload_card).read32(0x1000),
+            Ok(0xbadf_1100)
+        );
+        assert_eq!(
+            PraminMemory::new(&mut payload_card).read32(0x1004),
+            Ok(0xffff_ffff)
         );
     }
 

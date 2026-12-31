@@ -268,11 +268,19 @@ pub fn enable_supervisor_irq(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     io.write32(NV_PDISP_DSI_RM_INTR_EN0_SV, SUPERVISOR_ENABLE)
 }
 
-/// Stops the core channel and waits for it to go idle. Used when activation
-/// fails after the enable write. Its sequence is not yet checked against stock.
+/// Stops the core channel and waits for its state field (`0x001e_0000`) to clear
+/// (`nouveau` `gf119_disp_core_fini`). Used when activation fails after the enable
+/// write; closed-driver R470 REA is pending before any runtime wiring.
 fn stop(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
-    io.write32(NV_PDISP_CHNCTL_CORE, 0)?;
-    poll(io, NV_PDISP_CHNCTL_CORE, |v| (v & 0x8000_0000) == 0)
+    let cleared = mask(io, NV_PDISP_CHNCTL_CORE, 0x10, 0)
+        .and_then(|()| mask(io, NV_PDISP_CHNCTL_CORE, 0x3, 0));
+    if let Err(err) = cleared {
+        // The control word could not be read or updated: still try to disable
+        // the channel, but report that its state is unknown.
+        crate::discard::status(io.write32(NV_PDISP_CHNCTL_CORE, 0));
+        return Err(err);
+    }
+    poll(io, NV_PDISP_CHNCTL_CORE, |v| (v & 0x001e_0000) == 0)
 }
 
 /// The running core channel. PUT and GET registers hold byte offsets.
@@ -408,6 +416,8 @@ mod tests {
         stuck: bool,
         /// The channel never leaves busy while enabled.
         busy_stuck: bool,
+        /// The channel keeps a pending state bit (`0x0002_0000`) set during stop.
+        state_stuck: bool,
     }
 
     impl RegisterIo for Regs {
@@ -425,8 +435,15 @@ mod tests {
                 value & !0x2
             } else if (offset & 0xffff_c7ff) == 0x0061_c004 {
                 value & 0x7fff_ffff
-            } else if offset == NV_PDISP_CHNCTL_CORE && self.busy_stuck && (value & 0x3) != 0 {
-                value | 0x8000_0000
+            } else if offset == NV_PDISP_CHNCTL_CORE {
+                let mut v = value;
+                if self.busy_stuck && (v & 0x3) != 0 {
+                    v |= 0x8000_0000;
+                }
+                if self.state_stuck {
+                    v = (v & !0x8000_0000) | 0x0002_0000;
+                }
+                v
             } else {
                 value
             };
@@ -530,7 +547,18 @@ mod tests {
             CoreChannel::start(&mut io, &mut vram, PUSH).err(),
             Some(TIMEOUT)
         );
-        assert_eq!(io.writes.last(), Some(&(NV_PDISP_CHNCTL_CORE, 0)));
+        // `stop` clears bit 0x10 then bits 0x3 (`gf119_disp_core_fini`).
+        let last = io.writes.last().copied().expect("stop write");
+        assert_eq!(last.0, NV_PDISP_CHNCTL_CORE);
+        assert_eq!(last.1 & 0x13, 0);
+
+        // Even with bit 31 clear, a pending state bit in 0x001e_0000 times out.
+        let mut stuck_state = Regs {
+            state_stuck: true,
+            ..Regs::default()
+        };
+        stuck_state.values.insert(NV_PDISP_CHNCTL_CORE, 0x0002_0013);
+        assert_eq!(stop(&mut stuck_state), Err(TIMEOUT));
     }
 
     #[test]
