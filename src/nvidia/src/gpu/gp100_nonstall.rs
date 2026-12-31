@@ -340,18 +340,20 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
     let stall = io.rd(PMC_INTR_STALL);
     let en0 = io.rd(PMC_INTR_EN_STALL);
     let raw = io.rd(PMC_INTR_NONSTALL);
-    if is_pri_fault_word(stall) || raw == u32::MAX {
-        return t; // the GPU is gone or stall BAR0 read returned a PRI fault
+    if stall == u32::MAX || raw == u32::MAX {
+        return t; // the GPU is gone
     }
-    if stall_mask != 0 && stall & stall_mask != 0 {
-        io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
-        t.stall = true;
-        t.claimed = true;
-    }
-    if !is_pri_fault_word(en0) {
-        let foreign = stall & en0 & !stall_mask;
-        if foreign != 0 {
-            t.foreign = foreign;
+    if !is_pri_fault_word(stall) {
+        if stall_mask != 0 && stall & stall_mask != 0 {
+            io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
+            t.stall = true;
+            t.claimed = true;
+        }
+        if !is_pri_fault_word(en0) {
+            let foreign = stall & en0 & !stall_mask;
+            if foreign != 0 {
+                t.foreign = foreign;
+            }
         }
     }
     if is_pri_fault_word(raw) {

@@ -612,6 +612,22 @@ fn top_and_rearm_treat_pri_fault_words_as_faulted() {
         );
     }
 
+    // Valid non-stall pending with a non-0xffff_ffff PRI-faulted PMC_INTR_STALL still drains non-stall
+    // without touching stall enable or synthesizing foreign stall bits.
+    {
+        let mut io = Mock::default();
+        io.set(PMC_INTR_STALL, 0xbad0_0000 | stall_mask);
+        io.set(PMC_INTR_EN_STALL, 1 << 8);
+        io.set(PMC_INTR_NONSTALL, 1 << 12);
+        io.set(GR_NONSTALL_STATUS, NONSTALL_BIT);
+        let t = top(&mut io, &routing, nonstall_mask, stall_mask);
+        assert!(t.claimed && !t.stall);
+        assert_eq!(t.foreign, 0);
+        assert_eq!(t.slots, 1 << SLOT_GR0);
+        assert_eq!(t.stuck, 0);
+        assert_eq!(io.writes.as_slice(), &[(GR_NONSTALL_STATUS, NONSTALL_BIT)]);
+    }
+
     // PRI fault on PMC_INTR_EN_STALL: does not synthesize foreign stall bits.
     {
         let mut io = Mock::default();
