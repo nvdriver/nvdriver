@@ -10128,6 +10128,8 @@ impl LiveEngine {
         };
         if runlist == 0 {
             if is_gr_reset_in_flight(self.pci) {
+                // `pause_runlist_for_rc(0)` only records `pending_sched_restore_mask` bit 0
+                // when `!orig_disabled`, so deferred retry preserves an initially disabled runlist.
                 self.defer_sched_restore_after_gr_reset();
                 return false;
             }
@@ -10147,16 +10149,21 @@ impl LiveEngine {
             // own PGRAPH exception before deciding whether to reset GR0 so a dying process
             // cannot permanently veto its own recovery. Never touch PGRAPH exceptions when
             // capture is vetoed or another client's context is resident on GR0.
+            let mut pgraph_preclear_failed = false;
             if !allow_shared_gr_reset
                 && !self.rc_shared_gr_capture_vetoed
                 && fecs_belongs_to_faulting
                 && hw_gr_stuck
                 && self.has_unacknowledged_pgraph_intr()
             {
-                let _ = self.rc_clear_pgraph_exceptions();
+                if !self.rc_clear_pgraph_exceptions() {
+                    pgraph_preclear_failed = true;
+                }
             }
             let uncaptured_pgraph_exc = !allow_shared_gr_reset
-                && (self.rc_shared_gr_capture_vetoed || self.has_unacknowledged_pgraph_intr());
+                && (self.rc_shared_gr_capture_vetoed
+                    || pgraph_preclear_failed
+                    || self.has_unacknowledged_pgraph_intr());
             let may_reset = !uncaptured_pgraph_exc
                 && match (fecs_ctx, is_faulting_context) {
                     (Some(ctx), Some(pred)) => nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr(
@@ -45777,6 +45784,32 @@ mod tests {
         assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
         assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 9b. When runlist 0 was ALREADY disabled before recovery (`orig_disabled = true`),
+        //     `-EBUSY` deferral must NOT record `pending_sched_restore_mask` bit 0 and
+        //     `retry_pending_rc_sched_restores()` must keep runlist 0 disabled.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, -16) };
+        mock.with(|m| {
+            m.sched_disabled = 1;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
+        assert!(!eng.retry_pending_rc_sched_restores());
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+
+        // 9c. Persistently asserted RUNLIST_PREEMPT bit (`1 << 2`) exhausts polling, returns
+        //     false, and preserves an initially disabled scheduler state.
+        mock.with(|m| {
+            m.sched_disabled = 1 << 2;
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 1 << 2);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2294, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 1 << 2);
 
         // SAFETY: host-test-only GR reset mock cleanup serialized by `MockPraminGuard`.
         unsafe {
