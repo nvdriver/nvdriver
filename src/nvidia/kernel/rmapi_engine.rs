@@ -15484,14 +15484,20 @@ impl Engine for LiveEngine {
         if wait {
             if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
                 let st = self.gv100_wait_group_off(group & 0xfff, timeout_us);
-                let flush = self.flush_bus_checked();
-                if st != status::OK {
-                    return st;
+                // Only the video runlists report a flush that does not arrive. Other GV100 groups keep
+                // the unchecked flush, so their callers see the same result as before.
+                if matches!(self.tsg_runlist_of(group), Some(1..=5)) {
+                    let flush = self.flush_bus_checked();
+                    if st != status::OK {
+                        return st;
+                    }
+                    if let Err(flush_st) = flush {
+                        return flush_st;
+                    }
+                    return status::OK;
                 }
-                if let Err(flush_st) = flush {
-                    return flush_st;
-                }
-                return status::OK;
+                self.flush_bus();
+                return st;
             }
             if self.arch_mode.is_legacy_8b_runlist() {
                 let st = self.maxwell_wait_preempt(group, timeout_us);
@@ -23118,9 +23124,9 @@ mod tests {
         pool.clear_and_free();
     }
 
-    /// A preempt whose bus flush does not arrive reports the flush error: callers such as
-    /// stop_retired unbind on OK, and a group that left the GPU over an unproven bus must
-    /// not read as a completed preempt. A failed wait keeps its own error.
+    /// On a video runlist a preempt whose bus flush does not arrive reports the flush error: callers
+    /// such as stop_retired unbind on OK, and a group that left the GPU over an unproven bus must
+    /// not read as a completed preempt. A failed wait keeps its own error. A GR group keeps OK.
     #[test]
     fn gv100_video_preempt_reports_a_flush_that_does_not_arrive() {
         let mock = MockPraminGuard::install();
@@ -23140,6 +23146,12 @@ mod tests {
         set_reg(engine, 0);
         // With the flush arriving again, the same preempt completes.
         assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), status::OK);
+        // A GR group (runlist 0) keeps the unchecked flush: the same failing flush still reports OK.
+        let gr_group = 0x30;
+        assert!(pool.engines[0].tracked_tsgs.push(TsgTrack { tsg_id: gr_group, runlist: 0 }).is_some());
+        mock.with(|m| m.fail_bus_flush_after = Some(m.bus_flushes));
+        assert_eq!(pool.preempt_group(TSG_GPU, gr_group, true, None), status::OK);
+        mock.with(|m| m.fail_bus_flush_after = None);
         pool.clear_and_free();
     }
 
