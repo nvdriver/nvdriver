@@ -196,7 +196,8 @@ uncorrected DRAM ECC counts.
 
 The HBM2, thermal, VRAM and counter modes require an nvdriver binding on a verified
 PCIe GV100 board, either Quadro GV100 (`10de:1dba`) or Tesla V100 PCIe 16 GiB (`10de:1db4`).
-They exclude SXM2 (`10de:1db6`) and GSP-RM profiles. These modes require
+They exclude Tesla V100 PCIe 32 GB (`10de:1db6`), Tesla V100 SXM2 (`10de:1db1` and `10de:1db5`)
+and GSP-RM profiles. These modes require
 `power/runtime_status` to be `active` and discard samples across binding or resume changes.
 Check each [v1 sample](../tests/offline/fixtures/nvdriver_status_v1.md) even on exit 0.
 A measured zero is valid. Gaps carry `value: null` and a `state` such as `unavailable` for `ENODATA`.
