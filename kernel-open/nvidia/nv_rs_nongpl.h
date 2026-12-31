@@ -25,6 +25,14 @@ static inline bool nv_rs_mod_delayed_work(struct workqueue_struct *wq,
     return queue_delayed_work(wq, dwork, delay);
 }
 
+/* Monotonic (CLOCK_MONOTONIC) coarse nanoseconds via EXPORT_SYMBOL ktime_get_coarse_ts64(). */
+static inline u64 nv_rs_ktime_coarse_ns(void)
+{
+    struct timespec64 ts;
+    ktime_get_coarse_ts64(&ts);
+    return (u64)ts.tv_sec * NSEC_PER_SEC + (u64)ts.tv_nsec;
+}
+
 /* Monotonic raw nanoseconds via EXPORT_SYMBOL ktime_get_raw_ts64(). */
 static inline u64 nv_rs_ktime_raw_ns(void)
 {
@@ -124,6 +132,7 @@ static inline bool nv_rs_pci_is_boot_vga(struct pci_dev *pdev)
 #else /* Host test fixtures (non-KBUILD_MODNAME) delegate to mock kernel APIs. */
 
 #define nv_rs_mod_delayed_work(wq, dwork, delay) mod_delayed_work((wq), (dwork), (delay))
+#define nv_rs_ktime_coarse_ns() ktime_get_ns()
 #define nv_rs_ktime_raw_ns() ktime_get_raw_ns()
 #define nv_rs_ktime_real_ns() ktime_get_real_ns()
 #define nv_rs_dev_get(dev) get_device(dev)
