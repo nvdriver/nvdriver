@@ -3747,8 +3747,8 @@ fn run_runtime_engines(
                                     let cur_hbm_activity_epoch =
                                         crate::rmapi_node::hbm_activity_epoch(this_gpu_id);
                                     let hbm_activity_seen =
-                                        cur_activity_epoch != tick_aux.last_hbm_activity_epoch;
-                                    tick_aux.last_hbm_activity_epoch = cur_activity_epoch;
+                                        cur_hbm_activity_epoch != tick_aux.last_hbm_activity_epoch;
+                                    tick_aux.last_hbm_activity_epoch = cur_hbm_activity_epoch;
                                     report_hbm_ecc_backoff(
                                         regs,
                                         hbm_ecc,

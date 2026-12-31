@@ -85,7 +85,7 @@ void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc);
 /*FUNCS*/
 struct req { u32 c[4]; int rc; bool done; };
 static struct nv_rs_pci g_pci = { 1 }; static struct task_struct g_worker = { 1 }; static struct nv_rs_gpu_owner g_owner;
-static int H(u32 a, u32 b, u32 c, u32 d) { return nv_rs_runtime_request_hshub_update(&g_pci, a, b, c, d); }
+static int H(u32 a, u32 b, u32 c, u32 d) { return nv_rs_runtime_request_hshub_update(&g_pci, a, b, c, d, (u32)g_owner.runtime_hshub_done_seq); }
 static int PW(void) { return nv_rs_runtime_park_wait(&g_pci); }
 static void HC(int rc) { nv_rs_runtime_hshub_complete(&g_pci, rc); }
 static void GA(u32 *o) { nv_rs_runtime_hshub_get_args(&g_pci, o); }

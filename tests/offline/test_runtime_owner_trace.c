@@ -420,7 +420,7 @@ static void check_late_requests(struct nv_rs_pci *pci)
     assert(owner.runtime_stop_req && !owner.runtime_gr_reset_state);
     assert(!owner.runtime_gr_reset_spin && !owner.runtime_gr_reset_lock);
     owner.runtime_stop_req = false;
-    assert(nv_rs_runtime_request_hshub_update(pci, 1, 2, 3, 4) == -ENODEV);
+    assert(nv_rs_runtime_request_hshub_update(pci, 1, 2, 3, 4, 0) == -ENODEV);
     assert(owner.runtime_stop_req && !owner.runtime_hshub_pending_seq &&
            !owner.runtime_gr_reset_spin && !owner.runtime_hshub_lock);
     late_stop = false;

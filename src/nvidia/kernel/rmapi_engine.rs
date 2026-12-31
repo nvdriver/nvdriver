@@ -144,6 +144,7 @@ unsafe extern "C" {
         cfg1: u32,
         cfg2: u32,
         cfg6: u32,
+        expected_seq: u32,
     ) -> i32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_nvlink_link_log(
@@ -16999,12 +17000,7 @@ fn runtime_request_hshub_update(
     if let Some(rc) = tests::mock_runtime_request_hshub_update(seq) {
         return rc;
     }
-    // The owner-side request has no expected-sequence argument: refuse it here when a
-    // completed worker update superseded the snapshot the payload was built from.
-    if runtime_hshub_seq(pci) != seq {
-        return RUNTIME_HSHUB_RC_STALE_SNAPSHOT;
-    }
-    unsafe { nv_rs_runtime_request_hshub_update(pci, c0, c1, c2, c6) }
+    unsafe { nv_rs_runtime_request_hshub_update(pci, c0, c1, c2, c6, seq) }
 }
 
 /// Runtime HSHUB request results that mean the parked runtime worker may still own or
