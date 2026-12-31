@@ -184,7 +184,14 @@ impl SavedRegs {
 /// Records each register's original value before the provider's first write
 /// to it, the way `apply_gm107_cg` (#2999) does, so teardown can restore the
 /// bus unit to the state it found. A register whose baseline cannot be
-/// recorded is left untouched and counted as skipped, never written.
+/// recorded is left untouched and counted as skipped, never written (stock
+/// divergence SD-5201c).
+///
+/// This is not a second copy of `apply_entry` in `gm107_clock_gating` (#2999):
+/// that walks gm107 table rows with its own counters, while this wraps the
+/// `RegisterIo` the load path drives, so each write the loader makes is saved
+/// without the loader knowing. The baseline read before each write is a
+/// divergence from stock, which reads nothing (stock divergence SD-5201).
 struct SavingIo<'a, R> {
     inner: &'a mut R,
     saved: &'a mut SavedRegs,
@@ -199,6 +206,7 @@ impl<R: RegisterIo> RegisterIo for SavingIo<'_, R> {
             self.saved.skipped = self.saved.skipped.saturating_add(1);
             return Ok(());
         }
+        // Baseline read before the write (stock divergence SD-5201).
         let orig = match self.inner.read32(offset) {
             Ok(orig) => orig,
             Err(_) => {
@@ -514,7 +522,9 @@ impl<R: RegisterIo> bus_stage::LoadServices for ObjbusLoad<'_, R> {
         Err(NvStatus::NOT_SUPPORTED)
     }
     /// _nv036619rm, `os_is_vgx_hyper`: an OS-level vGPU-host check with no
-    /// BAR0 access. False on the bare-metal board the trace came from.
+    /// BAR0 access. False on the bare-metal board the trace came from. Stock
+    /// answers from the host OS; this provider always answers false (stock
+    /// divergence SD-5201d).
     fn nv036619(&mut self) -> Result<bool, NvStatus> {
         Ok(false)
     }
