@@ -121,7 +121,11 @@ static DECLARE_WAIT_QUEUE_HEAD(psr_idle_wq);
 #endif
 
 static void nv_rs_acpi_psr_work_fn(struct work_struct *work);
+#ifdef KBUILD_MODNAME
 static DECLARE_DELAYED_WORK(psr_work, nv_rs_acpi_psr_work_fn);
+#else
+static DECLARE_WORK(psr_work, nv_rs_acpi_psr_work_fn);
+#endif
 static void nv_rs_acpi_psr_retry_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(psr_retry_work, nv_rs_acpi_psr_retry_fn);
 
@@ -558,7 +562,11 @@ static void nv_rs_acpi_psr_notify(acpi_handle handle, u32 event_type, void *data
         return;
     if (event_type == NV_RS_ACPI_POWER_SOURCE_CHANGE ||
         event_type == NV_RS_ACPI_POWER_SOURCE_BUS_CHANGE) {
+#ifdef KBUILD_MODNAME
         queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_work, 0);
+#else
+        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_work);
+#endif
     }
 }
 
@@ -665,7 +673,11 @@ void nv_rs_acpi_power_exit(void)
                                    nv_rs_acpi_psr_notify);
         WRITE_ONCE(psr_handler_installed, false);
     }
+#ifdef KBUILD_MODNAME
     cancel_delayed_work_sync(&psr_work);
+#else
+    cancel_work_sync(&psr_work);
+#endif
     cancel_delayed_work_sync(&psr_retry_work);
     WRITE_ONCE(psr_device_handle, NULL);
 }
@@ -766,8 +778,8 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
 #ifdef KBUILD_MODNAME
     wait_event(psr_idle_wq, atomic_read(&psr_in_flight) == 0);
 #else
-    flush_delayed_work(&psr_work);
-    flush_delayed_work(&psr_retry_work);
+    flush_work(&psr_work);
+    flush_work(&psr_retry_work.work);
 #endif
 
     mutex_lock(&acpi_slots_lock);
