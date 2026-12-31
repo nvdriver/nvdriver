@@ -243,18 +243,37 @@ fn aux_transact(
     write_data: &[u8],
     read_out: &mut [u8],
 ) -> Result<u32, NvStatus> {
-    aux_acquire(io, b)?;
-    let res = aux_request(io, b, cmd, addr, len, write_data, read_out);
-    let rel = aux_release(io, b);
-    match res {
-        Ok(stat) => {
-            rel?;
-            Ok(stat)
-        }
-        Err(err) => Err(err),
-    }
+    aux_transact_tracked(io, b, cmd, addr, len, write_data, read_out).0
 }
 
+/// Like [`aux_transact`], also returning whether `TRANSACTREQ` was actually written
+/// (so callers know whether an I2C-over-AUX MOT transaction may have reached the bus).
+fn aux_transact_tracked(
+    io: &mut impl RegisterIo,
+    b: u32,
+    cmd: u8,
+    addr: u32,
+    len: usize,
+    write_data: &[u8],
+    read_out: &mut [u8],
+) -> (Result<u32, NvStatus>, bool) {
+    if let Err(err) = aux_acquire(io, b) {
+        return (Err(err), false);
+    }
+    let mut submitted = false;
+    let res = aux_request(io, b, cmd, addr, len, write_data, read_out, &mut submitted);
+    let rel = aux_release(io, b);
+    let out = match res {
+        Ok(stat) => match rel {
+            Ok(()) => Ok(stat),
+            Err(err) => Err(err),
+        },
+        Err(err) => Err(err),
+    };
+    (out, submitted)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn aux_request(
     io: &mut impl RegisterIo,
     b: u32,
@@ -263,6 +282,7 @@ fn aux_request(
     len: usize,
     write_data: &[u8],
     read_out: &mut [u8],
+    submitted: &mut bool,
 ) -> Result<u32, NvStatus> {
     if !write_data.is_empty() {
         let mut idx = 0usize;
@@ -285,6 +305,7 @@ fn aux_request(
     let ctrl = owned | ((u32::from(cmd) & 0xf) << 12) | len_bits;
     io.write32(b + GK104_AUX_CTL, ctrl | GK104_AUX_CTL_RESET)?;
     io.write32(b + GK104_AUX_CTL, ctrl)?;
+    *submitted = true;
     io.write32(b + GK104_AUX_CTL, ctrl | GK104_AUX_CTL_TRANSACTREQ)?;
 
     let mut done = false;
@@ -314,8 +335,8 @@ fn aux_request(
             // Payload words are raw monitor EDID/DPCD bytes and may legitimately
             // match `0xffff_ffff` or `0xbad?_????`, so do not PRI-filter `DATA_IN`.
             let w = io.read32(b + GK104_AUX_DATA_IN_0 + (idx as u32))?;
-            // `le` has no store for a partial trailing word; `copy` stops at the end.
-            le::idx::copy(&mut read_out[idx..recv], &w.to_le_bytes());
+            let bytes = [w as u8, (w >> 8) as u8, (w >> 16) as u8, (w >> 24) as u8];
+            le::idx::copy(&mut read_out[idx..recv], &bytes);
             idx += 4;
         }
     }
@@ -325,8 +346,58 @@ fn aux_request(
 
 /// Repeats an AUX transaction up to `attempts` times on non-ACK replies (NACK/DEFER),
 /// sleeping [`GK104_AUX_DEFER_DELAY_US`] (400 µs) between retries, while propagating
-/// hard transport/PRI/timeout errors immediately. Returns the ACK `AUX_STAT` word.
+/// hard transport/PRI/timeout errors immediately. Returns `(result, submitted)`.
 /// `retry` is `(attempts, delay_us)`.
+fn aux_xfer_ack_retry_tracked(
+    io: &mut impl RegisterIo,
+    port: u8,
+    cmd: u8,
+    addr: u32,
+    write_data: &[u8],
+    read_out: &mut [u8],
+    retry: (usize, &mut impl FnMut(u32)),
+) -> (Result<u32, NvStatus>, bool) {
+    let b = match aux_base_checked(port) {
+        Ok(b) => b,
+        Err(err) => return (Err(err), false),
+    };
+    let both_empty = write_data.is_empty() && read_out.is_empty();
+    let both_non_empty = !write_data.is_empty() && !read_out.is_empty();
+    let is_write = !write_data.is_empty();
+    if addr >= (1 << 20)
+        || write_data.len() > 16
+        || read_out.len() > 16
+        || both_empty
+        || both_non_empty
+        || !aux_cmd_matches_direction(cmd, is_write)
+    {
+        return (Err(NvStatus::INVALID_ARGUMENT), false);
+    }
+    let len = if is_write {
+        write_data.len()
+    } else {
+        read_out.len()
+    };
+    let (attempts, delay_us) = retry;
+    let mut ever_submitted = false;
+    for attempt in 0..attempts {
+        let (res, submitted) = aux_transact_tracked(io, b, cmd, addr, len, write_data, read_out);
+        ever_submitted |= submitted;
+        match res {
+            Ok(stat) if (stat & GK104_AUX_STAT_REPLY_MASK) == GK104_AUX_STAT_REPLY_ACK => {
+                return (Ok(stat), ever_submitted);
+            }
+            Ok(_) => {
+                if attempt + 1 < attempts {
+                    delay_us(GK104_AUX_DEFER_DELAY_US);
+                }
+            }
+            Err(err) => return (Err(err), ever_submitted),
+        }
+    }
+    (Err(INVALID_DATA), ever_submitted)
+}
+
 fn aux_xfer_ack_retry(
     io: &mut impl RegisterIo,
     port: u8,
@@ -336,17 +407,7 @@ fn aux_xfer_ack_retry(
     read_out: &mut [u8],
     retry: (usize, &mut impl FnMut(u32)),
 ) -> Result<u32, NvStatus> {
-    let (attempts, delay_us) = retry;
-    for attempt in 0..attempts {
-        let stat = aux_xfer(io, port, cmd, addr, write_data, read_out)?;
-        if (stat & GK104_AUX_STAT_REPLY_MASK) == GK104_AUX_STAT_REPLY_ACK {
-            return Ok(stat);
-        }
-        if attempt + 1 < attempts {
-            delay_us(GK104_AUX_DEFER_DELAY_US);
-        }
-    }
-    Err(INVALID_DATA)
+    aux_xfer_ack_retry_tracked(io, port, cmd, addr, write_data, read_out, retry).0
 }
 
 /// Reads up to `out.len()` (`1..=16`) bytes of DPCD register space on Kepler AUX `port`,
@@ -411,17 +472,14 @@ fn read_edid_block_body(
     const MAX_ZERO_READS: usize = 16;
     let mut off = 0usize;
     let mut zero_reads = 0usize;
+    // Keep MOT=1 across the entire data loop so a short ACK on the final chunk
+    // cannot prematurely STOP the I2C transaction and lose the EEPROM offset.
     while off < 128 {
         let want = (128 - off).min(16);
-        let cmd = if off + want == 128 {
-            DP_AUX_CMD_I2C_READ
-        } else {
-            DP_AUX_CMD_I2C_READ_MOT
-        };
         let stat = aux_xfer_ack_retry(
             io,
             port,
-            cmd,
+            DP_AUX_CMD_I2C_READ_MOT,
             0x50,
             &[],
             &mut block[off..off + want],
@@ -449,7 +507,7 @@ fn read_edid_block(
     block: &mut [u8; 128],
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
-    let opened = aux_xfer_ack_retry(
+    let (opened, submitted) = aux_xfer_ack_retry_tracked(
         io,
         port,
         DP_AUX_CMD_I2C_WRITE_MOT,
@@ -458,14 +516,16 @@ fn read_edid_block(
         &mut [],
         (16, &mut *delay_us),
     );
-    // BUSY_RETRY means the opening write never acquired the channel, so no MOT
-    // transaction is open and a STOP would end another owner's transaction.
-    let never_acquired = opened == Err(BUSY_RETRY);
     let res = opened.and_then(|_| read_edid_block_body(io, port, block, delay_us));
-    if res.is_err() && !never_acquired {
-        // Best-effort I2C STOP (MOT=0 address-only) so the sink is not left
-        // mid-transaction; preserve the original error regardless of cleanup.
-        crate::discard::status(aux_i2c_stop(io, port, 0x50));
+    if submitted {
+        // Always terminate an open MOT transaction with an address-only I2C STOP:
+        // on success propagate a STOP error; on failure preserve the original error.
+        let stop = aux_i2c_stop(io, port, 0x50);
+        if res.is_ok() {
+            stop?;
+        } else {
+            crate::discard::status(stop);
+        }
     }
     res
 }
@@ -550,19 +610,30 @@ const fn edid_checksum(block: &[u8]) -> u8 {
 // 4. Kepler EVO head vblank IRQ & engine quiesce helpers
 // ---------------------------------------------------------------------------
 
-/// Reads and clears any pending EVO head vblank interrupt bits (`0x6100bc + head * 0x800`).
-/// Returns the 4-bit mask of heads whose vblank fired.
+/// Reads all 4 EVO head vblank interrupt status registers (`0x6100bc + head * 0x800`)
+/// first, then acknowledges pending heads W1C. Reading all heads before writing ensures
+/// a PRI fault on a later head never discards an already-cleared vblank; if a W1C write
+/// fails after earlier heads were acknowledged, returns the already-acknowledged mask.
 pub fn service_evo_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus> {
-    let mut fired = 0u8;
+    let mut pending = 0u8;
     for h in 0..EVO_MAX_HEADS {
         let reg = NV_PDISP_DSI_RM_INTR_HEAD_BASE + h * NV_PDISP_HEAD_STRIDE;
         let stat = read32_checked(io, reg)?;
         if (stat & PDISP_INTR_HEAD_VBLANK) != 0 {
-            io.write32(reg, PDISP_INTR_HEAD_VBLANK)?;
-            fired |= 1u8 << h;
+            pending |= 1u8 << h;
         }
     }
-    Ok(fired)
+    let mut acked = 0u8;
+    for h in 0..EVO_MAX_HEADS {
+        if (pending & (1u8 << h)) != 0 {
+            let reg = NV_PDISP_DSI_RM_INTR_HEAD_BASE + h * NV_PDISP_HEAD_STRIDE;
+            if let Err(err) = io.write32(reg, PDISP_INTR_HEAD_VBLANK) {
+                return if acked != 0 { Ok(acked) } else { Err(err) };
+            }
+            acked |= 1u8 << h;
+        }
+    }
+    Ok(acked)
 }
 
 /// Arms or disarms EVO head vblank interrupt generation on `head` (`0..4`).
@@ -647,6 +718,7 @@ mod tests {
         pending: u32,
         ctl: u32,
         stuck: bool,
+        fail_write_at: Option<u32>,
         writes: [(u32, u32); 12],
         count: usize,
     }
@@ -660,6 +732,7 @@ mod tests {
                 pending,
                 ctl,
                 stuck: false,
+                fail_write_at: None,
                 writes: [(0, 0); 12],
                 count: 0,
             }
@@ -685,6 +758,9 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if self.fail_write_at == Some(offset) {
+                return Err(NvStatus(0x59));
+            }
             self.writes[self.count] = (offset, value);
             self.count += 1;
             if offset == NV_PDISP_CHNCTL_CORE {
@@ -753,6 +829,21 @@ mod tests {
         assert_eq!(service_evo_vblank_irqs(&mut io), Ok(0b0101));
         assert_eq!(&io.writes[..io.count], [(0x0061_00bc, 1), (0x0061_10bc, 1)]);
 
+        // PRI fault on head 1 read must not acknowledge head 0 before failing.
+        let mut io = MockPdisp::new(0, 0, 0, 0);
+        io.head_stat[0] = PDISP_INTR_HEAD_VBLANK;
+        io.head_stat[1] = 0xbadf_1100;
+        assert_eq!(service_evo_vblank_irqs(&mut io), Err(INVALID_STATE));
+        assert_eq!(io.count, 0);
+
+        // Write fault on head 2 after head 0 was already W1C-cleared preserves head 0.
+        let mut io = MockPdisp::new(0, 0, 0, 0);
+        io.head_stat[0] = PDISP_INTR_HEAD_VBLANK;
+        io.head_stat[2] = PDISP_INTR_HEAD_VBLANK;
+        io.fail_write_at = Some(0x0061_10bc);
+        assert_eq!(service_evo_vblank_irqs(&mut io), Ok(0b0001));
+        assert_eq!(&io.writes[..io.count], [(0x0061_00bc, 1)]);
+
         let mut io = MockPdisp::new(0, 0, 0, 0);
         assert_eq!(
             set_evo_head_vblank_irq(&mut io, 4, true),
@@ -772,6 +863,7 @@ mod tests {
     struct MockGk104Aux {
         edid: [u8; 256],
         edid_off: usize,
+        i2c_open: bool,
         dpcd_addr: u32,
         last_cmd: u8,
         last_address_only: bool,
@@ -804,6 +896,7 @@ mod tests {
             Self {
                 edid,
                 edid_off: 0,
+                i2c_open: false,
                 dpcd_addr: 0,
                 last_cmd: 0,
                 last_address_only: false,
@@ -910,15 +1003,24 @@ mod tests {
                     self.last_cmd = ((value >> 12) & 0xf) as u8;
                     self.last_address_only = (value & GK104_AUX_CTL_ADDRESS_ONLY) != 0;
                     if self.last_address_only {
+                        if self.last_cmd == DP_AUX_CMD_I2C_READ {
+                            self.i2c_open = false;
+                        }
                         self.last_recv = 0;
                         return Ok(());
                     }
                     let req_len = ((value & 0xf) + 1) as usize;
                     let recv = self.short_read_len.map_or(req_len, |n| n.min(req_len));
                     self.last_recv = recv as u32;
-                    if self.last_cmd == DP_AUX_CMD_I2C_READ_MOT
+                    if self.last_cmd == DP_AUX_CMD_I2C_WRITE_MOT {
+                        self.i2c_open = true;
+                    } else if self.last_cmd == DP_AUX_CMD_I2C_READ_MOT
                         || self.last_cmd == DP_AUX_CMD_I2C_READ
                     {
+                        if !self.i2c_open {
+                            // A premature STOP resets the EEPROM cursor to 0.
+                            self.edid_off = 0;
+                        }
                         let mut tmp = [0u8; 16];
                         let avail = (256usize.saturating_sub(self.edid_off)).min(recv);
                         le::idx::copy(&mut tmp[..avail], &self.edid[self.edid_off..]);
@@ -926,6 +1028,9 @@ mod tests {
                             *word = le::idx::u32(&tmp, i * 4);
                         }
                         self.edid_off = (self.edid_off + avail).min(256);
+                        if self.last_cmd == DP_AUX_CMD_I2C_READ {
+                            self.i2c_open = false;
+                        }
                     } else if self.last_cmd == DP_AUX_CMD_NATIVE_READ {
                         self.data_in[0] = if self.dpcd_addr == 0 {
                             // Payload of 0xffff_ffff must not trigger PRI filtering.
@@ -1071,6 +1176,9 @@ mod tests {
         let mut delays = 0u32;
         let n = aux_read_edid(&mut regs, 1, &mut out, |us| delays += us).expect("EDID read");
         assert_eq!(n, 256);
+        assert_eq!(out, edid);
+        assert!(!regs.i2c_open);
+        assert!(regs.last_address_only);
         assert_eq!(delays, 0);
         assert_eq!(regs.spare, 0);
         assert_eq!(regs.padctl & 3, 2); // AUX mode + RX enable
@@ -1229,6 +1337,18 @@ mod tests {
             regs.ctl_read,
             GK104_AUX_CTL_OWN_REQUEST | GK104_AUX_CTL_OWN_REPLY
         );
+        assert_eq!(untouched, [0x5a; 256]);
+
+        // A BAR0/PRI error during the initial CTL idle check never acquired or
+        // submitted MOT, so it must NOT issue an unsolicited I2C STOP either.
+        let mut regs = MockGk104Aux::new(make_test_edid(false));
+        regs.fail_ctl_read_at = Some(1);
+        assert_eq!(
+            aux_read_edid(&mut regs, 1, &mut untouched, |_| {}),
+            Err(NvStatus(0x59))
+        );
+        assert_eq!(regs.ctl_writes, 0);
+        assert_eq!(regs.ctl_attempts, 0);
         assert_eq!(untouched, [0x5a; 256]);
     }
 }
