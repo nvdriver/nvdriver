@@ -10022,12 +10022,48 @@ impl LiveEngine {
             .map_or(true, |v| is_pri_fault_word(v) || (v & 0x0020_0000) != 0)
     }
 
+    /// Returns `true` when either the engine's cached servicer or the live IRQ context
+    /// currently has any storm-quarantined stall source (`stuck_mask != 0`, e.g.
+    /// `PMC_BIT_PGRAPH = 0x1000` after a faulting/wedged GR0).
+    #[cfg(not(nv_rs_edu_guest))]
+    fn has_quarantined_irq(&self) -> bool {
+        self.irq_servicer.stuck_mask != 0
+            || self
+                .live_irq_ctx()
+                .is_some_and(|ctx| ctx.load_servicer().stuck_mask != 0)
+    }
+
+    /// Schedules a post-GR0-reset `refresh_pgraph_irq_servicer` pass on the deferred RC
+    /// worker when any stall IRQ source is storm-quarantined, so a successful GR0 reset
+    /// un-quarantines `stuck_mask` outside `&mut LiveEngine`.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn request_irq_refresh_if_quarantined(&self) {
+        if !self.has_quarantined_irq() || self.gpu_id == 0 || self.pci.is_null() {
+            return;
+        }
+        mark_irq_rearm_after_gr_reset(self.gpu_id, self.pci);
+        if is_gr_reset_in_flight(self.pci) {
+            if !is_gr_reset_in_flight(self.pci) {
+                notify_gr_reset_complete(self.pci);
+            }
+            return;
+        }
+        request_pgraph_rc_poll(self.gpu_id, None);
+    }
+
     /// Keeps the journaled runlist-0 `SCHED_DISABLE` hold across an asynchronous runtime
     /// GR0 reset and arranges immediate post-reset wakeup + background reclaim retry.
+    /// If any stall IRQ source is currently storm-quarantined (`stuck_mask != 0`), also
+    /// arms `GR_RESET_DEFER_IRQ_REARM` so post-reset completion refreshes and un-quarantines
+    /// the servicer.
     fn defer_sched_restore_after_gr_reset(&self) {
         #[cfg(not(nv_rs_edu_guest))]
         {
-            mark_poll_after_gr_reset(self.gpu_id, self.pci);
+            if self.has_quarantined_irq() {
+                mark_irq_rearm_after_gr_reset(self.gpu_id, self.pci);
+            } else {
+                mark_poll_after_gr_reset(self.gpu_id, self.pci);
+            }
             if !is_gr_reset_in_flight(self.pci) {
                 notify_gr_reset_complete(self.pci);
             }
@@ -10140,6 +10176,10 @@ impl LiveEngine {
             self.clear_pfifo_pbdma_intrs();
             let bus_ok = self.flush_bus_checked().is_ok();
             let restored = self.restore_runlist_after_rc(0, orig_disabled);
+            #[cfg(not(nv_rs_edu_guest))]
+            if pgraph_cleared && bus_ok {
+                self.request_irq_refresh_if_quarantined();
+            }
             let preempt = self.rd32(TSG_PREEMPT_REG);
             let eng_rl = self.rd32(0x2284);
             return restored
@@ -45358,5 +45398,83 @@ mod tests {
             assert_eq!(Engine::mmu_v1_chip(&engine, 0), want_chip, "{mode:?}");
             assert_eq!(Engine::max_subcontexts(&engine, 0), want_limit, "{mode:?}");
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn preempt_timeout_gr_reset_schedules_irq_unquarantine_only_when_quarantined() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x7901;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.irq_ctx_slot = 0;
+
+        clear_gr_reset_deferred(eng.gpu_id);
+        POLL_REQUESTS.with_borrow_mut(|v| v.clear());
+        // SAFETY: host test resets mock GR0 reset hook state serialized by MockPraminGuard.
+        unsafe {
+            nv_rs_test_gr_reset_set_in_flight(false);
+            nv_rs_test_gr_reset_arm(true, 0);
+        }
+
+        // Case 1: Async deferral without quarantined IRQ sets poll only (no IRQ rearm).
+        eng.irq_servicer.stuck_mask = 0;
+        if let Some(ctx) = eng.live_irq_ctx() {
+            ctx.stuck_mask.store(0, Ordering::Release);
+        }
+        // SAFETY: simulate in-flight GR0 reset.
+        unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
+        eng.defer_sched_restore_after_gr_reset();
+        assert!(!take_irq_rearm_after_gr_reset(eng.gpu_id));
+
+        // Case 2: Async deferral with PGRAPH storm-quarantined (`stuck_mask = 0x1000`)
+        // arms `GR_RESET_DEFER_IRQ_REARM` so post-reset completion un-quarantines PGRAPH.
+        eng.irq_servicer.stuck_mask = PMC_BIT_PGRAPH;
+        eng.defer_sched_restore_after_gr_reset();
+        assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+        // SAFETY: restore non-in-flight state.
+        unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+
+        // Case 3: Synchronous GR0 reset in `rc_recover_preempt_timeout_local` with no
+        // quarantine does NOT schedule a spurious IRQ refresh poll.
+        clear_gr_reset_deferred(eng.gpu_id);
+        POLL_REQUESTS.with_borrow_mut(|v| v.clear());
+        eng.irq_servicer.stuck_mask = 0;
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x0040_9b00, 0x8000_0001);
+            m.plain_regs.insert(0x0040_0700, 1);
+            m.plain_regs.insert(0x0040_0100, 0);
+            m.plain_regs.insert(0x0000_2640, 0);
+            m.plain_regs.insert(0x0000_2284, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+        });
+        assert!(eng.rc_recover_preempt_timeout_local(0, true, None));
+        assert!(!take_irq_rearm_after_gr_reset(eng.gpu_id));
+        assert!(POLL_REQUESTS.with_borrow(|v| v.is_empty()));
+
+        // Case 4: Synchronous GR0 reset with `LiveIrqContext::stuck_mask = PMC_BIT_PGRAPH`
+        // (even if cached `eng.irq_servicer.stuck_mask` is still 0) arms IRQ rearm and
+        // schedules an immediate RC poll so the worker runs `refresh_pgraph_irq_servicer`.
+        clear_gr_reset_deferred(eng.gpu_id);
+        POLL_REQUESTS.with_borrow_mut(|v| v.clear());
+        if let Some(ctx) = eng.live_irq_ctx() {
+            ctx.stuck_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
+        }
+        assert!(eng.rc_recover_preempt_timeout_local(0, true, None));
+        assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+        assert_eq!(POLL_REQUESTS.with_borrow(|v| v.clone()), vec![eng.gpu_id]);
+
+        // Cleanup shared static test slot state.
+        if let Some(ctx) = eng.live_irq_ctx() {
+            ctx.stuck_mask.store(0, Ordering::Release);
+        }
+        // SAFETY: disarm mock GR0 reset hook.
+        unsafe { nv_rs_test_gr_reset_arm(false, 0) };
+        clear_gr_reset_deferred(eng.gpu_id);
+        POLL_REQUESTS.with_borrow_mut(|v| v.clear());
+        eng.pci = core::ptr::null_mut();
     }
 }
