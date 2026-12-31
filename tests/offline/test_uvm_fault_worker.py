@@ -74,7 +74,14 @@ static bool in_worker;
 static char xid[256], note[256];
 #define pr_err(...) snprintf(xid, sizeof(xid), __VA_ARGS__)
 #define pr_info_ratelimited(...) snprintf(note, sizeof(note), __VA_ARGS__)
-static bool nv_rs_rmapi_node_trylock(void) { return node_locked = true; }
+static u32 rmapi_tries, fail_rmapi_try;
+static bool nv_rs_rmapi_node_trylock(void)
+{
+    assert(!node_locked);
+    if (++rmapi_tries == fail_rmapi_try)
+        return false;
+    return node_locked = true;
+}
 static void nv_rs_rmapi_node_unlock(void) { node_locked = false; }
 /* Cancelled faults of stock's rings, and whether their recovery asks to come again. */
 static u32 cancels, delivered;
@@ -233,6 +240,29 @@ int main(void)
     busy = false;
     tick();
     assert(!queued && !cancels && !nv_rs_uvm_fault_poll_active);
+
+    /* An IRQ pass leaves a second ready cancellation after hardware polling stops.
+     * A competing RM caller takes the node lock between the worker's passes. */
+    u32 before = delivered;
+    pending_replay = false;
+    cancels = 2;
+    fail_rmapi_try = rmapi_tries + 2;
+    nv_rs_uvm_fault_poll_start();
+    tick();
+    assert(delivered == before + 1 && cancels == 1);
+    assert(queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_CANCEL);
+    tick();
+    assert(delivered == before + 2 && !cancels && !queued && !nv_rs_uvm_fault_poll_active);
+
+    /* A pass that did not deliver a cancellation still checks the queue. */
+    nv_rs_uvm_fault_poll_r620(true);
+    cancels = 1;
+    tick();
+    assert(delivered == before + 2 && queued && cancels == 1);
+    assert(nv_rs_uvm_fault_poll_active == (NV_RS_UVM_FAULT_POLL_R620 | NV_RS_UVM_FAULT_POLL_CANCEL));
+    nv_rs_uvm_fault_poll_r620(false);
+    tick();
+    assert(delivered == before + 3 && !cancels && !queued && !nv_rs_uvm_fault_poll_active);
     return 0;
 }
 """

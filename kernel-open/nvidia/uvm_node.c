@@ -422,8 +422,7 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
             bool stale = false, retry = false;
 
             mutex_lock(&nv_rs_uvm_fault_legacy_mutex);
-            /* a pass for the cancels or the pages of a take alone serves only them: every ring left is stock's, which
-             * it leaves alone */
+            /* Cancellation delivery and take backfill use the legacy service entry even when polling is idle. */
             legacy = (atomic_read(&nv_rs_uvm_fault_poll_active) &
                       (NV_RS_UVM_FAULT_POLL_LEGACY | NV_RS_UVM_FAULT_POLL_CANCEL |
                        NV_RS_UVM_FAULT_POLL_BACKFILL)) != 0;
@@ -449,16 +448,16 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
                 notified = nv_rs_rmapi_rc_recover_fault(cancelled_gpu_id, cancelled_inst_ptr,
                                                         31, true, &chid, &tsg_id, diag,
                                                         &stale, &retry);
-                if (retry) {
+                if (retry)
                     nv_rs_rmapi_requeue_replayable_cancelled(cancelled_gpu_id,
                                                              cancelled_inst_ptr,
                                                              cancelled_va);
-                    if (nv_rs_rmapi_has_ready_cancelled())
-                        atomic_or(NV_RS_UVM_FAULT_POLL_CANCEL, &nv_rs_uvm_fault_poll_active);
-                }
             }
-            if ((atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_CANCEL) &&
-                !nv_rs_rmapi_has_ready_cancelled())
+            /* The RM API node lock serializes the queue and cancellation wakeups. A drained hardware
+             * ring can already have dropped LEGACY while software cancellations still await delivery. */
+            if (nv_rs_rmapi_has_ready_cancelled())
+                atomic_or(NV_RS_UVM_FAULT_POLL_CANCEL, &nv_rs_uvm_fault_poll_active);
+            else if (atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_CANCEL)
                 atomic_andnot(NV_RS_UVM_FAULT_POLL_CANCEL, &nv_rs_uvm_fault_poll_active);
             if ((atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_BACKFILL) &&
                 !nv_rs_rmapi_owes_take_backfill())

@@ -996,7 +996,9 @@ impl LiveIrqContext {
     }
 
     fn hub_irq_available(&self) -> bool {
-        self.armed.load(Ordering::Acquire) && (self.healthy_active_mask() & PMC_BIT_HUB) != 0
+        self.armed.load(Ordering::Acquire)
+            && (self.healthy_active_mask() & PMC_BIT_HUB) != 0
+            && !self.hub_paused_for_capacity.load(Ordering::Acquire)
     }
 
     /// Caller holds state_lock. A clear gates the level notification until GET catches up.
@@ -37532,6 +37534,14 @@ mod tests {
         assert_eq!(pool.poll_replayable_faults(&mut RejectAllFaults), (None, false));
         assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(true));
         assert_eq!(mock_writes_to(u64::from(PFB_NISO_INTR_EN_SET)), [HUB_INTR_REPLAYABLE]);
+
+        // The capacity pause takes precedence while a healthy active mask is still visible.
+        irq.hub_paused_for_capacity.store(true, Ordering::Release);
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, true));
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(false));
+        irq.hub_paused_for_capacity.store(false, Ordering::Release);
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, false));
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(true));
 
         // A non-managed illegal address still wakes the worker and completes CANCEL_GLOBAL.
         submit(0, fatal_replayable_fault_packet(INST, 0x1000));

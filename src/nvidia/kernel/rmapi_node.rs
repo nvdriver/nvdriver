@@ -271,7 +271,6 @@ unsafe extern "C" {
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_rmapi_alloc_fails(fails: bool);
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_fast_nonstall_reset();
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_fast_nonstall_clear_posts();
@@ -14356,8 +14355,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_requeue_replayable_cancelled(
     }
 }
 
-/// Whether a cancelled replayable fault of any GPU still waits for its delivery: the fault worker
-/// asks before it drops that reason to run.
+/// Whether any GPU still has a ready cancellation. The fault worker uses this to update its cancellation reason.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock`, serializing all `LIVE_ENGINES` access.
