@@ -2479,7 +2479,9 @@ pub fn thermal_system_execute_v2_opt(temp_celsius: Option<i32>, params: &mut [u8
             }
             // Stock ctrl2080thermal.h: NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPERANDS
             // defines `NvS32 value`, so two's-complement `c as u32` preserves signed readings.
-            (0x1500, 0) if let Some(c) = temp_celsius => (16, c as u32),
+            (0x1500, 0) if temp_celsius.is_some() => {
+                (16, temp_celsius.map_or(0, |c| c as u32))
+            }
             _ => {
                 left = true;
                 continue;
