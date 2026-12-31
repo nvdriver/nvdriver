@@ -873,7 +873,9 @@ fn generate_floorsweep<I: Io>(io: &mut I, topo: &Gk104GrTopology) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use std::vec::Vec;
 
     struct MockBar0 {
         fecs_ready: bool,

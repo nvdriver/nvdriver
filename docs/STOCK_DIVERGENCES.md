@@ -6471,3 +6471,17 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a userspace client calls `NV2080_CTRL_CMD_PERF_BOOST` with `ACQUIRE_CUDA` and a finite `1..=3600` s duration and fails with `NV_ERR_NOT_SUPPORTED`.
 - **Code:** `src/nvidia/src/gpu/gp107_boost.rs` (`State::control`).
 - **Status:** open.
+
+---
+
+## Kepler PGRAPH and golden context
+
+### SD-5222: GK104 golden GR context clears `SM_ESR_REPORT_MASK` bit 2
+
+- **Stock:** `GK104_GRCTX_TPC` (`src/nvidia/src/gpu/gk104_gr_data.rs:544`, derived from MIT-licensed `nouveau` `nvkm/engine/gr/ctxgk104.c`) leaves `SM_ESR_REPORT_MASK` (`0x419eac`) at `0x1f8f` (bit 2 set) in the golden GR context image; unmodified R470 `libcuda` clears bit 2 (`0x4`) per context via `NV2080_CTRL_CMD_GPU_EXEC_REG_OPS`.
+- **nvdriver:** `gk104_gr::generate_golden_context` writes `SM_ESR_REPORT_GOLDEN` (`0x1f8b`, i.e., `0x1f8f & !0x4`, clearing `SM_ESR_REPORT_CUDA_CLEARS`) to `SM_ESR_REPORT_MASK` (`0x419eac`) before FECS saves the golden image, so every channel context inherits the cleared mask.
+- **Why:** Ensures GK104 CUDA channel contexts inherit the `SM_ESR_REPORT_MASK` value R470 `libcuda` expects without depending on per-context `NV2080_CTRL_CMD_GPU_EXEC_REG_OPS` patching.
+- **Stock's likely reason:** Guess: stock keeps the hardware default (`0x1f8f`) in the shared golden image so non-CUDA graphics or debugger contexts retain bit 2 reporting, while `libcuda` clears bit 2 per CUDA context through `EXEC_REG_OPS`.
+- **Suspect it when:** A non-CUDA graphics or debugging workload on GK104 expects `SM_ESR_REPORT_MASK` (`0x419eac`) bit 2 to be set by default on a fresh channel context, or a register check compares the initial context value against `0x1f8f`.
+- **Code:** `src/nvidia/src/gpu/gk104_gr.rs` (`SM_ESR_REPORT_MASK`, `SM_ESR_REPORT_CUDA_CLEARS`, `SM_ESR_REPORT_GOLDEN`, `generate_golden_context`, comments `stock divergence SD-5222`).
+- **Status:** open (module is currently offline and uncalled on `master`).
