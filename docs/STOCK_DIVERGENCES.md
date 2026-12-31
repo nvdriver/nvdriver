@@ -6471,3 +6471,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a userspace client calls `NV2080_CTRL_CMD_PERF_BOOST` with `ACQUIRE_CUDA` and a finite `1..=3600` s duration and fails with `NV_ERR_NOT_SUPPORTED`.
 - **Code:** `src/nvidia/src/gpu/gp107_boost.rs` (`State::control`).
 - **Status:** open.
+
+### SD-5225: Non-GPL fallbacks for DMA-BUF export/import, UVM memcg/mm_ref/class_device/sysfs hooks
+
+- **Stock:** 580.178.04 / OGKM builds with `MODULE_LICENSE("Dual MIT/GPL")` and links against `EXPORT_SYMBOL_GPL` `dma_buf_*`, `mmget_not_zero`/`__mmdrop`, `class_create`/`device_create`, `sysfs_create_link_nowarn`, and memcg fault charging helpers.
+- **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds gate those GPL-only hooks behind opt-in macros (`NV_RS_GPL_DMABUF`, `NV_RS_GPL_MM_REF`, `NV_RS_GPL_MEMCG`, `NV_RS_GPL_CLASS_DEVICE`, `NV_RS_GPL_SYSFS`) and fall back to non-GPL equivalents.
+- **Why:** Required for #5214 (`LicenseRef-MITNC-1.1` module licensing) so `nvidia_rs.ko` imports zero `EXPORT_SYMBOL_GPL` kernel symbols.
+- **Stock's likely reason:** Upstream Linux exports DMA-BUF, `mm_struct` lifecycle, `class_create`/`device_create`, and memcg helpers as `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
+- **Suspect it when:** Cross-process UVM MM initialization, DMA-BUF P2P export, memcg fault accounting, or `/dev/nvidia-uvm` class-device creation behaves differently on a default non-GPL build.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c`, `kernel-open/nvidia/dmabuf_p2p.h`, `kernel-open/nvidia/uvm_node.c` (`stock divergence SD-5225`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_*=1`).
