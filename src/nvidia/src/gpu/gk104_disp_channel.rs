@@ -542,7 +542,8 @@ mod tests {
         io.values.insert(NV_PDISP_OUTPUTS, 0x0000_0f03);
         io.values.insert(0x61_c000, 0xabcd);
         // Simulate VBIOS ownership handover.
-        io.values.insert(NV_PDISP_DSI_RM_INTR_SV, VBIOS_OWNS_DISPLAY);
+        io.values
+            .insert(NV_PDISP_DSI_RM_INTR_SV, VBIOS_OWNS_DISPLAY);
         io.values.insert(NV_PDISP_VBIOS_RELEASE, 0x3);
         init_display(&mut io, &instance).unwrap();
 
@@ -553,8 +554,12 @@ mod tests {
         assert_eq!(io.values[&0x61_6308], 0x10);
         assert_eq!(io.values[&(0x61_6308 + NV_PDISP_HEAD_STRIDE)], 0x10);
         // Heads 2..3 are absent and must not be touched.
-        assert!(!io.values.contains_key(&(0x61_6308 + 2 * NV_PDISP_HEAD_STRIDE)));
-        assert!(!io.values.contains_key(&(0x61_01b4 + 2 * NV_PDISP_HEAD_STRIDE)));
+        assert!(!io
+            .values
+            .contains_key(&(0x61_6308 + 2 * NV_PDISP_HEAD_STRIDE)));
+        assert!(!io
+            .values
+            .contains_key(&(0x61_01b4 + 2 * NV_PDISP_HEAD_STRIDE)));
         // Each present SOR was powered up.
         for sor in 0..4 {
             assert_eq!(io.values[&(0x61_c004 + sor * 0x800)], 1);
