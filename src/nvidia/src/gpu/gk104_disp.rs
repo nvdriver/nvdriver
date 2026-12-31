@@ -383,7 +383,15 @@ pub fn aux_dpcd_write(
 /// The channel is acquired first. If another owner holds it, `aux_acquire`
 /// returns `BUSY_RETRY` without writing, so no STOP is sent and no grant is released.
 fn aux_i2c_stop(io: &mut impl RegisterIo, port: u8, addr: u32) -> Result<u32, NvStatus> {
-    aux_transact(io, aux_base(port), DP_AUX_CMD_I2C_READ, addr, 0, &[], &mut [])
+    aux_transact(
+        io,
+        aux_base(port),
+        DP_AUX_CMD_I2C_READ,
+        addr,
+        0,
+        &[],
+        &mut [],
+    )
 }
 
 fn read_edid_block_body(
