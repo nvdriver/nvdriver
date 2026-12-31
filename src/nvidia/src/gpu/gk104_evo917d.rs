@@ -88,15 +88,23 @@ pub struct Evo917dHeadConfig {
 }
 
 const fn validate_surface(surf: &EvoCoreSurface) -> Result<(), NvStatus> {
-    if surf.width == 0 || surf.height == 0 || surf.width > 0x7fff || surf.height > 0x7fff {
+    if surf.ctx_dma_iso == 0
+        || surf.width == 0
+        || surf.height == 0
+        || surf.width > 0x7fff
+        || surf.height > 0x7fff
+        || surf.params != methods::EVO_HEAD_PARAMS_A8R8G8B8
+    {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    // Linear pitch layout: bit 24 = 1 (PITCH), bits [20:8] = pitch >> 8 (256-byte blocks).
-    if (surf.storage & (1 << 24)) != 0 {
-        let pitch_bytes = ((surf.storage >> 8) & 0x1fff) << 8;
-        if pitch_bytes == 0 || (surf.width as u32) * 4 > pitch_bytes {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
+    // Linear pitch layout only: bit 24 = 1 (PITCH), bits [20:8] = pitch >> 8 (256-byte blocks).
+    const LINEAR_STORAGE_ALLOWED: u32 = (1 << 24) | (0x1fff << 8);
+    if (surf.storage & (1 << 24)) == 0 || (surf.storage & !LINEAR_STORAGE_ALLOWED) != 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let pitch_bytes = ((surf.storage >> 8) & 0x1fff) << 8;
+    if pitch_bytes == 0 || (surf.width as u32) * 4 > pitch_bytes {
+        return Err(NvStatus::INVALID_ARGUMENT);
     }
     Ok(())
 }
@@ -273,6 +281,9 @@ pub fn encode_evo917d_modeset(
 }
 
 /// Atomically encodes a fast `NV917D` Core channel primary-surface page flip + `UPDATE`.
+///
+/// Accepts linear `A8R8G8B8` ([`methods::EVO_HEAD_PARAMS_A8R8G8B8`]) surfaces with
+/// a non-zero `ctx_dma_iso` handle and enforces the 4-byte-per-pixel pitch invariant.
 pub fn encode_evo917d_flip(
     pb: &mut PushBuf<'_>,
     head: u32,
@@ -439,7 +450,11 @@ mod tests {
 
     #[test]
     fn encoders_reject_bad_addresses_pitches_timings_and_short_buffers_atomically() {
-        // Unencodable VRAM offsets (>= 1 << 40 or misaligned) and bad pitches.
+        // Null ctx_dma_iso, unencodable VRAM offsets (>= 1 << 40 or misaligned), and bad pitches.
+        assert_eq!(
+            encode_linear_surface(0, 0x1000, 1920 * 4, 1920, 1200),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
         assert_eq!(
             encode_linear_surface(1, 1u64 << 40, 1920 * 4, 1920, 1200),
             Err(NvStatus::INVALID_ARGUMENT)
@@ -530,6 +545,32 @@ mod tests {
         };
         assert_eq!(
             encode_evo917d_flip(&mut PushBuf::new(&mut flip_buf), 0, &narrow_pitch),
+            Err(EvoEncodeError::InvalidTiming)
+        );
+        let non_argb = EvoCoreSurface {
+            storage: (1 << 24) | (((1920 * 4) >> 8) << 8),
+            params: 0x0000_e800,
+            ..zero_pitch
+        };
+        assert_eq!(
+            encode_evo917d_flip(&mut PushBuf::new(&mut flip_buf), 0, &non_argb),
+            Err(EvoEncodeError::InvalidTiming)
+        );
+        let null_ctx_dma = EvoCoreSurface {
+            ctx_dma_iso: 0,
+            storage: (1 << 24) | (((1920 * 4) >> 8) << 8),
+            ..zero_pitch
+        };
+        assert_eq!(
+            encode_evo917d_flip(&mut PushBuf::new(&mut flip_buf), 0, &null_ctx_dma),
+            Err(EvoEncodeError::InvalidTiming)
+        );
+        let zero_storage = EvoCoreSurface {
+            storage: 0,
+            ..zero_pitch
+        };
+        assert_eq!(
+            encode_evo917d_flip(&mut PushBuf::new(&mut flip_buf), 0, &zero_storage),
             Err(EvoEncodeError::InvalidTiming)
         );
 
