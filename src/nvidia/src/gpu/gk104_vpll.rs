@@ -1,9 +1,16 @@
-//! GK104 pixel clock (VPLL) programming from the VBIOS PLL limits table,
-//! following MIT-licensed `nouveau` `subdev/bios/pll.c`, `subdev/clk/pllgt215.c`,
-//! and `subdev/devinit/gf100.c`.
+//! GK104 pixel clock (VPLL) programming from the VBIOS PLL limits table.
 //!
 //! Offline clean-room module — nothing calls it yet, and Kepler runtime
 //! admission remains fail-closed (`-EOPNOTSUPP`).
+//!
+//! Register layout (`PLL_COEFF` `+0x04`, `PLL_CONTROL` `+0x0c` bit 8 SDM enable,
+//! `PLL_FRACTION` `+0x10` bits `31:16` signed 16-bit `sdm_din`) and the
+//! fractional VCO equation `refclk * (N * 8192 + 4096 + sdm_din) / (M * 8192)`
+//! match the 580.178.04 SDM PLL layout REA-verified in `gpu::maxwell_clock`
+//! (`_nv021016rm` / `_nv021066rm`). Kepler R470 (`470.256.02`) VPLL programming
+//! REA has not yet been performed; the VBIOS table parsing and programming
+//! sequence here follow MIT-licensed `nouveau` (`subdev/bios/pll.c`,
+//! `subdev/clk/pllgt215.c`, `subdev/devinit/gf100.c`).
 
 use nv_rs_abi::NvStatus;
 
@@ -103,8 +110,11 @@ pub fn vpll_limits(rom: &[u8], head: u8) -> Option<VpllLimits> {
     })
 }
 
-/// `nouveau` `gt215_pll_calc`, fractional branch. Unlike `nouveau`, a clock whose
-/// VCO or divider bounds fall outside the table's range is refused.
+/// Calculates fractional SDM VPLL coefficients within `limits`, searching
+/// permissible post-dividers `p` from highest down to lowest so higher VCOs are
+/// preferred while still finding valid solutions when a larger `p` exceeds
+/// `limits.n.1` or post-rounding `vco_max`. Returns `None` if no in-range
+/// `(m, n, p, fraction)` satisfies both input-clock and post-rounding VCO bounds.
 pub fn calculate(limits: &VpllLimits, khz: u32) -> Option<VpllCoefficients> {
     let refclk = u64::from(limits.refclk);
     let input_min = u64::from(limits.input_min);
@@ -120,37 +130,53 @@ pub fn calculate(limits: &VpllLimits, khz: u32) -> Option<VpllCoefficients> {
     {
         return None;
     }
-    let p = (limits.vco_max / khz)
-        .min(u32::from(limits.p.1))
-        .max(u32::from(limits.p.0));
-    let vco = u64::from(khz).checked_mul(u64::from(p))?;
-    if p == 0 || vco < u64::from(limits.vco_min) || vco > u64::from(limits.vco_max) {
-        return None;
-    }
     // `input_min <= refclk / m <= input_max` requires
     // `ceil(refclk / input_max) <= m <= floor(refclk / input_min)`.
-    let high = (refclk / input_min).min(u64::from(limits.m.1));
-    let low = refclk.div_ceil(input_max).max(u64::from(limits.m.0)).max(1);
-    for m in low..=high {
-        let product = vco.checked_mul(m)?;
-        let mut n = product / refclk;
-        if product % refclk < refclk / 2 {
-            n = n.saturating_sub(1);
+    let m_high = (refclk / input_min).min(u64::from(limits.m.1));
+    let m_min = u64::from(limits.m.0).max(1);
+    let m_low = refclk.div_ceil(input_max).max(m_min);
+    if m_low > m_high {
+        return None;
+    }
+    let p_high = (limits.vco_max / khz).min(u32::from(limits.p.1));
+    let p_min = u32::from(limits.p.0).max(1);
+    let p_low = limits.vco_min.div_ceil(khz).max(p_min);
+    if p_low > p_high {
+        return None;
+    }
+    for p in (p_low..=p_high).rev() {
+        let vco = u64::from(khz).checked_mul(u64::from(p))?;
+        for m in m_low..=m_high {
+            let product = vco.checked_mul(m)?;
+            let mut n = product / refclk;
+            if product % refclk < refclk / 2 {
+                n = n.saturating_sub(1);
+            }
+            if n < u64::from(limits.n.0) {
+                continue;
+            }
+            if n > u64::from(limits.n.1) {
+                break;
+            }
+            let remainder = product - n * refclk;
+            let scaled_num = (u128::from(remainder) << 13) + u128::from(refclk / 2);
+            let scaled = scaled_num / u128::from(refclk);
+            // Verify the exact post-rounding encoded VCO against `[vco_min, vco_max]`:
+            // `vco_min <= refclk * (n * 8192 + scaled) / (m * 8192) <= vco_max`.
+            let denom = u128::from(m) * 8192;
+            let vco_num = u128::from(refclk) * (u128::from(n) * 8192 + scaled);
+            let vco_min_num = u128::from(limits.vco_min) * denom;
+            let vco_max_num = u128::from(limits.vco_max) * denom;
+            if vco_num < vco_min_num || vco_num > vco_max_num {
+                continue;
+            }
+            return Some(VpllCoefficients {
+                m: m as u8,
+                n: n as u8,
+                p: p as u8,
+                fraction: (scaled as u16).wrapping_sub(4096),
+            });
         }
-        if n < u64::from(limits.n.0) {
-            continue;
-        }
-        if n > u64::from(limits.n.1) {
-            break;
-        }
-        let remainder = product - n * refclk;
-        let scaled = ((remainder << 13) + (refclk / 2)) / refclk;
-        return Some(VpllCoefficients {
-            m: m as u8,
-            n: n as u8,
-            p: p as u8,
-            fraction: (scaled as u16).wrapping_sub(4096),
-        });
     }
     None
 }
@@ -308,6 +334,64 @@ mod tests {
         assert_eq!(calculate(&K4200, 0), None);
         assert_eq!(calculate(&K4200, 1_000), None); // VCO below range even at P = 63
         assert_eq!(calculate(&K4200, 2_000_000), None);
+    }
+
+    #[test]
+    fn smaller_p_is_searched_when_largest_p_exceeds_n_max() {
+        let tight_n = VpllLimits {
+            n: (8, 40),
+            ..K4200
+        };
+        let c = calculate(&tight_n, 108_000).expect("P=10 solution");
+        assert_eq!(
+            c,
+            VpllCoefficients {
+                m: 1,
+                n: 39,
+                p: 10,
+                fraction: 4096,
+            }
+        );
+        assert_eq!(output(c), 108_000);
+    }
+
+    #[test]
+    fn post_rounding_vco_bounds_are_enforced_exactly() {
+        // At khz=800_000 and P=2, khz*P == 1_600_000 == vco_max, but rounding
+        // scaled up yields 1_600_000.488 kHz > vco_max.
+        let p2_only = VpllLimits {
+            vco_min: 1_000_000,
+            vco_max: 1_600_000,
+            m: (1, 1),
+            p: (2, 2),
+            ..K4200
+        };
+        assert_eq!(calculate(&p2_only, 800_000), None);
+
+        // When P=1 is also allowed, calculate() falls back from P=2 to P=1
+        // (encoded VCO = 800_000.244 kHz, strictly inside [800_000, 1_600_000]).
+        let capped_max = VpllLimits {
+            vco_max: 1_600_000,
+            ..K4200
+        };
+        let c = calculate(&capped_max, 800_000).expect("P=1 fallback");
+        assert_eq!(c.p, 1);
+        let frac = i64::from(c.fraction as i16);
+        let vco_num = u128::from(capped_max.refclk) * (i64::from(c.n) * 8192 + 4096 + frac) as u128;
+        let denom = u128::from(c.m) * 8192;
+        assert!(vco_num >= u128::from(capped_max.vco_min) * denom);
+        assert!(vco_num <= u128::from(capped_max.vco_max) * denom);
+
+        // At khz=801_000 and P=1, khz*P == vco_min, but rounding scaled down
+        // yields 800_998.901 kHz < vco_min and must be refused.
+        let p1_min = VpllLimits {
+            vco_min: 801_000,
+            vco_max: 1_600_000,
+            m: (1, 1),
+            p: (1, 1),
+            ..K4200
+        };
+        assert_eq!(calculate(&p1_min, 801_000), None);
     }
 
     #[test]
