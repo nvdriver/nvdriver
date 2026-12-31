@@ -25,8 +25,8 @@ use super::gr_golden::{
     FE_BUNDLE_CONFIG, FE_BUNDLE_DATA, FE_CTXSW_HALT_REG, FE_CTXSW_USER_STATE, FE_METHOD_ADDR,
     FE_METHOD_DATA, GPCS_GCC_RM_PAGEPOOL, GPCS_GCC_RM_PAGEPOOL_BASE, GPC_STRIDE, GPC_UNICAST_BASE,
     GR_CUR_CTX, GR_STATUS, PD_GPC_TPC_ID_BASE, PMC_ENABLE, PMC_ENABLE_GR, PPC_IN_GPC_BASE,
-    PPC_STRIDE, SCC_RM_BUNDLE_CB_BASE, SCC_RM_BUNDLE_CB_SIZE, SCC_RM_PAGEPOOL, SCC_RM_PAGEPOOL_BASE,
-    TIMEOUT, TPC_IN_GPC_BASE, TPC_STRIDE,
+    PPC_STRIDE, SCC_RM_BUNDLE_CB_BASE, SCC_RM_BUNDLE_CB_SIZE, SCC_RM_PAGEPOOL,
+    SCC_RM_PAGEPOOL_BASE, TIMEOUT, TPC_IN_GPC_BASE, TPC_STRIDE,
 };
 use super::legacy_hal::pre_gsp_boot::{FECS_FALCON_BASE, GPCCS_FALCON_BASE};
 
@@ -788,7 +788,10 @@ fn golden_context_steps<I: Io>(
     io.write32(0x40_64cc, 0x8000_0000);
 
     io.write32(SCC_RM_BUNDLE_CB_BASE, (bundle_va >> 8) as u32);
-    io.write32(SCC_RM_BUNDLE_CB_SIZE, 0x8000_0000 | (GK104_BUNDLE_SIZE >> 8));
+    io.write32(
+        SCC_RM_BUNDLE_CB_SIZE,
+        0x8000_0000 | (GK104_BUNDLE_SIZE >> 8),
+    );
     io.write32(0x41_8808, (bundle_va >> 8) as u32);
     io.write32(0x41_880c, 0x8000_0000 | (GK104_BUNDLE_SIZE >> 8));
     let state_limit = GK104_BUNDLE_MIN_GPM_FIFO_DEPTH.min(GK104_BUNDLE_SIZE / 0x20);
@@ -949,7 +952,10 @@ fn generate_floorsweep<I: Io>(io: &mut I, topo: &Gk104GrTopology) -> Result<(), 
     for i in 0..8u32 {
         io.write32(0x40_64d0 + i * 4, 0);
     }
-    io.write32(CWD_FS, ((topo.tpc_total as u32) << 8) | (topo.gpc_nr as u32));
+    io.write32(
+        CWD_FS,
+        ((topo.tpc_total as u32) << 8) | (topo.gpc_nr as u32),
+    );
     mask32(io, 0x41_9f78, 0x0000_0009, 0)?;
     Ok(())
 }
@@ -1258,7 +1264,12 @@ mod tests {
             (0x20_0000, 0x1_0000_6000, 1u64 << 40, 0x1_0100_0000),
             (0x20_0000, 0x1_0000_6000, 0x1_0020_0000, 0),
             (0x20_0000, 0x1_0000_6000, 0x1_0020_0000, 0x1_0100_0100),
-            (0x20_0000, 0x1_0000_6000, 0x1_0020_0000, 0x1_0100_0000 | (1 << 40)),
+            (
+                0x20_0000,
+                0x1_0000_6000,
+                0x1_0020_0000,
+                0x1_0100_0000 | (1 << 40),
+            ),
         ];
         for (inst, b, p, a) in cases {
             io.writes.clear();
