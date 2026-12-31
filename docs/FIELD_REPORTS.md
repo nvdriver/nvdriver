@@ -59,6 +59,15 @@ telemetry read that is denied, the report keeps the `denied` state, a null
 value and the symbolic errno in JSON.
 
 For a standalone link reading, use `nvdriver_status.py --pcie-link BDF`.
+On an active Quadro GV100 (`0x1dba`) or Tesla V100 PCIe 16 GiB (`0x1db4`)
+bound to nvdriver, `nvdriver_status.py --pcie-counters BDF` opens GPU device
+nodes through NVML in a worker with a five-second timeout. It samples TX and
+RX throughput, the replay counter, and volatile counts of corrected and
+uncorrected device-memory ECC errors. Each reading includes its status.
+A successful zero is numeric and an unavailable reading is null. A binding
+change or resume during sampling invalidates the readings. Throughput
+readings use separate NVML sampling windows and describe endpoint traffic.
+The field report collects PCIe link state through sysfs only.
 
 ### Benchmark results
 
@@ -231,6 +240,13 @@ single-bit corruption at boosted GPC clocks. The reporter observed no
 corruption during several days of serving with that card at its 555 MHz
 boot floor. This was an observation on the tested board and setup, not a
 qualification of boosted clocks or a result for other V100 boards.
+
+## Tesla V100-PCIE-16GB, VFIO guest, kernel 6.12.121 — [full report](FIELD-REPORT-v100-pcie.md)
+
+PCIe form factor, not SXM2, on bare `master` `665d159fc`, single session. Seven SIGKILL stress runs of managed and device
+memory give 0 faults (no Xid, 0 wrong words). Two-card BAR assignment fails at a 39-bit guest physical width and passes at
+40 bits with exact peer-to-peer copies, one run each. On plain `master` without the fault-handling change, the
+`uvm_replayable_fault_test` suite fails with Xid 31 `mapped=0`.
 
 ## Tesla V100-SXM2-32GB, stock driver baseline (575.57.08), kernel 6.12.113 — [full report](FIELD-REPORT-v100-sxm2-stock-baseline.md)
 

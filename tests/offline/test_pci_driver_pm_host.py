@@ -979,12 +979,17 @@ const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner) {
     (void)owner;
     return &M.worker_parked;
 }
+u64 nv_rs_gpu_owner_session_id(struct nv_rs_gpu_owner *owner) { return owner ? 1ULL : 0ULL; }
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner) {
     (void)owner;
     M.runtime_stop_calls++;
     if (M.runtime_stop_ret == 0)
         M.runtime_active = false;
     return M.runtime_stop_ret;
+}
+int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *owner, bool *out_stopped) {
+    if (out_stopped) *out_stopped = false;
+    return nv_rs_gpu_owner_runtime_stop(owner);
 }
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms) {
     (void)owner; (void)timeout_ms;
@@ -1039,7 +1044,7 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
     (void)pdev; (void)owner;
     return 0;
 }
-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev) { (void)pdev; }
+int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev, bool *out_stopped) { (void)pdev; if (out_stopped) *out_stopped = false; return 0; }
 void nv_rs_rmapi_node_release_power_slot(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled) {
     (void)gpu_id;
@@ -1086,7 +1091,9 @@ int nv_rs_acpi_power_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_platform_driver_register(void) { return 0; }
 void nv_rs_platform_driver_unregister(void) {}
-bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced) { (void)gpu_id; (void)quiesced; return true; }
+void nv_rs_modeset_dma_note_gpu_probe(struct pci_dev *pdev, u32 gpu_id, u64 s) { (void)pdev; (void)gpu_id; (void)s; }
+void nv_rs_modeset_dma_note_gpu_remove(u32 gpu_id, u64 s) { (void)gpu_id; (void)s; }
+bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, u64 s, bool quiesced) { (void)gpu_id; (void)s; (void)quiesced; return true; }
 void nv_rs_modeset_clear_disp_instmem(u32 gpu_id) { (void)gpu_id; }
 bool nv_rs_modeset_unregister_gpu(u32 gpu_id) { (void)gpu_id; return true; }
 void nv_rs_modeset_notify_suspend(u32 gpu_id) { (void)gpu_id; M.modeset_suspend_calls++; }
@@ -1304,15 +1311,15 @@ static void test_rtd3_probe_and_remove(void)
     struct pci_dev pdev;
     struct pci_bus bus;
 
-    /* Valid rtd3_enable=1, rtd3_delay_ms=750 arms autosuspend and tears it down on remove. */
+    /* INT_MAX is the largest valid delay: arm autosuspend and tear it down on remove. */
     reset_mock();
     init_test_pdev(&pdev, &bus);
     *(bool *)mock_param_rtd3_enable() = true;
-    *(unsigned int *)mock_param_rtd3_delay_ms() = 750;
+    *(unsigned int *)mock_param_rtd3_delay_ms() = (unsigned int)INT_MAX;
     assert(M.registered_drv->probe(&pdev, NULL) == 0);
     assert(pdev.dev.pm_driver_flags == DPM_FLAG_SMART_PREPARE);
     assert(M.rtd3_enabled_calls == 1 && M.rtd3_enabled_last == true);
-    assert(M.pm_rt_autosuspend_delay == 750);
+    assert(M.pm_rt_autosuspend_delay == INT_MAX);
     assert(M.pm_rt_use_autosuspend_calls == 1);
     assert(M.pm_rt_mark_last_busy_calls == 1);
     assert(M.pm_rt_allow_calls == 1);
@@ -1770,17 +1777,26 @@ static void test_runtime_pm_suspend_resume(void)
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.verify_alive_ret = -EIO;
+    M.is_runtime_suspended = true;
+    M.runtime_resume_flags = 1u << 1; /* NV_RS_PM_RESUME_RESTART_RUNTIME */
     assert(pm->runtime_resume(&pdev.dev) == -EIO);
+    assert(M.is_runtime_suspended && M.runtime_resume_finish_calls == 0);
+    assert(pdev.current_state == PCI_D3hot && M.clear_master_calls > 0 && M.pci_bus_master_calls == 0);
     assert(M.pci_pm_err_schedule_calls == 1);
     assert(M.pci_pm_err_can_retry != NULL);
     assert_binding_attr(&pdev, M.registered_drv, "system_resume_failed", "0\n");
     assert_binding_attr(&pdev, M.registered_drv, "resume_count", "0\n");
-    M.is_runtime_suspended = true;
     assert(M.pci_pm_err_can_retry(&pdev) == true);
     M.quarantine_state = 2u;
     assert(M.pci_pm_err_can_retry(&pdev) == false);
     M.quarantine_state = 0u;
-    M.is_runtime_suspended = false;
+
+    /* Once verification works again, retry on the same suspended device. */
+    M.verify_alive_ret = 0;
+    assert(pm->runtime_resume(&pdev.dev) == 0);
+    assert(!M.is_runtime_suspended && M.runtime_resume_finish_calls == 1);
+    assert(pdev.current_state == PCI_D0 && M.pci_bus_master_calls == 1 && M.pci_bus_master_last);
+    assert(M.runtime_start_calls == 1 && M.pci_pm_err_schedule_calls == 1);
     assert(M.pci_pm_err_can_retry(&pdev) == false);
 
     /* Runtime resume with RESUME_FROM_SYSTEM | RESTART_RUNTIME restores USERD, runtime, and modeset. */

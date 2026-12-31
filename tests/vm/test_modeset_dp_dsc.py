@@ -1300,6 +1300,16 @@ int c_test_main(void) {
                                   &m_27gl850, 568720000ULL, false, false, &plan));
     assert(log_n == 4U && log_ev[3].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE);
 
+    /* With the rate unchanged, only the reduction from four to two lanes makes HBR2 insufficient. */
+    reset_mock();
+    dev.dp_manual_enabled = true;
+    mock_dp_manual_enabled = true;
+    mock_dp_ctrl_override_data = 0x1402U;
+    assert(!kms_train_dp_link_gsp(&dev, 0x0800U, 0U, 0U, NVDISP_SOR_PROTO_DP_A,
+                                  &m_27gl850, 568720000ULL, false, false, &plan));
+    assert(log_n == 4U && log_ev[2].cmd == NV0073_CMD_DP_CTRL && log_ev[2].arg1 == 0x1404U);
+    assert(log_ev[3].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE);
+
     /* 18. Uncompressed DP_CTRL trained rate override (HBR2 -> HBR3) passes exact trained
      * watermarks (incl. hBlankSym at +0x18) from nv_rs_modeset_calc_dp_sst_watermark to DP_CONFIG_STREAM. */
     reset_mock();
@@ -2371,7 +2381,8 @@ static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *d, struc
     abort();
 }
 static u32 released_client;
-static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
+static void nv_rs_modeset_dma_release_client(u32 gpu, u64 session_id, u32 client) {
+    (void)session_id;
     assert(gpu == 0x10U);
     released_client = client;
 }
@@ -2974,6 +2985,7 @@ struct nv_rs_kms_retained_session {{
     bool retiring;
     u64 seq;
     u32 gpu_id;
+    u64 dma_session_id;
     u32 h_client;
     u32 unquiesced_sink_mask;
     u32 unquiesced_fec_mask;
@@ -3006,6 +3018,7 @@ struct nv_rs_kms_device {{
     struct list_head closing_link;
     u32 refcount;
     u32 gpu_id;
+    u64 dma_session_id;
     u32 h_client;
     bool rm_open;
     bool hw_channels_ready, dp_manual_enabled;
@@ -3738,6 +3751,7 @@ struct nv_rs_kms_retained_session {{
     bool retiring;
     u64 seq;
     u32 gpu_id;
+    u64 dma_session_id;
     u32 h_client;
     u32 unquiesced_sink_mask;
     u32 unquiesced_fec_mask;
@@ -3772,6 +3786,7 @@ struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
+    u64 dma_session_id;
     bool rm_open, hw_channels_ready, is_placeholder, removing;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
@@ -4009,7 +4024,10 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {adopt_fn}
 {has_closing_fn}
 #define nv_rs_modeset_dma_gpu_stop_confirmed(gpu) false
+#define nv_rs_modeset_dma_gpu_session_stop_confirmed(gpu, sid) false
+#define nv_rs_modeset_dma_gpu_current_session(gpu) 0ULL
 #define nv_rs_modeset_dma_reclaim(gpu) ((void)(gpu))
+{extract_function(source, "static bool kms_retained_session_stop_confirmed(")}
 {extract_function(source, "static bool kms_release_stopped_retained_sessions(")}
 {extract_function(source, "static void kms_map_disp_bar0(")}
 {extract_function(source, "static void kms_unmap_disp_bar0(")}
@@ -4616,8 +4634,9 @@ static const void *kick_log[8];
 static u32 kick_log_n;
 static const void *win_ctrl_watch;
 static u32 win_kick_put; /* the last PUT sent to the window */
+static u32 win_kickoffs;
 static void clear_logs(void) {{
-    win_log_n = kick_log_n = win_kick_put = core_update_n = core_kick_updates = poll_sleeps = warnings = 0U;
+    win_log_n = kick_log_n = win_kick_put = win_kickoffs = core_update_n = core_kick_updates = poll_sleeps = warnings = 0U;
     memset(core_log, 0, sizeof(core_log));
 }}
 /* The core was sent a method n times, the last time with d. The count tells a method sent as 0 from one never sent. */
@@ -4711,8 +4730,10 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{
     detach_kickoff_calls++;
-    if (c == win_ctrl_watch)
+    if (c == win_ctrl_watch) {{
         win_kick_put = put;
+        win_kickoffs++;
+    }}
     if (c == core_ctrl_watch) {{
         core_kick_updates = 0U;
         while (core_kick_updates < core_update_n && core_update_put[core_kick_updates] <= put)
@@ -5016,6 +5037,7 @@ int main(void) {{
              * 10 bpc flip, without: losing the framebuffer or getting it back is no modeset of its own */
             for (step = 0; step < 7U; step++) {{
                 bool shown = (step & 1U) != 0U;
+                u32 kicks_before = win_kickoffs;
 
                 c.primary_mem = shown ? fb : NULL;
                 c.fb_width = shown ? 1920U : 0U;
@@ -5025,6 +5047,7 @@ int main(void) {{
                 win_log_n = 0U;
                 trained = link_train_calls;
                 assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+                assert(win_kickoffs == kicks_before + 1U);
                 assert(link_train_calls - trained == (step == 0U || step == 3U));
                 assert(win_log_n != 0U && win_log[win_log_n - 1U].m == NVDISP_WIN_UPDATE &&
                        win_log[win_log_n - 1U].d == 1U && win_kick_put == win_log[win_log_n - 1U].put);

@@ -363,6 +363,18 @@ def _read_sample(sysfs, bdf, *, require_chip_140, read_bound):
     return read_bound_gv100(bdf, sysfs, lambda *args: _read_bound_sample(*args, require_chip_140, read_bound))
 
 
+def read_gv100_worker(bdf, sysfs, run):
+    """Run a device-opening worker only while the sampled binding is eligible."""
+    def read_bound(device, _pci, fd, guard, binding_is_current):
+        # The worker resolves the BDF independently after the initial guard reads.
+        if not binding_is_current():
+            return "removed", None, None
+        result = run()
+        return result if _read_sample_guard(device, fd) == guard else ("unavailable", None, None)
+
+    return _read_sample(sysfs, bdf, require_chip_140=True, read_bound=read_bound)
+
+
 def sample_record(bdf, source, unit, state, value, code, sysfs, observed_at_ns):
     sample = {"bdf": bdf, "source": source, "unit": unit, "state": state, "value": value,
               "evidence_tier": "live" if sysfs == SYSFS else "synthetic",
@@ -540,11 +552,16 @@ def main(argv=None, *, sysfs=SYSFS):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--discover", action="store_true", help="list saved driver and PCI facts as JSON")
 
+    def counters(bdf, sysfs):
+        from nvdriver_pcie_counters import observe_pcie_counters
+        return observe_pcie_counters(bdf, sysfs)
+
     observers = {
         "hbm2": (observe_hbm2, "read one PCIe GV100 HBM2 cache sample"),
         "thermal": (observe_thermal, "read PCIe GV100 hotspot and max alarm"),
         "vram": (observe_vram, "read one PCIe GV100 client VRAM snapshot"),
         "pcie_link": (observe_pcie_link, "read negotiated PCIe speed and width from Linux PCI sysfs"),
+        "pcie_counters": (counters, "query PCIe and ECC counters through NVML (opens GPU device nodes)"),
     }
     for name, (_, help_text) in observers.items():
         modes.add_argument("--" + name.replace("_", "-"), metavar="BDF", help=help_text + " as JSON")

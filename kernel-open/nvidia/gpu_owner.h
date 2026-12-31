@@ -34,6 +34,7 @@ bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigne
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *);
 /* Caller holds registry/removal serialization until acquiring its Rust lease. */
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *);
+u64 nv_rs_gpu_owner_session_id(struct nv_rs_gpu_owner *);
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *);
 unsigned int nv_rs_gpu_owner_pending(void);
 unsigned int nv_rs_gpu_owner_retries(void);
@@ -148,6 +149,7 @@ void nv_rs_nvlink_link_log(u32 gpu_a, u32 link_a, u32 gpu_b, u32 link_b, u32 sta
 void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u32 cfg1, u32 cfg2);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
+int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *owner, bool *out_stopped);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 /* Snapshot of the dedicated worker lifecycle. The caller holds the owner alive. */
@@ -198,6 +200,13 @@ size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap);
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
+int nv_rs_pci_upstream_identity(struct nv_rs_pci *pci, u64 *bdf_key_out,
+                                u32 *vid_did_out, u64 *dsn_out);
+int nv_rs_pci_bridge_identity_present(u32 expected_vid_did, u64 expected_dsn);
+int nv_rs_pci_upstream_restore_target_gen(struct nv_rs_pci *pci, u32 target_gen,
+                                          u64 expected_bdf_key,
+                                          u32 expected_vid_did,
+                                          u64 expected_dsn);
 u32 nv_rs_gddr5x_timing_profile(void);
 u32 nv_rs_gm107_cg(void);
 u32 nv_rs_gm107_gddr5_profile(void);
