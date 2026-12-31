@@ -107,7 +107,7 @@ static_assert(sizeof(struct nv_rs_hwmon_sample) == 128,
  * convenience view over RM data that already exists -- compile it out and let the
  * Rust side mirror telemetry into nothing rather than refusing to build.
  */
-#if IS_ENABLED(CONFIG_HWMON)
+#if IS_ENABLED(CONFIG_HWMON) && defined(NV_RS_GPL_HWMON)
 
 static unsigned int hwmon_poll_ms = 500;
 module_param(hwmon_poll_ms, uint, 0644);
@@ -396,7 +396,7 @@ static bool nv_rs_hwmon_worker_gv100(struct device *dev)
  * literal: no allocation, no lifetime. No kernel-version guard is needed:
  * struct hwmon_ops.read_string and HWMON_T_LABEL predate the supported
  * kernel floor (present in v5.4, support starts at 5.15). */
-#if IS_ENABLED(CONFIG_HWMON)
+#if IS_ENABLED(CONFIG_HWMON) && defined(NV_RS_GPL_HWMON)
 static const char *nv_rs_hwmon_label_for(u16 vendor, u16 device)
 {
     if (vendor == PCI_VENDOR_ID_NVIDIA && device == 0x15f8)
@@ -1472,7 +1472,7 @@ static ssize_t gpc_clock_mhz_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_GPC_CLK, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "%d\n", (int)v);
+    return scnprintf(buf, PAGE_SIZE, "%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(gpc_clock_mhz);
 
@@ -1490,7 +1490,7 @@ static ssize_t mem_clock_mhz_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_MEM_CLK, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "%d\n", (int)v);
+    return scnprintf(buf, PAGE_SIZE, "%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(mem_clock_mhz);
 
@@ -1508,7 +1508,7 @@ static ssize_t gpu_util_pct_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_GPU_UTIL, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "%d\n", (int)v);
+    return scnprintf(buf, PAGE_SIZE, "%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(gpu_util_pct);
 
@@ -1526,7 +1526,7 @@ static ssize_t mem_util_pct_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_MEM_UTIL, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "%d\n", (int)v);
+    return scnprintf(buf, PAGE_SIZE, "%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(mem_util_pct);
 
@@ -1544,7 +1544,7 @@ static ssize_t pstate_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_PSTATE, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "P%d\n", (int)v);
+    return scnprintf(buf, PAGE_SIZE, "P%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(pstate);
 
