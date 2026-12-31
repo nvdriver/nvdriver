@@ -10063,7 +10063,7 @@ impl LiveEngine {
     fn finish_pascal_rc_runlist(&mut self, runlist: u32, orig_disabled: bool) -> bool {
         let rl_idx = runlist & 31;
         let rl_bit = 1u32 << rl_idx;
-        self.clear_pfifo_pbdma_intrs();
+        let pfifo_ok = self.clear_pfifo_pbdma_intrs_outcome(None) == PfifoPollOutcome::Complete;
         self.wr32(0x2a30u64 + u64::from(rl_idx) * 4, 0);
         self.wr32(0x262c, rl_bit);
         let mmu_submitted = self.write32(MMU_INVALIDATE_PDB_REG as u32, 0).is_ok()
@@ -10103,6 +10103,7 @@ impl LiveEngine {
         let preempt = self.rd32(TSG_PREEMPT_REG);
         let eng_rl = self.rd32(0x2284u64 + 8 * u64::from(rl_idx));
         restored
+            && pfifo_ok
             && mmu_ok
             && preempt_ok
             && bus_ok
@@ -45695,6 +45696,22 @@ mod tests {
         unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
         assert!(!eng.retry_pending_rc_sched_restores());
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 5b. Unreadable PFIFO bank (`0x2100 = u32::MAX`) produces `RetryableIoError` in
+        //     `clear_pfifo_pbdma_intrs_outcome`, failing CE recovery while restoring `SCHED_DISABLE`.
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x2100, u32::MAX);
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284 + 8 * 2, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, true, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
+        mock.with(|m| {
+            m.plain_regs.remove(&0x2100);
+        });
 
         // 6. Non-GR0 Pascal CE recovery (runlist 2) clears PFIFO/PBDMA, invalidates MMU TLB,
         //    preempts runlist 2, checks engine runlist 2 status (0x2294), and never resets GR0.
