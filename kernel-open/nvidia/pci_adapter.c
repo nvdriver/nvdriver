@@ -2008,7 +2008,9 @@ int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *p)
 }
 
 /* Stock divergence SD-5185. Slot reset has stopped the engine's DMA producers and installed a pinned
- * MMU flush target. Keep both AER and suspend admission gates closed. */
+ * MMU flush target. The AER admission gate stays closed. The suspend DMA revocation
+ * flag stays set too, and this one window is its only exception. Bus Master is disabled
+ * again before the flush page is released. */
 int nv_rs_pci_aer_enable_mmu_flush(struct nv_rs_pci *p)
 {
     int error = -EACCES;

@@ -2121,6 +2121,8 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     return PCI_ERS_RESULT_RECOVERED;
 
 err_disable:
+    /* Closing does not wait for an in-flight access. Disabling the device is safe here
+     * because error_detected already drained or quiesced PCI access for this reset. */
     nv_rs_aer_close_access(owner);
     if (lease)
         nv_rs_pci_put(lease);
