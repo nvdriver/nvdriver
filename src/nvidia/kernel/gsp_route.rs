@@ -2252,6 +2252,15 @@ fn drop_mirror_slot(
     end_mirror_slot(g, release_fw, slot, client, e);
 }
 
+/// Marks VA-space entries retained and retires GSP channel objects from host RC lookups for an
+/// unconfirmed mirror teardown.
+fn retire_mirror_objs(g: &mut Ga10xGpu, client: u32, e: &Mirror) {
+    objs::mark_vas_retained(g, client, e.object);
+    if is_gsp_channel_class(e.class) {
+        objs::retire_channels_host(g, client, Some(e.object));
+    }
+}
+
 /// Clears mirror `slot` of `client`; its kernel-side state goes when GSP-RM freed the object
 /// (`release_fw`), and its VA spaces are kept for recovery otherwise.
 fn end_mirror_slot(
@@ -2281,10 +2290,7 @@ fn end_mirror_slot(
                 g.purge_gsp_posted_events(client, Some(e.object));
                 objs::obj_free(g, client, e.object);
             } else {
-                objs::mark_vas_retained(g, client, e.object);
-                if is_gsp_channel_class(e.class) {
-                    objs::retire_channels_host(g, client, Some(e.object));
-                }
+                retire_mirror_objs(g, client, &e);
             }
         }
     }
@@ -2547,7 +2553,6 @@ fn each_deepest_first(top: Mirror, mut f: impl FnMut(usize, Mirror)) {
 /// Live device `m`'s first FREE reached GSP-RM without a confirmed answer: the device and every
 /// live mirror below it become one new retired tree. Their native objects are gone, so their
 /// host-only state goes now, while their handles still name them alone.
-#[cfg_attr(not(test), allow(dead_code))]
 fn mark_retiring(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     g: Option<&mut Ga10xGpu>,
@@ -2562,6 +2567,9 @@ fn mark_retiring(
     let mut g = g;
     each_deepest_first(m, |i, e| {
         forget_host_state(gpu_nice, g.as_deref_mut(), m.client, &e);
+        if let Some(g) = g.as_deref_mut() {
+            retire_mirror_objs(g, m.client, &e);
+        }
         table()[i].retired = tree;
     });
 }
@@ -10459,7 +10467,7 @@ fn rm_free_object(
         return None;
     };
     if m.is_device() {
-        disable_cuda_limit_for_teardown(g, m.gpu, root, Some(object));
+        return Some(free_device(gpu_nice, g, m));
     }
     let r = g.rm_free(root, parent, object);
     trace(
@@ -10470,22 +10478,75 @@ fn rm_free_object(
         err(r),
     );
     if r == Ok(0) {
-        if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 {
-            disp_instmem_unbind_all(g, root, object);
-        }
-        if modeset_may_have_client(root) {
-            purge_and_unbind_modeset(Some(g), root, object);
-        }
-    }
-    // kernel-side state (and memory) goes only once GSP-RM freed the object; after a failure GSP-RM may still use it,
-    // so that stays (a leak, not a reuse)
-    if r == Ok(0) || drop_on_failure {
-        if m.is_device() {
-            stash_pending_cuda_limit_disables(g, m.gpu, root, Some(object));
-        }
-        drop_subtree(gpu_nice, Some(g), r == Ok(0), m.gpu, root, object);
+        release_freed(gpu_nice, g, m);
+    } else if drop_on_failure {
+        // kernel-side state (and memory) goes only once GSP-RM freed the object; after a failure GSP-RM may still use it,
+        // so that stays (a leak, not a reuse)
+        drop_subtree(gpu_nice, Some(g), false, m.gpu, root, object);
     }
     Some(r)
+}
+
+/// A first device FREE that reached GSP-RM without a confirmed answer: its device stays, retired.
+fn leaves_retired(r: Result<u32, i32>) -> bool {
+    matches!(r, Err(_) | Ok(ST_TIMEOUT))
+}
+
+/// A FREE answer that leaves the object absent from GSP-RM: freed now, or already gone with its
+/// parent or client.
+fn gone_from_gsp_rm(st: u32) -> bool {
+    matches!(
+        st,
+        0 | ST_INVALID_OBJECT_HANDLE | ST_OBJECT_NOT_FOUND | ST_INVALID_CLIENT
+    )
+}
+
+/// GSP-RM freed `m`: its display/modeset bindings and its subtree (in `m`'s own tree) with its
+/// kernel-side state go.
+fn release_freed(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, g: &mut Ga10xGpu, m: Mirror) {
+    if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 {
+        disp_instmem_unbind_all(g, m.client, m.object);
+    }
+    if modeset_may_have_client(m.client) {
+        purge_and_unbind_modeset(Some(g), m.client, m.object);
+    }
+    drop_tree(gpu_nice, Some(g), true, m);
+}
+
+/// GSP-RM's FREE of device `m`, whose native object is gone. Every definite answer ends the
+/// device's tree: answered gone (freed, or already absent), the tree goes with its kernel-side
+/// state; refused, its mirrors go and the kernel-side state GSP-RM may still use stays until
+/// GSP-RM confirms the client is gone. Only a FREE without a definite answer retires the tree
+/// with its saved identity, for a later retry.
+/// Stock divergence SD-5166: an unconfirmed device FREE retires the device tree instead of keeping it live.
+fn free_device(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    g: &mut Ga10xGpu,
+    m: Mirror,
+) -> Result<u32, i32> {
+    if m.retired.is_none() {
+        disable_cuda_limit_for_teardown(g, m.gpu, m.client, Some(m.object));
+    }
+    let r = g.rm_free(m.client, m.parent, m.object);
+    trace(
+        b"free device (client, object, retry, status)\0",
+        m.client,
+        m.object,
+        m.retired.is_some() as u32,
+        err(r),
+    );
+    if m.retired.is_none() {
+        stash_pending_cuda_limit_disables(g, m.gpu, m.client, Some(m.object));
+        drop_mem_mapper(m.client, m.object);
+    }
+    if r.is_ok_and(gone_from_gsp_rm) {
+        release_freed(gpu_nice, g, m);
+    } else if leaves_retired(r) {
+        mark_retiring(gpu_nice, Some(g), m);
+    } else {
+        drop_tree(gpu_nice, Some(g), false, m);
+    }
+    r
 }
 
 /// The GPUs that answered an early free ([`free_channel_groups_first`]) with an RPC error: they get no more. Only a
@@ -11170,7 +11231,7 @@ fn has_async_waiters(node: &Node) -> bool {
         || node.classes.has_pending_semsurf_thresholds()
         || mem_mappers()[..mem_mappers_hi()].iter().any(MemMapper::has_work);
     HAS_RM_SEMSURF_OR_MM_WAITERS.store(rm_async, core::sync::atomic::Ordering::Release);
-    rm_async || FAST_SEMSURF_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
+    rm_async
 }
 
 /// Builds the hardirq non-stall fast-post table (`entries[..entry_count]` for OS-events and
@@ -13225,6 +13286,11 @@ static TEST_RM_ENGINE_EVENTS_KICKS: core::sync::atomic::AtomicU32 =
 static TEST_QUEUED_KCBS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 #[cfg(test)]
+std::thread_local! {
+    /// Acquisitions of `FAST_SEMSURF_LOCK` on this test thread.
+    static TEST_FAST_SEMSURF_LOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+#[cfg(test)]
 static TEST_FORCE_KCB_FULL: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static mut FAST_SEMSURFS: [FastSemSurf; MAX_FAST_SEMSURFS] =
@@ -13254,6 +13320,8 @@ impl FastSemSurfLockGuard {
             {
                 core::hint::spin_loop();
             }
+            #[cfg(test)]
+            TEST_FAST_SEMSURF_LOCKS.with(|n| n.set(n.get() + 1));
         }
         Self
     }
@@ -14148,6 +14216,32 @@ fn clear_fast_semsurf_threshold_pending(slot: usize, slot_order: u64) {
     }
 }
 
+/// Under `FAST_SEMSURF_LOCK`, find the next matching non-firing slot or the table size.
+/// Report skipped matching firing waiters so threshold re-arm can request a retry.
+fn next_fast_semsurf_waiter(
+    waiters: &[FastSemWaiter; MAX_FAST_SEMSURF_WAITERS],
+    from: usize,
+    gpu_filter: Option<u32>,
+    sid_filter: Option<u32>,
+) -> (usize, bool) {
+    let mut i = from;
+    let mut saw_firing = false;
+    while i < MAX_FAST_SEMSURF_WAITERS {
+        let w = &waiters[i];
+        if w.active
+            && gpu_filter.is_none_or(|g| g == w.gpu)
+            && sid_filter.is_none_or(|sid| sid == w.semsurf_id)
+        {
+            if !w.firing {
+                break;
+            }
+            saw_firing = true;
+        }
+        i += 1;
+    }
+    (i, saw_firing)
+}
+
 /// Re-lowers monitored-fence thresholds for active fast waiters after RM's own
 /// `update_semsurf_threshold` may have raised a slot to `u64::MAX`.
 ///
@@ -14166,14 +14260,15 @@ fn rearm_fast_semsurf_thresholds(gpu_filter: Option<u32>, os: &mut dyn FastSemSu
     while i < MAX_FAST_SEMSURF_WAITERS {
         let (pin, slot_order, was_thresh_pend) = {
             let _guard = FastSemSurfLockGuard::acquire();
-            // SAFETY: `FAST_SEMSURF_WAITERS` is synchronized by `FastSemSurfLockGuard` and `i < MAX_FAST_SEMSURF_WAITERS`.
-            let w = unsafe { &(*core::ptr::addr_of!(FAST_SEMSURF_WAITERS))[i] };
-            if !w.active || gpu_filter.is_some_and(|g| g != w.gpu) {
-                (None, 0, false)
-            } else if w.firing {
-                needs_retry = true;
+            // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, so no one mutates the table during this borrow.
+            let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
+            let (next, firing) = next_fast_semsurf_waiter(waiters, i, gpu_filter, None);
+            i = next;
+            needs_retry |= firing;
+            if i == MAX_FAST_SEMSURF_WAITERS {
                 (None, 0, false)
             } else {
+                let w = &waiters[i];
                 if w.satisfied {
                     needs_retry = true;
                 }
@@ -14509,15 +14604,13 @@ fn pump_fast_semsurf_waiters_with_retry(
         while i < MAX_FAST_SEMSURF_WAITERS {
             let cand = {
                 let _guard = FastSemSurfLockGuard::acquire();
+                // SAFETY: the guard gives this thread exclusive access to the waiter table.
                 let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
-                let w = &mut waiters[i];
-                if !w.active
-                    || w.firing
-                    || gpu_filter.is_some_and(|g| g != w.gpu)
-                    || sid_filter.is_some_and(|sid| sid != w.semsurf_id)
-                {
+                i = next_fast_semsurf_waiter(waiters, i, gpu_filter, sid_filter).0;
+                if i == MAX_FAST_SEMSURF_WAITERS {
                     None
                 } else {
+                    let w = &mut waiters[i];
                     let s_idx = w.surf_slot as usize;
                     let surfs = unsafe { &*core::ptr::addr_of!(FAST_SEMSURFS) };
                     if s_idx < MAX_FAST_SEMSURFS
@@ -14771,7 +14864,7 @@ fn pump_fast_semsurf_waiters_inner(
 /// Fast-path no-op (single atomic load) when no lock-decoupled waiters exist.
 #[inline(never)]
 pub(crate) fn pump_fast_semsurf_waiters(gpu: u32) {
-    if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+    if !fast_semsurf_has_waiters() {
         return;
     }
     let _ = pump_fast_semsurf_waiters_inner(
@@ -14781,6 +14874,11 @@ pub(crate) fn pump_fast_semsurf_waiters(gpu: u32) {
         true,
         &mut AllocLockedSemMem,
     );
+}
+
+/// Fast controls publish and retire waiters without rebuilding the RM event snapshot.
+pub(crate) fn fast_semsurf_has_waiters() -> bool {
+    FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
 }
 
 /// Lock-decoupled fast path for `nv_rs_modeset_semsurf_read`.
@@ -15011,6 +15109,8 @@ fn fast_semsurf_control_with(
             }
             // Re-check after lowering monitoredFenceThreshold to close the lost-IRQ window
             // if the GPU wrote `>= wait_val` right before threshold lowering became visible.
+            // Pair waiter publication with the IRQ's fence before its waiter-count load.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             if let Ok(cur2) = read_fast_semsurf_value(&pin.rec, index, os) {
                 if cur2 >= wait_val {
                     let need_write = new_val != 0 && new_val > cur2;
@@ -24369,6 +24469,116 @@ mod tests {
     }
 
     #[test]
+    fn fast_semsurf_scans_skip_empty_slots_under_one_lock_hold() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        static FIRED: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn record_cb(
+            arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h: u32,
+            _d: u32,
+            _st: u32,
+        ) {
+            FIRED.store(
+                FIRED.load(Ordering::Acquire) * 10 + arg as u64,
+                Ordering::Release,
+            );
+        }
+        let mut os = MockSemOs::new();
+        assert!(publish_fast_semsurf_entry(&FastSemSurf {
+            active: true,
+            is_64bit: true,
+            monitored_fence: true,
+            client: 0xc1d6_0001,
+            handle: 0x000b_0601,
+            gpu: 0x206,
+            semsurf_id: 906,
+            sem_pages: 0x1001,
+            sem_size: 256,
+            slots: 4,
+            ..FastSemSurf::EMPTY
+        }));
+        // (slot, gpu, already firing, callback argument, index, value waited for)
+        let seeds = [
+            (0usize, 0x206u32, false, 1u64, 0u64, 10u64),
+            (63, 0x207, false, 2, 1, 5),
+            (64, 0x206, false, 3, 1, 20),
+            (300, 0x206, true, 4, 2, 5),
+            (511, 0x206, false, 5, 3, 30),
+        ];
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, which gives this thread the table alone.
+            let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+            for (slot, gpu, firing, arg, index, wait_val) in seeds {
+                table[slot] = FastSemWaiter {
+                    active: true,
+                    firing,
+                    direct_cb: true,
+                    semsurf_id: 906,
+                    gpu,
+                    client: 0xc1d6_0001,
+                    index,
+                    wait_val,
+                    callback_fn: record_cb as *const () as usize as u64,
+                    callback_arg: arg,
+                    order: 10 - arg,
+                    ..FastSemWaiter::EMPTY
+                };
+                FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
+            }
+            let next = |from, gpu, sid| next_fast_semsurf_waiter(table, from, gpu, sid);
+            assert_eq!(next(0, Some(0x207), None), (63, false));
+            assert_eq!(next(65, None, Some(906)), (511, true));
+            assert_eq!(next(0, None, Some(907)), (MAX_FAST_SEMSURF_WAITERS, false));
+        }
+
+        let at = |index: usize| index * FAST_SEMSURF_STRIDE as usize;
+        let fence = |index: usize| at(index) + FAST_SEMSURF_MONITORED_FENCE_OFF as usize;
+        for index in 0..4 {
+            os.wr64(0x1001, fence(index), u64::MAX);
+        }
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(!rearm_fast_semsurf_thresholds(Some(0x208), &mut os));
+        assert_eq!(TEST_FAST_SEMSURF_LOCKS.get(), 1);
+        // Only the matching firing waiter at 300 requires a retry.
+        assert!(rearm_fast_semsurf_thresholds(Some(0x206), &mut os));
+        let armed = [0, 1, 2, 3].map(|index| os.rd64(0x1001, fence(index)));
+        assert_eq!(armed, [10, 20, u64::MAX, 30]);
+        assert!(TEST_FAST_SEMSURF_LOCKS.get() <= 16);
+
+        for (index, value) in [(0, 10), (1, 20), (3, 30)] {
+            os.wr64(0x1001, at(index), value);
+        }
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(pump_fast_semsurf_waiters_inner(
+            Some(0x206),
+            None,
+            true,
+            true,
+            &mut os
+        ));
+        // Slot order, the last slot included, without the other GPU's and the firing waiter.
+        assert_eq!(FIRED.load(Ordering::Acquire), 135);
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 2);
+        assert!(TEST_FAST_SEMSURF_LOCKS.get() <= 32);
+
+        // A firing waiter still requests a retry when the scan reaches the end without a candidate.
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(rearm_fast_semsurf_thresholds(Some(0x206), &mut os));
+        assert_eq!(TEST_FAST_SEMSURF_LOCKS.get(), 1);
+
+        // The other GPU's waiter is due, but not on the surface asked for: one scan, nothing fires.
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(!pump_fast_semsurf_waiters_inner(Some(0x207), Some(907), true, true, &mut os));
+        assert_eq!(FIRED.load(Ordering::Acquire), 135);
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 2);
+        assert_eq!(TEST_FAST_SEMSURF_LOCKS.get(), 1);
+    }
+
+    #[test]
     fn fast_semsurf_concurrency_races_unpublish_cancel_firing_and_bounds() {
         use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -25282,6 +25492,23 @@ mod tests {
             slots,
         }));
 
+        // The snapshot has no RM work. Fast waiter insert and retirement change IRQ
+        // fallback immediately, without publishing a new snapshot in either direction.
+        sync_fast_nonstall_table(node);
+        let fast_post = || crate::ga10x_events::fast_post_nonstall(rec.gpu, 1);
+        assert_eq!(fast_post(), 0);
+        let mut reg = [0u8; 32];
+        reg[8..16].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(client, 0x104, 0x00da_0003, &mut reg, false, &mut fast_os),
+            Some(0)
+        );
+        assert_eq!(fast_post(), 1);
+        fast_os.wr64(0x1001, 0, 10);
+        assert!(pump_fast_semsurf_waiters_inner(Some(rec.gpu), None, false, true, &mut fast_os));
+        assert_eq!(fast_post(), 0);
+        fast_os.wr64(0x1001, 0, 0);
+
         // A. Older RM waiter (wait=10, new=11) + newer fast waiter (wait=10, new=12):
         //    overflowed unregister MUST defer to RM so older RM waiter (11) is removed,
         //    leaving newer fast waiter (12) intact.
@@ -25305,11 +25532,7 @@ mod tests {
                 .register_semsurf_waiter(&rec, mk_rm_waiter(10, 11), &mut rm_os),
             status::OK
         );
-        let mut reg = [0u8; 32];
-        reg[0..8].copy_from_slice(&0u64.to_le_bytes());
-        reg[8..16].copy_from_slice(&10u64.to_le_bytes());
         reg[16..24].copy_from_slice(&12u64.to_le_bytes());
-        reg[24..32].copy_from_slice(&0u64.to_le_bytes());
         assert_eq!(
             fast_semsurf_control_with(client, 0x104, 0x00da_0003, &mut reg, false, &mut fast_os),
             Some(0)
@@ -25431,7 +25654,7 @@ mod tests {
         assert!(has_async_waiters(&node));
         assert!(FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
         assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 40, 0));
-        assert!(has_async_waiters(&node)); // fast surface still published
+        assert!(!has_async_waiters(&node)); // fast surface still published, with no waiters
         assert!(!FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
 
         // E. The deferred pass shares SEMSURF_KCB between refused HOST engine callbacks and RM
@@ -36155,6 +36378,81 @@ mod tests {
                     assert!(!ensure_client(g, client, owner + 1, 1));
                     assert!(ensure_client(g, client, owner, 1));
                     assert!(find_root(gpu, client).is_some() && find_retired_root(gpu, client).is_none());
+                    drop_client(gpu, client);
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn unconfirmed_device_free_retires_subtree_and_allows_handle_reuse() {
+        let (gpu, owner, client) = (1, 0x9105, 0xc1d0_9105);
+        let (dev, sub, ch) = (0x80_9105, 0x2080_9105, 0xc56f_9105);
+        let mut node = Node::new();
+        let mut timeout_reply = [0u8; 20];
+        wr(&mut timeout_reply, 12, ST_TIMEOUT);
+        let mut busy_reply = [0u8; 20];
+        wr(&mut busy_reply, 12, ST_BUSY_RETRY);
+        let mut not_found_reply = [0u8; 20];
+        wr(&mut not_found_reply, 12, ST_OBJECT_NOT_FOUND);
+        crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::FREE, &timeout_reply),
+                (fw::function::FREE, &busy_reply),
+                (fw::function::FREE, &not_found_reply),
+            ],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    for (parent, object, class) in [
+                        (0, client, CLASS_ROOT),
+                        (client, dev, 0x80),
+                        (dev, sub, 0x2080),
+                        (dev, ch, 0xc56f),
+                    ] {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent,
+                            object,
+                            class,
+                            ..EMPTY
+                        }));
+                    }
+                    // Unconfirmed timeout retires the device subtree without blocking handle reuse.
+                    assert_eq!(
+                        rm_free_object(&mut node.gpu_nice, client, client, dev, true),
+                        Some(Ok(ST_TIMEOUT))
+                    );
+                    assert!(find(client, dev).is_none() && find(client, sub).is_none());
+                    assert!(find(client, ch).is_none() && subdevice_of(client, gpu).is_none());
+                    assert!(has_retired_trees_of(gpu, client));
+                    let tree = mirrors_of(client, dev).next().unwrap().1.retired.unwrap();
+                    assert_eq!(mirrors()[slot_of(client, sub, Some(tree)).unwrap()].retired, Some(tree));
+                    assert_eq!(mirrors()[slot_of(client, ch, Some(tree)).unwrap()].retired, Some(tree));
+
+                    // Reusing the exact same handles succeeds while the retired tree stays isolated.
+                    for (parent, object, class) in [(client, dev, 0x80), (dev, sub, 0x2080)] {
+                        assert!(add(Mirror { gpu, owner, client, parent, object, class, ..EMPTY }));
+                    }
+                    assert_eq!(subdevice_of(client, gpu), Some(sub));
+
+                    // Definite non-gone refusal drops the live device tree instead of retiring it.
+                    assert_eq!(
+                        rm_free_object(&mut node.gpu_nice, client, client, dev, true),
+                        Some(Ok(ST_BUSY_RETRY))
+                    );
+                    assert!(find(client, dev).is_none() && find(client, sub).is_none());
+                    assert_eq!(mirrors_of(client, dev).count(), 1);
+
+                    // Confirmed gone answer (OBJECT_NOT_FOUND) releases the retired device tree.
+                    let retired_dev = mirrors()[slot_of(client, dev, Some(tree)).unwrap()];
+                    let g = ga10x::get(gpu).unwrap();
+                    assert_eq!(
+                        free_device(&mut node.gpu_nice, g, retired_dev),
+                        Ok(ST_OBJECT_NOT_FOUND)
+                    );
+                    assert!(!has_retired_trees_of(gpu, client));
                     drop_client(gpu, client);
                 });
             },

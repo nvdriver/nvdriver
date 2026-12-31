@@ -57,6 +57,7 @@ use nv_rs_core::rmapi::status;
 use nv_rs_core::uvm::interface_dispatch::{UvmPageDirectoryRoot, MAX_UVM_GPUS};
 use nv_rs_core::uvm::replayable_faults::{
     CoalescedFault, FaultPageMapper, ReplayType, ReplayableFaultRing, ServiceSummary,
+    HUB_INTR_REPLAYABLE,
 };
 
 unsafe extern "C" {
@@ -580,22 +581,29 @@ impl FaultIntrOwners {
 
 static UVM_FAULT_INTR_OWNERS: FaultIntrOwners = FaultIntrOwners::new();
 
-/// How many enabled replayable fault rings nvidia_rs services itself (not owned by stock nvidia-uvm.ko): the fault
-/// poll worker's legacy reason is set while any is and cleared once none is. Changed under the RM API node lock.
+/// Enabled replayable rings nvidia_rs owns. This records availability independently of polling demand.
+/// Ring changes hold the RM API node lock.
 static SERVICED_FAULT_RINGS: AtomicU32 = AtomicU32::new(0);
 
 fn uvm_owns_fault_intr(gpu_id: u32) -> bool {
     UVM_FAULT_INTR_OWNERS.owns(gpu_id)
 }
 
-/// One serviced ring more (`on`) or less. The worker is asked to run for every new one (idempotent) and stopped only
-/// when the last one goes, so one GPU's ring going does not stop another GPU's. Caller holds the RM API node lock,
-/// which the worker holds across a pass: no pass is servicing the ring that goes.
+fn wake_replayable_fault_worker() {
+    // SAFETY: the C shim queues work without sleeping or borrowing the GPU.
+    unsafe { nv_rs_uvm_fault_poll_start() };
+}
+
+fn wake_cancelled_fault_worker() {
+    // SAFETY: the caller holds the RM API node lock and the C shim only schedules fault work.
+    unsafe { nv_rs_uvm_fault_poll_cancels() };
+}
+
+/// Caller holds the RM API node lock, so no worker pass overlaps a change in ring ownership.
 fn serviced_fault_ring(on: bool) {
     if on {
-        SERVICED_FAULT_RINGS.fetch_add(1, Ordering::AcqRel);
-        // SAFETY: only queues the fault worker.
-        unsafe { nv_rs_uvm_fault_poll_start() };
+        SERVICED_FAULT_RINGS.fetch_add(1, Ordering::Relaxed);
+        wake_replayable_fault_worker();
     } else if SERVICED_FAULT_RINGS
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
         == Ok(1)
@@ -832,6 +840,9 @@ struct LiveIrqContext {
     sm_errors: SmErrors,
     hub_paused_for_capacity: AtomicBool,
     quarantined_hub_fault: AtomicQuarantinedHubFault,
+    // Serialized by state_lock. Only set while nvidia_rs owns the queue-1 notification.
+    replayable_armed: AtomicBool,
+    thread_servicing: AtomicBool,
 }
 
 impl LiveIrqContext {
@@ -853,6 +864,8 @@ impl LiveIrqContext {
             sm_errors: SmErrors::new(),
             hub_paused_for_capacity: AtomicBool::new(false),
             quarantined_hub_fault: AtomicQuarantinedHubFault::new(),
+            replayable_armed: AtomicBool::new(false),
+            thread_servicing: AtomicBool::new(false),
         }
     }
 
@@ -992,6 +1005,31 @@ impl LiveIrqContext {
         self.active_mask.load(Ordering::Acquire) & !self.stuck_mask.load(Ordering::Acquire)
     }
 
+    fn hub_irq_available(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+            && (self.healthy_active_mask() & PMC_BIT_HUB) != 0
+            && !self.hub_paused_for_capacity.load(Ordering::Acquire)
+    }
+
+    /// Caller holds state_lock. A clear gates the level notification until GET catches up.
+    fn set_replayable_notify_locked(&self, pci: *mut c_void, enable: bool) -> Result<bool, NvStatus> {
+        if self.replayable_armed.load(Ordering::Relaxed) == enable {
+            return Ok(false);
+        }
+        let reg = if enable { PFB_NISO_INTR_EN_SET } else { PFB_NISO_INTR_EN_CLEAR };
+        IrqTopIo(pci).write32(reg, HUB_INTR_REPLAYABLE)?;
+        self.replayable_armed.store(enable, Ordering::Release);
+        Ok(true)
+    }
+
+    /// Caller holds state_lock. Keep servicing the ring when HUB delivery is suspended.
+    fn fall_back_to_replayable_polling_locked(&self, pci: *mut c_void) {
+        if self.replayable_armed.load(Ordering::Relaxed) {
+            let _ = self.set_replayable_notify_locked(pci, false);
+            wake_replayable_fault_worker();
+        }
+    }
+
     fn load_servicer(&self) -> StormGuardedServicer {
         StormGuardedServicer {
             active_mask: self.active_mask.load(Ordering::Acquire),
@@ -1011,17 +1049,21 @@ impl LiveIrqContext {
     /// this callback against `mask_stall_under_top_lock` and
     /// `enable_managed_stall_under_top_lock`. Do NOT re-acquire `nv_rs_irq_top_lock`
     /// here (non-recursive spinlock).
-    fn top_half(&self) -> bool {
+    fn top_half(&self) -> (u32, Option<u32>) {
         if !self.armed.load(Ordering::Acquire) {
-            return false;
+            return (NONE, None);
         }
         let pci = self.pci.load(Ordering::Acquire);
         if pci.is_null() {
-            return false;
+            return (NONE, None);
         }
         let mut irq_io = IrqTopIo(pci);
         let servicer = self.load_servicer();
-        matches!(servicer.top_half(&mut irq_io), Ok(true))
+        match servicer.top_half_with_status(&mut irq_io) {
+            Ok((true, raw)) => (WAKE_THREAD, raw),
+            Ok((false, raw)) => (NONE, raw),
+            Err(_) => (NONE, None),
+        }
     }
 
     /// Threaded bottom-half entry for `StormGuardedServicer` with storm-breaker telemetry.
@@ -1030,7 +1072,6 @@ impl LiveIrqContext {
     /// reaches rearming (`XVE_EOI` + `PMC_INTR_EN_SET_0`). If all attempts fail, transitions
     /// explicitly to a disarmed failed-IRQ state instead of leaving PGRAPH silently masked
     /// while `armed` stays true.
-    #[inline(never)]
     fn thread_service(&self, batch: &mut FatalFaultBatch) -> (u32, u64) {
         if !self.armed.load(Ordering::Acquire) {
             return (0, 0);
@@ -1039,10 +1080,25 @@ impl LiveIrqContext {
         if pci.is_null() {
             return (0, 0);
         }
+        {
+            let _state = self.lock_state();
+            self.thread_servicing.store(true, Ordering::Relaxed);
+        }
+        let result = self.thread_service_inner(pci, batch);
+        let _state = self.lock_state();
+        if !self.hub_irq_available() {
+            self.fall_back_to_replayable_polling_locked(pci);
+        }
+        self.thread_servicing.store(false, Ordering::Relaxed);
+        result
+    }
+
+    #[inline(never)]
+    fn thread_service_inner(&self, pci: *mut c_void, batch: &mut FatalFaultBatch) -> (u32, u64) {
         let gpu_id = self.gpu_id.load(Ordering::Acquire);
         let runtime_gen = self.runtime_gen.load(Ordering::Acquire);
         batch.set_gpu_id(gpu_id);
-        let mut io = IrqCheckedIo(pci, Some(&self.sm_errors));
+        let mut io = IrqCheckedIo(pci, Some(self));
         let mut last_err = status::OK;
         let mut outcome = ServiceOutcome::default();
         let mut succeeded = false;
@@ -1212,7 +1268,7 @@ static LIVE_IRQ_CONTEXTS: [LiveIrqContext; MAX_LIVE_GPUS] = [
 
 /// Checked `RegisterIo` adapter over a raw PCI handle used by `LiveIrqContext::thread_service`
 /// without borrowing `LiveEngine`.
-struct IrqCheckedIo<'a>(*mut c_void, Option<&'a SmErrors>);
+struct IrqCheckedIo<'a>(*mut c_void, Option<&'a LiveIrqContext>);
 
 impl RegisterIo for IrqCheckedIo<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -1223,13 +1279,38 @@ impl RegisterIo for IrqCheckedIo<'_> {
         pci_write32_checked(self.0, u64::from(offset), value)
     }
 
+    fn defer_replayable_fault_irq(&mut self, hub_status: Option<u32>) -> Result<bool, NvStatus> {
+        let Some(irq) = self.1 else {
+            return Ok(false);
+        };
+        if !irq.replayable_armed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let status = match hub_status {
+            Some(status) => status,
+            None => self.read32(PFB_NISO_INTR)?,
+        };
+        if is_pri_fault_word(status) {
+            return Err(status::INVALID_STATE);
+        }
+        if (status & HUB_INTR_REPLAYABLE) == 0 {
+            return Ok(false);
+        }
+        let _state = irq.lock_state();
+        let masked = irq.set_replayable_notify_locked(self.0, false)?;
+        if masked {
+            wake_replayable_fault_worker();
+        }
+        Ok(masked)
+    }
+
     fn sm_error_stamp(&mut self) -> u64 {
-        self.1.map_or(0, SmErrors::stamp)
+        self.1.map_or(0, |irq| irq.sm_errors.stamp())
     }
 
     fn sm_error(&mut self, instance: u64, error: &SmError) {
-        if let Some(errors) = self.1
-            && let Some(sm) = errors.add(instance, error)
+        if let Some(irq) = self.1
+            && let Some(sm) = irq.sm_errors.add(instance, error)
         {
             // SAFETY: `self.0` is the live handle that the caller read these registers with.
             unsafe { nv_rs_bringup_note(self.0, NOTE_SM_ERROR_DROPPED, sm) };
@@ -1786,11 +1867,13 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
             // `-ESTALE` so `irq_adapter.c::irq_quiesce` disarms and synchronizes Linux IRQ
             // lines and latches `mask_required = true` for subsequent repair.
             irq.armed.store(false, Ordering::SeqCst);
+            irq.fall_back_to_replayable_polling_locked(pci);
             return IRQ_MASK_RESTORE_FAILED;
         }
         return -5;
     }
     irq.armed.store(false, Ordering::SeqCst);
+    irq.fall_back_to_replayable_polling_locked(pci);
     0
 }
 
@@ -1822,17 +1905,20 @@ pub(crate) unsafe fn live_irq_unmask_under_top_lock(ctx: *mut c_void) -> i32 {
 }
 
 unsafe extern "C" fn live_irq_top(ctx: *mut c_void, _vector: u32) -> u32 {
-    unsafe {
-        if ctx.is_null() {
-            return NONE;
-        }
-        let irq = &*ctx.cast::<LiveIrqContext>();
-        if irq.top_half() {
-            WAKE_THREAD
-        } else {
-            NONE
-        }
+    // SAFETY: the bound callback receives the live IRQ context (or null).
+    unsafe { live_irq_top_status(ctx) }.0
+}
+
+/// Returns the callback result and any stall status read under the owner's top lock.
+///
+/// # Safety
+/// The caller holds the owner's top lock and `ctx` is null or a bound `LiveIrqContext`.
+pub(crate) unsafe fn live_irq_top_status(ctx: *mut c_void) -> (u32, Option<u32>) {
+    if ctx.is_null() {
+        return (NONE, None);
     }
+    // SAFETY: the bound context stays live while the owner's top lock is held.
+    unsafe { &*ctx.cast::<LiveIrqContext>() }.top_half()
 }
 
 unsafe extern "C" fn live_irq_thread(ctx: *mut c_void, _vector: u32) {
@@ -3305,6 +3391,10 @@ impl LiveEngine {
                 }
                 return Err(st);
             }
+            if let Some(irq) = self.replayable_irq_context() {
+                let _state = irq.lock_state();
+                irq.replayable_armed.store(false, Ordering::Release);
+            }
             if was_serviced {
                 serviced_fault_ring(false);
             }
@@ -3347,12 +3437,60 @@ impl LiveEngine {
         self.fault_ring.enabled && self.fault_ring.has_cancelled(is_member)
     }
 
-    /// Services pending GV100 replayable MMU faults from the hardware ring.
+    fn replayable_irq_context(&self) -> Option<&'static LiveIrqContext> {
+        self.live_irq_ctx().filter(|irq| {
+            !self.pci.is_null()
+                && irq.pci.load(Ordering::Acquire) == self.pci
+                && irq.gpu_id.load(Ordering::Acquire) == self.gpu_id
+        })
+    }
+
+    fn mask_replayable_fault_irq(&self) -> Result<bool, NvStatus> {
+        let Some(irq) = self.replayable_irq_context() else {
+            return Ok(false);
+        };
+        let _state = irq.lock_state();
+        irq.set_replayable_notify_locked(self.pci, false)
+    }
+
+    /// Enable the level notification after draining, then check for a producer
+    /// racing the enable. A masked or quarantined HUB retains a polling fallback.
+    #[inline(never)]
+    fn rearm_replayable_fault_irq(&mut self) -> bool {
+        let Some(irq) = self.replayable_irq_context().filter(|irq| irq.hub_irq_available()) else {
+            return false;
+        };
+        let pci = self.pci;
+        let mut idle = false;
+        self.with_unread_faults(|ring, entries| {
+            let mut io = IrqCheckedIo(pci, None);
+            if ring.needs_resync || !matches!(ring.has_pending_faults(&mut io, entries), Ok(false)) {
+                return;
+            }
+            {
+                let _state = irq.lock_state();
+                if !irq.hub_irq_available() || irq.thread_servicing.load(Ordering::Relaxed)
+                    || irq.set_replayable_notify_locked(pci, true).is_err()
+                {
+                    return;
+                }
+            }
+            idle = matches!(ring.has_pending_faults(&mut io, entries), Ok(false));
+            if !idle {
+                let _state = irq.lock_state();
+                let _ = irq.set_replayable_notify_locked(pci, false);
+            }
+        });
+        idle
+    }
+
+    /// Services the hardware ring if requested and delivers ready software cancellations.
     /// Caller must serialize with `nv_rs_uvm_lock`.
     #[inline(never)]
-    pub fn service_replayable_faults(
+    fn service_replayable_faults(
         &mut self,
         mapper: &mut impl FaultPageMapper,
+        drain_ring: bool,
         deliver_cancelled: bool,
     ) -> Option<ServiceSummary> {
         if !self.active
@@ -3363,9 +3501,8 @@ impl LiveEngine {
         {
             return None;
         }
-        // The ring is stock's. A cancel that completed before the take still reaches RC recovery: until then
-        // the MMU_NACK of its channel waits, so nothing else stops that channel.
-        if uvm_owns_fault_intr(self.gpu_id) {
+        // An armed ring or a ring owned by stock can still have completed cancels awaiting RC recovery.
+        if !drain_ring {
             return self.fault_ring.take_ready_cancelled(deliver_cancelled);
         }
         // SAFETY: `fault_ring_cpu` is a live coherent allocation of `fault_ring_entries` 32-byte
@@ -3463,6 +3600,10 @@ impl LiveEngine {
         preserve_hub_state: bool,
         outcome: &mut ServiceOutcome,
     ) -> (StormGuardedServicer, bool) {
+        if let Some(irq) = self.replayable_irq_context() {
+            let _state = irq.lock_state();
+            irq.fall_back_to_replayable_polling_locked(self.pci);
+        }
         self.adopt_irq_pgraph_fifo_restore_debt();
         let prev_hub_quarantined =
             preserve_hub_state && (self.irq_servicer.stuck_mask & PMC_BIT_HUB) != 0;
@@ -3875,6 +4016,7 @@ impl LiveEngine {
         self.irq_handle = core::ptr::null_mut();
         if let Some(irq_ctx) = self.live_irq_ctx() {
             irq_ctx.armed.store(false, Ordering::Release);
+            irq_ctx.replayable_armed.store(false, Ordering::Release);
             irq_ctx
                 .irq_owner
                 .store(core::ptr::null_mut(), Ordering::Release);
@@ -14178,11 +14320,11 @@ impl RegisterIo for LiveEngine {
     }
     fn sm_error_stamp(&mut self) -> u64 {
         let irq = self.live_irq_ctx();
-        IrqCheckedIo(self.pci, irq.map(|irq| &irq.sm_errors)).sm_error_stamp()
+        IrqCheckedIo(self.pci, irq).sm_error_stamp()
     }
     fn sm_error(&mut self, instance: u64, error: &SmError) {
         let irq = self.live_irq_ctx();
-        IrqCheckedIo(self.pci, irq.map(|irq| &irq.sm_errors)).sm_error(instance, error);
+        IrqCheckedIo(self.pci, irq).sm_error(instance, error);
     }
 }
 
@@ -15696,6 +15838,9 @@ impl Engine for LiveEngine {
                     }
                 });
             });
+            if self.fault_ring.has_ready_cancelled() {
+                wake_cancelled_fault_worker();
+            }
         }
         // Queued now, a fault gets a number from before the start.
         if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell())
@@ -16460,7 +16605,7 @@ impl LiveEnginePool {
     }
 
     /// Everything a take of `gpu_id`'s replayable fault interrupt can be refused for: no ownership slot is free, or the
-    /// GET or the replay nvidia_rs owes cannot be written ([`ReplayableFaultRing::hand_over`]). A refusal leaves the
+    /// GET or replay nvidia_rs owes cannot be written, or its notification cannot be masked. A refusal leaves the
     /// ring with nvidia_rs. After `Ok(true)`, [`Self::set_fault_intr_owner`] succeeds as long as the RM API node lock
     /// is held: only a pass over the ring, which takes that lock, makes nvidia_rs owe either again. `Ok(false)`: stock
     /// nvidia-uvm.ko already owns the interrupt. Caller holds the RM API node lock.
@@ -16477,6 +16622,10 @@ impl LiveEnginePool {
             // stock starts from the hardware GET, read after the take: the GET and a replay nvidia_rs owes are
             // written first, an owed global cancel waits for the give-back
             eng.fault_ring.hand_over(&mut IrqCheckedIo(eng.pci, None))?;
+            if eng.mask_replayable_fault_irq()? {
+                // Backfill can still refuse this take. In that case the worker rearms queue 1.
+                wake_replayable_fault_worker();
+            }
         }
         Ok(true)
     }
@@ -16557,8 +16706,7 @@ impl LiveEnginePool {
     /// nvidia_rs services no ring. It leaves stock's rings alone, and drops this reason when none waits.
     fn keep_fault_worker(&self) {
         if self.has_ready_cancelled() {
-            // SAFETY: only queues the fault worker.
-            unsafe { nv_rs_uvm_fault_poll_cancels() };
+            wake_cancelled_fault_worker();
         }
     }
 
@@ -16581,10 +16729,19 @@ impl LiveEnginePool {
         eng.fault_ring.requeue_ready_cancelled(fault)
     }
 
-    pub fn service_all_replayable_faults(
+    #[cfg(test)]
+    fn service_all_replayable_faults(
         &mut self,
         mapper: &mut impl FaultPageMapper,
     ) -> Option<(ServiceSummary, u32)> {
+        self.poll_replayable_faults(mapper).0
+    }
+
+    /// Drains rings awaiting service and reports whether they need another pass.
+    pub(crate) fn poll_replayable_faults(
+        &mut self,
+        mapper: &mut impl FaultPageMapper,
+    ) -> (Option<(ServiceSummary, u32)>, bool) {
         let mut total = ServiceSummary {
             raw_fetched: 0,
             coalesced_count: 0,
@@ -16596,13 +16753,21 @@ impl LiveEnginePool {
         };
         let mut cancelled_gpu_id = 0u32;
         let mut any = false;
+        let mut keep_polling = false;
         let start = self.replayable_cancel_cursor % MAX_LIVE_GPUS;
         for step in 0..MAX_LIVE_GPUS {
             let idx = (start + step) % MAX_LIVE_GPUS;
             let eng = &mut self.engines[idx];
             if eng.active && eng.fault_ring.enabled {
+                let drain_ring = !uvm_owns_fault_intr(eng.gpu_id)
+                    && !eng.replayable_irq_context().is_some_and(|irq| {
+                        irq.hub_irq_available() && irq.replayable_armed.load(Ordering::Acquire)
+                    });
+                if drain_ring {
+                    let _ = eng.mask_replayable_fault_irq();
+                }
                 let deliver = total.first_cancelled.is_none();
-                if let Some(s) = eng.service_replayable_faults(mapper, deliver) {
+                if let Some(s) = eng.service_replayable_faults(mapper, drain_ring, deliver) {
                     any = true;
                     total.raw_fetched = total.raw_fetched.saturating_add(s.raw_fetched);
                     total.coalesced_count = total.coalesced_count.saturating_add(s.coalesced_count);
@@ -16618,9 +16783,10 @@ impl LiveEnginePool {
                         self.replayable_cancel_cursor = (idx + 1) % MAX_LIVE_GPUS;
                     }
                 }
+                keep_polling |= drain_ring && !eng.rearm_replayable_fault_irq();
             }
         }
-        any.then_some((total, cancelled_gpu_id))
+        (any.then_some((total, cancelled_gpu_id)), keep_polling)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -17083,7 +17249,11 @@ impl LiveEnginePool {
         let stopped_fault_ring = engine.fault_ring.enabled
             || !engine.fault_ring_cpu.is_null()
             || !engine.fault_ring_dev.is_null();
-        engine.defer_fault_ring_disable();
+        // The removed device can do no DMA, so the ring is reset rather than deferred.
+        if engine.fault_ring_serviced() {
+            serviced_fault_ring(false);
+        }
+        engine.fault_ring.reset();
         engine.scrub_ce.active = false;
         engine.scrub_ce.retire_pending = false;
         engine.scrub_ce.init_retry_pending = false;
@@ -18297,6 +18467,17 @@ impl LiveEnginePool {
             .map(|idx| idx as u8)
     }
 
+    fn update_nvlink_peer_route(eng: &mut LiveEngine, peer_id: u8, link_mask: Option<u8>) {
+        use nv_rs_core::gpu::nvlink_gv100 as nvl;
+
+        let config @ [c0, c1, c2] = nvl::hshub_peer_config(eng, peer_id, link_mask);
+        // SAFETY: The active engine holds the live PCI token for the duration of this request.
+        let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, 0) };
+        if rc != 0 {
+            nvl::program_hshub_peer(eng, peer_id, config);
+        }
+    }
+
     /// Allocates peer IDs and programs the bidirectional GV100 hardware PCIe P2P Mailbox
     /// (`_nv039348rm` -> `_nv039581rm` in both directions) between `gpu_a` and `gpu_b`.
     #[inline(never)]
@@ -18358,25 +18539,7 @@ impl LiveEnginePool {
             let apply_hshub =
                 |eng: &mut LiveEngine, peer_id: u8, link_mask: u8| -> (u32, u32, u32) {
                     use nv_rs_core::gpu::nvlink_gv100 as nvl;
-                    let mask = u32::from(link_mask & nvl::GV100_LINK_MASK);
-                    let mut c0 = eng.rd32(u64::from(nvl::HSHUB_CONFIG0));
-                    let mut c1 = eng.rd32(u64::from(nvl::HSHUB_CONFIG1));
-                    let mut c2 = eng.rd32(u64::from(nvl::HSHUB_CONFIG2));
-                    let c6 = eng.rd32(0x001f_bc18);
-                    c0 &= !(1u32 << (16 + u32::from(peer_id)));
-                    if peer_id < 4 {
-                        let shift = u32::from(peer_id) * 8;
-                        c1 = (c1 & !(0xffu32 << shift)) | (mask << shift);
-                    } else {
-                        let shift = u32::from(peer_id - 4) * 8;
-                        c2 = (c2 & !(0xffu32 << shift)) | (mask << shift);
-                    }
-                    let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
-                    if rc != 0 {
-                        // Fallback direct write when PMU is not booted/enforcing priv level.
-                        let _ = nvl::program_hshub_peer(eng, peer_id, link_mask);
-                    }
-                    let _ = nvl::set_use_nvlink_peer(eng, peer_id, true);
+                    Self::update_nvlink_peer_route(eng, peer_id, Some(link_mask));
                     (
                         eng.rd32(u64::from(nvl::HSHUB_CONFIG0)),
                         eng.rd32(u64::from(nvl::HSHUB_CONFIG1)),
@@ -18460,35 +18623,15 @@ impl LiveEnginePool {
                 self.engines[idx_b].p2p_peers[peer_b].refcount = new_rc;
             }
             if new_rc == 0 {
-                let clear_hshub = |eng: &mut LiveEngine, peer_id: u8| {
-                    use nv_rs_core::gpu::nvlink_gv100 as nvl;
-                    if peer_id >= 8 {
-                        return;
-                    }
-                    let mut c0 = eng.rd32(u64::from(nvl::HSHUB_CONFIG0));
-                    let mut c1 = eng.rd32(u64::from(nvl::HSHUB_CONFIG1));
-                    let mut c2 = eng.rd32(u64::from(nvl::HSHUB_CONFIG2));
-                    let c6 = eng.rd32(u64::from(nvl::HSHUB_CONFIG6));
-                    c0 |= 1u32 << (16 + u32::from(peer_id));
-                    if peer_id < 4 {
-                        c1 &= !(0xffu32 << (u32::from(peer_id) * 8));
-                    } else {
-                        c2 &= !(0xffu32 << (u32::from(peer_id - 4) * 8));
-                    }
-                    let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
-                    if rc != 0 {
-                        nvl::clear_hshub_peer(eng, peer_id);
-                    }
-                };
                 if self.engines[idx_a].p2p_peers[peer_a].is_nvlink {
-                    clear_hshub(&mut self.engines[idx_a], peer_a as u8);
+                    Self::update_nvlink_peer_route(&mut self.engines[idx_a], peer_a as u8, None);
                 } else {
                     self.engines[idx_a].destroy_p2p_mailbox_slot(peer_a as u8);
                 }
                 self.engines[idx_a].p2p_peers[peer_a] = P2pPeerSlot::empty();
                 if peer_b < 8 && self.engines[idx_b].p2p_peers[peer_b].remote_gpu_id == gpu_a {
                     if self.engines[idx_b].p2p_peers[peer_b].is_nvlink {
-                        clear_hshub(&mut self.engines[idx_b], peer_b as u8);
+                        Self::update_nvlink_peer_route(&mut self.engines[idx_b], peer_b as u8, None);
                     } else {
                         self.engines[idx_b].destroy_p2p_mailbox_slot(peer_b as u8);
                     }
@@ -18655,6 +18798,7 @@ impl LiveEnginePool {
                         Ordering::Acquire,
                     );
                     irq_ctx.armed.store(false, Ordering::SeqCst);
+                    irq_ctx.replayable_armed.store(false, Ordering::Release);
                     irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
                 }
                 if !engine.active {
@@ -20106,6 +20250,7 @@ mod tests {
 
     thread_local! {
         static FAULT_POLL_STOP_COUNT: Cell<usize> = const { Cell::new(0) };
+        static FAULT_POLL_WAKE_COUNT: Cell<usize> = const { Cell::new(0) };
     }
 
     #[unsafe(no_mangle)]
@@ -20115,6 +20260,7 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_fault_poll_start() {
+        FAULT_POLL_WAKE_COUNT.with(|c| c.set(c.get() + 1));
     }
 
     /// The worker's reason of its own, which a stop of the legacy rings leaves.
@@ -20416,6 +20562,7 @@ mod tests {
         fail_tsg_preempt_write: bool,
         clear_runlist_preempt_on_ce_reset: bool,
         hub_fault_status: u32,
+        replayable_notify_enabled: Option<bool>,
         gr_busy_forever: bool,
         fail_gr_cur_ctx_read: bool,
         forward_pci_command: bool,
@@ -20506,6 +20653,7 @@ mod tests {
                 fail_tsg_preempt_write: false,
                 clear_runlist_preempt_on_ce_reset: false,
                 hub_fault_status: 0,
+                replayable_notify_enabled: None,
                 gr_busy_forever: false,
                 fail_gr_cur_ctx_read: false,
                 forward_pci_command: false,
@@ -20529,6 +20677,12 @@ mod tests {
         fn pci_read32(&mut self, offset: u64) -> Result<u32, NvStatus> {
             if let Some(v) = self.read_seq.get_mut(&offset).and_then(|q| q.pop_front()) {
                 return Ok(v);
+            }
+            if offset == u64::from(PMC_INTR_0) && self.replayable_notify_enabled == Some(true)
+                && self.plain_regs.get(&u64::from(PFB_NISO_INTR))
+                    .is_some_and(|bits| bits & HUB_INTR_REPLAYABLE != 0)
+            {
+                return Ok(PMC_BIT_HUB);
             }
             if let Some(v) = self.pfifo.as_mut().and_then(|p| p.read(offset)) {
                 return Ok(v);
@@ -20691,6 +20845,15 @@ mod tests {
                 || self.fail_ccsr_command.is_some_and(|(reg, bit)| reg == offset && val & bit != 0)
             {
                 return Err(status::INVALID_STATE);
+            }
+            if let Some(enabled) = &mut self.replayable_notify_enabled
+                && (val & HUB_INTR_REPLAYABLE) != 0
+            {
+                match offset as u32 {
+                    PFB_NISO_INTR_EN_SET => *enabled = true,
+                    PFB_NISO_INTR_EN_CLEAR => *enabled = false,
+                    _ => {}
+                }
             }
             if self.latching_regs.contains(&offset) {
                 self.plain_regs.insert(offset, val);
@@ -21117,7 +21280,15 @@ mod tests {
     fn gv100_interrupt_method_of_a_channel_posts_the_host_event() {
         let irq = Gv100Irq::new(0x8000_0000);
         assert_eq!(irq.pfifo(|p| p.enabled), [0x1100, 0x1100]);
+        irq.0.with(|m| {
+            m.read_seq.insert(0x100, [0, u32::MAX].into());
+            m.read_seq.insert(0x140, [u32::MAX].into());
+        });
         assert_eq!(irq.top(), (crate::irq::HANDLED, [1, 1, 0]));
+        irq.0.with(|m| {
+            assert_eq!(m.read_seq.remove(&0x100).unwrap().len(), 1);
+            assert_eq!(m.read_seq.remove(&0x140).unwrap().len(), 1);
+        });
         assert_eq!(POSTS_AT_ACK.load(Ordering::Relaxed), 0, "acknowledged before the post");
         assert_eq!(irq.0.with(|m| m.reg_writes.last().copied()), Some((0x8_8704, 0)));
         assert_eq!(irq.acknowledged(), Some(0x8000_0000));
@@ -21331,7 +21502,7 @@ mod tests {
             irq.0.with(|m| m.read_seq.insert(0x100, reads.iter().copied().collect()));
             irq.pfifo(|p| p.pending = pending);
             let mut threads = 0;
-            for n in 0..4 {
+            for n in 0..reads.len() + 2 {
                 if n > 0 && irq.pfifo(|p| p.read(0x100).unwrap() & p.enabled[0]) == 0 { break }
                 irq.0.with(|m| m.reg_writes.clear());
                 if irq.top().0 == WAKE_THREAD {
@@ -21360,18 +21531,17 @@ mod tests {
             }
             // Failed reads with nothing pending, and one failed read after a late interrupt.
             assert_eq!(run(&[0, 0xbadf_1100, 0xbadf_1100, 0xbadf_1100, 0xbadf_1100], host), (0, [0x1100; 2], 0), "{host:#x}");
-            for reads in [&[0][..], &[0, 0x100], &[0, 0x100, 0x100], &[0, 0x1000, 0, 0x100, 0x100], &[0, 0x100, 0, 0x100]] {
-                let reads = [reads, &[0xbad0_0000]].concat();
-                assert_eq!(run(&reads, host | 1), (0, [0x1100; 2], 1), "{host:#x}: {reads:x?}");
+            for reads in [&[0xbad0_0000][..], &[0, 0xbad0_0000], &[0, 0xbad0_0000, 0x100, 0x100]] {
+                assert_eq!(run(reads, host | 1), (0, [0x1100; 2], 1), "{host:#x}: {reads:x?}");
             }
         }
         // A source that is not nvdriver's is masked (even if the post-mask read faults), unless it already cleared.
         GV100_IRQ.active_mask.store(PMC_BIT_PGRAPH, Ordering::Relaxed);
-        assert_eq!(run(&[0x100; 4], 0), (0, [0x1100; 2], 0));
+        assert_eq!(run(&[0x100, 0x100, 0], 0), (0, [0x1100; 2], 0));
         assert_eq!(run(&[], 1), (1, [0x1000, 0x1100], 0));
         for (pending, post_mask, en) in [(0, 0, 0x1100), (1, 0x100, 0x1000), (1, 0xbad0_0000, 0x1000), (1, u32::MAX, 0x1000)] {
             irq.pfifo(|p| (p.pending, p.enabled[0]) = (pending, 0x1100));
-            irq.0.with(|m| m.read_seq.insert(0x100, [0x100, 0x100, 0x100, 0x100, post_mask].into()));
+            irq.0.with(|m| m.read_seq.insert(0x100, [0x100, 0x100, post_mask].into()));
             assert_eq!(([irq.top().0, irq.top().0], irq.pfifo(|p| p.enabled[0])), ([crate::irq::HANDLED, NONE], en), "{post_mask:#x}");
         }
     }
@@ -37751,6 +37921,13 @@ mod tests {
         packet
     }
 
+    fn replayable_pte_fault_packet(inst_ptr: u64, fault_addr: u64) -> [u32; 8] {
+        let mut packet = fatal_replayable_fault_packet(inst_ptr, fault_addr);
+        // Non-fatal PTE fault (type 2, replayable bit 7, valid bit 31).
+        packet[7] = (1 << 31) | (1 << 7) | 2;
+        packet
+    }
+
     fn install_replayable_fault_ring(
         engine: &mut LiveEngine,
         gpu_id: u32,
@@ -37779,6 +37956,215 @@ mod tests {
             reported.push((gpu_id, fault.inst_ptr));
         }
         reported
+    }
+
+    struct MapSelectedVa {
+        ok_va: u64,
+    }
+    impl FaultPageMapper for MapSelectedVa {
+        fn map_fault_page(
+            &mut self,
+            fault: &nv_rs_core::uvm::replayable_faults::CoalescedFault,
+        ) -> nv_rs_core::uvm::replayable_faults::FaultMapResult {
+            if fault.page_va == self.ok_va {
+                nv_rs_core::uvm::replayable_faults::FaultMapResult::Mapped {
+                    pdb_phys: 0x3000_0000,
+                }
+            } else {
+                nv_rs_core::uvm::replayable_faults::FaultMapResult::Cancel
+            }
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_replayable_notify_wakes_fault_service_and_rearms_when_idle() {
+        const GPU: u32 = 7;
+        const INST: u64 = 0x7_fc12_0000;
+        const MANAGED_VA: u64 = 0x7b9b_a080_0000;
+        const PUT: u64 = nv_rs_core::uvm::replayable_faults::FAULT_BUFFER_PUT as u64;
+        let irq = &LIVE_IRQ_CONTEXTS[0];
+        let irq_fixture = Gv100Irq::with_stall(0, Some(irq));
+        let mock = &irq_fixture.0;
+        irq.sync_from_engine(mock.pci(), GPU, 1, StormGuardedServicer::new(GV100_LIVE_IRQ_MASK));
+        assert_eq!(irq.unmask_inner(false), 0);
+        mock.with(|m| m.replayable_notify_enabled = Some(false));
+
+        let mut ring = [[0u32; 8]; 8];
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU, mock.pci(), &mut ring);
+        pool.engines[0].irq_ctx_slot = 0;
+        let packets = pool.engines[0].fault_ring_cpu.cast::<[u32; 8]>();
+        let submit = |index, packet| {
+            // SAFETY: The model owns the live ring, and both submitted indices are in bounds.
+            unsafe { packets.add(index).write_volatile(packet) };
+        };
+        let mut mapper = MapSelectedVa { ok_va: MANAGED_VA };
+
+        // No managed pages and no faults. The startup pass enables IRQ delivery and goes idle.
+        assert_eq!(pool.poll_replayable_faults(&mut RejectAllFaults), (None, false));
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(true));
+        assert_eq!(mock_writes_to(u64::from(PFB_NISO_INTR_EN_SET)), [HUB_INTR_REPLAYABLE]);
+
+        // The capacity pause takes precedence while a healthy active mask is still visible.
+        irq.hub_paused_for_capacity.store(true, Ordering::Release);
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, true));
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(false));
+        irq.hub_paused_for_capacity.store(false, Ordering::Release);
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, false));
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(true));
+
+        // A non-managed illegal address still wakes the worker and completes CANCEL_GLOBAL.
+        submit(0, fatal_replayable_fault_packet(INST, 0x1000));
+        FAULT_POLL_WAKE_COUNT.with(|count| count.set(0));
+        mock.with(|m| {
+            m.plain_regs.insert(PUT, 1);
+            m.plain_regs.insert(u64::from(PFB_NISO_INTR), HUB_INTR_REPLAYABLE);
+        });
+        let mut batch = FatalFaultBatch::new(GPU);
+        irq.thread_service(&mut batch);
+        assert!(batch.get(0).is_none());
+        assert_eq!(FAULT_POLL_WAKE_COUNT.with(Cell::get), 1);
+        assert_eq!(irq.stuck_mask.load(Ordering::Acquire), 0);
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(false));
+        assert!(mock_writes_to(u64::from(PFB_NISO_INTR)).is_empty());
+        mock.with(|m| m.plain_regs.remove(&u64::from(PFB_NISO_INTR)));
+        let (serviced, keep_polling) = pool.poll_replayable_faults(&mut RejectAllFaults);
+        let (summary, gpu) = serviced.unwrap();
+        assert_eq!((gpu, summary.first_cancelled.unwrap().inst_ptr), (GPU, INST));
+        assert_eq!(summary.replay_issued, ReplayType::CancelGlobal);
+        assert!(!keep_polling);
+
+        // A managed fault arrives after the first HUB read in a threaded pass.
+        submit(1, replayable_pte_fault_packet(INST, MANAGED_VA));
+        mock.with(|m| {
+            m.plain_regs.insert(PUT, 2);
+            m.plain_regs.insert(u64::from(PFB_NISO_INTR), HUB_INTR_REPLAYABLE);
+            m.read_seq.insert(u64::from(PFB_NISO_INTR), [0].into());
+        });
+        irq.thread_service(&mut batch);
+        assert_eq!(FAULT_POLL_WAKE_COUNT.with(Cell::get), 2);
+        assert_eq!(irq.stuck_mask.load(Ordering::Acquire), 0);
+        mock.with(|m| m.plain_regs.remove(&u64::from(PFB_NISO_INTR)));
+        let (serviced, keep_polling) = pool.poll_replayable_faults(&mut mapper);
+        let (summary, _) = serviced.unwrap();
+        assert_eq!(summary.pages_mapped, 1);
+        assert_eq!(summary.replay_issued, ReplayType::Start);
+        assert!(!keep_polling);
+
+        // While idle, even a pass for other GPUs leaves this ring and its PUT untouched.
+        mock.with(|m| m.read_seq.insert(PUT, [2].into()));
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, false));
+        assert_eq!(mock.with(|m| m.read_seq[&PUT].len()), 1);
+
+        // Stock may program its own mask after take. The built-in worker leaves it alone.
+        let saved = SERVICED_FAULT_RINGS.swap(1, Ordering::Relaxed);
+        assert_eq!(pool.set_fault_intr_owner(GPU, true), Ok(()));
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(false));
+        mock.with(|m| m.replayable_notify_enabled = Some(true));
+        let writes = mock.with(|m| m.reg_writes.len());
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, false));
+        assert_eq!(mock.with(|m| m.reg_writes.len()), writes);
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(true));
+        mock.with(|m| {
+            m.replayable_notify_enabled = Some(false);
+            m.plain_regs.insert(0x10_0e40, 2);
+        });
+        assert_eq!(pool.set_fault_intr_owner(GPU, false), Ok(()));
+        assert_eq!(SERVICED_FAULT_RINGS.swap(saved, Ordering::Relaxed), 1);
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, false));
+
+        // Quiescing HUB switches to polling. A packet racing the next unmask keeps the worker active.
+        // SAFETY: the fixture installed this static context as the stall IRQ callback.
+        let masked = unsafe { live_irq_mask(core::ptr::from_ref(irq).cast_mut().cast()) };
+        assert_eq!(masked, 0);
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(false));
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, true));
+        assert_eq!(irq.unmask_inner(false), 0);
+        mock.with(|m| m.read_seq.insert(PUT, [2, 2, 3].into()));
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, true));
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(false));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_armed_replayable_ring_delivers_software_cancellations() {
+        const GPU: u32 = 0x0e00;
+        const INST: u64 = 0x7_fc12_0000;
+        const VA: u64 = 0x7000;
+        const SLOT: usize = MAX_LIVE_GPUS - 2;
+        const PUT: u64 = nv_rs_core::uvm::replayable_faults::FAULT_BUFFER_PUT as u64;
+        let mock = MockPraminGuard::install();
+        let irq = &LIVE_IRQ_CONTEXTS[SLOT];
+        irq.sync_from_engine(mock.pci(), GPU, 1, StormGuardedServicer::new(GV100_LIVE_IRQ_MASK));
+        irq.armed.store(true, Ordering::Release);
+        irq.replayable_armed.store(true, Ordering::Release);
+
+        let mut ring = [[0; 8]; 8];
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[SLOT], GPU, mock.pci(), &mut ring);
+        pool.engines[SLOT].irq_ctx_slot = SLOT as u8;
+        mock.with(|m| m.read_seq.insert(PUT, [0].into()));
+
+        let check_delivery = |pool: &mut LiveEnginePool, expected_inst| {
+            assert!(pool.has_ready_cancelled());
+            let (serviced, keep_polling) = pool.poll_replayable_faults(&mut RejectAllFaults);
+            let (summary, gpu) = serviced.expect("the armed ring still owes software delivery");
+            let fault = summary.first_cancelled.unwrap();
+            assert_eq!((gpu, fault.inst_ptr, fault.page_va), (GPU, expected_inst, VA));
+            assert_eq!((summary.raw_fetched, summary.replay_issued), (0, ReplayType::None));
+            assert!(!pool.has_ready_cancelled());
+            assert!(!keep_polling);
+            assert!(irq.replayable_armed.load(Ordering::Acquire));
+            assert_eq!(pool.replayable_cancel_cursor, SLOT + 1);
+        };
+
+        // RC requeues an identity after one pass has rearmed the interrupt.
+        assert!(pool.requeue_replayable_cancelled(GPU, INST, VA));
+        check_delivery(&mut pool, INST);
+
+        // A stopped channel's unread fatal packet queues an unattributable fault.
+        mock.with(|m| {
+            assert_eq!(m.read_seq[&PUT].len(), 1);
+            m.read_seq.insert(PUT, [1].into());
+        });
+        let packet = pool.engines[SLOT].fault_ring_cpu.cast::<[u32; 8]>();
+        // SAFETY: packet points to the first entry of the live ring installed above.
+        unsafe { packet.write_volatile(fatal_replayable_fault_packet(INST, VA)) };
+        CANCELS_WANT_WORKER.set(false);
+        pool.end_mmu_faults(GPU, INST);
+        assert!(CANCELS_WANT_WORKER.replace(false));
+        check_delivery(&mut pool, 0);
+        assert_eq!(pool.poll_replayable_faults(&mut RejectAllFaults), (None, false));
+        mock.with(|m| {
+            assert_eq!(m.read_seq[&PUT].len(), 1);
+            assert!(m.reg_writes.is_empty());
+        });
+        irq.replayable_armed.store(false, Ordering::Release);
+        irq.armed.store(false, Ordering::Release);
+        irq.pci.store(core::ptr::null_mut(), Ordering::Release);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn removed_pci_slot_drops_only_its_own_replayable_service_reference() {
+        let mut pool = LiveEnginePool::new();
+        let mock = MockPraminGuard::install();
+        let saved = SERVICED_FAULT_RINGS.swap(2, Ordering::Relaxed);
+        FAULT_POLL_STOP_COUNT.with(|count| count.set(0));
+        for (slot, engine) in pool.engines[..2].iter_mut().enumerate() {
+            engine.gpu_id = slot as u32 + 1;
+            engine.removing_pci = mock.pci();
+            engine.fault_ring.enabled = true;
+        }
+
+        assert_eq!(pool.finish_retire_removed_pci_slot(0, 1, mock.pci()), (true, 1));
+        assert_eq!(SERVICED_FAULT_RINGS.load(Ordering::Relaxed), 1);
+        assert_eq!(FAULT_POLL_STOP_COUNT.with(Cell::get), 0);
+        assert_eq!(pool.finish_retire_removed_pci_slot(0, 1, mock.pci()), (false, 0));
+        assert_eq!(pool.finish_retire_removed_pci_slot(1, 2, mock.pci()), (true, 2));
+        assert_eq!(SERVICED_FAULT_RINGS.swap(saved, Ordering::Relaxed), 0);
+        assert_eq!(FAULT_POLL_STOP_COUNT.with(Cell::get), 1);
     }
 
     #[test]
@@ -37898,24 +38284,6 @@ mod tests {
 
     #[test]
     fn continuous_gpu0_cancels_do_not_starve_gpu1_fault_service_or_rc_delivery() {
-        struct MapSelectedVa {
-            ok_va: u64,
-        }
-        impl FaultPageMapper for MapSelectedVa {
-            fn map_fault_page(
-                &mut self,
-                fault: &nv_rs_core::uvm::replayable_faults::CoalescedFault,
-            ) -> nv_rs_core::uvm::replayable_faults::FaultMapResult {
-                if fault.page_va == self.ok_va {
-                    nv_rs_core::uvm::replayable_faults::FaultMapResult::Mapped {
-                        pdb_phys: 0x3000_0000,
-                    }
-                } else {
-                    nv_rs_core::uvm::replayable_faults::FaultMapResult::Cancel
-                }
-            }
-        }
-
         let mock = MockPraminGuard::install();
         mock.with(|m| {
             m.plain_regs.insert(0x10_0e44, 1);
@@ -37946,9 +38314,7 @@ mod tests {
         // fault while GPU_B's earlier cancellation is still queued.
         // Round-robin MUST deliver GPU_B's queued cancellation on pass 2 AND map GPU_B's
         // serviceable fault without starvation!
-        let mut ok_pkt = fatal_replayable_fault_packet(0x7_fc0e_4000, OK_VA);
-        // Non-fatal PTE fault (fault_type = 2, replayable bit 7 = 1, valid bit 31 = 1).
-        ok_pkt[7] = (1u32 << 31) | (1u32 << 7) | 2;
+        let ok_pkt = replayable_pte_fault_packet(0x7_fc0e_4000, OK_VA);
         // SAFETY: `fault_ring_cpu` points into the live 8-entry `ring_a`/`ring_b` buffers
         // installed above; index 1 is within bounds and written through the stored ring pointer.
         unsafe {
