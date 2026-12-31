@@ -567,3 +567,65 @@ fn every_park_and_kick_note_stops_at_the_cap() {
     assert_eq!(note_take(u32::MAX), None);
     const { assert!(note::KICK != note::PARK && note::KICK > note::FIRST_PARK) };
 }
+
+#[test]
+fn top_and_rearm_treat_pri_fault_words_as_faulted() {
+    let mut routing = Routing {
+        gr_bit: 12,
+        ce_bit: [u32::MAX; MAX_LCE],
+    };
+    routing.ce_bit[0] = 5;
+    let nonstall_mask = (1 << 12) | (1 << 5);
+    let stall_mask = 1 << 12;
+
+    // PRI fault on PMC_INTR_STALL or PMC_INTR_NONSTALL: unclaimed, no writes.
+    for (stall_word, raw_word) in [
+        (0xbadf_5002, 0),
+        (0, 0xbadf_5002),
+        (0xbad0_1000, 0xbad0_1000),
+    ] {
+        let mut io = Mock::default();
+        io.set(PMC_INTR_STALL, stall_word);
+        io.set(PMC_INTR_EN_STALL, 1 << 8);
+        io.set(PMC_INTR_NONSTALL, raw_word);
+        let t = top(&mut io, &routing, nonstall_mask, stall_mask);
+        assert_eq!(t, Top::default());
+        assert!(io.writes.is_empty());
+    }
+
+    // PRI fault on PMC_INTR_EN_STALL: does not synthesize foreign stall bits.
+    {
+        let mut io = Mock::default();
+        io.set(PMC_INTR_STALL, 1 << 3);
+        io.set(PMC_INTR_EN_STALL, 0xbadf_5008);
+        io.set(PMC_INTR_NONSTALL, 0);
+        let t = top(&mut io, &routing, nonstall_mask, stall_mask);
+        assert_eq!(t.foreign, 0);
+        assert!(!t.claimed);
+    }
+
+    // PRI fault on GR_NONSTALL_STATUS and CE_INTR_STATUS with bit 1 set (0xbadf_5002):
+    // must NOT write W1C or report event slots; masks both stuck bits instead.
+    {
+        let mut io = Mock::default();
+        io.set(PMC_INTR_STALL, 0);
+        io.set(PMC_INTR_EN_STALL, 0);
+        io.set(PMC_INTR_NONSTALL, nonstall_mask);
+        io.set(GR_NONSTALL_STATUS, 0xbadf_5002);
+        io.set(CE_INTR_STATUS, 0xbad0_0002);
+        let t = top(&mut io, &routing, nonstall_mask, stall_mask);
+        assert!(t.claimed);
+        assert_eq!(t.slots, 0);
+        assert_eq!(t.stuck, nonstall_mask);
+        assert_eq!(
+            io.writes.as_slice(),
+            &[(PMC_INTR_EN_CLEAR_NONSTALL, nonstall_mask)]
+        );
+    }
+
+    // PRI fault on PMC_INTR_STALL in service_and_rearm does not spin on fake races.
+    let mut io = Script::new(&[0xbadf_5000 | GR]);
+    let r = service_and_rearm(&mut io, GR, 4, |_| {});
+    assert!(r.enabled);
+    assert_eq!((r.services, r.races), (1, 0));
+}

@@ -197,6 +197,7 @@ pub mod note {
     pub const PBDMA_DEVICE: u32 = 0x4c47_03ff;
 }
 
+use super::bar0_poll::is_pri_fault_word;
 pub use crate::gpu::intr_routing::{flags, pack_seen, rate_tick, PtopError, Routing};
 
 impl Routing {
@@ -339,15 +340,15 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
     let stall = io.rd(PMC_INTR_STALL);
     let en0 = io.rd(PMC_INTR_EN_STALL);
     let raw = io.rd(PMC_INTR_NONSTALL);
-    if stall == u32::MAX || raw == u32::MAX {
-        return t; // the GPU is gone
+    if is_pri_fault_word(stall) || is_pri_fault_word(raw) {
+        return t; // the GPU is gone or BAR0 returned a PRI fault
     }
     if stall_mask != 0 && stall & stall_mask != 0 {
         io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
         t.stall = true;
         t.claimed = true;
     }
-    if en0 != u32::MAX {
+    if !is_pri_fault_word(en0) {
         let foreign = stall & en0 & !stall_mask;
         if foreign != 0 {
             t.foreign = foreign;
@@ -360,7 +361,7 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
     t.claimed = true;
     if routing.gr_bit < 32 && p & (1 << routing.gr_bit) != 0 {
         let s = io.rd(GR_NONSTALL_STATUS);
-        if s != u32::MAX && s & NONSTALL_BIT != 0 {
+        if !is_pri_fault_word(s) && s & NONSTALL_BIT != 0 {
             io.wr(GR_NONSTALL_STATUS, NONSTALL_BIT);
             t.slots |= 1 << SLOT_GR0;
         } else {
@@ -373,7 +374,7 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
         }
         let r = CE_INTR_STATUS + CE_STRIDE * i as u32;
         let s = io.rd(r);
-        if s != u32::MAX && s & NONSTALL_BIT != 0 {
+        if !is_pri_fault_word(s) && s & NONSTALL_BIT != 0 {
             io.wr(r, NONSTALL_BIT);
             t.slots |= 1 << slot_of_lce(i);
         } else {
@@ -456,13 +457,13 @@ pub fn service_and_rearm_after_service<B: Bar0>(io: &mut B, stall_mask: u32, r: 
     }
     r.services += 1;
     let p = io.rd(PMC_INTR_STALL);
-    if p != u32::MAX && p & stall_mask != 0 {
+    if !is_pri_fault_word(p) && p & stall_mask != 0 {
         r.races += 1;
         return;
     }
     io.wr(PMC_INTR_EN_SET_STALL, stall_mask);
     let p = io.rd(PMC_INTR_STALL);
-    if p == u32::MAX || p & stall_mask == 0 {
+    if is_pri_fault_word(p) || p & stall_mask == 0 {
         r.enabled = true;
         return;
     }
