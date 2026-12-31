@@ -10081,12 +10081,9 @@ impl LiveEngine {
         }
         // `mark_irq_rearm_after_gr_reset` sets `GR_RESET_DEFER_POLL | GR_RESET_DEFER_IRQ_REARM`.
         mark_irq_rearm_after_gr_reset(self.gpu_id, self.pci);
-        // If another GR0 reset is concurrently in flight, let its completion callback wake
-        // the worker; re-check after recording the flag to close the completion race window.
+        // The flag is recorded before this check. A GR0 reset still in flight runs its
+        // completion callback after the flag is set, so that callback wakes the worker.
         if is_gr_reset_in_flight(self.pci) {
-            if !is_gr_reset_in_flight(self.pci) {
-                notify_gr_reset_complete(self.pci);
-            }
             return;
         }
         request_pgraph_rc_poll(self.gpu_id, None);
