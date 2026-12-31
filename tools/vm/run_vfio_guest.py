@@ -3174,25 +3174,30 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64, amd_hos
     Clamped to at least 39 bits (512 GiB) so single/small-GPU guests fit inside a 39-bit
     host DMAR aperture, while expanding automatically for large multi-GPU guests (e.g.
     8 GPUs -> 512 GiB PCI hole + 16 GiB RAM -> 40 bits / 1024 GiB).
-    QEMU moves guest RAM to 1 TiB on AMD hosts once the hole ends at or past 1012 GiB, so
-    on an AMD host (`amd_host`) the width is computed from the relocated layout: RAM at
-    [1 TiB, 1 TiB + RAM) with the hole above it. That ends at 2036 GiB for 944 GiB RAM with
-    a 64 GiB hole (41 bits) and at 2372 GiB for 1280 GiB RAM with a 64 GiB hole (42 bits).
-    Intel hosts do not get that relocation. A hole of 256 GiB or more (the two-to-seven-GPU
-    contract) is floored to 40 bits: a window ending exactly at the 39-bit aperture edge does
-    not work for multi-GPU guests."""
+    The 64-bit PCI hole starts 2 GiB above guest RAM (q35 keeps 2 GiB of RAM below 4 GiB),
+    so 944 GiB RAM with a 64 GiB hole ends at 1010 GiB and needs 40 bits.
+    QEMU moves guest RAM to 1 TiB on AMD hosts once the hole's last byte is at or past
+    1012 GiB, which takes an exclusive top past 1012 GiB, so that 944 GiB example does not
+    relocate. On an AMD host (`amd_host`) whose hole does relocate, the width comes from the
+    relocated layout: RAM at [1 TiB, 1 TiB + RAM) with the hole above it, ending at 2372 GiB
+    for 1280 GiB RAM with a 64 GiB hole (42 bits). Intel hosts do not get that relocation.
+    A hole of 256 GiB or more (the two-to-seven-GPU contract) is floored to 40 bits: a window
+    ending exactly at the 39-bit aperture edge does not work for multi-GPU guests."""
     ram_gb = (max(0, ram_mb) + 1023) // 1024
     hole = max(0, hole64_gb)
     if hole > 0:
-        # QEMU puts the 64-bit PCI hole above guest RAM + 4 GiB low MMIO, rounded up to
-        # 1 GiB (`pc_pci_hole64_start()` rounds to 1 GiB, not to the hole size); whole GiB
-        # of RAM plus 4 are already on a 1 GiB boundary, so there is nothing left to round.
-        hole_base = ram_gb + 4
+        # QEMU puts the 64-bit PCI hole above the 4 GiB of low MMIO plus the guest RAM that
+        # does not fit below 4 GiB. q35 keeps 2 GiB of RAM below 4 GiB once RAM reaches
+        # 2.75 GiB, so only ram_gb - 2 moves up and the hole starts at ram_gb + 2, rounded up
+        # to 1 GiB (`pc_pci_hole64_start()` rounds to 1 GiB, not to the hole size); whole GiB
+        # of RAM plus 2 are already on a 1 GiB boundary, so there is nothing left to round.
+        hole_base = ram_gb + 2
         top_gb = hole_base + hole
-        if amd_host and top_gb >= 1012:
-            # QEMU moves guest RAM to 1 TiB on AMD hosts once the hole ends at or past
-            # 1012 GiB: RAM sits at [1 TiB, 1 TiB + ram_gb) and the hole starts 1 GiB-aligned
-            # above it, so recompute the top instead of clamping to a fixed width.
+        if amd_host and top_gb > 1012:
+            # QEMU moves guest RAM to 1 TiB on AMD hosts once the hole's last byte is at or
+            # past 1012 GiB, which is an exclusive top past 1012: RAM sits at [1 TiB,
+            # 1 TiB + ram_gb) and the hole starts 1 GiB-aligned above it, so recompute the
+            # top instead of clamping to a fixed width.
             hole_base = 1024 + ram_gb + 4
             top_gb = hole_base + hole
     else:
