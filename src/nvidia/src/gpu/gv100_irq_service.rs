@@ -2634,6 +2634,13 @@ impl StormGuardedServicer {
                 if is_pri_fault_word(en) || en & PFIFO_INTR_0_MMU_FAULT == 0 {
                     break;
                 }
+                if outcome.mmu_fault_left {
+                    // The mask was posted once already this pass and the enable still shows the
+                    // bit: the write did not take effect. Leave PFIFO in `remaining` for the
+                    // isolated quarantine (SD-80) instead of retrying the mask forever; a
+                    // misbehaving device that ignores the write must not wedge the IRQ service.
+                    break;
+                }
                 let masked = io.write32(PFIFO_INTR_EN_0, en & !PFIFO_INTR_0_MMU_FAULT);
                 Self::tag_err(masked, outcome, PMC_BIT_PFIFO)?;
                 outcome.mmu_fault_left = true;
