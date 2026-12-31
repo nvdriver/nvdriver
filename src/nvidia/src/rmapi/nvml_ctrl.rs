@@ -4,10 +4,13 @@
 //!
 //! All handlers are `#[inline(never)]` to keep the main `gpu.rs` dispatch frame well
 //! below the 1,024-byte kernel stack limit.
+use crate::gpu::maxwell_cstep_boost::{boost11, cstep10, gpc_row, Cstep};
+use crate::gpu::pstate40_table;
 use crate::gpu::thermal_power::{NvTemp, ThermalPowerPolicy};
 use crate::gpu::vbios_image::{
     if_present, if_usable, Shape, Table, TableRule, Token, VbiosError, VbiosImage,
 };
+use crate::gpu::vbios_vdt50::{vdt50, vdt50_mode, vdt50_pwm};
 use crate::rmapi::ctrl_common::zero_slice;
 use crate::rmapi::gm107_clocks::{ClockStep, Gm107Clocks, PstateClocks, StepRange, VirtualPstate};
 use crate::rmapi::maxwell_therm::EVENT_USE;
@@ -905,8 +908,7 @@ fn pstate40(
     image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
     perf: &Token,
 ) -> Result<Table, VbiosError> {
-    let at = image.pointer(perf, 0)?;
-    let table = image.header(at, Shape::CountLast, |v| (v == 0x40).then_some((6, 1)))?;
+    let table = pstate40_table::pstate40(image, perf)?;
     if table.sub_size < 2 || table.sub_count <= MCLK_V40 {
         return Err(VbiosError::Version);
     }
@@ -9320,11 +9322,8 @@ impl BoostAndSteps {
         image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
         perf: &Token,
     ) -> Result<Self, VbiosError> {
-        let at = image.pointer(perf, 0x30)?;
-        let boost = image.header(at, Shape::CountLast, |v| (v == 0x11).then_some((6, 6)))?;
-        let at = image.pointer(perf, 0x34)?;
-        let ranges = image.header(at, Shape::Plain, |v| (v == 0x10).then_some((7, 8)))?;
-        let steps = image.second_rows(ranges)?;
+        let boost = boost11(image, perf)?;
+        let Cstep { ranges, steps } = cstep10(image, perf)?;
         // Header size and row sizes must be the known ones.
         if !matches!(boost.form(), [6, 6, _, 6, _])
             || !matches!(ranges.form(), [7, 8, ..])
@@ -9404,21 +9403,6 @@ impl BoostAndSteps {
         }
         Ok(PstateRanges { gpc2_khz, sys2_khz })
     }
-}
-
-/// The only BOOST or CSTEP row for the graphics clock (domain 0) of the P-state with this byte.
-fn gpc_row(
-    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
-    table: Table,
-    pstate: u8,
-) -> Result<u32, VbiosError> {
-    let mut only = None;
-    for row in table.entries() {
-        if image.u16(row)? & 0x3ff == u16::from(pstate) << 5 && only.replace(row).is_some() {
-            return Err(VbiosError::Version);
-        }
-    }
-    only.ok_or(VbiosError::Absent)
 }
 
 /// How SYS2CLK follows GPC2CLK in one P-state.
@@ -9546,7 +9530,15 @@ fn gp102_low_sys_board(
         (b"G6110031450", 0x015d_adb3),
         (b"G6110032450", 0x015d_adb3),
     ];
-    prom_board_listed_image(image, &BOARDS)?.ok_or(VbiosError::Unread)
+    bit_board_listed(image, &BOARDS)
+}
+
+/// [`prom_board_listed`] over a shared image. An image without an `'i'` token is an error.
+pub(crate) fn bit_board_listed(
+    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
+    boards: &[(&[u8], u32)],
+) -> Result<bool, VbiosError> {
+    prom_board_listed_image(image, boards)?.ok_or(VbiosError::Unread)
 }
 
 /// Whether the board is in one of stock's lists (`_nv060129rm`): project and board SKU and, where the
@@ -10852,36 +10844,13 @@ fn read_prom_vbios_volt_pwm_v50_from_image<R>(
 where
     R: FnMut(u32) -> Option<u32>,
 {
-    const VOLT_DEV_SLOT: u32 = 0x0c;
-    const HEADER_MIN_BYTES: u32 = 26;
     const REGULATOR_MODE_PWM: u8 = 3;
-    let token = image.token(BitTokenId::Perf, 2..=2, (VOLT_DEV_SLOT + 4) as u16)?;
-    let ptr = image.pointer(&token, VOLT_DEV_SLOT)?;
-    let ver = image.u8(ptr)?;
-    let hsz = u32::from(image.u8(ptr + 1)?);
-    if ver != 0x50 {
+    let token = image.token(BitTokenId::Perf, 2..=2, 0x10)?;
+    let table = vdt50(image, &token)?;
+    if vdt50_mode(image, table)? != REGULATOR_MODE_PWM {
         return Err(VbiosError::Version);
     }
-    if hsz < HEADER_MIN_BYTES || ptr.checked_add(hsz).is_none_or(|end| end > PROM_BYTES) {
-        return Err(VbiosError::Bounds);
-    }
-    let mode = image.u8(ptr + 4)? & 0x0f;
-    if mode != REGULATOR_MODE_PWM {
-        return Err(VbiosError::Version);
-    }
-    let min_uv = image.u32(ptr + 10)? & 0x001f_ffff;
-    let max_uv = image.u32(ptr + 14)? & 0x001f_ffff;
-    let base_uv = sign_extend_volt_v50_22(image.u32(ptr + 18)?);
-    let offset_scale_uv = sign_extend_volt_v50_22(image.u32(ptr + 22)?);
-    if min_uv < 400_000 || max_uv > 1_600_000 || min_uv > max_uv || offset_scale_uv == 0 {
-        return Err(VbiosError::Bounds);
-    }
-    Ok(VbiosVoltPwmV50 {
-        min_uv,
-        max_uv,
-        base_uv,
-        offset_scale_uv,
-    })
+    vdt50_pwm(image, table)
 }
 
 /// Whether 580.178.04 adds the voltage part to the GPC PLL of a GM107: byte 4 of the noise-aware
@@ -11626,7 +11595,7 @@ fn decode_volt_legacy_block(
 
     let (token, image0_end, delta) = prom_bit_perf_v2_token(&mut rd32, VOLTAGE_MAP_SLOT + 4)?;
     let raw = prom_u32(&mut rd32, token + VOLTAGE_MAP_SLOT);
-    let map = crate::gpu::vbios_voltage_map::voltage_map20_header_with(
+    let map = crate::gpu::vbios_voltage_map::voltage_map20_header(
         adjust_prom_ptr(raw, image0_end, delta)?,
         |at| (at < PROM_BYTES).then(|| prom_u8(&mut rd32, at)),
     )?;

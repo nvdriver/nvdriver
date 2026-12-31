@@ -1904,6 +1904,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             };
             let _ = node.server.free(caller, obj.client, obj.handle, &mut bound);
         };
+        // A duplicated Device starts with its own copy of the default (stock divergence SD-5204).
         let mut dup_entry = src_entry;
         dup_entry.client = obj.client;
         dup_entry.handle = obj.handle;
@@ -5642,6 +5643,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     nested: &mut [],
                 };
                 bound.classes.rusd.r620_caller = r620_rusd;
+                // [S] Failed RM_ALLOC skips copyout (alloc_free.c). NVOS32 sees the constructor's attr directly.
+                let saved_attr = (class == memory::CLASS_VIDEO && params.len() == memory::PARAMS)
+                    .then(|| word(params, 24));
                 let result = if fixed == status::OK {
                     self.server
                         .alloc(caller, &mut request, quad(top, 16) != 0, params, &mut bound)
@@ -5651,6 +5655,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 bound.classes.rusd.r620_caller = false;
                 if result == status::OK {
                     self.record_client_object_gpus(request.root, request.new);
+                } else if let Some(attr) = saved_attr {
+                    set_word(params, 24, attr);
                 }
                 set_word(top, 8, request.new);
                 set_word(top, 12, class);
@@ -6241,6 +6247,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -6298,6 +6305,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -6592,17 +6600,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
-    /// Mirrors a forwarded GSP-RM `0x0080` device or `0x2080` subdevice (recorded only in
-    /// `self.classes` by `on_gsp_legacy_object_alloc`) into `self.server` so host-side controls
-    /// (`server::gsp_host_side_control` and `KernelWatchdog` `0x2080_22xx`) resolve through
-    /// `Server::control_plan` and `Server::control_with_version` without reconstructing hardware
-    /// objects.
-    ///
-    /// Liveness: a confirmed forwarded free removes the `classes` entry (`on_gsp_object_free`), so the
-    /// control then fails. After an ambiguous free (timeout / 0x65) the entry stays, so a host-side
-    /// control still answers for that handle; it is not a liveness proof. The `gsp_host_side_control`
-    /// replies are constant for this GPU and host, but `KernelWatchdog` still changes the GPU's watchdog
-    /// state through such a handle.
+    /// Imports a Device or Subdevice for host controls. A confirmed free removes the mirror,
+    /// but an ambiguous free leaves it usable even for state changes.
     fn ensure_server_host_target(&mut self, caller: &Caller, client: u32, object: u32) -> NvStatus {
         if self.server.resource_meta(client, object).is_some() {
             return status::OK;
@@ -6891,6 +6890,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -9742,6 +9742,7 @@ mod version_negotiation_tests {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -10506,6 +10507,7 @@ mod version_negotiation_tests {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -10565,6 +10567,7 @@ mod version_negotiation_tests {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -10590,6 +10593,7 @@ mod version_negotiation_tests {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -10779,6 +10783,7 @@ mod version_negotiation_tests {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -10859,6 +10864,7 @@ mod version_negotiation_tests {
                     dma_limit: 0,
                     default_pdb: None,
                     default_space_id: 0,
+                    vidmem_physicality: 0,
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,
@@ -10884,6 +10890,7 @@ mod version_negotiation_tests {
                     dma_limit: 0,
                     default_pdb: None,
                     default_space_id: 0,
+                    vidmem_physicality: 0,
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,

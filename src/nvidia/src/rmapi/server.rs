@@ -1072,6 +1072,8 @@ pub fn gsp_host_side_control(cmd: u32) -> bool {
 pub const GSP_HOST_SIDE_CONTROLS: [u32; 9] = [
     0x003e_0102,
     0x003e_0103,
+    // [S] The host Device owns the default (g_device_nvoc.c flags 0x9, video_mem.c).
+    super::gpu::CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY,
     0x0080_1401,
     0x0080_1402,
     0x0080_180d,

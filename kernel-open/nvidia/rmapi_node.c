@@ -9414,7 +9414,7 @@ void nv_rs_rmapi_os_mem_unpin_atomic(u64 token)
         nv_rs_rmapi_alloc_destroy(alloc, charge);
 }
 
-static bool nv_rs_dev_has_translating_iommu(struct device *dev)
+bool nv_rs_dev_has_translating_iommu(struct device *dev)
 {
 #ifdef CONFIG_IOMMU_API
     return nv_rs_dev_translating_domain(dev) != NULL;
