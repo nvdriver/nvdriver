@@ -45416,7 +45416,7 @@ mod tests {
 
         clear_gr_reset_deferred(eng.gpu_id);
         POLL_REQUESTS.with_borrow_mut(|v| v.clear());
-        // SAFETY: `MockPraminGuard` holds the host-test serialization mutex, so mutating
+        // SAFETY: `tools/test_kernel_unit.sh` runs each test binary with `--test-threads=1`, so no other test accesses the process-wide GR-reset hooks concurrently.
         // the global test-only GR-reset hooks has exclusive access for the lifetime of `mock`.
         unsafe {
             nv_rs_test_gr_reset_set_in_flight(false);
@@ -45428,7 +45428,7 @@ mod tests {
         if let Some(ctx) = eng.live_irq_ctx() {
             ctx.stuck_mask.store(0, Ordering::Release);
         }
-        // SAFETY: `MockPraminGuard` exclusively serializes access to the host-test GR-reset flag.
+        // SAFETY: `tools/test_kernel_unit.sh` runs each test binary with `--test-threads=1`, so no other test accesses the process-wide GR-reset hooks concurrently.
         unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
         eng.defer_sched_restore_after_gr_reset();
         notify_gr_reset_complete(eng.pci);
@@ -45473,7 +45473,7 @@ mod tests {
         if let Some(ctx) = eng.live_irq_ctx() {
             ctx.stuck_mask.store(0, Ordering::Release);
         }
-        // SAFETY: `MockPraminGuard` exclusively serializes access to the host-test GR-reset flag.
+        // SAFETY: `tools/test_kernel_unit.sh` runs each test binary with `--test-threads=1`, so no other test accesses the process-wide GR-reset hooks concurrently.
         unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
 
         // Case 4: Synchronous GR0 reset in `rc_recover_preempt_timeout_local` with no
@@ -45539,7 +45539,7 @@ mod tests {
         if let Some(ctx) = eng.live_irq_ctx() {
             ctx.stuck_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
         }
-        // SAFETY: `MockPraminGuard` exclusively serializes access to the host-test GR-reset hook.
+        // SAFETY: `tools/test_kernel_unit.sh` runs each test binary with `--test-threads=1`, so no other test accesses the process-wide GR-reset hooks concurrently.
         unsafe { nv_rs_test_gr_reset_arm(true, -5) };
         assert!(!eng.rc_recover_preempt_timeout_local(0, true, None));
         assert!(!take_irq_rearm_after_gr_reset(eng.gpu_id));
@@ -45549,7 +45549,7 @@ mod tests {
         // must NOT arm IRQ rearm or queue a refresh poll.
         clear_gr_reset_deferred(eng.gpu_id);
         POLL_REQUESTS.with_borrow_mut(|v| v.clear());
-        // SAFETY: `MockPraminGuard` exclusively serializes access to the host-test GR-reset hook.
+        // SAFETY: `tools/test_kernel_unit.sh` runs each test binary with `--test-threads=1`, so no other test accesses the process-wide GR-reset hooks concurrently.
         unsafe { nv_rs_test_gr_reset_arm(true, 0) };
         mock.with(|m| {
             m.plain_regs.insert(0x0040_0100, u32::MAX);
@@ -45577,7 +45577,7 @@ mod tests {
         if let Some(ctx) = eng.live_irq_ctx() {
             ctx.stuck_mask.store(0, Ordering::Release);
         }
-        // SAFETY: `MockPraminGuard` exclusively serializes access to the host-test GR-reset hook.
+        // SAFETY: `tools/test_kernel_unit.sh` runs each test binary with `--test-threads=1`, so no other test accesses the process-wide GR-reset hooks concurrently.
         unsafe { nv_rs_test_gr_reset_arm(false, 0) };
         clear_gr_reset_deferred(eng.gpu_id);
         POLL_REQUESTS.with_borrow_mut(|v| v.clear());
