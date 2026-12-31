@@ -3227,9 +3227,9 @@ fn pass_through_gmc(
     Some(st)
 }
 
-/// `deviceCtrlCmdGpuGetClasslistV2_IMPL` of the 615 CPU-RM on an AD10x: `numClasses` (+0) and `classList[200]` (+4) from
-/// the chip's class database, the engines being those GSP-RM reported (FIFO device info, static-info engine caps).
-/// `None`: not an AD10x (the caller forwards as before).
+/// `deviceCtrlCmdGpuGetClasslistV2_IMPL` of the 615 CPU-RM: `numClasses` (+0) and `classList[200]` (+4) from the
+/// chip's class database, the engines being those GSP-RM reported (FIFO device info, static-info engine caps).
+/// `None`: a chip without an admitted database (the caller forwards as before).
 #[inline(never)]
 fn class_list_gmc(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
     use nv_rs_core::gpu::class_list_gmc::{class_list_into, local_class_db, CLASSLIST_MAX};
@@ -4955,7 +4955,9 @@ pub(crate) fn pre_for_file(
         && params.len() == 16
         && matches!(cmd, 0x0080_1102 | 0x0080_1301 | 0x0080_1701 | nv_rs_core::rmapi::gpu::CMD_MSENC_GET_CAPS)
     {
-        return dev_get_caps_v1_gsp(g, client, object, cmd, top, params, nested);
+        let r620_userspace = cmd == nv_rs_core::rmapi::gpu::CMD_MSENC_GET_CAPS
+            && node.userspace_from_r620_for(file_owner, owner);
+        return dev_get_caps_v1_gsp(g, client, object, cmd, top, params, nested, r620_userspace);
     }
     // Deprecated v1 NV0080_CTRL_CMD_GR_GET_INFO (0x0080_1104): translate through GSP-RM
     // 0x2080_1228 (GR_GET_INFO_V2) on the client's subdevice (or internal subdevice).
@@ -7065,10 +7067,28 @@ fn patch_device_caps_gsp(v2_cmd: u32, caps: &mut [u8]) {
     }
 }
 
+/// Whether `(client, object)` in `top` targets an owned Device on an active GSP-RM GPU,
+/// where `dev_get_caps_v1_gsp` translates R620+ `MSENC_GET_CAPS` callers.
+pub(crate) fn is_gsp_device_for(owner: u64, top: &[u8]) -> bool {
+    if top.len() < 8 {
+        return false;
+    }
+    let client = rd(top, 0);
+    let object = rd(top, 4);
+    let Some(m_slot) = find_slot(client, object) else {
+        return false;
+    };
+    let m = table()[m_slot];
+    m.is_device()
+        && find_root(m.gpu, client).is_some_and(|r| r.owner == owner)
+        && ga10x::get(m.gpu).is_some()
+}
+
 /// Translates v1 `NV0080_CTRL_CMD_{GR,FB,FIFO,MSENC}_GET_CAPS` (`0x0080_1102`, `0x0080_1301`,
 /// `0x0080_1701`, `0x0080_1b01`, 16 B + nested `u8[capsTblSize]`) through their inline GSP-RM
 /// V2 counterparts (`0x0080_1109` 48 B, `0x0080_1307` 3 B, `0x0080_1713` 2 B, `0x0080_1b02` 12 B).
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn dev_get_caps_v1_gsp(
     g: &mut Ga10xGpu,
     client: u32,
@@ -7077,11 +7097,13 @@ fn dev_get_caps_v1_gsp(
     top: &mut [u8],
     params: &[u8],
     nested: &mut [u8],
+    r620_userspace: bool,
 ) -> Option<i32> {
     use nv_rs_core::rmapi::gpu::{msenc_caps_v1_table, CMD_MSENC_GET_CAPS, MSENC_CAPS_TBL_SIZE};
 
-    let msenc_580 = cmd == CMD_MSENC_GET_CAPS && !g.gmc()
+    let is_r580_gsp = !g.gmc()
         && nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::R580;
+    let msenc_580 = cmd == CMD_MSENC_GET_CAPS && is_r580_gsp && !r620_userspace;
     let (v2_cmd, v2_len, tbl_len) = match cmd {
         0x0080_1102 => (0x0080_1109u32, 48usize, 23usize),
         0x0080_1301 => (0x0080_1307u32, 3usize, 3usize),
@@ -7089,7 +7111,7 @@ fn dev_get_caps_v1_gsp(
         CMD_MSENC_GET_CAPS => (
             nv_rs_core::rmapi::ctrl_ext5::CMD_DEV_GR1B_1B02,
             12usize,
-            if msenc_580 { MSENC_CAPS_TBL_SIZE } else { 8 },
+            if is_r580_gsp { MSENC_CAPS_TBL_SIZE } else { 8 },
         ),
         _ => return None,
     };
@@ -7106,11 +7128,27 @@ fn dev_get_caps_v1_gsp(
             }
         }
     } else {
+        if r620_userspace && is_r580_gsp {
+            // R620+ callers on R580 GSP-RM keep the pre-PR size statuses: only a 6-byte table
+            // is admitted, and the status is checked before the pointer is read.
+            if req_len > 6 {
+                wr(top, 28, nv_rs_core::rmapi::status::OUT_OF_RANGE.0);
+                return Some(0);
+            }
+            if req_len < 5 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+        }
         let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
         let exact_table = cmd != CMD_MSENC_GET_CAPS && req_len != tbl_len;
-        if ptr == 0 || req_len == 0 || nested.len() < req_len || exact_table {
+        if ptr == 0 || req_len == 0 || req_len > 64 || nested.len() < req_len || exact_table {
             wr(top, 28, ST_INVALID_ARGUMENT);
             return Some(0);
+        }
+        if cmd == CMD_MSENC_GET_CAPS {
+            let copy_in = req_len.min(tbl_len);
+            fw::copy(&mut v2[..copy_in], &nested[..copy_in]);
         }
     }
     finish_dev_caps_v1(g, (client, object), cmd, v2_cmd, top, v2, &mut nested[..req_len], tbl_len)
@@ -34067,7 +34105,8 @@ mod tests {
                     let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
                     assert_eq!(len, if ptr != 0 && size <= 5 { size as usize } else { 0 });
                     let mut nested = std::vec![0xa5u8; len];
-                    let result = dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested);
+                    let result =
+                        dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested, false);
                     assert_eq!((result, rd(&top, 28)), (Some(0), status), "size {size}, ptr {ptr}");
                     if status == 0 {
                         assert_eq!(nested, [0, 1, 0, 1, 1]);
@@ -34082,6 +34121,138 @@ mod tests {
             assert_eq!((rd(&sent, 8), rd(&sent, 16)), (V2, 12));
             assert_eq!(&sent[H..H + 5], &[0xa5; 5]);
             assert_eq!(rd(&sent, H + 8), 0);
+        });
+    }
+
+    #[test]
+    fn msenc_caps_v1_r620_userspace_on_580_gsp_zero_pads_tail_bytes() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        const CMD: u32 = 0x0080_1b01;
+        const V2: u32 = 0x0080_1b02;
+        // Bytes [5..8] are 0xcc padding on an R580 GSP-RM reply and must never leak to R620 callers.
+        let reply = gsp_control_reply(V2, &[0, 1, 0, 1, 1, 0xcc, 0xcc, 0xcc, 0, 0, 0, 0]);
+        crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &reply)], |gsp| {
+            ga10x::with_test_control_gpu(1, gsp, || {
+                let g = ga10x::get(1).unwrap();
+                let mut top = [0u8; 32];
+                wr(&mut top, 8, CMD);
+                wr(&mut top, 24, 16);
+                let mut params = [0u8; 16];
+                wr(&mut params, 0, 6);
+                wr(&mut params, 8, 0x1000);
+                let plan = Node::msenc_caps_v1_r620_nested(&top, &params).expect("r620 nested plan");
+                assert_eq!(plan.len, 6);
+                let mut nested = [0xa5u8; 6];
+                let result =
+                    dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested, true);
+                assert_eq!((result, rd(&top, 28)), (Some(0), 0));
+                assert_eq!(nested, [0, 1, 0, 1, 1, 0]);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 1);
+            let sent = gsp.test_cmdq_payload(0, H + 12);
+            assert_eq!(&sent[H..H + 5], &[0xa5; 5]);
+            assert_eq!(&sent[H + 5..H + 8], &[0, 0, 0]);
+            assert_eq!(rd(&sent, H + 8), 0);
+        });
+    }
+
+    #[test]
+    fn msenc_caps_v1_r620_userspace_on_580_gsp_keeps_size_status() {
+        const CMD: u32 = 0x0080_1b01;
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(1, gsp, || {
+                let g = ga10x::get(1).unwrap();
+                let mut top = [0u8; 32];
+                wr(&mut top, 8, CMD);
+                wr(&mut top, 24, 16);
+                for (size, status) in [(4, 0x1f), (7, 0x5b), (64, 0x5b)] {
+                    let mut params = [0u8; 16];
+                    wr(&mut params, 0, size);
+                    wr(&mut params, 8, 0x1000);
+                    let mut nested = std::vec![0xa5u8; size as usize];
+                    let result =
+                        dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested, true);
+                    assert_eq!((result, rd(&top, 28)), (Some(0), status), "size {size}");
+                    assert_eq!(nested, std::vec![0xa5u8; size as usize], "size {size} nested");
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn msenc_caps_v1_r620_nested_plan_requires_gsp_device_target() {
+        const CMD: u32 = 0x0080_1b01;
+        const PTR: u64 = 0x1000;
+        let (gpu, owner, client, dev, native_dev) = (
+            1,
+            0x4975_0001u64,
+            0xc1d0_4975u32,
+            0x8000_0001u32,
+            0x8000_0002u32,
+        );
+        let plan = |node: *mut Node, file_owner, top: &[u8], params: &[u8]| {
+            let (mut input, mut output, mut len) = (0, 0, 0);
+            // SAFETY: node is null or the fixture's exclusive node, and every buffer is local.
+            let step = unsafe {
+                crate::rmapi_node::nv_rs_rmapi_nested_plan(
+                    node,
+                    owner,
+                    file_owner,
+                    top.as_ptr(),
+                    top.len(),
+                    params.as_ptr(),
+                    params.len(),
+                    &mut input,
+                    &mut output,
+                    &mut len,
+                )
+            };
+            (step, input, output, len)
+        };
+        let mut node = Node::new();
+        let mut ver620 = [0u8; 72];
+        ver620[8..17].copy_from_slice(b"620.85.02");
+        assert_eq!(node.check_version_str(owner, &mut ver620), 0);
+        let r580_file = owner + 1;
+        let mut ver580 = [0u8; 72];
+        ver580[8..18].copy_from_slice(b"580.178.04");
+        assert_eq!(node.check_version_str(r580_file, &mut ver580), 0);
+
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, native_dev);
+        wr(&mut top, 8, CMD);
+        wr(&mut top, 24, 16);
+        let mut params = [0u8; 16];
+        wr(&mut params, 0, 6);
+        wr64(&mut params, 8, PTR);
+
+        // Native pre-GSP device (no GSP mirror): skip extended nested copy so the native handler
+        // preserves OUT_OF_RANGE error ordering even for an unreadable non-null capsTbl pointer.
+        assert_eq!(plan(core::ptr::null_mut(), owner, &top, &params), (2, 0, 0, 0));
+        assert_eq!(plan(&mut node, owner, &top, &params), (0, 0, 0, 0));
+
+        // GSP-backed device: admit the 6-byte copy for an R620 caller, keep rejecting R580 callers.
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: dev,
+                    class: 0x0080,
+                    ..EMPTY
+                }));
+                wr(&mut top, 4, dev);
+                assert_eq!(plan(&mut node, owner, &top, &params), (1, PTR, PTR, 6));
+                assert_eq!(plan(&mut node, r580_file, &top, &params), (0, 0, 0, 0));
+                // Serialized control never enters the extended nested copy path.
+                wr(&mut top, 12, nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED);
+                assert_eq!(plan(core::ptr::null_mut(), owner, &top, &params), (0, 0, 0, 0));
+                drop_client(gpu, client);
+            });
         });
     }
 

@@ -2496,9 +2496,10 @@ impl EngineArchMode {
         matches!(self, Self::Pascal(_))
     }
 
-    pub const fn supports_pascal_userd_bar1(self) -> bool {
+    /// The channels of these have their USERD in a pool of the driver's, which it maps in BAR1.
+    const fn has_bar1_userd_pool(self) -> bool {
         match self {
-            Self::Pascal(chip) => legacy_fifo::supports_pascal_userd_bar1(chip),
+            Self::Maxwell(chip) | Self::Pascal(chip) => legacy_fifo::has_bar1_userd_pool(chip),
             _ => false,
         }
     }
@@ -2588,6 +2589,43 @@ struct PascalUserdBar1 {
     programmed_block: u32,
     programmed_userd: u32,
     ready: bool,
+}
+
+/// The page tables of the USERD pool in BAR1, in the GPU's own format.
+enum UserdSpan {
+    Maxwell(mmu_v1::Bar1VramSpan),
+    Pascal(mmu_v2_pascal::Bar1VramSpan),
+}
+
+impl UserdSpan {
+    const fn table_bytes(maxwell: bool) -> u64 {
+        if maxwell { mmu_v1::Bar1VramSpan::TABLE_BYTES } else { mmu_v2_pascal::Bar1VramSpan::TABLE_BYTES }
+    }
+
+    fn new(maxwell: bool, table: u64, data: u64, bytes: u64) -> Option<Self> {
+        if maxwell {
+            mmu_v1::Bar1VramSpan::new(table, data, bytes).map(Self::Maxwell)
+        } else {
+            mmu_v2_pascal::Bar1VramSpan::new(table, data, bytes).map(Self::Pascal)
+        }
+    }
+
+    /// The entries that are not zero, as offset and word: the directories', then each page's.
+    fn entry(&self, index: u16) -> Option<(u64, u64)> {
+        match self {
+            Self::Maxwell(span) => match index.checked_sub(1) {
+                None => Some(span.directory()),
+                Some(page) => span.pte(page),
+            },
+            Self::Pascal(span) => {
+                let directories = span.directories();
+                match directories.get(usize::from(index)) {
+                    Some(&directory) => Some(directory),
+                    None => span.pte(index - directories.len() as u16),
+                }
+            }
+        }
+    }
 }
 
 /// Sentinel TSG group id for internal/UVM CE channels whose fault method buffers live until `deactivate()`.
@@ -12476,13 +12514,13 @@ impl LiveEngine {
             }
         };
         // After every step that may flush, and while `pci` still reaches the register. An engine that may still run may
-        // still flush: then the page stays for the retry. During post-AER retirement `aer_flush` owns `0x100c10` and
-        // bus mastering until `retry_retirement_after_aer_reset` retires it, so Maxwell's own flush page waits until
-        // right after `aer_flush` turns bus mastering back off.
+        // still flush, and giving BAR1 back flushes too: then the page stays for the retry. During post-AER retirement
+        // `aer_flush` owns `0x100c10` and bus mastering until `retry_retirement_after_aer_reset` retires it, so Maxwell's
+        // own flush page waits until right after `aer_flush` turns bus mastering back off.
         let flush_page_clean = if after_aer_reset {
             self.maxwell_flush.is_none()
         } else {
-            pt_clean && hw_clean && self.release_maxwell_flush_page()
+            pt_clean && hw_clean && bar1_clean && self.release_maxwell_flush_page()
         };
         self.active = false;
         self.retirement_pending = false;
@@ -12826,16 +12864,30 @@ impl LiveEngine {
         freed
     }
 
+    fn restore_pascal_userd_bar1_noted(&mut self) {
+        if self.has_pascal_userd_bar1() {
+            if let Err(restore_err) = self.restore_pascal_userd_bar1() {
+                // SAFETY: `self.pci` is the live owned PCI handle from `activate_legacy`.
+                unsafe {
+                    nv_rs_bringup_note(
+                        self.pci,
+                        Self::NOTE_PASCAL_USERD_BAR1_QUARANTINE,
+                        restore_err as u32,
+                    );
+                }
+            }
+        }
+    }
+
     /// Undoes what a failed start had given the GPU. If any of it cannot be taken back, the engine still belongs to that
     /// GPU, for the next retry.
     #[inline(never)]
     fn roll_back_legacy_start(&mut self) {
-        // First, while `pci` still reaches the register: the BAR1 rollback below clears it.
-        let flush_page_clean = self.release_maxwell_flush_page();
-        let gpu_id = self.gpu_id;
-        self.rollback_pascal_userd_bar1_on_activation_error();
-        if !flush_page_clean {
-            self.gpu_id = gpu_id;
+        self.restore_pascal_userd_bar1_noted();
+        let clean = self.pascal_userd_bar1.is_none() && self.release_maxwell_flush_page();
+        self.pci = core::ptr::null_mut();
+        if clean {
+            self.gpu_id = 0;
         }
     }
 
@@ -12959,17 +13011,32 @@ impl LiveEngine {
     #[inline(never)]
     fn invalidate_pascal_bar1(&self, table: u64) -> Result<(), i32> {
         self.wait_pascal_mmu(mmu_v2_pascal::MMU_CTRL_PRI_FIFO_SPACE)?;
-        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
-            pdb_phys: table,
-            pdb_is_sysmem: false,
-            all_va: true,
-            all_pdb: false,
-            replay_mode: 0,
-            sys_membar: true,
-            ack_type: 1,
-            cache_level: 0,
-        });
-        for op in &ops[..3] {
+        let (maxwell, pascal);
+        let writes = if self.arch_mode.is_maxwell() {
+            maxwell = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+                pdb_phys: table,
+                pdb_is_sysmem: false,
+                all_va: true,
+                all_pdb: false,
+                hubtlb_only: true,
+                sys_membar: true,
+                ack_type: 1,
+            });
+            &maxwell[..2]
+        } else {
+            pascal = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+                pdb_phys: table,
+                pdb_is_sysmem: false,
+                all_va: true,
+                all_pdb: false,
+                replay_mode: 0,
+                sys_membar: true,
+                ack_type: 1,
+                cache_level: 0,
+            });
+            &pascal[..3]
+        };
+        for op in writes {
             let MmioOp::Write32 { reg, mut val } = *op else {
                 return Err(-22);
             };
@@ -13009,36 +13076,43 @@ impl LiveEngine {
         {
             return Err(-22);
         }
+        let maxwell = self.arch_mode.is_maxwell();
+        let table_bytes = UserdSpan::table_bytes(maxwell);
         let table = self
-            .alloc_vram(Span::TABLE_BYTES + Span::PAGE, Span::PAGE)
+            .alloc_vram(table_bytes + Span::PAGE, Span::PAGE)
             .ok_or(-12)?;
-        let layout = Span::new(table, data, bytes).ok_or(-22)?;
-        let instance = table + Span::TABLE_BYTES;
-        let pdb = ramin::encode_pdb(
-            Some(ramin::RootDescriptor {
-                dma_address: table,
-                aperture: ramin::Aperture::Video,
-                volatile: false,
-            }),
-            ramin::Target::Base,
-            false,
-            ramin::BaseFeatures {
-                version2: true,
-                big_page_64k: true,
-            },
-        )
-        .map_err(|_| -22)?;
-        self.pramin_zero_pascal_checked(table, Span::TABLE_BYTES + Span::PAGE)?;
-        for (offset, word) in layout.directories() {
-            self.pramin_write64(table + offset, word);
-        }
-        for page in 0..(bytes / Span::PAGE) as u16 {
-            let (offset, word) = layout.pte(page).ok_or(-22)?;
-            self.pramin_write64(table + offset, word);
-        }
-        self.pramin_write32(instance + u64::from(pdb.low.offset), pdb.low.value);
-        self.pramin_write32(instance + u64::from(pdb.high.offset), pdb.high.value);
+        let layout = UserdSpan::new(maxwell, table, data, bytes).ok_or(-22)?;
+        let instance = table + table_bytes;
         let limit = Span::VA + bytes - 1;
+        // The root, at 0x200 of the instance block.
+        let (root_low, root_high) = if let EngineArchMode::Maxwell(chip) = self.arch_mode {
+            let pdb = mmu_v1::encode_inst_pdb(chip, table, mmu_v1::PdeAperture::VideoMemory, false, false, 0, limit);
+            (pdb.word_200, pdb.word_204)
+        } else {
+            let pdb = ramin::encode_pdb(
+                Some(ramin::RootDescriptor {
+                    dma_address: table,
+                    aperture: ramin::Aperture::Video,
+                    volatile: false,
+                }),
+                ramin::Target::Base,
+                false,
+                ramin::BaseFeatures {
+                    version2: true,
+                    big_page_64k: true,
+                },
+            )
+            .map_err(|_| -22)?;
+            (pdb.low.value, pdb.high.value)
+        };
+        self.pramin_zero_pascal_checked(table, table_bytes + Span::PAGE)?;
+        let mut entries = 0;
+        while let Some((offset, word)) = layout.entry(entries) {
+            self.pramin_write64(table + offset, word);
+            entries += 1;
+        }
+        self.pramin_write32(instance + 0x200, root_low);
+        self.pramin_write32(instance + 0x204, root_high);
         self.pramin_write64(instance + 0x208, limit);
         let samples = [(0x400, 0x73c1_0001), (bytes - 4, 0x73c1_0002)];
         for (off, value) in samples {
@@ -13046,12 +13120,11 @@ impl LiveEngine {
         }
         let flushed = self.flush_pascal_bar1();
         let valid = flushed.is_ok()
-            && self.pramin_read32_checked(instance + u64::from(pdb.low.offset))
-                == Some(pdb.low.value)
-            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset)) == Some(pdb.high.value)
+            && self.pramin_read32_checked(instance + 0x200) == Some(root_low)
+            && self.pramin_read32_checked(instance + 0x204) == Some(root_high)
             && self.pramin_read32_checked(instance + 0x208) == Some(limit as u32)
             && self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32)
-            && self.pascal_bar1_tables_match(&layout, table, bytes)
+            && self.userd_tables_match(&layout, table)
             && samples
                 .iter()
                 .all(|&(off, expected)| self.pramin_read32_checked(data + off) == Some(expected));
@@ -13141,7 +13214,9 @@ impl LiveEngine {
             self.restore_pascal_userd_bar1()?;
             return Err(error);
         }
-        if self.write_pascal_register(userd_reg, userd).is_err()
+        // Stock gives the host BAR1's bus address first: `_nv017752rm`, which `_nv005948rm` selects from GM107 on.
+        if (maxwell && nv_rs_core::fifo::init::initialize_bif_fifo_shadow(self).is_err())
+            || self.write_pascal_register(userd_reg, userd).is_err()
             || self.read_pri_register(userd_reg as u32) != Some(userd)
         {
             self.restore_pascal_userd_bar1()?;
@@ -13155,27 +13230,17 @@ impl LiveEngine {
     }
 
     #[inline(never)]
-    fn pascal_bar1_tables_match(
-        &self,
-        layout: &mmu_v2_pascal::Bar1VramSpan,
-        table: u64,
-        bytes: u64,
-    ) -> bool {
-        use mmu_v2_pascal::Bar1VramSpan as Span;
-
-        let matches = |offset, word: u64| {
-            self.pramin_read32_checked(table + offset) == Some(word as u32)
-                && self.pramin_read32_checked(table + offset + 4) == Some((word >> 32) as u32)
-        };
-        layout
-            .directories()
-            .into_iter()
-            .all(|(offset, word)| matches(offset, word))
-            && (0..(bytes / Span::PAGE) as u16).all(|page| {
-                layout
-                    .pte(page)
-                    .is_some_and(|(offset, word)| matches(offset, word))
-            })
+    fn userd_tables_match(&self, layout: &UserdSpan, table: u64) -> bool {
+        let mut index = 0;
+        while let Some((offset, word)) = layout.entry(index) {
+            if self.pramin_read32_checked(table + offset) != Some(word as u32)
+                || self.pramin_read32_checked(table + offset + 4) != Some((word >> 32) as u32)
+            {
+                return false;
+            }
+            index += 1;
+        }
+        true
     }
 
     pub(crate) fn has_pascal_userd_bar1(&self) -> bool {
@@ -13231,13 +13296,13 @@ impl LiveEngine {
     }
 
     #[inline(never)]
-    fn init_pascal_userd_bar1(&mut self, chip: ChipId) -> Result<(), i32> {
+    fn init_pascal_userd_bar1(&mut self) -> Result<(), i32> {
         use nv_rs_core::gpu::mc_load::PMC_ENABLE;
         const PMC_ENABLE_PFIFO: u32 = 1 << 8;
         const PFIFO_INTR: u32 = 0x2100;
         use mmu_v2_pascal::Bar1VramSpan as Span;
 
-        if !legacy_fifo::supports_pascal_userd_bar1(chip) {
+        if !self.arch_mode.has_bar1_userd_pool() {
             return Ok(());
         }
         let pmc = self.read_pri_register(PMC_ENABLE).ok_or(-5)?;
@@ -13259,18 +13324,7 @@ impl LiveEngine {
     }
 
     fn rollback_pascal_userd_bar1_on_activation_error(&mut self) {
-        if self.has_pascal_userd_bar1() {
-            if let Err(restore_err) = self.restore_pascal_userd_bar1() {
-                // SAFETY: `self.pci` is the live owned PCI handle from `activate_legacy`.
-                unsafe {
-                    nv_rs_bringup_note(
-                        self.pci,
-                        Self::NOTE_PASCAL_USERD_BAR1_QUARANTINE,
-                        restore_err as u32,
-                    );
-                }
-            }
-        }
+        self.restore_pascal_userd_bar1_noted();
         self.pci = core::ptr::null_mut();
         if self.pascal_userd_bar1.is_none() {
             self.gpu_id = 0;
@@ -13389,7 +13443,7 @@ impl LiveEngine {
         //   `retire_removed_pci` after DMA drain / external hardware restoration).
         self.pascal_driver_userd_degraded = false;
         if vram_probed {
-            if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
+            if let Err(error) = self.init_pascal_userd_bar1() {
                 // SAFETY: `pci` is the live owned PCI token passed to `activate_legacy`.
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
                 if self.has_pascal_userd_bar1() {
@@ -13403,7 +13457,7 @@ impl LiveEngine {
                 }
             }
         }
-        if legacy_fifo::supports_pascal_userd_bar1(profile.id) && !self.has_pascal_userd_bar1() {
+        if self.arch_mode.has_bar1_userd_pool() && !self.has_pascal_userd_bar1() {
             // Explicit degraded admission when BAR1 USERD was skipped (`vram_probed == false`)
             // or refused cleanly: caller-supplied USERD stays available while driver-allocated
             // USERD fails closed with `NOT_SUPPORTED`.
@@ -15914,7 +15968,7 @@ impl Engine for LiveEngine {
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !self.arch_mode.supports_pascal_userd_bar1() {
+        if !self.arch_mode.has_bar1_userd_pool() {
             return Ok(None);
         }
         let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
@@ -17514,7 +17568,9 @@ impl LiveEnginePool {
                 #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
                 crate::uvm_interface_ffi::queue_backing_reclaim();
             }
-            engine.gpu_id = 0;
+            if !engine.has_retirement_work() {
+                engine.gpu_id = 0;
+            }
         }
         // Whatever else a slot keeps for this GPU, its flush page for one, a second slot must not start over it.
         if self.has_retained_recovery(gpu_id) {
@@ -21117,6 +21173,60 @@ mod tests {
             || unsafe { fixture_pci_bar2_mapped(pci) }
     }
 
+    /// Runs `access` on the test GPU and the VRAM address its page tables give for `offset` in the CPU's BAR1 mapping.
+    fn through_bar1(pci: *mut c_void, offset: u64, access: impl FnOnce(&mut MockPramin, u64)) -> i32 {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
+            return -19;
+        }
+        MOCK_PRAMIN.with(|m| {
+            let mut m = m.borrow_mut();
+            let Some(m) = m.as_mut() else { return -19 };
+            match m.bar1_map {
+                Some((start, bytes)) if offset + 4 <= bytes => match m.bar1_phys(start + offset) {
+                    Some(phys) => access(m, phys),
+                    None => return -5,
+                },
+                _ => return -22,
+            }
+            0
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32 {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
+            return -19;
+        }
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().map_or(-19, |m| match m.bar1_map.replace((offset, bytes)) {
+            None => 0,
+            Some(_) => -16,
+        }))
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pci_bar1_unmap(pci: *mut c_void) {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() == pci) {
+            MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().bar1_map = None);
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32 {
+        // SAFETY: the caller's.
+        through_bar1(pci, offset, |m, phys| unsafe {
+            *value = m.vram.get(&phys).copied().unwrap_or(0) ^ u32::from(m.bar1_misreads)
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32 {
+        through_bar1(pci, offset, |m, phys| {
+            if !m.bar1_loses_writes {
+                m.vram.insert(phys, value);
+            }
+        })
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_pci_bar2_read32(pci: *mut c_void, _offset: u64, value: *mut u32) -> i32 {
         if !mock_bar2_answers(pci) {
@@ -21205,6 +21315,12 @@ mod tests {
         bar1_block: u32,
         /// `0x2100` as hardware has it, for the tests of the interrupt.
         pfifo: Option<PfifoIntr>,
+        /// The part of BAR1 the CPU has mapped: its offset and length.
+        bar1_map: Option<(u64, u64)>,
+        bar1_loses_writes: bool,
+        bar1_misreads: bool,
+        /// BAR1 cannot be taken off its page tables again.
+        fail_bar1_unbind: bool,
         bar2_block: u32,
         bar2_unbind_stalled: bool,
         bar2_bind_status: u32,
@@ -21298,6 +21414,10 @@ mod tests {
                 mock_bar1_map_ok: false,
                 bar1_block: 0,
                 pfifo: None,
+                bar1_map: None,
+                bar1_loses_writes: false,
+                bar1_misreads: false,
+                fail_bar1_unbind: false,
                 bar2_block: 0,
                 bar2_unbind_stalled: false,
                 bar2_bind_status: 0,
@@ -21375,6 +21495,42 @@ mod tests {
             let lo = *self.vram.get(&phys).unwrap_or(&0);
             let hi = *self.vram.get(&(phys + 4)).unwrap_or(&0);
             u64::from(lo) | (u64::from(hi) << 32)
+        }
+
+        /// Where the page tables bound to BAR1 take an address, all in VRAM. Bit 10 of the root marks Pascal's.
+        fn bar1_phys(&self, va: u64) -> Option<u64> {
+            let instance = u64::from(self.bar1_block & 0x0fff_ffff) << 12;
+            if self.bar1_block >> 31 == 0 || va > self.read64(instance + 0x208) {
+                return None;
+            }
+            let root = self.read64(instance + 0x200);
+            let (table, page) = (root & 0xff_ffff_f000, va & 0xfff);
+            if root & 1 << 10 != 0 {
+                use mmu_v2_pascal::{decode_pde_multi, decode_pde_single, walk_va, Aperture};
+                let at = walk_va(va).ok()?;
+                let mut table = table;
+                for index in [at.pde3, at.pde2, at.pde1] {
+                    let pde = decode_pde_single(self.read64(table + 8 * u64::from(index)));
+                    table = (pde.aperture == Aperture::VideoMemory).then_some(pde.addr)?;
+                }
+                let pde0 = table + 16 * u64::from(at.pde0);
+                let pde = decode_pde_multi([self.read64(pde0), self.read64(pde0 + 8)]);
+                let pte = self.read64(pde.addr_small + 8 * u64::from(at.pte_4k));
+                (pde.aperture_small == Aperture::VideoMemory && pte & 7 == 1)
+                    .then_some((pte >> 8 & 0x01ff_ffff) << 12 | page)
+            } else {
+                use nv_rs_core::gpu::legacy_hal::mmu_v1::{decode_pde_multi, decode_pte, walk_va, PdeAperture, PteAperture};
+                let big_page_shift = if self.mmu_ctrl_val & 1 != 0 { 16 } else { 17 };
+                let at = walk_va(va, big_page_shift).ok()?;
+                let pde = decode_pde_multi(self.read64(table + 8 * u64::from(at.pde_index)));
+                // a full table maps what one directory entry covers, 1024 big pages
+                let entries = (1024u32 << (big_page_shift - 12)) >> pde.size as u32;
+                if pde.aperture_small != PdeAperture::VideoMemory || at.small_pte_index >= entries {
+                    return None;
+                }
+                let pte = decode_pte(self.read64(pde.addr_small + 8 * u64::from(at.small_pte_index)));
+                (pte.valid && !pte.read_only && pte.aperture == PteAperture::VideoMemory).then_some(pte.phys_addr | page)
+            }
         }
 
         fn write64(&mut self, phys: u64, val: u64) {
@@ -21660,7 +21816,7 @@ mod tests {
                 return Err(status::INVALID_STATE);
             }
             if offset == 0x1704 {
-                if self.fail_bar1_write {
+                if self.fail_bar1_write || self.fail_bar1_unbind && val >> 31 == 0 {
                     return Err(status::INVALID_STATE);
                 }
                 self.bar1_block = val;
@@ -25075,6 +25231,172 @@ mod tests {
             assert!(pool.engines[0].aer_flush.is_none());
             assert!(pool.engines[0].maxwell_flush.is_none());
             assert_eq!(mock.with(|m| m.sysmem_flush_addr), 0);
+            assert_eq!(live_dma(), 0);
+            assert!(!pool.has_retained_recovery(TSG_GPU));
+        });
+    }
+
+    /// BAR1 and the host as the last driver leaves them on a Tesla M10: BAR1 on no page tables, no USERD in it.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn with_userd_pool(check: impl FnOnce(&mut LiveEnginePool, &MockPraminGuard, &dyn Fn() -> u32)) {
+        with_flush_page_pool(|pool, mock, live_dma| {
+            mock.with(|m| {
+                m.bar1_bytes = Some(0x1000_0000);
+                m.bar1_block = BAR1_LEFT_BY_STOCK;
+                m.plain_regs.extend([(0x200, 1 << 8), (0x8_8014, 0xe000_000c), (0x8_8018, 0x3)]);
+                m.latching_regs.extend([0x2254, 0x12d0]);
+            });
+            check(pool, mock, live_dma);
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    const BAR1_LEFT_BY_STOCK: u32 = 0x001f_ffe0;
+    #[cfg(not(nv_rs_edu_guest))]
+    const USERD_POOL_CHIPS: [ChipId; 5] = [
+        ChipId::Gm107,
+        ChipId::Gp100,
+        ChipId::Gp104,
+        ChipId::Gp106,
+        ChipId::Gp107,
+    ];
+
+    /// BAR1's page tables and the host's USERD base.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn userd_window(mock: &MockPraminGuard) -> (u32, u32) {
+        mock.with(|m| (m.bar1_block, m.plain_regs.get(&0x2254).copied().unwrap_or(0)))
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn channels_ring_through_bar1_from_the_start_to_the_stop() {
+        for chip in USERD_POOL_CHIPS {
+            with_userd_pool(|pool, mock, live_dma| {
+                assert_eq!(start_legacy(pool, mock.pci(), chip, 0x2_0000_0000), Ok(()));
+                let (data, bytes) = pool.engines[0].pascal_userd_bar1.map(|pool| (pool.data, pool.bytes)).unwrap();
+                assert_eq!(bytes, u64::from(pool.engines[0].num_channels) * 0x200);
+                let (block, userd) = userd_window(mock);
+                assert_eq!((block >> 31, userd), (1, 0x1000_0200), "{chip:?}");
+                mock.with(|m| {
+                    for offset in (0..bytes).step_by(0x200) {
+                        assert_eq!(m.bar1_phys(0x20_0000 + offset), Some(data + offset), "{chip:?} {offset:#x}");
+                    }
+                    assert_eq!((m.bar1_phys(0x1f_f000), m.bar1_phys(0x20_0000 + bytes)), (None, None));
+                    assert_eq!((m.read64(data + 0x400), m.read64(data + bytes - 8)), (0, 0));
+                    assert_eq!(m.bar1_map, None);
+                    // BAR1's bus address, 0x3_e000_0000, which only Maxwell's start gives the host
+                    let shadow = (chip == ChipId::Gm107).then_some(&0xf8);
+                    assert_eq!(m.plain_regs.get(&0x12d0), shadow);
+                });
+                assert_eq!(pool.pascal_userd_slot(TSG_GPU, 3), Ok(Some((data, data + 0x600))));
+                if std::env::var_os("USERD_TRACE").is_some() {
+                    mock.with(|m| m.reg_writes.iter().for_each(|(reg, value)| eprintln!("TRACE {chip:?} {reg:x} {value:x}")));
+                }
+
+                assert!(pool.deactivate_gpu(TSG_GPU));
+                assert_eq!(userd_window(mock), (BAR1_LEFT_BY_STOCK, 0), "{chip:?}");
+                assert_eq!(live_dma(), 0);
+                if chip == ChipId::Gm107 {
+                    // giving BAR1 back flushes, so the flush page goes after it
+                    assert_eq!(mock.with(|m| m.reg_writes.last().copied()), Some((0x10_0c10, 0)));
+                }
+            });
+        }
+    }
+
+    /// The start goes on, as Pascal's does. A channel then has no USERD that rings, so none is given out.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_bar1_that_does_not_answer_leaves_the_gpu_without_a_userd_pool() {
+        for (chip, misreads) in USERD_POOL_CHIPS.into_iter().flat_map(|chip| [(chip, false), (chip, true)]) {
+            with_userd_pool(|pool, mock, _| {
+                mock.with(|m| (m.bar1_loses_writes, m.bar1_misreads) = (!misreads, misreads));
+                assert_eq!(start_legacy(pool, mock.pci(), chip, 0x2_0000_0000), Ok(()));
+                assert_eq!(userd_window(mock), (BAR1_LEFT_BY_STOCK, 0), "{chip:?}");
+                assert_eq!(mock.with(|m| m.bar1_map), None);
+                assert!(pool.engines[0].is_pascal_driver_userd_degraded(), "{chip:?}");
+                assert_eq!(pool.pascal_userd_slot(TSG_GPU, 0), Err(status::NOT_SUPPORTED));
+                assert!(pool.deactivate_gpu(TSG_GPU));
+            });
+        }
+    }
+
+    /// Giving BAR1 back flushes, so a Maxwell GPU whose BAR1 is still bound keeps its flush page, after a stop and after
+    /// a start that failed. The GPU cannot start again until both are given back.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_bound_bar1_keeps_the_flush_page_until_a_retry_gives_both_back() {
+        for (start_failure, restored_elsewhere) in [(0u8, false), (1, false), (2, false), (0, true)] {
+            with_userd_pool(|pool, mock, live_dma| {
+                let pci = mock.pci();
+                let start = |pool: &mut LiveEnginePool| start_legacy(pool, pci, ChipId::Gm107, 0x2_0000_0000);
+                match start_failure {
+                    1 => {
+                        mock.with(|m| (m.bar1_loses_writes, m.fail_bar1_unbind) = (true, true));
+                        assert!(start(pool).is_err());
+                    }
+                    2 => {
+                        // Enough VRAM for the BAR1 USERD pool (~2 MiB), too little for the runlists (4 MiB):
+                        // exercises `roll_back_legacy_start()` while BAR1 cannot be unbound.
+                        mock.with(|m| m.fail_bar1_unbind = true);
+                        let gm107 = legacy_hal::chip::profile_for_chip(ChipId::Gm107);
+                        assert_eq!(
+                            pool.activate_legacy(
+                                TSG_GPU,
+                                pci,
+                                gm107,
+                                0x1000,
+                                nv_rs_core::mmu::vram::legacy_vram_window(gm107.id, 0x200_0000),
+                                true,
+                            ),
+                            Err(-12)
+                        );
+                        pool.engines[0].pci_generation = 1;
+                    }
+                    _ => {
+                        assert_eq!(start(pool), Ok(()));
+                        mock.with(|m| m.fail_bar1_unbind = true);
+                        assert!(!pool.deactivate_gpu(TSG_GPU));
+                    }
+                }
+                let page = mock.with(|m| m.sysmem_flush_addr);
+                assert_ne!((page, userd_window(mock).0 >> 31), (0, 0));
+                assert_eq!(live_dma(), 1);
+                assert!(!pool.retry_retained_recovery(TSG_GPU, pci, 1, false));
+                assert_eq!(start(pool), Err(-16));
+                assert_eq!((mock.with(|m| m.sysmem_flush_addr), live_dma()), (page, 1));
+
+                mock.with(|m| (m.bar1_loses_writes, m.fail_bar1_unbind) = (false, false));
+                if restored_elsewhere {
+                    // the start finds BAR1 as it should be, but the flush page is still this GPU's
+                    mock.with(|m| m.bar1_block = BAR1_LEFT_BY_STOCK);
+                    assert_eq!(start(pool), Err(-16));
+                    assert!(pool.has_retained_recovery(TSG_GPU));
+                }
+                assert!(pool.retry_retained_recovery(TSG_GPU, pci, 1, false));
+                assert_eq!(userd_window(mock), (BAR1_LEFT_BY_STOCK, 0));
+                assert_eq!((mock.with(|m| m.sysmem_flush_addr), live_dma()), (0, 0));
+                assert_eq!(start(pool), Ok(()));
+                assert!(pool.deactivate_gpu(TSG_GPU));
+            });
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn an_unplugged_gpu_takes_its_userd_pool_and_flush_page_with_it() {
+        unsafe extern "C" {
+            fn fixture_pci_disconnect(pci: *mut c_void);
+        }
+        with_userd_pool(|pool, mock, live_dma| {
+            let pci = mock.pci();
+            assert_eq!(start_legacy(pool, pci, ChipId::Gm107, 0x2_0000_0000), Ok(()));
+            mock.with(|m| m.fail_bar1_unbind = true);
+            assert!(!pool.deactivate_gpu(TSG_GPU));
+            // SAFETY: a live test GPU, which is gone from here on.
+            unsafe { fixture_pci_disconnect(pci) };
+            assert!(pool.defer_pci_removal(TSG_GPU, 1, pci));
+            assert!(pool.retire_removed_pci(TSG_GPU, |_| true));
             assert_eq!(live_dma(), 0);
             assert!(!pool.has_retained_recovery(TSG_GPU));
         });
@@ -41018,7 +41340,7 @@ mod tests {
             (eng.active, eng.gpu_id, eng.pci, eng.arch_mode) =
                 (true, 4, mock.pci(), EngineArchMode::Pascal(chip));
             assert_eq!(
-                eng.init_pascal_userd_bar1(chip),
+                eng.init_pascal_userd_bar1(),
                 if admitted { Err(-95) } else { Ok(()) },
                 "{chip:?}"
             );
