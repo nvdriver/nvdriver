@@ -100,17 +100,20 @@ def compare_row(row):
             ref_id, out_id = ref.get(key), out.get(key)
             if ref_id is not None and out_id is not None:
                 check(ref_id == out_id, f"reference and output disagree on {key}")
-        check(ref["state"] in {"valid", "unavailable"}, f"reference failed ({ref['state']})")
 
     expected_errno = row.get("expected_errno")
     if expected_errno is not None:
         expected_states = {"ENODATA": {"cold", "unavailable"}, "ENOENT": {"removed"}}.get(expected_errno)
         check(expected_states is not None, "invalid lifecycle errno")
-        check(ref is None or ref["state"] != "valid", "lifecycle gap has a valid source")
+        if ref is not None:
+            check(ref["state"] != "valid", "lifecycle gap has a valid source")
+            check(ref["state"] != "malformed", "malformed lifecycle reference")
         check(out["state"] in expected_states and out.get("errno") == expected_errno,
               f"expected lifecycle gap {expected_errno}")
         return "unavailable", "expected lifecycle gap"
 
+    if ref is not None:
+        check(ref["state"] in {"valid", "unavailable"}, f"reference failed ({ref['state']})")
     check(out["state"] in {"valid", "cold", "unavailable", "stale"}, f"output failed ({out['state']})")
     observed = out["observed_at_ns"]
     output_expired = is_expired(out, observed)
@@ -242,7 +245,8 @@ def import_paired_capture(capture):
         check(math.isfinite(scaled), "invalid archive elapsed_ms")
         observed = round(scaled)
         for bdf, value in observations:
-            row = {"capture_index": index, "board": cards[bdf], "bdf": bdf,
+            board = cards.get(bdf)
+            row = {"capture_index": index, "board": board, "bdf": bdf,
                    "test": sample["test"], "phase": phase, "evidence_tier": "archived-replacement-hardware",
                    "hwmon_poll_ms": int(poll[1]), "observed_at_ns": observed}
             row["output"] = archive_hwmon(row, value)
@@ -250,6 +254,7 @@ def import_paired_capture(capture):
                 row["reference"] = archive_reference(row, rm)
                 if "temp3_before_rm" in sample or "temp3_after_rm" in sample:
                     row["output_bracket_mc"] = [sample["temp3_before_rm"], sample["temp3_after_rm"]]
+                check(board is not None, f"unknown board for {bdf}")
             except (KeyError, OverflowError, TypeError, ValueError) as exc:
                 row["capture_error"] = f"malformed pair: {exc}"
             if reply_error is not None:
@@ -257,7 +262,7 @@ def import_paired_capture(capture):
             if phase == "after_stop" and bdf == sample["bdf"]:
                 row["expected_errno"] = "ENOENT"
             initial_cold = phase == "before_attach" and (
-                sample["test"] == "warm-quadro" or (sample["test"] == "warm-tesla" and sample["card"] == "tesla")
+                sample["test"] == "warm-quadro" or (sample["test"] == "warm-tesla" and board == "tesla")
             )
             if phase == "after_rebind_before_open" or initial_cold:
                 row["expected_errno"] = "ENODATA"

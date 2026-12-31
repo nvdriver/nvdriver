@@ -68,6 +68,11 @@ def rm_only_sample(rm):
     return sample
 
 
+def after_stop_sample():
+    return {"test": "stop-quadro", "phase": "after_stop", "elapsed_ms": 20.5, "bdf": GPU,
+            "temp3_input": "ENOENT", "peer_bdf": PEER, "peer_temp3_input": 34000}
+
+
 def run_compare_cli(record, *options):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "record.json"
@@ -279,14 +284,59 @@ class TestHbm2Comparison(unittest.TestCase):
             self.assertIn("malformed pair", row["reason"])
         self.assertIn("RM reply is null", rows[0]["reason"])
 
+    def test_lifecycle_reference_states(self):
+        row = mock_row("cold", None)
+        row["expected_errno"] = "ENODATA"
+        for state in sorted(compare_hbm2.GAP_STATES):
+            with self.subTest(state=state):
+                row["reference"]["state"] = state
+                expected = "rejected" if state == "malformed" else "unavailable"
+                self.assertEqual(run_comparison(row)["rows"][0]["verdict"], expected)
+        row["reference"] = mock_row("sample", 41)["reference"]
+        self.assertIn("valid source", run_comparison(row)["rows"][0]["reason"])
+
+    def test_archive_rm_error_at_lifecycle_gap(self):
+        sample = matched_archive_sample()
+        gap = archive_sample(rm=dict(sample["rm"], status="0x1"), hwmon={"temp3_input": "ENODATA"})
+        capture = paired_capture(dict(gap, phase="before_attach"), sample,
+                                 dict(gap, phase="after_rebind_before_open"))
+        result = run_compare_cli(capture, "--paired-capture")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before, matched, rebound = json.loads(result.stdout)["rows"]
+        self.assertEqual(matched["verdict"], "matched")
+        for row in (before, rebound):
+            self.assertEqual(row["verdict"], "unavailable")
+            self.assertEqual(row["reference"]["rm_status"], "0x1")
+
+        gap["hwmon"]["temp3_input"] = "EIO"
+        ordinary = compare_record(import_paired_capture(paired_capture(gap)))["rows"][0]
+        self.assertEqual(ordinary["reason"], "reference failed (error)")
+
+    def test_unknown_archive_board_rejects_only_its_row(self):
+        for known, unknown, verdict in ((GPU, PEER, "unavailable"), (PEER, GPU, "unpaired")):
+            with self.subTest(unknown=unknown):
+                identity = {"phase": "identity", "bdf": known, "card": "quadro" if known == GPU else "tesla"}
+                result = run_compare_cli(paired_capture(identity, after_stop_sample()), "--paired-capture")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                rows = {row["bdf"]: row for row in json.loads(result.stdout)["rows"]}
+                self.assertEqual(rows[known]["verdict"], verdict)
+                self.assertEqual(rows[unknown]["verdict"], "rejected")
+                self.assertIsNone(rows[unknown]["board"])
+                self.assertIn(unknown, rows[unknown]["capture_error"])
+
+    def test_before_attach_uses_recorded_board(self):
+        cold = archive_sample(test="warm-tesla", phase="before_attach", hwmon={"temp3_input": "ENODATA"})
+        del cold["card"]
+        identity = {"phase": "identity", "bdf": GPU, "card": "tesla"}
+        rows = compare_record(import_paired_capture(paired_capture(cold, identity, cold)))["rows"]
+        self.assertEqual([row["verdict"] for row in rows], ["rejected", "unavailable"])
+
     def test_capture_preserves_all_observations_and_uses_raw_channel(self):
         sample = matched_archive_sample()
         cold = dict(sample, phase="before_attach", rm=None, hwmon={"temp3_input": "ENODATA"})
         del cold["temp3_before_rm"], cold["temp3_after_rm"]
         peer = dict(cold, card="tesla", bdf=PEER)
-        removed = {"test": "stop-quadro", "phase": "after_stop", "elapsed_ms": 20.5, "bdf": GPU,
-                   "temp3_input": "ENOENT", "peer_bdf": PEER, "peer_temp3_input": 34000}
-        capture = paired_capture(cold, peer, sample, dict(sample, temp3_after_rm=38000), removed,
+        capture = paired_capture(cold, peer, sample, dict(sample, temp3_after_rm=38000), after_stop_sample(),
                                  dict(cold, phase="after_rebind_before_open"),
                                  dict(sample, phase="after_restart"), {"phase": "copy_check"})
         result = compare_record(import_paired_capture(capture))

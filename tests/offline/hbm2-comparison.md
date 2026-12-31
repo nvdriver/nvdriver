@@ -37,7 +37,9 @@ matches. Check the individual counts to assess coverage.
   default state for `ENODATA`. Use `cold` when the first sample is known to
   be pending, `removed` for an absent node after detach, and `timed_out` for
   `ETIMEDOUT`. If an independent lifecycle observation predicts a gap, put its
-  `expected_errno` on the row.
+  `expected_errno` on the row. A matching hwmon gap may have no reference
+  or a well-formed reference gap, including a nonzero RM status. A valid
+  temperature or malformed reference still rejects the row.
 - Set `acquired_at_ns` only when acquisition time is known. It must use the
   same time base as `observed_at_ns`. If the source gives an earlier absolute
   `expires_at_ns`, keep it. For both supported poll settings the comparison
@@ -54,6 +56,8 @@ The archived pair import uses the raw RM channel 28 reply and the captured
 sysfs reads, including the before and after values where the probe recorded
 them. It preserves probe-relative elapsed time without assigning an acquisition
 time. Detach produces separate observations for the removed card and its peer.
+If no board has been recorded for a BDF, the importer keeps that observation
+with `board: null` and a capture error. Only that row is rejected.
 Reader-only observations with no RM reply are unpaired unless the probe phase
 independently requires a gap. A valid RM reply with missing hwmon output is a
 rejection. Keep per-stack measurements as separate evidence for the reference
