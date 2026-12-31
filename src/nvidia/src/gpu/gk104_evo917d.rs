@@ -13,7 +13,8 @@ use nv_rs_abi::NvStatus;
 
 use super::display::nvdisp_pushbuf::{pack_sor_set_control, pack_xy15, PushBuf, PushBufError};
 use super::evo_pushbuf::{
-    evo_head_base, evo_sor_set_control_off, methods, EvoCoreSurface, EvoEncodeError,
+    evo_head_base, evo_sor_set_control_off, methods, push_evo_core_surface, EvoCoreSurface,
+    EvoEncodeError,
 };
 
 /// `NV917D` EVO v2.1 method offsets and constants not already present in
@@ -284,6 +285,7 @@ pub fn encode_evo917d_modeset(
 ///
 /// Accepts linear `A8R8G8B8` ([`methods::EVO_HEAD_PARAMS_A8R8G8B8`]) surfaces with
 /// a non-zero `ctx_dma_iso` handle and enforces the 4-byte-per-pixel pitch invariant.
+/// Callers must ensure `surf.width` and `surf.height` cover the head's active viewport.
 pub fn encode_evo917d_flip(
     pb: &mut PushBuf<'_>,
     head: u32,
@@ -303,20 +305,7 @@ fn push_surface_and_update(
     head_base: u32,
     surf: &EvoCoreSurface,
 ) -> Result<(), PushBufError> {
-    pb.push_one(
-        head_base + methods::EVO_HEAD_SET_CONTEXT_DMA_ISO,
-        surf.ctx_dma_iso,
-    )?;
-    pb.push_one(
-        head_base + methods::EVO_HEAD_SET_OFFSET_ISO,
-        surf.offset_256b,
-    )?;
-    pb.push_one(
-        head_base + methods::EVO_HEAD_SET_SIZE,
-        pack_xy15(surf.width, surf.height),
-    )?;
-    pb.push_one(head_base + methods::EVO_HEAD_SET_STORAGE, surf.storage)?;
-    pb.push_one(head_base + methods::EVO_HEAD_SET_PARAMS, surf.params)?;
+    push_evo_core_surface(pb, head_base, surf)?;
     pb.push_one(methods::EVO_CORE_UPDATE, 0)
 }
 
