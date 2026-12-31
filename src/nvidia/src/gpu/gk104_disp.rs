@@ -65,7 +65,9 @@ const GK104_AUX_CTL_OWN_REPLY: u32 = 0x0100_0000;
 const GK104_AUX_CTL_OWN_MASK: u32 = 0x0030_0000;
 const GK104_AUX_CTL_OWN_REPLY_MASK: u32 = 0x0300_0000;
 /// Bits that must be clear before requesting channel ownership (`g94_i2c_aux_init`).
-const GK104_AUX_CTL_IDLE_MASK: u32 = GK104_AUX_CTL_OWN_REPLY_MASK | GK104_AUX_CTL_TRANSACTREQ;
+/// Covers the whole ownership field, so a request bit held by another owner counts as busy.
+const GK104_AUX_CTL_IDLE_MASK: u32 =
+    GK104_AUX_CTL_OWN_MASK | GK104_AUX_CTL_OWN_REPLY_MASK | GK104_AUX_CTL_TRANSACTREQ;
 /// `CTL` bits that describe one request: command, size, start.
 const GK104_AUX_CTL_REQUEST_MASK: u32 = 0x0001_f1ff;
 /// Hybrid pad mode field and its AUX value (`padg94.c`).
@@ -146,7 +148,7 @@ fn aux_release(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
 
 /// Takes the AUX channel from hardware/firmware (`nouveau` `g94_i2c_aux_init`).
 ///
-/// Waits for `TRANSACTREQ` and prior ownership reply bits (`0x0301_0000`) to clear
+/// Waits for `TRANSACTREQ` and the ownership request/reply bits (`0x0331_0000`) to clear
 /// before writing `OWN_REQUEST`, and releases `OWN_REQUEST` on any poll error or
 /// timeout so the channel is never left claimed on failure.
 fn aux_acquire(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
@@ -212,7 +214,20 @@ pub fn aux_xfer(
     } else {
         read_out.len()
     };
-    let b = aux_base(port);
+    aux_transact(io, aux_base(port), cmd, addr, len, write_data, read_out)
+}
+
+/// Acquires the channel, runs one request, then releases it. A request error wins
+/// over a release error; a release error is returned only when the request succeeded.
+fn aux_transact(
+    io: &mut impl RegisterIo,
+    b: u32,
+    cmd: u8,
+    addr: u32,
+    len: usize,
+    write_data: &[u8],
+    read_out: &mut [u8],
+) -> Result<u32, NvStatus> {
     aux_acquire(io, b)?;
     let res = aux_request(io, b, cmd, addr, len, write_data, read_out);
     let rel = aux_release(io, b);
@@ -368,17 +383,7 @@ pub fn aux_dpcd_write(
 /// The channel is acquired first. If another owner holds it, `aux_acquire`
 /// returns `BUSY_RETRY` without writing, so no STOP is sent and no grant is released.
 fn aux_i2c_stop(io: &mut impl RegisterIo, port: u8, addr: u32) -> Result<u32, NvStatus> {
-    let b = aux_base(port);
-    aux_acquire(io, b)?;
-    let res = aux_request(io, b, DP_AUX_CMD_I2C_READ, addr, 0, &[], &mut []);
-    let rel = aux_release(io, b);
-    match res {
-        Ok(stat) => {
-            rel?;
-            Ok(stat)
-        }
-        Err(err) => Err(err),
-    }
+    aux_transact(io, aux_base(port), DP_AUX_CMD_I2C_READ, addr, 0, &[], &mut [])
 }
 
 fn read_edid_block_body(
@@ -914,6 +919,16 @@ mod tests {
             Err(BUSY_RETRY)
         );
         assert_eq!(regs.ctl_writes, 0);
+
+        // Another owner's request bit alone (no reply, no TRANSACTREQ) is busy too:
+        // we must not claim the channel or release its request bit.
+        regs.ctl_read = GK104_AUX_CTL_OWN_REQUEST;
+        assert_eq!(
+            aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf),
+            Err(BUSY_RETRY)
+        );
+        assert_eq!(regs.ctl_writes, 0);
+        assert_eq!(regs.ctl_read, GK104_AUX_CTL_OWN_REQUEST);
 
         // Acquisition poll read error attempts release and preserves poll error.
         let mut regs = MockGk104Aux::new([0u8; 256]);
