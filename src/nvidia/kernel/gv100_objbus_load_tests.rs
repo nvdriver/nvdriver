@@ -1,0 +1,249 @@
+//! Kernel unit tests for the GV100 OBJBUS Load clock-gating provider.
+//!
+//! The oracle is the traced first open: reports/original-trace-b3-segment-map.json
+//! segment 56 "OBJBUS Load", and lines 140573 to 140583 of
+//! reports/original-mmiotrace-b3-first/b3-bar0.txt.
+
+use super::{
+    load_objbus, load_state, restore_objbus, zero_feature_words, Gv100CgMode, Notes, ObjbusLoad,
+    SavedRegs, SavingIo, MAX_SAVED_REGS,
+};
+use core::ffi::c_void;
+use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::{
+    bus_stage::LoadServices, clock_gating_providers::FeatureRecord, registers::RegisterIo,
+};
+
+/// A register surface with a value model, write recording, read recording and
+/// fault injection: `fault_reads` registers answer with a PRI fault word,
+/// `error_reads` registers fail their read.
+#[derive(Default)]
+struct Fixture {
+    mem: std::collections::BTreeMap<u32, u32>,
+    reads: Vec<u32>,
+    writes: Vec<(u32, u32)>,
+    fault_reads: Vec<u32>,
+    error_reads: Vec<u32>,
+}
+impl RegisterIo for Fixture {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.reads.push(offset);
+        if self.error_reads.contains(&offset) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if self.fault_reads.contains(&offset) {
+            return Ok(u32::MAX);
+        }
+        Ok(self.mem.get(&offset).copied().unwrap_or(0))
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.writes.push((offset, value));
+        self.mem.insert(offset, value);
+        Ok(())
+    }
+}
+impl Fixture {
+    fn trace(&self) -> String {
+        self.writes
+            .iter()
+            .map(|(offset, value)| format!("w:{offset:x}:{value:x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// The 11 registers the traced sequence writes, in trace order.
+const TRACED_REGS: [u32; 11] = [
+    0x1140, 0x1c00, 0x1c04, 0x1900, 0x1904, 0x1908, 0x190c, 0x1910, 0x1914, 0x1918, 0x191c,
+];
+
+fn provider(fixture: &mut Fixture) -> ObjbusLoad<'_, Fixture> {
+    ObjbusLoad {
+        registers: fixture,
+        notes: Notes(core::ptr::null_mut()),
+        words: zero_feature_words(),
+        record: FeatureRecord::default(),
+    }
+}
+
+/// A fixture whose registers hold a distinctive non-zero baseline, so the
+/// saved entries are checkable against what was there before the write.
+fn fixture_with_baselines() -> Fixture {
+    let mut fixture = Fixture::default();
+    for &reg in &TRACED_REGS {
+        fixture.mem.insert(reg, 0x5a00_0000 | reg);
+    }
+    fixture
+}
+
+/// The 188 half writes exactly the traced sequence — the interrupt mask, the
+/// BLCG and SLCG tables of region 0x1000, and the cleared timeout window —
+/// and reads nothing but the baseline of each register it is about to write
+/// (the save/restore record of #1803, in the form of `apply_gm107_cg`).
+#[test]
+fn objbus_load_matches_the_traced_first_open() {
+    let mut fixture = fixture_with_baselines();
+    let mut saved = SavedRegs::new().expect("kernel heap");
+    let status = load_objbus(&mut fixture, core::ptr::null_mut(), &mut saved);
+    assert_eq!(status, Ok(NvStatus::OK));
+    // reports/original-mmiotrace-b3-first/b3-bar0.txt lines 140573 to
+    // 140583 (segment 56 "OBJBUS Load"): W 001140 0x8c0001fe, W 001c00
+    // 0x42, W 001c04 0x0, W 001900..00191c 0x0.
+    assert_eq!(
+        fixture.trace(),
+        "w:1140:8c0001fe w:1c00:42 w:1c04:0 w:1900:0 w:1904:0 w:1908:0 w:190c:0 \
+         w:1910:0 w:1914:0 w:1918:0 w:191c:0"
+    );
+    // The only reads are the baselines, one per written register, in write
+    // order — the stock sequence itself reads nothing.
+    assert_eq!(fixture.reads, TRACED_REGS);
+    // Every baseline is recorded before its write, so the teardown can
+    // restore it: 11 entries, in write order, holding the pre-write values.
+    assert_eq!(saved.len(), 11);
+    assert_eq!(saved.skipped(), 0);
+    for (i, &reg) in TRACED_REGS.iter().enumerate() {
+        assert_eq!(saved.entry(i), Some((reg, 0x5a00_0000 | reg)));
+    }
+}
+
+/// The bus object state at StateLoad: the property-binder zero bytes and the
+/// interrupt mask the early caller and the engine reset leave (trace line
+/// 37290).
+#[test]
+fn load_state_carries_the_early_caller_mask() {
+    let state = load_state();
+    assert_eq!(state.bus_668, 0x8c00_01fe);
+    assert_eq!((state.bus_460, state.bus_461), (0, 0));
+    assert_eq!((state.bus_5f0, state.gpu_1ec0_4384), (0, 0));
+}
+
+/// Only the bus region is provided; every other region fails closed.
+#[test]
+fn other_regions_fail_closed() {
+    let mut fixture = Fixture::default();
+    let mut io = provider(&mut fixture);
+    assert_eq!(io.nv030976(0x104000), Err(NvStatus::NOT_SUPPORTED));
+    assert_eq!(io.gpu_slot_5c8(0x104000), Err(NvStatus::NOT_SUPPORTED));
+    assert_eq!(fixture.writes.len(), 0);
+}
+
+/// The vGPU-host check is false on the bare-metal board the trace came from,
+/// so register 0x1538 is never written from it; the providers of the full
+/// StateLoad fail closed.
+#[test]
+fn vgx_is_false_and_unprovided_services_fail_closed() {
+    let mut fixture = Fixture::default();
+    let mut io = provider(&mut fixture);
+    assert_eq!(io.nv036619(), Ok(false));
+    assert_eq!(io.gpu_22c8_11d8_present(), Err(NvStatus::NOT_SUPPORTED));
+    assert_eq!(io.nv019282(0x1b, 0), Err(NvStatus::NOT_SUPPORTED));
+    assert_eq!(io.nv019141(0x1b, 0), Err(NvStatus::NOT_SUPPORTED));
+    assert_eq!(io.bar2_instance_address(), Err(NvStatus::NOT_SUPPORTED));
+    assert_eq!(io.nv039553(), Err(NvStatus::NOT_SUPPORTED));
+    let mut fixture = Fixture::default();
+    let mut saved = SavedRegs::new().expect("kernel heap");
+    assert_eq!(
+        load_objbus(&mut fixture, core::ptr::null_mut::<c_void>(), &mut saved),
+        Ok(NvStatus::OK)
+    );
+    assert!(!fixture.writes.iter().any(|(offset, _)| *offset == 0x1538));
+}
+
+/// `gv100_cg` maps like `gm107_cg` (#2999): 0 is off, 1 is the OBJBUS region
+/// 0x1000 tables, and every other value has no provider and fails the open.
+#[test]
+fn mode_mapping_rejects_unassigned_values() {
+    assert_eq!(Gv100CgMode::from_param(0), Some(Gv100CgMode::Off));
+    assert_eq!(Gv100CgMode::from_param(1), Some(Gv100CgMode::Objbus));
+    assert_eq!(Gv100CgMode::from_param(2), None);
+    assert_eq!(Gv100CgMode::from_param(u32::MAX), None);
+}
+
+/// The teardown restore writes the saved baselines in exact reverse order and
+/// verifies each read-back, the way `restore_gm107_cg` (#2999) does; the
+/// register surface ends up as it was before the provider wrote it.
+#[test]
+fn restore_writes_baselines_in_reverse_and_verifies() {
+    let mut fixture = fixture_with_baselines();
+    let mut saved = SavedRegs::new().expect("kernel heap");
+    assert_eq!(
+        load_objbus(&mut fixture, core::ptr::null_mut(), &mut saved),
+        Ok(NvStatus::OK)
+    );
+    fixture.writes.clear();
+    fixture.reads.clear();
+    let (restored, failed) = restore_objbus(&mut fixture, &saved);
+    assert_eq!((restored, failed), (11, false));
+    // Reverse of the write order, and each register read back once.
+    let expected: Vec<(u32, u32)> = TRACED_REGS
+        .iter()
+        .rev()
+        .map(|&reg| (reg, 0x5a00_0000 | reg))
+        .collect();
+    assert_eq!(fixture.writes, expected);
+    assert_eq!(fixture.reads.len(), 11);
+    // The surface is back to the baselines.
+    for &reg in &TRACED_REGS {
+        assert_eq!(fixture.mem.get(&reg), Some(&(0x5a00_0000 | reg)));
+    }
+}
+
+/// A register whose baseline cannot be recorded — a PRI fault word or a
+/// failed read — is left untouched and counted as skipped, never written:
+/// the provider does not change a register it cannot restore.
+#[test]
+fn unrecordable_baselines_are_skipped_not_written() {
+    let mut fixture = fixture_with_baselines();
+    fixture.fault_reads.push(0x1c00);
+    fixture.error_reads.push(0x1c04);
+    let mut saved = SavedRegs::new().expect("kernel heap");
+    assert_eq!(
+        load_objbus(&mut fixture, core::ptr::null_mut(), &mut saved),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(saved.skipped(), 2);
+    assert_eq!(saved.len(), 9);
+    assert!(!fixture.writes.iter().any(|(offset, _)| *offset == 0x1c00));
+    assert!(!fixture.writes.iter().any(|(offset, _)| *offset == 0x1c04));
+    // The other nine writes still happen, in trace order.
+    assert_eq!(fixture.writes.len(), 9);
+    assert_eq!(fixture.writes[0], (0x1140, 0x8c00_01fe));
+    // Nothing was recorded for the skipped registers, so the restore cannot
+    // touch them either.
+    assert!(!saved
+        .entry_slice()
+        .iter()
+        .any(|&(reg, _)| reg == 0x1c00 || reg == 0x1c04));
+}
+
+/// The record reserves its room on the kernel heap before any register is
+/// written: when the heap cannot provide it there is no record, so the caller
+/// loads nothing and no register is written without a baseline (the `-12`
+/// refusal of the `gm107_cg` wrapper, #2999).
+#[test]
+fn save_record_refuses_without_heap_room() {
+    let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+    assert!(SavedRegs::new().is_none());
+}
+
+/// The save record is bounded: once it is full, further writes are refused
+/// and counted rather than overflowing the record.
+#[test]
+fn full_save_buffer_refuses_further_writes() {
+    let mut fixture = Fixture::default();
+    let mut saved = SavedRegs::new().expect("kernel heap");
+    {
+        let mut io = SavingIo {
+            inner: &mut fixture,
+            saved: &mut saved,
+        };
+        for i in 0..=MAX_SAVED_REGS {
+            assert_eq!(io.write32(0x2000 + i as u32, 0x11), Ok(()));
+        }
+    }
+    assert_eq!(saved.len(), MAX_SAVED_REGS);
+    assert_eq!(saved.skipped(), 1);
+    // The refused write never reached the surface.
+    assert_eq!(fixture.writes.len(), MAX_SAVED_REGS);
+    assert!(!fixture.writes.iter().any(|(offset, _)| *offset == 0x2000 + MAX_SAVED_REGS as u32));
+}

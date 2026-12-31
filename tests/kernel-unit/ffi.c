@@ -2723,6 +2723,9 @@ u32 nv_rs_gp100_events(void) { return fixture_gp100_events_mask; }
 static bool fixture_gp100_signed_gr;
 void fixture_gp100_signed_gr_set(bool on) { fixture_gp100_signed_gr = on; }
 bool nv_rs_gp100_signed_gr(void) { return fixture_gp100_signed_gr; }
+static u32 fixture_gv100_cg;
+void fixture_gv100_cg_set(u32 value) { fixture_gv100_cg = value; }
+u32 nv_rs_gv100_cg(void) { return fixture_gv100_cg; }
 bool nv_rs_uvm_pma_window_enabled(void) { return false; }
 int nv_rs_open_trace_enabled(void) { return 0; }
 u32 nv_rs_vram_limit_mb(void) { return 0; }

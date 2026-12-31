@@ -68,6 +68,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_cg() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gv100_cg() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_gddr5_profile() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gpu_module_init_committed() -> bool;
@@ -1384,6 +1386,13 @@ struct StageOwner<'a> {
     gpu_e01: bool,
     gpu_4de7_and_52f9: bool,
     system_encryption: bool,
+    /// Raw `gv100_cg` module parameter (#1803), validated at the start of
+    /// the open; `run_load` maps it through `Gv100CgMode::from_param`.
+    gv100_cg: u32,
+    /// Baselines the opt-in OBJBUS provider saved during StateLoad; the
+    /// teardown restores them in reverse order.
+    #[cfg(not(nv_rs_edu_guest))]
+    gv100_objbus_saved: Option<crate::gv100_objbus_load::SavedRegs>,
     saved_regs: Option<(u32, u32)>,
     mc_reset_status: Option<Result<NvStatus, NvStatus>>,
     mc_load_status: Option<Result<NvStatus, NvStatus>>,
@@ -1447,6 +1456,7 @@ impl<'a> StageOwner<'a> {
         runtime: bool,
         inventory: bool,
         bar1_option: bool,
+        gv100_cg: u32,
     ) -> Self {
         Self {
             lease,
@@ -1469,6 +1479,9 @@ impl<'a> StageOwner<'a> {
             gpu_e01: false,
             gpu_4de7_and_52f9: false,
             system_encryption: false,
+            gv100_cg,
+            #[cfg(not(nv_rs_edu_guest))]
+            gv100_objbus_saved: None,
             saved_regs: None,
             mc_reset_status: None,
             mc_load_status: None,
@@ -1715,6 +1728,47 @@ impl<'a> StageOwner<'a> {
         let guard = self.guard.as_mut().ok_or(NvStatus::INVALID_LOCK_STATE)?;
         let pci = self.pci_token;
         let outcome = self.mc_load_status.unwrap_or(Err(NvStatus::NOT_SUPPORTED));
+        // #1803: the stock StateLoad also loads the OBJBUS bus-unit
+        // clock-gating tables (BLCG _nv030976rm and SLCG _nv030977rm, region
+        // 0x1000) in the OBJBUS+188 half. Opt in with gv100_cg=1, in the same
+        // form as gm107_cg (#2999): every original register value is recorded
+        // before it is written and the teardown restores them. The result is
+        // noted, never fatal. The 220 half already ran in the engine reset
+        // (McReset bus_slot_220).
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.level >= 3
+            && outcome == Ok(NvStatus::OK)
+            && crate::gv100_objbus_load::Gv100CgMode::from_param(self.gv100_cg)
+                == Some(crate::gv100_objbus_load::Gv100CgMode::Objbus)
+        {
+            // The save record reserves its room on the kernel heap before any
+            // register write, the `gm107_cg` wrapper's allocation order
+            // (#2999). When the heap cannot provide it the provider loads
+            // nothing — no register is written without a baseline — and the
+            // open continues: the provider is diagnostic, never fatal.
+            let status = match crate::gv100_objbus_load::SavedRegs::new() {
+                Some(mut saved) => {
+                    let status = crate::gv100_objbus_load::load_objbus(guard, pci, &mut saved);
+                    let skipped = saved.skipped();
+                    if !saved.is_empty() {
+                        self.gv100_objbus_saved = Some(saved);
+                    }
+                    if skipped > 0 {
+                        // SAFETY: `pci` is the live PCI adapter token for this open.
+                        unsafe {
+                            nv_rs_bringup_note(
+                                pci,
+                                crate::gv100_objbus_load::NOTE_DIAGNOSTIC,
+                                skipped,
+                            )
+                        };
+                    }
+                    status
+                }
+                None => Err(NvStatus::INSUFFICIENT_RESOURCES),
+            };
+            Self::note_status(pci, crate::gv100_objbus_load::NOTE_STAGE, status);
+        }
         // Levels 7 to 9 keep BAR2 bound until their own end, so levels 5 and
         // up run inside the BAR2 step (`upper_levels`); otherwise they follow it.
         let mut upper = Upper {
@@ -1807,10 +1861,60 @@ impl<'a> StageOwner<'a> {
         Ok(ExecutedStatus::completed(NvStatus::OK))
     }
 
+    /// #1803: restores the OBJBUS table baselines the opt-in provider saved
+    /// during StateLoad, in reverse order, verified. The result is noted under
+    /// `NOTE_RESTORE`; the error is returned so the caller can report it, but
+    /// it never skips the PMC and bus-mask restores below (review finding F6:
+    /// one failed restore must not skip the others).
+    #[cfg(not(nv_rs_edu_guest))]
+    fn restore_gv100_objbus(&self, saved: &crate::gv100_objbus_load::SavedRegs) -> Option<i32> {
+        let mut guard = match unsafe { self.lease.lock_register_io() }
+            .or_else(|_| unsafe { self.lease.lock_register_io() })
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                // SAFETY: `self.pci_token` is the live PCI adapter token for
+                // this open (or null, which `nv_rs_bringup_note` handles).
+                unsafe {
+                    nv_rs_bringup_note(
+                        self.pci_token,
+                        crate::gv100_objbus_load::NOTE_RESTORE,
+                        0x8000_0000,
+                    )
+                };
+                return Some(-5);
+            }
+        };
+        let (restored, failed) = crate::gv100_objbus_load::restore_objbus(&mut guard, saved);
+        let value = restored | (u32::from(failed) << 31);
+        // SAFETY: `self.pci_token` is the live PCI adapter token for this
+        // open (or null, which `nv_rs_bringup_note` handles).
+        unsafe {
+            nv_rs_bringup_note(self.pci_token, crate::gv100_objbus_load::NOTE_RESTORE, value)
+        };
+        if failed || restored as usize != saved.len() {
+            Some(-5)
+        } else {
+            None
+        }
+    }
+
     #[inline(never)]
     fn teardown(&mut self) -> Result<(), i32> {
+        // #1803: restore the OBJBUS table baselines first — they were written
+        // last, so reverse order restores them first.
+        #[cfg(not(nv_rs_edu_guest))]
+        let objbus_err = match self.gv100_objbus_saved.take() {
+            Some(saved) => self.restore_gv100_objbus(&saved),
+            None => None,
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let objbus_err: Option<i32> = None;
         let Some((saved, saved_bus_mask)) = self.saved_regs.take() else {
-            return Ok(());
+            return match objbus_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
         };
         // (Review finding F6.) The inventory is logged with the level's state,
         // as before, but its failure no longer skips the restores: both writes
@@ -1860,7 +1964,12 @@ impl<'a> StageOwner<'a> {
         if !regions_clear {
             return Err(-5);
         }
-        Ok(())
+        // #1803: the OBJBUS restore ran first and is noted on its own; report
+        // its failure only when nothing else failed.
+        match objbus_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     #[inline(never)]
@@ -2522,7 +2631,28 @@ fn run_first_open_stages(
         None
     };
     let bar1_option = unsafe { nv_rs_bringup_bar1() };
-    let mut stages = StageOwner::new(lease, firmware, level, runtime, inventory, bar1_option);
+    // Opt-in GV100 clock gating (#1803), read in the same form as gm107_cg
+    // (#2999): a value no provider serves fails the open with -EINVAL before
+    // any hardware is mutated.
+    #[cfg(not(nv_rs_edu_guest))]
+    let gv100_cg = {
+        let value = unsafe { nv_rs_gv100_cg() };
+        if crate::gv100_objbus_load::Gv100CgMode::from_param(value).is_none() {
+            return Err(-22);
+        }
+        value
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let gv100_cg = 0u32;
+    let mut stages = StageOwner::new(
+        lease,
+        firmware,
+        level,
+        runtime,
+        inventory,
+        bar1_option,
+        gv100_cg,
+    );
     let pre_init_outcome = stage::pre_init(&mut stages);
     #[cfg(not(test))]
     let mut init_outcome = None;
@@ -7423,7 +7553,7 @@ mod pm_verify_tests {
     fn pre_init_retention_error_stops_the_stage_before_init_or_load() {
         let fixture = GpuFixture::new(DevinitProgress::Fresh, 0);
         let lease = fixture.lease();
-        let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+        let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
         // SAFETY: the fixture holds a live GPU lease and serializes test access.
         stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
         stages.cold_post_override = Some(fail_cold_post);
@@ -7443,7 +7573,7 @@ mod pm_verify_tests {
     fn pre_init_retained_progress_refuses_even_with_posted_marker() {
         let fixture = GpuFixture::new(DevinitProgress::DmaRetained, 2);
         let lease = fixture.lease();
-        let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+        let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
         // SAFETY: the fixture holds a live GPU lease and serializes test access.
         stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
         let writes_before = fixture.writes();
@@ -7481,7 +7611,7 @@ mod pm_verify_tests {
                 }
             }
             let lease = fixture.lease();
-            let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+            let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
             // SAFETY: the fixture holds a live GPU lease and serializes register access.
             stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
             let _ = stages.run_pre_init();
@@ -7608,7 +7738,7 @@ mod pm_verify_tests {
             // SAFETY: the fixture retains the GPU owner and this test runs serially.
             let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
             assert!(gpu::fixture_waiting_gv100_recovery(uuid));
-            let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+            let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
             stages.cold_post_override = Some(fail_cold_post);
             // SAFETY: the fixture holds a live GPU lease and serializes test access.
             stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
@@ -7622,7 +7752,7 @@ mod pm_verify_tests {
             let lease = fixture.lease();
             // SAFETY: the fixture retains the GPU owner and this test runs serially.
             let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
-            let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+            let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
             stages.cold_post_override = Some(|| Ok(()));
             // SAFETY: the fixture holds a live GPU lease and serializes test access.
             stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
@@ -7639,7 +7769,7 @@ mod pm_verify_tests {
         let lease = fixture.lease();
         // SAFETY: the fixture retains the owner and this test is serial.
         let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
-        let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+        let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
         stages.cold_post_override = Some(fail_cold_post);
         // SAFETY: the live fixture lease owns and serializes the GPU's register access.
         stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
