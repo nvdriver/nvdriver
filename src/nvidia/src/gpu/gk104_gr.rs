@@ -1330,7 +1330,7 @@ mod tests {
             0x1_0100_0000,
         )
         .unwrap_err();
-        assert_eq!(err.status, TIMEOUT);
+        assert_eq!(err.status, INVALID_STATE);
         assert!(err.unload_failed);
     }
 }
