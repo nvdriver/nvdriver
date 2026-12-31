@@ -535,18 +535,22 @@ impl<R: RegisterIo, W: WcWindow> VramWriter for FastMemory<R, W> {
         };
         if self.wc.as_ref().and_then(inside) == Some(true) && self.bar1_is_identity() {
             if let Some(wc) = self.wc.as_mut() {
+                // Mark dirty before invoking `write_wc` so a partial buffered
+                // prefix remains pending for `flush()`/`get32()` on error.
+                self.wc_dirty = true;
                 wc.writer.write_wc(address - wc.base, bytes)?;
                 self.wc_bytes = self.wc_bytes.saturating_add(bytes.len() as u64);
-                self.wc_dirty = true;
                 return Ok(());
             }
         }
+        self.flush()?;
         self.window.write(address, bytes)
     }
 }
 
 impl<R: RegisterIo, W: WcWindow> DisplayMemory for FastMemory<R, W> {
     fn write32(&mut self, address: u64, value: u32) -> Result<(), NvStatus> {
+        self.flush()?;
         self.window.write32(address, value)
     }
 }
@@ -584,6 +588,8 @@ mod tests {
         /// Window read count and optional read index that returns a PRI fault.
         window_reads: usize,
         fault_window_read_at: Option<usize>,
+        /// Optional shared event log to verify ordering between WC flushes and PRAMIN accesses.
+        events: Option<Rc<RefCell<Vec<&'static str>>>>,
     }
 
     impl Card {
@@ -605,7 +611,12 @@ mod tests {
                 }
                 BAR1_BLOCK if self.block_fails => return Err(NvStatus(0x0f)),
                 BAR1_BLOCK => self.block,
-                _ => self.vram.get(&self.at(offset)).copied().unwrap_or(0),
+                _ => {
+                    if let Some(events) = &self.events {
+                        events.borrow_mut().push("pramin_read");
+                    }
+                    self.vram.get(&self.at(offset)).copied().unwrap_or(0)
+                }
             })
         }
 
@@ -619,6 +630,9 @@ mod tests {
             if offset == pramin::WINDOW {
                 self.window = value;
             } else {
+                if let Some(events) = &self.events {
+                    events.borrow_mut().push("pramin_write");
+                }
                 let at = self.at(offset);
                 self.vram.insert(at, value);
             }
@@ -901,11 +915,16 @@ mod tests {
     struct Mirror {
         data: Rc<RefCell<Vec<u8>>>,
         flushes: Rc<RefCell<usize>>,
+        fail_write: Rc<RefCell<bool>>,
         fail_flush: Rc<RefCell<bool>>,
+        events: Option<Rc<RefCell<Vec<&'static str>>>>,
     }
 
     impl WcWindow for Mirror {
         fn write_wc(&mut self, offset: u64, bytes: &[u8]) -> Result<(), NvStatus> {
+            if *self.fail_write.borrow() {
+                return Err(INVALID_STATE);
+            }
             let mut data = self.data.borrow_mut();
             let at = offset as usize;
             data[at..at + bytes.len()].copy_from_slice(bytes);
@@ -915,6 +934,9 @@ mod tests {
         fn flush_wc(&mut self) -> Result<(), NvStatus> {
             if *self.fail_flush.borrow() {
                 return Err(INVALID_STATE);
+            }
+            if let Some(events) = &self.events {
+                events.borrow_mut().push("flush");
             }
             *self.flushes.borrow_mut() += 1;
             Ok(())
@@ -1102,31 +1124,65 @@ mod tests {
 
     #[test]
     fn fast_memory_flushes_wc_before_get32_and_enforces_40bit_ceiling() {
-        let mirror = Mirror::default();
-        let mut card = Card::default();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mirror = Mirror {
+            events: Some(events.clone()),
+            ..Mirror::default()
+        };
+        let mut card = Card {
+            events: Some(events.clone()),
+            ..Card::default()
+        };
         card.vram.insert(MIRROR_BASE, 0x1234_5678);
         let mut memory = fast(&mut card, &mirror);
 
         // Reading without any WC writes does not invoke flush_wc.
         assert_eq!(memory.get32(MIRROR_BASE), Ok(0x1234_5678));
         assert_eq!(*mirror.flushes.borrow(), 0);
+        assert_eq!(&*events.borrow(), &["pramin_read"]);
+        events.borrow_mut().clear();
 
-        // After a WC write, get32() flushes WC before PRAMIN readback, and a
-        // second get32() does not redundantly flush.
+        // After a WC write, get32() flushes WC strictly BEFORE PRAMIN readback,
+        // and a second get32() does not redundantly flush.
         memory.put(MIRROR_BASE, &[1, 0, 0, 0]).unwrap();
         assert_eq!(*mirror.flushes.borrow(), 0);
         assert_eq!(memory.get32(MIRROR_BASE), Ok(0x1234_5678));
         assert_eq!(*mirror.flushes.borrow(), 1);
+        assert_eq!(&*events.borrow(), &["flush", "pramin_read"]);
+        events.borrow_mut().clear();
         assert_eq!(memory.get32(MIRROR_BASE), Ok(0x1234_5678));
         assert_eq!(*mirror.flushes.borrow(), 1);
+        assert_eq!(&*events.borrow(), &["pramin_read"]);
+        events.borrow_mut().clear();
 
-        // Explicit flush() drains pending WC writes and preserves dirty state on error.
-        memory.put(MIRROR_BASE + 4, &[2, 0, 0, 0]).unwrap();
+        // PRAMIN fallback in put() flushes pending WC writes BEFORE writing
+        // through PRAMIN; a flush failure aborts before touching PRAMIN.
+        memory.put(MIRROR_BASE, &[3, 0, 0, 0]).unwrap();
         *mirror.fail_flush.borrow_mut() = true;
-        assert_eq!(memory.flush(), Err(INVALID_STATE));
+        assert_eq!(
+            memory.put(MIRROR_BASE - 4, &[4, 0, 0, 0]),
+            Err(INVALID_STATE)
+        );
+        assert!(events.borrow().is_empty());
         *mirror.fail_flush.borrow_mut() = false;
-        assert_eq!(memory.flush(), Ok(()));
+        assert_eq!(memory.put(MIRROR_BASE - 4, &[4, 0, 0, 0]), Ok(()));
+        // `pramin::Window::write` may issue a trailing posting read after the write;
+        // verify `flush` runs strictly before the first PRAMIN write.
+        assert_eq!(&events.borrow()[..2], &["flush", "pramin_write"]);
         assert_eq!(*mirror.flushes.borrow(), 2);
+        events.borrow_mut().clear();
+
+        // A failing write_wc() still leaves wc_dirty set so flush() drains any
+        // buffered prefix during recovery.
+        *mirror.fail_write.borrow_mut() = true;
+        assert_eq!(
+            memory.put(MIRROR_BASE + 4, &[5, 0, 0, 0]),
+            Err(INVALID_STATE)
+        );
+        *mirror.fail_write.borrow_mut() = false;
+        assert_eq!(memory.flush(), Ok(()));
+        assert_eq!(*mirror.flushes.borrow(), 3);
+        assert_eq!(&*events.borrow(), &["flush"]);
 
         // 40-bit VRAM ceiling is enforced on the WC path too.
         let high_mirror = Mirror::default();
