@@ -2637,7 +2637,11 @@ impl StormGuardedServicer {
                 let masked = io.write32(PFIFO_INTR_EN_0, en & !PFIFO_INTR_0_MMU_FAULT);
                 Self::tag_err(masked, outcome, PMC_BIT_PFIFO)?;
                 outcome.mmu_fault_left = true;
-                *remaining = Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
+                *remaining = Self::tag_err(
+                    Self::read_remaining_pmc(io, self.active_mask),
+                    outcome,
+                    self.active_mask,
+                )?;
                 continue;
             }
             if fresh_fifo == 0 || *pfifo_budget == 0 {
