@@ -28,6 +28,7 @@
 #include <linux/version.h>
 #if defined(__KERNEL__) && defined(KBUILD_MODNAME)
 #include <linux/pci.h>
+#include <linux/user_namespace.h>
 
 static inline struct device *nv_rs_rmapi_get_device(struct device *dev)
 {
@@ -2670,12 +2671,11 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
         /* Privilege is the opener's (file->f_cred), not the writer's: the file is
          * 0666, and a setuid writer on an inherited fd must not lend its rights. */
         caller_uid = __kuid_val(file->f_cred->euid);
-#ifdef NV_RS_GPL_PID_NS
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PID_NS)
         has_cap = file_ns_capable(file, &init_user_ns, CAP_SYS_NICE) ||
                   file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN);
 #else
-        has_cap = file->f_cred->user_ns == current_user_ns() &&
-                  (capable(CAP_SYS_NICE) || capable(CAP_SYS_ADMIN)) &&
+        has_cap = file->f_cred->user_ns && file->f_cred->user_ns->level == 0 &&
                   (cap_raised(file->f_cred->cap_effective, CAP_SYS_NICE) ||
                    cap_raised(file->f_cred->cap_effective, CAP_SYS_ADMIN));
 #endif
@@ -2766,13 +2766,12 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
         return rc ? rc : (ssize_t)count;
     }
 
-#ifdef NV_RS_GPL_PID_NS
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PID_NS)
     if (!file_ns_capable(file, &init_user_ns, CAP_SYS_NICE) &&
         !file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN))
         return -EPERM;
 #else
-    if (file->f_cred->user_ns != current_user_ns() ||
-        (!capable(CAP_SYS_NICE) && !capable(CAP_SYS_ADMIN)) ||
+    if (!file->f_cred->user_ns || file->f_cred->user_ns->level != 0 ||
         (!cap_raised(file->f_cred->cap_effective, CAP_SYS_NICE) &&
          !cap_raised(file->f_cred->cap_effective, CAP_SYS_ADMIN)))
         return -EPERM;
