@@ -1,0 +1,976 @@
+//! GK104 (Kepler) PGRAPH, FECS/GPCCS, and golden GR context initialization.
+//!
+//! Offline clean-room module — nothing calls it yet, and Kepler runtime admission
+//! remains fail-closed (`-EOPNOTSUPP`).
+//!
+//! Uses the open-source MIT-licensed `nouveau` `hubgk104`/`gpcgk104` Falcon
+//! context-switch microcode (`gk104_gr_data.rs`; GK104 FECS/GPCCS are unsecured
+//! Falcons requiring no ACR/WPR) and programs GK104 PGRAPH non-context and
+//! golden-context state. Reuses [`super::gr_golden::Io`], register constants,
+//! and [`super::gr_golden::is_pri_error`] so detached-device / PRI-fault reads
+//! fail closed instead of misinterpreting `0xffff_ffff` or `0xbadf_xxxx`.
+
+use nv_rs_abi::NvStatus;
+
+use crate::rmapi::status::INVALID_STATE;
+
+use super::gk104_gr_data::{
+    GrInitEntry, GrMthdEntry, GK104_FECS_CODE, GK104_FECS_DATA, GK104_GPCCS_CODE, GK104_GPCCS_DATA,
+    GK104_GRCTX_GPC_0, GK104_GRCTX_GPC_1, GK104_GRCTX_HUB, GK104_GRCTX_ICMD, GK104_GRCTX_MTHD,
+    GK104_GRCTX_PPC, GK104_GRCTX_TPC, GK104_GRCTX_ZCULL, GK104_GR_MMIO,
+};
+use super::gr_golden::{
+    inst_block_word_vidmem, is_pri_error, Io, CWD_FS, CWD_GPC_TPC_ID_BASE, FECS_CTXSW_RESET_CTL,
+    FECS_MAILBOX0, FECS_MAILBOX0_CLEAR, FECS_METHOD_DATA, FECS_METHOD_PUSH, FE_BUNDLE_ADDR,
+    FE_BUNDLE_CONFIG, FE_BUNDLE_DATA, FE_CTXSW_HALT_REG, FE_CTXSW_USER_STATE, FE_METHOD_ADDR,
+    FE_METHOD_DATA, GPCS_GCC_RM_PAGEPOOL, GPCS_GCC_RM_PAGEPOOL_BASE, GPC_STRIDE, GPC_UNICAST_BASE,
+    GR_CUR_CTX, GR_STATUS, PD_GPC_TPC_ID_BASE, PMC_ENABLE, PMC_ENABLE_GR, PPC_IN_GPC_BASE,
+    PPC_STRIDE, SCC_RM_BUNDLE_CB_BASE, SCC_RM_BUNDLE_CB_SIZE, SCC_RM_PAGEPOOL, SCC_RM_PAGEPOOL_BASE,
+    TIMEOUT, TPC_IN_GPC_BASE, TPC_STRIDE,
+};
+use super::legacy_hal::pre_gsp_boot::{FECS_FALCON_BASE, GPCCS_FALCON_BASE};
+
+const MAX_GPC: usize = 8;
+const MAX_TPC: usize = 32;
+
+/// GK104 global GR buffer sizes.
+pub const GK104_BUNDLE_SIZE: u32 = 0x3000;
+pub const GK104_PAGEPOOL_SIZE: u32 = 0x8000;
+const GK104_BUNDLE_MIN_GPM_FIFO_DEPTH: u32 = 0x180;
+const GK104_BUNDLE_TOKEN_LIMIT: u32 = 0x600;
+const GK104_ATTRIB_NR_MAX: u32 = 0x324;
+const GK104_ATTRIB_NR: u32 = 0x218;
+const GK104_ALPHA_NR_MAX: u32 = 0x7ff;
+const GK104_ALPHA_NR: u32 = 0x648;
+
+/// SM exception report mask (broadcast to every GPC/TPC); part of the GR context.
+pub const SM_ESR_REPORT_MASK: u32 = 0x41_9eac;
+/// Report bit that R470 `libcuda` clears on every context it creates.
+pub const SM_ESR_REPORT_CUDA_CLEARS: u32 = 0x0000_0004;
+/// The `GK104_GRCTX_TPC` value of [`SM_ESR_REPORT_MASK`] without that bit.
+const SM_ESR_REPORT_GOLDEN: u32 = 0x0000_1f8f & !SM_ESR_REPORT_CUDA_CLEARS;
+
+#[inline]
+fn mask32<I: Io>(io: &mut I, reg: u32, mask: u32, val: u32) -> u32 {
+    let old = io.read32(reg);
+    io.write32(reg, (old & !mask) | (val & mask));
+    old
+}
+
+fn poll_mask_eq<I: Io>(
+    io: &mut I,
+    reg: u32,
+    mask: u32,
+    expect: u32,
+    iters: u32,
+) -> Result<(), NvStatus> {
+    for _ in 0..iters {
+        let val = io.read32(reg);
+        if is_pri_error(val) {
+            return Err(INVALID_STATE);
+        }
+        if (val & mask) == expect {
+            return Ok(());
+        }
+        io.delay_us(10);
+    }
+    Err(TIMEOUT)
+}
+
+#[inline]
+const fn gpc_bcast(r: u32) -> u32 {
+    0x41_8000 + r
+}
+
+#[inline]
+const fn gpc_unit(gpc: usize, r: u32) -> u32 {
+    GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE + r
+}
+
+#[inline]
+const fn ppc_unit(gpc: usize, ppc: usize, r: u32) -> u32 {
+    GPC_UNICAST_BASE + PPC_IN_GPC_BASE + (gpc as u32) * GPC_STRIDE + (ppc as u32) * PPC_STRIDE + r
+}
+
+#[inline]
+const fn tpc_unit(gpc: usize, tpc: usize, r: u32) -> u32 {
+    GPC_UNICAST_BASE + TPC_IN_GPC_BASE + (gpc as u32) * GPC_STRIDE + (tpc as u32) * TPC_STRIDE + r
+}
+
+#[inline]
+const fn rop_unit(rop: usize, r: u32) -> u32 {
+    0x41_0000 + (rop as u32) * 0x400 + r
+}
+
+/// Probed GK104 GPC/TPC/PPC/ROP topology and tile/SM mappings.
+#[derive(Clone, Copy, Debug)]
+pub struct Gk104GrTopology {
+    pub gpc_nr: usize,
+    pub rop_nr: usize,
+    pub tpc_max: usize,
+    pub tpc_total: usize,
+    pub tpc_nr: [u8; MAX_GPC],
+    pub ppc_mask: [u8; MAX_GPC],
+    pub ppc_tpc_mask: [u8; MAX_GPC],
+    pub ppc_tpc_nr: [u8; MAX_GPC],
+    pub screen_tile_row_offset: u8,
+    pub tile: [u8; MAX_TPC],
+    pub sm_gpc: [u8; MAX_TPC],
+    pub sm_tpc: [u8; MAX_TPC],
+    pub sm_nr: usize,
+}
+
+impl Gk104GrTopology {
+    /// Empty zeroed topology suitable for in-place `probe_into`.
+    pub const fn empty() -> Self {
+        Self {
+            gpc_nr: 0,
+            rop_nr: 0,
+            tpc_max: 0,
+            tpc_total: 0,
+            tpc_nr: [0; MAX_GPC],
+            ppc_mask: [0; MAX_GPC],
+            ppc_tpc_mask: [0; MAX_GPC],
+            ppc_tpc_nr: [0; MAX_GPC],
+            screen_tile_row_offset: 3,
+            tile: [0xff; MAX_TPC],
+            sm_gpc: [0; MAX_TPC],
+            sm_tpc: [0; MAX_TPC],
+            sm_nr: 0,
+        }
+    }
+
+    /// Required attribute circular buffer size in bytes for this topology.
+    pub const fn attrib_cb_size(&self) -> u32 {
+        0x20 * (GK104_ATTRIB_NR_MAX + GK104_ALPHA_NR_MAX) * (self.tpc_total as u32)
+    }
+
+    /// Probes GK104 GPC/TPC/PPC/ROP counts from BAR0 in-place and computes tile + SM tables.
+    pub fn probe_into<I: Io>(&mut self, io: &mut I) -> Result<(), NvStatus> {
+        let cfg = io.read32(0x40_9604);
+        if is_pri_error(cfg) {
+            return Err(INVALID_STATE);
+        }
+        let rop_nr = (((cfg & 0x001f_0000) >> 16) as usize).min(MAX_GPC);
+        let gpc_nr = ((cfg & 0x0000_001f) as usize).min(MAX_GPC);
+        if gpc_nr == 0 {
+            return Err(INVALID_STATE);
+        }
+
+        self.gpc_nr = gpc_nr;
+        self.rop_nr = rop_nr;
+        self.tpc_max = 0;
+        self.tpc_total = 0;
+        self.screen_tile_row_offset = 3;
+        self.sm_nr = 0;
+        for i in 0..MAX_GPC {
+            self.tpc_nr[i] = 0;
+            self.ppc_mask[i] = 0;
+            self.ppc_tpc_mask[i] = 0;
+            self.ppc_tpc_nr[i] = 0;
+        }
+        for i in 0..MAX_TPC {
+            self.tile[i] = 0xff;
+            self.sm_gpc[i] = 0;
+            self.sm_tpc[i] = 0;
+        }
+
+        for gpc in 0..gpc_nr {
+            let tpc_reg = io.read32(gpc_unit(gpc, 0x2608));
+            if is_pri_error(tpc_reg) {
+                return Err(INVALID_STATE);
+            }
+            let tpc = ((tpc_reg & 0x1f) as usize).min(8);
+            self.tpc_nr[gpc] = tpc as u8;
+            if tpc > self.tpc_max {
+                self.tpc_max = tpc;
+            }
+            self.tpc_total += tpc;
+
+            // GK104 has ppc_nr = 1 per GPC.
+            let ppc_reg = io.read32(gpc_unit(gpc, 0x0c30));
+            if is_pri_error(ppc_reg) {
+                return Err(INVALID_STATE);
+            }
+            let mask = (ppc_reg & 0xff) as u8;
+            if mask != 0 {
+                self.ppc_mask[gpc] = 1;
+                self.ppc_tpc_mask[gpc] = mask;
+                self.ppc_tpc_nr[gpc] = mask.count_ones() as u8;
+            }
+        }
+
+        if self.tpc_total == 0 || self.tpc_total > MAX_TPC {
+            return Err(INVALID_STATE);
+        }
+
+        self.compute_tiles();
+        self.compute_sm_ids();
+        Ok(())
+    }
+
+    fn compute_tiles(&mut self) {
+        const PRIMES: [u8; 17] = [
+            3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61,
+        ];
+        self.screen_tile_row_offset = match self.tpc_total {
+            15 => 6,
+            14 => 5,
+            13 => 2,
+            11 => 7,
+            10 => 6,
+            7 | 5 => 1,
+            3 => 2,
+            2 | 1 => 1,
+            t => {
+                let mut off = 3u8;
+                for &p in &PRIMES {
+                    if !t.is_multiple_of(usize::from(p)) {
+                        off = p;
+                        break;
+                    }
+                }
+                off
+            }
+        };
+
+        let mut gpc_map = [0u8; MAX_GPC];
+        for (i, slot) in gpc_map.iter_mut().enumerate().take(self.gpc_nr) {
+            *slot = i as u8;
+        }
+        let mut sorted = false;
+        while !sorted {
+            sorted = true;
+            for i in 0..self.gpc_nr.saturating_sub(1) {
+                let a = usize::from(gpc_map[i]);
+                let b = usize::from(gpc_map[i + 1]);
+                if self.tpc_nr[b] > self.tpc_nr[a] {
+                    gpc_map.swap(i, i + 1);
+                    sorted = false;
+                }
+            }
+        }
+
+        let mul_factor = if (self.gpc_nr * self.tpc_max) & 1 != 0 {
+            2i32
+        } else {
+            1i32
+        };
+        let comm_denom = (self.gpc_nr * self.tpc_max) as i32 * mul_factor;
+        let mut init_frac = [0i32; MAX_GPC];
+        let mut run_err = [0i32; MAX_GPC];
+        for i in 0..self.gpc_nr {
+            let mapped = usize::from(gpc_map[i]);
+            init_frac[i] = i32::from(self.tpc_nr[mapped]) * (self.gpc_nr as i32) * mul_factor;
+            let init_err = (i as i32) * (self.tpc_max as i32) * mul_factor - comm_denom / 2;
+            run_err[i] = init_frac[i] + init_err;
+        }
+
+        let mut out = 0usize;
+        while out < self.tpc_total {
+            for j in 0..self.gpc_nr {
+                if out >= self.tpc_total {
+                    break;
+                }
+                if run_err[j] * 2 >= comm_denom {
+                    self.tile[out] = gpc_map[j];
+                    out += 1;
+                    run_err[j] += init_frac[j] - comm_denom;
+                } else {
+                    run_err[j] += init_frac[j];
+                }
+            }
+        }
+    }
+
+    fn compute_sm_ids(&mut self) {
+        self.sm_nr = 0;
+        for tpc in 0..self.tpc_max {
+            for gpc in 0..self.gpc_nr {
+                if tpc < usize::from(self.tpc_nr[gpc]) && self.sm_nr < MAX_TPC {
+                    self.sm_gpc[self.sm_nr] = gpc as u8;
+                    self.sm_tpc[self.sm_nr] = tpc as u8;
+                    self.sm_nr += 1;
+                }
+            }
+        }
+    }
+}
+
+fn wait_gr_idle<I: Io>(io: &mut I) -> Result<(), NvStatus> {
+    poll_mask_eq(io, GR_STATUS, u32::MAX, 0, 200_000)
+}
+
+fn write_mmio_table<I: Io>(io: &mut I, entries: &[GrInitEntry]) {
+    for e in entries {
+        let mut addr = e.addr;
+        for _ in 0..e.count {
+            io.write32(addr, e.data);
+            addr = addr.wrapping_add(u32::from(e.pitch));
+        }
+    }
+}
+
+fn write_icmd_table<I: Io>(io: &mut I, entries: &[GrInitEntry]) -> Result<(), NvStatus> {
+    io.write32(FE_BUNDLE_CONFIG, 0x8000_0000);
+    let mut last_data = 0u32;
+    let mut first = true;
+    for e in entries {
+        if first || last_data != e.data {
+            io.write32(FE_BUNDLE_DATA, e.data);
+            last_data = e.data;
+            first = false;
+        }
+        let mut addr = e.addr;
+        for _ in 0..e.count {
+            io.write32(FE_BUNDLE_ADDR, addr);
+            let step = if (addr & 0xffff) == 0xe100 {
+                wait_gr_idle(io).and_then(|()| poll_mask_eq(io, GR_STATUS, 0x4, 0, 100_000))
+            } else {
+                poll_mask_eq(io, GR_STATUS, 0x4, 0, 100_000)
+            };
+            if let Err(err) = step {
+                io.write32(FE_BUNDLE_CONFIG, 0);
+                return Err(err);
+            }
+            addr = addr.wrapping_add(u32::from(e.pitch));
+        }
+    }
+    io.write32(FE_BUNDLE_CONFIG, 0);
+    Ok(())
+}
+
+fn write_mthd_table<I: Io>(io: &mut I, entries: &[GrMthdEntry]) {
+    let mut last_data = 0u32;
+    let mut first = true;
+    for e in entries {
+        let ctrl = 0x8000_0000 | u32::from(e.subc);
+        if first || last_data != e.data {
+            io.write32(FE_METHOD_DATA, e.data);
+            last_data = e.data;
+            first = false;
+        }
+        let mut addr = u32::from(e.addr);
+        for _ in 0..e.count {
+            io.write32(FE_METHOD_ADDR, ctrl | (addr << 14));
+            addr = addr.wrapping_add(u32::from(e.pitch));
+        }
+    }
+}
+
+// Local unsecured Falcon PIO helpers over `gr_golden::Io`: existing IMEM/DMEM
+// loaders in `gv11b_acr`, `nvdec_hs_run`, and `gp100_cold_devinit_pio` are
+// module-private and bound to `RegisterIo` or chip-specific error types.
+fn falcon_load_dmem<I: Io>(io: &mut I, base: u32, data: &[u32]) {
+    io.write32(base + 0x1c0, 0x0100_0000);
+    for &w in data {
+        io.write32(base + 0x1c4, w);
+    }
+}
+
+fn falcon_load_imem<I: Io>(io: &mut I, base: u32, code: &[u32]) {
+    io.write32(base + 0x180, 0x0100_0000);
+    for (i, &w) in code.iter().enumerate() {
+        if (i & 0x3f) == 0 {
+            io.write32(base + 0x188, (i / 64) as u32);
+        }
+        io.write32(base + 0x184, w);
+    }
+}
+
+fn init_csdata<I: Io>(io: &mut I, entries: &[GrInitEntry], falcon: u32, starstar: u32, base: u32) {
+    io.write32(falcon + 0x1c0, 0x0200_0000 + starstar);
+    let mut star = io.read32(falcon + 0x1c4);
+    let temp = io.read32(falcon + 0x1c4);
+    if temp > star {
+        star = temp;
+    }
+    io.write32(falcon + 0x1c0, 0x0100_0000 + star);
+
+    let mut addr = u32::MAX;
+    let mut prev = u32::MAX;
+    let mut xfer = 0u32;
+
+    for e in entries {
+        let mut head = e.addr.wrapping_sub(base);
+        let tail = head.wrapping_add(u32::from(e.count) * u32::from(e.pitch));
+        while head < tail {
+            if head != prev.wrapping_add(4) || xfer >= 32 {
+                if xfer != 0 {
+                    let data = ((xfer - 1) << 26) | addr;
+                    io.write32(falcon + 0x1c4, data);
+                    star = star.wrapping_add(4);
+                }
+                addr = head;
+                xfer = 0;
+            }
+            prev = head;
+            xfer += 1;
+            head = head.wrapping_add(u32::from(e.pitch));
+        }
+    }
+
+    if xfer != 0 {
+        io.write32(falcon + 0x1c4, ((xfer - 1) << 26) | addr);
+    }
+    io.write32(falcon + 0x1c0, 0x0100_0004 + starstar);
+    io.write32(falcon + 0x1c4, star.wrapping_add(4));
+}
+
+/// Resets and initializes GK104 PGRAPH, loads `hubgk104`/`gpcgk104` microcode into FECS/GPCCS,
+/// starts FECS, populates `topo`, and returns the hardware context size in bytes.
+pub fn init_pgraph_and_fecs<I: Io>(
+    io: &mut I,
+    dummy_vram_phys: u64,
+    topo: &mut Gk104GrTopology,
+) -> Result<u32, NvStatus> {
+    // 1. Pulse PGRAPH reset via NV_PMC_ENABLE bit 12 so PGRAPH/FECS/GPCCS start clean.
+    mask32(io, PMC_ENABLE, PMC_ENABLE_GR, 0);
+    let _ = io.read32(PMC_ENABLE);
+    io.delay_us(100);
+    mask32(io, PMC_ENABLE, PMC_ENABLE_GR, PMC_ENABLE_GR);
+    let _ = io.read32(PMC_ENABLE);
+    io.delay_us(100);
+
+    topo.probe_into(io)?;
+
+    // 2. Disable GRFIFO during non-context init.
+    mask32(io, 0x40_0500, 0x0001_0001, 0);
+
+    // 3. Init GPC MMU (`gf100_gr_init_gpc_mmu`).
+    let mmu_cfg = io.read32(0x10_0c80) & 1;
+    io.write32(0x41_8880, mmu_cfg);
+    io.write32(0x41_88a4, 0x0300_0000);
+    io.write32(0x41_8888, 0);
+    io.write32(0x41_888c, 0);
+    io.write32(0x41_8890, 0);
+    io.write32(0x41_8894, 0);
+    let dummy_hi = (dummy_vram_phys >> 8) as u32;
+    io.write32(0x41_88b4, dummy_hi);
+    io.write32(0x41_88b8, dummy_hi);
+
+    // 4. Static non-context MMIO init (`gk104_gr_pack_mmio`).
+    write_mmio_table(io, GK104_GR_MMIO);
+    wait_gr_idle(io)?;
+
+    // 5. VSC stream master, ZCULL, active LTCs, active FBPs.
+    io.write32(gpc_unit(0, 0x3018), 1);
+    init_zcull(io, topo);
+    let active_ltcs = io.read32(0x10_0800);
+    io.write32(gpc_bcast(0x08ac), active_ltcs);
+    let fbp_count = io.read32(0x12_0074);
+    mask32(io, 0x40_8850, 0xf, fbp_count);
+    mask32(io, 0x40_8958, 0xf, fbp_count);
+
+    // 6. Enable GRFIFO and clear/enable PGRAPH exceptions (including FECS_ERROR bit 19 so
+    // the PGRAPH IRQ handler acknowledges `hubgk104` firmware-method traps via `0x409c20`
+    // + `0x400100` and unstalls GRFIFO).
+    io.write32(0x40_0500, 0x0001_0001);
+    io.write32(0x40_0100, u32::MAX);
+    io.write32(0x40_013c, u32::MAX);
+    io.write32(0x40_0124, 2);
+
+    io.write32(0x40_9ffc, 0);
+    io.write32(0x40_9c14, 0x0000_3e3e);
+    // Enable FECS watchdog/error interrupts and bit 0 (`INTR_UP_SET` from `hubgk104`
+    // `E_BAD_FWMTHD`, matching `nouveau` `gr/gf100.c` `gf100_gr_init_fecs_exceptions`).
+    io.write32(0x40_9c24, 0x000e_0001);
+
+    io.write32(0x40_4000, 0xc000_0000);
+    io.write32(0x40_4600, 0xc000_0000);
+    io.write32(0x40_8030, 0xc000_0000);
+    io.write32(0x40_6018, 0xc000_0000);
+    io.write32(0x40_4490, 0xc000_0000);
+    io.write32(0x40_7020, 0x4000_0000);
+    io.write32(0x40_5840, 0xc000_0000);
+    io.write32(0x40_5844, 0x00ff_ffff);
+
+    mask32(io, 0x41_9cc0, 0x8, 0x8);
+    for (gpc, &tpc_count) in topo.tpc_nr.iter().enumerate().take(topo.gpc_nr) {
+        for tpc in 0..usize::from(tpc_count) {
+            io.write32(tpc_unit(gpc, tpc, 0x48c), 0xc000_0000);
+        }
+    }
+    mask32(io, 0x41_9eb4, 0x1000, 0x1000);
+
+    for gpc in 0..topo.gpc_nr {
+        if topo.ppc_mask[gpc] & 1 != 0 {
+            io.write32(ppc_unit(gpc, 0, 0x038), 0xc000_0000);
+        }
+        io.write32(gpc_unit(gpc, 0x0420), 0xc000_0000);
+        io.write32(gpc_unit(gpc, 0x0900), 0xc000_0000);
+        io.write32(gpc_unit(gpc, 0x1028), 0xc000_0000);
+        io.write32(gpc_unit(gpc, 0x0824), 0xc000_0000);
+        for tpc in 0..usize::from(topo.tpc_nr[gpc]) {
+            io.write32(tpc_unit(gpc, tpc, 0x508), u32::MAX);
+            io.write32(tpc_unit(gpc, tpc, 0x50c), u32::MAX);
+            io.write32(tpc_unit(gpc, tpc, 0x224), 0xc000_0000);
+            io.write32(tpc_unit(gpc, tpc, 0x084), 0xc000_0000);
+            io.write32(tpc_unit(gpc, tpc, 0x644), 0x001f_fffe);
+            io.write32(tpc_unit(gpc, tpc, 0x64c), 0x0000_000f);
+        }
+        io.write32(gpc_unit(gpc, 0x2c90), u32::MAX);
+        io.write32(gpc_unit(gpc, 0x2c94), u32::MAX);
+    }
+
+    for rop in 0..topo.rop_nr {
+        io.write32(rop_unit(rop, 0x144), 0x4000_0000);
+        io.write32(rop_unit(rop, 0x070), 0x4000_0000);
+        io.write32(rop_unit(rop, 0x204), u32::MAX);
+        io.write32(rop_unit(rop, 0x208), u32::MAX);
+    }
+
+    io.write32(0x40_0108, u32::MAX);
+    io.write32(0x40_0138, u32::MAX);
+    io.write32(0x40_0118, u32::MAX);
+    io.write32(0x40_0130, u32::MAX);
+    io.write32(0x40_011c, u32::MAX);
+    io.write32(0x40_0134, u32::MAX);
+    io.write32(0x40_0054, 0x34ce_3464);
+
+    // 7. Load `hubgk104` (FECS) and `gpcgk104` (GPCCS) microcode + csdata lists.
+    io.write32(0x00_0260, 0);
+    falcon_load_dmem(io, FECS_FALCON_BASE, GK104_FECS_DATA);
+    falcon_load_imem(io, FECS_FALCON_BASE, GK104_FECS_CODE);
+    falcon_load_dmem(io, GPCCS_FALCON_BASE, GK104_GPCCS_DATA);
+    falcon_load_imem(io, GPCCS_FALCON_BASE, GK104_GPCCS_CODE);
+    io.write32(0x00_0260, 1);
+
+    init_csdata(io, GK104_GRCTX_HUB, FECS_FALCON_BASE, 0x000, 0x00_0000);
+    init_csdata(io, GK104_GRCTX_GPC_0, GPCCS_FALCON_BASE, 0x000, 0x41_8000);
+    init_csdata(io, GK104_GRCTX_GPC_1, GPCCS_FALCON_BASE, 0x000, 0x41_8000);
+    init_csdata(io, GK104_GRCTX_TPC, GPCCS_FALCON_BASE, 0x004, 0x41_9800);
+    init_csdata(io, GK104_GRCTX_PPC, GPCCS_FALCON_BASE, 0x008, 0x41_be00);
+
+    // 8. Start FECS (`0x40910c = 0`, `0x409100 = 2`) and wait for `FECS_MAILBOX0` bit 31.
+    io.write32(0x40_910c, 0);
+    io.write32(0x40_9100, 2);
+    poll_mask_eq(io, FECS_MAILBOX0, 0x8000_0000, 0x8000_0000, 200_000)?;
+
+    let ctx_size = io.read32(0x40_9804);
+    if is_pri_error(ctx_size) || !(0x1000..=0x40_0000).contains(&ctx_size) {
+        return Err(INVALID_STATE);
+    }
+
+    Ok(ctx_size)
+}
+
+fn init_zcull<I: Io>(io: &mut I, topo: &Gk104GrTopology) {
+    let magic_gpc918 = 0x0080_0000u32.div_ceil(topo.tpc_total as u32);
+    let tile_nr = topo.tpc_total.div_ceil(32) * 32;
+    let mut bank = [0u8; MAX_GPC];
+
+    let mut i = 0usize;
+    while i < tile_nr {
+        let mut data = 0u32;
+        for j in 0..8 {
+            if i + j < topo.tpc_total {
+                let g = usize::from(topo.tile[i + j]);
+                if g < MAX_GPC {
+                    data |= u32::from(bank[g]) << (j * 4);
+                    bank[g] = bank[g].wrapping_add(1);
+                }
+            }
+        }
+        io.write32(gpc_bcast(0x0980 + ((i / 8) as u32) * 4), data);
+        i += 8;
+    }
+
+    for gpc in 0..topo.gpc_nr {
+        io.write32(
+            gpc_unit(gpc, 0x0914),
+            (u32::from(topo.screen_tile_row_offset) << 8) | u32::from(topo.tpc_nr[gpc]),
+        );
+        io.write32(gpc_unit(gpc, 0x0910), 0x0004_0000 | (topo.tpc_total as u32));
+        io.write32(gpc_unit(gpc, 0x0918), magic_gpc918);
+    }
+    io.write32(gpc_bcast(0x3fd4), magic_gpc918);
+}
+
+/// Generates and saves the GK104 golden GR context image into the VRAM buffer bound at
+/// `inst_phys + 0x210/+0x214` (mapped in the scratch channel's MMU v1 VA space).
+///
+/// Programs `BUNDLE_CB`, `PAGEPOOL`, and `ATTRIB_CB` at the shared fixed VAs so every client
+/// channel that maps those global buffers at the same VAs inherits them directly from the
+/// saved golden image.
+pub fn generate_golden_context<I: Io>(
+    io: &mut I,
+    topo: &Gk104GrTopology,
+    inst_phys: u64,
+    bundle_va: u64,
+    pagepool_va: u64,
+    attrib_va: u64,
+) -> Result<(), NvStatus> {
+    // 1. Force FE power on, reset FECS context state, return FE power to auto, init SCC RAM.
+    io.write32(FE_CTXSW_USER_STATE, 0x12);
+    poll_mask_eq(io, FE_CTXSW_USER_STATE, 0x10, 0, 200_000)?;
+
+    io.write32(FECS_CTXSW_RESET_CTL, 0x70);
+    io.delay_us(10);
+    mask32(io, FECS_CTXSW_RESET_CTL, 0x700, 0x700);
+    io.delay_us(10);
+    let _ = io.read32(FECS_CTXSW_RESET_CTL);
+
+    io.write32(FE_CTXSW_USER_STATE, 0x10);
+    poll_mask_eq(io, FE_CTXSW_USER_STATE, 0x10, 0, 200_000)?;
+
+    io.write32(0x40_802c, 1);
+
+    // 2. Make the scratch channel current on FECS (`FECS_METHOD_DATA` / `FECS_METHOD_PUSH = 1`).
+    let inst_word = inst_block_word_vidmem(inst_phys);
+    io.write32(FECS_MAILBOX0_CLEAR, 0x8000_0000);
+    io.write32(FECS_METHOD_DATA, inst_word);
+    io.write32(FECS_METHOD_PUSH, 1);
+    poll_mask_eq(io, FECS_MAILBOX0, 0x8000_0000, 0x8000_0000, 200_000)?;
+
+    // 3. Populate golden context state (`gf100_grctx_generate_main`).
+    io.write32(0x00_0260, 0);
+    write_mmio_table(io, GK104_GRCTX_HUB);
+    write_mmio_table(io, GK104_GRCTX_GPC_0);
+    write_mmio_table(io, GK104_GRCTX_ZCULL);
+    write_mmio_table(io, GK104_GRCTX_GPC_1);
+    write_mmio_table(io, GK104_GRCTX_TPC);
+    // Applied to the golden image, so every channel context inherits what CUDA
+    // asks for through `NV2080_CTRL_CMD_GPU_EXEC_REG_OPS`.
+    io.write32(SM_ESR_REPORT_MASK, SM_ESR_REPORT_GOLDEN);
+    write_mmio_table(io, GK104_GRCTX_PPC);
+    wait_gr_idle(io)?;
+
+    let idle_timeout = mask32(io, FE_CTXSW_HALT_REG, u32::MAX, 0);
+
+    // Global buffers (PAGEPOOL, BUNDLE_CB, ATTRIB_CB) at shared fixed VAs.
+    io.write32(SCC_RM_PAGEPOOL_BASE, (pagepool_va >> 8) as u32);
+    io.write32(SCC_RM_PAGEPOOL, 0x8000_0000);
+    io.write32(GPCS_GCC_RM_PAGEPOOL_BASE, (pagepool_va >> 8) as u32);
+    io.write32(GPCS_GCC_RM_PAGEPOOL, 0);
+    io.write32(0x40_64cc, 0x8000_0000);
+
+    io.write32(SCC_RM_BUNDLE_CB_BASE, (bundle_va >> 8) as u32);
+    io.write32(SCC_RM_BUNDLE_CB_SIZE, 0x8000_0000 | (GK104_BUNDLE_SIZE >> 8));
+    io.write32(0x41_8808, (bundle_va >> 8) as u32);
+    io.write32(0x41_880c, 0x8000_0000 | (GK104_BUNDLE_SIZE >> 8));
+    let state_limit = GK104_BUNDLE_MIN_GPM_FIFO_DEPTH.min(GK104_BUNDLE_SIZE / 0x20);
+    io.write32(0x40_64c8, (state_limit << 16) | GK104_BUNDLE_TOKEN_LIMIT);
+
+    io.write32(0x41_8810, 0x8000_0000 | ((attrib_va >> 12) as u32));
+    io.write32(0x41_9848, 0x1000_0000 | ((attrib_va >> 12) as u32));
+
+    // Attrib CB layout (`gf117_grctx_generate_attrib`).
+    let mut bo = 0u32;
+    let mut ao = GK104_ATTRIB_NR_MAX * (topo.tpc_total as u32);
+    io.write32(0x40_5830, (GK104_ATTRIB_NR << 16) | GK104_ALPHA_NR);
+    io.write32(0x40_64c4, ((GK104_ALPHA_NR / 4) << 16) | 0xffff);
+    for gpc in 0..topo.gpc_nr {
+        if topo.ppc_mask[gpc] & 1 == 0 {
+            continue;
+        }
+        let n = u32::from(topo.ppc_tpc_nr[gpc]);
+        let a = GK104_ALPHA_NR * n;
+        let b = GK104_ATTRIB_NR * n;
+        let o = ppc_unit(gpc, 0, 0);
+        io.write32(o + 0xc0, (1 << 28) | (b << 16) | bo);
+        bo += GK104_ATTRIB_NR_MAX * n;
+        io.write32(o + 0xe4, (a << 16) | ao);
+        ao += GK104_ALPHA_NR_MAX * n;
+    }
+
+    // `gk104_grctx_generate_unkn`.
+    mask32(io, 0x41_8c6c, 0x0000_0001, 0x0000_0001);
+    mask32(io, 0x41_980c, 0x0000_0010, 0x0000_0010);
+    mask32(io, 0x41_be08, 0x0000_0004, 0x0000_0004);
+    mask32(io, 0x40_64c0, 0x8000_0000, 0x8000_0000);
+    mask32(io, 0x40_5800, 0x0800_0000, 0x0800_0000);
+    mask32(io, 0x41_9c00, 0x0000_0008, 0x0000_0008);
+
+    // Floorsweep (SM IDs, TPC counts, ROP mapping, alpha/beta tables, dist skip, gpc/tpc nr).
+    generate_floorsweep(io, topo);
+    wait_gr_idle(io)?;
+
+    // Bundles (ICMD) and methods (MTHD).
+    write_icmd_table(io, GK104_GRCTX_ICMD)?;
+    io.write32(FE_CTXSW_HALT_REG, idle_timeout);
+    write_mthd_table(io, GK104_GRCTX_MTHD);
+    io.write32(0x00_0260, 1);
+
+    // 4. Trigger context unload so FECS saves the golden image into `inst + 0x210`.
+    mask32(io, 0x40_9b04, 0x8000_0000, 0);
+    io.write32(FECS_FALCON_BASE, 0x100);
+    poll_mask_eq(io, GR_CUR_CTX, 0x8000_0000, 0, 200_000)
+}
+
+fn generate_floorsweep<I: Io>(io: &mut I, topo: &Gk104GrTopology) {
+    for sm in 0..topo.sm_nr {
+        let gpc = usize::from(topo.sm_gpc[sm]);
+        let tpc = usize::from(topo.sm_tpc[sm]);
+        let sm_u = sm as u32;
+        io.write32(tpc_unit(gpc, tpc, 0x698), sm_u);
+        io.write32(tpc_unit(gpc, tpc, 0x4e8), sm_u);
+        io.write32(gpc_unit(gpc, 0x0c10 + (tpc as u32) * 4), sm_u);
+        io.write32(tpc_unit(gpc, tpc, 0x088), sm_u);
+        io.write32(gpc_unit(gpc, 0x0c08), u32::from(topo.tpc_nr[gpc]));
+        io.write32(gpc_unit(gpc, 0x0c8c), u32::from(topo.tpc_nr[gpc]));
+    }
+
+    for i in 0..4usize {
+        let mut data = 0u32;
+        for j in 0..8usize {
+            let gpc = i * 8 + j;
+            if gpc < topo.gpc_nr {
+                data |= u32::from(topo.tpc_nr[gpc]) << (j * 4);
+            }
+        }
+        io.write32(CWD_GPC_TPC_ID_BASE + (i as u32) * 4, data);
+        io.write32(PD_GPC_TPC_ID_BASE + (i as u32) * 4, data);
+    }
+
+    // ROP mapping (`gf117_grctx_generate_rop_mapping`).
+    let mut data = [0u32; 6];
+    for i in 0..32usize {
+        data[i / 6] |= u32::from(topo.tile[i] & 0x07) << ((i % 6) * 5);
+    }
+    let mut shift = 0u32;
+    let mut ntpcv = (topo.tpc_total as u32) & 0x1f;
+    if ntpcv == 0 {
+        return;
+    }
+    while (ntpcv & 0x10) == 0 {
+        ntpcv <<= 1;
+        shift += 1;
+    }
+    let d2_0 = (ntpcv << 16) | (shift << 21) | (((1u32 << 5) % ntpcv) << 24);
+    let mut d2_1 = 0u32;
+    for i in 1..7u32 {
+        d2_1 |= ((1u32 << (i + 5)) % ntpcv) << ((i - 1) * 5);
+    }
+
+    let hdr = ((topo.tpc_total as u32) << 8) | u32::from(topo.screen_tile_row_offset);
+    io.write32(0x41_8bb8, hdr);
+    io.write32(0x41_bfd0, hdr | d2_0);
+    io.write32(0x41_bfe4, d2_1);
+    io.write32(0x40_78bc, hdr);
+    for (i, &w) in data.iter().enumerate() {
+        let off = (i as u32) * 4;
+        io.write32(0x41_8b08 + off, w);
+        io.write32(0x41_bf00 + off, w);
+        io.write32(0x40_780c + off, w);
+    }
+
+    // Alpha/beta tables (`gk104_grctx_generate_alpha_beta_tables`).
+    for i in 0..32u32 {
+        let mut atarget = ((topo.tpc_total as u32) * i / 32).max(1);
+        let btarget = (topo.tpc_total as u32) - atarget;
+        let mut alpha = atarget < btarget;
+        let mut amask = 0u64;
+        let mut bmask = 0u64;
+
+        for gpc in 0..topo.gpc_nr {
+            let mut ppc_tpcs = u32::from(topo.ppc_tpc_nr[gpc]);
+            let (abits, bbits) = if alpha {
+                let a = if atarget != 0 { ppc_tpcs } else { 0 };
+                (a, ppc_tpcs - a)
+            } else {
+                let b = if btarget != 0 { ppc_tpcs } else { 0 };
+                (ppc_tpcs - b, b)
+            };
+
+            let mut pmask = u32::from(topo.ppc_tpc_mask[gpc]);
+            while ppc_tpcs > abits {
+                pmask &= pmask.wrapping_sub(1);
+                ppc_tpcs -= 1;
+            }
+            amask |= u64::from(pmask) << (gpc * 8);
+            let pmask_b = pmask ^ u32::from(topo.ppc_tpc_mask[gpc]);
+            bmask |= u64::from(pmask_b) << (gpc * 8);
+
+            atarget = atarget.saturating_sub(abits);
+            if abits > 0 || bbits > 0 {
+                alpha = !alpha;
+            }
+        }
+
+        let mut j = 0usize;
+        let mut am = amask;
+        let mut bm = bmask;
+        while j < topo.gpc_nr {
+            io.write32(0x40_6800 + i * 0x20 + j as u32, am as u32);
+            io.write32(0x40_6c00 + i * 0x20 + j as u32, bm as u32);
+            am >>= 32;
+            bm >>= 32;
+            j += 4;
+        }
+    }
+
+    // Dist skip table, GPC/TPC counts, r419f78.
+    for i in 0..8u32 {
+        io.write32(0x40_64d0 + i * 4, 0);
+    }
+    io.write32(CWD_FS, ((topo.tpc_total as u32) << 8) | (topo.gpc_nr as u32));
+    mask32(io, 0x41_9f78, 0x0000_0009, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockBar0 {
+        fecs_ready: bool,
+        unloaded: bool,
+        sm_report_mask: u32,
+        cfg_override: Option<u32>,
+        mailbox_override: Option<u32>,
+        gr_status_override: Option<u32>,
+        cur_ctx_override: Option<u32>,
+    }
+
+    impl MockBar0 {
+        fn new() -> Self {
+            Self {
+                fecs_ready: false,
+                unloaded: false,
+                sm_report_mask: 0,
+                cfg_override: None,
+                mailbox_override: None,
+                gr_status_override: None,
+                cur_ctx_override: None,
+            }
+        }
+    }
+
+    impl Io for MockBar0 {
+        fn read32(&mut self, reg: u32) -> u32 {
+            match reg {
+                0x40_9604 => self.cfg_override.unwrap_or((4 << 16) | 4),
+                // Real K4200 hardware reports non-zero upper bits (`0x0004_0001`/`0x0004_0002`)
+                // in `GPC_UNIT(gpc, 0x2608)`; probing must mask `& 0x1f`.
+                0x50_2608 => 0x0004_0001,
+                0x50_a608 | 0x51_2608 | 0x51_a608 => 0x0004_0002,
+                0x50_0c30 => 0x1,
+                0x50_8c30 | 0x51_0c30 | 0x51_8c30 => 0x3,
+                GR_STATUS => self.gr_status_override.unwrap_or(0),
+                FECS_MAILBOX0 => {
+                    if let Some(v) = self.mailbox_override {
+                        return v;
+                    }
+                    if self.fecs_ready {
+                        0x8000_0000
+                    } else {
+                        0
+                    }
+                }
+                0x40_9804 => 0x0004_8000,
+                GR_CUR_CTX => {
+                    if let Some(v) = self.cur_ctx_override {
+                        return v;
+                    }
+                    if self.unloaded {
+                        0
+                    } else {
+                        0x8000_0000
+                    }
+                }
+                _ => 0,
+            }
+        }
+
+        fn write32(&mut self, reg: u32, val: u32) {
+            if reg == 0x40_9100 && val == 2 {
+                self.fecs_ready = true;
+            }
+            if reg == SM_ESR_REPORT_MASK {
+                self.sm_report_mask = val;
+            }
+            if reg == FECS_FALCON_BASE && val == 0x100 {
+                self.unloaded = true;
+            }
+        }
+
+        fn delay_us(&mut self, _us: u32) {}
+    }
+
+    #[test]
+    fn k4200_topology_and_golden_flow_succeeds() {
+        let mut io = MockBar0::new();
+        let mut topo = Gk104GrTopology::empty();
+        let ctx_size =
+            init_pgraph_and_fecs(&mut io, 0x10_0000, &mut topo).expect("init_pgraph_and_fecs");
+        assert_eq!(topo.gpc_nr, 4);
+        assert_eq!(topo.tpc_nr[0..4], [1, 2, 2, 2]);
+        assert_eq!(topo.tpc_total, 7);
+        assert_eq!(topo.sm_nr, 7);
+        assert_eq!(topo.attrib_cb_size(), 0x20 * (0x324 + 0x7ff) * 7);
+        assert_eq!(ctx_size, 0x0004_8000);
+        generate_golden_context(
+            &mut io,
+            &topo,
+            0x20_0000,
+            0x1_0000_6000,
+            0x1_0020_0000,
+            0x1_0100_0000,
+        )
+        .expect("generate_golden_context");
+        assert!(io.unloaded);
+        assert_eq!(io.sm_report_mask, 0x0000_1f8b);
+    }
+
+    #[test]
+    fn floorsweep_guards_against_zero_ntpcv() {
+        let mut io = MockBar0::new();
+        io.fecs_ready = true;
+        let mut topo = Gk104GrTopology::empty();
+        topo.gpc_nr = 4;
+        topo.tpc_nr[0..4].copy_from_slice(&[8, 8, 8, 8]);
+        topo.tpc_total = 32;
+        // Must return cleanly without dividing by zero when tpc_total >= 32 (ntpcv == 0).
+        generate_floorsweep(&mut io, &topo);
+    }
+
+    #[test]
+    fn probe_rejects_pri_error_and_zero_gpc() {
+        for bad_cfg in [0, u32::MAX, 0xbadf_1000] {
+            let mut io = MockBar0::new();
+            io.cfg_override = Some(bad_cfg);
+            let mut topo = Gk104GrTopology::empty();
+            assert_eq!(topo.probe_into(&mut io), Err(INVALID_STATE));
+        }
+    }
+
+    #[test]
+    fn polls_reject_pri_error_instead_of_false_ready() {
+        let mut io = MockBar0::new();
+        io.mailbox_override = Some(u32::MAX);
+        let mut topo = Gk104GrTopology::empty();
+        assert_eq!(
+            init_pgraph_and_fecs(&mut io, 0x10_0000, &mut topo),
+            Err(INVALID_STATE)
+        );
+
+        let mut io2 = MockBar0::new();
+        io2.gr_status_override = Some(0xbadf_1200);
+        assert_eq!(wait_gr_idle(&mut io2), Err(INVALID_STATE));
+
+        let mut io3 = MockBar0::new();
+        io3.mailbox_override = Some(0);
+        let mut topo3 = Gk104GrTopology::empty();
+        assert_eq!(
+            init_pgraph_and_fecs(&mut io3, 0x10_0000, &mut topo3),
+            Err(TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn unload_poll_rejects_pri_error() {
+        let mut io = MockBar0::new();
+        let mut topo = Gk104GrTopology::empty();
+        init_pgraph_and_fecs(&mut io, 0x10_0000, &mut topo).expect("init_pgraph_and_fecs");
+        io.cur_ctx_override = Some(0xbadf_1100);
+        let res = generate_golden_context(
+            &mut io,
+            &topo,
+            0x20_0000,
+            0x1_0000_6000,
+            0x1_0020_0000,
+            0x1_0100_0000,
+        );
+        assert_eq!(res, Err(INVALID_STATE));
+    }
+}
