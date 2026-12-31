@@ -142,19 +142,53 @@ pub const fn golden_bytes(attributes: u32) -> Option<usize> {
     (total as usize).checked_next_multiple_of(PAGE_BYTES)
 }
 
-/// Computes the instance-block plus MMU page-table allocation size in bytes (1 instance page + 4
-/// upper directory pages + leaf 2 MiB-covering page tables) required to map `mapped_bytes`
-/// starting at `virtual_base`, returning `None` on arithmetic overflow.
+/// Maximum Pascal VMMU v2 virtual address space (`1 << 49`, 580.178.04 `uvm_pascal_mmu.c:181-200`).
+pub const MAX_VA_BYTES: u64 = 1u64 << 49;
+
+/// Computes the instance-block plus MMU v2 page-table allocation size in bytes required to map
+/// `mapped_bytes` starting at `virtual_base`: 1 instance page + 1 root PDE3 page + every PDE2
+/// (`1 << 47`), PDE1 (`1 << 38`), PDE0 (`1 << 29`, 512 MiB), and 4 KiB leaf page table
+/// (`1 << 21`, 2 MiB) touched across `[virtual_base, virtual_base + mapped_bytes)`.
+///
+/// For `mapped_bytes == 0` with `virtual_base < MAX_VA_BYTES`, returns the 5-page baseline
+/// (instance + PDE3..PDE0) regardless of alignment. Returns `None` if the virtual range wraps
+/// `u64`, exceeds `MAX_VA_BYTES`, or overflows `usize`.
 pub const fn instance_bytes(mapped_bytes: usize, virtual_base: u64) -> Option<usize> {
-    let offset = (virtual_base % LEAF_BYTES as u64) as usize;
-    let Some(span) = offset.checked_add(mapped_bytes) else {
+    if virtual_base >= MAX_VA_BYTES {
+        return None;
+    }
+    let Some(end) = virtual_base.checked_add(mapped_bytes as u64) else {
         return None;
     };
-    let leaves = span.div_ceil(LEAF_BYTES);
-    let Some(pages) = 5usize.checked_add(leaves) else {
+    if end > MAX_VA_BYTES {
+        return None;
+    }
+    if mapped_bytes == 0 {
+        return Some(5 * PAGE_BYTES);
+    }
+    let last = end - 1;
+    // 1 instance page + 1 root PDE3 page, then touched tables at PDE2 (47), PDE1 (38),
+    // PDE0 (29), and 4 KiB leaf (21) matching `uvm::mmu_v2::va_indices_4k`.
+    let pde2 = (last >> 47) - (virtual_base >> 47) + 1;
+    let pde1 = (last >> 38) - (virtual_base >> 38) + 1;
+    let pde0 = (last >> 29) - (virtual_base >> 29) + 1;
+    let leaves = (last >> 21) - (virtual_base >> 21) + 1;
+    let Some(n) = 2u64.checked_add(pde2) else {
         return None;
     };
-    pages.checked_mul(PAGE_BYTES)
+    let Some(n) = n.checked_add(pde1) else {
+        return None;
+    };
+    let Some(n) = n.checked_add(pde0) else {
+        return None;
+    };
+    let Some(pages_u64) = n.checked_add(leaves) else {
+        return None;
+    };
+    if pages_u64 > (usize::MAX / PAGE_BYTES) as u64 {
+        return None;
+    }
+    Some((pages_u64 as usize) * PAGE_BYTES)
 }
 
 #[cfg(test)]
@@ -250,6 +284,11 @@ mod tests {
         assert!(mapped > 7 * LEAF_BYTES);
         assert_eq!(instance_bytes(LEAF_BYTES, 0x1000), Some(7 * PAGE_BYTES));
         assert_eq!(instance_bytes(0, 0), Some(5 * PAGE_BYTES));
+        assert_eq!(instance_bytes(0, 0x1000), Some(5 * PAGE_BYTES));
+        // Crossing a 2 MiB leaf boundary inside one 512 MiB PDE0: 7 pages.
+        assert_eq!(instance_bytes(0x2000, 0x1fbf_f000), Some(7 * PAGE_BYTES));
+        // Crossing a 512 MiB PDE0 boundary requires an extra PDE0 page: 8 pages.
+        assert_eq!(instance_bytes(0x2000, 0x1fff_f000), Some(8 * PAGE_BYTES));
     }
 
     #[test]
@@ -259,5 +298,8 @@ mod tests {
         assert_eq!(attribute_bytes(0, 0x1000_0000, 1, 1, 0, 1), None);
         assert_eq!(golden_bytes(u32::MAX), None);
         assert_eq!(instance_bytes(usize::MAX, 0x1000), None);
+        assert_eq!(instance_bytes(0x2000, u64::MAX - 0xfff), None);
+        assert_eq!(instance_bytes(0x2000, MAX_VA_BYTES - 0x1000), None);
+        assert_eq!(instance_bytes(0, MAX_VA_BYTES), None);
     }
 }
