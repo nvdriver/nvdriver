@@ -3199,7 +3199,7 @@ def use_pcie_switch(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> 
 
 
 def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64, amd_host: bool = False,
-                             large_bars: bool | None = None) -> int:
+                             large_bars: bool | None = None, gpu_count: int | None = None) -> int:
     """Minimum guest physical address width needed for RAM + aligned 64-bit PCI hole.
 
     Clamped to at least 39 bits (512 GiB) so single/small-GPU guests fit inside a 39-bit
@@ -3212,10 +3212,13 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64, amd_hos
     relocate. On an AMD host (`amd_host`) whose hole does relocate, the width comes from the
     relocated layout: RAM at [1 TiB, 1 TiB + RAM) with the hole above it, ending at 2372 GiB
     for 1280 GiB RAM with a 64 GiB hole (42 bits). Intel hosts do not get that relocation.
-    A hole of 256 GiB or more is floored to 40 bits, but only for a guest with a large BAR
-    (`large_bars`, see guest_has_large_bar): the measured failure is about the 16 GiB BARs, not
-    about the hole size, and a four-GPU guest already reaches a 256 GiB hole with small BARs.
-    `large_bars` of None means unknown, which stays conservative."""
+    A hole of 256 GiB or more is floored to 40 bits, but the floor is the two-to-seven-GPU
+    contract: it applies to multi-GPU guests (`gpu_count` >= 2) with a large BAR (see
+    guest_has_large_bar), and stays on for an unknown GPU count (None). A single GPU keeps the
+    width its layout computes, as at the merge base -- a 64 GiB BAR1 (A100 40 GB style) already
+    reaches a 256 GiB hole through the BAR-total rule, and a 39-bit host DMAR accepted that
+    layout before this floor existed. `large_bars` of None means unknown, which stays
+    conservative."""
     ram_gb = (max(0, ram_mb) + 1023) // 1024
     hole = max(0, hole64_gb)
     if hole > 0:
@@ -3236,14 +3239,15 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64, amd_hos
     else:
         top_gb = max(1, ram_gb + 4)
     bits = 30 + (top_gb - 1).bit_length()
-    if hole >= 256 and large_bars is not False:
-        # The failure behind this floor is the BARs, not the hole: measured on two
-        # V100-PCIE-16GB behind a PCIe switch with 24 GiB of guest RAM and a 256 GiB hole --
-        # which ends at 282 GiB, comfortably inside a 39-bit aperture -- the firmware left both
-        # 16 GiB BARs "failed to assign" and cuInit returned 101; the same guest at
+    if hole >= 256 and large_bars is not False and (gpu_count is None or gpu_count >= 2):
+        # The failure behind this floor is the BARs of a multi-GPU guest, not the hole: measured
+        # on two V100-PCIE-16GB behind a PCIe switch with 24 GiB of guest RAM and a 256 GiB hole
+        # -- which ends at 282 GiB, comfortably inside a 39-bit aperture -- the firmware left
+        # both 16 GiB BARs "failed to assign" and cuInit returned 101; the same guest at
         # host-phys-bits-limit=40 assigned both cards and passed CUDA peer copies. Guests
-        # without a large BAR keep the width their layout computes, because the base sizing
-        # passed the 39-bit aperture check for them.
+        # without a large BAR, and single-GPU guests (a 64 GiB BAR1 reaches a 256 GiB hole on
+        # the BAR-total rule alone), keep the width their layout computes, because the base
+        # sizing passed the 39-bit aperture check for them.
         bits = max(bits, 40)
     if amd_host and hole == 0 and top_gb >= 1012:
         # No hole to relocate, but keep the previous AMD floor for very large RAM guests.
@@ -3292,7 +3296,8 @@ def check_host_aperture(guest_bits: int, bdfs: Iterable[str] = (), *, sys_class:
         )
 
 
-def guest_cpu(*, ram_mb: int = 4096, hole64_gb: int = 64, large_bars: bool | None = None) -> str:
+def guest_cpu(*, ram_mb: int = 4096, hole64_gb: int = 64, large_bars: bool | None = None,
+              gpu_count: int | None = None) -> str:
     """Guest CPU model for the FW/VM.
 
     The physical address width is clamped to the host IOMMU aperture by default (39 bits
@@ -3302,13 +3307,14 @@ def guest_cpu(*, ram_mb: int = 4096, hole64_gb: int = 64, large_bars: bool | Non
     advertises, and every BAR map then fails with `VFIO_MAP_DMA ... EINVAL`.
     `phys-bits=39` is not a substitute: QEMU only warns about the mismatch and leaves the
     64-bit hole where it was. Override with NV_RS_VM_CPU.
-    `large_bars` (see guest_has_large_bar) is the same decision check_host_aperture() was
-    given, so the launched width and the checked width cannot disagree."""
+    `large_bars` (see guest_has_large_bar) and `gpu_count` are the same decision
+    check_host_aperture() was given, so the launched width and the checked width cannot
+    disagree."""
     override = os.environ.get("NV_RS_VM_CPU")
     if override is not None:
         return override
     limit_bits = required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb, amd_host=host_is_amd(),
-                                          large_bars=large_bars)
+                                          large_bars=large_bars, gpu_count=gpu_count)
     return f"host,host-phys-bits=on,host-phys-bits-limit={limit_bits}"
 
 
@@ -3318,6 +3324,7 @@ def build_qemu_cmd(
     ram_mb: int,
     hole64_gb: int,
     large_bars: bool | None = None,
+    gpu_count: int | None = None,
     root: Path,
     extra_args: list[str],
     vmlinuz: Path,
@@ -3350,7 +3357,8 @@ def build_qemu_cmd(
     qemu_cmd = [
         qemu,
         "-machine", "q35,accel=kvm",
-        "-cpu", cpu or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb, large_bars=large_bars),
+        "-cpu", cpu or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb, large_bars=large_bars,
+                                 gpu_count=gpu_count),
         "-m", str(ram_mb),
         "-smp", "4",
         "-nodefaults",
@@ -4312,7 +4320,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     hole64_gb = hole64_gb_for(bdfs, large_bar=large_bar)
     if cpu_override is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb, amd_host=host_is_amd(),
-                                                     large_bars=large_bar),
+                                                     large_bars=large_bar, gpu_count=len(bdfs)),
                             bdfs)
     stock_series = MEDIATED_GUEST_SERIES if args.mediated_vf else None
     if args.mediated_vf:
@@ -4400,7 +4408,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if args.romfile:
         rom_copy = out_dir / "vbios.rom"
         rom_sha256 = stage_rom(args.romfile, rom_copy)
-    cpu_effective = cpu_override or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb, large_bars=large_bar)
+    cpu_effective = cpu_override or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb, large_bars=large_bar,
+                                              gpu_count=len(bdfs))
     pcie_switch = use_pcie_switch(bdfs)
     if acpi_rom_copy:  # SeaBIOS must not execute the image, and the guest reads it through _ROM
         extra_args += ["-acpitable", f"file={acpi_rom_ssdt}"]
@@ -4411,6 +4420,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         ram_mb=ram_mb,
         hole64_gb=hole64_gb,
         large_bars=large_bar,
+        gpu_count=len(bdfs),
         root=ROOT,
         extra_args=extra_args,
         vmlinuz=vmlinuz_path,

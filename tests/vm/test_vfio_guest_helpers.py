@@ -714,6 +714,55 @@ class Hole64Tests(unittest.TestCase):
             # passed to both the sizing and the width.
             self.assertEqual(vfio.required_guest_phys_bits(ram_mb=24 * 1024, hole64_gb=256, large_bars=False), 39)
 
+    def test_single_large_bar_gpu_keeps_the_merge_base_width(self) -> None:
+        # The 40-bit floor is the two-to-seven-GPU contract. A single GPU with a 64 GiB BAR1
+        # (A100 40 GB style) already reaches a 256 GiB hole through hole64_gb_for's BAR-total
+        # rule, but one GPU keeps the width its layout computes, as at the merge base: a 39-bit
+        # host DMAR accepted that layout before the floor existed.
+        a100 = [16 << 20, 0, 64 << 30, 0, 32 << 20]
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cls:
+            root = self._sysfs(td, {"0000:81:00.0": a100})
+            self.assertTrue(vfio.guest_has_large_bar(["0000:81:00.0"], sysfs=root))
+            hole = vfio.hole64_gb_for(["0000:81:00.0"], sysfs=root)
+            self.assertEqual(hole, 256)  # 2x the 64 GiB BAR sum, rounded up to a power of two
+            # A single GPU keeps the width its layout computes (6 GiB RAM + 256 GiB hole ends
+            # at 264 GiB, inside a 39-bit aperture).
+            self.assertEqual(
+                vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=True, gpu_count=1), 39)
+            # An unknown GPU count stays conservative at 40; two or more floor at 40.
+            self.assertEqual(
+                vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=True, gpu_count=None), 40)
+            self.assertEqual(
+                vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=True, gpu_count=2), 40)
+            # The 39-bit DMAR accepts the width the layout computes (the pre-PR behaviour).
+            vfio.check_host_aperture(39, sys_class=HostApertureTests._dmar(cls, ["d2008c40660462"]))
+
+    def test_single_large_bar_gpu_launches_at_the_checked_width(self) -> None:
+        # The width QEMU is actually launched with has to be the width the aperture check passed:
+        # guest_cpu() -- which build_qemu_cmd() falls back to when no --cpu is given -- and the
+        # fallback itself carry gpu_count, so a single large-BAR GPU launches at 39 bits like at
+        # the merge base.
+        bdf = "0000:81:00.0"
+        a100 = [16 << 20, 0, 64 << 30, 0, 32 << 20]
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NV_RS_VM_CPU", None)
+            root = self._sysfs(td, {bdf: a100})
+            large = vfio.guest_has_large_bar([bdf], sysfs=root)
+            hole = vfio.hole64_gb_for([bdf], sysfs=root, large_bar=large)
+            self.assertEqual(hole, 256)
+            checked = vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=large, gpu_count=1)
+            self.assertEqual(checked, 39)
+            cpu = f"host,host-phys-bits=on,host-phys-bits-limit={checked}"
+            self.assertEqual(vfio.guest_cpu(ram_mb=6144, hole64_gb=hole, large_bars=large, gpu_count=1), cpu)
+            cmd = vfio.build_qemu_cmd([bdf], ram_mb=6144, hole64_gb=hole, large_bars=large, gpu_count=1,
+                                      root=Path("/repo"), extra_args=[], vmlinuz=Path("/vmlinuz"),
+                                      initramfs=Path("/initramfs"))
+            self.assertEqual(cmd[cmd.index("-cpu") + 1], cpu)
+            # The 39-bit launch is what the 39-bit DMAR accepts.
+            with tempfile.TemporaryDirectory() as cls:
+                vfio.check_host_aperture(checked,
+                                         sys_class=HostApertureTests._dmar(cls, ["d2008c40660462"]))
+
     def test_mixed_guest_with_one_large_bar_is_large(self) -> None:
         # One 16 GiB BAR1 among small BARs is enough to keep the conservative sizing.
         with tempfile.TemporaryDirectory() as td:
