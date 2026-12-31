@@ -255,13 +255,14 @@ fn exercise(img: &[u8]) {
                                 .flatten()
                                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                                 .filter(|&ptr| ptr != 0);
+                            let byte = |at: u32| img.get(at as usize).copied();
                             if let Some((map_ptr, voltage)) = map_ptr.and_then(|ptr| {
-                                nv_rs_core::gpu::vbios_voltage_map::voltage_map20_header(img, ptr)
+                                nv_rs_core::gpu::vbios_voltage_map::voltage_map20_header(ptr, byte)
                                     .map(|header| (ptr, header))
                             }) {
                                 for entry in 0..voltage.entry_count {
                                     let _ = nv_rs_core::gpu::vbios_voltage_map::voltage_map20_entry(
-                                        img, map_ptr, &voltage, entry,
+                                        map_ptr, &voltage, entry, byte,
                                     );
                                 }
                             }

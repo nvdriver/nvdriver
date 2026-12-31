@@ -104,7 +104,7 @@ TRACE_EVENT(kms_flip,
 		  __entry->a, __entry->b, __entry->status)
 );
 
-/* An RM_ALLOC or RM_CONTROL ioctl that ended with an RM error: id = class or command. */
+/* An RM_ALLOC, RM_CONTROL or RM_VID_HEAP_CONTROL ioctl that ended with an RM error: id = class, command or function. */
 TRACE_EVENT(rm_op,
 	TP_PROTO(u32 client, u32 escape, u32 id, u32 status),
 	TP_ARGS(client, escape, id, status),
@@ -122,6 +122,32 @@ TRACE_EVENT(rm_op,
 	),
 	TP_printk("client=0x%x escape=0x%x id=0x%x status=0x%x", __entry->client,
 		  __entry->escape, __entry->id, __entry->status)
+);
+
+/* One event per userspace RM_ALLOC with a decodable RM status at copy_top,
+ * including RM failures. The ioctl must have succeeded at that point, so
+ * dispatcher rejections such as -EINVAL are excluded. The final copy to
+ * userspace can still fail after the event. The client is hRoot, or
+ * hObjectNew for a successful root allocation with zero hRoot. */
+TRACE_EVENT(rm_alloc,
+	TP_PROTO(u32 client, u32 object, u32 class_id, u32 status, u64 size),
+	TP_ARGS(client, object, class_id, status, size),
+	TP_STRUCT__entry(
+		__field(u32, client)
+		__field(u32, object)
+		__field(u32, class_id)
+		__field(u32, status)
+		__field(u64, size)
+	),
+	TP_fast_assign(
+		__entry->client = client;
+		__entry->object = object;
+		__entry->class_id = class_id;
+		__entry->status = status;
+		__entry->size = size;
+	),
+	TP_printk("client=0x%x object=0x%x class_id=0x%x status=0x%x size=%llu", __entry->client,
+		  __entry->object, __entry->class_id, __entry->status, __entry->size)
 );
 
 /* A reported failure (NV_RS_FAIL / NV_RS_CHECK / NV_RS_WAIT_TIMEOUT): where and the value. */
