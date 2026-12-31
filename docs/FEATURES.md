@@ -45,7 +45,7 @@ On Tesla V100 (`GV100`), `nvdriver` ships default-on VBIOS-driven PMU VOLT dynam
     (`temp1_max_alarm`), hotspot (`temp2_input`) and HBM2 junction (`temp3_input`).
     `power1_average` returns `ENODATA` on both.
   - [`tools/nvdriver_status.py`](MODULE_PARAMETERS.md#read-only-telemetry-cli-toolsnvdriver_statuspy)
-    provides read-only JSON. Use `tools/collect_field_report.py --telemetry <BDF>` to include telemetry in field reports.
+    provides read-only JSON. Use `python3 tools/collect_field_report.py --telemetry <BDF>` to include telemetry in field reports.
 - **x86_64 and ARM64 PCIe (`ARCH=arm64`):** Builds for `x86_64-unknown-none` and `aarch64-unknown-none` (`-C target-feature=-neon,-fp-armv8`) with explicit non-coherent DMA cache sync (`dma_sync_single_for_cpu`/`device`) for ARM64 PCIe boards (RK3588, Ampere Altra, Apple Silicon Linux).
 - **Pre-GSP and GSP-RM in one driver:** Drives Maxwell, Pascal, and Volta natively in Rust alongside Turing, Ampere, Hopper, Ada Lovelace, Blackwell (`620.70.06` GSP-RM default, `580` compat), and Rubin (`GR100`). Hopper, Blackwell 1 and Rubin are verified offline only so far; support per GPU is in [GPU_SUPPORT_MATRIX.md](GPU_SUPPORT_MATRIX.md).
 - **Kernel ABI hygiene:** `#![no_std]` Rust core linked into a thin Linux C shim, audited on every build for zero GOT relocations, zero SIMD/x87, zero `memcpy`/`memset`/`memmove`/`strlen` leaks, zero unwind sections, stack frames `<= 1,024` bytes, and `CONFIG_MITIGATION_RETHUNK`, `CONFIG_MITIGATION_SLS`, `CONFIG_X86_KERNEL_IBT`, and `CONFIG_CALL_PADDING` compatibility across Linux 5.15–7.3+.

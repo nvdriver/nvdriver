@@ -173,7 +173,9 @@ python3 tools/nvdriver_status.py --discover
 python3 tools/nvdriver_status.py --thermal 0000:04:00.0
 ```
 
-These five **zero-wake sysfs and hwmon modes** skip NVML and never open GPU device nodes.
+These four **sysfs and hwmon modes** (`--discover`, `--hbm2`, `--thermal`, `--vram`) skip NVML and never open GPU device nodes.
+`--pcie-link` is not zero-wake: it reads PCI link attributes without a runtime power-state check, so on a
+suspended GPU or behind a D3cold upstream bridge the read may wake the device.
 
 | Mode | What it reads |
 | --- | --- |
@@ -185,8 +187,9 @@ These five **zero-wake sysfs and hwmon modes** skip NVML and never open GPU devi
 
 If permissions block discovery, check `errors` alongside the devices listed (exit 1).
 
-`tools/collect_field_report.py --telemetry <BDF>` opts into the same zero-wake link, HBM2
-and VRAM reads. Repeat the option for additional devices.
+`python3 tools/collect_field_report.py --telemetry <BDF>` opts into the HBM2 and VRAM reads
+(zero-wake) and the PCIe link read, which carries the same wake warning as `--pcie-link`.
+Repeat the option for additional devices.
 
 Only the **opt-in NVML mode** (`--pcie-counters <BDF>`) loads `libnvidia-ml.so.1` through
 `tools/nvdriver_pcie_counters.py` in a subprocess with a five-second timeout. It requires
