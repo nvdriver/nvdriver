@@ -41,6 +41,9 @@ Existing entries keep their original numbers.
   Slot reset drains deferred cold IRQ closes and verifies the PMC interrupt masks before opening
   the flush window. Maxwell clears its three interrupt enable registers directly. Pascal and
   GV100 use the clear aliases for the stall and non-stall banks.
+  If slot reset fails after enabling memory decoding, it closes the PCI lease and gives in-flight
+  MMIO 250 ms to drain before disabling decoding. It disconnects with decoding enabled if the drain
+  cannot be confirmed.
   The post-reset RM lock wait is bounded. Confirmed retirement releases retained eviction
   reservations, revokes suspended static BAR1 DMA-BUFs before resume permits access again,
   and triggers reclamation of retired UVM backing.

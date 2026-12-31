@@ -329,6 +329,7 @@ HARNESS_C = r"""
 #include <string.h>
 
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -493,6 +494,8 @@ static bool mock_pci_command_master_sticky = false;
 static int mock_enable_mem_ret = 0;
 static int mock_disable_dev_calls = 0;
 static const bool *mock_access_closed_before_disable;
+static bool mock_expect_slot_reset_drain, mock_slot_reset_drain_timeout;
+static unsigned int mock_slot_reset_drain_calls;
 void pci_clear_master(struct pci_dev *dev)
 {
     dev->bus_master = false;
@@ -512,6 +515,8 @@ void pci_disable_device(struct pci_dev *dev)
 {
     if (mock_access_closed_before_disable)
         assert(*mock_access_closed_before_disable);
+    if (mock_expect_slot_reset_drain)
+        assert(mock_slot_reset_drain_calls == 1 && !mock_slot_reset_drain_timeout);
     dev->enabled = false;
     mock_disable_dev_calls++;
 }
@@ -596,7 +601,16 @@ void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *pci)
 }
 bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *pci, bool revoke_dma, unsigned long deadline)
 {
-    (void)deadline;
+    if (!pci)
+        return false;
+    if (mock_expect_slot_reset_drain) {
+        assert(pci->removed && !revoke_dma);
+        assert(pci->pdev->enabled && !(pci->pdev->pci_command & PCI_COMMAND_MASTER));
+        assert(deadline == jiffies + msecs_to_jiffies(250));
+        mock_slot_reset_drain_calls++;
+        if (mock_slot_reset_drain_timeout)
+            return false;
+    }
     if (revoke_dma)
         nv_rs_pci_revoke_bus_master_for_suspend(pci);
     pci_clear_master(pci->pdev);
@@ -1256,9 +1270,23 @@ static void test_aer_recovery(void)
     mock_verify_alive_ret = -EIO;
     mock_disable_dev_calls = 0;
     mock_access_closed_before_disable = &mock_lease.removed;
+    mock_expect_slot_reset_drain = true;
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
-    assert(mock_disable_dev_calls == 1 && !pdev.enabled);
+    assert(mock_slot_reset_drain_calls == 1 && mock_disable_dev_calls == 1 && !pdev.enabled);
     assert(mock_lease.removed);
+
+    /* A wedged access must leave decoding on while still disconnecting. */
+    mock_lease.removed = false;
+    mock_slot_reset_drain_calls = 0;
+    mock_slot_reset_drain_timeout = true;
+    mock_disable_dev_calls = 0;
+    assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
+    assert(mock_slot_reset_drain_calls == 1 && mock_disable_dev_calls == 0 && pdev.enabled);
+    assert(mock_lease.removed && !(pdev.pci_command & PCI_COMMAND_MASTER));
+    u32 value;
+    assert(nv_rs_pci_read32(&mock_lease, 0, &value) == -ENODEV);
+    mock_slot_reset_drain_timeout = false;
+    mock_expect_slot_reset_drain = false;
     mock_lease.removed = false;
     mock_verify_alive_ret = 0;
 

@@ -828,6 +828,7 @@ class GpuLifecycleAndAerTests(unittest.TestCase):
             driver.function("static bool nv_rs_aer_access_closed("),
             driver.function("static void nv_rs_aer_close_access("),
             driver.function("static pci_ers_result_t nv_rs_aer_disconnect("),
+            driver.define("NV_RS_AER_OFFLINE_TIMEOUT_MS"),
             driver.function("static pci_ers_result_t nv_rs_aer_error_detected("),
             driver.function("static void nv_rs_aer_resume("),
             owner.function("void nv_rs_gpu_owner_set_aer_recovering("),

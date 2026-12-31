@@ -1845,6 +1845,8 @@ static pci_ers_result_t nv_rs_aer_disconnect(struct pci_dev *pdev,
     return PCI_ERS_RESULT_DISCONNECT;
 }
 
+#define NV_RS_AER_OFFLINE_TIMEOUT_MS 250
+
 static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
                                                  pci_channel_state_t state)
 {
@@ -1855,7 +1857,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     bool link_down = permanent_failure || state == pci_channel_io_frozen;
     /* Stock divergence SD-5185. Give an offline link one short budget for
      * worker retirement and peer-mapping drain before the recovery vote. */
-    unsigned int stop_ms = link_down ? 250 : 10000;
+    unsigned int stop_ms = link_down ? NV_RS_AER_OFFLINE_TIMEOUT_MS : 10000;
     unsigned long aer_deadline = jiffies + msecs_to_jiffies(stop_ms);
     bool worker_stopped = true;
     bool access_quiesced = true;
@@ -2121,14 +2123,22 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     return PCI_ERS_RESULT_RECOVERED;
 
 err_disable:
-    /* Closing does not wait for an in-flight access. Disabling the device is safe here
-     * because error_detected already drained or quiesced PCI access for this reset. */
-    nv_rs_aer_close_access(owner);
+    /* Slot reset may have reopened MMIO. Close the lease before joining any
+     * access admitted since the error_detected drain. */
+    if (!lease)
+        lease = nv_rs_gpu_owner_pci_get(owner);
+    if (lease)
+        nv_rs_pci_close_access(lease);
+    pci_clear_master(pdev);
+    if (!nv_rs_pci_aer_quiesce_until(lease, false,
+                                     jiffies + msecs_to_jiffies(NV_RS_AER_OFFLINE_TIMEOUT_MS))) {
+        dev_warn(&pdev->dev,
+                 "nvidia_rs: PCI access drain unconfirmed after failed AER slot_reset; leaving memory decoding enabled\n");
+    } else if (pci_is_enabled(pdev)) {
+        pci_disable_device(pdev);
+    }
     if (lease)
         nv_rs_pci_put(lease);
-    pci_clear_master(pdev);
-    if (pci_is_enabled(pdev))
-        pci_disable_device(pdev);
 err_disconnect:
     return nv_rs_aer_disconnect(pdev, owner, gpu_id);
 }
