@@ -757,6 +757,7 @@ MODULE_PARM_DESC(gpu_desktop_boost,
 
 /* Caller holds rcu_read_lock(). Returns a live thread in `leader`'s thread group,
  * or NULL when the entire thread group has exited (including unreaped zombies). */
+#ifdef NV_RS_GPL_PID_NS
 static struct task_struct *nv_rs_live_tg_thread(struct task_struct *leader)
 {
     struct signal_struct *sig;
@@ -803,7 +804,7 @@ static bool nv_rs_sample_tg_meta_rcu(struct task_struct *leader,
     if (euid_out)
         *euid_out = cred ? __kuid_val(cred->euid) : (u32)-1;
     if (trusted_cap_out) {
-        *trusted_cap_out = cred &&
+        *trusted_cap_out = cred && cred->user_ns == &init_user_ns &&
             (cap_raised(cred->cap_effective, CAP_SYS_NICE) ||
              cap_raised(cred->cap_effective, CAP_SYS_ADMIN));
     }
@@ -822,6 +823,7 @@ static struct task_struct *nv_rs_current_tg_leader_rcu(void)
     struct task_struct *leader = READ_ONCE(current->group_leader);
     return leader ? leader : current;
 }
+#endif
 
 static int nv_rs_pid_info(u32 init_pid, u64 *start_time_out, s32 *nice_out, u32 *uid_out,
                           u32 *euid_out, u8 *comm_out, size_t comm_len, bool *trusted_cap_out)
@@ -845,9 +847,26 @@ static int nv_rs_pid_info(u32 init_pid, u64 *start_time_out, s32 *nice_out, u32 
     if (!init_pid)
         return -EINVAL;
     if ((u32)task_tgid_nr(current) == init_pid) {
-        return nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), start_time_out, nice_out,
-                                        uid_out, euid_out, comm_out, comm_len, trusted_cap_out)
-                   ? 0 : -ESRCH;
+        struct task_struct *leader = READ_ONCE(current->group_leader);
+
+        if (start_time_out)
+            *start_time_out = (leader ? leader : current)->start_boottime;
+        if (nice_out)
+            *nice_out = task_nice(current);
+        if (uid_out)
+            *uid_out = __kuid_val(current_uid());
+        if (euid_out)
+            *euid_out = __kuid_val(current_euid());
+        if (trusted_cap_out)
+            *trusted_cap_out = capable(CAP_SYS_NICE) || capable(CAP_SYS_ADMIN);
+        if (comm_out && comm_len) {
+            size_t n = min_t(size_t, comm_len - 1, TASK_COMM_LEN - 1);
+            task_lock(current);
+            memcpy(comm_out, current->comm, n);
+            task_unlock(current);
+            comm_out[n] = '\0';
+        }
+        return 0;
     }
     return -ESRCH;
 #endif
@@ -2634,6 +2653,12 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
         (void)p_vpid;
         (void)task;
         in_init_ns = true;
+        if ((u32)task_tgid_nr(current) == vpid &&
+            nv_rs_pid_info(vpid, &live_start_time, &live_nice, &live_uid, &live_euid,
+                           live_comm, sizeof(live_comm), &live_cap) == 0) {
+            init_pid = vpid;
+            live_rc = 0;
+        }
 #endif
 
         if (live_rc != 0) {
@@ -2645,8 +2670,15 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
         /* Privilege is the opener's (file->f_cred), not the writer's: the file is
          * 0666, and a setuid writer on an inherited fd must not lend its rights. */
         caller_uid = __kuid_val(file->f_cred->euid);
-        has_cap = cap_raised(file->f_cred->cap_effective, CAP_SYS_NICE) ||
-                  cap_raised(file->f_cred->cap_effective, CAP_SYS_ADMIN);
+#ifdef NV_RS_GPL_PID_NS
+        has_cap = file_ns_capable(file, &init_user_ns, CAP_SYS_NICE) ||
+                  file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN);
+#else
+        has_cap = file->f_cred->user_ns == current_user_ns() &&
+                  (capable(CAP_SYS_NICE) || capable(CAP_SYS_ADMIN)) &&
+                  (cap_raised(file->f_cred->cap_effective, CAP_SYS_NICE) ||
+                   cap_raised(file->f_cred->cap_effective, CAP_SYS_ADMIN));
+#endif
         if (admin_desktop == 1 && !has_cap)
             return -EPERM;
 
@@ -2734,9 +2766,17 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
         return rc ? rc : (ssize_t)count;
     }
 
-    if (!cap_raised(file->f_cred->cap_effective, CAP_SYS_NICE) &&
-        !cap_raised(file->f_cred->cap_effective, CAP_SYS_ADMIN))
+#ifdef NV_RS_GPL_PID_NS
+    if (!file_ns_capable(file, &init_user_ns, CAP_SYS_NICE) &&
+        !file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN))
         return -EPERM;
+#else
+    if (file->f_cred->user_ns != current_user_ns() ||
+        (!capable(CAP_SYS_NICE) && !capable(CAP_SYS_ADMIN)) ||
+        (!cap_raised(file->f_cred->cap_effective, CAP_SYS_NICE) &&
+         !cap_raised(file->f_cred->cap_effective, CAP_SYS_ADMIN)))
+        return -EPERM;
+#endif
 
     if (strcmp(cmd, "auto") == 0 || strcmp(cmd, "desktop_boost") == 0 ||
         strcmp(cmd, "preempt") == 0) {
@@ -3691,7 +3731,11 @@ static void nv_rs_ho_pool_trim_to(struct nv_rs_ho_pool *pool, u64 target_pages,
         }
         if (need_flush) {
             flushed_scrub = true;
+#ifdef KBUILD_MODNAME
             flush_delayed_work(&pool->scrub_work);
+#else
+            flush_work(&pool->scrub_work.work);
+#endif
             continue;
         }
         break;
