@@ -10064,24 +10064,14 @@ impl LiveEngine {
         let rl_idx = runlist & 31;
         let rl_bit = 1u32 << rl_idx;
         let pfifo_ok = self.clear_pfifo_pbdma_intrs_outcome(None) == PfifoPollOutcome::Complete;
-        self.wr32(0x2a30u64 + u64::from(rl_idx) * 4, 0);
-        self.wr32(0x262c, rl_bit);
-        let mmu_submitted = self.write32(MMU_INVALIDATE_PDB_REG as u32, 0).is_ok()
-            && self.write32(MMU_INVALIDATE_UPPER_REG as u32, 0).is_ok()
-            && self.write32(MMU_INVALIDATE_REG as u32, 0x8000_00c3).is_ok();
-        let mut mmu_ok = false;
-        if mmu_submitted {
-            for _ in 0..10_000 {
-                let v = self.rd32(MMU_INVALIDATE_REG);
-                if is_pri_fault_word(v) {
-                    break;
-                }
-                if (v & 0x8000_0000) == 0 {
-                    mmu_ok = true;
-                    break;
-                }
-            }
-        }
+        let cleanup_ok = self.write32(0x2a30 + rl_idx * 4, 0).is_ok()
+            && self.write32(0x262c, rl_bit).is_ok();
+        let mmu_ok = self
+            .flush_pascal_tlb_checked(UvmPageDirectoryRoot {
+                phys: 0,
+                vidmem: true,
+            })
+            .is_ok();
         let preempt_submitted = self.write32(RUNLIST_PREEMPT_REG as u32, rl_bit).is_ok();
         let mut preempt_ok = false;
         if preempt_submitted {
@@ -10104,6 +10094,7 @@ impl LiveEngine {
         let eng_rl = self.rd32(0x2284u64 + 8 * u64::from(rl_idx));
         restored
             && pfifo_ok
+            && cleanup_ok
             && mmu_ok
             && preempt_ok
             && bus_ok
@@ -12735,6 +12726,24 @@ impl LiveEngine {
         })
     }
 
+    /// Runs the Pascal MMU TLB invalidate sequence (`NV_PFB_PRI_MMU_CTRL` PRI FIFO space,
+    /// `0x100cb8`/`0x100cec`/`0x100cbc` writes, `PRI_FIFO_EMPTY` completion wait, and bus
+    /// flush — with a second post-invalidate flush on GP100 for HSHUB).
+    #[inline(never)]
+    fn flush_pascal_tlb_checked(&mut self, pdb: UvmPageDirectoryRoot) -> Result<(), NvStatus> {
+        let ops = Self::pascal_tlb_invalidate_ops(pdb);
+        self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_space)?;
+        for op in &ops[..3] {
+            self.exec_legacy_mmio_checked(*op)?;
+        }
+        self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_done)?;
+        self.flush_bus_checked()?;
+        if self.arch_mode.is_pascal_with_hshub() {
+            self.flush_bus_checked()?;
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn flush_tlb_for_root_checked(&mut self, pdb: UvmPageDirectoryRoot) -> Result<(), NvStatus> {
         let pdb_phys = pdb.phys;
@@ -12763,17 +12772,7 @@ impl LiveEngine {
                 return Ok(());
             }
             EngineArchMode::Pascal(_) => {
-                let ops = Self::pascal_tlb_invalidate_ops(pdb);
-                self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_space)?;
-                for op in &ops[..3] {
-                    self.exec_legacy_mmio_checked(*op)?;
-                }
-                self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_done)?;
-                self.flush_bus_checked()?;
-                if self.arch_mode.is_pascal_with_hshub() {
-                    self.flush_bus_checked()?;
-                }
-                return Ok(());
+                return self.flush_pascal_tlb_checked(pdb);
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
         }
@@ -21369,6 +21368,7 @@ mod tests {
         pmc_enable_writes: Vec<u32>,
         engine_status_read: Result<u32, NvStatus>,
         fail_tsg_preempt_write: bool,
+        fail_plain_reg_write: Option<u64>,
         clear_runlist_preempt_on_ce_reset: bool,
         hub_fault_status: u32,
         replayable_notify_enabled: Option<bool>,
@@ -21462,6 +21462,7 @@ mod tests {
                 pmc_enable_writes: Vec::new(),
                 engine_status_read: Ok(0),
                 fail_tsg_preempt_write: false,
+                fail_plain_reg_write: None,
                 clear_runlist_preempt_on_ce_reset: false,
                 hub_fault_status: 0,
                 replayable_notify_enabled: None,
@@ -21757,6 +21758,9 @@ mod tests {
                 }
             }
             if offset == RUNLIST_PREEMPT_REG && self.fail_runlist_preempt_write {
+                return Err(status::INVALID_STATE);
+            }
+            if self.fail_plain_reg_write == Some(offset) {
                 return Err(status::INVALID_STATE);
             }
             if offset == TSG_PREEMPT_REG && core::mem::take(&mut self.fail_tsg_preempt_write) {
@@ -45551,6 +45555,8 @@ mod tests {
             m.plain_regs.insert(TSG_PREEMPT_REG, 0);
             m.plain_regs.insert(0x2284, 0);
             m.plain_regs.insert(0x40_0100, 0);
+            m.plain_regs
+                .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000);
             m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
             m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
             m.reg_writes.clear();
@@ -45733,6 +45739,29 @@ mod tests {
         assert!(mock.with(|m| m.reg_writes.contains(&(RUNLIST_PREEMPT_REG, 1 << 2))));
         assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
 
+        // 6b. GP100 (HSHUB) performs an extra post-invalidate bus flush compared to GP102
+        //     (1 pre-invalidate PFIFO flush + 2 post-invalidate + 1 post-preempt = 4 vs 3).
+        mock.with(|m| {
+            m.bus_flushes = 0;
+            m.plain_regs
+                .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000);
+        });
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+        let gp102_flushes = mock.with(|m| m.bus_flushes);
+        assert_eq!(gp102_flushes, 3);
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        mock.with(|m| {
+            m.bus_flushes = 0;
+            m.sched_disabled = 0;
+        });
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+        assert_eq!(
+            mock.with(|m| m.bus_flushes),
+            gp102_flushes + 1,
+            "GP100 must perform a second post-invalidate bus flush for HSHUB"
+        );
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+
         // 3b. Bystander resident on GR0 with PGRAPH_INTR == 0 must STILL be protected by
         //     `rc_may_reset_shared_gr` (no GR0 reset).
         // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
@@ -45748,19 +45777,22 @@ mod tests {
         // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
 
-        // 7. Negative CE cases (parameterized fixture): invalid MMU/preempt reads, stuck
-        //    MMU busy bit, pending TSG/engine status, and initially-disabled scheduler preservation.
+        // 7. Negative CE cases (parameterized fixture): invalid MMU_CTRL/preempt reads, missing
+        //    MMU PRI FIFO space or PRI_FIFO_EMPTY, pending TSG/engine status, and initially-disabled
+        //    scheduler preservation.
         let ce_neg_cases = [
             (0u32, u32::MAX, 0u32, 0u32, 0u32),
-            (0, 0x8000_0000, 0, 0, 0),
-            (0, 0, u32::MAX, 0, 0),
-            (0, 0, 0, 1 << 20, 0),
-            (1 << 2, 0, 0, 0, 1 << 20),
+            (0, 0x0001_0000, 0, 0, 0),
+            (0, 0x0000_8000, 0, 0, 0),
+            (0, 0x0001_8000, u32::MAX, 0, 0),
+            (0, 0x0001_8000, 0, 1 << 20, 0),
+            (1 << 2, 0x0001_8000, 0, 0, 1 << 20),
         ];
-        for (init_sched, mmu_val, preempt_val, tsg_val, eng_rl_val) in ce_neg_cases {
+        for (init_sched, mmu_ctrl_val, preempt_val, tsg_val, eng_rl_val) in ce_neg_cases {
             mock.with(|m| {
                 m.sched_disabled = init_sched;
-                m.plain_regs.insert(MMU_INVALIDATE_REG, mmu_val);
+                m.plain_regs
+                    .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), mmu_ctrl_val);
                 m.plain_regs.insert(RUNLIST_PREEMPT_REG, preempt_val);
                 m.plain_regs.insert(TSG_PREEMPT_REG, tsg_val);
                 m.plain_regs.insert(0x2294, eng_rl_val);
@@ -45768,6 +45800,27 @@ mod tests {
             assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
             assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), init_sched & (1 << 2));
         }
+
+        // 7b. Failed cleanup writes (0x2a30 + rl_idx*4 or 0x262c) fail recovery while restoring
+        //     SCHED_DISABLE.
+        for bad_reg in [0x2a38u64, 0x262c] {
+            mock.with(|m| {
+                m.sched_disabled = 0;
+                m.plain_regs
+                    .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000);
+                m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+                m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+                m.plain_regs.insert(0x2294, 0);
+                m.fail_plain_reg_write = Some(bad_reg);
+            });
+            assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+            assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
+        }
+        mock.with(|m| {
+            m.fail_plain_reg_write = None;
+            m.plain_regs
+                .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000);
+        });
 
         // 8. Post-reset FECS_CURRENT_CTX == u32::MAX fails recovery while restoring SCHED_DISABLE.
         // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
