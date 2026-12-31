@@ -10160,10 +10160,9 @@ impl LiveEngine {
             {
                 pgraph_preclear_failed = true;
             }
-            let uncaptured_pgraph_exc = !allow_shared_gr_reset
-                && (self.rc_shared_gr_capture_vetoed
-                    || pgraph_preclear_failed
-                    || self.has_unacknowledged_pgraph_intr());
+            let uncaptured_pgraph_exc = self.rc_shared_gr_capture_vetoed
+                || (!allow_shared_gr_reset
+                    && (pgraph_preclear_failed || self.has_unacknowledged_pgraph_intr()));
             let may_reset = !uncaptured_pgraph_exc
                 && match (fecs_ctx, is_faulting_context) {
                     (Some(ctx), Some(pred)) => nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr(
@@ -45642,8 +45641,8 @@ mod tests {
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
         eng.rc_shared_gr_capture_vetoed = false;
 
-        // 4b. Sole client with capture vetoed: the post-reset PGRAPH clear is skipped so the
-        //     pending exception is not erased, and recovery reports failure.
+        // 4b. Sole client with capture vetoed: refuse GR0 reset before touching hardware so
+        //     the pending exception and FECS residency are preserved, and report failure.
         // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
         unsafe { nv_rs_test_gr_reset_arm(true, 0) };
         eng.rc_shared_gr_capture_vetoed = true;
@@ -45661,9 +45660,14 @@ mod tests {
         });
         assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
         eng.rc_shared_gr_capture_vetoed = false;
+        // SAFETY: reads host-test GR reset call counter.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
         assert!(
-            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| off == 0x40_0100)),
-            "capture veto must preserve the pending PGRAPH exception on sole-client recovery"
+            !mock.with(|m| m
+                .reg_writes
+                .iter()
+                .any(|&(off, _)| off == 0x40_0100 || off == 0x40_9b00)),
+            "capture veto must preserve pending PGRAPH exception and FECS ctx on sole-client recovery"
         );
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
 
