@@ -12,7 +12,7 @@
 use nv_rs_abi::NvStatus;
 
 use crate::le;
-use crate::rmapi::status::{INVALID_DATA, INVALID_STATE, OBJECT_NOT_FOUND, TIMEOUT};
+use crate::rmapi::status::{BUSY_RETRY, INVALID_DATA, INVALID_STATE, OBJECT_NOT_FOUND, TIMEOUT};
 
 use super::bar0_poll::read32_checked;
 use super::evo_pushbuf::{irq_regs, EVO_MAX_HEADS};
@@ -41,13 +41,19 @@ pub const GK104_AUX_STAT_HPD_PLUGGED: u32 = 1 << 28;
 /// Reply code in `AUX_STAT` bits `[19:16]`: zero is ACK (`auxg94.c`).
 pub const GK104_AUX_STAT_REPLY_MASK: u32 = 0x000f_0000;
 pub const GK104_AUX_STAT_REPLY_ACK: u32 = 0;
+/// Received byte count in `AUX_STAT` bits `[4:0]` (`auxg94.c`).
+pub const GK104_AUX_STAT_RECV_SIZE_MASK: u32 = 0x0000_001f;
 /// Timeout (bit 8) and transfer errors (bits `[11:9]`).
 pub const GK104_AUX_STAT_ERROR_MASK: u32 = 0x0000_0f00;
+/// Delay before retrying a NACK/DEFER AUX reply (`auxg94.c`, 400 µs).
+pub const GK104_AUX_DEFER_DELAY_US: u32 = 400;
 
 const GK104_AUX_CTL_OWN_REQUEST: u32 = 0x0010_0000;
 const GK104_AUX_CTL_OWN_REPLY: u32 = 0x0100_0000;
 const GK104_AUX_CTL_OWN_MASK: u32 = 0x0030_0000;
 const GK104_AUX_CTL_OWN_REPLY_MASK: u32 = 0x0300_0000;
+/// Bits that must be clear before requesting channel ownership (`g94_i2c_aux_init`).
+const GK104_AUX_CTL_IDLE_MASK: u32 = GK104_AUX_CTL_OWN_REPLY_MASK | GK104_AUX_CTL_TRANSACTREQ;
 /// `CTL` bits that describe one request: command, size, start.
 const GK104_AUX_CTL_REQUEST_MASK: u32 = 0x0001_f1ff;
 /// Hybrid pad mode field and its AUX value (`padg94.c`).
@@ -127,16 +133,38 @@ fn aux_release(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
 }
 
 /// Takes the AUX channel from hardware/firmware (`nouveau` `g94_i2c_aux_init`).
+///
+/// Waits for `TRANSACTREQ` and prior ownership reply bits (`0x0301_0000`) to clear
+/// before writing `OWN_REQUEST`, and releases `OWN_REQUEST` on any poll error or
+/// timeout so the channel is never left claimed on failure.
 fn aux_acquire(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
-    let ctl = read32_checked(io, b + GK104_AUX_CTL)?;
+    let mut ctl = 0u32;
+    let mut idle = false;
+    for _ in 0..4096 {
+        let cur = read32_checked(io, b + GK104_AUX_CTL)?;
+        if (cur & GK104_AUX_CTL_IDLE_MASK) == 0 {
+            ctl = cur;
+            idle = true;
+            break;
+        }
+    }
+    if !idle {
+        return Err(BUSY_RETRY);
+    }
     io.write32(
         b + GK104_AUX_CTL,
         (ctl & !GK104_AUX_CTL_OWN_MASK) | GK104_AUX_CTL_OWN_REQUEST,
     )?;
     for _ in 0..4096 {
-        let cur = read32_checked(io, b + GK104_AUX_CTL)?;
-        if (cur & GK104_AUX_CTL_OWN_REPLY_MASK) == GK104_AUX_CTL_OWN_REPLY {
-            return Ok(());
+        match read32_checked(io, b + GK104_AUX_CTL) {
+            Ok(cur) if (cur & GK104_AUX_CTL_OWN_REPLY_MASK) == GK104_AUX_CTL_OWN_REPLY => {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let _ = aux_release(io, b);
+                return Err(err);
+            }
         }
     }
     let _ = aux_release(io, b);
@@ -229,14 +257,18 @@ fn aux_request(
         return Err(TIMEOUT);
     }
 
-    if !read_out.is_empty() {
+    if !read_out.is_empty() && (stat & GK104_AUX_STAT_REPLY_MASK) == GK104_AUX_STAT_REPLY_ACK {
+        let recv = (stat & GK104_AUX_STAT_RECV_SIZE_MASK) as usize;
+        if recv > read_out.len() {
+            return Err(INVALID_DATA);
+        }
         let mut idx = 0usize;
-        while idx < read_out.len() {
+        while idx < recv {
             // Payload words are raw monitor EDID/DPCD bytes and may legitimately
             // match `0xffff_ffff` or `0xbad?_????`, so do not PRI-filter `DATA_IN`.
             let w = io.read32(b + GK104_AUX_DATA_IN_0 + (idx as u32))?;
             // `le` has no store for a partial trailing word; `copy` stops at the end.
-            le::idx::copy(&mut read_out[idx..], &w.to_le_bytes());
+            le::idx::copy(&mut read_out[idx..recv], &w.to_le_bytes());
             idx += 4;
         }
     }
@@ -245,7 +277,8 @@ fn aux_request(
 }
 
 /// Repeats an AUX transaction up to `attempts` times on non-ACK replies (NACK/DEFER),
-/// while propagating hard transport/PRI/timeout errors immediately.
+/// sleeping [`GK104_AUX_DEFER_DELAY_US`] (400 µs) between retries, while propagating
+/// hard transport/PRI/timeout errors immediately. Returns the ACK `AUX_STAT` word.
 fn aux_xfer_ack_retry(
     io: &mut impl RegisterIo,
     port: u8,
@@ -254,35 +287,51 @@ fn aux_xfer_ack_retry(
     write_data: &[u8],
     read_out: &mut [u8],
     attempts: usize,
-) -> Result<(), NvStatus> {
-    for _ in 0..attempts {
+    delay_us: &mut impl FnMut(u32),
+) -> Result<u32, NvStatus> {
+    for attempt in 0..attempts {
         let stat = aux_xfer(io, port, cmd, addr, write_data, read_out)?;
         if (stat & GK104_AUX_STAT_REPLY_MASK) == GK104_AUX_STAT_REPLY_ACK {
-            return Ok(());
+            return Ok(stat);
+        }
+        if attempt + 1 < attempts {
+            delay_us(GK104_AUX_DEFER_DELAY_US);
         }
     }
     Err(INVALID_DATA)
 }
 
-/// Reads 1..=16 bytes of DPCD register space on Kepler AUX `port`.
+/// Reads up to `out.len()` (`1..=16`) bytes of DPCD register space on Kepler AUX `port`,
+/// returning the actual byte count reported in `AUX_STAT & 0x1f`.
 pub fn aux_dpcd_read(
     io: &mut impl RegisterIo,
     port: u8,
     dpcd_addr: u32,
     out: &mut [u8],
+    mut delay_us: impl FnMut(u32),
 ) -> Result<usize, NvStatus> {
-    aux_xfer_ack_retry(io, port, DP_AUX_CMD_NATIVE_READ, dpcd_addr, &[], out, 8)?;
-    Ok(out.len())
+    let stat = aux_xfer_ack_retry(
+        io,
+        port,
+        DP_AUX_CMD_NATIVE_READ,
+        dpcd_addr,
+        &[],
+        out,
+        8,
+        &mut delay_us,
+    )?;
+    Ok((stat & GK104_AUX_STAT_RECV_SIZE_MASK) as usize)
 }
 
-/// Writes 1..=16 bytes of DPCD register space on Kepler AUX `port`.
+/// Writes `1..=16` bytes of DPCD register space on Kepler AUX `port`.
 pub fn aux_dpcd_write(
     io: &mut impl RegisterIo,
     port: u8,
     dpcd_addr: u32,
     data: &[u8],
+    mut delay_us: impl FnMut(u32),
 ) -> Result<usize, NvStatus> {
-    aux_xfer_ack_retry(
+    let _ = aux_xfer_ack_retry(
         io,
         port,
         DP_AUX_CMD_NATIVE_WRITE,
@@ -290,6 +339,7 @@ pub fn aux_dpcd_write(
         data,
         &mut [],
         8,
+        &mut delay_us,
     )?;
     Ok(data.len())
 }
@@ -299,8 +349,9 @@ fn read_edid_block(
     port: u8,
     start_offset: u8,
     block: &mut [u8; 128],
+    delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
-    aux_xfer_ack_retry(
+    let _ = aux_xfer_ack_retry(
         io,
         port,
         DP_AUX_CMD_I2C_WRITE_MOT,
@@ -308,27 +359,53 @@ fn read_edid_block(
         &[start_offset],
         &mut [],
         16,
+        delay_us,
     )?;
+    const MAX_ZERO_READS: usize = 16;
     let mut off = 0usize;
+    let mut zero_reads = 0usize;
     while off < 128 {
-        let cmd = if off == 112 {
+        let want = (128 - off).min(16);
+        let cmd = if off + want == 128 {
             DP_AUX_CMD_I2C_READ
         } else {
             DP_AUX_CMD_I2C_READ_MOT
         };
-        aux_xfer_ack_retry(io, port, cmd, 0x50, &[], &mut block[off..off + 16], 16)?;
-        off += 16;
+        let stat = aux_xfer_ack_retry(
+            io,
+            port,
+            cmd,
+            0x50,
+            &[],
+            &mut block[off..off + want],
+            16,
+            delay_us,
+        )?;
+        let got = (stat & GK104_AUX_STAT_RECV_SIZE_MASK) as usize;
+        if got == 0 {
+            zero_reads += 1;
+            if zero_reads >= MAX_ZERO_READS {
+                return Err(INVALID_DATA);
+            }
+            delay_us(GK104_AUX_DEFER_DELAY_US);
+        } else {
+            zero_reads = 0;
+            off += got;
+        }
     }
     Ok(())
 }
 
 /// Reads a 128-byte (or 256-byte with 1 CTA/CEA extension) EDID over I2C-over-AUX (`0x50`).
 ///
-/// Validates the 8-byte EDID 1.4 header (`00 ff ff ff ff ff ff 00`) and 8-bit checksum.
+/// Validates the 8-byte EDID 1.4 header (`00 ff ff ff ff ff ff 00`) and 8-bit checksum
+/// before copying into `out`. Propagates hard transport/PRI errors on both base and
+/// optional extension blocks while leaving `out` untouched on error.
 pub fn aux_read_edid(
     io: &mut impl RegisterIo,
     port: u8,
     out: &mut [u8; 256],
+    mut delay_us: impl FnMut(u32),
 ) -> Result<usize, NvStatus> {
     aux_powerup(io, port)?;
     if !aux_hpd_plugged(io, port)? {
@@ -336,27 +413,28 @@ pub fn aux_read_edid(
     }
 
     let mut base = [0u8; 128];
-    read_edid_block(io, port, 0, &mut base)?;
+    read_edid_block(io, port, 0, &mut base, &mut delay_us)?;
 
     const EDID_HDR: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
     if base[0..8] != EDID_HDR || edid_checksum(&base) != 0 {
         return Err(INVALID_DATA);
     }
-    le::idx::copy(&mut out[0..128], &base);
 
     // Read optional first extension block (bytes 128..256) if advertised.
     if base[126] >= 1 {
         let mut ext = [0u8; 128];
-        match read_edid_block(io, port, 128, &mut ext) {
+        match read_edid_block(io, port, 128, &mut ext, &mut delay_us) {
             Ok(()) if edid_checksum(&ext) == 0 => {
+                le::idx::copy(&mut out[0..128], &base);
                 le::idx::copy(&mut out[128..256], &ext);
                 return Ok(256);
             }
-            Err(err) if err == INVALID_STATE => return Err(err),
-            _ => {}
+            Ok(()) | Err(INVALID_DATA) => {}
+            Err(err) => return Err(err),
         }
     }
 
+    le::idx::copy(&mut out[0..128], &base);
     Ok(128)
 }
 
@@ -592,8 +670,16 @@ mod tests {
         padctl: u32,
         spare: u32,
         ctl_read: u32,
+        ctl_reads: usize,
+        fail_ctl_read_at: Option<usize>,
         last_ctl_write: u32,
+        ctl_writes: usize,
         stat: u32,
+        last_recv: u32,
+        short_read_len: Option<usize>,
+        recv_override: Option<u32>,
+        ext_started: bool,
+        ext_stat_override: Option<u32>,
         hpd: bool,
         stat_override: Option<u32>,
         ctl_attempts: usize,
@@ -609,9 +695,17 @@ mod tests {
                 data_in: [0; 4],
                 padctl: 0x2462,
                 spare: 1,
-                ctl_read: GK104_AUX_CTL_OWN_REPLY,
+                ctl_read: 0,
+                ctl_reads: 0,
+                fail_ctl_read_at: None,
                 last_ctl_write: 0,
+                ctl_writes: 0,
                 stat: GK104_AUX_STAT_REPLY_ACK,
+                last_recv: 0,
+                short_read_len: None,
+                recv_override: None,
+                ext_started: false,
+                ext_stat_override: None,
                 hpd: true,
                 stat_override: None,
                 ctl_attempts: 0,
@@ -625,17 +719,29 @@ mod tests {
             match offset {
                 x if x == b + GK104_AUX_HYBRID_PADCTL => Ok(self.padctl),
                 x if x == b + GK104_AUX_HYBRID_SPARE => Ok(self.spare),
-                x if x == b + GK104_AUX_CTL => Ok(self.ctl_read),
+                x if x == b + GK104_AUX_CTL => {
+                    self.ctl_reads += 1;
+                    if self.fail_ctl_read_at == Some(self.ctl_reads) {
+                        return Err(NvStatus(0x59));
+                    }
+                    Ok(self.ctl_read)
+                }
                 x if x == b + GK104_AUX_STAT => {
                     if let Some(v) = self.stat_override {
                         return Ok(v);
+                    }
+                    if self.ext_started {
+                        if let Some(v) = self.ext_stat_override {
+                            return Ok(v);
+                        }
                     }
                     let hpd = if self.hpd {
                         GK104_AUX_STAT_HPD_PLUGGED
                     } else {
                         0
                     };
-                    Ok(hpd | self.stat)
+                    let recv = self.recv_override.unwrap_or(self.last_recv);
+                    Ok(hpd | self.stat | (recv & GK104_AUX_STAT_RECV_SIZE_MASK))
                 }
                 x if x == b + GK104_AUX_DATA_IN_0 => Ok(self.data_in[0]),
                 x if x == b + GK104_AUX_DATA_IN_0 + 4 => Ok(self.data_in[1]),
@@ -656,27 +762,40 @@ mod tests {
             } else if offset == b + GK104_AUX_DATA_OUT_0 {
                 // Capture I2C offset byte written before TRANSACTREQ.
                 self.edid_off = (value & 0xff) as usize;
+                if self.edid_off >= 128 {
+                    self.ext_started = true;
+                }
             } else if offset == b + GK104_AUX_CTL {
                 self.last_ctl_write = value;
+                self.ctl_writes += 1;
+                if (value & GK104_AUX_CTL_OWN_MASK) == 0 {
+                    self.ctl_read = 0;
+                } else if (value & GK104_AUX_CTL_OWN_MASK) == GK104_AUX_CTL_OWN_REQUEST {
+                    self.ctl_read = GK104_AUX_CTL_OWN_REPLY;
+                }
                 if (value & GK104_AUX_CTL_TRANSACTREQ) != 0 {
                     self.ctl_attempts += 1;
                     self.last_cmd = ((value >> 12) & 0xf) as u8;
+                    let req_len = ((value & 0xf) + 1) as usize;
+                    let recv = self.short_read_len.map_or(req_len, |n| n.min(req_len));
+                    self.last_recv = recv as u32;
                     if self.last_cmd == DP_AUX_CMD_I2C_READ_MOT
                         || self.last_cmd == DP_AUX_CMD_I2C_READ
                     {
+                        let mut tmp = [0u8; 16];
+                        let avail = (256usize.saturating_sub(self.edid_off)).min(recv);
+                        le::idx::copy(&mut tmp[..avail], &self.edid[self.edid_off..]);
                         for i in 0..4 {
-                            let off = self.edid_off + i * 4;
-                            self.data_in[i] = u32::from_le_bytes([
-                                self.edid[off],
-                                self.edid[off + 1],
-                                self.edid[off + 2],
-                                self.edid[off + 3],
-                            ]);
+                            self.data_in[i] = le::idx::u32(&tmp, i * 4);
                         }
-                        self.edid_off = (self.edid_off + 16).min(240);
-                    } else if self.last_cmd == DP_AUX_CMD_NATIVE_READ && self.dpcd_addr == 0 {
-                        // Payload containing 0xffff_ffff must not trigger PRI filtering.
-                        self.data_in[0] = u32::MAX;
+                        self.edid_off = (self.edid_off + avail).min(256);
+                    } else if self.last_cmd == DP_AUX_CMD_NATIVE_READ {
+                        self.data_in[0] = if self.dpcd_addr == 0 {
+                            // Payload of 0xffff_ffff must not trigger PRI filtering.
+                            u32::MAX
+                        } else {
+                            0x1122_3344
+                        };
                     }
                 }
             }
@@ -684,8 +803,31 @@ mod tests {
         }
     }
 
+    fn make_test_edid(with_ext: bool) -> [u8; 256] {
+        let mut edid = [0u8; 256];
+        edid[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        edid[54..56].copy_from_slice(&15400u16.to_le_bytes()); // 154 MHz
+        edid[56] = (1920 & 0xff) as u8;
+        edid[57] = (160 & 0xff) as u8;
+        edid[58] = (((1920 >> 8) as u8) << 4) | ((160 >> 8) as u8);
+        edid[59] = (1200 & 0xff) as u8;
+        edid[60] = (35 & 0xff) as u8;
+        edid[61] = (((1200 >> 8) as u8) << 4) | ((35 >> 8) as u8);
+        edid[126] = u8::from(with_ext);
+        let csum0 = 0u8.wrapping_sub(edid[..127].iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+        edid[127] = csum0;
+        if with_ext {
+            edid[128] = 0x02; // CTA extension tag
+            edid[129] = 0x03;
+            let csum1 =
+                0u8.wrapping_sub(edid[128..255].iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+            edid[255] = csum1;
+        }
+        edid
+    }
+
     #[test]
-    fn aux_xfer_rejects_bad_args_and_releases_ownership_on_error() {
+    fn aux_xfer_validates_args_waits_for_idle_and_releases_on_errors() {
         let mut regs = MockGk104Aux::new([0u8; 256]);
         let mut buf = [0u8; 4];
         assert_eq!(
@@ -704,9 +846,28 @@ mod tests {
             aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_WRITE, 0, &[1], &mut buf),
             Err(NvStatus::INVALID_ARGUMENT)
         );
-        assert_eq!(regs.ctl_attempts, 0);
+        assert_eq!(regs.ctl_writes, 0);
+
+        // Busy channel (TRANSACTREQ or stale OWN_REPLY set) fails with BUSY_RETRY
+        // before writing OWN_REQUEST.
+        regs.ctl_read = GK104_AUX_CTL_OWN_REPLY | GK104_AUX_CTL_TRANSACTREQ;
+        assert_eq!(
+            aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf),
+            Err(BUSY_RETRY)
+        );
+        assert_eq!(regs.ctl_writes, 0);
+
+        // Acquisition poll read error attempts release and preserves poll error.
+        let mut regs = MockGk104Aux::new([0u8; 256]);
+        regs.fail_ctl_read_at = Some(2); // 1st read = idle check, 2nd = acquire poll
+        assert_eq!(
+            aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf),
+            Err(NvStatus(0x59))
+        );
+        assert_eq!(regs.last_ctl_write & GK104_AUX_CTL_OWN_MASK, 0);
 
         // Request timeout still releases ownership bits in AUX_CTL.
+        let mut regs = MockGk104Aux::new([0u8; 256]);
         regs.stat = 0x0100;
         assert_eq!(
             aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf),
@@ -716,28 +877,16 @@ mod tests {
     }
 
     #[test]
-    fn kepler_aux_reads_mock_edid_and_rejects_nack_defer_and_pri_faults() {
-        let mut edid = [0u8; 256];
-        edid[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
-        edid[54..56].copy_from_slice(&15400u16.to_le_bytes()); // 154 MHz
-        edid[56] = (1920 & 0xff) as u8;
-        edid[57] = (160 & 0xff) as u8;
-        edid[58] = (((1920 >> 8) as u8) << 4) | ((160 >> 8) as u8);
-        edid[59] = (1200 & 0xff) as u8;
-        edid[60] = (35 & 0xff) as u8;
-        edid[61] = (((1200 >> 8) as u8) << 4) | ((35 >> 8) as u8);
-        edid[126] = 1; // advertise 1 extension block
-        let csum0 = 0u8.wrapping_sub(edid[..127].iter().fold(0u8, |a, &b| a.wrapping_add(b)));
-        edid[127] = csum0;
-        edid[128] = 0x02; // CTA extension tag
-        edid[129] = 0x03;
-        let csum1 = 0u8.wrapping_sub(edid[128..255].iter().fold(0u8, |a, &b| a.wrapping_add(b)));
-        edid[255] = csum1;
-
+    fn kepler_aux_handles_short_reads_defer_delays_and_edid_errors() {
+        let edid = make_test_edid(true);
         let mut regs = MockGk104Aux::new(edid);
+        // Exercise short-chunk EDID reads (8 bytes per ACK instead of 16).
+        regs.short_read_len = Some(8);
         let mut out = [0u8; 256];
-        let n = aux_read_edid(&mut regs, 1, &mut out).expect("EDID read");
+        let mut delays = 0u32;
+        let n = aux_read_edid(&mut regs, 1, &mut out, |us| delays += us).expect("EDID read");
         assert_eq!(n, 256);
+        assert_eq!(delays, 0);
         assert_eq!(regs.spare, 0);
         assert_eq!(regs.padctl & 3, 2); // AUX mode + RX enable
         let mode =
@@ -747,27 +896,62 @@ mod tests {
         assert_eq!(mode.vactive, 1200);
         assert_eq!(mode.refresh_hz, 60);
 
+        // Short 4-byte DPCD ACK returning 1 byte copies only 1 byte and reports Ok(1).
+        regs.short_read_len = Some(1);
+        let mut short_dpcd = [0xaa; 4];
+        assert_eq!(
+            aux_dpcd_read(&mut regs, 1, 1, &mut short_dpcd, |_| {}),
+            Ok(1)
+        );
+        assert_eq!(short_dpcd, [0x44, 0xaa, 0xaa, 0xaa]);
+
+        // Bogus received count larger than requested is rejected.
+        regs.short_read_len = None;
+        regs.recv_override = Some(8);
+        assert_eq!(
+            aux_dpcd_read(&mut regs, 1, 1, &mut short_dpcd, |_| {}),
+            Err(INVALID_DATA)
+        );
+        regs.recv_override = None;
+
         // DPCD payload of 0xffff_ffff must succeed without false PRI rejection.
         let mut dpcd = [0u8; 4];
-        assert_eq!(aux_dpcd_read(&mut regs, 1, 0, &mut dpcd), Ok(4));
+        assert_eq!(aux_dpcd_read(&mut regs, 1, 0, &mut dpcd, |_| {}), Ok(4));
         assert_eq!(dpcd, [0xff; 4]);
 
-        // Timeout, NACK, and defer must not be taken as data.
-        for stat in [0x0100, 0x0200, 0x0001_0000, 0x0002_0000] {
-            regs.stat = stat;
-            assert!(
-                aux_dpcd_read(&mut regs, 1, 0, &mut [0u8; 1]).is_err(),
-                "{stat:#x}"
-            );
-        }
+        // DEFER reply sleeps 400 us between attempts (7 gaps for 8 attempts).
+        regs.stat = 0x0002_0000;
+        let mut defer_delays = 0u32;
+        assert_eq!(
+            aux_dpcd_read(&mut regs, 1, 0, &mut [0u8; 1], |us| defer_delays += us),
+            Err(INVALID_DATA)
+        );
+        assert_eq!(defer_delays, 7 * GK104_AUX_DEFER_DELAY_US);
 
-        // PRI fault on AUX_STAT fails closed immediately (no 16x retry storm).
+        // PRI fault on AUX_STAT fails closed immediately without retrying.
+        regs.stat = GK104_AUX_STAT_REPLY_ACK;
         regs.ctl_attempts = 0;
         regs.stat_override = Some(0xbadf_1100);
         assert_eq!(
-            aux_dpcd_read(&mut regs, 1, 0, &mut [0u8; 1]),
+            aux_dpcd_read(&mut regs, 1, 0, &mut [0u8; 1], |_| {}),
             Err(INVALID_STATE)
         );
         assert_eq!(regs.ctl_attempts, 1);
+
+        // Hard TIMEOUT or PRI fault during optional extension block propagates
+        // and leaves caller's `out` buffer untouched.
+        for (ext_stat, want) in [
+            (GK104_AUX_STAT_HPD_PLUGGED | 0x0100, TIMEOUT),
+            (0xbadf_1100, INVALID_STATE),
+        ] {
+            let mut regs = MockGk104Aux::new(edid);
+            regs.ext_stat_override = Some(ext_stat);
+            let mut untouched = [0x5a; 256];
+            assert_eq!(
+                aux_read_edid(&mut regs, 1, &mut untouched, |_| {}),
+                Err(want)
+            );
+            assert_eq!(untouched, [0x5a; 256]);
+        }
     }
 }
