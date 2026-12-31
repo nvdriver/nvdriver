@@ -623,6 +623,114 @@ class Hole64Tests(unittest.TestCase):
             (bad / "resource").write_text("0x2000000000\nnot-hex 0x0 0x0\n")
             self.assertEqual(vfio.hole64_gb_for(["0000:04:00.0"], sysfs=td), 64)
 
+    def test_unreadable_bars_count_as_large(self) -> None:
+        # A BAR layout that cannot be read is treated as large: the conservative 40-bit width and
+        # the multi-GPU hole floor both stay on.
+        with tempfile.TemporaryDirectory() as td:
+            self.assertTrue(vfio.guest_has_large_bar(["0000:02:00.0", "0000:03:00.0"], sysfs=td))
+            bad = Path(td) / "0000:04:00.0"
+            bad.mkdir()
+            (bad / "resource").write_text("not-hex\n")
+            self.assertTrue(vfio.guest_has_large_bar(["0000:04:00.0"], sysfs=td))
+            self.assertFalse(vfio.guest_has_large_bar([], sysfs=td))
+
+    def test_small_bar_pair_keeps_base_sizing_and_39_bits(self) -> None:
+        # Two GPUs whose BARs are all under 1 GiB: the base (64 GiB per card) sizing and the
+        # width the layout computes, which fits a 39-bit host DMAR aperture.
+        pair = ["0000:01:00.0", "0000:02:00.0"]
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cls:
+            root = self._sysfs(td, {"0000:01:00.0": [16 << 20, 0, 0, 0, 32 << 20],
+                                    "0000:02:00.0": [16 << 20, 0, 256 << 20, 0, 32 << 20]})
+            self.assertFalse(vfio.guest_has_large_bar(pair, sysfs=root))
+            hole = vfio.hole64_gb_for(pair, sysfs=root)
+            self.assertEqual(hole, 128)  # master's sizing: 64 GiB per card
+            self.assertEqual(vfio.hole64_gb_for(pair, sysfs=root, large_bar=False), 128)
+            bits = vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=False)
+            self.assertEqual(bits, 39)
+            # A 128 GiB hole is under the 256 GiB floor trigger, so even an unknown layout keeps
+            # the width the layout computes; the gate only matters once the hole reaches 256 GiB.
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole), 39)
+            # A 39-bit DMAR accepts the guest the base sizing produces (the pre-PR behaviour).
+            vfio.check_host_aperture(bits, sys_class=HostApertureTests._dmar(cls, ["d2008c40660462"]))
+
+    def test_four_small_bar_gpus_are_not_floored_to_40_bits(self) -> None:
+        # CodeRabbit's case: four GPUs already reach the 256 GiB base hole with small BARs, so
+        # gating the 40-bit floor on the hole size alone would still floor them. The floor has to
+        # be BAR-gated: with large_bars=False the width stays 39 bits.
+        quads = [f"0000:{bus:02x}:00.0" for bus in range(1, 5)]
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {bdf: [16 << 20, 0, 256 << 20, 0, 32 << 20] for bdf in quads})
+            self.assertFalse(vfio.guest_has_large_bar(quads, sysfs=root))
+            hole = vfio.hole64_gb_for(quads, sysfs=root)
+            self.assertEqual(hole, 256)  # the base hole is already 256 GiB at four GPUs
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=False), 39)
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole), 40)
+
+    def test_four_small_bar_gpus_launch_at_39_bits_too(self) -> None:
+        # The width QEMU is actually launched with has to be the width the aperture check passed.
+        # Four small-BAR GPUs already reach the 256 GiB base hole, so guest_cpu() -- which
+        # build_qemu_cmd() falls back to when no --cpu is given -- must not floor them to 40.
+        quads = [f"0000:{bus:02x}:00.0" for bus in range(1, 5)]
+        small = {bdf: [16 << 20, 0, 256 << 20, 0, 32 << 20] for bdf in quads}
+        v100 = {bdf: [16 << 20, 0, 16 << 30, 0, 32 << 20] for bdf in quads}
+        for bars, want, want_hole in ((small, 39, 256), (v100, 40, 512)):
+            with self.subTest(want_bits=want), tempfile.TemporaryDirectory() as td, \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("NV_RS_VM_CPU", None)
+                root = self._sysfs(td, bars)
+                large = vfio.guest_has_large_bar(quads, sysfs=root)
+                self.assertEqual(large, want == 40)
+                hole = vfio.hole64_gb_for(quads, sysfs=root, large_bar=large)
+                self.assertEqual(hole, want_hole)  # small BARs: 64 GiB per card; large: 128 GiB
+                checked = vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=large)
+                self.assertEqual(checked, want)
+                # guest_cpu() and the build_qemu_cmd() fallback both carry the same decision.
+                cpu = f"host,host-phys-bits=on,host-phys-bits-limit={want}"
+                self.assertEqual(vfio.guest_cpu(ram_mb=6144, hole64_gb=hole, large_bars=large), cpu)
+                cmd = vfio.build_qemu_cmd(quads, ram_mb=6144, hole64_gb=hole, large_bars=large,
+                                          root=Path("/repo"), extra_args=[], vmlinuz=Path("/vmlinuz"),
+                                          initramfs=Path("/initramfs"))
+                self.assertEqual(cmd[cmd.index("-cpu") + 1], cpu)
+                # The 39-bit launch is what the 39-bit DMAR accepts, and the 40-bit one is not.
+                with tempfile.TemporaryDirectory() as cls:
+                    dmar = HostApertureTests._dmar(cls, ["d2008c40660462"])  # 39-bit MGAW
+                    if want == 39:
+                        vfio.check_host_aperture(checked, sys_class=dmar)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "40-bit.*39-bit"):
+                            vfio.check_host_aperture(checked, sys_class=dmar)
+
+    def test_large_bar_pair_keeps_the_256g_floor_and_40_bits(self) -> None:
+        # The measured V100-PCIE-16GB pair: 16 GiB BAR1s keep both the 256 GiB hole floor and
+        # the 40-bit width, exactly as before this gate existed.
+        v100 = [16 << 20, 0, 16 << 30, 0, 32 << 20]
+        pair = ["0000:0a:00.0", "0000:0b:00.0"]
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:0a:00.0": v100, "0000:0b:00.0": v100})
+            self.assertTrue(vfio.guest_has_large_bar(pair, sysfs=root))
+            self.assertEqual(vfio.hole64_gb_for(pair, sysfs=root), 256)
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=24 * 1024, hole64_gb=256, large_bars=True), 40)
+            # large_bars=False would drop the floor, which is why the decision is read once and
+            # passed to both the sizing and the width.
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=24 * 1024, hole64_gb=256, large_bars=False), 39)
+
+    def test_mixed_guest_with_one_large_bar_is_large(self) -> None:
+        # One 16 GiB BAR1 among small BARs is enough to keep the conservative sizing.
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:0a:00.0": [16 << 20, 0, 16 << 30, 0, 32 << 20],
+                                    "0000:0b:00.0": [16 << 20, 0, 256 << 20, 0, 32 << 20]})
+            pair = ["0000:0a:00.0", "0000:0b:00.0"]
+            self.assertTrue(vfio.guest_has_large_bar(pair, sysfs=root))
+            self.assertEqual(vfio.hole64_gb_for(pair, sysfs=root), 256)
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=256, large_bars=True), 40)
+
+    def test_one_gib_bar_is_large(self) -> None:
+        # The threshold is inclusive: 1 GiB counts as large, one byte less does not.
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:01:00.0": [1 << 30], "0000:02:00.0": [(1 << 30) - 1]})
+            self.assertTrue(vfio.guest_has_large_bar(["0000:01:00.0"], sysfs=root))
+            self.assertFalse(vfio.guest_has_large_bar(["0000:02:00.0"], sysfs=root))
+
     def test_two_16g_bar1_cards_get_at_least_256g(self) -> None:
         # SeaBIOS does not fit two 16 GiB BAR1s (the P100s) and their bridge windows
         # in the old 64 GiB per-card floor: two to seven cards take 128 GiB each.
