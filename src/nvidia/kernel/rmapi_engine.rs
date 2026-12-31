@@ -10275,6 +10275,10 @@ impl LiveEngine {
                         == PgraphClearStatus::Cleared
                 };
             let rl_ok = self.finish_pascal_rc_runlist(0, orig_disabled);
+            #[cfg(not(nv_rs_edu_guest))]
+            if pgraph_cleared {
+                self.request_pgraph_irq_refresh_if_quarantined();
+            }
             return fecs_cleared && pgraph_cleared && rl_ok;
         }
         self.finish_pascal_rc_runlist(runlist, orig_disabled)
@@ -46249,6 +46253,23 @@ mod tests {
         mock.with(|m| {
             m.fail_reg_writes.clear();
         });
+
+        // Case 9: Pascal GP102 synchronous GR0 reset with PGRAPH quarantined arms IRQ rearm and
+        // schedules the same refresh poll as Volta. Only the refresh request is asserted; the
+        // Pascal runlist tail result is not checked here.
+        clear_gr_reset_deferred(eng.gpu_id);
+        POLL_REQUESTS.with_borrow_mut(|v| v.clear());
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+        eng.irq_servicer.stuck_mask = 0;
+        if let Some(ctx) = eng.live_irq_ctx() {
+            ctx.stuck_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
+        }
+        mock.with(|m| {
+            m.plain_regs.insert(0x0040_0100, 0);
+        });
+        let _ = eng.rc_recover_preempt_timeout_local(0, true, None);
+        assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+        assert_eq!(POLL_REQUESTS.with_borrow(|v| v.clone()), vec![eng.gpu_id]);
 
         // Cleanup shared static test slot state.
         if let Some(ctx) = eng.live_irq_ctx() {
