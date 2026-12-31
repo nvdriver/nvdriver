@@ -89,7 +89,6 @@ static int H(u32 a, u32 b, u32 c, u32 d) { return nv_rs_runtime_request_hshub_up
 static int PW(void) { return nv_rs_runtime_park_wait(&g_pci); }
 static void HC(int rc) { nv_rs_runtime_hshub_complete(&g_pci, rc); }
 static void GA(u32 *o) { nv_rs_runtime_hshub_get_args(&g_pci, o); }
-static void chk_w(const struct req *r) { L(); assert(!r->done && comp_w == 1 && !g_owner.runtime_hshub_done.done); pthread_mutex_unlock(&mu); }
 static void *thr(void *a) { struct req *r = a; r->rc = H(r->c[0], r->c[1], r->c[2], r->c[3]); L(); r->done = 1; U(); return NULL; }
 static void h_hook(void) {
     struct task_struct *p = current; current = &g_worker;
@@ -103,40 +102,60 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "timeout")) {
         g_owner.runtime_idle_poll = true;
         mode = 1; waits = 0; assert(H(0x11, 0x22, 0x33, 0x66) == -ETIMEDOUT && waits == 1 && PW() == 3);
-        GA(got); assert(got[0] == 0x11 && got[1] == 0x22 && got[2] == 0x33 && got[3] == 0x66); HC(0); assert(PW() == 2);
+        GA(got); assert(got[0] == 0x11 && got[1] == 0x22 && got[2] == 0x33 && got[3] == 0x66);
+        /* A timed-out update is still outstanding: a request built from the same completed
+           state is refused (-EAGAIN) rather than queued behind it. */
+        assert(H(0x21, 0x22, 0x23, 0x26) == -EAGAIN);
+        GA(got); assert(got[0] == 0x11 && got[3] == 0x66); HC(0); assert(PW() == 2);
         mode = 0; struct req c = { { 0x71, 0x72, 0x73, 0x76 }, 0, 0 }; pthread_t tc; assert(!pthread_create(&tc, NULL, thr, &c));
         L(); while (comp_w < 1 && !c.done) swait(); pthread_mutex_unlock(&mu);
-        assert(!c.done && PW() == 3); GA(got); assert(got[0] == 0x71 && got[3] == 0x76); HC(0); assert(!pthread_join(tc, NULL) && c.rc == 0);
-        mode = 1; waits = 0; assert(H(0x81, 0x82, 0x83, 0x86) == -ETIMEDOUT && H(0x91, 0x92, 0x93, 0x96) == -ETIMEDOUT && PW() == 3);
+        assert(!c.done && PW() == 3); GA(got); assert(got[0] == 0x71 && got[3] == 0x76);
+        /* A second caller waits on the admission lock while c's update is pending; once c
+           completes, its snapshot is stale and it is refused (-EAGAIN). */
+        struct req c2 = { { 0x81, 0x82, 0x83, 0x86 }, 0, 0 }; pthread_t tc2; assert(!pthread_create(&tc2, NULL, thr, &c2));
+        L(); while (mu_w < 1 && !c2.done) swait(); pthread_mutex_unlock(&mu); assert(!c2.done);
+        HC(0); assert(!pthread_join(tc, NULL) && c.rc == 0);
+        assert(!pthread_join(tc2, NULL) && c2.rc == -EAGAIN);
+        mode = 1; waits = 0; assert(H(0x91, 0x92, 0x93, 0x96) == -ETIMEDOUT && PW() == 3);
+        assert(H(0xA1, 0xA2, 0xA3, 0xA6) == -EAGAIN);
         GA(got); assert(got[0] == 0x91 && got[3] == 0x96); HC(0); assert(PW() == 2);
         mode = 2; waits = 0; hook = h_hook; assert(H(0x44, 0x55, 0x66, 0x77) == 0 && waits == 2);
         mode = 3; waits = 0; hook = h_hook; assert(H(0x301, 0x302, 0x303, 0x306) == -EINPROGRESS && waits == 2);
-        mode = 0; waits = 0; struct req b = { { 0x401, 0x402, 0x403, 0x406 }, 0, 0 }; pthread_t tb; assert(!pthread_create(&tb, NULL, thr, &b));
-        L(); while (comp_w < 1 && !b.done) swait(); pthread_mutex_unlock(&mu);
-        GA(got); assert(!b.done && got[0] == 0x301 && got[3] == 0x306); HC(-5); chk_w(&b);
-        assert(PW() == 3); GA(got); assert(got[0] == 0x401 && got[1] == 0x402 && got[2] == 0x403 && got[3] == 0x406);
+        mode = 0; struct req b = { { 0x401, 0x402, 0x403, 0x406 }, 0, 0 }; pthread_t tb; assert(!pthread_create(&tb, NULL, thr, &b));
+        L(); while (!b.done) swait(); pthread_mutex_unlock(&mu); assert(!pthread_join(tb, NULL) && b.rc == -EAGAIN);
+        GA(got); assert(got[0] == 0x301 && got[3] == 0x306); HC(-5); assert(PW() == 2);
+        b.done = false; b.rc = 0; assert(!pthread_create(&tb, NULL, thr, &b)); L(); while (comp_w < 1 && !b.done) swait(); pthread_mutex_unlock(&mu);
+        assert(PW() == 3); GA(got); assert(!b.done && got[0] == 0x401 && got[1] == 0x402 && got[2] == 0x403 && got[3] == 0x406);
         HC(0); assert(!pthread_join(tb, NULL) && b.rc == 0);
         mode = 3; waits = 0; hook = h_hook; assert(H(0x501, 0x502, 0x503, 0x506) == -EINPROGRESS && waits == 2);
-        waits = 0; assert(H(0x601, 0x602, 0x603, 0x606) == -EINPROGRESS && waits == 2);
-        GA(got); assert(got[0] == 0x501 && got[3] == 0x506); HC(-5);
-        assert(PW() == 3); GA(got); assert(got[0] == 0x601 && got[1] == 0x602 && got[2] == 0x603 && got[3] == 0x606); HC(0); assert(PW() == 2);
+        waits = 0; assert(H(0x601, 0x602, 0x603, 0x606) == -EAGAIN && waits == 0);
+        GA(got); assert(got[0] == 0x501 && got[3] == 0x506); HC(-5); assert(PW() == 2);
+        mode = 3; waits = 0; hook = h_hook; assert(H(0x601, 0x602, 0x603, 0x606) == -EINPROGRESS && waits == 2);
+        GA(got); assert(got[0] == 0x601 && got[1] == 0x602 && got[2] == 0x603 && got[3] == 0x606);
+        HC(0); assert(PW() == 2);
     } else {
         struct req a = { { 0x101, 0x102, 0x103, 0x106 }, 0, 0 }, b = { { 0x201, 0x202, 0x203, 0x206 }, 0, 0 };
         pthread_t ta, tb; assert(!pthread_create(&ta, NULL, thr, &a));
-        L(); while (comp_w < 1) swait(); pthread_mutex_unlock(&mu); assert(PW() == 3 && !pthread_create(&tb, NULL, thr, &b));
-        L(); while (mu_w < 1 && comp_w < 2 && !b.done) swait(); pthread_mutex_unlock(&mu);
+        L(); while (comp_w < 1) swait(); pthread_mutex_unlock(&mu);
+        assert(PW() == 3 && !pthread_create(&tb, NULL, thr, &b));
+        L(); while (mu_w < 1 && !b.done) swait(); pthread_mutex_unlock(&mu);
         u32 ga[4] = { 0 }, gb[4] = { 0 }; GA(ga); assert(ga[0] == 0x101 && ga[1] == 0x102 && ga[2] == 0x103 && ga[3] == 0x106);
         HC(-5); assert(!pthread_join(ta, NULL) && a.rc == -5);
-        L(); while (comp_w < 1 && !b.done) swait(); pthread_mutex_unlock(&mu); HC(0); chk_w(&b); assert(PW() == 3);
-        GA(gb); assert(gb[0] == 0x201 && gb[1] == 0x202 && gb[2] == 0x203 && gb[3] == 0x206); HC(0); assert(!pthread_join(tb, NULL) && b.rc == 0);
+        /* The concurrent caller waited on the admission lock; its snapshot is now stale. */
+        assert(!pthread_join(tb, NULL) && b.rc == -EAGAIN);
+        b.done = false; b.rc = 0; assert(!pthread_create(&tb, NULL, thr, &b)); L(); while (comp_w < 1 && !b.done) swait(); pthread_mutex_unlock(&mu);
+        assert(PW() == 3); GA(gb); assert(gb[0] == 0x201 && gb[1] == 0x202 && gb[2] == 0x203 && gb[3] == 0x206);
+        HC(0); assert(!pthread_join(tb, NULL) && b.rc == 0);
         struct req a2 = { { 0x701, 0x702, 0x703, 0x706 }, 0, 0 }, b2 = { { 0x801, 0x802, 0x803, 0x806 }, 0, 0 };
         assert(!pthread_create(&ta, NULL, thr, &a2)); L(); while (comp_w < 1) swait(); pthread_mutex_unlock(&mu);
         assert(PW() == 3 && !pthread_create(&tb, NULL, thr, &b2)); L(); while (mu_w < 1 && !b2.done) swait(); pthread_mutex_unlock(&mu);
-        WRITE_ONCE(g_owner.runtime_parked, false); HC(0); assert(!pthread_join(ta, NULL) && !pthread_join(tb, NULL) && a2.rc == 0 && b2.rc == -ENODEV);
+        WRITE_ONCE(g_owner.runtime_parked, false); HC(0);
+        assert(!pthread_join(ta, NULL) && !pthread_join(tb, NULL) && a2.rc == 0 && b2.rc == -ENODEV);
         mode = 3; waits = 0; hook = h_hook; g_owner = (struct nv_rs_gpu_owner){ .pci = &g_pci, .runtime_task = &g_worker, .runtime_parked = true };
         assert(H(1, 2, 3, 4) == -EINPROGRESS); mode = 0; struct req b3 = { { 5, 6, 7, 8 }, 0, 0 }; assert(!pthread_create(&tb, NULL, thr, &b3));
-        L(); while (comp_w < 1 && !b3.done) swait(); pthread_mutex_unlock(&mu);
-        WRITE_ONCE(g_owner.runtime_stop_req, true); HC(0); chk_w(&b3); assert(PW() == 0 && !pthread_join(tb, NULL) && b3.rc == -ENODEV);
+        L(); while (!b3.done) swait(); pthread_mutex_unlock(&mu);
+        WRITE_ONCE(g_owner.runtime_stop_req, true); HC(0);
+        assert(PW() == 0 && !pthread_join(tb, NULL) && b3.rc == -EAGAIN);
     }
     return 0;
 }"""

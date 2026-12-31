@@ -19663,10 +19663,10 @@ impl LiveEnginePool {
     /// GV100 HSHUB_CONFIG0 bit `16 + peer` selects NVLink (0) or PCIe (1) per peer, and
     /// HSHUB_CONFIG1/2 hold the four link-mask bytes for peers 0..3 / 4..7. Stock's
     /// `0xfff00000` layout puts NVLink peers in slots 0..3 and PCIe peers in slots 4..7;
-    /// each GV100 endpoint searches only its own range: 0..4 for NVLink (a GV100 has at
-    /// most four NVLink peers: the three in its clique plus the one cross-clique link) and
-    /// 4..8 for PCIe, so a PCIe pair can never take a slot whose boot link mask routes it
-    /// over NVLink. Legacy Pascal/Maxwell endpoints have no GV100 HSHUB masks and never
+    /// each GV100 endpoint searches 0..4 for NVLink (a GV100 has at most four NVLink
+    /// peers: the three in its clique plus the one cross-clique link) and prefers 4..8
+    /// for PCIe, falling back to an unused slot in 0..4 when no NVLink pair owns it (the
+    /// checked route programmer sets the PCIe bit for whichever slot is chosen). Legacy Pascal/Maxwell endpoints have no GV100 HSHUB masks and never
     /// use NVLink, so each legacy endpoint searches the full 0..8 slot range even in a
     /// mixed GV100/legacy PCIe pair; the two endpoints can therefore receive different
     /// peer IDs. Each GV100 endpoint (including the GV100 side of a mixed GV100/legacy
@@ -19848,37 +19848,34 @@ impl LiveEnginePool {
             None => {
                 self.retry_pending_p2p_mailbox_clears(idx_a);
                 self.retry_pending_p2p_mailbox_clears(idx_b);
-                let slot_range = |is_gv100: bool| {
+                let pick = |eng: &LiveEngine, ranges: &[(usize, usize)]| -> Option<usize> {
+                    ranges.iter().find_map(|&(lo, hi)| {
+                        eng.p2p_peers[lo..hi]
+                            .iter()
+                            .enumerate()
+                            .position(|(i, s)| {
+                                s.remote_gpu_id == 0
+                                    && (eng.p2p_mailbox_cleanup_pending & (1u8 << (lo + i))) == 0
+                            })
+                            .map(|i| lo + i)
+                    })
+                };
+                // GV100 NVLink pairs use slots 0..4 (at most four NVLink peers). GV100 PCIe
+                // pairs prefer slots 4..8, and fall back to an unused slot in 0..4 when no
+                // NVLink pair owns it, so a PCIe-only host can still name more than four
+                // peers; the checked route programmer sets the PCIe bit for whichever slot
+                // is chosen. Legacy Pascal/Maxwell endpoints search the full 0..8 range.
+                let ranges = |is_gv100: bool| -> &'static [(usize, usize)] {
                     if use_nvlink {
-                        (0usize, 4usize)
+                        &[(0, 4)]
                     } else if is_gv100 {
-                        (4usize, 8usize)
+                        &[(4, 8), (0, 4)]
                     } else {
-                        (0usize, 8usize)
+                        &[(0, 8)]
                     }
                 };
-                let (lo_a, hi_a) = slot_range(a_gv100);
-                let (lo_b, hi_b) = slot_range(b_gv100);
-                let peer_a = lo_a
-                    + self.engines[idx_a].p2p_peers[lo_a..hi_a]
-                        .iter()
-                        .enumerate()
-                        .position(|(i, s)| {
-                            s.remote_gpu_id == 0
-                                && (self.engines[idx_a].p2p_mailbox_cleanup_pending
-                                    & (1u8 << (lo_a + i)))
-                                    == 0
-                        })?;
-                let peer_b = lo_b
-                    + self.engines[idx_b].p2p_peers[lo_b..hi_b]
-                        .iter()
-                        .enumerate()
-                        .position(|(i, s)| {
-                            s.remote_gpu_id == 0
-                                && (self.engines[idx_b].p2p_mailbox_cleanup_pending
-                                    & (1u8 << (lo_b + i)))
-                                    == 0
-                        })?;
+                let peer_a = pick(&self.engines[idx_a], ranges(a_gv100))?;
+                let peer_b = pick(&self.engines[idx_b], ranges(b_gv100))?;
                 (peer_a, peer_b, true)
             }
         };

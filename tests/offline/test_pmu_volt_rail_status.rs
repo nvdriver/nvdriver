@@ -1031,7 +1031,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             space: pmu_bar2::Space::new(0x2000, 2),
             mode: Mode::AutoReply,
             live_uv: 800_000,
-            max_limit_uv: 875_000,
+            max_limit_uv: 1_050_000,
             rail_writes: Vec::new(),
             bar2_bytes_written: 0,
             command_bytes_written: 0,
@@ -1653,7 +1653,7 @@ fn silent_timeout_guards_status_surface_and_late_reply_recovers() {
     let (st3, rail3) = runtime_pmu_volt_rail_status(&mut io, 0);
     assert_eq!(st3, 0);
     let parsed = rail3.expect("expected parsed rail status");
-    assert_eq!((parsed.cur_uv, parsed.max_limit_uv), (800_000, 875_000));
+    assert_eq!((parsed.cur_uv, parsed.max_limit_uv), (800_000, 1_050_000));
     assert!(!io.held());
     assert_eq!(io.status_bytes_written(), SIZE as usize + HDR);
     assert_eq!(io.rail_reads, vec![(BASE + HDR as u32, ENTRY)]);
@@ -3595,7 +3595,7 @@ fn silent_rail_sets_refuse_before_staging_until_exact_late_reply() {
             assert_eq!(st, 0);
             assert_eq!(
                 status.map(|r| (r.cur_uv, r.max_limit_uv)),
-                Some((800_000, 875_000))
+                Some((800_000, 1_050_000))
             );
             assert_eq!(
                 io.command_bytes_written - command_before,
@@ -6756,7 +6756,7 @@ fn start_with_power_groups_loads_volt_groups_without_a_raise() {
 
 #[test]
 fn startup_and_reload_use_the_board_limit_without_clock_tables() {
-    assert_eq!((runtime_rail_uv_for_ndiv((650_000, 825_000), 850_000, None, 204, None), cap_ndiv_for_pmu_volt_ceiling(204, 950_000, 950_000, 172, None)), (Some(825_000), 204));
+    assert_eq!((runtime_rail_uv_for_ndiv((650_000, 825_000), 850_000, None, 204, None), cap_ndiv_for_pmu_volt_ceiling(204, 950_000, 950_000, 172, None)), (Some(825_000), 190));
     assert!((172..204).contains(&cap_ndiv_for_pmu_volt_ceiling(204, 950_000, 825_000, 172, None)));
     let mut rom = vec![0u8; 0x400];
     rom[..18].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0, b'P', 2, 0x74, 0, 0x40, 0]);
@@ -7157,7 +7157,9 @@ fn a_ceiling_below_the_curve_lowers_the_clock() {
         assert!(CardRail::floor_uv(card, ndiv) <= 875_000 && CardRail::floor_uv(card, ndiv + 1) > 875_000, "{ndiv}");
         assert!((172..190).contains(&ndiv));
         assert!(io.registers.rail_uv() <= 875_000);
-        assert_eq!(CLAMP_LOGS.with(|v| v.borrow().clone()), [(190, ndiv)]);
+        // The startup clamp is taken at the boot rail (693.75 mV), where the card carries
+        // NDIV 148; the runtime then steps up to the 875 mV ceiling (NDIV 183).
+        assert_eq!(CLAMP_LOGS.with(|v| v.borrow().clone()), [(190, 148)]);
     });
 }
 
@@ -7199,10 +7201,11 @@ fn a_request_on_a_rail_that_does_not_carry_it_runs_lower() {
         let mut run = started_on_curve(io, 190, Some(1949), 1_050_000);
         RAIL_LIMIT.set(1_050_000);
         // The steps up to the limit hold, above the fixed line and below what the curve asks for.
-        assert!((837_500..=875_000).contains(&io.registers.rail_uv()), "{}", io.registers.rail_uv());
-        assert!((172..190).contains(&io.registers.gpc_ndiv()), "{}", io.registers.gpc_ndiv());
+        // The curve's rail for NDIV 190 (950 mV) is over the limit the PMU accepts, so the
+        // clock stays where the boot rail (693.75 mV) carries it: NDIV 148.
+        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (693_750, 148));
         ticks_within_the_curve(io, &mut run, 5);
-        assert!((172..190).contains(&io.registers.gpc_ndiv()), "{}", io.registers.gpc_ndiv());
+        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (693_750, 148));
         // Until the raise.
         io.max_limit_uv = 1_050_000;
         ticks_within_the_curve(io, &mut run, 40);
