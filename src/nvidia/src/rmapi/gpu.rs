@@ -13933,7 +13933,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let params = params.first_chunk_mut::<{ memory::PARAMS }>()?;
         // A Device handle may be shadowed by a newer Memory entry, so look up Device entries only.
         let device = self.find_device(client, parent).or_else(|| {
-            let sub = self.find(client, parent).filter(|e| e.kind == Kind::Subdevice)?;
+            let sub = self
+                .find(client, parent)
+                .filter(|e| e.kind == Kind::Subdevice)?;
             self.find_device(sub.client, sub.parent)
         })?;
         // USE_EGM keeps its original physicality even on the local vidmem route (stock divergence SD-5204).
@@ -23676,7 +23678,10 @@ mod lowest_indexed_slot_tests {
                 ..dev_entry
             })
             .is_ok());
-        assert_eq!(classes.find(client, dev_h).map(|e| e.kind), Some(Kind::Memory));
+        assert_eq!(
+            classes.find(client, dev_h).map(|e| e.kind),
+            Some(Kind::Memory)
+        );
         for parent in [dev_h, sub_h] {
             let mut params = [0u8; memory::PARAMS];
             put_u32(&mut params, 24, 0);
