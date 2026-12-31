@@ -135,6 +135,16 @@ pub struct HwmonSample {
 }
 const _: () = assert!(core::mem::size_of::<HwmonSample>() == 128);
 
+/// Validates a whole-degree temperature returned by GSP-RM `0x2080_0513` (`1..=150 °C`)
+/// and converts it to signed Celsius for `HwmonSample` and `GpuFacts::set_temp_celsius`.
+pub const fn gsp_valid_temp_c(c: u32) -> Option<i32> {
+    if c >= 1 && c <= 150 {
+        Some(c as i32)
+    } else {
+        None
+    }
+}
+
 /// A `CLOCK_MONOTONIC` time in nanoseconds as the low 32 bits of its milliseconds ([`HwmonSample::source_time_ms`]).
 pub const fn monotonic_ms(ns: u64) -> u32 {
     (ns / 1_000_000) as u32
@@ -213,7 +223,7 @@ impl HwmonSample {
 
     /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `1..=150` °C.
     pub fn set_temp_c(&mut self, c: i32) {
-        if (-40..=150).contains(&c) {
+        if (super::thermal_power::DIE_TEMP_MIN_C..=150).contains(&c) {
             self.temp_mc = c * 1000;
             self.valid_mask |= VALID_TEMP;
         }

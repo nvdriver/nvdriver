@@ -1480,7 +1480,7 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         if power_cap_mw != 0 {
             nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, 0, 0);
         }
-        let valid_temp_c = temp_c.filter(|&c| (1..=150).contains(&c)).map(|c| c as i32);
+        let valid_temp_c = temp_c.and_then(ht::gsp_valid_temp_c);
         let mut sample = ht::HwmonSample::from_optional_readings(
             valid_temp_c,
             power_mw,

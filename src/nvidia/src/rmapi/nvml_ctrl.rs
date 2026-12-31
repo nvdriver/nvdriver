@@ -14874,6 +14874,46 @@ pub(crate) mod tests {
             status::NOT_SUPPORTED
         );
 
+        // thermal_policy_channel_temp_fxp distinguishes known 0 C / -12 C from unknown None
+        // (including applying non-zero channel offsetSw at 0 C while returning 0 when unknown).
+        static COLD_VD: VbiosThermalDevice = {
+            let mut entries = [VbiosThermalDeviceEntry::ZERO; MAX_VBIOS_THERMAL_DEVICES];
+            entries[0] = VbiosThermalDeviceEntry {
+                dev_type: 0x01, // GPU (internal TSENSE)
+                param0: 0,
+            };
+            VbiosThermalDevice {
+                device_mask: 1,
+                entries,
+            }
+        };
+        let mut vc = VbiosThermalChannel {
+            channel_mask: 1,
+            pri_ch_idx: [0; 5],
+            entries: [VbiosThermalChannelEntry::ZERO; MAX_VBIOS_THERMAL_CHANNELS],
+        };
+        vc.entries[0] = VbiosThermalChannelEntry {
+            ch_type: 0x01, // DEVICE
+            tgt_gpu: 0,    // local GPU
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 0,
+            offset_sw_fxp: 0x0200, // +2.0 C SW offset
+            ..VbiosThermalChannelEntry::ZERO
+        };
+        let mut facts = crate::rmapi::gpu::GpuFacts::new(0x1320_00a1, 0x1b38_10de, 0, 0xa1);
+        facts.vbios_thermal_device = Some(&COLD_VD);
+        assert_eq!(thermal_policy_channel_temp_fxp(&facts, Some(&vc), 0), 0);
+        facts.set_temp_celsius(Some(0));
+        assert_eq!(
+            thermal_policy_channel_temp_fxp(&facts, Some(&vc), 0),
+            0x0200
+        );
+        facts.set_temp_celsius(Some(-12));
+        assert_eq!(
+            thermal_policy_channel_temp_fxp(&facts, Some(&vc), 0),
+            (-12 << 8) + 0x0200
+        );
+
         // 0x101 (GET_INFO_TARGET_TYPE) and 0x301 (GET_INFO_PROVIDER_TYPE) must not be treated as temps.
         for (op, arg, val) in [(0x101u32, 1u32, 2u32), (0x301u32, 1u32, 4u32)] {
             let mut q = [0u8; 1432];

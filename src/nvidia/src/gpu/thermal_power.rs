@@ -207,6 +207,11 @@ pub const fn temperature_register(sensor: Option<DieSensor>) -> u32 {
 /// `NvTemp::whole_celsius` does, so the 1/32 °C fraction is not kept. One read, no retry:
 /// stock's `_nv059099rm` spins on an invalid word until the GPU timeout, which the callers
 /// (holding the RM API lock) do not (`reports/therm-sensor-rea/README.md`).
+/// Lowest plausible signed die temperature accepted from hardware TSENSE sensors (-40 °C).
+pub const DIE_TEMP_MIN_C: i32 = -40;
+/// Highest plausible signed die temperature accepted from hardware TSENSE sensors (+125 °C).
+pub const DIE_TEMP_MAX_C: i32 = 125;
+
 pub fn die_temperature_celsius(
     sensor: Option<DieSensor>,
     read: impl FnOnce(u32) -> u32,
@@ -216,7 +221,7 @@ pub fn die_temperature_celsius(
         return i2cs_celsius(raw);
     };
     let temp = sensor.decode(raw)?;
-    (NvTemp::from_celsius(-40)..=NvTemp::from_celsius(125))
+    (NvTemp::from_celsius(DIE_TEMP_MIN_C)..=NvTemp::from_celsius(DIE_TEMP_MAX_C))
         .contains(&temp)
         .then_some(temp.whole_celsius())
 }

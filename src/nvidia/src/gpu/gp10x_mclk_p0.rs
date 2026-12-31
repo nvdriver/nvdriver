@@ -2843,7 +2843,9 @@ impl ThermalGuard {
             self.default_over_limit_streak = 0;
             return ThermalAction::None;
         }
-        let Some(c) = temp_c.filter(|&c| c < THERMAL_HARD_LATCH_C as i32) else {
+        let Some(c) = temp_c.filter(|&c| {
+            (super::thermal_power::DIE_TEMP_MIN_C..THERMAL_HARD_LATCH_C as i32).contains(&c)
+        }) else {
             self.latched = true;
             self.p0_denied = true;
             self.over_limit_streak = 0;
@@ -5775,6 +5777,22 @@ mod tests {
         assert_eq!(g.step(Some(0), false, 0), ThermalAction::CooldownCleared);
         assert!(!g.p0_denied());
         assert!(!g.is_latched());
+
+        // Out-of-range negative reading (< -40 C) passed directly to ThermalGuard must hard-latch
+        // both during normal operation and during cooldown (never clearing P0 denial).
+        let mut g_cold = ThermalGuard::new();
+        assert_eq!(g_cold.step(Some(-41), true, 0), ThermalAction::HardLatch);
+        assert!(g_cold.is_latched());
+        assert!(g_cold.p0_denied());
+
+        let mut g_cool = ThermalGuard::new();
+        for _ in 0..3 {
+            let _ = g_cool.step(Some(90), true, 0);
+        }
+        assert!(g_cool.p0_denied() && !g_cool.is_latched());
+        assert_eq!(g_cool.step(Some(-41), false, 0), ThermalAction::HardLatch);
+        assert!(g_cool.is_latched());
+        assert!(g_cool.p0_denied());
     }
 
     #[test]
