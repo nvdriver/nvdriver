@@ -82,28 +82,6 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`perf_boost`), comment `stock divergence SD-3265`.
 - **Status:** open.
 
-### SD-5140: the clocks of a GP100 are moved without the PMU, at the voltage of the VBIOS
-
-- **Stock:** 580.178.04 moves the clocks with requests to the PMU, and the voltage with them. On a Tesla P100 PCIe 16 GB
-  under load the four multipliers were 105, 101, 103 and 94 (core, L2 cache, crossbar, system; one step is 12.65625
-  MHz, so the core ran at 1328.9 MHz) and both voltage regulators stood at 825 mV, on a second card at 806.25 mV [O].
-- **nvdriver:** `gp100_open_loop` writes the multipliers of the four `SW_FREQ_REQ` registers from the CPU. The core clock
-  goes up to 80 (1012.5 MHz) four steps at a time; the others follow at 97, 99 and 90 % and never go below the VBIOS's
-  multiplier. They rise before the core clock and fall after it. Each request is read before and after it is written,
-  and an unexpected word ends the move. A move that broke off is finished downwards. From 80 °C, or without a
-  temperature, the clocks go back to the VBIOS's until the chip is at 70 °C, also when that move broke off. A request
-  that holds a word of something else is not written, also when the clocks are put back. No voltage regulator is
-  written. A card whose four requests are not the known words of the VBIOS is left alone. No runtime path calls it yet.
-- **Why:** no clock request to this card's PMU firmware is known to be safe, and at the VBIOS's 405 MHz a P100 is about
-  three times slower than it can be. The limit is a clock at which stock needs no more voltage than the VBIOS sets: in 97
-  points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value only above
-  multiplier 85.
-- **Stock's likely reason:** Guess: a closed loop can use the lowest voltage for each clock, and all of the card's power.
-- **Suspect it when:** once a runtime path calls it, results are wrong or the graphics engine reports faults on a P100
-  that computes correctly at the VBIOS's clocks, or a P100 is slower than with the stock driver.
-- **Code:** `src/nvidia/src/gpu/gp100_open_loop.rs`, comment `stock divergence SD-5140`.
-- **Status:** open.
-
 ### SD-28 — Stricter `FAN_LOAD` reply validation (full caller copy and clean MSGQ framing)
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv013403rm` `0x5736fc`–`0x573708`, `_nv028644rm` `0x574006`/`0x574015`, `_nv052433rm` `0xa07828`/`0xa07b60`, `_nv052461rm` `0xa06515`/`0xa065ab`, `_nv013281rm` `0x45d7e9`). After a synchronous post, `_nv052461rm` maps caller byte `+5` (`0` -> `OK`, `0x04`/`0x13` -> `0x65`, `0x15` -> `0x2a` -> `0x56`) without requiring a full caller copy (`flags & 2 != 0` copies `0x10` bytes into private scratch and leaves outbound `0` at `+5`) or clean MSGQ framing: `_nv013403rm` logs number/checksum mismatches (rejoining copy and retirement) and checks `length + 4` against element capacity (`0x5736fc`–`0x573708`), while `_nv028644rm` checks `unit >= 0x22` (`0x574006`) and `unit != 0 && bytes > 0x30` (`0x574015`), stopping queue drain without failing an earlier matched reply in the same pass.
@@ -688,6 +666,29 @@ Existing entries keep their original numbers.
 - **Status:** open.
 
 ## Clocks and P0 Restore
+
+### SD-5140: the clocks of a GP100 are moved without the PMU, at the voltage of the VBIOS
+
+- **Stock:** 580.178.04 moves the clocks with requests to the PMU, and the voltage with them. On a Tesla P100 PCIe 16 GB
+  under load the four multipliers were 105, 101, 103 and 94 (core, L2 cache, crossbar, system; one step is 12.65625
+  MHz, so the core ran at 1328.9 MHz) and both voltage regulators stood at 825 mV, on a second card at 806.25 mV [O].
+- **nvdriver:** `gp100_open_loop` writes the multipliers of the four `SW_FREQ_REQ` registers from the CPU. The core
+  clock goes up to 80 (1012.5 MHz) four steps at a time; the others follow at 97, 99 and 90 % and never go below the
+  VBIOS's multiplier. They rise before the core clock and fall after it. Each request is read before and after it is
+  written, and an unexpected word ends the move. The requests are also read when there is no move to make. A move that
+  broke off is finished downwards. From 80 °C, or without a temperature, the clocks go back to the VBIOS's until the
+  chip is at 70 °C, also when that move broke off. A request that holds a word of something else is not written, also
+  when the clocks are put back. No voltage regulator is written. A card whose four requests are not the known words of
+  the VBIOS is left alone. No runtime path calls it yet.
+- **Why:** no clock request to this card's PMU firmware is known to be safe, and at the VBIOS's 405 MHz a P100 is about
+  three times slower than it can be. The limit is a clock at which stock needs no more voltage than the VBIOS sets: in 97
+  points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value only above
+  multiplier 85.
+- **Stock's likely reason:** Guess: a closed loop can use the lowest voltage for each clock, and all of the card's power.
+- **Suspect it when:** once a runtime path calls it, results are wrong or the graphics engine reports faults on a P100
+  that computes correctly at the VBIOS's clocks, or a P100 is slower than with the stock driver.
+- **Code:** `src/nvidia/src/gpu/gp100_open_loop.rs`, comment `stock divergence SD-5140`.
+- **Status:** open.
 
 ### SD-281: the clock-domain info of GV100 and Tesla P4/P40 names no voltage/frequency points
 

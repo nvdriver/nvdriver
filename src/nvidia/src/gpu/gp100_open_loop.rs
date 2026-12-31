@@ -225,6 +225,9 @@ impl OpenLoop {
         (self.now, self.target) = (self.now.max(self.target), self.now.min(self.target));
         if self.now != self.target {
             self.step(io, delay_us)?;
+        } else if self.now == core {
+            // No move reads the requests, and the clock may be somebody else's by now.
+            return self.check(io);
         }
         while self.now != core {
             self.target = if core > self.now {
@@ -247,8 +250,8 @@ impl OpenLoop {
     ) -> Result<(), Error> {
         // Before anything that can fail: the next temperature may be between the two.
         self.hot |= celsius.is_none_or(|celsius| celsius >= HOT_C);
-        if let Some(ends) = self.restoring {
-            self.check_restored(io, ends)?;
+        if self.restoring.is_some() {
+            self.check(io)?;
             self.restore_all(io, &mut delay_us)?;
         }
         if self.hot {
@@ -307,12 +310,14 @@ impl OpenLoop {
         Ok(())
     }
 
-    /// Whether every request still holds a word of this driver after a restore that broke off: one of
-    /// the two `ends` of the move before, or the VBIOS's. Writes nothing.
-    fn check_restored<I: RegisterIo>(&self, io: &mut I, ends: [u16; 2]) -> Result<(), Error> {
+    /// Refuses a request that does not hold a word of this driver: one of the two ends of the move
+    /// before, or the VBIOS's after a restore that broke off. Writes nothing.
+    fn check<I: RegisterIo>(&self, io: &mut I) -> Result<(), Error> {
+        let ends = self.restoring.unwrap_or([self.now, self.target]);
         for (index, clock) in CLOCKS.iter().enumerate() {
             let found = io.read32(clock.request)?;
-            if found != self.boot[index] && !self.words(index, ends).contains(&found) {
+            let back = self.restoring.is_some() && found == self.boot[index];
+            if !back && !self.words(index, ends).contains(&found) {
                 return Err(Error::Request(clock.request, found));
             }
         }
@@ -391,6 +396,48 @@ mod tests {
     }
 
     fn nap(_: &mut Card, _: u32) {}
+
+    /// Not cool at the VBIOS's clock, cool at the wanted one, warm at the wanted one: nothing to move.
+    #[test]
+    fn a_foreign_request_is_refused_when_there_is_no_move_to_make() {
+        for (raised, celsius) in [
+            (false, None),
+            (false, Some(75)),
+            (true, Some(40)),
+            (true, Some(75)),
+        ] {
+            for clock in &CLOCKS {
+                let mut card = Card::new();
+                let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+                if raised {
+                    clocks.settle(&mut card, Some(40), nap).unwrap();
+                }
+                clocks.settle(&mut card, celsius, nap).unwrap();
+                card.writes.clear();
+                card.words.insert(clock.request, 0x0020_064c);
+                assert_eq!(
+                    clocks.settle(&mut card, celsius, nap),
+                    Err(Error::Request(clock.request, 0x0020_064c))
+                );
+                assert!(card.writes.is_empty());
+                // The VBIOS's word is not ours either while the clocks are raised.
+                let index = CLOCKS
+                    .iter()
+                    .position(|c| c.request == clock.request)
+                    .unwrap();
+                card.words.insert(clock.request, VBIOS[index]);
+                assert_eq!(
+                    clocks.settle(&mut card, celsius, nap),
+                    if raised {
+                        Err(Error::Request(clock.request, VBIOS[index]))
+                    } else {
+                        Ok(())
+                    }
+                );
+                assert!(card.writes.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn a_cool_card_gets_the_wanted_clock_and_the_others_follow() {
