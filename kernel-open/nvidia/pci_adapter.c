@@ -738,6 +738,11 @@ bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
     return !p || READ_ONCE(p->removed) || pci_dev_is_disconnected(p->pdev);
 }
+/* The GPU itself is gone. After an unbind nv_rs_pci_is_removed() is true too, with the GPU still in its slot. */
+bool nv_rs_pci_is_disconnected(struct nv_rs_pci *p)
+{
+    return !p || pci_dev_is_disconnected(p->pdev);
+}
 
 /* A frozen channel blocks device I/O without providing removal or DMA drain
  * proof. Older PCI cores still report a frozen channel inside slot_reset. */

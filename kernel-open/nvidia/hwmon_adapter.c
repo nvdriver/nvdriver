@@ -1796,6 +1796,11 @@ void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
     nv_rs_hwmon_invalidate_live(gpu_id, NV_RS_HWMON_LIVE_VOLT);
 }
 
+void nv_rs_hwmon_invalidate_temp(u32 gpu_id)
+{
+    nv_rs_hwmon_invalidate_live(gpu_id, NV_RS_HWMON_LIVE_TEMP);
+}
+
 static struct nv_rs_hwmon_slot *nv_rs_hwmon_lock_worker(struct device *dev,
                                                        unsigned long *flags)
 {
@@ -2146,6 +2151,11 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
 }
 
 void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
+{
+    (void)gpu_id;
+}
+
+void nv_rs_hwmon_invalidate_temp(u32 gpu_id)
 {
     (void)gpu_id;
 }

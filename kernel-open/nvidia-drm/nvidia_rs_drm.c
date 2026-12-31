@@ -802,6 +802,27 @@ static int nv_rs_gem_unmap_bar1_wc_until(struct nv_rs_gem_object *nv_gem,
 	return 0;
 }
 
+/* Vidmem may have no BAR1 address until the CPU maps it (kms_map_bar1 in nvidia_rs_modeset).
+ * The mapping stays until free (stock divergence SD-1964). The caller may already be inside
+ * a KMS section; a nested srcu_read_lock is valid. */
+static int nv_rs_kms_mem_bar1(struct nv_rs_drm_device *nv_dev, struct nv_rs_kms_memory *mem)
+{
+	struct nv_rs_kms_device *kms;
+	int idx;
+	int rc;
+
+	if (!nv_dev || !mem)
+		return -ENODEV;
+	kms = nv_rs_kms_enter(nv_dev, &idx);
+	if (!kms || !nv_kms.map_bar1) {
+		nv_rs_kms_exit(idx);
+		return -ENODEV;
+	}
+	rc = nv_kms.map_bar1(kms, mem);
+	nv_rs_kms_exit(idx);
+	return rc;
+}
+
 /* silent-ok: unbounded (has_deadline=false) unmap cannot return -EBUSY */
 static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem)
 {
@@ -1340,8 +1361,7 @@ static void nv_rs_gem_attach_bar1_revoker_fn(
 	int (*commit_fn)(struct nv_rs_kms_bar1_revoker *, bool, bool, unsigned long),
 	int (*restore_fn)(struct nv_rs_kms_bar1_revoker *, bool, unsigned long))
 {
-	if (!nv_gem || !nv_gem->kms_mem ||
-	    !(nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys))
+	if (!nv_gem || !nv_gem->kms_mem || !nv_gem->kms_mem->is_vidmem)
 		return;
 	INIT_LIST_HEAD(&nv_gem->bar1_revoker.link);
 	nv_gem->bar1_revoker.revoke = revoke_fn;
@@ -1648,7 +1668,7 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem) {
 		struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
 
-		if (mem->is_vidmem && mem->bar1_phys) {
+		if (mem->is_vidmem) {
 			/* Non-exportable in-kernel fbdev clients (drm_fbdev_ttm) use a vzalloc
 			 * shadow buffer and pair every transient vmap_local() + memcpy_toio()
 			 * with vunmap_local(), allowing revocable BAR1 WC mappings that drain
@@ -1845,11 +1865,25 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 		mem = nv_gem->kms_mem;
 		if (!mem) {
 			ret = -EINVAL;
-		} else if (mem->is_vidmem && mem->bar1_phys) {
+		} else if (mem->is_vidmem) {
 			unsigned long node_start = drm_vma_node_start(&obj->vma_node);
 			unsigned long rel_pgoff;
 			unsigned long size = vma->vm_end - vma->vm_start;
 			u64 off_bytes;
+			int rc = nv_rs_kms_mem_bar1(nv_gem->nv_dev, mem);
+			bool has_bar1;
+
+			if (rc) {
+				ret = rc;
+				goto nvkms_out;
+			}
+			mutex_lock(&mem->bar1_lock);
+			has_bar1 = mem->bar1_phys != 0;
+			mutex_unlock(&mem->bar1_lock);
+			if (!has_bar1) {
+				ret = -ENODEV;
+				goto nvkms_out;
+			}
 
 			if (vma->vm_pgoff < node_start) {
 				ret = -EINVAL;
@@ -2074,8 +2108,8 @@ static bool nv_rs_vidmem_is_bar1_revoked(struct nv_rs_kms_memory *mem)
 	if (!mem || !mem->is_vidmem)
 		return true;
 	mutex_lock(&mem->bar1_lock);
-	revoked = mem->bar1_revoked || mem->bar1_suspended ||
-		  mem->bar1_peer_suspended || !mem->bar1_phys;
+	/* No BAR1 address yet is not revoked: attach and mmap map it (nv_rs_kms_mem_bar1). */
+	revoked = mem->bar1_revoked || mem->bar1_suspended || mem->bar1_peer_suspended;
 	mutex_unlock(&mem->bar1_lock);
 	return revoked;
 }
@@ -2086,23 +2120,23 @@ static int nv_rs_vidmem_dmabuf_attach(struct dma_buf *dmabuf,
 	struct drm_gem_object *obj = dmabuf->priv;
 	struct nv_rs_gem_object *nv_gem = obj ? to_nv_gem(obj) : NULL;
 	struct nv_rs_dmabuf_priv *priv;
+	struct nv_rs_kms_memory *mem;
 	int idx, ret;
 
 	if (!nv_gem || nv_gem->kind != NV_RS_GEM_NVKMS)
 		return -ENODEV;
-	if (!nv_rs_kms_enter(nv_gem->nv_dev, &idx)) {
-		nv_rs_kms_exit(idx);
-		return -ENODEV;
-	}
-	if (!nv_gem->kms_mem || nv_rs_vidmem_is_bar1_revoked(nv_gem->kms_mem)) {
-		nv_rs_kms_exit(idx);
-		return -ENODEV;
-	}
-	nv_rs_kms_exit(idx);
 	priv = nv_rs_vidmem_find_priv(nv_gem, dmabuf);
 	if (!priv)
 		return -ENODEV;
 	ret = nv_rs_dmabuf_ext_attach_check(priv, attach);
+	if (ret)
+		return ret;
+	/* Only a peer that may attach takes BAR1 space. */
+	mem = nv_rs_kms_enter(nv_gem->nv_dev, &idx) ? nv_gem->kms_mem : NULL;
+	ret = mem ? nv_rs_kms_mem_bar1(nv_gem->nv_dev, mem) : -ENODEV;
+	if (!ret && nv_rs_vidmem_is_bar1_revoked(mem))
+		ret = -ENODEV;
+	nv_rs_kms_exit(idx);
 	if (ret)
 		return ret;
 	/* Vidmem exports are never pinned via obj->funcs->pin (which is the
@@ -2325,9 +2359,12 @@ static int nv_rs_vidmem_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struc
 		return -ENODEV;
 	}
 	mem = nv_gem->kms_mem;
-	if (!mem || !mem->is_vidmem || nv_rs_vidmem_is_cpu_bar1_revoked(mem)) {
+	ret = mem && mem->is_vidmem ? nv_rs_kms_mem_bar1(nv_gem->nv_dev, mem) : -ENODEV;
+	if (!ret && nv_rs_vidmem_is_cpu_bar1_revoked(mem))
+		ret = -ENODEV;
+	if (ret) {
 		nv_rs_kms_exit(idx);
-		return -ENODEV;
+		return ret;
 	}
 	mem_size = mem->size;
 	/* Shared mappings only: a private mapping may allow COW, which
@@ -2465,7 +2502,7 @@ static struct dma_buf *nv_rs_gem_prime_export(struct drm_gem_object *obj, int fl
 			}
 			mutex_lock(&mem->bar1_lock);
 			if (mem->bar1_revoked || mem->bar1_suspended ||
-			    mem->bar1_peer_suspended || !mem->bar1_phys) {
+			    mem->bar1_peer_suspended) {
 				mutex_unlock(&mem->bar1_lock);
 				kfree(entry);
 				dma_buf_put(dmabuf);
@@ -3641,9 +3678,13 @@ static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data
 	if (ret)
 		goto out_exit;
 
+	/* The placement flags are nvdriver's own; stock ignores unknown bits. Userspace
+	 * cannot ask for FORCE_SYSMEM or STATIC_BAR1 here any more: this ioctl used to
+	 * pass them through, so a caller that set them gets the default placement. */
 	nv_gem = nv_rs_gem_create_nvkms(nv_dev, aligned_size,
 					p->block_linear, p->compressible,
-					p->flags);
+					p->flags & ~(NV_RS_KMS_ALLOC_FORCE_SYSMEM |
+						     NV_RS_KMS_ALLOC_STATIC_BAR1));
 	if (IS_ERR(nv_gem)) {
 		ret = PTR_ERR(nv_gem);
 		goto out_exit;
@@ -4242,9 +4283,14 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 	nv_gem->kind = NV_RS_GEM_PRIME_FENCE_CTX;
 	nv_gem->kms_mem = mem;
 
-	if (mem->is_vidmem && mem->bar1_phys) {
+	if (mem->is_vidmem) {
 		void __iomem *io;
 
+		ret = nv_rs_kms_mem_bar1(nv_dev, mem);
+		if (ret) {
+			kfree(nv_gem);
+			goto err_free_mem;
+		}
 		nv_rs_gem_attach_bar1_revoker_fn(nv_gem, nv_rs_prime_fence_revoke_bar1,
 						 nv_rs_prime_fence_commit_bar1,
 						 NULL);
@@ -5430,6 +5476,37 @@ static bool nv_rs_fbdev_mem_needs_sysmem(const struct nv_rs_drm_device *nv_dev,
 }
 #endif
 
+/* Userspace draws into its dumb buffers with the CPU: like stock (580.178.04
+ * nvidia-drm-gem-nvkms-memory.c, nv_drm_dumb_create) BAR1 is mapped here, where another
+ * backing can still be chosen, and not at the mmap. The static window comes first because a
+ * dynamic mapping is gone after a suspend (stock divergence SD-1964). */
+static struct nv_rs_gem_object *nv_rs_gem_create_user_dumb(struct nv_rs_drm_device *nv_dev,
+							   u64 size)
+{
+	struct nv_rs_gem_object *nv_gem;
+
+	nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, NV_RS_KMS_ALLOC_STATIC_BAR1);
+	if (!IS_ERR(nv_gem) || PTR_ERR(nv_gem) != -ENOMEM)
+		return nv_gem;
+	nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, 0U);
+	if (!IS_ERR(nv_gem)) {
+		struct nv_rs_kms_memory *mem;
+		bool usable;
+		int idx;
+
+		/* the GPU's removal gives kms_mem back */
+		mem = nv_rs_kms_enter(nv_dev, &idx) ? nv_gem->kms_mem : NULL;
+		/* system memory reaches a C97E window only through the fbdev_sgt of a forced allocation */
+		usable = mem && (mem->is_vidmem ? nv_rs_kms_mem_bar1(nv_dev, mem) == 0 :
+						  !nv_rs_has_c97e_window(nv_dev));
+		nv_rs_kms_exit(idx);
+		if (usable)
+			return nv_gem;
+		drm_gem_object_put(&nv_gem->base);
+	}
+	return nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, NV_RS_KMS_ALLOC_FORCE_SYSMEM);
+}
+
 static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 			     struct drm_mode_create_dumb *args)
 {
@@ -5462,7 +5539,7 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 			bool retry_sysmem;
 
 			nv_gem = nv_rs_gem_create_nvkms_ext(nv_dev, size, 0, 0,
-							    0U, true);
+							    NV_RS_KMS_ALLOC_STATIC_BAR1, true);
 			retry_sysmem = (IS_ERR(nv_gem) &&
 					PTR_ERR(nv_gem) == -ENOMEM);
 			if (!IS_ERR(nv_gem)) {
@@ -5487,20 +5564,19 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 				nv_gem = nv_rs_gem_create_nvkms_ext(
 					nv_dev, size, 0, 0,
 					NV_RS_KMS_ALLOC_FORCE_SYSMEM, true);
+		} else if (is_kernel_client) {
+			nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0,
+							NV_RS_KMS_ALLOC_FORCE_SYSMEM);
 		} else {
-			nv_gem = nv_rs_gem_create_nvkms_ext(
-				nv_dev, size, 0, 0,
-				is_kernel_client ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U,
-				false);
+			nv_gem = nv_rs_gem_create_user_dumb(nv_dev, size);
 		}
 #else
 		/* Pre-drm_fbdev_ttm generic helpers keep a persistent vmap pointer;
 		 * back in-kernel clients with scannable page-backed sysmem (#1525,
 		 * stock divergence SD-241). */
-		nv_gem = nv_rs_gem_create_nvkms_ext(
-			nv_dev, size, 0, 0,
-			is_kernel_client ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U,
-			false);
+		nv_gem = is_kernel_client ?
+			nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, NV_RS_KMS_ALLOC_FORCE_SYSMEM) :
+			nv_rs_gem_create_user_dumb(nv_dev, size);
 #endif
 	}
 	if (IS_ERR(nv_gem))
@@ -5801,11 +5877,26 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 {
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *crtc_state;
+	struct nv_rs_gem_object *nv_gem;
+	bool no_scanout;
+	int idx;
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
+	/* Stock refuses every sysmem fb here (pSurface NULL). Ours that got a ContextDma when it was allocated passes
+	 * (stock divergence SD-1964d). */
+	nv_gem = to_nv_fb(new_state->fb)->nv_gem;
+	no_scanout = nv_rs_kms_enter(to_nv_drm_dev(plane->dev), &idx) && nv_gem && nv_gem->kms_mem &&
+		     READ_ONCE(nv_gem->kms_mem->no_scanout) &&
+		     nv_gem->kms_mem->rm_ctxdma_handle == 0U;
+	nv_rs_kms_exit(idx);
+	if (no_scanout) {
+		pr_warn_ratelimited("nvidia_rs_drm: plane %u: fb %u memory cannot be scanned out\n",
+				    plane->base.id, new_state->fb->base.id);
+		return -EINVAL;
+	}
 	if (plane->type == DRM_PLANE_TYPE_CURSOR) {
 		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
 		struct drm_framebuffer *fb = new_state->fb;
@@ -6199,25 +6290,20 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 					       &nv_cs->route_eld);
 		}
 		if (kms && nv_kms.validate_mode) {
-			u32 fb_format = 0U, old_fb_format = 0U;
+			u32 fb_format = 0U;
 			bool need_validate = will_promote;
 
+			/* Format-only updates keep the last modeset's OR depth
+			 * (stock divergence SD-1964c). Validate the new format only
+			 * on a modeset, which is what reprograms the link. */
 			if (crtc->primary) {
 				struct drm_plane_state *ps =
 					drm_atomic_get_new_plane_state(state, crtc->primary);
-				struct drm_plane_state *old_ps =
-					drm_atomic_get_old_plane_state(state, crtc->primary);
 
 				if (!ps)
 					ps = crtc->primary->state;
-				if (!old_ps)
-					old_ps = crtc->primary->state;
 				if (ps && ps->fb && ps->fb->format)
 					fb_format = ps->fb->format->format;
-				if (old_ps && old_ps->fb && old_ps->fb->format)
-					old_fb_format = old_ps->fb->format->format;
-				if (fb_format != old_fb_format)
-					need_validate = true;
 			}
 			if (need_validate) {
 				struct nv_rs_kms_mode_timings tm;
@@ -7105,6 +7191,8 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.cursor_width = 256;
 	dev->mode_config.cursor_height = 256;
 	dev->mode_config.preferred_depth = 24;
+	/* As stock (580.178.04 nvidia-drm-drv.c:384): reads from a dumb buffer's BAR1 mapping are slow. */
+	dev->mode_config.prefer_shadow = 1;
 	dev->mode_config.async_page_flip = true;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0) && !NV_RS_RHEL_RELEASE_GE(9, 8)
 	dev->mode_config.allow_fb_modifiers = true;

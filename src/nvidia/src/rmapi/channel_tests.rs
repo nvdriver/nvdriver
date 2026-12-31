@@ -6817,8 +6817,14 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
 }
 
 #[test]
-fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
-    for boot0 in [0x1300_00a1, 0x1340_00a1, 0x1360_00a1] {
+fn bar1_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
+    for (boot0, class) in [
+        (0x1170_00a2, channel::CLASS_CHANNEL_MAXWELL),
+        (0x1300_00a1, channel::CLASS_CHANNEL_PASCAL),
+        (0x1340_00a1, channel::CLASS_CHANNEL_PASCAL),
+        (0x1360_00a1, channel::CLASS_CHANNEL_PASCAL),
+        (0x1370_00a1, channel::CLASS_CHANNEL_PASCAL),
+    ] {
         let mut world = World::bare();
         let mut facts = GpuFacts::new(boot0, 0x15f8_10de, 0x0000_10de, 0xa1);
         facts.video = v100().facts.unwrap().video;
@@ -6830,11 +6836,7 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
         let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
         params.userd = 0;
         params.userd_offset = 0;
-        let allocate = |world: &mut World| {
-            world
-                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
-                .0
-        };
+        let allocate = |world: &mut World| world.alloc(TSG, CH0, class, &params.bytes()).0;
 
         let mut map = [0u8; 0x38];
         put(&mut map, 0, client);
@@ -6858,17 +6860,7 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
         // proceeds through object extent validation and `os.map_video_with_cookie` when
         // BAR1 takeover is not active.
         let caller_params = ChannelParams::workload(0, NOTIFIER, SHARE);
-        assert_eq!(
-            world
-                .alloc(
-                    TSG,
-                    CH0,
-                    channel::CLASS_CHANNEL_PASCAL,
-                    &caller_params.bytes()
-                )
-                .0,
-            0
-        );
+        assert_eq!(world.alloc(TSG, CH0, class, &caller_params.bytes()).0, 0);
         assert_eq!(map_userd(&mut world, &map), 0);
         assert!(world.os.userd_calls.is_empty());
         assert_eq!(world.free(CH0), 0);
@@ -6912,12 +6904,7 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
         for slot in 0..channel::CHID_BLOCK {
             let handle = CH0 + slot;
             if slot != 0 {
-                assert_eq!(
-                    world
-                        .alloc(TSG, handle, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
-                        .0,
-                    0
-                );
+                assert_eq!(world.alloc(TSG, handle, class, &params.bytes()).0, 0);
             }
             put(&mut map, 8, handle);
             assert_eq!(map_userd(&mut world, &map), 0);
