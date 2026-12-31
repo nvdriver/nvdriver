@@ -13429,12 +13429,18 @@ impl LiveEngine {
         }
         let maxwell = self.arch_mode.is_maxwell();
         let table_bytes = UserdSpan::table_bytes(maxwell);
+        // Legacy Pascal (MMU v2) only: one 4 KiB PTE page per identity-mapped PDE0 slot.
+        let identity_pt_pages: u64 = if maxwell { 0 } else { 127 };
         let table = self
-            .alloc_vram(table_bytes + Span::PAGE, Span::PAGE)
+            .alloc_vram(table_bytes + Span::PAGE + identity_pt_pages * Span::PAGE, Span::PAGE)
             .ok_or(-12)?;
         let layout = UserdSpan::new(maxwell, table, data, bytes).ok_or(-22)?;
         let instance = table + table_bytes;
-        let limit = Span::VA + bytes - 1;
+        let limit = if maxwell {
+            Span::VA + bytes - 1
+        } else {
+            (Span::VA + bytes).max(256 * 1024 * 1024) - 1
+        };
         // The root, at 0x200 of the instance block.
         let (root_low, root_high) = if let EngineArchMode::Maxwell(chip) = self.arch_mode {
             let pdb = mmu_v1::encode_inst_pdb(chip, table, mmu_v1::PdeAperture::VideoMemory, false, false, 0, limit);
@@ -13456,11 +13462,53 @@ impl LiveEngine {
             .map_err(|_| -22)?;
             (pdb.low.value, pdb.high.value)
         };
-        self.pramin_zero_pascal_checked(table, table_bytes + Span::PAGE)?;
+        self.pramin_zero_pascal_checked(table, table_bytes + Span::PAGE + identity_pt_pages * Span::PAGE)?;
         let mut entries = 0;
         while let Some((offset, word)) = layout.entry(entries) {
             self.pramin_write64(table + offset, word);
             entries += 1;
+        }
+        // Identity-map the BAR1 VA regions around the USERD window so CPU writes
+        // to VRAM through BAR1 (e.g. the display framebuffer at offset 0) do not
+        // fault on an unmapped 2 MiB PDE0 slot: index 0 and 2..=127, i.e.
+        // VA 0..2 MiB and 4..256 MiB. Index 1 stays the USERD pool.
+        if !maxwell {
+            use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::{
+                encode_pde_multi, encode_pte, Aperture, PdeMultiParams, PteParams,
+            };
+            let mut pt = table + table_bytes + Span::PAGE;
+            for idx in 0u32..128 {
+                if idx == 1 {
+                    continue; // index 1 is the USERD pool window
+                }
+                for page in 0..512u64 {
+                    let phys = u64::from(idx) * (Span::PAGE * 512) + page * Span::PAGE;
+                    let word = encode_pte(PteParams {
+                        valid: true,
+                        aperture: Aperture::VideoMemory,
+                        volatile: false,
+                        encrypted: false,
+                        privilege: false,
+                        read_only: false,
+                        atomic_disable: true,
+                        phys_addr: phys,
+                        peer_id: 0,
+                        comptagline: 0,
+                        kind: 0,
+                    });
+                    self.pramin_write64(pt + page * 8, word & !(3 << 1));
+                }
+                let dual = encode_pde_multi(PdeMultiParams {
+                    aperture_big: Aperture::Invalid,
+                    vol_big: false,
+                    addr_big: 0,
+                    aperture_small: Aperture::VideoMemory,
+                    vol_small: false,
+                    addr_small: pt,
+                });
+                self.pramin_write64(table + 3 * Span::PAGE + u64::from(idx) * 16 + 8, dual[1]);
+                pt += Span::PAGE;
+            }
         }
         self.pramin_write32(instance + 0x200, root_low);
         self.pramin_write32(instance + 0x204, root_high);
@@ -13596,6 +13644,14 @@ impl LiveEngine {
 
     pub(crate) fn has_pascal_userd_bar1(&self) -> bool {
         self.pascal_userd_bar1.is_some()
+    }
+
+    /// End of the Pascal BAR1 VA window that the USERD page table maps
+    /// (`2 MiB + pool`). `None` while no Pascal USERD BAR1 binding is live.
+    pub(crate) fn pascal_userd_bar1_window_end(&self) -> Option<u64> {
+        use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
+        let b = self.live_pascal_userd()?;
+        Span::VA.checked_add(b.bytes)
     }
 
     pub(crate) const fn uses_privileged_global_ctx_ptes(&self) -> bool {

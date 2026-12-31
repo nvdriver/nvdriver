@@ -5345,6 +5345,20 @@ static int kms_map_bar1(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *m
 	return rc;
 }
 
+/* BAR1 identity map built by bind_pascal_userd_bar1() on legacy Pascal (MMU v2):
+ * VA 0..2 MiB and 4..256 MiB (the USERD pool sits at 2..4 MiB). A buffer whose
+ * end is above this must not use a bar1_phys address; the first CPU write would
+ * fault (0x259c bit 4). Other architectures establish their own BAR1 window. */
+#define NV_RS_KMS_BAR1_IDENTITY_BYTES (256ULL << 20)
+
+static bool kms_bar1_outside_pascal_window(const struct nv_rs_kms_device *dev,
+					   u64 vram_off, u64 size)
+{
+	if (dev->caps.is_gsp_rm || (dev->caps.arch_family & 0x1f0U) != 0x130U)
+		return false;
+	return vram_off + size > NV_RS_KMS_BAR1_IDENTITY_BYTES;
+}
+
 static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						 u64 size, u8 block_linear,
 						 u8 compressible, u32 flags)
@@ -5432,6 +5446,14 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				if (vram_size < aligned_size)
 					vram_size = aligned_size;
 
+				/* Pascal: the BAR1 identity window ends at 256 MiB; a buffer
+				 * above it cannot use bar1_phys. Free it and fall through. */
+				if (kms_bar1_outside_pascal_window(dev, vram_off, vram_size)) {
+					if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
+						ida_free(&dev->fb_slot_ida, slot);
+					goto rm_path_fallthrough;
+				}
+
 				/* BAR1 comes later, from kms_map_bar1() on the first CPU mapping. */
 				entry->fb_slot = slot;
 				entry->scanout_vram_valid = 1;
@@ -5470,6 +5492,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		}
 	}
 
+rm_path_fallthrough:
 	if (dev->rm_open && dev->caps.bar1_phys != 0 &&
 	    !(flags & (1U | NV_RS_KMS_ALLOC_FORCE_SYSMEM))) {
 		struct nv_rs_modeset_vram_alloc va;
@@ -5482,6 +5505,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			kms_fail(0, "BAR1-mappable video memory 0x%llx: rc %d, size 0x%llx; falling back",
 				 aligned_size, va_rc, va.size);
 		if (va_rc == 0 && va.size >= aligned_size) {
+			if (kms_bar1_outside_pascal_window(dev, va.vram_offset, va.size)) {
+				nv_rs_modeset_vram_free(dev->gpu_id, va.token);
+				goto vram_path_fallthrough;
+			}
 			u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
 
 			entry->scanout_vram_valid = 1;
@@ -5553,6 +5580,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		}
 	}
 
+vram_path_fallthrough:
 	if (!(flags & NV_RS_KMS_ALLOC_STATIC_BAR1))
 		entry->mem.pages = kvcalloc(page_count, sizeof(struct page *), GFP_KERNEL);
 	if (!entry->mem.pages) {
