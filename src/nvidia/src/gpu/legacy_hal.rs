@@ -938,6 +938,7 @@ pub mod mmu_v1 {
 /// - `_nv040684rm`: `gmmuDisableFaultIntr_GP10X` (`0x180 = 0x200`, queue 1 only)
 pub mod mmu_v2_pascal {
     use super::MmioOp;
+    use crate::mmu;
     use nv_rs_abi::NvStatus;
 
     pub const NV_PFB_PRI_MMU_CTRL: u32 = 0x0010_0c80;
@@ -1066,6 +1067,24 @@ pub mod mmu_v2_pascal {
             // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
             // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
             Some((4 * Self::PAGE + 8 * page, word & !(3 << 1)))
+        }
+
+        /// GP104 4 KiB VRAM PTE encoded via `mmu::encode_pte(Architecture::Pascal)`
+        /// (`ReadWriteAtomic`, i.e., `ATOMIC_DISABLE = 0`, cached VRAM aperture `0`).
+        pub fn gp104_pte(&self, index: u16) -> Option<(u64, u64)> {
+            if index >= self.pages {
+                return None;
+            }
+            let page = u64::from(index);
+            let pte = mmu::Pte {
+                address: self.data + page * Self::PAGE,
+                aperture: mmu::Aperture::Video,
+                protection: mmu::Protection::ReadWriteAtomic,
+                cached: true,
+                access_counters_disabled: false,
+            };
+            let word = mmu::encode_pte(mmu::Architecture::Pascal, pte, Self::PAGE).ok()?;
+            Some((4 * Self::PAGE + 8 * page, word))
         }
     }
 
@@ -1434,6 +1453,19 @@ pub mod mmu_v2_pascal {
         ]
     }
 
+    /// Exact `_nv040941rm` + `_nv040663rm` Pascal TLB invalidation MMIO trace.
+    /// Targeted requests write both PDB words before triggering `0x100cbc` and
+    /// polling `NV_PFB_PRI_MMU_CTRL` (`0x100c80`) bit 15 (`PRI_FIFO_EMPTY`).
+    /// When `all_pdb` is set, `_nv040663rm` skips the PDB writes and goes
+    /// straight to the trigger and poll.
+    pub fn encode_acknowledged_tlb_invalidate_mmio(
+        p: TlbInvalidateParams,
+    ) -> impl ExactSizeIterator<Item = MmioOp> {
+        encode_tlb_invalidate_mmio(p)
+            .into_iter()
+            .skip(2 * usize::from(p.all_pdb))
+    }
+
     /// Exact `_nv040696rm` / `_nv040684rm`: Pascal enables/disables replayable fault
     /// interrupts via `NV_PMC_INTR_EN_SET(0)` (`0x160`) / `NV_PMC_INTR_EN_CLEAR(0)` (`0x180`)
     /// with bit 9 (`0x200`), and ONLY for queue index 1 (returns `0x1f` INVALID_ARGUMENT otherwise).
@@ -1506,6 +1538,7 @@ pub mod mmu_v2_pascal {
 pub mod pre_gsp_boot {
     use super::chip::{profile_for_chip, AcrFalconTarget, ChipId};
     use super::MmioOp;
+    use crate::gpu::falcon_imem::{load_blocks, Relative};
     use nv_rs_abi::NvStatus;
 
     pub const NV_PMC_ENABLE: u32 = 0x0000_0200;
@@ -1524,12 +1557,10 @@ pub mod pre_gsp_boot {
     pub const FALCON_DMACTL: u32 = 0x10c;
     pub const FALCON_IMEMC_BASE: u32 = 0x180;
     pub const FALCON_IMEMD_BASE: u32 = 0x184;
-    pub const FALCON_IMEMT_BASE: u32 = 0x188;
     pub const FALCON_DMEMC_BASE: u32 = 0x1c0;
     pub const FALCON_DMEMD_BASE: u32 = 0x1c4;
     pub const FALCON_MEMC_AINCW: u32 = 0x0100_0000;
     pub const FALCON_MEMC_AINCR: u32 = 0x0200_0000;
-    pub const FALCON_MEMC_SECURE: u32 = 0x1000_0000;
 
     // MMU VPR/WPR registers (`_nv016745rm`/`_nv016948rm`):
     // 0x100cd0 is VPR_INFO; 0x100cd4 is self-indexed WPR_INFO (write index&0xf, read data).
@@ -1731,45 +1762,6 @@ pub mod pre_gsp_boot {
             i += 1;
         }
         Ok(words.len() + 1)
-    }
-
-    /// Falcon IMEM write sequence via `falcon_base + 0x180/0x184/0x188 + port*16`.
-    pub fn falcon_imem_write_mmio(
-        falcon_base: u32,
-        port: u32,
-        imem_offset: u32,
-        tag: u16,
-        secure: bool,
-        words: &[u32],
-        out: &mut [MmioOp],
-    ) -> Result<usize, NvStatus> {
-        if (imem_offset & 3) != 0 || port >= 4 || out.len() < words.len() + 2 {
-            return Err(NvStatus(0x1f));
-        }
-        let imemc = falcon_base + FALCON_IMEMC_BASE + port * 16;
-        let imemd = falcon_base + FALCON_IMEMD_BASE + port * 16;
-        let imemt = falcon_base + FALCON_IMEMT_BASE + port * 16;
-        let mut ctrl = (imem_offset & 0x00ff_fffc) | FALCON_MEMC_AINCW;
-        if secure {
-            ctrl |= FALCON_MEMC_SECURE;
-        }
-        out[0] = MmioOp::Write32 {
-            reg: imemc,
-            val: ctrl,
-        };
-        out[1] = MmioOp::Write32 {
-            reg: imemt,
-            val: tag as u32,
-        };
-        let mut i = 0;
-        while i < words.len() {
-            out[i + 2] = MmioOp::Write32 {
-                reg: imemd,
-                val: words[i],
-            };
-            i += 1;
-        }
-        Ok(words.len() + 2)
     }
 
     /// Encode FECS method push for Maxwell/Pascal GR golden context discovery/creation
@@ -2089,23 +2081,8 @@ pub mod pre_gsp_boot {
         io: &mut impl crate::gpu::registers::RegisterIo,
         base: u32,
         data: &[u8],
-    ) -> Result<(), Gm107FecsError> {
-        io.write32(base + FALCON_IMEMC_BASE, FALCON_MEMC_AINCW)
-            .map_err(Gm107FecsError::Register)?;
-        let words = data.len().div_ceil(4);
-        let mut tag = 0u32;
-        let mut i = 0usize;
-        while i < words || (i & 0x3f) != 0 {
-            if (i & 0x3f) == 0 {
-                io.write32(base + FALCON_IMEMT_BASE, tag)
-                    .map_err(Gm107FecsError::Register)?;
-                tag += 1;
-            }
-            io.write32(base + FALCON_IMEMD_BASE, crate::le::u32(data, 4 * i))
-                .map_err(Gm107FecsError::Register)?;
-            i += 1;
-        }
-        Ok(())
+    ) -> Result<(), NvStatus> {
+        load_blocks(&mut Relative { io, base }, data, 0, false, 0)
     }
 
     fn verify_falcon_prefix(
@@ -2462,9 +2439,11 @@ pub mod pre_gsp_boot {
             check_falcon_capacity(io, FECS_FALCON_BASE, images.fecs_dmem, images.fecs_imem)?;
             check_falcon_capacity(io, GPCCS_FALCON_BASE, images.gpccs_dmem, images.gpccs_imem)?;
             load_falcon_dmem(io, FECS_FALCON_BASE, images.fecs_dmem)?;
-            load_falcon_imem(io, FECS_FALCON_BASE, images.fecs_imem)?;
+            load_falcon_imem(io, FECS_FALCON_BASE, images.fecs_imem)
+                .map_err(Gm107FecsError::Register)?;
             load_falcon_dmem(io, GPCCS_FALCON_BASE, images.gpccs_dmem)?;
-            load_falcon_imem(io, GPCCS_FALCON_BASE, images.gpccs_imem)?;
+            load_falcon_imem(io, GPCCS_FALCON_BASE, images.gpccs_imem)
+                .map_err(Gm107FecsError::Register)?;
 
             verify_falcon_prefix(
                 io,
@@ -2652,12 +2631,39 @@ pub mod fifo {
         profile_for_chip(chip).runlist_entry_bytes
     }
 
+    fn legacy_chip_for_arch(arch: [u32; 3]) -> Option<ChipId> {
+        if (arch[0] & 0x0f) != 0 || (arch[0] >> 4) > u8::MAX as u32 || arch[1] > u8::MAX as u32 {
+            return None;
+        }
+        super::chip::profile_for_arch_impl((arch[0] >> 4) as u8, arch[1] as u8).map(|p| p.id)
+    }
+
     /// Chips whose copy-engine runlists are read from the PTOP device-info table.
     pub const fn copy_runlists_from_ptop(chip: ChipId) -> bool {
         matches!(
             chip,
-            ChipId::Gm107 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104
+            ChipId::Gm107 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106
         )
+    }
+
+    /// Whether an RM `GpuFacts::arch()` triple (`[arch, impl_id, rev]`) reads its
+    /// copy-engine runlists from the PTOP device-info table.
+    pub fn arch_copy_runlists_from_ptop(arch: [u32; 3]) -> bool {
+        legacy_chip_for_arch(arch).is_some_and(copy_runlists_from_ptop)
+    }
+
+    /// Chips with a driver-owned Pascal BAR1 USERD pool (`GP100`/`GP104`/`GP106`/`GP107`).
+    pub const fn supports_pascal_userd_bar1(chip: ChipId) -> bool {
+        matches!(
+            chip,
+            ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107
+        )
+    }
+
+    /// Whether an RM `GpuFacts::arch()` triple (`[arch, impl_id, rev]`) uses the
+    /// driver-owned Pascal BAR1 USERD pool.
+    pub fn arch_supports_pascal_userd_bar1(arch: [u32; 3]) -> bool {
+        legacy_chip_for_arch(arch).is_some_and(supports_pascal_userd_bar1)
     }
 
     /// Build a bitmask of runlists confirmed to host copy engines by the PTOP table.
@@ -2959,7 +2965,15 @@ mod tests {
         ];
         let copy = fifo::pascal_copy_runlists(gm107).unwrap();
         assert_eq!(copy[..3], [Some(4), None, Some(0)]);
-        assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gm107));
+        for id in [
+            chip::ChipId::Gm107,
+            chip::ChipId::Gp100,
+            chip::ChipId::Gp102,
+            chip::ChipId::Gp104,
+            chip::ChipId::Gp106,
+        ] {
+            assert!(fifo::copy_runlists_from_ptop(id));
+        }
         let mask = fifo::copy_runlist_mask(copy);
         assert_ne!(mask & (1 << 4), 0);
         assert_ne!(mask & (1 << 0), 0);
@@ -3370,12 +3384,14 @@ mod tests {
             let (offset, pte) = span.pte(index).unwrap();
             assert_eq!(offset, 4 * Span::PAGE + 8 * u64::from(index));
             assert_eq!(pte & 7, 1); // Valid with a VRAM aperture.
+            assert_eq!(span.gp104_pte(index), Some((offset, pte & !0x80)));
             assert_eq!(
                 ((pte >> 8) & 0x01ff_ffff) << 12,
                 data + u64::from(index) * Span::PAGE
             );
         }
         assert!(span.pte(512).is_none());
+        assert!(span.gp104_pte(512).is_none());
         assert!(Span::new(data, data, Span::PAGE).is_none());
         assert!(Span::new(table, data, Span::VA + Span::PAGE).is_none());
         assert_eq!(
@@ -3506,6 +3522,24 @@ mod tests {
                 expect: 1 << 15,
             }
         );
+
+        let targeted_iter = mmu_v2_pascal::encode_acknowledged_tlb_invalidate_mmio(params);
+        assert_eq!(targeted_iter.len(), 4);
+        assert!(targeted_iter.eq(ops));
+        let all_pdb_iter = mmu_v2_pascal::encode_acknowledged_tlb_invalidate_mmio(
+            mmu_v2_pascal::TlbInvalidateParams {
+                all_pdb: true,
+                ..params
+            },
+        );
+        assert_eq!(all_pdb_iter.len(), 2);
+        assert!(all_pdb_iter.eq([
+            MmioOp::Write32 {
+                reg: 0x100cbc,
+                val: 0x8000_00c3,
+            },
+            ops[3],
+        ]));
 
         // Pascal 0xb069 fault buffer intr: queue 1 -> 0x160/0x180 = 0x200; queue 0 -> 0x1f
         assert_eq!(
