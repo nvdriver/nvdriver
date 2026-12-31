@@ -92,6 +92,7 @@ pub mod firmware_unpack;
 pub mod fsp;
 pub mod ga10x_gsp;
 pub mod gddr5x_timings;
+pub mod gk104_disp_super;
 pub mod gk104_gr;
 mod gk104_gr_data;
 pub mod gk104_vbios_script;
