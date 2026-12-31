@@ -2212,7 +2212,7 @@ Existing entries keep their original numbers.
 
 ## NVLink
 
-### SD-1089: GV100 runtime GPC MMU mirroring checks the GR reset bit
+### SD-5180: GV100 runtime GPC MMU mirroring checks the GR reset bit
 
 - **Stock:** `_nv044684rm` calls `_nv033291rm`, which writes the two FBHUB words if the GPC broadcast
   aperture resolves. The separate `_nv058089rm` caller can set `0x100c14` bit 17 for sysmem NVLink or the
@@ -2221,7 +2221,7 @@ Existing entries keep their original numbers.
 - **nvdriver:** `sync_gpc_mmu_num_active_ltcs` checks `NV_PMC_ENABLE` before writing the broadcast
   registers. The GPU-peer path updates neither the NISOHUB state nor `0x100c14`.
 - **Why:** the runtime uses BAR0 directly and the GR load sequence mirrors FBHUB at initialization.
-- **Stock's likely reason:** the graphics object resolves the active register aperture for its callers.
+- **Stock's likely reason:** Guess: the graphics object resolves the active register aperture for its callers.
 - **Suspect it when:** the GPC mirrors wait until GR loads.
 - **Code:** `src/nvidia/src/gpu/nvlink_gv100.rs` (`sync_gpc_mmu_num_active_ltcs`).
 - **Status:** open.

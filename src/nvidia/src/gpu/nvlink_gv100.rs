@@ -2068,9 +2068,10 @@ mod tests {
             let config = hshub_peer_config(&mut regs, 5, Some(0x0d));
             program_hshub_peer(&mut regs, 5, config);
             // The second round leaves HSHUB2 (0x41) already equal to FBHUB2, so it is not rewritten.
-            for (cfg0, cfg2, ltcs, hshub2_stale) in
-                [(0xffdf_0000, 0x0d00, 0x0020_0010, true), (0xffff_0000, 0, 0x10, false)]
-            {
+            for (cfg0, cfg2, ltcs, hshub2_stale) in [
+                (0xffdf_0000, 0x0d00, 0x0020_0010, true),
+                (0xffff_0000, 0, 0x10, false),
+            ] {
                 let mut expected = vec![
                     (0x001f_bc00, cfg0),
                     (0x001f_bc04, 0),
