@@ -304,15 +304,14 @@ impl CoreChannel {
         io.write32(NV_PDISP_CHNPB_CORE, word)?;
         io.write32(NV_PDISP_CHNPB_CORE + 4, 0x0001_0000)?;
         io.write32(NV_PDISP_CHNPB_CORE + 8, 0x0000_0001)?;
-        mask(io, NV_PDISP_CHNCTL_CORE, 0x10, 0x10)?;
-        let started = io
-            .write32(NV_PDISP_EVO_CORE_PUT, 0)
+        let started = mask(io, NV_PDISP_CHNCTL_CORE, 0x10, 0x10)
+            .and_then(|()| io.write32(NV_PDISP_EVO_CORE_PUT, 0))
             .and_then(|()| io.write32(NV_PDISP_CHNCTL_CORE, 0x0100_0013))
             .and_then(|()| poll(io, NV_PDISP_CHNCTL_CORE, |v| (v & 0x8000_0000) == 0));
         if let Err(err) = started {
-            // Stop the channel after setting bit 0x10. A failed stop is returned
-            // instead of the activation error, since the engine state is then unknown.
-            stop(io)?;
+            // Best-effort rollback so the channel is not left partially enabled;
+            // always preserve the original activation error even if stop() fails.
+            crate::discard::status(stop(io));
             return Err(err);
         }
         Ok(Self { push, put: 0 })
@@ -568,9 +567,10 @@ mod tests {
         stuck_state.values.insert(NV_PDISP_CHNCTL_CORE, 0x0002_0013);
         assert_eq!(stop(&mut stuck_state), Err(TIMEOUT));
 
-        // Write faults on PUT or the enable write after bit 0x10 is set must
-        // still stop the channel so bit 0x10 is not left enabled.
+        // Write faults on bit 0x10, PUT, or the enable write still run rollback
+        // and preserve the original activation error (even if stop() also fails).
         for fail in [
+            (NV_PDISP_CHNCTL_CORE, 0x10),
             (NV_PDISP_EVO_CORE_PUT, 0),
             (NV_PDISP_CHNCTL_CORE, 0x0100_0013),
         ] {
@@ -584,6 +584,16 @@ mod tests {
             );
             assert_eq!(fault_io.values[&NV_PDISP_CHNCTL_CORE] & 0x13, 0);
         }
+        let mut both_fail_io = Regs {
+            fail_write: Some((NV_PDISP_CHNCTL_CORE, 0x0100_0013)),
+            state_stuck: true,
+            ..Regs::default()
+        };
+        assert_eq!(
+            CoreChannel::start(&mut both_fail_io, &mut vram, PUSH).err(),
+            Some(INVALID_STATE)
+        );
+        assert_eq!(both_fail_io.values[&NV_PDISP_CHNCTL_CORE] & 0x13, 0);
     }
 
     #[test]

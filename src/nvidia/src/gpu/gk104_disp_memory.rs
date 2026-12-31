@@ -301,6 +301,13 @@ pub trait VramWriter {
     /// Writes `bytes` (non-empty, a multiple of four) at 4-byte-aligned VRAM `address`.
     fn put(&mut self, address: u64, bytes: &[u8]) -> Result<(), NvStatus>;
 
+    /// Drains any buffered/write-combined CPU writes so subsequent `PRAMIN`
+    /// readbacks or display scanout observe them. Callers using write-combined
+    /// BAR1 mappings should call `flush` before triggering scanout/page flips.
+    fn flush(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
     /// Reads the word at VRAM `address` (e.g. reading back display notifier words).
     fn get32(&mut self, _address: u64) -> Result<u32, NvStatus> {
         Err(INVALID_ARGUMENT)
@@ -415,6 +422,10 @@ pub trait VramWriter {
 /// its start.
 pub trait WcWindow {
     fn write_wc(&mut self, offset: u64, bytes: &[u8]) -> Result<(), NvStatus>;
+
+    /// Drains CPU write-combining buffers / posts prior `write_wc` writes to
+    /// VRAM (e.g., `sfence` / BAR0 flush) before `PRAMIN` readback or scanout.
+    fn flush_wc(&mut self) -> Result<(), NvStatus>;
 }
 
 /// VRAM `[base, base + len)` as the write-combined BAR1 mapping `writer` shows it.
@@ -429,10 +440,18 @@ pub struct WcRegion<W: WcWindow> {
 /// verified identity address space is bound), so every write checks hardware
 /// first and falls back to the `PRAMIN` window otherwise. Instance blocks and
 /// the push buffer always use `PRAMIN`.
+///
+/// Caller contract: the caller must serialize any changes to `NV_PBUS_BAR1_BLOCK`
+/// across `put()` (checking `bar1_is_identity()` + `write_wc()`) and `flush()`,
+/// and invoke [`VramWriter::flush`] before display scanout or page flips (since
+/// `CoreChannel::kick`'s `UFLUSH_FB_FLUSH` only guarantees `PRAMIN` pushbuffer
+/// ordering). [`VramWriter::get32`] flushes any pending WC writes automatically
+/// before reading back through `PRAMIN`.
 pub struct FastMemory<R: RegisterIo, W: WcWindow> {
     window: PraminMemory<R>,
     wc: Option<WcRegion<W>>,
     wc_bytes: u64,
+    wc_dirty: bool,
     /// `BAR1_BLOCK` value of a bound address space that maps the display range
     /// one to one (e.g. a compute BAR1 page-table identity mapping), if any.
     identity_block: Option<u32>,
@@ -448,6 +467,7 @@ impl<R: RegisterIo, W: WcWindow> FastMemory<R, W> {
             window,
             wc,
             wc_bytes: 0,
+            wc_dirty: false,
             identity_block,
         }
     }
@@ -483,23 +503,41 @@ impl<R: RegisterIo, W: WcWindow> FastMemory<R, W> {
 }
 
 impl<R: RegisterIo, W: WcWindow> VramWriter for FastMemory<R, W> {
+    fn flush(&mut self) -> Result<(), NvStatus> {
+        if self.wc_dirty {
+            if let Some(wc) = self.wc.as_mut() {
+                wc.writer.flush_wc()?;
+            }
+            self.wc_dirty = false;
+        }
+        Ok(())
+    }
+
     fn get32(&mut self, address: u64) -> Result<u32, NvStatus> {
+        self.flush()?;
         self.window.read32(address)
     }
 
     fn put(&mut self, address: u64, bytes: &[u8]) -> Result<(), NvStatus> {
-        if bytes.is_empty() || (bytes.len() & 3) != 0 || (address & 3) != 0 {
+        let end = address
+            .checked_add(bytes.len() as u64)
+            .ok_or(INVALID_ARGUMENT)?;
+        if bytes.is_empty()
+            || (bytes.len() & 3) != 0
+            || (address & 3) != 0
+            || end > VRAM_40BIT_LIMIT
+        {
             return Err(INVALID_ARGUMENT);
         }
         let inside = |wc: &WcRegion<W>| {
             let wc_end = wc.base.checked_add(wc.len)?;
-            let end = address.checked_add(bytes.len() as u64)?;
             Some(address >= wc.base && end <= wc_end)
         };
         if self.wc.as_ref().and_then(inside) == Some(true) && self.bar1_is_identity() {
             if let Some(wc) = self.wc.as_mut() {
                 wc.writer.write_wc(address - wc.base, bytes)?;
                 self.wc_bytes = self.wc_bytes.saturating_add(bytes.len() as u64);
+                self.wc_dirty = true;
                 return Ok(());
             }
         }
@@ -860,13 +898,25 @@ mod tests {
 
     /// A BAR1 mapping of VRAM from `base`, kept where the test can see it.
     #[derive(Clone, Default)]
-    struct Mirror(Rc<RefCell<Vec<u8>>>);
+    struct Mirror {
+        data: Rc<RefCell<Vec<u8>>>,
+        flushes: Rc<RefCell<usize>>,
+        fail_flush: Rc<RefCell<bool>>,
+    }
 
     impl WcWindow for Mirror {
         fn write_wc(&mut self, offset: u64, bytes: &[u8]) -> Result<(), NvStatus> {
-            let mut data = self.0.borrow_mut();
+            let mut data = self.data.borrow_mut();
             let at = offset as usize;
             data[at..at + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn flush_wc(&mut self) -> Result<(), NvStatus> {
+            if *self.fail_flush.borrow() {
+                return Err(INVALID_STATE);
+            }
+            *self.flushes.borrow_mut() += 1;
             Ok(())
         }
     }
@@ -875,7 +925,7 @@ mod tests {
     const MIRROR_LEN: u64 = 0x20_0000;
 
     fn fast<'a>(card: &'a mut Card, mirror: &Mirror) -> FastMemory<&'a mut Card, Mirror> {
-        mirror.0.borrow_mut().resize(MIRROR_LEN as usize, 0);
+        mirror.data.borrow_mut().resize(MIRROR_LEN as usize, 0);
         FastMemory::new(
             PraminMemory::new(card),
             Some(WcRegion {
@@ -942,7 +992,7 @@ mod tests {
         ] {
             let (mut card, mirror) = (Card::default(), Mirror::default());
             card.block = block;
-            mirror.0.borrow_mut().resize(MIRROR_LEN as usize, 0);
+            mirror.data.borrow_mut().resize(MIRROR_LEN as usize, 0);
             let mut memory = FastMemory::new(
                 PraminMemory::new(&mut card),
                 Some(WcRegion {
@@ -990,7 +1040,7 @@ mod tests {
         memory.blit(&layout, &source, 320, band(2, 2)).unwrap();
         assert_eq!(memory.wc_bytes(), 2 * 320);
 
-        let mirrored = mirror.0.borrow();
+        let mirrored = mirror.data.borrow();
         for y in 0..4u64 {
             for x in 0..80u64 {
                 let want = (y << 16 | x) as u32;
@@ -1048,5 +1098,59 @@ mod tests {
         memory.put(MIRROR_BASE + 8, &[7, 0, 0, 0]).unwrap();
         assert_eq!(memory.wc_bytes(), 0);
         assert_eq!(card.vram[&(MIRROR_BASE + 8)], 7);
+    }
+
+    #[test]
+    fn fast_memory_flushes_wc_before_get32_and_enforces_40bit_ceiling() {
+        let mirror = Mirror::default();
+        let mut card = Card::default();
+        card.vram.insert(MIRROR_BASE, 0x1234_5678);
+        let mut memory = fast(&mut card, &mirror);
+
+        // Reading without any WC writes does not invoke flush_wc.
+        assert_eq!(memory.get32(MIRROR_BASE), Ok(0x1234_5678));
+        assert_eq!(*mirror.flushes.borrow(), 0);
+
+        // After a WC write, get32() flushes WC before PRAMIN readback, and a
+        // second get32() does not redundantly flush.
+        memory.put(MIRROR_BASE, &[1, 0, 0, 0]).unwrap();
+        assert_eq!(*mirror.flushes.borrow(), 0);
+        assert_eq!(memory.get32(MIRROR_BASE), Ok(0x1234_5678));
+        assert_eq!(*mirror.flushes.borrow(), 1);
+        assert_eq!(memory.get32(MIRROR_BASE), Ok(0x1234_5678));
+        assert_eq!(*mirror.flushes.borrow(), 1);
+
+        // Explicit flush() drains pending WC writes and preserves dirty state on error.
+        memory.put(MIRROR_BASE + 4, &[2, 0, 0, 0]).unwrap();
+        *mirror.fail_flush.borrow_mut() = true;
+        assert_eq!(memory.flush(), Err(INVALID_STATE));
+        *mirror.fail_flush.borrow_mut() = false;
+        assert_eq!(memory.flush(), Ok(()));
+        assert_eq!(*mirror.flushes.borrow(), 2);
+
+        // 40-bit VRAM ceiling is enforced on the WC path too.
+        let high_mirror = Mirror::default();
+        high_mirror.data.borrow_mut().resize(16, 0);
+        let mut high_card = Card::default();
+        let mut high_mem = FastMemory::new(
+            PraminMemory::new(&mut high_card),
+            Some(WcRegion {
+                base: VRAM_40BIT_LIMIT - 8,
+                len: 16,
+                writer: high_mirror,
+            }),
+            None,
+        );
+        assert_eq!(high_mem.put(VRAM_40BIT_LIMIT - 4, &[1, 0, 0, 0]), Ok(()));
+        assert_eq!(high_mem.wc_bytes(), 4);
+        assert_eq!(
+            high_mem.put(VRAM_40BIT_LIMIT - 4, &[1, 0, 0, 0, 2, 0, 0, 0]),
+            Err(INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            high_mem.put(VRAM_40BIT_LIMIT, &[3, 0, 0, 0]),
+            Err(INVALID_ARGUMENT)
+        );
+        assert_eq!(high_mem.wc_bytes(), 4);
     }
 }
