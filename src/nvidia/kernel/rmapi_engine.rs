@@ -10131,12 +10131,12 @@ impl LiveEngine {
                 .ok()
                 .filter(|&v| !is_pri_fault_word(v));
             let hw_gr_stuck = self.is_hw_gr0_stuck();
-            let fecs_belongs_to_faulting =
-                fecs_ctx
-                    .zip(is_faulting_context)
-                    .is_some_and(|(ctx, pred)| {
-                        (ctx & 0x8000_0000) != 0 && pred(u64::from(ctx & 0x0fff_ffff) << 12)
-                    });
+            let fecs_is_faulting = |ctx: u32| {
+                (ctx & 0x8000_0000) != 0
+                    && is_faulting_context
+                        .is_some_and(|pred| pred(u64::from(ctx & 0x0fff_ffff) << 12))
+            };
+            let fecs_belongs_to_faulting = fecs_ctx.is_some_and(fecs_is_faulting);
             // In shared mode, an unacknowledged PGRAPH exception blocks reset unless GR0 is
             // already physically stuck on the dying TSG's own context (and capture is not vetoed);
             // the exception itself is acknowledged only after GR0 reset succeeds, so an unsupported
@@ -10180,15 +10180,16 @@ impl LiveEngine {
             let cur_ctx_owned = !is_pri_fault_word(cur_ctx)
                 && (allow_shared_gr_reset
                     || (cur_ctx & 0x8000_0000) == 0
-                    || is_faulting_context
-                        .is_some_and(|pred| pred(u64::from(cur_ctx & 0x0fff_ffff) << 12)));
-            let fecs_cleared =
-                cur_ctx_owned && self.write32(0x40_9b00, cur_ctx & 0x7fff_ffff).is_ok();
-            // Never run the force-all PGRAPH clear while capture is vetoed or if another client's
-            // context unexpectedly appeared on FECS. Report recovery as failed.
-            let pgraph_cleared = cur_ctx_owned
-                && !self.rc_shared_gr_capture_vetoed
-                && self.rc_clear_pgraph_exceptions();
+                    || fecs_is_faulting(cur_ctx));
+            if !cur_ctx_owned {
+                let _ = self.restore_runlist_after_rc(0, orig_disabled);
+                return false;
+            }
+            let fecs_cleared = self.write32(0x40_9b00, cur_ctx & 0x7fff_ffff).is_ok();
+            // Never run the force-all PGRAPH clear while capture is vetoed: it would erase the
+            // uncaptured exception evidence the veto preserves. Report recovery as failed.
+            let pgraph_cleared =
+                !self.rc_shared_gr_capture_vetoed && self.rc_clear_pgraph_exceptions();
             let rl_ok = self.finish_pascal_rc_runlist(0, orig_disabled);
             return fecs_cleared && pgraph_cleared && rl_ok;
         }
@@ -45593,7 +45594,7 @@ mod tests {
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
         assert!(
             mock.with(|m| m.reg_writes.contains(&(0x40_0100, 0x0020_0000))),
-            "dying TSG's own PGRAPH exception must be acknowledged before shared GR0 reset"
+            "dying TSG's own PGRAPH exception must be acknowledged after shared GR0 reset succeeds"
         );
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
 
@@ -45970,11 +45971,18 @@ mod tests {
         });
         assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
         assert!(
-            !mock.with(|m| m
-                .reg_writes
-                .iter()
-                .any(|&(off, _)| off == 0x40_9b00 || off == 0x40_0100)),
-            "must not clear FECS or PGRAPH_INTR when post-reset FECS holds another client's ctx"
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| {
+                matches!(
+                    off,
+                    0x40_9b00
+                        | 0x40_0100
+                        | 0x2a30
+                        | 0x262c
+                        | MMU_INVALIDATE_REG
+                        | RUNLIST_PREEMPT_REG
+                )
+            })),
+            "must not touch FECS, PGRAPH_INTR, MMU, or runlist-0 preempt when post-reset FECS holds another client's ctx"
         );
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
 
