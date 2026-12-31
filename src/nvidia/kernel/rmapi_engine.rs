@@ -14,7 +14,8 @@ use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gp100_cold_post;
 use nv_rs_core::gpu::gp100_pfifo_intr::{
-    enable_pfifo_interrupts, rearm_mmu_fault, restore_pfifo_interrupts, PfifoInterrupts,
+    enable_pfifo_interrupts, rearm_mmu_fault, restore_pfifo_interrupts, PfifoEnable,
+    PfifoInterrupts,
 };
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
@@ -3144,7 +3145,10 @@ pub struct LiveEngine {
     pub bound_irq_gen: u64,
     /// Slot index in `LIVE_IRQ_CONTEXTS` (`0..MAX_LIVE_GPUS`), or `u8::MAX` for standalone test engines.
     irq_ctx_slot: u8,
-    /// `pfifo_intr` holds the GP100 interrupt sources from before this activation enabled them.
+    /// `pfifo_intr` holds the GP100 interrupt sources from before they were enabled. The record
+    /// stays (`pfifo_saved` set) until a restoration writes it back successfully: a failed
+    /// write-back keeps it, so the next activation restores instead of saving the half-restored
+    /// registers as the original state.
     pfifo_saved: bool,
     pfifo_intr: PfifoInterrupts,
     /// Monotonic activation generation bumped on every `activate` / `deactivate` so
@@ -4186,25 +4190,60 @@ impl LiveEngine {
     /// masked. Its boot path does not run the FIFO load that does it on a GV100. Only the interrupt service of a cold
     /// IRQ owner needs them.
     fn enable_gp100_pfifo_sources(&mut self) {
-        if self.pfifo_saved
-            || cfg!(nv_rs_edu_guest)
+        if cfg!(nv_rs_edu_guest)
             || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100))
             || lookup_cold_irq_handle(self.pci).0.is_null()
         {
             return;
         }
-        self.pfifo_saved =
-            enable_pfifo_interrupts(&mut PciCheckedIo(self.pci), &mut self.pfifo_intr).is_ok();
-        if !self.pfifo_saved {
-            // SAFETY: `self.pci` is live while the engine is active.
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+        if self.pfifo_saved {
+            // A previous restoration is not confirmed: the saved words still describe the
+            // hardware. Put them back before anything else touches these registers, and do not
+            // enable over a half-restored state.
+            if !self.restore_gp100_pfifo_sources() {
+                // SAFETY: `self.pci` is live while the engine is active.
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+                return;
+            }
+        }
+        match enable_pfifo_interrupts(&mut PciCheckedIo(self.pci), &mut self.pfifo_intr) {
+            PfifoEnable::Enabled => self.pfifo_saved = true,
+            PfifoEnable::Clean => {
+                // SAFETY: `self.pci` is live while the engine is active.
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+            }
+            PfifoEnable::Retained => {
+                // The rollback failed: the saved words are the only record of the original
+                // state. Keep the record so the next restoration puts them back before
+                // anything else writes these registers.
+                self.pfifo_saved = true;
+                // SAFETY: `self.pci` is live while the engine is active.
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+            }
         }
     }
 
     /// Gives the sources of [`Self::enable_gp100_pfifo_sources`] their old values back. The interrupt is off.
-    fn restore_gp100_pfifo_sources(&mut self) {
-        if core::mem::take(&mut self.pfifo_saved) && !self.pci.is_null() && !pci_is_removed(self.pci) {
-            let _ = restore_pfifo_interrupts(&mut PciCheckedIo(self.pci), &self.pfifo_intr);
+    /// The record stays (`pfifo_saved` set) until the write-back succeeds: a failure keeps it for
+    /// the next attempt and reports `false`, so retirement does not report a clean teardown and
+    /// the next activation restores instead of saving the half-restored registers as the
+    /// original state.
+    fn restore_gp100_pfifo_sources(&mut self) -> bool {
+        if !self.pfifo_saved {
+            return true;
+        }
+        if self.pci.is_null() || pci_is_removed(self.pci) {
+            // The device is gone: there is nothing to write the words back to.
+            self.pfifo_saved = false;
+            return true;
+        }
+        // SAFETY: `self.pci` is live while the engine is active.
+        match restore_pfifo_interrupts(&mut PciCheckedIo(self.pci), &self.pfifo_intr) {
+            Ok(()) => {
+                self.pfifo_saved = false;
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -9475,7 +9514,9 @@ impl LiveEngine {
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.store_quarantined_hub_fault(None);
         self.pgraph_fifo_restore_pending = false;
-        self.pfifo_saved = false;
+        // `pfifo_saved` is not cleared here: it stays set only while a restoration is pending
+        // (the write-back failed), and the record must survive into the next activation, which
+        // restores before it enables. A confirmed restoration has already cleared it.
         if let Some(irq) = self.live_irq_ctx() {
             irq.pgraph_fifo_restore_pending
                 .store(false, Ordering::Release);
@@ -13181,7 +13222,7 @@ impl LiveEngine {
             self.pci = core::ptr::null_mut();
             return (false, stopped_fault_ring);
         }
-        self.restore_gp100_pfifo_sources();
+        let pfifo_restore_clean = self.restore_gp100_pfifo_sources();
         // Keep `bound_irq_handle` intact across deactivate/reactivate: `irq_adapter`
         // keeps `owner->context` bound to this `LiveEngine` slot and returns `-EBUSY`
         // on a second `nv_rs_irq_bind()` for the same handle (`arm_pgraph_irq` compares
@@ -13300,7 +13341,8 @@ impl LiveEngine {
             && gv100_bar1_clean
             && bar2_method_bufs_clean
             && fault_ring_clean
-            && !gp104_bar1_limit_pending;
+            && !gp104_bar1_limit_pending
+            && pfifo_restore_clean;
         self.pt_quiescence_unconfirmed = !pt_clean || !hw_clean;
         if self.pt_quiescence_unconfirmed {
             if !self.pci.is_null() {
