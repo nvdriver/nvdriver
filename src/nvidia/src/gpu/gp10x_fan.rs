@@ -149,7 +149,13 @@ fn dcb_gpio_entries(rom: &[u8]) -> Result<&[[u8; 5]], FanRefusal> {
         .get(dcb_off..dcb_off.saturating_add(12))
         .filter(|_| dcb_off != 0)
         .ok_or(FanRefusal::DcbGpio)?;
-    if dcb_hdr[0] != 0x41 || dcb_hdr[1] < 12 || !idx::eq(&dcb_hdr[6..10], &[0xcb, 0xbd, 0xdc, 0x4e])
+    let dcb_hdr_len = usize::from(dcb_hdr[1]);
+    if dcb_hdr[0] != 0x41
+        || dcb_hdr_len < 12
+        || rom
+            .get(dcb_off..dcb_off.saturating_add(dcb_hdr_len))
+            .is_none()
+        || !idx::eq(&dcb_hdr[6..10], &[0xcb, 0xbd, 0xdc, 0x4e])
     {
         return Err(FanRefusal::DcbGpio);
     }
@@ -229,7 +235,38 @@ impl FanTables {
 
         let cooler = Self::parse_cooler(rom, cooler_tbl, pwm_cfg0 & PWM_PERIOD_MASK, therm_ref)?;
         let policy = Self::parse_policy(policy_tbl)?;
+        // Policy curve endpoints must stay within the bound cooler's hardware PWM and RPM bounds.
+        if policy.pwm_low_pct < cooler.pwm_min_pct
+            || policy.pwm_high_pct > cooler.pwm_max_pct
+            || policy.rpm_low < cooler.rpm_min
+            || policy.rpm_high > cooler.rpm_max
+        {
+            return Err(FanRefusal::PolicyEntry);
+        }
         Ok(Self { cooler, policy })
+    }
+
+    fn parse_table_body(
+        table: &[u8],
+        expected_ver: u8,
+        expected_hdr: usize,
+        expected_entry: usize,
+    ) -> Result<&[u8], FanRefusal> {
+        let &[ver, hdr_size, entry_size, count, ..] = table else {
+            return Err(FanRefusal::BitOrTableHeader);
+        };
+        if ver != expected_ver
+            || usize::from(hdr_size) != expected_hdr
+            || usize::from(entry_size) != expected_entry
+            || count == 0
+            || count > 32
+        {
+            return Err(FanRefusal::BitOrTableHeader);
+        }
+        let body_end = expected_hdr + usize::from(count) * expected_entry;
+        table
+            .get(expected_hdr..body_end)
+            .ok_or(FanRefusal::BitOrTableHeader)
     }
 
     fn parse_cooler(
@@ -238,20 +275,12 @@ impl FanTables {
         pwm_period: u32,
         therm_ref: u32,
     ) -> Result<CoolerEntry, FanRefusal> {
-        let &[VBIOS_COOLER_VERSION, hdr_size, entry_size, count, ..] = table else {
-            return Err(FanRefusal::BitOrTableHeader);
-        };
-        if usize::from(hdr_size) != VBIOS_COOLER_HEADER_BYTES
-            || usize::from(entry_size) != VBIOS_COOLER_ENTRY_BYTES
-            || count == 0
-            || count > 32
-        {
-            return Err(FanRefusal::BitOrTableHeader);
-        }
-        let body_end = VBIOS_COOLER_HEADER_BYTES + usize::from(count) * VBIOS_COOLER_ENTRY_BYTES;
-        let body = table
-            .get(VBIOS_COOLER_HEADER_BYTES..body_end)
-            .ok_or(FanRefusal::BitOrTableHeader)?;
+        let body = Self::parse_table_body(
+            table,
+            VBIOS_COOLER_VERSION,
+            VBIOS_COOLER_HEADER_BYTES,
+            VBIOS_COOLER_ENTRY_BYTES,
+        )?;
         let rows = body.as_chunks::<VBIOS_COOLER_ENTRY_BYTES>().0;
         let row = &rows[0];
         if row[0] != COOLER_TYPE_ACTIVE_PWM_TACH_CORR
@@ -334,21 +363,12 @@ impl FanTables {
     }
 
     fn parse_policy(table: &[u8]) -> Result<PolicyEntry, FanRefusal> {
-        let &[VBIOS_POLICY_VERSION, hdr_size, entry_size, count, hdr_extra, ..] = table else {
-            return Err(FanRefusal::BitOrTableHeader);
-        };
-        if usize::from(hdr_size) != VBIOS_POLICY_HEADER_BYTES
-            || usize::from(entry_size) != VBIOS_POLICY_ENTRY_BYTES
-            || count == 0
-            || count > 32
-            || hdr_extra != 0
-        {
-            return Err(FanRefusal::BitOrTableHeader);
-        }
-        let body_end = VBIOS_POLICY_HEADER_BYTES + usize::from(count) * VBIOS_POLICY_ENTRY_BYTES;
-        let body = table
-            .get(VBIOS_POLICY_HEADER_BYTES..body_end)
-            .ok_or(FanRefusal::BitOrTableHeader)?;
+        let body = Self::parse_table_body(
+            table,
+            VBIOS_POLICY_VERSION,
+            VBIOS_POLICY_HEADER_BYTES,
+            VBIOS_POLICY_ENTRY_BYTES,
+        )?;
         let rows = body.as_chunks::<VBIOS_POLICY_ENTRY_BYTES>().0;
         let row = &rows[0];
         if row[0] != POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM
@@ -1105,5 +1125,54 @@ mod tests {
         tables.serialize_cooler(&mut cooler).unwrap();
         assert_eq!(idx::u32(&cooler, COOLER_HEADER_BYTES + 0x20), 0);
         assert_eq!(idx::u32(&cooler, COOLER_HEADER_BYTES + 0x28), 0);
+
+        // Policy endpoint exceeding cooler RPM maximum (cooler max 3000 < policy high 3700) refuses cleanly.
+        let mut lower_rpm_cooler = OUR_VBIOS_COOLER_TABLE;
+        lower_rpm_cooler[4 + 0x10..4 + 0x12].copy_from_slice(&3000u16.to_le_bytes());
+        let rom_rpm_mismatch = build_synthetic_rom(
+            &lower_rpm_cooler,
+            &OUR_VBIOS_POLICY_TABLE,
+            &OUR_GPIO_ENTRIES,
+        );
+        assert_eq!(
+            FanTables::from_rom(
+                &rom_rpm_mismatch,
+                PCI_ID_GTX_1080_TI,
+                EXPECTED_PWM_CONFIG,
+                EXPECTED_THERM_REF
+            ),
+            Err(FanRefusal::PolicyEntry)
+        );
+
+        // DCB header whose declared length extends past EOF refuses cleanly with DcbGpio.
+        let mut trunc_dcb_rom = base_rom.clone();
+        let eof_dcb_off = trunc_dcb_rom.len() - 12;
+        trunc_dcb_rom[0x36..0x38].copy_from_slice(&(eof_dcb_off as u16).to_le_bytes());
+        let dcb_prefix = [
+            0x41, 0x23, 0x00, 0x00, 0x00, 0x00, 0xcb, 0xbd, 0xdc, 0x4e, 0xc0, 0x00,
+        ];
+        trunc_dcb_rom[eof_dcb_off..eof_dcb_off + 12].copy_from_slice(&dcb_prefix);
+        assert_eq!(
+            FanTables::from_rom(
+                &trunc_dcb_rom,
+                PCI_ID_GTX_1080_TI,
+                EXPECTED_PWM_CONFIG,
+                EXPECTED_THERM_REF
+            ),
+            Err(FanRefusal::DcbGpio)
+        );
+
+        // Undersized/oversized serializer buffers return INVALID_ARGUMENT without mutating bytes.
+        let mut short_buf = [0xa5u8; 8];
+        assert_eq!(
+            tables.serialize_cooler(&mut short_buf),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(short_buf, [0xa5u8; 8]);
+        assert_eq!(
+            tables.serialize_policy(&mut short_buf),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(short_buf, [0xa5u8; 8]);
     }
 }
