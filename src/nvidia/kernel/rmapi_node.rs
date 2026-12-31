@@ -20579,6 +20579,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
                 return EINVAL;
             }
             (&*node).r580_ce_caps_v1_for_file(file_owner, owner, top_slice).then_some(table)
+        } else if let Some(table) = Node::msenc_caps_v1_r620_nested(top_slice, params_slice) {
+            if node.is_null() {
+                return 2;
+            }
+            if !valid(node) {
+                return EINVAL;
+            }
+            ((&*node).userspace_from_r620_for(file_owner, owner)
+                && crate::gsp_route::is_gsp_device_for(owner, top_slice))
+                .then_some(table)
         } else {
             Node::nested_plan(top_slice, params_slice)
         };
