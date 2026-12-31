@@ -130,22 +130,30 @@ fn detach_changed_heads<I: RegisterIo>(
     stage: u8,
     steps: &mut impl SupervisorSteps<I>,
     result: &mut Result<(), NvStatus>,
-) {
+) -> [bool; HEADS as usize] {
+    let mut failed = [false; HEADS as usize];
     for head in 0..HEADS {
         if (changes[usize::from(head)] & HEAD_OUTPUT_CHANGE) != 0 {
-            record_err(result, steps.detach(io, head, stage));
+            let res = steps.detach(io, head, stage);
+            if res.is_err() {
+                failed[usize::from(head)] = true;
+            }
+            record_err(result, res);
         }
     }
+    failed
 }
 
 fn for_changed_heads<I: RegisterIo>(
     io: &mut I,
     changes: &[u32; HEADS as usize],
+    skip: &[bool; HEADS as usize],
     result: &mut Result<(), NvStatus>,
     mut f: impl FnMut(&mut I, u8, u32) -> Result<(), NvStatus>,
 ) {
     for head in 0..HEADS {
-        if (changes[usize::from(head)] & HEAD_OUTPUT_CHANGE) != 0 {
+        let idx = usize::from(head);
+        if !skip[idx] && (changes[idx] & HEAD_OUTPUT_CHANGE) != 0 {
             match assembled_pixel_khz(io, head) {
                 Ok(khz) => record_err(result, f(io, head, khz)),
                 Err(err) => record_err(result, Err(err)),
@@ -184,23 +192,34 @@ pub fn run_supervisor<I: RegisterIo>(
     // `nouveau` handles one stop per pass, lowest first.
     if result.is_ok() {
         if (pending & irq_regs::SV_INTR_SV1) != 0 {
-            detach_changed_heads(io, &changes, 1, steps, &mut result);
+            let _ = detach_changed_heads(io, &changes, 1, steps, &mut result);
         } else if (pending & irq_regs::SV_INTR_SV2) != 0 {
-            detach_changed_heads(io, &changes, 2, steps, &mut result);
+            let mut head_failed = detach_changed_heads(io, &changes, 2, steps, &mut result);
             for head in 0..HEADS {
-                if (changes[usize::from(head)] & HEAD_CLOCK_CHANGE) != 0 {
+                let idx = usize::from(head);
+                if !head_failed[idx] && (changes[idx] & HEAD_CLOCK_CHANGE) != 0 {
                     match assembled_pixel_khz(io, head) {
                         Ok(0) => {}
-                        Ok(khz) => record_err(&mut result, steps.set_pixel_clock(io, head, khz)),
-                        Err(err) => record_err(&mut result, Err(err)),
+                        Ok(khz) => {
+                            let res = steps.set_pixel_clock(io, head, khz);
+                            if res.is_err() {
+                                head_failed[idx] = true;
+                            }
+                            record_err(&mut result, res);
+                        }
+                        Err(err) => {
+                            head_failed[idx] = true;
+                            record_err(&mut result, Err(err));
+                        }
                     }
                 }
             }
-            for_changed_heads(io, &changes, &mut result, |io, head, khz| {
+            for_changed_heads(io, &changes, &head_failed, &mut result, |io, head, khz| {
                 steps.attach(io, head, khz)
             });
         } else if (pending & irq_regs::SV_INTR_SV3) != 0 {
-            for_changed_heads(io, &changes, &mut result, |io, head, khz| {
+            let none_failed = [false; HEADS as usize];
+            for_changed_heads(io, &changes, &none_failed, &mut result, |io, head, khz| {
                 steps.finish(io, head, khz)
             });
         }
@@ -237,16 +256,19 @@ pub fn set_sor_dp_clock(io: &mut impl RegisterIo, sor: u8) -> Result<(), NvStatu
 /// (DPCD code, e.g. `0x06`, `0x0a`, `0x14`) come from link training. Returns
 /// `None` when inputs are invalid or the link cannot carry the mode.
 pub fn dp_watermark(khz: u32, bits_per_pixel: u32, lanes: u8, link_bw: u8) -> Option<u32> {
-    const SYMBOL: u128 = 100_000;
+    const SYMBOL: u64 = 100_000;
     if khz == 0 || bits_per_pixel == 0 || !matches!(lanes, 1 | 2 | 4) || link_bw == 0 {
         return None;
     }
-    let link_kbps = u128::from(link_bw) * 27_000;
+    let link_kbps = u64::from(link_bw) * 27_000;
+    let lanes_u64 = u64::from(lanes);
+    let max_rate = link_kbps * 8 * lanes_u64;
+    let mode_rate = u64::from(khz) * u64::from(bits_per_pixel);
     // Compare before the integer division so truncation cannot hide an excess.
-    if u128::from(khz) * u128::from(bits_per_pixel) > link_kbps * 8 * u128::from(lanes) {
+    if mode_rate > max_rate {
         return None;
     }
-    let data_rate = u128::from(khz) * u128::from(bits_per_pixel) / 8 / u128::from(lanes);
+    let data_rate = mode_rate / (8 * lanes_u64);
     let ratio = data_rate * SYMBOL / link_kbps;
     let value = (SYMBOL - ratio) * 64 * ratio / SYMBOL / SYMBOL + 6;
     Some(value as u32)
@@ -276,6 +298,7 @@ mod tests {
         status: u32,
         changes: [u32; 4],
         clock_hz: u32,
+        clock_hz_head1: u32,
         sor: u32,
         writes: [(u32, u32); LOG],
         count: usize,
@@ -288,6 +311,7 @@ mod tests {
                 status: 0,
                 changes: [0; 4],
                 clock_hz: 154_000_000,
+                clock_hz_head1: 0,
                 sor: 0,
                 writes: [(0, 0); LOG],
                 count: 0,
@@ -309,6 +333,7 @@ mod tests {
                 0x0061_11d4 => self.changes[2],
                 0x0061_19d4 => self.changes[3],
                 0x0066_0450 => self.clock_hz,
+                0x0066_0750 => self.clock_hz_head1,
                 0x0066_0240 => self.sor,
                 _ => 0,
             })
@@ -336,6 +361,7 @@ mod tests {
         calls: [(u8, u8, u32); 8],
         count: usize,
         fail_detach: bool,
+        fail_clock: bool,
     }
 
     impl Steps {
@@ -355,6 +381,9 @@ mod tests {
         }
         fn set_pixel_clock(&mut self, _: &mut Mock, head: u8, khz: u32) -> Result<(), NvStatus> {
             self.push(b'c', head, khz);
+            if self.fail_clock {
+                return Err(NvStatus(0x57));
+            }
             Ok(())
         }
         fn attach(&mut self, _: &mut Mock, head: u8, khz: u32) -> Result<(), NvStatus> {
@@ -462,6 +491,17 @@ mod tests {
             &steps.calls[..steps.count],
             [(b'd', 0, 2), (b'c', 0, 154_000), (b'a', 0, 154_000)]
         );
+
+        // Distinct non-zero head 1 pixel clock pins the 0x300 head stride.
+        let mut io = Mock::new();
+        io.changes[1] = HEAD_OUTPUT_CHANGE | HEAD_CLOCK_CHANGE;
+        io.clock_hz_head1 = 148_500_000;
+        let mut steps = Steps::default();
+        assert_eq!(run_supervisor(&mut io, 0x2, &mut steps), Ok(()));
+        assert_eq!(
+            &steps.calls[..steps.count],
+            [(b'd', 1, 2), (b'c', 1, 148_500), (b'a', 1, 148_500)]
+        );
     }
 
     #[test]
@@ -491,6 +531,37 @@ mod tests {
         io.clock_hz = 0xbadf_1000;
         let mut steps = Steps::default();
         assert_eq!(run_supervisor(&mut io, 0x2, &mut steps), Err(INVALID_STATE));
+        assert_eq!(io.written(), RELEASE);
+
+        // SV2 detach failure skips dependent clock/attach on that head but still releases.
+        let mut io = Mock::new();
+        io.changes[0] = HEAD_OUTPUT_CHANGE | HEAD_CLOCK_CHANGE;
+        let mut steps = Steps {
+            fail_detach: true,
+            ..Steps::default()
+        };
+        assert_eq!(
+            run_supervisor(&mut io, 0x2, &mut steps),
+            Err(NvStatus(0x56))
+        );
+        assert_eq!(&steps.calls[..steps.count], [(b'd', 0, 2)]);
+        assert_eq!(io.written(), RELEASE);
+
+        // SV2 clock failure skips dependent attach on that head but still releases.
+        let mut io = Mock::new();
+        io.changes[0] = HEAD_OUTPUT_CHANGE | HEAD_CLOCK_CHANGE;
+        let mut steps = Steps {
+            fail_clock: true,
+            ..Steps::default()
+        };
+        assert_eq!(
+            run_supervisor(&mut io, 0x2, &mut steps),
+            Err(NvStatus(0x57))
+        );
+        assert_eq!(
+            &steps.calls[..steps.count],
+            [(b'd', 0, 2), (b'c', 0, 154_000)]
+        );
         assert_eq!(io.written(), RELEASE);
 
         // Zero pending bits is a no-op with no MMIO writes.
