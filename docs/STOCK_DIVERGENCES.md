@@ -608,6 +608,25 @@ Existing entries keep their original numbers.
 
 ---
 
+### SD-5344: `end_programs` ends the GPU work of every program on request
+
+- **Stock:** sends `NV0080_CTRL_CMD_INTERNAL_FIFO_RC_AND_PERMANENTLY_DISABLE_CHANNELS` (`0x00802008`) only for clients
+  that imported memory over IMEX (620.85.02 `imex_session_api.c`). It also bars such a client from new allocations (`bActive`), and does not check
+  whether the channels stopped.
+- **nvdriver:** root can write 1 to `/sys/kernel/debug/nvidia_rs/<bdf>/end_programs`. The same control then goes out for
+  every client with a channel except the display module's. The write returns `ETIMEDOUT` when a channel has not ended
+  1 s after GSP-RM's answer. The status is known on Turing and GA10x only; elsewhere the log counts the channels that
+  were not checked. The RM API node's lock is held throughout, so no channel is made or freed meanwhile.
+  The clients stay active: a program may make new channels afterwards.
+- **Why:** a step between the recovery of one channel and a reset of the whole GPU, for work that hangs while GSP-RM
+  still answers. GSP-RM answers success also when a channel did not stop.
+- **Stock's likely reason:** guess: stock resets the GPU when the recovery of a channel is not enough.
+- **Suspect it when:** all programs, the compositor included, lose their context at once with Xid 45, and the log has
+  `ended the programs' GPU work`. Nothing in the driver does this by itself.
+- **Code:** `src/nvidia/kernel/ga10x_objects.rs` (`end_clients`), `kernel-open/nvidia/gsp_log_adapter.c`.
+- **Evidence:** `reports/gsp-end-programs-rea`.
+- **Status:** open.
+
 ## Clocks and P0 Restore
 
 ### SD-281: the clock-domain info of GV100 and Tesla P4/P40 names no voltage/frequency points
@@ -6997,6 +7016,17 @@ Existing entries keep their original numbers.
 - **Suspect it when:** A mediated VF guest inspects `params[0]` from `0x2081_0108` expecting `0` (unlicensed) or reads accompanying license table entries inconsistent with `params[0] == 1`.
 - **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`vf_answer_license_control`, comment `stock divergence SD-5295b`).
 - **Status:** open.
+
+### SD-5325: `gp106_acr::prepare` fails closed on PRI-fault or bus-loss words in debug-fuse reads
+
+- **Stock:** In 580.178.04 GP106 ACR image preparation (`gp106_acr::prepare`, reading `hs::REG_10AC08` bit 20 to select the image and again to select its signature), the BAR0 fuse readbacks are consumed as read without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words.
+- **nvdriver:** Both `hs::REG_10AC08` reads go through `bar0_poll::read32_checked` and return `hs::Error::Provider(INVALID_STATE)` (`0x40`) on PRI-fault or bus-loss readbacks before any prepared image can escape.
+- **Why:** A PRI fault or bus loss must fail closed rather than treating bit 20 of a fault word (e.g., `0xffff_ffff` or `0xbadf_xxxx`) as a live debug-fuse assertion and selecting the debug image or signature.
+- **Stock's likely reason:** Guess: stock assumes the BAR0 register aperture is healthy during ACR image preparation and treats fuse reads as plain scalar words.
+- **Suspect it when:** `gp106_acr::prepare` returns `hs::Error::Provider(NV_ERR_INVALID_STATE)` (`0x40`) while reading `hs::REG_10AC08`.
+- **Code:** `src/nvidia/src/gpu/gp106_acr.rs` (`prepare`, comment `stock divergence SD-5325`).
+- **Status:** open.
+
 ## GSP-RM falcon requests (GMCAPI)
 
 ### SD-1818: a failed falcon request of GSP-RM stops the transport at once
@@ -7025,4 +7055,28 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** 620 counts a "GTA work queue" among the context buffers (comment at `nv_gpu_ops.c:361`).
 - **Suspect it when:** registering a channel with UVM fails with `NV_ERR_NOT_SUPPORTED` on a GPU newer than Blackwell.
 - **Code:** `src/nvidia/src/uvm/channel.rs` (`get_channel_resource_ptes`, stock divergence SD-1818b).
+- **Status:** open.
+
+## NVDEC, SEC2, and Falcon
+
+### SD-5318: `start_ls_falcon_outcome` reads `FALCON_DMACTL` before clearing `IRQMCLR`/`MAILBOX0` and classifies PRI/bus-loss reads
+
+- **Stock:** Unknown/unverified in disassembly here — stock 580.178.04's exact `FALCON_DMACTL` read position relative to `FALCON_IRQMCLR`/`FALCON_MAILBOX0` clears has not been cited from a stock binary source for this entry. Prior `nvdriver` code in `start_ls_falcon_for_arch` wrote `FALCON_IRQMCLR` and `FALCON_MAILBOX0` before reading `FALCON_DMACTL`, and did not check `SCTL`, `DMACTL`, `CPUCTL`, `IDLESTATE`, or halted `MAILBOX0` for PRI-error or bus-loss words.
+- **nvdriver:** `start_ls_falcon_outcome` reads and classifies `FALCON_DMACTL` via `read32_classify` **before** writing `FALCON_IRQMCLR` or `FALCON_MAILBOX0`. A bus-loss word (`0xffff_ffff`) fails closed immediately with `INVALID_STATE` (`0x40`) and zero register writes; an engine-local PRI error (`0xbad0_0000..=0xbadf_ffff`) returns `PreStartPriError` (skipped in batch boot, `INVALID_STATE` in single-engine start). On the halted branch, bus-loss on `MAILBOX0` also fails closed with `INVALID_STATE` while PRI-pattern firmware error codes stay `NotReady`.
+- **Why:** Prevents writing a corrupted `DMACTL` value back, mutating `IRQMCLR`/`MAILBOX0`, or starting the Falcon CPU when the engine is gated, faulted, or off the bus.
+- **Stock's likely reason:** Guess: stock assumes the target Falcon aperture is accessible and un-gated before issuing LS boot register writes.
+- **Suspect it when:** `start_ls_falcon_for_arch` or `boot_video_engines_for_arch` returns `NV_ERR_INVALID_STATE` (`0x40`) or skips an engine without issuing `IRQMCLR`/`MAILBOX0` writes on a board where `DMACTL` returns a PRI-error or bus-loss word.
+- **Code:** `src/nvidia/src/gpu/video_falcon.rs` (`read32_classify`, `probe_ls_authenticated_for_arch`, `start_ls_falcon_outcome`, comment `SD-5318`).
+- **Status:** open.
+
+## GP106 SEC2 TLB invalidation and FB flush PRI-fault rejection
+
+### SD-5341: `gp106_sec2_tlb` rejects PRI fault words and bus loss on `0x100c80` and `0x70000`
+
+- **Stock:** In 580.178.04 `_nv034591rm` / `_nv040843rm` (TLB invalidate Space/Ack polling on `NV_PFB_PRI_MMU_CTRL` `0x100c80`) and `_nv018613rm` (`NV_UFLUSH_FB_FLUSH` `0x70000` poll and post-timeout diagnostic reads, reproduced in `src/nvidia/src/gpu/gp106_sec2_tlb.rs` and verified by `tools/gp106/check.sh tlb`), raw register words are masked directly (`& 0xff0000`, `& 0x8000`, `& 3`) without checking for NVIDIA PRI error words (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus loss (`0xffff_ffff`).
+- **nvdriver:** `gp106_sec2_tlb::wait` and `gp106_sec2_tlb::framebuffer_flush` read `0x100c80` and `0x70000` through `bar0_poll::read32_checked`, failing closed immediately with `Error::Service(INVALID_STATE)` on any PRI fault word or `0xffff_ffff` bus-loss readback while preserving exact event ordering for all valid register words.
+- **Why:** On a lost PCIe link (`0xffff_ffff`) or PRI error (`0xbadf_5000`, `0xbadf_8000`), raw bit masks falsely satisfy Space (`& 0xff0000 != 0`), Ack (`& 0x8000 != 0`), or flush-idle (`& 3 == 0`) checks and report TLB invalidation / FB flush success against a dead or faulting GPU.
+- **Stock's likely reason:** Guess: stock assumes higher-level surprise-removal / Xid paths catch bus loss separately and keeps the tight MMU/UFLUSH poll loops to simple bit masks.
+- **Suspect it when:** A GP106 SEC2 TLB invalidate or FB flush unexpectedly returns `INVALID_STATE` when hardware legitimately returns a word in `0xbad0_0000..=0xbadf_ffff` or `0xffff_ffff` (not possible for valid `0x100c80` / `0x70000` status encodings).
+- **Code:** `src/nvidia/src/gpu/gp106_sec2_tlb.rs` (`wait`, `framebuffer_flush`, comment `stock divergence SD-5341`).
 - **Status:** open.

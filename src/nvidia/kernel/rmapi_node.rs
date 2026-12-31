@@ -20586,9 +20586,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
             if !valid(node) {
                 return EINVAL;
             }
-            ((&*node).userspace_from_r620_for(file_owner, owner)
-                && crate::gsp_route::is_gsp_device_for(owner, top_slice))
-                .then_some(table)
+            // The guest build has no GSP-RM GPU, nor the module that routes to it.
+            #[cfg(nv_rs_edu_guest)]
+            let gsp = false;
+            #[cfg(not(nv_rs_edu_guest))]
+            let gsp = crate::gsp_route::is_gsp_device_for(owner, top_slice);
+            ((&*node).userspace_from_r620_for(file_owner, owner) && gsp).then_some(table)
         } else {
             Node::nested_plan(top_slice, params_slice)
         };

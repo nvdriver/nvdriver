@@ -2921,6 +2921,12 @@ impl Ga10xGpu {
         family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x
     }
 
+    /// The PCI device sleeps: no register of it answers, nor does GSP-RM.
+    pub(crate) fn pci_suspended(&self) -> bool {
+        // SAFETY: `pci` is this GPU's adapter, which lives as long as the GPU is published.
+        unsafe { nv_rs_pci_is_suspended(self.pci) }
+    }
+
     pub(crate) fn turing(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).turing() }
     }
@@ -8177,7 +8183,7 @@ pub(crate) fn gsp_enabled() -> bool {
 pub extern "C" fn nv_rs_sample_channels() -> bool {
     let mut any = false;
     each_active(|g| {
-        let asleep = unsafe { nv_rs_pci_is_suspended(g.pci) };
+        let asleep = g.pci_suspended();
         any |= crate::ga10x_objects::sample_channels(g, asleep);
     });
     any
@@ -8189,7 +8195,7 @@ pub(crate) fn for_each_awake(f: impl Fn(u32)) {
     // A free slot keeps the id of its last GPU, which may be in another one now.
     for s in SLOTS.iter().filter(|s| s.state.load(Ordering::Acquire) == ACTIVE) {
         let gpu = s.gpu_id.load(Ordering::Relaxed);
-        if get(gpu).is_some_and(|g| !unsafe { nv_rs_pci_is_suspended(g.pci) }) {
+        if get(gpu).is_some_and(|g| !g.pci_suspended()) {
             f(gpu);
         }
     }
