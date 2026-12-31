@@ -32,7 +32,7 @@ Seven kills total:
 Result: **0 faults — no Xid of any kind, 0 wrong words, every new context came up clean.
 fails=0 of 7.**
 
-## Two-card BAR assignment: 40-bit guest physical width worked where 39 bits did not (#5085 scenario)
+## Two-card BAR assignment: 39-bit failed and 40-bit succeeded in this configuration (#5085 scenario)
 
 Two V100-PCIE-16GB behind an x3130-class PCIe switch:
 
