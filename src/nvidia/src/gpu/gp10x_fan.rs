@@ -369,6 +369,9 @@ impl FanTables {
             VBIOS_POLICY_HEADER_BYTES,
             VBIOS_POLICY_ENTRY_BYTES,
         )?;
+        if table[4] != 0 {
+            return Err(FanRefusal::BitOrTableHeader);
+        }
         let rows = body.as_chunks::<VBIOS_POLICY_ENTRY_BYTES>().0;
         let row = &rows[0];
         if row[0] != POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM
