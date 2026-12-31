@@ -70,12 +70,31 @@ pub enum Error {
     },
 }
 
+const SURFACE_ALIGNED_BYTES: u64 = (SURFACE_BYTES as u64).div_ceil(PAGE) * PAGE;
+
+fn valid_range_40bit(start: u64, len: u64) -> Option<u64> {
+    if start & (PAGE - 1) != 0 || len == 0 {
+        return None;
+    }
+    let end = start.checked_add(len)?;
+    if start >> 40 != 0 || (end - 1) >> 40 != 0 {
+        return None;
+    }
+    Some(end)
+}
+
 fn valid_inputs(inputs: &pmu_ls_start::Inputs) -> bool {
-    inputs.surface_bytes == SURFACE_BYTES
-        && inputs.instance_address & (PAGE - 1) == 0
-        && inputs.instance_address >> 40 == 0
-        && inputs.surface_address & (PAGE - 1) == 0
-        && inputs.surface_address >> 40 == 0
+    if inputs.surface_bytes != SURFACE_BYTES {
+        return false;
+    }
+    let Some(inst_end) = valid_range_40bit(inputs.instance_address, INSTANCE_BYTES) else {
+        return false;
+    };
+    let Some(surf_end) = valid_range_40bit(inputs.surface_address, SURFACE_ALIGNED_BYTES) else {
+        return false;
+    };
+    // Instance block and PMU surface ranges must be disjoint.
+    inst_end <= inputs.surface_address || surf_end <= inputs.instance_address
 }
 
 /// Start a signed GP107 PMU on the caller's framebuffer and take a real INIT
@@ -267,9 +286,22 @@ mod tests {
         assert_eq!(model.register(pmu_fbq::MSGQ_TAIL), 0);
     }
 
+    const SENTINEL_LOAD_ERR: NvStatus = NvStatus(0x55);
+
     struct StartStub {
         fbq: Model,
-        load_err: NvStatus,
+        load_err: Option<NvStatus>,
+        load_calls: usize,
+    }
+
+    impl StartStub {
+        fn new(fbq: Model, load_err: Option<NvStatus>) -> Self {
+            Self {
+                fbq,
+                load_err,
+                load_calls: 0,
+            }
+        }
     }
 
     impl pmu_fbq::Io for StartStub {
@@ -315,11 +347,24 @@ mod tests {
 
     impl pmu_ls_start::Io for StartStub {
         type Timeout = ();
-        fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
-            Err(self.load_err)
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(match offset {
+                pmu_ls_start::ENGINE_RESET_STATUS => 1 << 4,
+                pmu_ls_start::BIND_DONE => 1,
+                pmu_ls_start::HWCFG => 0x100 << 9,
+                _ => 0,
+            })
         }
         fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(())
         }
         fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
             Ok(())
@@ -332,10 +377,18 @@ mod tests {
             Ok(NvStatus::OK)
         }
         fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(())
         }
         fn feature_state(&mut self, _feature: u32, _engine: u32) -> Result<u32, NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(0)
         }
         fn record_feature(
             &mut self,
@@ -343,40 +396,84 @@ mod tests {
             _engine: u32,
             _on: bool,
         ) -> Result<(), NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(())
         }
         fn vbios_slot_238(&mut self, _argument: u32) -> Result<u32, NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(0)
         }
         fn gcx_slot_30(&mut self) -> Result<NvStatus, NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(NvStatus::OK)
         }
         fn page_size(&mut self, _memory: pmu_ls_start::Memory) -> Result<NvStatus, NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(NvStatus::OK)
         }
         fn address_space_map(
             &mut self,
             _memory: pmu_ls_start::Memory,
         ) -> Result<Result<u64, NvStatus>, NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(Ok(SURFACE_VA))
         }
         fn instance_block_init(&mut self) -> Result<NvStatus, NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(NvStatus::OK)
         }
         fn bus_flush(&mut self) -> Result<(), NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(())
         }
         fn surface_store_address(&mut self, _address: u64) -> Result<bool, NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(true)
         }
         fn clock_frequency_khz(&mut self) -> Result<Result<u32, NvStatus>, NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(Ok(540_000))
         }
         fn fuse_slot_150(&mut self) -> Result<(NvStatus, bool), NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok((NvStatus::OK, false))
         }
         fn state_dump(&mut self) -> Result<(), NvStatus> {
-            Err(self.load_err)
+            self.load_calls += 1;
+            if let Some(err) = self.load_err {
+                return Err(err);
+            }
+            Ok(())
         }
     }
 
@@ -385,15 +482,49 @@ mod tests {
         inputs.instance_address = 0x1_0000_0000;
         inputs.surface_address = 0x1_0000_7000;
         inputs.surface_bytes = SURFACE_BYTES;
+        inputs.buffer = false;
+        inputs.gcx = false;
+        inputs.lpwr_gating = false;
+        inputs.second_surface = false;
         inputs
     }
 
+    fn ready_init_model() -> Model {
+        let mut model = Model::new(0, 1);
+        let mut init = vec![0; 0x40];
+        init[0] = 0x0f;
+        init[1] = 0x3c;
+        init[0x20..0x26].copy_from_slice(&[0x00, 0x01, 0x00, 0x02, 0x34, 0x12]);
+        model
+            .deliveries
+            .push((1, 1, vec![(pmu_fbq::MSGQ_OFFSET as usize, init)]));
+        model.checks.push(pmu_fbq::TIMEOUT.0);
+        model
+    }
+
     #[test]
-    fn start_rejects_bad_inputs_and_non_pascal_or_used_transport() {
-        let mut stub = StartStub {
-            fbq: Model::new(0, 0),
-            load_err: INVALID_STATE,
-        };
+    fn volta_failed_firmware_init_still_returns_invalid_state() {
+        let mut model = Model::new(0, 1);
+        let mut init = vec![0; 0x40];
+        init[0] = 0x0f;
+        init[1] = 0x3c;
+        init[0x26] = 4;
+        model
+            .deliveries
+            .push((1, 1, vec![(pmu_fbq::MSGQ_OFFSET as usize, init)]));
+        let mut transport = pmu_fbq::Transport::default();
+        assert!(!transport.is_pascal());
+        let gate = pmu_irq_service::Gate::running(pmu_irq_service::STATE_STARTED);
+        let mut scratch = [0; 0x18];
+        assert_eq!(
+            pmu_irq_service::service(&mut model, &mut transport, &gate, &mut scratch),
+            Err(INVALID_STATE)
+        );
+    }
+
+    #[test]
+    fn start_rejects_bad_inputs_overlapping_ranges_and_non_pascal_transport() {
+        let mut stub = StartStub::new(Model::new(0, 0), Some(SENTINEL_LOAD_ERR));
         let inputs = sample_inputs();
 
         // Non-Pascal (Volta default) transport is refused before touching IO.
@@ -402,19 +533,21 @@ mod tests {
             start(&mut stub, &inputs, &mut non_pascal, || {}),
             Err(INVALID_STATE)
         );
+        assert_eq!(stub.load_calls, 0);
 
-        // Failed transport is refused.
+        // Failed transport is refused before touching IO.
         let mut failed = pmu_fbq::Transport::for_pascal();
         failed.mark_failed();
         assert_eq!(
             start(&mut stub, &inputs, &mut failed, || {}),
             Err(INVALID_STATE)
         );
+        assert_eq!(stub.load_calls, 0);
 
-        // Misaligned surface address and bad surface size are rejected.
+        let mut t = pmu_fbq::Transport::for_pascal();
+        // Misaligned surface address, bad surface size, overlapping ranges, and 40-bit overflow.
         let mut bad_surface = inputs;
         bad_surface.surface_address |= 0x10;
-        let mut t = pmu_fbq::Transport::for_pascal();
         assert_eq!(
             start(&mut stub, &bad_surface, &mut t, || {}),
             Err(NvStatus::INVALID_ARGUMENT)
@@ -425,14 +558,61 @@ mod tests {
             start(&mut stub, &bad_bytes, &mut t, || {}),
             Err(NvStatus::INVALID_ARGUMENT)
         );
+        let mut overlapping = inputs;
+        overlapping.surface_address = overlapping.instance_address;
+        assert_eq!(
+            start(&mut stub, &overlapping, &mut t, || {}),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let mut surf_past_40bit = inputs;
+        surf_past_40bit.surface_address = (1u64 << 40) - PAGE;
+        assert_eq!(
+            start(&mut stub, &surf_past_40bit, &mut t, || {}),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let mut inst_past_40bit = inputs;
+        inst_past_40bit.instance_address = (1u64 << 40) - PAGE;
+        assert_eq!(
+            start(&mut stub, &inst_past_40bit, &mut t, || {}),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(stub.load_calls, 0);
     }
 
     #[test]
-    fn verify_runs_stop_on_init_failure_and_surfaces_stop_error() {
-        let mut stub = StartStub {
-            fbq: Model::new(0, 0),
-            load_err: INVALID_STATE,
-        };
+    fn start_and_verify_succeed_and_transition_to_init_done() {
+        let mut stub = StartStub::new(ready_init_model(), None);
+        let inputs = sample_inputs();
+        let events = core::cell::RefCell::new(vec![]);
+        let receipt = verify(
+            &mut stub,
+            &inputs,
+            || {},
+            |_, transport| {
+                events.borrow_mut().push("after_init");
+                assert!(transport.is_ready());
+                assert_eq!(
+                    transport.interrupt_entry,
+                    Some(pmu_irq_service::Gate::running(
+                        pmu_irq_service::STATE_INIT_DONE
+                    ))
+                );
+                Ok(())
+            },
+            |_, _| {
+                events.borrow_mut().push("stop");
+                Ok(())
+            },
+        )
+        .expect("verify should succeed on clean load + INIT");
+        assert_eq!(receipt.falcon_value, 0x1234);
+        assert_eq!(*events.borrow(), vec!["after_init", "stop"]);
+        assert!(stub.load_calls > 0);
+    }
+
+    #[test]
+    fn verify_runs_stop_on_init_or_after_init_failure_and_surfaces_stop_error() {
+        let mut stub = StartStub::new(Model::new(0, 0), Some(SENTINEL_LOAD_ERR));
 
         // Invalid inputs fail before calling stop.
         let mut bad = sample_inputs();
@@ -468,9 +648,25 @@ mod tests {
             res2,
             Err(Error::Stop {
                 status: pmu_fbq::TIMEOUT,
-                init_error: Some(INVALID_STATE),
+                init_error: Some(SENTINEL_LOAD_ERR),
             })
         );
+
+        // Clean start followed by after_init failure still runs stop and propagates after_init error.
+        let mut ok_stub = StartStub::new(ready_init_model(), None);
+        let mut stop_after_cb = false;
+        let res3 = verify(
+            &mut ok_stub,
+            &valid,
+            || {},
+            |_, _| Err(NvStatus(0x33)),
+            |_, _| {
+                stop_after_cb = true;
+                Ok(())
+            },
+        );
+        assert!(stop_after_cb);
+        assert_eq!(res3, Err(Error::Init(NvStatus(0x33))));
 
         // Framebuffer::place rejects end crossing the 40-bit boundary.
         let near_top = (1u64 << 40) - PAGE;

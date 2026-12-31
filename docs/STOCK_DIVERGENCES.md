@@ -6924,3 +6924,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** First open on GP104 logs repeated `NOTE_IRQ_STORM (-5)` retries while PGRAPH/FECS is gated, or emits `NOTE_PGRAPH_ARM_SKIPPED` (`0x4952_0008`) leaving `PFIFO | PGRAPH` IRQs unarmed.
 - **Code:** `src/nvidia/kernel/adapter_start.rs` (`boot_maxwell_pascal_pre_gsp_inner`, comment `stock divergence SD-5255`), `src/nvidia/kernel/rmapi_node.rs` (`arm_legacy_pgraph_irq`, `NOTE_PGRAPH_ARM_SKIPPED`), `src/nvidia/kernel/rmapi_engine.rs` (`activate_legacy_inner`, `activate_legacy_with_irq_arm`).
 - **Status:** open.
+
+### SD-5313: `pmu_irq_service::service` returns the firmware `INIT` error status directly on Pascal instead of `INVALID_STATE`
+
+- **Stock (with source):** In 580.178.04 `_nv052510rm` (`src/nvidia/src/gpu/pmu_irq_service.rs:178-186`), after acknowledging `IRQSCLR`, the message-servicing path still checks the message queue head/tail through the unbuilt queue object when `receive_init` failed (`!transport.is_ready()`), which `nvdriver` models as `Err(INVALID_STATE)`.
+- **nvdriver:** When `transport.is_pascal()` and `receive_init` recorded a non-`OK` firmware `INIT` status (`pass.init`), `pmu_irq_service::service` skips the unbuilt queue head/tail reads and returns `Err(status)` directly (preserving the `Err(...)` failure contract for every caller while surfacing firmware statuses such as `TIMEOUT`). Non-Pascal (Volta) transports keep the `Err(INVALID_STATE)` return unchanged.
+- **Why:** Allows Pascal PMU INIT verification (`gp107_pmu_init::wait_init`) to distinguish real firmware `INIT` timeouts/errors from host state-machine faults without probing an unbuilt queue.
+- **Stock's likely reason:** Guess: stock's shared `OBJFLCN` message-queue ISR always runs the post-message head/tail re-check unconditionally after servicing `BIT_MESSAGE`.
+- **Suspect it when:** A Pascal caller of `pmu_irq_service::service` expects `Err(INVALID_STATE)` instead of the specific firmware `INIT` `NvStatus` (e.g. `pmu_fbq::TIMEOUT`) when `receive_init` decodes a non-zero firmware status byte.
+- **Code:** `src/nvidia/src/gpu/pmu_irq_service.rs` (`service`, comment `stock divergence SD-5313`).
+- **Status:** open (standalone `no_std` library module; not yet wired into live Pascal kernel bring-up).

@@ -178,11 +178,16 @@ pub fn service<S: Io>(
     io.write32(IRQSCLR, pass.pending)?;
     if serviced {
         if !transport.is_ready() {
-            // Pascal startup owns the firmware INIT status. The queue was
-            // never constructed on error, so skip the head and tail reads.
-            if transport.is_pascal() && pass.init.is_some_and(|status| status != NvStatus::OK) {
-                pass.after = pending(io)?;
-                return Ok(pass);
+            // stock divergence SD-5313: stock still calls through the unbuilt
+            // message queue and returns INVALID_STATE; on Pascal startup we
+            // skip the unbuilt head/tail reads and return the firmware INIT
+            // error status directly so callers still see Err(...) with the
+            // underlying firmware status.
+            if transport.is_pascal()
+                && let Some(status) = pass.init
+                && status != NvStatus::OK
+            {
+                return Err(status);
             }
             // The original calls through the unbuilt message queue here.
             return Err(INVALID_STATE);
