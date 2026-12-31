@@ -1863,11 +1863,15 @@ impl<'a> StageOwner<'a> {
 
     /// #1803: restores the OBJBUS table baselines the opt-in provider saved
     /// during StateLoad, in reverse order, verified. The result is noted under
-    /// `NOTE_RESTORE`; the error is returned so the caller can report it, but
-    /// it never skips the PMC and bus-mask restores below (review finding F6:
-    /// one failed restore must not skip the others).
+    /// `NOTE_RESTORE` and the restore never fails the open: the provider is
+    /// opt-in and diagnostic, so a baseline that cannot be restored — a write
+    /// that errors or a read-back that does not match — is carried by the
+    /// note (the verified count, with bit 31 set) instead of turning the
+    /// teardown into an error a load failure would be. It also never skips
+    /// the PMC and bus-mask restores below (review finding F6: one failed
+    /// restore must not skip the others).
     #[cfg(not(nv_rs_edu_guest))]
-    fn restore_gv100_objbus(&self, saved: &crate::gv100_objbus_load::SavedRegs) -> Option<i32> {
+    fn restore_gv100_objbus(&self, saved: &crate::gv100_objbus_load::SavedRegs) {
         // SAFETY: `self.lease` is the live GPU lease held for this open, so
         // taking its register I/O lock is sound; the retry on the next line
         // uses the same lease after the first attempt returned an error.
@@ -1886,7 +1890,7 @@ impl<'a> StageOwner<'a> {
                         0x8000_0000,
                     )
                 };
-                return Some(-5);
+                return;
             }
         };
         let (restored, failed) = crate::gv100_objbus_load::restore_objbus(&mut guard, saved);
@@ -1896,29 +1900,21 @@ impl<'a> StageOwner<'a> {
         unsafe {
             nv_rs_bringup_note(self.pci_token, crate::gv100_objbus_load::NOTE_RESTORE, value)
         };
-        if failed || restored as usize != saved.len() {
-            Some(-5)
-        } else {
-            None
-        }
     }
 
     #[inline(never)]
     fn teardown(&mut self) -> Result<(), i32> {
         // #1803: restore the OBJBUS table baselines first — they were written
-        // last, so reverse order restores them first.
+        // last, so reverse order restores them first. The restore is noted
+        // under `NOTE_RESTORE` and never fails the open: the provider is
+        // opt-in and diagnostic, so a baseline that cannot be restored is
+        // carried by the note, not by the open's result.
         #[cfg(not(nv_rs_edu_guest))]
-        let objbus_err = match self.gv100_objbus_saved.take() {
-            Some(saved) => self.restore_gv100_objbus(&saved),
-            None => None,
-        };
-        #[cfg(nv_rs_edu_guest)]
-        let objbus_err: Option<i32> = None;
+        if let Some(saved) = self.gv100_objbus_saved.take() {
+            self.restore_gv100_objbus(&saved);
+        }
         let Some((saved, saved_bus_mask)) = self.saved_regs.take() else {
-            return match objbus_err {
-                Some(err) => Err(err),
-                None => Ok(()),
-            };
+            return Ok(());
         };
         // (Review finding F6.) The inventory is logged with the level's state,
         // as before, but its failure no longer skips the restores: both writes
@@ -1968,12 +1964,7 @@ impl<'a> StageOwner<'a> {
         if !regions_clear {
             return Err(-5);
         }
-        // #1803: the OBJBUS restore ran first and is noted on its own; report
-        // its failure only when nothing else failed.
-        match objbus_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -7444,6 +7435,41 @@ mod pm_verify_tests {
             assert!(torn_down);
             assert_eq!(result, expected);
         }
+    }
+
+    /// #1803 review (the never-fatal contract): when one saved baseline cannot
+    /// be restored — here a register whose read-back after the restore write
+    /// does not answer — the teardown still succeeds and the failure is
+    /// carried by the `NOTE_RESTORE` note (the verified count, with bit 31
+    /// set). The opt-in provider's restore is a note, not an open error.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_clock_gating_restore_that_does_not_read_back_is_noted_not_fatal() {
+        let fixture = GpuFixture::new(DevinitProgress::Fresh, 0);
+        let lease = fixture.lease();
+        let mut stages = StageOwner::new(&lease, None, 3, false, false, false, 1);
+        let mut saved = crate::gv100_objbus_load::SavedRegs::new().expect("kernel heap");
+        {
+            // SAFETY: the fixture holds a live GPU lease and serializes test access.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            let status =
+                crate::gv100_objbus_load::load_objbus(&mut guard, core::ptr::null_mut(), &mut saved);
+            assert_eq!(status, Ok(NvStatus::OK));
+        }
+        assert_eq!(saved.len(), 11);
+        stages.gv100_objbus_saved = Some(saved);
+        // The read-back after the restore write of 0x1900 fails: the fault is
+        // armed after the load, so that read-back is the first read of the
+        // offset the fixture counts.
+        // SAFETY: the fixture exclusively owns this test register map.
+        unsafe { fixture_mmio_fail_read_nth(0x1900, 1) };
+        crate::rmapi_engine::take_test_notes();
+        let result = stages.teardown();
+        let notes = crate::rmapi_engine::take_test_notes();
+        // Never fatal: the teardown succeeds, and the note carries the ten
+        // verified restores with bit 31 set for the one that failed.
+        assert_eq!(result, Ok(()));
+        assert!(notes.contains(&(crate::gv100_objbus_load::NOTE_RESTORE, 10 | 0x8000_0000)));
     }
 
     /// The access mask and the line register of I2C port 2.
