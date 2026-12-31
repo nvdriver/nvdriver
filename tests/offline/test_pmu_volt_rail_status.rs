@@ -7206,10 +7206,12 @@ fn a_request_on_a_rail_that_does_not_carry_it_runs_lower() {
         assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (693_750, 148));
         ticks_within_the_curve(io, &mut run, 5);
         assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (693_750, 148));
-        // Until the raise.
+        // A PMU limit below the curve's target refuses the startup raise outright: no voltage
+        // SET is sent, so there is no retry eligibility, and raising the limit later does not
+        // raise the rail. The clock stays at the boot-rail cap.
         io.max_limit_uv = 1_050_000;
         ticks_within_the_curve(io, &mut run, 40);
-        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (950_000, 190));
+        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (693_750, 148));
     });
 }
 
