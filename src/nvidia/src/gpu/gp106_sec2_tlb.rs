@@ -46,6 +46,7 @@ fn wait<I: Io>(io: &mut I, timer: &mut I::Timer, phase: Phase) -> Result<(), Err
     } else {
         (0x8000, 0xdd)
     };
+    // stock divergence SD-5341: reject PRI faults / bus loss instead of matching raw mask bits.
     while read32_checked(io, 0x100c80)? & mask == 0 {
         let status = io.timeout_check(timer, line)?;
         if status != NvStatus::OK {
@@ -93,6 +94,7 @@ fn framebuffer_flush<I: Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
     io.write32(0x70000, 1)?;
     let mut previous = NvStatus::OK;
     loop {
+        // stock divergence SD-5341: reject PRI faults / bus loss on UFLUSH poll and diagnostic reads.
         if read32_checked(io, 0x70000)? & 3 == 0 {
             return Ok(NvStatus::OK);
         }

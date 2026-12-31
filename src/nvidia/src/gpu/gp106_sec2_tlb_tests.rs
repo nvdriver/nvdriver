@@ -347,10 +347,10 @@ fn invalidate_and_publish_reject_pri_faults_and_bus_loss() {
         assert_eq!(bus.writes, [(0x70000, 1)]);
     }
 
-    // 6. PRI fault or bus loss on timeout-diagnostic read of 0x70000 fails closed without
+    // 6. PRI fault or bus loss on either timeout-diagnostic read of 0x70000 fails closed without
     //    calling flush_timeout_diagnostic().
-    for bad in [0xffff_ffffu32, 0xbadf_5000] {
-        let mut bus = FaultBus::new(
+    for bad in [0xffff_ffffu32, 0xbadf_5000, 0xbad0_0000] {
+        let mut bus1 = FaultBus::new(
             &[
                 (0x100c80, 0x10000),
                 (0x100c80, 0x8000),
@@ -361,9 +361,26 @@ fn invalidate_and_publish_reject_pri_faults_and_bus_loss() {
             NvStatus(0x65),
         );
         assert_eq!(
-            invalidate(&mut bus, &mapping),
+            invalidate(&mut bus1, &mapping),
             Err(Error::Service(invalid_state))
         );
-        assert_eq!(bus.diagnostics, 0);
+        assert_eq!(bus1.diagnostics, 0);
+
+        let mut bus2 = FaultBus::new(
+            &[
+                (0x100c80, 0x10000),
+                (0x100c80, 0x8000),
+                (0x70000, 3),
+                (0x70000, 3),
+                (0x70000, 3),
+                (0x70000, bad),
+            ],
+            NvStatus(0x65),
+        );
+        assert_eq!(
+            invalidate(&mut bus2, &mapping),
+            Err(Error::Service(invalid_state))
+        );
+        assert_eq!(bus2.diagnostics, 0);
     }
 }
