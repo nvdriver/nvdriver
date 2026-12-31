@@ -212,6 +212,19 @@ impl<H: ScriptHost> Runner<'_, H> {
         Ok((flags, masked & REG_ADDRESS))
     }
 
+    fn validate_reg_sequence_range(base: u32, count: usize) -> Result<(), NvStatus> {
+        if count == 0 {
+            return Ok(());
+        }
+        let last = base
+            .checked_add(((count - 1) as u32) * 4)
+            .ok_or(STATUS_BAD_SCRIPT)?;
+        if (last & !REG_ADDRESS) != 0 {
+            return Err(STATUS_BAD_SCRIPT);
+        }
+        Ok(())
+    }
+
     fn decode_copy_shift(shift: u8) -> Result<CopyShift, NvStatus> {
         // Above 0x80 the shift is leftwards by `0x100 - shift`.
         if shift < 0x80 {
@@ -339,22 +352,10 @@ impl<H: ScriptHost> Runner<'_, H> {
                     return Err(STATUS_BAD_SCRIPT);
                 }
                 let (_, base_raw) = Self::validate_reg_operand(raw_base)?;
-                if count > 0 {
-                    let last_raw = base_raw
-                        .checked_add(((count - 1) as u32) * 4)
-                        .ok_or(STATUS_BAD_SCRIPT)?;
-                    if (last_raw & !REG_ADDRESS) != 0 {
-                        return Err(STATUS_BAD_SCRIPT);
-                    }
-                }
+                Self::validate_reg_sequence_range(base_raw, count)?;
                 if run && count > 0 {
                     let base = self.address(raw_base)?;
-                    let last = base
-                        .checked_add(((count - 1) as u32) * 4)
-                        .ok_or(STATUS_BAD_SCRIPT)?;
-                    if (last & !REG_ADDRESS) != 0 {
-                        return Err(STATUS_BAD_SCRIPT);
-                    }
+                    Self::validate_reg_sequence_range(base, count)?;
                     for i in 0..count {
                         let value = self.long(6 + i * 4)?;
                         self.write_resolved(base + (i as u32) * 4, value)?;
@@ -398,7 +399,7 @@ impl<H: ScriptHost> Runner<'_, H> {
             OP_CONDITION_TIME => {
                 if run {
                     let condition = self.byte(1)?;
-                    let polls = (u32::from(self.byte(2)?) * 50).clamp(1, 100);
+                    let polls = (u32::from(self.byte(2)?) * 50).min(100);
                     let mut met = false;
                     for _ in 0..polls {
                         if self.condition_met(condition)? {
@@ -688,13 +689,24 @@ mod tests {
 
     #[test]
     fn condition_time_generic_condition_and_pri_faults() {
-        // Zero timeout still evaluates the condition once.
+        // Retry 0 performs zero polls, incurs no delay, and disables execution
+        // (matching `nouveau` `init_condition_time`).
         let mut code = vec![OP_CONDITION_TIME, 0, 0];
         code.extend(zm(0x100, 0xaa));
         code.push(OP_DONE);
         let mut host = Host::new(1);
         assert_eq!(run(&code, SOR2, &mut host), Ok(()));
+        assert!(host.writes.is_empty());
+        assert_eq!(host.delayed_us, 0);
+
+        // Nonzero retry polls and keeps execution enabled when condition holds.
+        let mut code = vec![OP_CONDITION_TIME, 0, 1];
+        code.extend(zm(0x100, 0xaa));
+        code.push(OP_DONE);
+        let mut host = Host::new(1);
+        assert_eq!(run(&code, SOR2, &mut host), Ok(()));
         assert_eq!(host.writes, [(0x100, 0xaa)]);
+        assert_eq!(host.delayed_us, 0);
 
         // Generic condition 5 checks DPCD 0x0d bit 0 via ScriptHost.
         let mut code = vec![OP_GENERIC_CONDITION, 5, 0];
