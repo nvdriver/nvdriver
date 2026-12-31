@@ -1901,6 +1901,12 @@ impl StormGuardedServicer {
         self.pfifo_sched_err_quarantined = false;
     }
 
+    #[inline]
+    fn note_pfifo_non_sched_progress(&mut self, outcome: &mut ServiceOutcome) {
+        self.reset_pfifo_sched_err_streak();
+        outcome.pfifo_sched_err_counted = false;
+    }
+
     /// Copies the 4-field repeating `PFIFO_INTR_SCHED_ERROR` state
     /// (`pfifo_last_sched_err`, `pfifo_sched_err_streak`, `pfifo_sched_err_rc_sent`,
     /// `pfifo_sched_err_quarantined`) from `src` across servicer refresh/retry paths.
@@ -1948,16 +1954,14 @@ impl StormGuardedServicer {
         // Any acknowledged non-SCHED_ERROR PFIFO progress (including within the same
         // pass/iteration as a repeating SCHED_ERROR) resets the repeating error streak.
         if (acct_fifo & !0x0000_0100) != 0 {
-            self.reset_pfifo_sched_err_streak();
-            outcome.pfifo_sched_err_counted = false;
+            self.note_pfifo_non_sched_progress(outcome);
             return;
         }
         let code = sched_err_word.map_or(0, |v| (v & 0xff) as u8);
         let repeating = code == PFIFO_SCHED_ERROR_NEW_RUNLIST as u8
             || code == PFIFO_SCHED_ERROR_RL_REQ_TIMEOUT as u8;
         if !repeating {
-            self.reset_pfifo_sched_err_streak();
-            outcome.pfifo_sched_err_counted = false;
+            self.note_pfifo_non_sched_progress(outcome);
             return;
         }
         if code != self.pfifo_last_sched_err {
@@ -2259,11 +2263,19 @@ impl StormGuardedServicer {
             }
             *budget -= 1;
             let mut unserviced_fifo = 0u32;
+            let mut non_sched_leaf_serviced = false;
             if (fifo & PFIFO_INTR_0_RUNLIST_EVENT) != 0 {
                 match read_non_pri_fault(io, PFIFO_INTR_RUNLIST)? {
                     None => unserviced_fifo |= PFIFO_INTR_0_RUNLIST_EVENT,
                     Some(0) => {}
-                    Some(rl_evt) => io.write32(PFIFO_INTR_RUNLIST, rl_evt)?,
+                    Some(rl_evt) => {
+                        io.write32(PFIFO_INTR_RUNLIST, rl_evt)?;
+                        // Reset repeating SCHED_ERROR streak immediately once the
+                        // runlist leaf acknowledgement succeeds, before any later
+                        // register read in this iteration can fail.
+                        non_sched_leaf_serviced = true;
+                        self.note_pfifo_non_sched_progress(outcome);
+                    }
                 }
             }
             let mut defer_pbdma = false;
@@ -2275,7 +2287,15 @@ impl StormGuardedServicer {
                     while rem != 0 {
                         let p = rem.trailing_zeros();
                         rem &= !(1u32 << p);
-                        match service_pbdma_intr_with_sink(io, p, outcome, sink, true)? {
+                        let pbdma_before = outcome.pbdma_id_mask;
+                        let step = service_pbdma_intr_with_sink(io, p, outcome, sink, true)?;
+                        if outcome.pbdma_id_mask != pbdma_before {
+                            // Preserve completed PBDMA leaf progress immediately
+                            // before any later PBDMA/SCHED read can fail or defer.
+                            non_sched_leaf_serviced = true;
+                            self.note_pfifo_non_sched_progress(outcome);
+                        }
+                        match step {
                             PbdmaServiceStep::Serviced => {}
                             PbdmaServiceStep::DeferredForSink => {
                                 defer_pbdma = true;
@@ -2349,7 +2369,11 @@ impl StormGuardedServicer {
             } else {
                 serviced_fifo
             };
-            self.account_acknowledged_pfifo(io, outcome, sink, acct_fifo, sched_err_word);
+            if non_sched_leaf_serviced {
+                self.note_pfifo_non_sched_progress(outcome);
+            } else {
+                self.account_acknowledged_pfifo(io, outcome, sink, acct_fifo, sched_err_word);
+            }
             if pbdma_incomplete {
                 // Report unreadable/incomplete PBDMA device service as a PFIFO error
                 // so the storm breaker does not classify PFIFO as stuck while the
@@ -7210,5 +7234,115 @@ mod tests {
             .unwrap();
         assert_eq!(early_svc.pfifo_sched_err_streak, 4);
         assert_eq!(early_sink.records.len(), 1);
+
+        // 9. Regression: completed PFIFO leaf progress (`PFIFO_INTR_RUNLIST` or a
+        //    PBDMA leaf ack) must reset the repeating `SCHED_ERROR` streak immediately
+        //    even when a subsequent `PFIFO_INTR_SCHED_ERROR` read fails in the same
+        //    iteration, so the retry starts from streak 1 rather than hitting streak 4.
+        struct EarlyErrGpu {
+            inner: FakeGpu,
+            fail_on_read: u32,
+        }
+        impl RegisterIo for EarlyErrGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.fail_on_read != 0 && offset == self.fail_on_read {
+                    return Err(NvStatus(0x40));
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut rl_early_gpu = EarlyErrGpu {
+            inner: FakeGpu::new(),
+            fail_on_read: PFIFO_INTR_SCHED_ERROR,
+        };
+        rl_early_gpu
+            .inner
+            .set(PFIFO_INTR_0, PFIFO_INTR_0_RUNLIST_EVENT | 0x0000_0100);
+        rl_early_gpu.inner.set(PFIFO_INTR_RUNLIST, 0x1);
+        rl_early_gpu
+            .inner
+            .set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST);
+        rl_early_gpu
+            .inner
+            .set(FECS_CURRENT_CTX, (1 << 31) | 0x0005_5555);
+        let mut rl_early_svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        rl_early_svc.pfifo_last_sched_err = PFIFO_SCHED_ERROR_NEW_RUNLIST as u8;
+        rl_early_svc.pfifo_sched_err_streak = 3;
+        let mut rl_early_sink = CapSink {
+            cap: 4,
+            records: std::vec::Vec::new(),
+        };
+        let mut rl_early_out = ServiceOutcome::default();
+        assert!(rl_early_svc
+            .thread_service_into_with_sink(&mut rl_early_gpu, &mut rl_early_out, &mut rl_early_sink)
+            .is_err());
+        assert_eq!(rl_early_svc.pfifo_sched_err_streak, 0);
+        assert_eq!(rl_early_svc.pfifo_last_sched_err, 0);
+        rl_early_gpu.fail_on_read = 0;
+        rl_early_gpu.inner.set(PFIFO_INTR_0, 0x0000_0100);
+        rl_early_gpu
+            .inner
+            .set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST);
+        let mut rl_retry_out = ServiceOutcome::default();
+        rl_early_svc
+            .thread_service_into_with_sink(&mut rl_early_gpu, &mut rl_retry_out, &mut rl_early_sink)
+            .unwrap();
+        assert_eq!(rl_early_svc.pfifo_sched_err_streak, 1);
+        assert!(!rl_early_svc.pfifo_sched_err_rc_sent);
+        assert_eq!(rl_early_sink.records.len(), 0);
+
+        // Same invariant when a PBDMA leaf ack succeeds before a later SCHED_ERROR read fails.
+        let mut pbdma_early_gpu = EarlyErrGpu {
+            inner: FakeGpu::new(),
+            fail_on_read: PFIFO_INTR_SCHED_ERROR,
+        };
+        pbdma_early_gpu
+            .inner
+            .set(PFIFO_INTR_0, PFIFO_INTR_0_PBDMA_INTR | 0x0000_0100);
+        pbdma_early_gpu.inner.set(PFIFO_INTR_PBDMA_ID, 0x1);
+        pbdma_early_gpu.inner.set(PPBDMA_INTR_0_BASE, 0x0000_0001);
+        pbdma_early_gpu.inner.set(PPBDMA_INTR_1_BASE, 0);
+        pbdma_early_gpu
+            .inner
+            .set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST);
+        pbdma_early_gpu
+            .inner
+            .set(FECS_CURRENT_CTX, (1 << 31) | 0x0005_5555);
+        let mut pbdma_early_svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        pbdma_early_svc.pfifo_last_sched_err = PFIFO_SCHED_ERROR_NEW_RUNLIST as u8;
+        pbdma_early_svc.pfifo_sched_err_streak = 3;
+        let mut pbdma_early_sink = CapSink {
+            cap: 4,
+            records: std::vec::Vec::new(),
+        };
+        let mut pbdma_early_out = ServiceOutcome::default();
+        assert!(pbdma_early_svc
+            .thread_service_into_with_sink(
+                &mut pbdma_early_gpu,
+                &mut pbdma_early_out,
+                &mut pbdma_early_sink
+            )
+            .is_err());
+        assert_eq!(pbdma_early_svc.pfifo_sched_err_streak, 0);
+        pbdma_early_gpu.fail_on_read = 0;
+        pbdma_early_gpu.inner.set(PFIFO_INTR_0, 0x0000_0100);
+        pbdma_early_gpu
+            .inner
+            .set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST);
+        let mut pbdma_retry_out = ServiceOutcome::default();
+        pbdma_early_svc
+            .thread_service_into_with_sink(
+                &mut pbdma_early_gpu,
+                &mut pbdma_retry_out,
+                &mut pbdma_early_sink,
+            )
+            .unwrap();
+        assert_eq!(pbdma_early_svc.pfifo_sched_err_streak, 1);
+        assert!(!pbdma_early_svc.pfifo_sched_err_rc_sent);
+        assert_eq!(pbdma_early_sink.records.len(), 1);
+        assert_eq!(pbdma_early_sink.records[0].1, XID_PBDMA_ERROR);
     }
 }

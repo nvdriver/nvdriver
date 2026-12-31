@@ -2630,6 +2630,11 @@ pub enum PfifoSchedRefreshPolicy {
     /// unconfirmed channels on the GPU are drained (either via confirmed teardown or
     /// `note_unconfirmed_recovery_drained`).
     PreserveUnconfirmedTeardown,
+    /// Both a channel miss and an unconfirmed live TSG teardown are active: draining
+    /// the unconfirmed teardown removes only its own reason (falling back to
+    /// `PreserveChannelMiss`), leaving the channel-miss quarantine intact until a
+    /// runlist that confirms hardware TSG preemption completes a confirmed teardown.
+    PreserveChannelMissAndUnconfirmed,
 }
 
 /// Live hardware state of one initialized GPU behind the RM API node.
@@ -3500,11 +3505,18 @@ impl LiveEngine {
 
     /// Records that a live TSG's RC teardown completed (confirmed or unconfirmed):
     /// confirmed teardown latches `PendingConfirmedClear` until a rebuild succeeds,
-    /// while unconfirmed teardown switches to `PreserveUnconfirmedTeardown`.
+    /// while unconfirmed teardown adds the unconfirmed-teardown preservation reason
+    /// without dropping an existing `PreserveChannelMiss` reason.
     #[inline]
     pub fn note_pfifo_sched_teardown_result(&mut self, teardown_confirmed: bool) {
         self.pfifo_sched_refresh_policy = if teardown_confirmed {
             PfifoSchedRefreshPolicy::PendingConfirmedClear
+        } else if matches!(
+            self.pfifo_sched_refresh_policy,
+            PfifoSchedRefreshPolicy::PreserveChannelMiss
+                | PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
+        ) {
+            PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
         } else {
             PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown
         };
@@ -3513,14 +3525,13 @@ impl LiveEngine {
     /// Records the outcome of a live-TSG RC teardown for the engine-wide repeating
     /// `PFIFO_INTR_SCHED_ERROR` policy. Confirmed teardowns latch `PendingConfirmedClear`
     /// when the recovered runlist confirms hardware TSG preemption
-    /// (`runlist_confirms_preempt`), when this recovery just drained the last previously
-    /// unconfirmed channel on the GPU (`drained_prior_unconfirmed`), or when the policy is
-    /// `PreserveUnconfirmedTeardown` (a confirmed teardown means no unconfirmed channel
-    /// remains on the GPU, so an unconfirmed-teardown quarantine has nothing left to wait
-    /// for). A skipped-preempt video runlist (1..=5) with no prior unconfirmed state leaves
-    /// `ClearOnRefresh` and `PreserveChannelMiss` untouched so an unrelated video teardown
-    /// neither wedges `ClearOnRefresh` into preserve nor prematurely clears a channel-miss
-    /// PFIFO quarantine without confirming the original scheduler fault was resolved.
+    /// (`runlist_confirms_preempt`), or when draining unconfirmed-teardown state with no
+    /// channel-miss preservation active (`PreserveUnconfirmedTeardown`, or
+    /// `drained_prior_unconfirmed` without a channel-miss reason). When both reasons are
+    /// active (`PreserveChannelMissAndUnconfirmed`), a confirmed non-preempting teardown
+    /// removes only the unconfirmed-teardown reason and falls back to `PreserveChannelMiss`.
+    /// A skipped-preempt video runlist (1..=5) with no prior unconfirmed state leaves
+    /// `ClearOnRefresh` and `PreserveChannelMiss` untouched.
     #[inline]
     pub fn note_pfifo_sched_teardown_outcome(
         &mut self,
@@ -3528,26 +3539,36 @@ impl LiveEngine {
         runlist_confirms_preempt: bool,
         drained_prior_unconfirmed: bool,
     ) {
-        if !teardown_confirmed
-            || runlist_confirms_preempt
-            || drained_prior_unconfirmed
-            || self.pfifo_sched_refresh_policy
-                == PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown
+        if !teardown_confirmed {
+            self.note_pfifo_sched_teardown_result(false);
+        } else if runlist_confirms_preempt {
+            self.note_pfifo_sched_teardown_result(true);
+        } else if self.pfifo_sched_refresh_policy
+            == PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
         {
-            self.note_pfifo_sched_teardown_result(teardown_confirmed);
+            self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::PreserveChannelMiss;
+        } else if self.pfifo_sched_refresh_policy
+            == PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown
+            || (drained_prior_unconfirmed
+                && self.pfifo_sched_refresh_policy != PfifoSchedRefreshPolicy::PreserveChannelMiss)
+        {
+            self.note_pfifo_sched_teardown_result(true);
         }
     }
 
-    /// Records a channel-miss recovery (no live TSG matched): preserves any active
-    /// repeating `PFIFO_INTR_SCHED_ERROR` streak / breaker quarantine from cold
-    /// `ClearOnRefresh` (`PreserveChannelMiss`) without overwriting a pending
-    /// confirmed clearance (`PendingConfirmedClear`) or an active unconfirmed-teardown
-    /// preservation (`PreserveUnconfirmedTeardown`).
+    /// Records a channel-miss recovery (no live TSG matched): adds the channel-miss
+    /// preservation reason (`ClearOnRefresh -> PreserveChannelMiss`,
+    /// `PreserveUnconfirmedTeardown -> PreserveChannelMissAndUnconfirmed`) without
+    /// overwriting a pending confirmed clearance (`PendingConfirmedClear`).
     #[inline]
     pub fn note_pfifo_sched_channel_miss(&mut self) {
-        if self.pfifo_sched_refresh_policy == PfifoSchedRefreshPolicy::ClearOnRefresh {
-            self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::PreserveChannelMiss;
-        }
+        self.pfifo_sched_refresh_policy = match self.pfifo_sched_refresh_policy {
+            PfifoSchedRefreshPolicy::ClearOnRefresh => PfifoSchedRefreshPolicy::PreserveChannelMiss,
+            PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown => {
+                PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
+            }
+            other => other,
+        };
     }
 
     /// Called when the last `recovery_unconfirmed` channel on this GPU is confirmed
@@ -3555,8 +3576,17 @@ impl LiveEngine {
     /// retired-channel reap). Releases `PreserveUnconfirmedTeardown` into
     /// `PendingConfirmedClear` and schedules a quiesced IRQ refresh when PFIFO
     /// scheduler-error state is active (or resets directly to `ClearOnRefresh` if no
-    /// PFIFO scheduler-error state exists). Leaves `PreserveChannelMiss` untouched.
+    /// PFIFO scheduler-error state exists). When both reasons are active
+    /// (`PreserveChannelMissAndUnconfirmed`), removes only the unconfirmed-teardown
+    /// reason and falls back to `PreserveChannelMiss`, leaving the channel-miss
+    /// quarantine intact.
     pub fn note_unconfirmed_recovery_drained(&mut self) {
+        if self.pfifo_sched_refresh_policy
+            == PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
+        {
+            self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::PreserveChannelMiss;
+            return;
+        }
         if self.pfifo_sched_refresh_policy != PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown {
             return;
         }
@@ -3586,6 +3616,7 @@ impl LiveEngine {
             self.pfifo_sched_refresh_policy,
             PfifoSchedRefreshPolicy::PreserveChannelMiss
                 | PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown
+                | PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
         )
     }
 
@@ -42252,6 +42283,7 @@ mod tests {
             // 6. When no PFIFO scheduler-error state is active (`packed == 0`), draining
             //    the last unconfirmed recovery clears `PreserveUnconfirmedTeardown ->
             //    ClearOnRefresh` without scheduling a spurious quiesced refresh.
+            eng.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::ClearOnRefresh;
             eng.note_pfifo_sched_teardown_result(false);
             assert_eq!(
                 eng.pfifo_sched_refresh_policy,
@@ -42347,6 +42379,67 @@ mod tests {
             assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PGRAPH);
             assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
             assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 16);
+            eng.note_pfifo_sched_teardown_outcome(true, true, false);
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::PendingConfirmedClear
+            );
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            assert_eq!(eng.irq_servicer.stuck_mask, 0);
+            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::ClearOnRefresh
+            );
+
+            // 10. Regression: when a channel miss sets `PreserveChannelMiss` and a
+            //     subsequent unrelated video teardown fails (`teardown_confirmed=false`)
+            //     and later drains via normal free (`note_unconfirmed_recovery_drained`)
+            //     or via a non-preempting confirmed teardown, the channel-miss reason
+            //     must remain intact and keep `PMC_BIT_PFIFO` quarantined until a
+            //     hardware-preempting confirmed teardown clears it.
+            eng.irq_servicer = seeded;
+            if let Some(ctx) = eng.live_irq_ctx() {
+                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
+            }
+            POLL_RETRY_REQUESTS.set(0);
+            clear_gr_reset_deferred(eng.gpu_id);
+            eng.note_pfifo_sched_channel_miss();
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::PreserveChannelMiss
+            );
+            eng.note_pfifo_sched_teardown_outcome(false, false, false);
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
+            );
+            eng.note_unconfirmed_recovery_drained();
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::PreserveChannelMiss
+            );
+            assert!(!take_irq_rearm_after_gr_reset(eng.gpu_id));
+            assert_eq!(POLL_RETRY_REQUESTS.get(), 0);
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
+            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PGRAPH);
+            assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
+            // Also verify non-preempting confirmed teardown drops only unconfirmed reason:
+            eng.note_pfifo_sched_teardown_outcome(false, false, false);
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
+            );
+            eng.note_pfifo_sched_teardown_outcome(true, false, true);
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::PreserveChannelMiss
+            );
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
+            // Finally, hardware-preempting confirmed teardown clears everything:
             eng.note_pfifo_sched_teardown_outcome(true, true, false);
             assert_eq!(
                 eng.pfifo_sched_refresh_policy,
