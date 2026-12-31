@@ -17615,7 +17615,11 @@ void nv_rs_rmapi_node_release_power_slot(u32 gpu_id)
 
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
 {
-    (void)nv_rs_rmapi_node_gpu_remove_dev(domain, bus, slot, NULL, NULL);
+    int err = nv_rs_rmapi_node_gpu_remove_dev(domain, bus, slot, NULL, NULL);
+
+    if (err)
+        pr_warn("nvidia_rs: rmapi gpu remove %04x:%02x:%02x failed (%d)\n",
+                domain, bus, slot, err);
 }
 
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci)
