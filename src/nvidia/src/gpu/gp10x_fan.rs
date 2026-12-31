@@ -9,7 +9,7 @@
 //!   L780420-L780690 load; L1110730-L1110995 unload)
 
 use super::{
-    dcb_gpio::{decode_dcb41_gpio_entry, DcbGpioEntry},
+    dcb_gpio::{find_dcb41_gpio_by_func_with, find_dcb41_gpio_table_with},
     fan_cooler::{
         policy_curve::{
             write_fan_policy_curve, FanPolicyCurvePoint, FAN_POLICY_CURVE_BYTES,
@@ -142,53 +142,12 @@ fn sfxp11_5_to_24_8(raw: i16) -> i32 {
     i32::from(raw) << 3
 }
 
-fn dcb_gpio_entries(rom: &[u8]) -> Result<&[[u8; 5]], FanRefusal> {
-    let dcb_off_bytes = rom.get(0x36..0x38).ok_or(FanRefusal::DcbGpio)?;
-    let dcb_off = usize::from(idx::u16(dcb_off_bytes, 0));
-    let dcb_hdr = rom
-        .get(dcb_off..dcb_off.saturating_add(12))
-        .filter(|_| dcb_off != 0)
-        .ok_or(FanRefusal::DcbGpio)?;
-    let dcb_hdr_len = usize::from(dcb_hdr[1]);
-    if dcb_hdr[0] != 0x41
-        || dcb_hdr_len < 12
-        || rom
-            .get(dcb_off..dcb_off.saturating_add(dcb_hdr_len))
-            .is_none()
-        || !idx::eq(&dcb_hdr[6..10], &[0xcb, 0xbd, 0xdc, 0x4e])
-    {
-        return Err(FanRefusal::DcbGpio);
-    }
-    let gpio_off = usize::from(idx::u16(dcb_hdr, 10));
-    let gpio_tbl = rom
-        .get(gpio_off..)
-        .filter(|_| gpio_off != 0)
-        .ok_or(FanRefusal::DcbGpio)?;
-    let &[0x41, hdr_len, count, 5, ..] = gpio_tbl else {
-        return Err(FanRefusal::DcbGpio);
-    };
-    if hdr_len < 6 || count == 0 || count > 64 {
-        return Err(FanRefusal::DcbGpio);
-    }
-    let start = usize::from(hdr_len);
-    let end = start + usize::from(count) * 5;
-    let body = gpio_tbl.get(start..end).ok_or(FanRefusal::DcbGpio)?;
-    Ok(body.as_chunks::<5>().0)
-}
-
-fn lookup_dcb_gpio(entries: &[[u8; 5]], target_func: u8) -> Result<DcbGpioEntry, FanRefusal> {
-    let mut found: Option<DcbGpioEntry> = None;
-    for row in entries {
-        let entry = decode_dcb41_gpio_entry(idx::u32(row, 0), row[4]);
-        if entry.skip || entry.func != target_func {
-            continue;
-        }
-        if found.is_some() {
-            return Err(FanRefusal::DcbGpio);
-        }
-        found = Some(entry);
-    }
-    found.ok_or(FanRefusal::DcbGpio)
+/// DCB 4.x header and GPIO table pointer, validated by the shared DCB 4.1 reader.
+fn dcb_gpio_table_off(rom: &[u8]) -> Result<usize, FanRefusal> {
+    let mut read = |off: usize| rom.get(off).copied();
+    find_dcb41_gpio_table_with(rom.len(), &mut read)
+        .flatten()
+        .ok_or(FanRefusal::DcbGpio)
 }
 
 fn bit_perf_table<'a>(rom: &'a [u8], token: &[u8], ptr_off: usize) -> Result<&'a [u8], FanRefusal> {
@@ -330,9 +289,12 @@ impl FanTables {
         if tach_func == pwm_func {
             return Err(FanRefusal::DcbGpio);
         }
-        let gpio_entries = dcb_gpio_entries(rom)?;
-        let tach_entry = lookup_dcb_gpio(gpio_entries, tach_func)?;
-        let pwm_entry = lookup_dcb_gpio(gpio_entries, pwm_func)?;
+        let gpio_off = dcb_gpio_table_off(rom)?;
+        let mut read = |off: usize| rom.get(off).copied();
+        let tach_entry = find_dcb41_gpio_by_func_with(gpio_off, rom.len(), tach_func, &mut read)
+            .ok_or(FanRefusal::DcbGpio)?;
+        let pwm_entry = find_dcb41_gpio_by_func_with(gpio_off, rom.len(), pwm_func, &mut read)
+            .ok_or(FanRefusal::DcbGpio)?;
         // Traced GP102 SCI_FAN routing: GPIO pin 16, standard output mode (`out_hw_enum == 0`),
         // with both off/on output enables set (`_nv059910rm` / mmiotrace L779229).
         if tach_entry.pin == pwm_entry.pin
@@ -956,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    fn gpio_alias_and_duplicate_function_refusals() {
+    fn gpio_alias_and_duplicate_function_lookup() {
         // Tachometer function aliasing PWM function (0x09) refuses cleanly with DcbGpio.
         let mut alias_cooler = OUR_VBIOS_COOLER_TABLE;
         alias_cooler[4 + 4] = DCB_GPIO_FUNC_FAN;
@@ -993,7 +955,26 @@ mod tests {
             Err(FanRefusal::DcbGpio)
         );
 
-        // Duplicate GPIO entries advertising the same function (ambiguous polarity) refuse cleanly.
+        // PWM function aliased by raw byte 0x7b (maps to the same logical ID as 0x09) resolves to pin 16.
+        let alias_pwm_gpio = [
+            [0x0d, 0x3d, 0x00, 0x18, 0xef],
+            [0x10, 0x7b, 0x00, 0x80, 0xbf],
+        ];
+        let rom_alias_pwm = build_synthetic_rom(
+            &OUR_VBIOS_COOLER_TABLE,
+            &OUR_VBIOS_POLICY_TABLE,
+            &alias_pwm_gpio,
+        );
+        assert!(FanTables::from_rom(
+            &rom_alias_pwm,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF
+        )
+        .is_ok());
+
+        // Duplicate GPIO entries advertising the same function resolve to the lowest registered pin
+        // (pin 16 here), as the shared DCB 4.1 lookup does.
         let dup_pwm_gpio = [
             [0x0d, 0x3d, 0x00, 0x18, 0xef],
             [0x10, 0x09, 0x00, 0x80, 0xbf],
@@ -1004,15 +985,13 @@ mod tests {
             &OUR_VBIOS_POLICY_TABLE,
             &dup_pwm_gpio,
         );
-        assert_eq!(
-            FanTables::from_rom(
-                &rom_dup_gpio,
-                PCI_ID_GTX_1080_TI,
-                EXPECTED_PWM_CONFIG,
-                EXPECTED_THERM_REF
-            ),
-            Err(FanRefusal::DcbGpio)
-        );
+        assert!(FanTables::from_rom(
+            &rom_dup_gpio,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF
+        )
+        .is_ok());
     }
 
     #[test]
@@ -1043,6 +1022,19 @@ mod tests {
         assert_eq!(
             FanTables::from_rom(
                 &short_gpio_hdr,
+                PCI_ID_GTX_1080_TI,
+                EXPECTED_PWM_CONFIG,
+                EXPECTED_THERM_REF
+            ),
+            Err(FanRefusal::DcbGpio)
+        );
+
+        // DCB 4.x header declaring length 12 (below the 23-byte layout minimum) refuses cleanly with DcbGpio.
+        let mut short_dcb_hdr = base_rom.clone();
+        short_dcb_hdr[0x81] = 12;
+        assert_eq!(
+            FanTables::from_rom(
+                &short_dcb_hdr,
                 PCI_ID_GTX_1080_TI,
                 EXPECTED_PWM_CONFIG,
                 EXPECTED_THERM_REF
