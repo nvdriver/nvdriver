@@ -27,6 +27,8 @@ def find_rm_object() -> Path:
 def load_symbols(raw: bytes, sections, sym_idx: int):
     _, h = sections[sym_idx]
     entsize = h[9] or 24
+    if entsize < 24 or h[5] % entsize or h[4] + h[5] > len(raw):
+        raise ValueError("incomplete or invalid ELF symbol table")
     ext = None
     for _, sh in sections:
         if sh[1] == 18 and sh[6] == sym_idx:
@@ -105,8 +107,12 @@ def main(argv=None) -> None:
     c = ROOT / 'tools/gpu_register_policy_oracle.c'
     build = ROOT / 'target/register-policy-oracle'
     build.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['cc', '-std=gnu11', '-O0', '-fno-strict-aliasing', str(c), '-o', str(build)], check=True)
-    result = subprocess.check_output([str(build)], text=True).strip().split()
+    subprocess.run(
+        ['cc', '-std=gnu11', '-O0', '-fno-strict-aliasing', str(c), '-o', str(build)],
+        check=True,
+        timeout=120,
+    )
+    result = subprocess.check_output([str(build)], text=True, timeout=60).strip().split()
     if len(result) != 2:
         raise SystemExit(f'unexpected oracle output: {result!r}')
 

@@ -8,19 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
-def run_c_harness(name: str, source: str, extra_cflags: tuple[str, ...] = ()) -> None:
-    cc = os.environ.get("CC", "cc")
-    with tempfile.TemporaryDirectory() as tmp:
-        src = Path(tmp) / f"{name}.c"
-        exe = Path(tmp) / name
-        src.write_text(source, encoding="utf-8")
-        subprocess.run(
-            [cc, "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src), "-o", str(exe)],
-            check=True,
-        )
-        subprocess.run([str(exe)], check=True)
-
+from c_fixture import run_c_harness
 
 ROOT = Path(os.environ.get("NV_RS_TEST_ROOT", Path(__file__).resolve().parents[2])).resolve()
 SOURCE = ROOT / "src/nvidia/kernel/uvm_interface_ffi.rs"
@@ -32,12 +20,11 @@ NODE_MUTEX = re.compile(
     r"\b(?:mutex_lock_interruptible\s*\(\s*&nv_rs_rmapi_lock\s*\)"
     r"|nv_rs_rmapi_lock_acquire_interruptible\s*\(\s*\))"
 )
-NODE_UNLOCK = re.compile(r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)")
 CALLER_HOLDS_NODE = ("uvm_bind_channel_resources", "uvm_hw_set_page_directory")
 NATIVE_CALL = re.compile(
     r"\b(?:uvm_hw_(?!set_page_directory\b)\w+|(?:setup|teardown)_p2p_mailbox_pair)\s*\("
 )
-NODE_UNLOCK = re.compile(r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)\s*;")
+NODE_UNLOCK = re.compile(r"\bnv_rs_rmapi_node_unlock\s*\(\s*\)\s*;")
 UNPIN_TOKEN = r"\bnv_rs_rmapi_os_unlock_user_pages\s*\(\s*pp\s*\.\s*token\s*\)\s*;"
 SIGNATURE = re.compile(
     r'\bpub\s+unsafe\s+extern\s+"C"\s+fn\s+nv_rs_uvm_iface_(\w+)\s*'
@@ -1280,15 +1267,69 @@ class TestNodeLockOrder(unittest.TestCase):
     def test_release_holds_node_mutex(self):
         body = c_body(self.rmapi, "nv_rs_rmapi_release")
         events = re.findall(
-            r"\b(?:(mutex_lock|mutex_unlock)\s*\(\s*&nv_rs_rmapi_lock\s*\)"
-            r"|nv_rs_rmapi_lock_(acquire)\s*\(\s*\))"
-            r"|\bnv_rs_rmapi_(close|gpu_release)\s*\(",
+            r"\bnv_rs_rmapi_(lock_acquire|close|gpu_release|node_unlock)\s*\(", body
+        )
+        self.assertEqual(events, ["lock_acquire", "close", "gpu_release", "node_unlock"])
+
+    def test_node_unlock_publishes_committed_vram_before_releasing_mutex(self):
+        body = c_body(self.rmapi, "nv_rs_rmapi_node_unlock")
+        raw = r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)"
+        unlock = re.search(raw, body)
+        commit = re.search(r"\bnv_rs_rmapi_commit_client_vram\s*\(\s*\)", body)
+        self.assertIsNotNone(unlock)
+        self.assertIsNotNone(commit)
+        self.assertLess(commit.start(), unlock.start())
+        self.assertEqual(len(re.findall(raw, self.rmapi)), 1)
+
+    def test_procfs_client_vram_uses_only_the_snapshot_read_path(self):
+        show = c_body(self.rmapi, "nv_rs_proc_gpu_client_vram_show")
+        events = re.findall(
+            r"\b(spin_lock_irqsave|nv_rs_gpu_owner_read_client_vram|"
+            r"spin_unlock_irqrestore|nv_rs_proc_gpu_memory_emit)\s*\(", show
+        )
+        self.assertEqual(events, [
+            "spin_lock_irqsave", "nv_rs_gpu_owner_read_client_vram",
+            "spin_unlock_irqrestore", "nv_rs_proc_gpu_memory_emit",
+        ])
+        owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
+        read = c_body(owner, "nv_rs_gpu_owner_read_client_vram")
+        rust = (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8")
+        ffi = dict(rust_functions(rust))["nv_rs_rmapi_read_client_vram"]
+        self.assertIn("nv_rs_rmapi_read_client_vram(", read)
+        self.assertIn("client_vram::read(", ffi)
+        forbidden = (
+            r"\b(?:mutex_(?:try)?lock\w*|\w*rmapi_(?:node_)?lock\w*|"
+            r"\w*NodeLockGuard|\w*bar1\w*(?:retry|unmap)\w*|"
+            r"\w*retry\w*bar1\w*|nv_rs_rmapi_memory_report)\b"
+        )
+        for body in (show, c_body(self.rmapi, "nv_rs_proc_gpu_memory_emit"), read,
+                     c_body(owner, "nv_rs_gpu_owner_saved_runtime_ready"),
+                     c_body(owner, "nv_rs_gpu_owner_finish_read"), ffi):
+            self.assertNotRegex(without_comments(body), forbidden)
+
+    def test_hwmon_removal_leaves_registration_lock_before_draining(self):
+        source = (ROOT / "kernel-open/nvidia/hwmon_adapter.c").read_text(encoding="utf-8")
+        body = c_body(without_comments(source, nested_block_comments=False), "nv_rs_hwmon_unregister_dev")
+        events = re.findall(
+            r"WRITE_ONCE\(slot->removing, true\)"
+            r"|mutex_(?:lock|unlock)\(&(?:nv_rs_hwmon_lock|slot->poll_lock)\)"
+            r"|hwmon_device_unregister\(hwmon\)|cancel_delayed_work_sync\(&slot->observe_work\)"
+            r"|nv_rs_hwmon_release_slot\(slot, false\)",
             body,
         )
-        self.assertEqual(
-            [("mutex_lock" if acq else lock) or call for lock, acq, call in events],
-            ["mutex_lock", "close", "gpu_release", "mutex_unlock"],
-        )
+        self.assertEqual(events, [
+            "mutex_lock(&nv_rs_hwmon_lock)",
+            "WRITE_ONCE(slot->removing, true)",
+            "mutex_unlock(&nv_rs_hwmon_lock)",
+            "hwmon_device_unregister(hwmon)",
+            "cancel_delayed_work_sync(&slot->observe_work)",
+            "mutex_lock(&slot->poll_lock)",
+            "mutex_unlock(&slot->poll_lock)",
+            "mutex_lock(&nv_rs_hwmon_lock)",
+            "nv_rs_hwmon_release_slot(slot, false)",
+            "mutex_unlock(&nv_rs_hwmon_lock)",
+            "mutex_unlock(&nv_rs_hwmon_lock)",
+        ])
 
     def test_every_wait_for_the_node_mutex_is_counted(self):
         # nv_rs_rmapi_lock_is_contended() ends the spin for a GSP-RM reply after 50 us; it sees only the waits of
@@ -2034,6 +2075,7 @@ typedef struct { unsigned long pgprot; } pgprot_t;
 #define ESRCH 3
 #define EFAULT 14
 #define EBUSY 16
+#define EINTR 4
 #define ERESTARTSYS 512
 #define VM_READ       0x0001UL
 #define VM_WRITE      0x0002UL
@@ -2562,6 +2604,7 @@ static void spin_lock_init(spinlock_t *l) { l->locked = 0; }
 static void spin_lock(spinlock_t *l) { assert(!l->locked); l->locked = 1; }
 static void spin_unlock(spinlock_t *l) { assert(l->locked); l->locked = 0; }
 static void init_waitqueue_head(wait_queue_head_t *q) { (void)q; }
+static void mutex_init(struct mutex *m) { m->locked = 0; }
 #define wait_event(wq, cond) do { (void)(wq); assert(cond); } while (0)
 static void wake_up(wait_queue_head_t *q) { (void)q; }
 #define WARN_ON(c) ((c) ? (fprintf(stderr, "WARN_ON\n"), 1) : 0)
@@ -2571,6 +2614,7 @@ static void wake_up(wait_queue_head_t *q) { (void)q; }
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define pr_err_ratelimited(...) do { } while (0)
+#define pr_debug(...) do { } while (0)
 static void *kvzalloc(unsigned long size, int gfp) { (void)gfp; return calloc(1, size); }
 static void mmap_read_lock(struct mm_struct *mm) { (void)mm; }
 static int mmap_read_trylock(struct mm_struct *mm) { (void)mm; return 1; }
@@ -2613,6 +2657,17 @@ bool nv_rs_uvm_hmm_gpu_flushable(u32 gpu_id) { (void)gpu_id; return false; }
 void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address) {
     (void)gpu_id; (void)va_space; (void)address;
 }
+void nv_rs_uvm_hmm_migrated_prepare(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address) {
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address;
+}
+u32 nv_rs_uvm_hmm_migrated_map(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address, u64 vid,
+                               bool writable, struct nv_rs_hmm_pte_slot *slot) {
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address; (void)vid; (void)writable; (void)slot;
+    return 0;
+}
+u32 nv_rs_uvm_hmm_migrated_check(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address) {
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address; return 2;
+}
 void nv_rs_uvm_file_refuse_pageable(void *file) { (void)file; }
 bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write,
                         bool *migrations) {
@@ -2636,6 +2691,9 @@ static bool list_empty(const struct list_head *head) { return head->next == head
 #define NV_RS_HMM_MIGRATE_SAME 2
 #ifndef ENODEV
 #define ENODEV 19
+#endif
+#ifndef EIO
+#define EIO 5
 #endif
 #ifndef ETIMEDOUT
 #define ETIMEDOUT 110
@@ -2688,6 +2746,7 @@ static void nv_rs_hmm_migrate_finalize(struct nv_rs_hmm_migration *m) { (void)m;
 static u64 nv_rs_hmm_migrate_same_offset(const struct nv_rs_hmm_migration *m, const struct nv_rs_hmm_devmem *devmem) {
     (void)m; (void)devmem; return 0;
 }
+static void nv_rs_hmm_notifier_settle(struct nv_rs_hmm_notifier *notifier) { (void)notifier; }
 static u64 nv_rs_hmm_devmem_hmm_pfn(const struct nv_rs_hmm_devmem *devmem, u64 offset) {
     (void)devmem; (void)offset; return 0;
 }
@@ -3492,6 +3551,7 @@ int main(void) {
         ioctl_body = c_body(raw_uvm_c, "nv_rs_uvm_ioctl")
         release_body = c_body(raw_uvm_c, "nv_rs_uvm_release")
         unretained_body = c_body(raw_uvm_c, "nv_rs_uvm_mm_unretained")
+        ensure_body = c_body(raw_uvm_c, "nv_rs_uvm_mm_notifier_ensure")
         handle_struct = re.search(r"^struct nv_rs_uvm_handle \{.*?^\};", raw_uvm_c, flags=re.M | re.S).group(0)
         fn_cls = c_body(uvm_c, "nv_rs_uvm_cmd_needs_rm_lock")
         macro_defs = "\n".join(
@@ -3522,8 +3582,11 @@ typedef uint64_t u64;
 #define ENOMEM 12
 #define EFAULT 14
 #define ERESTARTSYS 512
+#define EINTR 4
+#define EBUSY 16
 #define pr_info_ratelimited(...) ((void)0)
 #define pr_warn_ratelimited(...) ((void)0)
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, value) ((x) = (value))
 {macro_defs}
 
@@ -3746,8 +3809,14 @@ static int nv_rs_uvm_file_tools_copy(void *st, u32 cmd, u8 *buf, size_t sz) {{
     (void)st; (void)cmd; (void)buf; (void)sz; return 0;
 }}
 /* only for a pageable UVM_MIGRATE, which the mock ioctl never defers */
-static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz, bool to_gpu, u64 serial) {{
-    (void)h; (void)buf; (void)sz; (void)to_gpu; (void)serial;
+static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz, bool to_gpu, bool target,
+                                     u32 gpu_id, u64 va_space, u64 tree_gen, u64 serial) {{
+    (void)h; (void)buf; (void)sz; (void)to_gpu; (void)target; (void)gpu_id; (void)va_space; (void)tree_gen;
+    (void)serial;
+    abort();
+}}
+static bool nv_rs_uvm_hmm_migrate_target(void *st, u32 *gpu_id, u64 *va_space, u64 *tree_gen) {{
+    (void)st; (void)gpu_id; (void)va_space; (void)tree_gen;
     abort();
 }}
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *h, const u8 *buf, size_t sz) {{
@@ -3809,6 +3878,11 @@ static int nv_rs_hmm_register_mm(struct mm_struct *mm) {{
     hmm_registers++;
     return hmm_register_result;
 }}
+static int nv_rs_hmm_register_mm_try(struct mm_struct *mm) {{
+    (void)mm;
+    assert(false); /* the ioctl waits for the mmap_lock */
+    return -EBUSY;
+}}
 static bool nv_rs_uvm_proc_tree_exists(void) {{
     no_lock_held(); /* the path lookup can block */
     proc_lookups++;
@@ -3824,6 +3898,8 @@ static void nv_rs_uvm_refuse_pageable(struct nv_rs_uvm_handle *va) {{
     assert(!va->mm_notifier);
     hmm_refusals++;
 }}
+static int nv_rs_uvm_mm_notifier_ensure(struct nv_rs_uvm_handle *va, struct mm_struct *mm, bool try)
+{{{ensure_body}}}
 static int nv_rs_uvm_file_ioctl(void *st, u32 cmd, u8 *buf, size_t sz,
                                 bool mm_same, void *mm_other, bool mm_live,
                                 struct nv_rs_external_map_diagnostic *diag,
