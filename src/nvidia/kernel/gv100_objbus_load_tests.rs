@@ -1,12 +1,13 @@
-//! Kernel unit tests for the GV100 OBJBUS Load clock-gating provider.
+//! Kernel unit tests for the GV100 StateLoad clock-gating providers.
 //!
-//! The oracle is the traced first open: reports/original-trace-b3-segment-map.json
-//! segment 56 "OBJBUS Load", and lines 140573 to 140583 of
-//! reports/original-mmiotrace-b3-first/b3-bar0.txt.
+//! The oracles are the traced first open: reports/original-trace-b3-segment-map.json
+//! segment 56 "OBJBUS Load" (lines 140573 to 140583 of
+//! reports/original-mmiotrace-b3-first/b3-bar0.txt) and segment 46 "OBJBIF
+//! Load" (the two BLCG writes at lines 138876 and 138908).
 
 use super::{
-    load_objbus, load_state, restore_objbus, zero_feature_words, Gv100CgMode, Notes, ObjbusLoad,
-    SavedRegs, SavingIo, MAX_SAVED_REGS,
+    load_objbif, load_objbus, load_state, policy_state, restore_saved_baselines,
+    zero_feature_words, Gv100CgMode, Notes, ObjbusLoad, SavedRegs, SavingIo, MAX_SAVED_REGS,
 };
 use core::ffi::c_void;
 use nv_rs_abi::NvStatus;
@@ -150,12 +151,14 @@ fn vgx_is_false_and_unprovided_services_fail_closed() {
 }
 
 /// `gv100_cg` maps like `gm107_cg` (#2999): 0 is off, 1 is the OBJBUS region
-/// 0x1000 tables, and every other value has no provider and fails the open.
+/// 0x1000 tables, 2 is the OBJBIF BLCG tables, and every other value has no
+/// provider and fails the open.
 #[test]
 fn mode_mapping_rejects_unassigned_values() {
     assert_eq!(Gv100CgMode::from_param(0), Some(Gv100CgMode::Off));
     assert_eq!(Gv100CgMode::from_param(1), Some(Gv100CgMode::Objbus));
-    assert_eq!(Gv100CgMode::from_param(2), None);
+    assert_eq!(Gv100CgMode::from_param(2), Some(Gv100CgMode::Objbif));
+    assert_eq!(Gv100CgMode::from_param(3), None);
     assert_eq!(Gv100CgMode::from_param(u32::MAX), None);
 }
 
@@ -172,7 +175,7 @@ fn restore_writes_baselines_in_reverse_and_verifies() {
     );
     fixture.writes.clear();
     fixture.reads.clear();
-    let (restored, failed) = restore_objbus(&mut fixture, &saved);
+    let (restored, failed) = restore_saved_baselines(&mut fixture, &saved);
     assert_eq!((restored, failed), (11, false));
     // Reverse of the write order, and each register read back once.
     let expected: Vec<(u32, u32)> = TRACED_REGS
@@ -246,4 +249,104 @@ fn full_save_buffer_refuses_further_writes() {
     // The refused write never reached the surface.
     assert_eq!(fixture.writes.len(), MAX_SAVED_REGS);
     assert!(!fixture.writes.iter().any(|(offset, _)| *offset == 0x2000 + MAX_SAVED_REGS as u32));
+}
+
+/// The two BLCG registers the OBJBIF segment traces written, with their
+/// traced values, in trace order: BLCG table 0x0 (line 138876) and BLCG
+/// table 0x8b000 (line 138908).
+const OBJBIF_REGS: [(u32, u32); 2] = [(0x884e8, 0x44), (0x8e000, 0x4b)];
+
+/// A fixture whose two BLCG registers hold a distinctive non-zero baseline,
+/// so the saved entries are checkable against what was there before the
+/// write.
+fn objbif_fixture_with_baselines() -> Fixture {
+    let mut fixture = Fixture::default();
+    for &(reg, _) in &OBJBIF_REGS {
+        fixture.mem.insert(reg, 0x5a00_0000 | reg);
+    }
+    fixture
+}
+
+/// The OBJBIF Load BLCG half writes exactly the traced sequence — BLCG
+/// table 0x0 (`0x884e8` = `0x44`) then BLCG table 0x8b000 (`0x8e000` =
+/// `0x4b`), the original Bif -> BifAux order — and reads nothing but the
+/// baseline of each register it is about to write (the save/restore record
+/// of #1803, in the form of `apply_gm107_cg`). The SLCG register `0x884ec`
+/// is not written: the trace shows it read-only.
+#[test]
+fn objbif_load_matches_the_traced_first_open() {
+    let mut fixture = objbif_fixture_with_baselines();
+    let mut saved = SavedRegs::new().expect("kernel heap");
+    let status = load_objbif(&mut fixture, &mut saved);
+    assert_eq!(status, Ok(NvStatus::OK));
+    // reports/original-mmiotrace-b3-first/b3-bar0.txt lines 138876 and
+    // 138908 (segment 46 "OBJBIF Load"): W 0884e8 0x44, W 08e000 0x4b.
+    assert_eq!(fixture.trace(), "w:884e8:44 w:8e000:4b");
+    // The only reads are the baselines, one per written register, in write
+    // order — the policy path itself reads nothing.
+    assert_eq!(fixture.reads, vec![0x884e8, 0x8e000]);
+    // Every baseline is recorded before its write, so the teardown can
+    // restore it: 2 entries, in write order, holding the pre-write values.
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved.skipped(), 0);
+    assert_eq!(saved.entry(0), Some((0x884e8, 0x5a00_0000 | 0x884e8)));
+    assert_eq!(saved.entry(1), Some((0x8e000, 0x5a00_0000 | 0x8e000)));
+}
+
+/// The register-policy state a new GPU object holds before any registry
+/// read: the feature words zero and the child gate clear, so both regions
+/// load enabled — the state the traced first open ran with.
+#[test]
+fn policy_state_is_a_new_object_before_registry_reads() {
+    let state = policy_state();
+    assert_eq!(state.inputs.gpu_6a6c, 0);
+    assert_eq!(state.inputs.gpu_6a80, 0);
+    assert!(!state.inputs.gpu_6d62);
+    assert!(!state.inputs.child_183);
+    assert!(!state.gpu_6dc9);
+}
+
+/// The teardown restore is shared with the OBJBUS provider: it writes the
+/// saved baselines in exact reverse order and verifies each read-back, the
+/// way `restore_gm107_cg` (#2999) does; the register surface ends up as it
+/// was before the provider wrote it.
+#[test]
+fn objbif_restore_reverses_the_pair_and_verifies() {
+    let mut fixture = objbif_fixture_with_baselines();
+    let mut saved = SavedRegs::new().expect("kernel heap");
+    assert_eq!(load_objbif(&mut fixture, &mut saved), Ok(NvStatus::OK));
+    fixture.writes.clear();
+    fixture.reads.clear();
+    let (restored, failed) = restore_saved_baselines(&mut fixture, &saved);
+    assert_eq!((restored, failed), (2, false));
+    // Reverse of the write order, and each register read back once.
+    assert_eq!(
+        fixture.writes,
+        vec![
+            (0x8e000, 0x5a00_0000 | 0x8e000),
+            (0x884e8, 0x5a00_0000 | 0x884e8),
+        ]
+    );
+    assert_eq!(fixture.reads.len(), 2);
+    // The surface is back to the baselines.
+    for &(reg, _) in &OBJBIF_REGS {
+        assert_eq!(fixture.mem.get(&reg), Some(&(0x5a00_0000 | reg)));
+    }
+}
+
+/// A register whose baseline cannot be recorded — a PRI fault word or a
+/// failed read — is left untouched and counted as skipped, never written:
+/// the provider does not change a register it cannot restore. The other
+/// region still loads.
+#[test]
+fn objbif_unrecordable_baseline_is_skipped_not_written() {
+    let mut fixture = objbif_fixture_with_baselines();
+    fixture.error_reads.push(0x884e8);
+    let mut saved = SavedRegs::new().expect("kernel heap");
+    assert_eq!(load_objbif(&mut fixture, &mut saved), Ok(NvStatus::OK));
+    assert_eq!(saved.skipped(), 1);
+    assert_eq!(saved.len(), 1);
+    assert!(!fixture.writes.iter().any(|(offset, _)| *offset == 0x884e8));
+    // The second table still loads, with its traced value.
+    assert_eq!(fixture.writes, vec![(0x8e000, 0x4b)]);
 }

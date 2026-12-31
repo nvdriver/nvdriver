@@ -297,7 +297,7 @@ bool nv_rs_uvm_pma_window_enabled(void)
 }
 static unsigned int gv100_cg = 0;
 module_param(gv100_cg, uint, 0444);
-MODULE_PARM_DESC(gv100_cg, "Opt-in GV100 BLCG/SLCG clock gating from 580.178.04 _nv030976rm/_nv030977rm (0=off default, 1=OBJBUS region 0x1000 loaded in the StateLoad order of the original first open; saved baselines restored on teardown) (#1803)");
+MODULE_PARM_DESC(gv100_cg, "Opt-in GV100 BLCG/SLCG clock gating from 580.178.04 _nv030976rm/_nv030977rm (0=off default, 1=OBJBUS region 0x1000 loaded in the StateLoad order of the original first open, 2=OBJBIF BLCG tables 0x0 and 0x8b000; saved baselines restored on teardown) (#1803)");
 u32 nv_rs_gv100_cg(void) { return gv100_cg; }
 static unsigned int v100_hbm_ndiv = 0;
 static atomic_t v100_hbm_ndiv_gen = ATOMIC_INIT(0);

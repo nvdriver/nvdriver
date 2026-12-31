@@ -1,4 +1,6 @@
-//! Opt-in OBJBUS Load clock-gating provider for the bus unit (#1803).
+//! Opt-in GV100 StateLoad clock-gating providers (#1803): the OBJBUS Load
+//! half for the bus unit (`gv100_cg=1`) and the OBJBIF Load BLCG tables
+//! (`gv100_cg=2`).
 //!
 //! The stock 580.178.04 StateLoad (_nv018654rm) runs the GV100 function at
 //! OBJBUS+188 (_nv018574rm) before the OBJBUS+220 half. The 188 half writes
@@ -27,6 +29,26 @@
 //! `load` stage additionally needs the GPU+22c8 byte chain
 //! (_nv019282rm/_nv019141rm), whose providers do not exist yet.
 //!
+//! The OBJBIF Load half (#1803, `gv100_cg=2`) is the other clock-gating
+//! provider of this module. The stock StateLoad runs the OBJBIF function
+//! before the OBJBUS+188 half; the traced first open shows its two BLCG
+//! table writes (reports/original-trace-b3-segment-map.json segment 46
+//! "OBJBIF Load", reports/original-mmiotrace-b3-first/b3-bar0.txt lines
+//! 138876 and 138908):
+//!
+//! ```text
+//! W 0884e8 0x44   (BLCG table 0x0)
+//! W 08e000 0x4b   (BLCG table 0x8b000)
+//! ```
+//!
+//! The core body is `crate::gpu::gv100::load::register_policy` — the
+//! oracle-checked translation of _nv030976rm -> _nv031034rm -> _nv031133/134
+//! (reports/gpu-gv100-register-policy.txt) — run in the original Bif ->
+//! BifAux order. The SLCG register 0x884ec is not loaded: the trace shows it
+//! read-only in the following segment, and its stock caller is not known
+//! yet. The segment's PCIe/XVE programming (the AER masks and the rest) is
+//! outside this provider.
+//!
 //! Declared differences from the traced run:
 //! - The provider reads each register's original value once before writing
 //!   it, so teardown can restore it (the save mechanism of `gm107_cg`
@@ -47,7 +69,7 @@ use core::ffi::c_void;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     bringup::ExecutedStatus, bus_stage, clock_gating, clock_gating_providers as providers,
-    registers::RegisterIo,
+    gv100::load::register_policy, registers::RegisterIo,
 };
 
 unsafe extern "C" {
@@ -64,13 +86,15 @@ pub(crate) const NOTE_RESTORE: u32 = 0x4f42_0002;
 pub(crate) const NOTE_DIAGNOSTIC: u32 = 0x4f42_00d0;
 
 /// What `gv100_cg` selects. `0` is off (the default); `1` loads the OBJBUS
-/// region `0x1000` tables this provider implements. Higher values stay
-/// unassigned until their providers land, and `from_param` rejects them so
-/// the open fails with `-EINVAL` like `gm107_cg` (#2999) does.
+/// region `0x1000` tables; `2` loads the OBJBIF BLCG tables (regions `0x0`
+/// and `0x8b000`). Higher values stay unassigned until their providers land,
+/// and `from_param` rejects them so the open fails with `-EINVAL` like
+/// `gm107_cg` (#2999) does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gv100CgMode {
     Off,
     Objbus,
+    Objbif,
 }
 
 impl Gv100CgMode {
@@ -79,6 +103,7 @@ impl Gv100CgMode {
         match value {
             0 => Some(Gv100CgMode::Off),
             1 => Some(Gv100CgMode::Objbus),
+            2 => Some(Gv100CgMode::Objbif),
             _ => None,
         }
     }
@@ -215,8 +240,9 @@ pub(crate) fn load_objbus<R: RegisterIo>(
 
 /// Restores every saved baseline in exact reverse order and verifies each
 /// register reads back its original value, the way `restore_gm107_cg` (#2999)
-/// does. Returns `(verified_restores, had_failure)`.
-pub(crate) fn restore_objbus<R: RegisterIo>(
+/// does. Shared by the OBJBUS and OBJBIF providers: the record holds whatever
+/// the provider wrote. Returns `(verified_restores, had_failure)`.
+pub(crate) fn restore_saved_baselines<R: RegisterIo>(
     registers: &mut R,
     saved: &SavedRegs,
 ) -> (u32, bool) {
@@ -230,6 +256,52 @@ pub(crate) fn restore_objbus<R: RegisterIo>(
         }
     }
     (restored, failed)
+}
+
+/// Runs the OBJBIF Load BLCG half of StateLoad (`gv100_cg=2`), recording
+/// every baseline it writes into `saved` for the teardown restore. The core
+/// body is the oracle-checked register-policy translation of _nv030976rm,
+/// run in the original Bif -> BifAux order with the no-op child callback
+/// between them. The status is diagnostic: the caller notes it under
+/// `NOTE_STAGE` and keeps going.
+///
+/// The GPU+6d90 policy word the original commits before each write is an
+/// in-memory mirror here: this diagnostic provider does not persist it, and
+/// the two physical writes are the whole oracle. The register surface sees
+/// no reads from the policy path itself — only the baseline reads the save
+/// record makes (the declared difference above).
+pub(crate) fn load_objbif<R: RegisterIo>(
+    registers: &mut R,
+    saved: &mut SavedRegs,
+) -> Result<NvStatus, NvStatus> {
+    let mut io = SavingIo {
+        inner: registers,
+        saved,
+    };
+    let mut state = policy_state();
+    let mut gpu_6d90 = 0u32;
+    register_policy::apply(&mut io, &mut state, &mut gpu_6d90, register_policy::Region::Bif)?;
+    register_policy::child_callback_108(&mut state);
+    register_policy::apply(&mut io, &mut state, &mut gpu_6d90, register_policy::Region::BifAux)?;
+    Ok(NvStatus::OK)
+}
+
+/// The register-policy state as a new GPU object holds it before any
+/// registry read: GPU+6a6c and +6a80 zero, +6d62 clear, and the GPU+22c8 ->
+/// owner +11d8 -> child +183 gate clear. With these words `_nv031034rm`
+/// returns status 0 for both regions, so both tables load enabled — the
+/// values the traced first open shows (`0x44` and `0x4b`). Reading the live
+/// registry and object words is a follow-up, as for the OBJBUS feature words.
+fn policy_state() -> register_policy::State {
+    register_policy::State {
+        inputs: register_policy::Inputs {
+            gpu_6a6c: 0,
+            gpu_6a80: 0,
+            gpu_6d62: false,
+            child_183: false,
+        },
+        gpu_6dc9: false,
+    }
 }
 
 /// The feature words as a new GPU object holds them before any registry

@@ -1393,6 +1393,10 @@ struct StageOwner<'a> {
     /// teardown restores them in reverse order.
     #[cfg(not(nv_rs_edu_guest))]
     gv100_objbus_saved: Option<crate::gv100_objbus_load::SavedRegs>,
+    /// Baselines the opt-in OBJBIF provider (`gv100_cg=2`) saved during
+    /// StateLoad; the teardown restores them in reverse order.
+    #[cfg(not(nv_rs_edu_guest))]
+    gv100_objbif_saved: Option<crate::gv100_objbus_load::SavedRegs>,
     saved_regs: Option<(u32, u32)>,
     mc_reset_status: Option<Result<NvStatus, NvStatus>>,
     mc_load_status: Option<Result<NvStatus, NvStatus>>,
@@ -1482,6 +1486,8 @@ impl<'a> StageOwner<'a> {
             gv100_cg,
             #[cfg(not(nv_rs_edu_guest))]
             gv100_objbus_saved: None,
+            #[cfg(not(nv_rs_edu_guest))]
+            gv100_objbif_saved: None,
             saved_regs: None,
             mc_reset_status: None,
             mc_load_status: None,
@@ -1728,6 +1734,48 @@ impl<'a> StageOwner<'a> {
         let guard = self.guard.as_mut().ok_or(NvStatus::INVALID_LOCK_STATE)?;
         let pci = self.pci_token;
         let outcome = self.mc_load_status.unwrap_or(Err(NvStatus::NOT_SUPPORTED));
+        // #1803: the stock StateLoad also loads the OBJBIF BLCG tables
+        // (_nv030976rm regions 0x0 and 0x8b000 — registers 0x884e8 and
+        // 0x8e000) in the OBJBIF function, which the traced first open runs
+        // before the OBJBUS+188 half. Opt in with gv100_cg=2, in the same
+        // form as gm107_cg (#2999): every original register value is recorded
+        // before it is written and the teardown restores them. The result is
+        // noted, never fatal. The SLCG register 0x884ec is not loaded: the
+        // trace shows it read-only, and its stock caller is not known yet.
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.level >= 3
+            && outcome == Ok(NvStatus::OK)
+            && crate::gv100_objbus_load::Gv100CgMode::from_param(self.gv100_cg)
+                == Some(crate::gv100_objbus_load::Gv100CgMode::Objbif)
+        {
+            // The save record reserves its room on the kernel heap before any
+            // register write, the `gm107_cg` wrapper's allocation order
+            // (#2999). When the heap cannot provide it the provider loads
+            // nothing — no register is written without a baseline — and the
+            // open continues: the provider is diagnostic, never fatal.
+            let status = match crate::gv100_objbus_load::SavedRegs::new() {
+                Some(mut saved) => {
+                    let status = crate::gv100_objbus_load::load_objbif(guard, &mut saved);
+                    let skipped = saved.skipped();
+                    if !saved.is_empty() {
+                        self.gv100_objbif_saved = Some(saved);
+                    }
+                    if skipped > 0 {
+                        // SAFETY: `pci` is the live PCI adapter token for this open.
+                        unsafe {
+                            nv_rs_bringup_note(
+                                pci,
+                                crate::gv100_objbus_load::NOTE_DIAGNOSTIC,
+                                skipped,
+                            )
+                        };
+                    }
+                    status
+                }
+                None => Err(NvStatus::INSUFFICIENT_RESOURCES),
+            };
+            Self::note_status(pci, crate::gv100_objbus_load::NOTE_STAGE, status);
+        }
         // #1803: the stock StateLoad also loads the OBJBUS bus-unit
         // clock-gating tables (BLCG _nv030976rm and SLCG _nv030977rm, region
         // 0x1000) in the OBJBUS+188 half. Opt in with gv100_cg=1, in the same
@@ -1861,17 +1909,17 @@ impl<'a> StageOwner<'a> {
         Ok(ExecutedStatus::completed(NvStatus::OK))
     }
 
-    /// #1803: restores the OBJBUS table baselines the opt-in provider saved
-    /// during StateLoad, in reverse order, verified. The result is noted under
-    /// `NOTE_RESTORE` and the restore never fails the open: the provider is
-    /// opt-in and diagnostic, so a baseline that cannot be restored — a write
-    /// that errors or a read-back that does not match — is carried by the
-    /// note (the verified count, with bit 31 set) instead of turning the
-    /// teardown into an error a load failure would be. It also never skips
-    /// the PMC and bus-mask restores below (review finding F6: one failed
-    /// restore must not skip the others).
+    /// #1803: restores the table baselines the opt-in `gv100_cg` provider
+    /// (OBJBUS or OBJBIF) saved during StateLoad, in reverse order, verified.
+    /// The result is noted under `NOTE_RESTORE` and the restore never fails
+    /// the open: the provider is opt-in and diagnostic, so a baseline that
+    /// cannot be restored — a write that errors or a read-back that does not
+    /// match — is carried by the note (the verified count, with bit 31 set)
+    /// instead of turning the teardown into an error a load failure would be.
+    /// It also never skips the PMC and bus-mask restores below (review
+    /// finding F6: one failed restore must not skip the others).
     #[cfg(not(nv_rs_edu_guest))]
-    fn restore_gv100_objbus(&self, saved: &crate::gv100_objbus_load::SavedRegs) {
+    fn restore_gv100_cg(&self, saved: &crate::gv100_objbus_load::SavedRegs) {
         // SAFETY: `self.lease` is the live GPU lease held for this open, so
         // taking its register I/O lock is sound; the retry on the next line
         // uses the same lease after the first attempt returned an error.
@@ -1893,7 +1941,8 @@ impl<'a> StageOwner<'a> {
                 return;
             }
         };
-        let (restored, failed) = crate::gv100_objbus_load::restore_objbus(&mut guard, saved);
+        let (restored, failed) =
+            crate::gv100_objbus_load::restore_saved_baselines(&mut guard, saved);
         let value = restored | (u32::from(failed) << 31);
         // SAFETY: `self.pci_token` is the live PCI adapter token for this
         // open (or null, which `nv_rs_bringup_note` handles).
@@ -1904,14 +1953,23 @@ impl<'a> StageOwner<'a> {
 
     #[inline(never)]
     fn teardown(&mut self) -> Result<(), i32> {
-        // #1803: restore the OBJBUS table baselines first — they were written
-        // last, so reverse order restores them first. The restore is noted
-        // under `NOTE_RESTORE` and never fails the open: the provider is
-        // opt-in and diagnostic, so a baseline that cannot be restored is
-        // carried by the note, not by the open's result.
+        // #1803: restore the clock-gating table baselines first — they were
+        // written last, so reverse order restores them first. The OBJBUS
+        // tables follow the OBJBIF ones (the traced first open writes the
+        // OBJBIF function first), so the OBJBUS baselines are restored before
+        // the OBJBIF ones. The two modes are exclusive today, so at most one
+        // record is present. The restore is noted under `NOTE_RESTORE` and
+        // never fails the open: the provider is opt-in and diagnostic, so a
+        // baseline that cannot be restored is carried by the note, not by the
+        // open's result.
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(saved) = self.gv100_objbus_saved.take() {
-            self.restore_gv100_objbus(&saved);
+        {
+            if let Some(saved) = self.gv100_objbus_saved.take() {
+                self.restore_gv100_cg(&saved);
+            }
+            if let Some(saved) = self.gv100_objbif_saved.take() {
+                self.restore_gv100_cg(&saved);
+            }
         }
         let Some((saved, saved_bus_mask)) = self.saved_regs.take() else {
             return Ok(());
