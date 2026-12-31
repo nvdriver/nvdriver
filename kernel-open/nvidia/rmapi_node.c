@@ -634,7 +634,7 @@ static void nv_rs_nvenc_work_fn(struct work_struct *work)
     nv_rs_rmapi_lock_acquire();
     if (nv_rs_rmapi_state && !atomic_read(&nv_rs_nvenc_stopping))
         again = nv_rs_nvenc_stats_pass(nv_rs_rmapi_state);
-    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_node_unlock();
     if (again)
         nv_rs_nvenc_schedule();
 }
