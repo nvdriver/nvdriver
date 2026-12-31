@@ -1023,6 +1023,34 @@ Existing entries keep their original numbers.
 
 ## Memory and BAR1
 
+### SD-5257 — Legacy Pascal BAR1 identity map covers the 256 MiB aperture around the USERD pool
+
+- **Stock:** The 580.178.04 driver on a GP104 card (GTX 1070, `10de:1b81`) keeps the BAR1 window
+  usable for the whole aperture: with `modeset` on, a display framebuffer at VRAM offset 4 MiB and
+  other buffers up to 256 MiB are CPU-writable through BAR1 and `cuCtxCreate_v2` succeeds (observed
+  with the stock driver on the board; no stock binary offset is cited for this entry).
+- **nvdriver:** On legacy Pascal (MMU v2, no GSP) `bind_pascal_userd_bar1()` writes a BAR1 page table
+  that maps the USERD pool at VA 2 MiB. The driver also identity-maps PDE0 index 0 and 2..=127
+  (VA 0..2 MiB and 4..256 MiB, one 4 KiB PTE page each), sets the instance limit to 256 MiB - 1,
+  and starts the legacy VRAM heap at the end of the USERD window
+  (`pascal_userd_bar1_window_end()`). `kms_alloc_memory()` refuses a buffer that ends above 256 MiB
+  on legacy Pascal (`!is_gsp_rm`, arch 0x130..0x13f) and falls through to
+  `nv_rs_modeset_vram_alloc()` or page-backed sysmem.
+- **Why:** Without those PDE0 slots a CPU write through BAR1 to the framebuffer (VRAM offset 4 MiB
+  with `modeset=1`) hits an unmapped 2 MiB slot and raises the BAR1 MMU fault `0x259c` bit 4; the
+  scrub channel doorbell then never reaches the PBDMA and `cuCtxCreate_v2` fails with 999 on a cold
+  boot (`53430001 dead0002`/`dead0004`) or hangs.
+- **Stock's likely reason:** Guess: stock's BAR1 page table covers the aperture it hands to KMS, not
+  only the USERD window.
+- **Suspect it when:** A first open faults with `0x259c` bit 4 on Pascal, or a `modeset` KMS
+  allocation on Pascal lands above 256 MiB and falls back to sysmem.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`bind_pascal_userd_bar1`,
+  `pascal_userd_bar1_window_end`, comment `stock divergence SD-5257`), `src/nvidia/kernel/rmapi_node.rs`
+  (`activate_legacy_runtime`), `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_alloc_memory`,
+  `kms_bar1_outside_pascal_window`).
+- **Status:** open. Cold boot verified on a GTX 1070 (`cuCtxCreate_v2` = 0, D2D 214.7 GB/s); no
+  hardware result for a buffer ending above 256 MiB yet.
+
 ### SD-5204 — Device physicality on EGM requests and duplicated Devices
 
 - **Stock:** [S] 580.178.04 `rmapi_deprecated_vidheapctrl.c:137–148` selects class 0x42 for nonvirtual
