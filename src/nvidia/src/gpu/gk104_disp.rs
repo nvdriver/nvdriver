@@ -36,6 +36,8 @@ pub const GK104_AUX_HYBRID_PADCTL: u32 = 0x40;
 pub const GK104_AUX_HYBRID_SPARE: u32 = 0x4c;
 
 pub const GK104_AUX_CTL_TRANSACTREQ: u32 = 1 << 16;
+/// Zero-byte address-only AUX request bit (`nouveau` `auxg94.c`: `0x0000_0100`).
+pub const GK104_AUX_CTL_ADDRESS_ONLY: u32 = 1 << 8;
 pub const GK104_AUX_CTL_RESET: u32 = 1 << 31;
 pub const GK104_AUX_STAT_HPD_PLUGGED: u32 = 1 << 28;
 /// Reply code in `AUX_STAT` bits `[19:16]`: zero is ACK (`auxg94.c`).
@@ -235,7 +237,12 @@ fn aux_request(
 
     io.write32(b + GK104_AUX_ADDR, addr)?;
     let owned = read32_checked(io, b + GK104_AUX_CTL)? & !GK104_AUX_CTL_REQUEST_MASK;
-    let ctrl = owned | ((u32::from(cmd) & 0xf) << 12) | (((len as u32) - 1) & 0xf);
+    let len_bits = if len == 0 {
+        GK104_AUX_CTL_ADDRESS_ONLY
+    } else {
+        ((len as u32) - 1) & 0xf
+    };
+    let ctrl = owned | ((u32::from(cmd) & 0xf) << 12) | len_bits;
     io.write32(b + GK104_AUX_CTL, ctrl | GK104_AUX_CTL_RESET)?;
     io.write32(b + GK104_AUX_CTL, ctrl)?;
     io.write32(b + GK104_AUX_CTL, ctrl | GK104_AUX_CTL_TRANSACTREQ)?;
@@ -344,23 +351,29 @@ pub fn aux_dpcd_write(
     Ok(data.len())
 }
 
-fn read_edid_block(
+/// Sends a zero-byte address-only I2C-over-AUX STOP (`DP_AUX_CMD_I2C_READ` with
+/// MOT cleared and `GK104_AUX_CTL_ADDRESS_ONLY` set, per `nouveau` `auxg94.c`)
+/// to terminate an open MOT transaction after an early error exit.
+fn aux_i2c_stop(io: &mut impl RegisterIo, port: u8, addr: u32) -> Result<u32, NvStatus> {
+    let b = aux_base(port);
+    aux_acquire(io, b)?;
+    let res = aux_request(io, b, DP_AUX_CMD_I2C_READ, addr, 0, &[], &mut []);
+    let rel = aux_release(io, b);
+    match res {
+        Ok(stat) => {
+            rel?;
+            Ok(stat)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn read_edid_block_body(
     io: &mut impl RegisterIo,
     port: u8,
-    start_offset: u8,
     block: &mut [u8; 128],
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
-    let _ = aux_xfer_ack_retry(
-        io,
-        port,
-        DP_AUX_CMD_I2C_WRITE_MOT,
-        0x50,
-        &[start_offset],
-        &mut [],
-        16,
-        delay_us,
-    )?;
     const MAX_ZERO_READS: usize = 16;
     let mut off = 0usize;
     let mut zero_reads = 0usize;
@@ -396,6 +409,32 @@ fn read_edid_block(
     Ok(())
 }
 
+fn read_edid_block(
+    io: &mut impl RegisterIo,
+    port: u8,
+    start_offset: u8,
+    block: &mut [u8; 128],
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), NvStatus> {
+    let _ = aux_xfer_ack_retry(
+        io,
+        port,
+        DP_AUX_CMD_I2C_WRITE_MOT,
+        0x50,
+        &[start_offset],
+        &mut [],
+        16,
+        delay_us,
+    )?;
+    let res = read_edid_block_body(io, port, block, delay_us);
+    if res.is_err() {
+        // Best-effort I2C STOP (MOT=0 address-only) so the sink is not left
+        // mid-transaction; preserve the original error regardless of cleanup.
+        crate::discard::status(aux_i2c_stop(io, port, 0x50));
+    }
+    res
+}
+
 /// Reads a 128-byte (or 256-byte with 1 CTA/CEA extension) EDID over I2C-over-AUX (`0x50`).
 ///
 /// Validates the 8-byte EDID 1.4 header (`00 ff ff ff ff ff ff 00`) and 8-bit checksum
@@ -416,7 +455,7 @@ pub fn aux_read_edid(
     read_edid_block(io, port, 0, &mut base, &mut delay_us)?;
 
     const EDID_HDR: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
-    if base[0..8] != EDID_HDR || edid_checksum(&base) != 0 {
+    if !le::idx::eq(&base[0..8], &EDID_HDR) || edid_checksum(&base) != 0 {
         return Err(INVALID_DATA);
     }
 
@@ -776,6 +815,10 @@ mod tests {
                 if (value & GK104_AUX_CTL_TRANSACTREQ) != 0 {
                     self.ctl_attempts += 1;
                     self.last_cmd = ((value >> 12) & 0xf) as u8;
+                    if (value & GK104_AUX_CTL_ADDRESS_ONLY) != 0 {
+                        self.last_recv = 0;
+                        return Ok(());
+                    }
                     let req_len = ((value & 0xf) + 1) as usize;
                     let recv = self.short_read_len.map_or(req_len, |n| n.min(req_len));
                     self.last_recv = recv as u32;
@@ -953,5 +996,17 @@ mod tests {
             );
             assert_eq!(untouched, [0x5a; 256]);
         }
+
+        // Zero-byte ACK stall after opening MOT write issues an address-only I2C STOP
+        // (MOT=0) and preserves INVALID_DATA.
+        let mut regs = MockGk104Aux::new(edid);
+        regs.short_read_len = Some(0);
+        let mut untouched = [0x5a; 256];
+        assert_eq!(
+            aux_read_edid(&mut regs, 1, &mut untouched, |_| {}),
+            Err(INVALID_DATA)
+        );
+        assert_eq!(regs.last_cmd, DP_AUX_CMD_I2C_READ);
+        assert_eq!(untouched, [0x5a; 256]);
     }
 }
