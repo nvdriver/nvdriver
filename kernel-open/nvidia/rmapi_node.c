@@ -852,7 +852,7 @@ static int nv_rs_pid_info(u32 init_pid, u64 *start_time_out, s32 *nice_out, u32 
         if (start_time_out)
             *start_time_out = (leader ? leader : current)->start_boottime;
         if (nice_out)
-            *nice_out = task_nice(current);
+            *nice_out = task_nice(leader ? leader : current);
         if (uid_out)
             *uid_out = __kuid_val(current_uid());
         if (euid_out)
@@ -12220,7 +12220,9 @@ int nv_rs_current_nice(void)
     rcu_read_unlock();
     return (int)nice;
 #else
-    return task_nice(current);
+    struct task_struct *leader = READ_ONCE(current->group_leader);
+
+    return task_nice(leader ? leader : current);
 #endif
 }
 
@@ -19144,7 +19146,11 @@ int nv_rs_rmapi_node_init(void)
             dev_t ctl_dev = MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR);
             dev_t gpu_dev = MKDEV(NV_RS_COMPAT_MAJOR, 0);
 
+#ifdef NV_RS_GPL_CLASS_DEVICE
             if (nv_rs_devnode_class()) {
+#else
+            {
+#endif
                 if (register_chrdev_region(ctl_dev, 1, "nvidia-ctl") == 0) {
                     cdev_init(&nv_rs_compat_ctl_cdev, &nv_rs_rmapi_operations);
                     nv_rs_compat_ctl_cdev.owner = THIS_MODULE;
@@ -19345,13 +19351,15 @@ void nv_rs_rmapi_node_exit(void)
         unregister_chrdev_region(MKDEV(NV_RS_COMPAT_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);
         nv_rs_compat_gpu_registered = false;
     }
-#ifdef NV_RS_GPL_CLASS_DEVICE
     if (nv_rs_compat_ctl_registered) {
+#ifdef NV_RS_GPL_CLASS_DEVICE
         device_destroy(nv_rs_compat_class, MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR));
+#endif
         cdev_del(&nv_rs_compat_ctl_cdev);
         unregister_chrdev_region(MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR), 1);
         nv_rs_compat_ctl_registered = false;
     }
+#ifdef NV_RS_GPL_CLASS_DEVICE
     if (nv_rs_compat_class) {
         class_destroy(nv_rs_compat_class);
         nv_rs_compat_class = NULL;
