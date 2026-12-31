@@ -60,8 +60,10 @@ static inline int nv_rs_drm_dma_map_sgt(struct device *dev, struct sg_table *sgt
 }
 
 #define dma_map_sgtable(dev, sgt, dir, attrs) nv_rs_drm_dma_map_sgt(dev, sgt, dir, attrs)
+#ifdef CONFIG_X86
 #undef pgprot_writecombine
 #define pgprot_writecombine(prot) pgprot_noncached(prot)
+#endif
 #endif
 
 #ifdef NV_RS_HAVE_LINUX_APERTURE_H
@@ -648,7 +650,11 @@ struct nv_rs_semsurf_wait_cb {
 	struct dma_fence_cb cb;
 	struct list_head node;
 	struct list_head pending_link;
+#ifdef KBUILD_MODNAME
+	struct delayed_work signal_work;
+#else
 	struct work_struct signal_work;
+#endif
 	struct completion handoff_done;
 	struct dma_fence *in_fence;
 	refcount_t refs;
@@ -3404,7 +3410,7 @@ static bool nv_rs_cancel_pending_waits(struct nv_rs_gem_object *match_ctx)
 			 * it publishes its work/FIFO entry and drain it before returning. */
 			wait_for_completion(&wcb->handoff_done);
 #ifdef KBUILD_MODNAME
-			flush_workqueue(system_wq);
+			flush_delayed_work(&wcb->signal_work);
 #else
 			flush_work(&wcb->signal_work);
 #endif
@@ -3498,7 +3504,11 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 						WRITE_ONCE(wcb->retry_us, delay ? delay * 2 : 1000);
 					list_add_tail(&wcb->node, &ctx_gem->fence_signal_list);
 					refcount_inc(&wcb->refs);
+#ifdef KBUILD_MODNAME
+					if (!queue_delayed_work(nv_rs_fence_wq, &wcb->signal_work, 0))
+#else
 					if (!queue_work(nv_rs_fence_wq, &wcb->signal_work))
+#endif
 						refcount_dec(&wcb->refs);
 					spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
 					return;
@@ -3516,8 +3526,13 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 
 static void nv_rs_semsurf_wait_cb_work(struct work_struct *work)
 {
+#ifdef KBUILD_MODNAME
+	struct nv_rs_semsurf_wait_cb *wcb =
+		container_of(to_delayed_work(work), struct nv_rs_semsurf_wait_cb, signal_work);
+#else
 	struct nv_rs_semsurf_wait_cb *wcb =
 		container_of(work, struct nv_rs_semsurf_wait_cb, signal_work);
+#endif
 	struct nv_rs_gem_object *ctx_gem = wcb->ctx_gem;
 	unsigned int delay = READ_ONCE(wcb->retry_us);
 
@@ -3557,10 +3572,15 @@ static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
 	wcb->drop_only = closing;
 	refcount_inc(&wcb->refs);
 	list_add_tail(&wcb->node, &ctx_gem->fence_signal_list);
+#ifdef KBUILD_MODNAME
+	queued = queue_delayed_work(nv_rs_fence_wq ? nv_rs_fence_wq : system_wq,
+				    &wcb->signal_work, 0);
+#else
 	if (nv_rs_fence_wq)
 		queued = queue_work(nv_rs_fence_wq, &wcb->signal_work);
 	else
 		queued = schedule_work(&wcb->signal_work);
+#endif
 	if (!queued) {
 		/* Keep wcb on fence_signal_list with its list ref (refs >= 2 while
 		 * fence_signal_lock is held) so drain_pending / drop_queued drops
@@ -3879,8 +3899,13 @@ static int nv_rs_ioctl_gem_import_userspace_memory(struct drm_device *dev,
 
 #ifdef KBUILD_MODNAME
 	mmap_read_lock(current->mm);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
 	pinned = pin_user_pages((unsigned long)p->address, (unsigned long)nr_pages,
 				FOLL_WRITE | FOLL_LONGTERM, pages);
+#else
+	pinned = pin_user_pages((unsigned long)p->address, (unsigned long)nr_pages,
+				FOLL_WRITE | FOLL_LONGTERM, pages, NULL);
+#endif
 	mmap_read_unlock(current->mm);
 #else
 	pinned = pin_user_pages_fast((unsigned long)p->address, (int)nr_pages,
@@ -3907,6 +3932,9 @@ static int nv_rs_ioctl_gem_import_userspace_memory(struct drm_device *dev,
 	mmgrab(mm);
 	nv_gem->pinned_mm = mm;
 #else
+	/* Without mmgrab/mmdrop (__mmdrop is EXPORT_SYMBOL_GPL), release the
+	 * accounting charge now so mm->pinned_vm never leaks on GEM destroy. */
+	atomic64_sub(nr_pages, &mm->pinned_vm);
 	nv_gem->pinned_mm = NULL;
 #endif
 	nv_gem->nv_dev = nv_dev;
@@ -3919,8 +3947,8 @@ static int nv_rs_ioctl_gem_import_userspace_memory(struct drm_device *dev,
 	if (ret) {
 		unpin_user_pages(pages, nr_pages);
 		kvfree(pages);
-		atomic64_sub(nr_pages, &mm->pinned_vm);
 #if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_MM_REF)
+		atomic64_sub(nr_pages, &mm->pinned_vm);
 		mmdrop(mm);
 #endif
 		kfree(nv_gem);
@@ -4630,7 +4658,11 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 	}
 	INIT_LIST_HEAD(&wcb->node);
 	INIT_LIST_HEAD(&wcb->pending_link);
+#ifdef KBUILD_MODNAME
+	INIT_DELAYED_WORK(&wcb->signal_work, nv_rs_semsurf_wait_cb_work);
+#else
 	INIT_WORK(&wcb->signal_work, nv_rs_semsurf_wait_cb_work);
+#endif
 	init_completion(&wcb->handoff_done);
 	wcb->in_fence = in_fence; /* Retain fence ref until callback fires or is canceled. */
 	refcount_set(&wcb->refs, 2); /* 1 temporary creator ref + 1 callback ownership ref. */
@@ -4688,7 +4720,7 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 			} else {
 				wait_for_completion(&wcb->handoff_done);
 	#ifdef KBUILD_MODNAME
-			flush_workqueue(system_wq);
+			flush_delayed_work(&wcb->signal_work);
 #else
 			flush_work(&wcb->signal_work);
 #endif

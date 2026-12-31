@@ -110,8 +110,10 @@ static inline ktime_t nv_rs_kms_ktime_get(void)
 #define ktime_get() nv_rs_kms_ktime_get()
 #define ktime_get_ns() nv_rs_kms_ktime_get_ns()
 #define ktime_get_boottime_ns() nv_rs_kms_ktime_get_ns()
+#ifdef CONFIG_X86
 #undef pgprot_writecombine
 #define pgprot_writecombine(prot) pgprot_noncached(prot)
+#endif
 #endif
 
 #include "nv_rs_kms_abi.h"
