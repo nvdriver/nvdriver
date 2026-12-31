@@ -8925,7 +8925,7 @@ mod version_negotiation_tests {
         // A 610.43.03 libcuda maps libcuda.so.610.43.03; it never sends 0xd2 and opens
         // /dev/nvidia-uvm before (or without) its 0x101 probe, so both the probe hint and the UVM
         // file open must read 610 from the mapped file name, under the same auto/permissive gate.
-        let mut node: ControlNode<0, 0> = ControlNode::new();
+        let mut node = boxed_node();
         node.configure_version_for_test(false, true, b"580.178.04");
         assert_eq!(node.caller_lib_version_major(b"610.43.03"), Some(610));
         assert_eq!(node.caller_lib_version_major(b"610"), Some(610));
@@ -8949,7 +8949,7 @@ mod version_negotiation_tests {
         node.close(0x9701);
 
         // Pinned driver_version and strict_version_check=1 ignore the caller release.
-        let mut pinned: ControlNode<0, 0> = ControlNode::new();
+        let mut pinned = boxed_node();
         pinned.configure_version_for_test(false, false, b"580.178.04");
         assert_eq!(pinned.caller_lib_version_major(b"610.43.03"), None);
         assert_eq!(
@@ -8957,7 +8957,7 @@ mod version_negotiation_tests {
             0
         );
         assert_eq!(pinned.negotiated_major(0x9702), Some(580));
-        let mut strict: ControlNode<0, 0> = ControlNode::new();
+        let mut strict = boxed_node();
         strict.configure_version_for_test(true, true, b"580.178.04");
         assert_eq!(strict.caller_lib_version_major(b"610.43.03"), None);
         assert_eq!(
