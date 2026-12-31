@@ -337,16 +337,35 @@ static void test_invalidated_temp_is_gone_at_once(void)
         .volt_mv = 825,
         .valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_VOLT,
     };
+    struct nv_rs_hwmon_sample zero_c = {
+        .temp_mc = 0,
+        .valid_mask = NV_RS_HWMON_VALID_TEMP,
+    };
+    struct nv_rs_hwmon_sample subzero_c = {
+        .temp_mc = -12000,
+        .valid_mask = NV_RS_HWMON_VALID_TEMP,
+    };
+    struct nv_rs_hwmon_sample volt_only = {
+        .volt_mv = 900,
+        .valid_mask = NV_RS_HWMON_VALID_VOLT,
+    };
     long volt = 0;
 
     reset_slot();
     mock_set_hwmon_poll_ms(0);
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 6) == 0, "register");
+    nv_rs_hwmon_update_sample(6, &zero_c);
+    CHECK(read_temp() == 0, "0 C publishes valid 0 mC");
+    nv_rs_hwmon_update_sample(6, &subzero_c);
+    CHECK(read_temp() == -12000, "-12 C publishes valid -12000 mC");
     nv_rs_hwmon_update_sample(6, &m);
     CHECK(read_temp() == 65000, "published temperature");
     nv_rs_hwmon_invalidate_temp(6);
     CHECK(read_temp() == -ENODATA, "invalidated temperature is gone without waiting");
     CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 825, "unrelated voltage stays");
+    nv_rs_hwmon_update_sample(6, &volt_only);
+    CHECK(read_temp() == -ENODATA, "later non-temp update keeps invalidated temp -ENODATA");
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 900, "later non-temp update refreshes voltage");
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);
 }

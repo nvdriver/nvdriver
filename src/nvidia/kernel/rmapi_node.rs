@@ -1364,6 +1364,7 @@ std::thread_local! {
     #[cfg(feature = "host")]
     pub(crate) static TEST_HWMON_TEMP_LIMITS_INVALIDATED: core::cell::Cell<Option<u32>> =
         const { core::cell::Cell::new(None) };
+    #[cfg(feature = "host")]
     pub(crate) static TEST_HWMON_TEMP_INVALIDATED: core::cell::Cell<Option<u32>> =
         const { core::cell::Cell::new(None) };
 }
