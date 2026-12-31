@@ -1523,6 +1523,8 @@ struct RootSlot {
     pid_token: u64,
     /// The counted `struct pid` of the root's process (`nv_rs_rmapi_os_get_pid`), dropped with the slot; 0 for none.
     pid_ref: u64,
+    /// That process itself made the root. Otherwise its number was looked up later and can be a reused one.
+    pid_is_creator: bool,
 }
 
 const EMPTY_ROOT: RootSlot = RootSlot {
@@ -1535,6 +1537,7 @@ const EMPTY_ROOT: RootSlot = RootSlot {
     owner: 0,
     pid_token: 0,
     pid_ref: 0,
+    pid_is_creator: false,
 };
 
 /// The last token given to GSP-RM as a root's `pOsPidInfo`. Tokens are not reused, so a sample of a freed root names
@@ -2154,6 +2157,17 @@ fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
     (m.used && m.class == CLASS_ROOT && m.retired.is_none()).then_some(m)
 }
 
+/// Another file's live root must belong to the calling process. A numeric PID can be reused.
+fn fifo_clients_owned(gpu: u32, owner: u64, params: &[u8], count: usize) -> bool {
+    let caller = crate::rmapi_node::current_tgid() as u64;
+    (0..count).all(|i| {
+        find_root_slot(gpu, rd(params, 24 + 4 * i)).is_some_and(|slot| {
+            let root = &active_roots()[slot];
+            root.owner == owner || (root.pid_is_creator && root.pid_ref == caller)
+        })
+    })
+}
+
 fn find_retired_root(gpu: u32, client: u32) -> Option<usize> {
     mirrors()[..mirror_hi()].iter().position(|m| {
         m.used
@@ -2231,6 +2245,7 @@ fn add(m: Mirror) -> bool {
                 owner: m.owner,
                 pid_token: 0,
                 pid_ref: 0,
+                pid_is_creator: false,
             };
             if ri + 1 > roots_hi() {
                 set_roots_hi(ri + 1);
@@ -2985,6 +3000,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> 
         if let Some(i) = find_root_slot(g.gpu_id, client) {
             let slot = &mut roots_table()[i];
             (slot.pid_token, slot.pid_ref) = (pid_token, pid_ref);
+            slot.pid_is_creator = pid_ref != 0 && pid_ref == crate::rmapi_node::current_tgid() as u64;
             return true;
         }
     }
@@ -5848,6 +5864,26 @@ pub(crate) fn pre_for_file(
             wr(top, 28, status(r));
             return Some(0);
         }
+        // A native block with a null event is self-contained. Check the list length and client
+        // ownership before the RPC (stock divergence SD-5258).
+        objs::FIFO_DISABLE_CHANNELS
+            if m.class == 0x2080
+                && nested.is_empty()
+                && rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED == 0 =>
+        {
+            let count = rd(params, 4) as usize;
+            let st = if rd64(params, 16) != 0 {
+                if kernel_caller { ST_NOT_SUPPORTED } else { ST_INSUFFICIENT_PERMISSIONS }
+            } else if count > objs::DISABLE_CHANNELS_MAX {
+                ST_INVALID_ARGUMENT
+            } else if !kernel_caller && !fifo_clients_owned(m.gpu, owner, params, count) {
+                ST_INSUFFICIENT_PERMISSIONS
+            } else {
+                status(g.rm_control(client, object, cmd, params))
+            };
+            wr(top, 28, st);
+            return Some(0);
+        }
         // NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST (0x20800124): embedded user pointer `classList`.
         // Never forward raw userspace pointers to GSP-RM; answer via kernel-side fallback.
         0x2080_0124 => return None,
@@ -6650,8 +6686,9 @@ fn forward_r620_resized_gsp(
     let gsp_status = r.map(|(st, _)| st).ok();
     let mut r620_pwr_rails = None;
     let mut r620_therm_map = None;
-    let st = match fw::route_control_reply(r) {
-        Some(Ok(v580)) => {
+    let st = match r620::route_resized_reply(cmd, r) {
+        Some(Ok(None)) => 0,
+        Some(Ok(Some(v580))) => {
             if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
                 r620_pwr_rails = pwr_bindings.rediscovered(v580);
             } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO {
@@ -7381,13 +7418,15 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
         }
         ht::CMD_THERMAL_EVENT_TEMP => mirror_thermal_event(params, &mut sample),
         0x2080_0513 => {
-            if let Some(c) = nvml_ctrl::parse_thermal_system_execute_v2_temp_c(params) {
+            if let Some(c) = nvml_ctrl::parse_thermal_system_execute_v2_raw_temp_c(params) {
+                let valid = ht::gsp_valid_temp_c(c);
                 if let Some(f) = node.gpus.facts_mut(gpu_id) {
-                    f.temp_celsius = c as i32;
+                    f.set_temp_celsius(valid);
                 }
-                if (1..=150).contains(&c) {
-                    sample.temp_mc = (c as i32) * 1000;
-                    sample.valid_mask |= ht::VALID_TEMP;
+                if let Some(valid_c) = valid {
+                    sample.set_temp_c(valid_c);
+                } else {
+                    crate::rmapi_node::invalidate_temp_for_hwmon(gpu_id);
                 }
             }
         }
@@ -9860,7 +9899,7 @@ fn pre_free_virtual_sparse(
         let reflushed = if flush_ok {
             g.flush_pt_writes().is_ok()
         } else {
-            g.mem.drain_bar1_wc();
+            g.mem.drain_pt_writes();
             false
         };
         let reinvalidated = tlb_ok && g.mem.tlb_invalidate(root).is_ok();
@@ -16193,7 +16232,9 @@ pub(crate) fn refuse_uncertain_start(node: &Node, owner: u64, escape: u32, top: 
     };
     let stopped = |client, vas, channel| {
         let classes = &node.classes;
-        classes.must_stay_stopped(m.gpu, classes.resolve_space_id(client, vas, vas, channel))
+        let space = classes.resolve_space_id(client, vas, vas, channel);
+        classes.note_start(m.gpu, space);
+        classes.must_stay_stopped(m.gpu, space)
     };
     // Not the wrong kind of object: the usual answer to that comes later.
     if cmd == nv_rs_core::rmapi::channel::CMD_SCHEDULE && m.class != 0xa06c {
@@ -16377,8 +16418,8 @@ pub(crate) fn ga10x_page_directory_target(client: u32, vas: u32) -> Option<(u32,
 pub(crate) use crate::ga10x_mem::PtWindow;
 
 /// A zeroed 4 KiB UVM page table in `gpu`'s kernel-side video memory ([`nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem`]),
-/// the [`uvm_pt_generation`] of the allocator it came from, and the BAR1 window the tree writes it through
-/// ([`uvm_pt_wr64`], also under `.mmap` without this lock). `None`: `option_sys`, not a GA10x GPU, no BAR1
+/// the [`uvm_pt_generation`] of the allocator it came from, and the window the tree writes it through
+/// ([`uvm_pt_wr64`], also under `.mmap` without this lock). `None`: `option_sys`, not a GA10x GPU, no
 /// write-combined window or no free page in it, or past half the area. The caller holds the RM API node's lock.
 #[cfg(not(test))]
 pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWindow)> {
@@ -16388,7 +16429,7 @@ pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWi
     if !nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem(option_sys, window.is_some(), g.mem.int_used, area) {
         return None;
     }
-    Some((g.mem.alloc_pt()?, g.mem.generation, window?))
+    Some((g.mem.alloc_uvm_pt()?, g.mem.generation, window?))
 }
 
 /// The generation of `gpu`'s kernel-side video memory allocator; `None`: it has none now. The caller holds the RM
@@ -16429,7 +16470,7 @@ pub(crate) fn uvm_pt_zero64_batch(window: &PtWindow, pa: u64, count: u32) -> boo
 }
 
 /// One entry of a table of [`uvm_pt_alloc`] through `window`, the read beside [`uvm_pt_wr64`]. `None`: `pa` is
-/// outside the window, or the BAR1 read failed. A failed read is not a zero entry.
+/// outside the window, or the read failed. A failed read is not a zero entry.
 #[cfg(not(test))]
 pub(crate) fn uvm_pt_rd64(window: &PtWindow, pa: u64) -> Option<u64> {
     window.rd64(pa)
@@ -17734,6 +17775,9 @@ fn require_copyback(r: Result<(u32, bool), i32>) -> Result<u32, i32> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::CurrentTaskGuard;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
@@ -18067,9 +18111,9 @@ mod tests {
         }
     }
 
-    struct CurrentTaskGuard;
+    pub(crate) struct CurrentTaskGuard;
     impl CurrentTaskGuard {
-        fn enter(tgid: u32, nice: i32) -> Self {
+        pub(crate) fn enter(tgid: u32, nice: i32) -> Self {
             // SAFETY: sets thread-local host test stub state for the current test thread only.
             unsafe { nv_rs_test_set_current_task(true, tgid, u64::from(tgid), 1000, nice, false) };
             Self
@@ -18141,6 +18185,7 @@ mod tests {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -18384,6 +18429,14 @@ mod tests {
         assert_eq!(counts().1, frees + 1, "a freed mapper frees its ring");
     }
 
+    /// The client's mirrors go, also when an assertion fails.
+    struct Mirrors(u32, u32);
+    impl Drop for Mirrors {
+        fn drop(&mut self) {
+            drop_client(self.0, self.1);
+        }
+    }
+
     /// A new mapper's ring is allocated before its notification memory and surface are looked at
     /// (`memmapperConstruct_IMPL`), and a mapper that is refused leaves no slot behind.
     #[test]
@@ -18391,13 +18444,6 @@ mod tests {
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         let _none_left = NoMemMappers::new();
         let (gpu, owner, client, parent, object) = (0xd1e1, 7u64, 0xc1d0_0002u32, 0x2080_0001u32, 0x00fe_0002u32);
-        /// The client's mirrors go, also when an assertion fails.
-        struct Mirrors(u32, u32);
-        impl Drop for Mirrors {
-            fn drop(&mut self) {
-                drop_client(self.0, self.1);
-            }
-        }
         assert!(add(Mirror { gpu, owner, client, parent: client, object: parent, class: 0x2080, ..EMPTY }));
         let _mirrors = Mirrors(gpu, client);
         let node = Node::new();
@@ -18932,6 +18978,35 @@ mod tests {
                 assert_eq!(words, [client, 0, client, CLASS_ROOT, client, pid]);
                 assert_eq!(rd64(&sent, H + ROOT_OS_PID_INFO), pid_info);
             }
+        });
+        // SAFETY: as above
+        unsafe { fixture_gsp_regs(false) };
+    }
+
+    /// A file can pass to another process before its client gets a firmware root, and the creator's number can be
+    /// reused by then. Only a root made by the client's own process proves which process that is.
+    #[test]
+    fn only_the_creating_process_confirms_a_root() {
+        const H: usize = nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES;
+        let gpu = 0xd1e1;
+        let mut node = Node::new();
+        let user = client_of(&mut node, 4242);
+        let owner = node.server.client_owner(user).unwrap();
+        let ok = [0u8; H + nv_rs_core::gpu::kchan::CLIENT_PARAMS];
+        let replies: [(u32, &[u8]); 2] = [(fw::function::GSP_RM_ALLOC, &ok), (fw::function::GSP_RM_ALLOC, &ok)];
+        // SAFETY: a fixture switch; the kernel-unit tests run on one thread
+        unsafe { fixture_gsp_regs(true) };
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                for (task, confirmed) in [(4242, true), (4300, false)] {
+                    let _task = CurrentTaskGuard::enter(task, 0);
+                    let _root = Mirrors(gpu, user);
+                    assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                    let root = active_roots()[find_root_slot(gpu, user).unwrap()];
+                    assert_eq!((root.pid_ref as u32, root.pid_is_creator), (4242, confirmed));
+                }
+            });
         });
         // SAFETY: as above
         unsafe { fixture_gsp_regs(false) };
@@ -22029,6 +22104,7 @@ mod tests {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -26396,6 +26472,7 @@ mod tests {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -27757,14 +27834,159 @@ mod tests {
         params: &mut [u8],
         nested: &mut [u8],
     ) -> (Option<i32>, u32) {
+        control_through_pre_with_flags(node, (client, owner), object, cmd, 0, params, nested)
+    }
+
+    fn control_through_pre_with_flags(
+        node: &mut Node,
+        (client, owner): (u32, u64),
+        object: u32,
+        cmd: u32,
+        flags: u32,
+        params: &mut [u8],
+        nested: &mut [u8],
+    ) -> (Option<i32>, u32) {
         let mut top = [0u8; 32];
         wr(&mut top, 0, client);
         wr(&mut top, 4, object);
         wr(&mut top, 8, cmd);
+        wr(&mut top, 12, flags);
         wr(&mut top, 24, params.len() as u32);
         let mut engine = nv_rs_core::rmapi::channel::NoEngine;
         let handled = pre(node, &mut engine, owner, true, 0x2a, &mut top, params, nested);
         (handled, rd(&top, 28))
+    }
+
+    #[test]
+    fn fifo_disable_channels_checks_the_list_before_sending_it() {
+        const CMD: u32 = 0x2080_110b;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let task = CurrentTaskGuard::enter(4243, 0);
+        let mut node = Node::new();
+        let (gpu, user, client, sub) = (0xf10, 7u64, 0xc1d0_0010, 0x2080_0010);
+        let (second, foreign, elsewhere, other_file) = (client + 1, client + 2, client + 3, client + 4);
+        let root = |gpu, owner, client, pid| {
+            assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+            let guard = Mirrors(gpu, client);
+            let slot = find_root_slot(gpu, client).unwrap();
+            roots_table()[slot].pid_ref = take_pid(pid);
+            roots_table()[slot].pid_is_creator = pid != 0;
+            guard
+        };
+        let _second = root(gpu, user, second, 0);
+        let foreign_root = root(gpu, user + 1, foreign, 4244);
+        let _elsewhere = root(gpu + 1, user, elsewhere, 4243);
+        let _other_file = root(gpu, user + 2, other_file, 4243);
+        let _no_process = root(gpu, user + 3, client + 5, 0);
+        let _late_lookup = root(gpu, user + 4, client + 6, 4243);
+        roots_table()[find_root_slot(gpu, client + 6).unwrap()].pid_is_creator = false;
+
+        let fifo = (0x2080, CMD, 0);
+        let mut run = |gsp: &mut crate::ga10x_gsp::Ga10xGsp, owner, (class, cmd, flags),
+                       params: &mut [u8], nested: &mut [u8]| {
+            let _client = root(gpu, owner, client, if owner == user { 4243 } else { 0 });
+            assert!(add(Mirror { gpu, owner, client, object: sub, parent: client, class, ..EMPTY }));
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                control_through_pre_with_flags(&mut node, (client, owner), sub, cmd, flags, params, nested)
+            })
+        };
+        let ok = control_reply(CMD, 0, &[]);
+        let refused = control_reply(CMD, 0x56, &[]);
+        let success = (fw::function::GSP_RM_CONTROL, ok.as_slice());
+        let error = (fw::function::GSP_RM_CONTROL, refused.as_slice());
+        let replies = [success, success, success, error, success, success, success];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let mut check = |owner, (class, cmd, flags), input: &[u8], nested: &mut [u8], want: Option<u32>, send: bool| {
+                let mut params = input.to_vec();
+                let page = gsp.test_cmdq_writes();
+                let result = run(gsp, owner, (class, cmd, flags), &mut params, nested);
+                assert_eq!(result, (want.map(|_| 0), want.unwrap_or(0)),
+                    "owner {owner:#x}, class {class:#x}, cmd {cmd:#x}, count {}, size {}", rd(input, 4), input.len());
+                assert_eq!(gsp.test_cmdq_writes(), page + u32::from(send));
+                assert_eq!(params, input);
+                if send {
+                    let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+                    let sent = gsp.test_cmdq_payload(page, h + input.len());
+                    assert_eq!((rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)), (client, sub, CMD));
+                    assert_eq!(rd(&sent, 16), 536);
+                    assert_eq!(&sent[h..], input);
+                }
+            };
+            let mut p = [0u8; 536];
+            p[0] = 1;
+            p[8] = 1;
+            p[9] = 1;
+            for i in 0..64 {
+                wr(&mut p, 24 + 4 * i, if i == 63 { second } else { client });
+                wr(&mut p, 280 + 4 * i, 0x4000 + i as u32);
+            }
+            wr(&mut p, 4, 64);
+            check(user, fifo, &p, &mut [], Some(0), true);
+            check(user, fifo, &p[..535], &mut [], Some(0x1f), false);
+            check(user, fifo, &[0; 537], &mut [], Some(0x1f), false);
+            check(user, (0x2080, CMD, 4), &p, &mut [], None, false);
+            check(user, (0x0080, CMD, 0), &p, &mut [], None, false);
+            check(user, fifo, &p, &mut [0], None, false);
+            check(KERNEL_MODESET_OWNER, (0x2080, 0x2080_0122, 0), &[0; 48], &mut [], None, false);
+
+            wr64(&mut p, 16, 1);
+            check(user, fifo, &p, &mut [], Some(0x1b), false);
+            check(KERNEL_MODESET_OWNER, fifo, &p, &mut [], Some(0x56), false);
+            wr64(&mut p, 16, 0);
+            wr(&mut p, 24 + 63 * 4, other_file);
+            check(user, fifo, &p, &mut [], Some(0), true);
+            for c in [0, elsewhere, client + 5, client + 6, foreign] {
+                wr(&mut p, 24 + 63 * 4, c);
+                check(user, fifo, &p, &mut [], Some(0x1b), false);
+            }
+            p[0] = 0;
+            check(user, fifo, &p, &mut [], Some(0x1b), false);
+            check(KERNEL_MODESET_OWNER, fifo, &p, &mut [], Some(0), true);
+            wr(&mut p, 4, 63);
+            check(user, fifo, &p, &mut [], Some(0x56), true);
+            wr(&mut p, 24 + 31 * 4, foreign);
+            check(user, fifo, &p, &mut [], Some(0x1b), false);
+            wr(&mut p, 4, 1);
+            check(user, fifo, &p, &mut [], Some(0), true);
+            wr(&mut p, 24, foreign);
+            check(user, fifo, &p, &mut [], Some(0x1b), false);
+            wr(&mut p, 4, 0);
+            for event in [1, 1 << 32] {
+                wr64(&mut p, 16, event);
+                check(user, fifo, &p, &mut [], Some(0x1b), false);
+            }
+            check(KERNEL_MODESET_OWNER, fifo, &p, &mut [], Some(0x56), false);
+            wr(&mut p, 4, 65);
+            check(user, fifo, &p, &mut [], Some(0x1b), false);
+            wr64(&mut p, 16, 0);
+            for owner in [user, KERNEL_MODESET_OWNER] {
+                check(owner, fifo, &p, &mut [], Some(0x1f), false);
+            }
+
+            wr(&mut p, 4, 0);
+            check(user, fifo, &p, &mut [], Some(0), true);
+            drop(task);
+            let _borrower = CurrentTaskGuard::enter(4245, 0);
+            wr(&mut p, 4, 1);
+            wr(&mut p, 24, other_file);
+            check(user, fifo, &p, &mut [], Some(0x1b), false);
+            wr(&mut p, 24, foreign);
+            drop(foreign_root);
+            let _reused = root(gpu, user, foreign, 0);
+            wr(&mut p, 4, 64);
+            check(user, fifo, &p, &mut [], Some(0), true);
+        });
+
+        let mut p = [0u8; 536];
+        p[0] = 1;
+        wr(&mut p, 4, 1);
+        wr(&mut p, 24, client);
+        wr(&mut p, 280, 0x4000);
+        for published in [false, true] {
+            crate::ga10x_gsp::with_test_enodev_transport(published, |gsp| {
+                assert_eq!(run(gsp, user, fifo, &mut p, &mut []), (Some(0), 0x40));
+            });
+        }
     }
 
     #[test]
@@ -27812,7 +28034,9 @@ mod tests {
             let mut info = std::vec![0; ht::LEN_VOLT_RAILS_GET_INFO];
             wr(&mut info, 4, mask);
             if let Some(idx) = logic {
-                info[0x3f + idx * 0x44] = ht::VOLT_RAIL_DOMAIN_LOGIC;
+                info[ht::VOLT_RAIL_INFO_BASE
+                    + idx * ht::VOLT_RAIL_INFO_STRIDE
+                    + ht::VOLT_RAIL_INFO_DOMAIN_OFF] = ht::VOLT_RAIL_DOMAIN_LOGIC;
             }
             control_reply(cmd, 0, &info)
         });
@@ -30110,6 +30334,7 @@ mod tests {
                     dma_limit: 0,
                     default_pdb: None,
                     default_space_id: 0,
+                    vidmem_physicality: 0,
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,
@@ -35297,6 +35522,7 @@ mod tests {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -36812,5 +37038,84 @@ mod tests {
             },
         );
         clear_pending_roots_gpu(gpu);
+    }
+
+    #[test]
+    fn hwmon_gsp_reply_clears_stale_temp_on_out_of_range_0513_reply() {
+        let gpu = 0x0007_0a19;
+        let mut node = Node::new();
+        node.gpus
+            .add(nv_rs_core::rmapi::system::Gpu {
+                card: nv_rs_abi::CardInfo {
+                    valid: 0,
+                    pci_info: nv_rs_abi::PciInfo {
+                        domain: 0,
+                        bus: 7,
+                        slot: 0,
+                        function: 0,
+                        vendor_id: 0x10de,
+                        device_id: 0x2204,
+                    },
+                    gpu_id: gpu,
+                    interrupt_line: 0,
+                    reg_address: 0,
+                    reg_size: 0x100_0000,
+                    fb_address: 0,
+                    fb_size: 0,
+                    minor_number: 0,
+                    dev_name: [0; 10],
+                },
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(nv_rs_core::rmapi::gpu::GpuFacts::new(
+                    0x1720_00a1,
+                    0x2204_10de,
+                    0x10de,
+                    0xa1,
+                )),
+                opens: 0,
+            })
+            .unwrap();
+        let make_0513 = |opcode: u32, arg: u32, val: u32| {
+            let mut buf = std::vec![0u8; 1432];
+            wr(&mut buf, 0, 1);
+            wr(&mut buf, 8, 0x2c);
+            wr(&mut buf, 20, 1);
+            wr(&mut buf, 24, 0);
+            wr(&mut buf, 24 + 4, 1);
+            wr(&mut buf, 24 + 8, opcode);
+            wr(&mut buf, 24 + 12, arg);
+            wr(&mut buf, 24 + 16, val);
+            buf
+        };
+
+        // Valid 65 C reply populates GpuFacts without invalidating cached temp.
+        crate::rmapi_node::TEST_HWMON_TEMP_INVALIDATED.with(|last| last.set(None));
+        let r65 = make_0513(0x1500, 0, 65);
+        sync_hwmon_from_gsp_reply(&mut node, gpu, 0x2080_0513, &r65);
+        assert_eq!(node.gpus.facts(gpu).unwrap().known_temp_celsius(), Some(65));
+        assert_eq!(
+            crate::rmapi_node::TEST_HWMON_TEMP_INVALIDATED.with(|last| last.get()),
+            None
+        );
+
+        // An unrelated 0x2080_0513 reply (e.g. 0x500 sensor count, no 0x1500 reading) preserves facts.
+        let r_other = make_0513(0x500, 0, 1);
+        sync_hwmon_from_gsp_reply(&mut node, gpu, 0x2080_0513, &r_other);
+        assert_eq!(node.gpus.facts(gpu).unwrap().known_temp_celsius(), Some(65));
+        assert_eq!(
+            crate::rmapi_node::TEST_HWMON_TEMP_INVALIDATED.with(|last| last.get()),
+            None
+        );
+
+        // A present-but-out-of-range 0x1500 reading (151 C) clears stale facts and invalidates hwmon temp.
+        let r151 = make_0513(0x1500, 0, 151);
+        sync_hwmon_from_gsp_reply(&mut node, gpu, 0x2080_0513, &r151);
+        assert_eq!(node.gpus.facts(gpu).unwrap().known_temp_celsius(), None);
+        assert_eq!(
+            crate::rmapi_node::TEST_HWMON_TEMP_INVALIDATED.with(|last| last.get()),
+            Some(gpu)
+        );
     }
 }
