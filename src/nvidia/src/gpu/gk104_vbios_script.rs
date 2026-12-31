@@ -282,9 +282,10 @@ impl<H: ScriptHost> Runner<'_, H> {
             }
             OP_ZM_REG => {
                 if run {
-                    let reg = self.address(self.long(1)?)?;
-                    // PMC stays enabled, as `nouveau` forces.
-                    let force = u32::from(reg == NV_PMC_ENABLE);
+                    let raw_reg = self.long(1)?;
+                    // Force PMC bit 0 only on raw `0x200` (`nouveau` `init_zm_reg`).
+                    let force = u32::from(raw_reg == NV_PMC_ENABLE);
+                    let reg = self.address(raw_reg)?;
                     self.write_resolved(reg, self.long(5)? | force)?;
                 }
                 9
@@ -292,23 +293,24 @@ impl<H: ScriptHost> Runner<'_, H> {
             OP_ZM_REG_SEQUENCE => {
                 let raw_base = self.long(1)?;
                 let count = usize::from(self.byte(5)?);
-                let base = if run && count > 0 {
-                    Some(self.address(raw_base)?)
-                } else {
-                    None
-                };
-                for i in 0..count {
-                    let value = self.long(6 + i * 4)?;
-                    if let Some(b) = base {
-                        let reg = b.checked_add((i as u32) * 4).ok_or(STATUS_BAD_SCRIPT)?;
-                        if (reg & !REG_ADDRESS) != 0 {
-                            return Err(STATUS_BAD_SCRIPT);
-                        }
-                        let force = u32::from(reg == NV_PMC_ENABLE);
-                        self.write_resolved(reg, value | force)?;
+                let length = 6 + count * 4;
+                if self.at.checked_add(length).ok_or(STATUS_BAD_SCRIPT)? > self.rom.len() {
+                    return Err(STATUS_BAD_SCRIPT);
+                }
+                if run && count > 0 {
+                    let base = self.address(raw_base)?;
+                    let last = base
+                        .checked_add(((count - 1) as u32) * 4)
+                        .ok_or(STATUS_BAD_SCRIPT)?;
+                    if (last & !REG_ADDRESS) != 0 {
+                        return Err(STATUS_BAD_SCRIPT);
+                    }
+                    for i in 0..count {
+                        let value = self.long(6 + i * 4)?;
+                        self.write_resolved(base + (i as u32) * 4, value)?;
                     }
                 }
-                6 + count * 4
+                length
             }
             OP_COPY_NV_REG => {
                 if run {
@@ -383,6 +385,10 @@ impl<H: ScriptHost> Runner<'_, H> {
             OP_AUXCH => {
                 let address = self.long(1)?;
                 let count = usize::from(self.byte(5)?);
+                let length = 6 + count * 2;
+                if self.at.checked_add(length).ok_or(STATUS_BAD_SCRIPT)? > self.rom.len() {
+                    return Err(STATUS_BAD_SCRIPT);
+                }
                 if run && count > 0 {
                     if address >= (1 << 20) {
                         return Err(STATUS_BAD_SCRIPT);
@@ -394,7 +400,7 @@ impl<H: ScriptHost> Runner<'_, H> {
                         self.io.dpcd_write(port, address, value)?;
                     }
                 }
-                6 + count * 2
+                length
             }
             OP_CR => {
                 if run {
@@ -683,5 +689,48 @@ mod tests {
         assert_eq!(run(&code, SOR2, &mut host), Err(STATUS_BAD_SCRIPT));
         assert!(host.writes.is_empty());
         assert_eq!(run_script(&rom(&[]), 0, SOR2, &mut host), Ok(()));
+    }
+
+    #[test]
+    fn pmc_force_matches_nouveau_and_truncated_counted_ops_do_no_writes() {
+        // OP_ZM_REG checks the raw operand (0x201 does not force bit 0), and
+        // OP_ZM_REG_SEQUENCE never forces PMC bit 0.
+        let mut code = zm(0x201, 0);
+        code.push(OP_ZM_REG_SEQUENCE);
+        code.extend_from_slice(&0x200u32.to_le_bytes());
+        code.push(1);
+        code.extend_from_slice(&0u32.to_le_bytes());
+        code.push(OP_DONE);
+        let mut host = Host::new(0);
+        assert_eq!(run(&code, SOR2, &mut host), Ok(()));
+        assert_eq!(host.writes, [(0x200, 0), (0x200, 0)]);
+
+        // Truncated OP_ZM_REG_SEQUENCE (count 2, only 1 value present) performs 0 writes.
+        let mut seq = vec![OP_ZM_REG_SEQUENCE];
+        seq.extend_from_slice(&0x1000u32.to_le_bytes());
+        seq.push(2);
+        seq.extend_from_slice(&0x11u32.to_le_bytes());
+        let mut short_seq = rom(&seq);
+        short_seq.truncate(START + seq.len());
+        let mut host = Host::new(0);
+        assert_eq!(
+            run_script(&short_seq, START, SOR2, &mut host),
+            Err(STATUS_BAD_SCRIPT)
+        );
+        assert!(host.writes.is_empty());
+
+        // Truncated OP_AUXCH (count 2, only 1 mask/set pair present) performs 0 DPCD writes.
+        let mut aux = vec![OP_AUXCH];
+        aux.extend_from_slice(&0x0102u32.to_le_bytes());
+        aux.push(2);
+        aux.extend_from_slice(&[0x0f, 0x30]);
+        let mut short_aux = rom(&aux);
+        short_aux.truncate(START + aux.len());
+        let mut host = Host::new(0);
+        assert_eq!(
+            run_script(&short_aux, START, SOR2, &mut host),
+            Err(STATUS_BAD_SCRIPT)
+        );
+        assert!(host.dpcd_writes.is_empty());
     }
 }
