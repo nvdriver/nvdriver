@@ -20,13 +20,13 @@ use super::gk104_gr_data::{
     GK104_GRCTX_PPC, GK104_GRCTX_TPC, GK104_GRCTX_ZCULL, GK104_GR_MMIO,
 };
 use super::gr_golden::{
-    inst_block_word_vidmem, is_pri_error, Io, CWD_FS, CWD_GPC_TPC_ID_BASE, FECS_CTXSW_RESET_CTL,
-    FECS_MAILBOX0, FECS_MAILBOX0_CLEAR, FECS_METHOD_DATA, FECS_METHOD_PUSH, FE_BUNDLE_ADDR,
-    FE_BUNDLE_CONFIG, FE_BUNDLE_DATA, FE_CTXSW_HALT_REG, FE_CTXSW_USER_STATE, FE_METHOD_ADDR,
-    FE_METHOD_DATA, GPCS_GCC_RM_PAGEPOOL, GPCS_GCC_RM_PAGEPOOL_BASE, GPC_STRIDE, GPC_UNICAST_BASE,
-    GR_CUR_CTX, GR_STATUS, PD_GPC_TPC_ID_BASE, PMC_ENABLE, PMC_ENABLE_GR, PPC_IN_GPC_BASE,
-    PPC_STRIDE, SCC_RM_BUNDLE_CB_BASE, SCC_RM_BUNDLE_CB_SIZE, SCC_RM_PAGEPOOL, SCC_RM_PAGEPOOL_BASE,
-    TIMEOUT, TPC_IN_GPC_BASE, TPC_STRIDE,
+    fecs_unload_ctx, inst_block_word_vidmem, is_pri_error, Io, CWD_FS, CWD_GPC_TPC_ID_BASE,
+    FECS_CTXSW_RESET_CTL, FECS_MAILBOX0, FECS_MAILBOX0_CLEAR, FECS_METHOD_DATA, FECS_METHOD_PUSH,
+    FE_BUNDLE_ADDR, FE_BUNDLE_CONFIG, FE_BUNDLE_DATA, FE_CTXSW_HALT_REG, FE_CTXSW_USER_STATE,
+    FE_METHOD_ADDR, FE_METHOD_DATA, GPCS_GCC_RM_PAGEPOOL, GPCS_GCC_RM_PAGEPOOL_BASE, GPC_STRIDE,
+    GPC_UNICAST_BASE, GR_CUR_CTX, GR_STATUS, PD_GPC_TPC_ID_BASE, PMC_ENABLE, PMC_ENABLE_GR,
+    PPC_IN_GPC_BASE, PPC_STRIDE, SCC_RM_BUNDLE_CB_BASE, SCC_RM_BUNDLE_CB_SIZE, SCC_RM_PAGEPOOL,
+    SCC_RM_PAGEPOOL_BASE, TIMEOUT, TPC_IN_GPC_BASE, TPC_STRIDE,
 };
 use super::legacy_hal::pre_gsp_boot::{FECS_FALCON_BASE, GPCCS_FALCON_BASE};
 
@@ -620,6 +620,15 @@ fn init_zcull<I: Io>(io: &mut I, topo: &Gk104GrTopology) {
 /// Programs `BUNDLE_CB`, `PAGEPOOL`, and `ATTRIB_CB` at the shared fixed VAs so every client
 /// channel that maps those global buffers at the same VAs inherits them directly from the
 /// saved golden image.
+/// What the golden sequence has changed so far, so a failure can put it back.
+#[derive(Default)]
+struct GoldenProgress {
+    /// FECS may have made the scratch channel current, so it must be retired on failure.
+    bound: bool,
+    /// HALT value that was read and cleared, written back on failure.
+    halt: Option<u32>,
+}
+
 pub fn generate_golden_context<I: Io>(
     io: &mut I,
     topo: &Gk104GrTopology,
@@ -628,7 +637,16 @@ pub fn generate_golden_context<I: Io>(
     pagepool_va: u64,
     attrib_va: u64,
 ) -> Result<(), NvStatus> {
-    let mut halt_saved = None;
+    // The VAs are written as `>> 8` (pagepool, bundle) and `>> 12` (attrib) into fields that
+    // hold 40-bit addresses. Refuse anything misaligned or wider before the first MMIO write.
+    if pagepool_va & 0xff != 0
+        || bundle_va & 0xff != 0
+        || attrib_va & 0xfff != 0
+        || [bundle_va, pagepool_va, attrib_va].iter().any(|&va| va >> 40 != 0)
+    {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let mut progress = GoldenProgress::default();
     let res = golden_context_steps(
         io,
         topo,
@@ -636,15 +654,22 @@ pub fn generate_golden_context<I: Io>(
         bundle_va,
         pagepool_va,
         attrib_va,
-        &mut halt_saved,
+        &mut progress,
     );
     if res.is_err() {
         // Put back what the golden sequence changed: `0x260` on, FE in auto mode, and the
         // HALT value it cleared once that value has been read.
         io.write32(0x00_0260, 1);
         io.write32(FE_CTXSW_USER_STATE, 0x10);
-        if let Some(halt) = halt_saved {
+        if let Some(halt) = progress.halt {
             io.write32(FE_CTXSW_HALT_REG, halt);
+        }
+        // FECS may have made the scratch channel current before the failure: retire it, as
+        // `gr_golden` does. The original error is kept. If retirement fails, the scratch
+        // context may stay live; this function has no separate return for that.
+        if progress.bound {
+            let _ = fecs_unload_ctx(io, inst_phys);
+            let _ = wait_gr_idle(io);
         }
     }
     res
@@ -657,7 +682,7 @@ fn golden_context_steps<I: Io>(
     bundle_va: u64,
     pagepool_va: u64,
     attrib_va: u64,
-    halt_saved: &mut Option<u32>,
+    progress: &mut GoldenProgress,
 ) -> Result<(), NvStatus> {
     // 1. Force FE power on, reset FECS context state, return FE power to auto, init SCC RAM.
     io.write32(FE_CTXSW_USER_STATE, 0x12);
@@ -678,6 +703,7 @@ fn golden_context_steps<I: Io>(
     let inst_word = inst_block_word_vidmem(inst_phys);
     io.write32(FECS_MAILBOX0_CLEAR, 0x8000_0000);
     io.write32(FECS_METHOD_DATA, inst_word);
+    progress.bound = true;
     io.write32(FECS_METHOD_PUSH, 1);
     poll_mask_eq(io, FECS_MAILBOX0, 0x8000_0000, 0x8000_0000, 200_000)?;
 
@@ -689,14 +715,14 @@ fn golden_context_steps<I: Io>(
     write_mmio_table(io, GK104_GRCTX_GPC_1);
     write_mmio_table(io, GK104_GRCTX_TPC);
     // stock divergence SD-5222: the golden image clears SM_ESR_REPORT_CUDA_CLEARS (bit 2),
-    // which stock GRCTX_TPC keeps. Applied to the golden image, so every channel context
-    // inherits what CUDA asks for through `NV2080_CTRL_CMD_GPU_EXEC_REG_OPS`.
+    // which the nouveau GRCTX_TPC table keeps. The R470 libcuda clear that this follows is
+    // unverified (no R470 source cited yet), so treat this value as a claim, not measured stock.
     io.write32(SM_ESR_REPORT_MASK, SM_ESR_REPORT_GOLDEN);
     write_mmio_table(io, GK104_GRCTX_PPC);
     wait_gr_idle(io)?;
 
     let idle_timeout = mask32(io, FE_CTXSW_HALT_REG, u32::MAX, 0)?;
-    *halt_saved = Some(idle_timeout);
+    progress.halt = Some(idle_timeout);
 
     // Global buffers (PAGEPOOL, BUNDLE_CB, ATTRIB_CB) at shared fixed VAs.
     io.write32(SCC_RM_PAGEPOOL_BASE, (pagepool_va >> 8) as u32);
@@ -1103,6 +1129,59 @@ mod tests {
             Err(INVALID_STATE)
         );
         assert_eq!(io.last_write(FE_CTXSW_USER_STATE), Some(0x10));
+    }
+
+    #[test]
+    fn failed_golden_retires_scratch_context_after_bind() {
+        let mut io = MockBar0::new();
+        let mut topo = Gk104GrTopology::empty();
+        init_pgraph_and_fecs(&mut io, 0x10_0000, &mut topo).expect("init_pgraph_and_fecs");
+        // Fails in the floorsweep, after the scratch channel was made current.
+        topo.tpc_total = 32;
+        assert_eq!(
+            generate_golden_context(
+                &mut io,
+                &topo,
+                0x20_0000,
+                0x1_0000_6000,
+                0x1_0020_0000,
+                0x1_0100_0000,
+            ),
+            Err(INVALID_STATE)
+        );
+        // Retirement issues a FECS bind (mailbox clear 0x30); the golden sequence never clears with 0x30.
+        assert!(io.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x30)));
+    }
+
+    #[test]
+    fn golden_refuses_unencodable_va_before_any_write() {
+        let mut io = MockBar0::new();
+        let topo = Gk104GrTopology::empty();
+        // Attrib VA wider than 40 bits.
+        assert_eq!(
+            generate_golden_context(
+                &mut io,
+                &topo,
+                0x20_0000,
+                0x1_0000_6000,
+                0x1_0020_0000,
+                0x1_0100_0000 | (1 << 40),
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        // Pagepool VA not aligned to 256 bytes.
+        assert_eq!(
+            generate_golden_context(
+                &mut io,
+                &topo,
+                0x20_0000,
+                0x1_0000_6000,
+                0x1_0020_0080,
+                0x1_0100_0000,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(io.writes.is_empty());
     }
 
     #[test]
