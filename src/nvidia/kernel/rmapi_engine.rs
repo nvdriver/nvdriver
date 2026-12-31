@@ -15474,8 +15474,14 @@ impl Engine for LiveEngine {
         if wait {
             if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
                 let st = self.gv100_wait_group_off(group & 0xfff, timeout_us);
-                self.flush_bus();
-                return st;
+                let flush = self.flush_bus_checked();
+                if st != status::OK {
+                    return st;
+                }
+                if let Err(flush_st) = flush {
+                    return flush_st;
+                }
+                return status::OK;
             }
             if self.arch_mode.is_legacy_8b_runlist() {
                 let st = self.maxwell_wait_preempt(group, timeout_us);
@@ -23099,6 +23105,31 @@ mod tests {
             assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), NvStatus(0x65));
             set_reg(engine, 0);
         }
+        pool.clear_and_free();
+    }
+
+    /// A preempt whose bus flush does not arrive reports the flush error: callers such as
+    /// stop_retired unbind on OK, and a group that left the GPU over an unproven bus must
+    /// not read as a completed preempt. A failed wait keeps its own error.
+    #[test]
+    fn gv100_video_preempt_reports_a_flush_that_does_not_arrive() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let group = 0x21; // NVDEC0, runlist 1.
+        assert!(pool.engines[0].tracked_tsgs.push(TsgTrack { tsg_id: group, runlist: 1 }).is_some());
+        // The wait succeeds — the group is off the GPU — but the flush fails.
+        mock.with(|m| m.fail_bus_flush_after = Some(m.bus_flushes));
+        assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), status::INVALID_STATE);
+        // The wait error is preserved when the group is still on the GPU.
+        mock.with(|m| m.fail_bus_flush_after = None);
+        let engine = 0x2640 + 8 * 1u64;
+        set_reg(engine, LOADED | group);
+        assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), NvStatus(0x65));
+        set_reg(engine, 0);
+        // With the flush arriving again, the same preempt completes.
+        assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), status::OK);
         pool.clear_and_free();
     }
 
