@@ -44,12 +44,8 @@ const GK104_ALPHA_NR_MAX: u32 = 0x7ff;
 const GK104_ALPHA_NR: u32 = 0x648;
 
 /// SM exception report mask (broadcast to every GPC/TPC); part of the GR context.
+/// Programmed to `0x0000_1f8f` by `GK104_GRCTX_TPC` (MIT-licensed `nouveau` `ctxgk104.c`).
 pub const SM_ESR_REPORT_MASK: u32 = 0x41_9eac;
-/// Report bit that R470 `libcuda` clears on every context it creates.
-pub const SM_ESR_REPORT_CUDA_CLEARS: u32 = 0x0000_0004;
-/// The `GK104_GRCTX_TPC` value of [`SM_ESR_REPORT_MASK`] without that bit.
-/// stock divergence SD-5222: stock GRCTX_TPC keeps bit 2; the golden image clears it.
-const SM_ESR_REPORT_GOLDEN: u32 = 0x0000_1f8f & !SM_ESR_REPORT_CUDA_CLEARS;
 
 /// Reads `reg` and refuses PRI/bus-error words with `INVALID_STATE`.
 fn read_checked<I: Io>(io: &mut I, reg: u32) -> Result<u32, NvStatus> {
@@ -162,60 +158,56 @@ impl Gk104GrTopology {
             return Err(INVALID_STATE);
         }
         let rop_nr = (((cfg & 0x001f_0000) >> 16) as usize).min(MAX_GPC);
-        let gpc_nr = ((cfg & 0x0000_001f) as usize).min(MAX_GPC);
-        if gpc_nr == 0 {
+        let gpc_nr = (cfg & 0x0000_001f) as usize;
+        if gpc_nr == 0 || gpc_nr > MAX_GPC {
             return Err(INVALID_STATE);
         }
 
-        self.gpc_nr = gpc_nr;
-        self.rop_nr = rop_nr;
-        self.tpc_max = 0;
-        self.tpc_total = 0;
-        self.screen_tile_row_offset = 3;
-        self.sm_nr = 0;
-        for i in 0..MAX_GPC {
-            self.tpc_nr[i] = 0;
-            self.ppc_mask[i] = 0;
-            self.ppc_tpc_mask[i] = 0;
-            self.ppc_tpc_nr[i] = 0;
-        }
-        for i in 0..MAX_TPC {
-            self.tile[i] = 0xff;
-            self.sm_gpc[i] = 0;
-            self.sm_tpc[i] = 0;
-        }
+        let mut probed = Self::empty();
+        probed.gpc_nr = gpc_nr;
+        probed.rop_nr = rop_nr;
 
         for gpc in 0..gpc_nr {
             let tpc_reg = io.read32(gpc_unit(gpc, 0x2608));
             if is_pri_error(tpc_reg) {
                 return Err(INVALID_STATE);
             }
-            let tpc = ((tpc_reg & 0x1f) as usize).min(8);
-            self.tpc_nr[gpc] = tpc as u8;
-            if tpc > self.tpc_max {
-                self.tpc_max = tpc;
+            let tpc = (tpc_reg & 0x1f) as usize;
+            if tpc > 8 {
+                return Err(INVALID_STATE);
             }
-            self.tpc_total += tpc;
+            probed.tpc_nr[gpc] = tpc as u8;
+            if tpc > probed.tpc_max {
+                probed.tpc_max = tpc;
+            }
+            probed.tpc_total += tpc;
 
-            // GK104 has ppc_nr = 1 per GPC.
+            // GK104 has ppc_nr = 1 per GPC. Refuse registers whose PPC TPC mask
+            // disagrees with the GPC TPC count so attrib_cb_size() and alpha/beta
+            // allocation stay consistent.
             let ppc_reg = io.read32(gpc_unit(gpc, 0x0c30));
             if is_pri_error(ppc_reg) {
                 return Err(INVALID_STATE);
             }
             let mask = (ppc_reg & 0xff) as u8;
-            if mask != 0 {
-                self.ppc_mask[gpc] = 1;
-                self.ppc_tpc_mask[gpc] = mask;
-                self.ppc_tpc_nr[gpc] = mask.count_ones() as u8;
+            let mask_tpcs = mask.count_ones() as usize;
+            if mask_tpcs != tpc {
+                return Err(INVALID_STATE);
+            }
+            if tpc > 0 {
+                probed.ppc_mask[gpc] = 1;
+                probed.ppc_tpc_mask[gpc] = mask;
+                probed.ppc_tpc_nr[gpc] = tpc as u8;
             }
         }
 
-        if self.tpc_total == 0 || self.tpc_total > MAX_TPC {
+        if probed.tpc_total == 0 || probed.tpc_total >= MAX_TPC {
             return Err(INVALID_STATE);
         }
 
-        self.compute_tiles();
-        self.compute_sm_ids();
+        probed.compute_tiles();
+        probed.compute_sm_ids();
+        *self = probed;
         Ok(())
     }
 
@@ -679,6 +671,43 @@ fn retire_scratch_context<I: Io>(io: &mut I) -> bool {
     poll_ok && retired && idle_ok
 }
 
+fn validate_topology(topo: &Gk104GrTopology) -> Result<(), NvStatus> {
+    if topo.gpc_nr == 0 || topo.gpc_nr > MAX_GPC {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    if topo.tpc_total == 0 || topo.tpc_total >= MAX_TPC {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let mut sum_tpc = 0usize;
+    for gpc in 0..topo.gpc_nr {
+        let tpc = usize::from(topo.tpc_nr[gpc]);
+        if tpc > 8 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if usize::from(topo.ppc_tpc_nr[gpc]) != tpc {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if topo.ppc_tpc_mask[gpc].count_ones() as usize != tpc {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if (tpc > 0) != ((topo.ppc_mask[gpc] & 1) != 0) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        sum_tpc += tpc;
+    }
+    if sum_tpc != topo.tpc_total || topo.sm_nr != topo.tpc_total {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    for sm in 0..topo.sm_nr {
+        let gpc = usize::from(topo.sm_gpc[sm]);
+        let tpc = usize::from(topo.sm_tpc[sm]);
+        if gpc >= topo.gpc_nr || tpc >= usize::from(topo.tpc_nr[gpc]) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+    }
+    Ok(())
+}
+
 /// Generates and saves the GK104 golden GR context image into the VRAM buffer bound at
 /// `inst_phys + 0x210/+0x214` (mapped in the scratch channel's MMU v1 VA space).
 ///
@@ -694,6 +723,12 @@ pub fn generate_golden_context<I: Io>(
     attrib_va: u64,
 ) -> Result<(), GoldenContextError> {
     if let Err(status) = validate_golden_addrs(inst_phys, bundle_va, pagepool_va, attrib_va) {
+        return Err(GoldenContextError {
+            status,
+            unload_failed: false,
+        });
+    }
+    if let Err(status) = validate_topology(topo) {
         return Err(GoldenContextError {
             status,
             unload_failed: false,
@@ -770,10 +805,6 @@ fn golden_context_steps<I: Io>(
     write_mmio_table(io, GK104_GRCTX_ZCULL);
     write_mmio_table(io, GK104_GRCTX_GPC_1);
     write_mmio_table(io, GK104_GRCTX_TPC);
-    // stock divergence SD-5222: the golden image clears SM_ESR_REPORT_CUDA_CLEARS (bit 2),
-    // which the nouveau GRCTX_TPC table keeps. The R470 libcuda clear that this follows is
-    // unverified (no R470 source cited yet), so treat this value as a claim, not measured stock.
-    io.write32(SM_ESR_REPORT_MASK, SM_ESR_REPORT_GOLDEN);
     write_mmio_table(io, GK104_GRCTX_PPC);
     wait_gr_idle(io)?;
 
@@ -913,10 +944,10 @@ fn generate_floorsweep<I: Io>(io: &mut I, topo: &Gk104GrTopology) -> Result<(), 
         for gpc in 0..topo.gpc_nr {
             let mut ppc_tpcs = u32::from(topo.ppc_tpc_nr[gpc]);
             let (abits, bbits) = if alpha {
-                let a = if atarget != 0 { ppc_tpcs } else { 0 };
+                let a = ppc_tpcs.min(atarget);
                 (a, ppc_tpcs - a)
             } else {
-                let b = if btarget != 0 { ppc_tpcs } else { 0 };
+                let b = ppc_tpcs.min(btarget);
                 (ppc_tpcs - b, b)
             };
 
@@ -972,6 +1003,8 @@ mod tests {
         unloaded: bool,
         sm_report_mask: u32,
         cfg_override: Option<u32>,
+        tpc_override: Option<u32>,
+        ppc_override: Option<u32>,
         mailbox_override: Option<u32>,
         gr_status_override: Option<u32>,
         cur_ctx_override: Option<u32>,
@@ -988,6 +1021,8 @@ mod tests {
                 unloaded: false,
                 sm_report_mask: 0,
                 cfg_override: None,
+                tpc_override: None,
+                ppc_override: None,
                 mailbox_override: None,
                 gr_status_override: None,
                 cur_ctx_override: None,
@@ -1015,9 +1050,9 @@ mod tests {
                 0x40_9604 => self.cfg_override.unwrap_or((4 << 16) | 4),
                 // Real K4200 hardware reports non-zero upper bits (`0x0004_0001`/`0x0004_0002`)
                 // in `GPC_UNIT(gpc, 0x2608)`; probing must mask `& 0x1f`.
-                0x50_2608 => 0x0004_0001,
+                0x50_2608 => self.tpc_override.unwrap_or(0x0004_0001),
                 0x50_a608 | 0x51_2608 | 0x51_a608 => 0x0004_0002,
-                0x50_0c30 => 0x1,
+                0x50_0c30 => self.ppc_override.unwrap_or(0x1),
                 0x50_8c30 | 0x51_0c30 | 0x51_8c30 => 0x3,
                 GR_STATUS => self.gr_status_override.unwrap_or(0),
                 FECS_MAILBOX0 => {
@@ -1083,7 +1118,7 @@ mod tests {
         )
         .expect("generate_golden_context");
         assert!(io.unloaded);
-        assert_eq!(io.sm_report_mask, 0x0000_1f8b);
+        assert_eq!(io.sm_report_mask, 0x0000_1f8f);
     }
 
     #[test]
@@ -1106,9 +1141,22 @@ mod tests {
         topo.probe_into(&mut io).expect("probe_into");
         io.writes.clear();
         generate_floorsweep(&mut io, &topo).expect("generate_floorsweep");
-        // Row 28: atarget = 7 * 28 / 32 = 6 alpha TPCs and 1 beta TPC of 7. GPC0 (one TPC)
-        // takes beta; GPC1..3 (two TPCs each) take alpha, so alpha = 0x0303_0300, beta = 0x1.
-        // Row registers: 0x406800 + i * 0x20 (alpha) and 0x406c00 + i * 0x20 (beta).
+        // Verify every row hits its exact alpha/beta TPC targets with disjoint masks.
+        let all_tpcs = 0x0303_0301u32;
+        for row in 0..32u32 {
+            let amask = io.last_write(0x40_6800 + row * 0x20).unwrap();
+            let bmask = io.last_write(0x40_6c00 + row * 0x20).unwrap();
+            let want_a = ((topo.tpc_total as u32) * row / 32).max(1);
+            let want_b = (topo.tpc_total as u32) - want_a;
+            assert_eq!(amask.count_ones(), want_a, "row {row} alpha count");
+            assert_eq!(bmask.count_ones(), want_b, "row {row} beta count");
+            assert_eq!(amask & bmask, 0, "row {row} overlap");
+            assert_eq!(amask | bmask, all_tpcs, "row {row} coverage");
+        }
+        // Row 10: atarget = 7 * 10 / 32 = 2 alpha, 5 beta; GPC2 splits 1 alpha + 1 beta.
+        assert_eq!(io.last_write(0x40_6940), Some(0x0002_0001));
+        assert_eq!(io.last_write(0x40_6d40), Some(0x0301_0300));
+        // Row 28: atarget = 7 * 28 / 32 = 6 alpha, 1 beta; GPC0 takes beta, GPC1..3 alpha.
         assert_eq!(io.last_write(0x40_6b80), Some(0x0303_0300));
         assert_eq!(io.last_write(0x40_6f80), Some(0x0000_0001));
     }
@@ -1166,8 +1214,8 @@ mod tests {
         let mut topo = Gk104GrTopology::empty();
         init_pgraph_and_fecs(&mut io, 0x10_0000, &mut topo).expect("init_pgraph_and_fecs");
         io.halt_value = 0x1234_0000;
-        // A topology that fails in the floorsweep, after HALT was saved and cleared.
-        topo.tpc_total = 32;
+        // Inject a PRI fault at the end of generate_floorsweep, after HALT was cleared.
+        io.pri_reg = Some(0x41_9f78);
         let err = generate_golden_context(
             &mut io,
             &topo,
@@ -1212,8 +1260,8 @@ mod tests {
         init_pgraph_and_fecs(&mut io, 0x10_0000, &mut topo).expect("init_pgraph_and_fecs");
         // Keep GR_CUR_CTX bit 31 stuck set so cleanup unload cannot confirm retirement.
         io.cur_ctx_override = Some(0x8000_0000);
-        // Fails in the floorsweep, after the scratch channel was made current.
-        topo.tpc_total = 32;
+        // Inject a PRI fault in generate_floorsweep, after the scratch channel was bound.
+        io.pri_reg = Some(0x41_9f78);
         let err = generate_golden_context(
             &mut io,
             &topo,
@@ -1295,11 +1343,84 @@ mod tests {
 
     #[test]
     fn probe_rejects_pri_error_and_zero_gpc() {
-        for bad_cfg in [0, u32::MAX, 0xbadf_1000] {
+        for bad_cfg in [0, 9, u32::MAX, 0xbadf_1000] {
             let mut io = MockBar0::new();
             io.cfg_override = Some(bad_cfg);
             let mut topo = Gk104GrTopology::empty();
             assert_eq!(topo.probe_into(&mut io), Err(INVALID_STATE));
+        }
+    }
+
+    #[test]
+    fn probe_rejects_inconsistent_tpc_and_ppc_mask() {
+        let cases = [
+            (Some(2), Some(0x1)),
+            (Some(1), Some(0x0)),
+            (Some(0), Some(0x1)),
+            (Some(9), Some(0xff)),
+        ];
+        for (tpc, ppc) in cases {
+            let mut io = MockBar0::new();
+            io.tpc_override = tpc;
+            io.ppc_override = ppc;
+            let mut topo = Gk104GrTopology::empty();
+            assert_eq!(topo.probe_into(&mut io), Err(INVALID_STATE));
+            assert_eq!(topo.gpc_nr, 0);
+            assert_eq!(topo.tpc_total, 0);
+        }
+    }
+
+    #[test]
+    fn golden_refuses_invalid_topology_before_any_write() {
+        let mut io = MockBar0::new();
+        let mut valid = Gk104GrTopology::empty();
+        valid.probe_into(&mut io).expect("probe_into");
+
+        let mut bad_gpc = valid;
+        bad_gpc.gpc_nr = MAX_GPC + 1;
+        let mut bad_total_zero = valid;
+        bad_total_zero.tpc_total = 0;
+        let mut bad_total_32 = valid;
+        bad_total_32.tpc_total = MAX_TPC;
+        let mut bad_ppc_nr = valid;
+        bad_ppc_nr.ppc_tpc_nr[0] = 2;
+        let mut bad_ppc_mask = valid;
+        bad_ppc_mask.ppc_tpc_mask[0] = 0x3;
+        let mut bad_ppc_present = valid;
+        bad_ppc_present.ppc_mask[0] = 0;
+        let mut bad_sm_nr = valid;
+        bad_sm_nr.sm_nr = valid.tpc_total + 1;
+        let mut bad_sm_gpc = valid;
+        bad_sm_gpc.sm_gpc[0] = valid.gpc_nr as u8;
+        let mut bad_sm_tpc = valid;
+        bad_sm_tpc.sm_tpc[0] = valid.tpc_nr[0];
+
+        let bad_cases = [
+            Gk104GrTopology::empty(),
+            bad_gpc,
+            bad_total_zero,
+            bad_total_32,
+            bad_ppc_nr,
+            bad_ppc_mask,
+            bad_ppc_present,
+            bad_sm_nr,
+            bad_sm_gpc,
+            bad_sm_tpc,
+        ];
+        for topo in bad_cases {
+            io.writes.clear();
+            let err = generate_golden_context(
+                &mut io,
+                &topo,
+                0x20_0000,
+                0x1_0000_6000,
+                0x1_0020_0000,
+                0x1_0100_0000,
+            )
+            .unwrap_err();
+            assert_eq!(err.status, NvStatus::INVALID_ARGUMENT);
+            assert!(!err.unload_failed);
+            assert!(io.writes.is_empty());
         }
     }
 
