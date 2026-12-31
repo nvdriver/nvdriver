@@ -10066,33 +10066,37 @@ impl LiveEngine {
         self.clear_pfifo_pbdma_intrs();
         self.wr32(0x2a30u64 + u64::from(rl_idx) * 4, 0);
         self.wr32(0x262c, rl_bit);
-        self.wr32(MMU_INVALIDATE_PDB_REG, 0);
-        self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
-        self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
+        let mmu_submitted = self.write32(MMU_INVALIDATE_PDB_REG as u32, 0).is_ok()
+            && self.write32(MMU_INVALIDATE_UPPER_REG as u32, 0).is_ok()
+            && self.write32(MMU_INVALIDATE_REG as u32, 0x8000_00c3).is_ok();
         let mut mmu_ok = false;
-        for _ in 0..10_000 {
-            let v = self.rd32(MMU_INVALIDATE_REG);
-            if v == u32::MAX {
-                break;
-            }
-            if (v & 0x8000_0000) == 0 {
-                mmu_ok = true;
-                break;
+        if mmu_submitted {
+            for _ in 0..10_000 {
+                let v = self.rd32(MMU_INVALIDATE_REG);
+                if v == u32::MAX {
+                    break;
+                }
+                if (v & 0x8000_0000) == 0 {
+                    mmu_ok = true;
+                    break;
+                }
             }
         }
-        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+        let preempt_submitted = self.write32(RUNLIST_PREEMPT_REG as u32, rl_bit).is_ok();
         let mut preempt_ok = false;
-        for _ in 0..50_000 {
-            let v = self.rd32(RUNLIST_PREEMPT_REG);
-            if v == u32::MAX {
-                break;
+        if preempt_submitted {
+            for _ in 0..50_000 {
+                let v = self.rd32(RUNLIST_PREEMPT_REG);
+                if v == u32::MAX {
+                    break;
+                }
+                if (v & rl_bit) == 0 {
+                    preempt_ok = true;
+                    break;
+                }
+                // SAFETY: `nv_rs_os_busy_us` performs a bounded 1 us busy-wait with no pointer dereference.
+                unsafe { nv_rs_os_busy_us(1) };
             }
-            if (v & rl_bit) == 0 {
-                preempt_ok = true;
-                break;
-            }
-            // SAFETY: `nv_rs_os_busy_us` performs a bounded 1 us busy-wait with no pointer dereference.
-            unsafe { nv_rs_os_busy_us(1) };
         }
         let bus_ok = self.flush_bus_checked().is_ok();
         let restored = self.restore_runlist_after_rc(runlist, orig_disabled);
@@ -10187,12 +10191,11 @@ impl LiveEngine {
                 return false;
             }
             let cur_ctx = self.rd32(0x40_9b00);
-            if cur_ctx != u32::MAX {
-                self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
-            }
+            let fecs_cleared =
+                cur_ctx != u32::MAX && self.write32(0x40_9b00, cur_ctx & 0x7fff_ffff).is_ok();
             let pgraph_cleared = self.rc_clear_pgraph_exceptions();
             let rl_ok = self.finish_pascal_rc_runlist(0, orig_disabled);
-            return pgraph_cleared && rl_ok;
+            return fecs_cleared && pgraph_cleared && rl_ok;
         }
         self.finish_pascal_rc_runlist(runlist, orig_disabled)
     }
@@ -45674,37 +45677,62 @@ mod tests {
         assert!(mock.with(|m| m.reg_writes.contains(&(RUNLIST_PREEMPT_REG, 1 << 2))));
         assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
 
-        // 7. Negative cases: invalid register reads (`u32::MAX`) or stuck MMU-invalidate /
-        //    preempt bits return false while still restoring SCHED_DISABLE.
+        // 3b. Bystander resident on GR0 with PGRAPH_INTR == 0 must STILL be protected by
+        //     `rc_may_reset_shared_gr` (no GR0 reset).
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
         mock.with(|m| {
             m.sched_disabled = 0;
-            m.plain_regs.insert(MMU_INVALIDATE_REG, u32::MAX);
-            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
-            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
-            m.plain_regs.insert(0x2294, 0);
+            m.plain_regs.insert(0x40_9b00, other_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x40_0100, 0);
+            m.reg_writes.clear();
         });
-        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
-        assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
 
+        // 7. Negative CE cases (parameterized fixture): invalid MMU/preempt reads, stuck
+        //    MMU busy bit, pending TSG/engine status, and initially-disabled scheduler preservation.
+        let ce_neg_cases = [
+            (0u32, u32::MAX, 0u32, 0u32, 0u32),
+            (0, 0x8000_0000, 0, 0, 0),
+            (0, 0, u32::MAX, 0, 0),
+            (0, 0, 0, 1 << 20, 0),
+            (1 << 2, 0, 0, 0, 1 << 20),
+        ];
+        for (init_sched, mmu_val, preempt_val, tsg_val, eng_rl_val) in ce_neg_cases {
+            mock.with(|m| {
+                m.sched_disabled = init_sched;
+                m.plain_regs.insert(MMU_INVALIDATE_REG, mmu_val);
+                m.plain_regs.insert(RUNLIST_PREEMPT_REG, preempt_val);
+                m.plain_regs.insert(TSG_PREEMPT_REG, tsg_val);
+                m.plain_regs.insert(0x2294, eng_rl_val);
+            });
+            assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+            assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), init_sched & (1 << 2));
+        }
+
+        // 8. Post-reset FECS_CURRENT_CTX == u32::MAX fails recovery while restoring SCHED_DISABLE.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
         mock.with(|m| {
             m.sched_disabled = 0;
-            m.plain_regs.insert(MMU_INVALIDATE_REG, 0x8000_0000);
-            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
-            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
-            m.plain_regs.insert(0x2294, 0);
-        });
-        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
-        assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
-
-        mock.with(|m| {
-            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.read_seq.insert(
+                0x40_9b00,
+                std::collections::VecDeque::from([fault_ctx_word, u32::MAX]),
+            );
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x40_0100, 0);
             m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
-            m.plain_regs.insert(RUNLIST_PREEMPT_REG, u32::MAX);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
             m.plain_regs.insert(TSG_PREEMPT_REG, 0);
-            m.plain_regs.insert(0x2294, 0);
+            m.plain_regs.insert(0x2284, 0);
+            m.reg_writes.clear();
         });
-        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
-        assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
 
         // SAFETY: host-test-only GR reset mock cleanup serialized by `MockPraminGuard`.
         unsafe {
