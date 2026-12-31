@@ -9382,25 +9382,6 @@ impl LiveEngine {
         let _ = self.clear_pfifo_pbdma_intrs_outcome_inner(false, None);
     }
 
-    /// The scheduler error of a GP102 whose MSI handler owns the PMC enables: a switch timeout is
-    /// reported as Xid 8. If this is not `Complete`, the error must stay pending.
-    #[cfg(not(nv_rs_edu_guest))]
-    fn report_switch_timeout(&self, faults: &mut FatalFaultBatch) -> PfifoPollOutcome {
-        match self.read_pri_register(0x254c) {
-            None => PfifoPollOutcome::RetryableIoError,
-            Some(error) if error & 0xff != PFIFO_SCHED_ERROR_CTXSW_TIMEOUT => PfifoPollOutcome::Complete,
-            Some(_) if !faults.can_accept() => PfifoPollOutcome::Deferred,
-            Some(_) => {
-                let summary = PgraphExceptionSummary {
-                    current_ctx: self.read_pri_register(0x40_9b00).unwrap_or(0),
-                    ..PgraphExceptionSummary::default()
-                };
-                faults.record(summary, XID_FIFO_CTXSW_TIMEOUT);
-                PfifoPollOutcome::Complete
-            }
-        }
-    }
-
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs_outcome(
         &self,
@@ -23065,13 +23046,6 @@ mod tests {
         MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| p.mock_bar1_map_ok))
     }
 
-    pub(super) fn mock_pci_bar1_map_ok(pci: *mut c_void) -> bool {
-        if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
-            return false;
-        }
-        MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| p.mock_bar1_map_ok))
-    }
-
     pub(super) fn mock_pci_read32(pci: *mut c_void, offset: u64) -> Option<Result<u32, NvStatus>> {
         if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
             return None;
@@ -23498,10 +23472,16 @@ mod tests {
         assert_eq!(POLLS.load(Ordering::Relaxed), 1);
         assert_eq!((source(&gpu), gpu.enabled()), (0x6fff_ffff, [0x1100, 0x1020]));
         // While the fault is pending the poll leaves its interrupt off and asks for another poll.
-        assert_eq!(gpu.eng.service_interrupts_outcome(None), PfifoPollOutcome::RetryableIoError);
+        assert_eq!(
+            gpu.eng.service_interrupts_outcome(&mut FatalFaultBatch::new(0x100)),
+            PfifoPollOutcome::RetryableIoError
+        );
         assert_eq!(source(&gpu), 0x6fff_ffff);
         gpu.irq.pfifo(|p| (p.pending, p.stays) = (0, 0));
-        assert_eq!(gpu.eng.service_interrupts_outcome(None), PfifoPollOutcome::Complete);
+        assert_eq!(
+            gpu.eng.service_interrupts_outcome(&mut FatalFaultBatch::new(0x100)),
+            PfifoPollOutcome::Complete
+        );
         assert_eq!(source(&gpu), 0x7fff_ffff);
 
         // A fault that is there at an arm goes the same way.
@@ -34933,14 +34913,14 @@ mod tests {
         for slot in node.classes.channels.groups.iter_mut().flatten() {
             slot.compute_preemption = ComputePreemptMode::Cilp;
         }
-        let (_, _, _, _, first, size) =
+        let (_, _, _, _, _, first, size) =
             // SAFETY: the fixture holds the node and pool; no other reference is used in the call.
             unsafe { crate::rmapi_node::lookup_channel(client, first_channel) }.expect("a bind");
         assert_eq!(size, 0x1000);
         mock.with(|p| assert_eq!(p.vram.get(&(first + 0x84)).copied(), Some(2)));
         // The parameter off: the second group's new image keeps the default.
         node.gpus.props.v100_cilp = false;
-        let (_, _, _, _, second, _) =
+        let (_, _, _, _, _, second, _) =
             // SAFETY: the fixture holds the node and pool; no other reference is used in the call.
             unsafe { crate::rmapi_node::lookup_channel(client, second_channel) }.expect("a bind");
         assert_ne!(first, second);
@@ -37530,7 +37510,7 @@ mod tests {
     #[test]
     fn signed_gp100_never_writes_over_a_pending_preempt() {
         use nv_rs_core::rmapi::channel::Engine;
-        let preempt = |signed: bool, reads: &[u32], then: u32, wait: bool| {
+        let preempt = |signed: bool, reads: &[u32], then: u32, wait: bool, timeout_us: u32| {
             let mock = MockPraminGuard::install();
             mock.with(|m| {
                 m.read_seq.insert(TSG_PREEMPT_REG, reads.iter().copied().collect());
@@ -37542,20 +37522,21 @@ mod tests {
             eng.gpu_id = 0x100;
             eng.pci = mock.pci();
             eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
-            let result = eng.preempt_group(0x100, 3, wait, Some(10));
+            let result = eng.preempt_group(0x100, 3, wait, Some(timeout_us));
             eng.clear_and_free();
             (result, mock_writes_to(TSG_PREEMPT_REG))
         };
         const PENDING: u32 = TSG_PREEMPT_PENDING;
         let command = 0x0100_0003;
-        // The earlier one ends in time, then this one is written.
-        assert_eq!(preempt(true, &[PENDING, 0], PENDING, false), (status::OK, vec![command]));
-        // It does not end, or the register does not read.
-        assert_eq!(preempt(true, &[], PENDING, true), (status::TIMEOUT, vec![]));
-        assert_eq!(preempt(true, &[], PENDING, false), (status::TIMEOUT, vec![]));
-        assert_eq!(preempt(true, &[], 0xbadf_1100, true), (status::INVALID_STATE, vec![]));
+        // The earlier one ends in time, then this one is written. The success case gets a generous
+        // budget: the two register reads must not depend on the wall clock.
+        assert_eq!(preempt(true, &[PENDING, 0], PENDING, false, 100_000), (status::OK, vec![command]));
+        // It does not end, or the register does not read. The timeout cases stay short.
+        assert_eq!(preempt(true, &[], PENDING, true, 10), (status::TIMEOUT, vec![]));
+        assert_eq!(preempt(true, &[], PENDING, false, 10), (status::TIMEOUT, vec![]));
+        assert_eq!(preempt(true, &[], 0xbadf_1100, true, 10), (status::INVALID_STATE, vec![]));
         // Without the signed firmware the preempt is written as before.
-        assert_eq!(preempt(false, &[], PENDING, true), (status::TIMEOUT, vec![command]));
+        assert_eq!(preempt(false, &[], PENDING, true, 10), (status::TIMEOUT, vec![command]));
     }
 
     /// Retires a GP100 with channel 5 of TSG 3 on runlist 0 after `hang` has set up the mock.
@@ -42220,7 +42201,7 @@ mod tests {
                 m.vram.insert(golden + offset, 0xdead);
             }
         });
-        let (vram, size) = eng.gr_context_buffer_for_group(3, &IdleRunlists).unwrap();
+        let (vram, size) = eng.gr_context_buffer_for_group(3, &IdleRunlists, 0).unwrap();
         assert_eq!((vram & 0xfff, size), (0, 0x3000));
         assert_ne!(vram, golden);
         mock.with(|m| {
@@ -42232,7 +42213,7 @@ mod tests {
             assert_eq!(m.vram.get(&(golden + 0x10)), Some(&0xdead));
         });
         assert_eq!(
-            eng.gr_context_buffer_for_group(3, &IdleRunlists),
+            eng.gr_context_buffer_for_group(3, &IdleRunlists, 0),
             Ok((vram, size))
         );
         assert!(eng.deactivate());
@@ -42275,7 +42256,7 @@ mod tests {
         assert_eq!((eng.gr_ctx_count, eng.gr_ctx_sizes[0].size), (2, 0x2600));
         // No golden image was saved, so no channel gets a copy of the zeroed buffer.
         assert!(!eng.gr_golden_ready);
-        assert_eq!(eng.gr_context_buffer_for_group(3, &IdleRunlists), Ok((0, 0)));
+        assert_eq!(eng.gr_context_buffer_for_group(3, &IdleRunlists, 0), Ok((0, 0)));
         assert_eq!(mock.with(|m| m.fecs_last_method), 0);
         assert!(pool.deactivate_gpu(81));
         pool.clear_and_free();
