@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Opt-in ownership path. A bound PCI device is not a CUDA-ready GPU. */
 #include <linux/pci.h>
 #include <linux/ctype.h>
@@ -30,6 +30,7 @@
 #include "sriov_reveal.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
+#include "gsp_log_adapter.h"
 #include "hwmon_adapter.h"
 #include "acpi_power_adapter.h"
 #include "modeset_iface_exports.h"
@@ -348,6 +349,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         nv_rs_rmapi_hwmon_registered(nv_rs_pdev_gpu_id(pdev));
     if (hwmon_error < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
+    nv_rs_gsp_log_register(pdev, nv_rs_pdev_gpu_id(pdev));
     dev_info(&pdev->dev,
              nv_rs_runtime_engines()
                  ? "Rust PCI/DMA preparation complete; runtime engines armed for first open\n"
@@ -469,6 +471,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     nv_rs_open_trace("remove-enter");
     nv_rs_acpi_power_unregister(pdev);
     nv_rs_hwmon_unregister(pdev);
+    nv_rs_gsp_log_unregister(pdev);
     /* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight
      * diagnostic open before tearing down RMAPI/GA10x state so a diagnostic
      * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
@@ -1187,6 +1190,12 @@ static int nv_rs_pm_restore_saved(struct device *dev, struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
 
     if (nv_rs_ga10x_sleep_restore(gpu_id, true) == 0) {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(pci_get_drvdata(pdev));
+
+        /* as after a start: what the firmware sent during the sleep reached nobody */
+        nv_rs_acpi_sync_initial(lease);
+        nv_rs_acpi_request_dnotifier(lease);
+        nv_rs_pci_put(lease);
         nv_rs_modeset_notify_resume(gpu_id);
         return 0;
     }
