@@ -55,8 +55,8 @@ unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
 }
 
-/// Note codes of this level ("OB"). tools/run_hardware_first_open.py names
-/// them.
+/// Note codes of this level ("OB"). The values appear as raw bringup-note
+/// pairs in the dmesg output.
 pub(crate) const NOTE_STAGE: u32 = 0x4f42_0001;
 /// Teardown restore of the saved baselines: `restored` count, with bit 31
 /// set when a write failed or did not read back (`0x8000_0000` when the

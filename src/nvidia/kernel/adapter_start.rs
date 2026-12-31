@@ -2598,6 +2598,19 @@ fn run_first_open_stages(
     runtime: bool,
     level: u32,
 ) -> Result<(), i32> {
+    // Opt-in GV100 clock gating (#1803), read in the same form as gm107_cg
+    // (#2999): a value no provider serves fails the open with -EINVAL before
+    // any hardware is mutated, so this check runs before the PCIe stage.
+    #[cfg(not(nv_rs_edu_guest))]
+    let gv100_cg = {
+        let value = unsafe { nv_rs_gv100_cg() };
+        if crate::gv100_objbus_load::Gv100CgMode::from_param(value).is_none() {
+            return Err(-22);
+        }
+        value
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let gv100_cg = 0u32;
     #[cfg(not(nv_rs_edu_guest))]
     if level >= 1 {
         unsafe { crate::rmapi_node::check_pci_runtime_recovery(lease.pci_token()) }?;
@@ -2631,19 +2644,6 @@ fn run_first_open_stages(
         None
     };
     let bar1_option = unsafe { nv_rs_bringup_bar1() };
-    // Opt-in GV100 clock gating (#1803), read in the same form as gm107_cg
-    // (#2999): a value no provider serves fails the open with -EINVAL before
-    // any hardware is mutated.
-    #[cfg(not(nv_rs_edu_guest))]
-    let gv100_cg = {
-        let value = unsafe { nv_rs_gv100_cg() };
-        if crate::gv100_objbus_load::Gv100CgMode::from_param(value).is_none() {
-            return Err(-22);
-        }
-        value
-    };
-    #[cfg(nv_rs_edu_guest)]
-    let gv100_cg = 0u32;
     let mut stages = StageOwner::new(
         lease,
         firmware,
