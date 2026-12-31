@@ -751,7 +751,7 @@ mod tests {
             or: Some(0),
             link: Some(1),
             aux_port: Some(0),
-            connector: 0,
+            ..ScriptContext::default()
         };
         // Reserved-bit carry (0xbfff_f800 + head*0x800 would synthesize REG_ADD_OR),
         // offset overflow past REG_ADDRESS, and REG_ADD_LINK without REG_ADD_OR.
