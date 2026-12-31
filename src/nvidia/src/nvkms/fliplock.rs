@@ -105,7 +105,7 @@ pub enum FlipLockError {
     DisplayDeviceMismatch,
     /// Selected displays across all records exceeded `MAX_GROUP_MEMBERS` (8).
     TooManyMembers,
-    /// No free group slot available in [`FlipLockTable`] (`enable == true`).
+    /// No free group slot and no overlapping saved group to replace (`enable == true`).
     OutOfCapacity,
     /// Candidate group or an overlapping existing group had pending methods or a
     /// failed idle query (`_nv000073kms`); existing groups were left intact.
@@ -311,7 +311,8 @@ pub struct SubmitOutcome {
 pub trait FlipLockEnvironment {
     /// Resolves a 1-based per-open device handle (`_nv002828kms`).
     /// Must return `None` for handle `0`, out-of-range handles, or freed slots.
-    fn resolve_device(&self, handle: u32) -> Option<DeviceView>;
+    /// Returns a borrow so the device snapshot is never copied onto the kernel stack.
+    fn resolve_device(&self, handle: u32) -> Option<&DeviceView>;
 
     /// Looks up the current hardware lock group attached to `disp_id` (`disp + 0x2a28`).
     fn disp_lock_group(&self, disp_id: u64) -> Option<u32>;
@@ -387,7 +388,9 @@ impl FlipLockTable {
     /// 1. Validate all records (handles, ownership, duplicate devices, `disp_mask`
     ///    bounds, every visited display's `head_mask` and active API heads) and
     ///    build the candidate `(disp_id, hw_head_mask)` group.
-    /// 2. When `enable == true`, verify slot capacity (allocation check).
+    /// 2. When `enable == true`, reserve a free slot, or else the first saved
+    ///    group that the candidate overlaps (it is removed in step 5). Reject
+    ///    only when neither exists.
     /// 3. Check channel idleness (`_nv000073kms`) on the candidate group first,
     ///    then on every existing overlapping group (including on disable).
     ///    On any failure, leave all saved groups intact.
@@ -405,8 +408,13 @@ impl FlipLockTable {
 
         // Match stock `_nv003241kms`: when enabling, reserve/verify allocation
         // strictly after validation and before busy checks or list mutation.
-        let free_slot = if req.enable {
-            match self.find_free_slot() {
+        // A full table still takes a request that overlaps a saved group, since
+        // that group is removed below and its slot is reused.
+        let reserved_slot = if req.enable {
+            match self
+                .find_free_slot()
+                .or_else(|| self.find_overlapping_slot(&candidate))
+            {
                 Some(idx) => Some(idx),
                 None => return Err(FlipLockError::OutOfCapacity),
             }
@@ -457,7 +465,7 @@ impl FlipLockTable {
         }
 
         // Step 6: link new candidate and attempt lock-group match (`0x2ff70`).
-        let slot = match free_slot {
+        let slot = match reserved_slot {
             Some(idx) => idx,
             None => return Err(FlipLockError::OutOfCapacity),
         };
@@ -577,6 +585,19 @@ impl FlipLockTable {
         while i < MAX_SAVED_GROUPS {
             if self.slots[i].is_none() {
                 return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn find_overlapping_slot(&self, candidate: &FlipLockGroup) -> Option<usize> {
+        let mut i = 0usize;
+        while i < MAX_SAVED_GROUPS {
+            if let Some(existing) = self.slots[i].as_ref() {
+                if existing.overlaps(candidate) {
+                    return Some(i);
+                }
             }
             i += 1;
         }
@@ -860,11 +881,11 @@ mod tests {
     }
 
     impl FlipLockEnvironment for MockEnv {
-        fn resolve_device(&self, handle: u32) -> Option<DeviceView> {
+        fn resolve_device(&self, handle: u32) -> Option<&DeviceView> {
             if handle == 0 || (handle as usize) > self.devices.len() {
                 return None;
             }
-            self.devices[(handle - 1) as usize]
+            self.devices[(handle - 1) as usize].as_ref()
         }
 
         fn disp_lock_group(&self, disp_id: u64) -> Option<u32> {
@@ -1182,6 +1203,18 @@ mod tests {
             Err(FlipLockError::OutOfCapacity)
         );
         assert!(env.idle_queries.is_empty());
+        assert_eq!(table.len(), MAX_SAVED_GROUPS);
+
+        // A full table still accepts an enable that overlaps saved slot 0 (disp 0x1000):
+        // the overlapping group is removed and its slot is reused.
+        env.devices[0].as_mut().unwrap().disps[0]
+            .as_mut()
+            .unwrap()
+            .disp_id = 0x1000;
+        let overlap = parse_request_580(&make_req_buf(true, &[(1, 1, &[1])])).unwrap();
+        let out = table.submit(&overlap, &mut env).unwrap();
+        assert_eq!(out.removed_overlapping, 1);
+        assert_eq!(out.saved_slot, Some(0));
         assert_eq!(table.len(), MAX_SAVED_GROUPS);
     }
 
