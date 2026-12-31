@@ -4,6 +4,7 @@
 //! Standalone `no_std` core module decoupled from runtime PMU wiring so the stock 580.178.04
 //! LPWR/PG wire framing and the live-verified post-GR ordering state machine can land and be
 //! verified independently before runtime integration (see `docs/STOCK_DIVERGENCES.md`).
+//! Stock divergence SD-4778: deferred post-GR idle entry in `LpwrGateController`.
 //!
 //! Evidence classes:
 //! - Stock 580.178.04 GP102 Tesla P40 (`10de:1b38`, VBIOS `86.02.4E.00.01`) PMU HPQ/LPQ RPC
