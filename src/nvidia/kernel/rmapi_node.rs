@@ -15659,6 +15659,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             }
             return;
         }
+        // Consume the current wake before rollback can queue its successor.
+        let mut deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
         let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);
         let irq_quiesced = if !irq_handle.is_null() {
             if quiesce_live_irq_for_gpu(gpu_id, irq_handle) != 0 {
@@ -15676,7 +15678,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
         let (eng_runtime_gen, pci_for_note, refresh_ok, poll_outcome) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
+            deferred_rearm |= crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
             let mut refresh_ok = true;
             if let Some(eng) = engines.by_gpu_mut(gpu_id) {
                 if eng.retry_pending_rc_sched_restores() {
@@ -15721,10 +15723,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
                 // frees while a full local 8-entry batch resumes cleanly after flushing.
                 crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, None);
             }
-            crate::rmapi_engine::PfifoPollOutcome::RetryableIoError => {
-                crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, Some(5));
-            }
-            crate::rmapi_engine::PfifoPollOutcome::Complete => {}
+            _ => {}
         }
         if !refresh_ok {
             if irq_quiesced {
@@ -15739,6 +15738,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
         } else if irq_quiesced {
             crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
+        }
+        if poll_outcome == crate::rmapi_engine::PfifoPollOutcome::RetryableIoError
+            && refresh_ok && !crate::rmapi_engine::irq_refresh_owed(gpu_id)
+        {
+            crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, Some(5));
         }
     }
 }

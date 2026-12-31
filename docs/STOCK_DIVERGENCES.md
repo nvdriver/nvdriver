@@ -4856,6 +4856,7 @@ Existing entries keep their original numbers.
   `BIND`/`SCHED`/`CHSW`/`LB`, and `FECS_CURRENT_CTX`, then refuses a persistent fault word without recording or
   writing it back (leaving a persistent `FECS_CURRENT_CTX` fault as `0` instance on a real timeout). Stock's local
   accessors (`_nv027911rm`, `_nv028348rm`, `_nv028215rm`) do not test the words.
+  Stock reads `0x400100` and clears bit 6 (`_nv032696rm`, `0x65c86a–0x65c89c`). We retry PRI once and hold PGRAPH masked until a checked zero.
   A checked initial drain and a later poll rearm use the remaining active mask, so quarantining PFIFO preserves PGRAPH.
 - **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
   read and write back error words at registers that may not exist, and at runtime a fault word such as `0xbadf_130a`
@@ -6325,6 +6326,25 @@ Existing entries keep their original numbers.
 ---
 
 ## Interrupts and MMU Faults
+
+### SD-3993: GV100 keeps completion events live while stall recovery is pending
+
+- **Stock:** NVIDIA 580.178.04 `nv-kernel.o_binary` (`_nv032696rm`, `0x65c86a–0x65c89c` [A]) reads
+  `PGRAPH_INTR` (`0x400100`) and acknowledges bit 6. This sequence has no checked-zero retry like SD-80.
+- **nvdriver:** A masked refresh preserves unfinished PGRAPH clears and FIFO access restoration. It can retry
+  the PGRAPH drain five more times at 50 µs intervals. If a stall enable fails and the driver verifies that the
+  stall bits are clear (`STALL_ARM_REFUSED`), it can still restore healthy non-stall events (`IRQ_ARM_PARTIAL`).
+  The bound IRQ queues one pending refresh per GPU. The first eight delayed retries wait 10 ms each, then
+  retries wait 1 s each while the device remains present.
+- **Why:** Completion events can unblock waiting clients while the stall bank remains masked. A partial rearm
+  still needs a separate wake because the masked sources cannot signal their own recovery.
+- **Stock's likely reason:** Guess: the normal acknowledgement path assumes readable status and a working
+  interrupt enable register.
+- **Suspect it when:** Completion events resume but stall faults reach the handler only after a delayed poll,
+  or `NOTE_IRQ_STORM` reports `-EAGAIN` during rearm.
+- **Code:** `src/nvidia/kernel/ga10x_events.rs` (`gv100_unmask_mode`) and `src/nvidia/kernel/rmapi_engine.rs`
+  (`probe_pgraph_only_servicer`, `rearm_irq_handle`, `defer_irq_refresh_retry`).
+- **Status:** open.
 
 ### SD-2209 — GV100 services non-replayable MMU faults via PRI latch (`0x100e4c..0x100e60`) instead of hidden-BAR2 fault buffer 0
 

@@ -448,7 +448,7 @@ int nv_rs_irq_arm_with(struct nv_rs_irq *owner, int (*bound)(void *),
     } else {
         error = owner->ops.unmask(owner->context);
     }
-    if (!error) {
+    if (error >= 0) { /* An advisory return keeps the owner armed. */
         owner->mask_required = false;
         irq_restore_intx_if_inhibited(owner);
         goto done;
@@ -531,7 +531,7 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live, bool for_clo
                 error = 0;
                 goto done;
             }
-            if (rb_error) {
+            if (rb_error < 0) {
                 int mask_error = owner->ops.mask(owner->context);
                 if (!mask_error || nv_rs_pci_is_removed(owner->pci)) {
                     irq_disarm_and_sync(owner);
@@ -559,7 +559,7 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live, bool for_clo
                         goto done;
                     }
                     irq_restore_armed_lines(owner, was_lines_enabled);
-                    if (owner->ops.unmask(owner->context)) {
+                    if (owner->ops.unmask(owner->context) < 0) {
                         error = irq_fail_closed_disarm(owner, error, 0);
                     } else if (nv_rs_pci_is_removed(owner->pci)) {
                         irq_disarm_and_sync(owner);

@@ -3318,11 +3318,20 @@ unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
             None => 0,
         };
         let retry_pfifo = owner_arm && e.stuck.load(Ordering::Acquire) & PMC_BIT_PFIFO != 0;
-        if e.mask.load(Ordering::Acquire) != 0 || retry_pfifo
-            || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0)
+        let has_events = e.mask.load(Ordering::Acquire) != 0 || retry_pfifo;
+        let refused = rc == crate::rmapi_engine::STALL_ARM_REFUSED
+            || (rc == -5 && e.inner_is_live_irq);
+        if (rc == 0 || refused)
+            && (has_events || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0))
         {
             // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
             rc = e.unmask_hw(owner_arm);
+            if rc == 0 && refused {
+                // Default arm and quiesce rollback run outside the top lock.
+                #[cfg(not(nv_rs_edu_guest))]
+                if owner_arm { crate::rmapi_engine::defer_partial_stall_arm(e.owner); }
+                return crate::rmapi_engine::IRQ_ARM_PARTIAL;
+            }
         }
         rc
     }

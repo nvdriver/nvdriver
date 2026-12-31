@@ -1262,6 +1262,8 @@ pub struct ServiceOutcome {
     pub sw_methods_serviced: u32,
     /// A drain stopped before observing zero or acknowledged an unhandled trap.
     pub pgraph_incomplete: bool,
+    pub pgraph_pri_fault: bool,
+    pub pgraph_clear_failed: bool,
     pub pgraph_exception: u32,
     pub pgraph_exception_detail: u32,
     /// `true` when `pgraph_exception_detail` was populated from a TPC exception summary.
@@ -1289,9 +1291,10 @@ impl ServiceOutcome {
             && self.hub_intr_serviced == 0
             && self.non_replayable_mmu_fault.is_none()
         {
-            return false;
+            return self.pgraph_pri_fault;
         }
         !succeeded
+            || self.pgraph_pri_fault
             || self.pgraph_serviced != PGRAPH_INTR_SW_METHOD
             || self.sw_methods_serviced == 0
             || self.pgraph_incomplete
@@ -1689,12 +1692,17 @@ pub fn service_pbdma_intr_with_sink(
 
 // stock divergence SD-80: retry once on a PRI fault word, then refuse persistent fault words.
 fn read_non_pri_fault(io: &mut impl RegisterIo, reg: u32) -> Result<Option<u32>, NvStatus> {
+    let word = read_pri_retry(io, reg, &mut false)?;
+    Ok((!crate::gpu::bar0_poll::is_pri_fault_word(word)).then_some(word))
+}
+
+fn read_pri_retry(io: &mut impl RegisterIo, reg: u32, faulted: &mut bool) -> Result<u32, NvStatus> {
     let word = io.read32(reg)?;
     if !crate::gpu::bar0_poll::is_pri_fault_word(word) {
-        return Ok(Some(word));
+        return Ok(word);
     }
-    let word = io.read32(reg)?;
-    Ok((!crate::gpu::bar0_poll::is_pri_fault_word(word)).then_some(word))
+    *faulted = true;
+    io.read32(reg)
 }
 
 fn read_pfifo_detail(io: &mut impl RegisterIo, reg: u32, dst: &mut u32) -> Result<bool, NvStatus> {
@@ -1800,6 +1808,7 @@ pub struct StormGuardedServicer {
     /// bit 0 has not yet been confirmed. Retried at the start of the next PGRAPH drain even
     /// when `PGRAPH_INTR` already reads zero so FIFO access cannot remain stalled.
     pub pgraph_fifo_restore_pending: bool,
+    pub pgraph_clear_owed: bool,
     /// `true` when `PMC_BIT_HUB` was temporarily masked (without quarantining it in
     /// `stuck_mask`) because the deferred RC recovery ring had no capacity to accept a
     /// latched non-replayable MMU fault. Cleared when [`Self::resume_hub_after_capacity`]
@@ -1820,6 +1829,7 @@ impl StormGuardedServicer {
             total_serviced: 0,
             pfifo_left: 0,
             pgraph_fifo_restore_pending: false,
+            pgraph_clear_owed: false,
             hub_paused_for_capacity: false,
             quarantined_hub_fault: None,
         }
@@ -1944,6 +1954,10 @@ impl StormGuardedServicer {
         Ok(())
     }
 
+    fn pgraph_fault_waits_for_sink(intr: u32, sink: &mut impl FatalFaultSink) -> bool {
+        intr & PGRAPH_INTR_EXCEPTION != 0 && !sink.can_accept()
+    }
+
     /// Drains pending `PGRAPH_INTR` bits using at most `*budget` passes. Returns
     /// `Ok((drained, deferred, last_real_ex))` where `drained` is `true` when `PGRAPH_INTR`
     /// read `0` before exhausting budget, `deferred` is `true` when draining stopped BEFORE
@@ -1964,16 +1978,18 @@ impl StormGuardedServicer {
         }
         let mut last_gr_intr = 0u32;
         let mut last_serviced_real_exception = false;
-        while *budget != 0 {
-            let gr_intr = io.read32(PGRAPH_INTR)?;
-            if gr_intr == 0 {
-                outcome.pgraph_incomplete = incomplete;
-                return Ok((true, false, false));
+        let tail = loop {
+            let gr_intr = read_pri_retry(io, PGRAPH_INTR, &mut outcome.pgraph_pri_fault)?;
+            if gr_intr == 0 || *budget == 0 {
+                break gr_intr;
             }
             if is_pri_fault_word(gr_intr) {
-                return Err(NvStatus(0x40));
+                *budget -= 1;
+                last_serviced_real_exception = false;
+                continue;
             }
-            if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 && !sink.can_accept() {
+            if Self::pgraph_fault_waits_for_sink(gr_intr, sink) {
+                self.pgraph_clear_owed = true;
                 return Ok((false, true, false));
             }
             *budget -= 1;
@@ -2068,6 +2084,14 @@ impl StormGuardedServicer {
                     }
                     sink.record(summary, xid);
                 }
+                if clear_res.is_err() {
+                    outcome.pgraph_clear_failed = true;
+                    outcome.error_source_mask |= PMC_BIT_PGRAPH;
+                    self.pgraph_clear_owed = true;
+                    if self.active_mask != PMC_BIT_PGRAPH {
+                        return Ok((false, true, false));
+                    }
+                }
                 clear_res?;
             }
             let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
@@ -2076,15 +2100,17 @@ impl StormGuardedServicer {
                 io.write32(PGRAPH_INTR, other)?;
             }
             self.restore_pgraph_fifo(io)?;
-        }
-        let tail = io.read32(PGRAPH_INTR)?;
+        };
         if is_pri_fault_word(tail) {
-            return Err(NvStatus(0x40));
+            outcome.error_source_mask |= PMC_BIT_PGRAPH;
         }
         if tail == 0 {
+            self.pgraph_clear_owed = false;
             outcome.pgraph_incomplete = incomplete;
             return Ok((true, false, false));
         }
+        self.pgraph_clear_owed |=
+            outcome.pgraph_pri_fault || Self::pgraph_fault_waits_for_sink(tail, sink);
         let last_real_ex =
             Self::is_pure_pgraph_exception_or_sw(last_gr_intr) && last_serviced_real_exception;
         Ok((false, false, last_real_ex))
@@ -2298,7 +2324,7 @@ impl StormGuardedServicer {
     /// Variant of [`Self::thread_service_into`] that forwards every fatal PGRAPH
     /// exception cleared during the pass into `sink` and stops BEFORE clearing an
     /// exception if `sink.can_accept()` returns `false` (leaving it pending for the
-    /// next IRQ pass without quarantining `PMC_BIT_PGRAPH`).
+    /// next refresh with `PMC_BIT_PGRAPH` masked).
     pub fn thread_service_into_with_sink(
         &mut self,
         io: &mut impl RegisterIo,
@@ -2328,6 +2354,8 @@ impl StormGuardedServicer {
         reenable: bool,
     ) -> Result<(), NvStatus> {
         outcome.error_source_mask = 0;
+        outcome.pgraph_pri_fault = false;
+        outcome.pgraph_clear_failed = false;
         if reenable && self.active_mask != 0 {
             let en = Self::tag_err(io.read32(PMC_INTR_EN_0), outcome, self.active_mask)?;
             if is_pri_fault_word(en) || (en & self.active_mask) != 0 {
@@ -2528,7 +2556,7 @@ impl StormGuardedServicer {
 
         // Storm breaker: any bit still asserted in NV_PMC_INTR_0 is quarantined out of
         // active_mask, EXCEPT a newly arrived PGRAPH SW-method trap (`PGRAPH_INTR == 0x10`),
-        // a PGRAPH/PFIFO/HUB fault intentionally deferred for drain cap or paused while the
+        // a PFIFO/HUB fault intentionally deferred for drain cap or paused while the
         // recovery ring has no capacity, a newly arrived distinct HUB fault, or a racing
         // PGRAPH/PFIFO interrupt arriving after its leaf drained to 0.
         let active_mask = self.active_mask;
@@ -2603,20 +2631,24 @@ impl StormGuardedServicer {
                     remaining &= !PMC_BIT_PGRAPH;
                 } else {
                     let fresh_gr = Self::tag_err(
-                        io.read32(PGRAPH_INTR).and_then(|v| {
-                            if is_pri_fault_word(v) {
-                                Err(NvStatus(0x40))
-                            } else {
-                                Ok(v)
-                            }
-                        }),
+                        read_pri_retry(io, PGRAPH_INTR, &mut outcome.pgraph_pri_fault),
                         outcome,
                         PMC_BIT_PGRAPH,
                     )?;
+                    if is_pri_fault_word(fresh_gr) {
+                        if pgraph_budget == 0 {
+                            outcome.error_source_mask |= PMC_BIT_PGRAPH;
+                            break;
+                        }
+                        pgraph_budget -= 1;
+                        continue;
+                    }
                     let pure_ex = Self::is_pure_pgraph_exception_or_sw(fresh_gr);
+                    let waits = Self::pgraph_fault_waits_for_sink(fresh_gr, sink);
+                    self.pgraph_clear_owed |= waits;
                     if fresh_gr == PGRAPH_INTR_SW_METHOD
                         || ((fresh_gr & PGRAPH_INTR_EXCEPTION) != 0
-                            && (!sink.can_accept()
+                            && (waits
                                 || (pgraph_budget == 0
                                     && ever_drained_pgraph
                                     && (pgraph_drained || pgraph_recheck_budget_ex)
@@ -2646,6 +2678,10 @@ impl StormGuardedServicer {
         }
         if let Some(e) = recheck_pfifo_err {
             return Err(e);
+        }
+        self.pgraph_clear_owed |= outcome.pgraph_pri_fault && remaining & PMC_BIT_PGRAPH != 0;
+        if self.pgraph_clear_owed {
+            remaining |= self.active_mask & PMC_BIT_PGRAPH;
         }
         if remaining != 0 {
             self.active_mask &= !remaining;
@@ -2696,6 +2732,41 @@ mod tests {
     extern crate std;
     use super::*;
     use std::collections::BTreeMap;
+
+    struct PriSeqIo(std::collections::VecDeque<u32>);
+
+    impl RegisterIo for PriSeqIo {
+        fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+            Ok(self.0.pop_front().unwrap_or(0))
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_pri_retry_recovers_on_second_read_and_reports_persistent_fault() {
+        let mut faulted = false;
+        let mut io = PriSeqIo([0xbadf_1200, 0x1234_5678].into());
+        assert_eq!(
+            read_pri_retry(&mut io, PGRAPH_INTR, &mut faulted),
+            Ok(0x1234_5678)
+        );
+        assert!(faulted);
+
+        let mut faulted = false;
+        let mut io = PriSeqIo([0xbadf_1200, 0xbadf_1200].into());
+        assert_eq!(
+            read_pri_retry(&mut io, PGRAPH_INTR, &mut faulted),
+            Ok(0xbadf_1200)
+        );
+        assert!(faulted);
+
+        let mut faulted = false;
+        let mut io = PriSeqIo([0x0000_0040].into());
+        assert_eq!(read_pri_retry(&mut io, PGRAPH_INTR, &mut faulted), Ok(0x40));
+        assert!(!faulted);
+    }
 
     struct FakeGpu {
         regs: BTreeMap<u32, u32>,
@@ -4135,7 +4206,6 @@ mod tests {
         assert_eq!(sink.seen[0].0, Some(0x0030_0000));
         assert_eq!(out.fatal_inst_ptr, 0x0030_0000);
 
-        // When batch is full before clearing, stop without clearing and do not quarantine PGRAPH.
         let mut full_gpu = FakeGpu::new();
         full_gpu.set(PMC_INTR_0, PMC_BIT_PGRAPH);
         full_gpu.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
@@ -4152,8 +4222,8 @@ mod tests {
         svc2.thread_service_into_with_sink(&mut full_gpu, &mut out2, &mut full_sink)
             .unwrap();
         assert!(full_sink.seen.is_empty());
-        assert_eq!(svc2.stuck_mask, 0);
-        assert_eq!(svc2.active_mask, PMC_BIT_PGRAPH);
+        assert_eq!(svc2.stuck_mask, PMC_BIT_PGRAPH);
+        assert_eq!(full_gpu.get(PMC_INTR_EN_0), 0);
         assert_eq!(full_gpu.get(PGRAPH_INTR), PGRAPH_INTR_EXCEPTION);
         assert_eq!(out2.sw_methods_serviced, 1);
         assert!(out2.should_note_irq_serviced(true));
@@ -5868,7 +5938,7 @@ mod tests {
             Some(0)
         );
 
-        // Cold GR-off PRI fault word on PGRAPH_INTR returns Err(0x40) tagged PMC_BIT_PGRAPH
+        // Cold GR-off PRI fault word on PGRAPH_INTR quarantines the source
         // without corrupting pgraph_serviced or acknowledging PGRAPH_INTR.
         let mut cold = FakeGpu::new();
         cold.set(PMC_INTR_EN_0, 0);
@@ -5877,10 +5947,11 @@ mod tests {
         let mut out = ServiceOutcome::default();
         assert_eq!(
             srv.thread_service_masked_into_with_sink(&mut cold, &mut out, &mut ()),
-            Err(NvStatus(0x40))
+            Ok(())
         );
         assert_eq!(out.error_source_mask, PMC_BIT_PGRAPH);
         assert_eq!(out.pgraph_serviced, 0);
+        assert_eq!(cold.get(PGRAPH_INTR), 0xbadf_1200);
 
         // Pending pgraph_fifo_restore_pending is retried even when PGRAPH_INTR already reads 0.
         let mut fifo_gpu = FakeGpu::new();

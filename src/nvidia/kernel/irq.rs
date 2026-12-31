@@ -692,11 +692,11 @@ static mut DEFERRED_COLD_IRQ_CLOSES: [DeferredColdIrqSlot; MAX_DEFERRED_COLD_IRQ
 /// `retain_dma`, or `retire` callbacks, eliminating both priority-inversion
 /// busy-spins and lock-order inversions.
 #[cfg(not(nv_rs_edu_guest))]
-struct DeferredTableGuard(usize);
+pub(crate) struct DeferredTableGuard(usize);
 
 #[cfg(not(nv_rs_edu_guest))]
 impl DeferredTableGuard {
-    fn lock() -> Self {
+    pub(crate) fn lock() -> Self {
         // SAFETY: `nv_rs_deferred_irq_lock` acquires a dedicated leaf spinlock with
         // interrupts/preemption disabled and returns the saved IRQ flags.
         Self(unsafe { nv_rs_deferred_irq_lock() })
