@@ -182,13 +182,16 @@ impl OpenLoop {
     /// One move, from `now` to `target`. The clocks that follow rise before the core clock and fall
     /// after it. After an error `target` stays, for [`go`](Self::go) to finish. `finishing` says the move
     /// being made broke off and is finished here: only then may a request already hold the new word.
+    /// `refused` receives the place a fresh move was refused at, so that [`go`](Self::go) can put back
+    /// the clocks the move had already moved before the refusal.
     fn step<I: RegisterIo>(
         &mut self,
         io: &mut I,
         delay_us: &mut impl FnMut(&mut I, u32),
         finishing: bool,
+        refused: &mut Option<usize>,
     ) -> Result<(), Error> {
-        let moved = self.write(io, finishing);
+        let moved = self.write(io, finishing, refused);
         // Also after an error: some of the clocks may have moved, and the next move can come at once.
         delay_us(io, SETTLE_US);
         moved?;
@@ -197,7 +200,12 @@ impl OpenLoop {
     }
 
     /// The four requests of a [`step`](Self::step).
-    fn write<I: RegisterIo>(&self, io: &mut I, finishing: bool) -> Result<(), Error> {
+    fn write<I: RegisterIo>(
+        &self,
+        io: &mut I,
+        finishing: bool,
+        refused: &mut Option<usize>,
+    ) -> Result<(), Error> {
         let up = self.target > self.now;
         for n in 0..CLOCKS.len() {
             let index = if up { CLOCKS.len() - 1 - n } else { n };
@@ -209,6 +217,11 @@ impl OpenLoop {
             // the new word was written by somebody else, and taking it for ours would go on moving
             // clocks on top of it.
             if found != old && !(finishing && found == new) {
+                if !finishing {
+                    // The place of the refusal is recorded, so that [`go`](Self::go) can put back the
+                    // clocks before it without touching the request that was refused.
+                    *refused = Some(n);
+                }
                 return Err(Error::Request(request, found));
             }
             io.write32(request, new)?;
@@ -216,6 +229,32 @@ impl OpenLoop {
             if kept != new {
                 return Err(Error::Request(request, kept));
             }
+        }
+        Ok(())
+    }
+
+    /// Puts back the clocks a refused fresh move had already moved to its `target`, in the reverse of
+    /// the order the move wrote them, and nothing else: the request refused and the ones after it hold
+    /// what they held before the move, and are not written. The settle time follows every write, also
+    /// one that fails.
+    fn put_back<I: RegisterIo>(
+        &mut self,
+        io: &mut I,
+        delay_us: &mut impl FnMut(&mut I, u32),
+        place: usize,
+    ) -> Result<(), Error> {
+        let up = self.target > self.now;
+        for n in (0..place).rev() {
+            let index = if up { CLOCKS.len() - 1 - n } else { n };
+            let request = CLOCKS[index].request;
+            let written = self.word(index, self.target);
+            let back = self.word(index, self.now);
+            let found = io.read32(request)?;
+            if found != written {
+                return Err(Error::Request(request, found));
+            }
+            io.write32(request, back)?;
+            delay_us(io, SETTLE_US);
         }
         Ok(())
     }
@@ -229,7 +268,7 @@ impl OpenLoop {
         // Whichever way a move went that broke off, the clocks are its two ends: finish it downwards.
         (self.now, self.target) = (self.now.max(self.target), self.now.min(self.target));
         if self.now != self.target {
-            self.step(io, delay_us, true)?;
+            self.step(io, delay_us, true, &mut None)?;
         } else if self.now == core {
             // No move reads the requests, and the clock may be somebody else's by now.
             return self.check(io);
@@ -240,7 +279,18 @@ impl OpenLoop {
             } else {
                 core.max(self.now.saturating_sub(STEP))
             };
-            self.step(io, delay_us, false)?;
+            let mut refused = None;
+            let moved = self.step(io, delay_us, false, &mut refused);
+            if let Some(place) = refused {
+                // The fresh move was refused, so `target` would say the refused word is one end of a
+                // move of ours: a move that broke off, which the next [`go`](Self::go) finishes and
+                // [`restore_all`](Self::restore_all) accepts, moving on top of the stranger. Put back
+                // the clocks the move had already moved and set `target` back to `now`: the next move
+                // and the restore meet the stranger's word again and refuse it.
+                self.put_back(io, delay_us, place)?;
+                self.target = self.now;
+            }
+            moved?;
         }
         Ok(())
     }
@@ -596,6 +646,14 @@ mod tests {
         card.words.insert(CLOCKS[0].request, stranger);
         let error = Error::Request(CLOCKS[0].request, stranger);
         assert_eq!(clocks.settle(&mut card, Some(40), nap), Err(error));
+        // The refusal stands over a retry and over the restore: the refused word is not left recorded
+        // as one end of a move of ours, so neither a move nor a restore writes on top of it. The three
+        // clocks the refused move had moved are put back.
+        assert_eq!(clocks.settle(&mut card, Some(40), nap), Err(error));
+        card.writes.clear();
+        assert_eq!(clocks.stop(&mut card, nap), Err(error));
+        assert!(card.writes.is_empty());
+        assert_eq!(card.multipliers(), [36, 60, 60, 65]);
         // The same on the way down from the wanted clock: the core clock falls first and was not
         // written, so the move did not start on top of the stranger.
         let mut card = Card::new();
@@ -607,6 +665,12 @@ mod tests {
         let error = Error::Request(CLOCKS[0].request, stranger);
         assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
         assert!(card.writes.is_empty());
+        // Nor here: the retry and the restore refuse the word again and leave it.
+        card.writes.clear();
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
+        assert_eq!(clocks.stop(&mut card, nap), Err(error));
+        assert!(card.writes.is_empty());
+        assert_eq!(card.words[&CLOCKS[0].request], stranger);
     }
 
     #[test]
