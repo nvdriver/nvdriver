@@ -1014,17 +1014,15 @@ impl SystemView for GpuTable {
         }
         mask
     }
-    fn gpu_is_gv100(&self, gpu_id: u32) -> bool {
-        self.facts(gpu_id).is_some_and(GpuFacts::is_gv100)
-    }
     fn nvlink_optimal_ce_mask(&self, local_gpu: u32, remote_gpu: u32) -> Option<u32> {
         let slot = self.slot_of_gpu(local_gpu)?;
         let facts = self.gpus[slot].as_ref()?.facts.as_ref()?;
         if !facts.is_gv100() {
             return None;
         }
+        // Until a verified map is loaded there is no assignment to report.
         let super::gpu::CeState::Loaded(mapping) = &facts.ce else {
-            return Some(0);
+            return None;
         };
 
         // 580.178.04 _nv039751rm (direct NVLink): use an assigned peer LCE
@@ -1521,6 +1519,30 @@ mod tests {
                 assert_eq!(flags(brand, in_use), other, "brand {brand}");
             }
         }
+    }
+
+    #[test]
+    fn gv100_ce_mask_defers_to_fixed_policy_until_map_loads() {
+        use crate::rmapi::client::SystemView;
+        const A: u32 = 0x0400;
+        const B: u32 = 0x0600;
+        let mut table = GpuTable::new();
+        for (minor, bus) in [4, 6].into_iter().enumerate() {
+            table
+                .add(Gpu {
+                    card: card(bus, minor as u32),
+                    extra: 0,
+                    excluded: false,
+                    attached: None,
+                    facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1)),
+                    opens: 0,
+                })
+                .unwrap();
+        }
+        // A fresh GV100 has no loaded CE map, so it reports the fixed policy.
+        assert_eq!(table.nvlink_optimal_ce_mask(A, B), None);
+        table.invalidate_ce_for_gpu(A);
+        assert_eq!(table.nvlink_optimal_ce_mask(A, B), None);
     }
 
     #[test]
