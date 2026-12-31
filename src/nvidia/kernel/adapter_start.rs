@@ -2590,6 +2590,8 @@ const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 /// known to have stopped (`-EBUSY`).
 const NOTE_LEGACY_GR_UNLOAD_FAIL: u32 = 0x4c47_000b;
 const NOTE_LEGACY_PCIE_GEN: u32 = 0x4c47_0009;
+/// Refused-POST cleanup: high 16 bits the POST error, low 16 a failed DMA quiesce (0 = confirmed).
+const NOTE_LEGACY_QUIESCE: u32 = 0x4c47_000c;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0025;
@@ -3791,6 +3793,44 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
     } else {
+        #[cfg(not(nv_rs_edu_guest))]
+        if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm108 {
+            let probed = crate::devinit_bringup::gm108_probe_bit_i(&mut guard);
+            if !matches!(probed, Ok(true)) {
+                // This refusal runs before runtime activation, for an error as
+                // much as for an unready probe: hand back the bus mastering
+                // authority taken above instead of leaving a partially
+                // initialized device able to DMA. Quiescence (master cleared,
+                // pending PCIe transactions drained) is verified, not assumed.
+                // On failure, track the unresolved DMA as retained so the PCI
+                // lease keeps ownership instead of releasing BAR0 while the
+                // device may still be mastering DMA.
+                unsafe extern "C" {
+                    fn nv_rs_pci_quiesce_retained_dma(pci: *mut core::ffi::c_void) -> i32;
+                }
+                let quiesce = unsafe { nv_rs_pci_quiesce_retained_dma(pci) };
+                let post_error = match probed {
+                    Ok(_) => -5,
+                    Err(error) => error,
+                };
+                unsafe {
+                    nv_rs_bringup_note(
+                        pci,
+                        NOTE_LEGACY_QUIESCE,
+                        ((post_error as u32) & 0xffff) << 16 | ((quiesce as u32) & 0xffff),
+                    );
+                }
+                if quiesce != 0 {
+                    // DMA quiescence is unconfirmed: keep the device out of
+                    // service so no later bring-up runs over an unknown DMA
+                    // state, while the original POST error stays the result.
+                    guard
+                        .devinit_progress()
+                        .set(crate::gpu::DevinitProgress::LaunchIncomplete);
+                }
+                return Err(post_error);
+            }
+        }
         None
     };
     let probed_vram_bytes = posted_vram.or_else(|| {

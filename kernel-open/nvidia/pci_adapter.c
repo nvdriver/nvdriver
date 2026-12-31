@@ -1906,6 +1906,10 @@ bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p)
 {
     return p && smp_load_acquire(&p->aer_recovering);
 }
+bool nv_rs_pci_is_dma_retained(struct nv_rs_pci *p)
+{
+    return p && READ_ONCE(p->retained_dma);
+}
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p)
 {
     u64 generation;

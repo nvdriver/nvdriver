@@ -906,6 +906,14 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         nv_rs_pm_return_to_d3hot(pdev, true);
         return -EIO;
     }
+    if (nv_rs_pci_is_dma_retained(lease)) {
+        nv_rs_pci_put(lease);
+        dev_err(dev,
+                "PM resume blocked: unresolved retained DMA on this function (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
+                gpu_id);
+        nv_rs_pm_return_to_d3hot(pdev, true);
+        return -EIO;
+    }
     if (nv_rs_pci_is_suspend_dma_revoked(lease)) {
         if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 0) ||
             nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
@@ -2111,8 +2119,18 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
     diagnostic_only = nv_rs_gpu_is_diagnostic_only(gpu);
     if (nv_rs_pci_is_suspend_dma_revoked(lease)) {
-        if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 0)) {
-            dev_err(&pdev->dev, "nvidia_rs: AER slot_reset cannot clear suspend DMA revocation\n");
+        if (nv_rs_pci_is_dma_retained(lease)) {
+            dev_err(&pdev->dev,
+                    "nvidia_rs: AER slot_reset blocked: unresolved retained DMA on this function (gpu_id=0x%08x); disconnecting device\n",
+                    gpu_id);
+            goto err_disable;
+        }
+        if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 0) ||
+            nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE ||
+            nv_rs_rmapi_runtime_retirement_pending(gpu_id)) {
+            dev_err(&pdev->dev,
+                    "nvidia_rs: AER slot_reset cannot clear suspend DMA revocation (gpu_id=0x%08x); keeping bus mastering disabled and disconnecting device\n",
+                    gpu_id);
             goto err_disable;
         }
         /* A diagnostic-only GPU keeps Bus Master off and its DMA revoked. */
@@ -2125,7 +2143,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
             if (was_revoked)
                 nv_rs_pci_revoke_bus_master_for_suspend(lease);
             dev_err(&pdev->dev,
-                    "nvidia_rs: AER slot_reset Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d)\n",
+                    "nvidia_rs: AER slot_reset Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); disconnecting device\n",
                     gpu_id, bm_err);
             goto err_disable;
         }

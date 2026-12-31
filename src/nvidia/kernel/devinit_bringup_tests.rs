@@ -31,6 +31,18 @@ unsafe extern "C" {
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
 }
 
+#[test]
+fn gm108_readiness_fault_sentinels_are_errors() {
+    use super::gm108_readiness_values;
+
+    assert_eq!(gm108_readiness_values(0x0010_0000, 2), Ok(true));
+    assert_eq!(gm108_readiness_values(0, 2), Ok(false));
+    for fb in [u32::MAX, 0xbad0_1234] {
+        assert_eq!(gm108_readiness_values(fb, 0), Err(-5));
+        assert_eq!(gm108_readiness_values(fb, 2), Err(-5));
+    }
+}
+
 struct Owner {
     storage: *mut MaybeUninit<gpu::KernelGpu>,
     pci: *mut c_void,
