@@ -940,16 +940,15 @@ fn set_use_nvlink_peer<R: RegisterIo>(regs: &mut R, peer_id: u8, cfg0: u32) {
         if updated != fbhub {
             wr(regs, FBHUB_NUM_ACTIVE_LTCS, updated);
         }
-        let ltcs = rd(regs, FBHUB_NUM_ACTIVE_LTCS);
-        let ltcs2 = rd(regs, FBHUB_NUM_ACTIVE_LTCS2);
-        if readable_u32(ltcs)
-            && readable_u32(ltcs2)
-            && (rd(regs, HSHUB_NUM_ACTIVE_LTCS) != ltcs
-                || rd(regs, HSHUB_NUM_ACTIVE_LTCS2) != ltcs2)
-        {
-            wr(regs, HSHUB_NUM_ACTIVE_LTCS, ltcs);
-            wr(regs, HSHUB_NUM_ACTIVE_LTCS2, ltcs2);
-        }
+    }
+    // Each HSHUB word mirrors its own FBHUB word; an unreadable source is never copied.
+    let ltcs = rd(regs, FBHUB_NUM_ACTIVE_LTCS);
+    if readable_u32(ltcs) && rd(regs, HSHUB_NUM_ACTIVE_LTCS) != ltcs {
+        wr(regs, HSHUB_NUM_ACTIVE_LTCS, ltcs);
+    }
+    let ltcs2 = rd(regs, FBHUB_NUM_ACTIVE_LTCS2);
+    if readable_u32(ltcs2) && rd(regs, HSHUB_NUM_ACTIVE_LTCS2) != ltcs2 {
+        wr(regs, HSHUB_NUM_ACTIVE_LTCS2, ltcs2);
     }
     sync_gpc_mmu_num_active_ltcs(regs);
 }
@@ -957,7 +956,7 @@ fn set_use_nvlink_peer<R: RegisterIo>(regs: &mut R, peer_id: u8, cfg0: u32) {
 /// `_nv033291rm`: broadcast the live FBHUB LTCS words once GR is out of reset.
 /// The surrounding stock peer routine leaves NISOHUB setup to `_nv058089rm`.
 pub fn sync_gpc_mmu_num_active_ltcs<R: RegisterIo>(regs: &mut R) {
-    // This path checks the GR reset bit before BAR0 access (stock divergence SD-1089).
+    // This path checks the GR reset bit before BAR0 access (stock divergence SD-5180).
     let pmc = rd(regs, PMC_ENABLE);
     if readable_u32(pmc) && pmc & NV_PMC_ENABLE_PGRAPH != 0 {
         for (source, target) in GPC_MMU_LTCS_MIRRORS {
@@ -2068,15 +2067,20 @@ mod tests {
             ]);
             let config = hshub_peer_config(&mut regs, 5, Some(0x0d));
             program_hshub_peer(&mut regs, 5, config);
-            for (cfg0, cfg2, ltcs) in [(0xffdf_0000, 0x0d00, 0x0020_0010), (0xffff_0000, 0, 0x10)] {
+            // The second round leaves HSHUB2 (0x41) already equal to FBHUB2, so it is not rewritten.
+            for (cfg0, cfg2, ltcs, hshub2_stale) in
+                [(0xffdf_0000, 0x0d00, 0x0020_0010, true), (0xffff_0000, 0, 0x10, false)]
+            {
                 let mut expected = vec![
                     (0x001f_bc00, cfg0),
                     (0x001f_bc04, 0),
                     (0x001f_bc08, cfg2),
                     (0x0010_0800, ltcs),
                     (0x001f_bc20, ltcs),
-                    (0x001f_bc24, 0x41),
                 ];
+                if hshub2_stale {
+                    expected.push((0x001f_bc24, 0x41));
+                }
                 if gr_enabled {
                     expected.extend([(0x0041_88ac, ltcs), (0x0041_833c, 0x41)]);
                 }
@@ -2087,6 +2091,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn gv100_unreadable_ltcs2_is_not_mirrored() {
+        // Only FBHUB_NUM_ACTIVE_LTCS2 is unreadable: its HSHUB and GPC mirrors must stay unwritten.
+        let mut regs = MockRegs::new();
+        regs.mmio.extend([
+            (PMC_ENABLE, NV_PMC_ENABLE_PGRAPH),
+            (FBHUB_NUM_ACTIVE_LTCS, 0x10),
+            (FBHUB_NUM_ACTIVE_LTCS2, 0xbad0_0000),
+        ]);
+        set_use_nvlink_peer(&mut regs, 5, 0xffdf_0000);
+        assert_eq!(
+            regs.writes,
+            [
+                (FBHUB_NUM_ACTIVE_LTCS, 0x0020_0010),
+                (HSHUB_NUM_ACTIVE_LTCS, 0x0020_0010),
+                (0x0041_88ac, 0x0020_0010),
+            ]
+        );
+    }
+
+    #[test]
+    fn gv100_unreadable_ltcs_keeps_the_other_word_mirrors() {
+        let mut regs = MockRegs::new();
+        regs.mmio.extend([
+            (PMC_ENABLE, NV_PMC_ENABLE_PGRAPH),
+            (FBHUB_NUM_ACTIVE_LTCS, u32::MAX),
+            (FBHUB_NUM_ACTIVE_LTCS2, 0x41),
+        ]);
+        set_use_nvlink_peer(&mut regs, 5, 0xffdf_0000);
+        assert_eq!(regs.writes, [(0x001f_bc24, 0x41), (0x0041_833c, 0x41)]);
+    }
+
+    #[test]
+    fn gv100_gpc_mirror_skipped_when_pmc_unreadable() {
+        let mut regs = MockRegs::new();
+        regs.mmio.extend([
+            (PMC_ENABLE, u32::MAX),
+            (FBHUB_NUM_ACTIVE_LTCS, 0x10),
+            (FBHUB_NUM_ACTIVE_LTCS2, 0x41),
+        ]);
+        sync_gpc_mmu_num_active_ltcs(&mut regs);
+        assert!(regs.writes.is_empty());
     }
 
     #[test]
