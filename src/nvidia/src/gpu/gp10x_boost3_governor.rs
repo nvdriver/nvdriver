@@ -4539,8 +4539,14 @@ mod tests {
                 84,
                 false,
             );
-            assert!(out.fail_closed, "out-of-range temp {bad:?} must fail closed");
-            assert_eq!(out.target_idx, 0, "out-of-range temp {bad:?} must fail closed to rated");
+            assert!(
+                out.fail_closed,
+                "out-of-range temp {bad:?} must fail closed"
+            );
+            assert_eq!(
+                out.target_idx, 0,
+                "out-of-range temp {bad:?} must fail closed to rated"
+            );
         }
         assert!(
             gov.current_idx() > 0,

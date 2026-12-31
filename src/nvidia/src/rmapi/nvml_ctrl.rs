@@ -14861,19 +14861,28 @@ pub(crate) mod tests {
             put(&mut cold_therm, 20, 1);
             put(&mut cold_therm, 24 + 8, 0x1500);
             put(&mut cold_therm, 24 + 12, 0);
-            assert_eq!(thermal_system_execute_v2_opt(Some(cold_c), &mut cold_therm), status::OK);
+            assert_eq!(
+                thermal_system_execute_v2_opt(Some(cold_c), &mut cold_therm),
+                status::OK
+            );
             assert_eq!(get(&cold_therm, 24 + 4), 1);
             assert_eq!(get(&cold_therm, 24 + 16), cold_c as u32);
 
             let mut tchs = [0u8; 1832];
             put(&mut tchs, 4, 1);
-            assert_eq!(thermal_channel_status_opt(Some(cold_c), &mut tchs), status::OK);
+            assert_eq!(
+                thermal_channel_status_opt(Some(cold_c), &mut tchs),
+                status::OK
+            );
             assert_eq!(get(&tchs, 0x28), 1);
             assert_eq!(get(&tchs, 0x28 + 4), (cold_c as u32) << 8);
 
             let mut gp100 = [0u8; 1832];
             put(&mut gp100, 4, 1);
-            assert_eq!(thermal_channel_status_gp100_opt(Some(cold_c), &mut gp100), status::OK);
+            assert_eq!(
+                thermal_channel_status_gp100_opt(Some(cold_c), &mut gp100),
+                status::OK
+            );
             assert_eq!(get(&gp100, 0x28), 1);
             assert_eq!(get(&gp100, 0x28 + 4), (cold_c as u32) << 8);
         }
@@ -14916,7 +14925,10 @@ pub(crate) mod tests {
         facts.set_temp_celsius(Some(0));
         // Zero-offset 0 C encodes 0 (exact FXP24.8 ABI value for 0.0 C).
         assert_eq!(thermal_policy_channel_temp_fxp(&facts, None, 0), 0);
-        assert_eq!(thermal_policy_channel_temp_fxp(&facts, Some(&vc), 0), 0x0200);
+        assert_eq!(
+            thermal_policy_channel_temp_fxp(&facts, Some(&vc), 0),
+            0x0200
+        );
         facts.set_temp_celsius(Some(-12));
         assert_eq!(
             thermal_policy_channel_temp_fxp(&facts, Some(&vc), 0),
