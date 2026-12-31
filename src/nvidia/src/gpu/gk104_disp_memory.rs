@@ -617,7 +617,8 @@ mod tests {
 
     #[test]
     fn layout_aligns_blocks_enforces_40bit_ceiling_and_refuses_small_regions() {
-        let layout = DisplayLayout::plan(0x100_1000, 0x200_0000, 1920, 1200).unwrap();
+        let layout = DisplayLayout::plan(0x100_1000, 0x200_0000, 1920, 1200)
+            .unwrap();
         assert_eq!(
             (layout.instance, layout.push, layout.framebuffer),
             (0x101_0000, 0x102_0000, 0x103_0000)
@@ -919,7 +920,10 @@ mod tests {
             .unwrap();
         assert_eq!(memory.wc_bytes(), 8);
         // Misaligned / empty writes are refused consistently on the WC path.
-        assert_eq!(memory.put(MIRROR_BASE + 2, &[1, 0, 0, 0]), Err(INVALID_ARGUMENT));
+        assert_eq!(
+            memory.put(MIRROR_BASE + 2, &[1, 0, 0, 0]),
+            Err(INVALID_ARGUMENT)
+        );
         assert_eq!(memory.put(MIRROR_BASE, &[1, 0]), Err(INVALID_ARGUMENT));
         assert_eq!(memory.put(MIRROR_BASE, &[]), Err(INVALID_ARGUMENT));
 
