@@ -95,6 +95,12 @@ pub fn condition_table(rom: &[u8]) -> Option<usize> {
     (table != 0 && table < rom.len()).then_some(table)
 }
 
+#[derive(Clone, Copy)]
+enum CopyShift {
+    Right(u32),
+    Left(u32),
+}
+
 struct Runner<'a, H: ScriptHost> {
     rom: &'a [u8],
     io: &'a mut H,
@@ -147,8 +153,11 @@ pub fn run_script<H: ScriptHost>(
                 if next > runner.rom.len() {
                     return Err(STATUS_BAD_SCRIPT);
                 }
+                if target != 0 && target >= runner.rom.len() {
+                    return Err(STATUS_BAD_SCRIPT);
+                }
                 if runner.execute && target != 0 {
-                    if depth == SUB_DEPTH || target >= runner.rom.len() {
+                    if depth == SUB_DEPTH {
                         return Err(STATUS_BAD_SCRIPT);
                     }
                     returns[depth] = next;
@@ -188,8 +197,8 @@ impl<H: ScriptHost> Runner<'_, H> {
         Ok(head)
     }
 
-    /// Applies the head/OR/link flags of a script register address.
-    fn address(&self, reg: u32) -> Result<u32, NvStatus> {
+    /// Checks static syntax of a script register operand (no context or I/O).
+    fn validate_reg_operand(reg: u32) -> Result<(u32, u32), NvStatus> {
         let masked = reg & !0x3;
         let allowed_flags = REG_ADD_HEAD | REG_ADD_OR | REG_ADD_LINK;
         if (masked & !(allowed_flags | REG_ADDRESS)) != 0 {
@@ -200,7 +209,28 @@ impl<H: ScriptHost> Runner<'_, H> {
         if (flags & REG_ADD_LINK) != 0 && (flags & REG_ADD_OR) == 0 {
             return Err(STATUS_BAD_SCRIPT);
         }
-        let mut addr = masked & REG_ADDRESS;
+        Ok((flags, masked & REG_ADDRESS))
+    }
+
+    fn decode_copy_shift(shift: u8) -> Result<CopyShift, NvStatus> {
+        // Above 0x80 the shift is leftwards by `0x100 - shift`.
+        if shift < 0x80 {
+            if shift >= 32 {
+                return Err(STATUS_BAD_SCRIPT);
+            }
+            Ok(CopyShift::Right(u32::from(shift)))
+        } else {
+            let left = 0x100 - u32::from(shift);
+            if left >= 32 {
+                return Err(STATUS_BAD_SCRIPT);
+            }
+            Ok(CopyShift::Left(left))
+        }
+    }
+
+    /// Applies the head/OR/link flags of a script register address.
+    fn address(&self, reg: u32) -> Result<u32, NvStatus> {
+        let (flags, mut addr) = Self::validate_reg_operand(reg)?;
         if (flags & REG_ADD_HEAD) != 0 {
             let head = u32::from(self.head_index()?);
             addr = addr.checked_add(head * 0x800).ok_or(STATUS_BAD_SCRIPT)?;
@@ -270,7 +300,10 @@ impl<H: ScriptHost> Runner<'_, H> {
     }
 
     /// Runs one instruction other than `OP_DONE` and `OP_SUB_DIRECT`. While
-    /// execution is off only its length and ROM bounds are validated.
+    /// execution is off, static operand validation (register flags/reserved
+    /// bits, copy shifts, 20-bit AUX addresses, generic condition codes) and ROM
+    /// bounds are still enforced, while context-dependent lookups and I/O are
+    /// skipped so conditional branches for other output types remain skippable.
     fn step(&mut self, opcode: u8) -> Result<(), NvStatus> {
         let run = self.execute;
         let length = match opcode {
@@ -279,19 +312,22 @@ impl<H: ScriptHost> Runner<'_, H> {
                 1
             }
             OP_NV_REG => {
+                let (reg, keep, set) = (self.long(1)?, self.long(5)?, self.long(9)?);
+                Self::validate_reg_operand(reg)?;
                 if run {
-                    let (reg, keep, set) = (self.long(1)?, self.long(5)?, self.long(9)?);
                     self.modify(reg, keep, set)?;
                 }
                 13
             }
             OP_ZM_REG => {
+                let raw_reg = self.long(1)?;
+                let value = self.long(5)?;
+                Self::validate_reg_operand(raw_reg)?;
                 if run {
-                    let raw_reg = self.long(1)?;
                     // Force PMC bit 0 only on raw `0x200` (`nouveau` `init_zm_reg`).
                     let force = u32::from(raw_reg == NV_PMC_ENABLE);
                     let reg = self.address(raw_reg)?;
-                    self.write_resolved(reg, self.long(5)? | force)?;
+                    self.write_resolved(reg, value | force)?;
                 }
                 9
             }
@@ -301,6 +337,15 @@ impl<H: ScriptHost> Runner<'_, H> {
                 let length = 6 + count * 4;
                 if self.at.checked_add(length).ok_or(STATUS_BAD_SCRIPT)? > self.rom.len() {
                     return Err(STATUS_BAD_SCRIPT);
+                }
+                let (_, base_raw) = Self::validate_reg_operand(raw_base)?;
+                if count > 0 {
+                    let last_raw = base_raw
+                        .checked_add(((count - 1) as u32) * 4)
+                        .ok_or(STATUS_BAD_SCRIPT)?;
+                    if (last_raw & !REG_ADDRESS) != 0 {
+                        return Err(STATUS_BAD_SCRIPT);
+                    }
                 }
                 if run && count > 0 {
                     let base = self.address(raw_base)?;
@@ -318,23 +363,22 @@ impl<H: ScriptHost> Runner<'_, H> {
                 length
             }
             OP_COPY_NV_REG => {
+                let src = self.long(1)?;
+                let shift = Self::decode_copy_shift(self.byte(5)?)?;
+                let mask = self.long(6)?;
+                let xor = self.long(10)?;
+                let dst = self.long(14)?;
+                let keep = self.long(18)?;
+                Self::validate_reg_operand(src)?;
+                Self::validate_reg_operand(dst)?;
                 if run {
-                    let shift = self.byte(5)?;
-                    // Above 0x80 the shift is leftwards by `0x100 - shift`.
-                    let shifted = if shift < 0x80 {
-                        if shift >= 32 {
-                            return Err(STATUS_BAD_SCRIPT);
-                        }
-                        self.read(self.long(1)?)? >> u32::from(shift)
-                    } else {
-                        let left = 0x100 - u32::from(shift);
-                        if left >= 32 {
-                            return Err(STATUS_BAD_SCRIPT);
-                        }
-                        self.read(self.long(1)?)? << left
+                    let raw = self.read(src)?;
+                    let shifted = match shift {
+                        CopyShift::Right(r) => raw >> r,
+                        CopyShift::Left(l) => raw << l,
                     };
-                    let set = (shifted & self.long(6)?) ^ self.long(10)?;
-                    self.modify(self.long(14)?, self.long(18)?, set)?;
+                    let set = (shifted & mask) ^ xor;
+                    self.modify(dst, keep, set)?;
                 }
                 22
             }
@@ -370,7 +414,7 @@ impl<H: ScriptHost> Runner<'_, H> {
             OP_GENERIC_CONDITION => {
                 let cond = self.byte(1)?;
                 let size = self.byte(2)?;
-                if size != 0 {
+                if size != 0 || !matches!(cond, 0 | 1 | 2 | 5 | 7) {
                     return Err(STATUS_UNSUPPORTED);
                 }
                 if run {
@@ -399,10 +443,10 @@ impl<H: ScriptHost> Runner<'_, H> {
                 if self.at.checked_add(length).ok_or(STATUS_BAD_SCRIPT)? > self.rom.len() {
                     return Err(STATUS_BAD_SCRIPT);
                 }
+                if address >= (1 << 20) {
+                    return Err(STATUS_BAD_SCRIPT);
+                }
                 if run && count > 0 {
-                    if address >= (1 << 20) {
-                        return Err(STATUS_BAD_SCRIPT);
-                    }
                     let port = self.aux_port()?;
                     for i in 0..count {
                         let (keep, set) = (self.byte(6 + i * 2)?, self.byte(7 + i * 2)?);
@@ -776,5 +820,88 @@ mod tests {
             assert_eq!(run(&code, ctx, &mut host), Err(STATUS_BAD_SCRIPT));
             assert!(host.writes.is_empty());
         }
+    }
+
+    #[test]
+    fn skipped_instructions_validate_static_operands_and_generic_conditions() {
+        // Skipped OP_ZM_REG with orphan REG_ADD_LINK fails before OP_RESUME.
+        let mut bad_zm = vec![OP_GENERIC_CONDITION, 7, 0];
+        bad_zm.extend(zm(0x2000_0100, 0xaa));
+        bad_zm.push(OP_RESUME);
+        bad_zm.extend(zm(0x100, 0xbb));
+        bad_zm.push(OP_DONE);
+        let mut host = Host::new(0);
+        assert_eq!(run(&bad_zm, SOR2, &mut host), Err(STATUS_BAD_SCRIPT));
+        assert!(host.writes.is_empty());
+
+        // Skipped OP_NV_REG with reserved register bits fails before OP_RESUME.
+        let mut bad_nv = vec![OP_GENERIC_CONDITION, 7, 0, OP_NV_REG];
+        for word in [0xbfff_f800u32, 0xffff_ffff, 0x1] {
+            bad_nv.extend_from_slice(&word.to_le_bytes());
+        }
+        bad_nv.push(OP_RESUME);
+        bad_nv.extend(zm(0x100, 0xbb));
+        bad_nv.push(OP_DONE);
+        assert_eq!(run(&bad_nv, SOR2, &mut host), Err(STATUS_BAD_SCRIPT));
+        assert!(host.writes.is_empty());
+
+        // Skipped OP_ZM_REG_SEQUENCE with orphan REG_ADD_LINK fails before OP_RESUME.
+        let mut bad_seq = vec![OP_GENERIC_CONDITION, 7, 0, OP_ZM_REG_SEQUENCE];
+        bad_seq.extend_from_slice(&0x2000_0100u32.to_le_bytes());
+        bad_seq.push(1);
+        bad_seq.extend_from_slice(&0x11u32.to_le_bytes());
+        bad_seq.push(OP_RESUME);
+        bad_seq.extend(zm(0x100, 0xbb));
+        bad_seq.push(OP_DONE);
+        assert_eq!(run(&bad_seq, SOR2, &mut host), Err(STATUS_BAD_SCRIPT));
+        assert!(host.writes.is_empty());
+
+        // Skipped OP_COPY_NV_REG with invalid shift fails before OP_RESUME.
+        let mut bad_copy = vec![OP_GENERIC_CONDITION, 7, 0, OP_COPY_NV_REG];
+        bad_copy.extend_from_slice(&0x500u32.to_le_bytes());
+        bad_copy.push(32);
+        for word in [0xffu32, 0x1, 0x600, 0xffff_0000] {
+            bad_copy.extend_from_slice(&word.to_le_bytes());
+        }
+        bad_copy.push(OP_RESUME);
+        bad_copy.extend(zm(0x100, 0xbb));
+        bad_copy.push(OP_DONE);
+        assert_eq!(run(&bad_copy, SOR2, &mut host), Err(STATUS_BAD_SCRIPT));
+        assert!(host.writes.is_empty());
+
+        // Skipped OP_AUXCH with >= 20-bit DPCD address fails before OP_RESUME.
+        let mut bad_aux = vec![OP_GENERIC_CONDITION, 7, 0, OP_AUXCH];
+        bad_aux.extend_from_slice(&0x0010_0000u32.to_le_bytes());
+        bad_aux.push(1);
+        bad_aux.extend_from_slice(&[0xff, 0x01]);
+        bad_aux.push(OP_RESUME);
+        bad_aux.extend(zm(0x100, 0xbb));
+        bad_aux.push(OP_DONE);
+        assert_eq!(run(&bad_aux, SOR2, &mut host), Err(STATUS_BAD_SCRIPT));
+        assert!(host.writes.is_empty());
+
+        // Skipped unsupported generic condition (code 4) fails before OP_RESUME.
+        let mut bad_gc = vec![OP_GENERIC_CONDITION, 7, 0];
+        bad_gc.extend_from_slice(&[OP_GENERIC_CONDITION, 4, 0, OP_RESUME]);
+        bad_gc.extend(zm(0x100, 0xbb));
+        bad_gc.push(OP_DONE);
+        assert_eq!(run(&bad_gc, SOR2, &mut host), Err(STATUS_UNSUPPORTED));
+        assert!(host.writes.is_empty());
+
+        // Valid skipped OP_AUXCH does not require aux_port in ScriptContext.
+        let mut skip_aux = vec![OP_GENERIC_CONDITION, 7, 0, OP_AUXCH];
+        skip_aux.extend_from_slice(&0x0102u32.to_le_bytes());
+        skip_aux.push(1);
+        skip_aux.extend_from_slice(&[0x0f, 0x30]);
+        skip_aux.push(OP_RESUME);
+        skip_aux.extend(zm(0x100, 0xcc));
+        skip_aux.push(OP_DONE);
+        let no_aux = ScriptContext {
+            aux_port: None,
+            ..SOR2
+        };
+        assert_eq!(run(&skip_aux, no_aux, &mut host), Ok(()));
+        assert_eq!(host.writes, [(0x100, 0xcc)]);
+        assert!(host.dpcd_writes.is_empty());
     }
 }
