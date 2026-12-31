@@ -1404,6 +1404,9 @@ void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
 	}
 }
 #else
+/* Non-GPL module builds omit HDA child runtime-PM waking because pm_runtime_* and
+ * device_for_each_child are EXPORT_SYMBOL_GPL. Build with -DNV_RS_GPL_PM_RUNTIME=1
+ * to restore immediate codec wake before ELD updates. */
 unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
 						   struct device **devs,
 						   unsigned int max_devs)
