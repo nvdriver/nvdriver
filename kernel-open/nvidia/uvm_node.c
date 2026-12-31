@@ -3405,7 +3405,7 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
         /* uvm_hmm_unregister_gpu: device pages back to system memory first (H4e) */
         nv_rs_uvm_hmm_evict(va);
         nv_rs_uvm_hmm_blocks_free(va);
-#ifdef NV_RS_GPL_MM_REF
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_MM_REF)
         /* uvm_va_space_mm_unregister's mmdrop, then uvm_release_mm's mmput and fput */
         if (mm) {
             mmdrop(mm);
@@ -3414,7 +3414,7 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
 #endif
         fput(handle->mm_uvm_file);
     } else if (mm) {
-#ifdef NV_RS_GPL_MM_REF
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_MM_REF)
         mmdrop(mm);
 #endif
     }
@@ -3983,7 +3983,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         /* uvm_api_mm_initialize: a user reference on the VA space's mm, kept only if the call binds it. It is taken
          * once: the second pass keeps the one of the first (other_handle->mm only ever goes from NULL to one mm and
          * back, and the VA space refuses every later bind once it is back). */
-#ifdef NV_RS_GPL_MM_REF
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_MM_REF)
         if (!put_mm && other_handle && other_handle->mm && mmget_not_zero(other_handle->mm))
             put_mm = other_handle->mm;
 #else
@@ -4015,7 +4015,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
      * same file answers from the existing VA space and registers nothing (uvm_api_initialize) */
     if (cmd == NV_RS_UVM_INITIALIZE && !had_mm_association && current->mm &&
         nv_rs_uvm_file_mm_enabled(handle->state)) {
-#ifdef NV_RS_GPL_MM_REF
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_MM_REF)
         mmgrab(current->mm);
 #endif
         handle->mm = current->mm;
@@ -4036,7 +4036,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     if (need_rm_lock)
         nv_rs_rmapi_node_unlock();
     /* an unbound user reference and the target file go with no lock held */
-#ifdef NV_RS_GPL_MM_REF
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_MM_REF)
     if (put_mm)
         mmput(put_mm);
 #endif
@@ -4092,7 +4092,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     return rc;
 
 out_interrupted:
-#ifdef NV_RS_GPL_MM_REF
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_MM_REF)
     if (put_mm)
         mmput(put_mm);
 #endif
