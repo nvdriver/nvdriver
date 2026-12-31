@@ -50,6 +50,7 @@
 
 #if defined(__KERNEL__) && defined(KBUILD_MODNAME)
 #include <linux/timer.h>
+#include "../nvidia/nv_rs_wq.h"
 
 /* timer_delete() replaced del_timer() in 6.2; both cancel without waiting. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
@@ -1186,7 +1187,11 @@ struct nv_rs_kms_device {
 	unsigned int bar1_deferred_puts;
 	bool bar1_put_queued;
 	int hotplug_irq_slot;
+#ifdef KBUILD_MODNAME
 	struct delayed_work hotplug_work;
+#else
+	struct work_struct hotplug_work;
+#endif
 	atomic_t hotplug_dpy_mask;       /* plug mask not yet taken by hotplug_work */
 	atomic_t dp_unplug_seq[32];      /* per-displayId unplug sequence bumped on unplug IRQs */
 	struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
@@ -2033,7 +2038,11 @@ static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev);
 static void kms_hotplug_work_fn(struct work_struct *work)
 {
 	struct nv_rs_kms_device *dev =
+#ifdef KBUILD_MODNAME
 		container_of(to_delayed_work(work), struct nv_rs_kms_device, hotplug_work);
+#else
+		container_of(work, struct nv_rs_kms_device, hotplug_work);
+#endif
 	u32 dpy_mask = (u32)atomic_xchg(&dev->hotplug_dpy_mask, 0);
 	u32 dp_mask, hdmi_mask, bit;
 
@@ -2142,9 +2151,9 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask,
 	if (dpy_mask != 0U)
 		atomic_or((int)dpy_mask, &dev->hotplug_dpy_mask);
 #ifdef KBUILD_MODNAME
-	queue_delayed_work(system_wq, &dev->hotplug_work, 0);
+	queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &dev->hotplug_work, 0);
 #else
-	queue_delayed_work(system_freezable_wq, &dev->hotplug_work, 0);
+	queue_work(system_freezable_wq, &dev->hotplug_work);
 #endif
 }
 
@@ -3455,7 +3464,11 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	mutex_init(&dev->commit_lock);
 	for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
 		mutex_init(&dev->dp_aux_lock[i]);
+#ifdef KBUILD_MODNAME
 	INIT_DELAYED_WORK(&dev->hotplug_work, kms_hotplug_work_fn);
+#else
+	INIT_WORK(&dev->hotplug_work, kms_hotplug_work_fn);
+#endif
 	INIT_LIST_HEAD(&dev->link); /* Also valid for rollback before publication. */
 	dev->refcount = 1;
 	dev->gpu_id = gpu_id;
@@ -4238,7 +4251,11 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	}
 	/* Safe under nv_rs_kms_open_lock: the work and the DRM callback it runs
 	 * neither open nor close a KMS device. */
+#ifdef KBUILD_MODNAME
 	cancel_delayed_work_sync(&dev->hotplug_work);
+#else
+	cancel_work_sync(&dev->hotplug_work);
+#endif
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
@@ -18484,7 +18501,7 @@ static int __init nv_rs_modeset_init(void)
 	if (ops_st != 0)
 		pr_warn("nvidia_rs_modeset: nv_rs_modeset_get_rm_ops returned 0x%x\n", ops_st);
 #ifdef KBUILD_MODNAME
-	nv_rs_kms_wq = system_wq;
+	nv_rs_kms_wq = NV_RS_SYSTEM_PERCPU_WQ;
 #else
 	nv_rs_kms_wq = alloc_workqueue("nv_rs_kms_wq", WQ_HIGHPRI | WQ_UNBOUND, 0);
 	if (!nv_rs_kms_wq)

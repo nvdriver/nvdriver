@@ -48,6 +48,8 @@
 #include <linux/vmalloc.h>
 
 #if defined(__KERNEL__) && defined(KBUILD_MODNAME)
+#include "../nvidia/nv_rs_wq.h"
+
 static inline int nv_rs_drm_dma_map_sgt(struct device *dev, struct sg_table *sgt,
 					enum dma_data_direction dir, unsigned long attrs)
 {
@@ -3573,7 +3575,7 @@ static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
 	refcount_inc(&wcb->refs);
 	list_add_tail(&wcb->node, &ctx_gem->fence_signal_list);
 #ifdef KBUILD_MODNAME
-	queued = queue_delayed_work(nv_rs_fence_wq ? nv_rs_fence_wq : system_wq,
+	queued = queue_delayed_work(nv_rs_fence_wq ? nv_rs_fence_wq : NV_RS_SYSTEM_PERCPU_WQ,
 				    &wcb->signal_work, 0);
 #else
 	if (nv_rs_fence_wq)
@@ -8055,8 +8057,8 @@ static int __init nv_rs_drm_init(void)
 		return ret;
 
 #ifdef KBUILD_MODNAME
-	nv_rs_fence_wq = system_wq;
-	nv_rs_gem_zap_wq = system_wq;
+	nv_rs_fence_wq = NV_RS_SYSTEM_PERCPU_WQ;
+	nv_rs_gem_zap_wq = NV_RS_SYSTEM_PERCPU_WQ;
 #else
 	nv_rs_fence_wq = alloc_workqueue("nv_rs_drm_fence", WQ_UNBOUND, 0);
 	if (!nv_rs_fence_wq)
@@ -8173,7 +8175,7 @@ static void __exit nv_rs_drm_exit(void)
 	nv_rs_cancel_pending_waits(NULL);
 	nv_rs_cancel_active_fences(NULL);
 #ifdef KBUILD_MODNAME
-	flush_workqueue(system_wq);
+	flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ);
 #else
 	flush_work(&nv_rs_vidmem_put_work);
 #endif
