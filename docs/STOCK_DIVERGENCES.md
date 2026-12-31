@@ -677,8 +677,9 @@ Existing entries keep their original numbers.
   VBIOS's multiplier. They rise before the core clock and fall after it. Each request is read before and after it is
   written, and an unexpected word ends the move. The requests are also read when there is no move to make. A move that
   broke off is finished downwards. From 80 °C, or without a temperature, the clocks go back to the VBIOS's until the
-  chip is at 70 °C, also when that move broke off. A request that holds a word of something else is not written, also
-  when the clocks are put back. No voltage regulator is written. A card whose four requests are not the known words of
+  chip is at 70 °C, also when that move broke off. A request that holds a word of something else is not written: a fresh
+  move that meets one records the request, the clocks the move had already moved keep their words, and no later move,
+  finish, check or restore writes on the request until it holds the VBIOS's word again. No voltage regulator is written. A card whose four requests are not the known words of
   the VBIOS is left alone. No runtime path calls it yet.
 - **Why:** no clock request to this card's PMU firmware is known to be safe, and at the VBIOS's 405 MHz a P100 is about
   three times slower than it can be. The limit is a clock at which stock needs no more voltage than the VBIOS sets: in 97
