@@ -7,9 +7,7 @@
 #ifndef NV_RS_NONGPL_H
 #define NV_RS_NONGPL_H
 
-#ifndef __KERNEL__
-#error "nv_rs_nongpl.h is for Linux kernel builds only"
-#endif
+#if defined(__KERNEL__) && defined(KBUILD_MODNAME)
 
 #include <linux/device.h>
 #include <linux/kobject.h>
@@ -25,6 +23,14 @@ static inline bool nv_rs_mod_delayed_work(struct workqueue_struct *wq,
 {
     cancel_delayed_work(dwork);
     return queue_delayed_work(wq, dwork, delay);
+}
+
+/* Monotonic (CLOCK_MONOTONIC) coarse nanoseconds via EXPORT_SYMBOL ktime_get_coarse_ts64(). */
+static inline u64 nv_rs_ktime_coarse_ns(void)
+{
+    struct timespec64 ts;
+    ktime_get_coarse_ts64(&ts);
+    return (u64)ts.tv_sec * NSEC_PER_SEC + (u64)ts.tv_nsec;
 }
 
 /* Monotonic raw nanoseconds via EXPORT_SYMBOL ktime_get_raw_ts64(). */
@@ -122,5 +128,20 @@ static inline bool nv_rs_pci_is_boot_vga(struct pci_dev *pdev)
         return false;
     return (pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) != 0;
 }
+
+#else /* Host test fixtures (non-KBUILD_MODNAME) delegate to mock kernel APIs. */
+
+#define nv_rs_mod_delayed_work(wq, dwork, delay) mod_delayed_work((wq), (dwork), (delay))
+#define nv_rs_ktime_coarse_ns() ktime_get_ns()
+#define nv_rs_ktime_raw_ns() ktime_get_raw_ns()
+#define nv_rs_ktime_real_ns() ktime_get_real_ns()
+#define nv_rs_dev_get(dev) get_device(dev)
+#define nv_rs_dev_put(dev) put_device(dev)
+#define nv_rs_pci_intx(pdev, enable) pci_intx((pdev), (enable))
+#define nv_rs_pci_find_ext_capability(pdev, cap) pci_find_ext_capability((pdev), (cap))
+#define nv_rs_pci_get_dsn(pdev) pci_get_dsn(pdev)
+#define nv_rs_pci_is_boot_vga(pdev) (vga_default_device() == (pdev))
+
+#endif /* __KERNEL__ && KBUILD_MODNAME */
 
 #endif /* NV_RS_NONGPL_H */

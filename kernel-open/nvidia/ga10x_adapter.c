@@ -18,7 +18,12 @@
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
+#ifdef KBUILD_MODNAME
 #include <generated/utsrelease.h>
+#else
+#include <linux/utsname.h>
+#include <linux/vgaarb.h>
+#endif
 #include <linux/version.h>
 #include "nv_rs_nongpl.h"
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
@@ -243,7 +248,11 @@ bool nv_rs_firmware_installed(const u8 *name)
         ".xz",
 #endif
     };
+#ifdef KBUILD_MODNAME
     const char *release = UTS_RELEASE;
+#else
+    const char *release = init_utsname()->release;
+#endif
     char *full, *custom;
     struct path root = {};
     bool found = false;
