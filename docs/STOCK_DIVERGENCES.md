@@ -6471,3 +6471,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a userspace client calls `NV2080_CTRL_CMD_PERF_BOOST` with `ACQUIRE_CUDA` and a finite `1..=3600` s duration and fails with `NV_ERR_NOT_SUPPORTED`.
 - **Code:** `src/nvidia/src/gpu/gp107_boost.rs` (`State::control`).
 - **Status:** open.
+
+### SD-5246: Non-GPL fallbacks in `nvidia_rs_modeset.c` and `nvidia_rs_drm.c` for DMA-BUF, `mmgrab`, `hrtimer`, `platform_device`, and `split_page`
+
+- **Stock:** 580.178.04 / OGKM builds with `MODULE_LICENSE("Dual MIT/GPL")` and links against `EXPORT_SYMBOL_GPL` `dma_buf_*`, `mmgrab`/`__mmdrop`, `hrtimer_*`, `platform_device_register_simple()`, `split_page()`, and `alloc_ordered_workqueue()`.
+- **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds gate DMA-BUF and `mm_struct` refcount hooks behind `NV_RS_GPL_DMABUF` / `NV_RS_GPL_MM_REF` (releasing `mm->pinned_vm` immediately when `mmgrab` is unavailable), use `timer_list` / `NV_RS_SYSTEM_PERCPU_WQ` delayed work for vblank/hotplug/fence callbacks, and fall back to order-0 pages when `split_page()` is unavailable.
+- **Why:** Required for #5214 (`LicenseRef-MITNC-1.1` module licensing) so `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko` import zero `EXPORT_SYMBOL_GPL` kernel symbols.
+- **Stock's likely reason:** Upstream Linux exports these DRM/DMA-BUF/timer/mm helpers as `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
+- **Suspect it when:** Imported PRIME DMA-BUF CPU mmap, software-only DRM parent device registration, `RLIMIT_MEMLOCK` accounting across concurrent user-memory GEM imports, or high-order contiguous sysmem scanout differs on a default non-GPL build.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c`, `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`stock divergence SD-5246`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_*=1`).
