@@ -1868,7 +1868,11 @@ impl<'a> StageOwner<'a> {
     /// one failed restore must not skip the others).
     #[cfg(not(nv_rs_edu_guest))]
     fn restore_gv100_objbus(&self, saved: &crate::gv100_objbus_load::SavedRegs) -> Option<i32> {
+        // SAFETY: `self.lease` is the live GPU lease held for this open, so
+        // taking its register I/O lock is sound; the retry on the next line
+        // uses the same lease after the first attempt returned an error.
         let mut guard = match unsafe { self.lease.lock_register_io() }
+            // SAFETY: same live lease as above; this is the retry branch.
             .or_else(|_| unsafe { self.lease.lock_register_io() })
         {
             Ok(guard) => guard,
@@ -2603,6 +2607,8 @@ fn run_first_open_stages(
     // any hardware is mutated, so this check runs before the PCIe stage.
     #[cfg(not(nv_rs_edu_guest))]
     let gv100_cg = {
+        // SAFETY: `nv_rs_gv100_cg` takes no arguments and only returns the
+        // value of the read-only `gv100_cg` module parameter.
         let value = unsafe { nv_rs_gv100_cg() };
         if crate::gv100_objbus_load::Gv100CgMode::from_param(value).is_none() {
             return Err(-22);

@@ -51,7 +51,6 @@ use nv_rs_core::gpu::{
 };
 
 unsafe extern "C" {
-    fn nv_rs_gv100_cg() -> u32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
 }
 
