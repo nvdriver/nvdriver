@@ -4647,9 +4647,9 @@ fn a_late_raise_and_a_power_reading_without_an_answer_keep_the_power_ceiling() {
     let mut seen = 0;
     for (answered, limits) in (0..40).flat_map(|answered| [(answered, false), (answered, true)]) {
         runtime_case(693_750, |io| {
-            // 1425 MHz needs 837.5 mV.
+            // 1425 MHz needs 950 mV.
             io.set_lands = Some((718_750, 160));
-            let mut run = started(io, 837_500);
+            let mut run = started(io, 950_000);
             io.set_lands = None;
             if limits {
                 watch_an_input(io);
@@ -4671,17 +4671,17 @@ fn a_late_raise_and_a_power_reading_without_an_answer_keep_the_power_ceiling() {
             assert!(ns >= 4 * S && io.state.status_shape.borrow().is_some() && safe(io));
             assert_eq!(io.state.power_pacing.borrow().is_cut(), !limits);
             if !limits {
-                assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (None, 837_500));
+                assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (None, 950_000));
                 return;
             }
             // The drop is due, but the unanswered reading was the last command. The clock is down already.
             assert_eq!(run.tick_aux.pending_volt_drop_uv, Some(750_000));
-            assert_eq!((io.posts.len() - posts, io.registers.rail_uv()), (answered + 1, 837_500));
+            assert_eq!((io.posts.len() - posts, io.registers.rail_uv()), (answered + 1, 950_000));
             assert_eq!(io.registers.gpc_ndiv(), 74);
             // After a lost reading the voltage requests wait for 1 s too.
             io.silent_after = None;
             tick_once(io, &mut run);
-            assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (Some(750_000), 837_500));
+            assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (Some(750_000), 950_000));
             assert!(safe(io));
             seconds(io, &mut run, 1);
             assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (None, 750_000));

@@ -3265,7 +3265,7 @@ impl Ga10xGpu {
     /// `GSP_RM_CONTROL` executed directly inside `self.scratch` (zero stack array, zero extra
     /// heap allocation). Calls `fill` with the zeroed `len`-byte parameter window, sends the
     /// RPC, and returns `(rm_status, Some(&[u8]))` when `rm_status == 0` and GSP-RM copied at
-    /// least `len` reply bytes back.
+    /// least `len` reply bytes back. A header-only resized setter reply yields an empty slice.
     #[inline(never)]
     pub fn rm_control_in_scratch(
         &mut self,
@@ -3284,11 +3284,10 @@ impl Ga10xGpu {
         let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         let st = rm_control_status(res, &b[..n.min(b.len())]).unwrap_or(0x40);
-        if st == 0 && len > 0 && n >= h + len {
-            Ok((0, Some(&b[h..h + len])))
-        } else {
-            Ok((st, None))
-        }
+        let body = nv_rs_core::rmapi::r620_translate::scratch_control_body(
+            cmd, st, len, &b[..n.min(b.len())],
+        );
+        Ok((st, body))
     }
 
     /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01`, `func::ALLOC_MEMORY = 0x04`): registers a

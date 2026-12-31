@@ -788,12 +788,6 @@ u64 nv_rs_current_thread_token(void)
     static _Thread_local unsigned char token;
     return (u64)(uintptr_t)&token;
 }
-static int nv_rs_test_tgid_sentinel;
-void *nv_rs_rmapi_current_tgid(bool retain)
-{
-    (void)retain;
-    return &nv_rs_test_tgid_sentinel;
-}
 static int fixture_gp102_ee_rc;
 static u32 fixture_gp102_ee_posts;
 static u32 fixture_gp102_ee_last_mask;
@@ -1406,6 +1400,16 @@ static _Thread_local struct {
     int nice;
     bool has_desktop_cap;
 } test_current_task;
+
+void *nv_rs_rmapi_current_tgid(bool retain)
+{
+    static int sentinel;
+
+    (void)retain;
+    if (test_current_task.active)
+        return (void *)(uintptr_t)(NV_RS_TEST_PID_TAG | test_current_task.tgid);
+    return &sentinel;
+}
 
 void nv_rs_test_set_current_task(
     bool active, u32 tgid, u64 start_time, u32 uid, int nice, bool has_desktop_cap)
@@ -2321,8 +2325,11 @@ void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }
 static bool gsp_regs_refuse(void *pci) { return pci && pci != gsp_regs_pci; }
 struct nv_rs_pci;
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+/* A test's mark for a GPU, which is no adapter: it is never removed. */
+static void *gsp_regs_mark;
+void fixture_gsp_regs_of_mark(void *mark) { gsp_regs_pci = gsp_regs_mark = mark; }
 /* As nv_rs_pci_irq_access of the adapter, which reaches no register of a removed GPU. */
-static bool gsp_regs_removed(void *pci) { return pci && nv_rs_pci_is_removed(pci); }
+static bool gsp_regs_removed(void *pci) { return pci && pci != gsp_regs_mark && nv_rs_pci_is_removed(pci); }
 void fixture_tlb_invalidate_stuck(bool stuck)
 {
     tlb_inv_stuck = stuck;
@@ -2478,6 +2485,11 @@ static _Thread_local bool evict_mapped;
 void fixture_evict_mapped(bool on);
 void fixture_evict_mapped(bool on) { evict_mapped = on; }
 bool nv_rs_rmapi_evict_mapped_enabled(void) { return evict_mapped; }
+void nv_rs_rmapi_hold_out(u32 tgid);
+static _Thread_local u32 held_out;
+void nv_rs_rmapi_hold_out(u32 tgid) { held_out = tgid; }
+u32 fixture_held_out(void);
+u32 fixture_held_out(void) { return held_out; }
 static _Thread_local bool lock_park;
 void fixture_lock_park(bool on);
 void fixture_lock_park(bool on) { lock_park = on; }

@@ -5667,25 +5667,7 @@ impl Ga10xGsp {
         if !self.is_fmc_boot() {
             self.vbios_load()?;
         }
-        // Match `kmemsysReadUsableFbSize_GA102`: `NV_USABLE_FB_SIZE_IN_MB` (`0x1183a4`) reports
-        // the exact usable FB size (e.g. 8188 MiB on RTX 4060 AD107 vs 8192 MiB in `0x100ce0`),
-        // preventing `FWSEC-FRTS` error `0xbf`. Fall back to `read_vram_bytes_for_family` when
-        // `0x1183a4` is unpopulated (e.g. Turing).
-        let usable_fb_mb = self.rd(0x11_83a4);
-        // Turing takes kmemsysReadUsableFbSize_GP102: NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE (0x100ce0)
-        let raw_fb_mb = if self.turing() {
-            fw::local_memory_range_mb(self.rd(0x10_0ce0))
-        } else if usable_fb_mb != 0 && usable_fb_mb != u32::MAX && usable_fb_mb >> 20 != 0xbad {
-            usable_fb_mb
-        } else {
-            self.boot_id
-                .arch_family()
-                .and_then(|fam| {
-                    nv_rs_core::mmu::vram::read_vram_bytes_for_family(fam, |reg| Some(self.rd(reg)))
-                })
-                .map(|bytes| (bytes >> 20) as u32)
-                .unwrap_or(0)
-        };
+        let raw_fb_mb = self.read_fb_mb()?;
         // Keep WPR2 / FRTS / VGA workspace anchored at the real physical top-of-VRAM (`raw_fb_mb`);
         // any opt-in `vram_limit_mb` / `vram_limit_mb_map` ceiling is applied strictly to the
         // client heap (`Ga10xMem::init::client_last`, #174) so GSP-RM's top-of-VRAM layout stays intact.
@@ -6047,14 +6029,36 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// What stock does before it starts GSP-RM on a GPU without FSP, at a boot (`kgspInitRm_IMPL`) and at a resume
-    /// (`gpuPowerManagementResume`): it waits until the GPU's own boot is over (`kgspWaitForGfwBootOk_TU102`) and then
-    /// sets the GPU's clock, which GSP-RM reads, to the system's time (`tmrSetCurrentTime_GV100`).
+    /// The size of the video memory in MiB, 0 if unknown. The GPU's own boot writes these registers, and a GPU that
+    /// comes out of D3cold is still at it, so this waits for its end.
     #[inline(never)]
-    fn wait_gfw_boot_and_set_time(&mut self) -> Result<(), i32> {
+    fn read_fb_mb(&self) -> Result<u32, i32> {
+        self.wait_gfw_boot()?;
+        // Turing takes kmemsysReadUsableFbSize_GP102: NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE (0x100ce0)
+        if self.turing() {
+            return Ok(fw::local_memory_range_mb(self.rd(0x10_0ce0)));
+        }
+        // Match `kmemsysReadUsableFbSize_GA102`: `NV_USABLE_FB_SIZE_IN_MB` (`0x1183a4`) reports
+        // the exact usable FB size (e.g. 8188 MiB on RTX 4060 AD107 vs 8192 MiB in `0x100ce0`),
+        // preventing `FWSEC-FRTS` error `0xbf`. Fall back to `read_vram_bytes_for_family` when
+        // `0x1183a4` is unpopulated.
+        let usable_fb_mb = self.rd(0x11_83a4);
+        if usable_fb_mb != 0 && usable_fb_mb != u32::MAX && usable_fb_mb >> 20 != 0xbad {
+            return Ok(usable_fb_mb);
+        }
+        Ok(self
+            .boot_id
+            .arch_family()
+            .and_then(|fam| nv_rs_core::mmu::vram::read_vram_bytes_for_family(fam, |reg| Some(self.rd(reg))))
+            .map_or(0, |bytes| (bytes >> 20) as u32))
+    }
+
+    /// `kgspWaitForGfwBootOk_TU102`: waits until the GPU's own boot is over. Gives the time in ms, the GSP's CPUCTL and
+    /// the progress, or `None` for a GPU with FSP, which boots in another way.
+    fn wait_gfw_boot(&self) -> Result<Option<[u64; 3]>, i32> {
         const TIMEOUT_US: u64 = 2_050_000; // `GPU_GFW_BOOT_COMPLETION_TIMEOUT_US`
         let Some(regs) = fw::gsp_after_reset_regs(self.fw_family) else {
-            return Ok(());
+            return Ok(None);
         };
         let t0 = now_ns();
         let mut seen = [0u32; 5];
@@ -6064,16 +6068,27 @@ impl Ga10xGsp {
             }
             fw::gsp_after_reset(self.fw_family, seen) != fw::GspAfterReset::Booting
         });
-        let [cpuctl, plm, progress, ..] = seen.map(u64::from);
+        let [cpuctl, plm, progress, wpr2_hi, _] = seen.map(u64::from);
         if !done {
-            self.error(b"GFW boot did not complete (GSP CPUCTL, mask, progress)\0", cpuctl, plm, progress, 0);
+            self.error(b"GFW boot did not complete (GSP CPUCTL, mask, progress, WPR2 hi)\0", cpuctl, plm, progress, wpr2_hi);
             return Err(ETIMEDOUT);
         }
+        Ok(Some([(now_ns() - t0) / 1_000_000, cpuctl, progress]))
+    }
+
+    /// What stock does before it starts GSP-RM on a GPU without FSP, at a boot (`kgspInitRm_IMPL`) and at a resume
+    /// (`gpuPowerManagementResume`): it waits for the GPU's own boot ([`Self::wait_gfw_boot`]) and then sets the GPU's
+    /// clock, which GSP-RM reads, to the system's time (`tmrSetCurrentTime_GV100`).
+    #[inline(never)]
+    fn wait_gfw_boot_and_set_time(&mut self) -> Result<(), i32> {
+        let Some([ms, cpuctl, progress]) = self.wait_gfw_boot()? else {
+            return Ok(());
+        };
         // as in stock, a clock that may not be written does not stop the boot
         let set = timer_init::program_time(&mut PciRegIo(self.pci, None)).map_or_else(|e| e.0, |s| s.status().0);
         self.note(
             b"GFW boot complete, GPU clock set (ms, status, GSP CPUCTL, progress)\0",
-            (now_ns() - t0) / 1_000_000,
+            ms,
             u64::from(set),
             cpuctl,
             progress,
@@ -10710,6 +10725,18 @@ pub(crate) fn boot(
     let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot0, boot42);
     let family = GspFirmwareChipFamily::from_boot_id(&boot_id);
     if let Err(error) = gmc_family_check(pci, g.gmc, &boot_id, boot0) {
+        return Err(BootFailure {
+            error,
+            dma_leaked: false,
+            pending_hbm: 0,
+            launch_reached: false,
+            retained: None,
+        });
+    }
+    // Until the GPU's own boot is over, WPR2 and the memory size read as something else. Stock waits before it starts
+    // GSP-RM, but only after it has loaded the VBIOS and the images (stock divergence SD-5270).
+    g.fw_family = family;
+    if let Err(error) = g.wait_gfw_boot() {
         return Err(BootFailure {
             error,
             dma_leaked: false,
