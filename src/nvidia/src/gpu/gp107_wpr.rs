@@ -600,7 +600,7 @@ pub fn compose_pmu_clients(
     let next = next_entry(next, fecs_bytes)?;
     let next = if let Some(dpu) = dpu {
         let (dpu_bytes, dpu_modes) = inspect_dpu(dpu)?;
-        common_modes = common_modes.intersect(dpu_modes)?;
+        let _ = common_modes.intersect(dpu_modes)?;
         next_entry(next, dpu_bytes)?
     } else {
         next
