@@ -314,9 +314,7 @@ u64 readq(const volatile void __iomem *addr);
 void writeq(u64 val, volatile void __iomem *addr);
 void writeq_relaxed(u64 val, volatile void __iomem *addr);
 void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count);
-static inline void memset_io(volatile void __iomem *dst, int c, size_t count) {
-    memset((void *)dst, c, count);
-}
+void memset_io(volatile void __iomem *dst, int c, size_t count);
 void __iomem *ioremap_wc(resource_size_t phys_addr, unsigned long size);
 void iounmap(volatile void __iomem *addr);
 #endif
@@ -641,7 +639,14 @@ static struct {
     int bus_notifiers_registered;
     bool retry_dma_leases_ok;
     struct nv_rs_pci *retire_race_pci;
+    struct nv_rs_pci *bar1_zero_aer;
 } M;
+
+static void assert_bar1_zero_holds_access(void)
+{
+    if (M.bar1_zero_aer)
+        assert(!nv_rs_pci_aer_quiesce_until(M.bar1_zero_aer, false, 0));
+}
 
 struct bus_type pci_bus_type;
 u64 ktime_get_ns(void) { return M.now_ns; }
@@ -791,12 +796,21 @@ void __iomem *pci_iomap_range(struct pci_dev *p, int bar, unsigned long offset, 
 void pci_iounmap(struct pci_dev *p, void __iomem *addr) { (void)p; (void)addr; }
 void __iomem *ioremap_wc(resource_size_t phys_addr, unsigned long size) {
     (void)size;
+    assert_bar1_zero_holds_access();
     if (M.fail_iomap) return NULL;
     if (phys_addr >= 0x90000000ULL && phys_addr < 0x90000000ULL + sizeof(g_bar1_mem))
         return g_bar1_mem + (phys_addr - 0x90000000ULL);
     return NULL;
 }
 void iounmap(volatile void __iomem *addr) { (void)addr; }
+
+void memset_io(volatile void __iomem *dst, int c, size_t count)
+{
+    if (M.bar1_zero_aer)
+        nv_rs_pci_set_aer_mmio_blocked(M.bar1_zero_aer, true);
+    assert_bar1_zero_holds_access();
+    memset((void *)dst, c, count);
+}
 
 static struct nv_rs_pci *aer_during_set_master;
 void pci_set_master(struct pci_dev *p)
@@ -852,7 +866,12 @@ int pci_save_state(struct pci_dev *p) {
 void pci_restore_state(struct pci_dev *p) { (void)p; }
 int pci_set_power_state(struct pci_dev *p, int state) { p->current_state = state; return 0; }
 int pci_wait_for_pending_transaction(struct pci_dev *p) { (void)p; return M.wait_pending_tx_ok; }
-u32 readl(const volatile void __iomem *addr) { M.readl_calls++; return *(const volatile u32 *)addr; }
+u32 readl(const volatile void __iomem *addr)
+{
+    assert_bar1_zero_holds_access();
+    M.readl_calls++;
+    return *(const volatile u32 *)addr;
+}
 void writel(u32 val, volatile void __iomem *addr) { M.writel_calls++; *(volatile u32 *)addr = val; }
 void writel_relaxed(u32 val, volatile void __iomem *addr) { M.writel_relaxed_calls++; *(volatile u32 *)addr = val; }
 u64 readq(const volatile void __iomem *addr) { M.readq_calls++; return *(const volatile u64 *)addr; }
@@ -1263,6 +1282,38 @@ static void test_bar_mmio_and_config_access(void)
     nv_rs_pci_put(p);
 }
 
+static void test_aer_drains_bar1_zero(void)
+{
+    struct pci_dev pdev;
+    struct pci_bus bus;
+    struct nv_rs_pci *p = NULL;
+
+    reset_mock();
+    init_pdev(&pdev, &bus, true);
+    assert(nv_rs_pci_open(&pdev, &p) == 0);
+
+    /* Range and mapping errors release access. */
+    assert(nv_rs_pci_bar1_zero(p, sizeof(g_bar1_mem), 0x1000) == -ENXIO);
+    assert(mock_active_mutex_locks == 0);
+    M.fail_iomap = true;
+    assert(nv_rs_pci_bar1_zero(p, 0, 0x1000) == -ENOMEM);
+    assert(mock_active_mutex_locks == 0);
+    M.fail_iomap = false;
+
+    memset(g_bar1_mem, 0xaa, sizeof(g_bar1_mem));
+    reset_mmio_counts();
+    M.bar1_zero_aer = p;
+    /* The mock freezes the link during memset_io and attempts an immediate
+     * AER drain during mapping, zeroing, and the posted-write readback. */
+    assert(nv_rs_pci_bar1_zero(p, 0, 0x1000) == 0);
+    assert(nv_rs_pci_is_aer_mmio_blocked(p));
+    assert(nv_rs_pci_aer_quiesce_until(p, false, 0));
+    assert(nv_rs_pci_bar1_zero(p, 0x1000, 0x1000) == -ENODEV);
+    M.bar1_zero_aer = NULL;
+    assert(M.readl_calls == 1 && g_bar1_mem[0xfff] == 0 && g_bar1_mem[0x1000] == 0xaa);
+    nv_rs_pci_put(p);
+}
+
 static void test_retention_and_aer_recovery_hooks(void)
 {
     reset_mock();
@@ -1350,6 +1401,8 @@ int main(void)
     test_dma_bus_master_suspend_gen_and_flr();
     assert(mock_active_mutex_locks == 0);
     test_bar_mmio_and_config_access();
+    assert(mock_active_mutex_locks == 0);
+    test_aer_drains_bar1_zero();
     assert(mock_active_mutex_locks == 0);
     test_retention_and_aer_recovery_hooks();
     assert(mock_active_mutex_locks == 0);

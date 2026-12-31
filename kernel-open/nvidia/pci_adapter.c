@@ -2533,7 +2533,8 @@ int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
     return 0;
 #endif
 }
-/* Zeroes BAR1 [offset, offset + bytes) through a mapping of its own. The read makes sure the writes have arrived. */
+/* Zeroes BAR1 [offset, offset + bytes) through a mapping of its own.
+ * Hold access through the posted-write readback so AER can drain the entire operation. */
 int nv_rs_pci_bar1_zero(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
 #if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
@@ -2541,21 +2542,30 @@ int nv_rs_pci_bar1_zero(struct nv_rs_pci *p, u64 offset, u64 bytes)
     return -ENODEV;
 #else
     void __iomem *va;
+    int error = 0;
 
     if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
-    if (nv_rs_pci_mmio_unavailable(p)) return -ENODEV;
+    if (!nv_rs_pci_lock_mmio(p)) return -ENODEV;
     if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) ||
         !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) || pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) < bytes ||
-        offset > pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) - bytes)
-        return -ENXIO;
+        offset > pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) - bytes) {
+        error = -ENXIO;
+        goto unlock;
+    }
     va = ioremap_wc(pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) + offset, bytes);
-    if (!va) return -ENOMEM;
+    if (!va) {
+        error = -ENOMEM;
+        goto unlock;
+    }
     memset_io(va, 0, bytes);
     nv_rs_pci_context_wc_flush();
     (void)readl((char __iomem *)va + bytes - 4);
     iounmap(va);
-    cond_resched();
-    return 0;
+unlock:
+    mutex_unlock(&p->access);
+    if (!error)
+        cond_resched();
+    return error;
 #endif
 }
 int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
