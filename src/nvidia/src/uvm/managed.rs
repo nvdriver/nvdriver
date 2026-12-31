@@ -2565,6 +2565,29 @@ impl MigrationPlan {
     pub const fn outcome(&self) -> PlanOutcome {
         self.outcome
     }
+
+    /// Number of video-memory pages populated by the copy engine in [`PlanStep::CePopulateAndWait`]
+    /// steps (`zero_count + copy_count`).
+    ///
+    /// Counts only [`PlanStep::CePopulateAndWait`] and explicitly excludes cross-owner eviction
+    /// scrubs ([`PlanStep::RecycleOrReleaseVramChunk`] with `scrub_full_chunk: true`) and
+    /// VRAM-to-sysmem copies ([`PlanStep::CeCopyToCpuAndWait`]). Returns `0` for already
+    /// GPU-resident blocks, [`PlanOutcome::PoolEmptySysmemFallback`] plans (where
+    /// `PlanMasks::zero_pages` is zeroed by the CPU), CPU migrations, evictions, and no-ops.
+    pub fn ce_populate_pages(&self) -> u32 {
+        let mut total = 0u32;
+        for step in self.steps() {
+            if let PlanStep::CePopulateAndWait {
+                zero_count,
+                copy_count,
+                ..
+            } = *step
+            {
+                total += u32::from(zero_count) + u32::from(copy_count);
+            }
+        }
+        total
+    }
 }
 
 /// Exact window-relative 512-bit masks accompanying a [`MigrationPlan`].

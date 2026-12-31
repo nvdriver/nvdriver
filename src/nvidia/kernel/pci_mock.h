@@ -70,13 +70,17 @@ static void mutex_unlock(struct mutex*m){(void)m;}
 static u64 mock_now_ns;
 static inline u64 ktime_get_ns(void){return mock_now_ns;}
 typedef struct { bool held; } raw_spinlock_t;
+typedef raw_spinlock_t spinlock_t;
 #define raw_spin_lock_init(lock) ((lock)->held = false)
+#define spin_lock_init raw_spin_lock_init
 #define raw_spin_lock_irqsave(lock, flags) do { \
     assert(!(lock)->held); (lock)->held = true; (flags) = 1; \
 } while (0)
+#define spin_lock_irqsave raw_spin_lock_irqsave
 #define raw_spin_unlock_irqrestore(lock, flags) do { \
     assert((lock)->held && (flags) == 1); (lock)->held = false; \
 } while (0)
+#define spin_unlock_irqrestore raw_spin_unlock_irqrestore
 struct kref {unsigned int count;};
 static void kref_init(struct kref*k){k->count=1;}
 static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
@@ -331,6 +335,7 @@ static resource_size_t pci_resource_start(struct pci_dev*p,int bar){(void)bar;re
 static resource_size_t pci_resource_len(struct pci_dev*p,int bar){(void)bar;return p->length;}
 #endif
 static int pci_enable_device_mem(struct pci_dev*p){if(fail_at==2)return -EIO;p->enables++;return 0;}
+static bool pci_is_enabled(struct pci_dev*p){return p->enables>0;}
 static void pci_disable_device(struct pci_dev*p){assert(p->enables);p->enables--;}
 static int pci_request_region(struct pci_dev*p,int bar,const char*name){(void)bar;(void)name;if(fail_at==3||p->region)return -EBUSY;p->region=1;return 0;}
 static void pci_release_region(struct pci_dev*p,int bar){(void)bar;assert(p->region);p->region=0;}

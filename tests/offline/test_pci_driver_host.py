@@ -203,6 +203,7 @@ struct bus_type { const char *name; };
 extern struct bus_type pci_bus_type;
 
 struct device {
+    struct kobject kobj;
     const char *name;
     void *driver_data;
     int refcount;
@@ -269,6 +270,7 @@ struct pci_driver {
 };
 
 #define PCI_ANY_ID (~0u)
+#define PCI_VENDOR_ID_NVIDIA 0x10de
 #define PCI_BASE_CLASS_DISPLAY 0x03
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MASTER 0x04
@@ -352,7 +354,10 @@ HARNESS_C = r"""
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *lease;
     u32 chip_id;
+    int rm_minor;
     const char *worker_state;
+    u64 bar1_bytes;
+    bool bar1_verified;
     bool aer_recovering;
     bool diag_locked;
     bool diagnostic_only;
@@ -595,6 +600,10 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable)
     pci->bm_enabled = enable;
     return 0;
 }
+int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *pci)
+{
+    return nv_rs_pci_bus_master(pci, true);
+}
 static int mock_pm_holds_retire_calls = 0;
 void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *pci) { (void)pci; mock_pm_holds_retire_calls++; }
 static int mock_flr_ret = 0;
@@ -622,6 +631,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
         return mock_owner_create_ret;
     memset(&mock_owner, 0, sizeof(mock_owner));
     mock_owner.lease = pci;
+    mock_owner.rm_minor = -1;
     mock_owner.chip_id = (info->boot42 >> 20) & 0x3ffu;
     mock_owner.worker_state = "stopped";
     *out = &mock_owner;
@@ -651,6 +661,7 @@ void nv_rs_rmapi_block_pm_bar1_admission(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_restore_bar1_suspend(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume) { (void)gpu_id; (void)verified_pm_resume; }
+void nv_rs_rmapi_hwmon_registered(u32 gpu_id) { (void)gpu_id; }
 bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id) { (void)gpu_id; return false; }
 int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned long dl) { (void)gpu_id; (void)pm_lost; (void)dl; return 0; }
 int nv_rs_rmapi_commit_pm_bar1_suspend_bounded(u32 gpu_id, unsigned long dl) { (void)gpu_id; (void)dl; return 0; }
@@ -689,6 +700,13 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned in
     return mock_worker_stop_ok;
 }
 void nv_rs_open_trace(const char *where) { (void)where; }
+int nv_rs_gpu_owner_read_bar1_static_bytes(const struct nv_rs_gpu_owner *o, u64 *bytes)
+{
+    if (!o->bar1_verified)
+        return -ENODATA;
+    *bytes = o->bar1_bytes;
+    return 0;
+}
 bool nv_rs_runtime_engines(void) { return true; }
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}
@@ -743,15 +761,29 @@ static int mock_unmap_pci_dma_calls = 0;
 static int mock_rmapi_add_ret;
 
 int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *p, u32 boot0, struct nv_rs_gpu_owner *o)
-{ return mock_rmapi_add_ret; }
+{
+    (void)boot0;
+    assert(o && o->lease && o->lease->pdev == p);
+    return mock_rmapi_add_ret;
+}
 int nv_rs_rmapi_node_gpu_reader(struct pci_dev *p, int (*r)(void *, u64, u32 *), void (*rel)(void *), void *c)
-{ (void)p; (void)r; mock_reader_release = rel; mock_reader_cookie = c; return 0; }
-int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *p, struct nv_rs_gpu_owner *o) { (void)p; (void)o; return 0; }
+{
+    (void)r;
+    assert(c && ((struct nv_rs_pci *)c)->pdev == p);
+    mock_reader_release = rel;
+    mock_reader_cookie = c;
+    return 0;
+}
+int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *p, struct nv_rs_gpu_owner *o)
+{
+    assert(o && o->lease && o->lease->pdev == p);
+    return 0;
+}
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *p)
 {
-    (void)p;
     mock_rmapi_gpu_remove_calls++;
     if (mock_reader_release) {
+        assert(mock_reader_cookie && ((struct nv_rs_pci *)mock_reader_cookie)->pdev == p);
         mock_reader_release(mock_reader_cookie);
         mock_reader_release = NULL;
         mock_reader_cookie = NULL;
@@ -957,14 +989,25 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_lease.removed && mock_lease.refcount == 0);
     mock_boot0 = 0x172000a1u;
 
+    /* Each fallible subsystem must pass its own errno through probe. */
+    mock_pci_open_ret = -EBUSY;
+    assert(mock_registered_driver->probe(&pdev, NULL) == -EBUSY);
+    mock_pci_open_ret = 0;
+
+    mock_owner_create_ret = -ENOMEM;
+    assert(mock_registered_driver->probe(&pdev, NULL) == -ENOMEM);
+    assert(mock_lease.removed && mock_lease.refcount == 0);
+    mock_owner_create_ret = 0;
+
     /* register_open failure unregisters ACPI and removes owner */
-    mock_owner_reg_open_ret = -EIO;
+    mock_owner_reg_open_ret = -EACCES;
     mock_acpi_unreg_calls = 0;
     mock_owner_remove_calls = 0;
-    assert(mock_registered_driver->probe(&pdev, NULL) == -EIO);
+    assert(mock_registered_driver->probe(&pdev, NULL) == -EACCES);
     assert(mock_acpi_unreg_calls == 1 && mock_owner_remove_calls == 1 && mock_lease.refcount == 0);
     assert_binding_attr(&pdev, mock_registered_driver, "chip_id", NULL);
     assert_binding_attr(&pdev, mock_registered_driver, "worker_state", NULL);
+    assert_binding_attr(&pdev, mock_registered_driver, "bar1_static_bytes", NULL);
     mock_owner_reg_open_ret = 0;
 
     /* Healthy probe */
@@ -977,16 +1020,31 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert_binding_attr(&pdev, mock_registered_driver, "resume_count", "0\n");
     assert_binding_attr(&pdev, mock_registered_driver, "aer_recovering", "0\n");
     assert_binding_attr(&pdev, mock_registered_driver, "worker_state", "stopped\n");
+    assert_binding_attr_result(&pdev, mock_registered_driver, "bar1_static_bytes", NULL, -ENODATA);
+    mock_owner.bar1_verified = true;
+    assert_binding_attr(&pdev, mock_registered_driver, "bar1_static_bytes", "0\n");
+    mock_owner.bar1_bytes = 1ULL << 34;
+    assert_binding_attr(&pdev, mock_registered_driver, "bar1_static_bytes", "17179869184\n");
+    mock_owner.bar1_verified = false;
     pdev.driver = mock_registered_driver;
 
     /* SR-IOV configure validation & enable/disable */
     assert(mock_registered_driver->sriov_configure(&pdev, -1) == -EINVAL);
     mock_sriov_eff_limit = 4;
     assert(mock_registered_driver->sriov_configure(&pdev, 5) == -ERANGE);
+    mock_sriov_enable_ret = -EIO;
+    assert(mock_registered_driver->sriov_configure(&pdev, 2) == -EIO && pdev.num_vfs == 0);
+    mock_sriov_enable_ret = 0;
     assert(mock_registered_driver->sriov_configure(&pdev, 2) == 2 && pdev.num_vfs == 2);
     pdev.vfs_assigned = 1;
-    assert(mock_registered_driver->sriov_configure(&pdev, 0) == -EBUSY);
+    mock_sriov_disable_calls = 0;
+    assert(mock_registered_driver->sriov_configure(&pdev, 0) == -EBUSY && pdev.num_vfs == 2);
+    assert(mock_sriov_disable_calls == 0);
     pdev.vfs_assigned = 0;
+    assert(mock_registered_driver->sriov_configure(&pdev, 0) == 0 && pdev.num_vfs == 0);
+    assert(mock_sriov_disable_calls == 1);
+    /* Restore VFs for the deferred remove test below. */
+    assert(mock_registered_driver->sriov_configure(&pdev, 2) == 2 && pdev.num_vfs == 2);
 
     /* Shutdown unregisters modeset, stops runtime worker (3000 ms), then clears bus master */
     pdev.bus_master = true;
@@ -1121,6 +1179,15 @@ static void test_aer_recovery(void)
     pdev.pci_command = 0;
     mock_quarantine_state = 0u; /* NONE */
 
+    /* A failed PCI memory enable is a disconnect, even if later steps would succeed. */
+    pdev.enabled = false;
+    pdev.bus_master = true;
+    pdev.pci_command = PCI_COMMAND_MASTER;
+    mock_enable_mem_ret = -EIO;
+    assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
+    assert(!pdev.enabled && !pdev.bus_master && (pdev.pci_command & PCI_COMMAND_MASTER) == 0);
+    mock_enable_mem_ret = 0;
+
     /* 4. slot_reset: verify_alive failure disables device and disconnects */
     mock_verify_alive_ret = -EIO;
     mock_disable_dev_calls = 0;
@@ -1159,6 +1226,39 @@ static void test_aer_recovery(void)
 
     mock_registered_driver->remove(&pdev);
     assert(mock_lease.refcount == 0);
+}
+
+static void test_probe_remove_reprobe(void)
+{
+    struct pci_bus bus = { .domain_nr = 0, .number = 0x30 };
+    struct pci_dev pdev = {
+        .dev = { .name = "0000:30:00.0", .refcount = 1 },
+        .bus = &bus, .devfn = PCI_DEVFN(0, 0),
+        .vendor = 0x10de, .device = 0x2204, .subsystem_vendor = 0x10de, .subsystem_device = 0x1467,
+        .class = PCI_BASE_CLASS_DISPLAY << 16, .enabled = true, .bus_master = true,
+    };
+
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        int owner_removes = mock_owner_remove_calls;
+        int reader_removes = mock_rmapi_gpu_remove_calls;
+
+        assert(pci_get_drvdata(&pdev) == NULL);
+        assert(mock_owner.lease == NULL && mock_lease.refcount == 0);
+        assert(mock_reader_release == NULL && mock_reader_cookie == NULL);
+        assert(mock_registered_driver->probe(&pdev, NULL) == 0);
+        pdev.driver = mock_registered_driver;
+        assert(pci_get_drvdata(&pdev) == &mock_owner && mock_owner.lease == &mock_lease);
+        assert(mock_lease.pdev == &pdev && !mock_lease.removed && mock_lease.refcount == 2);
+        assert(mock_reader_release != NULL && mock_reader_cookie == &mock_lease);
+
+        mock_registered_driver->remove(&pdev);
+        pdev.driver = NULL;
+        assert(mock_owner_remove_calls == owner_removes + 1);
+        assert(mock_rmapi_gpu_remove_calls == reader_removes + 1);
+        assert(pci_get_drvdata(&pdev) == NULL);
+        assert(mock_owner.lease == NULL && mock_lease.refcount == 0);
+        assert(mock_reader_release == NULL && mock_reader_cookie == NULL);
+    }
 }
 
 static void *read_bound_chip(void *arg)
@@ -1226,13 +1326,119 @@ static void test_binding_read_during_unbind(void)
     mock_registered_driver->remove(&pdev);
 }
 
+static const char *const vram_names[] = {
+    "vram_snapshot_seq", "vram_total_bytes", "vram_heap_total_bytes",
+    "vram_heap_free_bytes", "vram_largest_free_bytes",
+};
+static const char *const quadro_idle[] = {"2\n", "34359738368\n", "34070331392\n",
+                                        "34070331392\n", "34070331392\n"};
+static const char *const tesla_idle[] = {"4\n", "17179869184\n", "16924016640\n",
+                                       "16924016640\n", "16924016640\n"};
+static const char *const quadro_busy[] = {"6\n", "34359738368\n", "34070331392\n",
+                                        "32996589568\n", "31922847744\n"};
+static int vram_getter_calls;
+
+static int read_vram(const struct nv_rs_gpu_owner *owner, struct nv_rs_client_vram_snapshot *out)
+{
+    assert(mock_mutex_depth == 0);
+    vram_getter_calls++;
+    switch (owner->rm_minor) {
+    case 3:
+        *out = (struct nv_rs_client_vram_snapshot){2, 34359738368ULL, 34070331392ULL,
+                                                   34070331392ULL, 34070331392ULL};
+        return 0;
+    case 7:
+        *out = (struct nv_rs_client_vram_snapshot){4, 17179869184ULL, 16924016640ULL,
+                                                   16924016640ULL, 16924016640ULL};
+        return 0;
+    case 9:
+        *out = (struct nv_rs_client_vram_snapshot){6, 34359738368ULL, 34070331392ULL,
+                                                   32996589568ULL, 31922847744ULL};
+        return 0;
+    default:
+        return -ENODATA;
+    }
+}
+
+static void assert_vram_gap(struct pci_dev *pdev, int error)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(vram_names); i++)
+        assert_binding_attr_result(pdev, mock_registered_driver, vram_names[i], NULL, error);
+}
+
+static void assert_vram_values(struct pci_dev *pdev, const char *const *expected)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(vram_names); i++)
+        assert_binding_attr(pdev, mock_registered_driver, vram_names[i], expected[i]);
+}
+
+static void test_binding_vram_files(void)
+{
+    struct pci_bus bus = { .number = 0x06 };
+    struct pci_dev quadro = {
+        .dev = { .name = "0000:06:00.0", .refcount = 1 }, .bus = &bus,
+        .vendor = PCI_VENDOR_ID_NVIDIA, .device = 0x1dba, .class = PCI_BASE_CLASS_DISPLAY << 16,
+    };
+    struct pci_dev peer = { .vendor = PCI_VENDOR_ID_NVIDIA, .device = 0x1db4 };
+    struct nv_rs_gpu_owner peer_owner = { .rm_minor = 7 };
+    const u16 other_ids[] = {0x1db1, 0x1db6, 0x1b00, 0x2684};
+
+    assert_vram_gap(&quadro, -ENODEV);
+    mock_rmapi_add_ret = -EIO;
+    assert(mock_registered_driver->probe(&quadro, NULL) == 0);
+    assert(mock_owner.rm_minor == -1);
+    assert_vram_gap(&quadro, -ENODATA);
+    mock_registered_driver->remove(&quadro);
+
+    mock_rmapi_add_ret = 3;
+    assert(mock_registered_driver->probe(&quadro, NULL) == 0);
+    assert(mock_owner.rm_minor == 3);
+    assert_vram_gap(&quadro, -ENODATA);
+    pci_set_drvdata(&peer, &peer_owner);
+    mock_vram_read = read_vram;
+    assert_vram_values(&quadro, quadro_idle);
+    assert_vram_values(&peer, tesla_idle);
+#ifdef CONFIG_PROC_FS
+    nv_rs_proc_nvidia = &mock_proc_root;
+    assert_driver_attr("owns_nvidia_procfs", "1\n");
+    assert_vram_values(&quadro, quadro_idle);
+    assert_vram_values(&peer, tesla_idle);
+    nv_rs_proc_nvidia = NULL;
+    assert(vram_getter_calls == 20);
+#else
+    assert(vram_getter_calls == 10);
+#endif
+    mock_registered_driver->remove(&quadro);
+    assert_vram_gap(&quadro, -ENODEV);
+    assert_vram_values(&peer, tesla_idle);
+    mock_rmapi_add_ret = 9;
+    assert(mock_registered_driver->probe(&quadro, NULL) == 0);
+    assert(mock_owner.rm_minor == 9);
+    assert_vram_values(&quadro, quadro_busy);
+    mock_registered_driver->remove(&quadro);
+
+    peer_owner.worker_state = "started";
+    for (size_t i = 0; i < ARRAY_SIZE(other_ids); i++) {
+        peer.device = other_ids[i];
+        assert_vram_gap(&peer, -ENOENT);
+        assert_binding_attr(&peer, mock_registered_driver, "worker_state", "started\n");
+    }
+    peer.vendor = 0x1234;
+    peer.device = 0x1db4;
+    assert_vram_gap(&peer, -ENOENT);
+    mock_vram_read = NULL;
+    mock_rmapi_add_ret = 0;
+}
+
 int main(void)
 {
     test_register_and_rollback();
+    test_probe_remove_reprobe();
     test_driver_status();
     test_probe_sriov_remove_and_shutdown();
     test_aer_recovery();
     test_binding_read_during_unbind();
+    test_binding_vram_files();
 
     /* Clean driver unregister */
     mock_plat_unreg_calls = 0;
