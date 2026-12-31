@@ -1262,6 +1262,9 @@ pub struct ServiceOutcome {
     pub pfifo_chsw_error: u32,
     pub pfifo_lb_error: u32,
     pub pbdma_id_mask: u32,
+    /// Bitmask of PBDMAs for which at least one `NV_PPBDMA_INTR_0/1` W1C
+    /// acknowledgement write succeeded during this pass.
+    pub pbdma_acked_mask: u32,
     pub pbdma_intr0: u32,
     pub pbdma_intr1: u32,
     /// Bitmask of PBDMAs whose `PPBDMA_INTR_0_DEVICE` SW-method service hit an unreadable slot
@@ -1597,6 +1600,7 @@ pub fn service_pbdma_intr_with_sink(
                 Ok(true) => {
                     if io.write32(reg0, PPBDMA_INTR_0_DEVICE).is_ok() {
                         outcome.pbdma_id_mask |= 1u32 << p;
+                        outcome.pbdma_acked_mask |= 1u32 << p;
                         outcome.pbdma_intr0 |= PPBDMA_INTR_0_DEVICE;
                     } else {
                         outcome.pbdma_device_error_mask |= 1u32 << p;
@@ -1662,14 +1666,20 @@ pub fn service_pbdma_intr_with_sink(
     }
     if i0_clear != 0 {
         outcome.pbdma_intr0 |= i0_clear;
-        if let Err(e) = io.write32(reg0, i0_clear) {
-            w_err.get_or_insert(e);
+        match io.write32(reg0, i0_clear) {
+            Ok(()) => outcome.pbdma_acked_mask |= 1u32 << p,
+            Err(e) => {
+                w_err.get_or_insert(e);
+            }
         }
     }
     if valid_i1 != 0 {
         outcome.pbdma_intr1 |= valid_i1;
-        if let Err(e) = io.write32(reg1, valid_i1) {
-            w_err.get_or_insert(e);
+        match io.write32(reg1, valid_i1) {
+            Ok(()) => outcome.pbdma_acked_mask |= 1u32 << p,
+            Err(e) => {
+                w_err.get_or_insert(e);
+            }
         }
     }
     if let Some((xid, from_intr1)) = fatal_report {
@@ -2297,14 +2307,18 @@ impl StormGuardedServicer {
                     while rem != 0 {
                         let p = rem.trailing_zeros();
                         rem &= !(1u32 << p);
-                        let pbdma_before = outcome.pbdma_id_mask;
-                        let step = service_pbdma_intr_with_sink(io, p, outcome, sink, true)?;
-                        if outcome.pbdma_id_mask != pbdma_before {
+                        let prev_acked = outcome.pbdma_acked_mask;
+                        outcome.pbdma_acked_mask &= !(1u32 << p);
+                        let step_res = service_pbdma_intr_with_sink(io, p, outcome, sink, true);
+                        let this_acked = (outcome.pbdma_acked_mask & (1u32 << p)) != 0;
+                        outcome.pbdma_acked_mask |= prev_acked;
+                        if this_acked {
                             // Preserve completed PBDMA leaf progress immediately
-                            // before any later PBDMA/SCHED read can fail or defer.
+                            // before any later PBDMA/SCHED write or read error returns.
                             non_sched_leaf_serviced = true;
                             self.note_pfifo_non_sched_progress(outcome);
                         }
+                        let step = step_res?;
                         match step {
                             PbdmaServiceStep::Serviced => {}
                             PbdmaServiceStep::DeferredForSink => {

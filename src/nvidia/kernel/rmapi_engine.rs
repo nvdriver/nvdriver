@@ -8836,7 +8836,7 @@ impl LiveEngine {
                 let mut noop = ();
                 service_pbdma_intr_with_sink(&mut io, p, &mut bank_outcome, &mut noop, false)
             };
-            if bank_outcome.pbdma_id_mask != 0 {
+            if bank_outcome.pbdma_acked_mask != 0 {
                 non_sched_progress = true;
             }
             if has_sink && bank_outcome.pbdma_fatal_xid != 0 {
@@ -8875,9 +8875,12 @@ impl LiveEngine {
             intr_ack &= !PFIFO_INTR_0_PBDMA_INTR;
         }
         if intr_ack != 0 {
-            self.wr32(0x2100, intr_ack);
-            if (intr_ack & !0x0000_0100) != 0 {
-                non_sched_progress = true;
+            if self.pci_write32_checked(0x2100, intr_ack).is_ok() {
+                if (intr_ack & !0x0000_0100) != 0 {
+                    non_sched_progress = true;
+                }
+            } else {
+                poll_outcome = poll_outcome.combine(PfifoPollOutcome::RetryableIoError);
             }
         }
         if capture_volta {
@@ -42569,6 +42572,115 @@ mod tests {
                 m.plain_regs.insert(0x2100, 0);
                 m.plain_regs.insert(0x2a00, 0);
             });
+
+            // 13. Regression: failed PBDMA leaf ack must NOT reset streak, while a
+            //     succeeded PBDMA leaf ack followed by a later leaf write failure MUST
+            //     preserve non-scheduler progress and still return `RetryableIoError`.
+            {
+                use nv_rs_core::gpu::gv100_irq_service::{
+                    PFIFO_INTR_0_PBDMA_INTR, PPBDMA_INTR_0_BASE, PPBDMA_INTR_1_BASE,
+                };
+                let mut streak3 = seeded;
+                streak3.pfifo_sched_err_streak = 3;
+                streak3.pfifo_sched_err_rc_sent = false;
+                eng.irq_servicer = streak3;
+                if let Some(ctx) = eng.live_irq_ctx() {
+                    ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, streak3);
+                }
+                mock.with(|m| {
+                    m.plain_regs.insert(0x2004, 1);
+                    m.plain_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
+                    m.plain_regs
+                        .insert(u64::from(PPBDMA_INTR_0_BASE), 0x0000_0008);
+                    m.plain_regs.insert(u64::from(PPBDMA_INTR_1_BASE), 0);
+                    m.fail_reg_writes.push(u64::from(PPBDMA_INTR_0_BASE));
+                });
+                let fail_pbdma_res = eng.service_interrupts_outcome(Some(&mut batch));
+                assert_eq!(fail_pbdma_res, PfifoPollOutcome::RetryableIoError);
+                assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 3);
+                if let Some(ctx) = eng.live_irq_ctx() {
+                    assert_eq!(
+                        StormGuardedServicer::unpack_sched_err_state(
+                            ctx.pfifo_sched_err_state.load(Ordering::Acquire)
+                        )
+                        .1,
+                        3
+                    );
+                }
+                // Now INTR_0 ack succeeds while INTR_1 ack fails: progress is preserved
+                // even though the poll returns `RetryableIoError`.
+                mock.with(|m| {
+                    m.fail_reg_writes.clear();
+                    m.plain_regs.insert(u64::from(PPBDMA_INTR_0_BASE), 0x0000_0008);
+                    m.plain_regs.insert(u64::from(PPBDMA_INTR_1_BASE), 0x0000_0100);
+                    m.fail_reg_writes.push(u64::from(PPBDMA_INTR_1_BASE));
+                });
+                let partial_pbdma_res = eng.service_interrupts_outcome(Some(&mut batch));
+                assert_eq!(partial_pbdma_res, PfifoPollOutcome::RetryableIoError);
+                assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
+                assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
+                if let Some(ctx) = eng.live_irq_ctx() {
+                    assert_eq!(
+                        StormGuardedServicer::unpack_sched_err_state(
+                            ctx.pfifo_sched_err_state.load(Ordering::Acquire)
+                        ),
+                        (0, 0, false, true)
+                    );
+                }
+
+                // 14. Regression: failed `0x2100` non-SCHED_ERROR ack must NOT reset
+                //     streak and must return `RetryableIoError`, whereas independently
+                //     completed PBDMA progress still resets streak even if `0x2100` fails.
+                eng.irq_servicer = streak3;
+                if let Some(ctx) = eng.live_irq_ctx() {
+                    ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, streak3);
+                }
+                mock.with(|m| {
+                    m.fail_reg_writes.clear();
+                    m.plain_regs.insert(u64::from(PPBDMA_INTR_0_BASE), 0);
+                    m.plain_regs.insert(u64::from(PPBDMA_INTR_1_BASE), 0);
+                    m.plain_regs.insert(0x2100, 0x0000_0001);
+                    m.fail_reg_writes.push(0x2100);
+                });
+                let fail_pfifo_res = eng.service_interrupts_outcome(Some(&mut batch));
+                assert_eq!(fail_pfifo_res, PfifoPollOutcome::RetryableIoError);
+                assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 3);
+                if let Some(ctx) = eng.live_irq_ctx() {
+                    assert_eq!(
+                        StormGuardedServicer::unpack_sched_err_state(
+                            ctx.pfifo_sched_err_state.load(Ordering::Acquire)
+                        )
+                        .1,
+                        3
+                    );
+                }
+                // Independently completed PBDMA leaf ack + failed `0x2100` write:
+                // still returns `RetryableIoError`, while resetting streak via the
+                // completed PBDMA ack.
+                mock.with(|m| {
+                    m.plain_regs.insert(u64::from(PPBDMA_INTR_0_BASE), 0x0000_0008);
+                    m.plain_regs.insert(0x2100, 0x0000_0001);
+                });
+                let mixed_res = eng.service_interrupts_outcome(Some(&mut batch));
+                assert_eq!(mixed_res, PfifoPollOutcome::RetryableIoError);
+                assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
+                assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
+                if let Some(ctx) = eng.live_irq_ctx() {
+                    assert_eq!(
+                        StormGuardedServicer::unpack_sched_err_state(
+                            ctx.pfifo_sched_err_state.load(Ordering::Acquire)
+                        ),
+                        (0, 0, false, true)
+                    );
+                }
+                mock.with(|m| {
+                    m.fail_reg_writes.clear();
+                    m.plain_regs.insert(0x2004, 0);
+                    m.plain_regs.insert(u64::from(PPBDMA_INTR_0_BASE), 0);
+                    m.plain_regs.insert(u64::from(PPBDMA_INTR_1_BASE), 0);
+                    m.plain_regs.insert(0x2100, 0);
+                });
+            }
         });
     }
 
