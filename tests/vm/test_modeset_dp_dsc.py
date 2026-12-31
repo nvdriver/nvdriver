@@ -2995,6 +2995,7 @@ struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
     bool retiring;
+    bool client_confirmed;
     u64 seq;
     u32 gpu_id;
     u32 h_client;
@@ -3072,6 +3073,10 @@ static bool mock_idle_ok = true;
 static u32 mock_free_nvdisp_st = 0U;
 static u32 mock_free_root_st = 0U;
 static u32 mock_free_root_fail_first = 0U;
+/* When set, the next fixed-root free models another opener confirming the
+ * client and releasing a sibling retained record while this free is in
+ * flight; the flag clears itself so the nested call does not recurse. */
+static bool mock_free_root_nested_confirm = false;
 /* Scripted statuses for frees of the harness's fixed root-client handle
  * (make_dev's h_client == 0xc1d00000U), consumed before fail_first/st;
  * channel frees never touch it. */
@@ -3141,6 +3146,7 @@ static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
     log_ev_push(EV_CORE_DETACH, mock_idle_ok ? 1U : 0U);
     return mock_idle_ok;
 }}
+static bool kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu, u32 match_client);
 static u32 kms_rm_free_status(u32 root, u32 parent, u32 old) {{
     (void)root; (void)parent;
     if (old == NV_KMS_H_NVDISPLAY) {{
@@ -3148,6 +3154,10 @@ static u32 kms_rm_free_status(u32 root, u32 parent, u32 old) {{
         return mock_free_nvdisp_st;
     }}
     log_ev_push(EV_RM_FREE_CLIENT, old);
+    if (old == 0xc1d00000U && mock_free_root_nested_confirm) {{
+        mock_free_root_nested_confirm = false;
+        kms_retire_retained_sessions(0x10U, true, 0U);
+    }}
     if (old == 0xc1d00000U && mock_free_root_script_i < mock_free_root_script_n)
         return mock_free_root_script[mock_free_root_script_i++];
     if (mock_free_root_fail_first) {{
@@ -3428,6 +3438,52 @@ int main(void) {{
     assert(list_empty(&d4d->retained_mem_list));
     assert(list_empty(&nv_rs_retained_session_list));
     mock_free_root_st = 0U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+
+    /* Case 4e (Minor, concurrent sibling retirement confirms first): two
+     * retained records of one GPU/client.  While the outer retirement's RM
+     * free is in flight, another opener confirms the client and releases the
+     * sibling record (0x57).  The sweep must mark the still-retiring record
+     * on that confirmation, and the outer free then failing with
+     * INVALID_OBJECT_HANDLE (0x33) on the destroyed client must release the
+     * record instead of un-retiring it: every later retry answers 0x33, so
+     * an un-retired record would stay pinned until a GPU-stop verdict. */
+    ev_n = 0;
+    dma_free_calls = 0U;
+    released_client = 0U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+    mock_idle_ok = false;
+    mock_free_nvdisp_st = 0x1fU;
+    mock_free_root_fail_first = 0U;
+    struct nv_rs_kms_retained_session *r4e1 = calloc(1, sizeof(*r4e1));
+    struct nv_rs_kms_retained_session *r4e2 = calloc(1, sizeof(*r4e2));
+    assert(r4e1 != NULL && r4e2 != NULL);
+    INIT_LIST_HEAD(&r4e1->link);
+    INIT_LIST_HEAD(&r4e1->retiring_link);
+    INIT_LIST_HEAD(&r4e1->retained_mem_list);
+    INIT_LIST_HEAD(&r4e2->link);
+    INIT_LIST_HEAD(&r4e2->retiring_link);
+    INIT_LIST_HEAD(&r4e2->retained_mem_list);
+    r4e1->seq = 1U;
+    r4e1->gpu_id = 0x10U;
+    r4e1->h_client = 0xc1d00000U;
+    r4e2->seq = 2U;
+    r4e2->gpu_id = 0x10U;
+    r4e2->h_client = 0xc1d00000U;
+    list_add_tail(&r4e1->link, &nv_rs_retained_session_list);
+    list_add_tail(&r4e2->link, &nv_rs_retained_session_list);
+    mock_free_root_script[0] = 0x57U; /* nested sibling: confirmed */
+    mock_free_root_script[1] = 0x33U; /* outer record: already destroyed */
+    mock_free_root_script_n = 2U;
+    mock_free_root_script_i = 0U;
+    mock_free_root_nested_confirm = true;
+    mock_free_root_st = 0U;
+    assert(kms_retire_retained_sessions(0x10U, true, 0xc1d00000U));
+    assert(list_empty(&nv_rs_retained_session_list));
+    assert(list_empty(&nv_rs_kms_retiring_sessions));
+    assert(released_client == 0xc1d00000U);
+    mock_free_root_script_n = 0U;
+    mock_free_root_script_i = 0U;
     memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
 
     return 0;
@@ -4281,6 +4337,7 @@ struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
     bool retiring;
+    bool client_confirmed;
     u64 seq;
     u32 gpu_id;
     u32 h_client;
