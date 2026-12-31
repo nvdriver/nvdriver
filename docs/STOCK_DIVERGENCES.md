@@ -6471,3 +6471,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a userspace client calls `NV2080_CTRL_CMD_PERF_BOOST` with `ACQUIRE_CUDA` and a finite `1..=3600` s duration and fails with `NV_ERR_NOT_SUPPORTED`.
 - **Code:** `src/nvidia/src/gpu/gp107_boost.rs` (`State::control`).
 - **Status:** open.
+
+### SD-5247: Default non-GPL module builds disable HMM/MMU-notifier and kernel tracepoint registration
+
+- **Stock:** 580.178.04 / OGKM 615.71.09 (`nvidia-uvm/uvm_hmm.c` and kernel tracepoints) builds with `MODULE_LICENSE("Dual MIT/GPL")` and links against `EXPORT_SYMBOL_GPL` HMM mirror (`hmm_range_fault`, `mmu_interval_notifier_*`) and tracepoint registration symbols.
+- **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds compile `hmm_adapter.c` against its non-HMM fallback (returning `-EOPNOTSUPP` for HMM notifier registration) and compile `nv_rs_trace.c` emitters as no-ops unless `-DNV_RS_GPL_HMM=1` / `-DNV_RS_GPL_TRACEPOINTS=1` is passed.
+- **Why:** Required for #5214 (`LicenseRef-MITNC-1.1` module licensing) so `nvidia_rs.ko` imports zero `EXPORT_SYMBOL_GPL` kernel symbols.
+- **Stock's likely reason:** Upstream Linux marks HMM mirror and tracepoint registration symbols `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
+- **Suspect it when:** Pageable HMM UVM access (`uvm_r620_faults=1`) fails with `-EOPNOTSUPP`, or `trace-cmd record -e nvidia_rs` records no events on a default non-GPL build.
+- **Code:** `kernel-open/nvidia/hmm_adapter.c`, `kernel-open/nvidia/nv_rs_trace.c`, `kernel-open/nvidia/nv_rs_trace.h` (`stock divergence SD-5247`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_HMM=1` / `-DNV_RS_GPL_TRACEPOINTS=1`).

@@ -52,9 +52,9 @@ bool nv_rs_hmm_vma_range_valid(struct mm_struct *mm, u64 start, u64 length)
     return false;
 }
 
-/* Linux HMM mirror and MMU interval notifier APIs are EXPORT_SYMBOL_GPL; default
- * non-GPL module builds use the built-in non-HMM fallback below. Build with
- * -DNV_RS_GPL_HMM=1 to enable HMM / pageable access. */
+/* stock divergence SD-5247: Linux HMM mirror and MMU interval notifier APIs are
+ * EXPORT_SYMBOL_GPL; default non-GPL module builds use the built-in non-HMM fallback
+ * below. Build with -DNV_RS_GPL_HMM=1 to enable HMM / pageable access. */
 #if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_HMM))
 
 /* hmm_pfns are unsigned long in the kernel; the Rust side hands u64 arrays. */
