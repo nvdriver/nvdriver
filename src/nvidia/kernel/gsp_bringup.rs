@@ -3878,7 +3878,7 @@ pub(crate) fn apply_gpu_nice_sync(
 }
 
 /// `Some(status)` completes the escape and sets the status in `top`. `None` leaves it to the caller.
-/// A legacy vidmem allocation publishes its private parameter block only on success.
+/// A private vidmem request publishes its parameter block only on success.
 #[inline(never)]
 pub fn forward_escape(
     gpu_id: u32,
@@ -4296,24 +4296,21 @@ pub fn forward_escape(
                         }
                     }
                 } else {
-                    // The Device policy lives on the host. Keep the wire request private until success.
+                    // Only apply the host default to a known layout and a Device on this GPU.
                     #[cfg(not(nv_rs_edu_guest))]
-                    let request = if class == nv_rs_core::rmapi::memory::CLASS_VIDEO {
-                        let wire = &mut ws.payload_page[..nv_rs_core::rmapi::memory::PARAMS];
-                        if params.len() != wire.len() {
-                            return None;
-                        }
+                    let mut private = if class == nv_rs_core::rmapi::memory::CLASS_VIDEO
+                        && params.len() == nv_rs_core::rmapi::memory::PARAMS
+                    {
+                        let wire = &mut ws.payload_page[..params.len()];
                         idx::copy(wire, params);
                         // SAFETY: both escape dispatchers hold the RM API lock across forwarding.
-                        if !unsafe { crate::rmapi_node::prepare_legacy_video(gpu_id, client, parent, wire) } {
-                            return None;
-                        }
-                        wire
+                        unsafe { crate::rmapi_node::prepare_legacy_video(gpu_id, client, parent, wire) }
+                            .then_some(wire)
                     } else {
-                        &mut *params
+                        None
                     };
                     #[cfg(nv_rs_edu_guest)]
-                    let request = &mut *params;
+                    let mut private: Option<&mut [u8]> = None;
                     let status = session
                         .engine
                         .rm_alloc(
@@ -4327,12 +4324,11 @@ pub fn forward_escape(
                             parent,
                             object,
                             class,
-                            request,
+                            private.as_deref_mut().unwrap_or(params),
                         )
                         .unwrap_or_else(|e| e);
-                    #[cfg(not(nv_rs_edu_guest))]
-                    if class == nv_rs_core::rmapi::memory::CLASS_VIDEO && status == NvStatus::OK {
-                        idx::copy(params, &ws.payload_page[..params.len()]);
+                    if let Some(wire) = private && status == NvStatus::OK {
+                        idx::copy(params, wire);
                     }
                     status
                 };
@@ -5418,14 +5414,21 @@ mod tests {
 
     const FORWARD_GPU: u32 = 0x300;
 
-    /// Runs [`forward_escape`] on a legacy session whose message queue holds GSP-RM's `reply` (function, RPC result,
-    /// payload): what it returned, and the session's workspace with the request in its command queue.
     fn forward_with_reply(
-        (func_id, result, payload): (u32, u32, &[u8]),
+        reply: (u32, u32, &[u8]),
         escape: u32,
         top: &mut [u8],
         params: &mut [u8],
     ) -> (Option<NvStatus>, HeapWorkspace) {
+        with_legacy_reply(FORWARD_GPU, reply, || forward_escape(FORWARD_GPU, escape, top, params))
+    }
+
+    /// Runs one call with a queued GSP-RM reply and returns the workspace for inspecting the command.
+    fn with_legacy_reply<T>(
+        gpu: u32,
+        (func_id, result, payload): (u32, u32, &[u8]),
+        run: impl FnOnce() -> T,
+    ) -> (T, HeapWorkspace) {
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
@@ -5446,12 +5449,12 @@ mod tests {
         let forwarded = unsafe {
             fixture_mmio_enable();
             fixture_mmio_set(u64::from(msgq_head_reg(0).unwrap()), head);
-            with_test_session(FORWARD_GPU, || {
+            with_test_session(gpu, || {
                 let session = &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0];
                 session.engine.reset(RingIndices::new(GSP_RING_PAGES), 16);
                 session.pci = pci;
                 session.workspace = ws.as_mut();
-                let forwarded = forward_escape(FORWARD_GPU, escape, top, params);
+                let forwarded = run();
                 let session = &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0];
                 session.pci = ptr::null_mut();
                 session.workspace = ptr::null_mut();
@@ -5474,13 +5477,26 @@ mod tests {
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
-    #[test]
-    fn mirrored_device_physicality_reaches_legacy_alloc_and_heap() {
+    fn legacy_vidmem_blocks(
+        client: u32, parent: u32, object: u32, len: usize,
+    ) -> ([u8; 48], std::vec::Vec<u8>) {
+        use nv_rs_core::rmapi::memory;
+
+        let mut top = [0; 48];
+        for (off, v) in [(0, client), (4, parent), (8, object), (12, memory::CLASS_VIDEO), (16, 1)] {
+            idx::put_u32(&mut top, off, v);
+        }
+        let mut reply = std::vec![0; RM_ALLOC_HEADER_BYTES + len];
+        let data = std::vec![0x5a; len];
+        put_rm_alloc(&mut reply, usize::MAX, client, parent, object, memory::CLASS_VIDEO, &data).unwrap();
+        (top, reply)
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    fn legacy_device_with_physicality() -> (crate::rmapi_node::TestRmapiNode, u32, u32) {
         use crate::rmapi_node as rm;
         use nv_rs_core::rmapi::{escape, gpu::CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY, memory};
 
-        let _lock = rm::lock_test_engine_pool();
-        let _task = crate::gsp_route::CurrentTaskGuard::enter(4243, 0);
         let fixture = rm::test_rmapi_node();
         let node = fixture.node;
         let gpu = rm::add_test_gpu(node, 3, 0x2504, 0x1760_00a1);
@@ -5497,41 +5513,31 @@ mod tests {
             assert_eq!(rm::on_gsp_legacy_object_alloc(gpu, cl, cl, dev, 0x80, 0), Ok(true));
             cl
         };
-        let execute = |esc, top: &mut [u8], params: &mut [u8]| {
-            idx::put_u32(top, 0, client);
-            idx::put_u32(top, 4, dev);
-            // SAFETY: the fixture owns the node for this call.
-            assert_eq!(unsafe { rm::test_execute(node, 1, esc, top, params) }, 0);
-        };
         let mut ctrl = [0; 32];
+        idx::put_u32(&mut ctrl, 0, client);
+        idx::put_u32(&mut ctrl, 4, dev);
         idx::put_u32(&mut ctrl, 8, CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY);
         idx::put_u32(&mut ctrl, 16, 1);
         idx::put_u32(&mut ctrl, 24, 4);
-        with_test_session(gpu, || execute(escape::RM_CONTROL, &mut ctrl, &mut 1u32.to_le_bytes()));
+        with_test_session(gpu, || {
+            let mut value = 1u32.to_le_bytes();
+            // SAFETY: the fixture owns the node for this call.
+            assert_eq!(unsafe { rm::test_execute(node, 1, escape::RM_CONTROL, &mut ctrl, &mut value) }, 0);
+        });
         assert_eq!(idx::u32(&ctrl, 28), 0);
-        let mut top = [0; 48];
-        for (off, v) in [(0, client), (4, dev), (8, 0x4101), (12, memory::CLASS_VIDEO), (16, 1)] {
-            idx::put_u32(&mut top, off, v);
-        }
-        let mut wire = [0; memory::PARAMS];
-        // SAFETY: the fixture owns the node and holds the engine pool lock across the lookup.
-        assert!(!unsafe { rm::prepare_legacy_video(gpu + 1, client, dev, &mut wire) });
-        let mut bad_parent = top;
-        idx::put_u32(&mut bad_parent, 4, dev + 1);
-        for (mut header, len) in [
-            (bad_parent, memory::PARAMS),
-            (top, memory::PARAMS + 1),
-            (top, memory::PARAMS - 1),
-        ] {
-            let mut p = [0xa5; memory::PARAMS + 1];
-            idx::put_u32(&mut p, 24, 0);
-            let sent = p;
-            let (result, _) = forward_with_reply((func::GSP_RM_ALLOC, 0, &[]), 0x2b, &mut header, &mut p[..len]);
-            assert_eq!(result, None, "parent {:#x}, length {len}", idx::u32(&header, 4));
-            assert_eq!(p, sent);
-        }
-        let mut reply = [0; RM_ALLOC_HEADER_BYTES + memory::PARAMS];
-        put_rm_alloc(&mut reply, usize::MAX, client, dev, 0x4101, memory::CLASS_VIDEO, &[0x5a; memory::PARAMS]).unwrap();
+        (fixture, client, dev)
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn mirrored_device_physicality_reaches_legacy_alloc_and_heap() {
+        use crate::rmapi_node as rm;
+        use nv_rs_core::rmapi::{escape, memory};
+
+        let _lock = rm::lock_test_engine_pool();
+        let _task = crate::gsp_route::CurrentTaskGuard::enter(4243, 0);
+        let (fixture, client, dev) = legacy_device_with_physicality();
+        let (mut top, reply) = legacy_vidmem_blocks(client, dev, 0x4101, memory::PARAMS);
         for (sent, attr2, back, st) in [
             (0, 0, 1, NvStatus::INVALID_ARGUMENT),
             (2, 0, 2, NvStatus::INVALID_ARGUMENT),
@@ -5551,11 +5557,124 @@ mod tests {
             assert_eq!(RmAllocHeader::decode(forwarded_body(&mut ws)).unwrap().1, expected);
         }
         let mut heap = [0; 0xb8];
+        idx::put_u32(&mut heap, 0, client);
+        idx::put_u32(&mut heap, 4, dev);
         idx::put_u32(&mut heap, 8, 2);
         idx::put_u32(&mut heap, 0x28, 1);
-        execute(escape::RM_VID_HEAP_CONTROL, &mut heap, &mut []);
+        // SAFETY: the fixture owns the node for this call.
+        assert_eq!(unsafe { rm::test_execute(fixture.node, 1, escape::RM_VID_HEAP_CONTROL, &mut heap, &mut []) }, 0);
         assert_eq!(idx::u32(&heap, 20), NvStatus::INVALID_ARGUMENT.0);
         assert_eq!(idx::u32(&heap, 0x38), 1 << 27);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    fn check_legacy_vidmem_fallback(gpu: u32, len: usize) {
+        use crate::rmapi_node as rm;
+        use nv_rs_core::rmapi::escape;
+
+        let _lock = rm::lock_test_engine_pool();
+        let _task = crate::gsp_route::CurrentTaskGuard::enter(4243, 0);
+        let (fixture, client, dev) = legacy_device_with_physicality();
+        let parent = if gpu == FORWARD_GPU {
+            dev
+        } else {
+            // The Subdevice routes to the session, but its parent Device owns a different GPU.
+            let sub = 0x2081;
+            // SAFETY: the fixture owns the node and holds the engine pool lock.
+            assert_eq!(unsafe { rm::on_gsp_legacy_object_alloc(gpu, client, dev, sub, 0x2080, 0) }, Ok(true));
+            sub
+        };
+        for (object, st) in [(0x4101, NvStatus::OK), (0x4102, NvStatus::INVALID_ARGUMENT)] {
+            let (mut top, reply) = legacy_vidmem_blocks(client, parent, object, len);
+            let mut params = std::vec![0; len];
+            idx::put_u32(&mut params, 0, 1);
+            idx::put_u64(&mut params, 64, 0x10000);
+            params[len - 1] = 0xa5;
+            let sent = params.clone();
+            let (rc, mut ws) = with_legacy_reply(gpu, (func::GSP_RM_ALLOC, st.0, &reply), || {
+                // SAFETY: the fixture owns the node and the buffers outlive the call.
+                unsafe { rm::test_execute(fixture.node, 1, escape::RM_ALLOC, &mut top, &mut params) }
+            });
+            assert_eq!(rc, 0);
+            // SAFETY: the call has returned and the fixture owns the node exclusively.
+            let node = unsafe { &mut *fixture.node };
+            assert!(node.classes.memory.find(client, object).is_none());
+            assert_eq!(node.classes.memory.video_allocated_bytes(FORWARD_GPU), Ok(0));
+            assert!(node.server.object(client, object).is_none());
+            assert_eq!(idx::u32(&top, 40), st.0);
+            assert_eq!(params, std::vec![0x5a; len]);
+            check_legacy_vidmem_command(&mut ws, client, parent, object, &sent);
+        }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn legacy_vidmem_short_block_stays_on_gsp() {
+        check_legacy_vidmem_fallback(FORWARD_GPU, nv_rs_core::rmapi::memory::PARAMS - 1);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn legacy_vidmem_long_block_stays_on_gsp() {
+        check_legacy_vidmem_fallback(FORWARD_GPU, nv_rs_core::rmapi::memory::PARAMS + 1);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn legacy_vidmem_gpu_mismatch_stays_on_gsp() {
+        check_legacy_vidmem_fallback(FORWARD_GPU + 1, nv_rs_core::rmapi::memory::PARAMS);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    fn check_legacy_vidmem_command(ws: &mut HeapWorkspace, client: u32, parent: u32, object: u32, sent: &[u8]) {
+        let (header, body) = RmAllocHeader::decode(forwarded_body(ws)).unwrap();
+        assert_eq!((header.client, header.parent), (client, parent));
+        assert_eq!((header.object, header.class), (object, nv_rs_core::rmapi::memory::CLASS_VIDEO));
+        assert_eq!(body, sent);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn legacy_vidmem_under_a_duplicated_parent_reaches_gsp_unchanged() {
+        use crate::rmapi_node as rm;
+        use nv_rs_core::rmapi::{escape, memory};
+
+        let _lock = rm::lock_test_engine_pool();
+        let _task = crate::gsp_route::CurrentTaskGuard::enter(4243, 0);
+        let (fixture, client, dev) = legacy_device_with_physicality();
+        let sub = 0x2081;
+        // SAFETY: the fixture owns the node and holds the engine pool lock.
+        assert_eq!(unsafe { rm::on_gsp_legacy_object_alloc(FORWARD_GPU, client, dev, sub, 0x2080, 0) }, Ok(true));
+        for (src, parent, copy) in [(dev, client, dev + 1), (sub, dev, sub + 1)] {
+            let mut dup = [0; DUP_OBJECT_PAYLOAD_BYTES];
+            for (off, v) in [(0, client), (4, parent), (8, copy), (12, client), (16, src)] {
+                idx::put_u32(&mut dup, off, v);
+            }
+            let reply = dup;
+            let (result, _) =
+                forward_with_reply((func::DUP_OBJECT, 0, &reply), escape::RM_DUP_OBJECT, &mut dup, &mut []);
+            assert_eq!(result, Some(NvStatus::OK));
+        }
+        for (parent, object, st) in [
+            (dev + 1, 0x4101, NvStatus::OK),
+            (sub + 1, 0x4102, NvStatus::OK),
+            (dev + 1, 0x4103, NvStatus::INVALID_ARGUMENT),
+            (0xdead, 0x4104, NvStatus::INVALID_ARGUMENT),
+        ] {
+            let (mut top, reply) = legacy_vidmem_blocks(client, parent, object, memory::PARAMS);
+            let mut params = [0; memory::PARAMS];
+            idx::put_u64(&mut params, 64, 0x10000);
+            let sent = params;
+            // SAFETY: the lookup borrows the fixture's node only until forwarding starts.
+            let target = unsafe { (*fixture.node).escape_target_gpu_id(escape::RM_ALLOC, &top, &params) };
+            assert_eq!(target, (parent != 0xdead).then_some(FORWARD_GPU));
+            let (result, mut ws) =
+                forward_with_reply((func::GSP_RM_ALLOC, st.0, &reply), escape::RM_ALLOC, &mut top, &mut params);
+            assert_eq!(result, Some(st), "parent {parent:#x}");
+            assert_eq!(idx::u32(&top, 40), st.0);
+            assert_eq!(params, [0x5a; memory::PARAMS]);
+            check_legacy_vidmem_command(&mut ws, client, parent, object, &sent);
+        }
     }
 
     /// `NVOS46_PARAMETERS` and the RPC's `NVOS46_PARAMETERS_v03_00` differ after `flags`: 0x28 is `kindOverride` in
