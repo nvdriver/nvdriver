@@ -116,7 +116,7 @@ class ProcfsParams(unittest.TestCase):
         self.assertIn("*mode = nv_rs_device_file_initial_mode();", rmapi_src)
         self.assertIn("node->misc.mode = nv_rs_device_file_initial_mode();", rmapi_src)
         self.assertIn("nv_rs_rmapi_device.mode = nv_rs_device_file_initial_mode();", rmapi_src)
-        self.assertIn("EXPORT_SYMBOL_GPL(nv_rs_device_file_initial_mode);", rmapi_src)
+        self.assertIn("EXPORT_SYMBOL(nv_rs_device_file_initial_mode);", rmapi_src)
         self.assertIn("nv_rs_uvm_device.mode = nv_rs_device_file_initial_mode();", uvm_src)
         self.assertIn("nv_rs_modeset_misc.mode = devnode_mode;", modeset_src)
         self.assertIn("nv_rs_modeset_compat_misc.mode = devnode_mode;", modeset_src)
