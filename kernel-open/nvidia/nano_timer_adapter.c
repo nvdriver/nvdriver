@@ -2,8 +2,6 @@
 /* Linux primitives only. Callback data and GPU/module lifetime belong to Rust. */
 #include <linux/slab.h>
 #include <linux/errno.h>
-#include <linux/hrtimer.h>
-#include <linux/ktime.h>
 #include <linux/timer.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
@@ -12,7 +10,6 @@
 #include "clock_store_adapter.h"
 #include "nano_timer_adapter.h"
 struct nv_rs_nano_timer {
-    struct hrtimer timer;
     struct timer_list jiffy_timer;
     bool jiffy;
     struct mutex stop_lock;
@@ -35,14 +32,6 @@ void *nv_rs_nano_payload_alloc(size_t bytes)
     return kzalloc(bytes,GFP_KERNEL);
 }
 void nv_rs_nano_payload_free(void *payload) { kfree(payload); }
-static enum hrtimer_restart fire(struct hrtimer *timer)
-{
-    struct nv_rs_nano_timer *owner=container_of(timer,struct nv_rs_nano_timer,timer);
-    /* No state lock is held through client code. cancel/destroy joins this
-     * callback before payload ownership can be returned to Rust. */
-    owner->callback(owner->payload);
-    return HRTIMER_NORESTART;
-}
 static void fire_jiffy(struct timer_list *timer)
 {
     /* Match stock 580.178.04 common/inc/nv-timer.h: container_of works on all kernel versions. */
@@ -63,12 +52,7 @@ static int create(nv_rs_nano_callback callback,void *payload,
     spin_lock_init(&owner->state_lock);
     owner->callback=callback;owner->payload=payload;
     owner->jiffy=jiffy;
-    if(jiffy)timer_setup(&owner->jiffy_timer,fire_jiffy,0);
-#if defined(NV_RS_HAVE_HRTIMER_SETUP) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
-    else hrtimer_setup(&owner->timer,fire,CLOCK_MONOTONIC,HRTIMER_MODE_REL);
-#else
-    else {hrtimer_init(&owner->timer,CLOCK_MONOTONIC,HRTIMER_MODE_REL);owner->timer.function=fire;}
-#endif
+    timer_setup(&owner->jiffy_timer,fire_jiffy,0);
     *out=owner;return 0;
 }
 int nv_rs_nano_create(nv_rs_nano_callback callback,void *payload,struct nv_rs_nano_timer **out)
@@ -78,16 +62,24 @@ int nv_rs_nano_create_jiffy(nv_rs_nano_callback callback,void *payload,struct nv
 int nv_rs_nano_start(struct nv_rs_nano_timer *owner,u64 ns)
 {
     unsigned long flags;
+    unsigned long delta;
     if (!owner) return -EINVAL;
     spin_lock_irqsave(&owner->state_lock,flags);
     if (owner->closed || owner->stopping) {
         spin_unlock_irqrestore(&owner->state_lock,flags);return -EBUSY;
     }
-    /* Closed580 selects jiffies: truncate quotient to u32 BEFORE converting.
-     * The separate hrtimer primitive clamps u64 ns to KTIME_MAX so values
-     * with bit 63 set cannot wrap into a negative ktime_t. */
-    if(owner->jiffy)mod_timer(&owner->jiffy_timer,jiffies+usecs_to_jiffies((u32)(ns/1000)));
-    else hrtimer_start(&owner->timer,ns_to_ktime(min_t(u64,ns,(u64)KTIME_MAX)),HRTIMER_MODE_REL);
+    /* Non-GPL timer_list backend (hrtimer_* are EXPORT_SYMBOL_GPL).
+     * Closed580 jiffy mode truncates ns/1000 to u32 before usecs_to_jiffies;
+     * nano mode clamps u64 ns to nsecs_to_jiffies64 with a 1-jiffy floor for ns > 0. */
+    if (owner->jiffy) {
+        delta = usecs_to_jiffies((u32)(ns / 1000));
+    } else {
+        u64 j = nsecs_to_jiffies64(min_t(u64, ns, (u64)S64_MAX));
+        if (ns > 0 && j == 0)
+            j = 1;
+        delta = j > (u64)MAX_JIFFY_OFFSET ? (unsigned long)MAX_JIFFY_OFFSET : (unsigned long)j;
+    }
+    mod_timer(&owner->jiffy_timer, jiffies + delta);
     spin_unlock_irqrestore(&owner->state_lock,flags);return 0;
 }
 int nv_rs_nano_cancel(struct nv_rs_nano_timer *owner,u32 *was_active)
@@ -104,7 +96,7 @@ int nv_rs_nano_cancel(struct nv_rs_nano_timer *owner,u32 *was_active)
     }
     owner->stopping=true;
     spin_unlock_irqrestore(&owner->state_lock,flags);
-    active=owner->jiffy?nv_rs_timer_delete_sync(&owner->jiffy_timer):hrtimer_cancel(&owner->timer);
+    active=nv_rs_timer_delete_sync(&owner->jiffy_timer);
     spin_lock_irqsave(&owner->state_lock,flags);
     owner->stopping=false;
     spin_unlock_irqrestore(&owner->state_lock,flags);
@@ -122,7 +114,7 @@ int nv_rs_nano_destroy(struct nv_rs_nano_timer *owner)
     spin_lock_irqsave(&owner->state_lock,flags);
     owner->closed=true;owner->stopping=true;
     spin_unlock_irqrestore(&owner->state_lock,flags);
-    if(owner->jiffy)nv_rs_timer_delete_sync(&owner->jiffy_timer);else hrtimer_cancel(&owner->timer);
+    nv_rs_timer_delete_sync(&owner->jiffy_timer);
     mutex_unlock(&owner->stop_lock);
     kfree(owner);return 0;
 }

@@ -2,10 +2,11 @@
 #include <linux/jiffies.h>
 #include <linux/time64.h>
 #include <linux/ktime.h>
+#include "nv_rs_nongpl.h"
 #include "clock_adapter.h"
 u64 nv_rs_clock_monotonic_ns(void)
 {
-    return ktime_get_ns();
+    return nv_rs_ktime_raw_ns();
 }
 u64 nv_rs_clock_tick_resolution_ns(void)
 {

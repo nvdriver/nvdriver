@@ -18,9 +18,9 @@
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
-#include <linux/utsname.h>
+#include <generated/utsrelease.h>
 #include <linux/version.h>
-#include <linux/vgaarb.h>
+#include "nv_rs_nongpl.h"
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 #include <asm/video.h>
 #endif
@@ -243,7 +243,7 @@ bool nv_rs_firmware_installed(const u8 *name)
         ".xz",
 #endif
     };
-    const char *release = init_utsname()->release;
+    const char *release = UTS_RELEASE;
     char *full, *custom;
     struct path root = {};
     bool found = false;
@@ -656,7 +656,7 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
         nv_rs_ga10x_upstream_ports(pdev, rp, out);
         if (rp) {
 #ifdef PCI_EXT_CAP_ID_L1SS
-            int l1ss = pci_find_ext_capability(rp, PCI_EXT_CAP_ID_L1SS);
+            int l1ss = nv_rs_pci_find_ext_capability(rp, PCI_EXT_CAP_ID_L1SS);
             if (l1ss > 0) {
                 u32 l1ss_ctl1 = 0;
                 if (pci_read_config_dword(rp, l1ss + PCI_L1SS_CTL1, &l1ss_ctl1) == 0)
@@ -735,8 +735,7 @@ static bool nv_rs_ga10x_is_primary(struct pci_dev *pdev)
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
     return video_is_primary_device(&pdev->dev);
 #else
-    /* before 6.9 (asm/video.h): the VGA arbiter's default device (NULL without CONFIG_VGA_ARB) */
-    return vga_default_device() == pdev;
+    return nv_rs_pci_is_boot_vga(pdev);
 #endif
 }
 
@@ -976,13 +975,13 @@ u64 nv_rs_os_cpu_clock(u32 which)
 {
     switch (which) {
     case 1:
-        return ktime_get_real_ns() / 1000;
+        return nv_rs_ktime_real_ns() / 1000;
 #ifdef CONFIG_X86
     case 2:
         return rdtsc_ordered();
 #endif
     case 3:
-        return ktime_get_raw_ns();
+        return nv_rs_ktime_raw_ns();
     default:
         return 0;
     }

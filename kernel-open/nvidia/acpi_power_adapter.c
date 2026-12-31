@@ -12,6 +12,7 @@
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
 #include "acpi_power_adapter.h"
+#include "nv_rs_nongpl.h"
 #include "nv_rs_pci_id.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
@@ -116,7 +117,7 @@ static atomic_t nvpcf_present = ATOMIC_INIT(0);
 static atomic_t nvpcf_event_count = ATOMIC_INIT(0);
 
 static void nv_rs_acpi_psr_work_fn(struct work_struct *work);
-static DECLARE_WORK(psr_work, nv_rs_acpi_psr_work_fn);
+static DECLARE_DELAYED_WORK(psr_work, nv_rs_acpi_psr_work_fn);
 static void nv_rs_acpi_psr_retry_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(psr_retry_work, nv_rs_acpi_psr_retry_fn);
 
@@ -320,7 +321,7 @@ static void nv_rs_acpi_dev_notify(acpi_handle handle, u32 event_type, void *data
         slot->pending_aux = (int)(event_type - NV_RS_ACPI_NOTIFY_POWER_LEVEL_D1);
         slot->dnot_retries = 0;
         spin_unlock_irqrestore(&slot->dnot_lock, flags);
-        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work, 0);
+        nv_rs_mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work, 0);
     }
 }
 
@@ -520,8 +521,8 @@ static void nv_rs_acpi_psr_work_fn(struct work_struct *work)
     /* Some firmware notifies before _PSR reflects the new source. Recheck even
      * when the first read succeeded and matched the last delivered value. */
     if (!atomic_read(&psr_exiting))
-        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work,
-                         msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
+        nv_rs_mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work,
+                               msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
 }
 
 static void nv_rs_acpi_psr_retry_fn(struct work_struct *work)
@@ -539,7 +540,7 @@ static void nv_rs_acpi_psr_notify(acpi_handle handle, u32 event_type, void *data
         return;
     if (event_type == NV_RS_ACPI_POWER_SOURCE_CHANGE ||
         event_type == NV_RS_ACPI_POWER_SOURCE_BUS_CHANGE) {
-        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_work);
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_work, 0);
     }
 }
 
@@ -646,7 +647,7 @@ void nv_rs_acpi_power_exit(void)
                                    nv_rs_acpi_psr_notify);
         WRITE_ONCE(psr_handler_installed, false);
     }
-    cancel_work_sync(&psr_work);
+    cancel_delayed_work_sync(&psr_work);
     cancel_delayed_work_sync(&psr_retry_work);
     WRITE_ONCE(psr_device_handle, NULL);
 }
@@ -744,9 +745,7 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
         acpi_remove_notify_handler(handle, ACPI_DEVICE_NOTIFY, nv_rs_acpi_dev_notify);
 
     cancel_delayed_work_sync(&slot->dnot_work);
-    flush_work(&psr_work);
-    /* Join a running sample without expiring the timer for GPUs still bound. */
-    flush_work(&psr_retry_work.work);
+    flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ);
 
     mutex_lock(&acpi_slots_lock);
     slot->pdev = NULL;
