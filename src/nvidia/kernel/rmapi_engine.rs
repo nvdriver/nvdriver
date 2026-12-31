@@ -10186,10 +10186,17 @@ impl LiveEngine {
                 return false;
             }
             let fecs_cleared = self.write32(0x40_9b00, cur_ctx & 0x7fff_ffff).is_ok();
-            // Never run the force-all PGRAPH clear while capture is vetoed: it would erase the
+            // Never run the PGRAPH clear while capture is vetoed: it would erase the
             // uncaptured exception evidence the veto preserves. Report recovery as failed.
-            let pgraph_cleared =
-                !self.rc_shared_gr_capture_vetoed && self.rc_clear_pgraph_exceptions();
+            // A sole client may clear everything. On shared GR0 only the asserted exception
+            // sources are cleared, so another channel's pending exception is not broadcast-erased.
+            let pgraph_cleared = !self.rc_shared_gr_capture_vetoed
+                && if allow_shared_gr_reset {
+                    self.rc_clear_pgraph_exceptions()
+                } else {
+                    self.rc_clear_pgraph_exceptions_into(false, 0, &|_| false, None)
+                        == PgraphClearStatus::Cleared
+                };
             let rl_ok = self.finish_pascal_rc_runlist(0, orig_disabled);
             return fecs_cleared && pgraph_cleared && rl_ok;
         }
