@@ -713,9 +713,13 @@ fn place(vram_bytes: u64, rom: impl FnMut(u64) -> Option<u32>) -> Result<Layout,
     let unreadable = (Prepare::RetiredPages, -5);
     let bytes = match gp100_inforom::read_pbl_checked_presence(rom, object) {
         gp100_inforom::BlockFsPblRead::FoundClean(bytes) => bytes,
-        gp100_inforom::BlockFsPblRead::AbsentInArea => return Ok(layout),
+        // Every outcome without a readable list is refused, including the
+        // confirmed-absent area: the layout has no retirement list to work
+        // from, and whether the memory is good would only show after the
+        // region is protected (SD-262).
         gp100_inforom::BlockFsPblRead::FoundFallback(_)
         | gp100_inforom::BlockFsPblRead::NotPresent
+        | gp100_inforom::BlockFsPblRead::AbsentInArea
         | gp100_inforom::BlockFsPblRead::Failed => return Err(unreadable),
     };
     let object = object.get(..bytes).ok_or(unreadable)?;
