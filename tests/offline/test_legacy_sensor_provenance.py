@@ -34,7 +34,7 @@ class LegacySensorProvenanceTests(unittest.TestCase):
     def test_hwmon_adapter(self):
         fixture = ROOT / "tests/hwmon-mock"
         run_c_harness("hwmon", (fixture / "fixture.c").read_text(),
-                      ("-std=gnu11", "-O2", "-I", str(fixture)))
+                      ("-std=gnu11", "-O2", "-DNV_RS_GPL_HWMON", "-I", str(fixture)))
 
 
 if __name__ == "__main__":
