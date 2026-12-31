@@ -1064,10 +1064,11 @@ pub const PFIFO_SCHED_ERROR_RL_REQ_TIMEOUT: u32 = 0x0c;
 /// clears on each IRQ pass and can re-assert across passes when GR/runlist state is wedged.
 pub const PFIFO_SCHED_ERROR_NEW_RUNLIST: u32 = 0x0d;
 /// Consecutive IRQ passes observing the same repeating `SCHED_ERROR` (`0x0c`/`0x0d`)
-/// before escalating once to Xid 8 RC recovery.
+/// before escalating once to Xid 8 RC recovery (stock divergence SD-5148).
 pub const PFIFO_REPEAT_SCHED_ERR_RC_THRESHOLD: u8 = 4;
 /// Consecutive IRQ passes observing the same repeating `SCHED_ERROR` (`0x0c`/`0x0d`)
-/// before quarantining `PMC_BIT_PFIFO` out of `active_mask` while keeping other sources armed.
+/// before quarantining `PMC_BIT_PFIFO` out of `active_mask` while keeping other sources armed
+/// (stock divergence SD-5148).
 pub const PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD: u8 = 16;
 const SCHED_ERR_RC_SENT_BIT: u8 = 0x80;
 const SCHED_ERR_QUARANTINED_BIT: u8 = 0x40;
@@ -1900,6 +1901,17 @@ impl StormGuardedServicer {
         self.pfifo_sched_err_quarantined = false;
     }
 
+    /// Copies the 4-field repeating `PFIFO_INTR_SCHED_ERROR` state
+    /// (`pfifo_last_sched_err`, `pfifo_sched_err_streak`, `pfifo_sched_err_rc_sent`,
+    /// `pfifo_sched_err_quarantined`) from `src` across servicer refresh/retry paths.
+    #[inline]
+    pub fn copy_pfifo_sched_err_state_from(&mut self, src: &Self) {
+        self.pfifo_last_sched_err = src.pfifo_last_sched_err;
+        self.pfifo_sched_err_streak = src.pfifo_sched_err_streak;
+        self.pfifo_sched_err_rc_sent = src.pfifo_sched_err_rc_sent;
+        self.pfifo_sched_err_quarantined = src.pfifo_sched_err_quarantined;
+    }
+
     fn record_pfifo_ctxsw_timeout(
         current_ctx: u32,
         outcome: &mut ServiceOutcome,
@@ -1960,6 +1972,7 @@ impl StormGuardedServicer {
                 .min(SCHED_ERR_STREAK_MASK);
             outcome.pfifo_sched_err_counted = true;
         }
+        // stock divergence SD-5148: escalate repeating 0x0c/0x0d once to Xid 8 at streak 4.
         if self.pfifo_sched_err_streak >= PFIFO_REPEAT_SCHED_ERR_RC_THRESHOLD
             && !self.pfifo_sched_err_rc_sent
             && sink.can_accept()
@@ -2749,12 +2762,13 @@ impl StormGuardedServicer {
         if let Some(e) = recheck_pfifo_err {
             return Err(e);
         }
-        // Cross-IRQ repeating SCHED_ERROR quarantine: once a repeating error counted on
-        // this logical IRQ reaches streak 16 (and no unserviced PBDMA/SCHED fault is
-        // deferred waiting on sink capacity), quarantine ONLY `PMC_BIT_PFIFO` so
-        // independent sources (`PMC_BIT_PGRAPH`, `PMC_BIT_HUB`) stay armed. Requiring
-        // `outcome.pfifo_sched_err_counted` ensures a quiet pass or recovery probe with
-        // a carried streak >= 16 does not quarantine PFIFO without a new repeating error.
+        // stock divergence SD-5148: cross-IRQ repeating SCHED_ERROR quarantine once a
+        // repeating error counted on this logical IRQ reaches streak 16 (and no unserviced
+        // PBDMA/SCHED fault is deferred waiting on sink capacity), quarantining ONLY
+        // `PMC_BIT_PFIFO` so independent sources (`PMC_BIT_PGRAPH`, `PMC_BIT_HUB`) stay
+        // armed. Requiring `outcome.pfifo_sched_err_counted` ensures a quiet pass or
+        // recovery probe with a carried streak >= 16 does not quarantine PFIFO without a
+        // new repeating error.
         if (self.active_mask & PMC_BIT_PFIFO) != 0
             && !pfifo_deferred_for_batch
             && outcome.pfifo_sched_err_counted
