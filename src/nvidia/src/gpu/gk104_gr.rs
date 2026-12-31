@@ -634,6 +634,8 @@ pub struct GoldenContextError {
 struct GoldenProgress {
     /// FECS may have made the scratch channel current, so it must be retired on failure.
     bound: bool,
+    /// FECS acknowledged the scratch bind through the mailbox.
+    bind_confirmed: bool,
     /// HALT value that was read and cleared, written back on failure.
     halt: Option<u32>,
 }
@@ -715,8 +717,10 @@ pub fn generate_golden_context<I: Io>(
             io.write32(FE_CTXSW_HALT_REG, halt);
         }
         // FECS may have made the scratch channel current before the failure: retire it
-        // via the GK104 `hubgk104` unload path and report if retirement is unconfirmed.
-        let unload_failed = progress.bound && !retire_scratch_context(io);
+        // via the GK104 `hubgk104` unload path and report if retirement is unconfirmed
+        // (including when the initial bind was never acknowledged by FECS).
+        let retired = progress.bound && retire_scratch_context(io);
+        let unload_failed = progress.bound && !(progress.bind_confirmed && retired);
         return Err(GoldenContextError {
             status,
             unload_failed,
@@ -756,6 +760,7 @@ fn golden_context_steps<I: Io>(
     progress.bound = true;
     io.write32(FECS_METHOD_PUSH, 1);
     poll_mask_eq(io, FECS_MAILBOX0, 0x8000_0000, 0x8000_0000, 200_000)?;
+    progress.bind_confirmed = true;
 
     // 3. Populate golden context state (`gf100_grctx_generate_main`).
     io.write32(0x00_0260, 0);
@@ -1214,6 +1219,26 @@ mod tests {
         assert_eq!(err.status, INVALID_STATE);
         assert!(err.unload_failed);
         assert!(io.unloaded);
+    }
+
+    #[test]
+    fn bind_timeout_with_clear_cur_ctx_reports_unload_failed() {
+        let mut io = MockBar0::new();
+        let mut topo = Gk104GrTopology::empty();
+        init_pgraph_and_fecs(&mut io, 0x10_0000, &mut topo).expect("init_pgraph_and_fecs");
+        io.mailbox_override = Some(0);
+        io.cur_ctx_override = Some(0);
+        let err = generate_golden_context(
+            &mut io,
+            &topo,
+            0x20_0000,
+            0x1_0000_6000,
+            0x1_0020_0000,
+            0x1_0100_0000,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, TIMEOUT);
+        assert!(err.unload_failed);
     }
 
     #[test]
