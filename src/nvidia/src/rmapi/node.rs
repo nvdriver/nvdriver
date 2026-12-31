@@ -1409,6 +1409,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         })
     }
 
+    /// Candidate userspace table for an R620+ caller issuing v1 `MSENC_GET_CAPS` (`0x0080_1b01`)
+    /// against an R580 GSP-RM backend, where the caller's `NV0080_CTRL_MSENC_CAPS_TBL_SIZE`
+    /// exceeds R580's five-byte table. The adapter checks `userspace_from_r620_for` under the
+    /// node lock; R580 callers stay bounded to five bytes in [`Self::nested_plan`].
+    pub fn msenc_caps_v1_r620_nested(top: &[u8], params: &[u8]) -> Option<Nested> {
+        if !Self::r580_caps_v1_header(top)
+            || word(top, 8) != crate::rmapi::gpu::CMD_MSENC_GET_CAPS
+            || params.len() != 16
+        {
+            return None;
+        }
+        let len = word(params, 0);
+        let ptr = quad(params, 8);
+        // Only the six-byte R620+ table is copied. Other sizes keep the native error ordering.
+        (len == 6 && ptr != 0).then_some(Nested {
+            input: ptr,
+            output: ptr,
+            len: len as usize,
+        })
+    }
+
     /// Whether the adapter copies the parameter block of the request `top` (escape `escape`) back out.
     /// A control that failed keeps the caller's bytes unless its method is exported with
     /// `RMCTRL_FLAGS_COPYOUT_ON_ERROR`: `serverControlApiCopyOut` (620.85.02 `control.c:314-318`) marks the
