@@ -1,5 +1,5 @@
-#ifdef KBUILD_MODNAME
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
+#ifdef KBUILD_MODNAME
 /* Linux allocation/ordered deferred execution only. RM thread/GPU lock policy
  * and event eligibility/list/callback semantics belong to the Rust owner.
  * Uses a non-GPL kthread ordered FIFO worker (alloc_ordered_workqueue is
@@ -186,7 +186,6 @@ int nv_rs_event_work_close(struct nv_rs_event_work *owner)
 }
 
 #else
-// SPDX-License-Identifier: MIT
 /* Linux allocation/ordered deferred execution only. RM thread/GPU lock policy
  * and event eligibility/list/callback semantics belong to the Rust owner. */
 #include <linux/slab.h>

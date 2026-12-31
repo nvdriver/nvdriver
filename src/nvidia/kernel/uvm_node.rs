@@ -583,7 +583,7 @@ struct SysmemPageTree {
     /// True after one or more `map_channel_resource` PTE writes until the batched
     /// `flush_channel_resources` (or another confirmed full-tree TLB invalidate) succeeds.
     channel_tlb_dirty: bool,
-    /// [`evict_mapped_one`] left its channels stopped with uncertain entries: another move would start them.
+    /// [`commit_move`] left its channels stopped with uncertain entries: another move would start them.
     move_uncertain: bool,
     /// Quarantine detached the RM/GSP-RM page directory (`UNSET` confirmed): require a confirmed
     /// `set_page_directory` rebind (or VA space replacement) even after TLB invalidation succeeds.
@@ -5208,8 +5208,17 @@ fn map_peer_bar1(
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry; a page
 /// that could not be unmapped quarantines the tree ([`SysmemPageTree::clear_channel_range`]).
 #[inline(never)]
-fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+fn map_global_ctx_buffers_with_flags(
+    tree: &mut SysmemPageTree,
+    globals: &[(u64, u64, u64); 3],
+    privileged: bool,
+) -> bool {
     let v1 = tree.v1;
+    let priv_flag = if v1 {
+        0
+    } else {
+        mmu_v2::pte_privilege_flag(privileged)
+    };
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;
@@ -5224,6 +5233,7 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
                     true,
                     mmu_v2::PTE_KIND_PITCH,
                 )
+                .map(|raw| raw | priv_flag)
             }) {
                 tree.clear_channel_range(va, mapped * PAGE_4K);
                 for &(prev_va, prev_phys, prev_size) in &globals[..buf_idx] {
@@ -5236,6 +5246,11 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
         }
     }
     true
+}
+
+#[cfg(test)]
+fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+    map_global_ctx_buffers_with_flags(tree, globals, false)
 }
 
 fn alloc_tree(
@@ -6970,8 +6985,14 @@ impl Backend for KernelUvmBackend {
             // promoting the channel context so OOM leaves channel state untouched and
             // fails the current bind while preserving retry on a later bind.
             if !resources.is_empty() && !tree.globals_mapped {
-                let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-                if !map_global_ctx_buffers(tree, &globals) {
+                // SAFETY: UVM channel bind holds `nv_rs_rmapi_node_lock`.
+                let (globals, privileged) = unsafe {
+                    (
+                        rmapi_node::global_ctx_buffers_phys(gpu_id),
+                        rmapi_node::gpu_global_ctx_privileged(gpu_id),
+                    )
+                };
+                if !map_global_ctx_buffers_with_flags(tree, &globals, privileged) {
                     tree.flush_rollback_tlb();
                     return Ok(status::NO_MEMORY);
                 }
@@ -10647,46 +10668,6 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mm_shutdown(file: *mut UvmFile) {
     }
 }
 
-/// Moves the oldest mapped memory of another program than that of `short` to system pages: the bytes moved. Stock
-/// divergence SD-243: stock never moves external mappings.
-///
-/// # Safety
-/// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn evict_mapped_one(short: nv_rs_core::rmapi::gpu::Shortfall) -> Option<u64> {
-    unsafe {
-        with_rmapi_lock(|| move_mapped_one(short.gpu, |pins, locate| rmapi_node::move_mapped(short, pins, locate)))
-    }
-}
-
-/// After this many bytes the rest waits for the next second: a move holds the locks of every RM and UVM call. The last
-/// object may exceed it.
-#[cfg(not(nv_rs_edu_guest))]
-const MAPPED_RETURN_MAX: u64 = 256 << 20;
-
-/// Moves mapped memory of programs in use that [`evict_mapped_one`] took, or `gtt_evict` before it was mapped, back to
-/// video memory where some is free. Nothing else moves for it, and only idle programs lose memory: two
-/// programs in use take none from each other.
-/// Stock divergence SD-243.
-///
-/// # Safety
-/// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn return_mapped(gpu: u32) {
-    unsafe {
-        with_rmapi_lock(|| {
-            let mut returned = 0u64;
-            while returned < MAPPED_RETURN_MAX {
-                let step = |pins: &mut rmapi_node::MappedPins, locate: &dyn Fn(&[u32]) -> Option<u64>| rmapi_node::return_mapped(gpu, pins, locate);
-                let Some(bytes) = move_mapped_one(gpu, step) else {
-                    break;
-                };
-                returned = returned.saturating_add(bytes);
-            }
-        })
-    }
-}
-
 /// The open file and the RM VA space of the GPU VA space whose mappings hold all of `pins`.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn space_of_pins(gpu: u32, pins: &[u32]) -> Option<(*mut UvmFile, u64)> {
@@ -10719,25 +10700,30 @@ pub(crate) unsafe fn with_space_of_pins<T>(gpu: u32, f: impl FnOnce(&dyn Fn(&[u3
     unsafe { with_rmapi_lock(|| f(&|pins| space_of_pins(gpu, pins).map(|(_, space)| space))) }
 }
 
-/// One move that `step` begins, with the page table entries. The bytes moved; `None`: no memory to move, or it failed.
+/// Ends the move whose last part is copied, with the page table entries. The bytes moved; `None`: it failed. Stock
+/// divergence SD-243: stock never moves external mappings.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-unsafe fn move_mapped_one(
-    gpu: u32,
-    step: impl FnOnce(
-        &mut rmapi_node::MappedPins,
-        &dyn Fn(&[u32]) -> Option<u64>,
-    ) -> Option<nv_rs_core::rmapi::gpu::MappedMove>,
-) -> Option<u64> {
+pub(crate) unsafe fn commit_move(gpu: u32, pins: &rmapi_node::MappedPins) -> Option<u64> {
+    // SAFETY: both locks are held, as this function's contract says.
+    unsafe { with_rmapi_lock(|| commit_move_locked(gpu, pins)) }
+}
+
+/// [`commit_move`] under [`with_rmapi_lock`].
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn commit_move_locked(gpu: u32, pins: &rmapi_node::MappedPins) -> Option<u64> {
+    // SAFETY: the caller holds both locks, which guard the node, the trees and their files.
     unsafe {
-        let mut pins = rmapi_node::MappedPins::default();
         let locate = |pins: &[u32]| space_of_pins(gpu, pins).map(|(_, space)| space);
-        let moved = step(&mut pins, &locate)?;
+        let moved = rmapi_node::commit_move(gpu, pins, &locate)?;
         // The channels are stopped. Every path to `finish_mapped` has the entries point to the current backing.
         let (done, settled) = if pins.as_slice().is_empty() {
-            rmapi_node::rewrite_rm_mapped(&moved, &pins)
+            rmapi_node::rewrite_rm_mapped(&moved, pins)
         } else {
-            remap_uvm_mapped(gpu, &moved, &pins)
+            remap_uvm_mapped(gpu, &moved, pins)
         };
         if settled {
             rmapi_node::finish_mapped(&moved);
@@ -23338,28 +23324,36 @@ mod tests {
         });
         {
             let t = find_tree_mut(TOKEN).unwrap();
-            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
-            let (p0, i0) = t.pde0_of(chan_va).unwrap();
-            let sp = t.find_child(p0, i0).unwrap();
-            for &(gva, gphys, gsize) in &globals {
-                let start_ip = ((gva - chan_va) / PAGE_4K) as u32;
-                for i in 0..(gsize / PAGE_4K) {
-                    assert_eq!(
-                        t.read64(sp, (start_ip + i as u32) * 8).unwrap(),
-                        mmu_v2::make_pte_4k_kind(
-                            gphys + i * PAGE_4K,
-                            true,
-                            Protection::ReadWriteAtomic,
-                            true,
-                            mmu_v2::PTE_KIND_PITCH,
-                        )
-                    );
+            let assert_global_ptes = |t: &SysmemPageTree, priv_flag: u64| {
+                let (p0, i0) = t.pde0_of(chan_va).unwrap();
+                let sp = t.find_child(p0, i0).unwrap();
+                for &(gva, gphys, gsize) in &globals {
+                    let start_ip = ((gva - chan_va) / PAGE_4K) as u32;
+                    for i in 0..(gsize / PAGE_4K) {
+                        assert_eq!(
+                            t.read64(sp, (start_ip + i as u32) * 8).unwrap(),
+                            mmu_v2::make_pte_4k_kind(
+                                gphys + i * PAGE_4K,
+                                true,
+                                Protection::ReadWriteAtomic,
+                                true,
+                                mmu_v2::PTE_KIND_PITCH,
+                            ) | priv_flag
+                        );
+                    }
                 }
-            }
+            };
+            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
+            assert_global_ptes(t, 0);
+            // Privileged mode sets `PTE_PRIVILEGE_TRUE` on every mapped global-buffer PTE.
+            assert!(locked(|| map_global_ctx_buffers_with_flags(t, &globals, true)));
+            assert_global_ptes(t, mmu_v2::PTE_PRIVILEGE_TRUE);
+            // Restore unprivileged control mappings for subsequent assertions.
+            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
         }
         fake_vid_mem::with(|f| {
             assert_eq!(f.scalar_writes, 0);
-            assert_eq!(f.batch_writes, 3);
+            assert_eq!(f.batch_writes, 9);
         });
 
         // 3. semaphore_pool_map_user (32 pages) -> 1 write64_batch; unmap -> 1 zero64_batch.
