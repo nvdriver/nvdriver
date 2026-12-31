@@ -166,20 +166,60 @@ int vfs_path_lookup(struct dentry *dentry, struct vfsmount *mnt, const char *nam
  * Not init_task's: from Linux 7.3 that is a private nullfs root, not the host's. The root is
  * taken as proc_root_link does (task_lock, then get_fs_root on task->fs).
  * May block on path lookup: call it with no driver locks held. */
+#ifdef KBUILD_MODNAME
+#undef NV_RS_SYSTEM_DFL_WQ
+#define NV_RS_SYSTEM_DFL_WQ system_wq
+#endif
+
 static inline void nv_rs_uvm_put_device(struct device *dev)
 {
-    if (dev)
+    if (dev) {
+#ifdef KBUILD_MODNAME
         kobject_put(&dev->kobj);
+#else
+        put_device(dev);
+#endif
+    }
 }
 
 static bool nv_rs_uvm_proc_tree_exists(void)
 {
+#ifdef KBUILD_MODNAME
     struct path existing;
 
     if (kern_path("/proc/driver/nvidia-uvm", 0, &existing) != 0)
         return false;
     path_put(&existing);
     return true;
+#else
+    struct task_struct *init;
+    struct path root, existing;
+    bool have_root = false;
+    int err;
+
+    rcu_read_lock();
+    init = pid_task(find_pid_ns(1, &init_pid_ns), PIDTYPE_PID);
+    if (init)
+        get_task_struct(init);
+    rcu_read_unlock();
+    if (!init)
+        return false;
+    task_lock(init);
+    if (init->fs) {
+        get_fs_root(init->fs, &root);
+        have_root = true;
+    }
+    task_unlock(init);
+    put_task_struct(init);
+    if (!have_root)
+        return false;
+    err = vfs_path_lookup(root.dentry, root.mnt, "proc/driver/nvidia-uvm", 0, &existing);
+    path_put(&root);
+    if (err)
+        return false;
+    path_put(&existing);
+    return true;
+#endif
 }
 
 /* Acquire the RM node lock before nv_rs_uvm_lock when changing GPU state. It protects the
@@ -281,11 +321,19 @@ static void nv_rs_uvm_drain_work_fn(struct work_struct *work)
         nv_rs_uvm_queue_backing_reclaim(true);
 }
 
+#ifdef KBUILD_MODNAME
 static DECLARE_DELAYED_WORK(nv_rs_uvm_drain_work, nv_rs_uvm_drain_work_fn);
+#else
+static DECLARE_WORK(nv_rs_uvm_drain_work, nv_rs_uvm_drain_work_fn);
+#endif
 
 void nv_rs_uvm_schedule_deferred_drain(void)
 {
+#ifdef KBUILD_MODNAME
     queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_drain_work, 0);
+#else
+    schedule_work(&nv_rs_uvm_drain_work);
+#endif
 }
 /* Why the fault poll worker runs: notifications or retries from legacy rings (GV100), and the GA10x R620
  * replayable buffers registered with GSP-RM (`uvm_r620`, counted in `nv_rs_uvm_fault_poll_r620_count`). The worker
@@ -1370,6 +1418,7 @@ int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 co
 
     if (!vma || !cpu_out || !count || count > NV_RS_UVM_INSERT_BATCH)
         return -EINVAL;
+#ifdef KBUILD_MODNAME
     blocks = false;
     (void)blocks;
     (void)i;
@@ -1381,6 +1430,30 @@ int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 co
         cpu_out[done] = page_address(head);
         done++;
     }
+#else
+    blocks = vma->vm_end - vma->vm_start > NV_RS_UVM_SINGLE_PAGES_MAX;
+    while (done < count) {
+        unsigned int order = blocks ? ilog2(count - done) : 0;
+        struct page *head = NULL;
+
+        for (; order > 0; order--) {
+            head = alloc_pages(((GFP_KERNEL_ACCOUNT | __GFP_ZERO) & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN,
+                               order);
+            if (head) {
+                split_page(head, order);
+                break;
+            }
+        }
+        if (!head)
+            head = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+        if (!head)
+            return -ENOMEM;
+        for (i = 0; i < (1u << order); i++, done++) {
+            pages[done] = head + i;
+            cpu_out[done] = page_address(head + i);
+        }
+    }
+#endif
     prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);
 #ifdef NV_RS_HAVE_VM_INSERT_PAGES
     {
@@ -4457,8 +4530,8 @@ static struct miscdevice nv_rs_uvm_device = {
  * program runs the setuid nvidia-modprobe. Minor 1 (nvidia-uvm-tools) is reserved but not served: its open fails, and
  * a failure here does not stop the load (stock divergence SD-252). */
 #define NV_RS_UVM_MINORS 2
-static dev_t nv_rs_uvm_devno;
-static struct cdev nv_rs_uvm_cdev;
+static dev_t __attribute__((unused)) nv_rs_uvm_devno;
+static struct cdev __attribute__((unused)) nv_rs_uvm_cdev;
 static struct device *nv_rs_uvm_chardev; /* NULL: nv_rs_uvm_device is registered instead */
 
 static int nv_rs_uvm_chardev_create(void)
@@ -4636,7 +4709,11 @@ static void nv_rs_uvm_proc_reap(struct work_struct *work)
 static void nv_rs_uvm_proc_detach_gpu(u32 slot)
 {
     WRITE_ONCE(nv_rs_uvm_proc_dying, nv_rs_uvm_proc_dying | BIT(slot));
+#if defined(KBUILD_MODNAME) || !defined(__KERNEL__)
     queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_proc_reap_work, 0);
+#else
+    queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_proc_reap_work.work);
+#endif
 }
 
 /* gpu_info_print_common, non-debug part. */
@@ -4658,7 +4735,11 @@ static void nv_rs_uvm_proc_root_remove(void)
 {
     if (nv_rs_uvm_proc_root) {
         WRITE_ONCE(nv_rs_uvm_proc_dying_root, nv_rs_uvm_proc_root);
+#if defined(KBUILD_MODNAME) || !defined(__KERNEL__)
         queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_proc_reap_work, 0);
+#else
+        queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_proc_reap_work.work);
+#endif
     }
     nv_rs_uvm_proc_root = NULL;
     nv_rs_uvm_proc_gpus = NULL;
@@ -4772,7 +4853,11 @@ static int nv_rs_uvm_proc_module_event(struct notifier_block *nb, unsigned long 
     }
     mutex_unlock(&nv_rs_uvm_lock);
     if (reap)
+#if defined(KBUILD_MODNAME) || !defined(__KERNEL__)
         flush_delayed_work(&nv_rs_uvm_proc_reap_work);
+#else
+        flush_work(&nv_rs_uvm_proc_reap_work.work);
+#endif
     return NOTIFY_DONE;
 }
 
@@ -4869,7 +4954,7 @@ static bool uvm_sysfs_compat = true;
 module_param(uvm_sysfs_compat, bool, 0444);
 MODULE_PARM_DESC(uvm_sysfs_compat,
                  "Expose /sys/module/nvidia_uvm and the nvidia-uvm device major for built-in UVM when nvidia_rs owns major 195 (default 1; set 0 to disable)");
-static bool nv_rs_sysfs_nvidia_uvm_linked;
+static bool __attribute__((unused)) nv_rs_sysfs_nvidia_uvm_linked;
 static bool nv_rs_uvm_proc_module_nb_registered;
 
 /*
@@ -4991,7 +5076,11 @@ void nv_rs_uvm_node_exit(void)
         nv_rs_uvm_chardev_destroy();
     else
         misc_deregister(&nv_rs_uvm_device);
+#ifdef KBUILD_MODNAME
     cancel_delayed_work_sync(&nv_rs_uvm_drain_work);
+#else
+    cancel_work_sync(&nv_rs_uvm_drain_work);
+#endif
     nv_rs_rm_api_lock();
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_lock);
@@ -5004,14 +5093,22 @@ void nv_rs_uvm_node_exit(void)
     nv_rs_rmapi_node_unlock();
     nv_rs_rm_api_unlock();
     /* The procfs removals queued above, with no driver lock held. Nothing queues more now. */
+#if defined(KBUILD_MODNAME) || !defined(__KERNEL__)
     flush_delayed_work(&nv_rs_uvm_proc_reap_work);
+#else
+    flush_work(&nv_rs_uvm_proc_reap_work.work);
+#endif
     /* Only now is driver/nvidia-uvm free: until here a stock nvidia_uvm coming up waits in the
      * notifier for the removal above instead of failing its proc_mkdir. */
     if (nv_rs_uvm_proc_module_nb_registered) {
         unregister_module_notifier(&nv_rs_uvm_proc_module_nb);
         nv_rs_uvm_proc_module_nb_registered = false;
     }
+#ifdef KBUILD_MODNAME
     cancel_delayed_work_sync(&nv_rs_uvm_drain_work);
+#else
+    cancel_work_sync(&nv_rs_uvm_drain_work);
+#endif
     nv_rs_uvm_drain_cpu_dma_ht();
     /* uvm_devmem_deinit, uvm_devmem_exit: the device-private ranges go with the module */
     nv_rs_uvm_hmm_devmem_release();

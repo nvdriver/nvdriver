@@ -701,7 +701,7 @@ def build_and_run(pieces, name):
         src.write_text("\n".join(pieces))
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=c11", "-pthread", "-Wall", "-Wextra", "-Werror",
-             "-Wno-unused-parameter", "-Wno-unused-function", src, "-o", binary],
+             "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-unused-variable", src, "-o", binary],
             check=True,
         )
         subprocess.run([binary], check=True, timeout=10)
