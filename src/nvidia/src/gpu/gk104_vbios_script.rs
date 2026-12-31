@@ -189,38 +189,43 @@ impl<H: ScriptHost> Runner<'_, H> {
     }
 
     /// Applies the head/OR/link flags of a script register address.
-    fn address(&self, mut reg: u32) -> Result<u32, NvStatus> {
-        reg &= !0x3;
-        if (reg & REG_ADD_HEAD) != 0 {
-            let head = u32::from(self.head_index()?);
-            reg = (reg & !REG_ADD_HEAD)
-                .checked_add(head * 0x800)
-                .ok_or(STATUS_BAD_SCRIPT)?;
+    fn address(&self, reg: u32) -> Result<u32, NvStatus> {
+        let masked = reg & !0x3;
+        let allowed_flags = REG_ADD_HEAD | REG_ADD_OR | REG_ADD_LINK;
+        if (masked & !(allowed_flags | REG_ADDRESS)) != 0 {
+            return Err(STATUS_BAD_SCRIPT);
         }
-        if (reg & REG_ADD_OR) != 0 {
+        let flags = masked & allowed_flags;
+        // `REG_ADD_LINK` is only valid together with `REG_ADD_OR`.
+        if (flags & REG_ADD_LINK) != 0 && (flags & REG_ADD_OR) == 0 {
+            return Err(STATUS_BAD_SCRIPT);
+        }
+        let mut addr = masked & REG_ADDRESS;
+        if (flags & REG_ADD_HEAD) != 0 {
+            let head = u32::from(self.head_index()?);
+            addr = addr.checked_add(head * 0x800).ok_or(STATUS_BAD_SCRIPT)?;
+        }
+        if (flags & REG_ADD_OR) != 0 {
             let or = self.context.or.ok_or(STATUS_BAD_SCRIPT)?;
             if or >= MAX_ORS {
                 return Err(STATUS_BAD_SCRIPT);
             }
-            reg = (reg & !REG_ADD_OR)
-                .checked_add(u32::from(or) * 0x800)
-                .ok_or(STATUS_BAD_SCRIPT)?;
-            if (reg & REG_ADD_LINK) != 0 {
+            let or_off = u32::from(or) * 0x800;
+            addr = addr.checked_add(or_off).ok_or(STATUS_BAD_SCRIPT)?;
+            if (flags & REG_ADD_LINK) != 0 {
                 let link = self.context.link.ok_or(STATUS_BAD_SCRIPT)?;
                 let link_off = match link {
                     1 => 0u32,
                     2 => 0x80,
                     _ => return Err(STATUS_BAD_SCRIPT),
                 };
-                reg = (reg & !REG_ADD_LINK)
-                    .checked_add(link_off)
-                    .ok_or(STATUS_BAD_SCRIPT)?;
+                addr = addr.checked_add(link_off).ok_or(STATUS_BAD_SCRIPT)?;
             }
         }
-        if (reg & !REG_ADDRESS) != 0 {
+        if (addr & !REG_ADDRESS) != 0 {
             return Err(STATUS_BAD_SCRIPT);
         }
-        Ok(reg)
+        Ok(addr)
     }
 
     fn read_resolved(&mut self, reg: u32) -> Result<u32, NvStatus> {
@@ -315,14 +320,19 @@ impl<H: ScriptHost> Runner<'_, H> {
             OP_COPY_NV_REG => {
                 if run {
                     let shift = self.byte(5)?;
-                    let source = self.read(self.long(1)?)?;
                     // Above 0x80 the shift is leftwards by `0x100 - shift`.
                     let shifted = if shift < 0x80 {
-                        source.checked_shr(u32::from(shift))
+                        if shift >= 32 {
+                            return Err(STATUS_BAD_SCRIPT);
+                        }
+                        self.read(self.long(1)?)? >> u32::from(shift)
                     } else {
-                        source.checked_shl(0x100 - u32::from(shift))
-                    }
-                    .unwrap_or(0);
+                        let left = 0x100 - u32::from(shift);
+                        if left >= 32 {
+                            return Err(STATUS_BAD_SCRIPT);
+                        }
+                        self.read(self.long(1)?)? << left
+                    };
                     let set = (shifted & self.long(6)?) ^ self.long(10)?;
                     self.modify(self.long(14)?, self.long(18)?, set)?;
                 }
@@ -732,5 +742,39 @@ mod tests {
             Err(STATUS_BAD_SCRIPT)
         );
         assert!(host.dpcd_writes.is_empty());
+    }
+
+    #[test]
+    fn reserved_register_bits_overflow_and_bad_copy_shifts_are_refused() {
+        let ctx = ScriptContext {
+            head: Some(1),
+            or: Some(0),
+            link: Some(1),
+            aux_port: Some(0),
+            connector: 0,
+        };
+        // Reserved-bit carry (0xbfff_f800 + head*0x800 would synthesize REG_ADD_OR),
+        // offset overflow past REG_ADDRESS, and REG_ADD_LINK without REG_ADD_OR.
+        for bad_reg in [0xbfff_f800u32, 0x80ff_f800, 0x2000_0100] {
+            let mut code = zm(bad_reg, 0xaa);
+            code.push(OP_DONE);
+            let mut host = Host::new(0);
+            assert_eq!(run(&code, ctx, &mut host), Err(STATUS_BAD_SCRIPT));
+            assert!(host.writes.is_empty());
+        }
+
+        // OP_COPY_NV_REG rejects shifts >= 32 in either direction before any write.
+        for bad_shift in [32u8, 0x7f, 0x80, 0xe0] {
+            let mut code = vec![OP_COPY_NV_REG];
+            code.extend_from_slice(&0x500u32.to_le_bytes());
+            code.push(bad_shift);
+            for word in [0xffu32, 0x1, 0x600, 0xffff_0000] {
+                code.extend_from_slice(&word.to_le_bytes());
+            }
+            code.push(OP_DONE);
+            let mut host = Host::new(0x1234);
+            assert_eq!(run(&code, ctx, &mut host), Err(STATUS_BAD_SCRIPT));
+            assert!(host.writes.is_empty());
+        }
     }
 }
