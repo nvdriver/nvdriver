@@ -1140,8 +1140,7 @@ impl LiveIrqContext {
                     .store(final_servicer.hub_paused_for_capacity, Ordering::Release);
                 self.pgraph_fifo_restore_pending
                     .store(final_servicer.pgraph_fifo_restore_pending, Ordering::Release);
-                self.pfifo_sched_err_state
-                    .store(final_servicer.packed_sched_err_state(), Ordering::Release);
+                self.publish_pfifo_sched_err_state(final_servicer);
                 if outcome.stuck_mask != 0 && final_servicer.active_mask == 0 {
                     self.armed.store(false, Ordering::SeqCst);
                 }
@@ -1191,8 +1190,7 @@ impl LiveIrqContext {
                 .store(preserve_hub_pause, Ordering::Release);
             self.pgraph_fifo_restore_pending
                 .store(fifo_restore_pending, Ordering::Release);
-            self.pfifo_sched_err_state
-                .store(retry_servicer.packed_sched_err_state(), Ordering::Release);
+            self.publish_pfifo_sched_err_state(retry_servicer);
             let _ = self.mask_stall_under_top_lock(pci, base_servicer.active_mask);
             self.armed.store(false, Ordering::SeqCst);
         }
