@@ -76,6 +76,11 @@ static inline bool nv_rs_kms_mod_delayed_work(struct workqueue_struct *wq,
 					      unsigned long delay)
 {
 	cancel_delayed_work(dwork);
+	if (queue_delayed_work(wq, dwork, delay))
+		return true;
+	/* The worker re-armed itself between the cancel and the queue, so this
+	 * zero-delay request was not queued. Cancel that rearm and queue again. */
+	cancel_delayed_work(dwork);
 	return queue_delayed_work(wq, dwork, delay);
 }
 
