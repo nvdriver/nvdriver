@@ -3209,9 +3209,10 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64, amd_hos
     so 944 GiB RAM with a 64 GiB hole ends at 1010 GiB and needs 40 bits.
     QEMU moves guest RAM to 1 TiB on AMD hosts once the hole's last byte is at or past
     1012 GiB, which takes an exclusive top past 1012 GiB, so that 944 GiB example does not
-    relocate. On an AMD host (`amd_host`) whose hole does relocate, the width comes from the
-    relocated layout: RAM at [1 TiB, 1 TiB + RAM) with the hole above it, ending at 2372 GiB
-    for 1280 GiB RAM with a 64 GiB hole (42 bits). Intel hosts do not get that relocation.
+    relocate. On an AMD host (`amd_host`) whose hole does relocate, q35 still keeps 2 GiB of
+    RAM below 4 GiB, so the relocated part sits at [1 TiB, 1 TiB + RAM - 2 GiB) with the hole
+    above it, ending at 2366 GiB for 1280 GiB RAM with a 64 GiB hole (42 bits). Intel hosts
+    do not get that relocation.
     A hole of 256 GiB or more is floored to 40 bits, but the floor is the two-to-seven-GPU
     contract: it applies to multi-GPU guests (`gpu_count` >= 2) with a large BAR (see
     guest_has_large_bar), and stays on for an unknown GPU count (None). A single GPU keeps the
@@ -3231,10 +3232,11 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64, amd_hos
         top_gb = hole_base + hole
         if amd_host and top_gb > 1012:
             # QEMU moves guest RAM to 1 TiB on AMD hosts once the hole's last byte is at or
-            # past 1012 GiB, which is an exclusive top past 1012: RAM sits at [1 TiB,
-            # 1 TiB + ram_gb) and the hole starts 1 GiB-aligned above it, so recompute the
-            # top instead of clamping to a fixed width.
-            hole_base = 1024 + ram_gb + 4
+            # past 1012 GiB, which is an exclusive top past 1012: q35 still keeps 2 GiB of
+            # RAM below 4 GiB, so the relocated part sits at [1 TiB, 1 TiB + ram_gb - 2) and
+            # the hole starts 1 GiB-aligned above it -- the same ram_gb - 2 the hole base
+            # above uses -- so recompute the top instead of clamping to a fixed width.
+            hole_base = 1024 + ram_gb - 2
             top_gb = hole_base + hole
     else:
         top_gb = max(1, ram_gb + 4)

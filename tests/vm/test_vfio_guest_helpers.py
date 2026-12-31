@@ -828,9 +828,18 @@ class Hole64Tests(unittest.TestCase):
 
     def test_amd_relocation_past_2tib_needs_42_bits(self) -> None:
         # 1280 GiB RAM + 64 GiB hole on AMD: the pre-relocation hole ends at 1346 GiB (41 bits),
-        # but QEMU moves guest RAM to 1 TiB, so the hole starts above 1024 + 1280 + 4 GiB
-        # and ends at 2372 GiB, past 2 TiB: 42 bits, not a clamp to 41.
+        # but QEMU moves guest RAM to 1 TiB. q35 still keeps 2 GiB of RAM below 4 GiB, so the
+        # relocated part sits at [1 TiB, 1 TiB + 1278 GiB) and the hole starts 1 GiB-aligned
+        # above it, ending at 2366 GiB, past 2 TiB: 42 bits, not a clamp to 41.
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=1280 * 1024, hole64_gb=64, amd_host=True), 42)
+
+    def test_amd_relocation_base_is_the_relocated_ram_end(self) -> None:
+        # The relocated hole base is the end of the relocated RAM -- 1 TiB + ram_gb - 2, since
+        # q35 keeps 2 GiB below 4 GiB -- not 4 GiB above it: 960 GiB RAM + 64 GiB hole relocates
+        # to end at 2046 GiB and needs 41 bits, where a base 4 GiB higher (2052 GiB) would ask
+        # for 42. 947 GiB ends at 2033 GiB, still 41 bits.
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=960 * 1024, hole64_gb=64, amd_host=True), 41)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=947 * 1024, hole64_gb=64, amd_host=True), 41)
 
     def test_41_bits_is_amd_only(self) -> None:
         # Intel hosts keep the computed width at the same RAM and hole that AMD raises to 41 bits.
@@ -842,7 +851,7 @@ class Hole64Tests(unittest.TestCase):
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=944 * 1024, hole64_gb=64), 40)
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=944 * 1024, hole64_gb=64, amd_host=True), 40)
         # One more GiB of RAM ends the hole at 1013 GiB, past the trigger: AMD relocates to
-        # end at 2039 GiB and needs 41 bits, while Intel keeps the 40 the hole itself needs.
+        # end at 2033 GiB and needs 41 bits, while Intel keeps the 40 the hole itself needs.
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=947 * 1024, hole64_gb=64), 40)
         self.assertEqual(vfio.required_guest_phys_bits(ram_mb=947 * 1024, hole64_gb=64, amd_host=True), 41)
 
