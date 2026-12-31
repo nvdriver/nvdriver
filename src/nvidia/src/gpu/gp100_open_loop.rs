@@ -100,7 +100,8 @@ pub struct OpenLoop {
     /// The request a fresh move was refused at: it holds a word this driver did not write, and no
     /// move, finish, check or restore writes on top of it. The clocks the refused move had already
     /// moved keep their words, so the `restoring` ends above span them too. The refusal ends when
-    /// the request holds the VBIOS's word again.
+    /// the request holds the VBIOS's word again, and the move then goes on over it, writing the
+    /// request's own word from there.
     disputed: Option<u32>,
     /// The chip was hot, or without a temperature, and has not been cool since. The core clock belongs
     /// at the VBIOS's, also when the move there broke off and the chip is no longer hot.
@@ -206,7 +207,9 @@ impl OpenLoop {
 
     /// The four requests of a [`step`](Self::step). A fresh move that meets a word it did not write is
     /// refused, and the request is recorded as [`disputed`](Self::disputed): the clocks it had already
-    /// moved keep their words, and no later move, finish or restore writes on top of the refusal.
+    /// moved keep their words, and no later move, finish or restore writes on top of the refusal. The
+    /// refusal ends when the refused request holds the VBIOS's word again: the dispute is cleared and
+    /// the move goes on over it, writing the request's word from there.
     fn write<I: RegisterIo>(&mut self, io: &mut I, finishing: bool) -> Result<(), Error> {
         let up = self.target > self.now;
         for n in 0..CLOCKS.len() {
@@ -214,19 +217,23 @@ impl OpenLoop {
             let (request, old) = (CLOCKS[index].request, self.word(index, self.now));
             let found = io.read32(request)?;
             let new = self.word(index, self.target);
+            let mut cleared = false;
             if self.disputed == Some(request) {
                 // The VBIOS's word is the one word of this driver that a refusal cannot be about:
-                // the request that was refused holds it again, and the move goes on over it.
+                // the request that was refused holds it again, the stranger is gone, the dispute
+                // ends and the move goes on over it, in both fresh and finishing mode.
                 if found != self.boot[index] {
                     return Err(Error::Request(request, found));
                 }
                 self.disputed = None;
+                cleared = true;
             }
             // A move that broke off has left some of the clocks at the new multiplier, so finishing it
             // accepts either end. A fresh move accepts only the old one: a request that already holds
             // the new word was written by somebody else, and taking it for ours would go on moving
-            // clocks on top of it.
-            if found != old && !(finishing && found == new) {
+            // clocks on top of it. The word a cleared dispute ended on is accepted too: it is the
+            // VBIOS's, so the request is ours to move from there again.
+            if found != old && !cleared && !(finishing && found == new) {
                 if !finishing {
                     // The refusal is recorded, so that no finishing, check or restore takes its word
                     // for one end of a move of ours and writes on top of the stranger.
@@ -702,6 +709,45 @@ mod tests {
             .writes
             .iter()
             .all(|write| write.0 != CLOCKS[1].request));
+    }
+
+    #[test]
+    fn a_dispute_ends_at_the_vbios_word_and_the_move_goes_on_over_it() {
+        // The reviewer's scenario (#5140): a hot settle lowers the core clock and is then refused at
+        // LTC over a foreign word; LTC returns to its VBIOS word. The refusal ends there, and the
+        // next hot settle goes on over the VBIOS word: the broken move finishes, the card goes back
+        // to the VBIOS's clocks, and no further settle is refused.
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        assert_eq!(card.multipliers(), [80, 77, 79, 72]);
+        let strange = 0x0020_064c;
+        card.words.insert(CLOCKS[1].request, strange);
+        card.writes.clear();
+        let error = Error::Request(CLOCKS[1].request, strange);
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
+        // The core clock fell to the first step down, and the refused move wrote nothing on the
+        // LTC request while it held the foreign word.
+        assert_eq!(card.multipliers()[0], 76);
+        assert!(card
+            .writes
+            .iter()
+            .all(|write| write.0 == CLOCKS[0].request));
+        // The stranger clears to the VBIOS's word of the LTC request.
+        card.words.insert(CLOCKS[1].request, clocks.boot[1]);
+        card.writes.clear();
+        // The next hot settle goes on over it: the broken move finishes downwards and the card goes
+        // back to the VBIOS's clocks. The core clock keeps what the finished move brought it to,
+        // and is never raised back over it.
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Ok(()));
+        assert_eq!((clocks.ndiv(), card.multipliers()), (32, [32, 60, 60, 65]));
+        assert!(card
+            .writes
+            .iter()
+            .filter(|write| write.0 == CLOCKS[0].request)
+            .all(|write| ndiv(write.1) <= 76));
+        // And a further settle is not refused: the dispute is gone, not re-recorded.
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Ok(()));
     }
 
     #[test]
