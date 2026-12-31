@@ -49,15 +49,45 @@ impl PfifoInterrupts {
     }
 }
 
+/// What [`enable_pfifo_interrupts`] left the hardware in.
+pub enum PfifoEnable {
+    /// Every enable write succeeded; `saved` holds the original words.
+    Enabled,
+    /// Nothing stayed changed: a read failed before any write, or an enable write failed and
+    /// the rollback wrote `saved` back.
+    Clean,
+    /// An enable write failed and the rollback failed too: the registers may be changed while
+    /// `saved` is still the only record of the original words. Keep the record and restore
+    /// before anything else touches these registers.
+    Retained,
+}
+
 /// Turns the sources on, as the FIFO load does (`_nv028308rm`). Without them `NV_PFIFO_INTR_0` never raises its bit in
 /// `NV_PMC_INTR(0)`, and a PBDMA `DEVICE` trap stalls its channel until the next poll. The status words that the load
 /// also clears (`0x2100`, `0x40108`, `0x40148`) are not written: what is pending stays for the interrupt service.
 ///
-/// Reads all words into `saved` first. On an error nothing stays changed.
+/// Reads all words into `saved` first. A failed enable write is rolled back; the rollback's own
+/// failure is reported as [`PfifoEnable::Retained`] rather than dropped, so the caller keeps `saved`
+/// until a later [`restore_pfifo_interrupts`] succeeds.
 pub fn enable_pfifo_interrupts(
     io: &mut impl RegisterIo,
     saved: &mut PfifoInterrupts,
-) -> Result<(), NvStatus> {
+) -> PfifoEnable {
+    if read_saved(io, saved).is_err() {
+        // A read that gives no PRI-error-free word changes nothing.
+        return PfifoEnable::Clean;
+    }
+    if write_enables(io, saved).is_ok() {
+        PfifoEnable::Enabled
+    } else if restore_pfifo_interrupts(io, saved).is_ok() {
+        PfifoEnable::Clean
+    } else {
+        PfifoEnable::Retained
+    }
+}
+
+/// Reads every word [`enable_pfifo_interrupts`] replaces into `saved`.
+fn read_saved(io: &mut impl RegisterIo, saved: &mut PfifoInterrupts) -> Result<(), NvStatus> {
     saved.scheduler = read(io, PFIFO_SCHEDULER_REG)?;
     saved.intr_en = read(io, PFIFO_INTR_EN_0)?;
     saved.pbdmas = (read(io, PFIFO_CFG0)? & 0xff).min(u32::from(PFIFO_MAX_PBDMAS)) as u8;
@@ -68,11 +98,7 @@ pub fn enable_pfifo_interrupts(
         words[2] = read(io, base + PBDMA_INTR_EN_1_OFF)?;
         base += PBDMA_STRIDE;
     }
-    let enabled = write_enables(io, saved);
-    if enabled.is_err() {
-        let _ = restore_pfifo_interrupts(io, saved);
-    }
-    enabled
+    Ok(())
 }
 
 fn write_enables(io: &mut impl RegisterIo, saved: &PfifoInterrupts) -> Result<(), NvStatus> {
