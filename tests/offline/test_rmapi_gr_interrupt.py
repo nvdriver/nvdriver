@@ -136,6 +136,8 @@ fn clear_pgraph_exceptions_into(
 impl LiveEngine {
     fn adopt_irq_pgraph_fifo_restore_debt(&mut self) {}
 
+    fn note_polled_pfifo_non_sched_progress(&mut self) {}
+
     fn clear_pfifo_pbdma_intrs_outcome(
         &mut self,
         _: Option<&mut FatalFaultBatch>,
