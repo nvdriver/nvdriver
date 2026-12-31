@@ -3498,7 +3498,7 @@ Existing entries keep their original numbers.
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
 
-### SD-1085 — PCIe P2P uses the Intel erratum device IDs and compares complete root-port addresses
+### SD-5181 — PCIe P2P uses the Intel erratum device IDs and compares complete root-port addresses
 
 - **Stock** [A] — 580.178.04 `_nv049874rm+0x313..+0x3ac` compares the PCI domain and bus of root ports
   with vendor `8086` and device IDs `0e02–0e0b`, `2f01–2f0b`, `3408–3411`, `3420–3421`,
@@ -3512,11 +3512,12 @@ Existing entries keep their original numbers.
   a peer with no root-port ancestor and applies before `force_p2p` (default `0x11`). GPUs under
   the same switch share a root port. The PCIe path remains available to eligible GeForce, Quadro
   and VFIO passthrough GPUs.
-- **Why** — Stock's domain/bus comparison distinguishes separate I/O hubs. On gpumax, `00:02.0` and
-  `00:03.0` are separate `8086:6f08` root ports on domain 0, bus 0. The full comparison covers that
-  routing path and applies the same protection to a mixed pair with one affected root port.
-  The stock allowlists limit entries to validated platforms and products. We preserve peer access
-  for eligible GPUs on physical and virtual switches.
+- **Why** — On gpumax, `00:02.0` and `00:03.0` are separate `8086:6f08` root ports on domain 0,
+  bus 0. The full comparison covers that path and applies the same protection to a mixed pair
+  with one affected root port.
+  We preserve peer access for eligible GPUs on physical and virtual switches.
+- **Stock's likely reason**: Guess: the domain and bus identify separate I/O hubs, and the allowlists
+  limit P2P to platform and product combinations NVIDIA validated.
 - **Symptom** — A PCIe peer caps query for a guarded pair returns zero caps with status 3 for reads and
   writes. On gpumax, a cross-root-port peer DMA previously caused fatal AER Completion Timeout on
   `0000:00:03.0`. A same-switch query can still return `0x47`.

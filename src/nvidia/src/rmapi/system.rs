@@ -912,7 +912,7 @@ impl SystemView for GpuTable {
         if self.root_ports[a].blocks_cross_root_p2p(self.root_ports[b]) {
             return PcieP2pStatus::RootPortErratum;
         }
-        // Stock divergence SD-1085: product, switch allowlist and passthrough gates remain unlocked.
+        // Stock divergence SD-5181: product, switch allowlist and passthrough gates remain unlocked.
         if (self.force_p2p & FORCE_P2P_DEFAULT) == 0
             || self.translating_iommu[a]
             || self.translating_iommu[b]
