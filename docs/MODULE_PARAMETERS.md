@@ -162,3 +162,44 @@ See [SD-3278](STOCK_DIVERGENCES.md#sd-3278-gv100-and-legacy-maxwellpascal-energy
 can use a lower per-tick target derived from input and memory power limits. Both the read-only
 hwmon cap and the replacement RM limit reply stay at the configured target during those reductions.
 See the [GV100 PCIe power qualification](../tests/offline/fixtures/power_provenance.md#live-pcie-gv100-power-qualification).
+
+### Read-only telemetry CLI (`tools/nvdriver_status.py`)
+
+Without arguments the tool prints version information. Choose one mode for JSON with
+`schema_version: 1`. Start with discovery, then use a full lowercase PCI address (BDF) from the result.
+
+```sh
+python3 tools/nvdriver_status.py --discover
+python3 tools/nvdriver_status.py --thermal 0000:04:00.0
+```
+
+These five **zero-wake sysfs and hwmon modes** skip NVML and never open GPU device nodes.
+
+| Mode | What it reads |
+| --- | --- |
+| `--discover` | Saved [driver status](DRIVER_PROFILES.md#driver-status-in-sysfs), [PCI binding status](DRIVER_PROFILES.md#pci-binding-status-in-sysfs), runtime power state and hwmon index for GPUs bound to nvdriver. |
+| `--pcie-link <BDF>` | Negotiated speed and width from Linux PCI sysfs, even without an nvdriver binding. |
+| `--hbm2 <BDF>` | Cached HBM2 junction temperature in millidegrees Celsius. |
+| `--thermal <BDF>` | Cached GPU hotspot temperature and slowdown alarm. |
+| `--vram <BDF>` | [Client VRAM](DRIVER_PROFILES.md#client-vram-in-sysfs) usage, usable and reserved capacity, and largest free extent in bytes. |
+
+If permissions block discovery, check `errors` alongside the devices listed (exit 1).
+
+`tools/collect_field_report.py --telemetry <BDF>` opts into the same zero-wake link, HBM2
+and VRAM reads. Repeat the option for additional devices.
+
+Only the **opt-in NVML mode** (`--pcie-counters <BDF>`) loads `libnvidia-ml.so.1` through
+`tools/nvdriver_pcie_counters.py` in a subprocess with a five-second timeout. It requires
+an active NVML runtime, opens GPU device nodes and can wake a suspended GPU. It reports
+PCIe transmit and receive throughput (KiB/s), replays and volatile corrected and
+uncorrected DRAM ECC counts.
+
+The HBM2, thermal, VRAM and counter modes require an nvdriver binding on a verified
+PCIe GV100 board, either Quadro GV100 (`10de:1dba`) or Tesla V100 PCIe 16 GiB (`10de:1db4`).
+They exclude SXM2 (`10de:1db6`) and GSP-RM profiles. These modes require
+`power/runtime_status` to be `active` and discard samples across binding or resume changes.
+Check each [v1 sample](../tests/offline/fixtures/nvdriver_status_v1.md) even on exit 0.
+A measured zero is valid. Gaps carry `value: null` and a `state` such as `unavailable` for `ENODATA`.
+
+`python3 tools/compare_hbm2.py --paired-capture saved-pair-probe.json` compares `temp3_input`
+with [saved RM channel 28 readings](../tests/offline/hbm2-comparison.md) offline.
