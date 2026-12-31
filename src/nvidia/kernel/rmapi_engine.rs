@@ -10155,10 +10155,9 @@ impl LiveEngine {
                 && fecs_belongs_to_faulting
                 && hw_gr_stuck
                 && self.has_unacknowledged_pgraph_intr()
+                && !self.rc_clear_pgraph_exceptions()
             {
-                if !self.rc_clear_pgraph_exceptions() {
-                    pgraph_preclear_failed = true;
-                }
+                pgraph_preclear_failed = true;
             }
             let uncaptured_pgraph_exc = !allow_shared_gr_reset
                 && (self.rc_shared_gr_capture_vetoed
@@ -10200,7 +10199,10 @@ impl LiveEngine {
             let cur_ctx = self.rd32(0x40_9b00);
             let fecs_cleared = !is_pri_fault_word(cur_ctx)
                 && self.write32(0x40_9b00, cur_ctx & 0x7fff_ffff).is_ok();
-            let pgraph_cleared = self.rc_clear_pgraph_exceptions();
+            // Never run the force-all PGRAPH clear while capture is vetoed: it would erase the
+            // uncaptured exception evidence the veto preserves. Report the recovery as failed.
+            let pgraph_cleared =
+                !self.rc_shared_gr_capture_vetoed && self.rc_clear_pgraph_exceptions();
             let rl_ok = self.finish_pascal_rc_runlist(0, orig_disabled);
             return fecs_cleared && pgraph_cleared && rl_ok;
         }
@@ -45638,6 +45640,31 @@ mod tests {
         );
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
         eng.rc_shared_gr_capture_vetoed = false;
+
+        // 4b. Sole client with capture vetoed: the post-reset PGRAPH clear is skipped so the
+        //     pending exception is not erased, and recovery reports failure.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        eng.rc_shared_gr_capture_vetoed = true;
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x900b_d00b);
+            m.plain_regs.insert(0x40_0100, 0x0020_0000);
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        eng.rc_shared_gr_capture_vetoed = false;
+        assert!(
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| off == 0x40_0100)),
+            "capture veto must preserve the pending PGRAPH exception on sole-client recovery"
+        );
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
 
         // 5. In-flight GR0 reset defers SCHED_DISABLE restore (keeping bit 0 disabled and
         //    recorded in `pending_sched_restore_mask`) and returns false without re-entry.
