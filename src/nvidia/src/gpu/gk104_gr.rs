@@ -307,8 +307,9 @@ impl Gk104GrTopology {
     }
 }
 
-/// GR idle per the shared `gr_golden` core check (`0x409b00` bit 31 and `0x40060c` bit 0),
-/// not the whole `0x400700` word. Any non-OK result is reported as a timeout.
+/// GR idle per the shared `gr_golden` core check (`0x409b00` bit 31 and `0x40060c` bit 0).
+/// The shared check also reads `0x400700` (`GR_STATUS`), but only to refuse PRI-fault words;
+/// its idle decision does not use that word. Any non-OK result is reported as a timeout.
 fn wait_gr_idle<I: Io>(io: &mut I) -> Result<(), NvStatus> {
     if super::gr_golden::wait_gr_idle(io) == NvStatus::OK {
         Ok(())
