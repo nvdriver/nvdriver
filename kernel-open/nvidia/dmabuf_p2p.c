@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /*
  * Native Linux dma-buf + P2PDMA export over GPU BAR1/VRAM bus addresses.
  *

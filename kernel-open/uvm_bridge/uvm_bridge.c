@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Standalone RM<->UVM symbol bridge module (`nvidia_rs_uvm_bridge.ko`).
  *
  * Exports all 76 `nvUvmInterface*` symbols with exact 580.178.04 C prototypes
@@ -1993,5 +1993,5 @@ module_init(nv_rs_uvm_bridge_init);
 module_exit(nv_rs_uvm_bridge_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");
-MODULE_AUTHOR("nvidia-driver-rs");
+MODULE_AUTHOR("nvdriver");
 MODULE_DESCRIPTION("RM<->UVM nvUvmInterface* 580.178.04 symbol bridge for nvidia_rs.ko");
