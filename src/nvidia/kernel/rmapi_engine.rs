@@ -22073,6 +22073,7 @@ mod tests {
         unsafe extern "C" {
             safe fn fixture_set_gtt_page(page: u64);
             safe fn fixture_take_static_revoke_gpu() -> u32;
+            fn nv_rs_test_page_dma_batch(on: bool);
             fn fixture_pci_set_suspend_dma_revoked(pci: *mut c_void, revoked: bool);
         }
         const OWNER: u64 = 1;
@@ -22083,6 +22084,7 @@ mod tests {
         crate::gpu_registry::with_test_published_gpu(|pci, generation| {
             let mock = MockPraminGuard::install_for(pci);
             // SAFETY: The fixture owns the node and the test holds exclusive access to the engine pool.
+            // The DMA batch switch applies only to this test thread.
             unsafe {
                 let pool = &mut *rn::test_engine_pool();
                 let engine = &mut pool.engines[0];
@@ -22119,11 +22121,11 @@ mod tests {
                 // The copy submits, then both the fence wait and the channel stop fail.
                 mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
                 fixture_set_gtt_page(0x1000_0000);
-                assert_eq!(
-                    (*node.node).classes.evict_one(&mut rn::memory_os::KernelOs, pool, gpu),
-                    Err(nv_rs_core::rmapi::status::BUSY_RETRY)
-                );
+                nv_rs_test_page_dma_batch(true);
+                let eviction = (*node.node).classes.evict_one(&mut rn::memory_os::KernelOs, pool, gpu);
+                nv_rs_test_page_dma_batch(false);
                 fixture_set_gtt_page(0);
+                assert_eq!(eviction, Err(nv_rs_core::rmapi::status::BUSY_RETRY));
                 assert!(pool.engines[0].scrub_ce.retire_pending);
                 pool.engines[0].fault_ring.enabled = true;
                 serviced_fault_ring(true);
