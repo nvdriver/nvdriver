@@ -132,9 +132,47 @@ def key(step, use_inforom_object=False):
     return " ".join(k)
 
 
+class CaptureOpenError(OSError):
+    pass
+
+
+def open_capture(path, mode="r"):
+    try:
+        return open(path, mode)
+    except OSError as exc:
+        raise CaptureOpenError(f"cannot open capture {path}: {exc.strerror or exc}") from exc
+
+
+class CaptureRecordError(ValueError):
+    pass
+
+
+class CaptureReadError(OSError):
+    pass
+
+
+def capture_lines(path, stream):
+    try:
+        yield from stream
+    except OSError as exc:
+        raise CaptureReadError(f"cannot read capture {path}: {exc.strerror or exc}") from exc
+
+
+def decode_capture_record(path, number, line):
+    try:
+        return json.loads(line.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise CaptureRecordError(f"{path}:{number}: invalid UTF-8: {exc.reason}") from exc
+    except json.JSONDecodeError as exc:
+        raise CaptureRecordError(f"{path}:{number}: invalid JSON: {exc.msg}") from exc
+
+
 def load_raw(path, *, keep_payload=False):
-    with open(path) as f:
-        return [step_of(json.loads(line), keep_payload=keep_payload) for line in f if line.strip()]
+    with open_capture(path, "rb") as f:
+        return [
+            step_of(decode_capture_record(path, number, line), keep_payload=keep_payload)
+            for number, line in enumerate(capture_lines(path, f), 1) if line.strip()
+        ]
 
 
 def cmd_golden(a):
@@ -310,6 +348,7 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
     matched_steps = 0
     status_matches = 0
     not_supported_fallbacks = 0
+    gold_has_payload = any("pout" in s for s in gold)
     payload_checked_steps = 0
     payload_exact_matches = 0
     payload_bytes_compared = 0
@@ -350,14 +389,16 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
                             "compared_bytes": 0,
                         })
                         continue
-                    if _both_ok(gs, cs) and gs.get("pout") and not cs.get("pout"):
+                    # a stock recording of an older shim has no output for size-0 allocations: say so, not "all equal"
+                    lens = [len(s.get("pout") or "") // 2 for s in (gs, cs)]
+                    if _both_ok(gs, cs) and bool(lens[0]) != bool(lens[1]) and (lens[0] or gold_has_payload):
                         payload_checked_steps += 1
-                        issue = f"{name}: {label}: missing candidate payload"
+                        issue = f"{name}: {label}: missing {'candidate' if lens[0] else 'stock'} payload"
                         payload_issues.append(issue)
                         payload_mismatches.append({
                             "issue": issue,
-                            "first_diff": {"offset": 0, "stock_len": len(gs["pout"]) // 2, "ours_len": 0},
-                            "differing_bytes": len(gs["pout"]) // 2,
+                            "first_diff": {"offset": 0, "stock_len": lens[0], "ours_len": lens[1]},
+                            "differing_bytes": max(lens),
                             "compared_bytes": 0,
                         })
                         continue
@@ -418,7 +459,33 @@ def format_rate(rate):
     return "n/a" if rate is None else f"{rate}%"
 
 
+def report_aliases_input(report, inputs):
+    try:
+        output = Path(report).resolve()
+        for path in inputs:
+            source = Path(path).resolve()
+            try:
+                aliases = output == source or output.samefile(source)
+            except FileNotFoundError:
+                continue
+            if aliases:
+                print(f"error: --json-report would overwrite input {path}", file=sys.stderr)
+                return True
+    except (OSError, RuntimeError) as exc:
+        # Before Python 3.13, pathlib reports symlink loops as RuntimeError; 3.13+ raises OSError (ELOOP).
+        print(f"error: cannot verify --json-report destination {report}: {exc}", file=sys.stderr)
+        return True
+    return False
+
+
 def cmd_diff(a):
+    inputs = [a.golden, a.candidate]
+    if a.baseline and not a.update_baseline:
+        inputs.append(a.baseline)
+    if a.require_verdict:
+        inputs.append(Path(a.candidate).with_suffix(".verdict"))
+    if a.json_report and report_aliases_input(a.json_report, inputs):
+        return 2
     if a.update_baseline and not a.baseline:
         print("error: --update-baseline requires --baseline", file=sys.stderr)
         return 2
@@ -446,7 +513,7 @@ def cmd_diff(a):
     if a.gold_raw:
         gold = load_raw(a.golden, keep_payload=True)
     else:
-        with open(a.golden) as fh:
+        with open_capture(a.golden) as fh:
             golden = json.load(fh)["workloads"]
         if a.workload not in golden:
             print(f"error: workload {a.workload!r} not found in golden (available: {sorted(golden)})", file=sys.stderr)
@@ -500,7 +567,7 @@ def cmd_diff(a):
 
 
 def cmd_score(a):
-    with open(a.golden) as fh:
+    with open_capture(a.golden) as fh:
         golden = json.load(fh)["workloads"]
     masks = load_field_masks(a.masks)
     results = []
@@ -519,6 +586,8 @@ def cmd_score(a):
         results.append({"metrics": metrics, "divergence_count": len(issues)})
     summary = {"workloads": results}
     if a.json_report:
+        if report_aliases_input(a.json_report, [a.golden, *(spec.split(":", 1)[1] for spec in a.pairs)]):
+            return 2
         mask_target = (DEFAULT_MASKS_PATH if a.masks is None else Path(a.masks)).resolve()
         if Path(a.json_report).resolve() == mask_target:
             print(f"error: refusing to overwrite masks file {mask_target} with --json-report", file=sys.stderr)
@@ -566,7 +635,11 @@ def main(argv=None):
     s.add_argument("--json-report", default=None)
     s.set_defaults(fn=cmd_score)
     a = ap.parse_args(argv)
-    return a.fn(a) or 0
+    try:
+        return a.fn(a) or 0
+    except (CaptureOpenError, CaptureReadError, CaptureRecordError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

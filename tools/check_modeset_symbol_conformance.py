@@ -34,25 +34,30 @@ locally built stock module set.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 import argparse
 import json
 import os
-import re
-import shutil
-import struct
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
-from typing import Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_modversions import read_extended_modversions, read_section_bytes  # noqa: E402
+import bridge_modversions as bm  # noqa: E402
+from bridge_modversions import (  # noqa: E402
+    MODVERSION_SECTION_NAMES,
+    VERSION_MK,
+    find_tool,
+    parse_symvers,
+    parse_versions_section,
+    read_extended_modversions,
+    read_reference_driver_version,
+    read_section_bytes,
+    run,
+    uncompressed_ko,
+)
 import stock_abi  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION_MK = ROOT / "version.mk"
 RUST_OBJ = ROOT / "kernel-open/nvidia/nv-rust.o_binary"
 NVIDIA_RS_KO = ROOT / "kernel-open/nvidia_rs.ko"
 NVIDIA_RS_SYMVERS = ROOT / "kernel-open/Module.symvers"
@@ -67,161 +72,25 @@ PROFILE_DIR = ROOT / "src/nvidia/src/profile"
 BRIDGE_RUST_FFI_COUNT = 9
 
 
-def find_tool(name: str) -> str:
-    return shutil.which(name) or f"/sbin/{name}"
-
-
-def run(*args: str) -> str:
-    return subprocess.check_output(args, text=True)
-
-
-@contextmanager
-def uncompressed_ko(path: Path) -> Iterator[Path]:
-    suffix = path.suffix
-    if suffix not in (".zst", ".xz", ".gz"):
-        yield path
-        return
-    cmd = {".zst": ["zstd", "-dc"], ".xz": ["xz", "-dc"], ".gz": ["gzip", "-dc"]}[suffix]
-    with tempfile.TemporaryDirectory(prefix="nvrs-ko-") as tmpdir:
-        out = Path(tmpdir) / path.stem
-        out.write_bytes(subprocess.check_output(cmd + [str(path)]))
-        yield out
-
-
 def parse_elf_symbols(path: Path) -> tuple[set[str], set[str]]:
-    defined: set[str] = set()
-    undefined: set[str] = set()
-    with uncompressed_ko(path) as ko:
-        for line in run("readelf", "-sW", str(ko)).splitlines():
-            parts = line.split()
-            if len(parts) < 8 or not parts[0].endswith(":"):
-                continue
-            bind, ndx, name = parts[4], parts[6], parts[7]
-            if ndx == "UND":
-                undefined.add(name)
-            elif bind == "GLOBAL":
-                defined.add(name)
-    return defined, undefined
-
-
-MODVERSION_SECTION_NAMES = frozenset({
-    "__versions",
-    "__version_ext_crcs",
-    "__version_ext_names",
-})
-_SECTION_HEADER_RE = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)")
+    return bm.parse_elf_symbols(path, run_fn=run, uncompressed_ko_fn=uncompressed_ko)
 
 
 def has_modversions_section(ko_path: Path) -> bool:
-    for line in run("readelf", "-SW", str(ko_path)).splitlines():
-        m = _SECTION_HEADER_RE.match(line)
-        if m and m.group(1) in MODVERSION_SECTION_NAMES:
-            return True
-    return False
-
-
-def read_reference_driver_version(path: Path = VERSION_MK) -> str:
-    if not path.exists():
-        return ""
-    for line in path.read_text().splitlines():
-        if line.startswith("REFERENCE_DRIVER_VERSION"):
-            _, _, value = line.partition(":=")
-            if not value:
-                _, _, value = line.partition("=")
-            return value.strip()
-    return ""
-
-
-_SYMBOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
-
-
-# struct modversion_info { unsigned long crc; char name[MODULE_NAME_LEN - sizeof(unsigned long)]; }
-_MODULE_NAME_LEN = 64
-_ULONG_SIZE = struct.calcsize("N")
-
-
-def _parse_compact_versions(data: bytes) -> dict[str, str] | None:
-    """Variable-length {u32 len; u32 crc; char name[]} records, or None if absent."""
-    out: dict[str, str] = {}
-    offset = 0
-    while offset < len(data):
-        if data[offset:] == b"\0" * (len(data) - offset):
-            break
-        if offset + 8 > len(data):
-            return None
-        length, crc = struct.unpack_from("<II", data, offset)
-        if length < 9 or offset + length > len(data):
-            return None
-        name = data[offset + 8 : offset + length].split(b"\0")[0].decode("ascii", "replace")
-        if not _SYMBOL_NAME_RE.match(name):
-            return None
-        out[name] = f"0x{crc:08x}"
-        offset += length
-    return out or None
-
-
-def parse_versions_section(data: bytes) -> dict[str, str]:
-    """symbol -> CRC from a __versions section.
-
-    `modprobe --dump-modversions` only understands the fixed-layout records older kernels
-    emit: struct modversion_info is MODULE_NAME_LEN bytes, an unsigned long CRC followed by
-    the name padded to the rest. Kernels that moved to compact records store variable-length
-    {u32 len; u32 crc; char name[]} entries and kmod rejects the whole section with EINVAL,
-    so read both layouts here.
-    """
-    compact = _parse_compact_versions(data)
-    if compact is not None:
-        return compact
-    out: dict[str, str] = {}
-    for index in range(0, len(data) - len(data) % _MODULE_NAME_LEN, _MODULE_NAME_LEN):
-        crc = int.from_bytes(data[index : index + _ULONG_SIZE], "little") & 0xFFFFFFFF
-        name = data[index + _ULONG_SIZE : index + _MODULE_NAME_LEN]
-        name = name.split(b"\0")[0].decode("ascii", "replace")
-        if name:
-            out[name] = f"0x{crc:08x}"
-    return out
+    return bm.has_modversions_section(ko_path, run_fn=run)
 
 
 def parse_modversions(path: Path) -> dict[str, str] | None:
-    """Return imported symbol CRCs, or None if CONFIG_MODVERSIONS is off."""
-    out: dict[str, str] = {}
-    modprobe_bin = find_tool("modprobe")
-    with uncompressed_ko(path) as ko:
-        # Basic records omit long names even when kmod reports a successful dump.
-        extended = read_extended_modversions(ko)
-        if extended is not None:
-            return extended
-        proc = subprocess.run(
-            [modprobe_bin, "--dump-modversions", str(ko)],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
-            if not has_modversions_section(ko):
-                return None
-            section = read_section_bytes(ko, "__versions")
-            parsed = parse_versions_section(section) if section else {}
-            if parsed:
-                return parsed
-            if proc.stderr:
-                print(proc.stderr, file=sys.stderr, end="")
-            raise subprocess.CalledProcessError(
-                proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
-            )
-        for line in proc.stdout.splitlines():
-            parts = line.split()
-            if len(parts) == 2:
-                out[parts[1]] = parts[0]
-    return out
-
-
-def parse_symvers(path: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for line in path.read_text().splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            out[parts[1]] = parts[0]
-    return out
+    return bm.parse_modversions(
+        path,
+        find_tool_fn=find_tool,
+        uncompressed_ko_fn=uncompressed_ko,
+        read_extended_fn=read_extended_modversions,
+        has_modversions_fn=has_modversions_section,
+        read_section_fn=read_section_bytes,
+        parse_versions_fn=parse_versions_section,
+        subprocess_run_fn=subprocess.run,
+    )
 
 
 def evaluate_conformance(
@@ -265,33 +134,25 @@ def evaluate_conformance(
         else []
     )
 
-    if modversions_enabled:
-        assert stock_ms_crcs is not None and stock_drm_crcs is not None and bridge_modvers is not None
-        stock_required_crcs = {**stock_drm_crcs, **stock_ms_crcs}
-        crc_mismatches = [
-            {"symbol": s, "stock_crc": stock_required_crcs.get(s), "bridge_crc": combined_symvers.get(s)}
-            for s in required_from_nvidia
-            if stock_required_crcs.get(s) != combined_symvers.get(s)
-        ]
-    elif modversions_mismatch:
-        stock_required_crcs = {**(stock_drm_crcs or {}), **(stock_ms_crcs or {})}
-        if bridge_modvers is not None:
-            crc_mismatches = [
-                {
-                    "symbol": s,
-                    "stock_crc": stock_required_crcs.get(s),
-                    "bridge_crc": combined_symvers.get(s),
-                }
-                for s in required_from_nvidia
-                if s in stock_required_crcs
-                and s in combined_symvers
-                and stock_required_crcs.get(s) != combined_symvers.get(s)
-            ]
-        else:
-            crc_mismatches = []
-    else:
-        stock_required_crcs = {}
-        crc_mismatches = []
+    stock_required_crcs = {}
+    crc_mismatches = []
+    for consumer, imports, crcs in (
+        ("stock_drm", stock_drm_und, stock_drm_crcs),
+        ("stock_modeset", stock_ms_und, stock_ms_crcs),
+    ):
+        if crcs is None or bridge_modvers is None:
+            continue
+        for symbol in sorted(imports & stock_nv_def):
+            stock_crc = crcs.get(symbol)
+            bridge_crc = combined_symvers.get(symbol)
+            if stock_crc is not None:
+                stock_required_crcs[symbol] = stock_crc
+            if not modversions_enabled and (stock_crc is None or bridge_crc is None):
+                continue
+            if stock_crc is None or stock_crc != bridge_crc:
+                crc_mismatches.append({
+                    "symbol": symbol, "consumer": consumer, "stock_crc": stock_crc, "bridge_crc": bridge_crc,
+                })
 
     missing_bridge_exports = [
         s for s in required_from_nvidia if s not in combined_symvers or s not in combined_def
@@ -380,7 +241,9 @@ def evaluate_conformance(
         "stock_drm_modeset_nvkmskapi_crc_mismatches": stock_pair_crc_mismatches,
         "required_symbol_count": len(required_from_nvidia),
         "bridge_exported_count": len(required_from_nvidia) - len(missing_bridge_exports),
-        "exact_crc_match_count": (len(required_from_nvidia) - len(crc_mismatches)) if modversions_enabled else 0,
+        "exact_crc_match_count": (
+            len(required_from_nvidia) - len({m["symbol"] for m in crc_mismatches}) if modversions_enabled else 0
+        ),
         "rust_ffi_backing_count": len(bridge_nv_rs_imports),
         "symbol_crcs": {
             s: {

@@ -6,6 +6,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 MODESET_C = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+EXPORTS_C = ROOT / "kernel-open/nvidia/modeset_iface_exports.c"
+PCI_DRIVER_C = ROOT / "kernel-open/nvidia/pci_driver.c"
 
 
 def extract_function(source: str, signature_prefix: str) -> str:
@@ -50,6 +52,32 @@ class ModesetDispInstmemRestoreTests(unittest.TestCase):
     def test_save_ignores_a_disabled_pointer(self) -> None:
         fn = extract_function(self.source, "static void kms_save_disp_instmem(")
         self.assertIn("if (cfg == 0U)\n\t\treturn;", fn)
+
+    def test_teardown_clears_fe_after_rm_free_and_before_dma_free(self) -> None:
+        put_fn = extract_function(self.source, "static void kms_put_device_locked(")
+        detach_pos = put_fn.find("nv_rs_modeset_gsp_detach_pushbuf(")
+        rm_free_pos = put_fn.find("kms_rm_free_status(h_client, 0, h_client)")
+        save_pos = put_fn.find("kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before)")
+        clear_pos = put_fn.find("writel(0U, dev->disp_fe + 0x10010U)")
+        dma_free_pos = put_fn.find("nv_rs_modeset_dma_free(&dev->core_pb)")
+        self.assertGreater(detach_pos, 0)
+        self.assertGreater(rm_free_pos, detach_pos)
+        self.assertGreater(save_pos, rm_free_pos, "FE_PBCLIENT must stay live through detach and RmFree")
+        self.assertGreater(clear_pos, save_pos)
+        self.assertGreater(dma_free_pos, clear_pos, "FE_PBCLIENT must stop before pushbuffer DMA is freed")
+
+    def test_saved_pointer_persists_in_core_module_across_modeset_reload(self) -> None:
+        exports = EXPORTS_C.read_text(encoding="utf-8")
+        pci = PCI_DRIVER_C.read_text(encoding="utf-8")
+        save_fn = extract_function(self.source, "static void kms_save_disp_instmem(")
+        restore_fn = extract_function(self.source, "static void kms_restore_disp_instmem(")
+        self.assertIn("nv_rs_modeset_save_disp_instmem(gpu_id, cfg, addr)", save_fn)
+        self.assertIn("nv_rs_modeset_get_disp_instmem(dev->gpu_id, &saved.cfg, &saved.addr)", restore_fn)
+        self.assertIn("EXPORT_SYMBOL(nv_rs_modeset_save_disp_instmem);", exports)
+        self.assertIn("EXPORT_SYMBOL(nv_rs_modeset_get_disp_instmem);", exports)
+        self.assertIn("void nv_rs_modeset_clear_disp_instmem(u32 gpu_id)", exports)
+        # Cleared on GPU remove, PM suspend teardown, and FLR so a fresh GSP boot never restores stale state.
+        self.assertGreaterEqual(pci.count("nv_rs_modeset_clear_disp_instmem("), 3)
 
 
 if __name__ == "__main__":

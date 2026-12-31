@@ -1,11 +1,15 @@
 """release_retained (pci_driver.c): what it refuses, and that memory is freed only after a successful reset."""
-import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 PRELUDE = r"""
 #include <assert.h>
 #include <errno.h>
@@ -43,17 +47,18 @@ static int pci_dev_trylock(struct pci_dev *p) {
     assert(p->dev.pm && !p->dev.locked); p->dev.locked = !lock_busy; return !lock_busy;
 }
 static void pci_dev_unlock(struct pci_dev *p) { assert(p->dev.locked); p->dev.locked = false; }
-static bool gone_before_lock;
+static bool gone_before_lock, claim_pinned;
 static bool nv_rs_has_retained(struct device *d) { return kept && !(d->locked && gone_before_lock); }
 static int nv_rs_pci_flr_unbound(struct pci_dev *p) { assert(p->dev.locked); ++resets; return reset_error; }
 static unsigned int nv_rs_free_retained(struct device *d) {
-    assert(d->locked && resets && !reset_error && quiesced); freed = true; return 3;
+    assert(d->locked && resets && !reset_error && quiesced); freed = true; kept = claim_pinned; return 3;
 }
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0x100; }
 static bool table_full;
 static bool nv_rs_modeset_dma_note_gpu_quiescence(u32 id, bool q) {
     assert(id == 0x100 && !freed); quiesced = q && !table_full; return !table_full;
 }
+static void nv_rs_modeset_clear_disp_instmem(u32 id) { assert(id == 0x100); }
 """
 MAIN = r"""
 static ssize_t run(const char *name, bool has, int error) {
@@ -76,6 +81,7 @@ int main(void) {
     vfs = 1; assert(run(name, true, 0) == -EBUSY && !resets && !freed); vfs = 0;
     sriov_pending = true; assert(run(name, true, 0) == -EBUSY && !resets && !freed); sriov_pending = false;
     table_full = true; assert(run(name, true, 0) == -ENOSPC && resets == 1 && !freed); table_full = false;
+    claim_pinned = true; assert(run(name, true, 0) == -EBUSY && resets == 1 && freed); claim_pinned = false;
     assert(run(name, true, 0) == (ssize_t)strlen(name) && resets == 1 && freed);
     return 0;
 }
@@ -90,9 +96,9 @@ class ReleaseRetainedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             c, exe = Path(d) / "fixture.c", Path(d) / "fixture"
             c.write_text(PRELUDE + store + MAIN)
-            subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)],
-                           check=True)
-            subprocess.run([str(exe)], check=True)
+            subprocess.run([*cc_cmd(), "-UNDEBUG", "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)],
+                           check=True, timeout=60)
+            run_probe(exe, "release_retained")
 
 
 if __name__ == "__main__":

@@ -203,6 +203,36 @@ impl PageMask {
         Some(BlockRegion::new(first, outer))
     }
 
+    /// Like [`Self::next_contiguous_run`], joining consecutive set runs whenever every intervening
+    /// zero page is set in `may_bridge` (stock divergence SD-4354, helper-only — no production caller yet).
+    ///
+    /// Caller obligation: `may_bridge` may contain ONLY live pages that are not mapped on the CPU
+    /// (i.e. inside `live_mask` and outside `cpu_mapped`), so coalescing alternating runs into one
+    /// `unmap_mapping_range` never crosses a closed hole (which could belong to another mapping of
+    /// the file and SIGBUS) or a kept CPU PTE.
+    pub fn next_coalesced_run(
+        &self,
+        from_page: usize,
+        may_bridge: &PageMask,
+    ) -> Option<BlockRegion> {
+        // stock divergence SD-4354: spans unset pages permitted by `may_bridge` instead of emitting
+        // one run per contiguous set subregion.
+        let first_run = self.next_contiguous_run(from_page)?;
+        let first = usize::from(first_run.first);
+        let mut outer = usize::from(first_run.outer);
+        while outer < PAGES_PER_BLOCK {
+            let Some(next_run) = self.next_contiguous_run(outer) else {
+                break;
+            };
+            let gap = BlockRegion::new(outer, usize::from(next_run.first));
+            if may_bridge.region_weight(gap) != gap.num_pages() as u32 {
+                break;
+            }
+            outer = usize::from(next_run.outer);
+        }
+        Some(BlockRegion::new(first, outer))
+    }
+
     /// `uvm_page_mask_region_weight`.
     pub fn region_weight(&self, region: BlockRegion) -> u32 {
         region.pages().filter(|p| self.test(*p)).count() as u32
@@ -2349,10 +2379,10 @@ pub const fn make_vid_pte(phys: u64, prot: Protection) -> u64 {
     super::mmu_v2::make_pte_4k_kind(phys, true, prot, true, PTE_KIND_GENERIC_MEMORY)
 }
 
-/// Encodes a managed remote SYS PTE (`SYS_COH`, `VOL=1` uncached, `PTE_KIND_PITCH`, `uvm_va_block.c:131-156`).
-/// Stock writes GENERIC_MEMORY from Turing on (stock divergence SD-52).
+/// Encodes a managed remote SYS PTE (`SYS_COH`, `VOL=1` uncached, `GENERIC_MEMORY 0x06`; `uvm_va_block.c:131-156`,
+/// `uvm_turing_mmu.c:241-314`).
 pub const fn make_sys_pte(dma: u64, prot: Protection) -> u64 {
-    super::mmu_v2::make_pte_4k_kind(dma, false, prot, false, super::mmu_v2::PTE_KIND_PITCH)
+    super::mmu_v2::make_pte_4k_kind(dma, false, prot, false, PTE_KIND_GENERIC_MEMORY)
 }
 
 /// Wrapping-safe `UvmCh` semaphore progress check: returns `true` when `progress` has reached or passed `target`
@@ -2473,7 +2503,7 @@ pub enum PlanStep {
         volatile: bool,
         prot: Protection,
     },
-    /// Write remote SYS PTEs (`SYS_COH`, `VOL=1`, `RWA`, `PTE_KIND_PITCH`) for `masks.gpu_map_sys`.
+    /// Write remote SYS PTEs (`SYS_COH`, `VOL=1`, `RWA`, `GENERIC_MEMORY 0x06`) for `masks.gpu_map_sys`.
     MapGpuSysRemote {
         pte_size: PteSize,
         kind: u8,
@@ -2564,6 +2594,29 @@ impl MigrationPlan {
 
     pub const fn outcome(&self) -> PlanOutcome {
         self.outcome
+    }
+
+    /// Number of video-memory pages populated by the copy engine in [`PlanStep::CePopulateAndWait`]
+    /// steps (`zero_count + copy_count`).
+    ///
+    /// Counts only [`PlanStep::CePopulateAndWait`] and explicitly excludes cross-owner eviction
+    /// scrubs ([`PlanStep::RecycleOrReleaseVramChunk`] with `scrub_full_chunk: true`) and
+    /// VRAM-to-sysmem copies ([`PlanStep::CeCopyToCpuAndWait`]). Returns `0` for already
+    /// GPU-resident blocks, [`PlanOutcome::PoolEmptySysmemFallback`] plans (where
+    /// `PlanMasks::zero_pages` is zeroed by the CPU), CPU migrations, evictions, and no-ops.
+    pub fn ce_populate_pages(&self) -> u32 {
+        let mut total = 0u32;
+        for step in self.steps() {
+            if let PlanStep::CePopulateAndWait {
+                zero_count,
+                copy_count,
+                ..
+            } = *step
+            {
+                total += u32::from(zero_count) + u32::from(copy_count);
+            }
+        }
+        total
     }
 }
 
@@ -2752,7 +2805,7 @@ pub fn plan_make_resident_gpu_into(
                 } else {
                     PteSize::Pte4K
                 },
-                kind: super::mmu_v2::PTE_KIND_PITCH as u8,
+                kind: PTE_KIND_GENERIC_MEMORY as u8,
                 volatile: true,
                 prot: Protection::ReadWriteAtomic,
             });
@@ -3296,7 +3349,7 @@ pub fn plan_set_accessed_by_gpu_into(
             } else {
                 PteSize::Pte4K
             },
-            kind: super::mmu_v2::PTE_KIND_PITCH as u8,
+            kind: PTE_KIND_GENERIC_MEMORY as u8,
             volatile: true,
             prot: Protection::ReadWriteAtomic,
         });

@@ -10,6 +10,7 @@ name: security-scan
 # Runs on pull_request, so fork PRs get no secrets. It needs none.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: "41 4 * * 1"          # weekly full audit of master
   workflow_dispatch:
@@ -25,6 +26,7 @@ jobs:
   security-scan:
     name: security-scan
     runs-on: ubuntu-24.04
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -76,13 +78,13 @@ jobs:
         if: steps.backend.outputs.scanner == 'osv'
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # Scan the base and the actual integration tree, not a moving named ref.
-          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-          [[ "$(git rev-parse HEAD^1)" == "$BASE_SHA" && "$(git rev-parse HEAD^2)" == "$HEAD_SHA" ]]
+          # The event's base.sha can be older than the base GitHub merged onto; take that one from the merge.
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse HEAD^2)" == "$HEAD_SHA" ]]
+          BASE_SHA=$(git rev-parse HEAD^1)
 
           scan_dir=$(mktemp -d)
           trap 'rm -rf -- "$scan_dir"' EXIT

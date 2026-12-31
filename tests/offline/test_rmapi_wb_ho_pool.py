@@ -26,10 +26,15 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 SOURCE = ROOT / "kernel-open/nvidia/rmapi_node.c"
 
 HARNESS = r"""
@@ -582,6 +587,7 @@ static unsigned int get_order(unsigned long size)
 /* Runs once inside `kvmalloc()`: the first point after `os_alloc_pages` admission where the
  * allocation lock is released and another thread can drain a pool the admission counted. */
 static void (*g_on_kvmalloc)(void);
+static bool is_power_of_2(unsigned long n) { return n != 0 && (n & (n - 1)) == 0; }
 static void *kvmalloc(size_t sz, gfp_t gfp)
 {
     void (*hook)(void) = g_on_kvmalloc;
@@ -689,6 +695,7 @@ static u64 g_ledger_memory_max;
 static bool g_ledger_underflow;
 
 struct nv_rs_rmapi_alloc {
+    bool gtt_backing;
     u64 token;
     u64 count;
     u32 cache;
@@ -799,6 +806,7 @@ static void unpin_user_pages_dirty_lock(struct page **p, u64 n, bool w)
 }
 static void nv_rs_rmapi_put_sources(void *s, u64 n) { (void)s; (void)n; }
 static void nv_rs_rmapi_shared_release(void *e) { (void)e; }
+static void nv_rs_gtt_release(u64 count) { (void)count; abort(); /* no spilled allocation here */ }
 static void nv_rs_ext_release_work_fn(struct work_struct *w) { (void)w; }
 static int nv_rs_sysmem_make_wc(struct page **p, u64 n)
 {
@@ -1548,6 +1556,7 @@ int main(void)
         u64 c_wb = 0, c_wbho = 0, c_pat = 0;
 
         CHECK(nv_rs_rmapi_total_pool_pages() == 128, "sc5: 128p across all 3 pools");
+        CHECK(nv_rs_rmapi_reclaimable_pool_pages() == 96, "sc5: order-0 WB is not reclaimable");
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         CHECK(mock_reserve_reuse(NV_RS_POOL_WB, 16, &c_wb), "sc5: reserve WB o0");
         CHECK(mock_reserve_reuse(NV_RS_POOL_WB_HO, 16, &c_wbho), "sc5: reserve WB_HO");
@@ -1760,6 +1769,7 @@ int main(void)
     reset_all();
     {
         u64 tok_o0_only = 0, tok_mixed = 0;
+        size_t limit;
 
         /* 8a. 16-page WB alloc served 100% from order-0 WB pool reports o0_pooled=16. */
         for (size_t i = 0; i < 16; i++)
@@ -1785,6 +1795,55 @@ int main(void)
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 && g_wb_o0_pages == 0,
               "sc8b: both WB pools consumed cleanly");
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_mixed], 50);
+
+        /* 8c. A 64 KiB GPU page takes fresh aligned runs even when the pools could cover it. */
+        reset_all();
+        push_chunk(&nv_rs_wb_ho_pool, 0, 32);
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, 0x10000, false, 0, &tok_mixed) == 0,
+              "sc8c: 64 KiB-page alloc succeeds");
+        CHECK(g_last_telem.ho_pooled == 0 && g_last_telem.o0_pooled == 0 &&
+              g_last_telem.fresh == 32 && nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc8c: 64 KiB-page alloc leaves the pools alone");
+        CHECK(page_to_pfn(g_reg_allocs[tok_mixed]->pages[0]) % 16 == 0 &&
+              page_to_pfn(g_reg_allocs[tok_mixed]->pages[16]) % 16 == 0,
+              "sc8c: 64 KiB runs are naturally aligned");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_mixed], 32);
+        /* Without a free chunk of that order it fails whole: single pages would not be aligned. */
+        g_fail_sub_orders = true;
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, 0x10000, false, 0, &tok_mixed) == NV_RS_STATUS_NO_MEMORY,
+              "sc8c: 64 KiB-page alloc fails without an aligned chunk");
+        g_fail_sub_orders = false;
+        /* A second chunk that does not come gives the first one back, and the reservation with it. */
+        limit = ((g_fresh_next + 15) & ~(size_t)15) + 16;
+        g_fresh_limit = limit;
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, 0x10000, false, 0, &tok_mixed) == NV_RS_STATUS_NO_MEMORY,
+              "sc8c: 64 KiB-page alloc fails on its second chunk");
+        CHECK(g_ledger_live == 0 && g_ledger_reserved == 0 && g_fresh_limit == limit + 16,
+              "sc8c: the first chunk and the reservation are returned");
+        g_fresh_limit = FRESH_ARENA_PAGES;
+        /* A split or oversized GPU page is refused, and one that is no power of two or below the kernel's. */
+        CHECK(nv_rs_rmapi_os_alloc_pages(24, 0x10000, false, 0, &tok_mixed) == NV_RS_STATUS_NOT_SUPPORTED &&
+              nv_rs_rmapi_os_alloc_pages(1024, 0x400000, false, 0, &tok_mixed) == NV_RS_STATUS_NOT_SUPPORTED &&
+              nv_rs_rmapi_os_alloc_pages(1, 0, false, 0, &tok_mixed) == NV_RS_STATUS_NOT_SUPPORTED,
+              "sc8c: split, oversized and zero GPU pages are refused");
+        CHECK(nv_rs_rmapi_os_alloc_pages(4, 0x3000, false, 0, &tok_mixed) == NV_RS_STATUS_NOT_SUPPORTED &&
+              nv_rs_rmapi_os_alloc_pages(1, 0x800, false, 0, &tok_mixed) == NV_RS_STATUS_NOT_SUPPORTED,
+              "sc8c: 12 KiB and 2 KiB GPU pages are refused");
+        /* 2 MiB is the largest: one aligned run of 512. */
+        CHECK(nv_rs_rmapi_os_alloc_pages(512, 0x200000, false, 0, &tok_mixed) == 0 &&
+              page_to_pfn(g_reg_allocs[tok_mixed]->pages[0]) % 512 == 0 &&
+              g_reg_allocs[tok_mixed]->pages[511] == g_reg_allocs[tok_mixed]->pages[0] + 511,
+              "sc8c: a 2 MiB GPU page is one aligned run");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_mixed], 512);
+        reset_all();
+        push_chunk(&nv_rs_wb_ho_pool, 0, 32);
+        /* At a full budget the pooled pages do not admit it: they are not the pages it will hold. */
+        g_ledger_memory_max = 32;
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, 0x10000, false, 0, &tok_mixed) == 0 && g_ledger_live == 32 &&
+              nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
+              "sc8c: 64 KiB-page alloc at a full budget takes the pool's room, not its pages");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_mixed], 32);
+        g_ledger_memory_max = 1024;
         CHECK(check_invariants("sc8 done") == 0, "sc8 done invariants");
     }
 
@@ -3459,20 +3518,24 @@ class RmapiWbHoPoolTests(unittest.TestCase):
         )
 
     def _compile_and_run(self, extra_cflags: tuple[str, ...] = ()) -> None:
-        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
-        if cc is None:
-            self.skipTest("no C compiler")
+        if os.environ.get("CC", "").strip():
+            compiler = cc_cmd()
+        else:
+            cc = shutil.which("cc") or shutil.which("gcc")
+            if cc is None:
+                self.skipTest("no C compiler")
+            compiler = [cc]
         harness = self._build_harness()
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "wb_ho_pool.c"
             binary = Path(directory) / "wb_ho_pool"
             source.write_text(harness, encoding="utf-8")
             subprocess.run(
-                [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *extra_cflags, source, "-o", binary],
+                [*compiler, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *extra_cflags, source, "-o", binary],
                 check=True,
+                timeout=60,
             )
-            result = subprocess.run([binary], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            run_probe(binary, f"rmapi_wb_ho_pool:{self._testMethodName}", timeout=60)
 
     def test_wb_ho_pool_invariants_and_lifecycle(self):
         self._compile_and_run()

@@ -11,12 +11,17 @@ record what it sends.
 """
 
 from pathlib import Path
-import os
 import re
-import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
+
+_VM_TESTS = str(Path(__file__).resolve().parents[1] / "vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 
 MODESET_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
@@ -46,9 +51,10 @@ HARNESS_PREFIX = r"""
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define BUILD_BUG_ON(c) _Static_assert(!(c), "BUILD_BUG_ON")
-#define pr_warn(...) (g_warnings++)
+#define pr_warn(...) (g_warnings++, snprintf(g_warning, sizeof(g_warning), __VA_ARGS__))
 
 static int g_warnings;
+static char g_warning[160];
 static u32 g_alloc_status, g_control_status;
 static int g_alloc_calls, g_control_calls;
 static u32 g_alloc[5], g_control[4];
@@ -109,6 +115,7 @@ int main(int argc, char **argv)
 
     if (!strcmp(argv[1], "alloc-fails")) {
         assert(g_control_calls == 0 && g_warnings == 1);
+        assert(strstr(g_warning, "failed to register the display hotplug event: 0x51\n"));
         return 0;
     }
     /* NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS: event, action, bNotifyState, info32, info16. */
@@ -118,6 +125,8 @@ int main(int argc, char **argv)
     assert(word(g_control_params, 0) == 1 && word(g_control_params, 1) == 2);
     assert(word(g_control_params, 2) == 0 && word(g_control_params, 3) == 0 && word(g_control_params, 4) == 0);
     assert(g_warnings == (strcmp(argv[1], "control-fails") ? 0 : 1));
+    if (!strcmp(argv[1], "control-fails"))
+        assert(strstr(g_warning, "failed to enable display hotplug notifications: 0x56\n"));
     kms_rm_hotplug_event(NULL, NULL, NV_KMS_H_HOTPLUG_EVENT, 0, 0); /* nothing to do, must not fault */
     return 0;
 }
@@ -146,12 +155,14 @@ class ModesetHotplugEventTests(unittest.TestCase):
         src = Path(cls.tmp.name) / "hotplug_event.c"
         src.write_text("\n".join(parts))
         cls.binary = Path(cls.tmp.name) / "hotplug_event"
-        cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
-        subprocess.run([*cc, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-parameter", "-o", str(cls.binary),
+        subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-parameter", "-o", str(cls.binary),
                         str(src)], check=True)
 
     def run_case(self, name: str) -> None:
-        done = subprocess.run([str(self.binary), name], capture_output=True, text=True, timeout=30)
+        try:
+            done = subprocess.run([str(self.binary), name], check=False, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            raise AssertionError(f"modeset_hotplug_event ({name}) probe timed out after 30s") from exc
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_event_is_allocated_below_the_subdevice_and_its_notification_enabled(self) -> None:
@@ -169,6 +180,11 @@ class ModesetHotplugEventTests(unittest.TestCase):
         call = init.index("kms_register_hotplug_event(h_client);")
         self.assertLess(subdevice, call)
         self.assertEqual(init.count("kms_register_hotplug_event("), 1)
+
+    def test_run_case_timeout_names_case_and_budget(self) -> None:
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["probe"], 30)):
+            with self.assertRaisesRegex(AssertionError, r"modeset_hotplug_event \(ok\) probe timed out after 30s"):
+                self.run_case("ok")
 
 
 if __name__ == "__main__":

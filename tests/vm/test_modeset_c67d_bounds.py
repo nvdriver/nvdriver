@@ -7,6 +7,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
+
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 MOCK = r"""
@@ -35,7 +40,7 @@ class CoreBoundsTests(unittest.TestCase):
         source = SOURCE.read_text()
         defines = "\n".join(line for line in source.splitlines() if line.startswith("#define NVDISP_"))
         cursor = function(source, "static void kms_hw_push_cursor_core(")
-        detach = function(source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{")
+        detach = function(source, "static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool audio_returns)\n{")
         commit = function(source, "static int kms_hw_commit_head(")
         # Keep the actual selection and method calls. Other methods in the commit
         # depend on the display channel and do not affect these payloads.
@@ -67,7 +72,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
                              function(source, disabled) if disabled in source else "", cursor, wrapper))
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "record.so"
-            subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Werror", "-x", "c",
+            subprocess.run([*cc_cmd(), "-shared", "-fPIC", "-Wall", "-Werror", "-x", "c",
                             "-", "-o", lib], input=program, text=True, check=True)
             run = ctypes.CDLL(str(lib)).run
             run.argtypes = [ctypes.c_uint32] * 4

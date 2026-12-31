@@ -151,8 +151,9 @@ struct nv_rs_modeset_dma_buf {
 struct sg_table;
 struct device;
 
-/* The host backing of a scanout sysmem entry that a retained session still holds when the modeset
- * module unloads: its pages, the RM page pin and the DMA mapping the firmware may still read through.
+/* The backing of a scanout entry that a retained session still holds when the modeset module unloads:
+ * for sysmem its pages, the RM page pin and the DMA mapping the firmware may still read through, for
+ * video memory the token of its allocation.
  * It is embedded in the entry, so handing it to the core module (nv_rs_modeset_sysmem_park) cannot
  * fail for want of memory, and `owner` is that entry's allocation, freed together with the backing.
  * Must match modeset_iface_exports.c. */
@@ -166,6 +167,7 @@ struct nv_rs_modeset_sysmem_park {
 	struct sg_table *sgt;
 	struct device *dma_dev;
 	void *owner;
+	u64 vram_token;
 };
 
 /* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
@@ -183,7 +185,12 @@ struct nv_rs_rm_free_cmd {
 
 struct nv_rs_kms_bar1_revoker {
 	struct list_head link;
-	void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
+	int (*revoke)(struct nv_rs_kms_bar1_revoker *rev, unsigned long deadline,
+		      bool permanent);
+	int (*commit)(struct nv_rs_kms_bar1_revoker *rev, bool permanent,
+		      bool has_deadline, unsigned long deadline);
+	int (*restore)(struct nv_rs_kms_bar1_revoker *rev, bool has_deadline,
+		       unsigned long deadline);
 };
 
 struct nv_rs_kms_memory {
@@ -200,7 +207,12 @@ struct nv_rs_kms_memory {
 	u64 bar1_cookie;
 	struct mutex bar1_lock;
 	bool bar1_revoked;
+	bool bar1_suspended;
+	bool bar1_peer_suspended;
 	bool bar1_zap_done;
+	bool bar1_drain_failed;
+	u64 bar1_revoke_pass;
+	u64 bar1_restore_done_pass;
 	struct mutex bar1_revoke_lock;
 	struct list_head bar1_revokers;
 	u32 rm_mem_handle;
@@ -210,6 +222,10 @@ struct nv_rs_kms_memory {
 	u32 cpu_cache;        /* CPU mappings of pages[]: 0 cached, 1 uncached, 2 write-combined */
 	void *kmap_addr;
 	u32 refcount;
+	u8  has_surface_params;    /* 1 when imported with NvKmsKapiPrivSurfaceParams */
+	u32 surface_layout;        /* 0 = BlockLinear, 1 = Pitch (NvKmsSurfaceMemoryLayout) */
+	u32 log2_gobs_per_block_y; /* Imported blockLinear.log2GobsPerBlock.y */
+	u32 pitch_in_blocks;       /* Imported blockLinear.pitchInBlocks (64B GOB units) */
 };
 
 struct nv_rs_kms_head_commit {
@@ -248,7 +264,8 @@ struct nv_rs_kms_device;
 struct nv_rs_kms_semsurf;
 struct nv_rs_kms_semsurf_waiter;
 
-typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+/* err: 0, or -ENODEV when the wait ended because its GPU went away. */
+typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, int err);
 
 bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss);
 int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
@@ -344,15 +361,23 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+	/* 0 and the caps (os_device_ptr set) of a GPU that nvidia_rs has bound and whose removal has not begun, without
+	 * opening it; else -ENODEV. An open_device() error does not tell whether the GPU is there. */
+	int (*query_bound_gpu)(u32 gpu_id, struct nv_rs_kms_gpu_caps *out_caps);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      6U
+#define NV_RS_KMS_ABI_VERSION      9U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);
 u16 nv_rs_device_file_initial_mode(void);
+/* True while the core module still records that the last teardown of this GPU confirmed the
+ * firmware stopped and has not yet settled its parked buffers with that verdict. */
+bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
+/* True while a GPU counts as ended without a confirmed stop of its firmware. */
+bool nv_rs_modeset_gpu_quarantined(u32 gpu_id);
 
 #endif /* _NV_RS_KMS_ABI_H_ */
