@@ -66,7 +66,10 @@ fn record_err(dst: &mut Result<(), NvStatus>, res: Result<(), NvStatus>) {
 /// (`0x6100ac`), W1C-clearing any non-SV bits as `gf119_disp_intr` does, and
 /// returns that single stop bit (`SV1`, `SV2`, or `SV3`) or `0`. Any higher
 /// simultaneously pending SV stop bits remain latched in hardware for the next
-/// interrupt pass so [`run_supervisor`] never drops a stop.
+/// interrupt pass; note that carrying a second latched stop across passes assumes
+/// hardware repopulates `SUPERVISOR_HEAD` change masks after restart (unverified
+/// on hardware — if false, masks must be preserved across passes before runtime
+/// wiring).
 pub fn ack_supervisor_irq(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     let dispatch = read32_checked(io, irq_regs::NV_PDISP_DSI_RM_INTR_DISPATCH)?;
     if (dispatch & irq_regs::DISPATCH_SV_BIT) == 0 {
@@ -121,6 +124,20 @@ pub fn sor_control(
     })
 }
 
+fn detach_changed_heads<I: RegisterIo>(
+    io: &mut I,
+    changes: &[u32; HEADS as usize],
+    stage: u8,
+    steps: &mut impl SupervisorSteps<I>,
+    result: &mut Result<(), NvStatus>,
+) {
+    for head in 0..HEADS {
+        if (changes[usize::from(head)] & HEAD_OUTPUT_CHANGE) != 0 {
+            record_err(result, steps.detach(io, head, stage));
+        }
+    }
+}
+
 fn for_changed_heads<I: RegisterIo>(
     io: &mut I,
     changes: &[u32; HEADS as usize],
@@ -167,17 +184,9 @@ pub fn run_supervisor<I: RegisterIo>(
     // `nouveau` handles one stop per pass, lowest first.
     if result.is_ok() {
         if (pending & irq_regs::SV_INTR_SV1) != 0 {
-            for head in 0..HEADS {
-                if (changes[usize::from(head)] & HEAD_OUTPUT_CHANGE) != 0 {
-                    record_err(&mut result, steps.detach(io, head, 1));
-                }
-            }
+            detach_changed_heads(io, &changes, 1, steps, &mut result);
         } else if (pending & irq_regs::SV_INTR_SV2) != 0 {
-            for head in 0..HEADS {
-                if (changes[usize::from(head)] & HEAD_OUTPUT_CHANGE) != 0 {
-                    record_err(&mut result, steps.detach(io, head, 2));
-                }
-            }
+            detach_changed_heads(io, &changes, 2, steps, &mut result);
             for head in 0..HEADS {
                 if (changes[usize::from(head)] & HEAD_CLOCK_CHANGE) != 0 {
                     match assembled_pixel_khz(io, head) {
@@ -309,6 +318,13 @@ mod tests {
             self.count += 1;
             if offset == irq_regs::NV_PDISP_DSI_RM_INTR_SV {
                 self.status &= !value;
+            } else if offset >= SUPERVISOR_HEAD
+                && (offset - SUPERVISOR_HEAD).is_multiple_of(HEAD_STRIDE)
+            {
+                let head = ((offset - SUPERVISOR_HEAD) / HEAD_STRIDE) as usize;
+                if head < self.changes.len() {
+                    self.changes[head] = value;
+                }
             }
             Ok(())
         }
@@ -391,6 +407,10 @@ mod tests {
         assert_eq!(stop1, irq_regs::SV_INTR_SV1);
         assert_eq!(io.status, irq_regs::SV_INTR_SV2);
         assert_eq!(run_supervisor(&mut io, stop1, &mut steps), Ok(()));
+        assert_eq!(io.changes[0], 0);
+
+        // Model hardware repopulating SUPERVISOR_HEAD masks for SV2 after restart.
+        io.changes[0] = HEAD_OUTPUT_CHANGE | HEAD_CLOCK_CHANGE;
 
         // Second pass acknowledges and executes SV2.
         let stop2 = ack_supervisor_irq(&mut io).unwrap();
