@@ -720,11 +720,7 @@ pub fn direct_load<S: Io>(
     let status = dmem(io, falcon, 0, data_source, data_bytes)?;
     wr(io, falcon, BOOTVEC, 0)?;
     // Falcon+1c8, _nv028764rm.
-    if rd(io, falcon, CPUCTL)? & CPUCTL_ALIAS_EN != 0 {
-        wr(io, falcon, CPUCTL_ALIAS, CPUCTL_STARTCPU)?;
-    } else {
-        wr(io, falcon, CPUCTL, CPUCTL_STARTCPU)?;
-    }
+    super::falcon_cpu::start(io, falcon.base)?;
     falcon_slot_220(io, falcon, inputs, true)?;
     Ok(status)
 }

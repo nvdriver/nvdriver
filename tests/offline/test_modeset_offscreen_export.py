@@ -121,7 +121,8 @@ static struct module this_module;
 
 /* Faults to inject. */
 static int fail_register_pages, fail_register_sgt, needs_sync;
-static u32 fail_export, fail_free;
+static u32 fail_export, fail_free, quarantined_gpu;
+static bool nv_rs_modeset_gpu_quarantined(u32 gpu_id) { return gpu_id == quarantined_gpu; }
 /* Mock RM: one page-list memory object, and what the last export asked for. */
 static struct { u32 handle; int refs; void (*release)(void *); void *priv; struct module *owner;
                 struct page *const *pages; } ext;
@@ -402,6 +403,15 @@ int main(void)
     CHECK(export_to(46) == -EOPNOTSUPP && export.calls == 0);
     check_released(0);
     needs_sync = 0;
+
+    /* The GPU ended without a confirmed stop: a program could never free what it imports. No new buffer, and one
+     * from before is not exported and keeps no reference. */
+    new_offscreen_buffer();
+    quarantined_gpu = kms.gpu_id;
+    CHECK(!kms_alloc_memory(&kms, 4096, 0, 0, 1U));
+    CHECK(export_to(48) == -ENODEV && export.calls == 0);
+    check_released(0);
+    quarantined_gpu = 0;
 
     /* RM did not confirm the free: the handle may still be live, so its slot is not reused. */
     new_offscreen_buffer();

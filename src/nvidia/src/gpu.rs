@@ -46,6 +46,7 @@ pub mod clock_inputs;
 pub mod clock_level;
 pub mod clock_level_memory;
 pub mod clock_objects;
+pub mod clock_order;
 pub mod clock_owned;
 pub mod clock_pool;
 pub mod clock_preinit;
@@ -77,6 +78,7 @@ pub mod evo_pushbuf;
 #[cfg(test)]
 mod fake_gsp;
 pub mod falcon_boot;
+pub mod falcon_cpu;
 pub mod falcon_dmem;
 pub mod falcon_imem;
 pub mod falcon_ls_start;
