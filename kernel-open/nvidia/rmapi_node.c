@@ -3691,7 +3691,7 @@ static void nv_rs_ho_pool_trim_to(struct nv_rs_ho_pool *pool, u64 target_pages,
         }
         if (need_flush) {
             flushed_scrub = true;
-            flush_workqueue(system_wq);
+            flush_delayed_work(&pool->scrub_work);
             continue;
         }
         break;
@@ -7399,16 +7399,29 @@ void nv_rs_rmapi_os_release_retained(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
 
+/* Write-combined protection for `prot`. x86 uses pgprot_noncached() because pgprot_writecombine() is
+ * EXPORT_SYMBOL_GPL there; other architectures keep true write-combining (on arm64 pgprot_noncached()
+ * selects Device-nGnRnE, which disables write merging and requires strict alignment). */
+static pgprot_t nv_rs_rmapi_wc_prot(pgprot_t prot)
+{
+#ifdef CONFIG_X86
+    return pgprot_noncached(prot);
+#else
+    return pgprot_writecombine(prot);
+#endif
+}
+
 /* Kernel vmap protection for `alloc`:
  * - WB (`PAGE_KERNEL`) when `!alloc->kernel_uc`;
- * - WC (`pgprot_noncached(PAGE_KERNEL)`) when `alloc->kernel_wc` (matching its WC direct-map and WC user
- *   mappings with zero PAT aliasing) or for pinned user pages whose range lies wholly in WC user mappings;
+ * - WC (`pgprot_writecombine(PAGE_KERNEL)`, see nv_rs_rmapi_wc_prot) when `alloc->kernel_wc` (matching its WC
+ *   direct-map and WC user mappings with zero PAT aliasing) or for pinned user pages whose range lies wholly in
+ *   WC user mappings;
  * - UC (`PAGE_KERNEL_NOCACHE`) otherwise (`cache == 1` uncached, or `cache == 2` without x86 PAT). */
 static pgprot_t nv_rs_rmapi_kernel_prot(const struct nv_rs_rmapi_alloc *alloc)
 {
 #ifdef CONFIG_X86
     if (alloc->kernel_uc)
-        return nv_rs_rmapi_kernel_is_wc(alloc) ? pgprot_noncached(PAGE_KERNEL) : PAGE_KERNEL_NOCACHE;
+        return nv_rs_rmapi_kernel_is_wc(alloc) ? nv_rs_rmapi_wc_prot(PAGE_KERNEL) : PAGE_KERNEL_NOCACHE;
 #endif
     return PAGE_KERNEL;
 }
@@ -16193,7 +16206,7 @@ static int nv_rs_rmapi_dyn_bar1_mmap_setup(struct nv_rs_rmapi_file *context,
         nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
         vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
     }
-    vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+    vma->vm_page_prot = nv_rs_rmapi_wc_prot(vma->vm_page_prot);
     nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
     vma->vm_pgoff = map->pgoff;
     vma->vm_private_data = map;
@@ -16360,7 +16373,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         }
         vma->vm_pgoff = context->userd_pgoff;
         mutex_unlock(&nv_rs_rmapi_userd_lock);
-        vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+        vma->vm_page_prot = nv_rs_rmapi_wc_prot(vma->vm_page_prot);
         nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
         vma->vm_ops = &nv_rs_rmapi_userd_vm_operations;
         return 0;
@@ -16402,7 +16415,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
         }
         if (mapping.caching == 2)
-            vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+            vma->vm_page_prot = nv_rs_rmapi_wc_prot(vma->vm_page_prot);
         else
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
         nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
@@ -16460,7 +16473,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
      * one nv_rs_rmapi_pin_scan counts this area as. */
     switch (nv_rs_rmapi_user_cache(alloc)) {
     case 2:
-        vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+        vma->vm_page_prot = nv_rs_rmapi_wc_prot(vma->vm_page_prot);
         break;
     case 1:
         vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
