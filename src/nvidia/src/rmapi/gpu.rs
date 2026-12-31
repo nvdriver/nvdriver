@@ -5600,10 +5600,15 @@ impl PciePort {
     /// The Intel root-port device IDs checked by stock 580.178.04 `_nv049874rm`.
     const fn has_cross_root_p2p_erratum(self) -> bool {
         self.vendor == 0x8086
-            && (matches!(
+            && matches!(
                 self.device,
-                0x0e02..=0x0e0b | 0x3408..=0x3411 | 0x3420..=0x3421 | 0x3c02..=0x3c0b
-            ) || matches!(self.device & !0x4000, 0x2f01..=0x2f0b))
+                0x0e02..=0x0e0b
+                    | 0x2f01..=0x2f0b
+                    | 0x3408..=0x3411
+                    | 0x3420..=0x3421
+                    | 0x3c02..=0x3c0b
+                    | 0x6f01..=0x6f0b
+            )
     }
 
     /// A shared switch is below a single root port and does not exercise this path.
