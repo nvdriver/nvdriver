@@ -32,7 +32,7 @@ Seven kills total:
 Result: **0 faults — no Xid of any kind, 0 wrong words, every new context came up clean.
 fails=0 of 7.**
 
-## Two-card BAR assignment: 40-bit guest physical width is required (#5085 scenario)
+## Two-card BAR assignment: 40-bit guest physical width worked where 39 bits did not (#5085 scenario)
 
 Two V100-PCIE-16GB behind an x3130-class PCIe switch:
 
@@ -41,7 +41,10 @@ Two V100-PCIE-16GB behind an x3130-class PCIe switch:
 - At **40 bits** both cards are assigned, CUDA parity exits 0, and peer-to-peer copies are
   exact in both directions: 4.34 / 4.65 GB/s, ring 4.68 GB/s.
 
-One run each.
+One run each. That establishes 40 bits works and 39 bits did not in this configuration
+(two V100-PCIE-16GB, 24 GiB guest RAM, x3130-class switch); it does not establish that
+every 39-bit host fails or that 40 bits is the minimum everywhere. The floor in #5085 is
+a conservative contract derived from these measurements, not a universal law.
 
 ## Fault-handling regression evidence (#4964 scenario)
 
