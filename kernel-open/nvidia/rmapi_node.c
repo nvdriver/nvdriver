@@ -2675,6 +2675,9 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
         has_cap = file_ns_capable(file, &init_user_ns, CAP_SYS_NICE) ||
                   file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN);
 #else
+        /* Non-GPL build: file_ns_capable() is not available, so the LSM check (security_capable) is
+         * deliberately skipped here and only the raw capability bits and the init user namespace are
+         * checked. Confined LSM policy does not restrict this path. */
         has_cap = file->f_cred->user_ns && file->f_cred->user_ns->level == 0 &&
                   (cap_raised(file->f_cred->cap_effective, CAP_SYS_NICE) ||
                    cap_raised(file->f_cred->cap_effective, CAP_SYS_ADMIN));
@@ -2771,6 +2774,7 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
         !file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN))
         return -EPERM;
 #else
+    /* Non-GPL build: LSM check (security_capable) deliberately skipped; see the has_cap gate above. */
     if (!file->f_cred->user_ns || file->f_cred->user_ns->level != 0 ||
         (!cap_raised(file->f_cred->cap_effective, CAP_SYS_NICE) &&
          !cap_raised(file->f_cred->cap_effective, CAP_SYS_ADMIN)))
