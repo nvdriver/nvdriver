@@ -465,13 +465,24 @@ impl FlipLockTable {
 
     /// Initializes or resets all saved groups and scratch state in place without
     /// constructing a large stack temporary or emitting `memcpy`/`memset`.
-    pub fn init_in_place(&mut self) {
+    ///
+    /// Disables any active hardware lock groups via `disable_lock_group` before
+    /// clearing occupied slots and returns the number of cleared occupied slots
+    /// (0 on fresh zero-initialized storage).
+    pub fn init_in_place(&mut self, env: &mut impl FlipLockEnvironment) -> usize {
+        let mut cleared = 0usize;
         let mut i = 0usize;
         while i < MAX_SAVED_GROUPS {
-            self.slots[i].clear();
+            if self.slots[i].is_occupied() {
+                Self::disable_and_clear_slot(&mut self.slots[i], env);
+                cleared += 1;
+            } else {
+                self.slots[i].clear();
+            }
             i += 1;
         }
         self.scratch.clear();
+        cleared
     }
 
     /// Returns the number of currently saved flip-lock request groups.
@@ -1539,24 +1550,31 @@ mod tests {
 
     #[test]
     fn init_in_place_and_oversized_request_count_are_safe() {
+        let mut env = MockEnv::two_device_fixture(Some(17));
         let mut table = FlipLockTable::EMPTY;
+        assert_eq!(table.init_in_place(&mut env), 0);
+        assert!(env.disabled_calls.is_empty());
         assert!(table.is_empty());
         assert_eq!(table.len(), 0);
         for slot in 0..MAX_SAVED_GROUPS {
             assert!(table.get(slot).is_none());
         }
 
-        let mut env = MockEnv::two_device_fixture(Some(17));
         let buf = make_req_buf(true, &[(1, 1, &[1]), (2, 1, &[1])]);
         let out = table.submit_raw_580(&buf, &mut env).unwrap();
         assert_eq!(out.saved_slot, Some(0));
         assert_eq!(out.enabled_lock_group, Some(17));
         assert_eq!(table.len(), 1);
 
-        // In-place reset clears all occupied slots without constructing a stack temporary.
-        table.init_in_place();
+        // In-place reset disables active lock group 17 before clearing slots.
+        assert_eq!(table.init_in_place(&mut env), 1);
+        assert_eq!(env.disabled_calls.len(), 1);
+        assert_eq!(env.disabled_calls[0].0, 17);
         assert!(table.is_empty());
         assert!(table.get(0).is_none());
+        // A later teardown finds no stale active entry and issues no duplicate disable.
+        assert_eq!(table.on_lock_group_teardown(17, &mut env), 0);
+        assert_eq!(env.disabled_calls.len(), 1);
 
         // Defensive check: even an internally forged oversized count never panics.
         let mut forged = parse_request_580(&buf).unwrap();
