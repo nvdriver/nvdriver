@@ -14,7 +14,6 @@ use super::gp106_mclk::{
 };
 use super::rom_bit::BitTokenId;
 use super::vbios_image::{VbiosError, VbiosImage};
-use core::mem::MaybeUninit;
 use nv_rs_abi::NvStatus;
 
 pub const PCI_ID_TESLA_P4: u32 = 0x1bb3_10de;
@@ -312,7 +311,7 @@ fn commit_staged(
     cond_ptr: u32,
     ops: &[ShadowScript; MAX_SHADOW_OPS],
     op_cnt: usize,
-    ranges: &[MaybeUninit<Gp104MemClockRange>; MAX_MEM_CLOCK_RANGES],
+    ranges: &[Gp104MemClockRange; MAX_MEM_CLOCK_RANGES],
     rng_cnt: usize,
 ) {
     out.plan.mem = mem;
@@ -324,9 +323,7 @@ fn commit_staged(
     for (dst, &s) in out.plan.ops.iter_mut().zip(ops.iter()).take(op_cnt) {
         (dst.ptr, dst.cmd, dst.priv_index) = (s.ptr, s.cmd, s.priv_index);
     }
-    for (dst, r) in out.ranges.iter_mut().zip(ranges.iter()).take(rng_cnt) {
-        // SAFETY: the parser wrote `ranges[..rng_cnt]` before committing; only those are read.
-        let r = unsafe { r.assume_init_read() };
+    for (dst, &r) in out.ranges.iter_mut().zip(ranges.iter()).take(rng_cnt) {
         dst.min_mhz = r.min_mhz;
         dst.max_mhz = r.max_mhz;
         dst.delay_script_ptr = r.delay_script_ptr;
@@ -393,10 +390,10 @@ pub fn parse_gp104_clock_table<R: FnMut(u32) -> Option<u32>>(
         cmd: false,
         priv_index: 0,
     }; MAX_SHADOW_OPS];
-    // Left uninitialized: a zeroed staging array lowers to `memset` in the kernel object. Only the
-    // rows written below (`..rng_cnt`) are read by `commit_staged`.
-    let mut staged_ranges =
-        [const { MaybeUninit::<Gp104MemClockRange>::uninit() }; MAX_MEM_CLOCK_RANGES];
+    // A zeroed staging array lowers to `memset` in the kernel object; an opaque fill value does not.
+    // hygiene-allow: prevents LLVM from lowering the staged-range fill to memset
+    let fill = core::hint::black_box(Gp104MemClockRange::EMPTY);
+    let mut staged_ranges = [fill; MAX_MEM_CLOCK_RANGES];
     let mut at = add(table, hdr_sz)?;
     for _ in 0..entry_cnt {
         let (min_mhz, max_mhz) = (r16(img, at, 0)? & 0x3fff, r16(img, at, 2)? & 0x3fff);
@@ -416,14 +413,14 @@ pub fn parse_gp104_clock_table<R: FnMut(u32) -> Option<u32>>(
                     c_priv = Some(cmds.push(&mut staged_ops, &mut op_cnt, c_ptr)?);
                 }
             }
-            staged_ranges[rng_cnt].write(Gp104MemClockRange {
+            staged_ranges[rng_cnt] = Gp104MemClockRange {
                 min_mhz,
                 max_mhz,
                 delay_script_ptr: d_ptr,
                 cmd_script_ptr: c_ptr,
                 delay_priv_index: d_priv,
                 cmd_priv_index: c_priv,
-            });
+            };
             rng_cnt += 1;
         }
         at = next;
