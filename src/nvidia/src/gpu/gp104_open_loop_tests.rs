@@ -466,9 +466,45 @@ fn stop_reports_a_clock_that_cannot_be_put_back() {
         clocks.stop(&mut card, nap),
         Err(Error::Request(SYS, card.words[&SYS]))
     );
-    // The others are back.
+    // The others are back, and the clock is not reported as restored.
     assert_eq!(card.words[&GPC], GPC_BOOT);
     assert_eq!(card.words[&XBAR], XBAR_BOOT);
+    assert!(!clocks.restored());
+}
+
+#[test]
+fn a_foreign_word_at_boot_is_not_restored() {
+    let mut card = Card::new();
+    let mut clocks = OpenLoop::find(&mut card).unwrap();
+    // XBAR was never raised and still holds its VBIOS multiplier, but a foreign word was written.
+    card.words.insert(XBAR, 0x0020_064c);
+    assert_eq!(
+        clocks.stop(&mut card, nap),
+        Err(Error::Request(XBAR, 0x0020_064c))
+    );
+    assert!(!clocks.restored());
+    assert_eq!(card.words[&XBAR], 0x0020_064c);
+}
+
+#[test]
+fn a_descent_never_raises_a_follower_that_sits_at_its_boot_word() {
+    let mut card = Card::new();
+    let mut clocks = OpenLoop::find(&mut card).unwrap();
+    // The core clock is raised and the followers are at their VBIOS words.
+    card.words.insert(GPC, (GPC_BOOT & !NDIV) | (u32::from(MAX_NDIV) << 4));
+    clocks.held[0] = card.words[&GPC];
+    card.writes.clear();
+    clocks.stop(&mut card, nap).unwrap();
+    for &(request, word) in &card.writes {
+        if request != GPC {
+            assert!(
+                ndiv(word) <= BOOT_NDIV,
+                "{request:#x} raised to {word:#x} on the way down"
+            );
+        }
+    }
+    assert!(card.at_boot());
+    assert!(clocks.restored());
 }
 
 #[test]

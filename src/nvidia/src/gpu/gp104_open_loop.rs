@@ -148,6 +148,22 @@ pub struct OpenLoop {
     idle: u32,
     /// An error stopped the clocks; only [`stop`](Self::stop) writes after it.
     halted: bool,
+    /// The latest [`restore`](Self::restore) returned no error. A foreign word at a request is an
+    /// error even when the request's own word is the VBIOS's.
+    clean: bool,
+}
+
+/// Whether two request arrays hold the same words. A loop, not `==`: kernel-object code has no
+/// array or slice compare (AGENTS §4).
+fn same(a: &[u32; 3], b: &[u32; 3]) -> bool {
+    let mut index = 0;
+    while index < a.len() {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 impl OpenLoop {
@@ -193,6 +209,7 @@ impl OpenLoop {
             // Idle until the first sample with load: a start without work does not raise the clocks.
             idle: u32::MAX,
             halted: false,
+            clean: true,
         })
     }
 
@@ -211,9 +228,10 @@ impl OpenLoop {
         self.halted
     }
 
-    /// Whether every request holds the word the VBIOS left, by its last readback.
+    /// Whether every request holds the word the VBIOS left, by its last readback, and the latest
+    /// restore completed without error.
     pub fn restored(&self) -> bool {
-        self.held == self.boot && self.attempted == [None; 3]
+        self.clean && same(&self.held, &self.boot) && self.attempted.iter().all(Option::is_none)
     }
 
     /// The request of clock `index` for a core multiplier: never below what the VBIOS left, and
@@ -225,6 +243,17 @@ impl OpenLoop {
         }
         let share = (u32::from(core) * CLOCKS[index].percent / 100) as u16;
         boot & !NDIV | u32::from(share.max(ndiv(boot))) << 4
+    }
+
+    /// The request of clock `index` for a core multiplier on the way down: [`word`](Self::word),
+    /// but never a higher multiplier than the request holds, so a descent cannot raise a clock.
+    fn lower(&self, index: usize, core: u16) -> u32 {
+        let word = self.word(index, core);
+        if ndiv(word) > ndiv(self.held[index]) {
+            self.held[index]
+        } else {
+            word
+        }
     }
 
     /// Where the core clock belongs for this sample.
@@ -365,12 +394,16 @@ impl OpenLoop {
     }
 
     /// One move of all three clocks to core multiplier `core`: the followers rise before the core
-    /// clock and fall after it.
+    /// clock and fall after it. A follower never rises on the way down.
     fn step<I: RegisterIo>(&mut self, io: &mut I, core: u16) -> Result<(), Error> {
         let up = core > self.ndiv();
         for n in 0..CLOCKS.len() {
             let index = if up { CLOCKS.len() - 1 - n } else { n };
-            let word = self.word(index, core);
+            let word = if up {
+                self.word(index, core)
+            } else {
+                self.lower(index, core)
+            };
             self.write(io, index, word)?;
         }
         Ok(())
@@ -421,11 +454,13 @@ impl OpenLoop {
             }
         }
         // The stepped descent's error is only reported when the direct restore did not fix it.
-        result.and(if self.held == self.boot {
+        let outcome = result.and(if same(&self.held, &self.boot) {
             Ok(())
         } else {
             stepped
-        })
+        });
+        self.clean = outcome.is_ok();
+        outcome
     }
 }
 
