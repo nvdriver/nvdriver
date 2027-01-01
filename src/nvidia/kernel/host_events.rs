@@ -32,6 +32,11 @@ unsafe extern "C" {
         bound: unsafe extern "C" fn(*mut c_void) -> i32,
         unmask: unsafe extern "C" fn(*mut c_void) -> i32,
     ) -> i32;
+    fn nv_rs_irq_mode(irq: *const c_void) -> u32;
+    fn nv_rs_irq_top_lock(irq: *mut c_void) -> usize;
+    fn nv_rs_irq_top_unlock(irq: *mut c_void, flags: usize);
+    fn nv_rs_pci_fifo_irq_lock(pci: *mut c_void) -> usize;
+    fn nv_rs_pci_fifo_irq_unlock(pci: *mut c_void, flags: usize);
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_ga10x_events_enabled() -> bool;
     fn nv_rs_gp100_events() -> u32;
@@ -198,6 +203,31 @@ impl Drop for FifoIrqGuard {
     fn drop(&mut self) {
         // SAFETY: matches the lock in `acquire` on the same live token.
         unsafe { nv_rs_pci_fifo_irq_unlock(self.pci, self.flags) };
+    }
+}
+
+/// The IRQ owner's top-half lock: the exclusion the adapter's hard IRQ top half holds
+/// (`owner->top_lock`, `spin_lock_irqsave` around `ops.top`) and the inner stall unmask takes
+/// itself. The non-stall arm takes it across the mask snapshot and the enable write, so a
+/// quarantine the top half runs in between cannot be re-enabled from a stale snapshot.
+struct TopHalfLock {
+    irq: *mut c_void,
+    flags: usize,
+}
+
+impl TopHalfLock {
+    fn acquire(irq: *mut c_void) -> Self {
+        // SAFETY: `irq` is the live owner bound with these callbacks, the same one the adapter's
+        // `nv_rs_irq_top` locks around the top half; a null owner is a no-op in the adapter.
+        let flags = unsafe { nv_rs_irq_top_lock(irq) };
+        Self { irq, flags }
+    }
+}
+
+impl Drop for TopHalfLock {
+    fn drop(&mut self) {
+        // SAFETY: matches the lock in `acquire` on the same live owner.
+        unsafe { nv_rs_irq_top_unlock(self.irq, self.flags) };
     }
 }
 
@@ -382,30 +412,40 @@ impl HostEvents {
     }
 
     fn unmask_hw(&self, owner_arm: bool) -> i32 {
-        let retry = if owner_arm {
-            self.stuck.fetch_and(!PMC_BIT_PFIFO, Ordering::AcqRel) & PMC_BIT_PFIFO
-        } else {
-            0
+        let rc = {
+            // The ordinary arm runs with no lock held: take the exclusion the top half holds
+            // (`owner->top_lock`) across the mask snapshot and the enable write, so a quarantine
+            // the top half runs in between cannot be re-enabled from a stale snapshot. The
+            // preserving re-arm (`owner_arm = false`) runs with the adapter already holding it
+            // across this callback, and the inner stall callback above took the lock itself and
+            // released it before this.
+            let _top = owner_arm.then(|| TopHalfLock::acquire(self.owner));
+            let retry = if owner_arm {
+                self.stuck.fetch_and(!PMC_BIT_PFIFO, Ordering::AcqRel) & PMC_BIT_PFIFO
+            } else {
+                0
+            };
+            let m = self.mask.fetch_or(retry, Ordering::AcqRel) | retry;
+            if owner_arm {
+                self.fifo_left.store(0, Ordering::Relaxed);
+            }
+            if m == 0 && owner_arm {
+                return ENODEV;
+            }
+            self.on.store(true, Ordering::Release);
+            let pci = self.pci.load(Ordering::Relaxed);
+            let mut rc = if m == 0 { 0 } else { wr_rc(pci, MSI_REARM, 0) };
+            if rc == 0 && m != 0 {
+                rc = wr_rc(pci, PMC_INTR_EN_SET_NONSTALL, m);
+            }
+            if rc != 0 {
+                // Nothing was enabled: a masked PFIFO stays masked for the next arm.
+                self.on.store(false, Ordering::Release);
+                self.mask.fetch_and(!retry, Ordering::AcqRel);
+                self.stuck.fetch_or(retry, Ordering::AcqRel);
+            }
+            rc
         };
-        let m = self.mask.fetch_or(retry, Ordering::AcqRel) | retry;
-        if owner_arm {
-            self.fifo_left.store(0, Ordering::Relaxed);
-        }
-        if m == 0 && owner_arm {
-            return ENODEV;
-        }
-        self.on.store(true, Ordering::Release);
-        let pci = self.pci.load(Ordering::Relaxed);
-        let mut rc = if m == 0 { 0 } else { wr_rc(pci, MSI_REARM, 0) };
-        if rc == 0 && m != 0 {
-            rc = wr_rc(pci, PMC_INTR_EN_SET_NONSTALL, m);
-        }
-        if rc != 0 {
-            // Nothing was enabled: a masked PFIFO stays masked for the next arm.
-            self.on.store(false, Ordering::Release);
-            self.mask.fetch_and(!retry, Ordering::AcqRel);
-            self.stuck.fetch_or(retry, Ordering::AcqRel);
-        }
         core::sync::atomic::fence(Ordering::SeqCst); // `on` is visible before `pending` is read
         if rc == 0 && self.pending.load(Ordering::Relaxed) != 0 {
             // The interrupt thread gave up on this event because a recovery held the RM API lock and turned the interrupt
