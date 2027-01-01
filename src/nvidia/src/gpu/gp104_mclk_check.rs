@@ -106,8 +106,16 @@ impl Snapshot {
             .map(|i| self.clock[i])
     }
 
-    /// The live decode of the captured words ([`gm107_clock::live_mclk_state`]).
+    /// The live decode of the captured words ([`gm107_clock::live_mclk_state`]). The
+    /// decoder does not read the mux and PLL lock words, so a PRI-fault or bus-loss value
+    /// in either one refuses the sample here.
     pub fn clock_state(&self) -> Option<MemoryClockState> {
+        if [MEMORY_MUX, PLL_LOCK_STATUS]
+            .iter()
+            .any(|&reg| self.clock_reg(reg).is_none_or(is_pri_fault_word))
+        {
+            return None;
+        }
         gm107_clock::live_mclk_state(|reg| self.clock_reg(reg))
     }
 
@@ -477,6 +485,8 @@ mod tests {
             (&[(PCI_ID_MIRROR, 0x1b80_10de)][..], Refusal::NotTeslaP4),
             (&[(0x13_2020, 0x2003_0000)], Refusal::ClockUndecodable),
             (&[(0x13_73f4, 0xbadf_1100)], Refusal::ClockUndecodable),
+            (&[(MEMORY_MUX, 0xbadf_1100)], Refusal::ClockUndecodable),
+            (&[(PLL_LOCK_STATUS, u32::MAX)], Refusal::ClockUndecodable),
             (&[(0x90_4974, 0x31)], Refusal::TrainingNotClean),
             (&[(0x90_8974, 0xbad0_0100)], Refusal::TrainingNotClean),
             (&[(0x90_c050, rank_p0)], Refusal::RankUnexpected),
@@ -503,6 +513,16 @@ mod tests {
         }
         let mut io = card(TESLA_P4_P0_PLL, FBPA_RANK_SAFE_VALUE);
         assert_eq!(check(&mut io, Ok(&t)).refusal, Some(Refusal::RankMismatch));
+        // At P0 too, an unreadable mux or lock word is no clear "already at P0".
+        for (reg, bad) in [(MEMORY_MUX, 0xbadf_1100), (PLL_LOCK_STATUS, u32::MAX)] {
+            let mut io = card(TESLA_P4_P0_PLL, FBPA_RANK_P0_VALUE);
+            io.regs.insert(reg, bad);
+            let p = check(&mut io, Ok(&t));
+            assert_eq!(
+                (p.point, p.refusal),
+                (None, Some(Refusal::ClockUndecodable))
+            );
+        }
     }
 
     #[test]

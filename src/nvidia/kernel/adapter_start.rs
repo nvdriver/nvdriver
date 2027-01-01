@@ -6251,6 +6251,10 @@ fn gp104_mclk_check_start(
     }
     // SAFETY: called from the runtime worker with a valid `GpuLease` and no register lock held.
     let mut guard = unsafe { lease.lock_register_io() }.ok()?;
+    // Other GP104 boards get one identity read and nothing else.
+    if guard.read(check::PCI_ID_MIRROR).ok()? != nv_rs_core::gpu::gp104_mclk::PCI_ID_TESLA_P4 {
+        return None;
+    }
     let snap = match check::Snapshot::read(&mut guard) {
         Ok(snap) => snap,
         Err(_) => {
