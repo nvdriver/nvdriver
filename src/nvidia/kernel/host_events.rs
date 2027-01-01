@@ -411,7 +411,9 @@ impl HostEvents {
         );
     }
 
-    fn unmask_hw(&self, owner_arm: bool) -> i32 {
+    /// `stall_armed`: the chained stall source was enabled by this arm, so an ordinary arm with no
+    /// healthy non-stall source still turns delivery on (and resumes a pending event) instead of failing.
+    fn unmask_hw(&self, owner_arm: bool, stall_armed: bool) -> i32 {
         let rc = {
             // The ordinary arm runs with no lock held: take the exclusion the top half holds
             // (`owner->top_lock`) across the mask snapshot and the enable write, so a quarantine
@@ -429,7 +431,7 @@ impl HostEvents {
             if owner_arm {
                 self.fifo_left.store(0, Ordering::Relaxed);
             }
-            if m == 0 && owner_arm {
+            if m == 0 && owner_arm && !stall_armed {
                 return ENODEV;
             }
             self.on.store(true, Ordering::Release);
@@ -545,12 +547,15 @@ unsafe fn unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
             rc = -5;
         }
         let retry_pfifo = owner_arm && e.stuck.load(Ordering::Acquire) & PMC_BIT_PFIFO != 0;
+        let stall_armed = rc == 0 && e.inner.is_some();
         if e.mask.load(Ordering::Acquire) != 0 || retry_pfifo
-            || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0)
+            || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0) || stall_armed
         {
-            // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
-            // An error of theirs is the arm's result, but their success does not hide a failed stall enable.
-            let hw = e.unmask_hw(owner_arm);
+            // Arm healthy non-stall sources or publish delivery after a successful stall-only arm: with
+            // every non-stall source quarantined (mask 0) nothing is enabled, but `on` is published and an
+            // event left pending is scheduled. An error of the non-stall sources is the arm's result, but
+            // their success does not hide a failed stall enable.
+            let hw = e.unmask_hw(owner_arm, stall_armed);
             if rc == 0 || no_stall || hw != 0 {
                 rc = hw;
             }
