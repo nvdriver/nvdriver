@@ -2195,12 +2195,16 @@ void nv_rs_pci_publish_signed_gr_clear_cancel(struct nv_rs_pci *p)
 {
     nv_rs_pci_publish_signed_gr_cancel_state(p, false);
 }
+/* The shutdown cancellation does not take p->access either: a GPU access can
+ * hold it across MMIO or BAR1 clearing, and shutdown must not wait for that on a
+ * GPU that never starts signed GR. The full barrier pairs with the one in
+ * nv_rs_pci_signed_gr_begin: either the start sees the cancellation and backs
+ * out, or the caller's following nv_rs_pci_signed_gr_busy() sees the start. */
 void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *p)
 {
     if (!p) return;
-    mutex_lock(&p->access);
     nv_rs_pci_publish_signed_gr_cancel(p);
-    mutex_unlock(&p->access);
+    smp_mb();
 }
 void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *p)
 {
@@ -2238,6 +2242,13 @@ int nv_rs_pci_signed_gr_begin(struct nv_rs_pci *p)
     else {
         WRITE_ONCE(p->signed_gr_active, true);
         WRITE_ONCE(p->signed_gr_handoff, true);
+        /* Pairs with nv_rs_pci_cancel_signed_gr, which takes no lock. */
+        smp_mb();
+        if (smp_load_acquire(&p->signed_gr_cancel)) {
+            WRITE_ONCE(p->signed_gr_handoff, false);
+            WRITE_ONCE(p->signed_gr_active, false);
+            error = -ESHUTDOWN;
+        }
     }
     mutex_unlock(&p->access);
     return error;
