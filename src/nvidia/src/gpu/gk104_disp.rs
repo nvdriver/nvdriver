@@ -22,6 +22,7 @@ use crate::le;
 use crate::rmapi::status::{BUSY_RETRY, INVALID_DATA, OBJECT_NOT_FOUND, TIMEOUT};
 
 use super::bar0_poll::read32_checked;
+use super::display_kms::EvoVblankError;
 use super::evo_pushbuf::{irq_regs, EVO_MAX_HEADS};
 use super::registers::RegisterIo;
 
@@ -661,14 +662,17 @@ const fn edid_checksum(block: &[u8]) -> u8 {
 
 /// Reads all 4 EVO head vblank interrupt status registers (`0x6100bc + head * 0x800`)
 /// first, then acknowledges pending heads W1C. Reading all heads before writing ensures
-/// a PRI fault on a later head never discards an already-cleared vblank; if a W1C write
-/// fails, returns its error: a head still pending must not look serviced. Heads already
-/// acknowledged read back as clear, so a retry only reprocesses the heads still asserted.
-pub fn service_evo_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus> {
+/// a PRI fault on a later head never discards an already-cleared vblank; if a read or
+/// W1C write fails, returns [`EvoVblankError`] carrying both the failing status and any
+/// heads already W1C-acknowledged (matching [`super::display_kms::service_evo_vblank_irqs`]).
+pub fn service_evo_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, EvoVblankError> {
     let mut pending = 0u8;
     for h in 0..EVO_MAX_HEADS {
         let reg = NV_PDISP_DSI_RM_INTR_HEAD_BASE + h * NV_PDISP_HEAD_STRIDE;
-        let stat = read32_checked(io, reg)?;
+        let stat = read32_checked(io, reg).map_err(|status| EvoVblankError {
+            acknowledged_heads: 0,
+            status,
+        })?;
         if (stat & PDISP_INTR_HEAD_VBLANK) != 0 {
             pending |= 1u8 << h;
         }
@@ -677,7 +681,12 @@ pub fn service_evo_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus>
     for h in 0..EVO_MAX_HEADS {
         if (pending & (1u8 << h)) != 0 {
             let reg = NV_PDISP_DSI_RM_INTR_HEAD_BASE + h * NV_PDISP_HEAD_STRIDE;
-            io.write32(reg, PDISP_INTR_HEAD_VBLANK)?;
+            if let Err(status) = io.write32(reg, PDISP_INTR_HEAD_VBLANK) {
+                return Err(EvoVblankError {
+                    acknowledged_heads: acked,
+                    status,
+                });
+            }
             acked |= 1u8 << h;
         }
     }
@@ -818,6 +827,11 @@ mod tests {
                     value & !CHNCTL_CORE_STATE
                 };
             }
+            for (h, stat) in self.head_stat.iter_mut().enumerate() {
+                if offset == NV_PDISP_DSI_RM_INTR_HEAD_BASE + (h as u32) * NV_PDISP_HEAD_STRIDE {
+                    *stat &= !value;
+                }
+            }
             Ok(())
         }
     }
@@ -881,17 +895,35 @@ mod tests {
         let mut io = MockPdisp::new(0, 0, 0, 0);
         io.head_stat[0] = PDISP_INTR_HEAD_VBLANK;
         io.head_stat[1] = 0xbadf_1100;
-        assert_eq!(service_evo_vblank_irqs(&mut io), Err(INVALID_STATE));
+        assert_eq!(
+            service_evo_vblank_irqs(&mut io),
+            Err(EvoVblankError {
+                acknowledged_heads: 0,
+                status: INVALID_STATE,
+            })
+        );
         assert_eq!(io.count, 0);
 
-        // Write fault on head 2 after head 0 was already W1C-cleared is reported,
-        // so head 2 (still asserted) is never mistaken for serviced.
+        // Write fault on head 2 after head 0 was already W1C-cleared reports both the
+        // error and head 0's acknowledged mask; retrying after clearing the fault sees
+        // only head 2 still asserted and clears it.
         let mut io = MockPdisp::new(0, 0, 0, 0);
         io.head_stat[0] = PDISP_INTR_HEAD_VBLANK;
         io.head_stat[2] = PDISP_INTR_HEAD_VBLANK;
         io.fail_write_at = Some(0x0061_10bc);
-        assert_eq!(service_evo_vblank_irqs(&mut io), Err(NvStatus(0x59)));
+        assert_eq!(
+            service_evo_vblank_irqs(&mut io),
+            Err(EvoVblankError {
+                acknowledged_heads: 0b0001,
+                status: NvStatus(0x59),
+            })
+        );
         assert_eq!(&io.writes[..io.count], [(0x0061_00bc, 1)]);
+        assert_eq!(io.head_stat[0], 0);
+        assert_eq!(io.head_stat[2], PDISP_INTR_HEAD_VBLANK);
+        io.fail_write_at = None;
+        assert_eq!(service_evo_vblank_irqs(&mut io), Ok(0b0100));
+        assert_eq!(io.head_stat[2], 0);
 
         let mut io = MockPdisp::new(0, 0, 0, 0);
         assert_eq!(
