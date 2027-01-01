@@ -4549,8 +4549,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     mask_pascal_fault_intr(&mut guard);
                 }
                 // The activation error is the one to return; an unload that failed or was skipped is
-                // in the log.
-                let _ = retire_signed_slot(lease, signed);
+                // in the log. The activation ran on a card whose firmware had started, so a failure
+                // here is not a host-resource failure: the session is distrusted, as for a golden
+                // context that did not save.
+                let _ = retire_failed_signed_slot(lease, signed);
                 let _ = unload_gm107_netlist_fecs(
                     lease,
                     pci,
@@ -5060,6 +5062,24 @@ fn start_signed_slot(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn retire_signed_slot(lease: &GpuLease, signed: Option<SignedSlot>) -> Result<(), i32> {
+    retire_signed_slot_with(lease, signed, false)
+}
+
+/// [`retire_signed_slot`] for a start that failed after its firmware ran, from a step that may come
+/// from the card (see `gp100_signed_gr::retire_after_failure`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn retire_failed_signed_slot(lease: &GpuLease, signed: Option<SignedSlot>) -> Result<(), i32> {
+    retire_signed_slot_with(lease, signed, true)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn retire_signed_slot_with(
+    lease: &GpuLease,
+    signed: Option<SignedSlot>,
+    after_failure: bool,
+) -> Result<(), i32> {
     let signed_gr = signed.and_then(|slot| {
         let raw = slot.into_raw();
         // SAFETY: `raw` is the live, initialized allocation of `slot`.
@@ -5071,7 +5091,7 @@ fn retire_signed_slot(lease: &GpuLease, signed: Option<SignedSlot>) -> Result<()
             SignedState::Firmware(_) => None,
         }
     });
-    retire_signed_gr(lease, signed_gr)
+    retire_signed_gr_with(lease, signed_gr, after_failure)
 }
 
 /// Releases what `gp100_signed_gr::start` holds.
@@ -5081,11 +5101,24 @@ fn retire_signed_gr(
     lease: &GpuLease,
     signed_gr: Option<crate::gp100_signed_gr::SignedGr>,
 ) -> Result<(), i32> {
+    retire_signed_gr_with(lease, signed_gr, false)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn retire_signed_gr_with(
+    lease: &GpuLease,
+    signed_gr: Option<crate::gp100_signed_gr::SignedGr>,
+    after_failure: bool,
+) -> Result<(), i32> {
     let Some(signed_gr) = signed_gr else {
         return Ok(());
     };
     // SAFETY: process context, and the caller dropped its register guard.
     match unsafe { lease.lock_register_io() } {
+        Ok(mut guard) if after_failure => {
+            crate::gp100_signed_gr::retire_after_failure(&mut guard, signed_gr)
+        }
         Ok(mut guard) => crate::gp100_signed_gr::retire(&mut guard, signed_gr),
         Err(error) => {
             crate::gp100_signed_gr::not_released(lease.pci_token(), error);

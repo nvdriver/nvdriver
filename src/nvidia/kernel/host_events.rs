@@ -403,6 +403,8 @@ impl HostEvents {
             return false;
         }
         let (mut got, mut stuck) = (0u32, 0u32);
+        // The PMC bits that a source acknowledged in this pass, and those whose source read as a PRI fault.
+        let (mut acked, mut faulted) = (0u32, 0u32);
         let mut fifo = (0, 0);
         if self.gr_bit < 32 && p & (1 << self.gr_bit) != 0 {
             let s = rd(pci, 0x40_0120);
@@ -411,8 +413,12 @@ impl HostEvents {
             if ack != 0 && s != u32::MAX && !is_pri_fault_word(s) {
                 wr(pci, 0x40_0120, ack);
                 got |= 1;
+                acked |= 1 << self.gr_bit;
             } else {
                 stuck |= 1 << self.gr_bit;
+                if s == u32::MAX || is_pri_fault_word(s) {
+                    faulted |= 1 << self.gr_bit;
+                }
             }
         }
         for (i, &b) in self.ce_bit.iter().enumerate() {
@@ -425,10 +431,18 @@ impl HostEvents {
             if s != u32::MAX && s & 2 != 0 && !is_pri_fault_word(s) {
                 wr(pci, r, 2);
                 got |= 1 << (1 + i);
+                acked |= 1 << b;
             } else {
                 stuck |= 1 << b;
+                if s == u32::MAX || is_pri_fault_word(s) {
+                    faulted |= 1 << b;
+                }
             }
         }
+        // A PMC bit that one source acknowledged is not stuck because an idle sibling on the same bit
+        // shows nothing: masking it would lose the events of both sources until the entry is reset. A
+        // bit whose sibling read as a PRI fault stays masked, as before.
+        stuck &= !(acked & !faulted);
         if p & PMC_BIT_PFIFO != 0 {
             // Acknowledged before the post, as stock does: a method that runs after this write sends a new interrupt.
             let shown = |s| !is_pri_fault_word(s) && s & PFIFO_INTR_0_CHANNEL_INTR != 0;

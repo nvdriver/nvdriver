@@ -1226,6 +1226,36 @@ fn faulted_stall_read_keeps_a_valid_nonstall_interrupt() {
     );
 }
 
+/// A GR and an LCE on one PMC bit: GR acknowledges its event and the LCE is idle. The bit is
+/// acknowledged, so it is not masked, and the events of both sources stay enabled.
+#[test]
+fn top_keeps_a_pmc_bit_that_a_sibling_acknowledged() {
+    fault_reset();
+    fault_read(PMC_INTR_NONSTALL, 1 << 12);
+    fault_read(0x40_0120, 2);
+    // SAFETY: a static register model, removed by the guard.
+    unsafe { fixture_irq_regs(Some(fault_regs)) };
+    let _guard = TopGuard(0x7e00);
+    let e = top_slot(0x7e00, 0x7f00, 1 << 12, 12, 12);
+    // SAFETY: the slot belongs to this test until the guard drops.
+    assert!(unsafe { (*e).top() }, "the GR interrupt is claimed");
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { (*e).pending.load(Ordering::Acquire) } & 1,
+        1,
+        "the GR event slot is posted"
+    );
+    assert_eq!(fault_written(0x40_0120), Some(2), "GR is acknowledged");
+    assert_eq!(
+        fault_written(PMC_INTR_EN_CLEAR_NONSTALL),
+        None,
+        "the shared bit is not masked for the idle LCE"
+    );
+    // SAFETY: as above.
+    assert_eq!(unsafe { (*e).stuck.load(Ordering::Acquire) } & (1 << 12), 0);
+    assert_ne!(unsafe { (*e).mask.load(Ordering::Acquire) } & (1 << 12), 0);
+}
+
 /// The other direction: a valid stall with a faulted non-stall word still claims the stall (the
 /// stall half runs before [`HostEvents::top`]); the non-stall half claims nothing, and the stall
 /// bit still goes through the mask-and-recheck path of the callback.

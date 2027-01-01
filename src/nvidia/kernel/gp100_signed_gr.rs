@@ -1146,6 +1146,19 @@ fn lines_in_use(again: bool, result: Result<(), Error>, pmu_runs: bool) -> [Opti
 /// returns before the falcons are stopped.
 #[inline(never)]
 pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(), i32> {
+    retire_with(guard, gr, false)
+}
+
+/// [`retire`] for a start that failed after its firmware ran, in a step that may come from the
+/// card. The session is marked as failed, as [`secure_boot::stop_after_failure`] does, so that
+/// the next open is refused until the module is loaded again.
+#[inline(never)]
+pub(super) fn retire_after_failure(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(), i32> {
+    retire_with(guard, gr, true)
+}
+
+#[inline(never)]
+fn retire_with(guard: &mut LockedGpuRegisters, gr: SignedGr, after_failure: bool) -> Result<(), i32> {
     #[cfg(test)]
     tests::retired();
     let pci = guard.pci_token();
@@ -1170,7 +1183,7 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
         bytes: unload_image.as_slice(),
         firmware,
     });
-    let released = release(pci, guard, session, unload);
+    let released = release(pci, guard, session, unload, after_failure);
     if clocks.is_err() {
         // A clock of this driver that is still raised would read as somebody else's at the next
         // start, which would then leave it alone, without the thermal fallback. As for any other
@@ -1188,8 +1201,13 @@ fn release<H: Host>(
     host: &mut H,
     session: &mut Session,
     unload: Option<AcrImage<'_>>,
+    after_failure: bool,
 ) -> Result<(), i32> {
-    let result = secure_boot::stop(host, session, unload);
+    let result = if after_failure {
+        secure_boot::stop_after_failure(host, session, unload)
+    } else {
+        secure_boot::stop(host, session, unload)
+    };
     if let Err(error) = result {
         let what = match error {
             Error::Voltage => {

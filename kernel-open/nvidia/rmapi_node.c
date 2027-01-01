@@ -248,6 +248,7 @@ extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_inf
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern int nv_rs_rmapi_set_v100_cilp(void *node, u32 enabled);
+extern int nv_rs_rmapi_set_v100_bar1_p2p(void *node, u32 enabled);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
@@ -1689,6 +1690,18 @@ module_param_named(force_p2p, nv_rs_force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
                  "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
 module_param_named(NVreg_ForceP2P, nv_rs_force_p2p, uint, 0444);
+
+/*
+ * Opt-in GV100 PCIe P2P through the peer's BAR1 identity window (stock divergence SD-5488).
+ * 0 (default, stock): peer video memory of a GV100 pair is mapped with the peer aperture through
+ * the P2P mailbox. 1: system-memory PTEs to the owner's BAR1 bus address, for a PCIe pair of two
+ * GV100s that force_p2p allows and that has no NVLink; memory outside the window keeps the mailbox.
+ * Read when the RM API node is initialized; it changes no register, so unload has nothing to restore.
+ */
+static unsigned int nv_rs_v100_bar1_p2p;
+module_param_named(v100_bar1_p2p, nv_rs_v100_bar1_p2p, uint, 0444);
+MODULE_PARM_DESC(v100_bar1_p2p,
+                 "Opt-in GV100 PCIe P2P through the peer's BAR1 window instead of the P2P mailbox (default 0 = stock mailbox; 1 = BAR1)");
 
 /*
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:
@@ -19291,6 +19304,10 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, nv_rs_force_p2p);
         nv_rs_rmapi_set_v100_cilp(state, nv_rs_v100_cilp());
+        nv_rs_rmapi_set_v100_bar1_p2p(state, nv_rs_v100_bar1_p2p);
+        if (nv_rs_v100_bar1_p2p)
+            pr_info("nvidia_rs: v100_bar1_p2p=%u: GV100 PCIe peer memory maps through the owner's BAR1 window, not the P2P mailbox (stock divergence)\n",
+                    nv_rs_v100_bar1_p2p);
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);

@@ -2975,6 +2975,11 @@ pub struct LiveEngine {
     pub bound_gr_instances: KernelVec<BoundGrInstance>,
     /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
     pub free_blocks: KernelVec<u64>,
+    /// Instance blocks whose freed channel still had an MMU fault that could not be confirmed dropped
+    /// (a unit or its record did not read, or the acknowledgement failed). Kept out of `free_blocks`;
+    /// the cleanup is tried again at the next instance free and the block is released only after it is
+    /// confirmed.
+    unconfirmed_blocks: KernelVec<u64>,
     /// Backing VRAM physical addresses of the global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) mapped into every GR channel VA space.
     pub bundle_cb_phys: u64,
@@ -3357,6 +3362,7 @@ impl LiveEngine {
             tsg_gr_mappings: KernelVec::new(),
             bound_gr_instances: KernelVec::new(),
             free_blocks: KernelVec::new(),
+            unconfirmed_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
             attrib_cb_phys: 0,
@@ -4585,6 +4591,23 @@ impl LiveEngine {
     }
 
     /// Puts a freed 4 KiB arena block on the reuse list.
+    /// Tries again the MMU fault cleanup of every block in `unconfirmed_blocks`, and releases the ones
+    /// it confirms. Each block is tried once per call; a block that is still unconfirmed stays listed.
+    fn retry_unconfirmed_blocks(&mut self) {
+        let mut left = self.unconfirmed_blocks.len();
+        while left > 0 {
+            left -= 1;
+            let Some(addr) = self.unconfirmed_blocks.pop() else {
+                break;
+            };
+            if self.drop_pascal_mmu_faults_of(addr) {
+                self.release_block(addr);
+            } else {
+                let _ = self.unconfirmed_blocks.push(addr);
+            }
+        }
+    }
+
     fn release_block(&mut self, addr: u64) {
         if nv_rs_core::rmapi::channel::reusable_block(
             addr,
@@ -15402,6 +15425,9 @@ impl LiveEngine {
         instance: Instance,
         while_waiting: &mut dyn FnMut(),
     ) {
+        if self.arch_mode.is_pascal() || self.arch_mode.is_maxwell() {
+            self.retry_unconfirmed_blocks();
+        }
         // Scrub any queued or backpressured unread replayable-fault entries referencing this
         // instance block before it can be recycled to a successor channel; each entry keeps
         // its `page_va` with `inst_ptr = 0` so the fault is still reported as unattributable.
@@ -15442,6 +15468,9 @@ impl LiveEngine {
             };
             if retired && pascal_mmu_faults_cleared {
                 self.release_block(instance.address);
+            } else if retired {
+                // Kept out of reuse, with its address, until the cleanup is confirmed.
+                let _ = self.unconfirmed_blocks.push(instance.address);
             }
         }
     }

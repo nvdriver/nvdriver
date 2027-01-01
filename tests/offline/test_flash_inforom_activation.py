@@ -20,7 +20,7 @@ class FlashInfoRomActivationTests(unittest.TestCase):
         return re.findall(
             r"\b((?:populate_live_inforom_located|populate_live_inforom|refresh_flash_inforom|seed_legacy_inforom|read_legacy_inforom"
             r"|activate_tesla_clocks|activate_gp100_inforom|gp100_inforom_release_slot|run_without_node_lock|refresh_ecc_enabled|refresh_legacy_ecc_state"
-            r"|apply_live_inforom_retired_pages|apply_gv100_retired_pages|engines\.activate|read_gv100_ecc_units)(?=\()"
+            r"|apply_live_inforom_retired_pages|apply_gv100_retired_pages|engines\.activate|read_gv100_ecc_units|finish_legacy_activation)(?=\()"
             r"|facts\.vbios_tesla_clocks(?= = None;)|let Some\(function\) = function else"
             r"|classes\.memory\.retired_pages\(|(?:f|facts)\.ecc_enabled(?= =)|facts\.video(?= =)|rd\(0x9a_050c\)"
             r"|(?:if [^{}]* \{ )?f\.gv100_ecc_units = [^;]*; \}?|refresh_ecc_modes\([^;]*;)",
@@ -52,9 +52,14 @@ class FlashInfoRomActivationTests(unittest.TestCase):
         )
 
     def test_pascal_reads_it_once_before_the_flat_scan(self):
-        # The activation is split at the InfoROM read; `finish_legacy_activation` is its second half.
+        # The activation is split at the InfoROM read: `activate_legacy_runtime` hands over to
+        # `finish_legacy_activation`, which must be called after the seed and is the second half.
+        activation = self.calls("activate_legacy_runtime")
+        split = activation.index("finish_legacy_activation")
+        self.assertLess(activation.index("seed_legacy_inforom"), split)
+        self.assertEqual(activation[split + 1 :], [])
         self.assertEqual(
-            self.calls("activate_legacy_runtime") + self.calls("finish_legacy_activation"),
+            activation[:split] + self.calls("finish_legacy_activation"),
             [
                 "facts.video",
                 "seed_legacy_inforom",
