@@ -662,7 +662,8 @@ const fn edid_checksum(block: &[u8]) -> u8 {
 /// Reads all 4 EVO head vblank interrupt status registers (`0x6100bc + head * 0x800`)
 /// first, then acknowledges pending heads W1C. Reading all heads before writing ensures
 /// a PRI fault on a later head never discards an already-cleared vblank; if a W1C write
-/// fails after earlier heads were acknowledged, returns the already-acknowledged mask.
+/// fails, returns its error: a head still pending must not look serviced. Heads already
+/// acknowledged read back as clear, so a retry only reprocesses the heads still asserted.
 pub fn service_evo_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus> {
     let mut pending = 0u8;
     for h in 0..EVO_MAX_HEADS {
@@ -677,7 +678,7 @@ pub fn service_evo_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus>
         if (pending & (1u8 << h)) != 0 {
             let reg = NV_PDISP_DSI_RM_INTR_HEAD_BASE + h * NV_PDISP_HEAD_STRIDE;
             if let Err(err) = io.write32(reg, PDISP_INTR_HEAD_VBLANK) {
-                return if acked != 0 { Ok(acked) } else { Err(err) };
+                return Err(err);
             }
             acked |= 1u8 << h;
         }
@@ -885,12 +886,13 @@ mod tests {
         assert_eq!(service_evo_vblank_irqs(&mut io), Err(INVALID_STATE));
         assert_eq!(io.count, 0);
 
-        // Write fault on head 2 after head 0 was already W1C-cleared preserves head 0.
+        // Write fault on head 2 after head 0 was already W1C-cleared is reported,
+        // so head 2 (still asserted) is never mistaken for serviced.
         let mut io = MockPdisp::new(0, 0, 0, 0);
         io.head_stat[0] = PDISP_INTR_HEAD_VBLANK;
         io.head_stat[2] = PDISP_INTR_HEAD_VBLANK;
         io.fail_write_at = Some(0x0061_10bc);
-        assert_eq!(service_evo_vblank_irqs(&mut io), Ok(0b0001));
+        assert_eq!(service_evo_vblank_irqs(&mut io), Err(NvStatus(0x59)));
         assert_eq!(&io.writes[..io.count], [(0x0061_00bc, 1)]);
 
         let mut io = MockPdisp::new(0, 0, 0, 0);
