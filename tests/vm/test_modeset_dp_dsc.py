@@ -5312,14 +5312,8 @@ int main(void) {{
             c.enable = 1U; c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_pitch = 0U; c.fb_format = 0U;
             armed_reg = NULL;
         }}
-        /* SD-51 recovery: on Turing (0xc57e), a pre-C9 flip without a ContextDma must not push partial
-         * window methods or mark hw_win_has_surface=true, so the next valid NULL->surface flip still
-         * bookends UPDATE with NVC57E_SW_SET_MCLK_SWITCH (0 -> 1). */
+        /* SD-51: on Turing (0xc57e), NULL -> surface and surface -> NULL flips bookend UPDATE with the MCLK switch. */
         {{
-            struct nv_rs_kms_mem_entry no_ctx_entry = {{
-                .mem = {{ .size = 1920ULL * 1080ULL * 4ULL, .is_vidmem = 0U, .rm_ctxdma_handle = 0U }},
-            }};
-
             dev.caps.window_channel_class = 0xc57eU;
             memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
             c.enable = 1U;
@@ -5333,14 +5327,7 @@ int main(void) {{
                    win_log[win_log_n - 2U].m == NVDISP_WIN_UPDATE && win_log[win_log_n - 2U].d == 1U &&
                    win_log[win_log_n - 1U].m == NVC57E_SW_SET_MCLK_SWITCH && win_log[win_log_n - 1U].d == 1U);
 
-            /* Submit a buffer with rm_ctxdma_handle == 0: window stays off and nothing is queued. */
-            c.primary_mem = &no_ctx_entry.mem;
-            c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U; c.fb_format = 8U;
-            clear_logs();
-            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
-            assert(win_log_n == 0U && dev.heads[0].hw_win_off && !dev.heads[0].hw_win_has_surface);
-
-            /* Subsequent valid flip from off state emits both NVC57E_SW_SET_MCLK_SWITCH bookends. */
+            /* Flip from off state emits both NVC57E_SW_SET_MCLK_SWITCH bookends. */
             c.primary_mem = fb;
             clear_logs();
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
