@@ -5076,6 +5076,9 @@ pub struct SystemProps {
     pub cpu_info: crate::rmapi::client::HostCpuInfo,
     /// Enable the GV100-only 0x20801210 compute-mode context-image write.
     pub v100_cilp: bool,
+    /// Opt-in `v100_bar1_p2p`: PCIe peer video memory of a GV100 pair maps through the owner's BAR1
+    /// identity window instead of the P2P mailbox (stock divergence SD-5488).
+    pub v100_bar1_p2p: bool,
     /// `OBJSYS::rmInstanceId`: the wall-clock time of the module load in microseconds, reported by 0x139.
     pub rm_instance_id: u64,
 }
@@ -5091,6 +5094,7 @@ impl SystemProps {
             cpu_info_valid: false,
             cpu_info: crate::rmapi::client::HostCpuInfo::new(),
             v100_cilp: false,
+            v100_bar1_p2p: false,
             rm_instance_id: 0,
         }
     }

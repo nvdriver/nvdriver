@@ -891,7 +891,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** for a GPC clock above 1290 MHz the rail is the higher of the constants of SD-200 and the curve of the
   card plus 43.75 mV. The CPU evaluates the curve of the GPC domain, at its worst temperature from 0 to 81 C. It
   counts only if the PMU gave the fuse of this die (not blank), the value is in the range of the VBIOS and
-  `v100_p0_volt_uv` is not set; else voltage and clocks are those of every card. A clock that the rail or the ceiling
+  `v100_p0_volt_uv` is not set; else voltage and clocks are those of every card, and without a set
+  `v100_p0_volt_uv` the clock is not above the boost clock of the VBIOS (SD-5479). A clock that the rail or the ceiling
   (the VBIOS maximum, 1,050 mV) does not carry runs lower, by this rule never below 1290 MHz. Up to 1290 MHz the
   curve changes nothing, also where it asks for more than the rail. At the start the rail goes up in two steps,
   because the PMU reads the fuse only after it got the power groups.
@@ -908,6 +909,40 @@ Existing entries keep their original numbers.
 - **Status:** open. Commit `5b281e75a` ran at 1380 MHz on a Tesla V100 PCIe (fuse 1959) and a Quadro GV100 (fuse
   1885), both with the rail that the curve gives, 825 mV. No higher clock ran, no later commit ran, and no card ran the
   check of the settled rail on a board whose PWM the CPU writes.
+
+### SD-5479: a GV100 GPC clock above the VBIOS boost clock is opt-in and needs the curve of the die
+
+- **Stock:** 580.178.04 keeps the GPC clock inside the P0 range of the VBIOS, whose top is the boost entry of
+  `VPSTATE` (table `0x38`, parsed by `extract_vbios_vf_profile`): 1380 MHz on a Tesla V100 PCIe 16/32 GB
+  (`10de:1db4`/`1db6`), 1530 MHz on a V100-SXM2, the boost clocks of NVIDIA's data sheets for these boards. This is
+  read from the tables and the data sheets; no stock function was traced for it in this change.
+- **nvdriver:** by default (`v100_p0_gpc_ndiv=511`) the GPC clock stays at or below 1290 MHz, below stock's boost on
+  every V100. An explicit `v100_p0_gpc_ndiv` (or its map, or an `nvidia-smi -lgc` floor) above 172 may go above the
+  VBIOS boost clock, up to 1530 MHz (204), but only while the rail comes from the V/F curve of this die (SD-5031) or
+  from `v100_p0_volt_uv`. Without either, no GPC write is above the VBIOS boost clock (the `VPSTATE` boost entry, else
+  its rated entry, else the P0 maximum of the `PSTATE` table), rounded down to a whole NDIV and not below 1290 MHz
+  (1290 MHz if the VBIOS gives none): 1380 MHz (184) on a V100 PCIe, unchanged on a V100-SXM2. The limit holds for the
+  request and for every clock that a lock floor, a wake or the power governor raises later (`cap_on_rail`). The start
+  asks for at most that clock, because the curve is read later in the start; the runtime tick raises the clock once
+  the curve is in use. `dmesg` names the request, the limit and the VBIOS boost clock in the `GV100 GPC voltage ...
+  V/F curve of this card is not used` line, once for each request. The parameter reads back what
+  was asked. The unload restores the clocks and the rail from before the start (`restore_gv100_p0`), as for every
+  boost.
+- **Why:** without the curve the rail comes from the constants of SD-200, which were made on V100-SXM2 boards that
+  boost to 1530 MHz. By the VBIOS of a V100 PCIe its slowest die needs 937.5 mV at 1425 MHz, where the constants give
+  837.5 mV. Above the card's own boost clock only the curve of the die shows that the rail is within the card's voltage
+  table. A V100 PCIe with an INA3221 gets the curve only with `v100_pmu_power=1`, because the PMU reads the speed fuse
+  only after it got the power groups.
+- **Stock's likely reason:** the boost clock is the highest clock that NVIDIA qualified for the board's power and
+  cooling (250 W, passive, on the PCIe card). This is a guess.
+- **Suspect it when:** a V100 PCIe with `v100_p0_gpc_ndiv=190` or `204` runs at 1380 MHz and `dmesg` has the line
+  above; or, with the curve in use, a clock above the VBIOS boost gives wrong results, Xid 13/31 or SM ECC errors, or
+  more power or heat than the board is made for. `v100_p0_gpc_ndiv=511` is the stock-safe setting.
+- **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`no_curve_gpc_limit`), `src/nvidia/kernel/pmu_bringup.rs`
+  (`RuntimeP0State::gpc_limit`, `compute_startup_gpc_and_volt`, `cap_on_rail` and the runtime retune),
+  `kernel-open/nvidia/gpu_owner.c` (`nv_rs_pmu_power_log`
+  stage 28); comment `stock divergence SD-5479`.
+- **Status:** open. Host tests only; the hardware run of the PR measures configs B, D and D2 on a Tesla V100 PCIe 16 GB.
 
 ### SD-5199: `core_rail` gives no voltage for cases of the VBIOS that it does not know
 
@@ -1423,6 +1458,33 @@ Existing entries keep their original numbers.
   `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_matches_revoke`, `nv_rs_dmabuf_runtime_static_live`), comment
   `stock divergence SD-5159`.
 - **Status:** open. The host tests cover the offsets and the revoke. Not run on GV100 hardware.
+
+### SD-5488: opt-in GV100 PCIe peer mappings through the owner's BAR1 window instead of the P2P mailbox
+- **Stock:** a GV100 PCIe peer mapping uses the peer aperture (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` with a peer id),
+  and the `NV50_P2P` object programs the PCIe P2P mailbox between the two GPUs (580.178.04 `_nv049876rm` ->
+  `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm`, `_nv018646rm`, `_nv018649rm`, `_nv039666rm`; the
+  mailbox registers at `0x139040..0x13906c` and `0x1392fc..0x139300`). nvdriver does the same by default
+  (`setup_p2p_mailbox`).
+- **nvdriver:** with `v100_bar1_p2p=1`, for a pair of two GV100s that the PCIe P2P policy allows (`force_p2p`, the
+  Intel root-port guard SD-5181, no translating IOMMU) and that has no active NVLink either way, the integrated UVM maps
+  peer video memory as system-memory non-coherent PTEs to the owner's BAR1 identity window (`bar1_p2p_bus_base`,
+  up to `bar1_identity_bytes`), 2 MiB where aligned, the same route as a GA10x pair (`pcie_peer_bar1`). Memory outside
+  the window keeps the peer aperture and the mailbox. The default `0` is stock. The UVM bridge path
+  (`uvm_interface_ffi.rs`) always uses the peer aperture. The parameter is read once at load and changes no register.
+- **Why:** two V100-PCIE-16GB in a VFIO guest on a c4130 (both behind one PLX 8796 switch with ACS on, so peer traffic
+  goes up to the Broadwell-EP root port and back) copied at 3.5-4.9 GB/s peer to peer, against 11.7 GB/s D2H on the
+  same link. The BAR1 route takes the mailbox out of that path, so a run with and without it tells whether the mailbox
+  is the limit.
+- **Stock's likely reason:** guess: the mailbox turns a peer read into posted writes from the owner, so no non-posted
+  read has to cross a root complex. Many root complexes of that era forward P2P reads slowly or not at all.
+- **Suspect it when:** with `v100_bar1_p2p=1`, peer reads (`cuda-p2p-cyclic-read-stress`, a kernel loading peer
+  memory) are slow, return `0xffffffff`, or the root port logs an AER completion timeout; a peer copy is wrong for an
+  allocation with a compressed kind (the identity window maps kind 0); or data near the top of VRAM (outside the
+  window) behaves differently from the rest.
+- **Code:** `src/nvidia/src/rmapi/system.rs` (`GpuTable::v100_bar1_p2p_pair`), `src/nvidia/kernel/gsp_route.rs`
+  (`pcie_peer_bar1`), `src/nvidia/kernel/rmapi_node.rs` (`v100_bar1_p2p_pair`, `nv_rs_rmapi_set_v100_bar1_p2p`),
+  `kernel-open/nvidia/rmapi_node.c` (`v100_bar1_p2p`), comment `stock divergence SD-5488`.
+- **Status:** open, opt-in. Host tests cover the pair selection. Not yet measured on GV100 hardware.
 
 ### SD-108: GA10x page tables of a client VA space are freed only when the operation itself shows them empty
 - **Stock:** the MMU walker (`libraries/mmu/mmu_walk.c`) keeps the state of every entry of each page-table instance in

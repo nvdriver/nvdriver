@@ -4117,14 +4117,17 @@ impl LiveEngine {
             && let Some(chip) = crate::host_events::chip(self.arch_mode)
         {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
-            if !raw.is_null()
-                && r#gen != 0
-                // SAFETY: the caller holds the RM API lock, and `raw` is the live cold IRQ owner of `self.pci`.
-                && unsafe { crate::host_events::alone(chip, raw, self.pci, self.gpu_id) } == 0
-            {
-                self.irq_handle = raw;
-                register_live_irq_handle(self.gpu_id, raw);
+            if raw.is_null() || r#gen == 0 || !chip.events_on() {
+                // No owner to bind, or the events are off: nothing to arm.
+                return true;
             }
+            // SAFETY: the caller holds the RM API lock, and `raw` is the live cold IRQ owner of `self.pci`.
+            if unsafe { crate::host_events::alone(chip, raw, self.pci, self.gpu_id) } != 0 {
+                // A failed bind or arm leaves the events off: the delayed retry binds again.
+                return false;
+            }
+            self.irq_handle = raw;
+            register_live_irq_handle(self.gpu_id, raw);
             return true;
         }
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
@@ -9214,8 +9217,9 @@ impl LiveEngine {
         let _ = self.clear_pfifo_pbdma_intrs_outcome_inner(false, None);
     }
 
-    /// The scheduler error of a Pascal GPU whose events are bound alone (no stall callback): a
-    /// switch timeout is reported as Xid 8. If this is not `Complete`, the error must stay pending.
+    /// The scheduler error of a Pascal GPU whose PFIFO stall service is not live (events bound
+    /// alone, or PFIFO quarantined in a chained service): a switch timeout is reported as Xid 8.
+    /// If this is not `Complete`, the error must stay pending.
     #[cfg(not(nv_rs_edu_guest))]
     fn report_switch_timeout(&self, faults: &mut FatalFaultBatch) -> PfifoPollOutcome {
         match self.read_pri_register(0x254c) {
@@ -9315,7 +9319,7 @@ impl LiveEngine {
         if (intr & 1 << 8) != 0
             && self.arch_mode.is_pascal()
             && let Some(faults) = batch.as_deref_mut()
-            && crate::host_events::binds_alone(self.pci)
+            && !self.pfifo_irq_live()
         {
             let status = self.report_switch_timeout(faults);
             if !status.is_complete() {
@@ -27995,6 +27999,43 @@ mod tests {
         });
         assert!(!eng.drop_pascal_mmu_faults_of(INST));
         assert!(mock_writes_to(0x259c).is_empty());
+    }
+
+    /// A switch timeout that the PFIFO poll of a Pascal GPU sees while a chained interrupt service
+    /// has PFIFO quarantined is an Xid 8; when it cannot be read, bit 8 stays pending. With PFIFO
+    /// live in the interrupt service, that service reports it and the poll does not.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_poll_reports_a_switch_timeout_while_pfifo_is_quarantined() {
+        let poll = |pfifo_live: bool, sched_error: u32| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.plain_regs.extend([(0x2004, 0), (0x2100, 1 << 8), (0x254c, sched_error), (0x40_9b00, 0x8000_0200)]);
+            });
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 0x0b00;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+            eng.irq_ctx_slot = 0;
+            eng.irq_armed = true;
+            let irq = eng.live_irq_ctx().expect("live IRQ context");
+            irq.armed.store(true, Ordering::Release);
+            let active = if pfifo_live { PMC_BIT_PGRAPH | PMC_BIT_PFIFO } else { PMC_BIT_PGRAPH };
+            irq.active_mask.store(active, Ordering::Release);
+            let mut batch = FatalFaultBatch::new(0x0b00);
+            let _ = eng.clear_pfifo_pbdma_intrs_outcome_inner(false, Some(&mut batch));
+            let xids: Vec<_> = (0..batch.len()).filter_map(|i| batch.get(i)).map(|f| f.xid_code).collect();
+            let acked = mock_writes_to(0x2100).iter().any(|&w| w & 1 << 8 != 0);
+            irq.armed.store(false, Ordering::Release);
+            irq.active_mask.store(0, Ordering::Release);
+            eng.irq_armed = false;
+            eng.clear_and_free();
+            (xids, acked)
+        };
+        assert_eq!(poll(false, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT), (vec![XID_FIFO_CTXSW_TIMEOUT], true));
+        assert_eq!(poll(false, 0xbadf_1100), (vec![], false));
+        assert_eq!(poll(true, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT), (vec![], true));
     }
 
     /// A channel start whose old Pascal MMU fault cannot be confirmed dropped waits for a retry:
