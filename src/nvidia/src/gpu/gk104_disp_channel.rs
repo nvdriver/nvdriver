@@ -17,9 +17,9 @@
 
 use nv_rs_abi::NvStatus;
 
-use crate::rmapi::status::{INVALID_ARGUMENT, NO_MEMORY, TIMEOUT};
+use crate::rmapi::status::{INVALID_ARGUMENT, NO_MEMORY};
 
-use super::bar0_poll::read32_checked;
+use super::bar0_poll::{poll_register, read32_checked};
 use super::evo_pushbuf::irq_regs::{
     NV_PDISP_DSI_RM_INTR_EN0_AWAKEN, NV_PDISP_DSI_RM_INTR_EN0_SV, NV_PDISP_DSI_RM_INTR_MSK_AWAKEN,
     NV_PDISP_DSI_RM_INTR_SV,
@@ -93,17 +93,8 @@ fn copy_reg(io: &mut impl RegisterIo, from: u32, to: u32) -> Result<(), NvStatus
     io.write32(to, value)
 }
 
-fn poll(
-    io: &mut impl RegisterIo,
-    reg: u32,
-    mut done: impl FnMut(u32) -> bool,
-) -> Result<(), NvStatus> {
-    for _ in 0..POLLS {
-        if done(read32_checked(io, reg)?) {
-            return Ok(());
-        }
-    }
-    Err(TIMEOUT)
+fn poll(io: &mut impl RegisterIo, reg: u32, done: impl FnMut(u32) -> bool) -> Result<(), NvStatus> {
+    poll_register(io, reg, POLLS, 0, |_| {}, done).map(|_| ())
 }
 
 /// `nouveau` `nvkm_ramht_hash` for a 512-slot table.
@@ -375,7 +366,7 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
-    use crate::rmapi::status::INVALID_STATE;
+    use crate::rmapi::status::{INVALID_STATE, TIMEOUT};
 
     #[derive(Default)]
     struct Vram(BTreeMap<u64, u32>);

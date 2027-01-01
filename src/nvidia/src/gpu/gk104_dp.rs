@@ -13,7 +13,7 @@
 
 use nv_rs_abi::NvStatus;
 
-use crate::gpu::bar0_poll::read32_checked;
+use crate::gpu::bar0_poll::{poll_register, read32_checked};
 use crate::gpu::gk104_disp::{aux_dpcd_read, aux_dpcd_write, GK104_AUX_PORTS};
 use crate::gpu::gk104_disp_modeset::VbiosOutput;
 use crate::gpu::gk104_disp_super::{mask, SORS};
@@ -349,13 +349,10 @@ impl<H: ScriptHost, F: FnMut(u32)> Trainer<'_, H, F> {
         mask(self.io, pad, 0xf, dp_lane_mask(self.lanes))?;
         let trigger = self.sor_base() + SOR_DP_PWR_TRIGGER_OFF;
         mask(self.io, trigger, 0, 0x8000_0000)?;
-        for _ in 0..200_000 {
-            if (read32_checked(self.io, trigger)? & 0x8000_0000) == 0 {
-                return Ok(());
-            }
-            (self.delay_us)(10);
-        }
-        Err(TIMEOUT)
+        poll_register(self.io, trigger, 200_000, 10, &mut self.delay_us, |v| {
+            (v & 0x8000_0000) == 0
+        })?;
+        Ok(())
     }
 
     /// Source and sink training pattern; 0 is normal operation.
