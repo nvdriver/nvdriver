@@ -2913,6 +2913,10 @@ pub(crate) unsafe fn pcie_p2p_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
 /// Whether the opt-in `v100_bar1_p2p` sends `local`'s accesses to `owner`'s video memory through
 /// `owner`'s BAR1 identity window instead of the P2P mailbox (`GpuTable::v100_bar1_p2p_pair`, stock
 /// divergence SD-5488).
+///
+/// # Safety
+/// `RMAPI_NODE_PTR` is either null or the registered node, as for `pcie_p2p_allowed`; it is read
+/// without a lock, so the caller must be on a path where the node cannot be torn down.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn v100_bar1_p2p_pair(local: u32, owner: u32) -> bool {
     // SAFETY: `RMAPI_NODE_PTR` is checked for null before it is dereferenced; a non-null value is
@@ -2924,6 +2928,12 @@ pub(crate) unsafe fn v100_bar1_p2p_pair(local: u32, owner: u32) -> bool {
         }
         (&*ptr).gpus.v100_bar1_p2p_pair(local, owner)
     }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn v100_bar1_p2p_pair(_local: u32, _owner: u32) -> bool {
+    false
 }
 
 /// Returns `true` when P2P transport is permitted between `gpu_a` and `gpu_b` — either via
