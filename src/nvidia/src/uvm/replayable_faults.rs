@@ -816,6 +816,36 @@ impl ReplayableFaultRing {
         true
     }
 
+    /// The normal fatal path: counts a fatal fault unless the recovery queue already holds its
+    /// identity, offers it as the pass's first cancelled fault for RC delivery, and queues it.
+    /// `confirmed` is whether the fault came back after a flush and a replay, as in
+    /// `service_batch_with_cancel_delivery`. A scrubbed packet (its `inst_ptr` zeroed and its type
+    /// stamped `SCRUBBED_FAULT_TYPE` by [`Self::invalidate_unread_ring_inst`]) is the exception:
+    /// the channel is gone, so the GPU has no fault left to cancel for it, and it is consumed
+    /// without a cancel, a count or a queue slot.
+    fn queue_fatal(
+        &mut self,
+        fault: &CoalescedFault,
+        confirmed: bool,
+        cancelled: &mut u32,
+        first_cancelled: &mut Option<CoalescedFault>,
+    ) {
+        if fault.inst_ptr == 0 && fault.fault_type == SCRUBBED_FAULT_TYPE {
+            return;
+        }
+        // A fatal fault of the first fetch comes back after the replay: it is already queued and counted.
+        let counted = confirmed
+            && *cancelled > 0
+            && self.contains_cancelled(fault, usize::from(self.cancelled_len));
+        if !counted {
+            *cancelled += 1;
+        }
+        if first_cancelled.is_none() {
+            *first_cancelled = Some(*fault);
+        }
+        let _ = self.enqueue_cancelled(fault);
+    }
+
     /// Holds back the identity of a `NoRange` fault a drain pass confirmed but could not cancel
     /// (the ring still held unread packets). Takes no recovery-queue slot. Returns `true` when the
     /// identity is new, so the carry grew: a pass that confirms nothing new has cycled the refetch
@@ -914,8 +944,12 @@ impl ReplayableFaultRing {
     /// ring still holds comes from accesses that wait. Their identities are carried (they take no
     /// recovery-queue slot) and the drain's re-check releases any whose page has since mapped; a
     /// packet whose access was resolved by the replay does not come back, so none is carried that
-    /// does not wait. Fatal packets are left to the batch's own fatal handling — this path only
-    /// preserves the confirmed waiting (serviceable) identities. Bounded by the carry's free
+    /// does not wait. A fatal packet the fetch consumes here goes through the normal fatal
+    /// queueing and counting path — [`Self::queue_fatal`], as the batch's own fatal handling does
+    /// (`cancelled` and `first_cancelled` are the pass's counters) — because the fetch consumed the
+    /// packet (its `VALID` cleared, GET advanced), so leaving it would lose the identity on this
+    /// pass and the next. Fatal identities never enter the carry: the carry's re-check asks the
+    /// mapper, and a fatal fault must not go through the mapper. Bounded by the carry's free
     /// capacity; a fetch that stalls on a packet the GPU has not finished writing stops the read
     /// and GET never passes it. Returns `(raw_fetched, coalesced_count)` read here.
     fn carry_unread_refaults(
@@ -923,15 +957,14 @@ impl ReplayableFaultRing {
         io: &mut impl RegisterIo,
         ring: &mut [[u32; 8]],
         scratch: &mut [CoalescedFault],
+        cancelled: &mut u32,
+        first_cancelled: &mut Option<CoalescedFault>,
     ) -> Result<(u32, usize), NvStatus> {
         let mut raw = 0u32;
         let mut coalesced = 0usize;
         while usize::from(self.carried_len) < MAX_QUEUED_CANCELLED_FAULTS && !scratch.is_empty() {
             // The ring holds a packet no fetch has read only while GET != PUT.
-            if !self
-                .read_cursors(io)
-                .map_or(false, |(get, put)| get != put)
-            {
+            if !self.read_cursors(io).map_or(false, |(get, put)| get != put) {
                 break;
             }
             let cap = scratch
@@ -948,7 +981,10 @@ impl ReplayableFaultRing {
                 break;
             }
             for fault in &scratch[..again.coalesced_count] {
-                if !fault.is_fatal {
+                if fault.is_fatal {
+                    // The drain fires only on a confirmed batch, so the fault is confirmed.
+                    self.queue_fatal(fault, true, cancelled, first_cancelled);
+                } else {
                     let _ = self.carry_cancelled(fault);
                 }
             }
@@ -1828,18 +1864,11 @@ impl ReplayableFaultRing {
                 if fault.inst_ptr == 0 && fault.fault_type == SCRUBBED_FAULT_TYPE {
                     continue;
                 }
-                // A fatal fault of the first fetch comes back after the replay: it is already queued and counted.
                 let counted = confirmed
                     && cancelled > 0
                     && self.contains_cancelled(fault, usize::from(self.cancelled_len));
                 if fault.is_fatal {
-                    if !counted {
-                        cancelled += 1;
-                    }
-                    if first_cancelled.is_none() {
-                        first_cancelled = Some(*fault);
-                    }
-                    let _ = self.enqueue_cancelled(fault);
+                    self.queue_fatal(fault, confirmed, &mut cancelled, &mut first_cancelled);
                     continue;
                 }
                 match mapper.map_fault_page(fault) {
@@ -1941,7 +1970,13 @@ impl ReplayableFaultRing {
         // the drain's cancel goes out: `REPLAY_CANCEL_GLOBAL` names no fault and would end their
         // accesses without their identities queued, even though the recovery queue has room.
         if drain_cancel {
-            let (extra_raw, extra_coalesced) = self.carry_unread_refaults(io, ring, scratch)?;
+            let (extra_raw, extra_coalesced) = self.carry_unread_refaults(
+                io,
+                ring,
+                scratch,
+                &mut cancelled,
+                &mut first_cancelled,
+            )?;
             raw_fetched = raw_fetched.saturating_add(extra_raw);
             coalesced_count = coalesced_count.saturating_add(extra_coalesced);
         }
@@ -2762,6 +2797,118 @@ mod tests {
         assert_eq!(out.cancelled, 3);
     }
 
+    /// The fatal packet a bounded confirming refetch left unread must survive the drain (CodeRabbit
+    /// comment 5115041707): the carry holds 15 confirmed `NoRange` identities, and the confirming
+    /// batch confirms one of them again — nothing new to carry — while the GPU's replay has made a
+    /// fatal packet visible that the drain's bounded refetch leaves unread. `carry_unread_refaults`
+    /// consumes that packet — its `VALID` cleared, GET advanced — so a fatal dropped here is lost
+    /// on this pass and the next. It must go through the normal fatal queueing and counting path,
+    /// and never through the carry: the carry's re-check asks the mapper, and a fatal fault must
+    /// not go through the mapper.
+    #[test]
+    fn a_fatal_packet_the_unread_refault_drain_consumes_reaches_recovery() {
+        let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let mapped = make_pkt(0x3_fbfd_c000, 0x7000_0000, 2, 0, true);
+        let fatal = make_pkt(0x3_fbfd_8000, 0x7f00_0000_0000, 3, 0, true);
+        // The 15 confirmed `NoRange` identities the carry holds when the drain fires, `bad`'s
+        // among them: the confirming batch confirms `bad` again, and the carry grows nothing.
+        let mut carried: Vec<(u64, u64)> = std::vec![(0x3_fbfd_4000, 0xdead_beef_0000)];
+        carried.extend((0..14_u32).map(|i| {
+            (
+                0x4000 + u64::from(i) * 0x1000,
+                0x7f10_0000_0000 + u64::from(i) * 0x1000,
+            )
+        }));
+        // Records every identity the mapper sees, so a fatal packet sent through the mapper — the
+        // carry's re-check or the batch's map — is caught. Maps the one live page.
+        struct ProbeMapper {
+            probed: Vec<(u64, u64)>,
+        }
+        impl FaultPageMapper for ProbeMapper {
+            fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
+                self.probed.push((fault.inst_ptr, fault.page_va));
+                if fault.page_va == 0x7000_0000 {
+                    FaultMapResult::Mapped {
+                        pdb_phys: 0x1_0000_0000,
+                    }
+                } else {
+                    FaultMapResult::NoRange
+                }
+            }
+        }
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            // Every replay makes three more slots visible: the confirming replay uncovers the
+            // carried identity and the mapped page again, and the fatal packet beside them.
+            refaults: 0,
+            refaults_each: 3,
+            put_mod: 8,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        for &(inst, va) in &carried {
+            let mut fault = CoalescedFault::empty();
+            fault.inst_ptr = inst;
+            fault.page_va = va;
+            assert!(ring_state.carry_cancelled(&fault));
+        }
+        assert_eq!(usize::from(ring_state.carried_len), 15);
+        // The first fetch reads the carried `NoRange` identity and the mapped page at slots 0-1;
+        // the confirming fetch confirms `bad` again — the carry grew nothing — and maps the page
+        // beside it, leaving the fatal packet at slot 4 unread for the drain.
+        let mut buf = [[0u32; 8]; 8];
+        buf[..5].copy_from_slice(&[bad, mapped, bad, mapped, fatal]);
+        gpu.inner.put = 2;
+        gpu.inner.writes.clear();
+        // Capacity two: the confirming fetch reads two packets, and the drain's refetch, bounded
+        // by the carry's one free slot, reads one.
+        let mut scratch = [CoalescedFault::empty(); 2];
+        let mut mapper = ProbeMapper { probed: Vec::new() };
+        let out = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                false,
+            )
+            .unwrap();
+        // (a) The global cancel still completes: the drain's cancel goes out with the carry's
+        // identities queued.
+        assert!(gpu.inner.writes.contains(&CANCEL_GLOBAL));
+        // (b) The fatal identity reaches recovery through the fatal path: it is in the recovery
+        // queue when the cancel goes out, and RC recovery takes it.
+        assert!(
+            ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_8000),
+            "the fatal identity never reached the recovery queue"
+        );
+        let mut recovered: Vec<(u64, u64)> = Vec::new();
+        while let Some(summary) = ring_state.take_ready_cancelled(true) {
+            let fault = summary.first_cancelled.unwrap();
+            recovered.push((fault.inst_ptr, fault.page_va));
+        }
+        assert!(
+            recovered.contains(&(0x3_fbfd_8000, 0x7f00_0000_0000)),
+            "the fatal identity never reached RC recovery: {recovered:?}"
+        );
+        // (c) The fatal identity is not carried through the carry/recheck path: the mapper
+        // re-checked the 15 carried identities and never saw the fatal one.
+        assert!(
+            !mapper.probed.contains(&(0x3_fbfd_8000, 0x7f00_0000_0000)),
+            "the fatal packet went through the mapper re-check"
+        );
+        for &(inst, va) in &carried {
+            assert!(
+                mapper.probed.contains(&(inst, va)),
+                "the carry's re-check never saw the carried identity ({inst:#x}, {va:#x})"
+            );
+        }
+        // The count is the whole queue the cancel delivers: the fatal one plus the 15 carried.
+        assert_eq!(out.cancelled, 16);
+    }
+
     /// Capacity one: the confirming fetch reads the first of two range-less accesses. The second is still unread, so
     /// the first is not cancelled: the global cancel would end the second too, with its identity not queued.
     #[test]
@@ -2909,7 +3056,10 @@ mod tests {
                 break;
             }
         }
-        assert!(cancelled_seen, "the drain never cancelled within the passes");
+        assert!(
+            cancelled_seen,
+            "the drain never cancelled within the passes"
+        );
         // Both waiting accesses are recovered: A's identity was carried and queued, and B's — read but
         // never confirmed within the bounded refetch — was queued before the cancel ended its access.
         assert!(
