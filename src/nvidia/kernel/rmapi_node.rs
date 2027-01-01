@@ -11202,13 +11202,30 @@ pub(crate) unsafe fn update_live_telemetry(
                 ),
                 Some(ChipId::Gp100) => (
                     true,
-                    // GP100 HBM2 PLL coefficient at FBPA site 2.
+                    // GP100 HBM2 PLL coefficient at the first enabled FBPA site in [2, 6, 10, 14]
+                    // (580.178.04 _nv020152rm; 12 GB P100 has 3 of 4 stacks enabled, #5429).
                     {
-                        let mut coeff = 0;
-                        if nv_rs_pci_read32(pci, 0x90_9250, &mut coeff) != 0 {
+                        use nv_rs_core::gpu::hbm_clock::{
+                            gp100_first_enabled_hbm_site_from_words, gp100_live_mclk_khz_status,
+                            FUSE_OPT_FBIO, PROFILE_GP100, PTOP_SCAL_NUM_FBPAS,
+                        };
+                        let (mut num_fbpas, mut fbio_fuse) = (0u32, 0u32);
+                        if nv_rs_pci_read32(pci, u64::from(PTOP_SCAL_NUM_FBPAS), &mut num_fbpas) != 0
+                            || nv_rs_pci_read32(pci, u64::from(FUSE_OPT_FBIO), &mut fbio_fuse) != 0
+                        {
                             Err(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable)
+                        } else if let Some(site) =
+                            gp100_first_enabled_hbm_site_from_words(num_fbpas, fbio_fuse)
+                        {
+                            let mut coeff = 0u32;
+                            let reg = u64::from(PROFILE_GP100.site_coeff(site));
+                            if nv_rs_pci_read32(pci, reg, &mut coeff) != 0 {
+                                Err(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable)
+                            } else {
+                                gp100_live_mclk_khz_status(coeff)
+                            }
                         } else {
-                            nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz_status(coeff)
+                            Err(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable)
                         }
                     },
                 ),
@@ -11880,7 +11897,13 @@ fn the_clock_log_takes_only_changed_clocks_that_were_read() {
         let mut reply = [0u8; 4808];
         for (gpc, hbm, time, place) in ticks {
             fixture_mmio_enable();
-            for (reg, word) in [(0x13_2a58, gpc), (0x90_9250, hbm), (0x9400, time), (0x9410, 7)] {
+            for (reg, word) in [
+                (0x2243c, 16),
+                (0x13_2a58, gpc),
+                (0x90_9250, hbm),
+                (0x9400, time),
+                (0x9410, 7),
+            ] {
                 fixture_mmio_set(reg, word);
             }
             update_live_telemetry(pci, 0, None, None, None, true);
@@ -11889,6 +11912,22 @@ fn the_clock_log_takes_only_changed_clocks_that_were_read() {
             let word = nv_rs_core::le::idx::u32(&reply, 4);
             assert_eq!(word, place * 0x30, "{gpc:#x} {hbm:#x} {time:#x}");
         }
+        // 12 GB P100 (#5429): site 2 floorswept off (0x21c14 = 0xf) reads live MCLK from site 6 (0x919250).
+        fixture_mmio_enable();
+        for (reg, word) in [
+            (0x2243c, 16),
+            (0x21c14, 0xf),
+            (0x13_2a58, 100 << 4),
+            (0x90_9250, BAD),
+            (0x91_9250, 0x1_3501),
+            (0x9400, 0xe0),
+            (0x9410, 7),
+        ] {
+            fixture_mmio_set(reg, word);
+        }
+        update_live_telemetry(pci, 0, None, None, None, true);
+        let facts = (*node).gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.live_mclk_khz, 715_500);
         for (at, record) in [
             (0x08, [0x40, 7, 1_265_625, 715_500]),
             (0x38, [0x80, 7, 1_265_625, 837_000]),

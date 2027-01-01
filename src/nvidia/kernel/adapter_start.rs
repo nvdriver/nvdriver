@@ -7685,9 +7685,11 @@ mod pm_verify_tests {
     #[test]
     fn a_missing_file_of_the_signed_start_does_not_keep_the_memory_clock_changed() {
         use crate::gp100_signed_gr::tests::Files;
-        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, CFG_PLL_LOCK, PROFILE_GP100};
+        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, CFG_PLL_LOCK, PROFILE_GP100, PTOP_SCAL_NUM_FBPAS};
         const STOCK: HbmCoeff = HbmCoeff(0x0001_3502);
         let start = |gpu: &GpuFixture| {
+            // SAFETY: the fixture exclusively owns this test register map.
+            unsafe { fixture_mmio_set(PTOP_SCAL_NUM_FBPAS.into(), 16) };
             for &site in PROFILE_GP100.sites {
                 // SAFETY: the fixture exclusively owns this test register map.
                 unsafe {
@@ -8749,7 +8751,7 @@ mod pm_verify_tests {
 
     #[test]
     fn legacy_pcie_gen_error_still_restores_retained_memory_baselines() {
-        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, CFG_PLL_LOCK, PROFILE_GP100};
+        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, CFG_PLL_LOCK, PROFILE_GP100, PTOP_SCAL_NUM_FBPAS};
         use nv_rs_core::gpu::legacy_hal::chip::ChipId;
         use nv_rs_core::gpu::pcie_bif::{PendingLegacyPcieRestore, NV_XVE_LINK_CONTROL_STATUS};
 
@@ -8762,6 +8764,8 @@ mod pm_verify_tests {
             ..PendingLegacyPcieRestore::default()
         };
         lease.record_pending_legacy_pcie_restore(&pending);
+        // SAFETY: the fixture exclusively owns this isolated test MMIO map.
+        unsafe { fixture_mmio_set(PTOP_SCAL_NUM_FBPAS.into(), 16) };
         for &site in PROFILE_GP100.sites {
             // SAFETY: the fixture exclusively owns this isolated test MMIO map.
             unsafe {

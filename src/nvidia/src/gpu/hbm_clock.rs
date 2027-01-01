@@ -2674,9 +2674,62 @@ pub fn check_plm_writable(io: &mut impl RegisterIo, profile: &HbmArchProfile) ->
     }
 }
 
-/// Surveys all active HBMPLL sites for `profile`; returns `Some(coeff)` iff every site is
-/// locked (without all-ones / PRI bus errors), agrees on the same coefficient, and passes
-/// `PMC_BOOT_0` canary before and after.
+/// Mask of enabled GP100 HBMPLL sites from [`GP100_HBMPLL_SITES`] (`[2, 6, 10, 14]`),
+/// derived from `NV_PTOP_SCAL_NUM_FBPAS` (`0x2243c`) and `NV_FUSE_OPT_FBIO` (`0x21c14`),
+/// matching stock 580.178.04 `_nv020152rm`. Returns `None` when either register word is
+/// unusable or no GP100 HBMPLL site is enabled.
+pub const fn gp100_enabled_hbm_site_mask_from_words(num_fbpas: u32, fbio_fuse: u32) -> Option<u16> {
+    if is_bus_error(num_fbpas)
+        || num_fbpas == 0
+        || (num_fbpas as usize) > FBPA_COUNT
+        || is_bus_error(fbio_fuse)
+    {
+        return None;
+    }
+    const GP100_SITE_BITS: u16 = (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14);
+    let mask = (fbio_enabled_mask(num_fbpas, fbio_fuse) as u16) & GP100_SITE_BITS;
+    if mask == 0 {
+        None
+    } else {
+        Some(mask)
+    }
+}
+
+/// First enabled GP100 HBMPLL FBPA site in `[2, 6, 10, 14]` (580.178.04 `_nv020152rm`).
+/// On a 12 GB Tesla P100 (`10de:15f7`) with 3 active HBM2 stacks, site 2 may be floorswept off.
+pub const fn gp100_first_enabled_hbm_site_from_words(num_fbpas: u32, fbio_fuse: u32) -> Option<u8> {
+    let Some(mask) = gp100_enabled_hbm_site_mask_from_words(num_fbpas, fbio_fuse) else {
+        return None;
+    };
+    let mut idx = 0usize;
+    while idx < GP100_HBMPLL_SITES.len() {
+        let site = GP100_HBMPLL_SITES[idx];
+        if fbpa_enabled(mask, site as usize) {
+            return Some(site);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Returns the enabled FBPA site bitmask for `profile`: GP100 filters `[2, 6, 10, 14]`
+/// through `0x2243c` and `0x21c14` (returning `None` if unreadable so nothing is changed on
+/// the card, #5429); GV100/GA100 keep all sites listed in `profile.sites`.
+fn profile_enabled_site_mask(io: &mut impl RegisterIo, profile: &HbmArchProfile) -> Option<u16> {
+    match profile.arch {
+        HbmArch::Gp100 => {
+            let enabled = gv100_enabled_fbpa_mask(io)?;
+            const GP100_SITE_BITS: u16 = (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14);
+            let mask = enabled & GP100_SITE_BITS;
+            (mask != 0).then_some(mask)
+        }
+        HbmArch::Gv100 | HbmArch::Ga100 => Some(u16::MAX),
+    }
+}
+
+/// Surveys all active HBMPLL sites for `profile`; returns `Some(coeff)` iff every enabled
+/// site is locked (without all-ones / PRI bus errors), agrees on the same coefficient, and
+/// passes `PMC_BOOT_0` canary before and after.
 pub fn survey_hbm_for_profile(
     io: &mut impl RegisterIo,
     profile: &HbmArchProfile,
@@ -2684,23 +2737,30 @@ pub fn survey_hbm_for_profile(
     if profile.sites.is_empty() || !check_profile_canary(io, profile) {
         return None;
     }
+    let site_mask = profile_enabled_site_mask(io, profile)?;
+    let mut found = false;
     let mut first = 0u32;
     let mut idx = 0usize;
     while idx < profile.sites.len() {
         let site = profile.sites[idx];
+        if !fbpa_enabled(site_mask, site as usize) {
+            idx += 1;
+            continue;
+        }
         let cfg = safe_read(io, profile.site_cfg(site))?;
         let coeff = safe_read(io, profile.site_coeff(site))?;
         if (cfg & CFG_PLL_LOCK) == 0 {
             return None;
         }
-        if idx == 0 {
+        if !found {
             first = coeff;
+            found = true;
         } else if coeff != first {
             return None;
         }
         idx += 1;
     }
-    if !check_profile_canary(io, profile) {
+    if !found || !check_profile_canary(io, profile) {
         return None;
     }
     Some(HbmCoeff(first))
@@ -2718,8 +2778,14 @@ fn program_coeff_for_profile(
     if check_plm_writable(io, profile) != HbmPlmStatus::Writable {
         return None;
     }
+    let site_mask = profile_enabled_site_mask(io, profile)?;
+    let first_site = profile
+        .sites
+        .iter()
+        .copied()
+        .find(|&s| fbpa_enabled(site_mask, s as usize))?;
     io.write32(profile.coeff_write_reg, coeff.0).ok()?;
-    let _ = safe_read(io, profile.site_coeff(profile.sites[0]))?;
+    let _ = safe_read(io, profile.site_coeff(first_site))?;
     if !check_profile_canary(io, profile) {
         return None;
     }
@@ -2730,6 +2796,10 @@ fn program_coeff_for_profile(
         let mut idx = 0usize;
         while idx < profile.sites.len() {
             let site = profile.sites[idx];
+            if !fbpa_enabled(site_mask, site as usize) {
+                idx += 1;
+                continue;
+            }
             match safe_read(io, profile.site_cfg(site)) {
                 Some(cfg) if (cfg & CFG_PLL_LOCK) != 0 => {}
                 _ => {
@@ -4497,6 +4567,8 @@ pub(crate) mod tests {
         boot0: u32,
         profile: &'static HbmArchProfile,
         plm: u32,
+        num_fbpas: u32,
+        fbio_fuse: u32,
         coeff: [u32; 16],
         cfg: [u32; 16],
         writes: usize,
@@ -4514,6 +4586,8 @@ pub(crate) mod tests {
                 boot0,
                 profile,
                 plm,
+                num_fbpas: 16,
+                fbio_fuse: 0,
                 coeff: [c; 16],
                 cfg: [CFG_PLL_LOCK; 16],
                 writes: 0,
@@ -4531,6 +4605,12 @@ pub(crate) mod tests {
             }
             if offset == PMC_BOOT_0 {
                 return Ok(self.boot0);
+            }
+            if offset == PTOP_SCAL_NUM_FBPAS {
+                return Ok(self.num_fbpas);
+            }
+            if offset == FUSE_OPT_FBIO {
+                return Ok(self.fbio_fuse);
             }
             if self.profile.plm_reg == Some(offset) {
                 return Ok(self.plm);
@@ -4560,6 +4640,50 @@ pub(crate) mod tests {
                 }
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn gp100_12gb_3_stack_fbpa_mask_filters_sites_and_fails_closed_unreadable() {
+        // First enabled site walks [2, 6, 10, 14] per 580.178.04 _nv020152rm.
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0x0000), Some(2));
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0x000f), Some(6));
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0x00ff), Some(10));
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0x0fff), Some(14));
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0xffff), None);
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(0, 0), None);
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(u32::MAX, 0), None);
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0xbadf_1100), None);
+
+        // 12 GB P100 with stack 0 (site 2) floorswept off and returning PRI error.
+        let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        mock.fbio_fuse = 0x000f;
+        mock.cfg[2] = 0xbadf_1100;
+        mock.coeff[2] = 0xbadf_1100;
+        let base = survey_hbm_for_profile(&mut mock, &PROFILE_GP100).unwrap();
+        assert_eq!(base.ndiv(), GP100_STOCK_NDIV);
+        let (mut sess, st) = MultiGenHbmSession::begin(&mut mock, &PROFILE_GP100, 62, |_| {});
+        assert_eq!(st, HbmSessionState::Active);
+        assert_eq!(sess.active_ndiv(), 62);
+        assert_eq!(sess.restore_stock(&mut mock, |_| {}), HbmSessionState::Restored);
+        assert_eq!(mock.coeff[6] & 0xff00, (GP100_STOCK_NDIV as u32) << 8);
+
+        // 12 GB P100 with stack 3 (site 14) floorswept off.
+        let mut mock3 = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        mock3.fbio_fuse = 0xf000;
+        mock3.cfg[14] = 0;
+        mock3.coeff[14] = 0;
+        let (_, st3) = MultiGenHbmSession::begin(&mut mock3, &PROFILE_GP100, 62, |_| {});
+        assert_eq!(st3, HbmSessionState::Active);
+
+        // Unreadable FBPA count or fuse changes nothing on the card.
+        for (n, fuse) in [(0, 0), (u32::MAX, 0), (16, 0xbadf_1100), (16, 0xffff)] {
+            let mut bad = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+            bad.num_fbpas = n;
+            bad.fbio_fuse = fuse;
+            let (_, st_bad) = MultiGenHbmSession::begin(&mut bad, &PROFILE_GP100, 62, |_| {});
+            assert_eq!(st_bad, HbmSessionState::SurveyFailed);
+            assert_eq!(bad.writes, 0);
         }
     }
 
