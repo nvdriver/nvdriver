@@ -1271,6 +1271,7 @@ MOCK_HEADERS: dict[str, str] = {
         bool cancel_delayed_work(struct delayed_work *dwork);
         bool cancel_delayed_work_sync(struct delayed_work *dwork);
         bool flush_work(struct work_struct *work);
+        bool flush_delayed_work(struct delayed_work *dwork);
         void flush_workqueue(struct workqueue_struct *wq);
 
         int register_chrdev_region(dev_t from, unsigned int count, const char *name);
@@ -1894,6 +1895,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
     bool flush_work(struct work_struct *work) { (void)work; drain_pending_works(); return true; }
+    bool flush_delayed_work(struct delayed_work *dwork) { (void)dwork; drain_pending_works(); return true; }
     void flush_workqueue(struct workqueue_struct *wq) { (void)wq; drain_pending_works(); }
 
     /* ---- Chrdev / Class / Device / PCI / DMA / Miscdev / Procfs / Shrinker ---- */
