@@ -9141,11 +9141,11 @@ fn gp100_p0_row(clocks: Option<VbiosP0Clocks>, idx: usize) -> (u32, [u32; 3], u3
     let Some(c) = clocks else {
         return (flags, khz, nominal);
     };
-    let gpc_max_1x = if c.p0_gpc_max_khz != 0 {
-        c.p0_gpc_max_khz
-    } else {
-        c.boost_gpc_khz
-    };
+    // Greatest of P0, boost and CUDA_MAX, as `resolve_p0_clock_khz` takes it.
+    let gpc_max_1x = c
+        .p0_gpc_max_khz
+        .max(c.boost_gpc_khz)
+        .max(c.cuda_max_gpc_khz);
     let gpc_max_2x = gpc_max_1x.saturating_mul(2);
     if gpc_max_2x != 0 {
         if matches!(idx, 0 | 1 | 2 | 4) && gpc_max_2x >= khz[0] {
