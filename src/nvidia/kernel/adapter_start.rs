@@ -4549,10 +4549,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     mask_pascal_fault_intr(&mut guard);
                 }
                 // The activation error is the one to return; an unload that failed or was skipped is
-                // in the log. The activation ran on a card whose firmware had started, so a failure
-                // here is not a host-resource failure: the session is distrusted, as for a golden
-                // context that did not save.
-                let _ = retire_failed_signed_slot(lease, signed);
+                // in the log. A host allocation failure (-ENOMEM, such as the retired-page ledger) says
+                // nothing about the card, so its session retires as a clean one and a later open can
+                // try again. Any other failure here ran on a card whose firmware had started: the
+                // session is distrusted, as for a golden context that did not save.
+                const ENOMEM: i32 = -12;
+                let _ = if failure.error == ENOMEM {
+                    retire_signed_slot(lease, signed)
+                } else {
+                    retire_failed_signed_slot(lease, signed)
+                };
                 let _ = unload_gm107_netlist_fecs(
                     lease,
                     pci,

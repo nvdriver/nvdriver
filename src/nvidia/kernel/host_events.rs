@@ -397,6 +397,11 @@ impl HostEvents {
         let raw = rd(pci, PMC_INTR_NONSTALL);
         let mask = self.mask.load(Ordering::Acquire);
         let p = raw & mask;
+        // A healthy empty status is a spurious interrupt: re-arm the MSI, or the next event waits for
+        // another arm (the removed GP100 and GP102 handlers did this).
+        if raw == 0 {
+            wr(pci, MSI_REARM, 0);
+        }
         // A PRI fault word is a failed BAR0 read, not an interrupt: claim nothing (a stall is
         // handled by the inner top half before this one, so nothing is lost by not claiming).
         if p == 0 || raw == u32::MAX || is_pri_fault_word(raw) {
