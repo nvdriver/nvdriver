@@ -1543,6 +1543,16 @@ Existing entries keep their original numbers.
 
 ## UVM
 
+### SD-5225: Non-GPL fallbacks for DMA-BUF export/import and UVM memcg/mm_ref/class_device/sysfs hooks
+
+- **Stock:** OGKM 580.178.04 (`kernel-open/nvidia/nv-dmabuf.c`, `kernel-open/nvidia-uvm/`) builds with `MODULE_LICENSE("Dual MIT/GPL")` and links against `EXPORT_SYMBOL_GPL` `dma_buf_*`, `mmget_not_zero`/`__mmdrop`, `class_create`/`device_create`, `sysfs_create_link_nowarn`, and memcg fault charging helpers.
+- **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds gate those GPL-only hooks behind opt-in macros (`-DNV_RS_GPL_DMABUF=1`, `-DNV_RS_GPL_MM_REF=1`, `-DNV_RS_GPL_MEMCG=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`) and fall back to non-GPL equivalents.
+- **Why:** Required for #5214 (`LicenseRef-MITNC-1.1` module licensing) so `dmabuf_p2p.o` and `uvm_node.o` import zero `EXPORT_SYMBOL_GPL` kernel symbols.
+- **Stock's likely reason:** Guess: upstream Linux exports DMA-BUF, `mm_struct` lifecycle, `class_create`/`device_create`, and memcg helpers as `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
+- **Suspect it when:** Cross-process UVM MM initialization, DMA-BUF P2P export, memcg fault accounting, or `/dev/nvidia-uvm` class-device creation behaves differently on a default non-GPL build.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c`, `kernel-open/nvidia/uvm_node.c` (`stock divergence SD-5225`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_DMABUF=1`, `-DNV_RS_GPL_MM_REF=1`, `-DNV_RS_GPL_MEMCG=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`).
+
 ### SD-4354: `PageMask::next_coalesced_run` bridges unset pages across contiguous runs for CPU unmaps (helper-only)
 
 - **Stock:** 580.178.04 `kernel-open/nvidia-uvm/uvm_va_block.h:1982-1993` (`for_each_va_block_subregion_in_mask`)
@@ -7205,12 +7215,12 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia/hwmon_adapter.c` (`stock divergence SD-5221`).
 - **Status:** open (opt-in via `-DNV_RS_GPL_HWMON=1`).
 
-### SD-5225: Non-GPL fallbacks for DMA-BUF export/import and UVM memcg/mm_ref/class_device/sysfs hooks
+### SD-5243: Non-GPL fallbacks in `rmapi_node.c` for PID namespaces, class/sysfs nodes, IOMMU checks, PAT WC, and `gpu-prio` capability gating
 
-- **Stock:** OGKM 580.178.04 (`kernel-open/nvidia/nv-dmabuf.c`, `kernel-open/nvidia-uvm/`) builds with `MODULE_LICENSE("Dual MIT/GPL")` and links against `EXPORT_SYMBOL_GPL` `dma_buf_*`, `mmget_not_zero`/`__mmdrop`, `class_create`/`device_create`, `sysfs_create_link_nowarn`, and memcg fault charging helpers.
-- **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds gate those GPL-only hooks behind opt-in macros (`-DNV_RS_GPL_DMABUF=1`, `-DNV_RS_GPL_MM_REF=1`, `-DNV_RS_GPL_MEMCG=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`) and fall back to non-GPL equivalents.
-- **Why:** Required for #5214 (`LicenseRef-MITNC-1.1` module licensing) so `dmabuf_p2p.o` and `uvm_node.o` import zero `EXPORT_SYMBOL_GPL` kernel symbols.
-- **Stock's likely reason:** Guess: upstream Linux exports DMA-BUF, `mm_struct` lifecycle, `class_create`/`device_create`, and memcg helpers as `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
-- **Suspect it when:** Cross-process UVM MM initialization, DMA-BUF P2P export, memcg fault accounting, or `/dev/nvidia-uvm` class-device creation behaves differently on a default non-GPL build.
-- **Code:** `kernel-open/nvidia/dmabuf_p2p.c`, `kernel-open/nvidia/uvm_node.c` (`stock divergence SD-5225`).
-- **Status:** open (opt-in via `-DNV_RS_GPL_DMABUF=1`, `-DNV_RS_GPL_MM_REF=1`, `-DNV_RS_GPL_MEMCG=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`).
+- **Stock:** OGKM 580.178.04 (`kernel-open/nvidia/nv.c`, `kernel-open/nvidia/nv-vm.c`, `kernel-open/nvidia/nv-procfs.c`) builds with `MODULE_LICENSE("Dual MIT/GPL")` and links against `EXPORT_SYMBOL_GPL` `find_vpid`/`pid_task`/`init_user_ns`, `file_ns_capable()`, `class_create`/`device_create`, `sysfs_create_link_nowarn`, `iommu_get_domain_for_dev()`, `pat_enabled()`, and `split_page()`.
+- **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds gate PID namespace, class-device, sysfs, and IOMMU hooks behind `-DNV_RS_GPL_PID_NS=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`, and `-DNV_RS_GPL_IOMMU=1`, and unconditionally use non-GPL equivalents under `KBUILD_MODNAME` for `gpu-prio` opener capability checks (`file->f_cred->user_ns->level == 0` + `cap_raised()`), `NV_RS_SYSTEM_PERCPU_WQ` delayed work, PAT WC disablement, and order-0 page allocation fallback.
+- **Why:** Required for #5214 (`LicenseRef-MITNC-1.1` module licensing) so `rmapi_node.o` imports zero `EXPORT_SYMBOL_GPL` kernel symbols.
+- **Stock's likely reason:** Guess: upstream Linux exports these kernel helpers as `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
+- **Suspect it when:** Cross-PID `gpu-prio` tracking, LSM capability checks on `/proc/driver/nvidia/gpu-prio`, `/sys/module/nvidia` symlink, compat class devnodes, or PAT WC high-order page pooling behave differently on a default non-GPL build.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`stock divergence SD-5243`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_PID_NS=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`, `-DNV_RS_GPL_IOMMU=1`; PAT WC and order-0 fallbacks have no opt-in macro).
