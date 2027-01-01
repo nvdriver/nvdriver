@@ -7464,7 +7464,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 mod pm_verify_tests {
     use super::{
         fixture_live_dma, fixture_mmio_disable, fixture_mmio_enable, fixture_mmio_get,
-        fixture_mmio_set,
+        fixture_mmio_set, fixture_idle_pstate_set,
         fixture_mmio_fail_read_nth, fixture_mmio_writes, fixture_mmio_after_reads_seen_count,
         fixture_module_pins,
         fixture_pci_close, fixture_pci_create, fixture_pci_remove, fixture_pci_set_dsn,
