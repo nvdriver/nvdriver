@@ -238,13 +238,28 @@ void nv_rs_live_irq_state_lock_release(u32 slot)
         abort();
 }
 
+/* Test-only probe: counts `top_lock` acquisitions that had to wait for another thread. */
+static size_t irq_top_lock_waits;
 size_t nv_rs_irq_top_lock(void *irq)
 {
+    int rc;
+
     if (!irq)
         return 0;
+    rc = pthread_mutex_trylock(&irq_top_lock);
+    if (rc == 0)
+        return 0;
+    if (rc != EBUSY)
+        abort();
+    __atomic_fetch_add(&irq_top_lock_waits, 1, __ATOMIC_SEQ_CST);
     if (pthread_mutex_lock(&irq_top_lock))
         abort();
     return 0;
+}
+
+size_t fixture_irq_top_lock_waits(void)
+{
+    return __atomic_load_n(&irq_top_lock_waits, __ATOMIC_SEQ_CST);
 }
 
 void nv_rs_irq_top_unlock(void *irq, size_t flags)
