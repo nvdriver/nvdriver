@@ -1540,7 +1540,7 @@ Existing entries keep their original numbers.
   `0x1704 = 0x8000_0000 | block >> 12` and polls `0x1710` (`NV_PBUS_BIND_STATUS`) until bits `1:0` are clear,
   unless `GPU+917`, `GPU+918`, or `GPU+926` is set.
 - **nvdriver:** After writing `0x1704` (`NV_PBUS_BAR1_BLOCK`), `run_kepler_bar1_selftest` performs a posted
-  readback of `0x1704` (validating it on bind and requiring equality with `saved_bar1_block` on restore). When
+  readback of `0x1704` (requiring equality with the written value on both bind and restore). When
   `0x1710` returns a PRI error word (`is_pri_error_word`, `0xbad0_011f` on GK104), the `0x1710` poll is skipped
   and synchronization relies on the subsequent `NV_PFB_PRI_MMU_INVALIDATE` (`NV_PFB_MMU_INVALIDATE_ALL`) and
   `MMU_CTRL_PRI_FIFO_EMPTY` wait; `None`, bus loss (`u32::MAX`), or a stalled/invalid poll when `0x1710` is

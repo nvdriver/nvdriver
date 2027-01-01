@@ -204,8 +204,7 @@ pub fn run_kepler_bar1_selftest(
 
     // Point PRAMIN (0x700000..0x7fffff) at our 64 KiB VRAM window (VID_MEM = target 0).
     let window_val = ((base >> 16) as u32) & 0x00ff_ffff;
-    if !bar0_wr(NV_PBUS_BAR0_WINDOW, window_val)
-        || !bar0_rd(NV_PBUS_BAR0_WINDOW).is_some_and(bar0_value_valid)
+    if !bar0_wr(NV_PBUS_BAR0_WINDOW, window_val) || bar0_rd(NV_PBUS_BAR0_WINDOW) != Some(window_val)
     {
         let _ = bar0_wr(NV_PBUS_BAR0_WINDOW, saved_window);
         return None;
@@ -278,8 +277,9 @@ pub fn run_kepler_bar1_selftest(
         // or None is still a failure.
         // stock divergence SD-5410: stock waits on the bind status; this posted readback
         // stands in for that wait on GK104.
-        let mut bind_timed_out = !bar0_wr(NV_PBUS_BAR1_BLOCK, encode_bar_block_vram(inst_phys))
-            || !bar0_rd(NV_PBUS_BAR1_BLOCK).is_some_and(bar0_value_valid);
+        let bar1_block_val = encode_bar_block_vram(inst_phys);
+        let mut bind_timed_out = !bar0_wr(NV_PBUS_BAR1_BLOCK, bar1_block_val)
+            || bar0_rd(NV_PBUS_BAR1_BLOCK) != Some(bar1_block_val);
         if !bind_timed_out {
             match bar0_rd(NV_PBUS_BIND_STATUS) {
                 None | Some(u32::MAX) => bind_timed_out = true,
@@ -1047,5 +1047,75 @@ mod tests {
             assert!(!res.passed());
             assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
         }
+    }
+
+    #[test]
+    fn selftest_aborts_before_pramin_when_bar0_window_setup_write_is_lost() {
+        use core::cell::Cell;
+
+        let regs = gk104_regs();
+        let pramin_written = Cell::new(false);
+        let res = run_kepler_bar1_selftest(
+            64u64 << 20,
+            64 * 1024,
+            |r| regs.borrow().get(&r).copied(),
+            |r, v| {
+                if (NV_PRAMIN_BASE..NV_PRAMIN_BASE + 0x10_0000).contains(&r) {
+                    pramin_written.set(true);
+                }
+                if r == NV_PBUS_BAR0_WINDOW && v != 0x0000_00aa {
+                    // Simulate lost setup write: accept write but keep stale window value.
+                    return true;
+                }
+                regs.borrow_mut().insert(r, v);
+                true
+            },
+            |_| Some(0),
+            |_, _| true,
+        );
+
+        assert!(res.is_none());
+        assert!(!pramin_written.get());
+        assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
+    }
+
+    #[test]
+    fn selftest_skips_bar1_accesses_when_bind_readback_mismatches() {
+        use core::cell::Cell;
+
+        let regs = gk104_regs();
+        let bar1_accessed = Cell::new(false);
+        let res = run_kepler_bar1_selftest(
+            64u64 << 20,
+            64 * 1024,
+            |r| regs.borrow().get(&r).copied(),
+            |r, v| {
+                if r == NV_PBUS_BAR1_BLOCK && v != 0x8000_0055 {
+                    // Simulate lost bind write: accept write but keep stale BAR1_BLOCK.
+                    return true;
+                }
+                if r == NV_UFLUSH_FB_FLUSH {
+                    regs.borrow_mut().insert(r, 0);
+                } else {
+                    regs.borrow_mut().insert(r, v);
+                }
+                true
+            },
+            |_| {
+                bar1_accessed.set(true);
+                Some(0)
+            },
+            |_, _| {
+                bar1_accessed.set(true);
+                true
+            },
+        )
+        .expect("selftest completes cleanup");
+
+        assert!(res.bind_timed_out);
+        assert!(!bar1_accessed.get());
+        assert!(!res.passed());
+        assert_eq!(regs.borrow()[&NV_PBUS_BAR1_BLOCK], 0x8000_0055);
+        assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
     }
 }
