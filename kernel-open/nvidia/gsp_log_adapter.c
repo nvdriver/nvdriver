@@ -204,6 +204,7 @@ static const struct proc_ops nv_rs_gsp_log_fops = {
 static const struct proc_ops nv_rs_end_programs_fops = {
 	.proc_open = nv_rs_end_programs_open,
 	.proc_write = nv_rs_end_programs_write,
+	.proc_lseek = default_llseek,
 };
 
 void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id)
