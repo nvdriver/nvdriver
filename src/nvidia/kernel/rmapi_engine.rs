@@ -26709,6 +26709,7 @@ mod tests {
                                 0x1000,
                                 nv_rs_core::mmu::vram::legacy_vram_window(gm107.id, 0x200_0000),
                                 true,
+                                None,
                             ),
                             Err(-12)
                         );

@@ -20,7 +20,7 @@ use core::{mem, ptr, slice};
 #[cfg(not(nv_rs_edu_guest))]
 use inforom::{
     gp100_inforom_pci_function, gp100_inforom_release_slot, gp100_inforom_slot,
-    read_legacy_inforom, seed_legacy_inforom,
+    read_legacy_inforom, seed_legacy_inforom, LegacyInfoRomSeed,
 };
 use memory_os::KernelOs;
 #[cfg(not(nv_rs_edu_guest))]
@@ -13706,19 +13706,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 legacy_floor,
                 legacy_video_last,
             );
-        let mut legacy_uuid = [0u8; 16];
-        let mut legacy_pci_dev_id = 0u32;
-        let mut bios = None;
-        let mut decoded_thermal_device = None;
-        let mut decoded_thermal_policy = None;
-        let mut decoded_thermal_channel = None;
-        let mut decoded_pwr_devices = None;
-        let mut decoded_pwr_topology = None;
-        let mut decoded_gm107_clocks = None;
-        let mut decoded_fan_tests = None;
-        let mut legacy_arch = u32::from(profile.arch) << 4;
-        let mut legacy_impl = u32::from(profile.impl_id);
-        let mut legacy_ecc = false;
+        let mut vbios = LegacyVbiosTables::default();
         let try_rd = |off: u64| -> Option<u32> {
             let mut v = 0u32;
             if nv_rs_pci_read32(pci, off, &mut v) != 0 {
@@ -13747,6 +13735,49 @@ pub(crate) unsafe fn activate_legacy_runtime(
             vbios.read(pci, facts, gpu_id, prom_rd, prom_try_rd);
             inforom_seed = seed_legacy_inforom(facts, gpu_id, pci, try_rd);
         }
+        finish_legacy_activation(
+            node_guard,
+            node,
+            gpu_id,
+            pci,
+            profile,
+            total_vram,
+            (legacy_pma_base, legacy_pma_limit),
+            gp104_fb,
+            &vbios,
+            inforom_seed,
+            try_rd,
+        )?;
+    }
+    Ok(())
+}
+
+/// Second half of [`activate_legacy_runtime`]: the InfoROM read that gives the node guard back,
+/// the second facts section, and the publications. Kept in its own frame so neither half of the
+/// activation grows past the kernel gate's bounded per-function stack.
+///
+/// # Safety
+/// `pci` is a live PCI handle. The caller holds the RM API lock and hands over the node guard it
+/// took; the guard is dropped again before the publications that take it themselves.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn finish_legacy_activation(
+    node_guard: RmapiNodeLockGuard,
+    node_ptr: *mut Node,
+    gpu_id: u32,
+    pci: *mut core::ffi::c_void,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    total_vram: u64,
+    pma_window: (u64, u64),
+    gp104_fb: Option<crate::devinit_bringup::Gp104FramebufferFacts>,
+    vbios: &LegacyVbiosTables,
+    inforom_seed: Option<LegacyInfoRomSeed>,
+    try_rd: impl Fn(u64) -> Option<u32> + Copy,
+) -> Result<(), LegacyActivationFailure> {
+    // SAFETY: The caller holds the RM API lock, which keeps the node and PCI registration live;
+    // the handed-over guard serializes the facts borrows and is dropped before the publications.
+    unsafe {
+        let node = node_ptr;
         // The read is long and must not hold the node lock: this call gives the guard back.
         let relocked = read_legacy_inforom(node_guard, node, gpu_id, pci, inforom_seed, try_rd);
         // The second facts section must not give another registration the register reads of this
@@ -13761,6 +13792,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 });
             }
         };
+        let mut legacy_uuid = [0u8; 16];
+        let mut legacy_pci_dev_id = 0u32;
+        let mut pascal_thermal_limits: Option<(i32, i32)> = None;
+        let mut legacy_arch = u32::from(profile.arch) << 4;
+        let mut legacy_impl = u32::from(profile.impl_id);
+        let mut legacy_ecc = false;
         // The guard covers the second facts section and the engine reads; it is dropped again
         // before the publications that take it themselves (`publish_bios_version`,
         // `publish_vbios_thermal_device`, `flush_gpu_cache`).
@@ -13826,6 +13863,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .gpus
             .facts(gpu_id)
             .map_or(0, |f| f.active_nvlink_mask);
+        let (legacy_pma_base, legacy_pma_limit) = pma_window;
         (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).vbios_inforom_absent = vbios_inforom_absent;
         let retired_pages =
             apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);
