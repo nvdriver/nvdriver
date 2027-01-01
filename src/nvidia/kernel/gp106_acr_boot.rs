@@ -74,6 +74,13 @@ const WPR_INDEX_REG: u32 = acr_wpr_region::INDEXED_REGISTER;
 const BL_MAGIC: u32 = 0x3b1d_14f0;
 const NVFW_BIN_MAGIC: u32 = 0x10de;
 const ACR_SENTINEL_MB0: u32 = 0xcafe_beef;
+/// `linux-firmware`'s `nvidia/gp106/acr/ucode_unload.bin` (symlinked to `gp102`)
+/// acquires `NV_PSEC_MUTEX(3)` (`0x87a5c`), resets SEC2 via `NV_PMC_ENABLE` bit 14
+/// (wiping `0x87a5c`) and unlocks WPR1 with status `0`, then fails its final mutex
+/// release check with `0x1d` and writes `0x1d` to `PMU MAILBOX0` strictly when all
+/// earlier unload steps returned `0` (matching Linux `nouveau` `gp102_acr_unload_fwif`
+/// `boot_mbox0 = 0x1d`; stock divergence SD-2774).
+const ACR_UNLOAD_MB0_NOUVEAU_OK: u32 = 0x1d;
 
 /// Placed inside the top 48 MiB already reserved by `legacy_vram_window`
 /// (below the top 1 MiB VBIOS/firmware reservation).
@@ -724,7 +731,10 @@ fn finalize_pmu_hs_unload_outcome(
         let _ = pmu_hs_exit?;
         return Err(-110);
     }
-    if mb0_res != Ok(0) {
+    // Stock divergence SD-2774: standalone `nvidia/gp106/acr/ucode_unload.bin`
+    // writes `0x1d` on clean WPR1 unlock (only when every earlier unload step
+    // returned `0`); WPR1 unlock and HS exit are still verified below.
+    if !matches!(mb0_res, Ok(0 | ACR_UNLOAD_MB0_NOUVEAU_OK)) {
         let _ = pmu_hs_exit?;
         return Err(-5);
     }
@@ -4390,6 +4400,14 @@ pub(crate) mod tests {
             Err(-5)
         );
         assert_eq!(
+            finalize_pmu_hs_unload_outcome(true, Ok(0x1c), Some(unlocked), Ok(0)),
+            Err(-5)
+        );
+        assert_eq!(
+            finalize_pmu_hs_unload_outcome(true, Ok(ACR_SENTINEL_MB0), Some(unlocked), Ok(0)),
+            Err(-5)
+        );
+        assert_eq!(
             finalize_pmu_hs_unload_outcome(true, Ok(0), Some(locked), Ok(0)),
             Err(-5)
         );
@@ -4400,6 +4418,44 @@ pub(crate) mod tests {
         assert_eq!(
             finalize_pmu_hs_unload_outcome(true, Ok(0), Some(unlocked), Ok(0)),
             Ok(())
+        );
+        // Standalone `gp102`/`gp106` `ucode_unload.bin` writes `0x1d` on clean WPR1
+        // unlock, but still requires confirmed halt, unlocked WPR1, and HS exit.
+        assert_eq!(
+            finalize_pmu_hs_unload_outcome(
+                true,
+                Ok(ACR_UNLOAD_MB0_NOUVEAU_OK),
+                Some(unlocked),
+                Ok(0),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            finalize_pmu_hs_unload_outcome(
+                true,
+                Ok(ACR_UNLOAD_MB0_NOUVEAU_OK),
+                Some(locked),
+                Ok(0),
+            ),
+            Err(-5)
+        );
+        assert_eq!(
+            finalize_pmu_hs_unload_outcome(
+                true,
+                Ok(ACR_UNLOAD_MB0_NOUVEAU_OK),
+                Some(unlocked),
+                Err(-5),
+            ),
+            Err(-5)
+        );
+        assert_eq!(
+            finalize_pmu_hs_unload_outcome(
+                false,
+                Ok(ACR_UNLOAD_MB0_NOUVEAU_OK),
+                Some(unlocked),
+                Ok(0),
+            ),
+            Err(-110)
         );
 
         // `PriCheckedIo` filters PRI-fault words (which have bit 20 set) on `hs::REG_10AC08`.
