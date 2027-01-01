@@ -907,7 +907,9 @@ Existing entries keep their original numbers.
     877.5 MHz at a start (a raise that an earlier load could not undo before its module went) is not taken as the
     factory clock: the teardown and `v100_hbm_ndiv=0` go to 877.5 MHz, and the start takes a backoff slot for that
     restore even when nothing was requested, so this is the one case where the default writes the PLL (once, at
-    unload). Only a V100S PCIe (`0x1df6`) keeps 1107 MHz.
+    unload). This holds only on the boards whose factory clock is known (`known_factory_ndiv`: SXM2 and PCIe
+    16/32 GB at 877.5 MHz, V100S PCIe at 1107 MHz); any other board (SXM3 `0x1db8`, FHHL, Quadro) keeps the clock
+    it was found at.
   - A sysfs write after load is applied on the first 1 s tick with no GPU work: zero GR and FB busy counters and no
     channel control or new RM object since the last tick. Only a step down after an ECC error quiesces the engines
     itself (SD-192). A raise never does: the runlist pause does not hold off BAR1 accesses, and in the SD-192 run 48

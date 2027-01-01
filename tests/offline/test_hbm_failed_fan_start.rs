@@ -344,13 +344,16 @@ fn backoff_after_failed_close_respects_retained_and_surveyed_clocks() {
                     assert_eq!(session.current_khz, 1_107_000);
                 } else {
                     assert_eq!(session.current_khz, legacy_khz, "{device_id:?}, {requested}, {reason:?}");
-                    // `0` goes to the board's factory clock, not back to the stranded raise, and the
-                    // teardown leaves that clock too (stock divergence SD-5492).
+                    // On a known 877.5 MHz board `0` goes to the factory clock, not back to the
+                    // stranded raise, and the teardown leaves that clock too. Without a device ID
+                    // the surveyed clock is kept (stock divergence SD-5492).
+                    let known = device_id.and_then(known_factory_ndiv).is_some();
+                    let (khz, coeff) = if known { (877_500, STOCK) } else { (1_107_000, HbmCoeff(STOCK).with_ndiv(82).0) };
                     step.record_user_write(0, &mut session);
                     step.poll_and_apply(&mut session, &mut regs, true, |_| {});
-                    assert_eq!(session.current_khz, 877_500);
+                    assert_eq!(session.current_khz, khz);
                     runtime_hbm_teardown(&mut regs, &mut session);
-                    assert_eq!((regs.gpu.coeff[0], UNKNOWN.get()), (STOCK, false));
+                    assert_eq!((regs.gpu.coeff[0], UNKNOWN.get()), (coeff, false));
                 }
             }
         }

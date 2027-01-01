@@ -60,6 +60,20 @@ pub const SPRINT_TARGET_NDIV: u8 = 80;
 /// Hard safety ceiling (`82` = 1107.0 MHz, V100S factory spec).
 pub const MAX_SAFE_NDIV: u8 = 82;
 
+/// The factory HBM2 NDIV of the GV100 boards whose memory clock is known: 877.5 MHz (65) on the
+/// Tesla V100 SXM2 16/32 GB (`0x1db1`, `0x1db5`) and PCIe 16/32 GB (`0x1db4`, `0x1db6`), NVIDIA's
+/// 877 MHz / 900 GB/s datasheet clock, and 1107 MHz (82) on the V100S PCIe (`0x1df6`). Other
+/// boards (the SXM3 `0x1db8` runs its HBM2 near 958 MHz, the FHHL `0x1db3` at 810 MHz, the
+/// Quadro GV100 at 850.5 MHz) are `None`, and their surveyed clock is kept (stock divergence
+/// SD-5492).
+pub const fn known_factory_ndiv(device_id: u16) -> Option<u8> {
+    match device_id {
+        0x1db1 | 0x1db4 | 0x1db5 | 0x1db6 => Some(STOCK_V100_NDIV),
+        0x1df6 => Some(MAX_SAFE_NDIV),
+        _ => None,
+    }
+}
+
 /// `NV_PFB_FBPA_ECC_CONTROL`, all partitions: bit 0 is the DRAM ECC enable of a GV100. The
 /// register the attach step and `GpuFacts::ecc_control_register` read for `ecc.mode.current`.
 pub const FBPA_ECC_CONTROL: u32 = 0x009a_050c;
@@ -1265,10 +1279,11 @@ impl HbmSession {
     /// Sets the highest believable factory floor from checked PCI product identity.
     /// A surveyed clock can be a stranded override after a rebind or reload.
     ///
-    /// The baseline that the teardown writes back is capped at the same floor: a surveyed
-    /// clock above it is a raise that an earlier load did not undo (its restore failed and the
-    /// module was unloaded, or it stopped without a teardown), and writing that back would
-    /// leave the card raised after this unload too (stock divergence SD-5492).
+    /// On a board whose factory clock is known ([`known_factory_ndiv`]) the baseline that the
+    /// teardown writes back is capped at it: a surveyed clock above it is a raise that an earlier
+    /// load did not undo (its restore failed and the module was unloaded, or it stopped without
+    /// a teardown), and writing that back would leave the card raised after this unload too
+    /// (stock divergence SD-5492). Any other board, or no device ID, keeps the baseline as read.
     ///
     /// Returns whether a stranded raise was capped. The teardown restores that baseline only
     /// through a held slot, so the caller must reserve one for it.
@@ -1279,12 +1294,12 @@ impl HbmSession {
         } else {
             STOCK_V100_NDIV
         };
-        if let Some(base) = self.baseline
+        if let (Some(base), Some(factory)) = (self.baseline, device_id.and_then(known_factory_ndiv))
             && base.mdiv() == STOCK_MDIV
             && base.pldiv() == STOCK_PLDIV
-            && base.ndiv() > self.backoff_floor_limit
+            && base.ndiv() > factory
         {
-            self.baseline = Some(base.with_ndiv(self.backoff_floor_limit));
+            self.baseline = Some(base.with_ndiv(factory));
             return true;
         }
         false
@@ -5753,11 +5768,18 @@ pub(crate) mod tests {
 
     /// A Tesla V100 PCIe 16 GB (`0x1db4`) found at a raise an earlier load did not undo: the
     /// teardown goes back to the factory 877.5 MHz, not to the raise (stock divergence SD-5492).
-    /// A V100S keeps its 1107 MHz factory clock, and a coefficient with other dividers is left
-    /// as it was read.
+    /// A V100S keeps its 1107 MHz factory clock; a board whose factory clock is not known, and a
+    /// coefficient with other dividers, are left as read.
     #[test]
     fn a_stranded_raise_is_not_the_baseline_the_teardown_restores() {
-        for (device_id, expected) in [(Some(0x1db4), 65), (None, 65), (Some(0x1df6), 82)] {
+        // The SXM3 (`0x1db8`) and an unknown board keep what was read.
+        for (device_id, expected) in [
+            (Some(0x1db4), 65),
+            (Some(0x1db1), 65),
+            (None, 82),
+            (Some(0x1db8), 82),
+            (Some(0x1df6), 82),
+        ] {
             let mut io = MockGv100::new(82);
             let (mut session, st) = HbmSession::begin(&mut io, 82, |_| {});
             assert!(matches!(st, HbmUnlockStatus::AlreadyAtOrAbove { .. }));
