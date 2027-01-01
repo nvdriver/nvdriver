@@ -7107,11 +7107,11 @@ Existing entries keep their original numbers.
 
 ## Kepler GK104 offline PFIFO / RAMFC helpers
 
-### SD-5358: `gk104_fifo::translate_ramfc_write` clears `0xac`, omits `nouveau`'s extra `0xb8` write, and forces `0xe4` unprivileged
+### SD-5358: `gk104_fifo::translate_ramfc_write` clears `0xac` bit `0x20000`, omits `nouveau`'s extra `0xb8` write, and forces `0xe4` unprivileged
 
 - **Stock:** Unverified in full for all GK104 channel types here. The existing 470.256.02-derived offline builder in `src/nvidia/src/fifo/kepler_ramfc.rs` (tested on GK107 copy-engine channels) does not store `0xac` or `0xb8` (leaving both `0`), whereas MIT-licensed `nouveau` (`nvkm/engine/fifo/gk104.c`) writes `0xac = 0x1f` and `0xb8 = 0xf800_0000`. At offset `0xe4`, both `nouveau` and `kepler_ramfc.rs` encode `0x20` (`privileged << 5`) for privileged channels and `0` for unprivileged channels.
 - **nvdriver:** `gk104_fifo::translate_ramfc_write` (offline and uncalled today):
-  - At `0xac`: clears Volta's `0x20000` to `0` instead of writing `nouveau`'s `0x1f` (unverified departure from `nouveau` for general GK104 channels until closed-driver REA covers them).
+  - At `0xac`: clears only Volta's `0x20000` bit (`val & !0x0002_0000`), preserving other bits, instead of writing `nouveau`'s `0x1f` (unverified departure from `nouveau` for general GK104 channels until closed-driver REA covers them).
   - At `0x94`: emits `extra: Some((0x9c, 0x0000_0100))` and omits `nouveau`'s `0xb8 = 0xf800_0000` write (unverified departure from `nouveau` for general GK104 channels until closed-driver REA covers them).
   - At `0xe4`: **intentional privilege policy** — always forces `0` (unprivileged) rather than propagating `0x20`, so root-launched user CUDA channels never receive hardware privilege. This policy choice is deliberate and does not depend on further REA.
 - **Why:** Avoids carrying `nouveau`-only `0xac`/`0xb8` writes that conflict with `fifo::kepler_ramfc`'s current 470-derived builder, and enforces least-privilege channel setup at `0xe4`.
