@@ -4795,11 +4795,14 @@ fn run_runtime_engines(
                                         }
                                     }
                                     } // end 1 Hz slow-path tick
+                                    // SD-5479: the governor's target, its voltage request and its comparison with
+                                    // the live clock all stay at the limit that `cap_on_rail` writes.
                                     let new_gpc_raw = if gpc_lock.is_active() {
                                         gpc_lock.clamp_active_ndiv(tick_aux.last_target_gpc)
                                     } else {
                                         tick_aux.last_target_gpc
-                                    };
+                                    }
+                                    .min(p0_state.gpc_limit);
                                     let new_gpc = if volt_raised && p0_state.pmu_volt_loaded {
                                         new_gpc_raw.min(tick_aux.wake_fallback_cap)
                                     } else {

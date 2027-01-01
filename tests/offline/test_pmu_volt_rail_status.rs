@@ -7172,6 +7172,10 @@ fn without_the_curve_a_pcie_card_stays_at_its_vbios_boost_clock() {
             ask(|asked| asked.lock = (GpcClockLock { min_ndiv: 204, max_ndiv: 204 }, 1));
             ticks_within_the_curve(io, &mut run, 5);
             assert!(io.registers.gpc_ndiv() <= 184, "{parameter}: {}", io.registers.gpc_ndiv());
+            // With a power limit the governor does not chase the floor: no more voltage requests once it settled.
+            let (sets, writes) = (io.set_rpcs.len(), io.registers.pwm_writes);
+            ticks_within_the_curve(io, &mut run, 5);
+            assert_eq!((io.set_rpcs.len(), io.registers.pwm_writes), (sets, writes), "{parameter}");
             // Idle, then the same lock wakes the card, without a power limit: neither the wake nor the thermal
             // ticks after it lift the clock above the limit.
             ask(|asked| (asked.lock, asked.gpu_pct, asked.idle_khz) = ((GpcClockLock::UNLOCKED, 2), 0, 0));
