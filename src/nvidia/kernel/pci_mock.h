@@ -41,6 +41,7 @@ typedef uint64_t resource_size_t;
 #define WRITE_ONCE(v,n) ((v)=(n))
 #define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define smp_mb() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #define container_of(ptr,type,field) ((type*)((char*)(ptr)-offsetof(type,field)))
 #ifndef KERNEL_VERSION
 #define KERNEL_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + (c))

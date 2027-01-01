@@ -416,24 +416,136 @@ Existing entries keep their original numbers.
   (seen on Tesla P100: the three requests below are enough). What else stock asks of it was not examined; that clocks,
   voltage, power and temperature are among it is an assumption. How stock releases the region is not known.
 - **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. Then the firmware
-  runs on without another one until `stop` resets the PMU. No register of the board's two voltage regulators is written.
-  Both are read before the ACR runs and compared after every step and during every wait for the firmware or FECS; the
-  caller does it with `check_in_use` while the card is in use. On a change the PMU is reset, the voltage is left as it
-  is, and the session is marked `distrusted`, as after any other failure once the firmware ran. A register that does
-  not read twice in a row stops the PMU too, but marks only `unreadable`, for this card alone; when the PMU cannot be
-  reset then and the card still answers, `distrusted`. The region is released with `acr/ucode_unload.bin` and
-  `acr/bl.bin` of linux-firmware's `nvidia/gp100`.
+  runs on without another one until `stop` resets the PMU. No register of the board's two voltage regulators is
+  written. Both are read before the ACR runs and compared after every step and during every wait for the firmware or
+  FECS; the caller does it with `check_in_use` every 200 ms while the card is in use. On a change the PMU is reset, the
+  voltage is left as it is, and the session is marked `distrusted`, as after any other failure once the firmware ran. A
+  register that does not read twice in a row stops the PMU too, but marks only `unreadable`, for this card alone; when
+  the PMU cannot be reset then and the card still answers, `distrusted`. The region is released with
+  `acr/ucode_unload.bin` and `acr/bl.bin` of linux-firmware's `nvidia/gp100`. While `gp100_signed_gr=1` holds a card,
+  compute and copy channels run on the graphics context that FECS and GPCCS saved at the first activation, and the CPU
+  does not read the board's power sensor. The start is refused when a retired page is where the region goes, when the
+  list of retired pages does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock. Once the
+  machine goes down (reboot, power off, kexec), `gp100_signed_gr=1` opens no GP100 any more. The shutdown callback
+  posts a signed-start cancellation before its bounded runtime-worker stop waits for `runtime_lock`; the start checks
+  it before every firmware step writes, and Bus Master Enable is cleared only once the signed start has also finished
+  the activation that follows its firmware steps (or failed and returned) and, if that activation reached readiness
+  after the stop deadline, the runtime worker has retired the signed session. A bounded runtime stop clears the
+  cancellation once it owns `runtime_lock` and its stop request has been posted, while a stop still waiting on
+  `runtime_lock` keeps it set so a signed start stays refused.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
-  damage the card. No unload image for GP100 is known in 580.178.04.
-- **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more task.
-- **Suspect it when:** a P100 is slower than with the stock driver or stays at one clock; `NV_PMC_ENABLE` bit 13 is off
-  while graphics still runs; the bring-up notes have `4c47037c` (a voltage word changed), `4c47037d` (one did not
-  read) or a nonzero `4c470360` (a step of the teardown failed; bit 3 means that the region is still protected and the
-  stock driver cannot start the card).
-- **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs`
-  (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `Session::distrusted`, `Session::voltage_changed`,
-  `Session::unreadable`).
-- **Status:** open. Nothing calls `gp100_secure_boot` yet.
+  damage the card. No unload image for GP100 is known in 580.178.04. No other memory clock was tried behind this start.
+  The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video memory, and whether
+  that is good would only show after it is protected. What stock does about a retired page there is not known. After
+  the driver's shutdown callback nobody would stop the firmware again, and the region would stay protected.
+- **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more
+  task.
+- **Suspect it when:** with `gp100_signed_gr=1` a CUDA context is not created, an open fails with a `gp100_signed_gr:`
+  line in the kernel log or no board power is shown; a P100 is slower than with the stock driver (SD-5484);
+  `NV_PMC_ENABLE` bit 13 is off while graphics still runs; the bring-up notes have `4c47037c` (a voltage word changed),
+  `4c47037d` (one did not read) or a nonzero `4c470360` (a step of the teardown failed; bit 3 means that the region is
+  still protected and the stock driver cannot start the card).
+- **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`),
+  `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs` (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`,
+  `Session::distrusted`, `Session::voltage_changed`, `Session::unreadable`), `kernel-open/nvidia/gpu_owner.c`
+  (`nv_rs_going_down`).
+- **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
+  the session no GP100 (a voltage word changed) or this one (any other mark, or a register or the region that could not
+  be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`).
+
+### SD-5484: the clocks of a GP100 run open loop from the driver's 200 ms check (with `idle_pstate=0` they stay up while the card is idle)
+
+- **Stock:** 580.178.04 leaves clocks, voltage and the thermal policy to the PMU's firmware. On a Tesla P100 PCIe 16 GB
+  under load the four multipliers were 105, 101, 103 and 94 (core, L2 cache, crossbar, system; one step is 12.65625
+  MHz, so the core ran at 1328.9 MHz) and both voltage regulators stood at 825 mV, on a second card at 806.25 mV [O].
+  An idle card stays in P0 and its core goes back to 405 MHz (SD-5510).
+- **nvdriver:** with `gp100_signed_gr=1` and `gp100_gpc_ndiv=80` (default `0`, off) `gp100_signed_gr::start` moves the
+  four `SW_FREQ_REQ` multipliers with `gp100_open_loop` (SD-5140) once FECS and GPCCS run: the core to 80 (1012.5
+  MHz), the others at 97, 99 and 90 %. Neither voltage regulator is written, so the check of SD-262 stays as it is. The
+  runtime worker's check every 200 ms, the one that compares the voltage, reads the die sensor (`0x20460`) and settles
+  the clocks: from 80 °C, or without a reading, back to the VBIOS's until 70 °C. A failed step or a voltage in doubt
+  puts the VBIOS's clocks back for the rest of the session; a restore that meets a word of somebody else leaves that
+  word, is tried again at each check and at the release, and the log says it once. The release of the signed engine
+  puts the VBIOS's words back before the PMU is stopped; when it could not, it returns `-EIO` after the release and the
+  card does not open again before the module is reloaded (`Stop::Restore`), as for any register that was not put back. Every
+  end of the runtime goes through it: unbind and module unload, shutdown, system suspend and AER recovery. A card
+  whose four requests are not the VBIOS's known words is left alone. With `idle_pstate=1` (the default) the clocks go
+  back to the VBIOS's while the card has no work (SD-5510); with `idle_pstate=0` the clock stays at 1012.5 MHz while
+  the card is idle. The power is not read or limited (the board's power is not read with `gp100_signed_gr=1`).
+- **Why:** no clock request to this PMU firmware is known to be safe (SD-262), and at the VBIOS's clocks a P100 is
+  about half as fast as stock on CUDA work. The limit is a clock at which stock needs no more voltage than the VBIOS
+  sets: in 97 points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value
+  only above multiplier 85. The 200 ms check already holds the registers and runs for every open signed session.
+- **Stock's likely reason:** Guess: a closed loop can use the lowest voltage for each clock and all of the card's
+  power, and lower clocks at idle save power.
+- **Suspect it when:** results are wrong or the graphics engine reports faults on a P100 that computes correctly with
+  `gp100_gpc_ndiv=0`; the log has a `gp100_clock:` line other than `raised` or `back at the clocks of the VBIOS`; a
+  P100 draws more power at idle than with stock; a P100 is slower than with the stock driver.
+- **Code:** `src/nvidia/kernel/gp100_signed_gr.rs` (`raise_clocks`, `settle_clocks`, `lower_clocks`), comment `stock
+  divergence SD-5484`; `src/nvidia/src/gpu/gp100_open_loop.rs` (SD-5140); `gp100_gpc_ndiv` in
+  `kernel-open/nvidia/gpu_owner.c`.
+- **Status:** open. Not run on hardware at this commit (hw-results request `p100-open-loop-wire`). More than 1012.5 MHz
+  needs a voltage change, which is not written yet (SD-5514).
+
+### SD-5510: raised GP100 clocks go back to the VBIOS's after `idle_pstate_delay_s` without work
+
+- **Stock:** a Tesla P100 PCIe 16 GB under 580.x stays in P0 all the time, also at idle: its VBIOS has one performance
+  level, P0 [D] (see `GpuFacts::p8_ceiling_khz`). Its core clock follows the load inside P0: 405 MHz (the VBIOS's boot
+  clock) at idle with clock event reason `0x1` (GPU idle), the application clock under load, and back at 405 MHz about
+  1.5 to 4 s after the load ends; the memory stays at 715 MHz and the PCIe link at its speed
+  (`docs/FIELD-REPORT-tesla-p100-stock-baseline.md`, "Clocks, power and temperature" [O]; idle 39 W on that
+  machine). A P100 has no P8.
+- **nvdriver:** with `gp100_gpc_ndiv` set (SD-5484) and `idle_pstate=1` (master's default), the 200 ms check of the
+  runtime worker feeds master's idle governor (`pmu_pmgr::IdlePstateGovernor`, the one GV100 uses): a check has work
+  when the RM's activity epoch moved since the last check (`rmapi_node::gpu_activity_epoch`, an RM call that scheduled
+  work) or `NV_PGRAPH_STATUS` (`0x400700`) is not 0 or does not read. After `idle_pstate_delay_s` (default 5) seconds of
+  checks without work `gp100_open_loop::OpenLoop::stop` puts the VBIOS's four words back, stepped down as at the
+  release; the first check with work finds the controller again at the VBIOS's words (so a clock that somebody else
+  moved in the meantime is left alone for the session) and raises it, under the same thermal rule (not above the
+  VBIOS's from 80 °C until 70 °C). A restore that fails turns into SD-5484's "back for the rest of the session". The
+  P-state stays P0, as stock's; `idle_pstate_gpc_khz` does not apply (the idle clock is the VBIOS's 405 MHz). Nothing
+  changes with `gp100_gpc_ndiv=0`, where the clocks are the VBIOS's all the time, or with `idle_pstate=0`.
+- **Why:** the goal is stock's idle behaviour and power: without this a P100 with `gp100_gpc_ndiv=80` idles at
+  1012.5 MHz. The governor and its parameters are master's, so the P100 idles as the GV100 path and the P4 path
+  (SD-5499) do, with the same knobs. The load signal is the one of SD-5499, because a CUDA program submits its work
+  through its own GPFIFO and doorbell, past the RM, so the RM epoch alone does not see a running kernel.
+- **Stock's likely reason:** Guess: stock's PMU lowers the clock it asks for when its load counters are idle, to save
+  power and heat.
+- **Suspect it when:** a P100 with `gp100_gpc_ndiv` set is slow for the first 200 ms of a burst after a pause of more
+  than `idle_pstate_delay_s`; its core clock stays at 1012.5 MHz with no program running (`NV_PGRAPH_STATUS` reads
+  busy at idle); the log has `gp100_clock: no work` while a program runs; power at idle is above stock's.
+- **Code:** `src/nvidia/kernel/gp100_signed_gr.rs` (`follow_load`, `has_work`, `park_clocks`, `unpark_clocks`), comment
+  `stock divergence SD-5510`.
+- **Status:** open. Kernel unit tests only at this commit; hardware request `p100-idle` in hw-results/QUEUE.md (idle
+  power, P-state and clock words for 60 s idle, then load, then idle, next to stock).
+
+### SD-5514: a GP100 core clock above NDIV 80 is refused until the VBIOS V/F curve decodes
+
+- **Stock:** 580.x boosts a Tesla P100 PCIe 16 GB to 1328 MHz (`nvidia-smi` highest SM clock, the P0 maximum of the
+  VBIOS): under load the core multiplier was 105 (1328.9 MHz) with both regulators at 825 mV, 806.25 mV on a second
+  card (SD-5484 [O]). The PMU's firmware takes the voltage for each clock from the card's V/F curve, which it evaluates
+  from the VBIOS's VFE equations and the die's speed fuses. The VBIOS's limits for the rails: boot 800 mV, reliability
+  1068.75 mV cool and 1000 mV at 85 °C, over-voltage 1125 mV (`gp100_vfe` tests, [D]).
+- **nvdriver:** `gp100_gpc_ndiv` above 80 runs at 80 (1012.5 MHz, the highest clock at the boot voltage, SD-5140), as
+  before, and `gp100_signed_gr::boost_refused` now says so in the log once per start, with the multiplier asked for
+  (bring-up note `4c470393`). Neither regulator is written.
+- **Why:** the rule for this unlock is that the voltage of each clock comes from the card's own VBIOS V/F curve, never
+  a guessed value. That curve cannot be evaluated here yet: the P100's VFE tables hold `EQU_QUADRATIC_FXP` equations
+  whose coefficient format neither nvgpu nor a recording establishes (`gp100_vfe` refuses them), the LOGIC rail's
+  regulator has device type 1, which no open source defines (`gp100_voltage::DEVICE_TYPE_1`), and the running
+  driver does not parse the P100's VBIOS tables at all. A voltage write would also trip SD-262's voltage check, which
+  stops every P100's PMU when a rail word changes. The stock points of #2277 are observations of two cards, not the
+  curve of the card at hand.
+- **Stock's likely reason:** Guess: the curve differs per die (speed fuses) and with temperature, so the firmware
+  evaluates it on the card.
+- **Suspect it when:** a P100 with `gp100_gpc_ndiv` above 80 runs at 1012.5 MHz; the log has `gp100_clock: a core clock
+  above 80`.
+- **Code:** `src/nvidia/kernel/gp100_signed_gr.rs` (`boost_refused`, `raise_clocks`), comment `stock divergence
+  SD-5514`.
+- **Status:** open. What is missing is captured by hardware request `p100-boost-vf` (hw-results/QUEUE.md): both
+  P100 VBIOS images, and stock's rail words and clock words at each application clock from 1012 to 1328 MHz under
+  load, read-only from BAR0. With those the FXP format can be fitted against the VBIOS, the curve evaluated offline,
+  and a voltage step written with the rail read back before the clock rises.
 
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
 
@@ -666,6 +778,40 @@ Existing entries keep their original numbers.
 - **Status:** open.
 
 ## Clocks and P0 Restore
+
+### SD-5140: the clocks of a GP100 are moved without the PMU, at the voltage of the VBIOS
+
+- **Stock:** 580.178.04 moves the clocks with requests to the PMU, and the voltage with them. On a Tesla P100 PCIe 16 GB
+  under load the four multipliers were 105, 101, 103 and 94 (core, L2 cache, crossbar, system; one step is 12.65625
+  MHz, so the core ran at 1328.9 MHz) and both voltage regulators stood at 825 mV, on a second card at 806.25 mV [O].
+- **nvdriver:** `gp100_open_loop` writes the multipliers of the four `SW_FREQ_REQ` registers from the CPU. The core
+  clock goes up to 80 (1012.5 MHz) four steps at a time; the others follow at 97, 99 and 90 % and never go below the
+  VBIOS's multiplier. They rise before the core clock and fall after it. Each request is read before and after it is
+  written, and an unexpected word ends the move. The requests are also read when there is no move to make. A move that
+  broke off is finished downwards. From 80 °C, or without a temperature, the clocks go back to the VBIOS's until the
+  chip is at 70 °C, also when that move broke off. When a step of that way back breaks off after the core clock has
+  fallen, `settle()` puts the core clock and then every other request of this driver back to the VBIOS's words at once,
+  as `stop()` does, and returns the error, so a follower that is refused or cannot be read does not hold the others up.
+  While the card is hot, a restore that broke off is retried request by request, also while a follower is refused.
+  A request that holds a word of something else is not written: a fresh move that meets one records the request, and no
+  later move, finish, check or restore writes on the request until it holds the VBIOS's word again. Outside that way
+  back, the clocks the refused move had already moved keep their words. A restore that finds the VBIOS's word already in
+  the refused request writes nothing and lifts the refusal at once. A move that goes on over the request writes it, and
+  the refusal is lifted only once that write lands and reads back, so a failed write or readback keeps the ownership of
+  the accepted word for the next attempt. The core request is the one exception to a move going on over a cleared refusal:
+  when the refused core request holds its VBIOS word again, `settle()` and `stop()` put every clock back to the VBIOS's
+  first, because the VBIOS's word can be far below the ends of the move that broke off and finishing that move would
+  write its end over the VBIOS's in one write. No voltage regulator is written. A card whose four requests are not the
+  known words of the VBIOS is left alone. `gp100_gpc_ndiv` calls it from the runtime (SD-5484).
+- **Why:** no clock request to this card's PMU firmware is known to be safe, and at the VBIOS's 405 MHz a P100 is about
+  three times slower than it can be. The limit is a clock at which stock needs no more voltage than the VBIOS sets: in 97
+  points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value only above
+  multiplier 85.
+- **Stock's likely reason:** Guess: a closed loop can use the lowest voltage for each clock, and all of the card's power.
+- **Suspect it when:** once a runtime path calls it, results are wrong or the graphics engine reports faults on a P100
+  that computes correctly at the VBIOS's clocks, or a P100 is slower than with the stock driver.
+- **Code:** `src/nvidia/src/gpu/gp100_open_loop.rs`, comment `stock divergence SD-5140`.
+- **Status:** open.
 
 ### SD-281: the clock-domain info of GV100 and Tesla P4/P40 names no voltage/frequency points
 
@@ -6930,12 +7076,12 @@ Existing entries keep their original numbers.
   and the count. On success it schedules delivery of saved events even if all non-stall sources are masked. That mask
   is for the whole GPU: one channel that sends the method again before each read-back can stop these events for all
   programs. On the other GPUs that interrupt
-  is not serviced. A GP102 wakes these listeners from its GR and copy engine interrupts only; on the rest only `0x20800308`
-  wakes them. Other notifiers, and GV11B for each notifier, keep `INVALID_STATE`, also with an event.
+  is not serviced. A GP100 and a GP102 wake these listeners from their GR and copy engine interrupts only; on the rest
+  only `0x20800308` wakes them. Other notifiers, and GV11B for each notifier, keep `INVALID_STATE`, also with an event.
 - **Why:** the Vulkan and OpenGL libraries stop device creation when this control fails.
 - **Stock's likely reason:** the action says if the next interrupt wakes the listener once, each time or not at all.
 - **Suspect it when:** a Vulkan or OpenGL program sleeps in `poll` on a semaphore or fence that the GPU has passed.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_SUBDEV_0301` arm), `src/nvidia/kernel/ga10x_events.rs` (`Gv100::top`).
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_SUBDEV_0301` arm), `src/nvidia/kernel/host_events.rs` (`HostEvents::top`).
 - **Status:** open.
 
 ## Thermal instruction list

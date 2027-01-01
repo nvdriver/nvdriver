@@ -13,6 +13,10 @@ use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gp100_cold_post;
+use nv_rs_core::gpu::gp100_pfifo_intr::{
+    enable_pfifo_interrupts, rearm_mmu_fault, restore_pfifo_interrupts, PfifoEnable,
+    PfifoInterrupts,
+};
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
 use nv_rs_core::gpu::gv100_irq_service::{gv100_trapped_class, serve_gv100_sw_method};
@@ -27,7 +31,7 @@ use nv_rs_core::gpu::gv100_irq_service::{
     PMC_INTR_EN_SET_0, SWEEP_ATTEMPTS, XID_FIFO_CTXSW_TIMEOUT, XID_MMU_FAULT, XID_PBDMA_ERROR,
     XID_PBDMA_PUSHBUFFER_CRC_MISMATCH, XVE_EOI,
 };
-use nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_CHANNEL_INTR;
+use nv_rs_core::gpu::gv100_irq_service::{PFIFO_INTR_0_CHANNEL_INTR, PFIFO_INTR_0_MMU_FAULT};
 use nv_rs_core::gpu::legacy_hal::{
     self,
     chip::{ChipId, ChipProfile as LegacyChipProfile},
@@ -287,6 +291,10 @@ impl FatalFaultBatch {
         for i in 0..count {
             let slot = unsafe { self.faults[i].assume_init_mut() };
             if slot.inst_ptr == inst_ptr && slot.xid_code == xid_code {
+                if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
+                    // The address of the first fault: two addresses do not add up to one.
+                    return;
+                }
                 slot.ex_mask |= summary.exception;
                 if Self::is_pbdma_xid(xid_code) {
                     slot.detail |= summary.gpc_detail;
@@ -797,6 +805,16 @@ impl Drop for LiveIrqStateGuard<'_> {
     }
 }
 
+/// Keeps an interrupt-thread service pass visible to `instance_free` until every fault it
+/// captured has been queued for the RC worker.
+struct IrqBatchInFlight<'a>(&'a LiveIrqContext);
+
+impl Drop for IrqBatchInFlight<'_> {
+    fn drop(&mut self) {
+        self.0.batch_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Checks whether the PCI device backing `pci` has been hot-removed.
 #[inline]
 pub(crate) fn pci_is_removed(pci: *mut c_void) -> bool {
@@ -845,6 +863,10 @@ struct LiveIrqContext {
     active_mask: AtomicU32,
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
+    pascal_mmu_records: AtomicBool,
+    /// Interrupt-thread service passes from the first register read until their captured faults
+    /// are queued. `instance_free` waits for it before cancelling faults of a released block.
+    batch_in_flight: AtomicU32,
     pfifo_left: AtomicU32,
     pgraph_fifo_restore_pending: AtomicBool,
     /// SM errors of contexts that the recovery has not stopped yet.
@@ -870,6 +892,8 @@ impl LiveIrqContext {
             active_mask: AtomicU32::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
+            pascal_mmu_records: AtomicBool::new(false),
+            batch_in_flight: AtomicU32::new(0),
             pfifo_left: AtomicU32::new(0),
             pgraph_fifo_restore_pending: AtomicBool::new(false),
             sm_errors: SmErrors::new(),
@@ -878,6 +902,13 @@ impl LiveIrqContext {
             replayable_armed: AtomicBool::new(false),
             thread_servicing: AtomicBool::new(false),
         }
+    }
+
+    /// Marks one interrupt-thread service pass in flight until the guard drops after its batch
+    /// has been queued; `instance_free` waits on it before cancelling faults of an instance block.
+    fn begin_batch(&self) -> IrqBatchInFlight<'_> {
+        self.batch_in_flight.fetch_add(1, Ordering::AcqRel);
+        IrqBatchInFlight(self)
     }
 
     /// Serializes mask/unmask/bottom-half state transitions for this slot.
@@ -948,8 +979,10 @@ impl LiveIrqContext {
 
     /// Enables healthy managed stall sources.
     ///
+    /// Returns [`UNMASK_NO_HEALTHY_STALL`] when no managed stall source is healthy, before any enable.
+    ///
     /// When `top_lock_held` is true, the caller (`nv_rs_irq_arm_with` ->
-    /// `gv100_unmask_preserving_pfifo`) already holds BOTH `owner->transition`
+    /// `unmask_preserving_pfifo`) already holds BOTH `owner->transition`
     /// (after quiesce/`synchronize_irq`) and `owner->top_lock`, so neither
     /// `state_lock` nor `nv_rs_irq_top_lock` may be acquired here (acquiring
     /// `state_lock` would invert `state_lock -> top_lock`, and acquiring
@@ -965,8 +998,12 @@ impl LiveIrqContext {
         // (`stuck_mask != 0`) so post-sync rollback in `irq_adapter.c::irq_quiesce`
         // restores still-healthy sources consistently with first-mask recovery.
         let healthy = self.healthy_active_mask();
-        if pci.is_null() || healthy == 0 || (top_lock_held && pci_is_removed(pci)) {
+        if pci.is_null() || (top_lock_held && pci_is_removed(pci)) {
             return -5;
+        }
+        if healthy == 0 {
+            // Nothing was enabled, so this is not a failed arm (see `host_events.rs`).
+            return UNMASK_NO_HEALTHY_STALL;
         }
         self.armed.store(true, Ordering::SeqCst);
         let res = if top_lock_held {
@@ -1005,6 +1042,8 @@ impl LiveIrqContext {
             .store(servicer.total_serviced, Ordering::Release);
         self.hub_paused_for_capacity
             .store(servicer.hub_paused_for_capacity, Ordering::Release);
+        self.pascal_mmu_records
+            .store(servicer.pascal_mmu_records, Ordering::Release);
         self.pfifo_left.store(servicer.pfifo_left, Ordering::Release);
         self.pgraph_fifo_restore_pending
             .store(servicer.pgraph_fifo_restore_pending, Ordering::Release);
@@ -1046,6 +1085,7 @@ impl LiveIrqContext {
             active_mask: self.active_mask.load(Ordering::Acquire),
             stuck_mask: self.stuck_mask.load(Ordering::Acquire),
             total_serviced: self.total_serviced.load(Ordering::Acquire),
+            pascal_mmu_records: self.pascal_mmu_records.load(Ordering::Acquire),
             pfifo_left: self.pfifo_left.load(Ordering::Acquire),
             pgraph_fifo_restore_pending: self.pgraph_fifo_restore_pending.load(Ordering::Acquire),
             hub_paused_for_capacity: self.hub_paused_for_capacity.load(Ordering::Acquire),
@@ -1155,6 +1195,10 @@ impl LiveIrqContext {
                     }
                 }
             }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if outcome.mmu_fault_left {
+            request_pgraph_rc_poll(gpu_id, None);
         }
         if outcome.should_note_irq_serviced(succeeded) {
             // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
@@ -1627,7 +1671,7 @@ pub(crate) unsafe fn rearm_irq_handle(handle: *mut c_void) -> i32 {
         return 0;
     }
     // SAFETY: the caller holds the live IRQ owner through its temporary arm.
-    let rc = unsafe { crate::ga10x_events::rearm_preserving_gv100_nonstall(handle) };
+    let rc = unsafe { crate::host_events::rearm_preserving_nonstall(handle) };
     if rc == 0 {
         set_irq_handle_quiesced(handle, false);
     }
@@ -1917,7 +1961,7 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
 }
 
 /// Unmasks a chained `LiveIrqContext` directly from `nv_rs_irq_arm_with` ->
-/// `gv100_unmask_preserving_pfifo` while `owner->transition` (quiescent) and
+/// `unmask_preserving_pfifo` while `owner->transition` (quiescent) and
 /// `owner->top_lock` are already held, avoiding recursive `owner->top_lock`
 /// acquisition and `top_lock -> state_lock` lock-order inversion.
 ///
@@ -1957,6 +2001,7 @@ unsafe extern "C" fn live_irq_thread(ctx: *mut c_void, _vector: u32) {
             return;
         }
         let irq = &*ctx.cast::<LiveIrqContext>();
+        let _in_flight = irq.begin_batch();
         let mut batch = FatalFaultBatch::new(0);
         let (gpu_id, runtime_gen) = irq.thread_service(&mut batch);
         #[cfg(not(nv_rs_edu_guest))]
@@ -2020,6 +2065,7 @@ const PT_QUIESCENCE_REASON_BAR2_METHOD_BUFS: u32 = 1 << 12;
 const PT_QUIESCENCE_REASON_FAULT_RING: u32 = 1 << 13;
 const PT_QUIESCENCE_REASON_PRIOR_UNCONFIRMED: u32 = 1 << 14;
 const NOTE_BAR1_DYNAMIC: u32 = 0x4231_0021;
+const NOTE_GP100_CHANNEL_RESET: u32 = 0x4c47_0361;
 /// The hardware did not confirm that the replayable fault ring is off, so the memory of the ring stays.
 /// Logged once; `value` is 1 after a failed start and 0 at a teardown.
 const NOTE_FAULT_RING_KEPT: u32 = 0x4c47_0071;
@@ -2104,6 +2150,16 @@ const fn global_buffer_size(size: Option<gr_global_buffers::Size>) -> u32 {
         None => panic!("global context buffer size out of range"),
     }
 }
+
+/// What `LiveEngine::activate_legacy` needs of a GP100 whose FECS and GPCCS this driver started.
+pub struct SignedGraphics<'a> {
+    /// The geometry with the `sw_ctx_load`, `sw_bundle_init` and `sw_method_init` lists.
+    pub regions: &'a nv_rs_core::gpu::gr_golden::GoldenRegions<'a>,
+    pub pascal: &'a nv_rs_core::gpu::gr_golden::PascalTopology,
+}
+
+/// `unmask` result when no managed stall source is healthy: nothing was enabled (`-ENODATA`).
+pub(crate) const UNMASK_NO_HEALTHY_STALL: i32 = -61;
 
 const PRAMIN_WIN_REG: u64 = 0x1700;
 const PRAMIN_BASE: u64 = 0x70_0000;
@@ -2909,6 +2965,9 @@ pub struct LiveEngine {
     /// Per-runlist bitmask of `NV_PFIFO_SCHED_DISABLE` bits disabled by `preempt_and_disable_runlist`
     /// whose checked restore has not yet been confirmed.
     pub pending_runlist_reenable_mask: u32,
+    /// A GP100 whose FECS and GPCCS this driver started (`gp100_signed_gr`): `gr_ctx_vram`
+    /// holds a golden image and channels can run. False on every other legacy chip.
+    signed_gr: bool,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
@@ -2939,6 +2998,12 @@ pub struct LiveEngine {
     pub bound_irq_gen: u64,
     /// Slot index in `LIVE_IRQ_CONTEXTS` (`0..MAX_LIVE_GPUS`), or `u8::MAX` for standalone test engines.
     irq_ctx_slot: u8,
+    /// `pfifo_intr` holds the GP100 interrupt sources from before they were enabled. The record
+    /// stays (`pfifo_saved` set) until a restoration writes it back successfully: a failed
+    /// write-back keeps it, so the next activation restores instead of saving the half-restored
+    /// registers as the original state.
+    pfifo_saved: bool,
+    pfifo_intr: PfifoInterrupts,
     /// Monotonic activation generation bumped on every `activate` / `deactivate` so
     /// deferred RC recovery work from a prior runtime activation never targets a recycled
     /// instance-block address in a successor activation.
@@ -3287,6 +3352,7 @@ impl LiveEngine {
             gr_golden_ready: false,
             shared_globals_retained_in_default: false,
             pending_runlist_reenable_mask: 0,
+            signed_gr: false,
             tsg_gr_ctxs: KernelVec::new(),
             tsg_gr_mappings: KernelVec::new(),
             bound_gr_instances: KernelVec::new(),
@@ -3306,6 +3372,8 @@ impl LiveEngine {
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
             irq_ctx_slot: u8::MAX,
+            pfifo_saved: false,
+            pfifo_intr: PfifoInterrupts::EMPTY,
             runtime_gen: 0,
             scrub_ce: ScrubCeState::empty(),
             ce_pce2lce_key: u64::MAX,
@@ -3850,6 +3918,7 @@ impl LiveEngine {
         } else {
             None
         };
+        let pascal_mmu_records = self.arch_mode.is_pascal();
         let mut init_mask = self.live_irq_mask();
         if prev_hub_quarantined || prev_hub_paused {
             // Preserve prior HUB quarantine (so a recovery refresh never recaptures a persistent
@@ -3857,8 +3926,9 @@ impl LiveEngine {
             // `resume_gv100_hub_irq_if_paused()` runs after the RC worker releases slot capacity.
             init_mask &= !PMC_BIT_HUB;
         }
-        let mut servicer =
-            StormGuardedServicer::new(init_mask).leaving_pfifo(self.channel_intr_bit());
+        let mut servicer = StormGuardedServicer::new(init_mask)
+            .leaving_pfifo(self.pfifo_left_by_irq())
+            .with_pascal_mmu_records(pascal_mmu_records);
         if prev_hub_quarantined {
             servicer.stuck_mask |= PMC_BIT_HUB;
         } else if prev_hub_paused {
@@ -3900,8 +3970,9 @@ impl LiveEngine {
         let mut drained = run(self, &mut servicer, outcome, &mut batch);
         if !drained && outcome.error_source_mask == PMC_BIT_PFIFO {
             let fallback_mask = init_mask & !PMC_BIT_PFIFO;
-            let mut pgraph_only =
-                StormGuardedServicer::new(fallback_mask).leaving_pfifo(self.channel_intr_bit());
+            let mut pgraph_only = StormGuardedServicer::new(fallback_mask)
+                .leaving_pfifo(self.pfifo_left_by_irq())
+                .with_pascal_mmu_records(pascal_mmu_records);
             pgraph_only.stuck_mask = PMC_BIT_PFIFO | (servicer.stuck_mask & PMC_BIT_HUB);
             pgraph_only.hub_paused_for_capacity = servicer.hub_paused_for_capacity;
             pgraph_only.quarantined_hub_fault = servicer.quarantined_hub_fault;
@@ -3930,19 +4001,99 @@ impl LiveEngine {
         {
             let _ = self.write32(PFB_NISO_INTR_EN_CLEAR, GV100_HUB_NON_REPLAYABLE_INTR_MASK);
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        if outcome.mmu_fault_left {
+            request_pgraph_rc_poll(self.gpu_id, None);
+        }
         (servicer, drained)
     }
 
-    /// The end of a recovery on a GP102 whose MSI handler owns the PMC enables. Masking would turn its
-    /// non-stall bits off for good, so this only serves what waits into `faults`. The handler, or for an
-    /// error without room the worker, comes back for the rest.
-    #[cfg(not(nv_rs_edu_guest))]
-    fn serve_for_msi_owner(&mut self, faults: Option<&mut FatalFaultBatch>) {
-        if let Some(faults) = faults {
-            faults.set_gpu_id(self.gpu_id);
-            let outcome = self.service_interrupts_outcome(faults);
-            poll_for_outcome(self.gpu_id, outcome);
+    /// Binds `LIVE_IRQ_OPS` to the cold IRQ owner `raw`. On a GP100, a GP102 and a GV100 the callbacks of
+    /// `host_events.rs` wrap them and add RM events from the engines' non-stall interrupts.
+    fn bind_live_irq(&self, raw: *mut c_void, ctx: *mut c_void) -> i32 {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(chip) = crate::host_events::chip(self.arch_mode) {
+            // SAFETY: `raw` is the live cold IRQ owner and `ctx` is `'static`.
+            return unsafe {
+                crate::host_events::chain(chip, raw, self.pci, self.gpu_id, &LIVE_IRQ_OPS, ctx, true)
+            };
         }
+        // SAFETY: as above.
+        unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, ctx) }
+    }
+
+    /// Turns the PFIFO and PBDMA interrupt sources of a GP100 on, once per activation and with all PMC interrupts
+    /// masked. Its boot path does not run the FIFO load that does it on a GV100. Only the interrupt service of a cold
+    /// IRQ owner needs them. `false` when the sources could not be turned on: the arm fails, so its
+    /// delayed retry runs again.
+    fn enable_gp100_pfifo_sources(&mut self) -> bool {
+        if cfg!(nv_rs_edu_guest)
+            || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100))
+            || lookup_cold_irq_handle(self.pci).0.is_null()
+        {
+            return true;
+        }
+        if self.pfifo_saved {
+            // A previous restoration is not confirmed: the saved words still describe the
+            // hardware. Put them back before anything else touches these registers, and do not
+            // enable over a half-restored state.
+            if !self.restore_gp100_pfifo_sources() {
+                // SAFETY: `self.pci` is live while the engine is active.
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+                return false;
+            }
+        }
+        match enable_pfifo_interrupts(&mut PciCheckedIo(self.pci), &mut self.pfifo_intr) {
+            PfifoEnable::Enabled => {
+                self.pfifo_saved = true;
+                true
+            }
+            PfifoEnable::Clean => {
+                // SAFETY: `self.pci` is live while the engine is active.
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+                false
+            }
+            PfifoEnable::Retained => {
+                // The rollback failed: the saved words are the only record of the original
+                // state. Keep the record so the next restoration puts them back before
+                // anything else writes these registers.
+                self.pfifo_saved = true;
+                // SAFETY: `self.pci` is live while the engine is active.
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+                false
+            }
+        }
+    }
+
+    /// Gives the sources of [`Self::enable_gp100_pfifo_sources`] their old values back. The interrupt is off.
+    /// The record stays (`pfifo_saved` set) until the write-back succeeds: a failure keeps it for
+    /// the next attempt and reports `false`, so retirement does not report a clean teardown and
+    /// the next activation restores instead of saving the half-restored registers as the
+    /// original state.
+    fn restore_gp100_pfifo_sources(&mut self) -> bool {
+        if !self.pfifo_saved {
+            return true;
+        }
+        if self.pci.is_null() || pci_is_removed(self.pci) {
+            // The device is gone: there is nothing to write the words back to.
+            self.pfifo_saved = false;
+            return true;
+        }
+        // SAFETY: `self.pci` is live while the engine is active.
+        match restore_pfifo_interrupts(&mut PciCheckedIo(self.pci), &self.pfifo_intr) {
+            Ok(()) => {
+                self.pfifo_saved = false;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The bits of `0x2100` that the interrupt service leaves: the channel interrupt of a GV100, and the MMU fault of a
+    /// GP100, which the poll reports ([`Self::queue_pascal_mmu_faults`]).
+    fn pfifo_left_by_irq(&self) -> u32 {
+        let mmu_fault = if self.pfifo_saved { PFIFO_INTR_0_MMU_FAULT } else { 0 };
+        self.channel_intr_bit() | mmu_fault
     }
 
     /// Variant of [`Self::arm_pgraph_irq`] that forwards any fatal PGRAPH/PFIFO/HUB faults
@@ -3955,19 +4106,21 @@ impl LiveEngine {
         &mut self,
         follow_up: Option<&mut FatalFaultBatch>,
     ) -> bool {
-        // with nvdriver's own interrupt service off, the GV100's engine non-stall interrupts still become RM events
-        // (ga10x_events.rs) on the GPU's cold IRQ owner
+        // with nvdriver's own interrupt service off, the engines' non-stall interrupts still become RM events
+        // (host_events.rs) on the GPU's cold IRQ owner
         #[cfg(not(nv_rs_edu_guest))]
         if self.active
             && !self.pci.is_null()
+            // SAFETY: reads a module parameter.
             && !unsafe { nv_rs_live_pci_irq() }
             && self.irq_handle.is_null()
-            && matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+            && let Some(chip) = crate::host_events::chip(self.arch_mode)
         {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
             if !raw.is_null()
                 && r#gen != 0
-                && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0
+                // SAFETY: the caller holds the RM API lock, and `raw` is the live cold IRQ owner of `self.pci`.
+                && unsafe { crate::host_events::alone(chip, raw, self.pci, self.gpu_id) } == 0
             {
                 self.irq_handle = raw;
                 register_live_irq_handle(self.gpu_id, raw);
@@ -3977,17 +4130,16 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
             return true;
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        if crate::gp102_events::owns_enables(self.pci) {
-            self.serve_for_msi_owner(follow_up);
-            return true;
-        }
         if !self.disarm_pgraph_irq_inner(false) {
             // SAFETY: `self.pci` is live while `self.active` holds.
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-16i32) as u32) };
             return false;
         }
         if !self.mask_all_or_fail_close_cold_owner(core::ptr::null_mut()) {
+            return false;
+        }
+        if !self.enable_gp100_pfifo_sources() {
+            // All PMC interrupts are still masked; the delayed retry arms again.
             return false;
         }
         let mut outcome = ServiceOutcome::default();
@@ -4029,36 +4181,7 @@ impl LiveEngine {
             let ctx_ptr = (irq_ctx as *const LiveIrqContext)
                 .cast_mut()
                 .cast::<c_void>();
-            let err = if already_bound {
-                0
-            } else if matches!(self.arch_mode, EngineArchMode::VoltaGv100)
-                && cfg!(not(nv_rs_edu_guest))
-            {
-                // on a GV100 the GA10x event code's callbacks wrap these and add RM events from the engines'
-                // non-stall interrupts (ga10x_events.rs)
-                #[cfg(not(nv_rs_edu_guest))]
-                {
-                    // SAFETY: `raw` is the live cold IRQ owner and `ctx_ptr` is `'static`.
-                    unsafe {
-                        crate::ga10x_events::gv100_chain(
-                            raw,
-                            self.pci,
-                            self.gpu_id,
-                            &LIVE_IRQ_OPS,
-                            ctx_ptr,
-                            true,
-                        )
-                    }
-                }
-                #[cfg(nv_rs_edu_guest)]
-                {
-                    // SAFETY: `raw` is the live cold IRQ owner and `ctx_ptr` is `'static`.
-                    unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, ctx_ptr) }
-                }
-            } else {
-                // SAFETY: `raw` is the live cold IRQ owner and `ctx_ptr` is `'static`.
-                unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, ctx_ptr) }
-            };
+            let err = if already_bound { 0 } else { self.bind_live_irq(raw, ctx_ptr) };
             if err == 0 {
                 self.bound_irq_handle = raw;
                 self.bound_irq_gen = r#gen;
@@ -4308,11 +4431,6 @@ impl LiveEngine {
         }
         if only_if_stuck && self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0
         {
-            return true;
-        }
-        #[cfg(not(nv_rs_edu_guest))]
-        if crate::gp102_events::owns_enables(self.pci) {
-            self.serve_for_msi_owner(Some(batch));
             return true;
         }
         if !self.mask_all_or_fail_close_cold_owner(self.irq_handle) {
@@ -8745,6 +8863,47 @@ impl LiveEngine {
         })
     }
 
+    /// Allocates the MAIN image of the golden context and a scratch instance block, and lets
+    /// `create` have FECS save the context into it. True when FECS did; the image is then in
+    /// `gr_ctx_vram`.
+    #[inline(never)]
+    fn save_golden_context(
+        &mut self,
+        main_sz: u64,
+        create: impl FnOnce(
+            &mut Self,
+            u64,
+            &nv_rs_core::gpu::gr_golden::GlobalCtxBuffers,
+        ) -> nv_rs_core::gpu::gr_golden::GoldenOutcome,
+    ) -> bool {
+        let mut golden_ok = false;
+        if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
+            self.pramin_zero(ctx_vram, main_sz);
+            // `_nv033210rm`: golden header word at +0x1c = 1 before FECS method 0x09.
+            self.pramin_write32(ctx_vram + 0x1c, 1);
+            self.gr_ctx_vram = ctx_vram;
+            if let Some(scratch_inst) = self.alloc_vram(0x1000, 0x1000) {
+                self.pramin_zero(scratch_inst, 0x1000);
+                if let Some(global_cbs) =
+                    self.setup_golden_instance_block(scratch_inst, ctx_vram, main_sz)
+                {
+                    let out = create(self, scratch_inst, &global_cbs);
+                    // SAFETY: `self.pci` is the device this engine is being activated for; a
+                    // note only stores the two words.
+                    unsafe {
+                        nv_rs_bringup_note(self.pci, NOTE_GOLDEN, out.status.0);
+                        nv_rs_bringup_note(self.pci, NOTE_GOLDEN_STEP, out.step);
+                        nv_rs_bringup_note(self.pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
+                        nv_rs_bringup_note(self.pci, NOTE_GOLDEN_STAT, out.gr_status);
+                    }
+                    golden_ok = out.status == NvStatus::OK;
+                }
+            }
+            self.flush_bus();
+        }
+        golden_ok
+    }
+
     fn flush_bus_mask_checked(&self, mask: u32) -> Result<(), NvStatus> {
         uflush_checked_pci(self.pci, BUS_FLUSH_REG, mask)
     }
@@ -8871,6 +9030,18 @@ impl LiveEngine {
         st
     }
 
+    /// `TSG_PREEMPT` holds one request, and the stop of a channel ends with one that nobody waits
+    /// for. On a GP100 that runs channels a request that is still pending gets the time of a wait
+    /// first; its error is returned when it stays pending, and nothing may be written over it.
+    fn settle_gp100_preempt(&self, timeout_us: Option<u32>) -> NvStatus {
+        if !self.signed_gr {
+            return status::OK;
+        }
+        wait_while(timeout_us.unwrap_or(MAXWELL_PREEMPT_LIMIT_US), || {
+            self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
+        })
+    }
+
     fn preempt_bit(group: u32) -> (usize, u8) {
         (((group & 0xfff) / 8) as usize, 1 << (group % 8))
     }
@@ -8884,6 +9055,10 @@ impl LiveEngine {
         let _ = gpu;
         if let Some(rl) = self.tsg_preempt_skipped_runlist(group) {
             return self.cycle_runlist_scheduling_checked(rl);
+        }
+        let earlier = self.settle_gp100_preempt(None);
+        if earlier != status::OK {
+            return earlier;
         }
         if self
             .pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
@@ -8996,7 +9171,7 @@ impl LiveEngine {
         st
     }
 
-    /// The bit of `0x2100` that only the non-stall interrupt acknowledges (`ga10x_events.rs`). Acknowledged
+    /// The bit of `0x2100` that only the non-stall interrupt acknowledges (`host_events.rs`). Acknowledged
     /// anywhere else, its event is lost and a program that waits for it is not woken.
     fn channel_intr_bit(&self) -> u32 {
         if matches!(self.arch_mode, EngineArchMode::VoltaGv100) { PFIFO_INTR_0_CHANNEL_INTR } else { 0 }
@@ -9039,8 +9214,8 @@ impl LiveEngine {
         let _ = self.clear_pfifo_pbdma_intrs_outcome_inner(false, None);
     }
 
-    /// The scheduler error of a GP102 whose MSI handler owns the PMC enables: a switch timeout is
-    /// reported as Xid 8. If this is not `Complete`, the error must stay pending.
+    /// The scheduler error of a Pascal GPU whose events are bound alone (no stall callback): a
+    /// switch timeout is reported as Xid 8. If this is not `Complete`, the error must stay pending.
     #[cfg(not(nv_rs_edu_guest))]
     fn report_switch_timeout(&self, faults: &mut FatalFaultBatch) -> PfifoPollOutcome {
         match self.read_pri_register(0x254c) {
@@ -9134,10 +9309,13 @@ impl LiveEngine {
         if !poll_outcome.is_complete() {
             intr_ack &= !PFIFO_INTR_0_PBDMA_INTR;
         }
+        // A switch timeout is captured before its bit is acknowledged; unless that completes, the
+        // bit stays pending for the next poll.
         #[cfg(not(nv_rs_edu_guest))]
         if (intr & 1 << 8) != 0
-            && let Some(faults) = batch
-            && crate::gp102_events::owns_enables(self.pci)
+            && self.arch_mode.is_pascal()
+            && let Some(faults) = batch.as_deref_mut()
+            && crate::host_events::binds_alone(self.pci)
         {
             let status = self.report_switch_timeout(faults);
             if !status.is_complete() {
@@ -9171,6 +9349,9 @@ impl LiveEngine {
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.store_quarantined_hub_fault(None);
         self.pgraph_fifo_restore_pending = false;
+        // `pfifo_saved` is not cleared here: it stays set only while a restoration is pending
+        // (the write-back failed), and the record must survive into the next activation, which
+        // restores before it enables. A confirmed restoration has already cleared it.
         if let Some(irq) = self.live_irq_ctx() {
             irq.pgraph_fifo_restore_pending
                 .store(false, Ordering::Release);
@@ -9213,6 +9394,7 @@ impl LiveEngine {
             self.pci_generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
         }
         self.arch_mode = EngineArchMode::VoltaGv100;
+        self.signed_gr = false;
         let ce_caps = self.rd32(u64::from(
             nv_rs_core::mmu::placement::COPY_ENGINE_0_CAPABILITIES,
         ));
@@ -9332,35 +9514,10 @@ impl LiveEngine {
         self.gr_golden_ready = false;
         self.shared_globals_retained_in_default = false;
         self.pending_runlist_reenable_mask = 0;
-        let mut golden_ok = false;
-        if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
-            self.pramin_zero(ctx_vram, main_sz);
-            // `_nv033210rm`: golden header word at +0x1c = 1 before FECS method 0x09.
-            self.pramin_write32(ctx_vram + 0x1c, 1);
-            self.gr_ctx_vram = ctx_vram;
-            if let Some(scratch_inst) = self.alloc_vram(0x1000, 0x1000) {
-                self.pramin_zero(scratch_inst, 0x1000);
-                if let Some(global_cbs) =
-                    self.setup_golden_instance_block(scratch_inst, ctx_vram, main_sz)
-                {
-                    GOLDEN_SCRATCH_INST.store(scratch_inst, Ordering::Release);
-                    let out = nv_rs_core::gpu::gr_golden::create_golden_diag(
-                        self,
-                        scratch_inst,
-                        golden,
-                        &global_cbs,
-                    );
-                    unsafe {
-                        nv_rs_bringup_note(pci, NOTE_GOLDEN, out.status.0);
-                        nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, out.step);
-                        nv_rs_bringup_note(pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
-                        nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
-                    }
-                    golden_ok = out.status == NvStatus::OK;
-                }
-            }
-            self.flush_bus();
-        }
+        let golden_ok = self.save_golden_context(main_sz, |engine, scratch_inst, global_cbs| {
+            GOLDEN_SCRATCH_INST.store(scratch_inst, Ordering::Release);
+            nv_rs_core::gpu::gr_golden::create_golden_diag(engine, scratch_inst, golden, global_cbs)
+        });
         // Fail-closed: only expose live channel scheduling if golden context creation succeeded
         // and, when dynamic BAR1 mode was selected, dynamic BAR1 initialized cleanly.
         if !golden_ok {
@@ -10765,6 +10922,11 @@ impl LiveEngine {
                     return Err(NvStatus(0x65));
                 }
             }
+            if !self.finish_cloned_context(vram) {
+                // Kept inactive: the next bind rewrites it.
+                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
+                return Err(NvStatus(0x65));
+            }
             self.apply_stored_compute_preempt(vram, compute_preempt_mode);
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
                 active: true,
@@ -10819,6 +10981,17 @@ impl LiveEngine {
                 return Err(NvStatus(0x65));
             }
         }
+        if !self.finish_cloned_context(vram) {
+            let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                active: false,
+                retire_unconfirmed: false,
+                release_requested: false,
+                join_recovery_pending: false,
+                group_id: 0,
+                vram,
+            });
+            return Err(NvStatus(0x65));
+        }
         self.apply_stored_compute_preempt(vram, compute_preempt_mode);
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
@@ -10829,6 +11002,23 @@ impl LiveEngine {
             vram,
         });
         Ok((vram, main_sz))
+    }
+
+    /// Gives a copy of the GP100 golden image the header of a context that has not run yet, and
+    /// reads it back. True, with nothing written, for every other chip.
+    fn finish_cloned_context(&self, vram: u64) -> bool {
+        if !self.signed_gr {
+            return true;
+        }
+        let header = &nv_rs_core::gpu::gr_golden::gp100::CLONED_CONTEXT_HEADER;
+        let written = header
+            .iter()
+            .all(|&(offset, value)| self.pramin_write32_checked(vram + offset, value).is_ok());
+        written
+            && self.flush_bus_checked().is_ok()
+            && header
+                .iter()
+                .all(|&(offset, value)| self.pramin_read32_checked(vram + offset) == Some(value))
     }
 
     #[inline(never)]
@@ -12159,6 +12349,43 @@ impl LiveEngine {
         status::OK
     }
 
+    /// Teardown of a GP100 that runs channels: pulses PFIFO, PGRAPH and the copy engines through
+    /// `NV_PMC_ENABLE`, so that a channel which a killed client left hung cannot keep the runtime
+    /// from being retired. The region is released next, with GR and PFIFO held in reset anyway.
+    /// `reason`: 1 the drain timed out, 2 the unbind failed, 4 GR is not idle. The note gets
+    /// `reason`, with bit 8 set when the engines read back in reset and then every enable bit set
+    /// again.
+    #[inline(never)]
+    fn reset_gp100_channel_hardware(&self, reason: u32) -> bool {
+        use nv_rs_core::gpu::{gr_golden::PMC_ENABLE_GR, nvlink_gv100};
+        const PMC_ENABLE_PFIFO: u32 = 1 << 8;
+        const ENGINES: u32 = PMC_ENABLE_PFIFO | PMC_ENABLE_GR | nvlink_gv100::PMC_ENABLE_ALL_CE;
+        let register = nvlink_gv100::PMC_ENABLE;
+        let pulse = || -> Option<bool> {
+            let pmc = self.read_pri_register(register)?;
+            let set = |value| {
+                self.write_pascal_register(u64::from(register), value).ok()?;
+                let found = self.read_pri_register(register);
+                // SAFETY: a bounded busy wait with no other effect.
+                unsafe { nv_rs_os_busy_us(20) };
+                found
+            };
+            let cleared = set(pmc & !ENGINES);
+            // Also after a clear that failed: the engines must not stay in reset.
+            set(pmc | ENGINES)?;
+            let expected = pmc | PMC_ENABLE_PFIFO;
+            Some(cleared? & ENGINES == 0 && self.read_pri_register(register)? & expected == expected)
+        };
+        let restored = pulse() == Some(true);
+        if restored {
+            self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
+        }
+        let result = reason | u32::from(restored) << 8;
+        // SAFETY: `pci` is the live device of this engine; a note only stores the two words.
+        unsafe { nv_rs_bringup_note(self.pci, NOTE_GP100_CHANNEL_RESET, result) };
+        restored
+    }
+
     /// Unbinds every tracked channel. On GP100 each one must also read back unbound: a write that
     /// went out does not show that the hardware let go of the channel. While this is false the
     /// runtime stays unconfirmed, and `deactivate` keeps its channels and their memory for a retry.
@@ -12384,6 +12611,9 @@ impl LiveEngine {
         let mut runlist_preempt_issued = false;
         let mut recovery_ran = false;
         let mut gr_idle_clean = true;
+        // A GP100 that runs channels: every step that stops them was taken.
+        let signed = self.signed_gr;
+        let mut drained = true;
         if self.active && !self.pci.is_null() {
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
@@ -12394,7 +12624,14 @@ impl LiveEngine {
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
-            for &entry in self.tracked_tsgs.as_slice() {
+            //    On a GP100 that runs channels the stop of a channel can leave its preempt
+            //    pending: it gets the time of a wait first and is never written over. Should it
+            //    stay pending, no group is preempted here and the reset below stops the engines.
+            if self.settle_gp100_preempt(None) != status::OK {
+                drained = false;
+            }
+            let groups = if drained { self.tracked_tsgs.as_slice() } else { &[] };
+            for &entry in groups {
                 if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
                     continue;
                 }
@@ -12412,6 +12649,7 @@ impl LiveEngine {
                 // wait 50 ms for it. The runlist preempt below asks for all of them (stock
                 // divergence SD-110).
                 if pending && self.arch_mode.is_legacy_8b_runlist() {
+                    drained = false;
                     break;
                 }
             }
@@ -12440,6 +12678,15 @@ impl LiveEngine {
                                         .is_err()
                                 {
                                     submit_ok = false;
+                                }
+                                // A GP100 has taken this update before the next one is written.
+                                if signed {
+                                    drained &= runlist_wait_loop(
+                                        || self.pci_read32_checked(0x2284 + 8 * rl as u64),
+                                        // SAFETY: a bounded busy wait with no other effect.
+                                        || unsafe { nv_rs_os_busy_us(1) },
+                                    )
+                                    .is_ok();
                                 }
                                 self.runlist_flip[rl] ^= 1;
                             }
@@ -12492,9 +12739,19 @@ impl LiveEngine {
                     scheduler_clean = false;
                 }
             }
+            // A channel that hangs keeps its preempt and its runlist update pending for good.
+            if signed && !(runlist_clean && scheduler_clean && drained) {
+                let reset = self.reset_gp100_channel_hardware(1);
+                runlist_clean = reset;
+                scheduler_clean |= reset;
+                recovery_ran |= reset;
+            }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
             if runlist_clean && scheduler_clean {
                 channels_clean = self.unbind_tracked_channels();
+                if signed && !channels_clean && self.reset_gp100_channel_hardware(2) {
+                    channels_clean = self.unbind_tracked_channels();
+                }
             }
             // If a replayable MMU fault (NV_PMC_INTR_0 bit 9 = 0x200) is pending, cancel
             // all stalled replayable faults globally (`REPLAY_CANCEL_GLOBAL` = 4 << 3) so
@@ -12607,6 +12864,9 @@ impl LiveEngine {
             let _ = self.rd32(0x2100);
             self.flush_bus();
             gr_idle_clean = nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
+            if signed && !gr_idle_clean && self.reset_gp100_channel_hardware(4) {
+                gr_idle_clean = nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
+            }
         }
         let runlist_preempt_clean = runlist_clean;
         runlist_clean &= scheduler_clean && channels_clean;
@@ -12642,6 +12902,7 @@ impl LiveEngine {
             self.pci = core::ptr::null_mut();
             return (false, stopped_fault_ring);
         }
+        let pfifo_restore_clean = self.restore_gp100_pfifo_sources();
         // Keep `bound_irq_handle` intact across deactivate/reactivate: `irq_adapter`
         // keeps `owner->context` bound to this `LiveEngine` slot and returns `-EBUSY`
         // on a second `nv_rs_irq_bind()` for the same handle (`arm_pgraph_irq` compares
@@ -12754,7 +13015,9 @@ impl LiveEngine {
             && self.unresolved_pd_migrations.is_empty()
             && self.external_pd_roots.is_empty()
             && !prior_unconfirmed_inactive;
-        let hw_clean = quiesced && gv100_bar1_clean && bar2_method_bufs_clean && fault_ring_clean;
+        let hw_clean =
+            quiesced && gv100_bar1_clean && bar2_method_bufs_clean && fault_ring_clean
+                && pfifo_restore_clean;
         self.pt_quiescence_unconfirmed = !pt_clean || !hw_clean;
         if self.pt_quiescence_unconfirmed {
             if !self.pci.is_null() {
@@ -12863,6 +13126,8 @@ impl LiveEngine {
         self.active = false;
         self.retirement_pending = false;
         if quiesced {
+            // Not before: a retry of a teardown that was not confirmed still needs the GP100 resets.
+            self.signed_gr = false;
             self.gr_ctx_vram = 0;
             self.gr_golden_ready = false;
             self.shared_globals_retained_in_default = false;
@@ -13593,6 +13858,8 @@ impl LiveEngine {
         self.pascal_userd_bar1.is_some()
     }
 
+    /// Whether the driver-owned golden instance block maps the global GR buffers privileged. Client
+    /// address spaces map them privileged on every V2 MMU, GV100 included.
     pub(crate) const fn uses_privileged_global_ctx_ptes(&self) -> bool {
         self.arch_mode.is_pascal()
     }
@@ -13682,7 +13949,7 @@ impl LiveEngine {
     /// Activates a Maxwell or Pascal live engine in the pool.
     ///
     /// # Pascal BAR1 Quarantine & Separate Recovery Requirement
-    /// If an earlier startup or teardown on `GP100`/`GP104`/`GP106` modified `BAR1_BLOCK` /
+    /// If an earlier startup or teardown on `GP100`/`GP104`/`GP106`/`GP107` modified `BAR1_BLOCK` /
     /// `BAR1_USERD_BASE` and could not confirm restoration (`has_pascal_userd_bar1() == true`),
     /// the slot stays quarantined with no retained PCI pointer (`has_retained_recovery(gpu_id)`).
     /// Unlike a clean setup refusal, simply clearing the transient fault and calling
@@ -13693,6 +13960,10 @@ impl LiveEngine {
     /// and verifies the saved BAR1 registers on the matching `pci_generation`, or
     /// `retire_removed_pci` after DMA drain / external hardware restoration) before retrying
     /// `activate_legacy`.
+    ///
+    /// `graphics` is `Some` for a GP100 whose FECS and GPCCS run (`gp100_signed_gr`): FECS then
+    /// saves a golden context here, and a failed save fails the activation.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub fn activate_legacy(
         &mut self,
@@ -13702,6 +13973,7 @@ impl LiveEngine {
         main_ctx_size: u64,
         window: (u64, u64, u64),
         vram_probed: bool,
+        graphics: Option<&SignedGraphics<'_>>,
     ) -> Result<(), i32> {
         self.activate_legacy_inner(
             gpu_id,
@@ -13711,6 +13983,7 @@ impl LiveEngine {
             window,
             vram_probed,
             true,
+            graphics,
         )
     }
 
@@ -13725,6 +13998,7 @@ impl LiveEngine {
         window: (u64, u64, u64),
         vram_probed: bool,
         arm_irq: bool,
+        graphics: Option<&SignedGraphics<'_>>,
     ) -> Result<(), i32> {
         if profile.id.is_kepler() {
             // The 470 Kepler FIFO/MMU/GR HAL is not ported; never enter the
@@ -13751,6 +14025,7 @@ impl LiveEngine {
         } else {
             EngineArchMode::Pascal(profile.id)
         };
+        self.signed_gr = graphics.is_some();
         self.bar2_plan = None;
         self.bar2_hidden_next = 0;
         self.method_buf_bytes = 0x1000;
@@ -13772,7 +14047,7 @@ impl LiveEngine {
         }
         // Deployment & quarantine recovery contract:
         // - On eligible probed Pascal boards (`vram_probed == true`), attempt dedicated BAR1
-        //   USERD setup (`GP100`/`GP104`/`GP106`). Clean refusals (BAR1 already virtual `-16`,
+        //   USERD setup (`GP100`/`GP104`/`GP106`/`GP107`). Clean refusals (BAR1 already virtual `-16`,
         //   too small `-22`, PFIFO off `-95`) or cleanly rolled-back failures leave
         //   `has_pascal_userd_bar1() == false` and continue in `pascal_driver_userd_degraded`
         //   mode (matching master; caller-supplied USERD stays available while driver-allocated
@@ -13878,7 +14153,21 @@ impl LiveEngine {
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
-        if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
+        if let Some(graphics) = graphics {
+            // The TLB invalidation of the golden context's page tables refuses an idle engine.
+            self.active = true;
+            if !self.save_gp100_golden_context(main_sz, graphics) {
+                self.active = false;
+                self.signed_gr = false;
+                self.gr_ctx_vram = 0;
+                // The shared failed-start rollback: it releases the flush page while
+                // `pci` still reaches the registers, restores BAR1, and when that
+                // restoration fails emits NOTE_PASCAL_USERD_BAR1_QUARANTINE and keeps
+                // the binding and the GPU identity for the retained-recovery path.
+                self.roll_back_legacy_start();
+                return Err(-5);
+            }
+        } else if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
         }
@@ -13911,6 +14200,41 @@ impl LiveEngine {
                 let _ = self.pci_write32_checked(u64::from(register), value);
             },
         );
+    }
+
+    /// The golden context of a GP100, and the buffer sizes a channel of it has (`0x20801218`):
+    /// MAIN and the three global buffers the bind maps.
+    ///
+    /// FECS reports `0x15c600` bytes for MAIN on a Tesla P100, while its mapping goes by 4 KiB
+    /// pages, so the image takes whole pages with a zeroed tail.
+    #[inline(never)]
+    fn save_gp100_golden_context(&mut self, main_sz: u64, graphics: &SignedGraphics<'_>) -> bool {
+        let main_sz = main_sz.next_multiple_of(0x1000);
+        let saved = self.save_golden_context(main_sz, |engine, scratch_inst, global_cbs| {
+            nv_rs_core::gpu::gr_golden::gp100::create_golden_diag(
+                engine,
+                scratch_inst,
+                graphics.regions,
+                graphics.pascal,
+                global_cbs,
+            )
+        });
+        let [bundle, pagepool, attrib] = self.global_ctx_buffers_phys();
+        let sizes = [main_sz, bundle.2, pagepool.2, attrib.2];
+        for (buffer, size) in self.gr_ctx_sizes.iter_mut().zip(sizes) {
+            *buffer = ContextBuffer {
+                size,
+                alignment: 0x1000,
+            };
+        }
+        self.gr_ctx_count = sizes.len();
+        self.gr_golden_ready = saved;
+        saved
+    }
+
+    /// Whether channels run on a GP100 whose FECS and GPCCS this driver started.
+    pub(crate) fn has_signed_gr(&self) -> bool {
+        self.signed_gr
     }
 
     /// Configures MIG hardware capability based on GPU architecture family:
@@ -14454,8 +14778,21 @@ impl LiveEngine {
     /// unit the RC ring has no room for stays pending (returned, as all bits when the bitmap cannot
     /// be read; no other Maxwell or Pascal path clears an uncaptured unit); the reservation then
     /// marks a retry poll, so the worker queues it again.
+    ///
+    /// The unit read, record reads and `0x259c` acknowledgement run with the live interrupt pass
+    /// excluded: it services the same units and could clear one after this path read it, making
+    /// this path's write clear a newer fault. When the exclusion cannot be taken nothing is
+    /// queued or cleared and every unit stays pending.
     #[inline(never)]
     fn queue_pascal_mmu_faults(&self) -> u32 {
+        self.with_pascal_mmu_fault_units_exclusive(|| self.queue_pascal_mmu_faults_exclusive())
+            .unwrap_or(u32::MAX)
+    }
+
+    /// [`Self::queue_pascal_mmu_faults`] with the live interrupt pass already excluded: reads the
+    /// units, queues each readable fault and acknowledges only the units read and queued here.
+    #[inline(never)]
+    fn queue_pascal_mmu_faults_exclusive(&self) -> u32 {
         let Some(units) = self.read_pri_register(0x259c) else {
             return u32::MAX;
         };
@@ -14514,14 +14851,38 @@ impl LiveEngine {
     /// again. [`Self::queue_pascal_mmu_faults`] leaves a unit pending while the RC ring is full, and
     /// recovery finds the channel by the instance address: captured after the reuse, the record
     /// would stop the new owner. Stock's service `_nv027958rm` leaves no unit pending [A]. The units of other
-    /// instances stay for the next poll. A record that cannot be read stays too.
-    fn drop_pascal_mmu_faults_of(&self, instance: u64) {
-        let units = self.read_pri_register(0x259c).unwrap_or(0);
+    /// instances stay for the next poll. A record that cannot be read stays too. The unit reads
+    /// and the `0x259c` acknowledgement run with the live interrupt pass excluded, so this write
+    /// cannot acknowledge a fault the pass captured meanwhile.
+    ///
+    /// Returns `true` only when the live interrupt pass was excluded and the drop ran.
+    /// `false` means an old fault may still be pending, so the caller keeps `instance` out
+    /// of `free_blocks` instead of releasing it for reuse.
+    fn drop_pascal_mmu_faults_of(&self, instance: u64) -> bool {
+        self.with_pascal_mmu_fault_units_exclusive(|| self.drop_pascal_mmu_faults_of_exclusive(instance))
+            .unwrap_or(false)
+    }
+
+    /// [`Self::drop_pascal_mmu_faults_of`] with the live interrupt pass already excluded:
+    /// acknowledges only the units read here whose record names `instance`. `false` when the
+    /// cleanup is not confirmed: the units word or the instance word of a pending unit did not
+    /// read, or the acknowledgement failed, so a pending unit may still name `instance`.
+    fn drop_pascal_mmu_faults_of_exclusive(&self, instance: u64) -> bool {
+        let Some(units) = self.read_pri_register(0x259c) else {
+            return false;
+        };
+        let mut confirmed = true;
         let own = (0..32u32).filter(|&unit| {
-            units & (1 << unit) != 0
-                && self
-                    .read_pri_register(0x2800 + unit * 0x10)
-                    .is_some_and(|inst| u64::from(inst & 0x0fff_ffff) << 12 == instance)
+            if units & (1 << unit) == 0 {
+                return false;
+            }
+            match self.read_pri_register(0x2800 + unit * 0x10) {
+                Some(inst) => u64::from(inst & 0x0fff_ffff) << 12 == instance,
+                None => {
+                    confirmed = false;
+                    false
+                }
+            }
         });
         let own = own.fold(0, |mask, unit| {
             for word in [8, 4, 0xc] {
@@ -14531,9 +14892,10 @@ impl LiveEngine {
             }
             mask | 1 << unit
         });
-        if own != 0 {
-            let _ = self.write_pascal_register(0x259c, own);
+        if own != 0 && self.write_pascal_register(0x259c, own).is_err() {
+            confirmed = false;
         }
+        confirmed
     }
 
     /// Returns `true` while the threaded live PCI IRQ handler actively owns GV100
@@ -14544,6 +14906,17 @@ impl LiveEngine {
             && self.live_irq_ctx().is_some_and(|ctx| {
                 ctx.armed.load(Ordering::Acquire)
                     && (ctx.active_mask.load(Ordering::Acquire) & PMC_BIT_HUB) != 0
+            })
+    }
+
+    /// Returns `true` while the threaded live PCI IRQ handler actively owns PFIFO stall
+    /// servicing, including the Maxwell and Pascal MMU fault records of `0x259c`.
+    #[inline]
+    fn pfifo_irq_live(&self) -> bool {
+        self.irq_armed
+            && self.live_irq_ctx().is_some_and(|ctx| {
+                ctx.armed.load(Ordering::Acquire)
+                    && (ctx.active_mask.load(Ordering::Acquire) & PMC_BIT_PFIFO) != 0
             })
     }
 
@@ -14828,21 +15201,28 @@ impl LiveEngine {
         }
     }
 
-    /// Runs `f` with exclusive access to the GV100 HUB MMU fault latch (`0x100e4c..0x100e60`)
-    /// and synchronized against any in-flight `live_irq_thread` batch publication.
+    /// Runs `f` with `live_irq_thread` excluded from a register latch that both it and this
+    /// engine service, synchronizing out any in-flight batch publication.
     ///
     /// Whenever a Linux IRQ handle is registered (`!self.irq_handle.is_null()`) and not already
-    /// quiesced by an outer caller, quiesces it before running `f` — even if `PMC_BIT_HUB` (or
-    /// all stall banks) recently left `active_mask`, because `live_irq_thread` publishes
-    /// `active_mask` before queuing its captured `FatalFaultBatch`. Preserves already-quiesced
-    /// callers' state, fails closed (`None`) and schedules a delayed refresh/rearm on quiesce
-    /// failure, and rearms via [`finish_quiesced_irq_rearm`] (which masks all PMC banks and
-    /// schedules a delayed refresh/rearm on failure) only when this call acquired the quiesce.
+    /// quiesced by an outer caller, quiesces it before running `f` — even if the relevant stall
+    /// bank recently left `active_mask`, because `live_irq_thread` publishes `active_mask`
+    /// before queuing its captured `FatalFaultBatch`. `live_without_handle` is that bank's
+    /// liveness when no handle is registered. Preserves already-quiesced callers' state, fails
+    /// closed (`None`) and schedules a delayed refresh/rearm on quiesce failure, and rearms via
+    /// [`finish_quiesced_irq_rearm`] (which masks all PMC banks and schedules a delayed
+    /// refresh/rearm on failure) only when this call acquired the quiesce.
     #[inline]
-    fn with_gv100_hub_latch_exclusive<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+    fn with_live_irq_exclusive<R>(
+        &self,
+        live_without_handle: bool,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
         if self.pci.is_null() {
             return None;
         }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = live_without_handle;
         #[cfg(not(nv_rs_edu_guest))]
         let mut acquired_quiesce_handle: *mut c_void = core::ptr::null_mut();
         #[cfg(not(nv_rs_edu_guest))]
@@ -14850,15 +15230,15 @@ impl LiveEngine {
             if !is_irq_handle_quiesced(self.irq_handle) {
                 // SAFETY: `self.irq_handle` is the registered Linux IRQ adapter owned by this
                 // active engine under `nv_rs_rmapi_lock`; quiescing synchronizes out any
-                // in-flight `live_irq_thread` before touching the shared HUB latch or
-                // cancelling queued RC faults.
+                // in-flight `live_irq_thread` before touching the shared latch or cancelling
+                // queued RC faults.
                 if unsafe { quiesce_irq_handle(self.irq_handle) } != 0 {
                     defer_irq_refresh_retry(self.gpu_id, self.pci);
                     return None;
                 }
                 acquired_quiesce_handle = self.irq_handle;
             }
-        } else if self.hub_irq_live() {
+        } else if live_without_handle {
             return None;
         }
         let result = f();
@@ -14872,6 +15252,21 @@ impl LiveEngine {
             }
         }
         Some(result)
+    }
+
+    /// Runs `f` with exclusive access to the GV100 HUB MMU fault latch (`0x100e4c..0x100e60`)
+    /// and synchronized against any in-flight `live_irq_thread` batch publication.
+    #[inline]
+    fn with_gv100_hub_latch_exclusive<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.with_live_irq_exclusive(self.hub_irq_live(), f)
+    }
+
+    /// Runs `f` with exclusive access to the Maxwell/Pascal MMU fault units (`0x259c` and
+    /// the records of `0x2800..`) against the live interrupt pass that captures and clears
+    /// the same units.
+    #[inline]
+    fn with_pascal_mmu_fault_units_exclusive<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.with_live_irq_exclusive(self.pfifo_irq_live(), f)
     }
 
     /// Synchronous RC-path counterpart to [`Self::queue_gv100_non_replayable_mmu_fault`]:
@@ -14998,6 +15393,153 @@ impl LiveEngine {
         .unwrap_or(false)
     }
 
+    /// `instance_free` with a seam for the test of the interrupt-thread capture race: `while_waiting`
+    /// runs on each wait pass while an IRQ batch is in flight.
+    fn instance_free_waiting(
+        &mut self,
+        gpu: u32,
+        instance: Instance,
+        while_waiting: &mut dyn FnMut(),
+    ) {
+        // Scrub any queued or backpressured unread replayable-fault entries referencing this
+        // instance block before it can be recycled to a successor channel; each entry keeps
+        // its `page_va` with `inst_ptr = 0` so the fault is still reported as unattributable.
+        self.fault_ring.invalidate_cancelled_inst(instance.address);
+        self.with_unread_faults(|ring, entries| {
+            ring.invalidate_unread_ring_inst(entries, instance.address);
+        });
+        let pascal_mmu_faults_cleared = if self.arch_mode.is_pascal() || self.arch_mode.is_maxwell() {
+            self.drop_pascal_mmu_faults_of(instance.address)
+        } else {
+            true
+        };
+        if let Some(irq) = self.live_irq_ctx() {
+            irq.sm_errors.forget(instance.address);
+        }
+        if instance.aperture == Aperture::Video {
+            // A Pascal MMU fault is cleared from its unit when the IRQ thread captures it, before
+            // the pass queues its batch. Wait until that batch is queued, then cancel this block's
+            // faults: the unit pending check above cannot see one still in the batch.
+            if self.arch_mode.is_pascal()
+                && let Some(irq) = self.live_irq_ctx()
+            {
+                self.wait_for_irq_batch_queued(irq, while_waiting);
+            }
+            // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
+            // instance address before returning the block to the free pool so a late
+            // worker can never attribute an old fault to a recycled channel.
+            #[cfg(not(nv_rs_edu_guest))]
+            unsafe {
+                nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu, instance.address);
+            }
+            #[cfg(nv_rs_edu_guest)]
+            let _ = gpu;
+            let retired = if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+                self.retire_gv100_mmu_fault_for_inst(instance.address)
+            } else {
+                true
+            };
+            if retired && pascal_mmu_faults_cleared {
+                self.release_block(instance.address);
+            }
+        }
+    }
+
+    /// Waits for an interrupt-thread service pass to queue the faults it captured before the
+    /// boundary that needs it: `instance_free` before cancelling a freed block's faults, or a
+    /// channel start before giving the channel its new restart number. The IRQ thread needs
+    /// neither the RM node lock nor a `LiveEngine` borrow, and this holds neither its
+    /// `state_lock` nor the RC queue lock, so it cannot block the pass it waits for.
+    fn wait_for_irq_batch_queued(
+        &self,
+        irq: &LiveIrqContext,
+        while_waiting: &mut dyn FnMut(),
+    ) {
+        let mut spins = 0u32;
+        while irq.batch_in_flight.load(Ordering::Acquire) != 0 {
+            while_waiting();
+            if irq.batch_in_flight.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            // SAFETY: only delays the calling process-context thread, which holds the RM node
+            // mutex; it is never called in atomic context.
+            unsafe {
+                if spins < 1_000 {
+                    nv_rs_os_busy_us(1);
+                } else {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    nv_rs_os_sleep_us(1_000);
+                    #[cfg(nv_rs_edu_guest)]
+                    nv_rs_os_schedule_tick();
+                }
+            }
+            spins = spins.saturating_add(1);
+        }
+    }
+
+    /// `end_mmu_faults` with a seam for the test of the interrupt-thread capture race:
+    /// `while_waiting` runs on each wait pass while an IRQ batch is in flight. Returns
+    /// `status::BUSY_RETRY` when the live interrupt pass could not be excluded and an old
+    /// fault therefore stays pending, so the caller must not give the channel a new restart
+    /// number or enable it yet.
+    fn end_mmu_faults_waiting(
+        &mut self,
+        _gpu: u32,
+        instance: u64,
+        while_waiting: &mut dyn FnMut(),
+    ) -> NvStatus {
+        self.fault_ring.invalidate_cancelled_inst(instance);
+        let mut dropped = 0;
+        // Stock serves such a packet: stock divergence SD-3462. The packets in a ring that stock has are stock's.
+        if !uvm_owns_fault_intr(self.gpu_id) {
+            let pci = self.pci;
+            self.with_unread_faults(|ring, entries| {
+                dropped = ring.end_unread_ring_inst(entries, instance, |packet| {
+                    for word in [3, 2, 7] {
+                        // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
+                        unsafe { nv_rs_bringup_note(pci, NOTE_MMU_FAULT_UNQUEUED, packet[word]) };
+                    }
+                });
+            });
+            if self.fault_ring.has_ready_cancelled() {
+                wake_cancelled_fault_worker();
+            }
+        }
+        // Queued now, a fault gets a number from before the start. The unit read, queue and
+        // clear run with the live interrupt pass excluded, so a fault the pass captured
+        // cannot be cleared again from a stale units word; when exclusion cannot be taken
+        // every unit stays pending.
+        let mut result = status::OK;
+        if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell()) && !self.pci.is_null() {
+            if self
+                .with_pascal_mmu_fault_units_exclusive(|| {
+                    if self.queue_pascal_mmu_faults_exclusive() != 0 {
+                        // The queue is full.
+                        let _ = self.drop_pascal_mmu_faults_of_exclusive(instance);
+                    }
+                })
+                .is_none()
+            {
+                result = status::BUSY_RETRY;
+            }
+        }
+        if dropped != 0 {
+            // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_MMU_FAULT_DROPPED, dropped) };
+        }
+        // An interrupt pass that captured a Pascal MMU fault has already cleared its unit
+        // before it queues its batch. Wait until it has queued the batch before the channel
+        // starts, so the record keeps the restart number from before this start and recovery
+        // drops it instead of stopping the restarted channel. Only Pascal passes capture them.
+        if result == status::OK
+            && self.arch_mode.is_pascal()
+            && let Some(irq) = self.live_irq_ctx()
+        {
+            self.wait_for_irq_batch_queued(irq, while_waiting);
+        }
+        result
+    }
+
     /// Adopts any pending `NV_PGRAPH_FIFO` (`0x400500`) bit-0 restore debt left by a
     /// disarmed `LiveIrqContext` so the polled path finishes restoring FIFO access even
     /// when `PGRAPH_INTR` already reads zero.
@@ -15067,6 +15609,10 @@ impl LiveEngine {
         }
         if !serviced_pfifo_hub && matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             self.queue_gv100_non_replayable_mmu_fault();
+        }
+        // A fault that came in after the queue was read needs another poll: its interrupt is still off.
+        if self.pfifo_saved && rearm_mmu_fault(self) != Ok(true) {
+            outcome = outcome.combine(PfifoPollOutcome::RetryableIoError);
         }
         let mut drained_zero = false;
         let mut left_unread = false;
@@ -16076,6 +16622,10 @@ impl Engine for LiveEngine {
             .any(|b| b.group_id == group && b.evict_pending)
     }
 
+    fn gr_ctx_needs_gr_object(&self, _gpu: u32) -> bool {
+        self.has_signed_gr()
+    }
+
     fn has_active_rm_gr_ctx(&self, _gpu: u32, group: u32) -> bool {
         self.tsg_gr_ctxs
             .iter()
@@ -16194,38 +16744,7 @@ impl Engine for LiveEngine {
     fn instance_free(&mut self, gpu: u32, channel: u32, instance: Instance) {
         self.bound_gr_instances
             .retain_unordered(|b| !(b.channel == channel && b.instance_addr == instance.address));
-        // Scrub any queued or backpressured unread replayable-fault entries referencing this
-        // instance block before it can be recycled to a successor channel; each entry keeps
-        // its `page_va` with `inst_ptr = 0` so the fault is still reported as unattributable.
-        self.fault_ring.invalidate_cancelled_inst(instance.address);
-        self.with_unread_faults(|ring, entries| {
-            ring.invalidate_unread_ring_inst(entries, instance.address);
-        });
-        if self.arch_mode.is_pascal() || self.arch_mode.is_maxwell() {
-            self.drop_pascal_mmu_faults_of(instance.address);
-        }
-        if let Some(irq) = self.live_irq_ctx() {
-            irq.sm_errors.forget(instance.address);
-        }
-        if instance.aperture == Aperture::Video {
-            // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
-            // instance address before returning the block to the free pool so a late
-            // worker can never attribute an old fault to a recycled channel.
-            #[cfg(not(nv_rs_edu_guest))]
-            unsafe {
-                nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu, instance.address);
-            }
-            #[cfg(nv_rs_edu_guest)]
-            let _ = gpu;
-            let retired = if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
-                self.retire_gv100_mmu_fault_for_inst(instance.address)
-            } else {
-                true
-            };
-            if retired {
-                self.release_block(instance.address);
-            }
-        }
+        self.instance_free_waiting(gpu, instance, &mut || {});
     }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
@@ -16724,6 +17243,10 @@ impl Engine for LiveEngine {
             }
             return status::OK;
         }
+        let earlier = self.settle_gp100_preempt(timeout_us);
+        if earlier != status::OK {
+            return earlier;
+        }
         if let Err(st) = self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff)) {
             return st;
         }
@@ -16800,36 +17323,8 @@ impl Engine for LiveEngine {
         self.live_irq_ctx().map_or(0, |irq| irq.sm_errors.start(instance))
     }
 
-    fn end_mmu_faults(&mut self, _gpu: u32, instance: u64) {
-        self.fault_ring.invalidate_cancelled_inst(instance);
-        let mut dropped = 0;
-        // Stock serves such a packet: stock divergence SD-3462. The packets in a ring that stock has are stock's.
-        if !uvm_owns_fault_intr(self.gpu_id) {
-            let pci = self.pci;
-            self.with_unread_faults(|ring, entries| {
-                dropped = ring.end_unread_ring_inst(entries, instance, |packet| {
-                    for word in [3, 2, 7] {
-                        // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
-                        unsafe { nv_rs_bringup_note(pci, NOTE_MMU_FAULT_UNQUEUED, packet[word]) };
-                    }
-                });
-            });
-            if self.fault_ring.has_ready_cancelled() {
-                wake_cancelled_fault_worker();
-            }
-        }
-        // Queued now, a fault gets a number from before the start.
-        if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell())
-            && !self.pci.is_null()
-            && self.queue_pascal_mmu_faults() != 0
-        {
-            // The queue is full.
-            self.drop_pascal_mmu_faults_of(instance);
-        }
-        if dropped != 0 {
-            // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_MMU_FAULT_DROPPED, dropped) };
-        }
+    fn end_mmu_faults(&mut self, gpu: u32, instance: u64) -> NvStatus {
+        self.end_mmu_faults_waiting(gpu, instance, &mut || {})
     }
 
     fn take_sm_errors(
@@ -17420,10 +17915,8 @@ impl Engine for LiveEngine {
 pub const MAX_LIVE_GPUS: usize = 8;
 
 /// Shared checked BAR0 `RegisterIo` adapter over a raw PCI handle.
-#[cfg(not(nv_rs_edu_guest))]
 pub(crate) struct PciCheckedIo(pub(crate) *mut c_void);
 
-#[cfg(not(nv_rs_edu_guest))]
 impl RegisterIo for PciCheckedIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         pci_read32_checked(self.0, u64::from(offset))
@@ -17834,7 +18327,7 @@ impl LiveEnginePool {
     /// Activates a Maxwell or Pascal live engine in the pool.
     ///
     /// # Pascal BAR1 Quarantine & Separate Recovery Requirement
-    /// If an earlier startup or teardown on `GP100`/`GP104`/`GP106` modified `BAR1_BLOCK` /
+    /// If an earlier startup or teardown on `GP100`/`GP104`/`GP106`/`GP107` modified `BAR1_BLOCK` /
     /// `BAR1_USERD_BASE` and could not confirm restoration (`has_pascal_userd_bar1() == true`),
     /// the slot stays quarantined with no retained PCI pointer (`has_retained_recovery(gpu_id)`).
     /// Unlike a clean setup refusal, simply clearing the transient fault and calling
@@ -17845,6 +18338,7 @@ impl LiveEnginePool {
     /// and verifies the saved BAR1 registers on the matching `pci_generation`, or
     /// `retire_removed_pci` after DMA drain / external hardware restoration) before retrying
     /// `activate_legacy`.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub fn activate_legacy(
         &mut self,
@@ -17854,6 +18348,7 @@ impl LiveEnginePool {
         main_ctx_size: u64,
         window: (u64, u64, u64),
         vram_probed: bool,
+        graphics: Option<&SignedGraphics<'_>>,
     ) -> Result<(), i32> {
         self.activate_legacy_with_irq_arm(
             gpu_id,
@@ -17863,6 +18358,7 @@ impl LiveEnginePool {
             window,
             vram_probed,
             true,
+            graphics,
         )
     }
 
@@ -17877,6 +18373,7 @@ impl LiveEnginePool {
         window: (u64, u64, u64),
         vram_probed: bool,
         arm_irq: bool,
+        graphics: Option<&SignedGraphics<'_>>,
     ) -> Result<(), i32> {
         #[cfg(not(nv_rs_edu_guest))]
         let blocked =
@@ -17935,6 +18432,7 @@ impl LiveEnginePool {
             window,
             vram_probed,
             arm_irq,
+            graphics,
         )
     }
 
@@ -18339,6 +18837,9 @@ impl LiveEnginePool {
         engine.bar1_ext_dir_end = 0;
         engine.bar1_ext_bytes = 0;
         engine.pascal_userd_bar1 = None;
+        // The saved PFIFO interrupt registers belong to the removed device: the next GP100 in
+        // this slot must save its own instead of restoring these.
+        engine.pfifo_saved = false;
         engine.fault_ring.device_removed();
         engine.free_fault_ring();
         if let Some(mut page) = engine.maxwell_flush.take() {
@@ -20249,6 +20750,11 @@ impl Engine for LiveEnginePool {
             .is_none_or(|engine| engine.group_id_available(gpu, group))
     }
 
+    fn gr_ctx_needs_gr_object(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|engine| engine.gr_ctx_needs_gr_object(gpu))
+    }
+
     fn has_active_rm_gr_ctx(&self, gpu: u32, group: u32) -> bool {
         self.by_gpu(gpu)
             .is_some_and(|engine| engine.has_active_rm_gr_ctx(gpu, group))
@@ -20459,10 +20965,9 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu).map_or(0, |e| e.start_sm_errors(gpu, instance))
     }
 
-    fn end_mmu_faults(&mut self, gpu: u32, instance: u64) {
-        if let Some(e) = self.by_gpu_mut(gpu) {
-            e.end_mmu_faults(gpu, instance);
-        }
+    fn end_mmu_faults(&mut self, gpu: u32, instance: u64) -> NvStatus {
+        self.by_gpu_mut(gpu)
+            .map_or(status::OK, |e| e.end_mmu_faults(gpu, instance))
     }
 
     fn take_sm_errors(
@@ -22352,13 +22857,31 @@ mod tests {
         /// Bits that an acknowledgement does not clear.
         stays: u32,
         enabled: [u32; 2],
+        /// The other words of the PMC trees, acknowledged with 1: PGRAPH (`0x400100`), the non-stall words of GR
+        /// (`0x400120`, PMC bit 12) and LCE 0 (`0x104410`, PMC bit 5).
+        pgraph: u32,
+        gr: u32,
+        ce: u32,
+        /// `0x2140`, when the test uses it.
+        fifo_en: Option<u32>,
     }
 
     impl PfifoIntr {
         fn read(&mut self, offset: u64) -> Option<u32> {
             Some(match offset {
-                0x100 => u32::from(self.pending & 0x7fff_ffff != 0) << 8,
-                0x104 => u32::from(self.pending & 0x8000_0000 != 0) << 8,
+                0x100 => {
+                    let fifo = self.pending & 0x7fff_ffff & self.fifo_en.unwrap_or(u32::MAX);
+                    u32::from(fifo != 0) << 8 | u32::from(self.pgraph != 0) << 12
+                }
+                0x104 => {
+                    u32::from(self.pending & 0x8000_0000 != 0) << 8
+                        | u32::from(self.gr != 0) << 12
+                        | u32::from(self.ce != 0) << 5
+                }
+                0x2140 => return self.fifo_en,
+                0x40_0100 if self.pgraph != 0 => self.pgraph,
+                0x40_0120 if self.gr != 0 => self.gr,
+                0x10_4410 if self.ce != 0 => self.ce,
                 0x140 | 0x144 => self.enabled[(offset as usize - 0x140) / 4],
                 0x2100 => self.pending,
                 _ => return None,
@@ -22370,6 +22893,10 @@ mod tests {
                 0x160 | 0x164 => self.enabled[(offset as usize - 0x160) / 4] |= val,
                 0x180 | 0x184 => self.enabled[(offset as usize - 0x180) / 4] &= !val,
                 0x2100 => self.pending = self.pending & !val | self.stays,
+                0x2140 if self.fifo_en.is_some() => self.fifo_en = Some(val),
+                0x40_0100 if self.pgraph != 0 => self.pgraph &= !val,
+                0x40_0120 if self.gr != 0 => self.gr &= !val,
+                0x10_4410 if self.ce != 0 => self.ce &= !val,
                 _ => return false,
             }
             true
@@ -22407,6 +22934,16 @@ mod tests {
     #[cfg(not(nv_rs_edu_guest))]
     static FAILED_WRITE: AtomicU64 = AtomicU64::new(0);
 
+    unsafe extern "C" fn irq_regs_of_mock(pci: *mut c_void, offset: u64, v: *mut u32, write: bool) -> i32 {
+        // SAFETY: the fixture passes a valid word.
+        let v = unsafe { &mut *v };
+        if write && offset == FAILED_WRITE.load(Ordering::Relaxed) { return -19 }
+        // SAFETY: reads a counter of the fixture.
+        if write && offset == 0x2100 { POSTS_AT_ACK.store(unsafe { nv_rs_test_fast_nonstall_posted_count(1) }, Ordering::Relaxed) }
+        if write { mock_pci_write32(pci, offset, *v).unwrap().unwrap() } else { *v = mock_pci_read32(pci, offset).unwrap().unwrap() }
+        0
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     impl Gv100Irq {
         const OWNER: *mut c_void = 0x51 as *mut c_void;
@@ -22415,16 +22952,8 @@ mod tests {
             Self::with_stall(pending, Some(&GV100_IRQ))
         }
         fn with_stall(pending: u32, stall: Option<&'static LiveIrqContext>) -> Self {
-            unsafe extern "C" fn regs(pci: *mut c_void, offset: u64, v: *mut u32, write: bool) -> i32 {
-                // SAFETY: the fixture passes a valid word.
-                let v = unsafe { &mut *v };
-                if write && offset == FAILED_WRITE.load(Ordering::Relaxed) { return -19 }
-                // SAFETY: reads a counter of the fixture.
-                if write && offset == 0x2100 { POSTS_AT_ACK.store(unsafe { nv_rs_test_fast_nonstall_posted_count(1) }, Ordering::Relaxed) }
-                if write { mock_pci_write32(pci, offset, *v).unwrap().unwrap() } else { *v = mock_pci_read32(pci, offset).unwrap().unwrap() }
-                0
-            }
             let mock = MockPraminGuard::install();
+            let chip = crate::host_events::chip(EngineArchMode::VoltaGv100).unwrap();
             mock.with(|m| {
                 m.pfifo = Some(PfifoIntr { pending, ..Default::default() });
                 // The chip, and GR of a V100 in `NV_PTOP_DEVICE_INFO`: PMC bit 12.
@@ -22435,15 +22964,15 @@ mod tests {
             // SAFETY: the unit tests run one at a time, and `drop` takes the model and the files away. The context
             // belongs to the callbacks.
             unsafe {
-                fixture_irq_regs(Some(regs));
+                fixture_irq_regs(Some(irq_regs_of_mock));
                 nv_rs_rmapi_nonstall_fast_sync(files.as_ptr(), 3, core::ptr::null(), 0, false, false);
                 if let Some(stall) = stall {
                     Self::set_stall_service(stall, mock.pci(), PFIFO_INTR_0_CHANNEL_INTR);
                     let ctx = core::ptr::from_ref(stall).cast_mut().cast();
-                    assert_eq!(crate::ga10x_events::gv100_chain(Self::OWNER, mock.pci(), 7, &LIVE_IRQ_OPS, ctx, true), 0);
+                    assert_eq!(crate::host_events::chain(chip, Self::OWNER, mock.pci(), 7, &LIVE_IRQ_OPS, ctx, true), 0);
                     assert_eq!(nv_rs_irq_arm(Self::OWNER), 0);
                 } else {
-                    assert_eq!(crate::ga10x_events::gv100_alone(Self::OWNER, mock.pci(), 7), 0);
+                    assert_eq!(crate::host_events::alone(chip, Self::OWNER, mock.pci(), 7), 0);
                 }
             }
             Self(mock)
@@ -22483,10 +23012,235 @@ mod tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
+    unsafe extern "C" {
+        fn fixture_gp100_events_set(mask: u32);
+        fn fixture_gp102_events_set(mask: u32);
+    }
+
+    /// A GPU of `arch` with a cold IRQ owner, which has the one interrupt vector (a second `nv_rs_irq_prepare` ends the
+    /// test process). `arm_pgraph_irq` binds and arms it.
+    #[cfg(not(nv_rs_edu_guest))]
+    struct ColdOwner {
+        irq: Gv100Irq,
+        eng: Box<LiveEngine>,
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl ColdOwner {
+        fn new(arch: EngineArchMode, parameter: u32, live_pci_irq: bool) -> Self {
+            // Files 3 and 4 wait for GR0 and CE0, file 1 for the HOST engine.
+            let files = [[1 << 60 | 7, 1], [1 << 32 | 7, 3], [1 << 33 | 7, 4]];
+            let irq = Gv100Irq(MockPraminGuard::install());
+            irq.0.with(|m| {
+                m.pfifo = Some(PfifoIntr::default());
+                // GR 0 on PMC bit 12, and LCE 0 and 3 on bits 5 and 10.
+                let table = [0x8000_0003, 0x8000_0001, 0x6_000a, 0x8000_004f, 0x8000_0001, 0x2_800a,
+                    0x8000_004f, 0x8c00_0001, 0x5_000a];
+                m.plain_regs.extend((0x2_2700..).step_by(4).zip(table));
+                // A P100 PCIe, which has LCE 0 to 2.
+                m.plain_regs.extend([(0x8_8000, 0x15f8_10de), (0x2004, 1)]);
+            });
+            // SAFETY: the unit tests run one at a time, and `drop` takes the model and the files away.
+            unsafe {
+                fixture_irq_regs(Some(irq_regs_of_mock));
+                fixture_gp100_events_set(parameter);
+                fixture_gp102_events_set(parameter);
+                nv_rs_rmapi_nonstall_fast_sync(files.as_ptr(), 3, core::ptr::null(), 0, false, false);
+            }
+            LIVE_PCI_IRQ.store(live_pci_irq, Ordering::Relaxed);
+            set_cold_irq_handle(irq.0.pci(), Gv100Irq::OWNER);
+            let mut eng = Box::new(LiveEngine::new());
+            (eng.pci, eng.active, eng.gpu_id, eng.irq_ctx_slot) = (irq.0.pci(), true, 7, 0);
+            eng.arch_mode = arch;
+            assert!(eng.arm_pgraph_irq());
+            assert_eq!(eng.irq_handle, Gv100Irq::OWNER);
+            Self { irq, eng }
+        }
+        fn enabled(&self) -> [u32; 2] {
+            self.irq.pfifo(|p| p.enabled)
+        }
+        /// The events posted to the files of the HOST engine, GR0 and CE0.
+        fn posted(&self) -> [u32; 3] {
+            // SAFETY: reads a counter of the fixture.
+            [1, 3, 4].map(|file| unsafe { nv_rs_test_fast_nonstall_posted_count(file) })
+        }
+        fn interrupt(&self, set: impl FnOnce(&mut PfifoIntr)) -> u32 {
+            self.irq.pfifo(set);
+            self.irq.top().0
+        }
+        fn thread(&self) {
+            // SAFETY: `new` bound the interrupt.
+            unsafe { fixture_irq_thread() };
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl Drop for ColdOwner {
+        fn drop(&mut self) {
+            LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
+            self.eng.disarm_pgraph_irq();
+            self.eng.pci = core::ptr::null_mut();
+            set_cold_irq_handle(self.irq.0.pci(), core::ptr::null_mut());
+            // SAFETY: as in `new`.
+            unsafe {
+                fixture_gp100_events_set(0);
+                fixture_gp102_events_set(0);
+            }
+        }
+    }
+
+    /// The cold IRQ owner of a GP102 has the only vector that the GPU gets. GR still sends its event, and the errors of
+    /// PFIFO and PGRAPH keep their enables.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp102_gets_the_graphics_event_on_the_vector_of_the_cold_owner() {
+        let gpu = ColdOwner::new(EngineArchMode::Pascal(ChipId::Gp102), 3, true);
+        gpu.interrupt(|p| p.gr = 2);
+        assert_eq!(gpu.posted(), [0, 1, 0]);
+        assert_eq!(gpu.enabled()[0], PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    const PASCALS_WITH_EVENTS: [EngineArchMode; 2] =
+        [EngineArchMode::Pascal(ChipId::Gp100), EngineArchMode::Pascal(ChipId::Gp102)];
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn events_and_errors_share_the_vector_on_each_chip() {
+        use crate::irq::HANDLED;
+        let [gp100, gp102] = PASCALS_WITH_EVENTS;
+        // The enables: GR 0x1000, LCE 0 0x20, LCE 3 0x400 (a P100 PCIe does not have it), PFIFO 0x100, and for errors
+        // on a GV100 also the hub MMU 0x200.
+        let gv100 = EngineArchMode::VoltaGv100;
+        for (arch, stall, nonstall) in [(gp100, 0x1100, 0x1020), (gp102, 0x1100, 0x1420), (gv100, 0x1300, 0x1520)] {
+            let mut gpu = ColdOwner::new(arch, 3, true);
+            let on = [stall, nonstall];
+            assert_eq!((gpu.enabled(), crate::host_events::entries()), (on, 1), "{arch:?}");
+            // A GR and a copy engine event: acknowledged, posted, and the MSI re-armed last.
+            assert_eq!((gpu.interrupt(|p| p.gr = 2), gpu.posted()), (HANDLED, [0, 1, 0]));
+            assert_eq!((gpu.interrupt(|p| p.ce = 2), gpu.posted()), (HANDLED, [0, 1, 1]));
+            assert_eq!(gpu.irq.pfifo(|p| (p.gr, p.ce)), (0, 0));
+            let last = gpu.irq.0.with(|m| m.reg_writes.iter().rev().take(2).copied().collect::<Vec<_>>());
+            assert_eq!(last, [(0x8_8704, 0), (0x10_4410, 2)]);
+            // An error of PGRAPH goes to the stall service, whose thread serves it. The MSI re-arm is again last.
+            assert_eq!(gpu.interrupt(|p| p.pgraph = 0x10), WAKE_THREAD);
+            assert_eq!(gpu.enabled()[0] & PMC_BIT_PGRAPH, 0);
+            gpu.thread();
+            assert_eq!((gpu.irq.pfifo(|p| p.pgraph), gpu.enabled()), (0, on));
+            assert_eq!(gpu.irq.0.with(|m| m.reg_writes.last().copied()), Some((0x8_8704, 0)));
+            // A recovery turns the interrupt off and on again.
+            // SAFETY: `new` bound the interrupt.
+            assert_eq!(unsafe { quiesce_irq_handle(Gv100Irq::OWNER) }, 0);
+            assert_eq!(gpu.enabled(), [0, 0]);
+            assert!(gpu.eng.refresh_pgraph_irq_servicer(false, &mut FatalFaultBatch::new(7)));
+            // SAFETY: as above.
+            assert_eq!(unsafe { rearm_irq_handle(Gv100Irq::OWNER) }, 0);
+            assert_eq!(gpu.enabled(), on, "after a recovery");
+            assert!(gpu.eng.arm_pgraph_irq());
+            assert_eq!(gpu.enabled(), on, "after another arm");
+            // A PMC bit that its source does not explain is masked, and the others stay.
+            gpu.irq.0.with(|m| m.read_seq.insert(0x104, [0x20].into()));
+            assert_eq!((gpu.irq.top().0, gpu.enabled()), (HANDLED, [stall, nonstall & !0x20]));
+            // The GPU is gone: no event, and nothing is masked.
+            gpu.irq.0.with(|m| {
+                for word in [0x100, 0x104, 0x140] { m.read_seq.insert(word, [u32::MAX; 4].into()); }
+            });
+            assert_eq!((gpu.irq.top().0, gpu.posted()), (NONE, [0, 1, 1]));
+            gpu.irq.0.with(|m| m.read_seq.clear());
+            assert_eq!(gpu.enabled(), [stall, nonstall & !0x20]);
+            // Only the close of the owner frees the entry.
+            assert!(gpu.eng.disarm_pgraph_irq());
+            assert_eq!(crate::host_events::entries(), 1);
+            crate::host_events::owner_closed(Gv100Irq::OWNER);
+            assert_eq!(crate::host_events::entries(), 0);
+        }
+    }
+
+    /// Without `live_pci_irq` the events have the interrupt alone.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn events_have_the_vector_alone_without_the_stall_service() {
+        for (arch, nonstall) in PASCALS_WITH_EVENTS.into_iter().zip([0x1020, 0x1420]) {
+            let gpu = ColdOwner::new(arch, 3, false);
+            assert_eq!(gpu.enabled(), [0, nonstall]);
+            assert_eq!((gpu.interrupt(|p| p.gr = 2), gpu.posted()), (crate::irq::HANDLED, [0, 1, 0]));
+            assert!(!gpu.eng.pfifo_saved);
+        }
+    }
+
+    /// The other chips, and a parameter with bit 0 off, get only the callbacks of nvdriver.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn chips_without_events_get_the_plain_bind() {
+        use ChipId::{Gm107, Gp104, Gp106, Gp107, Gp108};
+        let others = [Gp104, Gp106, Gp107, Gp108].map(|chip| (EngineArchMode::Pascal(chip), 3));
+        let off = PASCALS_WITH_EVENTS.map(|arch| (arch, 2));
+        for (arch, parameter) in others.into_iter().chain(off).chain([(EngineArchMode::Maxwell(Gm107), 3)]) {
+            let gpu = ColdOwner::new(arch, parameter, true);
+            assert_eq!((gpu.enabled(), crate::host_events::entries()), ([0x1100, 0], 0), "{arch:?}");
+            assert_eq!(gpu.interrupt(|p| p.pgraph = 0x10), WAKE_THREAD);
+            gpu.thread();
+            assert_eq!(gpu.irq.pfifo(|p| p.pgraph), 0);
+        }
+    }
+
+    /// The PFIFO sources of a GP100 are on from the first arm to the stop. An MMU fault goes to the poll, and its
+    /// interrupt is off until the poll has taken it.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp100_pfifo_sources_are_on_while_the_interrupt_is() {
+        const MMU_FAULT: u32 = 1 << 28;
+        let arch = EngineArchMode::Pascal(ChipId::Gp100);
+        let mut gpu = ColdOwner::new(arch, 3, true);
+        let source = |gpu: &ColdOwner| gpu.irq.pfifo(|p| p.fifo_en).unwrap();
+        let wrote = |gpu: &ColdOwner, reg| {
+            gpu.irq.0.with(|m| m.reg_writes.iter().rfind(|w| w.0 == reg).map(|w| w.1))
+        };
+        // Start again with old values in the registers.
+        gpu.irq.pfifo(|p| p.fifo_en = Some(0x11));
+        gpu.irq.0.with(|m| m.plain_regs.extend([(0x2528, 0x22), (0x4_010c, 0x33)]));
+        gpu.eng.pfifo_saved = false;
+        assert!(gpu.eng.arm_pgraph_irq() && gpu.eng.pfifo_saved);
+        assert_eq!(source(&gpu), 0x7fff_ffff);
+        assert_eq!([0x2528, 0x4_010c].map(|r| wrote(&gpu, r)), [Some(0x8000_0000), Some(0xffff_f7ff)]);
+        // A second arm does not save the new values as the old ones.
+        assert!(gpu.eng.arm_pgraph_irq());
+
+        POLL_RETRY_REQUESTS.set(0);
+        assert_eq!(gpu.interrupt(|p| (p.pending, p.stays) = (MMU_FAULT, MMU_FAULT)), WAKE_THREAD);
+        gpu.thread();
+        assert_eq!(POLL_RETRY_REQUESTS.get(), 1);
+        assert_eq!((source(&gpu), gpu.enabled()), (0x6fff_ffff, [0x1100, 0x1020]));
+        // While the fault is pending the poll leaves its interrupt off and asks for another poll.
+        assert_eq!(
+            gpu.eng.service_interrupts_outcome(&mut FatalFaultBatch::new(0x100)),
+            PfifoPollOutcome::RetryableIoError
+        );
+        assert_eq!(source(&gpu), 0x6fff_ffff);
+        gpu.irq.pfifo(|p| (p.pending, p.stays) = (0, 0));
+        assert_eq!(
+            gpu.eng.service_interrupts_outcome(&mut FatalFaultBatch::new(0x100)),
+            PfifoPollOutcome::Complete
+        );
+        assert_eq!(source(&gpu), 0x7fff_ffff);
+
+        // A fault that is there at an arm goes the same way.
+        gpu.irq.pfifo(|p| (p.pending, p.stays) = (MMU_FAULT, MMU_FAULT));
+        assert!(gpu.eng.arm_pgraph_irq());
+        assert_eq!(POLL_RETRY_REQUESTS.get(), 2);
+        assert_eq!((source(&gpu), gpu.enabled()), (0x6fff_ffff, [0x1100, 0x1020]));
+
+        assert!(gpu.eng.disarm_pgraph_irq());
+        gpu.eng.restore_gp100_pfifo_sources();
+        assert_eq!((source(&gpu), gpu.eng.pfifo_saved), (0x11, false));
+        assert_eq!([0x2528, 0x4_010c].map(|r| wrote(&gpu, r)), [Some(0x22), Some(0x33)]);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
     impl Drop for Gv100Irq {
         fn drop(&mut self) {
             FAILED_WRITE.store(0, Ordering::Relaxed);
-            crate::ga10x_events::gv100_owner_closed(Self::OWNER);
+            crate::host_events::owner_closed(Self::OWNER);
             // SAFETY: as in `new`.
             unsafe {
                 fixture_irq_regs(None);
@@ -23898,7 +24652,7 @@ mod tests {
         let mut pool = Box::new(LiveEnginePool::new());
         if gp100 {
             let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-            let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false);
+            let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false, None);
             assert_eq!(active, Ok(()));
             // Nothing starts this ring yet, so the test does.
             let engine = &mut pool.engines[0];
@@ -23921,7 +24675,7 @@ mod tests {
     fn start_again(pool: &mut LiveEnginePool, mock: &MockPraminGuard, gp100: bool) -> Result<(), i32> {
         if gp100 {
             let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-            return pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false);
+            return pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false, None);
         }
         let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
         let (plan, table) = (test_gv100_bar2_plan(), RmTable::new_in());
@@ -25207,7 +25961,7 @@ mod tests {
         let profile = legacy_hal::chip::profile_for_chip(chip);
         let userd_eligible = nv_rs_core::mmu::vram::legacy_userd_eligible(true, vram);
         let window = nv_rs_core::mmu::vram::legacy_vram_window(profile.id, vram);
-        let started = pool.activate_legacy(TSG_GPU, pci, profile, 0x1000, window, userd_eligible);
+        let started = pool.activate_legacy(TSG_GPU, pci, profile, 0x1000, window, userd_eligible, None);
         pool.engines[0].pci_generation = 1;
         started
     }
@@ -25699,6 +26453,7 @@ mod tests {
                                 0x1000,
                                 nv_rs_core::mmu::vram::legacy_vram_window(gm107.id, 0x200_0000),
                                 true,
+                                None,
                             ),
                             Err(-12)
                         );
@@ -27140,6 +27895,259 @@ mod tests {
         }
     }
 
+    /// A Pascal MMU fault captured by the interrupt thread is already cleared from its unit when
+    /// `instance_free` runs. The free path waits for the pass to queue its batch and then cancels the
+    /// block's fault, so a replacement channel reusing the block is not stopped; a fault of another
+    /// instance in the same batch is still queued.
+    #[test]
+    fn a_captured_pascal_mmu_fault_does_not_outlive_its_instance_block() {
+        const GPU: u32 = 0x100;
+        const OLD: u64 = 0x1234_5000;
+        const OTHER: u64 = 0x2234_5000;
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+        NOTES.take();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        mock.with(|m| {
+            m.plain_regs.extend([
+                (
+                    0x2100,
+                    nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT,
+                ),
+                (0x259c, 1 << 3 | 1 << 7),
+                (0x2870, 0x2_2345),
+                (0x2874, 0x1000),
+                (0x2878, 0),
+                (0x287c, 0),
+            ]);
+            m.read_seq.insert(
+                0x2100,
+                [nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT, 0].into(),
+            );
+        });
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        irq.batch_in_flight.store(0, Ordering::Release);
+        let servicer =
+            StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        irq.sync_from_engine(mock.pci(), GPU, 1, servicer);
+        irq.armed.store(true, Ordering::Release);
+        let mut batch = FatalFaultBatch::new(GPU);
+        let (gpu_id, runtime_gen) = irq.thread_service(&mut batch);
+        assert_eq!((gpu_id, batch.len()), (GPU, 2));
+        // The interrupt thread cleared both units before its batch is queued: neither
+        // `drop_pascal_mmu_faults_of` nor the hardware pending units can see the fault now.
+        mock.with(|m| {
+            m.plain_regs.insert(0x2100, 0);
+            m.plain_regs.insert(0x259c, 0);
+        });
+        irq.batch_in_flight.store(1, Ordering::Release);
+        let scheduled = Cell::new(false);
+        eng.instance_free_waiting(
+            GPU,
+            Instance {
+                address: OLD,
+                aperture: Aperture::Video,
+            },
+            &mut || {
+                if !scheduled.replace(true) {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    // SAFETY: the queue of the test mock takes the values by copy.
+                    unsafe {
+                        schedule_pgraph_rc_batch(gpu_id, runtime_gen, &mut batch);
+                    }
+                    irq.batch_in_flight.fetch_sub(1, Ordering::AcqRel);
+                }
+            },
+        );
+        assert!(scheduled.get());
+        let queued: Vec<(u64, u32)> =
+            SCHEDULED_RC.with(|v| v.borrow().iter().map(|f| (f.0, f.1)).collect());
+        assert_eq!(queued, [(OTHER, 31)]);
+        irq.batch_in_flight.store(0, Ordering::Release);
+        irq.armed.store(false, Ordering::Release);
+        irq.pci.store(core::ptr::null_mut(), Ordering::Release);
+        eng.clear_and_free();
+    }
+
+    /// The drop of a freed block's Pascal MMU faults is confirmed only when every word it needs
+    /// read: an unreadable units word or instance word of a pending unit leaves the block reserved.
+    #[test]
+    fn an_unreadable_pascal_fault_unit_keeps_the_freed_block_reserved() {
+        const INST: u64 = 0x1_2345 << 12;
+        let mock = MockPraminGuard::install();
+        let eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        // Unit 3 names the block: its fault is dropped and the cleanup is confirmed.
+        assert!(eng.drop_pascal_mmu_faults_of(INST));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        mock.with(|m| m.reg_writes.clear());
+        // The units word does not read.
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, 0xbadf_1100);
+        });
+        assert!(!eng.drop_pascal_mmu_faults_of(INST));
+        assert!(mock_writes_to(0x259c).is_empty());
+        // The instance word of the pending unit does not read.
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, 1 << 3);
+            m.plain_regs.insert(0x2830, 0xbadf_1100);
+        });
+        assert!(!eng.drop_pascal_mmu_faults_of(INST));
+        assert!(mock_writes_to(0x259c).is_empty());
+    }
+
+    /// Volta's MMU faults do not come through the Pascal records, so a channel start on Volta
+    /// does not wait for an interrupt pass whose batch is in flight.
+    #[test]
+    fn volta_channel_start_does_not_wait_for_an_irq_batch() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x1062;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        irq.batch_in_flight.store(1, Ordering::Release);
+        let waits = Cell::new(0);
+        eng.end_mmu_faults_waiting(0x1062, 0x1234_5000, &mut || {
+            waits.set(waits.get() + 1);
+            irq.batch_in_flight.store(0, Ordering::Release);
+        });
+        assert_eq!(waits.get(), 0);
+        irq.batch_in_flight.store(0, Ordering::Release);
+    }
+
+    /// A Pascal MMU fault record captured by an interrupt pass before a channel starts keeps
+    /// the restart number from before that start: the channel-start path waits for the pass
+    /// to queue its batch, so recovery drops the old fault and leaves the restarted channel
+    /// running. A genuine fault captured after the start keeps the new number and stops it.
+    #[test]
+    fn a_captured_pascal_mmu_fault_before_a_restart_does_not_stop_the_restarted_channel() {
+        const GPU: u32 = 0x0b00;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.fecs_golden_ok = true);
+        let node = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: the test holds the pool lock and owns the node. Each borrow ends with its statement.
+        let pool = || unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+        // SAFETY: as above.
+        let table = || unsafe { &mut (*node.node).classes.channels };
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let plan = test_gv100_bar2_plan();
+        assert_eq!(
+            pool().activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table()),
+            Ok(())
+        );
+        rc_channel(pool(), table(), GPU, 0x100);
+        let inst = table().channel(1, 0x101).unwrap().instance.address;
+        let runtime_gen = pool().by_gpu(GPU).unwrap().runtime_gen;
+        let on = |channel: u32| table().channel(1, channel).unwrap().enabled;
+        mock.with(|m| {
+            m.plain_regs.insert(0x2640, 0);
+            m.plain_regs.insert(0x10_0e44, 2);
+        });
+        let recover = |inst: u64, xid: u32, word: u32, restarts: u64| {
+            let (mut chid, mut stale, mut retry) = (u32::MAX, false, false);
+            let none = core::ptr::null_mut::<u32>();
+            // SAFETY: host test fixture; the entry gets writable out pointers.
+            unsafe {
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                    GPU, runtime_gen, inst, xid, word, restarts, &mut chid, none, none, &mut stale, &mut retry,
+                );
+            }
+            assert!(!retry);
+            (chid != u32::MAX, stale)
+        };
+
+        // Another error stops the channel, leaving its run's MMU fault to be recovered later.
+        let old = nv_rs_core::rmapi::channel::restarts();
+        assert_eq!(recover(inst, 13, 0xe, old), (true, false));
+        assert!(!on(0x101));
+
+        // The interrupt pass captures the stopped run's Pascal fault and clears its unit
+        // before its batch is queued.
+        let mut pascal = pascal_engine_with_mmu_fault(
+            &mock,
+            &[(0x2830, 0x1000_0000 | (inst >> 12) as u32)],
+        );
+        pascal.gpu_id = GPU;
+        pascal.irq_ctx_slot = 0;
+        let irq = pascal.live_irq_ctx().expect("live IRQ context");
+        irq.batch_in_flight.store(0, Ordering::Release);
+        let servicer = StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        irq.sync_from_engine(mock.pci(), GPU, runtime_gen, servicer);
+        irq.armed.store(true, Ordering::Release);
+        mock.with(|m| {
+            m.read_seq.insert(
+                0x2100,
+                [nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT, 0].into(),
+            );
+        });
+        let mut batch = FatalFaultBatch::new(GPU);
+        let (gpu_id, irq_runtime_gen) = irq.thread_service(&mut batch);
+        assert_eq!((gpu_id, batch.len()), (GPU, 1));
+        mock.with(|m| {
+            m.plain_regs.insert(0x2100, 0);
+            m.plain_regs.insert(0x259c, 0);
+        });
+        irq.batch_in_flight.store(1, Ordering::Release);
+        let scheduled = Cell::new(false);
+        pascal.end_mmu_faults_waiting(GPU, inst, &mut || {
+            if !scheduled.replace(true) {
+                #[cfg(not(nv_rs_edu_guest))]
+                // SAFETY: the queue of the test mock takes the values by copy.
+                unsafe {
+                    schedule_pgraph_rc_batch(gpu_id, irq_runtime_gen, &mut batch);
+                }
+                irq.batch_in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+        });
+        assert!(scheduled.get());
+        let old_restarts = SCHEDULED_RESTARTS.get();
+        assert_eq!(old_restarts, old);
+        let queued: Vec<(u64, u32)> =
+            SCHEDULED_RC.take().iter().map(|fault| (fault.0, fault.1)).collect();
+        assert_eq!(queued, [(inst, 31)]);
+
+        // The channel starts again and the old fault is recovered: it is of the ended run
+        // and does not stop the restarted channel.
+        assert_eq!(table().schedule(pool(), &RcResolver, 1, 0x100, &[1, 0, 0]), status::OK);
+        let new = nv_rs_core::rmapi::channel::restarts();
+        assert!(new > old && on(0x101));
+        assert_eq!(recover(inst, 31, 0x80, old_restarts), (false, true));
+        assert!(on(0x101));
+
+        // A genuine new fault after the start is captured by a new pass, takes the new
+        // restart number, and stops the restarted channel.
+        mock.with(|m| {
+            m.plain_regs.insert(0x2100, nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT);
+            m.plain_regs.insert(0x259c, 1 << 3);
+            m.read_seq.insert(
+                0x2100,
+                [nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT, 0].into(),
+            );
+        });
+        let mut new_batch = FatalFaultBatch::new(GPU);
+        let (gpu_id, irq_runtime_gen) = irq.thread_service(&mut new_batch);
+        assert_eq!((gpu_id, new_batch.len()), (GPU, 1));
+        #[cfg(not(nv_rs_edu_guest))]
+        // SAFETY: the queue of the test mock takes the values by copy.
+        unsafe {
+            schedule_pgraph_rc_batch(gpu_id, irq_runtime_gen, &mut new_batch);
+        }
+        assert_eq!(SCHEDULED_RESTARTS.get(), new);
+        assert_eq!(recover(inst, 31, 0x80, SCHEDULED_RESTARTS.get()), (true, false));
+        assert!(!on(0x101));
+
+        irq.batch_in_flight.store(0, Ordering::Release);
+        irq.armed.store(false, Ordering::Release);
+        irq.pci.store(core::ptr::null_mut(), Ordering::Release);
+        pascal.clear_and_free();
+        pool().clear_test_engine();
+    }
+
     /// The fault VA is data: a VA_LO of 0xbad00000 is not taken for a PRI error, so the fault is
     /// still queued.
     #[test]
@@ -27166,6 +28174,205 @@ mod tests {
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         assert!(mock_writes_to(0x259c).is_empty());
         assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
+        eng.clear_and_free();
+    }
+
+    /// Channel start reads, queues and clears Pascal MMU fault units with the live IRQ handle
+    /// quiesced, so the interrupt pass cannot clear a unit behind it and leave this path's write
+    /// acknowledging a newer fault. Only the units read and queued here are acknowledged.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_channel_start_reads_and_clears_mmu_units_with_the_live_irq_quiesced() {
+        const GPU: u32 = 0x5a01;
+        unsafe extern "C" {
+            fn nv_rs_test_irq_ctl_arm(armed: bool, quiesce_rc: i32, arm_rc: i32);
+            fn nv_rs_test_irq_quiesce_calls() -> u32;
+            fn nv_rs_test_irq_arm_calls() -> u32;
+        }
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.gpu_id = GPU;
+        let fake_irq_handle = 0x5a01usize as *mut c_void;
+        eng.irq_handle = fake_irq_handle;
+        register_live_irq_handle(GPU, fake_irq_handle);
+        // SAFETY: host-test-only IRQ control hook in `tests/kernel-unit/ffi.c`.
+        unsafe { nv_rs_test_irq_ctl_arm(true, 0, 0) };
+        assert_eq!(
+            eng.end_mmu_faults_waiting(GPU, 0x1234_5000, &mut || {}),
+            status::OK
+        );
+        // SAFETY: reads host-test-only counters armed above.
+        unsafe {
+            assert_eq!(nv_rs_test_irq_quiesce_calls(), 1);
+            assert_eq!(nv_rs_test_irq_arm_calls(), 1);
+        }
+        assert!(!is_irq_handle_quiesced(fake_irq_handle));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        assert_eq!(
+            SCHEDULED_RC.with(|v| v.borrow().clone()),
+            vec![(
+                0x1234_5000,
+                nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT,
+                0,
+                0xdead_0000,
+                0x80,
+            )]
+        );
+        // SAFETY: resets host-test IRQ hook before teardown.
+        unsafe { nv_rs_test_irq_ctl_arm(false, 0, 0) };
+        register_live_irq_handle(GPU, core::ptr::null_mut());
+        eng.irq_handle = core::ptr::null_mut();
+        eng.clear_and_free();
+    }
+
+    /// Instance free drops the units naming the freed block with the live IRQ handle quiesced;
+    /// another instance's pending unit is left for the next poll.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_instance_free_reads_and_clears_mmu_units_with_the_live_irq_quiesced() {
+        const GPU: u32 = 0x5a02;
+        const OLD: u64 = 0x1234_5000;
+        unsafe extern "C" {
+            fn nv_rs_test_irq_ctl_arm(armed: bool, quiesce_rc: i32, arm_rc: i32);
+            fn nv_rs_test_irq_quiesce_calls() -> u32;
+            fn nv_rs_test_irq_arm_calls() -> u32;
+        }
+        let regs = [
+            (0x259c, (1 << 3) | (1 << 7)),
+            (0x2870, 0x1002_2345),
+            (0x2874, 0x1000),
+            (0x2878, 0),
+            (0x287c, 0),
+        ];
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
+        eng.gpu_id = GPU;
+        eng.vram_cursor = 0x1000_0000;
+        let fake_irq_handle = 0x5a02usize as *mut c_void;
+        eng.irq_handle = fake_irq_handle;
+        register_live_irq_handle(GPU, fake_irq_handle);
+        // SAFETY: host-test-only IRQ control hook in `tests/kernel-unit/ffi.c`.
+        unsafe { nv_rs_test_irq_ctl_arm(true, 0, 0) };
+        eng.instance_free(GPU, 0, Instance { address: OLD, aperture: Aperture::Video });
+        // SAFETY: reads host-test-only counters armed above.
+        unsafe {
+            assert_eq!(nv_rs_test_irq_quiesce_calls(), 1);
+            assert_eq!(nv_rs_test_irq_arm_calls(), 1);
+        }
+        assert!(!is_irq_handle_quiesced(fake_irq_handle));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert!(
+            eng.free_blocks.as_slice().contains(&OLD),
+            "cleanup succeeded, so the block is released for reuse"
+        );
+        // SAFETY: resets host-test IRQ hook before teardown.
+        unsafe { nv_rs_test_irq_ctl_arm(false, 0, 0) };
+        register_live_irq_handle(GPU, core::ptr::null_mut());
+        eng.irq_handle = core::ptr::null_mut();
+        eng.clear_and_free();
+    }
+
+    /// A live IRQ handle that cannot be quiesced stops both Pascal paths before they read or
+    /// clear the units: nothing is queued, `0x259c` is untouched and every unit stays pending.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_mmu_fault_paths_leave_units_pending_when_the_live_irq_cannot_be_quiesced() {
+        unsafe extern "C" {
+            fn nv_rs_test_irq_ctl_arm(armed: bool, quiesce_rc: i32, arm_rc: i32);
+            fn nv_rs_test_irq_quiesce_calls() -> u32;
+            fn nv_rs_test_irq_arm_calls() -> u32;
+        }
+        for (gpu, free) in [(0x5a03u32, false), (0x5a04u32, true)] {
+            let mock = MockPraminGuard::install();
+            RC_RING_FULL.with(|f| f.set(false));
+            DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+            clear_gr_reset_deferred(gpu);
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+            eng.gpu_id = gpu;
+            eng.vram_cursor = 0x1000_0000;
+            let fake_irq_handle = (gpu as usize) as *mut c_void;
+            eng.irq_handle = fake_irq_handle;
+            register_live_irq_handle(gpu, fake_irq_handle);
+            // SAFETY: host-test-only IRQ control hook returning -EIO on quiesce.
+            unsafe { nv_rs_test_irq_ctl_arm(true, -5, 0) };
+            if free {
+                eng.instance_free(
+                    gpu,
+                    0,
+                    Instance { address: 0x1234_5000, aperture: Aperture::Video },
+                );
+            } else {
+                assert_eq!(
+                    eng.end_mmu_faults_waiting(gpu, 0x1234_5000, &mut || {}),
+                    status::BUSY_RETRY,
+                    "the channel start must be deferred"
+                );
+            }
+            // SAFETY: reads host-test-only counters armed above.
+            unsafe {
+                assert_eq!(nv_rs_test_irq_quiesce_calls(), 1, "free={free}");
+                assert_eq!(nv_rs_test_irq_arm_calls(), 0, "free={free}");
+            }
+            assert!(mock_writes_to(0x259c).is_empty(), "free={free}");
+            assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()), "free={free}");
+            assert!(
+                !eng.free_blocks.as_slice().contains(&0x1234_5000),
+                "free={free}: the block must stay out of reuse"
+            );
+            assert!(take_irq_rearm_after_gr_reset(gpu), "free={free}");
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(
+                    v.borrow().as_slice(),
+                    &[(gpu, IRQ_REFRESH_RETRY_DELAY_MS)],
+                    "free={free}"
+                );
+                v.borrow_mut().clear();
+            });
+            clear_gr_reset_deferred(gpu);
+            // SAFETY: resets host-test IRQ hook before teardown.
+            unsafe { nv_rs_test_irq_ctl_arm(false, 0, 0) };
+            register_live_irq_handle(gpu, core::ptr::null_mut());
+            eng.irq_handle = core::ptr::null_mut();
+            eng.clear_and_free();
+        }
+    }
+
+    /// The polled service already quiesced the live IRQ handle: the Pascal unit read and clear
+    /// reuse that quiesce and do not rearm it.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_mmu_fault_units_preserve_an_outer_irq_quiesce() {
+        const GPU: u32 = 0x5a05;
+        unsafe extern "C" {
+            fn nv_rs_test_irq_ctl_arm(armed: bool, quiesce_rc: i32, arm_rc: i32);
+            fn nv_rs_test_irq_quiesce_calls() -> u32;
+            fn nv_rs_test_irq_arm_calls() -> u32;
+        }
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.gpu_id = GPU;
+        let fake_irq_handle = 0x5a05usize as *mut c_void;
+        eng.irq_handle = fake_irq_handle;
+        register_live_irq_handle(GPU, fake_irq_handle);
+        set_irq_handle_quiesced(fake_irq_handle, true);
+        // SAFETY: host-test-only IRQ control hook in `tests/kernel-unit/ffi.c`.
+        unsafe { nv_rs_test_irq_ctl_arm(true, 0, 0) };
+        assert_eq!(eng.queue_pascal_mmu_faults(), 0);
+        // SAFETY: reads host-test-only counters armed above.
+        unsafe {
+            assert_eq!(nv_rs_test_irq_quiesce_calls(), 0);
+            assert_eq!(nv_rs_test_irq_arm_calls(), 0);
+        }
+        assert!(is_irq_handle_quiesced(fake_irq_handle));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 1);
+        // SAFETY: resets host-test IRQ hook before teardown.
+        unsafe { nv_rs_test_irq_ctl_arm(false, 0, 0) };
+        register_live_irq_handle(GPU, core::ptr::null_mut());
+        eng.irq_handle = core::ptr::null_mut();
         eng.clear_and_free();
     }
 
@@ -29896,7 +31103,7 @@ mod tests {
         });
 
         mock.with(|m| m.bar1_block = 0x8000_0004);
-        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false);
+        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None);
         assert_eq!(activate(&mut pool), Err(-16));
         assert_eq!(pool.engines[0].gpu_id, GPU);
         assert!(!pool.uvm_lifetime_retired(old_lifetime));
@@ -30070,7 +31277,7 @@ mod tests {
         assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Ok(false));
         assert!(replacement.with(|m| m.tlb_commands.is_empty() && m.bar1_block == 0 && m.bus_flushes == 0));
         let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false), Ok(()));
+        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false, None), Ok(()));
         assert_ne!(pool.uvm_engine(gpu_id).unwrap().0, lifetime);
         pool.clear_and_free();
     }
@@ -30316,7 +31523,7 @@ mod tests {
         assert_eq!(eng.vram_floor, floor_at_deactivate);
         assert!(!eng.unresolved_pt_detaches.is_empty());
         assert_eq!(
-            eng.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1000_0000), false),
+            eng.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1000_0000), false, None),
             Err(-16)
         );
         assert!(!eng.active);
@@ -30331,7 +31538,7 @@ mod tests {
 
         let mut pool = LiveEnginePool::new();
         assert_eq!(
-            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false),
+            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None),
             Ok(())
         );
         let pool_eng = pool.by_gpu_mut(7).unwrap();
@@ -30352,12 +31559,12 @@ mod tests {
 
         mock.with(|m| m.fail_tlb_flush = false);
         assert_eq!(
-            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false),
+            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None),
             Err(-16)
         );
         // A different GPU still activates in another pool slot.
         assert_eq!(
-            pool.activate_legacy(8, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false),
+            pool.activate_legacy(8, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None),
             Ok(())
         );
         assert!(pool.deactivate_gpu(8));
@@ -30373,7 +31580,7 @@ mod tests {
         let gpu = 7;
         let generation = 1;
         let activate = |pool: &mut LiveEnginePool| {
-            pool.activate_legacy(gpu, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false)
+            pool.activate_legacy(gpu, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None)
         };
 
         assert_eq!(activate(&mut pool), Ok(()));
@@ -33475,14 +34682,14 @@ mod tests {
         for slot in node.classes.channels.groups.iter_mut().flatten() {
             slot.compute_preemption = ComputePreemptMode::Cilp;
         }
-        let (_, _, _, _, first, size) =
+        let (_, _, _, _, _, first, size) =
             // SAFETY: the fixture holds the node and pool; no other reference is used in the call.
             unsafe { crate::rmapi_node::lookup_channel(client, first_channel) }.expect("a bind");
         assert_eq!(size, 0x1000);
         mock.with(|p| assert_eq!(p.vram.get(&(first + 0x84)).copied(), Some(2)));
         // The parameter off: the second group's new image keeps the default.
         node.gpus.props.v100_cilp = false;
-        let (_, _, _, _, second, _) =
+        let (_, _, _, _, _, second, _) =
             // SAFETY: the fixture holds the node and pool; no other reference is used in the call.
             unsafe { crate::rmapi_node::lookup_channel(client, second_channel) }.expect("a bind");
         assert_ne!(first, second);
@@ -35756,7 +36963,7 @@ mod tests {
             assert_eq!(eng.bar1_ext_dir_end, 5);
             assert_eq!(eng.bar1_ext_bytes, 0x8000_0000);
             assert_eq!(
-                pool.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false),
+                pool.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None),
                 Err(-16)
             );
         }
@@ -36067,6 +37274,129 @@ mod tests {
         }
         // A GV100 answers per group in its status registers; its teardown stays as it is.
         assert_eq!(stop(EngineArchMode::VoltaGv100, TSG_PREEMPT_PENDING), all);
+    }
+
+    #[test]
+    fn signed_gp100_never_writes_over_a_pending_preempt() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let preempt = |signed: bool, reads: &[u32], then: u32, wait: bool, timeout_us: u32| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.read_seq.insert(TSG_PREEMPT_REG, reads.iter().copied().collect());
+                m.plain_regs.insert(TSG_PREEMPT_REG, then);
+            });
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.signed_gr = signed;
+            eng.gpu_id = 0x100;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+            let result = eng.preempt_group(0x100, 3, wait, Some(timeout_us));
+            eng.clear_and_free();
+            (result, mock_writes_to(TSG_PREEMPT_REG))
+        };
+        const PENDING: u32 = TSG_PREEMPT_PENDING;
+        let command = 0x0100_0003;
+        // The earlier one ends in time, then this one is written. The success case gets a generous
+        // budget: the two register reads must not depend on the wall clock.
+        assert_eq!(preempt(true, &[PENDING, 0], PENDING, false, 100_000), (status::OK, vec![command]));
+        // It does not end, or the register does not read. The timeout cases stay short.
+        assert_eq!(preempt(true, &[], PENDING, true, 10), (status::TIMEOUT, vec![]));
+        assert_eq!(preempt(true, &[], PENDING, false, 10), (status::TIMEOUT, vec![]));
+        assert_eq!(preempt(true, &[], 0xbadf_1100, true, 10), (status::INVALID_STATE, vec![]));
+        // Without the signed firmware the preempt is written as before.
+        assert_eq!(preempt(false, &[], PENDING, true, 10), (status::TIMEOUT, vec![command]));
+    }
+
+    /// Retires a GP100 with channel 5 of TSG 3 on runlist 0 after `hang` has set up the mock.
+    /// Returns the result and the reset writes, and checks that the channel was unbound.
+    fn retire_hung_gp100(signed: bool, hang: impl FnOnce(&mut MockPramin)) -> (bool, Vec<u32>) {
+        retire_hung_gp100_with(signed, hang, |_| {})
+    }
+
+    /// [`retire_hung_gp100`], and `after` looks at the mock before it is removed.
+    fn retire_hung_gp100_with(
+        signed: bool,
+        hang: impl FnOnce(&mut MockPramin),
+        after: impl FnOnce(&MockPraminGuard),
+    ) -> (bool, Vec<u32>) {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.plain_regs.insert(0x200, 0x0000_1100);
+            m.latching_regs.push(0x200);
+            hang(m);
+        });
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.signed_gr = signed;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        assert!(eng.tracked_channels.push(5).is_some());
+        eng.record_tsg(3, 0);
+        eng.used_runlists = 1;
+        let retired = eng.deactivate();
+        // A retry of a teardown that was not confirmed can still reset the engines.
+        assert_eq!(eng.signed_gr, signed && !retired);
+        eng.clear_and_free();
+        assert_eq!(mock.with(|m| m.ccsr_unbinds.is_empty()), !retired);
+        after(&mock);
+        (retired, mock_writes_to(0x200))
+    }
+
+    #[test]
+    fn a_hung_gp100_channel_is_reset_when_the_runtime_is_retired() {
+        const ENGINES: u32 = 0x01e0_1fc0;
+        let pulse = [0x1100 & !ENGINES, 0x1100 | ENGINES];
+        assert_eq!(retire_hung_gp100(true, |_| {}), (true, vec![]));
+        // The runlist preempt or the runlist update stays pending.
+        let preempt = |m: &mut MockPramin| m.runlist_preempt_val = 1;
+        assert_eq!(retire_hung_gp100(true, preempt), (true, pulse.to_vec()));
+        let update = |m: &mut MockPramin| m.runlist_status = 1 << 20;
+        assert_eq!(retire_hung_gp100(true, update), (true, pulse.to_vec()));
+        // The channel reads back bound once.
+        let bound = |m: &mut MockPramin| {
+            m.read_seq.insert(CCSR_BASE + 8 * 5, [0x8000_0001].into_iter().collect());
+        };
+        assert_eq!(retire_hung_gp100(true, bound), (true, pulse.to_vec()));
+        // The engines do not come back: the runtime is not retired.
+        let dead = |m: &mut MockPramin| {
+            m.runlist_preempt_val = 1;
+            m.plain_regs.insert(0x200, 0);
+            m.latching_regs.clear();
+        };
+        assert!(!retire_hung_gp100(true, dead).0);
+        // They never went into reset, or that did not read back: the same, and they are enabled again.
+        let never = |m: &mut MockPramin| {
+            m.runlist_preempt_val = 1;
+            m.latching_regs.clear();
+        };
+        assert_eq!(retire_hung_gp100(true, never), (false, pulse.to_vec()));
+        let unread = |m: &mut MockPramin| {
+            m.runlist_preempt_val = 1;
+            m.read_seq.insert(0x200, [0x1100, 0xbadf_1100].into_iter().collect());
+        };
+        assert_eq!(retire_hung_gp100(true, unread), (false, pulse.to_vec()));
+        // Without the signed firmware nothing changes: no reset, not retired.
+        assert_eq!(retire_hung_gp100(false, preempt), (false, vec![]));
+    }
+
+    /// The stop of a channel left its preempt pending and it stays so: the teardown writes no
+    /// preempt over it and stops the engines with the reset.
+    #[test]
+    fn a_gp100_teardown_does_not_write_over_a_pending_preempt() {
+        const ENGINES: u32 = 0x01e0_1fc0;
+        let pulse = [0x1100 & !ENGINES, 0x1100 | ENGINES];
+        let mut preempts = None;
+        let pending = |m: &mut MockPramin| {
+            m.plain_regs.insert(TSG_PREEMPT_REG, TSG_PREEMPT_PENDING);
+        };
+        let reset = retire_hung_gp100_with(true, pending, |_| {
+            preempts = Some(mock_writes_to(TSG_PREEMPT_REG));
+        });
+        assert_eq!(reset, (true, pulse.to_vec()));
+        assert_eq!(preempts, Some(vec![]));
     }
 
     /// PBDMA interrupt register of unit `index`, `INTR_0` (`+0x108`) or `INTR_1` (`+0x148`).
@@ -37145,7 +38475,7 @@ mod tests {
         // Seed stale runlist_bufs to verify failed reuse clears them and restores vram_cursor.
         let mut legacy = LiveEngine::new();
         legacy.runlist_bufs = [[0xdead_0000; 2]; MAX_RUNLISTS];
-        let err = legacy.activate_legacy(70, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 32 * 1024 * 1024), false);
+        let err = legacy.activate_legacy(70, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 32 * 1024 * 1024), false, None);
         assert_eq!(err, Err(-12));
         assert!(!legacy.active);
         assert!(legacy.pci.is_null());
@@ -37204,7 +38534,7 @@ mod tests {
         // refuses cleanly (`-95`, `has_pascal_userd_bar1() == false`): probed activation
         // must carry on in degraded mode (matching master) rather than aborting runtime.
         assert_eq!(
-            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true),
+            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true, None),
             Ok(())
         );
         assert!(eng.active);
@@ -37215,7 +38545,7 @@ mod tests {
 
         // Unprobed / `< 256 MiB`-clamped admission also explicitly marks degraded driver-USERD mode.
         assert_eq!(
-            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false),
+            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false, None),
             Ok(())
         );
         assert!(eng.active);
@@ -37242,7 +38572,7 @@ mod tests {
             });
             let mut eng = LiveEngine::new();
             assert_eq!(
-                eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true),
+                eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true, None),
                 Ok(())
             );
             assert!(eng.active);
@@ -37283,7 +38613,7 @@ mod tests {
             });
             let mut eng = LiveEngine::new();
             assert_eq!(
-                eng.activate_legacy(73, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true),
+                eng.activate_legacy(73, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true, None),
                 Err(-5)
             );
             assert!(!eng.active);
@@ -37339,7 +38669,7 @@ mod tests {
         // rewrite `BAR1_BLOCK` and preserves the `-EBUSY` quarantine while hardware remains modified.
         mock.with(|m| m.fail_bar1_write = false);
         assert_eq!(
-            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false),
+            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false, None),
             Err(-16)
         );
         assert_eq!(mock.with(|m| m.bar1_block), 0x8000_0008);
@@ -37354,7 +38684,7 @@ mod tests {
         assert_eq!(mock.with(|m| m.bar1_block), 0);
         assert!(!pool.has_retained_recovery(GPU));
         assert_eq!(
-            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false),
+            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false, None),
             Ok(())
         );
         pool.clear_and_free();
@@ -38126,7 +39456,7 @@ mod tests {
         }
         // A Pascal GPU that gets the slot later starts without the list.
         let gp100 = nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-        e.activate_legacy(G, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false).unwrap();
+        e.activate_legacy(G, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None).unwrap();
         assert_eq!(e.retired_pages.block_below(top, 0x1000, 0x1000, 0), Some(page));
         pool.clear_and_free();
     }
@@ -40096,6 +41426,159 @@ mod tests {
         assert_eq!(pool.read_ptimer_checked(0x100), Err(status::NOT_SUPPORTED));
     }
 
+    struct IdleRunlists;
+    impl RunlistOwner for IdleRunlists {
+        fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+            status::OK
+        }
+    }
+
+    /// Runs `body` with a GP100 of six GPCs with 3 + 2 TPCs and init lists of one record.
+    fn with_gp100_graphics<R>(body: impl FnOnce(&SignedGraphics<'_>) -> R) -> R {
+        let list = |words: &[u32]| -> std::vec::Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let ctx = list(&[0x40_415c, 0, 0x11]);
+        let bundles = list(&[0x7006, 3]);
+        let methods = list(&[0x0200_c0c0, 9]);
+        let regions = nv_rs_core::gpu::gr_golden::GoldenRegions {
+            sw_ctx_load: &ctx,
+            sw_bundle_init: &bundles,
+            sw_method_init: &methods,
+            gpc_count: 6,
+            tpc_count: 30,
+            gpc_tpc_counts: core::array::from_fn(|gpc| if gpc < 6 { 5 } else { 0 }),
+            ..Default::default()
+        };
+        let pascal = nv_rs_core::gpu::gr_golden::PascalTopology {
+            ppc_tpc_counts: [[3, 2, 0]; 6],
+            ppc_tpc_masks: [[0x15, 0x0a, 0]; 6],
+            ppc_masks: [3; 6],
+            max_tpc_per_ppc: 3,
+            min_tpc_per_ppc: 2,
+            gpc_max: 6,
+            tpc_max: 5,
+        };
+        body(&SignedGraphics {
+            regions: &regions,
+            pascal: &pascal,
+        })
+    }
+
+    #[test]
+    fn signed_gp100_saves_a_golden_context_and_prepares_each_copy() {
+        use nv_rs_core::gpu::gr_golden as gg;
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.fecs_golden_ok = true;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.plain_regs.insert(
+                u64::from(gg::SCC_RM_BUNDLE_CB_BASE),
+                (GOLDEN_BUNDLE_CB_VA >> 8) as u32,
+            );
+            m.plain_regs.insert(
+                u64::from(gg::SCC_RM_BUNDLE_CB_SIZE),
+                0x8000_0000 | GOLDEN_BUNDLE_CB_SIZE >> 8,
+            );
+        });
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let mut eng = LiveEngine::new();
+        let scratch = GOLDEN_SCRATCH_INST.load(Ordering::Acquire);
+        with_gp100_graphics(|graphics| {
+            assert_eq!(
+                eng.activate_legacy(80, mock.pci(), gp100, 0x2600, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 1 << 32), false, Some(graphics)),
+                Ok(())
+            );
+        });
+        assert!(eng.active && eng.has_signed_gr());
+        // The RC reset path of GV100 must not take the scratch context of a GP100.
+        assert_eq!(GOLDEN_SCRATCH_INST.load(Ordering::Acquire), scratch);
+        mock.with(|m| {
+            // GR stays enabled: a reset would stop FECS and GPCCS.
+            assert!(m.reg_writes.iter().all(|&(offset, _)| offset != 0x200));
+        });
+        let sizes: std::vec::Vec<u64> = eng.gr_ctx_sizes[..eng.gr_ctx_count]
+            .iter()
+            .map(|buffer| buffer.size)
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                0x3000,
+                u64::from(GOLDEN_BUNDLE_CB_SIZE),
+                eng.global_ctx_buffers_phys()[1].2,
+                eng.global_ctx_buffers_phys()[2].2,
+            ]
+        );
+
+        assert!(eng.gr_golden_ready);
+        let golden = eng.gr_ctx_vram;
+        mock.with(|m| {
+            for offset in [0x10, 0x28, 0x84, 0xa4, 0xf8, 0x25fc] {
+                m.vram.insert(golden + offset, 0xdead);
+            }
+        });
+        let (vram, size) = eng.gr_context_buffer_for_group(3, &IdleRunlists, 0).unwrap();
+        assert_eq!((vram & 0xfff, size), (0, 0x3000));
+        assert_ne!(vram, golden);
+        mock.with(|m| {
+            for (offset, value) in gg::gp100::CLONED_CONTEXT_HEADER {
+                let word = m.vram.get(&(vram + offset)).copied().unwrap_or(0);
+                assert_eq!(word, value, "{offset:#x}");
+            }
+            assert_eq!(m.vram.get(&(vram + 0x25fc)), Some(&0xdead));
+            assert_eq!(m.vram.get(&(golden + 0x10)), Some(&0xdead));
+        });
+        assert_eq!(
+            eng.gr_context_buffer_for_group(3, &IdleRunlists, 0),
+            Ok((vram, size))
+        );
+        assert!(eng.deactivate());
+        assert!(!eng.has_signed_gr());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_without_a_golden_context_does_not_activate() {
+        use nv_rs_core::gpu::gr_golden as gg;
+        let mock = MockPraminGuard::install();
+        // PGRAPH drops the writes: the bundle buffer registers read back 0.
+        mock.with(|m| {
+            m.fecs_golden_ok = true;
+            m.mmu_ctrl_val = 0x0001_8000;
+        });
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let mut pool = LiveEnginePool::new();
+        with_gp100_graphics(|graphics| {
+            assert_eq!(
+                pool.activate_legacy(81, mock.pci(), gp100, 0x2600, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 1 << 32), false, Some(graphics)),
+                Err(-5)
+            );
+        });
+        assert!(pool.by_gpu(81).is_none());
+        mock.with(|m| {
+            // It got as far as the replay: the context was bound, but never saved.
+            let push = u64::from(gg::FECS_METHOD_PUSH);
+            assert!(m.reg_writes.contains(&(push, gg::FECS_METHOD_BIND)));
+            assert!(!m.reg_writes.contains(&(push, gg::FECS_METHOD_GOLDEN_SAVE)));
+        });
+        // Without the signed firmware the same card activates as before, with no FECS method.
+        mock.with(|m| m.fecs_last_method = 0);
+        assert_eq!(
+            pool.activate_legacy(81, mock.pci(), gp100, 0x2600, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 1 << 32), false, None),
+            Ok(())
+        );
+        let eng = pool.by_gpu_mut(81).unwrap();
+        assert!(!eng.has_signed_gr());
+        assert_eq!((eng.gr_ctx_count, eng.gr_ctx_sizes[0].size), (2, 0x2600));
+        // No golden image was saved, so no channel gets a copy of the zeroed buffer.
+        assert!(!eng.gr_golden_ready);
+        assert_eq!(eng.gr_context_buffer_for_group(3, &IdleRunlists, 0), Ok((0, 0)));
+        assert_eq!(mock.with(|m| m.fecs_last_method), 0);
+        assert!(pool.deactivate_gpu(81));
+        pool.clear_and_free();
+    }
+
     /// A grid that outlasts the preempt wait is reset off a GM107, on the RM path and on the one
     /// of nvidia-uvm, but only when the stopped group is the one on the engine.
     #[test]
@@ -41322,9 +42805,12 @@ mod tests {
             engine.gpu_id = slot as u32 + 1;
             engine.removing_pci = mock.pci();
             engine.fault_ring.enabled = true;
+            engine.pfifo_saved = true;
         }
 
         assert_eq!(pool.finish_retire_removed_pci_slot(0, 1, mock.pci()), (true, 1));
+        // A frozen teardown kept the PFIFO snapshot; the removal drops it with the device.
+        assert!(!pool.engines[0].pfifo_saved && pool.engines[1].pfifo_saved);
         assert_eq!(SERVICED_FAULT_RINGS.load(Ordering::Relaxed), 1);
         assert_eq!(FAULT_POLL_STOP_COUNT.with(Cell::get), 0);
         assert_eq!(pool.finish_retire_removed_pci_slot(0, 1, mock.pci()), (false, 0));
@@ -41861,7 +43347,7 @@ mod tests {
             for round in 0..2 {
                 if gp104 {
                     let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp104);
-                    let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false);
+                    let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false, None);
                     assert_eq!(active, Ok(()));
                 } else {
                     activate_gv100(&mut pool, &mock, &RmTable::new_in());
@@ -41963,9 +43449,9 @@ mod tests {
         assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
     }
 
-    /// `GP106` and `GP107` bind their USERD in BAR1 like `GP100` and `GP104`, so the gate of the
-    /// BAR1 USERD initialization must admit them: a chip the gate rejects returns from it without
-    /// ever reading `NV_PMC_ENABLE`, while an admitted one reports `-ENODEV` when PFIFO is off.
+    /// `GP106` and `GP107` bind their USERD in BAR1 like `GP100` and `GP104`, so the gate of the BAR1 USERD
+    /// initialization must admit it: a chip the gate rejects returns from it without ever
+    /// reading `NV_PMC_ENABLE`, while an admitted one reports `-ENODEV` when PFIFO is off.
     #[test]
     fn pascal_userd_bar1_init_gate_admits_every_bar1_userd_chip() {
         for (chip, admitted) in [
@@ -42784,109 +44270,6 @@ mod tests {
         }
     }
 
-    /// The recovery of a channel leaves the PMC enables of a GP102 to its MSI handler: the non-stall bits,
-    /// and PGRAPH also if another error comes whose register can't be read. That error gets its Xid
-    /// or, unread, its note.
-    #[test]
-    fn a_recovery_leaves_the_interrupt_enables_of_a_gp102_alone() {
-        const GPU: u32 = 0x0b00;
-        const WARP: u64 = 0x50_4648;
-        let _lock = crate::rmapi_node::lock_test_engine_pool();
-        for (owned, warp) in [(true, 0x10), (true, 0xbadf_1300), (false, 0x10)] {
-            let mock = MockPraminGuard::install();
-            mock.with(|m| m.fecs_golden_ok = true);
-            let node = crate::rmapi_node::test_rmapi_node();
-            // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
-            let (pool, table) = unsafe {
-                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
-            };
-            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
-            let plan = test_gv100_bar2_plan();
-            assert_eq!(
-                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
-                Ok(())
-            );
-            rc_channel(pool, table, GPU, 0x100);
-            let inst = table.channel(1, 0x101).unwrap().instance.address;
-            let engine = pool.by_gpu_mut(GPU).unwrap();
-            engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
-            let runtime_gen = engine.runtime_gen;
-            crate::gp102_events::own_enables_for_test(mock.pci(), owned);
-            // Context 0x200 has the error, also after the recovery of the channel.
-            mock.with(|m| {
-                m.plain_regs.extend([(0, 0x1320_00a1), (0x2100, 0), (0x2640, 0), (u64::from(PMC_INTR_0), 0)]);
-                m.plain_regs.extend([(0x40_0100, 0x0020_0000), (0x40_0108, 1 << 24), (0x40_0118, 1)]);
-                m.plain_regs.extend([(0x50_2c90, 1 << 16), (0x50_4508, 2), (WARP, warp), (0x40_9b00, 0x8000_0200)]);
-                m.reg_writes.clear();
-            });
-            SCHEDULED_RC.take();
-            NOTES.take();
-            LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
-            let (mut chid, mut stale, mut retry) = (u32::MAX, true, true);
-            let none = core::ptr::null_mut::<u32>();
-            // SAFETY: host test fixture, then the worker's entry with writable out pointers; the
-            // borrows of the node and the pool above are not used until it returns.
-            unsafe {
-                nv_rs_test_gr_reset_arm(true, 0);
-                let restarts = nv_rs_core::rmapi::channel::restarts();
-                crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
-                    GPU, runtime_gen, inst, 13, 0x10, restarts, &mut chid, none, none, &mut stale, &mut retry,
-                );
-                nv_rs_test_gr_reset_arm(false, 0);
-            }
-            assert!(chid != u32::MAX && !stale && !retry);
-            let enables: Vec<_> = mock.with(|m| {
-                let enable = |w: &&(u64, u32)| [0x160, 0x164, 0x180, 0x184].contains(&w.0);
-                m.reg_writes.iter().filter(enable).copied().collect()
-            });
-            assert_eq!(enables.is_empty(), owned, "{warp:x}: {enables:x?}");
-            let queued = SCHEDULED_RC.take().iter().map(|f| (f.0, f.1)).collect::<Vec<_>>();
-            assert_eq!(queued, if warp == 0x10 { vec![(0x200 << 12, 13)] } else { vec![] });
-            assert_eq!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, WARP as u32)), warp != 0x10);
-            // The recovery above also captured the error before its end, so its end is run on its own: an
-            // error that waits there gets its Xid.
-            mock.with(|m| m.plain_regs.extend([(0x40_0100, 0x0020_0000), (0x40_0108, 1 << 24), (WARP, warp)]));
-            let mut batch = FatalFaultBatch::new(GPU);
-            // SAFETY: as above.
-            let engine = unsafe { (*crate::rmapi_node::test_engine_pool()).by_gpu_mut(GPU) }.unwrap();
-            engine.arm_pgraph_irq_capturing(Some(&mut batch));
-            assert_eq!(batch.len(), usize::from(warp == 0x10), "{owned} {warp:x}");
-            // The same for PFIFO: an error of PBDMA 1, which context 0x300 is on, is an Xid 32, and a
-            // switch timeout is an Xid 8 of the graphics context. Without the MSI handler too.
-            for (intr, xid, context) in [(1 << 29, 32, 0x300), (1 << 8, 8, 0x200)] {
-                mock.with(|m| {
-                    m.plain_regs.extend([(0x40_0100, 0), (0x2100, intr), (0x25a0, 2), (0x254c, 0xa)]);
-                    let pbdma = if xid == 32 { 1 << 13 } else { 0 };
-                    m.plain_regs.extend([(0x2004, 3), (0x4_2108, pbdma), (0x4_2148, 0), (0x2794, 0x8000_0300)]);
-                    m.reg_writes.clear();
-                });
-                let mut batch = FatalFaultBatch::new(GPU);
-                engine.arm_pgraph_irq_capturing(Some(&mut batch));
-                let faults: Vec<_> = (0..batch.len()).filter_map(|i| batch.get(i)).collect();
-                let faults: Vec<_> = faults.iter().map(|f| (f.xid_code, f.inst_ptr)).collect();
-                assert_eq!(faults, [(xid, context << 12)], "{owned}");
-                let enables = [0x160, 0x180, 0x184, u64::from(XVE_EOI)];
-                let kept = enables.iter().all(|&reg| mock_writes_to(reg).is_empty());
-                assert_eq!(kept, owned);
-            }
-            // An MMU fault that waits there too is queued, and its bit 28 is not acknowledged.
-            if owned {
-                mock.with(|m| {
-                    m.plain_regs.extend([(0x2100, 1 << 28), (0x259c, 1), (0x2800, 0x300)]);
-                    m.reg_writes.clear();
-                });
-                engine.arm_pgraph_irq_capturing(Some(&mut FatalFaultBatch::new(GPU)));
-                let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|f| (f.0, f.1)).collect();
-                assert_eq!(queued, [(0x300 << 12, 31)]);
-                assert!(mock_writes_to(0x2100).iter().all(|&word| word & 1 << 28 == 0));
-            }
-            LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
-            crate::gp102_events::own_enables_for_test(mock.pci(), false);
-            // SAFETY: as above.
-            unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
-        }
-    }
-
     /// The requests of the interrupt of a GP100 and of the worker's poll carry the count of channel starts:
     /// with 0, the MMU_NACK of a channel that runs again would be taken for one of its earlier run. A
     /// PBDMA error in the same pass gets its Xid too, and an exception that can't be read is polled again,
@@ -42952,80 +44335,6 @@ mod tests {
                 assert_eq!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, WARP as u32)), logged);
                 assert_eq!(DELAYED_POLL_CALLS.take(), [(GPU, 5)], "{of_gp100}");
             }
-            // SAFETY: as above.
-            unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
-        }
-    }
-
-    /// The poll and the graphics interrupt of a GP102 both end in
-    /// `service_interrupts_outcome`. An error of a
-    /// PBDMA or a switch timeout that finds no room stays pending there, also after the end of a
-    /// recovery, and the worker is asked to poll again. With room it gets its Xid. Both paths run here,
-    /// the graphics interrupt through its own thread.
-    #[test]
-    fn a_gp102_poll_keeps_a_pfifo_error_until_it_can_report_it() {
-        const GPU: u32 = 0x0b00;
-        let _lock = crate::rmapi_node::lock_test_engine_pool();
-        for (intr, xid, context, thread) in [
-            (1u32 << 29, 32, 0x300, false),
-            (1 << 29, 32, 0x300, true),
-            (1 << 8, 8, 0x200, false),
-            (1 << 8, 8, 0x200, true),
-        ] {
-            let mock = MockPraminGuard::install();
-            mock.with(|m| m.fecs_golden_ok = true);
-            let node = crate::rmapi_node::test_rmapi_node();
-            // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
-            let (pool, table) = unsafe {
-                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
-            };
-            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
-            let plan = test_gv100_bar2_plan();
-            assert_eq!(
-                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
-                Ok(())
-            );
-            pool.by_gpu_mut(GPU).unwrap().arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
-            crate::gp102_events::own_enables_for_test(mock.pci(), true);
-            mock.with(|m| {
-                m.plain_regs.extend([(0, 0x1320_00a1), (0x2100, intr | 1 << 30), (0x2a00, 1)]);
-                m.plain_regs.extend([(0x25a0, 2), (0x254c, 0xa), (0x40_0100, 0), (0x40_9b00, 0x8000_0200)]);
-                let pbdma = if xid == 32 { 1 << 13 } else { 0 };
-                m.plain_regs.extend([(0x2004, 3), (0x4_2108, pbdma), (0x4_2148, 0), (0x2794, 0x8000_0300)]);
-                m.plain_regs.insert(0x259c, 0);
-                m.reg_writes.clear();
-            });
-            SCHEDULED_RC.take();
-            POLL_REQUESTS.take();
-            let serve = || match thread {
-                true => crate::gp102_events::run_stall_thread_for_test(mock.pci(), GPU),
-                // SAFETY: the test holds the pool lock; no borrow of the pool is used again before it
-                // returns.
-                false => unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(GPU) },
-            };
-            RC_RING_FULL.set(true);
-            serve();
-            // SAFETY: as above.
-            let engine = unsafe { (*crate::rmapi_node::test_engine_pool()).by_gpu_mut(GPU) }.unwrap();
-            LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
-            engine.arm_pgraph_irq_capturing(Some(&mut FatalFaultBatch::new(GPU)));
-            LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
-            assert!(SCHEDULED_RC.take().is_empty(), "{xid} {thread}");
-            assert!(mock_writes_to(0x2100).iter().all(|&word| word & intr == 0), "{xid} {thread}");
-            assert!(mock_writes_to(0x4_2108).is_empty(), "{xid} {thread}");
-            assert_eq!(POLL_REQUESTS.take(), [GPU, GPU], "{xid} {thread}");
-            assert_eq!(mock_writes_to(0x2a00).first(), Some(&1), "{xid} {thread}");
-            RC_RING_FULL.set(false);
-            serve();
-            let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|f| (f.0, f.1)).collect();
-            assert_eq!(queued, [(context << 12, xid)]);
-            let cleared = if xid == 32 {
-                mock_writes_to(0x4_2108).first() == Some(&(1 << 13))
-            } else {
-                mock_writes_to(0x2100).iter().any(|&w| w & intr != 0)
-            };
-            assert!(cleared && POLL_REQUESTS.take().is_empty(), "{xid} {thread}");
-            crate::gp102_events::own_enables_for_test(mock.pci(), false);
             // SAFETY: as above.
             unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
         }
@@ -43375,7 +44684,7 @@ mod tests {
         };
         assert_eq!(unmask_rc, 0);
         assert_eq!(enabled, PMC_BIT_HUB | PMC_BIT_PGRAPH);
-        assert_eq!(empty_rc, -5);
+        assert_eq!(empty_rc, UNMASK_NO_HEALTHY_STALL);
         assert_eq!(fail_unmask_rc, -5);
         assert!(!ctx.armed.load(Ordering::Acquire));
 
@@ -44397,7 +45706,7 @@ mod tests {
         assert!(pool.has_active_retirement_pending(GPU_ID));
         assert!(pool.has_retained_recovery(GPU_ID));
         assert_eq!(
-            pool.activate_legacy(GPU_ID, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false),
+            pool.activate_legacy(GPU_ID, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None),
             Err(-16)
         );
         assert!(pool.defer_pci_removal(GPU_ID, 7, mock.pci()));
@@ -44812,7 +46121,7 @@ mod tests {
             // PMC_BIT_PGRAPH`) post-sync mask failure during `nv_rs_irq_quiesce`: C rollback
             // invokes real `live_irq_unmask`, which must restore healthy PGRAPH into `0x140`
             // while keeping quarantined PFIFO masked and `irq.armed == true`. When no healthy
-            // sources remain (`active_mask == 0`), `live_irq_unmask` still fails closed (`-5`).
+            // sources remain (`active_mask == 0`), `live_irq_unmask` returns `UNMASK_NO_HEALTHY_STALL`.
             static POST_SYNC_MASK_CALLS: AtomicU32 = AtomicU32::new(0);
             static FAIL_SECOND_MASK: AtomicBool = AtomicBool::new(false);
             unsafe extern "C" fn partial_quarantine_mask(ctx: *mut c_void) -> i32 {
@@ -44859,9 +46168,9 @@ mod tests {
                 assert!(!irq.armed.load(Ordering::Acquire));
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut pq_effective), 0);
                 assert_eq!(pq_effective, 0);
-                // With zero healthy sources remaining, `live_irq_unmask` fails closed.
+                // With zero healthy sources remaining, `live_irq_unmask` enables nothing.
                 irq.active_mask.store(0, Ordering::Release);
-                assert_eq!(live_irq_unmask(ctx_ptr), -5);
+                assert_eq!(live_irq_unmask(ctx_ptr), UNMASK_NO_HEALTHY_STALL);
                 assert!(!irq.armed.load(Ordering::Acquire));
                 nv_rs_test_irq_free_raw(pq_owner);
                 fixture_gsp_regs(false);
@@ -45100,7 +46409,7 @@ mod tests {
                 let eng = &mut pool.engines[0];
                 eng.irq_ctx_slot = 0;
                 assert_eq!(
-                    eng.activate_legacy(gpu_id, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false),
+                    eng.activate_legacy(gpu_id, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                     Ok(())
                 );
                 assert!(eng.irq_armed);
@@ -45205,6 +46514,7 @@ mod tests {
                         nv_rs_core::mmu::vram::legacy_vram_window(gp104.id, 0x1_0000_0000),
                         false,
                         false,
+                        None,
                     ),
                     Ok(())
                 );
@@ -45259,6 +46569,7 @@ mod tests {
                         nv_rs_core::mmu::vram::legacy_vram_window(gp104.id, 0x1_0000_0000),
                         false,
                         false,
+                        None,
                     ),
                     Ok(())
                 );
@@ -45339,7 +46650,7 @@ mod tests {
                 let slot = &mut pool.engines[0];
                 slot.irq_ctx_slot = 0;
                 assert_eq!(
-                    slot.activate_legacy(gpu_id, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false),
+                    slot.activate_legacy(gpu_id, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                     Ok(())
                 );
                 assert!(slot.irq_armed);
@@ -46021,7 +47332,7 @@ mod tests {
             // SAFETY: fail `mask_all` readback on `0x144` during `activate_legacy`.
             unsafe { fixture_gsp_read_fails_once(0x144, -5) };
             assert_eq!(
-                pascal_eng.activate_legacy(0x7789, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false),
+                pascal_eng.activate_legacy(0x7789, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                 Ok(())
             );
             assert!(!pascal_eng.irq_armed);
@@ -46049,7 +47360,7 @@ mod tests {
             let mut pascal_eng2 = LiveEngine::new();
             pascal_eng2.irq_ctx_slot = 0;
             assert_eq!(
-                pascal_eng2.activate_legacy(0x778a, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false),
+                pascal_eng2.activate_legacy(0x778a, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                 Ok(())
             );
             assert!(pascal_eng2.irq_armed);
@@ -46086,7 +47397,7 @@ mod tests {
             let mut pascal_eng3 = LiveEngine::new();
             pascal_eng3.irq_ctx_slot = 0;
             assert_eq!(
-                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false),
+                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                 Ok(())
             );
             assert!(pascal_eng3.irq_armed);
@@ -46505,6 +47816,96 @@ mod tests {
             assert_eq!(Engine::mmu_v1_chip(&engine, 0), want_chip, "{mode:?}");
             assert_eq!(Engine::max_subcontexts(&engine, 0), want_limit, "{mode:?}");
         }
+    }
+
+    /// Only Pascal paths read the per-unit MMU fault records; GP100 is one of them, Volta is not,
+    /// and the flag follows the servicer through `LiveIrqContext`.
+    #[test]
+    fn pascal_mmu_records_follow_the_live_servicer_on_pascal_including_gp100() {
+        let mock = MockPraminGuard::install();
+        for (arch, expected) in [
+            (EngineArchMode::Pascal(ChipId::Gp100), true),
+            (EngineArchMode::Pascal(ChipId::Gp106), true),
+            (EngineArchMode::Maxwell(ChipId::Gm107), false),
+            (EngineArchMode::VoltaGv100, false),
+        ] {
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 0x1062;
+            eng.pci = mock.pci();
+            eng.arch_mode = arch;
+            eng.irq_ctx_slot = 0;
+            mock.with(|m| {
+                m.plain_regs.clear();
+                m.plain_regs.extend([
+                    (0x0, 0x1360_00a1),
+                    (0x2004, 3),
+                    (0x259c, 0),
+                    (u64::from(PMC_INTR_0), 0),
+                    (u64::from(PMC_INTR_EN_0), 0),
+                    (0x2100, 0),
+                    (0x40_0100, 0),
+                ]);
+                m.reg_writes.clear();
+            });
+            let mut outcome = ServiceOutcome::default();
+            let (servicer, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
+            assert!(drained, "{arch:?}");
+            assert_eq!(servicer.pascal_mmu_records, expected, "{arch:?}");
+            let ctx = eng.live_irq_ctx().expect("live IRQ context");
+            ctx.sync_from_engine(mock.pci(), eng.gpu_id, 1, servicer);
+            assert_eq!(ctx.load_servicer().pascal_mmu_records, expected, "{arch:?}");
+            ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+        }
+    }
+
+    /// Two MMU fault records of one channel in one batch keep the first fault's address and
+    /// information word; a record of another channel is a second slot.
+    #[test]
+    fn fatal_fault_batch_keeps_first_mmu_fault_address_of_a_channel() {
+        const XID: u32 = nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
+        let mut batch = FatalFaultBatch::new(1);
+        batch.record(
+            PgraphExceptionSummary {
+                exception: 0,
+                gpc_detail: 0xbad0_0000,
+                warp_esr: 0x8000_0102,
+                current_ctx: 0x8000_0100,
+                ..PgraphExceptionSummary::default()
+            },
+            XID,
+        );
+        batch.record(
+            PgraphExceptionSummary {
+                exception: 1,
+                gpc_detail: 0x0000_2000,
+                warp_esr: 0x0000_1f03,
+                current_ctx: 0x8000_0100,
+                ..PgraphExceptionSummary::default()
+            },
+            XID,
+        );
+        batch.record(
+            PgraphExceptionSummary {
+                exception: 2,
+                gpc_detail: 0x0000_4000,
+                warp_esr: 0x0000_1f04,
+                current_ctx: 0x8000_0200,
+                ..PgraphExceptionSummary::default()
+            },
+            XID,
+        );
+        assert_eq!(batch.len(), 2);
+        let first = batch.get(0).expect("first slot");
+        assert_eq!(
+            (first.ex_mask, first.detail, first.warp_esr),
+            (0, 0xbad0_0000, 0x8000_0102)
+        );
+        let second = batch.get(1).expect("second slot");
+        assert_eq!(
+            (second.ex_mask, second.detail, second.warp_esr),
+            (2, 0x0000_4000, 0x0000_1f04)
+        );
     }
 
     #[test]

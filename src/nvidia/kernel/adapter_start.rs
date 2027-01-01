@@ -36,6 +36,7 @@ unsafe extern "C" {
     fn nv_rs_pascal_cold_post_unverified() -> bool;
     fn nv_rs_gp100_cold_post() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
+    fn nv_rs_gp100_check_stopped(pci: *mut core::ffi::c_void) -> i32;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -122,6 +123,8 @@ unsafe extern "C" {
     fn fixture_mmio_halt_on_write(offset: u64, mask: u32);
     #[cfg(test)]
     fn fixture_gp100_cold_post_set(value: bool);
+    #[cfg(test)]
+    fn fixture_idle_pstate_set(on: bool, delay_s: u32);
     #[cfg(test)]
     fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
     #[cfg(test)]
@@ -3064,6 +3067,12 @@ fn boot_maxwell_pascal_pre_gsp(
     if !runtime || level == 0 || profile.id != ChipId::Gp100 {
         return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime, None);
     }
+    // Before any register write, and whatever `gp100_signed_gr` says now (stock divergence SD-262).
+    // SAFETY: the lease's live token.
+    match unsafe { nv_rs_gp100_check_stopped(lease.pci_token()) } {
+        0 => {}
+        error => return Err(error),
+    }
     // SAFETY: sleepable first-open context with no register lock held.
     let mut guard = unsafe { lease.lock_register_io()? };
     let owner_slot = crate::gpu_registry::key_for(lease)?.index() as usize;
@@ -3531,16 +3540,20 @@ fn board_power(
 /// The first poll notes every result. A later poll goes on silently, with one exception: it ends
 /// the polling, with the note, when it finds that the CPU may not write the port. The first poll
 /// misses that when it cannot read the port's mask. [`board_power`] makes the power of a reading.
+///
+/// With `signed_gr` NVIDIA's firmware runs on the PMU and may use the same I2C bus, so the CPU
+/// leaves the port alone (stock divergence SD-262).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn poll_cpu_board_power(
     lease: &GpuLease,
     chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    signed_gr: Option<&crate::gp100_signed_gr::SignedGr>,
     sensor: &mut Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
     topology: Option<&crate::rmapi_node::PowerTopologyRef>,
     first: bool,
 ) -> Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower> {
-    let cfg = (*sensor)?;
+    let cfg = (*sensor).filter(|_| signed_gr.is_none())?;
     let (power, result) = match poll_legacy_ina3221(lease, cfg, chip.is_pascal(), first) {
         LegacyIna3221Poll::Identified(reading) => {
             (board_power(lease, &cfg, &reading, topology), first.then_some(0))
@@ -3680,6 +3693,7 @@ fn poll_ba_power(lease: &GpuLease, meter: &mut nv_rs_core::gpu::ba_power::Meter)
 fn poll_and_publish_board_power(
     lease: &GpuLease,
     chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    signed_gr: Option<&crate::gp100_signed_gr::SignedGr>,
     session: Option<&mut crate::gp104_pmu_i2c::Session>,
     sensor: &mut Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
     topology: Option<&crate::rmapi_node::PowerTopologyRef>,
@@ -3717,7 +3731,7 @@ fn poll_and_publish_board_power(
             || session.poll_ina3221(lease, cfg),
         )?
         .and_then(|reading| board_power(lease, &cfg, &reading, topology)),
-        (Some(_), None) => poll_cpu_board_power(lease, chip, sensor, topology, first),
+        (Some(_), None) => poll_cpu_board_power(lease, chip, signed_gr, sensor, topology, first),
     };
     // SAFETY: the lease keeps its PCI handle live for the call.
     unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, power, None, first) };
@@ -4055,25 +4069,31 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
+    // The parameter can change at any time, so this open asks once.
+    let gp100_hbm_ndiv = if profile.id == ChipId::Gp100 {
+        gp100_hbm_ndiv_target(pci)
+    } else {
+        0
+    };
     // The firmware of a GP100's signed graphics start (`gp100_signed_gr`) is requested here for the
-    // same reason; a missing or damaged file fails the open. On a board nobody has tested it on, and
-    // so far also with good files, the start goes on as without the parameter.
+    // same reason; a missing or damaged file fails the open, and so does another memory clock. A
+    // board nobody has tested it on starts as without the parameter.
     #[cfg(not(nv_rs_edu_guest))]
-    if runtime
+    let mut signed = if runtime
         && profile.id == ChipId::Gp100
         && crate::gp100_signed_gr::enabled()
         && crate::gp100_signed_gr::board_tested(pci, lease.device()?)
     {
         let pack = legacy_fw.as_ref().map_err(|error| error.errno());
         // SAFETY: the lease keeps `pci` alive and no spinlock is held here.
-        if let Err(error) = unsafe { crate::gp100_signed_gr::request(pci, pack) } {
-            // As at the refusal without a memory size below: a memory clock or PCIe baseline that
-            // an earlier session left changed must not stay so because every open fails here.
-            restore_retained_refusal_baselines_unlocked(lease, pci);
-            return Err(error);
-        }
-        crate::gp100_signed_gr::log_not_started(pci);
-    }
+        Some(unsafe { request_signed_slot(pci, pack, gp100_hbm_ndiv, lease)? })
+    } else {
+        None
+    };
+    #[cfg(not(nv_rs_edu_guest))]
+    let legacy_acr = signed.is_none();
+    #[cfg(nv_rs_edu_guest)]
+    let legacy_acr = true;
     #[cfg(not(nv_rs_edu_guest))]
     let gm107_cg_mode = if profile.id == ChipId::Gm107 {
         nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::from_param(unsafe { nv_rs_gm107_cg() })
@@ -4253,7 +4273,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
         if guard.reserve_gp100_hbm_slot() {
-            match apply_opt_in_gp100_hbm(pci, &mut guard) {
+            match apply_opt_in_gp100_hbm(pci, &mut guard, gp100_hbm_ndiv) {
                 Gp100HbmTuneOutcome::Unchanged => {
                     lease.release_unused_gp100_hbm_slot();
                 }
@@ -4311,7 +4331,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
                 let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
-                if let Ok(loaded) = &legacy_fw {
+                // The signed start of a GP100 runs its own ACR on the PMU.
+                if let (true, Ok(loaded)) = (legacy_acr, &legacy_fw) {
                     if let Ok(pack) = loaded.pack() {
                         let result = run_legacy_acr_hs_falcon(
                             &mut guard,
@@ -4348,6 +4369,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 fault_intr_on = true;
                 let _ = exec_legacy_mmio_ops(&mut guard, &[op])?;
             }
+        }
+
+        #[cfg(not(nv_rs_edu_guest))]
+        if signed.is_some() {
+            // The last step that can fail here: on an error `start` holds nothing.
+            let pack = legacy_fw.as_ref().ok();
+            let vram_bytes = vram_bytes.ok_or(-5)?;
+            let main_ctx_size = start_signed_slot(&mut guard, &mut signed, pack, vram_bytes)?;
+            // SAFETY: `pci` is the lease's live token.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size);
+                nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
+            }
+            return Ok((u64::from(main_ctx_size), false));
         }
 
         // 4. GM107 non-secure FECS/GPCCS netlist boot (`0x1147e08` in `gm20x.fw`, `_nv032796rm`)
@@ -4407,9 +4442,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         let vram_bytes = vram_bytes.ok_or(-5)?;
-        unsafe extern "C" {
-            fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
-        }
         // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
         // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {
@@ -4454,6 +4486,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     // closed instead of entering degraded polled-only mode.
                                     restore_retained_memory_baselines(lease, pci, &mut g, false);
                                     drop(g);
+                                    let _ = retire_signed_slot(lease, signed);
                                     return Err(if mask_status == NvStatus(0xf) {
                                         -19
                                     } else {
@@ -4479,6 +4512,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         // `RETAINED_GDDR5X_BASELINES` so the next open retries restoration
                         // before applying any new tuning.
                         nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
+                        let _ = retire_signed_slot(lease, signed);
                         return Err(err);
                     }
                 }
@@ -4504,6 +4538,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     vram_bytes,
                 ),
                 userd_eligible,
+                signed.as_ref().and_then(|slot| slot.as_ref().running()),
                 gp104_fb,
                 defer_gp104_irq_arm,
             ) {
@@ -4517,6 +4552,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 // The activation error is the one to return; an unload that failed or was skipped is
                 // in the log.
+                let _ = retire_signed_slot(lease, signed);
                 let _ = unload_gm107_netlist_fecs(
                     lease,
                     pci,
@@ -4597,8 +4633,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 0
             };
-            #[cfg(not(nv_rs_edu_guest))]
-            let mut gp102_events_started = false;
             if park_err.is_none() {
                 #[cfg(not(nv_rs_edu_guest))]
                 let energy_gpu_id = nv_rs_pci_gpu_id(pci);
@@ -4622,6 +4656,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let init_power_mw = poll_and_publish_board_power(
                     lease,
                     profile.id,
+                    signed.as_ref().and_then(|slot| slot.as_ref().running()),
                     pmu_i2c.as_mut(),
                     &mut legacy_ina3221,
                     power_topology.as_ref(),
@@ -4638,22 +4673,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                 }
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-                if let Some(what) = profile.id.no_compute_log() {
+                if let Some(signed_gr) = signed.as_ref().and_then(|slot| slot.as_ref().running())
+                {
+                    signed_gr.log_running(pci);
+                } else if let Some(what) = profile.id.no_compute_log() {
                     nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 {
-                    crate::gp102_events::start(pci, &mut |op| {
-                        // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
-                        crate::rmapi_node::with_rmapi_node_lock_from_api(op);
-                    });
-                    gp102_events_started = true;
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                if profile.id == ChipId::Gp100 {
-                    // GP100 runtime interrupts (`gp100_events`): take an MSI vector of the GPU's
-                    // own so non-stall engine interrupts become the RM events libcuda waits on.
-                    crate::gp100_events::start(pci);
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 {
@@ -4734,6 +4758,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 if let Some(_power_mw) = poll_and_publish_board_power(
                                     lease,
                                     profile.id,
+                                    signed.as_ref().and_then(|slot| slot.as_ref().running()),
                                     pmu_i2c.as_mut(),
                                     &mut legacy_ina3221,
                                     power_topology.as_ref(),
@@ -4754,9 +4779,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 if pascal_ecc_mask != 0 {
                                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                                 }
-                                #[cfg(not(nv_rs_edu_guest))]
-                                if gp102_events_started {
-                                    crate::gp102_events::recheck_parked_stall(pci);
+                                // Every 200 ms.
+                                if let Some(signed_gr) =
+                                    signed.as_mut().and_then(|slot| slot.get().running_mut())
+                                {
+                                    crate::gp100_signed_gr::check_in_use(lease, signed_gr);
                                 }
                             }
                             3 => nv_rs_runtime_hshub_complete(pci, -95),
@@ -4792,17 +4819,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            #[cfg(not(nv_rs_edu_guest))]
-            let events_stop_err = if gp102_events_started {
-                let abandoned = nv_rs_pci_is_removed(pci);
-                crate::gp102_events::stop(pci, abandoned, &mut |op| {
-                    // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
-                    crate::rmapi_node::with_rmapi_node_lock_from_api(op);
-                })
-                .err()
-            } else {
-                None
-            };
             let stop_err = if let Some(session) = pmu_i2c.take() {
                 let pack_ref = gp104_runtime_fw
                     .as_ref()
@@ -4812,8 +4828,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 None
             };
-            #[cfg(not(nv_rs_edu_guest))]
-            let stop_err = events_stop_err.or(stop_err);
             // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
             // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
@@ -4867,10 +4881,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            #[cfg(not(nv_rs_edu_guest))]
-            if profile.id == ChipId::Gp100 {
-                crate::gp100_events::stop(pci);
-            }
             let retired = crate::rmapi_node::deactivate_runtime(pci);
             // Only reset PGRAPH to unload the netlist Falcons after RMAPI confirms engines
             // retired; otherwise leave active work undisturbed as master does.
@@ -4879,6 +4889,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             {
                 restore_err = restore_err.or(Some(err));
             }
+            // Also when the engines did not retire: this puts GR and PFIFO in reset before it
+            // touches the PMU, and the region must not outlive the driver.
+            let retired = retired.and(retire_signed_slot(lease, signed));
             return stop_err.or(restore_err).or(park_err).map_or(retired, Err);
         }
     }
@@ -4927,6 +4940,159 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         Ok(())
     } else {
         Err(-95)
+    }
+}
+
+/// The signed start's state on the stack would exceed the function's frame, so one slot holds
+/// either the checked files or the running engine, never both.
+#[cfg(not(nv_rs_edu_guest))]
+enum SignedState {
+    Firmware(crate::gp100_signed_gr::Firmware),
+    Running(crate::gp100_signed_gr::SignedGr),
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl SignedState {
+    fn running(&self) -> Option<&crate::gp100_signed_gr::SignedGr> {
+        match self {
+            Self::Running(signed_gr) => Some(signed_gr),
+            Self::Firmware(_) => None,
+        }
+    }
+
+    fn running_mut(&mut self) -> Option<&mut crate::gp100_signed_gr::SignedGr> {
+        match self {
+            Self::Running(signed_gr) => Some(signed_gr),
+            Self::Firmware(_) => None,
+        }
+    }
+}
+
+/// The signed state lives on the heap, so the start function's stack frame keeps its size.
+#[cfg(not(nv_rs_edu_guest))]
+type SignedSlot = crate::ga10x_gsp::Heap<SignedState>;
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn new_signed_slot(state: SignedState) -> Option<SignedSlot> {
+    // SAFETY: `MaybeUninit` takes any bit pattern, and the storage becomes a `SignedState` only
+    // after the value was written.
+    unsafe {
+        let mut storage =
+            crate::ga10x_gsp::Heap::<core::mem::MaybeUninit<SignedState>>::zeroed()?;
+        storage.get().as_mut_ptr().write(state);
+        crate::ga10x_gsp::Heap::from_raw(storage.into_raw().cast())
+    }
+}
+
+/// Requests the signed firmware and keeps it in a heap slot. On a refusal the retained memory
+/// and PCIe baselines are put back, as at the refusal without a memory size below.
+///
+/// # Safety
+/// As [`crate::gp100_signed_gr::request`].
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn request_signed_slot(
+    pci: *mut core::ffi::c_void,
+    pack: Result<&LoadedPack, i32>,
+    gp100_hbm_ndiv: u8,
+    lease: &GpuLease,
+) -> Result<SignedSlot, i32> {
+    // SAFETY: the caller's contract.
+    let firmware = match unsafe { crate::gp100_signed_gr::request(pci, pack, gp100_hbm_ndiv) } {
+        Ok(firmware) => firmware,
+        Err(error) => {
+            // As at the refusal without a memory size below: a memory clock or PCIe baseline
+            // that an earlier session left changed must not stay so because every open fails here.
+            restore_retained_refusal_baselines_unlocked(lease, pci);
+            return Err(error);
+        }
+    };
+    match new_signed_slot(SignedState::Firmware(firmware)) {
+        Some(slot) => Ok(slot),
+        None => {
+            // As at the refusal without a memory size below: a memory clock or PCIe baseline
+            // that an earlier session left changed must not stay so because every open fails here.
+            restore_retained_refusal_baselines_unlocked(lease, pci);
+            Err(-12)
+        }
+    }
+}
+
+/// Runs the signed start out of the slot and keeps the running engine in the same allocation.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn start_signed_slot(
+    guard: &mut LockedGpuRegisters,
+    signed: &mut Option<SignedSlot>,
+    pack: Option<&LoadedPack>,
+    vram_bytes: u64,
+) -> Result<u32, i32> {
+    let slot = signed.take().ok_or(-22)?;
+    let raw = slot.into_raw();
+    // SAFETY: `raw` is the live, initialized allocation of `slot`.
+    let state = unsafe { raw.read() };
+    let firmware = match state {
+        SignedState::Firmware(firmware) => firmware,
+        other => {
+            // SAFETY: writes the moved value back into the same allocation.
+            unsafe { raw.write(other) };
+            // SAFETY: `raw` came from `Heap::into_raw` and holds a `SignedState` again.
+            *signed = unsafe { crate::ga10x_gsp::Heap::from_raw(raw) };
+            return Err(-22);
+        }
+    };
+    let started = match crate::gp100_signed_gr::start(guard, firmware, pack, vram_bytes) {
+        Ok(started) => started,
+        Err(error) => {
+            // The value was moved out, so only the allocation is left to free.
+            crate::ga10x_gsp::free(raw.cast::<u8>());
+            return Err(error);
+        }
+    };
+    let main = started.ctx_size;
+    // SAFETY: `raw` is the same live allocation, uninitialized since `raw.read`.
+    unsafe { raw.write(SignedState::Running(started)) };
+    // SAFETY: `raw` came from `Heap::into_raw` and holds a `SignedState` again.
+    *signed = unsafe { crate::ga10x_gsp::Heap::from_raw(raw) };
+    Ok(main)
+}
+
+/// Takes the running engine out of its slot and releases it.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn retire_signed_slot(lease: &GpuLease, signed: Option<SignedSlot>) -> Result<(), i32> {
+    let signed_gr = signed.and_then(|slot| {
+        let raw = slot.into_raw();
+        // SAFETY: `raw` is the live, initialized allocation of `slot`.
+        let state = unsafe { raw.read() };
+        // The value was moved out, so only the allocation is left to free.
+        crate::ga10x_gsp::free(raw.cast::<u8>());
+        match state {
+            SignedState::Running(signed_gr) => Some(signed_gr),
+            SignedState::Firmware(_) => None,
+        }
+    });
+    retire_signed_gr(lease, signed_gr)
+}
+
+/// Releases what `gp100_signed_gr::start` holds.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn retire_signed_gr(
+    lease: &GpuLease,
+    signed_gr: Option<crate::gp100_signed_gr::SignedGr>,
+) -> Result<(), i32> {
+    let Some(signed_gr) = signed_gr else {
+        return Ok(());
+    };
+    // SAFETY: process context, and the caller dropped its register guard.
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut guard) => crate::gp100_signed_gr::retire(&mut guard, signed_gr),
+        Err(error) => {
+            crate::gp100_signed_gr::not_released(lease.pci_token(), error);
+            Err(error)
+        }
     }
 }
 
@@ -6451,34 +6617,43 @@ fn restore_gm107_gddr5_timings(
     }
 }
 
-/// Applies opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (#1, #170).
+/// The HBM2 PLL divider that `p100_hbm_ndiv` and its map ask for on this GP100, 0 for none.
 /// Kept `#[inline(never)]` so the 256-byte BDF map buffer stays out of the caller's frame.
 #[inline(never)]
-fn apply_opt_in_gp100_hbm(
-    pci: *mut core::ffi::c_void,
-    guard: &mut LockedGpuRegisters,
-) -> Gp100HbmTuneOutcome {
-    use nv_rs_core::gpu::hbm_clock::{
-        effective_hbm_ndiv_for_bdf, set_hbm_ndiv_for_profile, HbmArch, HbmUnlockStatus,
-        PROFILE_GP100,
-    };
+fn gp100_hbm_ndiv_target(pci: *mut core::ffi::c_void) -> u8 {
+    use nv_rs_core::gpu::hbm_clock::effective_hbm_ndiv_for_bdf;
+    // SAFETY: reads a module parameter.
     let global_ndiv = unsafe { nv_rs_p100_hbm_ndiv() };
     let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
     let map_len =
+        // SAFETY: `map_buf` has the 256 bytes that the call may write.
         unsafe { nv_rs_p100_hbm_ndiv_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
     let mut dom = 0u16;
     let mut bus = 0u8;
     let mut dev = 0u8;
     let mut func = 0u8;
-    let target = if map_len > 0
-        && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
-    {
+    // SAFETY: `pci` is the adapter that the caller's lease holds; the other four are locals.
+    if map_len > 0 && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+        // SAFETY: the copy wrote `map_len` bytes, at most 256, from the start of `map_buf`.
         let slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
         effective_hbm_ndiv_for_bdf(global_ndiv, slice, dom, bus, dev, func)
     } else if global_ndiv > u32::from(u8::MAX) {
         u8::MAX
     } else {
         global_ndiv as u8
+    }
+}
+
+/// Applies opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (#1, #170): `target` of
+/// [`gp100_hbm_ndiv_target`].
+#[inline(never)]
+fn apply_opt_in_gp100_hbm(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    target: u8,
+) -> Gp100HbmTuneOutcome {
+    use nv_rs_core::gpu::hbm_clock::{
+        set_hbm_ndiv_for_profile, HbmArch, HbmUnlockStatus, PROFILE_GP100,
     };
     if target == 0 {
         return Gp100HbmTuneOutcome::Unchanged;
@@ -7289,7 +7464,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 mod pm_verify_tests {
     use super::{
         fixture_live_dma, fixture_mmio_disable, fixture_mmio_enable, fixture_mmio_get,
-        fixture_mmio_set,
+        fixture_mmio_set, fixture_idle_pstate_set,
         fixture_mmio_fail_read_nth, fixture_mmio_writes, fixture_mmio_after_reads_seen_count,
         fixture_module_pins,
         fixture_pci_close, fixture_pci_create, fixture_pci_remove, fixture_pci_set_dsn,
@@ -7631,20 +7806,471 @@ mod pm_verify_tests {
 
     const PCIE_16GB: u16 = 0x15f8;
 
+    /// The four clock requests of a GP100 (GPC, LTC, XBAR, SYS), as `gp100_open_loop` has them.
+    const CLOCK_REQUESTS: [u64; 4] = [0x13_2a58, 0x13_6258, 0x13_6458, 0x13_6e58];
+    /// Where the VBIOS of a Tesla P100 PCIe 16 GB leaves them: core clock NDIV 32, 405 MHz.
+    const VBIOS_CLOCKS: [u32; 4] = [0x0020_020c, 0x0020_03cc, 0x0020_03cc, 0x0020_041c];
+    /// The same at core NDIV 80 (1012.5 MHz), the others at 97, 99 and 90 % of it.
+    const RAISED_CLOCKS: [u32; 4] = [0x0020_050c, 0x0020_04dc, 0x0020_04fc, 0x0020_048c];
+    const RAISED: &str = "gp100_clock: raised at the voltage of the VBIOS, the core clock in steps of 12.656 MHz: 80";
+    const BACK: &str = "gp100_clock: back at the clocks of the VBIOS, the core clock in steps of 12.656 MHz: 32";
+    const NOT_AS_EXPECTED: &str = "gp100_clock: a clock is not as expected";
+    const BOOST_REFUSED: &str = "gp100_clock: a core clock above 80 (1012.5 MHz) needs a voltage from this card's VBIOS V/F curve, which does not decode yet; it runs at 80 and no voltage is written, asked for: 105";
+
+    fn set_clock_words(words: [u32; 4]) {
+        for (request, word) in CLOCK_REQUESTS.into_iter().zip(words) {
+            // SAFETY: the fixture owns this register map.
+            unsafe { fixture_mmio_set(request, word) };
+        }
+    }
+
+    fn clock_words() -> [u32; 4] {
+        // SAFETY: the fixture owns this register map.
+        CLOCK_REQUESTS.map(|request| unsafe { fixture_mmio_get(request) })
+    }
+
+    /// The die sensor `0x20460` at whole degrees `celsius`, or no reading for `None`.
+    fn set_celsius(celsius: Option<u32>) {
+        let word = celsius.map_or(0, |celsius| 0x2000_0000 | celsius << 8);
+        // SAFETY: the fixture owns this register map.
+        unsafe { fixture_mmio_set(0x2_0460, word) };
+    }
+
+    /// `test` with a running signed engine on a P100 at its VBIOS clocks and 40 °C, whose clocks
+    /// `start` has raised with `gp100_gpc_ndiv=80`, and the lease.
+    fn with_raised_clocks<T>(
+        test: impl FnOnce(&gpu::GpuLease, crate::gp100_signed_gr::SignedGr) -> T,
+    ) -> T {
+        use crate::gp100_signed_gr::tests::{clock_ndiv, log_lines, raise, with_gpc_ndiv, Files};
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, PCIE_16GB);
+        set_clock_words(VBIOS_CLOCKS);
+        set_celsius(Some(40));
+        let lease = gpu.lease();
+        Files::good().with_running(|mut gr| {
+            // SAFETY: process context, and no other guard of this card is held.
+            let mut guard = unsafe { lease.lock_register_io() }.unwrap();
+            let writes = gpu.writes();
+            assert!(!raise(&mut gr, &mut guard), "raised with gp100_gpc_ndiv=0");
+            assert_eq!((gpu.writes(), clock_words()), (writes, VBIOS_CLOCKS));
+            log_lines();
+            assert!(with_gpc_ndiv(80, || raise(&mut gr, &mut guard)));
+            drop(guard);
+            assert_eq!((clock_words(), clock_ndiv(&mut gr)), (RAISED_CLOCKS, Some(80)));
+            assert!(log_lines().contains(RAISED));
+            test(&lease, gr)
+        })
+    }
+
+    /// The 200 ms check of the runtime worker.
+    fn check_in_use(lease: &gpu::GpuLease, gr: &mut crate::gp100_signed_gr::SignedGr) {
+        // SAFETY: process context, and the test holds no register guard.
+        unsafe { crate::gp100_signed_gr::check_in_use(lease, gr) };
+    }
+
+    /// The start raises the core clock to NDIV 80 (default `gp100_gpc_ndiv=0` leaves it); a check
+    /// that changes nothing writes and logs nothing; 80 °C goes back to the VBIOS's clocks, 75 °C
+    /// stays there, 70 °C raises them again; the release, which every stop of the runtime goes
+    /// through, puts the VBIOS's words back.
+    #[test]
+    fn the_p100_core_clock_follows_the_temperature_and_is_put_back_at_the_release() {
+        use crate::gp100_signed_gr::tests::log_lines;
+        with_raised_clocks(|lease, mut gr| {
+            check_in_use(lease, &mut gr);
+            assert_eq!((clock_words(), log_lines()), (RAISED_CLOCKS, String::new()));
+            for (celsius, words) in [
+                (80, VBIOS_CLOCKS),
+                (75, VBIOS_CLOCKS),
+                (70, RAISED_CLOCKS),
+                (79, RAISED_CLOCKS),
+            ] {
+                set_celsius(Some(celsius));
+                check_in_use(lease, &mut gr);
+                assert_eq!(clock_words(), words, "{celsius} C");
+            }
+            assert!(log_lines().contains("gp100_clock: lowered, the chip is hot"));
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+            assert!(log_lines().contains(BACK));
+        });
+    }
+
+    /// A sensor without a reading counts as hot: the clocks go back to the VBIOS's and stay there
+    /// until a cool reading.
+    #[test]
+    fn a_p100_core_clock_without_a_temperature_goes_back_to_the_vbios_clocks() {
+        with_raised_clocks(|lease, mut gr| {
+            for (celsius, words) in [
+                (None, VBIOS_CLOCKS),
+                (Some(75), VBIOS_CLOCKS),
+                (Some(60), RAISED_CLOCKS),
+            ] {
+                set_celsius(celsius);
+                check_in_use(lease, &mut gr);
+                assert_eq!(clock_words(), words, "{celsius:?}");
+            }
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+        });
+    }
+
+    /// `NV_PGRAPH_STATUS`, the load signal of the idle drop besides the RM's activity epoch.
+    const PGRAPH_STATUS: u64 = 0x40_0700;
+    const IDLE: &str = "gp100_clock: no work, back at the clocks of the VBIOS, the core clock in steps of 12.656 MHz: 32";
+
+    /// `test` with `idle_pstate=on` and `idle_pstate_delay_s=delay_s`, the defaults afterwards.
+    fn with_idle_pstate<T>(on: bool, delay_s: u32, test: impl FnOnce() -> T) -> T {
+        struct Defaults;
+        impl Drop for Defaults {
+            fn drop(&mut self) {
+                // SAFETY: the fixture's parameters, which only the tests set.
+                unsafe { fixture_idle_pstate_set(true, 5) };
+            }
+        }
+        // SAFETY: as above.
+        unsafe { fixture_idle_pstate_set(on, delay_s) };
+        let _defaults = Defaults;
+        test()
+    }
+
+    /// `checks` checks of the runtime worker with graphics idle (`busy` false) or busy.
+    fn checks(lease: &gpu::GpuLease, gr: &mut crate::gp100_signed_gr::SignedGr, busy: bool, checks: u32) {
+        // SAFETY: the fixture owns this register map.
+        unsafe { fixture_mmio_set(PGRAPH_STATUS, u32::from(busy)) };
+        for _ in 0..checks {
+            check_in_use(lease, gr);
+        }
+    }
+
+    /// Stock divergence SD-5510: after `idle_pstate_delay_s` (5 s = 25 checks) without work
+    /// the raised clocks go back to the VBIOS's, as stock's P100 runs 405 MHz at idle; the first
+    /// check with work raises them again; a little work inside the delay starts it again. The
+    /// release puts the VBIOS's words back once more, and finds nothing to do while parked.
+    #[test]
+    fn raised_p100_clocks_go_back_to_the_vbios_clocks_at_idle_and_up_again_with_work() {
+        use crate::gp100_signed_gr::tests::{clock_ndiv, log_lines};
+        with_raised_clocks(|lease, mut gr| {
+            checks(lease, &mut gr, false, 24);
+            assert_eq!((clock_words(), log_lines()), (RAISED_CLOCKS, String::new()));
+            checks(lease, &mut gr, false, 1);
+            assert_eq!((clock_words(), clock_ndiv(&mut gr)), (VBIOS_CLOCKS, None));
+            assert!(log_lines().contains(IDLE));
+            checks(lease, &mut gr, false, 50);
+            assert_eq!((clock_words(), log_lines()), (VBIOS_CLOCKS, String::new()));
+            checks(lease, &mut gr, true, 1);
+            assert_eq!((clock_words(), clock_ndiv(&mut gr)), (RAISED_CLOCKS, Some(80)));
+            assert!(log_lines().contains(RAISED));
+            // Work 4.8 s into the delay counts it from 0 again.
+            checks(lease, &mut gr, false, 24);
+            checks(lease, &mut gr, true, 1);
+            checks(lease, &mut gr, false, 24);
+            assert_eq!(clock_words(), RAISED_CLOCKS);
+            checks(lease, &mut gr, false, 1);
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+            log_lines();
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+        });
+    }
+
+    /// Stock divergence SD-5514: `gp100_gpc_ndiv` above 80 (here 105, stock's 1328.9 MHz
+    /// under load) runs at 80, the log says why once, and neither voltage regulator is written.
+    #[test]
+    fn a_p100_core_clock_above_80_runs_at_80_and_writes_no_voltage() {
+        use crate::gp100_signed_gr::tests::{clock_ndiv, log_lines, raise, with_gpc_ndiv, Files};
+        const VOLTAGE: [u64; 4] = [0x2_0340, 0x2_0344, 0x2_0348, 0x2_034c];
+        const VOLTAGE_WORDS: [u32; 4] = [0xa0, 0x8000_0040, 0xa0, 0x8000_0044];
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, PCIE_16GB);
+        set_clock_words(VBIOS_CLOCKS);
+        set_celsius(Some(40));
+        for (register, word) in VOLTAGE.into_iter().zip(VOLTAGE_WORDS) {
+            // SAFETY: the fixture owns this register map.
+            unsafe { fixture_mmio_set(register, word) };
+        }
+        let lease = gpu.lease();
+        Files::good().with_running(|mut gr| {
+            log_lines();
+            // SAFETY: process context, and no other guard of this card is held.
+            let mut guard = unsafe { lease.lock_register_io() }.unwrap();
+            assert!(with_gpc_ndiv(105, || raise(&mut gr, &mut guard)));
+            drop(guard);
+            assert_eq!((clock_words(), clock_ndiv(&mut gr)), (RAISED_CLOCKS, Some(80)));
+            let log = log_lines();
+            assert_eq!(log.matches(BOOST_REFUSED).count(), 1, "{log}");
+            assert!(log.contains(RAISED), "{log}");
+            with_gpc_ndiv(105, || checks(&lease, &mut gr, true, 10));
+            assert_eq!((clock_words(), log_lines()), (RAISED_CLOCKS, String::new()));
+            // SAFETY: the fixture owns this register map.
+            let voltage = VOLTAGE.map(|register| unsafe { fixture_mmio_get(register) });
+            assert_eq!(voltage, VOLTAGE_WORDS);
+            assert_eq!(super::retire_signed_gr(&lease, Some(gr)), Ok(()));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+        });
+    }
+
+    /// `idle_pstate=0` keeps the raised clocks through any idle time, and turning it off while
+    /// parked raises them at the next check.
+    #[test]
+    fn idle_pstate_off_keeps_the_raised_p100_clocks() {
+        with_raised_clocks(|lease, mut gr| {
+            with_idle_pstate(false, 5, || checks(lease, &mut gr, false, 100));
+            assert_eq!(clock_words(), RAISED_CLOCKS);
+            with_idle_pstate(true, 1, || checks(lease, &mut gr, false, 5));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+            with_idle_pstate(false, 1, || checks(lease, &mut gr, false, 1));
+            assert_eq!(clock_words(), RAISED_CLOCKS);
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+        });
+    }
+
+    /// Work that comes back to a hot chip does not raise the clocks: the thermal rule holds as
+    /// without the idle drop. A clock somebody else moved while parked is left alone for good.
+    #[test]
+    fn work_after_idle_raises_the_p100_clocks_only_when_cool_and_at_the_vbios_words() {
+        use crate::gp100_signed_gr::tests::log_lines;
+        with_raised_clocks(|lease, mut gr| {
+            with_idle_pstate(true, 1, || {
+                checks(lease, &mut gr, false, 5);
+                assert_eq!(clock_words(), VBIOS_CLOCKS);
+                set_celsius(Some(85));
+                checks(lease, &mut gr, true, 3);
+                assert_eq!(clock_words(), VBIOS_CLOCKS);
+                set_celsius(Some(60));
+                checks(lease, &mut gr, true, 1);
+                assert_eq!(clock_words(), RAISED_CLOCKS);
+                checks(lease, &mut gr, false, 5);
+                assert_eq!(clock_words(), VBIOS_CLOCKS);
+                let stranger = 0x0020_0999;
+                // SAFETY: the fixture owns this register map.
+                unsafe { fixture_mmio_set(CLOCK_REQUESTS[3], stranger) };
+                log_lines();
+                checks(lease, &mut gr, true, 10);
+                let left = [VBIOS_CLOCKS[0], VBIOS_CLOCKS[1], VBIOS_CLOCKS[2], stranger];
+                assert_eq!(clock_words(), left);
+                assert_eq!(log_lines().matches(NOT_AS_EXPECTED).count(), 1);
+                assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+                assert_eq!(clock_words(), left);
+            });
+        });
+    }
+
+    /// A failed voltage check puts the VBIOS's clocks back at once, and no later check raises
+    /// them again, however cool the chip is.
+    #[test]
+    fn a_voltage_in_doubt_puts_the_vbios_clocks_back_for_good() {
+        use crate::gp100_signed_gr::tests::{clock_ndiv, log_lines, lower};
+        with_raised_clocks(|lease, mut gr| {
+            // SAFETY: process context, and no other guard of this card is held.
+            let mut guard = unsafe { lease.lock_register_io() }.unwrap();
+            assert_eq!(lower(&mut gr, &mut guard), Ok(()));
+            drop(guard);
+            assert_eq!((clock_words(), clock_ndiv(&mut gr)), (VBIOS_CLOCKS, None));
+            assert!(log_lines().contains(BACK));
+            check_in_use(lease, &mut gr);
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+        });
+    }
+
+    /// A clock that somebody else moved, or that an earlier driver left raised, is not taken for
+    /// the VBIOS's: nothing is written, at the start, in the checks or at the release.
+    #[test]
+    fn a_p100_core_clock_is_not_raised_over_a_word_of_somebody_else() {
+        use crate::gp100_signed_gr::tests::{log_lines, raise, with_gpc_ndiv, Files};
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, PCIE_16GB);
+        let left = [VBIOS_CLOCKS[0], RAISED_CLOCKS[1], VBIOS_CLOCKS[2], VBIOS_CLOCKS[3]];
+        set_clock_words(left);
+        set_celsius(Some(40));
+        let lease = gpu.lease();
+        Files::good().with_running(|mut gr| {
+            // SAFETY: process context, and no other guard of this card is held.
+            let mut guard = unsafe { lease.lock_register_io() }.unwrap();
+            log_lines();
+            let writes = gpu.writes();
+            assert!(!with_gpc_ndiv(80, || raise(&mut gr, &mut guard)));
+            drop(guard);
+            assert!(log_lines().contains(NOT_AS_EXPECTED));
+            check_in_use(&lease, &mut gr);
+            assert_eq!(super::retire_signed_gr(&lease, Some(gr)), Ok(()));
+            assert_eq!((gpu.writes(), clock_words()), (writes, left));
+        });
+    }
+
+    /// A word of somebody else that turns up while the clocks are raised stays. The clocks of this
+    /// driver go back around it, core clock first, the error is logged once though the restore is
+    /// tried at every check, the clocks are not raised again, and the release reports the error and
+    /// refuses the next open of the card.
+    #[test]
+    fn a_word_of_somebody_else_stays_and_the_release_reports_it() {
+        use crate::gp100_signed_gr::tests::{log_lines, take_stop};
+        with_raised_clocks(|lease, mut gr| {
+            let stranger = 0x0020_0999;
+            // SAFETY: the fixture owns this register map.
+            unsafe { fixture_mmio_set(CLOCK_REQUESTS[3], stranger) };
+            set_celsius(Some(85));
+            check_in_use(lease, &mut gr);
+            let around = [VBIOS_CLOCKS[0], VBIOS_CLOCKS[1], VBIOS_CLOCKS[2], stranger];
+            assert_eq!(clock_words(), around);
+            assert_eq!(log_lines().matches(NOT_AS_EXPECTED).count(), 1);
+            set_celsius(Some(40));
+            check_in_use(lease, &mut gr);
+            assert_eq!((clock_words(), log_lines()), (around, String::new()));
+            let pci = lease.pci_token();
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Err(-5));
+            assert_eq!(clock_words(), around);
+            assert!(log_lines().contains(NOT_AS_EXPECTED));
+            // A clock of this driver that was not put back stops the card until the next reload.
+            assert_eq!(take_stop(pci), 4);
+        });
+    }
+
+    /// The start raises the clocks once the signed start has worked, and the runtime that then does
+    /// not come up (the fixture has no RM node) puts them back with the region.
+    #[test]
+    fn a_start_that_raised_the_clocks_puts_them_back_when_the_runtime_does_not_come_up() {
+        use crate::gp100_signed_gr::tests::{log_lines, with_gpc_ndiv, with_working_start, Files};
+        let files = Files::good();
+        log_lines();
+        let words = core::cell::Cell::new([0; 4]);
+        let open = || {
+            files.installed(|| {
+                with_gpc_ndiv(80, || {
+                    with_gp100(PCIE_16GB, |gpu| {
+                        set_clock_words(VBIOS_CLOCKS);
+                        set_celsius(Some(40));
+                        let started = start_inner(gpu);
+                        words.set(clock_words());
+                        started
+                    })
+                    .0
+                })
+            })
+        };
+        let (started, retired) = with_working_start(open);
+        assert_eq!((started, words.get(), retired), (Err(-19), VBIOS_CLOCKS, 1));
+        let log = log_lines();
+        assert!([RAISED, BACK].iter().all(|line| log.contains(line)), "{log}");
+    }
+
     /// With `gp100_signed_gr=1` a missing file ends the start before its first register write; only
     /// `boot_maxwell_pascal_pre_gsp` has written the flush page by then, and it takes that back. On
-    /// another board, and with every file there, the start is the one of the parameter's value 0.
+    /// another board the start is the one of the parameter's value 0.
     #[test]
     fn a_missing_file_of_the_signed_start_ends_it_before_the_card_is_set_up() {
         use crate::gp100_signed_gr::tests::Files;
         const SXM2: u16 = 0x15f9;
-        let without = start_gp100(PCIE_16GB);
+        let without = start_gp100(SXM2);
         assert_ne!(without.1, 0);
 
         let missing = Files::without_unload_image();
         assert_eq!(missing.installed(|| start_gp100(PCIE_16GB)), (Err(-2), 0));
-        assert_ne!(missing.installed(|| start_gp100(SXM2)).1, 0);
-        assert_eq!(Files::good().installed(|| start_gp100(PCIE_16GB)), without);
+        assert_eq!(missing.installed(|| start_gp100(SXM2)), without);
+    }
+
+    /// The fixture's InfoROM does not read, so the signed start is refused before its own first
+    /// write, each time with the same line, and the open fails. Nothing stops the next one.
+    #[test]
+    fn a_refused_signed_start_fails_the_open_and_can_be_repeated() {
+        use crate::gp100_signed_gr::tests::{log_lines, Files};
+        use nv_rs_core::gpu::legacy_hal::{pre_gsp_boot::discover_fecs_ctx_size, MmioOp};
+        let (files, retired) = (Files::good(), "list of retired pages does not read");
+        let start = || {
+            log_lines();
+            let (result, writes) = files.installed(|| start_gp100(PCIE_16GB));
+            (result, writes, log_lines().matches(retired).count())
+        };
+        let first = start();
+        assert_eq!((first.0, first.2), (Err(-5), 1));
+        assert_eq!(start(), first);
+
+        // The refused start stops before the FECS discovery. With the parameter off the open
+        // writes those requests and the cold IRQ registration after them.
+        let mut asks = 0;
+        let count = |ops: &[MmioOp]| {
+            let writes = ops.iter().filter(|op| matches!(op, MmioOp::Write32 { .. }));
+            asks += writes.count() as u32;
+            Ok::<_, i32>(0)
+        };
+        discover_fecs_ctx_size(count).unwrap();
+        assert_ne!(asks, 0);
+        let without = start_gp100(PCIE_16GB);
+        assert!(
+            without.1 >= first.1 + asks,
+            "{} >= {} + {}",
+            without.1,
+            first.1,
+            asks
+        );
+    }
+
+    /// Nobody has tried NVIDIA's PMU firmware on a card with another memory clock, so the two
+    /// parameters together end the open before anything is written, that clock included.
+    #[test]
+    fn a_signed_start_is_refused_before_the_memory_clock_is_changed() {
+        use crate::gp100_signed_gr::tests::{log_lines, Files, Restore};
+        unsafe extern "C" {
+            safe fn fixture_p100_hbm_ndiv_set(ndiv: u32);
+        }
+        fixture_p100_hbm_ndiv_set(58);
+        let _restore = Restore(|| fixture_p100_hbm_ndiv_set(0));
+        log_lines();
+        let refused = Files::good().installed(|| start_gp100(PCIE_16GB));
+        let line = log_lines();
+        assert_eq!(refused, (Err(-22), 0));
+        assert!(
+            line.contains("gp100_signed_gr") && line.contains("p100_hbm_ndiv"),
+            "{line}"
+        );
+    }
+
+    /// The runtime does not come up after a signed start that worked (the fixture has no RM node):
+    /// the region is released once, and the open gives the error of the runtime.
+    #[test]
+    fn a_runtime_that_does_not_come_up_releases_the_region() {
+        use crate::gp100_signed_gr::tests::{with_working_start, Files};
+        let files = Files::good();
+        let open = || files.installed(|| start_gp100(PCIE_16GB)).0;
+        assert_eq!(with_working_start(open), (Err(-19), 1));
+        // Without the parameter nothing was started, so nothing is released.
+        assert_eq!(with_working_start(|| start_gp100(PCIE_16GB).0), (Err(-19), 0));
+    }
+
+    /// The registers cannot be locked: the log says what is left on the card, and the card does not
+    /// open again.
+    #[test]
+    fn a_region_that_cannot_be_released_is_in_the_log() {
+        use crate::gp100_signed_gr::tests::{log_lines, take_stop, Files};
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, PCIE_16GB);
+        let lease = gpu.lease();
+        let retire = || {
+            log_lines();
+            let result = Files::good().with_running(|gr| super::retire_signed_gr(&lease, Some(gr)));
+            let log = log_lines();
+            let lines = ["STILL PROTECTED", "PMU was NOT STOPPED", "every later open of this card"];
+            (result, lines.map(|line| log.contains(line)), take_stop(gpu.pci))
+        };
+        assert_eq!(retire(), (Ok(()), [false; 3], 0));
+        // SAFETY: the fixture's own GPU, which `Drop` marks again.
+        unsafe { gpu::nv_rs_gpu_mark_removed(gpu.raw) };
+        assert_eq!(retire(), (Err(-19), [true; 3], 4));
+        assert_eq!(super::retire_signed_gr(&lease, None), Ok(()));
+    }
+
+    /// A GP100 whose PMU firmware must not run again is refused before its first register write,
+    /// whatever `gp100_signed_gr` says. Other GPUs start.
+    #[test]
+    fn a_stopped_gp100_is_not_started() {
+        use nv_rs_core::gpu::legacy_hal::chip::{profile_for_chip, ChipId};
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, PCIE_16GB);
+        let (lease, before) = (gpu.lease(), gpu.writes());
+        let refused = crate::gp100_signed_gr::tests::with_test_stop(gpu.pci, || {
+            super::boot_maxwell_pascal_pre_gsp(&lease, profile_for_chip(ChipId::Gp100), 1, true)
+        });
+        assert_eq!((refused, gpu.writes() - before), (Err(-5), 0));
     }
 
     /// The two writes are the address of the flush page and the 0 that takes it back.
@@ -7796,6 +8422,16 @@ mod pm_verify_tests {
         gpu: &GpuFixture,
         chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     ) -> impl FnMut(bool) -> (Option<u32>, u32, u32, bool, Vec<(u32, u32)>) {
+        silent_ina3221_with(gpu, chip, None)
+    }
+
+    /// The same while `signed_gr` holds the card.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn silent_ina3221_with(
+        gpu: &GpuFixture,
+        chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+        signed_gr: Option<crate::gp100_signed_gr::SignedGr>,
+    ) -> impl FnMut(bool) -> (Option<u32>, u32, u32, bool, Vec<(u32, u32)>) {
         unsafe extern "C" {
             fn fixture_mmio_halt_on_write(offset: u64, mask: u32);
             fn fixture_register_accesses() -> u32;
@@ -7819,12 +8455,37 @@ mod pm_verify_tests {
             // SAFETY: these read the fixture's own counters.
             let counters = || unsafe { (fixture_register_accesses(), fixture_mmio_writes()) };
             let before = counters();
-            let mw = super::poll_cpu_board_power(&lease, chip, &mut sensor, None, first)
+            let signed_gr = signed_gr.as_ref();
+            let mw = super::poll_cpu_board_power(&lease, chip, signed_gr, &mut sensor, None, first)
                 .map(|p| p.mw);
             let after = counters();
             let notes = crate::rmapi_engine::take_test_notes();
             (mw, after.0 - before.0, after.1 - before.1, sensor.is_some(), notes)
         }
+    }
+
+    /// The PMU's firmware may use the bus of the sensor, also when the CPU may write its port.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_signed_start_keeps_the_cpu_off_the_board_power_sensor() {
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        let gpu = GpuFixture::new(DevinitProgress::Fresh, 0);
+        let open_port = || {
+            // SAFETY: the fixture exclusively owns this test register map.
+            unsafe { fixture_mmio_set(INA3221_PORT.0, 0xff) };
+        };
+        crate::gp100_signed_gr::tests::Files::good().with_running(|signed_gr| {
+            let mut poll = silent_ina3221_with(&gpu, ChipId::Gp100, Some(signed_gr));
+            open_port();
+            for first in [true, false, false] {
+                assert_eq!(poll(first), (None, 0, 0, true, vec![]));
+            }
+        });
+        // Control: without it the same port is tried.
+        let mut poll = silent_ina3221(&gpu, ChipId::Gp100);
+        open_port();
+        assert_ne!(poll(false).2, 0);
     }
 
     #[cfg(not(nv_rs_edu_guest))]

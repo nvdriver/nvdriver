@@ -1,4 +1,5 @@
-"""Offline C-compile unit test for the AER recovery gate in nv_rs_gpu_owner_runtime_start()."""
+"""Offline C-compile unit test for the AER recovery gate in nv_rs_gpu_owner_runtime_start()
+and the signed-GR quiesce helper."""
 
 from __future__ import annotations
 
@@ -123,6 +124,7 @@ static bool restore_saw_started;
 static bool set_aer_on_power_get;
 static bool set_aer_on_runtime_lock;
 static bool set_aer_on_runtime_ready;
+static bool set_aer_on_clear;
 static bool pm_lost_latched;
 static bool set_aer_on_pm_lost_verify;
 static struct nv_rs_gpu_owner *aer_hook_owner;
@@ -140,6 +142,8 @@ static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bo
 struct device;
 static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return NULL; }
 static void nv_rs_hwmon_worker_stop(struct device *dev) { (void)dev; }
+#define dev_warn(dev, ...) ((void)(dev))
+static void msleep(unsigned int ms) { (void)ms; }
 
 static void mutex_lock(struct mutex *m)
 {
@@ -250,6 +254,57 @@ static void nv_rs_pci_power_put(struct nv_rs_pci *pci)
     power_put_calls++;
 }
 
+static int gp100_stopped;
+static int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci) { (void)pci; return gp100_stopped; }
+static int signed_gr_clear_calls;
+static int signed_gr_cancel_calls;
+static int signed_gr_active_polls;
+static int signed_gr_handoff_polls;
+static int signed_gr_handoff_done_calls;
+static bool signed_gr_live;
+static int runtime_stop_calls;
+static int handoff_polls_at_stop;
+static void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    signed_gr_cancel_calls++;
+}
+static bool nv_rs_pci_signed_gr_busy(struct nv_rs_pci *pci)
+{
+    bool active = false;
+    bool handoff = false;
+
+    (void)pci;
+    if (signed_gr_active_polls > 0) {
+        signed_gr_active_polls--;
+        active = signed_gr_active_polls > 0;
+    }
+    if (signed_gr_handoff_polls > 0) {
+        signed_gr_handoff_polls--;
+        handoff = signed_gr_handoff_polls > 0;
+    }
+    return active || handoff;
+}
+static void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *pci, bool ready)
+{
+    (void)pci;
+    signed_gr_handoff_done_calls++;
+    signed_gr_live = ready;
+}
+static bool nv_rs_pci_signed_gr_live(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    return signed_gr_live;
+}
+static void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    signed_gr_clear_calls++;
+    if (set_aer_on_clear && aer_hook_owner) {
+        set_aer_on_clear = false;
+        nv_rs_gpu_owner_set_aer_recovering(aer_hook_owner, true);
+    }
+}
 static bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci) { (void)pci; return false; }
 static bool nv_rs_pci_is_pm_resume_caller(struct nv_rs_pci *pci) { (void)pci; return false; }
 static bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *pci) { (void)pci; return false; }
@@ -264,6 +319,14 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
 {
     assert(owner->runtime_lock.locked);
     return true;
+}
+static int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+{
+    assert(!owner->runtime_lock.locked);
+    runtime_stop_calls++;
+    handoff_polls_at_stop = signed_gr_handoff_polls;
+    signed_gr_live = false;
+    return 0;
 }
 
 static int runtime_kthread_fn(void *data) { (void)data; return 0; }
@@ -318,6 +381,15 @@ static void reset_counters(void)
     set_aer_on_power_get = false;
     set_aer_on_runtime_lock = false;
     set_aer_on_runtime_ready = false;
+    set_aer_on_clear = false;
+    signed_gr_clear_calls = 0;
+    signed_gr_cancel_calls = 0;
+    signed_gr_active_polls = 0;
+    signed_gr_handoff_polls = 0;
+    signed_gr_handoff_done_calls = 0;
+    signed_gr_live = false;
+    runtime_stop_calls = 0;
+    handoff_polls_at_stop = -1;
     aer_hook_owner = NULL;
     for (int i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         nv_rs_runtime_owners[i] = NULL;
@@ -412,6 +484,7 @@ int main(void)
     assert(owner.worker_state == NV_RS_WORKER_STARTED);
     assert(owner.runtime_bar1_restoring == 0);
     assert(wake_restore_calls == 1);
+    assert(signed_gr_clear_calls >= 1);
 
     /* 5b. Concurrent starter seeing runtime_bar1_restoring > 0 waits outside
      *     runtime_lock until restoration completes before returning success. */
@@ -438,6 +511,84 @@ int main(void)
     assert(owner.worker_state == NV_RS_WORKER_STARTED && pci.aer_recovering);
     assert(!owner.runtime_lock.locked);
     assert(restore_calls == 0);
+    /* Reaching readiness ends any signed-start handoff tracked for this open. */
+    assert(signed_gr_handoff_done_calls == 1);
+
+    /* 7b. AER recovery starts before the fresh-start cancellation is cleared.
+     *     The clear must not erase that stop request: startup re-posts the
+     *     cancellation and returns -EAGAIN without spawning a worker. */
+    reset_counters();
+    test_gpu_id = 0x44u;
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    aer_hook_owner = &owner;
+    set_aer_on_clear = true;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EAGAIN);
+    assert(signed_gr_clear_calls == 1);
+    assert(signed_gr_cancel_calls == 1);
+    assert(pci.aer_recovering);
+    assert(owner.runtime_starting == 0);
+    assert(kthread_create_calls == 0);
+    assert(pci_get_calls == 1 && pci_put_calls == 1);
+    assert(power_get_calls == 1 && power_put_calls == 1);
+    assert(!owner.runtime_lock.locked);
+
+    /* 7c. Shutdown quiesce posts cancellation and waits for an active signed
+     *     start and its starter. Unrelated startup keeps the bounded stop: with
+     *     no signed-GR start it returns without waiting on runtime_starting. */
+    reset_counters();
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    signed_gr_active_polls = 4;
+    nv_rs_gpu_owner_quiesce_signed_gr(&owner);
+    assert(signed_gr_cancel_calls == 1);
+    assert(signed_gr_active_polls == 0);
+    assert(runtime_stop_calls == 0);
+    reset_counters();
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    owner.runtime_starting = 1;
+    nv_rs_gpu_owner_quiesce_signed_gr(&owner);
+    assert(signed_gr_cancel_calls == 1);
+    assert(owner.runtime_starting == 1);
+    assert(runtime_stop_calls == 0);
+
+    /* 7d. The firmware phase can return (active clear) while the starter still
+     *     holds runtime_lock and runtime_starting before runtime activation.
+     *     The handoff keeps quiesce waiting until activation completes. */
+    reset_counters();
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    owner.runtime_starting = 1;
+    signed_gr_active_polls = 0;
+    signed_gr_handoff_polls = 4;
+    nv_rs_gpu_owner_quiesce_signed_gr(&owner);
+    assert(signed_gr_cancel_calls == 1);
+    assert(signed_gr_handoff_polls == 0);
+    assert(owner.runtime_starting == 1);
+    assert(runtime_stop_calls == 0);
+
+    /* 7e. Quiesce keeps waiting across both phases when it observes the active
+     *     gate first and the handoff still open after the firmware returns. */
+    reset_counters();
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    signed_gr_active_polls = 2;
+    signed_gr_handoff_polls = 5;
+    nv_rs_gpu_owner_quiesce_signed_gr(&owner);
+    assert(signed_gr_active_polls == 0);
+    assert(signed_gr_handoff_polls == 0);
+    assert(runtime_stop_calls == 0);
+
+    /* 7f. A signed start that passed its last firmware check can still reach
+     *     runtime readiness after the bounded stop timed out. The live signed
+     *     session belongs to the parked worker, so quiesce retires it before
+     *     returning; after retirement the cancel is clear. */
+    reset_counters();
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    signed_gr_handoff_polls = 3;
+    signed_gr_live = true;
+    nv_rs_gpu_owner_quiesce_signed_gr(&owner);
+    assert(signed_gr_cancel_calls == 1);
+    assert(signed_gr_handoff_polls == 0);
+    assert(runtime_stop_calls == 1);
+    assert(handoff_polls_at_stop == 0);
+    assert(!signed_gr_live);
 
     /* 6. If AER starts during the unlocked PM-lost verification window, startup
      *    rechecks aer_recovering after reacquiring runtime_lock and returns -EAGAIN. */
@@ -492,6 +643,18 @@ int main(void)
         assert(pci_get_calls == 1 && pci_put_calls == 1);
         assert(power_get_calls == 1 && power_put_calls == 1);
     }
+    /* 9. A GP100 whose signed firmware must not run again is refused before
+     *    the runtime-PM reference, also while a session still runs on it. */
+    gp100_stopped = -EIO;
+    for (int started = 0; started < 2; started++) {
+        reset_counters();
+        owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci, .runtime_started = started };
+        assert(nv_rs_gpu_owner_runtime_start(&owner) == -EIO);
+        assert(pci_get_calls == 1 && pci_put_calls == 1);
+        assert(power_get_calls == 0 && power_put_calls == 0);
+        assert(kthread_create_calls == 0);
+        assert(!owner.runtime_lock.locked);
+    }
     return 0;
 }
 """
@@ -508,6 +671,7 @@ class AerRuntimeStartGateTests(unittest.TestCase):
             owner.function("bool nv_rs_gpu_owner_aer_recovering("),
             owner.function("int nv_rs_gpu_owner_runtime_start("),
             owner.function("const char *nv_rs_gpu_owner_worker_state("),
+            owner.function("void nv_rs_gpu_owner_quiesce_signed_gr("),
             CHECKS,
         ))
         with compiled_c_harness("aer_runtime_start_gate", src_text, ("-std=c11",)) as binary:
@@ -537,6 +701,7 @@ typedef int pci_ers_result_t;
 #define atomic_read(p) (*(p))
 #define completion_done(c) ((c)->done)
 #define msecs_to_jiffies(x) (x)
+#define jiffies_to_msecs(x) ((unsigned int)(x))
 #define dev_err(dev, fmt, ...) do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define dev_warn(dev, fmt, ...) ((void)0)
 #define dev_info(dev, fmt, ...) ((void)0)
@@ -589,6 +754,16 @@ static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = false
 static bool pci_dev_is_disconnected(struct pci_dev *pdev) { (void)pdev; return false; }
 static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) { return o ? o->pci : NULL; }
 static void nv_rs_pci_put(struct nv_rs_pci *p) { (void)p; }
+static int gp100_stopped;
+static int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci) { (void)pci; return gp100_stopped; }
+static int signed_gr_clear_calls;
+static void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    signed_gr_clear_calls++;
+}
+static void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *pci, bool ready)
+{ (void)pci; (void)ready; }
 static bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *o)
 { (void)o; if (!diagnostic_lock_available) return false; diagnostic_lock_available = false; return true; }
 static void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *o) { (void)o; diagnostic_lock_available = true; }
@@ -698,6 +873,7 @@ int main(void)
     assert(stop_ms == 10000 && !stop_saw_closed && !stop_saw_frozen);
     nv_rs_aer_resume(&pdev);
     assert(!owner.aer_recovering && !pci.removed && !drain_ok && restore_calls == 2);
+    assert(signed_gr_clear_calls == 1);
 
     /* Timeout closes access before returning, and late retirement cannot reopen it. */
     stop_result = false; diagnostic_lock_available = true;
