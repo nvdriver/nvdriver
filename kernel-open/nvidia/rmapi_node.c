@@ -17263,8 +17263,10 @@ static struct cdev nv_rs_rmapi_own_gpu_cdev;
 
 static int nv_rs_rmapi_own_gpu_nodes_init(void)
 {
-    /* The cdev does not need a device class; device nodes are created only when one exists
-     * (nv_rs_rmapi_node_gpu_add_desc), so a NULL class must not fail RMAPI initialization. */
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_CLASS_DEVICE)
+    if (!nv_rs_devnode_class())
+        return -ENOMEM;
+#endif
     return nv_rs_chrdev_add(&nv_rs_rmapi_own_gpu_cdev, &nv_rs_rmapi_gpu_operations, &nv_rs_rmapi_own_gpu_devno,
                             NV_RS_RMAPI_MAX_GPUS, NV_RS_RMAPI_MAX_GPUS, "nvidia-rs-gpu");
 }
@@ -17487,11 +17489,10 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
 #if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_CLASS_DEVICE)
     chardev = device_create(nv_rs_compat_class, desc->dev, nv_rs_rmapi_own_gpu_devno + (unsigned int)minor, NULL,
                             "nvidia-rs-rmapi-gpu%d", minor);
-    result = IS_ERR(chardev) ? (int)PTR_ERR(chardev) : 0;
 #else
-    (void)chardev;
-    result = 0;
+    chardev = NULL;
 #endif
+    result = IS_ERR(chardev) ? (int)PTR_ERR(chardev) : 0;
     if (result) {
         unsigned long flags;
         bool dropped_wb_ho = false;
