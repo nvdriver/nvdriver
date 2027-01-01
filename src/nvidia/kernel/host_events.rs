@@ -280,7 +280,9 @@ impl HostEvents {
         let raw = rd(pci, PMC_INTR_NONSTALL);
         let mask = self.mask.load(Ordering::Acquire);
         let p = raw & mask;
-        if p == 0 || raw == u32::MAX {
+        // A PRI fault word is a failed BAR0 read, not an interrupt: claim nothing (a stall is
+        // handled by the inner top half before this one, so nothing is lost by not claiming).
+        if p == 0 || raw == u32::MAX || is_pri_fault_word(raw) {
             return false;
         }
         let (mut got, mut stuck) = (0u32, 0u32);
@@ -288,7 +290,8 @@ impl HostEvents {
         if self.gr_bit < 32 && p & (1 << self.gr_bit) != 0 {
             let s = rd(pci, 0x40_0120);
             let ack = s & self.chip.gr_ack;
-            if ack != 0 && s != u32::MAX {
+            // A faulted status word is not a GR event: it goes to the stuck branch, never to the W1C write.
+            if ack != 0 && s != u32::MAX && !is_pri_fault_word(s) {
                 wr(pci, 0x40_0120, ack);
                 got |= 1;
             } else {
@@ -301,7 +304,8 @@ impl HostEvents {
             }
             let r = 0x10_4410 + 0x80 * i as u32;
             let s = rd(pci, r);
-            if s != u32::MAX && s & 2 != 0 {
+            // A faulted status word is not a CE event either: the stuck branch takes it.
+            if s != u32::MAX && s & 2 != 0 && !is_pri_fault_word(s) {
                 wr(pci, r, 2);
                 got |= 1 << (1 + i);
             } else {
