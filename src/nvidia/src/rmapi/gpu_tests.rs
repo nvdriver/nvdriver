@@ -5142,7 +5142,10 @@ fn gmc_gb202_and_ad102_engine_class_list_uses_active_profile_class_db() {
         };
 
         assert_eq!(query(1, 0, 0), (status::OK, gr0.len() as u32, Vec::new()));
-        assert_eq!(query(1, gr0.len() as u32, LIST), (status::OK, gr0.len() as u32, gr0.to_vec()));
+        assert_eq!(
+            query(1, gr0.len() as u32, LIST),
+            (status::OK, gr0.len() as u32, gr0.to_vec())
+        );
         assert_eq!(query(1, 1, LIST), (status::INVALID_PARAM_STRUCT, 1, std::vec![gr0[0]]));
         assert_eq!(query(0x22, 0, 0), (status::OK, 6, Vec::new()));
         assert_eq!(query(0x22, 6, LIST), (status::OK, 6, sw.to_vec()));

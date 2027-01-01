@@ -22266,8 +22266,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext3::CMD_GPU_0124
                 if gpu.arch()[0] < 0x160
                     || gpu.tu102_class_engine(get(params, 0), |row| {
-                        self.engine
-                            .gsp_class_engine_kept(entry.gpu_id, super::abi::Abi::R580, row)
+                        self.engine.gsp_class_engine_kept(entry.gpu_id, super::abi::Abi::R580, row)
                     }) =>
             {
                 // A kernel caller can send a count without a list here: the reply is the count.
