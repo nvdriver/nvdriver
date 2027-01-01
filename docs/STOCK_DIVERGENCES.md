@@ -887,7 +887,7 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/kernel/gv100_objbus_load.rs` (`load_objbif`, comment `stock divergence SD-5211b`).
 - **Status:** open.
 
-### SD-5500: a GV100's HBM2 clock can be raised above the factory clock (`v100_hbm_ndiv`)
+### SD-5492: a GV100's HBM2 clock can be raised above the factory clock (`v100_hbm_ndiv`)
 
 - **Stock:** 580.178.04 leaves the HBM2 PLL of a GV100 at the clock the VBIOS set, 877.5 MHz (NDIV 65, 27 MHz / 2)
   on a Tesla V100 PCIe 16 GB (`0x1db4`) and SXM2 board (the 877 MHz, 900 GB/s of NVIDIA's datasheet), and we know

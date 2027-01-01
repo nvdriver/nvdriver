@@ -2,7 +2,7 @@
 //!
 //! Raises GV100 HBM2 memory clock from NVIDIA's driver-locked 877.5 MHz (`NDIV = 65`), when
 //! `v100_hbm_ndiv` asks for it (default `0`: no write) and DRAM ECC is on, up to 1107.0 MHz
-//! (`NDIV = 82`, +26% bandwidth; stock divergence SD-5500) via a single write to the write-only multicast HBM PLL coefficient register `0x98BC98`,
+//! (`NDIV = 82`, +26% bandwidth; stock divergence SD-5492) via a single write to the write-only multicast HBM PLL coefficient register `0x98BC98`,
 //! with full `PMC_BOOT_0` canary, PRI-ring read-guard, lock polling on every FBPA partition
 //! the FBIO floorsweep fuse leaves enabled (16 on a Tesla V100, 12 on a three-stack
 //! CMP 100-210), readback verification, and automatic rollback on failure.
@@ -64,7 +64,7 @@ pub const MAX_SAFE_NDIV: u8 = 82;
 /// register the attach step and `GpuFacts::ecc_control_register` read for `ecc.mode.current`.
 pub const FBPA_ECC_CONTROL: u32 = 0x009a_050c;
 
-/// A raise above the baseline is made only with DRAM ECC on (stock divergence SD-5500). The
+/// A raise above the baseline is made only with DRAM ECC on (stock divergence SD-5492). The
 /// backoff acts on the FBPA SEC/DED counters; with ECC off they see no error, and a word read
 /// wrong at a too-fast clock reaches the program unnoticed. A failed read refuses as well.
 pub const fn dram_ecc_guards_raise(ecc_control: u32) -> bool {
@@ -1106,7 +1106,7 @@ pub enum HbmOutcome {
     /// The PMU did not confirm the precharge time before the start; clock untouched, and
     /// writes stay inhibited.
     PrechargeUnconfirmed = 10,
-    /// DRAM ECC is off, so no raise is made in this bring-up (stock divergence SD-5500).
+    /// DRAM ECC is off, so no raise is made in this bring-up (stock divergence SD-5492).
     /// Lowering the clock still works.
     EccOff = 11,
 }
@@ -1268,7 +1268,7 @@ impl HbmSession {
     /// The baseline that the teardown writes back is capped at the same floor: a surveyed
     /// clock above it is a raise that an earlier load did not undo (its restore failed and the
     /// module was unloaded, or it stopped without a teardown), and writing that back would
-    /// leave the card raised after this unload too (stock divergence SD-5500).
+    /// leave the card raised after this unload too (stock divergence SD-5492).
     pub fn set_backoff_device_id(&mut self, device_id: Option<u16>) {
         const TESLA_V100S_PCIE_32GB: u16 = 0x1df6;
         self.backoff_floor_limit = if device_id == Some(TESLA_V100S_PCIE_32GB) {
@@ -1287,7 +1287,7 @@ impl HbmSession {
 
     /// Refuses every target above the baseline for the rest of this bring-up because DRAM ECC
     /// is off ([`dram_ecc_guards_raise`]): without ECC the FBPA counters see no error, so the
-    /// backoff could not notice an unstable clock (stock divergence SD-5500). A request to
+    /// backoff could not notice an unstable clock (stock divergence SD-5492). A request to
     /// lower the clock, or `v100_hbm_ndiv = 0`, still goes through.
     pub const fn refuse_raises_without_ecc(&mut self) {
         self.raises_refused = true;
@@ -1763,7 +1763,7 @@ pub const QUIESCE_ABORT_LOG_INTERVAL_TICKS: u32 = 10;
 const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) -> u8 {
     let baseline_ndiv = session.baseline_or_stock_ndiv();
     let target = user_target_ndiv(requested_ndiv, baseline_ndiv);
-    // Without DRAM ECC nothing above the baseline (stock divergence SD-5500).
+    // Without DRAM ECC nothing above the baseline (stock divergence SD-5492).
     if session.raises_refused && target > baseline_ndiv {
         baseline_ndiv
     } else {
@@ -5747,7 +5747,7 @@ pub(crate) mod tests {
     }
 
     /// A Tesla V100 PCIe 16 GB (`0x1db4`) found at a raise an earlier load did not undo: the
-    /// teardown goes back to the factory 877.5 MHz, not to the raise (stock divergence SD-5500).
+    /// teardown goes back to the factory 877.5 MHz, not to the raise (stock divergence SD-5492).
     /// A V100S keeps its 1107 MHz factory clock, and a coefficient with other dividers is left
     /// as it was read.
     #[test]
@@ -5770,7 +5770,7 @@ pub(crate) mod tests {
     }
 
     /// No raise without DRAM ECC: the start asks for none, a later sysfs raise is refused, and
-    /// lowering the clock still works (stock divergence SD-5500).
+    /// lowering the clock still works (stock divergence SD-5492).
     #[test]
     fn without_dram_ecc_the_clock_is_not_raised_but_can_be_lowered() {
         assert!(dram_ecc_guards_raise(1));

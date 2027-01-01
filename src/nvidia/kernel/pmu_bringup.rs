@@ -6119,7 +6119,7 @@ fn runtime_hbm_startup(
     let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
     let retained = registers.retained_gv100_hbm();
     let may_change_clock = goes_on && precharged;
-    // Stock divergence SD-5500: no raise without DRAM ECC. Read once per bring-up; the ECC
+    // Stock divergence SD-5492: no raise without DRAM ECC. Read once per bring-up; the ECC
     // mode only changes with a reset.
     let ecc_guards_raise = nv_rs_core::gpu::hbm_clock::dram_ecc_guards_raise(
         RegisterIo::read32(registers, nv_rs_core::gpu::hbm_clock::FBPA_ECC_CONTROL)

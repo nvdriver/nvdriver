@@ -337,7 +337,7 @@ fn backoff_after_failed_close_respects_retained_and_surveyed_clocks() {
                 } else {
                     assert_eq!(session.current_khz, legacy_khz, "{device_id:?}, {requested}, {reason:?}");
                     // `0` goes to the board's factory clock, not back to the stranded raise, and the
-                    // teardown leaves that clock too (stock divergence SD-5500).
+                    // teardown leaves that clock too (stock divergence SD-5492).
                     step.record_user_write(0, &mut session);
                     step.poll_and_apply(&mut session, &mut regs, true, |_| {});
                     assert_eq!(session.current_khz, 877_500);
@@ -401,7 +401,7 @@ fn a_retained_clock_needs_admission_and_a_slot_before_any_restore() {
 }
 
 /// With DRAM ECC off (`0x9a050c` bit 0 clear, or the read fails) the start writes no raise and
-/// says why; the saved clock of an earlier failed close is still restored (stock divergence SD-5500).
+/// says why; the saved clock of an earlier failed close is still restored (stock divergence SD-5492).
 #[test]
 fn without_dram_ecc_the_start_makes_no_raise_but_restores_a_saved_clock() {
     let ecc_off = HbmOutcome::EccOff as u32;
