@@ -10890,12 +10890,12 @@ fn refresh_live_pcie_link_caps(
         // rejects null and `v` is a live local.
         (unsafe { nv_rs_pci_read32(pci, u64::from(off), &mut v) } == 0).then_some(v)
     });
-    // GP104: the GPU's own link words from the BAR0 `NV_PCFG` mirror, as stock's pre-GSP RM reads them
+    // GP100 and GP104: the GPU's own link words from the BAR0 `NV_PCFG` mirror, as stock's pre-GSP RM reads them
     // (`LinkCaps::with_pcfg_mirror`). A guest's config space need not show the card's live link, and without
     // a reading the bus-info replies fall back to a fixed Gen3 x16. Other pre-GSP chips keep config space
     // (stock divergence SD-5487b).
     let [architecture, implementation, _] = facts.arch();
-    if (architecture, implementation) == (0x130, 4) {
+    if nv_rs_core::gpu::cpu_rm_info::LinkCaps::reads_pcfg_mirror(architecture, implementation) {
         caps = caps.with_pcfg_mirror(|off| {
             let mut v = 0u32;
             // SAFETY: as for `gen_regs` above: `pci` is null or live, the accessor rejects null, `v` is a live

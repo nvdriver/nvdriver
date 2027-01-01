@@ -7439,22 +7439,22 @@ Existing entries keep their original numbers.
   (`stock divergence SD-5487`); the hwmon P-state in `update_live_telemetry`, `src/nvidia/kernel/rmapi_node.rs`.
 - **Status:** open.
 
-### SD-5487b: pre-GSP chips other than GP104 read the GPU's link registers from PCI config space
+### SD-5487b: pre-GSP chips other than GP100 and GP104 read the GPU's link registers from PCI config space
 
 - **Stock:** 580.178.04 pre-GSP RM reads the GPU's own Link Capabilities and Link Control/Status for
   `NV2080_CTRL_CMD_BUS_GET_INFO(_V2)` with `GPU_BUS_CFG_RD32` (`kbifGetGpuLinkCapabilities`,
   `kbifGetGpuLinkControlStatus`, `kernel_bif.c`), which on GM107 and later is `gpuReadBusConfigReg_GM107`
   (`kern_gpu_gm107.c`): a BAR0 read of the `NV_PCFG` mirror at `0x88000 + offset` (`0x88084`, `0x88088`).
-- **nvdriver:** GP104 reads those two words from the BAR0 mirror (`LinkCaps::with_pcfg_mirror`) and keeps the config-space
-  words only when a mirror word is unusable (PRI error, all ones, no speed or width). Every other pre-GSP chip reads them
-  with Linux config cycles (`nv_rs_ga10x_link_caps`). With no usable reading at all, the replies fall back to a fixed
-  Gen3 x16 (`0x1103_0100`) as before.
-- **Why:** The GP104 change came with a P4 hardware check; the other chips keep the path they were validated on. On
-  bare metal the two sources hold the same link.
+- **nvdriver:** GP100 and GP104 read those two words from the BAR0 mirror (`LinkCaps::with_pcfg_mirror`, chosen by
+  `LinkCaps::reads_pcfg_mirror`) and keep the config-space words only when a mirror word is unusable (PRI error, all
+  ones, no speed or width). Every other pre-GSP chip reads them with Linux config cycles (`nv_rs_ga10x_link_caps`). With
+  no usable reading at all, the replies fall back to a fixed Gen3 x16 (`0x1103_0100`) as before.
+- **Why:** GP104 came with a Tesla P4 hardware check, GP100 with a Tesla P100 one in a VFIO guest; the other chips keep
+  the path they were validated on. On bare metal the two sources hold the same link.
 - **Stock's likely reason:** Guess: the mirror needs no OS config access and works the same in a guest.
 - **Suspect it when:** `nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current` on a pre-GSP card other
-  than GP104 differs from `lspci -vvv` LnkSta read on the host, typically in a VM guest, or shows Gen3 x16 on a link that
-  is not.
+  than GP100 and GP104 differs from `lspci -vvv` LnkSta read on the host, typically in a VM guest, or shows Gen3 x16 on
+  a link that is not.
 - **Code:** `refresh_live_pcie_link_caps` in `src/nvidia/kernel/rmapi_node.rs` (`stock divergence SD-5487b`);
-  `LinkCaps::with_pcfg_mirror` in `src/nvidia/src/gpu/cpu_rm_info.rs`.
+  `LinkCaps::with_pcfg_mirror` and `LinkCaps::reads_pcfg_mirror` in `src/nvidia/src/gpu/cpu_rm_info.rs`.
 - **Status:** open.
