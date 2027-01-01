@@ -3876,7 +3876,7 @@ static void nv_rs_wb_ho_note_gpu_change(bool is_gsp, int delta)
     }
 }
 
-static unsigned long nv_rs_ho_shrinker_count(struct shrinker *s, struct shrink_control *sc)
+static __maybe_unused unsigned long nv_rs_ho_shrinker_count(struct shrinker *s, struct shrink_control *sc)
 {
     struct nv_rs_ho_pool *pool = nv_rs_ho_pool_from_shrinker(s);
     s64 total;
@@ -3898,7 +3898,7 @@ static unsigned long nv_rs_ho_shrinker_count(struct shrinker *s, struct shrink_c
     return (unsigned long)total;
 }
 
-static unsigned long nv_rs_ho_shrinker_scan(struct shrinker *s, struct shrink_control *sc)
+static __maybe_unused unsigned long nv_rs_ho_shrinker_scan(struct shrinker *s, struct shrink_control *sc)
 {
     struct nv_rs_ho_pool *pool = nv_rs_ho_pool_from_shrinker(s);
     LIST_HEAD(reclaim);
@@ -3958,6 +3958,7 @@ static void nv_rs_ho_pool_init(struct nv_rs_ho_pool *pool)
     }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_SHRINKER)
     pool->shrinker = shrinker_alloc(0, "%s", pool->cfg->name);
     if (pool->shrinker) {
         pool->shrinker->count_objects = nv_rs_ho_shrinker_count;
@@ -3971,6 +3972,11 @@ static void nv_rs_ho_pool_init(struct nv_rs_ho_pool *pool)
         pr_warn("nvidia_rs: failed to allocate %s pool shrinker; leaving pool disabled\n",
                 pool->cfg->label);
     }
+#else
+    /* shrinker_alloc/register/free are EXPORT_SYMBOL_GPL on Linux 6.7+; leave the
+     * optional high-order page pool disabled in non-GPL builds. */
+    pool->shrinker = NULL;
+#endif
 #else
     {
         int shrinker_rc;
@@ -4008,10 +4014,14 @@ static void nv_rs_ho_pool_exit(struct nv_rs_ho_pool *pool)
         return;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_SHRINKER)
     if (pool->shrinker) {
         shrinker_free(pool->shrinker);
         pool->shrinker = NULL;
     }
+#else
+    pool->shrinker = NULL;
+#endif
 #else
     if (pool->shrinker_registered) {
         unregister_shrinker(&pool->shrinker);
@@ -13562,16 +13572,25 @@ size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
     char cand[32];
     size_t found_len = 0;
     bool ambiguous = false;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) || NV_RS_RHEL_RELEASE_GE(9, 8)
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) || NV_RS_RHEL_RELEASE_GE(9, 8)) && \
+    (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_VMA_ITER))
     VMA_ITERATOR(vmi, mm, 0);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) || NV_RS_RHEL_RELEASE_GE(9, 8)
+    unsigned long vma_addr = 0;
 #endif
 
     if (!mm || !out || out_cap < 8)
         return 0;
 
     mmap_read_lock(mm);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) || NV_RS_RHEL_RELEASE_GE(9, 8)
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) || NV_RS_RHEL_RELEASE_GE(9, 8)) && \
+    (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_VMA_ITER))
     for_each_vma(vmi, vma) {
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) || NV_RS_RHEL_RELEASE_GE(9, 8)
+    /* Avoid EXPORT_SYMBOL_GPL mas_find() behind for_each_vma() on Linux 6.6+. */
+    for (vma = find_vma(mm, 0); vma;
+         vma = (vma->vm_end > vma_addr) ? find_vma(mm, vma->vm_end) : NULL) {
+        vma_addr = vma->vm_start;
 #else
     for (vma = mm->mmap; vma; vma = vma->vm_next) {
 #endif

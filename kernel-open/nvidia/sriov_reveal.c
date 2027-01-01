@@ -302,7 +302,8 @@ void nv_rs_sriov_maybe_unhide_msix(struct pci_dev *pdev)
 
 #if defined(CONFIG_PCI_IOV) && defined(CONFIG_DYNAMIC_FTRACE_WITH_REGS) && \
     defined(CONFIG_HAVE_DYNAMIC_FTRACE_WITH_ARGS) && defined(CONFIG_X86_64) && \
-    defined(NV_RS_SRIOV_HAVE_FTRACE_SET_IP)
+    defined(NV_RS_SRIOV_HAVE_FTRACE_SET_IP) && \
+    (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_FTRACE))
 
 static notrace bool nv_rs_ftrace_regs_ready(struct ftrace_regs *fregs)
 {
