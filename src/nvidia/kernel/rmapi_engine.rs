@@ -15225,21 +15225,30 @@ impl LiveEngine {
     /// `false` means an old fault may still be pending, so the caller keeps `instance` out
     /// of `free_blocks` instead of releasing it for reuse.
     fn drop_pascal_mmu_faults_of(&self, instance: u64) -> bool {
-        self.with_pascal_mmu_fault_units_exclusive(|| {
-            self.drop_pascal_mmu_faults_of_exclusive(instance);
-        })
-        .is_some()
+        self.with_pascal_mmu_fault_units_exclusive(|| self.drop_pascal_mmu_faults_of_exclusive(instance))
+            .unwrap_or(false)
     }
 
     /// [`Self::drop_pascal_mmu_faults_of`] with the live interrupt pass already excluded:
-    /// acknowledges only the units read here whose record names `instance`.
-    fn drop_pascal_mmu_faults_of_exclusive(&self, instance: u64) {
-        let units = self.read_pri_register(0x259c).unwrap_or(0);
+    /// acknowledges only the units read here whose record names `instance`. `false` when the
+    /// cleanup is not confirmed: the units word or the instance word of a pending unit did not
+    /// read, or the acknowledgement failed, so a pending unit may still name `instance`.
+    fn drop_pascal_mmu_faults_of_exclusive(&self, instance: u64) -> bool {
+        let Some(units) = self.read_pri_register(0x259c) else {
+            return false;
+        };
+        let mut confirmed = true;
         let own = (0..32u32).filter(|&unit| {
-            units & (1 << unit) != 0
-                && self
-                    .read_pri_register(0x2800 + unit * 0x10)
-                    .is_some_and(|inst| u64::from(inst & 0x0fff_ffff) << 12 == instance)
+            if units & (1 << unit) == 0 {
+                return false;
+            }
+            match self.read_pri_register(0x2800 + unit * 0x10) {
+                Some(inst) => u64::from(inst & 0x0fff_ffff) << 12 == instance,
+                None => {
+                    confirmed = false;
+                    false
+                }
+            }
         });
         let own = own.fold(0, |mask, unit| {
             for word in [8, 4, 0xc] {
@@ -15249,9 +15258,10 @@ impl LiveEngine {
             }
             mask | 1 << unit
         });
-        if own != 0 {
-            let _ = self.write_pascal_register(0x259c, own);
+        if own != 0 && self.write_pascal_register(0x259c, own).is_err() {
+            confirmed = false;
         }
+        confirmed
     }
 
     /// Returns `true` while the threaded live PCI IRQ handler actively owns GV100
@@ -15871,7 +15881,7 @@ impl LiveEngine {
                 .with_pascal_mmu_fault_units_exclusive(|| {
                     if self.queue_pascal_mmu_faults_exclusive() != 0 {
                         // The queue is full.
-                        self.drop_pascal_mmu_faults_of_exclusive(instance);
+                        let _ = self.drop_pascal_mmu_faults_of_exclusive(instance);
                     }
                 })
                 .is_none()
@@ -28342,6 +28352,32 @@ mod tests {
         irq.armed.store(false, Ordering::Release);
         irq.pci.store(core::ptr::null_mut(), Ordering::Release);
         eng.clear_and_free();
+    }
+
+    /// The drop of a freed block's Pascal MMU faults is confirmed only when every word it needs
+    /// read: an unreadable units word or instance word of a pending unit leaves the block reserved.
+    #[test]
+    fn an_unreadable_pascal_fault_unit_keeps_the_freed_block_reserved() {
+        const INST: u64 = 0x1_2345 << 12;
+        let mock = MockPraminGuard::install();
+        let eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        // Unit 3 names the block: its fault is dropped and the cleanup is confirmed.
+        assert!(eng.drop_pascal_mmu_faults_of(INST));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        mock.with(|m| m.reg_writes.clear());
+        // The units word does not read.
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, 0xbadf_1100);
+        });
+        assert!(!eng.drop_pascal_mmu_faults_of(INST));
+        assert!(mock_writes_to(0x259c).is_empty());
+        // The instance word of the pending unit does not read.
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, 1 << 3);
+            m.plain_regs.insert(0x2830, 0xbadf_1100);
+        });
+        assert!(!eng.drop_pascal_mmu_faults_of(INST));
+        assert!(mock_writes_to(0x259c).is_empty());
     }
 
     /// Volta's MMU faults do not come through the Pascal records, so a channel start on Volta
