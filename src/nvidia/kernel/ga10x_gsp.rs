@@ -2326,7 +2326,8 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn request_erot_grant_with_timeout(&self, timeout_us: u64) -> Result<(), i32> {
-        if self.boot_id.arch_family() != Some(nv_rs_core::gpu::chip_arch::ArchFamily::Ada) {
+        // Stock wires the grant only for AD102/AD103/AD104/AD106/AD107 (`g_kernel_bif_nvoc.c:996`); other chips skip it.
+        if !fw::ad10x_erot_grant_wired(self.boot_id.chip_id) {
             return Ok(());
         }
         let outcome = fw::request_ad10x_erot_grant(
@@ -11611,6 +11612,15 @@ fn ad10x_erot_grant_gates_on_ada_and_fails_closed() {
 
     // Non-Ada (GA102): must not touch 0x1400 even if VALID=1, ALLOW=0.
     gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1720_00a1, 0x1720_00a1);
+    gsp.wr(EROT, 0x0c);
+    // SAFETY: resets the test register access log.
+    unsafe { fixture_access_reset() };
+    assert_eq!(gsp.request_erot_grant_with_timeout(100), Ok(()));
+    // SAFETY: reads the test register access log count.
+    assert_eq!(unsafe { fixture_access_count() }, 0);
+
+    // Ada outside the stock-wired set (AD105, 0x1950_00a1) with VALID=1, ALLOW=0: must not touch 0x1400.
+    gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1950_00a1, 0x1950_00a1);
     gsp.wr(EROT, 0x0c);
     // SAFETY: resets the test register access log.
     unsafe { fixture_access_reset() };

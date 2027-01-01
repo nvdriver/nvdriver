@@ -1845,6 +1845,12 @@ pub const EROT_GRANT_ALLOW: u32 = 1 << 5;
 /// Stock `gpuTimeoutCondWait` default timeout (4 s) used by `kbifPreOsGlobalErotGrantRequest_AD102`.
 pub const EROT_GRANT_TIMEOUT_US: u64 = 4_000_000;
 
+/// Whether stock RM wires the eRoT grant request for this `PMC_BOOT_42` chip id (`g_kernel_bif_nvoc.c:996`):
+/// AD102 (`0x192`), AD103 (`0x193`), AD104 (`0x194`), AD106 (`0x196`) and AD107 (`0x197`). AD105 and other chips are not.
+pub const fn ad10x_erot_grant_wired(chip_id: u32) -> bool {
+    matches!(chip_id, 0x192 | 0x193 | 0x194 | 0x196 | 0x197)
+}
+
 /// Outcome of `kbifPreOsGlobalErotGrantRequest_AD102` (`NV_PBUS_SW_GLOBAL_EROT_GRANT`, `0x1400`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErotGrantOutcome {
@@ -7417,6 +7423,17 @@ mod tests {
             |cond| cond(),
         );
         assert_eq!(res, Err(ErotGrantError::PriFault(u32::MAX)));
+    }
+
+    #[test]
+    fn ad10x_erot_grant_wired_chips_are_the_stock_ad102_set() {
+        for chip_id in [0x192, 0x193, 0x194, 0x196, 0x197] {
+            assert!(ad10x_erot_grant_wired(chip_id), "{chip_id:#x}");
+        }
+        // AD105 and the other chips are not wired in stock `g_kernel_bif_nvoc.c:996`.
+        for chip_id in [0x195, 0x198, 0x172, 0x177, 0x1a0] {
+            assert!(!ad10x_erot_grant_wired(chip_id), "{chip_id:#x}");
+        }
     }
 
     #[test]
