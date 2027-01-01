@@ -116,6 +116,44 @@ pub const fn resolve_auto_open_loop_gpc_ndiv(vbios_boost_ndiv: Option<u16>) -> u
     }
 }
 
+/// The GPC NDIV that a request above [`AUTO_OPEN_LOOP_MAX_GPC_NDIV`] (`1290 MHz`) may have while the
+/// driver picks the rail without the V/F curve of this die ([`CardRail`]): not above the boost clock of
+/// the card's own VBIOS (`VPSTATE`, `vbios_boost_mhz`), rounded down to a whole NDIV, and never below
+/// `1290 MHz`. Without a VBIOS boost clock it is `1290 MHz`. `curve`: the rail comes from the curve of
+/// the die, or `v100_p0_volt_uv` fixes it; the request then passes unchanged, as does one up to
+/// `1290 MHz` (stock divergence SD-5479).
+///
+/// Without the curve the rail comes from constants made on V100-SXM2 boards, whose VBIOS boost is
+/// `1530 MHz`, so this changes nothing there. A Tesla V100 PCIe VBIOS boosts to `1380 MHz` and asks
+/// up to `937.5 mV` at `1425 MHz` for its slowest die where the constants give `837.5 mV`: above its
+/// boost clock only the curve of the die shows that the rail is within the card's voltage table.
+#[inline]
+pub const fn cap_without_card_curve(
+    requested: u16,
+    curve: bool,
+    vbios_boost_mhz: Option<u32>,
+) -> u16 {
+    if curve || requested <= AUTO_OPEN_LOOP_MAX_GPC_NDIV {
+        return requested;
+    }
+    let limit = match vbios_boost_mhz {
+        Some(mhz) => {
+            let ndiv = clamp_gpc_ndiv(mhz.saturating_mul(2) / 15);
+            if ndiv < AUTO_OPEN_LOOP_MAX_GPC_NDIV {
+                AUTO_OPEN_LOOP_MAX_GPC_NDIV
+            } else {
+                ndiv
+            }
+        }
+        None => AUTO_OPEN_LOOP_MAX_GPC_NDIV,
+    };
+    if requested > limit {
+        limit
+    } else {
+        requested
+    }
+}
+
 /// Clamps a raw NDIV value into `[MIN_IDLE_GPC_NDIV, MAX_SAFE_GPC_NDIV]` (`135.0..=1530.0 MHz`).
 #[inline]
 const fn clamp_gpc_ndiv(ndiv: u32) -> u16 {
@@ -5703,6 +5741,44 @@ mod tests {
         assert_eq!(resolve_auto_open_loop_gpc_ndiv(None), 172);
         // A lower VBIOS boost clock is preserved unchanged.
         assert_eq!(resolve_auto_open_loop_gpc_ndiv(Some(160)), 160);
+    }
+
+    #[test]
+    fn without_the_curve_of_the_die_a_request_stays_at_the_vbios_boost_clock() {
+        const PCIE: Option<u32> = Some(1_380);
+        const SXM2: Option<u32> = Some(1_530);
+        // Tesla V100 PCIe (10de:1db4/1db6): 190 (1425 MHz) and 204 (1530 MHz) run at 184 (1380 MHz).
+        assert_eq!(cap_without_card_curve(190, false, PCIE), 184);
+        assert_eq!(cap_without_card_curve(204, false, PCIE), 184);
+        assert_eq!(
+            ndiv_to_khz(cap_without_card_curve(204, false, PCIE)),
+            1_380_000
+        );
+        assert_eq!(cap_without_card_curve(184, false, PCIE), 184);
+        assert_eq!(cap_without_card_curve(180, false, PCIE), 180);
+        // With the curve of the die the request is left to the rail checks (SD-5031).
+        assert_eq!(cap_without_card_curve(190, true, PCIE), 190);
+        assert_eq!(cap_without_card_curve(204, true, PCIE), 204);
+        // V100-SXM2: its VBIOS boost is the highest clock the driver writes, so nothing changes.
+        assert_eq!(cap_without_card_curve(190, false, SXM2), 190);
+        assert_eq!(cap_without_card_curve(204, false, SXM2), 204);
+        // Up to 1290 MHz, and 0 (leave the clock), nothing changes, also for a low boost clock.
+        for requested in [0, MIN_SAFE_GPC_NDIV, 160, AUTO_OPEN_LOOP_MAX_GPC_NDIV] {
+            assert_eq!(cap_without_card_curve(requested, false, PCIE), requested);
+            assert_eq!(
+                cap_without_card_curve(requested, false, Some(1_000)),
+                requested
+            );
+            assert_eq!(cap_without_card_curve(requested, false, None), requested);
+        }
+        // A boost clock below 1290 MHz does not take a request below it; one between two NDIVs rounds down;
+        // one above 1530 MHz does not lift the limit; no boost clock gives 1290 MHz.
+        assert_eq!(cap_without_card_curve(190, false, Some(1_000)), 172);
+        assert_eq!(cap_without_card_curve(204, false, Some(1_455)), 194);
+        assert_eq!(cap_without_card_curve(204, false, Some(1_387)), 184);
+        assert_eq!(cap_without_card_curve(204, false, Some(2_000)), 204);
+        assert_eq!(cap_without_card_curve(204, false, None), 172);
+        assert_eq!(cap_without_card_curve(204, false, Some(u32::MAX)), 204);
     }
 
     #[test]

@@ -806,7 +806,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** for a GPC clock above 1290 MHz the rail is the higher of the constants of SD-200 and the curve of the
   card plus 43.75 mV. The CPU evaluates the curve of the GPC domain, at its worst temperature from 0 to 81 C. It
   counts only if the PMU gave the fuse of this die (not blank), the value is in the range of the VBIOS and
-  `v100_p0_volt_uv` is not set; else voltage and clocks are those of every card. A clock that the rail or the ceiling
+  `v100_p0_volt_uv` is not set; else voltage and clocks are those of every card, and without a set
+  `v100_p0_volt_uv` the clock is not above the boost clock of the VBIOS (SD-5479). A clock that the rail or the ceiling
   (the VBIOS maximum, 1,050 mV) does not carry runs lower, by this rule never below 1290 MHz. Up to 1290 MHz the
   curve changes nothing, also where it asks for more than the rail. At the start the rail goes up in two steps,
   because the PMU reads the fuse only after it got the power groups.
@@ -823,6 +824,37 @@ Existing entries keep their original numbers.
 - **Status:** open. Commit `5b281e75a` ran at 1380 MHz on a Tesla V100 PCIe (fuse 1959) and a Quadro GV100 (fuse
   1885), both with the rail that the curve gives, 825 mV. No higher clock ran, no later commit ran, and no card ran the
   check of the settled rail on a board whose PWM the CPU writes.
+
+### SD-5479: a GV100 GPC clock above the VBIOS boost clock is opt-in and needs the curve of the die
+
+- **Stock:** 580.178.04 keeps the GPC clock inside the P0 range of the VBIOS, whose top is the boost entry of
+  `VPSTATE` (table `0x38`, parsed by `extract_vbios_vf_profile`): 1380 MHz on a Tesla V100 PCIe 16/32 GB
+  (`10de:1db4`/`1db6`), 1530 MHz on a V100-SXM2, the boost clocks of NVIDIA's data sheets for these boards. This is
+  read from the tables and the data sheets; no stock function was traced for it in this change.
+- **nvdriver:** by default (`v100_p0_gpc_ndiv=511`) the GPC clock stays at or below 1290 MHz, below stock's boost on
+  every V100. An explicit `v100_p0_gpc_ndiv` (or its map, or an `nvidia-smi -lgc` floor) above 172 may go above the
+  VBIOS boost clock, up to 1530 MHz (204), but only while the rail comes from the V/F curve of this die (SD-5031) or
+  from `v100_p0_volt_uv`. Without either, the request runs at the VBIOS boost clock, rounded down to a whole NDIV and
+  not below 1290 MHz (1290 MHz if the VBIOS gives none): 1380 MHz (184) on a V100 PCIe, unchanged on a V100-SXM2. The
+  start asks for at most that clock, because the curve is read later in the start; the runtime tick raises the clock
+  once the curve is in use. `dmesg` names the request, the clock it runs at and the VBIOS boost clock in the `GV100
+  GPC voltage ... V/F curve of this card is not used` line, once for each request. The parameter reads back what
+  was asked. The unload restores the clocks and the rail from before the start (`restore_gv100_p0`), as for every
+  boost.
+- **Why:** without the curve the rail comes from the constants of SD-200, which were made on V100-SXM2 boards that
+  boost to 1530 MHz. By the VBIOS of a V100 PCIe its slowest die needs 937.5 mV at 1425 MHz, where the constants give
+  837.5 mV. Above the card's own boost clock only the curve of the die shows that the rail is within the card's voltage
+  table. A V100 PCIe with an INA3221 gets the curve only with `v100_pmu_power=1`, because the PMU reads the speed fuse
+  only after it got the power groups.
+- **Stock's likely reason:** the boost clock is the highest clock that NVIDIA qualified for the board's power and
+  cooling (250 W, passive, on the PCIe card). This is a guess.
+- **Suspect it when:** a V100 PCIe with `v100_p0_gpc_ndiv=190` or `204` runs at 1380 MHz and `dmesg` has the line
+  above; or, with the curve in use, a clock above the VBIOS boost gives wrong results, Xid 13/31 or SM ECC errors, or
+  more power or heat than the board is made for. `v100_p0_gpc_ndiv=511` is the stock-safe setting.
+- **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`cap_without_card_curve`), `src/nvidia/kernel/pmu_bringup.rs`
+  (`compute_startup_gpc_and_volt` and the runtime retune), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_pmu_power_log`
+  stage 28); comment `stock divergence SD-5479`.
+- **Status:** open. Host tests only; the hardware run of the PR measures configs B, D and D2 on a Tesla V100 PCIe 16 GB.
 
 ### SD-5199: `core_rail` gives no voltage for cases of the VBIOS that it does not know
 

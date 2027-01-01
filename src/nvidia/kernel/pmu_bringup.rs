@@ -3237,7 +3237,7 @@ fn run_runtime_engines(
                                         nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new(),
                                     card: None,
                                     start_ndiv: req_gpc,
-                                    no_curve_said: false,
+                                    no_curve_said: 0,
                                 };
                                 let (mut volt_raised, live_volt_uv) =
                                     runtime_startup_pmu_volt_and_pmgr(
@@ -3389,19 +3389,36 @@ fn run_runtime_engines(
                                         // `1290,1530`) preserve the automatic open-loop ceiling.
                                         // All targets remain bounded below by live V/F rail
                                         // voltage, thermal tier, and `-pl`.
-                                        let raw_new_req_gpc = gpc_lock.live_request(
+                                        let asked_new_req_gpc = gpc_lock.live_request(
                                             effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf),
                                             p0_state.restore.is_some(),
                                         );
+                                        // Stock divergence SD-5479: without the curve of the die, not above the
+                                        // VBIOS boost clock of the card.
+                                        let vbios_boost_mhz = vbios_vf.map(|vf| vf.boost_gpc_mhz);
+                                        let raw_new_req_gpc =
+                                            nv_rs_core::gpu::gv100_p0_boost::cap_without_card_curve(
+                                                asked_new_req_gpc,
+                                                p0_state.card.is_some() || override_uv != 0,
+                                                vbios_boost_mhz,
+                                            );
                                         #[cfg(not(nv_rs_edu_guest))]
                                         if p0_state.card.is_none()
                                             && override_uv == 0
-                                            && raw_new_req_gpc > nv_rs_core::gpu::gv100_p0_boost::AUTO_OPEN_LOOP_MAX_GPC_NDIV
-                                            && !p0_state.no_curve_said
+                                            && asked_new_req_gpc > nv_rs_core::gpu::gv100_p0_boost::AUTO_OPEN_LOOP_MAX_GPC_NDIV
+                                            && p0_state.no_curve_said != asked_new_req_gpc
                                         {
-                                            p0_state.no_curve_said = true;
+                                            p0_state.no_curve_said = asked_new_req_gpc;
                                             // SAFETY: the logger consumes only scalar values.
-                                            unsafe { nv_rs_pmu_power_log(this_gpu_id, 28, 0, 0, 0) };
+                                            unsafe {
+                                                nv_rs_pmu_power_log(
+                                                    this_gpu_id,
+                                                    28,
+                                                    u32::from(asked_new_req_gpc),
+                                                    u32::from(raw_new_req_gpc),
+                                                    vbios_boost_mhz.unwrap_or(0),
+                                                )
+                                            };
                                         }
                                         #[cfg(not(nv_rs_edu_guest))]
                                         if is_1hz_tick
@@ -5649,8 +5666,8 @@ struct RuntimeP0State {
     card: Option<CardRail>,
     /// The clock that the start asks for.
     start_ndiv: u16,
-    /// The log said that the curve is not used.
-    no_curve_said: bool,
+    /// The request that the log named when it said that the curve is not used; 0: none.
+    no_curve_said: u16,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6411,7 +6428,13 @@ fn compute_startup_gpc_and_volt(
     boot_volt_cap: u16,
     volt_bounds: Option<(u32, u32)>,
 ) -> (u16, u32) {
-    let raw_req_gpc = effective_v100_p0_gpc_ndiv(pci, vbios_vf);
+    // Stock divergence SD-5479: the curve of the die is read later in the start, so until the
+    // runtime tick has it, a clock above 1290 MHz is not above the VBIOS boost clock of the card.
+    let raw_req_gpc = nv_rs_core::gpu::gv100_p0_boost::cap_without_card_curve(
+        effective_v100_p0_gpc_ndiv(pci, vbios_vf),
+        override_uv != 0,
+        vbios_vf.map(|vf| vf.boost_gpc_mhz),
+    );
     let Some((vbios_vmin, vbios_vmax)) = volt_bounds else { return (raw_req_gpc.min(boot_volt_cap), 0); };
     // Reduce target NDIV when a validated card-specific VBIOS voltage ceiling is below its
     // calibrated voltage requirement rather than undervolting; without a validated V/F profile,
