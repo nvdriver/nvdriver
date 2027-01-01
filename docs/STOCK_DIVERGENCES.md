@@ -679,8 +679,13 @@ Existing entries keep their original numbers.
   broke off is finished downwards. From 80 °C, or without a temperature, the clocks go back to the VBIOS's until the
   chip is at 70 °C, also when that move broke off. A request that holds a word of something else is not written: a fresh
   move that meets one records the request, the clocks the move had already moved keep their words, and no later move,
-  finish, check or restore writes on the request until it holds the VBIOS's word again. No voltage regulator is written. A card whose four requests are not the known words of
-  the VBIOS is left alone. No runtime path calls it yet.
+  finish, check or restore writes on the request until it holds the VBIOS's word again. The refusal is lifted only once
+  the write of that accepted word lands and reads back, so a failed write or readback keeps the ownership of the
+  accepted word for the next attempt. The core request is the one exception to a move going on over a cleared refusal:
+  when the refused core request holds its VBIOS word again, `settle()` and `stop()` put every clock back to the VBIOS's
+  first, because the VBIOS's word can be far below the ends of the move that broke off and finishing that move would
+  write its end over the VBIOS's in one write. No voltage regulator is written. A card whose four requests are not the
+  known words of the VBIOS is left alone. No runtime path calls it yet.
 - **Why:** no clock request to this card's PMU firmware is known to be safe, and at the VBIOS's 405 MHz a P100 is about
   three times slower than it can be. The limit is a clock at which stock needs no more voltage than the VBIOS sets: in 97
   points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value only above
