@@ -528,6 +528,8 @@ impl Lit {
             target.height as u16,
         )
         .map_err(&submit)?;
+        // `black_box` keeps LLVM from lowering this array fill to `memset`, which
+        // the kernel module must not call (AGENTS.md §4).
         let mut words = [core::hint::black_box(0u32); FLIP_DWORDS];
         let bytes = {
             let mut pb = PushBuf::new(&mut words);
@@ -551,7 +553,9 @@ impl Lit {
             }
         }
         let unmasked = mask(io, NV_PDISP_CHANNEL_INTR_EN, CHANNEL_ERROR_CORE, 0).map_err(&submit);
-        if result.is_err() {
+        // A failed unmask after a submitted flip reports an error, so treat the
+        // front buffer as uncertain too; `reconcile_front` settles it.
+        if result.is_err() || unmasked.is_err() {
             self.front_uncertain = true;
             self.pending_flip = None;
             self.dirty = [Some(Rect::full(&self.layout)); 2];
@@ -562,9 +566,9 @@ impl Lit {
         result.and(unmasked)
     }
 
-    /// Waits (a few hundred microseconds at most) until the beam is outside
-    /// [`lines_until_flip_safe`]'s window. Unreadable or PRI-faulting registers
-    /// stop waiting immediately.
+    /// Waits until the beam is outside [`lines_until_flip_safe`]'s window, for at
+    /// most 64 rounds of up to 56 lines at 13 us each (about 46 ms worst case).
+    /// Unreadable or PRI-faulting registers stop waiting immediately.
     fn wait_for_flip_window<H: ScriptHost>(&self, io: &mut H) {
         let armed = u32::from(self.head) * ARMED_HEAD_STRIDE;
         let beam = u32::from(self.head) * NV_PDISP_HEAD_STRIDE;
@@ -1043,7 +1047,6 @@ pub fn ddc_monitor_mode<H: ScriptHost>(
         return Err(INVALID_ARGUMENT);
     }
     let host = RefCell::new(io);
-    let mut last_err = OBJECT_NOT_FOUND;
     for attempt in 0..DDC_TRIES {
         if attempt != 0 {
             host.borrow_mut().delay_us(DDC_RETRY_US);
@@ -1054,14 +1057,13 @@ pub fn ddc_monitor_mode<H: ScriptHost>(
             Ok(_) => return preferred_mode(edid),
             Err(I2cError::InvalidPort) => return Err(INVALID_ARGUMENT),
             Err(I2cError::BusError) => return Err(INVALID_STATE),
+            // Transient: retry until the attempts run out.
             Err(
                 I2cError::NoAck | I2cError::Timeout | I2cError::BusBusy | I2cError::InvalidSample,
-            ) => {
-                last_err = OBJECT_NOT_FOUND;
-            }
+            ) => {}
         }
     }
-    Err(last_err)
+    Err(OBJECT_NOT_FOUND)
 }
 
 /// The board's first valid TMDS output that has a PMGR DDC I2C bus.
@@ -1354,6 +1356,8 @@ fn show<H: ScriptHost, M: DisplayMemory>(
     };
 
     let mut submitted = false;
+    // `black_box` keeps LLVM from lowering this array fill to `memset`, which
+    // the kernel module must not call (AGENTS.md §4).
     let mut words = [core::hint::black_box(0u32); PUSH_CAPACITY];
     let committed = head_config(output, head, detailed, layout)
         .and_then(|config| {
@@ -1546,14 +1550,11 @@ fn armed_output_setup<H: ScriptHost>(
 }
 
 fn dcb_connector_type(rom: &[u8], conn_ptr: usize, idx: u8) -> u8 {
-    let Some(ver) = rom
-        .get(conn_ptr)
-        .copied()
-        .filter(|&v| conn_ptr >= 0x40 && v != 0)
-    else {
+    // Table pointers below 0x40 are inside the ROM header; a zero version byte
+    // marks an absent connector table.
+    if conn_ptr < 0x40 || matches!(rom.get(conn_ptr).copied(), None | Some(0)) {
         return 0xff;
-    };
-    let _ = ver;
+    }
     let Some(chdr) = rom.get(conn_ptr + 1).copied().map(usize::from) else {
         return 0xff;
     };
@@ -1937,6 +1938,8 @@ mod tests {
         reject: bool,
         /// When true, `ack_supervisor_irq` fails with PRI fault on first poll.
         fault_sv_ack: bool,
+        /// When true, reads of `NV_PDISP_DSI_RM_INTR_SV` (`0x6100ac`) fail with PRI fault.
+        fault_sv_status: bool,
         served: Vec<u32>,
         ctl_read: u32,
         last_recv: u32,
@@ -1977,6 +1980,7 @@ mod tests {
                 detaching: false,
                 reject: false,
                 fault_sv_ack: false,
+                fault_sv_status: false,
                 served: Vec::new(),
                 ctl_read: 0,
                 last_recv: 0,
@@ -2060,6 +2064,9 @@ mod tests {
                 return bus.read32(offset);
             }
             if offset == 0x61_0088 && self.fault_sv_ack {
+                return Ok(0xbadf_1100);
+            }
+            if offset == 0x61_00ac && self.fault_sv_status {
                 return Ok(0xbadf_1100);
             }
             let value = self.regs.get(&offset).copied().unwrap_or(0);
@@ -2414,6 +2421,67 @@ mod tests {
             assert_eq!(display.disable(&rom, &mut io, &mut vram), Ok(()));
             assert!(io.served.is_empty());
         }
+    }
+
+    #[test]
+    fn teardown_retries_only_incomplete_steps() {
+        let rom = full_board();
+        let mut io = Card::new(2, 1, false);
+        let (mut vram, mut edid, mut display) = (Vram::default(), [0; 256], Display::new());
+        assert!(display
+            .enable(
+                &rom,
+                &mut io,
+                &mut vram,
+                &mut edid,
+                target(Output::Dp(PORT), VRAM),
+                painted,
+            )
+            .is_ok());
+
+        // Supervisor status unreadable: the detach step fails, and the quiesce
+        // step reads the same status, so the core channel cannot be confirmed stopped.
+        io.fault_sv_status = true;
+        io.detaching = true;
+        assert!(display.disable(&rom, &mut io, &mut vram).is_err());
+        assert!(display.teardown_pending());
+        assert!(display.lit().is_some());
+        assert!(!display.detached_ok);
+        assert_eq!(display.channel_state, ChannelState::Unknown);
+
+        // While teardown is pending, draws, flips and re-enable are refused.
+        let damage = Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        assert!(display.begin_frame(damage).is_none());
+        assert!(display.end_frame(&mut io, &mut vram).is_none());
+        assert_eq!(
+            display
+                .enable(
+                    &rom,
+                    &mut io,
+                    &mut vram,
+                    &mut edid,
+                    target(Output::Dp(PORT), VRAM),
+                    painted,
+                )
+                .err()
+                .map(|f| f.status),
+            Some(NvStatus::STATE_IN_USE)
+        );
+
+        // Once the status reads cleanly, the retry confirms the channel stopped,
+        // restarts it, detaches, and finishes the quiesce.
+        io.fault_sv_status = false;
+        io.served.clear();
+        assert_eq!(display.disable(&rom, &mut io, &mut vram), Ok(()));
+        assert_eq!(io.served, [1, 2, 3]);
+        assert!(display.lit().is_none());
+        assert!(!display.teardown_pending());
+        assert_eq!(display.channel_state, ChannelState::Stopped);
     }
 
     #[test]
