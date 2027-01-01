@@ -1077,6 +1077,40 @@ fn top_slot(owner: usize, pci: usize, mask: u32, gr_bit: u32, ce0: u32) -> *mut 
     e
 }
 
+/// GR and CE0 share PMC bit 12 and only one of them has an event: that one is acknowledged and
+/// posted, and the bit is not quarantined for the other's empty status. Both orders.
+#[test]
+fn top_shared_gr_and_ce_bit_is_not_masked_when_one_source_clears() {
+    for (gr, ce, slot, owner) in [(2, 0, 1u32, 0x7a00usize), (0, 2, 1 << 1, 0x7a40)] {
+        fault_reset();
+        fault_read(PMC_INTR_NONSTALL, 1 << 12);
+        fault_read(0x40_0120, gr);
+        fault_read(0x10_4410, ce);
+        // SAFETY: a static register model, removed by the guard.
+        unsafe { fixture_irq_regs(Some(fault_regs)) };
+        let _guard = TopGuard(owner);
+        let e = top_slot(owner, owner + 0x100, 1 << 12, 12, 12);
+        // SAFETY: the slot belongs to this test until the guard drops.
+        let e = unsafe { &*e };
+        assert!(e.top(), "{gr} {ce}");
+        assert_eq!(e.pending.load(Ordering::Acquire), slot, "{gr} {ce}");
+        assert_eq!(fault_written(PMC_INTR_EN_CLEAR_NONSTALL), None, "{gr} {ce}: nothing masked");
+        assert_eq!(e.stuck.load(Ordering::Acquire) & 1 << 12, 0, "{gr} {ce}");
+        assert_ne!(e.mask.load(Ordering::Acquire) & 1 << 12, 0, "{gr} {ce}");
+        e.pending.store(0, Ordering::Release);
+    }
+    // Both empty: the bit is quarantined.
+    fault_reset();
+    fault_read(PMC_INTR_NONSTALL, 1 << 12);
+    // SAFETY: as above.
+    unsafe { fixture_irq_regs(Some(fault_regs)) };
+    let _guard = TopGuard(0x7a80);
+    let e = top_slot(0x7a80, 0x7b80, 1 << 12, 12, 12);
+    // SAFETY: as above.
+    assert!(unsafe { (*e).top() });
+    assert_eq!(fault_written(PMC_INTR_EN_CLEAR_NONSTALL), Some(1 << 12));
+}
+
 /// A PRI fault word on `PMC_INTR_NONSTALL` claims nothing: its bit 1 matches the mask, but a
 /// failed BAR0 read is not an interrupt (upstream b2b6ab73e).
 #[test]

@@ -80,6 +80,13 @@ pub(crate) struct Chip {
     fifo: bool,
 }
 
+impl Chip {
+    /// Whether the module parameter turns the events of this chip on.
+    pub(crate) fn events_on(&self) -> bool {
+        (self.enabled)()
+    }
+}
+
 static GP100: Chip = Chip {
     // SAFETY: reads a module parameter.
     enabled: || unsafe { nv_rs_gp100_events() } & 1 != 0,
@@ -408,7 +415,9 @@ impl HostEvents {
             return false;
         }
         let (mut got, mut stuck) = (0u32, 0u32);
-        // The PMC bits that a source acknowledged in this pass, and those whose source read as a PRI fault.
+        // The PMC bits that a source acknowledged in this pass, and those whose source read as a PRI
+        // fault. GR and a copy engine can share a bit: an event of one must not quarantine the bit
+        // because the other had none.
         let (mut acked, mut faulted) = (0u32, 0u32);
         let mut fifo = (0, 0);
         if self.gr_bit < 32 && p & (1 << self.gr_bit) != 0 {
@@ -797,20 +806,6 @@ fn entry(chip: &'static Chip, pci: *mut c_void, gpu: u32) -> Option<&'static mut
     e.generation.fetch_add(1, Ordering::AcqRel);
     e.ptop();
     Some(e)
-}
-
-/// Whether the events of the GPU at `pci` are bound alone on its cold IRQ owner ([`alone`]): no
-/// stall callback services PFIFO there, so the poll must report what the stall service would.
-pub(crate) fn binds_alone(pci: *mut c_void) -> bool {
-    if pci.is_null() {
-        return false;
-    }
-    let _lock = EventsLock::acquire();
-    ENTRIES.0.iter().any(|cell| {
-        // SAFETY: `EventsLock` serializes bind, close and reuse of the entries.
-        let e = unsafe { &*cell.get() };
-        e.pci.load(Ordering::Acquire) == pci && e.p4.is_none() && e.inner.is_none() && !e.owner.is_null()
-    })
 }
 
 /// Reserves a fresh slot for GP104 without probing the V100 PTOP register table.
