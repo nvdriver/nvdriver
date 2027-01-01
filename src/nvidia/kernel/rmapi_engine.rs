@@ -4024,13 +4024,14 @@ impl LiveEngine {
 
     /// Turns the PFIFO and PBDMA interrupt sources of a GP100 on, once per activation and with all PMC interrupts
     /// masked. Its boot path does not run the FIFO load that does it on a GV100. Only the interrupt service of a cold
-    /// IRQ owner needs them.
-    fn enable_gp100_pfifo_sources(&mut self) {
+    /// IRQ owner needs them. `false` when the sources could not be turned on: the arm fails, so its
+    /// delayed retry runs again.
+    fn enable_gp100_pfifo_sources(&mut self) -> bool {
         if cfg!(nv_rs_edu_guest)
             || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100))
             || lookup_cold_irq_handle(self.pci).0.is_null()
         {
-            return;
+            return true;
         }
         if self.pfifo_saved {
             // A previous restoration is not confirmed: the saved words still describe the
@@ -4039,14 +4040,18 @@ impl LiveEngine {
             if !self.restore_gp100_pfifo_sources() {
                 // SAFETY: `self.pci` is live while the engine is active.
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
-                return;
+                return false;
             }
         }
         match enable_pfifo_interrupts(&mut PciCheckedIo(self.pci), &mut self.pfifo_intr) {
-            PfifoEnable::Enabled => self.pfifo_saved = true,
+            PfifoEnable::Enabled => {
+                self.pfifo_saved = true;
+                true
+            }
             PfifoEnable::Clean => {
                 // SAFETY: `self.pci` is live while the engine is active.
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+                false
             }
             PfifoEnable::Retained => {
                 // The rollback failed: the saved words are the only record of the original
@@ -4055,6 +4060,7 @@ impl LiveEngine {
                 self.pfifo_saved = true;
                 // SAFETY: `self.pci` is live while the engine is active.
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+                false
             }
         }
     }
@@ -4132,7 +4138,10 @@ impl LiveEngine {
         if !self.mask_all_or_fail_close_cold_owner(core::ptr::null_mut()) {
             return false;
         }
-        self.enable_gp100_pfifo_sources();
+        if !self.enable_gp100_pfifo_sources() {
+            // All PMC interrupts are still masked; the delayed retry arms again.
+            return false;
+        }
         let mut outcome = ServiceOutcome::default();
         let (servicer, mut drained) = self.probe_pgraph_only_servicer(follow_up, false, &mut outcome);
         self.irq_servicer = servicer;
@@ -9205,6 +9214,25 @@ impl LiveEngine {
         let _ = self.clear_pfifo_pbdma_intrs_outcome_inner(false, None);
     }
 
+    /// The scheduler error of a Pascal GPU whose events are bound alone (no stall callback): a
+    /// switch timeout is reported as Xid 8. If this is not `Complete`, the error must stay pending.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn report_switch_timeout(&self, faults: &mut FatalFaultBatch) -> PfifoPollOutcome {
+        match self.read_pri_register(0x254c) {
+            None => PfifoPollOutcome::RetryableIoError,
+            Some(error) if error & 0xff != PFIFO_SCHED_ERROR_CTXSW_TIMEOUT => PfifoPollOutcome::Complete,
+            Some(_) if !faults.can_accept() => PfifoPollOutcome::Deferred,
+            Some(_) => {
+                let summary = PgraphExceptionSummary {
+                    current_ctx: self.read_pri_register(0x40_9b00).unwrap_or(0),
+                    ..PgraphExceptionSummary::default()
+                };
+                faults.record(summary, XID_FIFO_CTXSW_TIMEOUT);
+                PfifoPollOutcome::Complete
+            }
+        }
+    }
+
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs_outcome(
         &self,
@@ -9280,6 +9308,20 @@ impl LiveEngine {
         } & !self.channel_intr_bit();
         if !poll_outcome.is_complete() {
             intr_ack &= !PFIFO_INTR_0_PBDMA_INTR;
+        }
+        // A switch timeout is captured before its bit is acknowledged; unless that completes, the
+        // bit stays pending for the next poll.
+        #[cfg(not(nv_rs_edu_guest))]
+        if (intr & 1 << 8) != 0
+            && self.arch_mode.is_pascal()
+            && let Some(faults) = batch.as_deref_mut()
+            && crate::host_events::binds_alone(self.pci)
+        {
+            let status = self.report_switch_timeout(faults);
+            if !status.is_complete() {
+                intr_ack &= !(1 << 8);
+            }
+            poll_outcome = poll_outcome.combine(status);
         }
         if intr_ack != 0 {
             self.wr32(0x2100, intr_ack);
@@ -14817,21 +14859,30 @@ impl LiveEngine {
     /// `false` means an old fault may still be pending, so the caller keeps `instance` out
     /// of `free_blocks` instead of releasing it for reuse.
     fn drop_pascal_mmu_faults_of(&self, instance: u64) -> bool {
-        self.with_pascal_mmu_fault_units_exclusive(|| {
-            self.drop_pascal_mmu_faults_of_exclusive(instance);
-        })
-        .is_some()
+        self.with_pascal_mmu_fault_units_exclusive(|| self.drop_pascal_mmu_faults_of_exclusive(instance))
+            .unwrap_or(false)
     }
 
     /// [`Self::drop_pascal_mmu_faults_of`] with the live interrupt pass already excluded:
-    /// acknowledges only the units read here whose record names `instance`.
-    fn drop_pascal_mmu_faults_of_exclusive(&self, instance: u64) {
-        let units = self.read_pri_register(0x259c).unwrap_or(0);
+    /// acknowledges only the units read here whose record names `instance`. `false` when the
+    /// cleanup is not confirmed: the units word or the instance word of a pending unit did not
+    /// read, or the acknowledgement failed, so a pending unit may still name `instance`.
+    fn drop_pascal_mmu_faults_of_exclusive(&self, instance: u64) -> bool {
+        let Some(units) = self.read_pri_register(0x259c) else {
+            return false;
+        };
+        let mut confirmed = true;
         let own = (0..32u32).filter(|&unit| {
-            units & (1 << unit) != 0
-                && self
-                    .read_pri_register(0x2800 + unit * 0x10)
-                    .is_some_and(|inst| u64::from(inst & 0x0fff_ffff) << 12 == instance)
+            if units & (1 << unit) == 0 {
+                return false;
+            }
+            match self.read_pri_register(0x2800 + unit * 0x10) {
+                Some(inst) => u64::from(inst & 0x0fff_ffff) << 12 == instance,
+                None => {
+                    confirmed = false;
+                    false
+                }
+            }
         });
         let own = own.fold(0, |mask, unit| {
             for word in [8, 4, 0xc] {
@@ -14841,9 +14892,10 @@ impl LiveEngine {
             }
             mask | 1 << unit
         });
-        if own != 0 {
-            let _ = self.write_pascal_register(0x259c, own);
+        if own != 0 && self.write_pascal_register(0x259c, own).is_err() {
+            confirmed = false;
         }
+        confirmed
     }
 
     /// Returns `true` while the threaded live PCI IRQ handler actively owns GV100
@@ -15463,7 +15515,7 @@ impl LiveEngine {
                 .with_pascal_mmu_fault_units_exclusive(|| {
                     if self.queue_pascal_mmu_faults_exclusive() != 0 {
                         // The queue is full.
-                        self.drop_pascal_mmu_faults_of_exclusive(instance);
+                        let _ = self.drop_pascal_mmu_faults_of_exclusive(instance);
                     }
                 })
                 .is_none()
@@ -27917,6 +27969,32 @@ mod tests {
         irq.armed.store(false, Ordering::Release);
         irq.pci.store(core::ptr::null_mut(), Ordering::Release);
         eng.clear_and_free();
+    }
+
+    /// The drop of a freed block's Pascal MMU faults is confirmed only when every word it needs
+    /// read: an unreadable units word or instance word of a pending unit leaves the block reserved.
+    #[test]
+    fn an_unreadable_pascal_fault_unit_keeps_the_freed_block_reserved() {
+        const INST: u64 = 0x1_2345 << 12;
+        let mock = MockPraminGuard::install();
+        let eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        // Unit 3 names the block: its fault is dropped and the cleanup is confirmed.
+        assert!(eng.drop_pascal_mmu_faults_of(INST));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        mock.with(|m| m.reg_writes.clear());
+        // The units word does not read.
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, 0xbadf_1100);
+        });
+        assert!(!eng.drop_pascal_mmu_faults_of(INST));
+        assert!(mock_writes_to(0x259c).is_empty());
+        // The instance word of the pending unit does not read.
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, 1 << 3);
+            m.plain_regs.insert(0x2830, 0xbadf_1100);
+        });
+        assert!(!eng.drop_pascal_mmu_faults_of(INST));
+        assert!(mock_writes_to(0x259c).is_empty());
     }
 
     /// Volta's MMU faults do not come through the Pascal records, so a channel start on Volta
