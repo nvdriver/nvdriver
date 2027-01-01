@@ -386,9 +386,9 @@ pub fn run_kepler_bar1_selftest(
             }
         }
     }
-    let _ = bar0_wr(mmu_v1::NV_PFB_PRI_MMU_INVALIDATE, NV_PFB_MMU_INVALIDATE_ALL);
+    let tlb_restored = bar0_wr(mmu_v1::NV_PFB_PRI_MMU_INVALIDATE, NV_PFB_MMU_INVALIDATE_ALL);
     let window_restored = bar0_wr(NV_PBUS_BAR0_WINDOW, saved_window);
-    result.restore_failed = !bar1_restored || !window_restored;
+    result.restore_failed = !bar1_restored || !tlb_restored || !window_restored;
 
     Some(result)
 }
@@ -455,7 +455,7 @@ pub mod bar1_tables {
     }
 
     /// The address-space limit written to the instance block (`+0x208`), or `None`
-    /// if the range does not fit the page tables.
+    /// if the range does not fit the page tables or is empty (no last byte).
     pub const fn limit(userd_va: u64, userd_bytes: u64, identity: bool) -> Option<u64> {
         if !covers(userd_va, userd_bytes, identity) {
             return None;
@@ -466,7 +466,7 @@ pub mod bar1_tables {
         } else {
             end
         };
-        Some(end - 1)
+        end.checked_sub(1)
     }
 
     /// Index in the 4 KiB page table of the page at `va` (within its 64 MiB PDE).
@@ -514,6 +514,12 @@ pub mod bar1_tables {
             assert_eq!(limit(0x20_0000, 0x80_0000, false), None);
             assert!(!covers(IDENTITY_END, 1, true));
             assert_eq!(limit(IDENTITY_END, PAGE, true), None);
+        }
+
+        #[test]
+        fn limit_rejects_empty_range() {
+            assert_eq!(limit(0, 0, false), None);
+            assert_eq!(limit(0, 0, true), Some((64 << 20) - 1));
         }
 
         #[test]
@@ -826,5 +832,41 @@ mod tests {
         assert!(res.write_failed);
         assert!(!res.setup_failed);
         assert!(!res.passed());
+    }
+
+    #[test]
+    fn selftest_fails_when_final_tlb_invalidate_is_rejected() {
+        use core::cell::Cell;
+
+        let regs = gk104_regs();
+        // Reject only the cleanup invalidate, which comes after BAR1_BLOCK is restored.
+        let restored = Cell::new(false);
+        let res = run_kepler_bar1_selftest(
+            64u64 << 20,
+            64 * 1024,
+            |r| regs.borrow().get(&r).copied(),
+            |r, v| {
+                if r == NV_PBUS_BAR1_BLOCK && v == 0x8000_0055 {
+                    restored.set(true);
+                }
+                if r == mmu_v1::NV_PFB_PRI_MMU_INVALIDATE && restored.get() {
+                    return false;
+                }
+                if r == NV_UFLUSH_FB_FLUSH {
+                    regs.borrow_mut().insert(r, 0);
+                } else {
+                    regs.borrow_mut().insert(r, v);
+                }
+                true
+            },
+            |_| Some(0),
+            |_, _| true,
+        )
+        .expect("selftest completes");
+
+        assert!(!res.tlb_timed_out);
+        assert!(res.restore_failed);
+        assert!(!res.passed());
+        assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
     }
 }
