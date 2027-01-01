@@ -17700,6 +17700,10 @@ fn write_hshub_direct_checked(eng: &LiveEngine, target: &HshubSnapshot) -> Optio
         .ok()?;
     eng.pci_write32_checked(u64::from(nvl::HSHUB_NUM_ACTIVE_LTCS2), target.ltcs2)
         .ok()?;
+    // Mirror the new LTCS words to the GPC MMU, as the PMU path and `program_hshub_peer` do
+    // (stock divergence SD-5180).
+    #[cfg(not(nv_rs_edu_guest))]
+    nvl::sync_gpc_mmu_num_active_ltcs(&mut PciCheckedIo(eng.pci));
     Some(())
 }
 
