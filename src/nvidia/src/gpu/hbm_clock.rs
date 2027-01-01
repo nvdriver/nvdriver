@@ -4648,12 +4648,21 @@ pub(crate) mod tests {
         // First enabled site walks [2, 6, 10, 14] per 580.178.04 _nv020152rm.
         assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0x0000), Some(2));
         assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0x000f), Some(6));
-        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0x00ff), Some(10));
-        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0x0fff), Some(14));
+        assert_eq!(
+            gp100_first_enabled_hbm_site_from_words(16, 0x00ff),
+            Some(10)
+        );
+        assert_eq!(
+            gp100_first_enabled_hbm_site_from_words(16, 0x0fff),
+            Some(14)
+        );
         assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0xffff), None);
         assert_eq!(gp100_first_enabled_hbm_site_from_words(0, 0), None);
         assert_eq!(gp100_first_enabled_hbm_site_from_words(u32::MAX, 0), None);
-        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0xbadf_1100), None);
+        assert_eq!(
+            gp100_first_enabled_hbm_site_from_words(16, 0xbadf_1100),
+            None
+        );
 
         // 12 GB P100 with stack 0 (site 2) floorswept off and returning PRI error.
         let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
@@ -4663,9 +4672,10 @@ pub(crate) mod tests {
         let base = survey_hbm_for_profile(&mut mock, &PROFILE_GP100).unwrap();
         assert_eq!(base.ndiv(), GP100_STOCK_NDIV);
         let (mut sess, st) = MultiGenHbmSession::begin(&mut mock, &PROFILE_GP100, 62, |_| {});
-        assert_eq!(st, HbmSessionState::Active);
-        assert_eq!(sess.active_ndiv(), 62);
-        assert_eq!(sess.restore_stock(&mut mock, |_| {}), HbmSessionState::Restored);
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 62));
+        assert_eq!(sess.active_ndiv, 62);
+        assert!(sess.restore(&mut mock, |_| {}));
+        assert_eq!(sess.active_ndiv, GP100_STOCK_NDIV);
         assert_eq!(mock.coeff[6] & 0xff00, (GP100_STOCK_NDIV as u32) << 8);
 
         // 12 GB P100 with stack 3 (site 14) floorswept off.
@@ -4674,15 +4684,18 @@ pub(crate) mod tests {
         mock3.cfg[14] = 0;
         mock3.coeff[14] = 0;
         let (_, st3) = MultiGenHbmSession::begin(&mut mock3, &PROFILE_GP100, 62, |_| {});
-        assert_eq!(st3, HbmSessionState::Active);
+        assert!(matches!(st3, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 62));
 
         // Unreadable FBPA count or fuse changes nothing on the card.
         for (n, fuse) in [(0, 0), (u32::MAX, 0), (16, 0xbadf_1100), (16, 0xffff)] {
             let mut bad = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
             bad.num_fbpas = n;
             bad.fbio_fuse = fuse;
-            let (_, st_bad) = MultiGenHbmSession::begin(&mut bad, &PROFILE_GP100, 62, |_| {});
-            assert_eq!(st_bad, HbmSessionState::SurveyFailed);
+            let (sess_bad, st_bad) =
+                MultiGenHbmSession::begin(&mut bad, &PROFILE_GP100, 62, |_| {});
+            assert_eq!(st_bad, HbmUnlockStatus::FailedRolledBack);
+            assert_eq!(sess_bad.state, HbmSessionState::SurveyFailed);
+            assert!(!sess_bad.needs_restore);
             assert_eq!(bad.writes, 0);
         }
     }
