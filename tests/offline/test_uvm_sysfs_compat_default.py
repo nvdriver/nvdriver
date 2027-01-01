@@ -284,6 +284,18 @@ class UvmSysfsCompatDefault(unittest.TestCase):
             trigger = (ROOT / "tools/install_desktop_boot.sh").read_text().split(f"--subsystem-match={sub} ", 1)[1]
             self.assertIn("--sysname-match='nvidia-rs-uvm'", trigger.split("|| true", 1)[0])
 
+    def test_scripts_know_the_gpu_node_in_both_subsystems(self):
+        """Its own major number since it left the misc devices; an older module may still be loaded."""
+        node = "nvidia-rs-rmapi-gpu[0-9]*"
+        for name in ("tools/install_desktop_boot.sh", "packaging/arch/62-nvdriver-dev.rules"):
+            rules = re.findall(r'(?m)^SUBSYSTEM=="([^"]*)", KERNEL=="([^"]*)"', (ROOT / name).read_text())
+            subsystems = {sub for subs, kernel in rules if node in kernel.split("|") for sub in subs.split("|")}
+            self.assertEqual(subsystems, {"misc", "nvidia-rs-compat"}, name)
+        for sub in ("misc", "nvidia-rs-compat"):
+            self.assertIn(f"/sys/class/{sub}/{node}", (ROOT / "tools/dev_mode.sh").read_text())
+            trigger = (ROOT / "tools/install_desktop_boot.sh").read_text().split(f"--subsystem-match={sub} ", 1)[1]
+            self.assertIn(f"--sysname-match='{node}'", trigger.split("|| true", 1)[0])
+
     def test_dev_mode_status_reports_an_older_installed_rule(self):
         rule = self.dir / "installed.rules"
         script = self.dir / "tools/dev_mode.sh"

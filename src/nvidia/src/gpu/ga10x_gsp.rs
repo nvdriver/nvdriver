@@ -171,7 +171,7 @@ pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32
         crate::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY_GA100
     };
     let v = read(reg);
-    v >> 20 != 0xbad && v & 1 != 0
+    !super::bar0_poll::is_pri_error_word(v) && v & 1 != 0
 }
 
 /// Whether `family` is an integrated `ZERO_FB` Blackwell SoC (`GB10B`/`GB20B`/`GB20C`,
@@ -1081,6 +1081,9 @@ pub enum VfTlbInvalidate {
     SysmemPdb(u64, bool),
     TuringBar1(u64),
     AmpereBar1(u64),
+    /// Stock leaves out the BAR1 downgrade's SYSMEMBAR and ACK for BAR2 (`kgmmuInvalidateTlb_GM107`,
+    /// kern_gmmu_gm107.c:226-236).
+    TuringBar2(u64),
 }
 
 impl VfTlbInvalidate {
@@ -1120,6 +1123,7 @@ impl VfTlbInvalidate {
             ),
             Self::TuringBar1(pdb) => (Some(pdb), 0, crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
             Self::AmpereBar1(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
+            Self::TuringBar2(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY),
         };
         wait()?;
         if let Some(pdb) = pdb {
@@ -2484,7 +2488,7 @@ pub struct FbLayout {
 /// `LOWER_MAG` (9:4) << (`LOWER_SCALE` (3:0) + 20) bytes, 15/16 of it with `ECC_MODE` (30) on. A priv error reads 0
 /// (refused by [`fb_layout`]).
 pub fn local_memory_range_mb(reg: u32) -> u32 {
-    if reg & 0xfff0_0000 == 0xbad0_0000 || reg == u32::MAX {
+    if super::bar0_poll::is_pri_fault_word(reg) {
         return 0;
     }
     let bytes = u64::from((reg >> 4) & 0x3f) << ((reg & 0xf) + 20);
@@ -2510,7 +2514,7 @@ pub fn fb_layout_for_family(
     vga_workspace: u32,
     has_frts: bool,
 ) -> Result<FbLayout> {
-    if usable_fb_mb == 0 || usable_fb_mb == u32::MAX || usable_fb_mb & 0xbad0_0000 == 0xbad0_0000 {
+    if usable_fb_mb == 0 || super::bar0_poll::is_pri_fault_word(usable_fb_mb) {
         return Err(Error::BadLayout);
     }
     let fb_size = u64::from(usable_fb_mb) << 20;
@@ -3553,6 +3557,23 @@ pub const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
         _ => return None,
     };
     Some(rm as usize)
+}
+
+/// Inverse of [`nv2080_to_rm_engine_type`]: converts GSP-RM's internal `RM_ENGINE_TYPE_*`
+/// into the client/guest `NV2080_ENGINE_TYPE_*` (`cl2080_notification.h`), mapping
+/// `RM_ENGINE_TYPE_COPY0..19` (`0x09..=0x1c`) to plain `NV2080_ENGINE_TYPE_COPY*`.
+pub const fn rm_to_nv2080_engine_type(rm: u32) -> Option<u32> {
+    let nv2080 = match rm {
+        0x00..=0x12 => rm,        // NULL, GR0..7, COPY0..9
+        0x13..=0x1c => rm + 0x21, // COPY10..19 -> 0x34..0x3d
+        0x1d..=0x27 => rm - 0x0a, // NVDEC0..7, NVENC0..2 -> 0x13..0x1d
+        0x28 => 0x3f,             // NVENC3
+        0x29..=0x3d => rm - 0x0b, // VP..FBFLCN, NVJPEG0..7 -> 0x1e..0x32
+        0x3e => 0x33,             // OFA0
+        0x3f => 0x3e,             // OFA1
+        _ => return None,
+    };
+    Some(nv2080)
 }
 
 /// Maps `NV2080_ENGINE_TYPE_*` for video/media Falcons to `ENGDESCRIPTOR`
@@ -6325,7 +6346,12 @@ mod tests {
         assert_eq!((l.heap_addr, l.heap_size), (0x5_f350_0000, 0x810_0000));
         assert_eq!(l.wpr2_addr, 0x5_f340_0000);
         assert_eq!(l.nonwpr_addr, 0x5_f330_0000);
+        assert!(fb_layout(0, 1).is_err());
+        assert!(fb_layout(u32::MAX, 1).is_err());
+        assert!(fb_layout(0xbad0_0000, 1).is_err());
         assert!(fb_layout(0xbadf_5040, 1).is_err());
+        // Non-PRI words that merely have the 0xbad0_0000 bits set must not match as PRI errors.
+        assert!(fb_layout(0xbfd0_0000, 1).is_ok());
     }
 
     #[test]
@@ -11402,6 +11428,29 @@ mod tests {
         assert_eq!(
             rd_calls, 1,
             "readback failure after aligned writes must propagate"
+        );
+    }
+
+    #[test]
+    fn rm_to_nv2080_engine_type_inverts_nv2080_to_rm_on_canonical_range() {
+        for rm in 0u32..=0x3f {
+            let nv = rm_to_nv2080_engine_type(rm).unwrap();
+            assert_eq!(nv2080_to_rm_engine_type(nv), Some(rm as usize));
+            assert!(nv <= 0x3f, "RM {rm:#x} mapped to alias {nv:#x}");
+        }
+        assert_eq!(
+            (
+                rm_to_nv2080_engine_type(0x1d),
+                rm_to_nv2080_engine_type(0x13)
+            ),
+            (Some(0x13), Some(0x34))
+        );
+        assert_eq!(
+            (
+                rm_to_nv2080_engine_type(0x40),
+                rm_to_nv2080_engine_type(300)
+            ),
+            (None, None)
         );
     }
 }

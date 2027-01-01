@@ -238,7 +238,7 @@ pub const CMD_RC_SOFT_DISABLE_WATCHDOG: u32 = 0x2080_2210;
 pub const CMD_RC_SET_CLEAN_ERROR_HISTORY: u32 = 0x2080_2211;
 pub const CMD_ENGINES: u32 = 0x2080_0170;
 pub const CMD_FB_CAPS_V2: u32 = 0x80_1307;
-pub const CMD_FB_SET_ZBC_REFERENCED: u32 = 0x80_1308;
+pub const CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY: u32 = 0x80_1308;
 pub const CMD_PERF_SET_CUDA_LIMIT: u32 = 0x80_1909;
 pub const CMD_GPU_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_GPU_NAME_STRING: u32 = 0x2080_0110;
@@ -349,7 +349,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_GPU_GET_BYTE_541D,
     CMD_GPU_SYNC_DISPLAY_OWNER,
     CMD_GPU_GET_BYTE_96A,
-    CMD_FB_SET_ZBC_REFERENCED,
+    CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY,
     CMD_FB_SET_MEMSYS_8C49,
     CMD_MC_QUERY_POWERGATING_PARAMETER,
     CMD_MC_SET_POWERGATING_PARAMETER,
@@ -3155,6 +3155,9 @@ pub struct GpuFacts {
     /// GPU core temperature in whole degrees Celsius, 0 when unknown
     /// (`thermal_power::die_temperature_celsius`).
     pub temp_celsius: i32,
+    /// True once [`Self::set_temp_celsius`] recorded a valid reading (disambiguates live 0 °C
+    /// from unknown 0).
+    pub temp_celsius_known: bool,
     /// Temperature of the hottest HBM2 stack of a GV100, `None` when unknown (`hbm_temperature`).
     pub hbm_celsius: Option<u8>,
     pub gv100_hotspot: Option<crate::gpu::thermal_power::NvTemp>,
@@ -3223,10 +3226,18 @@ pub struct GpuFacts {
     /// unsupported so GV100 keeps its prior reply.
     pub vbios_pwr_topology:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPowerTopology>>,
+    /// Decoded VBIOS Power Policy Table (`BIT 'P'` slot `0x2c`), `None` when not read or refused.
+    pub vbios_pwr_policy: Option<
+        crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPwrPolicyTable>,
+    >,
     /// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209`;
     /// `None` keeps `NOT_SUPPORTED`.
     pub vbios_volt_policies:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltPolicies>>,
+    /// Decoded VBIOS Voltage Rail Table 1.0 (`BIT 'P'` v2 slot `0x68`) for `0x2080b201`;
+    /// `None` keeps `NOT_SUPPORTED`.
+    pub vbios_volt_rails:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltRails>>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3285,6 +3296,8 @@ pub struct GpuFacts {
     /// since the current worker started (`stock divergence SD-3278`).
     pub live_energy_mj: u64,
     pub live_power_mw: u32,
+    /// The sensor inputs that `live_power_mw` was made from, when the CPU read them.
+    pub live_power_inputs: Option<crate::rmapi::nvml_ctrl::PowerInputs>,
     pub power_limit_mw: u32,
     /// Accepted operator power-limit request in mW; 0 means no override (including RMAPI
     /// reset-to-default). Kept separate from `power_limit_mw` (effective, envelope-clamped)
@@ -3681,6 +3694,7 @@ impl GpuFacts {
             // 0 = unknown until a valid live hardware thermal reading arrives (#141 fail-safe:
             // never report a synthetic healthy temperature to chassis fan daemons).
             temp_celsius: 0,
+            temp_celsius_known: false,
             hbm_celsius: None,
             gv100_hotspot: None,
             gpu_initialized: false,
@@ -3704,7 +3718,9 @@ impl GpuFacts {
             vbios_thermal_channel: None,
             vbios_volt_devices: None,
             vbios_pwr_topology: None,
+            vbios_pwr_policy: None,
             vbios_volt_policies: None,
+            vbios_volt_rails: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
@@ -3731,6 +3747,7 @@ impl GpuFacts {
             power_cap_time_ns: 0,
             live_energy_mj: 0,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
+            live_power_inputs: None,
             power_limit_mw: default_pwr_mw,
             power_limit_request_mw: 0,
             locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
@@ -4360,6 +4377,22 @@ impl GpuFacts {
     fn counts_dram_ecc_only(&self) -> bool {
         self.is_pascal() && self.ecc_enabled
     }
+    /// Records a live temperature reading (`None` clears back to unknown).
+    pub fn set_temp_celsius(&mut self, reading: Option<i32>) {
+        self.temp_celsius = reading.unwrap_or(0);
+        self.temp_celsius_known = reading.is_some();
+    }
+
+    /// Returns the last valid temperature recorded via [`Self::set_temp_celsius`], preserving
+    /// `Some(0)` and negative readings while failing closed (`None`) when unknown or cleared.
+    pub const fn known_temp_celsius(&self) -> Option<i32> {
+        if self.temp_celsius_known {
+            Some(self.temp_celsius)
+        } else {
+            None
+        }
+    }
+
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -4507,6 +4540,32 @@ impl GpuFacts {
         self.vbios_pwr_limits.unwrap_or_else(|| {
             crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
         })
+    }
+    /// [`Self::pwr_limits`] when they are limits of this board: the common fallback is a V100's.
+    fn own_pwr_limits(&self) -> Option<crate::rmapi::nvml_ctrl::PwrLimits> {
+        let limits = self.pwr_limits();
+        let a_v100s = self.vbios_pwr_limits.is_none()
+            && !self.is_gv100()
+            && limits == crate::rmapi::nvml_ctrl::GV100_PWR_LIMITS;
+        (!a_v100s).then_some(limits)
+    }
+    /// What the power policy controls answer from.
+    fn with_pwr_policies<R>(
+        &self,
+        answer: impl FnOnce(crate::rmapi::nvml_ctrl::PwrPolicies<'_>) -> R,
+    ) -> R {
+        use crate::rmapi::nvml_ctrl::PwrPolicies;
+        let limits = self.own_pwr_limits();
+        match self.vbios_pwr_policy {
+            Some(table) => table.with_table(|table| answer(PwrPolicies { table, limits })),
+            None => answer(PwrPolicies {
+                table: None,
+                limits,
+            }),
+        }
+    }
+    fn pwr_limit_in_force(&self) -> Option<u32> {
+        self.with_pwr_policies(|policies| policies.limit_in_force(self.power_limit_mw))
     }
     /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. With no explicit
     /// operator request (`power_limit_request_mw == 0`) the effective cap follows
@@ -4962,6 +5021,8 @@ pub struct SystemProps {
     pub cpu_info_valid: bool,
     /// Host CPU facts reported by `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (0x102).
     pub cpu_info: crate::rmapi::client::HostCpuInfo,
+    /// Enable the GV100-only 0x20801210 compute-mode context-image write.
+    pub v100_cilp: bool,
     /// `OBJSYS::rmInstanceId`: the wall-clock time of the module load in microseconds, reported by 0x139.
     pub rm_instance_id: u64,
 }
@@ -4976,6 +5037,7 @@ impl SystemProps {
             chipset: Chipset::new(),
             cpu_info_valid: false,
             cpu_info: crate::rmapi::client::HostCpuInfo::new(),
+            v100_cilp: false,
             rm_instance_id: 0,
         }
     }
@@ -7953,6 +8015,8 @@ pub struct Entry {
     pub default_pdb: Option<PageDir>,
     /// Unique VA-space identity for this Device's default VA space.
     pub default_space_id: u64,
+    /// Device default for new non-EGM vidmem requests with DEFAULT physicality (0x801308).
+    pub vidmem_physicality: u32,
     /// Byte offset, limit and flags for `0x0002` (`NV01_CONTEXT_DMA`,
     /// `NV_CONTEXT_DMA_ALLOCATION_PARAMS` +0x04/+0x10/+0x18); 0 for all other object kinds.
     pub ctxdma_flags: u32,
@@ -8089,6 +8153,21 @@ struct P2pEntry {
     client: u32,
     handle: u32,
     state: P2p,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemaphoreSurfaceEntry {
+    pub client: u32,
+    pub handle: u32,
+    pub semsurf_id: u32,
+    pub sem_gpu: u32,
+    pub sem_size: u64,
+    pub sem_backing: Backing,
+    pub max_gpu: u32,
+    pub max_size: u64,
+    pub max_backing: Option<Backing>,
+    pub same_as_sem: bool,
+    pub is_64bit: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9387,6 +9466,7 @@ pub struct SemSurfEntry {
     /// The same in all surfaces over one semaphore memory: the id of the first of them.
     memory_id: u32,
     pub refcount: u32,
+    pub export_refs: u32,
     pub gpu: u32,
     pub sem_pin: u32,
     pub max_pin: u32,
@@ -9659,7 +9739,7 @@ fn space_of_mappings<A: RmAlloc>(
     locate(source, pins).map(|_| space)
 }
 
-/// Whether [`GpuClasses::move_mapped`] or [`GpuClasses::return_mapped`] leaves the mapped `source` where it is.
+/// Whether [`GpuClasses::begin_move`] or [`GpuClasses::begin_return`] leaves the mapped `source` where it is.
 /// `engine`: for memory that is in video memory now, says whether the hardware uses it.
 fn stays<const N: usize, A: RmAlloc>(
     (engine, others): (
@@ -9772,7 +9852,7 @@ pub enum ControlWait {
     Owed { gpu: u32, ticket: u32 },
 }
 
-/// Memory between [`GpuClasses::move_mapped`] or [`GpuClasses::return_mapped`] and [`GpuClasses::finish_mapped`].
+/// Memory between [`GpuClasses::commit_move`] and [`GpuClasses::finish_mapped`].
 #[derive(Clone, Copy, Debug)]
 pub struct MappedMove {
     /// The object as it was before.
@@ -9780,6 +9860,28 @@ pub struct MappedMove {
     pub target: Backing,
     /// The RM VA space with all its mappings ([`GpuClasses::space_id_of`]).
     pub space: u64,
+}
+
+/// The pages that one [`GpuClasses::copy_part`] copies: 32 MiB took 3 to 10 ms on an RTX 2080, by the speed of its PCIe
+/// link at the time, and the caller holds the RM API node's lock for as long.
+pub(super) const PART_PAGES: usize = 32 << 8;
+
+/// A move from its begin to its commit. The source stays the memory's backing, and valid, until then.
+struct Moving<A: RmAlloc> {
+    moved: MappedMove,
+    /// The DMA addresses of the system pages, whichever way the memory moves.
+    pages: DynVec<u64, A>,
+    /// How many of `pages` are copied.
+    done: usize,
+    /// [`GpuClasses::note_start`] or [`GpuClasses::note_call`].
+    disturbed: core::sync::atomic::AtomicBool,
+}
+
+fn copy_error(outcome: ScrubCeOutcome) -> NvStatus {
+    match outcome {
+        ScrubCeOutcome::RetirePending { .. } => status::BUSY_RETRY,
+        _ => status::NOT_SUPPORTED,
+    }
 }
 
 /// Implement only for a quiesced GPU with coherent DMA and complete external pin tracking.
@@ -9819,7 +9921,9 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     pending_native_root_releases: DynVec<(u32, u64), A>,
     /// A video memory request that does not fit fails and is noted in `shortfall`, instead of getting system memory.
     pub hold_spill: bool,
-    /// For the next [`Self::move_mapped`], got before the caller took the lock. The caller frees what is left.
+    /// One for the whole driver.
+    moving: Option<Moving<A>>,
+    /// For the next [`Self::begin_move`], got before the caller took the lock. The caller frees what is left.
     pub move_pages: Option<memory::MovePages<A>>,
     pub shortfall: Option<Shortfall>,
     /// For class 0x40. The driver's own grants always wait inside.
@@ -9865,6 +9969,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     dma_maps_nosid_pdb_live: usize,
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
     user_shared_data_polls_live: usize,
+    sem_surfs: Slab<SemaphoreSurfaceEntry, 0, A>,
     cap_sessions: Slab<CapSession, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     /// A GPU teardown dropped entries of surfaces: [`Self::reap_semsurfs`] has to look for those nothing names any more.
@@ -9896,6 +10001,12 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// Test-only fault injector: [`Self::insert`] fails with `INSUFFICIENT_RESOURCES`.
     #[cfg(test)]
     pub fail_entry_insert: bool,
+    /// Test-only fault injector: [`Self::insert_sem_surf_copy_for`] fails with `INSUFFICIENT_RESOURCES`.
+    #[cfg(test)]
+    pub fail_sem_surf_copy: bool,
+    /// Test-only fault injector: [`Self::pin_semsurf_backings`] fails, so the pin is refused.
+    #[cfg(test)]
+    pub fail_sem_surf_pin: bool,
     /// Test-only counter incremented at entry to [`Self::alloc_dma_va`].
     #[cfg(test)]
     pub alloc_dma_va_calls: usize,
@@ -10000,6 +10111,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             stopped_spaces: Slab::new(),
             pending_native_root_releases: DynVec::new(),
             hold_spill: false,
+            moving: None,
             move_pages: None,
             shortfall: None,
             scrub_wait: ScrubWait::Inside,
@@ -10034,6 +10146,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_maps_nosid_pdb_live: 0,
             user_shared_data_polls: Slab::new(),
             user_shared_data_polls_live: 0,
+            sem_surfs: Slab::new(),
             cap_sessions: Slab::new(),
             semsurfs: Slab::new(),
             semsurfs_orphaned: false,
@@ -10055,6 +10168,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             fail_dma_map_record: false,
             #[cfg(test)]
             fail_entry_insert: false,
+            #[cfg(test)]
+            fail_sem_surf_copy: false,
+            #[cfg(test)]
+            fail_sem_surf_pin: false,
             #[cfg(test)]
             alloc_dma_va_calls: 0,
         }
@@ -10169,10 +10286,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
         let pages = memory::MovePages::<A>::get(os, gpu, source.size)?;
         let (target, dma) = pages.into_target(pte_kind);
-        self.migrate(os, engine, slot, source, target, dma.as_slice(), None)
+        self.migrate(os, engine, slot, source, target, dma.as_slice())
     }
 
-    /// The size of the memory that [`Self::move_mapped`] would move now.
+    /// The size of the memory that [`Self::begin_move`] would move now.
     #[inline(never)]
     pub fn next_to_move(
         &mut self,
@@ -10207,21 +10324,24 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             })
     }
 
-    /// Copies the oldest memory that only UVM or only the RM API has mapped to system pages and gives its handle, its
-    /// mappings' records and `pins` (UVM's mappings) these pages. `locate` answers the RM VA space with all of UVM's
-    /// mappings, or `None` to leave the memory; without `pins` only whether it answers counts.
+    /// Begins to move the oldest memory that only UVM or only the RM API has mapped to system pages; `pins` are then UVM's
+    /// mappings of it. `locate` answers the RM VA space with all of UVM's mappings, or an error to leave the memory; without
+    /// `pins` only whether it answers counts.
     ///
-    /// After `Some` the channels of that space are stopped and both backings are held: the caller writes the page table
-    /// entries again, then calls [`Self::finish_mapped`].
+    /// After `Some` the channels of that space are stopped: the caller calls [`Self::copy_part`] until the last part, then
+    /// [`Self::commit_move`]. One move at a time.
     #[inline(never)]
-    pub fn move_mapped(
+    pub fn begin_move(
         &mut self,
         os: &mut dyn OsMemory,
         engine: &mut dyn EvictionEngine,
         gpu: u32,
         pins: &mut super::slab::DynVec<u32, A>,
         locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
-    ) -> Result<Option<MappedMove>, NvStatus> {
+    ) -> Result<Option<memory::Object>, NvStatus> {
+        if self.is_moving() {
+            return Err(status::BUSY_RETRY);
+        }
         self.ready_to_copy(os, engine, gpu)?;
         let Some(source) = self.mapped_victim(engine, gpu, pins, locate)? else {
             return Ok(None);
@@ -10237,10 +10357,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         ) else {
             return Err(status::INVALID_STATE);
         };
-        let slot = self
-            .pending_evictions
-            .alloc_slot()
-            .ok_or(status::INSUFFICIENT_RESOURCES)?;
         // Of another size when a program has worked meanwhile.
         let ready = self
             .move_pages
@@ -10252,19 +10368,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             None => memory::MovePages::get(os, gpu, source.size)?,
         };
         let (target, dma) = pages.into_target(pte_kind);
-        let mapped = Some((space, pins.as_slice()));
-        self.migrate(os, engine, slot, source, target, dma.as_slice(), mapped)?;
-        Ok(Some(MappedMove {
-            source,
-            target,
-            space,
-        }))
+        self.begin(os, engine, source, target, space, dma).map(Some)
     }
 
-    /// The way back of [`Self::move_mapped`], under the same rules for the caller: copies memory that it moved, or
+    /// The way back of [`Self::begin_move`], under the same rules for the caller: for memory that it moved, or
     /// [`Self::evict_one`] before it was mapped, to free video memory. After a failure it stays in system pages for good.
     #[inline(never)]
-    pub fn return_mapped(
+    pub fn begin_return(
         &mut self,
         os: &mut dyn OsMemory,
         engine: &mut dyn EvictionEngine,
@@ -10272,7 +10382,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         heap: memory::VideoRegion,
         pins: &mut super::slab::DynVec<u32, A>,
         locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
-    ) -> Result<Option<MappedMove>, NvStatus> {
+    ) -> Result<Option<memory::Object>, NvStatus> {
+        if self.is_moving() {
+            return Err(status::BUSY_RETRY);
+        }
         if !self.memory.has_displaced() {
             return Ok(None);
         }
@@ -10307,44 +10420,31 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             full = full.min(source.size);
         };
-        let ready = self
-            .pending_evictions
-            .alloc_slot()
-            .ok_or(status::INSUFFICIENT_RESOURCES)
-            .and_then(|slot| {
-                let Backing::System { pages, .. } = source.backing else {
-                    return Err(status::INVALID_STATE);
-                };
-                let space = space_of_mappings(
-                    (&self.dma_maps, &self.dma_maps_by_resolved),
-                    locate,
-                    &source,
-                    pins.as_slice(),
-                )
-                .map_err(|_| status::INVALID_STATE)?;
-                let dma = memory::System::migration_dma::<A>(os, gpu, pages, source.size)?;
-                Ok((slot, space, dma))
-            });
-        let moved = match ready {
-            Ok((slot, space, dma)) => {
-                let mapped = Some((space, pins.as_slice()));
-                self.migrate(os, engine, slot, source, target, dma.as_slice(), mapped)
-                    .map(|_| space)
+        let space = space_of_mappings(
+            (&self.dma_maps, &self.dma_maps_by_resolved),
+            locate,
+            &source,
+            pins.as_slice(),
+        );
+        let ready = match (source.backing, space) {
+            (Backing::System { pages, .. }, Ok(space)) => {
+                memory::System::migration_dma::<A>(os, gpu, pages, source.size)
+                    .map(|dma| (space, dma))
             }
+            _ => Err(status::INVALID_STATE),
+        };
+        let begun = match ready {
+            Ok((space, dma)) => self.begin(os, engine, source, target, space, dma),
             Err(st) => {
                 self.memory.release_video_scatter(target);
                 Err(st)
             }
         };
-        if moved.is_err() {
+        if begun.is_err() {
             // No second try: it would keep the memory after it from returning.
             self.memory.touch_object(source.client, source.handle);
         }
-        Ok(Some(MappedMove {
-            source,
-            target,
-            space: moved?,
-        }))
+        begun.map(Some)
     }
 
     /// Free video memory for `source`, which had `old` before: that place, or `anywhere` with the same page size. Nothing
@@ -10384,7 +10484,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Some(place)
     }
 
-    /// The bytes that [`Self::move_mapped`] calls with the same `locate` could move, one object after the other, and why
+    /// The bytes that [`Self::begin_move`] calls with the same `locate` could move, one object after the other, and why
     /// the rest of the programs' video memory stays.
     pub fn video_by_stay(
         &mut self,
@@ -10430,7 +10530,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         })
     }
 
-    /// Lets the channels run, or notes them for [`Self::start_stopped_spaces`]. `migrate` made room for the note.
+    /// Lets the channels run, or notes them for [`Self::start_stopped_spaces`]. `begin` made room for the note.
     fn start_space(&mut self, engine: &mut dyn EvictionEngine, gpu: u32, space: u64) {
         if !self.set_space_running(engine, gpu, space, true)
             && let Some(slot) = self.stopped_spaces.alloc_slot_in_place()
@@ -10440,7 +10540,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     /// Instead of [`Self::finish_mapped`], when an entry may still point to either backing: the channels of the space stay
-    /// stopped, and no later move in it starts them. `migrate` made room for the note.
+    /// stopped, and no later move in it starts them. `begin` made room for the note.
     pub fn keep_space_stopped(&mut self, moved: &MappedMove) {
         if let Some(slot) = self.stopped_spaces.alloc_slot_in_place() {
             self.stopped_spaces[slot] = Some((moved.source.gpu, moved.space, NEVER_START));
@@ -10597,22 +10697,30 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }) {
             return None;
         }
+        // One slot is for the move that is running, if there is one: `abandon_move` needs it.
+        if !self
+            .pending_evictions
+            .reserve_extra(1 + usize::from(self.is_moving()))
+        {
+            return None;
+        }
         let slot = self.pending_evictions.alloc_slot()?;
         let dma = memory::System::migration_dma::<A>(os, source.gpu, pages, source.size).ok()?;
-        self.migrate(os, engine, slot, source, target, dma.as_slice(), None)
+        self.migrate(os, engine, slot, source, target, dma.as_slice())
             .ok()?;
         Some(target)
     }
 
-    /// Copies `from` to `to`, one of them video memory, in its pieces, and the other one `pages`. Ends with the first
-    /// piece that fails: until then nothing uses `to`.
-    fn copy(
+    /// Copies `part` of `from` to `to`, one of them video memory, in its pieces, and the other one `pages`. Ends with the
+    /// first piece that fails: until then nothing uses `to`.
+    pub(super) fn copy(
         &self,
         os: &mut dyn OsMemory,
         engine: &mut dyn EvictionEngine,
         gpu: u32,
         (from, to): (Backing, Backing),
         pages: &[u64],
+        part: core::ops::Range<usize>,
     ) -> ScrubCeOutcome {
         let evicts = matches!(from, Backing::Video { .. });
         let Backing::Video {
@@ -10624,21 +10732,25 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         else {
             return ScrubCeOutcome::Unavailable;
         };
-        if !evicts {
+        if !evicts && part.start == 0 {
             // The GPU may have written to these pages through its L2, which the copy goes past.
             let written = os.flush_gpu_cache(gpu);
             if written.and(engine.evict_sysmem_from_l2(gpu)).is_err() {
                 return ScrubCeOutcome::Unavailable;
             }
         }
-        let (mut done, mut outcome) = (0, ScrubCeOutcome::Unavailable);
+        let (mut seen, mut outcome) = (0, ScrubCeOutcome::Unavailable);
         let walked = self
             .memory
             .visit_video_extents(offset, bytes, scatter_id, |piece| {
-                let count = ((piece.last - piece.base + 1) >> 12) as usize;
-                let pages = pages.get(done..done + count).ok_or(status::INVALID_STATE)?;
-                done += count;
-                let vram = piece.base;
+                let start = seen;
+                seen += ((piece.last - piece.base + 1) >> 12) as usize;
+                let (first, end) = (start.max(part.start), seen.min(part.end));
+                if first >= end {
+                    return Ok(());
+                }
+                let pages = pages.get(first..end).ok_or(status::INVALID_STATE)?;
+                let vram = piece.base + (((first - start) as u64) << 12);
                 let path = if evicts {
                     CopyPath::Evict { vram, pages }
                 } else {
@@ -10651,14 +10763,33 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     Err(status::BUSY_RETRY)
                 }
             });
-        if outcome == ScrubCeOutcome::Done && (walked.is_err() || done != pages.len()) {
+        if outcome == ScrubCeOutcome::Done && (walked.is_err() || seen != pages.len()) {
             return ScrubCeOutcome::Unavailable;
         }
         outcome
     }
 
-    /// With `mapped`, the RM VA space and the UVM pins of [`Self::move_mapped`]: stops the channels around the copy,
-    /// and after `Ok` leaves them stopped and both backings held.
+    /// Export pins on both, so that neither is given to anybody else. After an error `target` is free.
+    fn hold_both(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        source: &memory::Object,
+        target: Backing,
+    ) -> Result<(), NvStatus> {
+        let gpu = source.gpu;
+        let held = self.memory.pin_export(gpu, source.backing);
+        if held && self.memory.pin_export(gpu, target) {
+            return Ok(());
+        }
+        if held {
+            self.memory.unpin_export(gpu, source.backing);
+        }
+        self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
+        Err(status::INSUFFICIENT_RESOURCES)
+    }
+
+    /// Moves memory that nothing has mapped, in one go.
     #[inline(never)]
     fn migrate(
         &mut self,
@@ -10668,44 +10799,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         source: memory::Object,
         target: Backing,
         pages: &[u64],
-        mapped: Option<(u64, &[u32])>,
     ) -> Result<bool, NvStatus> {
         let gpu = source.gpu;
-        if !self.memory.pin_export(gpu, source.backing) {
-            self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
-            return Err(status::INSUFFICIENT_RESOURCES);
-        }
-        if !self.memory.pin_export(gpu, target) {
-            self.memory.unpin_export(gpu, source.backing);
-            self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
-            return Err(status::INSUFFICIENT_RESOURCES);
-        }
-        let stopped = mapped.is_none_or(|(space, _)| {
-            self.stopped_spaces.alloc_slot().is_some()
-                && self.set_space_running(engine, gpu, space, false)
-        });
-        let outcome = if stopped {
-            self.copy(os, engine, gpu, (source.backing, target), pages)
-        } else {
-            ScrubCeOutcome::RetirePending { submitted: false }
-        };
+        self.hold_both(os, engine, &source, target)?;
+        let backings = (source.backing, target);
+        let outcome = self.copy(os, engine, gpu, backings, pages, 0..pages.len());
         let result = match outcome {
-            ScrubCeOutcome::Done => match mapped {
-                None => self.memory.commit_eviction(source, target),
-                Some((_, pins)) => self.retarget_mapped(source, target, pins),
-            }
-            .map(|()| true),
-            ScrubCeOutcome::Unavailable => Err(status::NOT_SUPPORTED),
-            ScrubCeOutcome::RetirePending { .. } => Err(status::BUSY_RETRY),
+            ScrubCeOutcome::Done => self.memory.commit_eviction(source, target).map(|()| true),
+            failed => Err(copy_error(failed)),
         };
-        if let Some((space, _)) = mapped {
-            if result.is_ok() {
-                return result;
-            }
-            self.start_space(engine, gpu, space);
-            // Not the first choice again: it could keep every younger one in video memory.
-            self.memory.touch_object(source.client, source.handle);
-        }
         if matches!(outcome, ScrubCeOutcome::RetirePending { submitted: true }) {
             self.pending_evictions[slot] = Some((source, target));
             return result;
@@ -10713,6 +10815,220 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.unpin_and_release_backing(os, engine, gpu, source.size, target);
         self.unpin_and_release_backing(os, engine, gpu, source.size, source.backing);
         result
+    }
+
+    /// Stops the channels of `space` and holds both backings for [`Self::copy_part`].
+    fn begin(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        source: memory::Object,
+        target: Backing,
+        space: u64,
+        pages: super::slab::DynVec<u64, A>,
+    ) -> Result<memory::Object, NvStatus> {
+        self.hold_both(os, engine, &source, target)?;
+        self.memory.watch(Some((source.gpu, source.backing)));
+        self.moving = Some(Moving {
+            moved: MappedMove {
+                source,
+                target,
+                space,
+            },
+            pages,
+            done: 0,
+            disturbed: core::sync::atomic::AtomicBool::new(false),
+        });
+        // Room for the notes of `start_space` and `abandon_move`.
+        if self.stopped_spaces.alloc_slot().is_some()
+            && self.pending_evictions.reserve_extra(1)
+            && self.set_space_running(engine, source.gpu, space, false)
+        {
+            return Ok(source);
+        }
+        self.cancel_move(os, engine);
+        Err(status::BUSY_RETRY)
+    }
+
+    /// Whether [`Self::begin_move`] or [`Self::begin_return`] began a move that has not ended.
+    pub fn is_moving(&self) -> bool {
+        self.moving.is_some()
+    }
+
+    /// Copies the next part of the memory that moves; whether it was the last one. After an error the move has ended and
+    /// the memory is where it was.
+    ///
+    /// Between two parts the caller may give the RM API node's lock to others, but not to the process that owns the memory.
+    #[inline(never)]
+    pub fn copy_part(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+    ) -> Result<bool, NvStatus> {
+        let Some(moving) = self.moving.take() else {
+            return Err(status::INVALID_STATE);
+        };
+        let (MappedMove { source, target, .. }, total) = (moving.moved, moving.pages.len());
+        let part = moving.done..total.min(moving.done + PART_PAGES);
+        let end = part.end;
+        let outcome = if moving.disturbed.load(core::sync::atomic::Ordering::Relaxed)
+            || self.memory.watched_users(&source).is_none()
+        {
+            ScrubCeOutcome::RetirePending { submitted: false }
+        } else {
+            let (backings, pages) = ((source.backing, target), moving.pages.as_slice());
+            self.copy(os, engine, source.gpu, backings, pages, part)
+        };
+        self.moving = Some(Moving {
+            done: end,
+            ..moving
+        });
+        match outcome {
+            ScrubCeOutcome::Done => return Ok(end == total),
+            ScrubCeOutcome::RetirePending { submitted: true } => self.abandon_move(Some(engine)),
+            _ => self.cancel_move(os, engine),
+        }
+        Err(copy_error(outcome))
+    }
+
+    /// Gives the memory's handle, its mappings' records and `pins`, as [`Self::begin_move`] left them, the new backing,
+    /// unless anything about them has changed since. `locate` as there; nobody asks again whether the program is idle.
+    ///
+    /// After `Ok` the channels are still stopped and both backings held: the caller writes the page table entries again,
+    /// then calls [`Self::finish_mapped`]. After an error the move has ended and the memory is where it was.
+    #[inline(never)]
+    pub fn commit_move(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        pins: &[u32],
+        locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
+    ) -> Result<MappedMove, NvStatus> {
+        let result = self.check_moved(engine, pins, locate).and_then(|moved| {
+            self.retarget_mapped(moved.source, moved.target, pins)
+                .map(|()| moved)
+        });
+        if result.is_ok() {
+            self.end_move();
+        } else {
+            self.cancel_move(os, engine);
+        }
+        result
+    }
+
+    fn check_moved(
+        &self,
+        engine: &dyn EvictionEngine,
+        pins: &[u32],
+        locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
+    ) -> Result<MappedMove, NvStatus> {
+        let copied = |moving: &&Moving<A>| {
+            moving.done == moving.pages.len()
+                && !moving.disturbed.load(core::sync::atomic::Ordering::Relaxed)
+        };
+        let moved = self
+            .moving
+            .as_ref()
+            .filter(copied)
+            .map(|moving| moving.moved);
+        let moved = moved.ok_or(status::INVALID_STATE)?;
+        let source = &moved.source;
+        let rm_maps = self
+            .memory
+            .watched_users(source)
+            .ok_or(status::STATE_IN_USE)?;
+        let others = self.memory_in_other_use(false)?;
+        let dma_maps = (&self.dma_maps, &self.dma_maps_by_resolved);
+        let video = match source.backing {
+            Backing::Video { .. } => source.backing,
+            _ => moved.target,
+        };
+        let stay = stays(
+            (Some(engine), &others),
+            &self.stopped_spaces,
+            (&self.entries, &self.spaces),
+            dma_maps,
+            locate,
+            &memory::Object {
+                backing: video,
+                ..*source
+            },
+            (pins, rm_maps),
+        );
+        let space = space_of_mappings(dma_maps, locate, source, pins);
+        if stay.is_none() && space.is_ok_and(|space| space == moved.space) {
+            Ok(moved)
+        } else {
+            Err(status::STATE_IN_USE)
+        }
+    }
+
+    fn end_move(&mut self) -> Option<MappedMove> {
+        self.memory.watch(None);
+        self.moving.take().map(|moving| moving.moved)
+    }
+
+    /// Ends a move whose copy nothing uses yet. No copy is running.
+    pub fn cancel_move(&mut self, os: &mut dyn OsMemory, engine: &mut dyn EvictionEngine) {
+        if let Some(moved) = self.end_move() {
+            // Not the first choice again: it could keep every younger one in video memory.
+            self.memory
+                .touch_object(moved.source.client, moved.source.handle);
+            self.finish_mapped(os, engine, &moved);
+        }
+    }
+
+    /// As [`Self::cancel_move`] while the copy engine may still write: both backings stay until it has stopped. Without
+    /// `engine` the session has ended and nobody could confirm that: there are no channels to start.
+    pub fn abandon_move(&mut self, engine: Option<&mut dyn EvictionEngine>) {
+        if let Some(MappedMove {
+            source,
+            target,
+            space,
+        }) = self.end_move()
+        {
+            if let Some(engine) = engine {
+                self.start_space(engine, source.gpu, space);
+            }
+            self.memory.touch_object(source.client, source.handle);
+            // `begin` has made the room.
+            if let Some(slot) = self.pending_evictions.alloc_slot() {
+                self.pending_evictions[slot] = Some((source, target));
+            }
+        }
+    }
+
+    /// The session of `gpu` has ended, its copy engine and channels with it: ends a move there. Its caller finds none.
+    pub fn end_move_on(&mut self, os: &mut dyn OsMemory, engine: &mut dyn Engine, gpu: u32) {
+        if self
+            .moving
+            .as_ref()
+            .is_some_and(|moving| moving.moved.source.gpu == gpu)
+            && let Some(MappedMove { source, target, .. }) = self.end_move()
+        {
+            self.unpin_and_release_backing(os, engine, gpu, source.size, target);
+            self.unpin_and_release_backing(os, engine, gpu, source.size, source.backing);
+        }
+    }
+
+    /// A control is about to start a channel in `space`. If a move has stopped it, the channel may write to memory that is
+    /// already copied: the move is given up. Also when `space` is not known (0).
+    pub fn note_start(&self, gpu: u32, space: u64) {
+        self.disturb(|moved| moved.source.gpu == gpu && (space == 0 || space == moved.space));
+    }
+
+    /// A driver call for `client` is about to run. The process that owns moving memory waits, but another one can have the
+    /// client's file too: a move of the client's memory is given up.
+    pub fn note_call(&self, client: u32) {
+        self.disturb(|moved| moved.source.client == client);
+    }
+
+    fn disturb(&self, by: impl FnOnce(&MappedMove) -> bool) {
+        if let Some(moving) = self.moving.as_ref().filter(|moving| by(&moving.moved)) {
+            moving
+                .disturbed
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Include references outside the memory table, even DMA reservations and pending cleanup.
@@ -10823,6 +11139,29 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.release_backing_if_unreferenced(os, engine, gpu, size, backing);
     }
 
+    pub fn add_semsurf_export_ref(&mut self, id: u32) {
+        if let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) {
+            s.refcount = s.refcount.saturating_add(1);
+            s.export_refs = s.export_refs.saturating_add(1);
+        }
+    }
+
+    pub fn release_semsurf_export_ref(
+        &mut self,
+        id: u32,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
+        let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) else {
+            return;
+        };
+        if s.export_refs == 0 {
+            return;
+        }
+        s.export_refs -= 1;
+        self.release_semsurf_ref(id, os, engine);
+    }
+
     pub fn release_semsurf_ref(&mut self, id: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) else {
             return;
@@ -10833,22 +11172,114 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    /// Frees the surfaces that [`Self::remove_gpu_except`] left without an entry.
+    /// Pins a semaphore surface's semaphore and optional max-submitted backings, rolling back
+    /// the semaphore pin if the max backing pin fails.
+    pub fn pin_semsurf_backings(
+        &mut self,
+        sem_gpu: u32,
+        sem_backing: Backing,
+        max_gpu: u32,
+        max_backing: Option<Backing>,
+    ) -> bool {
+        #[cfg(test)]
+        if self.fail_sem_surf_pin {
+            return false;
+        }
+        if !self.memory.pin_export(sem_gpu, sem_backing) {
+            return false;
+        }
+        if let Some(max_b) = max_backing {
+            if !self.memory.pin_export(max_gpu, max_b) {
+                self.memory.unpin_export(sem_gpu, sem_backing);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Clears `sem_surfs[idx]` in place and unpins/releases its semaphore and optional max backings.
+    #[inline(never)]
+    fn release_semsurf_slot(&mut self, idx: usize, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
+        let Some(surface) = self.sem_surfs[idx].as_ref() else {
+            return;
+        };
+        let (sem_gpu, sem_size, sem_backing) =
+            (surface.sem_gpu, surface.sem_size, surface.sem_backing);
+        let (max_gpu, max_size, max_backing) =
+            (surface.max_gpu, surface.max_size, surface.max_backing);
+        self.sem_surfs[idx] = None;
+        self.unpin_and_release_backing(os, engine, sem_gpu, sem_size, sem_backing);
+        if let Some(max_b) = max_backing {
+            self.unpin_and_release_backing(os, engine, max_gpu, max_size, max_b);
+        }
+    }
+
+    /// Frees the surfaces and orphaned aliases that [`Self::remove_gpu_except`] left without an entry.
     pub fn reap_semsurfs(&mut self, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if !self.semsurfs_orphaned {
             return;
         }
         self.semsurfs_orphaned = false;
+        // Release orphaned `sem_surfs` aliases whose class entries GPU teardown already removed
+        // (including when the same handle was later reused for another object or surface instance).
+        for idx in 0..self.sem_surfs.len() {
+            let Some(alias) = self.sem_surfs[idx].as_ref() else {
+                continue;
+            };
+            let (client, handle, semsurf_id) = (alias.client, alias.handle, alias.semsurf_id);
+            if self
+                .find(client, handle)
+                .is_none_or(|e| e.kind != Kind::SemaphoreSurface || e.instance != semsurf_id)
+            {
+                self.release_semsurf_slot(idx, os, engine);
+            }
+        }
+        // Remove non-callback waiters whose owning SemaphoreSurface handle was dropped by GPU
+        // teardown (or reused for a different surface instance), even if an export FD keeps the
+        // SemSurfEntry alive. Kernel callback waiters (`callback_fn != 0`) are intentionally
+        // preserved across GPU teardown until they fire or `drop_semsurf_callback_waiters` drops
+        // them (see `semsurf_poll_tests::a_close_frees_the_surfaces_that_a_gpu_teardown_left`).
+        let mut orphaned = [(0u32, 0u32, 0u32); 8];
+        loop {
+            let mut count = 0usize;
+            for w in self.semsurf_waiters.iter().flatten() {
+                let key = (w.client, w.handle, w.semsurf_id);
+                if w.callback_fn == 0
+                    && w.handle != 0
+                    && self.find(w.client, w.handle).is_none_or(|e| {
+                        e.kind != Kind::SemaphoreSurface || e.instance != w.semsurf_id
+                    })
+                    && !orphaned[..count].contains(&key)
+                {
+                    if count == orphaned.len() {
+                        break;
+                    }
+                    orphaned[count] = key;
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            for &(c, h, sid) in &orphaned[..count] {
+                let detached = |w: &SemSurfWaiter| {
+                    w.callback_fn == 0 && w.client == c && w.handle == h && w.semsurf_id == sid
+                };
+                self.remove_semsurf_waiters(&detached, os);
+            }
+        }
         for idx in 0..self.semsurfs.len() {
             let Some(surface) = &mut self.semsurfs[idx] else {
                 continue;
             };
             let id = surface.id;
+            let export_refs = surface.export_refs;
             let names = |e: &Entry| e.kind == Kind::SemaphoreSurface && e.instance == id;
-            // only entries hold references, and the teardown did not give back those of the ones it dropped
-            let left = self.entries.iter().flatten().filter(|e| names(e)).count();
+            // Preserve FD-held export references alongside remaining live class entries.
+            let left = (self.entries.iter().flatten().filter(|e| names(e)).count() as u32)
+                .saturating_add(export_refs);
             if left > 0 {
-                surface.refcount = left as u32;
+                surface.refcount = left;
             } else {
                 self.drop_semsurf(id, os, engine);
             }
@@ -10956,6 +11387,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             id,
             memory_id: id,
             refcount: 1,
+            export_refs: 0,
             gpu: 1,
             sem_pin,
             max_pin: 0,
@@ -11547,6 +11979,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub fn has_pending_semsurf_work(&self) -> bool {
         self.has_semsurf_waiters() || self.has_pending_semsurf_thresholds()
+    }
+
+    #[inline(never)]
+    fn remove_semsurf_handle_waiters(
+        &mut self,
+        client: u32,
+        handle: u32,
+        semsurf_id: u32,
+        os: &mut dyn OsMemory,
+    ) {
+        let of_handle = |w: &SemSurfWaiter| {
+            w.client == client && w.handle == handle && w.semsurf_id == semsurf_id
+        };
+        self.remove_semsurf_waiters(&of_handle, os);
     }
 
     pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
@@ -13013,22 +13459,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let slot = self.entry_slot(client, handle)?;
         self.entries[slot]
     }
-    fn find_device(&self, client: u32, handle: u32) -> Option<Entry> {
+    fn device_slot(&self, client: u32, handle: u32) -> Option<usize> {
         if handle == 0 {
             return None;
         }
+        let is_device = |e: &Entry| e.kind == Kind::Device;
         if self.entry_index.is_active() {
-            let slot =
-                lowest_indexed_slot_where(&self.entries, &self.entry_index, client, handle, |e| {
-                    e.kind == Kind::Device
-                })?;
-            return self.entries[slot];
+            return lowest_indexed_slot_where(
+                &self.entries,
+                &self.entry_index,
+                client,
+                handle,
+                is_device,
+            );
         }
-        self.entries
-            .iter()
-            .flatten()
-            .find(|e| e.client == client && e.handle == handle && e.kind == Kind::Device)
-            .copied()
+        self.entries.iter().position(|e| {
+            e.is_some_and(|e| e.client == client && e.handle == handle && is_device(&e))
+        })
+    }
+    fn find_device(&self, client: u32, handle: u32) -> Option<Entry> {
+        self.entries[self.device_slot(client, handle)?]
     }
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().flatten()
@@ -13426,6 +13876,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -13935,6 +14386,42 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.refresh_virtual_roots_for_space(gpu, space_id);
         status::OK
     }
+    /// The four control values have the same encoding as NVOS32_ATTR_PHYSICALITY.
+    fn set_device_vidmem_physicality(&mut self, client: u32, handle: u32, value: u32) -> NvStatus {
+        if value > 3 {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(entry) = self
+            .device_slot(client, handle)
+            .and_then(|slot| self.entries[slot].as_mut())
+        else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        entry.vidmem_physicality = value;
+        status::OK
+    }
+    /// Applies the Device default to a full vidmem block and returns the GPU of its parent.
+    pub fn prepare_video_request(
+        &self,
+        client: u32,
+        parent: u32,
+        params: &mut [u8],
+    ) -> Option<u32> {
+        let params = params.first_chunk_mut::<{ memory::PARAMS }>()?;
+        // A Device handle may be shadowed by a newer Memory entry, so look up Device entries only.
+        let device = self.find_device(client, parent).or_else(|| {
+            let sub = self
+                .find(client, parent)
+                .filter(|e| e.kind == Kind::Subdevice)?;
+            self.find_device(sub.client, sub.parent)
+        })?;
+        // USE_EGM keeps its original physicality even on the local vidmem route (stock divergence SD-5204).
+        if get(params, 28) & (1 << 24) == 0 {
+            let attr = memory::default_physicality(get(params, 24), device.vidmem_physicality);
+            put(params, 24, attr);
+        }
+        Some(device.gpu_id)
+    }
     /// Records the page directory for a Device (`0x80`) default VA space (`hVASpace == 0`)
     /// and propagates it to all Devices sharing the same nonzero `default_space_id` on that GPU.
     pub fn set_device_default_directory(
@@ -14117,6 +14604,109 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
             .map(|entry| &mut entry.state)
+    }
+
+    pub fn sem_surf(&self, client: u32, handle: u32) -> Option<&SemaphoreSurfaceEntry> {
+        let sid = self
+            .find(client, handle)
+            .filter(|e| e.kind == Kind::SemaphoreSurface)?
+            .instance;
+        self.sem_surfs.iter().flatten().find(|entry| {
+            entry.client == client && entry.handle == handle && entry.semsurf_id == sid
+        })
+    }
+
+    #[inline(never)]
+    pub fn dup_sem_surf(
+        &mut self,
+        src_client: u32,
+        src_handle: u32,
+        dst_client: u32,
+        dst_handle: u32,
+    ) -> NvStatus {
+        let Some(src) = self.sem_surf(src_client, src_handle).copied() else {
+            return status::OK;
+        };
+        self.insert_sem_surf_copy_for(dst_client, dst_handle, &src)
+    }
+
+    #[inline(never)]
+    pub fn insert_sem_surf_copy_for(
+        &mut self,
+        dst_client: u32,
+        dst_handle: u32,
+        src: &SemaphoreSurfaceEntry,
+    ) -> NvStatus {
+        if self.sem_surf(dst_client, dst_handle).is_some() {
+            return status::INSERT_DUPLICATE_NAME;
+        }
+        if !self.find(dst_client, dst_handle).is_some_and(|entry| {
+            entry.kind == Kind::SemaphoreSurface
+                && entry.instance == src.semsurf_id
+                && self.find_semsurf(entry.instance).is_some()
+        }) {
+            return status::OBJECT_NOT_FOUND;
+        }
+        #[cfg(test)]
+        if self.fail_sem_surf_copy {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        let Some(slot_idx) = self.sem_surfs.alloc_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        if !self.pin_semsurf_backings(src.sem_gpu, src.sem_backing, src.max_gpu, src.max_backing) {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        self.sem_surfs[slot_idx] = Some(SemaphoreSurfaceEntry {
+            client: dst_client,
+            handle: dst_handle,
+            ..*src
+        });
+        status::OK
+    }
+
+    #[inline(never)]
+    pub fn clear_semsurf_slot(&mut self, idx: usize) {
+        self.sem_surfs[idx] = None;
+    }
+
+    #[inline(never)]
+    fn release_semsurf_alias(
+        &mut self,
+        client: u32,
+        handle: u32,
+        semsurf_id: Option<u32>,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
+        let Some(idx) = self.sem_surfs.iter().position(|slot| {
+            slot.as_ref().is_some_and(|e| {
+                e.client == client
+                    && e.handle == handle
+                    && semsurf_id.is_none_or(|sid| e.semsurf_id == sid)
+            })
+        }) else {
+            return;
+        };
+        self.release_semsurf_slot(idx, os, engine);
+    }
+
+    /// Releases a removed semaphore surface handle: drops its alias and export pins, removes
+    /// handle-scoped waiters, cancels its kernel event, and decrements the shared surface refcount.
+    #[inline(never)]
+    fn release_semsurf_object(
+        &mut self,
+        entry: &Entry,
+        owner: u32,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
+        self.release_semsurf_alias(entry.client, entry.handle, Some(entry.instance), os, engine);
+        if entry.instance != 0 {
+            self.remove_semsurf_handle_waiters(entry.client, entry.handle, entry.instance, os);
+            os.cancel_kernel_event(owner, entry.client, entry.handle);
+            self.release_semsurf_ref(entry.instance, os, engine);
+        }
     }
     /// Allocates a unique non-overlapping GPU VA for dynamic `NV01_MEMORY_VIRTUAL` (`0x70`)
     /// / `NVOS46` (`DMA_OFFSET_FIXED_FALSE` with `in_va == 0`) and compute `SMSKED_MESSAGE`
@@ -15016,6 +15606,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .iter()
                 .flatten()
                 .any(|(source, _)| source.client == client && source.gpu == gpu_id)
+            || self.sem_surfs.iter().flatten().any(|entry| {
+                entry.client == client && (entry.sem_gpu == gpu_id || entry.max_gpu == gpu_id)
+            })
     }
     pub fn remove_client(&mut self, os: &mut dyn OsMemory, client: u32) {
         self.remove_client_inner(os, client, None);
@@ -15095,6 +15688,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 if entry.client == client {
                     let _ = self.entries.clear_slot(idx);
                     self.unindex_entry(idx, &entry);
+                    if entry.kind == Kind::SemaphoreSurface {
+                        if let Some(engine) = engine.as_mut() {
+                            self.release_semsurf_object(&entry, entry.gpu_id, os, &mut **engine);
+                        } else {
+                            let mut no_eng = channel::NoEngine;
+                            self.release_semsurf_object(&entry, entry.gpu_id, os, &mut no_eng);
+                        }
+                    }
                 }
             }
         }
@@ -15571,6 +16172,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             dma_limit: 0,
             default_pdb,
             default_space_id,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -15614,6 +16216,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -15919,10 +16522,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// 0x40 (`memory::video`): frames of the GPU's physical memory allocator.
     fn video_memory(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
-        let Some(device) = self.device_above(object) else {
+        let Some(gpu_id) = self
+            .classes
+            .prepare_video_request(object.client, object.parent, params)
+        else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let (region, turing_plus, geom) = match self.gpus.facts_mut(device.gpu_id) {
+        let (region, turing_plus, geom) = match self.gpus.facts_mut(gpu_id) {
             Some(facts) if facts.boot0 != 0 => (
                 facts.video,
                 !facts.is_gv100() && facts.arch()[0] >= 0x160,
@@ -15940,7 +16546,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let compr_req = (get(params, 24) >> 12) & 3;
-        let gpu_id = device.gpu_id;
         let eviction = self.engine.eviction_engine(gpu_id).is_some();
         if eviction {
             self.classes.memory.enable_eviction_tracking();
@@ -16054,10 +16659,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         // depth/stencil (`kind` 1 | 16) uses the Z-kind table; all non-depth VRAM uses `0x06`
         // (`NV_MMU_PTE_KIND_GENERIC_MEMORY`, even when `attr` does not set block-linear).
         if (pte_kind == 0 || pte_kind == 0xfe)
-            && self
-                .gpus
-                .facts_mut(device.gpu_id)
-                .is_some_and(|f| f.uses_gsp_rm())
+            && self.gpus.facts_mut(gpu_id).is_some_and(|f| f.uses_gsp_rm())
         {
             let alloc_kind = get(&reply, 4);
             let out_attr = get(&reply, 24);
@@ -16069,7 +16671,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             memory::Object {
                 client: object.client,
                 handle: object.handle,
-                gpu: device.gpu_id,
+                gpu: gpu_id,
                 size: granted.size,
                 backing: Backing::Video {
                     offset: granted.offset,
@@ -17262,6 +17864,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .channels
                         .evict_ctx(&mut *self.engine, client, params)
                 }
+                (Kind::Subdevice, CMD_GR_SET_CTXSW_PREEMPTION_MODE) => classes
+                    .channels
+                    .set_ctxsw_preemption_mode(&mut *self.engine, client, entry.gpu_id, params),
                 _ => status::NOT_SUPPORTED,
             };
         classes
@@ -17722,6 +18327,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -17799,6 +18405,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let h_sem = if params.len() >= 4 { get(params, 0) } else { 0 };
         let h_max = if params.len() >= 8 { get(params, 4) } else { 0 };
         let mut semsurf_id = 0u32;
+        let mut pinned_sem: Option<memory::Object> = None;
+        let mut pinned_max: Option<memory::Object> = None;
+        let mut alias_slot_idx: Option<usize> = None;
         if h_sem != 0 {
             let Some(sem_mem) = self.classes.memory.find(object.client, h_sem) else {
                 return status::INVALID_OBJECT_HANDLE;
@@ -17883,6 +18492,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 id,
                 memory_id,
                 refcount: 1,
+                export_refs: 0,
                 gpu: gpu_id,
                 sem_pin: sem_pin_h,
                 max_pin: max_pin_h,
@@ -17897,6 +18507,55 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 return status::INSUFFICIENT_RESOURCES;
             }
+            // Mirror into `sem_surfs` for alias/dup and POSIX FD export/import lifecycle.
+            // System, Video, and nonzero-lock UserPages backings have a resource key for
+            // `pin_export`/`unpin_export`. 32-bit surfaces read/write the max backing as System
+            // memory, while 64-bit surfaces never read it and can accept nonzero-lock UserPages.
+            let max_entry = if same_as_sem { Some(sem_mem) } else { max_mem };
+            let pinnable = |b: memory::Backing| {
+                matches!(
+                    b,
+                    memory::Backing::System { .. } | memory::Backing::Video { .. }
+                )
+            };
+            let max_ok = |m: memory::Object| {
+                pinnable(m.backing)
+                    || (is_64bit
+                        && matches!(m.backing, memory::Backing::UserPages { lock, .. } if lock != 0))
+            };
+            if !pinnable(sem_mem.backing) || max_entry.is_some_and(|m| !max_ok(m)) {
+                self.classes.release_semsurf_ref(id, self.os, self.engine);
+                return status::INVALID_OBJECT_HANDLE;
+            }
+            let Some(sem_slot_idx) = self.classes.sem_surfs.alloc_slot() else {
+                self.classes.release_semsurf_ref(id, self.os, self.engine);
+                return status::INSUFFICIENT_RESOURCES;
+            };
+            if !self.classes.pin_semsurf_backings(
+                sem_mem.gpu,
+                sem_mem.backing,
+                max_entry.map_or(0, |m| m.gpu),
+                max_entry.map(|m| m.backing),
+            ) {
+                self.classes.release_semsurf_ref(id, self.os, self.engine);
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            self.classes.sem_surfs[sem_slot_idx] = Some(SemaphoreSurfaceEntry {
+                client: object.client,
+                handle: object.handle,
+                semsurf_id: id,
+                sem_gpu: sem_mem.gpu,
+                sem_size: sem_mem.size,
+                sem_backing: sem_mem.backing,
+                max_gpu: max_entry.map_or(0, |m| m.gpu),
+                max_size: max_entry.map_or(0, |m| m.size),
+                max_backing: max_entry.map(|m| m.backing),
+                same_as_sem,
+                is_64bit,
+            });
+            pinned_sem = Some(sem_mem);
+            pinned_max = max_entry;
+            alias_slot_idx = Some(sem_slot_idx);
             // Match `semsurfConstruct_IMPL` (`0x26a879..0x26a8bf`): initialize every slot's
             // monitored-fence threshold (`+0x10`) to `u64::MAX` when monitored fences are enabled.
             if monitored_fence {
@@ -17930,15 +18589,27 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             ctxdma_memory_id: 0,
             is_notifier: false,
         });
-        if st != status::OK && semsurf_id != 0 {
-            self.classes
-                .release_semsurf_ref(semsurf_id, self.os, self.engine);
+        if st != status::OK {
+            if let Some(m) = pinned_sem {
+                self.classes.memory.unpin_export(m.gpu, m.backing);
+            }
+            if let Some(m) = pinned_max {
+                self.classes.memory.unpin_export(m.gpu, m.backing);
+            }
+            if let Some(idx) = alias_slot_idx {
+                self.classes.clear_semsurf_slot(idx);
+            }
+            if semsurf_id != 0 {
+                self.classes
+                    .release_semsurf_ref(semsurf_id, self.os, self.engine);
+            }
         }
         st
     }
@@ -18920,22 +19591,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             self.classes
                 .remove_with_engine(object.client, object.handle, &mut *self.engine)
         else {
+            // GPU teardown can drop the class entry while its semaphore-surface alias remains.
+            self.classes.release_semsurf_alias(
+                object.client,
+                object.handle,
+                None,
+                self.os,
+                self.engine,
+            );
             self.classes
                 .retry_pending_native_root_releases(&mut *self.engine);
             return;
         };
-        if entry.kind == Kind::SemaphoreSurface && entry.instance != 0 {
-            if !self
-                .classes
-                .has_client_semsurf_handle(object.client, entry.instance)
-            {
-                self.classes
-                    .remove_client_semsurf_waiters(object.client, entry.instance, self.os);
-                self.os
-                    .cancel_kernel_event(entry.gpu_id, object.client, object.handle);
-            }
+        if entry.kind == Kind::SemaphoreSurface {
             self.classes
-                .release_semsurf_ref(entry.instance, self.os, self.engine);
+                .release_semsurf_object(&entry, entry.gpu_id, self.os, self.engine);
         }
         if entry.kind == Kind::VaSpace {
             self.classes
@@ -19179,6 +19849,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             return status::NOT_SUPPORTED;
         };
         let system = self.gpus.props;
+        if entry.kind == Kind::Subdevice
+            && method.id == CMD_GR_SET_CTXSW_PREEMPTION_MODE
+            && system.v100_cilp
+            && self
+                .gpus
+                .facts(entry.gpu_id)
+                .is_some_and(GpuFacts::is_gv100)
+        {
+            return self.channel_control(object, &entry, method.id, params);
+        }
         if method.id == CMD_CC_CAPABILITIES {
             return cc_capabilities(&system, params);
         }
@@ -19719,7 +20399,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_channel_info_for_gpu(gpu, params)
             }
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::thermal_channel_status_gp100(gpu.temp_celsius, params)
+                crate::rmapi::nvml_ctrl::thermal_channel_status_gp100_opt(
+                    gpu.known_temp_celsius(),
+                    params,
+                )
             }
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gv100() => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(gpu, params)
@@ -19910,6 +20593,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            ctrl_ext2::CMD_PERF_A0B1
+                if let Some(clocks) = gpu
+                    .tesla_clocks()
+                    .filter(|c| c.vfe_vars_read && c.vfe_var_info_read) =>
+            {
+                crate::rmapi::nvml_ctrl::perf_vfe_vars_info_tesla(clocks, params)
+            }
             ctrl_ext4::CMD_PERF_A0B3
                 if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.vfe_vars_read) =>
             {
@@ -20006,18 +20696,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_MONITOR_GET_INFO => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params)
             }
-            // Integrated energy from runtime worker power readings (stock divergence SD-3278).
-            CMD_PMGR_PWR_MONITOR_GET_STATUS
-                if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>
-            {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_energy(
-                    gpu.live_power_mw,
-                    gpu.live_energy_mj,
-                    params,
-                )
-            }
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
+                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_for_gpu(gpu, params)
             }
             CMD_PMGR_PWR_POLICY_GET_INFO
             | CMD_PMGR_PWR_POLICY_GET_CONTROL
@@ -20031,65 +20711,39 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_without_limit(method.id, params)
             }
-            CMD_PMGR_PWR_POLICY_GET_INFO if is_gp100_recorded_board(gpu) => {
-                crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_info(gpu.pwr_limits(), params)
-            }
-            CMD_PMGR_PWR_POLICY_GET_INFO => {
-                let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_for_limits(limits, params)
-            }
-            CMD_PMGR_PWR_POLICY_IDX_INFO_GET if is_gp100_recorded_board(gpu) => {
-                crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_idx_info(gpu.pwr_limits(), params)
-            }
-            CMD_PMGR_PWR_POLICY_IDX_INFO_GET => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_info_for_limits(
-                    gpu.pwr_limits(),
-                    params,
-                )
-            }
-            CMD_PMGR_PWR_POLICY_GET_CONTROL if is_gp100_recorded_board(gpu) => {
-                crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_control(
-                    gpu.pwr_limits(),
+            CMD_PMGR_PWR_POLICY_GET_INFO => gpu.with_pwr_policies(|policies| {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info(policies, params)
+            }),
+            CMD_PMGR_PWR_POLICY_IDX_INFO_GET => gpu.with_pwr_policies(|policies| {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_info(policies, params)
+            }),
+            CMD_PMGR_PWR_POLICY_GET_CONTROL => gpu.with_pwr_policies(|policies| {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control(
+                    policies,
                     gpu.power_limit_mw,
                     params,
                 )
-            }
-            CMD_PMGR_PWR_POLICY_GET_CONTROL => {
-                let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control_for_limits(
-                    limits,
-                    gpu.power_limit_mw,
-                    params,
-                )
-            }
-            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => {
-                let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get_for_limits(
-                    limits,
-                    gpu.power_limit_mw,
-                    params,
-                )
-            }
-            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => {
-                let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_for_limits(
-                    limits,
-                    gpu.power_limit_mw,
-                    params,
-                )
-            }
-            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET => {
+            }),
+            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => match gpu.pwr_limit_in_force() {
+                Some(limit) => {
+                    crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get_mw(limit, params)
+                }
+                None => status::NOT_SUPPORTED,
+            },
+            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => match gpu.pwr_limit_in_force() {
+                Some(limit) => crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_mw(limit, params),
+                None => status::NOT_SUPPORTED,
+            },
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET => gpu.with_pwr_policies(|policies| {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_input_get(
-                    is_gp100_recorded_board(gpu),
-                    params,
+                    policies, params,
                 )
-            }
-            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET => {
+            }),
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET => gpu.with_pwr_policies(|policies| {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
-                    is_gp100_recorded_board(gpu),
-                    params,
+                    policies, params,
                 )
-            }
+            }),
             // On GSP-RM GPUs stock sends 0x2080e61e to GSP-RM (flags 0x44) and never applies or
             // stores the limit in the kernel. When the route is not taken here, refuse it rather
             // than accept it against the local (pre-GSP) bounds.
@@ -21070,7 +21724,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // 0x20800513 `_nv058657rm` [A]: NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 (1432 bytes).
             CMD_THERMAL_SYSTEM_EXECUTE_V2 => {
-                crate::rmapi::nvml_ctrl::thermal_system_execute_v2(gpu.temp_celsius, params)
+                crate::rmapi::nvml_ctrl::thermal_system_execute_v2_opt(
+                    gpu.known_temp_celsius(),
+                    params,
+                )
             }
             // 0x2080852e `_nv057638rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_INFO (528 B R580 / 1432 B R620).
             ctrl_ext4::CMD_THERM_852E => crate::rmapi::nvml_ctrl::fan_cooler_get_info_with_pmu(
@@ -21233,14 +21890,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::INVALID_ARGUMENT,
             },
             ctrl_ext5::CMD_DEV_FIFO17_1713 => ctrl_ext5::fifo_caps_v2(gpu.arch()[0], params),
-            // 0x801308 `_nv022261rm` [A]: stores ZBC reference mode (< 4) at Device+0x1dc.
-            CMD_FB_SET_ZBC_REFERENCED => {
-                if get(params, 0) < 4 {
-                    status::OK
-                } else {
-                    status::INVALID_ARGUMENT
-                }
-            }
+            // 0x801308 [S] mem_mgr_ctrl.c `deviceCtrlCmdSetDefaultVidmemPhysicality`.
+            CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY => self.classes.set_device_vidmem_physicality(
+                object.client,
+                object.handle,
+                get(params, 0),
+            ),
             // 0x20801341 `_nv057683rm` [A]: sets MemorySystem+0x8c49 byte and returns NV_OK.
             CMD_FB_SET_MEMSYS_8C49 => status::OK,
             CMD_MC_QUERY_POWERGATING_PARAMETER | CMD_MC_SET_POWERGATING_PARAMETER => {
@@ -22356,6 +23011,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gpu.vbios_volt3x_built,
                 gpu.volt_legacy_block.as_ref(),
             ),
+            // `_nv058692rm` (`0x2080b201`, 2188 B): VOLT 3.x Voltage Rail Table 1.0 info.
+            ctrl_ext2::CMD_VOLT_B2_B201 => {
+                crate::rmapi::nvml_ctrl::volt_rails_get_info_for_gpu(gpu, params)
+            }
             // `_nv058682rm` (`0x2080b205`, 1800 B): VOLT 3.x Voltage Device Table 1.0 info.
             ctrl_ext2::CMD_VOLT_B2_B205 => match gpu.vbios_volt_devices {
                 Some(h) => {
@@ -22652,6 +23311,7 @@ mod waiter_tests {
             dma_limit: 0,
             default_pdb: pdb,
             default_space_id: sid,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -22675,6 +23335,7 @@ mod waiter_tests {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -22965,6 +23626,7 @@ mod waiter_tests {
             dma_limit: 0,
             default_pdb: pdb,
             default_space_id: sid,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -23167,6 +23829,7 @@ mod lowest_indexed_slot_tests {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -23486,6 +24149,7 @@ mod lowest_indexed_slot_tests {
             dma_limit: 0,
             default_pdb: Some(pdb_a),
             default_space_id: 77,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -23495,7 +24159,7 @@ mod lowest_indexed_slot_tests {
         assert!(classes.insert_entry(dev_entry).is_ok());
         // Insert a newer Memory entry sharing `(client, dev_h)` (as a native FD import over a
         // forwarded Device mirror can produce). `entry_index` chains newest first, so plain
-        // `find()` sees the Memory entry, while all 5 Device lookup paths must still find Device.
+        // `find()` sees the Memory entry, while all Device lookup paths must still find Device.
         assert!(classes
             .insert_entry(Entry {
                 kind: Kind::Memory,
@@ -23597,5 +24261,87 @@ mod lowest_indexed_slot_tests {
             },
         ));
         assert_eq!(extents_root_a.len(), 1);
+        for value in [1, 3] {
+            assert_eq!(
+                classes.set_device_vidmem_physicality(client, dev_h, value),
+                status::OK
+            );
+            assert_eq!(
+                classes
+                    .find_device(client, dev_h)
+                    .unwrap()
+                    .vidmem_physicality,
+                value
+            );
+            classes.entry_index = HandleIndex::new();
+        }
+        assert_eq!(
+            classes.set_device_vidmem_physicality(client, 0, 1),
+            status::OBJECT_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn video_request_finds_the_device_behind_a_shadowing_memory_entry() {
+        use crate::le::idx::{put_u32, u32 as word};
+        let mut classes: GpuClasses<64> = GpuClasses::new();
+        let client = 0xc1d0_0003;
+        let dev_h = 0x8003;
+        let sub_h = 0x2080_0003;
+        let gpu_id = 0x0c00;
+        let dev_entry = Entry {
+            client,
+            handle: dev_h,
+            parent: client,
+            kind: Kind::Device,
+            gpu_id,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            vidmem_physicality: 1,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
+            is_notifier: false,
+        };
+        assert!(classes.insert_entry(dev_entry).is_ok());
+        assert!(classes
+            .insert_entry(Entry {
+                kind: Kind::Memory,
+                vidmem_physicality: 0,
+                ..dev_entry
+            })
+            .is_ok());
+        assert!(classes
+            .insert_entry(Entry {
+                handle: sub_h,
+                kind: Kind::Subdevice,
+                parent: dev_h,
+                vidmem_physicality: 0,
+                ..dev_entry
+            })
+            .is_ok());
+        assert_eq!(
+            classes.find(client, dev_h).map(|e| e.kind),
+            Some(Kind::Memory)
+        );
+        for parent in [dev_h, sub_h] {
+            let mut params = [0u8; memory::PARAMS];
+            put_u32(&mut params, 24, 0);
+            assert_eq!(
+                classes.prepare_video_request(client, parent, &mut params),
+                Some(gpu_id)
+            );
+            assert_eq!(word(&params, 24), 1 << 27, "parent {parent:#x}");
+        }
     }
 }

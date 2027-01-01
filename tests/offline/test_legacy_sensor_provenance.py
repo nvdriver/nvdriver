@@ -22,7 +22,7 @@ class LegacySensorProvenanceTests(unittest.TestCase):
         fan_start = update.index("        if !f.is_gv100() {")
         fan_end = update.index("        let cur_gpc_khz", fan_start)
         util_start = update.index("        f.live_video_util =")
-        util_end = update.index("        let power_mw =", util_start)
+        util_end = update.index("        let power =", util_start)
         sample_start = update.index("nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(")
         sample_end = update.index(";", sample_start)
         fixture = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
