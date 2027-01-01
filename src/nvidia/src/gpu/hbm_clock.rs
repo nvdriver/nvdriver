@@ -1,8 +1,8 @@
 //! Live GV100 (Tesla V100) HBM2 memory-clock unlocker.
 //!
-//! Raises GV100 HBM2 memory clock from NVIDIA's driver-locked 877.5 MHz (`NDIV = 65`)
-//! to 1053.0 MHz (`NDIV = 78`, +20% bandwidth, default) or 1080.0 MHz (`NDIV = 80`, +23%)
-//! via a single write to the write-only multicast HBM PLL coefficient register `0x98BC98`,
+//! Raises GV100 HBM2 memory clock from NVIDIA's driver-locked 877.5 MHz (`NDIV = 65`), when
+//! `v100_hbm_ndiv` asks for it (default `0`: no write) and DRAM ECC is on, up to 1107.0 MHz
+//! (`NDIV = 82`, +26% bandwidth; stock divergence SD-5500) via a single write to the write-only multicast HBM PLL coefficient register `0x98BC98`,
 //! with full `PMC_BOOT_0` canary, PRI-ring read-guard, lock polling on every FBPA partition
 //! the FBIO floorsweep fuse leaves enabled (16 on a Tesla V100, 12 on a three-stack
 //! CMP 100-210), readback verification, and automatic rollback on failure.
@@ -59,6 +59,17 @@ pub const DEFAULT_TARGET_NDIV: u8 = 78;
 pub const SPRINT_TARGET_NDIV: u8 = 80;
 /// Hard safety ceiling (`82` = 1107.0 MHz, V100S factory spec).
 pub const MAX_SAFE_NDIV: u8 = 82;
+
+/// `NV_PFB_FBPA_ECC_CONTROL`, all partitions: bit 0 is the DRAM ECC enable of a GV100. The
+/// register the attach step and `GpuFacts::ecc_control_register` read for `ecc.mode.current`.
+pub const FBPA_ECC_CONTROL: u32 = 0x009a_050c;
+
+/// A raise above the baseline is made only with DRAM ECC on (stock divergence SD-5500). The
+/// backoff acts on the FBPA SEC/DED counters; with ECC off they see no error, and a word read
+/// wrong at a too-fast clock reaches the program unnoticed. A failed read refuses as well.
+pub const fn dram_ecc_guards_raise(ecc_control: u32) -> bool {
+    !is_bus_error(ecc_control) && ecc_control & 1 != 0
+}
 
 const LOCK_POLL_US: u32 = 20;
 const LOCK_TIMEOUT_POLLS: u32 = 25_000; // 500 ms
@@ -1053,6 +1064,9 @@ pub struct HbmSession {
     /// glitch at teardown cannot block restoring the card to `baseline`.
     pub enabled_fbpa_mask: Option<u16>,
     backoff_floor_limit: u8,
+    /// No target above the baseline for this bring-up: DRAM ECC is off (see
+    /// [`HbmSession::refuse_raises_without_ecc`]).
+    raises_refused: bool,
 }
 
 /// What an [`HbmSession`] step did to the HBM2 clock, for the kernel log (#399).
@@ -1092,6 +1106,9 @@ pub enum HbmOutcome {
     /// The PMU did not confirm the precharge time before the start; clock untouched, and
     /// writes stay inhibited.
     PrechargeUnconfirmed = 10,
+    /// DRAM ECC is off, so no raise is made in this bring-up (stock divergence SD-5500).
+    /// Lowering the clock still works.
+    EccOff = 11,
 }
 
 impl HbmSession {
@@ -1117,6 +1134,7 @@ impl HbmSession {
                         target_ndiv,
                         enabled_fbpa_mask: None,
                         backoff_floor_limit: STOCK_V100_NDIV,
+                        raises_refused: false,
                     },
                     HbmUnlockStatus::FailedRolledBack,
                 );
@@ -1138,6 +1156,7 @@ impl HbmSession {
                         target_ndiv,
                         enabled_fbpa_mask: Some(enabled_mask),
                         backoff_floor_limit: STOCK_V100_NDIV,
+                        raises_refused: false,
                     },
                     st,
                 )
@@ -1154,6 +1173,7 @@ impl HbmSession {
                         target_ndiv,
                         enabled_fbpa_mask: Some(enabled_mask),
                         backoff_floor_limit: STOCK_V100_NDIV,
+                        raises_refused: false,
                     },
                     st,
                 )
@@ -1168,6 +1188,7 @@ impl HbmSession {
                     target_ndiv,
                     enabled_fbpa_mask: Some(enabled_mask),
                     backoff_floor_limit: STOCK_V100_NDIV,
+                    raises_refused: false,
                 },
                 st,
             ),
@@ -1206,6 +1227,7 @@ impl HbmSession {
                         target_ndiv,
                         enabled_fbpa_mask: Some(enabled_mask),
                         backoff_floor_limit: STOCK_V100_NDIV,
+                        raises_refused: false,
                     },
                     st,
                 )
@@ -1220,6 +1242,7 @@ impl HbmSession {
                     target_ndiv,
                     enabled_fbpa_mask: Some(enabled_mask),
                     backoff_floor_limit: STOCK_V100_NDIV,
+                    raises_refused: false,
                 },
                 st,
             ),
@@ -1241,6 +1264,11 @@ impl HbmSession {
 
     /// Sets the highest believable factory floor from checked PCI product identity.
     /// A surveyed clock can be a stranded override after a rebind or reload.
+    ///
+    /// The baseline that the teardown writes back is capped at the same floor: a surveyed
+    /// clock above it is a raise that an earlier load did not undo (its restore failed and the
+    /// module was unloaded, or it stopped without a teardown), and writing that back would
+    /// leave the card raised after this unload too (stock divergence SD-5500).
     pub fn set_backoff_device_id(&mut self, device_id: Option<u16>) {
         const TESLA_V100S_PCIE_32GB: u16 = 0x1df6;
         self.backoff_floor_limit = if device_id == Some(TESLA_V100S_PCIE_32GB) {
@@ -1248,6 +1276,38 @@ impl HbmSession {
         } else {
             STOCK_V100_NDIV
         };
+        if let Some(base) = self.baseline
+            && base.mdiv() == STOCK_MDIV
+            && base.pldiv() == STOCK_PLDIV
+            && base.ndiv() > self.backoff_floor_limit
+        {
+            self.baseline = Some(base.with_ndiv(self.backoff_floor_limit));
+        }
+    }
+
+    /// Refuses every target above the baseline for the rest of this bring-up because DRAM ECC
+    /// is off ([`dram_ecc_guards_raise`]): without ECC the FBPA counters see no error, so the
+    /// backoff could not notice an unstable clock (stock divergence SD-5500). A request to
+    /// lower the clock, or `v100_hbm_ndiv = 0`, still goes through.
+    pub const fn refuse_raises_without_ecc(&mut self) {
+        self.raises_refused = true;
+    }
+
+    /// Whether [`Self::refuse_raises_without_ecc`] was called.
+    pub const fn raises_refused(&self) -> bool {
+        self.raises_refused
+    }
+
+    /// [`Self::outcome`] of a start that asked for `requested_ndiv`: a start whose raise was
+    /// refused because DRAM ECC is off reports [`HbmOutcome::EccOff`], also when nothing was
+    /// requested, so the log says that a later sysfs raise will not be made either.
+    pub const fn start_outcome(&self, status: HbmUnlockStatus) -> HbmOutcome {
+        let outcome = self.outcome(status);
+        if self.raises_refused && matches!(outcome, HbmOutcome::Disabled) {
+            HbmOutcome::EccOff
+        } else {
+            outcome
+        }
     }
 
     const fn backoff_baseline_ndiv(&self) -> u8 {
@@ -1701,7 +1761,14 @@ pub const QUIESCE_ABORT_LOG_INTERVAL_TICKS: u32 = 10;
 
 #[inline]
 const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) -> u8 {
-    user_target_ndiv(requested_ndiv, session.baseline_or_stock_ndiv())
+    let baseline_ndiv = session.baseline_or_stock_ndiv();
+    let target = user_target_ndiv(requested_ndiv, baseline_ndiv);
+    // Without DRAM ECC nothing above the baseline (stock divergence SD-5500).
+    if session.raises_refused && target > baseline_ndiv {
+        baseline_ndiv
+    } else {
+        target
+    }
 }
 
 const fn user_target_ndiv(requested_ndiv: u8, baseline_ndiv: u8) -> u8 {
@@ -3167,6 +3234,8 @@ pub(crate) mod tests {
         cfg: [u32; FBPA_COUNT],
         num_fbpas: u32,
         fbio_fuse: u32,
+        /// `FBPA_ECC_CONTROL`: DRAM ECC on, as on a Tesla V100 with the factory InfoROM.
+        ecc_control: u32,
         writes: usize,
         read_forbidden: bool,
     }
@@ -3181,6 +3250,7 @@ pub(crate) mod tests {
                 // Tesla V100 under the stock driver: 0x2243c = 0x10, 0x21c14 = 0.
                 num_fbpas: 0x10,
                 fbio_fuse: 0,
+                ecc_control: 1,
                 writes: 0,
                 read_forbidden: false,
             }
@@ -3201,6 +3271,9 @@ pub(crate) mod tests {
             }
             if offset == FUSE_OPT_FBIO {
                 return Ok(self.fbio_fuse);
+            }
+            if offset == FBPA_ECC_CONTROL {
+                return Ok(self.ecc_control);
             }
             for i in 0..FBPA_COUNT {
                 if offset == fbpa_cfg(i) {
@@ -5671,6 +5744,73 @@ pub(crate) mod tests {
         assert_eq!(sess.backoff.user_ndiv, 0);
         assert_eq!(sess.backoff.ceiling_ndiv, 63);
         assert_eq!(survey_gv100_hbm(&mut io).unwrap().ndiv(), 63);
+    }
+
+    /// A Tesla V100 PCIe 16 GB (`0x1db4`) found at a raise an earlier load did not undo: the
+    /// teardown goes back to the factory 877.5 MHz, not to the raise (stock divergence SD-5500).
+    /// A V100S keeps its 1107 MHz factory clock, and a coefficient with other dividers is left
+    /// as it was read.
+    #[test]
+    fn a_stranded_raise_is_not_the_baseline_the_teardown_restores() {
+        for (device_id, expected) in [(Some(0x1db4), 65), (None, 65), (Some(0x1df6), 82)] {
+            let mut io = MockGv100::new(82);
+            let (mut session, st) = HbmSession::begin(&mut io, 82, |_| {});
+            assert!(matches!(st, HbmUnlockStatus::AlreadyAtOrAbove { .. }));
+            session.set_backoff_device_id(device_id);
+            assert_eq!(session.baseline.map(HbmCoeff::ndiv), Some(expected));
+            assert!(session.restore(&mut io, |_| {}));
+            assert_eq!(survey_gv100_hbm(&mut io).map(HbmCoeff::ndiv), Some(expected));
+            assert_eq!(session.current_khz, u32::from(expected) * 13_500);
+        }
+        let mut io = MockGv100::new(82);
+        io.coeff = [0x0001_5203; FBPA_COUNT];
+        let (mut session, _) = HbmSession::begin(&mut io, 0, |_| {});
+        session.set_backoff_device_id(Some(0x1db4));
+        assert_eq!(session.baseline, Some(HbmCoeff(0x0001_5203)));
+    }
+
+    /// No raise without DRAM ECC: the start asks for none, a later sysfs raise is refused, and
+    /// lowering the clock still works (stock divergence SD-5500).
+    #[test]
+    fn without_dram_ecc_the_clock_is_not_raised_but_can_be_lowered() {
+        assert!(dram_ecc_guards_raise(1));
+        for word in [0, 0x1010, u32::MAX, 0xbadf_1100] {
+            assert!(!dram_ecc_guards_raise(word), "{word:#x}");
+        }
+
+        let mut io = MockGv100::new(65);
+        let (mut session, st) = HbmSession::begin(&mut io, 0, |_| {});
+        session.set_backoff_device_id(Some(0x1db4));
+        assert_eq!(session.start_outcome(st), HbmOutcome::Disabled);
+        session.refuse_raises_without_ecc();
+        assert!(session.raises_refused());
+        assert_eq!(session.start_outcome(st), HbmOutcome::EccOff);
+        let mut deferred = HbmDeferredStep::new();
+        for ndiv in [82, 67, 0] {
+            assert!(!deferred.record_user_write(ndiv, &mut session), "{ndiv}");
+            deferred.record_user_request(ndiv, &mut session);
+            assert!(deferred.poll_and_apply(&mut session, &mut io, true, |_| {}).is_none());
+            assert!(session.on_user_write(&mut io, ndiv, |_| {}).is_none());
+        }
+        assert_eq!((io.writes, session.current_khz), (0, 877_500));
+
+        // Found raised: any request, a raise too, brings it down to the factory clock.
+        for ndiv in [70, 82] {
+            let mut io = MockGv100::new(78);
+            let (mut session, _) = HbmSession::begin(&mut io, 0, |_| {});
+            session.set_backoff_device_id(Some(0x1db4));
+            session.refuse_raises_without_ecc();
+            let st = session.on_user_write(&mut io, ndiv, |_| {});
+            assert!(matches!(st, Some(HbmUnlockStatus::Unlocked { .. })), "{ndiv}");
+            assert_eq!(survey_gv100_hbm(&mut io).map(HbmCoeff::ndiv), Some(STOCK_V100_NDIV));
+        }
+
+        // An outcome that is not "nothing asked for" is reported as it is.
+        let mut io = MockGv100::new(65);
+        let (mut session, st) = HbmSession::begin(&mut io, 0, |_| {});
+        session.refuse_raises_without_ecc();
+        session.refuse_unconfirmed_precharge();
+        assert_eq!(session.start_outcome(st), HbmOutcome::PrechargeUnconfirmed);
     }
 
     #[test]

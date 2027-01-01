@@ -887,6 +887,44 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/kernel/gv100_objbus_load.rs` (`load_objbif`, comment `stock divergence SD-5211b`).
 - **Status:** open.
 
+### SD-5500: a GV100's HBM2 clock can be raised above the factory clock (`v100_hbm_ndiv`)
+
+- **Stock:** 580.178.04 leaves the HBM2 PLL of a GV100 at the clock the VBIOS set, 877.5 MHz (NDIV 65, 27 MHz / 2)
+  on a Tesla V100 PCIe 16 GB (`0x1db4`) and SXM2 board (the 877 MHz, 900 GB/s of NVIDIA's datasheet), and we know
+  of no step of it at run time (SD-192).
+- **nvdriver:** with `v100_hbm_ndiv` (or `v100_hbm_ndiv_map`) above the factory NDIV (at most 82) it writes `HBMPLL_COEFF_MC` (`0x98bc98`)
+  once at module load, after the precharge step (SD-193), and waits for every enabled FBPA PLL to lock and read back
+  the new coefficient; otherwise it rolls back. Default `0` writes nothing. The rungs are 13.5 MHz apart; 82
+  (1107 MHz, a V100S's factory clock) is the ceiling, and no board gets more.
+  - ECC: a raise is made only when DRAM ECC is on (`0x9a050c` bit 0, the register `ecc.mode.current` is read from).
+    With ECC off, or an unreadable register, the start logs "DRAM ECC is off" and refuses every target above the
+    factory clock until a bring-up with ECC on; lowering still works. The FBPA SEC/DED counters are sampled before the
+    raise and every second after it: a new single-bit error steps one rung down the ladder 82, 78, 74, 70, 67, 65, and a
+    double-bit error or an ECC Xid goes straight to the factory clock and keeps it there for the rest of the load.
+  - Unload: the teardown writes back the factory coefficient and reads it back. If that fails, the coefficient is kept
+    on the GPU object, and the next start on the same object restores it before anything else. A clock found above
+    877.5 MHz at a start (a raise that an earlier load could not undo before its module went) is not taken as the
+    factory clock: the teardown and `v100_hbm_ndiv=0` go to 877.5 MHz. Only a V100S PCIe (`0x1df6`) keeps 1107 MHz.
+  - A sysfs write after load is applied on the first 1 s tick with no GPU work: zero GR and FB busy counters and no
+    channel control or new RM object since the last tick. Only a step down after an ECC error quiesces the engines
+    itself (SD-192). A raise never does: the runlist pause does not hold off BAR1 accesses, and in the SD-192 run 48
+    words read through a busy BAR1 mapping around a step were wrong. NVML queries of a client that is already open
+    do not count as work (they are plain controls), but each new `nvidia-smi` process allocates RM objects, so
+    sampling with `nvidia-smi` every second, or an LLM server under steady load, can hold a live write off for as long
+    as it lasts. The supported way is to set the value at module load.
+- **Why:** HBM2 bandwidth limits LLM token generation and memory-bound kernels; the matrix measured +26.6% STREAM at
+  NDIV 82 on SXM2 boards. ECC is what makes the raise checkable, so it is a precondition. A live raise is a
+  convenience and is not worth an active quiesce that is known to miss BAR1 traffic.
+- **Stock's likely reason:** guess: NVIDIA validates each board at one memory clock, and ECC and HBM2 timing margins
+  are qualified there.
+- **Suspect it when:** a card loaded with `v100_hbm_ndiv` shows new ECC counts, Xid 48/63/64/94/95, wrong results or
+  a memory clock above 877 MHz after `rmmod`; a sysfs write that never takes effect (the card was never idle for a
+  second); or "DRAM ECC is off" on a card that should have ECC.
+- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`dram_ecc_guards_raise`, `HbmSession::refuse_raises_without_ecc`,
+  `HbmSession::set_backoff_device_id`, `HBM_BACKOFF_LADDER`), `src/nvidia/kernel/pmu_bringup.rs`
+  (`runtime_hbm_startup`, `runtime_hbm_teardown`), `kernel-open/nvidia/gpu_owner.c` (`v100_hbm_ndiv`).
+- **Status:** open.
+
 ---
 
 ## Memory and BAR1

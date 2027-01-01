@@ -6119,7 +6119,13 @@ fn runtime_hbm_startup(
     let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
     let retained = registers.retained_gv100_hbm();
     let may_change_clock = goes_on && precharged;
-    let requested = if may_change_clock { init_hbm_snap.ndiv } else { 0 };
+    // Stock divergence SD-5500: no raise without DRAM ECC. Read once per bring-up; the ECC
+    // mode only changes with a reset.
+    let ecc_guards_raise = nv_rs_core::gpu::hbm_clock::dram_ecc_guards_raise(
+        RegisterIo::read32(registers, nv_rs_core::gpu::hbm_clock::FBPA_ECC_CONTROL)
+            .unwrap_or(u32::MAX),
+    );
+    let requested = if may_change_clock && ecc_guards_raise { init_hbm_snap.ndiv } else { 0 };
     let needs_slot = requested != 0 || (may_change_clock && retained.is_some());
     let have_slot = !needs_slot || crate::rmapi_node::reserve_hbm_instability_slot(gpu_id);
     let target = if have_slot { requested } else { 0 };
@@ -6148,6 +6154,9 @@ fn runtime_hbm_startup(
         }
     }
     hbm_session.set_backoff_device_id(device_id);
+    if !ecc_guards_raise {
+        hbm_session.refuse_raises_without_ecc();
+    }
     if !may_change_clock {
         // Stock divergence SD-193. A refused start must not leave a baseline for
         // teardown to write through a slot already held by an earlier session.
@@ -6172,7 +6181,7 @@ fn runtime_hbm_startup(
         // Every other start outcome used to be silent (#399).
         log_hbm_outcome(
             &hbm_session,
-            hbm_session.outcome(init_hbm_st),
+            hbm_session.start_outcome(init_hbm_st),
             init_hbm_snap.ndiv,
         );
     }
