@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Linux services for the GA10x GSP-RM client (src/nvidia/kernel/ga10x_*.rs): log lines, a sleeping wait, PCI facts
  * and config space, a BAR0 fill, the CPU clocks, the caller's credentials, module parameters. No GPU logic lives here. */
 #include <linux/acpi.h>
@@ -47,6 +47,9 @@ MODULE_PARM_DESC(uvm_kchan, "GA10x/AD10x on GSP-RM: build the UVM kernel channel
 static uint uvm_r620_faults;
 module_param(uvm_r620_faults, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_faults, "GA10x/AD10x on GSP-RM: 2 registers the replayable fault buffer with GSP-RM and services it cancel-only on the UVM kernel channel (needs uvm_kchan=1); 3 also services faults on pageable (HMM) addresses once HMM is on; 0 off (default: 0)");
+static uint gsp_bar2_window;
+module_param(gsp_bar2_window, uint, 0444);
+MODULE_PARM_DESC(gsp_bar2_window, "Turing on GSP-RM: set up a 16 MiB BAR2 window onto the kernel-side video memory at boot, check it and log the result. 0 off (default), 1 on but unused, 2 on and time page table writes through BAR1, PRAMIN and BAR2 at boot, 3 write the GPU's page tables through it");
 static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees, and each cancel the UVM R620 servicer issues, with one representative fault for a cancel that covers several (default: 0)");
@@ -55,8 +58,7 @@ MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored 
 static bool gsp_strict;
 module_param(gsp_strict, bool, 0444);
 MODULE_PARM_DESC(gsp_strict,
-                 "GMCAPI GSP-RM: fail where stock only logs: an OOMRPT region that cannot be set up fails the boot "
-                 "(default: 0, as stock)");
+                 "GMCAPI GSP-RM: fail the boot if an OOMRPT region cannot be set up (default: 0)");
 
 bool nv_rs_gsp_strict_enabled(void);
 bool nv_rs_gsp_strict_enabled(void)
@@ -67,14 +69,20 @@ bool nv_rs_gsp_strict_enabled(void)
 static char *ga10x_gsp_rm = "580";
 module_param(ga10x_gsp_rm, charp, 0444);
 MODULE_PARM_DESC(ga10x_gsp_rm, "GA10x path: GSP-RM release to boot. 580 (580.178.04, default); a release with a "
-                 "compiled-in driver profile (e.g. 615.71.09, firmware nvidia/<release>/{gsp,ucodes}_ga10x.bin); "
-                 "its major (615: the newest profile of it); or auto (the newest profile whose firmware is "
-                 "installed). Also selects that release's userspace interface. See docs/DRIVER_PROFILES.md");
+                 "compiled-in driver profile (e.g. 615.71.09, firmware nvidia/<release>/{gsp,ucodes}_{ga10x,tu10x}.bin); "
+                 "its major (615: the newest profile of it); or auto (the newest profile whose GA10x pair is "
+                 "installed: a TU10x pair alone never selects one). Also selects that release's userspace interface. See docs/DRIVER_PROFILES.md");
 
 u32 nv_rs_uvm_r620_faults_param(void);
 u32 nv_rs_uvm_r620_faults_param(void)
 {
     return uvm_r620_faults;
+}
+
+u32 nv_rs_gsp_bar2_window_param(void);
+u32 nv_rs_gsp_bar2_window_param(void)
+{
+    return gsp_bar2_window;
 }
 
 bool nv_rs_uvm_kchan_enabled(void);
