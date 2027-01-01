@@ -1991,6 +1991,13 @@ impl ReplayableFaultRing {
                     if self.pending_first_cancelled.is_none() {
                         self.pending_first_cancelled = first_cancelled;
                     }
+                    // A page the confirming batch mapped owes its replay like on the success path
+                    // below; `flush_pending_replays` issues it before the retained cancel.
+                    if serviced {
+                        self.pending_replay_start = true;
+                        let target_pdb = if multi_pdb { None } else { single_pdb };
+                        self.record_pending_replay_pdb(target_pdb, multi_pdb);
+                    }
                     return Err(err);
                 }
             };
@@ -3010,6 +3017,10 @@ mod tests {
             ring_state.pending_cancel_global,
             "the interrupted drain lost its cancel obligation"
         );
+        assert!(
+            ring_state.pending_replay_start,
+            "the interrupted drain lost the replay the mapped page owes"
+        );
         assert_eq!(
             ring_state.pending_cancel_count, 1,
             "the interrupted drain lost the count of the cancels it queued"
@@ -3031,6 +3042,7 @@ mod tests {
         // The retry completes the cancellation: one `REPLAY_CANCEL_GLOBAL`, no second one, and the
         // fatal identity plus the 15 carried identities reach RC recovery.
         gpu.fail_get_at = u32::MAX;
+        let first_pass_writes = gpu.inner.inner.writes.len();
         let out = ring_state
             .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
             .unwrap();
@@ -3043,6 +3055,15 @@ mod tests {
                 .count(),
             1,
             "the retained cancel was not issued exactly once"
+        );
+        // The page the interrupted pass mapped is replayed before the retained cancel ends the rest.
+        let writes = &gpu.inner.inner.writes[first_pass_writes..];
+        let cancel_at = writes.iter().position(|&w| w == CANCEL_GLOBAL).unwrap();
+        assert!(
+            writes[..cancel_at]
+                .iter()
+                .any(|&(reg, _)| reg == MMU_INVALIDATE),
+            "the mapped page's replay did not precede the retained cancel: {writes:x?}"
         );
         assert_eq!(ring_state.total_cancels, 1);
         assert!(!ring_state.pending_cancel_global);
