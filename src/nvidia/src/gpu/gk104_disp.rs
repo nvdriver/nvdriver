@@ -22,6 +22,7 @@ use crate::le;
 use crate::rmapi::status::{BUSY_RETRY, INVALID_DATA, OBJECT_NOT_FOUND, TIMEOUT};
 
 use super::bar0_poll::read32_checked;
+use super::display_kms::EvoVblankError;
 use super::evo_pushbuf::{irq_regs, EVO_MAX_HEADS};
 use super::registers::RegisterIo;
 
@@ -214,6 +215,35 @@ fn aux_acquire(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
     Err(TIMEOUT)
 }
 
+/// Validates one AUX request and returns its transfer length.
+///
+/// Exactly one of `write_data` or `read_out` must be non-empty, each at most 16 bytes,
+/// the address must fit in 20 bits, and `cmd` must match the direction.
+fn aux_request_len(
+    cmd: u8,
+    addr: u32,
+    write_data: &[u8],
+    read_out: &[u8],
+) -> Result<usize, NvStatus> {
+    let both_empty = write_data.is_empty() && read_out.is_empty();
+    let both_non_empty = !write_data.is_empty() && !read_out.is_empty();
+    let is_write = !write_data.is_empty();
+    if addr >= (1 << 20)
+        || write_data.len() > 16
+        || read_out.len() > 16
+        || both_empty
+        || both_non_empty
+        || !aux_cmd_matches_direction(cmd, is_write)
+    {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(if is_write {
+        write_data.len()
+    } else {
+        read_out.len()
+    })
+}
+
 /// Executes a single 1..=16-byte Kepler DP AUX transaction (native or I2C-over-AUX).
 ///
 /// Exactly one of `write_data` or `read_out` must be non-empty. Always attempts to
@@ -227,23 +257,7 @@ pub fn aux_xfer(
     read_out: &mut [u8],
 ) -> Result<u32, NvStatus> {
     let b = aux_base_checked(port)?;
-    let both_empty = write_data.is_empty() && read_out.is_empty();
-    let both_non_empty = !write_data.is_empty() && !read_out.is_empty();
-    let is_write = !write_data.is_empty();
-    if addr >= (1 << 20)
-        || write_data.len() > 16
-        || read_out.len() > 16
-        || both_empty
-        || both_non_empty
-        || !aux_cmd_matches_direction(cmd, is_write)
-    {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
-    let len = if is_write {
-        write_data.len()
-    } else {
-        read_out.len()
-    };
+    let len = aux_request_len(cmd, addr, write_data, read_out)?;
     aux_transact(io, b, cmd, addr, len, write_data, read_out)
 }
 
@@ -376,22 +390,9 @@ fn aux_xfer_ack_retry_tracked(
         Ok(b) => b,
         Err(err) => return (Err(err), false),
     };
-    let both_empty = write_data.is_empty() && read_out.is_empty();
-    let both_non_empty = !write_data.is_empty() && !read_out.is_empty();
-    let is_write = !write_data.is_empty();
-    if addr >= (1 << 20)
-        || write_data.len() > 16
-        || read_out.len() > 16
-        || both_empty
-        || both_non_empty
-        || !aux_cmd_matches_direction(cmd, is_write)
-    {
-        return (Err(NvStatus::INVALID_ARGUMENT), false);
-    }
-    let len = if is_write {
-        write_data.len()
-    } else {
-        read_out.len()
+    let len = match aux_request_len(cmd, addr, write_data, read_out) {
+        Ok(len) => len,
+        Err(err) => return (Err(err), false),
     };
     let (attempts, delay_us) = retry;
     let mut ever_submitted = false;
@@ -661,13 +662,17 @@ const fn edid_checksum(block: &[u8]) -> u8 {
 
 /// Reads all 4 EVO head vblank interrupt status registers (`0x6100bc + head * 0x800`)
 /// first, then acknowledges pending heads W1C. Reading all heads before writing ensures
-/// a PRI fault on a later head never discards an already-cleared vblank; if a W1C write
-/// fails after earlier heads were acknowledged, returns the already-acknowledged mask.
-pub fn service_evo_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus> {
+/// a PRI fault on a later head never discards an already-cleared vblank; if a read or
+/// W1C write fails, returns [`EvoVblankError`] carrying both the failing status and any
+/// heads already W1C-acknowledged (matching [`super::display_kms::service_evo_vblank_irqs`]).
+pub fn service_evo_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, EvoVblankError> {
     let mut pending = 0u8;
     for h in 0..EVO_MAX_HEADS {
         let reg = NV_PDISP_DSI_RM_INTR_HEAD_BASE + h * NV_PDISP_HEAD_STRIDE;
-        let stat = read32_checked(io, reg)?;
+        let stat = read32_checked(io, reg).map_err(|status| EvoVblankError {
+            acknowledged_heads: 0,
+            status,
+        })?;
         if (stat & PDISP_INTR_HEAD_VBLANK) != 0 {
             pending |= 1u8 << h;
         }
@@ -676,8 +681,11 @@ pub fn service_evo_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus>
     for h in 0..EVO_MAX_HEADS {
         if (pending & (1u8 << h)) != 0 {
             let reg = NV_PDISP_DSI_RM_INTR_HEAD_BASE + h * NV_PDISP_HEAD_STRIDE;
-            if let Err(err) = io.write32(reg, PDISP_INTR_HEAD_VBLANK) {
-                return if acked != 0 { Ok(acked) } else { Err(err) };
+            if let Err(status) = io.write32(reg, PDISP_INTR_HEAD_VBLANK) {
+                return Err(EvoVblankError {
+                    acknowledged_heads: acked,
+                    status,
+                });
             }
             acked |= 1u8 << h;
         }
@@ -819,6 +827,11 @@ mod tests {
                     value & !CHNCTL_CORE_STATE
                 };
             }
+            for (h, stat) in self.head_stat.iter_mut().enumerate() {
+                if offset == NV_PDISP_DSI_RM_INTR_HEAD_BASE + (h as u32) * NV_PDISP_HEAD_STRIDE {
+                    *stat &= !value;
+                }
+            }
             Ok(())
         }
     }
@@ -882,16 +895,35 @@ mod tests {
         let mut io = MockPdisp::new(0, 0, 0, 0);
         io.head_stat[0] = PDISP_INTR_HEAD_VBLANK;
         io.head_stat[1] = 0xbadf_1100;
-        assert_eq!(service_evo_vblank_irqs(&mut io), Err(INVALID_STATE));
+        assert_eq!(
+            service_evo_vblank_irqs(&mut io),
+            Err(EvoVblankError {
+                acknowledged_heads: 0,
+                status: INVALID_STATE,
+            })
+        );
         assert_eq!(io.count, 0);
 
-        // Write fault on head 2 after head 0 was already W1C-cleared preserves head 0.
+        // Write fault on head 2 after head 0 was already W1C-cleared reports both the
+        // error and head 0's acknowledged mask; retrying after clearing the fault sees
+        // only head 2 still asserted and clears it.
         let mut io = MockPdisp::new(0, 0, 0, 0);
         io.head_stat[0] = PDISP_INTR_HEAD_VBLANK;
         io.head_stat[2] = PDISP_INTR_HEAD_VBLANK;
         io.fail_write_at = Some(0x0061_10bc);
-        assert_eq!(service_evo_vblank_irqs(&mut io), Ok(0b0001));
+        assert_eq!(
+            service_evo_vblank_irqs(&mut io),
+            Err(EvoVblankError {
+                acknowledged_heads: 0b0001,
+                status: NvStatus(0x59),
+            })
+        );
         assert_eq!(&io.writes[..io.count], [(0x0061_00bc, 1)]);
+        assert_eq!(io.head_stat[0], 0);
+        assert_eq!(io.head_stat[2], PDISP_INTR_HEAD_VBLANK);
+        io.fail_write_at = None;
+        assert_eq!(service_evo_vblank_irqs(&mut io), Ok(0b0100));
+        assert_eq!(io.head_stat[2], 0);
 
         let mut io = MockPdisp::new(0, 0, 0, 0);
         assert_eq!(
