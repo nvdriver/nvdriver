@@ -986,6 +986,7 @@ static int nv_rs_gem_zap_mappings_bounded(struct drm_gem_object *obj,
 static DEFINE_SPINLOCK(nv_rs_vidmem_put_lock);
 static LIST_HEAD(nv_rs_vidmem_put_list);
 
+#ifdef KBUILD_MODNAME
 /* stock divergence SD-5246: module builds cannot call dma_buf_put() (GPL-only); drop the file reference directly. */
 static void nv_rs_drm_dmabuf_put(struct dma_buf *dmabuf)
 {
@@ -996,6 +997,7 @@ static void nv_rs_drm_dmabuf_put(struct dma_buf *dmabuf)
 		fput(dmabuf->file);
 #endif
 }
+#endif
 
 static void nv_rs_vidmem_put_work_fn(struct work_struct *work)
 {
@@ -1022,7 +1024,11 @@ static void nv_rs_vidmem_put_work_fn(struct work_struct *work)
 		spin_unlock_irqrestore(&nv_rs_vidmem_put_lock, flags);
 
 		while (puts--)
+#ifdef KBUILD_MODNAME
 			nv_rs_drm_dmabuf_put(dmabuf);
+#else
+			dma_buf_put(dmabuf);
+#endif
 	}
 }
 static DECLARE_WORK(nv_rs_vidmem_put_work, nv_rs_vidmem_put_work_fn);
@@ -2574,7 +2580,11 @@ static struct dma_buf *nv_rs_gem_prime_export(struct drm_gem_object *obj, int fl
 			    mem->bar1_peer_suspended) {
 				mutex_unlock(&mem->bar1_lock);
 				kfree(entry);
+#ifdef KBUILD_MODNAME
 				nv_rs_drm_dmabuf_put(dmabuf);
+#else
+				dma_buf_put(dmabuf);
+#endif
 				nv_rs_kms_exit(idx);
 				return ERR_PTR(-ENODEV);
 			}
@@ -2585,7 +2595,11 @@ static struct dma_buf *nv_rs_gem_prime_export(struct drm_gem_object *obj, int fl
 			if (IS_ERR(priv)) {
 				mutex_unlock(&mem->bar1_lock);
 				kfree(entry);
+#ifdef KBUILD_MODNAME
 				nv_rs_drm_dmabuf_put(dmabuf);
+#else
+				dma_buf_put(dmabuf);
+#endif
 				nv_rs_kms_exit(idx);
 				return ERR_CAST(priv);
 			}
