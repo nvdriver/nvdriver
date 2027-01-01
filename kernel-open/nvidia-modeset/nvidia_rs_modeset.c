@@ -12117,7 +12117,7 @@ static void kms_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)
 /* The operations of the DRM module that reach the GPU keep it awake meanwhile, or bring it back first
  * (../nvidia/idle_power.h). The others use host state only, or need a lit head, which keeps the GPU awake
  * (kms_idle_blockers). semsurf_read may not sleep: a fence that waits is read again after the wake-up. Those that write
- * the display channels themselves fail when the GPU did not wake. */
+ * the display channels themselves fail when the GPU is not back. */
 
 static int kms_awake_query_connectors(struct nv_rs_kms_device *dev,
 		struct nv_rs_kms_connector_info *out_conns, u32 max_conns, u32 *out_count)
@@ -12229,7 +12229,7 @@ static int kms_awake_commit_head(struct nv_rs_kms_device *dev,
 		const struct nv_rs_kms_head_commit *commit)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = dev && nv_rs_idle_asleep(dev->gpu_id) ? -EIO : kms_commit_head(dev, commit);
+	int result = dev && nv_rs_idle_not_back(dev->gpu_id) ? -EIO : kms_commit_head(dev, commit);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12238,7 +12238,7 @@ static int kms_awake_commit_head(struct nv_rs_kms_device *dev,
 static int kms_awake_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = dev && nv_rs_idle_asleep(dev->gpu_id) ? -EIO : kms_move_cursor(dev, head, x, y);
+	int result = dev && nv_rs_idle_not_back(dev->gpu_id) ? -EIO : kms_move_cursor(dev, head, x, y);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12258,7 +12258,7 @@ static int kms_awake_get_crc32(struct nv_rs_kms_device *dev, u32 head, u32 *comp
 		u32 *rg_crc, u32 *out_crc)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = dev && nv_rs_idle_asleep(dev->gpu_id) ? -EIO : kms_get_crc32(dev, head, comp_crc, rg_crc, out_crc);
+	int result = dev && nv_rs_idle_not_back(dev->gpu_id) ? -EIO : kms_get_crc32(dev, head, comp_crc, rg_crc, out_crc);
 
 	nv_rs_idle_put_all(awake);
 	return result;

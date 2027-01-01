@@ -7553,6 +7553,13 @@ pub extern "C" fn nv_rs_ga10x_asleep(gpu_id: u32) -> bool {
         .any(|s| s.state.load(Ordering::Acquire) == SLEEPING && s.gpu_id.load(Ordering::Relaxed) == gpu_id)
 }
 
+/// Whether `gpu_id` is not back from a sleep: it still sleeps, or its restore failed and it waits for the restart that
+/// gives it new `Events`. Needs no lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_not_back(gpu_id: u32) -> bool {
+    nv_rs_ga10x_asleep(gpu_id) || with_active_events_irq(gpu_id, |ev| ev.is_sleep_quiesced()) == Some(true)
+}
+
 /// Whether GSP-RM can save its state on `gpu_id`, and nothing uses the GPU without the RM API node's lock, as the
 /// replayable fault service does (`uvm_r620_faults`, off by default).
 #[cfg(not(test))]
@@ -10699,7 +10706,7 @@ mod tests {
                     reader.join().unwrap();
                     assert_eq!(saver.join().unwrap(), 0);
                 });
-                assert!(nv_rs_ga10x_asleep(gpu_id));
+                assert!(nv_rs_ga10x_asleep(gpu_id) && nv_rs_ga10x_not_back(gpu_id));
                 assert!(with_active_events_irq(gpu_id, |_| 1u32).is_none());
 
                 // Successful sleep_restore keeps slot SLEEPING during wake_fn, then re-publishes ACTIVE.
@@ -10710,7 +10717,7 @@ mod tests {
                     0
                 });
                 assert_eq!(rc_ok, 0);
-                assert!(!nv_rs_ga10x_asleep(gpu_id));
+                assert!(!nv_rs_ga10x_asleep(gpu_id) && !nv_rs_ga10x_not_back(gpu_id));
                 assert_eq!(with_active_events_irq(gpu_id, |_| 9u32), Some(9));
 
                 // A timeout whose event pass found the slot asleep asks for another one at the restore.
@@ -10744,7 +10751,7 @@ mod tests {
                 assert_eq!(run_sleep_save(gpu_id, |_| 0), 0);
                 let rc_unpowered = run_sleep_restore(gpu_id, |_| EIO);
                 assert_eq!(rc_unpowered, EIO);
-                assert!(!nv_rs_ga10x_asleep(gpu_id));
+                assert!(!nv_rs_ga10x_asleep(gpu_id) && nv_rs_ga10x_not_back(gpu_id));
                 assert!(get(gpu_id).is_some());
                 assert_eq!(rearm_vblank_intr_irqsafe(gpu_id, 0), ENODEV);
                 let quiesced = with_active_events_irq(gpu_id, |ev| {

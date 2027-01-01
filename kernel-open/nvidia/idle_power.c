@@ -35,6 +35,7 @@ MODULE_PARM_DESC(rtd3_idle_vram_mb, "rtd3_idle=1: a GPU whose programs use more 
 
 extern u32 nv_rs_ga10x_idle_blockers(u32 gpu_id);
 extern bool nv_rs_ga10x_asleep(u32 gpu_id);
+extern bool nv_rs_ga10x_not_back(u32 gpu_id);
 extern void nv_rs_ga10x_sleep_reserve(u32 gpu_id, bool reserve);
 extern bool nv_rs_ga10x_sleep_quiesce(u32 gpu_id);
 extern bool nv_rs_ga10x_sleep_end(u32 gpu_id);
@@ -91,7 +92,7 @@ static u32 nv_rs_idle_look_blockers(struct nv_rs_idle_gpu *g)
     struct nv_rs_client_vram_snapshot vram;
     u32 blockers = 0;
 
-    g->takes_checked = atomic64_read(&g->takes);
+    g->takes_checked = atomic64_read_acquire(&g->takes); /* before the usage count; pairs with nv_rs_idle_take() */
     if (!nv_rs_pci_pm_only_lendable(g->pci, 1)) /* the caller's */
         blockers |= NV_RS_IDLE_BLOCK_PM_HELD;
     if (nv_rs_uvm_gpu_in_use(g->gpu_id))
@@ -306,9 +307,10 @@ static u32 nv_rs_idle_take(u32 gpu_id, bool all)
             continue;
         if (all)
             atomic64_inc(&g->activity);
-        atomic64_inc(&g->takes); /* before the reference, for nv_rs_idle_was_taken() */
         if (nv_rs_pci_power_get(g->pci))
             continue;
+        /* After the reference: a look for blockers that counts this take also sees the reference, or what it left. */
+        atomic64_inc_return(&g->takes);
         atomic_inc(&g->users);
         taken |= 1u << i;
     }
@@ -418,13 +420,11 @@ bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out)
     return armed;
 }
 
-bool nv_rs_idle_asleep(u32 gpu_id)
+bool nv_rs_idle_not_back(u32 gpu_id)
 {
-    struct nv_rs_idle_status status;
-
-    return atomic_read(&nv_rs_idle_count) && nv_rs_idle_status(gpu_id, &status) && status.asleep;
+    return nv_rs_idle_armed(gpu_id) && nv_rs_ga10x_not_back(gpu_id);
 }
-EXPORT_SYMBOL(nv_rs_idle_asleep);
+EXPORT_SYMBOL(nv_rs_idle_not_back);
 
 bool nv_rs_idle_armed(u32 gpu_id)
 {

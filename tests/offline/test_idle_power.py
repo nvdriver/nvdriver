@@ -41,6 +41,8 @@ typedef struct { int v; } atomic_t; typedef struct { long v; } atomic64_t;
 #define atomic_dec_and_test(a) (--(a)->v == 0)
 #define atomic64_read(a) ((a)->v)
 #define atomic64_inc(a) ((a)->v++)
+#define atomic64_inc_return(a) (++(a)->v)
+#define atomic64_read_acquire(a) ((a)->v)
 #define DEFINE_SPINLOCK(n) int n
 #define DEFINE_MUTEX(n) int n
 #define DECLARE_RWSEM(n) int n
@@ -114,9 +116,13 @@ static int pm_runtime_suspend(struct device *d)
         d->suspended = true;
     return error;
 }
+static void (*before_get)(void);
 static int nv_rs_pci_power_get(struct nv_rs_pci *p)
 {
-    int error = resume(&p->pdev->dev);
+    int error;
+    if (before_get)
+        before_get();
+    error = resume(&p->pdev->dev);
     if (!error)
         p->pdev->dev.usage++;
     return error;
@@ -154,6 +160,8 @@ static void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *p) { (void)p; }
 TEST = r"""
 u32 nv_rs_ga10x_idle_blockers(u32 id) { assert(id == 7); return blockers; }
 bool nv_rs_ga10x_asleep(u32 id) { return asleep; }
+static bool lost;
+bool nv_rs_ga10x_not_back(u32 id) { return asleep || lost; }
 void nv_rs_ga10x_sleep_reserve(u32 id, bool r) { }
 bool nv_rs_ga10x_sleep_quiesce(u32 id) { return quiet; }
 bool nv_rs_ga10x_sleep_end(u32 id) { if (end_ok) paused = false; return end_ok; }
@@ -207,6 +215,8 @@ static void probe_other(void)
     assert(g->pci == &other_pci);
 }
 static void touch(void) { nv_rs_idle_fault(7); }
+static u64 takes_at_get;
+static void count_takes(void) { takes_at_get = g->takes.v; }
 static void kms_call(void) { nv_rs_idle_put_all(nv_rs_idle_get(7)); }
 static void call(void) { nv_rs_idle_put_all(nv_rs_idle_get_all()); }
 
@@ -294,6 +304,15 @@ int main(void)
     after_scan = NULL;
     assert(kms_suspends && !save_calls);
     awake_with(1);
+    /* the same, when the call was let go on between its start and its reference */
+    {
+        u64 before = g->takes.v;
+
+        before_get = count_takes;
+        kms_call();
+        before_get = NULL;
+        assert(takes_at_get == before && (u64)g->takes.v == before + 1);
+    }
     /* a program that polls is named */
     call();
     look(1);
@@ -324,14 +343,17 @@ int main(void)
     look(3);
     asleep_now();
     no_power = true;
-    assert(nv_rs_idle_get(7) == 0 && nv_rs_idle_asleep(7));
+    assert(nv_rs_idle_get(7) == 0 && nv_rs_idle_not_back(7));
     nv_rs_pci_pm_lendable_remove(&pci);
     nv_rs_pci_power_put(&pci);
     assert(gpu.dev.usage == 0 && !pci.pm_lendable && !pci.pm_lent);
     no_power = false;
     call();
     awake_with(0);
-    assert(!nv_rs_idle_asleep(7));
+    assert(!nv_rs_idle_not_back(7));
+    lost = true; /* it woke without its state */
+    assert(nv_rs_idle_not_back(7) && !nv_rs_idle_not_back(8));
+    lost = false;
 
     /* the removal */
     nv_rs_pci_power_get(&pci);

@@ -4519,10 +4519,10 @@ pub(crate) unsafe fn set_vaspace_page_directory_staged(
                 None => {}
             }
         }
-        // A GPU that did not wake from an idle sleep: GSP-RM would never learn of the directory.
+        // A GPU that is not back from an idle sleep: GSP-RM would never learn of the directory.
         if dir.is_some()
             && crate::gsp_route::ga10x_page_directory_target(client, handle)
-                .is_some_and(|(gpu, _)| crate::ga10x::nv_rs_ga10x_asleep(gpu))
+                .is_some_and(|(gpu, _)| crate::ga10x::nv_rs_ga10x_not_back(gpu))
         {
             return PageDirectoryUpdate::Confirmed(nv_rs_core::rmapi::status::BUSY_RETRY);
         }
