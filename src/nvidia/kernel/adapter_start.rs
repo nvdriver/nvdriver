@@ -7941,7 +7941,7 @@ mod pm_verify_tests {
         }
     }
 
-    /// Stock divergence SD-P100IDLE: after `idle_pstate_delay_s` (5 s = 25 checks) without work
+    /// Stock divergence SD-5510: after `idle_pstate_delay_s` (5 s = 25 checks) without work
     /// the raised clocks go back to the VBIOS's, as stock's P100 runs 405 MHz at idle; the first
     /// check with work raises them again; a little work inside the delay starts it again. The
     /// release puts the VBIOS's words back once more, and finds nothing to do while parked.

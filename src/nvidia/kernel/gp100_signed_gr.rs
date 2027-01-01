@@ -692,11 +692,11 @@ struct Clocks {
     shown: Option<ClockError>,
     /// `gp100_gpc_ndiv` at the start: where the clocks go again when work comes back after idle.
     wanted: u16,
-    /// The VBIOS's clocks while the card has no work (`idle_pstate`, stock divergence SD-P100IDLE).
+    /// The VBIOS's clocks while the card has no work (`idle_pstate`, stock divergence SD-5510).
     idle: Idle,
 }
 
-/// The idle drop of the raised clocks (stock divergence SD-P100IDLE). Stock's Tesla P100 stays in
+/// The idle drop of the raised clocks (stock divergence SD-5510). Stock's Tesla P100 stays in
 /// P0 and runs its core at 405 MHz, the VBIOS's clock, while it has no work, and at its application
 /// clock while it has some (`docs/FIELD-REPORT-tesla-p100-stock-baseline.md`, "Clocks, power and
 /// temperature" [O]). The raised clocks do the same here: master's idle governor
@@ -1065,7 +1065,7 @@ fn has_work<H: Host>(pci: *mut c_void, host: &mut H, idle: &mut Idle) -> bool {
 
 /// One 200 ms check of the raised clocks: master's idle governor decides from the load whether
 /// they belong at the VBIOS's (no work for `idle_pstate_delay_s`) or raised, and a raised clock
-/// then follows the temperature. Stock divergence SD-P100IDLE.
+/// then follows the temperature. Stock divergence SD-5510.
 #[inline(never)]
 fn follow_load<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Clocks) {
     if slot.lowering || slot.wanted == 0 {

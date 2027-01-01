@@ -84,8 +84,10 @@ class OpenLoopTeardownTest(unittest.TestCase):
         retire = rust_function(source, "retire")
         self.assertLess(retire.index("lower_clocks(pci, guard, clocks)"), retire.index("release(pci, guard"))
         self.assertIn(".and(clocks)", retire)
-        # The 200 ms check of the worker is the periodic hook.
-        self.assertIn("settle_clocks(pci, &mut guard, clocks)", rust_function(source, "check_in_use"))
+        # The 200 ms check of the worker is the periodic hook: it follows the load (SD-5510), and
+        # a raised clock then follows the temperature.
+        self.assertIn("follow_load(pci, &mut guard, clocks)", rust_function(source, "check_in_use"))
+        self.assertIn("settle_clocks(pci, host, slot)", rust_function(source, "follow_load"))
         # The start raises the clocks only once the signed start has worked.
         start = rust_function(source, "start")
         self.assertEqual(start.count("raise_clocks(pci, guard"), 2)
