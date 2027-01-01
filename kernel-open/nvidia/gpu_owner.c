@@ -2869,7 +2869,6 @@ int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *owner, bool *out
     if (had_runtime && !retired && stop_err == 0)
         stop_err = -EBUSY;
     if (had_runtime && retired && out_stopped) *out_stopped = true;
-    nv_rs_pci_clear_signed_gr_cancel(owner->pci);
     mutex_unlock(&owner->runtime_lock);
     return stop_err;
 }
