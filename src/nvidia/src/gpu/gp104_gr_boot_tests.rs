@@ -101,6 +101,24 @@ fn parse_valid_netlist_and_reject_malformed_regions() {
         }
         assert_eq!(NetlistInitLists::parse(&netlist(&r)), Err(expected));
     }
+
+    // Preserve error-ordering parity: an invalid earlier region fails before reporting a missing
+    // later region (e.g. empty nonctx with missing bundle returns InvalidNonCtx, not MissingRegion).
+    let empty_nonctx_no_bundle = netlist(&[(nctx, &[]), all[1], all[3]]);
+    assert_eq!(
+        NetlistInitLists::parse(&empty_nonctx_no_bundle),
+        Err(InvalidNonCtx)
+    );
+    let bad_veid_no_bundle = netlist(&[all[2], (ve, &words(&[0x2_0000, 1])), all[1], all[3]]);
+    assert_eq!(
+        NetlistInitLists::parse(&bad_veid_no_bundle),
+        Err(InvalidBundleInit)
+    );
+    let bad_bundle_no_ctx = netlist(&[all[2], (bnd, &words(&[0x2_0000, 1])), all[3]]);
+    assert_eq!(
+        NetlistInitLists::parse(&bad_bundle_no_ctx),
+        Err(InvalidBundleInit)
+    );
 }
 
 #[test]

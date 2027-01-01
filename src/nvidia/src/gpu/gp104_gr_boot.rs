@@ -48,6 +48,51 @@ fn require_aligned_slice(bytes: &[u8], id: u32, stride: usize) -> Result<&[u8], 
     Ok(bytes)
 }
 
+fn validate_nonctx(bytes: &[u8]) -> Result<&[u8], NetlistError> {
+    if !gp106_gr_init::sw_nonctx_ok(bytes) {
+        return Err(NetlistError::InvalidNonCtx);
+    }
+    Ok(bytes)
+}
+
+fn validate_veid_bundle_init(bytes: &[u8]) -> Result<&[u8], NetlistError> {
+    if !bytes.len().is_multiple_of(8) {
+        return Err(NetlistError::InvalidRegionAlignment(
+            REGION_SW_VEID_BUNDLE_INIT,
+        ));
+    }
+    if !bytes.is_empty() && !gr_golden::gp100::bundles_ok(bytes) {
+        return Err(NetlistError::InvalidBundleInit);
+    }
+    Ok(bytes)
+}
+
+fn validate_bundle_init(bytes: &[u8]) -> Result<&[u8], NetlistError> {
+    let bytes = require_aligned_slice(bytes, REGION_SW_BUNDLE_INIT, 8)?;
+    if !gr_golden::gp100::bundles_ok(bytes) {
+        return Err(NetlistError::InvalidBundleInit);
+    }
+    Ok(bytes)
+}
+
+fn validate_ctx_load(bytes: &[u8]) -> Result<&[u8], NetlistError> {
+    let bytes = require_aligned_slice(bytes, REGION_SW_CTX_LOAD, 12)?;
+    if !gr_golden::gp100::sw_ctx_load_ok(bytes) {
+        return Err(NetlistError::InvalidCtxLoad);
+    }
+    Ok(bytes)
+}
+
+fn validate_method_init(bytes: &[u8]) -> Result<&[u8], NetlistError> {
+    let bytes = require_aligned_slice(bytes, REGION_SW_METHOD_INIT, 8)?;
+    if !gr_golden::gp100::methods_ok(bytes, |class_id| {
+        matches!(class_id, 0x902d | 0xc197 | 0xc1c0)
+    }) {
+        return Err(NetlistError::InvalidMethodInit);
+    }
+    Ok(bytes)
+}
+
 impl<'a> NetlistInitLists<'a> {
     /// Validates standalone Pascal (`GP104` / `GP106`) GR init lists (such as `linux-firmware`
     /// `nvidia/gp106/gr/sw_{nonctx,bundle_init,ctx,method_init}.bin`) before any MMIO.
@@ -58,31 +103,11 @@ impl<'a> NetlistInitLists<'a> {
         sw_method_init: &'a [u8],
         sw_veid_bundle_init: &'a [u8],
     ) -> Result<Self, NetlistError> {
-        if !gp106_gr_init::sw_nonctx_ok(sw_nonctx) {
-            return Err(NetlistError::InvalidNonCtx);
-        }
-        if !sw_veid_bundle_init.len().is_multiple_of(8) {
-            return Err(NetlistError::InvalidRegionAlignment(
-                REGION_SW_VEID_BUNDLE_INIT,
-            ));
-        }
-        if !sw_veid_bundle_init.is_empty() && !gr_golden::gp100::bundles_ok(sw_veid_bundle_init) {
-            return Err(NetlistError::InvalidBundleInit);
-        }
-        let sw_bundle_init = require_aligned_slice(sw_bundle_init, REGION_SW_BUNDLE_INIT, 8)?;
-        if !gr_golden::gp100::bundles_ok(sw_bundle_init) {
-            return Err(NetlistError::InvalidBundleInit);
-        }
-        let sw_ctx_load = require_aligned_slice(sw_ctx_load, REGION_SW_CTX_LOAD, 12)?;
-        if !gr_golden::gp100::sw_ctx_load_ok(sw_ctx_load) {
-            return Err(NetlistError::InvalidCtxLoad);
-        }
-        let sw_method_init = require_aligned_slice(sw_method_init, REGION_SW_METHOD_INIT, 8)?;
-        if !gr_golden::gp100::methods_ok(sw_method_init, |class_id| {
-            matches!(class_id, 0x902d | 0xc197 | 0xc1c0)
-        }) {
-            return Err(NetlistError::InvalidMethodInit);
-        }
+        let sw_nonctx = validate_nonctx(sw_nonctx)?;
+        let sw_veid_bundle_init = validate_veid_bundle_init(sw_veid_bundle_init)?;
+        let sw_bundle_init = validate_bundle_init(sw_bundle_init)?;
+        let sw_ctx_load = validate_ctx_load(sw_ctx_load)?;
+        let sw_method_init = validate_method_init(sw_method_init)?;
         Ok(Self {
             sw_nonctx,
             sw_bundle_init,
@@ -95,32 +120,37 @@ impl<'a> NetlistInitLists<'a> {
     /// Parses and validates all GR init lists from a decoded Pascal netlist before any MMIO.
     pub fn parse(netlist_bytes: &'a [u8]) -> Result<Self, NetlistError> {
         let nl = Netlist::parse(netlist_bytes, NETLIST_LIMITS).map_err(NetlistError::Parse)?;
-        let sw_nonctx = nl
-            .get(REGION_SW_NONCTX)
-            .ok_or(NetlistError::MissingRegion(REGION_SW_NONCTX))?
-            .bytes;
-        let sw_veid_bundle_init = nl
-            .get(REGION_SW_VEID_BUNDLE_INIT)
-            .map_or(&[][..], |r| r.bytes);
-        let sw_bundle_init = nl
-            .get(REGION_SW_BUNDLE_INIT)
-            .ok_or(NetlistError::MissingRegion(REGION_SW_BUNDLE_INIT))?
-            .bytes;
-        let sw_ctx_load = nl
-            .get(REGION_SW_CTX_LOAD)
-            .ok_or(NetlistError::MissingRegion(REGION_SW_CTX_LOAD))?
-            .bytes;
-        let sw_method_init = nl
-            .get(REGION_SW_METHOD_INIT)
-            .ok_or(NetlistError::MissingRegion(REGION_SW_METHOD_INIT))?
-            .bytes;
-        Self::from_slices(
+        let sw_nonctx = validate_nonctx(
+            nl.get(REGION_SW_NONCTX)
+                .ok_or(NetlistError::MissingRegion(REGION_SW_NONCTX))?
+                .bytes,
+        )?;
+        let sw_veid_bundle_init = validate_veid_bundle_init(
+            nl.get(REGION_SW_VEID_BUNDLE_INIT)
+                .map_or(&[][..], |r| r.bytes),
+        )?;
+        let sw_bundle_init = validate_bundle_init(
+            nl.get(REGION_SW_BUNDLE_INIT)
+                .ok_or(NetlistError::MissingRegion(REGION_SW_BUNDLE_INIT))?
+                .bytes,
+        )?;
+        let sw_ctx_load = validate_ctx_load(
+            nl.get(REGION_SW_CTX_LOAD)
+                .ok_or(NetlistError::MissingRegion(REGION_SW_CTX_LOAD))?
+                .bytes,
+        )?;
+        let sw_method_init = validate_method_init(
+            nl.get(REGION_SW_METHOD_INIT)
+                .ok_or(NetlistError::MissingRegion(REGION_SW_METHOD_INIT))?
+                .bytes,
+        )?;
+        Ok(Self {
             sw_nonctx,
             sw_bundle_init,
             sw_ctx_load,
             sw_method_init,
             sw_veid_bundle_init,
-        )
+        })
     }
 }
 
