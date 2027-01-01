@@ -677,11 +677,15 @@ Existing entries keep their original numbers.
   VBIOS's multiplier. They rise before the core clock and fall after it. Each request is read before and after it is
   written, and an unexpected word ends the move. The requests are also read when there is no move to make. A move that
   broke off is finished downwards. From 80 °C, or without a temperature, the clocks go back to the VBIOS's until the
-  chip is at 70 °C, also when that move broke off. A request that holds a word of something else is not written: a fresh
-  move that meets one records the request, the clocks the move had already moved keep their words, and no later move,
-  finish, check or restore writes on the request until it holds the VBIOS's word again. The refusal is lifted only once
-  the write of that accepted word lands and reads back, so a failed write or readback keeps the ownership of the
-  accepted word for the next attempt. The core request is the one exception to a move going on over a cleared refusal:
+  chip is at 70 °C, also when that move broke off. When a step of that way back breaks off after the core clock has
+  fallen, `settle()` puts the core clock and then every other request of this driver back to the VBIOS's words at once,
+  as `stop()` does, and returns the error, so a follower that is refused or cannot be read does not hold the others up.
+  A request that holds a word of something else is not written: a fresh move that meets one records the request, and no
+  later move, finish, check or restore writes on the request until it holds the VBIOS's word again. Outside that way
+  back, the clocks the refused move had already moved keep their words. A restore that finds the VBIOS's word already in
+  the refused request writes nothing and lifts the refusal at once. A move that goes on over the request writes it, and
+  the refusal is lifted only once that write lands and reads back, so a failed write or readback keeps the ownership of
+  the accepted word for the next attempt. The core request is the one exception to a move going on over a cleared refusal:
   when the refused core request holds its VBIOS word again, `settle()` and `stop()` put every clock back to the VBIOS's
   first, because the VBIOS's word can be far below the ends of the move that broke off and finishing that move would
   write its end over the VBIOS's in one write. No voltage regulator is written. A card whose four requests are not the

@@ -99,10 +99,12 @@ pub struct OpenLoop {
     restoring: Option<[u16; 2]>,
     /// The request a fresh move was refused at: it holds a word this driver did not write, and no
     /// move, finish, check or restore writes on top of it. The clocks the refused move had already
-    /// moved keep their words, so the `restoring` ends above span them too. The refusal ends when
-    /// the request holds the VBIOS's word again, and the move then goes on over it, writing the
-    /// request's own word from there; the refusal is kept until that write lands and reads back, so
-    /// a failed write or readback keeps the ownership of the accepted word for the next attempt.
+    /// moved keep their words, so the `restoring` ends above span them too, unless the move was the
+    /// way back of a hot card: [`settle`](Self::settle) then puts them back to the VBIOS's. The
+    /// refusal ends when the request holds the VBIOS's word again. A restore that finds it there
+    /// writes nothing and ends the refusal at once. A move goes on over it, writing the request's
+    /// own word from there; the refusal is kept until that write lands and reads back, so a failed
+    /// write or readback keeps the ownership of the accepted word for the next attempt.
     /// The core request is the one exception to going on over it: [`settle`](Self::settle) and
     /// [`stop`](Self::stop) put every clock back first, because the VBIOS's word can be far below
     /// the ends of the move that broke off, and finishing that move would jump the core in one
@@ -345,7 +347,19 @@ impl OpenLoop {
             self.restore_all(io, &mut delay_us)?;
         }
         if self.hot {
-            self.go(io, ndiv(self.boot[0]), &mut delay_us)?;
+            if let Err(error) = self.go(io, ndiv(self.boot[0]), &mut delay_us) {
+                // The step down broke off after the core clock had fallen: every later call would
+                // finish that same step and break off again at the same request, with the clocks
+                // of this driver still raised. Put them back as stop() does, core clock first; a
+                // request that holds somebody else's word stays, and the error is returned. A core
+                // clock that did not fall is left for the next call to finish.
+                if self.target < self.now
+                    && io.read32(CLOCKS[0].request) == Ok(self.word(0, self.target))
+                {
+                    let _ = self.restore_all(io, &mut delay_us);
+                }
+                return Err(error);
+            }
         }
         // After the restore, which sets `now`: between the two temperatures the clock stays where it is.
         let core = if cool {
@@ -495,6 +509,8 @@ mod tests {
         break_after_write: Option<(u32, u16)>,
         /// This register's next read fails.
         unread: Option<u32>,
+        /// Every read of this register fails.
+        unreadable: Option<u32>,
     }
 
     impl Card {
@@ -508,6 +524,7 @@ mod tests {
                 write_err: None,
                 break_after_write: None,
                 unread: None,
+                unreadable: None,
             }
         }
 
@@ -520,6 +537,9 @@ mod tests {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             if self.unread == Some(offset) {
                 self.unread = None;
+                return Err(NvStatus(0x51));
+            }
+            if self.unreadable == Some(offset) {
                 return Err(NvStatus(0x51));
             }
             Ok(self.words[&offset])
@@ -757,11 +777,33 @@ mod tests {
         assert_eq!(card.words[&CLOCKS[0].request], stranger);
     }
 
+    /// Raised to NDIV 68 and wanting 80, with a foreign word in LTC: the fresh move up to 72 raises
+    /// SYS and XBAR, is refused at LTC and records the dispute.
+    fn refused_on_the_way_up() -> (Card, OpenLoop) {
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 68).unwrap();
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        assert_eq!(card.multipliers(), [68, 65, 67, 65]);
+        clocks.wanted = 80;
+        let strange = 0x0020_064c;
+        card.words.insert(CLOCKS[1].request, strange);
+        assert_eq!(
+            clocks.settle(&mut card, Some(40), nap),
+            Err(Error::Request(CLOCKS[1].request, strange))
+        );
+        assert_eq!(card.multipliers(), [68, ndiv(strange), 71, 65]);
+        // The stranger clears to the VBIOS's word of the LTC request.
+        card.words.insert(CLOCKS[1].request, VBIOS[1]);
+        card.writes.clear();
+        (card, clocks)
+    }
+
     #[test]
-    fn a_refused_fresh_move_keeps_the_clocks_it_already_moved() {
-        // At the wanted clock with LTC held by somebody else: a hot settle() lowers the core clock
-        // first, then meets the foreign word. The decrease is confirmed progress and stays: the core
-        // clock is not put back, and every further settle() repeats no write on it but the refusal.
+    fn a_hot_card_puts_back_the_clocks_it_owns_next_to_a_foreign_follower() {
+        // At the wanted clock with LTC held by somebody else (#5140 review): a hot settle() lowers
+        // the core clock first, then meets the foreign word. It does not stall there with the core
+        // at 76 and XBAR and SYS raised: it puts the core clock and the two others back to the
+        // VBIOS's words, leaves the foreign word, and returns the refusal.
         let mut card = Card::new();
         let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
         clocks.settle(&mut card, Some(40), nap).unwrap();
@@ -771,123 +813,119 @@ mod tests {
         card.writes.clear();
         let error = Error::Request(CLOCKS[1].request, strange);
         assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
-        // The core clock fell to the first step down and was not put back to 80.
-        assert_eq!(card.multipliers()[0], 76);
-        let core = |writes: &[(u32, u32)]| {
-            writes
-                .iter()
-                .filter(|write| write.0 == CLOCKS[0].request)
-                .map(|write| ndiv(write.1))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(core(&card.writes), vec![76]);
-        // The retry refuses the foreign word again: the core clock is not written back up to 80, it
-        // is written the word it already holds, at most.
-        card.writes.clear();
-        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
-        assert!(core(&card.writes)
-            .iter()
-            .all(|&multiplier| multiplier == 76));
-        assert_eq!(card.multipliers()[0], 76);
-        // The restore still puts the core clock back to the VBIOS's word, and leaves the foreign one.
-        card.writes.clear();
-        assert_eq!(clocks.stop(&mut card, nap), Err(error));
         assert_eq!(card.multipliers(), [32, ndiv(strange), 60, 65]);
         assert!(card.writes.iter().all(|write| write.0 != CLOCKS[1].request));
+        // The core clock went down, never up.
+        let mut core = card
+            .writes
+            .iter()
+            .filter(|write| write.0 == CLOCKS[0].request)
+            .map(|write| ndiv(write.1));
+        assert_eq!(
+            (core.next(), core.next(), core.next()),
+            (Some(76), Some(32), None)
+        );
+        // While the stranger stays, every later call refuses it and writes nothing.
+        for celsius in [Some(HOT_C), None, Some(75)] {
+            card.writes.clear();
+            assert_eq!(clocks.settle(&mut card, celsius, nap), Err(error));
+            assert!(card.writes.is_empty());
+        }
+        assert_eq!(clocks.stop(&mut card, nap), Err(error));
+        assert!(card.writes.is_empty());
+        assert_eq!(card.multipliers(), [32, ndiv(strange), 60, 65]);
+        // Once LTC holds its VBIOS word again, the refusal ends without a write, and nothing rises
+        // while the card is hot.
+        card.words.insert(CLOCKS[1].request, VBIOS[1]);
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Ok(()));
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Ok(()));
+        assert!(card.writes.is_empty());
+        assert_eq!((clocks.ndiv(), card.multipliers()), (32, [32, 60, 60, 65]));
+        // And a cool card climbs again.
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        assert_eq!(card.multipliers(), [80, 77, 79, 72]);
+    }
+
+    #[test]
+    fn a_hot_card_puts_back_the_clocks_it_owns_next_to_a_follower_it_cannot_read() {
+        // The same with XBAR failing every read: the descent does not stall after one core step.
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        card.unreadable = Some(CLOCKS[2].request);
+        card.writes.clear();
+        let error = Error::Register(NvStatus(0x51));
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
+        assert_eq!(card.multipliers(), [32, 60, 79, 65]);
+        assert!(card.writes.iter().all(|write| write.0 != CLOCKS[2].request));
+        card.writes.clear();
+        assert_eq!(clocks.settle(&mut card, None, nap), Err(error));
+        assert!(card.writes.is_empty());
+        // Once XBAR can be read, the restore finishes.
+        card.unreadable = None;
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Ok(()));
+        assert_eq!((clocks.ndiv(), card.multipliers()), (32, [32, 60, 60, 65]));
     }
 
     #[test]
     fn a_dispute_ends_at_the_vbios_word_and_the_move_goes_on_over_it() {
-        // The reviewer's scenario (#5140): a hot settle lowers the core clock and is then refused at
-        // LTC over a foreign word; LTC returns to its VBIOS word. The refusal ends there, and the
-        // next hot settle goes on over the VBIOS word: the broken move finishes, the card goes back
-        // to the VBIOS's clocks, and no further settle is refused. The write of the accepted word
-        // may fail and not land, or land and fail its readback: the ownership of the accepted word
-        // is kept across the failed attempt, and the next settle still finishes the move.
+        // The reviewer's scenario (#5140): a fresh move is refused at LTC over a foreign word; LTC
+        // returns to its VBIOS word. The refusal ends there, and the next settle goes on over the
+        // VBIOS word: the broken move finishes, the card climbs to the wanted clock, and no
+        // further settle is refused. The write of the accepted word may fail and not land, or land
+        // and fail its readback: the ownership of the accepted word is kept across the failed
+        // attempt, and the next settle still finishes the move.
         for failure in [None, Some(WriteFailure::Err), Some(WriteFailure::Read)] {
-            let mut card = Card::new();
-            let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
-            clocks.settle(&mut card, Some(40), nap).unwrap();
-            assert_eq!(card.multipliers(), [80, 77, 79, 72]);
-            let strange = 0x0020_064c;
-            card.words.insert(CLOCKS[1].request, strange);
-            card.writes.clear();
-            let error = Error::Request(CLOCKS[1].request, strange);
-            assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
-            // The core clock fell to the first step down, and the refused move wrote nothing on the
-            // LTC request while it held the foreign word.
-            assert_eq!(card.multipliers()[0], 76);
-            assert!(card.writes.iter().all(|write| write.0 == CLOCKS[0].request));
-            // The stranger clears to the VBIOS's word of the LTC request.
-            card.words.insert(CLOCKS[1].request, clocks.boot[1]);
-            card.writes.clear();
+            let (mut card, mut clocks) = refused_on_the_way_up();
             match failure {
                 None => {}
                 Some(WriteFailure::Err) => card.write_err = Some(CLOCKS[1].request),
-                Some(WriteFailure::Read) => card.break_after_write = Some((CLOCKS[1].request, 73)),
+                Some(WriteFailure::Read) => card.break_after_write = Some((CLOCKS[1].request, 65)),
             }
-            // The next hot settle goes on over it: the broken move finishes downwards and the card
-            // goes back to the VBIOS's clocks. The core clock keeps what the finished move brought
-            // it to, and is never raised back over it.
-            let first = clocks.settle(&mut card, Some(HOT_C), nap);
+            let first = clocks.settle(&mut card, Some(40), nap);
             if failure.is_some() {
                 // The write of the accepted word did not land, or its readback failed: the attempt
-                // ends in an error, but the ownership of the accepted VBIOS word is kept.
+                // ends in an error, but the ownership of the accepted word is kept.
                 let status = match failure {
                     Some(WriteFailure::Err) => 0x52,
                     _ => 0x51,
                 };
                 assert_eq!(first, Err(Error::Register(NvStatus(status))));
                 // The next settle goes on over the accepted word and finishes the move.
-                assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Ok(()));
+                assert_eq!(clocks.settle(&mut card, Some(40), nap), Ok(()));
             } else {
                 assert_eq!(first, Ok(()));
             }
-            assert_eq!((clocks.ndiv(), card.multipliers()), (32, [32, 60, 60, 65]));
-            assert!(card
-                .writes
-                .iter()
-                .filter(|write| write.0 == CLOCKS[0].request)
-                .all(|write| ndiv(write.1) <= 76));
+            assert_eq!((clocks.ndiv(), card.multipliers()), (80, [80, 77, 79, 72]));
+            // The broken move was finished downwards before the climb: LTC went from the VBIOS's
+            // word to 65, the word of the lower end.
+            assert_eq!(
+                card.writes
+                    .iter()
+                    .find(|write| write.0 == CLOCKS[1].request)
+                    .map(|write| ndiv(write.1)),
+                Some(65)
+            );
             // And a further settle is not refused: the dispute is gone, not re-recorded.
-            assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Ok(()));
+            assert_eq!(clocks.settle(&mut card, Some(40), nap), Ok(()));
         }
     }
 
     #[test]
     fn an_attempted_write_of_a_disputed_clock_is_put_back_after_a_failed_readback() {
-        // The reviewer's scenario (#5140): at NDIV 80 a hot settle() lowers the core clock to 76
-        // and is then refused over a foreign LTC word. LTC returns to its VBIOS word, and stop()
-        // goes on over the cleared dispute: it writes LTC 73, the write lands and its readback
-        // fails. The fallback restore used to refuse LTC 73 as foreign, because a word of a
-        // disputed request is only the VBIOS's to end the refusal, and every later stop() and
-        // settle() refused it too, leaving LTC elevated. The attempted word is recorded before the
-        // write goes out, so the restore of the same stop() takes it for this driver's own and
-        // puts all four clocks back.
-        let mut card = Card::new();
-        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
-        clocks.settle(&mut card, Some(40), nap).unwrap();
-        assert_eq!(card.multipliers(), [80, 77, 79, 72]);
-        let strange = 0x0020_064c;
-        card.words.insert(CLOCKS[1].request, strange);
-        card.writes.clear();
-        let error = Error::Request(CLOCKS[1].request, strange);
-        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
-        // The core clock fell to the first step down; the refused move wrote nothing on LTC.
-        assert_eq!(card.multipliers()[0], 76);
-        assert!(card.writes.iter().all(|write| write.0 == CLOCKS[0].request));
-        // The stranger clears to the VBIOS's word, and the readback of the LTC write fails once
-        // it has landed: stop() writes LTC 73 on its way over the cleared dispute.
-        card.words.insert(CLOCKS[1].request, VBIOS[1]);
-        card.writes.clear();
-        card.break_after_write = Some((CLOCKS[1].request, 73));
+        // The reviewer's scenario (#5140): a fresh move is refused over a foreign LTC word, and LTC
+        // returns to its VBIOS word. stop() goes on over the cleared dispute: it writes LTC 65, the
+        // write lands and its readback fails. The attempted word is recorded before the write goes
+        // out, so the restore of the same stop() takes it for this driver's own and puts all four
+        // clocks back.
+        let (mut card, mut clocks) = refused_on_the_way_up();
+        card.break_after_write = Some((CLOCKS[1].request, 65));
         assert_eq!(clocks.stop(&mut card, nap), Ok(()));
         // The write landed before its readback failed, and the restore put the boot word back.
         assert!(card
             .writes
             .iter()
-            .any(|write| *write == (CLOCKS[1].request, clocks.word(1, 76))));
-        assert_eq!(card.multipliers(), [32, 60, 60, 65]);
+            .any(|write| *write == (CLOCKS[1].request, clocks.word(1, 68))));
         assert_eq!(
             FOUND.map(|(register, _)| card.words[&register]),
             FOUND.map(|found| found.1)
