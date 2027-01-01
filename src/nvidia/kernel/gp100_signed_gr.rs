@@ -29,7 +29,6 @@ use nv_rs_core::gpu::{
     gp100_acr::{AcrFirmware, LoadRecords},
     gp100_gr_init::{self, Topology},
     gp100_inforom,
-    gp100_open_loop::{self as open_loop, OpenLoop},
     gp100_secure_boot::{
         self as secure_boot,
         firmware::{boot_vector, PmuFirmware},
@@ -41,7 +40,6 @@ use nv_rs_core::gpu::{
     gr_golden::GoldenRegions,
     gr_netlist::{self, Netlist},
     pmu_fbq::Transport,
-    thermal_power::{die_temperature_celsius, DieSensor},
     vbios_devinit::{parse_inforom_pbl_entries_with_checksum, PblEntries},
     wpr_blob::{self, Composed, Gp100Inputs, Placed},
 };
@@ -49,14 +47,6 @@ use nv_rs_core::le::idx;
 
 unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
-    fn nv_rs_gp100_open_loop() -> bool;
-    fn nv_rs_gp100_open_loop_log(
-        pci: *mut c_void,
-        what: *const u8,
-        first: u32,
-        second: u32,
-        hex: bool,
-    );
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
     fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
     fn nv_rs_pci_signed_gr_begin(pci: *mut c_void) -> i32;
@@ -665,8 +655,6 @@ pub(super) struct SignedGr {
     firmware: Firmware,
     unload_image: HeapBuf,
     session: Heap<Session>,
-    /// The open-loop core clock (`gp100_open_loop`), from the start until [`retire`].
-    clocks: Clocks,
 }
 
 impl SignedGr {
@@ -875,9 +863,7 @@ pub(super) fn start(
     };
     #[cfg(test)]
     if tests::start_works() {
-        let mut started = tests::running(firmware);
-        started.clocks = Clocks::find(guard);
-        return Ok(started);
+        return Ok(tests::running(firmware));
     }
     let failed = |failed: Failed| report(pci, failed);
     let load = firmware.load_acr().map_err(failed)?;
@@ -936,7 +922,6 @@ pub(super) fn start(
         firmware,
         unload_image: buffers.unload,
         session,
-        clocks: Clocks::find(guard),
     })
 }
 
@@ -999,9 +984,6 @@ pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
     if result.is_err() && !again {
         refuse_if_stopped(pci, session);
     }
-    // A voltage that changed or does not read is no voltage to run a raised clock at.
-    let trusted = result.is_ok() && !session.distrusted() && !session.unreadable();
-    gr.clocks.tick(&mut guard, trusted);
 }
 
 /// What a check while the card is in use tells the log. `again`: an earlier one has found something
@@ -1031,12 +1013,8 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
         firmware,
         unload_image,
         mut session,
-        mut clocks,
         ..
     } = gr;
-    // The clocks go back to the VBIOS's before the PMU is stopped. An error here does not keep the
-    // falcons running: it is returned after the release.
-    let clocks = clocks.stop(guard, true);
     let session = session.get();
     // `start` has parsed the same bytes. Should they have changed, the falcons are stopped anyway.
     let unload = firmware.unload_acr().ok();
@@ -1048,7 +1026,7 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
         bytes: unload_image.as_slice(),
         firmware,
     });
-    release(pci, guard, session, unload).and(clocks)
+    release(pci, guard, session, unload)
 }
 
 /// The last part of [`retire`]. When the first try fails and the second one of [`finish`] leaves
@@ -1092,147 +1070,6 @@ pub(super) fn not_released(pci: *mut c_void, error: i32) {
     log_protected(pci);
     log(pci, PMU_RUNS.0, PMU_RUNS.1);
     refuse(pci, Stop::Restore);
-}
-
-
-/// Whether the module parameter `gp100_open_loop` is on.
-fn open_loop_enabled() -> bool {
-    // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
-    unsafe { nv_rs_gp100_open_loop() }
-}
-
-/// A line about the clocks: `what`, then two numbers, in hex when `hex`.
-fn log_clocks(pci: *mut c_void, what: &CStr, first: u32, second: u32, hex: bool) {
-    // SAFETY: a NUL-terminated string, the token of the adapter the caller holds, and numbers.
-    unsafe { nv_rs_gp100_open_loop_log(pci, what.as_ptr().cast(), first, second, hex) };
-}
-
-/// The temperature the log shows when the sensor gave none.
-const NO_CELSIUS: i32 = -128;
-
-/// The kHz of a core clock multiplier, with GP100's step of 405/32 MHz.
-const fn khz(ndiv: u16) -> u32 {
-    ndiv as u32 * 405_000 / 32
-}
-
-/// The temperature of the chip, `None` when the sensor does not read or gives no reading.
-fn celsius(guard: &mut LockedGpuRegisters) -> Option<i32> {
-    let sensor = Some(DieSensor::Indexed);
-    let word = guard.read(nv_rs_core::gpu::thermal_power::temperature_register(sensor)).ok()?;
-    die_temperature_celsius(sensor, |_| word)
-}
-
-/// The core clock of a Tesla P100 in open loop (`nv_rs_core::gpu::gp100_open_loop`), opt-in
-/// with the module parameter `gp100_open_loop` and only next to a signed graphics start. Stock
-/// divergence SD-5140: stock asks the PMU's firmware for every clock, this driver writes the
-/// multipliers at the boot voltage. Stock divergence SD-5484: the driver samples the temperature
-/// every 200 ms and keeps the raised clock while the card is idle.
-///
-/// [`find`](Self::find) reads the VBIOS's words when the start has worked and writes nothing. Each
-/// [`tick`](Self::tick) of the runtime worker, every 200 ms, moves the clocks to where they belong
-/// at the chip's temperature. [`stop`](Self::stop) puts the VBIOS's words back when the runtime
-/// stops, which every unbind, module unload, suspend, AER recovery and removal goes through.
-#[derive(Default)]
-pub(super) struct Clocks {
-    clock: Option<OpenLoop>,
-    /// The voltage check has failed: the clocks go back and stay there.
-    halted: bool,
-    /// What the log said last, so that a tick that changes nothing says nothing: the multiplier and
-    /// the error.
-    shown: Option<(u16, Option<open_loop::Error>)>,
-}
-
-impl Clocks {
-    /// The controller of a card whose VBIOS words are where the VBIOS leaves them, or none. A word
-    /// of somebody else, or of an earlier driver that left the clock raised, is refused and logged.
-    fn find(guard: &mut LockedGpuRegisters) -> Self {
-        if !open_loop_enabled() {
-            return Self::default();
-        }
-        let pci = guard.pci_token();
-        match OpenLoop::find(guard, open_loop::MAX_NDIV) {
-            Ok(clock) => {
-                let what = c"gp100_open_loop: found the VBIOS clocks, core kHz and highest kHz:";
-                log_clocks(pci, what, khz(clock.ndiv()), khz(open_loop::MAX_NDIV), false);
-                Self { clock: Some(clock), ..Self::default() }
-            }
-            Err(error) => {
-                log_error(pci, c"gp100_open_loop: not started,", error);
-                Self::default()
-            }
-        }
-    }
-
-    /// One tick: the clocks go to where they belong at the temperature, or back to the VBIOS's once
-    /// `trusted` is false. A failed step is logged once and tried again at the next tick; the
-    /// library keeps what it found and whose words they are.
-    fn tick(&mut self, guard: &mut LockedGpuRegisters, trusted: bool) {
-        if self.clock.is_none() {
-            return;
-        }
-        let pci = guard.pci_token();
-        if !trusted || self.halted {
-            if !self.halted {
-                self.halted = true;
-                log(pci, c"gp100_open_loop: the voltage is in doubt, the VBIOS clocks go back", -5);
-            }
-            let _ = self.stop(guard, false);
-            return;
-        }
-        let Some(clock) = self.clock.as_mut() else {
-            return;
-        };
-        let temperature = celsius(guard);
-        let result = clock.settle(guard, temperature, |guard, us| Host::delay_us(guard, us));
-        let now = (clock.ndiv(), result.err());
-        if self.shown == Some(now) {
-            return;
-        }
-        self.shown = Some(now);
-        match result {
-            Ok(()) => {
-                let what = c"gp100_open_loop: core kHz and chip temperature:";
-                log_clocks(pci, what, khz(now.0), temperature.unwrap_or(NO_CELSIUS) as u32, false);
-            }
-            Err(error) => log_error(pci, c"gp100_open_loop: a step did not finish,", error),
-        }
-    }
-
-    /// Puts the VBIOS's words back. The controller is kept after an error, so that a later tick or
-    /// stop tries again, and the error is returned as an errno. The `last` stop, at the release,
-    /// always logs an error; a tick's logs only one that the log has not shown yet.
-    fn stop(&mut self, guard: &mut LockedGpuRegisters, last: bool) -> Result<(), i32> {
-        let Some(clock) = self.clock.as_mut() else {
-            return Ok(());
-        };
-        let pci = guard.pci_token();
-        match clock.stop(guard, |guard, us| Host::delay_us(guard, us)) {
-            Ok(()) => {
-                let what = c"gp100_open_loop: the VBIOS clocks are back, core kHz:";
-                log_clocks(pci, what, khz(clock.ndiv()), 0, false);
-                self.clock = None;
-                Ok(())
-            }
-            Err(error) => {
-                if last || self.shown.is_none_or(|(_, shown)| shown != Some(error)) {
-                    self.shown = Some((clock.ndiv(), Some(error)));
-                    log_error(pci, c"gp100_open_loop: the VBIOS clocks are NOT back,", error);
-                }
-                Err(-5)
-            }
-        }
-    }
-}
-
-/// One line for an error of the library: the register and the word it found, the register status,
-/// or the chip.
-fn log_error(pci: *mut c_void, what: &CStr, error: open_loop::Error) {
-    let (first, second) = match error {
-        open_loop::Error::Request(register, word) => (register, word),
-        open_loop::Error::Register(status) => (u32::MAX, status.0),
-        open_loop::Error::Chip(boot0) => (0, boot0),
-    };
-    log_clocks(pci, what, first, second, true);
 }
 
 #[cfg(test)]

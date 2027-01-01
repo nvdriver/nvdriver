@@ -20,7 +20,6 @@ unsafe extern "C" {
     fn fixture_firmware_file_set(slot: u32, name: *const u8, data: *const u8, size: usize);
     safe fn fixture_firmware_held() -> u32;
     safe fn fixture_gp100_signed_gr_set(on: bool);
-    safe fn fixture_gp100_open_loop_set(on: bool);
     safe fn fixture_gp100_signed_gr_cancel_set(on: bool);
     safe fn fixture_gp100_signed_gr_active() -> bool;
     safe fn fixture_legacy_fw_log_take() -> *const core::ffi::c_char;
@@ -91,7 +90,6 @@ pub(super) fn running(firmware: Firmware) -> SignedGr {
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
         session: on_heap().unwrap(),
-        clocks: Clocks::default(),
     }
 }
 
@@ -114,30 +112,6 @@ pub(crate) fn take_stop(pci: *mut c_void) -> u32 {
     let reason = unsafe { nv_rs_gp100_stop_reason(pci) };
     forget_stops();
     reason
-}
-
-/// `test` with `gp100_open_loop=1`.
-pub(crate) fn with_open_loop<T>(test: impl FnOnce() -> T) -> T {
-    fixture_gp100_open_loop_set(true);
-    let _restore = Restore(|| fixture_gp100_open_loop_set(false));
-    test()
-}
-
-/// What [`start`] does with the clocks once the engine runs: they are looked for on `guard`.
-/// Whether a controller was found.
-pub(crate) fn find_clocks(gr: &mut SignedGr, guard: &mut LockedGpuRegisters) -> bool {
-    gr.clocks = Clocks::find(guard);
-    gr.clocks.clock.is_some()
-}
-
-/// The core multiplier the controller of `gr` has moved to, `None` without a controller.
-pub(crate) fn clock_ndiv(gr: &SignedGr) -> Option<u16> {
-    gr.clocks.clock.as_ref().map(OpenLoop::ndiv)
-}
-
-/// One tick of the controller of `gr`, with the voltage check's verdict `trusted`.
-pub(crate) fn tick_clocks(gr: &mut SignedGr, guard: &mut LockedGpuRegisters, trusted: bool) {
-    gr.clocks.tick(guard, trusted);
 }
 
 /// The log lines of this module since the last call.

@@ -708,7 +708,7 @@ Existing entries keep their original numbers.
   when the refused core request holds its VBIOS word again, `settle()` and `stop()` put every clock back to the VBIOS's
   first, because the VBIOS's word can be far below the ends of the move that broke off and finishing that move would
   write its end over the VBIOS's in one write. No voltage regulator is written. A card whose four requests are not the
-  known words of the VBIOS is left alone. The runtime calls it only with `gp100_open_loop=1` (SD-5484).
+  known words of the VBIOS is left alone. No runtime path calls it yet.
 - **Why:** no clock request to this card's PMU firmware is known to be safe, and at the VBIOS's 405 MHz a P100 is about
   three times slower than it can be. The limit is a clock at which stock needs no more voltage than the VBIOS sets: in 97
   points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value only above
@@ -718,32 +718,6 @@ Existing entries keep their original numbers.
   that computes correctly at the VBIOS's clocks, or a P100 is slower than with the stock driver.
 - **Code:** `src/nvidia/src/gpu/gp100_open_loop.rs`, comment `stock divergence SD-5140`.
 - **Status:** open.
-
-### SD-5484: the open-loop clock of a GP100 runs from the driver's 200 ms check, and stays up while the card is idle
-
-- **Stock:** 580.178.04 leaves clocks, voltage and the thermal policy to the PMU's firmware: it lowers the clocks of
-  an idle card (P8) and raises them under load, within the power limit and the card's thermal limits, all from the
-  PMU's own loop (SD-5140).
-- **nvdriver:** with `gp100_open_loop=1` (and `gp100_signed_gr=1`), `gp100_signed_gr::start` looks for the VBIOS's
-  four clock requests once FECS and GPCCS run, and writes nothing. The runtime worker's check every 200 ms, the one
-  that compares the voltage, reads the die sensor (`0x20460`) and calls `OpenLoop::settle` with it, so the core clock
-  goes to 1012.5 MHz in the first check and back to the VBIOS's 405 MHz at 80 °C or without a reading, until 70 °C.
-  A failed voltage check puts the VBIOS's clocks back and keeps them there for the rest of the session. The release
-  of the signed engine puts the VBIOS's words back (`OpenLoop::stop`) before the PMU is stopped; every end of the
-  runtime goes through it: unbind and module unload, shutdown, system suspend and AER recovery. A request that holds
-  a word of something else stays, and the release reports it. The clock stays at 1012.5 MHz while the card is idle,
-  and the power is not read or limited (the board's power is not read with `gp100_signed_gr=1`).
-- **Why:** nothing else drives this clock, and at 405 MHz CUDA on a P100 runs at about half of stock's speed. The
-  200 ms check already holds the registers and runs for every open signed session. An idle clock and a power limit
-  need the PMU's help or a governor of their own, which later changes add.
-- **Stock's likely reason:** Guess: the PMU sees the load and the power directly and reacts faster than a 200 ms
-  driver tick; idle clocks save power.
-- **Suspect it when:** a P100 with `gp100_open_loop=1` draws more power at idle than with stock, runs hot without the
-  clock going back, logs `gp100_open_loop: a step did not finish` or `the VBIOS clocks are NOT back`, or a later load
-  logs `gp100_open_loop: not started` with a raised word.
-- **Code:** `src/nvidia/kernel/gp100_signed_gr.rs` (`Clocks`), comment `stock divergence SD-5484`; module parameter in
-  `kernel-open/nvidia/gpu_owner.c`.
-- **Status:** open. Not run on hardware yet.
 
 ### SD-281: the clock-domain info of GV100 and Tesla P4/P40 names no voltage/frequency points
 
