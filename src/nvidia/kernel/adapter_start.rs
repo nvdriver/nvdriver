@@ -2819,6 +2819,9 @@ const NOTE_GP104_MCLK_TEARDOWN: u32 = 0x4c47_0461;
 /// `0x8000_0000 | status` when the table did not parse.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GP104_MCLK_RANGE: u32 = 0x4c47_0462;
+/// `NOTE_GP104_MCLK_RANGE` value when no heap room for the table could be had.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_RANGE_NO_TABLE: u32 = 0xc000_0000;
 /// A `gp104_mclk_p0` value this build does not serve (treated as off).
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GP104_MCLK_PARAM: u32 = 0x4c47_0463;
@@ -6311,10 +6314,25 @@ fn gp104_mclk_preflight(
     guard: &mut LockedGpuRegisters,
     snap: &nv_rs_core::gpu::gp104_mclk_check::Snapshot,
 ) -> (u32, u32) {
-    use nv_rs_core::gpu::{gp104_mclk, gp104_mclk_check as check};
-    let mut table = gp104_mclk::Gp104ClockTable::EMPTY;
-    let parsed = gp104_mclk_parse_table(guard, &mut table);
-    let verdict = check::preflight(snap, parsed.map(|()| &table));
+    use nv_rs_core::gpu::{gp104_mclk::Gp104ClockTable, gp104_mclk_check as check};
+    // The table lives on the heap, zeroed without `memset` (`HeapBuf::alloc`); a
+    // `Gp104ClockTable::EMPTY` local lowers to `memset` in the kernel object.
+    let size = core::mem::size_of::<Gp104ClockTable>();
+    let Some(mut buf) = crate::devinit_bringup::HeapBuf::alloc(size) else {
+        return (u32::MAX, NOTE_GP104_MCLK_RANGE_NO_TABLE);
+    };
+    let bytes = buf.as_mut_slice();
+    if bytes.as_ptr().align_offset(core::mem::align_of::<Gp104ClockTable>()) != 0 {
+        return (u32::MAX, NOTE_GP104_MCLK_RANGE_NO_TABLE);
+    }
+    // SAFETY: `bytes` is a live, exclusively borrowed, zeroed allocation of
+    // `size_of::<Gp104ClockTable>()` bytes, aligned as checked above. All-zero bytes are a valid
+    // `Gp104ClockTable` (integers, `false`, `None` for the `Option<u8>` fields), and
+    // `init_empty` then writes every field.
+    let table = unsafe { &mut *(bytes.as_mut_ptr() as *mut Gp104ClockTable) };
+    table.init_empty();
+    let parsed = gp104_mclk_parse_table(guard, table);
+    let verdict = check::preflight(snap, parsed.map(|()| &*table));
     let range = match (parsed, verdict.p0_range) {
         (Err(status), _) => 0x8000_0000 | (status.0 & 0x7fff_ffff),
         (Ok(()), Some((min, max))) => u32::from(min) | u32::from(max) << 16,
