@@ -106,7 +106,8 @@ static void nv_rs_ga10x_sleep_discard(u32 id) { (void)id; assert(asleep); kept =
 static bool unsupported; static bool nv_rs_ga10x_sleep_supported(u32 id) { (void)id; return !unsupported; }
 static bool exported; static bool nv_rs_dmabuf_any_live(void) { return exported; }
 static bool nv_rs_ga10x_asleep(u32 id) { (void)id; return asleep; }
-static void nv_rs_idle_restarted(struct pci_dev *p, bool back) { (void)p; (void)back; }
+static int idle_restarts;
+static void nv_rs_idle_restarted(struct pci_dev *p, bool back) { (void)p; (void)back; idle_restarts++; }
 static int nv_rs_ga10x_sleep_restore(u32 id, bool powered)
 {
     int error = !powered ? -EIO : kept ? restore_error : -EBUSY;
@@ -443,8 +444,10 @@ int main(void) {
     nv_rs_pmops_complete(&pdev.dev);
     assert(teardowns == 1 && resumes == 0 && channels_off && mappings_away && !gate_closed);
     teardown_error = 0;
+    idle_restarts = 0;
     assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && teardowns == 2 && resumes == 1);
     assert(!channels_off && !mappings_away && !gate_closed);
+    assert(idle_restarts == 1); /* a restart that worked tells the idle sleep that the GPU runs again */
     /* D3 refused: the programs go on */
     reset(); sleep_save_vram = 1; supplied = 0; d3_error = -EIO;
     assert(nv_rs_pmops_suspend(&pdev.dev) == -EIO && !asleep && teardowns == 0 && displays == 0 && !gate_closed);

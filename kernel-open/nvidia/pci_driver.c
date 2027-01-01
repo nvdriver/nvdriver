@@ -1481,9 +1481,13 @@ static int nv_rs_pm_quiesce(struct device *dev, void *passes)
         }
         nv_rs_ga10x_sleep_reserve(gpu_id, false);
         /* A failed restore whose teardown was refused, because a diagnostic open held the GPU: once more after that. */
-        if (!nv_rs_ga10x_asleep(gpu_id) && !nv_rs_pm_restart_blocked(dev, owner, true)) {
-            dev_err(dev, "the GPU is not restarted yet: the programs that use it stay blocked meanwhile\n");
-            nv_rs_pm_restart_later();
+        if (!nv_rs_ga10x_asleep(gpu_id)) {
+            if (nv_rs_pm_restart_blocked(dev, owner, true)) {
+                nv_rs_idle_restarted(pdev, !nv_rs_gpu_pm_has_resume_failed(nv_rs_gpu_owner_state(owner)));
+            } else {
+                dev_err(dev, "the GPU is not restarted yet: the programs that use it stay blocked meanwhile\n");
+                nv_rs_pm_restart_later();
+            }
         }
     } else if (owner && READ_ONCE(sleep_save_vram) && !nv_rs_pm_turn(passes, gpu_id)) {
         ; /* the other pass is for this GPU */
