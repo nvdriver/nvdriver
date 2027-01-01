@@ -34,6 +34,7 @@ static struct pci_driver nv_rs_driver;
 #include "entry_gate.h"
 #include "platform_driver.h"
 #include "sriov_reveal.h"
+#include "turing_bar1.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #include "gsp_log_adapter.h"
@@ -609,6 +610,21 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
 }
 #endif
 
+static int nv_rs_pci_transition(struct pci_dev *pdev, bool enable, bool failed)
+{
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    struct nv_rs_pci *lease = owner ? nv_rs_gpu_owner_pci_get(owner) : NULL;
+    int error;
+
+    if (failed)
+        pci_clear_master(pdev);
+    if (!lease)
+        return -ENODEV;
+    error = nv_rs_pci_set_enabled(lease, enable, failed);
+    nv_rs_pci_put(lease);
+    return error;
+}
+
 /* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
 static bool nv_rs_pm_runtime_can_retry(struct pci_dev *pdev)
@@ -636,8 +652,8 @@ static void nv_rs_pm_return_to_d3hot(struct pci_dev *pdev, bool disable_device)
     pci_clear_master(pdev);
     if (nv_rs_pci_save_state_master_disabled(pdev))
         dev_warn(&pdev->dev, "PM rollback could not save PCI state with Bus Master disabled\n");
-    if (disable_device && pci_is_enabled(pdev))
-        pci_disable_device(pdev);
+    if (disable_device)
+        nv_rs_pci_transition(pdev, false, false);
     pm_err = pci_set_power_state(pdev, PCI_D3hot);
     if (pm_err || READ_ONCE(pdev->current_state) != PCI_D3hot) {
         dev_warn(&pdev->dev,
@@ -707,8 +723,7 @@ static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev, bool runtime)
 
     pci_clear_master(pdev);
     error = nv_rs_pci_save_state_master_disabled(pdev);
-    if (pci_is_enabled(pdev))
-        pci_disable_device(pdev);
+    nv_rs_pci_transition(pdev, false, false);
     if (error)
         return error;
     /* A runtime suspend leaves the power state to the PCI core, as stock's callback does: with the
@@ -889,13 +904,21 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
 
     pci_set_power_state(pdev, PCI_D0);
     pci_restore_state(pdev);
-    error = pci_enable_device_mem(pdev);
+    /* pci_restore_state() writes BAR1 from saved config, but on kernels that skip a second restore
+     * once state_saved is clear the PCI core's earlier restore is the only one. Repair BAR1 from the
+     * assigned resource before decode goes on, including on a retry after a failed strap restore. */
+    if (nv_rs_turing_bar1_prepare_decode(pdev))
+        goto bar1_failed;
+    error = nv_rs_pci_transition(pdev, true, false);
     if (error) {
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
         nv_rs_pm_return_to_d3hot(pdev, false);
         return -EIO;
     }
     pci_clear_master(pdev);
+    /* A power loss resets the BAR1 straps. */
+    if (nv_rs_turing_bar1_straps(pdev))
+        goto bar1_failed;
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
@@ -947,6 +970,18 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
     if (out_was_revoked)
         *out_was_revoked = was_revoked;
     return 0;
+
+bar1_failed:
+    /* Decode stays off and the caller's retry path runs. The lease may hold its enable reference already, from an
+     * AER slot reset of the suspended GPU: release it, or a refused D3hot leaves a GPU that looks usable.
+     * Not nv_rs_pm_return_to_d3hot(): its pci_save_state() would snapshot the undefined BAR1. Mark the
+     * last-good saved config restorable so a later pci_restore_state() still writes it on kernels that
+     * skip restore when state_saved is clear. */
+    pdev->state_saved = true;
+    pci_clear_master(pdev);
+    nv_rs_pci_transition(pdev, false, false);
+    pci_set_power_state(pdev, PCI_D3hot);
+    return -EIO;
 }
 
 static int nv_rs_pm_do_resume(struct device *dev)
@@ -2087,7 +2122,12 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         goto err_put_lease;
     }
 
-    if (pci_enable_device_mem(pdev)) {
+    /* Turns memory decode off for a moment, so only after the open and the boot that may still use BAR0. */
+    if (nv_rs_turing_bar1_straps(pdev))
+        goto err_disable;
+
+    /* Reacquire only a suspended lease's own enable reference. */
+    if (nv_rs_pci_transition(pdev, true, false)) {
         pci_clear_master(pdev);
         goto err_put_lease;
     }
@@ -2176,8 +2216,8 @@ err_disable:
                                      jiffies + msecs_to_jiffies(NV_RS_AER_OFFLINE_TIMEOUT_MS))) {
         dev_warn(&pdev->dev,
                  "nvidia_rs: PCI access drain unconfirmed after failed AER slot_reset; leaving memory decoding enabled\n");
-    } else if (pci_is_enabled(pdev)) {
-        pci_disable_device(pdev);
+    } else {
+        nv_rs_pci_transition(pdev, false, true);
     }
 err_put_lease:
     if (lease)
@@ -2219,10 +2259,21 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }
 
+/* pci_error_handlers.reset_done: a bound reset whose BAR1 restore fails leaves
+ * the lease unusable until a new probe builds the GPU state again. */
+static void nv_rs_reset_done(struct pci_dev *pdev)
+{
+    if (!nv_rs_turing_bar1_straps(pdev))
+        return;
+    nv_rs_pci_transition(pdev, false, true);
+    dev_err(&pdev->dev, "turing_bar1_straps: BAR1 restore failed after a reset; GPU disabled, unbind it from nvidia_rs and bind it again\n");
+}
+
 static const struct pci_error_handlers nv_rs_err_handlers = {
     .error_detected = nv_rs_aer_error_detected,
     .slot_reset     = nv_rs_aer_slot_reset,
     .resume         = nv_rs_aer_resume,
+    .reset_done     = nv_rs_reset_done,
 };
 
 static const struct pci_device_id nv_rs_ids[] = {

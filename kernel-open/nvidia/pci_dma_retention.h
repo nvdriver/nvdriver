@@ -19,6 +19,7 @@ struct nv_rs_pci_claim {
     char name[sizeof("nvidia_rs")];
     bool direct_dma;
     bool devinit_dma_retained;
+    bool enable_held; /* a failed recovery may have disabled the device already */
 };
 
 int nvdriver_pci_drain_dma(struct pci_dev *pdev);

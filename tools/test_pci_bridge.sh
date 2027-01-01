@@ -29,6 +29,26 @@ cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I src/nvidia/kernel tes
 "$TASK_OUT/sriov-bar1-fixture"
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I src/nvidia/kernel tests/pci-mock/relaxed_ordering_fixture.c -o "$TASK_OUT/relaxed-ordering-fixture"
 "$TASK_OUT/relaxed-ordering-fixture"
+# turing_bar1.c without its kernel headers, plus the reset hooks that act on its result
+{ sed '/^#include/d' kernel-open/nvidia/turing_bar1.c
+  sed -n -e '/^static int nv_rs_pci_recovery_error(/,/^}/p' -e '/^int nv_rs_pci_set_enabled(/,/^}/p' kernel-open/nvidia/pci_adapter.c
+  sed -n -e '/^static int nv_rs_pci_transition(/,/^}/p' -e '/^static pci_ers_result_t nv_rs_aer_slot_reset(/,/^}/p' -e '/^static void nv_rs_reset_done(/,/^}/p' kernel-open/nvidia/pci_driver.c; } >"$TASK_OUT/turing_bar1_production.inc"
+cc -std=gnu11 -Wall -Wextra -Werror -I "$TASK_OUT" tests/pci-mock/turing_bar1_fixture.c -o "$TASK_OUT/turing-bar1-fixture"
+"$TASK_OUT/turing-bar1-fixture"
+# Exercise the argument parser without Vulkan headers or a GPU.
+{ sed -n -e '/^#include <st[dr]/p' -e '/^#define MIB /,/^#define MAX_CHUNKS /p' \
+        -e '/^int main(/,/^    const VkDeviceSize CHUNK/{ /CHUNK =/!p; }' tools/bar1_vk_check.c
+  echo '    return 0; }'
+} >"$TASK_OUT/bar1-args.c"
+cc -std=c11 -Wall -Wextra -Werror "$TASK_OUT/bar1-args.c" -o "$TASK_OUT/bar1-args"
+for mib in 1 257 16384; do
+    "$TASK_OUT/bar1-args" --mib "$mib"
+done
+for mib in 0 16385 257junk 18446744073709551617 17592186044417; do
+    status=0
+    "$TASK_OUT/bar1-args" --mib "$mib" 2>/dev/null || status=$?
+    [ "$status" = 2 ]
+done
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I kernel-open/nvidia tests/platform-mock/platform_fixture.c -o "$TASK_OUT/platform-fixture"
 "$TASK_OUT/platform-fixture"
 # hwmon_adapter.c freshness and source-dating semantics, with and without CONFIG_HWMON

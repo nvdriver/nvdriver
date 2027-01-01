@@ -325,6 +325,22 @@ int main(void)
     CHECK(p.devctl_sets == 0 && dev_warns == 1);
     nv_rs_pci_put(lease);
 
+    /* 18. The final release does not disable a device whose enable reference a failed reset or resume dropped. */
+    p = base_pcie_gpu();
+    reset_counters();
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(!pci_enable_device_mem(&p));
+    CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
+    CHECK(!nv_rs_pci_set_enabled(lease, false, true) && !p.master);
+    CHECK(nv_rs_pci_bus_master(lease, true) == -EIO && !p.master);
+    CHECK(nv_rs_pci_aer_restore_bus_master(lease) == -EIO && !p.master);
+    CHECK(p.enables == 1 && nv_rs_pci_set_enabled(lease, true, false) == -EIO);
+    CHECK(nv_rs_pci_recovery_error(lease) == -EIO);
+    CHECK(nv_rs_pci_write32(lease, 0, 1) == -ENODEV);
+    nv_rs_pci_put(lease);
+    CHECK(p.enables == 1 && p.references == 1);
+    pci_disable_device(&p);
+
     CHECK(allocations == 0);
     printf("{\"production_relaxed_ordering_checks\":%u,\"physical_device_access\":false}\n", checks);
     return 0;

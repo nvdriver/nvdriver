@@ -136,6 +136,7 @@ int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar)
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
 #if !defined(NV_RS_PCI_HOST_FIXTURE)
 #include "sriov_reveal.h"
+#include "turing_bar1.h"
 #endif
 
 static void nv_rs_pci_restore_cleared_bar_metadata(struct pci_dev *pdev, int bar,
@@ -365,6 +366,8 @@ struct nv_rs_pci {
     struct mutex mmu_invalidate_lock;
     struct kref refs;
     bool removed;
+    bool enable_held;
+    bool recovery_failed;
     bool suspend_dma_revoked;
     bool aer_recovering;
     bool aer_mmio_blocked;
@@ -805,6 +808,7 @@ static void nv_rs_pci_release(struct kref *ref)
     claim->bar2_wc = p->bar2_wc;
     claim->bar2 = p->bar2;
     claim->devinit_dma_retained = p->devinit_dma_retained;
+    claim->enable_held = p->enable_held;
     /* Keep the main registry entry visible until the claim is published or released. */
     if (!claim->dma && !p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev))
         pci_clear_master(p->pdev);
@@ -844,6 +848,34 @@ void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 {
     return p ? (void *)p->pdev : NULL;
 }
+static int nv_rs_pci_recovery_error(struct nv_rs_pci *p)
+{
+    return READ_ONCE(p->recovery_failed) ? -EIO : 0;
+}
+
+int nv_rs_pci_set_enabled(struct nv_rs_pci *p, bool enable, bool failed)
+{
+    int error = 0;
+
+    mutex_lock(&p->access);
+    if (failed) {
+        WRITE_ONCE(p->recovery_failed, true);
+        pci_clear_master(p->pdev); /* Serialize with any Bus Master enable already admitted. */
+    }
+    if (enable && nv_rs_pci_recovery_error(p))
+        error = -EIO;
+    else if (enable && !p->enable_held) {
+        error = pci_enable_device_mem(p->pdev);
+        if (!error)
+            WRITE_ONCE(p->enable_held, true);
+    } else if (!enable && p->enable_held) {
+        WRITE_ONCE(p->enable_held, false);
+        pci_disable_device(p->pdev);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+
 bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
     return !p || READ_ONCE(p->removed) || pci_dev_is_disconnected(p->pdev);
@@ -858,7 +890,7 @@ bool nv_rs_pci_is_disconnected(struct nv_rs_pci *p)
  * proof. Older PCI cores still report a frozen channel inside slot_reset. */
 static bool nv_rs_pci_mmio_unavailable(struct nv_rs_pci *p)
 {
-    return nv_rs_pci_is_removed(p) || nv_rs_pci_is_aer_mmio_blocked(p);
+    return nv_rs_pci_is_removed(p) || nv_rs_pci_is_aer_mmio_blocked(p) || nv_rs_pci_recovery_error(p);
 }
 
 static bool nv_rs_pci_lock_mmio(struct nv_rs_pci *p)
@@ -908,7 +940,7 @@ bool nv_rs_pci_is_suspended(struct nv_rs_pci *p)
     if (nv_rs_pci_is_removed(p))
         return true;
     return READ_ONCE(p->pdev->current_state) != PCI_D0 ||
-           !pci_is_enabled(p->pdev);
+           !READ_ONCE(p->enable_held) || !pci_is_enabled(p->pdev);
 }
 
 void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *p)
@@ -1057,6 +1089,8 @@ int nv_rs_pci_power_get(struct nv_rs_pci *p)
 
     if (nv_rs_pci_is_removed(p))
         return -ENODEV;
+    if (nv_rs_pci_recovery_error(p))
+        return -EIO;
     dev = &p->pdev->dev;
     if (!nv_rs_pci_is_pm_resume_caller(p)) {
 /* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
@@ -1120,7 +1154,8 @@ retry_power_get:
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
-    else if (READ_ONCE(p->pdev->current_state) != PCI_D0 || !pci_is_enabled(p->pdev))
+    else if (nv_rs_pci_recovery_error(p) || !READ_ONCE(p->enable_held) ||
+             READ_ONCE(p->pdev->current_state) != PCI_D0 || !pci_is_enabled(p->pdev))
         error = -EIO;
     mutex_unlock(&p->access);
 
@@ -1436,6 +1471,10 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
      * Mirrors Linux PCI ReBAR expansion before pci_enable_device_mem() / BAR1 mapping,
      * but refuses to disable PCI_COMMAND_MEMORY or release BAR1 when the GPU is the primary
      * boot display device or a child resource (e.g. simpledrm/efifb framebuffer) claims BAR1/BAR3. */
+#if !defined(NV_RS_PCI_HOST_FIXTURE)
+    error = nv_rs_turing_bar1_straps(pdev);
+    if (error) return error;
+#endif
     if (enable_resizable_bar) {
         bool skip_rebar = false;
         bool sriov_layout_err = false;
@@ -1828,6 +1867,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     nv_rs_pci_capture_claim_dma(p->claim);
     error = pci_enable_device_mem(pdev);
     if (error) goto fail_reference;
+    p->enable_held = true;
     error = pci_request_region(pdev, 0, p->claim->name);
     if (error) goto fail_enable;
     p->length = pci_resource_len(pdev, 0);
@@ -2193,7 +2233,9 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable,
 {
     int error = 0;
 
-    if (enable ? nv_rs_pci_mmio_unavailable(p) : nv_rs_pci_is_removed(p)) {
+    if (enable && !nv_rs_pci_is_removed(p) && nv_rs_pci_recovery_error(p)) {
+        error = -EIO;
+    } else if (enable ? nv_rs_pci_mmio_unavailable(p) : nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
     } else if (enable &&
                ((p->suspend_dma_revoked && mode != NV_RS_BUS_MASTER_AER_FLUSH) ||

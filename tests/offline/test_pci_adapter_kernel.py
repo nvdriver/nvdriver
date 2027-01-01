@@ -475,7 +475,7 @@ struct pci_dev {
     bool is_pcie;
     bool disconnected;
     bool present;
-    bool enabled;
+    int enabled; /* references, as enable_cnt */
     bool state_saved;
     int current_state;
     u8 pm_cap;
@@ -498,7 +498,7 @@ static inline resource_size_t pci_resource_len(const struct pci_dev *p, int bar)
 static inline bool pci_is_pcie(const struct pci_dev *p) { return p->is_pcie; }
 static inline bool pci_dev_is_disconnected(const struct pci_dev *p) { return p->disconnected; }
 static inline bool pci_device_is_present(struct pci_dev *p) { return p->present && !p->disconnected; }
-static inline bool pci_is_enabled(struct pci_dev *p) { return p->enabled; }
+static inline bool pci_is_enabled(struct pci_dev *p) { return p->enabled > 0; }
 static inline struct pci_host_bridge *pci_find_host_bridge(struct pci_bus *bus) {
     return bus ? bus->host_bridge : NULL;
 }
@@ -702,7 +702,9 @@ void nvdriver_pci_release_claim(struct nv_rs_pci_claim *c) {
     if (c->bar1_wc) iounmap(c->bar1_wc);
     if (c->bar2_wc) iounmap(c->bar2_wc);
     if (c->bar1) pci_iounmap(p, c->bar1);
-    pci_iounmap(p, c->bar0); pci_disable_device(p); pci_release_region(p, 0); pci_dev_put(p); free(c);
+    pci_iounmap(p, c->bar0);
+    if (c->enable_held) pci_disable_device(p);
+    pci_release_region(p, 0); pci_dev_put(p); free(c);
 }
 int nvdriver_pci_recover_claim(struct pci_dev *p) { (void)p; return M.recover_claim_ret; }
 
@@ -793,10 +795,10 @@ struct pci_dev *pci_dev_get(struct pci_dev *p) { p->refcount++; return p; }
 void pci_dev_put(struct pci_dev *p) { assert(p->refcount > 0); p->refcount--; }
 int pci_enable_device_mem(struct pci_dev *p) {
     if (M.enable_mem_ret) return M.enable_mem_ret;
-    p->enabled = true;
+    p->enabled++;
     return 0;
 }
-void pci_disable_device(struct pci_dev *p) { p->enabled = false; }
+void pci_disable_device(struct pci_dev *p) { assert(p->enabled > 0); p->enabled--; }
 unsigned int nv_rs_force_p2p = 0x11;
 int pci_enable_atomic_ops_to_root(struct pci_dev *p, u32 comp_caps) {
     (void)p;
@@ -1040,6 +1042,8 @@ void pci_release_resource(struct pci_dev *p, int bar) { (void)p; (void)bar; }
 int pci_assign_resource(struct pci_dev *p, int bar) { (void)p; (void)bar; return 0; }
 void pci_assign_unassigned_bus_resources(struct pci_bus *bus) { (void)bus; }
 
+/* turing_bar1.c: the option is off */
+int nv_rs_turing_bar1_straps(struct pci_dev *pdev) { (void)pdev; return 0; }
 int nv_rs_sriov_is_verified_reveal_target(const struct pci_dev *pdev) { (void)pdev; return 0; }
 bool nv_rs_gsp_after_reset_regs(u32 boot0, u32 boot42, u32 (*regs)[5]) {
     (void)boot0; (void)boot42;
@@ -1278,6 +1282,16 @@ static void test_pm_holds_and_runtime_err_recovery(void)
     assert(nv_rs_pci_power_get(p) == -EIO);
     assert(M.pm_rt_put_noidle_calls == put_before + 1);
     pdev.current_state = PCI_D0;
+
+    /* Suspended, recovered by AER, resumed, then a reset that fails: the last disable takes the only reference,
+     * and power_get is refused with the device in D0. */
+    assert(nv_rs_pci_set_enabled(p, false, false) == 0 && !pdev.enabled);
+    assert(nv_rs_pci_set_enabled(p, true, false) == 0 && pdev.enabled == 1);
+    assert(nv_rs_pci_set_enabled(p, true, false) == 0 && pdev.enabled == 1);
+    assert(nv_rs_pci_set_enabled(p, false, true) == 0 && !pdev.enabled);
+    int gets_before = M.pm_rt_resume_get_calls;
+    assert(nv_rs_pci_power_get(p) == -EIO && M.pm_rt_resume_get_calls == gets_before);
+    assert(nv_rs_pci_set_enabled(p, true, false) == -EIO && !pdev.enabled);
 
     nv_rs_pci_mark_removed(p);
     assert(M.cancel_work_calls == 1);

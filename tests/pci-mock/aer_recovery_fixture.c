@@ -74,9 +74,6 @@ static unsigned int revoke_lost_calls, dmabuf_invalidates;
 #define pci_clear_master(pdev) ((pdev)->owner.bus_master = false)
 #define pci_read_config_word(pdev, where, val) \
     (assert((where) == PCI_COMMAND), *(val) = (pdev)->owner.bus_master ? PCI_COMMAND_MASTER : 0u, 0)
-#define pci_enable_device_mem(pdev) (assert(!(pdev)->owner.bus_master), (pdev)->enabled = true, 0)
-#define pci_is_enabled(pdev) ((pdev)->enabled)
-#define pci_disable_device(pdev) (assert(!(pdev)->owner.bus_master), (pdev)->enabled = false)
 #define nv_rs_pdev_gpu_id(pdev) (recovery_lease.gpu_id)
 #define nv_rs_gpu_owner_aer_drain_ok(owner) (assert(owner), true)
 #define nv_rs_aer_access_closed(owner) (assert(owner), false)
@@ -114,6 +111,20 @@ static pci_ers_result_t nv_rs_aer_disconnect(struct pci_dev *pdev, struct nv_rs_
     return PCI_ERS_RESULT_DISCONNECT;
 }
 
+static int straps_error;
+static int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
+{
+    assert(!pdev->owner.bus_master);
+    return straps_error;
+}
+
+static int nv_rs_pci_transition(struct pci_dev *pdev, bool enable, bool failed)
+{
+    assert(!pdev->owner.bus_master && !(enable && failed));
+    pdev->enabled = enable;
+    return 0;
+}
+
 #include "aer_callbacks.inc"
 
 static void test_aer_callbacks(void)
@@ -149,6 +160,16 @@ static void test_aer_callbacks(void)
     assert(jiffies == 500 && recovery_device.owner.bus_master && master_restores == 1 &&
            lease_puts == 1 && userd_ready_calls == 1);
     puts("PCI AER slot reset: boot-in-progress wait enforces deadline and recovers on wakeup");
+
+    /* BAR1 straps that cannot be restored leave the device disabled, without Bus Master. */
+    straps_error = -EIO;
+    recovery_device.enabled = true;
+    recovery_device.owner.bus_master = true;
+    lease_puts = master_restores = 0;
+    assert(nv_rs_aer_slot_reset(&recovery_device) == PCI_ERS_RESULT_DISCONNECT);
+    assert(!recovery_device.enabled && !recovery_device.owner.bus_master && master_restores == 0 && lease_puts == 1);
+    straps_error = 0;
+    puts("PCI AER slot reset: failed BAR1 straps disable the device");
 
     /* Pre-enable !lease path clears Bus Master without dropping probe's pci_enable_device_mem ref. */
     lease_available = false;

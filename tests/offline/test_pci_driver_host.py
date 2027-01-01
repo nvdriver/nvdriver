@@ -253,6 +253,7 @@ typedef unsigned int pci_ers_result_t;
 struct pci_error_handlers {
     pci_ers_result_t (*error_detected)(struct pci_dev *dev, pci_channel_state_t state);
     pci_ers_result_t (*slot_reset)(struct pci_dev *dev);
+    void (*reset_done)(struct pci_dev *dev);
     void (*resume)(struct pci_dev *dev);
 };
 
@@ -543,6 +544,7 @@ struct nv_rs_pci {
     bool aer_mmio_blocked;
     bool suspend_dma_revoked;
     bool bm_enabled;
+    bool recovery_failed;
     int bm_set_ret;
 };
 
@@ -777,6 +779,21 @@ int nv_rs_acpi_power_register(struct pci_dev *p) { (void)p; mock_acpi_reg_calls+
 void nv_rs_acpi_power_unregister(struct pci_dev *p) { (void)p; mock_acpi_unreg_calls++; }
 
 static int mock_hwmon_reg_calls = 0, mock_hwmon_unreg_calls = 0;
+int nv_rs_pci_set_enabled(struct nv_rs_pci *pci, bool enable, bool failed) {
+    struct pci_dev *pdev = pci->pdev;
+    if (failed)
+        pci->recovery_failed = true; /* for the lease's life, as in pci_adapter.c */
+    if (enable && pci->recovery_failed)
+        return -EIO;
+    if (enable)
+        return pci_is_enabled(pdev) ? 0 : pci_enable_device_mem(pdev);
+    if (pdev->enabled)
+        pci_disable_device(pdev);
+    return 0;
+}
+/* turing_bar1.c: the option is off */
+int nv_rs_turing_bar1_straps(struct pci_dev *pdev) { (void)pdev; return 0; }
+int nv_rs_turing_bar1_prepare_decode(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id) { (void)pdev; (void)gpu_id; }
 void nv_rs_gsp_log_unregister(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_hwmon_register(struct pci_dev *p) { (void)p; mock_hwmon_reg_calls++; return 0; }
@@ -1288,6 +1305,13 @@ static void test_aer_recovery(void)
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
     assert(mock_slot_reset_drain_calls == 1 && mock_disable_dev_calls == 1 && !pdev.enabled);
     assert(mock_lease.removed);
+    /* the lease stays refused, also when the GPU answers again */
+    assert(mock_lease.recovery_failed);
+    mock_lease.removed = false;
+    mock_verify_alive_ret = 0;
+    assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT && !pdev.enabled);
+    mock_lease.recovery_failed = false; /* the next case starts with a new lease */
+    mock_verify_alive_ret = -EIO;
 
     /* A wedged access must leave decoding on while still disconnecting. */
     mock_lease.removed = false;
@@ -1311,8 +1335,10 @@ static void test_aer_recovery(void)
     mock_disable_dev_calls = 0;
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
     assert(mock_lease.suspend_dma_revoked && !pdev.enabled && mock_disable_dev_calls == 1);
+    assert(mock_lease.recovery_failed);
     mock_lease.removed = false;
     mock_lease.bm_set_ret = 0;
+    mock_lease.recovery_failed = false;
 
     /* 6. slot_reset: diagnostic_only GPU keeps bus master OFF and DMA revoked, returns RECOVERED */
     mock_owner.diagnostic_only = true;

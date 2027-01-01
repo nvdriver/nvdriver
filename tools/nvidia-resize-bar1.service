@@ -12,7 +12,7 @@ ConditionPathExists=/usr/local/sbin/resize-bar1.sh
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/resize-bar1.sh
+ExecStart=/usr/local/sbin/resize-bar1.sh --yes
 RemainAfterExit=yes
 StandardOutput=journal
 

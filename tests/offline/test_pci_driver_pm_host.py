@@ -352,6 +352,7 @@ struct pci_dev;
 struct pci_error_handlers {
     pci_ers_result_t (*error_detected)(struct pci_dev *dev, pci_channel_state_t state);
     pci_ers_result_t (*slot_reset)(struct pci_dev *dev);
+    void (*reset_done)(struct pci_dev *dev);
     void (*resume)(struct pci_dev *dev);
 };
 struct pci_driver {
@@ -493,6 +494,7 @@ extern void *mock_param_pci_target(void);
 struct nv_rs_pci {
     int refcount;
     bool suspend_dma_revoked;
+    bool recovery_failed;
     u64 suspend_dma_gen;
     int resume_depth;
 };
@@ -706,8 +708,11 @@ static void reset_mock(void)
     pm_suspend_target_state = PM_SUSPEND_ON;
 }
 
+static struct pci_dev *pm_test_device;
+
 static void init_test_pdev(struct pci_dev *pdev, struct pci_bus *bus)
 {
+    pm_test_device = pdev;
     memset(pdev, 0, sizeof(*pdev));
     memset(bus, 0, sizeof(*bus));
     bus->domain = 0;
@@ -1087,6 +1092,21 @@ bool nv_rs_rmapi_owns_nvidia_procfs(void) { return false; }
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}
 
+int nv_rs_pci_set_enabled(struct nv_rs_pci *pci, bool enable, bool failed) {
+    struct pci_dev *pdev = pm_test_device;
+    if (failed)
+        pci->recovery_failed = true; /* for the lease's life, as in pci_adapter.c */
+    if (enable && pci->recovery_failed)
+        return -EIO;
+    if (enable)
+        return pci_is_enabled(pdev) ? 0 : pci_enable_device_mem(pdev);
+    if (pdev->enabled)
+        pci_disable_device(pdev);
+    return 0;
+}
+static int prepare_fail, straps_fail, prepare_calls, straps_calls;
+int nv_rs_turing_bar1_straps(struct pci_dev *pdev) { (void)pdev; straps_calls++; return straps_fail; }
+int nv_rs_turing_bar1_prepare_decode(struct pci_dev *pdev) { (void)pdev; prepare_calls++; return prepare_fail; }
 void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id) { (void)pdev; (void)gpu_id; }
 void nv_rs_gsp_log_unregister(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_hwmon_register(struct pci_dev *pdev) {
@@ -1791,6 +1811,35 @@ static void test_runtime_pm_suspend_resume(void)
     assert(M.runtime_stop_calls == 1);
     assert(M.pci_advance_gen_calls == 1);
     assert(M.diag_unlock_calls == 1);
+
+    /* BAR1 preparation fails (0), the strap restore fails (1), or preparation fails after an AER slot reset that
+     * enabled the suspended GPU, and D3hot is refused (2). */
+    for (int step = 0; step < 3; step++) {
+        bool fail = step == 1, held = step == 2;
+        reset_mock();
+        init_test_pdev(&pdev, &bus);
+        pci_set_drvdata(&pdev, &M.owner_obj);
+        pdev.enabled = held;
+        M.leave_state_d0_on_d3hot = held;
+        pdev.state_saved = true;
+        prepare_calls = straps_calls = 0;
+        prepare_fail = fail ? 0 : -EIO;
+        straps_fail = fail ? -EIO : 0;
+        M.is_runtime_suspended = true;
+        assert(pm->runtime_resume(&pdev.dev) == -EIO);
+        assert(M.is_runtime_suspended && M.runtime_resume_finish_calls == 0);
+        assert(pdev.state_saved && !pdev.enabled && M.clear_master_calls > 0);
+        assert(M.last_power_state == PCI_D3hot && pdev.current_state == (held ? PCI_D0 : PCI_D3hot));
+        assert(prepare_calls == 1 && straps_calls == fail);
+        assert(M.enable_mem_calls == fail && M.disable_dev_calls == (fail || held));
+        assert(M.pci_pm_err_schedule_calls == 1);
+        assert(M.pci_pm_err_can_retry(&pdev));
+        prepare_fail = straps_fail = 0;
+        assert(pm->runtime_resume(&pdev.dev) == 0);
+        assert(!M.is_runtime_suspended && M.runtime_resume_finish_calls == 1);
+        assert(prepare_calls == 2 && straps_calls == fail + 1);
+        assert(pdev.enabled && M.restore_state_calls == 2);
+    }
 
     /* Runtime resume permanent quarantine refuses without scheduling err recovery. */
     reset_mock();
