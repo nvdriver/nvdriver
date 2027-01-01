@@ -701,6 +701,7 @@ typedef int pci_ers_result_t;
 #define atomic_read(p) (*(p))
 #define completion_done(c) ((c)->done)
 #define msecs_to_jiffies(x) (x)
+#define jiffies_to_msecs(x) ((unsigned int)(x))
 #define dev_err(dev, fmt, ...) do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define dev_warn(dev, fmt, ...) ((void)0)
 #define dev_info(dev, fmt, ...) ((void)0)
