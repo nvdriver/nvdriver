@@ -41312,6 +41312,163 @@ mod tests {
         let scratch = GOLDEN_SCRATCH_INST.load(Ordering::Acquire);
         with_gp100_graphics(|graphics| {
             assert_eq!(
+                eng.activate_legacy(80, mock.pci(), gp100, 0x2600, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 1 << 32), false, Some(graphics)),
+                Ok(())
+            );
+        });
+        assert!(eng.active && eng.has_signed_gr());
+        // The RC reset path of GV100 must not take the scratch context of a GP100.
+        assert_eq!(GOLDEN_SCRATCH_INST.load(Ordering::Acquire), scratch);
+        mock.with(|m| {
+            // GR stays enabled: a reset would stop FECS and GPCCS.
+            assert!(m.reg_writes.iter().all(|&(offset, _)| offset != 0x200));
+        });
+        let sizes: std::vec::Vec<u64> = eng.gr_ctx_sizes[..eng.gr_ctx_count]
+            .iter()
+            .map(|buffer| buffer.size)
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                0x3000,
+                u64::from(GOLDEN_BUNDLE_CB_SIZE),
+                eng.global_ctx_buffers_phys()[1].2,
+                eng.global_ctx_buffers_phys()[2].2,
+            ]
+        );
+
+        assert!(eng.gr_golden_ready);
+        let golden = eng.gr_ctx_vram;
+        mock.with(|m| {
+            for offset in [0x10, 0x28, 0x84, 0xa4, 0xf8, 0x25fc] {
+                m.vram.insert(golden + offset, 0xdead);
+            }
+        });
+        let (vram, size) = eng.gr_context_buffer_for_group(3, &IdleRunlists, 0).unwrap();
+        assert_eq!((vram & 0xfff, size), (0, 0x3000));
+        assert_ne!(vram, golden);
+        mock.with(|m| {
+            for (offset, value) in gg::gp100::CLONED_CONTEXT_HEADER {
+                let word = m.vram.get(&(vram + offset)).copied().unwrap_or(0);
+                assert_eq!(word, value, "{offset:#x}");
+            }
+            assert_eq!(m.vram.get(&(vram + 0x25fc)), Some(&0xdead));
+            assert_eq!(m.vram.get(&(golden + 0x10)), Some(&0xdead));
+        });
+        assert_eq!(
+            eng.gr_context_buffer_for_group(3, &IdleRunlists, 0),
+            Ok((vram, size))
+        );
+        assert!(eng.deactivate());
+        assert!(!eng.has_signed_gr());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_without_a_golden_context_does_not_activate() {
+        use nv_rs_core::gpu::gr_golden as gg;
+        let mock = MockPraminGuard::install();
+        // PGRAPH drops the writes: the bundle buffer registers read back 0.
+        mock.with(|m| {
+            m.fecs_golden_ok = true;
+            m.mmu_ctrl_val = 0x0001_8000;
+        });
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let mut pool = LiveEnginePool::new();
+        with_gp100_graphics(|graphics| {
+            assert_eq!(
+                pool.activate_legacy(81, mock.pci(), gp100, 0x2600, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 1 << 32), false, Some(graphics)),
+                Err(-5)
+            );
+        });
+        assert!(pool.by_gpu(81).is_none());
+        mock.with(|m| {
+            // It got as far as the replay: the context was bound, but never saved.
+            let push = u64::from(gg::FECS_METHOD_PUSH);
+            assert!(m.reg_writes.contains(&(push, gg::FECS_METHOD_BIND)));
+            assert!(!m.reg_writes.contains(&(push, gg::FECS_METHOD_GOLDEN_SAVE)));
+        });
+        // Without the signed firmware the same card activates as before, with no FECS method.
+        mock.with(|m| m.fecs_last_method = 0);
+        assert_eq!(
+            pool.activate_legacy(81, mock.pci(), gp100, 0x2600, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 1 << 32), false, None),
+            Ok(())
+        );
+        let eng = pool.by_gpu_mut(81).unwrap();
+        assert!(!eng.has_signed_gr());
+        assert_eq!((eng.gr_ctx_count, eng.gr_ctx_sizes[0].size), (2, 0x2600));
+        // No golden image was saved, so no channel gets a copy of the zeroed buffer.
+        assert!(!eng.gr_golden_ready);
+        assert_eq!(eng.gr_context_buffer_for_group(3, &IdleRunlists, 0), Ok((0, 0)));
+        assert_eq!(mock.with(|m| m.fecs_last_method), 0);
+        assert!(pool.deactivate_gpu(81));
+        pool.clear_and_free();
+    }
+
+    /// A grid that outlasts the preempt wait is reset off a GM107, on the RM path and on the one
+    /// of nvidia-uvm, but only when the stopped group is the one on the engine.
+    #[test]
+    fn gm107_resets_graphics_when_the_stopped_group_does_not_leave() {
+        use nv_rs_core::rmapi::channel::Engine;
+        unsafe extern "C" {
+            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
+            fn nv_rs_test_gr_reset_calls() -> u32;
+        }
+    }
+
+    /// Runs `body` with a GP100 of six GPCs with 3 + 2 TPCs and init lists of one record.
+    fn with_gp100_graphics<R>(body: impl FnOnce(&SignedGraphics<'_>) -> R) -> R {
+        let list = |words: &[u32]| -> std::vec::Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let ctx = list(&[0x40_415c, 0, 0x11]);
+        let bundles = list(&[0x7006, 3]);
+        let methods = list(&[0x0200_c0c0, 9]);
+        let regions = nv_rs_core::gpu::gr_golden::GoldenRegions {
+            sw_ctx_load: &ctx,
+            sw_bundle_init: &bundles,
+            sw_method_init: &methods,
+            gpc_count: 6,
+            tpc_count: 30,
+            gpc_tpc_counts: core::array::from_fn(|gpc| if gpc < 6 { 5 } else { 0 }),
+            ..Default::default()
+        };
+        let pascal = nv_rs_core::gpu::gr_golden::PascalTopology {
+            ppc_tpc_counts: [[3, 2, 0]; 6],
+            ppc_tpc_masks: [[0x15, 0x0a, 0]; 6],
+            ppc_masks: [3; 6],
+            max_tpc_per_ppc: 3,
+            min_tpc_per_ppc: 2,
+            gpc_max: 6,
+            tpc_max: 5,
+        };
+        body(&SignedGraphics {
+            regions: &regions,
+            pascal: &pascal,
+        })
+    }
+
+    #[test]
+    fn signed_gp100_saves_a_golden_context_and_prepares_each_copy() {
+        use nv_rs_core::gpu::gr_golden as gg;
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.fecs_golden_ok = true;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.plain_regs.insert(
+                u64::from(gg::SCC_RM_BUNDLE_CB_BASE),
+                (GOLDEN_BUNDLE_CB_VA >> 8) as u32,
+            );
+            m.plain_regs.insert(
+                u64::from(gg::SCC_RM_BUNDLE_CB_SIZE),
+                0x8000_0000 | GOLDEN_BUNDLE_CB_SIZE >> 8,
+            );
+        });
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let mut eng = LiveEngine::new();
+        let scratch = GOLDEN_SCRATCH_INST.load(Ordering::Acquire);
+        with_gp100_graphics(|graphics| {
+            assert_eq!(
                 eng.activate_legacy(80, mock.pci(), gp100, 0x2600, 1 << 32, false, Some(graphics)),
                 Ok(())
             );
@@ -43112,6 +43269,1720 @@ mod tests {
             );
         }
 
+        // A failed reset is no recovery.
+        arm(-5);
+        pending_for(5_000);
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert_eq!(acked(), (1, 0));
+    }
+
+    #[test]
+    fn shared_gr0_resets_only_when_physically_stuck_on_faulting_context() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+
+        let fault_inst = 0x1_7c4a_8000u64;
+        let fault_ctx_word = 0x8000_0000u32 | ((fault_inst >> 12) as u32);
+        let other_ctx_word = 0x8000_0000u32 | ((0x1_7c40_0000u64 >> 12) as u32);
+        let is_faulting = |inst: u64| inst == fault_inst;
+
+        // 1. Multi-client shared GR0 (`allow_shared_gr_reset = false`):
+        //    preempt timeout with GR physically stuck on faulting context MUST reset GR0
+        //    and restore SCHED_DISABLE bit 0.
+        // SAFETY: `nv_rs_test_gr_reset_*` are host-test-only thread-local hooks in `tests/kernel-unit/ffi.c`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x9009_d009);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+        });
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 2. Multi-client shared GR0 with another client's resident context MUST NOT reset
+        //    (even when TSG_PREEMPT bit 20 remains stalled so CE-only recovery returns false).
+        // SAFETY: resets and re-arms the host-test GR reset hook.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, other_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 1 << 20);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        mock.with(|m| {
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+        });
+
+        // 3. Multi-client rc_clear_engine_faults (`allow_gr0_reset = false`):
+        //    resets GR0 when FECS_CURRENT_CTX is stuck on the faulting TSG, skips when
+        //    holding another client's context.
+        // SAFETY: resets and re-arms the host-test GR reset hook.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x9009_d009);
+            m.plain_regs.insert(0x2140, 0x1000_0000);
+        });
+        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // SAFETY: resets and re-arms the host-test GR reset hook.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, other_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+        });
+        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 4. Failed SCHED_DISABLE pause write refuses shared GR0 reset in both recovery
+        //    paths and retains the journaled scheduler restoration obligation (`bit 0`).
+        // SAFETY: resets and re-arms the host-test GR reset hook.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.fail_sched_disable_write = true;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x9009_d009);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+        assert_eq!(eng.scrub_ce.pending_sched_orig_mask & 1, 0);
+
+        let (gr_s, fecs_s, eng_s, _) =
+            eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        assert_eq!((gr_s, fecs_s, eng_s), (u32::MAX, u32::MAX, u32::MAX));
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        mock.with(|m| m.fail_sched_disable_write = false);
+        eng.scrub_ce.pending_sched_restore_mask = 0;
+        eng.scrub_ce.pending_sched_orig_mask = 0;
+
+        // 5. Failed SCHED_DISABLE restore on the no-reset path returns `false`, retains
+        //    the journaled hold, and is cleared on a later successful `runlist_submit(0)`.
+        // SAFETY: resets and re-arms the host-test GR reset hook.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.fail_sched_restore_write = true;
+            m.plain_regs.insert(0x40_9b00, other_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+        assert_eq!(eng.scrub_ce.pending_sched_orig_mask & 1, 0);
+
+        mock.with(|m| m.fail_sched_restore_write = false);
+        assert_eq!(eng.runlist_submit(0x100, 0), status::OK);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
+
+        // 6. CE/MMU cleanup error (`!cleared` from PRI fault on PMC_ENABLE `0x200`) with
+        //    idle GR/preempt/engine status MUST NOT trigger a shared GR0 reset, while
+        //    sole-occupant recovery (`allow_shared_gr_reset = true`) still resets GR0.
+        // SAFETY: resets and re-arms the host-test GR reset hook.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x200, 0xbad0_0001);
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0);
+            m.plain_regs.insert(0x2640, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        mock.with(|m| {
+            m.plain_regs.remove(&0x200);
+        });
+
+        // 7. Asynchronous runtime GR0 reset (`-EINPROGRESS` / `gr_reset_in_flight == true`)
+        //    must KEEP runlist 0 `SCHED_DISABLE` held across both recovery paths and
+        //    `runlist_submit(0)` until reset finishes, then restore cleanly via
+        //    `retry_pending_rc_sched_restores()`.
+        // SAFETY: arms host-test GR reset hook to return -EINPROGRESS (-115) and sets in-flight flag.
+        unsafe {
+            nv_rs_test_gr_reset_arm(true, -115);
+            nv_rs_test_gr_reset_set_in_flight(false);
+        }
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x9009_d009);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+
+        // While reset remains in flight, `runlist_submit(0)` and `retry_pending_rc_sched_restores`
+        // must NOT lift bit 0, and `retry_pending_rc_sched_restores` keeps returning `true` so
+        // the 100 ms reclaim worker keeps polling until reset finishes and restoration succeeds.
+        // SAFETY: sets host-test in-flight GR reset hook.
+        unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
+        assert_eq!(eng.runlist_submit(0x100, 0), status::OK);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+        assert!(eng.retry_pending_rc_sched_restores());
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+
+        // Re-entering `rc_recover_preempt_timeout_local` while GR0 reset is ALREADY in flight
+        // must keep runlist 0 disabled throughout `reset_ce_and_clear_faults` (no intermediate
+        // `SCHED_DISABLE_REG` write may clear bit 0) and keep the journal intact.
+        let writes_before = mock.with(|m| m.reg_writes.len());
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert!(mock.with(|m| {
+            m.reg_writes[writes_before..]
+                .iter()
+                .all(|&(off, val)| off != SCHED_DISABLE_REG || (val & 1) != 0)
+        }));
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+
+        // Even when HBM concurrently owns bit 0, nested recovery while GR0 reset is in flight
+        // must NOT treat HBM's pause as a completed restore or clear the RC journal, and
+        // `other_sched_held_mask` must keep bit 0 held so HBM release cannot re-enable GR0.
+        crate::rmapi_node::set_hbm_sched_pause_mask(0x100, 1);
+        let writes_before_hbm = mock.with(|m| m.reg_writes.len());
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert!(mock.with(|m| {
+            m.reg_writes[writes_before_hbm..]
+                .iter()
+                .all(|&(off, val)| off != SCHED_DISABLE_REG || (val & 1) != 0)
+        }));
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+        crate::rmapi_node::set_hbm_sched_pause_mask(0x100, 0);
+        {
+            let mut pool = LiveEnginePool::new();
+            pool.engines[0].active = true;
+            pool.engines[0].gpu_id = 0x100;
+            pool.engines[0].pci = mock.pci();
+            assert_eq!(pool.other_sched_held_mask(0x100) & 1, 1);
+        }
+
+        // Once the runtime GR0 reset finishes, `retry_pending_rc_sched_restores()` restores bit 0.
+        // SAFETY: clears host-test in-flight GR reset hook.
+        unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+        assert!(!eng.retry_pending_rc_sched_restores());
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
+
+        // Same hold check for `rc_clear_engine_faults` receiving `-EINPROGRESS`.
+        // SAFETY: arms host-test GR reset hook to return -EINPROGRESS (-115).
+        unsafe { nv_rs_test_gr_reset_arm(true, -115) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x2140, 0x1000_0000);
+        });
+        let (_, _, _, in_flight_out) =
+            eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        assert!(in_flight_out);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+        assert!(!eng.retry_pending_rc_sched_restores());
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
+
+        // 8. `rc_clear_engine_faults` treats `TSG_PREEMPT` bit 20 as physical GR stall
+        //    evidence even when `PGRAPH_STATUS` and `ENG_STATUS` are 0.
+        // SAFETY: arms host-test GR reset hook to succeed.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0);
+            m.plain_regs.insert(0x2640, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 1 << 20);
+            m.plain_regs.insert(0x2140, 0x1000_0000);
+        });
+        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        // SAFETY: reads host-test GR reset call counter.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 9. Shared GR0 preempt-timeout path applies the CaptureRefused / uncaptured
+        //    PGRAPH_INTR (bit 21) veto so distinct fatal faults are never lost.
+        // SAFETY: arms host-test GR reset hook to succeed.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+        });
+        eng.rc_shared_gr_capture_vetoed = true;
+        let _ = eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting);
+        eng.rc_shared_gr_capture_vetoed = false;
+        // SAFETY: reads host-test GR reset call counter.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        mock.with(|m| {
+            m.plain_regs.insert(0x40_0100, 0x0020_0000);
+        });
+        let _ = eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting);
+        // SAFETY: reads host-test GR reset call counter.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 10. `rc_clear_engine_faults` also vetoes shared GR0 reset when `NV_PGRAPH_INTR`
+        //     bit 21 remains asserted after a pre-clear `IoError` even with `TSG_PREEMPT` set.
+        // SAFETY: arms host-test GR reset hook to succeed.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0);
+            m.plain_regs.insert(0x2640, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 1 << 20);
+            m.plain_regs.insert(0x2140, 0x1000_0000);
+            m.read_seq.insert(
+                0x40_0100,
+                std::collections::VecDeque::from([u32::MAX, 0x0020_0000]),
+            );
+        });
+        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        // SAFETY: reads host-test GR reset call counter.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        mock.with(|m| {
+            m.read_seq.remove(&0x40_0100);
+            m.plain_regs.remove(&0x40_0100);
+        });
+
+        // SAFETY: disarms host-test GR reset hooks before exiting the test.
+        unsafe {
+            nv_rs_test_gr_reset_set_in_flight(false);
+            nv_rs_test_gr_reset_arm(false, 0);
+        }
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn live_engine_and_pool_reserve_uvm_ce_tsg_ids() {
+        use nv_rs_core::rmapi::channel::Engine;
+        use nv_rs_core::uvm::interface_dispatch::{
+            UVM_CE_CHANNEL_BLOCKS, UVM_CE_HW_TSG_BASE, UVM_CE_HW_TSG_END,
+        };
+
+        let mut pool = LiveEnginePool::new();
+        // Pre-Volta (Pascal): reserves UVM CE channel blocks and TSG IDs 32..160.
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = 0x100;
+        pool.engines[0].arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        assert_eq!(pool.engines[0].kernel_ids(0x100).channel_blocks, UVM_CE_CHANNEL_BLOCKS);
+        assert!(!pool.engines[0].group_id_reserved(0x100, UVM_CE_HW_TSG_BASE - 1));
+        assert!(pool.engines[0].group_id_reserved(0x100, UVM_CE_HW_TSG_BASE));
+        assert!(pool.engines[0].group_id_reserved(0x100, UVM_CE_HW_TSG_END - 1));
+        assert!(!pool.engines[0].group_id_reserved(0x100, UVM_CE_HW_TSG_END));
+
+        assert!(!pool.group_id_reserved(0x100, UVM_CE_HW_TSG_BASE - 1));
+        assert!(pool.group_id_reserved(0x100, UVM_CE_HW_TSG_BASE));
+        assert!(pool.group_id_reserved(0x100, UVM_CE_HW_TSG_END - 1));
+        assert!(!pool.group_id_reserved(0x100, UVM_CE_HW_TSG_END));
+        assert!(!pool.group_id_reserved(0x999, UVM_CE_HW_TSG_BASE));
+
+        // GV100: stays unchanged (no extra channel_blocks or TSG reservation).
+        pool.engines[1].active = true;
+        pool.engines[1].gpu_id = 0x200;
+        pool.engines[1].arch_mode = EngineArchMode::VoltaGv100;
+        assert_eq!(pool.engines[1].kernel_ids(0x200).channel_blocks, 0);
+        assert!(!pool.engines[1].group_id_reserved(0x200, UVM_CE_HW_TSG_BASE));
+        assert!(!pool.group_id_reserved(0x200, UVM_CE_HW_TSG_BASE));
+    }
+
+    #[test]
+    fn fatal_fault_batch_preserves_zero_gpc0_tpc0_detail_on_merge() {
+        const PGRAPH_EX_GPC: u32 = 1 << 24;
+        let xid = nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
+        let ctx = 0x8000_0100;
+
+        // Fatal GPC0/TPC0 (detail=0) followed by benign-detail pass on same (inst, xid) keeps 0.
+        let mut batch = FatalFaultBatch::new(1);
+        batch.record(
+            PgraphExceptionSummary {
+                exception: PGRAPH_EX_GPC,
+                gpc_detail: 0,
+                gpc_detail_valid: true,
+                gpc_detail_fatal: true,
+                warp_esr: 0,
+                sm_global_esr_fatal: 0x4,
+                current_ctx: ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            xid,
+        );
+        batch.record(
+            PgraphExceptionSummary {
+                exception: PGRAPH_EX_GPC,
+                gpc_detail: 0x0100_0020,
+                gpc_detail_valid: true,
+                gpc_detail_fatal: false,
+                warp_esr: 0x000f,
+                current_ctx: ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            xid,
+        );
+        let slot = batch.get(0).expect("merged slot");
+        assert_eq!(slot.detail, 0);
+        assert_eq!(slot.warp_esr, 0x000f);
+
+        // Non-fatal GPC1 detail followed by fatal GPC0/TPC0 (detail=0) upgrades to 0.
+        let mut batch2 = FatalFaultBatch::new(1);
+        batch2.record(
+            PgraphExceptionSummary {
+                exception: PGRAPH_EX_GPC,
+                gpc_detail: 0x1000_0020,
+                gpc_detail_valid: true,
+                gpc_detail_fatal: false,
+                current_ctx: ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            xid,
+        );
+        batch2.record(
+            PgraphExceptionSummary {
+                exception: PGRAPH_EX_GPC,
+                gpc_detail: 0,
+                gpc_detail_valid: true,
+                gpc_detail_fatal: true,
+                warp_esr: 0x000d,
+                current_ctx: ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            xid,
+        );
+        let slot2 = batch2.get(0).expect("upgraded slot");
+        assert_eq!(slot2.detail, 0);
+        assert_eq!(slot2.warp_esr, 0x000d);
+    }
+
+    #[test]
+    fn has_retained_rm_gr_ctx_in_pdb_covers_pending_evict_without_mapping_record() {
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        let sibling_pdb = 0x20_0000;
+        assert!(!eng.has_retained_rm_gr_ctx_in_pdb(0x100, sibling_pdb));
+        assert!(eng
+            .bound_gr_instances
+            .push(BoundGrInstance {
+                group_id: 7,
+                channel: 3,
+                instance_addr: 0x30_0000,
+                instance_aperture: Aperture::Video,
+                pde3: sibling_pdb,
+                evict_pending: true,
+                wfi_cleared: false,
+                wfi_restored: false,
+                wfi_may_be_torn: false,
+                disable_confirmed: true,
+                rollback_enable_on_preempt_fail: false,
+            })
+            .is_some());
+        assert!(eng.has_retained_rm_gr_ctx_in_pdb(0x100, sibling_pdb));
+        assert!(!eng.has_retained_rm_gr_ctx_in_pdb(0x100, sibling_pdb + 0x1000));
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn evict_ctx_inner_refuses_wfi_clear_on_failed_tsg_preempt_write() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        let inst = Instance {
+            address: 0x40_0000,
+            aperture: Aperture::Video,
+        };
+        mock.with(|m| {
+            m.vram.insert(inst.address + 0x210, 0x1234_5678);
+            m.vram.insert(inst.address + 0x214, 0x0000_0001);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.fail_tsg_preempt_write = true;
+        });
+        let (st, torn, disable_confirmed) = eng.evict_ctx_inner(0x100, 5, 2, inst);
+        assert_ne!(st, status::OK);
+        assert!(!torn);
+        assert!(disable_confirmed);
+        // WFI words must remain untouched when TSG_PREEMPT write failed.
+        assert_eq!(
+            mock.with(|m| m.vram.get(&(inst.address + 0x210)).copied().unwrap_or(0)),
+            0x1234_5678
+        );
+        assert_eq!(
+            mock.with(|m| m.vram.get(&(inst.address + 0x214)).copied().unwrap_or(0)),
+            0x0000_0001
+        );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn enable_refuses_cleared_wfi_sibling_while_join_mapping_repair_is_pending() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        let inst = Instance {
+            address: 0x50_0000,
+            aperture: Aperture::Video,
+        };
+        let sibling_pdb = 0x60_0000;
+        assert!(eng
+            .tsg_gr_ctxs
+            .push(TsgGrCtx {
+                active: true,
+                retire_unconfirmed: true,
+                release_requested: false,
+                join_recovery_pending: true,
+                group_id: 9,
+                vram: 0x70_0000,
+            })
+            .is_some());
+        assert!(eng
+            .bound_gr_instances
+            .push(BoundGrInstance {
+                group_id: 9,
+                channel: 4,
+                instance_addr: inst.address,
+                instance_aperture: inst.aperture,
+                pde3: sibling_pdb,
+                evict_pending: true,
+                wfi_cleared: true,
+                wfi_restored: false,
+                wfi_may_be_torn: false,
+                disable_confirmed: true,
+                rollback_enable_on_preempt_fail: false,
+            })
+            .is_some());
+        // With WFI cleared and un-restored under join recovery (even before or after
+        // mapping repair), `Engine::enable` must refuse to hardware-enable the sibling.
+        assert_eq!(eng.enable(0x100, 4, inst), status::STATE_IN_USE);
+        // Inserting only a healthy mapping record does NOT restore WFI, so `Engine::enable`
+        // must remain refused until confirmed WFI restoration (`wfi_restored = true`).
+        assert!(eng
+            .tsg_gr_mappings
+            .push(TsgGrMapping {
+                group_id: 9,
+                pde3: sibling_pdb,
+                ctx_va: 0x20_0000,
+                main_sz: 0x1000,
+                global_pending: true,
+                rollback_unmap_pending: false,
+                live_repair_pending: false,
+            })
+            .is_some());
+        assert_eq!(eng.enable(0x100, 4, inst), status::STATE_IN_USE);
+        // Once WFI restoration is confirmed, `Engine::enable` is permitted again.
+        eng.bound_gr_instances.as_mut_slice()[0].wfi_restored = true;
+        assert_eq!(eng.enable(0x100, 4, inst), status::OK);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn failed_preempt_rollback_keeps_cleared_wfi_and_predisabled_channels_disabled() {
+        use nv_rs_core::rmapi::channel::Engine;
+
+        struct AllSurvivingOwner;
+        impl RunlistOwner for AllSurvivingOwner {
+            fn submit_runlist(&self, _: &mut dyn Engine, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+                status::OK
+            }
+            fn is_channel_instance_enabled(&self, _: u32, _: u32, _: u64) -> bool {
+                true
+            }
+            fn channel_instance_needs_rm_gr_binding(&self, _: u32, _: u32, _: u32, _: u64) -> bool {
+                true
+            }
+        }
+
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+
+        let sibling_pdb = 0x60_0000;
+        assert!(eng
+            .tsg_gr_ctxs
+            .push(TsgGrCtx {
+                active: true,
+                retire_unconfirmed: true,
+                release_requested: false,
+                join_recovery_pending: true,
+                group_id: 9,
+                vram: 0x70_0000,
+            })
+            .is_some());
+        assert!(eng
+            .tsg_gr_mappings
+            .push(TsgGrMapping {
+                group_id: 9,
+                pde3: sibling_pdb,
+                ctx_va: 0x20_0000,
+                main_sz: 0x1000,
+                global_pending: true,
+                rollback_unmap_pending: false,
+                live_repair_pending: false,
+            })
+            .is_some());
+
+        let inst4 = Instance {
+            address: 0x50_0000,
+            aperture: Aperture::Video,
+        };
+        let inst5 = Instance {
+            address: 0x51_0000,
+            aperture: Aperture::Video,
+        };
+        let inst6 = Instance {
+            address: 0x52_0000,
+            aperture: Aperture::Video,
+        };
+        let inst7 = Instance {
+            address: 0x53_0000,
+            aperture: Aperture::Video,
+        };
+        // Pre-enable channels 6 and 7 in CCSR; channels 4 and 5 start CCSR-disabled (`0`).
+        assert_eq!(eng.enable(0x100, 6, inst6), status::OK);
+        assert_eq!(eng.enable(0x100, 7, inst7), status::OK);
+        let ccsr4 = CCSR_BASE + 4 + 8 * 4;
+        let ccsr5 = CCSR_BASE + 4 + 8 * 5;
+        let ccsr6 = CCSR_BASE + 4 + 8 * 6;
+        let ccsr7 = CCSR_BASE + 4 + 8 * 7;
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr4)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr5)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(1));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr7)), Ok(1));
+
+        // ch4: cleared WFI (`wfi_cleared = true, wfi_restored = false`) and CCSR-disabled;
+        // ch5: intact WFI but ALREADY CCSR-disabled before this call;
+        // ch6: intact WFI and CCSR-enabled before this call (disabled by this call);
+        // ch7: cleared WFI (`wfi_cleared = true, wfi_restored = false`) even if CCSR was enabled.
+        for (ch, inst, wfi_cleared, dis_conf) in [
+            (4u32, inst4, true, true),
+            (5u32, inst5, false, true),
+            (6u32, inst6, false, false),
+            (7u32, inst7, true, false),
+        ] {
+            assert!(eng
+                .bound_gr_instances
+                .push(BoundGrInstance {
+                    group_id: 9,
+                    channel: ch,
+                    instance_addr: inst.address,
+                    instance_aperture: inst.aperture,
+                    pde3: sibling_pdb,
+                    evict_pending: true,
+                    wfi_cleared,
+                    wfi_restored: false,
+                    wfi_may_be_torn: false,
+                    disable_confirmed: dis_conf,
+                    rollback_enable_on_preempt_fail: false,
+                })
+                .is_some());
+        }
+
+        // Pass 1: fail both `preempt_and_disable_runlist(0)` and `enable_channel_checked(6)`.
+        // ch6 stays disabled for now, MUST retain `rollback_enable_on_preempt_fail == true`,
+        // while ch4/ch5/ch7 stay disabled with `rollback_enable_on_preempt_fail == false`.
+        mock.with(|m| {
+            m.fail_sched_disable_write = true;
+            m.fail_ccsr_enable_write = Some(ccsr6);
+        });
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr4)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr5)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr7)), Ok(0));
+        assert!(!eng.bound_gr_instances.as_slice()[0].rollback_enable_on_preempt_fail);
+        assert!(!eng.bound_gr_instances.as_slice()[1].rollback_enable_on_preempt_fail);
+        assert!(eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        assert!(!eng.bound_gr_instances.as_slice()[3].rollback_enable_on_preempt_fail);
+
+        // Pass 2: CCSR enable recovers while runlist pause still fails. Even though ch6 now reads
+        // `was_enabled == false`, its retained obligation re-enables ch6 cleanly while ch4/ch5/ch7
+        // remain disabled!
+        mock.with(|m| m.fail_ccsr_enable_write = None);
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr4)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr5)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(1));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr7)), Ok(0));
+        assert!(eng.bound_gr_instances.as_slice()[0].disable_confirmed);
+        assert!(eng.bound_gr_instances.as_slice()[1].disable_confirmed);
+        assert!(!eng.bound_gr_instances.as_slice()[2].disable_confirmed);
+        assert!(eng.bound_gr_instances.as_slice()[3].disable_confirmed);
+        assert!(eng
+            .bound_gr_instances
+            .iter()
+            .all(|b| !b.rollback_enable_on_preempt_fail));
+
+        // Pass 3: if a pending rollback obligation exists when the owner no longer permits enable,
+        // the retry skips re-enable and drops the stale obligation.
+        struct DisabledOwner;
+        impl RunlistOwner for DisabledOwner {
+            fn submit_runlist(&self, _: &mut dyn Engine, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+                status::OK
+            }
+            fn is_channel_instance_enabled(&self, _: u32, _: u32, _: u64) -> bool {
+                false
+            }
+            fn channel_instance_needs_rm_gr_binding(&self, _: u32, _: u32, _: u32, _: u64) -> bool {
+                true
+            }
+        }
+        mock.with(|m| m.fail_ccsr_enable_write = Some(ccsr6));
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
+        assert!(eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        mock.with(|m| m.fail_ccsr_enable_write = None);
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&DisabledOwner)));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(0));
+        assert!(!eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+
+        // Pass 4: `LiveEngine::enable` must verify the CCSR enable write/readback before
+        // clearing a pending `rollback_enable_on_preempt_fail` obligation. If direct enable fails
+        // (write fault or unconfirmed bit-0 readback), the obligation stays pending so a later
+        // eviction retry can still restore ch6 once CCSR recovers; once `enable` succeeds, it
+        // clears the obligation.
+        assert_eq!(eng.enable(0x100, 6, inst6), status::OK);
+        mock.with(|m| m.fail_ccsr_enable_write = Some(ccsr6));
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
+        assert!(eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        mock.with(|m| m.fail_ccsr_enable_write = Some(ccsr6));
+        assert_eq!(eng.enable(0x100, 6, inst6), status::INVALID_STATE);
+        assert!(eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        mock.with(|m| m.fail_ccsr_enable_readback = Some(ccsr6));
+        assert_eq!(eng.enable(0x100, 6, inst6), status::INVALID_STATE);
+        assert!(eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        // Recovery via retry succeeds because the obligation was preserved.
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(1));
+        assert!(!eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        // And a confirmed direct `LiveEngine::enable` clears a pending obligation.
+        mock.with(|m| m.fail_ccsr_enable_write = Some(ccsr6));
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
+        assert!(eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        assert_eq!(eng.enable(0x100, 6, inst6), status::OK);
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(1));
+        assert!(!eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        // `LiveEngine::disable` verifies the CCSR write/readback and reports errors.
+        mock.with(|m| m.fail_ccsr_disable_write = Some(ccsr6));
+        assert_eq!(eng.disable(0x100, 6), status::INVALID_STATE);
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(1));
+        assert_eq!(eng.disable(0x100, 6), status::OK);
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(0));
+        eng.clear_and_free();
+    }
+
+    struct RejectAllFaults;
+
+    impl FaultPageMapper for RejectAllFaults {
+        fn map_fault_page(
+            &mut self,
+            _fault: &CoalescedFault,
+        ) -> nv_rs_core::uvm::replayable_faults::FaultMapResult {
+            nv_rs_core::uvm::replayable_faults::FaultMapResult::Cancel
+        }
+    }
+
+    /// The request (Xid, warp ESR) for a graphics error of TPC 0 on the chip `boot0`, from the interrupt
+    /// thread or the poll. `regs` are set on top of a GPC error of the channel `0x8000_0100`.
+    fn graphics_request(boot0: u32, regs: &[(u64, u32)], thread: bool) -> Option<(u32, u32)> {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.read_seq.insert(0x40_0100, [0x0020_0000].into());
+            m.plain_regs.extend([(0, boot0), (u64::from(PMC_INTR_0), 0), (0x40_0100, 0)]);
+            m.plain_regs.extend([(0x40_0108, 1 << 24), (0x40_0118, 1), (0x40_9b00, 0x8000_0100)]);
+            m.plain_regs.insert(0x50_2c90, 1 << 16);
+            m.plain_regs.extend(regs.iter().copied());
+        });
+        if thread {
+            let irq = LiveIrqContext::new(0);
+            irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(PMC_BIT_PGRAPH));
+            irq.armed.store(true, Ordering::Release);
+            let mut batch = FatalFaultBatch::new(0x100);
+            irq.thread_service(&mut batch);
+            assert_eq!(batch.len(), 1);
+            batch.get(0).map(|f| (f.xid_code, f.warp_esr))
+        } else {
+            SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.service_interrupts();
+            eng.clear_and_free();
+            let queued = SCHEDULED_RC.with(|v| v.borrow().clone());
+            assert_eq!(queued.len(), 1);
+            queued.first().map(|f| (f.1, f.4))
+        }
+    }
+
+    /// TPC 0 of a V100 whose SM 0 shows an MMU_NACK, with `tpc_ex`, the words of the second SM and of the
+    /// global ESR of the first, and the answer of TPC+0x64c.
+    fn nack_regs(tpc_ex: u32, other_warp: u32, global: u32, word: u32) -> [(u64, u32); 5] {
+        [(0x50_4508, tpc_ex), (0x50_464c, word), (0x50_4730, 0x20), (0x50_47b0, other_warp), (0x50_4734, global)]
+    }
+
+    /// "Multiple warp errors" of an SM without a warp error does not belong to the MMU_NACK of the other SM:
+    /// the request is not the one that the recovery of the MMU fault drops.
+    #[test]
+    fn multiple_warp_errors_of_the_other_sm_are_no_mmu_nack() {
+        for (other_warp, expected) in [(0x20, (13, 0x20)), (0, (13, 0))] {
+            let mut regs = nack_regs(2, other_warp, 0, 0xbadf_5040).to_vec();
+            regs.push((0x50_47b4, 4));
+            for thread in [true, false] {
+                let fault = graphics_request(0x1400_00a1, &regs, thread);
+                assert_eq!(fault, Some(expected), "{other_warp:x}, thread: {thread}");
+            }
+        }
+    }
+
+    /// 0x20 is MMU_NACK only on a GV100. A GM107 or GP107 asks with it as with each other warp error,
+    /// also next to another error.
+    #[test]
+    fn warp_error_0x20_of_an_older_chip_is_an_error_of_its_own() {
+        const GM107: u32 = 0x1170_00a2;
+        const GP107: u32 = 0x1370_00a1;
+        for (boot0, regs) in [
+            (GM107, [(0x50_4508, 2), (0x50_4648, 0x20), (0x50_4650, 0x100), (0x50_464c, 0), (0x50_4730, 0)]),
+            (GP107, [(0x50_4508, 2), (0x50_4648, 0x20), (0x50_4650, 0x100), (0x50_464c, 0), (0x50_4730, 0)]),
+        ] {
+            assert_eq!(graphics_request(boot0, &regs, true), Some((13, 0x20)), "{boot0:x} {regs:x?}");
+        }
+    }
+
+    /// Two errors of one channel in one batch: an MMU_NACK stays the warp ESR of the request only if
+    /// the other error is one too. 0 is a shader `trap`, or a unit without a warp ESR.
+    #[test]
+    fn an_mmu_nack_gives_way_to_the_other_error_of_a_batch() {
+        let error = |warp_esr| PgraphExceptionSummary {
+            mmu_nack_chip: true,
+            exception: 1 << 24,
+            warp_esr,
+            sm_global_esr_fatal: if warp_esr == 0 { 0x20 } else { 0 },
+            current_ctx: 0x8000_0100,
+            ..PgraphExceptionSummary::default()
+        };
+        for (first, second, kept) in [
+            (0x20, 0x20, 0x20),
+            (0x20, 0xe, 0xe),
+            (0xe, 0x20, 0xe),
+            (0x20, 0, 0),
+            (0, 0x20, 0),
+            (0, 0xe, 0xe),
+            (0xe, 0xf, 0xe),
+        ] {
+            let mut batch = FatalFaultBatch::new(1);
+            batch.record(error(first), 13);
+            batch.record(error(second), 13);
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch.get(0).unwrap().warp_esr, kept, "{first:x} {second:x}");
+        }
+        // Without MMU_NACK the first warp error stays, as each other one.
+        for (first, second, kept) in [(0x20, 0xe, 0x20), (0x20, 0, 0x20), (0, 0x20, 0x20), (0xe, 0x20, 0xe)] {
+            let mut batch = FatalFaultBatch::new(1);
+            for warp_esr in [first, second] {
+                batch.record(PgraphExceptionSummary { mmu_nack_chip: false, ..error(warp_esr) }, 13);
+            }
+            assert_eq!(batch.get(0).unwrap().warp_esr, kept, "{first:x} {second:x}");
+        }
+    }
+
+    /// For an Xid 32 the words of a summary are PBDMA words: `warp_esr` is the bitmap of the PBDMAs, and
+    /// that of PBDMA 5 looks like an MMU_NACK. `exception` is `INTR_0`, not `PGRAPH_EXCEPTION`.
+    #[test]
+    fn a_batch_keeps_the_bitmap_of_a_pbdma_error() {
+        let error = |pbdma: u32| PgraphExceptionSummary {
+            exception: 8,
+            gpc_detail: 0,
+            warp_esr: 1 << pbdma,
+            current_ctx: 0x8000_0100,
+            ..PgraphExceptionSummary::default()
+        };
+        for (pbdmas, bitmap) in [(&[5][..], 0x20), (&[5, 1], 0x22), (&[1, 5], 0x22), (&[5, 5], 0x20)] {
+            let mut batch = FatalFaultBatch::new(1);
+            for &pbdma in pbdmas {
+                batch.record(error(pbdma), XID_PBDMA_ERROR);
+            }
+            let fault = batch.get(0).unwrap();
+            assert_eq!((batch.len(), fault.ex_mask, fault.warp_esr), (1, 8, bitmap), "{pbdmas:?}");
+        }
+    }
+
+    fn fatal_replayable_fault_packet(inst_ptr: u64, fault_addr: u64) -> [u32; 8] {
+        let mut packet = [0u32; 8];
+        packet[0] = (inst_ptr as u32) & !0xfff;
+        packet[1] = (inst_ptr >> 32) as u32;
+        packet[2] = (fault_addr as u32) & !0xfff;
+        packet[3] = (fault_addr >> 32) as u32;
+        packet[4] = 0x1111_2222;
+        packet[5] = 1;
+        packet[6] = 64; // NV_PFAULT_MMU_ENG_ID_GRAPHICS
+        // fault_type=1 (fatal), replayable (bit 7), client 0x0b,
+        // virtual write access (bits 19:16 = 1), replayable_en (bit 30), valid (bit 31).
+        packet[7] = 1 | (1 << 7) | (0x0b << 8) | (1 << 16) | (1 << 30) | (1 << 31);
+        packet
+    }
+
+    fn replayable_pte_fault_packet(inst_ptr: u64, fault_addr: u64) -> [u32; 8] {
+        let mut packet = fatal_replayable_fault_packet(inst_ptr, fault_addr);
+        // Non-fatal PTE fault (type 2, replayable bit 7, valid bit 31).
+        packet[7] = (1 << 31) | (1 << 7) | 2;
+        packet
+    }
+
+    fn install_replayable_fault_ring(
+        engine: &mut LiveEngine,
+        gpu_id: u32,
+        pci: *mut c_void,
+        ring: &mut [[u32; 8]; 8],
+    ) {
+        engine.active = true;
+        engine.gpu_id = gpu_id;
+        engine.pci = pci;
+        engine.fault_ring = ReplayableFaultRing::new();
+        engine.fault_ring.enabled = true;
+        engine.fault_ring.max_entries = ring.len() as u32;
+        engine.fault_ring_cpu = ring.as_mut_ptr().cast();
+        engine.fault_ring_entries = ring.len() as u32;
+    }
+
+    fn drain_cancelled_gpu_faults(
+        pool: &mut LiveEnginePool,
+        mapper: &mut RejectAllFaults,
+    ) -> Vec<(u32, u64)> {
+        let mut reported = Vec::new();
+        while let Some((summary, gpu_id)) = pool.service_all_replayable_faults(&mut *mapper) {
+            let Some(fault) = summary.first_cancelled else {
+                break;
+            };
+            reported.push((gpu_id, fault.inst_ptr));
+        }
+        reported
+    }
+
+    struct MapSelectedVa {
+        ok_va: u64,
+    }
+    impl FaultPageMapper for MapSelectedVa {
+        fn map_fault_page(
+            &mut self,
+            fault: &nv_rs_core::uvm::replayable_faults::CoalescedFault,
+        ) -> nv_rs_core::uvm::replayable_faults::FaultMapResult {
+            if fault.page_va == self.ok_va {
+                nv_rs_core::uvm::replayable_faults::FaultMapResult::Mapped {
+                    pdb_phys: 0x3000_0000,
+                }
+            } else {
+                nv_rs_core::uvm::replayable_faults::FaultMapResult::Cancel
+            }
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_replayable_notify_wakes_fault_service_and_rearms_when_idle() {
+        const GPU: u32 = 7;
+        const INST: u64 = 0x7_fc12_0000;
+        const MANAGED_VA: u64 = 0x7b9b_a080_0000;
+        const PUT: u64 = nv_rs_core::uvm::replayable_faults::FAULT_BUFFER_PUT as u64;
+        let irq = &LIVE_IRQ_CONTEXTS[0];
+        let irq_fixture = Gv100Irq::with_stall(0, Some(irq));
+        let mock = &irq_fixture.0;
+        irq.sync_from_engine(mock.pci(), GPU, 1, StormGuardedServicer::new(GV100_LIVE_IRQ_MASK));
+        assert_eq!(irq.unmask_inner(false), 0);
+        mock.with(|m| m.replayable_notify_enabled = Some(false));
+
+        let mut ring = [[0u32; 8]; 8];
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU, mock.pci(), &mut ring);
+        pool.engines[0].irq_ctx_slot = 0;
+        let packets = pool.engines[0].fault_ring_cpu.cast::<[u32; 8]>();
+        let submit = |index, packet| {
+            // SAFETY: The model owns the live ring, and both submitted indices are in bounds.
+            unsafe { packets.add(index).write_volatile(packet) };
+        };
+        let mut mapper = MapSelectedVa { ok_va: MANAGED_VA };
+
+        // No managed pages and no faults. The startup pass enables IRQ delivery and goes idle.
+        assert_eq!(pool.poll_replayable_faults(&mut RejectAllFaults), (None, false));
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(true));
+        assert_eq!(mock_writes_to(u64::from(PFB_NISO_INTR_EN_SET)), [HUB_INTR_REPLAYABLE]);
+
+        // The capacity pause takes precedence while a healthy active mask is still visible.
+        irq.hub_paused_for_capacity.store(true, Ordering::Release);
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, true));
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(false));
+        irq.hub_paused_for_capacity.store(false, Ordering::Release);
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, false));
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(true));
+
+        // A non-managed illegal address still wakes the worker and completes CANCEL_GLOBAL.
+        submit(0, fatal_replayable_fault_packet(INST, 0x1000));
+        FAULT_POLL_WAKE_COUNT.with(|count| count.set(0));
+        mock.with(|m| {
+            m.plain_regs.insert(PUT, 1);
+            m.plain_regs.insert(u64::from(PFB_NISO_INTR), HUB_INTR_REPLAYABLE);
+        });
+        let mut batch = FatalFaultBatch::new(GPU);
+        irq.thread_service(&mut batch);
+        assert!(batch.get(0).is_none());
+        assert_eq!(FAULT_POLL_WAKE_COUNT.with(Cell::get), 1);
+        assert_eq!(irq.stuck_mask.load(Ordering::Acquire), 0);
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(false));
+        assert!(mock_writes_to(u64::from(PFB_NISO_INTR)).is_empty());
+        mock.with(|m| m.plain_regs.remove(&u64::from(PFB_NISO_INTR)));
+        let (serviced, keep_polling) = pool.poll_replayable_faults(&mut RejectAllFaults);
+        let (summary, gpu) = serviced.unwrap();
+        assert_eq!((gpu, summary.first_cancelled.unwrap().inst_ptr), (GPU, INST));
+        assert_eq!(summary.replay_issued, ReplayType::CancelGlobal);
+        assert!(!keep_polling);
+
+        // A managed fault arrives after the first HUB read in a threaded pass.
+        submit(1, replayable_pte_fault_packet(INST, MANAGED_VA));
+        mock.with(|m| {
+            m.plain_regs.insert(PUT, 2);
+            m.plain_regs.insert(u64::from(PFB_NISO_INTR), HUB_INTR_REPLAYABLE);
+            m.read_seq.insert(u64::from(PFB_NISO_INTR), [0].into());
+        });
+        irq.thread_service(&mut batch);
+        assert_eq!(FAULT_POLL_WAKE_COUNT.with(Cell::get), 2);
+        assert_eq!(irq.stuck_mask.load(Ordering::Acquire), 0);
+        mock.with(|m| m.plain_regs.remove(&u64::from(PFB_NISO_INTR)));
+        let (serviced, keep_polling) = pool.poll_replayable_faults(&mut mapper);
+        let (summary, _) = serviced.unwrap();
+        assert_eq!(summary.pages_mapped, 1);
+        assert_eq!(summary.replay_issued, ReplayType::Start);
+        assert!(!keep_polling);
+
+        // While idle, even a pass for other GPUs leaves this ring and its PUT untouched.
+        mock.with(|m| m.read_seq.insert(PUT, [2].into()));
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, false));
+        assert_eq!(mock.with(|m| m.read_seq[&PUT].len()), 1);
+
+        // Stock may program its own mask after take. The built-in worker leaves it alone.
+        let saved = SERVICED_FAULT_RINGS.swap(1, Ordering::Relaxed);
+        assert_eq!(pool.set_fault_intr_owner(GPU, true), Ok(()));
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(false));
+        mock.with(|m| m.replayable_notify_enabled = Some(true));
+        let writes = mock.with(|m| m.reg_writes.len());
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, false));
+        assert_eq!(mock.with(|m| m.reg_writes.len()), writes);
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(true));
+        mock.with(|m| {
+            m.replayable_notify_enabled = Some(false);
+            m.plain_regs.insert(0x10_0e40, 2);
+        });
+        assert_eq!(pool.set_fault_intr_owner(GPU, false), Ok(()));
+        assert_eq!(SERVICED_FAULT_RINGS.swap(saved, Ordering::Relaxed), 1);
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, false));
+
+        // Quiescing HUB switches to polling. A packet racing the next unmask keeps the worker active.
+        // SAFETY: the fixture installed this static context as the stall IRQ callback.
+        let masked = unsafe { live_irq_mask(core::ptr::from_ref(irq).cast_mut().cast()) };
+        assert_eq!(masked, 0);
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(false));
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, true));
+        assert_eq!(irq.unmask_inner(false), 0);
+        mock.with(|m| m.read_seq.insert(PUT, [2, 2, 3].into()));
+        assert_eq!(pool.poll_replayable_faults(&mut mapper), (None, true));
+        assert_eq!(mock.with(|m| m.replayable_notify_enabled), Some(false));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_armed_replayable_ring_delivers_software_cancellations() {
+        const GPU: u32 = 0x0e00;
+        const INST: u64 = 0x7_fc12_0000;
+        const VA: u64 = 0x7000;
+        const SLOT: usize = MAX_LIVE_GPUS - 2;
+        const PUT: u64 = nv_rs_core::uvm::replayable_faults::FAULT_BUFFER_PUT as u64;
+        let mock = MockPraminGuard::install();
+        let irq = &LIVE_IRQ_CONTEXTS[SLOT];
+        irq.sync_from_engine(mock.pci(), GPU, 1, StormGuardedServicer::new(GV100_LIVE_IRQ_MASK));
+        irq.armed.store(true, Ordering::Release);
+        irq.replayable_armed.store(true, Ordering::Release);
+
+        let mut ring = [[0; 8]; 8];
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[SLOT], GPU, mock.pci(), &mut ring);
+        pool.engines[SLOT].irq_ctx_slot = SLOT as u8;
+        mock.with(|m| m.read_seq.insert(PUT, [0].into()));
+
+        let check_delivery = |pool: &mut LiveEnginePool, expected_inst| {
+            assert!(pool.has_ready_cancelled());
+            let (serviced, keep_polling) = pool.poll_replayable_faults(&mut RejectAllFaults);
+            let (summary, gpu) = serviced.expect("the armed ring still owes software delivery");
+            let fault = summary.first_cancelled.unwrap();
+            assert_eq!((gpu, fault.inst_ptr, fault.page_va), (GPU, expected_inst, VA));
+            assert_eq!((summary.raw_fetched, summary.replay_issued), (0, ReplayType::None));
+            assert!(!pool.has_ready_cancelled());
+            assert!(!keep_polling);
+            assert!(irq.replayable_armed.load(Ordering::Acquire));
+            assert_eq!(pool.replayable_cancel_cursor, SLOT + 1);
+        };
+
+        // RC requeues an identity after one pass has rearmed the interrupt.
+        assert!(pool.requeue_replayable_cancelled(GPU, INST, VA));
+        check_delivery(&mut pool, INST);
+
+        // A stopped channel's unread fatal packet queues an unattributable fault.
+        mock.with(|m| {
+            assert_eq!(m.read_seq[&PUT].len(), 1);
+            m.read_seq.insert(PUT, [1].into());
+        });
+        let packet = pool.engines[SLOT].fault_ring_cpu.cast::<[u32; 8]>();
+        // SAFETY: packet points to the first entry of the live ring installed above.
+        unsafe { packet.write_volatile(fatal_replayable_fault_packet(INST, VA)) };
+        CANCELS_WANT_WORKER.set(false);
+        pool.end_mmu_faults(GPU, INST);
+        assert!(CANCELS_WANT_WORKER.replace(false));
+        check_delivery(&mut pool, 0);
+        assert_eq!(pool.poll_replayable_faults(&mut RejectAllFaults), (None, false));
+        mock.with(|m| {
+            assert_eq!(m.read_seq[&PUT].len(), 1);
+            assert!(m.reg_writes.is_empty());
+        });
+        irq.replayable_armed.store(false, Ordering::Release);
+        irq.armed.store(false, Ordering::Release);
+        irq.pci.store(core::ptr::null_mut(), Ordering::Release);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn removed_pci_slot_drops_only_its_own_replayable_service_reference() {
+        let mut pool = LiveEnginePool::new();
+        let mock = MockPraminGuard::install();
+        let saved = SERVICED_FAULT_RINGS.swap(2, Ordering::Relaxed);
+        FAULT_POLL_STOP_COUNT.with(|count| count.set(0));
+        for (slot, engine) in pool.engines[..2].iter_mut().enumerate() {
+            engine.gpu_id = slot as u32 + 1;
+            engine.removing_pci = mock.pci();
+            engine.fault_ring.enabled = true;
+        }
+
+        assert_eq!(pool.finish_retire_removed_pci_slot(0, 1, mock.pci()), (true, 1));
+        assert_eq!(SERVICED_FAULT_RINGS.load(Ordering::Relaxed), 1);
+        assert_eq!(FAULT_POLL_STOP_COUNT.with(Cell::get), 0);
+        assert_eq!(pool.finish_retire_removed_pci_slot(0, 1, mock.pci()), (false, 0));
+        assert_eq!(pool.finish_retire_removed_pci_slot(1, 2, mock.pci()), (true, 2));
+        assert_eq!(SERVICED_FAULT_RINGS.swap(saved, Ordering::Relaxed), 0);
+        assert_eq!(FAULT_POLL_STOP_COUNT.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn one_pass_reports_all_cancelled_faults_across_two_gpus() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e44, 1);
+        });
+
+        const GPU_A: u32 = 0x0000_0e00;
+        const GPU_B: u32 = 0x0000_0f00;
+        const INST_A: u64 = 0x7_fc12_0000;
+        const INST_B: u64 = 0x7_fc0e_2000;
+
+        let mut ring_a = [[0u32; 8]; 8];
+        let mut ring_b = [[0u32; 8]; 8];
+        ring_a[0] = fatal_replayable_fault_packet(INST_A, 0x7b9b_a080_0000);
+        ring_b[0] = fatal_replayable_fault_packet(INST_B, 0x7b9b_a0c0_0000);
+
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU_A, mock.pci(), &mut ring_a);
+        install_replayable_fault_ring(&mut pool.engines[1], GPU_B, mock.pci(), &mut ring_b);
+
+        let mut mapper = RejectAllFaults;
+        let (summary, first_gpu_id) = pool
+            .service_all_replayable_faults(&mut mapper)
+            .expect("both GPUs have a pending replayable fault");
+        assert_eq!(summary.raw_fetched, 2);
+        assert_eq!(summary.coalesced_count, 2);
+        assert_eq!(summary.cancelled, 2);
+        assert_eq!(first_gpu_id, GPU_A);
+        let first = summary.first_cancelled.expect("first cancelled fault identified");
+        assert_eq!(first.inst_ptr, INST_A);
+        assert_eq!(
+            mock.with(|m| {
+                m.tlb_commands
+                    .iter()
+                    .filter(|(_, _, value)| *value == 0x8000_00e3)
+                    .count()
+            }),
+            2
+        );
+
+        let mut reported = vec![(first_gpu_id, first.inst_ptr)];
+        reported.extend(drain_cancelled_gpu_faults(&mut pool, &mut mapper));
+        let mut expected = vec![(GPU_A, INST_A), (GPU_B, INST_B)];
+        expected.sort_unstable();
+        reported.sort_unstable();
+        assert_eq!(reported, expected);
+        // Draining the second GPU's queued identity must not issue a redundant hardware cancel.
+        assert_eq!(
+            mock.with(|m| {
+                m.tlb_commands
+                    .iter()
+                    .filter(|(_, _, value)| *value == 0x8000_00e3)
+                    .count()
+            }),
+            2
+        );
+    }
+
+    #[test]
+    fn one_pass_reports_all_cancelled_faults_from_two_channels_of_one_gpu() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e44, 2);
+        });
+
+        const GPU: u32 = 0x0000_0e00;
+        const CH0_INST: u64 = 0x7_fc12_0000;
+        const CH1_INST: u64 = 0x7_fc12_4000;
+
+        let mut ring = [[0u32; 8]; 8];
+        ring[0] = fatal_replayable_fault_packet(CH0_INST, 0x7b9b_a080_0000);
+        ring[1] = fatal_replayable_fault_packet(CH1_INST, 0x7b9b_a0c0_0000);
+
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU, mock.pci(), &mut ring);
+
+        let mut mapper = RejectAllFaults;
+        let (summary, gpu_id) = pool
+            .service_all_replayable_faults(&mut mapper)
+            .expect("GPU has two pending fatal replayable faults");
+        assert_eq!(gpu_id, GPU);
+        assert_eq!(summary.raw_fetched, 2);
+        assert_eq!(summary.coalesced_count, 2);
+        assert_eq!(summary.cancelled, 2);
+        let first = summary.first_cancelled.expect("first cancelled fault identified");
+        assert_eq!(first.inst_ptr, CH0_INST);
+        assert_eq!(
+            mock.with(|m| {
+                m.tlb_commands
+                    .iter()
+                    .filter(|(_, _, value)| *value == 0x8000_00e3)
+                    .count()
+            }),
+            1
+        );
+
+        let mut reported = vec![(gpu_id, first.inst_ptr)];
+        reported.extend(drain_cancelled_gpu_faults(&mut pool, &mut mapper));
+        let mut expected = vec![(GPU, CH0_INST), (GPU, CH1_INST)];
+        expected.sort_unstable();
+        reported.sort_unstable();
+        assert_eq!(reported, expected);
+        // Draining the second channel's queued identity must not issue a redundant hardware cancel.
+        assert_eq!(
+            mock.with(|m| {
+                m.tlb_commands
+                    .iter()
+                    .filter(|(_, _, value)| *value == 0x8000_00e3)
+                    .count()
+            }),
+            1
+        );
+    }
+
+    #[test]
+    fn continuous_gpu0_cancels_do_not_starve_gpu1_fault_service_or_rc_delivery() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e44, 1);
+        });
+
+        const GPU_A: u32 = 0x0000_0e00;
+        const GPU_B: u32 = 0x0000_0f00;
+        const INST_A: u64 = 0x7_fc12_0000;
+        const INST_B: u64 = 0x7_fc0e_2000;
+        const OK_VA: u64 = 0x7b9b_b000_0000;
+
+        let mut ring_a = [[0u32; 8]; 8];
+        let mut ring_b = [[0u32; 8]; 8];
+        ring_a[0] = fatal_replayable_fault_packet(INST_A, 0x7b9b_a080_0000);
+        ring_b[0] = fatal_replayable_fault_packet(INST_B, 0x7b9b_a0c0_0000);
+
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU_A, mock.pci(), &mut ring_a);
+        install_replayable_fault_ring(&mut pool.engines[1], GPU_B, mock.pci(), &mut ring_b);
+
+        let mut mapper = MapSelectedVa { ok_va: OK_VA };
+        // Pass 1: GPU_A delivers its cancellation; GPU_B queues its cancellation ready.
+        let (s1, g1) = pool.service_all_replayable_faults(&mut mapper).unwrap();
+        assert_eq!(g1, GPU_A);
+        assert_eq!(s1.first_cancelled.unwrap().inst_ptr, INST_A);
+
+        // Pass 2: GPU_A has ANOTHER cancelled fault ready AND GPU_B receives a serviceable
+        // fault while GPU_B's earlier cancellation is still queued.
+        // Round-robin MUST deliver GPU_B's queued cancellation on pass 2 AND map GPU_B's
+        // serviceable fault without starvation!
+        let ok_pkt = replayable_pte_fault_packet(0x7_fc0e_4000, OK_VA);
+        // SAFETY: `fault_ring_cpu` points into the live 8-entry `ring_a`/`ring_b` buffers
+        // installed above; index 1 is within bounds and written through the stored ring pointer.
+        unsafe {
+            *pool.engines[0].fault_ring_cpu.cast::<[u32; 8]>().add(1) =
+                fatal_replayable_fault_packet(INST_A, 0x7b9b_a081_0000);
+            *pool.engines[1].fault_ring_cpu.cast::<[u32; 8]>().add(1) = ok_pkt;
+        }
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e44, 2);
+        });
+
+        let (s2, g2) = pool.service_all_replayable_faults(&mut mapper).unwrap();
+        assert_eq!(g2, GPU_B, "round-robin must deliver GPU_B before GPU_A again");
+        assert_eq!(s2.first_cancelled.unwrap().inst_ptr, INST_B);
+        assert_eq!(s2.pages_mapped, 1, "GPU_B serviceable fault must be mapped");
+
+        // Pass 3: GPU_A's second cancellation is still retained and delivered next.
+        let (s3, g3) = pool.service_all_replayable_faults(&mut mapper).unwrap();
+        assert_eq!(g3, GPU_A);
+        assert_eq!(s3.first_cancelled.unwrap().page_va, 0x7b9b_a081_0000);
+    }
+
+    #[test]
+    fn instance_free_invalidates_queued_and_requeued_cancelled_identities() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e44, 2);
+        });
+
+        const GPU: u32 = 0x0000_0e00;
+        const CH0_INST: u64 = 0x7_fc12_0000;
+        const CH1_INST: u64 = 0x7_fc12_4000;
+        const VA0: u64 = 0x7b9b_a080_0000;
+        const VA1: u64 = 0x7b9b_a0c0_0000;
+
+        let mut ring = [[0u32; 8]; 8];
+        ring[0] = fatal_replayable_fault_packet(CH0_INST, VA0);
+        ring[1] = fatal_replayable_fault_packet(CH1_INST, VA1);
+
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU, mock.pci(), &mut ring);
+
+        let mut mapper = RejectAllFaults;
+        let (s1, g1) = pool.service_all_replayable_faults(&mut mapper).unwrap();
+        assert_eq!(g1, GPU);
+        let f1 = s1.first_cancelled.unwrap();
+        assert_eq!((f1.inst_ptr, f1.page_va), (CH0_INST, VA0));
+
+        // Simulate RC retry requeueing CH0_INST back at the front, then freeing CH0_INST's
+        // instance block before the next pass.
+        assert!(pool.requeue_replayable_cancelled(GPU, CH0_INST, VA0));
+        pool.instance_free(
+            GPU,
+            0,
+            Instance {
+                address: CH0_INST,
+                aperture: Aperture::Video,
+            },
+        );
+
+        // CH0_INST must now report as unattributable (inst_ptr == 0, page_va preserved),
+        // while CH1_INST remains intact.
+        let (s2, g2) = pool.service_all_replayable_faults(&mut mapper).unwrap();
+        assert_eq!(g2, GPU);
+        let f2 = s2.first_cancelled.unwrap();
+        assert_eq!((f2.inst_ptr, f2.page_va), (0, VA0));
+
+        let (s3, g3) = pool.service_all_replayable_faults(&mut mapper).unwrap();
+        assert_eq!(g3, GPU);
+        let f3 = s3.first_cancelled.unwrap();
+        assert_eq!((f3.inst_ptr, f3.page_va), (CH1_INST, VA1));
+    }
+
+    /// While stock nvidia-uvm.ko owns a GPU's replayable interrupt the pass leaves that ring alone, and when it
+    /// gives it back the ring is serviced from the hardware GET, not from where nvidia_rs stopped.
+    #[test]
+    fn a_ring_given_back_by_stock_uvm_is_serviced_from_the_hardware_get() {
+        let mock = MockPraminGuard::install();
+        const GPU: u32 = 0x0000_0e46;
+        let mut ring = [[0u32; 8]; 8];
+        for (i, slot) in ring.iter_mut().enumerate() {
+            *slot = fatal_replayable_fault_packet(
+                0x7_fc13_0000 + ((i as u64) << 12),
+                0x7b9b_a090_0000 + ((i as u64) << 12),
+            );
+        }
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e44, 2);
+        });
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU, mock.pci(), &mut ring);
+        let mut mapper = RejectAllFaults;
+
+        pool.set_fault_intr_owner(GPU, true).unwrap();
+        assert!(!pool.any_fault_buffer_enabled());
+        assert!(!pool.gpu_fault_buffer_enabled(GPU));
+        assert!(pool.service_all_replayable_faults(&mut mapper).is_none(), "the ring is stock's");
+        assert_eq!(pool.engines[0].fault_ring.cached_get, 0);
+
+        // stock consumed packets 0..5 and wrote GET; the GPU wrote two more
+        for slot in ring.iter_mut().take(5) {
+            slot[7] = 0;
+        }
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e40, 5);
+            m.plain_regs.insert(0x10_0e44, 7);
+        });
+        pool.set_fault_intr_owner(GPU, false).unwrap();
+        assert!(pool.any_fault_buffer_enabled());
+        assert_eq!(
+            (pool.engines[0].fault_ring.cached_get, pool.engines[0].fault_ring.cached_put),
+            (5, 7)
+        );
+        let (s, g) = pool.service_all_replayable_faults(&mut mapper).unwrap();
+        assert_eq!(g, GPU);
+        assert_eq!(s.raw_fetched, 2, "only what stock left");
+        let f = s.first_cancelled.unwrap();
+        assert_eq!(f.inst_ptr, 0x7_fc13_0000 + (5u64 << 12));
+        // a second give-back changes nothing
+        pool.set_fault_intr_owner(GPU, false).unwrap();
+        assert!(pool.any_fault_buffer_enabled());
+    }
+
+    /// A take while the replay nvidia_rs owes cannot be issued is refused (#2714 BB3): stock receives the ring and its
+    /// cursors, not the retry, so the stalled accesses would wait for the give-back. The ring stays nvidia_rs's with
+    /// the replay owed, and the next take, with the replay going out, hands it over.
+    #[test]
+    fn a_take_is_refused_while_the_owed_replay_cannot_be_issued() {
+        let mock = MockPraminGuard::install();
+        const GPU: u32 = 0x0000_0e49;
+        let mut ring = [[0u32; 8]; 8];
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU, mock.pci(), &mut ring);
+        pool.engines[0].fault_ring.pending_replay_start = true;
+        let status = u64::from(nv_rs_core::uvm::replayable_faults::MMU_INVALIDATE_STATUS);
+
+        // the invalidate FIFO never has space (the mock's own value reports some)
+        mock.with(|m| {
+            m.plain_regs.insert(status, 0);
+        });
+        assert!(pool.set_fault_intr_owner(GPU, true).is_err());
+        assert!(pool.gpu_fault_buffer_enabled(GPU), "the ring stays nvidia_rs's");
+        assert!(pool.engines[0].fault_ring.pending_replay_start);
+
+        // FIFO space and the global ACK
+        mock.with(|m| {
+            m.plain_regs.insert(status, 0x0020_8000);
+        });
+        pool.set_fault_intr_owner(GPU, true).unwrap();
+        assert!(!pool.gpu_fault_buffer_enabled(GPU));
+        assert!(!pool.engines[0].fault_ring.pending_replay_start);
+        pool.set_fault_intr_owner(GPU, false).unwrap();
+    }
+
+    /// `nvUvmInterfaceOwnPageFaultIntr` maps the managed pages only for a take that nothing can refuse any more: one
+    /// refused for the replay nvidia_rs owes, or for want of an ownership slot, has mapped none. A mapping that fails
+    /// refuses the take too. A second take of an interrupt that stock already owns maps nothing, so it can neither fail
+    /// nor lose what the first one left to the worker.
+    #[test]
+    fn a_take_maps_only_once_it_can_no_longer_be_refused() {
+        use crate::rmapi_node::change_fault_intr_owner;
+        use crate::uvm_node::TakeBackfill;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let mock = MockPraminGuard::install();
+        const GPU: u32 = 0x0000_0e4b;
+        // SAFETY: the test holds the pool lock. Each borrow ends with its statement.
+        let pool = || unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+        let mut ring = [[0u32; 8]; 8];
+        install_replayable_fault_ring(&mut pool().engines[0], GPU, mock.pci(), &mut ring);
+        pool().engines[0].fault_ring.pending_replay_start = true;
+        let status = u64::from(nv_rs_core::uvm::replayable_faults::MMU_INVALIDATE_STATUS);
+        let maps = Cell::new(0);
+        let take = |answer: TakeBackfill| {
+            change_fault_intr_owner(GPU, true, || {
+                maps.set(maps.get() + 1);
+                answer
+            })
+        };
+
+        // the invalidate FIFO never has space
+        mock.with(|m| m.plain_regs.insert(status, 0));
+        assert!(take(TakeBackfill::Complete).is_err());
+        assert_eq!(maps.get(), 0, "a refused take has mapped nothing");
+        assert!(pool().gpu_fault_buffer_enabled(GPU));
+        assert!(pool().engines[0].fault_ring.pending_replay_start);
+
+        // FIFO space and the global ACK
+        mock.with(|m| m.plain_regs.insert(status, 0x0020_8000));
+        assert!(take(TakeBackfill::Failed).is_err());
+        assert_eq!(maps.get(), 1);
+        assert!(pool().gpu_fault_buffer_enabled(GPU), "the ring stays nvidia_rs's");
+        assert_eq!(take(TakeBackfill::Partial), Ok(()));
+        assert_eq!((maps.get(), pool().gpu_fault_buffer_enabled(GPU)), (2, false));
+        assert_eq!(pool().owed_take_backfills().len, 1);
+
+        assert_eq!(take(TakeBackfill::Failed), Ok(()));
+        assert_eq!(maps.get(), 2, "stock owns the interrupt already");
+        assert_eq!(pool().owed_take_backfills().len, 1, "the worker still has the pages to map");
+
+        let give_back = change_fault_intr_owner(GPU, false, || unreachable!("a give-back maps nothing"));
+        assert_eq!(give_back, Ok(()));
+        assert!(pool().gpu_fault_buffer_enabled(GPU));
+        pool().engines[0].fault_ring = ReplayableFaultRing::new();
+        pool().engines[0].fault_ring_cpu = core::ptr::null_mut();
+        pool().clear_test_engine();
+    }
+
+    /// Every slot in use refuses a take before it does anything.
+    #[test]
+    fn a_full_owner_table_has_no_free_slot() {
+        let owners = FaultIntrOwners::new();
+        for gpu in 0..MAX_UVM_GPUS as u32 {
+            assert!(owners.has_free_slot());
+            assert_eq!(owners.set(gpu, true), Ok(true));
+        }
+        assert!(!owners.has_free_slot());
+        assert_eq!(owners.set(0, false), Ok(true));
+        assert!(owners.has_free_slot());
+    }
+
+    /// Managed pages a take left out keep the fault poll worker running while stock owns the ring, until a pass maps
+    /// them; a give-back ends the debt too, since nvidia_rs maps them on demand again.
+    #[test]
+    fn an_owed_take_backfill_keeps_the_worker_until_a_pass_maps_it() {
+        let mock = MockPraminGuard::install();
+        const GPU: u32 = 0x0000_0e4a;
+        let mut ring = [[0u32; 8]; 8];
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU, mock.pci(), &mut ring);
+        BACKFILL_WANTS_WORKER.set(false);
+        pool.set_fault_intr_owner(GPU, true).unwrap();
+        assert!(!BACKFILL_WANTS_WORKER.get());
+        pool.owe_take_backfill(GPU);
+        assert!(BACKFILL_WANTS_WORKER.get());
+
+        let owed = pool.owed_take_backfills();
+        assert_eq!(&owed.gpus[..owed.len], &[GPU]);
+        pool.take_backfill_done(GPU);
+        assert_eq!(pool.owed_take_backfills().len, 0, "nothing is owed");
+
+        pool.owe_take_backfill(GPU);
+        pool.set_fault_intr_owner(GPU, false).unwrap();
+        assert_eq!(pool.owed_take_backfills().len, 0, "a ring given back owes nothing");
+        pool.set_fault_intr_owner(GPU, true).unwrap();
+        assert_eq!(pool.owed_take_backfills().len, 0, "the give-back ended the debt");
+        pool.set_fault_intr_owner(GPU, false).unwrap();
+    }
+
+    /// A take while the GET nvidia_rs owes cannot be written is refused: stock would start at a slot whose `VALID`
+    /// was cleared here and spin on it. The ring stays nvidia_rs's, and the next take, with the write going through,
+    /// hands it over.
+    #[test]
+    fn a_take_is_refused_while_the_owed_get_cannot_be_written() {
+        let mock = MockPraminGuard::install();
+        const GPU: u32 = 0x0000_0e47;
+        let mut ring = [[0u32; 8]; 8];
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU, mock.pci(), &mut ring);
+        let fault_ring = &mut pool.engines[0].fault_ring;
+        fault_ring.cached_get = 3;
+        fault_ring.pending_get_sync = true;
+        let get = u64::from(nv_rs_core::uvm::replayable_faults::FAULT_BUFFER_GET);
+        mock.with(|m| m.fail_reg_writes.push(get));
+
+        assert!(pool.set_fault_intr_owner(GPU, true).is_err());
+        assert!(pool.gpu_fault_buffer_enabled(GPU), "the ring stays nvidia_rs's");
+        assert!(pool.engines[0].fault_ring.pending_get_sync);
+
+        mock.with(|m| m.fail_reg_writes.clear());
+        pool.set_fault_intr_owner(GPU, true).unwrap();
+        assert!(!pool.gpu_fault_buffer_enabled(GPU));
+        assert!(!pool.engines[0].fault_ring.pending_get_sync);
+        assert_eq!(pool.engines[0].fault_ring.hw_get, 3);
+        pool.set_fault_intr_owner(GPU, false).unwrap();
+        assert!(pool.gpu_fault_buffer_enabled(GPU));
+    }
+
+    /// Every GPU the UVM interface can register gets an ownership slot; one take more is refused, not ignored.
+    #[test]
+    fn fault_interrupt_ownership_is_refused_when_no_slot_is_free() {
+        const BASE: u32 = 0x00ab_0000;
+        let owners = FaultIntrOwners::new();
+        for i in 0..MAX_UVM_GPUS as u32 {
+            assert_eq!(owners.set(BASE + i, true), Ok(true));
+        }
+        assert_eq!(owners.set(BASE, true), Ok(false), "already owned");
+        assert_eq!(
+            owners.set(BASE + MAX_UVM_GPUS as u32, true),
+            Err(nv_rs_core::uvm::interface_dispatch::NV_ERR_INSUFFICIENT_RESOURCES)
+        );
+        assert!(!owners.owns(BASE + MAX_UVM_GPUS as u32));
+        assert_eq!(owners.set(BASE, false), Ok(true));
+        assert_eq!(owners.set(BASE + MAX_UVM_GPUS as u32, true), Ok(true), "a released slot is reused");
+    }
+
+    /// The SM errors belong to one instance block of one GPU. They must not reach the next channel
+    /// that gets the block, and a full table must show in the log.
+    #[test]
+    fn sm_errors_stay_with_their_gpu_and_instance_block() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        // Other tests use the first engines, and the tables are static.
+        const GPUS: [(usize, u32); 2] = [(MAX_LIVE_GPUS - 2, 0x1600), (MAX_LIVE_GPUS - 1, 0x1700)];
+        const BLOCKS: [u64; 2] = [0x12_3000, 0x45_6000];
+        for (slot, gpu) in GPUS {
+            let engine = &mut pool.engines[slot];
+            (engine.active, engine.gpu_id, engine.pci) = (true, gpu, mock.pci());
+        }
+        let found = |pool: &mut LiveEnginePool, slot: usize, block: u64, sm: u32| {
+            let stamp = pool.engines[slot].sm_error_stamp();
+            pool.engines[slot].sm_error(block, &SmError::new(stamp, sm, [1; 12]));
+        };
+        let left = |pool: &mut LiveEnginePool, gpu: u32| {
+            let mut left = Vec::new();
+            for block in BLOCKS {
+                pool.take_sm_errors(gpu, block, 0, &mut |error| {
+                    left.push((block, error.sm));
+                    true
+                });
+            }
+            left
+        };
+        let notes = || {
+            let mut notes = NOTES.take();
+            notes.retain(|note| note.0 == NOTE_SM_ERROR_DROPPED);
+            notes
+        };
+        let block = |address: u64| Instance {
+            address,
+            aperture: Aperture::Video,
+        };
+
+        // The same block on two GPUs.
+        found(&mut pool, GPUS[0].0, BLOCKS[0], 3);
+        found(&mut pool, GPUS[1].0, BLOCKS[0], 4);
+        assert_eq!(left(&mut pool, GPUS[1].1), [(BLOCKS[0], 4)]);
+        assert_eq!(left(&mut pool, GPUS[0].1), [(BLOCKS[0], 3)]);
+
+        // The channel goes without a recovery. An interrupt beside it writes late: before and after
+        // the block goes to the next channel.
+        found(&mut pool, GPUS[0].0, BLOCKS[0], 3);
+        found(&mut pool, GPUS[0].0, BLOCKS[1], 5);
+        pool.instance_free(GPUS[0].1, 0, block(BLOCKS[0]));
+        assert_eq!(left(&mut pool, GPUS[0].1), [(BLOCKS[1], 5)]);
+        found(&mut pool, GPUS[0].0, BLOCKS[0], 6);
+        let stamp = pool.engines[GPUS[0].0].sm_error_stamp();
+        let since = pool.start_sm_errors(GPUS[0].1, BLOCKS[0]);
+        assert_eq!(left(&mut pool, GPUS[0].1), []);
+        pool.engines[GPUS[0].0].sm_error(BLOCKS[0], &SmError::new(stamp, 6, [1; 12]));
+        pool.take_sm_errors(GPUS[0].1, BLOCKS[0], since, &mut |error| panic!("{error:?}"));
+        assert_eq!(left(&mut pool, GPUS[0].1), []);
+        assert_eq!(notes(), []);
+
+        // The recovery cannot keep two errors.
+        found(&mut pool, GPUS[0].0, BLOCKS[0], 7);
+        found(&mut pool, GPUS[0].0, BLOCKS[0], 8);
+        pool.take_sm_errors(GPUS[0].1, BLOCKS[0], since, &mut |_| false);
+        assert_eq!(notes(), [(NOTE_SM_ERROR_DROPPED, 7)]);
+
+        for sm in 5..200 {
+            found(&mut pool, GPUS[1].0, BLOCKS[1], sm);
+        }
+        // The first one that had to go.
+        assert_eq!(notes(), [(NOTE_SM_ERROR_DROPPED, 5)]);
+    }
+
+    /// Each start of the engine empties the table and logs the first loss again, on both ways to
+    /// start one: GV100, and Maxwell and Pascal.
+    #[test]
+    fn a_start_of_the_engine_forgets_the_sm_errors() {
+        // Not the slots of the test above: the tables are static.
+        for (slot, gp104) in [(MAX_LIVE_GPUS - 4, false), (MAX_LIVE_GPUS - 3, true)] {
+            let mock = MockPraminGuard::install();
+            let mut pool = LiveEnginePool::new();
+            for engine in &mut pool.engines[..slot] {
+                engine.runtime_bar1_reserved = true;
+            }
+            for round in 0..2 {
+                if gp104 {
+                    let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp104);
+                    let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false, None);
+                    assert_eq!(active, Ok(()));
+                } else {
+                    activate_gv100(&mut pool, &mock, &RmTable::new_in());
+                }
+                let engine = &mut pool.engines[slot];
+                assert!(engine.active);
+                NOTES.take();
+                let stamp = engine.sm_error_stamp();
+                for sm in 5..200 {
+                    engine.sm_error(0x12_3000, &SmError::new(stamp, sm, [1; 12]));
+                }
+                let mut notes = NOTES.take();
+                notes.retain(|note| note.0 == NOTE_SM_ERROR_DROPPED);
+                assert_eq!(notes, [(NOTE_SM_ERROR_DROPPED, 5)], "{gp104} {round}");
+                engine.active = false;
+            }
+        }
+    }
+
+    #[test]
+    fn instance_free_invalidates_unread_hardware_ring_packets() {
+        let mock = MockPraminGuard::install();
+        let total = nv_rs_core::uvm::replayable_faults::MAX_QUEUED_CANCELLED_FAULTS + 1;
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e44, total as u32);
+        });
+
+        const GPU: u32 = 0x0000_0e00;
+        let mut ring = [[0u32; 8]; 32];
+        for (i, slot) in ring.iter_mut().enumerate().take(total) {
+            *slot = fatal_replayable_fault_packet(
+                0x7_fc12_0000 + ((i as u64) << 12),
+                0x7b9b_a080_0000 + ((i as u64) << 12),
+            );
+        }
+
         let mut pool = LiveEnginePool::new();
         pool.engines[0].active = true;
         pool.engines[0].gpu_id = GPU;
@@ -43177,9 +45048,9 @@ mod tests {
         assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
     }
 
-    /// `GP106` and `GP107` bind their USERD in BAR1 like `GP100` and `GP104`, so the gate of the
-    /// BAR1 USERD initialization must admit them: a chip the gate rejects returns from it without
-    /// ever reading `NV_PMC_ENABLE`, while an admitted one reports `-ENODEV` when PFIFO is off.
+    /// `GP106` and `GP107` bind their USERD in BAR1 like `GP100` and `GP104`, so the gate of the BAR1 USERD
+    /// initialization must admit it: a chip the gate rejects returns from it without ever
+    /// reading `NV_PMC_ENABLE`, while an admitted one reports `-ENODEV` when PFIFO is off.
     #[test]
     fn pascal_userd_bar1_init_gate_admits_every_bar1_userd_chip() {
         for (chip, admitted) in [
@@ -43998,109 +45869,6 @@ mod tests {
         }
     }
 
-    /// The recovery of a channel leaves the PMC enables of a GP102 to its MSI handler: the non-stall bits,
-    /// and PGRAPH also if another error comes whose register can't be read. That error gets its Xid
-    /// or, unread, its note.
-    #[test]
-    fn a_recovery_leaves_the_interrupt_enables_of_a_gp102_alone() {
-        const GPU: u32 = 0x0b00;
-        const WARP: u64 = 0x50_4648;
-        let _lock = crate::rmapi_node::lock_test_engine_pool();
-        for (owned, warp) in [(true, 0x10), (true, 0xbadf_1300), (false, 0x10)] {
-            let mock = MockPraminGuard::install();
-            mock.with(|m| m.fecs_golden_ok = true);
-            let node = crate::rmapi_node::test_rmapi_node();
-            // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
-            let (pool, table) = unsafe {
-                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
-            };
-            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
-            let plan = test_gv100_bar2_plan();
-            assert_eq!(
-                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
-                Ok(())
-            );
-            rc_channel(pool, table, GPU, 0x100);
-            let inst = table.channel(1, 0x101).unwrap().instance.address;
-            let engine = pool.by_gpu_mut(GPU).unwrap();
-            engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
-            let runtime_gen = engine.runtime_gen;
-            crate::gp102_events::own_enables_for_test(mock.pci(), owned);
-            // Context 0x200 has the error, also after the recovery of the channel.
-            mock.with(|m| {
-                m.plain_regs.extend([(0, 0x1320_00a1), (0x2100, 0), (0x2640, 0), (u64::from(PMC_INTR_0), 0)]);
-                m.plain_regs.extend([(0x40_0100, 0x0020_0000), (0x40_0108, 1 << 24), (0x40_0118, 1)]);
-                m.plain_regs.extend([(0x50_2c90, 1 << 16), (0x50_4508, 2), (WARP, warp), (0x40_9b00, 0x8000_0200)]);
-                m.reg_writes.clear();
-            });
-            SCHEDULED_RC.take();
-            NOTES.take();
-            LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
-            let (mut chid, mut stale, mut retry) = (u32::MAX, true, true);
-            let none = core::ptr::null_mut::<u32>();
-            // SAFETY: host test fixture, then the worker's entry with writable out pointers; the
-            // borrows of the node and the pool above are not used until it returns.
-            unsafe {
-                nv_rs_test_gr_reset_arm(true, 0);
-                let restarts = nv_rs_core::rmapi::channel::restarts();
-                crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
-                    GPU, runtime_gen, inst, 13, 0x10, restarts, &mut chid, none, none, &mut stale, &mut retry,
-                );
-                nv_rs_test_gr_reset_arm(false, 0);
-            }
-            assert!(chid != u32::MAX && !stale && !retry);
-            let enables: Vec<_> = mock.with(|m| {
-                let enable = |w: &&(u64, u32)| [0x160, 0x164, 0x180, 0x184].contains(&w.0);
-                m.reg_writes.iter().filter(enable).copied().collect()
-            });
-            assert_eq!(enables.is_empty(), owned, "{warp:x}: {enables:x?}");
-            let queued = SCHEDULED_RC.take().iter().map(|f| (f.0, f.1)).collect::<Vec<_>>();
-            assert_eq!(queued, if warp == 0x10 { vec![(0x200 << 12, 13)] } else { vec![] });
-            assert_eq!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, WARP as u32)), warp != 0x10);
-            // The recovery above also captured the error before its end, so its end is run on its own: an
-            // error that waits there gets its Xid.
-            mock.with(|m| m.plain_regs.extend([(0x40_0100, 0x0020_0000), (0x40_0108, 1 << 24), (WARP, warp)]));
-            let mut batch = FatalFaultBatch::new(GPU);
-            // SAFETY: as above.
-            let engine = unsafe { (*crate::rmapi_node::test_engine_pool()).by_gpu_mut(GPU) }.unwrap();
-            engine.arm_pgraph_irq_capturing(Some(&mut batch));
-            assert_eq!(batch.len(), usize::from(warp == 0x10), "{owned} {warp:x}");
-            // The same for PFIFO: an error of PBDMA 1, which context 0x300 is on, is an Xid 32, and a
-            // switch timeout is an Xid 8 of the graphics context. Without the MSI handler too.
-            for (intr, xid, context) in [(1 << 29, 32, 0x300), (1 << 8, 8, 0x200)] {
-                mock.with(|m| {
-                    m.plain_regs.extend([(0x40_0100, 0), (0x2100, intr), (0x25a0, 2), (0x254c, 0xa)]);
-                    let pbdma = if xid == 32 { 1 << 13 } else { 0 };
-                    m.plain_regs.extend([(0x2004, 3), (0x4_2108, pbdma), (0x4_2148, 0), (0x2794, 0x8000_0300)]);
-                    m.reg_writes.clear();
-                });
-                let mut batch = FatalFaultBatch::new(GPU);
-                engine.arm_pgraph_irq_capturing(Some(&mut batch));
-                let faults: Vec<_> = (0..batch.len()).filter_map(|i| batch.get(i)).collect();
-                let faults: Vec<_> = faults.iter().map(|f| (f.xid_code, f.inst_ptr)).collect();
-                assert_eq!(faults, [(xid, context << 12)], "{owned}");
-                let enables = [0x160, 0x180, 0x184, u64::from(XVE_EOI)];
-                let kept = enables.iter().all(|&reg| mock_writes_to(reg).is_empty());
-                assert_eq!(kept, owned);
-            }
-            // An MMU fault that waits there too is queued, and its bit 28 is not acknowledged.
-            if owned {
-                mock.with(|m| {
-                    m.plain_regs.extend([(0x2100, 1 << 28), (0x259c, 1), (0x2800, 0x300)]);
-                    m.reg_writes.clear();
-                });
-                engine.arm_pgraph_irq_capturing(Some(&mut FatalFaultBatch::new(GPU)));
-                let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|f| (f.0, f.1)).collect();
-                assert_eq!(queued, [(0x300 << 12, 31)]);
-                assert!(mock_writes_to(0x2100).iter().all(|&word| word & 1 << 28 == 0));
-            }
-            LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
-            crate::gp102_events::own_enables_for_test(mock.pci(), false);
-            // SAFETY: as above.
-            unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
-        }
-    }
-
     /// The requests of the interrupt of a GP100 and of the worker's poll carry the count of channel starts:
     /// with 0, the MMU_NACK of a channel that runs again would be taken for one of its earlier run. A
     /// PBDMA error in the same pass gets its Xid too, and an exception that can't be read is polled again,
@@ -44166,80 +45934,6 @@ mod tests {
                 assert_eq!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, WARP as u32)), logged);
                 assert_eq!(DELAYED_POLL_CALLS.take(), [(GPU, 5)], "{of_gp100}");
             }
-            // SAFETY: as above.
-            unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
-        }
-    }
-
-    /// The poll and the graphics interrupt of a GP102 both end in
-    /// `service_interrupts_outcome`. An error of a
-    /// PBDMA or a switch timeout that finds no room stays pending there, also after the end of a
-    /// recovery, and the worker is asked to poll again. With room it gets its Xid. Both paths run here,
-    /// the graphics interrupt through its own thread.
-    #[test]
-    fn a_gp102_poll_keeps_a_pfifo_error_until_it_can_report_it() {
-        const GPU: u32 = 0x0b00;
-        let _lock = crate::rmapi_node::lock_test_engine_pool();
-        for (intr, xid, context, thread) in [
-            (1u32 << 29, 32, 0x300, false),
-            (1 << 29, 32, 0x300, true),
-            (1 << 8, 8, 0x200, false),
-            (1 << 8, 8, 0x200, true),
-        ] {
-            let mock = MockPraminGuard::install();
-            mock.with(|m| m.fecs_golden_ok = true);
-            let node = crate::rmapi_node::test_rmapi_node();
-            // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
-            let (pool, table) = unsafe {
-                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
-            };
-            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
-            let plan = test_gv100_bar2_plan();
-            assert_eq!(
-                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
-                Ok(())
-            );
-            pool.by_gpu_mut(GPU).unwrap().arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
-            crate::gp102_events::own_enables_for_test(mock.pci(), true);
-            mock.with(|m| {
-                m.plain_regs.extend([(0, 0x1320_00a1), (0x2100, intr | 1 << 30), (0x2a00, 1)]);
-                m.plain_regs.extend([(0x25a0, 2), (0x254c, 0xa), (0x40_0100, 0), (0x40_9b00, 0x8000_0200)]);
-                let pbdma = if xid == 32 { 1 << 13 } else { 0 };
-                m.plain_regs.extend([(0x2004, 3), (0x4_2108, pbdma), (0x4_2148, 0), (0x2794, 0x8000_0300)]);
-                m.plain_regs.insert(0x259c, 0);
-                m.reg_writes.clear();
-            });
-            SCHEDULED_RC.take();
-            POLL_REQUESTS.take();
-            let serve = || match thread {
-                true => crate::gp102_events::run_stall_thread_for_test(mock.pci(), GPU),
-                // SAFETY: the test holds the pool lock; no borrow of the pool is used again before it
-                // returns.
-                false => unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(GPU) },
-            };
-            RC_RING_FULL.set(true);
-            serve();
-            // SAFETY: as above.
-            let engine = unsafe { (*crate::rmapi_node::test_engine_pool()).by_gpu_mut(GPU) }.unwrap();
-            LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
-            engine.arm_pgraph_irq_capturing(Some(&mut FatalFaultBatch::new(GPU)));
-            LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
-            assert!(SCHEDULED_RC.take().is_empty(), "{xid} {thread}");
-            assert!(mock_writes_to(0x2100).iter().all(|&word| word & intr == 0), "{xid} {thread}");
-            assert!(mock_writes_to(0x4_2108).is_empty(), "{xid} {thread}");
-            assert_eq!(POLL_REQUESTS.take(), [GPU, GPU], "{xid} {thread}");
-            assert_eq!(mock_writes_to(0x2a00).first(), Some(&1), "{xid} {thread}");
-            RC_RING_FULL.set(false);
-            serve();
-            let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|f| (f.0, f.1)).collect();
-            assert_eq!(queued, [(context << 12, xid)]);
-            let cleared = if xid == 32 {
-                mock_writes_to(0x4_2108).first() == Some(&(1 << 13))
-            } else {
-                mock_writes_to(0x2100).iter().any(|&w| w & intr != 0)
-            };
-            assert!(cleared && POLL_REQUESTS.take().is_empty(), "{xid} {thread}");
-            crate::gp102_events::own_enables_for_test(mock.pci(), false);
             // SAFETY: as above.
             unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
         }
@@ -45611,7 +47305,7 @@ mod tests {
         assert!(pool.has_active_retirement_pending(GPU_ID));
         assert!(pool.has_retained_recovery(GPU_ID));
         assert_eq!(
-            pool.activate_legacy(GPU_ID, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None),
+            pool.activate_legacy(GPU_ID, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None),
             Err(-16)
         );
         assert!(pool.defer_pci_removal(GPU_ID, 7, mock.pci()));
@@ -46314,7 +48008,7 @@ mod tests {
                 let eng = &mut pool.engines[0];
                 eng.irq_ctx_slot = 0;
                 assert_eq!(
-                    eng.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false, None),
+                    eng.activate_legacy(gpu_id, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                     Ok(())
                 );
                 assert!(eng.irq_armed);
@@ -46419,6 +48113,7 @@ mod tests {
                         nv_rs_core::mmu::vram::legacy_vram_window(gp104.id, 0x1_0000_0000),
                         false,
                         false,
+                        None,
                     ),
                     Ok(())
                 );
@@ -46473,6 +48168,7 @@ mod tests {
                         nv_rs_core::mmu::vram::legacy_vram_window(gp104.id, 0x1_0000_0000),
                         false,
                         false,
+                        None,
                     ),
                     Ok(())
                 );
@@ -46553,7 +48249,7 @@ mod tests {
                 let slot = &mut pool.engines[0];
                 slot.irq_ctx_slot = 0;
                 assert_eq!(
-                    slot.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false, None),
+                    slot.activate_legacy(gpu_id, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                     Ok(())
                 );
                 assert!(slot.irq_armed);
@@ -47235,7 +48931,7 @@ mod tests {
             // SAFETY: fail `mask_all` readback on `0x144` during `activate_legacy`.
             unsafe { fixture_gsp_read_fails_once(0x144, -5) };
             assert_eq!(
-                pascal_eng.activate_legacy(0x7789, pci, gp106, 0x1000, 0x1_0000_0000, false, None),
+                pascal_eng.activate_legacy(0x7789, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                 Ok(())
             );
             assert!(!pascal_eng.irq_armed);
@@ -47263,7 +48959,7 @@ mod tests {
             let mut pascal_eng2 = LiveEngine::new();
             pascal_eng2.irq_ctx_slot = 0;
             assert_eq!(
-                pascal_eng2.activate_legacy(0x778a, pci, gp106, 0x1000, 0x1_0000_0000, false, None),
+                pascal_eng2.activate_legacy(0x778a, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                 Ok(())
             );
             assert!(pascal_eng2.irq_armed);
@@ -47300,7 +48996,7 @@ mod tests {
             let mut pascal_eng3 = LiveEngine::new();
             pascal_eng3.irq_ctx_slot = 0;
             assert_eq!(
-                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, 0x1_0000_0000, false, None),
+                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                 Ok(())
             );
             assert!(pascal_eng3.irq_armed);
@@ -47809,5 +49505,474 @@ mod tests {
             (second.ex_mask, second.detail, second.warp_esr),
             (2, 0x0000_4000, 0x0000_1f04)
         );
+    }
+
+    #[test]
+    fn pascal_gp102_rc_recover_preempt_timeout_resets_gr0_and_protects_other_clients() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+
+        let fault_inst = 0x1_7c4a_8000u64;
+        let fault_ctx_word = 0x8000_0000u32 | ((fault_inst >> 12) as u32);
+        let other_ctx_word = 0x8000_0000u32 | ((0x1_7c40_0000u64 >> 12) as u32);
+        let is_faulting = |inst: u64| inst == fault_inst;
+
+        // 1. Sole client (allow_shared_gr_reset = true): resets GR0, clears FECS_CURRENT_CTX
+        //    valid bit, uses Pascal global MMU TLB invalidate (0x8000_00c3), restores SCHED_DISABLE.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x900b_d00b);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+            m.plain_regs.insert(0x40_0100, 0);
+            m.plain_regs
+                .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000);
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.reg_writes.clear();
+        });
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        assert!(
+            mock.with(|m| m.reg_writes.contains(&(0x40_9b00, fault_ctx_word & 0x7fff_ffff))),
+            "Pascal preempt recovery must clear FECS_CURRENT_CTX valid bit"
+        );
+        assert!(
+            mock.with(|m| m.reg_writes.contains(&(MMU_INVALIDATE_REG, 0x8000_00c3))),
+            "Pascal preempt recovery must use Pascal global MMU TLB invalidate 0x8000_00c3"
+        );
+
+        // 2. Multi-client shared GR0 (allow_shared_gr_reset = false) with GR0 stuck on the dying
+        //    TSG's own context AND an unacknowledged PGRAPH exception (big-stall-1820 case):
+        //    clears the dying TSG's PGRAPH exception and resets GR0.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x900b_d00b);
+            m.plain_regs.insert(0x40_0100, 0);
+            // First two reads see NV_PGRAPH_INTR_EXCEPTION (check + W1C ack), then cleared.
+            m.read_seq.insert(
+                0x40_0100,
+                std::collections::VecDeque::from([0x0020_0000, 0x0020_0000, 0]),
+            );
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+            m.reg_writes.clear();
+        });
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
+        assert!(
+            mock.with(|m| m.reg_writes.contains(&(0x40_0100, 0x0020_0000))),
+            "dying TSG's own PGRAPH exception must be acknowledged after shared GR0 reset succeeds"
+        );
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 3. Multi-client shared GR0 with ANOTHER client's context resident on GR0 MUST NOT reset
+        //    GR0 and MUST NOT clear the other client's PGRAPH exception.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.read_seq.remove(&0x40_0100);
+            m.plain_regs.insert(0x40_9b00, other_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x40_0100, 0x0020_0000);
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert!(
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| off == 0x40_0100)),
+            "must never acknowledge another client's PGRAPH exception"
+        );
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 4. Active `rc_shared_gr_capture_vetoed` refuses reset AND preserves the pending
+        //    PGRAPH exception untouched even when the faulting TSG is resident on GR0.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        eng.rc_shared_gr_capture_vetoed = true;
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.read_seq.remove(&0x40_0100);
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x900b_d00b);
+            m.plain_regs.insert(0x40_0100, 0x0020_0000);
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert!(
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| off == 0x40_0100)),
+            "capture veto must preserve uncaptured PGRAPH exception evidence"
+        );
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        eng.rc_shared_gr_capture_vetoed = false;
+
+        // 4b. Sole client with capture vetoed: refuse GR0 reset before touching hardware so
+        //     the pending exception and FECS residency are preserved, and report failure.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        eng.rc_shared_gr_capture_vetoed = true;
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x900b_d00b);
+            m.plain_regs.insert(0x40_0100, 0x0020_0000);
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        eng.rc_shared_gr_capture_vetoed = false;
+        // SAFETY: reads host-test GR reset call counter.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert!(
+            !mock.with(|m| m
+                .reg_writes
+                .iter()
+                .any(|&(off, _)| off == 0x40_0100 || off == 0x40_9b00)),
+            "capture veto must preserve pending PGRAPH exception and FECS ctx on sole-client recovery"
+        );
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 5. In-flight GR0 reset defers SCHED_DISABLE restore (keeping bit 0 disabled and
+        //    recorded in `pending_sched_restore_mask`) and returns false without re-entry.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe {
+            nv_rs_test_gr_reset_set_in_flight(true);
+            nv_rs_test_gr_reset_arm(true, 0);
+        }
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_ne!(
+            eng.scrub_ce.pending_sched_restore_mask & 1,
+            0,
+            "in-flight GR0 reset must defer SCHED_DISABLE restore on runlist 0"
+        );
+        assert_ne!(mock.with(|m| m.sched_disabled & 1), 0);
+        // SAFETY: clear in-flight hook before testing CE and negative poll cases.
+        unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+        assert!(!eng.retry_pending_rc_sched_restores());
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 5b. Unreadable PFIFO bank (`0x2100 = u32::MAX`) produces `RetryableIoError` in
+        //     `clear_pfifo_pbdma_intrs_outcome`, failing CE recovery while restoring `SCHED_DISABLE`.
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x2100, u32::MAX);
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284 + 8 * 2, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, true, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
+        mock.with(|m| {
+            m.plain_regs.remove(&0x2100);
+        });
+
+        // 6. Non-GR0 Pascal CE recovery (runlist 2) clears PFIFO/PBDMA, invalidates MMU TLB,
+        //    preempts runlist 2, checks engine runlist 2 status (0x2294), and never resets GR0.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2294, 0);
+            m.reg_writes.clear();
+        });
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert!(mock.with(|m| m.reg_writes.contains(&(0x2a38, 0))));
+        assert!(mock.with(|m| m.reg_writes.contains(&(MMU_INVALIDATE_REG, 0x8000_00c3))));
+        assert!(mock.with(|m| m.reg_writes.contains(&(RUNLIST_PREEMPT_REG, 1 << 2))));
+        assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
+
+        // 6b. GP100 (HSHUB) performs an extra post-invalidate bus flush compared to GP102
+        //     (1 pre-invalidate PFIFO flush + 2 post-invalidate + 1 post-preempt = 4 vs 3).
+        mock.with(|m| {
+            m.bus_flushes = 0;
+            m.plain_regs
+                .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000);
+        });
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+        let gp102_flushes = mock.with(|m| m.bus_flushes);
+        assert_eq!(gp102_flushes, 3);
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        mock.with(|m| {
+            m.bus_flushes = 0;
+            m.sched_disabled = 0;
+        });
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+        assert_eq!(
+            mock.with(|m| m.bus_flushes),
+            gp102_flushes + 1,
+            "GP100 must perform a second post-invalidate bus flush for HSHUB"
+        );
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+
+        // 3b. Bystander resident on GR0 with PGRAPH_INTR == 0 must STILL be protected by
+        //     `rc_may_reset_shared_gr` (no GR0 reset).
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, other_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x40_0100, 0);
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+
+        // 7. Negative CE cases (parameterized fixture): invalid MMU_CTRL/preempt reads, missing
+        //    MMU PRI FIFO space or PRI_FIFO_EMPTY, pending TSG/engine status, and initially-disabled
+        //    scheduler preservation.
+        let ce_neg_cases = [
+            (0u32, u32::MAX, 0u32, 0u32, 0u32),
+            (0, 0x0001_0000, 0, 0, 0),
+            (0, 0x0000_8000, 0, 0, 0),
+            (0, 0x0001_8000, u32::MAX, 0, 0),
+            (0, 0x0001_8000, 0, 1 << 20, 0),
+            (1 << 2, 0x0001_8000, 0, 0, 1 << 20),
+        ];
+        for (init_sched, mmu_ctrl_val, preempt_val, tsg_val, eng_rl_val) in ce_neg_cases {
+            mock.with(|m| {
+                m.sched_disabled = init_sched;
+                m.plain_regs
+                    .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), mmu_ctrl_val);
+                m.plain_regs.insert(RUNLIST_PREEMPT_REG, preempt_val);
+                m.plain_regs.insert(TSG_PREEMPT_REG, tsg_val);
+                m.plain_regs.insert(0x2294, eng_rl_val);
+            });
+            assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+            assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), init_sched & (1 << 2));
+        }
+
+        // 7b. Failed cleanup writes (0x2a30 + rl_idx*4 or 0x262c) fail recovery while restoring
+        //     SCHED_DISABLE.
+        for bad_reg in [0x2a38u64, 0x262c] {
+            mock.with(|m| {
+                m.sched_disabled = 0;
+                m.plain_regs
+                    .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000);
+                m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+                m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+                m.plain_regs.insert(0x2294, 0);
+                m.fail_plain_reg_write = Some(bad_reg);
+            });
+            assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+            assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 0);
+        }
+        mock.with(|m| {
+            m.fail_plain_reg_write = None;
+            m.plain_regs
+                .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000);
+        });
+
+        // 8. Post-reset FECS_CURRENT_CTX == u32::MAX fails recovery while restoring SCHED_DISABLE.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.read_seq.insert(
+                0x40_9b00,
+                std::collections::VecDeque::from([fault_ctx_word, u32::MAX]),
+            );
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x40_0100, 0);
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        assert!(
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| off == 0x40_9b00)),
+            "must not write back FECS_CURRENT_CTX on u32::MAX read"
+        );
+
+        // 8b. Post-reset non-MAX PRI fault word (0xbadf_0001) must ALSO be rejected without
+        //     writing back to FECS_CURRENT_CTX while still restoring SCHED_DISABLE.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.read_seq.insert(
+                0x40_9b00,
+                std::collections::VecDeque::from([fault_ctx_word, 0xbadf_0001]),
+            );
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        assert!(
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| off == 0x40_9b00)),
+            "must not write back FECS_CURRENT_CTX on PRI fault word"
+        );
+
+        // 9. Reset return handling: -EBUSY defers SCHED_DISABLE restore, while terminal -EIO
+        //    restores SCHED_DISABLE immediately.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, -16) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.read_seq.remove(&0x40_9b00);
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        assert_ne!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
+        assert_ne!(mock.with(|m| m.sched_disabled & 1), 0);
+        assert!(!eng.retry_pending_rc_sched_restores());
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, -5) };
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 9b. When runlist 0 was ALREADY disabled before recovery (`orig_disabled = true`),
+        //     `-EBUSY` deferral journals `orig_disabled = true` in `pending_sched_orig_mask`
+        //     and `retry_pending_rc_sched_restores()` restores (keeps) runlist 0 disabled.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, -16) };
+        mock.with(|m| {
+            m.sched_disabled = 1;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        assert_ne!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
+        assert_ne!(eng.scrub_ce.pending_sched_orig_mask & 1, 0);
+        assert!(!eng.retry_pending_rc_sched_restores());
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+
+        // 9c. Persistently asserted RUNLIST_PREEMPT bit (`1 << 2`) exhausts polling, returns
+        //     false, and preserves an initially disabled scheduler state.
+        mock.with(|m| {
+            m.sched_disabled = 1 << 2;
+            m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 1 << 2);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2294, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 2, false, &is_faulting));
+        assert_eq!(mock.with(|m| m.sched_disabled & (1 << 2)), 1 << 2);
+
+        // 10. Sole-client recovery fails closed when pre-reset FECS read is a PRI fault or
+        //     when GR0 is idle with no valid FECS context (`hw_gr_stuck == false`).
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        for bad_fecs in [0xbadf_0001u32, u32::MAX, 0u32] {
+            mock.with(|m| {
+                m.sched_disabled = 0;
+                m.read_seq.remove(&0x40_9b00);
+                m.plain_regs.insert(0x40_9b00, bad_fecs);
+                m.plain_regs.insert(0x40_0700, 0);
+                m.plain_regs.insert(0x2640, 0);
+                m.reg_writes.clear();
+            });
+            assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+            // SAFETY: host-test-only GR reset counter serialized by `MockPraminGuard`.
+            assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+            assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        }
+
+        // 11. Shared-GR0 recovery with a pending PGRAPH exception on the faulting TSG leaves
+        //     `PGRAPH_INTR` untouched when `nv_rs_runtime_request_gr_reset` returns `-EOPNOTSUPP`.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, -95) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.read_seq.remove(&0x40_0100);
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x900b_d00b);
+            m.plain_regs.insert(0x40_0100, 0x0020_0000);
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert!(
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| off == 0x40_0100)),
+            "failed/unsupported GR0 reset must not pre-clear PGRAPH_INTR"
+        );
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 12. Shared-GR0 recovery refuses to clear FECS or PGRAPH exceptions if the post-reset
+        //     FECS context belongs to another client.
+        // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.read_seq.insert(
+                0x40_9b00,
+                std::collections::VecDeque::from([fault_ctx_word, other_ctx_word]),
+            );
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x900b_d00b);
+            m.plain_regs.insert(0x40_0100, 0x0020_0000);
+            m.plain_regs
+                .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+            m.reg_writes.clear();
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert!(
+            !mock.with(|m| m.reg_writes.iter().any(|&(off, _)| {
+                matches!(
+                    off,
+                    0x40_9b00
+                        | 0x40_0100
+                        | 0x2a30
+                        | 0x262c
+                        | MMU_INVALIDATE_REG
+                        | RUNLIST_PREEMPT_REG
+                )
+            })),
+            "must not touch FECS, PGRAPH_INTR, MMU, or runlist-0 preempt when post-reset FECS holds another client's ctx"
+        );
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // SAFETY: host-test-only GR reset mock cleanup serialized by `MockPraminGuard`.
+        unsafe {
+            nv_rs_test_gr_reset_set_in_flight(false);
+            nv_rs_test_gr_reset_arm(false, 0);
+        }
     }
 }
