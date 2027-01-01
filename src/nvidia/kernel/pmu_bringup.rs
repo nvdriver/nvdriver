@@ -6153,7 +6153,12 @@ fn runtime_hbm_startup(
             init_hbm_st = HbmUnlockStatus::FailedUnverified { from: base };
         }
     }
-    hbm_session.set_backoff_device_id(device_id);
+    let capped_stranded_raise = hbm_session.set_backoff_device_id(device_id);
+    // Stock divergence SD-5492: the teardown restores a capped stranded raise only through a slot,
+    // so reserve one when no request already did. Nothing is written here.
+    if may_change_clock && capped_stranded_raise && !needs_slot {
+        crate::rmapi_node::reserve_hbm_instability_slot(gpu_id);
+    }
     if !ecc_guards_raise {
         hbm_session.refuse_raises_without_ecc();
     }

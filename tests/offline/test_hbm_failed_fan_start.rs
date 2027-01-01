@@ -366,6 +366,24 @@ fn the_start_does_not_raise_the_hbm_clock_without_a_backoff_slot() {
     assert_eq!(session.backoff.active_ndiv, 78);
 }
 
+/// A raise found at a start that asked for none and holds no slot (an earlier load's restore
+/// failed and its module was unloaded) is capped to the factory clock, and the start reserves a
+/// slot so the teardown restores it (stock divergence SD-5492).
+#[test]
+fn a_stranded_raise_reserves_a_slot_so_the_teardown_restores_the_factory_clock() {
+    SLOT_FREE.set(true);
+    SLOT_REQUESTS.set(0);
+    REQUESTED.set(0);
+    UNKNOWN.set(false);
+    let mut regs = LockedGpuRegisters::with_stock_clock();
+    regs.gpu.coeff = [HbmCoeff(STOCK).with_ndiv(78).0; FBPA_COUNT];
+    let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+    assert_eq!(SLOT_REQUESTS.get(), 1);
+    assert!(regs.writes.is_empty());
+    runtime_hbm_teardown(&mut regs, &mut session);
+    assert_eq!((regs.gpu.coeff[0], UNKNOWN.get()), (STOCK, false));
+}
+
 #[test]
 fn a_retained_clock_needs_admission_and_a_slot_before_any_restore() {
     for requested in [0, 82] {

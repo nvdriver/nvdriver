@@ -806,7 +806,7 @@ impl HbmAutoBackoff {
     /// Called when an uncorrectable FBPA DRAM double-bit error (DBE) occurs at an unlocked
     /// clock (#1538): immediately disqualifies unlocked HBM2 clocks for the remainder of the
     /// session by stepping straight back to the stock baseline NDIV and locking `ceiling_ndiv`
-    /// there so passive polling cannot re-raise it.
+    /// there so passive polling cannot re-raise it. An explicit sysfs write still can.
     pub fn on_dbe_disqualify(&mut self, baseline_ndiv: u8) -> Option<u8> {
         let floor = backoff_floor_ndiv(baseline_ndiv);
         if self.active_ndiv <= floor {
@@ -1269,7 +1269,10 @@ impl HbmSession {
     /// clock above it is a raise that an earlier load did not undo (its restore failed and the
     /// module was unloaded, or it stopped without a teardown), and writing that back would
     /// leave the card raised after this unload too (stock divergence SD-5492).
-    pub fn set_backoff_device_id(&mut self, device_id: Option<u16>) {
+    ///
+    /// Returns whether a stranded raise was capped. The teardown restores that baseline only
+    /// through a held slot, so the caller must reserve one for it.
+    pub fn set_backoff_device_id(&mut self, device_id: Option<u16>) -> bool {
         const TESLA_V100S_PCIE_32GB: u16 = 0x1df6;
         self.backoff_floor_limit = if device_id == Some(TESLA_V100S_PCIE_32GB) {
             MAX_SAFE_NDIV
@@ -1282,7 +1285,9 @@ impl HbmSession {
             && base.ndiv() > self.backoff_floor_limit
         {
             self.baseline = Some(base.with_ndiv(self.backoff_floor_limit));
+            return true;
         }
+        false
     }
 
     /// Refuses every target above the baseline for the rest of this bring-up because DRAM ECC
@@ -5801,14 +5806,8 @@ pub(crate) mod tests {
             session.set_backoff_device_id(Some(0x1db4));
             session.refuse_raises_without_ecc();
             let st = session.on_user_write(&mut io, ndiv, |_| {});
-            assert!(
-                matches!(st, Some(HbmUnlockStatus::Unlocked { .. })),
-                "{ndiv}"
-            );
-            assert_eq!(
-                survey_gv100_hbm(&mut io).map(HbmCoeff::ndiv),
-                Some(STOCK_V100_NDIV)
-            );
+            assert!(matches!(st, Some(HbmUnlockStatus::Unlocked { .. })), "{ndiv}");
+            assert_eq!(survey_gv100_hbm(&mut io).map(HbmCoeff::ndiv), Some(STOCK_V100_NDIV));
         }
 
         // An outcome that is not "nothing asked for" is reported as it is.
