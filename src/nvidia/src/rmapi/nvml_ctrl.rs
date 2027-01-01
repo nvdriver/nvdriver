@@ -9280,7 +9280,16 @@ fn gp100_vpstates(clocks: Option<VbiosP0Clocks>) -> [[[u16; 4]; 6]; 7] {
     if let Ok(boost_2x) = u16::try_from(boost_1x / 500) {
         if boost_2x != 0 {
             table[2][0] = [boost_2x; 4];
-            table[3][0] = [boost_2x; 4];
+        }
+    }
+    let cuda_1x = if c.cuda_max_gpc_khz != 0 {
+        c.cuda_max_gpc_khz
+    } else {
+        boost_1x
+    };
+    if let Ok(cuda_2x) = u16::try_from(cuda_1x / 500) {
+        if cuda_2x != 0 {
+            table[3][0] = [cuda_2x; 4];
         }
     }
     if let Ok(mclk_mhz) = u16::try_from(c.p0_mclk_khz / 1000) {

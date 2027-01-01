@@ -20682,19 +20682,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_PERF_VPSTATES_GET_INFO if gpu.is_gp100() => {
-                let clocks = (!is_gp100_recorded_board(gpu)).then_some(gpu.vbios_clocks).flatten();
+                let clocks = (!is_gp100_recorded_board(gpu))
+                    .then_some(gpu.vbios_clocks)
+                    .flatten();
                 crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100_with_clocks(clocks, params)
             }
             CMD_PERF_VPSTATES_GET_CONTROL if gpu.is_gp100() => {
-                let clocks = (!is_gp100_recorded_board(gpu)).then_some(gpu.vbios_clocks).flatten();
+                let clocks = (!is_gp100_recorded_board(gpu))
+                    .then_some(gpu.vbios_clocks)
+                    .flatten();
                 crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100_with_clocks(clocks, params)
             }
             CMD_PERF_PSTATES_GET_INFO if gpu.is_gp100() => {
-                let clocks = (!is_gp100_recorded_board(gpu)).then_some(gpu.vbios_clocks).flatten();
+                let clocks = (!is_gp100_recorded_board(gpu))
+                    .then_some(gpu.vbios_clocks)
+                    .flatten();
                 crate::rmapi::nvml_ctrl::perf_pstates_info_gp100_with_clocks(clocks, params)
             }
             CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
-                let clocks = (!is_gp100_recorded_board(gpu)).then_some(gpu.vbios_clocks).flatten();
+                let clocks = (!is_gp100_recorded_board(gpu))
+                    .then_some(gpu.vbios_clocks)
+                    .flatten();
                 crate::rmapi::nvml_ctrl::perf_pstates_status_gp100_with_clocks(clocks, params)
             }
             CMD_PERF_VPSTATES_GET_INFO | CMD_PERF_VPSTATES_GET_CONTROL => {
