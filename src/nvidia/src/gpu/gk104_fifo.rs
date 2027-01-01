@@ -4,17 +4,17 @@
 //! Offline clean-room `#![no_std]` module — nothing calls it yet, and Kepler
 //! runtime admission remains fail-closed (`-EOPNOTSUPP`).
 //!
-//! Follows MIT-licensed `nouveau` (`nvkm/engine/fifo/gk104.c` and `gf100.c`)
-//! for GK104 PFIFO, PBDMA0..2, channel preemption, CCSR runlist, and RAMFC
-//! encodings, aligns with the existing 470.256.02-derived helpers in
-//! [`crate::fifo::kepler_pfifo_2a04`] (reusing `set_pfifo_2a04_low30_word` for
-//! `0x2a04`) and [`crate::fifo::kepler_ramfc`] (leaving RAMFC `0xac` and `0xb8`
-//! zero rather than applying `nouveau`'s `0x1f` / `0xf800_0000` writes), and
-//! reuses [`crate::gpu::gv100_irq_service::PMC_BIT_PGRAPH`] and
+//! Values are derived from MIT-licensed `nouveau` (`nvkm/engine/fifo/gk104.c`
+//! and `gf100.c`) for GK104 PFIFO, PBDMA0..2, channel preemption, CCSR runlist,
+//! and RAMFC encodings. Reuses `set_pfifo_2a04_low30_word` for `0x2a04` from
+//! [`crate::fifo::kepler_pfifo_2a04`], and
+//! [`crate::gpu::gv100_irq_service::PMC_BIT_PGRAPH`] and
 //! [`crate::gpu::evo_pushbuf::irq_regs`] for shared interrupt register offsets.
-//! Closed-driver REA against the Kepler oracle (`470.256.02` `nv-kernel.o_binary`,
-//! since `580.178.04` has no Kepler HAL) is still pending for the remaining
-//! PBDMA/preemption/CCSR/IRQ paths before any runtime wiring.
+//! Deliberate departures from `nouveau` are recorded as SD-5358 at their code
+//! sites. None of these values is REA-verified against the closed driver yet:
+//! closed-driver REA against the Kepler oracle (`470.256.02` `nv-kernel.o_binary`,
+//! since `580.178.04` has no Kepler HAL) is pending for the PBDMA, preemption,
+//! CCSR, RAMFC, and IRQ paths, and must land before any runtime wiring.
 
 use crate::fifo::kepler_pfifo_2a04::{set_pfifo_2a04_low30_word, PFIFO_REG_2A04};
 use crate::gpu::evo_pushbuf::irq_regs::{
@@ -124,9 +124,8 @@ pub const fn translate_ramfc_write(offset: u32, mut val: u32) -> RamfcWriteActio
             }
         }
         0xac => {
-            // Reconciled with `fifo::kepler_ramfc`: no 470.256.02 body read so far
-            // stores `0xac` (unlike `nouveau`'s `0x1f`) and GK107 copy-engine channels
-            // ran with it zero, so clear Volta's `0x20000` to `0`.
+            // stock divergence SD-5358: `nouveau` writes `0x1f` here; this clears
+            // Volta's `0x20000` to `0` instead. Not REA-verified against 470.256.02.
             RamfcWriteAction::Write {
                 value: 0,
                 extra: None,
@@ -141,17 +140,17 @@ pub const fn translate_ramfc_write(offset: u32, mut val: u32) -> RamfcWriteActio
         }
         0x94 => {
             // Follow GPFIFO setup with GK104 NV_PPBDMA_FORMATS (+0x9c).
-            // Reconciled with `fifo::kepler_ramfc`: omit `nouveau`'s `0xb8 = 0xf800_0000`
-            // write because no 470.256.02 body read so far stores `0xb8` and GK107
-            // copy-engine channels ran with it zero.
+            // stock divergence SD-5358: `nouveau` also writes `0xb8 = 0xf800_0000`;
+            // this omits it. Not REA-verified against 470.256.02.
             RamfcWriteAction::Write {
                 value: val,
                 extra: Some((0x9c, 0x0000_0100)),
             }
         }
         0xe4 => {
-            // `gk104_chan_ramfc_write` writes `0x20` for privileged channel or `0`;
-            // force `0` so root-launched user CUDA channels never receive hardware privilege.
+            // stock divergence SD-5358: `nouveau` writes `0x20` for a privileged channel
+            // or `0`; this forces `0` so root-launched user CUDA channels never receive
+            // hardware privilege. Not REA-verified against 470.256.02.
             RamfcWriteAction::Write {
                 value: 0,
                 extra: None,
@@ -294,9 +293,19 @@ mod tests {
     #[test]
     fn kepler_irq_init_masks_only_pgraph_and_uses_evo_v21_disp_offsets() {
         let writes = kepler_irq_init_writes();
-        assert_eq!(writes[0], (0x0000_0140, 0));
-        assert_eq!(writes[1], (0x0000_0640, PMC_BIT_PGRAPH));
-        assert_eq!(writes[6], (NV_PDISP_DSI_RM_INTR_EN0_SV, 0));
-        assert_eq!(writes[7], (NV_PDISP_DSI_RM_INTR_EN0_AWAKEN, 0));
+        assert_eq!(
+            writes,
+            [
+                (0x0000_0140, 0),
+                (0x0000_0640, 0x0000_1000),
+                (0x0000_1140, 0),
+                (0x0000_1100, u32::MAX),
+                (0x0000_2140, 0),
+                (0x0000_9140, 0),
+                (NV_PDISP_DSI_RM_INTR_EN0_SV, 0),
+                (NV_PDISP_DSI_RM_INTR_EN0_AWAKEN, 0),
+            ]
+        );
+        assert_eq!(PMC_BIT_PGRAPH, 0x0000_1000);
     }
 }
