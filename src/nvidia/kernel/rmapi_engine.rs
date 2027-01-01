@@ -12582,7 +12582,14 @@ impl LiveEngine {
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
-            for &entry in self.tracked_tsgs.as_slice() {
+            //    On a GP100 that runs channels the stop of a channel can leave its preempt
+            //    pending: it gets the time of a wait first and is never written over. Should it
+            //    stay pending, no group is preempted here and the reset below stops the engines.
+            if self.settle_gp100_preempt(None) != status::OK {
+                drained = false;
+            }
+            let groups = if drained { self.tracked_tsgs.as_slice() } else { &[] };
+            for &entry in groups {
                 if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
                     continue;
                 }
@@ -37223,6 +37230,15 @@ mod tests {
     /// Retires a GP100 with channel 5 of TSG 3 on runlist 0 after `hang` has set up the mock.
     /// Returns the result and the reset writes, and checks that the channel was unbound.
     fn retire_hung_gp100(signed: bool, hang: impl FnOnce(&mut MockPramin)) -> (bool, Vec<u32>) {
+        retire_hung_gp100_with(signed, hang, |_| {})
+    }
+
+    /// [`retire_hung_gp100`], and `after` looks at the mock before it is removed.
+    fn retire_hung_gp100_with(
+        signed: bool,
+        hang: impl FnOnce(&mut MockPramin),
+        after: impl FnOnce(&MockPraminGuard),
+    ) -> (bool, Vec<u32>) {
         let mock = MockPraminGuard::install();
         mock.with(|m| {
             m.mmu_ctrl_val = 0x0001_8000;
@@ -37244,6 +37260,7 @@ mod tests {
         assert_eq!(eng.signed_gr, signed && !retired);
         eng.clear_and_free();
         assert_eq!(mock.with(|m| m.ccsr_unbinds.is_empty()), !retired);
+        after(&mock);
         (retired, mock_writes_to(0x200))
     }
 
@@ -37282,6 +37299,23 @@ mod tests {
         assert_eq!(retire_hung_gp100(true, unread), (false, pulse.to_vec()));
         // Without the signed firmware nothing changes: no reset, not retired.
         assert_eq!(retire_hung_gp100(false, preempt), (false, vec![]));
+    }
+
+    /// The stop of a channel left its preempt pending and it stays so: the teardown writes no
+    /// preempt over it and stops the engines with the reset.
+    #[test]
+    fn a_gp100_teardown_does_not_write_over_a_pending_preempt() {
+        const ENGINES: u32 = 0x01e0_1fc0;
+        let pulse = [0x1100 & !ENGINES, 0x1100 | ENGINES];
+        let mut preempts = None;
+        let pending = |m: &mut MockPramin| {
+            m.plain_regs.insert(TSG_PREEMPT_REG, TSG_PREEMPT_PENDING);
+        };
+        let reset = retire_hung_gp100_with(true, pending, |_| {
+            preempts = Some(mock_writes_to(TSG_PREEMPT_REG));
+        });
+        assert_eq!(reset, (true, pulse.to_vec()));
+        assert_eq!(preempts, Some(vec![]));
     }
 
     /// PBDMA interrupt register of unit `index`, `INTR_0` (`+0x108`) or `INTR_1` (`+0x148`).
