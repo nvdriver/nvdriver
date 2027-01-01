@@ -425,6 +425,13 @@ pub(crate) fn reserve(gpu_id: u32) {
     drop(discarded);
 }
 
+/// The bytes of the programs that [`save`] would store now. `None` without the memory to count them. The caller holds the
+/// RM API node's lock.
+#[cfg(not(test))]
+pub(crate) fn used_bytes(g: &Ga10xGpu) -> Option<u64> {
+    UsedPages::new(Extent { base: g.mem.client_base, last: g.mem.client_last })?.fill(g.gpu_id)
+}
+
 /// Whether the programs, now frozen, use more than [`reserve`] left room for: [`save`] would fail.
 #[cfg(not(test))]
 pub(crate) fn outgrown(gpu_id: u32) -> bool {

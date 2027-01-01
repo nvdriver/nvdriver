@@ -16650,7 +16650,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         /* A pause finds the pages of a mapping only once mmap() has returned. An idle sleep can come at any time, so
          * with it every page comes with a fault, which looks for a pause under the lock. */
         if (READ_ONCE(nv_rs_rmapi_io_paused[context->gpu]) ||
-            nv_rs_idle_armed(READ_ONCE(nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id))) {
+            nv_rs_idle_may_pause(READ_ONCE(nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id))) {
             rc = 0; /* the pages come with the faults */
         } else if (mapping.alloc_ptr) {
             const struct nv_rs_io_scatter *sc = (const struct nv_rs_io_scatter *)mapping.alloc_ptr;

@@ -82,7 +82,6 @@ struct device { struct { atomic_t usage_count; } power; bool suspended; };
 struct pci_dev { struct device dev; };
 struct nv_rs_pci { struct pci_dev *pdev; unsigned int pm_lendable, pm_lent; };
 struct nv_rs_gpu_owner { struct nv_rs_pci *pci; };
-struct nv_rs_client_vram_snapshot { u64 heap_total, heap_free; };
 
 static struct pci_dev gpu;
 static struct nv_rs_pci pci = { .pdev = &gpu };
@@ -155,17 +154,22 @@ static void (*while_settling)(void);
 #define msleep(ms) do { assert((ms) == 200 && paused); if (while_settling) while_settling(); } while (0)
 static bool nv_rs_uvm_gpu_in_use(u32 id) { return uvm; }
 static bool nv_rs_dmabuf_any_live(void) { return dmabuf; }
-static int nv_rs_gpu_owner_read_client_vram(const struct nv_rs_gpu_owner *o, struct nv_rs_client_vram_snapshot *s)
-{ s->heap_total = 1ull << 34; s->heap_free = s->heap_total - used; return 0; }
 static void nv_rs_rmapi_pause_user_mappings(u32 id, bool p) { assert(id == 7); paused = p; }
 static void nv_rs_acpi_sync_initial(struct nv_rs_pci *p) { assert(!p->pdev->dev.suspended); }
 static void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *p) { (void)p; }
 """
 
 TEST = r"""
-u32 nv_rs_ga10x_idle_blockers(u32 id) { assert(id == 7); return blockers; }
-bool nv_rs_ga10x_asleep(u32 id) { return asleep; }
+static void (*during_look)(void);
+u32 nv_rs_ga10x_idle_blockers(u32 id, u64 limit)
+{
+    assert(id == 7);
+    if (during_look)
+        during_look();
+    return blockers | (limit && used <= limit ? 0 : NV_RS_IDLE_BLOCK_VRAM);
+}
 static bool lost;
+bool nv_rs_ga10x_asleep(u32 id) { return asleep; }
 bool nv_rs_ga10x_not_back(u32 id) { return asleep || lost; }
 void nv_rs_ga10x_sleep_reserve(u32 id, bool r) { }
 bool nv_rs_ga10x_sleep_quiesce(u32 id) { return quiet; }
@@ -198,7 +202,7 @@ int runtime_suspend(void)
     return suspend_result;
 }
 static int resumes;
-int runtime_resume(void) { resumes++; asleep = false; paused = false; nv_rs_idle_resumed(&gpu); return 0; }
+int runtime_resume(void) { resumes++; asleep = false; paused = false; nv_rs_idle_resumed(&gpu, !lost); return 0; }
 
 static struct nv_rs_idle_gpu *g = &nv_rs_idle_gpus[0];
 static void look(int times) { while (times--) run(&g->look.work); }
@@ -244,8 +248,10 @@ int main(void)
     assert(nv_rs_idle_status(7, &status) && status.blockers == NV_RS_IDLE_BLOCK_UNSUPPORTED); /* until it is known */
 
     /* the second unused look puts it to sleep, and a call wakes it */
+    assert(!nv_rs_idle_may_pause(7));
     look(1);
     awake_with(2);
+    assert(nv_rs_idle_may_pause(7));
     look(1);
     asleep_now();
     assert(nv_rs_idle_status(7, &status) && status.asleep && status.sleeps == 1);
@@ -299,6 +305,7 @@ int main(void)
     used = 1025ull << 20; look(4); awake_with(1);
     assert(nv_rs_idle_status(7, &status) && status.blockers == NV_RS_IDLE_BLOCK_VRAM);
     used = 1024ull << 20;
+    rtd3_idle_vram_mb = 0; look(4); awake_with(1); rtd3_idle_vram_mb = 1024;
     quiet = false; look(4); awake_with(1); quiet = true;
     assert(!save_calls);
 
@@ -355,6 +362,28 @@ int main(void)
     assert(!save_calls);
     awake_with(1);
 
+    /* a program's call during the look that finds it unused */
+    kms_suspends = 0;
+    look(1);
+    during_look = call;
+    look(1);
+    during_look = NULL;
+    assert(!kms_suspends && !save_calls);
+    awake_with(1);
+    /* it wakes without its state: the KMS module hears of it only after the restart */
+    look(2);
+    look(asleep ? 0 : 1);
+    asleep_now();
+    lost = true;
+    resume(&gpu.dev);
+    run(&g->resumed);
+    assert(!gpu.dev.suspended && !polling && !pci.pm_lent && !nv_rs_idle_is_sleep(&gpu));
+    lost = false;
+    nv_rs_idle_resumed(&gpu, true);
+    awake_with(1);
+    nv_rs_idle_resumed(&gpu, true); /* another restart owes nothing */
+    assert(!g->resumed.queued);
+
     /* a suspend that fails gives everything back; one whose channels stay off restarts the GPU */
     suspend_result = -EBUSY;
     look(4);
@@ -362,8 +391,11 @@ int main(void)
     awake_with(1);
     end_ok = false;
     look(3);
-    assert(restarts && !gpu.dev.suspended && gpu.dev.usage == 1 && !pci.pm_lent);
-    end_ok = true; paused = false; suspend_result = 0;
+    assert(restarts && !gpu.dev.suspended && gpu.dev.usage == 1 && !pci.pm_lent && !polling);
+    end_ok = true; paused = false;
+    nv_rs_idle_resumed(&gpu, true);
+    awake_with(1);
+    suspend_result = 0;
 
     /* a system sleep finds it awake and stops the looks */
     look(3);

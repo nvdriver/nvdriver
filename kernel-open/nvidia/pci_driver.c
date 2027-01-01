@@ -1416,7 +1416,7 @@ static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
                                                         : !nv_rs_pm_restart_blocked(dev, owner, false))
             *(bool *)blocked = true;
         else
-            nv_rs_idle_resumed(pdev); /* if it was an idle sleep that it did not come back from */
+            nv_rs_idle_resumed(pdev, true); /* if it was an idle sleep that it did not come back from */
         nv_rs_gate_open(dev);
     }
     device_unlock(dev);
@@ -1714,9 +1714,11 @@ static int nv_rs_pm_idle_resume(struct device *dev, struct pci_dev *pdev, struct
     if (nv_rs_ga10x_sleep_restore(gpu_id, true) || !nv_rs_ga10x_sleep_end(gpu_id)) {
         /* Not from here: the restart changes the runtime PM state, which waits for this callback. */
         dev_err(dev, "idle sleep: the saved GPU state did not return: restarting the GPU without its programs\n");
+        nv_rs_idle_resumed(pdev, false);
         nv_rs_pm_restart_soon();
+        return 0;
     }
-    nv_rs_idle_resumed(pdev);
+    nv_rs_idle_resumed(pdev, true);
     return 0;
 }
 

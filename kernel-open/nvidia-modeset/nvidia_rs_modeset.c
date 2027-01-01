@@ -12119,14 +12119,15 @@ static void kms_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)
 
 /* The operations of the DRM module that reach the GPU keep it awake meanwhile, or bring it back first
  * (../nvidia/idle_power.h). The others use host state only, or need a lit head, which keeps the GPU awake
- * (kms_idle_blockers). semsurf_read may not sleep: a fence that waits is read again after the wake-up. Those that write
- * the display channels themselves fail when the GPU is not back. */
+ * (kms_idle_blockers). semsurf_read may not sleep: a fence that waits is read again after the wake-up. All but those that
+ * free something fail when the GPU is not back. */
 
 static int kms_awake_query_connectors(struct nv_rs_kms_device *dev,
 		struct nv_rs_kms_connector_info *out_conns, u32 max_conns, u32 *out_count)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = kms_query_connectors(dev, out_conns, max_conns, out_count);
+	int result = dev && nv_rs_idle_not_back(dev->gpu_id) ? -EIO :
+		kms_query_connectors(dev, out_conns, max_conns, out_count);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12136,7 +12137,8 @@ static int kms_awake_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id, u8 *buf,
 		u32 *out_len)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = kms_get_edid(dev, dpy_id, buf, buf_len, out_len);
+	int result = dev && nv_rs_idle_not_back(dev->gpu_id) ? -EIO :
+		kms_get_edid(dev, dpy_id, buf, buf_len, out_len);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12146,7 +12148,8 @@ static struct nv_rs_kms_memory *kms_awake_alloc_memory(struct nv_rs_kms_device *
 		u8 block_linear, u8 compressible, u32 flags)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	struct nv_rs_kms_memory *result = kms_alloc_memory(dev, size, block_linear, compressible, flags);
+	struct nv_rs_kms_memory *result = dev && nv_rs_idle_not_back(dev->gpu_id) ? NULL :
+		kms_alloc_memory(dev, size, block_linear, compressible, flags);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12156,7 +12159,8 @@ static struct nv_rs_kms_memory *kms_awake_import_memory(struct nv_rs_kms_device 
 		u64 handle_id, u64 size)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	struct nv_rs_kms_memory *result = kms_import_memory(dev, handle_id, size);
+	struct nv_rs_kms_memory *result = dev && nv_rs_idle_not_back(dev->gpu_id) ? NULL :
+		kms_import_memory(dev, handle_id, size);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12166,7 +12170,8 @@ static struct nv_rs_kms_memory *kms_awake_import_memory_fd(struct nv_rs_kms_devi
 		u32 fd, u64 size, u8 is_vidmem)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	struct nv_rs_kms_memory *result = kms_import_memory_fd(dev, fd, size, is_vidmem);
+	struct nv_rs_kms_memory *result = dev && nv_rs_idle_not_back(dev->gpu_id) ? NULL :
+		kms_import_memory_fd(dev, fd, size, is_vidmem);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12176,7 +12181,8 @@ static int kms_awake_export_memory(struct nv_rs_kms_device *dev, struct nv_rs_km
 		u64 *out_handle_id)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = kms_export_memory(dev, mem, out_handle_id);
+	int result = dev && nv_rs_idle_not_back(dev->gpu_id) ? -EIO :
+		kms_export_memory(dev, mem, out_handle_id);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12186,7 +12192,8 @@ static int kms_awake_export_memory_fd(struct nv_rs_kms_device *dev,
 		struct nv_rs_kms_memory *mem, u32 fd)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = kms_export_memory_fd(dev, mem, fd);
+	int result = dev && nv_rs_idle_not_back(dev->gpu_id) ? -EIO :
+		kms_export_memory_fd(dev, mem, fd);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12197,7 +12204,8 @@ static int kms_awake_export_dmabuf_sgt_fd(struct nv_rs_kms_device *dev,
 		struct module *release_owner)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = kms_export_dmabuf_sgt_fd(dev, sgt, size, fd, release_fn, release_priv, release_owner);
+	int result = dev && nv_rs_idle_not_back(dev->gpu_id) ? -EIO :
+		kms_export_dmabuf_sgt_fd(dev, sgt, size, fd, release_fn, release_priv, release_owner);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12222,7 +12230,8 @@ static void kms_awake_disown_memory(struct nv_rs_kms_device *dev, struct nv_rs_k
 static int kms_awake_map_bar1(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = kms_map_bar1(dev, mem);
+	int result = dev && nv_rs_idle_not_back(dev->gpu_id) ? -EIO :
+		kms_map_bar1(dev, mem);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12251,7 +12260,8 @@ static int kms_awake_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 		u32 connector_type, u32 sor_index, const struct nv_rs_kms_mode_timings *mode, u32 fb_format)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = kms_validate_mode(dev, dpy_id, connector_type, sor_index, mode, fb_format);
+	int result = dev && nv_rs_idle_not_back(dev->gpu_id) ? -EIO :
+		kms_validate_mode(dev, dpy_id, connector_type, sor_index, mode, fb_format);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12271,7 +12281,8 @@ static struct nv_rs_kms_semsurf *kms_awake_semsurf_create(struct nv_rs_kms_devic
 		u64 size)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	struct nv_rs_kms_semsurf *result = kms_semsurf_create(dev, size);
+	struct nv_rs_kms_semsurf *result = dev && nv_rs_idle_not_back(dev->gpu_id) ? NULL :
+		kms_semsurf_create(dev, size);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12281,7 +12292,8 @@ static struct nv_rs_kms_semsurf *kms_awake_semsurf_import(struct nv_rs_kms_devic
 		u32 rm_client, u32 rm_object, u64 size)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	struct nv_rs_kms_semsurf *result = kms_semsurf_import(dev, rm_client, rm_object, size);
+	struct nv_rs_kms_semsurf *result = dev && nv_rs_idle_not_back(dev->gpu_id) ? NULL :
+		kms_semsurf_import(dev, rm_client, rm_object, size);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12299,7 +12311,8 @@ static void kms_awake_semsurf_destroy(struct nv_rs_kms_device *dev,
 static int kms_awake_prepare_scanout(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = kms_prepare_scanout(dev, mem);
+	int result = dev && nv_rs_idle_not_back(dev->gpu_id) ? -EIO :
+		kms_prepare_scanout(dev, mem);
 
 	nv_rs_idle_put_all(awake);
 	return result;

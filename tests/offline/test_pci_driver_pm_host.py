@@ -1253,7 +1253,7 @@ bool nv_rs_ga10x_sleep_outgrown(u32 gpu_id) { (void)gpu_id; return M.sleep_outgr
 int param_get_int(char *buffer, const struct kernel_param *kp) { (void)buffer; (void)kp; return 0; }
 bool nv_rs_ga10x_sleep_end(u32 gpu_id) { (void)gpu_id; return M.sleep_end_ok; }
 /* idle_power.c, which tests/offline/test_idle_power.py tests */
-static struct { int entered, armed, disarmed, resumed, sleep_begin, sleep_end; unsigned int failed; bool sleeping, taken; } I;
+static struct { int entered, armed, disarmed, resumed, sleep_begin, sleep_end; unsigned int failed; bool sleeping, taken, back; } I;
 int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id) {
     (void)pdev; (void)owner; (void)gpu_id;
     I.armed++;
@@ -1261,7 +1261,7 @@ int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_
 }
 void nv_rs_idle_disarm(struct pci_dev *pdev) { (void)pdev; I.disarmed++; }
 bool nv_rs_idle_is_sleep(struct pci_dev *pdev) { (void)pdev; return I.sleeping; }
-void nv_rs_idle_resumed(struct pci_dev *pdev) { (void)pdev; I.resumed++; I.sleeping = false; I.failed = 0; }
+void nv_rs_idle_resumed(struct pci_dev *pdev, bool back) { (void)pdev; I.resumed++; I.back = back; I.sleeping = false; I.failed = 0; }
 void nv_rs_idle_entered(struct pci_dev *pdev) { (void)pdev; I.entered++; }
 bool nv_rs_idle_was_taken(struct pci_dev *pdev) { (void)pdev; return I.taken; }
 unsigned int nv_rs_idle_wake_failed(struct pci_dev *pdev) { (void)pdev; return ++I.failed; }
@@ -1430,7 +1430,13 @@ static void test_idle_sleep(void)
     /* The PM core calls it again only after a resume; a second save would be refused. */
     assert(pm->runtime_suspend(&pdev.dev) == -EBUSY && M.sleep_save_calls == 1);
     assert(pm->runtime_resume(&pdev.dev) == 0);
-    assert(M.sleep_restore_calls == 1 && M.sleep_restore_last_powered && I.resumed == 1 && !M.ga10x_asleep);
+    assert(M.sleep_restore_calls == 1 && M.sleep_restore_last_powered && I.resumed == 1 && I.back && !M.ga10x_asleep);
+    /* powered on, but the programs' channels do not come back */
+    I.sleeping = true;
+    assert(pm->runtime_suspend(&pdev.dev) == 0);
+    M.sleep_end_ok = false;
+    assert(pm->runtime_resume(&pdev.dev) == 0 && I.resumed == 2 && !I.back);
+    M.sleep_end_ok = true;
 
     /* Not saved: the GPU stays on, and the PM core may try again. */
     reset_mock();

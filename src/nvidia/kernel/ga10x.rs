@@ -7583,10 +7583,10 @@ pub extern "C" fn nv_rs_ga10x_gsp_alive(gpu_id: u32) -> bool {
 
 /// What of `gpu_id` itself keeps it from an idle sleep: bits of [`idle_blocker`](nv_rs_core::gpu::rtd3_pm::idle_blocker).
 /// The engines other than GR0 are not looked at: what they still run is stopped and goes on after the sleep, as in a
-/// system sleep.
+/// system sleep. `vram_limit` is the most used video memory in bytes that is saved for one, and 0 allows none.
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_idle_blockers(gpu_id: u32) -> u32 {
+pub extern "C" fn nv_rs_ga10x_idle_blockers(gpu_id: u32, vram_limit: u64) -> u32 {
     use nv_rs_core::gpu::rtd3_pm::idle_blocker;
     if !nv_rs_ga10x_sleep_supported(gpu_id) || !nv_rs_ga10x_gsp_alive(gpu_id) {
         return idle_blocker::UNSUPPORTED;
@@ -7595,7 +7595,10 @@ pub extern "C" fn nv_rs_ga10x_idle_blockers(gpu_id: u32) -> u32 {
     match get(gpu_id) {
         Some(g) if g.user_channels_off => idle_blocker::UNSUPPORTED,
         Some(g) if g.gr0_busy(&mut 0) => idle_blocker::ENGINE,
-        Some(_) => 0,
+        Some(g) => match crate::ga10x_scrub::sleep_copy::used_bytes(g) {
+            Some(used) if vram_limit != 0 && used <= vram_limit => 0,
+            _ => idle_blocker::VRAM,
+        },
         None => idle_blocker::UNSUPPORTED,
     }
 }
