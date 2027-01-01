@@ -42,6 +42,7 @@ struct delayed_work { struct work_struct work; };
 #define spin_lock_irqsave(lock, flags) do { (flags) = 0; assert(!*(lock)); *(lock) = true; } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { (void)(flags); assert(*(lock)); *(lock) = false; } while (0)
 #define msecs_to_jiffies(ms) (ms)
+#define jiffies_to_msecs(j) ((unsigned int)(j))
 #define atomic_read(x) (*(x))
 #define wait_event(q, condition) assert(condition)
 
