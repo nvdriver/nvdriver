@@ -402,6 +402,7 @@ struct pci_dev *vga_default_device(void);
 MOCK_PCI_H = """\
 #ifndef _MOCK_LINUX_PCI_H
 #define _MOCK_LINUX_PCI_H
+#include <linux/atomic.h>
 #include <linux/types.h>
 #include <linux/list.h>
 
@@ -456,6 +457,7 @@ struct device {
     u64 coherent_dma_mask;
     unsigned int max_seg_size;
     const struct bus_dma_region *dma_range_map;
+    struct { atomic_t usage_count; } power;
 };
 struct pci_driver { const char *name; };
 struct pci_host_bridge { bool preserve_config; };
