@@ -6250,9 +6250,25 @@ fn gp104_mclk_check_start(
         }
     }
     // SAFETY: called from the runtime worker with a valid `GpuLease` and no register lock held.
-    let mut guard = unsafe { lease.lock_register_io() }.ok()?;
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(guard) => guard,
+        Err(_) => {
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, u32::MAX) };
+            return None;
+        }
+    };
     // Other GP104 boards get one identity read and nothing else.
-    if guard.read(check::PCI_ID_MIRROR).ok()? != nv_rs_core::gpu::gp104_mclk::PCI_ID_TESLA_P4 {
+    let pci_id = match guard.read(check::PCI_ID_MIRROR) {
+        Ok(pci_id) => pci_id,
+        Err(_) => {
+            drop(guard);
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, u32::MAX) };
+            return None;
+        }
+    };
+    if pci_id != nv_rs_core::gpu::gp104_mclk::PCI_ID_TESLA_P4 {
         return None;
     }
     let snap = match check::Snapshot::read(&mut guard) {
