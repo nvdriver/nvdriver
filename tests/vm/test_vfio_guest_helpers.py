@@ -1266,6 +1266,49 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         self.assertTrue(vfio.suites_passed([{"passed": True}, {"passed": True}]))
         self.assertFalse(vfio.suites_passed([{"passed": None}]))
 
+    def test_suite_summaries_rebuild_a_line_cut_by_kernel_console_messages(self) -> None:
+        # Seen on a V100 guest (#4964 run): the UVM fault printk landed inside the JSON summary.
+        head = '{"passed":true,"multipage_ok":tr'
+        tail = 'ue,"multipage_pages":64,"rc_teardown":0}'
+        msg = "[   25.334974] nvidia_rs: UVM replayable fault batch serviced: raw=16 mapped=0 replays=1"
+        want = {"passed": True, "multipage_ok": True, "multipage_pages": 64, "rc_teardown": 0}
+        rejected: list = []
+        got = vfio.parse_suite_summaries(f"HWT a\r\n{head}{msg}\r\n{tail}\r\nHWT b\r\n", rejected=rejected)
+        self.assertEqual(got, [want])
+        self.assertEqual(rejected, [])
+        self.assertTrue(vfio.suites_passed(got))
+        # Several whole kernel lines between the two halves, and two cuts in one summary.
+        text = (head + msg + "\n[   25.4] second\n[   25.5] third\n" + 'ue,"multipage_pa' + msg + "\n"
+                + 'ges":64,"rc_teardown":0}\n{"passed": true}\n')
+        self.assertEqual(vfio.parse_suite_summaries(text), [want, {"passed": True}])
+        # A failing summary stays failing after it is rebuilt.
+        got_f = vfio.parse_suite_summaries('{"passed":fa' + msg + '\nlse,"x":1}\n')
+        self.assertEqual(got_f, [{"passed": False, "x": 1}])
+        self.assertFalse(vfio.suites_passed(got_f))
+
+    def test_suite_summaries_still_fail_closed_when_the_rebuilt_line_is_not_json(self) -> None:
+        msg = "[   25.334974] nvidia_rs: note"
+        for text in (
+            '{"passed":true,"a":tr' + msg + "\n",  # no continuation at all
+            '{"passed":true,"a":tr' + msg + "\nHWT next\n",  # the next line is not the rest
+            '{"passed":true,"a":tr' + msg + "\n" + msg + "\n",  # only kernel lines follow
+            '{"passed": true, "elapsed_ms": 1.0\n}\n',  # cut without a kernel message: not rebuilt
+        ):
+            with self.subTest(text=text[:50]):
+                rejected: list = []
+                got = vfio.parse_suite_summaries(text, rejected=rejected)
+                self.assertEqual(len(got), 1)
+                self.assertFalse(got[0]["passed"])
+                self.assertIn("truncated", got[0]["parse_error"])
+                self.assertEqual(rejected, [0])
+                self.assertFalse(vfio.suites_passed(got))
+        # A whole summary that merely contains a header-like string is left as it is.
+        line = '{"passed": false, "log": "[   1.000000] x"}'
+        self.assertEqual(vfio.parse_suite_summaries(line + '\n{"passed": true}\n'),
+                         [{"passed": False, "log": "[   1.000000] x"}, {"passed": True}])
+        # A rebuilt line must still be a suite summary (a `passed` key at the top).
+        self.assertEqual(vfio.parse_suite_summaries('{"other":tr' + msg + '\nue}\n'), [])
+
     def test_suite_summaries_fail_closed_on_deeply_nested_malformed_and_nan_json(self) -> None:
         bad_lines = [
             ("ValueError", '{"passed": false, "elapsed_ms": NaN}'),
