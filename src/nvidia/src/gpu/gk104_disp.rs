@@ -924,6 +924,9 @@ mod tests {
         fail_ctl_read_at: Option<usize>,
         /// Number of consecutive `AUX_CTL` reads to fail starting at `fail_ctl_read_at`.
         fail_ctl_read_len: usize,
+        /// Optional distinct status for reads after `fail_ctl_read_at` (to distinguish
+        /// transfer errors from cleanup errors).
+        fail_ctl_read_follow_status: Option<NvStatus>,
         /// Number of `AUX_CTL` reads after `OWN_REQUEST` before `OWN_REPLY` appears.
         grant_delay_reads: usize,
         grant_pending: usize,
@@ -963,6 +966,7 @@ mod tests {
                 ctl_reads: 0,
                 fail_ctl_read_at: None,
                 fail_ctl_read_len: 1,
+                fail_ctl_read_follow_status: None,
                 grant_delay_reads: 0,
                 grant_pending: 0,
                 withhold_grant: false,
@@ -997,6 +1001,11 @@ mod tests {
                         if (start..start.saturating_add(self.fail_ctl_read_len))
                             .contains(&self.ctl_reads)
                         {
+                            if self.ctl_reads > start {
+                                if let Some(err) = self.fail_ctl_read_follow_status {
+                                    return Err(err);
+                                }
+                            }
                             return Err(NvStatus(0x59));
                         }
                     }
@@ -1503,13 +1512,20 @@ mod tests {
         regs.fail_ctl_read_at = None;
         assert_eq!(aux_dpcd_read(&mut regs, 1, 0x0, &mut buf, |_| {}), Ok(4));
 
-        // Transfer error wins over exhausted release read retries.
+        // Transfer error wins over exhausted release read retries: fail read 4
+        // (transfer) with 0x59 and all 4 cleanup reads 5..=8 with 0x5a.
         let mut regs = MockGk104Aux::new(make_test_edid(false));
         regs.fail_ctl_read_at = Some(4);
-        regs.fail_ctl_read_len = 1 + GK104_AUX_RELEASE_READ_RETRIES;
+        regs.fail_ctl_read_len = 1 + (1 + GK104_AUX_RELEASE_READ_RETRIES);
+        regs.fail_ctl_read_follow_status = Some(NvStatus(0x5a));
         assert_eq!(
             aux_dpcd_read(&mut regs, 1, 0x0, &mut buf, |_| {}),
             Err(NvStatus(0x59))
+        );
+        assert_eq!(regs.ctl_reads, 8);
+        assert_eq!(
+            regs.ctl_read & GK104_AUX_CTL_IDLE_MASK,
+            GK104_AUX_CTL_OWN_REQUEST | GK104_AUX_CTL_OWN_REPLY
         );
     }
 }
