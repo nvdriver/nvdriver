@@ -2609,6 +2609,17 @@ Existing entries keep their original numbers.
   in `src/nvidia/kernel/rmapi_engine.rs`.
 - **Status:** open. The write was not run on a card.
 
+### SD-4994: PCIe AtomicOp requester is enabled during PCI open rather than gated on a peer-atomics request
+
+- **Stock:** 620.73.04 `nvidia.ko` does not call `pci_enable_atomic_ops_to_root()` unconditionally on every PCIe
+  device open; consumer PCIe P2P atomics are disabled by default.
+- **nvdriver:** `nv_rs_pci_open()` calls `pci_enable_atomic_ops_to_root(pdev, PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64)` on every PCIe GPU open (regardless of `force_p2p`), verifies endpoint 32/64-bit AtomicOp completer support in `PCI_EXP_DEVCAP2`, verifies intervening bridge `PCI_EXP_DEVCAP2_ATOMIC_ROUTE` and bridge/root-port `!PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK`, records root-port `PCI_EXP_DEVCAP2_ATOMIC_ROUTE`, logs and continues on refusal (leaving `nv_rs_pci_atomic_ops_enabled(pci) == false` even if firmware left `DevCtl2.ATOMIC_REQ` set), and `rmapi_node.c` forwards those per-device results so peer PTE atomics and NVML `ATOMICS_SUPPORTED` stay disabled unless `force_p2p=0x211` is set, both peers passed `nv_rs_pci_open()`, and cross-root-port pairs also advertise `PCI_EXP_DEVCAP2_ATOMIC_ROUTE` on both root ports.
+- **Why:** enabling the requester at PCI probe lets `force_p2p=0x211` use real hardware PCIe AtomicOps on capable root ports while keeping ordinary PCI open successful and keeping atomics off on incapable slots (such as a chipset-attached GPU).
+- **Stock's likely reason:** guess: stock validates AtomicOp topology through its own platform whitelist / RM P2P initialization rather than unconditionally setting `DevCtl2.ATOMIC_REQ` at probe.
+- **Suspect it when:** a PCIe GPU on an AtomicOp-capable root port has `DevCtl2.ATOMIC_REQ` set after `nvidia_rs` probe even with default `force_p2p=0x11`, or a device/switch quirk misbehaves when `ATOMIC_REQ` is enabled despite no peer atomic traffic.
+- **Code:** `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_open`, `nv_rs_pci_atomic_ops_enabled`, `nv_rs_pci_atomic_ops_root_route`, comment `stock divergence SD-4994`), `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_node_gpu_add_owned`), `src/nvidia/src/rmapi/system.rs` (`pcie_p2p_atomics_allowed_pair`).
+- **Status:** open.
+
 ## NVLink
 
 ### SD-5180: GV100 runtime GPC MMU mirroring checks the GR reset bit
@@ -5100,11 +5111,14 @@ Existing entries keep their original numbers.
 - **nvdriver:** legacy Maxwell/Pascal runtime activation (`runtime_engines=1`) decodes VBIOS Power Topology Table 1.0 or
   2.0 (`BIT 'P'` v2 slot `0x3c`) into `VBIOS_PWR_TOPOLOGY` and answers `0x2080a612` from that live table
   (`pmgr_pwr_monitor_info_for_gpu` -> `pmgr_pwr_monitor_info_with_topology`). `0x2080a613` answers with the same
-  channels (`pmgr_pwr_monitor_status_for_gpu`): the power channel has the live power and energy. When the CPU reads the
-  INA3221, `VbiosPowerTopology::channel_power_mw` makes the power of the board and of the other channels from its
-  inputs, as stock does. It knows sensor rows and sums of them in a table 1.0, without a correction of the current. With
-  a table 2.0, or any other row in the board's channel, the power is the plain sum of the inputs, as it is when the PMU
-  reads the sensor, and a channel that it cannot make is 0. NVML asks for the mask of `0x2080a612` and reads the channel
+  channels (`pmgr_pwr_monitor_status_for_gpu`): the power channel has the live power and energy. When the CPU or the
+  GP104/GP106 LS PMU reads the INA3221 (both give each input's power, current and bus voltage),
+  `VbiosPowerTopology::channel_power_mw` makes the power of the board and of the other channels from its inputs, as
+  stock does. It knows sensor rows and sums of them with mode 0: in a table 1.0 the slope and offset act on the power,
+  in a table 2.0 on the current, and the power is then the voltage times that current. With any other row in the board's
+  channel, or without a value that a row needs, the power is the plain sum of the inputs, and a channel that it cannot
+  make is 0. The records of `0x2080a613` have no current and no voltage. The 2.0 arithmetic is checked offline only,
+  not run on hardware. NVML asks for the mask of `0x2080a612` and reads the channel
   that its byte `+0x10` names, so both replies must come from one table. A Tesla P100 PCIe 16 GB (`10de:15f8`) without a
   live table (pre-activation, pool exhaustion, or absent/unreadable/unmodelled VBIOS table) gets
   `pmgr_pwr_monitor_info_gp100`: mask `0xcff` (channels 0..7, 10 and 11) and channel 0 selection, with the remaining
@@ -5123,8 +5137,8 @@ Existing entries keep their original numbers.
   the fallback, or pre-activation falls back before the table is published.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_monitor_info`, `pmgr_pwr_monitor_info_gp100`,
   `pmgr_pwr_monitor_info_with_topology`, `pmgr_pwr_monitor_info_for_gpu`, `pmgr_pwr_monitor_status_for_gpu`,
-  `try_read_prom_vbios_power_topology_into`, `VbiosPowerTopology::channel_power_mw`, `BoardPower::from_inputs`),
-  `src/nvidia/kernel/adapter_start.rs` (`poll_cpu_board_power`), `src/nvidia/src/rmapi/gpu.rs`
+  `try_read_prom_vbios_power_topology_into`, `VbiosPowerTopology::channel_power_mw`, `BoardPower::from_reading`),
+  `src/nvidia/kernel/adapter_start.rs` (`poll_and_publish_board_power`, `board_power`), `src/nvidia/src/rmapi/gpu.rs`
   (`is_gp100_recorded_board`), `src/nvidia/kernel/rmapi_node.rs` (`VBIOS_PWR_TOPOLOGY`).
 - **Status:** partially closed — legacy Maxwell/Pascal runtime activation with a Power Topology Table 1.0 or 2.0
   publishes VBIOS channels, and the recorded Tesla P100 PCIe 16 GB fallback now lists the stock ten-channel mask
@@ -7081,9 +7095,19 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/gp106_sec2_tlb.rs` (`wait`, `framebuffer_flush`, comment `stock divergence SD-5341`).
 - **Status:** open.
 
+### SD-5326: `nvdec_hs_run` fails closed on PRI-fault or bus-loss words in control, VPR, fuse, and `PMC_ENABLE` reads
+
+- **Stock:** In 580.178.04 `nvdec_hs_run` (`vpr_index`, MemorySystem+ca8/+cb0 `_nv045506rm`/`_nv045392rm` `range_8be0`, `_nv043619rm` `mc_reset` and `reset_phase_with`, `_nv028445rm` `direct_load`, MemorySystem+dc8 `_nv044493rm`, `_nv018167rm`, and `_nv016965rm` in `run`), BAR0 reads of `VPR_INDEX`, `REG_1180FC`, `REG_1180F4`, `PMC_ENABLE`, `BASE2_24`, `REG_21644`, and `REG_10AC08` are consumed as read without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words.
+- **nvdriver:** Those reads go through `bar0_poll::read32_checked` and fail closed with `Error::Provider(INVALID_STATE)` (`0x40`) when a PRI-fault or bus-loss word is returned. Because `reset_phase_with` is shared, its `PMC_ENABLE` check also applies to the SEC2 callers in `acr_load.rs` and `falcon_ls_start.rs`.
+- **Why:** A PRI fault or bus loss must abort the scrub predicate, HS launch, or Falcon reset rather than selecting a debug fuse/bundle, miscomputing the VPR range, or writing a faulted word back into `PMC_ENABLE` or `BASE2_24`.
+- **Stock's likely reason:** Guess: stock assumes the BAR0 register aperture is healthy during NVDEC/SEC2 bring-up and treats these registers as plain scalar words.
+- **Suspect it when:** `scrub_predicate`, `direct_load`, `run`, `mc_reset`, or `reset_phase_with` (including SEC2 callers in `acr_load.rs` and `falcon_ls_start.rs`) returns `Error::Provider(NV_ERR_INVALID_STATE)` (`0x40`).
+- **Code:** `src/nvidia/src/gpu/nvdec_hs_run.rs` (`vpr_index`, `range_8be0`, `mc_reset`, `reset_phase_with`, `direct_load`, `run`, comment `stock divergence SD-5326`); shared `reset_phase_with` callers in `src/nvidia/src/gpu/acr_load.rs` and `src/nvidia/src/gpu/falcon_ls_start.rs`.
+- **Status:** open.
+
 ## Kepler GK104 offline PFIFO / RAMFC helpers
 
-### SD-5358: `gk104_fifo::translate_ramfc_write` leaves RAMFC `0xac` and `0xb8` unset and forces `0xe4` unprivileged
+### SD-5358: `gk104_fifo::translate_ramfc_write` clears `0xac`, omits `nouveau`'s extra `0xb8` write, and forces `0xe4` unprivileged
 
 - **Stock:** Unverified in full for all GK104 channel types here. The existing 470.256.02-derived offline builder in `src/nvidia/src/fifo/kepler_ramfc.rs` (tested on GK107 copy-engine channels) does not store `0xac` or `0xb8` (leaving both `0`), whereas MIT-licensed `nouveau` (`nvkm/engine/fifo/gk104.c`) writes `0xac = 0x1f` and `0xb8 = 0xf800_0000`. At offset `0xe4`, both `nouveau` and `kepler_ramfc.rs` encode `0x20` (`privileged << 5`) for privileged channels and `0` for unprivileged channels.
 - **nvdriver:** `gk104_fifo::translate_ramfc_write` (offline and uncalled today):
@@ -7091,7 +7115,7 @@ Existing entries keep their original numbers.
   - At `0x94`: emits `extra: Some((0x9c, 0x0000_0100))` and omits `nouveau`'s `0xb8 = 0xf800_0000` write (unverified departure from `nouveau` for general GK104 channels until closed-driver REA covers them).
   - At `0xe4`: **intentional privilege policy** — always forces `0` (unprivileged) rather than propagating `0x20`, so root-launched user CUDA channels never receive hardware privilege. This policy choice is deliberate and does not depend on further REA.
 - **Why:** Avoids carrying `nouveau`-only `0xac`/`0xb8` writes that conflict with `fifo::kepler_ramfc`'s current 470-derived builder, and enforces least-privilege channel setup at `0xe4`.
-- **Stock's likely reason:** `nouveau` initializes `0xac` and `0xb8` for its channel engine setup; stock `470.256.02` sets `0xe4 = 0x20` only for privileged kernel channels.
+- **Stock's likely reason:** Guess: `nouveau` initializes `0xac` and `0xb8` for its channel engine setup, and stock `470.256.02` sets `0xe4 = 0x20` only for privileged kernel channels (`kepler_ramfc.rs` models the `privileged` bit as a boolean without establishing a kernel-only restriction).
 - **Suspect it when:** A GK104 graphics/compute channel faults or mis-schedules after `translate_ramfc_write` is wired in and expects non-zero RAMFC `0xac` or `0xb8`, or when a kernel-internal privileged channel genuinely requires `0xe4 = 0x20`.
 - **Code:** `src/nvidia/src/gpu/gk104_fifo.rs` (`translate_ramfc_write`, comment `stock divergence SD-5358`).
 - **Status:** open.
