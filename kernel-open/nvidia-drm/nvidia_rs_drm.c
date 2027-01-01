@@ -8294,5 +8294,5 @@ static void __exit nv_rs_drm_exit(void)
 
 module_init(nv_rs_drm_init);
 module_exit(nv_rs_drm_exit);
-MODULE_LICENSE("Dual MIT/GPL");
+MODULE_LICENSE("LicenseRef-MITNC-1.1");
 MODULE_DESCRIPTION("nvdriver standalone DRM Atomic KMS/GEM/PRIME/Syncobj/Explicit-Sync module");

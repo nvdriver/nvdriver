@@ -17,6 +17,8 @@
 #include "entry_gate.h"
 #include "gsp_log_adapter.h"
 
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_DEBUGFS)
+
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
 extern ssize_t nv_rs_ga10x_gsp_log_read(u32 gpu_id, u64 off, u8 *dst, size_t len, u32 *layout);
@@ -162,3 +164,17 @@ void nv_rs_gsp_log_unregister(struct pci_dev *pdev)
 	}
 	mutex_unlock(&nv_rs_gsp_log_lock);
 }
+#else
+/* debugfs_create_dir/file/lookup/remove are EXPORT_SYMBOL_GPL; build with -DNV_RS_GPL_DEBUGFS=1
+ * (and a GPL-compatible MODULE_LICENSE) to enable /sys/kernel/debug/nvidia_rs/. */
+void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id)
+{
+	(void)pdev;
+	(void)gpu_id;
+}
+
+void nv_rs_gsp_log_unregister(struct pci_dev *pdev)
+{
+	(void)pdev;
+}
+#endif

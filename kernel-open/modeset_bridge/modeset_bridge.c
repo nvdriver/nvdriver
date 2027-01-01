@@ -207,6 +207,6 @@ static void __exit nv_rs_modeset_bridge_exit(void)
 module_init(nv_rs_modeset_bridge_init);
 module_exit(nv_rs_modeset_bridge_exit);
 
-MODULE_LICENSE("Dual MIT/GPL");
+MODULE_LICENSE("LicenseRef-MITNC-1.1");
 MODULE_VERSION(NV_RS_MODESET_RELEASE);
 MODULE_DESCRIPTION("Clean-room Rust nvidia_rs RM<->Modeset symbol bridge for stock nvidia-modeset.ko");

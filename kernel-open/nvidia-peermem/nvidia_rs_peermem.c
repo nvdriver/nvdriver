@@ -50,5 +50,5 @@ static void __exit nv_rs_peermem_exit(void)
 
 module_init(nv_rs_peermem_init);
 module_exit(nv_rs_peermem_exit);
-MODULE_LICENSE("Dual MIT/GPL");
+MODULE_LICENSE("LicenseRef-MITNC-1.1");
 MODULE_DESCRIPTION("nvdriver GPUDirect RDMA peermem compatibility module");

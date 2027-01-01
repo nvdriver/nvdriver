@@ -2063,8 +2063,13 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     atomic_read(&owner->runtime_gr_reset_state) == 1 || \
     READ_ONCE(owner->runtime_hshub_pending_seq) != READ_ONCE(owner->runtime_hshub_done_seq))
     if (owner->runtime_idle_poll)
+#ifdef KBUILD_MODNAME
+        /* Non-GPL: __wait_event_hrtimeout uses EXPORT_SYMBOL_GPL hrtimer_init_sleeper. */
+        wait_event_idle_timeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(), 1);
+#else
         __wait_event_hrtimeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(),
                                ns_to_ktime(NV_RS_RUNTIME_IDLE_POLL_NS), TASK_IDLE);
+#endif
     else
         wait_event_idle_timeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(),
                                 msecs_to_jiffies(owner->runtime_short_wait ?
@@ -2829,7 +2834,11 @@ bool nv_rs_gpu_owner_aer_quarantine_diagnostic(struct nv_rs_gpu_owner *owner,
     if (!owner->aer_quarantine_queued) {
         owner->aer_quarantine_queued = true;
         reinit_completion(&owner->aer_quarantine_done);
+#ifdef KBUILD_MODNAME
+        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &owner->aer_quarantine_work);
+#else
         queue_work(NV_RS_SYSTEM_DFL_WQ, &owner->aer_quarantine_work);
+#endif
     }
     now = jiffies;
     if (!time_before(now, deadline))
@@ -3285,7 +3294,11 @@ void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner)
         misc_deregister(&owner->open_device);
         owner->open_registered = false;
     }
+#ifdef KBUILD_MODNAME
+    flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ);
+#else
     flush_work(&owner->aer_quarantine_work);
+#endif
 }
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
