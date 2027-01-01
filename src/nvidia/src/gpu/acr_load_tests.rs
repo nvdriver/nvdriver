@@ -704,6 +704,33 @@ fn registered_size_and_single_region() {
 }
 
 #[test]
+fn acr_dmem_uses_extended_boundary_and_checks_every_protected_word() {
+    let falcon = gv100_sec2(BOOT0);
+    let mut io = Model {
+        reads: BTreeMap::from([
+            (falcon.base + 0x268, vec![1]),
+            (falcon.base + 0x1c0, vec![0]),
+        ]),
+        ..Model::default()
+    };
+    assert_eq!(
+        dmem(&mut io, &falcon, 0x100, &[1, 2, 3, 4, 5, 6, 7, 8]),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(
+        io.trace,
+        [
+            "r:87268:1",
+            "w:871c0:11000100",
+            "w:871c4:4030201",
+            "r:871c0:0",
+            "w:871c4:8070605",
+            "r:871c0:0",
+        ]
+    );
+}
+
+#[test]
 fn store_guard() {
     let reads = "12006c=10 100cd4=7fde802,7fdf403,1ffffe04,5";
     let inputs = |store| AfterInputs {
@@ -1209,4 +1236,116 @@ fn gather_copy_engine_branch_matches_nv016753rm() {
     io.ce_status = Some(NvStatus(0x56));
     let st_err = gather(&mut io, &regions, props, &mut desc, &mut shadow_buf).unwrap();
     assert_eq!(st_err, NvStatus(0x56));
+}
+
+#[test]
+fn mc_gate_and_prepare_image_fail_closed_on_pri_faults_and_bus_loss() {
+    for bad in [0xbadf_5070, u32::MAX] {
+        let mut io = model("fail=", &format!("{PMC_DEVICE:x}={bad:x}"), "", &[]);
+        assert_eq!(
+            mc_gate(&mut io, false),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(io.trace.iter().all(|entry| !entry.starts_with("w:")));
+    }
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = model(
+            "fail=",
+            &format!("{PMC_DEVICE:x}=70 {PMC_20C:x}={bad:x}"),
+            "",
+            &[],
+        );
+        assert_eq!(
+            mc_gate(&mut io, false),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(io.trace.iter().all(|entry| !entry.starts_with("w:")));
+    }
+    let mut bytes = vec![0u8; 48 + 64];
+    bytes[..8].copy_from_slice(&crate::gpu::firmware_pack::MAGIC);
+    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
+    bytes[48..52].copy_from_slice(&1u32.to_le_bytes());
+    let end = bytes.len() as u32;
+    bytes[48 + 24..48 + 28].copy_from_slice(&end.to_le_bytes());
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; 0x2_0000];
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = model("fail=", &format!("{:x}={bad:x}", flcn::REG_10AC08), "", &[]);
+        assert_eq!(
+            prepare_image(&mut io, &pack, &mut workspace, &mut scratch).err(),
+            Some(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+    }
+}
+
+#[test]
+fn write_region_image_ends_transfer_on_pri_fault_and_preserves_error() {
+    let mut clients = [None; wpr_blob::MAX_CLIENTS];
+    clients[0] = Some(wpr_blob::Placed {
+        falcon_id: wpr_blob::FALCON_PMU,
+        image_bytes: 4,
+        boot_descriptor: false,
+        placement: crate::gpu::lsf_entry::Placement {
+            lsb_offset: 0x20,
+            image_offset: 0x120,
+            bootloader_data_offset: 0,
+            next_offset: 0x124,
+            span_bytes: 4,
+        },
+    });
+    let composed = Composed {
+        total_bytes: 0x1000,
+        request: crate::gpu::lsf_entry::AllocationRequest {
+            logical_bytes: 0x1000,
+            allocation_bytes: 0x1000,
+            alignment: 0x1000,
+            attributes: [0, 0],
+        },
+        count: 1,
+        clients,
+    };
+    let image = vec![0u8; 0x1000];
+    let hwcfg_reg = PMU_BASE + HWCFG;
+    for (fault_reg, reads) in [
+        (
+            flcn::REG_10AC08,
+            format!(
+                "{:x}=badf5000 {hwcfg_reg:x}={:x}",
+                flcn::REG_10AC08,
+                TRACED.pmu_hwcfg
+            ),
+        ),
+        (
+            hwcfg_reg,
+            format!(
+                "{:x}={:x} {hwcfg_reg:x}=badf5000",
+                flcn::REG_10AC08,
+                TRACED.pmu_debug_word
+            ),
+        ),
+        (
+            flcn::REG_10AC08,
+            format!(
+                "{:x}=ffffffff {hwcfg_reg:x}={:x}",
+                flcn::REG_10AC08,
+                TRACED.pmu_hwcfg
+            ),
+        ),
+    ] {
+        let mut io = model("fail=", &reads, "", &[]);
+        let region = io.add(0x1000, Some(TRACED.region_base));
+        let expected_end = format!("U:{:x}:{TRANSFER_FLAGS:x}", TRACED.region_base);
+        assert_eq!(
+            write_region_image(&mut io, region, &image, &composed, &TRACED),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE)),
+            "fault_reg={fault_reg:#x}"
+        );
+        assert!(
+            io.trace.iter().any(|entry| entry == &expected_end),
+            "missing transfer_end entry {expected_end:?} in {:?}",
+            io.trace
+        );
+    }
 }

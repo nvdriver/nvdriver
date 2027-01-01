@@ -65,9 +65,9 @@ run_skip77_step() {
     esac
     return 0
 }
-# A heuristic check: PASS when its last output line contains CLEAN, WARN otherwise, both with that line. Never fails the run.
+# A heuristic check: PASS on successful exit with CLEAN in the last line, WARN otherwise. Never fails the run.
 run_warn_step() {
-    local n=$1 clean=$2 last
+    local n=$1 clean=$2 last status
     shift 2
     # the log of an earlier run must not stand in for this one's; `true`, because a failed redirection of `:` ends dash
     if ! true 2>/dev/null >"$LOGS/$n.log"; then
@@ -75,7 +75,12 @@ run_warn_step() {
         return 0
     fi
     "$@" >"$LOGS/$n.log" 2>&1
+    status=$?
     last=$(tail -n 1 "$LOGS/$n.log")
+    if [ "$status" -ne 0 ]; then
+        echo "WARN $n: exited with status $status (see $LOGS/$n.log)"
+        return 0
+    fi
     case $last in
         *"$clean"*) echo "PASS $n: $last" ;;
         *) echo "WARN $n: ${last:-no output} (see $LOGS/$n.log)" ;;
@@ -337,6 +342,7 @@ step gsp_radix3_adapter python3 tests/offline/test_gsp_radix3_adapter.py
 step sleep_buffer_adapter python3 tests/offline/test_sleep_buffer.py
 step nano_timer_adapter python3 tests/offline/test_nano_timer_adapter.py
 step sriov_reveal_adapter python3 tests/offline/test_sriov_reveal.py
+step rmapi_hold_out python3 tests/offline/test_rmapi_hold_out.py
 step thread_state_adapter python3 tests/offline/test_thread_state_adapter.py
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 secs=15 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
@@ -348,6 +354,7 @@ needs=kernel_rlibs secs=7 step test_capture_verdict_tools python3 tests/offline/
 step desktop_output_route python3 tests/vm/test_desktop_output_route.py
 step connector_edid python3 tests/vm/test_connector_edid.py
 step drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
+step drm_prime_after_removal python3 tests/vm/test_drm_prime_after_removal.py
 step nvkms_boot_displays python3 tests/vm/test_nvkms_boot_displays.py
 step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
@@ -382,6 +389,7 @@ step check_silent_errors python3 tests/silent-errors/test_check_silent_errors.py
 secs=8 warn_step silent_errors "; 0 fatal" python3 tools/check_silent_errors.py --warn-only
 step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
 step test_drm_bar1_wc python3 tests/modeset/test_drm_bar1_wc.py
+step test_bar1_saved_state python3 tests/offline/test_bar1_saved_state.py
 needs=kernel_rlibs cpus=2 gib=2 secs=70 step modules make modules
 needs=kernel_rlibs gib=2 secs=40 step audit make -C src/nvidia audit-codegen
 needs=audit step native_codegen python3 tools/check_native_codegen.py

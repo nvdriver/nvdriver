@@ -16,7 +16,7 @@ const PSTATE_CLOCKS: usize = super::gp100_clock_tables::DOMAIN_COUNT;
 const PSTATE_BYTES: usize = 3 + PSTATE_CLOCKS * 6;
 const BASE_CLOCK_BYTES: usize = 1 + 4 * 10;
 const MAX_BASE_CLOCKS: usize = 16;
-const MAX_VARIABLES: usize = 16;
+pub const MAX_VARIABLES: usize = 16;
 const MAX_EQUATIONS: usize = 255;
 const VARIABLE_BYTES: usize = 0x19;
 const EQUATION_BYTES: usize = 0x18;
@@ -31,6 +31,20 @@ pub struct ClockBounds {
     pub nominal_mhz: u16,
     pub min_mhz: u16,
     pub max_mhz: u16,
+}
+
+impl ClockBounds {
+    pub(crate) const fn from_pstate_words(nominal: u16, range: u32) -> Self {
+        Self {
+            nominal_mhz: Self::pstate_mhz(nominal),
+            min_mhz: Self::pstate_mhz(range as u16),
+            max_mhz: Self::pstate_mhz((range >> 14) as u16),
+        }
+    }
+
+    pub(crate) const fn pstate_mhz(word: u16) -> u16 {
+        word & 0x3fff
+    }
 }
 
 /// A P-state 5.x entry; clock bounds follow the clocks-table domain order.
@@ -78,11 +92,7 @@ impl Pstates {
                 let at = 3 + domain * 6;
                 let param0 = u16_at(record, at);
                 let param1 = u32_at(record, at + 2);
-                *bounds = ClockBounds {
-                    nominal_mhz: param0 & 0x3fff,
-                    min_mhz: (param1 & 0x3fff) as u16,
-                    max_mhz: ((param1 >> 14) & 0x3fff) as u16,
-                };
+                *bounds = ClockBounds::from_pstate_words(param0, param1);
                 if param0 >> 14 != 0
                     || param1 >> 28 != 0
                     || bounds.min_mhz > bounds.nominal_mhz
