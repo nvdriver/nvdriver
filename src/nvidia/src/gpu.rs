@@ -95,6 +95,7 @@ pub mod gddr5x_timings;
 pub mod gk104_disp;
 pub mod gk104_disp_channel;
 pub mod gk104_disp_memory;
+pub mod gk104_disp_modeset;
 pub mod gk104_disp_super;
 pub mod gk104_evo917d;
 pub mod gk104_gr;
