@@ -595,8 +595,9 @@ def bindable_members(bdf: str, members: Sequence[str]) -> List[str]:
 
 def released_group_member(bdf: str, *, sys_root: Path = Path("/sys")) -> bool:
     """Whether another member of the GPU's IOMMU group is out of the host's hands, by the kernel's own rule for a
-    viable VFIO group: no driver, a VFIO PCI driver from `ALLOWED_VFIO_DRIVERS`, `pci-stub`, or a PCI bridge on
-    `pcieport`. False when unreadable."""
+    viable VFIO group: no driver, `vfio-pci`, `pci-stub`, or a PCI bridge on `pcieport`. False when unreadable.
+    `nvidia_rs_vfio_pci` does not count: its probe binds only SR-IOV VFs in their own IOMMU group (-EBUSY
+    otherwise), so a device on it is never a neighbour in a shared group."""
     device = sys_root / "bus/pci/devices" / bdf
     if not device.exists():
         return False
@@ -611,7 +612,7 @@ def released_group_member(bdf: str, *, sys_root: Path = Path("/sys")) -> bool:
         return False
     if driver == "pcieport":
         return (pci_class(bdf, sys_root=sys_root) or 0) >> 8 == PCI_CLASS_BRIDGE_PCI_TO_PCI
-    return driver in ("pci-stub", *ALLOWED_VFIO_DRIVERS)
+    return driver in ("pci-stub", DEFAULT_VFIO_DRIVER)
 
 
 def validate_iommu_group(
@@ -3893,7 +3894,7 @@ def run_self_check() -> int:
 
         for dev in group[:2]:
             _drive(dev, "pcieport")
-        for driver, want in (("vfio-pci", True), ("pci-stub", True), ("nvidia_rs_vfio_pci", True), ("", True), ("nvidia", False), ("pcieport", False)):
+        for driver, want in (("vfio-pci", True), ("pci-stub", True), ("nvidia_rs_vfio_pci", False), ("", True), ("nvidia", False), ("pcieport", False)):
             _drive("0000:0b:00.0", driver)
             _check(_accepts(True) is want, f"--shared-group with a neighbour on {driver or 'no driver'}: {want}")
             _check(not _accepts(False), "without --shared-group a neighbour GPU is always refused")
@@ -4144,9 +4145,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         "the image goes in as -fw_cfg data and a generated SSDT attaches _ROM (implies rombar=0, never romfile=)",
     )
     ap.add_argument("--shared-group", action="store_true",
-                    help="accept a GPU whose IOMMU group has other devices, when each has no driver, a VFIO PCI driver "
-                    "from the allowlist (ALLOWED_VFIO_DRIVERS), pci-stub, or is a bridge on pcieport (a GPU behind a "
-                    "PCIe switch). Release them first; this tool does not")
+                    help="accept a GPU whose IOMMU group has other devices, when each has no driver, vfio-pci, "
+                    "pci-stub, or is a bridge on pcieport (a GPU behind a PCIe switch). Release them first; this "
+                    "tool does not. Not supported with --vfio-driver nvidia_rs_vfio_pci, which binds only VFs in "
+                    "their own IOMMU group")
     ap.add_argument("--pass-audio", action="store_true", help="Also pass through each GPU's validated NVIDIA HD Audio (.1) PCI sibling as multifunction")
     ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
     ap.add_argument(
@@ -4200,6 +4202,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         ap.error(str(exc))
     try:
         args.vfio_driver = validate_vfio_driver(args.vfio_driver)
+        if args.shared_group and args.vfio_driver == "nvidia_rs_vfio_pci":
+            raise ValueError("--shared-group is not supported with --vfio-driver nvidia_rs_vfio_pci: that driver binds "
+                             "only SR-IOV VFs in their own IOMMU group and refuses a shared one (-EBUSY)")
         if args.machine_uuid is not None:
             args.machine_uuid = validate_machine_uuid(args.machine_uuid)
     except ValueError as exc:
