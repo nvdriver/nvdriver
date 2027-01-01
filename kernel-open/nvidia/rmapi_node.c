@@ -1151,6 +1151,7 @@ struct nv_rs_rmapi_gpu_node {
     char bdf[32];
     bool live;
     bool gsp_rm_gpu;
+    bool client_vram_snapshot_gpu;
     bool wb_ho_tracked;
     bool pascal_userd_gpu;
     bool userd_runtime_live;
@@ -1834,6 +1835,7 @@ int nv_rs_chrdev_add(struct cdev *cdev, const struct file_operations *fops, dev_
 }
 
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
+extern bool nv_rs_gpu_uses_client_vram_snapshot(u32 boot0, u16 vendor, u16 device);
 
 #ifdef CONFIG_PROC_FS
 #ifdef LINUX_COMPILER
@@ -2342,7 +2344,11 @@ static int nv_rs_proc_gpu_memory_emit(struct seq_file *m, const struct nv_rs_mem
     return 0;
 }
 
-/* The GSP report excludes the reader's own memory from Movable. */
+/* Qualified PCIe GV100 boards use the lock-free snapshot path exclusively (SD-243);
+ * the allowlist lives in Rust (`nv_rs_gpu_uses_client_vram_snapshot`). */
+
+/* The GSP report excludes the reader's own memory from Movable. Stock divergence SD-243:
+ * non-GV100 pre-GSP GPUs fall back to the locked legacy heap report in Rust. */
 static int nv_rs_proc_gpu_memory_show(struct seq_file *m, void *v)
 {
     struct nv_rs_rmapi_gpu_node *node = m->private;
@@ -17553,6 +17559,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
                                 (desc->boot0 >> 20 & 0x1ff) == 0x136 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x137;
         added_gsp_gpu = nv_rs_wb_ho_track_gpu_node_locked(node, desc->boot0);
+        node->client_vram_snapshot_gpu =
+            nv_rs_gpu_uses_client_vram_snapshot(desc->boot0, desc->vendor, desc->device);
         node->userd_runtime_live = false;
         node->userd_runtime_quiescing = false;
         node->userd_pm_lost = false;
@@ -17588,6 +17596,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->live = false;
         dropped_wb_ho = nv_rs_wb_ho_take_gpu_node_locked(node, &dropped_gsp_gpu);
+        node->client_vram_snapshot_gpu = false;
         node->userd_runtime_live = false;
         node->userd_runtime_quiescing = false;
         node->dyn_bar1_runtime_live = false;
@@ -17642,8 +17651,9 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
             proc_create_single_data("power", 0444, node->proc_dir,
                                     nv_rs_proc_gpu_power_show, node);
             proc_create_single_data("memory", 0444, node->proc_dir,
-                                    node->gsp_rm_gpu ? nv_rs_proc_gpu_memory_show
-                                                     : nv_rs_proc_gpu_client_vram_show, node);
+                                    node->client_vram_snapshot_gpu ? nv_rs_proc_gpu_client_vram_show
+                                                                   : nv_rs_proc_gpu_memory_show,
+                                    node);
             proc_create_single_data("registry", 0444, node->proc_dir,
                                     nv_rs_proc_gpu_registry_show, node);
         }
@@ -17947,6 +17957,7 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
         nv_rs_rmapi_gpu_nodes[minor].bar1_sample_ticket = 0;
         dropped_wb_ho = nv_rs_wb_ho_take_gpu_node_locked(&nv_rs_rmapi_gpu_nodes[minor],
                                                          &dropped_gsp_gpu);
+        nv_rs_rmapi_gpu_nodes[minor].client_vram_snapshot_gpu = false;
         nv_rs_rmapi_gpu_nodes[minor].userd_runtime_live = false;
         nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_runtime_live = false;
         nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_configured = false;

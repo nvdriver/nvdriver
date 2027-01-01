@@ -39,7 +39,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_client_vram_snapshot *snapshot;
 };
 struct nv_rs_rmapi_gpu_node {
-    bool live, gsp_rm_gpu;
+    bool live, gsp_rm_gpu, client_vram_snapshot_gpu;
     u32 gpu_id;
     struct nv_rs_gpu_owner *owner;
     struct proc_dir_entry *proc_dir;
@@ -99,8 +99,11 @@ static void register_gpu(struct nv_rs_rmapi_gpu_node *node, struct proc_dir_entr
 }
 int main(int argc, char **argv)
 {
-    bool pre_gsp = strcmp(argv[1], "pre-gsp") == 0;
+    bool is_gsp = strcmp(argv[1], "gsp") == 0;
+    bool is_gv100_snapshot = strcmp(argv[1], "pre-gsp-gv100") == 0;
+    bool is_legacy = strcmp(argv[1], "pre-gsp-legacy") == 0;
     const char *phase = argv[2];
+    assert(is_gsp || is_gv100_snapshot || is_legacy);
     struct nv_rs_client_vram_snapshot snapshot = {
         .revision = 2, .effective_total = 32ull << 30, .heap_total = 30ull << 30,
         .heap_free = 30ull << 30, .largest_free = 30ull << 30,
@@ -108,7 +111,8 @@ int main(int argc, char **argv)
     struct nv_rs_gpu_owner owner = { .snapshot = &snapshot };
     struct nv_rs_rmapi_gpu_node node = {
         .live = strcmp(phase, "gone") != 0,
-        .gsp_rm_gpu = !pre_gsp,
+        .gsp_rm_gpu = is_gsp,
+        .client_vram_snapshot_gpu = is_gv100_snapshot,
         .gpu_id = 0x100,
         .owner = strcmp(phase, "no-owner") == 0 ? NULL : &owner,
     };
@@ -121,8 +125,8 @@ int main(int argc, char **argv)
         assert(!node.proc_dir && !memory_show);
         return 0;
     }
-    assert(memory_show == (pre_gsp ? nv_rs_proc_gpu_client_vram_show : nv_rs_proc_gpu_memory_show));
-    if (!pre_gsp && strcmp(phase, "refused") != 0)
+    assert(memory_show == (is_gv100_snapshot ? nv_rs_proc_gpu_client_vram_show : nv_rs_proc_gpu_memory_show));
+    if (is_gsp && strcmp(phase, "refused") != 0)
         given = (struct nv_rs_memory_report){ 8ull << 30, 3ull << 30, 1ull << 30,
             strcmp(phase, "off") != 0 ? 1ull << 30 : 0, { 5ull << 20, 1ull << 20, [11] = 7ull << 20 },
             strcmp(phase, "busy") != 0 };
@@ -132,6 +136,8 @@ int main(int argc, char **argv)
     }
     if (strcmp(phase, "absent") == 0)
         owner.error = -ENODATA;
+    if (is_legacy && strcmp(phase, "fallback") == 0)
+        given = (struct nv_rs_memory_report){ 30ull << 30, 29ull << 30, 28ull << 30, 0, { 0 }, false };
     if (strcmp(phase, "churn") == 0) {
         assert(memory_show(&m, NULL) == 0);
         owner.error = -ENODATA;
@@ -140,8 +146,9 @@ int main(int argc, char **argv)
         snapshot.revision += 4;
     }
     assert(memory_show(&m, NULL) == 0 && !locked && !spinning);
-    assert(lock_calls == !pre_gsp && report_calls == (!pre_gsp && node.live));
-    assert(snapshot_calls == ((pre_gsp && node.live && node.owner)
+    assert(lock_calls == (is_gv100_snapshot ? 0 : 1));
+    assert(report_calls == ((!is_gv100_snapshot && node.live) ? 1 : 0));
+    assert(snapshot_calls == ((is_gv100_snapshot && node.live && node.owner)
         ? (strcmp(phase, "churn") == 0 ? 3 : 1) : 0));
     return 0;
 }
@@ -188,6 +195,12 @@ class GpuMemoryReport(unittest.TestCase):
             "register": re.search(r"^    if \(nv_rs_proc_gpus\) \{.*?(?=^    /\* Stock creates capabilities)",
                                   source.text, re.DOTALL | re.MULTILINE).group(0),
         }
+        # `nv_rs_gpu_uses_client_vram_snapshot` is declared extern in rmapi_node.c and
+        # implemented/unit-tested in Rust (`src/nvidia/kernel/rmapi_node.rs`).
+        self.assertIn(
+            "extern bool nv_rs_gpu_uses_client_vram_snapshot(u32 boot0, u16 vendor, u16 device);",
+            source.text,
+        )
         with compiled_c_harness("gpu_memory", text, ("-Wno-format",)) as exe:
             def run(case, gpu="gsp"):
                 return subprocess.run(
@@ -201,15 +214,22 @@ class GpuMemoryReport(unittest.TestCase):
             self.assertEqual(run("gone"), "# unavailable\n")
             self.assertEqual(run("refused"), "# unavailable\n")
             self.assertEqual(run("unowned"), "")
-            self.assertEqual(run("unowned", "pre-gsp"), "")
+            self.assertEqual(run("unowned", "pre-gsp-gv100"), "")
+            self.assertEqual(run("unowned", "pre-gsp-legacy"), "")
             for case in ("gone", "no-owner", "absent"):
-                self.assertEqual(run(case, "pre-gsp"), "# unavailable\n")
-            self.assertEqual(run("idle", "pre-gsp"), PRE_GSP_IDLE)
-            self.assertEqual(run("churn", "pre-gsp"), PRE_GSP_IDLE + "# unavailable\n" + PRE_GSP_IDLE)
+                self.assertEqual(run(case, "pre-gsp-gv100"), "# unavailable\n")
+            self.assertEqual(run("idle", "pre-gsp-gv100"), PRE_GSP_IDLE)
+            self.assertEqual(run("churn", "pre-gsp-gv100"), PRE_GSP_IDLE + "# unavailable\n" + PRE_GSP_IDLE)
             allocated = (PRE_GSP_IDLE
                          .replace("Free:              31457280", "Free:              31391744")
                          .replace("LargestFree:       31457280", "LargestFree:       31326208"))
-            self.assertEqual(run("allocated", "pre-gsp"), allocated)
+            self.assertEqual(run("allocated", "pre-gsp-gv100"), allocated)
+            fallback = (PRE_GSP_IDLE
+                        .replace("Free:              31457280", "Free:              30408704")
+                        .replace("LargestFree:       31457280", "LargestFree:       29360128"))
+            self.assertEqual(run("fallback", "pre-gsp-legacy"), fallback)
+            for case in ("gone", "refused"):
+                self.assertEqual(run(case, "pre-gsp-legacy"), "# unavailable\n")
 
 
 if __name__ == "__main__":

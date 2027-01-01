@@ -2489,7 +2489,7 @@ Existing entries keep their original numbers.
   from the same publication as sysfs. Both total and free exclude firmware reserves. It reports
   `Movable: unknown` and a zero `MoveMaxRequest`. A cold, stopped, suspended or lost runtime and a missing
   or concurrently updated snapshot yield `# unavailable`.
-  Other pre-GSP GPUs also show `# unavailable`. The same two PCI IDs expose effective VRAM capacity, client heap
+  Other pre-GSP GPUs route `/proc/driver/nvidia/gpus/<bdf>/memory` through the locked `nv_rs_rmapi_memory_report` fallback, showing legacy-derived total, free and largest-free values (with `Movable: unknown` and `MoveMaxRequest: 0`) while active, or `# unavailable` when inactive or without a valid video heap extent or statistics. The same two PCI IDs expose effective VRAM capacity, client heap
   counts and a snapshot revision under `nvdriver/vram_*`. Stock has no such PCI attributes (580.178.04 `nv-pci.c`, `nv_pci_driver`).
   These let a monitor read a consistent sample without waking a GPU or opening an RM client. A read during
   retirement or publication can return `ENODATA`. Stock likely expects memory queries through RM instead.

@@ -2996,6 +2996,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void nv_rs_sysmem_pool_release_storage(void) {}
     void nv_rs_rmapi_commit_client_vram(void) {}
     bool nv_rs_rmapi_memory_report(u32 g, u32 p, void *o) { (void)g; (void)p; memset(o, 0, 48); return true; }
+    bool nv_rs_gpu_uses_client_vram_snapshot(u32 b, u16 v, u16 d) { (void)b; (void)v; (void)d; return false; }
     u32 nv_rs_rmapi_reg_ext_user_pages(u32 c, u32 d, u32 h, u32 g, u64 t, u64 b) {
         (void)c; (void)d; (void)h; (void)g; (void)t; (void)b; M.reg_ext_user_pages_calls++; return 0;
     }

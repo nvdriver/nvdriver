@@ -23211,6 +23211,212 @@ pub struct MemoryReport {
 }
 const _: () = assert!(size_of::<MemoryReport>() == 136);
 
+/// Single source of truth for whether a GPU uses the lock-free client VRAM snapshot path (SD-243).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_uses_client_vram_snapshot(
+    boot0: u32,
+    vendor: u16,
+    device: u16,
+) -> bool {
+    let architecture = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+    architecture == 0x140
+        && vendor == 0x10de
+        && nv_rs_core::rmapi::nvml_ctrl::is_qualified_pcie_gv100(device)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn validated_legacy_video_extent(
+    vram_total_bytes: u64,
+    video: Option<nv_rs_core::rmapi::memory::Extent>,
+) -> Option<(nv_rs_core::rmapi::memory::Extent, u64)> {
+    let video = video?;
+    if vram_total_bytes == 0 || video.base > video.last || video.last >= vram_total_bytes {
+        return None;
+    }
+    let heap_size = video.last.checked_sub(video.base)?.checked_add(1)?;
+    if heap_size > vram_total_bytes {
+        return None;
+    }
+    Some((video, heap_size))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn legacy_memory_report(
+    vram_total_bytes: u64,
+    video: Option<nv_rs_core::rmapi::memory::Extent>,
+    stats: Option<(u64, u64)>,
+) -> Option<MemoryReport> {
+    let (_, heap_size) = validated_legacy_video_extent(vram_total_bytes, video)?;
+    let (used, largest_free) = stats?;
+    let free = heap_size.checked_sub(used)?;
+    if largest_free > free {
+        return None;
+    }
+    Some(MemoryReport {
+        total: heap_size,
+        free,
+        largest_free,
+        move_max: 0,
+        stay: [0; nv_rs_core::rmapi::memory::Stay::COUNT + 1],
+        stay_known: false,
+    })
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn legacy_memory_report_handles_reserved_fragmented_and_invalid() {
+    use nv_rs_core::rmapi::memory::Extent;
+    let total = 4 * 1024 * 1024 * 1024u64;
+    // Reserved VRAM shrinks video region; total matches heap extent and stay_known is false.
+    let r = legacy_memory_report(
+        total,
+        Some(Extent {
+            base: 0x0400_0000,
+            last: total - 0x0000_0001,
+        }),
+        Some((0x0100_0000, 0x8000_0000)),
+    )
+    .expect("valid report");
+    assert_eq!(r.total, total - 0x0400_0000);
+    assert_eq!(r.free, (total - 0x0400_0000) - 0x0100_0000);
+    assert_eq!(r.largest_free, 0x8000_0000);
+    // Fragmented heap: the largest free block is smaller than the total free space.
+    assert!(r.largest_free < r.free);
+    assert_eq!(r.stay, [0; nv_rs_core::rmapi::memory::Stay::COUNT + 1]);
+    assert_eq!(r.move_max, 0);
+    assert!(!r.stay_known);
+
+    // Invalid extents, zero total, missing video, missing stats, or inconsistent allocator stats return None.
+    assert!(legacy_memory_report(0, Some(Extent { base: 0, last: 1 }), Some((0, 1))).is_none());
+    assert!(
+        legacy_memory_report(total, Some(Extent { base: 10, last: 5 }), Some((0, 0))).is_none()
+    );
+    assert!(
+        legacy_memory_report(total, Some(Extent { base: 0, last: total }), Some((0, 0))).is_none()
+    );
+    assert!(
+        legacy_memory_report(
+            u64::MAX,
+            Some(Extent {
+                base: 0,
+                last: u64::MAX
+            }),
+            Some((0, 0))
+        )
+        .is_none()
+    );
+    assert!(legacy_memory_report(total, None, Some((0, 0))).is_none());
+    assert!(legacy_memory_report(total, Some(Extent { base: 0, last: 15 }), None).is_none());
+    assert!(legacy_memory_report(total, Some(Extent { base: 0, last: 15 }), Some((17, 0))).is_none());
+    assert!(legacy_memory_report(total, Some(Extent { base: 0, last: 15 }), Some((8, 9))).is_none());
+
+    // Single source of truth GV100 snapshot routing predicate.
+    assert!(nv_rs_gpu_uses_client_vram_snapshot(0x1400_00a1, 0x10de, 0x1dba));
+    assert!(nv_rs_gpu_uses_client_vram_snapshot(0x1400_00a1, 0x10de, 0x1db4));
+    assert!(!nv_rs_gpu_uses_client_vram_snapshot(0x1400_00a1, 0x10de, 0x1db1));
+    assert!(!nv_rs_gpu_uses_client_vram_snapshot(0x1400_00a1, 0x10df, 0x1dba));
+    assert!(!nv_rs_gpu_uses_client_vram_snapshot(0x1263_60a1, 0x10de, 0x1436));
+    assert!(!nv_rs_gpu_uses_client_vram_snapshot(0x1340_00a1, 0x10de, 0x1bb1));
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn rmapi_memory_report_covers_legacy_active_held_missing_gsp_and_invalid_stats() {
+    use nv_rs_core::rmapi::memory::{Backing, Extent, VideoRegion};
+
+    let _pool = lock_test_engine_pool();
+    let mut report = MemoryReport {
+        total: 0,
+        free: 0,
+        largest_free: 0,
+        move_max: 0,
+        stay: [0; Stay::COUNT + 1],
+        stay_known: false,
+    };
+
+    // Null RMAPI_NODE_PTR returns false.
+    {
+        let previous = unsafe { RMAPI_NODE_PTR };
+        unsafe { RMAPI_NODE_PTR = ptr::null_mut() };
+        let ok = unsafe { nv_rs_rmapi_memory_report(0, 0, &mut report) };
+        unsafe { RMAPI_NODE_PTR = previous };
+        assert!(!ok);
+    }
+
+    let test_node = test_rmapi_node();
+    let legacy_gpu = add_test_gpu(test_node.node, 0x71, 0x1436, 0x1263_60a1);
+    let gsp_gpu = add_test_gpu(test_node.node, 0x72, 0x2204, 0x1720_00a1);
+    let gv100_gpu = add_test_gpu(test_node.node, 0x73, 0x1dba, 0x1400_00a1);
+    let vram_total = 4u64 * 1024 * 1024 * 1024;
+    let region = VideoRegion {
+        base: 0x0400_0000,
+        last: 0x3fff_ffff,
+    };
+    let heap_size = region.last - region.base + 1;
+    let pinned = Backing::Video {
+        offset: 0x0400_0000,
+        bytes: 0x0100_0000,
+        page: 0x1000,
+        pte_kind: 0,
+        scatter_id: 0,
+    };
+
+    // SAFETY: `lock_test_engine_pool()` serializes access to `LIVE_ENGINES` and this test owns `test_node`.
+    unsafe {
+        let node = &mut *test_node.node;
+        for gpu_id in [legacy_gpu, gsp_gpu, gv100_gpu] {
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            facts.vram_total_bytes = vram_total;
+            facts.video = Some(region);
+        }
+        assert!(node.classes.memory.pin_export(legacy_gpu, pinned));
+
+        // 1. Active legacy GPU: fallback populates report from the live heap.
+        assert!(nv_rs_rmapi_memory_report(legacy_gpu, 0, &mut report));
+        assert_eq!(report.total, heap_size);
+        assert_eq!(report.free, heap_size - 0x0100_0000);
+        assert_eq!(report.largest_free, heap_size - 0x0100_0000);
+        assert_eq!(report.move_max, 0);
+        assert!(!report.stay_known);
+        assert_eq!(report.stay, [0; Stay::COUNT + 1]);
+
+        // 2. Held video heap: refuses to report until hold is cleared.
+        assert!(node.classes.memory.hold_video(legacy_gpu));
+        assert!(!nv_rs_rmapi_memory_report(legacy_gpu, 0, &mut report));
+        node.classes.memory.clear_video_hold(legacy_gpu);
+        assert!(nv_rs_rmapi_memory_report(legacy_gpu, 0, &mut report));
+
+        // 3. Missing heap / unknown GPU returns false.
+        assert!(!nv_rs_rmapi_memory_report(0xdead_beef, 0, &mut report));
+        node.gpus.facts_mut(legacy_gpu).unwrap().video = None;
+        assert!(!nv_rs_rmapi_memory_report(legacy_gpu, 0, &mut report));
+
+        // 4. Unsupported GSP-RM GPU (no `ga10x::get` entry) and qualified PCIe GV100 return false.
+        assert!(!nv_rs_rmapi_memory_report(gsp_gpu, 0, &mut report));
+        assert!(!nv_rs_rmapi_memory_report(gv100_gpu, 0, &mut report));
+
+        // 5. Invalid video extent and failed/absent heap stats return false.
+        node.gpus.facts_mut(legacy_gpu).unwrap().video = Some(VideoRegion {
+            base: 0x0400_0000,
+            last: vram_total,
+        });
+        assert!(!nv_rs_rmapi_memory_report(legacy_gpu, 0, &mut report));
+        assert!(
+            legacy_memory_report(
+                vram_total,
+                Some(Extent {
+                    base: region.base,
+                    last: region.last,
+                }),
+                None,
+            )
+            .is_none()
+        );
+
+        node.classes.memory.unpin_export(legacy_gpu, pinned);
+    }
+}
+
 /// Fills `out` for a reader in the process `pid`; false for a GPU without this report.
 ///
 /// # Safety
@@ -23218,9 +23424,57 @@ const _: () = assert!(size_of::<MemoryReport>() == 136);
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_memory_report(gpu_id: u32, pid: u32, out: *mut MemoryReport) -> bool {
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock` (serializing `RMAPI_NODE_PTR` and `LIVE_ENGINES`)
+    // without `nv_rs_uvm_lock`, and passes a valid, aligned, writable `out` pointer for `MemoryReport`.
     unsafe {
-        let (Some(node), Some(g)) = (RMAPI_NODE_PTR.as_mut(), crate::ga10x::get(gpu_id)) else {
+        let Some(node) = RMAPI_NODE_PTR.as_mut() else {
             return false;
+        };
+        let Some(g) = crate::ga10x::get(gpu_id) else {
+            let Some(facts) = node.gpus.facts(gpu_id) else {
+                return false;
+            };
+            // Stock divergence SD-243: only pre-GSP GPUs take the legacy report; GSP-RM GPUs keep `# unavailable`.
+            if facts.uses_gsp_rm() {
+                return false;
+            }
+            // Qualified PCIe GV100 uses exclusively the lock-free snapshot path (SD-243).
+            if facts.is_gv100()
+                && nv_rs_gpu_uses_client_vram_snapshot(
+                    facts.boot0,
+                    facts.pci_device_id as u16,
+                    (facts.pci_device_id >> 16) as u16,
+                )
+            {
+                return false;
+            }
+            if node.classes.memory.video_held(gpu_id) {
+                return false;
+            }
+            let Some((region, _)) = validated_legacy_video_extent(
+                facts.vram_total_bytes,
+                facts.video.map(|v| nv_rs_core::rmapi::memory::Extent {
+                    base: v.base,
+                    last: v.last,
+                }),
+            ) else {
+                return false;
+            };
+            // SAFETY: The caller holds `nv_rs_rmapi_node_lock`, which serializes all mutable
+            // access to `LIVE_ENGINES` across RMAPI entry points, and `nv_rs_uvm_lock` is not held.
+            let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let stats = node
+                .classes
+                .memory
+                .video_heap_stats_with_base_and_engine(engine, gpu_id, region)
+                .ok()
+                .map(|(used, largest_free, _)| (used, largest_free));
+            let Some(report) = legacy_memory_report(facts.vram_total_bytes, Some(region), stats)
+            else {
+                return false;
+            };
+            out.write(report);
+            return true;
         };
         let Ok(heap) = crate::gsp_route::heap_info(g, node, gpu_id, true) else {
             return false;
