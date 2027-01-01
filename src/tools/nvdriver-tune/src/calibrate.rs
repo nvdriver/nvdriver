@@ -110,6 +110,9 @@ pub trait TuneBackend {
     fn current_kmsg_ts_us(&self) -> Option<u64> {
         sys::monotonic_us()
     }
+    /// Takes the DSN -> UUID pairs of the saved profiles (see [`saved_dsn_uuids`]) so that
+    /// events bound during a probe use the same card keys as [`discover_gpus_for_store`].
+    fn note_saved_identities(&mut self, _saved: BTreeMap<String, String>) {}
 }
 
 /// Real Linux backend backed by sysfs, procfs, `/dev/kmsg`, and dynamic `libcuda.so.1`.
@@ -128,6 +131,8 @@ pub struct LinuxBackend {
     /// and must be forwarded to the live fault handler instead of dropped.
     pending_kmsg: VecDeque<FaultEvent>,
     my_pid: u32,
+    /// DSN key -> UUID of the saved DSN-keyed profiles, for keying cards during a probe.
+    saved_dsn_uuids: BTreeMap<String, String>,
 }
 
 impl LinuxBackend {
@@ -149,7 +154,16 @@ impl LinuxBackend {
             kmsg_open_err,
             pending_kmsg: VecDeque::new(),
             my_pid: sys::current_pid(),
+            saved_dsn_uuids: BTreeMap::new(),
         }
+    }
+
+    /// [`TuneBackend::discover_gpus`] keyed like [`discover_gpus_for_store`], from the saved
+    /// identities the calibrator noted.
+    fn discover_gpus_keyed(&self) -> Vec<DiscoveredGpu> {
+        let mut gpus = self.discover_gpus();
+        key_reused_dsns_by_uuid(&mut gpus, &self.saved_dsn_uuids);
+        gpus
     }
 
     /// Ensures `/dev/kmsg` is open for live watch mode, failing with the open error if unavailable.
@@ -233,7 +247,7 @@ impl LinuxBackend {
                     domain,
                     multi_gv100,
                     &mut cached_gpus,
-                    || keyed_as_probed(self.discover_gpus(), probe),
+                    || self.discover_gpus_keyed(),
                 )
             };
             match attribution {
@@ -278,7 +292,7 @@ impl LinuxBackend {
                         domain,
                         multi_gv100,
                         &mut cached_gpus,
-                        || keyed_as_probed(self.discover_gpus(), probe),
+                        || self.discover_gpus_keyed(),
                     ) {
                         ProbeAttribution::Discard => {}
                         ProbeAttribution::Other | ProbeAttribution::ThisGpu => {
@@ -297,6 +311,9 @@ impl LinuxBackend {
 }
 
 impl TuneBackend for LinuxBackend {
+    fn note_saved_identities(&mut self, saved: BTreeMap<String, String>) {
+        self.saved_dsn_uuids = saved;
+    }
     fn discover_gpus(&self) -> Vec<DiscoveredGpu> {
         discover_gpus_in(
             &self.sys_pci_root,
@@ -563,20 +580,6 @@ fn restore_target_from_opt(val: Option<u16>) -> RestoreTarget {
     }
 }
 
-/// `gpus` with the probed card as the calibrator keys it (see [`discover_gpus_for_store`]), so
-/// events bound to it during a probe resolve to the same card when they are applied later.
-fn keyed_as_probed(
-    mut gpus: Vec<DiscoveredGpu>,
-    probe: Option<(&DiscoveredGpu, u16, Option<u32>)>,
-) -> Vec<DiscoveredGpu> {
-    if let Some((probed, _, _)) = probe {
-        for g in gpus.iter_mut().filter(|g| g.bdf == probed.bdf) {
-            *g = probed.clone();
-        }
-    }
-    gpus
-}
-
 /// The GPUs present, keyed against the saved profiles. A card whose DSN names a saved profile that
 /// records a different GPU UUID is not that profile's card: the DSN is reused (a constant or
 /// blank-programmed serial on a replaced card). Such a card drops its DSN and is keyed by its UUID,
@@ -588,25 +591,39 @@ pub fn discover_gpus_for_store<B: TuneBackend>(
     store: &ProfileStore,
 ) -> Vec<DiscoveredGpu> {
     let mut gpus = backend.discover_gpus();
-    key_reused_dsns_by_uuid(&mut gpus, store);
+    key_reused_dsns_by_uuid(&mut gpus, &saved_dsn_uuids(store));
     gpus
 }
 
-fn key_reused_dsns_by_uuid(gpus: &mut [DiscoveredGpu], store: &ProfileStore) {
+/// DSN key -> recorded UUID of every saved DSN-keyed profile that records one.
+pub fn saved_dsn_uuids(store: &ProfileStore) -> BTreeMap<String, String> {
+    store
+        .profiles
+        .values()
+        .filter(|p| p.id.starts_with("dsn:"))
+        .filter_map(|p| Some((p.id.clone(), p.uuid.clone()?)))
+        .collect()
+}
+
+/// DSN keys that a present card reports with a UUID other than the one saved under that key.
+fn reused_dsn_keys(gpus: &[DiscoveredGpu], saved: &BTreeMap<String, String>) -> BTreeSet<String> {
+    gpus.iter()
+        .filter_map(|g| {
+            let key = format!("dsn:{:016x}", g.dsn?);
+            let live = g.uuid.as_deref()?;
+            saved.get(&key).is_some_and(|s| s != live).then_some(key)
+        })
+        .collect()
+}
+
+fn key_reused_dsns_by_uuid(gpus: &mut [DiscoveredGpu], saved: &BTreeMap<String, String>) {
+    let reused = reused_dsn_keys(gpus, saved);
     for g in gpus.iter_mut() {
-        let (Some(dsn), Some(live_uuid)) = (g.dsn, g.uuid.as_deref()) else {
-            continue;
-        };
-        let key = format!("dsn:{dsn:016x}");
-        let saved_uuid = store.profiles.get(&key).and_then(|p| p.uuid.as_deref());
-        if saved_uuid.is_some_and(|saved| saved != live_uuid) {
-            eprintln!(
-                "nvdriver-tune: {} reports {key}, saved for {}, but is {live_uuid}: keyed by its UUID",
-                g.bdf,
-                saved_uuid.unwrap_or_default()
-            );
+        if g.dsn
+            .is_some_and(|d| reused.contains(&format!("dsn:{d:016x}")))
+        {
             g.dsn = None;
-            g.id = build_gpu_id(None, Some(live_uuid), &g.bdf);
+            g.id = build_gpu_id(None, g.uuid.as_deref(), &g.bdf);
         }
     }
 }
@@ -1729,10 +1746,14 @@ pub fn reset_profiles<B: TuneBackend>(
             .find_map(|g| g.dsn)
             .map(|d| format!("dsn:{d:016x}"))
             .or_else(|| canonicalize_hardware_id(target).filter(|id| id.starts_with("dsn:")));
+        // A DSN profile that a present card reports with another UUID is another card's: its
+        // UUID does not name the selected card's aliases.
+        let reused = reused_dsn_keys(&discovered, &saved_dsn_uuids(store));
         let reset_uuids: BTreeSet<String> = store
             .profiles
             .values()
             .filter(|p| matches_profile_filter(p, &discovered, Some(target)))
+            .filter(|p| !reused.contains(&p.id))
             .filter_map(|p| p.uuid.clone())
             .chain(selected.iter().filter_map(|g| g.uuid.clone()))
             .filter(|u| {
@@ -2445,6 +2466,7 @@ pub fn calibrate_gpus_skipping<B: TuneBackend>(
     skip: &BTreeSet<String>,
 ) -> io::Result<RunReport> {
     let mut report = reconcile_and_apply_filtered(backend, store, state_path, filter_gpu)?;
+    backend.note_saved_identities(saved_dsn_uuids(store));
     let gpus = discover_gpus_for_store(backend, store);
     let overrides = backend.manual_overrides();
     let pmu_volt = backend.v100_pmu_volt_enabled();
@@ -3922,6 +3944,30 @@ mod tests {
                 "{selector}: card A keeps its profile"
             );
         }
+    }
+
+    #[test]
+    fn reset_by_bdf_of_a_card_reusing_a_dsn_keeps_the_offline_cards_uuid_profile() {
+        // Card A (offline) left dsn:77 and uuid:GPU-aaaa, with GPC 190 rejected under its UUID.
+        // Card B now sits at 04:00.0 and reports DSN 77 with UUID GPU-bbbb.
+        let mut backend = MockBackend::with_v100("0000:04:00.0", 0x77, 78, 184);
+        backend.gpus[0].uuid = Some("GPU-bbbb".into());
+        let b = backend.gpus[0].clone();
+        let mut store = ProfileStore::new();
+        let a_dsn = profile_keyed(&b, "dsn:0000000000000077", "GPU-aaaa");
+        store.profiles.insert(a_dsn.id.clone(), a_dsn);
+        let mut a_uuid = profile_keyed(&b, "uuid:GPU-aaaa", "GPU-aaaa");
+        a_uuid.record_bad_gpc(190);
+        store.profiles.insert(a_uuid.id.clone(), a_uuid);
+        let b_uuid = profile_keyed(&b, "uuid:GPU-bbbb", "GPU-bbbb");
+        store.profiles.insert(b_uuid.id.clone(), b_uuid);
+
+        reset_profiles(&mut backend, &mut store, None, Some("0000:04:00.0")).unwrap();
+        assert!(!store.profiles.contains_key("uuid:GPU-bbbb"));
+        assert_eq!(
+            store.profiles["uuid:GPU-aaaa"].gpc_min_bad_ndiv, 190,
+            "card A keeps its UUID profile and its rejected rung"
+        );
     }
 
     #[test]
@@ -6511,6 +6557,7 @@ mod tests {
                 kmsg_open_err: None,
                 pending_kmsg: VecDeque::from(pending),
                 my_pid: 1,
+                saved_dsn_uuids: BTreeMap::new(),
             }
         }
     }
@@ -6629,6 +6676,42 @@ mod tests {
         );
         flush_kmsg_before_probe(&mut backend, &mut store, None, None).unwrap();
         assert_eq!(store.profiles["dsn:000000000000cccc"].gpc_ndiv, 128);
+    }
+
+    #[test]
+    fn probe_time_event_of_a_card_reusing_a_dsn_binds_to_its_uuid() {
+        let fx = SyntheticPciFixture::new("reused_dsn_probe");
+        // 81:00.0 reports DSN 77, which a saved profile records for another card (GPU-aaaa).
+        fx.write_gpu("0000:81:00.0", Some(0x77), Some("GPU-bbbb"));
+        fx.write_gpu("0000:82:00.0", Some(0x88), Some("GPU-cccc"));
+        let mut store = ProfileStore::new();
+        let raw = fx.backend(Vec::new()).discover_gpus();
+        let mut saved = GpuProfile::new_for_gpu(&raw[0]);
+        saved.id = "dsn:0000000000000077".into();
+        saved.uuid = Some("GPU-aaaa".into());
+        store.profiles.insert(saved.id.clone(), saved);
+
+        let mut backend = fx.backend(vec![FaultEvent {
+            bdf: Some("0000:81:00.0".to_string()),
+            gpu_id: None,
+            bound_gpu_id: None,
+            kind: FaultKind::SmFault { xid: 31 },
+            kmsg_ts_us: Some(10),
+        }]);
+        backend.note_saved_identities(saved_dsn_uuids(&store));
+        // While 82:00.0 is probed, 81:00.0's fault is queued under the key the drain resolves.
+        assert_eq!(
+            backend.check_gpu_fault("0000:82:00.0", ClockDomain::Gpc, true),
+            None
+        );
+        assert_eq!(backend.pending_kmsg.len(), 1);
+        assert_eq!(
+            backend.pending_kmsg[0].bound_gpu_id.as_deref(),
+            Some("uuid:GPU-bbbb")
+        );
+        let keyed = discover_gpus_for_store(&backend, &store);
+        let b = keyed.iter().find(|g| g.bdf == "0000:81:00.0").unwrap();
+        assert!(b.matches_recorded_id("uuid:GPU-bbbb"));
     }
 
     #[test]
