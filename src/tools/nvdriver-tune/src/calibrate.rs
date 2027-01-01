@@ -625,7 +625,7 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
                 .filter(|p| {
                     p.id != gpu.id
                         && p.uuid.as_deref() == Some(uuid)
-                        && profile_may_be_card(p, dsn_key.as_deref())
+                        && profile_may_be_card(p, dsn_key.as_deref(), &store.profiles)
                 })
                 .map(|p| (p.hbm_min_bad_ndiv, p.gpc_min_bad_ndiv))
                 .collect()
@@ -670,12 +670,36 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
 
 /// Whether saved profile `p` can be the card whose DSN key is `dsn_key` (`None` when the card
 /// reports no DSN). A UUID alone does not prove that two profiles are one card: a profile keyed by
-/// another DSN is another card's silicon, even when both report the same UUID.
-fn profile_may_be_card(p: &GpuProfile, dsn_key: Option<&str>) -> bool {
-    match dsn_key {
-        Some(key) if p.id.starts_with("dsn:") => p.id == key,
-        _ => true,
+/// another DSN is another card's silicon, even when both report the same UUID. For a card without
+/// a DSN, a DSN-keyed profile is only its own when it is the single DSN-keyed profile saved under
+/// that UUID: two of them mean the UUID was shared by two cards, so it proves nothing about either.
+fn profile_may_be_card(
+    p: &GpuProfile,
+    dsn_key: Option<&str>,
+    profiles: &BTreeMap<String, GpuProfile>,
+) -> bool {
+    if !p.id.starts_with("dsn:") {
+        return true;
     }
+    match dsn_key {
+        Some(key) => p.id == key,
+        None => !uuid_saved_under_several_dsns(profiles, p.uuid.as_deref()),
+    }
+}
+
+/// True when saved profiles keyed by two or more different DSNs record `uuid`.
+fn uuid_saved_under_several_dsns(
+    profiles: &BTreeMap<String, GpuProfile>,
+    uuid: Option<&str>,
+) -> bool {
+    let Some(uuid) = uuid else {
+        return false;
+    };
+    profiles
+        .values()
+        .filter(|p| p.id.starts_with("dsn:") && p.uuid.as_deref() == Some(uuid))
+        .nth(1)
+        .is_some()
 }
 
 /// One physical card can have saved profiles under two keys: its DSN, and its UUID after the
@@ -1578,6 +1602,39 @@ pub fn clear_sysfs_entries_for_profiles<B: TuneBackend>(
     Ok(())
 }
 
+/// The discovered cards a `reset --gpu <target>` selects: those `matches_gpu_filter` matches, a card
+/// named by the UUID it reports (`uuid:GPU-...`) while discovery keys it by its DSN, and a card that
+/// reports no DSN whose UUID is recorded by the one DSN-keyed profile the target names (the card
+/// `reconcile` would merge that profile into). Discovery drops UUIDs two present cards share, so a
+/// reported UUID names one card.
+fn reset_selected_gpus(
+    profiles: &BTreeMap<String, GpuProfile>,
+    discovered: &[DiscoveredGpu],
+    target: &str,
+) -> Vec<DiscoveredGpu> {
+    let canonical = canonicalize_hardware_id(target);
+    let named_dsn_uuids: Vec<&str> = profiles
+        .values()
+        .filter(|p| p.id.starts_with("dsn:") && matches_profile_filter(p, discovered, Some(target)))
+        .filter_map(|p| p.uuid.as_deref())
+        .filter(|u| !uuid_saved_under_several_dsns(profiles, Some(u)))
+        .collect();
+    discovered
+        .iter()
+        .filter(|g| {
+            matches_gpu_filter(g, Some(target))
+                || canonical
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("uuid:") && g.matches_recorded_id(id))
+                || (g.dsn.is_none()
+                    && g.uuid
+                        .as_deref()
+                        .is_some_and(|u| named_dsn_uuids.contains(&u)))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Resets saved profile(s) and clears matching live sysfs map entries with durable reset intent.
 ///
 /// When `state_path` is `Some(path)`, profile deletion and `pending_reset_bdfs` are committed
@@ -1608,32 +1665,37 @@ pub fn reset_profiles<B: TuneBackend>(
         // A card's profiles under its other key (DSN vs UUID, see `merge_rejected_rungs`) go too,
         // so the next reconcile cannot bring back rungs the operator just reset. A UUID that another
         // discovered card reports is not this card's, and a profile keyed by another DSN is not either.
-        let target_dsn_key: Option<String> = discovered
+        let selected = reset_selected_gpus(&store.profiles, &discovered, target);
+        let target_dsn_key: Option<String> = selected
             .iter()
-            .find(|g| matches_gpu_filter(g, Some(target)))
-            .and_then(|g| g.dsn)
-            .map(|d| format!("dsn:{d:016x}"));
+            .find_map(|g| g.dsn)
+            .map(|d| format!("dsn:{d:016x}"))
+            .or_else(|| canonicalize_hardware_id(target).filter(|id| id.starts_with("dsn:")));
         let reset_uuids: BTreeSet<String> = store
             .profiles
             .values()
             .filter(|p| matches_profile_filter(p, &discovered, Some(target)))
             .filter_map(|p| p.uuid.clone())
-            .chain(
-                discovered
-                    .iter()
-                    .filter(|g| matches_gpu_filter(g, Some(target)))
-                    .filter_map(|g| g.uuid.clone()),
-            )
+            .chain(selected.iter().filter_map(|g| g.uuid.clone()))
             .filter(|u| {
                 !discovered.iter().any(|g| {
-                    g.uuid.as_deref() == Some(u.as_str()) && !matches_gpu_filter(g, Some(target))
+                    g.uuid.as_deref() == Some(u.as_str())
+                        && !selected.iter().any(|s| s.bdf == g.bdf)
                 })
             })
             .collect();
+        let alias_ids: BTreeSet<String> = store
+            .profiles
+            .values()
+            .filter(|p| {
+                p.uuid.as_ref().is_some_and(|u| reset_uuids.contains(u))
+                    && profile_may_be_card(p, target_dsn_key.as_deref(), &store.profiles)
+            })
+            .map(|p| p.id.clone())
+            .collect();
         store.profiles.retain(|id, p| {
-            let matches = matches_profile_filter(p, &discovered, Some(target))
-                || (p.uuid.as_ref().is_some_and(|u| reset_uuids.contains(u))
-                    && profile_may_be_card(p, target_dsn_key.as_deref()));
+            let matches =
+                matches_profile_filter(p, &discovered, Some(target)) || alias_ids.contains(id);
             if matches {
                 push_reset_id(id);
                 // Canonicalize historical BDFs BEFORE checking successor occupancy so a
@@ -1654,11 +1716,9 @@ pub fn reset_profiles<B: TuneBackend>(
             !matches
         });
         // Also retire any live sysfs entry for a matching discovered GPU even if no profile existed.
-        for g in &discovered {
-            if matches_gpu_filter(g, Some(target)) {
-                push_reset_id(&g.id);
-                push_unique(g.family, &g.bdf, Some(g.id.as_str()));
-            }
+        for g in &selected {
+            push_reset_id(&g.id);
+            push_unique(g.family, &g.bdf, Some(g.id.as_str()));
         }
         // If `target` is a valid explicit hardware ID (`dsn:` / `uuid:` / `pci:`) for an offline
         // GPU whose profile was already absent, advance its per-GPU reset generation/boundary
@@ -3708,6 +3768,84 @@ mod tests {
         };
         assert!(!is_unattributed(&named));
         assert!(is_unattributed(&FaultEvent { bdf: None, ..named }));
+    }
+
+    /// A saved profile of `gpu` re-keyed to `id`, recording `uuid`.
+    fn profile_keyed(gpu: &DiscoveredGpu, id: &str, uuid: &str) -> GpuProfile {
+        let mut p = GpuProfile::new_for_gpu(gpu);
+        p.id = id.into();
+        p.uuid = Some(uuid.into());
+        p
+    }
+
+    #[test]
+    fn reset_by_the_uuid_of_a_dsn_keyed_card_removes_both_of_its_profiles() {
+        // The card is discovered by its DSN; it also has a profile from when it was keyed by UUID.
+        let mut backend = MockBackend::with_v100("0000:04:00.0", 0x77, 78, 184);
+        backend.gpus[0].uuid = Some("GPU-aaaa".into());
+        let gpu = backend.gpus[0].clone();
+        let mut store = ProfileStore::new();
+        for id in ["dsn:0000000000000077", "uuid:GPU-aaaa"] {
+            store
+                .profiles
+                .insert(id.into(), profile_keyed(&gpu, id, "GPU-aaaa"));
+        }
+
+        let removed =
+            reset_profiles(&mut backend, &mut store, None, Some("uuid:GPU-aaaa")).unwrap();
+        assert_eq!(removed, 2);
+        assert!(store.profiles.is_empty(), "{:?}", store.profiles.keys());
+    }
+
+    #[test]
+    fn reset_by_the_dsn_of_a_card_now_keyed_by_uuid_removes_both_of_its_profiles() {
+        // The card's DSN is shared with another board, so discovery keys it by UUID now.
+        let mut backend = MockBackend::with_v100("0000:04:00.0", 0x77, 78, 184);
+        backend.gpus[0].dsn = None;
+        backend.gpus[0].uuid = Some("GPU-aaaa".into());
+        backend.gpus[0].id = "uuid:GPU-aaaa".into();
+        let gpu = backend.gpus[0].clone();
+        let mut store = ProfileStore::new();
+        for id in ["dsn:0000000000000077", "uuid:GPU-aaaa"] {
+            store
+                .profiles
+                .insert(id.into(), profile_keyed(&gpu, id, "GPU-aaaa"));
+        }
+
+        let removed = reset_profiles(&mut backend, &mut store, None, Some("dsn:77")).unwrap();
+        assert_eq!(removed, 2);
+        assert!(store.profiles.is_empty(), "{:?}", store.profiles.keys());
+    }
+
+    #[test]
+    fn uuid_saved_under_two_dsns_is_not_merged_into_or_reset_with_a_card_without_dsn() {
+        // Two cards with different DSNs once reported the same UUID. A card that reports that UUID
+        // and no DSN cannot be told to be either of them.
+        let mut backend = MockBackend::with_v100("0000:04:00.0", 0x77, 78, 184);
+        backend.gpus[0].dsn = None;
+        backend.gpus[0].uuid = Some("GPU-aaaa".into());
+        backend.gpus[0].id = "uuid:GPU-aaaa".into();
+        let gpu = backend.gpus[0].clone();
+        let mut store = ProfileStore::new();
+        for (id, bad_gpc) in [("dsn:0000000000000077", 184), ("dsn:0000000000000088", 190)] {
+            let mut p = profile_keyed(&gpu, id, "GPU-aaaa");
+            p.last_bdf = "0000:05:00.0".into();
+            p.record_bad_gpc(bad_gpc);
+            store.profiles.insert(id.into(), p);
+        }
+
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let own = &store.profiles["uuid:GPU-aaaa"];
+        assert_eq!(
+            (own.hbm_min_bad_ndiv, own.gpc_min_bad_ndiv),
+            (0, 0),
+            "neither DSN card's rejections apply"
+        );
+
+        reset_profiles(&mut backend, &mut store, None, Some("0000:04:00.0")).unwrap();
+        assert!(!store.profiles.contains_key("uuid:GPU-aaaa"));
+        assert!(store.profiles.contains_key("dsn:0000000000000077"));
+        assert!(store.profiles.contains_key("dsn:0000000000000088"));
     }
 
     #[test]
