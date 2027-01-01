@@ -1399,7 +1399,7 @@ Existing entries keep their original numbers.
   (`nv_rs_ecc_dbe_xid_log`), called from `src/nvidia/kernel/pmu_bringup.rs`.
 - **Status:** open.
 
-### SD-112b: experimental V100 DBI workaround for a single PCI device
+### SD-5459: experimental V100 DBI workaround for a single PCI device
 See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements and usage.
 
 - **Stock:** SD-112 documents stock ECC reporting. No stock equivalent of this sequence is known.
