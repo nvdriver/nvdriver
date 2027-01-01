@@ -103,6 +103,7 @@ typedef unsigned int gfp_t;
 #define smp_mb__after_atomic() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define smp_mb() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #define wmb() __asm__ __volatile__("" ::: "memory")
 
 #ifndef container_of
@@ -216,6 +217,7 @@ MOCK_MUTEX_H = """\
 #define _MOCK_LINUX_MUTEX_H
 #include <assert.h>
 extern int mock_active_mutex_locks;
+extern int mock_mutex_lock_calls;
 struct mutex { int locked; };
 #define DEFINE_MUTEX(n) struct mutex n = { 0 }
 static inline void mutex_init(struct mutex *m) { m->locked = 0; }
@@ -223,6 +225,7 @@ static inline void mutex_lock(struct mutex *m) {
     assert(m->locked == 0);
     m->locked = 1;
     mock_active_mutex_locks++;
+    mock_mutex_lock_calls++;
 }
 static inline bool mutex_trylock(struct mutex *m) {
     if (m->locked) return false;
@@ -606,6 +609,7 @@ static u8 g_bar2_mem[0x4000] __attribute__((aligned(64)));
 static struct resource g_parent_res = { .start = 0x10000000ULL, .end = 0xffffffffULL, .flags = IORESOURCE_MEM };
 
 int mock_active_mutex_locks = 0;
+int mock_mutex_lock_calls = 0;
 
 static struct {
     int enable_mem_ret;
@@ -1566,9 +1570,20 @@ static void test_signed_gr_gate(void)
     /* The nonblocking publication refuses a new start and every later firmware
      * step without taking p->access, and the nonblocking clear re-admits steps. */
     assert(nv_rs_pci_signed_gr_begin(p) == 0);
-    nv_rs_pci_publish_signed_gr_cancel(p);
-    assert(nv_rs_pci_signed_gr_step(p) == -ESHUTDOWN);
-    nv_rs_pci_publish_signed_gr_clear_cancel(p);
+    {
+        /* None of the three takes a lock: the acquisition count stays. */
+        int calls = mock_mutex_lock_calls;
+
+        nv_rs_pci_publish_signed_gr_cancel(p);
+        assert(mock_mutex_lock_calls == calls);
+        assert(nv_rs_pci_signed_gr_step(p) == -ESHUTDOWN);
+        calls = mock_mutex_lock_calls;
+        nv_rs_pci_publish_signed_gr_clear_cancel(p);
+        assert(mock_mutex_lock_calls == calls);
+        nv_rs_pci_cancel_signed_gr(p);
+        assert(mock_mutex_lock_calls == calls);
+        nv_rs_pci_publish_signed_gr_clear_cancel(p);
+    }
     assert(nv_rs_pci_signed_gr_step(p) == 0);
     nv_rs_pci_publish_signed_gr_cancel(p);
     nv_rs_pci_signed_gr_end(p);
