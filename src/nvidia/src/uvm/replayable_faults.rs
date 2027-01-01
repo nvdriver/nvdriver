@@ -905,6 +905,57 @@ impl ReplayableFaultRing {
         (released, queued)
     }
 
+    /// Carries the refault packets a bounded confirming refetch left unread, before a drain's cancel
+    /// goes out. `REPLAY_CANCEL_GLOBAL` names no fault and ends every waiting access, so an access
+    /// whose refault is still unread would have its access ended without its identity queued even
+    /// though the recovery queue has room — the A-before-B loss the repeated-pass regression pins.
+    /// The unread packets are post-replay refaults: a confirming drain fires only after
+    /// `flush_and_refetch` discarded everything the GPU wrote before the replay, so whatever the
+    /// ring still holds comes from accesses that wait. Their identities are carried (they take no
+    /// recovery-queue slot) and the drain's re-check releases any whose page has since mapped; a
+    /// packet whose access was resolved by the replay does not come back, so none is carried that
+    /// does not wait. Fatal packets are left to the batch's own fatal handling — this path only
+    /// preserves the confirmed waiting (serviceable) identities. Bounded by the carry's free
+    /// capacity; a fetch that stalls on a packet the GPU has not finished writing stops the read
+    /// and GET never passes it. Returns `(raw_fetched, coalesced_count)` read here.
+    fn carry_unread_refaults(
+        &mut self,
+        io: &mut impl RegisterIo,
+        ring: &mut [[u32; 8]],
+        scratch: &mut [CoalescedFault],
+    ) -> Result<(u32, usize), NvStatus> {
+        let mut raw = 0u32;
+        let mut coalesced = 0usize;
+        while usize::from(self.carried_len) < MAX_QUEUED_CANCELLED_FAULTS && !scratch.is_empty() {
+            // The ring holds a packet no fetch has read only while GET != PUT.
+            if !self
+                .read_cursors(io)
+                .map_or(false, |(get, put)| get != put)
+            {
+                break;
+            }
+            let cap = scratch
+                .len()
+                .min(MAX_QUEUED_CANCELLED_FAULTS - usize::from(self.carried_len));
+            let max_raw = (cap as u32).saturating_mul(8).max(16);
+            let again =
+                self.fetch_and_coalesce_inner(io, ring, &mut scratch[..cap], max_raw, true)?;
+            raw = raw.saturating_add(again.raw_fetched);
+            coalesced = coalesced.saturating_add(again.coalesced_count);
+            if again.coalesced_count == 0 {
+                // The fetch stalled on a packet the GPU has not finished writing; GET must not
+                // pass it, and the access it belongs to is left for a later pass.
+                break;
+            }
+            for fault in &scratch[..again.coalesced_count] {
+                if !fault.is_fatal {
+                    let _ = self.carry_cancelled(fault);
+                }
+            }
+        }
+        Ok((raw, coalesced))
+    }
+
     /// Whether a cancelled fault of a channel that `is_member` accepts still waits for its recovery.
     /// One whose cancel the GPU did not confirm does not count: its recovery may never come.
     pub fn has_cancelled(&self, is_member: &dyn Fn(u64) -> bool) -> bool {
@@ -1885,6 +1936,15 @@ impl ReplayableFaultRing {
             && confirm_complete
             && self.drain_stalled
             && (!carry_grew || self.carried_len as usize >= MAX_QUEUED_CANCELLED_FAULTS);
+        // The bounded confirming refetch may have left a waiting access's refault unread while it
+        // confirmed an identity the carry already holds. Read those refaults into the carry before
+        // the drain's cancel goes out: `REPLAY_CANCEL_GLOBAL` names no fault and would end their
+        // accesses without their identities queued, even though the recovery queue has room.
+        if drain_cancel {
+            let (extra_raw, extra_coalesced) = self.carry_unread_refaults(io, ring, scratch)?;
+            raw_fetched = raw_fetched.saturating_add(extra_raw);
+            coalesced_count = coalesced_count.saturating_add(extra_coalesced);
+        }
         // Every pass that issues a global cancel moves the carried identities to the recovery
         // queue first: `REPLAY_CANCEL_GLOBAL` names no fault, so it ends every waiting access,
         // the carried ones included. A carried identity left behind would have its access ended
@@ -2779,6 +2839,89 @@ mod tests {
         assert!(seen_second, "the second access never reached RC recovery");
     }
 
+    /// A repeated A-before-B regression (CodeRabbit's ask on the Major livelock thread): every confirming replay
+    /// returns A's refault before B's, and the confirming fetch, capped at one packet, reaches only A's. B's own
+    /// packet is read on the second pass, but B never comes back within the bounded refetch, so the drain's
+    /// "nothing new was confirmed" pass would issue `REPLAY_CANCEL_GLOBAL` — which names no fault and ends every
+    /// waiting access — while B still waits. B's identity must be queued before that cancel goes out: the
+    /// recovery queue has room (two of its sixteen slots are used at most), so this is not the bounded overflow
+    /// loss of the 17-access case. After the first completed global cancel the test stops generating refaults
+    /// (the cancel ended every waiting access), so an identity the cancel ended without queueing cannot be
+    /// re-found and mask the loss.
+    #[test]
+    fn a_replay_returning_a_before_b_keeps_bs_identity_before_the_cancel() {
+        let a = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let b = make_pkt(0x3_fbfd_8000, 0xdead_beef_1000, 2, 0, true);
+        // Each replay exposes two refault packets, A's slot before B's: the capped refetch confirms A (already
+        // carried from the first pass) and leaves B's refault unread. The template also holds B's original
+        // packet at the slot the second pass's first fetch reads.
+        let template = [a, a, b, a, a, a, b, a];
+        let ring_size = 8u32;
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 0,
+            refaults_each: 2,
+            put_mod: ring_size,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state
+            .enable(&mut gpu, 0x5000_0000, ring_size, false)
+            .unwrap();
+        let mut buf = [[0u32; 8]; 8];
+        gpu.inner.put = 1;
+        // Capacity one: the confirming fetch reads a single packet.
+        let mut scratch = [CoalescedFault::empty(); 1];
+        let mut cancelled_seen = false;
+        // Distinct `(inst_ptr, page_va)` identities RC recovery has taken.
+        let mut recovered: Vec<(u64, u64)> = Vec::new();
+        for _pass in 0..16 {
+            if !cancelled_seen {
+                // Restore every packet the previous pass read or discarded, for as long as the accesses wait.
+                buf.copy_from_slice(&template);
+            }
+            gpu.inner.writes.clear();
+            ring_state
+                .service_batch_with_cancel_delivery(
+                    &mut gpu,
+                    &mut buf,
+                    &mut scratch,
+                    &mut OneLivePage,
+                    false,
+                )
+                .unwrap();
+            if gpu.inner.writes.contains(&CANCEL_GLOBAL) {
+                cancelled_seen = true;
+                // The global cancel ended every waiting access: no refaults are generated any more, so an
+                // identity the cancel ended without queueing cannot be re-found on a later pass.
+                gpu.refaults_each = 0;
+            }
+            // Hand every identity whose cancel the hardware completed to RC recovery, as the engine does.
+            while let Some(summary) = ring_state.take_ready_cancelled(true) {
+                let fault = summary.first_cancelled.unwrap();
+                let id = (fault.inst_ptr, fault.page_va);
+                if !recovered.contains(&id) {
+                    recovered.push(id);
+                }
+            }
+            if cancelled_seen {
+                break;
+            }
+        }
+        assert!(cancelled_seen, "the drain never cancelled within the passes");
+        // Both waiting accesses are recovered: A's identity was carried and queued, and B's — read but
+        // never confirmed within the bounded refetch — was queued before the cancel ended its access.
+        assert!(
+            recovered.contains(&(0x3_fbfd_4000, 0xdead_beef_0000)),
+            "A never reached RC recovery: {recovered:?}"
+        );
+        assert!(
+            recovered.contains(&(0x3_fbfd_8000, 0xdead_beef_1000)),
+            "the global cancel ended B's access without queueing its identity: {recovered:?}"
+        );
+    }
+
     /// The Major livelock (CodeRabbit comment 5098211254) at the queue's capacity: more range-less accesses wait than
     /// the cancelled-fault queue can hold, so every fetch is capped below the number of distinct accesses and a packet
     /// is always left unread. The guard defers every confirmed access while any is unread, so at this head nothing is
@@ -2786,6 +2929,11 @@ mod tests {
     /// must still bring every identity the queue can hold to RC recovery. The queue holds 16, so of the 17 distinct
     /// accesses at most 16 can be recovered: the 17th is the bounded overflow loss `REPLAY_CANCEL_GLOBAL` cannot avoid
     /// (its access is ended without its identity queued, and the NACK path reports it missing), not a shown hang.
+    ///
+    /// The bound is asserted at the first completed global cancel, and the mock generates no further refaults once
+    /// that cancel has gone out — the cancel ends every waiting access — so the count is what the first cancel
+    /// delivered and not identities re-found and accumulated across later cancels, which could mask a loss at the
+    /// first one (CodeRabbit's follow-up on this thread).
     #[test]
     fn more_range_less_faults_than_the_queue_holds_still_reach_recovery() {
         const N: u32 = 17;
@@ -2826,12 +2974,17 @@ mod tests {
         // Distinct `(inst_ptr, page_va)` identities RC recovery has taken, so a fix that recovers
         // one access and loses the rest cannot pass (CodeRabbit's Minor).
         let mut recovered: Vec<(u64, u64)> = Vec::new();
+        let mut first_cancel_done = false;
         for _pass in 0..64 {
-            for (slot, pkt) in buf[..ring_size as usize]
-                .iter_mut()
-                .zip(pkts.iter().chain(pkts.iter()))
-            {
-                *slot = *pkt;
+            if !first_cancel_done {
+                // Restore every packet the previous pass read or discarded, for as long as the
+                // accesses wait.
+                for (slot, pkt) in buf[..ring_size as usize]
+                    .iter_mut()
+                    .zip(pkts.iter().chain(pkts.iter()))
+                {
+                    *slot = *pkt;
+                }
             }
             ring_state
                 .service_batch_with_cancel_delivery(
@@ -2842,6 +2995,13 @@ mod tests {
                     false,
                 )
                 .unwrap();
+            if gpu.inner.writes.contains(&CANCEL_GLOBAL) {
+                // The first completed global cancel: it ended every waiting access. No further
+                // refaults are generated for them, so the bound below is what this cancel
+                // delivered, not identities a later pass re-found.
+                first_cancel_done = true;
+                gpu.refaults_each = 0;
+            }
             // Hand every identity whose cancel the hardware completed to RC recovery, as the
             // engine does, and keep the distinct ones.
             while let Some(summary) = ring_state.take_ready_cancelled(true) {
@@ -2851,10 +3011,14 @@ mod tests {
                     recovered.push(id);
                 }
             }
-            if recovered.len() >= expected {
+            if first_cancel_done {
                 break;
             }
         }
+        assert!(
+            first_cancel_done,
+            "the bounded drain never issued its global cancel"
+        );
         // Every recovered identity is one of the waiting accesses, and none is recovered twice.
         assert!(
             recovered.iter().all(|(inst, va)| {
@@ -2865,6 +3029,9 @@ mod tests {
             }),
             "a recovered identity is not one of the waiting accesses"
         );
+        // The 16-identity bound at the first completed global cancel, with no further refaults:
+        // exactly the identities the queue can hold reached recovery; the 17th is the documented
+        // overflow loss `REPLAY_CANCEL_GLOBAL` cannot avoid.
         assert_eq!(
             recovered.len(),
             expected,
