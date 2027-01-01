@@ -1699,7 +1699,7 @@ MODULE_PARM_DESC(v100_bar1_p2p,
                  "Opt-in GV100 PCIe P2P through the peer's BAR1 window instead of the P2P mailbox (default 0 = stock mailbox; 1 = BAR1)");
 
 /*
- * Opt-in GP100 PCIe P2P through the peer's BAR1 (stock divergence SD-PENDING).
+ * Opt-in GP100 PCIe P2P through the peer's BAR1 (stock divergence SD-5516).
  * 0 (default, stock): peer video memory of a GP100 pair is mapped with the peer aperture through
  * the P2P mailbox. 1: each GP100 maps its client heap 1:1 in 2 MiB pages into its BAR1 from offset
  * 512 MiB when its runtime starts, and a PCIe pair of two GP100s that force_p2p allows maps peer

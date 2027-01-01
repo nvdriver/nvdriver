@@ -2946,7 +2946,7 @@ pub(crate) unsafe fn v100_bar1_p2p_pair(_local: u32, _owner: u32) -> bool {
 
 /// Whether the opt-in `gp100_bar1_p2p` sends `local`'s accesses to `owner`'s video memory through
 /// `owner`'s BAR1 peer window instead of the P2P mailbox (`GpuTable::gp100_bar1_p2p_pair`, stock
-/// divergence SD-PENDING).
+/// divergence SD-5516).
 ///
 /// # Safety
 /// As for [`v100_bar1_p2p_pair`].
@@ -2963,7 +2963,7 @@ pub(crate) unsafe fn gp100_bar1_p2p_pair(_local: u32, _owner: u32) -> bool {
 }
 
 /// Whether the `gp100_bar1_p2p` module parameter is on: a GP100 then maps its BAR1 peer window when
-/// its runtime starts (stock divergence SD-PENDING). `false` before the RM API node is registered.
+/// its runtime starts (stock divergence SD-5516). `false` before the RM API node is registered.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn gp100_bar1_p2p_enabled() -> bool {
     // SAFETY: `RMAPI_NODE_PTR` is null or the registered node, which outlives every GPU runtime;
@@ -24663,7 +24663,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_v100_bar1_p2p(node: *mut Node, enabled:
 }
 
 /// Publishes the `gp100_bar1_p2p` module parameter to the RM core (SystemProps, stock divergence
-/// SD-PENDING).
+/// SD-5516).
 ///
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.

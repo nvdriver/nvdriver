@@ -2911,7 +2911,7 @@ pub struct LiveEngine {
     /// so `method_buffers_free` recycles them on immediate free, deferred teardown, and rollback.
     pub raw_method_bufs: KernelVec<(u32, [u64; RUNQUEUES])>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
-    /// The opt-in `gp100_bar1_p2p` window of a GP100 (stock divergence SD-PENDING): video memory in 2 MiB pages
+    /// The opt-in `gp100_bar1_p2p` window of a GP100 (stock divergence SD-5516): video memory in 2 MiB pages
     /// from BAR1 offset 512 MiB, in the tables of `pascal_userd_bar1`, so it goes with them.
     gp100_peer_window: Option<mmu_v2_pascal::Bar1PeerWindow>,
     maxwell_flush: Option<MaxwellFlushPage>,
@@ -13942,7 +13942,7 @@ impl LiveEngine {
         result
     }
 
-    /// The BAR1 peer window of a GP100 (`gp100_bar1_p2p`, stock divergence SD-PENDING), if it is mapped.
+    /// The BAR1 peer window of a GP100 (`gp100_bar1_p2p`, stock divergence SD-5516), if it is mapped.
     pub(crate) const fn gp100_peer_window(&self) -> Option<mmu_v2_pascal::Bar1PeerWindow> {
         self.gp100_peer_window
     }
@@ -13972,7 +13972,7 @@ impl LiveEngine {
 
     /// Maps video memory `[0, video)` 1:1 in 2 MiB pages into this GP100's BAR1 from offset 512 MiB
     /// (`Bar1PeerWindow`), in the BAR1 tables of the USERD pool, and raises the BAR1 limit over it. A PCIe
-    /// peer then writes to this GPU's BAR instead of through the P2P mailbox (stock divergence SD-PENDING).
+    /// peer then writes to this GPU's BAR instead of through the P2P mailbox (stock divergence SD-5516).
     /// Returns the bytes mapped. It needs a GP100 whose USERD pool is bound in BAR1, a BAR1 larger than
     /// 512 MiB and the check through BAR1 to read back what it wrote. A refusal puts the `PDE1` entries and
     /// the limit back; the video memory of the tables goes back to the allocator once that reads back.
@@ -14263,7 +14263,7 @@ impl LiveEngine {
             // SAFETY: `pci` is the live owned PCI token passed to `activate_legacy`.
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0077, 1) };
         }
-        // Opt-in `gp100_bar1_p2p` (stock divergence SD-PENDING): the window goes into the USERD pool's BAR1
+        // Opt-in `gp100_bar1_p2p` (stock divergence SD-5516): the window goes into the USERD pool's BAR1
         // tables, so it needs them; without it PCIe peers keep the P2P mailbox.
         #[cfg(not(nv_rs_edu_guest))]
         if profile.id == ChipId::Gp100
@@ -43690,7 +43690,7 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
-    /// `gp100_bar1_p2p` (stock divergence SD-PENDING): the window maps the 1 GiB heap from BAR1 offset
+    /// `gp100_bar1_p2p` (stock divergence SD-5516): the window maps the 1 GiB heap from BAR1 offset
     /// 512 MiB in 2 MiB pages next to the USERD span, which still maps, and it goes with the USERD binding.
     #[test]
     fn gp100_peer_window_maps_the_client_heap_through_bar1() {

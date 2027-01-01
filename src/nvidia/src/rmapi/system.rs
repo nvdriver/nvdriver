@@ -354,7 +354,7 @@ impl GpuTable {
     }
 
     /// Whether the opt-in `gp100_bar1_p2p` routes peer video memory between `gpu_a` and `gpu_b` through
-    /// the owner's BAR1 peer window instead of the P2P mailbox (stock divergence SD-PENDING): the option
+    /// the owner's BAR1 peer window instead of the P2P mailbox (stock divergence SD-5516): the option
     /// is on, both GPUs are GP100, PCIe P2P is allowed for the pair and neither has an active NVLink to
     /// the other (an SXM2 P100 pair keeps the peer aperture). The owner must also have its window
     /// (`LiveEngine::gp100_peer_window`); without one the caller keeps the mailbox.
@@ -1886,7 +1886,7 @@ mod tests {
         assert!(table.v100_bar1_p2p_pair(A, B));
     }
 
-    /// `gp100_bar1_p2p` (stock divergence SD-PENDING): off by default; on, only a PCIe-allowed pair of
+    /// `gp100_bar1_p2p` (stock divergence SD-5516): off by default; on, only a PCIe-allowed pair of
     /// two GP100s without NVLink between them takes the BAR1 route. A GV100, a pair with an active
     /// NVLink (SXM2), `force_p2p=0`, a translating IOMMU and one GPU with itself keep the mailbox, and
     /// `v100_bar1_p2p` does not turn it on.

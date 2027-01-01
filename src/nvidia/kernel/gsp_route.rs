@@ -16665,7 +16665,7 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
 
 /// P2P through the owner's BAR1 identity window: between GPUs one of which is a GA10x, between two GV100s
 /// with the opt-in `v100_bar1_p2p` (stock divergence SD-5488), or between two GP100s with the opt-in
-/// `gp100_bar1_p2p` (stock divergence SD-PENDING; stock GV100 and GP100 PCIe P2P use the mailbox). Returns
+/// `gp100_bar1_p2p` (stock divergence SD-5516; stock GV100 and GP100 PCIe P2P use the mailbox). Returns
 /// the bus address of `owner`'s video memory at `vram_off` (`len` bytes) in that window (the GA10x one maps all of
 /// VRAM; a V100's nvdriver window as far as `bar1_identity_bytes` says; a P100's the client heap from BAR1 offset
 /// 512 MiB, `Bar1PeerWindow`). The mapping GPU's PTEs then point there with

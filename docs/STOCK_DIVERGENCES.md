@@ -1451,7 +1451,7 @@ Existing entries keep their original numbers.
   `kernel-open/nvidia/rmapi_node.c` (`v100_bar1_p2p`), comment `stock divergence SD-5488`.
 - **Status:** open, opt-in. Host tests cover the pair selection. Not yet measured on GV100 hardware.
 
-### SD-PENDING: opt-in GP100 PCIe peer mappings through a BAR1 window of the owner instead of the P2P mailbox
+### SD-5516: opt-in GP100 PCIe peer mappings through a BAR1 window of the owner instead of the P2P mailbox
 - **Stock:** a GP100 PCIe peer mapping uses the peer aperture (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` with a peer
   id), and the `NV50_P2P` object programs the PCIe P2P mailbox between the two GPUs (580.178.04
   `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm`, `busSetupMailboxLocal_GP100` `_nv018646rm`,
@@ -1485,7 +1485,7 @@ Existing entries keep their original numbers.
   (`map_gp100_peer_window`, `check_gp100_peer_window`, `start_gp100_peer_window`), `src/nvidia/src/rmapi/system.rs`
   (`GpuTable::gp100_bar1_p2p_pair`), `src/nvidia/kernel/rmapi_node.rs` (`gp100_bar1_p2p_pair`, `gp100_peer_bus`,
   `nv_rs_rmapi_set_gp100_bar1_p2p`), `src/nvidia/kernel/gsp_route.rs` (`pcie_peer_bar1`),
-  `kernel-open/nvidia/rmapi_node.c` (`gp100_bar1_p2p`), comment `stock divergence SD-PENDING`.
+  `kernel-open/nvidia/rmapi_node.c` (`gp100_bar1_p2p`), comment `stock divergence SD-5516`.
 - **Status:** open, opt-in. Host tests cover the window layout, the mapping in the PRAMIN/BAR1 mock, the refusals and
   the pair selection. Not yet measured on GP100 hardware (`p100-p2p-bar1`).
 

@@ -1147,7 +1147,7 @@ pub mod mmu_v2_pascal {
         }
     }
 
-    /// The opt-in `gp100_bar1_p2p` window (stock divergence SD-PENDING): video memory from offset 0 mapped
+    /// The opt-in `gp100_bar1_p2p` window (stock divergence SD-5516): video memory from offset 0 mapped
     /// 1:1 in 2 MiB pages into a GP100's BAR1 from [`Self::VA`], so a PCIe peer writes to the owner's
     /// BAR instead of going through the P2P mailbox. It sits in the BAR1 tables of the USERD pool
     /// ([`Bar1VramSpan`]): that span uses `PDE1` index 0, the window `PDE1` index 1 and up, one
