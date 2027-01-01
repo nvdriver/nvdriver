@@ -347,6 +347,10 @@ static bool gp100_signed_gr;
 module_param(gp100_signed_gr, bool, 0400);
 MODULE_PARM_DESC(gp100_signed_gr, "Opt in to starting FECS and GPCCS on a Tesla P100 PCIe 16 GB (10de:15f8) with the signed firmware of driver 580.178.04, which CUDA needs (default: 0)");
 bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
+static bool gp100_open_loop;
+module_param(gp100_open_loop, bool, 0400);
+MODULE_PARM_DESC(gp100_open_loop, "With gp100_signed_gr=1 only: raise the core clock of a Tesla P100 to 1012.5 MHz (NDIV 80) at the boot voltage without the PMU, back to the VBIOS clocks at 80 C until 70 C and when the runtime stops, stock divergences SD-5140 and SD-5484 (default: 0)");
+bool nv_rs_gp100_open_loop(void) { return gp100_open_loop; }
 /* A reboot, a power off or a kexec has begun: no GP100 is opened any more, stock divergence SD-262. A sleep does not
  * count: the machine runs again before its devices resume. */
 static bool nv_rs_going_down(void)
@@ -3037,6 +3041,16 @@ void nv_rs_gp100_signed_gr_log(struct nv_rs_pci *pci, u32 main_bytes, u32 zcull_
     dev_info(nv_rs_pci_device(pci),
              "gp100_signed_gr: FECS and GPCCS run, context bytes: main 0x%x, zcull 0x%x, pm 0x%x\n",
              main_bytes, zcull_bytes, pm_bytes);
+}
+/* gp100_open_loop, src/nvidia/kernel/gp100_signed_gr.rs: a clock line, or with `hex` a register and its word. */
+void nv_rs_gp100_open_loop_log(struct nv_rs_pci *pci, const char *what, u32 first, u32 second, bool hex)
+{
+    if (!pci || !what)
+        return;
+    if (hex)
+        dev_warn(nv_rs_pci_device(pci), "%s 0x%08x 0x%08x\n", what, first, second);
+    else
+        dev_info(nv_rs_pci_device(pci), "%s %u %d\n", what, first, (int)second);
 }
 void nv_rs_open_trace(const char *where)
 {

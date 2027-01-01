@@ -2686,6 +2686,9 @@ u32 nv_rs_gp100_events(void) { return fixture_gp100_events_mask; }
 static bool fixture_gp100_signed_gr;
 void fixture_gp100_signed_gr_set(bool on) { fixture_gp100_signed_gr = on; }
 bool nv_rs_gp100_signed_gr(void) { return fixture_gp100_signed_gr; }
+static bool fixture_gp100_open_loop;
+void fixture_gp100_open_loop_set(bool on) { fixture_gp100_open_loop = on; }
+bool nv_rs_gp100_open_loop(void) { return fixture_gp100_open_loop; }
 u32 nv_rs_gp100_stop_reason(void *);
 int nv_rs_gp100_check_stopped(void *pci) { return nv_rs_gp100_stop_reason(pci) ? -5 : 0; }
 void nv_rs_gp100_signed_gr_log(void *, u32, u32, u32) { abort(); }
@@ -2752,6 +2755,17 @@ void nv_rs_legacy_fw_log(void *, const uint8_t *what, int err)
              (const char *)what, err);
 }
 void nv_rs_legacy_no_compute_log(void *, u32, int, u32) {}
+void nv_rs_gp100_open_loop_log(void *, const uint8_t *what, u32 first, u32 second, bool hex)
+{
+    size_t used = strlen(fixture_legacy_fw_log);
+
+    if (hex)
+        snprintf(fixture_legacy_fw_log + used, sizeof(fixture_legacy_fw_log) - used,
+                 "%s 0x%08x 0x%08x\n", (const char *)what, first, second);
+    else
+        snprintf(fixture_legacy_fw_log + used, sizeof(fixture_legacy_fw_log) - used,
+                 "%s %u %d\n", (const char *)what, first, (int)second);
+}
 /* Only a start that activates its engines gets to these, and no kernel-unit test does. */
 void *nv_rs_pci_pdev(void *) { if (!test_link_caps_armed) abort(); return 0; }
 int nv_rs_pci_bar0_info(void *, u64 *, u64 *, u64 *) { if (!test_link_caps_armed) abort(); return -1; }
