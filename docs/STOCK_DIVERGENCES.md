@@ -798,6 +798,36 @@ Existing entries keep their original numbers.
   and 725 mV at 1170 MHz), three matrix products at a 220 W limit took 6 to 9 % less time than at the defaults on the
   first Quadro, and about the same time (within 3 %) on the second.
 
+### SD-5499: the core clock of a Tesla P4 runs open loop at the boot voltage
+
+- **Stock:** 580.196.11 on a Tesla P4 (`10de:1bb3`) raises the core clock through its PMU and Boost 3.0 with the
+  voltage of its VF curve: `nvidia-smi` shows 1113 MHz under load, a dependent-integer chain measures about 1075 MHz,
+  and it idles at P8, 442 MHz (#897, comment 8219683633). The P-state table of the P4 VBIOS has P8 at GPC2CLK,
+  XBAR2CLK and SYS2CLK 911000 kHz and P0 up to 3062000, 2986000 and 2759000 kHz; the boost virtual P-state has
+  GPC2CLK 2227000 kHz (`tests/oracles/gp104-p4-clock-tables.txt`, `docs/gp102-p40-clock-controls.md`).
+- **nvdriver:** nothing asks the PMU for a clock on GP104, so the VBIOS's P8 multipliers (NDIV 36, 455.6 MHz) stay
+  in the fixed mode of `SW_FREQ_REQ`. With `p4_gpc_ndiv=N` the runtime worker writes the GPC (`0x132a58`), XBAR
+  (`0x136458`) and SYS (`0x136e58`) multipliers itself: the GPC to N (at most 88, 1113.75 MHz), XBAR and SYS to 97 and
+  90 % of it (the ratio of the P0 maxima above), never below 36. Moves are four multipliers, 1 ms apart, followers up
+  before the core and down after it, each write read back. It never writes a voltage: the rail PWM words
+  (`0x20340`..`0x2034c`) are read at the start and at every 200 ms tick, and a word that changes or does not read
+  puts the VBIOS's clocks back. So do 80 °C (until 70 °C), no temperature, `idle_pstate_delay_s` without load when
+  `idle_pstate=1` (load is `NV_PGRAPH_STATUS` non-zero or an RM call that schedules work), a request word that is not
+  the one it last wrote (left alone, the others go back), a failed write or readback (both stop the controller until
+  the runtime restarts), and the runtime stop (unbind, unload, suspend, AER, removal), which restores the exact
+  words found. It starts only on a GP104 Tesla P4 whose three requests are fixed at NDIV 36.
+- **Why:** on master the P4 runs CUDA at about 457 MHz, 42 % of stock's clock (#897: 8.1 against 53.6 tok/s with
+  the memory clock and PCIe gaps). The PMU clock path of #1483 is for a GTX 1080 and is not merged.
+- **Stock's likely reason:** its closed loop raises the voltage with the clock and lowers the clock when the rail
+  droops; an open loop at a fixed voltage has neither. Read from the design, not measured.
+- **Suspect it when:** wrong results, an Xid 13/31/43 or an SM exception on a P4 with `p4_gpc_ndiv` set that goes
+  away with `p4_gpc_ndiv=0` or a lower value; a P4 that draws more power than stock at the same clock; or `dmesg`
+  shows `p4_gpc_ndiv: stopped` (the register and word it found) or `not started`.
+- **Code:** `src/nvidia/src/gpu/gp104_open_loop.rs`, `src/nvidia/kernel/adapter_start.rs` (`P4Clock`), parameter in
+  `kernel-open/nvidia/gpu_owner.c`; comment `stock divergence SD-5499` at both Rust sites.
+- **Status:** open, opt-in (default `p4_gpc_ndiv=0`). Not run on hardware yet: the highest multiplier that is correct
+  at the boot voltage is to be found with a known-answer check at each step (hw-results `p4-core-clock-*`).
+
 ### SD-5031: above 1290 MHz the curve of a GV100 can raise the rail
 
 - **Stock:** the PMU takes the rail of every GPC clock from the V/F curve of the card (PERF table `0x20`, VFE

@@ -2812,6 +2812,10 @@ int nv_rs_open_trace_enabled(void) { return 0; }
 u32 nv_rs_vram_limit_mb(void) { return 0; }
 size_t nv_rs_vram_limit_mb_map_copy(uint8_t *, size_t) { return 0; }
 u32 nv_rs_p100_hbm_ndiv(void) { return 0; }
+u32 nv_rs_p4_gpc_ndiv(void) { return 0; }
+bool nv_rs_idle_pstate(void) { return true; }
+u32 nv_rs_idle_pstate_delay_s(void) { return 5; }
+void nv_rs_p4_clock_log(void *, const uint8_t *, u32, u32, bool) {}
 size_t nv_rs_p100_hbm_ndiv_map_copy(uint8_t *, size_t) { return 0; }
 u32 nv_rs_gddr5x_timing_profile(void) { return 0; }
 u32 nv_rs_gm107_elcg(void) { return 0; }
