@@ -107,8 +107,10 @@ static inline ktime_t nv_rs_kms_ktime_get(void)
 #define ktime_get_ns() nv_rs_kms_ktime_get_ns()
 #define ktime_get_boottime_ns() nv_rs_kms_ktime_get_ns()
 #ifdef CONFIG_X86
+/* stock divergence SD-5246: keep WC in module builds (pgprot_writecombine is GPL-only); cachemode2protval must be usable from a module. */
 #undef pgprot_writecombine
-#define pgprot_writecombine(prot) pgprot_noncached(prot)
+#define pgprot_writecombine(prot) \
+	__pgprot((pgprot_val(prot) & ~_PAGE_CACHE_MASK) | cachemode2protval(_PAGE_CACHE_MODE_WC))
 #endif
 #endif
 

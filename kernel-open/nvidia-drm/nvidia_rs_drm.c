@@ -53,8 +53,10 @@
 
 #define dma_map_sgtable(dev, sgt, dir, attrs) nv_rs_dma_map_sgt(dev, sgt, dir, attrs)
 #ifdef CONFIG_X86
+/* stock divergence SD-5246: keep WC in module builds (pgprot_writecombine is GPL-only); cachemode2protval must be usable from a module. */
 #undef pgprot_writecombine
-#define pgprot_writecombine(prot) pgprot_noncached(prot)
+#define pgprot_writecombine(prot) \
+	__pgprot((pgprot_val(prot) & ~_PAGE_CACHE_MASK) | cachemode2protval(_PAGE_CACHE_MODE_WC))
 #endif
 #endif
 
@@ -983,6 +985,18 @@ static int nv_rs_gem_zap_mappings_bounded(struct drm_gem_object *obj,
  * counted deferred put keeps dmabuf (and thus entry) alive until popped. */
 static DEFINE_SPINLOCK(nv_rs_vidmem_put_lock);
 static LIST_HEAD(nv_rs_vidmem_put_list);
+
+/* stock divergence SD-5246: module builds cannot call dma_buf_put() (GPL-only); drop the file reference directly. */
+static void nv_rs_drm_dmabuf_put(struct dma_buf *dmabuf)
+{
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_DMABUF)
+	dma_buf_put(dmabuf);
+#else
+	if (dmabuf && dmabuf->file)
+		fput(dmabuf->file);
+#endif
+}
+
 static void nv_rs_vidmem_put_work_fn(struct work_struct *work)
 {
 	(void)work;
@@ -1007,14 +1021,8 @@ static void nv_rs_vidmem_put_work_fn(struct work_struct *work)
 		entry->put_queued = false;
 		spin_unlock_irqrestore(&nv_rs_vidmem_put_lock, flags);
 
-		while (puts--) {
-#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_DMABUF)
-			dma_buf_put(dmabuf);
-#else
-			if (dmabuf && dmabuf->file)
-				fput(dmabuf->file);
-#endif
-		}
+		while (puts--)
+			nv_rs_drm_dmabuf_put(dmabuf);
 	}
 }
 static DECLARE_WORK(nv_rs_vidmem_put_work, nv_rs_vidmem_put_work_fn);
@@ -2566,12 +2574,7 @@ static struct dma_buf *nv_rs_gem_prime_export(struct drm_gem_object *obj, int fl
 			    mem->bar1_peer_suspended) {
 				mutex_unlock(&mem->bar1_lock);
 				kfree(entry);
-#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_DMABUF)
-				dma_buf_put(dmabuf);
-#else
-				if (dmabuf && dmabuf->file)
-					fput(dmabuf->file);
-#endif
+				nv_rs_drm_dmabuf_put(dmabuf);
 				nv_rs_kms_exit(idx);
 				return ERR_PTR(-ENODEV);
 			}
@@ -2582,12 +2585,7 @@ static struct dma_buf *nv_rs_gem_prime_export(struct drm_gem_object *obj, int fl
 			if (IS_ERR(priv)) {
 				mutex_unlock(&mem->bar1_lock);
 				kfree(entry);
-#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_DMABUF)
-				dma_buf_put(dmabuf);
-#else
-				if (dmabuf && dmabuf->file)
-					fput(dmabuf->file);
-#endif
+				nv_rs_drm_dmabuf_put(dmabuf);
 				nv_rs_kms_exit(idx);
 				return ERR_CAST(priv);
 			}
