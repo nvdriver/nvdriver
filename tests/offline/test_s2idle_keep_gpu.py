@@ -106,6 +106,7 @@ static void nv_rs_ga10x_sleep_discard(u32 id) { (void)id; assert(asleep); kept =
 static bool unsupported; static bool nv_rs_ga10x_sleep_supported(u32 id) { (void)id; return !unsupported; }
 static bool exported; static bool nv_rs_dmabuf_any_live(void) { return exported; }
 static bool nv_rs_ga10x_asleep(u32 id) { (void)id; return asleep; }
+static void nv_rs_idle_resumed(struct pci_dev *p) { (void)p; }
 static int nv_rs_ga10x_sleep_restore(u32 id, bool powered)
 {
     int error = !powered ? -EIO : kept ? restore_error : -EBUSY;
@@ -462,7 +463,7 @@ class S2idleKeepGpu(unittest.TestCase):
                 "nv_rs_pm_running", "nv_rs_pm_session_alive", "nv_rs_pm_save_state", "nv_rs_pm_target",
                 "nv_rs_pm_can_save", "nv_rs_pmops_prepare", "nv_rs_pm_stays_on", "nv_rs_pm_saved",
                 "nv_rs_pm_power_on_saved", "nv_rs_pm_restore_saved", "nv_rs_pm_resume_saved",
-                "nv_rs_pm_restart_later", "nv_rs_pm_resume_last", "nv_rs_pmops_complete", "nv_rs_pm_restart_blocked", "nv_rs_pm_restart_asleep",
+                "nv_rs_pm_queue_restart", "nv_rs_pm_restart_later", "nv_rs_pm_resume_last", "nv_rs_pmops_complete", "nv_rs_pm_restart_blocked", "nv_rs_pm_restart_asleep",
                 "nv_rs_pm_restart_one", "nv_rs_pm_turn", "nv_rs_pm_quiesce", "nv_rs_pm_system_suspend", "nv_rs_pm_system_resume",
                 "nv_rs_pmops_freeze", "nv_rs_pmops_thaw", "nv_rs_pmops_restore", "nv_rs_pmops_suspend",
                 "nv_rs_pmops_suspend_noirq", "nv_rs_pmops_resume_noirq", "nv_rs_pmops_resume")

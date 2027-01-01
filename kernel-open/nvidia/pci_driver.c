@@ -32,6 +32,7 @@ static struct pci_driver nv_rs_driver;
 #include "pci_driver.h"
 #include "pci_aer.h"
 #include "entry_gate.h"
+#include "idle_power.h"
 #include "platform_driver.h"
 #include "sriov_reveal.h"
 #include "gpu_owner.h"
@@ -114,6 +115,10 @@ MODULE_PARM_DESC(rtd3_enable, "Opt-in runtime PM (RTD3 / D3cold) autosuspend for
 static unsigned int rtd3_delay_ms = 500;
 module_param(rtd3_delay_ms, uint, 0444);
 MODULE_PARM_DESC(rtd3_delay_ms, "RTD3 autosuspend idle delay in ms when rtd3_enable=1 (default: 500)");
+/* stock divergence SD-83 */
+static bool rtd3_idle;
+module_param(rtd3_idle, bool, 0444);
+MODULE_PARM_DESC(rtd3_idle, "With rtd3_enable=1: also power a GPU off that programs have open but do not use, and keep their state in system memory meanwhile (GB20x with 580, AD10x with 615; experimental; default: 0)");
 
 /* stock divergence SD-170 */
 static int s2idle_keep_gpu;
@@ -376,6 +381,11 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         pm_runtime_put_autosuspend(&pdev->dev);
         dev_info(&pdev->dev, "RTD3 runtime PM armed (autosuspend=%u ms, d3cold_allowed=%u)\n",
                  rtd3_delay_ms, pdev->d3cold_allowed ? 1u : 0u);
+        if (rtd3_idle) {
+            error = nv_rs_idle_arm(pdev, owner, nv_rs_pdev_gpu_id(pdev));
+            if (error)
+                dev_warn(&pdev->dev, "rtd3_idle=1: no idle sleep (%d)\n", error);
+        }
     } else if (rtd3_enable) {
         dev_warn(&pdev->dev,
                  "invalid rtd3_delay_ms=%u (> INT_MAX); leaving RTD3 runtime PM disabled\n",
@@ -444,6 +454,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     if (nv_rs_rtd3_active()) {
         pm_runtime_get_sync(&pdev->dev);
+        nv_rs_idle_disarm(pdev);
         pm_runtime_forbid(&pdev->dev);
         pm_runtime_dont_use_autosuspend(&pdev->dev);
     }
@@ -626,7 +637,8 @@ static bool nv_rs_pm_runtime_can_retry(struct pci_dev *pdev)
         return false;
     gpu = nv_rs_gpu_owner_state(owner);
     return nv_rs_gpu_pm_is_runtime_suspended(gpu) ||
-           nv_rs_gpu_pm_is_suspended(gpu);
+           nv_rs_gpu_pm_is_suspended(gpu) ||
+           nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev));
 }
 
 static void nv_rs_pm_return_to_d3hot(struct pci_dev *pdev, bool disable_device)
@@ -1309,14 +1321,24 @@ static void nv_rs_pm_queue_modeset_resume(struct nv_rs_gpu_owner *owner)
     nv_rs_pm_queue_resume_work();
 }
 
-static void nv_rs_pm_restart_later(void)
+static void nv_rs_pm_queue_restart(unsigned int delay_ms)
 {
     unsigned long flags;
 
     spin_lock_irqsave(&nv_rs_pm_wq_lock, flags);
     if (!nv_rs_pm_wq_stopping)
-        queue_delayed_work(system_freezable_wq, &nv_rs_pm_restart_work, msecs_to_jiffies(5000));
+        queue_delayed_work(system_freezable_wq, &nv_rs_pm_restart_work, msecs_to_jiffies(delay_ms));
     spin_unlock_irqrestore(&nv_rs_pm_wq_lock, flags);
+}
+
+static void nv_rs_pm_restart_later(void)
+{
+    nv_rs_pm_queue_restart(5000);
+}
+
+void nv_rs_pm_restart_soon(void)
+{
+    nv_rs_pm_queue_restart(0);
 }
 
 /* A hibernation image was made while a GPU was saved: the GPU stays off while it is written. The image itself has this
@@ -1393,6 +1415,8 @@ static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
         if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)) ? !nv_rs_pm_restart_asleep(dev, pdev, owner)
                                                         : !nv_rs_pm_restart_blocked(dev, owner, false))
             *(bool *)blocked = true;
+        else
+            nv_rs_idle_resumed(pdev); /* if it was an idle sleep that it did not come back from */
         nv_rs_gate_open(dev);
     }
     device_unlock(dev);
@@ -1488,6 +1512,7 @@ static int nv_rs_pm_notify(struct notifier_block *block, unsigned long event, vo
     (void)block;
     (void)data;
     if (prepare) {
+        nv_rs_idle_system_sleep(true);
         cancel_delayed_work_sync(&nv_rs_pm_restart_work);
         cancel_work_sync(&nv_rs_pm_resume_work);
     }
@@ -1499,6 +1524,8 @@ static int nv_rs_pm_notify(struct notifier_block *block, unsigned long event, vo
         error = driver_for_each_device(&nv_rs_driver.driver, NULL, &passes, nv_rs_pm_quiesce);
     }
     nv_rs_pm_image_made = false;
+    if (!prepare || error) /* a notifier that fails gets no second call */
+        nv_rs_idle_system_sleep(false);
     if (!prepare)
         nv_rs_pm_queue_resume_work();
     return notifier_from_errno(error);
@@ -1648,6 +1675,50 @@ static int nv_rs_pmops_restore(struct device *dev)
 
 static int nv_rs_pmops_runtime_resume(struct device *dev);
 
+/* An idle sleep (idle_power.h): the programs' mappings are gone and GR0 is quiet. What is saved stays valid until
+ * nv_rs_pm_idle_resume(): nothing reaches the GPU without waking it. */
+static int nv_rs_pm_idle_suspend(struct pci_dev *pdev, u32 gpu_id)
+{
+    int error;
+
+    if (nv_rs_dmabuf_any_live())
+        return -EBUSY;
+    error = nv_rs_ga10x_sleep_save(gpu_id, false);
+    if (error) {
+        dev_warn(&pdev->dev, "idle sleep: not saved (%d), the GPU stays on\n", error);
+        return -EBUSY; /* nv_rs_idle_try() gives the programs the GPU back */
+    }
+    error = nv_rs_pm_enter_d3hot(pdev, true);
+    if (error)
+        dev_warn(&pdev->dev, "idle sleep: the PCI configuration was not saved (%d)\n", error);
+    return 0; /* saved and disabled: only a resume brings it back */
+}
+
+static int nv_rs_pm_idle_resume(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id)
+{
+    int error = nv_rs_pm_power_on_saved(dev, pdev, owner);
+
+    if (error) {
+        /* The next use tries again. After a second failure the programs' state is given up, as after a system sleep
+         * (nv_rs_pm_resume_last), and the GPU is restarted when it powers on. */
+        if (nv_rs_idle_wake_failed(pdev) == 2) {
+            dev_err(dev, "idle sleep: the GPU does not power on: its programs are lost, and it is tried again until it does\n");
+            nv_rs_ga10x_sleep_discard(gpu_id);
+            nv_rs_rmapi_fail_user_mappings(gpu_id);
+            nv_rs_pm_restart_later();
+        }
+        nv_rs_pm_schedule_runtime_err_recovery(owner, gpu_id);
+        return -EIO;
+    }
+    if (nv_rs_ga10x_sleep_restore(gpu_id, true) || !nv_rs_ga10x_sleep_end(gpu_id)) {
+        /* Not from here: the restart changes the runtime PM state, which waits for this callback. */
+        dev_err(dev, "idle sleep: the saved GPU state did not return: restarting the GPU without its programs\n");
+        nv_rs_pm_restart_soon();
+    }
+    nv_rs_idle_resumed(pdev);
+    return 0;
+}
+
 static int nv_rs_pmops_runtime_suspend(struct device *dev)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
@@ -1665,6 +1736,11 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
 
     gpu = nv_rs_gpu_owner_state(owner);
     gpu_id = nv_rs_pdev_gpu_id(pdev);
+    if (nv_rs_idle_is_sleep(pdev)) {
+        error = nv_rs_pm_idle_suspend(pdev, gpu_id);
+        nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+        return error;
+    }
     decision = nv_rs_gpu_pm_runtime_suspend(gpu, nv_rs_gpu_owner_runtime_active(owner),
                                             nv_rs_gpu_owner_runtime_pm_parked(owner));
     if (decision == 1) {
@@ -1725,6 +1801,8 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     if (!owner)
         return 0;
     gpu_id = nv_rs_pdev_gpu_id(pdev);
+    if (nv_rs_idle_is_sleep(pdev) && nv_rs_ga10x_asleep(gpu_id))
+        return nv_rs_pm_idle_resume(dev, pdev, owner, gpu_id);
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
         nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);

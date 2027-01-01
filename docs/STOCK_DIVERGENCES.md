@@ -3191,7 +3191,7 @@ Existing entries keep their original numbers.
 - **Code**: `gsp_route::fail_channels`, `ga10x_objects::write_notifier_slot`, `Ga10xGpu::quarantine_skipped_teardown`.
 - **Status**: Open.
 
-### SD-83: runtime D3 is opt-in and works only while no client has the GPU open
+### SD-83: runtime D3 is opt-in, and with a client only as an idle sleep that is opt-in too
 
 - **Stock**: `NVreg_DynamicPowerManagement` defaults to 3: the GPU powers down after a period of inactivity on Ampere or
   later notebooks (mode 2, fine-grained), and never elsewhere. Mode 1 (coarse-grained) powers it down while it is not
@@ -3203,14 +3203,32 @@ Existing entries keep their original numbers.
   (`dynamic-power.c:2779-2786`). The suspend stops the runtime worker and, as stock, leaves the choice of D3cold or
   D3hot to the PCI core. A GV100 that was opened stays in D0: its parked runtime worker holds the operation lock that
   the suspend needs. `NVreg_DynamicPowerManagement` has no effect.
-- **Why**: a runtime suspend forgets that the client heap is zeroed, so each resume zeroes all of it again (~95 GiB on
-  GB202). That is too much to do by default, and mode 2 needs a video memory save or self-refresh that is not wired.
+  With `rtd3_idle=1` as well (default 0; GB20x with the 580 GSP-RM, AD10x with the 615 one) an open GPU that is unused
+  sleeps too, as in stock's mode 2, and `power` reports `Enabled (fine-grained)`. Like stock, it looks every 5 s
+  (`rtd3_idle_check_ms`), needs two unused looks in a row, takes the programs' BAR mappings away and waits 200 ms for an
+  access before it sleeps. What differs from mode 2:
+  - It always saves the used video memory to system memory, with the save of `sleep_save_vram` (SD-190), and powers all of
+    the GPU off (stock's GCOFF). GC6, which keeps the memory in self-refresh, is not wired. With more than
+    `rtd3_idle_vram_mb` (1024, stock's cap for GCOFF) in use the GPU stays awake, where stock uses GC6.
+  - Any ioctl between two looks counts as use. In stock only one that runs during the look does, so there a program that
+    polls NVML lets the GPU sleep and wakes it each time; here it keeps it awake.
+  - It stays awake while a program has a GPU VA space in UVM (CUDA), video memory is exported as a dma-buf, a head is
+    lit, or a KMS buffer has a BAR1 address. `power` names what blocked it at the last look.
+  - Every ioctl wakes every armed GPU, also one that is for another GPU.
+  - Each wake-up boots GSP-RM again and queues the free client heap to be zeroed (`zero_heap_after_sleep`), as after a
+    system sleep. Stock's GCOFF also loses the memory; how long either takes per wake-up is not measured.
+  - In a sleep no monitor is detected by the GPU. An ACPI display notification (`0x80`, `0x81`) wakes it, and after each
+    wake-up DRM looks at the connectors again.
+- **Why**: a runtime suspend without a client forgets that the client heap is zeroed, so each resume zeroes all of it
+  again (~95 GiB on GB202). That is too much to do by default. `rtd3_idle` has not run on a GPU yet.
 - **Stock's likely reason**: guess: an idle notebook GPU costs battery life, and applications such as a compositor keep
   the GPU open for the whole session.
-- **Suspect it when**: a GPU stays in D0 at idle (`rtd3_enable` is 0, a program still has it open, or it is a GV100), or
-  the first open after an idle time is slow with `rtd3_enable=1`.
-- **Code**: `rtd3_enable` and `nv_rs_probe` in `kernel-open/nvidia/pci_driver.c` (comment `stock divergence SD-83`),
-  `nv_rs_pci_pm_hold_acquire` in `pci_adapter.c`.
+- **Suspect it when**: a GPU stays in D0 at idle (`rtd3_enable` is 0, a program still has it open without `rtd3_idle`, or
+  it is a GV100), the first use after an idle time is slow, or, with `rtd3_idle=1`, a program loses its GPU context
+  after an idle time or a monitor is not noticed.
+- **Code**: `rtd3_enable`, `rtd3_idle` and `nv_rs_probe` in `kernel-open/nvidia/pci_driver.c` (comment
+  `stock divergence SD-83`), `kernel-open/nvidia/idle_power.c`, `nv_rs_pci_pm_lend` and `nv_rs_pci_pm_hold_acquire` in
+  `pci_adapter.c`, `IdlePolicy` in `src/nvidia/src/gpu/rtd3_pm.rs`. All of it needs `-DNV_RS_GPL_PM_RUNTIME=1` (SD-5223).
 - **Status**: Open.
 
 ### SD-5274: the last power level from the firmware is applied again when the GPU starts

@@ -10587,6 +10587,7 @@ mod tests {
             "pm_runtime_allow(",
             "pm_runtime_put_autosuspend(",
             "nv_rs_rmapi_set_rtd3_enabled(",
+            "nv_rs_idle_arm(",
         ] {
             assert!(
                 enabled.contains(call),
@@ -10597,7 +10598,14 @@ mod tests {
                 "probe calls {call} with RTD3 off"
             );
         }
-        const ALLOWED: [(&str, &str, usize); 12] = [
+        const ALLOWED: [(&str, &str, usize); 13] = [
+            (
+                // The idle sleep (`rtd3_idle`, armed by probe only with RTD3 on), balancing a get in each case. It
+                // saves the used video memory, and its wake-up zeroes the free heap (`zero_heap_after_sleep`).
+                "kernel-open/nvidia/idle_power.c",
+                "pm_runtime_put_noidle(",
+                2,
+            ),
             (
                 // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
                 "kernel-open/nvidia/pci_driver.c",

@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+/* The idle sleep described in idle_power.h. */
+#include <linux/atomic.h>
+#include <linux/delay.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/pci.h>
+#include <linux/pm_runtime.h>
+#include <linux/rwsem.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+#include "acpi_power_adapter.h"
+#include "dmabuf_p2p.h"
+#include "gpu_owner.h"
+#include "idle_power.h"
+#include "pci_adapter.h"
+#include "rmapi_node.h"
+#include "uvm_node.h"
+
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
+
+#define NV_RS_IDLE_GPUS 32 /* as NV_RS_RMAPI_MAX_GPUS; also the bits of nv_rs_idle_get_all() */
+/* After the programs' mappings are gone: work that was submitted just before ends, or its program touches the GPU again.
+ * GC6_BAR1_BLOCKER_CHECK_AND_METHOD_FLUSH_TIME (580.178.04 dynamic-power.c). */
+#define NV_RS_IDLE_SETTLE_MS 200
+
+static unsigned int rtd3_idle_check_ms = 5000;
+module_param(rtd3_idle_check_ms, uint, 0644);
+MODULE_PARM_DESC(rtd3_idle_check_ms, "rtd3_idle=1: milliseconds between two looks at an open GPU; it sleeps after it was found unused twice in a row (default: 5000, as stock; at least 1000)");
+/* GCOFF_DYNAMIC_PM_MAX_FB_SIZE_MB (580.178.04 dynamic-power.c) */
+static unsigned int rtd3_idle_vram_mb = 1024;
+module_param(rtd3_idle_vram_mb, uint, 0644);
+MODULE_PARM_DESC(rtd3_idle_vram_mb, "rtd3_idle=1: a GPU whose programs use more video memory than this many MiB stays awake (default: 1024, as stock's limit)");
+
+extern u32 nv_rs_ga10x_idle_blockers(u32 gpu_id);
+extern bool nv_rs_ga10x_asleep(u32 gpu_id);
+extern void nv_rs_ga10x_sleep_reserve(u32 gpu_id, bool reserve);
+extern bool nv_rs_ga10x_sleep_quiesce(u32 gpu_id);
+extern bool nv_rs_ga10x_sleep_end(u32 gpu_id);
+extern bool nv_rs_idle_observe(void *policy, u64 activity, u32 blockers);
+extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
+extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+
+struct nv_rs_idle_gpu {
+    struct pci_dev *pdev; /* NULL: free */
+    struct nv_rs_pci *pci;
+    struct nv_rs_gpu_owner *owner;
+    u32 gpu_id;
+    bool stopping;
+    unsigned int failed;  /* wake-ups in a row that did not power the GPU on */
+    bool sleeping;        /* from before the references are lent until the GPU is back */
+    u32 blockers;
+    u64 policy[2];        /* nv_rs_core::gpu::rtd3_pm::IdlePolicy */
+    atomic64_t activity;
+    atomic64_t sleeps;
+    atomic_t users;       /* references that nv_rs_idle_get*() gave out */
+    struct delayed_work look;
+    struct work_struct resumed;
+};
+
+static struct nv_rs_idle_gpu nv_rs_idle_gpus[NV_RS_IDLE_GPUS];
+/* Readers look a GPU up; arm and disarm write. nv_rs_idle_lock guards the same for those that cannot sleep. */
+static DECLARE_RWSEM(nv_rs_idle_sem);
+static DEFINE_SPINLOCK(nv_rs_idle_lock);
+static DECLARE_WAIT_QUEUE_HEAD(nv_rs_idle_users_wq);
+static atomic_t nv_rs_idle_count;
+static DEFINE_MUTEX(nv_rs_idle_kms_lock);
+static u32 (*nv_rs_idle_kms_blockers)(u32 gpu_id);
+
+static bool nv_rs_idle_is(const struct nv_rs_idle_gpu *g, const struct pci_dev *pdev)
+{
+    return pdev && READ_ONCE(g->pdev) == pdev;
+}
+
+static struct nv_rs_idle_gpu *nv_rs_idle_find(const struct pci_dev *pdev)
+{
+    unsigned int i;
+
+    for (i = 0; i < NV_RS_IDLE_GPUS; i++)
+        if (nv_rs_idle_is(&nv_rs_idle_gpus[i], pdev))
+            return &nv_rs_idle_gpus[i];
+    return NULL;
+}
+
+static u32 nv_rs_idle_look_blockers(struct nv_rs_idle_gpu *g)
+{
+    struct nv_rs_client_vram_snapshot vram;
+    u32 blockers = 0;
+
+    if (nv_rs_uvm_gpu_in_use(g->gpu_id))
+        blockers |= NV_RS_IDLE_BLOCK_UVM;
+    if (nv_rs_dmabuf_any_live())
+        blockers |= NV_RS_IDLE_BLOCK_DMABUF;
+    mutex_lock(&nv_rs_idle_kms_lock);
+    if (nv_rs_idle_kms_blockers)
+        blockers |= nv_rs_idle_kms_blockers(g->gpu_id);
+    mutex_unlock(&nv_rs_idle_kms_lock);
+    if (nv_rs_gpu_owner_read_client_vram(g->owner, &vram) ||
+        vram.heap_total - vram.heap_free > (u64)READ_ONCE(rtd3_idle_vram_mb) << 20)
+        blockers |= NV_RS_IDLE_BLOCK_VRAM;
+    return blockers | nv_rs_ga10x_idle_blockers(g->gpu_id);
+}
+
+/* Gives the programs the GPU back after an attempt that did not put it to sleep. */
+static void nv_rs_idle_undo(struct nv_rs_idle_gpu *g)
+{
+    nv_rs_ga10x_sleep_reserve(g->gpu_id, false);
+    if (!nv_rs_ga10x_sleep_end(g->gpu_id)) {
+        dev_err(&g->pdev->dev, "idle sleep: the programs' channels did not come back; the GPU is restarted without them\n");
+        nv_rs_pm_restart_soon();
+    }
+}
+
+/* The GPU was unused twice. Takes the programs' mappings away, and when none of them misses the GPU while its work ends,
+ * puts it to sleep. The caller holds a runtime PM reference and gets it back. */
+static void nv_rs_idle_try(struct nv_rs_idle_gpu *g)
+{
+    struct device *dev = &g->pdev->dev;
+    u64 activity = atomic64_read(&g->activity);
+    bool ready;
+
+    flush_work(&g->resumed);
+    nv_rs_rmapi_pause_user_mappings(g->gpu_id, true);
+    msleep(NV_RS_IDLE_SETTLE_MS);
+    if (atomic64_read(&g->activity) != activity || READ_ONCE(g->stopping)) {
+        nv_rs_idle_undo(g);
+        return;
+    }
+    nv_rs_ga10x_sleep_reserve(g->gpu_id, true);
+    /* This also stops the connector poll, which would wait for the GPU while the GPU waits for it. */
+    nv_rs_modeset_notify_suspend(g->gpu_id);
+    ready = nv_rs_ga10x_sleep_quiesce(g->gpu_id) && !nv_rs_idle_look_blockers(g) &&
+            atomic64_read(&g->activity) == activity;
+    if (ready) {
+        WRITE_ONCE(g->sleeping, true);
+        nv_rs_pci_pm_lend(g->pci);
+        pm_runtime_put_noidle(dev);
+        ready = pm_runtime_suspend(dev) >= 0; /* -EAGAIN when somebody took a reference meanwhile */
+        pm_runtime_get_noresume(dev);
+        if (!ready) {
+            nv_rs_pci_pm_unlend(g->pci);
+            WRITE_ONCE(g->sleeping, false);
+        }
+    }
+    if (ready) {
+        atomic64_inc(&g->sleeps);
+        return;
+    }
+    nv_rs_idle_undo(g);
+    nv_rs_modeset_notify_resume(g->gpu_id);
+}
+
+static void nv_rs_idle_queue_look(struct nv_rs_idle_gpu *g)
+{
+    if (!READ_ONCE(g->stopping))
+        queue_delayed_work(system_freezable_wq, &g->look,
+                           msecs_to_jiffies(max(READ_ONCE(rtd3_idle_check_ms), 1000u)));
+}
+
+static void nv_rs_idle_look_fn(struct work_struct *work)
+{
+    struct nv_rs_idle_gpu *g = container_of(to_delayed_work(work), struct nv_rs_idle_gpu, look);
+
+    if (READ_ONCE(g->stopping))
+        return;
+    /* Zero: suspended without a program, by the PM core. A later open wakes it, and it is looked at again then. */
+    if (nv_rs_pci_dev_power_get_if_active(g->pdev) > 0) {
+        WRITE_ONCE(g->blockers, nv_rs_idle_look_blockers(g));
+        if (nv_rs_idle_observe(g->policy, atomic64_read(&g->activity), g->blockers))
+            nv_rs_idle_try(g);
+        pm_runtime_put_noidle(&g->pdev->dev);
+        pm_request_idle(&g->pdev->dev);
+    }
+    nv_rs_idle_queue_look(g);
+}
+
+/* Outside the PM callback, where a task that it waits for could itself wait for the GPU. */
+static void nv_rs_idle_resumed_fn(struct work_struct *work)
+{
+    struct nv_rs_idle_gpu *g = container_of(work, struct nv_rs_idle_gpu, resumed);
+
+    /* what the firmware sent during the sleep reached nobody */
+    nv_rs_ga10x_sleep_reserve(g->gpu_id, false); /* what GSP-RM's own save took */
+    nv_rs_acpi_sync_initial(g->pci);
+    nv_rs_acpi_request_dnotifier(g->pci);
+    nv_rs_modeset_notify_resume(g->gpu_id);
+}
+
+bool nv_rs_idle_is_sleep(struct pci_dev *pdev)
+{
+    struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);
+
+    return g && READ_ONCE(g->sleeping);
+}
+
+void nv_rs_idle_resumed(struct pci_dev *pdev)
+{
+    struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);
+
+    if (!g || !READ_ONCE(g->sleeping))
+        return;
+    g->failed = 0;
+    nv_rs_pci_pm_unlend(g->pci);
+    WRITE_ONCE(g->sleeping, false);
+    queue_work(system_freezable_wq, &g->resumed);
+}
+
+unsigned int nv_rs_idle_wake_failed(struct pci_dev *pdev)
+{
+    struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);
+
+    return g ? ++g->failed : 1;
+}
+
+int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id)
+{
+    struct nv_rs_pci *pci = nv_rs_gpu_owner_pci_get(owner);
+    struct nv_rs_idle_gpu *g = NULL;
+    unsigned int i;
+
+    if (!pci)
+        return -ENODEV;
+    down_write(&nv_rs_idle_sem);
+    for (i = 0; i < NV_RS_IDLE_GPUS && !g; i++)
+        if (!nv_rs_idle_gpus[i].pdev)
+            g = &nv_rs_idle_gpus[i];
+    if (!g) {
+        up_write(&nv_rs_idle_sem);
+        nv_rs_pci_put(pci);
+        return -ENOSPC;
+    }
+    memset(g, 0, sizeof(*g));
+    g->pci = pci;
+    g->owner = owner;
+    g->gpu_id = gpu_id;
+    INIT_DELAYED_WORK(&g->look, nv_rs_idle_look_fn);
+    INIT_WORK(&g->resumed, nv_rs_idle_resumed_fn);
+    spin_lock_irq(&nv_rs_idle_lock);
+    WRITE_ONCE(g->pdev, pdev);
+    spin_unlock_irq(&nv_rs_idle_lock);
+    atomic_inc(&nv_rs_idle_count);
+    nv_rs_idle_queue_look(g);
+    up_write(&nv_rs_idle_sem);
+    return 0;
+}
+
+void nv_rs_idle_disarm(struct pci_dev *pdev)
+{
+    struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);
+
+    if (!g)
+        return;
+    down_write(&nv_rs_idle_sem); /* no new user from here on */
+    spin_lock_irq(&nv_rs_idle_lock);
+    WRITE_ONCE(g->stopping, true);
+    spin_unlock_irq(&nv_rs_idle_lock);
+    up_write(&nv_rs_idle_sem);
+    cancel_delayed_work_sync(&g->look);
+    cancel_work_sync(&g->resumed);
+    /* without the semaphore: a user may ask for the GPU again inside its call */
+    wait_event(nv_rs_idle_users_wq, atomic_read(&g->users) == 0);
+    atomic_dec(&nv_rs_idle_count);
+    down_write(&nv_rs_idle_sem);
+    spin_lock_irq(&nv_rs_idle_lock);
+    WRITE_ONCE(g->pdev, NULL);
+    spin_unlock_irq(&nv_rs_idle_lock);
+    up_write(&nv_rs_idle_sem);
+    nv_rs_pci_put(g->pci);
+}
+
+/* A GPU that does not come back gives no reference: the call goes on and finds it as it is. */
+static u32 nv_rs_idle_take(u32 gpu_id, bool all)
+{
+    u32 taken = 0;
+    unsigned int i;
+
+    if (!atomic_read(&nv_rs_idle_count))
+        return 0;
+    might_sleep();
+    down_read(&nv_rs_idle_sem);
+    for (i = 0; i < NV_RS_IDLE_GPUS; i++) {
+        struct nv_rs_idle_gpu *g = &nv_rs_idle_gpus[i];
+
+        if (!g->pdev || g->stopping || (!all && g->gpu_id != gpu_id))
+            continue;
+        if (all)
+            atomic64_inc(&g->activity);
+        if (nv_rs_pci_power_get(g->pci))
+            continue;
+        atomic_inc(&g->users);
+        taken |= 1u << i;
+    }
+    up_read(&nv_rs_idle_sem);
+    return taken;
+}
+
+u32 nv_rs_idle_get_all(void)
+{
+    return nv_rs_idle_take(0, true);
+}
+EXPORT_SYMBOL(nv_rs_idle_get_all);
+
+u32 nv_rs_idle_get(u32 gpu_id)
+{
+    return nv_rs_idle_take(gpu_id, false);
+}
+EXPORT_SYMBOL(nv_rs_idle_get);
+
+void nv_rs_idle_put_all(u32 taken)
+{
+    while (taken) {
+        struct nv_rs_idle_gpu *g = &nv_rs_idle_gpus[__ffs(taken)];
+
+        taken &= taken - 1;
+        nv_rs_pci_power_put_autosuspend(g->pci);
+        if (atomic_dec_and_test(&g->users))
+            wake_up_all(&nv_rs_idle_users_wq);
+    }
+}
+EXPORT_SYMBOL(nv_rs_idle_put_all);
+
+void nv_rs_idle_fault(u32 gpu_id)
+{
+    unsigned long flags;
+    unsigned int i;
+
+    spin_lock_irqsave(&nv_rs_idle_lock, flags);
+    for (i = 0; i < NV_RS_IDLE_GPUS; i++) {
+        struct nv_rs_idle_gpu *g = &nv_rs_idle_gpus[i];
+
+        if (!g->pdev || g->stopping || g->gpu_id != gpu_id)
+            continue;
+        atomic64_inc(&g->activity);
+        pm_request_resume(&g->pdev->dev);
+    }
+    spin_unlock_irqrestore(&nv_rs_idle_lock, flags);
+}
+
+void nv_rs_idle_register_kms_blockers(u32 (*fn)(u32 gpu_id))
+{
+    mutex_lock(&nv_rs_idle_kms_lock);
+    nv_rs_idle_kms_blockers = fn;
+    mutex_unlock(&nv_rs_idle_kms_lock);
+}
+EXPORT_SYMBOL(nv_rs_idle_register_kms_blockers);
+
+void nv_rs_idle_system_sleep(bool begin)
+{
+    static u32 held; /* the PM core serializes its notifiers */
+    unsigned int i;
+
+    if (begin && !held)
+        held = nv_rs_idle_get_all();
+    down_read(&nv_rs_idle_sem);
+    for (i = 0; i < NV_RS_IDLE_GPUS; i++) {
+        struct nv_rs_idle_gpu *g = &nv_rs_idle_gpus[i];
+
+        if (!g->pdev || g->stopping)
+            continue;
+        if (begin) {
+            cancel_delayed_work_sync(&g->look); /* it uses the same reservation as the system sleep */
+            flush_work(&g->resumed);
+        } else {
+            nv_rs_idle_queue_look(g);
+        }
+    }
+    up_read(&nv_rs_idle_sem);
+    if (!begin) {
+        nv_rs_idle_put_all(held);
+        held = 0;
+    }
+}
+
+bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out)
+{
+    unsigned long flags;
+    unsigned int i;
+    bool armed = false;
+
+    spin_lock_irqsave(&nv_rs_idle_lock, flags);
+    for (i = 0; i < NV_RS_IDLE_GPUS; i++) {
+        struct nv_rs_idle_gpu *g = &nv_rs_idle_gpus[i];
+
+        if (!g->pdev || g->gpu_id != gpu_id)
+            continue;
+        armed = true;
+        if (out)
+            *out = (struct nv_rs_idle_status){
+                .asleep = nv_rs_ga10x_asleep(gpu_id),
+                .blockers = READ_ONCE(g->blockers),
+                .sleeps = atomic64_read(&g->sleeps),
+            };
+    }
+    spin_unlock_irqrestore(&nv_rs_idle_lock, flags);
+    return armed;
+}
+
+bool nv_rs_idle_armed(u32 gpu_id)
+{
+    return atomic_read(&nv_rs_idle_count) && nv_rs_idle_status(gpu_id, NULL);
+}
+#endif

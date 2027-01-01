@@ -7574,6 +7574,39 @@ pub extern "C" fn nv_rs_ga10x_gsp_alive(gpu_id: u32) -> bool {
     get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).still_runs() })
 }
 
+/// What of `gpu_id` itself keeps it from an idle sleep: bits of [`idle_blocker`](nv_rs_core::gpu::rtd3_pm::idle_blocker).
+/// The engines other than GR0 are not looked at: what they still run is stopped and goes on after the sleep, as in a
+/// system sleep.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_idle_blockers(gpu_id: u32) -> u32 {
+    use nv_rs_core::gpu::rtd3_pm::idle_blocker;
+    if !nv_rs_ga10x_sleep_supported(gpu_id) || !nv_rs_ga10x_gsp_alive(gpu_id) {
+        return idle_blocker::UNSUPPORTED;
+    }
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
+    match get(gpu_id) {
+        Some(g) if g.user_channels_off => idle_blocker::UNSUPPORTED,
+        Some(g) if g.gr0_busy(&mut 0) => idle_blocker::ENGINE,
+        Some(_) => 0,
+        None => idle_blocker::UNSUPPORTED,
+    }
+}
+
+/// One look of the idle policy that the C side keeps per GPU, zeroed at first. True: the GPU may start to sleep.
+///
+/// # Safety
+/// `policy` points to an aligned, zero-initialised or earlier used `IdlePolicy` that nothing else uses meanwhile.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_idle_observe(
+    policy: *mut nv_rs_core::gpu::rtd3_pm::IdlePolicy,
+    activity: u64,
+    blockers: u32,
+) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { &mut *policy }.observe(nv_rs_core::gpu::rtd3_pm::IdleSample { activity, blockers })
+}
+
 /// The clock boosts of the programs on `gpu_id`, which stays on during a system sleep: takes them back (`asleep`), or
 /// asks for them again. A failure is only logged.
 #[unsafe(no_mangle)]

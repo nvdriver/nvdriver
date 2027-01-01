@@ -389,6 +389,9 @@ struct nv_rs_pci {
     struct list_head live_node;
     struct list_head pm_holds;
     bool pm_holds_retired;
+    /* Runtime PM references that only say "open", and how many of them are given back now (nv_rs_pci_pm_lend). */
+    unsigned int pm_lendable;
+    unsigned int pm_lent;
     struct task_struct *pm_resuming_task;
     struct task_struct *pm_resuming_rt_task;
 /* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
@@ -1216,6 +1219,59 @@ void nv_rs_pci_power_get_noresume(struct nv_rs_pci *p)
 #endif
 
 #ifndef NV_RS_PCI_HOST_FIXTURE
+/* An open of the GPU keeps it awake with a runtime PM reference. While no program uses the GPU, an idle sleep lends these
+ * references back to the PM core, and the wake-up takes them again (idle_power.h). The caller's new reference counts as
+ * one of them from here on. */
+void nv_rs_pci_pm_lendable_add(struct nv_rs_pci *p)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
+    p->pm_lendable++;
+    spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
+}
+
+/* The reference is an ordinary one again. The caller keeps the GPU awake, so none is lent. */
+void nv_rs_pci_pm_lendable_remove(struct nv_rs_pci *p)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
+    if (!WARN_ON_ONCE(!p->pm_lendable))
+        p->pm_lendable--;
+    spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
+}
+
+/* Drops one lendable reference; true when the PM core does not have it back already. */
+static bool nv_rs_pci_pm_lendable_drop_locked(struct nv_rs_pci *p)
+{
+    p->pm_lendable--;
+    if (!p->pm_lent)
+        return true;
+    p->pm_lent--;
+    return false;
+}
+
+void nv_rs_pci_pm_lend(struct nv_rs_pci *p)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
+    for (; p->pm_lent < p->pm_lendable; p->pm_lent++)
+        nv_rs_pci_power_put(p);
+    spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
+}
+
+void nv_rs_pci_pm_unlend(struct nv_rs_pci *p)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
+    for (; p->pm_lent; p->pm_lent--)
+        nv_rs_pci_power_get_noresume(p);
+    spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
+}
+
 /* The caller has a reference to `p` for the call. The hold takes none: the unbind retires every
  * hold before the binding gives up its own reference, so an active hold's `pci` is always valid. */
 int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *p, struct nv_rs_pci_pm_hold *hold)
@@ -1240,6 +1296,7 @@ int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *p, struct nv_rs_pci_pm_hold *hol
     hold->pci = p;
     hold->active = true;
     list_add_tail(&hold->node, &p->pm_holds);
+    p->pm_lendable++;
     spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
     return 0;
 }
@@ -1254,7 +1311,8 @@ void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold)
     if (hold->active && hold->pci) {
         /* Under the lock (it only queues the suspend): the unbind takes it to retire the holds,
          * so this reference is back before the PCI device can be bound again. */
-        nv_rs_pci_power_put_autosuspend(hold->pci);
+        if (nv_rs_pci_pm_lendable_drop_locked(hold->pci))
+            nv_rs_pci_power_put_autosuspend(hold->pci);
         hold->active = false;
         hold->pci = NULL;
         list_del_init(&hold->node);
@@ -1277,7 +1335,8 @@ void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *p)
         hold->active = false;
         hold->pci = NULL;
         list_del_init(&hold->node);
-        nv_rs_pci_power_put(p);
+        if (nv_rs_pci_pm_lendable_drop_locked(p))
+            nv_rs_pci_power_put(p);
     }
     spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
 }
