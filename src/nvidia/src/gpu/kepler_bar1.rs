@@ -114,6 +114,8 @@ pub struct KeplerBar1SelfTestResult {
     pub bind_timed_out: bool,
     pub tlb_timed_out: bool,
     pub restore_failed: bool,
+    pub setup_failed: bool,
+    pub write_failed: bool,
     pub data_phys: u64,
 }
 
@@ -123,6 +125,8 @@ impl KeplerBar1SelfTestResult {
             && self.bar1_to_bar1_mismatches == 0
             && self.bar1_to_pramin_mismatches == 0
             && self.pramin_to_bar1_mismatches == 0
+            && !self.setup_failed
+            && !self.write_failed
             && !self.bind_timed_out
             && !self.tlb_timed_out
             && !self.restore_failed
@@ -260,6 +264,8 @@ pub fn run_kepler_bar1_selftest(
         // (reads 0xbad0_011f; introduced in GM107). A posted readback of 0x1704 plus
         // NV_PFB_PRI_MMU_INVALIDATE synchronizes the bind on Kepler; bus loss (u32::MAX)
         // or None is still a failure.
+        // stock divergence SD-5410: stock waits on the bind status; this posted readback
+        // stands in for that wait on GK104.
         let mut bind_timed_out = !bar0_wr(NV_PBUS_BAR1_BLOCK, encode_bar_block_vram(inst_phys))
             || !bar0_rd(NV_PBUS_BAR1_BLOCK).is_some_and(bar0_value_valid);
         if !bind_timed_out {
@@ -288,6 +294,7 @@ pub fn run_kepler_bar1_selftest(
 
         // Invalidate all PDBs (`NV_PFB_MMU_INVALIDATE_ALL` sets `ALL_PDB`, so per
         // `mmu::kepler_tlb::invalidate_trace` the `0x100cb8` PDB write is omitted).
+        // stock divergence SD-5410: stock also writes `0x100cb8`; this path omits it.
         let mut tlb_space = false;
         for _ in 0..10_000 {
             match bar0_rd(mmu_v1::NV_PFB_PRI_MMU_CTRL) {
@@ -320,7 +327,9 @@ pub fn run_kepler_bar1_selftest(
             // Phase 1: write 64 words through BAR1, read back via BAR1 and PRAMIN.
             for i in 0..64u32 {
                 let pat = 0xa55a_0000u32 ^ i.wrapping_mul(0x0101_0101);
-                bar1_wr(u64::from(i * 4), pat);
+                if !bar1_wr(u64::from(i * 4), pat) {
+                    result.write_failed = true;
+                }
             }
             if wait_fb_flush(&mut bar0_rd, &mut bar0_wr) {
                 for i in 0..64u32 {
@@ -339,7 +348,9 @@ pub fn run_kepler_bar1_selftest(
             // Phase 2: write inverted pattern via PRAMIN, flush, read back via BAR1.
             for i in 0..64u32 {
                 let pat = !(0xa55a_0000u32 ^ i.wrapping_mul(0x0101_0101));
-                bar0_wr(pramin_off(data_phys, i * 4), pat);
+                if !bar0_wr(pramin_off(data_phys, i * 4), pat) {
+                    result.write_failed = true;
+                }
             }
             if wait_fb_flush(&mut bar0_rd, &mut bar0_wr) {
                 for i in 0..64u32 {
@@ -353,7 +364,7 @@ pub fn run_kepler_bar1_selftest(
             }
         }
     } else {
-        result.tlb_timed_out = true;
+        result.setup_failed = true;
     }
 
     result.mmu_fault_after = match bar0_rd(NV_PFIFO_INTR_0) {
@@ -379,7 +390,7 @@ pub fn run_kepler_bar1_selftest(
     let window_restored = bar0_wr(NV_PBUS_BAR0_WINDOW, saved_window);
     result.restore_failed = !bar1_restored || !window_restored;
 
-    setup_ok.then_some(result)
+    Some(result)
 }
 
 #[inline]
@@ -410,8 +421,17 @@ pub mod bar1_tables {
         pub pde_size: PdeSize,
     }
 
+    /// Page-table pages in the allocation: 32 for identity, else 4.
+    pub const fn pt_page_count(identity: bool) -> u64 {
+        if identity {
+            32
+        } else {
+            4
+        }
+    }
+
     pub const fn layout(identity: bool) -> TableLayout {
-        let pt_pages = if identity { 32 } else { 4 };
+        let pt_pages = pt_page_count(identity);
         TableLayout {
             pt_offset: PDB_PAGES * PAGE,
             instance_offset: (PDB_PAGES + pt_pages) * PAGE,
@@ -424,18 +444,34 @@ pub mod bar1_tables {
         }
     }
 
-    /// The address-space limit written to the instance block (`+0x208`).
-    pub const fn limit(userd_va: u64, userd_bytes: u64, identity: bool) -> u64 {
+    /// VA span the page tables of `layout(identity)` can map (512 PTEs per page).
+    pub const fn coverage(identity: bool) -> u64 {
+        pt_page_count(identity) * (PAGE / 8) * PAGE
+    }
+
+    /// Whether the USERD range fits inside the page tables of `layout(identity)`.
+    pub const fn covers(userd_va: u64, userd_bytes: u64, identity: bool) -> bool {
+        userd_va.saturating_add(userd_bytes) <= coverage(identity)
+    }
+
+    /// The address-space limit written to the instance block (`+0x208`), or `None`
+    /// if the range does not fit the page tables.
+    pub const fn limit(userd_va: u64, userd_bytes: u64, identity: bool) -> Option<u64> {
+        if !covers(userd_va, userd_bytes, identity) {
+            return None;
+        }
         let end = userd_va + userd_bytes;
         let end = if identity && end < IDENTITY_END {
             IDENTITY_END
         } else {
             end
         };
-        end - 1
+        Some(end - 1)
     }
 
     /// Index in the 4 KiB page table of the page at `va` (within its 64 MiB PDE).
+    /// Callers must check [`covers`] first: an index past the table's PTEs would
+    /// write outside the allocation.
     pub const fn pte_index(va: u64) -> u64 {
         (va & ((64 << 20) - 1)) / PAGE
     }
@@ -465,9 +501,19 @@ pub mod bar1_tables {
         #[test]
         fn limit_covers_identity_range_and_userd() {
             let userd = (0x20_0000, 0x10_0000);
-            assert_eq!(limit(userd.0, userd.1, false), 0x2f_ffff);
-            assert_eq!(limit(userd.0, userd.1, true), (64 << 20) - 1);
-            assert_eq!(limit(0x20_0000, 0x80_0000, true), (64 << 20) - 1);
+            assert_eq!(limit(userd.0, userd.1, false), Some(0x2f_ffff));
+            assert_eq!(limit(userd.0, userd.1, true), Some((64 << 20) - 1));
+            assert_eq!(limit(0x20_0000, 0x80_0000, true), Some((64 << 20) - 1));
+        }
+
+        #[test]
+        fn limit_rejects_ranges_past_the_page_tables() {
+            // Non-identity tables map 8 MiB; 2 MiB + 8 MiB is past the end.
+            assert_eq!(coverage(false), 8 << 20);
+            assert_eq!(limit(0x20_0000, 0x60_0000, false), Some((8 << 20) - 1));
+            assert_eq!(limit(0x20_0000, 0x80_0000, false), None);
+            assert!(!covers(IDENTITY_END, 1, true));
+            assert_eq!(limit(IDENTITY_END, PAGE, true), None);
         }
 
         #[test]
@@ -713,5 +759,72 @@ mod tests {
         assert!(res.restore_failed);
         assert!(!res.passed());
         assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
+    }
+
+    /// Registers for a GK104 that binds and flushes cleanly.
+    fn gk104_regs() -> core::cell::RefCell<BTreeMap<u32, u32>> {
+        let regs = core::cell::RefCell::new(BTreeMap::new());
+        {
+            let mut r = regs.borrow_mut();
+            r.insert(NV_PBUS_BAR0_WINDOW, 0x0000_00aa);
+            r.insert(NV_PBUS_BAR1_BLOCK, 0x8000_0055);
+            r.insert(NV_PBUS_BIND_STATUS, 0xbad0_011f);
+            r.insert(
+                mmu_v1::NV_PFB_PRI_MMU_CTRL,
+                0x0001_0000 | mmu_v1::MMU_CTRL_PRI_FIFO_EMPTY,
+            );
+            r.insert(NV_UFLUSH_FB_FLUSH, 0);
+            r.insert(NV_PFIFO_INTR_0, 0);
+        }
+        regs
+    }
+
+    #[test]
+    fn selftest_fails_when_setup_write_is_rejected() {
+        let regs = gk104_regs();
+        let res = run_kepler_bar1_selftest(
+            64u64 << 20,
+            64 * 1024,
+            |r| regs.borrow().get(&r).copied(),
+            |r, v| {
+                if (NV_PRAMIN_BASE..NV_PRAMIN_BASE + 0x10_0000).contains(&r) {
+                    return false;
+                }
+                regs.borrow_mut().insert(r, v);
+                true
+            },
+            |_| Some(0),
+            |_, _| true,
+        )
+        .expect("selftest completes");
+
+        assert!(res.setup_failed);
+        assert!(!res.passed());
+        assert_eq!(regs.borrow()[&NV_PBUS_BAR1_BLOCK], 0x8000_0055);
+    }
+
+    #[test]
+    fn selftest_fails_when_pattern_write_is_rejected() {
+        let regs = gk104_regs();
+        let res = run_kepler_bar1_selftest(
+            64u64 << 20,
+            64 * 1024,
+            |r| regs.borrow().get(&r).copied(),
+            |r, v| {
+                if r == NV_UFLUSH_FB_FLUSH {
+                    regs.borrow_mut().insert(r, 0);
+                } else {
+                    regs.borrow_mut().insert(r, v);
+                }
+                true
+            },
+            |_| Some(0),
+            |_, _| false,
+        )
+        .expect("selftest completes");
+
+        assert!(res.write_failed);
+        assert!(!res.setup_failed);
+        assert!(!res.passed());
     }
 }
