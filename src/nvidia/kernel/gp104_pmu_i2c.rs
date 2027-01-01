@@ -730,6 +730,8 @@ fn classify_existing_wpr(
     }
 }
 
+// Out of line: the pre-GSP boot that calls it is at the kernel gate's per-function stack bound.
+#[inline(never)]
 pub(crate) fn reconcile_recovery(
     lease: &GpuLease,
     preloaded_fw: Option<&Result<LoadedPack, crate::firmware_pack::Error>>,
