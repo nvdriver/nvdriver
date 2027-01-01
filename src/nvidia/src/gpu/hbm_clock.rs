@@ -5801,8 +5801,14 @@ pub(crate) mod tests {
             session.set_backoff_device_id(Some(0x1db4));
             session.refuse_raises_without_ecc();
             let st = session.on_user_write(&mut io, ndiv, |_| {});
-            assert!(matches!(st, Some(HbmUnlockStatus::Unlocked { .. })), "{ndiv}");
-            assert_eq!(survey_gv100_hbm(&mut io).map(HbmCoeff::ndiv), Some(STOCK_V100_NDIV));
+            assert!(
+                matches!(st, Some(HbmUnlockStatus::Unlocked { .. })),
+                "{ndiv}"
+            );
+            assert_eq!(
+                survey_gv100_hbm(&mut io).map(HbmCoeff::ndiv),
+                Some(STOCK_V100_NDIV)
+            );
         }
 
         // An outcome that is not "nothing asked for" is reported as it is.
