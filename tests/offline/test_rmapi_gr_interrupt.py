@@ -91,6 +91,7 @@ struct LiveEngine {
     arch_mode: EngineArchMode,
     pgraph_fifo_restore_pending: bool,
     pfifo_saved: bool,
+    pgraph_unread_noted: u32,
 }
 
 #[derive(PartialEq)]
@@ -135,6 +136,7 @@ fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
         pfifo_saved: false,
+        pgraph_unread_noted: 0,
     }
     .service_interrupts_outcome(&mut FatalFaultBatch);
     pci.accesses
@@ -180,6 +182,7 @@ fn sw_method_write_error_restores_fifo_and_returns_retryable() {
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
         pfifo_saved: false,
+        pgraph_unread_noted: 0,
     };
     assert_eq!(eng.service_interrupts_outcome(&mut FatalFaultBatch), PfifoPollOutcome::RetryableIoError);
     let writes: Vec<_> = pci.accesses.iter().copied().filter(|&(op, _, _)| op == 'w').collect();
@@ -196,6 +199,7 @@ fn pending_fifo_restore_debt_retries_when_pgraph_intr_is_zero() {
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: true,
         pfifo_saved: false,
+        pgraph_unread_noted: 0,
     };
     assert_eq!(eng.service_interrupts_outcome(&mut FatalFaultBatch), PfifoPollOutcome::Complete);
     assert!(!eng.pgraph_fifo_restore_pending);
@@ -216,6 +220,7 @@ fn budget_exhaustion_returns_budget_exhausted() {
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
         pfifo_saved: false,
+        pgraph_unread_noted: 0,
     };
     assert_eq!(eng.service_interrupts_outcome(&mut FatalFaultBatch), PfifoPollOutcome::BudgetExhausted);
 }

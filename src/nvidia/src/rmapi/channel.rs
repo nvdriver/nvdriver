@@ -418,6 +418,12 @@ pub trait Engine {
         None
     }
 
+    /// Whether the signed Pascal runtime owns the channel's RAMFC and compute-preemption
+    /// path on `gpu`. `false` keeps the legacy `0x20801210` answer.
+    fn uses_pascal_runtime_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
     /// in the order the record stores them: `[high, low]`. Level 6 (the timer is running

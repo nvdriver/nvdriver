@@ -29,7 +29,7 @@ use nv_rs_core::gpu::chip_arch::{
     PDISP_FE_INTR_RETRIGGER_LOW,
 };
 use nv_rs_core::gpu::display::display_channels::DispIrqEventKind;
-use nv_rs_core::gpu::{ga10x_gsp as fw, gp104_nonstall, gv100::nonstall};
+use nv_rs_core::gpu::ga10x_gsp as fw;
 
 unsafe extern "C" {
     fn nv_rs_irq_prepare(
@@ -49,8 +49,6 @@ unsafe extern "C" {
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_disp_irq_lock(pci: *mut c_void) -> usize;
     fn nv_rs_pci_disp_irq_unlock(pci: *mut c_void, flags: usize);
-    fn nv_rs_pci_fifo_irq_lock(pci: *mut c_void) -> usize;
-    fn nv_rs_pci_fifo_irq_unlock(pci: *mut c_void, flags: usize);
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_ga10x_events_enabled() -> bool;
@@ -227,27 +225,6 @@ pub(crate) fn wr_rc(pci: *mut c_void, a: u32, v: u32) -> i32 {
 
 pub(crate) fn wr(pci: *mut c_void, a: u32, v: u32) {
     let _ = wr_rc(pci, a, v);
-}
-
-// Separate from `fifo_ids::Lock` which borrows a `GpuLease`; hardirq/IRQ-owner callbacks hold only `*mut c_void`.
-struct FifoIrqGuard {
-    pci: *mut c_void,
-    flags: usize,
-}
-
-impl FifoIrqGuard {
-    fn acquire(pci: *mut c_void) -> Self {
-        // SAFETY: `pci` is the live adapter token of this bound IRQ owner.
-        let flags = unsafe { nv_rs_pci_fifo_irq_lock(pci) };
-        Self { pci, flags }
-    }
-}
-
-impl Drop for FifoIrqGuard {
-    fn drop(&mut self) {
-        // SAFETY: matches `nv_rs_pci_fifo_irq_lock` in `acquire` on the same token.
-        unsafe { nv_rs_pci_fifo_irq_unlock(self.pci, self.flags) };
-    }
 }
 
 /// Posts the event slots in `pending` of nvdriver's GPU `gpu` from the IRQ thread: the RM API node's lock is only

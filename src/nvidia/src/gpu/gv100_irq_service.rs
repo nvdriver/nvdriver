@@ -1251,6 +1251,8 @@ pub const PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
 pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
+/// `NV_PFIFO_INTR_EN_0`.
+pub const PFIFO_INTR_EN_0: u32 = 0x0000_2140;
 /// Pascal: follows the units in [`PFIFO_INTR_MMU_FAULT_ID`]; a write does not clear it.
 pub const PFIFO_INTR_0_MMU_FAULT: u32 = 0x1000_0000;
 pub const PFIFO_INTR_MMU_FAULT_ID: u32 = 0x0000_259c;
@@ -9918,12 +9920,12 @@ mod tests {
     }
 
     /// Takes `room` faults: `(xid, instance, address high, low, information)`.
-    struct Faults {
+    struct PfifoFaults {
         room: usize,
         seen: std::vec::Vec<(u32, u64, u32, u32, u32)>,
     }
 
-    impl FatalFaultSink for Faults {
+    impl FatalFaultSink for PfifoFaults {
         fn can_accept(&mut self) -> bool {
             self.seen.len() < self.room
         }
@@ -9953,7 +9955,7 @@ mod tests {
         records[17] = [0x4000_0abc, 0x0000_2000, 0x0, 0x0000_1f03];
         let units = 1 << 1 | 1 << 17;
         let mut gpu = PascalFaults { units, records };
-        let mut sink = Faults {
+        let mut sink = PfifoFaults {
             room: 1,
             seen: std::vec::Vec::new(),
         };
@@ -10011,7 +10013,7 @@ mod tests {
                 records,
             },
         };
-        let mut sink = Faults {
+        let mut sink = PfifoFaults {
             room: 1,
             seen: std::vec::Vec::new(),
         };
@@ -10036,7 +10038,7 @@ mod tests {
             units: 0xbadf_1100,
             records,
         };
-        let mut sink = Faults {
+        let mut sink = PfifoFaults {
             room: 2,
             seen: std::vec::Vec::new(),
         };

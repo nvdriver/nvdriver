@@ -137,6 +137,7 @@ pub mod gp100_vbios_tables;
 pub mod gp100_vfe;
 pub mod gp100_voltage;
 pub mod gp102_clock_gating;
+pub mod gp104_ce;
 pub mod gp104_framebuffer;
 pub mod gp104_gr_boot;
 pub mod gp104_mclk;
