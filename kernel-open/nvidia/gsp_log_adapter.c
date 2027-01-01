@@ -42,7 +42,11 @@ static struct dentry *nv_rs_gsp_log_root;
 #define nv_rs_gsp_log_data(inode) ((inode)->i_private)
 #else
 static struct proc_dir_entry *nv_rs_gsp_log_root;
+#ifdef NV_RS_HAVE_PDE_DATA
+#define nv_rs_gsp_log_data(inode) pde_data(inode)
+#else
 #define nv_rs_gsp_log_data(inode) PDE_DATA(inode)
+#endif
 #endif
 
 struct nv_rs_log_reader {
