@@ -2182,22 +2182,32 @@ bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p)
 {
     return p && smp_load_acquire(&p->aer_recovering);
 }
-/* Posting and clearing the signed-start cancellation must not take p->access:
- * that mutex is held across MMIO reads and BAR1 zeroing, so a stalled access
- * would make a bounded runtime stop wait past its deadline (and the AER access
- * drain behind it never runs). The flag is a single bool; the consumers
- * (nv_rs_pci_signed_gr_step/begin) read it with READ_ONCE under their own lock
- * and refuse at the next firmware step, so the plain WRITE_ONCE is the whole
- * synchronization. Callers order a cancel against recovery logically. */
+static void nv_rs_pci_publish_signed_gr_cancel_state(struct nv_rs_pci *p, bool cancel)
+{
+    if (!p) return;
+    smp_store_release(&p->signed_gr_cancel, cancel);
+}
+void nv_rs_pci_publish_signed_gr_cancel(struct nv_rs_pci *p)
+{
+    nv_rs_pci_publish_signed_gr_cancel_state(p, true);
+}
+void nv_rs_pci_publish_signed_gr_clear_cancel(struct nv_rs_pci *p)
+{
+    nv_rs_pci_publish_signed_gr_cancel_state(p, false);
+}
 void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *p)
 {
     if (!p) return;
-    WRITE_ONCE(p->signed_gr_cancel, true);
+    mutex_lock(&p->access);
+    nv_rs_pci_publish_signed_gr_cancel(p);
+    mutex_unlock(&p->access);
 }
 void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *p)
 {
     if (!p) return;
-    WRITE_ONCE(p->signed_gr_cancel, false);
+    mutex_lock(&p->access);
+    nv_rs_pci_publish_signed_gr_clear_cancel(p);
+    mutex_unlock(&p->access);
 }
 int nv_rs_pci_signed_gr_step(struct nv_rs_pci *p)
 {

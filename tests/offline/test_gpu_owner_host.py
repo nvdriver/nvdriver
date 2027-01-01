@@ -794,9 +794,6 @@ static struct {
     enum mock_hwmon_state aer_hwmon_state;
     bool bar1_trigger_aer;
     unsigned int bar1_reads;
-    struct pci_dev *pci_devs[8];
-    unsigned int pci_dev_count;
-    int pci_dev_refs;
     bool signed_gr_cancel;
     bool signed_gr_live;
     bool first_open_cancel_blocks;
@@ -807,6 +804,9 @@ static struct {
     int signed_gr_active_polls;
     int signed_gr_handoff_polls;
     int signed_gr_handoff_done_calls;
+    struct pci_dev *pci_devs[8];
+    unsigned int pci_dev_count;
+    int pci_dev_refs;
 } M;
 
 static void reset_mock(void)
@@ -859,8 +859,6 @@ static void reset_mock(void)
     M.aer_before_runtime_ready = NULL;
     M.bar1_trigger_aer = false;
     M.bar1_reads = 0;
-    M.pci_dev_count = 0;
-    M.pci_dev_refs = 0;
     M.signed_gr_cancel = false;
     M.signed_gr_live = false;
     M.first_open_cancel_blocks = false;
@@ -871,6 +869,8 @@ static void reset_mock(void)
     M.signed_gr_active_polls = 0;
     M.signed_gr_handoff_polls = 0;
     M.signed_gr_handoff_done_calls = 0;
+    M.pci_dev_count = 0;
+    M.pci_dev_refs = 0;
 }
 
 /* Time / completion / kthread / kernel primitive implementations */
@@ -2107,10 +2107,10 @@ static void test_runtime_kthread_and_requests(void)
     M.first_open_runs_runtime_loop = true;
     M.idle_poll_first_tick = true;
     assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+    assert(!M.signed_gr_cancel && M.signed_gr_clear_calls == 1);
     for (int i = 0; i < 100 && !__atomic_load_n(&M.idle_poll_timed_out, __ATOMIC_ACQUIRE); i++)
         usleep(5000);
     assert(__atomic_load_n(&M.idle_poll_timed_out, __ATOMIC_ACQUIRE));
-    assert(!M.signed_gr_cancel && M.signed_gr_clear_calls == 1);
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "started") == 0);
     assert(nv_rs_gpu_owner_runtime_active(owner) == true);
     assert(mock_hwmon_state() == MOCK_HWMON_READY);

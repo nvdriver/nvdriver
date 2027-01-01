@@ -1467,38 +1467,6 @@ static void test_bar_mmio_and_config_access(void)
     nv_rs_pci_put(p);
 }
 
-static void test_aer_drains_bar1_zero(void)
-{
-    struct pci_dev pdev;
-    struct pci_bus bus;
-    struct nv_rs_pci *p = NULL;
-
-    reset_mock();
-    init_pdev(&pdev, &bus, true);
-    assert(nv_rs_pci_open(&pdev, &p) == 0);
-
-    /* Range and mapping errors release access. */
-    assert(nv_rs_pci_bar1_zero(p, sizeof(g_bar1_mem), 0x1000) == -ENXIO);
-    assert(mock_active_mutex_locks == 0);
-    M.fail_iomap = true;
-    assert(nv_rs_pci_bar1_zero(p, 0, 0x1000) == -ENOMEM);
-    assert(mock_active_mutex_locks == 0);
-    M.fail_iomap = false;
-
-    memset(g_bar1_mem, 0xaa, sizeof(g_bar1_mem));
-    reset_mmio_counts();
-    M.bar1_zero_aer = p;
-    /* The mock freezes the link during memset_io and attempts an immediate
-     * AER drain during mapping, zeroing, and the posted-write readback. */
-    assert(nv_rs_pci_bar1_zero(p, 0, 0x1000) == 0);
-    assert(nv_rs_pci_is_aer_mmio_blocked(p));
-    assert(nv_rs_pci_aer_quiesce_until(p, false, 0));
-    assert(nv_rs_pci_bar1_zero(p, 0x1000, 0x1000) == -ENODEV);
-    M.bar1_zero_aer = NULL;
-    assert(M.readl_calls == 1 && g_bar1_mem[0xfff] == 0 && g_bar1_mem[0x1000] == 0xaa);
-    nv_rs_pci_put(p);
-}
-
 static void test_signed_gr_gate(void)
 {
     struct pci_dev pdev;
@@ -1567,6 +1535,38 @@ static void test_signed_gr_gate(void)
     pdev.disconnected = false;
     nv_rs_pci_put(p);
     assert(mock_active_mutex_locks == 0);
+}
+
+static void test_aer_drains_bar1_zero(void)
+{
+    struct pci_dev pdev;
+    struct pci_bus bus;
+    struct nv_rs_pci *p = NULL;
+
+    reset_mock();
+    init_pdev(&pdev, &bus, true);
+    assert(nv_rs_pci_open(&pdev, &p) == 0);
+
+    /* Range and mapping errors release access. */
+    assert(nv_rs_pci_bar1_zero(p, sizeof(g_bar1_mem), 0x1000) == -ENXIO);
+    assert(mock_active_mutex_locks == 0);
+    M.fail_iomap = true;
+    assert(nv_rs_pci_bar1_zero(p, 0, 0x1000) == -ENOMEM);
+    assert(mock_active_mutex_locks == 0);
+    M.fail_iomap = false;
+
+    memset(g_bar1_mem, 0xaa, sizeof(g_bar1_mem));
+    reset_mmio_counts();
+    M.bar1_zero_aer = p;
+    /* The mock freezes the link during memset_io and attempts an immediate
+     * AER drain during mapping, zeroing, and the posted-write readback. */
+    assert(nv_rs_pci_bar1_zero(p, 0, 0x1000) == 0);
+    assert(nv_rs_pci_is_aer_mmio_blocked(p));
+    assert(nv_rs_pci_aer_quiesce_until(p, false, 0));
+    assert(nv_rs_pci_bar1_zero(p, 0x1000, 0x1000) == -ENODEV);
+    M.bar1_zero_aer = NULL;
+    assert(M.readl_calls == 1 && g_bar1_mem[0xfff] == 0 && g_bar1_mem[0x1000] == 0xaa);
+    nv_rs_pci_put(p);
 }
 
 static void test_retention_and_aer_recovery_hooks(void)

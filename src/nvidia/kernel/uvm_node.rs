@@ -5209,7 +5209,12 @@ fn map_global_ctx_buffers_with_flags(
     globals: &[(u64, u64, u64); 3],
     privileged: bool,
 ) -> bool {
-    let priv_flag = mmu_v2::pte_privilege_flag(privileged);
+    let v1 = tree.v1;
+    let priv_flag = if v1 {
+        0
+    } else {
+        mmu_v2::pte_privilege_flag(privileged)
+    };
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;
@@ -5223,7 +5228,8 @@ fn map_global_ctx_buffers_with_flags(
                     Protection::ReadWriteAtomic,
                     true,
                     mmu_v2::PTE_KIND_PITCH,
-                ) | priv_flag
+                )
+                .map(|raw| raw | priv_flag)
             }) {
                 tree.clear_channel_range(va, mapped * PAGE_4K);
                 for &(prev_va, prev_phys, prev_size) in &globals[..buf_idx] {
