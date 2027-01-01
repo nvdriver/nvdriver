@@ -1683,6 +1683,47 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_open`), comment `stock divergence SD-3860`.
 - **Status:** open.
 
+### SD-5410 — GK104 BAR1 bind uses posted `BAR1_BLOCK` readback and TLB invalidate instead of requiring `NV_PBUS_BIND_STATUS`
+
+- **Stock:** 580.178.04 `_nv039290rm` (`KernelBus+4e8`, documented in `src/nvidia/src/mmu/bar1_setup.rs:34`) writes
+  `0x1704 = 0x8000_0000 | block >> 12` and polls `0x1710` (`NV_PBUS_BIND_STATUS`) until bits `1:0` are clear,
+  unless `GPU+917`, `GPU+918`, or `GPU+926` is set.
+- **nvdriver:** After writing `0x1704` (`NV_PBUS_BAR1_BLOCK`), `run_kepler_bar1_selftest` performs a posted
+  readback of `0x1704` (requiring equality with the written value on both bind and restore). When
+  `0x1710` returns a PRI error word (`is_pri_error_word`, `0xbad0_011f` on GK104), the `0x1710` poll is skipped
+  and synchronization relies on the subsequent `NV_PFB_PRI_MMU_INVALIDATE` (`NV_PFB_MMU_INVALIDATE_ALL`) and
+  `MMU_CTRL_PRI_FIFO_EMPTY` wait; `None`, bus loss (`u32::MAX`), or a stalled/invalid poll when `0x1710` is
+  mapped still fails (`bind_timed_out` / `restore_failed`).
+- **Why:** `NV_PBUS_BIND_STATUS` (`0x1710`) was introduced in GM107 and is unmapped on GK104. Skipping only the
+  PRI-error exception avoids failing every GK104 bind while still failing closed on bus loss or a stalled bind
+  on chips that implement `0x1710`.
+- **Stock's likely reason:** Guess: 580.178.04 targets Maxwell+ GPUs where `0x1710` is implemented; Kepler
+  (dropped after R470) lacks that register.
+- **Suspect it when:** A Kepler BAR1 self-test reports `bind_timed_out` or `restore_failed` with `None` or
+  `u32::MAX` from `0x1710`, or BAR1 traffic observes stale instance-block state after a bind on a chip whose
+  `0x1710` returns a PRI error word.
+- **Code:** `src/nvidia/src/gpu/kepler_bar1.rs` (`run_kepler_bar1_selftest`, comment `stock divergence SD-5410`).
+- **Status:** open.
+
+### SD-5410b — Kepler BAR1 self-test omits `0x100cb8` (`NV_PFB_PRI_MMU_INVALIDATE_PDB`) on `ALL_PDB` invalidate
+
+- **Stock:** 580.178.04 `legacy_hal::mmu_v1::encode_tlb_invalidate_mmio` writes `0x100cb8` even when
+  `ALL_PDB` is set (as noted in `src/nvidia/src/mmu/kepler_tlb.rs:80,325`). By contrast, 470.256.02
+  `_nv021829rm` (`0x417800`, documented in `src/nvidia/src/mmu/kepler_tlb.rs:38-42`) checks `t & 2` (`ALL_PDB`)
+  and skips slot `+0x610` (`_nv022120rm`, `0x100cb8`) when `ALL_PDB` is set, matching Linux `nouveau`'s
+  `gf100_vmm_invalidate`.
+- **nvdriver:** `run_kepler_bar1_selftest` writes `NV_PFB_PRI_MMU_INVALIDATE` (`0x100cbc`) =
+  `NV_PFB_MMU_INVALIDATE_ALL` (`0x8000_0003`, which sets `ALL_PDB`) without writing `0x100cb8`, matching
+  `mmu::kepler_tlb::invalidate_trace` and 470.256.02.
+- **Why:** Match Kepler's 470.256.02 GMMU invalidate sequence when flushing all PDBs rather than issuing an
+  unneeded PDB register write from the 580 Maxwell helper.
+- **Stock's likely reason:** Guess: the 580 Maxwell path shares a single invalidate helper that always emits
+  the PDB write unconditionally, whereas 470's Kepler `_nv021829rm` guards it on `ALL_PDB`.
+- **Suspect it when:** A Kepler TLB invalidation with `ALL_PDB` set appears to leave stale translations on a
+  board that expects `0x100cb8` to be written first.
+- **Code:** `src/nvidia/src/gpu/kepler_bar1.rs` (`run_kepler_bar1_selftest`, comment `stock divergence SD-5410b`).
+- **Status:** open.
+
 ## UVM
 
 ### SD-5225: Non-GPL fallbacks for DMA-BUF export/import and UVM memcg/mm_ref/class_device/sysfs hooks
