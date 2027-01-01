@@ -1560,6 +1560,12 @@ class DmabufP2pHostTests(unittest.TestCase):
                 str(obj),
             ]
             subprocess.run(cmd, check=True, timeout=SUBPROCESS_TIMEOUT)
+            # The stubs return -EOPNOTSUPP without any dma-buf call: no dma_buf_* symbol may be left undefined.
+            nm = shutil.which("nm")
+            if nm:
+                undefined = subprocess.run([nm, "-u", str(obj)], capture_output=True, text=True,
+                                           check=True, timeout=SUBPROCESS_TIMEOUT).stdout
+                self.assertNotIn("dma_buf_", undefined)
 
 
 if __name__ == "__main__":

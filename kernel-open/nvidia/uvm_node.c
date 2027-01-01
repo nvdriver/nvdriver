@@ -984,7 +984,7 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     if (is_swiotlb_force_bounce(dev) ||
         (!nv_rs_dev_has_translating_iommu(dev) &&
          !nv_rs_uvm_dma_maps_directly(dev, (u64)PFN_PHYS(page_to_pfn(page))))) {
-        put_device(dev);
+        nv_rs_uvm_put_device(dev);
         return 0;
     }
     /* Hold a page reference across the lifetime of the DMA mapping so concurrent
@@ -4027,9 +4027,11 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         nv_rs_uvm_file_mm_enabled(handle->state)) {
 #if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_MM_REF)
         mmgrab(current->mm);
-#endif
         handle->mm = current->mm;
         register_mm = nv_rs_uvm_file_pageable_access(handle->state) ? current->mm : NULL;
+#endif
+        /* Default build: no mm reference can be dropped without GPL mmput/mmdrop, so handle->mm is never
+         * published. Cross-process mm binding and pageable access stay off (stock divergence SD-5225). */
     }
     /* the pool allocation a deferred pageable UVM_MIGRATE checked its semaphore in */
     if (rc == NV_RS_UVM_PAGEABLE_MIGRATE_CPU || rc == NV_RS_UVM_PAGEABLE_MIGRATE_GPU)
@@ -4786,7 +4788,14 @@ static bool nv_rs_uvm_stock_uvm_present(void)
     }
     return present;
 #else
-    return false;
+    /* load_module creates /sys/module/nvidia_uvm before the module's init runs (state COMING), and the default
+     * build makes no /sys/module link of its own, so a path lookup finds stock UVM without the GPL kset walk. */
+    struct path existing;
+
+    if (kern_path("/sys/module/nvidia_uvm", 0, &existing) != 0)
+        return false;
+    path_put(&existing);
+    return true;
 #endif
 }
 

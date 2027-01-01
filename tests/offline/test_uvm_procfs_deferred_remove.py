@@ -712,6 +712,13 @@ class DeferredRemoveTest(unittest.TestCase):
         source = SOURCE.read_text(encoding="utf-8")
         build_and_run(procfs_program(source) + (CHECKS,), "uvm-procfs-deferred-remove")
 
+    def test_every_device_release_goes_through_the_helper(self):
+        # The stub above replaces nv_rs_uvm_put_device, so it cannot see a bare put_device call. Only the helper
+        # itself may call put_device (AGENTS.md §4); every other release uses nv_rs_uvm_put_device.
+        source = SOURCE.read_text(encoding="utf-8")
+        self.assertRegex(source, r"static inline void nv_rs_uvm_put_device\(struct device \*dev\)")
+        self.assertEqual(len(re.findall(r"\bput_device\s*\(", source)), 1)
+
     def test_register_gpu_ioctl_does_not_wait_for_a_held_removal(self):
         source = SOURCE.read_text(encoding="utf-8")
         build_and_run(
