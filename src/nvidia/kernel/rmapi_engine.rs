@@ -4597,28 +4597,33 @@ impl LiveEngine {
     /// Tries again the MMU fault cleanup of every block in `unconfirmed_blocks`, and releases the ones
     /// it confirms. Each block is tried once per call; a block that is still unconfirmed stays listed.
     fn retry_unconfirmed_blocks(&mut self, while_waiting: &mut dyn FnMut()) {
-        // Taken out first, so a block that stays unconfirmed is pushed back only after each entry
-        // has been tried once; pushing onto the list being popped would try it again in this call.
-        let mut pending = core::mem::replace(&mut self.unconfirmed_blocks, KernelVec::new());
-        while let Some(addr) = pending.pop() {
-            if self.drop_pascal_mmu_faults_of(addr) {
-                // Faults that the IRQ thread captured while the block was quarantined are queued and
-                // cancelled before the block is reused, as `instance_free` does.
-                if self.arch_mode.is_pascal()
-                    && let Some(irq) = self.live_irq_ctx()
-                {
-                    self.wait_for_irq_batch_queued(irq, while_waiting);
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                // SAFETY: the engine's own GPU; the call only cancels queued RC records of `addr`.
-                unsafe {
-                    nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(self.gpu_id, addr);
-                }
-                self.release_block(addr);
-            } else {
-                let _ = self.unconfirmed_blocks.push(addr);
-            }
+        if self.unconfirmed_blocks.is_empty() {
+            return;
         }
+        // Taken out so the retry can borrow the engine, then compacted in place and put back: the
+        // blocks still unconfirmed keep their slots, and the retry allocates nothing (a failed push
+        // would lose the block).
+        let mut pending = core::mem::replace(&mut self.unconfirmed_blocks, KernelVec::new());
+        pending.retain(|&addr| {
+            if !self.drop_pascal_mmu_faults_of(addr) {
+                return true;
+            }
+            // Faults that the IRQ thread captured while the block was quarantined are queued and
+            // cancelled before the block is reused, as `instance_free` does.
+            if self.arch_mode.is_pascal()
+                && let Some(irq) = self.live_irq_ctx()
+            {
+                self.wait_for_irq_batch_queued(irq, while_waiting);
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            // SAFETY: the engine's own GPU; the call only cancels queued RC records of `addr`.
+            unsafe {
+                nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(self.gpu_id, addr);
+            }
+            self.release_block(addr);
+            false
+        });
+        self.unconfirmed_blocks = pending;
     }
 
     /// Puts a freed 4 KiB arena block on the reuse list.

@@ -399,20 +399,23 @@ impl HostEvents {
     /// Hard IRQ: clears our sources, posts nothing; `got` slots into `pending`. A pending bit whose source we cannot
     /// find would send the MSI again at once: that engine's events stay off.
     fn top(&self) -> bool {
+        self.top_read().0
+    }
+
+    /// [`Self::top`], and whether the non-stall status read as a healthy `0` (a spurious interrupt).
+    /// The re-arm for that case is the caller's: alone on the MSI it re-arms at once, as the removed
+    /// GP100 and GP102 handlers did; chained, the MSI is re-armed after the thread when the inner
+    /// top half wakes it, and at the end of the top half otherwise.
+    fn top_read(&self) -> (bool, bool) {
         let pci = self.pci.load(Ordering::Relaxed);
         self.irqs.fetch_add(1, Ordering::Relaxed);
         let raw = rd(pci, PMC_INTR_NONSTALL);
         let mask = self.mask.load(Ordering::Acquire);
         let p = raw & mask;
-        // A healthy empty status is a spurious interrupt: re-arm the MSI, or the next event waits for
-        // another arm (the removed GP100 and GP102 handlers did this).
-        if raw == 0 {
-            wr(pci, MSI_REARM, 0);
-        }
         // A PRI fault word is a failed BAR0 read, not an interrupt: claim nothing (a stall is
         // handled by the inner top half before this one, so nothing is lost by not claiming).
         if p == 0 || raw == u32::MAX || is_pri_fault_word(raw) {
-            return false;
+            return (false, raw == 0);
         }
         let (mut got, mut stuck) = (0u32, 0u32);
         // The PMC bits that a source acknowledged in this pass, and those whose source read as a PRI
@@ -499,7 +502,7 @@ impl HostEvents {
                 self.pending.fetch_or(rem, Ordering::AcqRel);
             }
         }
-        true
+        (true, false)
     }
 
     /// Counts an interrupt that left PFIFO pending; true above [`FIFO_LEFT_LIMIT`] in a row, within a second.
@@ -707,7 +710,12 @@ unsafe extern "C" fn top(ctx: *mut c_void, vector: u32) -> u32 {
             };
         }
         let Some(inner) = e.inner else {
-            if !e.top() {
+            let (ours, empty) = e.top_read();
+            if !ours {
+                // Alone on the MSI: a healthy empty status is spurious, and nothing else re-arms it.
+                if empty {
+                    wr(e.pci.load(Ordering::Relaxed), MSI_REARM, 0);
+                }
                 return NONE;
             }
             wr(e.pci.load(Ordering::Relaxed), MSI_REARM, 0);

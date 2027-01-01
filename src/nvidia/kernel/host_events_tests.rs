@@ -1290,6 +1290,66 @@ fn top_keeps_a_pmc_bit_that_a_sibling_acknowledged() {
     assert_ne!(unsafe { (*e).mask.load(Ordering::Acquire) } & (1 << 12), 0);
 }
 
+/// A healthy empty non-stall status is a spurious interrupt. Alone on the MSI, the top half
+/// re-arms it at once. Chained behind an inner top half that wakes its thread, it does not: the
+/// thread re-arms after it has serviced the stall sources, so the GPU sends no MSI in between.
+#[test]
+fn an_empty_nonstall_status_rearms_the_msi_only_when_no_thread_is_woken() {
+    unsafe extern "C" fn stall_mask(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn stall_unmask(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn stall_thread(_: *mut c_void, _: u32) {}
+    unsafe extern "C" fn stall_wakes(_: *mut c_void, _: u32) -> u32 {
+        WAKE_THREAD
+    }
+    unsafe extern "C" fn stall_none(_: *mut c_void, _: u32) -> u32 {
+        NONE
+    }
+    // Alone: NONE, and the MSI is re-armed.
+    fault_reset();
+    // SAFETY: a static register model, removed by the guard.
+    unsafe { fixture_irq_regs(Some(fault_regs)) };
+    {
+        let _guard = TopGuard(0x8100);
+        let e = top_slot(0x8100, 0x8200, 1 << 12, 12, u32::MAX);
+        // SAFETY: the slot belongs to this test until the guard drops; no callback is bound.
+        unsafe {
+            (*e).inner = None;
+            (*e).inner_ctx = core::ptr::null_mut();
+            assert_eq!(top(e.cast(), 0), NONE);
+        }
+        assert_eq!(fault_written(MSI_REARM), Some(0), "alone: re-armed at once");
+    }
+    // Chained, the inner top half wakes its thread: no re-arm in the top half.
+    for (inner_top, rearm) in [
+        (stall_wakes as unsafe extern "C" fn(*mut c_void, u32) -> u32, None),
+        (stall_none, Some(0)),
+    ] {
+        fault_reset();
+        // SAFETY: as above.
+        unsafe { fixture_irq_regs(Some(fault_regs)) };
+        let _guard = TopGuard(0x8300);
+        let e = top_slot(0x8300, 0x8400, 1 << 12, 12, u32::MAX);
+        // SAFETY: as above; the stub reads nothing through its context.
+        let a = unsafe {
+            (*e).inner = Some(IrqCallbacks {
+                mask: stall_mask,
+                unmask: stall_unmask,
+                top: inner_top,
+                thread: stall_thread,
+            });
+            (*e).inner_ctx = 0x8400usize as *mut c_void;
+            top(e.cast(), 0)
+        };
+        assert_eq!(fault_written(MSI_REARM), rearm, "inner returned {a}");
+        // SAFETY: as above.
+        unsafe { (*e).inner_woke.store(false, Ordering::Release) };
+    }
+}
+
 /// The other direction: a valid stall with a faulted non-stall word still claims the stall (the
 /// stall half runs before [`HostEvents::top`]); the non-stall half claims nothing, and the stall
 /// bit still goes through the mask-and-recheck path of the callback.
