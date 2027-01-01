@@ -964,7 +964,7 @@ impl ReplayableFaultRing {
         let mut coalesced = 0usize;
         while usize::from(self.carried_len) < MAX_QUEUED_CANCELLED_FAULTS && !scratch.is_empty() {
             // The ring holds a packet no fetch has read only while GET != PUT.
-            if !self.read_cursors(io).map_or(false, |(get, put)| get != put) {
+            if !self.read_cursors(io).is_ok_and(|(get, put)| get != put) {
                 break;
             }
             let cap = scratch
