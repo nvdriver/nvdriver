@@ -57,7 +57,8 @@ typedef struct { int v; } atomic_t; typedef struct { long v; } atomic64_t;
 #define down_read(l) TAKE(*(l))
 #define up_read(l) DROP(*(l))
 #define down_write(l) TAKE(*(l))
-#define up_write(l) DROP(*(l))
+static void (*on_up_write)(void);
+#define up_write(l) do { DROP(*(l)); if (on_up_write) on_up_write(); } while (0)
 #define wait_event(q, c) assert(c)
 #define wake_up_all(q) ((void)(q))
 struct work_struct { void (*fn)(struct work_struct *); bool queued; };
@@ -74,7 +75,8 @@ struct delayed_work { struct work_struct work; };
 static void run(struct work_struct *w) { if (w->queued) { w->queued = false; w->fn(w); } }
 #define flush_work(w) run(w)
 
-struct device { int usage; bool suspended; };
+struct device { struct { atomic_t usage_count; } power; bool suspended; };
+#define usage power.usage_count.v
 struct pci_dev { struct device dev; };
 struct nv_rs_pci { struct pci_dev *pdev; unsigned int pm_lendable, pm_lent; };
 struct nv_rs_gpu_owner { struct nv_rs_pci *pci; };
@@ -84,24 +86,27 @@ static struct pci_dev gpu;
 static struct nv_rs_pci pci = { .pdev = &gpu };
 static struct nv_rs_gpu_owner owner = { .pci = &pci };
 static int suspend_result, save_calls;
-static bool resume_requested, paused, polling = true;
+static bool resume_requested, paused, polling = true, no_power;
 
 int runtime_suspend(void);
 int runtime_resume(void);
 static int resume(struct device *d)
 {
-    int error = d->suspended ? runtime_resume() : 0;
+    int error = !d->suspended ? 0 : no_power ? -EIO : runtime_resume();
     if (!error)
         d->suspended = false;
     return error;
 }
 static void pm_runtime_get_noresume(struct device *d) { d->usage++; }
+static void (*after_scan)(void);
 static void pm_runtime_put_noidle(struct device *d) { assert(d->usage > 0); d->usage--; }
 static void pm_request_idle(struct device *d) { (void)d; }
 static void pm_request_resume(struct device *d) { resume_requested = d->suspended; }
 static int pm_runtime_suspend(struct device *d)
 {
     int error;
+    if (after_scan)
+        after_scan();
     if (d->usage)
         return -EAGAIN;
     error = runtime_suspend();
@@ -126,7 +131,8 @@ static int nv_rs_pci_dev_power_get_if_active(struct pci_dev *p)
     return ++p->dev.usage;
 }
 static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) { return o->pci; }
-static void nv_rs_pci_put(struct nv_rs_pci *p) { (void)p; }
+static struct nv_rs_pci *put;
+static void nv_rs_pci_put(struct nv_rs_pci *p) { put = p; }
 """
 
 MOCKS = r"""
@@ -153,6 +159,7 @@ bool nv_rs_ga10x_sleep_quiesce(u32 id) { return quiet; }
 bool nv_rs_ga10x_sleep_end(u32 id) { if (end_ok) paused = false; return end_ok; }
 static int kms_suspends;
 void nv_rs_modeset_notify_suspend(u32 id) { polling = false; kms_suspends++; }
+
 void nv_rs_modeset_notify_resume(u32 id) { assert(!gpu.dev.suspended); polling = true; }
 void nv_rs_pm_restart_soon(void) { restarts++; }
 /* the policy itself is tested in rtd3_pm.rs */
@@ -167,6 +174,8 @@ bool nv_rs_idle_observe(void *policy, u64 activity, u32 b)
 int runtime_suspend(void)
 {
     assert(nv_rs_idle_is_sleep(&gpu) && paused && !polling);
+    if (nv_rs_idle_was_taken(&gpu))
+        return -EBUSY;
     save_calls++;
     if (!suspend_result)
         asleep = true;
@@ -186,7 +195,19 @@ static void asleep_now(void)
 {
     assert(gpu.dev.suspended && asleep && paused && gpu.dev.usage == 0 && pci.pm_lent == pci.pm_lendable);
 }
+/* another GPU is probed as soon as the slot is free */
+static struct pci_dev other_gpu;
+static struct nv_rs_pci other_pci = { .pdev = &other_gpu };
+static void probe_other(void)
+{
+    if (g->pdev)
+        return;
+    on_up_write = NULL;
+    assert(nv_rs_idle_arm(other_pci.pdev, &(struct nv_rs_gpu_owner){ .pci = &other_pci }, 8) == 0);
+    assert(g->pci == &other_pci);
+}
 static void touch(void) { nv_rs_idle_fault(7); }
+static void kms_call(void) { nv_rs_idle_put_all(nv_rs_idle_get(7)); }
 static void call(void) { nv_rs_idle_put_all(nv_rs_idle_get_all()); }
 
 int main(void)
@@ -261,6 +282,25 @@ int main(void)
     quiet = false; look(4); awake_with(1); quiet = true;
     assert(!save_calls);
 
+    /* `on` in power/control: the programs are not disturbed for a sleep that cannot come */
+    kms_suspends = 0;
+    gpu.dev.usage++;
+    look(4);
+    assert(!kms_suspends && nv_rs_idle_status(7, &status) && status.blockers == NV_RS_IDLE_BLOCK_PM_HELD);
+    gpu.dev.usage--;
+    /* a KMS call that comes and goes after the last look for blockers */
+    after_scan = kms_call;
+    look(4);
+    after_scan = NULL;
+    assert(kms_suspends && !save_calls);
+    awake_with(1);
+    /* a program that polls is named */
+    call();
+    look(1);
+    assert(nv_rs_idle_status(7, &status) && status.used && !status.blockers);
+    look(1);
+    assert(nv_rs_idle_status(7, &status) && !status.used);
+
     /* a suspend that fails gives everything back; one whose channels stay off restarts the GPU */
     suspend_result = -EBUSY;
     look(4);
@@ -280,10 +320,26 @@ int main(void)
     assert(g->look.work.queued);
     awake_with(1);
 
+    /* the KMS module closes its open while the GPU does not wake */
+    look(3);
+    asleep_now();
+    no_power = true;
+    assert(nv_rs_idle_get(7) == 0 && nv_rs_idle_asleep(7));
+    nv_rs_pci_pm_lendable_remove(&pci);
+    nv_rs_pci_power_put(&pci);
+    assert(gpu.dev.usage == 0 && !pci.pm_lendable && !pci.pm_lent);
+    no_power = false;
+    call();
+    awake_with(0);
+    assert(!nv_rs_idle_asleep(7));
+
     /* the removal */
     nv_rs_pci_power_get(&pci);
+    on_up_write = probe_other;
     nv_rs_idle_disarm(&gpu);
-    assert(!nv_rs_idle_armed(7) && nv_rs_idle_get_all() == 0 && !g->look.work.queued);
+    assert(put == &pci && !nv_rs_idle_armed(7) && nv_rs_idle_armed(8));
+    nv_rs_idle_disarm(other_pci.pdev);
+    assert(put == &other_pci && nv_rs_idle_get_all() == 0 && !g->look.work.queued);
     return 0;
 }
 """

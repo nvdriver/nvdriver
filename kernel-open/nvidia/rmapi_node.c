@@ -2113,7 +2113,7 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
 static void nv_rs_idle_print(struct seq_file *m, const struct nv_rs_idle_status *idle)
 {
     static const char *const names[] = { "CUDA program", "dma-buf export", "display", "mapped KMS buffer",
-                                         "not supported", "video memory in use", "GPU busy" };
+                                         "not supported", "video memory in use", "GPU busy", "runtime PM held" };
     unsigned int i;
 
     seq_printf(m, "Idle Sleeps:                %llu\n", (unsigned long long)idle->sleeps);
@@ -2121,7 +2121,9 @@ static void nv_rs_idle_print(struct seq_file *m, const struct nv_rs_idle_status 
     for (i = 0; i < ARRAY_SIZE(names); i++)
         if (idle->blockers & BIT(i))
             seq_printf(m, " [%s]", names[i]);
-    seq_puts(m, idle->blockers ? "\n\n" : " nothing\n\n");
+    if (idle->used)
+        seq_puts(m, " [recent use]");
+    seq_puts(m, idle->blockers || idle->used ? "\n\n" : " nothing\n\n");
 }
 
 static const char *nv_rs_idle_pstate_mode_str(int mode)

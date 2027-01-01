@@ -1681,7 +1681,7 @@ static int nv_rs_pm_idle_suspend(struct pci_dev *pdev, u32 gpu_id)
 {
     int error;
 
-    if (nv_rs_dmabuf_any_live())
+    if (nv_rs_dmabuf_any_live() || nv_rs_idle_was_taken(pdev))
         return -EBUSY;
     error = nv_rs_ga10x_sleep_save(gpu_id, false);
     if (error) {

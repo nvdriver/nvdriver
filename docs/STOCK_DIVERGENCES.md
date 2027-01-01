@@ -3213,7 +3213,8 @@ Existing entries keep their original numbers.
   - Any ioctl between two looks counts as use. In stock only one that runs during the look does, so there a program that
     polls NVML lets the GPU sleep and wakes it each time; here it keeps it awake.
   - It stays awake while a program has a GPU VA space in UVM (CUDA), video memory is exported as a dma-buf, a head is
-    lit, or a KMS buffer has a BAR1 address. `power` names what blocked it at the last look.
+    lit, a KMS buffer has a BAR1 address, or something other than an open holds a runtime PM reference (`power/control`
+    set to `on`). `power` names what blocked it at the last look.
   - Every ioctl wakes every armed GPU, also one that is for another GPU.
   - Each wake-up boots GSP-RM again and queues the free client heap to be zeroed (`zero_heap_after_sleep`), as after a
     system sleep. Stock's GCOFF also loses the memory; how long either takes per wake-up is not measured.

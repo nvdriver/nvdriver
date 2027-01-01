@@ -112,7 +112,7 @@ static void seq_printf(struct seq_file *m, const char *fmt, ...)
 #define READ_ONCE(x) (x)
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define BIT(n) (1u << (n))
-struct nv_rs_idle_status { bool asleep; u32 blockers; u64 sleeps; }; /* idle_power.h */
+struct nv_rs_idle_status { bool asleep, used; u32 blockers; u64 sleeps; }; /* idle_power.h */
 static bool idle_armed;
 static struct nv_rs_idle_status idle_now;
 static bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out)
@@ -209,9 +209,11 @@ int main(void)
     /* 17: opt-in RTD3 enabled on live GPU */
     nv_rs_rmapi_set_rtd3_enabled(0x100, true);
     show(node);
-    /* 18, 19: idle sleep armed: what blocks it, and asleep */
+    /* 18-20: idle sleep armed: what blocks it, and asleep */
     idle_armed = true;
     idle_now = (struct nv_rs_idle_status){ .blockers = (1u << 0) | (1u << 5) };
+    show(node);
+    idle_now = (struct nv_rs_idle_status){ .used = true, .blockers = 1u << 7 };
     show(node);
     idle_now = (struct nv_rs_idle_status){ .asleep = true, .sleeps = 3 };
     show(node);
@@ -326,6 +328,9 @@ class ProcfsPowerTest(unittest.TestCase):
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
                 stock(True, False, False, dynamic_boost=True, fine=True)
                 + idle(0, "[CUDA program] [video memory in use]")
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
+                stock(True, False, False, dynamic_boost=True, fine=True)
+                + idle(0, "[runtime PM held] [recent use]")
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
                 stock(True, False, False, dynamic_boost=True, fine=True, asleep=True)
                 + idle(3, "nothing")

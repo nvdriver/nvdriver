@@ -50,9 +50,12 @@ struct nv_rs_idle_gpu {
     bool stopping;
     unsigned int failed;  /* wake-ups in a row that did not power the GPU on */
     bool sleeping;        /* from before the references are lent until the GPU is back */
+    bool used;            /* between the last two looks */
     u32 blockers;
     u64 policy[2];        /* nv_rs_core::gpu::rtd3_pm::IdlePolicy */
     atomic64_t activity;
+    atomic64_t takes;     /* every nv_rs_idle_get*(), also those that are no use */
+    u64 takes_checked;    /* `takes` before the last look for blockers */
     atomic64_t sleeps;
     atomic_t users;       /* references that nv_rs_idle_get*() gave out */
     struct delayed_work look;
@@ -88,6 +91,9 @@ static u32 nv_rs_idle_look_blockers(struct nv_rs_idle_gpu *g)
     struct nv_rs_client_vram_snapshot vram;
     u32 blockers = 0;
 
+    g->takes_checked = atomic64_read(&g->takes);
+    if (!nv_rs_pci_pm_only_lendable(g->pci, 1)) /* the caller's */
+        blockers |= NV_RS_IDLE_BLOCK_PM_HELD;
     if (nv_rs_uvm_gpu_in_use(g->gpu_id))
         blockers |= NV_RS_IDLE_BLOCK_UVM;
     if (nv_rs_dmabuf_any_live())
@@ -166,8 +172,11 @@ static void nv_rs_idle_look_fn(struct work_struct *work)
         return;
     /* Zero: suspended without a program, by the PM core. A later open wakes it, and it is looked at again then. */
     if (nv_rs_pci_dev_power_get_if_active(g->pdev) > 0) {
+        u64 activity = atomic64_read(&g->activity);
+
+        WRITE_ONCE(g->used, activity != g->policy[0]);
         WRITE_ONCE(g->blockers, nv_rs_idle_look_blockers(g));
-        if (nv_rs_idle_observe(g->policy, atomic64_read(&g->activity), g->blockers))
+        if (nv_rs_idle_observe(g->policy, activity, g->blockers))
             nv_rs_idle_try(g);
         pm_runtime_put_noidle(&g->pdev->dev);
         pm_request_idle(&g->pdev->dev);
@@ -192,6 +201,15 @@ bool nv_rs_idle_is_sleep(struct pci_dev *pdev)
     struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);
 
     return g && READ_ONCE(g->sleeping);
+}
+
+/* A call that came and went after the last look for blockers may have left one. One that comes later waits for the end of
+ * the suspend that asks this. */
+bool nv_rs_idle_was_taken(struct pci_dev *pdev)
+{
+    struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);
+
+    return !g || (u64)atomic64_read(&g->takes) != g->takes_checked;
 }
 
 void nv_rs_idle_resumed(struct pci_dev *pdev)
@@ -248,9 +266,11 @@ int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_
 void nv_rs_idle_disarm(struct pci_dev *pdev)
 {
     struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);
+    struct nv_rs_pci *pci;
 
     if (!g)
         return;
+    pci = g->pci; /* another GPU may take the slot as soon as it is free */
     down_write(&nv_rs_idle_sem); /* no new user from here on */
     spin_lock_irq(&nv_rs_idle_lock);
     WRITE_ONCE(g->stopping, true);
@@ -266,7 +286,7 @@ void nv_rs_idle_disarm(struct pci_dev *pdev)
     WRITE_ONCE(g->pdev, NULL);
     spin_unlock_irq(&nv_rs_idle_lock);
     up_write(&nv_rs_idle_sem);
-    nv_rs_pci_put(g->pci);
+    nv_rs_pci_put(pci);
 }
 
 /* A GPU that does not come back gives no reference: the call goes on and finds it as it is. */
@@ -286,6 +306,7 @@ static u32 nv_rs_idle_take(u32 gpu_id, bool all)
             continue;
         if (all)
             atomic64_inc(&g->activity);
+        atomic64_inc(&g->takes); /* before the reference, for nv_rs_idle_was_taken() */
         if (nv_rs_pci_power_get(g->pci))
             continue;
         atomic_inc(&g->users);
@@ -388,6 +409,7 @@ bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out)
         if (out)
             *out = (struct nv_rs_idle_status){
                 .asleep = nv_rs_ga10x_asleep(gpu_id),
+                .used = READ_ONCE(g->used),
                 .blockers = READ_ONCE(g->blockers),
                 .sleeps = atomic64_read(&g->sleeps),
             };
@@ -395,6 +417,14 @@ bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out)
     spin_unlock_irqrestore(&nv_rs_idle_lock, flags);
     return armed;
 }
+
+bool nv_rs_idle_asleep(u32 gpu_id)
+{
+    struct nv_rs_idle_status status;
+
+    return atomic_read(&nv_rs_idle_count) && nv_rs_idle_status(gpu_id, &status) && status.asleep;
+}
+EXPORT_SYMBOL(nv_rs_idle_asleep);
 
 bool nv_rs_idle_armed(u32 gpu_id)
 {

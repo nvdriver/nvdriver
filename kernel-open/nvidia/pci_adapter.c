@@ -1231,14 +1231,19 @@ void nv_rs_pci_pm_lendable_add(struct nv_rs_pci *p)
     spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
 }
 
-/* The reference is an ordinary one again. The caller keeps the GPU awake, so none is lent. */
+/* The reference is an ordinary one again, for the caller to put. */
 void nv_rs_pci_pm_lendable_remove(struct nv_rs_pci *p)
 {
     unsigned long flags;
 
     spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
-    if (!WARN_ON_ONCE(!p->pm_lendable))
+    if (!WARN_ON_ONCE(!p->pm_lendable)) {
+        if (p->pm_lent == p->pm_lendable) { /* the GPU did not wake: the caller's put needs the reference back */
+            p->pm_lent--;
+            nv_rs_pci_power_get_noresume(p);
+        }
         p->pm_lendable--;
+    }
     spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
 }
 
@@ -1251,6 +1256,20 @@ static bool nv_rs_pci_pm_lendable_drop_locked(struct nv_rs_pci *p)
     p->pm_lent--;
     return false;
 }
+
+#ifdef CONFIG_PM
+/* Whether only lendable references and `others` more keep the GPU from a runtime suspend. */
+bool nv_rs_pci_pm_only_lendable(struct nv_rs_pci *p, unsigned int others)
+{
+    unsigned long flags;
+    bool only;
+
+    spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
+    only = atomic_read(&p->pdev->dev.power.usage_count) <= (int)(p->pm_lendable - p->pm_lent + others);
+    spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
+    return only;
+}
+#endif
 
 void nv_rs_pci_pm_lend(struct nv_rs_pci *p)
 {

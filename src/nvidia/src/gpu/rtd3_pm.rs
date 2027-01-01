@@ -149,6 +149,8 @@ pub mod idle_blocker {
     pub const VRAM: u32 = 1 << 5;
     /// An engine runs.
     pub const ENGINE: u32 = 1 << 6;
+    /// Something other than an open keeps the GPU from runtime suspend, such as `on` in its `power/control`.
+    pub const PM_HELD: u32 = 1 << 7;
 }
 
 /// One look at a GPU that programs hold open.

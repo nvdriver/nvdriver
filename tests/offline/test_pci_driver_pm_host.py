@@ -1253,7 +1253,7 @@ bool nv_rs_ga10x_sleep_outgrown(u32 gpu_id) { (void)gpu_id; return M.sleep_outgr
 int param_get_int(char *buffer, const struct kernel_param *kp) { (void)buffer; (void)kp; return 0; }
 bool nv_rs_ga10x_sleep_end(u32 gpu_id) { (void)gpu_id; return M.sleep_end_ok; }
 /* idle_power.c, which tests/offline/test_idle_power.py tests */
-static struct { int armed, disarmed, resumed, sleep_begin, sleep_end; unsigned int failed; bool sleeping; } I;
+static struct { int armed, disarmed, resumed, sleep_begin, sleep_end; unsigned int failed; bool sleeping, taken; } I;
 int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id) {
     (void)pdev; (void)owner; (void)gpu_id;
     I.armed++;
@@ -1262,6 +1262,7 @@ int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_
 void nv_rs_idle_disarm(struct pci_dev *pdev) { (void)pdev; I.disarmed++; }
 bool nv_rs_idle_is_sleep(struct pci_dev *pdev) { (void)pdev; return I.sleeping; }
 void nv_rs_idle_resumed(struct pci_dev *pdev) { (void)pdev; I.resumed++; I.sleeping = false; I.failed = 0; }
+bool nv_rs_idle_was_taken(struct pci_dev *pdev) { (void)pdev; return I.taken; }
 unsigned int nv_rs_idle_wake_failed(struct pci_dev *pdev) { (void)pdev; return ++I.failed; }
 void nv_rs_idle_system_sleep(bool begin) { if (begin) I.sleep_begin++; else I.sleep_end++; }
 void nv_rs_ga10x_sleep_reserve(u32 gpu_id, bool reserve) {
@@ -1420,6 +1421,9 @@ static void test_idle_sleep(void)
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.sleep_end_ok = true;
     I.sleeping = true;
+    I.taken = true; /* a call that may have left a blocker: nothing is saved */
+    assert(pm->runtime_suspend(&pdev.dev) == -EBUSY && M.sleep_save_calls == 0);
+    I.taken = false;
     assert(pm->runtime_suspend(&pdev.dev) == 0);
     assert(M.sleep_save_calls == 1 && !M.sleep_save_last_hibernate && M.ga10x_asleep && !pdev.state_saved);
     /* The PM core calls it again only after a resume; a second save would be refused. */

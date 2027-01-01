@@ -1120,6 +1120,7 @@ struct nv_rs_kms_device {
 	bool perm_rm_inst_latched;
 	u32 perm_rm_inst;
 	bool rm_open;
+	bool rm_open_lendable;	/* an idle sleep may lend its runtime PM reference */
 	/* The removal of the GPU instance this device was opened on has begun: set by kms_set_gpu_removing for a listed
 	 * device, or when the device is listed after a removal that began during its creation (kms_open_device,
 	 * nv_rs_kms_creating). Never cleared: a probe that brings the GPU back gets a new device. Under nv_rs_kms_lock. */
@@ -3578,7 +3579,6 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			}
 			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
 				dev->rm_open = true;
-				nv_rs_rmapi_kernel_open_lendable(gpu_id, true);
 				dev->dma_session_id = nv_rs_modeset_dma_gpu_current_session(gpu_id);
 				/* A teardown whose client free GSP-RM refused parked its
 				 * buffers in the core module.  Retry that free here: the RM
@@ -3674,6 +3674,11 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		dev->removing = true;
 	list_add_tail(&dev->link, &nv_rs_kms_devices);
 	mutex_unlock(&nv_rs_kms_lock);
+	/* Only now does kms_idle_blockers() see the device: the setup above needs the GPU awake. */
+	if (dev->rm_open) {
+		nv_rs_rmapi_kernel_open_lendable(gpu_id, true);
+		dev->rm_open_lendable = true;
+	}
 	mutex_unlock(&nv_rs_kms_open_lock);
 
 	*out_dev = dev;
@@ -4669,7 +4674,8 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	if (dev->rm_open) {
 		u32 awake = nv_rs_idle_get(dev->gpu_id);
 
-		nv_rs_rmapi_kernel_open_lendable(dev->gpu_id, false);
+		if (dev->rm_open_lendable)
+			nv_rs_rmapi_kernel_open_lendable(dev->gpu_id, false);
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
 		nv_rs_idle_put_all(awake);
 		dev->rm_open = false;
@@ -12110,7 +12116,8 @@ static void kms_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)
 
 /* The operations of the DRM module that reach the GPU keep it awake meanwhile, or bring it back first
  * (../nvidia/idle_power.h). The others use host state only, or need a lit head, which keeps the GPU awake
- * (kms_idle_blockers). semsurf_read may not sleep: a fence that waits is read again after the wake-up. */
+ * (kms_idle_blockers). semsurf_read may not sleep: a fence that waits is read again after the wake-up. Those that write
+ * the display channels themselves fail when the GPU did not wake. */
 
 static int kms_awake_query_connectors(struct nv_rs_kms_device *dev,
 		struct nv_rs_kms_connector_info *out_conns, u32 max_conns, u32 *out_count)
@@ -12222,7 +12229,7 @@ static int kms_awake_commit_head(struct nv_rs_kms_device *dev,
 		const struct nv_rs_kms_head_commit *commit)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = kms_commit_head(dev, commit);
+	int result = dev && nv_rs_idle_asleep(dev->gpu_id) ? -EIO : kms_commit_head(dev, commit);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12231,7 +12238,7 @@ static int kms_awake_commit_head(struct nv_rs_kms_device *dev,
 static int kms_awake_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = kms_move_cursor(dev, head, x, y);
+	int result = dev && nv_rs_idle_asleep(dev->gpu_id) ? -EIO : kms_move_cursor(dev, head, x, y);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12251,7 +12258,7 @@ static int kms_awake_get_crc32(struct nv_rs_kms_device *dev, u32 head, u32 *comp
 		u32 *rg_crc, u32 *out_crc)
 {
 	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-	int result = kms_get_crc32(dev, head, comp_crc, rg_crc, out_crc);
+	int result = dev && nv_rs_idle_asleep(dev->gpu_id) ? -EIO : kms_get_crc32(dev, head, comp_crc, rg_crc, out_crc);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -18106,6 +18113,7 @@ static void kms_deferred_put_work_fn(struct work_struct *work)
 		struct nv_rs_kms_device *dev;
 		unsigned int puts, i;
 		unsigned long flags;
+		u32 awake;
 
 		spin_lock_irqsave(&kms_deferred_put_lock, flags);
 		entry = list_first_entry_or_null(&kms_deferred_put_mem_list,
@@ -18119,11 +18127,13 @@ static void kms_deferred_put_work_fn(struct work_struct *work)
 			entry->bar1_deferred_puts = 0;
 			entry->bar1_put_queued = false;
 			spin_unlock_irqrestore(&kms_deferred_put_lock, flags);
+			awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
 			for (i = 0; i < puts; i++) {
 				kms_free_memory(dev, &entry->mem);
 				if (dev)
 					kms_close_device(dev);
 			}
+			nv_rs_idle_put_all(awake);
 			continue;
 		}
 		dev = list_first_entry_or_null(&kms_deferred_put_dev_list,
@@ -18138,8 +18148,10 @@ static void kms_deferred_put_work_fn(struct work_struct *work)
 		dev->bar1_deferred_puts = 0;
 		dev->bar1_put_queued = false;
 		spin_unlock_irqrestore(&kms_deferred_put_lock, flags);
+		awake = nv_rs_idle_get(dev->gpu_id);
 		while (puts--)
 			kms_close_device(dev);
+		nv_rs_idle_put_all(awake);
 	}
 }
 
