@@ -617,11 +617,16 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
         if !gpu.has_stable_identity() {
             continue;
         }
+        let dsn_key = gpu.dsn.map(|d| format!("dsn:{d:016x}"));
         let rejected: Vec<(u16, u16)> = gpu.uuid.as_deref().map_or_else(Vec::new, |uuid| {
             store
                 .profiles
                 .values()
-                .filter(|p| p.id != gpu.id && p.uuid.as_deref() == Some(uuid))
+                .filter(|p| {
+                    p.id != gpu.id
+                        && p.uuid.as_deref() == Some(uuid)
+                        && profile_may_be_card(p, dsn_key.as_deref())
+                })
                 .map(|p| (p.hbm_min_bad_ndiv, p.gpc_min_bad_ndiv))
                 .collect()
         });
@@ -661,6 +666,16 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
     }
     report.applied_gpus = applied;
     Ok(report)
+}
+
+/// Whether saved profile `p` can be the card whose DSN key is `dsn_key` (`None` when the card
+/// reports no DSN). A UUID alone does not prove that two profiles are one card: a profile keyed by
+/// another DSN is another card's silicon, even when both report the same UUID.
+fn profile_may_be_card(p: &GpuProfile, dsn_key: Option<&str>) -> bool {
+    match dsn_key {
+        Some(key) if p.id.starts_with("dsn:") => p.id == key,
+        _ => true,
+    }
 }
 
 /// One physical card can have saved profiles under two keys: its DSN, and its UUID after the
@@ -1591,7 +1606,13 @@ pub fn reset_profiles<B: TuneBackend>(
     let before = store.profiles.len();
     if let Some(target) = filter {
         // A card's profiles under its other key (DSN vs UUID, see `merge_rejected_rungs`) go too,
-        // so the next reconcile cannot bring back rungs the operator just reset.
+        // so the next reconcile cannot bring back rungs the operator just reset. A UUID that another
+        // discovered card reports is not this card's, and a profile keyed by another DSN is not either.
+        let target_dsn_key: Option<String> = discovered
+            .iter()
+            .find(|g| matches_gpu_filter(g, Some(target)))
+            .and_then(|g| g.dsn)
+            .map(|d| format!("dsn:{d:016x}"));
         let reset_uuids: BTreeSet<String> = store
             .profiles
             .values()
@@ -1603,10 +1624,16 @@ pub fn reset_profiles<B: TuneBackend>(
                     .filter(|g| matches_gpu_filter(g, Some(target)))
                     .filter_map(|g| g.uuid.clone()),
             )
+            .filter(|u| {
+                !discovered.iter().any(|g| {
+                    g.uuid.as_deref() == Some(u.as_str()) && !matches_gpu_filter(g, Some(target))
+                })
+            })
             .collect();
         store.profiles.retain(|id, p| {
             let matches = matches_profile_filter(p, &discovered, Some(target))
-                || p.uuid.as_ref().is_some_and(|u| reset_uuids.contains(u));
+                || (p.uuid.as_ref().is_some_and(|u| reset_uuids.contains(u))
+                    && profile_may_be_card(p, target_dsn_key.as_deref()));
             if matches {
                 push_reset_id(id);
                 // Canonicalize historical BDFs BEFORE checking successor occupancy so a
@@ -3681,6 +3708,36 @@ mod tests {
         };
         assert!(!is_unattributed(&named));
         assert!(is_unattributed(&FaultEvent { bdf: None, ..named }));
+    }
+
+    #[test]
+    fn shared_uuid_of_another_dsn_card_neither_clears_nor_resets_this_card() {
+        let mut backend = MockBackend::with_v100("0000:04:00.0", 0x77, 78, 184);
+        backend.gpus[0].uuid = Some("GPU-aaaa".into());
+        let mut store = ProfileStore::new();
+        // A different card (DSN 0x88) saved a profile under the same UUID, with rungs rejected.
+        let mut other = GpuProfile::new_for_gpu(&backend.gpus[0]);
+        other.id = "dsn:0000000000000088".into();
+        other.uuid = Some("GPU-aaaa".into());
+        other.last_bdf = "0000:05:00.0".into();
+        other.record_bad_hbm(82);
+        other.record_bad_gpc(190);
+        store.profiles.insert(other.id.clone(), other);
+
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let a = &store.profiles["dsn:0000000000000077"];
+        assert_eq!(
+            (a.hbm_min_bad_ndiv, a.gpc_min_bad_ndiv),
+            (0, 0),
+            "the other card's rejections do not apply"
+        );
+        assert!(store.profiles.contains_key("dsn:0000000000000088"));
+
+        reset_profiles(&mut backend, &mut store, None, Some("0000:04:00.0")).unwrap();
+        assert!(
+            store.profiles.contains_key("dsn:0000000000000088"),
+            "reset of this card leaves the other card's profile"
+        );
     }
 
     #[test]
