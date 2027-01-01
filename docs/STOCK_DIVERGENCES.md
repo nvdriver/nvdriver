@@ -680,6 +680,7 @@ Existing entries keep their original numbers.
   chip is at 70 °C, also when that move broke off. When a step of that way back breaks off after the core clock has
   fallen, `settle()` puts the core clock and then every other request of this driver back to the VBIOS's words at once,
   as `stop()` does, and returns the error, so a follower that is refused or cannot be read does not hold the others up.
+  While the card is hot, a restore that broke off is retried request by request, also while a follower is refused.
   A request that holds a word of something else is not written: a fresh move that meets one records the request, and no
   later move, finish, check or restore writes on the request until it holds the VBIOS's word again. Outside that way
   back, the clocks the refused move had already moved keep their words. A restore that finds the VBIOS's word already in

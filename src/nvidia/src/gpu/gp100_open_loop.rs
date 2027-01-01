@@ -335,7 +335,13 @@ impl OpenLoop {
             self.hot = false;
         }
         if self.restoring.is_some() {
-            self.check(io)?;
+            // A hot card goes straight to the restore: it checks each request before it writes it
+            // and puts the core clock back first, so a follower that is still refused does not keep
+            // the core clock and the others raised. A card that is not hot is checked first, and
+            // nothing is written while any request holds a word of somebody else.
+            if !self.hot {
+                self.check(io)?;
+            }
             self.restore_all(io, &mut delay_us)?;
         }
         // A core request the refusal stands on is restored before any move goes on over it: the
@@ -505,6 +511,8 @@ mod tests {
         stuck: Option<u32>,
         /// This register's next write fails and does not land.
         write_err: Option<u32>,
+        /// Every write of this multiplier to this register fails and does not land.
+        write_fault: Option<(u32, u16)>,
         /// The write of this multiplier to this register lands, and the next read of it fails.
         break_after_write: Option<(u32, u16)>,
         /// This register's next read fails.
@@ -522,6 +530,7 @@ mod tests {
                 writes: vec![],
                 stuck: None,
                 write_err: None,
+                write_fault: None,
                 break_after_write: None,
                 unread: None,
                 unreadable: None,
@@ -553,6 +562,9 @@ mod tests {
             self.writes.push((offset, value));
             if self.write_err == Some(offset) {
                 self.write_err = None;
+                return Err(NvStatus(0x52));
+            }
+            if self.write_fault == Some((offset, ndiv(value))) {
                 return Err(NvStatus(0x52));
             }
             if self.stuck != Some(offset) {
@@ -844,6 +856,43 @@ mod tests {
         // And a cool card climbs again.
         clocks.settle(&mut card, Some(40), nap).unwrap();
         assert_eq!(card.multipliers(), [80, 77, 79, 72]);
+    }
+
+    #[test]
+    fn a_hot_card_retries_the_core_clock_next_to_a_foreign_follower() {
+        // The core clock falls to 76, LTC is refused over a foreign word, and the write of the core
+        // clock's VBIOS word fails in the restore that follows (#5140 review). While the card is
+        // hot, the next settle() retries the restore although LTC is still foreign: once the fault
+        // clears, the core clock, XBAR and SYS go back, and the foreign word stays.
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        let strange = 0x0020_064c;
+        card.words.insert(CLOCKS[1].request, strange);
+        card.write_fault = Some((CLOCKS[0].request, 32));
+        let error = Error::Request(CLOCKS[1].request, strange);
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
+        assert_eq!(card.multipliers(), [76, ndiv(strange), 79, 72]);
+        // The fault stays: the retry fails at the core clock and writes no follower.
+        card.writes.clear();
+        assert_eq!(
+            clocks.settle(&mut card, Some(HOT_C), nap),
+            Err(Error::Register(NvStatus(0x52)))
+        );
+        assert!(card.writes.iter().all(|write| write.0 == CLOCKS[0].request));
+        assert_eq!(card.multipliers(), [76, ndiv(strange), 79, 72]);
+        // The fault clears, LTC is still foreign: everything of this driver goes back.
+        card.write_fault = None;
+        card.writes.clear();
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
+        assert_eq!(card.multipliers(), [32, ndiv(strange), 60, 65]);
+        assert!(card.writes.iter().all(|write| write.0 != CLOCKS[1].request));
+        // A card that is not hot is still checked before the restore writes anything.
+        clocks.hot = false;
+        card.words.insert(CLOCKS[2].request, clocks.word(2, 80));
+        card.writes.clear();
+        assert_eq!(clocks.settle(&mut card, Some(75), nap), Err(error));
+        assert!(card.writes.is_empty());
     }
 
     #[test]
