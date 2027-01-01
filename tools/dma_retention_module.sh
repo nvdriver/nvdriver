@@ -2,6 +2,7 @@
 # Foundation helpers for DMA-retention sysfs state, policy, workspace, journal, and locking.
 
 nvdriver_sysfs_module_root=${NVDRIVER_SYSFS_MODULE_ROOT:-/sys/module}
+nvdriver_sysfs_pci_root=${NVDRIVER_SYSFS_PCI_ROOT:-/sys/bus/pci}
 nvdriver_proc_root=${NVDRIVER_PROC_ROOT:-/proc}
 nvdriver_activation_pending=${NVDRIVER_ACTIVATION_PENDING:-/run/nvdriver-activation.pending}
 nvdriver_dma_retention_lock=${NVDRIVER_DMA_RETENTION_LOCK:-/run/nvdriver-dma-retention.lock}
@@ -861,4 +862,249 @@ activation_restore_stock() (
         fi
     done
     return "$status"
+)
+
+activation_binding_identity() { [ "$#" -eq 1 ] && [ -n "$1" ] && stat -Lc '%d:%i' -- "$1"; }
+
+activation_verify_binding() (
+    [ "$#" -ge 2 ] && [ "$#" -le 3 ] && [ -n "$1" ] && validate_retention_policy_value "$1" && [ -n "$2" ] || return 1
+    bdf=$1 expected=$2 path=${3:-$nvdriver_sysfs_pci_root/devices/$1}
+    if ! current=$(activation_binding_identity "$path" 2>/dev/null) || [ "$current" != "$expected" ]; then
+        echo "ABORT: the PCI function at $bdf differs from the rollback snapshot." >&2
+        return 1
+    fi
+)
+
+activation_require_bound_binding() (
+    [ "$#" -ge 1 ] && [ "$#" -le 2 ] && [ -n "$1" ] && validate_retention_policy_value "$1" || return 1
+    bdf=$1 identity=${2:-} path=$nvdriver_sysfs_pci_root/drivers/nvidia_rs/$1
+    if [ ! -e "$path" ]; then
+        echo "ABORT: could not restore the nvidia_rs binding for $bdf; the driver did not bind the saved PCI function." >&2
+        return 1
+    fi
+    [ -z "$identity" ] || activation_verify_binding "$bdf" "$identity" "$path"
+)
+
+activation_snapshot_bindings() (
+    for device in "$nvdriver_sysfs_pci_root"/drivers/nvidia_rs/????:*:*.*; do
+        [ -e "$device" ] || continue
+        bdf=${device##*/}
+        [ -n "$bdf" ] && validate_retention_policy_value "$bdf" || return 1
+        identity=$(activation_binding_identity "$device") || return
+        printf '%s %s\n' "$bdf" "$identity"
+    done
+)
+
+activation_resolve_gpu_bindings() (
+    script=${activation_tools_dir:-tools}/read_nvdriver_gpu_minors.py
+    [ ! -L "$script" ] && [ -f "$script" ] || return 1
+    activation_root timeout 5 python3 -- "$script"
+)
+
+activation_authorized_bindings() (
+    [ "$#" -eq 2 ] || return 1
+    allowed=$1 target=$2
+    records=$(activation_snapshot_bindings) || return
+    while read -r bdf _identity || [ -n "$bdf" ]; do
+        [ -n "$bdf" ] || continue
+        case ",$target," in
+            ",*,"|*",$bdf,"*) ;;
+            *) echo "ABORT: $bdf is outside the recorded replacement binding targets." >&2; return 1 ;;
+        esac
+        case ",$allowed," in
+            *",$bdf,"*) ;;
+            *) echo "Refusing rollback: rerun with NV_RS_DEV_RELOAD_BDF=$bdf for a single GPU, or authorize all replacement GPUs with NV_RS_DEV_RELOAD_RECOVERY_BDFS." >&2; return 1 ;;
+        esac
+    done <<RECORD
+$records
+RECORD
+    [ -z "$records" ] || printf '%s\n' "$records"
+)
+
+activation_unbind_replacement() (
+    [ "$#" -eq 2 ] && [ -n "$2" ] || return 1
+    records=$1 unbind=$2
+    while read -r bdf identity _extra || [ -n "$bdf" ]; do
+        [ -n "$bdf" ] || continue
+        [ -z "$_extra" ] || return 1
+        activation_core_has_id "${activation_id:-}" || return
+        activation_verify_binding "$bdf" "$identity" "$nvdriver_sysfs_pci_root/drivers/nvidia_rs/$bdf" || return
+        "$unbind" "$bdf" || return
+    done <<RECORD
+$records
+RECORD
+)
+
+activation_snapshot_aliases() (
+    script=${activation_tools_dir:-tools}/bind_dev_nodes.sh
+    [ ! -L "$script" ] && [ -f "$script" ] || return 1
+    activation_root bash -- "$script" --list-bound
+)
+
+activation_bind_aliases() (
+    case "${1:-}" in --bind|--unbind) mode=$1 ;; *) return 1 ;; esac
+    script=${activation_tools_dir:-tools}/bind_dev_nodes.sh
+    [ ! -L "$script" ] && [ -f "$script" ] || return 1
+    shift
+    [ "$#" -gt 0 ] || return 0
+    for alias in "$@"; do
+        case "$alias" in
+            nvidiactl|nvidia-uvm|nvidia-modeset|nvidia0) ;;
+            nvidia[1-9]*)
+                case "${alias#nvidia}" in *[!0-9]*) echo "ABORT: invalid device alias $alias." >&2; return 1 ;; esac ;;
+            *) echo "ABORT: invalid device alias $alias." >&2; return 1 ;;
+        esac
+    done
+    activation_root bash -- "$script" "$mode" --only "$@"
+)
+
+activation_unbind_current_aliases() (
+    aliases=$(activation_snapshot_aliases) || return
+    set -f; set --
+    for alias in $aliases; do set -- "$@" "$alias"; done
+    activation_bind_aliases --unbind "$@"
+)
+
+activation_restore_alias_snapshot() (
+    [ -n "${alias_snapshot:-}" ] || return 1
+    native_alias=${1:-}
+    aliases=$(activation_root cat -- "$alias_snapshot") || return
+    set -f; set --
+    for alias in $aliases; do
+        [ "$alias" = "$native_alias" ] || set -- "$@" "$alias"
+    done
+    activation_bind_aliases --bind "$@"
+)
+
+_activation_path_kind() {
+    [ "$#" -eq 1 ] && [ -n "$1" ] &&
+        activation_root sh -c 'if [ ! -L "$1" ] && [ -d "$1" ]; then printf d; elif [ -f "$1" ]; then printf f; elif [ -e "$1" ] || [ -L "$1" ]; then printf e; else printf n; fi' _ "$1"
+}
+
+activation_refresh_dependencies() (
+    [ -n "${activation_kernel_release:-}" ] || return 0
+    case "$activation_kernel_release" in -*|*[[:space:]]*) return 1 ;; esac
+    activation_root depmod -a -- "$activation_kernel_release"
+)
+
+activation_publish_files() (
+    [ "${stage_dir:-}" != - ] || return 0
+    [ -n "${stage_dir:-}" ] && [ -n "${INSTALL_DIR:-}" ] || return 1
+    exchange_module_directories "$stage_dir" "$INSTALL_DIR" activation_root || return
+    activation_refresh_dependencies
+)
+
+activation_restore_files() (
+    [ "${stage_dir:-}" != - ] || return 0
+    [ -n "${stage_dir:-}" ] && [ -n "${INSTALL_DIR:-}" ] && [ -n "${dependency_restore_pending:-}" ] || return 1
+    live_identity=$(activation_identity "$INSTALL_DIR") || return
+    displaced_identity=$(activation_identity "$stage_dir") || return
+    if [ "$live_identity" = "${staged_identity:-}" ] && [ "$displaced_identity" = "${previous_identity:-}" ]; then
+        activation_root install -m 0644 -T -- /dev/null "$dependency_restore_pending" || return
+        exchange_module_directories "$INSTALL_DIR" "$stage_dir" activation_root || {
+            echo "ABORT: could not restore the previous installation at $stage_dir." >&2; return 1
+        }
+    elif [ "$live_identity" != "${previous_identity:-}" ] || [ "$displaced_identity" != "${staged_identity:-}" ]; then
+        echo "ABORT: cannot identify the previous and staged installations at $INSTALL_DIR and $stage_dir." >&2
+        return 1
+    else
+        pending=$(_activation_path_kind "$dependency_restore_pending") || return
+        [ "$pending" != n ] || return 0
+    fi
+    if ! activation_refresh_dependencies; then
+        echo "ABORT: could not refresh module dependencies after rollback. Preserving $stage_dir." >&2
+        return 1
+    fi
+)
+
+activation_commit() {
+    [ -n "${activation_pending:-}" ] || return 1
+    if [ "$#" -gt 0 ]; then "$@" || return; fi
+    activation_root rm -f -- "$activation_pending"
+}
+
+_activation_readlink_line() {
+    _rl=$(activation_root readlink "$1" -- "$2" && printf '.') || return
+    _rl=${_rl%.}; _rl=${_rl%'
+'}
+    case "$_rl" in
+        /*) case "$_rl" in *'
+'*) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$_rl"
+}
+
+activation_save_configuration() (
+    [ "$#" -eq 1 ] && [ -n "${configuration_snapshot:-}" ] || return 1
+    case "$1" in
+        /*) case "$1" in *'
+'*) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+    base=$(basename -- "$1") || return 1
+    case "$base" in ''|/|.|..) return 1 ;; esac
+    parent=$(_activation_readlink_line -m "$(dirname -- "$1")") || return
+    case "$parent" in /) path=/$base ;; /*) path=$parent/$base ;; *) return 1 ;; esac
+    activation_root install -d -m 0700 -- "$configuration_snapshot" || return
+    saved=''
+    paths_kind=$(_activation_path_kind "$configuration_snapshot/paths") || return
+    if [ "$paths_kind" = f ]; then
+        saved=$(activation_root cat -- "$configuration_snapshot/paths") || return
+        if printf '%s\n' "$saved" | grep -Fxq -- "$path"; then return 0; fi
+    fi
+    path_kind=$(_activation_path_kind "$path") || return
+    [ "$path_kind" != d ] || return 1
+    if [ "$path_kind" != n ]; then
+        activation_root cp -a --parents -- "$path" "$configuration_snapshot" || return
+    fi
+    tmp=''
+    trap '[ -z "$tmp" ] || activation_root rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    tmp=$(activation_root mktemp -- "$configuration_snapshot/.paths.XXXXXX") || return
+    { [ -z "$saved" ] || printf '%s\n' "$saved"; printf '%s\n' "$path"; } |
+        activation_root tee -- "$tmp" >/dev/null &&
+        activation_root chmod 0600 -- "$tmp" &&
+        activation_root mv -fT -- "$tmp" "$configuration_snapshot/paths" || return
+    tmp=''
+)
+
+activation_write_configuration() (
+    [ "$#" -eq 1 ] && [ -n "$1" ] || return 1
+    target=$(_activation_readlink_line -f "$1") || return
+    activation_save_configuration "$target" || return
+    activation_root tee -- "$target" >/dev/null
+)
+
+activation_install_configuration() (
+    [ "$#" -eq 3 ] && [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] || return 1
+    activation_save_configuration "$3" || return
+    activation_root install -m "$1" -T -- "$2" "$3"
+)
+
+activation_restore_configuration() (
+    [ -n "${configuration_snapshot:-}" ] || return 1
+    paths_kind=$(_activation_path_kind "$configuration_snapshot/paths") || return
+    [ "$paths_kind" = f ] || return 0
+    paths=$(activation_root cat -- "$configuration_snapshot/paths") || return
+    reload_systemd=0 restore_rc=0
+    while IFS= read -r path || [ -n "$path" ]; do
+        [ -n "$path" ] || continue
+        case "$path" in /*) ;; *) restore_rc=1; break ;; esac
+        case "$path" in
+            /etc/systemd/system/*|/run/systemd/system/*|/usr/lib/systemd/system/*) reload_systemd=1 ;;
+        esac
+        saved_kind=$(_activation_path_kind "$configuration_snapshot$path") || { restore_rc=$?; break; }
+        if [ "$saved_kind" != n ]; then
+            activation_root cp -a --remove-destination -- "$configuration_snapshot$path" "$path" || { restore_rc=$?; break; }
+        else
+            activation_root rm -f -- "$path" || { restore_rc=$?; break; }
+        fi
+    done <<RECORD
+$paths
+RECORD
+    if [ "$reload_systemd" -eq 1 ]; then
+        activation_root systemctl daemon-reload || [ "$restore_rc" -ne 0 ] || restore_rc=$?
+    fi
+    return "$restore_rc"
 )

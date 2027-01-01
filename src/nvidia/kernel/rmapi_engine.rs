@@ -2001,6 +2001,24 @@ const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_INTERNAL_WINDOW_SIZE_KIB: u32 = 0x4957_0001;
 const NOTE_INTERNAL_WINDOW_USED_KIB: u32 = 0x4957_0002;
 const NOTE_PT_QUIESCENCE_UNCONFIRMED: u32 = 0x5054_0001;
+/// Companion bitmask emitted right after [`NOTE_PT_QUIESCENCE_UNCONFIRMED`] so dmesg identifies
+/// which specific teardown quiescence check(s) stayed unconfirmed (`#5393`).
+const NOTE_PT_QUIESCENCE_REASONS: u32 = 0x5054_0002;
+const PT_QUIESCENCE_REASON_PT_DETACHES: u32 = 1 << 0;
+const PT_QUIESCENCE_REASON_PREPARED_LINKS: u32 = 1 << 1;
+const PT_QUIESCENCE_REASON_UNMAP_INVALIDATION: u32 = 1 << 2;
+const PT_QUIESCENCE_REASON_FAILED_PTE_RESTORES: u32 = 1 << 3;
+const PT_QUIESCENCE_REASON_FAILED_PTE_OVERFLOW: u32 = 1 << 4;
+const PT_QUIESCENCE_REASON_PD_MIGRATIONS: u32 = 1 << 5;
+const PT_QUIESCENCE_REASON_EXTERNAL_PD_ROOTS: u32 = 1 << 6;
+const PT_QUIESCENCE_REASON_RUNLIST_PREEMPT: u32 = 1 << 7;
+const PT_QUIESCENCE_REASON_SCHEDULER_RESTORE: u32 = 1 << 8;
+const PT_QUIESCENCE_REASON_CHANNEL_UNBIND: u32 = 1 << 9;
+const PT_QUIESCENCE_REASON_GR_IDLE: u32 = 1 << 10;
+const PT_QUIESCENCE_REASON_GV100_BAR1: u32 = 1 << 11;
+const PT_QUIESCENCE_REASON_BAR2_METHOD_BUFS: u32 = 1 << 12;
+const PT_QUIESCENCE_REASON_FAULT_RING: u32 = 1 << 13;
+const PT_QUIESCENCE_REASON_PRIOR_UNCONFIRMED: u32 = 1 << 14;
 const NOTE_BAR1_DYNAMIC: u32 = 0x4231_0021;
 /// The hardware did not confirm that the replayable fault ring is off, so the memory of the ring stays.
 /// Logged once; `value` is 1 after a failed start and 0 at a teardown.
@@ -12479,6 +12497,7 @@ impl LiveEngine {
             self.flush_bus();
             gr_idle_clean = nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
         }
+        let runlist_preempt_clean = runlist_clean;
         runlist_clean &= scheduler_clean && channels_clean;
         let quiesced = runlist_clean && gr_idle_clean;
         if let Some(enable) = enable_aer_flush {
@@ -12614,6 +12633,8 @@ impl LiveEngine {
                 }
             }
         }
+        let prior_unconfirmed_inactive =
+            self.pt_quiescence_unconfirmed && (!self.active || self.pci.is_null());
         let pt_clean = self.unresolved_pt_detaches.is_empty()
             && self.prepared_map_links.is_empty()
             && !self.pending_unmap_invalidation
@@ -12621,7 +12642,7 @@ impl LiveEngine {
             && !self.failed_pte_restores_overflow
             && self.unresolved_pd_migrations.is_empty()
             && self.external_pd_roots.is_empty()
-            && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
+            && !prior_unconfirmed_inactive;
         let hw_clean = quiesced && gv100_bar1_clean && bar2_method_bufs_clean && fault_ring_clean;
         self.pt_quiescence_unconfirmed = !pt_clean || !hw_clean;
         if self.pt_quiescence_unconfirmed {
@@ -12639,8 +12660,56 @@ impl LiveEngine {
                         .saturating_add(usize::from(!gv100_bar1_clean))
                         .saturating_add(usize::from(!bar2_method_bufs_clean))
                         .saturating_add(usize::from(!fault_ring_clean)) as u32;
+                let mut reasons = 0u32;
+                if !self.unresolved_pt_detaches.is_empty() {
+                    reasons |= PT_QUIESCENCE_REASON_PT_DETACHES;
+                }
+                if !self.prepared_map_links.is_empty() {
+                    reasons |= PT_QUIESCENCE_REASON_PREPARED_LINKS;
+                }
+                if self.pending_unmap_invalidation {
+                    reasons |= PT_QUIESCENCE_REASON_UNMAP_INVALIDATION;
+                }
+                if !self.failed_pte_restores.is_empty() {
+                    reasons |= PT_QUIESCENCE_REASON_FAILED_PTE_RESTORES;
+                }
+                if self.failed_pte_restores_overflow {
+                    reasons |= PT_QUIESCENCE_REASON_FAILED_PTE_OVERFLOW;
+                }
+                if !self.unresolved_pd_migrations.is_empty() {
+                    reasons |= PT_QUIESCENCE_REASON_PD_MIGRATIONS;
+                }
+                if !self.external_pd_roots.is_empty() {
+                    reasons |= PT_QUIESCENCE_REASON_EXTERNAL_PD_ROOTS;
+                }
+                if !runlist_preempt_clean {
+                    reasons |= PT_QUIESCENCE_REASON_RUNLIST_PREEMPT;
+                }
+                if !scheduler_clean {
+                    reasons |= PT_QUIESCENCE_REASON_SCHEDULER_RESTORE;
+                }
+                if !channels_clean {
+                    reasons |= PT_QUIESCENCE_REASON_CHANNEL_UNBIND;
+                }
+                if !gr_idle_clean {
+                    reasons |= PT_QUIESCENCE_REASON_GR_IDLE;
+                }
+                if !gv100_bar1_clean {
+                    reasons |= PT_QUIESCENCE_REASON_GV100_BAR1;
+                }
+                if !bar2_method_bufs_clean {
+                    reasons |= PT_QUIESCENCE_REASON_BAR2_METHOD_BUFS;
+                }
+                if !fault_ring_clean {
+                    reasons |= PT_QUIESCENCE_REASON_FAULT_RING;
+                }
+                if prior_unconfirmed_inactive {
+                    reasons |= PT_QUIESCENCE_REASON_PRIOR_UNCONFIRMED;
+                }
+                // SAFETY: `self.pci` is non-null and live during teardown.
                 unsafe {
                     nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, pending);
+                    nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_REASONS, reasons);
                 }
             }
         }
@@ -36016,6 +36085,95 @@ mod tests {
         );
         assert!(!eng2.pt_quiescence_unconfirmed());
         assert_eq!(eng2.used_runlists, 0);
+    }
+
+    #[test]
+    fn deactivate_emits_quiescence_reason_bitmask_companion_note() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+
+        // 1. Stuck runlist preempt reports both runlist-preempt and scheduler-restore bits.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 55;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.used_runlists = 1 << 5;
+        mock.with(|m| {
+            m.runlist_preempt_val = 1 << 5;
+            m.clear_runlist_preempt_on_ce_reset = false;
+            m.hub_fault_status = 0;
+            m.gr_busy_forever = false;
+        });
+        let _ = take_test_notes();
+        assert!(!eng.deactivate());
+        let notes = take_test_notes();
+        assert!(
+            notes.contains(&(NOTE_PT_QUIESCENCE_UNCONFIRMED, 1)),
+            "expected count=1 note, got {notes:x?}"
+        );
+        assert!(
+            notes.contains(&(
+                NOTE_PT_QUIESCENCE_REASONS,
+                PT_QUIESCENCE_REASON_RUNLIST_PREEMPT | PT_QUIESCENCE_REASON_SCHEDULER_RESTORE
+            )),
+            "expected runlist+scheduler reason mask, got {notes:x?}"
+        );
+        eng.clear_and_free();
+
+        // 2. Busy GR + pending unmap invalidation reports count=2 and exact combined mask.
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 56;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        eng2.pending_unmap_invalidation = true;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0;
+            m.gr_busy_forever = true;
+            m.fail_tlb_flush = true;
+        });
+        let _ = take_test_notes();
+        assert!(!eng2.deactivate());
+        let notes2 = take_test_notes();
+        assert!(
+            notes2.contains(&(NOTE_PT_QUIESCENCE_UNCONFIRMED, 2)),
+            "expected count=2 note, got {notes2:x?}"
+        );
+        assert!(
+            notes2.contains(&(
+                NOTE_PT_QUIESCENCE_REASONS,
+                PT_QUIESCENCE_REASON_UNMAP_INVALIDATION | PT_QUIESCENCE_REASON_GR_IDLE
+            )),
+            "expected unmap_invalidation+gr_idle reason mask, got {notes2:x?}"
+        );
+        eng2.clear_and_free();
+
+        // 3. Clean teardown emits neither quiescence note.
+        let mut eng3 = LiveEngine::new();
+        eng3.active = true;
+        eng3.gpu_id = 57;
+        eng3.pci = mock.pci();
+        eng3.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        eng3.vram_floor = floor;
+        eng3.vram_cursor = cursor;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0;
+            m.gr_busy_forever = false;
+            m.fail_tlb_flush = false;
+        });
+        let _ = take_test_notes();
+        assert!(eng3.deactivate());
+        let notes3 = take_test_notes();
+        assert!(
+            !notes3.iter().any(|&(code, _)| code == NOTE_PT_QUIESCENCE_UNCONFIRMED
+                || code == NOTE_PT_QUIESCENCE_REASONS),
+            "clean teardown must not emit quiescence failure notes: {notes3:x?}"
+        );
     }
 
     #[test]
