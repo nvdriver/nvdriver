@@ -15207,8 +15207,9 @@ impl LiveEngine {
             let _ = (inst_ptr, va_lo, va_hi, info);
             queued |= 1 << unit;
         }
-        if queued != 0 {
-            let _ = self.write_pascal_register(0x259c, queued);
+        if queued != 0 && self.write_pascal_register(0x259c, queued).is_err() {
+            // The acknowledgement failed: the queued units still read pending in the GPU.
+            return units;
         }
         units & !queued
     }
@@ -15875,17 +15876,16 @@ impl LiveEngine {
         // clear run with the live interrupt pass excluded, so a fault the pass captured
         // cannot be cleared again from a stale units word; when exclusion cannot be taken
         // every unit stays pending.
+        // A drop that is not confirmed (a unit or its record did not read, or the acknowledgement
+        // failed) may leave an old fault of `instance` pending: the start waits for a retry.
         let mut result = status::OK;
         if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell()) && !self.pci.is_null() {
-            if self
-                .with_pascal_mmu_fault_units_exclusive(|| {
-                    if self.queue_pascal_mmu_faults_exclusive() != 0 {
-                        // The queue is full.
-                        let _ = self.drop_pascal_mmu_faults_of_exclusive(instance);
-                    }
-                })
-                .is_none()
-            {
+            let cleaned = self.with_pascal_mmu_fault_units_exclusive(|| {
+                // Units left pending: the queue is full, or a record or the acknowledgement failed.
+                self.queue_pascal_mmu_faults_exclusive() == 0
+                    || self.drop_pascal_mmu_faults_of_exclusive(instance)
+            });
+            if cleaned != Some(true) {
                 result = status::BUSY_RETRY;
             }
         }
@@ -28378,6 +28378,29 @@ mod tests {
         });
         assert!(!eng.drop_pascal_mmu_faults_of(INST));
         assert!(mock_writes_to(0x259c).is_empty());
+    }
+
+    /// A channel start whose old Pascal MMU fault cannot be confirmed dropped waits for a retry:
+    /// the instance word of the pending unit does not read, or the acknowledgement fails.
+    #[test]
+    fn a_channel_start_waits_while_its_pascal_fault_cleanup_is_unconfirmed() {
+        const INST: u64 = 0x1_2345 << 12;
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2830, 0xbadf_1100)]);
+        assert_eq!(eng.end_mmu_faults_waiting(0x100, INST, &mut || {}), status::BUSY_RETRY);
+        assert!(mock_writes_to(0x259c).is_empty());
+        // The record reads, but its acknowledgement fails: the unit stays pending.
+        mock.with(|m| {
+            m.plain_regs.insert(0x2830, 0x1001_2345);
+            m.fail_reg_writes.push(0x259c);
+        });
+        assert_eq!(eng.queue_pascal_mmu_faults_exclusive(), 1 << 3);
+        assert_eq!(eng.end_mmu_faults_waiting(0x100, INST, &mut || {}), status::BUSY_RETRY);
+        mock.with(|m| m.fail_reg_writes.clear());
+        // Both work: the start goes ahead.
+        assert_eq!(eng.end_mmu_faults_waiting(0x100, INST, &mut || {}), status::OK);
+        SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+        eng.clear_and_free();
     }
 
     /// Volta's MMU faults do not come through the Pascal records, so a channel start on Volta
