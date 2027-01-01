@@ -2899,6 +2899,55 @@ pub(crate) unsafe fn p2p_transport_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
     false
 }
 
+/// Returns `true` when PCIe BAR1 peer PTEs between `gpu_a` and `gpu_b` may preserve
+/// `ReadWriteAtomic` (`ATOMIC_DISABLE=0`): strictly gated on the opt-in PCIe P2P atomics
+/// allowance (`force_p2p=0x211` + AtomicOp support on both peers, never NVLink).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn pcie_peer_atomics_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+    // SAFETY: `RMAPI_NODE_PTR` is checked for null before it is dereferenced; a non-null value is
+    // the registered node, the same invariant `pcie_p2p_allowed` relies on.
+    unsafe {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return false;
+        }
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        (&*ptr).gpus.pcie_p2p_atomics_allowed_pair(gpu_a, gpu_b)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn pcie_peer_atomics_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
+    false
+}
+
+/// Returns `true` when peer VRAM PTEs between `gpu_a` and `gpu_b` should preserve
+/// `ReadWriteAtomic` (`ATOMIC_DISABLE=0`): either over reciprocal NVLink 2.0 peers or
+/// when opt-in PCIe P2P atomics (`force_p2p=0x211`) are enabled on an allowed PCIe pair.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn peer_atomics_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+    // SAFETY: caller upholds `nv_rs_rmapi_node_lock` (or probe-stable registry state) required by
+    // `nvlink_link_count` and `pcie_peer_atomics_allowed`.
+    unsafe {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return false;
+        }
+        if nvlink_link_count(gpu_a, gpu_b) > 0 && nvlink_link_count(gpu_b, gpu_a) > 0 {
+            return true;
+        }
+        pcie_peer_atomics_allowed(gpu_a, gpu_b)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn peer_atomics_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
+    false
+}
+
 /// Ensures the GV100 hardware PCIe P2P Mailbox is programmed between `local_gpu` and
 /// `remote_gpu`, returning `local_gpu`'s 3-bit `peer_id` (0..7) for
 /// `NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` PTEs.
@@ -11931,7 +11980,12 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
 
         (*node).gpus.facts_mut(gp104).unwrap().props.is_virtual = true;
         fixture_mmio_set(0x9400, 0xa000_0000);
-        let inputs = nv_rs_core::rmapi::nvml_ctrl::PowerInputs { device: 0, mw: [Some(20_000), None, None] };
+        let inputs = nv_rs_core::rmapi::nvml_ctrl::PowerInputs {
+            device: 0,
+            mw: [Some(20_000), None, None],
+            ma: [None; 3],
+            mv: [None; 3],
+        };
         let measured = nv_rs_core::rmapi::nvml_ctrl::BoardPower { mw: 26_000, inputs: Some(inputs) };
         update_live_telemetry(pci, 0, None, Some(measured), None, true);
         assert_eq!((*node).gpus.facts(gp104).unwrap().live_power_inputs, Some(inputs));
@@ -17330,6 +17384,8 @@ pub struct RmapiGpu {
     pub function: u8,
     /// Bit 0: the primary device (boot VGA or firmware console on the GPU; `nv_rs_rmapi_gpu_desc.primary`).
     /// Bit 1: the device sits behind a translating IOMMU (non-identity domain).
+    /// Bit 2: the PCIe AtomicOp requester/completer & switch path are enabled (`nv_rs_pci_atomic_ops_enabled`).
+    /// Bit 3: the root port also advertises `PCI_EXP_DEVCAP2_ATOMIC_ROUTE` (`nv_rs_pci_atomic_ops_root_route`).
     pub reserved: u8,
     pub vendor: u16,
     pub device: u16,
@@ -18460,6 +18516,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 node.gpus
                     .set_translating_iommu(gpu_id, (gpu.reserved & 2) != 0);
                 node.gpus.set_pcie_root_port(gpu_id, gpu.root_port);
+                node.gpus
+                    .set_atomic_requester(gpu_id, (gpu.reserved & 4) != 0);
+                node.gpus
+                    .set_atomic_root_route(gpu_id, (gpu.reserved & 8) != 0);
                 let multi_gpu_board = nv_rs_core::rmapi::gpu::is_multi_gpu_board(
                     u32::from(gpu.device) << 16 | u32::from(gpu.vendor),
                     u32::from(gpu.subsystem) << 16 | u32::from(gpu.subsystem_vendor),
