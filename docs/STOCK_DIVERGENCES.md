@@ -969,8 +969,12 @@ Existing entries keep their original numbers.
 
 ### SD-5491: `nvdriver-tune` calibrates each GV100's HBM2 and P0 GPC clock and lowers it after faults
 
-- **Stock:** 580.178.04 ships no per-card calibrator. The GPU runs its VBIOS clocks: HBM2 at 877 MHz on a V100 and
-  the GPC clock boosting up to the VBIOS maximum (1380 MHz on a V100 PCIe board, 1530 MHz on SXM2).
+- **Stock:** 580.178.04 ships no per-card calibrator: the `.run` package's userspace tools (`nvidia-smi`,
+  `nvidia-persistenced`, `nvidia-settings`, `nvidia-modprobe`) change clocks only on an explicit request
+  (`nvidia-smi -ac`/`-lgc`/`-lmc`), and `nvidia.ko` has no parameter for a per-card HBM2 or GPC clock. The GPU runs
+  its VBIOS clocks: HBM2 at 877 MHz on a V100 (`nvidia-smi -q -d CLOCK`, `Max Clocks: Memory 877 MHz`) and the GPC
+  clock boosting up to the VBIOS VPSTATE boost entry (1380 MHz on a V100 PCIe board, 1530 MHz on SXM2; the VBIOS
+  images in `src/nvidia/src/gpu/gv100_pmu_tables_tests.rs`, `extract_vbios_vf_profile`).
 - **nvdriver:** `nvdriver-tune` (installed by `install.sh`, opt-out with `AUTO_TUNE=0`) probes idle GV100s on the HBM2
   ladder `82 → 65` and the GPC ladder `190 → 172`, capped at the card's rated boost (NVML max SM clock, else the PCI
   device ID), writes the highest passing rungs to `v100_hbm_ndiv_map` / `v100_p0_gpc_ndiv_map`, and lowers a card one

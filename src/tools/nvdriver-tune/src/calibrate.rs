@@ -193,14 +193,15 @@ impl LinuxBackend {
         self.check_probe_fault(bdf, domain, multi_gv100, None)
     }
 
-    /// `probe` names the probed card and rung, which lets an unnamed HBM2 line count when the
-    /// card's own clock confirms it (see [`hbm_fault_confirmed_by_clock`]).
+    /// `probe` names the probed card, the rung and the card's memory clock after the settle,
+    /// which lets an unnamed HBM2 backoff line count when the card's own clock confirms it (see
+    /// [`hbm_fault_confirmed_by_clock`]).
     fn check_probe_fault(
         &mut self,
         bdf: &str,
         domain: ClockDomain,
         multi_gv100: bool,
-        probe: Option<(&DiscoveredGpu, u16)>,
+        probe: Option<(&DiscoveredGpu, u16, Option<u32>)>,
     ) -> Option<String> {
         let events = self.pull_raw_kmsg();
         let target_gpu_id = pci_gpu_id_of_bdf(bdf);
@@ -210,7 +211,7 @@ impl LinuxBackend {
         let mut cached_gpus: Option<Vec<DiscoveredGpu>> = None;
 
         while let Some(mut ev) = iter.next() {
-            let confirmed_by_clock = probe.filter(|(gpu, ndiv)| {
+            let confirmed_by_clock = probe.filter(|(gpu, ndiv, settled_mhz)| {
                 multi_gv100
                     && domain == ClockDomain::Hbm
                     && is_unattributed(&ev)
@@ -218,10 +219,11 @@ impl LinuxBackend {
                         &ev.kind,
                         gpu.family,
                         *ndiv,
+                        *settled_mhz,
                         self.read_hwmon(bdf).mem_clock_mhz,
                     )
             });
-            let attribution = if let Some((gpu, _)) = confirmed_by_clock {
+            let attribution = if let Some((gpu, _, _)) = confirmed_by_clock {
                 ev.bound_gpu_id = Some(gpu.id.clone());
                 ProbeAttribution::ThisGpu
             } else {
@@ -444,6 +446,12 @@ impl LinuxBackend {
         let clk_sys_pci = self.sys_pci_root.clone();
         let clk_bdf = gpu.bdf.clone();
         let is_busy = || probe_busy_guard(&proc_root, &sys_pci, &bdf, minor, my_pid);
+        // The memory clock after the settle: an unnamed backoff only counts for this card if the
+        // card was running the probed rung before it dropped.
+        let settled_mem_mhz = match domain {
+            ClockDomain::Hbm => self.read_hwmon(&gpu.bdf).mem_clock_mhz,
+            ClockDomain::Gpc | ClockDomain::None => None,
+        };
         match domain {
             ClockDomain::Hbm => bench::run_hbm_probe(
                 &bdf,
@@ -451,7 +459,14 @@ impl LinuxBackend {
                 gpu.family.hbm_ndiv_to_mhz(ndiv),
                 HBM_CLOCK_TOL_MHZ,
                 is_busy,
-                || self.check_probe_fault(&bdf, ClockDomain::Hbm, multi_gv100, Some((gpu, ndiv))),
+                || {
+                    self.check_probe_fault(
+                        &bdf,
+                        ClockDomain::Hbm,
+                        multi_gv100,
+                        Some((gpu, ndiv, settled_mem_mhz)),
+                    )
+                },
                 || read_hwmon_sample(&clk_sys_pci, &clk_bdf).mem_clock_mhz,
             ),
             ClockDomain::Gpc => bench::run_sm_probe(
@@ -460,7 +475,14 @@ impl LinuxBackend {
                 gpu.family.gpc_ndiv_to_mhz(ndiv),
                 GPC_CLOCK_TOL_MHZ,
                 is_busy,
-                || self.check_probe_fault(&bdf, ClockDomain::Gpc, multi_gv100, Some((gpu, ndiv))),
+                || {
+                    self.check_probe_fault(
+                        &bdf,
+                        ClockDomain::Gpc,
+                        multi_gv100,
+                        Some((gpu, ndiv, None)),
+                    )
+                },
                 || read_hwmon_sample(&clk_sys_pci, &clk_bdf).gpc_clock_mhz,
             ),
             ClockDomain::None => ProbeOutcome::Unavailable,
@@ -595,10 +617,15 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
         if !gpu.has_stable_identity() {
             continue;
         }
-        let entry = store.profiles.entry(gpu.id.clone()).or_insert_with(|| {
+        if !store.profiles.contains_key(&gpu.id) {
+            let mut fresh = GpuProfile::new_for_gpu(gpu);
+            inherit_rejected_rungs(&mut fresh, store.profiles.values(), gpu);
+            store.profiles.insert(gpu.id.clone(), fresh);
             dirty = true;
-            GpuProfile::new_for_gpu(gpu)
-        });
+        }
+        let Some(entry) = store.profiles.get_mut(&gpu.id) else {
+            continue;
+        };
         if entry.last_bdf != gpu.bdf || entry.pci_device != gpu.pci_device {
             if !entry.last_bdf.is_empty()
                 && entry.last_bdf != gpu.bdf
@@ -639,6 +666,24 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
 ///   persisting the downward sync BEFORE writing sysfs and re-checking live clock before write.
 /// - Tracking pending sysfs synchronization per clock domain (`pending_sync_hbm` / `pending_sync_gpc`).
 /// - Skipping no-op map writes so `v100_hbm_ndiv_map_gen` is not bumped unnecessarily.
+/// A card whose key changed (its DSN turned out to be shared, see
+/// `gpu::drop_colliding_identities`) gets a fresh profile under its UUID. It keeps the rungs its
+/// old profile rejected when that profile recorded this card's UUID; ceilings are not copied, so
+/// the card recalibrates, but never above a rung that already failed on it.
+fn inherit_rejected_rungs<'a>(
+    fresh: &mut GpuProfile,
+    saved: impl Iterator<Item = &'a GpuProfile>,
+    gpu: &DiscoveredGpu,
+) {
+    let Some(uuid) = gpu.uuid.as_deref() else {
+        return;
+    };
+    for old in saved.filter(|p| p.id != gpu.id && p.uuid.as_deref() == Some(uuid)) {
+        fresh.record_bad_hbm(old.hbm_min_bad_ndiv);
+        fresh.record_bad_gpc(old.gpc_min_bad_ndiv);
+    }
+}
+
 pub fn apply_profiles_to_sysfs<B: TuneBackend>(
     backend: &mut B,
     store: &mut ProfileStore,
@@ -2407,29 +2452,34 @@ fn is_unattributed(ev: &FaultEvent) -> bool {
     ev.bdf.is_none() && ev.gpu_id.is_none() && ev.bound_gpu_id.is_none()
 }
 
-/// The kernel's HBM2 backoff and PLL lock-failure lines name no card. On a host with several
-/// GV100s such a line is still this probe's fault when this card's own live memory clock shows
-/// it: a backoff from the probed rung that left the card at the line's lower rung, or a lock
-/// failure at the probed rung that left the card off that rung. Without this, the probe on a
-/// multi-GPU host never sees the kernel back off, reports only "clock not confirmed", and the
-/// rung is neither rejected nor passed.
+/// The kernel's HBM2 backoff line names no card. On a host with several GV100s such a line is
+/// still this probe's fault when this card's own memory clock shows it: the card was running
+/// the probed rung after the settle (`settled_mem_mhz`), the line backs off from that rung, and
+/// the card now runs the line's lower rung. A card still at its pre-request clock proves nothing,
+/// so lock-failure lines (the kernel rolls the card back to its old clock) are never matched this
+/// way and stay with the live handler. Without this, the probe on a multi-GPU host never sees
+/// the kernel back off, reports only "clock not confirmed", and the rung is neither rejected nor
+/// passed.
 fn hbm_fault_confirmed_by_clock(
     kind: &FaultKind,
     family: GpuFamily,
     probe_ndiv: u16,
+    settled_mem_mhz: Option<u32>,
     live_mem_mhz: Option<u32>,
 ) -> bool {
-    let Some(live) = live_mem_mhz else {
+    let (Some(settled), Some(live)) = (settled_mem_mhz, live_mem_mhz) else {
         return false;
     };
     match *kind {
         FaultKind::HbmAdaptiveBackoff { from_ndiv, to_ndiv } => {
-            from_ndiv == probe_ndiv && hbm_clock_matches_target(family, live, to_ndiv)
+            from_ndiv == probe_ndiv
+                && to_ndiv != probe_ndiv
+                && hbm_clock_matches_target(family, settled, probe_ndiv)
+                && hbm_clock_matches_target(family, live, to_ndiv)
         }
-        FaultKind::HbmLockFailed { ndiv } => {
-            ndiv == probe_ndiv && !hbm_clock_matches_target(family, live, ndiv)
-        }
-        FaultKind::SmFault { .. } | FaultKind::HbmEccXid { .. } => false,
+        FaultKind::HbmLockFailed { .. }
+        | FaultKind::SmFault { .. }
+        | FaultKind::HbmEccXid { .. } => false,
     }
 }
 
@@ -3004,10 +3054,12 @@ pub const CAL_RETRY_MAX: Duration = Duration::from_secs(6 * 60 * 60);
 /// Per-card wait between calibration attempts that end without a verdict (the clock did not
 /// read back at a rung, for example under the power limit of a 250 W PCIe board, or the probe
 /// could not be set up). Without it `watch` would load an idle card with the full HBM and GPC
-/// probes every 30 s for ever. Kept in memory: a restart of the service tries once more.
+/// probes every 30 s for ever. Kept in memory: a restart of the service tries once more, and so
+/// does `nvdriver-tune reset` of the card (its reset generation changes).
 #[derive(Debug, Default)]
 pub struct CalibrationBackoff {
-    cards: BTreeMap<String, (u32, Instant)>,
+    /// Attempts without a verdict, retry time, and the card's reset generation when recorded.
+    cards: BTreeMap<String, (u32, Instant, u64)>,
 }
 
 impl CalibrationBackoff {
@@ -3020,19 +3072,29 @@ impl CalibrationBackoff {
                 .is_none_or(|p| p.status == ProfileStatus::Unprofiled)
         });
         for id in &report.deferred {
-            let attempts = self.cards.get(id).map_or(0, |(n, _)| *n).saturating_add(1);
+            let attempts = self
+                .cards
+                .get(id)
+                .map_or(0, |(n, _, _)| *n)
+                .saturating_add(1);
             let wait = CAL_RETRY_FIRST
                 .saturating_mul(1u32 << (attempts - 1).min(16))
                 .min(CAL_RETRY_MAX);
-            self.cards.insert(id.clone(), (attempts, now + wait));
+            self.cards.insert(
+                id.clone(),
+                (attempts, now + wait, store.effective_reset_gen(id)),
+            );
         }
     }
 
-    /// Hardware IDs that must not be calibrated at `now`.
-    pub fn waiting(&self, now: Instant) -> BTreeSet<String> {
+    /// Hardware IDs that must not be calibrated at `now`. `store` is the store the caller just
+    /// loaded: a card reset since it was recorded is forgotten, so it calibrates again at once.
+    pub fn waiting(&mut self, now: Instant, store: &ProfileStore) -> BTreeSet<String> {
+        self.cards
+            .retain(|id, (_, _, reset_gen)| store.effective_reset_gen(id) == *reset_gen);
         self.cards
             .iter()
-            .filter(|(_, (_, until))| now < *until)
+            .filter(|(_, (_, until, _))| now < *until)
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -3069,14 +3131,15 @@ pub fn run_watch_loop(
             )));
         }
         if last_cal_attempt.elapsed() >= cal_interval {
-            let skip = backoff.waiting(Instant::now());
             if let Some(store) = dry_store.as_mut() {
+                let skip = backoff.waiting(Instant::now(), store);
                 let rep =
                     calibrate_gpus_skipping(&mut backend, store, None, filter_gpu, false, &skip)?;
                 backoff.record(&rep, store, Instant::now());
             } else {
                 let _lock = StateLock::acquire(state_path)?;
                 let mut store = ProfileStore::load(state_path)?;
+                let skip = backoff.waiting(Instant::now(), &store);
                 let rep = calibrate_gpus_skipping(
                     &mut backend,
                     &mut store,
@@ -3471,16 +3534,16 @@ mod tests {
         let t0 = Instant::now();
         let mut backoff = CalibrationBackoff::default();
         backoff.record(&rep, &store, t0);
-        assert!(backoff.waiting(t0).contains(&id));
+        assert!(backoff.waiting(t0, &store).contains(&id));
         assert!(backoff
-            .waiting(t0 + CAL_RETRY_FIRST - Duration::from_secs(1))
+            .waiting(t0 + CAL_RETRY_FIRST - Duration::from_secs(1), &store)
             .contains(&id));
-        assert!(backoff.waiting(t0 + CAL_RETRY_FIRST).is_empty());
+        assert!(backoff.waiting(t0 + CAL_RETRY_FIRST, &store).is_empty());
 
         // While waiting, `watch` leaves the card alone: no probe, no map write.
         let writes_before = backend.write_counts.clone();
         backend.probed_gpc.clear();
-        let skip = backoff.waiting(t0);
+        let skip = backoff.waiting(t0, &store);
         let rep2 =
             calibrate_gpus_skipping(&mut backend, &mut store, None, None, false, &skip).unwrap();
         assert!(rep2.deferred.is_empty());
@@ -3490,23 +3553,47 @@ mod tests {
         // A second attempt without a verdict doubles the wait, capped at CAL_RETRY_MAX.
         let t1 = t0 + CAL_RETRY_FIRST;
         backoff.record(&rep, &store, t1);
-        assert!(backoff.waiting(t1 + CAL_RETRY_FIRST).contains(&id));
-        assert!(backoff.waiting(t1 + CAL_RETRY_FIRST * 2).is_empty());
+        assert!(backoff.waiting(t1 + CAL_RETRY_FIRST, &store).contains(&id));
+        assert!(backoff.waiting(t1 + CAL_RETRY_FIRST * 2, &store).is_empty());
         let t = t1;
         for _ in 0..20 {
             backoff.record(&rep, &store, t);
         }
-        assert!(backoff.waiting(t + CAL_RETRY_MAX).is_empty());
+        assert!(backoff.waiting(t + CAL_RETRY_MAX, &store).is_empty());
         assert!(backoff
-            .waiting(t + CAL_RETRY_MAX - Duration::from_secs(1))
+            .waiting(t + CAL_RETRY_MAX - Duration::from_secs(1), &store)
             .contains(&id));
+
+        // `nvdriver-tune reset` of the card ends the wait at once.
+        let mut reset_store = store.clone();
+        let state = std::env::temp_dir().join(format!(
+            "nvdriver-tune-backoff-reset-{}.conf",
+            std::process::id()
+        ));
+        let cleared = reset_profiles(
+            &mut backend,
+            &mut reset_store,
+            Some(&state),
+            Some(id.as_str()),
+        )
+        .unwrap();
+        let _ = fs::remove_file(&state);
+        assert_eq!(cleared, 1);
+        let mut after_reset = CalibrationBackoff::default();
+        after_reset.record(&rep, &store, t);
+        assert!(after_reset.waiting(t, &store).contains(&id));
+        assert!(after_reset.waiting(t, &reset_store).is_empty());
+        assert!(
+            after_reset.waiting(t, &store).is_empty(),
+            "forgotten, not hidden"
+        );
 
         // Once it calibrates, the card is forgotten.
         backend.forced_gpc_outcome = None;
         let rep3 = calibrate_gpus(&mut backend, &mut store, None, None, false).unwrap();
         assert_eq!(rep3.calibrated_gpus, 1);
         backoff.record(&rep3, &store, t);
-        assert!(backoff.waiting(t).is_empty());
+        assert!(backoff.waiting(t, &store).is_empty());
     }
 
     #[test]
@@ -3516,28 +3603,40 @@ mod tests {
             from_ndiv: 82,
             to_ndiv: 78,
         };
-        // 78 * 13.5 = 1053 MHz, 82 * 13.5 = 1107 MHz.
-        assert!(hbm_fault_confirmed_by_clock(&backoff, gv, 82, Some(1053)));
+        // 82 * 13.5 = 1107 MHz, 78 * 13.5 = 1053 MHz, 65 * 13.5 = 877.5 MHz.
+        let confirmed = |kind: &FaultKind, ndiv, settled, live| {
+            hbm_fault_confirmed_by_clock(kind, gv, ndiv, settled, live)
+        };
+        assert!(confirmed(&backoff, 82, Some(1107), Some(1053)));
         assert!(
-            !hbm_fault_confirmed_by_clock(&backoff, gv, 82, Some(1107)),
+            !confirmed(&backoff, 82, Some(1107), Some(1107)),
             "another card backed off"
         );
         assert!(
-            !hbm_fault_confirmed_by_clock(&backoff, gv, 78, Some(1053)),
+            !confirmed(&backoff, 82, Some(1053), Some(1053)),
+            "the card never ran 82: its clock is unchanged, not backed off"
+        );
+        assert!(
+            !confirmed(&backoff, 82, Some(877), Some(877)),
+            "still at the pre-request clock"
+        );
+        assert!(
+            !confirmed(&backoff, 78, Some(1053), Some(1053)),
             "not from the probed rung"
         );
         assert!(
-            !hbm_fault_confirmed_by_clock(&backoff, gv, 82, None),
-            "no telemetry, no guess"
+            !confirmed(&backoff, 82, None, Some(1053)),
+            "no settle reading"
         );
+        assert!(!confirmed(&backoff, 82, Some(1107), None), "no telemetry");
+        // The kernel rolls a failed lock back to the old clock, so the clock cannot name the card.
         let lock = FaultKind::HbmLockFailed { ndiv: 82 };
-        assert!(hbm_fault_confirmed_by_clock(&lock, gv, 82, Some(877)));
-        assert!(!hbm_fault_confirmed_by_clock(&lock, gv, 82, Some(1107)));
-        assert!(!hbm_fault_confirmed_by_clock(&lock, gv, 78, Some(877)));
-        assert!(!hbm_fault_confirmed_by_clock(
+        assert!(!confirmed(&lock, 82, Some(877), Some(877)));
+        assert!(!confirmed(&lock, 82, Some(1107), Some(877)));
+        assert!(!confirmed(
             &FaultKind::HbmEccXid { xid: 48 },
-            gv,
             82,
+            Some(1107),
             Some(1053)
         ));
         let named = FaultEvent {
@@ -3549,6 +3648,43 @@ mod tests {
         };
         assert!(!is_unattributed(&named));
         assert!(is_unattributed(&FaultEvent { bdf: None, ..named }));
+    }
+
+    #[test]
+    fn card_rekeyed_after_a_dsn_collision_keeps_its_rejected_rungs() {
+        // Card A was calibrated under its DSN (UUID recorded), HBM 82 and GPC 190 rejected.
+        let mut backend = MockBackend::with_v100("0000:04:00.0", 0x77, 78, 184);
+        backend.gpus[0].uuid = Some("GPU-aaaa".into());
+        let mut store = ProfileStore::new();
+        calibrate_gpus(&mut backend, &mut store, None, None, false).unwrap();
+        let old = &store.profiles["dsn:0000000000000077"];
+        assert_eq!((old.hbm_min_bad_ndiv, old.gpc_min_bad_ndiv), (82, 190));
+        assert_eq!(old.uuid.as_deref(), Some("GPU-aaaa"));
+
+        // A second card with the same DSN appears: both fall back to their UUIDs.
+        let mut b = backend.gpus[0].clone();
+        b.bdf = "0000:05:00.0".into();
+        b.uuid = Some("GPU-bbbb".into());
+        b.minor = Some(1);
+        backend.gpus.push(b);
+        crate::gpu::drop_colliding_identities(&mut backend.gpus);
+        assert_eq!(backend.gpus[0].id, "uuid:GPU-aaaa");
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+
+        let a = &store.profiles["uuid:GPU-aaaa"];
+        assert_eq!(
+            a.status,
+            ProfileStatus::Unprofiled,
+            "ceilings are not copied"
+        );
+        assert_eq!((a.hbm_min_bad_ndiv, a.gpc_min_bad_ndiv), (82, 190));
+        assert!(!a.is_hbm_allowed(82) && a.is_hbm_allowed(78));
+        let b = &store.profiles["uuid:GPU-bbbb"];
+        assert_eq!(
+            (b.hbm_min_bad_ndiv, b.gpc_min_bad_ndiv),
+            (0, 0),
+            "the other card inherits nothing"
+        );
     }
 
     #[test]
