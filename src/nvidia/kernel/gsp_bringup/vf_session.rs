@@ -8,20 +8,25 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-use crate::ga10x::is_ga10x_ambiguous_staged;
-use crate::ga10x_gsp::{EBUSY, ENOMEM, ETIMEDOUT};
-use crate::ga10x_mem;
+use super::GspPciHost;
+use crate::ga10x::{self, Ga10xGpu, is_ga10x_ambiguous_staged};
+use crate::ga10x_gsp::{EBUSY, EIO, ENOMEM, ETIMEDOUT, Regs};
+#[cfg(not(test))]
+use crate::gsp_quarantine::NodeLockGuard;
+use crate::{ga10x_mem, rmapi_node};
+use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     gpu::{
         bar0_poll::is_pri_fault_word,
+        chip_arch::ArchFamily,
         kchan::copy_engine_nv2080_type,
         registers::RegisterIo,
         sriov_vgpu::{Gfid, PerGfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
         vf_client_fields::{self, ClientFields},
     },
-    le::{get as le_get, idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero}},
+    le::{get as le_get, idx::{copy, put_u32 as wr32, put_u64 as wr64, u16 as rd16, u32 as rd32, u64 as rd64, zero}},
     rmapi::{r620_translate::CMD_BINARY_API_108, status},
     vgpu_mediator::{
         CTRL_CMD_DMA_SET_PAGE_DIRECTORY, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
@@ -43,6 +48,8 @@ pub(crate) const COPY_PDES_BYTES: usize = 184;
 pub(crate) const VF_TEMPORARY_VAS_HANDLE: u32 = 0x7f00_0001;
 pub(crate) const SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS: u32 = 1 << 3;
 pub(crate) const GR_ENGINES: usize = 8;
+pub(crate) const GET_GLOBAL_SM_ORDER: u32 = 0x2080_0a22;
+pub(crate) const STATIC_KGR_GET_FLOORSWEEPING_MASKS: u32 = 0x2080_0a26;
 pub(crate) const STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
 pub(crate) const GR_INFO_GUEST_BYTES: usize = 0xfc0;
 pub(crate) const SM_ORDER_580_ENTRIES: usize = 240;
@@ -60,6 +67,23 @@ pub(crate) const VF_RESERVATION_NEW: u32 = 0;
 pub(crate) const VF_RESERVATION_SCRUBBING: u32 = 1;
 pub(crate) const VF_RESERVATION_OWNED: u32 = 2;
 pub(crate) const VF_RESERVATION_RETIRED: u32 = 3;
+/// `NV_CHRAM_CHANNEL`: `ENABLE` (bit 1), and the `UPDATE` values that clear or set it (ga100 `dev_runlist.h`).
+pub(crate) const CHRAM_ENABLE: u32 = 1 << 1;
+pub(crate) const CHRAM_UPDATE_ENABLE_CHANNEL: u32 = 0x2;
+pub(crate) const CHRAM_UPDATE_DISABLE_CHANNEL: u32 = 0x3;
+pub(crate) const VGPU_STATIC_DATA_BYTES: usize = 77_500;
+pub(crate) const VGPU_GR_STATIC_INFO_BYTES: usize = 134_512;
+
+/// The channel RAM of a runlist, where a channel is enabled for scheduling.
+pub(crate) trait ChannelRam {
+    fn read(&self, reg: u32) -> Result<u32, i32>;
+    fn write(&self, reg: u32, value: u32) -> Result<(), i32>;
+}
+
+impl ChannelRam for Regs {
+    fn read(&self, reg: u32) -> Result<u32, i32> { self.rd_checked(reg) }
+    fn write(&self, reg: u32, value: u32) -> Result<(), i32> { self.wr_checked(reg, value) }
+}
 
 #[repr(transparent)]
 pub(crate) struct VfReservation(AtomicU32);
@@ -82,6 +106,22 @@ impl VfReservation {
 impl VfReservation {
     pub(crate) const fn new_for_test(state: u32) -> Self {
         Self(AtomicU32::new(state))
+    }
+
+    pub(crate) const fn owned_for_test() -> Self {
+        Self(AtomicU32::new(VF_RESERVATION_OWNED))
+    }
+
+    pub(crate) const fn scrubbing_for_test() -> Self {
+        Self(AtomicU32::new(VF_RESERVATION_SCRUBBING))
+    }
+
+    pub(crate) fn own_for_test(&self) {
+        self.set_state(VF_RESERVATION_OWNED);
+    }
+
+    pub(crate) fn released_for_test(&self) -> bool {
+        self.released()
     }
 }
 
@@ -455,7 +495,7 @@ impl PendingPdbWrite {
     pub(crate) const NONE: Self = Self { addr: 0, value: 0, active: false };
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VfChannel {
     pub(crate) client: u32,
     pub(crate) handle: u32,
@@ -592,6 +632,17 @@ pub(crate) struct VfSession {
 impl VfSession {
     pub(crate) fn owns_client_handle(&self, client: u32) -> bool {
         client != 0 && self.clients.iter().any(|c| c.handle == client)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_client_handle(&mut self, client: u32) {
+        self.clients[0].handle = client;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_for_test(&mut self, gfid: Gfid, reservation: &'static VfReservation) {
+        self.slots[gfid].reservation = Some(reservation);
+        self.slots[gfid].ready = !self.slots[gfid].scrubbing();
     }
 
     pub(crate) fn record_runlist(&mut self, runlist: u32, pri: u32, chram: u32) {
@@ -811,6 +862,100 @@ impl VfSession {
         }
         uncommitted
     }
+
+    pub(crate) fn channel_index(&self, gfid: Gfid, client: u32, handle: u32) -> Option<usize> {
+        if client == 0 || handle == 0 { return None; }
+        VfChannels::partition(gfid).find(|&i| self.channels[i].client == client && self.channels[i].handle == handle)
+    }
+
+    pub(crate) fn channel(&self, gfid: Gfid, client: u32, handle: u32) -> Option<VfChannel> {
+        self.channel_index(gfid, client, handle).map(|i| self.channels[i])
+    }
+
+    /// Records the USERD GSP-RM accepted for a channel (or `None` if unfollowable) and holds it disabled on change.
+    pub(crate) fn follow_userd(
+        &mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32, userd: Option<VfChannelBacking>,
+    ) -> Option<VfChannel> {
+        let i = self.channel_index(gfid, client, handle)?;
+        let ch = &mut self.channels[i];
+        let moved = userd.is_none_or(|userd| userd != ch.userd);
+        match userd { Some(userd) => ch.userd = userd, None => ch.userd_lost = true }
+        ch.userd_update = UserdUpdate::Followed;
+        if moved { self.disable_unfollowed_channel(ram, gfid, client, handle); }
+        Some(self.channels[i])
+    }
+
+    fn chram_reg(&self, ch: VfChannel) -> Option<u32> {
+        let chram = self.runlists.get(ch.runlist as usize).map_or(0, |r| r.chram);
+        (chram != 0).then(|| ch.chid.checked_mul(4).and_then(|o| chram.checked_add(o))).flatten()
+    }
+
+    /// Disables an enabled channel in channel RAM and reads back; failures leave `Unconfirmed`.
+    pub(crate) fn disable_unfollowed_channel(&mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32) {
+        let Some(i) = self.channel_index(gfid, client, handle) else { return };
+        let ch = self.channels[i];
+        if ch.userd_hold == UserdHold::Disabled { return; }
+        let mut written = ch.userd_hold == UserdHold::Unconfirmed { written: true };
+        let hold = self.chram_reg(ch).ok_or(EIO).and_then(|reg| hold_channel(ram, reg, &mut written));
+        self.channels[i].userd_hold = hold.unwrap_or(UserdHold::Unconfirmed { written });
+    }
+
+    /// Re-enables a channel disabled while its USERD was unfollowed and reads the enable back.
+    /// Invalidates `Disabled` to `Unconfirmed { written: true }` before writing so an ambiguous
+    /// write or readback failure is reconciled on later USERD moves, hold checks, or enable retries.
+    pub(crate) fn enable_followed_channel(&mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32) -> Result<(), i32> {
+        let Some(i) = self.channel_index(gfid, client, handle) else { return Ok(()) };
+        let ch = self.channels[i];
+        if ch.userd_lost { return Err(EIO); }
+        if !matches!(ch.userd_hold, UserdHold::Disabled | UserdHold::Unconfirmed { written: true }) {
+            return Ok(());
+        }
+        let reg = self.chram_reg(ch).ok_or(EIO)?;
+        self.channels[i].userd_hold = UserdHold::Unconfirmed { written: true };
+        ram.write(reg, CHRAM_UPDATE_ENABLE_CHANNEL)?;
+        let state = ram.read(reg)?;
+        if state == u32::MAX || state & CHRAM_ENABLE == 0 { return Err(EIO); }
+        self.channels[i].userd_hold = UserdHold::Open;
+        Ok(())
+    }
+}
+
+/// Disables an enabled channel and reads back; `written` tracks whether a disable was issued.
+pub(crate) fn hold_channel(ram: &impl ChannelRam, reg: u32, written: &mut bool) -> Result<UserdHold, i32> {
+    let state = ram.read(reg)?;
+    if state == u32::MAX { return Err(EIO); }
+    if state & CHRAM_ENABLE != 0 {
+        *written = true;
+        ram.write(reg, CHRAM_UPDATE_DISABLE_CHANNEL)?;
+        let after = ram.read(reg)?;
+        if after == u32::MAX || after & CHRAM_ENABLE != 0 { return Err(EIO); }
+    }
+    Ok(if *written { UserdHold::Disabled } else { UserdHold::Open })
+}
+
+/// Retries every unconfirmed channel hold on `runlist` and returns whether all are now confirmed.
+pub(crate) fn confirm_runlist_holds(vf: &mut VfSession, ram: &impl ChannelRam, runlist: u32) -> bool {
+    let unconfirmed = |ch: &VfChannel| {
+        ch.client != 0 && ch.runlist == runlist && matches!(ch.userd_hold, UserdHold::Unconfirmed { .. })
+    };
+    for i in 0..vf.channels.0.len() {
+        let ch = vf.channels.0[i];
+        if unconfirmed(&ch) { vf.disable_unfollowed_channel(ram, ch.gfid, ch.client, ch.handle); }
+    }
+    !vf.channels.0.iter().any(unconfirmed)
+}
+
+/// Reads `BASE_LO`/`BASE_HI`/`SUBMIT`, rejecting overflow, MMIO errors, and `u32::MAX` readbacks.
+pub(crate) fn read_runlist_submit(ram: &impl ChannelRam, pri: u32) -> Result<(u32, u32, u32), i32> {
+    let rd = |off| ram.read(pri.checked_add(off).ok_or(EIO)?).map_err(|_| EIO);
+    let (lo, hi, submit) = (rd(0x80)?, rd(0x84)?, rd(0x88)?);
+    if lo == u32::MAX || hi == u32::MAX || submit == u32::MAX { return Err(EIO); }
+    Ok((lo, hi, submit))
+}
+
+/// Rejects an all-ones (`u32::MAX`) runlist entry word readback as `EIO`.
+pub(crate) fn check_runlist_word(word: Result<u32, i32>) -> Result<u32, i32> {
+    match word { Ok(u32::MAX) => Err(EIO), other => other }
 }
 
 pub(crate) fn runlist_capacity(cfg: u32) -> u32 {
@@ -1086,6 +1231,35 @@ pub(crate) fn is_confirming_page_directory_control(
         _ => return false,
     };
     hold.covered_by(client, device, vaspace, all_channels, ch_id)
+}
+
+pub(crate) const fn is_gpfifo_class(class: u32) -> bool {
+    nv_rs_core::rmapi::r620_translate::is_channel_alloc_class(class)
+        || matches!(class, 0xc76f | 0xcb6f)
+}
+
+/// The mediator converts no embedded pointer, so a VF control goes to GSP-RM only as a block
+/// without one, and no GPFIFO channel is allocated through the generic escape.
+pub(crate) fn admit_vf_escape_for_abi(
+    abi: super::GspAbiVersion,
+    escape: u32,
+    top: &[u8],
+) -> Result<(), NvStatus> {
+    let refused = match escape {
+        0x2a => !nv_rs_core::gpu::gsp_pointer_controls::vf_forwards_flat(
+            abi,
+            le_get::u32(top, 8).ok_or(NvStatus::INVALID_ARGUMENT)?,
+        ),
+        0x2b => is_gpfifo_class(le_get::u32(top, 12).ok_or(NvStatus::INVALID_ARGUMENT)?),
+        _ => false,
+    };
+    if refused { Err(NvStatus::NOT_SUPPORTED) } else { Ok(()) }
+}
+
+/// Not called by any production path yet: the VF escape forwarder in a later `1280-C*` slice calls it.
+pub(crate) fn admit_vf_escape(gpu: &Ga10xGpu, escape: u32, top: &[u8]) -> Result<(), NvStatus> {
+    let abi = if gpu.gmc() { super::GspAbiVersion::R620 } else { super::GspAbiVersion::R580 };
+    admit_vf_escape_for_abi(abi, escape, top)
 }
 
 /// Adapts R620-resized tail-extended alloc params (`0xa06c` 32->20, `0x9067` 16->12) to R580 GSP-RM.
@@ -1399,6 +1573,541 @@ pub(crate) fn copy_vf_fifo_device_info(
         if num_entries == 0 { return Err(status::INVALID_STATE); }
     }
     Err(status::INVALID_STATE)
+}
+
+/// Encodes `0x2080_0a5c` static interrupt and subtree tables into guest `VGPU_STATIC_DATA`
+/// (`0xbca0..0xbea8`, `0x12648..0x12688`) and resolves `notif_count` notifier `mc_eng` tags at
+/// `0x1584..0x1584 + notif_count * 8` to non-stall vectors.
+pub(crate) fn encode_vf_intr_tables(
+    table: &[u8], sd: &mut [u8], notif_count: usize,
+) -> Option<(u32, u32, u32, u32, u32)> {
+    if table.len() < nv_rs_core::gpu::ga10x_gsp::INTR_KERNEL_TABLE_BYTES_580
+        || sd.len() < 0x12688 || notif_count > 256
+    {
+        return None;
+    }
+    zero(&mut sd[0xbca0..0xbca0 + 0x208]);
+    let subtree = &table[0x808..table.len().min(0x848)];
+    let dst = &mut sd[0x12648..0x12688];
+    copy(&mut dst[..subtree.len()], subtree);
+    zero(&mut dst[subtree.len()..]);
+    let table_len = (rd32(table, 0) as usize).min(128);
+    let (mut static_cnt, mut has_doorbell, mut max_static_vec, mut max_notif_vec) =
+        (0usize, false, 0u32, 0u32);
+    let write_static = |sd: &mut [u8], idx: usize, ty: u32, mask: u32, v: u32| {
+        let off = 0xbca0 + 4 + idx * 16;
+        wr32(sd, off, ty); wr32(sd, off + 4, mask); wr32(sd, off + 8, v); wr32(sd, off + 12, v);
+    };
+    for i in 0..table_len {
+        let eoff = 4 + i * 16;
+        let eng_idx = rd16(table, eoff);
+        let (pmc_mask, vec_stall, vec_nonstall) =
+            (rd32(table, eoff + 4), rd32(table, eoff + 8), rd32(table, eoff + 12));
+        let intr_type = match eng_idx {
+            61 => 1, 63 => 2, 64 => 3, 59 => 4, 62 => 5, 60 => 6, 1 => 7, 73 => 8,
+            160..=167 => 9 + u32::from(eng_idx - 160),
+            _ => 0,
+        };
+        if intr_type != 0 && static_cnt < 32 {
+            let v = if vec_stall < 256 { vec_stall } else if vec_nonstall < 256 { vec_nonstall } else { u32::MAX };
+            if v < 256 && v > max_static_vec { max_static_vec = v; }
+            if intr_type == 8 { has_doorbell = true; }
+            write_static(sd, static_cnt, intr_type, pmc_mask, v);
+            static_cnt += 1;
+        }
+    }
+    if !has_doorbell && static_cnt < 32 {
+        write_static(sd, static_cnt, 8, u32::MAX, 129);
+        static_cnt += 1;
+    }
+    wr32(sd, 0xbca0, static_cnt as u32);
+    let safe_gin = table.get(0x848..0x84c).map_or(255, |gin| rd32(gin, 0).min(255));
+    wr32(sd, 0xbca0 + 0x204, safe_gin);
+    for k in 0..notif_count {
+        let off = 0x1588 + k * 8;
+        let mc_eng = rd32(sd, off);
+        let mut found = u32::MAX;
+        for i in 0..table_len {
+            let eoff = 4 + i * 16;
+            if u32::from(rd16(table, eoff)) == mc_eng {
+                let vec_nonstall = rd32(table, eoff + 12);
+                if vec_nonstall < 256 { found = vec_nonstall; }
+                break;
+            }
+        }
+        if found < 256 && found > max_notif_vec { max_notif_vec = found; }
+        wr32(sd, off, found);
+    }
+    Some((static_cnt as u32, table_len as u32, max_static_vec, safe_gin, max_notif_vec))
+}
+
+/// Rejects an unavailable-device all-ones readback on either 32-bit half of a 64-bit PDB entry
+/// so an unreadable instance-block word can never be mistaken for an entry needing no rewrite.
+pub(crate) fn check_pdb_entry(entry: Result<u64, i32>) -> Result<u64, i32> {
+    match entry {
+        Ok(v) if (v as u32) == u32::MAX || ((v >> 32) as u32) == u32::MAX => Err(EIO),
+        other => other,
+    }
+}
+
+/// Rewrites in-window VRAM PDB SPAs (`0x200` and subcontexts `0x2a0 + sc * 16`) to VF GPAs,
+/// replaying any interrupted `pending_write` first and preserving it on write failure.
+pub(crate) fn patch_vf_pdb_entries(
+    slot_base: u64, slot_bytes: u64, instance: VfChannelBacking,
+    pdb_flush_pending: &mut bool, pending_write: &mut PendingPdbWrite,
+    mut read_entry: impl FnMut(u64) -> Result<u64, i32>,
+    mut write_entry: impl FnMut(u64, u64) -> Result<(), i32>,
+) -> Result<(), i32> {
+    if pending_write.active {
+        *pdb_flush_pending = true;
+        write_entry(pending_write.addr, pending_write.value)?;
+        *pending_write = PendingPdbWrite::NONE;
+    }
+    for off in core::iter::once(0x200).chain((0..64).map(|sc| 0x2a0 + sc * 16)) {
+        let Some(addr) = instance.address(off, 8) else { return Ok(()); };
+        let entry = check_pdb_entry(read_entry(addr))?;
+        let spa = entry & 0xff_ffff_f000;
+        if entry & 3 == 0
+            && let Some(gpa) = spa.checked_sub(slot_base).filter(|&gpa| gpa < slot_bytes)
+        {
+            let patched = (entry & !0xff_ffff_f000) | gpa;
+            *pdb_flush_pending = true;
+            *pending_write = PendingPdbWrite { addr, value: patched, active: true };
+            write_entry(addr, patched)?;
+            *pending_write = PendingPdbWrite::NONE;
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "C" {
+    fn nv_rs_gsp_log(pci: *mut c_void, stage: u32, a: u32, b: u32);
+}
+
+pub(crate) fn pf(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
+    ga10x::get(gpu_id).filter(|gpu| gpu.boot_id().arch_family() == Some(ArchFamily::Ampere))
+}
+
+pub(crate) fn has_vf_session_for(gpu_id: u32) -> bool {
+    #[cfg(not(test))]
+    let _lock = NodeLockGuard::acquire();
+    pf(gpu_id).is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VfProvision {
+    Ready,
+    Rejected,
+    Retiring,
+}
+
+pub(crate) fn matches_reservation(
+    vf: &VfSession,
+    gfid: Gfid,
+    reservation: &VfReservation,
+) -> bool {
+    vf.slots[gfid]
+        .reservation
+        .is_some_and(|owner| core::ptr::eq(owner, reservation))
+}
+
+/// Confirms that all VFs on this PF have been reset, releasing their firmware clients and
+/// finishing retirement of every reserved slot.
+///
+/// # Safety
+/// The caller must hold `NodeLockGuard` (serializing RM API node access) for the duration of
+/// this call; this function does not acquire the non-recursive RM API node mutex itself.
+pub(crate) unsafe fn confirm_pf_vfs_reset(vf: &mut VfSession) {
+    vf.release_clients(|handle| {
+        // SAFETY: Caller guarantees `NodeLockGuard` is held, serializing RM API node access.
+        unsafe { rmapi_node::release_vf_firmware_client(handle) };
+    });
+    for (_, slot) in vf.slots.iter_mut() {
+        if slot.reservation.is_some() {
+            slot.finish_retirement();
+        }
+    }
+}
+
+pub(super) fn bar0(pci: *mut c_void) -> GspPciHost<'static> {
+    GspPciHost { pci, reg_save_area: [0; 8], queue: None }
+}
+
+pub(crate) fn publish_video_last(gpu: &mut Ga10xGpu, last: u64) {
+    gpu.mem.client_last = last;
+    let bar1_end = if !gpu.dyn_bar1.is_active()
+        && gpu.mem.bar1_mapped != 0
+        && gpu.mem.bar1_mapped < gpu.mem.info.fb_length
+    {
+        gpu.mem.bar1_mapped
+    } else {
+        0
+    };
+    // SAFETY: Caller holds `NodeLockGuard`, serializing `rmapi_node` GPU facts updates.
+    unsafe {
+        rmapi_node::update_ga10x_video_region(gpu.gpu_id, gpu.mem.client_base, last, bar1_end)
+    };
+}
+
+pub(crate) fn trace(gpu: &Ga10xGpu, stage: u32, a: u32, b: u32) {
+    // SAFETY: `gpu.pci` is either a live `nv_rs_pci` handle or null (guarded in `nv_rs_gsp_log`).
+    unsafe { nv_rs_gsp_log(gpu.pci, stage, a, b) };
+}
+
+pub(crate) fn log_vgpu_gsp_trace(gpu_id: u32, stage: u32, a: u32, b: u32) {
+    #[cfg(not(test))]
+    let _lock = NodeLockGuard::acquire();
+    if let Some(gpu) = pf(gpu_id) {
+        trace(gpu, stage, a, b);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn forward_pf_control(
+    gpu: &mut Ga10xGpu, client: u32, object: u32, cmd: u32, out: &mut [u8],
+) -> NvStatus {
+    match gpu.rm_control_with_copyback(client, object, cmd, out) {
+        Ok((0, true)) => NvStatus::OK,
+        Ok((0, false)) => status::INVALID_STATE,
+        Ok((st, _)) => NvStatus(st),
+        Err(e) => rm_status(Err(e)),
+    }
+}
+
+pub(crate) fn firmware_abi(gpu: &Ga10xGpu) -> nv_rs_core::rmapi::abi::Abi {
+    if gpu.gmc() { nv_rs_core::rmapi::abi::Abi::Gmc } else { nv_rs_core::rmapi::abi::Abi::R580 }
+}
+
+/// The parameter size the firmware ABI's control table declares for `cmd`.
+pub(crate) fn firmware_param_size(abi: nv_rs_core::rmapi::abi::Abi, cmd: u32) -> Option<usize> {
+    nv_rs_core::rmapi::server::control_info_in(abi, cmd).map(|info| info.param_size as usize)
+}
+
+pub(crate) fn query_pf_ctrl_into(
+    gpu: &mut Ga10xGpu, client: u32, object: u32, cmd: u32, out: &mut [u8],
+) -> NvStatus {
+    zero(out);
+    forward_pf_control(gpu, client, object, cmd, out)
+}
+
+#[inline(never)]
+pub(crate) fn populate_vgpu_intr_tables_from_kernel(
+    gpu: &mut Ga10xGpu, client: u32, subdev: u32, sd: &mut [u8], notif_count: usize,
+) {
+    if sd.len() < 0x12688 || notif_count > 256 {
+        return;
+    }
+    let len = nv_rs_core::gpu::ga10x_gsp::intr_kernel_table_param_size(gpu.gmc());
+    let mut p = ga10x_mem::params(len).ok();
+    let mut max_notif_vec = 0u32;
+    let table_info = p.as_mut().map(|p| p.get()).and_then(|table| {
+        let answered = query_pf_ctrl_into(gpu, client, subdev, 0x2080_0a5c, table) == NvStatus::OK;
+        answered.then(|| encode_vf_intr_tables(table, sd, notif_count)).flatten()
+    });
+    if let Some((static_cnt, table_len, max_static_vec, safe_gin, max_notif)) = table_info {
+        max_notif_vec = max_notif;
+        trace(gpu, 91, (static_cnt << 16) | table_len, (max_static_vec << 16) | safe_gin);
+    } else {
+        let abi = firmware_abi(gpu);
+        for (cmd, out) in [(0x2080_170e, 0xbca0..0xbca0 + 0x208), (0x2080_170f, 0x12648..0x12688)] {
+            let dst = &mut sd[out];
+            if query_static_layout(firmware_param_size(abi, cmd), StaticLayout::Prefix, dst, |r| {
+                query_pf_ctrl_into(gpu, client, subdev, cmd, r)
+            }) != NvStatus::OK
+            {
+                zero(dst);
+            }
+        }
+        for k in 0..notif_count {
+            wr32(sd, 0x1580 + 4 + k * 8 + 4, u32::MAX);
+        }
+    }
+    trace(gpu, 90, rd32(sd, 0x1de0 + 0xd84), (notif_count as u32) | ((max_notif_vec & 0xffff) << 16));
+}
+
+/// Pure scalar/slice inputs for the deterministic blocks of `GET_STATIC_DATA`.
+pub(crate) struct VgpuStaticDataFields<'a> {
+    pub(crate) vram_bytes: u64,
+    pub(crate) profile_name: &'a [u8; 64],
+    pub(crate) fb_bus_width: u32,
+    pub(crate) fbp_mask: u32,
+    pub(crate) l2_cache_bytes: u32,
+    pub(crate) uuid: Option<[u8; 16]>,
+    /// Raw CE method-buffer size from `0x2080_2a08`; clamped to `>= 0x1000` and 4 KiB-aligned on write.
+    pub(crate) method_buffer_raw: u32,
+    pub(crate) fifo_caps: Option<[u8; 23]>,
+    /// Engine bitmask already filtered through `mask_stubbed_ces`.
+    pub(crate) eng_mask: [u64; 4],
+    pub(crate) vmmu_segment_bytes: u64,
+}
+
+/// Populate the deterministic wire blocks of a `GET_STATIC_DATA` (`VGPU_STATIC_DATA_BYTES`) buffer.
+#[inline(never)]
+pub(crate) fn write_vgpu_static_data_fields(
+    sd: &mut [u8],
+    f: &VgpuStaticDataFields<'_>,
+) -> bool {
+    if sd.len() < VGPU_STATIC_DATA_BYTES {
+        return false;
+    }
+
+    // NV2080_CTRL_GPU_GET_GID_INFO_PARAMS_v03_00 (off=0x1008, size=0x10c)
+    wr32(sd, 0x1008, 0);
+    wr32(sd, 0x1008 + 4, 0);
+    if let Some(uuid) = f.uuid {
+        wr32(sd, 0x1008 + 8, 16);
+        copy(&mut sd[0x1008 + 12..0x1008 + 28], &uuid);
+    }
+
+    // NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS_v2B_02 (off=0x1148, size=0x388)
+    wr32(sd, 0x1148, 1);
+    wr64(sd, 0x1148 + 8, 0);
+    wr64(sd, 0x1148 + 16, f.vram_bytes.saturating_sub(1));
+    wr64(sd, 0x1148 + 24, 0);
+    wr32(sd, 0x1148 + 32, 0);
+    sd[0x1148 + 36] = 1; // supportCompressed
+    sd[0x1148 + 37] = 1; // supportISO
+    sd[0x1148 + 38] = 0; // bProtected
+
+    // VGPU_STATIC_DATA_v2E_0C (off=0x1c8, size=0x228)
+    let sd_off = 0x1c8usize;
+    wr64(sd, sd_off, 0); // fbTaxLength
+    wr64(sd, sd_off + 0x08, f.vram_bytes);
+    wr32(sd, sd_off + 0x10, f.fb_bus_width);
+    wr64(sd, sd_off + 0x18, u64::from(f.fbp_mask));
+    wr32(sd, sd_off + 0x20, f.fbp_mask);
+    wr64(sd, sd_off + 0x28, 0x3f); // ltcMask
+    wr32(sd, sd_off + 0x30, 12); // ltsCount
+    wr32(sd, sd_off + 0x34, 0); // subProcessIsolation
+    wr32(sd, sd_off + 0x38, f.l2_cache_bytes);
+    sd[sd_off + 0x3c] = 0; // poisonFuseEnabled
+    sd[sd_off + 0x3d] = 1; // guestManagedHwAlloc
+    copy(&mut sd[sd_off + 0x3e..sd_off + 0x3e + 64], f.profile_name);
+    for i in 0..64usize {
+        sd[sd_off + 0x3e + 64 + i * 2] = f.profile_name[i];
+        sd[sd_off + 0x3e + 64 + i * 2 + 1] = 0;
+    }
+    copy(&mut sd[sd_off + 0x3e + 192..sd_off + 0x3e + 256], f.profile_name);
+    sd[sd_off + 0x13e] = 1; // bSplitVasBetweenServerClientRm
+    wr64(sd, sd_off + 0x140, 0x2000_0000); // maxSupportedPageSize (512M)
+    sd[sd_off + 0x148] = 0; // bFlaSupported
+    sd[sd_off + 0x149] = 1; // bPerRunlistChannelRamEnabled
+    sd[sd_off + 0x14a] = 0; // bAtsSupported
+    sd[sd_off + 0x14b] = 1; // bPerSubCtxheaderSupported
+    let method_bytes = f.method_buffer_raw.max(0x1000).saturating_add(0xfff) & !0xfff;
+    wr32(sd, sd_off + 0x158, method_bytes);
+    if let Some(caps) = f.fifo_caps {
+        copy(&mut sd[sd_off + 0x160..sd_off + 0x160 + 23], &caps);
+    }
+    for i in 0..4usize {
+        wr64(sd, sd_off + 0x1f8 + i * 8, f.eng_mask[i]);
+    }
+    wr32(sd, sd_off + 0x218, 1_800_000); // maxGpcClkFreqKHz
+    wr32(sd, sd_off + 0x21c, 7_500_000); // maxDramClkFreqKHz
+    wr32(sd, sd_off + 0x220, 1_500_000); // maxNvdClkFreqKHz
+
+    // VGPU_STATIC_PROPERTIES_v29_03 (off=0x1dc0, size=0x20)
+    wr32(sd, 0x1dc0 + 0x08, VF_CHANNELS_PER_GFID as u32); // channelCount
+    wr64(sd, 0x1dd0, f.vmmu_segment_bytes);
+    wr32(sd, 0x1dc0 + 0x18, 2); // firstAsyncCEIdx
+
+    // VGPU_GET_LATENCY_BUFFER_SIZE_v27_02 (off=0xab40, 84 * 12 bytes = 1008)
+    for eng in 0..84usize {
+        let off = 0xab40 + eng * 12;
+        wr32(sd, off, eng as u32);
+        wr32(sd, off + 4, 1024); // gpEntries
+        wr32(sd, off + 8, 4096); // pbEntries
+    }
+
+    // NVA080_CTRL_VGPU_GET_CONFIG_PARAMS_v21_0C (off=0xb438, size=0x48)
+    wr32(sd, 0xb438 + 0x08, 1); // cudaEnabled
+    let vgpu_caps =
+        (1u32 << 1) | (1u32 << 7) | (1u32 << 11) | (1u32 << 12) | (1u32 << 16) | (1u32 << 23);
+    wr32(sd, 0xb438 + 0x34, vgpu_caps);
+    wr32(sd, 0xb438 + 0x38, 7680 * 4320); // maxPixels
+    wr32(sd, 0xb438 + 0x3c, 0x3); // uvmEnabledFeatures
+
+    // VGPU_DISPLAYLESS_INFO_v2D_00 (off=0x12e88, size=0x34)
+    wr32(sd, 0x12e88, 1); // heads.numHeads
+    wr32(sd, 0x12e88 + 0x0c, 3840); // maxHResolution
+    wr32(sd, 0x12e88 + 0x10, 2160); // maxVResolution
+
+    true
+}
+
+#[inline(never)]
+pub(crate) fn populate_vgpu_static_blobs(
+    gpu_id: u32,
+    vram_bytes: u64,
+    profile_name: &[u8; 64],
+    fb_bus_width: u32,
+    fbp_mask: u32,
+    l2_cache_bytes: u32,
+    sd: &mut [u8],
+    gr: &mut [u8],
+) -> bool {
+    if sd.len() < VGPU_STATIC_DATA_BYTES || gr.len() < VGPU_GR_STATIC_INFO_BYTES {
+        return false;
+    }
+    #[cfg(not(test))]
+    let _lock = NodeLockGuard::acquire();
+    let Some(gpu) = pf(gpu_id) else {
+        return false;
+    };
+    let Ok(geometry) = VmmuGeometry::read(&mut bar0(gpu.pci), ArchFamily::Ampere) else {
+        return false;
+    };
+    let info = &gpu.mem.info;
+    let (client, dev, subdev, uuid) = (info.client, info.device, info.subdevice, info.uuid);
+    if client == 0 || dev == 0 || subdev == 0 {
+        return false;
+    }
+
+    zero(sd);
+    zero(gr);
+
+    // --- 1. GET_CONSOLIDATED_GR_STATIC_INFO (0x20d70 = 134,512 bytes) ---
+    let sm_order_bytes =
+        if gpu.gmc() { SM_ORDER_GUEST_BYTES } else { GR_ENGINES * SM_ORDER_580_STRIDE };
+    let Ok((0, Some(reply))) =
+        gpu.rm_control_in_scratch(client, subdev, GET_GLOBAL_SM_ORDER, sm_order_bytes, |_| Ok(()))
+    else {
+        return false;
+    };
+    encode_vf_sm_order(reply, &mut gr[0x00fc0..0x00fc0 + SM_ORDER_GUEST_BYTES]);
+
+    let abi = firmware_abi(gpu);
+    let Some(gr_info_size) = firmware_param_size(abi, STATIC_KGR_GET_INFO) else {
+        return false;
+    };
+    let Ok(mut gr_info) = ga10x_mem::params(gr_info_size) else {
+        return false;
+    };
+    if populate_vf_direct_gr_static(
+        gr,
+        gr_info.get(),
+        |cmd| firmware_param_size(abi, cmd),
+        |cmd, out| query_pf_ctrl_into(gpu, client, subdev, cmd, out),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    // STATIC_KGR_GET_FLOORSWEEPING_MASKS at the active firmware's size, re-laid out per engine.
+    {
+        let Some(fs_size) = firmware_param_size(abi, STATIC_KGR_GET_FLOORSWEEPING_MASKS) else {
+            return false;
+        };
+        let stride = fs_size / GR_ENGINES;
+        let Some(gpcs) =
+            (fs_size % GR_ENGINES == 0).then(|| floorsweeping_gpcs(stride)).flatten()
+        else {
+            return false;
+        };
+        let Ok(mut p) = ga10x_mem::params(fs_size) else {
+            return false;
+        };
+        let p = p.get();
+        if query_pf_ctrl_into(gpu, client, subdev, STATIC_KGR_GET_FLOORSWEEPING_MASKS, p)
+            != NvStatus::OK
+        {
+            return false;
+        }
+        let guest = &mut gr[0x19ee8..0x19ee8 + GR_ENGINES * FLOORSWEEPING_GUEST_STRIDE];
+        for (src, dst) in
+            p.chunks_exact(stride).zip(guest.chunks_exact_mut(FLOORSWEEPING_GUEST_STRIDE))
+        {
+            encode_floorsweeping(src, gpcs, dst);
+        }
+    }
+
+    // --- 2. GET_STATIC_DATA (0x12ebc = 77,500 bytes) ---
+    // Direct PF subdevice controls whose SDK layout == 620.73.04 wire layout:
+    for (cmd, range) in [
+        (0x2080_0808, 0x1118..0x1118 + 0x30),   // BIOS_GET_SKU_INFO
+        (0x2080_01b0, 0xbfc0..0xbfc0 + 0x504),  // GPU_GET_CONSTRUCTED_FALCON_INFO
+        (0x2080_0a40, 0xc4d0..0xc4d0 + 0x6004), // INTERNAL_GET_DEVICE_INFO_TABLE
+        (0x2080_0a1c, 0x124d8..0x124d8 + 0x28), // INTERNAL_MEMSYS_GET_STATIC_CONFIG
+    ] {
+        let _ = query_pf_ctrl_into(gpu, client, subdev, cmd, &mut sd[range]);
+    }
+
+    // CE_GET_ALL_CAPS (0x20802a0a) and the v2E_0A blob have caps at +0x00 and present at +0x80.
+    let ce_stubbed = gpu.mem.ce_stubbed
+        | if gpu.mem.ce_class_db {
+            0
+        } else {
+            nv_rs_core::gpu::gsp_split_turing::LEGACY_SPLIT_STUBBED_CE_MASK
+        };
+    {
+        let Ok(mut p) = ga10x_mem::params(136) else { return false };
+        let p = p.get();
+        if query_pf_ctrl_into(gpu, client, subdev, 0x2080_2a0a, p) == NvStatus::OK {
+            encode_vf_ce_caps(p, ce_stubbed, sd);
+        }
+    }
+
+    // VGPU_FIFO_GET_DEVICE_INFO_TABLE_v30_01 (off=0x1de0, 8 * 3468 bytes) + engineList bitmask.
+    let mut eng_mask = [0u64; 4];
+    let stride = if gpu.gmc() {
+        nv_rs_core::gpu::gsp_gmc::rm_layout::device_info_entry_bytes()
+    } else {
+        100
+    };
+    let Ok(mut entries) = ga10x_mem::params(12 + 32 * stride) else {
+        return false;
+    };
+    let query = |p: &mut [u8]| forward_pf_control(gpu, client, subdev, 0x2080_1112, p);
+    let Ok(notif_count) =
+        copy_vf_fifo_device_info(sd, entries.get(), stride, &mut eng_mask, query)
+    else {
+        return false;
+    };
+    if notif_count > 0 {
+        wr32(sd, 0x1580, notif_count as u32);
+    }
+    populate_vgpu_intr_tables_from_kernel(gpu, client, subdev, sd, notif_count);
+
+    let mut method = [0u8; 4];
+    let _ = query_pf_ctrl_into(gpu, client, subdev, 0x2080_2a08, &mut method);
+    let mut caps = [0u8; 48];
+    let fifo_caps =
+        (query_pf_ctrl_into(gpu, client, dev, 0x0080_1109, &mut caps) == NvStatus::OK).then(|| {
+            let mut out = [0u8; 23];
+            copy(&mut out, &caps[..23]);
+            out
+        });
+    mask_stubbed_ces(&mut eng_mask, ce_stubbed);
+    let fields = VgpuStaticDataFields {
+        vram_bytes,
+        profile_name,
+        fb_bus_width,
+        fbp_mask,
+        l2_cache_bytes,
+        uuid,
+        method_buffer_raw: rd32(&method, 0),
+        fifo_caps,
+        eng_mask,
+        vmmu_segment_bytes: geometry.segment_bytes(),
+    };
+    if !write_vgpu_static_data_fields(sd, &fields) {
+        return false;
+    }
+
+    // VGPU_FB_GET_LTC_INFO_FOR_FBP_v2D_03 (off=0xb160, 24 * 12 bytes = 288):
+    // SDK 0x20801328 is 20 bytes; wire v2D_03 uses the first 12 bytes (fbpIndex, ltcMask, ltcCount).
+    for fbp in 0..24u32 {
+        let mut ltc_sdk = [0u8; 20];
+        wr32(&mut ltc_sdk, 0, fbp);
+        if forward_pf_control(gpu, client, subdev, 0x2080_1328, &mut ltc_sdk) == NvStatus::OK {
+            let off = 0xb160 + (fbp as usize) * 12;
+            copy(&mut sd[off..off + 12], &ltc_sdk[..12]);
+        } else {
+            break;
+        }
+    }
+
+    true
 }
 
 #[cfg(test)]
@@ -2290,5 +2999,465 @@ mod tests {
         for (sl, pl, st) in [(0x1de0 + 8 * 3468, 12 + 32 * 100, 71), (0x1de0 + 8 * 3468, 12 + 32 * 100, 109), (0x1de0 + 8 * 3468, 12 + 32 * 100 - 1, 100), (0x1de0 + 8 * 3468 - 1, 12 + 32 * 100, 100)] {
             assert_eq!(copy_vf_fifo_device_info(&mut sd[..sl], &mut p[..pl], st, &mut mask, |_| panic!("called")), Err(status::INVALID_PARAM_STRUCT));
         }
+    }
+
+    #[test]
+    fn encode_vf_intr_tables_maps_synthesizes_resolves_and_guards() {
+        let put_e = |t: &mut [u8], i: usize, eng: u16, mask: u32, vs: u32, vn: u32| {
+            let o = 4 + i * 16;
+            t[o..o + 2].copy_from_slice(&eng.to_le_bytes());
+            wr32(t, o + 4, mask); wr32(t, o + 8, vs); wr32(t, o + 12, vn);
+        };
+        let (mut sd, mut t) = (vec![0xa5u8; 0x1268c], vec![0u8; 0x850]);
+        t[0x808..0x848].fill(0x66);
+        wr32(&mut t, 0x848, 300);
+        wr32(&mut t, 0, 5);
+        put_e(&mut t, 0, 61, 0x11, 20, 99);
+        put_e(&mut t, 1, 63, 0x22, 300, 40);
+        put_e(&mut t, 2, 167, 0x33, 300, 400);
+        put_e(&mut t, 3, 999, 0x44, 10, 55);
+        put_e(&mut t, 4, 1, 0x55, 70, 500);
+        for (k, tag) in [999u32, 1, 777].into_iter().enumerate() { wr32(&mut sd, 0x1588 + k * 8, tag); }
+        assert_eq!(encode_vf_intr_tables(&t[..0x840], &mut sd, 3), Some((5, 5, 70, 255, 55)));
+        assert_eq!((rd32(&sd, 0xbca0), rd32(&sd, 0xbca0 + 0x204)), (5, 255));
+        assert_eq!([rd32(&sd, 0xbca4), rd32(&sd, 0xbca8), rd32(&sd, 0xbcac), rd32(&sd, 0xbcb0)], [1, 0x11, 20, 20]);
+        assert_eq!([rd32(&sd, 0xbcb4), rd32(&sd, 0xbcbc), rd32(&sd, 0xbcc4), rd32(&sd, 0xbccc)], [2, 40, 16, u32::MAX]);
+        assert_eq!([rd32(&sd, 0xbce4), rd32(&sd, 0xbce8), rd32(&sd, 0xbcec), rd32(&sd, 0xbcf0)], [8, u32::MAX, 129, 129]);
+        assert!(sd[0xbcf4..0xbca0 + 0x204].iter().all(|&b| b == 0));
+        assert_eq!((rd32(&sd, 0x1588), rd32(&sd, 0x1590), rd32(&sd, 0x1598)), (55, u32::MAX, u32::MAX));
+        assert_eq!((&sd[0x12648..0x12680], &sd[0x12680..0x12688], &sd[0x12688..]), (&[0x66; 56][..], &[0; 8][..], &[0xa5; 4][..]));
+        assert_eq!((sd[0x159c], sd[0xbc9f], sd[0xbca0 + 0x208], sd[0x12647]), (0xa5, 0xa5, 0xa5, 0xa5));
+
+        wr32(&mut t, 0, 2);
+        put_e(&mut t, 0, 73, 0x77, 32, 42);
+        put_e(&mut t, 1, 59, 0x88, 12, 13);
+        wr32(&mut sd, 0x1588, 73);
+        assert_eq!(encode_vf_intr_tables(&t, &mut sd, 1), Some((2, 2, 32, 255, 42)));
+        assert_eq!((rd32(&sd, 0xbca0), rd32(&sd, 0xbca4), rd32(&sd, 0xbca8), rd32(&sd, 0xbcac), rd32(&sd, 0x1588)), (2, 8, 0x77, 32, 42));
+        assert!(sd[0xbcc4..0xbca0 + 0x204].iter().all(|&b| b == 0) && &sd[0x12648..0x12688] == &[0x66; 64]);
+        wr32(&mut t, 0x848, 37);
+        wr32(&mut t, 0, 33);
+        for i in 0..33 { put_e(&mut t, i, 60, i as u32, 10, 11); }
+        assert_eq!(encode_vf_intr_tables(&t, &mut sd, 0), Some((32, 33, 10, 37, 0)));
+        assert_eq!((rd32(&sd, 0xbca0), rd32(&sd, 0xbca0 + 0x204), rd32(&sd, 0xbca4 + 31 * 16)), (32, 37, 6));
+        assert_eq!(encode_vf_intr_tables(&t[..0x83f], &mut sd, 0), None);
+        assert_eq!(encode_vf_intr_tables(&t, &mut sd[..0x12687], 0), None);
+        assert_eq!(encode_vf_intr_tables(&t, &mut sd, 257), None);
+    }
+
+    #[test]
+    fn check_pdb_entry_and_patch_vf_pdb_entries_rewrite_and_replay() {
+        assert_eq!((check_pdb_entry(Ok(u64::from(u32::MAX))), check_pdb_entry(Ok(u64::from(u32::MAX) << 32)), check_pdb_entry(Err(-19)), check_pdb_entry(Ok(0x1000))), (Err(EIO), Err(EIO), Err(-19), Ok(0x1000)));
+        let (base, bytes) = (0x2_4000_0000u64, 0x0400_0000u64);
+        let inst = VfChannelBacking { gpa: 0x2000, spa: base + 0x2000, bytes: 0x1000 };
+        let (mut flush, mut pend, mut writes) = (false, PendingPdbWrite::NONE, Vec::new());
+        assert_eq!(patch_vf_pdb_entries(base, bytes, inst, &mut flush, &mut pend, |a| {
+            Ok(match a - inst.spa {
+                0x200 => (base + 0x4000) | 0x4,
+                0x2a0 => (base + 0x8000) | 0x8,
+                0x2b0 => (base + 0x9000) | 0x2,
+                0x2c0 => (base - 0x1000) | 0x4,
+                0x2d0 => (base + bytes) | 0x4,
+                _ => 0x0002_0002,
+            })
+        }, |a, v| { writes.push((a - inst.spa, v)); Ok(()) }), Ok(()));
+        assert_eq!((flush, pend.active, writes), (true, false, vec![(0x200, 0x4004), (0x2a0, 0x8008)]));
+
+        let (mut flush, mut pend) = (false, PendingPdbWrite::NONE);
+        assert_eq!(patch_vf_pdb_entries(base, bytes, inst, &mut flush, &mut pend, |a| Ok(if a == inst.spa + 0x200 { u64::from(u32::MAX) } else { 0 }), |_, _| panic!("write")), Err(EIO));
+        assert!(!flush && !pend.active);
+
+        let short = VfChannelBacking { bytes: 0x2a0, ..inst };
+        assert_eq!(patch_vf_pdb_entries(u64::MAX - 0x1000, 0x4000, short, &mut flush, &mut pend, |_| Ok(0x0002_0000), |_, _| panic!("write")), Ok(()));
+        assert!(!flush && !pend.active);
+
+        let (pdb_addr, mem) = (inst.spa + 0x200, core::cell::Cell::new((base + 0x1000) | 0x4));
+        assert_eq!(patch_vf_pdb_entries(base, bytes, inst, &mut flush, &mut pend, |a| Ok(if a == pdb_addr { mem.get() } else { 0x0002_0002 }), |a, v| {
+            mem.set((mem.get() & 0xffff_ffff_0000_0000) | u64::from(v as u32));
+            assert_eq!((a, v), (pdb_addr, 0x1004));
+            Err(EIO)
+        }), Err(EIO));
+        assert_eq!((flush, &pend, mem.get()), (true, &PendingPdbWrite { addr: pdb_addr, value: 0x1004, active: true }, 0x2_0000_1004));
+        assert_eq!(patch_vf_pdb_entries(base, bytes, inst, &mut flush, &mut pend, |a| Ok(if a == pdb_addr { mem.get() } else { 0x0002_0002 }), |a, v| {
+            assert_eq!((a, v), (pdb_addr, 0x1004));
+            mem.set(v);
+            Ok(())
+        }), Ok(()));
+        assert_eq!((pend.active, mem.get()), (false, 0x1004));
+    }
+
+    #[test]
+    fn userd_follow_and_chram_hold_enable_lifecycle() {
+        use core::cell::Cell;
+        #[derive(Default)]
+        struct Ram { state: Cell<u32>, writes: Cell<u32>, fail_r: Cell<bool>, fail_w: Cell<bool>, ignore_w: Cell<bool> }
+        impl ChannelRam for Ram {
+            fn read(&self, reg: u32) -> Result<u32, i32> {
+                assert_eq!(reg, 0x4000 + 5 * 4);
+                if self.fail_r.get() { Err(EIO) } else { Ok(self.state.get()) }
+            }
+            fn write(&self, reg: u32, val: u32) -> Result<(), i32> {
+                assert_eq!(reg, 0x4000 + 5 * 4);
+                assert!(val == CHRAM_UPDATE_ENABLE_CHANNEL || val == CHRAM_UPDATE_DISABLE_CHANNEL);
+                self.writes.set(self.writes.get() + 1);
+                if !self.ignore_w.get() { self.state.set(if val == CHRAM_UPDATE_ENABLE_CHANNEL { CHRAM_ENABLE } else { 0 }); }
+                if self.fail_w.get() { Err(EIO) } else { Ok(()) }
+            }
+        }
+        let mut vf = empty_session();
+        vf.runlists[2].chram = 0x4000;
+        let (i, j) = (VfChannels::partition(G1).start, VfChannels::partition(G2).start);
+        let u1 = VfChannelBacking { gpa: 0x200, spa: 0x1000_0200, bytes: VF_CHANNEL_USERD_BYTES };
+        let u2 = VfChannelBacking { gpa: 0x400, spa: 0x1000_0400, bytes: VF_CHANNEL_USERD_BYTES };
+        vf.channels[i] = VfChannel { gfid: G1, client: 1, handle: 3, runlist: 2, chid: 5, userd: u1, ..VfChannel::EMPTY };
+        vf.channels[j] = VfChannel { gfid: G2, client: 2, handle: 4, runlist: 3, chid: 1, userd_hold: UserdHold::Unconfirmed { written: false }, ..VfChannel::EMPTY };
+        assert_eq!((vf.channel_index(G1, 0, 0), vf.channel(G1, 1, 3).map(|c| c.chid)), (None, Some(5)));
+
+        let ram = Ram { state: Cell::new(CHRAM_ENABLE), ..Ram::default() };
+        let same = vf.follow_userd(&ram, G1, 1, 3, Some(u1)).unwrap();
+        assert_eq!((same.userd_hold, same.userd_update, ram.writes.get()), (UserdHold::Open, UserdUpdate::Followed, 0));
+        let moved = vf.follow_userd(&ram, G1, 1, 3, Some(u2)).unwrap();
+        assert_eq!((moved.userd, moved.userd_hold, ram.state.get(), ram.writes.get()), (u2, UserdHold::Disabled, 0, 1));
+        vf.disable_unfollowed_channel(&ram, G1, 1, 3);
+        assert_eq!(ram.writes.get(), 1);
+
+        ram.fail_w.set(true); ram.ignore_w.set(true);
+        assert_eq!((vf.enable_followed_channel(&ram, G1, 1, 3), vf.channels[i].userd_hold), (Err(EIO), UserdHold::Unconfirmed { written: true }));
+        ram.fail_w.set(false);
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        ram.state.set(u32::MAX);
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        vf.runlists[2].chram = 0;
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        // Enable write succeeds on hardware, readback fails -> hold is Unconfirmed so a later
+        // USERD move (or confirm_runlist_holds) still disables hardware instead of trusting Disabled.
+        vf.runlists[2].chram = 0x4000; ram.ignore_w.set(false); ram.fail_r.set(true);
+        vf.channels[i].userd_hold = UserdHold::Disabled;
+        assert_eq!((vf.enable_followed_channel(&ram, G1, 1, 3), ram.state.get(), vf.channels[i].userd_hold), (Err(EIO), CHRAM_ENABLE, UserdHold::Unconfirmed { written: true }));
+        ram.fail_r.set(false);
+        let red = vf.follow_userd(&ram, G1, 1, 3, Some(u1)).unwrap();
+        assert_eq!((red.userd_hold, ram.state.get()), (UserdHold::Disabled, 0));
+        assert_eq!((vf.enable_followed_channel(&ram, G1, 1, 3), vf.channels[i].userd_hold, ram.state.get()), (Ok(()), UserdHold::Open, CHRAM_ENABLE));
+
+        ram.fail_r.set(true);
+        let lost = vf.follow_userd(&ram, G1, 1, 3, None).unwrap();
+        assert!((lost.userd_lost, lost.userd_hold) == (true, UserdHold::Unconfirmed { written: false }) && !confirm_runlist_holds(&mut vf, &ram, 2));
+        ram.fail_r.set(false); ram.state.set(u32::MAX);
+        assert!(!confirm_runlist_holds(&mut vf, &ram, 2));
+        ram.state.set(CHRAM_ENABLE); ram.ignore_w.set(true);
+        assert!(!confirm_runlist_holds(&mut vf, &ram, 2) && vf.channels[i].userd_hold == UserdHold::Unconfirmed { written: true });
+        ram.ignore_w.set(false); ram.fail_w.set(true);
+        assert!(!confirm_runlist_holds(&mut vf, &ram, 2));
+        ram.fail_w.set(false);
+        assert!(confirm_runlist_holds(&mut vf, &ram, 2));
+        assert_eq!((vf.channels[i].userd_hold, vf.channels[j].userd_hold), (UserdHold::Disabled, UserdHold::Unconfirmed { written: false }));
+        // Lost USERD must stay fenced until teardown: enable_followed_channel rejects without writing.
+        let w_before = ram.writes.get();
+        assert_eq!((vf.enable_followed_channel(&ram, G1, 1, 3), vf.channels[i].userd_lost, vf.channels[i].userd_hold, ram.state.get(), ram.writes.get()), (Err(EIO), true, UserdHold::Disabled, 0, w_before));
+        vf.channels[i].userd_lost = false;
+
+        vf.channels[i] = VfChannel { runlist: 99, userd_hold: UserdHold::Disabled, ..vf.channels[i] };
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        vf.channels[i] = VfChannel { runlist: 2, chid: 5, userd_hold: UserdHold::Open, ..vf.channels[i] };
+        vf.runlists[2].chram = 0;
+        vf.disable_unfollowed_channel(&ram, G1, 1, 3);
+        assert!(vf.channels[i].userd_hold == UserdHold::Unconfirmed { written: false } && !confirm_runlist_holds(&mut vf, &ram, 2));
+        vf.runlists[2].chram = 0x4000;
+        vf.channels[i] = VfChannel { runlist: 2, chid: u32::MAX, userd_hold: UserdHold::Open, ..vf.channels[i] };
+        vf.disable_unfollowed_channel(&ram, G1, 1, 3);
+        assert_eq!(vf.channels[i].userd_hold, UserdHold::Unconfirmed { written: false });
+        vf.channels[i].userd_hold = UserdHold::Disabled;
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+    }
+
+    #[test]
+    fn runlist_submit_and_word_checks_reject_all_ones_and_overflow() {
+        struct RlRam { lo: Result<u32, i32>, hi: Result<u32, i32>, sub: Result<u32, i32> }
+        impl ChannelRam for RlRam {
+            fn read(&self, reg: u32) -> Result<u32, i32> {
+                match reg { 0x1080 => self.lo, 0x1084 => self.hi, 0x1088 => self.sub, _ => Err(EIO) }
+            }
+            fn write(&self, _: u32, _: u32) -> Result<(), i32> { Ok(()) }
+        }
+        let ok = |lo, hi, sub| RlRam { lo: Ok(lo), hi: Ok(hi), sub: Ok(sub) };
+        assert_eq!((read_runlist_submit(&ok(0, 0, 0), 0x1000), read_runlist_submit(&ok(0x10_0001, 1, 4), 0x1000)), (Ok((0, 0, 0)), Ok((0x10_0001, 1, 4))));
+        for bad in [ok(u32::MAX, 0, 0), ok(0, u32::MAX, 0), ok(0, 0, u32::MAX), RlRam { lo: Err(-19), hi: Ok(0), sub: Ok(0) }] {
+            assert_eq!(read_runlist_submit(&bad, 0x1000), Err(EIO));
+        }
+        assert_eq!(read_runlist_submit(&ok(0, 0, 0), u32::MAX - 0x80), Err(EIO));
+        assert_eq!((check_runlist_word(Ok(0x1234)), check_runlist_word(Ok(u32::MAX)), check_runlist_word(Err(-5))), (Ok(0x1234), Err(EIO), Err(-5)));
+    }
+
+    #[test]
+    fn pf_lookup_firmware_abi_ctrl_and_intr_table_guards() {
+        use nv_rs_core::gpu::ga10x_gsp as fw;
+        use nv_rs_core::rmapi::abi::Abi;
+        assert!(firmware_param_size(Abi::R580, 0x2080_170e).is_some());
+        assert!(firmware_param_size(Abi::R580, 0x2080_170f).is_some());
+        assert!(firmware_param_size(Abi::Gmc, 0x2080_170e).is_some());
+        assert!(firmware_param_size(Abi::Gmc, 0x2080_170f).is_some());
+        assert_eq!(firmware_param_size(Abi::R580, 0xffff_ffff), None);
+        assert_eq!(firmware_param_size(Abi::Gmc, 0xffff_ffff), None);
+
+        const GPU_ID: u32 = 0x5646_1280;
+        assert!(!has_vf_session_for(GPU_ID));
+        log_vgpu_gsp_trace(GPU_ID, 1, 2, 3);
+        assert_eq!(bar0(core::ptr::null_mut()).read32(0), Err(NvStatus(0x40)));
+
+        let mut refused = vec![0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+        wr32(&mut refused, 12, NvStatus::NOT_SUPPORTED.0);
+        let replies = [(fw::function::GSP_RM_CONTROL, refused.as_slice()); 4];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU_ID, gsp, || {
+                assert!(!has_vf_session_for(GPU_ID));
+                let gpu = ga10x::get(GPU_ID).unwrap();
+                gpu.test_set_ga102();
+                assert!(has_vf_session_for(GPU_ID));
+                assert_eq!(firmware_abi(gpu), Abi::R580);
+                log_vgpu_gsp_trace(GPU_ID, 2, 3, 4);
+                publish_video_last(gpu, 0x1234_0000);
+                assert_eq!(gpu.mem.client_last, 0x1234_0000);
+
+                let mut out = [0xaa; 16];
+                assert_eq!(query_pf_ctrl_into(gpu, 1, 2, 0x2080_170e, &mut out), NvStatus::NOT_SUPPORTED);
+                assert_eq!(out, [0; 16]);
+
+                let mut short = vec![0x55u8; 0x12687];
+                populate_vgpu_intr_tables_from_kernel(gpu, 1, 2, &mut short, 1);
+                assert!(short.iter().all(|&b| b == 0x55));
+
+                let mut sd = vec![0x77u8; 0x12688];
+                populate_vgpu_intr_tables_from_kernel(gpu, 1, 2, &mut sd, 257);
+                assert!(sd.iter().all(|&b| b == 0x77));
+
+                populate_vgpu_intr_tables_from_kernel(gpu, 1, 2, &mut sd, 2);
+                assert!(sd[0xbca0..0xbca0 + 0x208].iter().all(|&b| b == 0));
+                assert!(sd[0x12648..0x12688].iter().all(|&b| b == 0));
+                assert_eq!((rd32(&sd, 0x1588), rd32(&sd, 0x1590)), (u32::MAX, u32::MAX));
+            });
+        });
+    }
+
+    #[test]
+    fn write_vgpu_static_data_fields_populates_all_sections_and_guards() {
+        assert_eq!((VGPU_STATIC_DATA_BYTES, VGPU_GR_STATIC_INFO_BYTES), (0x12ebc, 0x20d70));
+        let mut profile = [0u8; 64];
+        profile[..8].copy_from_slice(b"A100-40C");
+        let uuid = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let caps = [0x5au8; 23];
+        let base = VgpuStaticDataFields {
+            vram_bytes: 0x4_0000_0000,
+            profile_name: &profile,
+            fb_bus_width: 384,
+            fbp_mask: 0x3f,
+            l2_cache_bytes: 6 * 1024 * 1024,
+            uuid: Some(uuid),
+            method_buffer_raw: 0x1001,
+            fifo_caps: Some(caps),
+            eng_mask: [0x11, 0x22, 0x33, 0x44],
+            vmmu_segment_bytes: 0x2000_0000,
+        };
+
+        let mut short = vec![0xa5u8; VGPU_STATIC_DATA_BYTES - 1];
+        assert!(!write_vgpu_static_data_fields(&mut short, &base));
+        assert!(short.iter().all(|&b| b == 0xa5));
+
+        let mut sd = vec![0xa5u8; VGPU_STATIC_DATA_BYTES];
+        assert!(write_vgpu_static_data_fields(&mut sd, &base));
+        assert_eq!((rd32(&sd, 0x1008), rd32(&sd, 0x100c), rd32(&sd, 0x1010)), (0, 0, 16));
+        assert_eq!(&sd[0x1014..0x1024], &uuid);
+        assert_eq!(
+            (rd32(&sd, 0x1148), rd64(&sd, 0x1150), rd64(&sd, 0x1158), rd64(&sd, 0x1160), rd32(&sd, 0x1168)),
+            (1, 0, base.vram_bytes - 1, 0, 0)
+        );
+        assert_eq!(&sd[0x1148 + 36..0x1148 + 39], &[1, 1, 0]);
+
+        let s = 0x1c8usize;
+        assert_eq!(
+            (rd64(&sd, s), rd64(&sd, s + 0x08), rd32(&sd, s + 0x10), rd64(&sd, s + 0x18), rd32(&sd, s + 0x20)),
+            (0, base.vram_bytes, 384, 0x3f, 0x3f)
+        );
+        assert_eq!(
+            (rd64(&sd, s + 0x28), rd32(&sd, s + 0x30), rd32(&sd, s + 0x34), rd32(&sd, s + 0x38)),
+            (0x3f, 12, 0, base.l2_cache_bytes)
+        );
+        assert_eq!((sd[s + 0x3c], sd[s + 0x3d], &sd[s + 0x3e..s + 0x7e], &sd[s + 0xfe..s + 0x13e]), (0, 1, &profile[..], &profile[..]));
+        for i in 0..64usize {
+            assert_eq!((sd[s + 0x7e + i * 2], sd[s + 0x7e + i * 2 + 1]), (profile[i], 0));
+        }
+        assert_eq!((sd[s + 0x13e], rd64(&sd, s + 0x140), &sd[s + 0x148..s + 0x14c]), (1, 0x2000_0000, &[0, 1, 0, 1][..]));
+        assert_eq!((rd32(&sd, s + 0x158), &sd[s + 0x160..s + 0x177]), (0x2000, &caps[..]));
+        assert_eq!([rd64(&sd, s + 0x1f8), rd64(&sd, s + 0x200), rd64(&sd, s + 0x208), rd64(&sd, s + 0x210)], base.eng_mask);
+        assert_eq!((rd32(&sd, s + 0x218), rd32(&sd, s + 0x21c), rd32(&sd, s + 0x220)), (1_800_000, 7_500_000, 1_500_000));
+        assert_eq!((rd32(&sd, 0x1dc8), rd64(&sd, 0x1dd0), rd32(&sd, 0x1dd8)), (VF_CHANNELS_PER_GFID as u32, 0x2000_0000, 2));
+        assert_eq!((rd32(&sd, 0xab40), rd32(&sd, 0xab44), rd32(&sd, 0xab48)), (0, 1024, 4096));
+        let last_lat = 0xab40 + 83 * 12;
+        assert_eq!((rd32(&sd, last_lat), rd32(&sd, last_lat + 4), rd32(&sd, last_lat + 8)), (83, 1024, 4096));
+        let expected_caps = (1 << 1) | (1 << 7) | (1 << 11) | (1 << 12) | (1 << 16) | (1 << 23);
+        assert_eq!(
+            (rd32(&sd, 0xb440), rd32(&sd, 0xb46c), rd32(&sd, 0xb470), rd32(&sd, 0xb474)),
+            (1, expected_caps, 7680 * 4320, 0x3)
+        );
+        assert_eq!((rd32(&sd, 0x12e88), rd32(&sd, 0x12e94), rd32(&sd, 0x12e98)), (1, 3840, 2160));
+
+        // Edge cases: None uuid/fifo_caps leave bytes untouched, vram_bytes=0 saturates, method_buffer rounding/saturation.
+        let mut sd2 = vec![0x77u8; VGPU_STATIC_DATA_BYTES];
+        let edge = VgpuStaticDataFields { vram_bytes: 0, uuid: None, method_buffer_raw: 0, fifo_caps: None, ..base };
+        assert!(write_vgpu_static_data_fields(&mut sd2, &edge));
+        assert_eq!((rd32(&sd2, 0x1010), sd2[0x1014], rd64(&sd2, 0x1158), rd32(&sd2, s + 0x158), sd2[s + 0x160]), (0x7777_7777, 0x77, 0, 0x1000, 0x77));
+        let sat = VgpuStaticDataFields { method_buffer_raw: u32::MAX, ..edge };
+        assert!(write_vgpu_static_data_fields(&mut sd2, &sat));
+        assert_eq!(rd32(&sd2, s + 0x158), 0xffff_f000);
+    }
+
+    #[test]
+    fn populate_vgpu_static_blobs_guards_buffers_and_unknown_gpu() {
+        let profile = [0u8; 64];
+        let mut short_sd = vec![0xa5u8; VGPU_STATIC_DATA_BYTES - 1];
+        let mut gr = vec![0x5au8; VGPU_GR_STATIC_INFO_BYTES];
+        assert!(!populate_vgpu_static_blobs(0, 0, &profile, 0, 0, 0, &mut short_sd, &mut gr));
+        assert!(short_sd.iter().all(|&b| b == 0xa5) && gr.iter().all(|&b| b == 0x5a));
+
+        let mut sd = vec![0xa5u8; VGPU_STATIC_DATA_BYTES];
+        let mut short_gr = vec![0x5au8; VGPU_GR_STATIC_INFO_BYTES - 1];
+        assert!(!populate_vgpu_static_blobs(0, 0, &profile, 0, 0, 0, &mut sd, &mut short_gr));
+        assert!(sd.iter().all(|&b| b == 0xa5) && short_gr.iter().all(|&b| b == 0x5a));
+
+        // Unknown GPU ID returns false without mutating buffers.
+        assert!(!populate_vgpu_static_blobs(0xdead_beef, 0, &profile, 0, 0, 0, &mut sd, &mut gr));
+        assert!(sd.iter().all(|&b| b == 0xa5) && gr.iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn vf_reservation_helpers_matches_and_confirm_pf_vfs_reset() {
+        static SCRUB: VfReservation = VfReservation::scrubbing_for_test();
+        static OWNED: VfReservation = VfReservation::owned_for_test();
+        static FRESH: VfReservation = VfReservation::owned_for_test();
+        let mut vf = empty_session();
+
+        assert_ne!(VfProvision::Ready, VfProvision::Rejected);
+        assert_ne!(VfProvision::Rejected, VfProvision::Retiring);
+        assert!(!SCRUB.released_for_test() && !OWNED.released_for_test());
+        assert!(!matches_reservation(&vf, G1, &SCRUB));
+
+        vf.test_seed_client_handle(0xc1e0_0001);
+        assert!(vf.owns_client_handle(0xc1e0_0001));
+        assert!(!vf.owns_client_handle(0) && !vf.owns_client_handle(0xc1e0_0002));
+
+        vf.slots[G1] = VfVmmuSlot { ready: false, ..ready_slot() };
+        vf.reserve_for_test(G1, &SCRUB);
+        assert!(matches_reservation(&vf, G1, &SCRUB) && !matches_reservation(&vf, G1, &OWNED));
+        assert!(vf.has_reservations() && vf.has_only_provisional_reservations());
+        assert!(vf.slot(G1).is_none() && vf.pf_chid_limit() == PF_CHIDS as usize);
+
+        let base = vf.slots[G1].base;
+        let mut writes = 0usize;
+        assert!(!scrub_vf_framebuffer(base, 0x2_0000, |_, _| {
+            if !vf.slots[G1].scrubbing() {
+                return false;
+            }
+            writes += 1;
+            vf.cancel_scrubs();
+            true
+        }));
+        assert_eq!(writes, 1);
+        assert!(!SCRUB.released_for_test());
+
+        vf.slots[G2] = VfVmmuSlot { ready: false, ..ready_slot() };
+        vf.reserve_for_test(G2, &OWNED);
+        assert!(vf.slot(G2).is_some() && !vf.has_only_provisional_reservations());
+
+        // SAFETY: Unit test runs single-threaded with no concurrent RM API node access.
+        unsafe { confirm_pf_vfs_reset(&mut vf) };
+        assert!(!vf.owns_client_handle(0xc1e0_0001));
+        assert!(!vf.has_reservations() && !vf.has_only_provisional_reservations());
+        assert_eq!(vf.pf_chid_limit(), usize::MAX);
+        assert!(SCRUB.released_for_test() && OWNED.released_for_test());
+        assert!(!matches_reservation(&vf, G1, &SCRUB) && !matches_reservation(&vf, G2, &OWNED));
+
+        FRESH.own_for_test();
+        vf.reserve_for_test(G1, &FRESH);
+        assert!(matches_reservation(&vf, G1, &FRESH) && !FRESH.released_for_test());
+    }
+
+    #[test]
+    fn admit_vf_escape_and_gpfifo_class_policy() {
+        for class in [0xc56f, 0xc76f, 0xca6f, 0xcb6f] {
+            assert!(is_gpfifo_class(class), "{class:#x}");
+        }
+        for class in [0x80, 0x2080, 0x9067, 0xa06c] {
+            assert!(!is_gpfifo_class(class), "{class:#x}");
+        }
+
+        let mut top = [0u8; 16];
+        for abi in [super::super::GspAbiVersion::R580, super::super::GspAbiVersion::R620] {
+            wr32(&mut top, 8, 0x2080_1116);
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2a, &top), Ok(()));
+            for cmd in [0x2080_0122, 0x5080_0101, 0xb06f_010d] {
+                wr32(&mut top, 8, cmd);
+                assert_eq!(admit_vf_escape_for_abi(abi, 0x2a, &top), Err(NvStatus::NOT_SUPPORTED));
+            }
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2a, &top[..11]), Err(NvStatus::INVALID_ARGUMENT));
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2a, &[]), Err(NvStatus::INVALID_ARGUMENT));
+
+            for class in [0xc56f, 0xc76f, 0xcb6f] {
+                wr32(&mut top, 12, class);
+                assert_eq!(admit_vf_escape_for_abi(abi, 0x2b, &top), Err(NvStatus::NOT_SUPPORTED));
+            }
+            for class in [0x80, 0x9067, 0xa06c] {
+                wr32(&mut top, 12, class);
+                assert_eq!(admit_vf_escape_for_abi(abi, 0x2b, &top), Ok(()));
+            }
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2b, &top[..15]), Err(NvStatus::INVALID_ARGUMENT));
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2b, &top[..12]), Err(NvStatus::INVALID_ARGUMENT));
+
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x29, &[]), Ok(()));
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x27, &top[..4]), Ok(()));
+        }
+    }
+
+    #[test]
+    fn channel_doorbell_and_token_lookup_edge_cases() {
+        let mut vf = empty_session();
+        let ci = vf.record_client_alloc(0, G1, 1, 0x100, Ok(0)).unwrap();
+        let slot = vf.free_channel_slot(G1).unwrap();
+        let ch = VfChannel {
+            gfid: G1,
+            client: 0x100,
+            handle: 0x20,
+            runlist: 2,
+            guest_chid: 4,
+            ..VfChannel::EMPTY
+        };
+        assert_eq!(vf.record_channel_alloc(slot, ch, Ok(0), |_, _| {}), Ok(()));
+        let tok = (2 << 16) | 4;
+
+        // Doorbell lookup finds live allocated channel within VF's partition only.
+        assert_eq!(vf.channel_for_doorbell(G1, 2, 4).map(|c| c.handle), Some(0x20));
+        assert!(vf.channel_for_doorbell(G1, 3, 4).is_none());
+        assert!(vf.channel_for_doorbell(G1, 2, 5).is_none());
+        assert!(vf.channel_for_doorbell(G2, 2, 4).is_none());
+        // Unreserved slot blocks token lookup even though doorbell lookup succeeds.
+        assert!(vf.channel_for_token(G1, tok).is_none());
+
+        vf.slots[G1] = ready_slot();
+        assert_eq!(vf.channel_for_token(G1, tok).map(|c| c.handle), Some(0x20));
+        assert!(vf.channel_for_token(G1, (3 << 16) | 4).is_none());
+        assert!(vf.channel_for_token(G2, tok).is_none());
+
+        // Non-allocated phase or non-live lifetime hides the channel from both lookups.
+        vf.channels[slot].phase = VfChannelPhase::Retiring;
+        assert!(vf.channel_for_doorbell(G1, 2, 4).is_none());
+        assert!(vf.channel_for_token(G1, tok).is_none());
+        vf.channels[slot].phase = VfChannelPhase::Allocated;
+        vf.channels[slot].lifetime = RmObjectLifetime::AllocUnconfirmed;
+        assert!(vf.channel_for_doorbell(G1, 2, 4).is_none());
+        assert!(vf.channel_for_token(G1, tok).is_none());
+        vf.channels[slot].lifetime = RmObjectLifetime::Live;
+
+        // Inactive client blocks token lookup.
+        vf.clients[ci].root_lifetime = RmObjectLifetime::FreeUnconfirmed;
+        assert!(vf.channel_for_doorbell(G1, 2, 4).is_some());
+        assert!(vf.channel_for_token(G1, tok).is_none());
     }
 }

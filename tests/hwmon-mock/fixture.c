@@ -6,7 +6,7 @@
  * mirror publication racing a failed poll, and preservation of static
  * limit attributes.
  *
- * Build (host):  cc -std=gnu11 -Wall -Wextra -Werror -Itests/hwmon-mock tests/hwmon-mock/fixture.c -o hwmon-fixture
+ * Build (host):  cc -std=gnu11 -Wall -Wextra -Werror -DNV_RS_GPL_HWMON -Itests/hwmon-mock tests/hwmon-mock/fixture.c -o hwmon-fixture
  * Run:           ./hwmon-fixture
  * The gate builds and runs it in tools/test_pci_bridge.sh.
  */

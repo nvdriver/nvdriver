@@ -3372,6 +3372,10 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     );
 
     // A peer whose chip has no P2P mailbox is refused the same way; a GM200 has one.
+    let gpu0_id = crate::inventory::CardInventory::card(&node.gpus, 0)
+        .unwrap()
+        .info
+        .gpu_id;
     node.gpus.force_p2p = crate::rmapi::client::FORCE_P2P_DEFAULT;
     for (boot0, expected) in [
         (0x1170_00a2, status::NOT_SUPPORTED.0), // GM107
@@ -3384,6 +3388,67 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
             "boot0={boot0:#x}"
         );
     }
+
+    // Opt-in PCIe P2P atomics (`force_p2p=0x211`) require base P2P pair gates,
+    // `FORCE_P2P_ATOMICS_BIT`, per-device AtomicOp support on both peers, and root-port
+    // `ATOMIC_ROUTE` on both peers whenever they do not share a known root port.
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.force_p2p =
+        crate::rmapi::client::FORCE_P2P_DEFAULT | crate::rmapi::client::FORCE_P2P_ATOMICS_BIT;
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.set_atomic_requester(gpu0_id, true);
+    node.gpus.set_atomic_requester(gpu1_id, true);
+    // Different/unknown root ports without ATOMIC_ROUTE stay denied.
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.set_atomic_root_route(gpu0_id, true);
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.set_atomic_root_route(gpu1_id, true);
+    assert!(node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    // A refused AtomicOp requester enable on the peer leaves its atomics denied.
+    node.gpus.set_atomic_requester(gpu1_id, false);
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.set_atomic_requester(gpu1_id, true);
+    // Two peers under the SAME known root port do not require root-port ATOMIC_ROUTE.
+    let shared_rp = crate::rmapi::gpu::PciePort {
+        vendor: 0x1022,
+        device: 0x1483,
+        bdf: 0x0000_0019,
+    };
+    node.gpus.set_pcie_root_port(gpu0_id, shared_rp);
+    node.gpus.set_pcie_root_port(gpu1_id, shared_rp);
+    node.gpus.set_atomic_root_route(gpu0_id, false);
+    node.gpus.set_atomic_root_route(gpu1_id, false);
+    assert!(node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.set_atomic_root_route(gpu0_id, true);
+    node.gpus.set_atomic_root_route(gpu1_id, true);
+    node.gpus.set_translating_iommu(gpu1_id, true);
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.set_translating_iommu(gpu1_id, false);
+    // An errata-guarded Intel root-port pair (#5181) must also keep PCIe atomics denied.
+    node.gpus.set_pcie_root_port(
+        gpu0_id,
+        crate::rmapi::gpu::PciePort {
+            vendor: 0x8086,
+            device: 0x2f02,
+            bdf: 0x0000_0008,
+        },
+    );
+    node.gpus.set_pcie_root_port(
+        gpu1_id,
+        crate::rmapi::gpu::PciePort {
+            vendor: 0x8086,
+            device: 0x2f04,
+            bdf: 0x0000_0010,
+        },
+    );
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus
+        .set_pcie_root_port(gpu0_id, crate::rmapi::gpu::PciePort::ABSENT);
+    node.gpus
+        .set_pcie_root_port(gpu1_id, crate::rmapi::gpu::PciePort::ABSENT);
+    assert!(node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.facts_mut(gpu1_id).unwrap().boot0 = 0x1170_00a2; // GM107 lacks P2P mailbox
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
 }
 
 /// 0x12b answers with the peer ids of the link that a P2P object made, and with none before and after it. NVIDIA's
@@ -3681,8 +3746,15 @@ fn intel_root_port_erratum_controls_pcie_p2p_caps() {
     check(&node.gpus, [ids[0], ids[1]], 0, 3);
     check(&node.gpus, [ids[1], ids[2]], 0x47, 0);
 
-    // The atomics override still works within the switch, and cannot bypass the erratum.
+    // The atomics override requires AtomicOp support on both peers, works within the shared
+    // switch (same root port `00:03.0`, even without root-port ATOMIC_ROUTE), and cannot
+    // bypass the erratum.
     node.gpus.force_p2p = FORCE_P2P_DEFAULT | FORCE_P2P_ATOMICS_BIT;
+    check(&node.gpus, [ids[0], ids[1]], 0, 3);
+    check(&node.gpus, [ids[1], ids[2]], 0x47, 0);
+    for id in ids {
+        node.gpus.set_atomic_requester(id, true);
+    }
     check(&node.gpus, [ids[0], ids[1]], 0, 3);
     check(&node.gpus, [ids[1], ids[2]], 0x57, 0);
 
@@ -46689,7 +46761,8 @@ fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
     assert!(p4.control(CMD_PERF_A0B1, &mut buf) == 0);
     assert_eq!(&buf[0..4], &[0xff, 0, 0, 0]);
     assert_eq!((w(&buf, 4), buf[35]), (0x1ff, 0));
-    assert!(buf[8..0x28].iter().all(|&b| b == 0));
+    assert!(buf[8..0x26].iter().all(|&b| b == 0));
+    assert_eq!((buf[0x26], buf[0x27]), (1, 0));
     // Entry 0: FUSE (rm_type 7), p0=0x0001_0807, p1=0x662, def=0x1000, VFIELD 7/8 -> 0x214a8/0x214a0.
     let e0 = 0x28;
     assert_eq!((buf[e0], buf[e0 + 1], buf[e0 + 0x18]), (7, 7, 0));
@@ -46697,7 +46770,27 @@ fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
         (w(&buf, e0 + 0x1c), w(&buf, e0 + 0x3c), w(&buf, e0 + 0x40)),
         (0x662, 0x1000, 0)
     );
-    assert_eq!((buf[e0 + 0x34], buf[e0 + 0x35], buf[e0 + 0x38]), (1, 0, 0));
+    assert_eq!(
+        (
+            buf[e0 + 0x34],
+            buf[e0 + 0x35],
+            buf[e0 + 0x36],
+            buf[e0 + 0x37],
+            buf[e0 + 0x38]
+        ),
+        (1, 0, 1, 0, 0)
+    );
+    // Offline/no-PMU contract: `_nv060266rm` / `_nv016470rm` fields remain 0.
+    assert_eq!((buf[e0 + 0x05], buf[e0 + 0x28]), (0, 0));
+    assert_eq!(
+        (
+            w(&buf, e0 + 0x0c),
+            w(&buf, e0 + 0x14),
+            w(&buf, e0 + 0x2c),
+            w(&buf, e0 + 0x30)
+        ),
+        (0, 0, 0, 0)
+    );
     assert_eq!((buf[e0 + 0x44], buf[e0 + 0x45]), (7, 8));
     assert_eq!(
         (
@@ -46745,6 +46838,17 @@ fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
         assert_eq!(
             (buf[a], w(&buf, a + 0x3c), buf[a + 0x44], buf[a + 0x45]),
             (7, 0x32000, fid, 10)
+        );
+        assert_eq!((buf[a + 0x36], buf[a + 0x37]), (1, 0));
+        assert_eq!((buf[a + 0x05], buf[a + 0x28]), (0, 0));
+        assert_eq!(
+            (
+                w(&buf, a + 0x0c),
+                w(&buf, a + 0x14),
+                w(&buf, a + 0x2c),
+                w(&buf, a + 0x30)
+            ),
+            (0, 0, 0, 0)
         );
         assert_eq!((buf[a + 0x48], buf[a + 0x4c], buf[a + 0x51]), (1, 1, high));
         assert_eq!(w(&buf, a + 0x54), reg);
@@ -46804,8 +46908,14 @@ fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
         (0x0d, 1, 0xcafe)
     );
     assert_eq!(
-        (buf[ed + 0x34], buf[ed + 0x35], buf[ed + 0x38]),
-        (!3u8, 1, 1)
+        (
+            buf[ed + 0x34],
+            buf[ed + 0x35],
+            buf[ed + 0x36],
+            buf[ed + 0x37],
+            buf[ed + 0x38]
+        ),
+        (!3u8, 1, 1, 0, 1)
     );
     assert_eq!((w(&buf, ed + 0x3c), w(&buf, ed + 0x40)), (0, 0));
     assert_eq!((buf[ed + 0x44], buf[ed + 0x45]), (5, 4));

@@ -193,10 +193,10 @@ impl ApiGuard {
 /// `None` when the lock is busy so the caller skips telemetry update on that tick rather
 /// than clobbering the previous power reading, and drops the guard before returning.
 #[cfg(not(nv_rs_edu_guest))]
-fn poll_parked_pmu_power_with<G>(
+fn poll_parked_pmu_power_with<G, T>(
     try_lock: impl FnOnce() -> Option<G>,
-    poll: impl FnOnce() -> Option<u32>,
-) -> Option<Option<u32>> {
+    poll: impl FnOnce() -> Option<T>,
+) -> Option<Option<T>> {
     let _guard = try_lock()?;
     Some(poll())
 }
@@ -2776,6 +2776,10 @@ const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 const NOTE_LEGACY_GR_UNLOAD_FAIL: u32 = 0x4c47_000b;
 const NOTE_LEGACY_PCIE_GEN: u32 = 0x4c47_0009;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
+/// The start of the power counter of a GM107: 0, or the status that explains why it does not run. After the
+/// end of the runtime: the status with which its registers could not be put back.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_BA_POWER: u32 = 0x4c47_00bf;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0025;
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
@@ -3501,15 +3505,32 @@ fn poll_legacy_ina3221(
     }
 }
 
+/// The board power of one reading of the monitor, or `None` when it is not a plausible one.
+///
+/// `topology` makes the board power from the inputs of the monitor, as stock does. Without it, or
+/// when it has rows that are not known, the power is the sum of the inputs.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn board_power(
+    lease: &GpuLease,
+    cfg: &nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
+    reading: &nv_rs_core::gpu::pmgr_i2c::Ina3221Reading,
+    topology: Option<&crate::rmapi_node::PowerTopologyRef>,
+) -> Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower> {
+    use nv_rs_core::rmapi::nvml_ctrl::BoardPower;
+    // SAFETY: the lease keeps its PCI token live for the call.
+    let pstate = unsafe { crate::rmapi_node::live_pstate(lease.pci_token()) };
+    let make = |table: Option<&_>| BoardPower::from_reading(cfg, reading, pstate, table);
+    let power = topology.map_or_else(|| make(None), |t| t.with_table(make));
+    nv_rs_core::gpu::thermal_power::is_valid_power_mw(power.mw).then_some(power)
+}
+
 /// One poll of the board power by the CPU's own I2C, with its note. Sets `sensor` to `None` when
 /// polling again cannot help.
 ///
 /// The first poll notes every result. A later poll goes on silently, with one exception: it ends
 /// the polling, with the note, when it finds that the CPU may not write the port. The first poll
-/// misses that when it cannot read the port's mask.
-///
-/// `topology` makes the board power from the inputs of the monitor, as stock does. Without it, or
-/// when it has rows that are not known, the power is the sum of the inputs.
+/// misses that when it cannot read the port's mask. [`board_power`] makes the power of a reading.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn poll_cpu_board_power(
@@ -3519,21 +3540,10 @@ fn poll_cpu_board_power(
     topology: Option<&crate::rmapi_node::PowerTopologyRef>,
     first: bool,
 ) -> Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower> {
-    use nv_rs_core::rmapi::nvml_ctrl::{BoardPower, PowerInputs};
     let cfg = (*sensor)?;
     let (power, result) = match poll_legacy_ina3221(lease, cfg, chip.is_pascal(), first) {
         LegacyIna3221Poll::Identified(reading) => {
-            let mut inputs = PowerInputs {
-                device: cfg.device,
-                mw: [None; 3],
-            };
-            for ((input, mw), shunt) in inputs.mw.iter_mut().zip(reading.ch_mw).zip(cfg.shunts_fxp8_8) {
-                *input = (shunt != 0).then_some(mw);
-            }
-            let make = |table: Option<&_>| BoardPower::from_inputs(reading.total_mw, inputs, table);
-            let power = topology.map_or_else(|| make(None), |t| t.with_table(make));
-            let valid = nv_rs_core::gpu::thermal_power::is_valid_power_mw(power.mw);
-            (valid.then_some(power), first.then_some(0))
+            (board_power(lease, &cfg, &reading, topology), first.then_some(0))
         }
         LegacyIna3221Poll::Unavailable {
             code,
@@ -3554,6 +3564,164 @@ fn poll_cpu_board_power(
         unsafe { nv_rs_bringup_note(lease.pci_token(), NOTE_LEGACY_INA3221, hdr | result) };
     }
     power
+}
+
+/// A running [`Meter`](nv_rs_core::gpu::ba_power::Meter), on the heap: the stack frame of
+/// [`boot_maxwell_pascal_pre_gsp_inner`] has no room for it.
+#[cfg(not(nv_rs_edu_guest))]
+struct BaPowerMeter(crate::nvdec_bringup::Storage);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl BaPowerMeter {
+    /// Allocates first, so that `start` writes no register when there is no memory.
+    fn new(
+        start: impl FnOnce() -> Result<nv_rs_core::gpu::ba_power::Meter, nv_rs_abi::NvStatus>,
+    ) -> Result<Self, nv_rs_abi::NvStatus> {
+        use nv_rs_core::gpu::ba_power::Meter;
+        let storage = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Meter>())
+            .filter(|storage| storage.aligned_for::<Meter>())
+            .ok_or(nv_rs_core::rmapi::status::NO_MEMORY)?;
+        let meter = start()?;
+        // SAFETY: the storage is owned here, large enough and aligned.
+        unsafe { storage.pointer.cast::<Meter>().write(meter) };
+        Ok(Self(storage))
+    }
+
+    fn get(&self) -> &nv_rs_core::gpu::ba_power::Meter {
+        // SAFETY: `new` wrote a `Meter`, and `self` owns the storage.
+        unsafe { self.0.pointer.cast().as_ref() }
+    }
+
+    fn get_mut(&mut self) -> &mut nv_rs_core::gpu::ba_power::Meter {
+        // SAFETY: as in `get`, and `self` is borrowed for writing.
+        unsafe { self.0.pointer.cast().as_mut() }
+    }
+}
+
+/// Starts the power counter of a GM107 (`nv_rs_core::gpu::ba_power`), from the tables of its VBIOS
+/// and its leakage fuse. The note gives the result, never the fuse.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn start_ba_power(lease: &GpuLease) -> Option<BaPowerMeter> {
+    use nv_rs_core::gpu::ba_power::{BaPower, Meter};
+    use nv_rs_core::gpu::registers::RegisterIo;
+    use nv_rs_core::rmapi::nvml_ctrl as rom;
+    use nv_rs_core::rmapi::status;
+    type Tables = (rom::VbiosPwrDevices, rom::VbiosPwrEquations);
+
+    // SAFETY: the caller holds the runtime session of `lease`, so BAR0 stays mapped until the guard
+    // drops.
+    let mut registers = unsafe { lease.lock_register_io() }.ok()?;
+    let started = (|| {
+        // 2.4 KiB, too much for the stack.
+        let mut tables = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Tables>())
+            .filter(|storage| storage.aligned_for::<Tables>())
+            .ok_or(status::NO_MEMORY)?;
+        // SAFETY: the storage is owned here, large enough and aligned, and every field of the two
+        // tables may be 0.
+        let (devices, equations) = unsafe { tables.pointer.cast::<Tables>().as_mut() };
+        let mut read = |at: u64| registers.read32(u32::try_from(at).ok()?).ok();
+        if !rom::try_read_prom_vbios_pwr_devices_into(&mut read, true, devices)
+            || !rom::try_read_prom_vbios_pwr_equations_into(&mut read, true, equations)
+        {
+            return Err(status::OBJECT_NOT_FOUND);
+        }
+        let rail = rom::read_prom_vbios_volt_pwm_v50(|at| read(at).unwrap_or(u32::MAX));
+        // The ROM and the fuses are read in turn, never at the same time.
+        let read = core::cell::RefCell::new(read);
+        let one = |at| (read.try_borrow_mut().ok()?)(at);
+        let iddq_ma = rom::try_read_prom_iddq_ma(true, one, one);
+        let counter = iddq_ma.and_then(|iddq_ma| BaPower::new(devices, equations, iddq_ma));
+        drop(read);
+        let (Some(counter), Some(rail)) = (counter, rail) else {
+            return Err(status::NOT_SUPPORTED);
+        };
+        BaPowerMeter::new(|| Meter::start(&mut registers, counter, rail))
+    })();
+    let result = started.as_ref().err().map_or(0, |error| error.0);
+    // SAFETY: the lease keeps its PCI token live for the call.
+    unsafe { nv_rs_bringup_note(lease.pci_token(), NOTE_GM107_BA_POWER, result) };
+    started.ok()
+}
+
+/// Puts back what the registers of the counter held before [`start_ba_power`]. A failure is noted.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stop_ba_power(lease: &GpuLease, meter: &nv_rs_core::gpu::ba_power::Meter) {
+    // SAFETY: as in `start_ba_power`.
+    let stopped = unsafe { lease.lock_register_io() }
+        .map_err(|errno| errno as u32)
+        .and_then(|mut registers| meter.stop(&mut registers).map_err(|error| error.0));
+    if let Err(error) = stopped {
+        // SAFETY: the lease keeps its PCI token live for the call.
+        unsafe { nv_rs_bringup_note(lease.pci_token(), NOTE_GM107_BA_POWER, error) };
+    }
+}
+
+/// One reading of the counter in mW. `None` also when it is outside the range of a board.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn poll_ba_power(lease: &GpuLease, meter: &mut nv_rs_core::gpu::ba_power::Meter) -> Option<u32> {
+    // SAFETY: as in `start_ba_power`.
+    let mut registers = unsafe { lease.lock_register_io() }.ok()?;
+    meter
+        .poll(&mut registers)
+        .filter(|&mw| nv_rs_core::gpu::thermal_power::is_valid_power_mw(mw))
+}
+
+/// One poll of the board power by the runtime worker, published as live telemetry: through the LS
+/// PMU when its `session` is up, else by the CPU's own I2C. A GM107 without a sensor has the GPU's
+/// own `counter` for it. `first` is the poll at startup.
+///
+/// Returns the published power in mW. `None`: nothing was published, because the RM API lock was
+/// busy. The reading stays in this frame, so the caller's frame does not hold it.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn poll_and_publish_board_power(
+    lease: &GpuLease,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    session: Option<&mut crate::gp104_pmu_i2c::Session>,
+    sensor: &mut Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
+    topology: Option<&crate::rmapi_node::PowerTopologyRef>,
+    counter: Option<&mut nv_rs_core::gpu::ba_power::Meter>,
+    first: bool,
+) -> Option<Option<u32>> {
+    let pci = lease.pci_token();
+    let power = match (*sensor, session) {
+        (None, _) if first => {
+            // SAFETY: the lease keeps its PCI token live for the call.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000) };
+            // The counter has its first value at the next poll.
+            None
+        }
+        (None, _) => counter
+            .and_then(|meter| poll_ba_power(lease, meter))
+            .map(Into::into),
+        (Some(cfg), Some(session)) if first => {
+            let hdr = (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
+            let power = session
+                .poll_ina3221(lease, cfg)
+                .and_then(|reading| board_power(lease, &cfg, &reading, topology));
+            let result = hdr | if power.is_some() { 0 } else { 0x0500 };
+            // SAFETY: the lease keeps its PCI token live for the call.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, result) };
+            power
+        }
+        // Serialize PRAMIN window (`0x1700`) access against `rmapi_engine.rs`, which moves
+        // `0x1700` under `rm_api` without `lock_register_io()`. Skip this tick when `rm_api` is
+        // busy instead of racing or clearing the last reading.
+        (Some(cfg), Some(session)) => poll_parked_pmu_power_with(
+            // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked; `ApiGuard`
+            // releases it on drop.
+            || unsafe { ApiGuard::try_acquire() },
+            || session.poll_ina3221(lease, cfg),
+        )?
+        .and_then(|reading| board_power(lease, &cfg, &reading, topology)),
+        (Some(_), None) => poll_cpu_board_power(lease, chip, sensor, topology, first),
+    };
+    // SAFETY: the lease keeps its PCI handle live for the call.
+    unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, power, None, first) };
+    Some(power.map(|p| p.mw))
 }
 
 /// Pre-GSP Pascal chips that run the LS PMU board-power session (`gp104_pmu_i2c`).
@@ -4357,9 +4525,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 );
                 return Err(failure.error);
             }
-            let sensor = crate::rmapi_node::legacy_ina3221_config(pci);
-            let mut legacy_ina3221 = sensor.map(|(cfg, _)| cfg);
-            let power_topology = sensor.and_then(|(_, topology)| topology);
+            let (mut legacy_ina3221, power_topology) = crate::rmapi_node::legacy_power_tables(pci);
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
                 (Some(_), Some(fw)) => {
@@ -4441,38 +4607,32 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(not(nv_rs_edu_guest))]
                 // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
                 crate::rmapi_node::reset_live_energy_mj(energy_gpu_id);
-                let init_power = match legacy_ina3221 {
-                    None => {
-                        nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000);
-                        None
-                    }
-                    Some(cfg) => {
-                        if let Some(session) = pmu_i2c.as_mut() {
-                            let hdr =
-                                (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
-                            let mw = session.poll_power_mw(lease, cfg);
-                            nv_rs_bringup_note(
-                                pci,
-                                NOTE_LEGACY_INA3221,
-                                hdr | if mw.is_some() { 0 } else { 0x0500 },
-                            );
-                            mw.map(Into::into)
-                        } else {
-                            poll_cpu_board_power(
-                                lease,
-                                profile.id,
-                                &mut legacy_ina3221,
-                                power_topology.as_ref(),
-                                true,
-                            )
-                        }
-                    }
+                // The counter measures the GPU core. This is the power of the board only if the VBIOS has a
+                // channel for it; without one (laptops) stock shows no power.
+                #[cfg(not(nv_rs_edu_guest))]
+                let mut ba_power = if legacy_ina3221.is_none()
+                    && profile.id == ChipId::Gm107
+                    && power_topology.is_some_and(|t| {
+                        t.with_table(|t| t.is_some_and(|t| t.power_channel().is_some()))
+                    }) {
+                    start_ba_power(lease)
+                } else {
+                    None
                 };
-                crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power, None, true);
+                let init_power_mw = poll_and_publish_board_power(
+                    lease,
+                    profile.id,
+                    pmu_i2c.as_mut(),
+                    &mut legacy_ina3221,
+                    power_topology.as_ref(),
+                    ba_power.as_mut().map(BaPowerMeter::get_mut),
+                    true,
+                )
+                .flatten();
                 #[cfg(not(nv_rs_edu_guest))]
                 let mut energy = nv_rs_core::gpu::thermal_power::EnergyAccumulator::new(
                     energy_start_ns,
-                    init_power.map(|p| p.mw),
+                    init_power_mw,
                 );
                 if pascal_ecc_mask != 0 {
                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
@@ -4559,39 +4719,27 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         match nv_rs_runtime_park_wait(pci) {
                             0 => break,
                             1 => {
-                                nv_rs_runtime_gr_reset_complete(pci, -95);
+                                // GM107: reset PGRAPH and start its Falcons again from the netlist of
+                                // the start. The golden image in VRAM stays valid. Stock divergence SD-5450.
+                                let rc = match gm107_netlist.as_ref().filter(|_| gm107_netlist_booted) {
+                                    Some(netlist) => lease.lock_register_io().and_then(|mut guard| {
+                                        boot_gm107_netlist_fecs(pci, &mut guard, netlist)?.map(|_| ()).ok_or(-5)
+                                    }),
+                                    None => Err(-95),
+                                };
+                                nv_rs_runtime_gr_reset_complete(pci, rc.err().unwrap_or(0));
                                 crate::rmapi_engine::notify_gr_reset_complete(pci);
                             }
                             2 => {
-                                let telemetry_power = if let Some(session) = pmu_i2c.as_mut() {
-                                    if let Some(cfg) = legacy_ina3221 {
-                                        // Serialize PRAMIN window (`0x1700`) access against
-                                        // `rmapi_engine.rs`, which moves `0x1700` under `rm_api`
-                                        // without `lock_register_io()`. Skip this tick when `rm_api`
-                                        // is busy instead of racing or clearing the last reading.
-                                        poll_parked_pmu_power_with(
-                                            // SAFETY: `nv_rs_runtime_park_wait` released `rm_api`
-                                            // while parked; `ApiGuard` releases it on drop.
-                                            || ApiGuard::try_acquire(),
-                                            || session.poll_power_mw(lease, cfg),
-                                        )
-                                        .map(|mw| mw.map(Into::into))
-                                    } else {
-                                        Some(None)
-                                    }
-                                } else {
-                                    Some(poll_cpu_board_power(
-                                        lease,
-                                        profile.id,
-                                        &mut legacy_ina3221,
-                                        power_topology.as_ref(),
-                                        false,
-                                    ))
-                                };
-                                if let Some(hw_power) = telemetry_power {
-                                    crate::rmapi_node::update_live_telemetry(
-                                        pci, 0, None, hw_power, None, false,
-                                    );
+                                if let Some(_power_mw) = poll_and_publish_board_power(
+                                    lease,
+                                    profile.id,
+                                    pmu_i2c.as_mut(),
+                                    &mut legacy_ina3221,
+                                    power_topology.as_ref(),
+                                    ba_power.as_mut().map(BaPowerMeter::get_mut),
+                                    false,
+                                ) {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
                                         // Integrate board energy from worker power readings
@@ -4599,7 +4747,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                         let now_ns = crate::clock::LinuxClock.monotonic_ns();
                                         crate::rmapi_node::add_live_energy_mj(
                                             energy_gpu_id,
-                                            energy.record(now_ns, hw_power.map(|p| p.mw)),
+                                            energy.record(now_ns, _power_mw),
                                         );
                                     }
                                 }
@@ -4620,6 +4768,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             }
                         }
                     }
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(meter) = &ba_power {
+                    stop_ba_power(lease, meter.get());
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some((snap, slot_idx)) = gm107_gddr5_saved {
@@ -8171,7 +8323,7 @@ mod pm_verify_tests {
 
         // Busy lock: poll is never invoked and caller gets `None` (skip telemetry update).
         let polled = Cell::new(false);
-        let busy = poll_parked_pmu_power_with::<MockGuard<'_>>(
+        let busy = poll_parked_pmu_power_with::<MockGuard<'_>, u32>(
             || None,
             || {
                 polled.set(true);
@@ -8204,7 +8356,7 @@ mod pm_verify_tests {
                 held.set(true);
                 Some(MockGuard(&held))
             },
-            || None,
+            || None::<u32>,
         );
         assert_eq!(failed, Some(None));
         assert!(!held.get());
