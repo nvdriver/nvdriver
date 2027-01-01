@@ -5312,6 +5312,55 @@ int main(void) {{
             c.enable = 1U; c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_pitch = 0U; c.fb_format = 0U;
             armed_reg = NULL;
         }}
+        /* SD-51 recovery: on Turing (0xc57e), a pre-C9 flip without a ContextDma must not push partial
+         * window methods or mark hw_win_has_surface=true, so the next valid NULL->surface flip still
+         * bookends UPDATE with NVC57E_SW_SET_MCLK_SWITCH (0 -> 1). */
+        {{
+            struct nv_rs_kms_mem_entry no_ctx_entry = {{
+                .mem = {{ .size = 1920ULL * 1080ULL * 4ULL, .is_vidmem = 0U, .rm_ctxdma_handle = 0U }},
+            }};
+
+            dev.caps.window_channel_class = 0xc57eU;
+            memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+            c.enable = 1U;
+            c.primary_mem = NULL;
+            c.fb_width = c.fb_height = c.fb_pitch = c.fb_format = 0U;
+            clear_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(dev.heads[0].hw_win_off && !dev.heads[0].hw_win_has_surface);
+            assert(win_log_n >= 3U &&
+                   win_log[win_log_n - 3U].m == NVC57E_SW_SET_MCLK_SWITCH && win_log[win_log_n - 3U].d == 0U &&
+                   win_log[win_log_n - 2U].m == NVDISP_WIN_UPDATE && win_log[win_log_n - 2U].d == 1U &&
+                   win_log[win_log_n - 1U].m == NVC57E_SW_SET_MCLK_SWITCH && win_log[win_log_n - 1U].d == 1U);
+
+            /* Submit a buffer with rm_ctxdma_handle == 0: window stays off and nothing is queued. */
+            c.primary_mem = &no_ctx_entry.mem;
+            c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U; c.fb_format = 8U;
+            clear_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(win_log_n == 0U && dev.heads[0].hw_win_off && !dev.heads[0].hw_win_has_surface);
+
+            /* Subsequent valid flip from off state emits both NVC57E_SW_SET_MCLK_SWITCH bookends. */
+            c.primary_mem = fb;
+            clear_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(!dev.heads[0].hw_win_off && dev.heads[0].hw_win_has_surface);
+            assert(win_log_n >= 3U &&
+                   win_log[win_log_n - 3U].m == NVC57E_SW_SET_MCLK_SWITCH && win_log[win_log_n - 3U].d == 0U &&
+                   win_log[win_log_n - 2U].m == NVDISP_WIN_UPDATE && win_log[win_log_n - 2U].d == 1U &&
+                   win_log[win_log_n - 1U].m == NVC57E_SW_SET_MCLK_SWITCH && win_log[win_log_n - 1U].d == 1U);
+
+            /* Steady-state second valid flip omits the bookends. */
+            clear_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(win_log_n >= 2U &&
+                   win_log[win_log_n - 1U].m == NVDISP_WIN_UPDATE && win_log[win_log_n - 1U].d == 1U &&
+                   win_log[win_log_n - 2U].m != NVC57E_SW_SET_MCLK_SWITCH);
+
+            dev.caps.window_channel_class = 0xc67eU;
+            c.primary_mem = NULL;
+            c.fb_width = c.fb_height = c.fb_pitch = c.fb_format = 0U;
+        }}
         /* a head without a window channel has nothing to turn off */
         dev.win_ready[0] = false;
         dev.heads[0].hw_win_off = false;

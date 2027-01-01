@@ -10902,6 +10902,18 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * Video memory offset 0 is a valid address. */
 		if (dev->caps.window_channel_class >= 0xc97eU && !is_vid && addr == 0ULL)
 			goto out_cursor_imm;
+		/* Pre-C9 windows take the surface only through a ContextDma; without one the
+		 * window keeps scanning out the previous surface, so skip submitting partial
+		 * window methods and leave surface-transition tracking untouched. */
+		if (dev->caps.window_channel_class < 0xc97eU &&
+		    (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0)) {
+			const struct nv_rs_kms_memory *m = commit->primary_mem;
+
+			kms_fail(0, "head %u: flip without ContextDma (vidmem %d, no_scanout %d, pages %d, rm_mem 0x%x, dma 0x%llx): old surface stays",
+				 head, is_vid, m ? m->no_scanout : -1, m ? m->pages != NULL : -1,
+				 m ? m->rm_mem_handle : 0, (unsigned long long)commit->primary_dma_addr);
+			goto out_cursor_imm;
+		}
 
 		if (is_bl) {
 			storage = surf.log2_gobs_y & 0xfU;
@@ -10928,21 +10940,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					NVDISP_WIN_SET_SURF_HI_ISO0, (u32)(addr >> 32));
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_SURF_LO_ISO0, lo);
-		} else if (commit->primary_mem && commit->primary_mem->rm_ctxdma_handle != 0) {
+		} else {
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_CTX_DMA_ISO0,
 					commit->primary_mem->rm_ctxdma_handle);
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_OFFSET_ISO0,
 					(u32)(commit->fb_offset >> 8));
-		} else {
-			/* Pre-C9 windows take the surface only through a ContextDma; without
-			 * one the window keeps scanning out the previous surface. */
-			const struct nv_rs_kms_memory *m = commit->primary_mem;
-
-			kms_fail(0, "head %u: flip without ContextDma (vidmem %d, no_scanout %d, pages %d, rm_mem 0x%x, dma 0x%llx): old surface stays",
-				 head, is_vid, m ? m->no_scanout : -1, m ? m->pages != NULL : -1,
-				 m ? m->rm_mem_handle : 0, (unsigned long long)commit->primary_dma_addr);
 		}
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_POINT_IN0, crop_xy);

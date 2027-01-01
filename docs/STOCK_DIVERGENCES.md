@@ -3499,7 +3499,7 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a Turing GPU shows a flash, an underflow or a stuck memory clock change at the moment a screen
   gets its first framebuffer or loses it, and not during ordinary flips.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_kick_window_update`).
-- **Status:** Closed.
+- **Status:** Closed (#5515; emits `NVC57E_SW_SET_MCLK_SWITCH` bookends on Turing surface transitions; not run on hardware).
 
 ### SD-242: sole-GPU `ALLOC_DEVICE` and clientless permission keys fall back to enumeration index when RM `0x00000205` cannot answer
 - **Stock:** in 580.178.04 `nv-modeset-kernel.o_binary` `_nv003166kms` (`nvkms-rm.c` `nvRmAllocDeviceEvo`,
