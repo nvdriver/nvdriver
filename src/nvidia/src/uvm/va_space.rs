@@ -6050,6 +6050,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             // UVM_TOOLS event tracker, notification threshold, event enable/disable, and counters
             // (for Nsight Systems / CUPTI UVM profiling).
+            // Stub (stock divergence SD-252): the tracker is accepted, but no event queue is attached yet,
+            // so no events are delivered. Minor-0 callers keep the success status.
             ioctl::UVM_TOOLS_INIT_EVENT_TRACKER | ioctl::UVM_TOOLS_INIT_EVENT_TRACKER_V2 => {
                 let queue_buf = get64(block, 0);
                 let queue_size = get64(block, 8);

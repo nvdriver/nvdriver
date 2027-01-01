@@ -323,7 +323,7 @@ MOCK_HEADERS: dict[str, str] = {
 
         struct pci_dev { struct device dev; };
         struct class { int dummy; };
-        struct cdev { int added; };
+        struct cdev { int added; struct module *owner; };
         struct kset { int dummy; };
         struct kobject {
             struct kobject *parent;
@@ -352,6 +352,10 @@ MOCK_HEADERS: dict[str, str] = {
             struct address_space *i_mapping;
         };
         struct vm_area_struct;
+        struct poll_table_struct;
+        typedef struct poll_table_struct poll_table;
+        typedef unsigned int __poll_t;
+        #define EPOLLERR 0x008u
         struct file_operations;
         struct file {
             const struct file_operations *f_op;
@@ -366,6 +370,7 @@ MOCK_HEADERS: dict[str, str] = {
             int (*mmap)(struct file *, struct vm_area_struct *);
             long (*unlocked_ioctl)(struct file *, unsigned int, unsigned long);
             long (*compat_ioctl)(struct file *, unsigned int, unsigned long);
+            __poll_t (*poll)(struct file *, poll_table *);
         };
         struct miscdevice {
             int minor;
@@ -830,6 +835,8 @@ MOCK_HEADERS: dict[str, str] = {
         struct device *device_create(const struct class *cls, struct device *parent,
                                      dev_t devt, void *drvdata, const char *fmt, ...);
         void device_unregister(struct device *dev);
+        void cdev_init(struct cdev *p, const struct file_operations *fops);
+        int cdev_add(struct cdev *p, dev_t dev, unsigned int count);
         void cdev_del(struct cdev *p);
         void unregister_chrdev_region(dev_t from, unsigned int count);
         int sysfs_create_link_nowarn(struct kobject *kobj, struct kobject *target, const char *name);
@@ -904,6 +911,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/numa.h": '#include "mock_state.h"\n',
     "linux/pid.h": '#include "mock_state.h"\n',
     "linux/pid_namespace.h": '#include "mock_state.h"\n',
+    "linux/poll.h": '#include "mock_state.h"\n',
     "linux/rcupdate.h": '#include "mock_state.h"\n',
     "linux/pci.h": '#include "mock_state.h"\n',
     "linux/proc_fs.h": '#include "mock_state.h"\n',
@@ -1561,6 +1569,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     void device_unregister(struct device *dev) { (void)dev; }
     void cdev_del(struct cdev *p) { p->added = 0; }
+    void cdev_init(struct cdev *p, const struct file_operations *fops) { (void)p; (void)fops; }
+    int cdev_add(struct cdev *p, dev_t dev, unsigned int count) { (void)dev; (void)count; p->added = 1; return 0; }
     void unregister_chrdev_region(dev_t from, unsigned int count)
     {
         (void)from; (void)count;
