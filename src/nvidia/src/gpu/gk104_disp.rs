@@ -677,9 +677,7 @@ pub fn service_evo_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus>
     for h in 0..EVO_MAX_HEADS {
         if (pending & (1u8 << h)) != 0 {
             let reg = NV_PDISP_DSI_RM_INTR_HEAD_BASE + h * NV_PDISP_HEAD_STRIDE;
-            if let Err(err) = io.write32(reg, PDISP_INTR_HEAD_VBLANK) {
-                return Err(err);
-            }
+            io.write32(reg, PDISP_INTR_HEAD_VBLANK)?;
             acked |= 1u8 << h;
         }
     }

@@ -347,9 +347,7 @@ impl ModesetSteps<'_> {
             if (control.heads & (1 << head)) != 0 {
                 let output =
                     VbiosOutput::find(self.rom, sor, control.protocol).ok_or(OBJECT_NOT_FOUND)?;
-                let entry = output
-                    .script_entry(self.rom, head)
-                    .ok_or(OBJECT_NOT_FOUND)?;
+                let entry = output.script_entry(self.rom, head).ok_or(OBJECT_NOT_FOUND)?;
                 return Ok(Some(Attached {
                     sor,
                     control,
