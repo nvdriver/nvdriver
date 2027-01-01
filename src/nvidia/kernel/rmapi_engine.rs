@@ -4024,13 +4024,14 @@ impl LiveEngine {
 
     /// Turns the PFIFO and PBDMA interrupt sources of a GP100 on, once per activation and with all PMC interrupts
     /// masked. Its boot path does not run the FIFO load that does it on a GV100. Only the interrupt service of a cold
-    /// IRQ owner needs them.
-    fn enable_gp100_pfifo_sources(&mut self) {
+    /// IRQ owner needs them. `false` when the sources could not be turned on: the arm fails, so its
+    /// delayed retry runs again.
+    fn enable_gp100_pfifo_sources(&mut self) -> bool {
         if cfg!(nv_rs_edu_guest)
             || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100))
             || lookup_cold_irq_handle(self.pci).0.is_null()
         {
-            return;
+            return true;
         }
         if self.pfifo_saved {
             // A previous restoration is not confirmed: the saved words still describe the
@@ -4039,14 +4040,18 @@ impl LiveEngine {
             if !self.restore_gp100_pfifo_sources() {
                 // SAFETY: `self.pci` is live while the engine is active.
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
-                return;
+                return false;
             }
         }
         match enable_pfifo_interrupts(&mut PciCheckedIo(self.pci), &mut self.pfifo_intr) {
-            PfifoEnable::Enabled => self.pfifo_saved = true,
+            PfifoEnable::Enabled => {
+                self.pfifo_saved = true;
+                true
+            }
             PfifoEnable::Clean => {
                 // SAFETY: `self.pci` is live while the engine is active.
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+                false
             }
             PfifoEnable::Retained => {
                 // The rollback failed: the saved words are the only record of the original
@@ -4055,6 +4060,7 @@ impl LiveEngine {
                 self.pfifo_saved = true;
                 // SAFETY: `self.pci` is live while the engine is active.
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+                false
             }
         }
     }
@@ -4132,7 +4138,10 @@ impl LiveEngine {
         if !self.mask_all_or_fail_close_cold_owner(core::ptr::null_mut()) {
             return false;
         }
-        self.enable_gp100_pfifo_sources();
+        if !self.enable_gp100_pfifo_sources() {
+            // All PMC interrupts are still masked; the delayed retry arms again.
+            return false;
+        }
         let mut outcome = ServiceOutcome::default();
         let (servicer, mut drained) = self.probe_pgraph_only_servicer(follow_up, false, &mut outcome);
         self.irq_servicer = servicer;
