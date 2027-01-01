@@ -151,13 +151,31 @@ pub fn aux_hpd_plugged(io: &mut impl RegisterIo, port: u8) -> Result<bool, NvSta
     Ok((stat & GK104_AUX_STAT_HPD_PLUGGED) != 0)
 }
 
-/// Releases AUX channel ownership request and transaction-start bits.
+/// Read attempts for the release path. A transient read fault must not leave
+/// ownership bits set, because the next acquire would then see the channel busy.
+const GK104_AUX_RELEASE_ATTEMPTS: usize = 3;
+
+/// Releases AUX channel ownership request and transaction-start bits. The read
+/// is retried up to [`GK104_AUX_RELEASE_ATTEMPTS`] times; the last read error is
+/// returned only when every attempt fails.
 fn aux_release(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
-    let ctl = read32_checked(io, b + GK104_AUX_CTL)?;
-    io.write32(
-        b + GK104_AUX_CTL,
-        ctl & !(GK104_AUX_CTL_OWN_MASK | GK104_AUX_CTL_TRANSACTREQ),
-    )
+    let mut failures = 0usize;
+    loop {
+        match read32_checked(io, b + GK104_AUX_CTL) {
+            Ok(ctl) => {
+                return io.write32(
+                    b + GK104_AUX_CTL,
+                    ctl & !(GK104_AUX_CTL_OWN_MASK | GK104_AUX_CTL_TRANSACTREQ),
+                );
+            }
+            Err(err) => {
+                failures += 1;
+                if failures == GK104_AUX_RELEASE_ATTEMPTS {
+                    return Err(err);
+                }
+            }
+        }
+    }
 }
 
 /// Takes the AUX channel from hardware/firmware (`nouveau` `g94_i2c_aux_init`).
@@ -907,6 +925,8 @@ mod tests {
         ctl_read: u32,
         ctl_reads: usize,
         fail_ctl_read_at: Option<usize>,
+        /// How many consecutive `AUX_CTL` reads fail, starting at `fail_ctl_read_at`.
+        fail_ctl_read_count: usize,
         /// Number of `AUX_CTL` reads after `OWN_REQUEST` before `OWN_REPLY` appears.
         grant_delay_reads: usize,
         grant_pending: usize,
@@ -945,6 +965,7 @@ mod tests {
                 ctl_read: 0,
                 ctl_reads: 0,
                 fail_ctl_read_at: None,
+                fail_ctl_read_count: 1,
                 grant_delay_reads: 0,
                 grant_pending: 0,
                 withhold_grant: false,
@@ -975,8 +996,12 @@ mod tests {
                 x if x == b + GK104_AUX_HYBRID_SPARE => Ok(self.spare),
                 x if x == b + GK104_AUX_CTL => {
                     self.ctl_reads += 1;
-                    if self.fail_ctl_read_at == Some(self.ctl_reads) {
-                        return Err(NvStatus(0x59));
+                    if let Some(first) = self.fail_ctl_read_at {
+                        if self.ctl_reads >= first
+                            && self.ctl_reads < first + self.fail_ctl_read_count
+                        {
+                            return Err(NvStatus(0x59));
+                        }
                     }
                     if self.grant_pending > 0 {
                         self.grant_pending -= 1;
@@ -1224,6 +1249,25 @@ mod tests {
     }
 
     #[test]
+    fn aux_release_retries_a_transient_cleanup_read_fault() {
+        let mut regs = MockGk104Aux::new([0u8; 256]);
+        let mut buf = [0u8; 4];
+        // Reads 1..=4 are idle check, acquire poll, request CTL read and the
+        // TRANSACTREQ poll. Read 5 is the first release read and fails once.
+        regs.fail_ctl_read_at = Some(5);
+        assert!(aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf).is_ok());
+        // The retried release still clears ownership and TRANSACTREQ.
+        assert_eq!(
+            regs.last_ctl_write & (GK104_AUX_CTL_OWN_MASK | GK104_AUX_CTL_TRANSACTREQ),
+            0
+        );
+
+        // The next transfer acquires and completes normally.
+        assert!(aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf).is_ok());
+        assert_eq!(regs.last_ctl_write & GK104_AUX_CTL_OWN_MASK, 0);
+    }
+
+    #[test]
     fn kepler_aux_handles_short_reads_defer_delays_and_edid_errors() {
         let edid = make_test_edid(true);
         let mut regs = MockGk104Aux::new(edid);
@@ -1317,10 +1361,12 @@ mod tests {
         assert!(regs.last_address_only);
         assert_eq!(untouched, [0x5a; 256]);
 
-        // Opening MOT write ACKed whose release fails still sends address-only I2C STOP
-        // (re-acquiring the idle channel first, then releasing it) and preserves the error.
+        // Opening MOT write ACKed whose release fails on every bounded retry still sends
+        // address-only I2C STOP (re-acquiring the idle channel first, then releasing it)
+        // and preserves the error.
         let mut regs = MockGk104Aux::new(edid);
         regs.fail_ctl_read_at = Some(5);
+        regs.fail_ctl_read_count = GK104_AUX_RELEASE_ATTEMPTS;
         let mut untouched = [0x5a; 256];
         assert_eq!(
             aux_read_edid(&mut regs, 1, &mut untouched, |_| {}),
