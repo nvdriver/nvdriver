@@ -19153,6 +19153,9 @@ impl LiveEnginePool {
         engine.pascal_userd_bar1 = None;
         // The removed device's saved instance limit must not be written into a reused slot.
         engine.gp104_dyn_bar1_prev_limit = None;
+        // The saved PFIFO interrupt registers belong to the removed device: the next GP100 in
+        // this slot must save its own instead of restoring these.
+        engine.pfifo_saved = false;
         engine.fault_ring.device_removed();
         engine.free_fault_ring();
         if let Some(mut page) = engine.maxwell_flush.take() {
@@ -43586,9 +43589,12 @@ mod tests {
             engine.gpu_id = slot as u32 + 1;
             engine.removing_pci = mock.pci();
             engine.fault_ring.enabled = true;
+            engine.pfifo_saved = true;
         }
 
         assert_eq!(pool.finish_retire_removed_pci_slot(0, 1, mock.pci()), (true, 1));
+        // A frozen teardown kept the PFIFO snapshot; the removal drops it with the device.
+        assert!(!pool.engines[0].pfifo_saved && pool.engines[1].pfifo_saved);
         assert_eq!(SERVICED_FAULT_RINGS.load(Ordering::Relaxed), 1);
         assert_eq!(FAULT_POLL_STOP_COUNT.with(Cell::get), 0);
         assert_eq!(pool.finish_retire_removed_pci_slot(0, 1, mock.pci()), (false, 0));
