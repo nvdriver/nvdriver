@@ -43671,10 +43671,12 @@ mod tests {
     /// A GP100 with its USERD pool bound in BAR1: `start` binds it in the PRAMIN mock, with a BAR1 of
     /// `aperture` bytes and the internal video memory above a 1 GiB client heap.
     fn gp100_with_userd_bar1(mock: &MockPraminGuard, aperture: u64) -> LiveEngine {
+        // As `with_userd_pool` sets them up: PFIFO on, the USERD base and the BAR1 bus address latch.
         mock.with(|m| {
-            m.plain_regs.insert(0x200, 1 << 8);
             m.bar1_bytes = Some(aperture);
             m.bar1_block = 0;
+            m.plain_regs.extend([(0x200, 1 << 8), (0x8_8014, 0xe000_000c), (0x8_8018, 0x3)]);
+            m.latching_regs.extend([0x2254, 0x12d0]);
         });
         let mut eng = LiveEngine::new();
         (eng.active, eng.gpu_id, eng.pci, eng.arch_mode) =

@@ -1190,9 +1190,9 @@ pub mod mmu_v2_pascal {
         /// `tables`: [`Self::tables_bytes`] of zeroed, 4 KiB-aligned video memory.
         pub const fn new(tables: u64, bytes: u64) -> Option<Self> {
             if bytes == 0
-                || bytes % Self::PAGE_2M != 0
+                || !bytes.is_multiple_of(Self::PAGE_2M)
                 || bytes > Self::MAX_BYTES
-                || tables % Self::TABLE_BYTES != 0
+                || !tables.is_multiple_of(Self::TABLE_BYTES)
                 || tables + Self::tables_bytes(bytes) > 1 << 37
             {
                 return None;
@@ -3675,7 +3675,7 @@ mod tests {
         let window = Window::new(tables, bytes).unwrap();
         assert_eq!(window.table_count(), 31);
         assert_eq!(window.limit(), 16 * GIB - 1);
-        assert!(Window::VA >= Span::VA + 512 * Span::PAGE);
+        const { assert!(Window::VA >= Span::VA + 512 * Span::PAGE) };
         assert_eq!(walk_va(Window::VA).unwrap().pde1, 1);
         assert_eq!(walk_va(window.limit()).unwrap().pde1, 31);
         assert_eq!(window.pde1(0), Some((8, ((tables >> 12) << 8) | 2)));
