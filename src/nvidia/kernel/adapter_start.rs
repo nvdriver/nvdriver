@@ -1971,8 +1971,8 @@ impl<'a> StageOwner<'a> {
         // record is present. The restore is noted under `NOTE_RESTORE` and
         // never fails the open: the provider is opt-in and diagnostic, so a
         // baseline that cannot be restored is carried by the note, not by the
-        // open's result (stock divergence SD-5201e: stock has no teardown
-        // restore of the OBJBUS clock-gating tables).
+        // open's result (stock divergence SD-5201e: whether stock's teardown
+        // restores the OBJBUS clock-gating tables is unverified).
         #[cfg(not(nv_rs_edu_guest))]
         {
             if let Some(saved) = self.gv100_objbus_saved.take() {
