@@ -80,6 +80,13 @@ pub(crate) struct Chip {
     fifo: bool,
 }
 
+impl Chip {
+    /// Whether the module parameter turns the events of this chip on.
+    pub(crate) fn events_on(&self) -> bool {
+        (self.enabled)()
+    }
+}
+
 static GP100: Chip = Chip {
     // SAFETY: reads a module parameter.
     enabled: || unsafe { nv_rs_gp100_events() } & 1 != 0,
