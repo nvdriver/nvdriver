@@ -3489,16 +3489,17 @@ Existing entries keep their original numbers.
   `nvkms-evo3.c:2950-2968`, 620.85.02 `:2895-2913`) then sends the software method `NVC57E_SW_SET_MCLK_SWITCH`
   (0x02b4, `clc57esw.h`) with FALSE before that window's UPDATE and with TRUE after it. The comment there says that this
   tells RM to apply a workaround for hardware bug 2193096. The Volta, Ampere and later versions of the hook are empty.
-- **nvdriver:** sends the UPDATE alone in both directions: the window-off of a head that loses its primary framebuffer
-  or is detached, and the first flip after it or after a modeset.
-- **Why:** not implemented yet. The method is handled by RM, not by the display engine, and nobody has checked here
-  what RM does with it.
-- **Stock's likely reason:** the source names only the bug number. Guess, from the method's name: a memory clock switch
-  while a window starts or stops fetching can underflow the display or hang the switch.
+- **nvdriver:** `kms_hw_kick_window_update` now sends `NVC57E_SW_SET_MCLK_SWITCH` (`0x02b4`) with `0` (`FALSE`)
+  before `NVDISP_WIN_UPDATE` and `1` (`TRUE`) after it on Turing (`window_channel_class == 0xc57eU`) whenever a window
+  transitions between no surface and an active surface (including a first window-off detach from a possibly
+  firmware-lit surface), and leaves other generations unchanged.
+- **Why:** closed to match stock 580.178.04 / 620.85.02 Turing display behaviour (not yet re-verified on physical Turing silicon).
+- **Stock's likely reason:** the source names only hardware bug 2193096. Guess, from the method's name: a memory clock
+  switch while a window starts or stops fetching can underflow the display or hang the switch.
 - **Suspect it when:** a Turing GPU shows a flash, an underflow or a stuck memory clock change at the moment a screen
   gets its first framebuffer or loses it, and not during ordinary flips.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_kick_window_update`).
-- **Status:** open.
+- **Status:** Closed.
 
 ### SD-242: sole-GPU `ALLOC_DEVICE` and clientless permission keys fall back to enumeration index when RM `0x00000205` cannot answer
 - **Stock:** in 580.178.04 `nv-modeset-kernel.o_binary` `_nv003166kms` (`nvkms-rm.c` `nvRmAllocDeviceEvo`,

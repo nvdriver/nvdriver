@@ -724,6 +724,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_SET_POINT_IN0       0x0290U /* NVC37E..NVCC7E_SET_POINT_IN(0): (y << 16) | x */
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0298U
 #define NVDISP_WIN_SET_SIZE_OUT        0x02a4U
+/* Turing (NVC57E) SW method for HW bug 2193096 (580.178.04 clc57esw.h / nvkms-evo3.c). */
+#define NVC57E_SW_SET_MCLK_SWITCH      0x02b4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
 /* NVC37E/NVC67E/NVC97E_SET_PRESENT_CONTROL (0x0308):
  * bits [3:0] = MIN_PRESENT_INTERVAL, bits [6:4] = BEGIN_MODE (0=NON_TEARING, 1=IMMEDIATE). */
@@ -734,9 +736,10 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 /* A window channel's 4 KiB user area is 2 KiB of assembly state (what was pushed), then 2 KiB of armed
  * state (what the display uses): 580.178.04 kern_disp_0300.c:233-236. */
 #define NVDISP_WIN_ARMED               0x0800U
-/* Window ring space that a commit reserves. A window-off before a detach reserves the same: a detach in the middle of
- * a modeset must not use up the space of the flip that follows it. */
-#define NVDISP_WIN_COMMIT_BYTES        128U
+/* Window ring space that a commit reserves (including 16 B for Turing SW_SET_MCLK_SWITCH bookends).
+ * A window-off before a detach reserves the same: a detach in the middle of a modeset must not use
+ * up the space of the flip that follows it. */
+#define NVDISP_WIN_COMMIT_BYTES        144U
 
 /* Standard DRM fourcc codes (inline so nvidia_rs_modeset.ko has zero DRM dependency). */
 #define NV_FOURCC(a, b, c, d) \
@@ -1062,6 +1065,7 @@ struct nv_rs_kms_head_state {
 	/* The last window update sent turned the window off. False = it may hold a surface, also one from
 	 * before this driver. */
 	bool hw_win_off;
+	bool hw_win_has_surface; /* true once this driver has sent a non-NULL surface flip without a later window-off */
 	bool hw_win_off_unconfirmed; /* sent, but not seen to take effect: the window may still show the old surface */
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
@@ -6210,12 +6214,21 @@ static void kms_hw_push_window_off(struct nv_rs_kms_device *dev, u32 head)
 static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head, void __iomem *win_ctrl, bool win_off)
 {
 	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+	/* Turing (NVC57D/NVC57E) HW bug 2193096 (580.178.04 nvkms-evo3.c EvoFlipTransitionWARC5 /
+	 * UpdateWindowC3, clc57esw.h): bookend UPDATE with NVC57E_SW_SET_MCLK_SWITCH FALSE -> TRUE
+	 * whenever a window transitions between NULL and non-NULL surface. */
+	bool transition_war = dev->caps.window_channel_class == 0xc57eU &&
+			      (win_off ? !hs->hw_win_off : !hs->hw_win_has_surface);
 
-	/* stock divergence SD-51: no SW_SET_MCLK_SWITCH around the UPDATE when a surface comes or goes. */
+	if (transition_war)
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVC57E_SW_SET_MCLK_SWITCH, 0x0U);
 	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_UPDATE, 0x1U);
+	if (transition_war)
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVC57E_SW_SET_MCLK_SWITCH, 0x1U);
 	nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
 	/* Set when sent, not when latched: after a timed out wait the methods are still in the ring. */
 	hs->hw_win_off = win_off;
+	hs->hw_win_has_surface = !win_off;
 	hs->hw_win_off_unconfirmed = win_off;
 }
 
