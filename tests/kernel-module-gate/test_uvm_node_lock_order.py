@@ -4228,7 +4228,7 @@ int main(void) {{
         default_harness = (
             fi_harness.replace("#define NV_RS_GPL_MM_REF\n", '#define KBUILD_MODNAME "nvidia_rs"\n', 1)
             .replace("static void mm_references(void) {", default_mm_check + "static void mm_references(void) {", 1)
-            .replace("    mm_references();\n    return 0;", "    default_mm_references();\n    return 0;", 1)
+            .replace("int main(void) {\n", "int main(void) {\n    default_mm_references();\n    return 0;\n", 1)
         )
         run_c_harness("ioctl_fi_default", default_harness, extra_cflags=("-Wno-unused-function",))
 
