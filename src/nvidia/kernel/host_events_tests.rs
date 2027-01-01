@@ -1265,5 +1265,148 @@ fn valid_stall_survives_a_faulted_nonstall_word() {
         Some(1 << 10),
         "the still-pending stall bit goes through the mask-and-recheck path"
     );
-    assert_eq!(fault_written(0x160), None, "the stall bit is still pending, so nothing clears it");
+    assert_eq!(
+        fault_written(0x160),
+        None,
+        "the stall bit is still pending, so nothing clears it"
+    );
+}
+
+/// The ordinary arm takes the top half's exclusion (`owner->top_lock`) across the mask snapshot
+/// and the enable write, so a stall top half quarantining a pending source in between cannot be
+/// re-enabled from the stale snapshot. The interleaving is injected at the arm's MSI re-arm
+/// write, which falls between the two: the top half runs under the same lock the adapter's hard
+/// IRQ holds around `ops.top`. With the exclusion it waits for the window and quarantines after
+/// it, and the source is never left enabled while quarantined; without it the top half runs
+/// inside the window and the arm enables a stuck source it reports success for.
+#[test]
+fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
+    const PGRAPH: u32 = 1 << 12;
+    /// The modelled hardware enable word: `PMC_INTR_EN_SET_NONSTALL` sets its bits,
+    /// `PMC_INTR_EN_CLEAR_NONSTALL` clears them.
+    static HW_EN: AtomicU32 = AtomicU32::new(0);
+    static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+    static QUARANTINE_DONE: AtomicBool = AtomicBool::new(false);
+    static QUARANTINED_IN_WINDOW: AtomicBool = AtomicBool::new(false);
+    static WINDOW_SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" {
+        fn fixture_irq_regs(
+            model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+        );
+    }
+    unsafe extern "C" fn regs(_: *mut c_void, off: u64, v: *mut u32, write: bool) -> i32 {
+        if write {
+            // SAFETY: the fixture supplies the register value for each write.
+            let val = unsafe { *v };
+            match off as u32 {
+                PMC_INTR_EN_SET_NONSTALL => {
+                    HW_EN.fetch_or(val, Ordering::AcqRel);
+                }
+                PMC_INTR_EN_CLEAR_NONSTALL => {
+                    HW_EN.fetch_and(!val, Ordering::AcqRel);
+                }
+                MSI_REARM => {
+                    // The arm's re-arm write falls between the mask snapshot and the enable
+                    // write: the window the top half must be excluded from. Open it here and
+                    // wait for the top half's quarantine; the arm's exclusion, if it takes the
+                    // lock, keeps the top half out until the window closes.
+                    if !WINDOW_SIGNALLED.swap(true, Ordering::AcqRel) {
+                        WINDOW_OPEN.store(true, Ordering::Release);
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_millis(500);
+                        while !QUARANTINE_DONE.load(Ordering::Acquire)
+                            && std::time::Instant::now() < deadline
+                        {
+                            core::hint::spin_loop();
+                        }
+                        QUARANTINED_IN_WINDOW.store(
+                            QUARANTINE_DONE.load(Ordering::Acquire),
+                            Ordering::Release,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            return 0;
+        }
+        // SAFETY: the fixture passes a valid output word.
+        let out = unsafe { &mut *v };
+        *out = match off as u32 {
+            PMC_INTR_NONSTALL => PGRAPH,
+            // A GR leaf status the top half cannot acknowledge: it quarantines the source.
+            0x40_0120 => u32::MAX,
+            _ => 0,
+        };
+        0
+    }
+
+    let (owner, pci) = (0x7b00usize as *mut c_void, 0x7c00usize as *mut c_void);
+    // SAFETY: a static register model, removed by the guard below.
+    unsafe { fixture_irq_regs(Some(regs)) };
+    let e = top_slot(owner as usize, pci as usize, PGRAPH, 12, u32::MAX);
+    /// Closes the owner of the slot and removes the register model on drop.
+    struct ArmGuard(*mut c_void);
+    impl Drop for ArmGuard {
+        fn drop(&mut self) {
+            owner_closed(self.0);
+            // SAFETY: reverses the `fixture_irq_regs(Some(regs))` of the test.
+            unsafe { fixture_irq_regs(None) };
+        }
+    }
+    let _guard = ArmGuard(owner);
+    HW_EN.store(0, Ordering::Release);
+
+    let rc = std::thread::scope(|scope| {
+        let e_addr = e as usize;
+        scope.spawn(move || {
+            // The stall top half, as the adapter runs it: under the owner's `top_lock`. Wait
+            // for the arm's window to open, then quarantine the pending GR source.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !WINDOW_OPEN.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                core::hint::spin_loop();
+            }
+            // SAFETY: the slot belongs to this test until both threads join; `top` runs under
+            // the owner's `top_lock`, the exclusion the arm's window holds, and only atomics of
+            // the slot are touched.
+            let e_ptr = e_addr as *mut HostEvents;
+            let e = unsafe { &*e_ptr };
+            let flags = unsafe { nv_rs_irq_top_lock(e.owner) };
+            let _handled = unsafe { top(e_ptr.cast(), 0) };
+            unsafe { nv_rs_irq_top_unlock(e.owner, flags) };
+            QUARANTINE_DONE.store(true, Ordering::Release);
+        });
+        // SAFETY: the slot belongs to this test; the arm runs while the top half waits for the
+        // window or for the exclusion the arm holds.
+        unsafe { unmask_mode(e.cast(), true) }
+    });
+
+    let (hw_en, stuck, mask, on) = {
+        // SAFETY: the slot belongs to this test until the guard drops.
+        let e = unsafe { &*e };
+        (
+            HW_EN.load(Ordering::Acquire),
+            e.stuck.load(Ordering::Acquire),
+            e.mask.load(Ordering::Acquire),
+            e.on.load(Ordering::Acquire),
+        )
+    };
+    assert_eq!(rc, 0, "the arm reports success");
+    assert!(
+        !QUARANTINED_IN_WINDOW.load(Ordering::Acquire),
+        "the stall top half must wait for the arm's enable window: the arm did not hold \
+         `owner->top_lock` across the mask snapshot and the enable write"
+    );
+    assert!(
+        QUARANTINE_DONE.load(Ordering::Acquire),
+        "the injected quarantine ran after the window, so the assertions below cover it"
+    );
+    assert_eq!(
+        hw_en & stuck,
+        0,
+        "a quarantined source is not left enabled: the top half's clear write masks it"
+    );
+    assert_ne!(stuck & PGRAPH, 0, "the quarantine took the GR source");
+    assert_eq!(mask & PGRAPH, 0, "the GR source is out of the mask");
+    assert!(on, "the arm left the non-stall events on");
 }
