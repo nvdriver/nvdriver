@@ -7071,6 +7071,18 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/uvm/channel.rs` (`get_channel_resource_ptes`, stock divergence SD-1818b).
 - **Status:** open.
 
+## GP106 Stage 1 ACR
+
+### SD-2774: GP106 Stage 1 allows a 3-client WPR1 fallback (`SEC2`, `FECS`, `GPCCS`) without PMU when only standalone SEC2 fallback firmware is staged
+
+- **Stock:** 580.178.04 `gp106_wpr` (`_nv016967rm` / `wpr_blob` 4-client layout) composes a 4-client WPR1 (`PMU`, `SEC2`, `FECS`, `GPCCS`) with PMU non-lazy (`falcon_3a2 = false`) and SEC2 lazy (`falcon_3a2 = true`).
+- **nvdriver:** when `gp104-runtime.fw` carries the PMU client, `compose_with_sec2` composes the exact 4-client WPR1 (`PMU`, `SEC2`, `FECS`, `GPCCS`) with `pmu_policy.falcon_3a2 = false` and `sec2_policy.falcon_3a2 = true`. When `gp104-runtime.fw` is absent or omits the PMU client but standalone `nvidia/gp106/sec2/{desc-1,image-1,sig-1}.bin` and `ucode_load.bin` / `ucode_unload.bin` are staged, `compose_with_sec2` allows a 3-client fallback (`SEC2`, `FECS`, `GPCCS`) with `pmu_client = None`, flipping `sec2_policy.falcon_3a2 = false` so HS ACR boots SEC2 directly while leaving PMU outside WPR1 (`gp106_pmu_ls_ready = false`, so `adapter_start.rs` still executes stock's `pmu_pri_reset`).
+- **Why:** allows GP106 systems that only have upstream `linux-firmware` standalone SEC2/GR/ACR blobs (without an extracted 580 `gp104-runtime.fw` pack) to authenticate GR (`FECS`/`GPCCS`) and SEC2 into LS mode without blocking on PMU extraction.
+- **Stock's likely reason:** Guess: stock ships all four client images inside its own RM binary and never runs without the PMU client.
+- **Suspect it when:** GP106 Stage 1 succeeds with `has_pmu = false` (`gp106_pmu_ls_ready = false`), `SEC2` exits HS directly into LS mode (`falcon_3a2 = false`), and `PMU` remains non-LS and undergoes `pmu_pri_reset`.
+- **Code:** `src/nvidia/kernel/gp106_acr_boot.rs` (`compose_with_sec2`, comment `stock divergence SD-2774`).
+- **Status:** open.
+
 ## NVDEC, SEC2, and Falcon
 
 ### SD-5318: `start_ls_falcon_outcome` reads `FALCON_DMACTL` before clearing `IRQMCLR`/`MAILBOX0` and classifies PRI/bus-loss reads
@@ -7117,14 +7129,17 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/acr_load.rs` (`write_region_image`, `prepare_image`, `mc_gate`, `launch`, comment `stock divergence SD-5331`), `src/nvidia/src/gpu/acr_unload.rs` (`launch_inner`, `unlock`).
 - **Status:** open.
 
-## GP106 Stage 1 ACR
+## Kepler GK104 offline PFIFO / RAMFC helpers
 
-### SD-2774: GP106 Stage 1 allows a 3-client WPR1 fallback (`SEC2`, `FECS`, `GPCCS`) without PMU when only standalone SEC2 fallback firmware is staged
+### SD-5358: `gk104_fifo::translate_ramfc_write` clears only `0xac` bit 17, omits `nouveau`'s extra `0xb8` write, and forces `0xe4` unprivileged
 
-- **Stock:** 580.178.04 `gp106_wpr` (`_nv016967rm` / `wpr_blob` 4-client layout) composes a 4-client WPR1 (`PMU`, `SEC2`, `FECS`, `GPCCS`) with PMU non-lazy (`falcon_3a2 = false`) and SEC2 lazy (`falcon_3a2 = true`).
-- **nvdriver:** when `gp104-runtime.fw` carries the PMU client, `compose_with_sec2` composes the exact 4-client WPR1 (`PMU`, `SEC2`, `FECS`, `GPCCS`) with `pmu_policy.falcon_3a2 = false` and `sec2_policy.falcon_3a2 = true`. When `gp104-runtime.fw` is absent or omits the PMU client but standalone `nvidia/gp106/sec2/{desc-1,image-1,sig-1}.bin` and `ucode_load.bin` / `ucode_unload.bin` are staged, `compose_with_sec2` allows a 3-client fallback (`SEC2`, `FECS`, `GPCCS`) with `pmu_client = None`, flipping `sec2_policy.falcon_3a2 = false` so HS ACR boots SEC2 directly while leaving PMU outside WPR1 (`gp106_pmu_ls_ready = false`, so `adapter_start.rs` still executes stock's `pmu_pri_reset`).
-- **Why:** allows GP106 systems that only have upstream `linux-firmware` standalone SEC2/GR/ACR blobs (without an extracted 580 `gp104-runtime.fw` pack) to authenticate GR (`FECS`/`GPCCS`) and SEC2 into LS mode without blocking on PMU extraction.
-- **Stock's likely reason:** Guess: stock ships all four client images inside its own RM binary and never runs without the PMU client.
-- **Suspect it when:** GP106 Stage 1 succeeds with `has_pmu = false` (`gp106_pmu_ls_ready = false`), `SEC2` exits HS directly into LS mode (`falcon_3a2 = false`), and `PMU` remains non-LS and undergoes `pmu_pri_reset`.
-- **Code:** `src/nvidia/kernel/gp106_acr_boot.rs` (`compose_with_sec2`, comment `stock divergence SD-2774`).
+- **Stock:** Unverified in full for all GK104 channel types here. The existing 470.256.02-derived offline builder in `src/nvidia/src/fifo/kepler_ramfc.rs` (tested on GK107 copy-engine channels) does not store `0xac` or `0xb8` (leaving both `0`), whereas MIT-licensed `nouveau` (`nvkm/engine/fifo/gk104.c`) writes `0xac = 0x1f` and `0xb8 = 0xf800_0000`. At offset `0xe4`, both `nouveau` and `kepler_ramfc.rs` encode `0x20` (`privileged << 5`) for privileged channels and `0` for unprivileged channels.
+- **nvdriver:** `gk104_fifo::translate_ramfc_write` (offline and uncalled today):
+  - At `0xac`: clears only bit 17 (`val & !0x0002_0000`, Volta's `0x20000` bit) and preserves all other bits instead of writing `nouveau`'s `0x1f` (unverified departure from `nouveau` for general GK104 channels until closed-driver REA covers them). This matches the zero left by the `kepler_ramfc` builder only when the input has no other bits set.
+  - At `0x94`: emits `extra: Some((0x9c, 0x0000_0100))` and omits `nouveau`'s `0xb8 = 0xf800_0000` write (unverified departure from `nouveau` for general GK104 channels until closed-driver REA covers them).
+  - At `0xe4`: **intentional privilege policy** — always forces `0` (unprivileged) rather than propagating `0x20`, so root-launched user CUDA channels never receive hardware privilege. This policy choice is deliberate and does not depend on further REA.
+- **Why:** Avoids carrying `nouveau`-only `0xac`/`0xb8` writes that conflict with `fifo::kepler_ramfc`'s current 470-derived builder, and enforces least-privilege channel setup at `0xe4`.
+- **Stock's likely reason:** Guess: `nouveau` initializes `0xac` and `0xb8` for its channel engine setup, and stock `470.256.02` sets `0xe4 = 0x20` only for privileged kernel channels (`kepler_ramfc.rs` models the `privileged` bit as a boolean without establishing a kernel-only restriction).
+- **Suspect it when:** A GK104 graphics/compute channel faults or mis-schedules after `translate_ramfc_write` is wired in and expects non-zero RAMFC `0xac` or `0xb8`, or when a kernel-internal privileged channel genuinely requires `0xe4 = 0x20`.
+- **Code:** `src/nvidia/src/gpu/gk104_fifo.rs` (`translate_ramfc_write`, comment `stock divergence SD-5358`).
 - **Status:** open.
