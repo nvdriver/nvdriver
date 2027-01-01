@@ -7804,6 +7804,208 @@ mod pm_verify_tests {
 
     const PCIE_16GB: u16 = 0x15f8;
 
+    /// The four clock requests of a GP100 (GPC, LTC, XBAR, SYS), as `gp100_open_loop` has them.
+    const CLOCK_REQUESTS: [u64; 4] = [0x13_2a58, 0x13_6258, 0x13_6458, 0x13_6e58];
+    /// Where the VBIOS of a Tesla P100 PCIe 16 GB leaves them: core clock NDIV 32, 405 MHz.
+    const VBIOS_CLOCKS: [u32; 4] = [0x0020_020c, 0x0020_03cc, 0x0020_03cc, 0x0020_041c];
+    /// The same at core NDIV 80 (1012.5 MHz), the others at 97, 99 and 90 % of it.
+    const RAISED_CLOCKS: [u32; 4] = [0x0020_050c, 0x0020_04dc, 0x0020_04fc, 0x0020_048c];
+    const RAISED: &str = "gp100_clock: raised at the voltage of the VBIOS, the core clock in steps of 12.656 MHz: 80";
+    const BACK: &str = "gp100_clock: back at the clocks of the VBIOS, the core clock in steps of 12.656 MHz: 32";
+    const NOT_AS_EXPECTED: &str = "gp100_clock: a clock is not as expected";
+
+    fn set_clock_words(words: [u32; 4]) {
+        for (request, word) in CLOCK_REQUESTS.into_iter().zip(words) {
+            // SAFETY: the fixture owns this register map.
+            unsafe { fixture_mmio_set(request, word) };
+        }
+    }
+
+    fn clock_words() -> [u32; 4] {
+        // SAFETY: the fixture owns this register map.
+        CLOCK_REQUESTS.map(|request| unsafe { fixture_mmio_get(request) })
+    }
+
+    /// The die sensor `0x20460` at whole degrees `celsius`, or no reading for `None`.
+    fn set_celsius(celsius: Option<u32>) {
+        let word = celsius.map_or(0, |celsius| 0x2000_0000 | celsius << 8);
+        // SAFETY: the fixture owns this register map.
+        unsafe { fixture_mmio_set(0x2_0460, word) };
+    }
+
+    /// `test` with a running signed engine on a P100 at its VBIOS clocks and 40 °C, whose clocks
+    /// `start` has raised with `gp100_gpc_ndiv=80`, and the lease.
+    fn with_raised_clocks<T>(
+        test: impl FnOnce(&gpu::GpuLease, crate::gp100_signed_gr::SignedGr) -> T,
+    ) -> T {
+        use crate::gp100_signed_gr::tests::{clock_ndiv, log_lines, raise, with_gpc_ndiv, Files};
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, PCIE_16GB);
+        set_clock_words(VBIOS_CLOCKS);
+        set_celsius(Some(40));
+        let lease = gpu.lease();
+        Files::good().with_running(|mut gr| {
+            // SAFETY: process context, and no other guard of this card is held.
+            let mut guard = unsafe { lease.lock_register_io() }.unwrap();
+            let writes = gpu.writes();
+            assert!(!raise(&mut gr, &mut guard), "raised with gp100_gpc_ndiv=0");
+            assert_eq!((gpu.writes(), clock_words()), (writes, VBIOS_CLOCKS));
+            log_lines();
+            assert!(with_gpc_ndiv(80, || raise(&mut gr, &mut guard)));
+            drop(guard);
+            assert_eq!((clock_words(), clock_ndiv(&mut gr)), (RAISED_CLOCKS, Some(80)));
+            assert!(log_lines().contains(RAISED));
+            test(&lease, gr)
+        })
+    }
+
+    /// The 200 ms check of the runtime worker.
+    fn check_in_use(lease: &gpu::GpuLease, gr: &mut crate::gp100_signed_gr::SignedGr) {
+        // SAFETY: process context, and the test holds no register guard.
+        unsafe { crate::gp100_signed_gr::check_in_use(lease, gr) };
+    }
+
+    /// The start raises the core clock to NDIV 80 (default `gp100_gpc_ndiv=0` leaves it); a check
+    /// that changes nothing writes and logs nothing; 80 °C goes back to the VBIOS's clocks, 75 °C
+    /// stays there, 70 °C raises them again; the release, which every stop of the runtime goes
+    /// through, puts the VBIOS's words back.
+    #[test]
+    fn the_p100_core_clock_follows_the_temperature_and_is_put_back_at_the_release() {
+        use crate::gp100_signed_gr::tests::log_lines;
+        with_raised_clocks(|lease, mut gr| {
+            check_in_use(lease, &mut gr);
+            assert_eq!((clock_words(), log_lines()), (RAISED_CLOCKS, String::new()));
+            for (celsius, words) in [
+                (80, VBIOS_CLOCKS),
+                (75, VBIOS_CLOCKS),
+                (70, RAISED_CLOCKS),
+                (79, RAISED_CLOCKS),
+            ] {
+                set_celsius(Some(celsius));
+                check_in_use(lease, &mut gr);
+                assert_eq!(clock_words(), words, "{celsius} C");
+            }
+            assert!(log_lines().contains("gp100_clock: lowered, the chip is hot"));
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+            assert!(log_lines().contains(BACK));
+        });
+    }
+
+    /// A sensor without a reading counts as hot: the clocks go back to the VBIOS's and stay there
+    /// until a cool reading.
+    #[test]
+    fn a_p100_core_clock_without_a_temperature_goes_back_to_the_vbios_clocks() {
+        with_raised_clocks(|lease, mut gr| {
+            for (celsius, words) in [
+                (None, VBIOS_CLOCKS),
+                (Some(75), VBIOS_CLOCKS),
+                (Some(60), RAISED_CLOCKS),
+            ] {
+                set_celsius(celsius);
+                check_in_use(lease, &mut gr);
+                assert_eq!(clock_words(), words, "{celsius:?}");
+            }
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+        });
+    }
+
+    /// A failed voltage check puts the VBIOS's clocks back at once, and no later check raises
+    /// them again, however cool the chip is.
+    #[test]
+    fn a_voltage_in_doubt_puts_the_vbios_clocks_back_for_good() {
+        use crate::gp100_signed_gr::tests::{clock_ndiv, log_lines, lower};
+        with_raised_clocks(|lease, mut gr| {
+            // SAFETY: process context, and no other guard of this card is held.
+            let mut guard = unsafe { lease.lock_register_io() }.unwrap();
+            assert_eq!(lower(&mut gr, &mut guard), Ok(()));
+            drop(guard);
+            assert_eq!((clock_words(), clock_ndiv(&mut gr)), (VBIOS_CLOCKS, None));
+            assert!(log_lines().contains(BACK));
+            check_in_use(lease, &mut gr);
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+        });
+    }
+
+    /// A clock that somebody else moved, or that an earlier driver left raised, is not taken for
+    /// the VBIOS's: nothing is written, at the start, in the checks or at the release.
+    #[test]
+    fn a_p100_core_clock_is_not_raised_over_a_word_of_somebody_else() {
+        use crate::gp100_signed_gr::tests::{log_lines, raise, with_gpc_ndiv, Files};
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, PCIE_16GB);
+        let left = [VBIOS_CLOCKS[0], RAISED_CLOCKS[1], VBIOS_CLOCKS[2], VBIOS_CLOCKS[3]];
+        set_clock_words(left);
+        set_celsius(Some(40));
+        let lease = gpu.lease();
+        Files::good().with_running(|mut gr| {
+            // SAFETY: process context, and no other guard of this card is held.
+            let mut guard = unsafe { lease.lock_register_io() }.unwrap();
+            log_lines();
+            let writes = gpu.writes();
+            assert!(!with_gpc_ndiv(80, || raise(&mut gr, &mut guard)));
+            drop(guard);
+            assert!(log_lines().contains(NOT_AS_EXPECTED));
+            check_in_use(&lease, &mut gr);
+            assert_eq!(super::retire_signed_gr(&lease, Some(gr)), Ok(()));
+            assert_eq!((gpu.writes(), clock_words()), (writes, left));
+        });
+    }
+
+    /// A word of somebody else that turns up while the clocks are raised stays. The clocks of this
+    /// driver go back around it, core clock first, the error is logged once though the restore is
+    /// tried at every check, the clocks are not raised again, and the release reports the error.
+    #[test]
+    fn a_word_of_somebody_else_stays_and_the_release_reports_it() {
+        use crate::gp100_signed_gr::tests::log_lines;
+        with_raised_clocks(|lease, mut gr| {
+            let stranger = 0x0020_0999;
+            // SAFETY: the fixture owns this register map.
+            unsafe { fixture_mmio_set(CLOCK_REQUESTS[3], stranger) };
+            set_celsius(Some(85));
+            check_in_use(lease, &mut gr);
+            let around = [VBIOS_CLOCKS[0], VBIOS_CLOCKS[1], VBIOS_CLOCKS[2], stranger];
+            assert_eq!(clock_words(), around);
+            assert_eq!(log_lines().matches(NOT_AS_EXPECTED).count(), 1);
+            set_celsius(Some(40));
+            check_in_use(lease, &mut gr);
+            assert_eq!((clock_words(), log_lines()), (around, String::new()));
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Err(-5));
+            assert_eq!(clock_words(), around);
+            assert!(log_lines().contains(NOT_AS_EXPECTED));
+        });
+    }
+
+    /// The start raises the clocks once the signed start has worked, and the runtime that then does
+    /// not come up (the fixture has no RM node) puts them back with the region.
+    #[test]
+    fn a_start_that_raised_the_clocks_puts_them_back_when_the_runtime_does_not_come_up() {
+        use crate::gp100_signed_gr::tests::{log_lines, with_gpc_ndiv, with_working_start, Files};
+        let files = Files::good();
+        log_lines();
+        let words = core::cell::Cell::new([0; 4]);
+        let open = || {
+            files.installed(|| {
+                with_gpc_ndiv(80, || {
+                    with_gp100(PCIE_16GB, |gpu| {
+                        set_clock_words(VBIOS_CLOCKS);
+                        set_celsius(Some(40));
+                        let started = start_inner(gpu);
+                        words.set(clock_words());
+                        started
+                    })
+                    .0
+                })
+            })
+        };
+        let (started, retired) = with_working_start(open);
+        assert_eq!((started, words.get(), retired), (Err(-19), VBIOS_CLOCKS, 1));
+        let log = log_lines();
+        assert!([RAISED, BACK].iter().all(|line| log.contains(line)), "{log}");
+    }
+
     /// With `gp100_signed_gr=1` a missing file ends the start before its first register write; only
     /// `boot_maxwell_pascal_pre_gsp` has written the flush page by then, and it takes that back. On
     /// another board the start is the one of the parameter's value 0.

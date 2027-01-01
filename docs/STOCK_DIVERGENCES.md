@@ -441,7 +441,7 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more
   task.
 - **Suspect it when:** with `gp100_signed_gr=1` a CUDA context is not created, an open fails with a `gp100_signed_gr:`
-  line in the kernel log or no board power is shown; a P100 is slower than with the stock driver (SD-GP100CLK);
+  line in the kernel log or no board power is shown; a P100 is slower than with the stock driver (SD-5484);
   `NV_PMC_ENABLE` bit 13 is off while graphics still runs; the bring-up notes have `4c47037c` (a voltage word changed),
   `4c47037d` (one did not read) or a nonzero `4c470360` (a step of the teardown failed; bit 3 means that the region is
   still protected and the stock driver cannot start the card).
@@ -453,29 +453,37 @@ Existing entries keep their original numbers.
   the session no GP100 (a voltage word changed) or this one (any other mark, or a register or the region that could not
   be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`).
 
-### SD-GP100CLK: the clocks of a GP100 run open loop, at the voltage of the VBIOS
+### SD-5484: the clocks of a GP100 run open loop from the driver's 200 ms check, and stay up while the card is idle
 
-- **Stock:** 580.178.04 moves the clocks with requests to the PMU, and the voltage with them. On a Tesla P100 PCIe 16 GB
+- **Stock:** 580.178.04 leaves clocks, voltage and the thermal policy to the PMU's firmware. On a Tesla P100 PCIe 16 GB
   under load the four multipliers were 105, 101, 103 and 94 (core, L2 cache, crossbar, system; one step is 12.65625
   MHz, so the core ran at 1328.9 MHz) and both voltage regulators stood at 825 mV, on a second card at 806.25 mV [O].
-- **nvdriver:** with `gp100_signed_gr=1` the CPU writes the multipliers of the four `SW_FREQ_REQ` registers, which the
-  VBIOS leaves in the fixed mode at 32, 60, 60 and 65. The core clock goes to 80 (1012.5 MHz, `gp100_gpc_ndiv`) four
-  steps at a time; the others follow at 97, 99 and 90 % and never go below the VBIOS's multiplier. They rise before the
-  core clock and fall after it. Each request is read before and after it is written, and a word that is not as expected
-  ends the move and puts the VBIOS's words back. Neither voltage regulator is written, so the check of SD-262 stays as
-  it is. Every 200 ms the temperature of the chip is read: from 80 °C, or without a reading, the clocks go back to the
-  VBIOS's until it is at 70 °C. The clocks also go back before the card is released. A card whose core clock is not the
-  slowest of the four when it opens is left alone.
-- **Why:** no clock request to this PMU firmware is known to be safe (SD-262), and at the VBIOS's clocks a P100 is three
-  times slower than it can be. The limit is a clock at which stock needs no more voltage than the VBIOS sets: in 97
-  points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value only above
-  multiplier 85.
-- **Stock's likely reason:** a closed loop can use the lowest voltage for each clock, and all of the card's power.
+  An idle card drops to P8.
+- **nvdriver:** with `gp100_signed_gr=1` and `gp100_gpc_ndiv=80` (default `0`, off) `gp100_signed_gr::start` moves the
+  four `SW_FREQ_REQ` multipliers with `gp100_open_loop` (SD-5140) once FECS and GPCCS run: the core to 80 (1012.5
+  MHz), the others at 97, 99 and 90 %. Neither voltage regulator is written, so the check of SD-262 stays as it is. The
+  runtime worker's check every 200 ms, the one that compares the voltage, reads the die sensor (`0x20460`) and settles
+  the clocks: from 80 °C, or without a reading, back to the VBIOS's until 70 °C. A failed step or a voltage in doubt
+  puts the VBIOS's clocks back for the rest of the session; a restore that meets a word of somebody else leaves that
+  word, is tried again at each check and at the release, and the log says it once. The release of the signed engine
+  puts the VBIOS's words back before the PMU is stopped, and returns `-EIO` after the release when it could not. Every
+  end of the runtime goes through it: unbind and module unload, shutdown, system suspend and AER recovery. A card
+  whose four requests are not the VBIOS's known words is left alone. The clock stays at 1012.5 MHz while the card is
+  idle, and the power is not read or limited (the board's power is not read with `gp100_signed_gr=1`).
+- **Why:** no clock request to this PMU firmware is known to be safe (SD-262), and at the VBIOS's clocks a P100 is
+  about half as fast as stock on CUDA work. The limit is a clock at which stock needs no more voltage than the VBIOS
+  sets: in 97 points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value
+  only above multiplier 85. The 200 ms check already holds the registers and runs for every open signed session.
+- **Stock's likely reason:** Guess: a closed loop can use the lowest voltage for each clock and all of the card's
+  power, and lower clocks at idle save power.
 - **Suspect it when:** results are wrong or the graphics engine reports faults on a P100 that computes correctly with
-  `gp100_gpc_ndiv=0`; the log has a `gp100_clock:` line; a P100 is slower than with the stock driver.
-- **Code:** `src/nvidia/src/gpu/gp100_open_loop.rs`, `src/nvidia/kernel/gp100_signed_gr.rs` (`raise_clocks`,
-  `settle_clocks`, `lower_clocks`).
-- **Status:** open. More than 1012.5 MHz needs a voltage change, which is not written yet.
+  `gp100_gpc_ndiv=0`; the log has a `gp100_clock:` line other than `raised` or `back at the clocks of the VBIOS`; a
+  P100 draws more power at idle than with stock; a P100 is slower than with the stock driver.
+- **Code:** `src/nvidia/kernel/gp100_signed_gr.rs` (`raise_clocks`, `settle_clocks`, `lower_clocks`), comment `stock
+  divergence SD-5484`; `src/nvidia/src/gpu/gp100_open_loop.rs` (SD-5140); `gp100_gpc_ndiv` in
+  `kernel-open/nvidia/gpu_owner.c`.
+- **Status:** open. Not run on hardware at this commit (hw-results request `p100-open-loop-wire`). More than 1012.5 MHz
+  needs a voltage change, which is not written yet.
 
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
 
@@ -732,7 +740,7 @@ Existing entries keep their original numbers.
   when the refused core request holds its VBIOS word again, `settle()` and `stop()` put every clock back to the VBIOS's
   first, because the VBIOS's word can be far below the ends of the move that broke off and finishing that move would
   write its end over the VBIOS's in one write. No voltage regulator is written. A card whose four requests are not the
-  known words of the VBIOS is left alone. No runtime path calls it yet.
+  known words of the VBIOS is left alone. `gp100_gpc_ndiv` calls it from the runtime (SD-5484).
 - **Why:** no clock request to this card's PMU firmware is known to be safe, and at the VBIOS's 405 MHz a P100 is about
   three times slower than it can be. The limit is a clock at which stock needs no more voltage than the VBIOS sets: in 97
   points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value only above
