@@ -385,6 +385,7 @@ MOCK_JIFFIES_H = """\
 unsigned long mock_jiffies(void);
 #define jiffies (mock_jiffies())
 static inline unsigned long msecs_to_jiffies(const unsigned int m) { return m; }
+static inline unsigned int jiffies_to_msecs(const unsigned long j) { return (unsigned int)j; }
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
 #endif
