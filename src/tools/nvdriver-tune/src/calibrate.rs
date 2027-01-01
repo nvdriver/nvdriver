@@ -2436,11 +2436,33 @@ pub fn calibrate_gpus_skipping<B: TuneBackend>(
             }
         }
 
+        // The GPC rungs this card may run, capped at its rated boost. Worked out before Stage 1
+        // so the HBM isolation below never asks for a clock above that cap either.
+        let gpc_ladder = match gpu.family.gpc_map_param() {
+            Some(gpc_param)
+                if !overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), &gpu.bdf) =>
+            {
+                gpc_ladder_for(backend, gpu, pmu_volt)
+            }
+            _ => Vec::new(),
+        };
+
         // Hold GPC at safe baseline while probing HBM so memory and core stability stay isolated.
+        // Only when that baseline is within the card's rated boost: a card rated below it keeps
+        // the driver's own GPC clock during Stage 1.
         // Record the original GPC entry & GPC-specific profile state so any early HBM exit restores safely.
         let mut isolated_gpc: Option<(&'static str, Option<u16>, (u16, u16))> = None;
         if let Some(gpc_param) = gpu.family.gpc_map_param() {
-            if !overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), &gpu.bdf) {
+            let safe_gpc = gpu.family.safe_gpc_ndiv();
+            let locked = overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), &gpu.bdf);
+            if locked {
+                // The operator's GPC setting stays as it is.
+            } else if !gpc_ladder.contains(&safe_gpc) {
+                eprintln!(
+                    "nvdriver-tune: {} GPC not held at NDIV {safe_gpc} for the HBM stage: above the card's rated boost",
+                    gpu.bdf
+                );
+            } else {
                 let orig_gpc = backend.read_sysfs_map(gpc_param)?.exact_value(&gpu.bdf);
                 let gpc_state_before = store
                     .profiles
@@ -2450,7 +2472,7 @@ pub fn calibrate_gpus_skipping<B: TuneBackend>(
                     backend,
                     gpc_param,
                     &gpu.bdf,
-                    RestoreTarget::Set(gpu.family.safe_gpc_ndiv()),
+                    RestoreTarget::Set(safe_gpc),
                     true,
                 )?;
                 isolated_gpc = Some((gpc_param, orig_gpc, gpc_state_before));
@@ -2506,13 +2528,6 @@ pub fn calibrate_gpus_skipping<B: TuneBackend>(
 
         // --- Stage 2: P0 GPC / SM LRF ladder ---
         if let Some(gpc_param) = gpu.family.gpc_map_param() {
-            let gpc_locked =
-                overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), &gpu.bdf);
-            let gpc_ladder = if gpc_locked {
-                Vec::new()
-            } else {
-                gpc_ladder_for(backend, gpu, pmu_volt)
-            };
             if gpc_ladder.is_empty() {
                 // Locked by the operator, or the card's rated boost is below every rung: leave
                 // the driver's own GPC clock, but undo the Stage 1 isolation first.
@@ -3625,7 +3640,7 @@ mod tests {
     }
 
     #[test]
-    fn card_with_boost_below_every_rung_skips_gpc_and_restores_isolation() {
+    fn card_with_boost_below_every_rung_skips_gpc_and_is_never_isolated_above_it() {
         let mut backend = MockBackend::with_v100("0000:04:00.0", 0x1db4_0004, 82, 204);
         backend.nvml_max_mhz = Some(1200);
         let mut store = ProfileStore::new();
@@ -3635,7 +3650,9 @@ mod tests {
         let prof = store.profiles.get("dsn:000000001db40004").unwrap();
         assert_eq!(prof.status, ProfileStatus::Calibrated);
         assert_eq!((prof.hbm_ndiv, prof.gpc_ndiv), (82, 0));
-        // The 172 isolation entry written for the HBM stage is gone again.
+        // The HBM stage never asked for 1290 MHz (NDIV 172) on a card rated at 1200 MHz: no GPC
+        // entry was written at all, and none is left.
+        assert_eq!(backend.write_counts.get("v100_p0_gpc_ndiv_map"), None);
         assert_eq!(
             backend
                 .maps
