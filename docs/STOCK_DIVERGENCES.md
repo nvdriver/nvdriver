@@ -1303,6 +1303,28 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
 - **Status:** open.
 
+### SD-5159: a pre-GSP GV100 dma-buf export is placed in the runtime's BAR1 identity window at export time
+- **Stock:** GV100 has no static BAR1. `kbusEnableStaticBar1Mapping` is bound to TU102 and later, and GV100 gets the
+  stub (580.178.04 `generated/g_kern_bus_nvoc.c:1024-1033`). So `rm_dma_buf_get_client_and_device` reports no static
+  physical addresses for a GV100 export (`osapi.c:5948-5951`). The export holds no BAR1 range. Each importer map places
+  it in BAR1 (`nv-dmabuf.c:1089-1096`, `rm_dma_buf_map_mem_handle`), and the last unmap releases it (see SD-34).
+- **nvdriver:** the pre-GSP GV100 runtime keeps a BAR1 identity window (VRAM `P` at BAR1 `bar1_identity_base + P`).
+  `nv_rs_rmapi_resolve_dmabuf_object` resolves the export against that window when the export is created, as stock does
+  for a static BAR1 GPU. Memory above the window goes to the dynamic BAR1 window at export time on small-BAR1 boards.
+  When the runtime stops, its exports are revoked together with the dynamic BAR1 pins. An export or append is refused
+  with `-ENODEV` while the window is not published. Maxwell and Pascal exports stay refused with `NOT_SUPPORTED`.
+- **Why:** the runtime already maps VRAM 1:1 into BAR1, so the export needs no BAR1 mapping of its own. It cannot
+  outlive the window, because the window goes away with the runtime.
+- **Stock's likely reason:** guess: without a static BAR1 mapping on Volta, stock has to map BAR1 on demand, and the
+  importer map is the first point where a BAR1 range is needed.
+- **Suspect it when:** a GV100 dma-buf importer reads wrong data at an offset near `bar1_identity_base`, exports of
+  memory above the window fail or use dynamic BAR1 while nothing has them mapped, or an importer gets `-ENODEV` after
+  the GV100 runtime stopped or restarted.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`nv_rs_rmapi_resolve_dmabuf_object`, `resolve_dmabuf_bar1_ranges_with`),
+  `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_matches_revoke`, `nv_rs_dmabuf_runtime_static_live`), comment
+  `stock divergence SD-5159`.
+- **Status:** open. The host tests cover the offsets and the revoke. Not run on GV100 hardware.
+
 ### SD-108: GA10x page tables of a client VA space are freed only when the operation itself shows them empty
 - **Stock:** the MMU walker (`libraries/mmu/mmu_walk.c`) keeps the state of every entry of each page-table instance in
   CPU memory (`pStateTracker`, `mmuWalkSetEntryState`) and counts its valid, sparse, reserved and hybrid entries. After

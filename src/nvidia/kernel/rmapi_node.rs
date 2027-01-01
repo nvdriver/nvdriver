@@ -25983,7 +25983,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                     // path resolves against (Maxwell and Pascal keep the legacy raw aperture
                     // and stay refused). The deferred mapper is GSP-RM only, so a pre-GSP
                     // export resolves eagerly, the dynamic window on small-BAR1 boards
-                    // through `GpuHybridBar1Ops`. An unestablished window is refused.
+                    // through `GpuHybridBar1Ops`. An unestablished window is refused
+                    // (stock divergence SD-5159).
                     // SAFETY: The caller holds `nv_rs_rmapi_lock` (see `# Safety`), which serializes
                     // all `LIVE_ENGINES` access, so this shared borrow is the only live one.
                     let is_gv100 = unsafe { &*ptr::addr_of!(LIVE_ENGINES) }

@@ -1540,7 +1540,8 @@ static bool nv_rs_dmabuf_matches_revoke(struct nv_rs_dmabuf_priv *priv,
     case NV_RS_DMABUF_REVOKE_DYN_BAR1:
         /* An export that was all static when it was created is placed in the dynamic window if the
          * border has moved below it since: then only the cookie tells. A pin in the pre-GSP
-         * runtime BAR1 identity window is retired with the runtime, so it revokes here too. */
+         * runtime BAR1 identity window is retired with the runtime, so it revokes here too
+         * (stock divergence SD-5159). */
         match = priv->has_dyn_bar1 || priv->bar1_cookie || priv->has_runtime_bar1;
         break;
     case NV_RS_DMABUF_REVOKE_BAR1_ABOVE:
