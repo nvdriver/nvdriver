@@ -2,7 +2,7 @@
 extern crate std;
 
 use super::*;
-use std::{collections::BTreeMap, vec, vec::Vec};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, vec, vec::Vec};
 
 /// The boot requests: NDIV 36 in the fixed mode. The upper bits are a stand-in: `find` keeps
 /// whatever it reads there and puts it back.
@@ -26,6 +26,8 @@ struct Card {
     break_after_write: Option<(u32, u16)>,
     /// This register's next read fails.
     unread: Option<u32>,
+    /// Writes and delays in the order they happen: `Some((register, word))` or `None` for a delay.
+    events: Rc<RefCell<Vec<Option<(u32, u32)>>>>,
 }
 
 impl Card {
@@ -46,6 +48,7 @@ impl Card {
             write_fault: None,
             break_after_write: None,
             unread: None,
+            events: Rc::default(),
         }
     }
 
@@ -73,6 +76,7 @@ impl RegisterIo for Card {
             "{offset:#x} is not a clock request"
         );
         self.writes.push((offset, value));
+        self.events.borrow_mut().push(Some((offset, value)));
         if self.write_fault == Some((offset, ndiv(value))) {
             return Err(NvStatus(0x52));
         }
@@ -236,12 +240,27 @@ fn no_move_is_longer_than_a_step_and_the_core_clock_is_last_up_and_first_down() 
 fn every_move_is_followed_by_the_settle_time() {
     let mut card = Card::new();
     let mut clocks = OpenLoop::find(&mut card).unwrap();
-    let mut waited = 0;
+    let events = card.events.clone();
+    let log = events.clone();
     clocks
-        .settle(&mut card, load(MAX_NDIV), |us| waited += us)
+        .settle(&mut card, load(MAX_NDIV), |us| {
+            assert_eq!(us, SETTLE_US);
+            log.borrow_mut().push(None);
+        })
         .unwrap();
-    // 36 to 88 in steps of 4.
-    assert_eq!(waited, 13 * SETTLE_US);
+    // 36 to 88 in 13 moves, each followed by one settle delay before the next move starts. A
+    // follower whose share did not change is not written (SYS stays at 36 while 90 % of the
+    // core is not above it), so a move has one to three writes, and always the core's.
+    let events = events.borrow();
+    assert_eq!(events.last(), Some(&None));
+    let moves: Vec<&[Option<(u32, u32)>]> = events.split(Option::is_none).collect();
+    // `split` gives an empty tail after the last delay.
+    assert_eq!(moves.len(), 14);
+    assert!(moves[13].is_empty());
+    for (n, writes) in moves[..13].iter().enumerate() {
+        assert!((1..=3).contains(&writes.len()), "move {n}: {writes:?}");
+        assert_eq!(writes.last().unwrap().unwrap().0, GPC, "move {n}");
+    }
 }
 
 #[test]
@@ -486,4 +505,37 @@ fn a_follower_below_the_core_keeps_its_boot_word_as_a_floor() {
             Err(Error::Request(request, 0x0020_025c))
         );
     }
+}
+
+#[test]
+fn an_incomplete_rollback_is_retried_at_every_sample_and_never_raises() {
+    let mut card = Card::new();
+    let mut clocks = raised(&mut card, 80);
+    card.words.insert(RAIL[1], 0x0000_0060);
+    card.stuck = Some(SYS);
+    assert_eq!(
+        clocks.settle(&mut card, load(80), nap),
+        Err(Error::Rail(RAIL[1], 0x0000_0060))
+    );
+    assert_eq!(card.multipliers(), [36, 36, 72]);
+    assert!(clocks.halted());
+    assert!(!clocks.restored());
+    // Still stuck: tried again, still not back.
+    let hot = Sample {
+        celsius: Some(90),
+        ..load(80)
+    };
+    assert_eq!(
+        clocks.settle(&mut card, hot, nap),
+        Err(Error::Request(SYS, card.words[&SYS]))
+    );
+    assert!(!clocks.restored());
+    // SYS takes writes again: the next sample puts it back, and nothing rises.
+    card.stuck = None;
+    assert_eq!(clocks.settle(&mut card, load(80), nap), Err(Error::Halted));
+    assert!(card.at_boot());
+    assert!(clocks.restored());
+    card.writes.clear();
+    assert_eq!(clocks.settle(&mut card, load(80), nap), Err(Error::Halted));
+    assert!(card.writes.is_empty());
 }

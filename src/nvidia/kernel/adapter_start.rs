@@ -3689,6 +3689,8 @@ struct P4Clock {
 impl P4Clock {
     /// The temperature the log shows when the sensor gave none.
     const NO_CELSIUS: i32 = -128;
+    /// How often [`stop`](Self::stop) tries the restore.
+    const STOP_TRIES: u32 = 5;
 
     /// The parameter: 0 leaves the clocks alone, any other value is the core NDIV asked for.
     fn wanted() -> u16 {
@@ -3783,7 +3785,7 @@ impl P4Clock {
         use nv_rs_core::gpu::{
             ctxsw_dump::NV_PGRAPH_STATUS, gp104_open_loop::Sample, thermal_power,
         };
-        if self.clock.halted() {
+        if self.clock.halted() && self.clock.restored() {
             return;
         }
         let pci = lease.pci_token();
@@ -3836,40 +3838,72 @@ impl P4Clock {
                 celsius.unwrap_or(Self::NO_CELSIUS) as u32,
                 false,
             ),
-            Err(error) => Self::log_error(
+            Err(error) if self.clock.restored() => Self::log_error(
                 pci,
                 c"p4_gpc_ndiv: stopped, the VBIOS clocks are back,",
+                error,
+            ),
+            Err(error) => Self::log_error(
+                pci,
+                c"p4_gpc_ndiv: stopped, the VBIOS clocks are NOT back yet (retried each tick),",
                 error,
             ),
         }
     }
 
-    /// Puts the VBIOS's words back. An error is logged and returned as an errno.
+    /// Puts the VBIOS's words back, up to [`Self::STOP_TRIES`] times 1 ms apart. An error is logged
+    /// and returned as an errno.
+    ///
+    /// A restore that still fails leaves a raised word behind, and the next start refuses it
+    /// (`not started` with the register and word). Its writes fail only while BAR0 does not take
+    /// writes (a lost bus or a PRI fault), and the reset that brings such a card back (FLR at the
+    /// next bind, a VFIO reset, a power cycle) puts the VBIOS clocks back. The chip's own
+    /// thermal slowdown does not depend on this driver.
     #[inline(never)]
     fn stop(mut self, lease: &GpuLease) -> Result<(), i32> {
         let pci = lease.pci_token();
-        // SAFETY: as in `start`.
-        let mut guard = unsafe { lease.lock_register_io() }?;
-        // SAFETY: as in `tick`.
-        match self
-            .clock
-            .stop(&mut guard, |us| unsafe { nv_rs_os_busy_us(us) })
-        {
-            Ok(()) => {
-                Self::log(
-                    pci,
-                    c"p4_gpc_ndiv: the VBIOS clocks are back, core kHz:",
-                    nv_rs_core::gpu::nafll_clock::gp10x_khz(self.clock.ndiv()),
-                    0,
-                    false,
-                );
-                Ok(())
+        let mut last = None;
+        for attempt in 0..Self::STOP_TRIES {
+            if attempt != 0 {
+                // SAFETY: a busy wait with no lock held.
+                unsafe { nv_rs_os_busy_us(1000) };
             }
-            Err(error) => {
-                Self::log_error(pci, c"p4_gpc_ndiv: the VBIOS clocks are NOT back,", error);
-                Err(-5)
+            // SAFETY: as in `start`.
+            let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+                continue;
+            };
+            // SAFETY: as in `tick`.
+            match self
+                .clock
+                .stop(&mut guard, |us| unsafe { nv_rs_os_busy_us(us) })
+            {
+                Ok(()) => {
+                    Self::log(
+                        pci,
+                        c"p4_gpc_ndiv: the VBIOS clocks are back, core kHz:",
+                        nv_rs_core::gpu::nafll_clock::gp10x_khz(self.clock.ndiv()),
+                        0,
+                        false,
+                    );
+                    return Ok(());
+                }
+                // A word of somebody else is never written, however often this is tried.
+                Err(error) => last = Some(error),
             }
         }
+        match last {
+            Some(error) => {
+                Self::log_error(pci, c"p4_gpc_ndiv: the VBIOS clocks are NOT back,", error)
+            }
+            None => Self::log(
+                pci,
+                c"p4_gpc_ndiv: the VBIOS clocks are NOT back, no register lock",
+                0,
+                0,
+                false,
+            ),
+        }
+        Err(-5)
     }
 }
 

@@ -211,6 +211,11 @@ impl OpenLoop {
         self.halted
     }
 
+    /// Whether every request holds the word the VBIOS left, by its last readback.
+    pub fn restored(&self) -> bool {
+        self.held == self.boot && self.attempted == [None; 3]
+    }
+
     /// The request of clock `index` for a core multiplier: never below what the VBIOS left, and
     /// the VBIOS's word itself at the boot multiplier.
     fn word(&self, index: usize, core: u16) -> u32 {
@@ -252,7 +257,12 @@ impl OpenLoop {
         mut delay_us: impl FnMut(u32),
     ) -> Result<(), Error> {
         if self.halted {
-            return Err(Error::Halted);
+            // No clock rises again, but a restore that did not finish is tried at every sample
+            // until it reads back.
+            if self.restored() {
+                return Err(Error::Halted);
+            }
+            return self.restore(io, &mut delay_us).and(Err(Error::Halted));
         }
         let core = self.target(sample);
         let result = self
@@ -260,6 +270,7 @@ impl OpenLoop {
             .and_then(|()| self.go(io, core, &mut delay_us));
         if result.is_err() {
             self.halted = true;
+            // An incomplete restore stays pending (`restored()` is false) for the next sample.
             let _ = self.restore(io, &mut delay_us);
         }
         result
