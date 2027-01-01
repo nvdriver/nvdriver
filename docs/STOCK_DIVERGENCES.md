@@ -3282,11 +3282,13 @@ Existing entries keep their original numbers.
   - Every ioctl wakes every armed GPU, also one that is for another GPU, and fails with `EIO` while one of them does not
     come back.
   - Each wake-up boots GSP-RM again and queues the free client heap to be zeroed (`zero_heap_after_sleep`), as after a
-    system sleep. Stock's GCOFF also loses the memory; how long either takes per wake-up is not measured.
+    system sleep. The first `nvidia-smi` after a sleep took about 2.5 s on an RTX PRO 4000 Blackwell
+    Laptop, 2 s of it GSP-RM's boot. Stock's GCOFF also loses the memory; its time is not measured.
   - In a sleep no monitor is detected by the GPU. An ACPI display notification (`0x80`, `0x81`) wakes it, and after each
     wake-up DRM looks at the connectors again.
 - **Why**: a runtime suspend without a client forgets that the client heap is zeroed, so each resume zeroes all of it
-  again (~95 GiB on GB202). That is too much to do by default. `rtd3_idle` has not run on a GPU yet.
+  again (~95 GiB on GB202). That is too much to do by default. `rtd3_idle` has run on one GPU so far, an RTX PRO
+  4000 Blackwell Laptop (`10de:2c39`).
 - **Stock's likely reason**: guess: an idle notebook GPU costs battery life, and applications such as a compositor keep
   the GPU open for the whole session.
 - **Suspect it when**: a GPU stays in D0 at idle (`rtd3_enable` is 0, a program still has it open without `rtd3_idle`, or
