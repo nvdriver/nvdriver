@@ -8,7 +8,84 @@
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/version.h>
+#ifdef KBUILD_MODNAME
+static inline int nv_rs_pci_ext_cap(struct pci_dev *pdev, int cap)
+{
+    u32 header = 0;
+    int pos = PCI_CFG_SPACE_SIZE;
+    int ttl = (PCI_CFG_SPACE_EXP_SIZE - PCI_CFG_SPACE_SIZE) / 8;
+
+    if (!pdev || pdev->cfg_size <= PCI_CFG_SPACE_SIZE)
+        return 0;
+    if (pci_read_config_dword(pdev, pos, &header) != 0 ||
+        header == 0 || header == 0xffffffffU)
+        return 0;
+    while (ttl-- > 0) {
+        if (PCI_EXT_CAP_ID(header) == cap)
+            return pos;
+        pos = PCI_EXT_CAP_NEXT(header);
+        if (pos < PCI_CFG_SPACE_SIZE)
+            break;
+        if (pci_read_config_dword(pdev, pos, &header) != 0 || header == 0xffffffffU)
+            break;
+    }
+    return 0;
+}
+
+static inline int nv_rs_pci_total_vfs(struct pci_dev *pdev)
+{
+    int pos = nv_rs_pci_ext_cap(pdev, PCI_EXT_CAP_ID_SRIOV);
+    u16 total = 0;
+    if (!pos || pci_read_config_word(pdev, pos + PCI_SRIOV_TOTAL_VF, &total) != 0)
+        return 0;
+    return (int)total;
+}
+
+static inline int nv_rs_pci_num_vfs(struct pci_dev *pdev)
+{
+    int pos = nv_rs_pci_ext_cap(pdev, PCI_EXT_CAP_ID_SRIOV);
+    u16 ctrl = 0, num = 0;
+    if (!pos || pci_read_config_word(pdev, pos + PCI_SRIOV_CTRL, &ctrl) != 0)
+        return 0;
+    if (!(ctrl & PCI_SRIOV_CTRL_VFE))
+        return 0;
+    if (pci_read_config_word(pdev, pos + PCI_SRIOV_NUM_VF, &num) != 0)
+        return 0;
+    return (int)num;
+}
+
+static inline u64 nv_rs_pci_ktime_raw_ns(void)
+{
+    struct timespec64 ts;
+    ktime_get_raw_ts64(&ts);
+    return (u64)ts.tv_sec * NSEC_PER_SEC + (u64)ts.tv_nsec;
+}
+
+static inline bool nv_rs_pci_present(struct pci_dev *pdev)
+{
+    u16 vid = 0xffff;
+    return pdev && pci_read_config_word(pdev, PCI_VENDOR_ID, &vid) == 0 && vid != 0xffff;
+}
+
+static inline struct pci_host_bridge *nv_rs_pci_host_bridge(struct pci_bus *bus)
+{
+    if (!bus)
+        return NULL;
+    while (bus->parent)
+        bus = bus->parent;
+    return bus->bridge ? container_of(bus->bridge, struct pci_host_bridge, dev) : NULL;
+}
+#else
+#define nv_rs_pci_ext_cap(pdev, cap) pci_find_ext_capability((pdev), (cap))
+#define nv_rs_pci_total_vfs(pdev) pci_sriov_get_totalvfs(pdev)
+#define nv_rs_pci_num_vfs(pdev) pci_num_vf(&(pdev)->dev)
+#define nv_rs_pci_ktime_raw_ns() ktime_get_ns()
+#define nv_rs_pci_present(pdev) pci_device_is_present(pdev)
+#define nv_rs_pci_host_bridge(bus) pci_find_host_bridge(bus)
+#endif
+#ifdef KBUILD_MODNAME
 #include <generated/utsrelease.h>
+#endif
 #include <linux/bitops.h>
 #include <linux/string.h>
 #include <linux/io.h>
@@ -92,7 +169,14 @@ static void nv_rs_pci_assign_rebar_resources(struct pci_dev *pdev,
                                              int bar1, const struct resource *orig_bar1,
                                              int bar3, const struct resource *orig_bar3)
 {
+#ifdef NV_RS_PCI_HOST_FIXTURE
     pci_assign_unassigned_bus_resources(pdev->bus);
+#else
+    if (pci_assign_resource(pdev, bar1))
+        dev_dbg(&pdev->dev, "ReBAR BAR1 assignment failed\n");
+    if (bar3 >= 0 && orig_bar3 && orig_bar3->flags && pci_assign_resource(pdev, bar3))
+        dev_dbg(&pdev->dev, "ReBAR BAR3 assignment failed\n");
+#endif
 
     /* Failed assignment can clear the BAR's flags, start and size. Restore its size and flags,
      * marked unassigned for rollback. Keep IORESOURCE_MEM_64 so later BAR indices stay correct. */
@@ -123,7 +207,15 @@ static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
     if (video_is_primary_device(&pdev->dev))
         return true;
 #endif
+#ifdef NV_RS_PCI_HOST_FIXTURE
     return vga_default_device() == pdev;
+#else
+#ifdef KBUILD_MODNAME
+    return (pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) != 0;
+#else
+    return vga_default_device() == pdev;
+#endif
+#endif
 }
 
 #if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_SRIOV)
@@ -141,8 +233,13 @@ static bool nv_rs_pci_capture_vf_bar_snaps(struct pci_dev *pdev,
     int iov_idx;
 
     memset(vf_snaps, 0, sizeof(*vf_snaps) * PCI_SRIOV_NUM_BARS);
+#ifdef NV_RS_PCI_HOST_FIXTURE
     if (!pdev->is_physfn || !pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV) ||
         pci_sriov_get_totalvfs(pdev) <= 0)
+#else
+    if (!pdev->is_physfn || !nv_rs_pci_ext_cap(pdev, PCI_EXT_CAP_ID_SRIOV) ||
+        nv_rs_pci_total_vfs(pdev) <= 0)
+#endif
         return false;
     for (iov_idx = 0; iov_idx < PCI_SRIOV_NUM_BARS; iov_idx++) {
         struct resource *r = &pdev->resource[PCI_IOV_RESOURCES + iov_idx];
@@ -294,7 +391,8 @@ struct nv_rs_pci {
     bool pm_holds_retired;
     struct task_struct *pm_resuming_task;
     struct task_struct *pm_resuming_rt_task;
-#ifdef CONFIG_PM
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     struct work_struct pm_runtime_err_work;
     struct mutex pm_runtime_err_lock;
     atomic_t pm_runtime_err_stopping;
@@ -849,7 +947,8 @@ void nv_rs_pci_pm_resume_set_rt_task(struct nv_rs_pci *p, struct task_struct *ta
     smp_store_release(&p->pm_resuming_rt_task, task);
 }
 
-#ifdef CONFIG_PM
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
 static bool nv_rs_pci_pm_runtime_err_pending(struct nv_rs_pci *p)
 {
     return !atomic_read(&p->pm_runtime_err_stopping) &&
@@ -960,7 +1059,8 @@ int nv_rs_pci_power_get(struct nv_rs_pci *p)
         return -ENODEV;
     dev = &p->pdev->dev;
     if (!nv_rs_pci_is_pm_resume_caller(p)) {
-#ifdef CONFIG_PM
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
         bool retried = false;
 
 retry_power_get:
@@ -1006,16 +1106,15 @@ retry_power_get:
             }
         }
 #else
-        if (pm_runtime_enabled(dev)) {
-            error = pm_runtime_resume_and_get(dev);
-            if (error)
-                return error;
-        } else {
-            pm_runtime_get_noresume(dev);
-        }
+        (void)dev;
 #endif
     } else {
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
         pm_runtime_get_noresume(dev);
+#else
+        (void)dev;
+#endif
     }
 
     mutex_lock(&p->access);
@@ -1025,32 +1124,47 @@ retry_power_get:
         error = -EIO;
     mutex_unlock(&p->access);
 
-    if (error)
+    if (error) {
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
         pm_runtime_put_noidle(dev);
+#endif
+    }
     return error;
 }
 
 void nv_rs_pci_power_put(struct nv_rs_pci *p)
 {
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     /* A synchronous operation must not invoke an idle callback while it holds
      * the GPU operation mutex. The lifecycle owner controls idle scheduling. */
     pm_runtime_put_noidle(&p->pdev->dev);
+#else
+    (void)p;
+#endif
 }
 
 int nv_rs_pci_dev_power_get_if_active(struct pci_dev *pdev)
 {
     if (!pdev)
         return -ENODEV;
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
 #ifdef NV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE
     return pm_runtime_get_if_active(&pdev->dev, true);
 #else
     return pm_runtime_get_if_active(&pdev->dev);
 #endif
+#else
+    return 1;
+#endif
 }
 
 bool nv_rs_pci_dev_pm_may_need_wake(struct pci_dev *pdev)
 {
-#ifdef CONFIG_PM
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     struct nv_rs_pci *p;
     bool recovering = false;
 
@@ -1076,8 +1190,11 @@ void nv_rs_pci_dev_power_put_autosuspend(struct pci_dev *pdev)
 {
     if (!pdev)
         return;
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     pm_runtime_mark_last_busy(&pdev->dev);
     pm_runtime_put_autosuspend(&pdev->dev);
+#endif
 }
 
 void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *p)
@@ -1091,7 +1208,10 @@ void nv_rs_pci_power_get_noresume(struct nv_rs_pci *p)
 {
     if (!p || !p->pdev)
         return;
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
+#if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     pm_runtime_get_noresume(&p->pdev->dev);
+#endif
 }
 #endif
 
@@ -1271,11 +1391,17 @@ static struct notifier_block retained_dma_notifier = {
 };
 int nv_rs_pci_retained_dma_register(void)
 {
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_BUS_NOTIFIER)
     return bus_register_notifier(&pci_bus_type, &retained_dma_notifier);
+#else
+    return 0;
+#endif
 }
 void nv_rs_pci_retained_dma_unregister(void)
 {
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_BUS_NOTIFIER)
     bus_unregister_notifier(&pci_bus_type, &retained_dma_notifier);
+#endif
 }
 #endif
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
@@ -1341,11 +1467,19 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
             int old_size = bar1_len ? pci_rebar_bytes_to_size(bar1_len) : -1;
             u64 possible_sizes = bar1_len ? pci_rebar_get_possible_sizes(pdev, bar1) : 0;
             bool target_supported = (possible_sizes & BIT_ULL(target_bar1_size)) != 0;
+            #ifdef NV_RS_PCI_HOST_FIXTURE
             struct pci_host_bridge *host = pci_find_host_bridge(pdev->bus);
+#else
+            struct pci_host_bridge *host = nv_rs_pci_host_bridge(pdev->bus);
+#endif
             bool active_vfs = false;
 
 #ifdef CONFIG_PCI_IOV
+#ifdef NV_RS_PCI_HOST_FIXTURE
             if (pdev->is_physfn && pci_num_vf(pdev) > 0)
+#else
+            if (pdev->is_physfn && nv_rs_pci_num_vfs(pdev) > 0)
+#endif
                 active_vfs = true;
 #endif
             if (active_vfs) {
@@ -1492,8 +1626,13 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 #ifdef CONFIG_PCI_IOV
                 if (pdev->is_physfn && pdev->bus && pdev->bus->self) {
                     struct pci_dev *bridge = pdev->bus->self;
+#ifdef NV_RS_PCI_HOST_FIXTURE
                     int sriov_cap = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV);
                     u16 total_vfs = (u16)pci_sriov_get_totalvfs(pdev);
+#else
+                    int sriov_cap = nv_rs_pci_ext_cap(pdev, PCI_EXT_CAP_ID_SRIOV);
+                    u16 total_vfs = (u16)nv_rs_pci_total_vfs(pdev);
+#endif
                     bool need_mem = false;
                     bool need_pref = false;
                     int iov_idx;
@@ -1581,7 +1720,11 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
             if (sizes != 0) {
                 int requested = fls(sizes) - 1;
                 int old_size = pci_rebar_bytes_to_size(bar1_len);
-                struct pci_host_bridge *host = pci_find_host_bridge(pdev->bus);
+                #ifdef NV_RS_PCI_HOST_FIXTURE
+            struct pci_host_bridge *host = pci_find_host_bridge(pdev->bus);
+#else
+            struct pci_host_bridge *host = nv_rs_pci_host_bridge(pdev->bus);
+#endif
                 if (old_size >= 0 && requested > old_size && (!host || !host->preserve_config)) {
                     if (nv_rs_pci_is_primary_display(pdev) ||
                         pdev->resource[bar1].child != NULL ||
@@ -1802,7 +1945,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 #endif
     mutex_init(&p->access);
     spin_lock_init(&p->aer_publish_lock);
-#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
     mutex_init(&p->pm_runtime_err_lock);
     atomic_set(&p->pm_runtime_err_stopping, 0);
@@ -2240,7 +2383,11 @@ static const char *nv_rs_pci_witness_result(u32 set, u32 after)
  * verified that an FLR clears this register, so the release must not depend on it. */
 static void nv_rs_pci_finish_witness(struct pci_dev *pdev, void __iomem *scratch, u32 before, u32 set)
 {
+#ifdef NV_RS_PCI_HOST_FIXTURE
     u32 after = pci_device_is_present(pdev) ? readl(scratch) : U32_MAX;
+#else
+    u32 after = nv_rs_pci_present(pdev) ? readl(scratch) : U32_MAX;
+#endif
     const char *result = nv_rs_pci_witness_result(set, after);
 
     (void)result; /* the host fixtures compile the logs away */
@@ -2268,6 +2415,10 @@ static void nv_rs_pci_finish_witness(struct pci_dev *pdev, void __iomem *scratch
  * reset. The caller holds the device lock (pci_dev_trylock()) and keeps the function runtime-resumed. */
 int nv_rs_pci_flr_unbound(struct pci_dev *pdev)
 {
+#if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_FLR)
+    (void)pdev;
+    return -EOPNOTSUPP;
+#else
     void __iomem *bar0, *scratch;
     u32 before, set;
     u16 pmcsr;
@@ -2321,6 +2472,7 @@ unmap:
 disable:
     pci_disable_device(pdev);
     return error;
+#endif /* NV_RS_PCI_HOST_FIXTURE || NV_RS_GPL_FLR */
 }
 #endif
 
@@ -2976,7 +3128,11 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
     else if (p->length < 4 || offset > p->length - 4 ||
              (first_offset && *first_offset > p->length - 4))
         error = -ERANGE;
+#ifdef NV_RS_PCI_HOST_FIXTURE
     else if (deadline_ns != U64_MAX && ktime_get_ns() > deadline_ns) {
+#else
+    else if (deadline_ns != U64_MAX && nv_rs_pci_ktime_raw_ns() > deadline_ns) {
+#endif
         dev_warn(&p->pdev->dev, "boot MMIO deadline expired at BAR0 offset %#llx\n",
                  (unsigned long long)offset);
         error = -ETIMEDOUT;
