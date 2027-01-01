@@ -118,6 +118,18 @@ NVIDIA Container Toolkit 1.20.1 on `nvidia_rs`: Docker with `--gpus`, the `nvidi
 rootless Podman, each with CUDA in the container. In a VFIO guest both drivers pass the CUDA smoke suite and
 `ga10x_core_parity.py`; the report lists the `nvidia-smi` differences and an idle, load and fan time series.
 
+## 2× GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB, ReBAR), VFIO guest, Linux `7.3.8` (`620.85.02` Stage 2) — [full report](FIELD-REPORT-2x-rtx-5070-ti-gb203-vfio-620.md)
+
+Bare `v0.5.0` (`be3dcf1c`) single- and dual-GPU Stage 2 (`nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`,
+zero stock modules) on `620.85.02` GSP-RM and userspace. Passes `0xca7d`/`0xca7e` display init, Vulkan 1.4 3D depth
+drawing (`fnv1a=0x49850bc5`, bit-identical to stock), GLES 3.2 FBOs + `eglDupNativeFenceFDANDROID`, bidirectional
+cross-GPU `dma-buf` (`card0 ↔ card1`, passing where stock `620.85.02` fails `0x3003`), single-GPU headless `Hyprland`
++ `mpv` (Vulkan & GL) + Xwayland GL 4.6, dual-GPU headless `Hyprland`, NVENC/NVDEC, single-GPU `fbdev=1`, 10/10
+single-GPU `nvidia_rs_modeset`/`nvidia_rs_drm` reload endurance cycles (zero VRAM leak; `nvidia_rs.ko` stayed loaded
+between cycles), and paired dual-GPU `llama.cpp` CUDA P2P (`smollm2-135m` and `qwen2.5-7b` bit-exact greedy SHA-256 at
+parity with stock `620.85.02`, with direct PCIe P2P allreduce/store unlocked). Physical-monitor scanout and hotplug
+remain untested in VFIO.
+
 ## GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB), Nobara — [full report](FIELD-REPORT-gb203-5070ti.md)
 
 GSP-RM booted on December 10. A later clean-state run completed NVML queries
@@ -240,6 +252,13 @@ single-bit corruption at boosted GPC clocks. The reporter observed no
 corruption during several days of serving with that card at its 555 MHz
 boot floor. This was an observation on the tested board and setup, not a
 qualification of boosted clocks or a result for other V100 boards.
+
+## Tesla V100-PCIE-16GB, VFIO guest, kernel 6.12.121 — [full report](FIELD-REPORT-v100-pcie.md)
+
+PCIe form factor, not SXM2, on bare `master` `665d159fc`, single session. Seven SIGKILL stress runs of managed and device
+memory give 0 faults (no Xid, 0 wrong words). Two-card BAR assignment fails at a 39-bit guest physical width and passes at
+40 bits with exact peer-to-peer copies, one run each. On plain `master` without the fault-handling change, the
+`uvm_replayable_fault_test` suite fails with Xid 31 `mapped=0`.
 
 ## Tesla V100-SXM2-32GB, stock driver baseline (575.57.08), kernel 6.12.113 — [full report](FIELD-REPORT-v100-sxm2-stock-baseline.md)
 
