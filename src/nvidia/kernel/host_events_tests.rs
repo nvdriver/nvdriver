@@ -1311,11 +1311,14 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
     static QUARANTINE_DONE: AtomicBool = AtomicBool::new(false);
     static QUARANTINED_IN_WINDOW: AtomicBool = AtomicBool::new(false);
     static WINDOW_SIGNALLED: AtomicBool = AtomicBool::new(false);
+    static CONTENDED: AtomicBool = AtomicBool::new(false);
+    static WAITS_BEFORE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
     unsafe extern "C" {
         fn fixture_irq_regs(
             model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
         );
+        fn fixture_irq_top_lock_waits() -> usize;
     }
     unsafe extern "C" fn regs(_: *mut c_void, off: u64, v: *mut u32, write: bool) -> i32 {
         if write {
@@ -1335,13 +1338,25 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
                     // lock, keeps the top half out until the window closes.
                     if !WINDOW_SIGNALLED.swap(true, Ordering::AcqRel) {
                         WINDOW_OPEN.store(true, Ordering::Release);
+                        // The window closes only on evidence: the top half waited for the
+                        // lock (contention), or it quarantined inside the window. Elapsed time
+                        // alone says nothing when the top half starts late.
+                        let waits = || {
+                            // SAFETY: reads a fixture counter.
+                            unsafe { fixture_irq_top_lock_waits() }
+                        };
                         let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_millis(500);
+                            std::time::Instant::now() + std::time::Duration::from_secs(10);
                         while !QUARANTINE_DONE.load(Ordering::Acquire)
+                            && waits() == WAITS_BEFORE.load(Ordering::Acquire)
                             && std::time::Instant::now() < deadline
                         {
                             core::hint::spin_loop();
                         }
+                        CONTENDED.store(
+                            waits() != WAITS_BEFORE.load(Ordering::Acquire),
+                            Ordering::Release,
+                        );
                         QUARANTINED_IN_WINDOW.store(
                             QUARANTINE_DONE.load(Ordering::Acquire),
                             Ordering::Release,
@@ -1378,6 +1393,8 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
     }
     let _guard = ArmGuard(owner);
     HW_EN.store(0, Ordering::Release);
+    // SAFETY: reads a fixture counter.
+    WAITS_BEFORE.store(unsafe { fixture_irq_top_lock_waits() }, Ordering::Release);
 
     let rc = std::thread::scope(|scope| {
         let e_addr = e as usize;
@@ -1414,6 +1431,10 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
         )
     };
     assert_eq!(rc, 0, "the arm reports success");
+    assert!(
+        CONTENDED.load(Ordering::Acquire) || QUARANTINED_IN_WINDOW.load(Ordering::Acquire),
+        "the top half neither waited for the arm's lock nor ran inside its window"
+    );
     assert!(
         !QUARANTINED_IN_WINDOW.load(Ordering::Acquire),
         "the stall top half must wait for the arm's enable window: the arm did not hold \
