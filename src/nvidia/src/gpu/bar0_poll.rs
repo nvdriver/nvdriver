@@ -43,6 +43,20 @@ pub fn read32_checked<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvS
     Ok(val)
 }
 
+/// Reads a BAR0 register via `io`, failing closed with `GPU_IS_LOST` (`0x0f`) on
+/// PCIe bus loss (`0xffff_ffff`) and `INVALID_STATE` (`0x40`) on NVIDIA PRI errors
+/// (`0xbad0_0000..=0xbadf_ffff`).
+pub fn read32_checked_gpu_lost<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatus> {
+    let val = io.read32(offset)?;
+    match checked(val) {
+        Ok(v) => Ok(v),
+        Err(WaitError::GpuGone) => Err(super::stage::GPU_IS_LOST),
+        Err(WaitError::ReadFailed(_)) => Err(INVALID_STATE),
+        Err(WaitError::Status(status)) => Err(status),
+        Err(WaitError::TimeOver(_)) => Err(TIMEOUT),
+    }
+}
+
 /// Returns `(read(stat_reg) & read(mask_reg)) != 0` via [`read32_checked`] on both reads,
 /// failing closed on PRI faults and bus loss (`_nv028543rm`, shared by NVENC and NVDEC).
 pub fn is_masked_pending<R: RegisterIo>(
@@ -292,5 +306,37 @@ mod tests {
         );
         assert_eq!(result, Ok(0x10));
         assert_eq!(seen, [0xbadf_1100, u32::MAX, 0x10]);
+    }
+
+    #[test]
+    fn read32_checked_gpu_lost_separates_bus_loss_from_pri_error() {
+        struct OneWord(Result<u32, NvStatus>);
+        impl RegisterIo for OneWord {
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                self.0
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+
+        assert_eq!(
+            read32_checked_gpu_lost(&mut OneWord(Ok(0x1234)), 0),
+            Ok(0x1234)
+        );
+        assert_eq!(
+            read32_checked_gpu_lost(&mut OneWord(Ok(u32::MAX)), 0),
+            Err(GPU_IS_LOST)
+        );
+        for pri in [0xbad0_0000, 0xbadf_5040] {
+            assert_eq!(
+                read32_checked_gpu_lost(&mut OneWord(Ok(pri)), 0),
+                Err(INVALID_STATE)
+            );
+        }
+        assert_eq!(
+            read32_checked_gpu_lost(&mut OneWord(Err(NvStatus(0x55))), 0),
+            Err(NvStatus(0x55))
+        );
     }
 }
