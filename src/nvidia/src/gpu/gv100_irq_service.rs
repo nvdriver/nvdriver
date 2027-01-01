@@ -9061,7 +9061,11 @@ mod tests {
     }
 
     /// One service of a servicer that arms PFIFO; returns it.
-    fn service_faults(gpu: &mut PascalFaults, sink: &mut Faults, on: bool) -> StormGuardedServicer {
+    fn service_faults(
+        gpu: &mut PascalFaults,
+        sink: &mut PfifoFaults,
+        on: bool,
+    ) -> StormGuardedServicer {
         let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(on);
         svc.thread_service_into_with_sink(gpu, &mut ServiceOutcome::default(), sink)
             .unwrap();
