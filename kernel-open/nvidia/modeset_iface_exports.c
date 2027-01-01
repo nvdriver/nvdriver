@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Export all nv_rs_modeset_* Rust FFI entry points from nvidia_rs.ko.
  *
  * Keeping these in the nv_rs_* namespace avoids colliding with stock nvidia.ko's
@@ -139,7 +139,7 @@ extern int nv_rs_nvkms_surface_register(u64 file_id, u32 device_handle, u32 rm_d
                                         u8 use_fd, s32 plane0_fd, u64 plane0_offset,
                                         u32 plane0_pitch, u64 plane0_size, u32 width,
                                         u32 height, u32 layout, u32 format,
-                                        u64 backing_token, u32 *out_surface_handle);
+                                        u32 iso_type, u64 backing_token, u32 *out_surface_handle);
 extern int nv_rs_nvkms_surface_unregister(u64 file_id, u32 device_handle, u32 surface_handle,
                                           u8 skip_sync);
 extern int nv_rs_nvkms_surface_grant(u64 owner_file_id, u32 device_handle, u32 surface_handle,
@@ -1335,6 +1335,7 @@ struct nv_rs_hda_wake_ctx {
 	unsigned int count;
 };
 
+/* stock divergence SD-5247: HDA codec dynamic-power wake gated behind -DNV_RS_GPL_PM_RUNTIME=1. */
 #if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME)
 static int nv_rs_wake_hda_child(struct device *child, void *data)
 {
