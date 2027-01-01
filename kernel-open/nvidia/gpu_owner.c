@@ -646,7 +646,7 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
     case 11:
         /* stock divergence SD-5492: no raise without DRAM ECC */
         if (requested_ndiv)
-            pr_warn("nvidia_rs: GV100 HBM2 clock: DRAM ECC is off (0x9a050c bit 0); v100_hbm_ndiv=%u not applied, raises are refused until a bring-up with ECC on; left at %u.%u MHz\n",
+            pr_warn("nvidia_rs: GV100 HBM2 clock: DRAM ECC is off (0x9a050c bit 0); v100_hbm_ndiv=%u not applied at start, raises are refused until a bring-up with ECC on, a lower target is applied when the GPU is idle; left at %u.%u MHz\n",
                     requested_ndiv, mhz, mhz_tenth);
         else
             pr_info("nvidia_rs: GV100 HBM2 clock: left at %u.%u MHz; DRAM ECC is off (0x9a050c bit 0), so v100_hbm_ndiv raises are refused until a bring-up with ECC on\n",
