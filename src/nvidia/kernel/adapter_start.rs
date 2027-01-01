@@ -6321,11 +6321,17 @@ fn gp104_mclk_preflight(
     // `Gp104ClockTable::EMPTY` local lowers to `memset` in the kernel object.
     let size = core::mem::size_of::<Gp104ClockTable>();
     let Some(mut buf) = crate::devinit_bringup::HeapBuf::alloc(size) else {
-        return (u32::MAX, NOTE_GP104_MCLK_RANGE_NO_TABLE);
+        return (
+            check::preflight(snap, Err(NvStatus::INSUFFICIENT_RESOURCES)).note_word(),
+            NOTE_GP104_MCLK_RANGE_NO_TABLE,
+        );
     };
     let bytes = buf.as_mut_slice();
     if bytes.as_ptr().align_offset(core::mem::align_of::<Gp104ClockTable>()) != 0 {
-        return (u32::MAX, NOTE_GP104_MCLK_RANGE_NO_TABLE);
+        return (
+            check::preflight(snap, Err(NvStatus::INSUFFICIENT_RESOURCES)).note_word(),
+            NOTE_GP104_MCLK_RANGE_NO_TABLE,
+        );
     }
     // SAFETY: `bytes` is a live, exclusively borrowed, zeroed allocation of
     // `size_of::<Gp104ClockTable>()` bytes, aligned as checked above. All-zero bytes are a valid

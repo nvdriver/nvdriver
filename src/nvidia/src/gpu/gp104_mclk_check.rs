@@ -543,6 +543,13 @@ mod tests {
         let p = check(&mut io, Ok(&low));
         assert_eq!((p.refusal, p.p0_range), (Some(Refusal::NoP0Range), None));
         assert_eq!(p.note_word() >> 28, 8);
+        // No table (e.g. no memory for it): an earlier failed precondition still comes first.
+        io.regs.insert(0x90_4974, 0x31);
+        let p = check(&mut io, Err(NvStatus::INSUFFICIENT_RESOURCES));
+        assert_eq!(
+            (p.refusal, p.mclk_khz),
+            (Some(Refusal::TrainingNotClean), 405_000)
+        );
     }
 
     #[test]
