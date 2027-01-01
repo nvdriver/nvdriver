@@ -4,7 +4,7 @@
 //! registers on GV100 (6× NVLink 2.0 `NVLDL` blocks at `0x00a0_0000 + link * 0x4_0000`)
 //! for `nvidia-smi nvlink -g 0` and `nvidia-smi nvlink -e`.
 
-use crate::gpu::bar0_poll::{is_bus_loss_word, is_pri_error_word};
+use crate::gpu::bar0_poll::read32_checked_gpu_lost;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -73,19 +73,6 @@ impl NvlinkLinkTelemetry {
     }
 }
 
-/// Reads an `NVLDL` control/status register, separating PCIe bus loss (`NV_ERR_GPU_IS_LOST`)
-/// from NVIDIA PRI-error words (`INVALID_STATE`).
-fn read_nvldl_status(io: &mut impl RegisterIo, reg: u32) -> Result<u32, NvStatus> {
-    let val = io.read32(reg)?;
-    if is_bus_loss_word(val) {
-        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
-    }
-    if is_pri_error_word(val) {
-        return Err(crate::rmapi::status::INVALID_STATE);
-    }
-    Ok(val)
-}
-
 /// Reads a 64-bit hardware counter (`HI`/`LO`) without 32-bit rollover tearing.
 /// Counter words are kept raw because live 32-bit halves can legitimately equal any bit pattern.
 fn read_counter64(io: &mut impl RegisterIo, lo_reg: u32, hi_reg: u32) -> Result<u64, NvStatus> {
@@ -109,12 +96,12 @@ pub fn read_gv100_link_telemetry(
         return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
     }
     let base = GV100_NVLDL_BASE + (link_id as u32) * GV100_NVLDL_STRIDE;
-    let state_word = read_nvldl_status(io, base + NVLDL_TOP_LINK_STATE)?;
+    let state_word = read32_checked_gpu_lost(io, base + NVLDL_TOP_LINK_STATE)?;
     let state_raw = (state_word & 0xff) as u8;
     let tx_kib = read_counter64(io, base + NVLDL_TP_TX_DATA_LO, base + NVLDL_TP_TX_DATA_HI)?;
     let rx_kib = read_counter64(io, base + NVLDL_TP_RX_DATA_LO, base + NVLDL_TP_RX_DATA_HI)?;
-    let tx_err = read_nvldl_status(io, base + NVLDL_TX_ERROR_COUNT)?;
-    let rx_err = read_nvldl_status(io, base + NVLDL_RX_ERROR_COUNT)?;
+    let tx_err = read32_checked_gpu_lost(io, base + NVLDL_TX_ERROR_COUNT)?;
+    let rx_err = read32_checked_gpu_lost(io, base + NVLDL_RX_ERROR_COUNT)?;
 
     Ok(NvlinkLinkTelemetry {
         link_id,
