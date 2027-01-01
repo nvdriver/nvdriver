@@ -152,6 +152,18 @@ fn wait_fb_flush(
     false
 }
 
+fn wait_mmu_fifo_empty(bar0_rd: &mut impl FnMut(u32) -> Option<u32>) -> bool {
+    for _ in 0..10_000 {
+        match bar0_rd(mmu_v1::NV_PFB_PRI_MMU_CTRL) {
+            Some(v) if !bar0_value_valid(v) => return false,
+            Some(v) if (v & mmu_v1::MMU_CTRL_PRI_FIFO_EMPTY) != 0 => return true,
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    false
+}
+
 /// Runs the Kepler 2-level MMU-v1 + BAR1 write/readback self-test:
 /// 1. Allocates a 4 KiB instance block, 4 KiB PDE directory, 16 KiB small PT
 ///    (`PdeSize::Eighth`), and 4 KiB VRAM test page inside a single 64 KiB PRAMIN
@@ -307,20 +319,9 @@ pub fn run_kepler_bar1_selftest(
                 None => break,
             }
         }
-        let mut tlb_timed_out = true;
-        if tlb_space && bar0_wr(mmu_v1::NV_PFB_PRI_MMU_INVALIDATE, NV_PFB_MMU_INVALIDATE_ALL) {
-            for _ in 0..10_000 {
-                match bar0_rd(mmu_v1::NV_PFB_PRI_MMU_CTRL) {
-                    Some(v) if !bar0_value_valid(v) => break,
-                    Some(v) if (v & mmu_v1::MMU_CTRL_PRI_FIFO_EMPTY) != 0 => {
-                        tlb_timed_out = false;
-                        break;
-                    }
-                    Some(_) => {}
-                    None => break,
-                }
-            }
-        }
+        let tlb_timed_out = !(tlb_space
+            && bar0_wr(mmu_v1::NV_PFB_PRI_MMU_INVALIDATE, NV_PFB_MMU_INVALIDATE_ALL)
+            && wait_mmu_fifo_empty(&mut bar0_rd));
         result.tlb_timed_out = tlb_timed_out;
 
         if !bind_timed_out && !tlb_timed_out {
@@ -386,8 +387,10 @@ pub fn run_kepler_bar1_selftest(
             }
         }
     }
-    let tlb_restored = bar0_wr(mmu_v1::NV_PFB_PRI_MMU_INVALIDATE, NV_PFB_MMU_INVALIDATE_ALL);
-    let window_restored = bar0_wr(NV_PBUS_BAR0_WINDOW, saved_window);
+    let tlb_restored = bar0_wr(mmu_v1::NV_PFB_PRI_MMU_INVALIDATE, NV_PFB_MMU_INVALIDATE_ALL)
+        && wait_mmu_fifo_empty(&mut bar0_rd);
+    let window_restored = bar0_wr(NV_PBUS_BAR0_WINDOW, saved_window)
+        && bar0_rd(NV_PBUS_BAR0_WINDOW) == Some(saved_window);
     result.restore_failed = !bar1_restored || !tlb_restored || !window_restored;
 
     Some(result)
@@ -868,5 +871,93 @@ mod tests {
         assert!(res.restore_failed);
         assert!(!res.passed());
         assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
+    }
+
+    #[test]
+    fn selftest_fails_when_final_tlb_invalidate_does_not_complete() {
+        use core::cell::Cell;
+
+        for stalled_ctrl in [Some(0x0001_0000), Some(0xbad0_011f), None] {
+            let regs = gk104_regs();
+            let vram = core::cell::RefCell::new(BTreeMap::<u64, u32>::new());
+            let data_phys = ((64u64 << 20) - 64 * 1024) + 0x7000;
+            let bar1_restored = Cell::new(false);
+            let cleanup_invalidate_seen = Cell::new(false);
+            let res = run_kepler_bar1_selftest(
+                64u64 << 20,
+                64 * 1024,
+                |r| {
+                    if r == mmu_v1::NV_PFB_PRI_MMU_CTRL && cleanup_invalidate_seen.get() {
+                        return stalled_ctrl;
+                    }
+                    regs.borrow().get(&r).copied()
+                },
+                |r, v| {
+                    if r == NV_PBUS_BAR1_BLOCK && v == 0x8000_0055 {
+                        bar1_restored.set(true);
+                    }
+                    if r == mmu_v1::NV_PFB_PRI_MMU_INVALIDATE && bar1_restored.get() {
+                        cleanup_invalidate_seen.set(true);
+                    }
+                    if r == NV_UFLUSH_FB_FLUSH {
+                        regs.borrow_mut().insert(r, 0);
+                    } else {
+                        regs.borrow_mut().insert(r, v);
+                    }
+                    true
+                },
+                |off| vram.borrow().get(&(data_phys + off)).copied(),
+                |off, v| {
+                    vram.borrow_mut().insert(data_phys + off, v);
+                    true
+                },
+            )
+            .expect("selftest completes");
+
+            assert!(cleanup_invalidate_seen.get());
+            assert!(!res.tlb_timed_out);
+            assert!(res.restore_failed);
+            assert!(!res.passed());
+            // BAR0 window restore must still run after cleanup TLB failure.
+            assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
+        }
+    }
+
+    #[test]
+    fn selftest_fails_when_bar0_window_restore_readback_mismatches() {
+        let regs = gk104_regs();
+        let vram = core::cell::RefCell::new(BTreeMap::<u64, u32>::new());
+        let data_phys = ((64u64 << 20) - 64 * 1024) + 0x7000;
+        let mut drop_window_restore = false;
+        let res = run_kepler_bar1_selftest(
+            64u64 << 20,
+            64 * 1024,
+            |r| regs.borrow().get(&r).copied(),
+            |r, v| {
+                if r == NV_PBUS_BAR0_WINDOW && v == 0x0000_00aa && drop_window_restore {
+                    // Simulate a lost write: claim acceptance while leaving stale test window.
+                    return true;
+                }
+                if r == NV_PBUS_BAR0_WINDOW && v != 0x0000_00aa {
+                    drop_window_restore = true;
+                }
+                if r == NV_UFLUSH_FB_FLUSH {
+                    regs.borrow_mut().insert(r, 0);
+                } else {
+                    regs.borrow_mut().insert(r, v);
+                }
+                true
+            },
+            |off| vram.borrow().get(&(data_phys + off)).copied(),
+            |off, v| {
+                vram.borrow_mut().insert(data_phys + off, v);
+                true
+            },
+        )
+        .expect("selftest completes");
+
+        assert!(res.restore_failed);
+        assert!(!res.passed());
+        assert_ne!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
     }
 }
