@@ -997,6 +997,8 @@ Existing entries keep their original numbers.
 - **Status:** open.
 
 ### SD-112b: experimental V100 DBI workaround for a single PCI device
+See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements and usage.
+
 - **Stock:** SD-112 documents stock ECC reporting. No stock equivalent of this sequence is known.
 - **nvdriver:** default off. Set `v100_disable_dbi=0000:61:00.0` using the exact target BDF,
   independently of `pci_target`. Only 10de:1db1 with subsystem 10de:1212 matches.
