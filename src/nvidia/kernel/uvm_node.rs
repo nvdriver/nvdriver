@@ -6368,8 +6368,11 @@ impl Backend for KernelUvmBackend {
                 rmapi_node::peer_atomics_allowed(tree.gpu_id, mem_gpu_id)
             };
             // SAFETY: as above.
+            // A GP100 peer window (`gp100_bar1_p2p`, stock divergence SD-5516) maps with ATOMIC_DISABLE, and
+            // incoming BAR1 atomics on a GP100 are not measured: its peers get no atomics through it.
             let allow_bar1_atomics = unsafe {
                 rmapi_node::pcie_peer_atomics_allowed(tree.gpu_id, mem_gpu_id)
+                    && !rmapi_node::gp100_bar1_p2p_pair(tree.gpu_id, mem_gpu_id)
             };
             prot = mmu_v2::peer_protection(raw_prot, allow_peer_atomics);
             bar1_peer_prot = mmu_v2::peer_protection(raw_prot, allow_bar1_atomics);

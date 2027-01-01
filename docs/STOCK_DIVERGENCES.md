@@ -1468,7 +1468,10 @@ Existing entries keep their original numbers.
   SD-5181, no translating IOMMU) and that has no active NVLink either way, the integrated UVM maps peer video memory
   as system-memory non-coherent PTEs to that window, the route of a GA10x pair and of `v100_bar1_p2p` (SD-5488,
   `pcie_peer_bar1`). Memory outside the window, a GPU whose window was refused, and the UVM bridge path
-  (`uvm_interface_ffi.rs`) keep the peer aperture and the mailbox. The default `0` is stock: no window, no change.
+  (`uvm_interface_ffi.rs`) keep the peer aperture and the mailbox. Peer mappings through the window get no atomics
+  (the window's PTEs have `ATOMIC_DISABLE`; incoming BAR1 atomics on GP100 are not measured), also with
+  `force_p2p=0x211`, and a GP100 with any active NVLink keeps the peer aperture (its start does not publish the peer
+  of each link). The default `0` is stock: no window, no change.
 - **Why:** the mailbox path measured 3.5-3.7 GB/s card to card on the four P100s, against 5.9 GB/s host to card on the
   same links. An LLM split over the cards (tensor split, NCCL all-reduce) moves its activations that way. The BAR1
   route takes the mailbox out of the path, the same test `v100_bar1_p2p` makes on GV100, so a run with and without

@@ -356,10 +356,15 @@ impl GpuTable {
     /// Whether the opt-in `gp100_bar1_p2p` routes peer video memory between `gpu_a` and `gpu_b` through
     /// the owner's BAR1 peer window instead of the P2P mailbox (stock divergence SD-5516): the option
     /// is on, both GPUs are GP100, PCIe P2P is allowed for the pair and neither has an active NVLink to
-    /// the other (an SXM2 P100 pair keeps the peer aperture). The owner must also have its window
+    /// the other, nor any active NVLink at all (an SXM2 P100 keeps the peer aperture). The owner must also have its window
     /// (`LiveEngine::gp100_peer_window`); without one the caller keeps the mailbox.
     pub fn gp100_bar1_p2p_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        self.props.gp100_bar1_p2p && self.pcie_bar1_chip_pair(gpu_a, gpu_b, GpuFacts::is_gp100)
+        // A GP100 start publishes its active NVLink mask but not the peer of each link, so a GP100 with
+        // any active NVLink (SXM2) keeps the peer aperture: the link may go to the other GPU.
+        self.props.gp100_bar1_p2p
+            && self.pcie_bar1_chip_pair(gpu_a, gpu_b, |facts| {
+                facts.is_gp100() && facts.active_nvlink_mask == 0
+            })
     }
 
     /// The pair rule of the opt-in BAR1 peer routes (`v100_bar1_p2p`, `gp100_bar1_p2p`): two distinct
@@ -1939,10 +1944,31 @@ mod tests {
         assert!(!table.gp100_bar1_p2p_pair(A, A));
         assert!(!table.gp100_bar1_p2p_pair(C, A));
         assert!(!table.gp100_bar1_p2p_pair(A, C));
-        assert!(table.gp100_bar1_p2p_pair(B, C));
+        // C has an active NVLink: a GP100 does not say where it goes, so C keeps the peer aperture.
+        assert!(!table.gp100_bar1_p2p_pair(B, C));
         assert!(!table.gp100_bar1_p2p_pair(A, D));
         assert!(!table.gp100_bar1_p2p_pair(D, A));
         assert!(!table.gp100_bar1_p2p_pair(A, 0x9900));
+
+        // What a GP100 start publishes on an SXM2 board: the mask, without the peer of the link.
+        let slot = table.slot_of_gpu(B).unwrap();
+        table.gpus[slot]
+            .as_mut()
+            .unwrap()
+            .facts
+            .as_mut()
+            .unwrap()
+            .active_nvlink_mask = 0x01;
+        assert!(!table.gp100_bar1_p2p_pair(A, B));
+        assert!(!table.gp100_bar1_p2p_pair(B, A));
+        table.gpus[slot]
+            .as_mut()
+            .unwrap()
+            .facts
+            .as_mut()
+            .unwrap()
+            .active_nvlink_mask = 0;
+        assert!(table.gp100_bar1_p2p_pair(A, B));
 
         table.force_p2p = 0;
         assert!(!table.gp100_bar1_p2p_pair(A, B));
