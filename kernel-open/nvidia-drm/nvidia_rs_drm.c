@@ -49,19 +49,9 @@
 
 #if defined(__KERNEL__) && defined(KBUILD_MODNAME)
 #include "../nvidia/nv_rs_wq.h"
+#include "../nvidia/nv_rs_dma.h"
 
-static inline int nv_rs_drm_dma_map_sgt(struct device *dev, struct sg_table *sgt,
-					enum dma_data_direction dir, unsigned long attrs)
-{
-	int nents = dma_map_sg_attrs(dev, sgt->sgl, sgt->orig_nents, dir, attrs);
-
-	if (nents <= 0)
-		return -EIO;
-	sgt->nents = (unsigned int)nents;
-	return 0;
-}
-
-#define dma_map_sgtable(dev, sgt, dir, attrs) nv_rs_drm_dma_map_sgt(dev, sgt, dir, attrs)
+#define dma_map_sgtable(dev, sgt, dir, attrs) nv_rs_dma_map_sgt(dev, sgt, dir, attrs)
 #ifdef CONFIG_X86
 #undef pgprot_writecombine
 #define pgprot_writecombine(prot) pgprot_noncached(prot)

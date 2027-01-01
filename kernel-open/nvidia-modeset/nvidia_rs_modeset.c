@@ -51,6 +51,7 @@
 #if defined(__KERNEL__) && defined(KBUILD_MODNAME)
 #include <linux/timer.h>
 #include "../nvidia/nv_rs_wq.h"
+#include "../nvidia/nv_rs_dma.h"
 
 /* timer_delete() replaced del_timer() in 6.2; both cancel without waiting. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
@@ -85,17 +86,6 @@ static inline bool nv_rs_kms_mod_delayed_work(struct workqueue_struct *wq,
 	return queue_delayed_work(wq, dwork, delay);
 }
 
-static inline int nv_rs_kms_dma_map_sgt(struct device *dev, struct sg_table *sgt,
-					enum dma_data_direction dir, unsigned long attrs)
-{
-	int nents = dma_map_sg_attrs(dev, sgt->sgl, sgt->orig_nents, dir, attrs);
-
-	if (nents <= 0)
-		return -EIO;
-	sgt->nents = (unsigned int)nents;
-	return 0;
-}
-
 static inline u64 nv_rs_kms_ktime_get_ns(void)
 {
 	struct timespec64 ts;
@@ -112,7 +102,7 @@ static inline ktime_t nv_rs_kms_ktime_get(void)
 #define get_device(d) nv_rs_kms_get_device(d)
 #define put_device(d) nv_rs_kms_put_device(d)
 #define mod_delayed_work(wq, dwork, delay) nv_rs_kms_mod_delayed_work(wq, dwork, delay)
-#define dma_map_sgtable(dev, sgt, dir, attrs) nv_rs_kms_dma_map_sgt(dev, sgt, dir, attrs)
+#define dma_map_sgtable(dev, sgt, dir, attrs) nv_rs_dma_map_sgt(dev, sgt, dir, attrs)
 #define ktime_get() nv_rs_kms_ktime_get()
 #define ktime_get_ns() nv_rs_kms_ktime_get_ns()
 #define ktime_get_boottime_ns() nv_rs_kms_ktime_get_ns()
@@ -18515,6 +18505,9 @@ static int __init nv_rs_modeset_init(void)
 	if (ret) {
 		nv_rs_modeset_register_bar1_revoke(NULL);
 		nv_rs_modeset_set_callbacks(NULL);
+#ifndef KBUILD_MODNAME
+		destroy_workqueue(nv_rs_kms_wq);
+#endif
 		nv_rs_kms_wq = NULL;
 		kms_bar1_quiesce_free_all();
 		return ret;
