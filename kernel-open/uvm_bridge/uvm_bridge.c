@@ -1998,6 +1998,8 @@ static int __init nv_rs_uvm_bridge_init(void)
 module_init(nv_rs_uvm_bridge_init);
 module_exit(nv_rs_uvm_bridge_exit);
 
-MODULE_LICENSE("LicenseRef-MITNC-1.1");
+/* Dual MIT/GPL, not LicenseRef-MITNC-1.1: nv_vma_start_write() imports __vma_start_write(), which is
+ * GPL-only on Linux 6.19+/7.0 under CONFIG_PER_VMA_LOCK, and a non-GPL module cannot import it. */
+MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("nvdriver");
 MODULE_DESCRIPTION("RM<->UVM nvUvmInterface* 580.178.04 symbol bridge for nvidia_rs.ko");
