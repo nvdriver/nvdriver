@@ -1257,6 +1257,18 @@ static bool nv_rs_pci_pm_lendable_drop_locked(struct nv_rs_pci *p)
     return false;
 }
 
+/* Whether anything has the GPU open. Without that, no call is for it that does not open it first. */
+bool nv_rs_pci_pm_any_open(struct nv_rs_pci *p)
+{
+    unsigned long flags;
+    bool open;
+
+    spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
+    open = p->pm_lendable != 0;
+    spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
+    return open;
+}
+
 #ifdef CONFIG_PM
 /* Whether only lendable references and `others` more keep the GPU from a runtime suspend. */
 bool nv_rs_pci_pm_only_lendable(struct nv_rs_pci *p, unsigned int others)

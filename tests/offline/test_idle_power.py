@@ -83,7 +83,8 @@ struct pci_dev { struct device dev; };
 struct nv_rs_pci { struct pci_dev *pdev; unsigned int pm_lendable, pm_lent; };
 struct nv_rs_gpu_owner { struct nv_rs_pci *pci; };
 
-static struct pci_dev gpu;
+static struct pci_dev gpu, other_gpu;
+static int other_wakes, other_error;
 static struct nv_rs_pci pci = { .pdev = &gpu };
 static struct nv_rs_gpu_owner owner = { .pci = &pci };
 static int suspend_result, save_calls;
@@ -93,7 +94,13 @@ int runtime_suspend(void);
 int runtime_resume(void);
 static int resume(struct device *d)
 {
-    int error = !d->suspended ? 0 : no_power ? -EIO : runtime_resume();
+    int error;
+    if (d == &other_gpu.dev) {
+        if (!other_error)
+            other_wakes += d->suspended, d->suspended = false;
+        return other_error;
+    }
+    error = !d->suspended ? 0 : no_power ? -EIO : runtime_resume();
     if (!error)
         d->suspended = false;
     return error;
@@ -163,14 +170,16 @@ TEST = r"""
 static void (*during_look)(void);
 u32 nv_rs_ga10x_idle_blockers(u32 id, u64 limit)
 {
+    if (id == 8)
+        return NV_RS_IDLE_BLOCK_UNSUPPORTED;
     assert(id == 7);
     if (during_look)
         during_look();
     return blockers | (limit && used <= limit ? 0 : NV_RS_IDLE_BLOCK_VRAM);
 }
 static bool lost;
-bool nv_rs_ga10x_asleep(u32 id) { return asleep; }
-bool nv_rs_ga10x_not_back(u32 id) { return asleep || lost; }
+bool nv_rs_ga10x_asleep(u32 id) { return id == 7 && asleep; }
+bool nv_rs_ga10x_not_back(u32 id) { return id == 7 && (asleep || lost); }
 void nv_rs_ga10x_sleep_reserve(u32 id, bool r) { }
 bool nv_rs_ga10x_sleep_quiesce(u32 id) { return quiet; }
 static int ends;
@@ -217,7 +226,6 @@ static void asleep_now(void)
     assert(gpu.dev.suspended && asleep && paused && gpu.dev.usage == 0 && pci.pm_lent == pci.pm_lendable);
 }
 /* another GPU is probed as soon as the slot is free */
-static struct pci_dev other_gpu;
 static struct nv_rs_pci other_pci = { .pdev = &other_gpu };
 static void probe_other(void)
 {
@@ -410,18 +418,67 @@ int main(void)
     look(3);
     asleep_now();
     no_power = true;
-    assert(nv_rs_idle_get(7) == 0 && nv_rs_idle_not_back(7));
+    assert(nv_rs_idle_get(7) == 0 && nv_rs_idle_enter_gpu(7, &taken) == -EIO && !taken);
     nv_rs_pci_pm_lendable_remove(&pci);
     nv_rs_pci_power_put(&pci);
     assert(gpu.dev.usage == 0 && !pci.pm_lendable && !pci.pm_lent);
     no_power = false;
     call();
     awake_with(0);
-    assert(!nv_rs_idle_not_back(7));
-    lost = true; /* it woke without its state */
-    assert(nv_rs_idle_enter(&taken) == -EIO && gpu.dev.usage == 0);
-    assert(nv_rs_idle_not_back(7) && !nv_rs_idle_not_back(8));
+    lost = true; /* it woke without its state: nothing new, but a release keeps its power */
+    assert(nv_rs_idle_enter_gpu(7, &taken) == -EIO && !taken && gpu.dev.usage == 0);
+    taken = nv_rs_idle_get(7);
+    assert(taken && gpu.dev.usage == 1);
+    nv_rs_idle_put_all(taken);
     lost = false;
+
+    /* a system sleep that begins while it does not wake, and brings it back */
+    nv_rs_pci_power_get(&pci);
+    nv_rs_pci_pm_lendable_add(&pci);
+    look(3);
+    asleep_now();
+    no_power = true;
+    nv_rs_idle_system_sleep(true);
+    assert(gpu.dev.suspended && gpu.dev.usage == 0 && !g->look.work.queued);
+    no_power = asleep = paused = false; /* the system resume restores it, without the runtime PM callback */
+    resume_requested = false;
+    nv_rs_idle_system_sleep(false);
+    assert(resume_requested && !nv_rs_idle_is_sleep(&gpu) && gpu.dev.usage == 1 && !pci.pm_lent);
+    gpu.dev.suspended = false; /* the runtime resume finds nothing to do */
+    awake_with(1);
+
+    /* with a second GPU that cannot sleep this way */
+    assert(nv_rs_idle_arm(&other_gpu, &(struct nv_rs_gpu_owner){ .pci = &other_pci }, 8) == 0);
+    other_gpu.dev.suspended = true; /* no program has it open */
+    assert(nv_rs_idle_enter(&taken) == 0 && taken == 1 && !other_wakes);
+    nv_rs_idle_put_all(taken);
+    assert(nv_rs_idle_enter_gpu(8, &taken) == 0 && taken == 2 && other_wakes == 1); /* its own KMS operation */
+    nv_rs_idle_put_all(taken);
+    nv_rs_pci_power_get(&other_pci);
+    nv_rs_pci_pm_lendable_add(&other_pci);
+    for (int i = 0; i < 4; i++)
+        run(&nv_rs_idle_gpus[1].look.work);
+    assert(!other_gpu.dev.suspended && other_gpu.dev.usage == 1 && !other_pci.pm_lent);
+    assert(nv_rs_idle_enter(&taken) == 0 && taken == 3);
+    nv_rs_idle_put_all(taken);
+    /* one of two fails: the call is refused and the other one's reference given back; a release goes on with it */
+    other_error = -EIO;
+    assert(nv_rs_idle_enter(&taken) == -EIO && !taken && gpu.dev.usage == 1);
+    assert(nv_rs_idle_enter_gpu(7, &taken) == 0 && taken == 1);
+    nv_rs_idle_put_all(taken);
+    taken = nv_rs_idle_get_all();
+    assert(taken == 1);
+    nv_rs_idle_put_all(taken);
+    other_error = -ENODEV; /* unplugged: the calls for the first go on */
+    assert(nv_rs_idle_enter(&taken) == 0 && taken == 1);
+    nv_rs_idle_put_all(taken);
+    other_error = 0;
+    nv_rs_idle_disarm(&other_gpu);
+    nv_rs_pci_pm_lendable_remove(&other_pci);
+    nv_rs_pci_power_put(&other_pci);
+    nv_rs_pci_pm_lendable_remove(&pci);
+    nv_rs_pci_power_put(&pci);
+    awake_with(0);
 
     /* the removal */
     nv_rs_pci_power_get(&pci);

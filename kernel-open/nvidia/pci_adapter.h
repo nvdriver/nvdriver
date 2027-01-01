@@ -70,6 +70,7 @@ void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold);
 void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *pci);
 void nv_rs_pci_pm_lendable_add(struct nv_rs_pci *pci);
 void nv_rs_pci_pm_lendable_remove(struct nv_rs_pci *pci);
+bool nv_rs_pci_pm_any_open(struct nv_rs_pci *pci);
 bool nv_rs_pci_pm_only_lendable(struct nv_rs_pci *pci, unsigned int others);
 void nv_rs_pci_pm_lend(struct nv_rs_pci *pci);
 void nv_rs_pci_pm_unlend(struct nv_rs_pci *pci);

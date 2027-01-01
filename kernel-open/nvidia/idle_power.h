@@ -39,7 +39,6 @@ void nv_rs_idle_disarm(struct pci_dev *pdev);
 bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out); /* false: not armed */
 bool nv_rs_idle_armed(u32 gpu_id);
 bool nv_rs_idle_may_pause(u32 gpu_id); /* so that a new mapping has to come with the faults */
-bool nv_rs_idle_not_back(u32 gpu_id); /* after nv_rs_idle_get*(): it did not wake, or lost its state and waits for a restart */
 
 /* Wakes every armed GPU and keeps it awake until the put, because a call may reach any of them. Returns what to pass to
  * the put. May sleep; no lock of the driver may be held. */
@@ -48,6 +47,7 @@ void nv_rs_idle_put_all(u32 taken);
 /* nv_rs_idle_get_all() for a call of a program: -EIO, and nothing to put, while a GPU is not back from an idle sleep. A
  * release uses nv_rs_idle_get_all(): it has to go on. */
 int nv_rs_idle_enter(u32 *taken);
+int nv_rs_idle_enter_gpu(u32 gpu_id, u32 *taken); /* the same for a KMS operation, which is no use */
 /* The same for one GPU, from the KMS module. Does not count as use: a connector poll must not keep the GPU awake. */
 u32 nv_rs_idle_get(u32 gpu_id);
 /* A fault on a mapping that a pause took away. Does not sleep. */
@@ -73,10 +73,10 @@ static inline int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
 static inline void nv_rs_idle_disarm(struct pci_dev *pdev) { (void)pdev; }
 static inline bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out) { (void)gpu_id; (void)out; return false; }
 static inline bool nv_rs_idle_armed(u32 gpu_id) { (void)gpu_id; return false; }
-static inline bool nv_rs_idle_not_back(u32 gpu_id) { (void)gpu_id; return false; }
 static inline bool nv_rs_idle_may_pause(u32 gpu_id) { (void)gpu_id; return false; }
 static inline u32 nv_rs_idle_get_all(void) { return 0; }
 static inline int nv_rs_idle_enter(u32 *taken) { *taken = 0; return 0; }
+static inline int nv_rs_idle_enter_gpu(u32 gpu_id, u32 *taken) { (void)gpu_id; *taken = 0; return 0; }
 static inline void nv_rs_idle_put_all(u32 taken) { (void)taken; }
 static inline u32 nv_rs_idle_get(u32 gpu_id) { (void)gpu_id; return 0; }
 static inline void nv_rs_idle_fault(u32 gpu_id) { (void)gpu_id; }

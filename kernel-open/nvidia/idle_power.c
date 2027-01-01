@@ -305,11 +305,13 @@ void nv_rs_idle_disarm(struct pci_dev *pdev)
     nv_rs_pci_put(pci);
 }
 
-/* A GPU that does not come back gives no reference. */
-static u32 nv_rs_idle_take(u32 gpu_id, bool all)
+/* A GPU that does not come back gives no reference and sets `missed`. One that is gone for good does not: its removal ends
+ * the calls for it. */
+static u32 nv_rs_idle_take(u32 gpu_id, bool all, bool *missed)
 {
     u32 taken = 0;
     unsigned int i;
+    int error;
 
     if (!atomic_read(&nv_rs_idle_count))
         return 0;
@@ -322,8 +324,16 @@ static u32 nv_rs_idle_take(u32 gpu_id, bool all)
             continue;
         if (all)
             atomic64_inc(&g->activity);
-        if (nv_rs_pci_power_get(g->pci))
+        /* Suspended without a program, as without rtd3_idle: a call for another GPU leaves it off. */
+        if (all && !READ_ONCE(g->sleeping) && !nv_rs_pci_pm_any_open(g->pci))
             continue;
+        error = nv_rs_pci_power_get(g->pci);
+        if (error) {
+            *missed |= error != -ENODEV;
+            continue;
+        }
+        if (nv_rs_ga10x_not_back(g->gpu_id)) /* it has power but lost its state: a release still needs the power */
+            *missed = true;
         /* After the reference: a look for blockers that counts this take also sees the reference, or what it left. */
         atomic64_inc_return(&g->takes);
         atomic_inc(&g->users);
@@ -335,37 +345,45 @@ static u32 nv_rs_idle_take(u32 gpu_id, bool all)
 
 u32 nv_rs_idle_get_all(void)
 {
-    return nv_rs_idle_take(0, true);
+    bool missed = false;
+
+    return nv_rs_idle_take(0, true, &missed);
 }
 EXPORT_SYMBOL(nv_rs_idle_get_all);
 
-/* Fails closed for every GPU: which of them a call reaches is known only once it is decoded, and much of the RM's own
- * bookkeeping would succeed for a GPU that is off. */
-int nv_rs_idle_enter(u32 *taken)
+u32 nv_rs_idle_get(u32 gpu_id)
 {
-    unsigned int i;
-    bool back = true;
+    bool missed = false;
 
-    *taken = nv_rs_idle_get_all();
-    if (!atomic_read(&nv_rs_idle_count))
-        return 0;
-    down_read(&nv_rs_idle_sem);
-    for (i = 0; i < NV_RS_IDLE_GPUS; i++)
-        if (nv_rs_idle_gpus[i].pdev && nv_rs_ga10x_not_back(nv_rs_idle_gpus[i].gpu_id))
-            back = false;
-    up_read(&nv_rs_idle_sem);
-    if (back)
+    return nv_rs_idle_take(gpu_id, false, &missed);
+}
+EXPORT_SYMBOL(nv_rs_idle_get);
+
+static int nv_rs_idle_take_or_fail(u32 gpu_id, bool all, u32 *taken)
+{
+    bool missed = false;
+
+    *taken = nv_rs_idle_take(gpu_id, all, &missed);
+    if (!missed)
         return 0;
     nv_rs_idle_put_all(*taken);
+    *taken = 0;
     return -EIO;
+}
+
+/* Fails closed for every open GPU: which of them a call reaches is known only once it is decoded, and much of the RM's
+ * own bookkeeping would succeed for a GPU that is off. */
+int nv_rs_idle_enter(u32 *taken)
+{
+    return nv_rs_idle_take_or_fail(0, true, taken);
 }
 EXPORT_SYMBOL(nv_rs_idle_enter);
 
-u32 nv_rs_idle_get(u32 gpu_id)
+int nv_rs_idle_enter_gpu(u32 gpu_id, u32 *taken)
 {
-    return nv_rs_idle_take(gpu_id, false);
+    return nv_rs_idle_take_or_fail(gpu_id, false, taken);
 }
-EXPORT_SYMBOL(nv_rs_idle_get);
+EXPORT_SYMBOL(nv_rs_idle_enter_gpu);
 
 void nv_rs_idle_put_all(u32 taken)
 {
@@ -410,6 +428,8 @@ void nv_rs_idle_system_sleep(bool begin)
     static u32 held; /* the PM core serializes its notifiers */
     unsigned int i;
 
+    /* One that does not come back is left out: the system sleep has its own way for a GPU that is off already
+     * (nv_rs_pm_system_suspend), and refusing would keep the machine awake in a closed bag. */
     if (begin && !held)
         held = nv_rs_idle_get_all();
     down_read(&nv_rs_idle_sem);
@@ -422,6 +442,11 @@ void nv_rs_idle_system_sleep(bool begin)
             cancel_delayed_work_sync(&g->look); /* it uses the same reservation as the system sleep */
             flush_work(&g->resumed);
         } else {
+            if (READ_ONCE(g->sleeping) && !nv_rs_ga10x_asleep(g->gpu_id)) {
+                /* it came back with the system */
+                nv_rs_idle_resumed(g->pdev, !nv_rs_ga10x_not_back(g->gpu_id));
+                pm_request_resume(&g->pdev->dev);
+            }
             nv_rs_idle_queue_look(g);
         }
     }
@@ -456,12 +481,6 @@ bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out)
     spin_unlock_irqrestore(&nv_rs_idle_lock, flags);
     return armed;
 }
-
-bool nv_rs_idle_not_back(u32 gpu_id)
-{
-    return nv_rs_idle_armed(gpu_id) && nv_rs_ga10x_not_back(gpu_id);
-}
-EXPORT_SYMBOL(nv_rs_idle_not_back);
 
 /* Until a look has found that the GPU supports the sleep, a page that mmap() puts in is safe: the first pause comes two
  * looks later and finds it. */

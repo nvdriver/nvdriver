@@ -3279,7 +3279,7 @@ Existing entries keep their original numbers.
   - It stays awake while a program has a GPU VA space in UVM (CUDA), video memory is exported as a dma-buf, a head is
     lit, a KMS buffer has a BAR1 address, or something other than an open holds a runtime PM reference (`power/control`
     set to `on`). `power` names what blocked it at the last look.
-  - Every ioctl wakes every armed GPU, also one that is for another GPU, and fails with `EIO` while one of them does not
+  - Every ioctl wakes every armed GPU that is open, also one that is for another GPU, and fails with `EIO` while one of them does not
     come back.
   - Each wake-up boots GSP-RM again and queues the free client heap to be zeroed (`zero_heap_after_sleep`), as after a
     system sleep. The first `nvidia-smi` after a sleep took about 2.5 s on an RTX PRO 4000 Blackwell
