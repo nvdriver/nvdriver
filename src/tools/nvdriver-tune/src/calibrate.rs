@@ -617,15 +617,21 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
         if !gpu.has_stable_identity() {
             continue;
         }
-        if !store.profiles.contains_key(&gpu.id) {
-            let mut fresh = GpuProfile::new_for_gpu(gpu);
-            inherit_rejected_rungs(&mut fresh, store.profiles.values(), gpu);
-            store.profiles.insert(gpu.id.clone(), fresh);
+        let rejected: Vec<(u16, u16)> = gpu.uuid.as_deref().map_or_else(Vec::new, |uuid| {
+            store
+                .profiles
+                .values()
+                .filter(|p| p.id != gpu.id && p.uuid.as_deref() == Some(uuid))
+                .map(|p| (p.hbm_min_bad_ndiv, p.gpc_min_bad_ndiv))
+                .collect()
+        });
+        let entry = store.profiles.entry(gpu.id.clone()).or_insert_with(|| {
+            dirty = true;
+            GpuProfile::new_for_gpu(gpu)
+        });
+        if merge_rejected_rungs(entry, &rejected) {
             dirty = true;
         }
-        let Some(entry) = store.profiles.get_mut(&gpu.id) else {
-            continue;
-        };
         if entry.last_bdf != gpu.bdf || entry.pci_device != gpu.pci_device {
             if !entry.last_bdf.is_empty()
                 && entry.last_bdf != gpu.bdf
@@ -657,6 +663,36 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
     Ok(report)
 }
 
+/// One physical card can have saved profiles under two keys: its DSN, and its UUID after the
+/// DSN turned out to be shared (`gpu::drop_colliding_identities`), or back again. Every rung any
+/// of them rejected stays rejected for the key in use (`record_bad_*` only lowers the limit), and
+/// a saved ceiling those rejections now forbid is dropped, so the card recalibrates below them
+/// instead of running a rung that already failed on it. Ceilings are never copied between keys.
+/// Returns true when `entry` changed.
+fn merge_rejected_rungs(entry: &mut GpuProfile, rejected: &[(u16, u16)]) -> bool {
+    let before = entry.clone();
+    for &(hbm_bad, gpc_bad) in rejected {
+        entry.record_bad_hbm(hbm_bad);
+        entry.record_bad_gpc(gpc_bad);
+    }
+    let mut dropped_ceiling = false;
+    // The pending restore makes the apply pass remove the live map entry of the dropped rung.
+    if entry.hbm_ndiv != 0 && !entry.is_hbm_allowed(entry.hbm_ndiv) {
+        entry.hbm_ndiv = 0;
+        entry.pending_restore_hbm = Some(RestoreTarget::Remove);
+        dropped_ceiling = true;
+    }
+    if entry.gpc_ndiv != 0 && !entry.is_gpc_allowed(entry.gpc_ndiv) {
+        entry.gpc_ndiv = 0;
+        entry.pending_restore_gpc = Some(RestoreTarget::Remove);
+        dropped_ceiling = true;
+    }
+    if dropped_ceiling && entry.status == ProfileStatus::Calibrated {
+        entry.status = ProfileStatus::Unprofiled;
+    }
+    *entry != before
+}
+
 /// Writes active saved ceilings of currently discovered GPUs with stable hardware identity into
 /// the corresponding sysfs `*_ndiv_map` parameters while:
 /// - Respecting manual `/etc/modprobe.d` overrides (including domainless wildcards & `gpc=0`).
@@ -666,24 +702,6 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
 ///   persisting the downward sync BEFORE writing sysfs and re-checking live clock before write.
 /// - Tracking pending sysfs synchronization per clock domain (`pending_sync_hbm` / `pending_sync_gpc`).
 /// - Skipping no-op map writes so `v100_hbm_ndiv_map_gen` is not bumped unnecessarily.
-/// A card whose key changed (its DSN turned out to be shared, see
-/// `gpu::drop_colliding_identities`) gets a fresh profile under its UUID. It keeps the rungs its
-/// old profile rejected when that profile recorded this card's UUID; ceilings are not copied, so
-/// the card recalibrates, but never above a rung that already failed on it.
-fn inherit_rejected_rungs<'a>(
-    fresh: &mut GpuProfile,
-    saved: impl Iterator<Item = &'a GpuProfile>,
-    gpu: &DiscoveredGpu,
-) {
-    let Some(uuid) = gpu.uuid.as_deref() else {
-        return;
-    };
-    for old in saved.filter(|p| p.id != gpu.id && p.uuid.as_deref() == Some(uuid)) {
-        fresh.record_bad_hbm(old.hbm_min_bad_ndiv);
-        fresh.record_bad_gpc(old.gpc_min_bad_ndiv);
-    }
-}
-
 pub fn apply_profiles_to_sysfs<B: TuneBackend>(
     backend: &mut B,
     store: &mut ProfileStore,
@@ -1572,8 +1590,23 @@ pub fn reset_profiles<B: TuneBackend>(
     };
     let before = store.profiles.len();
     if let Some(target) = filter {
+        // A card's profiles under its other key (DSN vs UUID, see `merge_rejected_rungs`) go too,
+        // so the next reconcile cannot bring back rungs the operator just reset.
+        let reset_uuids: BTreeSet<String> = store
+            .profiles
+            .values()
+            .filter(|p| matches_profile_filter(p, &discovered, Some(target)))
+            .filter_map(|p| p.uuid.clone())
+            .chain(
+                discovered
+                    .iter()
+                    .filter(|g| matches_gpu_filter(g, Some(target)))
+                    .filter_map(|g| g.uuid.clone()),
+            )
+            .collect();
         store.profiles.retain(|id, p| {
-            let matches = matches_profile_filter(p, &discovered, Some(target));
+            let matches = matches_profile_filter(p, &discovered, Some(target))
+                || p.uuid.as_ref().is_some_and(|u| reset_uuids.contains(u));
             if matches {
                 push_reset_id(id);
                 // Canonicalize historical BDFs BEFORE checking successor occupancy so a
@@ -3685,6 +3718,43 @@ mod tests {
             (0, 0),
             "the other card inherits nothing"
         );
+
+        // Under its UUID, A now also rejects GPC 184. Then the second card leaves and A is keyed by
+        // its DSN again: the old profile's 184 ceiling is now rejected, so it is dropped.
+        store
+            .profiles
+            .get_mut("uuid:GPU-aaaa")
+            .unwrap()
+            .record_bad_gpc(184);
+        backend.gpus.truncate(1);
+        backend.gpus[0].dsn = Some(0x77);
+        backend.gpus[0].id = "dsn:0000000000000077".into();
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let back = &store.profiles["dsn:0000000000000077"];
+        assert_eq!(back.gpc_min_bad_ndiv, 184);
+        assert_eq!(
+            back.gpc_ndiv, 0,
+            "the rejected 184 ceiling is not applied again"
+        );
+        assert_eq!(
+            back.hbm_ndiv, 78,
+            "the HBM ceiling is still allowed and kept"
+        );
+        assert_eq!(back.status, ProfileStatus::Unprofiled);
+        assert_ne!(
+            backend
+                .maps
+                .get("v100_p0_gpc_ndiv_map")
+                .and_then(|m| m.effective_value("0000:04:00.0")),
+            Some(184)
+        );
+
+        // `reset --gpu` removes the card's profiles under both keys.
+        let cleared = reset_profiles(&mut backend, &mut store, None, Some("0000:04:00.0")).unwrap();
+        assert_eq!(cleared, 2);
+        assert!(!store.profiles.contains_key("uuid:GPU-aaaa"));
+        assert!(!store.profiles.contains_key("dsn:0000000000000077"));
+        assert!(store.profiles.contains_key("uuid:GPU-bbbb"));
     }
 
     #[test]
