@@ -108,6 +108,13 @@ pub struct OpenLoop {
     /// the ends of the move that broke off, and finishing that move would jump the core in one
     /// write.
     disputed: Option<u32>,
+    /// The word the last write to the [`disputed`](Self::disputed) request issued, recorded just
+    /// before it went out. When the readback of that write fails, the request holds this word, and
+    /// it is this driver's own even though it is not the VBIOS's and not an end of any move:
+    /// [`write`](Self::write), [`check`](Self::check) and the restore of
+    /// [`restore_all`](Self::restore_all) take it for ours and put it back. `None` while no write
+    /// to the disputed request was issued, or once its dispute is cleared.
+    attempted: Option<u32>,
     /// The chip was hot, or without a temperature, and has not been cool since. The core clock belongs
     /// at the VBIOS's, also when the move there broke off and the chip is no longer hot.
     hot: bool,
@@ -118,22 +125,30 @@ const fn ndiv(word: u32) -> u16 {
 }
 
 /// Puts one request back to `word` if it is not there, and reads it back. A word that is not one of
-/// `ours` is somebody else's and stays, and so does any word of a request a fresh move was refused
-/// at (`disputed`): this driver did not write it, whatever word it holds. The settle time follows
-/// every write, also one that fails, so that a move which comes next starts after it.
+/// `ours` is somebody else's and stays. A request a fresh move was refused at takes only the
+/// `boot` `word` itself (returned above) and `attempted`, the word the last write of this driver
+/// issued on it: that write may have landed with its readback failing, and then the request holds
+/// this driver's own word, which is put back. Any other word of the refused request is somebody
+/// else's and stays, whatever it is. The settle time follows every write, also one that fails, so
+/// that a move which comes next starts after it.
 fn restore<I: RegisterIo>(
     io: &mut I,
     request: u32,
     word: u32,
     ours: [u32; 2],
     disputed: bool,
+    attempted: Option<u32>,
     delay_us: &mut impl FnMut(&mut I, u32),
 ) -> Result<(), Error> {
     let found = io.read32(request)?;
     if found == word {
         return Ok(());
     }
-    if disputed || !ours.contains(&found) {
+    if disputed {
+        if Some(found) != attempted {
+            return Err(Error::Request(request, found));
+        }
+    } else if !ours.contains(&found) {
         return Err(Error::Request(request, found));
     }
     let written = io.write32(request, word);
@@ -171,6 +186,7 @@ impl OpenLoop {
             wanted: wanted.min(MAX_NDIV).max(now),
             restoring: None,
             disputed: None,
+            attempted: None,
             hot: false,
         })
     }
@@ -213,11 +229,12 @@ impl OpenLoop {
     /// The four requests of a [`step`](Self::step). A fresh move that meets a word it did not write is
     /// refused, and the request is recorded as [`disputed`](Self::disputed): the clocks it had already
     /// moved keep their words, and no later move, finish or restore writes on top of the refusal. The
-    /// refusal ends when the refused request holds the VBIOS's word again, or the word the last write
-    /// of this driver landed on and only its readback failed: the dispute is then cleared and the
-    /// move goes on over it, writing the request's word from there. The dispute is kept until that
-    /// write lands and reads back, so a failed write or readback keeps the ownership of the accepted
-    /// word for the next attempt.
+    /// refusal ends when the refused request holds the VBIOS's word again, or [`attempted`](Self::attempted),
+    /// the word the last write of this driver issued on it and only its readback failed: the dispute is
+    /// then cleared and the move goes on over it, writing the request's word from there. The dispute is
+    /// kept until that write lands and reads back, so a failed write or readback keeps the ownership of
+    /// the attempted word for the next attempt; a move endpoint the request holds without such a write
+    /// is not proof that this driver wrote it, and does not end the refusal.
     fn write<I: RegisterIo>(&mut self, io: &mut I, finishing: bool) -> Result<(), Error> {
         let up = self.target > self.now;
         for n in 0..CLOCKS.len() {
@@ -230,11 +247,12 @@ impl OpenLoop {
                 // The VBIOS's word is the one word of this driver that a refusal cannot be about:
                 // the request that was refused holds it again, the stranger is gone, and the move
                 // goes on over it, in both fresh and finishing mode. The word the last write of
-                // this driver landed on ends the refusal too: only its readback failed, and the
-                // word is this driver's own. The dispute is kept until the write below lands and
-                // reads back, so that a failed attempt keeps the ownership of the accepted word
-                // for the next one.
-                if found != self.boot[index] && found != new {
+                // this driver issued on it ends the refusal too, even where that write is no
+                // longer an end of the move being made: it landed, only the readback failed, and
+                // the word is this driver's own. The dispute is kept until the write below lands
+                // and reads back, so that a failed attempt keeps the ownership of the attempted
+                // word for the next one.
+                if found != self.boot[index] && Some(found) != self.attempted {
                     return Err(Error::Request(request, found));
                 }
                 cleared = true;
@@ -243,8 +261,8 @@ impl OpenLoop {
             // accepts either end. A fresh move accepts only the old one: a request that already holds
             // the new word was written by somebody else, and taking it for ours would go on moving
             // clocks on top of it. The word a cleared dispute ended on is accepted too: it is the
-            // VBIOS's, or the one the last write of this driver landed on, so the request is ours
-            // to move from there again.
+            // VBIOS's, or the one the last write of this driver issued, so the request is ours to
+            // move from there again.
             if found != old && !cleared && !(finishing && found == new) {
                 if !finishing {
                     // The refusal is recorded, so that no finishing, check or restore takes its word
@@ -253,6 +271,12 @@ impl OpenLoop {
                 }
                 return Err(Error::Request(request, found));
             }
+            if cleared {
+                // The attempted word is recorded before the write goes out: if it lands and its
+                // readback fails, the request holds this word and the next write, check or restore
+                // must still take it for this driver's own.
+                self.attempted = Some(new);
+            }
             io.write32(request, new)?;
             let kept = io.read32(request)?;
             if kept != new {
@@ -260,6 +284,7 @@ impl OpenLoop {
             }
             if cleared {
                 self.disputed = None;
+                self.attempted = None;
             }
         }
         Ok(())
@@ -366,19 +391,23 @@ impl OpenLoop {
     ) -> Result<(), Error> {
         let ends = *self.restoring.get_or_insert([self.now, self.target]);
         // The others fall after the core clock, never before it. A request the refusal stands on is
-        // refused here too, unless it holds the VBIOS's word, which ends the refusal.
+        // refused here too, unless it holds the VBIOS's word, which ends the refusal, or the word
+        // the last write of this driver issued on it, which is put back with the rest.
         let ours = self.words(0, ends);
         let disputed = self.disputed == Some(CLOCKS[0].request);
+        let attempted = if disputed { self.attempted } else { None };
         restore(
             io,
             CLOCKS[0].request,
             self.boot[0],
             ours,
             disputed,
+            attempted,
             delay_us,
         )?;
         if disputed {
             self.disputed = None;
+            self.attempted = None;
         }
         let boot = ndiv(self.boot[0]);
         (self.now, self.target) = (boot, boot);
@@ -386,16 +415,19 @@ impl OpenLoop {
         for (index, clock) in CLOCKS.iter().enumerate().skip(1) {
             let ours = self.words(index, ends);
             let disputed = self.disputed == Some(clock.request);
+            let attempted = if disputed { self.attempted } else { None };
             let restored = restore(
                 io,
                 clock.request,
                 self.boot[index],
                 ours,
                 disputed,
+                attempted,
                 delay_us,
             );
             if disputed && restored.is_ok() {
                 self.disputed = None;
+                self.attempted = None;
             }
             result = result.and(restored);
         }
@@ -406,13 +438,15 @@ impl OpenLoop {
 
     /// Refuses a request that does not hold a word of this driver: one of the two ends of the move
     /// before, or the VBIOS's after a restore that broke off. A request the refusal stands on is
-    /// refused while it holds any other word. Writes nothing.
+    /// refused while it holds any other word, the word the last write of this driver issued on it
+    /// ([`attempted`](Self::attempted)) excepted: that write may have landed with its readback
+    /// failing, and the word is this driver's own. Writes nothing.
     fn check<I: RegisterIo>(&self, io: &mut I) -> Result<(), Error> {
         let ends = self.restoring.unwrap_or([self.now, self.target]);
         for (index, clock) in CLOCKS.iter().enumerate() {
             let found = io.read32(clock.request)?;
             if self.disputed == Some(clock.request) {
-                if found != self.boot[index] {
+                if found != self.boot[index] && Some(found) != self.attempted {
                     return Err(Error::Request(clock.request, found));
                 }
                 continue;
@@ -818,6 +852,51 @@ mod tests {
             // And a further settle is not refused: the dispute is gone, not re-recorded.
             assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Ok(()));
         }
+    }
+
+    #[test]
+    fn an_attempted_write_of_a_disputed_clock_is_put_back_after_a_failed_readback() {
+        // The reviewer's scenario (#5140): at NDIV 80 a hot settle() lowers the core clock to 76
+        // and is then refused over a foreign LTC word. LTC returns to its VBIOS word, and stop()
+        // goes on over the cleared dispute: it writes LTC 73, the write lands and its readback
+        // fails. The fallback restore used to refuse LTC 73 as foreign, because a word of a
+        // disputed request is only the VBIOS's to end the refusal, and every later stop() and
+        // settle() refused it too, leaving LTC elevated. The attempted word is recorded before the
+        // write goes out, so the restore of the same stop() takes it for this driver's own and
+        // puts all four clocks back.
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        assert_eq!(card.multipliers(), [80, 77, 79, 72]);
+        let strange = 0x0020_064c;
+        card.words.insert(CLOCKS[1].request, strange);
+        card.writes.clear();
+        let error = Error::Request(CLOCKS[1].request, strange);
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
+        // The core clock fell to the first step down; the refused move wrote nothing on LTC.
+        assert_eq!(card.multipliers()[0], 76);
+        assert!(card.writes.iter().all(|write| write.0 == CLOCKS[0].request));
+        // The stranger clears to the VBIOS's word, and the readback of the LTC write fails once
+        // it has landed: stop() writes LTC 73 on its way over the cleared dispute.
+        card.words.insert(CLOCKS[1].request, VBIOS[1]);
+        card.writes.clear();
+        card.break_after_write = Some((CLOCKS[1].request, 73));
+        assert_eq!(clocks.stop(&mut card, nap), Ok(()));
+        // The write landed before its readback failed, and the restore put the boot word back.
+        assert!(card
+            .writes
+            .iter()
+            .any(|write| *write == (CLOCKS[1].request, clocks.word(1, 76))));
+        assert_eq!(card.multipliers(), [32, 60, 60, 65]);
+        assert_eq!(
+            FOUND.map(|(register, _)| card.words[&register]),
+            FOUND.map(|found| found.1)
+        );
+        // A further stop and settle are not refused: the dispute and its attempt are gone.
+        card.writes.clear();
+        assert_eq!(clocks.stop(&mut card, nap), Ok(()));
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Ok(()));
+        assert!(card.writes.is_empty());
     }
 
     #[test]
