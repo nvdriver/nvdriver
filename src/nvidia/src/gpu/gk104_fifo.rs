@@ -125,9 +125,10 @@ pub const fn translate_ramfc_write(offset: u32, mut val: u32) -> RamfcWriteActio
         }
         0xac => {
             // stock divergence SD-5358: `nouveau` writes `0x1f` here; this clears
-            // Volta's `0x20000` to `0` instead. Not REA-verified against 470.256.02.
+            // only Volta's `0x20000` bit and keeps the other bits. Not REA-verified
+            // against 470.256.02.
             RamfcWriteAction::Write {
-                value: 0,
+                value: val & !0x0002_0000,
                 extra: None,
             }
         }
@@ -233,6 +234,13 @@ mod tests {
             }
         );
         assert_eq!(
+            translate_ramfc_write(0xac, 0x0002_1234),
+            RamfcWriteAction::Write {
+                value: 0x1234,
+                extra: None,
+            }
+        );
+        assert_eq!(
             translate_ramfc_write(0xfc, 0),
             RamfcWriteAction::Write {
                 value: 0x1000_0010,
@@ -282,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn pfifo_eng_timeout_and_pbdma_ptr_ctl_helpers_match_gk104() {
+    fn pfifo_eng_timeout_and_pbdma_ptr_ctl_helpers_mask_expected_bits() {
         assert_eq!(pfifo_eng_timeout_init(0), 0x3fff_ffff);
         assert_eq!(pfifo_eng_timeout_init(0x4000_0000), 0x7fff_ffff);
         assert_eq!(pfifo_eng_timeout_init(0x8000_0000), 0xbfff_ffff);
