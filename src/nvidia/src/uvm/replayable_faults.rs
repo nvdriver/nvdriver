@@ -887,6 +887,39 @@ impl ReplayableFaultRing {
         }
     }
 
+    /// Releases every carried identity whose page now maps, before a `REPLAY_START` goes out (CodeRabbit comment
+    /// 5117680477). A path outside the fault ring (a managed-range map, a take backfill) can map a carried access's
+    /// page; the replay then completes that access and it never refaults, so no fetch releases the carry. Left
+    /// carried, a later drain would re-check it after the application freed the range, see `NoRange` and queue it:
+    /// RC recovery would then stop a channel whose access already completed. Re-checking before each replay drops
+    /// the identity while its page still maps, so the replay that resolves the access also ends its carry. A
+    /// release widens the owed replay to all PDBs: the page may sit in a PDB the batch did not name. A scrubbed
+    /// identity (`inst_ptr == 0`) is never probed, as in [`Self::drain_carried_to_queue`].
+    fn release_mapped_carried(&mut self, mapper: &mut impl FaultPageMapper) {
+        let len = usize::from(self.carried_len);
+        let mut kept = 0;
+        for offset in 0..len {
+            let slot = self.carried[offset];
+            let fault = slot.to_coalesced();
+            if fault.inst_ptr != 0
+                && matches!(
+                    mapper.map_fault_page(&fault),
+                    FaultMapResult::Mapped { .. } | FaultMapResult::AlreadyMapped { .. }
+                )
+            {
+                self.pending_replay_start = true;
+                self.record_pending_replay_pdb(None, true);
+                continue;
+            }
+            self.carried[kept] = slot;
+            kept += 1;
+        }
+        self.carried_len = kept as u8;
+        if kept == 0 {
+            self.drain_stalled = false;
+        }
+    }
+
     /// Hands the held-back identities to the recovery queue when the bounded drain cancel goes
     /// out, so `REPLAY_CANCEL_GLOBAL` ends accesses whose identity is then queued. An identity the
     /// queue already holds is dropped; one the full queue cannot take is reported missing through
@@ -1180,6 +1213,9 @@ impl ReplayableFaultRing {
         if self.pending_cancel_global && self.carried_len > 0 {
             self.drain_carried_to_queue(mapper);
             drained_carry = true;
+        } else if self.pending_replay_start && self.carried_len > 0 {
+            // A replay without a cancel: a carried identity whose page now maps is resolved by it.
+            self.release_mapped_carried(mapper);
         }
         let mut issued = self.issue_pending_replay(io)?;
         let mut cancelled = 0u32;
@@ -1464,6 +1500,11 @@ impl ReplayableFaultRing {
             self.record_pending_replay_pdb(None, true);
             self.pending_replay_start = true;
         }
+        // The carried identities belong to the ownership before the hand-over: the other servicer serviced or
+        // cancelled their accesses, or a still-waiting one faults again into this ring and is confirmed afresh. A
+        // stale carry would let a later drain queue an identity whose access already ended.
+        self.carried_len = 0;
+        self.drain_stalled = false;
         self.needs_resync = false;
         Ok(())
     }
@@ -1737,9 +1778,13 @@ impl ReplayableFaultRing {
         ring: &mut [[u32; 8]],
         out_batch: &mut [CoalescedFault],
         max_raw: u32,
+        mapper: &mut impl FaultPageMapper,
     ) -> Result<Option<FetchSummary>, NvStatus> {
         if !self.discard_unread(io, ring)? {
             return Ok(None);
+        }
+        if self.pending_replay_start && self.carried_len > 0 {
+            self.release_mapped_carried(mapper);
         }
         self.issue_pending_replay(io)?;
         for _ in 0..REFAULT_PUT_READS {
@@ -1937,7 +1982,7 @@ impl ReplayableFaultRing {
             let refetch_cap = fetch_cap.min(self.free_cancel_slots());
             // On an error the replay, and the GET if it was not written, stay owed to `finish_service_flush`.
             let Ok(Some(again)) =
-                self.flush_and_refetch(io, ring, &mut scratch[..refetch_cap], max_raw)
+                self.flush_and_refetch(io, ring, &mut scratch[..refetch_cap], max_raw, mapper)
             else {
                 break;
             };
@@ -3423,7 +3468,7 @@ mod tests {
         let mut buf = [[0u32; 8]; 8];
         let mut scratch = [CoalescedFault::empty(); 8];
         let fetched = ring_state
-            .flush_and_refetch(&mut gpu, &mut buf, &mut scratch, 16)
+            .flush_and_refetch(&mut gpu, &mut buf, &mut scratch, 16, &mut OneLivePage)
             .unwrap()
             .unwrap();
         assert!(fetched.overflow_seen);
@@ -3482,6 +3527,115 @@ mod tests {
         assert_eq!(ring_state.carried_len, 0);
         assert!(!ring_state.drain_stalled);
         assert!(!gpu.inner.writes.contains(&CANCEL_GLOBAL));
+    }
+
+    /// A carried identity whose access completes through a map and a replay outside the ring must
+    /// not reach RC recovery after its range is freed (CodeRabbit comment 5117680477). Access A is
+    /// carried; a managed-range map outside the ring maps A's page, and a pass that maps another
+    /// fault issues a `REPLAY_START`, which resolves A, so A never refaults. The application then
+    /// frees A's range. A later pass that owes a global cancel for a fatal fault drains the carry,
+    /// and the drain's re-check would see `NoRange` for A and queue it. The re-check before the
+    /// replay released A while its page still mapped.
+    #[test]
+    fn a_carried_identity_resolved_by_a_replay_does_not_reach_recovery_after_its_range_is_freed() {
+        const A_INST: u64 = 0x3_fbfd_4000;
+        const A_VA: u64 = 0xa000_0000;
+        const FATAL_INST: u64 = 0x7_fdf0_1000;
+        /// Maps the pages in `mapped`; no other page has a range.
+        struct Pages {
+            mapped: Vec<u64>,
+            calls: Vec<u64>,
+        }
+        impl FaultPageMapper for Pages {
+            fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
+                self.calls.push(fault.page_va);
+                if self.mapped.contains(&fault.page_va) {
+                    FaultMapResult::Mapped {
+                        pdb_phys: 0x1_0000_0000,
+                    }
+                } else {
+                    FaultMapResult::NoRange
+                }
+            }
+        }
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut a = CoalescedFault::empty();
+        a.inst_ptr = A_INST;
+        a.page_va = A_VA;
+        assert!(ring_state.carry_cancelled(&a));
+        ring_state.drain_stalled = true;
+
+        // A's page maps outside the ring; a pass with a mappable fault replays.
+        let mut mapper = Pages {
+            mapped: std::vec![0x7000_0000, A_VA],
+            calls: Vec::new(),
+        };
+        let mut buf = [[0u32; 8]; 8];
+        buf[0] = make_pkt(0x3_fbfd_8000, 0x7000_0000, 2, 0, true);
+        gpu.put = 1;
+        gpu.writes.clear();
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let out = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                false,
+            )
+            .unwrap();
+        assert_eq!(out.pages_mapped, 1);
+        assert_eq!(out.replay_issued, ReplayType::Start);
+        assert!(gpu.writes.contains(&REPLAY_START_ALL));
+        assert!(!gpu.writes.contains(&CANCEL_GLOBAL));
+        assert!(
+            mapper.calls.contains(&A_VA),
+            "the replay re-checked the carry"
+        );
+        assert_eq!(ring_state.carried_len, 0);
+        assert!(!ring_state.drain_stalled);
+
+        // The application frees A's range; a fatal fault owes a global cancel.
+        mapper.mapped.clear();
+        mapper.calls.clear();
+        buf[1] = make_pkt(FATAL_INST, 0xdead_beef_0000, 3, 0, true);
+        gpu.put = 2;
+        gpu.writes.clear();
+        let out = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                false,
+            )
+            .unwrap();
+        assert_eq!(out.cancelled, 1);
+        assert!(gpu.writes.contains(&CANCEL_GLOBAL));
+        assert!(ring_state.has_cancelled(&|inst| inst == FATAL_INST));
+        assert!(
+            !ring_state.has_cancelled(&|inst| inst == A_INST),
+            "A's access completed: it must not reach the recovery queue"
+        );
+        assert!(!mapper.calls.contains(&A_VA));
+    }
+
+    /// A give-back drops the carry: the identities belong to the ownership before the hand-over.
+    #[test]
+    fn a_resync_drops_the_carry() {
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut a = CoalescedFault::empty();
+        a.inst_ptr = 0x3_fbfd_4000;
+        a.page_va = 0xa000_0000;
+        assert!(ring_state.carry_cancelled(&a));
+        ring_state.drain_stalled = true;
+        ring_state.resync(&mut gpu).unwrap();
+        assert_eq!(ring_state.carried_len, 0);
+        assert!(!ring_state.drain_stalled);
     }
 
     /// A carried identity is re-checked against the mapping state when a retained global cancel
@@ -3670,10 +3824,11 @@ mod tests {
         assert_eq!(out.cancelled, 1);
     }
 
-    /// When the bounded drain releases every carried identity and nothing else owes a cancel in
-    /// the pass, the global cancel is skipped: `REPLAY_CANCEL_GLOBAL` names no fault and would end
-    /// the waiting accesses of every other context without their identities queued, while the
-    /// replay the releases owe follows the mappings that resolved them.
+    /// When the carried identities all map again and nothing else owes a cancel in the pass, the
+    /// global cancel is skipped: `REPLAY_CANCEL_GLOBAL` names no fault and would end the waiting
+    /// accesses of every other context without their identities queued, while the replay follows
+    /// the mappings that resolved them. The re-check before the confirming replay releases the
+    /// mapped identity, so the drain has nothing left to cancel.
     #[test]
     fn a_drain_that_releases_every_identity_owes_no_global_cancel() {
         let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
@@ -3715,10 +3870,10 @@ mod tests {
         assert_eq!(ring_state.cancelled_len, 0);
         assert_eq!(ring_state.carried_len, 0);
         assert!(!ring_state.pending_cancel_global);
-        // The confirming replay and the replay owed by the release both went out; no cancel between
-        // them or after.
+        // The confirming replay re-checked the carry first and released the mapped identity, so that
+        // one replay follows the mapping; no cancel after it and no second replay owed.
         assert_eq!(out.replay_issued, ReplayType::Start);
-        assert_eq!(ring_state.total_replays, 2);
+        assert_eq!(ring_state.total_replays, 1);
         assert!(!ring_state.pending_replay_start);
     }
 
