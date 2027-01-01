@@ -626,3 +626,55 @@ fn a_boot_write_with_a_failed_readback_is_adopted_and_never_raised_over() {
     assert!(card.at_boot());
     assert!(clocks.restored());
 }
+
+/// The core word of a card that the VBIOS leaves at NDIV 35 (the same stand-in upper bits).
+const GPC_BOOT_LOW: u32 = 0x0020_023c;
+
+#[test]
+fn a_core_that_boots_at_ndiv_35_is_raised_and_put_back_to_35() {
+    let mut card = Card::new();
+    card.words.insert(GPC, GPC_BOOT_LOW);
+    let mut clocks = OpenLoop::find(&mut card).unwrap();
+    assert_eq!(clocks.ndiv(), BOOT_NDIV_LOW);
+    assert!(card.writes.is_empty());
+    // A raise.
+    clocks.settle(&mut card, load(80), nap).unwrap();
+    assert_eq!(card.multipliers(), [80, 77, 72]);
+    // A hot descent stops at the boot multiplier 35: no write goes above it.
+    let hot = Sample {
+        celsius: Some(90),
+        ..load(80)
+    };
+    clocks.settle(&mut card, hot, nap).unwrap();
+    assert_eq!(card.multipliers(), [35, 36, 36]);
+    assert_eq!(card.words[&GPC], GPC_BOOT_LOW);
+    // Raised again when cool, then an idle descent to 35.
+    clocks.settle(&mut card, load(80), nap).unwrap();
+    assert_eq!(clocks.ndiv(), 80);
+    let idle = Sample {
+        busy: false,
+        idle_after: Some(3),
+        ..load(80)
+    };
+    for _ in 0..3 {
+        clocks.settle(&mut card, idle, nap).unwrap();
+    }
+    assert_eq!(card.multipliers(), [35, 36, 36]);
+    // A wanted clock at the boot multiplier writes nothing.
+    card.writes.clear();
+    clocks.settle(&mut card, load(35), nap).unwrap();
+    assert!(card.writes.is_empty());
+    // Stop puts the words found back, and every write on the way down stays at or below the last.
+    clocks.settle(&mut card, load(80), nap).unwrap();
+    card.writes.clear();
+    clocks.stop(&mut card, nap).unwrap();
+    assert_eq!(card.words[&GPC], GPC_BOOT_LOW);
+    assert_eq!(card.multipliers(), [35, 36, 36]);
+    let mut seen = [80, 77, 72];
+    for &(request, word) in &card.writes {
+        let index = REQUESTS.iter().position(|&r| r == request).unwrap();
+        assert!(ndiv(word) <= seen[index], "{request:#x} raised to {word:#x}");
+        seen[index] = ndiv(word);
+    }
+    assert!(clocks.restored());
+}

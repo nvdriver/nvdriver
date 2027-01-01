@@ -2,7 +2,8 @@
 //! The core clock of a Tesla P4 (GP104, `10de:1bb3`) in open loop, without a clock request to its PMU.
 //!
 //! The VBIOS leaves the GPC, XBAR and SYS frequency lock loops at their P8 multipliers (NDIV 36,
-//! 455.6 MHz) in the fixed mode of `SW_FREQ_REQ` (bits 3:2 = 3), and on this driver nothing moves them
+//! or 35 on some boards, 455.6 MHz) in the fixed mode of `SW_FREQ_REQ` (bits 3:2 = 3), and on
+//! this driver nothing moves them
 //! after that: CUDA runs at about 457 MHz, where stock runs about 1075 MHz under load. The registers
 //! and the 405/32 MHz step are those of `nafll_clock`.
 //!
@@ -10,8 +11,8 @@
 //! refuses to start, and once started it puts the words it found back and stops for good, on any
 //! state it did not make:
 //! - a chip that is not GP104 or a board that is not a Tesla P4;
-//! - a request that is not in the fixed mode when it is found, a core clock that is not at NDIV 36
-//!   or an XBAR or SYS clock above it;
+//! - a request that is not in the fixed mode when it is found, a core clock that is not at NDIV 35
+//!   or 36, or an XBAR or SYS clock above it;
 //! - a request that does not hold the word this driver last wrote and read back;
 //! - a rail PWM word (`0x20340`..`0x2034c`) that differs from the one found at the start, or that
 //!   does not read;
@@ -26,9 +27,13 @@ use super::bar0_poll::is_pri_fault_word;
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
-/// The multiplier the VBIOS leaves on all three loops: P8's 911 MHz GPC2CLK, XBAR2CLK and SYS2CLK
-/// (`0x2080a0a7`, capture C in `tests/oracles/gp104-p4-clock-tables.txt` [O]), 455.6 MHz at 1x.
+/// The multiplier the VBIOS leaves on all three loops of most boards: P8's 911 MHz GPC2CLK,
+/// XBAR2CLK and SYS2CLK (`0x2080a0a7`, capture C in `tests/oracles/gp104-p4-clock-tables.txt`
+/// [O]), 455.6 MHz at 1x.
 pub const BOOT_NDIV: u16 = 36;
+/// The other core multiplier a P4 VBIOS may leave (455.6 MHz at 1x is 36; this one is 35). It is
+/// accepted at start and is the floor of that card's clock, in place of [`BOOT_NDIV`].
+pub const BOOT_NDIV_LOW: u16 = 35;
 /// 1113.75 MHz, the highest core clock this driver asks for.
 ///
 /// The P4's VBIOS puts the boost virtual P-state (`0x2080a026` vP-state `0x400`, GPC2CLK 2227000 kHz)
@@ -115,8 +120,8 @@ pub struct Sample {
     pub celsius: Option<i32>,
     /// The card had work since the last sample.
     pub busy: bool,
-    /// The core multiplier asked for. Below [`BOOT_NDIV`] it is the VBIOS's, above [`MAX_NDIV`]
-    /// it is [`MAX_NDIV`].
+    /// The core multiplier asked for. At or below the boot multiplier it is the VBIOS's, above
+    /// [`MAX_NDIV`] it is [`MAX_NDIV`].
     pub wanted: u16,
     /// Samples without load after which the clocks go back to the VBIOS's. `None`: never.
     pub idle_after: Option<u32>,
@@ -136,6 +141,9 @@ const fn unreadable(word: u32) -> bool {
 pub struct OpenLoop {
     /// The requests as the VBIOS left them.
     boot: [u32; 3],
+    /// The core multiplier the VBIOS left: the floor of the core clock ([`BOOT_NDIV`] or
+    /// [`BOOT_NDIV_LOW`]).
+    floor: u16,
     /// The rail words at the start.
     rail: [u32; 4],
     /// The word each request held at its last readback.
@@ -181,11 +189,11 @@ impl OpenLoop {
         for (index, (word, &request)) in boot.iter_mut().zip(&REQUESTS).enumerate() {
             *word = io.read32(request)?;
             // A clock that something else moves, or that an earlier driver left elevated. The core
-            // is at the P8 multiplier; a follower is not above it (P8 has all three at 911 MHz 2x,
-            // but only the core clock was measured on this driver).
+            // is at the P8 multiplier (35 or 36); a follower is not above 36 (P8 has all three at
+            // 911 MHz 2x, but only the core clock was measured on this driver).
             let multiplier = ndiv(*word);
             let expected = if index == 0 {
-                multiplier == BOOT_NDIV
+                multiplier == BOOT_NDIV || multiplier == BOOT_NDIV_LOW
             } else {
                 (1..=BOOT_NDIV).contains(&multiplier)
             };
@@ -202,6 +210,7 @@ impl OpenLoop {
         }
         Ok(Self {
             boot,
+            floor: ndiv(boot[0]),
             rail,
             held: boot,
             attempted: [None; 3],
@@ -238,7 +247,7 @@ impl OpenLoop {
     /// the VBIOS's word itself at the boot multiplier.
     fn word(&self, index: usize, core: u16) -> u32 {
         let boot = self.boot[index];
-        if core <= BOOT_NDIV {
+        if core <= self.floor {
             return boot;
         }
         let share = (u32::from(core) * CLOCKS[index].percent / 100) as u16;
@@ -271,9 +280,9 @@ impl OpenLoop {
         // `hot` stays set from HOT_C until COOL_C, so between the two a hot card stays down and a
         // card that has not been hot may rise.
         if self.hot || idle {
-            BOOT_NDIV
+            self.floor
         } else {
-            sample.wanted.clamp(BOOT_NDIV, MAX_NDIV)
+            sample.wanted.clamp(self.floor, MAX_NDIV)
         }
     }
 
@@ -417,7 +426,7 @@ impl OpenLoop {
         io: &mut I,
         delay_us: &mut impl FnMut(u32),
     ) -> Result<(), Error> {
-        let stepped = self.go(io, BOOT_NDIV, delay_us);
+        let stepped = self.go(io, self.floor, delay_us);
         let mut result = Ok(());
         for index in 0..CLOCKS.len() {
             let request = CLOCKS[index].request;
