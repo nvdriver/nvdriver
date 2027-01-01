@@ -20,6 +20,7 @@ unsafe extern "C" {
     fn fixture_firmware_file_set(slot: u32, name: *const u8, data: *const u8, size: usize);
     safe fn fixture_firmware_held() -> u32;
     safe fn fixture_gp100_signed_gr_set(on: bool);
+    safe fn fixture_gp100_gpc_ndiv_set(ndiv: u32);
     safe fn fixture_gp100_signed_gr_cancel_set(on: bool);
     safe fn fixture_gp100_signed_gr_active() -> bool;
     safe fn fixture_legacy_fw_log_take() -> *const core::ffi::c_char;
@@ -112,6 +113,32 @@ pub(crate) fn take_stop(pci: *mut c_void) -> u32 {
     let reason = unsafe { nv_rs_gp100_stop_reason(pci) };
     forget_stops();
     reason
+}
+
+/// `test` with `gp100_gpc_ndiv=ndiv`.
+pub(crate) fn with_gpc_ndiv<T>(ndiv: u32, test: impl FnOnce() -> T) -> T {
+    fixture_gp100_gpc_ndiv_set(ndiv);
+    let _restore = Restore(|| fixture_gp100_gpc_ndiv_set(0));
+    test()
+}
+
+/// What [`start`] does with the clocks once the engine runs, with `gp100_gpc_ndiv` as it is.
+/// Whether a controller was found.
+pub(crate) fn raise(gr: &mut SignedGr, guard: &mut LockedGpuRegisters) -> bool {
+    let pci = guard.pci_token();
+    // SAFETY: reads the fixture's parameter.
+    gr.held.get().clocks = raise_clocks(pci, guard, unsafe { nv_rs_gp100_gpc_ndiv() });
+    gr.held.get().clocks.clock.is_some()
+}
+
+/// The core multiplier of the controller of `gr`, `None` without a controller.
+pub(crate) fn clock_ndiv(gr: &mut SignedGr) -> Option<u16> {
+    gr.held.get().clocks.clock.as_ref().map(OpenLoop::ndiv)
+}
+
+/// What a failed voltage check does with the clocks.
+pub(crate) fn lower(gr: &mut SignedGr, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    lower_clocks(guard.pci_token(), guard, &mut gr.held.get().clocks)
 }
 
 /// The log lines of this module since the last call.

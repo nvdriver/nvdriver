@@ -670,8 +670,28 @@ pub(super) struct SignedGr {
 #[derive(Default)]
 struct Held {
     session: Session,
+    clocks: Clocks,
+}
+
+/// The open-loop clocks of the session (`gp100_gpc_ndiv`, stock divergence SD-5484).
+#[derive(Default)]
+struct Clocks {
     /// `None`: the clocks are as the VBIOS set them.
-    clocks: Option<OpenLoop>,
+    clock: Option<OpenLoop>,
+    /// A step failed, or the voltage is in doubt: from now on the clocks only go back. A restore
+    /// that fails is tried again at the next check and at the release.
+    lowering: bool,
+    /// The error the log showed last, so that a restore tried every 200 ms says it once.
+    shown: Option<ClockError>,
+}
+
+impl Clocks {
+    fn report<H: Host>(&mut self, pci: *mut c_void, host: &mut H, error: ClockError) {
+        if self.shown != Some(error) {
+            self.shown = Some(error);
+            clock_error(pci, host, error);
+        }
+    }
 }
 
 impl SignedGr {
@@ -880,7 +900,10 @@ pub(super) fn start(
     };
     #[cfg(test)]
     if tests::start_works() {
-        return Ok(tests::running(firmware));
+        let mut started = tests::running(firmware);
+        // SAFETY: reads a module parameter.
+        started.held.get().clocks = raise_clocks(pci, guard, unsafe { nv_rs_gp100_gpc_ndiv() });
+        return Ok(started);
     }
     let failed = |failed: Failed| report(pci, failed);
     let load = firmware.load_acr().map_err(failed)?;
@@ -952,30 +975,32 @@ fn celsius(io: &mut impl RegisterIo) -> Option<i32> {
 }
 
 /// Moves the core clock from the 405 MHz of the VBIOS to multiplier `wanted` (stock divergence
-/// SD-GP100CLK). Without that the card works too, so an error only gets a line in the log.
+/// SD-5484). Without that the card works too, so an error only gets a line in the log.
 #[inline(never)]
-fn raise_clocks<H: Host>(pci: *mut c_void, host: &mut H, wanted: u32) -> Option<OpenLoop> {
+fn raise_clocks<H: Host>(pci: *mut c_void, host: &mut H, wanted: u32) -> Clocks {
+    let mut slot = Clocks::default();
     if wanted == 0 {
-        return None;
+        return slot;
     }
     let wanted = u16::try_from(wanted).unwrap_or(u16::MAX);
     match OpenLoop::find(host, wanted) {
         Ok(clocks) => {
-            let mut clocks = Some(clocks);
-            settle_clocks(pci, host, &mut clocks);
-            clocks
+            slot.clock = Some(clocks);
+            settle_clocks(pci, host, &mut slot);
         }
-        Err(error) => {
-            clock_error(pci, host, error);
-            None
-        }
+        Err(error) => slot.report(pci, host, error),
     }
+    slot
 }
 
 /// Follows the temperature. After an error the clocks go back to those of the VBIOS and stay there.
 #[inline(never)]
-fn settle_clocks<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Option<OpenLoop>) {
-    let Some(clocks) = slot else { return };
+fn settle_clocks<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Clocks) {
+    if slot.lowering {
+        let _ = lower_clocks(pci, host, slot);
+        return;
+    }
+    let Some(clocks) = slot.clock.as_mut() else { return };
     let before = clocks.ndiv();
     let degrees = celsius(host);
     match clocks.settle(host, degrees, H::delay_us) {
@@ -990,18 +1015,31 @@ fn settle_clocks<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Option<Open
             log(pci, what, i32::from(clocks.ndiv()));
         }
         Err(error) => {
-            clock_error(pci, host, error);
-            lower_clocks(pci, host, slot);
+            slot.report(pci, host, error);
+            let _ = lower_clocks(pci, host, slot);
         }
     }
 }
 
-/// Puts the clocks back as the VBIOS set them.
+/// Puts the clocks back as the VBIOS set them, and keeps them there for the rest of the session.
+/// A request that holds a word of somebody else is not written (`OpenLoop::stop`): the controller
+/// is kept for the next try, and the error is `-EIO`.
 #[inline(never)]
-fn lower_clocks<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Option<OpenLoop>) {
-    if let Some(mut clocks) = slot.take() {
-        if let Err(error) = clocks.stop(host, H::delay_us) {
-            clock_error(pci, host, error);
+fn lower_clocks<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Clocks) -> Result<(), i32> {
+    slot.lowering = true;
+    let Some(clocks) = slot.clock.as_mut() else {
+        return Ok(());
+    };
+    match clocks.stop(host, H::delay_us) {
+        Ok(()) => {
+            let what = c"gp100_clock: back at the clocks of the VBIOS, the core clock in steps of 12.656 MHz";
+            log(pci, what, i32::from(clocks.ndiv()));
+            slot.clock = None;
+            Ok(())
+        }
+        Err(error) => {
+            slot.report(pci, host, error);
+            Err(-5)
         }
     }
 }
@@ -1082,7 +1120,7 @@ pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
         refuse_if_stopped(pci, session);
     }
     if session.distrusted() || session.unreadable() {
-        lower_clocks(pci, &mut guard, clocks);
+        let _ = lower_clocks(pci, &mut guard, clocks);
     } else {
         settle_clocks(pci, &mut guard, clocks);
     }
@@ -1118,7 +1156,10 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
         ..
     } = gr;
     let Held { session, clocks } = held.get();
-    lower_clocks(pci, guard, clocks);
+    // The clocks go back before the PMU is stopped. An error here does not keep the falcons
+    // running: it is returned after the release, and the log says it again.
+    clocks.shown = None;
+    let clocks = lower_clocks(pci, guard, clocks);
     // `start` has parsed the same bytes. Should they have changed, the falcons are stopped anyway.
     let unload = firmware.unload_acr().ok();
     if unload.is_none() {
@@ -1129,7 +1170,7 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
         bytes: unload_image.as_slice(),
         firmware,
     });
-    release(pci, guard, session, unload)
+    release(pci, guard, session, unload).and(clocks)
 }
 
 /// The last part of [`retire`]. When the first try fails and the second one of [`finish`] leaves
