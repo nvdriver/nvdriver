@@ -141,6 +141,7 @@ pub mod gp104_ce;
 pub mod gp104_framebuffer;
 pub mod gp104_gr_boot;
 pub mod gp104_mclk;
+pub mod gp104_mclk_check;
 pub mod gp104_mclk_latch;
 pub mod gp104_nonstall;
 pub mod gp104_nvenc;

@@ -72,6 +72,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_gddr5_profile() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp104_mclk_p0() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gpu_module_init_committed() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gpu_module_get() -> bool;
@@ -2806,6 +2808,23 @@ const NOTE_GM107_GDDR5_APPLIED: u32 = 0x4c47_00bc;
 const NOTE_GM107_GDDR5_CONFIG0: u32 = 0x4c47_00bd;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GM107_GDDR5_RESTORE: u32 = 0x4c47_00be;
+/// `gp104_mclk_p0=1`: `gp104_mclk_check::Preflight::note_word`, or `u32::MAX` when the
+/// snapshot read failed.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_VERDICT: u32 = 0x4c47_0460;
+/// `gp104_mclk_check::teardown_note`: `0` when the memory clock words did not change.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_TEARDOWN: u32 = 0x4c47_0461;
+/// VBIOS Memory Clock Table row for 3003 MHz (`min | max << 16`), `0` for none, or
+/// `0x8000_0000 | status` when the table did not parse.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_RANGE: u32 = 0x4c47_0462;
+/// A `gp104_mclk_p0` value this build does not serve (treated as off).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_PARAM: u32 = 0x4c47_0463;
+/// `+ i`: word `i` of the start snapshot (`gp104_mclk_check::Snapshot::first_difference` order).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_RAW: u32 = 0x4c47_0470;
 
 #[cfg(not(nv_rs_edu_guest))]
 struct ColdIrqPublish(*mut core::ffi::c_void);
@@ -4638,6 +4657,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                 }
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+                #[cfg(not(nv_rs_edu_guest))]
+                let gp104_mclk_start = if profile.id == ChipId::Gp104 {
+                    gp104_mclk_check_start(pci, lease)
+                } else {
+                    None
+                };
                 if let Some(what) = profile.id.no_compute_log() {
                     nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
                 }
@@ -4772,6 +4797,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some(meter) = &ba_power {
                     stop_ba_power(lease, meter.get());
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(start) = gp104_mclk_start.as_ref() {
+                    gp104_mclk_check_end(pci, lease, start);
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some((snap, slot_idx)) = gm107_gddr5_saved {
@@ -6197,6 +6226,115 @@ fn gm107_gddr5_has_pending_candidate(
             && slot.ident.pci_device == pci_device
             && (slot.ident.dsn == 0 || dsn == 0 || slot.ident.dsn == dsn)
     })
+}
+
+/// `gp104_mclk_p0=1` on a Tesla P4: reads the memory clock, FBPA training and rank words,
+/// parses the VBIOS Memory Clock Table and notes the P0-switch verdict
+/// (`gp104_mclk_check::preflight`). Writes no register. Returns the snapshot for the
+/// teardown comparison, or `None` when the check is off or could not read the card.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mclk_check_start(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+) -> Option<nv_rs_core::gpu::gp104_mclk_check::Snapshot> {
+    use nv_rs_core::gpu::gp104_mclk_check::{self as check, Mode};
+    // SAFETY: reads a module parameter; no preconditions.
+    match Mode::from_param(unsafe { nv_rs_gp104_mclk_p0() }) {
+        Ok(Mode::Off) => return None,
+        Ok(Mode::Check) => {}
+        Err(value) => {
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_PARAM, value) };
+            return None;
+        }
+    }
+    // SAFETY: called from the runtime worker with a valid `GpuLease` and no register lock held.
+    let mut guard = unsafe { lease.lock_register_io() }.ok()?;
+    let snap = match check::Snapshot::read(&mut guard) {
+        Ok(snap) => snap,
+        Err(_) => {
+            drop(guard);
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, u32::MAX) };
+            return None;
+        }
+    };
+    if snap.pci_id != nv_rs_core::gpu::gp104_mclk::PCI_ID_TESLA_P4 {
+        return None;
+    }
+    let (verdict, range) = gp104_mclk_preflight(&mut guard, &snap);
+    drop(guard);
+    let words = [snap.pci_id]
+        .into_iter()
+        .chain(snap.clock)
+        .chain(snap.training)
+        .chain(snap.fbpa_050)
+        .chain([snap.substate_ctrl]);
+    for (i, word) in words.enumerate() {
+        // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+        unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_RAW + i as u32, word) };
+    }
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GP104_MCLK_RANGE, range);
+        nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, verdict);
+    }
+    Some(snap)
+}
+
+/// Parses the PROM VBIOS Memory Clock Table and runs the preflight. Kept out of line so
+/// the table (and the parser's own frame) stay off the caller's stack frame.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mclk_preflight(
+    guard: &mut LockedGpuRegisters,
+    snap: &nv_rs_core::gpu::gp104_mclk_check::Snapshot,
+) -> (u32, u32) {
+    use nv_rs_core::gpu::{gp104_mclk, gp104_mclk_check as check};
+    let mut table = gp104_mclk::Gp104ClockTable::EMPTY;
+    let parsed = gp104_mclk_parse_table(guard, &mut table);
+    let verdict = check::preflight(snap, parsed.map(|()| &table));
+    let range = match (parsed, verdict.p0_range) {
+        (Err(status), _) => 0x8000_0000 | (status.0 & 0x7fff_ffff),
+        (Ok(()), Some((min, max))) => u32::from(min) | u32::from(max) << 16,
+        (Ok(()), None) => 0,
+    };
+    (verdict.note_word(), range)
+}
+
+/// Opens the PROM VBIOS through BAR0 and decodes its Memory Clock Table into `table`
+/// (`gp104_mclk::parse_gp104_clock_table`, which leaves `table` as it was on failure).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mclk_parse_table(
+    guard: &mut LockedGpuRegisters,
+    table: &mut nv_rs_core::gpu::gp104_mclk::Gp104ClockTable,
+) -> Result<(), NvStatus> {
+    use nv_rs_core::gpu::{gp104_mclk, rom::PROM_BASE, vbios_image::VbiosImage};
+    let mut image = VbiosImage::open(|off| guard.read(PROM_BASE + off).ok(), true)
+        .map_err(|_| NvStatus(0xffff))?;
+    gp104_mclk::parse_gp104_clock_table(&mut image, table)
+}
+
+/// `gp104_mclk_p0=1` teardown: reads the words again and notes the first that changed.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mclk_check_end(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    start: &nv_rs_core::gpu::gp104_mclk_check::Snapshot,
+) {
+    use nv_rs_core::gpu::gp104_mclk_check as check;
+    // SAFETY: called from the runtime worker with a valid `GpuLease` and no register lock held.
+    let end = match unsafe { lease.lock_register_io() } {
+        Ok(mut guard) => check::Snapshot::read(&mut guard),
+        Err(_) => Err(NvStatus(0xffff)),
+    };
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GP104_MCLK_TEARDOWN, check::teardown_note(start, end))
+    };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
