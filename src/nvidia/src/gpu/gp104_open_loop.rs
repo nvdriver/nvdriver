@@ -327,22 +327,24 @@ impl OpenLoop {
         Ok(())
     }
 
-    /// Steps from the core clock now to `core`, [`STEP`] multipliers at a time.
+    /// Steps from the core clock now to `core`, [`STEP`] multipliers at a time. Before each step the
+    /// requests are read back, so a target is never picked from a multiplier the card no longer holds.
     fn go<I: RegisterIo>(
         &mut self,
         io: &mut I,
         core: u16,
         delay_us: &mut impl FnMut(u32),
     ) -> Result<(), Error> {
-        if self.ndiv() == core {
-            // No move reads the requests, and a clock may be somebody else's by now.
+        loop {
+            // A write that landed with a failed readback is adopted here, before `now` is read, so
+            // a descent never raises a clock over a boot word that was already written.
             for index in 0..CLOCKS.len() {
                 self.expect(io, index)?;
             }
-            return Ok(());
-        }
-        while self.ndiv() != core {
             let now = self.ndiv();
+            if now == core {
+                return Ok(());
+            }
             let next = if core > now {
                 core.min(now + STEP)
             } else {
@@ -353,7 +355,6 @@ impl OpenLoop {
             delay_us(SETTLE_US);
             result?;
         }
-        Ok(())
     }
 
     /// Reads request `index` and refuses any word but the one it held last. A write whose readback

@@ -575,3 +575,54 @@ fn an_incomplete_rollback_is_retried_at_every_sample_and_never_raises() {
     assert_eq!(clocks.settle(&mut card, load(80), nap), Err(Error::Halted));
     assert!(card.writes.is_empty());
 }
+
+#[test]
+fn a_retry_after_ignored_restore_writes_never_raises_a_clock() {
+    let mut card = Card::new();
+    let mut clocks = raised(&mut card, 80);
+    // The core ignores its writes: the restore leaves it at 80.
+    card.stuck = Some(GPC);
+    assert!(clocks.stop(&mut card, nap).is_err());
+    assert_eq!(card.multipliers()[0], 80);
+    // The core takes writes again; a hot sample retries the restore.
+    card.stuck = None;
+    card.writes.clear();
+    let hot = Sample {
+        celsius: Some(90),
+        ..load(80)
+    };
+    assert_eq!(clocks.settle(&mut card, hot, nap), Err(Error::Halted));
+    assert!(card.at_boot());
+    // Every retry write lowers its request: none raises a clock, not only the final words.
+    let mut seen = [80, BOOT_NDIV, BOOT_NDIV];
+    assert!(!card.writes.is_empty());
+    for &(request, word) in &card.writes {
+        let index = REQUESTS.iter().position(|&r| r == request).unwrap();
+        assert!(ndiv(word) <= seen[index], "{request:#x} raised to {word:#x}");
+        seen[index] = ndiv(word);
+    }
+}
+
+#[test]
+fn a_boot_write_with_a_failed_readback_is_adopted_and_never_raised_over() {
+    let mut card = Card::new();
+    let mut clocks = raised(&mut card, 80);
+    // The first step down of the core fails, so the restore writes the boot word directly and
+    // the word lands, but its readback fails.
+    card.write_fault = Some((GPC, 76));
+    card.break_after_write = Some((GPC, BOOT_NDIV));
+    assert!(clocks.stop(&mut card, nap).is_err());
+    assert_eq!(ndiv(card.words[&GPC]), BOOT_NDIV);
+    assert_eq!(clocks.ndiv(), 80);
+    // The retry adopts the boot word the core holds and writes nothing above it.
+    card.write_fault = None;
+    card.writes.clear();
+    let hot = Sample {
+        celsius: Some(90),
+        ..load(80)
+    };
+    assert_eq!(clocks.settle(&mut card, hot, nap), Err(Error::Halted));
+    assert!(card.writes.is_empty());
+    assert!(card.at_boot());
+    assert!(clocks.restored());
+}
