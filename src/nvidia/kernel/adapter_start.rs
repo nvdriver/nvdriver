@@ -7942,7 +7942,7 @@ mod pm_verify_tests {
         }
     }
 
-    /// Stock divergence SD-P100IDLE: after `idle_pstate_delay_s` (5 s = 25 checks) without work
+    /// Stock divergence SD-5510: after `idle_pstate_delay_s` (5 s = 25 checks) without work
     /// the raised clocks go back to the VBIOS's, as stock's P100 runs 405 MHz at idle; the first
     /// check with work raises them again; a little work inside the delay starts it again. The
     /// release puts the VBIOS's words back once more, and finds nothing to do while parked.
@@ -7973,7 +7973,7 @@ mod pm_verify_tests {
         });
     }
 
-    /// Stock divergence SD-P100BOOST: `gp100_gpc_ndiv` above 80 (here 105, stock's 1328.9 MHz
+    /// Stock divergence SD-5514: `gp100_gpc_ndiv` above 80 (here 105, stock's 1328.9 MHz
     /// under load) runs at 80, the log says why once, and neither voltage regulator is written.
     #[test]
     fn a_p100_core_clock_above_80_runs_at_80_and_writes_no_voltage() {
