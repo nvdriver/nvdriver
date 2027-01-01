@@ -1050,6 +1050,7 @@ impl LiveIrqContext {
             pgraph_fifo_restore_pending: self.pgraph_fifo_restore_pending.load(Ordering::Acquire),
             hub_paused_for_capacity: self.hub_paused_for_capacity.load(Ordering::Acquire),
             quarantined_hub_fault: self.quarantined_hub_fault.load(),
+            ..StormGuardedServicer::new(0)
         }
     }
 
