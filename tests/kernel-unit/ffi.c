@@ -2689,6 +2689,12 @@ bool nv_rs_gp100_signed_gr(void) { return fixture_gp100_signed_gr; }
 static u32 fixture_gp100_gpc_ndiv;
 void fixture_gp100_gpc_ndiv_set(u32 ndiv) { fixture_gp100_gpc_ndiv = ndiv; }
 u32 nv_rs_gp100_gpc_ndiv(void) { return fixture_gp100_gpc_ndiv; }
+/* idle_pstate and idle_pstate_delay_s of gpu_owner.c, with its defaults. */
+static bool fixture_idle_pstate = true;
+static u32 fixture_idle_pstate_delay_s = 5;
+void fixture_idle_pstate_set(bool on, u32 delay_s) { fixture_idle_pstate = on; fixture_idle_pstate_delay_s = delay_s; }
+bool nv_rs_idle_pstate(void) { return fixture_idle_pstate; }
+u32 nv_rs_idle_pstate_delay_s(void) { return fixture_idle_pstate_delay_s; }
 u32 nv_rs_gp100_stop_reason(void *);
 int nv_rs_gp100_check_stopped(void *pci) { return nv_rs_gp100_stop_reason(pci) ? -5 : 0; }
 void nv_rs_gp100_signed_gr_log(void *, u32, u32, u32) { abort(); }

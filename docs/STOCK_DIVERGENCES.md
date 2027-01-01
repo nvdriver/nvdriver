@@ -469,8 +469,9 @@ Existing entries keep their original numbers.
   puts the VBIOS's words back before the PMU is stopped; when it could not, it returns `-EIO` after the release and the
   card does not open again before the module is reloaded (`Stop::Restore`), as for any register that was not put back. Every
   end of the runtime goes through it: unbind and module unload, shutdown, system suspend and AER recovery. A card
-  whose four requests are not the VBIOS's known words is left alone. The clock stays at 1012.5 MHz while the card is
-  idle, and the power is not read or limited (the board's power is not read with `gp100_signed_gr=1`).
+  whose four requests are not the VBIOS's known words is left alone. With `idle_pstate=1` (the default) the clocks go
+  back to the VBIOS's while the card has no work (SD-P100IDLE); with `idle_pstate=0` the clock stays at 1012.5 MHz while
+  the card is idle. The power is not read or limited (the board's power is not read with `gp100_signed_gr=1`).
 - **Why:** no clock request to this PMU firmware is known to be safe (SD-262), and at the VBIOS's clocks a P100 is
   about half as fast as stock on CUDA work. The limit is a clock at which stock needs no more voltage than the VBIOS
   sets: in 97 points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value
@@ -485,6 +486,38 @@ Existing entries keep their original numbers.
   `kernel-open/nvidia/gpu_owner.c`.
 - **Status:** open. Not run on hardware at this commit (hw-results request `p100-open-loop-wire`). More than 1012.5 MHz
   needs a voltage change, which is not written yet.
+
+### SD-P100IDLE: raised GP100 clocks go back to the VBIOS's after `idle_pstate_delay_s` without work
+
+- **Stock:** a Tesla P100 PCIe 16 GB under 580.x stays in P0 all the time, also at idle: its VBIOS has one performance
+  level, P0 [D] (see `GpuFacts::p8_ceiling_khz`). Its core clock follows the load inside P0: 405 MHz (the VBIOS's boot
+  clock) at idle with clock event reason `0x1` (GPU idle), the application clock under load, and back at 405 MHz about
+  1.5 to 4 s after the load ends; the memory stays at 715 MHz and the PCIe link at its speed
+  (`docs/FIELD-REPORT-tesla-p100-stock-baseline.md`, "Clocks, power and temperature" [O]; idle 39 W on that
+  machine). SD-5484's "an idle card drops to P8" is the P-state of other boards; a P100 does not have P8.
+- **nvdriver:** with `gp100_gpc_ndiv` set (SD-5484) and `idle_pstate=1` (master's default), the 200 ms check of the
+  runtime worker feeds master's idle governor (`pmu_pmgr::IdlePstateGovernor`, the one GV100 uses): a check has work
+  when the RM's activity epoch moved since the last check (`rmapi_node::gpu_activity_epoch`, an RM call that scheduled
+  work) or `NV_PGRAPH_STATUS` (`0x400700`) is not 0 or does not read. After `idle_pstate_delay_s` (default 5) seconds of
+  checks without work `gp100_open_loop::OpenLoop::stop` puts the VBIOS's four words back, stepped down as at the
+  release; the first check with work finds the controller again at the VBIOS's words (so a clock that somebody else
+  moved in the meantime is left alone for the session) and raises it, under the same thermal rule (not above the
+  VBIOS's from 80 °C until 70 °C). A restore that fails turns into SD-5484's "back for the rest of the session". The
+  P-state stays P0, as stock's; `idle_pstate_gpc_khz` does not apply (the idle clock is the VBIOS's 405 MHz). Nothing
+  changes with `gp100_gpc_ndiv=0`, where the clocks are the VBIOS's all the time, or with `idle_pstate=0`.
+- **Why:** the goal is stock's idle behaviour and power: without this a P100 with `gp100_gpc_ndiv=80` idles at
+  1012.5 MHz. The governor and its parameters are master's, so the P100 idles as the GV100 path and the P4 path
+  (SD-5499) do, with the same knobs. The load signal is the one of SD-5499, because a CUDA program submits its work
+  through its own GPFIFO and doorbell, past the RM, so the RM epoch alone does not see a running kernel.
+- **Stock's likely reason:** Guess: stock's PMU lowers the clock it asks for when its load counters are idle, to save
+  power and heat.
+- **Suspect it when:** a P100 with `gp100_gpc_ndiv` set is slow for the first 200 ms of a burst after a pause of more
+  than `idle_pstate_delay_s`; its core clock stays at 1012.5 MHz with no program running (`NV_PGRAPH_STATUS` reads
+  busy at idle); the log has `gp100_clock: no work` while a program runs; power at idle is above stock's.
+- **Code:** `src/nvidia/kernel/gp100_signed_gr.rs` (`follow_load`, `has_work`, `park_clocks`, `unpark_clocks`), comment
+  `stock divergence SD-P100IDLE`.
+- **Status:** open. Kernel unit tests only at this commit; hardware request `p100-idle` in hw-results/QUEUE.md (idle
+  power, P-state and clock words for 60 s idle, then load, then idle, next to stock).
 
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
 

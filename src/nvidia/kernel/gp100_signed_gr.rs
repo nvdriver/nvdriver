@@ -29,6 +29,7 @@ use nv_rs_core::gpu::{
     gp100_acr::{AcrFirmware, LoadRecords},
     gp100_gr_init::{self, Topology},
     gp100_inforom,
+    ctxsw_dump::NV_PGRAPH_STATUS,
     gp100_open_loop::{Error as ClockError, OpenLoop},
     gp100_secure_boot::{
         self as secure_boot,
@@ -41,6 +42,7 @@ use nv_rs_core::gpu::{
     gr_golden::GoldenRegions,
     gr_netlist::{self, Netlist},
     pmu_fbq::Transport,
+    pmu_pmgr::{IdlePstateGovernor, IdlePstateMode},
     registers::RegisterIo,
     thermal_power::{die_temperature_celsius, DieSensor},
     vbios_devinit::{parse_inforom_pbl_entries_with_checksum, PblEntries},
@@ -51,6 +53,9 @@ use nv_rs_core::le::idx;
 unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
     fn nv_rs_gp100_gpc_ndiv() -> u32;
+    fn nv_rs_idle_pstate() -> bool;
+    fn nv_rs_idle_pstate_delay_s() -> u32;
+    fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
     fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
     fn nv_rs_pci_signed_gr_begin(pci: *mut c_void) -> i32;
@@ -72,6 +77,8 @@ unsafe extern "C" {
 
 /// What failed before the signed start wrote a register, a [`Prepare`] value, then the errno.
 const NOTE_PREPARE_STEP: u32 = 0x4c47_0301;
+/// [`check_in_use`] runs every 200 ms.
+const CHECKS_PER_SECOND: u8 = 5;
 /// The multiplier of the core clock after a move.
 const NOTE_CLOCK: u32 = 0x4c47_0390;
 /// The register and the word that ended the last move of a clock.
@@ -683,6 +690,27 @@ struct Clocks {
     lowering: bool,
     /// The error the log showed last, so that a restore tried every 200 ms says it once.
     shown: Option<ClockError>,
+    /// `gp100_gpc_ndiv` at the start: where the clocks go again when work comes back after idle.
+    wanted: u16,
+    /// The VBIOS's clocks while the card has no work (`idle_pstate`, stock divergence SD-P100IDLE).
+    idle: Idle,
+}
+
+/// The idle drop of the raised clocks (stock divergence SD-P100IDLE). Stock's Tesla P100 stays in
+/// P0 and runs its core at 405 MHz, the VBIOS's clock, while it has no work, and at its application
+/// clock while it has some (`docs/FIELD-REPORT-tesla-p100-stock-baseline.md`, "Clocks, power and
+/// temperature" [O]). The raised clocks do the same here: master's idle governor
+/// ([`IdlePstateGovernor`], `idle_pstate` and `idle_pstate_delay_s`) puts the VBIOS's words back
+/// after that many seconds without work, and the first check with work raises them again.
+#[derive(Default)]
+struct Idle {
+    governor: IdlePstateGovernor,
+    /// `rmapi_node::gpu_activity_epoch` at the last check.
+    epoch: u32,
+    /// Checks since the governor's last second: it counts seconds, the checks come every 200 ms.
+    checks: u8,
+    /// The clocks are the VBIOS's because the card had no work, not because of an error.
+    parked: bool,
 }
 
 impl Clocks {
@@ -983,6 +1011,9 @@ fn raise_clocks<H: Host>(pci: *mut c_void, host: &mut H, wanted: u32) -> Clocks 
         return slot;
     }
     let wanted = u16::try_from(wanted).unwrap_or(u16::MAX);
+    slot.wanted = wanted;
+    // SAFETY: the token of the adapter the caller holds.
+    slot.idle.epoch = crate::rmapi_node::gpu_activity_epoch(unsafe { nv_rs_pci_gpu_id(pci) });
     match OpenLoop::find(host, wanted) {
         Ok(clocks) => {
             slot.clock = Some(clocks);
@@ -1017,6 +1048,102 @@ fn settle_clocks<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Clocks) {
         Err(error) => {
             slot.report(pci, host, error);
             let _ = lower_clocks(pci, host, slot);
+        }
+    }
+}
+
+/// Whether the card has work: an RM call that scheduled some since the last check
+/// (`rmapi_node::gpu_activity_epoch`), or graphics/compute busy now. A status that does not read
+/// counts as work, so that a card in doubt keeps its clocks.
+fn has_work<H: Host>(pci: *mut c_void, host: &mut H, idle: &mut Idle) -> bool {
+    // SAFETY: the token of the adapter the caller holds.
+    let epoch = crate::rmapi_node::gpu_activity_epoch(unsafe { nv_rs_pci_gpu_id(pci) });
+    let scheduled = epoch != idle.epoch;
+    idle.epoch = epoch;
+    scheduled || host.read32(NV_PGRAPH_STATUS) != Ok(0)
+}
+
+/// One 200 ms check of the raised clocks: master's idle governor decides from the load whether
+/// they belong at the VBIOS's (no work for `idle_pstate_delay_s`) or raised, and a raised clock
+/// then follows the temperature. Stock divergence SD-P100IDLE.
+#[inline(never)]
+fn follow_load<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Clocks) {
+    if slot.lowering || slot.wanted == 0 {
+        settle_clocks(pci, host, slot);
+        return;
+    }
+    let busy = has_work(pci, host, &mut slot.idle);
+    // The seconds without work count from the last check with work.
+    slot.idle.checks = if busy { 0 } else { slot.idle.checks + 1 };
+    let second = slot.idle.checks >= CHECKS_PER_SECOND;
+    if second {
+        slot.idle.checks = 0;
+    }
+    // SAFETY: both read a module parameter.
+    let (enabled, delay_s) = unsafe { (nv_rs_idle_pstate(), nv_rs_idle_pstate_delay_s()) };
+    let mut governor = slot.idle.governor;
+    let wanted = slot.wanted;
+    governor.tick_with_clock_paced(
+        enabled,
+        delay_s,
+        if busy { 100 } else { 0 },
+        false,
+        0,
+        wanted,
+        second,
+        |mode, _| match mode {
+            IdlePstateMode::LowPower => park_clocks(pci, host, slot),
+            IdlePstateMode::Active => {
+                unpark_clocks(pci, host, slot);
+                true
+            }
+        },
+    );
+    slot.idle.governor = governor;
+    if governor.mode() == IdlePstateMode::Active {
+        settle_clocks(pci, host, slot);
+    }
+}
+
+/// The card has had no work for `idle_pstate_delay_s`: the clocks go back to the VBIOS's, as
+/// stock's do. Whether the governor may count the card as idle. A restore that fails turns into
+/// [`lower_clocks`]: the clocks only go back from then on.
+#[inline(never)]
+fn park_clocks<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Clocks) -> bool {
+    let Some(clocks) = slot.clock.as_mut() else {
+        // Nothing raised: a controller that was never found stays so.
+        return true;
+    };
+    match clocks.stop(host, H::delay_us) {
+        Ok(()) => {
+            let what = c"gp100_clock: no work, back at the clocks of the VBIOS, the core clock in steps of 12.656 MHz";
+            log(pci, what, i32::from(clocks.ndiv()));
+            host.note(NOTE_CLOCK, u32::from(clocks.ndiv()));
+            slot.clock = None;
+            slot.idle.parked = true;
+            true
+        }
+        Err(error) => {
+            slot.report(pci, host, error);
+            let _ = lower_clocks(pci, host, slot);
+            false
+        }
+    }
+}
+
+/// Work again after [`park_clocks`]: the controller is found again at the VBIOS's words, which
+/// refuses any other word as the start does, and [`settle_clocks`] raises it.
+#[inline(never)]
+fn unpark_clocks<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Clocks) {
+    if !core::mem::take(&mut slot.idle.parked) {
+        return;
+    }
+    match OpenLoop::find(host, slot.wanted) {
+        Ok(clocks) => slot.clock = Some(clocks),
+        Err(error) => {
+            // Somebody else moved a clock while this driver had none raised: it is theirs now.
+            slot.report(pci, host, error);
+            slot.lowering = true;
         }
     }
 }
@@ -1122,7 +1249,7 @@ pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
     if session.distrusted() || session.unreadable() {
         let _ = lower_clocks(pci, &mut guard, clocks);
     } else {
-        settle_clocks(pci, &mut guard, clocks);
+        follow_load(pci, &mut guard, clocks);
     }
 }
 

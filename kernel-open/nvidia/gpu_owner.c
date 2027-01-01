@@ -349,7 +349,7 @@ MODULE_PARM_DESC(gp100_signed_gr, "Opt in to starting FECS and GPCCS on a Tesla 
 bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
 static unsigned int gp100_gpc_ndiv;
 module_param(gp100_gpc_ndiv, uint, 0400);
-MODULE_PARM_DESC(gp100_gpc_ndiv, "Tesla P100 with gp100_signed_gr=1: the core clock as a multiple of 12.65625 MHz. The highest is 80 = 1012.5 MHz, which needs no other voltage than the one the VBIOS sets, and the card goes back to the VBIOS's 405 MHz from 80 C until it is at 70 C. 0 = leave the clock alone, stock divergence SD-5484 (default: 0)");
+MODULE_PARM_DESC(gp100_gpc_ndiv, "Tesla P100 with gp100_signed_gr=1: the core clock as a multiple of 12.65625 MHz. The highest is 80 = 1012.5 MHz, which needs no other voltage than the one the VBIOS sets, and the card goes back to the VBIOS's 405 MHz from 80 C until it is at 70 C, and with idle_pstate=1 after idle_pstate_delay_s without work until the next work. 0 = leave the clock alone, stock divergence SD-5484 (default: 0)");
 u32 nv_rs_gp100_gpc_ndiv(void) { return gp100_gpc_ndiv; }
 /* A reboot, a power off or a kexec has begun: no GP100 is opened any more, stock divergence SD-262. A sleep does not
  * count: the machine runs again before its devices resume. */

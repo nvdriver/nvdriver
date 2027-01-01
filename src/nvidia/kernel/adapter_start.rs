@@ -124,6 +124,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn fixture_gp100_cold_post_set(value: bool);
     #[cfg(test)]
+    fn fixture_idle_pstate_set(on: bool, delay_s: u32);
+    #[cfg(test)]
     fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
     #[cfg(test)]
     fn fixture_mmio_after_reads(offset: u64, reads: u32, value: u32);
@@ -7908,6 +7910,112 @@ mod pm_verify_tests {
             }
             assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
             assert_eq!(clock_words(), VBIOS_CLOCKS);
+        });
+    }
+
+    /// `NV_PGRAPH_STATUS`, the load signal of the idle drop besides the RM's activity epoch.
+    const PGRAPH_STATUS: u64 = 0x40_0700;
+    const IDLE: &str = "gp100_clock: no work, back at the clocks of the VBIOS, the core clock in steps of 12.656 MHz: 80";
+
+    /// `test` with `idle_pstate=on` and `idle_pstate_delay_s=delay_s`, the defaults afterwards.
+    fn with_idle_pstate<T>(on: bool, delay_s: u32, test: impl FnOnce() -> T) -> T {
+        struct Defaults;
+        impl Drop for Defaults {
+            fn drop(&mut self) {
+                // SAFETY: the fixture's parameters, which only the tests set.
+                unsafe { fixture_idle_pstate_set(true, 5) };
+            }
+        }
+        // SAFETY: as above.
+        unsafe { fixture_idle_pstate_set(on, delay_s) };
+        let _defaults = Defaults;
+        test()
+    }
+
+    /// `checks` checks of the runtime worker with graphics idle (`busy` false) or busy.
+    fn checks(lease: &gpu::GpuLease, gr: &mut crate::gp100_signed_gr::SignedGr, busy: bool, checks: u32) {
+        // SAFETY: the fixture owns this register map.
+        unsafe { fixture_mmio_set(PGRAPH_STATUS, u32::from(busy)) };
+        for _ in 0..checks {
+            check_in_use(lease, gr);
+        }
+    }
+
+    /// Stock divergence SD-P100IDLE: after `idle_pstate_delay_s` (5 s = 25 checks) without work
+    /// the raised clocks go back to the VBIOS's, as stock's P100 runs 405 MHz at idle; the first
+    /// check with work raises them again; a little work inside the delay starts it again. The
+    /// release puts the VBIOS's words back once more, and finds nothing to do while parked.
+    #[test]
+    fn raised_p100_clocks_go_back_to_the_vbios_clocks_at_idle_and_up_again_with_work() {
+        use crate::gp100_signed_gr::tests::{clock_ndiv, log_lines};
+        with_raised_clocks(|lease, mut gr| {
+            checks(lease, &mut gr, false, 24);
+            assert_eq!((clock_words(), log_lines()), (RAISED_CLOCKS, String::new()));
+            checks(lease, &mut gr, false, 1);
+            assert_eq!((clock_words(), clock_ndiv(&mut gr)), (VBIOS_CLOCKS, None));
+            assert!(log_lines().contains(IDLE));
+            checks(lease, &mut gr, false, 50);
+            assert_eq!((clock_words(), log_lines()), (VBIOS_CLOCKS, String::new()));
+            checks(lease, &mut gr, true, 1);
+            assert_eq!((clock_words(), clock_ndiv(&mut gr)), (RAISED_CLOCKS, Some(80)));
+            assert!(log_lines().contains(RAISED));
+            // Work 4.8 s into the delay counts it from 0 again.
+            checks(lease, &mut gr, false, 24);
+            checks(lease, &mut gr, true, 1);
+            checks(lease, &mut gr, false, 24);
+            assert_eq!(clock_words(), RAISED_CLOCKS);
+            checks(lease, &mut gr, false, 1);
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+            log_lines();
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+        });
+    }
+
+    /// `idle_pstate=0` keeps the raised clocks through any idle time, and turning it off while
+    /// parked raises them at the next check.
+    #[test]
+    fn idle_pstate_off_keeps_the_raised_p100_clocks() {
+        with_raised_clocks(|lease, mut gr| {
+            with_idle_pstate(false, 5, || checks(lease, &mut gr, false, 100));
+            assert_eq!(clock_words(), RAISED_CLOCKS);
+            with_idle_pstate(true, 1, || checks(lease, &mut gr, false, 5));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+            with_idle_pstate(false, 1, || checks(lease, &mut gr, false, 1));
+            assert_eq!(clock_words(), RAISED_CLOCKS);
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+        });
+    }
+
+    /// Work that comes back to a hot chip does not raise the clocks: the thermal rule holds as
+    /// without the idle drop. A clock somebody else moved while parked is left alone for good.
+    #[test]
+    fn work_after_idle_raises_the_p100_clocks_only_when_cool_and_at_the_vbios_words() {
+        use crate::gp100_signed_gr::tests::log_lines;
+        with_raised_clocks(|lease, mut gr| {
+            with_idle_pstate(true, 1, || {
+                checks(lease, &mut gr, false, 5);
+                assert_eq!(clock_words(), VBIOS_CLOCKS);
+                set_celsius(Some(85));
+                checks(lease, &mut gr, true, 3);
+                assert_eq!(clock_words(), VBIOS_CLOCKS);
+                set_celsius(Some(60));
+                checks(lease, &mut gr, true, 1);
+                assert_eq!(clock_words(), RAISED_CLOCKS);
+                checks(lease, &mut gr, false, 5);
+                assert_eq!(clock_words(), VBIOS_CLOCKS);
+                let stranger = 0x0020_0999;
+                // SAFETY: the fixture owns this register map.
+                unsafe { fixture_mmio_set(CLOCK_REQUESTS[3], stranger) };
+                log_lines();
+                checks(lease, &mut gr, true, 10);
+                let left = [VBIOS_CLOCKS[0], VBIOS_CLOCKS[1], VBIOS_CLOCKS[2], stranger];
+                assert_eq!(clock_words(), left);
+                assert_eq!(log_lines().matches(NOT_AS_EXPECTED).count(), 1);
+                assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+                assert_eq!(clock_words(), left);
+            });
         });
     }
 
