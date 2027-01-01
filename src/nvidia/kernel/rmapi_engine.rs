@@ -1050,6 +1050,7 @@ impl LiveIrqContext {
             pgraph_fifo_restore_pending: self.pgraph_fifo_restore_pending.load(Ordering::Acquire),
             hub_paused_for_capacity: self.hub_paused_for_capacity.load(Ordering::Acquire),
             quarantined_hub_fault: self.quarantined_hub_fault.load(),
+            ..StormGuardedServicer::new(0)
         }
     }
 
@@ -2001,6 +2002,24 @@ const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_INTERNAL_WINDOW_SIZE_KIB: u32 = 0x4957_0001;
 const NOTE_INTERNAL_WINDOW_USED_KIB: u32 = 0x4957_0002;
 const NOTE_PT_QUIESCENCE_UNCONFIRMED: u32 = 0x5054_0001;
+/// Companion bitmask emitted right after [`NOTE_PT_QUIESCENCE_UNCONFIRMED`] so dmesg identifies
+/// which specific teardown quiescence check(s) stayed unconfirmed (`#5393`).
+const NOTE_PT_QUIESCENCE_REASONS: u32 = 0x5054_0002;
+const PT_QUIESCENCE_REASON_PT_DETACHES: u32 = 1 << 0;
+const PT_QUIESCENCE_REASON_PREPARED_LINKS: u32 = 1 << 1;
+const PT_QUIESCENCE_REASON_UNMAP_INVALIDATION: u32 = 1 << 2;
+const PT_QUIESCENCE_REASON_FAILED_PTE_RESTORES: u32 = 1 << 3;
+const PT_QUIESCENCE_REASON_FAILED_PTE_OVERFLOW: u32 = 1 << 4;
+const PT_QUIESCENCE_REASON_PD_MIGRATIONS: u32 = 1 << 5;
+const PT_QUIESCENCE_REASON_EXTERNAL_PD_ROOTS: u32 = 1 << 6;
+const PT_QUIESCENCE_REASON_RUNLIST_PREEMPT: u32 = 1 << 7;
+const PT_QUIESCENCE_REASON_SCHEDULER_RESTORE: u32 = 1 << 8;
+const PT_QUIESCENCE_REASON_CHANNEL_UNBIND: u32 = 1 << 9;
+const PT_QUIESCENCE_REASON_GR_IDLE: u32 = 1 << 10;
+const PT_QUIESCENCE_REASON_GV100_BAR1: u32 = 1 << 11;
+const PT_QUIESCENCE_REASON_BAR2_METHOD_BUFS: u32 = 1 << 12;
+const PT_QUIESCENCE_REASON_FAULT_RING: u32 = 1 << 13;
+const PT_QUIESCENCE_REASON_PRIOR_UNCONFIRMED: u32 = 1 << 14;
 const NOTE_BAR1_DYNAMIC: u32 = 0x4231_0021;
 /// The hardware did not confirm that the replayable fault ring is off, so the memory of the ring stays.
 /// Logged once; `value` is 1 after a failed start and 0 at a teardown.
@@ -2104,8 +2123,8 @@ const TSG_PREEMPT_REG: u64 = 0x2634;
 /// the total has to stay under the hardware's context-switch timeout (0x2a0c, 4.19 s).
 const PREEMPT_LIMIT_US: u32 = 100_000;
 /// Default Maxwell and Pascal group preempt limit, stock's 4 s (stock divergence SD-110). A Tesla M10
-/// stops compute only when the running grid has ended, Pascal without CILP when its thread blocks
-/// have. A teardown releases the group's memory next.
+/// and Pascal without CILP stop compute only when the running thread blocks have ended. A teardown
+/// releases the group's memory next.
 const MAXWELL_PREEMPT_LIMIT_US: u32 = 4_000_000;
 /// Limit for a group that has already used up [`MAXWELL_PREEMPT_LIMIT_US`]: a teardown waits about
 /// a dozen times for the same group, under the RM node lock.
@@ -2820,8 +2839,9 @@ pub struct LiveEngine {
     pub gpu_id: u32,
     pub pci: *mut c_void,
     pub arch_mode: EngineArchMode,
-    /// PTOP copy-engine runlists, cached after the first fully readable table.
-    ptop_copy: Option<[Option<u8>; 9]>,
+    /// PTOP copy-engine runlists and `NV_PMC_ENABLE` reset bits, cached after the first
+    /// fully readable table.
+    ptop_copy: Option<legacy_fifo::PascalCopyPtop>,
     pub bar1_identity_base: u64,
     pub bar1_identity_bytes: u64,
     /// Bound GV100 BAR2 layout (`bar2_setup::Plan`) used to map per-TSG/CE fault method buffers
@@ -3369,30 +3389,40 @@ impl LiveEngine {
             .map(|t| t.runlist)
     }
 
-    /// Copy-engine runlists decoded from the PTOP device-info table. BAR0 read failures are kept
-    /// as all-ones so a bad read is never taken for an empty PTOP slot. The table is static, so
-    /// the first valid decode is cached: routing and preempt always see the same answer.
-    fn ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
+    /// Copy-engine runlists and `NV_PMC_ENABLE` reset bits decoded from the PTOP device-info
+    /// table. BAR0 read failures are kept as all-ones so a bad read is never taken for an empty
+    /// PTOP slot. The table is static, so the first valid decode is cached: routing, preempt, and
+    /// teardown CE resets always see the same answer.
+    fn ptop_copy_info(&mut self) -> Option<legacy_fifo::PascalCopyPtop> {
         if self.ptop_copy.is_none() {
-            self.ptop_copy = self.read_ptop_copy_runlists();
+            self.ptop_copy = self.read_ptop_copy_info();
         }
         self.ptop_copy
     }
 
-    fn read_ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
+    fn ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
+        self.ptop_copy_info().map(|ptop| ptop.runlists)
+    }
+
+    fn ptop_ce_reset_mask(&mut self) -> u32 {
+        self.ptop_copy_info()
+            .map_or(0, legacy_fifo::PascalCopyPtop::pmc_reset_mask)
+    }
+
+    fn read_ptop_copy_info(&mut self) -> Option<legacy_fifo::PascalCopyPtop> {
         let words = (0..64).map(|index| {
             let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
             self.pci_read32_checked(u64::from(offset))
                 .unwrap_or(u32::MAX)
         });
-        let copy = legacy_fifo::pascal_copy_runlists(words)?;
+        let ptop = legacy_fifo::pascal_copy_ptop(words)?;
         // The host accepts a channel on the runlist of an LCE without a PCE, but never runs it.
         if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100)
             && self.read_pri_register(gp100_cold_post::PCI_ID)? == gp100_cold_post::P100_PCI_ID
         {
-            return Some(legacy_fifo::keep_copy_engines(copy, GP100_PCIE_PRESENT));
+            return Some(ptop.keep_copy_engines(GP100_PCIE_PRESENT));
         }
-        Some(copy)
+        Some(ptop)
     }
 
     /// Returns decoded PTOP copy-engine runlists for pre-Volta GPUs whose CE routing
@@ -3408,14 +3438,14 @@ impl LiveEngine {
             EngineArchMode::Maxwell(chip) | EngineArchMode::Pascal(chip)
                 if legacy_fifo::copy_runlists_from_ptop(chip) =>
             {
-                let mut table = self.ptop_copy_runlists();
+                let mut table = self.ptop_copy_info();
                 if table.is_none() {
-                    table = self.read_ptop_copy_runlists();
+                    table = self.read_ptop_copy_info();
                     if table.is_some() {
                         self.ptop_copy = table;
                     }
                 }
-                Some(table.unwrap_or([None; 9]))
+                Some(table.map_or([None; 9], |ptop| ptop.runlists))
             }
             _ => None,
         }
@@ -8911,6 +8941,24 @@ impl LiveEngine {
         let disabled = self.ccsr_set_checked(channel, false);
         let mut preempted = self.preempt_group_checked(gpu, group);
         let mut partial_wfi_clear = false;
+        // nvidia-uvm drops the mappings of the channel after this call, so a grid that did not end
+        // has to leave the engine here. `0x2640`: the group on the graphics engine. A group that is
+        // not on the engine is left alone, so runlist 0 is not paused for nothing. Stock divergence SD-5450.
+        // After an MMU fault the preempt completes at once, but the engine stays stopped with this group.
+        if self.arch_mode == EngineArchMode::Maxwell(ChipId::Gm107)
+            && (preempted == status::TIMEOUT
+                || (preempted == status::OK && self.gm107_gr_fault_blocked()))
+        {
+            let resident = self.rd32(0x2640) & 0x1fff == 0x1000 | (group & 0xfff);
+            if resident {
+                preempted = if self.rc_reset_gm107_gr(false, Some(&|_| resident)) {
+                    self.preempt_group_checked(gpu, group)
+                } else {
+                    // The group is still on the engine: not stopped, so the WFI pointer stays.
+                    status::TIMEOUT
+                };
+            }
+        }
         if disabled == status::OK && preempted == status::OK {
             // Every access checked: a WFI pointer write or flush that failed is no stop.
             let cleared = self.pramin_write32_checked(instance.address + 0x210, 0x4).is_ok()
@@ -10267,6 +10315,11 @@ impl LiveEngine {
                 is_faulting_context,
             );
         }
+        // Stock divergence SD-5450: GM107 resets the graphics engine instead of the runlist.
+        if self.arch_mode == EngineArchMode::Maxwell(ChipId::Gm107) {
+            return runlist == 0
+                && self.rc_reset_gm107_gr(allow_shared_gr_reset, is_faulting_context);
+        }
         if self.arch_mode != EngineArchMode::VoltaGv100 {
             return false;
         }
@@ -10347,6 +10400,64 @@ impl LiveEngine {
                 && (eng_rl & (1 << 20)) == 0;
         }
         cleared
+    }
+
+    /// GM107: an MMU fault stopped the graphics engine and blocked runlist 0, and nothing recovered it.
+    fn gm107_gr_fault_blocked(&self) -> bool {
+        self.read_pri_register(0x262c).is_some_and(|blocked| blocked & 1 != 0)
+    }
+
+    /// GM107: takes a group whose preempt ran out off the graphics engine, while its memory is
+    /// still mapped. `true` once the preempt is done. Stock divergence SD-5450 (see
+    /// `docs/STOCK_DIVERGENCES.md`). The order is that of nouveau's
+    /// `nvkm_runl_rc`: hold the runlist, fault the engine, reset it, clear the fault block of the
+    /// runlist (`0x262c`), release the runlist. The block outlives an engine reset and the module.
+    #[inline(never)]
+    fn rc_reset_gm107_gr(
+        &mut self,
+        sole: bool,
+        is_faulting_context: Option<&dyn Fn(u64) -> bool>,
+    ) -> bool {
+        const ERR_EBUSY: i32 = -16;
+        const ERR_EINPROGRESS: i32 = -115;
+        let Some(orig_disabled) = self.pause_runlist_for_rc(0) else {
+            return false;
+        };
+        let faulting = |inst| is_faulting_context.is_some_and(|f| f(inst));
+        let intr_en = self.rd32(0x2140);
+        // The reset would erase a PGRAPH exception that is not captured yet.
+        if intr_en == u32::MAX
+            || self.rc_shared_gr_capture_vetoed
+            || (self.rd32(TSG_PREEMPT_REG) & TSG_PREEMPT_PENDING == 0 && !self.gm107_gr_fault_blocked())
+            || !nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr(
+                sole,
+                self.rd32(0x40_9b00),
+                true,
+                faulting,
+            )
+        {
+            let _ = self.restore_runlist_after_rc(0, orig_disabled);
+            return false;
+        }
+        self.wr32(0x2140, intr_en & 0xefff_ffff);
+        // A pending scheduling error (the switch away from the grid ran out) holds the triggered
+        // fault back from `0x259c`. It would show after the reset and pass for a real one.
+        self.wr32(0x2100, 0x100);
+        self.rc_trigger_engine_mmu_fault(0x2a30, &faulting);
+        // SAFETY: `pci` is the live device of this engine. Its runtime thread does the reset and
+        // does not take the RM node lock held here.
+        let rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+        self.wr32(0x2a30, 0);
+        self.wr32(0x262c, 1);
+        self.clear_pfifo_pbdma_intrs();
+        self.wr32(0x2140, intr_en);
+        let bus_ok = self.flush_bus_checked().is_ok();
+        if rc == ERR_EBUSY || rc == ERR_EINPROGRESS || is_gr_reset_in_flight(self.pci) {
+            self.defer_sched_restore_after_gr_reset();
+            return false;
+        }
+        let restored = self.restore_runlist_after_rc(0, orig_disabled);
+        rc == 0 && bus_ok && restored && self.rd32(TSG_PREEMPT_REG) & TSG_PREEMPT_PENDING == 0
     }
 
     /// Submits `dwords` already encoded in `SCRUB_PB_SCRATCH` to the internal GV100 CE channel,
@@ -12413,28 +12524,47 @@ impl LiveEngine {
                 }
             }
             // If a non-replayable HUB MMU fault (`0x100e60` VALID bit 31) or a stuck TSG
-            // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
-            // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
-            // WPR unlock never time out and leave BAR0 leaked across module reloads.
+            // preempt (`0x2634` PENDING bit 20) is latched, reset active copy engines via
+            // `NV_PMC_ENABLE` and clear PFIFO/PBDMA/MMU fault status so PMU unbind
+            // (`_nv052303rm`) and ACR WPR unlock never time out and leave BAR0 leaked across
+            // module reloads. On Maxwell/Pascal, derive the CE reset mask from PTOP
+            // (`NV_PTOP_DEVICE_INFO`) and restore `pmc` verbatim instead of pulsing GV100's
+            // 9-CE mask (`PMC_ENABLE_ALL_CE`), whose bits 9/10/11/23/24 are non-CE or absent
+            // engines on GP104/GP106/GM107.
             let fstat = self.hub_mmu_fault_status();
             let tsg_preempt = self.rd32(TSG_PREEMPT_REG);
             if fstat.is_some_and(|fstat| fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
-                || (tsg_preempt != u32::MAX && (tsg_preempt & (1 << 20)) != 0)
+                || (!nv_rs_core::gpu::bar0_poll::is_pri_fault_word(tsg_preempt)
+                    && (tsg_preempt & (1 << 20)) != 0)
             {
-                recovery_ran = true;
-                let pmc = self.rd32(0x200);
-                self.wr32(
-                    0x200,
-                    pmc & !nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
-                );
-                let _ = self.rd32(0x200);
-                unsafe { nv_rs_os_busy_us(20) };
-                self.wr32(
-                    0x200,
-                    pmc | nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
-                );
-                let _ = self.rd32(0x200);
-                unsafe { nv_rs_os_busy_us(20) };
+                let (ce_mask, restore_exact) = match self.arch_mode {
+                    EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_) => {
+                        (self.ptop_ce_reset_mask(), true)
+                    }
+                    EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {
+                        (nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE, false)
+                    }
+                };
+                if ce_mask != 0
+                    && let Ok(pmc) = self.pci_read32_checked(0x200)
+                    && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(pmc)
+                {
+                    let reset_bits = if restore_exact { pmc & ce_mask } else { ce_mask };
+                    if (!restore_exact || reset_bits != 0)
+                        && self.pci_write32_checked(0x200, pmc & !reset_bits).is_ok()
+                    {
+                        recovery_ran = true;
+                        let _ = self.rd32(0x200);
+                        // SAFETY: bounded 20 us hardware settle delay while CE reset is asserted.
+                        unsafe { nv_rs_os_busy_us(20) };
+                        let restored = if restore_exact { pmc } else { pmc | ce_mask };
+                        if self.pci_write32_checked(0x200, restored).is_ok() {
+                            let _ = self.rd32(0x200);
+                            // SAFETY: bounded 20 us hardware settle delay after CE reset release.
+                            unsafe { nv_rs_os_busy_us(20) };
+                        }
+                    }
+                }
             }
             self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
             // If a recovery step (fault cancel or CE reset) ran after an initial runlist
@@ -12479,6 +12609,7 @@ impl LiveEngine {
             self.flush_bus();
             gr_idle_clean = nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
         }
+        let runlist_preempt_clean = runlist_clean;
         runlist_clean &= scheduler_clean && channels_clean;
         let quiesced = runlist_clean && gr_idle_clean;
         if let Some(enable) = enable_aer_flush {
@@ -12614,6 +12745,8 @@ impl LiveEngine {
                 }
             }
         }
+        let prior_unconfirmed_inactive =
+            self.pt_quiescence_unconfirmed && (!self.active || self.pci.is_null());
         let pt_clean = self.unresolved_pt_detaches.is_empty()
             && self.prepared_map_links.is_empty()
             && !self.pending_unmap_invalidation
@@ -12621,7 +12754,7 @@ impl LiveEngine {
             && !self.failed_pte_restores_overflow
             && self.unresolved_pd_migrations.is_empty()
             && self.external_pd_roots.is_empty()
-            && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
+            && !prior_unconfirmed_inactive;
         let hw_clean = quiesced && gv100_bar1_clean && bar2_method_bufs_clean && fault_ring_clean;
         self.pt_quiescence_unconfirmed = !pt_clean || !hw_clean;
         if self.pt_quiescence_unconfirmed {
@@ -12639,8 +12772,56 @@ impl LiveEngine {
                         .saturating_add(usize::from(!gv100_bar1_clean))
                         .saturating_add(usize::from(!bar2_method_bufs_clean))
                         .saturating_add(usize::from(!fault_ring_clean)) as u32;
+                let mut reasons = 0u32;
+                if !self.unresolved_pt_detaches.is_empty() {
+                    reasons |= PT_QUIESCENCE_REASON_PT_DETACHES;
+                }
+                if !self.prepared_map_links.is_empty() {
+                    reasons |= PT_QUIESCENCE_REASON_PREPARED_LINKS;
+                }
+                if self.pending_unmap_invalidation {
+                    reasons |= PT_QUIESCENCE_REASON_UNMAP_INVALIDATION;
+                }
+                if !self.failed_pte_restores.is_empty() {
+                    reasons |= PT_QUIESCENCE_REASON_FAILED_PTE_RESTORES;
+                }
+                if self.failed_pte_restores_overflow {
+                    reasons |= PT_QUIESCENCE_REASON_FAILED_PTE_OVERFLOW;
+                }
+                if !self.unresolved_pd_migrations.is_empty() {
+                    reasons |= PT_QUIESCENCE_REASON_PD_MIGRATIONS;
+                }
+                if !self.external_pd_roots.is_empty() {
+                    reasons |= PT_QUIESCENCE_REASON_EXTERNAL_PD_ROOTS;
+                }
+                if !runlist_preempt_clean {
+                    reasons |= PT_QUIESCENCE_REASON_RUNLIST_PREEMPT;
+                }
+                if !scheduler_clean {
+                    reasons |= PT_QUIESCENCE_REASON_SCHEDULER_RESTORE;
+                }
+                if !channels_clean {
+                    reasons |= PT_QUIESCENCE_REASON_CHANNEL_UNBIND;
+                }
+                if !gr_idle_clean {
+                    reasons |= PT_QUIESCENCE_REASON_GR_IDLE;
+                }
+                if !gv100_bar1_clean {
+                    reasons |= PT_QUIESCENCE_REASON_GV100_BAR1;
+                }
+                if !bar2_method_bufs_clean {
+                    reasons |= PT_QUIESCENCE_REASON_BAR2_METHOD_BUFS;
+                }
+                if !fault_ring_clean {
+                    reasons |= PT_QUIESCENCE_REASON_FAULT_RING;
+                }
+                if prior_unconfirmed_inactive {
+                    reasons |= PT_QUIESCENCE_REASON_PRIOR_UNCONFIRMED;
+                }
+                // SAFETY: `self.pci` is non-null and live during teardown.
                 unsafe {
                     nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, pending);
+                    nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_REASONS, reasons);
                 }
             }
         }
@@ -24859,7 +25040,7 @@ mod tests {
         let table = RmTable::new_in();
         activate_gv100(&mut pool, &mock, &table);
         // Nonzero PTOP words of a GTX 850M (10de:1391): copy engines on runlists 4 and 0.
-        pool.engines[0].ptop_copy = legacy_fifo::pascal_copy_runlists([
+        pool.engines[0].ptop_copy = legacy_fifo::pascal_copy_ptop([
             0x8006183e, 0x80000003, 0x400005, 0x90828c3e, 0x80000007, 0x1040ad, 0x9403aa3e, 0x8000000f, 0x1060dd,
             0x84289e3e, 0x80000043, 0x84085, 0x8c679c3e, 0x80000037, 0x87095, 0x8848243e, 0x8000003b, 0x1c80cd,
         ]);
@@ -36019,6 +36200,200 @@ mod tests {
     }
 
     #[test]
+    fn deactivate_emits_quiescence_reason_bitmask_companion_note() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+
+        // 1. Stuck runlist preempt reports both runlist-preempt and scheduler-restore bits.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 55;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.used_runlists = 1 << 5;
+        mock.with(|m| {
+            m.runlist_preempt_val = 1 << 5;
+            m.clear_runlist_preempt_on_ce_reset = false;
+            m.hub_fault_status = 0;
+            m.gr_busy_forever = false;
+        });
+        let _ = take_test_notes();
+        assert!(!eng.deactivate());
+        let notes = take_test_notes();
+        assert!(
+            notes.contains(&(NOTE_PT_QUIESCENCE_UNCONFIRMED, 1)),
+            "expected count=1 note, got {notes:x?}"
+        );
+        assert!(
+            notes.contains(&(
+                NOTE_PT_QUIESCENCE_REASONS,
+                PT_QUIESCENCE_REASON_RUNLIST_PREEMPT | PT_QUIESCENCE_REASON_SCHEDULER_RESTORE
+            )),
+            "expected runlist+scheduler reason mask, got {notes:x?}"
+        );
+        eng.clear_and_free();
+
+        // 2. Busy GR + pending unmap invalidation reports count=2 and exact combined mask.
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 56;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        eng2.pending_unmap_invalidation = true;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0;
+            m.gr_busy_forever = true;
+            m.fail_tlb_flush = true;
+        });
+        let _ = take_test_notes();
+        assert!(!eng2.deactivate());
+        let notes2 = take_test_notes();
+        assert!(
+            notes2.contains(&(NOTE_PT_QUIESCENCE_UNCONFIRMED, 2)),
+            "expected count=2 note, got {notes2:x?}"
+        );
+        assert!(
+            notes2.contains(&(
+                NOTE_PT_QUIESCENCE_REASONS,
+                PT_QUIESCENCE_REASON_UNMAP_INVALIDATION | PT_QUIESCENCE_REASON_GR_IDLE
+            )),
+            "expected unmap_invalidation+gr_idle reason mask, got {notes2:x?}"
+        );
+        eng2.clear_and_free();
+
+        // 3. Clean teardown emits neither quiescence note.
+        let mut eng3 = LiveEngine::new();
+        eng3.active = true;
+        eng3.gpu_id = 57;
+        eng3.pci = mock.pci();
+        eng3.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        eng3.vram_floor = floor;
+        eng3.vram_cursor = cursor;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0;
+            m.gr_busy_forever = false;
+            m.fail_tlb_flush = false;
+        });
+        let _ = take_test_notes();
+        assert!(eng3.deactivate());
+        let notes3 = take_test_notes();
+        assert!(
+            !notes3.iter().any(|&(code, _)| code == NOTE_PT_QUIESCENCE_UNCONFIRMED
+                || code == NOTE_PT_QUIESCENCE_REASONS),
+            "clean teardown must not emit quiescence failure notes: {notes3:x?}"
+        );
+    }
+
+    #[test]
+    fn pascal_deactivate_resets_only_ptop_enabled_ces_and_restores_exact_pmc() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        // Hardware PTOP table from GP104/GP106: CE0..CE3 reset bits are 6, 7, 21, 22 (0x0060_00c0).
+        let gp104_ptop: [u32; 18] = [
+            0x8006183e, 0x80000003, 0x400005, 0x9c028c3e, 0x8000004f, 0x1040ad, 0xa0030e3e,
+            0x8000004f, 0x41040b5, 0x94a3aa3e, 0x8000004f, 0x81040dd, 0x8c679c3e, 0x80000037,
+            0x87095, 0x98c52c3e, 0x8000004f, 0xc1040e5,
+        ];
+        // CE0 (bit 6) and CE3 (bit 22) are enabled, CE1 (bit 7) and CE2 (bit 21) are disabled,
+        // non-CE bits 9 & 10 are enabled, non-CE bits 11, 23, 24 are disabled.
+        let initial_pmc = (1 << 0) | (1 << 6) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 22);
+        let expected_pulsed = initial_pmc & !((1 << 6) | (1 << 22));
+        mock.with(|m| {
+            for (idx, &word) in gp104_ptop.iter().enumerate() {
+                m.plain_regs
+                    .insert(u64::from(mmu_v1::NV_PTOP_DEVICE_INFO_BASE + idx as u32 * 4), word);
+            }
+            m.plain_regs.insert(TSG_PREEMPT_REG, 1 << 20);
+            m.pmc_enable = Some(initial_pmc);
+            m.pmc_enable_writes.clear();
+        });
+
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 53;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        assert!(eng.deactivate());
+        assert_eq!(
+            mock.with(|m| m.pmc_enable_writes.clone()),
+            [expected_pulsed, initial_pmc],
+            "Pascal teardown must pulse only PTOP-enabled CE bits and restore PMC_ENABLE verbatim"
+        );
+    }
+
+    #[test]
+    fn deactivate_skips_ce_reset_on_pri_fault_or_unreadable_ptop() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        // 1. PRI fault word `0xbadf_1100` on TSG_PREEMPT_REG has bit 20 set (0xd >> 0 = 1)
+        //    and must not falsely trigger a CE reset.
+        // 2. PRI fault / bus-loss on NV_PMC_ENABLE (`0x200`) must never be written back.
+        // 3. Unreadable PTOP on Pascal must not fall back to GV100's 9-CE mask.
+        for (case, mode, tsg_val, pmc_val, ptop_word0, expected_ok) in [
+            (
+                "tsg_pri_fault",
+                EngineArchMode::VoltaGv100,
+                0xbadf_1100u32,
+                0x1fec_dff1u32,
+                0u32,
+                true,
+            ),
+            (
+                "pmc_pri_fault",
+                EngineArchMode::VoltaGv100,
+                1 << 20,
+                0xbadf_1100,
+                0,
+                false,
+            ),
+            (
+                "pmc_bus_loss",
+                EngineArchMode::VoltaGv100,
+                1 << 20,
+                u32::MAX,
+                0,
+                false,
+            ),
+            (
+                "pascal_ptop_unreadable",
+                EngineArchMode::Pascal(ChipId::Gp106),
+                1 << 20,
+                0x0060_01c1,
+                u32::MAX,
+                true,
+            ),
+        ] {
+            mock.with(|m| {
+                m.plain_regs.clear();
+                m.plain_regs.insert(TSG_PREEMPT_REG, tsg_val);
+                m.plain_regs
+                    .insert(u64::from(mmu_v1::NV_PTOP_DEVICE_INFO_BASE), ptop_word0);
+                m.pmc_enable = Some(pmc_val);
+                m.pmc_enable_writes.clear();
+            });
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 54;
+            eng.pci = mock.pci();
+            eng.arch_mode = mode;
+            eng.vram_floor = floor;
+            eng.vram_cursor = cursor;
+            assert_eq!(eng.deactivate(), expected_ok, "{case}");
+            assert!(
+                mock.with(|m| m.pmc_enable_writes.is_empty()),
+                "{case}: expected no NV_PMC_ENABLE writes"
+            );
+            eng.clear_and_free();
+        }
+    }
+
+    #[test]
     fn failed_first_scatter_extent_sparse_rollback_tracks_sparse_across_abort_read_error() {
         let mock = MockPraminGuard::install();
         let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
@@ -39720,6 +40095,101 @@ mod tests {
         let mut pool = LiveEnginePool::new();
         assert_eq!(pool.timestamp(0x100), [0, 0]);
         assert_eq!(pool.read_ptimer_checked(0x100), Err(status::NOT_SUPPORTED));
+    }
+
+    /// A grid that outlasts the preempt wait is reset off a GM107, on the RM path and on the one
+    /// of nvidia-uvm, but only when the stopped group is the one on the engine.
+    #[test]
+    fn gm107_resets_graphics_when_the_stopped_group_does_not_leave() {
+        use nv_rs_core::rmapi::channel::Engine;
+        unsafe extern "C" {
+            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
+            fn nv_rs_test_gr_reset_calls() -> u32;
+        }
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        let instance = Instance { address: 0x1_fc07_d000, aperture: Aperture::Video };
+        let is_faulting = |inst: u64| inst == instance.address;
+        // The preempt is done some time after the engine fault, which the reset path waits for.
+        let pending_for = |us: u64| {
+            let end = crate::clock::LinuxClock.monotonic_ns() + us * 1_000;
+            let word = 0x0100_0000 | TSG_PREEMPT_PENDING;
+            mock.with(|m| {
+                m.busy_until.insert(TSG_PREEMPT_REG, (end, word));
+                m.reg_writes.clear();
+            });
+        };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, 0x801f_c07d);
+            m.plain_regs.insert(0x2640, 0x9000_d006);
+        });
+        // SAFETY: host-test-only thread-local hooks in `tests/kernel-unit/ffi.c`.
+        let (arm, calls) = unsafe {
+            (|rc| nv_rs_test_gr_reset_arm(true, rc), || nv_rs_test_gr_reset_calls())
+        };
+        // The writes that end the recovery, in order, and whether runlist 0 is still held.
+        let ends = [(0x2100, 0x100), (0x2a30, 0x100), (0x2a30, 0), (0x262c, 1)];
+        let acked = || {
+            mock.with(|m| {
+                let mut writes = m.reg_writes.clone();
+                writes.retain(|(reg, _)| [0x2100, 0x2a30, 0x262c].contains(reg));
+                assert!(writes.is_empty() || writes == ends, "{writes:x?}");
+                (u32::from(!writes.is_empty()), m.sched_disabled & 1)
+            })
+        };
+
+        arm(0);
+        pending_for(5_000);
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert_eq!((calls(), acked()), (1, (1, 0)));
+
+        // Another group is on the engine, a PGRAPH exception is not captured yet, or the preempt is
+        // done by now: no reset.
+        arm(0);
+        pending_for(5_000);
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &|_| false));
+        eng.rc_shared_gr_capture_vetoed = true;
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        eng.rc_shared_gr_capture_vetoed = false;
+        pending_for(0);
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert_eq!((calls(), acked()), (0, (0, 0)));
+
+        // The stop of nvidia-uvm: group 6 is on the engine, group 7 is not.
+        let limit = u64::from(MAXWELL_PREEMPT_LIMIT_US);
+        for (group, resets, evicted) in [(6, 1, status::OK), (7, 0, status::TIMEOUT)] {
+            arm(0);
+            pending_for(limit + 5_000);
+            assert_eq!(eng.evict_ctx_checked(0x100, group, 0x10, instance), evicted);
+            assert_eq!((calls(), acked()), (resets, (resets, 0)), "{group}");
+        }
+        // After an MMU fault the preempt is done at once. Only the group on the engine needs the reset.
+        for (group, resets) in [(6, 1), (7, 0)] {
+            arm(0);
+            pending_for(0);
+            set_reg(0x262c, 1);
+            assert_eq!(eng.evict_ctx_checked(0x100, group, 0x10, instance), status::OK);
+            assert_eq!(calls(), resets, "{group}");
+        }
+        // A failed reset leaves the group on the engine: the stop is not done, whatever the preempt said.
+        arm(-5);
+        pending_for(0);
+        set_reg(0x262c, 1);
+        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::TIMEOUT);
+        assert_eq!(calls(), 1);
+        set_reg(0x262c, 0);
+
+        // A failed reset is no recovery.
+        arm(-5);
+        pending_for(5_000);
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert_eq!(acked(), (1, 0));
     }
 
     #[test]

@@ -564,12 +564,11 @@ pub fn write_region_image<S: Services>(
             }
             io.gpu_section(true)?;
             let offset = placed.placement.image_offset;
-            io.store_words(
-                region,
-                u64::from(offset),
-                part(offset, placed.image_bytes & !3)?,
-            )?;
-            io.gpu_section(false)?;
+            let written = part(offset, placed.image_bytes & !3)
+                .and_then(|bytes| Ok(io.store_words(region, u64::from(offset), bytes)?));
+            let section_ended = io.gpu_section(false);
+            written?;
+            section_ended?;
             count += 1;
         }
         let terminator = count * wpr_blob::WPR_HEADER_BYTES as u32;
@@ -955,6 +954,7 @@ fn launch<S: Services>(
             gpu_22c8: None,
             gpu_6d41: false,
         },
+        clock_table: clock_gating::ChipTable::Gv100,
         load_flags: 0,
         max_imem_words: inputs.max_imem_words,
         max_vpr_index_writes: 0,
@@ -1084,6 +1084,7 @@ pub fn stop_sec2<S: Services>(
             gpu_22c8: None,
             gpu_6d41: false,
         },
+        clock_table: clock_gating::ChipTable::Gv100,
         load_flags: 0,
         max_imem_words: inputs.max_imem_words,
         max_vpr_index_writes: 0,
