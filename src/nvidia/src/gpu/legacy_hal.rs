@@ -919,6 +919,81 @@ pub mod mmu_v1 {
             },
         ]
     }
+
+    /// [`super::mmu_v2_pascal::Bar1VramSpan`] in Maxwell's format: one directory entry, and a small page table an eighth
+    /// of its full size. That reaches past the span with 64 KiB and with 128 KiB big pages.
+    pub struct Bar1VramSpan {
+        table: u64,
+        data: u64,
+        pages: u16,
+    }
+
+    impl Bar1VramSpan {
+        pub const PAGE: u64 = super::mmu_v2_pascal::Bar1VramSpan::PAGE;
+        pub const VA: u64 = super::mmu_v2_pascal::Bar1VramSpan::VA;
+        pub const TABLE_BYTES: u64 = 9 * Self::PAGE;
+
+        pub fn new(table: u64, data: u64, bytes: u64) -> Option<Self> {
+            let pages = super::bar1_span_pages(table, Self::TABLE_BYTES, data, bytes)?;
+            Some(Self { table, data, pages })
+        }
+
+        pub fn directory(&self) -> (u64, u64) {
+            let pde = encode_pde_multi(PdeMultiParams {
+                aperture_big: PdeAperture::Invalid,
+                size: PdeSize::Eighth,
+                addr_big: 0,
+                vol_big: false,
+                aperture_small: PdeAperture::VideoMemory,
+                vol_small: false,
+                addr_small: self.table + Self::PAGE,
+            });
+            (0, pde)
+        }
+
+        pub fn pte(&self, index: u16) -> Option<(u64, u64)> {
+            if index >= self.pages {
+                return None;
+            }
+            let page = u64::from(index);
+            let word = encode_pte(PteParams {
+                valid: true,
+                privilege: false,
+                read_only: false,
+                encrypted: false,
+                phys_addr: self.data + page * Self::PAGE,
+                peer_id: 0,
+                volatile: false,
+                aperture: PteAperture::VideoMemory,
+                lock: false,
+                kind: NV_MMU_PTE_KIND_PITCH,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: false,
+            });
+            Some((Self::PAGE + 8 * (Self::VA / Self::PAGE + page), word))
+        }
+    }
+}
+
+/// How many pages a `Bar1VramSpan` maps for `bytes` of VRAM at `data`, if it can, with its tables at `table`.
+fn bar1_span_pages(table: u64, table_bytes: u64, data: u64, bytes: u64) -> Option<u16> {
+    use mmu_v2_pascal::Bar1VramSpan as Span;
+
+    if table == 0
+        || data == 0
+        || bytes == 0
+        || bytes > Span::VA
+        || (table | data | bytes) & (Span::PAGE - 1) != 0
+    {
+        return None;
+    }
+    let table_end = table.checked_add(table_bytes)?;
+    let data_end = data.checked_add(bytes)?;
+    if table_end > 1 << 37 || data_end > 1 << 37 || (table < data_end && data < table_end) {
+        return None;
+    }
+    Some((bytes / Span::PAGE) as u16)
 }
 
 /// Pascal MMU v2 (`GP100`–`GP108`) 5-level 49-bit VA page table formats, walker,
@@ -1001,24 +1076,8 @@ pub mod mmu_v2_pascal {
         pub const TABLE_BYTES: u64 = 5 * Self::PAGE;
 
         pub fn new(table: u64, data: u64, bytes: u64) -> Option<Self> {
-            if table == 0
-                || data == 0
-                || bytes == 0
-                || bytes > Self::VA
-                || (table | data | bytes) & (Self::PAGE - 1) != 0
-            {
-                return None;
-            }
-            let table_end = table.checked_add(Self::TABLE_BYTES)?;
-            let data_end = data.checked_add(bytes)?;
-            if table_end > 1 << 37 || data_end > 1 << 37 || (table < data_end && data < table_end) {
-                return None;
-            }
-            Some(Self {
-                table,
-                data,
-                pages: (bytes / Self::PAGE) as u16,
-            })
+            let pages = super::bar1_span_pages(table, Self::TABLE_BYTES, data, bytes)?;
+            Some(Self { table, data, pages })
         }
 
         pub fn directories(&self) -> [(u64, u64); 4] {
@@ -2660,10 +2719,15 @@ pub mod fifo {
         )
     }
 
+    /// Chips whose channels have their USERD in the driver-owned BAR1 pool: GM107 and `supports_pascal_userd_bar1`.
+    pub const fn has_bar1_userd_pool(chip: ChipId) -> bool {
+        matches!(chip, ChipId::Gm107) || supports_pascal_userd_bar1(chip)
+    }
+
     /// Whether an RM `GpuFacts::arch()` triple (`[arch, impl_id, rev]`) uses the
-    /// driver-owned Pascal BAR1 USERD pool.
-    pub fn arch_supports_pascal_userd_bar1(arch: [u32; 3]) -> bool {
-        legacy_chip_for_arch(arch).is_some_and(supports_pascal_userd_bar1)
+    /// driver-owned BAR1 USERD pool.
+    pub fn arch_has_bar1_userd_pool(arch: [u32; 3]) -> bool {
+        legacy_chip_for_arch(arch).is_some_and(has_bar1_userd_pool)
     }
 
     /// Build a bitmask of runlists confirmed to host copy engines by the PTOP table.
@@ -3409,6 +3473,30 @@ mod tests {
         assert!(Span::new(table, limit - Span::PAGE, Span::PAGE).is_some());
         assert!(Span::new(table, limit, Span::PAGE).is_none());
         assert!(Span::new(table, data + 1, Span::PAGE).is_none());
+    }
+
+    #[test]
+    fn maxwell_bar1_vram_span_maps_its_pages_with_either_big_page_size() {
+        use mmu_v1::Bar1VramSpan as Span;
+        let (table, data) = (0xfec0_0000, 0xfee0_0000);
+        let span = Span::new(table, data, Span::VA).unwrap();
+        assert_eq!(span.directory(), (0, 0x00fe_c011_0000_000c));
+        assert_eq!(span.pte(0), Some((0x2000, 0x00fe_e001)));
+        assert_eq!(span.pte(511), Some((0x2ff8, 0x00fe_fff1)));
+        assert_eq!(span.pte(512), None);
+        for big_page_shift in [16, 17] {
+            for index in [0, 1, 511] {
+                let at = mmu_v1::walk_va(Span::VA + u64::from(index) * Span::PAGE, big_page_shift)
+                    .unwrap();
+                let slot = Span::PAGE + 8 * u64::from(at.small_pte_index);
+                assert_eq!((at.pde_index, slot), (0, span.pte(index).unwrap().0));
+                assert!(slot < Span::TABLE_BYTES);
+            }
+        }
+        // the tables take nine pages, so a pool that would do for Pascal's five overlaps them
+        assert!(Span::new(table, table + 8 * Span::PAGE, Span::PAGE).is_none());
+        assert!(Span::new(table, table + 9 * Span::PAGE, Span::PAGE).is_some());
+        assert!(Span::new(table, data, Span::VA + Span::PAGE).is_none());
     }
 
     #[test]

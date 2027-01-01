@@ -123,6 +123,7 @@ static bool nv_rs_pci_claim_dma_config_matches(struct nv_rs_pci_claim *claim)
 {
     struct device *dev = &claim->pdev->dev;
     if (claim->dma_ops == get_dma_ops(dev) &&
+/* stock divergence SD-5223: non-GPL IOMMU domain and bus-notifier fallbacks. */
 #if defined(NV_RS_GPL_IOMMU) || !defined(__KERNEL__)
         claim->dma_domain == iommu_get_domain_for_dev(dev) &&
 #else

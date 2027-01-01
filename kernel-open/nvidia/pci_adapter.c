@@ -382,6 +382,8 @@ struct nv_rs_pci {
     bool relaxed_ordering_changed;
     bool relaxed_ordering_was_enabled;
     bool relaxed_ordering_active;
+    bool atomic_ops_enabled;
+    bool atomic_ops_root_route;
     struct nv_rs_ro_pending *ro_pending_slot;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     struct list_head live_node;
@@ -389,6 +391,7 @@ struct nv_rs_pci {
     bool pm_holds_retired;
     struct task_struct *pm_resuming_task;
     struct task_struct *pm_resuming_rt_task;
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     struct work_struct pm_runtime_err_work;
     struct mutex pm_runtime_err_lock;
@@ -726,10 +729,20 @@ bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *p)
 {
     return p != NULL && p->relaxed_ordering_active;
 }
+bool nv_rs_pci_atomic_ops_enabled(struct nv_rs_pci *p)
+{
+    return p != NULL && p->atomic_ops_enabled;
+}
+bool nv_rs_pci_atomic_ops_root_route(struct nv_rs_pci *p)
+{
+    return p != NULL && p->atomic_ops_root_route;
+}
 #else
 static void nv_rs_pci_configure_relaxed_ordering(struct nv_rs_pci *p) { (void)p; }
 static void nv_rs_pci_restore_relaxed_ordering(struct nv_rs_pci *p) { (void)p; }
 bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *p) { (void)p; return false; }
+bool nv_rs_pci_atomic_ops_enabled(struct nv_rs_pci *p) { (void)p; return false; }
+bool nv_rs_pci_atomic_ops_root_route(struct nv_rs_pci *p) { (void)p; return false; }
 void nv_rs_pci_ro_exit(void) {}
 #endif
 
@@ -934,6 +947,7 @@ void nv_rs_pci_pm_resume_set_rt_task(struct nv_rs_pci *p, struct task_struct *ta
     smp_store_release(&p->pm_resuming_rt_task, task);
 }
 
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
 static bool nv_rs_pci_pm_runtime_err_pending(struct nv_rs_pci *p)
 {
@@ -1045,6 +1059,7 @@ int nv_rs_pci_power_get(struct nv_rs_pci *p)
         return -ENODEV;
     dev = &p->pdev->dev;
     if (!nv_rs_pci_is_pm_resume_caller(p)) {
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
         bool retried = false;
 
@@ -1094,6 +1109,7 @@ retry_power_get:
         (void)dev;
 #endif
     } else {
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
         pm_runtime_get_noresume(dev);
 #else
@@ -1109,6 +1125,7 @@ retry_power_get:
     mutex_unlock(&p->access);
 
     if (error) {
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
         pm_runtime_put_noidle(dev);
 #endif
@@ -1118,6 +1135,7 @@ retry_power_get:
 
 void nv_rs_pci_power_put(struct nv_rs_pci *p)
 {
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     /* A synchronous operation must not invoke an idle callback while it holds
      * the GPU operation mutex. The lifecycle owner controls idle scheduling. */
@@ -1131,6 +1149,7 @@ int nv_rs_pci_dev_power_get_if_active(struct pci_dev *pdev)
 {
     if (!pdev)
         return -ENODEV;
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
 #ifdef NV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE
     return pm_runtime_get_if_active(&pdev->dev, true);
@@ -1144,6 +1163,7 @@ int nv_rs_pci_dev_power_get_if_active(struct pci_dev *pdev)
 
 bool nv_rs_pci_dev_pm_may_need_wake(struct pci_dev *pdev)
 {
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     struct nv_rs_pci *p;
     bool recovering = false;
@@ -1170,6 +1190,7 @@ void nv_rs_pci_dev_power_put_autosuspend(struct pci_dev *pdev)
 {
     if (!pdev)
         return;
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     pm_runtime_mark_last_busy(&pdev->dev);
     pm_runtime_put_autosuspend(&pdev->dev);
@@ -1187,6 +1208,7 @@ void nv_rs_pci_power_get_noresume(struct nv_rs_pci *p)
 {
     if (!p || !p->pdev)
         return;
+/* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     pm_runtime_get_noresume(&p->pdev->dev);
 #endif
@@ -1820,6 +1842,107 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     nv_rs_pci_configure_relaxed_ordering(p);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+#ifndef PCI_EXP_DEVCTL2_ATOMIC_REQ
+#define PCI_EXP_DEVCTL2_ATOMIC_REQ 0x0040
+#endif
+#ifndef PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK
+#define PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK 0x0080
+#endif
+#define NV_RS_FORCE_P2P_ATOMICS_BIT 0x200u
+    /* Opt-in PCIe AtomicOp requester (stock divergence SD-4994; runs only with
+     * force_p2p=0x211, the FORCE_P2P_ATOMICS_BIT opt-in). Require successful
+     * pci_enable_atomic_ops_to_root() (upstream routing + root completer), read-back
+     * confirmation of DevCtl2.ATOMIC_REQ (since pci_enable_atomic_ops_to_root ignores
+     * write failure), endpoint 32/64-bit
+     * AtomicOp completer support in PCI_EXP_DEVCAP2, AtomicOp routing without egress
+     * blocking on every intervening bridge, and no AtomicOp egress block on the root port;
+     * also record whether the root port itself advertises PCI_EXP_DEVCAP2_ATOMIC_ROUTE for
+     * cross-root-port P2P pairs. A refusal is not fatal: p->atomic_ops_enabled stays false
+     * and DevCtl2.ATOMIC_REQ is cleared so the endpoint stops emitting AtomicOp requests. */
+    extern unsigned int nv_rs_force_p2p;
+    if (pci_is_pcie(pdev) && (nv_rs_force_p2p & NV_RS_FORCE_P2P_ATOMICS_BIT)) {
+        const u32 want_comp = PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64;
+        int atomic_rc = pci_enable_atomic_ops_to_root(pdev, want_comp);
+        u32 devcap2 = 0;
+        u16 ep_devctl2 = 0;
+        bool ep_req_ok =
+            pcie_capability_read_word(pdev, PCI_EXP_DEVCTL2, &ep_devctl2) == PCIBIOS_SUCCESSFUL &&
+            ep_devctl2 != U16_MAX &&
+            (ep_devctl2 & PCI_EXP_DEVCTL2_ATOMIC_REQ) != 0;
+        bool ep_comp_ok =
+            pcie_capability_read_dword(pdev, PCI_EXP_DEVCAP2, &devcap2) == PCIBIOS_SUCCESSFUL &&
+            devcap2 != U32_MAX &&
+            (devcap2 & want_comp) == want_comp;
+        struct pci_dev *rp = pcie_find_root_port(pdev);
+        struct pci_dev *up = pci_upstream_bridge(pdev);
+        bool path_ok = true;
+        bool rp_route = false;
+
+        while (up && up != rp) {
+            u32 br_devcap2 = 0;
+            u16 br_devctl2 = 0;
+
+            if (!pci_is_pcie(up) ||
+                pcie_capability_read_dword(up, PCI_EXP_DEVCAP2, &br_devcap2) != PCIBIOS_SUCCESSFUL ||
+                br_devcap2 == U32_MAX ||
+                !(br_devcap2 & PCI_EXP_DEVCAP2_ATOMIC_ROUTE) ||
+                pcie_capability_read_word(up, PCI_EXP_DEVCTL2, &br_devctl2) != PCIBIOS_SUCCESSFUL ||
+                br_devctl2 == U16_MAX ||
+                (br_devctl2 & PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK)) {
+                path_ok = false;
+                break;
+            }
+            up = pci_upstream_bridge(up);
+        }
+        if (path_ok && rp) {
+            u32 rp_devcap2 = 0;
+            u16 rp_devctl2 = 0;
+
+            if (!pci_is_pcie(rp) ||
+                pcie_capability_read_dword(rp, PCI_EXP_DEVCAP2, &rp_devcap2) != PCIBIOS_SUCCESSFUL ||
+                rp_devcap2 == U32_MAX ||
+                pcie_capability_read_word(rp, PCI_EXP_DEVCTL2, &rp_devctl2) != PCIBIOS_SUCCESSFUL ||
+                rp_devctl2 == U16_MAX ||
+                (rp_devctl2 & PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK)) {
+                path_ok = false;
+            } else {
+                rp_route = (rp_devcap2 & PCI_EXP_DEVCAP2_ATOMIC_ROUTE) != 0;
+            }
+        }
+
+        p->atomic_ops_enabled = (atomic_rc == 0) && ep_req_ok && ep_comp_ok && path_ok;
+        p->atomic_ops_root_route = p->atomic_ops_enabled && rp_route;
+        if (!p->atomic_ops_enabled) {
+            /* Stop the endpoint from emitting AtomicOp requests. The clear can fail transiently,
+             * so retry a bounded number of times and confirm each attempt with a read-back. */
+            bool req_cleared = false;
+            int attempt;
+
+            for (attempt = 0; attempt < 3 && !req_cleared; attempt++) {
+                u16 req_now = 0;
+
+                pcie_capability_clear_word(pdev, PCI_EXP_DEVCTL2, PCI_EXP_DEVCTL2_ATOMIC_REQ);
+                req_cleared =
+                    pcie_capability_read_word(pdev, PCI_EXP_DEVCTL2, &req_now) == PCIBIOS_SUCCESSFUL &&
+                    req_now != U16_MAX &&
+                    (req_now & PCI_EXP_DEVCTL2_ATOMIC_REQ) == 0;
+            }
+            if (!req_cleared)
+                dev_warn(&pdev->dev,
+                         "nvidia_rs: PCIe AtomicOp requester could not be cleared; endpoint may keep sending AtomicOp requests\n");
+        }
+        if (p->atomic_ops_enabled) {
+            dev_info(&pdev->dev,
+                     "nvidia_rs: PCIe AtomicOp requester enabled (32/64-bit to root, root_route=%u)\n",
+                     p->atomic_ops_root_route ? 1U : 0U);
+        } else {
+            dev_info(&pdev->dev,
+                     "nvidia_rs: PCIe AtomicOp peer support not enabled (rc=%d req=%u ep_comp=%u path_ok=%u); peer atomics stay off\n",
+                     atomic_rc, ep_req_ok ? 1U : 0U, ep_comp_ok ? 1U : 0U, path_ok ? 1U : 0U);
+        }
+    }
+#endif
     mutex_init(&p->access);
     spin_lock_init(&p->aer_publish_lock);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))

@@ -84,6 +84,7 @@ extern bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *lease, u32 gpu_i
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+/* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
 static void nv_rs_pm_queue_modeset_resume(struct nv_rs_gpu_owner *owner);
 #endif
@@ -151,6 +152,7 @@ MODULE_PARM_DESC(sleep_save_vram, "Save the video memory and the GSP-RM state of
 
 static inline bool nv_rs_rtd3_active(void)
 {
+/* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     return rtd3_enable && rtd3_delay_ms <= (unsigned int)INT_MAX;
 #else
@@ -360,6 +362,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
              nv_rs_runtime_engines()
                  ? "Rust PCI/DMA preparation complete; runtime engines armed for first open\n"
                  : "Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)\n");
+/* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     /* Without rtd3_enable runtime PM stays off: probe keeps local_pci_probe's usage reference and
      * never allows runtime PM. A runtime suspend forgets the client heap zero, so RTD3 re-zeroes
@@ -437,6 +440,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     /* A GPU unplugged during system sleep gets no resume callback: without this its closed gate would never open. */
     nv_rs_gate_open(&pdev->dev);
     if (!owner) return;
+/* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     if (nv_rs_rtd3_active()) {
         pm_runtime_get_sync(&pdev->dev);
@@ -488,6 +492,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     nv_rs_ga10x_sleep_reserve(nv_rs_pdev_gpu_id(pdev), false);
     rmapi_stop_err = nv_rs_rmapi_node_gpu_remove(pdev, &rmapi_runtime_stopped);
     pci_set_drvdata(pdev, NULL);
+/* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
@@ -604,6 +609,7 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
 }
 #endif
 
+/* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
 static bool nv_rs_pm_runtime_can_retry(struct pci_dev *pdev)
 {
@@ -1196,6 +1202,12 @@ static int nv_rs_pm_restore_saved(struct device *dev, struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
 
     if (nv_rs_ga10x_sleep_restore(gpu_id, true) == 0) {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(pci_get_drvdata(pdev));
+
+        /* as after a start: what the firmware sent during the sleep reached nobody */
+        nv_rs_acpi_sync_initial(lease);
+        nv_rs_acpi_request_dnotifier(lease);
+        nv_rs_pci_put(lease);
         nv_rs_modeset_notify_resume(gpu_id);
         return 0;
     }
@@ -2452,6 +2464,7 @@ static struct pci_driver nv_rs_driver = {
     .err_handler = &nv_rs_err_handlers,
     .groups = nv_rs_driver_groups,
     .dev_groups = nv_rs_binding_groups,
+/* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     .driver.pm = &nv_rs_pm_ops,
 #endif
@@ -2472,6 +2485,7 @@ int nv_rs_pci_driver_register(void)
         return error;
     }
     nv_rs_acpi_power_init();
+/* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     nv_rs_pm_allow_work();
 #endif
@@ -2488,6 +2502,7 @@ int nv_rs_pci_driver_register(void)
     }
     error = nv_rs_platform_driver_register();
     if (error) {
+/* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
         nv_rs_pm_stop_and_drain_work();
 #endif
@@ -2503,6 +2518,7 @@ int nv_rs_pci_driver_register(void)
         nv_rs_pci_ro_exit();
         return error;
     }
+/* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     (void)register_pm_notifier(&nv_rs_pm_notifier); /* cannot fail */
 #endif
@@ -2510,6 +2526,7 @@ int nv_rs_pci_driver_register(void)
 }
 void nv_rs_pci_driver_unregister(void)
 {
+/* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     (void)unregister_pm_notifier(&nv_rs_pm_notifier);
     /* Block new queueing and drain both PM workers while nv_rs_driver is still registered. */
