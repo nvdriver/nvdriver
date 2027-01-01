@@ -2217,15 +2217,16 @@ Existing entries keep their original numbers.
   recovery-queue slot. Before each replay and before any global cancel the carry is checked against the mappings: an
   identity whose page now maps (through a path outside the ring) is released and the replay goes to all PDBs, and the
   rest are moved into the recovery queue before the global cancel ends their access. A give-back of the ring drops the
-  carry. The recovery queue holds 16 identities, so when more range-less accesses wait than the queue holds, the global cancel —
-  which names no fault — ends them all at once, but only 16 reach recovery and the rest are ended without a recovery
-  identity. Stock's handling of a waiting set larger than the queue is unverified.
+  carry. The recovery queue holds 16 identities, and identities of earlier cancels that RC recovery has not taken yet
+  use some of them. When more range-less accesses wait than the queue has free slots, the global cancel, which names no
+  fault, ends them all at once, but at most 16 (only the free slots) reach recovery and the rest are ended without a
+  recovery identity. Stock's handling of a waiting set larger than the queue is unverified.
 - **Why:** the replay is a register write and has no tracker to wait on, and the pass must not spin without a limit under
   the UVM lock. An access that still waits faults again after each replay, so a later pass finds it.
 - **Stock's likely reason:** Guess: its pushes end with a semaphore, so it can wait for the replay itself.
 - **Suspect it when:** a bad managed-memory access hangs its channel and never gets Xid 31, or a healthy channel gets
   Xid 31 for a page whose range is still live, or a fault burst leaves more range-less accesses waiting than the 16-slot
-  recovery queue holds and the accesses past the sixteenth are reported missing instead of reaching recovery, or a
+  recovery queue has free and the accesses past the free slots are reported missing instead of reaching recovery, or a
   batch with a fatal fault and a few range-less ones (fewer than 17) ends a range-less access without Xid 31 because
   its refault was still unread in the ring when the fatal fault's global cancel went out.
 - **Code:** `src/nvidia/src/uvm/replayable_faults.rs` (`flush_and_refetch`, comment `stock divergence SD-4964`).
