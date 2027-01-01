@@ -96,6 +96,8 @@ unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_set_short_wait(pci: *mut c_void, fast: bool);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_v100_disable_dbi(pci: *mut c_void) -> bool;
     fn nv_rs_v100_hbm_ndiv() -> u32;
     fn nv_rs_v100_hbm_ndiv_gen() -> u32;
     fn nv_rs_v100_hbm_ndiv_map_gen() -> u32;
@@ -5116,6 +5118,15 @@ fn run_runtime_engines(
                                     fan_alive,
                                     runtime_result,
                                 );
+                                #[cfg(not(nv_rs_edu_guest))]
+                                let ce_ready = ce_ready && match v100_dbi_workaround(io, main_ctx_size) {
+                                    Ok(()) => true,
+                                    Err(stage) => {
+                                        io.parts.notes.note(0x4442_49ff, stage);
+                                        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
+                                        false
+                                    }
+                                };
                                 if ce_ready {
                                     let on_active = |registers: &mut LockedGpuRegisters| {
                                         // SAFETY: only this worker uses `Parts`, which outlives the
@@ -5511,6 +5522,67 @@ fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -
         && outcome.has_clean_caller_reply()
         && rpc[0x10] == 0
         && nv_rs_core::le::idx::u32(&rpc, 0x14) == 0
+}
+
+/// stock divergence SD-112b. Keep the live ECC history intact. Reject partial snapshots.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn v100_dbi_ecc_clean(regs: &mut LockedGpuRegisters) -> bool {
+    let snap = nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(regs);
+    snap.valid_subp_mask == u32::MAX && snap.total_sbe == 0 && snap.total_dbe == 0
+}
+
+/// stock divergence SD-112b. Before client access, submit at most once per module load.
+/// A failed PMU transaction may have partially applied. Never retry it.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn v100_dbi_workaround(io: &mut PmuIo<'_, '_>, main_ctx_size: u64) -> Result<(), u32> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use nv_rs_core::gpu::hbm_precharge as rp;
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let pci = io.registers.pci_token();
+    // SAFETY: the locked register owner retains this token throughout startup.
+    if !unsafe { nv_rs_v100_disable_dbi(pci) } {
+        return Ok(());
+    }
+    if io.parts.computed.usable != 16 << 30 || main_ctx_size != 0x111800
+        || effective_v100_hbm_ndiv(pci).ndiv != 0 {
+        return Err(1);
+    }
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return Err(2);
+    }
+    for (reg, mask, expected) in [
+        (0x9a0200, u32::MAX, 0x06901800), (0x9a0204, u32::MAX, 0x02669000),
+        (0x9a050c, 1, 1), (rp::FBPA_CONFIG0, 0x7f000000, rp::STOCK_RP << 24),
+    ] {
+        if !io.registers.read32(reg).is_ok_and(|v|
+            !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && v & mask == expected) {
+            return Err(reg);
+        }
+    }
+    for after in [false, true] {
+        for (reg, expected) in [
+            (rp::V100_MR, if after { 0 } else { 3 }),
+            (rp::V100_FBIO, if after { 0 } else { 0x101 }),
+            (0x9a0390, 0x00c00529), (0x9a0394, 0x2098),
+        ] {
+            if io.registers.read32(reg).ok() != Some(expected) {
+                return Err(reg);
+            }
+        }
+        if !v100_dbi_ecc_clean(io.registers) {
+            return Err(if after { 5 } else { 3 });
+        }
+        if !after {
+            io.parts.notes.note(0x4442_4900, 1);
+            if !run_pmu_sequence(io, &rp::V100_DBI_SEQUENCE, rp::PRECHARGE_VARIABLE_BYTES) {
+                return Err(4);
+            }
+        }
+    }
+    io.parts.notes.note(0x4442_4901, 1);
+    Ok(())
 }
 
 /// Raises the precharge time of the HBM2 to stock's 20 clocks on the 16 GB Tesla V100 boards

@@ -996,6 +996,23 @@ Existing entries keep their original numbers.
   (`nv_rs_ecc_dbe_xid_log`), called from `src/nvidia/kernel/pmu_bringup.rs`.
 - **Status:** open.
 
+### SD-112b: experimental V100 DBI workaround for a single PCI device
+- **Stock:** SD-112 documents stock ECC reporting. No stock equivalent of this sequence is known.
+- **nvdriver:** default off. Set `v100_disable_dbi=0000:61:00.0` using the exact target BDF,
+  independently of `pci_target`. Only 10de:1db1 with subsystem 10de:1212 matches.
+  Use `runtime_engines=1` and `v100_hbm_ndiv=0`. After WPR setup and before GR activation,
+  check the 16 GiB layout, GR size, register values and all 32 ECC counters. Within the SD-193
+  traffic stop/resume sequence, write zero to 0x9a0300 then 0x9a0594, waiting 1000 PTIMER units
+  after each. Verify readbacks and ECC before continuing. Allow one attempt per module load.
+- **Why:** a V100-SXM2 showed data-dependent byte inversions and DBEs on 3/1. In the experimental
+  driver, the paired writes passed the mixed-pattern trial on two boots. DBI semantics are inferred.
+  Changing 0x9a0300 alone produced silent corruption, including all FF reading as zero.
+- **Stock's likely reason:** unknown. Changing live memory settings risks hangs and data loss.
+- **Suspect it when:** bringup note 44424900 precedes the sequence, 44424901 records success,
+  and 444249ff records a failed stage or register. No automatic rollback. Reboot after testing.
+- **Code:** `nv_rs_v100_disable_dbi`, `v100_dbi_workaround`, `V100_DBI_SEQUENCE`.
+- **Status:** experimental. Verify data independently even when ECC counters stay at zero.
+
 ### SD-120: the memory error counts of a GV100 are read, but never cleared
 - **Stock:** `_nv044644rm` reads each count as a 32-bit word. When its overflow bit is set in the status word (bit 17
   single-bit, 18 double-bit), it adds 2^32 (`4787b4`, `478639`) and writes the status word back. `_nv044537rm` writes

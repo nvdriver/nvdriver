@@ -255,6 +255,26 @@ bool nv_rs_uvm_pma_window_enabled(void)
     }
     return uvm_pma_window;
 }
+/* stock divergence SD-112b. Select one exact BDF, independently of the driver ownership list. */
+static char *v100_disable_dbi = "";
+module_param(v100_disable_dbi, charp, 0444);
+MODULE_PARM_DESC(v100_disable_dbi, "Experimental V100-SXM2-16GB DBI workaround for one PCI BDF (default off, reboot after use)");
+bool nv_rs_v100_disable_dbi(struct nv_rs_pci *pci)
+{
+    struct device *dev;
+    struct pci_dev *p;
+
+    if (!v100_disable_dbi || !*v100_disable_dbi || !pci)
+        return false;
+    dev = nv_rs_pci_device(pci);
+    if (!dev)
+        return false;
+    p = to_pci_dev(dev);
+    return p->vendor == 0x10de && p->device == 0x1db1 &&
+           p->subsystem_vendor == 0x10de && p->subsystem_device == 0x1212 &&
+           !strcmp(v100_disable_dbi, pci_name(p));
+}
+
 static unsigned int v100_hbm_ndiv = 0;
 static atomic_t v100_hbm_ndiv_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_set(const char *val, const struct kernel_param *kp)
