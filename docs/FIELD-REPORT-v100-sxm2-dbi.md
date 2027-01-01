@@ -11,25 +11,25 @@ likely cause and include the account with the patch. I hope it’s of some use
 to someone.
 
 ```text
-Nov 22 07:02:34 settsu kernel: NVRM: Xid (PCI:0000:61:00): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer at physAddr 0x3cb664e80 partition 3, subpartition 1.
-Nov 22 07:02:34 settsu kernel: NVRM: Xid (PCI:0000:61:00): 171, HBM, Uncorrectable DRAM error in FBPA 3 subpartition 1 physAddr 0x3cb664e80
-Nov 22 07:02:34 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000003cb664).
-Nov 22 07:02:34 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000003cb664).
+Nov 22 07:02:34 <host> kernel: NVRM: Xid (PCI:0000:61:00): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer at physAddr 0x3cb664e80 partition 3, subpartition 1.
+Nov 22 07:02:34 <host> kernel: NVRM: Xid (PCI:0000:61:00): 171, HBM, Uncorrectable DRAM error in FBPA 3 subpartition 1 physAddr 0x3cb664e80
+Nov 22 07:02:34 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000003cb664).
+Nov 22 07:02:34 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000003cb664).
 [...]
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer at physAddr 0x11086b20 partition 3, subpartition 1.
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 171, HBM, Uncorrectable DRAM error in FBPA 3 subpartition 1 physAddr 0x11086b20
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000003cb664).
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x0000000000000007).
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000003655de).
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000001cf369).
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000000d94c2).
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000000d7caa).
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000000d4050).
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000000ac707).
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000000a76df).
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x000000000009bb07).
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x0000000000013348).
-Nov 22 07:15:39 settsu kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x0000000000011086).
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer at physAddr 0x11086b20 partition 3, subpartition 1.
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 171, HBM, Uncorrectable DRAM error in FBPA 3 subpartition 1 physAddr 0x11086b20
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000003cb664).
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x0000000000000007).
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000003655de).
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000001cf369).
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000000d94c2).
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000000d7caa).
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000000d4050).
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000000ac707).
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x00000000000a76df).
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x000000000009bb07).
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x0000000000013348).
+Nov 22 07:15:39 <host> kernel: NVRM: Xid (PCI:0000:61:00): 64, Dynamic Page Retirement: Fatal Error, unable to retire page (0x0000000000011086).
 ```
 
 # Why did that fix it?
@@ -142,7 +142,7 @@ Changing live memory settings can hang the GPU or silently corrupt data.
 Keep ECC enabled. The driver has no automatic rollback. Reboot after
 testing, including after a failed attempt.
 
-The [workaround](STOCK_DIVERGENCES.md#sd-112b-experimental-v100-dbi-workaround-for-a-single-pci-device)
+The [workaround](STOCK_DIVERGENCES.md#sd-5459-experimental-v100-dbi-workaround-for-a-single-pci-device)
 defaults to off. It matches PCI ID `10de:1db1`, subsystem `10de:1212` and
 one exact PCI address. Check both IDs with `lspci -Dnnv`. A nonmatching
 device skips the workaround. With the patched module built and the target

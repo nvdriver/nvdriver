@@ -371,7 +371,7 @@ bool nv_rs_uvm_pma_window_enabled(void)
     }
     return uvm_pma_window;
 }
-/* stock divergence SD-112b. Select one exact BDF, independently of the driver ownership list. */
+/* stock divergence SD-5459. Select one exact BDF, independently of the driver ownership list. */
 static char *v100_disable_dbi = "";
 module_param(v100_disable_dbi, charp, 0444);
 MODULE_PARM_DESC(v100_disable_dbi, "Experimental V100-SXM2-16GB DBI workaround for one PCI BDF (default off, reboot after use)");

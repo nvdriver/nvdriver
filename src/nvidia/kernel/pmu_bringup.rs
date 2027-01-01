@@ -5299,7 +5299,7 @@ fn run_runtime_engines(
                                     runtime_result,
                                 );
                                 #[cfg(not(nv_rs_edu_guest))]
-                                let ce_ready = ce_ready && match v100_dbi_workaround(io, main_ctx_size) {
+                                let ce_ready = ce_ready && match v100_dbi_workaround(io, main_ctx_size, &mut tick_aux.hbm_session) {
                                     Ok(()) => true,
                                     Err(stage) => {
                                         io.parts.notes.note(0x4442_49ff, stage);
@@ -5925,7 +5925,7 @@ fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -
         && nv_rs_core::le::idx::u32(&rpc, 0x14) == 0
 }
 
-/// stock divergence SD-112b. Keep the live ECC history intact. Reject partial snapshots.
+/// stock divergence SD-5459. Keep the live ECC history intact. Reject partial snapshots.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn v100_dbi_ecc_clean(regs: &mut LockedGpuRegisters) -> bool {
@@ -5933,11 +5933,15 @@ fn v100_dbi_ecc_clean(regs: &mut LockedGpuRegisters) -> bool {
     snap.valid_subp_mask == u32::MAX && snap.total_sbe == 0 && snap.total_dbe == 0
 }
 
-/// stock divergence SD-112b. Before client access, submit at most once per module load.
-/// A failed PMU transaction may have partially applied. Never retry it.
+/// stock divergence SD-5459. Before client access, submit at most once per module load.
+/// A failed PMU transaction may have partially applied. Never retry it, and refuse later clock writes.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn v100_dbi_workaround(io: &mut PmuIo<'_, '_>, main_ctx_size: u64) -> Result<(), u32> {
+fn v100_dbi_workaround(
+    io: &mut PmuIo<'_, '_>,
+    main_ctx_size: u64,
+    hbm_session: &mut nv_rs_core::gpu::hbm_clock::HbmSession,
+) -> Result<(), u32> {
     use core::sync::atomic::{AtomicBool, Ordering};
     use nv_rs_core::gpu::hbm_precharge as rp;
     static STARTED: AtomicBool = AtomicBool::new(false);
@@ -5978,6 +5982,9 @@ fn v100_dbi_workaround(io: &mut PmuIo<'_, '_>, main_ctx_size: u64) -> Result<(),
         if !after {
             io.parts.notes.note(0x4442_4900, 1);
             if !run_pmu_sequence(io, &rp::V100_DBI_SEQUENCE, rp::PRECHARGE_VARIABLE_BYTES) {
+                // Stock divergence SD-193. The failed script may have left traffic stopped or the
+                // precharge partly applied, so teardown must not write the coefficient back.
+                hbm_session.refuse_unconfirmed_precharge();
                 return Err(4);
             }
         }

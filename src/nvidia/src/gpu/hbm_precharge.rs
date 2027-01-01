@@ -53,7 +53,7 @@ pub const PRECHARGE_SEQUENCE: [u32; 14] = [
     0,
 ];
 
-/// stock divergence SD-112b. Experimental V100 DBI workaround. Preserve the precharge
+/// stock divergence SD-5459. Experimental V100 DBI workaround. Preserve the precharge
 /// script's traffic stop, resume, timestamp slots and termination.
 pub const V100_MR: u32 = 0x009a_0300;
 pub const V100_FBIO: u32 = 0x009a_0594;
