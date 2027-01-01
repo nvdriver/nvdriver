@@ -113,6 +113,7 @@ pub struct KeplerBar1SelfTestResult {
     pub mmu_fault_after: u32,
     pub bind_timed_out: bool,
     pub tlb_timed_out: bool,
+    pub restore_failed: bool,
     pub data_phys: u64,
 }
 
@@ -124,6 +125,7 @@ impl KeplerBar1SelfTestResult {
             && self.pramin_to_bar1_mismatches == 0
             && !self.bind_timed_out
             && !self.tlb_timed_out
+            && !self.restore_failed
             && (self.mmu_fault_after & NV_PFIFO_INTR_0_MMU_FAULT) == 0
     }
 }
@@ -186,11 +188,12 @@ pub fn run_kepler_bar1_selftest(
 
     // Point PRAMIN (0x700000..0x7fffff) at our 64 KiB VRAM window (VID_MEM = target 0).
     let window_val = ((base >> 16) as u32) & 0x00ff_ffff;
-    if !bar0_wr(NV_PBUS_BAR0_WINDOW, window_val) {
+    if !bar0_wr(NV_PBUS_BAR0_WINDOW, window_val)
+        || !bar0_rd(NV_PBUS_BAR0_WINDOW).is_some_and(bar0_value_valid)
+    {
         let _ = bar0_wr(NV_PBUS_BAR0_WINDOW, saved_window);
         return None;
     }
-    let _ = bar0_rd(NV_PBUS_BAR0_WINDOW);
 
     let pramin_off =
         |phys: u64, byte_off: u32| -> u32 { NV_PRAMIN_BASE + ((phys - base) as u32) + byte_off };
@@ -255,28 +258,36 @@ pub fn run_kepler_bar1_selftest(
     if setup_ok {
         // Bind BAR1 to inst_phys. On GK104, 0x1710 (NV_PBUS_BIND_STATUS) is unmapped
         // (reads 0xbad0_011f; introduced in GM107). A posted readback of 0x1704 plus
-        // NV_PFB_PRI_MMU_INVALIDATE synchronizes the bind on Kepler.
-        let mut bind_timed_out = !bar0_wr(NV_PBUS_BAR1_BLOCK, encode_bar_block_vram(inst_phys));
+        // NV_PFB_PRI_MMU_INVALIDATE synchronizes the bind on Kepler; bus loss (u32::MAX)
+        // or None is still a failure.
+        let mut bind_timed_out = !bar0_wr(NV_PBUS_BAR1_BLOCK, encode_bar_block_vram(inst_phys))
+            || !bar0_rd(NV_PBUS_BAR1_BLOCK).is_some_and(bar0_value_valid);
         if !bind_timed_out {
-            let _ = bar0_rd(NV_PBUS_BAR1_BLOCK);
-            if bar0_rd(NV_PBUS_BIND_STATUS).is_some_and(bar0_value_valid) {
-                bind_timed_out = true;
-                for _ in 0..10_000 {
-                    match bar0_rd(NV_PBUS_BIND_STATUS) {
-                        Some(v) if !bar0_value_valid(v) => break,
-                        Some(v) if (v & NV_PBUS_BIND_STATUS_BAR1_BUSY) == 0 => {
-                            bind_timed_out = false;
-                            break;
+            match bar0_rd(NV_PBUS_BIND_STATUS) {
+                None | Some(u32::MAX) => bind_timed_out = true,
+                Some(v) if is_pri_error_word(v) => {
+                    // Expected unmapped register on GK104 (`0xbad0_011f`).
+                }
+                Some(_) => {
+                    bind_timed_out = true;
+                    for _ in 0..10_000 {
+                        match bar0_rd(NV_PBUS_BIND_STATUS) {
+                            Some(v) if !bar0_value_valid(v) => break,
+                            Some(v) if (v & NV_PBUS_BIND_STATUS_BAR1_BUSY) == 0 => {
+                                bind_timed_out = false;
+                                break;
+                            }
+                            Some(_) => {}
+                            None => break,
                         }
-                        Some(_) => {}
-                        None => break,
                     }
                 }
             }
         }
         result.bind_timed_out = bind_timed_out;
 
-        // Invalidate MMU TLB (0x100c80 space -> 0x100cb8 -> 0x100cbc -> 0x100c80 empty).
+        // Invalidate all PDBs (`NV_PFB_MMU_INVALIDATE_ALL` sets `ALL_PDB`, so per
+        // `mmu::kepler_tlb::invalidate_trace` the `0x100cb8` PDB write is omitted).
         let mut tlb_space = false;
         for _ in 0..10_000 {
             match bar0_rd(mmu_v1::NV_PFB_PRI_MMU_CTRL) {
@@ -290,13 +301,7 @@ pub fn run_kepler_bar1_selftest(
             }
         }
         let mut tlb_timed_out = true;
-        if tlb_space
-            && bar0_wr(
-                mmu_v1::NV_PFB_PRI_MMU_INVALIDATE_PDB,
-                (((pdb_phys >> 12) as u32) << 4) | 1,
-            )
-            && bar0_wr(mmu_v1::NV_PFB_PRI_MMU_INVALIDATE, NV_PFB_MMU_INVALIDATE_ALL)
-        {
+        if tlb_space && bar0_wr(mmu_v1::NV_PFB_PRI_MMU_INVALIDATE, NV_PFB_MMU_INVALIDATE_ALL) {
             for _ in 0..10_000 {
                 match bar0_rd(mmu_v1::NV_PFB_PRI_MMU_CTRL) {
                     Some(v) if !bar0_value_valid(v) => break,
@@ -356,10 +361,11 @@ pub fn run_kepler_bar1_selftest(
         _ => NV_PFIFO_INTR_0_MMU_FAULT,
     };
 
-    // Always restore BAR1_BLOCK, BAR0_WINDOW, and invalidate TLB on exit.
-    let _ = bar0_wr(NV_PBUS_BAR1_BLOCK, saved_bar1_block);
-    let _ = bar0_rd(NV_PBUS_BAR1_BLOCK);
-    if bar0_rd(NV_PBUS_BIND_STATUS).is_some_and(bar0_value_valid) {
+    // Always restore BAR1_BLOCK, BAR0_WINDOW, and invalidate TLB on exit, and
+    // record any restore failure so `passed()` stays false.
+    let bar1_restored = bar0_wr(NV_PBUS_BAR1_BLOCK, saved_bar1_block)
+        && bar0_rd(NV_PBUS_BAR1_BLOCK).is_some_and(bar0_value_valid);
+    if bar1_restored && bar0_rd(NV_PBUS_BIND_STATUS).is_some_and(bar0_value_valid) {
         for _ in 0..10_000 {
             match bar0_rd(NV_PBUS_BIND_STATUS) {
                 Some(v) if !bar0_value_valid(v) => break,
@@ -370,7 +376,8 @@ pub fn run_kepler_bar1_selftest(
         }
     }
     let _ = bar0_wr(mmu_v1::NV_PFB_PRI_MMU_INVALIDATE, NV_PFB_MMU_INVALIDATE_ALL);
-    let _ = bar0_wr(NV_PBUS_BAR0_WINDOW, saved_window);
+    let window_restored = bar0_wr(NV_PBUS_BAR0_WINDOW, saved_window);
+    result.restore_failed = !bar1_restored || !window_restored;
 
     setup_ok.then_some(result)
 }
@@ -605,5 +612,106 @@ mod tests {
         assert!(res.tlb_timed_out);
         assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
         assert_eq!(regs.borrow()[&NV_PBUS_BAR1_BLOCK], 0x8000_0055);
+    }
+
+    #[test]
+    fn selftest_rejects_bus_loss_and_restore_failures() {
+        use core::cell::RefCell;
+
+        let make_regs = || {
+            let regs: RefCell<BTreeMap<u32, u32>> = RefCell::new(BTreeMap::new());
+            let mut r = regs.borrow_mut();
+            r.insert(NV_PBUS_BAR0_WINDOW, 0x0000_00aa);
+            r.insert(NV_PBUS_BAR1_BLOCK, 0x8000_0055);
+            r.insert(NV_PBUS_BIND_STATUS, 0xbad0_011f);
+            r.insert(
+                mmu_v1::NV_PFB_PRI_MMU_CTRL,
+                0x0001_0000 | mmu_v1::MMU_CTRL_PRI_FIFO_EMPTY,
+            );
+            r.insert(NV_UFLUSH_FB_FLUSH, 0);
+            r.insert(NV_PFIFO_INTR_0, 0);
+            drop(r);
+            regs
+        };
+
+        // Bus loss (u32::MAX) on NV_PBUS_BIND_STATUS must fail, not mimic unmapped GK104.
+        let regs = make_regs();
+        regs.borrow_mut().insert(NV_PBUS_BIND_STATUS, u32::MAX);
+        let vram: RefCell<BTreeMap<u64, u32>> = RefCell::new(BTreeMap::new());
+        let res = run_kepler_bar1_selftest(
+            64u64 << 20,
+            64 * 1024,
+            |r| {
+                if (NV_PRAMIN_BASE..NV_PRAMIN_BASE + 0x10_0000).contains(&r) {
+                    let win = u64::from(regs.borrow()[&NV_PBUS_BAR0_WINDOW] & 0x00ff_ffff) << 16;
+                    vram.borrow()
+                        .get(&(win + u64::from(r - NV_PRAMIN_BASE)))
+                        .copied()
+                } else {
+                    regs.borrow().get(&r).copied()
+                }
+            },
+            |r, v| {
+                if (NV_PRAMIN_BASE..NV_PRAMIN_BASE + 0x10_0000).contains(&r) {
+                    let win = u64::from(regs.borrow()[&NV_PBUS_BAR0_WINDOW] & 0x00ff_ffff) << 16;
+                    vram.borrow_mut()
+                        .insert(win + u64::from(r - NV_PRAMIN_BASE), v);
+                } else if r == NV_UFLUSH_FB_FLUSH {
+                    regs.borrow_mut().insert(r, 0);
+                } else {
+                    regs.borrow_mut().insert(r, v);
+                }
+                true
+            },
+            |_| Some(0),
+            |_, _| true,
+        )
+        .expect("selftest completes");
+        assert!(res.bind_timed_out);
+        assert!(!res.passed());
+
+        // Rejecting BAR1_BLOCK restore must fail passed() while still restoring BAR0_WINDOW.
+        let regs = make_regs();
+        let vram: RefCell<BTreeMap<u64, u32>> = RefCell::new(BTreeMap::new());
+        let base = ((64u64 << 20) - (2u64 << 20)) & !0xffffu64;
+        let data_phys = base + 4096 + 4096 + 16 * 1024;
+        let res = run_kepler_bar1_selftest(
+            64u64 << 20,
+            64 * 1024,
+            |r| {
+                if (NV_PRAMIN_BASE..NV_PRAMIN_BASE + 0x10_0000).contains(&r) {
+                    let win = u64::from(regs.borrow()[&NV_PBUS_BAR0_WINDOW] & 0x00ff_ffff) << 16;
+                    vram.borrow()
+                        .get(&(win + u64::from(r - NV_PRAMIN_BASE)))
+                        .copied()
+                } else {
+                    regs.borrow().get(&r).copied()
+                }
+            },
+            |r, v| {
+                if r == NV_PBUS_BAR1_BLOCK && v == 0x8000_0055 {
+                    return false;
+                }
+                if (NV_PRAMIN_BASE..NV_PRAMIN_BASE + 0x10_0000).contains(&r) {
+                    let win = u64::from(regs.borrow()[&NV_PBUS_BAR0_WINDOW] & 0x00ff_ffff) << 16;
+                    vram.borrow_mut()
+                        .insert(win + u64::from(r - NV_PRAMIN_BASE), v);
+                } else if r == NV_UFLUSH_FB_FLUSH {
+                    regs.borrow_mut().insert(r, 0);
+                } else {
+                    regs.borrow_mut().insert(r, v);
+                }
+                true
+            },
+            |off| vram.borrow().get(&(data_phys + off)).copied(),
+            |off, v| {
+                vram.borrow_mut().insert(data_phys + off, v);
+                true
+            },
+        )
+        .expect("selftest completes");
+        assert!(res.restore_failed);
+        assert!(!res.passed());
+        assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
     }
 }
