@@ -213,8 +213,13 @@ MOCK_IO_H = r"""
 #ifndef _MOCK_LINUX_IO_H
 #define _MOCK_LINUX_IO_H
 #include <linux/types.h>
+void mock_record_writel(const volatile void __iomem *addr, u32 val);
 static inline u32 readl(const volatile void __iomem *addr) { return *(const volatile u32 *)addr; }
-static inline void writel(u32 val, volatile void __iomem *addr) { *(volatile u32 *)addr = val; }
+static inline void writel(u32 val, volatile void __iomem *addr)
+{
+    *(volatile u32 *)addr = val;
+    mock_record_writel(addr, val);
+}
 #endif
 """
 
@@ -432,6 +437,22 @@ u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 d, u64 h, u32 m, u64 *cb, u32 *c) {
 u32 nv_rs_uvm_iface_register_uvm_events(size_t c) { (void)c; mock_register_events_calls++; return NV_OK; }
 void nv_rs_uvm_iface_deregister_uvm_events(void) { mock_deregister_events_calls++; }
 
+struct mock_mmio_write {
+    uintptr_t addr;
+    u32 val;
+};
+static struct mock_mmio_write mock_writes[16];
+static size_t mock_write_count;
+
+void mock_record_writel(const volatile void __iomem *addr, u32 val)
+{
+    if (mock_write_count < sizeof(mock_writes) / sizeof(mock_writes[0])) {
+        mock_writes[mock_write_count].addr = (uintptr_t)addr;
+        mock_writes[mock_write_count].val = val;
+    }
+    mock_write_count++;
+}
+
 static int mock_isr_top_half_calls;
 static NV_STATUS mock_isr_top_half(const NvProcessorUuid *uuid)
 {
@@ -509,6 +530,7 @@ int main(void)
     assert(mock_last_dwork != NULL && mock_last_dwork->work.func != NULL);
 
     /* PRI error on pbdma_id skips both PBDMA and fault dispatch without touching MMIO. */
+    mock_write_count = 0;
     *(u32 *)(bar0 + 0x25a0) = 0xbadf5040u;
     *(u32 *)(bar0 + 0x40108) = 0xbadf5040u;
     *(u32 *)(bar0 + 0x400c0) = 0xbadf5040u;
@@ -516,11 +538,13 @@ int main(void)
     *(u32 *)(bar0 + 0x100e44) = 0xbadf5040u;
     *(u32 *)(bar0 + 0x100a20) = 0xbadf5040u;
     mock_last_dwork->work.func(&mock_last_dwork->work);
+    assert(mock_write_count == 0);
     assert(*(u32 *)(bar0 + 0x400c0) == 0xbadf5040u);
     assert(*(u32 *)(bar0 + 0x40108) == 0xbadf5040u);
     assert(mock_isr_top_half_calls == 0);
 
-    /* Valid pbdma_id=1 with PRI error on pi0/pm0 and pmc_mmu still skips writes and isrTopHalf. */
+    /* Valid pbdma_id=1 with PRI error on pi0 and pmc_mmu skips writes and isrTopHalf. */
+    mock_write_count = 0;
     *(u32 *)(bar0 + 0x25a0) = 1u;
     *(u32 *)(bar0 + 0x40108) = 0xbadf5040u;
     *(u32 *)(bar0 + 0x400c0) = 0x80001234u;
@@ -528,21 +552,26 @@ int main(void)
     *(u32 *)(bar0 + 0x100e44) = 0u;
     *(u32 *)(bar0 + 0x100a20) = 0xbadf5040u;
     mock_last_dwork->work.func(&mock_last_dwork->work);
+    assert(mock_write_count == 0);
     assert(*(u32 *)(bar0 + 0x400c0) == 0x80001234u);
     assert(*(u32 *)(bar0 + 0x40108) == 0xbadf5040u);
     assert(mock_isr_top_half_calls == 0);
 
+    /* Valid pi0 with PRI error on pm0 and fget skips METHOD0/INTR0 writes and isrTopHalf. */
+    mock_write_count = 0;
     *(u32 *)(bar0 + 0x40108) = 0x00800000u;
     *(u32 *)(bar0 + 0x400c0) = 0xbadf5040u;
     *(u32 *)(bar0 + 0x100e40) = 0xbadf5040u;
     *(u32 *)(bar0 + 0x100e44) = 0u;
     *(u32 *)(bar0 + 0x100a20) = 0u;
     mock_last_dwork->work.func(&mock_last_dwork->work);
+    assert(mock_write_count == 0);
     assert(*(u32 *)(bar0 + 0x400c0) == 0xbadf5040u);
     assert(*(u32 *)(bar0 + 0x40108) == 0x00800000u);
     assert(mock_isr_top_half_calls == 0);
 
-    /* Valid SW_METHOD ack and valid replayable fault trigger both work as expected. */
+    /* Valid SW_METHOD ack writes METHOD0 then INTR0, and valid replayable fault triggers isrTopHalf. */
+    mock_write_count = 0;
     *(u32 *)(bar0 + 0x25a0) = 1u;
     *(u32 *)(bar0 + 0x40108) = 0x00800000u;
     *(u32 *)(bar0 + 0x400c0) = 0x80001234u;
@@ -550,6 +579,9 @@ int main(void)
     *(u32 *)(bar0 + 0x100e44) = 2u;
     *(u32 *)(bar0 + 0x100a20) = 0x08000000u;
     mock_last_dwork->work.func(&mock_last_dwork->work);
+    assert(mock_write_count == 2);
+    assert(mock_writes[0].addr == (uintptr_t)(bar0 + 0x400c0) && mock_writes[0].val == 0x00001234u);
+    assert(mock_writes[1].addr == (uintptr_t)(bar0 + 0x40108) && mock_writes[1].val == 0x00800000u);
     assert(*(u32 *)(bar0 + 0x400c0) == 0x00001234u);
     assert(*(u32 *)(bar0 + 0x40108) == 0x00800000u);
     assert(mock_isr_top_half_calls == 1);
