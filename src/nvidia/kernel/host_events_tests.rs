@@ -707,6 +707,28 @@ fn a_missing_stall_source_and_a_failed_stall_enable_are_different_arm_results() 
             assert_eq!(e.on.load(Ordering::Acquire), enabled != 0, "{case:?}");
         }
     }
+    // A successful stall-only arm with every non-stall source quarantined (mask 0) enables nothing,
+    // but publishes delivery and schedules the event an earlier interrupt left pending, on both arms.
+    unsafe extern "C" {
+        fn nv_rs_test_engine_events_later_calls() -> u32;
+    }
+    for owner_arm in [false, true] {
+        STALL.store(0, Ordering::Release);
+        NONSTALL.store(0, Ordering::Release);
+        ENABLED.store(0, Ordering::Release);
+        e.mask.store(0, Ordering::Release);
+        e.on.store(false, Ordering::Release);
+        e.pending.store(PGRAPH, Ordering::Release);
+        // SAFETY: reads a fixture counter.
+        let later = unsafe { nv_rs_test_engine_events_later_calls() };
+        // SAFETY: the live slot from above.
+        let rc = unsafe { unmask_mode(entry.get().cast(), owner_arm) };
+        assert_eq!((rc, ENABLED.load(Ordering::Acquire)), (0, 0), "{owner_arm}");
+        assert!(e.on.load(Ordering::Acquire), "{owner_arm}");
+        // SAFETY: reads a fixture counter.
+        assert_eq!(unsafe { nv_rs_test_engine_events_later_calls() }, later + 1, "{owner_arm}");
+        e.pending.store(0, Ordering::Release);
+    }
 }
 
     #[test]
