@@ -456,8 +456,10 @@ pub fn gp104_acr_slot_108<S: RegisterIo>(services: &mut S) -> Result<bool, NvSta
 
 /// GP104 `OBJACR+0x118` (`_nv016737rm`), the display-fuse gate stock's
 /// `OBJACR PreInitLocked` (`_nv016961rm`) runs between `OBJACR+0x108`
-/// (`_nv016734rm`) and `OBJACR+0x100` (`_nv016960rm`). It reads the display
-/// fuse ([`GP104_DISPLAY_FUSE_REGISTER`]); with bit 0 set (display fused off,
+/// (`_nv016734rm`) and `OBJACR+0x100` (`_nv016960rm`). It queries the display
+/// fuse through `OBJFUSE+0x150`, which reads the Jtag register
+/// ([`JTAG_REGISTER`]) first when Jtag+108 is set, then the display fuse
+/// ([`GP104_DISPLAY_FUSE_REGISTER`]); with bit 0 set (display fused off,
 /// as on headless boards) it returns `Ok(None)` and stock returns `NV_OK`
 /// there without touching `OBJACR+0x384`. A read failure is the non-OK fuse
 /// status stock returns before `OBJACR+0x100`. With display present it reads
@@ -466,6 +468,9 @@ pub fn gp104_acr_slot_108<S: RegisterIo>(services: &mut S) -> Result<bool, NvSta
 /// not established in this tree (no `_nv016737rm` body), so this model
 /// returns the word instead of the store (stock divergence SD-5144).
 pub fn gp104_acr_slot_118<S: RegisterIo>(services: &mut S) -> Result<Option<u32>, NvStatus> {
+    if GP104_JTAG_108 {
+        services.read32(JTAG_REGISTER)?;
+    }
     let fuse = services.read32(GP104_DISPLAY_FUSE_REGISTER)?;
     if fuse & 1 != 0 {
         return Ok(None);

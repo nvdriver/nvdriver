@@ -245,11 +245,15 @@ fn gp104_chain_leaves_every_client_enabled() {
         acr_pre_init_locked_gp104(&mut model, &mut acr, Some(&pmu)),
         Ok((true, true))
     );
-    // Stock order: +0x108, then the +0x118 display-fuse gate (fused off, so
-    // no DPU BAR0 read), then +0x100.
+    // Stock order: +0x108, then the +0x118 display-fuse gate (Jtag read, fuse
+    // read; fused off, so no DPU BAR0 read), then +0x100.
     assert_eq!(
         model.reads,
-        [GP104_ACR_108_REGISTER, GP104_DISPLAY_FUSE_REGISTER]
+        [
+            GP104_ACR_108_REGISTER,
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER
+        ]
     );
     let mut falcons = gv100_falcons();
     let mut clients = Clients::default();
@@ -304,6 +308,7 @@ fn gp104_acr_slot_108_masks_bits_23_20_and_orders_errors() {
     // Bits outside 23:20 do not set OBJACR+0x383; missing PMU disables ACR.
     // The headless display fuse lets the +0x118 gate pass without a DPU read.
     model.registers.insert(GP104_ACR_108_REGISTER, 0xff0f_ffff);
+    model.registers.insert(JTAG_REGISTER, 0xa);
     model.registers.insert(GP104_DISPLAY_FUSE_REGISTER, 1);
     assert_eq!(gp104_acr_slot_108(&mut model), Ok(false));
     assert_eq!(
@@ -337,7 +342,11 @@ fn gp104_acr_slot_108_masks_bits_23_20_and_orders_errors() {
     );
     assert_eq!(
         model.reads,
-        [GP104_ACR_108_REGISTER, GP104_DISPLAY_FUSE_REGISTER]
+        [
+            GP104_ACR_108_REGISTER,
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER
+        ]
     );
 
     // acr.byte_391 triggers AcrRiscv after reading +0x108 and the gate.
@@ -353,19 +362,37 @@ fn gp104_acr_slot_108_masks_bits_23_20_and_orders_errors() {
     );
     assert_eq!(
         model.reads,
-        [GP104_ACR_108_REGISTER, GP104_DISPLAY_FUSE_REGISTER]
+        [
+            GP104_ACR_108_REGISTER,
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER
+        ]
     );
 }
 
 #[test]
 fn gp104_acr_slot_118_display_fuse_gate_and_dpu_read() {
     let mut model = Model::default();
-    // A fuse read failure is the non-OK status stock returns before +0x100.
+    // The Jtag register is read first: its failure is returned even though
+    // the fuse word (bit 0 set) would otherwise say headless.
+    model
+        .registers
+        .insert(GP104_DISPLAY_FUSE_REGISTER, 0x0000_0001);
     assert_eq!(
         gp104_acr_slot_118(&mut model),
         Err(NvStatus::INVALID_ARGUMENT)
     );
-    assert_eq!(model.reads, [GP104_DISPLAY_FUSE_REGISTER]);
+    assert_eq!(model.reads, [JTAG_REGISTER]);
+
+    // A fuse read failure is the non-OK status stock returns before +0x100.
+    model.reads.clear();
+    model.registers.remove(&GP104_DISPLAY_FUSE_REGISTER);
+    model.registers.insert(JTAG_REGISTER, 0x0000_000a);
+    assert_eq!(
+        gp104_acr_slot_118(&mut model),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(model.reads, [JTAG_REGISTER, GP104_DISPLAY_FUSE_REGISTER]);
 
     // Bit 0 set: display fused off (headless board); no DPU BAR0 read.
     model.reads.clear();
@@ -373,7 +400,7 @@ fn gp104_acr_slot_118_display_fuse_gate_and_dpu_read() {
         .registers
         .insert(GP104_DISPLAY_FUSE_REGISTER, 0x0000_0001);
     assert_eq!(gp104_acr_slot_118(&mut model), Ok(None));
-    assert_eq!(model.reads, [GP104_DISPLAY_FUSE_REGISTER]);
+    assert_eq!(model.reads, [JTAG_REGISTER, GP104_DISPLAY_FUSE_REGISTER]);
 
     // Only bit 0 gates: with it clear the display is present and the DPU
     // BAR0 word is read; a read failure there propagates too.
@@ -387,15 +414,21 @@ fn gp104_acr_slot_118_display_fuse_gate_and_dpu_read() {
     );
     assert_eq!(
         model.reads,
-        [GP104_DISPLAY_FUSE_REGISTER, GP104_DPU_BAR0_REGISTER]
+        [
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER,
+            GP104_DPU_BAR0_REGISTER
+        ]
     );
     model.registers.insert(GP104_DPU_BAR0_REGISTER, 0x0000_0002);
     assert_eq!(gp104_acr_slot_118(&mut model), Ok(Some(0x0000_0002)));
     assert_eq!(
         model.reads,
         [
+            JTAG_REGISTER,
             GP104_DISPLAY_FUSE_REGISTER,
             GP104_DPU_BAR0_REGISTER,
+            JTAG_REGISTER,
             GP104_DISPLAY_FUSE_REGISTER,
             GP104_DPU_BAR0_REGISTER,
         ]
@@ -406,8 +439,9 @@ fn gp104_acr_slot_118_display_fuse_gate_and_dpu_read() {
 fn gp104_acr_pre_init_locked_gp104_orders_display_fuse_gate() {
     let mut model = Model::default();
     model.registers.insert(GP104_ACR_108_REGISTER, 0x0010_0000);
+    model.registers.insert(JTAG_REGISTER, 0xa);
     // Headless board: the gate reads the fuse (bit 0 set) and stops there,
-    // in stock's order +0x108, +0x118, +0x100.
+    // in stock's order +0x108, +0x118 (Jtag, fuse), +0x100.
     model.registers.insert(GP104_DISPLAY_FUSE_REGISTER, 1);
     let mut acr = GP104_ACR;
     assert_eq!(
@@ -416,7 +450,11 @@ fn gp104_acr_pre_init_locked_gp104_orders_display_fuse_gate() {
     );
     assert_eq!(
         model.reads,
-        [GP104_ACR_108_REGISTER, GP104_DISPLAY_FUSE_REGISTER]
+        [
+            GP104_ACR_108_REGISTER,
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER
+        ]
     );
 
     // A fuse read error is returned before +0x100: acr.byte_37b stays clear
@@ -425,6 +463,7 @@ fn gp104_acr_pre_init_locked_gp104_orders_display_fuse_gate() {
     no_fuse
         .registers
         .insert(GP104_ACR_108_REGISTER, 0x0010_0000);
+    no_fuse.registers.insert(JTAG_REGISTER, 0xa);
     let mut riscv = Acr {
         byte_391: true,
         ..GP104_ACR
@@ -441,6 +480,7 @@ fn gp104_acr_pre_init_locked_gp104_orders_display_fuse_gate() {
     display
         .registers
         .insert(GP104_ACR_108_REGISTER, 0x0010_0000);
+    display.registers.insert(JTAG_REGISTER, 0xa);
     display.registers.insert(GP104_DISPLAY_FUSE_REGISTER, 0);
     display
         .registers
@@ -454,6 +494,7 @@ fn gp104_acr_pre_init_locked_gp104_orders_display_fuse_gate() {
         display.reads,
         [
             GP104_ACR_108_REGISTER,
+            JTAG_REGISTER,
             GP104_DISPLAY_FUSE_REGISTER,
             GP104_DPU_BAR0_REGISTER,
         ]
