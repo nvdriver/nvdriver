@@ -454,13 +454,30 @@ pub fn aux_dpcd_write(
 /// Sends a zero-byte address-only I2C-over-AUX STOP (`DP_AUX_CMD_I2C_READ` with
 /// MOT cleared and `GK104_AUX_CTL_ADDRESS_ONLY` set, matching VESA DP 1.2+
 /// I2C-over-AUX STOP, `NV_PMGR_DP_AUXCTL_ADDRESS_ONLY` bit `8:8`, and `nouveau`
-/// `auxg94.c`) to terminate an open MOT transaction after an early error exit.
+/// `auxg94.c`) to terminate an open MOT transaction.
 ///
-/// The channel is acquired first. If another owner holds it, `aux_acquire`
-/// returns `BUSY_RETRY` without writing, so no STOP is sent and no grant is released.
-fn aux_i2c_stop(io: &mut impl RegisterIo, port: u8, addr: u32) -> Result<u32, NvStatus> {
+/// Retries up to 16 times on non-ACK replies (e.g. `AUX_DEFER`), sleeping
+/// [`GK104_AUX_DEFER_DELAY_US`] between attempts, and succeeds only once the
+/// sink ACKs the STOP. The channel is acquired first; if another owner holds
+/// it, `aux_acquire` returns `BUSY_RETRY` without writing.
+fn aux_i2c_stop(
+    io: &mut impl RegisterIo,
+    port: u8,
+    addr: u32,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<u32, NvStatus> {
+    const STOP_ATTEMPTS: usize = 16;
     let b = aux_base_checked(port)?;
-    aux_transact(io, b, DP_AUX_CMD_I2C_READ, addr, 0, &[], &mut [])
+    for attempt in 0..STOP_ATTEMPTS {
+        let stat = aux_transact(io, b, DP_AUX_CMD_I2C_READ, addr, 0, &[], &mut [])?;
+        if (stat & GK104_AUX_STAT_REPLY_MASK) == GK104_AUX_STAT_REPLY_ACK {
+            return Ok(stat);
+        }
+        if attempt + 1 < STOP_ATTEMPTS {
+            delay_us(GK104_AUX_DEFER_DELAY_US);
+        }
+    }
+    Err(INVALID_DATA)
 }
 
 fn read_edid_block_body(
@@ -520,7 +537,7 @@ fn read_edid_block(
     if submitted {
         // Always terminate an open MOT transaction with an address-only I2C STOP:
         // on success propagate a STOP error; on failure preserve the original error.
-        let stop = aux_i2c_stop(io, port, 0x50);
+        let stop = aux_i2c_stop(io, port, 0x50, delay_us);
         if res.is_ok() {
             stop?;
         } else {
@@ -888,6 +905,10 @@ mod tests {
         ext_stat_override: Option<u32>,
         hpd: bool,
         stat_override: Option<u32>,
+        /// Number of address-only I2C STOP requests to answer with `AUX_DEFER` (`0x0002_0000`).
+        stop_defer_remaining: usize,
+        stop_deferred: bool,
+        stop_attempts: usize,
         ctl_attempts: usize,
     }
 
@@ -919,6 +940,9 @@ mod tests {
                 ext_stat_override: None,
                 hpd: true,
                 stat_override: None,
+                stop_defer_remaining: 0,
+                stop_deferred: false,
+                stop_attempts: 0,
                 ctl_attempts: 0,
             }
         }
@@ -957,8 +981,13 @@ mod tests {
                     } else {
                         0
                     };
+                    let reply = if self.last_address_only && self.stop_deferred {
+                        0x0002_0000
+                    } else {
+                        self.stat
+                    };
                     let recv = self.recv_override.unwrap_or(self.last_recv);
-                    Ok(hpd | self.stat | (recv & GK104_AUX_STAT_RECV_SIZE_MASK))
+                    Ok(hpd | reply | (recv & GK104_AUX_STAT_RECV_SIZE_MASK))
                 }
                 x if x == b + GK104_AUX_DATA_IN_0 => Ok(self.data_in[0]),
                 x if x == b + GK104_AUX_DATA_IN_0 + 4 => Ok(self.data_in[1]),
@@ -1003,7 +1032,11 @@ mod tests {
                     self.last_cmd = ((value >> 12) & 0xf) as u8;
                     self.last_address_only = (value & GK104_AUX_CTL_ADDRESS_ONLY) != 0;
                     if self.last_address_only {
-                        if self.last_cmd == DP_AUX_CMD_I2C_READ {
+                        self.stop_attempts += 1;
+                        self.stop_deferred = self.stop_defer_remaining > 0;
+                        if self.stop_deferred {
+                            self.stop_defer_remaining -= 1;
+                        } else if self.last_cmd == DP_AUX_CMD_I2C_READ {
                             self.i2c_open = false;
                         }
                         self.last_recv = 0;
@@ -1304,8 +1337,8 @@ mod tests {
         assert_eq!(out[126], 1);
         assert_eq!(edid_checksum(&out[..128]), 0);
 
-        // Opening MOT write NACK exhaustion sends address-only I2C STOP and preserves
-        // INVALID_DATA.
+        // Opening MOT write NACK exhaustion sends bounded-retry address-only I2C STOP
+        // (15 delays on opening write + 15 delays on cleanup STOP) and preserves INVALID_DATA.
         let mut regs = MockGk104Aux::new(edid);
         regs.stat = 0x0001_0000;
         let mut nack_delays = 0u32;
@@ -1314,9 +1347,36 @@ mod tests {
             aux_read_edid(&mut regs, 1, &mut untouched, |us| nack_delays += us),
             Err(INVALID_DATA)
         );
-        assert_eq!(nack_delays, 15 * GK104_AUX_DEFER_DELAY_US);
+        assert_eq!(nack_delays, 30 * GK104_AUX_DEFER_DELAY_US);
+        assert_eq!(regs.stop_attempts, 16);
         assert_eq!(regs.last_cmd, DP_AUX_CMD_I2C_READ);
         assert!(regs.last_address_only);
+        assert_eq!(untouched, [0x5a; 256]);
+
+        // Deferred address-only STOP retries on AUX_DEFER and succeeds once ACKed.
+        let mut regs = MockGk104Aux::new(make_test_edid(false));
+        regs.stop_defer_remaining = 3;
+        let mut stop_delays = 0u32;
+        let mut out = [0u8; 256];
+        assert_eq!(
+            aux_read_edid(&mut regs, 1, &mut out, |us| stop_delays += us),
+            Ok(128)
+        );
+        assert_eq!(regs.stop_attempts, 4);
+        assert_eq!(stop_delays, 3 * GK104_AUX_DEFER_DELAY_US);
+        assert!(!regs.i2c_open);
+
+        // Exhausted deferred STOP fails closed with INVALID_DATA and leaves `out` untouched.
+        let mut regs = MockGk104Aux::new(make_test_edid(false));
+        regs.stop_defer_remaining = usize::MAX;
+        let mut exhaust_delays = 0u32;
+        let mut untouched = [0x5a; 256];
+        assert_eq!(
+            aux_read_edid(&mut regs, 1, &mut untouched, |us| exhaust_delays += us),
+            Err(INVALID_DATA)
+        );
+        assert_eq!(regs.stop_attempts, 16);
+        assert_eq!(exhaust_delays, 15 * GK104_AUX_DEFER_DELAY_US);
         assert_eq!(untouched, [0x5a; 256]);
     }
 
