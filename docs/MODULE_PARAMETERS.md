@@ -62,7 +62,7 @@ Key module parameters:
 - `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
 - `v100_internal_vram_mb=0` *(default, read-only `0444`, requires module reload)*: GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks, runlists, and GR contexts, in MiB (`0` = automatic stock-aligned FB-scaled reserve `212 MiB + ceil(FB / 512)` rounded up to an even MiB: `276 MiB` on 32 GiB and `244 MiB` on 16 GiB; explicit non-zero values are clamped to `192..1024` and rounded up to an even MiB, e.g. `512` restores the historical 512 MiB layout while `192` trims the reserve to the floor, returning +84 MiB on 32 GiB vs automatic `276 MiB`; ignored when `vram_limit_mb` clamps below 1 GiB). Bring-up notes `0x4957_0001` / `0x4957_0002` log the allocator window size excluding the 48 MiB top guard (`effective_reserve - 48 MiB`, e.g. `228 MiB` at default `276 MiB` on 32 GiB, `196 MiB` at default `244 MiB` on 16 GiB, `464 MiB` at explicit `512`) and bump-cursor usage in KiB at activate/deactivate.
 - `idle_pstate=1` *(default, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Built-in headless idle P-state governor (steps GPC & LOGIC rail to P8 `300 MHz / 650 mV` after `idle_pstate_delay_s` and wakes immediately on activity).
-- `hwmon_poll_ms` *(default `500`, runtime-writable `0644`)* sets the minimum interval in ms between on-demand
+- `hwmon_poll_ms` *(hwmon-enabled builds only, default `500`, runtime-writable `0644`)* sets the minimum interval in ms between on-demand
   `hwmon` polls. `0` disables active polls and the RUSD observer. While the RUSD provider is live, the observer polls
   at intervals of at most 500 ms and stops at the first tick five seconds or more after the last refresh-capable
   sysfs read. A read resumes observation when the provider is available. If a sample's age cannot be established
@@ -84,7 +84,20 @@ Key module parameters:
 
 
 ## Live `/sys/class/hwmon` Telemetry & Runtime Clock Tuning
-Every GPU exposes a Linux `hwmon` sensor node (`name = nvdriver`) readable by `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`. GV100 clocks can be adjusted live without reloading `nvidia_rs.ko`:
+
+Under the target PCI device's `hwmon/` directory, look for a node whose `name` file
+reads `nvdriver`. Its presence and the availability of sensor readings are separate checks.
+The default non-GPL module build omits both registration and `hwmon_poll_ms`
+([SD-5221](STOCK_DIVERGENCES.md#sd-5221-default-non-gpl-module-builds-disable-kernel-hwmon-device-registration)).
+Registration also requires kernel `CONFIG_HWMON`. NVML can still report a temperature without a sysfs node.
+
+On GP102 (Tesla P40, GTX 1080 Ti), a registered node can return `ENODATA` from `temp1_input`
+before the first GPU open. Reading the file does not start the GPU runtime. Once the runtime is
+active, a read can refresh the die temperature subject to `hwmon_poll_ms`
+([#3405](https://github.com/nvdriver/nvdriver/pull/3405)).
+Treat `ENODATA` as an unavailable sample even after first open. A successful read of `0`
+means 0 °C. When reporting a failure, include whether the node exists and when the read occurred
+relative to the first successful NVML query ([P40 example](https://github.com/nvdriver/nvdriver/issues/3039#issuecomment-8182774232)).
 
 ```sh
 # Report board power in microwatts from each nvdriver hwmon node.
@@ -128,6 +141,8 @@ minimum behind `temp1_max`. It returns 0 for a clear or disabled comparator. Bot
 read from the worker cache and return `ENODATA` when their samples are unavailable. The board
 profiles have no verified status for the dedicated shutdown or HBM2 critical threshold, so
 `temp1_crit_alarm` and `temp3_crit` are absent.
+
+You can adjust GV100 clocks without reloading `nvidia_rs.ko`.
 
 ```sh
 # Tune GV100 GPC NAFLL clock live (takes effect within 1 s, no reload)
