@@ -16673,6 +16673,8 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
 pub(crate) fn pcie_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
     if !ga10x_gpu(local)
         && !ga10x_gpu(owner)
+        // SAFETY: `v100_bar1_p2p_pair` checks `RMAPI_NODE_PTR` for null before it dereferences it; a non-null
+        // value is the registered node, the same invariant the `pcie_p2p_allowed` call below relies on.
         && !unsafe { crate::rmapi_node::v100_bar1_p2p_pair(local, owner) }
     {
         return None;
