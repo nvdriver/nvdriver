@@ -493,7 +493,9 @@ Existing entries keep their original numbers.
   headless boards display is fused off and `+0x118` returns `NV_OK` without touching `OBJACR+0x384`.
 - **nvdriver:** `acr_pre_init_locked_gp104` runs `OBJACR+0x108` (`gp104_acr_slot_108`), then
   `OBJACR+0x118` (`gp104_acr_slot_118`), then `OBJACR+0x100` (`acr_pre_init_locked`), in stock's
-  order. The gate reads the display fuse (`0x2_1c04`); a read failure is returned before `+0x100`,
+  order. The gate follows this tree's `OBJFUSE+0x150` query order: when Jtag+108 is set (GP104:
+  yes) it reads the JTAG register (`0x13_73a0`) first and returns a failed JTAG read before the
+  fuse query, then reads the display fuse (`0x2_1c04`); a read failure is returned before `+0x100`,
   as stock returns any non-OK fuse status there. With bit 0 set (display fused off, headless boards
   such as Tesla P4) it stops without a DPU read; with display present it reads DPU BAR0 `0x627100`
   and returns that word. The conditional `OBJACR+0x384` store is not modelled.
