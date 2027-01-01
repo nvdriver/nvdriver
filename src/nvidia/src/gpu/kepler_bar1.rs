@@ -377,21 +377,36 @@ pub fn run_kepler_bar1_selftest(
     // record any restore failure so `passed()` stays false.
     let bar1_restored = bar0_wr(NV_PBUS_BAR1_BLOCK, saved_bar1_block)
         && bar0_rd(NV_PBUS_BAR1_BLOCK) == Some(saved_bar1_block);
-    if bar1_restored && bar0_rd(NV_PBUS_BIND_STATUS).is_some_and(bar0_value_valid) {
-        for _ in 0..10_000 {
-            match bar0_rd(NV_PBUS_BIND_STATUS) {
-                Some(v) if !bar0_value_valid(v) => break,
-                Some(v) if (v & NV_PBUS_BIND_STATUS_BAR1_BUSY) == 0 => break,
-                Some(_) => {}
-                None => break,
+    // Wait for the restored bind to clear BUSY. Only a GK104 PRI-error read (unmapped
+    // register) is accepted without a wait; bus loss, None, or a stuck BUSY is a failure.
+    let mut bind_restore_ok = bar1_restored;
+    if bar1_restored {
+        match bar0_rd(NV_PBUS_BIND_STATUS) {
+            Some(v) if is_pri_error_word(v) => {
+                // Expected unmapped register on GK104 (`0xbad0_011f`).
             }
+            Some(v) if bar0_value_valid(v) => {
+                bind_restore_ok = false;
+                for _ in 0..10_000 {
+                    match bar0_rd(NV_PBUS_BIND_STATUS) {
+                        Some(v) if !bar0_value_valid(v) => break,
+                        Some(v) if (v & NV_PBUS_BIND_STATUS_BAR1_BUSY) == 0 => {
+                            bind_restore_ok = true;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            }
+            _ => bind_restore_ok = false,
         }
     }
     let tlb_restored = bar0_wr(mmu_v1::NV_PFB_PRI_MMU_INVALIDATE, NV_PFB_MMU_INVALIDATE_ALL)
         && wait_mmu_fifo_empty(&mut bar0_rd);
     let window_restored = bar0_wr(NV_PBUS_BAR0_WINDOW, saved_window)
         && bar0_rd(NV_PBUS_BAR0_WINDOW) == Some(saved_window);
-    result.restore_failed = !bar1_restored || !tlb_restored || !window_restored;
+    result.restore_failed = !bar1_restored || !bind_restore_ok || !tlb_restored || !window_restored;
 
     Some(result)
 }
@@ -993,5 +1008,43 @@ mod tests {
         assert!(res.restore_failed);
         assert!(!res.passed());
         assert_ne!(regs.borrow()[&NV_PBUS_BAR1_BLOCK], 0x8000_0055);
+    }
+
+    #[test]
+    fn selftest_fails_when_bind_status_stays_busy_on_restore() {
+        // Once BAR1_BLOCK is restored, BIND_STATUS is held BUSY (or reads bus loss).
+        for stuck in [NV_PBUS_BIND_STATUS_BAR1_BUSY, u32::MAX] {
+            let regs = gk104_regs();
+            let vram = core::cell::RefCell::new(BTreeMap::<u64, u32>::new());
+            let data_phys = ((64u64 << 20) - 64 * 1024) + 0x7000;
+            let res = run_kepler_bar1_selftest(
+                64u64 << 20,
+                64 * 1024,
+                |r| regs.borrow().get(&r).copied(),
+                |r, v| {
+                    if r == NV_PBUS_BAR1_BLOCK && v == 0x8000_0055 {
+                        regs.borrow_mut().insert(NV_PBUS_BIND_STATUS, stuck);
+                    }
+                    if r == NV_UFLUSH_FB_FLUSH {
+                        regs.borrow_mut().insert(r, 0);
+                    } else {
+                        regs.borrow_mut().insert(r, v);
+                    }
+                    true
+                },
+                |off| vram.borrow().get(&(data_phys + off)).copied(),
+                |off, v| {
+                    vram.borrow_mut().insert(data_phys + off, v);
+                    true
+                },
+            )
+            .expect("selftest completes");
+
+            assert!(!res.tlb_timed_out);
+            assert!(!res.bind_timed_out);
+            assert!(res.restore_failed, "stuck {stuck:#x}");
+            assert!(!res.passed());
+            assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
+        }
     }
 }
