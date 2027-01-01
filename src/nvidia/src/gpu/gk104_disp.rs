@@ -214,6 +214,35 @@ fn aux_acquire(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
     Err(TIMEOUT)
 }
 
+/// Validates one AUX request and returns its transfer length.
+///
+/// Exactly one of `write_data` or `read_out` must be non-empty, each at most 16 bytes,
+/// the address must fit in 20 bits, and `cmd` must match the direction.
+fn aux_request_len(
+    cmd: u8,
+    addr: u32,
+    write_data: &[u8],
+    read_out: &[u8],
+) -> Result<usize, NvStatus> {
+    let both_empty = write_data.is_empty() && read_out.is_empty();
+    let both_non_empty = !write_data.is_empty() && !read_out.is_empty();
+    let is_write = !write_data.is_empty();
+    if addr >= (1 << 20)
+        || write_data.len() > 16
+        || read_out.len() > 16
+        || both_empty
+        || both_non_empty
+        || !aux_cmd_matches_direction(cmd, is_write)
+    {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(if is_write {
+        write_data.len()
+    } else {
+        read_out.len()
+    })
+}
+
 /// Executes a single 1..=16-byte Kepler DP AUX transaction (native or I2C-over-AUX).
 ///
 /// Exactly one of `write_data` or `read_out` must be non-empty. Always attempts to
@@ -227,23 +256,7 @@ pub fn aux_xfer(
     read_out: &mut [u8],
 ) -> Result<u32, NvStatus> {
     let b = aux_base_checked(port)?;
-    let both_empty = write_data.is_empty() && read_out.is_empty();
-    let both_non_empty = !write_data.is_empty() && !read_out.is_empty();
-    let is_write = !write_data.is_empty();
-    if addr >= (1 << 20)
-        || write_data.len() > 16
-        || read_out.len() > 16
-        || both_empty
-        || both_non_empty
-        || !aux_cmd_matches_direction(cmd, is_write)
-    {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
-    let len = if is_write {
-        write_data.len()
-    } else {
-        read_out.len()
-    };
+    let len = aux_request_len(cmd, addr, write_data, read_out)?;
     aux_transact(io, b, cmd, addr, len, write_data, read_out)
 }
 
@@ -376,22 +389,9 @@ fn aux_xfer_ack_retry_tracked(
         Ok(b) => b,
         Err(err) => return (Err(err), false),
     };
-    let both_empty = write_data.is_empty() && read_out.is_empty();
-    let both_non_empty = !write_data.is_empty() && !read_out.is_empty();
-    let is_write = !write_data.is_empty();
-    if addr >= (1 << 20)
-        || write_data.len() > 16
-        || read_out.len() > 16
-        || both_empty
-        || both_non_empty
-        || !aux_cmd_matches_direction(cmd, is_write)
-    {
-        return (Err(NvStatus::INVALID_ARGUMENT), false);
-    }
-    let len = if is_write {
-        write_data.len()
-    } else {
-        read_out.len()
+    let len = match aux_request_len(cmd, addr, write_data, read_out) {
+        Ok(len) => len,
+        Err(err) => return (Err(err), false),
     };
     let (attempts, delay_us) = retry;
     let mut ever_submitted = false;
