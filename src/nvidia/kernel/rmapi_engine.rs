@@ -9373,6 +9373,25 @@ impl LiveEngine {
         let _ = self.clear_pfifo_pbdma_intrs_outcome_inner(false, None);
     }
 
+    /// The scheduler error of a Pascal GPU whose events are bound alone (no stall callback): a
+    /// switch timeout is reported as Xid 8. If this is not `Complete`, the error must stay pending.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn report_switch_timeout(&self, faults: &mut FatalFaultBatch) -> PfifoPollOutcome {
+        match self.read_pri_register(0x254c) {
+            None => PfifoPollOutcome::RetryableIoError,
+            Some(error) if error & 0xff != PFIFO_SCHED_ERROR_CTXSW_TIMEOUT => PfifoPollOutcome::Complete,
+            Some(_) if !faults.can_accept() => PfifoPollOutcome::Deferred,
+            Some(_) => {
+                let summary = PgraphExceptionSummary {
+                    current_ctx: self.read_pri_register(0x40_9b00).unwrap_or(0),
+                    ..PgraphExceptionSummary::default()
+                };
+                faults.record(summary, XID_FIFO_CTXSW_TIMEOUT);
+                PfifoPollOutcome::Complete
+            }
+        }
+    }
+
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs_outcome(
         &self,
@@ -9448,6 +9467,20 @@ impl LiveEngine {
         } & !self.channel_intr_bit();
         if !poll_outcome.is_complete() {
             intr_ack &= !PFIFO_INTR_0_PBDMA_INTR;
+        }
+        // A switch timeout is captured before its bit is acknowledged; unless that completes, the
+        // bit stays pending for the next poll.
+        #[cfg(not(nv_rs_edu_guest))]
+        if (intr & 1 << 8) != 0
+            && self.arch_mode.is_pascal()
+            && let Some(faults) = batch.as_deref_mut()
+            && crate::host_events::binds_alone(self.pci)
+        {
+            let status = self.report_switch_timeout(faults);
+            if !status.is_complete() {
+                intr_ack &= !(1 << 8);
+            }
+            poll_outcome = poll_outcome.combine(status);
         }
         if intr_ack != 0 {
             self.wr32(0x2100, intr_ack);
