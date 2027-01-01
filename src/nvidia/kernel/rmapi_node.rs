@@ -16601,7 +16601,6 @@ unsafe fn rc_recover_fault_inner(
             eng_st,
             gr_reset_in_flight,
             refresh_ok,
-            refreshed_quiesced,
             pci_for_note,
         ) = {
             let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
@@ -16624,7 +16623,6 @@ unsafe fn rc_recover_fault_inner(
                     0,
                     pre_reset_in_flight,
                     true,
-                    false,
                     eng.pci,
                 )
             } else {
@@ -16662,16 +16660,9 @@ unsafe fn rc_recover_fault_inner(
                 let channel_miss = unproven_ctxsw_timeout
                     || !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
                 let mut refresh_ok = true;
-                let mut refreshed_quiesced = false;
                 let (res, (gr_st, fecs_ctx, eng_st, gr_in_flight)) = if channel_miss {
                     let (gr, fecs, eng_s) = eng.rc_diag_snapshot(pre_reset_in_flight);
-                    // No TSG teardown occurred: preserve any repeating PFIFO SCHED_ERROR
-                    // streak / breaker quarantine across both immediate and deferred
-                    // post-GR0-reset refreshes, without overwriting a pending confirmed
-                    // teardown clearance from an earlier recovery.
-                    eng.note_pfifo_sched_channel_miss();
                     if !pre_reset_in_flight && irq_quiesced {
-                        refreshed_quiesced = true;
                         refresh_ok = eng.refresh_pgraph_irq_servicer(true, &mut follow_up_faults);
                     }
                     (None, (gr, fecs, eng_s, pre_reset_in_flight))
@@ -16700,31 +16691,11 @@ unsafe fn rc_recover_fault_inner(
                         true
                     };
                     eng.rc_shared_gr_capture_vetoed = pre_clear_vetoed;
-                    let had_unconfirmed_before =
-                        node.classes.channels.has_unconfirmed_recovery(gpu_id);
-                    let res_with_conf = node
-                        .classes
-                        .channels
-                        .rc_recover_by_instance_with_confirmation(
-                            eng, &mut os, gpu_id, inst_ptr, xid_code,
-                            1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
-                        );
+                    let res = node.classes.channels.rc_recover_by_instance(
+                        eng, &mut os, gpu_id, inst_ptr, xid_code,
+                        1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
+                    );
                     eng.rc_shared_gr_capture_vetoed = false;
-                    // Track *this* TSG's hardware teardown confirmation separately from
-                    // whether unrelated TSGs on `gpu_id` still carry unconfirmed
-                    // recoveries so a confirmed hardware-preempting teardown can clear
-                    // `PreserveChannelMiss` down to `PreserveUnconfirmedTeardown` instead
-                    // of leaving `PreserveChannelMiss` stuck after those other TSGs drain.
-                    let this_teardown_confirmed =
-                        res_with_conf.is_some_and(|(_, _, _, _, confirmed)| confirmed);
-                    let other_unconfirmed_remain =
-                        node.classes.channels.has_unconfirmed_recovery(gpu_id);
-                    let res =
-                        res_with_conf.map(|(chid, gid, rl, written, _)| (chid, gid, rl, written));
-                    let runlist_confirms_preempt = res.is_some_and(|(_, _, rl, _)| {
-                        use nv_rs_core::rmapi::channel::Engine;
-                        eng.confirms_preempt(gpu_id, rl)
-                    });
                     let cancel_mmu = !deferred
                         && !mmu_already_cancelled
                         && xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
@@ -16743,20 +16714,8 @@ unsafe fn rc_recover_fault_inner(
                             Some(&mut follow_up_faults),
                         )
                     };
-                    // Preserve repeating PFIFO SCHED_ERROR streak / quarantine until TSG
-                    // teardown is confirmed; a confirmed teardown releases a preserved
-                    // quarantine even when preemption was skipped (video runlists 1..=5).
-                    // Skipped-preempt runlists without prior unconfirmed state under
-                    // `ClearOnRefresh` leave the policy unchanged.
-                    eng.note_pfifo_sched_teardown_outcome(
-                        this_teardown_confirmed,
-                        other_unconfirmed_remain,
-                        runlist_confirms_preempt,
-                        had_unconfirmed_before,
-                    );
                     if !diag.3 {
                         refresh_ok = if irq_quiesced {
-                            refreshed_quiesced = true;
                             eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults)
                         } else {
                             eng.arm_pgraph_irq_capturing(Some(&mut follow_up_faults))
@@ -16777,7 +16736,6 @@ unsafe fn rc_recover_fault_inner(
                     eng_st,
                     gr_in_flight,
                     refresh_ok,
-                    refreshed_quiesced,
                     eng.pci,
                 )
             }
@@ -16816,12 +16774,7 @@ unsafe fn rc_recover_fault_inner(
                     crate::rmapi_engine::notify_gr_reset_complete(pci_for_note);
                 }
             } else {
-                finish_quiesced_irq_rearm_for_gpu(
-                    gpu_id,
-                    irq_handle,
-                    pci_for_note,
-                    refreshed_quiesced,
-                );
+                crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
             }
         } else if !refresh_ok {
             // Initial/recovery binding or arming failed transiently while no live IRQ
@@ -17174,17 +17127,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             false
         };
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
-        let (eng_runtime_gen, pci_for_note, refresh_ok, refreshed_quiesced, poll_outcome) = {
+        let (eng_runtime_gen, pci_for_note, refresh_ok, poll_outcome) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
             let mut refresh_ok = true;
-            let mut refreshed_quiesced = false;
             if let Some(eng) = engines.by_gpu_mut(gpu_id) {
                 if eng.retry_pending_rc_sched_restores() {
                     crate::uvm_interface_ffi::queue_backing_reclaim();
                 }
                 if deferred_rearm && irq_quiesced {
-                    refreshed_quiesced = true;
                     refresh_ok = eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
                 }
             }
@@ -17204,7 +17155,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             let (gen_val, pci_val) = engines
                 .by_gpu_mut(gpu_id)
                 .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci));
-            (gen_val, pci_val, refresh_ok, refreshed_quiesced, poll_outcome)
+            (gen_val, pci_val, refresh_ok, poll_outcome)
         };
         crate::rmapi_engine::schedule_pgraph_rc_batch(
             gpu_id,
@@ -17224,38 +17175,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             // will provide a wakeup, and skip rearming until PMC mask verification succeeds.
             crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
         } else if irq_quiesced {
-            finish_quiesced_irq_rearm_for_gpu(
-                gpu_id,
-                irq_handle,
-                pci_for_note,
-                refreshed_quiesced,
-            );
-        }
-    }
-}
-
-/// Rearms a quiesced live IRQ handle and, only after rearm succeeds following a
-/// servicer refresh (`settle_pfifo_sched`), settles `PendingConfirmedClear` on
-/// `LIVE_ENGINES[gpu_id]`.
-///
-/// # Safety
-/// Caller holds `nv_rs_rmapi_lock` with no active `LIVE_ENGINES` borrow, and
-/// `irq_handle` / `pci` belong to `gpu_id` (with `irq_handle` currently quiesced).
-#[cfg(not(nv_rs_edu_guest))]
-unsafe fn finish_quiesced_irq_rearm_for_gpu(
-    gpu_id: u32,
-    irq_handle: *mut core::ffi::c_void,
-    pci: *mut core::ffi::c_void,
-    settle_pfifo_sched: bool,
-) {
-    // SAFETY: Caller holds `nv_rs_rmapi_lock` and `irq_handle` is a live quiesced handle.
-    if unsafe { crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci) }
-        && settle_pfifo_sched
-    {
-        // SAFETY: Caller holds `nv_rs_rmapi_lock` with no overlapping `LIVE_ENGINES` borrow.
-        let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-        if let Some(eng) = engines.by_gpu_mut(gpu_id) {
-            eng.settle_pfifo_sched_after_successful_refresh();
+            crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
         }
     }
 }

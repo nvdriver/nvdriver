@@ -102,8 +102,6 @@ fn note_pgraph_unread(_: *mut Pci, _: u32) {}
 impl LiveEngine {
     fn adopt_irq_pgraph_fifo_restore_debt(&mut self) {}
 
-    fn note_polled_pfifo_non_sched_progress(&mut self) {}
-
     fn sweep_pgraph_exceptions(
         &mut self,
         _: bool,

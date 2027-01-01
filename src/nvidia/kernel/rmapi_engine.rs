@@ -7,7 +7,7 @@
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
 use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
-use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
@@ -847,7 +847,6 @@ struct LiveIrqContext {
     total_serviced: AtomicU32,
     pfifo_left: AtomicU32,
     pgraph_fifo_restore_pending: AtomicBool,
-    pfifo_sched_err_state: AtomicU16,
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
     hub_paused_for_capacity: AtomicBool,
@@ -873,7 +872,6 @@ impl LiveIrqContext {
             total_serviced: AtomicU32::new(0),
             pfifo_left: AtomicU32::new(0),
             pgraph_fifo_restore_pending: AtomicBool::new(false),
-            pfifo_sched_err_state: AtomicU16::new(0),
             sm_errors: SmErrors::new(),
             hub_paused_for_capacity: AtomicBool::new(false),
             quarantined_hub_fault: AtomicQuarantinedHubFault::new(),
@@ -1010,18 +1008,7 @@ impl LiveIrqContext {
         self.pfifo_left.store(servicer.pfifo_left, Ordering::Release);
         self.pgraph_fifo_restore_pending
             .store(servicer.pgraph_fifo_restore_pending, Ordering::Release);
-        self.publish_pfifo_sched_err_state(servicer);
         self.pci.store(pci, Ordering::Release);
-    }
-
-    /// Publishes only the repeating `PFIFO_INTR_SCHED_ERROR` breaker state (`code`,
-    /// `streak`, `rc_sent`, `quarantined`) without modifying IRQ arming/masking
-    /// fields, so failed arming probes still persist streak/`rc_sent` progress
-    /// across retries.
-    #[inline]
-    fn publish_pfifo_sched_err_state(&self, servicer: StormGuardedServicer) {
-        self.pfifo_sched_err_state
-            .store(servicer.packed_sched_err_state(), Ordering::Release);
     }
 
     #[inline]
@@ -1055,14 +1042,6 @@ impl LiveIrqContext {
     }
 
     fn load_servicer(&self) -> StormGuardedServicer {
-        let (
-            pfifo_last_sched_err,
-            pfifo_sched_err_streak,
-            pfifo_sched_err_rc_sent,
-            pfifo_sched_err_quarantined,
-        ) = StormGuardedServicer::unpack_sched_err_state(
-            self.pfifo_sched_err_state.load(Ordering::Acquire),
-        );
         StormGuardedServicer {
             active_mask: self.active_mask.load(Ordering::Acquire),
             stuck_mask: self.stuck_mask.load(Ordering::Acquire),
@@ -1071,10 +1050,7 @@ impl LiveIrqContext {
             pgraph_fifo_restore_pending: self.pgraph_fifo_restore_pending.load(Ordering::Acquire),
             hub_paused_for_capacity: self.hub_paused_for_capacity.load(Ordering::Acquire),
             quarantined_hub_fault: self.quarantined_hub_fault.load(),
-            pfifo_last_sched_err,
-            pfifo_sched_err_streak,
-            pfifo_sched_err_rc_sent,
-            pfifo_sched_err_quarantined,
+            ..StormGuardedServicer::new(0)
         }
     }
 
@@ -1165,7 +1141,6 @@ impl LiveIrqContext {
                     // or commits an unpaused/active state while hardware notifications stay
                     // masked.
                     retry_servicer.quarantined_hub_fault = servicer.quarantined_hub_fault;
-                    retry_servicer.copy_pfifo_sched_err_state_from(&servicer);
                     if servicer.stuck_mask != 0 {
                         retry_servicer.stuck_mask |= servicer.stuck_mask;
                         retry_servicer.active_mask &= !servicer.stuck_mask;
@@ -1215,7 +1190,6 @@ impl LiveIrqContext {
                     .store(final_servicer.hub_paused_for_capacity, Ordering::Release);
                 self.pgraph_fifo_restore_pending
                     .store(final_servicer.pgraph_fifo_restore_pending, Ordering::Release);
-                self.publish_pfifo_sched_err_state(final_servicer);
                 if outcome.stuck_mask != 0 && final_servicer.active_mask == 0 {
                     self.armed.store(false, Ordering::SeqCst);
                 }
@@ -1274,7 +1248,6 @@ impl LiveIrqContext {
                 .store(preserve_hub_pause, Ordering::Release);
             self.pgraph_fifo_restore_pending
                 .store(fifo_restore_pending, Ordering::Release);
-            self.publish_pfifo_sched_err_state(retry_servicer);
             let _ = self.mask_stall_under_top_lock(pci, base_servicer.active_mask);
             self.armed.store(false, Ordering::SeqCst);
         }
@@ -1500,22 +1473,6 @@ pub(crate) fn reset_irq_refresh_retries(gpu_id: u32) {
     }
 }
 
-#[cfg(not(nv_rs_edu_guest))]
-fn prepare_deferred_irq_refresh(gpu_id: u32, pci: *mut c_void) -> bool {
-    if gpu_id == 0 || pci.is_null() || pci_is_removed(pci) {
-        return false;
-    }
-    mark_irq_rearm_after_gr_reset(gpu_id, pci);
-    if is_gr_reset_in_flight(pci) {
-        // Re-check in case the GR reset finished right before the flag store.
-        if !is_gr_reset_in_flight(pci) {
-            notify_gr_reset_complete(pci);
-        }
-        return false;
-    }
-    true
-}
-
 /// Retains a pending PGRAPH IRQ servicer rebuild and arranges a wakeup: if a GR reset
 /// is in flight, `notify_gr_reset_complete` wakes the worker on completion; otherwise
 /// schedules delayed poll retries (`IRQ_REFRESH_RETRY_DELAY_MS` for the first
@@ -1524,7 +1481,15 @@ fn prepare_deferred_irq_refresh(gpu_id: u32, pci: *mut c_void) -> bool {
 /// recover automatically without hot-spinning.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
-    if !prepare_deferred_irq_refresh(gpu_id, pci) {
+    if gpu_id == 0 || pci.is_null() || pci_is_removed(pci) {
+        return;
+    }
+    mark_irq_rearm_after_gr_reset(gpu_id, pci);
+    if is_gr_reset_in_flight(pci) {
+        // Re-check in case the GR reset finished right before the flag store.
+        if !is_gr_reset_in_flight(pci) {
+            notify_gr_reset_complete(pci);
+        }
         return;
     }
     if let Some(attempt) = increment_irq_refresh_retry(gpu_id) {
@@ -1536,17 +1501,6 @@ pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
         // SAFETY: `nv_rs_rmapi_pgraph_rc_request_poll_delayed` only takes the spinlock-guarded
         // PGRAPH RC queue and queues delayed work on `NV_RS_SYSTEM_DFL_WQ`.
         unsafe { nv_rs_rmapi_pgraph_rc_request_poll_delayed(gpu_id, delay_ms) };
-    }
-}
-
-/// Marks a deferred IRQ refresh/rearm for `gpu_id` and queues an immediate RC-worker
-/// poll (or defers wakeup until an in-flight GR reset completes), so clearing a
-/// preserved PFIFO scheduler-error breaker quarantine re-arms `PMC_BIT_PFIFO` under
-/// the worker's quiesced IRQ lock order without running `quiesce` inside `RM_FREE`.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn schedule_pfifo_sched_clear_refresh(gpu_id: u32, pci: *mut c_void) {
-    if prepare_deferred_irq_refresh(gpu_id, pci) {
-        request_pgraph_rc_poll(gpu_id, None);
     }
 }
 
@@ -1768,7 +1722,6 @@ pub(crate) fn mask_all_after_rearm_failure_pci(pci: *mut c_void, irq_handle: *mu
 /// Rearms a quiesced live IRQ handle and resets refresh retry accounting on
 /// success. On rearm failure, verifies all PMC banks are masked (fail-closing
 /// `irq_handle` if masking fails) and schedules a bounded delayed retry.
-/// Returns `true` iff rearming succeeded.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` and `irq_handle` / `pci` belong to `gpu_id`
@@ -1779,7 +1732,7 @@ pub(crate) unsafe fn finish_quiesced_irq_rearm(
     gpu_id: u32,
     irq_handle: *mut c_void,
     pci: *mut c_void,
-) -> bool {
+) {
     // SAFETY: Caller holds `nv_rs_rmapi_lock` and `irq_handle` is a live quiesced handle.
     let rearm_err = unsafe { rearm_irq_handle(irq_handle) };
     if rearm_err != 0 {
@@ -1787,10 +1740,9 @@ pub(crate) unsafe fn finish_quiesced_irq_rearm(
         unsafe { note_irq_rearm_failure(pci, rearm_err) };
         let _ = mask_all_after_rearm_failure_pci(pci, irq_handle);
         defer_irq_refresh_retry(gpu_id, pci);
-        return false;
+        return;
     }
     reset_irq_refresh_retries(gpu_id);
-    true
 }
 
 pub(crate) unsafe fn is_irq_all_bank_fail_closed(handle: *mut c_void) -> bool {
@@ -2866,35 +2818,6 @@ fn invalidate_gv100_bar1_pci(pci: *mut c_void, pdb: u64) -> Result<(), NvStatus>
     uflush_checked_pci(pci, BUS_FLUSH_REG, 3)
 }
 
-/// Policy for repeating `PFIFO_INTR_SCHED_ERROR` (`0x0c`/`0x0d`) state across the
-/// next IRQ servicer rebuild (`refresh_pgraph_irq_servicer` / `arm_pgraph_irq_capturing`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PfifoSchedRefreshPolicy {
-    /// Default / cold activation: clear PFIFO scheduler-error state on rebuild.
-    ClearOnRefresh,
-    /// A confirmed TSG teardown is awaiting a successful rebuild (for example across
-    /// an in-flight GR0 reset or failed refresh retry): clear PFIFO scheduler-error
-    /// state and quarantine on the next successful rebuild, and do not allow a later
-    /// channel-miss recovery to overwrite this pending clearance.
-    PendingConfirmedClear,
-    /// A channel miss occurred with no unconfirmed channel teardown: preserve
-    /// `(code, streak, rc_sent)` and any scheduler-breaker `PMC_BIT_PFIFO` quarantine
-    /// across rebuilds until a runlist that confirms hardware TSG preemption completes
-    /// a confirmed teardown. An unrelated skipped-preempt video-runlist teardown
-    /// cannot release this state.
-    PreserveChannelMiss,
-    /// A live TSG teardown was unconfirmed: preserve `(code, streak, rc_sent)` and
-    /// any scheduler-breaker `PMC_BIT_PFIFO` quarantine across rebuilds until all
-    /// unconfirmed channels on the GPU are drained (either via confirmed teardown or
-    /// `note_unconfirmed_recovery_drained`).
-    PreserveUnconfirmedTeardown,
-    /// Both a channel miss and an unconfirmed live TSG teardown are active: draining
-    /// the unconfirmed teardown removes only its own reason (falling back to
-    /// `PreserveChannelMiss`), leaving the channel-miss quarantine intact until a
-    /// runlist that confirms hardware TSG preemption completes a confirmed teardown.
-    PreserveChannelMissAndUnconfirmed,
-}
-
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
@@ -3009,9 +2932,6 @@ pub struct LiveEngine {
     /// True when `PGRAPH_INTR` was acknowledged on the polled or disarmed IRQ path but
     /// confirming `NV_PGRAPH_FIFO` (`0x400500`) bit 0 restored is still pending.
     pub pgraph_fifo_restore_pending: bool,
-    /// Policy for repeating `PFIFO_INTR_SCHED_ERROR` (`0x0c`/`0x0d`) state across
-    /// `refresh_pgraph_irq_servicer` / `arm_pgraph_irq_capturing` rebuilds.
-    pub pfifo_sched_refresh_policy: PfifoSchedRefreshPolicy,
     /// The unread register that the poll has already logged, until `PGRAPH_INTR` is 0 again.
     pgraph_unread_noted: u32,
     pub irq_handle: *mut c_void,
@@ -3381,7 +3301,6 @@ impl LiveEngine {
             quarantined_hub_fault: AtomicQuarantinedHubFault::new(),
             irq_armed: false,
             pgraph_fifo_restore_pending: false,
-            pfifo_sched_refresh_policy: PfifoSchedRefreshPolicy::ClearOnRefresh,
             pgraph_unread_noted: 0,
             irq_handle: core::ptr::null_mut(),
             bound_irq_handle: core::ptr::null_mut(),
@@ -3896,172 +3815,9 @@ impl LiveEngine {
         ok
     }
 
-    /// Records that a live TSG's RC teardown completed (confirmed or unconfirmed):
-    /// confirmed teardown latches `PendingConfirmedClear` until a rebuild succeeds,
-    /// while unconfirmed teardown adds the unconfirmed-teardown preservation reason
-    /// without dropping an existing `PreserveChannelMiss` reason.
-    #[inline]
-    pub fn note_pfifo_sched_teardown_result(&mut self, teardown_confirmed: bool) {
-        self.pfifo_sched_refresh_policy = if teardown_confirmed {
-            PfifoSchedRefreshPolicy::PendingConfirmedClear
-        } else if matches!(
-            self.pfifo_sched_refresh_policy,
-            PfifoSchedRefreshPolicy::PreserveChannelMiss
-                | PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
-        ) {
-            PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
-        } else {
-            PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown
-        };
-    }
-
-    /// Records the outcome of a live-TSG RC teardown for the engine-wide repeating
-    /// `PFIFO_INTR_SCHED_ERROR` policy. Confirmed teardowns latch `PendingConfirmedClear`
-    /// when the recovered runlist confirms hardware TSG preemption
-    /// (`runlist_confirms_preempt`), or when draining unconfirmed-teardown state with no
-    /// channel-miss preservation active (`PreserveUnconfirmedTeardown`, or
-    /// `drained_prior_unconfirmed` without a channel-miss reason). When both reasons are
-    /// active (`PreserveChannelMissAndUnconfirmed`), a confirmed non-preempting teardown
-    /// removes only the unconfirmed-teardown reason and falls back to `PreserveChannelMiss`.
-    /// When `this_teardown_confirmed` holds on a runlist that confirms hardware preemption
-    /// (`runlist_confirms_preempt`) while unrelated TSGs on the GPU remain unconfirmed
-    /// (`other_unconfirmed_remain`), clears only the `PreserveChannelMiss` component and
-    /// transitions to `PreserveUnconfirmedTeardown` so PFIFO stays quarantined until those
-    /// remaining TSGs drain without staying permanently stuck at `PreserveChannelMiss`.
-    /// A skipped-preempt video runlist (1..=5) with no prior unconfirmed state leaves
-    /// `ClearOnRefresh` and `PreserveChannelMiss` untouched.
-    #[inline]
-    pub fn note_pfifo_sched_teardown_outcome(
-        &mut self,
-        this_teardown_confirmed: bool,
-        other_unconfirmed_remain: bool,
-        runlist_confirms_preempt: bool,
-        drained_prior_unconfirmed: bool,
-    ) {
-        if !this_teardown_confirmed {
-            self.note_pfifo_sched_teardown_result(false);
-        } else if other_unconfirmed_remain {
-            if runlist_confirms_preempt {
-                self.pfifo_sched_refresh_policy =
-                    PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown;
-            } else {
-                self.note_pfifo_sched_teardown_result(false);
-            }
-        } else if runlist_confirms_preempt {
-            self.note_pfifo_sched_teardown_result(true);
-        } else if self.pfifo_sched_refresh_policy
-            == PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
-        {
-            self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::PreserveChannelMiss;
-        } else if self.pfifo_sched_refresh_policy
-            == PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown
-            || (drained_prior_unconfirmed
-                && self.pfifo_sched_refresh_policy != PfifoSchedRefreshPolicy::PreserveChannelMiss)
-        {
-            self.note_pfifo_sched_teardown_result(true);
-        }
-    }
-
-    /// Resets the repeating `PFIFO_INTR_SCHED_ERROR` (`0x0c`/`0x0d`) code, streak, and
-    /// `rc_sent` flag after a successful polled non-`SCHED_ERROR` PFIFO acknowledgment
-    /// (RUNLIST or PBDMA leaf), publishing the update to the live IRQ context while
-    /// preserving `pfifo_sched_err_quarantined` and leaving interrupt masks untouched.
-    fn note_polled_pfifo_non_sched_progress(&mut self) {
-        let live_quarantined = self.live_irq_ctx().is_some_and(|ctx| {
-            let (_, _, _, q) = StormGuardedServicer::unpack_sched_err_state(
-                ctx.pfifo_sched_err_state.load(Ordering::Acquire),
-            );
-            q
-        });
-        let keep_quarantined = self.irq_servicer.pfifo_sched_err_quarantined || live_quarantined;
-        self.irq_servicer.pfifo_last_sched_err = 0;
-        self.irq_servicer.pfifo_sched_err_streak = 0;
-        self.irq_servicer.pfifo_sched_err_rc_sent = false;
-        self.irq_servicer.pfifo_sched_err_quarantined = keep_quarantined;
-        if let Some(ctx) = self.live_irq_ctx() {
-            ctx.publish_pfifo_sched_err_state(self.irq_servicer);
-        }
-    }
-
-    /// Records a channel-miss recovery (no live TSG matched): adds the channel-miss
-    /// preservation reason (`ClearOnRefresh -> PreserveChannelMiss`,
-    /// `PreserveUnconfirmedTeardown -> PreserveChannelMissAndUnconfirmed`) without
-    /// overwriting a pending confirmed clearance (`PendingConfirmedClear`).
-    #[inline]
-    pub fn note_pfifo_sched_channel_miss(&mut self) {
-        self.pfifo_sched_refresh_policy = match self.pfifo_sched_refresh_policy {
-            PfifoSchedRefreshPolicy::ClearOnRefresh => PfifoSchedRefreshPolicy::PreserveChannelMiss,
-            PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown => {
-                PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
-            }
-            other => other,
-        };
-    }
-
-    /// Called when the last `recovery_unconfirmed` channel on this GPU is confirmed
-    /// stopped or retired outside RC recovery (e.g. normal `RM_FREE`, client close, or
-    /// retired-channel reap). Releases `PreserveUnconfirmedTeardown` into
-    /// `PendingConfirmedClear` and schedules a quiesced IRQ refresh when PFIFO
-    /// scheduler-error state is active (or resets directly to `ClearOnRefresh` if no
-    /// PFIFO scheduler-error state exists). When both reasons are active
-    /// (`PreserveChannelMissAndUnconfirmed`), removes only the unconfirmed-teardown
-    /// reason and falls back to `PreserveChannelMiss`, leaving the channel-miss
-    /// quarantine intact.
-    pub fn note_unconfirmed_recovery_drained(&mut self) {
-        if self.pfifo_sched_refresh_policy
-            == PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
-        {
-            self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::PreserveChannelMiss;
-            return;
-        }
-        if self.pfifo_sched_refresh_policy != PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown {
-            return;
-        }
-        let has_pfifo_sched_state = self.irq_servicer.packed_sched_err_state() != 0
-            || self
-                .live_irq_ctx()
-                .is_some_and(|ctx| ctx.pfifo_sched_err_state.load(Ordering::Acquire) != 0);
-        if !has_pfifo_sched_state {
-            self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::ClearOnRefresh;
-            return;
-        }
-        self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::PendingConfirmedClear;
-        #[cfg(not(nv_rs_edu_guest))]
-        if self.active
-            && !self.pci.is_null()
-            && !pci_is_removed(self.pci)
-            // SAFETY: read-only module parameter accessor.
-            && unsafe { nv_rs_live_pci_irq() }
-        {
-            schedule_pfifo_sched_clear_refresh(self.gpu_id, self.pci);
-        }
-    }
-
-    #[inline]
-    fn preserve_pfifo_sched_on_refresh(&self) -> bool {
-        matches!(
-            self.pfifo_sched_refresh_policy,
-            PfifoSchedRefreshPolicy::PreserveChannelMiss
-                | PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown
-                | PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
-        )
-    }
-
-    #[inline]
-    pub(crate) fn settle_pfifo_sched_after_successful_refresh(&mut self) {
-        if self.pfifo_sched_refresh_policy == PfifoSchedRefreshPolicy::PendingConfirmedClear {
-            self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::ClearOnRefresh;
-        }
-    }
-
     /// Probes a fresh `StormGuardedServicer` while all PMC sources remain masked.
     /// On GV100, enables `PFB_NISO_INTR_EN_SET` for non-replayable HUB faults unless
     /// `preserve_hub_state` carries forward an existing HUB quarantine or capacity pause.
-    /// `preserve_pfifo_sched_state` carries forward the repeating `PFIFO_INTR_SCHED_ERROR`
-    /// (`0x0c`/`0x0d`) code, streak, `rc_sent`, and any prior `PMC_BIT_PFIFO` quarantine
-    /// while RC teardown remains unconfirmed (so a stuck TSG reaches streak 16 instead of
-    /// resetting every 4 IRQs). Confirmed teardown (`false`) or cold activation resets that
-    /// state so PFIFO can be rearmed cleanly.
     /// If the combined probe fails solely inside `PFIFO` (e.g. unreadable PBDMA slot),
     /// retries with `PFIFO` quarantined so healthy `PGRAPH` (and GV100 `HUB`) interrupts
     /// stay armed. Always carries `pgraph_fifo_restore_pending` across.
@@ -4069,7 +3825,6 @@ impl LiveEngine {
         &mut self,
         follow_up: Option<&mut FatalFaultBatch>,
         preserve_hub_state: bool,
-        preserve_pfifo_sched_state: bool,
         outcome: &mut ServiceOutcome,
     ) -> (StormGuardedServicer, bool) {
         if let Some(irq) = self.replayable_irq_context() {
@@ -4080,10 +3835,6 @@ impl LiveEngine {
         let prev_hub_quarantined =
             preserve_hub_state && (self.irq_servicer.stuck_mask & PMC_BIT_HUB) != 0;
         let prev_hub_paused = preserve_hub_state && self.irq_servicer.hub_paused_for_capacity;
-        // The packed breaker flag is authoritative: a failed arm publishes it without the
-        // stuck mask, and a retry must still re-quarantine PFIFO rather than re-admit it.
-        let prev_pfifo_quarantined =
-            preserve_pfifo_sched_state && self.irq_servicer.pfifo_sched_err_quarantined;
         let prev_quarantined_hub_fault = if prev_hub_quarantined || prev_hub_paused {
             self.load_quarantined_hub_fault()
         } else {
@@ -4096,21 +3847,12 @@ impl LiveEngine {
             // `resume_gv100_hub_irq_if_paused()` runs after the RC worker releases slot capacity.
             init_mask &= !PMC_BIT_HUB;
         }
-        if prev_pfifo_quarantined {
-            init_mask &= !PMC_BIT_PFIFO;
-        }
         let mut servicer =
             StormGuardedServicer::new(init_mask).leaving_pfifo(self.channel_intr_bit());
         if prev_hub_quarantined {
             servicer.stuck_mask |= PMC_BIT_HUB;
         } else if prev_hub_paused {
             servicer.hub_paused_for_capacity = true;
-        }
-        if prev_pfifo_quarantined {
-            servicer.stuck_mask |= PMC_BIT_PFIFO;
-        }
-        if preserve_pfifo_sched_state {
-            servicer.copy_pfifo_sched_err_state_from(&self.irq_servicer);
         }
         servicer.quarantined_hub_fault = prev_quarantined_hub_fault;
         servicer.pgraph_fifo_restore_pending = self.pgraph_fifo_restore_pending;
@@ -4154,7 +3896,6 @@ impl LiveEngine {
             pgraph_only.hub_paused_for_capacity = servicer.hub_paused_for_capacity;
             pgraph_only.quarantined_hub_fault = servicer.quarantined_hub_fault;
             pgraph_only.pgraph_fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
-            pgraph_only.copy_pfifo_sched_err_state_from(&servicer);
             if run(self, &mut pgraph_only, outcome, &mut batch) {
                 servicer = pgraph_only;
                 drained = true;
@@ -4240,20 +3981,8 @@ impl LiveEngine {
             return false;
         }
         let mut outcome = ServiceOutcome::default();
-        let (servicer, mut drained) = self.probe_pgraph_only_servicer(
-            follow_up,
-            false,
-            self.preserve_pfifo_sched_on_refresh(),
-            &mut outcome,
-        );
+        let (servicer, mut drained) = self.probe_pgraph_only_servicer(follow_up, false, &mut outcome);
         self.irq_servicer = servicer;
-        // Persist any repeating PFIFO SCHED_ERROR streak / `rc_sent` / quarantine
-        // progress observed during the probe even when arming fails (e.g. PGRAPH
-        // drain failed after PFIFO acknowledged the error), so retries reloading
-        // `irq_ctx` keep the updated streak and do not emit a duplicate Xid 8.
-        if let Some(irq_ctx) = self.live_irq_ctx() {
-            irq_ctx.publish_pfifo_sched_err_state(self.irq_servicer);
-        }
         let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
         if raw.is_null() || r#gen == 0 {
             if !drained {
@@ -4261,7 +3990,6 @@ impl LiveEngine {
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
                 return false;
             }
-            self.settle_pfifo_sched_after_successful_refresh();
             #[cfg(not(nv_rs_edu_guest))]
             reset_irq_refresh_retries(self.gpu_id);
             return true;
@@ -4273,7 +4001,6 @@ impl LiveEngine {
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
                 return false;
             }
-            self.settle_pfifo_sched_after_successful_refresh();
             #[cfg(not(nv_rs_edu_guest))]
             reset_irq_refresh_retries(self.gpu_id);
             return true;
@@ -4384,7 +4111,6 @@ impl LiveEngine {
         if arm_failed {
             return false;
         }
-        self.settle_pfifo_sched_after_successful_refresh();
         #[cfg(not(nv_rs_edu_guest))]
         reset_irq_refresh_retries(self.gpu_id);
         true
@@ -4570,10 +4296,7 @@ impl LiveEngine {
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
         }
-        if only_if_stuck
-            && self.irq_servicer.active_mask != 0
-            && self.irq_servicer.stuck_mask == 0
-            && self.pfifo_sched_refresh_policy != PfifoSchedRefreshPolicy::PendingConfirmedClear
+        if only_if_stuck && self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0
         {
             return true;
         }
@@ -4586,12 +4309,7 @@ impl LiveEngine {
             return false;
         }
         let mut outcome = ServiceOutcome::default();
-        let (servicer, mut drained) = self.probe_pgraph_only_servicer(
-            Some(batch),
-            true,
-            self.preserve_pfifo_sched_on_refresh(),
-            &mut outcome,
-        );
+        let (servicer, mut drained) = self.probe_pgraph_only_servicer(Some(batch), true, &mut outcome);
         drained |= !self.irq_handle.is_null() && left_to_interrupt(&outcome);
         self.irq_servicer = servicer;
         self.quarantined_hub_fault
@@ -4629,13 +4347,11 @@ impl LiveEngine {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
             return false;
         }
-        // While a live IRQ handle is bound, the caller settles `PendingConfirmedClear`
-        // and resets the retry counter only after `rearm_irq_handle` succeeds (or
-        // re-masks all PMC sources and retries if rearm fails). When no live IRQ
-        // handle is bound, refresh is the final step.
+        // While a live IRQ handle is bound, the caller resets the retry counter only
+        // after `rearm_irq_handle` succeeds (or re-masks all PMC sources and retries if
+        // rearm fails). When no live IRQ handle is bound, refresh is the final step.
+        #[cfg(not(nv_rs_edu_guest))]
         if self.irq_handle.is_null() {
-            self.settle_pfifo_sched_after_successful_refresh();
-            #[cfg(not(nv_rs_edu_guest))]
             reset_irq_refresh_retries(self.gpu_id);
         }
         true
@@ -9325,19 +9041,15 @@ impl LiveEngine {
 
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs_outcome(
-        &mut self,
+        &self,
         batch: Option<&mut FatalFaultBatch>,
     ) -> PfifoPollOutcome {
-        let (poll_outcome, non_sched_progress) = self.clear_pfifo_pbdma_intrs_outcome_inner(
+        self.clear_pfifo_pbdma_intrs_outcome_inner(
             self.arch_mode.is_pascal()
                 || self.arch_mode.is_maxwell()
                 || matches!(self.arch_mode, EngineArchMode::VoltaGv100),
             batch,
-        );
-        if non_sched_progress {
-            self.note_polled_pfifo_non_sched_progress();
-        }
-        poll_outcome
+        )
     }
 
     #[inline(never)]
@@ -9345,20 +9057,19 @@ impl LiveEngine {
         &self,
         capture_mmu_faults: bool,
         mut batch: Option<&mut FatalFaultBatch>,
-    ) -> (PfifoPollOutcome, bool) {
+    ) -> PfifoPollOutcome {
         if self.pci.is_null() {
-            return (PfifoPollOutcome::Complete, false);
+            return PfifoPollOutcome::Complete;
         }
         let pbdma_count = match self.arch_mode.fixed_pbdma_count() {
             Some(n) => n,
             None => match self.pci_read32_checked(0x2004) {
                 Ok(v) if !is_pri_fault_word(v) => (v & 0xff).min(14),
-                _ => return (PfifoPollOutcome::RetryableIoError, false),
+                _ => return PfifoPollOutcome::RetryableIoError,
             },
         };
         let mut io = IrqCheckedIo(self.pci, None);
         let mut poll_outcome = PfifoPollOutcome::Complete;
-        let mut non_sched_progress = false;
         let has_sink = batch.is_some();
         for p in 0..pbdma_count {
             let mut bank_outcome = ServiceOutcome::default();
@@ -9369,9 +9080,6 @@ impl LiveEngine {
                 let mut noop = ();
                 service_pbdma_intr_with_sink(&mut io, p, &mut bank_outcome, &mut noop, false)
             };
-            if bank_outcome.pbdma_acked_mask != 0 {
-                non_sched_progress = true;
-            }
             if has_sink && bank_outcome.pbdma_fatal_xid != 0 {
                 log_gv100_service_outcome(self.gpu_id, &bank_outcome, 0, 0, 0);
             }
@@ -9387,10 +9095,10 @@ impl LiveEngine {
             }
         }
         let Ok(intr) = self.pci_read32_checked(0x2100) else {
-            return (PfifoPollOutcome::RetryableIoError, non_sched_progress);
+            return PfifoPollOutcome::RetryableIoError;
         };
         if is_pri_fault_word(intr) {
-            return (PfifoPollOutcome::RetryableIoError, non_sched_progress);
+            return PfifoPollOutcome::RetryableIoError;
         }
         let capture_pfifo_mmu =
             capture_mmu_faults && (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell());
@@ -9419,13 +9127,7 @@ impl LiveEngine {
             poll_outcome = poll_outcome.combine(status);
         }
         if intr_ack != 0 {
-            if self.pci_write32_checked(0x2100, intr_ack).is_ok() {
-                if (intr_ack & !0x0000_0100) != 0 {
-                    non_sched_progress = true;
-                }
-            } else {
-                poll_outcome = poll_outcome.combine(PfifoPollOutcome::RetryableIoError);
-            }
+            self.wr32(0x2100, intr_ack);
         }
         if capture_volta {
             self.queue_gv100_non_replayable_mmu_fault();
@@ -9442,7 +9144,7 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
-        (poll_outcome, non_sched_progress)
+        poll_outcome
     }
 
     /// For both activations, with the interrupt off: `deactivate` or the caller turned it off.
@@ -9450,11 +9152,9 @@ impl LiveEngine {
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.store_quarantined_hub_fault(None);
         self.pgraph_fifo_restore_pending = false;
-        self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::ClearOnRefresh;
         if let Some(irq) = self.live_irq_ctx() {
             irq.pgraph_fifo_restore_pending
                 .store(false, Ordering::Release);
-            irq.pfifo_sched_err_state.store(0, Ordering::Release);
             irq.sm_errors.clear();
         }
     }
@@ -15306,8 +15006,6 @@ impl LiveEngine {
                         Ok(rl_evt) if !is_pri_fault_word(rl_evt) => {
                             if self.pci_write32_checked(0x2a00, rl_evt).is_err() {
                                 outcome = outcome.combine(PfifoPollOutcome::RetryableIoError);
-                            } else {
-                                self.note_polled_pfifo_non_sched_progress();
                             }
                         }
                         _ => {
@@ -16485,10 +16183,6 @@ impl Engine for LiveEngine {
                 self.release_block(instance.address);
             }
         }
-    }
-
-    fn recovery_unconfirmed_drained(&mut self, _gpu: u32) {
-        self.note_unconfirmed_recovery_drained();
     }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
@@ -20425,12 +20119,6 @@ impl Engine for LiveEnginePool {
     fn channel_retired(&mut self, _gpu: u32) {
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
         crate::uvm_interface_ffi::notify_backing_retirement();
-    }
-
-    fn recovery_unconfirmed_drained(&mut self, gpu: u32) {
-        if let Some(e) = self.by_gpu_mut(gpu) {
-            e.note_unconfirmed_recovery_drained();
-        }
     }
 
     fn instance_begin(&mut self, gpu: u32, instance: Instance, phase: Phase) -> NvStatus {
@@ -46595,7 +46283,7 @@ mod tests {
             m.reg_writes.clear();
         });
         let mut outcome = ServiceOutcome::default();
-        let (servicer, drained) = eng.probe_pgraph_only_servicer(None, false, false, &mut outcome);
+        let (servicer, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
         assert!(drained);
         assert_eq!(servicer.active_mask, PMC_BIT_PGRAPH);
         assert_eq!(servicer.stuck_mask, PMC_BIT_PFIFO);
@@ -46609,7 +46297,7 @@ mod tests {
             m.read_seq.insert(0x40_0100, [0, 0x0020_0000].into());
             m.plain_regs.extend([(0x40_0108, 1), (0x40_4000, 1), (0x40_9b00, 0xbadf_1300)]);
         });
-        let (_, drained) = eng.probe_pgraph_only_servicer(None, false, false, &mut outcome);
+        let (_, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
         assert!(!drained && outcome.pgraph_unread != 0);
         assert!(!left_to_interrupt(&outcome));
     }
@@ -46629,779 +46317,11 @@ mod tests {
             m.reg_writes.clear();
         });
         let mut outcome = ServiceOutcome::default();
-        let (servicer, drained) = eng.probe_pgraph_only_servicer(None, false, false, &mut outcome);
+        let (servicer, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
         assert!(!drained);
         assert_eq!(servicer.active_mask & PMC_BIT_HUB, 0);
         assert_ne!(servicer.stuck_mask & PMC_BIT_HUB, 0);
         assert_eq!(outcome.error_source_mask, PMC_BIT_HUB);
-    }
-
-    #[cfg(not(nv_rs_edu_guest))]
-    #[test]
-    fn recovery_refresh_preserves_pfifo_sched_state_when_unconfirmed_and_clears_when_confirmed() {
-        use nv_rs_core::gpu::gv100_irq_service::PFIFO_SCHED_ERROR_NEW_RUNLIST;
-
-        with_pascal_cold_irq_fixture(|mock, pci, _lease| {
-            let mut eng = LiveEngine::new();
-            eng.active = true;
-            eng.gpu_id = 0x1062;
-            eng.pci = pci;
-            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
-            eng.irq_ctx_slot = 0;
-
-            mock.with(|m| {
-                m.plain_regs.insert(0x0, 0x1360_00a1);
-                m.plain_regs.insert(0x2100, 0);
-                m.plain_regs.insert(0x40_0100, 0);
-                m.plain_regs.insert(0x40_0500, 1);
-                m.plain_regs.insert(u64::from(PMC_INTR_0), 0);
-                m.plain_regs.insert(u64::from(PMC_INTR_EN_0), 0);
-                m.plain_regs.insert(u64::from(PMC_INTR_EN_0) + 4, 0);
-            });
-
-            // 1. Unconfirmed teardown (`preserve = true`) carries streak=4, rc_sent=true
-            //    across both `refresh_pgraph_irq_servicer` and `arm_pgraph_irq_capturing`.
-            let mut seeded = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-            seeded.pfifo_last_sched_err = PFIFO_SCHED_ERROR_NEW_RUNLIST as u8;
-            seeded.pfifo_sched_err_streak = 4;
-            seeded.pfifo_sched_err_rc_sent = true;
-            eng.irq_servicer = seeded;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
-            }
-            eng.note_pfifo_sched_teardown_result(false);
-            let mut batch = FatalFaultBatch::new(eng.gpu_id);
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(
-                eng.irq_servicer.pfifo_last_sched_err,
-                PFIFO_SCHED_ERROR_NEW_RUNLIST as u8
-            );
-            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 4);
-            assert!(eng.irq_servicer.pfifo_sched_err_rc_sent);
-            assert_eq!(eng.irq_servicer.stuck_mask, 0);
-            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-            assert!(eng.arm_pgraph_irq_capturing(Some(&mut batch)));
-            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 4);
-            assert!(eng.irq_servicer.pfifo_sched_err_rc_sent);
-
-            // 2. Carried streak=16 without a prior PFIFO quarantine and with no new error
-            //    during the probe must NOT quarantine PFIFO.
-            seeded.pfifo_sched_err_streak = 16;
-            eng.irq_servicer = seeded;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
-            }
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 16);
-            assert_eq!(eng.irq_servicer.stuck_mask, 0);
-            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-
-            // 3a. Unrelated PFIFO quarantine (e.g. transient-I/O retry exhaustion with
-            //     streak=0 and `pfifo_sched_err_quarantined=false`) must STILL be probed
-            //     and recovered across a preserving channel-miss refresh once I/O recovers.
-            let mut io_quarantined = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-            io_quarantined.active_mask = 0;
-            io_quarantined.stuck_mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
-            eng.irq_servicer = io_quarantined;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, io_quarantined);
-            }
-            eng.note_pfifo_sched_channel_miss();
-            assert!(eng.refresh_pgraph_irq_servicer(true, &mut batch));
-            assert_eq!(eng.irq_servicer.stuck_mask, 0);
-            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-            assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
-
-            // 3b. Scheduler-breaker PFIFO quarantine (`pfifo_sched_err_quarantined=true`)
-            //     is preserved when teardown is unconfirmed.
-            seeded.active_mask = PMC_BIT_PGRAPH;
-            seeded.stuck_mask = PMC_BIT_PFIFO;
-            seeded.pfifo_sched_err_quarantined = true;
-            eng.irq_servicer = seeded;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
-            }
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
-            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PGRAPH);
-            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 16);
-            assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
-
-            // 4. Confirmed teardown whose refresh is deferred (`PendingConfirmedClear`)
-            //    must NOT be overwritten by a later channel-miss recovery: the deferred
-            //    refresh still clears the scheduler-breaker PFIFO quarantine and settles
-            //    back to `ClearOnRefresh`.
-            eng.note_pfifo_sched_teardown_result(true);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-            eng.note_pfifo_sched_channel_miss();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::ClearOnRefresh
-            );
-            assert_eq!(eng.irq_servicer.pfifo_last_sched_err, 0);
-            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
-            assert!(!eng.irq_servicer.pfifo_sched_err_rc_sent);
-            assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
-            assert_eq!(eng.irq_servicer.stuck_mask, 0);
-            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-
-            // 5. After settlement (`ClearOnRefresh`), a subsequent channel miss with no
-            //    pending clearance transitions to `PreserveChannelMiss` (e.g. for an
-            //    in-flight GR0 reset's deferred refresh), and draining unrelated
-            //    unconfirmed state does not clear `PreserveChannelMiss`.
-            eng.note_pfifo_sched_channel_miss();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PreserveChannelMiss
-            );
-            POLL_RETRY_REQUESTS.set(0);
-            clear_gr_reset_deferred(eng.gpu_id);
-            eng.note_unconfirmed_recovery_drained();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PreserveChannelMiss
-            );
-
-            // 6. When no PFIFO scheduler-error state is active (`packed == 0`), draining
-            //    the last unconfirmed recovery clears `PreserveUnconfirmedTeardown ->
-            //    ClearOnRefresh` without scheduling a spurious quiesced refresh.
-            eng.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::ClearOnRefresh;
-            eng.note_pfifo_sched_teardown_result(false);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown
-            );
-            POLL_RETRY_REQUESTS.set(0);
-            clear_gr_reset_deferred(eng.gpu_id);
-            eng.note_unconfirmed_recovery_drained();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::ClearOnRefresh
-            );
-            assert!(!take_irq_rearm_after_gr_reset(eng.gpu_id));
-            assert_eq!(POLL_RETRY_REQUESTS.get(), 0);
-
-            // 7. When PFIFO is breaker-quarantined under `PreserveUnconfirmedTeardown`,
-            //    draining the last unconfirmed recovery via normal free/reap latches
-            //    `PendingConfirmedClear` and schedules a quiesced refresh that re-arms
-            //    `PMC_BIT_PFIFO`.
-            eng.irq_servicer = seeded;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
-            }
-            eng.note_pfifo_sched_teardown_result(false);
-            assert!(eng.refresh_pgraph_irq_servicer(true, &mut batch));
-            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
-            eng.note_unconfirmed_recovery_drained();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
-            assert_eq!(POLL_RETRY_REQUESTS.get(), 1);
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::ClearOnRefresh
-            );
-            assert_eq!(eng.irq_servicer.stuck_mask, 0);
-            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-            assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
-            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
-
-            // 8. A skipped-preempt video runlist (1..=5) with no prior unconfirmed
-            //    channel must neither clear an active `ClearOnRefresh` state nor wedge
-            //    it into preserve. Under `PreserveUnconfirmedTeardown`, a confirmed
-            //    teardown (no unconfirmed channel left on the GPU) latches
-            //    `PendingConfirmedClear` so the quarantine is released on the next rebuild.
-            eng.note_pfifo_sched_teardown_outcome(true, false, false, false);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::ClearOnRefresh
-            );
-            eng.irq_servicer = seeded;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
-            }
-            eng.note_pfifo_sched_teardown_result(false);
-            eng.note_pfifo_sched_teardown_outcome(true, false, false, false);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(eng.irq_servicer.stuck_mask, 0);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::ClearOnRefresh
-            );
-
-            // 9. Regression: when a channel miss sets `PreserveChannelMiss` (with no
-            //    unconfirmed channel on the GPU), a subsequent unrelated video-runlist
-            //    teardown (`this_teardown_confirmed=true`, `other_unconfirmed_remain=false`,
-            //    `runlist_confirms_preempt=false`, `drained_prior_unconfirmed=false`) must
-            //    NOT promote to `PendingConfirmedClear` or re-enable a quarantined
-            //    `PMC_BIT_PFIFO`. Only a subsequent hardware-preempting confirmed teardown
-            //    clears it.
-            eng.irq_servicer = seeded;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
-            }
-            eng.note_pfifo_sched_channel_miss();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PreserveChannelMiss
-            );
-            eng.note_pfifo_sched_teardown_outcome(true, false, false, false);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PreserveChannelMiss
-            );
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
-            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PGRAPH);
-            assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
-            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 16);
-            eng.note_pfifo_sched_teardown_outcome(true, false, true, false);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(eng.irq_servicer.stuck_mask, 0);
-            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-            assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::ClearOnRefresh
-            );
-
-            // 10. Regression: when a channel miss sets `PreserveChannelMiss` and a
-            //     subsequent unrelated video teardown fails (`this_teardown_confirmed=false`)
-            //     and later drains via normal free (`note_unconfirmed_recovery_drained`)
-            //     or via a non-preempting confirmed teardown, the channel-miss reason
-            //     must remain intact and keep `PMC_BIT_PFIFO` quarantined until a
-            //     hardware-preempting confirmed teardown clears it.
-            eng.irq_servicer = seeded;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
-            }
-            POLL_RETRY_REQUESTS.set(0);
-            clear_gr_reset_deferred(eng.gpu_id);
-            eng.note_pfifo_sched_channel_miss();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PreserveChannelMiss
-            );
-            eng.note_pfifo_sched_teardown_outcome(false, true, false, false);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
-            );
-            eng.note_unconfirmed_recovery_drained();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PreserveChannelMiss
-            );
-            assert!(!take_irq_rearm_after_gr_reset(eng.gpu_id));
-            assert_eq!(POLL_RETRY_REQUESTS.get(), 0);
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
-            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PGRAPH);
-            assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
-            // Also verify non-preempting confirmed teardown drops only unconfirmed reason:
-            eng.note_pfifo_sched_teardown_outcome(false, true, false, false);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
-            );
-            eng.note_pfifo_sched_teardown_outcome(true, false, false, true);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PreserveChannelMiss
-            );
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
-            // Finally, hardware-preempting confirmed teardown clears everything:
-            eng.note_pfifo_sched_teardown_outcome(true, false, true, false);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(eng.irq_servicer.stuck_mask, 0);
-            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-            assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::ClearOnRefresh
-            );
-
-            // 11. Regression: reverse ordering from `PreserveChannelMissAndUnconfirmed`:
-            //     a hardware-preempting graphics TSG confirms recovery while an unrelated
-            //     video TSG is still unconfirmed (`this_teardown_confirmed=true`,
-            //     `other_unconfirmed_remain=true`, `runlist_confirms_preempt=true`).
-            //     This must drop `PreserveChannelMiss` down to `PreserveUnconfirmedTeardown`
-            //     (keeping PFIFO quarantined while the video TSG remains unconfirmed), so
-            //     that when the video TSG later drains via `note_unconfirmed_recovery_drained()`
-            //     the quarantine clears instead of getting stuck at `PreserveChannelMiss`.
-            eng.irq_servicer = seeded;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
-            }
-            POLL_RETRY_REQUESTS.set(0);
-            clear_gr_reset_deferred(eng.gpu_id);
-            eng.note_pfifo_sched_channel_miss();
-            eng.note_pfifo_sched_teardown_outcome(false, true, false, false);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PreserveChannelMissAndUnconfirmed
-            );
-            eng.note_pfifo_sched_teardown_outcome(true, true, true, true);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PreserveUnconfirmedTeardown
-            );
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
-            assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
-            eng.note_unconfirmed_recovery_drained();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(eng.irq_servicer.stuck_mask, 0);
-            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-            assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::ClearOnRefresh
-            );
-
-            // 12. Regression: polled PFIFO RUNLIST progress resets `(code, streak, rc_sent)`
-            //     in both `eng.irq_servicer` and `live_irq_ctx` while preserving
-            //     `pfifo_sched_err_quarantined` and leaving interrupt masks untouched.
-            eng.irq_servicer = seeded;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
-            }
-            mock.with(|m| {
-                m.plain_regs.insert(0x2100, 0x4000_0000);
-                m.plain_regs.insert(0x2a00, 0x0000_0001);
-                m.plain_regs.insert(0x40_0100, 0);
-            });
-            let poll_res = eng.service_interrupts_outcome(&mut batch);
-            assert!(poll_res.is_complete());
-            assert_eq!(eng.irq_servicer.pfifo_last_sched_err, 0);
-            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
-            assert!(!eng.irq_servicer.pfifo_sched_err_rc_sent);
-            assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
-            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
-            if let Some(ctx) = eng.live_irq_ctx() {
-                assert_eq!(
-                    StormGuardedServicer::unpack_sched_err_state(
-                        ctx.pfifo_sched_err_state.load(Ordering::Acquire)
-                    ),
-                    (0, 0, false, true)
-                );
-            }
-            mock.with(|m| {
-                m.plain_regs.insert(0x2100, 0);
-                m.plain_regs.insert(0x2a00, 0);
-            });
-
-            // 13. Regression: failed PBDMA leaf ack must NOT reset streak, while a
-            //     succeeded PBDMA leaf ack followed by a later leaf write failure MUST
-            //     preserve non-scheduler progress and still return `RetryableIoError`.
-            {
-                use nv_rs_core::gpu::gv100_irq_service::{
-                    PFIFO_INTR_0_PBDMA_INTR, PPBDMA_INTR_0_BASE, PPBDMA_INTR_1_BASE,
-                };
-                let mut streak3 = seeded;
-                streak3.pfifo_sched_err_streak = 3;
-                streak3.pfifo_sched_err_rc_sent = false;
-                eng.irq_servicer = streak3;
-                if let Some(ctx) = eng.live_irq_ctx() {
-                    ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, streak3);
-                }
-                mock.with(|m| {
-                    m.plain_regs.insert(0x2004, 1);
-                    m.plain_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
-                    m.plain_regs
-                        .insert(u64::from(PPBDMA_INTR_0_BASE), 0x0000_0008);
-                    m.plain_regs.insert(u64::from(PPBDMA_INTR_1_BASE), 0);
-                    m.fail_reg_writes.push(u64::from(PPBDMA_INTR_0_BASE));
-                });
-                let fail_pbdma_res = eng.service_interrupts_outcome(&mut batch);
-                assert_eq!(fail_pbdma_res, PfifoPollOutcome::RetryableIoError);
-                assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 3);
-                if let Some(ctx) = eng.live_irq_ctx() {
-                    assert_eq!(
-                        StormGuardedServicer::unpack_sched_err_state(
-                            ctx.pfifo_sched_err_state.load(Ordering::Acquire)
-                        )
-                        .1,
-                        3
-                    );
-                }
-                // Now INTR_0 ack succeeds while INTR_1 ack fails: progress is preserved
-                // even though the poll returns `RetryableIoError`.
-                mock.with(|m| {
-                    m.fail_reg_writes.clear();
-                    m.plain_regs.insert(u64::from(PPBDMA_INTR_0_BASE), 0x0000_0008);
-                    m.plain_regs.insert(u64::from(PPBDMA_INTR_1_BASE), 0x0000_0100);
-                    m.fail_reg_writes.push(u64::from(PPBDMA_INTR_1_BASE));
-                });
-                let partial_pbdma_res = eng.service_interrupts_outcome(&mut batch);
-                assert_eq!(partial_pbdma_res, PfifoPollOutcome::RetryableIoError);
-                assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
-                assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
-                if let Some(ctx) = eng.live_irq_ctx() {
-                    assert_eq!(
-                        StormGuardedServicer::unpack_sched_err_state(
-                            ctx.pfifo_sched_err_state.load(Ordering::Acquire)
-                        ),
-                        (0, 0, false, true)
-                    );
-                }
-
-                // 14. Regression: failed `0x2100` non-SCHED_ERROR ack must NOT reset
-                //     streak and must return `RetryableIoError`, whereas independently
-                //     completed PBDMA progress still resets streak even if `0x2100` fails.
-                eng.irq_servicer = streak3;
-                if let Some(ctx) = eng.live_irq_ctx() {
-                    ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, streak3);
-                }
-                mock.with(|m| {
-                    m.fail_reg_writes.clear();
-                    m.plain_regs.insert(u64::from(PPBDMA_INTR_0_BASE), 0);
-                    m.plain_regs.insert(u64::from(PPBDMA_INTR_1_BASE), 0);
-                    m.plain_regs.insert(0x2100, 0x0000_0001);
-                    m.fail_reg_writes.push(0x2100);
-                });
-                let fail_pfifo_res = eng.service_interrupts_outcome(&mut batch);
-                assert_eq!(fail_pfifo_res, PfifoPollOutcome::RetryableIoError);
-                assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 3);
-                if let Some(ctx) = eng.live_irq_ctx() {
-                    assert_eq!(
-                        StormGuardedServicer::unpack_sched_err_state(
-                            ctx.pfifo_sched_err_state.load(Ordering::Acquire)
-                        )
-                        .1,
-                        3
-                    );
-                }
-                // Independently completed PBDMA leaf ack + failed `0x2100` write:
-                // still returns `RetryableIoError`, while resetting streak via the
-                // completed PBDMA ack.
-                mock.with(|m| {
-                    m.plain_regs.insert(u64::from(PPBDMA_INTR_0_BASE), 0x0000_0008);
-                    m.plain_regs.insert(0x2100, 0x0000_0001);
-                });
-                let mixed_res = eng.service_interrupts_outcome(&mut batch);
-                assert_eq!(mixed_res, PfifoPollOutcome::RetryableIoError);
-                assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
-                assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
-                if let Some(ctx) = eng.live_irq_ctx() {
-                    assert_eq!(
-                        StormGuardedServicer::unpack_sched_err_state(
-                            ctx.pfifo_sched_err_state.load(Ordering::Acquire)
-                        ),
-                        (0, 0, false, true)
-                    );
-                }
-                mock.with(|m| {
-                    m.fail_reg_writes.clear();
-                    m.plain_regs.insert(0x2004, 0);
-                    m.plain_regs.insert(u64::from(PPBDMA_INTR_0_BASE), 0);
-                    m.plain_regs.insert(u64::from(PPBDMA_INTR_1_BASE), 0);
-                    m.plain_regs.insert(0x2100, 0);
-                });
-            }
-        });
-    }
-
-    #[cfg(not(nv_rs_edu_guest))]
-    #[test]
-    fn arm_pgraph_irq_failed_probe_publishes_pfifo_sched_state_without_duplicate_xid8() {
-        use nv_rs_core::gpu::gv100_irq_service::{
-            FECS_CURRENT_CTX, PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST,
-        };
-        const PFIFO_SCHED_ERROR_BIT: u32 = 0x0000_0100;
-
-        with_pascal_cold_irq_fixture(|mock, pci, _lease| {
-            let mut eng = LiveEngine::new();
-            eng.active = true;
-            eng.gpu_id = 0x1063;
-            eng.pci = pci;
-            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
-            eng.irq_ctx_slot = 0;
-
-            mock.with(|m| {
-                m.plain_regs.insert(0x0, 0x1360_00a1);
-                m.plain_regs.insert(0x2100, 0);
-                m.plain_regs.insert(
-                    u64::from(PFIFO_INTR_SCHED_ERROR),
-                    PFIFO_SCHED_ERROR_NEW_RUNLIST,
-                );
-                m.plain_regs
-                    .insert(u64::from(FECS_CURRENT_CTX), (1 << 31) | 0x0002_3456);
-                m.plain_regs.insert(0x40_0100, 0x0000_0001);
-                m.plain_regs.insert(0x40_0500, 1);
-                m.plain_regs.insert(u64::from(PMC_INTR_0), 0);
-                m.plain_regs.insert(u64::from(PMC_INTR_EN_0), 0);
-                m.plain_regs.insert(u64::from(PMC_INTR_EN_0) + 4, 0);
-                // First arming probe: PFIFO acknowledges `SCHED_ERROR` (advancing
-                // streak 3 -> 4 and emitting Xid 8), then PGRAPH ack fails (`drained == false`).
-                m.read_seq.insert(
-                    0x2100,
-                    std::collections::VecDeque::from([PFIFO_SCHED_ERROR_BIT, 0]),
-                );
-                m.fail_reg_writes.push(0x40_0100);
-            });
-
-            let mut seeded = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-            seeded.pfifo_last_sched_err = PFIFO_SCHED_ERROR_NEW_RUNLIST as u8;
-            seeded.pfifo_sched_err_streak = 3;
-            seeded.pfifo_sched_err_rc_sent = false;
-            eng.irq_servicer = seeded;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
-            }
-            eng.note_pfifo_sched_teardown_result(false);
-
-            let mut first_batch = FatalFaultBatch::new(eng.gpu_id);
-            assert!(!eng.arm_pgraph_irq_capturing(Some(&mut first_batch)));
-            assert_eq!(first_batch.len(), 1);
-            assert_eq!(first_batch.get(0).unwrap().xid_code, 8);
-            let published = eng.live_irq_ctx().unwrap().load_servicer();
-            assert_eq!(
-                published.pfifo_last_sched_err,
-                PFIFO_SCHED_ERROR_NEW_RUNLIST as u8
-            );
-            assert_eq!(published.pfifo_sched_err_streak, 4);
-            assert!(published.pfifo_sched_err_rc_sent);
-
-            // Retry after PGRAPH recovers while the same `PFIFO_INTR_SCHED_ERROR`
-            // reasserts: reloads published streak=4 / `rc_sent=true` and advances
-            // to streak=5 without emitting a duplicate Xid 8.
-            mock.with(|m| {
-                m.fail_reg_writes.clear();
-                m.plain_regs.insert(0x40_0100, 0);
-                m.read_seq.insert(
-                    0x2100,
-                    std::collections::VecDeque::from([PFIFO_SCHED_ERROR_BIT, 0]),
-                );
-            });
-            let mut retry_batch = FatalFaultBatch::new(eng.gpu_id);
-            assert!(eng.arm_pgraph_irq_capturing(Some(&mut retry_batch)));
-            assert_eq!(retry_batch.len(), 0);
-            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 5);
-            assert!(eng.irq_servicer.pfifo_sched_err_rc_sent);
-        });
-    }
-
-    #[cfg(not(nv_rs_edu_guest))]
-    #[test]
-    fn pending_confirmed_clear_survives_drained_failed_rearm_and_channel_miss() {
-        use nv_rs_core::gpu::gv100_irq_service::PFIFO_SCHED_ERROR_NEW_RUNLIST;
-
-        with_pascal_cold_irq_fixture(|mock, pci, lease| {
-            let cold = {
-                // SAFETY: test owns `lease` exclusively with no register lock held.
-                let mut reg = unsafe { lease.lock_register_io() }.expect("register lock");
-                // SAFETY: test PCI fixture is live.
-                unsafe { crate::irq::ColdRegistration::register(&mut reg) }.expect("cold")
-            };
-            set_cold_irq_handle(pci, cold.raw_ptr());
-            // SAFETY: serialized by `with_pascal_cold_irq_fixture`; reset GSP register mock.
-            unsafe {
-                fixture_gsp_regs(true);
-                fixture_gsp_regs_of(pci);
-                fixture_pmc_en_set_ignored(false);
-            }
-
-            let mut eng = LiveEngine::new();
-            eng.active = true;
-            eng.gpu_id = 0x1064;
-            eng.pci = pci;
-            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
-            eng.irq_ctx_slot = 0;
-
-            mock.with(|m| {
-                m.plain_regs.insert(0x0, 0x1360_00a1);
-                m.plain_regs.insert(0x2100, 0);
-                m.plain_regs.insert(0x40_0100, 0);
-                m.plain_regs.insert(0x40_0500, 1);
-                m.plain_regs.insert(u64::from(PMC_INTR_0), 0);
-                m.plain_regs.insert(u64::from(PMC_INTR_EN_0), 0);
-                m.plain_regs.insert(u64::from(PMC_INTR_EN_0) + 4, 0);
-            });
-
-            // 1. `arm_pgraph_irq_capturing`: probe drains cleanly (`drained == true`),
-            //    then `nv_rs_irq_arm` fails (`PMC_INTR_EN_SET_0` ignored).
-            //    `PendingConfirmedClear` must NOT settle prematurely, so an intervening
-            //    channel miss does not degrade it to `PreserveChannelMiss`.
-            eng.note_pfifo_sched_teardown_result(true);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-            // SAFETY: serialized by `with_pascal_cold_irq_fixture`; forces arm failure.
-            unsafe { fixture_pmc_en_set_ignored(true) };
-            let mut batch = FatalFaultBatch::new(eng.gpu_id);
-            assert!(!eng.arm_pgraph_irq_capturing(Some(&mut batch)));
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-            eng.note_pfifo_sched_channel_miss();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-
-            // Retry once arming works: binds/arms cleanly and settles to `ClearOnRefresh`.
-            // SAFETY: serialized by `with_pascal_cold_irq_fixture`; restores SET writes.
-            unsafe { fixture_pmc_en_set_ignored(false) };
-            assert!(eng.arm_pgraph_irq_capturing(Some(&mut batch)));
-            assert!(eng.irq_armed);
-            assert_eq!(eng.irq_handle, cold.raw_ptr());
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::ClearOnRefresh
-            );
-
-            // 2. `refresh_pgraph_irq_servicer` with a live quiesced IRQ handle:
-            //    refresh drains cleanly (`true`), then `finish_quiesced_irq_rearm`
-            //    fails (`PMC_INTR_EN_SET_0` ignored). `PendingConfirmedClear` must stay
-            //    latched across an intervening channel miss and clear any re-latched
-            //    quarantine on the successful retry refresh + rearm.
-            // SAFETY: `cold` is live and armed above.
-            assert_eq!(unsafe { nv_rs_irq_quiesce(eng.irq_handle) }, 0);
-            let mut q = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-            q.pfifo_last_sched_err = PFIFO_SCHED_ERROR_NEW_RUNLIST as u8;
-            q.pfifo_sched_err_streak = 4;
-            q.pfifo_sched_err_rc_sent = true;
-            q.pfifo_sched_err_quarantined = true;
-            q.active_mask = PMC_BIT_PGRAPH;
-            eng.irq_servicer = q;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, q);
-            }
-            eng.note_pfifo_sched_teardown_result(true);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-
-            // SAFETY: serialized by `with_pascal_cold_irq_fixture`; forces rearm failure.
-            unsafe { fixture_pmc_en_set_ignored(true) };
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear,
-                "live-handle refresh must not settle PendingConfirmedClear before rearm succeeds"
-            );
-            // SAFETY: `eng.irq_handle` is a live quiesced handle and `pci` belongs to `eng`.
-            assert!(!unsafe { finish_quiesced_irq_rearm(eng.gpu_id, eng.irq_handle, pci) });
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-            eng.note_pfifo_sched_channel_miss();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-
-            // Even if quarantine re-asserts before the retry, `PendingConfirmedClear`
-            // still clears it on retry and settles once rearm succeeds.
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, q);
-            }
-            // SAFETY: serialized by `with_pascal_cold_irq_fixture`; restores SET writes.
-            unsafe { fixture_pmc_en_set_ignored(false) };
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
-            assert_ne!(eng.irq_servicer.active_mask & PMC_BIT_PFIFO, 0);
-            // SAFETY: `eng.irq_handle` is a live quiesced handle and `pci` belongs to `eng`.
-            assert!(unsafe { finish_quiesced_irq_rearm(eng.gpu_id, eng.irq_handle, pci) });
-            eng.settle_pfifo_sched_after_successful_refresh();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::ClearOnRefresh
-            );
-
-            // 3. `only_if_stuck = true` with a non-quarantined pre-teardown streak
-            //    (`active_mask != 0`, `stuck_mask == 0`) must bypass the no-op fast
-            //    return while `PendingConfirmedClear` is active so the stale streak
-            //    and `rc_sent` are actually cleared before rearm settles the policy.
-            // SAFETY: `cold` is live and armed above.
-            assert_eq!(unsafe { nv_rs_irq_quiesce(eng.irq_handle) }, 0);
-            let mut non_q = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-            non_q.pfifo_last_sched_err = PFIFO_SCHED_ERROR_NEW_RUNLIST as u8;
-            non_q.pfifo_sched_err_streak = 4;
-            non_q.pfifo_sched_err_rc_sent = true;
-            non_q.pfifo_sched_err_quarantined = false;
-            eng.irq_servicer = non_q;
-            if let Some(ctx) = eng.live_irq_ctx() {
-                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, non_q);
-            }
-            eng.note_pfifo_sched_teardown_result(true);
-            eng.note_pfifo_sched_channel_miss();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-            assert!(eng.refresh_pgraph_irq_servicer(true, &mut batch));
-            assert_eq!(eng.irq_servicer.pfifo_last_sched_err, 0);
-            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
-            assert!(!eng.irq_servicer.pfifo_sched_err_rc_sent);
-            if let Some(ctx) = eng.live_irq_ctx() {
-                assert_eq!(
-                    StormGuardedServicer::unpack_sched_err_state(
-                        ctx.pfifo_sched_err_state.load(Ordering::Acquire)
-                    ),
-                    (0, 0, false, false)
-                );
-            }
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::PendingConfirmedClear
-            );
-            // SAFETY: `eng.irq_handle` is a live quiesced handle and `pci` belongs to `eng`.
-            assert!(unsafe { finish_quiesced_irq_rearm(eng.gpu_id, eng.irq_handle, pci) });
-            eng.settle_pfifo_sched_after_successful_refresh();
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::ClearOnRefresh
-            );
-
-            // 4. When no live IRQ handle is bound (`irq_handle.is_null()`), refresh is the
-            //    final step and settles `PendingConfirmedClear` immediately upon draining.
-            // SAFETY: `cold` is live and armed above.
-            assert_eq!(unsafe { nv_rs_irq_quiesce(eng.irq_handle) }, 0);
-            eng.irq_handle = core::ptr::null_mut();
-            eng.note_pfifo_sched_teardown_result(true);
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::ClearOnRefresh
-            );
-
-            set_cold_irq_handle(pci, core::ptr::null_mut());
-            drop(cold);
-        });
     }
 
     #[test]
