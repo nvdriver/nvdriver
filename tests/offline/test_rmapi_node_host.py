@@ -2841,6 +2841,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_rmapi_set_host_bridge(void *n, u16 v, u16 d) { (void)n; (void)v; (void)d; return 0; }
     int nv_rs_rmapi_set_force_p2p(void *n, u32 m) { (void)n; (void)m; return 0; }
     int nv_rs_rmapi_set_v100_cilp(void *n, u32 e) { (void)n; (void)e; return 0; }
+    int nv_rs_rmapi_set_v100_bar1_p2p(void *n, u32 e) { (void)n; (void)e; return 0; }
     u32 nv_rs_v100_cilp(void) { return 0; }
     bool nv_rs_rmapi_set_gsp_abi(u32 v) { (void)v; return true; }
     void nv_rs_rmapi_set_strict_version_check(bool s) { (void)s; }
