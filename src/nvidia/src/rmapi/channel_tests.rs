@@ -115,6 +115,7 @@ pub(super) struct RecordingEngine {
     retained_gr_pdbs: Vec<u64>,
     rm_bound_channels: Vec<(u32, u32)>,
     rm_active_groups: Vec<u32>,
+    gr_ctx_needs_gr_object: bool,
     fail_gr_alloc_channel: Option<u32>,
     allow_vram_dma_map: bool,
     can_recover_retained_gr: bool,
@@ -195,6 +196,7 @@ impl Default for RecordingEngine {
             retained_gr_pdbs: Vec::new(),
             rm_bound_channels: Vec::new(),
             rm_active_groups: Vec::new(),
+            gr_ctx_needs_gr_object: false,
             fail_gr_alloc_channel: None,
             allow_vram_dma_map: false,
             can_recover_retained_gr: false,
@@ -228,8 +230,9 @@ impl RecordingEngine {
 }
 
 impl Engine for RecordingEngine {
-    fn end_mmu_faults(&mut self, _: u32, instance: u64) {
+    fn end_mmu_faults(&mut self, _: u32, instance: u64) -> NvStatus {
         self.log.push(format!("end faults inst={instance:x}"));
+        self.result("end-mmu-faults")
     }
     fn present(&self, _: u32) -> bool {
         self.present
@@ -481,6 +484,9 @@ impl Engine for RecordingEngine {
     }
     fn group_id_available(&self, _: u32, group: u32) -> bool {
         !self.quarantined_groups.contains(&group)
+    }
+    fn gr_ctx_needs_gr_object(&self, _: u32) -> bool {
+        self.gr_ctx_needs_gr_object
     }
     fn has_active_rm_gr_ctx(&self, _: u32, group: u32) -> bool {
         self.rm_active_groups.contains(&group)
@@ -4597,6 +4603,84 @@ fn a_new_start_ends_the_mmu_faults_of_the_group() {
     }
 }
 
+/// A group start whose old MMU faults cannot be cleaned up is refused before any member gets
+/// a new restart number or is enabled; the later retry starts it once cleanup succeeds.
+#[test]
+fn a_failed_mmu_fault_cleanup_defers_the_group_start() {
+    let (mut world, _) = notifier_world();
+    recover_ch0(&mut world, 31);
+    let channel = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    let (old_restart, restarts) = (channel.restart, channel::restarts());
+    assert!(!channel.enabled);
+    world.engine.take();
+    world.engine.fail = Some(("end-mmu-faults", status::BUSY_RETRY));
+    let refused = world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0;
+    world.engine.fail = None;
+    assert_eq!(refused, status::BUSY_RETRY.0);
+    let channel = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert!(!channel.enabled);
+    assert_eq!(channel.restart, old_restart);
+    let log = world.engine.take();
+    assert!(
+        !log.iter()
+            .any(|step| step.starts_with("bind") || step.starts_with("enable")),
+        "{log:?}"
+    );
+
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert!(record(&world, CH0).enabled);
+    assert!(channel::restarts() > restarts);
+}
+
+/// A channel that joins a scheduled group is refused when its old MMU faults cannot be cleaned
+/// up: no restart number is given out and it is not bound or enabled until the retry succeeds.
+#[test]
+fn a_failed_mmu_fault_cleanup_refuses_a_channel_joining_a_running_group() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    world.engine.take();
+    world.engine.fail = Some(("end-mmu-faults", status::BUSY_RETRY));
+    let refused = world.channel(COPY_TSG, CH1, &ChannelParams::workload(1, 0, 0));
+    world.engine.fail = None;
+    assert_eq!(refused.0, status::BUSY_RETRY.0);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH1)
+        .is_none());
+    let log = world.engine.take();
+    assert!(
+        log.iter().any(|step| step.starts_with("end faults")),
+        "{log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|step| step.starts_with("bind") || step.starts_with("enable")),
+        "{log:?}"
+    );
+
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH1, &ChannelParams::workload(1, 0, 0))
+            .0,
+        0
+    );
+    let channel = record(&world, CH1);
+    assert!(channel.bound && channel.enabled && channel.on_runlist);
+    assert_eq!(channel.restart, 0);
+}
+
 /// Also an error of a channel that stays off must not stop the ones of its group that run again.
 #[test]
 fn an_error_is_old_only_while_its_group_runs_again() {
@@ -6966,6 +7050,138 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
         .unwrap();
     assert!(channel.runlist_set);
     assert_eq!(channel.runlist, 0);
+}
+
+/// UVM's bind of `channel`. `install`: what the install of the retained context buffers answers;
+/// None where UVM has retained none.
+fn uvm_bind(world: &mut World, channel: u32, install: Option<NvStatus>) -> NvStatus {
+    let needs_gr_object = world.engine.gr_ctx_needs_gr_object;
+    let channels = &mut world.node.classes.channels;
+    channels.bind_context(
+        world.client,
+        channel,
+        needs_gr_object,
+        install.map(|result| move || result),
+    )
+}
+
+/// On a GP100 with signed graphics firmware UVM installs the graphics context of a channel when it
+/// registers it, and only if the channel has a graphics or compute object then. A first such object
+/// on a channel that UVM has bound without one would run without a context, so it is refused.
+#[test]
+fn gp100_compute_object_after_the_registration_of_its_channel_is_refused() {
+    for (needs_object, registered, expected) in [
+        (true, false, 0),
+        (true, true, status::INVALID_STATE.0),
+        (false, true, 0),
+    ] {
+        let mut world = World::bare();
+        world.engine.gr_ctx_needs_gr_object = needs_object;
+        let client = world.client;
+        world.populate(client);
+        world.compute_group(TSG, SHARE);
+        let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+        if registered {
+            assert_eq!(uvm_bind(&mut world, CH0, None), status::OK);
+        }
+        world.engine.take();
+        assert_eq!(
+            world.alloc(CH0, CH0 + 1, channel::CLASS_COMPUTE, &[]).0,
+            expected
+        );
+        let installed = world
+            .engine
+            .take()
+            .iter()
+            .any(|line| line.starts_with("gr-alloc"));
+        assert_eq!(installed, expected == 0);
+        if expected == 0 {
+            // A channel that has one can get another, registered or not.
+            assert_eq!(uvm_bind(&mut world, CH0, Some(status::OK)), status::OK);
+            let second = world.alloc(CH0, CH0 + 2, channel::CLASS_COMPUTE, &[]).0;
+            assert_ne!(second, status::INVALID_STATE.0);
+        }
+    }
+}
+
+/// The context that UVM has installed stays when the last compute object goes, so the next one is as
+/// good as the first. After an unbind the channel's next registration counts.
+#[test]
+fn gp100_compute_object_of_a_registered_channel_can_be_freed_and_made_again() {
+    let mut world = World::bare();
+    world.engine.gr_ctx_needs_gr_object = true;
+    let client = world.client;
+    world.populate(client);
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    let compute = |world: &mut World| world.alloc(CH0, CH0 + 1, channel::CLASS_COMPUTE, &[]).0;
+    let unbind = |world: &mut World| {
+        let channels = &mut world.node.classes.channels;
+        assert!(channels.set_context_bound(client, CH0, false));
+    };
+    assert_eq!(compute(&mut world), 0);
+    assert_eq!(uvm_bind(&mut world, CH0, Some(status::OK)), status::OK);
+    for _ in 0..2 {
+        assert_eq!(world.free(CH0 + 1), 0);
+        assert_eq!(compute(&mut world), 0);
+    }
+    assert_eq!(world.free(CH0 + 1), 0);
+    unbind(&mut world);
+    assert_eq!(uvm_bind(&mut world, CH0, None), status::OK);
+    assert_eq!(compute(&mut world), status::INVALID_STATE.0);
+    unbind(&mut world);
+    assert_eq!(compute(&mut world), 0);
+}
+
+/// UVM retains the context buffers of a channel first and binds them later. What the bind installs
+/// counts, not the objects the channel has at that time.
+#[test]
+fn gp100_objects_that_change_between_the_retain_and_the_bind_of_a_channel() {
+    for needs_object in [true, false] {
+        let new = || {
+            let mut world = World::bare();
+            world.engine.gr_ctx_needs_gr_object = needs_object;
+            let client = world.client;
+            world.populate(client);
+            world.compute_group(TSG, SHARE);
+            let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+            assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+            world
+        };
+        let compute = |world: &mut World| world.alloc(CH0, CH0 + 1, channel::CLASS_COMPUTE, &[]).0;
+        let bound = |world: &World| {
+            let channels = &world.node.classes.channels;
+            channels.channel(world.client, CH0).unwrap().context_bound
+        };
+        let refused = if needs_object {
+            status::INVALID_STATE
+        } else {
+            status::OK
+        };
+        // Freed after the retain: the context is installed all the same, and serves the next object.
+        let mut world = new();
+        assert_eq!(compute(&mut world), 0);
+        assert_eq!(world.free(CH0 + 1), 0);
+        assert_eq!(uvm_bind(&mut world, CH0, Some(status::OK)), status::OK);
+        assert_eq!(compute(&mut world), 0);
+        // Made after the retain: there is nothing to install, and the channel stays unbound.
+        let mut world = new();
+        assert_eq!(compute(&mut world), 0);
+        assert_eq!(uvm_bind(&mut world, CH0, None), refused);
+        assert_eq!(bound(&world), !needs_object);
+        // An install that failed has given the channel no context.
+        let mut world = new();
+        let failed = status::INVALID_ADDRESS;
+        assert_eq!(uvm_bind(&mut world, CH0, Some(failed)), failed);
+        assert_eq!(compute(&mut world), refused.0);
+        // A channel with copy objects alone binds with nothing to install.
+        let mut world = new();
+        assert_eq!(uvm_bind(&mut world, CH0, None), status::OK);
+        assert!(bound(&world));
+        assert_eq!(uvm_bind(&mut world, 0x999, None), status::INVALID_CHANNEL);
+    }
 }
 
 #[test]

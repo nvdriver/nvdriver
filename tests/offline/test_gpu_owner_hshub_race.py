@@ -46,6 +46,7 @@ static int atomic_read(atomic_t *p) { return __atomic_load_n(&p->v, 0); }
 static int atomic_read_acquire(atomic_t *p) { return __atomic_load_n(&p->v, 2); }
 static void atomic_set_release(atomic_t *p, int v) { __atomic_store_n(&p->v, v, 3); }
 static unsigned long msecs_to_jiffies(unsigned long m) { return m; }
+#define jiffies_to_msecs(j) ((unsigned int)(j))
 static int atomic_cmpxchg(atomic_t *p, int o, int n) { __atomic_compare_exchange_n(&p->v, &o, n, 0, 5, 5); return o; }
 static struct mutex runtime_owner_lock; static struct nv_rs_gpu_owner *nv_rs_runtime_owners[2];
 static _Thread_local struct task_struct *current;
