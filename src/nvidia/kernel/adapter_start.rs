@@ -2827,6 +2827,10 @@ const NOTE_LEGACY_PCIE_GEN: u32 = 0x4c47_0009;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0025;
+/// Reason GP106 Stage 1 ACR declined and fell back to legacy HS ACR
+/// (`(Stage1SkipReason as u32) << 16 | detail`).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_LEGACY_STAGE1_SKIP: u32 = 0x4c47_0026;
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
 /// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
 const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
@@ -4247,7 +4251,7 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
         crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
     );
     #[cfg(not(nv_rs_edu_guest))]
-    let stage1_constraints_ok = if runtime && profile.id == ChipId::Gp106 {
+    let stage1_constraints_res = if runtime && profile.id == ChipId::Gp106 {
         // SAFETY: sleepable first-open context with no register lock held; `pci` is live.
         let _api = unsafe { ApiGuard::acquire() };
         // SAFETY: `_api` holds `nv_rs_rm_api_lock` and `pci` belongs to `lease`.
@@ -4259,7 +4263,12 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
             )
         }
     } else {
-        false
+        Ok(())
+    };
+    #[cfg(not(nv_rs_edu_guest))]
+    let (stage1_constraints_ok, stage1_carve_skip) = match stage1_constraints_res {
+        Ok(()) => (runtime && profile.id == ChipId::Gp106, None),
+        Err(skip) => (false, Some(skip)),
     };
 
     // SAFETY: sleepable first-open context with no register lock held.
@@ -4456,6 +4465,8 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
             gp106_stage1_fw: gp106_stage1_fw.as_ref(),
             #[cfg(not(nv_rs_edu_guest))]
             stage1_retired_pages: stage1_constraints_ok.then_some(stage1_retired_pages.0.as_slice()),
+            #[cfg(not(nv_rs_edu_guest))]
+            stage1_carve_skip,
             #[cfg(not(nv_rs_edu_guest))]
             stage1_reserved_ranges: stage1_reserved_ranges.0.as_slice(),
         };
@@ -5039,6 +5050,8 @@ struct LegacyAcrFecsInputs<'a> {
     #[cfg(not(nv_rs_edu_guest))]
     stage1_retired_pages: Option<&'a [u64]>,
     #[cfg(not(nv_rs_edu_guest))]
+    stage1_carve_skip: Option<crate::rmapi_node::Stage1CarveSkip>,
+    #[cfg(not(nv_rs_edu_guest))]
     stage1_reserved_ranges: &'a [nv_rs_core::gpu::pmu_i2c::ReservedRange],
 }
 
@@ -5127,7 +5140,7 @@ fn run_legacy_acr_and_fecs_init(
                         inp.stage1_retired_pages,
                         inp.stage1_reserved_ranges,
                     ) {
-                        Ok(Some(res)) => {
+                        Ok(crate::gp106_acr_boot::Stage1Outcome::Ran(res)) => {
                             gp106_pmu_ls_ready = res.has_pmu && res.pmu_ls_ready;
                             stage1_wpr_owned = res.wpr1_locked;
                             // SAFETY: caller's live `GpuLease` keeps `pci` valid.
@@ -5141,7 +5154,19 @@ fn run_legacy_acr_and_fecs_init(
                             });
                             true
                         }
-                        Ok(None) => false,
+                        Ok(crate::gp106_acr_boot::Stage1Outcome::Skipped(reason)) => {
+                            let detail = if reason
+                                == crate::gp106_acr_boot::Stage1SkipReason::CarveConstraintsUnavailable
+                            {
+                                inp.stage1_carve_skip.map_or(0, |s| s as u16)
+                            } else {
+                                0
+                            };
+                            let note = crate::gp106_acr_boot::encode_stage1_skip_note(reason, detail);
+                            // SAFETY: caller's live `GpuLease` keeps `pci` valid.
+                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE1_SKIP, note) };
+                            false
+                        }
                         Err(err) => {
                             *stage1_allow_hw_unload = err.sec2_stopped;
                             *acr = Some(Err(err.errno));
@@ -5149,6 +5174,13 @@ fn run_legacy_acr_and_fecs_init(
                         }
                     }
                 } else {
+                    let detail = if inp.gp106_stage1_fw.is_none() { 1 } else { 2 };
+                    let note = crate::gp106_acr_boot::encode_stage1_skip_note(
+                        crate::gp106_acr_boot::Stage1SkipReason::NoStage1Input,
+                        detail,
+                    );
+                    // SAFETY: caller's live `GpuLease` keeps `pci` valid.
+                    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE1_SKIP, note) };
                     false
                 }
             } else {

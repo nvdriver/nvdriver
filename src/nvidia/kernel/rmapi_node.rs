@@ -12192,27 +12192,41 @@ fn collect_legacy_pmu_i2c_carve_constraints(
 /// preserves the retained-page policy (`SD-111`) while ensuring newly retired pages,
 /// scan failures, or conflicts update carve eligibility before WPR1 is uploaded.
 /// Fails closed (`false`) if facts or InfoROM PBL cannot be verified.
+/// Why [`stage1_vram_carve_constraints`] declined Stage 1 WPR1 carve eligibility.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub(crate) enum Stage1CarveSkip {
+    NullPci = 1,
+    UnknownGpuId = 2,
+    NodeUninit = 3,
+    InforomReadFailed = 4,
+    GpuFactsMissing = 5,
+    PblScanUnavailable = 6,
+    CollectFailed = 7,
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn stage1_vram_carve_constraints(
     pci: *mut core::ffi::c_void,
     retired_pages: &mut crate::kernel_vec::KernelVec<u64>,
     reserved_ranges: &mut crate::kernel_vec::KernelVec<nv_rs_core::gpu::pmu_i2c::ReservedRange>,
-) -> bool {
+) -> Result<(), Stage1CarveSkip> {
     // SAFETY: Caller holds the RM API lock (`ApiGuard`) with no register lock held,
     // and `pci` is live for the duration of this call; `RmapiNodeLockGuard` serializes
     // facts and retired-page ledger access and releases on every return path.
     unsafe {
         if pci.is_null() {
-            return false;
+            return Err(Stage1CarveSkip::NullPci);
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
-            return false;
+            return Err(Stage1CarveSkip::UnknownGpuId);
         }
         let node_guard = RmapiNodeLockGuard::acquire();
         if RMAPI_NODE_PTR.is_null() {
-            return false;
+            return Err(Stage1CarveSkip::NodeUninit);
         }
         let node = RMAPI_NODE_PTR;
         let try_rd = |off: u64| -> Option<u32> {
@@ -12229,29 +12243,43 @@ pub(crate) unsafe fn stage1_vram_carve_constraints(
         let Ok((node_guard, vbios_inforom_absent)) =
             read_legacy_inforom(node_guard, node, gpu_id, pci, inforom_seed, try_rd)
         else {
-            return false;
+            return Err(Stage1CarveSkip::InforomReadFailed);
         };
-        let scan_ok = if let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id) {
+        let scan_res = if let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id) {
             refresh_ecc_enabled(facts, pci);
             populate_live_inforom(gpu_id, pci, &mut facts.props);
             let ecc = facts.known_ecc_enabled();
             let flash = facts.has_flash_page_list();
             (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).vbios_inforom_absent =
                 vbios_inforom_absent;
-            apply_live_inforom_retired_pages(&mut *node, gpu_id, ecc, pci, flash).is_ok()
+            if apply_live_inforom_retired_pages(&mut *node, gpu_id, ecc, pci, flash).is_ok()
+                && (&*node).gpus.pbl_carve_verified(gpu_id)
+            {
+                Ok(())
+            } else {
+                Err(Stage1CarveSkip::PblScanUnavailable)
+            }
         } else {
-            false
+            Err(Stage1CarveSkip::GpuFactsMissing)
         };
-        let ok = scan_ok
-            && collect_gpu_vram_carve_constraints(
-                &*node,
-                gpu_id,
-                false,
-                retired_pages,
-                reserved_ranges,
-            );
+        let res = match scan_res {
+            Ok(()) => {
+                if collect_gpu_vram_carve_constraints(
+                    &*node,
+                    gpu_id,
+                    false,
+                    retired_pages,
+                    reserved_ranges,
+                ) {
+                    Ok(())
+                } else {
+                    Err(Stage1CarveSkip::CollectFailed)
+                }
+            }
+            Err(skip) => Err(skip),
+        };
         drop(node_guard);
-        ok
+        res
     }
 }
 
@@ -13084,46 +13112,46 @@ fn stage1_vram_carve_constraints_refreshes_pbl_on_reactivation() {
         fixture_mmio_set(0x0, probe_boot0);
         fixture_mmio_set(0x4, 0x0000_0000);
 
-        let run_stage1 = |image: &[u8]| -> (bool, std::vec::Vec<u64>) {
+        let run_stage1 = |image: &[u8]| -> (Result<(), Stage1CarveSkip>, std::vec::Vec<u64>) {
             fixture_prom_set(image.as_ptr(), image.len());
             let mut retired =
                 crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
             let mut reserved =
                 crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
-            let ok = stage1_vram_carve_constraints(pci, &mut retired.0, &mut reserved.0);
-            (ok, retired.0.as_slice().to_vec())
+            let res = stage1_vram_carve_constraints(pci, &mut retired.0, &mut reserved.0);
+            (res, retired.0.as_slice().to_vec())
         };
 
         // 1. Prior activation leaves a verified-empty PBL cached (`status == OK`, `count == 0`).
-        let (ok, retired) = run_stage1(&empty_pbl_rom);
-        assert!(ok);
+        let (res, retired) = run_stage1(&empty_pbl_rom);
+        assert_eq!(res, Ok(()));
         assert!(retired.is_empty());
         assert_eq!(node.gpus.pbl_status(gpu_id), nv_rs_abi::NvStatus::OK);
         assert!(node.gpus.pbl_carve_verified(gpu_id));
 
         // 2. Reactivation with an unmapped PROM must fail closed before WPR1 upload while
         //    preserving the `SD-111` retained `OK` status.
-        let (ok, _) = run_stage1(&unmapped_rom);
-        assert!(!ok);
+        let (res, _) = run_stage1(&unmapped_rom);
+        assert_eq!(res, Err(Stage1CarveSkip::PblScanUnavailable));
         assert_eq!(node.gpus.pbl_status(gpu_id), nv_rs_abi::NvStatus::OK);
         assert!(!node.gpus.pbl_carve_verified(gpu_id));
 
         // 3. Re-establish cached verified-empty PBL, then introduce a newly retired page on the
         //    next activation: Stage 1 must rescan and report the new retired page before upload.
-        let (ok, retired) = run_stage1(&empty_pbl_rom);
-        assert!(ok);
+        let (res, retired) = run_stage1(&empty_pbl_rom);
+        assert_eq!(res, Ok(()));
         assert!(retired.is_empty());
         assert!(node.gpus.pbl_carve_verified(gpu_id));
 
-        let (ok, retired) = run_stage1(&retired_a_rom);
-        assert!(ok);
+        let (res, retired) = run_stage1(&retired_a_rom);
+        assert_eq!(res, Ok(()));
         assert_eq!(retired, std::vec![0x0012_3400u64 << 12]);
         assert!(node.gpus.pbl_carve_verified(gpu_id));
 
         // 4. Conflicting retired-page list on a subsequent activation must revoke carve
         //    eligibility immediately while retaining the already-excluded page (`SD-111`).
-        let (ok, _) = run_stage1(&retired_b_rom);
-        assert!(!ok);
+        let (res, _) = run_stage1(&retired_b_rom);
+        assert_eq!(res, Err(Stage1CarveSkip::PblScanUnavailable));
         assert!(!node.gpus.pbl_carve_verified(gpu_id));
         assert!(
             node.classes
@@ -13134,8 +13162,8 @@ fn stage1_vram_carve_constraints_refreshes_pbl_on_reactivation() {
 
         // 5. Failed scan on a subsequent activation also stays fail-closed while keeping the
         //    retained page excluded, and a clean matching scan restores carve eligibility.
-        let (ok, _) = run_stage1(&unmapped_rom);
-        assert!(!ok);
+        let (res, _) = run_stage1(&unmapped_rom);
+        assert_eq!(res, Err(Stage1CarveSkip::PblScanUnavailable));
         assert!(!node.gpus.pbl_carve_verified(gpu_id));
         assert!(
             node.classes
@@ -13144,8 +13172,8 @@ fn stage1_vram_carve_constraints_refreshes_pbl_on_reactivation() {
                 .contains(&(gpu_id, 0x0012_3400u64 << 12))
         );
 
-        let (ok, retired) = run_stage1(&retired_a_rom);
-        assert!(ok);
+        let (res, retired) = run_stage1(&retired_a_rom);
+        assert_eq!(res, Ok(()));
         assert_eq!(retired, std::vec![0x0012_3400u64 << 12]);
         assert!(node.gpus.pbl_carve_verified(gpu_id));
 

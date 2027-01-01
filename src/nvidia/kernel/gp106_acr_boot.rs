@@ -297,6 +297,44 @@ impl Stage1FwErrors {
     }
 }
 
+/// Reason GP106 Stage 1 ACR declined and fell back cleanly to legacy HS ACR.
+/// Encoded into `NOTE_LEGACY_STAGE1_SKIP` (`0x4c47_0026`) via [`encode_stage1_skip_note`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub(crate) enum Stage1SkipReason {
+    /// `select_gp106_stage1_fw`: Stage 1 firmware bundle or VRAM size unavailable.
+    NoStage1Input = 1,
+    /// `stage1_vram_carve_constraints`: InfoROM PBL / reserved-range carve proof unavailable.
+    CarveConstraintsUnavailable = 2,
+    /// `run_stage1_acr`: standalone GP106 GR boot firmware (`fecs`/`gpccs`) missing.
+    MissingGrFirmware = 3,
+    /// `stage1_preflight_io`: WPR1 placement declined (VRAM window/alignment/carve).
+    PlacementDeclined = 4,
+    /// `stage1_preflight_io`: ACR loader (`gp106` pack or `ucode_load.bin`) missing.
+    MissingAcrLoader = 5,
+    /// `stage1_preflight_io`: ACR unloader (`ucode_unload.bin` or pack unload) missing.
+    MissingAcrUnloader = 6,
+    /// `stage1_preflight_io`: neither 4-client runtime pack nor standalone SEC2 fallback present.
+    MissingClients = 7,
+    /// `stage1_preflight_io`: client set / ACR loader combination unsupported (`stage1_firmware_ready`).
+    UnsupportedClientSet = 8,
+    /// `stage1_preflight_io`: WPR1 is already owned-locked and standalone `ucode_unload.bin` is missing.
+    OwnedLockedNeedsUnload = 9,
+}
+
+#[inline]
+pub(crate) const fn encode_stage1_skip_note(reason: Stage1SkipReason, detail: u16) -> u32 {
+    ((reason as u32) << 16) | (detail as u32)
+}
+
+/// Non-error outcome of [`run_stage1_acr`]: either Stage 1 ran or it declined cleanly
+/// with a diagnostic [`Stage1SkipReason`] so the caller can log it before legacy fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage1Outcome {
+    Ran(Stage1Result),
+    Skipped(Stage1SkipReason),
+}
+
 /// Outcome of Stage 1 GP106 ACR bring-up for `adapter_start` and Stage 2+.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // Stage 2 consumes `wpr_primary`, `alloc_bytes`, `has_pmu`, `sec2_ls_ready`.
@@ -802,13 +840,20 @@ fn check_vpr_scrub_prerequisite_io<R: RegisterIo>(
 }
 
 #[inline]
-fn fallback_or_scrub_err(need_scrub: bool) -> Result<Option<Stage1Preflight>, i32> {
-    if need_scrub { Err(-2) } else { Ok(None) }
+fn fallback_or_scrub_err(
+    need_scrub: bool,
+    reason: Stage1SkipReason,
+) -> Result<Result<Stage1Preflight, Stage1SkipReason>, i32> {
+    if need_scrub {
+        Err(-2)
+    } else {
+        Ok(Err(reason))
+    }
 }
 
 /// Validates VRAM placement, parsed PMU/SEC2 clients, ACR loader availability, and optional
 /// pre-WPR1 scrubber/unload prerequisites before performing any destructive hardware writes.
-/// On `Ok(Some(_))`, every field of `clients_out` has been initialized in place.
+/// On `Ok(Ok(_))`, every field of `clients_out` has been initialized in place.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
@@ -827,30 +872,35 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     recovery: crate::gpu::Gp104PmuI2cRecovery,
     ws: &mut Workspace,
     clients_out: &mut MaybeUninit<Stage1Clients<'a>>,
-) -> Result<Option<Stage1Preflight>, i32> {
+) -> Result<Result<Stage1Preflight, Stage1SkipReason>, i32> {
     // Propagate any non-`-ENOENT` standalone `ucode_unload.bin` acquisition error
     // before declining to legacy ACR (even when the runtime pack has no unloader).
     if !has_unload && fw_errs.unload != -2 {
         return Err(fw_errs.unload);
     }
-    // Check the VPR/WPR2 scrub prerequisite before ANY `Ok(None)` fallback return
+    // Check the VPR/WPR2 scrub prerequisite before ANY `Skipped` fallback return
     // (missing placement, ACR loader, unloader, or SEC2/PMU clients) so `adapter_start`
     // can never fall through to legacy HS ACR while VPR/WPR2 requires scrubbing.
     let need_scrub = check_vpr_scrub_prerequisite_io(io, has_scrubber, fw_errs.scrubber)?;
     let Some((wpr_primary, wpr_shadow)) =
         stage1_wpr_placement(vram_bytes, retired_pages, reserved_ranges)
     else {
-        return fallback_or_scrub_err(need_scrub);
+        let reason = if retired_pages.is_none() {
+            Stage1SkipReason::CarveConstraintsUnavailable
+        } else {
+            Stage1SkipReason::PlacementDeclined
+        };
+        return fallback_or_scrub_err(need_scrub, reason);
     };
     if acr_pack.is_none() && !has_ucode_load {
         return if fw_errs.ucode_load != -2 {
             Err(fw_errs.ucode_load)
         } else {
-            fallback_or_scrub_err(need_scrub)
+            fallback_or_scrub_err(need_scrub, Stage1SkipReason::MissingAcrLoader)
         };
     }
     if !has_unload && !has_pack_unload {
-        return fallback_or_scrub_err(need_scrub);
+        return fallback_or_scrub_err(need_scrub, Stage1SkipReason::MissingAcrUnloader);
     }
     let pmu_hwcfg = read_checked_u32_io(io, PMU_BASE + 0x108)?;
     let sec2_hwcfg = read_checked_u32_io(io, SEC2_BASE + 0x108)?;
@@ -865,27 +915,27 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     else {
         return match fw_errs.sec2_fallback {
             Some(err) => Err(err),
-            None => fallback_or_scrub_err(need_scrub),
+            None => fallback_or_scrub_err(need_scrub, Stage1SkipReason::MissingClients),
         };
     };
     if !stage1_firmware_ready(has_pmu, acr_pack.is_some(), has_ucode_load) {
         return if !has_ucode_load && fw_errs.ucode_load != -2 {
             Err(fw_errs.ucode_load)
         } else {
-            fallback_or_scrub_err(need_scrub)
+            fallback_or_scrub_err(need_scrub, Stage1SkipReason::UnsupportedClientSet)
         };
     }
     let need_unload = match check_wpr1_ownership_io(io, recovery)? {
         crate::gp104_pmu_i2c::ExistingWpr::Unlocked => false,
         crate::gp104_pmu_i2c::ExistingWpr::OwnedLocked => {
             if !has_unload {
-                return fallback_or_scrub_err(need_scrub);
+                return fallback_or_scrub_err(need_scrub, Stage1SkipReason::OwnedLockedNeedsUnload);
             }
             true
         }
         crate::gp104_pmu_i2c::ExistingWpr::ForeignLocked => unreachable!(),
     };
-    Ok(Some(Stage1Preflight {
+    Ok(Ok(Stage1Preflight {
         wpr_primary,
         wpr_shadow,
         need_scrub,
@@ -2577,8 +2627,8 @@ pub(crate) fn run_stage1_acr(
     flush_word: Option<u32>,
     retired_pages: Option<&[u64]>,
     reserved_ranges: &[ReservedRange],
-) -> Result<Option<Stage1Result>, Stage1Error> {
-    // Reject foreign-owned locked WPR1 before any `Ok(None)` fallback (including
+) -> Result<Stage1Outcome, Stage1Error> {
+    // Reject foreign-owned locked WPR1 before any `Skipped` fallback (including
     // incomplete GR firmware) so the caller never falls through to legacy ACR
     // writes against a foreign WPR1.
     let _ = check_wpr1_ownership_under_guard(guard).map_err(Stage1Error::stopped)?;
@@ -2594,7 +2644,7 @@ pub(crate) fn run_stage1_acr(
         return Err(Stage1Error::stopped(unload_err));
     }
     if !fw.has_boot_gr_fw() {
-        // Check VPR/WPR2 before returning `Ok(None)` so missing GR firmware cannot
+        // Check VPR/WPR2 before returning `Skipped` so missing GR firmware cannot
         // let `adapter_start` fall through to legacy HS ACR while scrubbing is required.
         let mut io = LockedIo { guard };
         let need_scrub = check_vpr_scrub_prerequisite_io(
@@ -2606,7 +2656,7 @@ pub(crate) fn run_stage1_acr(
         return if need_scrub {
             Err(Stage1Error::stopped(-2))
         } else {
-            Ok(None)
+            Ok(Stage1Outcome::Skipped(Stage1SkipReason::MissingGrFirmware))
         };
     }
     let legacy_pack = resolve_optional_pack(Some(legacy_fw)).map_err(Stage1Error::stopped)?;
@@ -2667,7 +2717,7 @@ pub(crate) fn run_stage1_acr(
         )
         .map_err(Stage1Error::stopped)?
     };
-    let Some(Stage1Preflight {
+    let Stage1Preflight {
         wpr_primary,
         wpr_shadow,
         need_scrub,
@@ -2675,11 +2725,11 @@ pub(crate) fn run_stage1_acr(
         has_pmu: _,
         pmu_hwcfg,
         sec2_hwcfg,
-    }) = preflight
-    else {
-        return Ok(None);
+    } = match preflight {
+        Ok(p) => p,
+        Err(reason) => return Ok(Stage1Outcome::Skipped(reason)),
     };
-    // SAFETY: `stage1_preflight_io` returned `Ok(Some(_))`, which initializes every
+    // SAFETY: `stage1_preflight_io` returned `Ok(Ok(_))`, which initializes every
     // field of `clients_uninit` in place; `clients_store` stays alive through composition.
     let clients = unsafe { clients_uninit.assume_init_ref() };
 
@@ -2803,7 +2853,7 @@ pub(crate) fn run_stage1_acr(
         attributes,
         has_pmu,
     ) {
-        Ok(res) => Ok(Some(res)),
+        Ok(res) => Ok(Stage1Outcome::Ran(res)),
         Err(err) => {
             if !guard.gp104_pmu_i2c_recovery().wpr_owned() {
                 guard.release_gp104_recovery_if_clean();
@@ -3933,16 +3983,18 @@ pub(crate) mod tests {
             }
         }
 
-        fn run(
+        fn run_outcome(
             &self,
             io: &mut MockIo,
             bufs: &mut TestStage1Bufs,
-        ) -> Result<Option<Stage1Preflight>, i32> {
+            retired_pages: Option<&[u64]>,
+            vram_bytes: u64,
+        ) -> Result<Result<Stage1Preflight, Stage1SkipReason>, i32> {
             let (ws, clients_uninit) = bufs.parts();
             stage1_preflight_io(
                 io,
-                0x1_8000_0000,
-                Some(&[]),
+                vram_bytes,
+                retired_pages,
                 &[],
                 self.runtime,
                 self.acr,
@@ -3956,6 +4008,15 @@ pub(crate) mod tests {
                 ws,
                 clients_uninit,
             )
+        }
+
+        fn run(
+            &self,
+            io: &mut MockIo,
+            bufs: &mut TestStage1Bufs,
+        ) -> Result<Option<Stage1Preflight>, i32> {
+            self.run_outcome(io, bufs, Some(&[]), 0x1_8000_0000)
+                .map(Result::ok)
         }
     }
 
@@ -3994,10 +4055,47 @@ pub(crate) mod tests {
         let mut no_retire = PreflightCase::base(sec2_fb);
         no_retire.has_unload = false;
         no_retire.errs = Stage1FwErrors::enoent();
-        for case in [&no_load, &no_retire] {
+        {
             let mut io = MockIo::new(&[]);
-            assert_eq!(case.run(&mut io, &mut bufs), Ok(None));
+            assert_eq!(
+                no_load.run_outcome(&mut io, &mut bufs, None, 0x1_8000_0000),
+                Ok(Err(Stage1SkipReason::CarveConstraintsUnavailable))
+            );
             assert!(only_selector_writes(&io));
+
+            let mut io = MockIo::new(&[]);
+            assert_eq!(
+                no_load.run_outcome(&mut io, &mut bufs, Some(&[]), 0x0010_0000),
+                Ok(Err(Stage1SkipReason::PlacementDeclined))
+            );
+            assert!(only_selector_writes(&io));
+
+            let mut io = MockIo::new(&[]);
+            assert_eq!(
+                no_load.run_outcome(&mut io, &mut bufs, Some(&[]), 0x1_8000_0000),
+                Ok(Err(Stage1SkipReason::MissingAcrLoader))
+            );
+            assert!(only_selector_writes(&io));
+
+            let mut io = MockIo::new(&[]);
+            assert_eq!(
+                no_retire.run_outcome(&mut io, &mut bufs, Some(&[]), 0x1_8000_0000),
+                Ok(Err(Stage1SkipReason::MissingAcrUnloader))
+            );
+            assert!(only_selector_writes(&io));
+
+            let no_clients = PreflightCase::base(None);
+            let mut io = MockIo::new(&HWCFG_OK);
+            assert_eq!(
+                no_clients.run_outcome(&mut io, &mut bufs, Some(&[]), 0x1_8000_0000),
+                Ok(Err(Stage1SkipReason::MissingClients))
+            );
+            assert!(only_selector_writes(&io));
+
+            assert_eq!(
+                encode_stage1_skip_note(Stage1SkipReason::CarveConstraintsUnavailable, 6),
+                0x0002_0006
+            );
         }
 
         // Missing `ucode_unload.bin` (`-ENOENT`) with 580 pack unload available and unlocked WPR1: permitted.

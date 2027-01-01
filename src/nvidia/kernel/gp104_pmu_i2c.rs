@@ -5550,7 +5550,9 @@ mod tests {
                             Some(&[]),
                             &[],
                         ),
-                        Ok(None)
+                        Ok(crate::gp106_acr_boot::Stage1Outcome::Skipped(
+                            crate::gp106_acr_boot::Stage1SkipReason::MissingGrFirmware,
+                        ))
                     ));
                     assert!(guard.gp104_pmu_i2c_recovery().is_clean());
                 }
