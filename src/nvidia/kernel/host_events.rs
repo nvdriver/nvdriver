@@ -787,20 +787,6 @@ fn entry(chip: &'static Chip, pci: *mut c_void, gpu: u32) -> Option<&'static mut
     Some(e)
 }
 
-/// Whether the events of the GPU at `pci` are bound alone on its cold IRQ owner ([`alone`]): no
-/// stall callback services PFIFO there, so the poll must report what the stall service would.
-pub(crate) fn binds_alone(pci: *mut c_void) -> bool {
-    if pci.is_null() {
-        return false;
-    }
-    let _lock = EventsLock::acquire();
-    ENTRIES.0.iter().any(|cell| {
-        // SAFETY: `EventsLock` serializes bind, close and reuse of the entries.
-        let e = unsafe { &*cell.get() };
-        e.pci.load(Ordering::Acquire) == pci && e.p4.is_none() && e.inner.is_none() && !e.owner.is_null()
-    })
-}
-
 /// Reserves a fresh slot for GP104 without probing the V100 PTOP register table.
 /// Caller holds `EventsLock`.
 fn p4_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut HostEvents> {
