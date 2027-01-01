@@ -1970,13 +1970,30 @@ impl ReplayableFaultRing {
         // the drain's cancel goes out: `REPLAY_CANCEL_GLOBAL` names no fault and would end their
         // accesses without their identities queued, even though the recovery queue has room.
         if drain_cancel {
-            let (extra_raw, extra_coalesced) = self.carry_unread_refaults(
-                io,
-                ring,
-                scratch,
-                &mut cancelled,
-                &mut first_cancelled,
-            )?;
+            let drained =
+                self.carry_unread_refaults(io, ring, scratch, &mut cancelled, &mut first_cancelled);
+            let (extra_raw, extra_coalesced) = match drained {
+                Ok(pair) => pair,
+                // A refetch that fails part way through the drain leaves its partial progress in
+                // the ring state — the fatal packets it consumed are queued and counted by
+                // `queue_fatal`, the refaults it read are held by the carry — while this pass's
+                // `cancelled` count and `first_cancelled` identity go with the error. Record the
+                // cancel's obligation, its count and its first identity before propagating, as
+                // the success path below does: the retry's `flush_pending_replays` re-checks the
+                // carry, hands the held identities to the recovery queue and issues
+                // `REPLAY_CANCEL_GLOBAL` exactly once. Without this the drain's cancels are
+                // never delivered and the carried identities wait for a pass that owes no cancel.
+                Err(err) => {
+                    self.pending_cancel_global = true;
+                    self.pending_cancel_count = self.pending_cancel_count.max(u32::from(
+                        self.cancelled_len.saturating_sub(self.cancelled_ready_len),
+                    ));
+                    if self.pending_first_cancelled.is_none() {
+                        self.pending_first_cancelled = first_cancelled;
+                    }
+                    return Err(err);
+                }
+            };
             raw_fetched = raw_fetched.saturating_add(extra_raw);
             coalesced_count = coalesced_count.saturating_add(extra_coalesced);
         }
@@ -2907,6 +2924,152 @@ mod tests {
         }
         // The count is the whole queue the cancel delivers: the fatal one plus the 15 carried.
         assert_eq!(out.cancelled, 16);
+    }
+
+    /// A drain whose bounded refetch is interrupted still owes its cancel (CodeRabbit comment
+    /// 5115911041). The carry holds 15 confirmed `NoRange` identities and the confirming batch
+    /// confirms one of them again, so the drain cancels; its first refetch consumes the fatal
+    /// packet and the GET sync that follows it fails over BAR0. The fatal identity is already
+    /// queued and counted, but the pass's `cancelled` count and `first_cancelled` are locals, and
+    /// a bare `?` would drop them with the error — leaving a drain whose cancels are never
+    /// delivered and a carry no later pass owes a cancel for. The obligation, the count and the
+    /// first identity must be recorded before the error leaves, so the retry completes the
+    /// cancellation once and hands every held identity to recovery.
+    #[test]
+    fn a_drain_a_fetch_interrupts_still_owes_its_cancel_on_the_next_pass() {
+        /// [`RefaultGpu`] whose GET sync to slot `fail_get_at` fails over BAR0.
+        struct InterruptedDrainGpu {
+            inner: RefaultGpu,
+            fail_get_at: u32,
+        }
+
+        impl RegisterIo for InterruptedDrainGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == FAULT_BUFFER_GET && (value & PTR_MASK) == self.fail_get_at {
+                    // The MMU reports the ring overflowed while the driver could not sync GET.
+                    self.inner.inner.put |= PUT_OVERFLOW;
+                    return Err(NvStatus(0x65));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let mapped = make_pkt(0x3_fbfd_c000, 0x7000_0000, 2, 0, true);
+        let fatal = make_pkt(0x3_fbfd_8000, 0x7f00_0000_0000, 3, 0, true);
+        // The 15 confirmed `NoRange` identities the carry holds when the drain fires, `bad`'s among
+        // them: the confirming batch confirms `bad` again and the carry grows nothing.
+        let mut carried: Vec<(u64, u64)> = std::vec![(0x3_fbfd_4000, 0xdead_beef_0000)];
+        carried.extend((0..14_u32).map(|i| {
+            (
+                0x4000 + u64::from(i) * 0x1000,
+                0x7f10_0000_0000 + u64::from(i) * 0x1000,
+            )
+        }));
+        let mut gpu = InterruptedDrainGpu {
+            inner: RefaultGpu {
+                inner: MockGpu::new(),
+                // The replay uncovers the carried identity, the mapped page and the fatal packet.
+                refaults: 0,
+                refaults_each: 3,
+                put_mod: 8,
+                info: 0,
+                lost_on_replay: 0,
+            },
+            // The GET sync after the drain's refetch fails.
+            fail_get_at: 5,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        for &(inst, va) in &carried {
+            let mut fault = CoalescedFault::empty();
+            fault.inst_ptr = inst;
+            fault.page_va = va;
+            assert!(ring_state.carry_cancelled(&fault));
+        }
+        assert_eq!(usize::from(ring_state.carried_len), 15);
+        let mut buf = [[0u32; 8]; 8];
+        buf[..5].copy_from_slice(&[bad, mapped, bad, mapped, fatal]);
+        gpu.inner.inner.put = 2;
+        gpu.inner.inner.writes.clear();
+        // Capacity two: the confirming fetch reads two packets, and the drain's refetch, bounded by
+        // the carry's one free slot, reads one.
+        let mut scratch = [CoalescedFault::empty(); 2];
+        let mut mapper = OneLivePage;
+
+        // The drain's refetch consumes the fatal packet, then the interrupted GET sync leaves the
+        // drain with the fatal identity queued and nothing to cancel it with.
+        assert_eq!(
+            ring_state.service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper),
+            Err(NvStatus(0x65))
+        );
+        assert!(
+            ring_state.pending_cancel_global,
+            "the interrupted drain lost its cancel obligation"
+        );
+        assert_eq!(
+            ring_state.pending_cancel_count, 1,
+            "the interrupted drain lost the count of the cancels it queued"
+        );
+        assert_eq!(
+            ring_state
+                .pending_first_cancelled
+                .map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x3_fbfd_8000, 0x7f00_0000_0000))
+        );
+        // The fatal identity the drain's refetch consumed is already in the recovery queue, waiting
+        // on the cancel that has not gone out.
+        let queued = CoalescedFault::from_packet(&FaultPacket::decode(&fatal));
+        assert!(
+            ring_state.contains_cancelled(&queued, usize::from(ring_state.cancelled_len)),
+            "the fatal identity the interrupted drain consumed was not queued"
+        );
+
+        // The retry completes the cancellation: one `REPLAY_CANCEL_GLOBAL`, no second one, and the
+        // fatal identity plus the 15 carried identities reach RC recovery.
+        gpu.fail_get_at = u32::MAX;
+        let out = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(
+            gpu.inner
+                .inner
+                .writes
+                .iter()
+                .filter(|&&write| write == CANCEL_GLOBAL)
+                .count(),
+            1,
+            "the retained cancel was not issued exactly once"
+        );
+        assert_eq!(ring_state.total_cancels, 1);
+        assert!(!ring_state.pending_cancel_global);
+        assert_eq!(out.cancelled, 16);
+        let mut recovered: Vec<(u64, u64)> = out
+            .first_cancelled
+            .map(|f| std::vec![(f.inst_ptr, f.page_va)])
+            .unwrap_or_default();
+        while let Some(summary) = ring_state.take_ready_cancelled(true) {
+            let fault = summary.first_cancelled.unwrap();
+            recovered.push((fault.inst_ptr, fault.page_va));
+        }
+        assert_eq!(
+            recovered.len(),
+            16,
+            "the drain's cancel did not make every identity ready: {recovered:?}"
+        );
+        assert!(
+            recovered.contains(&(0x3_fbfd_8000, 0x7f00_0000_0000)),
+            "the fatal identity the interrupted drain consumed never reached recovery"
+        );
+        for &(inst, va) in &carried {
+            assert!(
+                recovered.contains(&(inst, va)),
+                "the carried identity ({inst:#x}, {va:#x}) was stranded in the carry"
+            );
+        }
     }
 
     /// Capacity one: the confirming fetch reads the first of two range-less accesses. The second is still unread, so
