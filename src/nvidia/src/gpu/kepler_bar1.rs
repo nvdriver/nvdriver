@@ -376,7 +376,7 @@ pub fn run_kepler_bar1_selftest(
     // Always restore BAR1_BLOCK, BAR0_WINDOW, and invalidate TLB on exit, and
     // record any restore failure so `passed()` stays false.
     let bar1_restored = bar0_wr(NV_PBUS_BAR1_BLOCK, saved_bar1_block)
-        && bar0_rd(NV_PBUS_BAR1_BLOCK).is_some_and(bar0_value_valid);
+        && bar0_rd(NV_PBUS_BAR1_BLOCK) == Some(saved_bar1_block);
     if bar1_restored && bar0_rd(NV_PBUS_BIND_STATUS).is_some_and(bar0_value_valid) {
         for _ in 0..10_000 {
             match bar0_rd(NV_PBUS_BIND_STATUS) {
@@ -959,5 +959,39 @@ mod tests {
         assert!(res.restore_failed);
         assert!(!res.passed());
         assert_ne!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
+    }
+
+    #[test]
+    fn selftest_fails_when_bar1_block_restore_readback_mismatches() {
+        let regs = gk104_regs();
+        let vram = core::cell::RefCell::new(BTreeMap::<u64, u32>::new());
+        let data_phys = ((64u64 << 20) - 64 * 1024) + 0x7000;
+        let res = run_kepler_bar1_selftest(
+            64u64 << 20,
+            64 * 1024,
+            |r| regs.borrow().get(&r).copied(),
+            |r, v| {
+                if r == NV_PBUS_BAR1_BLOCK && v == 0x8000_0055 {
+                    // Simulate a lost restore: claim acceptance, keep the bound block.
+                    return true;
+                }
+                if r == NV_UFLUSH_FB_FLUSH {
+                    regs.borrow_mut().insert(r, 0);
+                } else {
+                    regs.borrow_mut().insert(r, v);
+                }
+                true
+            },
+            |off| vram.borrow().get(&(data_phys + off)).copied(),
+            |off, v| {
+                vram.borrow_mut().insert(data_phys + off, v);
+                true
+            },
+        )
+        .expect("selftest completes");
+
+        assert!(res.restore_failed);
+        assert!(!res.passed());
+        assert_ne!(regs.borrow()[&NV_PBUS_BAR1_BLOCK], 0x8000_0055);
     }
 }
