@@ -900,11 +900,14 @@ Existing entries keep their original numbers.
     With ECC off, or an unreadable register, the start logs "DRAM ECC is off" and refuses every target above the
     factory clock until a bring-up with ECC on; lowering still works. The FBPA SEC/DED counters are sampled before the
     raise and every second after it: a new single-bit error steps one rung down the ladder 82, 78, 74, 70, 67, 65, and a
-    double-bit error or an ECC Xid goes straight to the factory clock and keeps it there for the rest of the load.
+    double-bit error or an ECC Xid goes straight to the factory clock and keeps it there for the rest of the load
+    unless a new explicit sysfs write asks again.
   - Unload: the teardown writes back the factory coefficient and reads it back. If that fails, the coefficient is kept
     on the GPU object, and the next start on the same object restores it before anything else. A clock found above
     877.5 MHz at a start (a raise that an earlier load could not undo before its module went) is not taken as the
-    factory clock: the teardown and `v100_hbm_ndiv=0` go to 877.5 MHz. Only a V100S PCIe (`0x1df6`) keeps 1107 MHz.
+    factory clock: the teardown and `v100_hbm_ndiv=0` go to 877.5 MHz, and the start takes a backoff slot for that
+    restore even when nothing was requested, so this is the one case where the default writes the PLL (once, at
+    unload). Only a V100S PCIe (`0x1df6`) keeps 1107 MHz.
   - A sysfs write after load is applied on the first 1 s tick with no GPU work: zero GR and FB busy counters and no
     channel control or new RM object since the last tick. Only a step down after an ECC error quiesces the engines
     itself (SD-192). A raise never does: the runlist pause does not hold off BAR1 accesses, and in the SD-192 run 48

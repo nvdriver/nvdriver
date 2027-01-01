@@ -5764,7 +5764,10 @@ pub(crate) mod tests {
             session.set_backoff_device_id(device_id);
             assert_eq!(session.baseline.map(HbmCoeff::ndiv), Some(expected));
             assert!(session.restore(&mut io, |_| {}));
-            assert_eq!(survey_gv100_hbm(&mut io).map(HbmCoeff::ndiv), Some(expected));
+            assert_eq!(
+                survey_gv100_hbm(&mut io).map(HbmCoeff::ndiv),
+                Some(expected)
+            );
             assert_eq!(session.current_khz, u32::from(expected) * 13_500);
         }
         let mut io = MockGv100::new(82);
@@ -5794,7 +5797,9 @@ pub(crate) mod tests {
         for ndiv in [82, 67, 0] {
             assert!(!deferred.record_user_write(ndiv, &mut session), "{ndiv}");
             deferred.record_user_request(ndiv, &mut session);
-            assert!(deferred.poll_and_apply(&mut session, &mut io, true, |_| {}).is_none());
+            assert!(deferred
+                .poll_and_apply(&mut session, &mut io, true, |_| {})
+                .is_none());
             assert!(session.on_user_write(&mut io, ndiv, |_| {}).is_none());
         }
         assert_eq!((io.writes, session.current_khz), (0, 877_500));
@@ -5806,8 +5811,14 @@ pub(crate) mod tests {
             session.set_backoff_device_id(Some(0x1db4));
             session.refuse_raises_without_ecc();
             let st = session.on_user_write(&mut io, ndiv, |_| {});
-            assert!(matches!(st, Some(HbmUnlockStatus::Unlocked { .. })), "{ndiv}");
-            assert_eq!(survey_gv100_hbm(&mut io).map(HbmCoeff::ndiv), Some(STOCK_V100_NDIV));
+            assert!(
+                matches!(st, Some(HbmUnlockStatus::Unlocked { .. })),
+                "{ndiv}"
+            );
+            assert_eq!(
+                survey_gv100_hbm(&mut io).map(HbmCoeff::ndiv),
+                Some(STOCK_V100_NDIV)
+            );
         }
 
         // An outcome that is not "nothing asked for" is reported as it is.
