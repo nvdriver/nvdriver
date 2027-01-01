@@ -2226,7 +2226,7 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** Guess: its pushes end with a semaphore, so it can wait for the replay itself.
 - **Suspect it when:** a bad managed-memory access hangs its channel and never gets Xid 31, or a healthy channel gets
   Xid 31 for a page whose range is still live, or a fault burst leaves more range-less accesses waiting than the 16-slot
-  recovery queue has free and the accesses past the free slots are reported missing instead of reaching recovery, or a
+  recovery queue has free and the accesses past the free slots do not reach RC recovery through the fault queue, or a
   batch with a fatal fault and a few range-less ones (fewer than 17) ends a range-less access without Xid 31 because
   its refault was still unread in the ring when the fatal fault's global cancel went out.
 - **Code:** `src/nvidia/src/uvm/replayable_faults.rs` (`flush_and_refetch`, comment `stock divergence SD-4964`).
