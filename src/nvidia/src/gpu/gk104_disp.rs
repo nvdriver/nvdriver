@@ -151,16 +151,17 @@ pub fn aux_hpd_plugged(io: &mut impl RegisterIo, port: u8) -> Result<bool, NvSta
     Ok((stat & GK104_AUX_STAT_HPD_PLUGGED) != 0)
 }
 
-/// Read attempts for the release path. A transient read fault must not leave
-/// ownership bits set, because the next acquire would then see the channel busy.
-const GK104_AUX_RELEASE_ATTEMPTS: usize = 3;
+/// Bounded retries when reading `AUX_CTL` during ownership cleanup.
+const GK104_AUX_RELEASE_READ_RETRIES: usize = 3;
 
-/// Releases AUX channel ownership request and transaction-start bits. The read
-/// is retried up to [`GK104_AUX_RELEASE_ATTEMPTS`] times; the last read error is
-/// returned only when every attempt fails.
+/// Releases AUX channel ownership request and transaction-start bits.
+///
+/// Retries transient failed control-register reads up to
+/// `GK104_AUX_RELEASE_READ_RETRIES` times so a single hiccup does not leave
+/// `OWN_REQUEST` asserted and block subsequent transfers.
 fn aux_release(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
-    let mut failures = 0usize;
-    loop {
+    let mut last_err = BUSY_RETRY;
+    for _ in 0..=GK104_AUX_RELEASE_READ_RETRIES {
         match read32_checked(io, b + GK104_AUX_CTL) {
             Ok(ctl) => {
                 return io.write32(
@@ -168,14 +169,10 @@ fn aux_release(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
                     ctl & !(GK104_AUX_CTL_OWN_MASK | GK104_AUX_CTL_TRANSACTREQ),
                 );
             }
-            Err(err) => {
-                failures += 1;
-                if failures == GK104_AUX_RELEASE_ATTEMPTS {
-                    return Err(err);
-                }
-            }
+            Err(err) => last_err = err,
         }
     }
+    Err(last_err)
 }
 
 /// Takes the AUX channel from hardware/firmware (`nouveau` `g94_i2c_aux_init`).
@@ -925,8 +922,8 @@ mod tests {
         ctl_read: u32,
         ctl_reads: usize,
         fail_ctl_read_at: Option<usize>,
-        /// How many consecutive `AUX_CTL` reads fail, starting at `fail_ctl_read_at`.
-        fail_ctl_read_count: usize,
+        /// Number of consecutive `AUX_CTL` reads to fail starting at `fail_ctl_read_at`.
+        fail_ctl_read_len: usize,
         /// Number of `AUX_CTL` reads after `OWN_REQUEST` before `OWN_REPLY` appears.
         grant_delay_reads: usize,
         grant_pending: usize,
@@ -965,7 +962,7 @@ mod tests {
                 ctl_read: 0,
                 ctl_reads: 0,
                 fail_ctl_read_at: None,
-                fail_ctl_read_count: 1,
+                fail_ctl_read_len: 1,
                 grant_delay_reads: 0,
                 grant_pending: 0,
                 withhold_grant: false,
@@ -996,9 +993,9 @@ mod tests {
                 x if x == b + GK104_AUX_HYBRID_SPARE => Ok(self.spare),
                 x if x == b + GK104_AUX_CTL => {
                     self.ctl_reads += 1;
-                    if let Some(first) = self.fail_ctl_read_at {
-                        if self.ctl_reads >= first
-                            && self.ctl_reads < first + self.fail_ctl_read_count
+                    if let Some(start) = self.fail_ctl_read_at {
+                        if (start..start.saturating_add(self.fail_ctl_read_len))
+                            .contains(&self.ctl_reads)
                         {
                             return Err(NvStatus(0x59));
                         }
@@ -1006,7 +1003,7 @@ mod tests {
                     if self.grant_pending > 0 {
                         self.grant_pending -= 1;
                         if self.grant_pending == 0 {
-                            self.ctl_read = GK104_AUX_CTL_OWN_REPLY;
+                            self.ctl_read = GK104_AUX_CTL_OWN_REQUEST | GK104_AUX_CTL_OWN_REPLY;
                         }
                     }
                     Ok(self.ctl_read)
@@ -1068,7 +1065,7 @@ mod tests {
                         self.ctl_read = GK104_AUX_CTL_OWN_REQUEST;
                         self.grant_pending = self.grant_delay_reads;
                     } else {
-                        self.ctl_read = GK104_AUX_CTL_OWN_REPLY;
+                        self.ctl_read = GK104_AUX_CTL_OWN_REQUEST | GK104_AUX_CTL_OWN_REPLY;
                     }
                 }
                 if (value & GK104_AUX_CTL_TRANSACTREQ) != 0 {
@@ -1249,25 +1246,6 @@ mod tests {
     }
 
     #[test]
-    fn aux_release_retries_a_transient_cleanup_read_fault() {
-        let mut regs = MockGk104Aux::new([0u8; 256]);
-        let mut buf = [0u8; 4];
-        // Reads 1..=4 are idle check, acquire poll, request CTL read and the
-        // TRANSACTREQ poll. Read 5 is the first release read and fails once.
-        regs.fail_ctl_read_at = Some(5);
-        assert!(aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf).is_ok());
-        // The retried release still clears ownership and TRANSACTREQ.
-        assert_eq!(
-            regs.last_ctl_write & (GK104_AUX_CTL_OWN_MASK | GK104_AUX_CTL_TRANSACTREQ),
-            0
-        );
-
-        // The next transfer acquires and completes normally.
-        assert!(aux_xfer(&mut regs, 1, DP_AUX_CMD_NATIVE_READ, 0, &[], &mut buf).is_ok());
-        assert_eq!(regs.last_ctl_write & GK104_AUX_CTL_OWN_MASK, 0);
-    }
-
-    #[test]
     fn kepler_aux_handles_short_reads_defer_delays_and_edid_errors() {
         let edid = make_test_edid(true);
         let mut regs = MockGk104Aux::new(edid);
@@ -1361,20 +1339,23 @@ mod tests {
         assert!(regs.last_address_only);
         assert_eq!(untouched, [0x5a; 256]);
 
-        // Opening MOT write ACKed whose release fails on every bounded retry still sends
-        // address-only I2C STOP (re-acquiring the idle channel first, then releasing it)
-        // and preserves the error.
+        // Opening MOT write ACKed whose release fails persistently (exhausting retries)
+        // refuses to blind-write AUX_CTL, preserves the release error, leaves `out`
+        // untouched, and does not steal the channel back for STOP while OWN_REQUEST
+        // remains asserted.
         let mut regs = MockGk104Aux::new(edid);
         regs.fail_ctl_read_at = Some(5);
-        regs.fail_ctl_read_count = GK104_AUX_RELEASE_ATTEMPTS;
+        regs.fail_ctl_read_len = 1 + GK104_AUX_RELEASE_READ_RETRIES;
         let mut untouched = [0x5a; 256];
         assert_eq!(
             aux_read_edid(&mut regs, 1, &mut untouched, |_| {}),
             Err(NvStatus(0x59))
         );
-        assert_eq!(regs.last_cmd, DP_AUX_CMD_I2C_READ);
-        assert!(regs.last_address_only);
-        assert_eq!(regs.last_ctl_write & GK104_AUX_CTL_OWN_MASK, 0);
+        assert_eq!(regs.stop_attempts, 0);
+        assert_eq!(
+            regs.ctl_read & GK104_AUX_CTL_IDLE_MASK,
+            GK104_AUX_CTL_OWN_REQUEST | GK104_AUX_CTL_OWN_REPLY
+        );
         assert_eq!(untouched, [0x5a; 256]);
 
         // All-zero extension block (tag 0x00, checksum 0), unknown extension tag
@@ -1506,5 +1487,29 @@ mod tests {
         assert_eq!(regs.ctl_writes, 0);
         assert_eq!(regs.ctl_attempts, 0);
         assert_eq!(untouched, [0x5a; 256]);
+    }
+
+    #[test]
+    fn aux_release_retries_transient_ctl_read_failure_and_unblocks_next_transfer() {
+        let mut regs = MockGk104Aux::new(make_test_edid(false));
+        let mut buf = [0u8; 4];
+        // Normal DPCD read reads CTL: (1) idle check, (2) grant poll, (3) RMW before
+        // TRANSACTREQ, (4) done poll, (5) release.
+        regs.fail_ctl_read_at = Some(5);
+        assert_eq!(aux_dpcd_read(&mut regs, 1, 0x0, &mut buf, |_| {}), Ok(4));
+        assert_eq!(regs.ctl_reads, 6);
+        assert_eq!(regs.ctl_read & GK104_AUX_CTL_OWN_MASK, 0);
+        // Subsequent transfer must not hit BUSY_RETRY.
+        regs.fail_ctl_read_at = None;
+        assert_eq!(aux_dpcd_read(&mut regs, 1, 0x0, &mut buf, |_| {}), Ok(4));
+
+        // Transfer error wins over exhausted release read retries.
+        let mut regs = MockGk104Aux::new(make_test_edid(false));
+        regs.fail_ctl_read_at = Some(4);
+        regs.fail_ctl_read_len = 1 + GK104_AUX_RELEASE_READ_RETRIES;
+        assert_eq!(
+            aux_dpcd_read(&mut regs, 1, 0x0, &mut buf, |_| {}),
+            Err(NvStatus(0x59))
+        );
     }
 }
