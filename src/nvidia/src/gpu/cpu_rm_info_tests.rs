@@ -283,6 +283,10 @@ fn gp100_and_gp104_read_the_pcfg_mirror() {
         ((0x120, 4), false),
         ((0x140, 0), false),
     ] {
-        assert_eq!(LinkCaps::reads_pcfg_mirror(arch.0, arch.1), expected, "{arch:x?}");
+        assert_eq!(
+            LinkCaps::reads_pcfg_mirror(arch.0, arch.1),
+            expected,
+            "{arch:x?}"
+        );
     }
 }
