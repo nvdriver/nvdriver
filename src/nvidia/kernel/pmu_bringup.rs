@@ -4768,12 +4768,12 @@ fn run_runtime_engines(
                                             if pending_descent {
                                                 eff_max = eff_max.min(new_gpc);
                                             }
+                                            // SD-5479: this tick writes without `cap_on_rail`.
+                                            eff_max = eff_max.min(p0_state.gpc_limit);
                                             // A failed power read while idle lowered only this cap.
                                             eff_max = eff_max.min(
                                                 tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                             );
-                                            // SD-5479: this tick writes without `cap_on_rail`.
-                                            eff_max = eff_max.min(p0_state.gpc_limit);
                                             st.max_gpc_ndiv = eff_max;
                                             st.fabric_cap = nv_rs_core::gpu::gv100_p0_boost::fallback_fabric_cap(
                                                 tick_aux.wake_fallback_cap,
