@@ -55,14 +55,18 @@ pub enum Eng {
 }
 
 impl Eng {
-    /// Indexed engines with a live topology check for R580 GET_ENGINE_CLASSLIST.
+    /// Indexed engines with a live topology check for GET_ENGINE_CLASSLIST.
     /// GR0 and SW have unconditional rows. Other engine queries keep their fallback.
-    pub fn r580_class_query_instance(self) -> Option<u32> {
+    pub fn class_query_instance(self) -> Option<u32> {
         match self {
-            Self::Ce(t) | Self::Nvdec(t) | Self::Nvenc(t) | Self::Nvjpeg(t) | Self::Ofa(t) => {
-                Some(t)
-            }
+            Self::Gr(t) if t != GR0 => Some(t),
+            Self::Ce(t)
+            | Self::Nvdec(t)
+            | Self::Nvenc(t)
+            | Self::Nvjpeg(t)
+            | Self::Ofa(t) => Some(t),
             Self::Sec2 => Some(SEC2),
+            Self::Reported(ReportedEngine::Fifo(t) | ReportedEngine::Caps(t)) => Some(t),
             _ => None,
         }
     }

@@ -4838,32 +4838,48 @@ impl GpuFacts {
             || !matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140)
             || self.has_virtual_heads()
     }
-    /// R580 keeps GR0 and SW on AD10x. Indexed CE and media rows additionally
-    /// require the live FIFO and capability reports of the target GPU.
-    fn ada_engine_classes(
+    /// GSP-RM CPU-RM `GET_ENGINE_CLASSLIST` (`0x20800124`) backed by the chip's class database:
+    /// R580 on AD10x (`ad10x_db_580`), or the active GMC profile (`local_class_db`, covering
+    /// admitted TU10x/TU11x, AD10x, and GB20x chips). GR0 and SW are kept unconditionally;
+    /// indexed engines additionally require live FIFO/capability confirmation from `live`.
+    fn gsp_engine_classes(
         &self,
         gpu: u32,
         live: &mut dyn Engine,
         engine: u32,
     ) -> Option<impl Iterator<Item = (u32, u32)> + use<>> {
-        use crate::gpu::class_list_gmc::{ad10x_db_580, Eng};
+        use crate::gpu::class_list_gmc::{ad10x_db_580, local_class_db, Eng};
         use crate::rmapi::abi::{self, Abi};
-        let [0x190, implementation, _] = self.arch() else {
-            return None;
-        };
-        if self.props.is_virtual || abi::current() != Abi::R580 {
+        if self.props.is_virtual {
             return None;
         }
-        let db = ad10x_db_580(implementation)?;
+        let [architecture, implementation, _] = self.arch();
+        let active_abi = abi::current();
+        let db = match active_abi {
+            Abi::R580 => {
+                if architecture != 0x190 {
+                    return None;
+                }
+                ad10x_db_580(implementation)?
+            }
+            Abi::Gmc => local_class_db(crate::profile::current(), architecture, implementation)?,
+        };
         let descriptor = kernel_ce::engine_descriptor(engine)?;
-        let selected = match engine {
+        // COMP_DECOMP_COPY0..19 (0x40..=0x53) alias COPY0..9 (0x09..=0x12) and COPY10..19 (0x34..=0x3d).
+        let canonical = match engine {
+            0x40..=0x49 => 0x09 + (engine - 0x40),
+            0x4a..=0x53 => 0x34 + (engine - 0x4a),
+            _ => engine,
+        };
+        let selected = match canonical {
             channel::ENGINE_GR0 => Eng::Gr(channel::ENGINE_GR0),
             0x22 => Eng::Sw,
             _ => {
                 let &(_, row) = db
                     .iter()
-                    .find(|(_, tag)| tag.r580_class_query_instance() == Some(engine))?;
-                live.r580_class_engine_kept(gpu, row).then_some(row)?
+                    .find(|(_, tag)| tag.class_query_instance() == Some(canonical))?;
+                live.gsp_class_engine_kept(gpu, active_abi, row)
+                    .then_some(row)?
             }
         };
         Some(
@@ -22231,11 +22247,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 super::l2_layout::fs_info(gpu.is_gv100(), gpu.l2_layout.as_ref(), params)
             }
-            // R580 subdeviceCtrlCmdGpuGetEngineClasslist_IMPL calls gpuGetClassList for
+            // subdeviceCtrlCmdGpuGetEngineClasslist_IMPL calls gpuGetClassList for
             // one descriptor. Use the CPU-RM database and the already staged nested buffer.
             ctrl_ext3::CMD_GPU_0124
                 if let Some(records) =
-                    gpu.ada_engine_classes(entry.gpu_id, self.engine, get(params, 0)) =>
+                    gpu.gsp_engine_classes(entry.gpu_id, self.engine, get(params, 0)) =>
             {
                 let list = (quad(params, 8) != 0).then_some(&mut *self.nested);
                 match class_db::write_class_list(records, get(params, 4), list) {
@@ -22250,7 +22266,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext3::CMD_GPU_0124
                 if gpu.arch()[0] < 0x160
                     || gpu.tu102_class_engine(get(params, 0), |row| {
-                        self.engine.r580_class_engine_kept(entry.gpu_id, row)
+                        self.engine
+                            .gsp_class_engine_kept(entry.gpu_id, super::abi::Abi::R580, row)
                     }) =>
             {
                 // A kernel caller can send a count without a list here: the reply is the count.

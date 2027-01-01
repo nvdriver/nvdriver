@@ -19121,6 +19121,123 @@ fn check_r580_engine_classes(boot: u32, device: u16) {
     });
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn gb202_gmc_engine_classes_follow_live_topology() {
+    use nv_rs_core::gpu::chip_arch::BootId;
+    use nv_rs_core::le::idx::u32 as rd;
+    use nv_rs_core::profile;
+    use nv_rs_core::rmapi::{ctrl_ext3::CMD_GPU_0124, escape, memory::NoOs, status};
+
+    struct ProfileTidy;
+    impl Drop for ProfileTidy {
+        fn drop(&mut self) {
+            profile::select(None);
+        }
+    }
+
+    const OWNER: u64 = 0xdead_5455;
+    const SUB: u32 = 0x2080_5455;
+    const LIST: u32 = 0x2000;
+    const BOOT: u32 = 0x1b20_00a1;
+    let _lock = lock_test_engine_pool();
+    let _tidy = ProfileTidy;
+    let idx = profile::PROFILES
+        .iter()
+        .position(|p| p.version == "620.85.02")
+        .expect("620.85.02 profile");
+    profile::select(Some(idx));
+
+    let test = test_rmapi_node();
+    let gpu = add_test_gpu(test.node, 7, 0x2b85, BOOT);
+    // SAFETY: this test owns the node and holds the engine pool lock.
+    let client = unsafe { test_client(test.node, 0, OWNER, 0, SUB) };
+    let query = |engine: u32, capacity: u32, pointer: u32| {
+        let mut params = test_block(16, &[(0, engine), (4, capacity), (8, pointer)]);
+        let mut top = test_block(
+            32,
+            &[(0, client), (4, SUB), (8, CMD_GPU_0124), (16, 0x1000), (24, 16)],
+        );
+        let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+        let mut nested = std::vec![0xa5; len];
+        let call = Call {
+            caller: Caller {
+                owner: OWNER,
+                pid: 0,
+                admin: false,
+                gpu_access: u32::MAX,
+                pinned: false,
+            },
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        // SAFETY: the node and pool are exclusive for the duration of this call.
+        let rc = unsafe {
+            (*test.node).execute_full(
+                &mut NoOs,
+                &mut *test_engine_pool(),
+                &call,
+                &mut top,
+                &mut params,
+                &mut nested,
+                &mut UserWrites::default(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let words: std::vec::Vec<_> = (0..len / 4).map(|i| rd(&nested, 4 * i)).collect();
+        (NvStatus(rd(&top, 28)), rd(&params, 4), words)
+    };
+
+    crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+        gsp.boot_id = BootId::from_pmc_boot(BOOT, BOOT);
+        gsp.gmc = true;
+        crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+            let g = crate::ga10x::get(gpu).unwrap();
+            g.mem.ce_class_db = true;
+            g.mem.info.engine_caps = [
+                1 << 1 | 0x3 << 9 | 1 << 0x13 | 1 << 0x1b,
+                1 << (0x22 - 32) | 1 << (0x2b - 32) | 1 << (0x33 - 32),
+                0,
+            ];
+            // CE needs FIFO runlist confirmation, not caps alone.
+            assert_eq!(query(0x9, 0, 0).0, status::INVALID_POINTER);
+            let g = crate::ga10x::get(gpu).unwrap();
+            g.test_report_engine(0x9);
+            g.test_report_engine(0xa);
+
+            for (engine, class) in [
+                (0x9, 0xcab5),
+                (0x40, 0xcab5),
+                (0xa, 0xcab5),
+                (0x13, 0xcfb0),
+                (0x1b, 0xcfb7),
+                (0x2b, 0xcfd1),
+                (0x33, 0xcffa),
+            ] {
+                assert_eq!(query(engine, 0, 0), (status::OK, 1, std::vec![]));
+                assert_eq!(query(engine, 1, LIST), (status::OK, 1, std::vec![class]));
+            }
+            assert_eq!(query(0x1, 0, 0), (status::OK, 7, std::vec![]));
+            assert_eq!(query(0x22, 0, 0), (status::OK, 6, std::vec![]));
+
+            // Stubbed CE0 drops out of exposed_engines.
+            crate::ga10x::get(gpu).unwrap().mem.ce_stubbed = 1;
+            assert_eq!(query(0x9, 0, 0).0, status::INVALID_POINTER);
+            assert_eq!(query(0x40, 0, 0).0, status::INVALID_POINTER);
+            assert_eq!(query(0xa, 1, LIST), (status::OK, 1, std::vec![0xcab5]));
+        });
+        // Non-GMC GSP transport must not satisfy GMC indexed engine queries.
+        gsp.gmc = false;
+        crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+            let g = crate::ga10x::get(gpu).unwrap();
+            g.mem.ce_class_db = true;
+            g.mem.info.engine_caps = [1 << 0x13, 0, 0];
+            assert_eq!(query(0x13, 0, 0).0, status::INVALID_POINTER);
+        });
+        assert_eq!(gsp.test_cmdq_writes(), 0);
+    });
+}
+
 /// An RM_ALLOC of file `owner` that changes only the node, with `words` in its top block. Returns the new handle.
 ///
 /// # Safety
