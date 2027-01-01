@@ -980,6 +980,21 @@ impl ReplayableFaultRing {
         }
     }
 
+    /// Whether the page of a kept or carried identity maps now; a mapped one owes a replay for all PDBs. A scrubbed
+    /// identity (`inst_ptr == 0`) is never probed.
+    fn recheck_maps(&mut self, mapper: &mut impl FaultPageMapper, fault: &CoalescedFault) -> bool {
+        let mapped = fault.inst_ptr != 0
+            && matches!(
+                mapper.map_fault_page(fault),
+                FaultMapResult::Mapped { .. } | FaultMapResult::AlreadyMapped { .. }
+            );
+        if mapped {
+            self.pending_replay_start = true;
+            self.record_pending_replay_pdb(None, true);
+        }
+        mapped
+    }
+
     /// Hands the held-back identities to the recovery queue when the bounded drain cancel goes
     /// out, so `REPLAY_CANCEL_GLOBAL` ends accesses whose identity is then queued. An identity the
     /// queue already holds is dropped; one the full queue cannot take is reported missing through
@@ -1008,43 +1023,35 @@ impl ReplayableFaultRing {
     /// drain handed to the recovery queue, so the caller can decide whether the cancel this drain
     /// serves still owes a `REPLAY_CANCEL_GLOBAL`.
     fn drain_carried_to_queue(&mut self, mapper: &mut impl FaultPageMapper) -> (u32, u32) {
-        let carried = usize::from(self.carried_len);
-        let held = usize::from(self.released_len);
         let mut released = 0u32;
         let mut queued = 0u32;
+        // The kept identities first, compacted in place (no temporary array: the kernel object must not call
+        // `memcpy`/`memset`), then the carry, whose mapped identities join them.
+        let held = usize::from(self.released_len);
         let mut kept = 0;
-        let mut still_mapped = [CancelledFault::empty(); MAX_QUEUED_CANCELLED_FAULTS];
-        for offset in 0..carried + held {
-            let slot = if offset < carried {
-                self.carried[offset]
-            } else {
-                self.released[offset - carried]
-            };
+        for offset in 0..held {
+            let slot = self.released[offset];
             let fault = slot.to_coalesced();
-            if fault.inst_ptr != 0
-                && matches!(
-                    mapper.map_fault_page(&fault),
-                    FaultMapResult::Mapped { .. } | FaultMapResult::AlreadyMapped { .. }
-                )
-            {
-                self.pending_replay_start = true;
-                self.record_pending_replay_pdb(None, true);
+            if self.recheck_maps(mapper, &fault) {
                 released += 1;
-                if kept < MAX_QUEUED_CANCELLED_FAULTS
-                    && !still_mapped[..kept]
-                        .iter()
-                        .any(|s| s.inst_ptr == slot.inst_ptr && s.page_va == slot.page_va)
-                {
-                    still_mapped[kept] = slot;
-                    kept += 1;
-                }
+                self.released[kept] = slot;
+                kept += 1;
                 continue;
             }
             let _ = self.enqueue_cancelled(&fault);
             queued += 1;
         }
-        self.released[..kept].copy_from_slice(&still_mapped[..kept]);
         self.released_len = kept as u8;
+        for offset in 0..usize::from(self.carried_len) {
+            let fault = self.carried[offset].to_coalesced();
+            if self.recheck_maps(mapper, &fault) {
+                released += 1;
+                self.hold_released(&fault);
+                continue;
+            }
+            let _ = self.enqueue_cancelled(&fault);
+            queued += 1;
+        }
         self.carried_len = 0;
         self.drain_stalled = false;
         (released, queued)
