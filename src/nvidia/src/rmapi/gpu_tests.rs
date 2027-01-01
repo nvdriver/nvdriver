@@ -44705,9 +44705,9 @@ fn set_p4_live_mclk(sub: &mut Gp100Subdevice, khz: Option<u32>) {
 }
 
 fn current_pstate(sub: &mut Gp100Subdevice) -> u32 {
-    let mut p = [0u8; 4];
+    let mut p = std::vec![0u8; 4];
     assert_eq!(sub.control(CMD_PERF_GET_CURRENT_PSTATE, &mut p), 0);
-    u32::from_le_bytes(p)
+    word(&p, 0)
 }
 
 /// `0x20802068` on a Tesla P4 follows the live clocks against the VBIOS P8 level (SD-5487): P0
