@@ -4552,7 +4552,10 @@ impl LiveEngine {
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
         }
-        if only_if_stuck && self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0
+        if only_if_stuck
+            && self.irq_servicer.active_mask != 0
+            && self.irq_servicer.stuck_mask == 0
+            && self.pfifo_sched_refresh_policy != PfifoSchedRefreshPolicy::PendingConfirmedClear
         {
             return true;
         }
@@ -47034,7 +47037,52 @@ mod tests {
                 PfifoSchedRefreshPolicy::ClearOnRefresh
             );
 
-            // 3. When no live IRQ handle is bound (`irq_handle.is_null()`), refresh is the
+            // 3. `only_if_stuck = true` with a non-quarantined pre-teardown streak
+            //    (`active_mask != 0`, `stuck_mask == 0`) must bypass the no-op fast
+            //    return while `PendingConfirmedClear` is active so the stale streak
+            //    and `rc_sent` are actually cleared before rearm settles the policy.
+            // SAFETY: `cold` is live and armed above.
+            assert_eq!(unsafe { nv_rs_irq_quiesce(eng.irq_handle) }, 0);
+            let mut non_q = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            non_q.pfifo_last_sched_err = PFIFO_SCHED_ERROR_NEW_RUNLIST as u8;
+            non_q.pfifo_sched_err_streak = 4;
+            non_q.pfifo_sched_err_rc_sent = true;
+            non_q.pfifo_sched_err_quarantined = false;
+            eng.irq_servicer = non_q;
+            if let Some(ctx) = eng.live_irq_ctx() {
+                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, non_q);
+            }
+            eng.note_pfifo_sched_teardown_result(true);
+            eng.note_pfifo_sched_channel_miss();
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::PendingConfirmedClear
+            );
+            assert!(eng.refresh_pgraph_irq_servicer(true, &mut batch));
+            assert_eq!(eng.irq_servicer.pfifo_last_sched_err, 0);
+            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
+            assert!(!eng.irq_servicer.pfifo_sched_err_rc_sent);
+            if let Some(ctx) = eng.live_irq_ctx() {
+                assert_eq!(
+                    StormGuardedServicer::unpack_sched_err_state(
+                        ctx.pfifo_sched_err_state.load(Ordering::Acquire)
+                    ),
+                    (0, 0, false, false)
+                );
+            }
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::PendingConfirmedClear
+            );
+            // SAFETY: `eng.irq_handle` is a live quiesced handle and `pci` belongs to `eng`.
+            assert!(unsafe { finish_quiesced_irq_rearm(eng.gpu_id, eng.irq_handle, pci) });
+            eng.settle_pfifo_sched_after_successful_refresh();
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::ClearOnRefresh
+            );
+
+            // 4. When no live IRQ handle is bound (`irq_handle.is_null()`), refresh is the
             //    final step and settles `PendingConfirmedClear` immediately upon draining.
             // SAFETY: `cold` is live and armed above.
             assert_eq!(unsafe { nv_rs_irq_quiesce(eng.irq_handle) }, 0);
