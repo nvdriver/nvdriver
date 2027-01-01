@@ -2921,6 +2921,12 @@ impl Ga10xGpu {
         family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x
     }
 
+    /// The PCI device sleeps: no register of it answers, nor does GSP-RM.
+    pub(crate) fn pci_suspended(&self) -> bool {
+        // SAFETY: `pci` is this GPU's adapter, which lives as long as the GPU is published.
+        unsafe { nv_rs_pci_is_suspended(self.pci) }
+    }
+
     pub(crate) fn turing(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).turing() }
     }
@@ -5643,12 +5649,16 @@ impl Ga10xGpu {
                 Some(map) => map,
                 None => self.user_register_access_map(&info)?,
             };
-            self.mem.pma_extra_context =
-                if arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2) {
-                    nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE
-                } else {
-                    0
-                };
+            use nv_rs_core::gpu::{chip_arch::ArchFamily, fb_heap_gmc};
+            self.mem.pma_extra_context = match arch {
+                Some(ArchFamily::Blackwell2) => fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE,
+                Some(ArchFamily::Turing) => fb_heap_gmc::TURING_CONTEXT_RESERVE,
+                _ => 0,
+            };
+            if arch == Some(ArchFamily::Turing) {
+                // The context reserve makes stock's reserved heap larger than the kernel-side pool of `init`.
+                self.mem.cap_client_to_stock_total();
+            }
         }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100
@@ -5709,8 +5719,16 @@ impl Ga10xGpu {
                 let mut p = [0u8; 24];
                 let _ = fw::wr64(&mut p, 0x00, pa);
                 let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
-                let _ = fw::wr32(&mut p, 0x10, if self.mem.zero_fb { 1 } else { 2 }); // ADDR_SYSMEM (1) / ADDR_FBMEM (2)
-                let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
+                let _ = fw::wr32(
+                    &mut p,
+                    0x10,
+                    if self.mem.zero_fb {
+                        nv_rs_core::gpu::kchan::ADDR_SYSMEM
+                    } else {
+                        nv_rs_core::gpu::kchan::ADDR_FBMEM
+                    },
+                );
+                let _ = fw::wr32(&mut p, 0x14, nv_rs_core::gpu::kchan::MEMORY_UNCACHED);
                 let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
                 let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
                 let note_rc = match rc {
@@ -8165,7 +8183,7 @@ pub(crate) fn gsp_enabled() -> bool {
 pub extern "C" fn nv_rs_sample_channels() -> bool {
     let mut any = false;
     each_active(|g| {
-        let asleep = unsafe { nv_rs_pci_is_suspended(g.pci) };
+        let asleep = g.pci_suspended();
         any |= crate::ga10x_objects::sample_channels(g, asleep);
     });
     any
@@ -8177,7 +8195,7 @@ pub(crate) fn for_each_awake(f: impl Fn(u32)) {
     // A free slot keeps the id of its last GPU, which may be in another one now.
     for s in SLOTS.iter().filter(|s| s.state.load(Ordering::Acquire) == ACTIVE) {
         let gpu = s.gpu_id.load(Ordering::Relaxed);
-        if get(gpu).is_some_and(|g| !unsafe { nv_rs_pci_is_suspended(g.pci) }) {
+        if get(gpu).is_some_and(|g| !g.pci_suspended()) {
             f(gpu);
         }
     }

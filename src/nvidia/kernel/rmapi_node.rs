@@ -2899,6 +2899,55 @@ pub(crate) unsafe fn p2p_transport_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
     false
 }
 
+/// Returns `true` when PCIe BAR1 peer PTEs between `gpu_a` and `gpu_b` may preserve
+/// `ReadWriteAtomic` (`ATOMIC_DISABLE=0`): strictly gated on the opt-in PCIe P2P atomics
+/// allowance (`force_p2p=0x211` + AtomicOp support on both peers, never NVLink).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn pcie_peer_atomics_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+    // SAFETY: `RMAPI_NODE_PTR` is checked for null before it is dereferenced; a non-null value is
+    // the registered node, the same invariant `pcie_p2p_allowed` relies on.
+    unsafe {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return false;
+        }
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        (&*ptr).gpus.pcie_p2p_atomics_allowed_pair(gpu_a, gpu_b)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn pcie_peer_atomics_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
+    false
+}
+
+/// Returns `true` when peer VRAM PTEs between `gpu_a` and `gpu_b` should preserve
+/// `ReadWriteAtomic` (`ATOMIC_DISABLE=0`): either over reciprocal NVLink 2.0 peers or
+/// when opt-in PCIe P2P atomics (`force_p2p=0x211`) are enabled on an allowed PCIe pair.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn peer_atomics_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+    // SAFETY: caller upholds `nv_rs_rmapi_node_lock` (or probe-stable registry state) required by
+    // `nvlink_link_count` and `pcie_peer_atomics_allowed`.
+    unsafe {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return false;
+        }
+        if nvlink_link_count(gpu_a, gpu_b) > 0 && nvlink_link_count(gpu_b, gpu_a) > 0 {
+            return true;
+        }
+        pcie_peer_atomics_allowed(gpu_a, gpu_b)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn peer_atomics_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
+    false
+}
+
 /// Ensures the GV100 hardware PCIe P2P Mailbox is programmed between `local_gpu` and
 /// `remote_gpu`, returning `local_gpu`'s 3-bit `peer_id` (0..7) for
 /// `NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` PTEs.
@@ -5403,6 +5452,11 @@ impl<T> VbiosTableStorage<T> {
         unsafe { self.0.pointer.cast().as_ref() }
     }
 }
+
+/// A handle to the live topology table of a GPU. It takes only the lock of the table pool.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) type PowerTopologyRef =
+    nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef<nv_rs_core::rmapi::nvml_ctrl::VbiosPowerTopology>;
 
 #[cfg(not(nv_rs_edu_guest))]
 type VbiosPowerTopologyStorage = VbiosTableStorage<nv_rs_core::rmapi::nvml_ctrl::VbiosPowerTopology>;
@@ -10950,7 +11004,7 @@ pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
     mclk_khz: u32,
     hw_util: Option<nv_rs_core::gpu::pmu_pmgr::HwUtil>,
-    hw_power_mw: Option<u32>,
+    hw_power: Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower>,
     hw_volt_uv: Option<u32>,
     blocking_node_lock: bool,
 ) {
@@ -11171,9 +11225,10 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_gpu_util_pct = u;
             u
         };
-        let power_mw =
-            hw_power_mw.filter(|&mw| nv_rs_core::gpu::thermal_power::is_valid_power_mw(mw));
+        let power = hw_power.filter(|p| nv_rs_core::gpu::thermal_power::is_valid_power_mw(p.mw));
+        let power_mw = power.map(|p| p.mw);
         f.live_power_mw = power_mw.unwrap_or(0);
+        f.live_power_inputs = power.and_then(|p| p.inputs);
         let sampled_power_mw = power_mw.filter(|_| f.is_physical());
         #[cfg(test)]
         let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok);
@@ -11897,11 +11952,11 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         assert_eq!(idx::u32(&clocks, 8 + 0x24), 850_000);
 
         fixture_mmio_set(0x9400, 0x6000_0000);
-        update_live_telemetry(pci, 850_000, None, Some(42_000), None, true);
+        update_live_telemetry(pci, 850_000, None, Some(42_000.into()), None, true);
         fixture_mmio_set(0x9400, 0x7000_0000);
-        update_live_telemetry(pci, 850_000, None, Some(0), None, true);
+        update_live_telemetry(pci, 850_000, None, Some(0.into()), None, true);
         fixture_mmio_set(0x9400, 0x21);
-        update_live_telemetry(pci, 850_000, None, Some(43_000), None, true);
+        update_live_telemetry(pci, 850_000, None, Some(43_000.into()), None, true);
         let mut powers = [0u8; 1928];
         let log = (*node).gpus.power_log(gv100).unwrap();
         assert_eq!(log.reply(&mut powers).0, 0);
@@ -11912,11 +11967,11 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         let gp104 = add_test_gpu(node, 7, 0x1bb3, 0x1340_00a1);
         nv_rs_test_pci_gpu_id_set(gp104);
         fixture_mmio_set(0x9400, 0x8000_0000);
-        update_live_telemetry(pci, 0, None, Some(24_620), None, true);
+        update_live_telemetry(pci, 0, None, Some(24_620.into()), None, true);
         fixture_mmio_set(0x9400, 0x9000_0000);
-        update_live_telemetry(pci, 0, None, Some(0), None, true);
+        update_live_telemetry(pci, 0, None, Some(0.into()), None, true);
         fixture_mmio_set(0x9400, 0x21);
-        update_live_telemetry(pci, 0, None, Some(25_100), None, true);
+        update_live_telemetry(pci, 0, None, Some(25_100.into()), None, true);
         let log = (*node).gpus.power_log(gp104).unwrap();
         assert_eq!(log.reply(&mut powers).0, 0);
         assert_eq!(idx::u32(&powers, 4), 16);
@@ -11925,7 +11980,15 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
 
         (*node).gpus.facts_mut(gp104).unwrap().props.is_virtual = true;
         fixture_mmio_set(0x9400, 0xa000_0000);
-        update_live_telemetry(pci, 0, None, Some(26_000), None, true);
+        let inputs = nv_rs_core::rmapi::nvml_ctrl::PowerInputs {
+            device: 0,
+            mw: [Some(20_000), None, None],
+            ma: [None; 3],
+            mv: [None; 3],
+        };
+        let measured = nv_rs_core::rmapi::nvml_ctrl::BoardPower { mw: 26_000, inputs: Some(inputs) };
+        update_live_telemetry(pci, 0, None, Some(measured), None, true);
+        assert_eq!((*node).gpus.facts(gp104).unwrap().live_power_inputs, Some(inputs));
         let log = (*node).gpus.power_log(gp104).unwrap();
         assert_eq!(log.reply(&mut powers).0, 0);
         assert_eq!(idx::u32(&powers, 4), 16);
@@ -12034,14 +12097,15 @@ fn the_shared_pwm_pair_is_a_fan_speed_on_every_chip_but_gv100() {
     }
 }
 
-/// Returns the VBIOS-discovered INA3221 configuration for `pci`, acquiring
+/// Returns the VBIOS-discovered INA3221 configuration for `pci` and the live topology table that
+/// makes the board power from its inputs, acquiring
 /// `nv_rs_rmapi_node_lock` (after the caller's `nv_rs_rm_api_lock`) so concurrent
 /// GPU removal cannot race with reading `node.gpus`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn legacy_ina3221_config(
     pci: *mut core::ffi::c_void,
-) -> Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221> {
+) -> Option<(nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221, Option<PowerTopologyRef>)> {
     // SAFETY: A non-null PCI handle is live by contract. The caller holds the RM API lock
     // and the node lock protects the facts read.
     unsafe {
@@ -12059,7 +12123,7 @@ pub(crate) unsafe fn legacy_ina3221_config(
             (*RMAPI_NODE_PTR)
                 .gpus
                 .facts(gpu_id)
-                .and_then(|f| f.vbios_ina3221)
+                .and_then(|f| Some((f.vbios_ina3221?, f.vbios_pwr_topology)))
         };
         nv_rs_rmapi_node_unlock();
         cfg
@@ -17095,6 +17159,8 @@ pub struct RmapiGpu {
     pub function: u8,
     /// Bit 0: the primary device (boot VGA or firmware console on the GPU; `nv_rs_rmapi_gpu_desc.primary`).
     /// Bit 1: the device sits behind a translating IOMMU (non-identity domain).
+    /// Bit 2: the PCIe AtomicOp requester/completer & switch path are enabled (`nv_rs_pci_atomic_ops_enabled`).
+    /// Bit 3: the root port also advertises `PCI_EXP_DEVCAP2_ATOMIC_ROUTE` (`nv_rs_pci_atomic_ops_root_route`).
     pub reserved: u8,
     pub vendor: u16,
     pub device: u16,
@@ -18225,6 +18291,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 node.gpus
                     .set_translating_iommu(gpu_id, (gpu.reserved & 2) != 0);
                 node.gpus.set_pcie_root_port(gpu_id, gpu.root_port);
+                node.gpus
+                    .set_atomic_requester(gpu_id, (gpu.reserved & 4) != 0);
+                node.gpus
+                    .set_atomic_root_route(gpu_id, (gpu.reserved & 8) != 0);
                 let multi_gpu_board = nv_rs_core::rmapi::gpu::is_multi_gpu_board(
                     u32::from(gpu.device) << 16 | u32::from(gpu.vendor),
                     u32::from(gpu.subsystem) << 16 | u32::from(gpu.subsystem_vendor),
@@ -20569,6 +20639,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
                 return EINVAL;
             }
             (&*node).r580_ce_caps_v1_for_file(file_owner, owner, top_slice).then_some(table)
+        } else if let Some(table) = Node::msenc_caps_v1_r620_nested(top_slice, params_slice) {
+            if node.is_null() {
+                return 2;
+            }
+            if !valid(node) {
+                return EINVAL;
+            }
+            // The guest build has no GSP-RM GPU, nor the module that routes to it.
+            #[cfg(nv_rs_edu_guest)]
+            let gsp = false;
+            #[cfg(not(nv_rs_edu_guest))]
+            let gsp = crate::gsp_route::is_gsp_device_for(owner, top_slice);
+            ((&*node).userspace_from_r620_for(file_owner, owner) && gsp).then_some(table)
         } else {
             Node::nested_plan(top_slice, params_slice)
         };
@@ -24634,14 +24717,18 @@ const PROFILE_GA10X: i32 = 2;
 const PROFILE_GB20X_NAMED: i32 = 4;
 /// Both of those files are installed.
 const PROFILE_GB20X: i32 = 8;
+/// The profile's TU10x container pair (`gsp_tu10x.bin`, `ucodes_tu10x.bin`) is installed.
+const PROFILE_TU10X: i32 = 16;
 
 /// Selects the driver profile from `ga10x_gsp_rm` (`nv_rs_core::profile::request`): `580` keeps the 580.178.04 path,
-/// `<release>` / `<major>` a compiled-in profile, `auto` the newest profile whose GSP firmware is installed. Writes
-/// the selected release (NUL-terminated) to `version` and its open report items to `open_items`. With a profile it
-/// returns `PROFILE_SELECTED` and the `PROFILE_*` bits of the firmware that is installed (an explicitly requested
-/// profile is selected even without any: the firmware is loaded at the first open, so the operator may still install
-/// it; the caller warns about what is missing). Otherwise 0 for the 580 path, -1 for a release no profile covers,
-/// -2 for `auto` without installed firmware (both keep the 580 path). Called once during module init, before
+/// `<release>` / `<major>` a compiled-in profile, `auto` the newest profile whose GA10x pair is
+/// installed (an installed TU10x pair alone never selects a release: the GPU is not known yet, and an AD10x on the
+/// 580 path would follow it; Turing uses the selected release's TU10x pair). Writes the selected release (NUL-terminated) to
+/// `version` and its open report items to `open_items`. With a profile it returns `PROFILE_SELECTED` and the
+/// `PROFILE_*` bits of the firmware that is installed (an explicitly requested profile is selected even without any:
+/// the firmware is loaded at the first open, so the operator may still install it; the caller warns about what is
+/// missing). Otherwise 0 for the 580 path, -1 for a release no profile covers, -2 for `auto` without an installed
+/// GA10x pair (both keep the 580 path). Called once during module init, before
 /// `nv_rs_rmapi_set_driver_version` (whose `auto` default follows the interface) and before the device nodes are
 /// registered.
 ///
@@ -24666,19 +24753,17 @@ pub unsafe extern "C" fn nv_rs_profile_select(
     };
     // an empty name (no such file in the release) is not installed
     let installed = |name: &[u8]| !name.is_empty() && unsafe { nv_rs_firmware_installed(name.as_ptr()) };
-    // the whole firmware set the AD10x/GA10x boot loads (GSP-RM image and the boot ucodes): a partial install
-    // would commit the release's userspace interface and then fail at the first open
-    let ga10x = |i: usize| {
-        let fw = &PROFILES[i].firmware;
-        installed(fw.gsp_ga10x) && installed(fw.ucodes_ga10x)
-    };
-    // GB20x also needs the FMC and bootloader; the GPU is not known yet, so they are reported, not required
+    // a whole firmware set the boot loads (GSP-RM image and the boot ucodes): a partial install would commit the
+    // release's userspace interface and then fail at the first open
+    let pair = |set: &profile::FirmwareSet| installed(set.gsp) && installed(set.ucodes);
+    // GB20x also needs the FMC and bootloader; they are reported, not required
     let readiness = |i: usize| {
         let fw = &PROFILES[i].firmware;
         let named = !fw.gsp_fmc_gb20x.is_empty() && !fw.gsp_bootloader_gb20x.is_empty();
         let gb20x = installed(fw.gsp_fmc_gb20x) && installed(fw.gsp_bootloader_gb20x);
         PROFILE_SELECTED
-            | if ga10x(i) { PROFILE_GA10X } else { 0 }
+            | if pair(&fw.ga10x) { PROFILE_GA10X } else { 0 }
+            | if pair(&fw.tu10x) { PROFILE_TU10X } else { 0 }
             | if named { PROFILE_GB20X_NAMED } else { 0 }
             | if gb20x { PROFILE_GB20X } else { 0 }
     };
@@ -24686,7 +24771,7 @@ pub unsafe extern "C" fn nv_rs_profile_select(
         Request::R580 => (None, 0),
         Request::Unknown => (None, -1),
         Request::Profile(i) => (Some(i), readiness(i)),
-        Request::Auto => match profile::newest_first().find(|&i| ga10x(i)) {
+        Request::Auto => match profile::newest_first().find(|&i| pair(&PROFILES[i].firmware.ga10x)) {
             Some(i) => (Some(i), readiness(i)),
             None => (None, -2),
         },

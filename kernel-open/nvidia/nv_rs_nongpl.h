@@ -25,7 +25,7 @@ static inline bool nv_rs_mod_delayed_work(struct workqueue_struct *wq,
     return queue_delayed_work(wq, dwork, delay);
 }
 
-/* Monotonic (CLOCK_MONOTONIC) coarse nanoseconds via EXPORT_SYMBOL ktime_get_coarse_ts64(). */
+/* stock divergence SD-5220: Monotonic (CLOCK_MONOTONIC) coarse nanoseconds via EXPORT_SYMBOL ktime_get_coarse_ts64(). */
 static inline u64 nv_rs_ktime_coarse_ns(void)
 {
     struct timespec64 ts;

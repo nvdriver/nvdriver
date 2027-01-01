@@ -1190,6 +1190,12 @@ static int nv_rs_pm_restore_saved(struct device *dev, struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
 
     if (nv_rs_ga10x_sleep_restore(gpu_id, true) == 0) {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(pci_get_drvdata(pdev));
+
+        /* as after a start: what the firmware sent during the sleep reached nobody */
+        nv_rs_acpi_sync_initial(lease);
+        nv_rs_acpi_request_dnotifier(lease);
+        nv_rs_pci_put(lease);
         nv_rs_modeset_notify_resume(gpu_id);
         return 0;
     }

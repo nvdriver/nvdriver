@@ -89,6 +89,7 @@ struct nv_rs_acpi_slot {
     u8 psr_retries;
     u8 dnot_retries;
     int pending_aux;
+    int last_aux; /* level of the last D-notifier, -1 before the first one */
     spinlock_t dnot_lock;
     struct pci_dev *pdev;
     acpi_handle dev_handle;
@@ -327,6 +328,7 @@ static void nv_rs_acpi_dev_notify(acpi_handle handle, u32 event_type, void *data
         event_type <= NV_RS_ACPI_NOTIFY_POWER_LEVEL_D5) {
         spin_lock_irqsave(&slot->dnot_lock, flags);
         slot->pending_aux = (int)(event_type - NV_RS_ACPI_NOTIFY_POWER_LEVEL_D1);
+        slot->last_aux = slot->pending_aux;
         slot->dnot_retries = 0;
         nv_rs_mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work, 0);
         spin_unlock_irqrestore(&slot->dnot_lock, flags);
@@ -719,6 +721,7 @@ int nv_rs_acpi_power_register(struct pci_dev *pdev)
             slot->psr_retries = 0;
             slot->dnot_retries = 0;
             slot->pending_aux = -1;
+            slot->last_aux = -1;
             spin_lock_init(&slot->dnot_lock);
             slot->gpu_id = nv_rs_pci_dev_id32(pdev);
             slot->pdev = pdev;
@@ -793,6 +796,7 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
     slot->psr_retries = 0;
     slot->dnot_retries = 0;
     slot->pending_aux = -1;
+    slot->last_aux = -1;
     slot->in_use = false;
     mutex_unlock(&acpi_slots_lock);
 }
@@ -882,6 +886,36 @@ void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci)
     pci_dev_put(pdev_ref);
 }
 
+/* A new GSP-RM instance knows no power level, and one that arrived while the GPU was off reached nobody. Not every
+ * firmware answers the request below, so the last level is applied again (stock divergence SD-5274). An answer comes as
+ * a new D-notifier and replaces it. */
+static void nv_rs_acpi_replay_dnotifier(struct pci_dev *pdev)
+{
+    unsigned long flags;
+    int i;
+
+    mutex_lock(&acpi_slots_lock);
+    for (i = 0; i < NV_RS_ACPI_MAX_GPUS; i++) {
+        struct nv_rs_acpi_slot *slot = &acpi_slots[i];
+        bool replay;
+
+        if (!slot->in_use || slot->removing || slot->pdev != pdev)
+            continue;
+        spin_lock_irqsave(&slot->dnot_lock, flags);
+        replay = slot->last_aux >= 0;
+        if (replay) {
+            slot->pending_aux = slot->last_aux;
+            slot->dnot_retries = 0;
+        }
+        spin_unlock_irqrestore(&slot->dnot_lock, flags);
+        /* under acpi_slots_lock: an unregister sets `removing` there before it cancels the work */
+        if (replay && !atomic_read(&psr_exiting))
+            mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work, 0);
+        break;
+    }
+    mutex_unlock(&acpi_slots_lock);
+}
+
 void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci)
 {
     struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
@@ -889,6 +923,7 @@ void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci)
 
     if (!handle)
         return;
+    nv_rs_acpi_replay_dnotifier(pdev);
     (void)nv_rs_acpi_eval_dsm_u32(handle, &nv_rs_gps_guid,
                                   NV_RS_GPS_2X_REV, NV_RS_GPS_FUNC_REQUESTDXSTATE,
                                   0, NULL);
