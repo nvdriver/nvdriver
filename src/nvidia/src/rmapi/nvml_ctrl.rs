@@ -9131,10 +9131,58 @@ const GP100_P0_CLOCKS: [(u32, [u32; 3], u32); 10] = [
     (3, [3; 3], 3),                                    // PCIEGENCLK
 ];
 
+/// Resolves the GP100 P0 clock rows, overlaying VBIOS P0 GPC2 max (domains 0, 1, 2, 4)
+/// and MCLK (domain 3) when `clocks` is supplied (non-recorded GP100 boards such as SXM2
+/// `10de:15f9`, #5430). When `clocks` is `None`, returns the recorded `10de:15f8` table verbatim.
+fn gp100_p0_rows(clocks: Option<VbiosP0Clocks>) -> [(u32, [u32; 3], u32); 10] {
+    let mut rows = GP100_P0_CLOCKS;
+    let Some(c) = clocks else {
+        return rows;
+    };
+    let gpc_max_1x = if c.p0_gpc_max_khz != 0 {
+        c.p0_gpc_max_khz
+    } else {
+        c.boost_gpc_khz
+    };
+    let gpc_max_2x = gpc_max_1x.saturating_mul(2);
+    if gpc_max_2x != 0 {
+        for idx in [0, 1, 2, 4] {
+            if gpc_max_2x >= rows[idx].1[0] {
+                rows[idx].1[1] = gpc_max_2x;
+            }
+        }
+        if gpc_max_2x != GP100_P0_CLOCKS[0].1[1] {
+            rows[0].2 = rows[0].1[1];
+            rows[1].2 = rows[1].1[1];
+            rows[2].2 = rows[2].1[1];
+            let base_2x = c.base_gpc_khz.saturating_mul(2);
+            rows[4].2 = if base_2x >= rows[4].1[0] && base_2x <= rows[4].1[1] {
+                base_2x
+            } else {
+                rows[4].1[1]
+            };
+        }
+    }
+    if c.p0_mclk_khz != 0 {
+        rows[3].1 = [c.p0_mclk_khz; 3];
+        rows[3].2 = c.p0_mclk_khz;
+    }
+    rows
+}
+
 /// `0x2080a0a7` on GP100 (14988 bytes): the header GV100's answer has too (one P-state, P0),
 /// then per domain from 0x59c (stride 0x1c) flags and min, max, nominal, each twice.
 #[inline(never)]
 pub fn perf_pstates_info_gp100(params: &mut [u8]) -> NvStatus {
+    perf_pstates_info_gp100_with_clocks(None, params)
+}
+
+/// [`perf_pstates_info_gp100`] with optional VBIOS clock overlay for non-recorded GP100 boards (#5430).
+#[inline(never)]
+pub fn perf_pstates_info_gp100_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 14988 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -9150,9 +9198,8 @@ pub fn perf_pstates_info_gp100(params: &mut [u8]) -> NvStatus {
         (0x598, 0xffff_0000),
     ];
     apply_words(params, &HEADER);
-    let rows = GP100_P0_CLOCKS
-        .iter()
-        .map(|&(flags, khz, _)| (flags, khz, khz));
+    let table = gp100_p0_rows(clocks);
+    let rows = table.iter().map(|&(flags, khz, _)| (flags, khz, khz));
     put_pstate_rows(params, 0x59c, rows);
     status::OK
 }
@@ -9161,6 +9208,15 @@ pub fn perf_pstates_info_gp100(params: &mut [u8]) -> NvStatus {
 /// of each pair 0 for a fixed clock and the status maximum for a range's maximum.
 #[inline(never)]
 pub fn perf_pstates_status_gp100(params: &mut [u8]) -> NvStatus {
+    perf_pstates_status_gp100_with_clocks(None, params)
+}
+
+/// [`perf_pstates_status_gp100`] with optional VBIOS clock overlay for non-recorded GP100 boards (#5430).
+#[inline(never)]
+pub fn perf_pstates_status_gp100_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 19724 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -9169,7 +9225,8 @@ pub fn perf_pstates_status_gp100(params: &mut [u8]) -> NvStatus {
         params,
         &[(0x000, 0x4), (0x004, 0x8), (0x008, 0x30), (0x744, 0x303)],
     );
-    let rows = GP100_P0_CLOCKS.iter().map(|&(flags, khz, status_max)| {
+    let table = gp100_p0_rows(clocks);
+    let rows = table.iter().map(|&(flags, khz, status_max)| {
         let second = if flags == 3 {
             [0; 3]
         } else {
@@ -9202,6 +9259,40 @@ const GP100_VPSTATES: [[[u16; 4]; 6]; 7] = {
     ]
 };
 
+/// Resolves the GP100 virtual P-state table, overlaying VBIOS base (vpstates 0, 1), boost
+/// (vpstates 2, 3), and MCLK (slot 3) when `clocks` is supplied (#5430).
+fn gp100_vpstates(clocks: Option<VbiosP0Clocks>) -> [[[u16; 4]; 6]; 7] {
+    let mut table = GP100_VPSTATES;
+    let Some(c) = clocks else {
+        return table;
+    };
+    if let Ok(base_2x) = u16::try_from(c.base_gpc_khz / 500) {
+        if base_2x != 0 {
+            table[0][0] = [base_2x; 4];
+            table[1][0] = [base_2x; 4];
+        }
+    }
+    let boost_1x = if c.boost_gpc_khz != 0 {
+        c.boost_gpc_khz
+    } else {
+        c.p0_gpc_max_khz
+    };
+    if let Ok(boost_2x) = u16::try_from(boost_1x / 500) {
+        if boost_2x != 0 {
+            table[2][0] = [boost_2x; 4];
+            table[3][0] = [boost_2x; 4];
+        }
+    }
+    if let Ok(mclk_mhz) = u16::try_from(c.p0_mclk_khz / 1000) {
+        if mclk_mhz != 0 {
+            for vp in [0, 4, 5, 6] {
+                table[vp][3] = [mclk_mhz; 4];
+            }
+        }
+    }
+    table
+}
+
 fn put16(buf: &mut [u8], offset: usize, value: u16) {
     buf[offset] = value as u8;
     buf[offset + 1] = (value >> 8) as u8;
@@ -9212,6 +9303,15 @@ fn put16(buf: &mut [u8], offset: usize, value: u16) {
 /// vpstate 0x0303 and from byte 6 eight bytes per slot.
 #[inline(never)]
 pub fn perf_vpstates_info_gp100(params: &mut [u8]) -> NvStatus {
+    perf_vpstates_info_gp100_with_clocks(None, params)
+}
+
+/// [`perf_vpstates_info_gp100`] with optional VBIOS clock overlay for non-recorded GP100 boards (#5430).
+#[inline(never)]
+pub fn perf_vpstates_info_gp100_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 67396 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -9223,7 +9323,8 @@ pub fn perf_vpstates_info_gp100(params: &mut [u8]) -> NvStatus {
         (0x40, 0xffff_ffff), (0x44, 0xffff_ffff),
     ];
     apply_words(params, &HEADER);
-    for (index, slots) in GP100_VPSTATES.iter().enumerate() {
+    let table = gp100_vpstates(clocks);
+    for (index, slots) in table.iter().enumerate() {
         let entry = 0x4c + index * 0x108;
         put_vpstate(params, entry, slots.iter().copied());
     }
@@ -9236,6 +9337,15 @@ pub fn perf_vpstates_info_gp100(params: &mut [u8]) -> NvStatus {
 /// both answers carry the default.
 #[inline(never)]
 pub fn perf_vpstates_control_gp100(params: &mut [u8]) -> NvStatus {
+    perf_vpstates_control_gp100_with_clocks(None, params)
+}
+
+/// [`perf_vpstates_control_gp100`] with optional VBIOS clock overlay for non-recorded GP100 boards (#5430).
+#[inline(never)]
+pub fn perf_vpstates_control_gp100_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 34720 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -9246,7 +9356,8 @@ pub fn perf_vpstates_control_gp100(params: &mut [u8]) -> NvStatus {
     if default_flag == 1 {
         put(params, 0x24, 1);
     }
-    for (index, slots) in GP100_VPSTATES.iter().enumerate() {
+    let table = gp100_vpstates(clocks);
+    for (index, slots) in table.iter().enumerate() {
         let entry = 0x28 + index * 0x88;
         put_vpstate(params, entry, slots.iter().map(|v| [v[0], v[1]]));
     }

@@ -20682,16 +20682,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_PERF_VPSTATES_GET_INFO if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100(params)
+                let clocks = (!is_gp100_recorded_board(gpu)).then_some(gpu.vbios_clocks).flatten();
+                crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100_with_clocks(clocks, params)
             }
             CMD_PERF_VPSTATES_GET_CONTROL if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100(params)
+                let clocks = (!is_gp100_recorded_board(gpu)).then_some(gpu.vbios_clocks).flatten();
+                crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100_with_clocks(clocks, params)
             }
             CMD_PERF_PSTATES_GET_INFO if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_pstates_info_gp100(params)
+                let clocks = (!is_gp100_recorded_board(gpu)).then_some(gpu.vbios_clocks).flatten();
+                crate::rmapi::nvml_ctrl::perf_pstates_info_gp100_with_clocks(clocks, params)
             }
             CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(params)
+                let clocks = (!is_gp100_recorded_board(gpu)).then_some(gpu.vbios_clocks).flatten();
+                crate::rmapi::nvml_ctrl::perf_pstates_status_gp100_with_clocks(clocks, params)
             }
             CMD_PERF_VPSTATES_GET_INFO | CMD_PERF_VPSTATES_GET_CONTROL => {
                 let info = method.id == CMD_PERF_VPSTATES_GET_INFO;
@@ -21411,26 +21415,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     gpu.vp_mclk_khz()
                 };
-                // GP100: the selector branch keeps 0x800 (base) apart from 0x400/0x10000 even
-                // though both show index 2 (`virtual_pstate_index`). A selector-0 query follows
-                // the GPCCLK row (index 2 is base, index 1 or 3 boost), so the GPC2CLK value
-                // and the GPCCLK rating name the same row.
-                let gpc2_khz = if is_gp100_recorded_board(gpu) {
-                    match vp {
-                        0x0000_0400 | 0x0001_0000 => {
-                            crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ
-                        }
-                        0x0000_0000 => match idx {
-                            1 | 3 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
-                            _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
-                        },
-                        _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
-                    }
-                } else {
-                    match idx {
+                // GP100 (recorded board 10de:15f8): the selector branch keeps 0x800 (base) apart
+                // from 0x400/0x10000 even though both show index 2 (`virtual_pstate_index`). A
+                // selector-0 query follows the GPCCLK row (index 2 is base, index 1 or 3 boost).
+                // Other GP100 boards (e.g. SXM2 10de:15f9, #5430) take the `uses_2x_clock_domains`
+                // arm below (`gpc_khz * 2`) so GPC2CLK agrees with the VBIOS GPCCLK rating.
+                let recorded_gpc2_khz = match vp {
+                    0x0000_0400 | 0x0001_0000 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
+                    0x0000_0000 => match idx {
                         1 | 3 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
                         _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
-                    }
+                    },
+                    _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
                 };
                 for i in 0..count {
                     let base = 20 + i * 16;
@@ -21443,7 +21439,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         crate::gpu::gp100_clock_domains::GPC2CLK
                             if is_gp100_recorded_board(gpu) =>
                         {
-                            gpc2_khz
+                            recorded_gpc2_khz
                         }
                         GP100_GPC2CLK if uses_2x_clock_domains(gpu) => gpc_khz.saturating_mul(2),
                         0x0000_0001 => gpc_khz,  // GPCCLK
