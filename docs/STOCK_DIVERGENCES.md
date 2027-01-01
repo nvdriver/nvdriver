@@ -1308,11 +1308,15 @@ Existing entries keep their original numbers.
   stub (580.178.04 `generated/g_kern_bus_nvoc.c:1024-1033`). So `rm_dma_buf_get_client_and_device` reports no static
   physical addresses for a GV100 export (`osapi.c:5948-5951`). The export holds no BAR1 range. Each importer map places
   it in BAR1 (`nv-dmabuf.c:1089-1096`, `rm_dma_buf_map_mem_handle`), and the last unmap releases it (see SD-34).
-- **nvdriver:** the pre-GSP GV100 runtime keeps a BAR1 identity window (VRAM `P` at BAR1 `bar1_identity_base + P`).
-  `nv_rs_rmapi_resolve_dmabuf_object` resolves the export against that window when the export is created, as stock does
-  for a static BAR1 GPU. Memory above the window goes to the dynamic BAR1 window at export time on small-BAR1 boards.
-  When the runtime stops, its exports are revoked together with the dynamic BAR1 pins. An export or append is refused
-  with `-ENODEV` while the window is not published. Maxwell and Pascal exports stay refused with `NOT_SUPPORTED`.
+- **nvdriver:** on a board whose BAR1 covers VRAM, the pre-GSP GV100 runtime keeps a BAR1 identity window (VRAM `P`
+  at BAR1 `bar1_identity_base + P`). `nv_rs_rmapi_resolve_dmabuf_object` resolves the export against that window when
+  the export is created, as stock does for a static BAR1 GPU. Such a board has no dynamic BAR1, so memory above the
+  window is refused with `NOT_SUPPORTED`. A small-BAR1 board has no identity window: the whole export goes to the
+  dynamic BAR1 window at export time, which must be live, or the export is refused with `NOT_SUPPORTED`. When the
+  runtime stops, its exports are revoked together with the dynamic BAR1 pins. With no GV100 runtime up, the resolver
+  refuses the export with `NOT_SUPPORTED`. If the window the export uses is gone when the dma-buf is created or
+  appended to, the exporter refuses it with `-ENODEV`, which the RM ioctl returns as `NV_ERR_INVALID_STATE`. Maxwell
+  and Pascal exports stay refused with `NOT_SUPPORTED`.
 - **Why:** the runtime already maps VRAM 1:1 into BAR1, so the export needs no BAR1 mapping of its own. It cannot
   outlive the window, because the window goes away with the runtime.
 - **Stock's likely reason:** guess: without a static BAR1 mapping on Volta, stock has to map BAR1 on demand, and the
