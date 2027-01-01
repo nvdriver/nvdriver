@@ -4865,7 +4865,8 @@ impl GpuFacts {
             Abi::Gmc => local_class_db(crate::profile::current(), architecture, implementation)?,
         };
         let descriptor = kernel_ce::engine_descriptor(engine)?;
-        // COMP_DECOMP_COPY0..19 (0x40..=0x53) alias COPY0..9 (0x09..=0x12) and COPY10..19 (0x34..=0x3d).
+        // COMP_DECOMP_COPY0..19 (0x40..=0x53) alias COPY0..9 (0x09..=0x12)
+        // and COPY10..19 (0x34..=0x3d).
         let canonical = match engine {
             0x40..=0x49 => 0x09 + (engine - 0x40),
             0x4a..=0x53 => 0x34 + (engine - 0x4a),
@@ -4878,8 +4879,7 @@ impl GpuFacts {
                 let &(_, row) = db
                     .iter()
                     .find(|(_, tag)| tag.class_query_instance() == Some(canonical))?;
-                live.gsp_class_engine_kept(gpu, active_abi, row)
-                    .then_some(row)?
+                live.gsp_class_engine_kept(gpu, active_abi, row).then_some(row)?
             }
         };
         Some(
