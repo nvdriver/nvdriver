@@ -6,11 +6,14 @@
 //!
 //! Follows MIT-licensed `nouveau` (`nvkm/engine/fifo/gk104.c` and `gf100.c`)
 //! for GK104 PFIFO, PBDMA0..2, channel preemption, CCSR runlist, and RAMFC
-//! encodings, and reuses [`crate::gpu::gv100_irq_service::PMC_BIT_PGRAPH`] and
+//! encodings, reuses [`crate::fifo::kepler_pfifo_2a04::set_pfifo_2a04_low30_word`]
+//! for the 470-verified `0x2a04` low-30-bit timeout encoding, and reuses
+//! [`crate::gpu::gv100_irq_service::PMC_BIT_PGRAPH`] and
 //! [`crate::gpu::evo_pushbuf::irq_regs`] for shared interrupt register offsets.
 //! Closed-driver REA against the Kepler oracle (`470.256.02` `nv-kernel.o_binary`,
 //! since `580.178.04` has no Kepler HAL) is pending before any runtime wiring.
 
+use crate::fifo::kepler_pfifo_2a04::{set_pfifo_2a04_low30_word, PFIFO_REG_2A04};
 use crate::gpu::evo_pushbuf::irq_regs::{
     NV_PDISP_DSI_RM_INTR_EN0_AWAKEN, NV_PDISP_DSI_RM_INTR_EN0_SV,
 };
@@ -24,10 +27,9 @@ pub const PMC_ENABLE_PFIFO_BIT: u32 = 1 << 8;
 pub const PMC_ENABLE_PB_REG: u32 = 0x0000_0204;
 pub const PMC_ENABLE_PB_ALL: u32 = 0x7;
 
-/// Single global PFIFO engine timeout register (`0x2a04`).
-/// Cited from MIT-licensed `nouveau` `nvkm/engine/fifo/gk104.c`
-/// (`gk104_fifo_init_pbdmas`: `nvkm_mask(device, 0x002a04, 0xbfffffff, 0xbfffffff)`).
-pub const PFIFO_ENG_TIMEOUT_REG: u32 = 0x0000_2a04;
+/// Single global PFIFO engine timeout register (`0x2a04`), matching
+/// [`crate::fifo::kepler_pfifo_2a04::PFIFO_REG_2A04`].
+pub const PFIFO_ENG_TIMEOUT_REG: u32 = PFIFO_REG_2A04;
 
 /// GK104 PBDMA0..2 count, register stride (`0x2000`), and per-PBDMA base offsets
 /// (`nouveau` `nvkm/engine/fifo/gf100.c` `gf100_runq_init` and `gk104.c` `gk104_runq_init`).
@@ -91,9 +93,11 @@ pub const fn encode_ccsr_runlist_bits(ccsr_hi: u32, runlist: u32) -> u32 {
     (ccsr_hi & !0x000f_0000) | ((runlist & 0xf) << 16)
 }
 
-/// Sets PFIFO engine timeout bits (`0xbfff_ffff`) in `PFIFO_ENG_TIMEOUT_REG` (`0x002a04`).
+/// Sets the low 30 bits (`0x3fff_ffff`) in `PFIFO_ENG_TIMEOUT_REG` (`0x002a04`)
+/// while preserving bits `31:30`, delegating to
+/// [`crate::fifo::kepler_pfifo_2a04::set_pfifo_2a04_low30_word`].
 pub const fn pfifo_eng_timeout_init(old: u32) -> u32 {
-    old | 0xbfff_ffff
+    set_pfifo_2a04_low30_word(old)
 }
 
 /// Clears bits `[28]` and `[8]` (`0x1000_0100`) in `NV_PPBDMA_PTR_CTL` (`0x04013c + i*0x2000`).
@@ -106,8 +110,9 @@ pub const fn pbdma_ptr_ctl_init(old: u32) -> u32 {
 pub const fn translate_ramfc_write(offset: u32, mut val: u32) -> RamfcWriteAction {
     match offset {
         0x200 => {
-            // Kepler MMU v1 does not use Pascal+/Volta PDB_VER2 (bit 10).
-            val &= !(1 << 10);
+            // Kepler MMU v1 does not use Pascal+/Volta PDB_VER2 (bit 10)
+            // or the GM20x per-VAS 64 KiB big-page flag (bit 11).
+            val &= !((1 << 10) | (1 << 11));
             RamfcWriteAction::Write {
                 value: val,
                 extra: None,
@@ -198,6 +203,13 @@ mod tests {
     #[test]
     fn ramfc_translation_handles_kepler_differences() {
         assert_eq!(
+            translate_ramfc_write(0x200, 0x0000_1c01),
+            RamfcWriteAction::Write {
+                value: 0x0000_1001,
+                extra: None,
+            }
+        );
+        assert_eq!(
             translate_ramfc_write(0x200, 0x0000_0401),
             RamfcWriteAction::Write {
                 value: 0x0000_0001,
@@ -262,8 +274,10 @@ mod tests {
 
     #[test]
     fn pfifo_eng_timeout_and_pbdma_ptr_ctl_helpers_match_gk104() {
-        assert_eq!(pfifo_eng_timeout_init(0x4000_0000), 0xffff_ffff);
-        assert_eq!(pfifo_eng_timeout_init(0), 0xbfff_ffff);
+        assert_eq!(pfifo_eng_timeout_init(0), 0x3fff_ffff);
+        assert_eq!(pfifo_eng_timeout_init(0x4000_0000), 0x7fff_ffff);
+        assert_eq!(pfifo_eng_timeout_init(0x8000_0000), 0xbfff_ffff);
+        assert_eq!(pfifo_eng_timeout_init(0xc000_0000), 0xffff_ffff);
         assert_eq!(pbdma_ptr_ctl_init(0x1234_5100), 0x0234_5000);
     }
 
