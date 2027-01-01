@@ -517,13 +517,24 @@ fn read_edid_block_body(
     Ok(())
 }
 
+enum EdidBlockOutcome {
+    /// Block read and (if a MOT transaction was submitted) STOP succeeded.
+    Ok,
+    /// Block read failed with `INVALID_DATA`, and STOP succeeded (or no MOT
+    /// was submitted), so an optional extension may safely fall back.
+    RecoverableDataError,
+    /// Hard transport/PRI error, or STOP cleanup failed (preserving the
+    /// original read error when both read and STOP fail).
+    Fatal(NvStatus),
+}
+
 fn read_edid_block(
     io: &mut impl RegisterIo,
     port: u8,
     start_offset: u8,
     block: &mut [u8; 128],
     delay_us: &mut impl FnMut(u32),
-) -> Result<(), NvStatus> {
+) -> EdidBlockOutcome {
     let (opened, submitted) = aux_xfer_ack_retry_tracked(
         io,
         port,
@@ -534,17 +545,18 @@ fn read_edid_block(
         (16, &mut *delay_us),
     );
     let res = opened.and_then(|_| read_edid_block_body(io, port, block, delay_us));
-    if submitted {
-        // Always terminate an open MOT transaction with an address-only I2C STOP:
-        // on success propagate a STOP error; on failure preserve the original error.
-        let stop = aux_i2c_stop(io, port, 0x50, delay_us);
-        if res.is_ok() {
-            stop?;
-        } else {
-            crate::discard::status(stop);
-        }
+    let stop = if submitted {
+        // Always terminate an open MOT transaction with an address-only I2C STOP.
+        aux_i2c_stop(io, port, 0x50, delay_us).map(|_| ())
+    } else {
+        Ok(())
+    };
+    match (res, stop) {
+        (Ok(()), Ok(())) => EdidBlockOutcome::Ok,
+        (Ok(()), Err(stop_err)) => EdidBlockOutcome::Fatal(stop_err),
+        (Err(INVALID_DATA), Ok(())) => EdidBlockOutcome::RecoverableDataError,
+        (Err(read_err), _) => EdidBlockOutcome::Fatal(read_err),
     }
-    res
 }
 
 /// Reads a 128-byte (or 256-byte with 1 valid VESA EDID extension) EDID over
@@ -553,11 +565,12 @@ fn read_edid_block(
 /// Validates the 8-byte EDID 1.4 header (`00 ff ff ff ff ff ff 00`) and 8-bit checksum
 /// before copying into `out`. When an optional extension block is advertised
 /// (`base[126] >= 1`), validates both its extension tag and checksum; if the
-/// extension is unreadable (`INVALID_DATA`) or invalid, falls back to a self-consistent
-/// 128-byte base EDID with `out[126] = 0` and an updated `out[127]` checksum (and
-/// clamps `out[126] = 1` with updated checksum when returning 256 bytes for a display
-/// that advertised more than one extension). Hard transport/PRI errors propagate and
-/// leave `out` untouched.
+/// extension is unreadable (`INVALID_DATA`) with clean STOP cleanup or has an
+/// invalid tag/checksum, falls back to a self-consistent 128-byte base EDID with
+/// `out[126] = 0` and an updated `out[127]` checksum (and clamps `out[126] = 1`
+/// with updated checksum when returning 256 bytes for a display that advertised
+/// more than one extension). Hard transport/PRI errors and failed STOP cleanup
+/// propagate and leave `out` untouched.
 pub fn aux_read_edid(
     io: &mut impl RegisterIo,
     port: u8,
@@ -570,7 +583,11 @@ pub fn aux_read_edid(
     }
 
     let mut base = [0u8; 128];
-    read_edid_block(io, port, 0, &mut base, &mut delay_us)?;
+    match read_edid_block(io, port, 0, &mut base, &mut delay_us) {
+        EdidBlockOutcome::Ok => {}
+        EdidBlockOutcome::RecoverableDataError => return Err(INVALID_DATA),
+        EdidBlockOutcome::Fatal(err) => return Err(err),
+    }
 
     const EDID_HDR: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
     if !le::idx::eq(&base[0..8], &EDID_HDR) || edid_checksum(&base) != 0 {
@@ -581,16 +598,16 @@ pub fn aux_read_edid(
     if base[126] >= 1 {
         let mut ext = [0u8; 128];
         match read_edid_block(io, port, 128, &mut ext, &mut delay_us) {
-            Ok(()) if is_valid_edid_ext_tag(ext[0]) && edid_checksum(&ext) == 0 => {
+            EdidBlockOutcome::Ok if is_valid_edid_ext_tag(ext[0]) && edid_checksum(&ext) == 0 => {
                 set_edid_ext_count(&mut base, 1);
                 le::idx::copy(&mut out[0..128], &base);
                 le::idx::copy(&mut out[128..256], &ext);
                 return Ok(256);
             }
-            Ok(()) | Err(INVALID_DATA) => {
+            EdidBlockOutcome::Ok | EdidBlockOutcome::RecoverableDataError => {
                 set_edid_ext_count(&mut base, 0);
             }
-            Err(err) => return Err(err),
+            EdidBlockOutcome::Fatal(err) => return Err(err),
         }
     }
 
@@ -907,6 +924,7 @@ mod tests {
         stat_override: Option<u32>,
         /// Number of address-only I2C STOP requests to answer with `AUX_DEFER` (`0x0002_0000`).
         stop_defer_remaining: usize,
+        ext_stop_defer_remaining: usize,
         stop_deferred: bool,
         stop_attempts: usize,
         ctl_attempts: usize,
@@ -941,6 +959,7 @@ mod tests {
                 hpd: true,
                 stat_override: None,
                 stop_defer_remaining: 0,
+                ext_stop_defer_remaining: 0,
                 stop_deferred: false,
                 stop_attempts: 0,
                 ctl_attempts: 0,
@@ -1033,9 +1052,14 @@ mod tests {
                     self.last_address_only = (value & GK104_AUX_CTL_ADDRESS_ONLY) != 0;
                     if self.last_address_only {
                         self.stop_attempts += 1;
-                        self.stop_deferred = self.stop_defer_remaining > 0;
+                        let defer_counter = if self.ext_started {
+                            &mut self.ext_stop_defer_remaining
+                        } else {
+                            &mut self.stop_defer_remaining
+                        };
+                        self.stop_deferred = *defer_counter > 0;
                         if self.stop_deferred {
-                            self.stop_defer_remaining -= 1;
+                            *defer_counter -= 1;
                         } else if self.last_cmd == DP_AUX_CMD_I2C_READ {
                             self.i2c_open = false;
                         }
@@ -1377,6 +1401,32 @@ mod tests {
         );
         assert_eq!(regs.stop_attempts, 16);
         assert_eq!(exhaust_delays, 15 * GK104_AUX_DEFER_DELAY_US);
+        assert_eq!(untouched, [0x5a; 256]);
+
+        // Base STOP ACKs, optional extension reads cleanly, but extension STOP exhausts
+        // retries: must propagate INVALID_DATA (no fallback to Ok(128)) and leave `out` untouched.
+        let mut regs = MockGk104Aux::new(make_test_edid(true));
+        regs.ext_stop_defer_remaining = usize::MAX;
+        let mut ext_stop_delays = 0u32;
+        let mut untouched = [0x5a; 256];
+        assert_eq!(
+            aux_read_edid(&mut regs, 1, &mut untouched, |us| ext_stop_delays += us),
+            Err(INVALID_DATA)
+        );
+        assert_eq!(regs.stop_attempts, 17);
+        assert_eq!(ext_stop_delays, 15 * GK104_AUX_DEFER_DELAY_US);
+        assert_eq!(untouched, [0x5a; 256]);
+
+        // Both extension read and extension STOP fail (NACK): must preserve INVALID_DATA
+        // without falling back to base-only EDID, leaving `out` untouched.
+        let mut regs = MockGk104Aux::new(make_test_edid(true));
+        regs.ext_stat_override = Some(GK104_AUX_STAT_HPD_PLUGGED | 0x0001_0000);
+        let mut untouched = [0x5a; 256];
+        assert_eq!(
+            aux_read_edid(&mut regs, 1, &mut untouched, |_| {}),
+            Err(INVALID_DATA)
+        );
+        assert_eq!(regs.stop_attempts, 17);
         assert_eq!(untouched, [0x5a; 256]);
     }
 
