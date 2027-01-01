@@ -3215,7 +3215,8 @@ Existing entries keep their original numbers.
   - It stays awake while a program has a GPU VA space in UVM (CUDA), video memory is exported as a dma-buf, a head is
     lit, a KMS buffer has a BAR1 address, or something other than an open holds a runtime PM reference (`power/control`
     set to `on`). `power` names what blocked it at the last look.
-  - Every ioctl wakes every armed GPU, also one that is for another GPU.
+  - Every ioctl wakes every armed GPU, also one that is for another GPU, and fails with `EIO` while one of them does not
+    come back.
   - Each wake-up boots GSP-RM again and queues the free client heap to be zeroed (`zero_heap_after_sleep`), as after a
     system sleep. Stock's GCOFF also loses the memory; how long either takes per wake-up is not measured.
   - In a sleep no monitor is detected by the GPU. An ACPI display notification (`0x80`, `0x81`) wakes it, and after each

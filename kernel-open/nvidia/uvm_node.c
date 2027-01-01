@@ -4125,9 +4125,11 @@ static long nv_rs_uvm_ioctl_entry(struct file *file, unsigned int cmd, unsigned 
 
     if (result)
         return result;
-    awake = nv_rs_idle_get_all();
-    result = nv_rs_uvm_ioctl(file, cmd, arg);
-    nv_rs_idle_put_all(awake);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_uvm_ioctl(file, cmd, arg);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }

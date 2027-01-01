@@ -88,7 +88,7 @@ static struct pci_dev gpu;
 static struct nv_rs_pci pci = { .pdev = &gpu };
 static struct nv_rs_gpu_owner owner = { .pci = &pci };
 static int suspend_result, save_calls;
-static bool resume_requested, paused, polling = true, no_power;
+static bool deferred_resume, resume_requested, paused, polling = true, no_power;
 
 int runtime_suspend(void);
 int runtime_resume(void);
@@ -114,6 +114,11 @@ static int pm_runtime_suspend(struct device *d)
     error = runtime_suspend();
     if (!error)
         d->suspended = true;
+    if (!error && deferred_resume) { /* rpm_suspend(): a request that came during the callback */
+        deferred_resume = false;
+        resume(d);
+        return -EAGAIN;
+    }
     return error;
 }
 static void (*before_get)(void);
@@ -164,7 +169,8 @@ static bool lost;
 bool nv_rs_ga10x_not_back(u32 id) { return asleep || lost; }
 void nv_rs_ga10x_sleep_reserve(u32 id, bool r) { }
 bool nv_rs_ga10x_sleep_quiesce(u32 id) { return quiet; }
-bool nv_rs_ga10x_sleep_end(u32 id) { if (end_ok) paused = false; return end_ok; }
+static int ends;
+bool nv_rs_ga10x_sleep_end(u32 id) { ends++; if (end_ok) paused = false; return end_ok; }
 static int kms_suspends;
 void nv_rs_modeset_notify_suspend(u32 id) { polling = false; kms_suspends++; }
 
@@ -185,11 +191,14 @@ int runtime_suspend(void)
     if (nv_rs_idle_was_taken(&gpu))
         return -EBUSY;
     save_calls++;
-    if (!suspend_result)
+    if (!suspend_result) {
         asleep = true;
+        nv_rs_idle_entered(&gpu);
+    }
     return suspend_result;
 }
-int runtime_resume(void) { asleep = false; paused = false; nv_rs_idle_resumed(&gpu); return 0; }
+static int resumes;
+int runtime_resume(void) { resumes++; asleep = false; paused = false; nv_rs_idle_resumed(&gpu); return 0; }
 
 static struct nv_rs_idle_gpu *g = &nv_rs_idle_gpus[0];
 static void look(int times) { while (times--) run(&g->look.work); }
@@ -232,6 +241,7 @@ int main(void)
     }
     assert(nv_rs_idle_get_all() == 0 && !nv_rs_idle_armed(7));
     assert(nv_rs_idle_arm(&gpu, &owner, 7) == 0 && nv_rs_idle_armed(7) && !nv_rs_idle_armed(8));
+    assert(nv_rs_idle_status(7, &status) && status.blockers == NV_RS_IDLE_BLOCK_UNSUPPORTED); /* until it is known */
 
     /* the second unused look puts it to sleep, and a call wakes it */
     look(1);
@@ -320,6 +330,31 @@ int main(void)
     look(1);
     assert(nv_rs_idle_status(7, &status) && !status.used);
 
+    /* a program touches a mapping during the save: it slept and woke, and is cleaned up once */
+    ends = resumes = 0;
+    deferred_resume = true;
+    look(1);
+    assert(resumes == 1 && !ends && g->sleeps.v > 0);
+    awake_with(1);
+    /* the same, but it does not power on: the mappings stay away and the next use wakes it */
+    deferred_resume = no_power = true;
+    look(2);
+    asleep_now();
+    assert(nv_rs_idle_is_sleep(&gpu) && !ends);
+    /* a program's call is refused meanwhile, and leaves no reference */
+    assert(nv_rs_idle_enter(&taken) == -EIO && gpu.dev.usage == 0);
+    no_power = false;
+    assert(nv_rs_idle_enter(&taken) == 0 && taken == 1);
+    nv_rs_idle_put_all(taken);
+    awake_with(1);
+    /* a program touches a mapping after the last look for blockers, before the suspend */
+    save_calls = 0;
+    after_scan = touch;
+    look(4);
+    after_scan = NULL;
+    assert(!save_calls);
+    awake_with(1);
+
     /* a suspend that fails gives everything back; one whose channels stay off restarts the GPU */
     suspend_result = -EBUSY;
     look(4);
@@ -352,6 +387,7 @@ int main(void)
     awake_with(0);
     assert(!nv_rs_idle_not_back(7));
     lost = true; /* it woke without its state */
+    assert(nv_rs_idle_enter(&taken) == -EIO && gpu.dev.usage == 0);
     assert(nv_rs_idle_not_back(7) && !nv_rs_idle_not_back(8));
     lost = false;
 

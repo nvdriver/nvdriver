@@ -1253,7 +1253,7 @@ bool nv_rs_ga10x_sleep_outgrown(u32 gpu_id) { (void)gpu_id; return M.sleep_outgr
 int param_get_int(char *buffer, const struct kernel_param *kp) { (void)buffer; (void)kp; return 0; }
 bool nv_rs_ga10x_sleep_end(u32 gpu_id) { (void)gpu_id; return M.sleep_end_ok; }
 /* idle_power.c, which tests/offline/test_idle_power.py tests */
-static struct { int armed, disarmed, resumed, sleep_begin, sleep_end; unsigned int failed; bool sleeping, taken; } I;
+static struct { int entered, armed, disarmed, resumed, sleep_begin, sleep_end; unsigned int failed; bool sleeping, taken; } I;
 int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id) {
     (void)pdev; (void)owner; (void)gpu_id;
     I.armed++;
@@ -1262,6 +1262,7 @@ int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_
 void nv_rs_idle_disarm(struct pci_dev *pdev) { (void)pdev; I.disarmed++; }
 bool nv_rs_idle_is_sleep(struct pci_dev *pdev) { (void)pdev; return I.sleeping; }
 void nv_rs_idle_resumed(struct pci_dev *pdev) { (void)pdev; I.resumed++; I.sleeping = false; I.failed = 0; }
+void nv_rs_idle_entered(struct pci_dev *pdev) { (void)pdev; I.entered++; }
 bool nv_rs_idle_was_taken(struct pci_dev *pdev) { (void)pdev; return I.taken; }
 unsigned int nv_rs_idle_wake_failed(struct pci_dev *pdev) { (void)pdev; return ++I.failed; }
 void nv_rs_idle_system_sleep(bool begin) { if (begin) I.sleep_begin++; else I.sleep_end++; }
@@ -1425,7 +1426,7 @@ static void test_idle_sleep(void)
     assert(pm->runtime_suspend(&pdev.dev) == -EBUSY && M.sleep_save_calls == 0);
     I.taken = false;
     assert(pm->runtime_suspend(&pdev.dev) == 0);
-    assert(M.sleep_save_calls == 1 && !M.sleep_save_last_hibernate && M.ga10x_asleep && !pdev.state_saved);
+    assert(I.entered == 1 && M.sleep_save_calls == 1 && !M.sleep_save_last_hibernate && M.ga10x_asleep && !pdev.state_saved);
     /* The PM core calls it again only after a resume; a second save would be refused. */
     assert(pm->runtime_suspend(&pdev.dev) == -EBUSY && M.sleep_save_calls == 1);
     assert(pm->runtime_resume(&pdev.dev) == 0);
@@ -1437,7 +1438,8 @@ static void test_idle_sleep(void)
     pci_set_drvdata(&pdev, &M.owner_obj);
     I.sleeping = true;
     M.sleep_save_ret = -ENOMEM;
-    assert(pm->runtime_suspend(&pdev.dev) == -EBUSY && !M.ga10x_asleep && pci_is_enabled(&pdev));
+    I.entered = 0;
+    assert(pm->runtime_suspend(&pdev.dev) == -EBUSY && !M.ga10x_asleep && pci_is_enabled(&pdev) && !I.entered);
 
     /* It does not power on: the second failure gives the programs up, the third does not do so again. */
     M.sleep_save_ret = 0;

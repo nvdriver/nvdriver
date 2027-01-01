@@ -2168,7 +2168,7 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     (void)v;
     /* RmGetDynamicPowerManagementStatus (580.178.04 dynamic-power.c) */
     seq_printf(m, "Runtime D3 status:          %s\n",
-               fine ? "Enabled (fine-grained)" : rtd3 ? "Enabled (coarse-grained)" : "Not supported");
+               fine && !(idle.blockers & NV_RS_IDLE_BLOCK_UNSUPPORTED) ? "Enabled (fine-grained)" : rtd3 ? "Enabled (coarse-grained)" : "Not supported");
     seq_printf(m, "Video Memory:               %s\n", idle.asleep ? "Off" : "Active");
     seq_puts(m, "\nGPU Hardware Support:\n");
     seq_printf(m, " Video Memory Self Refresh: %s\n", nv_rs_supported_str(gcx & NV_RS_RMAPI_GCX_GC6));
@@ -2916,9 +2916,11 @@ static ssize_t nv_rs_proc_gpu_prio_write_entry(struct file *file, const char __u
 
     if (result)
         return result;
-    awake = nv_rs_idle_get_all();
-    result = nv_rs_proc_gpu_prio_write(file, ubuf, count, ppos);
-    nv_rs_idle_put_all(awake);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_proc_gpu_prio_write(file, ubuf, count, ppos);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
@@ -14303,9 +14305,11 @@ static long nv_rs_rmapi_ioctl_entry(struct file *file, unsigned int command, uns
 
     if (result)
         return result;
-    awake = nv_rs_idle_get_all();
-    result = nv_rs_rmapi_ioctl(file, command, argument);
-    nv_rs_idle_put_all(awake);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_rmapi_ioctl(file, command, argument);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
@@ -17238,9 +17242,11 @@ static int nv_rs_rmapi_gpu_open_file_entry(struct inode *inode, struct file *fil
 
     if (result)
         return result;
-    awake = nv_rs_idle_get_all();
-    result = nv_rs_rmapi_gpu_open_index((int)iminor(inode), inode, file);
-    nv_rs_idle_put_all(awake);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_rmapi_gpu_open_index((int)iminor(inode), inode, file);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
@@ -17251,9 +17257,11 @@ static int nv_rs_rmapi_gpu_cdev_open_entry(struct inode *inode, struct file *fil
 
     if (result)
         return result;
-    awake = nv_rs_idle_get_all();
-    result = nv_rs_rmapi_gpu_cdev_open(inode, file);
-    nv_rs_idle_put_all(awake);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_rmapi_gpu_cdev_open(inode, file);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }

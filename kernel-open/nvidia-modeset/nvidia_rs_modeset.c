@@ -4672,12 +4672,9 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 		dev->session_retention = NULL;
 	}
 	if (dev->rm_open) {
-		u32 awake = nv_rs_idle_get(dev->gpu_id);
-
 		if (dev->rm_open_lendable)
 			nv_rs_rmapi_kernel_open_lendable(dev->gpu_id, false);
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
-		nv_rs_idle_put_all(awake);
 		dev->rm_open = false;
 	}
 	{
@@ -4698,8 +4695,13 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
+	u32 awake;
+
 	if (!dev)
 		return;
+	/* Before the lock, which a wake-up may need. Without an RM open there is nothing to wake for, and a runtime suspend
+	 * may be what closes the device. */
+	awake = dev->rm_open ? nv_rs_idle_get(dev->gpu_id) : 0;
 
 	/* Final close programs the same display registers a concurrent open
 	 * would initialize for a new session on this GPU.  The device is off the
@@ -4710,6 +4712,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	mutex_lock(&nv_rs_kms_open_lock);
 	kms_put_device_locked(dev);
 	mutex_unlock(&nv_rs_kms_open_lock);
+	nv_rs_idle_put_all(awake);
 }
 
 static int kms_get_gpu_caps(struct nv_rs_kms_device *dev,
@@ -12302,14 +12305,6 @@ static int kms_awake_prepare_scanout(struct nv_rs_kms_device *dev, struct nv_rs_
 	return result;
 }
 
-static void kms_awake_close_device(struct nv_rs_kms_device *dev)
-{
-	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
-
-	kms_close_device(dev);
-	nv_rs_idle_put_all(awake);
-}
-
 /* The reasons of this module against an idle sleep of the GPU. A CPU mapping of a buffer in BAR1 would read ones from a
  * GPU that is off, and lose what is written. */
 static u32 kms_idle_blockers(u32 gpu_id)
@@ -12349,7 +12344,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->enumerate_gpus          = kms_enumerate_gpus;
 	out_ops->set_drm_callbacks       = kms_set_drm_callbacks;
 	out_ops->open_device             = kms_open_device;
-	out_ops->close_device            = kms_awake_close_device;
+	out_ops->close_device            = kms_close_device;
 	out_ops->get_gpu_caps            = kms_get_gpu_caps;
 	out_ops->query_connectors        = kms_awake_query_connectors;
 	out_ops->get_edid                = kms_awake_get_edid;
@@ -17900,9 +17895,12 @@ static __poll_t nv_rs_modeset_poll(struct file *file, poll_table *wait)
 
 static long nv_rs_modeset_ioctl_entry(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	u32 awake = nv_rs_idle_get_all();
-	long result = nv_rs_modeset_ioctl(file, cmd, arg);
+	u32 awake;
+	long result = nv_rs_idle_enter(&awake);
 
+	if (result)
+		return result;
+	result = nv_rs_modeset_ioctl(file, cmd, arg);
 	nv_rs_idle_put_all(awake);
 	return result;
 }
@@ -18148,10 +18146,8 @@ static void kms_deferred_put_work_fn(struct work_struct *work)
 		dev->bar1_deferred_puts = 0;
 		dev->bar1_put_queued = false;
 		spin_unlock_irqrestore(&kms_deferred_put_lock, flags);
-		awake = nv_rs_idle_get(dev->gpu_id);
 		while (puts--)
 			kms_close_device(dev);
-		nv_rs_idle_put_all(awake);
 	}
 }
 

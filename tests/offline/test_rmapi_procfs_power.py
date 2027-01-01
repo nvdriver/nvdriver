@@ -113,6 +113,7 @@ static void seq_printf(struct seq_file *m, const char *fmt, ...)
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define BIT(n) (1u << (n))
 struct nv_rs_idle_status { bool asleep, used; u32 blockers; u64 sleeps; }; /* idle_power.h */
+#define NV_RS_IDLE_BLOCK_UNSUPPORTED (1u << 4)
 static bool idle_armed;
 static struct nv_rs_idle_status idle_now;
 static bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out)

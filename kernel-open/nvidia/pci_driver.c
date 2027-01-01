@@ -1691,6 +1691,7 @@ static int nv_rs_pm_idle_suspend(struct pci_dev *pdev, u32 gpu_id)
     error = nv_rs_pm_enter_d3hot(pdev, true);
     if (error)
         dev_warn(&pdev->dev, "idle sleep: the PCI configuration was not saved (%d)\n", error);
+    nv_rs_idle_entered(pdev);
     return 0; /* saved and disabled: only a resume brings it back */
 }
 
