@@ -140,14 +140,14 @@ unsafe extern "C" {
     fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu_id: u32, inst_ptr: u64);
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
-    fn nv_rs_runtime_hshub_seq(pci: *mut c_void) -> u32;
+    fn nv_rs_runtime_hshub_seq(pci: *mut c_void) -> u64;
     fn nv_rs_runtime_request_hshub_update(
         pci: *mut c_void,
         cfg0: u32,
         cfg1: u32,
         cfg2: u32,
         cfg6: u32,
-        seq: u32,
+        snap_seq: u64,
     ) -> i32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_nvlink_link_log(
@@ -17584,7 +17584,7 @@ pub struct OwedTakeBackfills {
 /// for another peer's slot.
 #[derive(Clone, Copy)]
 struct HshubSnapshot {
-    seq: u32,
+    seq: u64,
     c0: u32,
     c1: u32,
     c2: u32,
@@ -17707,7 +17707,7 @@ fn write_hshub_direct_checked(eng: &LiveEngine, target: &HshubSnapshot) -> Optio
     Some(())
 }
 
-fn runtime_hshub_seq(pci: *mut c_void) -> u32 {
+fn runtime_hshub_seq(pci: *mut c_void) -> u64 {
     #[cfg(test)]
     {
         let _ = pci;
@@ -17724,7 +17724,7 @@ fn runtime_request_hshub_update(
     c0: u32,
     c1: u32,
     c2: u32,
-    seq: u32,
+    seq: u64,
 ) -> i32 {
     #[cfg(test)]
     if let Some(rc) = tests::mock_runtime_request_hshub_update(seq) {
@@ -17734,27 +17734,29 @@ fn runtime_request_hshub_update(
     unsafe { nv_rs_runtime_request_hshub_update(pci, c0, c1, c2, 0, seq) }
 }
 
-/// Runtime HSHUB request results that mean the parked runtime worker may still own or
-/// apply the update: `-EINPROGRESS` (a prior request is queued/in flight) and `-EBUSY`
-/// (a claimed request could not be drained). Direct MMIO fallback and route acceptance
-/// must not proceed while either is returned.
+/// Runtime HSHUB request results that mean the parked runtime worker may still apply the
+/// update (`nv_rs_runtime_request_hshub_update`, #3730): `-EINPROGRESS` (the worker is
+/// applying an update it has claimed) and `-ETIMEDOUT` (the words stay queued for the
+/// worker). Direct MMIO fallback and route acceptance must not proceed while either is
+/// returned.
 const RUNTIME_HSHUB_RC_IN_FLIGHT: i32 = -115;
-const RUNTIME_HSHUB_RC_DRAIN_TIMEOUT: i32 = -16;
+const RUNTIME_HSHUB_RC_QUEUED: i32 = -110;
 
-/// Returned when a completed worker update (or a new runtime session) superseded the
-/// snapshot carried by the request; the payload must be rebuilt from fresh registers.
+/// Returned when a completed worker update superseded the snapshot carried by the request;
+/// the payload must be rebuilt from fresh registers.
 const RUNTIME_HSHUB_RC_STALE_SNAPSHOT: i32 = -11;
 /// Snapshot rebuilds attempted after `-EAGAIN` before failing closed.
 const RUNTIME_HSHUB_STALE_REBUILDS: usize = 4;
 
 fn runtime_hshub_fence_blocks_direct(rc: i32) -> bool {
-    rc == RUNTIME_HSHUB_RC_IN_FLIGHT || rc == RUNTIME_HSHUB_RC_DRAIN_TIMEOUT
+    rc == RUNTIME_HSHUB_RC_IN_FLIGHT || rc == RUNTIME_HSHUB_RC_QUEUED
 }
 
 /// Programs one endpoint's HSHUB route, falling back to checked direct writes when the
-/// runtime request is rejected or cancelled/timed out, and returns only when the effective
-/// routing readback matches. A request that may still be applied by the runtime worker is
-/// never bypassed: the route update fails closed until the worker completes or is cancelled.
+/// runtime request is rejected (no parked worker, or the worker failed the update), and
+/// returns only when the effective routing readback matches. A request that may still be
+/// applied by the runtime worker (in flight or left queued after a timeout) is never
+/// bypassed: the route update fails closed.
 /// A payload whose snapshot predates a completed update (`-EAGAIN`) is rebuilt from a fresh
 /// checked snapshot instead of overwriting the newer route. Returns the effective post-write
 /// snapshot and the pre-write baseline the successful write was derived from (the rebuilt
@@ -22279,18 +22281,18 @@ mod tests {
         /// Test override for the runtime HSHUB update RPC (`None` calls the extern mock).
         static MOCK_RUNTIME_HSHUB_RC: Cell<Option<i32>> = const { Cell::new(None) };
         /// Runtime HSHUB handoff sequence observed by the mocked snapshot reader.
-        static MOCK_RUNTIME_HSHUB_SEQ: Cell<u32> = const { Cell::new(0) };
+        static MOCK_RUNTIME_HSHUB_SEQ: Cell<u64> = const { Cell::new(0) };
         /// Number of mocked runtime HSHUB requests admitted in the current test.
         static MOCK_RUNTIME_HSHUB_CALLS: Cell<usize> = const { Cell::new(0) };
         /// One-shot simulated worker completion: `(request_index, register, value)`.
         static MOCK_RUNTIME_HSHUB_REPAIR: Cell<Option<(usize, u64, u32)>> = const { Cell::new(None) };
     }
 
-    pub(super) fn mock_runtime_hshub_seq() -> u32 {
+    pub(super) fn mock_runtime_hshub_seq() -> u64 {
         MOCK_RUNTIME_HSHUB_SEQ.with(Cell::get)
     }
 
-    pub(super) fn mock_runtime_request_hshub_update(expected_seq: u32) -> Option<i32> {
+    pub(super) fn mock_runtime_request_hshub_update(expected_seq: u64) -> Option<i32> {
         let configured = MOCK_RUNTIME_HSHUB_RC.with(Cell::get)?;
         let call = MOCK_RUNTIME_HSHUB_CALLS.with(|cell| {
             let next = cell.get() + 1;
@@ -47937,13 +47939,13 @@ mod tests {
         assert!(pool.engines[0].p2p_peers.iter().all(|s| s.remote_gpu_id == 0));
 
         // A runtime request that may still be applied by the parked worker (-EINPROGRESS)
-        // or could not be drained (-EBUSY) must fail closed without direct MMIO fallback or
+        // or stays queued for it (-ETIMEDOUT) must fail closed without direct MMIO fallback or
         // peer publication, and retains pending route cleanup for the touched slot.
         mock.with(|m| {
             m.read_seq.clear();
             m.reg_writes.clear();
         });
-        for rc in [-115, -16] {
+        for rc in [-115, -110] {
             set_mock_runtime_hshub_update(Some(rc));
             assert_eq!(
                 pool.setup_p2p_mailbox(11, 0x1000, 0x2000, 12, 0x3000, 0x4000),
@@ -48425,7 +48427,7 @@ mod tests {
             generation: 1,
         };
         mock.with(|m| m.reg_writes.clear());
-        for rc in [-115, -16] {
+        for rc in [-115, -110] {
             set_mock_runtime_hshub_update(Some(rc));
             assert!(!pool.engines[0].clear_nvlink_peer_route_checked(0));
             mock.with(|m| {

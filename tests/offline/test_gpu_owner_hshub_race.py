@@ -1,4 +1,4 @@
-"""Deterministic host C tests for runtime HSHUB serialization, snapshots, and queued ordering."""
+"""Deterministic host C tests for runtime HSHUB serialization, snapshots, queued ordering and stale words."""
 from __future__ import annotations
 
 import subprocess
@@ -85,7 +85,8 @@ void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc);
 /*FUNCS*/
 struct req { u32 c[4]; int rc; bool done; };
 static struct nv_rs_pci g_pci = { 1 }; static struct task_struct g_worker = { 1 }; static struct nv_rs_gpu_owner g_owner;
-static int H(u32 a, u32 b, u32 c, u32 d) { return nv_rs_runtime_request_hshub_update(&g_pci, a, b, c, d); }
+/* Each caller builds its words from a fresh snapshot, as the Rust P2P path does. */
+static int H(u32 a, u32 b, u32 c, u32 d) { return nv_rs_runtime_request_hshub_update(&g_pci, a, b, c, d, nv_rs_runtime_hshub_seq(&g_pci)); }
 static int PW(void) { return nv_rs_runtime_park_wait(&g_pci); }
 static void HC(int rc) { nv_rs_runtime_hshub_complete(&g_pci, rc); }
 static void GA(u32 *o) { nv_rs_runtime_hshub_get_args(&g_pci, o); }
@@ -114,12 +115,17 @@ int main(int argc, char **argv) {
         mode = 0; waits = 0; struct req b = { { 0x401, 0x402, 0x403, 0x406 }, 0, 0 }; pthread_t tb; assert(!pthread_create(&tb, NULL, thr, &b));
         L(); while (comp_w < 1 && !b.done) swait(); pthread_mutex_unlock(&mu);
         GA(got); assert(!b.done && got[0] == 0x301 && got[3] == 0x306); HC(-5); chk_w(&b);
-        assert(PW() == 3); GA(got); assert(got[0] == 0x401 && got[1] == 0x402 && got[2] == 0x403 && got[3] == 0x406);
-        HC(0); assert(!pthread_join(tb, NULL) && b.rc == 0);
+        /* b's words predate the update that just completed: refused, not applied. */
+        assert(PW() == 2); assert(!pthread_join(tb, NULL) && b.rc == -EAGAIN);
         mode = 3; waits = 0; hook = h_hook; assert(H(0x501, 0x502, 0x503, 0x506) == -EINPROGRESS && waits == 2);
         waits = 0; assert(H(0x601, 0x602, 0x603, 0x606) == -EINPROGRESS && waits == 2);
         GA(got); assert(got[0] == 0x501 && got[3] == 0x506); HC(-5);
-        assert(PW() == 3); GA(got); assert(got[0] == 0x601 && got[1] == 0x602 && got[2] == 0x603 && got[3] == 0x606); HC(0); assert(PW() == 2);
+        assert(PW() == 2 && g_owner.runtime_hshub_rc == -EAGAIN && !g_owner.runtime_hshub_claimed_seq &&
+               g_owner.runtime_hshub_done_seq == g_owner.runtime_hshub_pending_seq);
+        assert(PW() == 2);
+        /* A stale snapshot is refused before anything is queued. */
+        u64 old = nv_rs_runtime_hshub_seq(&g_pci); mode = 2; waits = 0; hook = h_hook; assert(H(0x701, 0x702, 0x703, 0x706) == 0);
+        waits = 0; assert(nv_rs_runtime_request_hshub_update(&g_pci, 0x801, 0x802, 0x803, 0x806, old) == -EAGAIN && waits == 0);
     } else {
         struct req a = { { 0x101, 0x102, 0x103, 0x106 }, 0, 0 }, b = { { 0x201, 0x202, 0x203, 0x206 }, 0, 0 };
         pthread_t ta, tb; assert(!pthread_create(&ta, NULL, thr, &a));
@@ -127,16 +133,26 @@ int main(int argc, char **argv) {
         L(); while (mu_w < 1 && comp_w < 2 && !b.done) swait(); pthread_mutex_unlock(&mu);
         u32 ga[4] = { 0 }, gb[4] = { 0 }; GA(ga); assert(ga[0] == 0x101 && ga[1] == 0x102 && ga[2] == 0x103 && ga[3] == 0x106);
         HC(-5); assert(!pthread_join(ta, NULL) && a.rc == -5);
-        L(); while (comp_w < 1 && !b.done) swait(); pthread_mutex_unlock(&mu); HC(0); chk_w(&b); assert(PW() == 3);
+        /* b read its snapshot before a completed, so it is refused once it gets the lock. */
+        assert(!pthread_join(tb, NULL) && b.rc == -EAGAIN && PW() == 2);
+        b.done = 0; assert(!pthread_create(&tb, NULL, thr, &b));
+        L(); while (comp_w < 1 && !b.done) swait(); pthread_mutex_unlock(&mu); chk_w(&b); assert(PW() == 3);
         GA(gb); assert(gb[0] == 0x201 && gb[1] == 0x202 && gb[2] == 0x203 && gb[3] == 0x206); HC(0); assert(!pthread_join(tb, NULL) && b.rc == 0);
         struct req a2 = { { 0x701, 0x702, 0x703, 0x706 }, 0, 0 }, b2 = { { 0x801, 0x802, 0x803, 0x806 }, 0, 0 };
         assert(!pthread_create(&ta, NULL, thr, &a2)); L(); while (comp_w < 1) swait(); pthread_mutex_unlock(&mu);
         assert(PW() == 3 && !pthread_create(&tb, NULL, thr, &b2)); L(); while (mu_w < 1 && !b2.done) swait(); pthread_mutex_unlock(&mu);
-        WRITE_ONCE(g_owner.runtime_parked, false); HC(0); assert(!pthread_join(ta, NULL) && !pthread_join(tb, NULL) && a2.rc == 0 && b2.rc == -ENODEV);
+        WRITE_ONCE(g_owner.runtime_parked, false); HC(0); assert(!pthread_join(ta, NULL) && !pthread_join(tb, NULL) && a2.rc == 0 && b2.rc == -EAGAIN);
+        /* Fresh words without a parked worker may be written directly. */
+        assert(H(0x901, 0x902, 0x903, 0x906) == -ENODEV);
         mode = 3; waits = 0; hook = h_hook; g_owner = (struct nv_rs_gpu_owner){ .pci = &g_pci, .runtime_task = &g_worker, .runtime_parked = true };
-        assert(H(1, 2, 3, 4) == -EINPROGRESS); mode = 0; struct req b3 = { { 5, 6, 7, 8 }, 0, 0 }; assert(!pthread_create(&tb, NULL, thr, &b3));
+        assert(H(1, 2, 3, 4) == -EINPROGRESS);
+        /* A stop does not turn an update the worker still applies into permission for direct writes. */
+        WRITE_ONCE(g_owner.runtime_stop_req, true); waits = 0; assert(H(9, 9, 9, 9) == -EINPROGRESS && waits == 0);
+        WRITE_ONCE(g_owner.runtime_stop_req, false);
+        mode = 0; struct req b3 = { { 5, 6, 7, 8 }, 0, 0 }; assert(!pthread_create(&tb, NULL, thr, &b3));
         L(); while (comp_w < 1 && !b3.done) swait(); pthread_mutex_unlock(&mu);
-        WRITE_ONCE(g_owner.runtime_stop_req, true); HC(0); chk_w(&b3); assert(PW() == 0 && !pthread_join(tb, NULL) && b3.rc == -ENODEV);
+        /* The stop refuses b3's queued words, which the completed update made stale, with -EAGAIN. */
+        WRITE_ONCE(g_owner.runtime_stop_req, true); HC(0); chk_w(&b3); assert(PW() == 0 && !pthread_join(tb, NULL) && b3.rc == -EAGAIN);
     }
     return 0;
 }"""

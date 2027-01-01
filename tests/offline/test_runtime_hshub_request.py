@@ -1,4 +1,8 @@
-"""Verbatim HSHUB request code of gpu_owner.c with a scripted runtime worker."""
+"""Verbatim HSHUB request code of gpu_owner.c with a scripted runtime worker.
+
+Single-threaded: each wait of a caller runs one scripted step of the runtime thread. Callers that
+race for runtime_hshub_lock are covered by test_gpu_owner_hshub_race.py.
+"""
 
 import os
 from pathlib import Path
@@ -6,22 +10,18 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from ._modeset_source import extract_function
+else:
+    from _modeset_source import extract_function
+
 OWNER_C = Path(__file__).parents[2] / "kernel-open/nvidia/gpu_owner.c"
 
 
-def function(signature: str) -> str:
-    source = OWNER_C.read_text(encoding="utf-8")
-    start = source.index("\n" + signature + "(") + 1
-    return source[start:source.index("\n}", start) + 2] + "\n"
-
-
-def restart() -> str:
-    """The part of the runtime start that resets the HSHUB request."""
-    body = function("int nv_rs_gpu_owner_runtime_start")
-    start = body.index("spin_lock(&owner->runtime_hshub_spin);")
-    end = "spin_unlock(&owner->runtime_hshub_spin);"
-    body = body[start:body.index(end, start) + len(end)]
-    return "static void restart_request(struct nv_rs_gpu_owner *owner)\n{\n    " + body + "\n}\n"
+def owner_struct(source: str) -> str:
+    """The owner struct and the runtime wait constants, verbatim."""
+    start = source.index("enum nv_rs_worker_state {")
+    return source[start:source.index("\n", source.index("#define NV_RS_RUNTIME_IDLE_POLL_NS", start))] + "\n"
 
 
 PRELUDE = r"""
@@ -29,54 +29,63 @@ PRELUDE = r"""
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-typedef unsigned int u32;
-typedef int atomic_t;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef struct { int v; } atomic_t;
+typedef struct { int held; } spinlock_t;
+typedef struct { int unused; } wait_queue_head_t;
+struct mutex { int held; };
 struct completion { int done; };
+struct work_struct { int unused; };
+struct delayed_work { int unused; };
+struct miscdevice { int unused; };
+struct nv_rs_gpu_key { int unused; };
 struct nv_rs_pci { int unused; };
-struct nv_rs_gpu_owner {
-    struct completion runtime_hshub_done, runtime_gr_reset_done;
-    bool runtime_parked, runtime_stop_req, runtime_hshub_req, runtime_pm_parked;
-    u32 runtime_hshub_cfg[4];
-    u32 runtime_hshub_state, runtime_hshub_seq, runtime_hshub_token;
-    int runtime_hshub_rc, runtime_wq, runtime_hshub_spin;
-    atomic_t runtime_gr_reset_state;
-    void *runtime_task;
-};
+struct task_struct { int unused; };
+/*STRUCT*/
 static struct nv_rs_gpu_owner owner;
-/* Not &owner: the driver code has a local of that name. */
-static int runtime_thread;
+static struct task_struct runtime_thread;
 static struct nv_rs_pci pci;
-#define current ((void *)&runtime_thread)
+#define current (&runtime_thread)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_store_release(p, v) (*(p) = (v))
-#define atomic_read(p) (*(p))
-#define msecs_to_jiffies(ms) (ms)
-#define spin_lock(l) assert(++*(l) == 1)
-#define spin_unlock(l) assert(--*(l) == 0)
-#define wake_up(q) ((void)(q))
+#define NSEC_PER_MSEC 1000000UL
+#define TASK_IDLE 0
+#define ns_to_ktime(ns) (ns)
+#define NV_RS_WAIT_TIMEOUT(mod, exp, ...) (exp)
 #define wait_event_idle_timeout(q, cond, t) ((void)(cond))
+#define __wait_event_hrtimeout(q, cond, t, state) ((void)(cond))
+static int atomic_read(atomic_t *p) { return p->v; }
 static int atomic_cmpxchg(atomic_t *p, int old, int new_value)
 {
-    int was = *p;
+    int was = p->v;
     if (was == old)
-        *p = new_value;
+        p->v = new_value;
     return was;
 }
+static unsigned long msecs_to_jiffies(unsigned long ms) { return ms; }
+static void spin_lock(spinlock_t *l) { assert(++l->held == 1); }
+static void spin_unlock(spinlock_t *l) { assert(--l->held == 0); }
+static void mutex_lock(struct mutex *m) { assert(++m->held == 1); }
+static void mutex_unlock(struct mutex *m) { assert(--m->held == 0); }
+static void wake_up(wait_queue_head_t *q) { (void)q; }
 static struct nv_rs_gpu_owner *find_runtime_owner(struct nv_rs_pci *p) { (void)p; return &owner; }
 static void reinit_completion(struct completion *c) { c->done = 0; }
 static void complete(struct completion *c) { c->done++; }
 /* One entry for each wait of a caller: what the thread does during it. */
-static void (*script[4])(void);
+static void (*script[8])(void);
 static int waits;
 /* The wait that ends as a timeout although the completion arrived at its end. */
 static int expired_wait;
 static unsigned long wait_for_completion_timeout(struct completion *c, unsigned long timeout)
 {
     int n = waits++;
-    assert(n < 4 && !owner.runtime_hshub_spin);
+    /* A caller waits with runtime_hshub_lock held and runtime_gr_reset_spin released. */
+    assert(n < 8 && owner.runtime_hshub_lock.held == 1 && !owner.runtime_gr_reset_spin.held);
     /* A completion that is left over ends the wait before the thread can act. */
     if (script[n] && !c->done)
         script[n]();
@@ -85,7 +94,7 @@ static unsigned long wait_for_completion_timeout(struct completion *c, unsigned 
     c->done--;
     return timeout;
 }
-static int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p, void (*f)(void *), void *ctx)
+static int nv_rs_pci_call_while_operational(struct nv_rs_pci *p, void (*f)(void *), void *ctx)
 {
     (void)p;
     if (f)
@@ -97,6 +106,9 @@ static void nv_rs_rm_api_lock(void) {}
 static void nv_rs_rm_api_unlock(void) {}
 static void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *p) { (void)p; }
 static void nv_rs_pci_power_get_noresume(struct nv_rs_pci *p) { (void)p; }
+void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *p, int rc);
+void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *p, int rc) { (void)p; (void)rc; }
+void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc);
 """
 
 MAIN = r"""
@@ -104,7 +116,7 @@ MAIN = r"""
 
 /* What the runtime thread has taken. Only cfg0 tells the requests apart. */
 static u32 taken[4];
-static int request_at(u32 cfg0, u32 seq)
+static int request_at(u32 cfg0, u64 seq)
 {
     return nv_rs_runtime_request_hshub_update(&pci, cfg0, 0, 0, 0, seq);
 }
@@ -120,10 +132,13 @@ static void finish(void) { nv_rs_runtime_hshub_complete(&pci, 0); }
 static void fail(void) { nv_rs_runtime_hshub_complete(&pci, -5); }
 static void claim_and_finish(void) { claim(); finish(); }
 static void claim_and_fail(void) { claim(); fail(); }
-static int other_rc;
-static void second_caller(void) { other_rc = request(2); }
-static void claim_finish_second_caller(void) { claim_and_finish(); second_caller(); }
-static void restart(void) { restart_request(&owner); }
+/* The thread finds only stale words and refuses them without taking them. */
+static void refuse_stale(void) { assert(event() == 2); }
+static void stop_thread(void)
+{
+    owner.runtime_stop_req = true;
+    assert(event() == 0);
+}
 
 static void reset(void)
 {
@@ -135,16 +150,20 @@ static void reset(void)
 
 static int run(const char *name)
 {
-    u32 seq;
+    u64 seq;
 
     reset();
     if (!strcmp(name, "unclaimed")) {
-        /* The thread is in a long tick for the whole wait of the caller. */
-        CHECK(request(1) == -ETIMEDOUT);
-        CHECK(event() != 3);
-        CHECK(waits == 1);
-        script[1] = claim_and_finish;
-        CHECK(request(2) == 0 && taken[0] == 2);
+        /* The thread is in a long tick for the whole wait: the words stay queued. */
+        CHECK(request(1) == -ETIMEDOUT && waits == 1);
+        /* Nothing completed, so the next words are fresh and replace the queued ones. */
+        CHECK(request(2) == -ETIMEDOUT && waits == 2);
+        claim();
+        CHECK(taken[0] == 2);
+        finish();
+        CHECK(event() == 2);
+        script[2] = claim_and_finish;
+        CHECK(request(3) == 0 && taken[0] == 3);
     } else if (!strcmp(name, "claimed")) {
         /* The thread ends the request during the second wait; its rc is the result. */
         script[0] = claim;
@@ -152,15 +171,14 @@ static int run(const char *name)
         CHECK(request(1) == -5 && waits == 2);
     } else if (!strcmp(name, "stuck")) {
         script[0] = claim;
-        CHECK(request(1) == -EBUSY);
-        CHECK(waits == 2);
-        /* The next caller must not get the end of the first request as its own. */
+        CHECK(request(1) == -EINPROGRESS && waits == 2);
+        /* The first request ends during the next one, whose words predate it: they are
+         * refused, and the first request's result is not credited to the second. */
         script[2] = finish;
-        CHECK(request(2) == -EINPROGRESS);
-        CHECK(waits == 2 && taken[0] == 1 && event() != 3);
-        finish();
-        script[2] = claim_and_fail;
-        CHECK(request(3) == -5 && waits == 3 && taken[0] == 3);
+        script[3] = refuse_stale;
+        CHECK(request(2) == -EAGAIN && waits == 4 && taken[0] == 1);
+        script[4] = claim_and_fail;
+        CHECK(request(3) == -5 && waits == 5 && taken[0] == 3);
     } else if (!strcmp(name, "completion_at_timeout")) {
         script[0] = claim_and_finish;
         expired_wait = 1;
@@ -168,50 +186,47 @@ static int run(const char *name)
         /* The completion that nobody took must not end the next wait. */
         script[1] = claim_and_finish;
         CHECK(request(2) == 0 && taken[0] == 2);
-    } else if (!strcmp(name, "two_callers")) {
-        /* The first request is still open. */
-        script[0] = second_caller;
-        CHECK(request(1) == -ETIMEDOUT && other_rc == -EINPROGRESS && waits == 1);
-        /* The first request is done, but its caller has not read the result yet. */
-        reset();
-        script[0] = claim_finish_second_caller;
-        script[1] = claim_and_fail;
-        CHECK(request(1) == -EBUSY && other_rc == -5 && taken[0] == 2);
     } else if (!strcmp(name, "stale_snapshot")) {
         /* The words hold the routes of all peers, so an old copy must not be applied. */
         seq = nv_rs_runtime_hshub_seq(&pci);
         script[0] = claim_and_finish;
         CHECK(request(1) == 0);
         CHECK(request_at(2, seq) == -EAGAIN);
-        CHECK(waits == 1 && event() != 3);
+        CHECK(waits == 1 && event() == 2);
         /* -ENODEV permits a direct write, so it must not hide an old copy. */
         owner.runtime_stop_req = true;
         CHECK(request_at(2, seq) == -EAGAIN);
-    } else if (!strcmp(name, "restart")) {
-        seq = nv_rs_runtime_hshub_seq(&pci);
-        script[0] = restart;
-        CHECK(request(1) == -EBUSY);
-        CHECK(event() != 3);
-        CHECK(request_at(2, seq) == -EAGAIN);
-        script[1] = claim_and_finish;
-        CHECK(request(3) == 0 && taken[0] == 3);
+        CHECK(request(3) == -ENODEV && waits == 1);
+    } else if (!strcmp(name, "stop_refuses")) {
+        /* A stop refuses fresh queued words with -ENODEV. */
+        CHECK(request(1) == -ETIMEDOUT);
+        owner.runtime_stop_req = true;
+        CHECK(event() == 0 && owner.runtime_hshub_rc == -ENODEV && !owner.runtime_hshub_claimed_seq);
+        CHECK(owner.runtime_hshub_done_seq == owner.runtime_hshub_pending_seq);
+        /* Words queued behind an update that completed since are refused with -EAGAIN. */
+        reset();
+        script[0] = claim;
+        CHECK(request(1) == -EINPROGRESS);
+        script[2] = finish;
+        script[3] = stop_thread;
+        CHECK(request(2) == -EAGAIN && waits == 4 && taken[0] == 1);
     } else {
         CHECK(!strcmp(name, "stop"));
         /* A stop does not hide a request that the thread still holds. */
         script[0] = claim;
-        CHECK(request(1) == -EBUSY);
+        CHECK(request(1) == -EINPROGRESS && waits == 2);
         owner.runtime_stop_req = true;
         CHECK(request(2) == -EINPROGRESS);
         finish();
         CHECK(request(3) == -ENODEV && waits == 2);
         /* The thread stops and does not take the open request. */
         reset();
-        owner.runtime_hshub_state = 1;
-        owner.runtime_hshub_req = true;
+        owner.runtime_hshub_pending_seq = 1;
         owner.runtime_stop_req = true;
-        CHECK(event() == 0 && owner.runtime_hshub_state == 1);
+        CHECK(event() == 0 && !owner.runtime_hshub_claimed_seq && taken[0] == 0);
+        CHECK(owner.runtime_hshub_done_seq == 1 && owner.runtime_hshub_rc == -ENODEV);
     }
-    CHECK(!owner.runtime_hshub_spin);
+    CHECK(!owner.runtime_gr_reset_spin.held && !owner.runtime_hshub_lock.held);
     return 0;
 }
 
@@ -226,26 +241,30 @@ int main(int argc, char **argv)
 class HshubRequestTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        source = OWNER_C.read_text(encoding="utf-8")
         signatures = (
-            "static bool nv_rs_runtime_hshub_claim",
-            "u32 nv_rs_runtime_hshub_seq",
-            "void nv_rs_runtime_hshub_complete",
-            "void nv_rs_runtime_hshub_get_args",
-            "int nv_rs_runtime_park_wait",
-            "int nv_rs_runtime_request_hshub_update",
+            "static bool nv_rs_runtime_hshub_pending_stale(",
+            "static bool nv_rs_runtime_hshub_claim(",
+            "static void nv_rs_runtime_refuse_requests(",
+            "int nv_rs_runtime_park_wait(",
+            "void nv_rs_runtime_hshub_get_args(",
+            "u64 nv_rs_runtime_hshub_seq(",
+            "void nv_rs_runtime_hshub_complete(",
+            "int nv_rs_runtime_request_hshub_update(",
         )
-        source = PRELUDE + "".join(map(function, signatures)) + restart() + MAIN
+        functions = "\n".join(extract_function(source, s) for s in signatures)
+        program = PRELUDE.replace("/*STRUCT*/", owner_struct(source)) + functions + "\n" + MAIN
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         src, cls.binary = os.path.join(tmp.name, "t.c"), os.path.join(tmp.name, "t")
-        Path(src).write_text(source, encoding="utf-8")
+        Path(src).write_text(program, encoding="utf-8")
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", src, "-o", cls.binary], check=True)
 
     def run_case(self, case: str) -> None:
         done = subprocess.run([self.binary, case], capture_output=True, text=True, timeout=10)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
-    def test_an_unclaimed_request_is_withdrawn(self):
+    def test_unclaimed_words_stay_queued_and_the_newest_win(self):
         self.run_case("unclaimed")
 
     def test_a_claimed_request_returns_its_own_result(self):
@@ -257,14 +276,11 @@ class HshubRequestTests(unittest.TestCase):
     def test_a_completion_at_the_timeout_is_the_result(self):
         self.run_case("completion_at_timeout")
 
-    def test_two_callers_never_share_a_result(self):
-        self.run_case("two_callers")
-
     def test_an_old_snapshot_is_refused(self):
         self.run_case("stale_snapshot")
 
-    def test_a_restart_drops_the_open_request(self):
-        self.run_case("restart")
+    def test_a_stop_refuses_queued_words(self):
+        self.run_case("stop_refuses")
 
     def test_a_stop_takes_nothing_and_hides_nothing(self):
         self.run_case("stop")
