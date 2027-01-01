@@ -417,6 +417,40 @@ class NvRsTraceTests(unittest.TestCase):
     def test_kernel_emitters_one_arg_assign_str(self) -> None:
         self._compile_and_run_kernel(["-DNV_RS_ASSIGN_STR_ONE_ARG=1"])
 
+    def test_default_module_build_compiles_without_tracepoints(self) -> None:
+        # Default module builds define KBUILD_MODNAME and leave the tracepoint header out; every emitter must still compile.
+        compiler = shutil.which("cc")
+        if not compiler:
+            self.skipTest("requires cc")
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            inc_dir = td / "include"
+            _write_mock_headers(inc_dir)
+            obj = td / "nv_rs_trace.o"
+            cmd = [
+                compiler,
+                "-std=gnu11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wmissing-prototypes",
+                "-Wstrict-prototypes",
+                "-D__KERNEL__",
+                '-DKBUILD_MODNAME="nvidia_rs"',
+                "-I",
+                str(inc_dir),
+                "-I",
+                str(COMMON_DIR),
+                "-I",
+                str(NVIDIA_DIR),
+                "-c",
+                str(TRACE_C),
+                "-o",
+                str(obj),
+            ]
+            subprocess.run(cmd, check=True, timeout=SUBPROCESS_TIMEOUT)
+
     def test_nonkernel_host_fixture_stubs_and_macros(self) -> None:
         compiler = shutil.which("cc")
         if not compiler:

@@ -56,6 +56,11 @@ EXPORT_SYMBOL(nv_rs_trace_fail);
 
 void nv_rs_trace_rm_alloc(u32 client, u32 object, u32 class_id, u32 status, u64 size)
 {
+/* stock divergence SD-5247: default KBUILD_MODNAME builds disable tracepoint registration unless -DNV_RS_GPL_TRACEPOINTS=1. */
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_TRACEPOINTS)
 	trace_rm_alloc(client, object, class_id, status, size);
+#else
+	(void)client; (void)object; (void)class_id; (void)status; (void)size;
+#endif
 }
 EXPORT_SYMBOL(nv_rs_trace_rm_alloc);
