@@ -223,6 +223,7 @@ pub mod intr_init;
 pub mod intr_routing;
 pub mod intr_table;
 pub mod kchan;
+pub mod kepler_bar1;
 pub mod kepler_clk_1371c0;
 pub mod kepler_flag_bits;
 pub mod kepler_gr_bundle;
