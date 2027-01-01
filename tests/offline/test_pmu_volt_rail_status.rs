@@ -7172,12 +7172,22 @@ fn without_the_curve_a_pcie_card_stays_at_its_vbios_boost_clock() {
             ask(|asked| asked.lock = (GpcClockLock { min_ndiv: 204, max_ndiv: 204 }, 1));
             ticks_within_the_curve(io, &mut run, 5);
             assert!(io.registers.gpc_ndiv() <= 184, "{parameter}: {}", io.registers.gpc_ndiv());
-            // Idle and wake do not lift it either.
+            // Idle, then the same lock wakes the card, without a power limit: neither the wake nor the thermal
+            // ticks after it lift the clock above the limit.
             ask(|asked| (asked.lock, asked.gpu_pct, asked.idle_khz) = ((GpcClockLock::UNLOCKED, 2), 0, 0));
             ticks_within_the_curve(io, &mut run, 10);
             assert!(io.registers.gpc_ndiv() <= 74);
-            ask(|asked| asked.gpu_pct = 100);
-            ticks_within_the_curve(io, &mut run, 10);
+            ask(|asked| (asked.power_limit_mw, asked.ina3221_mw) = (0, None));
+            ask(|asked| asked.lock = (GpcClockLock { min_ndiv: 190, max_ndiv: 204 }, 3));
+            for tick in 0..50 {
+                tick_once(io, &mut run);
+                assert!(io.registers.gpc_ndiv() <= 184, "{parameter} tick {tick}: {}", io.registers.gpc_ndiv());
+            }
+            ask(|asked| (asked.lock, asked.gpu_pct) = ((GpcClockLock::UNLOCKED, 4), 100));
+            for tick in 0..50 {
+                tick_once(io, &mut run);
+                assert!(io.registers.gpc_ndiv() <= 184, "{parameter} tick {tick}: {}", io.registers.gpc_ndiv());
+            }
             assert_eq!(io.registers.gpc_ndiv(), 184, "{parameter}");
             VBIOS_BOOST_MHZ.set(Some(1_530));
         });

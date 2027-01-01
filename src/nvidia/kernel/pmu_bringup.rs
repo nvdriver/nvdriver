@@ -4677,7 +4677,8 @@ fn run_runtime_engines(
                                                             )
                                                             .0
                                                         };
-                                                        st.max_gpc_ndiv = safe_max;
+                                                        // SD-5479: the thermal ticks write up to this ceiling.
+                                                        st.max_gpc_ndiv = safe_max.min(p0_state.gpc_limit);
                                                         tick_aux.last_target_gpc = full_target;
                                                     }
                                                 }
@@ -4771,6 +4772,8 @@ fn run_runtime_engines(
                                             eff_max = eff_max.min(
                                                 tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                             );
+                                            // SD-5479: this tick writes without `cap_on_rail`.
+                                            eff_max = eff_max.min(p0_state.gpc_limit);
                                             st.max_gpc_ndiv = eff_max;
                                             st.fabric_cap = nv_rs_core::gpu::gv100_p0_boost::fallback_fabric_cap(
                                                 tick_aux.wake_fallback_cap,

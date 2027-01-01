@@ -352,6 +352,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertIn("let raw_new_req_gpc = asked_new_req_gpc.min(p0_state.gpc_limit);", source)
         self.assertEqual(source.count("p0_state.pmu_volt_loaded, tick_aux.live_volt_uv, p0_state.gpc_limit, );"), 3)
         self.assertIn("if st.card.is_some() { st.gpc_limit = u16::MAX; }", source)
+        self.assertIn("st.max_gpc_ndiv = safe_max.min(p0_state.gpc_limit);", source)
+        self.assertIn("eff_max = eff_max.min(p0_state.gpc_limit); st.max_gpc_ndiv = eff_max;", source)
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
         # The log says which limited input nobody watches.
