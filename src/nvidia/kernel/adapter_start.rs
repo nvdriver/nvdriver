@@ -7815,6 +7815,7 @@ mod pm_verify_tests {
     const RAISED: &str = "gp100_clock: raised at the voltage of the VBIOS, the core clock in steps of 12.656 MHz: 80";
     const BACK: &str = "gp100_clock: back at the clocks of the VBIOS, the core clock in steps of 12.656 MHz: 32";
     const NOT_AS_EXPECTED: &str = "gp100_clock: a clock is not as expected";
+    const BOOST_REFUSED: &str = "gp100_clock: a core clock above 80 (1012.5 MHz) needs a voltage from this card's VBIOS V/F curve, which does not decode yet; it runs at 80 and no voltage is written, asked for: 105";
 
     fn set_clock_words(words: [u32; 4]) {
         for (request, word) in CLOCK_REQUESTS.into_iter().zip(words) {
@@ -7968,6 +7969,42 @@ mod pm_verify_tests {
             assert_eq!(clock_words(), VBIOS_CLOCKS);
             log_lines();
             assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
+        });
+    }
+
+    /// Stock divergence SD-P100BOOST: `gp100_gpc_ndiv` above 80 (here 105, stock's 1328.9 MHz
+    /// under load) runs at 80, the log says why once, and neither voltage regulator is written.
+    #[test]
+    fn a_p100_core_clock_above_80_runs_at_80_and_writes_no_voltage() {
+        use crate::gp100_signed_gr::tests::{clock_ndiv, log_lines, raise, with_gpc_ndiv, Files};
+        const VOLTAGE: [u64; 4] = [0x2_0340, 0x2_0344, 0x2_0348, 0x2_034c];
+        const VOLTAGE_WORDS: [u32; 4] = [0xa0, 0x8000_0040, 0xa0, 0x8000_0044];
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, PCIE_16GB);
+        set_clock_words(VBIOS_CLOCKS);
+        set_celsius(Some(40));
+        for (register, word) in VOLTAGE.into_iter().zip(VOLTAGE_WORDS) {
+            // SAFETY: the fixture owns this register map.
+            unsafe { fixture_mmio_set(register, word) };
+        }
+        let lease = gpu.lease();
+        Files::good().with_running(|mut gr| {
+            log_lines();
+            // SAFETY: process context, and no other guard of this card is held.
+            let mut guard = unsafe { lease.lock_register_io() }.unwrap();
+            assert!(with_gpc_ndiv(105, || raise(&mut gr, &mut guard)));
+            drop(guard);
+            assert_eq!((clock_words(), clock_ndiv(&mut gr)), (RAISED_CLOCKS, Some(80)));
+            let log = log_lines();
+            assert_eq!(log.matches(BOOST_REFUSED).count(), 1, "{log}");
+            assert!(log.contains(RAISED), "{log}");
+            with_gpc_ndiv(105, || checks(&lease, &mut gr, true, 10));
+            assert_eq!((clock_words(), log_lines()), (RAISED_CLOCKS, String::new()));
+            // SAFETY: the fixture owns this register map.
+            let voltage = VOLTAGE.map(|register| unsafe { fixture_mmio_get(register) });
+            assert_eq!(voltage, VOLTAGE_WORDS);
+            assert_eq!(super::retire_signed_gr(&lease, Some(gr)), Ok(()));
             assert_eq!(clock_words(), VBIOS_CLOCKS);
         });
     }

@@ -485,7 +485,7 @@ Existing entries keep their original numbers.
   divergence SD-5484`; `src/nvidia/src/gpu/gp100_open_loop.rs` (SD-5140); `gp100_gpc_ndiv` in
   `kernel-open/nvidia/gpu_owner.c`.
 - **Status:** open. Not run on hardware at this commit (hw-results request `p100-open-loop-wire`). More than 1012.5 MHz
-  needs a voltage change, which is not written yet.
+  needs a voltage change, which is not written yet (SD-P100BOOST).
 
 ### SD-P100IDLE: raised GP100 clocks go back to the VBIOS's after `idle_pstate_delay_s` without work
 
@@ -518,6 +518,34 @@ Existing entries keep their original numbers.
   `stock divergence SD-P100IDLE`.
 - **Status:** open. Kernel unit tests only at this commit; hardware request `p100-idle` in hw-results/QUEUE.md (idle
   power, P-state and clock words for 60 s idle, then load, then idle, next to stock).
+
+### SD-P100BOOST: a GP100 core clock above NDIV 80 is refused until the VBIOS V/F curve decodes
+
+- **Stock:** 580.x boosts a Tesla P100 PCIe 16 GB to 1328 MHz (`nvidia-smi` highest SM clock, the P0 maximum of the
+  VBIOS): under load the core multiplier was 105 (1328.9 MHz) with both regulators at 825 mV, 806.25 mV on a second
+  card (SD-5484 [O]). The PMU's firmware takes the voltage for each clock from the card's V/F curve, which it evaluates
+  from the VBIOS's VFE equations and the die's speed fuses. The VBIOS's limits for the rails: boot 800 mV, reliability
+  1068.75 mV cool and 1000 mV at 85 °C, over-voltage 1125 mV (`gp100_vfe` tests, [D]).
+- **nvdriver:** `gp100_gpc_ndiv` above 80 runs at 80 (1012.5 MHz, the highest clock at the boot voltage, SD-5140), as
+  before, and `gp100_signed_gr::boost_refused` now says so in the log once per start, with the multiplier asked for
+  (bring-up note `4c470393`). Neither regulator is written.
+- **Why:** the rule for this unlock is that the voltage of each clock comes from the card's own VBIOS V/F curve, never
+  a guessed value. That curve cannot be evaluated here yet: the P100's VFE tables hold `EQU_QUADRATIC_FXP` equations
+  whose coefficient format neither nvgpu nor a recording establishes (`gp100_vfe` refuses them), the LOGIC rail's
+  regulator has device type 1, which no open source defines (`gp100_voltage::DEVICE_TYPE_1`), and the running
+  driver does not parse the P100's VBIOS tables at all. A voltage write would also trip SD-262's voltage check, which
+  stops every P100's PMU when a rail word changes. The stock points of #2277 are observations of two cards, not the
+  curve of the card at hand.
+- **Stock's likely reason:** Guess: the curve differs per die (speed fuses) and with temperature, so the firmware
+  evaluates it on the card.
+- **Suspect it when:** a P100 with `gp100_gpc_ndiv` above 80 runs at 1012.5 MHz; the log has `gp100_clock: a core clock
+  above 80`.
+- **Code:** `src/nvidia/kernel/gp100_signed_gr.rs` (`boost_refused`, `raise_clocks`), comment `stock divergence
+  SD-P100BOOST`.
+- **Status:** open. What is missing is captured by hardware request `p100-boost-vf` (hw-results/QUEUE.md): both
+  P100 VBIOS images, and stock's rail words and clock words at each application clock from 1012 to 1328 MHz under
+  load, read-only from BAR0. With those the FXP format can be fitted against the VBIOS, the curve evaluated offline,
+  and a voltage step written with the rail read back before the clock rises.
 
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
 

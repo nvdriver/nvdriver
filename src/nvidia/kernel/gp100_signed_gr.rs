@@ -30,7 +30,7 @@ use nv_rs_core::gpu::{
     gp100_gr_init::{self, Topology},
     gp100_inforom,
     ctxsw_dump::NV_PGRAPH_STATUS,
-    gp100_open_loop::{Error as ClockError, OpenLoop},
+    gp100_open_loop::{Error as ClockError, OpenLoop, MAX_NDIV},
     gp100_secure_boot::{
         self as secure_boot,
         firmware::{boot_vector, PmuFirmware},
@@ -84,6 +84,8 @@ const NOTE_CLOCK: u32 = 0x4c47_0390;
 /// The register and the word that ended the last move of a clock.
 const NOTE_CLOCK_REGISTER: u32 = 0x4c47_0391;
 const NOTE_CLOCK_WORD: u32 = 0x4c47_0392;
+/// `gp100_gpc_ndiv` asked for more than [`MAX_NDIV`]: the multiplier asked for (SD-P100BOOST).
+const NOTE_CLOCK_BOOST: u32 = 0x4c47_0393;
 const NOTE_PREPARE_ERROR: u32 = 0x4c47_0302;
 
 /// The numbers are those of the first code that started a Tesla P100 this way, so that logs stay
@@ -1011,6 +1013,9 @@ fn raise_clocks<H: Host>(pci: *mut c_void, host: &mut H, wanted: u32) -> Clocks 
         return slot;
     }
     let wanted = u16::try_from(wanted).unwrap_or(u16::MAX);
+    if wanted > MAX_NDIV {
+        boost_refused(pci, host, wanted);
+    }
     slot.wanted = wanted;
     // SAFETY: the token of the adapter the caller holds.
     slot.idle.epoch = crate::rmapi_node::gpu_activity_epoch(unsafe { nv_rs_pci_gpu_id(pci) });
@@ -1022,6 +1027,19 @@ fn raise_clocks<H: Host>(pci: *mut c_void, host: &mut H, wanted: u32) -> Clocks 
         Err(error) => slot.report(pci, host, error),
     }
     slot
+}
+
+/// A core clock above [`MAX_NDIV`] needs more than the boot voltage, and that voltage has to come
+/// from this card's VBIOS V/F curve (stock divergence SD-P100BOOST). The curve does not decode yet:
+/// the P100's VFE tables use `EQU_QUADRATIC_FXP`, whose coefficient format is not known
+/// (`gp100_vfe`), and the LOGIC rail's regulator has a device type that no open source names
+/// (`gp100_voltage::DEVICE_TYPE_1`). So the request runs at [`MAX_NDIV`], no voltage is written,
+/// and the log says so, once per start.
+#[inline(never)]
+fn boost_refused<H: Host>(pci: *mut c_void, host: &mut H, wanted: u16) {
+    host.note(NOTE_CLOCK_BOOST, u32::from(wanted));
+    let what = c"gp100_clock: a core clock above 80 (1012.5 MHz) needs a voltage from this card's VBIOS V/F curve, which does not decode yet; it runs at 80 and no voltage is written, asked for";
+    log(pci, what, i32::from(wanted));
 }
 
 /// Follows the temperature. After an error the clocks go back to those of the VBIOS and stay there.
