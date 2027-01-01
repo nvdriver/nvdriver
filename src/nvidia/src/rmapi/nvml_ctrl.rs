@@ -12356,6 +12356,27 @@ fn decode_volt_legacy_block(
     Some(block)
 }
 
+/// The leakage current that NVIDIA measured on this chip, in mA: VBIOS field 9 in steps of 50 mA
+/// (`_nv051667rm`, GM107 to GM206). It is a value of one chip: do not log it.
+#[inline(never)]
+pub fn try_read_prom_iddq_ma(
+    pri: bool,
+    mut rd32: impl FnMut(u64) -> Option<u32>,
+    mut fuse: impl FnMut(u64) -> Option<u32>,
+) -> Option<u32> {
+    const FIELD_IDDQ: u8 = 9;
+    let mut status = PromReadStatus::default();
+    let header = status.find_bit(&mut rd32, pri, true)?;
+    let mut rd = status.pri(pri, rd32);
+    let value = (|| {
+        let (token, _) = prom_token_in_header(&mut rd, header, (BitTokenId::Virtual, 1), 6)?;
+        let tables = [0, 2].map(|at| u32::from(prom_u16(&mut rd, token + at)));
+        prom_vfield_fuse(&mut rd, tables.into(), FIELD_IDDQ, &mut fuse)?.checked_mul(50)
+    })();
+    drop(rd);
+    status.finish(value)
+}
+
 /// VBIOS field `id`, as `_nv000354rm` reads it: the field-table entries (`1b1w`: id, then bits
 /// 4:0 low bit, 9:5 high bit, 15:10 register index) with that id, in table order, each appended
 /// below the previous one. Both tables have a three-byte header: version, entry size, count.
@@ -18363,6 +18384,28 @@ pub(crate) mod tests {
                 ])
             );
         }
+    }
+
+    /// The field table with field 9 in place of field 7. The register and its value are made up.
+    #[test]
+    fn the_leakage_current_is_vbios_field_9_in_steps_of_50_ma() {
+        let mut prom = legacy_volt_prom(&GM107_MAP);
+        assert_eq!(
+            try_read_prom_iddq_ma(true, try_prom_reader(&prom), gm107_fuse),
+            None
+        );
+        // Bits 9:4 of register 1.
+        prom[0x2a3..0x2a6].copy_from_slice(&[9, 0x24, 0x05]);
+        prom[0x2d1..0x2d5].copy_from_slice(&0x2_1abcu32.to_le_bytes());
+        let read = |word| {
+            try_read_prom_iddq_ma(true, try_prom_reader(&prom), |address| {
+                assert_eq!(address, 0x2_1abc);
+                word
+            })
+        };
+        assert_eq!(read(Some(0xffff_f000 | 30 << 4 | 0xf)), Some(1500));
+        assert_eq!(read(Some(0xbadf_1100)), None);
+        assert_eq!(read(None), None);
     }
 
     #[test]

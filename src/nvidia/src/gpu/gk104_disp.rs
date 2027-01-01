@@ -21,7 +21,7 @@ use nv_rs_abi::NvStatus;
 use crate::le;
 use crate::rmapi::status::{BUSY_RETRY, INVALID_DATA, OBJECT_NOT_FOUND, TIMEOUT};
 
-use super::bar0_poll::read32_checked;
+use super::bar0_poll::{poll_register, read32_checked, Wait, WaitError};
 use super::display_kms::EvoVblankError;
 use super::evo_pushbuf::{irq_regs, EVO_MAX_HEADS};
 use super::registers::RegisterIo;
@@ -182,37 +182,37 @@ fn aux_release(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
 /// to clear before writing `OWN_REQUEST`, and releases `OWN_REQUEST` on any poll error
 /// or timeout so the channel is never left claimed on failure.
 fn aux_acquire(io: &mut impl RegisterIo, b: u32) -> Result<(), NvStatus> {
-    let mut ctl = 0u32;
-    let mut idle = false;
-    for _ in 0..4096 {
-        let cur = read32_checked(io, b + GK104_AUX_CTL)?;
-        if (cur & GK104_AUX_CTL_IDLE_MASK) == 0 {
-            ctl = cur;
-            idle = true;
-            break;
-        }
+    let ctl = Wait {
+        tries: 4096,
+        step_us: 0,
     }
-    if !idle {
-        return Err(BUSY_RETRY);
-    }
+    .until(
+        io,
+        |io| Ok(read32_checked(io, b + GK104_AUX_CTL)?),
+        |_, _| {},
+        |cur| (cur & GK104_AUX_CTL_IDLE_MASK) == 0,
+    )
+    .map_err(|err| match err {
+        WaitError::Status(status) => status,
+        WaitError::TimeOver(_) => BUSY_RETRY,
+        WaitError::ReadFailed(_) | WaitError::GpuGone => crate::rmapi::status::INVALID_STATE,
+    })?;
     io.write32(
         b + GK104_AUX_CTL,
         (ctl & !GK104_AUX_CTL_OWN_MASK) | GK104_AUX_CTL_OWN_REQUEST,
     )?;
-    for _ in 0..4096 {
-        match read32_checked(io, b + GK104_AUX_CTL) {
-            Ok(cur) if (cur & GK104_AUX_CTL_OWN_REPLY_MASK) == GK104_AUX_CTL_OWN_REPLY => {
-                return Ok(());
-            }
-            Ok(_) => {}
-            Err(err) => {
-                let _ = aux_release(io, b);
-                return Err(err);
-            }
-        }
-    }
-    let _ = aux_release(io, b);
-    Err(TIMEOUT)
+    poll_register(
+        io,
+        b + GK104_AUX_CTL,
+        4096,
+        0,
+        |_| {},
+        |cur| (cur & GK104_AUX_CTL_OWN_REPLY_MASK) == GK104_AUX_CTL_OWN_REPLY,
+    )
+    .map(|_| ())
+    .inspect_err(|_| {
+        let _ = aux_release(io, b);
+    })
 }
 
 /// Validates one AUX request and returns its transfer length.
@@ -337,17 +337,14 @@ fn aux_request(
     *submitted = true;
     io.write32(b + GK104_AUX_CTL, ctrl | GK104_AUX_CTL_TRANSACTREQ)?;
 
-    let mut done = false;
-    for _ in 0..4096 {
-        let c = read32_checked(io, b + GK104_AUX_CTL)?;
-        if (c & GK104_AUX_CTL_TRANSACTREQ) == 0 {
-            done = true;
-            break;
-        }
-    }
-    if !done {
-        return Err(TIMEOUT);
-    }
+    poll_register(
+        io,
+        b + GK104_AUX_CTL,
+        4096,
+        0,
+        |_| {},
+        |c| (c & GK104_AUX_CTL_TRANSACTREQ) == 0,
+    )?;
 
     let stat = read32_checked(io, b + GK104_AUX_STAT)?;
     if (stat & GK104_AUX_STAT_ERROR_MASK) != 0 {
@@ -747,16 +744,14 @@ pub fn quiesce_evo(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
         )?;
     }
     if active || (ctl & CHNCTL_CORE_STATE) != 0 {
-        let mut idle = false;
-        for _ in 0..200_000 {
-            if (read32_checked(io, NV_PDISP_CHNCTL_CORE)? & CHNCTL_CORE_STATE) == 0 {
-                idle = true;
-                break;
-            }
-        }
-        if !idle {
-            return Err(TIMEOUT);
-        }
+        poll_register(
+            io,
+            NV_PDISP_CHNCTL_CORE,
+            200_000,
+            0,
+            |_| {},
+            |v| (v & CHNCTL_CORE_STATE) == 0,
+        )?;
         found |= EVO_QUIESCED_CORE;
     }
     Ok(found)
