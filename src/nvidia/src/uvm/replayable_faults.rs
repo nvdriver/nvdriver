@@ -1209,10 +1209,14 @@ impl ReplayableFaultRing {
         // replay for its new mapping, and that replay must follow the mapping and precede the
         // cancel that ends the rest. The pass that fetches already drained the carry, so the drain
         // is a no-op there; a retained cancel that fetches nothing still owes it.
-        let mut drained_carry = false;
         if self.pending_cancel_global && self.carried_len > 0 {
             self.drain_carried_to_queue(mapper);
-            drained_carry = true;
+            // The cancel delivers the identities the drain queued with the rest of the queue; count
+            // them now (the ready prefix was delivered by an earlier cancel and is not counted
+            // again). A replay that times out below returns with the carry already empty, and the
+            // retry that issues the cancel finds nothing left to drain.
+            let covered = self.cancelled_len.saturating_sub(self.cancelled_ready_len);
+            self.pending_cancel_count = self.pending_cancel_count.max(u32::from(covered));
         } else if self.pending_replay_start && self.carried_len > 0 {
             // A replay without a cancel: a carried identity whose page now maps is resolved by it.
             self.release_mapped_carried(mapper);
@@ -1224,13 +1228,9 @@ impl ReplayableFaultRing {
             // `REPLAY_CANCEL_GLOBAL` names no fault: it ends every waiting access, the carried
             // ones included. A flush that fetches nothing still owes the drain — the drain above
             // handed the held-back identities to the recovery queue before the cancel goes out, so
-            // an access it ends has its identity queued; count them with the queue it delivers (the
-            // ready prefix was delivered by an earlier cancel and is not counted again). The pass
-            // that fetches already drained the carry, so the drain above was a no-op there.
-            if drained_carry {
-                let covered = self.cancelled_len.saturating_sub(self.cancelled_ready_len);
-                self.pending_cancel_count = self.pending_cancel_count.max(u32::from(covered));
-            }
+            // an access it ends has its identity queued, and counted them with the queue the
+            // cancel delivers. The pass that fetches already drained the carry, so the drain above
+            // was a no-op there.
             issue_mmu_invalidate(io, None, ReplayType::CancelGlobal)?;
             let queued = usize::from(self.cancelled_len);
             self.acked_cancel = Some(AckedCancel {
@@ -3084,9 +3084,25 @@ mod tests {
             "the fatal identity the interrupted drain consumed was not queued"
         );
 
+        // The retry's replay times out (CodeRabbit comment 5118110337): the drain has already
+        // moved the carry into the recovery queue, so the count it delivers must be kept with the
+        // obligation, not recomputed by a later retry that finds the carry empty.
+        gpu.fail_get_at = u32::MAX;
+        gpu.inner.inner.inv_status = 0x0000_8000; // FIFO stalled: the replay times out
+        assert!(ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
+            .is_err());
+        assert!(ring_state.pending_cancel_global);
+        assert!(ring_state.pending_replay_start);
+        assert_eq!(ring_state.carried_len, 0, "the drain ran before the replay");
+        assert_eq!(
+            ring_state.pending_cancel_count, 16,
+            "the count of the drained identities was lost with the replay timeout"
+        );
+        gpu.inner.inner.inv_status = 0x0020_8001;
+
         // The retry completes the cancellation: one `REPLAY_CANCEL_GLOBAL`, no second one, and the
         // fatal identity plus the 15 carried identities reach RC recovery.
-        gpu.fail_get_at = u32::MAX;
         let first_pass_writes = gpu.inner.inner.writes.len();
         let out = ring_state
             .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
