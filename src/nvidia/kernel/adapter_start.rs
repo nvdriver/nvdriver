@@ -7956,10 +7956,11 @@ mod pm_verify_tests {
 
     /// A word of somebody else that turns up while the clocks are raised stays. The clocks of this
     /// driver go back around it, core clock first, the error is logged once though the restore is
-    /// tried at every check, the clocks are not raised again, and the release reports the error.
+    /// tried at every check, the clocks are not raised again, and the release reports the error and
+    /// refuses the next open of the card.
     #[test]
     fn a_word_of_somebody_else_stays_and_the_release_reports_it() {
-        use crate::gp100_signed_gr::tests::log_lines;
+        use crate::gp100_signed_gr::tests::{log_lines, take_stop};
         with_raised_clocks(|lease, mut gr| {
             let stranger = 0x0020_0999;
             // SAFETY: the fixture owns this register map.
@@ -7972,9 +7973,12 @@ mod pm_verify_tests {
             set_celsius(Some(40));
             check_in_use(lease, &mut gr);
             assert_eq!((clock_words(), log_lines()), (around, String::new()));
+            let pci = lease.pci_token();
             assert_eq!(super::retire_signed_gr(lease, Some(gr)), Err(-5));
             assert_eq!(clock_words(), around);
             assert!(log_lines().contains(NOT_AS_EXPECTED));
+            // A clock of this driver that was not put back stops the card until the next reload.
+            assert_eq!(take_stop(pci), 4);
         });
     }
 

@@ -1170,7 +1170,14 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
         bytes: unload_image.as_slice(),
         firmware,
     });
-    release(pci, guard, session, unload).and(clocks)
+    let released = release(pci, guard, session, unload);
+    if clocks.is_err() {
+        // A clock of this driver that is still raised would read as somebody else's at the next
+        // start, which would then leave it alone, without the thermal fallback. As for any other
+        // register that was not put back, the card does not open again before a reload.
+        refuse(pci, Stop::Restore);
+    }
+    released.and(clocks)
 }
 
 /// The last part of [`retire`]. When the first try fails and the second one of [`finish`] leaves

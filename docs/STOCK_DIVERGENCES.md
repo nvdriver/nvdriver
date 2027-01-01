@@ -466,7 +466,8 @@ Existing entries keep their original numbers.
   the clocks: from 80 °C, or without a reading, back to the VBIOS's until 70 °C. A failed step or a voltage in doubt
   puts the VBIOS's clocks back for the rest of the session; a restore that meets a word of somebody else leaves that
   word, is tried again at each check and at the release, and the log says it once. The release of the signed engine
-  puts the VBIOS's words back before the PMU is stopped, and returns `-EIO` after the release when it could not. Every
+  puts the VBIOS's words back before the PMU is stopped; when it could not, it returns `-EIO` after the release and the
+  card does not open again before the module is reloaded (`Stop::Restore`), as for any register that was not put back. Every
   end of the runtime goes through it: unbind and module unload, shutdown, system suspend and AER recovery. A card
   whose four requests are not the VBIOS's known words is left alone. The clock stays at 1012.5 MHz while the card is
   idle, and the power is not read or limited (the board's power is not read with `gp100_signed_gr=1`).
