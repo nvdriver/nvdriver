@@ -260,6 +260,6 @@ endif
 
 # pde_data() replaced PDE_DATA() in 5.17 (PDE_DATA is removed there); 5.15 keeps only PDE_DATA().
 NV_RS_PROC_FS_H := $(srctree)/include/linux/proc_fs.h
-ifeq ($(shell grep -qs 'pde_data(const struct inode' $(NV_RS_PROC_FS_H) && echo y),y)
+ifeq ($(shell grep -qsw 'pde_data' $(NV_RS_PROC_FS_H) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_PDE_DATA
 endif
