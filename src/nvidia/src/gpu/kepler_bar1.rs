@@ -306,7 +306,8 @@ pub fn run_kepler_bar1_selftest(
 
         // Invalidate all PDBs (`NV_PFB_MMU_INVALIDATE_ALL` sets `ALL_PDB`, so per
         // `mmu::kepler_tlb::invalidate_trace` the `0x100cb8` PDB write is omitted).
-        // stock divergence SD-5410: stock also writes `0x100cb8`; this path omits it.
+        // stock divergence SD-5410b: 580 `legacy_hal::mmu_v1` writes `0x100cb8`,
+        // while 470.256.02 `_nv021829rm` (and this path) skip it when `ALL_PDB` is set.
         let mut tlb_space = false;
         for _ in 0..10_000 {
             match bar0_rd(mmu_v1::NV_PFB_PRI_MMU_CTRL) {
