@@ -1,23 +1,32 @@
-//! Foundation types, VMMU/region/channel-memory layout helpers, and VF client/channel/runlist
-//! state-machine primitives for per-VF GA10x GSP-RM sessions (`1280-C1`, `1280-C2`).
+//! Foundation types, VMMU/region/channel-memory layout helpers, VF client/channel/runlist
+//! state-machine primitives, [`VfSession`] / runlist programming, and guest escape translation
+//! and root/PD/context/PDE helpers for per-VF GA10x GSP-RM sessions (`1280-C1`..`1280-C4b`).
 //!
 //! Nothing calls this module in production at this layer; follow-up `1280-C*` slices
-//! wire the session container, VMMU provisioning/retirement, guest RM escapes,
-//! and VFIO-PCI mediator entry points on top of these primitives.
+//! wire VMMU provisioning/retirement, guest RM escapes, and VFIO-PCI mediator entry
+//! points on top of these primitives.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::ga10x::is_ga10x_ambiguous_staged;
 use crate::ga10x_gsp::{EBUSY, ENOMEM, ETIMEDOUT};
+use crate::ga10x_mem;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     gpu::{
+        bar0_poll::is_pri_fault_word,
+        kchan::copy_engine_nv2080_type,
         registers::RegisterIo,
-        sriov_vgpu::{Gfid, VmmuGeometry, MAX_VF_VMMU_GFIDS},
+        sriov_vgpu::{Gfid, PerGfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
+        vf_client_fields::{self, ClientFields},
     },
-    le::idx::{put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64},
-    rmapi::status,
+    le::{get as le_get, idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero}},
+    rmapi::{r620_translate::CMD_BINARY_API_108, status},
+    vgpu_mediator::{
+        CTRL_CMD_DMA_SET_PAGE_DIRECTORY, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
+        CTRL_CMD_GPU_INITIALIZE_CTX, CTRL_CMD_GPU_PROMOTE_CTX,
+    },
 };
 
 pub(crate) const PF_CHIDS: u32 = 128;
@@ -27,9 +36,26 @@ pub(crate) const VF_CHIDS: u32 = 256;
 pub(crate) const VF_CHANNEL_INSTANCE_BYTES: u64 = 0x1000;
 pub(crate) const VF_CHANNEL_USERD_BYTES: u64 = 0x200;
 pub(crate) const VF_DOORBELL_CHID_MASK: u32 = 0xfff;
+pub(crate) const GA100_RUNLIST_CFG: u32 = 0x280;
+pub(crate) const GA10X_RUNLIST_CFG: u32 = 0x300;
 pub(crate) const PLUGIN_HEAP_BYTES: u64 = 0x400_0000;
+pub(crate) const COPY_PDES_BYTES: usize = 184;
 pub(crate) const VF_TEMPORARY_VAS_HANDLE: u32 = 0x7f00_0001;
 pub(crate) const SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS: u32 = 1 << 3;
+pub(crate) const GR_ENGINES: usize = 8;
+pub(crate) const STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
+pub(crate) const GR_INFO_GUEST_BYTES: usize = 0xfc0;
+pub(crate) const SM_ORDER_580_ENTRIES: usize = 240;
+pub(crate) const SM_ORDER_580_ENTRY_BYTES: usize = 18;
+pub(crate) const SM_ORDER_580_STRIDE: usize = SM_ORDER_580_ENTRIES * SM_ORDER_580_ENTRY_BYTES + 4;
+pub(crate) const SM_ORDER_GUEST_ENTRY_BYTES: usize = 20;
+pub(crate) const SM_ORDER_GUEST_STRIDE: usize = 512 * SM_ORDER_GUEST_ENTRY_BYTES + 4;
+pub(crate) const SM_ORDER_GUEST_BYTES: usize = GR_ENGINES * SM_ORDER_GUEST_STRIDE;
+/// Guest device-info entry (`engineData[18]` + 36-byte tail shared across firmware layouts).
+pub(crate) const DEVICE_INFO_GUEST_ENTRY: usize = 108;
+pub(crate) const DEVICE_INFO_TAIL: usize = 36;
+/// The guest's `NV2080_CTRL_INTERNAL_STATIC_GR_FLOORSWEEPING_MASKS`: 64 GPCs, no gfx fields.
+pub(crate) const FLOORSWEEPING_GUEST_STRIDE: usize = 1416;
 pub(crate) const VF_RESERVATION_NEW: u32 = 0;
 pub(crate) const VF_RESERVATION_SCRUBBING: u32 = 1;
 pub(crate) const VF_RESERVATION_OWNED: u32 = 2;
@@ -547,6 +573,282 @@ impl VfRunlist {
     }
 }
 
+pub(crate) struct VfSession {
+    pub(crate) slots: PerGfid<VfVmmuSlot>,
+    pub(crate) vmmu_ownership: VmmuOwnership,
+    pub(crate) clients: [VfClient; VF_CLIENTS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
+    pub(crate) channels: VfChannels,
+    /// Interrupted 64-bit PDB rewrites indexed parallel to `channels.0`, kept out of `VfChannel`
+    /// so `VfChannel` stays small enough to copy without LLVM emitting `memcpy`.
+    pub(crate) pending_pdb_writes:
+        [PendingPdbWrite; VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
+    pub(crate) va_spaces: [GspVaSpace; 32],
+    pub(crate) device_default_vas: [GspVaSpace; 32],
+    pub(crate) runlists: [VfRunlist; 16],
+    pub(crate) pf_video_last: u64,
+    pub(crate) stall_logs: u8,
+}
+
+impl VfSession {
+    pub(crate) fn owns_client_handle(&self, client: u32) -> bool {
+        client != 0 && self.clients.iter().any(|c| c.handle == client)
+    }
+
+    pub(crate) fn record_runlist(&mut self, runlist: u32, pri: u32, chram: u32) {
+        if pri != 0 && let Some(r) = self.runlists.get_mut(runlist as usize) {
+            if r.pri != pri && (r.configured_gfids != 0 || r.config_reg != 0) {
+                return;
+            }
+            let added = r.pri == 0;
+            (r.pri, r.chram) = (pri, chram);
+            if added {
+                for (_, slot) in self.slots.iter_mut() { slot.ready = false; }
+            }
+        }
+    }
+
+    pub(crate) fn pf_chid_limit(&self) -> usize {
+        if self.slots.iter().any(|(_, slot)| slot.bytes != 0) { PF_CHIDS as usize } else { usize::MAX }
+    }
+
+    pub(crate) fn slot(&self, gfid: Gfid) -> Option<&VfVmmuSlot> {
+        Some(&self.slots[gfid]).filter(|slot| slot.ready)
+    }
+
+    pub(crate) fn cancel_scrubs(&self) {
+        for (_, slot) in self.slots.iter().filter(|(_, slot)| slot.scrubbing()) {
+            if let Some(res) = slot.reservation { res.set_state(VF_RESERVATION_OWNED); }
+        }
+    }
+
+    pub(crate) fn start_retiring(&mut self, gfid: Gfid) -> Option<&VfVmmuSlot> {
+        let slot = Some(&mut self.slots[gfid]).filter(|s| s.bytes != 0 && !s.scrubbing())?;
+        slot.ready = false;
+        Some(slot)
+    }
+
+    pub(crate) fn client_partition(gfid: Gfid) -> core::ops::Range<usize> {
+        let first = (gfid.get() as usize).saturating_sub(1).saturating_mul(VF_CLIENTS_PER_GFID);
+        first..first.saturating_add(VF_CLIENTS_PER_GFID)
+    }
+
+    pub(crate) fn client(&self, gfid: Gfid, client: u32) -> Option<usize> {
+        self.clients.iter().position(|c| c.handle != 0 && c.handle == client && c.gfid == gfid)
+    }
+
+    pub(crate) fn firmware_client(&self, gfid: Gfid, guest: u32) -> Result<u32, NvStatus> {
+        if guest == 0 { return Err(status::INVALID_CLIENT); }
+        self.clients.iter().find(|c| c.handle != 0 && c.gfid == gfid && c.guest == guest)
+            .map(|c| c.handle).ok_or(status::INVALID_CLIENT)
+    }
+
+    pub(crate) fn guest_client(&self, gfid: Gfid, handle: u32) -> u32 {
+        self.client(gfid, handle).map_or(0, |i| self.clients[i].guest)
+    }
+
+    pub(crate) fn active_client(&self, gfid: Gfid, client: u32) -> Result<usize, NvStatus> {
+        let index = self.client(gfid, client).ok_or(status::INVALID_CLIENT)?;
+        if !self.clients[index].is_active() { return Err(status::INVALID_STATE); }
+        Ok(index)
+    }
+
+    pub(crate) fn record_client_alloc(
+        &mut self, index: usize, gfid: Gfid, guest: u32, handle: u32, reply: Result<u32, (i32, bool)>,
+    ) -> Result<usize, NvStatus> {
+        if guest == 0 || handle == 0 { return Err(status::INVALID_CLIENT); }
+        if !Self::client_partition(gfid).contains(&index) { return Err(status::INVALID_ARGUMENT); }
+        let st = rm_status(reply.map_err(|(err, _)| err));
+        if let Some(root_lifetime) = RmObjectLifetime::after_alloc(reply) {
+            if self.clients.iter().enumerate().any(|(i, c)| {
+                i != index && c.handle != 0 && (c.handle == handle || (c.gfid == gfid && c.guest == guest))
+            }) {
+                return Err(status::INVALID_STATE);
+            }
+            let slot = self.clients.get_mut(index).ok_or(status::INVALID_ARGUMENT)?;
+            let retry_same = slot.handle == handle
+                && slot.guest == guest
+                && slot.root_lifetime == RmObjectLifetime::AllocUnconfirmed;
+            if slot.handle != 0 && !retry_same {
+                return Err(status::INVALID_STATE);
+            }
+            *slot = VfClient { handle, guest, gfid, root_lifetime, ..VfClient::EMPTY };
+        }
+        if st == NvStatus::OK { Ok(index) } else { Err(st) }
+    }
+
+    pub(crate) fn release_clients(&mut self, mut release: impl FnMut(u32)) {
+        for client in self.clients.iter_mut().filter(|c| c.handle != 0) {
+            release(client.handle);
+            *client = VfClient::EMPTY;
+        }
+    }
+
+    pub(crate) fn runlists_for_free(&self, client: &VfClient, object: u32) -> u32 {
+        self.channels.of(client.gfid).iter().filter(|ch| client.owns_channel(object, ch))
+            .fold(0, |mask, ch| mask | 1u32.checked_shl(ch.runlist).unwrap_or(0))
+    }
+
+    pub(crate) fn confirm_free(
+        &mut self, index: usize, object: u32, reply: Result<u32, (i32, bool)>,
+    ) -> NvStatus {
+        let Some(owner) = self.clients.get(index) else { return status::INVALID_CLIENT; };
+        let owner_gfid = owner.gfid;
+        let mut channel_retry = false;
+        let mut owned_mask = 0u64;
+        let ambiguous = is_ga10x_ambiguous_staged(reply);
+        if object != 0 && owner.handle != 0 {
+            for (i, ch) in self.channels.of_mut(owner_gfid).iter_mut().enumerate() {
+                if owner.owns_channel(object, ch) {
+                    owned_mask |= 1u64 << i;
+                    channel_retry |= ch.lifetime.observe_free(ambiguous);
+                }
+            }
+        }
+        let st = self.clients[index].free_status(object, reply, channel_retry);
+        if st == NvStatus::OK && owned_mask != 0 {
+            for (i, ch) in self.channels.of_mut(owner_gfid).iter_mut().enumerate() {
+                if owned_mask & (1u64 << i) != 0 {
+                    ch.phase = VfChannelPhase::Retiring;
+                }
+            }
+        }
+        st
+    }
+
+    /// A free channel record in `gfid`'s own partition; a retiring or unconfirmed one keeps its record.
+    pub(crate) fn free_channel_slot(&self, gfid: Gfid) -> Result<usize, NvStatus> {
+        self.channels.free_slot(gfid).ok_or(status::NO_FREE_FIFOS)
+    }
+
+    /// Records a channel allocation outcome. Frees `ch.owned_method` only when `reply`
+    /// guarantees GSP-RM did not create the channel (`RmObjectLifetime::after_alloc(reply)` is
+    /// `None`); otherwise any rejection leaves buffer ownership with the caller until the RM
+    /// channel is freed.
+    pub(crate) fn record_channel_alloc(
+        &mut self, slot: usize, mut ch: VfChannel, reply: Result<u32, (i32, bool)>,
+        free_method: impl FnOnce(u64, u64),
+    ) -> Result<(), NvStatus> {
+        let st = rm_status(reply.map_err(|(e, _)| e));
+        let Some(lifetime) = RmObjectLifetime::after_alloc(reply) else {
+            if ch.owned_method != 0 { free_method(ch.owned_method, ch.owned_method_bytes); }
+            return Err(st);
+        };
+        if ch.client == 0 || ch.handle == 0 || !VfChannels::partition(ch.gfid).contains(&slot) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if lifetime == RmObjectLifetime::Live
+            && self.channel_for_doorbell(ch.gfid, ch.runlist, ch.guest_chid).is_some()
+        {
+            return Err(status::INVALID_STATE);
+        }
+        let Some(dst) = self.channels.get_mut(slot) else {
+            return Err(status::INVALID_ARGUMENT);
+        };
+        if dst.client != 0 {
+            return Err(status::INVALID_STATE);
+        }
+        ch.lifetime = lifetime;
+        ch.phase = if lifetime == RmObjectLifetime::Live {
+            VfChannelPhase::Allocated
+        } else {
+            VfChannelPhase::Retiring
+        };
+        *dst = ch;
+        self.pending_pdb_writes[slot] = PendingPdbWrite::NONE;
+        if st == NvStatus::OK { Ok(()) } else { Err(st) }
+    }
+
+    pub(crate) fn channel_for_token(&self, gfid: Gfid, token: u32) -> Option<&VfChannel> {
+        self.slot(gfid)?;
+        let ch = self.channel_for_doorbell(gfid, (token >> 16) & 0x7f, token & VF_DOORBELL_CHID_MASK)?;
+        self.active_client(gfid, ch.client).ok()?;
+        Some(ch)
+    }
+
+    /// A VF's channels live only in its own partition, so a doorbell looks at live records there alone.
+    pub(crate) fn channel_for_doorbell(&self, gfid: Gfid, runlist: u32, chid: u32) -> Option<&VfChannel> {
+        self.channels.of(gfid).iter().find(|ch| {
+            ch.client != 0
+                && ch.phase == VfChannelPhase::Allocated
+                && ch.lifetime == RmObjectLifetime::Live
+                && ch.runlist == runlist
+                && ch.guest_chid == chid
+        })
+    }
+
+    /// A VF is ready once its VMMU segments, the PF TLB and every runlist's ChID range for it are in hardware.
+    pub(crate) fn publish_vmmu(
+        &mut self, io: &mut impl RegisterIo, gfid: Gfid,
+        flush: impl FnOnce() -> Result<(), i32>, invalidate: impl FnOnce() -> Result<(), i32>,
+    ) -> bool {
+        self.slots[gfid].ready = false;
+        let (geometry, base, bytes) = (self.slots[gfid].geometry, self.slots[gfid].base, self.slots[gfid].bytes);
+        if self.slots[gfid].complete_scrub_flush(flush).is_err() { return false; }
+        self.slots[gfid].vmmu_started = true;
+        if geometry.program(io, &mut self.vmmu_ownership, gfid, base, bytes).is_err()
+            || invalidate().is_err()
+            || self.runlists.iter_mut().filter(|r| r.pri != 0).any(|r| program_runlist_gfid(io, r, gfid).is_err())
+        {
+            return false;
+        }
+        self.slots[gfid].ready = true;
+        true
+    }
+
+    pub(crate) fn has_reservations(&self) -> bool {
+        self.slots.iter().any(|(_, slot)| slot.reservation.is_some())
+    }
+
+    /// True when every active VF reservation is still uncommitted (`!slot.ready`, covering both
+    /// provisional `SCRUBBING` slots and failed first-VF provisions awaiting retirement).
+    pub(crate) fn has_only_provisional_reservations(&self) -> bool {
+        let mut uncommitted = false;
+        for (_, slot) in self.slots.iter() {
+            if slot.reservation.is_some() {
+                if slot.ready { return false; }
+                uncommitted = true;
+            }
+        }
+        uncommitted
+    }
+}
+
+pub(crate) fn runlist_capacity(cfg: u32) -> u32 {
+    if cfg & 0x1fff == 0 { 2048 } else { (cfg & 0x1fff) + 1 }
+}
+
+pub(crate) fn runlist_config(io: &mut impl RegisterIo, runlist: &VfRunlist) -> Result<(u32, u32), NvStatus> {
+    if runlist.config_reg != 0 { return Ok((runlist.config_reg, runlist.config)); }
+    let ga100 = runlist.pri.checked_add(GA100_RUNLIST_CFG).ok_or(status::INVALID_ADDRESS)?;
+    let ga10x = runlist.pri.checked_add(GA10X_RUNLIST_CFG).ok_or(status::INVALID_ADDRESS)?;
+    let (cfg100, cfg10x) = (io.read32(ga100)?, io.read32(ga10x)?);
+    let (fault100, fault10x) = (is_pri_fault_word(cfg100), is_pri_fault_word(cfg10x));
+    if !fault100 && cfg100 & (1 << 31) != 0 && (fault10x || cfg10x & (1 << 31) == 0) {
+        Ok((ga100, cfg100))
+    } else if !fault10x {
+        Ok((ga10x, cfg10x))
+    } else {
+        Err(status::INVALID_STATE)
+    }
+}
+
+pub(crate) fn program_runlist_gfid(io: &mut impl RegisterIo, runlist: &mut VfRunlist, gfid: Gfid) -> Result<(), NvStatus> {
+    if runlist.pri == 0 && runlist.config_reg == 0 { return Err(status::INVALID_STATE); }
+    let (reg, cfg) = runlist_config(io, runlist)?;
+    let start = gfid_chid_start(gfid);
+    let avail = runlist_capacity(cfg).checked_sub(start).filter(|&n| n != 0).ok_or(status::INSUFFICIENT_RESOURCES)?;
+    let count = VF_CHIDS.min(avail);
+    let gfid_reg = gfid.get().checked_mul(4).and_then(|o| reg.checked_add(o)).ok_or(status::INVALID_ADDRESS)?;
+    let bit = 1u32.checked_shl(gfid.get()).ok_or(status::INVALID_ARGUMENT)?;
+    if runlist.config_reg == 0 {
+        io.write32(reg, 0x8000_0000 | (PF_CHIDS - 1))?;
+        (runlist.config_reg, runlist.config) = (reg, cfg);
+    }
+    io.write32(gfid_reg, 0x8000_0000 | (start << 16) | (count - 1))?;
+    runlist.configured_gfids |= bit;
+    Ok(())
+}
+
 pub(crate) fn gfid_chid_start(gfid: Gfid) -> u32 {
     PF_CHIDS + (gfid.get() - 1) * VF_CHIDS
 }
@@ -664,6 +966,439 @@ pub(crate) fn write_channel_memdesc(
     wr64(p, off + 8, bytes);
     wr32(p, off + 16, aperture);
     wr32(p, off + 20, cache);
+}
+
+/// A guest's escape parameter block with bounds-checked accesses (`INVALID_PARAM_STRUCT` on short blocks).
+pub(crate) struct VfParams<'a>(pub(crate) &'a mut [u8]);
+
+impl VfParams<'_> {
+    pub(crate) fn field(&self, off: usize, len: usize) -> Result<&[u8], NvStatus> {
+        off.checked_add(len).and_then(|end| self.0.get(off..end)).ok_or(status::INVALID_PARAM_STRUCT)
+    }
+    pub(crate) fn u32(&self, off: usize) -> Result<u32, NvStatus> { self.field(off, 4).map(|b| rd32(b, 0)) }
+    pub(crate) fn u64(&self, off: usize) -> Result<u64, NvStatus> { self.field(off, 8).map(|b| rd64(b, 0)) }
+    pub(crate) fn put_u32(&mut self, off: usize, value: u32) -> Result<(), NvStatus> {
+        self.field(off, 4)?; wr32(self.0, off, value); Ok(())
+    }
+    pub(crate) fn put_u64(&mut self, off: usize, value: u64) -> Result<(), NvStatus> {
+        self.field(off, 8)?; wr64(self.0, off, value); Ok(())
+    }
+    pub(crate) fn bytes(&mut self) -> &mut [u8] { self.0 }
+}
+
+/// Guest handles carried in an escape's top-level block, resolved to firmware handles before
+/// any write, applied for the GSP-RM call, and restored for the reply.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct GuestTop { fields: [(usize, u32, u32); 4], count: usize }
+
+impl GuestTop {
+    pub(crate) fn resolve(vf: &VfSession, gfid: Gfid, escape: u32, top: &[u8]) -> Result<Self, NvStatus> {
+        let mut this = Self { fields: [(0, 0, 0); 4], count: 0 };
+        let mut stage = |off, guest, client| { this.fields[this.count] = (off, guest, client); this.count += 1; };
+        let top_u32 = |off| le_get::u32(top, off).ok_or(status::INVALID_PARAM_STRUCT);
+        let guest = top_u32(0)?;
+        let client = vf.firmware_client(gfid, guest)?;
+        stage(0, guest, client);
+        let handles: &[usize] = match escape { 0x29 | 0x2b => &[4, 8], 0x2a | 0x34 => &[4], _ => &[] };
+        for &off in handles {
+            if names_client(top_u32(off)?, guest, client)? { stage(off, guest, client); }
+        }
+        if escape == 0x34 {
+            let source = top_u32(12)?;
+            let source_client = vf.firmware_client(gfid, source)?;
+            stage(12, source, source_client);
+            if names_client(top_u32(16)?, source, source_client)? { stage(16, source, source_client); }
+        }
+        Ok(this)
+    }
+
+    pub(crate) fn apply(&self, top: &mut [u8]) -> Result<(), NvStatus> { self.write(top, false) }
+    pub(crate) fn restore(&self, top: &mut [u8]) -> Result<(), NvStatus> { self.write(top, true) }
+
+    fn write(&self, top: &mut [u8], restore: bool) -> Result<(), NvStatus> {
+        let staged = &self.fields[..self.count];
+        if staged.iter().any(|&(off, _, _)| off.checked_add(4).is_none_or(|end| end > top.len())) {
+            return Err(status::INVALID_PARAM_STRUCT);
+        }
+        for &(off, guest, client) in staged { wr32(top, off, if restore { guest } else { client }); }
+        Ok(())
+    }
+}
+
+/// Whether `handle` names the guest client `guest`; colliding with `client` is rejected.
+pub(crate) fn names_client(handle: u32, guest: u32, client: u32) -> Result<bool, NvStatus> {
+    if guest == 0 || client == 0 { Err(status::INVALID_CLIENT) }
+    else if handle == guest { Ok(true) }
+    else if handle == client { Err(status::INVALID_OBJECT_HANDLE) }
+    else { Ok(false) }
+}
+
+/// A new object takes neither its guest client handle nor the firmware handle it stands for.
+pub(crate) fn check_new_object_name(object: u32, guest: u32, client: u32) -> Result<(), NvStatus> {
+    if names_client(object, guest, client)? { Err(status::INSERT_DUPLICATE_NAME) } else { Ok(()) }
+}
+
+pub(crate) fn embedded_client_fields(escape: u32, top: &[u8]) -> ClientFields {
+    match escape {
+        0x2a => le_get::u32(top, 8).map_or(ClientFields::EMPTY, vf_client_fields::control_fields),
+        0x2b => le_get::u32(top, 12).map_or(ClientFields::EMPTY, vf_client_fields::alloc_fields),
+        _ => ClientFields::EMPTY,
+    }
+}
+
+pub(crate) fn allocates_root(top: &[u8]) -> bool { matches!(le_get::u32(top, 12), Some(0 | 1 | 0x41)) }
+
+/// Matches 580 `serverAllocClient` (`rm.rs:233-246`, `server.rs:2352`): requires a non-zero
+/// `hClient` (`+0`) and normalizes `hObjectNew` (`+8`) to `hClient`, ignoring the caller's
+/// requested `hObjectNew` value so reply restoration returns `hObjectNew == hClient`.
+pub(crate) fn check_root_shape(top: &mut [u8]) -> Result<(), NvStatus> {
+    if top.len() < 12 { return Err(status::INVALID_PARAM_STRUCT); }
+    let client = rd32(top, 0);
+    if client == 0 { return Err(status::INVALID_CLIENT); }
+    wr32(top, 8, client);
+    Ok(())
+}
+
+/// 580 `serverAllocClient` ordering: duplicate client handle is `INSERT_DUPLICATE_NAME`,
+/// then any non-zero `hObjectParent` is `OBJECT_NOT_FOUND`.
+pub(crate) fn check_new_root(vf: &VfSession, gfid: Gfid, top: &[u8]) -> Result<(), NvStatus> {
+    let guest = le_get::u32(top, 0).ok_or(status::INVALID_PARAM_STRUCT)?;
+    let parent = le_get::u32(top, 4).ok_or(status::INVALID_PARAM_STRUCT)?;
+    if vf.firmware_client(gfid, guest).is_ok() { Err(status::INSERT_DUPLICATE_NAME) }
+    else if parent != 0 { Err(status::OBJECT_NOT_FOUND) }
+    else { Ok(()) }
+}
+
+pub(crate) fn is_confirming_page_directory_control(
+    vf: &VfSession, gfid: Gfid, escape: u32, top: &[u8], params: &[u8],
+) -> bool {
+    if escape != 0x2a { return false; }
+    let Some(hold) = vf.slots[gfid].page_directory_hold.as_ref() else { return false; };
+    let (Some(guest), Some(device), Some(cmd)) =
+        (le_get::u32(top, 0), le_get::u32(top, 4), le_get::u32(top, 8)) else { return false; };
+    let Ok(client) = vf.firmware_client(gfid, guest) else { return false; };
+    let (vaspace, all_channels, ch_id) = match cmd {
+        CTRL_CMD_DMA_SET_PAGE_DIRECTORY if params.len() >= 32 => {
+            let all_channels = (rd32(params, 0x0c) & SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS) != 0;
+            (rd32(params, 0x10), all_channels, if all_channels { 0 } else { rd32(params, 0x14) })
+        }
+        CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY if params.len() >= 8 => (rd32(params, 0x00), true, 0),
+        _ => return false,
+    };
+    hold.covered_by(client, device, vaspace, all_channels, ch_id)
+}
+
+/// Adapts R620-resized tail-extended alloc params (`0xa06c` 32->20, `0x9067` 16->12) to R580 GSP-RM.
+pub(crate) fn vf_alloc_params_for_firmware<'a>(gmc: bool, class: u32, p: &'a mut [u8]) -> &'a mut [u8] {
+    if gmc { return p; }
+    match (class, p.len()) { (0xa06c, 32) => &mut p[..20], (0x9067, 16) => &mut p[..12], _ => p }
+}
+
+/// Answers mediated vGPU VF license queries (`0x2081_0108`, `0x2081_0109` state = 2) when PF
+/// GSP-RM reports unlicensed/unsupported on consumer hardware.
+pub(crate) fn vf_answer_license_control(cmd: u32, st: NvStatus, params: &mut [u8]) -> NvStatus {
+    const CMD_BINAPI_LICENSE_STATE: u32 = 0x2081_0109;
+    const VF_LICENSE_STATE_LICENSED: u32 = 2;
+    if cmd == CMD_BINARY_API_108 && st == NvStatus::OK && !params.is_empty() && params[0] == 0 {
+        // stock divergence SD-5295b: stock clears `params[0]` to 0 when unlicensed; force 1 so
+        // mediated VF clients on consumer GPUs proceed.
+        params[0] = 1;
+        return NvStatus::OK;
+    }
+    if cmd == CMD_BINAPI_LICENSE_STATE && params.len() >= 176 {
+        if st == NvStatus::OK && rd32(params, 0) == VF_LICENSE_STATE_LICENSED { return NvStatus::OK; }
+        // stock divergence SD-5295: stock reports NOT_SUPPORTED/unlicensed here; we force the state to
+        // LICENSED and return OK so mediated VF clients on consumer GPUs proceed.
+        if st == NvStatus::OK || st == NvStatus::NOT_SUPPORTED {
+            if st == NvStatus::NOT_SUPPORTED { zero(params); }
+            wr32(params, 0, VF_LICENSE_STATE_LICENSED);
+            return NvStatus::OK;
+        }
+    }
+    st
+}
+
+/// The VF USERD block a RAMFC USERD names: video memory (target 0), its address in bits 39:9.
+pub(crate) fn ramfc_userd(slot: &VfVmmuSlot, ramfc: u64) -> Option<VfChannelBacking> {
+    let gpa = (ramfc & 0xff_ffff_fe00).checked_sub(slot.base).filter(|_| ramfc & 3 == 0)?;
+    slot.channel_backing(gpa, VF_CHANNEL_USERD_BYTES, VF_CHANNEL_USERD_BYTES)
+}
+
+fn fbmem_spa(
+    slot: &VfVmmuSlot, p: &VfParams, off: usize, bytes: u64, framebuffer: bool,
+) -> Result<Option<u64>, NvStatus> {
+    if bytes == 0 || !framebuffer { return Ok(None); }
+    slot.spa(p.u64(off)?, bytes).map(Some).ok_or(status::INVALID_ADDRESS)
+}
+
+pub(crate) fn translate_fbmem(
+    slot: &VfVmmuSlot, p: &mut VfParams, off: usize, bytes: u64, framebuffer: bool,
+) -> Result<(), NvStatus> {
+    if let Some(spa) = fbmem_spa(slot, p, off, bytes, framebuffer)? { p.put_u64(off, spa)?; }
+    Ok(())
+}
+
+/// Two passes over `offs`: validate every entry (`entry` reads `(bytes, framebuffer)`), then write
+/// back the translated SPAs, so a failing later entry leaves earlier entries unmodified.
+fn translate_fbmem_entries(
+    slot: &VfVmmuSlot, p: &mut VfParams,
+    offs: impl Iterator<Item = usize> + Clone,
+    entry: impl Fn(&VfParams, usize) -> Result<(u64, bool), NvStatus>,
+) -> Result<(), NvStatus> {
+    for write in [false, true] {
+        for off in offs.clone() {
+            let (bytes, framebuffer) = entry(&*p, off)?;
+            if write { translate_fbmem(slot, p, off, bytes, framebuffer)?; }
+            else { fbmem_spa(slot, p, off, bytes, framebuffer)?; }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn translate_context_control(
+    slot: &VfVmmuSlot, cmd: u32, p: &mut VfParams,
+) -> Result<(), NvStatus> {
+    match cmd {
+        CTRL_CMD_GPU_INITIALIZE_CTX => {
+            let (bytes, attr) = (p.u64(0x30)?, p.u32(0x20)?);
+            translate_fbmem(slot, p, 0x18, bytes, attr & 3 == 0)
+        }
+        CTRL_CMD_GPU_PROMOTE_CTX => {
+            let count = p.u32(0x28)? as usize;
+            if count > 16 { return Err(status::INVALID_PARAM_STRUCT); }
+            translate_fbmem_entries(
+                slot, p, (0..count).map(|i| 0x30 + i * 32),
+                |q, off| Ok((q.u64(off + 16)?, q.u32(off + 24)? & 3 == 0)),
+            )
+        }
+        _ => Err(status::INVALID_PARAM_STRUCT),
+    }
+}
+
+/// Validates a guest zombie subcontext PDB: non-zero size, and inside the VF framebuffer if FBMEM.
+pub(crate) fn check_vf_zombie_subctx_pdb(slot: &VfVmmuSlot, p: &VfParams) -> Result<(), NvStatus> {
+    let (base, bytes, aperture) = (p.u64(0)?, p.u64(8)?, p.u32(0x10)?);
+    if bytes == 0 { return Err(NvStatus::INVALID_ARGUMENT); }
+    if aperture == 2 { slot.spa(base, bytes).ok_or(status::INVALID_ADDRESS)?; }
+    Ok(())
+}
+
+pub(crate) fn translate_reserved_pdes(
+    slot: &VfVmmuSlot, block: &mut [u8; COPY_PDES_BYTES],
+) -> Result<(), NvStatus> {
+    let levels = rd32(block, 0x20) as usize;
+    if levels > 6 { return Err(status::INVALID_PARAM_STRUCT); }
+    let mut p = VfParams(block);
+    translate_fbmem_entries(
+        slot, &mut p, (0..levels).map(|i| 0x28 + i * 24),
+        |q, off| Ok((q.u64(off + 8)?, q.u32(off + 16)? == 1)),
+    )
+}
+
+/// `NV2080_ENGINE_TYPE_COPY(ce_idx)` for `ce_idx < 20`; every caller stays in that range.
+pub(crate) fn ce_engine_type(ce_idx: usize) -> usize {
+    let engine = u32::try_from(ce_idx).ok().and_then(copy_engine_nv2080_type);
+    debug_assert!(engine.is_some(), "copy engine index {ce_idx} out of range");
+    engine.map_or(0, |t| t as usize)
+}
+
+/// Clears copy engines stubbed out by GSP-RM (`NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB`, no PCE assigned)
+/// from the guest's `VGPU_STATIC_DATA.engineList` bitmask so guest RM / UVM never allocate channels
+/// on an unmapped LCE (matching `kceUpdateClassDB_KERNEL` + `gpuUpdateEngineTable`).
+pub(crate) fn mask_stubbed_ces(eng_mask: &mut [u64; 4], ce_stubbed: u32) {
+    for i in 0..20usize {
+        if ce_stubbed & (1u32 << i) != 0 {
+            let engine = ce_engine_type(i);
+            eng_mask[engine >> 6] &= !(1u64 << (engine & 63));
+        }
+    }
+}
+
+pub(crate) fn encode_vf_ce_caps(reply: &[u8], ce_stubbed: u32, sd: &mut [u8]) {
+    if reply.len() < 0x88 || sd.len() < 0xbf94 { return; }
+    copy(&mut sd[0xbf10..0xbf90], &reply[..0x80]);
+    let present = rd64(reply, 0x80) & !u64::from(ce_stubbed);
+    wr32(sd, 0xbf10 + 0x80, present as u32);
+    zero(&mut sd[0xaf30..0xaf30 + 20 * 8]);
+    for i in 0..20 {
+        if present & (1 << i) != 0 {
+            let off = 0xaf30 + i * 8;
+            wr32(sd, off, ce_engine_type(i) as u32);
+            copy(&mut sd[off + 4..off + 6], &reply[i * 2..i * 2 + 2]);
+        }
+    }
+}
+
+/// The GPC count of a firmware's per-engine floorsweeping block, from its stride. The fields are
+/// gpcMask, tpcMask[G], tpcCount[G], physGpcMask, mmuPerGpc[G], tpcToPesMap[32], numPesPerGpc[G],
+/// zcullMask[G], then on 620 physGfxGpcMask and numGfxTpc (620 `ctrl2080internal.h`): 376 bytes
+/// is the R580 table's 12 GPCs (3008 / 8), 1424 the 620 SDK's 64. Any other layout is unknown.
+pub(crate) fn floorsweeping_gpcs(stride: usize) -> Option<usize> {
+    match stride { 376 => Some(12), 1424 => Some(64), _ => None }
+}
+
+/// Re-lays one engine's floorsweeping block from `gpcs` GPCs to the guest's 64, zero-filling.
+pub(crate) fn encode_floorsweeping(src: &[u8], gpcs: usize, dst: &mut [u8]) {
+    const TPC_PER_GPC: usize = 32;
+    let Some(dst) = dst.get_mut(..FLOORSWEEPING_GUEST_STRIDE) else {
+        return;
+    };
+    zero(dst);
+    if gpcs == 0 || gpcs > 64 || src.len() < (34 + 5 * gpcs) * 4 {
+        return;
+    }
+    let (mut from, mut to) = (0, 0);
+    for (count, guest) in [(1, 1), (gpcs, 64), (gpcs, 64), (1, 1), (gpcs, 64), (TPC_PER_GPC, TPC_PER_GPC), (gpcs, 64), (gpcs, 64)] {
+        copy(&mut dst[to..to + count * 4], &src[from..from + count * 4]);
+        from += count * 4;
+        to += guest * 4;
+    }
+}
+
+/// How a guest static-data layout relates to the firmware's reply when the active firmware declares another size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StaticLayout {
+    /// The same layout on every firmware; any other size is refused.
+    Same,
+    /// The guest layout appends fields to the firmware's; the guest's extra bytes stay zero
+    /// (`MC_GET_STATIC_INTR_TABLE`'s `disabledGinMessage`, `MC_GET_INTR_CATEGORY_SUBTREE_MAP`'s eighth category).
+    Prefix,
+    /// One block per GR engine, the guest's block extending the firmware's (`STATIC_KGR_GET_PPC_MASKS`: R580
+    /// `_nv041042rm` sends 0x200 bytes and keeps 0x40 per engine, 16 GPC masks; 620 has 64).
+    PerEngine,
+}
+
+/// Queries a static control at the size the active firmware declares (`firmware`) and lays the reply out in `out`,
+/// the guest's layout.
+pub(crate) fn query_static_layout(
+    firmware: Option<usize>, layout: StaticLayout, out: &mut [u8],
+    query: impl FnOnce(&mut [u8]) -> NvStatus,
+) -> NvStatus {
+    let Some(size) = firmware else { return NvStatus::NOT_SUPPORTED; };
+    if size == 0 || out.is_empty() { return NvStatus::NOT_SUPPORTED; }
+    if layout == StaticLayout::PerEngine && (size % GR_ENGINES != 0 || out.len() % GR_ENGINES != 0) {
+        return NvStatus::NOT_SUPPORTED;
+    }
+    if size == out.len() { return query(out); }
+    let converts = match layout {
+        StaticLayout::Same => false,
+        StaticLayout::Prefix | StaticLayout::PerEngine => size < out.len(),
+    };
+    if !converts { return NvStatus::NOT_SUPPORTED; }
+    let (from, to) = match layout {
+        StaticLayout::PerEngine => (size / GR_ENGINES, out.len() / GR_ENGINES),
+        _ => (size, out.len()),
+    };
+    if from == 0 || to == 0 { return NvStatus::NOT_SUPPORTED; }
+    let Ok(mut reply) = ga10x_mem::params(size) else { return status::NO_MEMORY; };
+    let reply = &mut reply.get()[..size];
+    let st = query(reply);
+    if st != NvStatus::OK { return st; }
+    for (src, dst) in reply.chunks_exact(from).zip(out.chunks_exact_mut(to)) {
+        copy(&mut dst[..from], src);
+        zero(&mut dst[from..]);
+    }
+    NvStatus::OK
+}
+
+/// What stock `kgraphicsLoadStaticInfo` (`_nv041042rm`) does when GSP-RM fails a GR static control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GrStatic { Required, Optional }
+
+/// Populates GR static info and direct GR static controls, failing only where stock's GR load fails
+/// or when firmware omits/cannot convert the control size.
+pub(crate) fn populate_vf_direct_gr_static(
+    gr: &mut [u8], gr_info: &mut [u8],
+    firmware_size: impl Fn(u32) -> Option<usize>,
+    mut query: impl FnMut(u32, &mut [u8]) -> NvStatus,
+) -> Result<(), NvStatus> {
+    use {GrStatic::*, StaticLayout::*};
+    const _: () = assert!(GR_INFO_GUEST_BYTES % GR_ENGINES == 0);
+    const DIRECT: [(usize, usize, u32, StaticLayout, GrStatic); 10] = [
+        (0x14fe0, 0x00060, 0x2080_0a2e, Same, Optional), (0x15040, 0x00800, 0x2080_0a30, PerEngine, Optional),
+        (0x15840, 0x00680, 0x2080_0a32, Same, Required), (0x15ec0, 0x00048, 0x2080_0a34, Same, Optional),
+        (0x15f08, 0x03fe0, 0x2080_0b03, Same, Optional), (0x1cb28, 0x00140, 0x2080_0a2c, Same, Optional),
+        (0x1cc68, 0x00020, 0x2080_0a3d, Same, Required), (0x1cc88, 0x00100, 0x2080_0a3f, Same, Optional),
+        (0x1cd88, 0x00008, 0x2080_0a48, Same, Required), (0x1cd90, 0x03fe0, 0x2080_0b05, Same, Optional),
+    ];
+    if gr.len() < 0x1cd90 + 0x03fe0 || gr_info.is_empty() || gr_info.len() > GR_INFO_GUEST_BYTES || gr_info.len() % GR_ENGINES != 0 {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    let info = &mut gr[..GR_INFO_GUEST_BYTES];
+    if query(STATIC_KGR_GET_INFO, gr_info) == NvStatus::OK {
+        for (src, dst) in gr_info.chunks_exact(gr_info.len() / GR_ENGINES).zip(info.chunks_exact_mut(GR_INFO_GUEST_BYTES / GR_ENGINES)) {
+            copy(&mut dst[..src.len()], src);
+            zero(&mut dst[src.len()..]);
+        }
+    } else { zero(info); }
+    for (off, size, cmd, layout, rule) in DIRECT {
+        let (section, mut answered) = (&mut gr[off..off + size], None);
+        let st = query_static_layout(firmware_size(cmd), layout, section, |out| *answered.insert(query(cmd, out)));
+        match (st, answered, rule) {
+            (NvStatus::OK, ..) => {}
+            (_, Some(_), Optional) => zero(section),
+            _ => return Err(st),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_vf_sm_order(reply: &[u8], out: &mut [u8]) {
+    let Some(out) = out.get_mut(..SM_ORDER_GUEST_BYTES) else { return };
+    zero(out);
+    if reply.len() == SM_ORDER_GUEST_BYTES { copy(out, reply); return; }
+    if reply.len() != GR_ENGINES * SM_ORDER_580_STRIDE { return; }
+    let (src_counts, dst_counts) = (SM_ORDER_580_STRIDE - 4, SM_ORDER_GUEST_STRIDE - 4);
+    for (src, dst) in reply.chunks_exact(SM_ORDER_580_STRIDE).zip(out.chunks_exact_mut(SM_ORDER_GUEST_STRIDE)) {
+        for (sm, guest) in src[..src_counts].chunks_exact(SM_ORDER_580_ENTRY_BYTES).zip(dst[..dst_counts].chunks_exact_mut(SM_ORDER_GUEST_ENTRY_BYTES)) {
+            // v2F_00 inserts zeroed virtualDpcId (+10..+12) after virtualGpcId.
+            copy(&mut guest[..10], &sm[..10]);
+            copy(&mut guest[12..], &sm[10..]);
+        }
+        copy(&mut dst[dst_counts..], &src[src_counts..]);
+    }
+}
+
+/// Re-lays FIFO device-info pages (`0x2080_1112`) into `VGPU_FIFO_GET_DEVICE_INFO_TABLE_v30_01`
+/// (`0x1de0 + page * 3468`), updating `eng_mask` and the deduplicated notifier table (`0x1584`).
+pub(crate) fn copy_vf_fifo_device_info(
+    sd: &mut [u8], p: &mut [u8], stride: usize, eng_mask: &mut [u64; 4],
+    mut query: impl FnMut(&mut [u8]) -> NvStatus,
+) -> Result<usize, NvStatus> {
+    if stride < DEVICE_INFO_TAIL + 36 || stride > DEVICE_INFO_GUEST_ENTRY || p.len() < 12 + 32 * stride || sd.len() < 0x1de0 + 8 * 3468 {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    zero(&mut sd[0x1584..0x1584 + 256 * 8]);
+    zero(&mut sd[0x1de0..0x1de0 + 8 * 3468]);
+    let (head, mut notif_count) = (stride - DEVICE_INFO_TAIL, 0usize);
+    for iter in 0..8 {
+        let (base_idx, dst) = ((iter * 32) as u32, 0x1de0 + iter * 3468);
+        zero(p); wr32(p, 0, base_idx);
+        let st = query(p);
+        if st != NvStatus::OK { return Err(st); }
+        let (num_entries, more) = ((rd32(p, 4) as usize).min(32), p[8]);
+        wr32(sd, dst, base_idx);
+        for e in 0..num_entries {
+            let (src, entry) = (12 + e * stride, dst + 4 + e * DEVICE_INFO_GUEST_ENTRY);
+            copy(&mut sd[entry..entry + head], &p[src..src + head]);
+            copy(&mut sd[entry + DEVICE_INFO_GUEST_ENTRY - DEVICE_INFO_TAIL..entry + DEVICE_INFO_GUEST_ENTRY], &p[src + head..src + stride]);
+            let engine = nv_rs_core::gpu::ga10x_gsp::rm_to_nv2080_engine_type(rd32(p, src + 8)).unwrap_or(0);
+            let mc = rd32(p, src + 32);
+            wr32(sd, entry + 8, engine);
+            if engine != 0 {
+                eng_mask[(engine as usize) >> 6] |= 1u64 << (engine & 63);
+                if notif_count < 256 && (0..notif_count).all(|i| rd32(sd, 0x1584 + i * 8) != engine) {
+                    wr32(sd, 0x1584 + notif_count * 8, engine);
+                    wr32(sd, 0x1588 + notif_count * 8, mc);
+                    notif_count += 1;
+                }
+            }
+        }
+        wr32(sd, dst + 0xd84, num_entries as u32); sd[dst + 0xd88] = more;
+        if more == 0 { return Ok(notif_count); }
+        if num_entries == 0 { return Err(status::INVALID_STATE); }
+    }
+    Err(status::INVALID_STATE)
 }
 
 #[cfg(test)]
@@ -983,5 +1718,577 @@ mod tests {
         assert_eq!(ovf.restore_gfid(&mut io, G1, false), Err(status::INVALID_ADDRESS));
         assert_eq!(rl.complete_patch(|| Err(ETIMEDOUT)), Err(ETIMEDOUT));
         assert!(rl.pending && rl.complete_patch(|| Ok(())).is_ok() && !rl.pending);
+    }
+
+    fn empty_session() -> std::boxed::Box<VfSession> {
+        let geometry = ready_slot().geometry;
+        std::boxed::Box::new(VfSession {
+            slots: PerGfid::new(core::array::from_fn(|_| VfVmmuSlot::empty(geometry))),
+            vmmu_ownership: VmmuOwnership::default(),
+            clients: [VfClient::EMPTY; VF_CLIENTS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
+            channels: VfChannels::EMPTY,
+            pending_pdb_writes: [PendingPdbWrite::NONE;
+                VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
+            va_spaces: [GspVaSpace { client: 0, handle: 0, pde3: 0 }; 32],
+            device_default_vas: [GspVaSpace { client: 0, handle: 0, pde3: 0 }; 32],
+            runlists: [VfRunlist::EMPTY; 16],
+            pf_video_last: 0,
+            stall_logs: 0,
+        })
+    }
+
+    #[test]
+    fn vf_session_slots_reservations_scrubs_and_runlists() {
+        static SCRUB: VfReservation = VfReservation::new_for_test(VF_RESERVATION_SCRUBBING);
+        static READY: VfReservation = VfReservation::new_for_test(VF_RESERVATION_OWNED);
+        let mut vf = empty_session();
+        assert_eq!(vf.pf_chid_limit(), usize::MAX);
+        assert!(!vf.has_reservations() && !vf.has_only_provisional_reservations());
+        assert!(vf.slot(G1).is_none() && vf.start_retiring(G1).is_none());
+
+        vf.record_runlist(0, 0, 0x10);
+        vf.record_runlist(99, 0x1000, 0x20);
+        vf.record_runlist(1, 0x2000, 0x30);
+        assert_eq!((vf.runlists[0].pri, vf.runlists[1].pri, vf.runlists[1].chram), (0, 0x2000, 0x30));
+
+        vf.slots[G1] = VfVmmuSlot { ready: false, reservation: Some(&SCRUB), ..ready_slot() };
+        assert_eq!(vf.pf_chid_limit(), PF_CHIDS as usize);
+        assert!(vf.has_reservations() && vf.has_only_provisional_reservations());
+        assert!(vf.slot(G1).is_none() && vf.start_retiring(G1).is_none());
+
+        vf.cancel_scrubs();
+        assert_eq!(SCRUB.state(), VF_RESERVATION_OWNED);
+        assert_eq!(vf.start_retiring(G1).unwrap().bytes, ready_slot().bytes);
+
+        vf.slots[G2] = VfVmmuSlot { reservation: Some(&READY), ..ready_slot() };
+        assert!(vf.slot(G2).is_some() && vf.has_reservations() && !vf.has_only_provisional_reservations());
+        assert!(!vf.start_retiring(G2).unwrap().ready);
+        assert!(vf.slot(G2).is_none() && vf.has_only_provisional_reservations());
+        assert!(record_vas(&mut vf.va_spaces, 1, 2, 0x1000) && record_vas(&mut vf.device_default_vas, 1, 3, 0x2000));
+        assert_eq!((vf.va_spaces[0].pde3, vf.device_default_vas[0].pde3, vf.pf_video_last, vf.stall_logs), (0x1000, 0x2000, 0, 0));
+    }
+
+    #[test]
+    fn vf_session_clients_channels_free_and_doorbells() {
+        let mut vf = empty_session();
+        assert_eq!(VfSession::client_partition(G1), 0..VF_CLIENTS_PER_GFID);
+        assert_eq!(VfSession::client_partition(G2), VF_CLIENTS_PER_GFID..2 * VF_CLIENTS_PER_GFID);
+        assert!(!vf.owns_client_handle(0) && !vf.owns_client_handle(0x100));
+        assert_eq!(vf.record_client_alloc(0, G1, 0, 0x100, Ok(0)), Err(status::INVALID_CLIENT));
+        assert_eq!(vf.record_client_alloc(0, G1, 1, 0, Ok(0)), Err(status::INVALID_CLIENT));
+        assert_eq!(vf.record_client_alloc(999, G1, 1, 0x100, Ok(0)), Err(status::INVALID_ARGUMENT));
+        assert_eq!(vf.record_client_alloc(VF_CLIENTS_PER_GFID, G1, 1, 0x100, Ok(0)), Err(status::INVALID_ARGUMENT));
+        assert_eq!(vf.record_client_alloc(0, G1, 1, 0x100, Ok(status::NO_MEMORY.0)), Err(status::NO_MEMORY));
+        assert!(!vf.owns_client_handle(0x100));
+
+        assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Err((ETIMEDOUT, true))), Err(status::TIMEOUT));
+        assert_eq!(vf.active_client(G1, 0x100), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(0, G1, 8, 0x100, Ok(0)), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Ok(0)), Ok(0));
+        assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Ok(0)), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(0, G1, 8, 0x101, Ok(0)), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(1, G1, 7, 0x101, Ok(0)), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(1, G1, 8, 0x100, Ok(0)), Err(status::INVALID_STATE));
+        assert!(vf.owns_client_handle(0x100) && !vf.owns_client_handle(0x101) && vf.active_client(G1, 0x100) == Ok(0));
+        assert_eq!((vf.firmware_client(G1, 7), vf.firmware_client(G1, 0)), (Ok(0x100), Err(status::INVALID_CLIENT)));
+        assert_eq!((vf.guest_client(G1, 0x100), vf.guest_client(G2, 0x100)), (7, 0));
+
+        let slot = vf.free_channel_slot(G1).unwrap();
+        let mut freed = None;
+        let mk_ch = |handle, rl, chid, method| VfChannel {
+            client: 0x100, handle, gfid: G1, runlist: rl, guest_chid: chid,
+            owned_method: method, owned_method_bytes: 0x1000, ..VfChannel::EMPTY
+        };
+        assert_eq!(
+            vf.record_channel_alloc(VF_CHANNELS_PER_GFID, mk_ch(1, 1, 2, 0x5000), Ok(0), |a, n| freed = Some((a, n))),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(freed, None);
+        assert_eq!(
+            vf.record_channel_alloc(slot, mk_ch(0, 1, 2, 0x5500), Ok(0), |a, n| freed = Some((a, n))),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(freed, None);
+        assert_eq!(
+            vf.record_channel_alloc(slot, mk_ch(1, 1, 2, 0x6000), Err((ETIMEDOUT, false)), |a, n| freed = Some((a, n))),
+            Err(status::TIMEOUT)
+        );
+        assert_eq!(freed, Some((0x6000, 0x1000)));
+        assert_eq!(
+            vf.record_channel_alloc(slot, mk_ch(2, 1, 3, 0x7000), Err((ETIMEDOUT, true)), |_, _| panic!("must retain")),
+            Err(status::TIMEOUT)
+        );
+        assert_eq!((vf.channels[slot].phase, vf.channels[slot].lifetime), (VfChannelPhase::Retiring, RmObjectLifetime::AllocUnconfirmed));
+        freed = None;
+        assert_eq!(
+            vf.record_channel_alloc(slot, mk_ch(3, 1, 4, 0x8000), Ok(0), |a, n| freed = Some((a, n))),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!((freed, vf.channels[slot].handle), (None, 2));
+        let slot2 = vf.free_channel_slot(G1).unwrap();
+        assert_ne!(slot2, slot);
+        assert_eq!(vf.record_channel_alloc(slot2, mk_ch(3, 1, 4, 0x8000), Ok(0), |_, _| panic!("must retain")), Ok(()));
+
+        let tok = vf.channels[slot2].work_submit_token();
+        assert!(vf.channel_for_token(G1, tok).is_none());
+        vf.slots[G1] = ready_slot();
+        assert_eq!(vf.channel_for_token(G1, tok).unwrap().handle, 3);
+        assert!(vf.channel_for_token(G2, tok).is_none());
+        assert_eq!(vf.runlists_for_free(&vf.clients[0], 3), 1 << 1);
+        assert_eq!(vf.confirm_free(999, 0x100, Ok(0)), status::INVALID_CLIENT);
+        assert_eq!(vf.confirm_free(0, 3, Err((ETIMEDOUT, true))), status::TIMEOUT);
+        assert_eq!(vf.confirm_free(0, 3, Ok(status::INVALID_OBJECT_HANDLE.0)), NvStatus::OK);
+        let slot3 = vf.free_channel_slot(G1).unwrap();
+        let mut ch4 = mk_ch(4, 1, 5, 0x9000);
+        ch4.parent = 0x40;
+        assert_eq!(vf.record_channel_alloc(slot3, ch4, Ok(0), |_, _| panic!("must retain")), Ok(()));
+        let tok3 = vf.channels[slot3].work_submit_token();
+        assert_eq!(vf.channel_for_token(G1, tok3).unwrap().handle, 4);
+        assert_eq!(vf.confirm_free(0, 0x40, Ok(0)), NvStatus::OK);
+        assert!(vf.channel_for_token(G1, tok3).is_none());
+        let slot4 = vf.free_channel_slot(G1).unwrap();
+        assert_eq!(vf.record_channel_alloc(slot4, mk_ch(5, 1, 5, 0xa000), Ok(0), |_, _| panic!("must retain")), Ok(()));
+        assert_eq!(vf.channel_for_token(G1, tok3).unwrap().handle, 5);
+        let slot5 = vf.free_channel_slot(G1).unwrap();
+        assert_eq!(vf.record_channel_alloc(slot5, mk_ch(6, 1, 5, 0xb000), Ok(0), |_, _| panic!("must retain")), Err(status::INVALID_STATE));
+        assert_eq!(vf.confirm_free(0, 0x100, Err((ETIMEDOUT, true))), status::TIMEOUT);
+        assert!(vf.channel_for_token(G1, tok).is_none());
+
+        let mut released = 0u32;
+        vf.release_clients(|h| released = h);
+        assert_eq!((released, vf.owns_client_handle(0x100)), (0x100, false));
+    }
+
+    #[test]
+    fn runlist_programming_and_publish_vmmu() {
+        struct MockIo { cfg100: u32, cfg10x: u32, fail_write: Option<u32>, writes: Vec<(u32, u32)> }
+        impl RegisterIo for MockIo {
+            fn read32(&mut self, off: u32) -> Result<u32, NvStatus> {
+                match off {
+                    0x1280 => Ok(self.cfg100),
+                    0x1300 => Ok(self.cfg10x),
+                    _ => Ok((512 << 22) | 1),
+                }
+            }
+            fn write32(&mut self, off: u32, val: u32) -> Result<(), NvStatus> {
+                if self.fail_write == Some(off) { return Err(status::INVALID_STATE); }
+                self.writes.push((off, val));
+                Ok(())
+            }
+        }
+        assert_eq!((runlist_capacity(0), runlist_capacity(0x8000_007f), runlist_capacity(0x1fff)), (2048, 128, 8192));
+
+        let mut io = MockIo { cfg100: 0x8000_01ff, cfg10x: 0, fail_write: None, writes: Vec::new() };
+        let mut rl = VfRunlist::EMPTY;
+        assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Err(status::INVALID_STATE));
+        rl.pri = 0x1000;
+        assert_eq!(runlist_config(&mut io, &rl), Ok((0x1280, 0x8000_01ff)));
+        for fault in [u32::MAX, 0xbad0_0000] {
+            io.cfg10x = fault;
+            assert_eq!(runlist_config(&mut io, &rl), Ok((0x1280, 0x8000_01ff)));
+        }
+        io.cfg100 = 0;
+        assert_eq!(runlist_config(&mut io, &rl), Err(status::INVALID_STATE));
+        io.cfg10x = 0;
+        io.cfg100 = 0x8000_007f;
+        assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Err(status::INSUFFICIENT_RESOURCES));
+        assert_eq!((rl.config_reg, io.writes.len()), (0, 0));
+
+        io.cfg100 = 0;
+        io.fail_write = Some(0x1304);
+        assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Err(status::INVALID_STATE));
+        assert_eq!((rl.config_reg, rl.configured_gfids), (0x1300, 0));
+        assert_eq!(io.writes, vec![(0x1300, 0x8000_0000 | (PF_CHIDS - 1))]);
+        io.fail_write = None;
+        assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Ok(()));
+        assert_eq!(io.writes[1], (0x1304, 0x8000_0000 | (PF_CHIDS << 16) | (VF_CHIDS - 1)));
+        assert_eq!(rl.restore_gfid(&mut io, G1, true), Ok(()));
+        assert_eq!(rl.config_reg, 0);
+
+        let geo = ready_slot().geometry;
+        for inv in [Err(ETIMEDOUT), Ok(())] {
+            let mut vf = empty_session();
+            vf.slots[G1] = VfVmmuSlot {
+                base: 4 * geo.segment_bytes(), bytes: geo.segment_bytes(),
+                scrub_flush_pending: true, ready: false, ..ready_slot()
+            };
+            vf.record_runlist(0, 0x1000, 0);
+            vf.runlists[0].config_reg = 0x1300;
+            vf.record_runlist(0, 0x1800, 0);
+            assert_eq!((vf.runlists[0].pri, vf.runlists[0].config_reg), (0x1000, 0x1300));
+            vf.runlists[0].config_reg = 0;
+            vf.record_runlist(0, 0x1800, 0);
+            assert_eq!(vf.runlists[0].pri, 0x1800);
+            vf.record_runlist(0, 0x1000, 0);
+            let mut vio = MockIo { cfg100: 0, cfg10x: 0, fail_write: None, writes: Vec::new() };
+            assert_eq!(vf.publish_vmmu(&mut vio, G1, || Err(ETIMEDOUT), || Ok(())), false);
+            assert!(!vf.slots[G1].vmmu_started && vf.slots[G1].scrub_flush_pending);
+            assert_eq!(vf.publish_vmmu(&mut vio, G1, || Ok(()), || inv), inv.is_ok());
+            assert_eq!((vf.slots[G1].ready, vf.runlists[0].configured_gfids != 0), (inv.is_ok(), inv.is_ok()));
+            if inv.is_ok() {
+                vf.record_runlist(0, 0x3000, 0);
+                assert_eq!(vf.runlists[0].pri, 0x1000);
+                vf.record_runlist(1, 0x2000, 0);
+                assert!(vf.slot(G1).is_none());
+                vio.fail_write = Some(0x2304);
+                assert!(!vf.publish_vmmu(&mut vio, G1, || Ok(()), || Ok(())));
+                assert!(vf.slot(G1).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn vf_params_and_guest_top_translation_enforce_bounds_and_collisions() {
+        let mut raw = [0u8; 12];
+        let mut p = VfParams(&mut raw);
+        assert_eq!((p.put_u32(0, 0x1122_3344), p.put_u64(4, 0x0102_0304_0506_0708)), (Ok(()), Ok(())));
+        assert_eq!((p.u32(0), p.u64(4), p.bytes().len()), (Ok(0x1122_3344), Ok(0x0102_0304_0506_0708), 12));
+        for bad in [9, usize::MAX] {
+            assert_eq!((p.u32(bad), p.put_u32(bad, 1)), (Err(status::INVALID_PARAM_STRUCT), Err(status::INVALID_PARAM_STRUCT)));
+        }
+        assert_eq!((p.u64(5), p.put_u64(usize::MAX, 1), p.field(12, 1)),
+            (Err(status::INVALID_PARAM_STRUCT), Err(status::INVALID_PARAM_STRUCT), Err(status::INVALID_PARAM_STRUCT)));
+
+        let mut vf = empty_session();
+        assert_eq!((vf.record_client_alloc(0, G1, 0x10, 0x100, Ok(0)), vf.record_client_alloc(1, G1, 0x20, 0x200, Ok(0))), (Ok(0), Ok(1)));
+        let mut top = [0u8; 20];
+        let words = |b: &[u8]| [rd32(b, 0), rd32(b, 4), rd32(b, 8), rd32(b, 12), rd32(b, 16)];
+        for (i, v) in [0x10, 0x10, 0x10, 0x20, 0x20].into_iter().enumerate() { wr32(&mut top, i * 4, v); }
+        for (esc, short, expected) in [
+            (0x29, 8, [0x100, 0x100, 0x100, 0x20, 0x20]), (0x2b, 8, [0x100, 0x100, 0x100, 0x20, 0x20]),
+            (0x2a, 4, [0x100, 0x100, 0x10, 0x20, 0x20]), (0x34, 16, [0x100, 0x100, 0x10, 0x200, 0x200]),
+            (0x99, 0, [0x100, 0x10, 0x10, 0x20, 0x20]),
+        ] {
+            assert_eq!(GuestTop::resolve(&vf, G1, esc, &top[..short]), Err(status::INVALID_PARAM_STRUCT));
+            let gt = GuestTop::resolve(&vf, G1, esc, &top).unwrap();
+            assert_eq!(gt.apply(&mut top), Ok(()));
+            assert_eq!(words(&top), expected);
+            assert_eq!(gt.restore(&mut top), Ok(()));
+            assert_eq!(words(&top), [0x10, 0x10, 0x10, 0x20, 0x20]);
+            if short > 0 {
+                let mut trunc = top[..short].to_vec();
+                assert_eq!((gt.apply(&mut trunc), gt.restore(&mut trunc)), (Err(status::INVALID_PARAM_STRUCT), Err(status::INVALID_PARAM_STRUCT)));
+                assert_eq!(trunc, top[..short]);
+            }
+        }
+        wr32(&mut top, 4, 0x100);
+        assert_eq!(GuestTop::resolve(&vf, G1, 0x2a, &top), Err(status::INVALID_OBJECT_HANDLE));
+        wr32(&mut top, 4, 0x77);
+        wr32(&mut top, 16, 0x200);
+        assert_eq!(GuestTop::resolve(&vf, G1, 0x34, &top), Err(status::INVALID_OBJECT_HANDLE));
+        wr32(&mut top, 12, 0x99);
+        assert_eq!(GuestTop::resolve(&vf, G1, 0x34, &top), Err(status::INVALID_CLIENT));
+    }
+
+    #[test]
+    fn names_embedded_fields_root_checks_and_confirming_pd_control() {
+        assert_eq!((names_client(0x10, 0x10, 0x100), names_client(0x55, 0x10, 0x100)), (Ok(true), Ok(false)));
+        assert_eq!((names_client(0x100, 0x10, 0x100), names_client(0, 0, 0x100)), (Err(status::INVALID_OBJECT_HANDLE), Err(status::INVALID_CLIENT)));
+        assert_eq!((check_new_object_name(0x10, 0x10, 0x100), check_new_object_name(0x100, 0x10, 0x100), check_new_object_name(0x55, 0x10, 0x100)),
+            (Err(status::INSERT_DUPLICATE_NAME), Err(status::INVALID_OBJECT_HANDLE), Ok(())));
+
+        let mut top = [0u8; 16];
+        wr32(&mut top, 8, 0x2080_012b);
+        wr32(&mut top, 12, 0x80);
+        assert_eq!((embedded_client_fields(0x2a, &top), embedded_client_fields(0x2b, &top)),
+            (vf_client_fields::control_fields(0x2080_012b), vf_client_fields::alloc_fields(0x80)));
+        assert_eq!((embedded_client_fields(0x2a, &top[..8]), embedded_client_fields(0x2b, &top[..12]), embedded_client_fields(0x29, &top)),
+            (ClientFields::EMPTY, ClientFields::EMPTY, ClientFields::EMPTY));
+
+        let mut vf = empty_session();
+        assert_eq!(vf.record_client_alloc(0, G1, 0x10, 0x100, Ok(0)), Ok(0));
+        assert!(!allocates_root(&top) && !allocates_root(&top[..12]));
+        for class in [0, 1, 0x41] {
+            for (off, v) in [(0, 0x20), (4, 0), (8, 0), (12, class)] { wr32(&mut top, off, v); }
+            assert!(allocates_root(&top));
+            assert_eq!(check_root_shape(&mut top), Ok(()));
+            assert_eq!(rd32(&top, 8), 0x20);
+        }
+        assert_eq!(check_root_shape(&mut top[..8]), Err(status::INVALID_PARAM_STRUCT));
+        wr32(&mut top, 0, 0);
+        assert_eq!(check_root_shape(&mut top), Err(status::INVALID_CLIENT));
+        wr32(&mut top, 0, 0x20);
+        assert_eq!((check_new_root(&vf, G1, &top), check_new_root(&vf, G1, &top[..4])), (Ok(()), Err(status::INVALID_PARAM_STRUCT)));
+        wr32(&mut top, 4, 0x55);
+        assert_eq!(check_new_root(&vf, G1, &top), Err(status::OBJECT_NOT_FOUND));
+        wr32(&mut top, 0, 0x10);
+        assert_eq!(check_new_root(&vf, G1, &top), Err(status::INSERT_DUPLICATE_NAME));
+
+        let (mut ctrl, mut set_p, mut unset_p) = ([0u8; 12], [0u8; 32], [0u8; 8]);
+        for (off, v) in [(0, 0x10), (4, 0x80), (8, CTRL_CMD_DMA_SET_PAGE_DIRECTORY)] { wr32(&mut ctrl, off, v); }
+        wr32(&mut set_p, 0x10, 0x30); wr32(&mut set_p, 0x14, 5); wr32(&mut unset_p, 0x00, 0x30);
+        assert!(!is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &set_p));
+        vf.slots[G1].page_directory_hold = Some(VfPageDirectoryHold {
+            client: 0x100, device: 0x80, vaspace: 0x30, all_channels: false, ch_id: 5, late_reply: None, free_pending: false,
+        });
+        assert!(is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &set_p));
+        assert!(!is_confirming_page_directory_control(&vf, G1, 0x2b, &ctrl, &set_p)
+            && !is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl[..8], &set_p)
+            && !is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &set_p[..28]));
+        wr32(&mut set_p, 0x14, 6);
+        assert!(!is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &set_p));
+        wr32(&mut set_p, 0x0c, SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS);
+        assert!(is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &set_p));
+        wr32(&mut ctrl, 8, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY);
+        assert!(is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &unset_p)
+            && !is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &unset_p[..4]));
+        wr32(&mut ctrl, 0, 0x99);
+        assert!(!is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &unset_p));
+    }
+
+    #[test]
+    fn alloc_sizing_license_control_and_ramfc_userd() {
+        let (mut tsg, mut ctx, mut other) = ([0u8; 32], [0u8; 16], [0u8; 32]);
+        assert_eq!((vf_alloc_params_for_firmware(false, 0xa06c, &mut tsg).len(), vf_alloc_params_for_firmware(true, 0xa06c, &mut tsg).len(), vf_alloc_params_for_firmware(false, 0xa06c, &mut tsg[..20]).len()), (20, 32, 20));
+        assert_eq!((vf_alloc_params_for_firmware(false, 0x9067, &mut ctx).len(), vf_alloc_params_for_firmware(true, 0x9067, &mut ctx).len(), vf_alloc_params_for_firmware(false, 0x90f1, &mut other).len()), (12, 16, 32));
+
+        const CMD_109: u32 = 0x2081_0109;
+        let mut p108 = [0x5au8; 16];
+        p108[0] = 0;
+        assert_eq!(vf_answer_license_control(CMD_BINARY_API_108, NvStatus::OK, &mut p108), NvStatus::OK);
+        assert!(p108[0] == 1 && p108[1..].iter().all(|&b| b == 0x5a));
+        p108[0] = 0;
+        assert_eq!((vf_answer_license_control(CMD_BINARY_API_108, NvStatus::OK, &mut []), vf_answer_license_control(CMD_BINARY_API_108, status::INVALID_CLIENT, &mut p108), p108[0]), (NvStatus::OK, status::INVALID_CLIENT, 0));
+
+        let (mut lic, mut unsup, mut err) = ([0xabu8; 176], [0xefu8; 176], [0x33u8; 176]);
+        for init in [2, 1] {
+            wr32(&mut lic, 0, init);
+            assert_eq!(vf_answer_license_control(CMD_109, NvStatus::OK, &mut lic), NvStatus::OK);
+            assert!(rd32(&lic, 0) == 2 && lic[4..].iter().all(|&b| b == 0xab));
+        }
+        assert_eq!(vf_answer_license_control(CMD_109, NvStatus::NOT_SUPPORTED, &mut unsup), NvStatus::OK);
+        assert!(rd32(&unsup, 0) == 2 && unsup[4..].iter().all(|&b| b == 0));
+        assert_eq!((vf_answer_license_control(CMD_109, NvStatus::NOT_SUPPORTED, &mut err[..172]), vf_answer_license_control(CMD_109, status::INVALID_CLIENT, &mut err), err.iter().all(|&b| b == 0x33)), (NvStatus::NOT_SUPPORTED, status::INVALID_CLIENT, true));
+
+        let slot = ready_slot();
+        let gpa = slot.bytes - VF_CHANNEL_USERD_BYTES;
+        assert_eq!(ramfc_userd(&slot, slot.base + gpa), Some(VfChannelBacking { gpa, spa: slot.base + gpa, bytes: VF_CHANNEL_USERD_BYTES }));
+        for bad in [slot.base + gpa + 2, slot.base - 0x200, slot.base + slot.bytes] {
+            assert!(ramfc_userd(&slot, bad).is_none());
+        }
+        assert!(ramfc_userd(&VfVmmuSlot { ready: false, ..ready_slot() }, slot.base).is_none());
+    }
+
+    #[test]
+    fn context_zombie_pdb_and_reserved_pdes_are_atomic() {
+        let slot = ready_slot();
+        let mut raw = [0u8; 8];
+        wr64(&mut raw, 0, 0x1000);
+        assert_eq!(translate_fbmem(&slot, &mut VfParams(&mut raw[..4]), 0, 0x1000, true), Err(status::INVALID_PARAM_STRUCT));
+        assert_eq!((translate_fbmem(&slot, &mut VfParams(&mut raw), 0, 0, true), translate_fbmem(&slot, &mut VfParams(&mut raw), 0, 0x1000, false), rd64(&raw, 0)), (Ok(()), Ok(()), 0x1000));
+        assert_eq!((translate_fbmem(&slot, &mut VfParams(&mut raw), 0, 0x1000, true), rd64(&raw, 0)), (Ok(()), slot.base + 0x1000));
+
+        let mut z = [0u8; 24];
+        assert_eq!(check_vf_zombie_subctx_pdb(&slot, &VfParams(&mut z)), Err(NvStatus::INVALID_ARGUMENT));
+        for (o, v) in [(0, 0x8_0000_0000), (8, 0x1000)] { wr64(&mut z, o, v); }
+        wr32(&mut z, 0x10, 1);
+        assert_eq!(check_vf_zombie_subctx_pdb(&slot, &VfParams(&mut z)), Ok(()));
+        wr32(&mut z, 0x10, 2);
+        assert_eq!(check_vf_zombie_subctx_pdb(&slot, &VfParams(&mut z)), Err(status::INVALID_ADDRESS));
+        wr64(&mut z, 0, 0x1000);
+        assert_eq!((check_vf_zombie_subctx_pdb(&slot, &VfParams(&mut z)), check_vf_zombie_subctx_pdb(&slot, &VfParams(&mut z[..16]))), (Ok(()), Err(status::INVALID_PARAM_STRUCT)));
+
+        let mut init = [0u8; 0x38];
+        wr32(&mut init, 0x20, 1);
+        for (o, v) in [(0x18, 0x1234_5000), (0x30, 0x1000)] { wr64(&mut init, o, v); }
+        assert_eq!((translate_context_control(&slot, 0, &mut VfParams(&mut init)), translate_context_control(&slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init[..0x34]))), (Err(status::INVALID_PARAM_STRUCT), Err(status::INVALID_PARAM_STRUCT)));
+        assert_eq!((translate_context_control(&slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init)), rd64(&init, 0x18)), (Ok(()), 0x1234_5000));
+        wr32(&mut init, 0x20, 4);
+        wr64(&mut init, 0x18, 0);
+        assert_eq!((translate_context_control(&slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init)), rd64(&init, 0x18)), (Ok(()), slot.base));
+
+        let mut promote = [0u8; 0x30 + 2 * 32];
+        wr32(&mut promote, 0x28, 17);
+        assert_eq!(translate_context_control(&slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote)), Err(status::INVALID_PARAM_STRUCT));
+        wr32(&mut promote, 0x28, 2);
+        for (o, v) in [(0x30, 0x1000), (0x40, 0x1000), (0x50, slot.bytes), (0x60, 0x1000)] { wr64(&mut promote, o, v); }
+        assert_eq!((translate_context_control(&slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote[..0x50])), rd64(&promote, 0x30)), (Err(status::INVALID_PARAM_STRUCT), 0x1000));
+        assert_eq!((translate_context_control(&slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote)), rd64(&promote, 0x30)), (Err(status::INVALID_ADDRESS), 0x1000));
+        wr32(&mut promote, 0x68, 2);
+        assert_eq!((translate_context_control(&slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote)), rd64(&promote, 0x30), rd64(&promote, 0x50)), (Ok(()), slot.base + 0x1000, slot.bytes));
+        let mut max_p = [0u8; 0x30 + 16 * 32];
+        wr32(&mut max_p, 0x28, 16);
+        for i in 0..16 { wr64(&mut max_p, 0x30 + i * 32, 0x1000); wr64(&mut max_p, 0x30 + i * 32 + 16, 0x1000); }
+        assert_eq!((translate_context_control(&slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut max_p)), rd64(&max_p, 0x30 + 15 * 32)), (Ok(()), slot.base + 0x1000));
+
+        let mut pdes = [0u8; COPY_PDES_BYTES];
+        wr32(&mut pdes, 0x20, 7);
+        assert_eq!(translate_reserved_pdes(&slot, &mut pdes), Err(status::INVALID_PARAM_STRUCT));
+        wr32(&mut pdes, 0x20, 2);
+        for (o, v) in [(0x28, 0x1000), (0x30, 0x1000), (0x40, slot.bytes), (0x48, 0x1000)] { wr64(&mut pdes, o, v); }
+        for (o, v) in [(0x38, 1), (0x50, 1)] { wr32(&mut pdes, o, v); }
+        assert_eq!((translate_reserved_pdes(&slot, &mut pdes), rd64(&pdes, 0x28)), (Err(status::INVALID_ADDRESS), 0x1000));
+        wr32(&mut pdes, 0x50, 2);
+        assert_eq!((translate_reserved_pdes(&slot, &mut pdes), rd64(&pdes, 0x28), rd64(&pdes, 0x40)), (Ok(()), slot.base + 0x1000, slot.bytes));
+        let mut max_pdes = [0u8; COPY_PDES_BYTES];
+        wr32(&mut max_pdes, 0x20, 6);
+        for i in 0..6 { wr64(&mut max_pdes, 0x28 + i * 24, 0x1000); wr64(&mut max_pdes, 0x28 + i * 24 + 8, 0x1000); wr32(&mut max_pdes, 0x28 + i * 24 + 16, 1); }
+        assert_eq!((translate_reserved_pdes(&slot, &mut max_pdes), rd64(&max_pdes, 0x28 + 5 * 24), rd32(&max_pdes, 0x20)), (Ok(()), slot.base + 0x1000, 6));
+    }
+
+    #[test]
+    fn ce_engine_type_mask_and_caps_encode() {
+        assert!((0..10).all(|i| ce_engine_type(i) == 0x09 + i) && (10..20).all(|i| ce_engine_type(i) == 0x34 + i - 10));
+        let mut mask = [(1 << 1) | (1 << 0x09) | (1 << 0x0d) | (1 << 0x34) | (1 << 0x3d), 0xdead_beef_cafe_babe, 0, 0];
+        mask_stubbed_ces(&mut mask, (1 << 4) | (1 << 10) | (1 << 19) | (1 << 20) | (1 << 31));
+        assert_eq!((mask[0], mask[1]), ((1 << 1) | (1 << 0x09), 0xdead_beef_cafe_babe));
+
+        let mut reply = [0u8; 0x88];
+        wr32(&mut reply, 0, 0x0403_0201); wr32(&mut reply, 0x7c, 0x0807_0605);
+        reply[8..10].copy_from_slice(&[0xaa, 0xbb]); reply[20..22].copy_from_slice(&[0x10, 0x20]);
+        wr64(&mut reply, 0x80, (1 << 0) | (1 << 4) | (1 << 10) | (1 << 63));
+        let mut sd = [0xa5u8; 0xbf95];
+        encode_vf_ce_caps(&reply, 1 << 4, &mut sd);
+        assert_eq!((rd32(&sd, 0xbf10), rd32(&sd, 0xbf8c), rd32(&sd, 0xbf90), sd[0xbf94]), (0x0403_0201, 0x0807_0605, (1 << 0) | (1 << 10), 0xa5));
+        assert_eq!((&sd[0xaf30..0xaf38], &sd[0xaf38..0xaf40], &sd[0xaf50..0xaf58], &sd[0xaf80..0xaf88]), (&[9, 0, 0, 0, 1, 2, 0, 0][..], &[0; 8][..], &[0; 8][..], &[0x34, 0, 0, 0, 0x10, 0x20, 0, 0][..]));
+        let mut guard = [0x5au8; 0xbf94];
+        encode_vf_ce_caps(&reply[..0x87], 0, &mut guard);
+        encode_vf_ce_caps(&reply, 0, &mut guard[..0xbf93]);
+        assert!(guard.iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn floorsweeping_gpcs_and_encode_relocate_and_guard() {
+        assert_eq!((floorsweeping_gpcs(376), floorsweeping_gpcs(1424), floorsweeping_gpcs(1356)), (Some(12), Some(64), None));
+        let mut r580 = [0u8; 376];
+        for (i, w) in r580.chunks_exact_mut(4).enumerate() { w.copy_from_slice(&(i as u32 + 1).to_le_bytes()); }
+        let mut guest = [0xffu8; FLOORSWEEPING_GUEST_STRIDE];
+        encode_floorsweeping(&r580, 12, &mut guest);
+        let w = |off| rd32(&guest, off);
+        assert_eq!([w(0), w(4), w(48), w(52), w(260), w(516), w(520), w(776), w(900), w(904), w(1160), w(1204), w(1412)], [1, 2, 13, 0, 14, 26, 27, 39, 70, 71, 83, 94, 0]);
+        let sdk = [7u8; 1424];
+        let mut wide = [0xa5u8; 1424];
+        encode_floorsweeping(&sdk, 64, &mut wide);
+        assert_eq!((&wide[..FLOORSWEEPING_GUEST_STRIDE], &wide[FLOORSWEEPING_GUEST_STRIDE..]), (&sdk[..FLOORSWEEPING_GUEST_STRIDE], &[0xa5u8; 8][..]));
+        for (src, gpcs) in [(&r580[..372], 12), (&r580[..], 0), (&sdk[..], 65)] {
+            let mut dst = [0xeeu8; 1424];
+            encode_floorsweeping(src, gpcs, &mut dst);
+            assert!(dst[..FLOORSWEEPING_GUEST_STRIDE].iter().all(|&b| b == 0) && dst[FLOORSWEEPING_GUEST_STRIDE..].iter().all(|&b| b == 0xee));
+        }
+        let mut short = [0xeeu8; 64];
+        encode_floorsweeping(&r580, 12, &mut short);
+        assert!(short.iter().all(|&b| b == 0xee));
+    }
+
+    #[test]
+    fn query_static_layout_converts_pads_and_guards() {
+        let ask = |fw, layout, out: &mut [u8]| query_static_layout(fw, layout, out, |r| {
+            for (i, b) in r.iter_mut().enumerate() { *b = (i as u8).wrapping_add(1); }
+            NvStatus::OK
+        });
+        let mut ppc = [0x55u8; 0x800];
+        assert_eq!(ask(Some(0x200), StaticLayout::PerEngine, &mut ppc), NvStatus::OK);
+        for (e, blk) in ppc.chunks_exact(0x100).enumerate() {
+            assert!(blk[..0x40].iter().enumerate().all(|(i, &b)| b == ((e * 0x40 + i) as u8).wrapping_add(1)) && blk[0x40..].iter().all(|&b| b == 0));
+        }
+        let mut small = [0x55u8; 16];
+        assert_eq!((ask(Some(8), StaticLayout::Prefix, &mut small), small[0], small[7], &small[8..]), (NvStatus::OK, 1, 8, &[0u8; 8][..]));
+        let mut same = [0x55u8; 0x60];
+        assert_eq!((ask(Some(0x60), StaticLayout::Same, &mut same), same[0x5f]), (NvStatus::OK, 0x60));
+        for (fw, layout, len) in [
+            (None, StaticLayout::Same, 0x60), (Some(0x40), StaticLayout::Same, 0x60),
+            (Some(0x80), StaticLayout::Prefix, 0x60), (Some(0x14), StaticLayout::PerEngine, 0x40),
+            (Some(0x10), StaticLayout::PerEngine, 0x44), (Some(20), StaticLayout::PerEngine, 20),
+            (Some(0), StaticLayout::Prefix, 0x60),
+            (Some(0), StaticLayout::PerEngine, 0x60), (Some(0), StaticLayout::Same, 0),
+        ] {
+            assert_eq!(query_static_layout(fw, layout, &mut same[..len], |_| panic!("called")), NvStatus::NOT_SUPPORTED);
+        }
+        let mut untouched = [0x33u8; 0x40];
+        assert_eq!(query_static_layout(Some(0x20), StaticLayout::Prefix, &mut untouched, |_| status::INVALID_ARGUMENT), status::INVALID_ARGUMENT);
+        assert!(untouched.iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn populate_vf_direct_gr_static_expands_filters_and_guards() {
+        let sizes = |cmd: u32| match cmd {
+            0x2080_0a2e => Some(0x60), 0x2080_0a30 => Some(0x200), 0x2080_0a32 => Some(0x680),
+            0x2080_0a34 => Some(0x48), 0x2080_0b03 | 0x2080_0b05 => Some(0x3fe0), 0x2080_0a2c => Some(0x140),
+            0x2080_0a3d => Some(0x20), 0x2080_0a3f => Some(0x100), 0x2080_0a48 => Some(0x8), _ => None,
+        };
+        let (mut gr, mut info) = (vec![0x55u8; 0x20d74], vec![0u8; 0xe80]);
+        assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |cmd, out| {
+            if cmd == STATIC_KGR_GET_INFO { out[464..928].fill(0x42); } else { out.fill(0x77); }
+            NvStatus::OK
+        }), Ok(()));
+        assert_eq!((&gr[504..968], &gr[968..1008], gr[0x15040], gr[0x15080], gr[0x20d70]), (&[0x42; 464][..], &[0; 40][..], 0x77, 0, 0x55));
+        for (cmd, off, len) in [
+            (STATIC_KGR_GET_INFO, 0, GR_INFO_GUEST_BYTES), (0x2080_0a2e, 0x14fe0, 0x60), (0x2080_0a30, 0x15040, 0x800),
+            (0x2080_0a34, 0x15ec0, 0x48), (0x2080_0b03, 0x15f08, 0x3fe0), (0x2080_0a2c, 0x1cb28, 0x140),
+            (0x2080_0a3f, 0x1cc88, 0x100), (0x2080_0b05, 0x1cd90, 0x3fe0),
+        ] {
+            gr.fill(0x55);
+            assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |c, out| { out.fill(0x77); if c == cmd { status::INVALID_STATE } else { NvStatus::OK } }), Ok(()));
+            assert!(gr[off..off + len].iter().all(|&b| b == 0) && gr[0x1cc68] == 0x77 && gr[0x20d70] == 0x55);
+        }
+        for cmd in [0x2080_0a32, 0x2080_0a3d, 0x2080_0a48] {
+            assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |c, _| if c == cmd { status::INVALID_STATE } else { NvStatus::OK }), Err(status::INVALID_STATE));
+        }
+        for bad in [None, Some(0x40)] {
+            assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, |c| if c == 0x2080_0a2e { bad } else { sizes(c) }, |c, _| { assert_ne!(c, 0x2080_0a2e); NvStatus::OK }), Err(NvStatus::NOT_SUPPORTED));
+        }
+        let mut big = vec![0u8; GR_INFO_GUEST_BYTES + 8];
+        for (gl, il) in [(0x20d6f, 0xe80), (0x20d70, 0), (0x20d70, GR_INFO_GUEST_BYTES + 8), (0x20d70, 0xe81)] {
+            assert_eq!(populate_vf_direct_gr_static(&mut gr[..gl], &mut big[..il], sizes, |_, _| panic!("called")), Err(NvStatus::NOT_SUPPORTED));
+        }
+    }
+
+    #[test]
+    fn encode_vf_sm_order_copies_expands_and_guards() {
+        let (mut r580, mut out) = (vec![0u8; GR_ENGINES * SM_ORDER_580_STRIDE], vec![0xa5u8; SM_ORDER_GUEST_BYTES + 4]);
+        for e in 0..GR_ENGINES {
+            let s = e * SM_ORDER_580_STRIDE;
+            for (i, b) in r580[s..s + SM_ORDER_580_ENTRY_BYTES].iter_mut().enumerate() { *b = (e + i + 1) as u8; }
+            wr32(&mut r580, s + SM_ORDER_580_STRIDE - 4, 0x10001 + e as u32);
+        }
+        encode_vf_sm_order(&r580, &mut out);
+        for e in 0..GR_ENGINES {
+            let (s, d) = (e * SM_ORDER_580_STRIDE, e * SM_ORDER_GUEST_STRIDE);
+            assert_eq!((&out[d..d + 10], &out[d + 10..d + 12], &out[d + 12..d + 20]), (&r580[s..s + 10], &[0, 0][..], &r580[s + 10..s + 18]));
+            assert!(out[d + SM_ORDER_580_ENTRIES * SM_ORDER_GUEST_ENTRY_BYTES..d + SM_ORDER_GUEST_STRIDE - 4].iter().all(|&b| b == 0));
+            assert_eq!(rd32(&out, d + SM_ORDER_GUEST_STRIDE - 4), 0x10001 + e as u32);
+        }
+        let r620 = vec![0x3cu8; SM_ORDER_GUEST_BYTES];
+        assert_eq!(&out[SM_ORDER_GUEST_BYTES..], &[0xa5; 4]);
+        encode_vf_sm_order(&r620, &mut out);
+        assert!(out[..SM_ORDER_GUEST_BYTES].iter().all(|&b| b == 0x3c) && &out[SM_ORDER_GUEST_BYTES..] == &[0xa5; 4]);
+        encode_vf_sm_order(&r580[..r580.len() - 1], &mut out);
+        assert!(out[..SM_ORDER_GUEST_BYTES].iter().all(|&b| b == 0) && &out[SM_ORDER_GUEST_BYTES..] == &[0xa5; 4]);
+        let mut short = vec![0x5au8; SM_ORDER_GUEST_BYTES - 1];
+        encode_vf_sm_order(&r620, &mut short);
+        assert!(short.iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn copy_vf_fifo_device_info_expands_dedups_and_guards() {
+        let (mut sd, mut p, mut mask, mut page) = (vec![0xa5u8; 0x1de0 + 8 * 3468 + 4], vec![0u8; 12 + 32 * 100], [0u64; 4], 0usize);
+        let res = copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |buf| {
+            page += 1; buf[8] = u8::from(page == 1);
+            if page == 1 {
+                wr32(buf, 4, 3);
+                for w in 0..25 { wr32(buf, 12 + w * 4, 0x100 + w as u32); }
+                // RM 0x1d (NVDEC0) -> NV2080 0x13 (duplicated), RM 0x13 (COPY10) -> NV2080 0x34.
+                wr32(buf, 12 + 8, 0x1d); wr32(buf, 12 + 32, 0x55);
+                wr32(buf, 12 + 100 + 8, 0x1d); wr32(buf, 12 + 100 + 32, 0x66);
+                wr32(buf, 12 + 200 + 8, 0x13); wr32(buf, 12 + 200 + 32, 0x77);
+            } else {
+                wr32(buf, 4, 2);
+                wr32(buf, 12 + 8, 0); wr32(buf, 12 + 32, 0x99);
+                wr32(buf, 12 + 100 + 8, 300); wr32(buf, 12 + 100 + 32, 0x88);
+            }
+            NvStatus::OK
+        });
+        assert_eq!((res, mask[0], rd32(&sd, 0x1584), rd32(&sd, 0x1588), rd32(&sd, 0x158c), rd32(&sd, 0x1590)), (Ok(2), (1 << 0x13) | (1 << 0x34), 0x13, 0x55, 0x34, 0x77));
+        assert!(sd[0x1594..0x1584 + 256 * 8].iter().all(|&b| b == 0) && sd[0x1de0 + 2 * 3468..0x1de0 + 8 * 3468].iter().all(|&b| b == 0));
+        assert_eq!((&sd[0x1d84..0x1de0], &sd[0x1de0 + 8 * 3468..]), (&[0xa5; 0x5c][..], &[0xa5; 4][..]));
+        let (e0, e2, p2e1) = (0x1de0 + 4, 0x1de0 + 4 + 2 * 108, 0x1de0 + 3468 + 4 + 108);
+        assert_eq!((rd32(&sd, e0), rd32(&sd, e0 + 8), rd32(&sd, e2 + 8), rd32(&sd, p2e1 + 8), rd32(&sd, e0 + 60), rd32(&sd, e0 + 64), rd32(&sd, e0 + 68), rd32(&sd, e0 + 72), rd32(&sd, e0 + 104)), (0x100, 0x13, 0x34, 0, 0x10f, 0, 0, 0x110, 0x118));
+        assert_eq!((rd32(&sd, 0x1de0 + 0xd84), sd[0x1de0 + 0xd88], rd32(&sd, 0x1de0 + 3468), rd32(&sd, 0x1de0 + 3468 + 0xd84)), (3, 1, 32, 2));
+        assert_eq!(copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |_| status::TIMEOUT), Err(status::TIMEOUT));
+        assert_eq!(copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |b| { b[8] = 1; NvStatus::OK }), Err(status::INVALID_STATE));
+        assert_eq!(copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |b| { wr32(b, 4, 1); b[8] = 1; NvStatus::OK }), Err(status::INVALID_STATE));
+        for (sl, pl, st) in [(0x1de0 + 8 * 3468, 12 + 32 * 100, 71), (0x1de0 + 8 * 3468, 12 + 32 * 100, 109), (0x1de0 + 8 * 3468, 12 + 32 * 100 - 1, 100), (0x1de0 + 8 * 3468 - 1, 12 + 32 * 100, 100)] {
+            assert_eq!(copy_vf_fifo_device_info(&mut sd[..sl], &mut p[..pl], st, &mut mask, |_| panic!("called")), Err(status::INVALID_PARAM_STRUCT));
+        }
     }
 }

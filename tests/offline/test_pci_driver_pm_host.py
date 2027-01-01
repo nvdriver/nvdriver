@@ -177,6 +177,8 @@ MOCK_JIFFIES_H = """\
 #define _MOCK_LINUX_JIFFIES_H
 #define HZ 250UL
 #define jiffies 100UL
+#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define jiffies_to_msecs(j) ((unsigned int)(j))
 static inline unsigned long msecs_to_jiffies(const unsigned int m) { return m; }
 #endif
 """
@@ -635,6 +637,8 @@ struct mock_state {
     int sleep_save_ret;
     bool sleep_save_last_hibernate;
     int sleep_restore_calls;
+    int acpi_sync_calls;
+    int acpi_request_calls;
     int sleep_restore_ret;
     bool sleep_restore_last_powered;
     int sleep_discard_calls;
@@ -887,6 +891,15 @@ bool nv_rs_pci_get(struct nv_rs_pci *pci) { pci->refcount++; return true; }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { pci->refcount--; }
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { (void)pci; }
 void nv_rs_pci_close_access(struct nv_rs_pci *pci) { (void)pci; }
+void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked) { (void)pci; (void)blocked; }
+bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *pci) { (void)pci; return false; }
+bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id, unsigned int timeout_ms)
+{ (void)pci; (void)gpu_id; (void)timeout_ms; return false; }
+bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *pci, bool revoke_dma, unsigned long deadline)
+{
+    (void)pci; (void)revoke_dma; (void)deadline;
+    return true;
+}
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { (void)pci; return false; }
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value) {
     assert(!mock_reading_status);
@@ -1074,6 +1087,8 @@ bool nv_rs_rmapi_owns_nvidia_procfs(void) { return false; }
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}
 
+void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id) { (void)pdev; (void)gpu_id; }
+void nv_rs_gsp_log_unregister(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_hwmon_register(struct pci_dev *pdev) {
     (void)pdev;
     M.hwmon_register_calls++;
@@ -1089,6 +1104,8 @@ int nv_rs_acpi_power_init(void) { return 0; }
 void nv_rs_acpi_power_exit(void) {}
 int nv_rs_acpi_power_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci) { assert(pci && !M.ga10x_asleep); M.acpi_sync_calls++; }
+void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci) { assert(pci && !M.ga10x_asleep); M.acpi_request_calls++; }
 int nv_rs_platform_driver_register(void) { return 0; }
 void nv_rs_platform_driver_unregister(void) {}
 void nv_rs_modeset_dma_note_gpu_probe(struct pci_dev *pdev, u32 gpu_id, u64 s) { (void)pdev; (void)gpu_id; (void)s; }
@@ -1124,7 +1141,7 @@ void nv_rs_rmapi_commit_pm_bar1_suspend(u32 gpu_id) { (void)gpu_id; }
 int nv_rs_rmapi_commit_pm_bar1_suspend_bounded(u32 gpu_id, unsigned long dl) { (void)gpu_id; (void)dl; return 0; }
 void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long dl, bool restore_runtime, u64 expected_pm_gen, u64 expected_runtime_seq) { (void)gpu_id; (void)dl; (void)restore_runtime; (void)expected_pm_gen; (void)expected_runtime_seq; }
 void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id) { (void)gpu_id; }
-bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id) { (void)gpu_id; return false; }
+bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id, bool allow_defer) { (void)gpu_id; (void)allow_defer; return false; }
 int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned long dl) {
     (void)gpu_id;
     (void)dl;
@@ -1207,8 +1224,19 @@ int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing) {
     return 0;
 }
 void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id) { (void)gpu_id; M.teardown_skipped_calls++; }
+bool nv_rs_gpu_owner_aer_quarantine_diagnostic(struct nv_rs_gpu_owner *o, unsigned long deadline)
+{
+    (void)o; (void)deadline;
+    return true;
+}
 void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id) { (void)gpu_id; M.forget_heap_zero_calls++; }
 u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return M.quarantine_state; }
+u32 nv_rs_gpu_pm_quarantine_state_for_pci(u32 gpu_id, struct nv_rs_pci *lease, bool nonblocking)
+{
+    (void)lease;
+    (void)nonblocking;
+    return nv_rs_gpu_pm_quarantine_state(gpu_id);
+}
 int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) { (void)gpu_id; M.retry_retained_calls++; return 0; }
 
 /* GA10x sleep_save_vram / s2idle exports */
@@ -1673,6 +1701,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     /* PM_POST_HIBERNATION wakes the saved GPU, restores VRAM, and opens gate. */
     assert(M.registered_pm_nb->notifier_call(M.registered_pm_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
     assert(M.sleep_restore_calls == 1 && M.sleep_restore_last_powered == true);
+    assert(M.acpi_sync_calls == 1 && M.acpi_request_calls == 1);
     assert(M.ga10x_asleep == false);
     assert(M.modeset_resume_calls == 1);
     assert(M.gate_open_calls >= 1);
@@ -1722,6 +1751,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     assert(pm->suspend(&pdev.dev) == 0);
     M.sleep_restore_ret = -EIO;
     assert(pm->restore(&pdev.dev) == 0);
+    assert(M.acpi_sync_calls == 0 && M.acpi_request_calls == 0); /* left to the new start */
     assert(M.runtime_stop_calls == 1);
     assert(M.runtime_start_calls == 1);
     assert(M.resume_finish_calls == 1);

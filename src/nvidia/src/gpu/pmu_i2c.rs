@@ -109,6 +109,15 @@ pub const SEC2_PT_OFFSET: u64 = 0x16_0000;
 pub const PMU_SURF_OFFSET: u64 = 0x18_0000;
 pub const PMU_PT_OFFSET: u64 = 0x38_8000;
 pub const PMU_PT_PAGES: usize = 7;
+/// 12 MiB GP104 golden-context scratch carve below [`CarveLayout::base`] inside the 48 MiB top guard.
+pub const GOLDEN_CARVE_BYTES: u64 = 0xc0_0000;
+pub const GOLDEN_PT_PAGES: usize = 10;
+pub const GOLDEN_CTX_OFFSET: u64 = 0x01_0000;
+pub const GOLDEN_CTX_MAX_BYTES: u32 = 0x20_0000;
+pub const GOLDEN_BUNDLE_OFFSET: u64 = 0x21_0000;
+pub const GOLDEN_BUNDLE_BYTES: u64 = 0x3000;
+pub const GOLDEN_PAGEPOOL_BYTES: u64 = 0x2_0000;
+pub const GOLDEN_ATTRIB_ALLOC_BYTES: u64 = 0x62_8000;
 
 /// A physical VRAM interval `[base, base + bytes)` that must not overlap the GP104/GP106 LS PMU carve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,67 +133,6 @@ pub struct ReservedRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CarveLayout {
     pub base: u64,
-}
-
-impl CarveLayout {
-    /// Exclusive upper bound of the 4 MiB carve (`base + CARVE_BYTES`).
-    pub const fn end(&self) -> u64 {
-        self.base + CARVE_BYTES
-    }
-
-    pub const fn wpr_shadow(&self) -> u64 {
-        self.base
-    }
-
-    pub const fn wpr_primary(&self) -> u64 {
-        self.base + WPR_BYTES
-    }
-
-    pub const fn sec2_hs(&self) -> u64 {
-        self.base + SEC2_HS_OFFSET
-    }
-
-    pub const fn sec2_page(&self, index: usize) -> u64 {
-        debug_assert!(index < gp106_sec2::PAGES);
-        self.base + SEC2_PT_OFFSET + (index as u64) * K4
-    }
-
-    pub const fn pmu_surface(&self) -> u64 {
-        self.base + PMU_SURF_OFFSET
-    }
-
-    pub const fn pmu_page(&self, index: usize) -> u64 {
-        debug_assert!(index < PMU_PT_PAGES);
-        self.base + PMU_PT_OFFSET + (index as u64) * K4
-    }
-
-    /// Compute and validate the 4 MiB GP104/GP106 LS PMU carve inside `[vram_bytes - 48 MiB .. vram_bytes)`.
-    ///
-    /// Fails closed (`None`) if VRAM is too small or unprobed, if any InfoROM PBL retired 4 KiB
-    /// page overlaps `[base, base + CARVE_BYTES)`, or if any caller-supplied `reserved_ranges`
-    /// entry overlaps `[base, base + CARVE_BYTES)` or overflows `u64`.
-    pub fn from_vram(
-        probed_vram: Option<u64>,
-        vram_bytes: u64,
-        retired_pages: &[u64],
-        reserved_ranges: &[ReservedRange],
-    ) -> Option<Self> {
-        let probed = probed_vram?;
-        if probed < vram_bytes || vram_bytes < 512 * 1024 * 1024 {
-            return None;
-        }
-        // Place inside the upper [vram_bytes - 48 MiB .. vram_bytes) tail reserved above the
-        // RM `legacy_vram_window` cursor and below `probed`, aligned to 2 MiB (128 KiB WPR safe).
-        let aligned_top = vram_bytes & !0x1f_ffff;
-        let base = aligned_top.checked_sub(CARVE_BYTES)?;
-        if base < vram_bytes.saturating_sub(48 * 1024 * 1024) {
-            return None;
-        }
-        if !range_is_clear(base, CARVE_BYTES, retired_pages, reserved_ranges) {
-            return None;
-        }
-        Some(Self { base })
-    }
 }
 
 /// Returns `true` iff `[base, base + bytes)` is non-overflowing and disjoint from
@@ -219,6 +167,82 @@ pub fn range_is_clear(
         }
     }
     true
+}
+
+impl CarveLayout {
+    /// Exclusive upper bound of the 4 MiB carve (`base + CARVE_BYTES`).
+    pub const fn end(&self) -> u64 {
+        self.base + CARVE_BYTES
+    }
+
+    pub const fn wpr_shadow(&self) -> u64 {
+        self.base
+    }
+
+    pub const fn wpr_primary(&self) -> u64 {
+        self.base + WPR_BYTES
+    }
+
+    pub const fn sec2_hs(&self) -> u64 {
+        self.base + SEC2_HS_OFFSET
+    }
+
+    pub const fn sec2_page(&self, index: usize) -> u64 {
+        debug_assert!(index < gp106_sec2::PAGES);
+        self.base + SEC2_PT_OFFSET + (index as u64) * K4
+    }
+
+    pub const fn pmu_surface(&self) -> u64 {
+        self.base + PMU_SURF_OFFSET
+    }
+
+    pub const fn pmu_page(&self, index: usize) -> u64 {
+        debug_assert!(index < PMU_PT_PAGES);
+        self.base + PMU_PT_OFFSET + (index as u64) * K4
+    }
+
+    /// Validated 12 MiB GP104 golden-context scratch carve below [`Self::base`] inside the 48 MiB top guard.
+    pub fn golden_base(
+        &self,
+        vram_bytes: u64,
+        retired_pages: &[u64],
+        reserved_ranges: &[ReservedRange],
+    ) -> Option<u64> {
+        if self.base > vram_bytes {
+            return None;
+        }
+        let base = self.base.checked_sub(GOLDEN_CARVE_BYTES)?;
+        (base >= vram_bytes.saturating_sub(48 * 1024 * 1024)
+            && range_is_clear(base, GOLDEN_CARVE_BYTES, retired_pages, reserved_ranges))
+        .then_some(base)
+    }
+
+    /// Compute and validate the 4 MiB GP104/GP106 LS PMU carve inside `[vram_bytes - 48 MiB .. vram_bytes)`.
+    ///
+    /// Fails closed (`None`) if VRAM is too small or unprobed, if any InfoROM PBL retired 4 KiB
+    /// page overlaps `[base, base + CARVE_BYTES)`, or if any caller-supplied `reserved_ranges`
+    /// entry overlaps `[base, base + CARVE_BYTES)` or overflows `u64`.
+    pub fn from_vram(
+        probed_vram: Option<u64>,
+        vram_bytes: u64,
+        retired_pages: &[u64],
+        reserved_ranges: &[ReservedRange],
+    ) -> Option<Self> {
+        let probed = probed_vram?;
+        if probed < vram_bytes || vram_bytes < 512 * 1024 * 1024 {
+            return None;
+        }
+        // Place inside the upper [vram_bytes - 48 MiB .. vram_bytes) tail reserved above the
+        // RM `legacy_vram_window` cursor and below `probed`, aligned to 2 MiB (128 KiB WPR safe).
+        let aligned_top = vram_bytes & !0x1f_ffff;
+        let base = aligned_top.checked_sub(CARVE_BYTES)?;
+        if base < vram_bytes.saturating_sub(48 * 1024 * 1024)
+            || !range_is_clear(base, CARVE_BYTES, retired_pages, reserved_ranges)
+        {
+            return None;
+        }
+        Some(Self { base })
+    }
 }
 
 #[cfg(test)]
@@ -580,5 +604,41 @@ mod tests {
             bytes: 0x2000,
         };
         assert!(CarveLayout::from_vram(Some(vram), vram, &[], &[overflow]).is_none());
+
+        // Golden scratch carve sits 12 MiB below `layout.base` inside the 48 MiB top guard.
+        let gbase = layout.golden_base(vram, &[], &[]).unwrap();
+        assert_eq!(gbase, layout.base - GOLDEN_CARVE_BYTES);
+        assert!(layout.golden_base(layout.base - K4, &[], &[]).is_none());
+        let shifted = CarveLayout {
+            base: vram - 40 * 1024 * 1024,
+        };
+        assert!(shifted.golden_base(vram, &[], &[]).is_none());
+        assert!(layout.golden_base(vram, &[gbase + 0x1000], &[]).is_none());
+        assert_eq!(
+            layout.golden_base(vram, &[gbase + GOLDEN_CARVE_BYTES], &[]),
+            Some(gbase)
+        );
+        assert!(layout.golden_base(vram, &[], &[overflow]).is_none());
+        assert_eq!(
+            layout.golden_base(
+                vram,
+                &[],
+                &[ReservedRange {
+                    base: gbase,
+                    bytes: 0
+                }]
+            ),
+            Some(gbase)
+        );
+        assert!(layout
+            .golden_base(
+                vram,
+                &[],
+                &[ReservedRange {
+                    base: gbase,
+                    bytes: K4
+                }]
+            )
+            .is_none());
     }
 }
