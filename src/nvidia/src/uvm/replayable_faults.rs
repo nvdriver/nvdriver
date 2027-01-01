@@ -666,11 +666,15 @@ pub struct ReplayableFaultRing {
     /// waiting access, or the carry is full — so confirmed work is never deferred for ever while
     /// the ring keeps refaulting (the livelock of CodeRabbit comment 5098211254).
     carried: [CancelledFault; MAX_QUEUED_CANCELLED_FAULTS],
-    /// Per carried identity: its page mapped at the last re-check, so the owed `REPLAY_START` resolves its access.
-    /// The identity leaves the carry only once that replay went out ([`Self::issue_pending_replay`]); a replay that
-    /// times out keeps it carried, and the retry re-checks it before any cancel (CodeRabbit comment 5118333705).
-    carried_mapped: [bool; MAX_QUEUED_CANCELLED_FAULTS],
     carried_len: u8,
+    /// Identities of waiting accesses whose page maps, kept until the MMU acknowledged the `REPLAY_START` that
+    /// resolves them ([`Self::issue_pending_replay`]): a carried identity the re-check or the batch released, and a
+    /// mapped refault the unread drain consumed. A replay that times out keeps them, and a drain on the retry
+    /// re-checks them and queues any whose range closed in between, before the retained cancel ends their access
+    /// (CodeRabbit comments 5118333705, 5118814526). They take no carry slot. Bounded like the carry: one that finds
+    /// the array full is not kept.
+    released: [CancelledFault; MAX_QUEUED_CANCELLED_FAULTS],
+    released_len: u8,
     /// A `NoRange` identity was held back by the drain on an earlier pass: the next pass either
     /// confirms more (and keeps holding) or confirms nothing new (and cancels what is held).
     drain_stalled: bool,
@@ -712,8 +716,9 @@ impl ReplayableFaultRing {
             cancelled_len: 0,
             cancelled_ready_len: 0,
             carried: [CancelledFault::empty(); MAX_QUEUED_CANCELLED_FAULTS],
-            carried_mapped: [false; MAX_QUEUED_CANCELLED_FAULTS],
             carried_len: 0,
+            released: [CancelledFault::empty(); MAX_QUEUED_CANCELLED_FAULTS],
+            released_len: 0,
             drain_stalled: false,
         }
     }
@@ -751,6 +756,7 @@ impl ReplayableFaultRing {
         self.cancelled_len = 0;
         self.cancelled_ready_len = 0;
         self.carried_len = 0;
+        self.released_len = 0;
         self.drain_stalled = false;
     }
 
@@ -775,6 +781,10 @@ impl ReplayableFaultRing {
             slot.page_va = core::hint::black_box(0);
         }
         for slot in &mut self.carried {
+            slot.inst_ptr = core::hint::black_box(0);
+            slot.page_va = core::hint::black_box(0);
+        }
+        for slot in &mut self.released {
             slot.inst_ptr = core::hint::black_box(0);
             slot.page_va = core::hint::black_box(0);
         }
@@ -856,11 +866,11 @@ impl ReplayableFaultRing {
     /// identity is new, so the carry grew: a pass that confirms nothing new has cycled the refetch
     /// past every reachable waiting access, and the held set can cancel.
     fn carry_cancelled(&mut self, fault: &CoalescedFault) -> bool {
+        // It faulted again without a range: it no longer waits on a replay.
+        self.unrelease(fault);
         let len = usize::from(self.carried_len);
-        for (offset, slot) in self.carried.iter().take(len).enumerate() {
+        for slot in self.carried.iter().take(len) {
             if slot.inst_ptr == fault.inst_ptr && slot.page_va == fault.page_va {
-                // It faulted again without a range: it no longer counts as released.
-                self.carried_mapped[offset] = false;
                 return false;
             }
         }
@@ -871,13 +881,47 @@ impl ReplayableFaultRing {
             inst_ptr: fault.inst_ptr,
             page_va: fault.page_va,
         };
-        self.carried_mapped[len] = false;
         self.carried_len = (len + 1) as u8;
         true
     }
 
+    /// Keeps the identity of a waiting access whose page maps until its replay is acknowledged ([`Self::released`]).
+    fn hold_released(&mut self, fault: &CoalescedFault) {
+        let len = usize::from(self.released_len);
+        if self
+            .released
+            .iter()
+            .take(len)
+            .any(|slot| slot.inst_ptr == fault.inst_ptr && slot.page_va == fault.page_va)
+        {
+            return;
+        }
+        if len < MAX_QUEUED_CANCELLED_FAULTS {
+            self.released[len] = CancelledFault {
+                inst_ptr: fault.inst_ptr,
+                page_va: fault.page_va,
+            };
+            self.released_len = (len + 1) as u8;
+        }
+    }
+
+    fn unrelease(&mut self, fault: &CoalescedFault) {
+        let len = usize::from(self.released_len);
+        let mut kept = 0;
+        for offset in 0..len {
+            let slot = self.released[offset];
+            if slot.inst_ptr == fault.inst_ptr && slot.page_va == fault.page_va {
+                continue;
+            }
+            self.released[kept] = slot;
+            kept += 1;
+        }
+        self.released_len = kept as u8;
+    }
+
     /// Releases the held-back identity of a fault that now maps: its access is serviced by the replay, so it must not be
     /// cancelled by a later drain. Without a carried identity left, the drain has nothing to hold back.
+    /// The identity is kept in [`Self::released`] until that replay is acknowledged.
     fn uncarry(&mut self, fault: &CoalescedFault) {
         let len = usize::from(self.carried_len);
         let mut kept = 0;
@@ -887,8 +931,10 @@ impl ReplayableFaultRing {
                 continue;
             }
             self.carried[kept] = slot;
-            self.carried_mapped[kept] = self.carried_mapped[offset];
             kept += 1;
+        }
+        if kept < len {
+            self.hold_released(fault);
         }
         self.carried_len = kept as u8;
         if kept == 0 {
@@ -905,38 +951,27 @@ impl ReplayableFaultRing {
     /// release widens the owed replay to all PDBs: the page may sit in a PDB the batch did not name. A scrubbed
     /// identity (`inst_ptr == 0`) is never probed, as in [`Self::drain_carried_to_queue`].
     ///
-    /// The release is marked, not applied: the identity leaves the carry when the replay goes out
-    /// ([`Self::commit_released_carried`]). A replay that times out keeps it, and the retry re-checks it, so a page
-    /// whose range closed in between is queued before a retained cancel ends its access. An identity whose page no
-    /// longer maps loses its mark.
+    /// A released identity moves to [`Self::released`] until the replay is acknowledged: a replay that times out
+    /// keeps it, and a drain on the retry re-checks it, so a page whose range closed in between is queued before a
+    /// retained cancel ends its access.
     fn release_mapped_carried(&mut self, mapper: &mut impl FaultPageMapper) {
-        let len = usize::from(self.carried_len);
-        for offset in 0..len {
-            let fault = self.carried[offset].to_coalesced();
-            let mapped = fault.inst_ptr != 0
-                && matches!(
-                    mapper.map_fault_page(&fault),
-                    FaultMapResult::Mapped { .. } | FaultMapResult::AlreadyMapped { .. }
-                );
-            if mapped {
-                self.pending_replay_start = true;
-                self.record_pending_replay_pdb(None, true);
-            }
-            self.carried_mapped[offset] = mapped;
-        }
-    }
-
-    /// Drops the carried identities that [`Self::release_mapped_carried`] or [`Self::drain_carried_to_queue`]
-    /// released, once the `REPLAY_START` that resolves their accesses went out.
-    fn commit_released_carried(&mut self) {
         let len = usize::from(self.carried_len);
         let mut kept = 0;
         for offset in 0..len {
-            if self.carried_mapped[offset] {
+            let slot = self.carried[offset];
+            let fault = slot.to_coalesced();
+            if fault.inst_ptr != 0
+                && matches!(
+                    mapper.map_fault_page(&fault),
+                    FaultMapResult::Mapped { .. } | FaultMapResult::AlreadyMapped { .. }
+                )
+            {
+                self.pending_replay_start = true;
+                self.record_pending_replay_pdb(None, true);
+                self.hold_released(&fault);
                 continue;
             }
-            self.carried[kept] = self.carried[offset];
-            self.carried_mapped[kept] = false;
+            self.carried[kept] = slot;
             kept += 1;
         }
         self.carried_len = kept as u8;
@@ -965,20 +1000,26 @@ impl ReplayableFaultRing {
     /// the VA the scrubbed channel no longer names and release the identity as mapped, dropping
     /// the unattributable report. It is enqueued with its page address intact instead.
     ///
-    /// A released identity stays in the carry, marked, until its replay goes out
-    /// ([`Self::commit_released_carried`]): a replay that times out keeps it for the retry, whose drain re-checks it
-    /// and queues it if its page no longer maps (CodeRabbit comment 5118333705).
+    /// The identities kept for an unacknowledged replay ([`Self::released`]) are re-checked the same way: one whose
+    /// page no longer maps is queued (CodeRabbit comments 5118333705, 5118814526), one that still maps stays kept. A
+    /// released identity moves there until its replay is acknowledged.
     ///
     /// Returns `(released, queued)`: how many identities the re-check released and how many the
     /// drain handed to the recovery queue, so the caller can decide whether the cancel this drain
     /// serves still owes a `REPLAY_CANCEL_GLOBAL`.
     fn drain_carried_to_queue(&mut self, mapper: &mut impl FaultPageMapper) -> (u32, u32) {
-        let len = usize::from(self.carried_len);
+        let carried = usize::from(self.carried_len);
+        let held = usize::from(self.released_len);
         let mut released = 0u32;
         let mut queued = 0u32;
         let mut kept = 0;
-        for offset in 0..len {
-            let slot = self.carried[offset];
+        let mut still_mapped = [CancelledFault::empty(); MAX_QUEUED_CANCELLED_FAULTS];
+        for offset in 0..carried + held {
+            let slot = if offset < carried {
+                self.carried[offset]
+            } else {
+                self.released[offset - carried]
+            };
             let fault = slot.to_coalesced();
             if fault.inst_ptr != 0
                 && matches!(
@@ -989,15 +1030,22 @@ impl ReplayableFaultRing {
                 self.pending_replay_start = true;
                 self.record_pending_replay_pdb(None, true);
                 released += 1;
-                self.carried[kept] = slot;
-                self.carried_mapped[kept] = true;
-                kept += 1;
+                if kept < MAX_QUEUED_CANCELLED_FAULTS
+                    && !still_mapped[..kept]
+                        .iter()
+                        .any(|s| s.inst_ptr == slot.inst_ptr && s.page_va == slot.page_va)
+                {
+                    still_mapped[kept] = slot;
+                    kept += 1;
+                }
                 continue;
             }
             let _ = self.enqueue_cancelled(&fault);
             queued += 1;
         }
-        self.carried_len = kept as u8;
+        self.released[..kept].copy_from_slice(&still_mapped[..kept]);
+        self.released_len = kept as u8;
+        self.carried_len = 0;
         self.drain_stalled = false;
         (released, queued)
     }
@@ -1067,7 +1115,10 @@ impl ReplayableFaultRing {
                 // (CodeRabbit comment 5118333709).
                 match mapper.map_fault_page(fault) {
                     FaultMapResult::Mapped { .. } | FaultMapResult::AlreadyMapped { .. } => {
+                        // Its access waits on that replay: the identity is kept until the replay is acknowledged,
+                        // so a retry after a timeout re-checks it (CodeRabbit comment 5118814526).
                         self.uncarry(fault);
+                        self.hold_released(fault);
                         self.pending_replay_start = true;
                         self.record_pending_replay_pdb(None, true);
                     }
@@ -1108,6 +1159,15 @@ impl ReplayableFaultRing {
             }
         }
         for slot in self.carried.iter_mut().take(usize::from(self.carried_len)) {
+            if slot.inst_ptr == inst_ptr {
+                slot.inst_ptr = 0;
+            }
+        }
+        for slot in self
+            .released
+            .iter_mut()
+            .take(usize::from(self.released_len))
+        {
             if slot.inst_ptr == inst_ptr {
                 slot.inst_ptr = 0;
             }
@@ -1232,7 +1292,19 @@ impl ReplayableFaultRing {
     }
 
     /// Issues the replay still owed (`pending_replay_start`), if any: [`ReplayType::Start`] when it went out.
+    ///
+    /// Once the MMU acknowledged the invalidate the replay has taken effect, whatever the FB flush after it returns,
+    /// so the identities kept for it ([`Self::released`]) are dropped then, and with `drop_carry` the carry too
+    /// ([`Self::hand_over`]). A flush that fails keeps the replay owed (CodeRabbit comment 5118814533).
     fn issue_pending_replay(&mut self, io: &mut impl RegisterIo) -> Result<ReplayType, NvStatus> {
+        self.issue_pending_replay_then(io, false)
+    }
+
+    fn issue_pending_replay_then(
+        &mut self,
+        io: &mut impl RegisterIo,
+        drop_carry: bool,
+    ) -> Result<ReplayType, NvStatus> {
         if !self.pending_replay_start {
             return Ok(ReplayType::None);
         }
@@ -1244,10 +1316,15 @@ impl ReplayableFaultRing {
         } else {
             self.pending_replay_pdb
         };
-        issue_mmu_replay(io, target_pdb, ReplayType::Start)?;
+        issue_mmu_invalidate(io, target_pdb, ReplayType::Start)?;
+        self.released_len = 0;
+        if drop_carry {
+            self.carried_len = 0;
+            self.drain_stalled = false;
+        }
+        fb_flush(io)?;
         self.clear_pending_replay_start();
         self.total_replays = self.total_replays.saturating_add(1);
-        self.commit_released_carried();
         Ok(ReplayType::Start)
     }
 
@@ -1265,7 +1342,7 @@ impl ReplayableFaultRing {
         // replay for its new mapping, and that replay must follow the mapping and precede the
         // cancel that ends the rest. The pass that fetches already drained the carry, so the drain
         // is a no-op there; a retained cancel that fetches nothing still owes it.
-        if self.pending_cancel_global && self.carried_len > 0 {
+        if self.pending_cancel_global && (self.carried_len > 0 || self.released_len > 0) {
             self.drain_carried_to_queue(mapper);
             // The cancel delivers the identities the drain queued with the rest of the queue; count
             // them now (the ready prefix was delivered by an earlier cancel and is not counted
@@ -1499,14 +1576,12 @@ impl ReplayableFaultRing {
             self.pending_get_sync = false;
             self.hw_get = self.cached_get;
         }
-        if self.issue_pending_replay(io)? == ReplayType::Start {
-            // The replay can resolve a carried access whose page mapped outside the ring, and there is no mapper
-            // here to re-check the carry (CodeRabbit comment 5117680477). If the take is then refused the carry
-            // would outlive that access, and a later drain could queue it after its range was freed. A carried
-            // access that still waits faults again after this replay and is confirmed afresh.
-            self.carried_len = 0;
-            self.drain_stalled = false;
-        }
+        // The replay can resolve a carried access whose page mapped outside the ring, and there is no mapper here to
+        // re-check the carry (CodeRabbit comment 5117680477). If the take is then refused the carry would outlive that
+        // access, and a later drain could queue it after its range was freed. The carry is dropped once the MMU
+        // acknowledged the replay, even when the FB flush after it fails. A carried access that still waits faults
+        // again after this replay and is confirmed afresh.
+        self.issue_pending_replay_then(io, true)?;
         Ok(())
     }
 
@@ -1567,6 +1642,7 @@ impl ReplayableFaultRing {
         // cancelled their accesses, or a still-waiting one faults again into this ring and is confirmed afresh. A
         // stale carry would let a later drain queue an identity whose access already ended.
         self.carried_len = 0;
+        self.released_len = 0;
         self.drain_stalled = false;
         self.needs_resync = false;
         Ok(())
@@ -2127,7 +2203,7 @@ impl ReplayableFaultRing {
         // A global cancel retained from an earlier pass is still owed, so it takes the carry along too.
         let cancel_pass = cancelled > 0 || drain_cancel || self.pending_cancel_global;
         let retained_cancel = self.pending_cancel_global;
-        let carried_queued = cancel_pass && self.carried_len > 0;
+        let carried_queued = cancel_pass && (self.carried_len > 0 || self.released_len > 0);
         let (drain_released, drain_queued) = if cancel_pass {
             self.drain_carried_to_queue(mapper)
         } else {
@@ -3181,8 +3257,8 @@ mod tests {
             )
             .is_err());
         assert_eq!(
-            ring_state.carried_len, 1,
-            "the release was applied before its replay"
+            ring_state.released_len, 1,
+            "the released identity was dropped before its replay was acknowledged"
         );
         assert!(ring_state.pending_replay_start);
         assert!(ring_state.pending_cancel_global);
@@ -3244,6 +3320,178 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out.cancelled, 1);
+        assert!(gpu.writes.contains(&CANCEL_GLOBAL));
+        assert!(!ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
+    }
+
+    /// Maps [`TogglePage::va`] while `mapped` is set; no other page has a range.
+    struct TogglePage {
+        va: u64,
+        mapped: bool,
+    }
+
+    impl FaultPageMapper for TogglePage {
+        fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
+            if self.mapped && fault.page_va == self.va {
+                FaultMapResult::Mapped {
+                    pdb_phys: 0x1_0000_0000,
+                }
+            } else {
+                FaultMapResult::NoRange
+            }
+        }
+    }
+
+    /// A carried identity that the batch maps again is kept until its replay is acknowledged
+    /// (CodeRabbit comment 5118814526). The batch maps carried A and holds a fatal fault, so it owes
+    /// a replay and a global cancel; the replay times out. A's range closes while A still waits. The
+    /// retry re-checks A, finds no range and queues it before the retained cancel ends its access.
+    #[test]
+    fn a_carried_identity_the_batch_maps_survives_a_replay_timeout() {
+        const A_INST: u64 = 0x3_fbfd_4000;
+        const A_VA: u64 = 0x7000_0000;
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut a = CoalescedFault::empty();
+        a.inst_ptr = A_INST;
+        a.page_va = A_VA;
+        assert!(ring_state.carry_cancelled(&a));
+        let mut buf = [[0u32; 8]; 8];
+        buf[0] = make_pkt(A_INST, A_VA, 2, 0, true);
+        buf[1] = make_pkt(0x7_fdf0_1000, 0xdead_beef_0000, 3, 0, true);
+        gpu.put = 2;
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let mut mapper = TogglePage {
+            va: A_VA,
+            mapped: true,
+        };
+        gpu.inv_status = 0x0000_8000; // FIFO stalled: the replay times out
+        assert!(ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                false
+            )
+            .is_err());
+        assert_eq!(ring_state.carried_len, 0);
+        assert_eq!(ring_state.released_len, 1);
+        assert!(ring_state.pending_replay_start);
+        assert!(ring_state.pending_cancel_global);
+
+        mapper.mapped = false;
+        gpu.inv_status = 0x0020_8001;
+        ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                false,
+            )
+            .unwrap();
+        assert!(gpu.writes.contains(&CANCEL_GLOBAL));
+        assert!(
+            ring_state.has_cancelled(&|inst| inst == A_INST),
+            "the retained cancel ended A without its identity"
+        );
+        assert_eq!(ring_state.released_len, 0);
+    }
+
+    /// A replay the MMU acknowledged has taken effect even when the FB flush after it fails
+    /// (CodeRabbit comment 5118814533). The identity it resolved is dropped at the acknowledgement;
+    /// the replay stays owed. A's range is then freed and a fatal fault owes a global cancel: A must
+    /// not reach the recovery queue.
+    #[test]
+    fn an_acknowledged_replay_whose_flush_fails_releases_the_identity() {
+        const A_INST: u64 = 0x3_fbfd_4000;
+        const A_VA: u64 = 0x7000_0000;
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut a = CoalescedFault::empty();
+        a.inst_ptr = A_INST;
+        a.page_va = A_VA;
+        assert!(ring_state.carry_cancelled(&a));
+        ring_state.pending_replay_start = true;
+        let mut buf = [[0u32; 8]; 8];
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let mut mapper = TogglePage {
+            va: A_VA,
+            mapped: true,
+        };
+        gpu.fb_flush = 1; // acknowledged, then the flush never drains
+        assert!(ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                false
+            )
+            .is_err());
+        assert!(gpu.writes.contains(&REPLAY_START_ALL));
+        assert!(
+            ring_state.pending_replay_start,
+            "the flush failed: the replay stays owed"
+        );
+        assert_eq!(ring_state.carried_len, 0);
+        assert_eq!(ring_state.released_len, 0);
+
+        mapper.mapped = false;
+        gpu.fb_flush = 0;
+        buf[0] = make_pkt(0x7_fdf0_1000, 0xdead_beef_0000, 3, 0, true);
+        gpu.put = 1;
+        ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                false,
+            )
+            .unwrap();
+        assert!(gpu.writes.contains(&CANCEL_GLOBAL));
+        assert!(ring_state.has_cancelled(&|inst| inst == 0x7_fdf0_1000));
+        assert!(!ring_state.has_cancelled(&|inst| inst == A_INST));
+    }
+
+    /// The hand-over drops the carry once the MMU acknowledged its replay, even when the FB flush
+    /// after it fails and the take is refused (CodeRabbit comment 5117680477).
+    #[test]
+    fn a_hand_over_replay_whose_flush_fails_drops_the_carry() {
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut a = CoalescedFault::empty();
+        a.inst_ptr = 0x3_fbfd_4000;
+        a.page_va = 0xa000_0000;
+        assert!(ring_state.carry_cancelled(&a));
+        ring_state.pending_replay_start = true;
+        ring_state.record_pending_replay_pdb(None, true);
+        gpu.fb_flush = 1;
+        assert!(ring_state.hand_over(&mut gpu).is_err());
+        assert!(gpu.writes.contains(&REPLAY_START_ALL));
+        assert!(ring_state.pending_replay_start);
+        assert_eq!(ring_state.carried_len, 0);
+
+        // The take was refused; A's range is freed and a fatal fault owes a global cancel.
+        gpu.fb_flush = 0;
+        let mut buf = [[0u32; 8]; 8];
+        buf[0] = make_pkt(0x7_fdf0_1000, 0xdead_beef_0000, 3, 0, true);
+        gpu.put = 1;
+        let mut scratch = [CoalescedFault::empty(); 8];
+        ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                false,
+            )
+            .unwrap();
         assert!(gpu.writes.contains(&CANCEL_GLOBAL));
         assert!(!ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
     }
