@@ -926,7 +926,7 @@ pub(super) fn start(
             // The last step already wrote the region, so stop it here and let
             // `start_failed`/`finish` retry anything that remains while keeping
             // the stop request as the error.
-            let _ = secure_boot::stop(guard, session.get(), Some(images.unload));
+            let _ = secure_boot::stop(guard, &mut held.get().session, Some(images.unload));
             started = Err(error);
         }
     }
