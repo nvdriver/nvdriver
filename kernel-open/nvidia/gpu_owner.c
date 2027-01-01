@@ -761,9 +761,9 @@ bool nv_rs_v100_power_balance(void) { return v100_power_balance; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
     if (stage == 28) {
-        /* a: requested GPC NDIV, b: the NDIV it runs at, c: VBIOS boost clock in MHz (0: none), SD-5479. */
+        /* a: requested GPC NDIV, b: the highest NDIV it may run at, c: VBIOS boost clock in MHz (0: none), SD-5479. */
         if (b < a)
-            pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used for the requested clock, because the driver has no speed fuse of this die from the PMU, or no curve that it knows; voltage limits are those of every card, and the requested %u MHz (NDIV %u) runs at %u MHz (NDIV %u), not above the VBIOS boost clock of this card (%u MHz; 1290 MHz without one). On a board with an INA3221, v100_pmu_power=1 lets the PMU give the fuse\n",
+            pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used for the requested clock, because the driver has no speed fuse of this die from the PMU, or no curve that it knows; voltage limits are those of every card, and the requested %u MHz (NDIV %u) is limited to at most %u MHz (NDIV %u), the VBIOS boost clock of this card (%u MHz; 1290 MHz without one), before the power, thermal and rail limits. On a board with an INA3221, v100_pmu_power=1 lets the PMU give the fuse\n",
                     gpu_id, a * 15 / 2, a, b * 15 / 2, b, c);
         else
             pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used for the requested clock, because the driver has no speed fuse of this die from the PMU, or no curve that it knows; voltage and clock limits are those of every card\n",

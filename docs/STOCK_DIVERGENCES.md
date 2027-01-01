@@ -834,11 +834,13 @@ Existing entries keep their original numbers.
 - **nvdriver:** by default (`v100_p0_gpc_ndiv=511`) the GPC clock stays at or below 1290 MHz, below stock's boost on
   every V100. An explicit `v100_p0_gpc_ndiv` (or its map, or an `nvidia-smi -lgc` floor) above 172 may go above the
   VBIOS boost clock, up to 1530 MHz (204), but only while the rail comes from the V/F curve of this die (SD-5031) or
-  from `v100_p0_volt_uv`. Without either, the request runs at the VBIOS boost clock, rounded down to a whole NDIV and
-  not below 1290 MHz (1290 MHz if the VBIOS gives none): 1380 MHz (184) on a V100 PCIe, unchanged on a V100-SXM2. The
-  start asks for at most that clock, because the curve is read later in the start; the runtime tick raises the clock
-  once the curve is in use. `dmesg` names the request, the clock it runs at and the VBIOS boost clock in the `GV100
-  GPC voltage ... V/F curve of this card is not used` line, once for each request. The parameter reads back what
+  from `v100_p0_volt_uv`. Without either, no GPC write is above the VBIOS boost clock (the `VPSTATE` boost entry, else
+  its rated entry, else the P0 maximum of the `PSTATE` table), rounded down to a whole NDIV and not below 1290 MHz
+  (1290 MHz if the VBIOS gives none): 1380 MHz (184) on a V100 PCIe, unchanged on a V100-SXM2. The limit holds for the
+  request and for every clock that a lock floor, a wake or the power governor raises later (`cap_on_rail`). The start
+  asks for at most that clock, because the curve is read later in the start; the runtime tick raises the clock once
+  the curve is in use. `dmesg` names the request, the limit and the VBIOS boost clock in the `GV100 GPC voltage ...
+  V/F curve of this card is not used` line, once for each request. The parameter reads back what
   was asked. The unload restores the clocks and the rail from before the start (`restore_gv100_p0`), as for every
   boost.
 - **Why:** without the curve the rail comes from the constants of SD-200, which were made on V100-SXM2 boards that
@@ -851,8 +853,9 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a V100 PCIe with `v100_p0_gpc_ndiv=190` or `204` runs at 1380 MHz and `dmesg` has the line
   above; or, with the curve in use, a clock above the VBIOS boost gives wrong results, Xid 13/31 or SM ECC errors, or
   more power or heat than the board is made for. `v100_p0_gpc_ndiv=511` is the stock-safe setting.
-- **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`cap_without_card_curve`), `src/nvidia/kernel/pmu_bringup.rs`
-  (`compute_startup_gpc_and_volt` and the runtime retune), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_pmu_power_log`
+- **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`no_curve_gpc_limit`), `src/nvidia/kernel/pmu_bringup.rs`
+  (`RuntimeP0State::gpc_limit`, `compute_startup_gpc_and_volt`, `cap_on_rail` and the runtime retune),
+  `kernel-open/nvidia/gpu_owner.c` (`nv_rs_pmu_power_log`
   stage 28); comment `stock divergence SD-5479`.
 - **Status:** open. Host tests only; the hardware run of the PR measures configs B, D and D2 on a Tesla V100 PCIe 16 GB.
 
