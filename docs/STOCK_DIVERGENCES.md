@@ -1451,6 +1451,44 @@ Existing entries keep their original numbers.
   `kernel-open/nvidia/rmapi_node.c` (`v100_bar1_p2p`), comment `stock divergence SD-5488`.
 - **Status:** open, opt-in. Host tests cover the pair selection. Not yet measured on GV100 hardware.
 
+### SD-PENDING: opt-in GP100 PCIe peer mappings through a BAR1 window of the owner instead of the P2P mailbox
+- **Stock:** a GP100 PCIe peer mapping uses the peer aperture (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` with a peer
+  id), and the `NV50_P2P` object programs the PCIe P2P mailbox between the two GPUs (580.178.04
+  `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm`, `busSetupMailboxLocal_GP100` `_nv018646rm`,
+  `busSetupMailboxRemote_GP100` `_nv018649rm`, `kbusWriteP2PMailbox_GP100` `_nv039666rm`). Stock BAR1 of a GP100
+  maps only what a client or the driver asks for. In a VFIO guest of the c4130 (four P100-PCIE-16GB behind one PLX
+  switch, ACS on) stock 580.x answers `cuDeviceCanAccessPeer` = 0 and `cuCtxEnablePeerAccess` 217 (peer access
+  unsupported): no CUDA P2P at all there. nvdriver does the mailbox by default (`setup_p2p_mailbox`, 3.54 to 3.70
+  GB/s card to card on those four cards, #5142).
+- **nvdriver:** with `gp100_bar1_p2p=1`, a GP100 whose USERD pool is bound in BAR1 maps its client heap (video memory
+  from 0 to the start of the internal reserve, 15.5 GiB on a 16 GB card) 1:1 in 2 MiB pages into BAR1 from offset
+  512 MiB (`Bar1PeerWindow`): `PDE1` index 1 and up of the USERD pool's BAR1 tables, one `PDE0` table per 512 MiB,
+  the BAR1 instance limit raised over it. The start checks it by writing two words through BAR1 and reading them back
+  through PRAMIN. For a pair of two GP100s that the PCIe P2P policy allows (`force_p2p`, the Intel root-port guard
+  SD-5181, no translating IOMMU) and that has no active NVLink either way, the integrated UVM maps peer video memory
+  as system-memory non-coherent PTEs to that window, the route of a GA10x pair and of `v100_bar1_p2p` (SD-5488,
+  `pcie_peer_bar1`). Memory outside the window, a GPU whose window was refused, and the UVM bridge path
+  (`uvm_interface_ffi.rs`) keep the peer aperture and the mailbox. The default `0` is stock: no window, no change.
+- **Why:** the mailbox path measured 3.5-3.7 GB/s card to card on the four P100s, against 5.9 GB/s host to card on the
+  same links. An LLM split over the cards (tensor split, NCCL all-reduce) moves its activations that way. The BAR1
+  route takes the mailbox out of the path, the same test `v100_bar1_p2p` makes on GV100, so a run with and without
+  it tells whether the mailbox is the limit.
+- **Stock's likely reason:** guess: the mailbox turns a peer read into posted writes from the owner, so no non-posted
+  read crosses the root complex; and stock keeps BAR1 for what clients map. Many root complexes of that era forward
+  P2P reads slowly or not at all.
+- **Suspect it when:** with `gp100_bar1_p2p=1`, dmesg says `gp100_bar1_p2p: no BAR1 peer window` (note `4c470121`
+  gives the errno; a BAR1 of 512 MiB or less has no room: `-22`); peer reads are slow, return `0xffffffff`, or the
+  root port or switch logs an AER completion timeout; a peer copy is wrong for an allocation with a compressed kind
+  (the window maps kind 0); data near the top of the heap or in the internal reserve behaves differently from the
+  rest; a CPU BAR1 mapping above 512 MiB (a client's) meets the window.
+- **Code:** `src/nvidia/src/gpu/legacy_hal.rs` (`mmu_v2_pascal::Bar1PeerWindow`), `src/nvidia/kernel/rmapi_engine.rs`
+  (`map_gp100_peer_window`, `check_gp100_peer_window`, `start_gp100_peer_window`), `src/nvidia/src/rmapi/system.rs`
+  (`GpuTable::gp100_bar1_p2p_pair`), `src/nvidia/kernel/rmapi_node.rs` (`gp100_bar1_p2p_pair`, `gp100_peer_bus`,
+  `nv_rs_rmapi_set_gp100_bar1_p2p`), `src/nvidia/kernel/gsp_route.rs` (`pcie_peer_bar1`),
+  `kernel-open/nvidia/rmapi_node.c` (`gp100_bar1_p2p`), comment `stock divergence SD-PENDING`.
+- **Status:** open, opt-in. Host tests cover the window layout, the mapping in the PRAMIN/BAR1 mock, the refusals and
+  the pair selection. Not yet measured on GP100 hardware (`p100-p2p-bar1`).
+
 ### SD-108: GA10x page tables of a client VA space are freed only when the operation itself shows them empty
 - **Stock:** the MMU walker (`libraries/mmu/mmu_walk.c`) keeps the state of every entry of each page-table instance in
   CPU memory (`pStateTracker`, `mmuWalkSetEntryState`) and counts its valid, sparse, reserved and hybrid entries. After

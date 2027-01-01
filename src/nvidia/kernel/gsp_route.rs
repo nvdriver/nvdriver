@@ -16663,14 +16663,21 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
     Some(st)
 }
 
-/// P2P through the owner's BAR1 identity window: between GPUs one of which is a GA10x, or between two GV100s
-/// with the opt-in `v100_bar1_p2p` (stock divergence SD-5488; stock GV100 PCIe P2P uses the mailbox). Returns
+/// P2P through the owner's BAR1 identity window: between GPUs one of which is a GA10x, between two GV100s
+/// with the opt-in `v100_bar1_p2p` (stock divergence SD-5488), or between two GP100s with the opt-in
+/// `gp100_bar1_p2p` (stock divergence SD-PENDING; stock GV100 and GP100 PCIe P2P use the mailbox). Returns
 /// the bus address of `owner`'s video memory at `vram_off` (`len` bytes) in that window (the GA10x one maps all of
-/// VRAM; a V100's nvdriver window as far as `bar1_identity_bytes` says). The mapping GPU's PTEs then point there with
+/// VRAM; a V100's nvdriver window as far as `bar1_identity_bytes` says; a P100's the client heap from BAR1 offset
+/// 512 MiB, `Bar1PeerWindow`). The mapping GPU's PTEs then point there with
 /// the system-memory aperture: a PCIe write to the peer's BAR (no mailbox, nothing asked of GSP-RM). `None`: not
 /// such a pair, or outside the window (the caller then uses the peer aperture).
 #[inline(never)]
 pub(crate) fn pcie_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
+    // SAFETY: `gp100_bar1_p2p_pair` checks `RMAPI_NODE_PTR` for null before it dereferences it; the callers
+    // hold `nv_rs_rmapi_node_lock`, which `gp100_peer_bus` needs for `LIVE_ENGINES`.
+    if unsafe { crate::rmapi_node::gp100_bar1_p2p_pair(local, owner) } {
+        return unsafe { crate::rmapi_node::gp100_peer_bus(owner, vram_off, len) };
+    }
     if !ga10x_gpu(local)
         && !ga10x_gpu(owner)
         // SAFETY: `v100_bar1_p2p_pair` checks `RMAPI_NODE_PTR` for null before it dereferences it; a non-null

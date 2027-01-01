@@ -77,6 +77,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_legacy_fw_log(pci: *mut c_void, what: *const u8, err: i32);
     fn nv_rs_v100_internal_vram_mb() -> u32;
     fn nv_rs_gv100_irq_diag_log(gpu_id: u32, kind: u32, a: u32, b: u32, c: u32, d: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -2910,6 +2911,9 @@ pub struct LiveEngine {
     /// so `method_buffers_free` recycles them on immediate free, deferred teardown, and rollback.
     pub raw_method_bufs: KernelVec<(u32, [u64; RUNQUEUES])>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
+    /// The opt-in `gp100_bar1_p2p` window of a GP100 (stock divergence SD-PENDING): video memory in 2 MiB pages
+    /// from BAR1 offset 512 MiB, in the tables of `pascal_userd_bar1`, so it goes with them.
+    gp100_peer_window: Option<mmu_v2_pascal::Bar1PeerWindow>,
     maxwell_flush: Option<MaxwellFlushPage>,
     /// Explicit degraded-admission marker on GP100/GP104/GP106/GP107 when `activate_legacy`
     /// ran without `legacy_userd_eligible` (`vram_probed == false`, e.g. `< 256 MiB`
@@ -3322,6 +3326,7 @@ impl LiveEngine {
             method_bufs: KernelVec::new(),
             raw_method_bufs: KernelVec::new(),
             pascal_userd_bar1: None,
+            gp100_peer_window: None,
             maxwell_flush: None,
             pascal_driver_userd_degraded: false,
             num_channels: 0x1000,
@@ -13520,6 +13525,7 @@ impl LiveEngine {
         }
         self.flush_pascal_bar1()?;
         self.pascal_userd_bar1 = None;
+        self.gp100_peer_window = None;
         Ok(())
     }
 
@@ -13936,6 +13942,174 @@ impl LiveEngine {
         result
     }
 
+    /// The BAR1 peer window of a GP100 (`gp100_bar1_p2p`, stock divergence SD-PENDING), if it is mapped.
+    pub(crate) const fn gp100_peer_window(&self) -> Option<mmu_v2_pascal::Bar1PeerWindow> {
+        self.gp100_peer_window
+    }
+
+    const NOTE_GP100_PEER_WINDOW_MIB: u32 = 0x4c47_0120;
+    const NOTE_GP100_PEER_WINDOW_REFUSED: u32 = 0x4c47_0121;
+
+    /// `gp100_bar1_p2p=1` when a GP100 runtime starts: maps the peer window and says what happened.
+    /// A refusal is not an error of the start: PCIe peers keep the P2P mailbox, as on stock.
+    #[inline(never)]
+    fn start_gp100_peer_window(&mut self, video: u64) {
+        match self.map_gp100_peer_window(video) {
+            Ok(bytes) => {
+                // SAFETY: `self.pci` is the live PCI token of this activation.
+                unsafe { nv_rs_bringup_note(self.pci, Self::NOTE_GP100_PEER_WINDOW_MIB, (bytes >> 20) as u32) };
+            }
+            Err(error) => {
+                let what = c"gp100_bar1_p2p: no BAR1 peer window on this GPU, PCIe peers keep the P2P mailbox (stock); see bringup note 4c470121";
+                // SAFETY: `self.pci` is the live PCI token of this activation; `what` is NUL-terminated.
+                unsafe {
+                    nv_rs_bringup_note(self.pci, Self::NOTE_GP100_PEER_WINDOW_REFUSED, error as u32);
+                    nv_rs_legacy_fw_log(self.pci, what.as_ptr().cast(), error);
+                }
+            }
+        }
+    }
+
+    /// Maps video memory `[0, video)` 1:1 in 2 MiB pages into this GP100's BAR1 from offset 512 MiB
+    /// (`Bar1PeerWindow`), in the BAR1 tables of the USERD pool, and raises the BAR1 limit over it. A PCIe
+    /// peer then writes to this GPU's BAR instead of through the P2P mailbox (stock divergence SD-PENDING).
+    /// Returns the bytes mapped. It needs a GP100 whose USERD pool is bound in BAR1, a BAR1 larger than
+    /// 512 MiB and the check through BAR1 to read back what it wrote. A refusal puts the `PDE1` entries and
+    /// the limit back; the video memory of the tables goes back to the allocator once that reads back.
+    #[inline(never)]
+    fn map_gp100_peer_window(&mut self, video: u64) -> Result<u64, i32> {
+        use mmu_v2_pascal::{Bar1PeerWindow as Window, Bar1VramSpan as Span};
+
+        if self.arch_mode != EngineArchMode::Pascal(ChipId::Gp100) || self.gp100_peer_window.is_some() {
+            return Err(-95);
+        }
+        let binding = self.pascal_userd_bar1.filter(|binding| binding.ready).ok_or(-95)?;
+        let mut aperture = 0;
+        // SAFETY: `self.pci` is the live owned PCI handle of this activation.
+        if unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0 {
+            return Err(-5);
+        }
+        let bytes = Window::span(aperture, video);
+        if bytes == 0 {
+            return Err(-22);
+        }
+        let instance = u64::from(binding.programmed_block & 0x0fff_ffff) << 12;
+        let table = instance.checked_sub(Span::TABLE_BYTES).ok_or(-22)?;
+        let pde1 = table + 2 * Span::PAGE;
+        let limit_words = |engine: &Self| {
+            Some(
+                u64::from(engine.pramin_read32_checked(instance + 0x208)?)
+                    | u64::from(engine.pramin_read32_checked(instance + 0x20c)?) << 32,
+            )
+        };
+        // The USERD span's limit, and nothing yet above `PDE1` index 0.
+        let limit = limit_words(self).ok_or(-5)?;
+        if limit != Span::VA + binding.bytes - 1 {
+            return Err(-16);
+        }
+        let cursor = self.vram_cursor;
+        let tables_bytes = Window::tables_bytes(bytes);
+        let tables = self.alloc_vram(tables_bytes, Window::TABLE_BYTES).ok_or(-12)?;
+        let Some(window) = Window::new(tables, bytes) else {
+            self.vram_cursor = cursor;
+            return Err(-22);
+        };
+        let entries = window.table_count();
+        let result = (|| -> Result<(), i32> {
+            for index in 0..entries {
+                let at = pde1 + 8 * (1 + index);
+                if self.pramin_read32_checked(at) != Some(0) || self.pramin_read32_checked(at + 4) != Some(0) {
+                    return Err(-16);
+                }
+            }
+            self.pramin_zero_pascal_checked(tables, tables_bytes)?;
+            let mut page = 0;
+            while let Some((at, word)) = window.pte(page) {
+                self.pramin_write64(at, word);
+                page += 1;
+            }
+            for index in 0..entries {
+                let (offset, word) = window.pde1(index).ok_or(-22)?;
+                self.pramin_write64(pde1 + offset, word);
+            }
+            self.pramin_write64(instance + 0x208, window.limit());
+            self.flush_pascal_bar1()?;
+            let last = bytes / Window::PAGE_2M - 1;
+            let written = |engine: &Self, at: u64, word: u64| {
+                engine.pramin_read32_checked(at) == Some(word as u32)
+                    && engine.pramin_read32_checked(at + 4) == Some((word >> 32) as u32)
+            };
+            let tables_read_back = [0, last / 2, last].into_iter().all(|page| {
+                window.pte(page).is_some_and(|(at, word)| written(self, at, word))
+            }) && (0..entries).all(|index| {
+                window.pde1(index).is_some_and(|(offset, word)| written(self, pde1 + offset, word))
+            }) && limit_words(self) == Some(window.limit());
+            if !tables_read_back {
+                return Err(-5);
+            }
+            self.invalidate_pascal_bar1(table)?;
+            self.check_gp100_peer_window(&window)
+        })();
+        if let Err(error) = result {
+            for index in 0..entries {
+                self.pramin_write64(pde1 + 8 * (1 + index), 0);
+            }
+            self.pramin_write64(instance + 0x208, limit);
+            let put_back = self.flush_pascal_bar1().is_ok()
+                && self.invalidate_pascal_bar1(table).is_ok()
+                && limit_words(self) == Some(limit)
+                && (0..entries).all(|index| {
+                    let at = pde1 + 8 * (1 + index);
+                    self.pramin_read32_checked(at) == Some(0) && self.pramin_read32_checked(at + 4) == Some(0)
+                });
+            if put_back {
+                self.vram_cursor = cursor;
+            }
+            return Err(error);
+        }
+        self.gp100_peer_window = Some(window);
+        Ok(bytes)
+    }
+
+    /// Writes a word through the CPU's BAR1 mapping of the peer window at two places of the client heap
+    /// (the middle and the last page) and reads it back through PRAMIN, then puts the old word back: the
+    /// window maps the video memory it says it maps. The heap has no owner while the runtime starts.
+    #[inline(never)]
+    fn check_gp100_peer_window(&self, window: &mmu_v2_pascal::Bar1PeerWindow) -> Result<(), i32> {
+        let bytes = window.bytes();
+        let probes = [((bytes / 2) & !0xfff) + 0x10, bytes - 0x1000 + 0xff0];
+        for (index, phys) in probes.into_iter().enumerate() {
+            let page = phys & !0xfff;
+            let va = window.bar1_offset(page, 0x1000).ok_or(-22)?;
+            let saved = self.pramin_read32_checked(phys).ok_or(-5)?;
+            let pattern = match 0x73c1_0120 ^ index as u32 ^ saved.rotate_left(8) {
+                same if same == saved => !same,
+                other => other,
+            };
+            // SAFETY: `self.pci` is the live owned PCI handle; `va` and 4 KiB are inside the BAR1 limit.
+            let mapped = unsafe { nv_rs_pci_bar1_map(self.pci, va, 0x1000) };
+            if mapped != 0 {
+                return Err(mapped);
+            }
+            // SAFETY: the mapping made above, for this one page.
+            let wrote = unsafe { nv_rs_pci_bar1_write32(self.pci, phys & 0xfff, pattern) };
+            // SAFETY: unmaps the page mapped above.
+            unsafe { nv_rs_pci_bar1_unmap(self.pci) };
+            let flushed = self.flush_pascal_bar1();
+            let seen = self.pramin_read32_checked(phys);
+            let restored = self.pramin_write32_checked(phys, saved).is_ok()
+                && self.pramin_read32_checked(phys) == Some(saved);
+            if wrote != 0 {
+                return Err(wrote);
+            }
+            flushed?;
+            if seen != Some(pattern) || !restored {
+                return Err(-5);
+            }
+        }
+        Ok(())
+    }
+
     fn rollback_pascal_userd_bar1_on_activation_error(&mut self) {
         self.restore_pascal_userd_bar1_noted();
         self.pci = core::ptr::null_mut();
@@ -14033,7 +14207,9 @@ impl LiveEngine {
         self.raw_method_bufs.clear_and_free();
         nv_rs_core::le::idx::zero(&mut self.preempt_overdue);
         self.num_channels = profile.max_channels;
-        let (cursor, floor, _video_last) = window;
+        let (cursor, floor, video_last) = window;
+        #[cfg(nv_rs_edu_guest)]
+        let _ = video_last;
         self.vram_floor = floor;
         self.vram_cursor = cursor;
         self.vram_cursor_init = cursor;
@@ -14063,6 +14239,7 @@ impl LiveEngine {
         //   `retry_retained_recovery` rewriting and confirming the saved BAR1 registers, or
         //   `retire_removed_pci` after DMA drain / external hardware restoration).
         self.pascal_driver_userd_degraded = false;
+        self.gp100_peer_window = None;
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1() {
                 // SAFETY: `pci` is the live owned PCI token passed to `activate_legacy`.
@@ -14085,6 +14262,15 @@ impl LiveEngine {
             self.pascal_driver_userd_degraded = true;
             // SAFETY: `pci` is the live owned PCI token passed to `activate_legacy`.
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0077, 1) };
+        }
+        // Opt-in `gp100_bar1_p2p` (stock divergence SD-PENDING): the window goes into the USERD pool's BAR1
+        // tables, so it needs them; without it PCIe peers keep the P2P mailbox.
+        #[cfg(not(nv_rs_edu_guest))]
+        if profile.id == ChipId::Gp100
+            && self.has_pascal_userd_bar1()
+            && crate::rmapi_node::gp100_bar1_p2p_enabled()
+        {
+            self.start_gp100_peer_window(video_last.saturating_add(1));
         }
         self.reset_mig_and_pmu_defaults(true);
         self.begin_runtime();
@@ -18407,6 +18593,7 @@ impl LiveEnginePool {
                 return Err(-16);
             }
             engine.pascal_userd_bar1 = None;
+            engine.gp100_peer_window = None;
             if core::mem::take(&mut engine.uvm_lifetime) != 0 {
                 #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
                 crate::uvm_interface_ffi::queue_backing_reclaim();
@@ -18837,6 +19024,7 @@ impl LiveEnginePool {
         engine.bar1_ext_dir_end = 0;
         engine.bar1_ext_bytes = 0;
         engine.pascal_userd_bar1 = None;
+        engine.gp100_peer_window = None;
         // The saved PFIFO interrupt registers belong to the removed device: the next GP100 in
         // this slot must save its own instead of restoring these.
         engine.pfifo_saved = false;
@@ -22367,6 +22555,11 @@ mod tests {
                     table = (pde.aperture == Aperture::VideoMemory).then_some(pde.addr)?;
                 }
                 let pde0 = table + 16 * u64::from(at.pde0);
+                let low = self.read64(pde0);
+                if low & 7 == 1 {
+                    // A 2 MiB PTE in the low half, video memory (the GP100 peer window).
+                    return Some((low >> 8 & 0x01ff_ffff) << 12 | (va & 0x1f_ffff));
+                }
                 let pde = decode_pde_multi([self.read64(pde0), self.read64(pde0 + 8)]);
                 let pte = self.read64(pde.addr_small + 8 * u64::from(at.pte_4k));
                 (pde.aperture_small == Aperture::VideoMemory && pte & 7 == 1)
@@ -43473,6 +43666,93 @@ mod tests {
             assert!(!eng.has_pascal_userd_bar1(), "{chip:?}");
             assert_eq!(eng.vram_cursor, eng.vram_cursor_init, "{chip:?}");
         }
+    }
+
+    /// A GP100 with its USERD pool bound in BAR1: `start` binds it in the PRAMIN mock, with a BAR1 of
+    /// `aperture` bytes and the internal video memory above a 1 GiB client heap.
+    fn gp100_with_userd_bar1(mock: &MockPraminGuard, aperture: u64) -> LiveEngine {
+        mock.with(|m| {
+            m.plain_regs.insert(0x200, 1 << 8);
+            m.bar1_bytes = Some(aperture);
+            m.bar1_block = 0;
+        });
+        let mut eng = LiveEngine::new();
+        (eng.active, eng.gpu_id, eng.pci, eng.arch_mode) =
+            (false, 0x0a00, mock.pci(), EngineArchMode::Pascal(ChipId::Gp100));
+        eng.num_channels = 512;
+        (eng.vram_floor, eng.vram_cursor, eng.vram_cursor_init) = (GIB, GIB + 0x400_0000, GIB + 0x400_0000);
+        assert_eq!(eng.init_pascal_userd_bar1(), Ok(()));
+        assert!(eng.has_pascal_userd_bar1());
+        eng
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    /// `gp100_bar1_p2p` (stock divergence SD-PENDING): the window maps the 1 GiB heap from BAR1 offset
+    /// 512 MiB in 2 MiB pages next to the USERD span, which still maps, and it goes with the USERD binding.
+    #[test]
+    fn gp100_peer_window_maps_the_client_heap_through_bar1() {
+        use mmu_v2_pascal::{Bar1PeerWindow as Window, Bar1VramSpan as Span};
+        let mock = MockPraminGuard::install();
+        let mut eng = gp100_with_userd_bar1(&mock, 2 * GIB);
+        let cursor = eng.vram_cursor;
+        assert_eq!(eng.map_gp100_peer_window(GIB), Ok(GIB));
+        let window = eng.gp100_peer_window().unwrap();
+        assert_eq!(window.bytes(), GIB);
+        assert_eq!(eng.vram_cursor, cursor - 2 * Window::TABLE_BYTES);
+        let data = eng.pascal_userd_bar1.unwrap().data;
+        mock.with(|m| {
+            for phys in [0, 0x1234_5000, GIB - 0x1000, GIB - 4] {
+                assert_eq!(m.bar1_phys(Window::VA + phys), Some(phys), "{phys:#x}");
+            }
+            assert_eq!(m.bar1_phys(Window::VA + GIB), None);
+            assert_eq!(m.bar1_phys(Span::VA), Some(data));
+        });
+        // A second map is refused and keeps the window.
+        assert_eq!(eng.map_gp100_peer_window(GIB), Err(-95));
+        assert_eq!(eng.gp100_peer_window(), Some(window));
+        assert_eq!(eng.restore_pascal_userd_bar1(), Ok(()));
+        assert!(eng.gp100_peer_window().is_none());
+    }
+
+    /// What the window is refused on: no GP100, no USERD binding, a BAR1 without room above 512 MiB,
+    /// and a BAR1 whose writes do not land. Each refusal keeps no window and the tables as they were.
+    #[test]
+    fn gp100_peer_window_refuses_and_puts_the_tables_back() {
+        use mmu_v2_pascal::Bar1VramSpan as Span;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        (eng.gpu_id, eng.pci, eng.arch_mode) = (0x0a00, mock.pci(), EngineArchMode::Pascal(ChipId::Gp100));
+        assert_eq!(eng.map_gp100_peer_window(GIB), Err(-95));
+        drop(mock);
+
+        let mock = MockPraminGuard::install();
+        let mut eng = gp100_with_userd_bar1(&mock, 2 * GIB);
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        assert_eq!(eng.map_gp100_peer_window(GIB), Err(-95));
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        mock.with(|m| m.bar1_bytes = Some(512 << 20));
+        assert_eq!(eng.map_gp100_peer_window(GIB), Err(-22));
+        mock.with(|m| m.bar1_bytes = Some(2 * GIB));
+        assert_eq!(eng.map_gp100_peer_window(0), Err(-22));
+
+        let binding = eng.pascal_userd_bar1.unwrap();
+        let instance = u64::from(binding.programmed_block & 0x0fff_ffff) << 12;
+        let cursor = eng.vram_cursor;
+        mock.with(|m| m.bar1_loses_writes = true);
+        assert_eq!(eng.map_gp100_peer_window(GIB), Err(-5));
+        assert!(eng.gp100_peer_window().is_none());
+        assert_eq!(eng.vram_cursor, cursor);
+        let pde1 = instance - Span::TABLE_BYTES + 2 * Span::PAGE;
+        mock.with(|m| {
+            assert_eq!(m.read64(instance + 0x208), Span::VA + binding.bytes - 1);
+            assert_eq!(m.read64(pde1 + 8), 0);
+            assert_eq!(m.read64(pde1 + 16), 0);
+            assert_eq!(m.bar1_phys(0x2000_0000), None);
+            m.bar1_loses_writes = false;
+        });
+        // After the refusal the window can still be made.
+        assert_eq!(eng.map_gp100_peer_window(GIB), Ok(GIB));
     }
 
     /// The same gate on the other side of the pool: only a chip whose USERD lives in BAR1 is

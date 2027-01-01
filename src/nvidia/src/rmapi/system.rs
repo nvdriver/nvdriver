@@ -350,15 +350,29 @@ impl GpuTable {
     /// on, both GPUs are GV100, PCIe P2P is allowed for the pair and neither has an active NVLink to the
     /// other (NVLink peers keep the peer aperture).
     pub fn v100_bar1_p2p_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        let is_gv100 = |gpu_id: u32| {
+        self.props.v100_bar1_p2p && self.pcie_bar1_chip_pair(gpu_a, gpu_b, GpuFacts::is_gv100)
+    }
+
+    /// Whether the opt-in `gp100_bar1_p2p` routes peer video memory between `gpu_a` and `gpu_b` through
+    /// the owner's BAR1 peer window instead of the P2P mailbox (stock divergence SD-PENDING): the option
+    /// is on, both GPUs are GP100, PCIe P2P is allowed for the pair and neither has an active NVLink to
+    /// the other (an SXM2 P100 pair keeps the peer aperture). The owner must also have its window
+    /// (`LiveEngine::gp100_peer_window`); without one the caller keeps the mailbox.
+    pub fn gp100_bar1_p2p_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        self.props.gp100_bar1_p2p && self.pcie_bar1_chip_pair(gpu_a, gpu_b, GpuFacts::is_gp100)
+    }
+
+    /// The pair rule of the opt-in BAR1 peer routes (`v100_bar1_p2p`, `gp100_bar1_p2p`): two distinct
+    /// GPUs of the chip `chip` says, PCIe P2P allowed between them, and no active NVLink either way.
+    fn pcie_bar1_chip_pair(&self, gpu_a: u32, gpu_b: u32, chip: fn(&GpuFacts) -> bool) -> bool {
+        let is_chip = |gpu_id: u32| {
             self.slot_of_gpu(gpu_id)
                 .and_then(|slot| self.gpus[slot].as_ref()?.facts.as_ref())
-                .is_some_and(|facts| facts.is_gv100())
+                .is_some_and(chip)
         };
-        self.props.v100_bar1_p2p
-            && gpu_a != gpu_b
-            && is_gv100(gpu_a)
-            && is_gv100(gpu_b)
+        gpu_a != gpu_b
+            && is_chip(gpu_a)
+            && is_chip(gpu_b)
             && self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
             && SystemView::nvlink_link_mask(self, gpu_a, gpu_b) == 0
             && SystemView::nvlink_link_mask(self, gpu_b, gpu_a) == 0
@@ -1870,6 +1884,73 @@ mod tests {
         assert!(!table.v100_bar1_p2p_pair(A, B));
         table.set_translating_iommu(B, false);
         assert!(table.v100_bar1_p2p_pair(A, B));
+    }
+
+    /// `gp100_bar1_p2p` (stock divergence SD-PENDING): off by default; on, only a PCIe-allowed pair of
+    /// two GP100s without NVLink between them takes the BAR1 route. A GV100, a pair with an active
+    /// NVLink (SXM2), `force_p2p=0`, a translating IOMMU and one GPU with itself keep the mailbox, and
+    /// `v100_bar1_p2p` does not turn it on.
+    #[test]
+    fn gp100_bar1_p2p_takes_only_pcie_gp100_pairs_and_is_off_by_default() {
+        use crate::gpu::nvlink::NvlinkLiveLinkInfo;
+        const A: u32 = 0x0a00;
+        const B: u32 = 0x0b00;
+        const C: u32 = 0x0c00;
+        const D: u32 = 0x0d00;
+        let down = NvlinkLiveLinkInfo::default();
+        let to = |remote_gpu_id: u32| NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id,
+            remote_link: 0,
+        };
+        let mut table = GpuTable::new();
+        // A and B: P100-PCIE (GP100, no NVLink). C: GP100 with an NVLink to A (SXM2). D: GV100.
+        for (minor, (boot0, links, mask)) in [
+            (0x1300_00a1u32, [down; 6], 0u32),
+            (0x1300_00a1, [down; 6], 0),
+            (0x1300_00a1, [to(A), down, down, down, down, down], 0x01),
+            (0x1400_00a1, [down; 6], 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut facts = GpuFacts::new(boot0, 0x15f8_10de, 0x118f_10de, 0xa1);
+            facts.nvlink_links = links;
+            facts.active_nvlink_mask = mask;
+            let gpu = Gpu {
+                card: card(0x0a + minor as u8, minor as u32),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor));
+        }
+        assert!(table.pcie_p2p_allowed_pair(A, B));
+        assert!(!table.gp100_bar1_p2p_pair(A, B));
+        table.props.v100_bar1_p2p = true;
+        assert!(!table.gp100_bar1_p2p_pair(A, B));
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+
+        table.props.gp100_bar1_p2p = true;
+        assert!(table.gp100_bar1_p2p_pair(A, B));
+        assert!(table.gp100_bar1_p2p_pair(B, A));
+        assert!(!table.gp100_bar1_p2p_pair(A, A));
+        assert!(!table.gp100_bar1_p2p_pair(C, A));
+        assert!(!table.gp100_bar1_p2p_pair(A, C));
+        assert!(table.gp100_bar1_p2p_pair(B, C));
+        assert!(!table.gp100_bar1_p2p_pair(A, D));
+        assert!(!table.gp100_bar1_p2p_pair(D, A));
+        assert!(!table.gp100_bar1_p2p_pair(A, 0x9900));
+
+        table.force_p2p = 0;
+        assert!(!table.gp100_bar1_p2p_pair(A, B));
+        table.force_p2p = FORCE_P2P_DEFAULT;
+        table.set_translating_iommu(A, true);
+        assert!(!table.gp100_bar1_p2p_pair(A, B));
+        table.set_translating_iommu(A, false);
+        assert!(table.gp100_bar1_p2p_pair(A, B));
     }
 
     /// Four GPUs, A to D: A is linked to B and C, B also to C, and D is a GP100 on its own.

@@ -5026,6 +5026,9 @@ pub struct SystemProps {
     /// Opt-in `v100_bar1_p2p`: PCIe peer video memory of a GV100 pair maps through the owner's BAR1
     /// identity window instead of the P2P mailbox (stock divergence SD-5488).
     pub v100_bar1_p2p: bool,
+    /// Opt-in `gp100_bar1_p2p`: PCIe peer video memory of a GP100 pair maps through the owner's BAR1
+    /// peer window instead of the P2P mailbox (stock divergence SD-PENDING).
+    pub gp100_bar1_p2p: bool,
     /// `OBJSYS::rmInstanceId`: the wall-clock time of the module load in microseconds, reported by 0x139.
     pub rm_instance_id: u64,
 }
@@ -5042,6 +5045,7 @@ impl SystemProps {
             cpu_info: crate::rmapi::client::HostCpuInfo::new(),
             v100_cilp: false,
             v100_bar1_p2p: false,
+            gp100_bar1_p2p: false,
             rm_instance_id: 0,
         }
     }

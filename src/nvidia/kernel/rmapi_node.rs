@@ -2919,14 +2919,22 @@ pub(crate) unsafe fn pcie_p2p_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
 /// without a lock, so the caller must be on a path where the node cannot be torn down.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn v100_bar1_p2p_pair(local: u32, owner: u32) -> bool {
+    // SAFETY: the caller's, as `registered_gpus_say` needs.
+    unsafe { registered_gpus_say(|gpus| gpus.v100_bar1_p2p_pair(local, owner)) }
+}
+
+/// What `rule` says of the registered node's GPU table; `false` before a node is registered.
+///
+/// # Safety
+/// `RMAPI_NODE_PTR` is either null or the registered node, and the caller is on a path where the
+/// node cannot be torn down.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn registered_gpus_say(rule: impl FnOnce(&nv_rs_core::rmapi::system::GpuTable) -> bool) -> bool {
     // SAFETY: `RMAPI_NODE_PTR` is checked for null before it is dereferenced; a non-null value is
     // the registered node, the same invariant `pcie_p2p_allowed` relies on.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() {
-            return false;
-        }
-        (&*ptr).gpus.v100_bar1_p2p_pair(local, owner)
+        !ptr.is_null() && rule(&(&*ptr).gpus)
     }
 }
 
@@ -2934,6 +2942,68 @@ pub(crate) unsafe fn v100_bar1_p2p_pair(local: u32, owner: u32) -> bool {
 #[allow(dead_code)]
 pub(crate) unsafe fn v100_bar1_p2p_pair(_local: u32, _owner: u32) -> bool {
     false
+}
+
+/// Whether the opt-in `gp100_bar1_p2p` sends `local`'s accesses to `owner`'s video memory through
+/// `owner`'s BAR1 peer window instead of the P2P mailbox (`GpuTable::gp100_bar1_p2p_pair`, stock
+/// divergence SD-PENDING).
+///
+/// # Safety
+/// As for [`v100_bar1_p2p_pair`].
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp100_bar1_p2p_pair(local: u32, owner: u32) -> bool {
+    // SAFETY: the caller's, as `registered_gpus_say` needs.
+    unsafe { registered_gpus_say(|gpus| gpus.gp100_bar1_p2p_pair(local, owner)) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn gp100_bar1_p2p_pair(_local: u32, _owner: u32) -> bool {
+    false
+}
+
+/// Whether the `gp100_bar1_p2p` module parameter is on: a GP100 then maps its BAR1 peer window when
+/// its runtime starts (stock divergence SD-PENDING). `false` before the RM API node is registered.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn gp100_bar1_p2p_enabled() -> bool {
+    // SAFETY: `RMAPI_NODE_PTR` is null or the registered node, which outlives every GPU runtime;
+    // the flag is written once, when the node is initialized.
+    unsafe { registered_gpus_say(|gpus| gpus.props.gp100_bar1_p2p) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) fn gp100_bar1_p2p_enabled() -> bool {
+    false
+}
+
+/// The PCIe bus address of `len` bytes of `owner`'s video memory at `vram_off` in `owner`'s GP100
+/// BAR1 peer window (`bar1_phys + Bar1PeerWindow::VA + vram_off`). `None`: `owner` has no window
+/// (not a GP100, `gp100_bar1_p2p=0`, or the window was refused), or the range is not all inside it.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` (as for `bar1_identity_bytes`), and `RMAPI_NODE_PTR`
+/// is null or the registered node.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp100_peer_bus(owner: u32, vram_off: u64, len: u64) -> Option<u64> {
+    // SAFETY: the caller's; `LIVE_ENGINES` is read under the node lock.
+    unsafe {
+        let offset = (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(owner)?
+            .gp100_peer_window()?
+            .bar1_offset(vram_off, len)?;
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        (&*ptr).gpus.bar1_phys(owner)?.checked_add(offset)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn gp100_peer_bus(_owner: u32, _vram_off: u64, _len: u64) -> Option<u64> {
+    None
 }
 
 /// Returns `true` when P2P transport is permitted between `gpu_a` and `gpu_b` — either via
@@ -24588,6 +24658,24 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_v100_bar1_p2p(node: *mut Node, enabled:
             return EINVAL;
         }
         (&mut *node).gpus.props.v100_bar1_p2p = enabled != 0;
+        0
+    }
+}
+
+/// Publishes the `gp100_bar1_p2p` module parameter to the RM core (SystemProps, stock divergence
+/// SD-PENDING).
+///
+/// # Safety
+/// `node` was initialized; the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_gp100_bar1_p2p(node: *mut Node, enabled: u32) -> i32 {
+    // SAFETY: `valid` checks that `node` is a non-null pointer to an initialized Node before
+    // the write, and the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        (&mut *node).gpus.props.gp100_bar1_p2p = enabled != 0;
         0
     }
 }

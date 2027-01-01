@@ -1147,6 +1147,119 @@ pub mod mmu_v2_pascal {
         }
     }
 
+    /// The opt-in `gp100_bar1_p2p` window (stock divergence SD-PENDING): video memory from offset 0 mapped
+    /// 1:1 in 2 MiB pages into a GP100's BAR1 from [`Self::VA`], so a PCIe peer writes to the owner's
+    /// BAR instead of going through the P2P mailbox. It sits in the BAR1 tables of the USERD pool
+    /// ([`Bar1VramSpan`]): that span uses `PDE1` index 0, the window `PDE1` index 1 and up, one
+    /// `PDE0` table of 256 dual entries per 512 MiB. The P2P mailbox uses BAR1 offsets below 512 KiB.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Bar1PeerWindow {
+        tables: u64,
+        bytes: u64,
+    }
+
+    impl Bar1PeerWindow {
+        /// BAR1 offset of video memory offset 0: the start of `PDE1` index 1.
+        pub const VA: u64 = 0x2000_0000;
+        /// What one `PDE1` entry covers, and so one `PDE0` table.
+        pub const PDE1_BYTES: u64 = 0x2000_0000;
+        pub const PAGE_2M: u64 = 0x20_0000;
+        /// One `PDE0` table: 256 entries of 16 bytes.
+        pub const TABLE_BYTES: u64 = 0x1000;
+        /// `PDE1` index 1 to 511 under `PDE2`/`PDE3` index 0.
+        pub const MAX_BYTES: u64 = 511 * Self::PDE1_BYTES;
+
+        /// Video memory bytes from 0 the window maps: what fits into `aperture` above [`Self::VA`] and
+        /// into `video` (the client heap), in whole 2 MiB pages. `0`: no window.
+        pub const fn span(aperture: u64, video: u64) -> u64 {
+            let room = aperture.saturating_sub(Self::VA);
+            let bytes = if room < video { room } else { video };
+            let bytes = if bytes < Self::MAX_BYTES {
+                bytes
+            } else {
+                Self::MAX_BYTES
+            };
+            bytes & !(Self::PAGE_2M - 1)
+        }
+
+        /// Bytes of `PDE0` tables for a window of `bytes`.
+        pub const fn tables_bytes(bytes: u64) -> u64 {
+            bytes.div_ceil(Self::PDE1_BYTES) * Self::TABLE_BYTES
+        }
+
+        /// `tables`: [`Self::tables_bytes`] of zeroed, 4 KiB-aligned video memory.
+        pub const fn new(tables: u64, bytes: u64) -> Option<Self> {
+            if bytes == 0
+                || bytes % Self::PAGE_2M != 0
+                || bytes > Self::MAX_BYTES
+                || tables % Self::TABLE_BYTES != 0
+                || tables + Self::tables_bytes(bytes) > 1 << 37
+            {
+                return None;
+            }
+            Some(Self { tables, bytes })
+        }
+
+        pub const fn bytes(&self) -> u64 {
+            self.bytes
+        }
+
+        /// The BAR1 instance limit that covers the window.
+        pub const fn limit(&self) -> u64 {
+            Self::VA + self.bytes - 1
+        }
+
+        pub const fn table_count(&self) -> u64 {
+            self.bytes.div_ceil(Self::PDE1_BYTES)
+        }
+
+        /// `PDE1` entry `index` (0 = the first table): its offset in the `PDE1` table and its word.
+        pub const fn pde1(&self, index: u64) -> Option<(u64, u64)> {
+            if index >= self.table_count() {
+                return None;
+            }
+            let word = encode_pde_single(PdeSingleParams {
+                aperture: Aperture::VideoMemory,
+                volatile: false,
+                addr: self.tables + index * Self::TABLE_BYTES,
+            });
+            Some((8 * (1 + index), word))
+        }
+
+        /// The 2 MiB PTE of page `index` (video memory at `index * 2 MiB`): the video memory address
+        /// of the low half of its `PDE0` dual entry, and the word. The high half (the 4 KiB table)
+        /// stays zero.
+        pub const fn pte(&self, index: u64) -> Option<(u64, u64)> {
+            if index >= self.bytes / Self::PAGE_2M {
+                return None;
+            }
+            let word = encode_pte(PteParams {
+                valid: true,
+                aperture: Aperture::VideoMemory,
+                volatile: false,
+                encrypted: false,
+                privilege: false,
+                read_only: false,
+                atomic_disable: true,
+                phys_addr: index * Self::PAGE_2M,
+                peer_id: 0,
+                comptagline: 0,
+                kind: 0,
+            });
+            let table = self.tables + (index / 256) * Self::TABLE_BYTES;
+            // The PTE aperture 0 selects video memory, as in `Bar1VramSpan::pte`.
+            Some((table + 16 * (index % 256), word & !(3 << 1)))
+        }
+
+        /// BAR1 offset of `len` bytes of video memory at `offset`, if the window holds all of it.
+        pub const fn bar1_offset(&self, offset: u64, len: u64) -> Option<u64> {
+            match offset.checked_add(len) {
+                Some(end) if len != 0 && end <= self.bytes => Some(Self::VA + offset),
+                _ => None,
+            }
+        }
+    }
+
     /// Exact `_nv040762rm` (`gmmuFmtInitLevels_GP10X`): 6 levels covering 49-bit VA.
     pub const fn init_levels_gp10x() -> [LevelFmt; 6] {
         [
@@ -3545,6 +3658,73 @@ mod tests {
         assert!(Span::new(table, limit - Span::PAGE, Span::PAGE).is_some());
         assert!(Span::new(table, limit, Span::PAGE).is_none());
         assert!(Span::new(table, data + 1, Span::PAGE).is_none());
+    }
+
+    /// The GP100 peer window of a Tesla P100 16 GB: a 16 GiB BAR1 and a 15.5 GiB client heap give
+    /// 31 `PDE0` tables from `PDE1` index 1, one 2 MiB PTE per page of the heap, nothing in `PDE1`
+    /// index 0 (the USERD span) or below 512 KiB (the P2P mailbox).
+    #[test]
+    fn gp100_bar1_peer_window_maps_the_client_heap_from_pde1_index_1() {
+        use mmu_v2_pascal::{walk_va, Bar1PeerWindow as Window, Bar1VramSpan as Span};
+        const GIB: u64 = 1 << 30;
+        let heap = 16 * GIB - 512 * (1 << 20);
+        let bytes = Window::span(16 * GIB, heap);
+        assert_eq!(bytes, heap);
+        assert_eq!(Window::tables_bytes(bytes), 31 * 0x1000);
+        let tables = 0x3_f000_0000;
+        let window = Window::new(tables, bytes).unwrap();
+        assert_eq!(window.table_count(), 31);
+        assert_eq!(window.limit(), 16 * GIB - 1);
+        assert!(Window::VA >= Span::VA + 512 * Span::PAGE);
+        assert_eq!(walk_va(Window::VA).unwrap().pde1, 1);
+        assert_eq!(walk_va(window.limit()).unwrap().pde1, 31);
+        assert_eq!(window.pde1(0), Some((8, ((tables >> 12) << 8) | 2)));
+        assert_eq!(
+            window.pde1(30),
+            Some((8 * 31, (((tables + 30 * 0x1000) >> 12) << 8) | 2))
+        );
+        assert_eq!(window.pde1(31), None);
+        // Page 0: video memory 0, valid, aperture 0 (video), atomics off; kind 0.
+        assert_eq!(window.pte(0), Some((tables, 0x81)));
+        let (at, word) = window.pte(257).unwrap();
+        assert_eq!(at, tables + 0x1000 + 16);
+        assert_eq!(((word >> 8) & 0x01ff_ffff) << 12, 257 * Window::PAGE_2M);
+        assert_eq!(word & 0xff, 0x81);
+        let last = bytes / Window::PAGE_2M - 1;
+        let (at, word) = window.pte(last).unwrap();
+        assert_eq!(at, tables + 30 * 0x1000 + 16 * 255);
+        assert_eq!(((word >> 8) & 0x01ff_ffff) << 12, heap - Window::PAGE_2M);
+        assert_eq!(window.pte(last + 1), None);
+        // Each page's PTE sits where the walk of its BAR1 offset looks for it.
+        for page in [0, 1, 255, 256, 511, 512, last] {
+            let at = walk_va(Window::VA + page * Window::PAGE_2M).unwrap();
+            let table = tables + u64::from(at.pde1 - 1) * 0x1000;
+            assert_eq!(window.pte(page).unwrap().0, table + 16 * u64::from(at.pde0));
+        }
+        assert_eq!(window.bar1_offset(0, 4096), Some(Window::VA));
+        assert_eq!(window.bar1_offset(heap - 4096, 4096), Some(16 * GIB - 4096));
+        assert_eq!(window.bar1_offset(heap - 4096, 8192), None);
+        assert_eq!(window.bar1_offset(0, 0), None);
+        assert_eq!(window.bar1_offset(u64::MAX, 2), None);
+    }
+
+    #[test]
+    fn gp100_bar1_peer_window_refuses_what_does_not_fit() {
+        use mmu_v2_pascal::Bar1PeerWindow as Window;
+        const MIB: u64 = 1 << 20;
+        // A 256 MiB BAR1 has no room above 512 MiB.
+        assert_eq!(Window::span(256 * MIB, 8192 * MIB), 0);
+        // A small heap limits the window; partial 2 MiB pages are left out.
+        assert_eq!(Window::span(16384 * MIB, 1000 * MIB + 4096), 1000 * MIB);
+        assert_eq!(Window::span(1024 * MIB + 3 * MIB, 8192 * MIB), 514 * MIB);
+        assert_eq!(Window::span(1 << 40, 1 << 40), Window::MAX_BYTES);
+        assert_eq!(Window::tables_bytes(514 * MIB), 2 * 0x1000);
+        assert!(Window::new(0x1000, 0).is_none());
+        assert!(Window::new(0x1000, MIB).is_none());
+        assert!(Window::new(0x1800, 2 * MIB).is_none());
+        assert!(Window::new(0x1000, Window::MAX_BYTES + 2 * MIB).is_none());
+        assert!(Window::new((1 << 37) - 0x1000, 2 * MIB).is_some());
+        assert!(Window::new(1 << 37, 2 * MIB).is_none());
     }
 
     #[test]
