@@ -202,23 +202,30 @@ pub fn run_kepler_bar1_selftest(
         .unwrap_or(0)
         & NV_PFIFO_INTR_0_MMU_FAULT;
 
-    // Point PRAMIN (0x700000..0x7fffff) at our 64 KiB VRAM window (VID_MEM = target 0).
-    let window_val = ((base >> 16) as u32) & 0x00ff_ffff;
-    if !bar0_wr(NV_PBUS_BAR0_WINDOW, window_val) || bar0_rd(NV_PBUS_BAR0_WINDOW) != Some(window_val)
-    {
-        let _ = bar0_wr(NV_PBUS_BAR0_WINDOW, saved_window);
-        return None;
-    }
-
-    let pramin_off =
-        |phys: u64, byte_off: u32| -> u32 { NV_PRAMIN_BASE + ((phys - base) as u32) + byte_off };
-
     let mut result = KeplerBar1SelfTestResult {
         words_tested: 64,
         mmu_fault_before,
         data_phys,
         ..KeplerBar1SelfTestResult::default()
     };
+
+    // Point PRAMIN (0x700000..0x7fffff) at our 64 KiB VRAM window (VID_MEM = target 0).
+    let window_val = ((base >> 16) as u32) & 0x00ff_ffff;
+    if !bar0_wr(NV_PBUS_BAR0_WINDOW, window_val) || bar0_rd(NV_PBUS_BAR0_WINDOW) != Some(window_val)
+    {
+        result.setup_failed = true;
+        result.mmu_fault_after = match bar0_rd(NV_PFIFO_INTR_0) {
+            Some(v) if bar0_value_valid(v) => v & NV_PFIFO_INTR_0_MMU_FAULT,
+            _ => NV_PFIFO_INTR_0_MMU_FAULT,
+        };
+        let window_restored = bar0_wr(NV_PBUS_BAR0_WINDOW, saved_window)
+            && bar0_rd(NV_PBUS_BAR0_WINDOW) == Some(saved_window);
+        result.restore_failed = !window_restored;
+        return Some(result);
+    }
+
+    let pramin_off =
+        |phys: u64, byte_off: u32| -> u32 { NV_PRAMIN_BASE + ((phys - base) as u32) + byte_off };
 
     let setup_ok = (|| -> bool {
         // Zero instance block (first 0x220 bytes), PDE[0..4], and PTE[0..4].
@@ -1053,30 +1060,46 @@ mod tests {
     fn selftest_aborts_before_pramin_when_bar0_window_setup_write_is_lost() {
         use core::cell::Cell;
 
-        let regs = gk104_regs();
-        let pramin_written = Cell::new(false);
-        let res = run_kepler_bar1_selftest(
-            64u64 << 20,
-            64 * 1024,
-            |r| regs.borrow().get(&r).copied(),
-            |r, v| {
-                if (NV_PRAMIN_BASE..NV_PRAMIN_BASE + 0x10_0000).contains(&r) {
-                    pramin_written.set(true);
-                }
-                if r == NV_PBUS_BAR0_WINDOW && v != 0x0000_00aa {
-                    // Simulate lost setup write: accept write but keep stale window value.
-                    return true;
-                }
-                regs.borrow_mut().insert(r, v);
-                true
-            },
-            |_| Some(0),
-            |_, _| true,
-        );
+        for lose_restore in [false, true] {
+            let regs = gk104_regs();
+            let pramin_written = Cell::new(false);
+            let res = run_kepler_bar1_selftest(
+                64u64 << 20,
+                64 * 1024,
+                |r| regs.borrow().get(&r).copied(),
+                |r, v| {
+                    if (NV_PRAMIN_BASE..NV_PRAMIN_BASE + 0x10_0000).contains(&r) {
+                        pramin_written.set(true);
+                    }
+                    if r == NV_PBUS_BAR0_WINDOW && v != 0x0000_00aa {
+                        // Simulate lost setup write: accept write but leave a different valid value.
+                        if lose_restore {
+                            regs.borrow_mut().insert(r, 0x0000_03e1);
+                        }
+                        return true;
+                    }
+                    if r == NV_PBUS_BAR0_WINDOW && v == 0x0000_00aa && lose_restore {
+                        // Simulate lost restore write: accept write while leaving stale window.
+                        return true;
+                    }
+                    regs.borrow_mut().insert(r, v);
+                    true
+                },
+                |_| Some(0),
+                |_, _| true,
+            )
+            .expect("selftest reports setup and restore status");
 
-        assert!(res.is_none());
-        assert!(!pramin_written.get());
-        assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
+            assert!(res.setup_failed);
+            assert!(!pramin_written.get());
+            assert!(!res.passed());
+            assert_eq!(res.restore_failed, lose_restore);
+            if lose_restore {
+                assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_03e1);
+            } else {
+                assert_eq!(regs.borrow()[&NV_PBUS_BAR0_WINDOW], 0x0000_00aa);
+            }
+        }
     }
 
     #[test]
