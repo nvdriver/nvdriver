@@ -1602,17 +1602,32 @@ pub fn clear_sysfs_entries_for_profiles<B: TuneBackend>(
     Ok(())
 }
 
-/// The discovered cards a `reset --gpu <target>` selects: those `matches_gpu_filter` matches, a card
-/// named by the UUID it reports (`uuid:GPU-...`) while discovery keys it by its DSN, and a card that
-/// reports no DSN whose UUID is recorded by the one DSN-keyed profile the target names (the card
-/// `reconcile` would merge that profile into). Discovery drops UUIDs two present cards share, so a
-/// reported UUID names one card.
+/// The discovered cards a `reset --gpu <target>` selects: those `matches_gpu_filter` matches, and a
+/// card named by the UUID it reports (`uuid:GPU-...`) while discovery keys it by its DSN. Discovery
+/// drops UUIDs two present cards share, so a reported UUID names one card. Only when no present card
+/// matches that way, a card that reports no DSN is selected when its UUID is recorded by the one
+/// DSN-keyed profile the target names (the card `reconcile` would merge that profile into). A
+/// present card that reports the DSN itself wins, so a stale UUID in its profile cannot pull in
+/// another card.
 fn reset_selected_gpus(
     profiles: &BTreeMap<String, GpuProfile>,
     discovered: &[DiscoveredGpu],
     target: &str,
 ) -> Vec<DiscoveredGpu> {
     let canonical = canonicalize_hardware_id(target);
+    let direct: Vec<DiscoveredGpu> = discovered
+        .iter()
+        .filter(|g| {
+            matches_gpu_filter(g, Some(target))
+                || canonical
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("uuid:") && g.matches_recorded_id(id))
+        })
+        .cloned()
+        .collect();
+    if !direct.is_empty() {
+        return direct;
+    }
     let named_dsn_uuids: Vec<&str> = profiles
         .values()
         .filter(|p| p.id.starts_with("dsn:") && matches_profile_filter(p, discovered, Some(target)))
@@ -1622,14 +1637,10 @@ fn reset_selected_gpus(
     discovered
         .iter()
         .filter(|g| {
-            matches_gpu_filter(g, Some(target))
-                || canonical
+            g.dsn.is_none()
+                && g.uuid
                     .as_deref()
-                    .is_some_and(|id| id.starts_with("uuid:") && g.matches_recorded_id(id))
-                || (g.dsn.is_none()
-                    && g.uuid
-                        .as_deref()
-                        .is_some_and(|u| named_dsn_uuids.contains(&u)))
+                    .is_some_and(|u| named_dsn_uuids.contains(&u))
         })
         .cloned()
         .collect()
@@ -3815,6 +3826,38 @@ mod tests {
         let removed = reset_profiles(&mut backend, &mut store, None, Some("dsn:77")).unwrap();
         assert_eq!(removed, 2);
         assert!(store.profiles.is_empty(), "{:?}", store.profiles.keys());
+    }
+
+    #[test]
+    fn reset_of_a_card_by_its_dsn_leaves_another_card_named_by_a_stale_uuid() {
+        // Card A saved dsn:77 with UUID GPU-aaaa, lost its DSN readback and is keyed by that UUID.
+        // Card B now reports DSN 77 (UUID GPU-bbbb); the dsn:77 profile still records GPU-aaaa.
+        let mut backend = MockBackend::with_v100("0000:04:00.0", 0x77, 78, 184);
+        backend.gpus[0].uuid = Some("GPU-bbbb".into());
+        let mut a = backend.gpus[0].clone();
+        a.bdf = "0000:05:00.0".into();
+        a.dsn = None;
+        a.uuid = Some("GPU-aaaa".into());
+        a.id = "uuid:GPU-aaaa".into();
+        a.minor = Some(1);
+        backend.gpus.push(a.clone());
+        let mut store = ProfileStore::new();
+        let mut stale = profile_keyed(&backend.gpus[0], "dsn:0000000000000077", "GPU-aaaa");
+        stale.last_bdf = "0000:04:00.0".into();
+        store.profiles.insert(stale.id.clone(), stale);
+        let mut own = profile_keyed(&a, "uuid:GPU-aaaa", "GPU-aaaa");
+        own.record_bad_gpc(190);
+        store.profiles.insert(own.id.clone(), own);
+
+        for selector in ["0000:04:00.0", "dsn:77"] {
+            let mut store = store.clone();
+            reset_profiles(&mut backend, &mut store, None, Some(selector)).unwrap();
+            assert!(!store.profiles.contains_key("dsn:0000000000000077"));
+            assert_eq!(
+                store.profiles["uuid:GPU-aaaa"].gpc_min_bad_ndiv, 190,
+                "{selector}: card A keeps its profile"
+            );
+        }
     }
 
     #[test]
