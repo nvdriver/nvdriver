@@ -174,6 +174,17 @@ fn same(a: &[u32; 3], b: &[u32; 3]) -> bool {
     true
 }
 
+/// What a restore that did not finish needs to finish later: the VBIOS's words, the word each
+/// request held at its last readback, and a write whose readback did not confirm it (0: none; a
+/// request word always has the fixed-mode bits, so it is never 0). Kept by the caller past the
+/// controller, so that a later start restores the clocks before it reads them as boot clocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retained {
+    pub boot: [u32; 3],
+    pub held: [u32; 3],
+    pub attempted: [u32; 3],
+}
+
 impl OpenLoop {
     /// Reads what the VBIOS left and refuses any other state. Writes nothing.
     pub fn find<I: RegisterIo>(io: &mut I) -> Result<Self, Error> {
@@ -219,6 +230,41 @@ impl OpenLoop {
             idle: u32::MAX,
             halted: false,
             clean: true,
+        })
+    }
+
+    /// The state a later [`resume`](Self::resume) needs, while [`restored`](Self::restored) is
+    /// false.
+    pub fn retained(&self) -> Retained {
+        Retained {
+            boot: self.boot,
+            held: self.held,
+            attempted: self.attempted.map(|word| word.unwrap_or(0)),
+        }
+    }
+
+    /// A halted controller that only finishes the restore of `retained`, with its ownership of
+    /// words: [`stop`](Self::stop) puts back the VBIOS's words where this driver's are, and leaves
+    /// any other word. Reads the chip and the rail, writes nothing.
+    pub fn resume<I: RegisterIo>(io: &mut I, retained: Retained) -> Result<Self, Error> {
+        let chip = io.read32(BOOT_0)?;
+        if unreadable(chip) || chip >> 20 != GP104 {
+            return Err(Error::Chip(chip));
+        }
+        let mut rail = [0; 4];
+        for (word, &register) in rail.iter_mut().zip(&RAIL) {
+            *word = io.read32(register)?;
+        }
+        Ok(Self {
+            boot: retained.boot,
+            floor: ndiv(retained.boot[0]),
+            rail,
+            held: retained.held,
+            attempted: retained.attempted.map(|word| (word != 0).then_some(word)),
+            hot: true,
+            idle: u32::MAX,
+            halted: true,
+            clean: false,
         })
     }
 

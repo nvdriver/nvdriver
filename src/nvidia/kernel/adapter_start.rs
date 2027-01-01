@@ -3751,14 +3751,44 @@ impl P4Clock {
     }
 
     /// The controller of a Tesla P4 whose clocks and rail are as the VBIOS leaves them, or none.
-    /// Without the parameter nothing is read.
+    /// Finishes a restore kept from an earlier stop first. Without the parameter or the PMU
+    /// `session`, no controller starts and nothing else is read.
     #[inline(never)]
-    fn start(lease: &GpuLease) -> Option<Self> {
+    fn start(lease: &GpuLease, session: bool) -> Option<Self> {
         use nv_rs_core::gpu::gp104_open_loop::{self as open_loop, OpenLoop};
-        if Self::wanted() == 0 {
+        let pci = lease.pci_token();
+        // A restore that an earlier runtime stop could not finish is finished first, whatever the
+        // parameter is now; until it is, no controller starts.
+        if let Some(retained) = lease.p4_clock_retained() {
+            // SAFETY: as below.
+            let mut guard = unsafe { lease.lock_register_io() }.ok()?;
+            // SAFETY: a busy wait of the settle time, with no lock but the register guard held.
+            let finished = OpenLoop::resume(&mut guard, retained)
+                .and_then(|mut clock| clock.stop(&mut guard, |us| unsafe { nv_rs_os_busy_us(us) }));
+            match finished {
+                Ok(()) => {
+                    lease.retain_p4_clock(None);
+                    Self::log(
+                        pci,
+                        c"p4_gpc_ndiv: finished the earlier restore, the VBIOS clocks are back",
+                        0,
+                        0,
+                        false,
+                    );
+                }
+                Err(error) => {
+                    Self::log_error(
+                        pci,
+                        c"p4_gpc_ndiv: the earlier restore is still not finished,",
+                        error,
+                    );
+                    return None;
+                }
+            }
+        }
+        if !session || Self::wanted() == 0 {
             return None;
         }
-        let pci = lease.pci_token();
         // SAFETY: the runtime worker holds the lease for the whole park session; BAR0 stays mapped
         // until the guard drops.
         let mut guard = unsafe { lease.lock_register_io() }.ok()?;
@@ -3878,11 +3908,9 @@ impl P4Clock {
     /// Puts the VBIOS's words back, up to [`Self::STOP_TRIES`] times 1 ms apart. An error is logged
     /// and returned as an errno.
     ///
-    /// A restore that still fails leaves a raised word behind, and the next start refuses it
-    /// (`not started` with the register and word). Its writes fail only while BAR0 does not take
-    /// writes (a lost bus or a PRI fault), and the reset that brings such a card back (FLR at the
-    /// next bind, a VFIO reset, a power cycle) puts the VBIOS clocks back. The chip's own
-    /// thermal slowdown does not depend on this driver.
+    /// A restore that still fails is kept with the GPU (`retain_p4_clock`), with the words this
+    /// driver owns, and the next runtime start finishes it before anything else. A word of
+    /// somebody else is never written.
     #[inline(never)]
     fn stop(mut self, lease: &GpuLease) -> Result<(), i32> {
         let pci = lease.pci_token();
@@ -3915,6 +3943,8 @@ impl P4Clock {
                 Err(error) => last = Some(error),
             }
         }
+        // Kept with the GPU, so that the next runtime start finishes it (`start`).
+        lease.retain_p4_clock(Some(self.clock.retained()));
         match last {
             Some(error) => {
                 Self::log_error(pci, c"p4_gpc_ndiv: the VBIOS clocks are NOT back,", error)
@@ -3928,6 +3958,57 @@ impl P4Clock {
             ),
         }
         Err(-5)
+    }
+}
+
+/// The [`P4Clock`] of a runtime session, on the heap: `boot_maxwell_pascal_pre_gsp_inner` holds
+/// only this vector header, so its stack frame stays under the module gate's 1,024 bytes.
+#[cfg(not(nv_rs_edu_guest))]
+struct P4ClockSlot(crate::kernel_vec::AutoKernelVec<P4Clock>);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl P4ClockSlot {
+    /// [`P4Clock::start`] on a GP104; empty on any other chip. If the controller cannot be kept
+    /// on the heap it is dropped before it wrote anything, and the clocks stay the VBIOS's.
+    #[inline(never)]
+    fn start(
+        lease: &GpuLease,
+        chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+        session: bool,
+    ) -> Self {
+        let mut slot = Self(crate::kernel_vec::AutoKernelVec(
+            crate::kernel_vec::KernelVec::new(),
+        ));
+        if chip != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+            return slot;
+        }
+        if let Some(clock) = P4Clock::start(lease, session) {
+            if slot.0 .0.push(clock).is_none() {
+                P4Clock::log(
+                    lease.pci_token(),
+                    c"p4_gpc_ndiv: not started, no memory for the controller",
+                    0,
+                    0,
+                    false,
+                );
+            }
+        }
+        slot
+    }
+
+    #[inline(never)]
+    fn tick(&mut self, lease: &GpuLease) {
+        if let Some(clock) = self.0 .0.iter_mut().next() {
+            clock.tick(lease);
+        }
+    }
+
+    #[inline(never)]
+    fn stop(&mut self, lease: &GpuLease) -> Result<(), i32> {
+        match self.0 .0.pop_owned() {
+            Some(clock) => clock.stop(lease),
+            None => Ok(()),
+        }
     }
 }
 
@@ -4991,14 +5072,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 };
                 #[cfg(nv_rs_edu_guest)]
                 let gm107_gddr5_err: Option<i32> = None;
-                // Only a GP104 with its PMU session started: the session's start leaves PGRAPH
-                // running, which the load signal reads.
+                // The controller starts only with the GP104 PMU session up (its start leaves
+                // PGRAPH running, which the load signal reads); an earlier unfinished restore is
+                // finished either way.
                 #[cfg(not(nv_rs_edu_guest))]
-                let mut p4_clock = if profile.id == ChipId::Gp104 && pmu_i2c.is_some() {
-                    P4Clock::start(lease)
-                } else {
-                    None
-                };
+                let mut p4_clock = P4ClockSlot::start(lease, profile.id, pmu_i2c.is_some());
                 if let Some(err) = gm107_elcg_err.or(gm107_cg_err).or(gm107_gddr5_err) {
                     park_err = Some(err);
                 } else {
@@ -5046,9 +5124,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     crate::gp102_events::recheck_parked_stall(pci);
                                 }
                                 #[cfg(not(nv_rs_edu_guest))]
-                                if let Some(clock) = p4_clock.as_mut() {
-                                    clock.tick(lease);
-                                }
+                                p4_clock.tick(lease);
                             }
                             3 => nv_rs_runtime_hshub_complete(pci, -95),
                             rc => {
@@ -5062,10 +5138,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 // The clocks go back to the VBIOS's before the PMU session stops.
                 #[cfg(not(nv_rs_edu_guest))]
-                if let Some(clock) = p4_clock.take() {
-                    if let Err(err) = clock.stop(lease) {
-                        park_err = park_err.or(Some(err));
-                    }
+                if let Err(err) = p4_clock.stop(lease) {
+                    park_err = park_err.or(Some(err));
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some(meter) = &ba_power {

@@ -491,7 +491,8 @@ fn a_descent_never_raises_a_follower_that_sits_at_its_boot_word() {
     let mut card = Card::new();
     let mut clocks = OpenLoop::find(&mut card).unwrap();
     // The core clock is raised and the followers are at their VBIOS words.
-    card.words.insert(GPC, (GPC_BOOT & !NDIV) | (u32::from(MAX_NDIV) << 4));
+    card.words
+        .insert(GPC, (GPC_BOOT & !NDIV) | (u32::from(MAX_NDIV) << 4));
     clocks.held[0] = card.words[&GPC];
     card.writes.clear();
     clocks.stop(&mut card, nap).unwrap();
@@ -598,7 +599,10 @@ fn a_retry_after_ignored_restore_writes_never_raises_a_clock() {
     assert!(!card.writes.is_empty());
     for &(request, word) in &card.writes {
         let index = REQUESTS.iter().position(|&r| r == request).unwrap();
-        assert!(ndiv(word) <= seen[index], "{request:#x} raised to {word:#x}");
+        assert!(
+            ndiv(word) <= seen[index],
+            "{request:#x} raised to {word:#x}"
+        );
         seen[index] = ndiv(word);
     }
 }
@@ -673,8 +677,71 @@ fn a_core_that_boots_at_ndiv_35_is_raised_and_put_back_to_35() {
     let mut seen = [80, 77, 72];
     for &(request, word) in &card.writes {
         let index = REQUESTS.iter().position(|&r| r == request).unwrap();
-        assert!(ndiv(word) <= seen[index], "{request:#x} raised to {word:#x}");
+        assert!(
+            ndiv(word) <= seen[index],
+            "{request:#x} raised to {word:#x}"
+        );
         seen[index] = ndiv(word);
     }
+    assert!(clocks.restored());
+}
+
+#[test]
+fn a_restore_that_fails_every_stop_is_finished_by_a_later_resume() {
+    let mut card = Card::new();
+    let mut clocks = raised(&mut card, 80);
+    card.stuck = Some(GPC);
+    for _ in 0..5 {
+        assert!(clocks.stop(&mut card, nap).is_err());
+    }
+    assert!(!clocks.restored());
+    assert_eq!(card.multipliers(), [80, 36, 36]);
+    let retained = clocks.retained();
+    assert_eq!(retained.boot, [GPC_BOOT, XBAR_BOOT, SYS_BOOT]);
+    // The worker and its controller are gone (only `retained` is kept). The fault clears, and
+    // somebody else writes XBAR.
+    card.stuck = None;
+    card.words.insert(XBAR, 0x0020_064c);
+    card.writes.clear();
+    // A fresh start would refuse the raised core.
+    assert_eq!(
+        OpenLoop::find(&mut card),
+        Err(Error::Request(GPC, card.words[&GPC]))
+    );
+    let mut clocks = OpenLoop::resume(&mut card, retained).unwrap();
+    // (The old controller is shadowed here: nothing of it is used after `retained`.)
+    assert!(clocks.halted());
+    assert_eq!(
+        clocks.stop(&mut card, nap),
+        Err(Error::Request(XBAR, 0x0020_064c))
+    );
+    assert_eq!(card.words[&GPC], GPC_BOOT);
+    assert_eq!(card.words[&XBAR], 0x0020_064c);
+    assert!(!card.writes.iter().any(|&(r, _)| r == XBAR));
+    // Nothing raises a resumed controller.
+    assert_eq!(clocks.settle(&mut card, load(80), nap).ok(), None);
+    assert_eq!(card.multipliers()[0], BOOT_NDIV);
+    card.words.insert(XBAR, XBAR_BOOT);
+    clocks.stop(&mut card, nap).unwrap();
+    assert!(clocks.restored());
+    assert!(card.at_boot());
+}
+
+#[test]
+fn a_resume_keeps_the_floor_of_a_core_that_booted_at_ndiv_35() {
+    let mut card = Card::new();
+    let gpc_35 = GPC_BOOT & !NDIV | u32::from(BOOT_NDIV_LOW) << 4;
+    card.words.insert(GPC, gpc_35);
+    let mut clocks = raised(&mut card, 80);
+    card.stuck = Some(GPC);
+    assert!(clocks.stop(&mut card, nap).is_err());
+    let retained = clocks.retained();
+    card.stuck = None;
+    let mut clocks = OpenLoop::resume(&mut card, retained).unwrap();
+    clocks.stop(&mut card, nap).unwrap();
+    assert_eq!(card.words[&GPC], gpc_35);
+    assert_eq!(card.words[&XBAR], XBAR_BOOT);
+    assert_eq!(card.words[&SYS], SYS_BOOT);
+    // Every write on the way back lowered a clock or kept it.
     assert!(clocks.restored());
 }
