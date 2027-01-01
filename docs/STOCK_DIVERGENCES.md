@@ -3276,7 +3276,7 @@ Existing entries keep their original numbers.
     `rtd3_idle_vram_mb` (1024, stock's cap for GCOFF) in use the GPU stays awake, where stock uses GC6.
   - Any ioctl between two looks counts as use. In stock only one that runs during the look does, so there a program that
     polls NVML lets the GPU sleep and wakes it each time; here it keeps it awake.
-  - It stays awake while a program has a GPU VA space in UVM (CUDA), video memory is exported as a dma-buf, a head is
+  - It stays awake while a program has a GPU VA space in UVM (CUDA), video memory of any GPU is exported as a dma-buf, a head is
     lit, a KMS buffer has a BAR1 address, or something other than an open holds a runtime PM reference (`power/control`
     set to `on`). `power` names what blocked it at the last look.
   - Every ioctl wakes every armed GPU that is open, also one that is for another GPU, and fails with `EIO` while one of them does not
@@ -3284,6 +3284,7 @@ Existing entries keep their original numbers.
   - Each wake-up boots GSP-RM again and queues the free client heap to be zeroed (`zero_heap_after_sleep`), as after a
     system sleep. The first `nvidia-smi` after a sleep took about 2.5 s on an RTX PRO 4000 Blackwell
     Laptop, 2 s of it GSP-RM's boot. Stock's GCOFF also loses the memory; its time is not measured.
+  - One GPU sleeps at a time: there is one place for a saved state. `power` of the others says `another GPU asleep`.
   - In a sleep no monitor is detected by the GPU. An ACPI display notification (`0x80`, `0x81`) wakes it, and after each
     wake-up DRM looks at the connectors again.
 - **Why**: a runtime suspend without a client forgets that the client heap is zeroed, so each resume zeroes all of it

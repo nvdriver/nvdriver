@@ -256,10 +256,15 @@ int main(void)
     assert(nv_rs_idle_status(7, &status) && status.blockers == NV_RS_IDLE_BLOCK_UNSUPPORTED); /* until it is known */
 
     /* the second unused look puts it to sleep, and a call wakes it */
-    assert(!nv_rs_idle_may_pause(7));
+    /* until a look knows that it can sleep, a mapping gets its pages at once, and its reference stops an attempt */
+    assert(nv_rs_idle_map_begin(8, &taken) && !taken);
+    assert(nv_rs_idle_map_begin(7, &taken) && taken == 1 && gpu.dev.usage == 3);
+    look(4);
+    assert(nv_rs_idle_status(7, &status) && status.blockers == NV_RS_IDLE_BLOCK_PM_HELD);
+    nv_rs_idle_put_all(taken);
     look(1);
     awake_with(2);
-    assert(nv_rs_idle_may_pause(7));
+    assert(!nv_rs_idle_map_begin(7, &taken) && !taken);
     look(1);
     asleep_now();
     assert(nv_rs_idle_status(7, &status) && status.asleep && status.sleeps == 1);
@@ -386,10 +391,19 @@ int main(void)
     resume(&gpu.dev);
     run(&g->resumed);
     assert(!gpu.dev.suspended && !polling && !pci.pm_lent && !nv_rs_idle_is_sleep(&gpu));
-    lost = false;
-    nv_rs_idle_resumed(&gpu, true);
+    lost = false; /* the restart has taken it down and boots it: still not usable */
+    assert(nv_rs_idle_enter(&taken) == -EIO && nv_rs_idle_enter_gpu(7, &taken) == -EIO && gpu.dev.usage == 1);
+    nv_rs_idle_restarted(&gpu, false); /* it failed: an open may try again, and the KMS module still waits */
+    assert(!g->resumed.queued && nv_rs_idle_enter(&taken) == 0);
+    nv_rs_idle_put_all(taken);
+    blockers = NV_RS_IDLE_BLOCK_UNSUPPORTED;
+    look(1);
+    assert(!g->resumed.queued && !polling);
+    blockers = 0; /* an open started it */
+    look(1);
+    assert(g->resumed.queued);
     awake_with(1);
-    nv_rs_idle_resumed(&gpu, true); /* another restart owes nothing */
+    nv_rs_idle_restarted(&gpu, true); /* another restart owes nothing */
     assert(!g->resumed.queued);
 
     /* a suspend that fails gives everything back; one whose channels stay off restarts the GPU */
@@ -401,7 +415,8 @@ int main(void)
     look(3);
     assert(restarts && !gpu.dev.suspended && gpu.dev.usage == 1 && !pci.pm_lent && !polling);
     end_ok = true; paused = false;
-    nv_rs_idle_resumed(&gpu, true);
+    assert(nv_rs_idle_enter(&taken) == -EIO);
+    nv_rs_idle_restarted(&gpu, true);
     awake_with(1);
     suspend_result = 0;
 

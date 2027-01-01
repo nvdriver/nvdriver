@@ -23,6 +23,7 @@ struct nv_rs_gpu_owner;
 #define NV_RS_IDLE_BLOCK_VRAM (1u << 5)
 #define NV_RS_IDLE_BLOCK_ENGINE (1u << 6)
 #define NV_RS_IDLE_BLOCK_PM_HELD (1u << 7)
+#define NV_RS_IDLE_BLOCK_ANOTHER_SLEEPS (1u << 8)
 
 struct nv_rs_idle_status {
     bool asleep;
@@ -38,7 +39,7 @@ int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_
 void nv_rs_idle_disarm(struct pci_dev *pdev);
 bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out); /* false: not armed */
 bool nv_rs_idle_armed(u32 gpu_id);
-bool nv_rs_idle_may_pause(u32 gpu_id); /* so that a new mapping has to come with the faults */
+bool nv_rs_idle_map_begin(u32 gpu_id, u32 *taken); /* false: no page before the first fault; put `taken` after the mmap() */
 
 /* Wakes every armed GPU and keeps it awake until the put, because a call may reach any of them. Returns what to pass to
  * the put. May sleep; no lock of the driver may be held. */
@@ -64,6 +65,7 @@ bool nv_rs_idle_was_taken(struct pci_dev *pdev);
 void nv_rs_idle_entered(struct pci_dev *pdev); /* the GPU is saved and off */
 /* The GPU has power again. `back`: with its state, or restarted without it; else a restart calls this again. */
 void nv_rs_idle_resumed(struct pci_dev *pdev, bool back);
+void nv_rs_idle_restarted(struct pci_dev *pdev, bool back); /* a restart was tried; `back`: it runs */
 unsigned int nv_rs_idle_wake_failed(struct pci_dev *pdev); /* how often in a row, with this one */
 
 /* In pci_driver.c: tears down and restarts a GPU whose programs cannot go on, from a worker. */
@@ -73,7 +75,7 @@ static inline int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
 static inline void nv_rs_idle_disarm(struct pci_dev *pdev) { (void)pdev; }
 static inline bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out) { (void)gpu_id; (void)out; return false; }
 static inline bool nv_rs_idle_armed(u32 gpu_id) { (void)gpu_id; return false; }
-static inline bool nv_rs_idle_may_pause(u32 gpu_id) { (void)gpu_id; return false; }
+static inline bool nv_rs_idle_map_begin(u32 gpu_id, u32 *taken) { (void)gpu_id; *taken = 0; return true; }
 static inline u32 nv_rs_idle_get_all(void) { return 0; }
 static inline int nv_rs_idle_enter(u32 *taken) { *taken = 0; return 0; }
 static inline int nv_rs_idle_enter_gpu(u32 gpu_id, u32 *taken) { (void)gpu_id; *taken = 0; return 0; }
@@ -82,6 +84,6 @@ static inline u32 nv_rs_idle_get(u32 gpu_id) { (void)gpu_id; return 0; }
 static inline void nv_rs_idle_fault(u32 gpu_id) { (void)gpu_id; }
 static inline void nv_rs_idle_register_kms_blockers(u32 (*fn)(u32 gpu_id)) { (void)fn; }
 static inline void nv_rs_idle_system_sleep(bool begin) { (void)begin; }
-static inline void nv_rs_idle_resumed(struct pci_dev *pdev, bool back) { (void)pdev; (void)back; }
+static inline void nv_rs_idle_restarted(struct pci_dev *pdev, bool back) { (void)pdev; (void)back; }
 #endif
 #endif

@@ -7594,6 +7594,7 @@ pub extern "C" fn nv_rs_ga10x_idle_blockers(gpu_id: u32, vram_limit: u64) -> u32
     let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     match get(gpu_id) {
         Some(g) if g.user_channels_off => idle_blocker::UNSUPPORTED,
+        Some(_) if crate::ga10x_scrub::sleep_copy::another_sleeps(gpu_id) => idle_blocker::ANOTHER_SLEEPS,
         Some(g) if g.gr0_busy(&mut 0) => idle_blocker::ENGINE,
         Some(g) => match crate::ga10x_scrub::sleep_copy::used_bytes(g) {
             Some(used) if vram_limit != 0 && used <= vram_limit => 0,

@@ -151,6 +151,8 @@ pub mod idle_blocker {
     pub const ENGINE: u32 = 1 << 6;
     /// Something other than an open keeps the GPU from runtime suspend, such as `on` in its `power/control`.
     pub const PM_HELD: u32 = 1 << 7;
+    /// Another GPU is in such a sleep or a system sleep: the saved state of one GPU is kept at a time.
+    pub const ANOTHER_SLEEPS: u32 = 1 << 8;
 }
 
 /// One look at a GPU that programs hold open.

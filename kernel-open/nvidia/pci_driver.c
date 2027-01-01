@@ -1416,7 +1416,7 @@ static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
                                                         : !nv_rs_pm_restart_blocked(dev, owner, false))
             *(bool *)blocked = true;
         else
-            nv_rs_idle_resumed(pdev, true); /* if it was an idle sleep that it did not come back from */
+            nv_rs_idle_restarted(pdev, !nv_rs_gpu_pm_has_resume_failed(nv_rs_gpu_owner_state(owner)));
         nv_rs_gate_open(dev);
     }
     device_unlock(dev);

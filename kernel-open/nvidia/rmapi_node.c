@@ -2132,7 +2132,8 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
 static void nv_rs_idle_print(struct seq_file *m, const struct nv_rs_idle_status *idle)
 {
     static const char *const names[] = { "CUDA program", "dma-buf export", "display", "mapped KMS buffer",
-                                         "not supported", "video memory in use", "GPU busy", "runtime PM held" };
+                                         "not supported", "video memory in use", "GPU busy", "runtime PM held",
+                                         "another GPU asleep" };
     unsigned int i;
 
     seq_printf(m, "Idle Sleeps:                %llu\n", (unsigned long long)idle->sleeps);
@@ -16607,6 +16608,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         struct pci_dev *pdev = NULL;
         struct device *plat_dev = NULL;
         unsigned long flags;
+        u32 awake;
         int rc;
         if (!size || size > mapping.io_bytes) {
 
@@ -16647,10 +16649,9 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             put_device(plat_dev);
             return rc;
         }
-        /* A pause finds the pages of a mapping only once mmap() has returned. An idle sleep can come at any time, so
-         * with it every page comes with a fault, which looks for a pause under the lock. */
-        if (READ_ONCE(nv_rs_rmapi_io_paused[context->gpu]) ||
-            nv_rs_idle_may_pause(READ_ONCE(nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id))) {
+        /* A pause finds the pages of a mapping only once mmap() has returned, and an idle sleep can come at any time. */
+        if (!nv_rs_idle_map_begin(READ_ONCE(nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id), &awake) ||
+            READ_ONCE(nv_rs_rmapi_io_paused[context->gpu])) {
             rc = 0; /* the pages come with the faults */
         } else if (mapping.alloc_ptr) {
             const struct nv_rs_io_scatter *sc = (const struct nv_rs_io_scatter *)mapping.alloc_ptr;
@@ -16675,6 +16676,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         }
         if (!rc)
             nv_rs_rmapi_io_track(context, vma, mapping.io_bytes);
+        nv_rs_idle_put_all(awake);
         if (pci)
             nv_rs_pci_put(pci);
         if (pdev)

@@ -49,6 +49,7 @@ struct nv_rs_idle_gpu {
     u32 gpu_id;
     bool stopping;
     unsigned int failed;  /* wake-ups in a row that did not power the GPU on */
+    bool restarting;      /* it lost its state and waits for the restart: no call may take it for usable meanwhile */
     bool notify;          /* the KMS module waits for the GPU, which a restart has to bring back first */
     bool entered;         /* the suspend saved it and turned it off, whatever became of it since */
     bool sleeping;        /* from before the references are lent until the GPU is back */
@@ -113,7 +114,8 @@ static bool nv_rs_idle_undo(struct nv_rs_idle_gpu *g)
     nv_rs_ga10x_sleep_reserve(g->gpu_id, false);
     if (!nv_rs_ga10x_sleep_end(g->gpu_id)) {
         dev_err(&g->pdev->dev, "idle sleep: the programs' channels did not come back; the GPU is restarted without them\n");
-        WRITE_ONCE(g->notify, true); /* first: the restart may be done at once */
+        WRITE_ONCE(g->notify, true); /* both first: the restart may be done at once */
+        WRITE_ONCE(g->restarting, true);
         nv_rs_pm_restart_soon();
         return false;
     }
@@ -177,6 +179,8 @@ static void nv_rs_idle_look_fn(struct work_struct *work)
 
         WRITE_ONCE(g->used, activity != g->policy[0]);
         WRITE_ONCE(g->blockers, nv_rs_idle_look_blockers(g));
+        if (READ_ONCE(g->notify) && !READ_ONCE(g->restarting) && !(g->blockers & NV_RS_IDLE_BLOCK_UNSUPPORTED))
+            nv_rs_idle_resumed(g->pdev, true); /* after a restart that failed, an open started it */
         if (nv_rs_idle_observe(g->policy, activity, g->blockers))
             nv_rs_idle_try(g, activity);
         pm_runtime_put_noidle(&g->pdev->dev);
@@ -234,10 +238,24 @@ void nv_rs_idle_resumed(struct pci_dev *pdev, bool back)
         WRITE_ONCE(g->notify, true);
         WRITE_ONCE(g->sleeping, false);
     }
+    if (!back)
+        WRITE_ONCE(g->restarting, true);
     if (back && READ_ONCE(g->notify)) {
         WRITE_ONCE(g->notify, false);
         queue_work(system_freezable_wq, &g->resumed);
     }
+}
+
+/* A failed restart leaves the GPU to the next open, which tries to start it, so calls go on. The KMS module hears of the
+ * GPU when a look finds it running. */
+void nv_rs_idle_restarted(struct pci_dev *pdev, bool back)
+{
+    struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);
+
+    if (!g)
+        return;
+    nv_rs_idle_resumed(pdev, back);
+    WRITE_ONCE(g->restarting, false);
 }
 
 unsigned int nv_rs_idle_wake_failed(struct pci_dev *pdev)
@@ -332,7 +350,7 @@ static u32 nv_rs_idle_take(u32 gpu_id, bool all, bool *missed)
             *missed |= error != -ENODEV;
             continue;
         }
-        if (nv_rs_ga10x_not_back(g->gpu_id)) /* it has power but lost its state: a release still needs the power */
+        if (nv_rs_ga10x_not_back(g->gpu_id) || READ_ONCE(g->restarting)) /* it has power but lost its state: a release still needs the power */
             *missed = true;
         /* After the reference: a look for blockers that counts this take also sees the reference, or what it left. */
         atomic64_inc_return(&g->takes);
@@ -482,14 +500,34 @@ bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out)
     return armed;
 }
 
-/* Until a look has found that the GPU supports the sleep, a page that mmap() puts in is safe: the first pause comes two
- * looks later and finds it. */
-bool nv_rs_idle_may_pause(u32 gpu_id)
+/* For mmap(), under the mmap lock, so this neither sleeps nor wakes the GPU. A pause does not find a mapping before its
+ * mmap() has returned, so on a GPU that may sleep the pages come with the faults. Else the reference keeps an attempt from
+ * starting, or ends one that runs, until the mapping is there. */
+bool nv_rs_idle_map_begin(u32 gpu_id, u32 *taken)
 {
-    struct nv_rs_idle_status status;
+    unsigned long flags;
+    unsigned int i;
+    bool now = true;
 
-    return atomic_read(&nv_rs_idle_count) && nv_rs_idle_status(gpu_id, &status) &&
-           !(status.blockers & NV_RS_IDLE_BLOCK_UNSUPPORTED);
+    *taken = 0;
+    if (!atomic_read(&nv_rs_idle_count))
+        return true;
+    spin_lock_irqsave(&nv_rs_idle_lock, flags);
+    for (i = 0; i < NV_RS_IDLE_GPUS; i++) {
+        struct nv_rs_idle_gpu *g = &nv_rs_idle_gpus[i];
+
+        if (!g->pdev || g->stopping || g->gpu_id != gpu_id)
+            continue;
+        now = (READ_ONCE(g->blockers) & NV_RS_IDLE_BLOCK_UNSUPPORTED) &&
+              nv_rs_pci_dev_power_get_if_active(g->pdev) > 0;
+        if (now) {
+            atomic64_inc_return(&g->takes);
+            atomic_inc(&g->users);
+            *taken = 1u << i;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_idle_lock, flags);
+    return now;
 }
 
 bool nv_rs_idle_armed(u32 gpu_id)
