@@ -7348,7 +7348,7 @@ Existing entries keep their original numbers.
 - **Why:** The P4's P0 level starts at its P8 graphics clock (GPC2CLK 911..3062 MHz in P0, 911 MHz in P8, `0x2080a0a7`
   [O]), so the earlier cutoff (GPC below 936 MHz means P8) called a P4 running P0 at its 885 MHz base clock P8. The
   memory clock is the clock that differs between the two levels.
-- **Stock's likely reason:** Stock knows the level it asked the PMU for, so it has no need to infer it.
+- **Stock's likely reason:** Guess: stock knows the level it asked the PMU for, so it has no need to infer it.
 - **Suspect it when:** `nvidia-smi --query-gpu=pstate` on a P4 differs from what its clocks say (P8 with the memory at
   3003 MHz, or P0 with both clocks at their P8 values), or a P4 shows P0 with its graphics clock between 481 and
   936 MHz and its memory clock at 405 MHz where stock would not run.
@@ -7368,7 +7368,7 @@ Existing entries keep their original numbers.
   Gen3 x16 (`0x1103_0100`) as before.
 - **Why:** The GP104 change came with a P4 hardware check; the other chips keep the path they were validated on. On
   bare metal the two sources hold the same link.
-- **Stock's likely reason:** The mirror needs no OS config access and works the same in a guest.
+- **Stock's likely reason:** Guess: the mirror needs no OS config access and works the same in a guest.
 - **Suspect it when:** `nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current` on a pre-GSP card other
   than GP104 differs from `lspci -vvv` LnkSta read on the host, typically in a VM guest, or shows Gen3 x16 on a link that
   is not.
