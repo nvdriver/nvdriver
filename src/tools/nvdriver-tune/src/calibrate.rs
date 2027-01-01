@@ -2210,6 +2210,9 @@ fn gpc_ladder_for<B: TuneBackend>(backend: &B, gpu: &DiscoveredGpu, pmu_volt: bo
 
 /// [`calibrate_gpus`] that leaves the GPUs whose hardware ID is in `skip` alone (the `watch`
 /// backoff after a calibration without a verdict).
+///
+/// Running cards above their VBIOS HBM2 clock and below or at their rated boost is stock
+/// divergence SD-5491.
 pub fn calibrate_gpus_skipping<B: TuneBackend>(
     backend: &mut B,
     store: &mut ProfileStore,
