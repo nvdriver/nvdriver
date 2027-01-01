@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nvdriver_tune::calibrate::{
-    calibrate_gpus, reconcile_and_apply, reset_profiles, run_watch_loop, LinuxBackend, TuneBackend,
+    calibrate_gpus, discover_gpus_for_store, reconcile_and_apply, reset_profiles, run_watch_loop,
+    LinuxBackend, TuneBackend,
 };
 use nvdriver_tune::gpu::{normalize_bdf, BoardPower};
 use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH};
@@ -79,7 +80,6 @@ fn auto_tune_disabled() -> bool {
 
 fn cmd_status(state_path: &Path) -> ExitCode {
     let backend = LinuxBackend::new(true);
-    let gpus = backend.discover_gpus();
     let store = match ProfileStore::load(state_path) {
         Ok(s) => s,
         Err(e) => {
@@ -90,6 +90,7 @@ fn cmd_status(state_path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let gpus = discover_gpus_for_store(&backend, &store);
     let pmu_volt = backend.v100_pmu_volt_enabled();
     println!(
         "state_file={} v100_pmu_volt={} discovered_gpus={} stored_profiles={}",

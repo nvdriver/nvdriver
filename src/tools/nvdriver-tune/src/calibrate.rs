@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::bench::{self, ProbeOutcome};
 use crate::gpu::{
-    discover_gpus_in, fault_bdf_matches, normalize_bdf, pci_gpu_id_of_bdf,
+    build_gpu_id, discover_gpus_in, fault_bdf_matches, normalize_bdf, pci_gpu_id_of_bdf,
     rated_max_boost_mhz_for_device, read_hwmon_sample, DiscoveredGpu, GpuFamily, HwmonSample,
 };
 use crate::kmsg::{FaultEvent, FaultKind, KmsgTail};
@@ -209,7 +209,6 @@ impl LinuxBackend {
         let mut fault_reason = None;
 
         let mut cached_gpus: Option<Vec<DiscoveredGpu>> = None;
-
         while let Some(mut ev) = iter.next() {
             let confirmed_by_clock = probe.filter(|(gpu, ndiv, settled_mhz)| {
                 multi_gv100
@@ -234,7 +233,7 @@ impl LinuxBackend {
                     domain,
                     multi_gv100,
                     &mut cached_gpus,
-                    || self.discover_gpus(),
+                    || keyed_as_probed(self.discover_gpus(), probe),
                 )
             };
             match attribution {
@@ -279,7 +278,7 @@ impl LinuxBackend {
                         domain,
                         multi_gv100,
                         &mut cached_gpus,
-                        || self.discover_gpus(),
+                        || keyed_as_probed(self.discover_gpus(), probe),
                     ) {
                         ProbeAttribution::Discard => {}
                         ProbeAttribution::Other | ProbeAttribution::ThisGpu => {
@@ -564,6 +563,54 @@ fn restore_target_from_opt(val: Option<u16>) -> RestoreTarget {
     }
 }
 
+/// `gpus` with the probed card as the calibrator keys it (see [`discover_gpus_for_store`]), so
+/// events bound to it during a probe resolve to the same card when they are applied later.
+fn keyed_as_probed(
+    mut gpus: Vec<DiscoveredGpu>,
+    probe: Option<(&DiscoveredGpu, u16, Option<u32>)>,
+) -> Vec<DiscoveredGpu> {
+    if let Some((probed, _, _)) = probe {
+        for g in gpus.iter_mut().filter(|g| g.bdf == probed.bdf) {
+            *g = probed.clone();
+        }
+    }
+    gpus
+}
+
+/// The GPUs present, keyed against the saved profiles. A card whose DSN names a saved profile that
+/// records a different GPU UUID is not that profile's card: the DSN is reused (a constant or
+/// blank-programmed serial on a replaced card). Such a card drops its DSN and is keyed by its UUID,
+/// as [`crate::gpu::drop_colliding_identities`] does when two present cards share a DSN, so it
+/// neither applies nor overwrites the other card's profile. A saved profile without a UUID proves
+/// nothing either way and still matches by DSN.
+pub fn discover_gpus_for_store<B: TuneBackend>(
+    backend: &B,
+    store: &ProfileStore,
+) -> Vec<DiscoveredGpu> {
+    let mut gpus = backend.discover_gpus();
+    key_reused_dsns_by_uuid(&mut gpus, store);
+    gpus
+}
+
+fn key_reused_dsns_by_uuid(gpus: &mut [DiscoveredGpu], store: &ProfileStore) {
+    for g in gpus.iter_mut() {
+        let (Some(dsn), Some(live_uuid)) = (g.dsn, g.uuid.as_deref()) else {
+            continue;
+        };
+        let key = format!("dsn:{dsn:016x}");
+        let saved_uuid = store.profiles.get(&key).and_then(|p| p.uuid.as_deref());
+        if saved_uuid.is_some_and(|saved| saved != live_uuid) {
+            eprintln!(
+                "nvdriver-tune: {} reports {key}, saved for {}, but is {live_uuid}: keyed by its UUID",
+                g.bdf,
+                saved_uuid.unwrap_or_default()
+            );
+            g.dsn = None;
+            g.id = build_gpu_id(None, Some(live_uuid), &g.bdf);
+        }
+    }
+}
+
 /// Reconciles any crash breadcrumbs left from an interrupted probe, retries pending restores,
 /// retires stale BDF map entries when a profiled card moved slots, updates metadata for GPUs
 /// with stable hardware identity, and applies saved per-GPU ceilings without overriding driver
@@ -585,7 +632,7 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
     filter_gpu: Option<&str>,
 ) -> io::Result<RunReport> {
     let mut report = RunReport::default();
-    let gpus = backend.discover_gpus();
+    let gpus = discover_gpus_for_store(backend, store);
     let overrides = backend.manual_overrides();
     let pmu_volt = backend.v100_pmu_volt_enabled();
 
@@ -2398,7 +2445,7 @@ pub fn calibrate_gpus_skipping<B: TuneBackend>(
     skip: &BTreeSet<String>,
 ) -> io::Result<RunReport> {
     let mut report = reconcile_and_apply_filtered(backend, store, state_path, filter_gpu)?;
-    let gpus = backend.discover_gpus();
+    let gpus = discover_gpus_for_store(backend, store);
     let overrides = backend.manual_overrides();
     let pmu_volt = backend.v100_pmu_volt_enabled();
     let multi_gv100 = gpus.iter().filter(|g| g.family == GpuFamily::Gv100).count() > 1;
@@ -2917,7 +2964,7 @@ fn handle_fault_event_detailed_bound<B: TuneBackend>(
     filter_gpu: Option<&str>,
     expected_gpu_id: Option<&str>,
 ) -> io::Result<FaultApplyOutcome> {
-    let gpus = backend.discover_gpus();
+    let gpus = discover_gpus_for_store(backend, store);
     let gpu = match (expected_gpu_id, event.bound_gpu_id.as_deref()) {
         (Some(expected), Some(bound)) => resolve_bound_gpu(&gpus, expected, event.bdf.as_deref())
             .filter(|g| g.matches_recorded_id(bound)),
@@ -3115,7 +3162,7 @@ fn drain_and_stamp_faults<B: TuneBackend>(
     if drained.is_empty() {
         return;
     }
-    let gpus = backend.discover_gpus();
+    let gpus = discover_gpus_for_store(backend, store);
     let boot_id = backend.current_boot_id();
     for event in drained {
         // Only enqueue events that resolve to a stable hardware identity at drain time;
@@ -3935,6 +3982,54 @@ mod tests {
         assert!(
             store.profiles.contains_key("dsn:0000000000000088"),
             "reset of this card leaves the other card's profile"
+        );
+    }
+
+    #[test]
+    fn reused_dsn_with_another_uuid_is_keyed_by_uuid_and_leaves_the_saved_card_alone() {
+        // Card A (DSN 0x77, GPU-aaaa) was calibrated in this slot.
+        let mut backend = MockBackend::with_v100("0000:04:00.0", 0x77, 78, 184);
+        backend.gpus[0].uuid = Some("GPU-aaaa".into());
+        let mut store = ProfileStore::new();
+        calibrate_gpus(&mut backend, &mut store, None, None, false).unwrap();
+        let saved = store.profiles["dsn:0000000000000077"].clone();
+        assert_eq!(saved.status, ProfileStatus::Calibrated);
+        assert_eq!(saved.hbm_ndiv, 78);
+
+        // After a reboot another card, B, sits there and reports the same DSN with its own UUID.
+        backend.maps.clear();
+        backend.gpus[0].uuid = Some("GPU-bbbb".into());
+        backend.max_good_hbm.insert("0000:04:00.0".into(), 74);
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        assert_eq!(
+            backend
+                .maps
+                .get("v100_hbm_ndiv_map")
+                .and_then(|m| m.effective_value("0000:04:00.0")),
+            None,
+            "A's HBM clock is not applied to B"
+        );
+        assert_eq!(store.profiles["dsn:0000000000000077"], saved);
+        assert_eq!(
+            store.profiles["uuid:GPU-bbbb"].status,
+            ProfileStatus::Unprofiled
+        );
+
+        // Calibrating B writes B's own profile and leaves A's as it was.
+        calibrate_gpus(&mut backend, &mut store, None, None, false).unwrap();
+        assert_eq!(store.profiles["dsn:0000000000000077"], saved);
+        let b = &store.profiles["uuid:GPU-bbbb"];
+        assert_eq!(b.status, ProfileStatus::Calibrated);
+        assert_ne!(b.hbm_ndiv, 78);
+
+        // A saved profile without a UUID still matches by DSN.
+        let mut no_uuid = ProfileStore::new();
+        let mut p = saved.clone();
+        p.uuid = None;
+        no_uuid.profiles.insert(p.id.clone(), p);
+        assert_eq!(
+            discover_gpus_for_store(&backend, &no_uuid)[0].id,
+            "dsn:0000000000000077"
         );
     }
 
