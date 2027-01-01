@@ -434,7 +434,7 @@ static const struct kernel_param_ops v100_hbm_ndiv_ops = {
     .get = param_get_uint,
 };
 module_param_cb(v100_hbm_ndiv, &v100_hbm_ndiv_ops, &v100_hbm_ndiv, 0644);
-MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz safe across all silicon bins; opt-in 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 67=905MHz)");
+MODULE_PARM_DESC(v100_hbm_ndiv, "Opt-in GV100/V100 HBM2 PLL NDIV target at 13.5MHz/step (default 0=leave the clock as found, 877.5MHz on a Tesla V100; 65..82, e.g. 82=1107MHz +26%, 78=1053MHz +20%, 67=904.5MHz). Applied at module load; a later sysfs write is applied on the first 1 s tick with no GPU work and no new RM object. Raises need DRAM ECC on, an ECC error steps it down, the factory clock is restored on unload (SD-5492)");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
 
 /* Opt-in compute instruction-level preemption (CILP) on GV100. 0 (default): the
@@ -685,6 +685,15 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
     case 10:
         pr_warn("nvidia_rs: GV100 HBM2 clock: the PMU did not confirm the memory's precharge time; clock not changed, v100_hbm_ndiv=%u ignored until the next bring-up\n",
                 requested_ndiv);
+        break;
+    case 11:
+        /* stock divergence SD-5492: no raise without DRAM ECC */
+        if (requested_ndiv)
+            pr_warn("nvidia_rs: GV100 HBM2 clock: DRAM ECC is off (0x9a050c bit 0); v100_hbm_ndiv=%u not applied at start, raises are refused until a bring-up with ECC on, a lower target is applied when the GPU is idle; left at %u.%u MHz\n",
+                    requested_ndiv, mhz, mhz_tenth);
+        else
+            pr_info("nvidia_rs: GV100 HBM2 clock: left at %u.%u MHz; DRAM ECC is off (0x9a050c bit 0), so v100_hbm_ndiv raises are refused until a bring-up with ECC on\n",
+                    mhz, mhz_tenth);
         break;
     default:
         pr_warn("nvidia_rs: GV100 HBM2 clock: unexpected outcome %u (v100_hbm_ndiv=%u)\n",
