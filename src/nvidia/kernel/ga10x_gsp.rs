@@ -2337,9 +2337,6 @@ impl Ga10xGsp {
         match outcome {
             Ok(fw::ErotGrantOutcome::NoErot | fw::ErotGrantOutcome::AlreadyAllowed) => Ok(()),
             Ok(fw::ErotGrantOutcome::Granted) => {
-                // Touch a non-zero PROM offset to clear any latched zero at 0x30_0000
-                // left by an earlier pre-grant read (#3765).
-                let _ = self.rd(0x30_0004);
                 self.note(b"VBIOS: AD10x eRoT EEPROM grant acquired\0", 0, 0, 0, 0);
                 Ok(())
             }
@@ -2373,6 +2370,11 @@ impl Ga10xGsp {
         unsafe { nv_rs_ga10x_cfg_read32(self.pci, 0x50, &mut c50) };
         if c50 & 1 != 0 {
             unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50 & !1) }; // PROM readable (ROM shadow off)
+        }
+        if self.boot_id.arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Ada) {
+            // Touch a non-zero PROM offset with ROM shadow off to clear any latched zero at
+            // 0x30_0000 left by an earlier pre-grant read (#3765).
+            let _ = self.rd(0x30_0004);
         }
         let copied = self.vbios_copy();
         if c50 & 1 != 0 {
