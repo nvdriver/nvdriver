@@ -1117,8 +1117,10 @@ mod tests {
         assert_eq!(gsp_released(&mut io), Ok(false));
 
         // ReadReply::take fails closed without acknowledging if live cursors read a PRI fault.
-        let mut io = Mock::default();
-        io.emem = vec![0xc000_0000, 0x1510_de7e, 7, 0x14, 0];
+        let mut io = Mock {
+            emem: vec![0xc000_0000, 0x1510_de7e, 7, 0x14, 0],
+            ..Mock::default()
+        };
         io.regs.insert(MSGQ_HEAD, 0);
         io.regs.insert(MSGQ_TAIL, 16);
         let read = poll_reply(&mut io)
