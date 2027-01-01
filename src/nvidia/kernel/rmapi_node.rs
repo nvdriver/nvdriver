@@ -4574,9 +4574,24 @@ pub(crate) unsafe fn lookup_channel(
         } else {
             info.runlist == 0
         };
+        // The 0x20801210 control may have arrived before this first bind: its
+        // compute mode is on the group and is written into the new MAIN image here,
+        // before the group can run. Later lookups return the image and write nothing.
+        let compute_preempt_mode = if node.gpus.props.v100_cilp {
+            node.classes
+                .channels
+                .group(client, info.group)
+                .map_or(0, |group| group.compute_preemption as u32)
+        } else {
+            0
+        };
         let (ctx_vram, ctx_size) = match engine {
             Some(engine) if graphics => {
-                engine.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
+                engine.gr_context_buffer_for_group(
+                    info.group_id,
+                    &node.classes.channels,
+                    compute_preempt_mode,
+                )?
             }
             _ => (0, 0),
         };
@@ -9050,7 +9065,15 @@ mod recovery_tests {
             // The earlier session's stop is not confirmed, so the pool refuses the next one.
             assert!(!deactivate_runtime_gpu(GPU, engines));
             let error = engines
-                .activate_legacy(GPU, core::ptr::null_mut(), profile, 0, 8 << 30, false, None)
+                .activate_legacy(
+                    GPU,
+                    core::ptr::null_mut(),
+                    profile,
+                    0,
+                    nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 8 << 30),
+                    false,
+                    None,
+                )
                 .unwrap_err();
             assert_eq!(
                 LegacyActivationFailure::from_engines(error, engines, GPU),
@@ -9840,23 +9863,10 @@ unsafe fn apply_nvlink_and_ce_on_activation(node: &mut Node, gpu_id: u32, nvlink
                     for (i, link) in links.iter().enumerate() {
                         f.nvlink_links[i] = *link;
                     }
-                    // Restrict dynamic PCE2LCE register refreshes to Volta (GV100, arch 0x140)
-                    // so legacy GPUs (such as P100 PCIe) retain their board-specific CE maps.
-                    if f.arch()[0] == 0x140 {
-                        if let Some((mapping, words)) = ce_words.and_then(|words| {
-                            nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
-                                f.arch(),
-                                &words,
-                            )
-                            .map(|mapping| (mapping, words))
-                        }) {
-                            f.publish_ce(mapping, &words);
-                        } else {
-                            // Post-switch snapshot failed: invalidate any stale pre-switch mapping
-                            // and block topology-dependent CE queries / copy-class admission until
-                            // a subsequent on-demand refresh publishes a verified mapping.
-                            f.ce = nv_rs_core::rmapi::gpu::CeState::Invalidated;
-                        }
+                    // Only GV100 changes the board CE map when training NVLink.
+                    if f.is_gv100() && !node.gpus.try_refresh_ce_map(gid, ce_words.as_ref()) {
+                        // Block CE queries and copy-class admission until a verified refresh.
+                        node.gpus.invalidate_ce_for_gpu(gid);
                     }
                 }
             });
@@ -13607,6 +13617,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             main_ctx_size,
             window,
             vram_probed,
+            !defer_irq_arm,
             graphics.as_ref(),
         ) {
             return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
@@ -13614,8 +13625,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let pes_masks = engines
             .by_gpu_mut(gpu_id)
             .and_then(|engine| engine.gp100_pes_masks());
-        let (_legacy_cursor, legacy_floor, legacy_video_last) =
-            nv_rs_core::mmu::vram::legacy_vram_window(profile.id, total_vram);
+        let (_legacy_cursor, legacy_floor, legacy_video_last) = window;
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
         let (legacy_video_last, legacy_pma_base, legacy_pma_limit) =
             nv_rs_core::mmu::vram::uvm_pma_layout(
@@ -17081,6 +17091,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
     }
 }
 
+/// Services pending PFIFO/PGRAPH interrupts on `gpu_id` under the RM API node lock, without
+/// the IRQ quiesce of `nv_rs_rmapi_service_interrupts_for_gpu`: the GP100 IRQ thread already
+/// owns the stall service (`gp100_events.rs`) and only needs the engine-side service.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
+    let mut faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
+    let (outcome, runtime_gen) = {
+        // SAFETY: the caller holds `nv_rs_rmapi_lock`, which serializes `LIVE_ENGINES`; the borrow ends here.
+        let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+        let outcome = engines.service_interrupts_for_gpu_outcome(gpu_id, &mut faults);
+        (outcome, engines.by_gpu(gpu_id).map_or(0, |engine| engine.runtime_gen))
+    };
+    // SAFETY: no engine is borrowed any more, and the lock is still held.
+    unsafe { crate::rmapi_engine::schedule_pgraph_rc_batch(gpu_id, runtime_gen, &mut faults) };
+    crate::rmapi_engine::poll_for_outcome(gpu_id, outcome);
+}
 /// Services pending PFIFO/PGRAPH interrupts on `gpu_id` (used by the deferred PGRAPH RC
 /// worker to drain a polling-mode exception once ring capacity becomes available).
 /// Quiesces any bound live PCI IRQ handle before borrowing `LIVE_ENGINES` and rearms it

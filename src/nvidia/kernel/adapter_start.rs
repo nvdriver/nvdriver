@@ -3537,13 +3537,10 @@ fn board_power(
 ///
 /// The first poll notes every result. A later poll goes on silently, with one exception: it ends
 /// the polling, with the note, when it finds that the CPU may not write the port. The first poll
-/// misses that when it cannot read the port's mask.
+/// misses that when it cannot read the port's mask. [`board_power`] makes the power of a reading.
 ///
 /// With `signed_gr` NVIDIA's firmware runs on the PMU and may use the same I2C bus, so the CPU
 /// leaves the port alone (stock divergence SD-262).
-///
-/// [`board_power`] makes the power of a reading, from `topology` when it has rows that are
-/// known, and otherwise from the sum of the inputs.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn poll_cpu_board_power(
@@ -3685,8 +3682,7 @@ fn poll_ba_power(lease: &GpuLease, meter: &mut nv_rs_core::gpu::ba_power::Meter)
 
 /// One poll of the board power by the runtime worker, published as live telemetry: through the LS
 /// PMU when its `session` is up, else by the CPU's own I2C. A GM107 without a sensor has the GPU's
-/// own `counter` for it. `first` is the poll at startup. With `signed_gr` the CPU leaves its I2C
-/// port alone (see [`poll_cpu_board_power`]).
+/// own `counter` for it. `first` is the poll at startup.
 ///
 /// Returns the published power in mW. `None`: nothing was published, because the RM API lock was
 /// busy. The reading stays in this frame, so the caller's frame does not hold it.
@@ -4781,6 +4777,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 if pascal_ecc_mask != 0 {
                                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                                 }
+                                // Every 200 ms.
+                                if let Some(signed_gr) =
+                                    signed.as_mut().and_then(|slot| slot.get().running_mut())
+                                {
+                                    crate::gp100_signed_gr::check_in_use(lease, signed_gr);
+                                }
                             }
                             3 => nv_rs_runtime_hshub_complete(pci, -95),
                             rc => {
@@ -4982,7 +4984,7 @@ fn new_signed_slot(state: SignedState) -> Option<SignedSlot> {
 }
 
 /// Requests the signed firmware and keeps it in a heap slot. On a refusal the retained memory
-/// baselines are put back, as at the refusal without a memory size below.
+/// and PCIe baselines are put back, as at the refusal without a memory size below.
 ///
 /// # Safety
 /// As [`crate::gp100_signed_gr::request`].
@@ -4998,8 +5000,8 @@ unsafe fn request_signed_slot(
     let firmware = match unsafe { crate::gp100_signed_gr::request(pci, pack, gp100_hbm_ndiv) } {
         Ok(firmware) => firmware,
         Err(error) => {
-            // As at the refusal without a memory size below: a memory clock or PCIe baseline that
-            // an earlier session left changed must not stay so because every open fails here.
+            // As at the refusal without a memory size below: a memory clock or PCIe baseline
+            // that an earlier session left changed must not stay so because every open fails here.
             restore_retained_refusal_baselines_unlocked(lease, pci);
             return Err(error);
         }
@@ -5007,8 +5009,8 @@ unsafe fn request_signed_slot(
     match new_signed_slot(SignedState::Firmware(firmware)) {
         Some(slot) => Ok(slot),
         None => {
-            // As at the refusal without a memory size below: a memory clock or PCIe baseline that
-            // an earlier session left changed must not stay so because every open fails here.
+            // As at the refusal without a memory size below: a memory clock or PCIe baseline
+            // that an earlier session left changed must not stay so because every open fails here.
             restore_retained_refusal_baselines_unlocked(lease, pci);
             Err(-12)
         }
