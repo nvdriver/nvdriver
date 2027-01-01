@@ -6,12 +6,15 @@
 //!
 //! Follows MIT-licensed `nouveau` (`nvkm/engine/fifo/gk104.c` and `gf100.c`)
 //! for GK104 PFIFO, PBDMA0..2, channel preemption, CCSR runlist, and RAMFC
-//! encodings, reuses [`crate::fifo::kepler_pfifo_2a04::set_pfifo_2a04_low30_word`]
-//! for the 470-verified `0x2a04` low-30-bit timeout encoding, and reuses
-//! [`crate::gpu::gv100_irq_service::PMC_BIT_PGRAPH`] and
+//! encodings, aligns with the existing 470.256.02-derived helpers in
+//! [`crate::fifo::kepler_pfifo_2a04`] (reusing `set_pfifo_2a04_low30_word` for
+//! `0x2a04`) and [`crate::fifo::kepler_ramfc`] (leaving RAMFC `0xac` and `0xb8`
+//! zero rather than applying `nouveau`'s `0x1f` / `0xf800_0000` writes), and
+//! reuses [`crate::gpu::gv100_irq_service::PMC_BIT_PGRAPH`] and
 //! [`crate::gpu::evo_pushbuf::irq_regs`] for shared interrupt register offsets.
 //! Closed-driver REA against the Kepler oracle (`470.256.02` `nv-kernel.o_binary`,
-//! since `580.178.04` has no Kepler HAL) is pending before any runtime wiring.
+//! since `580.178.04` has no Kepler HAL) is still pending for the remaining
+//! PBDMA/preemption/CCSR/IRQ paths before any runtime wiring.
 
 use crate::fifo::kepler_pfifo_2a04::{set_pfifo_2a04_low30_word, PFIFO_REG_2A04};
 use crate::gpu::evo_pushbuf::irq_regs::{
@@ -61,10 +64,10 @@ const PTIMER_INTR_EN_0_REG: u32 = 0x0000_9140;
 pub enum RamfcWriteAction {
     /// Skip a Volta-only field that does not exist on GK104.
     Skip,
-    /// Write `value` at `offset`, plus optional GK104-only follow-up `(offset, value)` writes.
+    /// Write `value` at `offset`, plus an optional GK104-only follow-up `(offset, value)` write.
     Write {
         value: u32,
-        extra: Option<[(u32, u32); 2]>,
+        extra: Option<(u32, u32)>,
     },
 }
 
@@ -106,7 +109,9 @@ pub const fn pbdma_ptr_ctl_init(old: u32) -> u32 {
 }
 
 /// Translates a Volta-style RAMFC/instance-block 32-bit write to GK104 layout
-/// (`nouveau` `nvkm/engine/fifo/gk104.c` `gk104_chan_ramfc_write`).
+/// (`nouveau` `nvkm/engine/fifo/gk104.c` `gk104_chan_ramfc_write`, reconciled
+/// with the 470.256.02-derived [`crate::fifo::kepler_ramfc`] builder for `0xac`
+/// and `0xb8`).
 pub const fn translate_ramfc_write(offset: u32, mut val: u32) -> RamfcWriteAction {
     match offset {
         0x200 => {
@@ -119,9 +124,11 @@ pub const fn translate_ramfc_write(offset: u32, mut val: u32) -> RamfcWriteActio
             }
         }
         0xac => {
-            // GK104 RAMFC TARGET = 0x1f (SW/all engines), not Volta's 0x20000.
+            // Reconciled with `fifo::kepler_ramfc`: no 470.256.02 body read so far
+            // stores `0xac` (unlike `nouveau`'s `0x1f`) and GK107 copy-engine channels
+            // ran with it zero, so clear Volta's `0x20000` to `0`.
             RamfcWriteAction::Write {
-                value: 0x0000_001f,
+                value: 0,
                 extra: None,
             }
         }
@@ -133,10 +140,13 @@ pub const fn translate_ramfc_write(offset: u32, mut val: u32) -> RamfcWriteActio
             }
         }
         0x94 => {
-            // Follow GPFIFO setup with GK104 NV_PPBDMA_FORMATS (+0x9c) and PB_TIMESLICE (+0xb8).
+            // Follow GPFIFO setup with GK104 NV_PPBDMA_FORMATS (+0x9c).
+            // Reconciled with `fifo::kepler_ramfc`: omit `nouveau`'s `0xb8 = 0xf800_0000`
+            // write because no 470.256.02 body read so far stores `0xb8` and GK107
+            // copy-engine channels ran with it zero.
             RamfcWriteAction::Write {
                 value: val,
-                extra: Some([(0x9c, 0x0000_0100), (0xb8, 0xf800_0000)]),
+                extra: Some((0x9c, 0x0000_0100)),
             }
         }
         0xe4 => {
@@ -219,7 +229,7 @@ mod tests {
         assert_eq!(
             translate_ramfc_write(0xac, 0x0002_0000),
             RamfcWriteAction::Write {
-                value: 0x0000_001f,
+                value: 0,
                 extra: None,
             }
         );
@@ -234,7 +244,7 @@ mod tests {
             translate_ramfc_write(0x94, 0x1234),
             RamfcWriteAction::Write {
                 value: 0x1234,
-                extra: Some([(0x9c, 0x0000_0100), (0xb8, 0xf800_0000)]),
+                extra: Some((0x9c, 0x0000_0100)),
             }
         );
         assert_eq!(
