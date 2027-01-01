@@ -9,6 +9,10 @@ const RAISED: u32 = 0x0001_4e02;
 thread_local! {
     static SLOT_FREE: Cell<bool> = const { Cell::new(true) };
     static SLOT_REQUESTS: Cell<usize> = const { Cell::new(0) };
+    /// Strict slot model: `has_hbm_instability_slot` reports a slot this GPU reserved, not free
+    /// capacity. Off for the older tests, which model a slot held since an earlier runtime.
+    static SLOT_OWNERSHIP: Cell<bool> = const { Cell::new(false) };
+    static SLOT_HELD: Cell<bool> = const { Cell::new(false) };
     static REQUESTED: Cell<u8> = const { Cell::new(0) };
     static UNKNOWN: Cell<bool> = const { Cell::new(false) };
     static LOGS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
@@ -17,10 +21,14 @@ thread_local! {
 mod rmapi_node {
     pub fn reserve_hbm_instability_slot(_: u32) -> bool {
         super::SLOT_REQUESTS.set(super::SLOT_REQUESTS.get() + 1);
-        super::SLOT_FREE.get()
+        let free = super::SLOT_FREE.get();
+        if free {
+            super::SLOT_HELD.set(true);
+        }
+        free
     }
     pub fn has_hbm_instability_slot(_: u32) -> bool {
-        super::SLOT_FREE.get()
+        if super::SLOT_OWNERSHIP.get() { super::SLOT_HELD.get() } else { super::SLOT_FREE.get() }
     }
     pub fn hbm_clock_unknown(_: u32) -> bool {
         super::UNKNOWN.get()
@@ -371,17 +379,24 @@ fn the_start_does_not_raise_the_hbm_clock_without_a_backoff_slot() {
 /// slot so the teardown restores it (stock divergence SD-5492).
 #[test]
 fn a_stranded_raise_reserves_a_slot_so_the_teardown_restores_the_factory_clock() {
-    SLOT_FREE.set(true);
-    SLOT_REQUESTS.set(0);
-    REQUESTED.set(0);
-    UNKNOWN.set(false);
-    let mut regs = LockedGpuRegisters::with_stock_clock();
-    regs.gpu.coeff = [HbmCoeff(STOCK).with_ndiv(78).0; FBPA_COUNT];
-    let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
-    assert_eq!(SLOT_REQUESTS.get(), 1);
-    assert!(regs.writes.is_empty());
-    runtime_hbm_teardown(&mut regs, &mut session);
-    assert_eq!((regs.gpu.coeff[0], UNKNOWN.get()), (STOCK, false));
+    let stranded = HbmCoeff(STOCK).with_ndiv(78).0;
+    SLOT_OWNERSHIP.set(true);
+    // With a free slot the start takes it, and only that lets the teardown write. With none
+    // free nothing is written and the raise stays (the log of the start says where it is).
+    for (free, after) in [(true, STOCK), (false, stranded)] {
+        (SLOT_FREE.set(free), SLOT_HELD.set(false), SLOT_REQUESTS.set(0));
+        REQUESTED.set(0);
+        UNKNOWN.set(false);
+        let mut regs = LockedGpuRegisters::with_stock_clock();
+        regs.gpu.coeff = [stranded; FBPA_COUNT];
+        let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+        assert_eq!((SLOT_REQUESTS.get(), SLOT_HELD.get()), (1, free));
+        assert!(regs.writes.is_empty());
+        runtime_hbm_teardown(&mut regs, &mut session);
+        assert_eq!((regs.gpu.coeff[0], UNKNOWN.get()), (after, false), "{free}");
+        assert_eq!(regs.writes.len(), usize::from(free));
+    }
+    (SLOT_OWNERSHIP.set(false), SLOT_HELD.set(false), SLOT_FREE.set(true));
 }
 
 #[test]
