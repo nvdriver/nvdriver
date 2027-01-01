@@ -4117,14 +4117,17 @@ impl LiveEngine {
             && let Some(chip) = crate::host_events::chip(self.arch_mode)
         {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
-            if !raw.is_null()
-                && r#gen != 0
-                // SAFETY: the caller holds the RM API lock, and `raw` is the live cold IRQ owner of `self.pci`.
-                && unsafe { crate::host_events::alone(chip, raw, self.pci, self.gpu_id) } == 0
-            {
-                self.irq_handle = raw;
-                register_live_irq_handle(self.gpu_id, raw);
+            if raw.is_null() || r#gen == 0 || !chip.events_on() {
+                // No owner to bind, or the events are off: nothing to arm.
+                return true;
             }
+            // SAFETY: the caller holds the RM API lock, and `raw` is the live cold IRQ owner of `self.pci`.
+            if unsafe { crate::host_events::alone(chip, raw, self.pci, self.gpu_id) } != 0 {
+                // A failed bind or arm leaves the events off: the delayed retry binds again.
+                return false;
+            }
+            self.irq_handle = raw;
+            register_live_irq_handle(self.gpu_id, raw);
             return true;
         }
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
