@@ -426,6 +426,9 @@ class NvRsTraceTests(unittest.TestCase):
             td = Path(tmp)
             inc_dir = td / "include"
             _write_mock_headers(inc_dir)
+            # A default build must never reach the tracepoint machinery: poison both headers so any inclusion fails.
+            (inc_dir / "linux/tracepoint.h").write_text('#error "tracepoint.h included in default build"\n', encoding="utf-8")
+            (inc_dir / "trace/define_trace.h").write_text('#error "define_trace.h included in default build"\n', encoding="utf-8")
             obj = td / "nv_rs_trace.o"
             cmd = [
                 compiler,
@@ -450,6 +453,12 @@ class NvRsTraceTests(unittest.TestCase):
                 str(obj),
             ]
             subprocess.run(cmd, check=True, timeout=SUBPROCESS_TIMEOUT)
+            nm = shutil.which("nm")
+            if nm:
+                res = subprocess.run([nm, "-u", str(obj)], check=True, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
+                undefined = [line.split()[-1] for line in res.stdout.splitlines() if line.strip()]
+                leaked = [sym for sym in undefined if re.search(r"tracepoint|traceiter|do_trace", sym)]
+                self.assertEqual(leaked, [], "default build references kernel tracepoint symbols")
 
     def test_nonkernel_host_fixture_stubs_and_macros(self) -> None:
         compiler = shutil.which("cc")
