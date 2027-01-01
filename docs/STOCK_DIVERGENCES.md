@@ -7449,8 +7449,9 @@ Existing entries keep their original numbers.
   `LinkCaps::reads_pcfg_mirror`) and keep the config-space words only when a mirror word is unusable (PRI error, all
   ones, no speed or width). Every other pre-GSP chip reads them with Linux config cycles (`nv_rs_ga10x_link_caps`). With
   no usable reading at all, the replies fall back to a fixed Gen3 x16 (`0x1103_0100`) as before.
-- **Why:** GP104 came with a Tesla P4 hardware check, GP100 with a Tesla P100 one in a VFIO guest; the other chips keep
-  the path they were validated on. On bare metal the two sources hold the same link.
+- **Why:** GP104 came with a Tesla P4 hardware check. GP100 follows stock's path too; its Tesla P100 check (mirror
+  link words against the host's LnkSta, in a VFIO guest) is pending. The other chips keep the path they were validated
+  on. On bare metal the two sources hold the same link.
 - **Stock's likely reason:** Guess: the mirror needs no OS config access and works the same in a guest.
 - **Suspect it when:** `nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current` on a pre-GSP card other
   than GP100 and GP104 differs from `lspci -vvv` LnkSta read on the host, typically in a VM guest, or shows Gen3 x16 on
