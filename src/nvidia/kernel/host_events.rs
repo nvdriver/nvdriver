@@ -410,6 +410,9 @@ impl HostEvents {
             return false;
         }
         let (mut got, mut stuck) = (0u32, 0u32);
+        // The PMC bits of the sources acknowledged in this pass: GR and a copy engine can share a
+        // bit, and an event of one must not quarantine the bit because the other had none.
+        let mut acked = 0u32;
         let mut fifo = (0, 0);
         if self.gr_bit < 32 && p & (1 << self.gr_bit) != 0 {
             let s = rd(pci, 0x40_0120);
@@ -418,6 +421,7 @@ impl HostEvents {
             if ack != 0 && s != u32::MAX && !is_pri_fault_word(s) {
                 wr(pci, 0x40_0120, ack);
                 got |= 1;
+                acked |= 1 << self.gr_bit;
             } else {
                 stuck |= 1 << self.gr_bit;
             }
@@ -432,6 +436,7 @@ impl HostEvents {
             if s != u32::MAX && s & 2 != 0 && !is_pri_fault_word(s) {
                 wr(pci, r, 2);
                 got |= 1 << (1 + i);
+                acked |= 1 << b;
             } else {
                 stuck |= 1 << b;
             }
@@ -454,6 +459,8 @@ impl HostEvents {
                 fifo = (s, after);
             }
         }
+        // A bit whose sources were all empty stays quarantined; one with an acknowledged source does not.
+        stuck &= !acked;
         // A write that fails masks nothing: the bits stay ours, and the next interrupt tries again.
         if stuck != 0 && wr_rc(pci, PMC_INTR_EN_CLEAR_NONSTALL, stuck) == 0 {
             self.mask.fetch_and(!stuck, Ordering::AcqRel);
