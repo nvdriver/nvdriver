@@ -3005,6 +3005,8 @@ Existing entries keep their original numbers.
   Opening the control or the UVM node does not wait: the control node is a misc device, and so is the UVM node unless
   it stands in for stock's `nvidia-uvm` (`uvm_sysfs_compat`). A sleeper would hold the kernel's `misc_mtx`, and these
   opens set up host memory only. The per-GPU node has its own major number, as stock's nodes do, and its open waits.
+  Where no class device can be made for it (a default build without `-DNV_RS_GPL_CLASS_DEVICE=1`, SD-5243), the
+  per-GPU node is a misc device too, and its open gets `-EAGAIN` while the gate is closed instead of waiting.
 - **Why:** a GPU reset will close the same gate, and it must be able to give up when a call never returns.
 - **Stock's likely reason:** Guess: its lock is an rwsem, which has no bounded write wait.
 - **Suspect it when:** the machine does not go to sleep and dmesg shows `system sleep refused: a call into the driver
@@ -7323,8 +7325,9 @@ Existing entries keep their original numbers.
 - **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds gate PID namespace, class-device, sysfs, and IOMMU hooks behind `-DNV_RS_GPL_PID_NS=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`, and `-DNV_RS_GPL_IOMMU=1`, and unconditionally use non-GPL equivalents under `KBUILD_MODNAME` for `gpu-prio` opener capability checks (`file->f_cred->user_ns->level == 0` + `cap_raised()`), `NV_RS_SYSTEM_PERCPU_WQ` delayed work, PAT WC disablement, and order-0 page allocation fallback.
 - **Why:** Required for #5214 (`LicenseRef-MITNC-1.1` module licensing) so `rmapi_node.o` imports zero `EXPORT_SYMBOL_GPL` kernel symbols.
 - **Stock's likely reason:** Guess: upstream Linux exports these kernel helpers as `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
-- **Suspect it when:** Cross-PID `gpu-prio` tracking, LSM capability checks on `/proc/driver/nvidia/gpu-prio`, `/sys/module/nvidia` symlink, compat class devnodes, or PAT WC high-order page pooling behave differently on a default non-GPL build.
-- **Code:** `kernel-open/nvidia/rmapi_node.c` (`stock divergence SD-5243`).
+- **Per-GPU node:** without a class device, `/dev/nvidia-rs-rmapi-gpu<N>` is registered as a misc device (dynamic minor of major 10, `/sys/class/misc/nvidia-rs-rmapi-gpu<N>`, the PCI device as parent) with the same name, the GPU's number `<N>` in the name and the `NVreg_DeviceFile*` mode; the same happens when `device_create` fails in a `-DNV_RS_GPL_CLASS_DEVICE=1` build. Stock's `/dev/nvidia<N>` is 195:`<N>`; ours is bound over it by name (VFIO guest init, `tools/bind_dev_nodes.sh`), so the number does not matter there. `misc_open()` holds the kernel's `misc_mtx` around `.open`, so the misc node's open does not wait for a closed entry gate (SD-39) and fails with `-EAGAIN` instead. Without this fallback a default build made no node at all after #5365 and libcuda/NVML saw no GPU (`cuInit` 100, #5465).
+- **Suspect it when:** Cross-PID `gpu-prio` tracking, LSM capability checks on `/proc/driver/nvidia/gpu-prio`, `/sys/module/nvidia` symlink, compat class devnodes, or PAT WC high-order page pooling behave differently on a default non-GPL build; an open of `/dev/nvidia<N>` returns `EAGAIN` during system sleep or a GPU reset on a default build; `/dev/nvidia-rs-rmapi-gpu<N>` is missing (check dmesg for `no class device for /dev/nvidia-rs-rmapi-gpu` and for a failed `misc_register`).
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`stock divergence SD-5243`; `nv_rs_rmapi_gpu_devnode_create`, `nv_rs_rmapi_gpu_misc_open_entry`).
 - **Status:** open (opt-in via `-DNV_RS_GPL_PID_NS=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`, `-DNV_RS_GPL_IOMMU=1`; PAT WC and order-0 fallbacks have no opt-in macro).
 
 ### SD-5247: Default module builds disable HMM/MMU-notifier, kernel tracepoint registration, and HDA codec dynamic-power wake
