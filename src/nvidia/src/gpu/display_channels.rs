@@ -63,9 +63,16 @@ pub mod regs {
     pub const NV_PDISP_FE_CAP_REG4: u32 = 0x0000_9080;
     pub const NV_PDISP_FE_SOR_CLK_MUX: u32 = 0x0061_2000;
     pub const NV_PDISP_FE_MISC_CTRL_61206C: u32 = 0x0061_206c;
-    /// `NV_PDISP_RG_DPCA(head)` (`0x616310 + head * 0x800`, `_nv035384rm`, `_nv035387rm`):
-    /// bits `[15:0]` = live raster `LINE_CNT`, bits `[31:16]` = `FRAME_CNT`.
-    pub const NV_PDISP_RG_DPCA_BASE: u32 = 0x0061_6310;
+    /// `NV_PDISP_RG_STATUS(head)` (`_nv024332rm` EVO = `0x61630c`, `_nv024334rm` NVDisplay = `0x616314`,
+    /// stride `0x800`): bit 21 (`1 << 21`) = `VBLNK_ACTIVE`.
+    pub const NV_PDISP_RG_STATUS_EVO_BASE: u32 = 0x0061_630c;
+    pub const NV_PDISP_RG_STATUS_NVDISP_BASE: u32 = 0x0061_6314;
+    pub const NV_PDISP_RG_STATUS_VBLNK_SHIFT: u32 = 21;
+    /// `NV_PDISP_RG_DPCA(head)` (`_nv024334rm` / `_nv040141rm` / `_nv040143rm` NVDisplay = `0x616330`,
+    /// `_nv024332rm` / `_nv040140rm` EVO = `0x616340`, stride `0x800`):
+    /// bits `[15:0]` = live raster `LINE_CNT`, bits `[31:16]` = `FRM_CNT`.
+    pub const NV_PDISP_RG_DPCA_BASE: u32 = 0x0061_6330;
+    pub const NV_PDISP_RG_DPCA_EVO_BASE: u32 = 0x0061_6340;
     pub const NV_PDISP_RG_DPCA_LINE_CNT_MASK: u32 = 0xffff;
     pub const NV_PDISP_RG_RASTER_ACTIVE_BASE: u32 = 0x0061_6340;
     pub const NV_PDISP_RG_RASTER_ACTIVE_STRIDE: u32 = 0x0000_0800;
@@ -336,11 +343,11 @@ pub const fn unpack_raster_active(raw: u32) -> (u32, u32) {
 }
 
 /// Reads the live hardware raster scanline (`LINE_CNT`, bits `[15:0]`) from
-/// `NV_PDISP_RG_DPCA(head)` (`0x616310 + head * 0x800`, verified in `_nv035384rm` and
-/// `_nv035387rm`) for NVDisplay (Volta+) head `0..4`.
+/// `NV_PDISP_RG_DPCA(head)` (`0x616330 + head * 0x800`, verified in `_nv024334rm`,
+/// `_nv040141rm`, and `_nv040143rm`) for NVDisplay (Volta+) head `0..4`.
 ///
 /// Only `0xffff_ffff` (PCIe bus-loss) is treated as a fault: bits `[31:16]` carry the
-/// free-running 16-bit `FRAME_CNT`, which legitimately passes through `0xbad0..=0xbadf`.
+/// free-running 16-bit `FRM_CNT`, which legitimately passes through `0xbad0..=0xbadf`.
 pub fn read_nvdisp_rg_scanline(io: &mut impl RegisterIo, head: u32) -> Result<u16, NvStatus> {
     if head >= 4 {
         return Err(status::INVALID_ARGUMENT);
@@ -353,15 +360,30 @@ pub fn read_nvdisp_rg_scanline(io: &mut impl RegisterIo, head: u32) -> Result<u1
     Ok((raw & regs::NV_PDISP_RG_DPCA_LINE_CNT_MASK) as u16)
 }
 
-/// Reads the live active height of `head` from `NV_PDISP_RG_RASTER_ACTIVE` (`_nv040140rm`), so
-/// vblank is judged against the hardware timing rather than the modeset cache.
-fn read_head_active_height(io: &mut impl RegisterIo, head: u32) -> Result<u32, NvStatus> {
-    let reg = regs::NV_PDISP_RG_RASTER_ACTIVE_BASE + head * regs::NV_PDISP_RG_RASTER_ACTIVE_STRIDE;
-    let raw = io.read32(reg)?;
-    if is_pri_fault_word(raw) {
+/// Reads live `(scanline, in_vblank)` from `NV_PDISP_RG_STATUS(head)` (bit 21 = `VBLNK_ACTIVE`)
+/// and `NV_PDISP_RG_DPCA(head)` (`[15:0]` = `LINE_CNT`), matching stock `_nv024332rm` (EVO:
+/// `0x61630c` / `0x616340`) and `_nv024334rm` (NVDisplay: `0x616314` / `0x616330`).
+fn read_rg_scanline_and_vblank(
+    io: &mut impl RegisterIo,
+    status_base: u32,
+    dpca_base: u32,
+    head: u32,
+) -> Result<(u16, bool), NvStatus> {
+    if head >= 4 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let stride = head * regs::NV_PDISP_RG_RASTER_ACTIVE_STRIDE;
+    let status_raw = io.read32(status_base + stride)?;
+    if is_pri_fault_word(status_raw) {
         return Err(GPU_IS_LOST);
     }
-    Ok(unpack_raster_active(raw).1)
+    let dpca_raw = io.read32(dpca_base + stride)?;
+    if dpca_raw == 0xffff_ffff {
+        return Err(GPU_IS_LOST);
+    }
+    let in_vblank = ((status_raw >> regs::NV_PDISP_RG_STATUS_VBLNK_SHIFT) & 1) != 0;
+    let line = (dpca_raw & regs::NV_PDISP_RG_DPCA_LINE_CNT_MASK) as u16;
+    Ok((line, in_vblank))
 }
 
 /// Writes the stock `_nv025622rm` (`0x00730103`, 32-byte `Nv0073GetScanlineParams`)
@@ -3147,8 +3169,9 @@ impl DisplayEngineState {
     }
 
     /// Handles `NV0073_CTRL_CMD_SYSTEM_GET_SCANLINE` (`0x00730103`, 32 bytes, `_nv025622rm`)
-    /// against a live BAR0 `RegisterIo` reader (EVO `NV927C_GET_SCANLINE` for Kepler–Pascal,
-    /// NVDisplay `NV_PDISP_RG_DPCA` for Volta–Blackwell).
+    /// against a live BAR0 `RegisterIo` reader:
+    /// - EVO (Kepler–Pascal, `_nv024332rm`): `NV_PDISP_RG_STATUS` (`0x61630c`) + `NV_PDISP_RG_DPCA` (`0x616340`).
+    /// - NVDisplay (Volta–Blackwell, `_nv024334rm`): `NV_PDISP_RG_STATUS` (`0x616314`) + `NV_PDISP_RG_DPCA` (`0x616330`).
     #[inline(never)]
     pub fn handle_nv0073_get_scanline_live(
         &self,
@@ -3164,25 +3187,33 @@ impl DisplayEngineState {
         if head >= self.num_heads || head >= 4 {
             return NV_ERR_INVALID_ARGUMENT;
         }
-        let line = match family {
+        let sample = match family {
             ArchFamily::Kepler
             | ArchFamily::Maxwell1
             | ArchFamily::Maxwell2
-            | ArchFamily::Pascal => {
-                crate::gpu::display_kms::evo_planes::read_evo_base_scanline(io, family, head)
-            }
+            | ArchFamily::Pascal => read_rg_scanline_and_vblank(
+                io,
+                regs::NV_PDISP_RG_STATUS_EVO_BASE,
+                regs::NV_PDISP_RG_DPCA_EVO_BASE,
+                head,
+            ),
             ArchFamily::Volta
             | ArchFamily::Turing
             | ArchFamily::Ampere
             | ArchFamily::Ada
             | ArchFamily::Hopper
             | ArchFamily::Blackwell1
-            | ArchFamily::Blackwell2 => read_nvdisp_rg_scanline(io, head),
+            | ArchFamily::Blackwell2 => read_rg_scanline_and_vblank(
+                io,
+                regs::NV_PDISP_RG_STATUS_NVDISP_BASE,
+                regs::NV_PDISP_RG_DPCA_BASE,
+                head,
+            ),
             ArchFamily::Rubin => return NV_ERR_NOT_SUPPORTED,
         };
-        match line.and_then(|scanline| Ok((scanline, read_head_active_height(io, head)?))) {
-            Ok((scanline, active_y)) => {
-                let in_vblank = u8::from(active_y != 0 && u32::from(scanline) >= active_y);
+        match sample {
+            Ok((scanline, vblank)) => {
+                let in_vblank = u8::from(vblank);
                 le_idx::put_u32(params, 8, u32::from(scanline));
                 params[12] = in_vblank;
                 le_idx::put_u32(params, 20, u32::from(scanline));
@@ -5655,22 +5686,22 @@ mod tests {
     }
 
     struct FakeScanlineIo {
-        reg: u32,
-        value: u32,
-        /// Live `NV_PDISP_RG_RASTER_ACTIVE(0)` contents (`height << 16 | width`).
-        active: u32,
+        status_reg: u32,
+        status_val: u32,
+        dpca_reg: u32,
+        dpca_val: u32,
     }
 
     impl RegisterIo for FakeScanlineIo {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            if offset == regs::NV_PDISP_RG_RASTER_ACTIVE_BASE {
-                return Ok(self.active);
+            if offset == self.status_reg {
+                return Ok(self.status_val);
             }
             assert_eq!(
-                offset, self.reg,
+                offset, self.dpca_reg,
                 "unexpected BAR0 register read {offset:#x}"
             );
-            Ok(self.value)
+            Ok(self.dpca_val)
         }
 
         fn write32(&mut self, _offset: u32, _val: u32) -> Result<(), NvStatus> {
@@ -5712,15 +5743,16 @@ mod tests {
 
     #[test]
     fn get_scanline_live_reads_moving_nvdisp_and_evo_registers() {
-        // The live path judges vblank from the hardware raster size, not the modeset cache.
+        // Assert literal BAR0 register addresses from _nv024334rm (NVDisplay) and _nv024332rm (EVO).
         let mut disp = DisplayEngineState::new_headless();
         disp.configure_display(ArchFamily::Volta, 2, 0x01, 0x01, &[]);
 
-        // NVDisplay (Volta+): reads NV_PDISP_RG_DPCA(0) = 0x616310, bits [15:0].
+        // NVDisplay (Volta+): RG_STATUS(0) = 0x616314 (bit 21 = VBLNK), RG_DPCA(0) = 0x616330 ([15:0] = LINE_CNT).
         let mut io = FakeScanlineIo {
-            reg: regs::NV_PDISP_RG_DPCA_BASE,
-            value: 0x0007_0123,
-            active: (1080u32 << 16) | 1920,
+            status_reg: 0x0061_6314,
+            status_val: 0x0000_0000,
+            dpca_reg: 0x0061_6330,
+            dpca_val: 0x0007_0123,
         };
         let mut params = [0u8; 32];
         le_idx::put_u32(&mut params, 4, 0);
@@ -5729,35 +5761,61 @@ mod tests {
             NV_OK
         );
         assert_eq!(le_idx::u32(&params, 8), 0x0123);
-        assert_eq!(params[12], 0, "active scanline must not report vblank");
+        assert_eq!(params[12], 0, "VBLNK bit clear must not report vblank");
         assert_eq!(le_idx::u32(&params, 20), 0x0123);
         assert_eq!(le_idx::u32(&params, 28), 0);
 
-        // Moving raster into vblank (>= active_y=1080) changes scanline & b_in_vblank.
-        io.value = 0x0007_0450; // 1104 >= 1080
+        // Moving raster into vblank (bit 21 set in RG_STATUS) updates scanline & b_in_vblank.
+        io.status_val = 1 << 21;
+        io.dpca_val = 0x0007_0450;
         assert_eq!(
             disp.handle_nv0073_get_scanline_live(&mut params, ArchFamily::Volta, &mut io),
             NV_OK
         );
         assert_eq!(le_idx::u32(&params, 8), 0x0450);
-        assert_eq!(params[12], 1, "scanline >= active_y must report vblank");
+        assert_eq!(params[12], 1, "RG_STATUS bit 21 set must report vblank");
         assert_eq!(le_idx::u32(&params, 28), 1);
 
-        // FRAME_CNT in 0xbad0..=0xbadf must NOT falsely trigger a PRI fault.
-        io.value = 0xbad0_0123;
+        // FRM_CNT in 0xbad0..=0xbadf on RG_DPCA must NOT falsely trigger a PRI fault.
+        io.status_val = 0;
+        io.dpca_val = 0xbad0_0123;
         assert_eq!(
             disp.handle_nv0073_get_scanline_live(&mut params, ArchFamily::Volta, &mut io),
             NV_OK
         );
         assert_eq!(le_idx::u32(&params, 8), 0x0123);
 
-        // Bus-loss 0xffff_ffff -> GPU_IS_LOST with sentinels intact.
-        io.value = 0xffff_ffff;
+        // PRI fault on RG_STATUS -> GPU_IS_LOST with sentinels intact.
+        io.status_val = 0xbadf_0000;
         assert_eq!(
             disp.handle_nv0073_get_scanline_live(&mut params, ArchFamily::Volta, &mut io),
             GPU_IS_LOST.0
         );
         assert_eq!(le_idx::u32(&params, 8), 0xffff_ffff);
+
+        // Bus-loss 0xffff_ffff on RG_DPCA -> GPU_IS_LOST with sentinels intact.
+        io.status_val = 0;
+        io.dpca_val = 0xffff_ffff;
+        assert_eq!(
+            disp.handle_nv0073_get_scanline_live(&mut params, ArchFamily::Volta, &mut io),
+            GPU_IS_LOST.0
+        );
+        assert_eq!(le_idx::u32(&params, 8), 0xffff_ffff);
+
+        // Head 1 uses +0x800 stride: 0x616b14 / 0x616b30.
+        let mut head1_io = FakeScanlineIo {
+            status_reg: 0x0061_6b14,
+            status_val: 1 << 21,
+            dpca_reg: 0x0061_6b30,
+            dpca_val: 0x0002_0077,
+        };
+        le_idx::put_u32(&mut params, 4, 1);
+        assert_eq!(
+            disp.handle_nv0073_get_scanline_live(&mut params, ArchFamily::Volta, &mut head1_io),
+            NV_OK
+        );
+        assert_eq!(le_idx::u32(&params, 8), 0x0077);
+        assert_eq!(params[12], 1);
 
         // Head out of range -> INVALID_ARGUMENT.
         le_idx::put_u32(&mut params, 4, 2);
@@ -5766,13 +5824,12 @@ mod tests {
             NV_ERR_INVALID_ARGUMENT
         );
 
-        // EVO (Pascal): reads NV927C_GET_SCANLINE (base_user_area(0) + 0x10).
-        let evo_reg =
-            evo_user_area(evo_v0205_channel_num(DispChannelClass::Base, 0).unwrap()).offset + 0x10;
+        // EVO (Kepler-Pascal): RG_STATUS(0) = 0x61630c (bit 21 = VBLNK), RG_DPCA(0) = 0x616340 ([15:0] = LINE_CNT).
         let mut evo_io = FakeScanlineIo {
-            reg: evo_reg,
-            value: 0x0000_02aa,
-            active: (1080u32 << 16) | 1920,
+            status_reg: 0x0061_630c,
+            status_val: 1 << 21,
+            dpca_reg: 0x0061_6340,
+            dpca_val: 0x0003_02aa,
         };
         le_idx::put_u32(&mut params, 4, 0);
         assert_eq!(
@@ -5780,5 +5837,8 @@ mod tests {
             NV_OK
         );
         assert_eq!(le_idx::u32(&params, 8), 0x02aa);
+        assert_eq!(params[12], 1);
+        assert_eq!(le_idx::u32(&params, 20), 0x02aa);
+        assert_eq!(le_idx::u32(&params, 28), 1);
     }
 }
