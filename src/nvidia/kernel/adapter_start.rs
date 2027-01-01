@@ -2816,10 +2816,12 @@ const NOTE_GP104_MCLK_VERDICT: u32 = 0x4c47_0460;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GP104_MCLK_TEARDOWN: u32 = 0x4c47_0461;
 /// VBIOS Memory Clock Table row for 3003 MHz (`min | max << 16`), `0` for none, or
-/// `0x8000_0000 | status` when the table did not parse.
+/// `0x8000_0000 | (status & 0x3fff_ffff)` when the table did not parse (bit 30 stays clear, so
+/// the value never equals `NOTE_GP104_MCLK_RANGE_NO_TABLE`).
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GP104_MCLK_RANGE: u32 = 0x4c47_0462;
-/// `NOTE_GP104_MCLK_RANGE` value when no heap room for the table could be had.
+/// `NOTE_GP104_MCLK_RANGE` value when no heap room for the table could be had. Bit 30 is set,
+/// which no parse-error value has.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GP104_MCLK_RANGE_NO_TABLE: u32 = 0xc000_0000;
 /// A `gp104_mclk_p0` value this build does not serve (treated as off).
@@ -6327,14 +6329,14 @@ fn gp104_mclk_preflight(
     }
     // SAFETY: `bytes` is a live, exclusively borrowed, zeroed allocation of
     // `size_of::<Gp104ClockTable>()` bytes, aligned as checked above. All-zero bytes are a valid
-    // `Gp104ClockTable` (integers, `false`, `None` for the `Option<u8>` fields), and
-    // `init_empty` then writes every field.
+    // bit pattern for every field type (integers, `false`, `Option<u8>`), so the reference is
+    // valid, and `init_empty` then writes every field before any read.
     let table = unsafe { &mut *(bytes.as_mut_ptr() as *mut Gp104ClockTable) };
     table.init_empty();
     let parsed = gp104_mclk_parse_table(guard, table);
     let verdict = check::preflight(snap, parsed.map(|()| &*table));
     let range = match (parsed, verdict.p0_range) {
-        (Err(status), _) => 0x8000_0000 | (status.0 & 0x7fff_ffff),
+        (Err(status), _) => 0x8000_0000 | (status.0 & 0x3fff_ffff),
         (Ok(()), Some((min, max))) => u32::from(min) | u32::from(max) << 16,
         (Ok(()), None) => 0,
     };
