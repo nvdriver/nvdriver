@@ -7915,7 +7915,7 @@ mod pm_verify_tests {
 
     /// `NV_PGRAPH_STATUS`, the load signal of the idle drop besides the RM's activity epoch.
     const PGRAPH_STATUS: u64 = 0x40_0700;
-    const IDLE: &str = "gp100_clock: no work, back at the clocks of the VBIOS, the core clock in steps of 12.656 MHz: 80";
+    const IDLE: &str = "gp100_clock: no work, back at the clocks of the VBIOS, the core clock in steps of 12.656 MHz: 32";
 
     /// `test` with `idle_pstate=on` and `idle_pstate_delay_s=delay_s`, the defaults afterwards.
     fn with_idle_pstate<T>(on: bool, delay_s: u32, test: impl FnOnce() -> T) -> T {
