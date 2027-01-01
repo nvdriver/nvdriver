@@ -17263,8 +17263,8 @@ static struct cdev nv_rs_rmapi_own_gpu_cdev;
 
 static int nv_rs_rmapi_own_gpu_nodes_init(void)
 {
-    if (!nv_rs_devnode_class())
-        return -ENOMEM;
+    /* The cdev does not need a device class; device nodes are created only when one exists
+     * (nv_rs_rmapi_node_gpu_add_desc), so a NULL class must not fail RMAPI initialization. */
     return nv_rs_chrdev_add(&nv_rs_rmapi_own_gpu_cdev, &nv_rs_rmapi_gpu_operations, &nv_rs_rmapi_own_gpu_devno,
                             NV_RS_RMAPI_MAX_GPUS, NV_RS_RMAPI_MAX_GPUS, "nvidia-rs-gpu");
 }
