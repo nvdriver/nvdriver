@@ -2396,6 +2396,8 @@ pub const GP100_HBMPLL_COEFF_BASE: u32 = 0x0090_1250;
 pub const GP100_HBMPLL_COEFF_BC: u32 = 0x009a_1250;
 /// GP100 active HBMPLL FBPA sites (4 stacks: sites 2, 6, 10, 14).
 pub const GP100_HBMPLL_SITES: [u8; 4] = [2, 6, 10, 14];
+/// [`GP100_HBMPLL_SITES`] as bits of an FBPA-indexed mask.
+const GP100_SITE_BITS: u16 = (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14);
 /// GP100 stock HBM2 NDIV (`53` -> 715.5 MHz at `MDIV=2, PLDIV=1`).
 pub const GP100_STOCK_NDIV: u8 = 53;
 /// GP100 conservative safety bounds (`45` = 607.5 MHz .. `66` = 891.0 MHz).
@@ -2686,8 +2688,12 @@ pub const fn gp100_enabled_hbm_site_mask_from_words(num_fbpas: u32, fbio_fuse: u
     {
         return None;
     }
-    const GP100_SITE_BITS: u16 = (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14);
-    let mask = (fbio_enabled_mask(num_fbpas, fbio_fuse) as u16) & GP100_SITE_BITS;
+    gp100_site_mask(fbio_enabled_mask(num_fbpas, fbio_fuse) as u16)
+}
+
+/// Keeps the GP100 HBMPLL sites of an enabled-FBPA mask; `None` when none of them is enabled.
+const fn gp100_site_mask(fbpa_mask: u16) -> Option<u16> {
+    let mask = fbpa_mask & GP100_SITE_BITS;
     if mask == 0 {
         None
     } else {
@@ -2717,12 +2723,7 @@ pub const fn gp100_first_enabled_hbm_site_from_words(num_fbpas: u32, fbio_fuse: 
 /// the card, #5429); GV100/GA100 keep all sites listed in `profile.sites`.
 fn profile_enabled_site_mask(io: &mut impl RegisterIo, profile: &HbmArchProfile) -> Option<u16> {
     match profile.arch {
-        HbmArch::Gp100 => {
-            let enabled = gv100_enabled_fbpa_mask(io)?;
-            const GP100_SITE_BITS: u16 = (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14);
-            let mask = enabled & GP100_SITE_BITS;
-            (mask != 0).then_some(mask)
-        }
+        HbmArch::Gp100 => gp100_site_mask(gv100_enabled_fbpa_mask(io)?),
         HbmArch::Gv100 | HbmArch::Ga100 => Some(u16::MAX),
     }
 }
@@ -2770,6 +2771,7 @@ fn program_coeff_for_profile(
     io: &mut impl RegisterIo,
     profile: &HbmArchProfile,
     coeff: HbmCoeff,
+    site_mask: u16,
     mut delay_us: impl FnMut(u32),
 ) -> Option<u32> {
     if profile.sites.is_empty() || !check_profile_canary(io, profile) {
@@ -2778,7 +2780,6 @@ fn program_coeff_for_profile(
     if check_plm_writable(io, profile) != HbmPlmStatus::Writable {
         return None;
     }
-    let site_mask = profile_enabled_site_mask(io, profile)?;
     let first_site = profile
         .sites
         .iter()
@@ -2832,7 +2833,8 @@ fn program_coeff_for_profile(
 /// returns [`HbmUnlockStatus::Unlocked`] on verified lock; it returns
 /// [`HbmUnlockStatus::AlreadyAtOrAbove`] only when `from.ndiv() == target` (no-op).
 /// Returns [`HbmUnlockStatus::Skipped`] when `target_ndiv == 0`, silicon does not match
-/// `profile`, or GA100 PLM is closed (`WRITE_L0 == 0`).
+/// `profile`, GA100 PLM is closed (`WRITE_L0 == 0`), or the GP100 enabled-site mask is
+/// unreadable after the survey (no write is made, so nothing is rolled back).
 pub fn set_hbm_ndiv_for_profile(
     io: &mut impl RegisterIo,
     profile: &HbmArchProfile,
@@ -2860,10 +2862,14 @@ pub fn set_hbm_ndiv_for_profile(
         return HbmUnlockStatus::AlreadyAtOrAbove { current: from };
     }
     let to = from.with_ndiv(target);
-    match program_coeff_for_profile(io, profile, to, &mut delay_us) {
+    // Refused before any write when the mask is unreadable, so there is nothing to roll back.
+    let Some(site_mask) = profile_enabled_site_mask(io, profile) else {
+        return HbmUnlockStatus::Skipped;
+    };
+    match program_coeff_for_profile(io, profile, to, site_mask, &mut delay_us) {
         Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
         None => {
-            if program_coeff_for_profile(io, profile, from, &mut delay_us).is_some() {
+            if program_coeff_for_profile(io, profile, from, site_mask, &mut delay_us).is_some() {
                 HbmUnlockStatus::FailedRolledBack
             } else {
                 HbmUnlockStatus::FailedUnverified { from }
@@ -2879,7 +2885,10 @@ pub fn restore_hbm_for_profile(
     original: HbmCoeff,
     delay_us: impl FnMut(u32),
 ) -> bool {
-    program_coeff_for_profile(io, profile, original, delay_us).is_some()
+    let Some(site_mask) = profile_enabled_site_mask(io, profile) else {
+        return false;
+    };
+    program_coeff_for_profile(io, profile, original, site_mask, delay_us).is_some()
 }
 
 /// Resolves the effective NDIV override for a PCI BDF (`map` overrides `global`, with an
@@ -4569,6 +4578,8 @@ pub(crate) mod tests {
         plm: u32,
         num_fbpas: u32,
         fbio_fuse: u32,
+        fbpa_count_reads: usize,
+        fail_fbpa_count_read_from: Option<usize>,
         coeff: [u32; 16],
         cfg: [u32; 16],
         writes: usize,
@@ -4588,6 +4599,8 @@ pub(crate) mod tests {
                 plm,
                 num_fbpas: 16,
                 fbio_fuse: 0,
+                fbpa_count_reads: 0,
+                fail_fbpa_count_read_from: None,
                 coeff: [c; 16],
                 cfg: [CFG_PLL_LOCK; 16],
                 writes: 0,
@@ -4607,6 +4620,10 @@ pub(crate) mod tests {
                 return Ok(self.boot0);
             }
             if offset == PTOP_SCAL_NUM_FBPAS {
+                self.fbpa_count_reads += 1;
+                if self.fail_fbpa_count_read_from == Some(self.fbpa_count_reads) {
+                    return Ok(0xbadf_1100);
+                }
                 return Ok(self.num_fbpas);
             }
             if offset == FUSE_OPT_FBIO {
@@ -4641,6 +4658,16 @@ pub(crate) mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn gp100_mask_refused_after_survey_writes_nothing_and_does_not_roll_back() {
+        let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        // The survey reads the FBPA count first (read 1); the setter's own mask read (read 2) fails.
+        mock.fail_fbpa_count_read_from = Some(2);
+        let st = set_hbm_ndiv_for_profile(&mut mock, &PROFILE_GP100, 62, |_| {});
+        assert_eq!(st, HbmUnlockStatus::Skipped);
+        assert_eq!(mock.writes, 0);
     }
 
     #[test]
