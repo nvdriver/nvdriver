@@ -784,6 +784,9 @@ static inline u32 readl(const volatile void *addr) { return *(const volatile u32
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0124U
 #define NVDISP_WIN_SET_SIZE_OUT 0x0128U
 #define NVDISP_WIN_SET_CONTROL 0x012cU
+#define NVDISP_WIN_SET_COMPOSITION_CONTROL 0x02ecU
+#define NVDISP_WIN_SET_COMPOSITION_FACTOR_SELECT 0x02f4U
+#define NVDISP_WIN_C37_SET_PARAMS_CSC_ENABLE       (1U << 17)
 #define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE 0x10U
 #define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x01U
 
@@ -817,10 +820,13 @@ struct nv_rs_kms_head_state {
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u32 hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id, hw_audio_cleanup_conn_type;
     u32 hw_pending_cleanup_dpy_mask;
+    u8 lut_next, lut_used;
+    bool olut_dirty, csc_custom;
 };
 struct nv_rs_kms_head_commit {
     u32 head, dpy_id, connector_type, sor_index;
-    u8 enable, tearing;
+    u8 enable, tearing, color_changed, primary_dma_mapped;
+    const void *degamma, *gamma;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     u64 primary_dma_addr, fb_modifier;
@@ -833,7 +839,7 @@ struct nv_rs_kms_head_commit {
 struct nv_rs_kms_device {
     u32 h_client, num_heads, ca_boot_dpy, ca_boot_head, ca_boot_sor;
     u32 hdmi_pending_disable_mask;
-    bool hw_channels_ready, core_ch_ready, rm_disp_ready, has_physical_connectors, connector_probe_ok;
+    bool hw_channels_ready, core_ch_ready, rm_disp_ready, has_physical_connectors, connector_probe_ok, color_ready;
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
     struct {
         bool is_gsp_rm;
@@ -927,9 +933,17 @@ static bool ca_firmware_head(const struct nv_rs_kms_device *d, u32 h) { (void)d;
 static bool ca_dp_route_matches(u32 c, u32 h) { (void)c; (void)h; return false; }
 static const bool ca_multi = false;
 struct ca_boot_state { u32 sor, window, display, cursor; };
+/* colours are not under test here */
+#define NV_RS_KMS_COMMIT_COLOR_DEFERRED 1
+#define KMS_LUT_C37 0
+#define kms_lut_family(d) ((void)(d), 1)
+#define kms_windows_compose(d) ((void)(d), false)
+#define kms_push_window_color(d, head, hs) ((void)0)
+#define kms_push_head_olut(d, hbase, hs) ((void)0)
+#define kms_prepare_head_color(d, head, hs, c, interlock) ((void)(interlock), 0)
+#define kms_publish_head_lut(hs) ((void)0)
 static int ca_secondary_tile(void *c, u32 h, u32 w) { (void)c; (void)h; (void)w; return 0; }
 static void ca_restore_boot(struct nv_rs_kms_device *d, u32 h, const struct ca_boot_state *b) { (void)d; (void)h; (void)b; }
-static void ca_independent_core_update(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }
 static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy, bool audio_returns) {
     (void)dpy; (void)audio_returns;
     d->heads[h].hw_active = false;
@@ -963,12 +977,16 @@ static void kms_hw_disable_window_if_needed(struct nv_rs_kms_device *d, u32 h, v
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_dp_dsc_plan *p) { (void)d; (void)hb; (void)p; }
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_kms_head_commit *c) { (void)d; (void)hb; (void)c; }
 static void kms_hw_push_window_off(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }
-static void kms_hw_kick_window_update(struct nv_rs_kms_device *d, u32 h, void *w, bool off) { (void)d; (void)h; (void)w; (void)off; }
+static void kms_hw_kick_window_update(struct nv_rs_kms_device *d, u32 h, void *w, bool off, bool lut) { (void)d; (void)h; (void)w; (void)off; (void)lut; }
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) { (void)d; (void)h; (void)x; (void)y; }
 static void kms_rearm_head_vblank_irq(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }
 static bool nvdisp_pb_wait_idle(void *c, u32 put) { (void)c; (void)put; return true; }
 static bool nvdisp_win_wait_off(struct nv_rs_kms_device *d, void *c) { (void)d; (void)c; return true; }
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) { (void)pb; (void)m; (void)d; *put += 8U; }
+static void nvdisp_core_update(struct nv_rs_kms_device *d, u32 update, u32 win_mask) {
+    (void)win_mask;
+    nvdisp_pb_push1(&d->core_pb, &d->core_put, NVDISP_CORE_UPDATE, update);
+}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {
     (void)c; (void)pb; (void)put; (void)n;
     pb_room_calls++;

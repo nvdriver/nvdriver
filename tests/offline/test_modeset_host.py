@@ -798,6 +798,9 @@ MOCK_HEADERS: dict[str, str] = {
         void iounmap(volatile void __iomem *addr);
         u32 readl(const volatile void __iomem *addr);
         void writel(u32 val, volatile void __iomem *addr);
+        void writeq(u64 val, volatile void __iomem *addr);
+        struct drm_color_lut { u16 red, green, blue, reserved; };
+        struct drm_color_ctm { u64 matrix[9]; };
         u32 ioread32(const void __iomem *addr);
         void iowrite32(u32 val, void __iomem *addr);
 
@@ -1079,6 +1082,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     u32 readl(const volatile void __iomem *addr) { return *(const volatile u32 *)addr; }
     void writel(u32 val, volatile void __iomem *addr) { *(volatile u32 *)addr = val; }
+    void writeq(u64 val, volatile void __iomem *addr) { *(volatile u64 *)addr = val; }
     u32 ioread32(const void __iomem *addr) { return *(const volatile u32 *)addr; }
     void iowrite32(u32 val, void __iomem *addr) { *(volatile u32 *)addr = val; }
 

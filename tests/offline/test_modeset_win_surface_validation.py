@@ -141,13 +141,15 @@ struct nv_rs_kms_head_state {
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings mode, hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
+    u8 lut_next, lut_used;
+    bool olut_dirty, csc_custom;
 };
 
 struct nv_rs_kms_device {
     bool rm_open;
     u32 gpu_id;
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
-    bool dp_manual_enabled;
+    bool dp_manual_enabled, color_ready;
     u32 h_client;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
     struct {
@@ -173,7 +175,8 @@ struct nv_rs_kms_device {
 
 struct nv_rs_kms_head_commit {
     u32 head, dpy_id, connector_type, sor_index;
-    u8 enable, tearing;
+    u8 enable, tearing, color_changed, primary_dma_mapped;
+    const void *degamma, *gamma;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem;
     u64 primary_dma_addr;
@@ -187,6 +190,16 @@ struct nv_rs_kms_head_commit {
 };
 
 struct ca_boot_state { u32 sor, window, display, cursor; };
+
+/* colours are not under test here */
+#define NV_RS_KMS_COMMIT_COLOR_DEFERRED 1
+#define KMS_LUT_C37 0
+#define kms_lut_family(d) ((void)(d), 1)
+#define kms_windows_compose(d) ((void)(d), false)
+#define kms_push_window_color(d, head, hs) ((void)0)
+#define kms_push_head_olut(d, hbase, hs) ((void)0)
+#define kms_prepare_head_color(d, head, hs, c, interlock) ((void)(interlock), 0)
+#define kms_publish_head_lut(hs) ((void)0)
 
 static u32 core_kickoffs = 0;
 static u32 win_kickoffs = 0;
@@ -236,6 +249,10 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     }
     *put += 8U;
 }
+static void nvdisp_core_update(struct nv_rs_kms_device *d, u32 update, u32 win_mask) {
+    (void)win_mask;
+    nvdisp_pb_push1(&d->core_pb, &d->core_put, NVDISP_CORE_UPDATE, update);
+}
 static void nvdisp_pb_kickoff(void *c, u32 put) {
     (void)put;
     if (c == (void *)(uintptr_t)0x100000)
@@ -247,7 +264,8 @@ static void kms_hw_push_window_off(struct nv_rs_kms_device *d, u32 h) {
     (void)d; (void)h;
     win_off_calls++;
 }
-static void kms_hw_kick_window_update(struct nv_rs_kms_device *d, u32 h, void *ctrl, bool off) {
+static void kms_hw_kick_window_update(struct nv_rs_kms_device *d, u32 h, void *ctrl, bool off, bool lut) {
+    (void)lut;
     d->heads[h].hw_win_off = off;
     nvdisp_pb_push1(&d->win_pb[h], &d->win_put[h], NVDISP_WIN_UPDATE, 1U);
     nvdisp_pb_kickoff(ctrl, d->win_put[h]);
@@ -294,7 +312,6 @@ static int ca_secondary_tile(void __iomem *core, u32 h, u32 win) {
 static void ca_restore_boot(struct nv_rs_kms_device *d, u32 h, const struct ca_boot_state *b) {
     (void)d; (void)h; (void)b;
 }
-static void ca_independent_core_update(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }
 __KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB__
 static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; }
 __KMS_DP_SLEEP_RESTORE_STUBS__

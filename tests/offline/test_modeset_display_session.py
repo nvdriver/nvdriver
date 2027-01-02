@@ -89,6 +89,7 @@ static u32 kms_rm_alloc_sized(u32 c, u32 p, u32 h, u32 cls, void *a, u32 n)
     return channel_st;
 }
 static void kms_register_hotplug_event(u32 c) { (void)c; }
+static void kms_alloc_luts(struct nv_rs_kms_device *d) { (void)d; }
 static u32 kms_rm_control(u32 c, u32 o, u32 cmd, void *p, u32 n)
 {
     (void)c; (void)o; (void)n;

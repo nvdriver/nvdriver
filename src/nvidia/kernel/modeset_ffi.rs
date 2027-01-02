@@ -1226,6 +1226,8 @@ pub struct NvRsKmsGpuCaps {
     pub bar1_phys: u64,
     pub bar1_size: u64,
     pub os_device_ptr: usize,
+    /// Modeset overlay: LUT backing can apply DRM colour state. RM query leaves this 0.
+    pub color_ready: u8,
 }
 
 #[inline(always)]
@@ -1324,6 +1326,7 @@ unsafe fn query_gpu_caps_locked(
             bar1_phys: bar1,
             bar1_size,
             os_device_ptr: info.os_device_ptr,
+            color_ready: 0,
         };
         0
     }

@@ -724,6 +724,12 @@ MOCK_HEADERS: dict[str, str] = {
         struct drm_modeset_acquire_ctx { int dummy; };
         struct drm_crtc_commit { struct completion hw_done; };
         struct drm_pending_vblank_event { int id; };
+        #define drm_dbg_atomic(dev, ...) ((void)(dev))
+        struct drm_color_lut { u16 red, green, blue, reserved; };
+        struct drm_property_blob { size_t length; void *data; };
+        static inline int drm_color_lut_size(const struct drm_property_blob *b) {
+            return (int)(b->length / sizeof(struct drm_color_lut));
+        }
         struct drm_crtc_state {
             struct drm_crtc *crtc;
             bool enable;
@@ -738,6 +744,8 @@ MOCK_HEADERS: dict[str, str] = {
             struct drm_crtc_commit *commit;
             u32 plane_mask;
             u32 connector_mask;
+            bool color_mgmt_changed;
+            struct drm_property_blob *degamma_lut, *ctm, *gamma_lut;
         };
         struct drm_crtc_funcs {
             int (*set_config)(void *);
@@ -766,8 +774,15 @@ MOCK_HEADERS: dict[str, str] = {
             const struct drm_crtc_helper_funcs *helper_private;
             struct drm_crtc_state *state;
             unsigned int index;
+            u32 gamma_size;
+            u16 *gamma_store;
             struct list_head head;
         };
+        /* the mock device reports no colour backing, so nothing may ask for these */
+        static inline void drm_crtc_enable_color_mgmt(struct drm_crtc *c, unsigned int d, bool ctm, unsigned int g) {
+            (void)c; (void)d; (void)ctm; (void)g; assert(false);
+        }
+        static inline int drm_mode_crtc_set_gamma_size(struct drm_crtc *c, int n) { (void)c; (void)n; assert(false); return -EINVAL; }
         static inline u32 drm_crtc_mask(const struct drm_crtc *c) { return 1U << c->index; }
         static inline bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *s) {
             return s->mode_changed || s->active_changed || s->connectors_changed;
@@ -1467,6 +1482,7 @@ MOCK_HEADERS: dict[str, str] = {
     "drm/drm_atomic.h": '#include "mock_drm_state.h"\n',
     "drm/drm_atomic_helper.h": '#include "mock_drm_state.h"\n',
     "drm/drm_blend.h": '#include "mock_drm_state.h"\n',
+    "drm/drm_color_mgmt.h": '#include "mock_drm_state.h"\n',
     "drm/drm_connector.h": '#include "mock_drm_state.h"\n',
     "drm/drm_crtc.h": '#include "mock_drm_state.h"\n',
     "drm/drm_drv.h": '#include "mock_drm_state.h"\n',
@@ -1482,6 +1498,7 @@ MOCK_HEADERS: dict[str, str] = {
     "drm/drm_mode_config.h": '#include "mock_drm_state.h"\n',
     "drm/drm_modeset_helper.h": '#include "mock_drm_state.h"\n',
     "drm/drm_plane.h": '#include "mock_drm_state.h"\n',
+    "drm/drm_print.h": '#include "mock_drm_state.h"\n',
     "drm/drm_prime.h": '#include "mock_drm_state.h"\n',
     "drm/drm_probe_helper.h": '#include "mock_drm_state.h"\n',
     "drm/drm_syncobj.h": '#include "mock_drm_state.h"\n',
