@@ -1083,6 +1083,20 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`prepare_video_request`) and `node.rs` (`dup_object`).
 - **Status:** open. The host tests cover placement in a simulated heap. No hardware EGM result.
 
+### SD-3756: a scattered video-memory mapping is refused on Pascal in the legacy runtime
+
+- **Stock:** `memMap_IMPL` maps video memory through `kbusMapFbAperture_GM107` (580.178.04 `kern_bus_gm107.c:3018`),
+  which lets a user mapping be discontiguous and places it in RM's own BAR1 address space.
+- **nvdriver:** with `runtime_engines=1` on a GP100, GP104, GP106 or GP107, `nv_rs_rmapi_os_map_video_scatter` returns
+  `NV_ERR_NOT_SUPPORTED` (0x56) and attaches no mapping, whether or not an engine is live.
+- **Why:** the scatter path maps through the BAR1 identity window. The legacy runtime replaces that window with a
+  dedicated BAR1 root, so a mapping made before or after the takeover could reach the wrong memory.
+- **Stock's likely reason:** Guess: RM owns every BAR1 mapping, so it has no identity window to lose.
+- **Suspect it when:** a CPU mapping of noncontiguous video memory fails with 0x56 on one of these GPUs with
+  `runtime_engines=1`, and works without it.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_map_video_scatter`, comment `stock divergence SD-3756`).
+- **Status:** open. Covered by a host fixture, not run on hardware.
+
 ### SD-5029 — Saved static BAR1 length in PCI sysfs
 
 - **Stock:** The 580.178.04 Linux PCI driver does not publish a per-binding sysfs field for the verified

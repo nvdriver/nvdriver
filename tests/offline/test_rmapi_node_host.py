@@ -745,6 +745,7 @@ MOCK_HEADERS: dict[str, str] = {
             int order;
         };
         static inline int page_count(struct page *page) { return page ? page->refs : 0; }
+        static inline int page_ref_count(const struct page *page) { return page ? page->refs : 0; }
         static inline bool PageCompound(struct page *page) { (void)page; return false; }
         static inline bool PageHighMem(struct page *page) { (void)page; return false; }
         static inline bool PageSlab(struct page *page) { (void)page; return false; }

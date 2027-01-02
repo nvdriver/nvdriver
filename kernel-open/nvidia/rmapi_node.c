@@ -4125,7 +4125,7 @@ static void nv_rs_rmapi_free_page_array(struct page **pages, u64 count);
 
 static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count, int retain_mb)
 {
-    u64 index = 0;
+    u64 index = 0, pooled = 0;
     u64 cap_pages = retain_mb > 0 ? (((u64)(unsigned int)retain_mb << 20) >> PAGE_SHIFT)
                                     : (retain_mb < 0 ? U64_MAX : 0ULL);
 
@@ -4133,13 +4133,20 @@ static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count, int ret
     /* Push in reverse so LIFO pop_hot_batch returns contiguous order-9 runs in forward order,
      * and stop immediately once a positive retention cap is reached so large frees never bloat. */
     while (index < count && nv_rs_sysmem_pool_len() < cap_pages) {
-        if (!nv_rs_sysmem_pool_push(pages[count - 1 - index]))
-            break;
+        struct page *page = pages[count - 1 - index];
+
+        if (page_ref_count(page) == 1) {
+            if (!nv_rs_sysmem_pool_push(page))
+                break;
+            /* Only successful pushes leave the release prefix, even on early exit. */
+            swap(pages[count - 1 - index], pages[count - 1 - pooled]);
+            pooled++;
+        }
         index++;
     }
     mutex_unlock(&nv_rs_sysmem_pool_lock);
-    if (index < count)
-        nv_rs_rmapi_free_page_array(pages, count - index);
+    if (pooled < count)
+        nv_rs_rmapi_free_page_array(pages, count - pooled);
 }
 
 /*
@@ -11254,6 +11261,11 @@ u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descript
     return nv_rs_rmapi_map_io(gpu_id, true, offset, length, true, descriptor, address);
 }
 
+static bool nv_rs_rmapi_pascal_runtime(u32 gpu)
+{
+    return nv_rs_rmapi_gpu_nodes[gpu].pascal_userd_gpu && nv_rs_runtime_engines();
+}
+
 /* Attaches a BAR1 video-memory IO mapping context (0x40 video memory / USERD) to a
  * device-node file and returns BAR1 + offset. Sub-page lengths/offsets (e.g. 0x200-byte
  * Volta USERD) are rounded to enclosing pages for remap_pfn_range while returning the exact
@@ -11281,7 +11293,7 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
+    } else if (nv_rs_rmapi_pascal_runtime(context->gpu)) {
         /* Do not create an identity-window mapping before or after BAR1 takeover. */
         status = 0x56; /* NV_ERR_NOT_SUPPORTED */
     } else if (nv_rs_dyn_bar1_file_busy(context)) {
@@ -11414,6 +11426,11 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         context->gpu >= NV_RS_RMAPI_MAX_GPUS || !nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
+    if (nv_rs_rmapi_pascal_runtime(context->gpu)) {
+        /* No identity-window mapping before or after BAR1 takeover (stock divergence SD-3756). */
+        fput(target);
+        return 0x56; /* NV_ERR_NOT_SUPPORTED */
     }
     if (nv_rs_dyn_bar1_file_busy(context)) {
         fput(target);
@@ -11617,7 +11634,8 @@ u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address
         return NV_RS_STATUS_INVALID_ARGUMENT;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
-    if (!alloc) {
+    if (!alloc || alloc->external_dma) {
+        /* An external-DMA record has no page array to map. NvRmMapMemory refuses its UserPages backing before this. */
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
         total = alloc->count << PAGE_SHIFT;
@@ -13184,7 +13202,7 @@ static u32 nv_rs_dmabuf_resolve_one(u64 owner, u64 control_owner, bool admin, u3
         !nv_rs_rmapi_gpu_nodes[res->gpu_minor].pdev)
         goto unpin;
     st = 0x00000056u; /* NV_ERR_NOT_SUPPORTED: BAR1 may be reprogrammed under the export */
-    if (nv_rs_rmapi_gpu_nodes[res->gpu_minor].pascal_userd_gpu && nv_rs_runtime_engines())
+    if (nv_rs_rmapi_pascal_runtime(res->gpu_minor))
         goto unpin;
     gpu_pdev = nv_rs_rmapi_gpu_nodes[res->gpu_minor].pdev;
     st = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT: cross-GPU mix */
@@ -13394,7 +13412,7 @@ static noinline int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t
             }
         }
         /* A raw export could outlive a reprogramming of the aperture. */
-        if (pdev && nv_rs_rmapi_gpu_nodes[gpu].pascal_userd_gpu && nv_rs_runtime_engines())
+        if (pdev && nv_rs_rmapi_pascal_runtime(gpu))
             pdev = NULL;
         if (pdev) {
             pci_dev_get(pdev);
@@ -14938,7 +14956,7 @@ u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents,
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
-    if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
+    if (nv_rs_rmapi_pascal_runtime(context->gpu)) {
         fput(target);
         return 0x56; /* NV_ERR_NOT_SUPPORTED */
     }
