@@ -936,8 +936,7 @@ fn map_r470<const R: usize, const C: usize>(
     entries: &[Vec<u8>],
     count: u64,
 ) -> u32 {
-    let route =
-        ioctl::route_for_file_ext(false, true, ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
+    let route = ioctl::route_for_file_ext(false, true, ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
     let mut block = vec![0u8; route.size];
     put64(&mut block, 0, base);
     put64(&mut block, 8, length);
@@ -6034,8 +6033,14 @@ fn r470_external_mapping_parses_the_32_gpu_layout() {
     );
     let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
     let one = core::slice::from_ref(&default);
-    assert_eq!(map_r470(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 33), ARGUMENT);
-    assert_eq!(map_r470(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 1), 0);
+    assert_eq!(
+        map_r470(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 33),
+        ARGUMENT
+    );
+    assert_eq!(
+        map_r470(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 1),
+        0
+    );
     assert_eq!(
         file.external_object(0x2_0000_0000, 0x40_0000),
         Some((0xc1d0_0001, 0x5c00_0052, 0))
