@@ -251,6 +251,50 @@ pub fn read_live_sci_fan_pwm_fxp16(cfg0: u32, cfg1: u32, inverted: bool) -> Opti
     pwm_ratio_to_fxp16(duty, period)
 }
 
+/// GM107+ PGC6 SCI PWM period/config register (`0x10eb10`, low 13 bits are the period).
+pub const GM107_PWM_DIV_REG: u32 = 0x0010_eb10;
+/// GM107+ PGC6 SCI PWM duty register (`0x10eb14`, low 13 bits are the duty).
+pub const GM107_PWM_DUTY_REG: u32 = 0x0010_eb14;
+
+/// Decodes GM107/GP10x SCI PWM period and duty registers to Linux hwmon `pwm1`
+/// (`0..=255`). Rejects bus-error words, periods outside
+/// [`crate::gpu::gp10x_fan::is_sane_pwm_period`], and duties above the period.
+/// When `inverted` is `true`, logical duty is `period - raw_duty`.
+pub fn decode_gm107_pwm_255(div_reg: u32, duty_reg: u32, inverted: bool) -> Option<u8> {
+    if is_bus_error(div_reg) || is_bus_error(duty_reg) {
+        return None;
+    }
+    let period = div_reg & crate::gpu::gp10x_fan::PWM_PERIOD_MASK;
+    let raw_duty = duty_reg & crate::gpu::gp10x_fan::PWM_PERIOD_MASK;
+    if !crate::gpu::gp10x_fan::is_sane_pwm_period(period) || raw_duty > period {
+        return None;
+    }
+    let effective_duty = if inverted {
+        period - raw_duty
+    } else {
+        raw_duty
+    };
+    Some(((effective_duty * 255 + period / 2) / period).min(255) as u8)
+}
+
+/// Reads GM107 SCI PWM period and duty through `read` and decodes them to hwmon
+/// `pwm1`. A refused read (`None`) yields `None` without decoding a partial value.
+pub fn read_gm107_pwm_255(mut read: impl FnMut(u32) -> Option<u32>, inverted: bool) -> Option<u8> {
+    let div = read(GM107_PWM_DIV_REG)?;
+    let duty = read(GM107_PWM_DUTY_REG)?;
+    decode_gm107_pwm_255(div, duty, inverted)
+}
+
+/// Decodes GT215-GM107 tachometer control and edge-count registers to RPM
+/// (`count * 60 / 2`, i.e. `count * 30`). Returns `None` when the tachometer is
+/// disabled (control bit 0 clear) or either word is a bus error.
+pub fn decode_gt215_tach_rpm(ctrl_reg: u32, count_reg: u32) -> Option<u32> {
+    if is_bus_error(ctrl_reg) || is_bus_error(count_reg) || (ctrl_reg & 1) == 0 {
+        return None;
+    }
+    Some((count_reg & 0xffff) * 30)
+}
+
 /// Thermal word that stock hands to the PMU as the `MAXFAN` event mask, whole
 /// and unmasked (`_nv059084rm` `0xa8a610`). The name is ours.
 pub const THERM_MAX_FAN_EVENTS: u32 = 0x0002_04b0;
@@ -976,6 +1020,63 @@ mod tests {
         );
         assert_eq!(read_live_sci_fan_pwm_fxp16(0xbadf_5040, 500, true), None);
         assert_eq!(read_live_sci_fan_pwm_fxp16(cfg0, u32::MAX, true), None);
+    }
+
+    #[test]
+    fn gm107_pwm_and_gt215_tach_decode() {
+        // Active-low vectors: period 1000, duty 935 (0x3a7) -> 17, duty 808 (0x328)
+        // -> 49, duty 966 (0x3c6) -> 9; non-inverted duty 500 -> 128.
+        assert_eq!(
+            decode_gm107_pwm_255(0x1900_03e8, 0x0000_03a7, true),
+            Some(17)
+        );
+        assert_eq!(
+            decode_gm107_pwm_255(0x1900_03e8, 0x0000_0328, true),
+            Some(49)
+        );
+        assert_eq!(
+            decode_gm107_pwm_255(0x1900_03e8, 0x0000_03c6, true),
+            Some(9)
+        );
+        assert_eq!(
+            decode_gm107_pwm_255(0x1900_03e8, 0x0000_01f4, false),
+            Some(128)
+        );
+        // A 25 kHz board (period 1080) decodes like the 27 kHz one.
+        assert_eq!(
+            decode_gm107_pwm_255(0x1900_0438, 0x0000_021c, false),
+            Some(128)
+        );
+        assert_eq!(
+            decode_gm107_pwm_255(0x1900_0438, 0x0000_021c, true),
+            Some(128)
+        );
+        // Periods outside the fan gate's 540..=2700 window are not decoded.
+        assert_eq!(decode_gm107_pwm_255(0x1900_021b, 0x0000_0100, true), None);
+        assert_eq!(decode_gm107_pwm_255(0x1900_0a8d, 0x0000_0100, true), None);
+        assert_eq!(decode_gm107_pwm_255(0x1900_0000, 0x0000_0000, true), None);
+        // A bus error or a duty above the period is rejected.
+        assert_eq!(decode_gm107_pwm_255(0xbadf_0000, 0x0000_03a7, true), None);
+        assert_eq!(decode_gm107_pwm_255(0x1900_03e8, 0x0000_03e9, true), None);
+
+        // A refused duty read publishes nothing; a duty that really reads 0 is decoded.
+        let regs = |duty: Option<u32>| {
+            move |reg: u32| match reg {
+                GM107_PWM_DIV_REG => Some(0x1900_03e8),
+                GM107_PWM_DUTY_REG => duty,
+                _ => None,
+            }
+        };
+        assert_eq!(read_gm107_pwm_255(regs(None), false), None);
+        assert_eq!(read_gm107_pwm_255(regs(None), true), None);
+        assert_eq!(read_gm107_pwm_255(|_| None, true), None);
+        assert_eq!(read_gm107_pwm_255(regs(Some(0)), false), Some(0));
+        assert_eq!(read_gm107_pwm_255(regs(Some(0)), true), Some(255));
+        assert_eq!(read_gm107_pwm_255(regs(Some(0x3a7)), true), Some(17));
+
+        assert_eq!(decode_gt215_tach_rpm(0, 100), None);
+        assert_eq!(decode_gt215_tach_rpm(1, 50), Some(1500));
+        assert_eq!(decode_gt215_tach_rpm(0xbadf_0001, 50), None);
     }
 }
 

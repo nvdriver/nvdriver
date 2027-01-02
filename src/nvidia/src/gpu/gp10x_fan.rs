@@ -46,6 +46,11 @@ pub const POLICY_SCRATCH_BYTES: usize = POLICY_OBJECT_BYTES;
 pub const PWM_CONFIG_REG: u32 = 0x0010_eb10;
 pub const EXPECTED_PWM_CONFIG: u32 = 0x1900_03e8;
 pub const PWM_PERIOD_MASK: u32 = 0x1fff;
+/// Plausible live SCI fan PWM period bounds at the 27 MHz XTAL: 540..=2700
+/// (50 kHz..=10 kHz), bracketing the 21-28 kHz 4-wire PWM range while rejecting
+/// zero, coarse dividers, and the saturated `PWM_PERIOD_MASK` field.
+pub const MIN_PWM_PERIOD: u32 = 540;
+pub const MAX_PWM_PERIOD: u32 = 2700;
 pub const THERM_REF_REG: u32 = 0x0002_04b0;
 pub const EXPECTED_THERM_REF: u32 = 0x0000_0060;
 
@@ -133,6 +138,14 @@ pub fn is_supported_device(pci_id: u32) -> bool {
 
 pub fn registers_match(pwm_cfg0: u32, therm_ref: u32) -> bool {
     pwm_cfg0 == EXPECTED_PWM_CONFIG && therm_ref == EXPECTED_THERM_REF
+}
+
+/// Returns `true` when `pwm_period` is a nonzero 13-bit period inside the
+/// plausible GM107/GP10x SCI fan PWM window.
+pub fn is_sane_pwm_period(pwm_period: u32) -> bool {
+    pwm_period != 0
+        && (pwm_period & !PWM_PERIOD_MASK) == 0
+        && (MIN_PWM_PERIOD..=MAX_PWM_PERIOD).contains(&pwm_period)
 }
 
 fn sfxp11_5_to_24_8(raw: i16) -> i32 {
@@ -275,6 +288,7 @@ impl FanTables {
             || pwm_func != DCB_GPIO_FUNC_FAN
             || pwm_freq == 0
             || SCI_FAN_CLOCK_HZ / pwm_freq != pwm_period
+            || !is_sane_pwm_period(pwm_period)
             || rpm_min > rpm_max
             || rpm_max == 0
             || flags1 != 0
@@ -728,6 +742,19 @@ mod tests {
         assert_eq!(idx::u32(&policy, 0x48), 40 << 8);
         // (3000 - 2000) / (85 - 70) = 66.6667 RPM/C -> round(66.6667 * 256) = 17067 = 0x42ab
         assert_eq!(idx::u32(&policy, 0x50), 0x42ab);
+    }
+
+    #[test]
+    fn sane_sci_pwm_period_window() {
+        assert!(!is_sane_pwm_period(0));
+        assert!(!is_sane_pwm_period(MIN_PWM_PERIOD - 1));
+        assert!(is_sane_pwm_period(MIN_PWM_PERIOD));
+        assert!(is_sane_pwm_period(1000));
+        assert!(is_sane_pwm_period(1080));
+        assert!(is_sane_pwm_period(MAX_PWM_PERIOD));
+        assert!(!is_sane_pwm_period(MAX_PWM_PERIOD + 1));
+        assert!(!is_sane_pwm_period(PWM_PERIOD_MASK));
+        assert!(!is_sane_pwm_period(PWM_PERIOD_MASK + 1));
     }
 
     #[test]
