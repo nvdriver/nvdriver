@@ -201,6 +201,8 @@ impl CeMapping {
     /// GP100..GP108) when the GV100 9-PCE crossbar register set does not apply.
     pub fn default_for_arch(arch: [u32; 3]) -> Option<Self> {
         match arch[0] {
+            // Kepler (GK104): CE0, CE1, CE2 (present=0x07).
+            0x0e0 => Some(Self::from_present_mask(0x07, 0)),
             // Maxwell1 (GM107/GM108): async CE0 + GRCE CE2 (present=0x05; stock 580 M10 #245).
             0x110 => Some(Self::from_present_mask(0x05, 0)),
             // Maxwell2: GM206 exposes CE0 + GRCE CE2 (0x05); GM200/GM204 expose CE0/CE1 + CE2 (0x07).
@@ -280,7 +282,7 @@ impl CeMapping {
         let all = (1u32 << REGISTERS.len()) - 1;
         let grce = all & !((1u32 << PCE_COUNT) - 1);
         match arch[0] {
-            0x110 | 0x120 => 0,
+            0x0e0 | 0x110 | 0x120 => 0,
             0x130 | 0x150 => ((1u32 << Self::pce_window(arch).0) - 1) | grce,
             _ => all,
         }
@@ -319,7 +321,7 @@ impl CeMapping {
         values: &[u32; PCE_COUNT + GRCE_COUNT],
     ) -> Option<Self> {
         match arch[0] {
-            0x110 | 0x120 => Self::default_for_arch(arch),
+            0x0e0 | 0x110 | 0x120 => Self::default_for_arch(arch),
             0x130 | 0x150 => {
                 let (pce_count, max_lce) = Self::pce_window(arch);
                 Self::decode_partial_pce(arch, values, pce_count, max_lce)
@@ -541,6 +543,94 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
     status::OK
 }
 
+/// 0x20800123 `NV2080_CTRL_CMD_GPU_GET_ENGINES` (v1 nested list):
+/// `{ u32 engineCount; u32 pad; NvP64 engineList; }`.
+#[inline(never)]
+pub fn engines_v1_for_arch(
+    arch: [u32; 3],
+    stage: Stage,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let req_count = crate::le::idx::u32(params, 0) as usize;
+    let list_ptr = crate::le::idx::u64(params, 8);
+    if list_ptr != 0 {
+        if req_count == 0 || req_count > 256 {
+            return status::INVALID_ARGUMENT;
+        }
+        if nested.len() < 4 * req_count {
+            return status::INVALID_POINTER;
+        }
+    }
+    let mut count = 0usize;
+    for (_, descriptor, valid, reported) in ENGINE_TABLE.iter() {
+        if !valid || !class_db::stage_records(arch, stage).any(|(_, engine)| engine == *descriptor)
+        {
+            continue;
+        }
+        if list_ptr != 0 {
+            if count < req_count {
+                crate::le::idx::put_u32(nested, 4 * count, *reported);
+            } else {
+                break;
+            }
+        }
+        count += 1;
+    }
+    crate::le::idx::put_u32(params, 0, count as u32);
+    status::OK
+}
+
+/// 0x20800124 `NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST` (v1 nested list):
+/// `{ u32 engineType; u32 numClasses; NvP64 classList; }`.
+#[inline(never)]
+pub fn engine_classlist_for_arch(
+    arch: [u32; 3],
+    stage: Stage,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let eng_type = crate::le::idx::u32(params, 0);
+    if eng_type == 0 || eng_type == u32::MAX {
+        return status::INVALID_ARGUMENT;
+    }
+    let req_count = crate::le::idx::u32(params, 4) as usize;
+    let list_ptr = crate::le::idx::u64(params, 8);
+    if list_ptr != 0 && (req_count == 0 || nested.len() < 4 * req_count) {
+        return status::INVALID_POINTER;
+    }
+    let descriptor = ENGINE_TABLE
+        .iter()
+        .find(|(_, _, valid, reported)| *valid && *reported == eng_type)
+        .map(|(_, d, _, _)| *d);
+    let Some(descriptor) = descriptor else {
+        crate::le::idx::put_u32(params, 4, 0);
+        return status::OK;
+    };
+    let mut count = 0usize;
+    for (class, engine) in class_db::records_for_arch(arch, stage) {
+        if engine != descriptor {
+            continue;
+        }
+        if list_ptr != 0 {
+            if count < req_count {
+                crate::le::idx::put_u32(nested, 4 * count, class);
+            } else {
+                break;
+            }
+        }
+        count += 1;
+    }
+    crate::le::idx::put_u32(params, 4, count as u32);
+    status::OK
+}
+
 /// The engine types that 0x20800170 answers, in its order.
 pub fn engine_types(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = u32> + Clone {
     // By reference: iterating the table by value copies it with a memcpy call, which the
@@ -701,5 +791,39 @@ mod tests {
 
         // Volta (GV100) still fails closed on any 0xbad register word.
         assert!(CeMapping::from_registers_for_arch([0x140, 0, 0xa1], &gp102_regs).is_none());
+    }
+
+    #[test]
+    fn kepler_ce_topology_and_v1_engine_queries() {
+        let gk104 = [0x0e0, 4, 0xa1];
+        assert_eq!(CeMapping::words_used(gk104), 0);
+        let ce = CeMapping::default_for_arch(gk104).expect("gk104 default ce");
+        assert_eq!((!ce.stubbed()) & 0x07, 0x07);
+
+        let stage = Stage::Loaded(DisplayFuse { jtag: 0, fuse: 0 }, ce.stubbed());
+        let mut params = [0u8; 16];
+        let mut nested = [0u8; 256];
+        assert_eq!(
+            engines_v1_for_arch(gk104, stage, &mut params, &mut []),
+            status::OK
+        );
+        let count = crate::le::idx::u32(&params, 0) as usize;
+        assert!(count > 0);
+        crate::le::idx::put_u32(&mut params, 0, count as u32);
+        crate::le::idx::put_u64(&mut params, 8, 0x1000);
+        assert_eq!(
+            engines_v1_for_arch(gk104, stage, &mut params, &mut nested),
+            status::OK
+        );
+        assert_eq!(crate::le::idx::u32(&params, 0) as usize, count);
+
+        // First engine classlist query (with GR engine type 0x1).
+        let mut cls_params = [0u8; 16];
+        crate::le::idx::put_u32(&mut cls_params, 0, 0x1);
+        assert_eq!(
+            engine_classlist_for_arch(gk104, stage, &mut cls_params, &mut []),
+            status::OK
+        );
+        assert!(crate::le::idx::u32(&cls_params, 4) > 0);
     }
 }
