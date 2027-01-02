@@ -2818,7 +2818,7 @@ const NOTE_GM107_GDDR5_CONFIG0: u32 = 0x4c47_00bd;
 const NOTE_GM107_GDDR5_RESTORE: u32 = 0x4c47_00be;
 /// `install_legacy_golden_gr` rejected the GP104 golden GR handoff; the session is stopped immediately.
 #[cfg(not(nv_rs_edu_guest))]
-const NOTE_LEGACY_GOLDEN_GR_REJECT: u32 = 0x4c47_00bf;
+const NOTE_LEGACY_GOLDEN_GR_REJECT: u32 = 0x4c47_00c0;
 
 #[cfg(any(not(nv_rs_edu_guest), test))]
 #[inline(never)]
@@ -2838,7 +2838,7 @@ where
         return (Some(session), None);
     }
     on_reject();
-    (None, stop(session).err())
+    (None, Some(stop(session).err().unwrap_or(-5)))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2869,30 +2869,6 @@ fn attach_gp104_golden_handoff_for_boot(
         },
         |s| s.stop(lease, pack_ref.as_ref()),
     )
-}
-
-/// Ends the PMU session of a stopping runtime. `Session::stop` resets PGRAPH, so a session whose
-/// golden context let GR channels bind first has the engine retired. If that fails, the session is
-/// retained instead of stopped: channels may still be bound (stock divergence SD-5253).
-/// Returns the retirement result if it ran here, and the stop error.
-#[cfg(any(not(nv_rs_edu_guest), test))]
-#[inline(never)]
-fn stop_pmu_session<S>(
-    session: S,
-    has_golden: bool,
-    retire: impl FnOnce() -> Result<(), i32>,
-    stop: impl FnOnce(S) -> Result<(), i32>,
-    retain: impl FnOnce(S),
-) -> (Option<Result<(), i32>>, Option<i32>) {
-    if !has_golden {
-        return (None, stop(session).err());
-    }
-    let retired = retire();
-    if retired.is_err() {
-        retain(session);
-        return (Some(retired), None);
-    }
-    (Some(retired), stop(session).err())
 }
 
 /// `gp104_mclk_p0=1`: `gp104_mclk_check::Preflight::note_word`, or `u32::MAX` when the
@@ -4991,11 +4967,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         Ok(session) => {
                             #[cfg(not(nv_rs_edu_guest))]
                             {
-                                let (attached, stop_err) =
+                                let (attached, handoff_err) =
                                     attach_gp104_golden_handoff_for_boot(pci, lease, fw, session);
-                                if let Some(err) = stop_err {
-                                    pmu_i2c_err = Some(err);
-                                }
+                                pmu_i2c_err = handoff_err;
                                 attached
                             }
                             #[cfg(nv_rs_edu_guest)]
@@ -5279,23 +5253,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 None
             };
-            let (early_retired, stop_err) = if let Some(session) = pmu_i2c.take() {
+            let stop_err = if let Some(session) = pmu_i2c.take() {
                 let pack_ref = gp104_runtime_fw
                     .as_ref()
                     .and_then(|r| r.as_ref().ok())
                     .and_then(|l| l.pack().ok());
-                let has_golden = session.golden_gr_handoff().is_some();
-                stop_pmu_session(
-                    session,
-                    has_golden,
-                    // SAFETY: `_api` holds `nv_rs_rm_api_lock`, no other locks are held here, and
-                    // `lease` keeps `pci` live.
-                    || crate::rmapi_node::deactivate_runtime(pci),
-                    |s| s.stop(lease, pack_ref.as_ref()),
-                    |s| s.retain(lease),
-                )
+                session.stop(lease, pack_ref.as_ref()).err()
             } else {
-                (None, None)
+                None
             };
             #[cfg(not(nv_rs_edu_guest))]
             let stop_err = events_stop_err.or(stop_err);
@@ -5356,10 +5321,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             if profile.id == ChipId::Gp100 {
                 crate::gp100_events::stop(pci);
             }
-            let retired = match early_retired {
-                Some(retired) => retired,
-                None => crate::rmapi_node::deactivate_runtime(pci),
-            };
+            let retired = crate::rmapi_node::deactivate_runtime(pci);
             // Only reset PGRAPH to unload the netlist Falcons after RMAPI confirms engines
             // retired; otherwise leave active work undisturbed as master does.
             if let Err(err) =
@@ -10000,42 +9962,6 @@ mod pm_verify_tests {
     }
 
     #[test]
-    fn stop_pmu_session_retires_golden_channels_before_the_stop() {
-        let run = |has_golden: bool, retired: Result<(), i32>, stopped: Result<(), i32>| {
-            let calls = core::cell::RefCell::new(std::vec::Vec::new());
-            let result = super::stop_pmu_session(
-                42u32,
-                has_golden,
-                || {
-                    calls.borrow_mut().push("retire");
-                    retired
-                },
-                |_| {
-                    calls.borrow_mut().push("stop");
-                    stopped
-                },
-                |_| calls.borrow_mut().push("retain"),
-            );
-            (result, calls.into_inner())
-        };
-        // Without a golden context the caller retires the engine later, as before.
-        assert_eq!(run(false, Ok(()), Err(-5)), ((None, Some(-5)), std::vec!["stop"]));
-        assert_eq!(
-            run(true, Ok(()), Ok(())),
-            ((Some(Ok(())), None), std::vec!["retire", "stop"])
-        );
-        assert_eq!(
-            run(true, Ok(()), Err(-5)),
-            ((Some(Ok(())), Some(-5)), std::vec!["retire", "stop"])
-        );
-        // A failed retirement must never reach the stop, which resets PGRAPH.
-        assert_eq!(
-            run(true, Err(-16), Ok(())),
-            ((Some(Err(-16)), None), std::vec!["retire", "retain"])
-        );
-    }
-
-    #[test]
     fn attach_gp104_golden_handoff_stops_session_on_reject() {
         // 1. No handoff: keeps session without invoking install, reject, or stop.
         let (mut install_n, mut reject_n, mut stop_n) = (0usize, 0usize, 0usize);
@@ -10071,7 +9997,7 @@ mod pm_verify_tests {
         );
         assert_eq!((s, err, install_n, reject_n, stop_n), (Some(42), None, 1, 0, 0));
 
-        // 3. Install rejected, stop succeeds: logs reject, stops session, returns None.
+        // 3. Install rejected, stop succeeds: reports a startup error to skip the park loop.
         let (mut install_n, mut reject_n, mut stop_n) = (0usize, 0usize, 0usize);
         let (s, err) = super::attach_gp104_golden_handoff(
             42u32,
@@ -10087,7 +10013,7 @@ mod pm_verify_tests {
                 Ok(())
             },
         );
-        assert_eq!((s, err, install_n, reject_n, stop_n), (None, None, 1, 1, 1));
+        assert_eq!((s, err, install_n, reject_n, stop_n), (None, Some(-5), 1, 1, 1));
 
         // 4. Install rejected, stop fails: logs reject, stops session, propagates stop error.
         let (mut install_n, mut reject_n, mut stop_n) = (0usize, 0usize, 0usize);
@@ -10102,9 +10028,9 @@ mod pm_verify_tests {
             |v| {
                 assert_eq!(v, 42);
                 stop_n += 1;
-                Err(-5)
+                Err(-16)
             },
         );
-        assert_eq!((s, err, install_n, reject_n, stop_n), (None, Some(-5), 1, 1, 1));
+        assert_eq!((s, err, install_n, reject_n, stop_n), (None, Some(-16), 1, 1, 1));
     }
 }
