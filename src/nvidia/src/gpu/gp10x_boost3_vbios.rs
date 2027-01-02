@@ -137,6 +137,7 @@ fn checked_dcb_table(
     version: u8,
     min_hsz: usize,
     min_esz: usize,
+    allow_empty: bool,
     err: Boost3Refusal,
 ) -> Result<(&[u8], &[u8], usize, usize), Boost3Refusal> {
     if tbl.len() < 4 {
@@ -147,7 +148,7 @@ fn checked_dcb_table(
         version,
         min_hsz,
         min_esz,
-        false,
+        allow_empty,
         usize::from(tbl[1]),
         usize::from(tbl[3]),
         usize::from(tbl[2]),
@@ -246,7 +247,9 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
 }
 
 const MAX_VOLT_RAIL_ENTRIES: usize = 4;
+const MAX_POWER_POLICY_ENTRIES: usize = 32;
 const MAX_THERMAL_POLICY_ENTRIES: usize = 16;
+const MAX_ICCSENSE_ENTRIES: usize = 16;
 
 fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal> {
     let tbl = required_perf_table(rom, perf, BIT_P_VOLT_RAIL_PTR, Boost3Refusal::VoltRailTable)?;
@@ -269,8 +272,11 @@ fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boo
         BIT_P_POWER_POLICY_PTR,
         Boost3Refusal::PowerPolicyTable,
     )?;
-    let (_, entries, esz) =
+    let (header, entries, esz) =
         checked_vbios_table(tbl, 0x30, 38, 46, false, Boost3Refusal::PowerPolicyTable)?;
+    if usize::from(header[3]) > MAX_POWER_POLICY_ENTRIES {
+        return Err(Boost3Refusal::PowerPolicyTable);
+    }
     let mut found: Option<(u32, u32, u32)> = None;
     for entry in entries.chunks_exact(esz) {
         if entry[0] == POWER_POLICY_TYPE_TOTAL_GPU && entry[1] == 0 {
@@ -345,7 +351,10 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
             .ok_or(Boost3Refusal::Ina3221Vbios)?,
     );
     let dcb_tail = rom.get(dcb_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
-    let (dcb, _, _, _) = checked_dcb_table(dcb_tail, 0x41, 0x16, 8, Boost3Refusal::Ina3221Vbios)?;
+    // Root DCB 4.1 may legitimately have zero display output entries on display-less boards
+    // (such as Tesla P40); only the header pointers (+0x04 CCB, +0x12 EXTDEV) are consumed.
+    let (dcb, _, _, _) =
+        checked_dcb_table(dcb_tail, 0x41, 0x16, 8, true, Boost3Refusal::Ina3221Vbios)?;
     if le::get::u32(dcb, 6) != Some(DCB_SIGNATURE) {
         return Err(Boost3Refusal::Ina3221Vbios);
     }
@@ -362,14 +371,17 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
     let i2c_tail = rom.get(i2c_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
     let ext_tail = rom.get(ext_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
     let (i2c_hdr, i2c_entries, ccb_esz, i2c_cnt) =
-        checked_dcb_table(i2c_tail, 0x41, 5, 4, Boost3Refusal::Ina3221Vbios)?;
+        checked_dcb_table(i2c_tail, 0x41, 5, 4, false, Boost3Refusal::Ina3221Vbios)?;
     let (_, ext_entries, ext_esz, ext_cnt) =
-        checked_dcb_table(ext_tail, 0x40, 5, 4, Boost3Refusal::Ina3221Vbios)?;
+        checked_dcb_table(ext_tail, 0x40, 5, 4, false, Boost3Refusal::Ina3221Vbios)?;
 
     // BIT 'P' +0x28 Power Sensors / ICCSENSE v2.0 (Nouveau bios/iccsense.c + PMGR_27 mmiotrace).
     let ps = required_perf_table(rom, perf, BIT_P_ICCSENSE_PTR, Boost3Refusal::Ina3221Vbios)?;
-    let (_, ps_entries, ps_esz) =
+    let (ps_hdr, ps_entries, ps_esz) =
         checked_vbios_table(ps, 0x20, 8, 13, false, Boost3Refusal::Ina3221Vbios)?;
+    if usize::from(ps_hdr[3]) > MAX_ICCSENSE_ENTRIES {
+        return Err(Boost3Refusal::Ina3221Vbios);
+    }
 
     let mut found: Option<Ina3221Config> = None;
     for entry in ps_entries.chunks_exact(ps_esz) {
@@ -1248,6 +1260,55 @@ mod tests {
                 Err(Boost3Refusal::ThermalPolicyTable)
             );
         }
+
+        // Display-less Tesla P40 image (root DCB 4.1 output count == 0, thermal policy omitted)
+        // MUST be admitted cleanly with the 84 C thermal fallback and intact INA3221 config.
+        let mut p40_headless = rom.clone();
+        p40_headless[0x0a02] = 0; // DCB output count = 0
+        p40_headless[perf_off + 0x50..perf_off + 0x54].fill(0); // Thermal Policy omitted
+        let p40_cfg =
+            Boost3VbiosConfig::from_rom(&p40_headless, GP102_BOOT0, PCI_ID_TESLA_P40).unwrap();
+        assert_eq!(p40_cfg.thermal_target_c, DEFAULT_THERMAL_TARGET_C);
+        assert_eq!(
+            p40_cfg.ina3221,
+            Ina3221Config {
+                port: 2,
+                addr_7bit: 0x40,
+                shunt_mohm: [5, 5, 5],
+            }
+        );
+
+        // Power Policy entry count exceeding MAX_POWER_POLICY_ENTRIES (33 > 32) fails closed
+        // even when all 33 complete 46-byte entries fit inside the ROM with a valid TOTAL_GPU row.
+        let mut too_many_pp = rom.clone();
+        let pp_pos = 0x2000usize; // 38 + 33 * 46 = 1556 bytes (fits inside 0x3000 ROM)
+        too_many_pp[perf_off + 0x2c..perf_off + 0x30]
+            .copy_from_slice(&(pp_pos as u32).to_le_bytes());
+        too_many_pp[pp_pos..pp_pos + 4].copy_from_slice(&[0x30, 38, 46, 33]);
+        let pp_row0 = pp_pos + 38;
+        too_many_pp[pp_row0] = POWER_POLICY_TYPE_TOTAL_GPU;
+        too_many_pp[pp_row0 + 1] = 0;
+        too_many_pp[pp_row0 + 2..pp_row0 + 6].copy_from_slice(&125_000u32.to_le_bytes());
+        too_many_pp[pp_row0 + 6..pp_row0 + 10].copy_from_slice(&250_000u32.to_le_bytes());
+        too_many_pp[pp_row0 + 10..pp_row0 + 14].copy_from_slice(&300_000u32.to_le_bytes());
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&too_many_pp, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+
+        // ICCSENSE entry count exceeding MAX_ICCSENSE_ENTRIES (17 > 16) fails closed even when
+        // all 17 complete 21-byte entries fit inside the ROM with one valid INA3221 row.
+        let mut too_many_icc = rom.clone();
+        let icc_pos = 0x2800usize; // 8 + 17 * 21 = 365 bytes (fits inside 0x3000 ROM)
+        too_many_icc[perf_off + 0x28..perf_off + 0x2c]
+            .copy_from_slice(&(icc_pos as u32).to_le_bytes());
+        too_many_icc[icc_pos..icc_pos + 8].copy_from_slice(&[0x20, 8, 21, 17, 0, 0, 0, 0]);
+        too_many_icc[icc_pos + 8..icc_pos + 8 + 11]
+            .copy_from_slice(&[1, 0, 1, 0, 0, 0, 5, 0, 5, 0, 5]);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&too_many_icc, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
+        );
     }
 
     #[test]
