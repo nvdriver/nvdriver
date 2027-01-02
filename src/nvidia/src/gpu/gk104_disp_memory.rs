@@ -246,6 +246,14 @@ impl<R: RegisterIo> PraminMemory<R> {
         }
     }
 
+    pub const fn from_window(io: R, window: pramin::Window) -> Self {
+        Self { io, window }
+    }
+
+    pub fn into_window(self) -> pramin::Window {
+        self.window
+    }
+
     /// Reads a BAR0 register through the same access as the window.
     pub fn register(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.io.read32(offset)
@@ -458,6 +466,10 @@ pub struct FastMemory<R: RegisterIo, W: WcWindow> {
 }
 
 impl<R: RegisterIo, W: WcWindow> FastMemory<R, W> {
+    pub fn into_window(self) -> pramin::Window {
+        self.window.into_window()
+    }
+
     pub const fn new(
         window: PraminMemory<R>,
         wc: Option<WcRegion<W>>,

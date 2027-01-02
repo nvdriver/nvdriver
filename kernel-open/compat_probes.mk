@@ -257,3 +257,15 @@ endif
 ifeq ($(shell grep -qsw 'NR_KERNEL_MISC_RECLAIMABLE' $(srctree)/include/linux/mmzone.h && grep -qsw 'mod_node_page_state' $(srctree)/include/linux/vmstat.h && grep -qsw 'mod_node_page_state' $(objtree)/Module.symvers && echo y),y)
 ccflags-y += -DNV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
 endif
+
+# drmm_kms_helper_poll_init (managed poll setup, 6.11): older kernels pair
+# drm_kms_helper_poll_init with drm_kms_helper_poll_fini.
+ifeq ($(shell grep -qs 'drmm_kms_helper_poll_init' $(srctree)/include/drm/drm_probe_helper.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRMM_POLL_INIT
+endif
+
+# drm_vblank_helper.h (timer-driven vblank helpers): without them flips complete
+# at once through the core's fake vblank.
+ifeq ($(shell test -f $(srctree)/include/drm/drm_vblank_helper.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_VBLANK_HELPER_H
+endif
