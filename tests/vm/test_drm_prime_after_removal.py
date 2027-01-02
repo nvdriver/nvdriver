@@ -44,7 +44,7 @@ static void iosys_map_set_vaddr_iomem(struct iosys_map *map, void __iomem *io) {
 struct mutex { int held; };
 static void mutex_lock(struct mutex *lock) { assert(!lock->held); lock->held = 1; }
 static void mutex_unlock(struct mutex *lock) { assert(lock->held); lock->held = 0; }
-struct nv_rs_kms_device { u32 gpu_id; };
+struct nv_rs_kms_device { u32 gpu_id, h_client; };
 struct nv_rs_kms_memory {
     bool is_vidmem, bar1_revoked, bar1_suspended;
     u64 bar1_phys, size;
@@ -53,6 +53,8 @@ struct nv_rs_kms_memory {
     u32 page_count, cpu_cache;
     void *kmap_addr;
     u32 refcount, bar1_cookie, vram_token;
+    bool bar1_drain_failed, bar1_zap_done;
+    u64 handle_id;
 };
 struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; struct mutex gem_lock; };
 struct drm_device { int unused; };
@@ -110,6 +112,7 @@ struct nv_rs_kms_mem_entry {
     struct nv_rs_kms_memory mem;
     bool disowned, dma_unconfirmed, consumer_held, rm_pending;
     void *sysmem_dma_sgt;
+    u32 quarantine_gpu_id, quarantine_h_client;
     int link;
 };
 static struct mutex nv_rs_kms_lock;
@@ -124,7 +127,17 @@ static bool kms_release_entry_rm_handles(struct nv_rs_kms_device *dev,
     return true;
 }
 /* This fixture only releases disowned system memory without a scanout DMA mapping. */
-#define kms_zap_mem_bar1_revokers(...) assert(0)
+#define HZ 1000UL
+static unsigned long jiffies;
+static int nv_rs_kms_quarantined_vidmem, kms_quarantine_work;
+static bool kms_quarantine_exiting;
+static void *nv_rs_kms_wq;
+#define msecs_to_jiffies(ms) (ms)
+#define pr_err(...) assert(0)
+#define list_add_tail(link, head) do { (void)(link); (void)(head); assert(0); } while (0)
+#define queue_delayed_work(wq, work, delay) do { (void)(wq); (void)(work); (void)(delay); assert(0); } while (0)
+#define kms_zap_mem_bar1_revokers_until(...) (assert(0), false)
+#define kms_bar1_restore_cursor_del_locked(...) assert(0)
 #define iounmap(...) assert(0)
 #define nv_rs_modeset_bar1_unmap(...) assert(0)
 #define kms_retain_mem_entry(...) assert(0)
