@@ -307,6 +307,8 @@ MOCK_IO_H = """\
 #ifndef _MOCK_LINUX_IO_H
 #define _MOCK_LINUX_IO_H
 #include <linux/types.h>
+u8 readb(const volatile void __iomem *addr);
+void writeb(u8 val, volatile void __iomem *addr);
 u32 readl(const volatile void __iomem *addr);
 void writel(u32 val, volatile void __iomem *addr);
 void writel_relaxed(u32 val, volatile void __iomem *addr);
@@ -314,6 +316,7 @@ u64 readq(const volatile void __iomem *addr);
 void writeq(u64 val, volatile void __iomem *addr);
 void writeq_relaxed(u64 val, volatile void __iomem *addr);
 void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count);
+void memcpy_toio(volatile void __iomem *dst, const void *src, size_t count);
 void memset_io(volatile void __iomem *dst, int c, size_t count);
 void __iomem *ioremap_wc(resource_size_t phys_addr, unsigned long size);
 void iounmap(volatile void __iomem *addr);
@@ -639,6 +642,8 @@ static struct {
     int flr_exec_calls;
     bool flr_saw_witness_bit;
     bool flr_clears_scratch30;
+    int readb_calls;
+    int writeb_calls;
     int readl_calls;
     int writel_calls;
     int writel_relaxed_calls;
@@ -646,6 +651,7 @@ static struct {
     int writeq_calls;
     int writeq_relaxed_calls;
     int memcpy_fromio_calls;
+    int memcpy_toio_calls;
     int gsp_after_reset_ret;
     int gsp_after_reset_calls;
     int wait_pending_tx_ok;
@@ -932,6 +938,12 @@ int pci_save_state(struct pci_dev *p) {
 void pci_restore_state(struct pci_dev *p) { (void)p; }
 int pci_set_power_state(struct pci_dev *p, int state) { p->current_state = state; return 0; }
 int pci_wait_for_pending_transaction(struct pci_dev *p) { (void)p; return M.wait_pending_tx_ok; }
+u8 readb(const volatile void __iomem *addr)
+{
+    M.readb_calls++;
+    return *(const volatile u8 *)addr;
+}
+void writeb(u8 val, volatile void __iomem *addr) { M.writeb_calls++; *(volatile u8 *)addr = val; }
 u32 readl(const volatile void __iomem *addr)
 {
     assert_bar1_zero_holds_access();
@@ -946,6 +958,10 @@ void writeq_relaxed(u64 val, volatile void __iomem *addr) { M.writeq_relaxed_cal
 void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count) {
     M.memcpy_fromio_calls++;
     memcpy(dst, (const void *)src, count);
+}
+void memcpy_toio(volatile void __iomem *dst, const void *src, size_t count) {
+    M.memcpy_toio_calls++;
+    memcpy((void *)dst, src, count);
 }
 
 int pcie_reset_flr(struct pci_dev *p, bool probe) {
@@ -1362,6 +1378,8 @@ static void test_dma_bus_master_suspend_gen_and_flr(void)
 
 static void reset_mmio_counts(void)
 {
+    M.readb_calls = 0;
+    M.writeb_calls = 0;
     M.readl_calls = 0;
     M.writel_calls = 0;
     M.writel_relaxed_calls = 0;
@@ -1369,6 +1387,7 @@ static void reset_mmio_counts(void)
     M.writeq_calls = 0;
     M.writeq_relaxed_calls = 0;
     M.memcpy_fromio_calls = 0;
+    M.memcpy_toio_calls = 0;
 }
 
 static void assert_pte64_writes(int expected_count)
