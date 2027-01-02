@@ -24,6 +24,8 @@ class VideoCapsTests(unittest.TestCase):
         self.assertIn(cmd, (0x801B01, 0x801B02, 0x801C01, 0x801C02))
         decoder = cmd in (0x801C01, 0x801C02)
         caps = bytes.fromhex("0100000016000000") if decoder else bytes(5)
+        if self.fault == "payload":
+            caps = b"\xa5" + caps[1:]
         if cmd in (0x801C02, 0x801B02):
             instance = struct.unpack("<8xI", data)[0]
             self.assertEqual(data, struct.pack("<8xI", instance if decoder else 0))
@@ -99,8 +101,16 @@ class VideoCapsTests(unittest.TestCase):
         result = probe.read_video_caps(self.control)
         self.assertFalse(result["msenc"]["v1"][0]["matches_v2"])
 
-    def test_bad_header_partial_write_overrun_and_write_on_refusal_stop(self):
-        for self.fault in ("header", "short", "tail", "refusal"):
+    def test_guard_byte_in_table_is_reported_as_data(self):
+        for self.fault, matches in (("payload", True), ("short", False)):
+            with self.subTest(fault=self.fault):
+                result = probe.read_video_caps(self.control)
+                for item in (result["nvdec"][0], result["msenc"]):
+                    self.assertIn("a5", item["v1"][0]["caps"])
+                    self.assertIs(item["v1"][0]["matches_v2"], matches)
+
+    def test_bad_header_overrun_and_write_on_refusal_stop(self):
+        for self.fault in ("header", "tail", "refusal"):
             self.calls.clear()
             with self.subTest(fault=self.fault), self.assertRaises(RuntimeError):
                 probe.read_video_caps(self.control, edge_cases=True)

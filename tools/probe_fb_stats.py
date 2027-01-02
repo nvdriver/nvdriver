@@ -97,10 +97,7 @@ def main() -> int:
             break
         except OSError:
             pass
-    try:
-        return run_subdevice_probe(index, out, fb_queries)
-    finally:
-        print(json.dumps(out, indent=1))
+    return run_subdevice_probe(index, out, fb_queries, publish=True)
 
 
 R580_GUEST_BDF = "0000:01:00.0"
@@ -121,7 +118,8 @@ def run_r580_guest_probe(model, query, *, target_device=False):
     return out
 
 
-def run_subdevice_probe(index, out, query, *, required_version=None, required_bdf=None, target_device=False):
+def run_subdevice_probe(index, out, query, *, required_version=None, ctl=None, required_bdf=None, publish=False,
+                        target_device=False):
     """Run query(ctl, client, sub, out) with a live client. None as index requires a single GPU.
 
     A version-pinned probe must see that exact version before registration,
@@ -144,7 +142,8 @@ def run_subdevice_probe(index, out, query, *, required_version=None, required_bd
     def allocation_failed(handle, status):
         return status or (required_version is not None and not handle)
 
-    ctl = os.open("/dev/nvidiactl", os.O_RDWR)
+    if ctl is None:
+        ctl = os.open("/dev/nvidiactl", os.O_RDWR)
     dev = None
     client = 0
     try:
@@ -221,6 +220,8 @@ def run_subdevice_probe(index, out, query, *, required_version=None, required_bd
                 cleanup.callback(os.close, dev)
             if client:
                 release_client(ctl, client)
+        if publish:
+            print(json.dumps(out, indent=1))
 
 
 def fb_queries(ctl, client, sub, out):

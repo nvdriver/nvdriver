@@ -13,7 +13,9 @@ both exit codes, then compare with "diff -u reference.json trial.json".
 By default only query the primary decoder and encoder at canonical sizes.
 Optional cases reproduce fixed requests from prior captures. A complete
 capture can contain different refusal statuses or V1/V2 tables. A malformed
-reply, ambiguous sentinel or failed cleanup suppresses the JSON entirely.
+reply, changed guard tail or failed cleanup suppresses the JSON entirely.
+The V1 buffer is seeded with a5. That byte in V1 caps is ambiguous when
+matches_v2 is false: RM may have returned it or left it unwritten.
 """
 import argparse
 import ctypes
@@ -61,7 +63,8 @@ def legacy_caps(control, cmd, instance, size, null, inline):
     if reply != request or status not in (0, 0x1F, NOT_SUPPORTED, 0x5B) or (not status and not canonical):
         raise RuntimeError(f"invalid V1 reply for {cmd:#x} instance {instance} size {size}, status {status:#x}")
     written = 0 if status else size
-    if table.raw[written:] != GUARD[written:] or GUARD[0] in table.raw[:written]:
+    # A guard byte inside the table can be valid data, so only the tail is checked.
+    if table.raw[written:] != GUARD[written:]:
         raise RuntimeError(f"V1 sentinel mismatch for {cmd:#x} instance {instance} size {size}")
     caps = table.raw[:written].hex() if written else None
     row = {"size": size, "null": null, "status": status, "caps": caps}
