@@ -43942,8 +43942,8 @@ fn confidential_computing_queries_answer_with_the_feature_off() {
     assert_eq!(u64::from_le_bytes(policy), 60);
 }
 
-/// GP100 has no core voltage reading on the legacy path: hwmon must not publish GV100's 0.83 V
-/// boot voltage as if it were measured. The other chips keep their starting value.
+/// GP100, GP104, and GP108 have no core voltage reading on the legacy path: hwmon must not publish
+/// GV100's 0.83 V boot voltage as if it were measured. The other chips keep their starting value.
 #[test]
 fn gp100_offers_no_core_voltage_before_a_reading() {
     use crate::gpu::hwmon_telemetry::{HwmonSample, VALID_VOLT};
@@ -43952,14 +43952,20 @@ fn gp100_offers_no_core_voltage_before_a_reading() {
         let facts = GpuFacts::new(boot0, device, 0x10de, 0xa1);
         HwmonSample::default().with_volt_uv(facts.live_volt_uv)
     };
-    for device in [0x15f7_10de, 0x15f8_10de, 0x15f9_10de] {
-        let gp100 = sample(0x1300_00a1, device);
-        assert_eq!((gp100.valid_mask & VALID_VOLT, gp100.volt_mv), (0, 0));
+    for (boot0, device) in [
+        (0x1300_00a1, 0x15f7_10de), // GP100
+        (0x1300_00a1, 0x15f8_10de), // GP100
+        (0x1300_00a1, 0x15f9_10de), // GP100
+        (0x1340_00a1, 0x1bb1_10de), // GP104 Quadro P4000
+        (0x1340_00a1, 0x1bb3_10de), // GP104 Tesla P4
+        (0x1380_00a1, 0x1d01_10de), // GP108 GT 1030 DDR4
+    ] {
+        let pascal = sample(boot0, device);
+        assert_eq!((pascal.valid_mask & VALID_VOLT, pascal.volt_mv), (0, 0));
     }
     for (boot0, device) in [
         (0x1400_00a1, 0x1db1_10de),
         (0x1320_00a1, 0x1b38_10de),
-        (0x1340_00a1, 0x1bb3_10de),
         (0x1240_00a1, 0x13c0_10de),
     ] {
         let other = sample(boot0, device);

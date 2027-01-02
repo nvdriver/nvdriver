@@ -17,6 +17,10 @@ fn gp104() -> GpuFacts {
     GpuFacts::new(0x1340_00a1, 0x1b80_10de, 0x119e_10de, 0xa1)
 }
 
+fn gp108() -> GpuFacts {
+    GpuFacts::new(0x1380_00a1, 0x1d01_10de, 0, 0xa1)
+}
+
 fn refresh_rm_fan(f: &mut GpuFacts, mut read: impl FnMut(u64, &mut u32) -> i32) {
     let pci = ();
     let mut nv_rs_pci_read32 = |(), offset, value: &mut u32| read(offset, value);
@@ -126,9 +130,9 @@ fn rm_shared_therm_zero_requires_a_readable_enabled_controller_and_passes_board_
 
 #[test]
 fn legacy_mclk_and_voltage_seeds_can_reach_hwmon_but_failed_mclk_cannot() {
-    for (mut facts, seeded_mclk_mhz, acquired_mclk_mhz, acquired_gpc_mhz) in [
-        (gm107(0x13ba), 1752, 1250, 1046),
-        (gp104(), 1251, 4513, 1733),
+    for (mut facts, seeded_mclk_mhz, acquired_mclk_mhz, acquired_gpc_mhz, seeded_volt_mv) in [
+        (gm107(0x13ba), 1752, 1250, 1046, Some(830)),
+        (gp104(), 1251, 4513, 1733, None),
     ] {
         assert_eq!(facts.mclk_state, State::Unread);
         assert!(!facts.live_mclk_observed);
@@ -137,11 +141,16 @@ fn legacy_mclk_and_voltage_seeds_can_reach_hwmon_but_failed_mclk_cannot() {
         // RM retains a GPC seed, whereas this hwmon publication needs a current GPC read.
         assert_ne!(facts.live_gpc_khz, 0);
         assert_eq!(seeded.valid_mask & (VALID_TEMP | VALID_GPC_CLK), 0);
-        assert_eq!(
-            seeded.valid_mask & (VALID_MEM_CLK | VALID_VOLT),
+        let expected_mask = if seeded_volt_mv.is_some() {
             VALID_MEM_CLK | VALID_VOLT
-        );
-        assert_eq!((seeded.mem_mhz, seeded.volt_mv), (seeded_mclk_mhz, 830));
+        } else {
+            VALID_MEM_CLK
+        };
+        assert_eq!(seeded.valid_mask & (VALID_MEM_CLK | VALID_VOLT), expected_mask);
+        assert_eq!(seeded.mem_mhz, seeded_mclk_mhz);
+        if let Some(volt_mv) = seeded_volt_mv {
+            assert_eq!(seeded.volt_mv, volt_mv);
+        }
 
         facts.mclk_state = State::Failed;
         assert_eq!(facts.reported_mclk_khz(), None);
@@ -199,6 +208,10 @@ fn gp100_has_no_boot_voltage_and_thermal_status_omits_memory() {
     let mut p100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0, 0xa1);
     assert!(!p100.update_live_volt_uv(None, |_| panic!("GP100 has no fallback PWM read")));
     assert_eq!(sample(&p100, None).valid_mask & VALID_VOLT, 0);
+
+    let mut p108 = gp108();
+    assert!(!p108.update_live_volt_uv(None, |_| panic!("GP108 has no fallback PWM read")));
+    assert_eq!(sample(&p108, None).valid_mask & VALID_VOLT, 0);
 
     let mut info = [0; 1456];
     assert_eq!(

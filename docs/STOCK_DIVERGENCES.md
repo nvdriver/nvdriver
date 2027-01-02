@@ -5739,6 +5739,16 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code** `kernel-open/nvidia/hwmon_adapter.c` (`nv_rs_hwmon_refresh`).
 - **Status** Open.
 
+### SD-5121: GP104 and GP108 leave `live_volt_uv` unknown (`0`) instead of seeding GV100's 0.83 V boot voltage
+
+- **Stock:** 580.178.04 has no Linux hwmon observer (see section `Linux hwmon observation`), so it does not populate `in0_input`. On bare-metal Quadro P4000 (`GP104`, `10de:1bb1`) and GT 1030 DDR4 (`GP108`, `10de:1d01`), both boards carry Volt 3.x with BIT `'P' +0x0c == 0`; stock `580.178.04` internal voltage-telemetry handling is unverified.
+- **nvdriver:** `GpuFacts::new` initializes `live_volt_uv` to `0` (unknown) for `(0x130, 0 | 4 | 8)` (GP100, GP104, GP108) instead of seeding GV100's `830_000` µV (0.83 V) boot default. The hwmon adapter still registers `in0_input` (`kernel-open/nvidia/hwmon_adapter.c:981-983`), and reads return `-ENODATA` until a real reading arrives.
+- **Why:** publishing GV100's 0.83 V constant on GP104/GP108 misreports a fabricated core voltage in hwmon/NVML on boards that have no voltage reading on this path.
+- **Stock's likely reason:** Guess: stock RM/NVML voltage telemetry only reports a voltage from an active board rail measurement rather than a hardcoded GV100 seed.
+- **Suspect it when:** a GP104 or GP108 board returns `-ENODATA` from hwmon `in0_input` or reports unknown voltage before a live Volt 3.x reading is wired up.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::new`, `live_volt_uv`, comment `stock divergence SD-5121`).
+- **Status:** open.
+
 ## FIFO and PBDMA
 
 ### SD-5258: the GSP route checks the clients in FIFO_DISABLE_CHANNELS before sending it
