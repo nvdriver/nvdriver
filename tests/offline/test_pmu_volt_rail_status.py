@@ -285,6 +285,9 @@ def extract_production(bringup_path: Path) -> str:
     start = source.index("impl RuntimeP0State {")
     chunks.append(source[start:source.index("\n}", start) + 2])
     chunks.append(extract_tick(source))
+    start = source.index("    fn sample(", source.index("impl HbmTherm {"))
+    chunks.append("struct HbmTherm { running: bool }\nimpl HbmTherm {\n"
+                  + source[start:source.index("\n}", start) + 2])
     start = source.index("fn runtime_init_tick_aux(")
     startup = source[start:source.index("    let init_power_mw", start)]
     assert startup.index("runtime_hbm_startup(") < startup.index("runtime_clock_notice(io,")

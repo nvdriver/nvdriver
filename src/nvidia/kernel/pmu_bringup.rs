@@ -8976,7 +8976,7 @@ impl HbmTherm {
     }
 
     #[inline(never)]
-    fn sample(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> Result<[u8; 5], u32> {
+    fn sample(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> Result<Option<[u8; 5]>, u32> {
         use nv_rs_core::gpu::{gv100_hbm_therm as h, pmu_volt as v};
         let mut hdr = [0; v::THERM_CHANNEL_HDR_BYTES];
         v::write_therm_channel_grp_hdr(&mut hdr, h::SENSOR_MASK);
@@ -9002,9 +9002,12 @@ impl HbmTherm {
             let mut rec = [0; h::STATUS_ENTRY];
             let address = io.surface_at(offset, rec.len()).map_err(|_| 0x701u32)?;
             io.bar2_read_bytes(address, &mut rec).map_err(|_| 0x702u32)?;
-            *value = h::decode(&rec).ok_or(0x710 | i as u32)?;
+            let Some(celsius) = h::decode(&rec) else {
+                return Ok(None);
+            };
+            *value = celsius;
         }
-        Ok(samples)
+        Ok(Some(samples))
     }
 
     #[inline(never)]
@@ -9018,9 +9021,10 @@ impl HbmTherm {
         };
         *field!(io, budget) = saved;
         let celsius = match result {
-            // The independent maximum may straddle a temperature transition.
-            // Suppress that sample, then try again on the next tick.
-            Ok(data) => nv_rs_core::gpu::gv100_hbm_therm::validate(data).unwrap_or(0),
+            // Retry malformed records and maximum mismatches on the next tick.
+            Ok(data) => data
+                .and_then(nv_rs_core::gpu::gv100_hbm_therm::validate)
+                .unwrap_or(0),
             Err(code) => {
                 self.running = false;
                 // SAFETY: the logger consumes only scalar values.
