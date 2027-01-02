@@ -1164,7 +1164,9 @@ impl ReplayableFaultRing {
                 self.pending_replay_start = true;
                 self.record_pending_replay_pdb(None, true);
                 self.issue_pending_replay(io)?;
-                before_replay = (put + self.max_entries - get) % self.max_entries;
+                // Counted from where the fetch reads: a GET write that failed and is still owed leaves the hardware
+                // GET behind `cached_get` (CodeRabbit comment 5120223403).
+                before_replay = (put + self.max_entries - self.cached_get) % self.max_entries;
             }
             // The ring holds a packet no fetch has read only while GET != PUT.
             let (get, put) = self.read_cursors(io)?;
@@ -3656,6 +3658,104 @@ mod tests {
             ),
             (A_INST, A_VA)
         );
+    }
+
+    /// The packets from before the drain's replay are counted from where the fetch reads, not from
+    /// the hardware GET (CodeRabbit comment 5120223403). The GET write after A's refault fails and
+    /// stays owed, so the hardware GET is one slot behind `cached_get` when the full released set's
+    /// replay goes out. B faults after that replay; counted from the hardware GET, B would pass for a
+    /// packet from before it and its identity would not be kept. Its replay then times out and its
+    /// range closes, and the retry's drain must queue it.
+    #[test]
+    fn a_deferred_get_write_does_not_count_a_later_refault_as_before_the_replay() {
+        const INST: u64 = 0x3_fbfd_4000;
+        const A_VA: u64 = 0x7000_0000;
+        const B_VA: u64 = 0x7000_1000;
+        /// [`RefaultGpu`] whose GET write to slot 1 fails over BAR0.
+        struct StuckGetGpu {
+            inner: RefaultGpu,
+        }
+        impl RegisterIo for StuckGetGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == FAULT_BUFFER_GET && (value & PTR_MASK) == 1 {
+                    return Err(NvStatus(0x65));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        struct Ranges {
+            open: bool,
+        }
+        impl FaultPageMapper for Ranges {
+            fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
+                if self.open && (fault.page_va == A_VA || fault.page_va == B_VA) {
+                    FaultMapResult::Mapped {
+                        pdb_phys: 0x1_0000_0000,
+                    }
+                } else {
+                    FaultMapResult::NoRange
+                }
+            }
+        }
+        let mut gpu = StuckGetGpu {
+            inner: RefaultGpu {
+                inner: MockGpu::new(),
+                refaults: 1,
+                refaults_each: 0,
+                put_mod: 0,
+                info: 0,
+                lost_on_replay: 0,
+            },
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        // One slot free: A's refault fills the released set.
+        for i in 0..MAX_QUEUED_CANCELLED_FAULTS as u64 - 1 {
+            let mut held = CoalescedFault::empty();
+            held.inst_ptr = 0x1_0000 + i * 0x1000;
+            held.page_va = 0x7f30_0000_0000 + i * 0x1000;
+            assert!(ring_state.hold_released(&held));
+        }
+        let mut buf = [[0u32; 8]; 8];
+        buf[0] = make_pkt(INST, A_VA, 2, 0, true);
+        // B's refault, written after the full set's replay.
+        buf[1] = make_pkt(INST, B_VA, 2, 0, true);
+        gpu.inner.inner.put = 1;
+        gpu.inner.inner.writes.clear();
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let mut mapper = Ranges { open: true };
+        let (mut cancelled, mut first) = (0, None);
+        ring_state
+            .carry_unread_refaults(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                &mut cancelled,
+                &mut first,
+            )
+            .unwrap();
+        assert!(gpu.inner.inner.writes.contains(&REPLAY_START_ALL));
+        let kept: Vec<u64> = ring_state.released[..usize::from(ring_state.released_len)]
+            .iter()
+            .map(|slot| slot.page_va)
+            .collect();
+        assert_eq!(
+            kept,
+            [B_VA],
+            "B's refault was counted as from before the replay"
+        );
+
+        // B's replay times out and its range closes; the retry's drain queues B.
+        mapper.open = false;
+        ring_state.drain_carried_to_queue(&mut mapper);
+        let mut b = CoalescedFault::empty();
+        b.inst_ptr = INST;
+        b.page_va = B_VA;
+        assert!(ring_state.contains_cancelled(&b, usize::from(ring_state.cancelled_len)));
     }
 
     /// The sequence of CodeRabbit comment 5118333709's last reply: the released set is full and
