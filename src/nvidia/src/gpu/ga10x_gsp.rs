@@ -1187,10 +1187,10 @@ fn xal_uflush_evict_regs(
 }
 
 /// GB20x PF: sysmembar, dirty writeback, then invalidate clean sysmem lines.
-/// The request read starts each operation. Stock memdescFlushGpuCaches ignores
-/// operation status, including a timeout, but attachment loss ends MMIO.
+/// A timeout does not skip the remaining operations, but a PRI fault or attachment loss ends MMIO.
+/// Only a completed token for every operation (`true`) permits releasing a user pin.
 pub fn gb20x_evict_sysmem(
-    read: impl FnMut(u32) -> Option<u32>,
+    mut read: impl FnMut(u32) -> Option<u32>,
     expired: impl FnMut() -> bool,
 ) -> bool {
     xal_uflush_evict_regs(
@@ -1199,7 +1199,7 @@ pub fn gb20x_evict_sysmem(
             XAL_UFLUSH_L2_FLUSH_DIRTY,
             VF_L2_SYSMEM_INVALIDATE,
         ],
-        read,
+        |reg| read(reg).filter(|&value| !crate::gpu::bar0_poll::is_pri_fault_word(value)),
         expired,
     )
     .is_none()
@@ -5301,6 +5301,47 @@ mod tests {
             ));
             assert_eq!(reads.len(), usize::from(start == u32::MAX));
         }
+    }
+
+    #[test]
+    fn gb20x_evict_sysmem_rejects_pri_faults_at_each_stage() {
+        for fault in 0..6 {
+            let mut sample = 0;
+            assert!(!gb20x_evict_sysmem(
+                |_| {
+                    let bad = sample == fault;
+                    sample += 1;
+                    Some(if bad { 0xbadf_1100 } else { 0 })
+                },
+                || panic!("polled after a PRI fault"),
+            ));
+            assert_eq!(sample, fault + 1);
+        }
+    }
+
+    #[test]
+    fn gb20x_evict_sysmem_timeout_is_not_completion() {
+        // The writeback and invalidate still run, and their success does not hide the timeout.
+        let mut reads = [
+            (XAL_UFLUSH_FB_FLUSH, 7),
+            (XAL_UFLUSH_FB_FLUSH + 4, 0x8000_0007),
+            (XAL_UFLUSH_FB_FLUSH + 4, 0x8000_0007),
+            (XAL_UFLUSH_L2_FLUSH_DIRTY, 1),
+            (XAL_UFLUSH_L2_FLUSH_DIRTY + 4, 1),
+            (VF_L2_SYSMEM_INVALIDATE, 2),
+            (VF_L2_SYSMEM_INVALIDATE + 4, 2),
+        ]
+        .into_iter();
+        let completed = gb20x_evict_sysmem(
+            |reg| {
+                let (expected, value) = reads.next().unwrap();
+                assert_eq!(reg, expected);
+                Some(value)
+            },
+            || true,
+        );
+        assert!(!completed);
+        assert_eq!(reads.len(), 0);
     }
 
     #[test]

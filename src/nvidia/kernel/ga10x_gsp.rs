@@ -1460,6 +1460,7 @@ pub(crate) struct Ga10xGsp {
     /// an image that does not build, LibOS / WPR2 / WPR-meta setup) started nothing on the GPU's falcons, so it is no
     /// boot attempt.
     launch_reached: bool,
+    pub(crate) cache_owner: u32,
     pub layout: fw::FbLayout,
     wpr: nv_rs_core::gpu::gsp_boot::GspFwWprMeta,
     queues: fw::Queues,
@@ -1648,6 +1649,10 @@ pub(crate) fn boost_clocks(pci: *mut c_void) -> Result<bool, i32> {
         u32::from(info.device) << 16 | u32::from(info.vendor),
         u32::from(info.subsystem_device) << 16 | u32::from(info.subsystem_vendor),
     ))
+}
+
+pub(crate) fn invalidate_before_cot_launch(gpu: u32) {
+    crate::rmapi_node::memory_os::invalidate_suspended_cache(gpu);
 }
 
 impl Ga10xGsp {
@@ -6892,6 +6897,7 @@ impl Ga10xGsp {
         }
         self.frts_started = true;
         self.launch_reached = true;
+        invalidate_before_cot_launch(self.cache_owner);
         ch.send(&mut io, packet.get()).map_err(|_| EINVAL)?;
         let mut reply = Ok(None);
         poll_sleep(5_000_000, || {

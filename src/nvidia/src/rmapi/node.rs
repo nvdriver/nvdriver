@@ -3709,16 +3709,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 pte_kind,
                 ..
             } => {
-                if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
+                match memory::user_page_pte_attrs(
                     plan.turing_plus,
                     plan.flags,
                     plan.kind_override,
-                    true,
-                    gpu_cacheable,
                     pte_kind,
                     plan.virt_kind,
+                    plan.mem.gpu,
+                    plan.gpu,
+                    gpu_cacheable,
+                    pages,
+                    os,
                 ) {
-                    engine.map_space_sysmem_with_flags(
+                    Ok((pte_kind, read_only, volatile)) => engine.map_space_sysmem_with_flags(
                         plan.gpu,
                         plan.space_pdb,
                         plan.va_aligned,
@@ -3729,9 +3732,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         read_only,
                         volatile,
                         plan.dma_sparse,
-                    )
-                } else {
-                    status::INVALID_ARGUMENT
+                    ),
+                    Err(st) => st,
                 }
             }
             Backing::Video { pte_kind, .. } => {
@@ -6951,6 +6953,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    pub fn retire_user_page_cache(
+        &mut self,
+        gpu: u32,
+        os: &mut dyn OsMemory,
+        evict: impl FnOnce() -> bool,
+    ) {
+        let exports = self.exports.slots.iter_mut().flatten().filter_map(|slot| {
+            let obj = slot.mem.as_mut()?;
+            Some((obj.gpu, &mut obj.backing))
+        });
+        self.classes.retire_user_page_cache(gpu, os, exports, evict);
+    }
+
     #[inline(never)]
     fn release_exported_object(
         classes: &mut GpuClasses<R, A>,
@@ -7520,6 +7535,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             _ => status::NOT_SUPPORTED,
         }
+    }
+
+    pub fn has_pending_user_page_export(
+        &self,
+        owner: u64,
+        os: &mut dyn OsMemory,
+        pending: impl Fn(u32) -> bool,
+    ) -> bool {
+        let mut needs_writeback = |gpu, backing| {
+            let Backing::UserPages {
+                pages,
+                gpu_cacheable,
+                ..
+            } = backing
+            else {
+                return false;
+            };
+            pending(gpu) && (gpu_cacheable || os.user_page_cache_override(pages, None))
+        };
+        let exports_pending = self.exports.slots.iter().flatten().any(|slot| {
+            slot.fd_owner == owner
+                && (slot
+                    .mem
+                    .is_some_and(|obj| needs_writeback(obj.gpu, obj.backing))
+                    || slot
+                        .sem_surf
+                        .is_some_and(|sem| sem.has_pending_pages(&mut needs_writeback)))
+        });
+        exports_pending
+            || self.classes.has_pending_client_pages(
+                |client| self.server.client_owner(client) == Some(owner),
+                &mut needs_writeback,
+            )
     }
 
     /// The file `owner` (of either node kind) was closed: its clients are freed.
@@ -9884,6 +9932,8 @@ mod version_negotiation_tests {
 
     #[derive(Default)]
     struct TrackOs {
+        deny_user_cache: bool,
+        cached_override: Option<OsToken>,
         pin_calls: usize,
         io_lookups: usize,
         export_fd: i32,
@@ -9892,6 +9942,15 @@ mod version_negotiation_tests {
         unlocked_len: usize,
     }
     impl OsMemory for TrackOs {
+        fn supports_user_page_cache(&self, _: u32) -> bool {
+            !self.deny_user_cache
+        }
+        fn user_page_cache_override(&mut self, pages: OsToken, mark: Option<bool>) -> bool {
+            if let Some(mark) = mark {
+                self.cached_override = mark.then_some(pages);
+            }
+            self.cached_override == Some(pages)
+        }
         fn alloc_pages(
             &mut self,
             gpu: u32,
@@ -9965,6 +10024,9 @@ mod version_negotiation_tests {
         fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
         fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
             NoOs.reserve_page_tables(gpu, base, size)
+        }
+        fn flush_user_page_cache(&mut self, gpu: u32) -> bool {
+            self.supports_user_page_cache(gpu)
         }
         fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
             NoOs.flush_gpu_cache(gpu)
@@ -10131,6 +10193,103 @@ mod version_negotiation_tests {
         assert!(slot.taken);
         assert_eq!(os.unlocked_len, 0);
         assert_eq!(os.pin_calls, 0);
+    }
+
+    #[test]
+    fn pinned_cache_default_allows_explicit_dma_overrides() {
+        let mut node = ControlNode::<0, 0>::new();
+        let (call, mut top) = descriptor_allocation(&mut node, 0x1001);
+        let flags = word(&top, 16) | 0x4_0000;
+        set_word(&mut top, 16, flags);
+        let mut fallback = top;
+        let mut unsupported = TrackOs {
+            deny_user_cache: true,
+            ..TrackOs::default()
+        };
+        assert_eq!(
+            node.execute_full_with_file_owner(
+                &mut unsupported,
+                &mut NoEngine,
+                &call,
+                call.caller.owner,
+                &mut fallback,
+                &mut [],
+                &mut [],
+                &mut UserWrites::default(),
+                Some(&mut pre_pin()),
+            ),
+            0
+        );
+        assert_eq!(NvStatus(word(&fallback, 40)), status::OK);
+        let client = word(&fallback, 0);
+        let handle = word(&fallback, 8);
+        let obj = node.classes.memory.find(client, handle).unwrap();
+        assert!(matches!(
+            obj.backing,
+            Backing::UserPages {
+                gpu_cacheable: false,
+                ..
+            }
+        ));
+        node.free_native_subtree(&mut unsupported, &mut NoEngine, client, handle);
+        assert_eq!(
+            &unsupported.unlocked[..unsupported.unlocked_len],
+            &[DESCRIPTOR_TOKEN]
+        );
+        let mut slot = pre_pin();
+        let mut os = TrackOs::default();
+        assert_eq!(
+            node.execute_full_with_file_owner(
+                &mut os,
+                &mut NoEngine,
+                &call,
+                call.caller.owner,
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut UserWrites::default(),
+                Some(&mut slot),
+            ),
+            0
+        );
+        assert_eq!(NvStatus(word(&top, 40)), status::OK);
+        let obj = node
+            .classes
+            .memory
+            .find(word(&top, 0), word(&top, 8))
+            .unwrap();
+        let Backing::UserPages { gpu_cacheable, .. } = obj.backing else {
+            panic!()
+        };
+        assert!(gpu_cacheable);
+        let owner = node.server.client_owner(obj.client).unwrap();
+        assert!(node.has_pending_user_page_export(owner, &mut os, |id| id == obj.gpu));
+        assert!(!node.has_pending_user_page_export(owner, &mut os, |_| false));
+        // MAP_MEMORY_DMA 0x110 inherits the allocation default.
+        for (flags, volatile) in [(0x110, false), (0x40110, true), (0x20110, false)] {
+            let mut attrs = |gpu| {
+                memory::user_page_pte_attrs(
+                    true,
+                    flags,
+                    0,
+                    0,
+                    0,
+                    1,
+                    gpu,
+                    gpu_cacheable,
+                    DESCRIPTOR_TOKEN,
+                    &mut os,
+                )
+            };
+            assert_eq!(attrs(1).unwrap().2, volatile);
+            if flags == 0x20110 {
+                assert_eq!(attrs(2), Err(status::NOT_SUPPORTED));
+            } else {
+                assert!(attrs(2).unwrap().2);
+            }
+        }
+        node.free_native_subtree(&mut os, &mut NoEngine, word(&top, 0), word(&top, 8));
+        assert_eq!(&os.unlocked[..os.unlocked_len], &[DESCRIPTOR_TOKEN]);
     }
 
     #[test]
@@ -10471,6 +10630,62 @@ mod version_negotiation_tests {
             os.unlocked_len, 0,
             "export FD must keep external backing pinned"
         );
+
+        // The source is gone. Only the FD retains a cacheable descriptor.
+        let slot = node.exports.find_slot(os.export_owner, 0).unwrap();
+        let exported = node.exports.slots[slot]
+            .as_mut()
+            .unwrap()
+            .mem
+            .as_mut()
+            .unwrap();
+        let gpu = exported.gpu;
+        let Backing::UserPages { gpu_cacheable, .. } = &mut exported.backing else {
+            panic!()
+        };
+        *gpu_cacheable = true;
+        let owner = os.export_owner;
+        assert!(node.has_pending_user_page_export(owner, &mut os, |id| id == gpu));
+        assert!(!node.has_pending_user_page_export(owner, &mut os, |_| false));
+        let mut surface = node.exports.slots[slot].unwrap();
+        let max = surface.mem.take().unwrap();
+        surface.sem_surf = Some(crate::rmapi::gpu::SemaphoreSurfaceEntry {
+            client: max.client,
+            handle: max.handle,
+            semsurf_id: 1,
+            sem_gpu: gpu + 1,
+            sem_size: max.size,
+            sem_backing: max.backing,
+            max_gpu: gpu,
+            max_size: max.size,
+            max_backing: Some(max.backing),
+            same_as_sem: false,
+            is_64bit: true,
+        });
+        let saved = node.exports.slots[slot].replace(surface);
+        assert!(node.has_pending_user_page_export(owner, &mut os, |id| id == gpu));
+        assert!(!node.has_pending_user_page_export(owner + 1, &mut os, |id| id == gpu));
+        node.exports.slots[slot] = saved;
+
+        let mut attempts = 0;
+        for success in [false, true] {
+            node.retire_user_page_cache(gpu, &mut os, || {
+                attempts += 1;
+                success
+            });
+            let saved = node.exports.slots[slot].unwrap().mem.unwrap();
+            assert!(
+                matches!(saved.backing, Backing::UserPages { gpu_cacheable, .. } if gpu_cacheable != success)
+            );
+        }
+        assert_eq!(attempts, 2);
+        assert!(!node.has_pending_user_page_export(owner, &mut os, |_| true));
+        assert!(os.user_page_cache_override(0xCAFE, Some(true)));
+        assert!(node.has_pending_user_page_export(owner, &mut os, |_| true));
+        node.retire_user_page_cache(gpu, &mut os, || false);
+        assert!(os.user_page_cache_override(0xCAFE, None));
+        node.retire_user_page_cache(gpu, &mut os, || true);
+        assert!(!os.user_page_cache_override(0xCAFE, None));
 
         // Peer imports from FD 42 via 0x00003d06.
         let mut imp_top = [0u8; 32];

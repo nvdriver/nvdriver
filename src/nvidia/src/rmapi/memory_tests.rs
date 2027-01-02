@@ -103,6 +103,8 @@ struct Recorder {
     bytes: BTreeMap<u64, u64>,
     events: Vec<String>,
     flushes: usize,
+    fail_writeback: bool,
+    cached_override: Option<OsToken>,
     context_status: u32,
     page_tables: bool,
     lock_status: u32,
@@ -277,6 +279,22 @@ impl OsMemory for Recorder {
         // The oracle's fixture has no page-level pools: the original answers this.
         status::INSUFFICIENT_RESOURCES
     }
+    fn abandon_pages(&mut self, gpu: u32, pages: OsToken) {
+        self.events.push(format!("os abandon {gpu:x} {pages:x}"));
+    }
+    fn supports_user_page_cache(&self, gpu: u32) -> bool {
+        gpu == 1
+    }
+    fn user_page_cache_override(&mut self, pages: OsToken, mark: Option<bool>) -> bool {
+        if let Some(mark) = mark {
+            self.cached_override = mark.then_some(pages);
+        }
+        self.cached_override == Some(pages)
+    }
+    fn flush_user_page_cache(&mut self, gpu: u32) -> bool {
+        let _ = self.flush_gpu_cache(gpu);
+        !self.fail_writeback
+    }
     fn flush_gpu_cache(&mut self, _: u32) -> Result<(), NvStatus> {
         self.flushes += 1;
         Ok(())
@@ -285,6 +303,65 @@ impl OsMemory for Recorder {
         Err(status::NO_MEMORY)
     }
     fn unmap_video(&mut self, _: u32, _: u64) {}
+}
+
+#[test]
+fn imported_pages_release_respects_gpu_cacheability() {
+    use super::memory::{release, Backing, Object};
+    for (gpu_cacheable, override_cache) in [(false, false), (true, false), (false, true)] {
+        let mut os = Recorder::default();
+        let object = Object {
+            client: 1,
+            handle: 2,
+            gpu: 1,
+            size: 4096,
+            backing: Backing::UserPages {
+                lock: 3,
+                pages: 3,
+                writable: true,
+                gpu_cacheable,
+                pte_kind: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        if override_cache {
+            use super::memory::user_page_cache_allowed;
+            assert!(!user_page_cache_allowed(1, 2, false, 3, &mut os));
+            assert!(!user_page_cache_allowed(2, 2, false, 3, &mut os));
+            assert_eq!(os.cached_override, None);
+            let (_, cached) =
+                crate::uvm::mmu_v2::external_mapping_attributes(0, 2, false, false).unwrap();
+            assert!(cached && user_page_cache_allowed(1, 1, false, 3, &mut os));
+            assert_eq!(os.cached_override, Some(3));
+            os.cached_override = None;
+            let mut attrs = |owner, target, flags| {
+                super::memory::user_page_pte_attrs(
+                    true, flags, 0, 0, 0, owner, target, false, 3, &mut os,
+                )
+            };
+            assert_eq!(attrs(1, 2, 0x20110), Err(status::NOT_SUPPORTED));
+            assert_eq!(attrs(2, 2, 0x20110), Err(status::NOT_SUPPORTED));
+            assert!(!attrs(1, 1, 0x20110).unwrap().2);
+            assert!(attrs(1, 1, 0x110).unwrap().2);
+            assert!(attrs(1, 1, 0x40110).unwrap().2);
+        }
+        release(&object, &mut os, &mut NoEngine);
+        assert_eq!(os.flushes, usize::from(gpu_cacheable || override_cache));
+        assert!(os.events[0].starts_with("os unregister-user-pages"));
+        assert!(os.events[1].starts_with("os unlock-user-pages"));
+        if gpu_cacheable || override_cache {
+            let mut failed = Recorder {
+                cached_override: os.cached_override,
+                fail_writeback: true,
+                ..Recorder::default()
+            };
+            release(&object, &mut failed, &mut NoEngine);
+            assert_eq!(failed.flushes, 1);
+            assert_eq!(failed.events, ["os abandon 1 3"]);
+        }
+    }
 }
 
 fn v100() -> Gpu {

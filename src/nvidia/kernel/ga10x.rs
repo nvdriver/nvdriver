@@ -362,6 +362,7 @@ struct Slot {
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
     retirement_pending: AtomicBool,
+    resuming_cached_pages: AtomicBool,
     pending_hbm_baseline: AtomicU32,
     /// The GPU's RUSD session ([`rusd_session_begin`]): 0 without a linked buffer. Read without the RM API lock by
     /// the hwmon adapter, so it lives in the slot, which is never freed.
@@ -386,6 +387,7 @@ const EMPTY: Slot = Slot {
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
     retirement_pending: AtomicBool::new(false),
+    resuming_cached_pages: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
     rusd_session: AtomicU32::new(0),
     vid_pte_clears: AtomicU64::new(0),
@@ -900,6 +902,17 @@ fn cleanup_pending_tgp_restores_for_test() {
     }
 }
 impl Slot {
+    fn begin_boot(&self, gpu_id: u32) {
+        self.gpu_id.store(gpu_id, Ordering::Relaxed);
+        self.dma_leaked.store(false, Ordering::Relaxed);
+        self.retirement_pending.store(false, Ordering::Release);
+        self.resuming_cached_pages.store(
+            crate::rmapi_node::memory_os::suspended_cache_clean(gpu_id),
+            Ordering::Relaxed,
+        );
+        self.state.store(BOOTING, Ordering::Release);
+    }
+
     fn try_pin_active_dispatch(&'static self, gpu_id: u32) -> Option<DispatchRefGuard> {
         if self.state.load(Ordering::Acquire) != ACTIVE
             || self.gpu_id.load(Ordering::Relaxed) != gpu_id
@@ -7308,6 +7321,15 @@ pub(crate) fn get_hmm(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
+/// A cold boot can revoke the suspended writeback confirmation without the node lock.
+pub(crate) fn resuming_cached_pages(gpu: u32) -> bool {
+    SLOTS.iter().any(|slot| {
+        matches!(slot.state.load(Ordering::Acquire), BOOTING | BOOTING_SUSPEND_LOST)
+            && slot.gpu_id.load(Ordering::Relaxed) == gpu
+            && slot.resuming_cached_pages.load(Ordering::Relaxed)
+    })
+}
+
 /// The GA10x GPU `gpu_id`, once published.
 pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     for s in SLOTS.iter() {
@@ -8390,10 +8412,7 @@ fn boot(
         .iter()
         .find(|s| s.state.load(Ordering::Acquire) == FREE)
         .ok_or(-28)?;
-    slot.gpu_id.store(gpu_id, Ordering::Relaxed);
-    slot.dma_leaked.store(false, Ordering::Relaxed);
-    slot.retirement_pending.store(false, Ordering::Release);
-    slot.state.store(BOOTING, Ordering::Release);
+    slot.begin_boot(gpu_id);
     // recorded only here, once every check that refuses without touching the GPU has passed: an open refused
     // above (quarantine, no slot, a racing boot) does not use up the GPU's one GMCAPI boot
     if ga10x_gsp::gmc_active() && gmc_tried_before(gpu_id, cur_dsn) {
@@ -8455,6 +8474,7 @@ fn boot(
                 run_ga10x_pcie_gen_hook,
             );
         }
+        state.get().cache_owner = gpu_id;
         g.gsp = match ga10x_gsp::boot(state, pci, suspend_gen) {
             Ok(mut gsp) => {
                 ga10x_gsp::clear_pcie_gen_hook(&mut gsp);
@@ -8978,11 +8998,16 @@ fn end_with_restore(
             let mut dsn = 0u64;
             let mut gmc = false;
             let mut stopped = false;
+            let mut retiring_regs = None;
             let mut poll_on = false;
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 pci_raw = h.get().pci;
                 gmc = h.get().gmc();
                 dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
+                // The boot ID lives in GSP state, but BAR0 is leased until PCI removal.
+                if h.get().is_gb20x() {
+                    retiring_regs = Some(h.get().mem.regs);
+                }
                 (dma_leaked, pending_hbm) = h.get().teardown();
                 stopped = true;
                 poll_on = crate::uvm_r620::take_fault_poll(h.get());
@@ -8993,7 +9018,14 @@ fn end_with_restore(
             dma_leaked |= s.dma_leaked.load(Ordering::Acquire);
             unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
             if stopped && !dma_leaked {
-                unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
+                // SAFETY: the caller holds the node lock and BAR0 remains leased through removal.
+                unsafe {
+                    crate::rmapi_node::on_ga10x_dma_quiesced(
+                        gpu_id,
+                        retiring_regs,
+                        !removing,
+                    )
+                };
                 // the pageable pages its blocks still held may go now (HMM H3); without this confirmation they
                 // stay held
                 // SAFETY: under the RM API node lock, as the caller holds; it takes `nv_rs_uvm_lock` itself.
@@ -10089,6 +10121,35 @@ mod tests {
             },
         );
         assert_eq!(pd_res, Err((ga10x_gsp::ETIMEDOUT, true)));
+    }
+
+    #[test]
+    fn suspended_writeback_expires_before_reboot_even_in_another_slot() {
+        use crate::rmapi_node::memory_os::{confirm_suspended_cache, suspended_cache_clean};
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        confirm_suspended_cache(7);
+        assert!(suspended_cache_clean(7));
+        assert!(!suspended_cache_clean(0));
+        SLOTS[1].begin_boot(8);
+        assert!(suspended_cache_clean(7));
+        confirm_suspended_cache(8);
+        SLOTS[1].finish_teardown(0, 0, false, 0);
+        SLOTS[0].begin_boot(7);
+        assert!(suspended_cache_clean(7));
+        ga10x_gsp::invalidate_before_cot_launch(7);
+        assert!(!suspended_cache_clean(7));
+        assert!(resuming_cached_pages(7));
+        assert!(!resuming_cached_pages(8));
+        SLOTS[0].finish_teardown(0, 0, false, 0);
+        assert!(!resuming_cached_pages(7));
+        assert!(suspended_cache_clean(8));
+        SLOTS[1].begin_boot(8);
+        assert!(suspended_cache_clean(8));
+        ga10x_gsp::invalidate_before_cot_launch(8);
+        assert!(!suspended_cache_clean(8));
+        reset_slots_for_test();
     }
 
     #[test]

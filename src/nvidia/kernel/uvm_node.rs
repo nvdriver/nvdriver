@@ -6354,6 +6354,7 @@ impl Backend for KernelUvmBackend {
             Ok(attrs) => attrs,
             Err(st) => return Ok(st),
         };
+        cached = cached && backing.allows_cache_on(tree.gpu_id);
         let kind = match tree.external_leaf_kind(&backing, attributes.format_type) {
             Ok(kind) => kind,
             Err(st) => return Ok(st),

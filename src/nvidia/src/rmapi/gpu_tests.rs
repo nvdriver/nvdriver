@@ -24258,6 +24258,14 @@ mod pr10_tests {
     }
 
     impl OsMemory for TestOs {
+        fn supports_user_page_cache(&self, _: u32) -> bool {
+            true
+        }
+
+        fn flush_user_page_cache(&mut self, gpu: u32) -> bool {
+            self.flush_gpu_cache(gpu).is_ok()
+        }
+
         fn page_dma(&mut self, _: u32, _: OsToken, index: u64) -> Result<u64, nv_rs_abi::NvStatus> {
             self.lookups.push((index, 0));
             if self.fail_dma_at == Some(index) || !self.gtt {
@@ -36008,7 +36016,12 @@ mod pr10_tests {
             assert_eq!(word(&top, 40), 0);
             map(&mut node, &mut os, &mut eng, handle);
             free(&mut node, &mut os, &mut eng, handle);
-            assert_eq!(events(), ["unmap", "unlock"], "flags={flags:#x}");
+            let expected = if flags == 0x4004_1010 {
+                &["unmap", "flush", "unlock"][..]
+            } else {
+                &["unmap", "unlock"][..]
+            };
+            assert_eq!(events(), expected, "flags={flags:#x}");
         }
     }
 

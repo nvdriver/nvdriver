@@ -8542,19 +8542,20 @@ fn map_dma_ga10x(
             pte_kind,
             ..
         } => {
-            let Ok((kind, read_only, volatile)) =
-                nv_rs_core::rmapi::memory::resolve_mapping_pte_attrs(
+            let (kind, read_only, volatile) =
+                nv_rs_core::rmapi::memory::user_page_pte_attrs(
                     true,
                     flags,
                     kind_override,
-                    true,
-                    gpu_cacheable,
                     pte_kind,
                     dma_pte_kind,
+                    mem.gpu,
+                    g.gpu_id,
+                    gpu_cacheable,
+                    pages,
+                    &mut crate::rmapi_node::memory_os::KernelOs,
                 )
-            else {
-                return Err((ST_INVALID_ARGUMENT, 0, true));
-            };
+                .map_err(|st| (st.0, 0, true))?;
             let kind = gpu_pte_kind(g, kind);
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();

@@ -1529,6 +1529,7 @@ struct nv_rs_rmapi_alloc {
     u32 cache;
     bool contiguous;
     bool user_pinned;
+    bool cached_override;
     bool kms_pages;
     bool writable;
     /* Pre-mapped DMA addresses owned externally (e.g. imported PRIME DMA-BUF sg_table
@@ -4436,6 +4437,7 @@ void nv_rs_rmapi_os_release_retained(u64 token);
 void nv_rs_rmapi_os_abandon_pages(u64 token);
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token);
 void nv_rs_rmapi_os_unlock_user_pages(u64 token);
+bool nv_rs_rmapi_user_page_cache_override(u64 token, bool update, bool cached);
 static u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count);
 u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size);
 void nv_rs_rmapi_os_kernel_unmap(u64 token);
@@ -6364,6 +6366,23 @@ static u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count)
         status = 0;
     mmap_read_unlock(mm);
     return status;
+}
+
+/* Aliases share the pin even when their descriptors have been copied. */
+bool nv_rs_rmapi_user_page_cache_override(u64 token, bool update, bool cached)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    bool result = false;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (alloc) {
+        if (update)
+            alloc->cached_override = cached;
+        result = alloc->cached_override;
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return result;
 }
 
 void nv_rs_rmapi_os_unlock_user_pages(u64 token)
@@ -12898,7 +12917,11 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     bool had_map;
     (void)inode;
     nv_rs_rmapi_lock_acquire();
-    nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
+    while (nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner) == -EAGAIN) {
+        mutex_unlock(&nv_rs_rmapi_lock);
+        msleep(1);
+        nv_rs_rmapi_lock_acquire();
+    }
     if (context->gpu >= 0 &&
         nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
@@ -19361,6 +19384,15 @@ static void nv_rs_rmapi_probe_cpu_info(void *state)
 #endif
 }
 
+/* The queue is the shared system workqueue: flush this module's work, never destroy it. */
+static void nv_rs_ext_release_wq_drain(void)
+{
+    if (nv_rs_ext_release_wq) {
+        flush_workqueue(nv_rs_ext_release_wq);
+        nv_rs_ext_release_wq = NULL;
+    }
+}
+
 int nv_rs_rmapi_node_init(void)
 {
     void *state;
@@ -19378,16 +19410,14 @@ int nv_rs_rmapi_node_init(void)
     }
     result = nv_rs_dmabuf_aer_init();
     if (result) {
-        flush_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
+        nv_rs_ext_release_wq_drain();
         kvfree(state);
         return result;
     }
     result = nv_rs_bar1_lost_init();
     if (result) {
         nv_rs_dmabuf_flush_aer_invalidations();
-        flush_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
+        nv_rs_ext_release_wq_drain();
         kvfree(state);
         return result;
     }
@@ -19402,8 +19432,7 @@ int nv_rs_rmapi_node_init(void)
     if (result) {
         nv_rs_bar1_lost_flush();
         nv_rs_dmabuf_flush_aer_invalidations();
-        flush_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
+        nv_rs_ext_release_wq_drain();
         kvfree(state);
         return result;
     }
@@ -19520,10 +19549,7 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_state = NULL;
         nv_rs_bar1_lost_flush();
         nv_rs_dmabuf_flush_aer_invalidations();
-        if (nv_rs_ext_release_wq) {
-            flush_workqueue(nv_rs_ext_release_wq);
-            nv_rs_ext_release_wq = NULL;
-        }
+        nv_rs_ext_release_wq_drain();
         kvfree(state);
     } else {
         if (compat_chardev_major) {
@@ -19764,8 +19790,16 @@ void nv_rs_rmapi_node_exit(void)
     nv_rs_bar1_lost_flush();
     nv_rs_dmabuf_flush_aer_invalidations();
     if (status) {
-        pr_err("nvidia_rs: RMAPI node shutdown refused, engine retirement unconfirmed (%d)\n",
+        pr_err("nvidia_rs: RMAPI allocation drain skipped, engine retirement or page writeback unconfirmed (%d)\n",
                status);
+        nv_rs_ext_release_wq_drain();
+        nv_rs_rmapi_trim_page_pools_impl(0, true);
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        mutex_lock(&nv_rs_sysmem_pool_lock);
+        if (!nv_rs_pool_claims[NV_RS_POOL_WB] && !nv_rs_sysmem_pool_len())
+            nv_rs_sysmem_pool_release_storage();
+        mutex_unlock(&nv_rs_sysmem_pool_lock);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
         return;
     }
     /* Every file is released by now, and with it every client and its memory objects: the
@@ -19795,10 +19829,7 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_alloc_reg_release_storage();
         nv_rs_rmapi_shared_release_storage();
     }
-    if (nv_rs_ext_release_wq) {
-        flush_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
-    }
+    nv_rs_ext_release_wq_drain();
     /* every dma-buf is released (each holds the module); drop the pins the last ones handed back */
     nv_rs_dmabuf_flush_unpins();
     nv_rs_rmapi_trim_page_pools(0);

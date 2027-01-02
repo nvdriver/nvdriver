@@ -8300,6 +8300,15 @@ pub struct SemaphoreSurfaceEntry {
     pub is_64bit: bool,
 }
 
+impl SemaphoreSurfaceEntry {
+    pub(super) fn has_pending_pages(&self, pending: &mut impl FnMut(u32, Backing) -> bool) -> bool {
+        pending(self.sem_gpu, self.sem_backing)
+            || self
+                .max_backing
+                .is_some_and(|backing| pending(self.max_gpu, backing))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CapSession {
     client: u32,
@@ -15481,6 +15490,45 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         })
     }
 
+    pub(super) fn has_pending_client_pages(
+        &self,
+        owns: impl Fn(u32) -> bool,
+        pending: &mut impl FnMut(u32, Backing) -> bool,
+    ) -> bool {
+        self.memory
+            .objects
+            .iter()
+            .flatten()
+            .any(|obj| owns(obj.client) && pending(obj.gpu, obj.backing))
+            || self
+                .sem_surfs
+                .iter()
+                .flatten()
+                .any(|sem| owns(sem.client) && sem.has_pending_pages(pending))
+            || self.dma_maps.iter().flatten().any(|rec| {
+                owns(rec.client)
+                    && rec
+                        .phys_backing
+                        .is_some_and(|backing| pending(rec.phys_gpu, backing))
+            })
+    }
+
+    pub(super) fn retire_user_page_cache<'a>(
+        &'a mut self,
+        gpu: u32,
+        os: &mut dyn OsMemory,
+        exports: impl Iterator<Item = (u32, &'a mut Backing)>,
+        evict: impl FnOnce() -> bool,
+    ) {
+        let maps = self
+            .dma_maps
+            .iter_mut()
+            .flatten()
+            .filter_map(|rec| Some((rec.phys_gpu, rec.phys_backing.as_mut()?)));
+        self.memory
+            .retire_user_page_cache(gpu, os, exports.chain(maps), evict);
+    }
+
     pub(super) fn reserve_unconfirmed_dma_map(&mut self, record: DmaMapRecord) -> Option<usize> {
         #[cfg(test)]
         if self.fail_dma_map_record {
@@ -17252,6 +17300,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // A cache preference must not reject an otherwise usable descriptor.
+        // Explicit cached DMA still requires a writeback-capable owner.
+        let gpu_cacheable =
+            memory::attr2_gpu_cacheable(attr2) && self.os.supports_user_page_cache(device.gpu_id);
         // R580 os_desc_mem.c selects the layout from the OS descriptor before
         // publishing it. NVOS32 function 27 supplies the type and attributes.
         // Ordinary NVOS02 imports and external DMA-BUFs keep the default kind.
@@ -17287,7 +17339,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     lock,
                     pages,
                     writable: attr2 & 0x40_0000 == 0,
-                    gpu_cacheable: memory::attr2_gpu_cacheable(attr2),
+                    gpu_cacheable,
                     pte_kind,
                 },
                 p2p: 0,
