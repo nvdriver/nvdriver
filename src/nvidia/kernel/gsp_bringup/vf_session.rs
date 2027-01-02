@@ -22,7 +22,7 @@ use nv_rs_core::{
     gpu::{
         bar0_poll::is_pri_fault_word,
         chip_arch::ArchFamily,
-        gsp_rpc::func,
+        gsp_rpc::{AllocMemoryHeader, func},
         kchan::copy_engine_nv2080_type,
         registers::RegisterIo,
         sriov_vgpu::{Gfid, PerGfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
@@ -2221,6 +2221,159 @@ pub(crate) fn vf_invalidate_tlb_gsp(
     Some(rm_status(st.map(|()| 0)))
 }
 
+fn check_vf_object_allocation_with(
+    vf: &VfSession,
+    gfid: Gfid,
+    client: u32,
+    parent: u32,
+    object: u32,
+    tsg_alloc: bool,
+    tsg_free_pending: impl Fn(u32, u32) -> bool,
+) -> Result<(), NvStatus> {
+    let retiring_channel = |handle| {
+        vf.channels.of(gfid).iter().any(|ch| {
+            ch.client == client
+                && ch.handle == handle
+                && (ch.lifetime != RmObjectLifetime::Live || ch.phase == VfChannelPhase::Retiring)
+        })
+    };
+    if parent == VF_TEMPORARY_VAS_HANDLE || tsg_free_pending(client, parent) || retiring_channel(parent) {
+        return Err(status::INVALID_STATE);
+    }
+    if object == VF_TEMPORARY_VAS_HANDLE
+        || (!tsg_alloc && tsg_free_pending(client, object))
+        || retiring_channel(object)
+    {
+        return Err(status::INSERT_DUPLICATE_NAME);
+    }
+    Ok(())
+}
+
+fn check_vf_object_allocation(
+    gpu: &Ga10xGpu, gfid: Gfid, client: u32, parent: u32, object: u32, tsg_alloc: bool,
+) -> Result<(), NvStatus> {
+    check_vf_object_allocation_with(&gpu.vf, gfid, client, parent, object, tsg_alloc, |c, h| {
+        gpu.objs.vf_tsg_free_pending(c, h)
+    })
+}
+
+fn vf_alloc_memory_rpc_len(
+    v30: bool, class: u32, page_count: u32, idr: u32, pte_bytes: &[u8],
+) -> Result<(usize, usize), NvStatus> {
+    let hdr = AllocMemoryHeader::header_bytes_for(v30);
+    let ptes = pte_bytes.len() / 8;
+    if idr != 0 || (ptes != 0 && !matches!(class, 0x0040 | 0x00c2 | 0x00c3)) {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    if ptes > u16::MAX as usize || !pte_bytes.len().is_multiple_of(8) || page_count as usize != ptes {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok((hdr, hdr + pte_bytes.len()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_vf_alloc_memory_rpc(
+    v30: bool, slot: &VfVmmuSlot, client: u32, device: u32, memory: u32, class: u32, flags: u32,
+    pte_adjust: u32, format: u32, length: u64, page_count: u32, page_granularity: u32,
+    numa_node: i32, idr: u32, pte_bytes: &[u8], out: &mut [u8],
+) -> Result<usize, NvStatus> {
+    let (hdr, total) = vf_alloc_memory_rpc_len(v30, class, page_count, idr, pte_bytes)?;
+    let p = out.get_mut(..total).ok_or(NvStatus::INVALID_ARGUMENT)?;
+    zero(p);
+    if v30 && !pte_bytes.is_empty() && page_granularity != 0x1000 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let header = AllocMemoryHeader {
+        client, device, memory, class, flags, pte_adjust, format, length, page_count,
+    };
+    let ptes = pte_bytes.len() / 8;
+    if ptes != 0 {
+        if pte_adjust >= 0x1000 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let span = u64::from(pte_adjust).checked_add(length).ok_or(status::INVALID_ADDRESS)?;
+        match (flags >> 4) & 0xf {
+            // NVOS02_FLAGS_PHYSICALITY_CONTIGUOUS (0): single base PFN whose span must stay inside the VF slot.
+            0 => {
+                if ptes != 1 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                let base = rd64(pte_bytes, 0).checked_mul(0x1000).ok_or(status::INVALID_ADDRESS)?;
+                if slot.spa(base, span).is_none() {
+                    return Err(status::INVALID_ADDRESS);
+                }
+            }
+            // NVOS02_FLAGS_PHYSICALITY_NONCONTIGUOUS (1): span must fit within the supplied 4 KiB PTEs.
+            1 => {
+                if span > (ptes as u64) * 0x1000 {
+                    return Err(status::INVALID_ADDRESS);
+                }
+            }
+            _ => return Err(NvStatus::INVALID_ARGUMENT),
+        }
+    }
+    header.encode_header(v30, page_granularity, numa_node, ptes as u16, p);
+    for i in 0..ptes {
+        let pfn = rd64(pte_bytes, i * 8);
+        let Some(spa) = pfn.checked_mul(0x1000).and_then(|gpa| slot.spa(gpa, 0x1000)) else {
+            return Err(status::INVALID_ADDRESS);
+        };
+        wr64(p, hdr + i * 8, spa >> 12);
+    }
+    Ok(total)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn vf_alloc_memory_gsp(
+    gpu_id: u32, gfid: Gfid, guest: u32, device: u32, memory: u32, class: u32, flags: u32,
+    pte_adjust: u32, format: u32, length: u64, page_count: u32, page_granularity: u32,
+    numa_node: i32, idr: u32, pte_bytes: &[u8],
+) -> Option<NvStatus> {
+    #[cfg(not(test))]
+    let _lock = NodeLockGuard::acquire();
+    let gpu = pf(gpu_id)?;
+    if gpu.vf.slot(gfid).is_none() {
+        return Some(status::INVALID_STATE);
+    }
+    let client = match gpu.vf.firmware_client(gfid, guest) {
+        Ok(client) => client,
+        Err(st) => return Some(st),
+    };
+    // Non-client child handles intentionally stay in the client namespace; raw firmware client handles are rejected.
+    let device = match names_client(device, guest, client) {
+        Ok(true) => client,
+        Ok(false) => device,
+        Err(st) => return Some(st),
+    };
+    if let Err(st) = gpu.vf.active_client(gfid, client).and_then(|_| check_new_object_name(memory, guest, client)) {
+        return Some(st);
+    }
+    if let Err(st) = check_vf_object_allocation(gpu, gfid, client, device, memory, false) {
+        return Some(st);
+    }
+    // Select v30_0A (0x40 B) only on 620+ profiles; 615.71.09 GMC uses the 0x38 B v13_01 layout.
+    let v30 = AllocMemoryHeader::uses_v30_header();
+    let total = match vf_alloc_memory_rpc_len(v30, class, page_count, idr, pte_bytes) {
+        Ok((_, total)) => total,
+        Err(st) => return Some(st),
+    };
+    let (p, vf) = match gpu.scratch_with_vf(total) {
+        Ok(request) => request,
+        Err(e) => return Some(rm_status(Err(e))),
+    };
+    let Some(slot) = vf.slot(gfid) else {
+        return Some(status::INVALID_STATE);
+    };
+    if let Err(st) = encode_vf_alloc_memory_rpc(
+        v30, slot, client, device, memory, class, flags, pte_adjust, format, length, page_count,
+        page_granularity, numa_node, idr, pte_bytes, p,
+    ) {
+        return Some(st);
+    }
+    Some(rm_status(gpu.rpc_scratch(func::ALLOC_MEMORY, total).map(|(st, _)| st)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3749,5 +3902,101 @@ mod tests {
         // SAFETY: installs single-threaded register model callback cleared by `FixtureGuard`.
         unsafe { fixture_irq_regs(Some(stuck_and_clear_fails)) };
         assert_eq!(vf_tlb_invalidate(&mem, G2, 0), Err(EIO));
+    }
+
+    #[test]
+    fn check_vf_object_allocation_guards_temp_vas_pending_tsg_and_channels() {
+        let mut vf = empty_session();
+        let check = |vf: &VfSession, parent: u32, obj: u32, tsg: bool, pending: u32| {
+            check_vf_object_allocation_with(vf, G1, 0xc1, parent, obj, tsg, |c, h| {
+                c == 0xc1 && h == pending
+            })
+        };
+        assert_eq!(check(&vf, VF_TEMPORARY_VAS_HANDLE, 0x20, false, 0), Err(status::INVALID_STATE));
+        assert_eq!(check(&vf, 0x10, 0x20, false, 0x10), Err(status::INVALID_STATE));
+        assert_eq!(check(&vf, 0x10, VF_TEMPORARY_VAS_HANDLE, false, 0), Err(status::INSERT_DUPLICATE_NAME));
+        assert_eq!(check(&vf, 0x10, 0x20, false, 0x20), Err(status::INSERT_DUPLICATE_NAME));
+        assert_eq!(check(&vf, 0x10, 0x20, true, 0x20), Ok(()));
+        vf.channels.of_mut(G1)[0] = VfChannel {
+            client: 0xc1, handle: 0x30, lifetime: RmObjectLifetime::FreeUnconfirmed, ..VfChannel::EMPTY
+        };
+        assert_eq!(check(&vf, 0x10, 0x30, false, 0), Err(status::INSERT_DUPLICATE_NAME));
+        assert_eq!(check(&vf, 0x30, 0x20, false, 0), Err(status::INVALID_STATE));
+        vf.channels.of_mut(G1)[0].lifetime = RmObjectLifetime::Live;
+        vf.channels.of_mut(G1)[0].phase = VfChannelPhase::Retiring;
+        assert_eq!(check(&vf, 0x10, 0x30, false, 0), Err(status::INSERT_DUPLICATE_NAME));
+        assert_eq!(check(&vf, 0x30, 0x20, false, 0), Err(status::INVALID_STATE));
+        vf.channels.of_mut(G1)[0].phase = VfChannelPhase::Allocated;
+        assert_eq!(check(&vf, 0x10, 0x30, false, 0), Ok(()));
+        assert_eq!(check(&vf, 0x30, 0x20, false, 0), Ok(()));
+    }
+
+    #[test]
+    fn vf_alloc_memory_gsp_unknown_gpu_and_rpc_encoding() {
+        assert_eq!(
+            vf_alloc_memory_gsp(0xdead_beef, G1, 1, 2, 3, 0x40, 0, 0, 0, 0x1000, 0, 0, 0, 0, &[]),
+            None
+        );
+        let slot = ready_slot();
+        let mut ptes = [0u8; 16];
+        wr64(&mut ptes, 0, 0);
+        wr64(&mut ptes, 8, 1);
+        let mut out = [0xaau8; 0x80];
+        let enc = |gmc: bool, class: u32, flags: u32, adj: u32, len: u64, count: u32, idr: u32, bytes: &[u8], buf: &mut [u8]| {
+            encode_vf_alloc_memory_rpc(
+                gmc, &slot, 0xc1, 0x80, 0x40, class, flags, adj, 0x33, len, count, 0x1000, -1,
+                idr, bytes, buf,
+            )
+        };
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x1fde, 2, 1, &ptes, &mut out), Err(NvStatus::NOT_SUPPORTED));
+        assert_eq!(enc(false, 0x003e, 0x11, 0x22, 0x1fde, 2, 0, &ptes, &mut out), Err(NvStatus::NOT_SUPPORTED));
+        assert_eq!(enc(false, 0x003e, 0x11, 0x22, 0x2000, 0, 0, &[], &mut out), Ok(0x38));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x1000, 1, 0, &ptes[..4], &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x1000, 1, 0, &ptes, &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x1000, 0x1000, 2, 0, &ptes, &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(enc(false, 0x0040, 0x21, 0, 0x1000, 2, 0, &ptes, &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, u64::MAX, 2, 0, &ptes, &mut out), Err(status::INVALID_ADDRESS));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x1fde, 2, 0, &ptes, &mut out[..0x30]), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(
+            vf_alloc_memory_rpc_len(false, 0x0040, u32::from(u16::MAX) + 1, 0, &std::vec![0u8; (usize::from(u16::MAX) + 1) * 8]),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x2000, 2, 0, &ptes, &mut out), Err(status::INVALID_ADDRESS));
+        let mut last = [0u8; 8];
+        wr64(&mut last, 0, (slot.bytes >> 12) - 1);
+        assert_eq!(enc(false, 0x0040, 0x01, 0, 0x2000, 1, 0, &last, &mut out), Err(status::INVALID_ADDRESS));
+        assert_eq!(enc(false, 0x0040, 0x01, 0, 0x2000, 2, 0, &ptes, &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(enc(false, 0x0040, 0x01, 0, 0x2000, 1, 0, &ptes[..8], &mut out), Ok(0x40));
+        for bad_pfn in [slot.bytes >> 12, u64::MAX] {
+            let mut bad = [0u8; 8];
+            wr64(&mut bad, 0, bad_pfn);
+            assert_eq!(enc(false, 0x0040, 0x11, 0, 0x1000, 1, 0, &bad, &mut out), Err(status::INVALID_ADDRESS));
+        }
+
+        // R580 layout: hdr = 0x38, desc = 0x30, SPA PFN = (slot.base >> 12) + gpa_pfn.
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x1fde, 2, 0, &ptes, &mut out), Ok(0x48));
+        assert_eq!(
+            (rd32(&out, 0), rd32(&out, 4), rd32(&out, 8), rd32(&out, 0x0c), rd32(&out, 0x10), rd32(&out, 0x14), rd32(&out, 0x18)),
+            (0xc1, 0x80, 0x40, 0x0040, 0x11, 0x22, 0x33)
+        );
+        assert_eq!((rd64(&out, 0x20), rd32(&out, 0x28), rd32(&out, 0x2c), rd32(&out, 0x30)), (0x1fde, 2, 0, 2 << 16));
+        assert_eq!((rd64(&out, 0x38), rd64(&out, 0x40)), (0x10000, 0x10001));
+
+        // GMC layout: hdr = 0x40, page_granularity @ 0x2c, numa_node @ 0x30, desc @ 0x38.
+        assert_eq!(
+            encode_vf_alloc_memory_rpc(
+                true, &slot, 0xc1, 0x80, 0x40, 0x00c2, 0x11, 0x22, 0x33, 0x1fde, 2, 0x10000, -1,
+                0, &ptes, &mut out,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        for class in [0x00c2, 0x00c3] {
+            assert_eq!(enc(true, class, 0x11, 0x22, 0x1fde, 2, 0, &ptes, &mut out), Ok(0x50));
+            assert_eq!(
+                (rd32(&out, 0x28), rd32(&out, 0x2c), rd32(&out, 0x30), rd32(&out, 0x34), rd32(&out, 0x38)),
+                (2, 0x1000, (-1i32) as u32, 0, 2 << 16)
+            );
+            assert_eq!((rd64(&out, 0x40), rd64(&out, 0x48)), (0x10000, 0x10001));
+        }
     }
 }

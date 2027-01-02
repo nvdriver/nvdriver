@@ -981,12 +981,23 @@ pub struct AllocMemoryHeader {
 }
 
 impl AllocMemoryHeader {
+    /// Whether the active GSP-RM profile uses the 620+ `v30_0A` (`0x40`-byte) `ALLOC_MEMORY`
+    /// header rather than the 580/615 `v13_01` (`0x38`-byte) layout.
+    pub fn uses_v30_header() -> bool {
+        crate::profile::active().is_some_and(|p| p.major() >= 620)
+    }
+
     /// The wire header size for the active GSP-RM profile: the 620+ `v30_0A` layout or the
-    /// 580 `v13_01` layout.
+    /// 580/615 `v13_01` layout.
     pub fn wire_header_bytes() -> usize {
-        match crate::profile::active() {
-            Some(p) if p.major() >= 620 => ALLOC_MEMORY_HEADER_BYTES_V30,
-            _ => ALLOC_MEMORY_HEADER_BYTES,
+        Self::header_bytes_for(Self::uses_v30_header())
+    }
+
+    pub const fn header_bytes_for(v30: bool) -> usize {
+        if v30 {
+            ALLOC_MEMORY_HEADER_BYTES_V30
+        } else {
+            ALLOC_MEMORY_HEADER_BYTES
         }
     }
 
@@ -1003,6 +1014,23 @@ impl AllocMemoryHeader {
         if out.len() < total {
             return Err(Error::BufferTooSmall);
         }
+        self.encode_header(v30, 0x1000, -1, page_addrs.len() as u16, out);
+        for (i, &pa) in page_addrs.iter().enumerate() {
+            idx::put_u64(out, hdr_bytes + i * 8, pa >> 12);
+        }
+        Ok(total)
+    }
+
+    /// Write the selected ABI header after the caller validates the buffer and PTE count.
+    pub fn encode_header(
+        &self,
+        v30: bool,
+        page_granularity: u32,
+        numa_node: i32,
+        pte_count: u16,
+        out: &mut [u8],
+    ) {
+        let hdr_bytes = Self::header_bytes_for(v30);
         idx::zero(&mut out[..hdr_bytes]);
         idx::put_u32(out, 0x00, self.client);
         idx::put_u32(out, 0x04, self.device);
@@ -1016,18 +1044,14 @@ impl AllocMemoryHeader {
         let pte_desc = if v30 {
             // rpc_alloc_memory_v30_0A: pageArrayGranularity +0x2c (live 620 capture: 0x1000),
             // numaNode +0x30 (live capture: 0xffffffff = NV_NUMA_NODE_NONE).
-            idx::put_u32(out, 0x2c, 0x1000);
-            idx::put_u32(out, 0x30, u32::MAX);
+            idx::put_u32(out, 0x2c, page_granularity);
+            idx::put_u32(out, 0x30, numa_node as u32);
             0x38
         } else {
             0x30
         };
         // PTE descriptor: idr=0 (& 0xfc), numPtes at +2 (u16).
-        idx::put_u16(out, pte_desc + 2, page_addrs.len() as u16);
-        for (i, &pa) in page_addrs.iter().enumerate() {
-            idx::put_u64(out, hdr_bytes + i * 8, pa >> 12);
-        }
-        Ok(total)
+        idx::put_u16(out, pte_desc + 2, pte_count);
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize), Error> {
