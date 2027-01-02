@@ -1,22 +1,13 @@
-//! GP100 (Tesla P100): the board power cap (`nvidia-smi -pl <W>`) as a host-side governor on top
-//! of the application clock limit (`gp100_app_clock`).
+//! GP100 (Tesla P100): a host-side board power cap governor for the application clock limit
+//! (`gp100_app_clock`).
 //!
-//! NVIDIA's own power policies (PMGR class 0x29) halt the PMU firmware under our plan, so the
-//! cap is kept by the host (stock divergence SD-5108). Nothing calls this yet: `nvidia-smi -pl`
-//! stays refused on GP100 by `GpuFacts::has_power_governor` (SD-155).
-//!
-//! From the board power measured over the read-only PMU I2C poll (1 s), the governor lowers a ceiling over the plan's rungs one rung at a time, and the application
-//! clock limit's own checked moves (`gp100_app_clock::target_rung`,
-//! `gp100_operating_point::move_to`) take the card there. Nothing here writes a register or asks
-//! for a voltage: the governor only ever lowers the rung the limit moves aim at, never below the
-//! floor rung (`gp100_app_clock::floor_rung`, 797 MHz shown) and never above the rung they would
-//! hold without it. The rungs come from the card's own VBIOS clock plan
-//! (`gp100_clock_plan::ClockPlan::point_khz`); no per-card ladder or voltage is stored here.
-//!
-//! The poll is coarse (once a second), so the cap is a host-side ceiling over rungs: it acts at
-//! most once per `WINDOW` seconds after the card arrived, and a fast transient can exceed the
-//! limit briefly. The caller feeds the poll's outcome, not a sticky last reading: `reading_mw` is
-//! `Some` only for a live reading this second and `None` for a retry, a stopped poll, or no poll.
+//! GP100 still refuses `nvidia-smi -pl` through `GpuFacts::has_power_governor` (SD-155).
+//! The governor expects a board power reading each second. It lowers the ceiling over the
+//! plan's rungs one rung at a time, never below `gp100_app_clock::floor_rung` (797 MHz shown).
+//! `Governor::apply` limits the target to the lower of the ceiling and the uncapped rung.
+//! Nothing here writes a register or asks for a voltage.
+//! The rungs come from the card's VBIOS clock plan. A fast transient can exceed the
+//! limit between samples. A retry or stopped poll supplies no reading for that tick.
 //!
 //! The rules (`Governor::tick`, once a second with the reading):
 //! - active only with a cap below the default (`active_cap`) and a live reading;
@@ -27,18 +18,27 @@
 //!   rung above the ceiling (the requested move has not landed), the window restarts once and
 //!   the ceiling is not lowered again; a second full window at the higher rung is a refused
 //!   move and steps the ceiling one below the effective rung. At the floor rung, hold and warn
-//!   once per stay (the warning is reset when the card leaves the floor);
+//!   once per stay (the warning is reset when the card arrives at the floor again);
 //! - mean below the cap by `UP_MARGIN_MW` for `UP_HOLD_S` seconds with the card at the
 //!   ceiling: one rung up (`UP_HOLD_BACK_S` into the rung the governor last left for being
 //!   over: no hunting between two rungs); up to the rung held without the cap: released;
 //! - the reading lost for `LOST_S` seconds: hold the ceiling (never raise) and warn once;
 //! - the cap cleared or set to the default: the ceiling released at once.
+//!
+//! Status: standalone. `Governor` has no caller outside this module's tests yet: nothing reads
+//! the board power, calls `tick` once a second, or applies `Governor::apply` to the application
+//! clock limit. Until that caller and sensor wiring land, no cap is enforced, and the rules
+//! above describe the governor's decisions only.
+//!
+//! Stock divergence SD-5108: stock keeps the cap inside the PMU firmware (the PMGR 0x29
+//! power policy); under our plan that firmware is halted (report 37 addendum B), so the cap
+//! is kept host-side here (see docs/STOCK_DIVERGENCES.md).
 
 /// Readings averaged (1 s apart): a clock move takes about 3 s, so with the window starting
 /// again at every rung change the governor acts at most every 5 s after the card arrived.
 pub const WINDOW: usize = 5;
-/// Below the cap by at least this (mW) before a step up: 10 W keeps the rung above from going
-/// over at once when the card is held near the cap.
+/// Below the cap by at least this (mW) before a step up (one rung near the top is about 3 to
+/// 6 W on these cards under load; 10 W keeps the rung above from going over at once).
 pub const UP_MARGIN_MW: u32 = 10_000;
 /// Seconds below the cap by the margin, at the ceiling, before a step up.
 pub const UP_HOLD_S: u32 = 20;
@@ -96,7 +96,7 @@ pub enum Decision {
     /// The ceiling was released: the cap was cleared (`mean_mw` 0) or a step up reached the
     /// rung held without the governor.
     Released { mean_mw: u32 },
-    /// Over the cap at the floor rung: held there (once per stay).
+    /// Over the cap at the floor rung: held there, the ceiling set to it (warned once per stay).
     Floor { rung: usize, mean_mw: u32 },
     /// No reading for `LOST_S` seconds: the ceiling is held, never raised (once per loss).
     Lost { ceiling: Option<usize> },
@@ -130,9 +130,11 @@ pub struct Governor {
     next: u8,
     lost_warned: bool,
     floor_warned: bool,
-    /// One over-cap window already waited for the card to reach the ceiling (a second full
-    /// window at a higher rung is a refused move).
-    waited: bool,
+    /// The ceiling an over-cap window already waited for the card to reach (NONE: no wait).
+    /// A second full window at the same target is a refused move; a new target waits again.
+    waited_for: u16,
+    /// The card was at the floor rung on the last tick.
+    on_floor: bool,
 }
 
 impl Default for Governor {
@@ -154,7 +156,8 @@ impl Governor {
         next: 0,
         lost_warned: false,
         floor_warned: false,
-        waited: false,
+        waited_for: NONE,
+        on_floor: false,
     };
 
     /// The governor's ceiling (None: released).
@@ -174,12 +177,20 @@ impl Governor {
         self.below_s = 0;
     }
 
+    /// The move state the governor tracks only while readings flow: cleared whenever the
+    /// card is not settled at a rung (the governor cannot track a move it did not see).
+    fn clear_move(&mut self) {
+        self.held = NONE;
+        self.waited_for = NONE;
+    }
+
     fn mean(&self) -> u32 {
         let count = usize::from(self.count).max(1);
         let sum: u64 = self.window[..count].iter().map(|&mw| u64::from(mw)).sum();
         (sum / count as u64) as u32
     }
 
+    // Stock divergence SD-5108: the cap is kept host-side (see the module doc).
     pub fn tick(&mut self, input: Input) -> Decision {
         let Some(cap) = input.cap_mw else {
             let released = self.ceiling != NONE;
@@ -195,12 +206,37 @@ impl Governor {
             self.restart();
             self.over_rung = NONE;
             self.floor_warned = false;
-            self.waited = false;
+            self.waited_for = NONE;
         }
-        let Some(reading) = input.reading_mw else {
+        // The floor warning belongs to one stay at the floor: it is reset when the card arrives
+        // at the floor, so a later stay is warned again. Leaving the floor alone does not reset
+        // it: a refused move to the floor keeps the card at floor+1 and stays suppressed.
+        let on_floor = input.held == input.floor;
+        if on_floor && !self.on_floor {
+            self.floor_warned = false;
+        }
+        self.on_floor = on_floor;
+        // Track movement even during gaps. Idle and moves under way break the settled window.
+        let settled = input.settled && input.held >= input.floor;
+        let held = compact(input.held);
+        if !settled || held != self.held {
             self.restart();
+            self.clear_move();
+            if settled {
+                self.held = held;
+            }
+        }
+        let effective = self.apply(input.free);
+        let bound = self.ceiling != NONE && input.held == effective;
+        let Some(reading) = input.reading_mw else {
+            // Short gaps preserve the window and completed wait. Only a bound card keeps the hold.
+            if !bound {
+                self.below_s = 0;
+            }
             self.lost_s = self.lost_s.saturating_add(1);
             if u32::from(self.lost_s) >= LOST_S && !self.lost_warned {
+                self.restart();
+                self.clear_move();
                 self.lost_warned = true;
                 return Decision::Lost {
                     ceiling: self.ceiling(),
@@ -210,30 +246,8 @@ impl Governor {
         };
         self.lost_s = 0;
         self.lost_warned = false;
-        // Idle (below the floor: the idle drop) or a move under way: the reading says nothing
-        // about the ceiling.
-        if !input.settled || input.held < input.floor {
-            self.restart();
-            self.held = NONE;
-            self.waited = false;
-            // Below the floor the card has left its floor stay: the next stay warns again.
-            if input.held < input.floor {
-                self.floor_warned = false;
-            }
+        if !settled {
             return Decision::None;
-        }
-        let held = compact(input.held);
-        if held != self.held {
-            self.restart();
-            self.held = held;
-            self.waited = false;
-        }
-        let effective = self.apply(input.free);
-        // A warning belongs to one stay at the floor: reset it only when the card and the
-        // effective ceiling have both left the floor. A refused move to the floor keeps the
-        // card at floor+1 while the ceiling is already the floor, so it stays suppressed.
-        if input.held != input.floor && effective > input.floor {
-            self.floor_warned = false;
         }
         self.window[usize::from(self.next)] = reading;
         self.next = ((usize::from(self.next) + 1) % WINDOW) as u8;
@@ -247,19 +261,22 @@ impl Governor {
             // Wait one full window for it before stepping from the unapplied ceiling; if the
             // card stays there for a second full window the move was refused and the ceiling
             // steps one below the effective one.
-            if mean > cap && !self.waited {
-                self.waited = true;
+            if mean > cap && self.waited_for != compact(effective) {
+                self.waited_for = compact(effective);
                 self.restart();
                 return Decision::None;
             }
             effective
         } else {
-            self.waited = false;
+            self.waited_for = NONE;
             input.held
         };
         if mean > cap {
             self.below_s = 0;
             if base <= input.floor {
+                // The ceiling holds at the floor while over the cap, so the limit moves cannot
+                // climb past it (the warning below is only about the stay).
+                self.ceiling = compact(input.floor);
                 if self.floor_warned {
                     return Decision::None;
                 }
@@ -272,7 +289,7 @@ impl Governor {
             let to = base - 1;
             self.ceiling = compact(to);
             self.over_rung = compact(base);
-            self.waited = false;
+            self.waited_for = NONE;
             self.restart();
             return Decision::Down {
                 from: base,
@@ -280,7 +297,6 @@ impl Governor {
                 mean_mw: mean,
             };
         }
-        let bound = self.ceiling != NONE && input.held == effective;
         if !bound || mean.saturating_add(UP_MARGIN_MW) > cap {
             self.below_s = 0;
             return Decision::None;
@@ -297,7 +313,7 @@ impl Governor {
         let to = effective + 1;
         self.restart();
         self.floor_warned = false;
-        self.waited = false;
+        self.waited_for = NONE;
         if to >= input.free {
             self.ceiling = NONE;
             return Decision::Released { mean_mw: mean };

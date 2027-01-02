@@ -1,5 +1,4 @@
 extern crate std;
-
 use super::*;
 use std::vec::Vec;
 
@@ -134,7 +133,8 @@ fn the_floor_holds_and_warns_once() {
             mean_mw: 200_000
         }]
     );
-    assert_eq!(governor.ceiling(), None);
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+    assert_eq!(governor.apply(TOP), FLOOR);
     // Stepping down onto the floor, then over again: one warning there too.
     let mut governor = Governor::NEW;
     run(&mut governor, 5, input(200_000, FLOOR + 1));
@@ -174,6 +174,118 @@ fn over_cap_waits_for_the_requested_move_before_stepping_again() {
             mean_mw: 158_000
         }]
     );
+}
+
+#[test]
+fn recurring_short_gaps_preserve_the_wait_for_a_refused_move() {
+    let mut governor = Governor::NEW;
+    let high = input(160_000, TOP);
+    let missing = Input {
+        reading_mw: None,
+        ..high
+    };
+    run(&mut governor, WINDOW as u32, high);
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    assert!(run(&mut governor, WINDOW as u32 - 1, high).is_empty());
+    assert_eq!(governor.tick(missing), Decision::None);
+    assert_eq!(governor.tick(high), Decision::None);
+    assert!(run(&mut governor, WINDOW as u32 - 1, high).is_empty());
+    assert_eq!(governor.tick(missing), Decision::None);
+    assert_eq!(
+        run(&mut governor, 1, high),
+        [Decision::Down {
+            from: TOP - 1,
+            to: TOP - 2,
+            mean_mw: 160_000
+        }]
+    );
+}
+
+#[test]
+fn movement_or_loss_during_a_gap_restarts_the_window_and_hold() {
+    let quiet = input(100_000, TOP - 1);
+    let missing = Input {
+        reading_mw: None,
+        ..quiet
+    };
+    for (gap, seconds) in [
+        (
+            Input {
+                held: TOP,
+                ..missing
+            },
+            1,
+        ),
+        (
+            Input {
+                settled: false,
+                ..missing
+            },
+            1,
+        ),
+        (Input { held: 0, ..missing }, 1),
+        (missing, LOST_S),
+    ] {
+        let mut governor = Governor::NEW;
+        run(&mut governor, WINDOW as u32, input(160_000, TOP));
+        let before_release = WINDOW as u32 - 2 + UP_HOLD_BACK_S;
+        assert!(run(&mut governor, before_release, quiet).is_empty());
+        run(&mut governor, seconds, gap);
+        assert!(run(&mut governor, before_release, quiet).is_empty());
+        assert_eq!(
+            governor.tick(quiet),
+            Decision::Released { mean_mw: 100_000 }
+        );
+    }
+}
+
+#[test]
+fn a_short_gap_keeps_the_hold_only_while_bound() {
+    let quiet = input(100_000, TOP - 1);
+    let missing = Input {
+        reading_mw: None,
+        ..quiet
+    };
+    let mut governor = Governor::NEW;
+    run(&mut governor, WINDOW as u32, input(160_000, TOP));
+    let before_release = WINDOW as u32 - 2 + UP_HOLD_BACK_S;
+    assert!(run(&mut governor, before_release, quiet).is_empty());
+    assert_eq!(
+        governor.tick(Input {
+            free: TOP - 2,
+            ..missing
+        }),
+        Decision::None
+    );
+    // The full window survives, but the hold starts over when the limit rises.
+    assert!(run(&mut governor, UP_HOLD_BACK_S - 1, quiet).is_empty());
+    assert_eq!(governor.tick(missing), Decision::None);
+    assert_eq!(
+        governor.tick(quiet),
+        Decision::Released { mean_mw: 100_000 }
+    );
+}
+
+#[test]
+fn a_short_gap_keeps_the_window_of_four_good_readings() {
+    let mut governor = Governor::NEW;
+    // Four over-cap readings at TOP, then one gap: the window is not discarded.
+    assert!(run(&mut governor, 4, input(160_000, TOP)).is_empty());
+    let missing = Input {
+        reading_mw: None,
+        ..input(0, TOP)
+    };
+    assert!(run(&mut governor, 1, missing).is_empty());
+    // The fifth reading fills the window: the mean is over the cap and the step down follows.
+    assert_eq!(
+        governor.tick(input(160_000, TOP)),
+        Decision::Down {
+            from: TOP,
+            to: TOP - 1,
+            mean_mw: 160_000
+        }
+    );
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
 }
 
 #[test]
@@ -222,7 +334,7 @@ fn a_refused_move_to_the_floor_warns_once() {
 }
 
 #[test]
-fn the_floor_warning_resets_after_leaving_the_floor() {
+fn the_floor_warning_resets_after_a_clock_change() {
     let mut governor = Governor::NEW;
     let at_floor = Input {
         free: FLOOR,
@@ -252,6 +364,86 @@ fn the_floor_warning_resets_after_leaving_the_floor() {
             mean_mw: 200_000
         }]
     );
+}
+
+#[test]
+fn the_floor_warning_resets_after_leaving_the_floor() {
+    let mut governor = Governor::NEW;
+    let at_floor = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR)
+    };
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    // Leave the floor: the load drops and, after the hold, the governor steps up one rung.
+    let quiet = Input {
+        free: TOP,
+        ..input(100_000, FLOOR)
+    };
+    assert_eq!(
+        run(&mut governor, 60, quiet),
+        [Decision::Up {
+            from: FLOOR,
+            to: FLOOR + 1,
+            mean_mw: 100_000
+        }]
+    );
+    assert_eq!(governor.ceiling(), Some(FLOOR + 1));
+    // The card moves up and goes over the cap again, then steps back down to the floor.
+    let back = Input {
+        free: TOP,
+        ..input(200_000, FLOOR + 1)
+    };
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, back),
+        [Decision::Down {
+            from: FLOOR + 1,
+            to: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    // Back at the floor over the cap: the new stay warns again.
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+}
+
+#[test]
+fn a_lost_reading_at_the_floor_keeps_the_warning_for_the_stay() {
+    let mut governor = Governor::NEW;
+    let at_floor = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR)
+    };
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    // Readings lost at the floor: the ceiling holds and the warning is not repeated.
+    let lost = Input {
+        reading_mw: None,
+        ..at_floor
+    };
+    assert_eq!(
+        run(&mut governor, LOST_S, lost),
+        [Decision::Lost {
+            ceiling: Some(FLOOR)
+        }]
+    );
+    assert!(run(&mut governor, WINDOW as u32, at_floor).is_empty());
+    assert_eq!(governor.ceiling(), Some(FLOOR));
 }
 
 #[test]
@@ -345,8 +537,8 @@ fn the_application_clock_limit_below_the_ceiling_wins() {
 
 #[test]
 fn a_failed_moves_lowered_ceiling_counts_as_free() {
-    // A failed move up lowered the plan's ceiling to TOP - 3: `free` is then TOP - 3 and the
-    // governor works below it; a step up never passes it.
+    // A failed move up lowered the plan's ceiling to TOP - 3 (`UpFailures`): `free` is then
+    // TOP - 3 and the governor works below it; a step up never passes it.
     let mut governor = Governor::NEW;
     let lowered = |reading, held| Input {
         free: TOP - 3,
@@ -417,8 +609,9 @@ fn follow(power: &dyn Fn(usize) -> u32, start: usize, seconds: u32) -> (usize, V
     (held, ups)
 }
 
-/// A rung held low that draws the same power as the rung above and lies inside the up margin
-/// stays there for good: no flapping between the two.
+/// Report 52 under a 150 W cap: a rung held low (`gp100_held_low`) draws what the rung below
+/// draws (card 0a: 0x2d 1252 MHz and 0x2e held at 1252 MHz, both about 141.8 W). Inside the
+/// margin the governor stays at the held-low rung for good: no flapping between the two.
 #[test]
 fn a_held_low_rung_inside_the_margin_stays() {
     let (low, held_low) = (TOP - 5, TOP - 4);
@@ -433,9 +626,9 @@ fn a_held_low_rung_inside_the_margin_stays() {
     assert!(ups.is_empty(), "{ups:?}");
 }
 
-/// The same rung below the margin: the governor tries the rung above (a normal move) and
-/// comes back when it is over, at most once per `UP_HOLD_BACK_S`: bounded, as for any two
-/// rungs that straddle the cap.
+/// The same rung below the margin: the governor tries the rung above (higher rails, a normal
+/// move) and comes back when it is over, at most once per `UP_HOLD_BACK_S`: bounded, as for
+/// any two rungs that straddle the cap.
 #[test]
 fn a_held_low_rung_below_the_margin_retries_the_rung_above_slowly() {
     let held_low = TOP - 4;
@@ -450,4 +643,180 @@ fn a_held_low_rung_below_the_margin_retries_the_rung_above_slowly() {
     for pair in ups.windows(2) {
         assert!(pair[1] - pair[0] >= UP_HOLD_BACK_S, "{ups:?}");
     }
+}
+
+/// A cap change resets `over_rung`, so a step up after it no longer knows it is going back into
+/// a rung left for being over and uses the short hold.
+#[test]
+fn a_cap_change_forgets_the_rung_left_over_so_the_short_hold_applies() {
+    let mut governor = Governor::NEW;
+    // Over the 150 W cap: one step down; over_rung names TOP, the rung left for being over.
+    run(&mut governor, 5, input(160_000, TOP));
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // A second cap, still over it at the lower rung: the cap change resets over_rung.
+    let second = Input {
+        cap_mw: Some(200_000),
+        ..input(250_000, TOP - 1)
+    };
+    assert_eq!(
+        run(&mut governor, 6, second),
+        [Decision::Down {
+            from: TOP - 1,
+            to: TOP - 2,
+            mean_mw: 250_000
+        }]
+    );
+    // A third cap with the card quiet below it: over_rung no longer names the rung above, so
+    // the step up waits only UP_HOLD_S, not UP_HOLD_BACK_S.
+    let quiet = Input {
+        cap_mw: Some(300_000),
+        ..input(100_000, TOP - 2)
+    };
+    let decisions = run(&mut governor, 4 + UP_HOLD_S - 1, quiet);
+    assert!(decisions.is_empty(), "{decisions:?}");
+    assert_eq!(
+        governor.tick(quiet),
+        Decision::Up {
+            from: TOP - 2,
+            to: TOP - 1,
+            mean_mw: 100_000
+        }
+    );
+}
+
+/// The loss warning names the ceiling held when it fires; before any step down there is none.
+#[test]
+fn a_lost_reading_before_any_ceiling_warns_once() {
+    let mut governor = Governor::NEW;
+    let lost = Input {
+        reading_mw: None,
+        ..input(0, TOP)
+    };
+    let decisions = run(&mut governor, LOST_S, lost);
+    assert_eq!(decisions, [Decision::Lost { ceiling: None }]);
+    // Warned once; once the reading returns and is lost again, the warning repeats.
+    assert!(run(&mut governor, 4, input(140_000, TOP)).is_empty());
+    assert_eq!(run(&mut governor, 300, lost).len(), 1);
+}
+
+/// A wait granted for one ceiling does not carry over when the ceiling drops while the card
+/// still holds the same rung: the new target gets its own full window before the next step.
+#[test]
+fn a_new_ceiling_while_the_card_holds_gets_its_own_wait() {
+    let mut governor = Governor::NEW;
+    let at = |free| Input {
+        free,
+        ..input(160_000, TOP - 3)
+    };
+    // Over the cap at TOP - 3: one step down, the ceiling at TOP - 4.
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at(TOP)),
+        [Decision::Down {
+            from: TOP - 3,
+            to: TOP - 4,
+            mean_mw: 160_000
+        }]
+    );
+    // The card still holds TOP - 3: one full window waits for the ceiling.
+    assert!(run(&mut governor, WINDOW as u32, at(TOP)).is_empty());
+    // The limit drops to TOP - 5 while the card still holds TOP - 3. The first full window
+    // after the drop waits for the new target; it does not step from the old wait.
+    assert!(run(&mut governor, WINDOW as u32, at(TOP - 5)).is_empty());
+    // The second full window at the same rung is the refused move: one step below TOP - 5.
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at(TOP - 5)),
+        [Decision::Down {
+            from: TOP - 5,
+            to: TOP - 6,
+            mean_mw: 160_000
+        }]
+    );
+}
+
+/// A stay at the floor is warned again after the card has left it for a higher rung and come
+/// back: the warning is reset on arrival, not only when the effective ceiling has left the floor.
+#[test]
+fn leaving_the_floor_and_coming_back_warns_again() {
+    let mut governor = Governor::NEW;
+    let at_floor = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR)
+    };
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    // The card goes to FLOOR + 1 while the ceiling stays at the floor: a refused move, and the
+    // stay's warning is not repeated.
+    let above = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR + 1)
+    };
+    assert!(run(&mut governor, 2 * WINDOW as u32, above).is_empty());
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+    // Back at the floor: a new stay, warned again.
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+}
+
+/// A cap change restarts the window but keeps the ceiling: without it the step up would never
+/// bind again (a cleared ceiling makes the governor hold anywhere) and the card would not come
+/// back to the rung it held without the cap.
+#[test]
+fn a_cap_change_keeps_the_ceiling_for_the_step_up() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, 5, input(160_000, TOP));
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // A new cap with the card at the ceiling: the window and over_rung restart, the ceiling stays.
+    let raised = Input {
+        cap_mw: Some(200_000),
+        ..input(160_000, TOP - 1)
+    };
+    assert_eq!(governor.tick(raised), Decision::None);
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // 160 W is below the 200 W cap and inside the margin at the ceiling: the step up to the
+    // rung held without the cap releases after the short hold.
+    let decisions = run(&mut governor, 4 + UP_HOLD_S, raised);
+    assert_eq!(decisions, [Decision::Released { mean_mw: 160_000 }]);
+    assert_eq!(governor.ceiling(), None);
+}
+
+/// The floor warning is warn-once per cap: a cap change resets the flag, so a card that still
+/// cannot meet the new limit at the floor rung is warned about again.
+#[test]
+fn a_cap_change_after_the_floor_holds_warns_again() {
+    let mut governor = Governor::NEW;
+    let at_floor = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR)
+    };
+    let decisions = run(&mut governor, 60, at_floor);
+    assert_eq!(
+        decisions,
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    // A new, lower cap: floor_warned resets with it, and holding at the floor warns again.
+    let lower = Input {
+        cap_mw: Some(120_000),
+        ..at_floor
+    };
+    let decisions = run(&mut governor, 60, lower);
+    assert_eq!(
+        decisions,
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
 }
