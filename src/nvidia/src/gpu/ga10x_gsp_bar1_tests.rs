@@ -1175,3 +1175,19 @@ fn bar1_roundtrip_probe_recheck_flush_failure_unmaps_and_zeroes_without_writing_
         .iter()
         .any(|op| matches!(op, ProbeOp::Bar1Write32(..))));
 }
+
+#[test]
+fn turing_bar2_invalidate_is_hub_only_without_the_bar1_barrier() {
+    let mut writes = Vec::new();
+    super::VfTlbInvalidate::TuringBar2(ROOT)
+        .issue(|| Ok::<(), i32>(()), |reg, value| writes.push((reg, value)))
+        .unwrap();
+    assert_eq!(
+        writes,
+        [
+            (0xb8_30a0, 0x02f1_cac0),
+            (0xb8_30a4, 0),
+            (INVALIDATE, 0x8000_0005)
+        ]
+    );
+}
