@@ -2127,7 +2127,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         }
         if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 0) ||
             nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE ||
-            nv_rs_rmapi_runtime_retirement_pending(gpu_id)) {
+            nv_rs_rmapi_runtime_retirement_pending(gpu_id, false)) {
             dev_err(&pdev->dev,
                     "nvidia_rs: AER slot_reset cannot clear suspend DMA revocation (gpu_id=0x%08x); keeping bus mastering disabled and disconnecting device\n",
                     gpu_id);
