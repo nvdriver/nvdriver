@@ -845,7 +845,9 @@ fn a_release_that_works_at_the_second_try_is_no_error() {
             (0, 9, 0, Ok(()), again),
         ] {
             let card = Plain::new(refused, free_at);
-            let (result, log) = end_a_failed_start(&firmware, card, reason, release);
+            let (result, log) = end_a_failed_start(&firmware, card, reason, |pci, host, session, unload| {
+                release(pci, host, session, unload, false)
+            });
             assert_eq!(result, expected, "{refused} {free_at}");
             assert!(log.contains(line), "{refused} {free_at}: {log}");
             assert_eq!(log.contains(again), line == again);
