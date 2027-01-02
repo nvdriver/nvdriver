@@ -24,7 +24,7 @@
 //! the word and the layout as they are, or starts the Falcon without its loader.
 use super::{
     wait_until, Inputs, Io, PortIo, CPUCTL, CTXACK, INVALID_STATE, IRQMCLR, IRQMCLR_ALL, IRQSCLR,
-    IRQ_CONTEXT_SWITCH, PMU_BASE, REG_1221FC, TIMEOUT, UNBIND_REQUEST,
+    IRQ_CONTEXT_SWITCH, PMU_BASE, REG_10A050, REG_1221FC, TIMEOUT, UNBIND_REQUEST,
 };
 use crate::gpu::{
     bar0_poll::read32_checked,
@@ -239,6 +239,27 @@ fn context_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
             return Ok(status);
         }
     }
+}
+
+/// `_nv052303rm` after a stop: the Falcon gives the address space back, so that the driver can
+/// use the memory again.
+pub fn unbind<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
+    let value = read(io, UNBIND_REQUEST)?;
+    io.write32(UNBIND_REQUEST, value | 1)?;
+    let status = bind_wait(io)?;
+    if status == NvStatus::OK {
+        io.write32(REG_10A050, 0)?;
+    }
+    Ok(status)
+}
+
+/// Switches the engine off and on. It then runs nothing and uses no memory.
+pub fn reset<S: Io>(io: &mut S, program: &Program) -> Result<NvStatus, NvStatus> {
+    let status = reset_release(io, program)?;
+    if status == NvStatus::OK {
+        set_engine(io, true)?;
+    }
+    Ok(status)
 }
 
 /// The block of `_nv051841rm` for a Falcon that is not light-secure: descriptor and loader code.

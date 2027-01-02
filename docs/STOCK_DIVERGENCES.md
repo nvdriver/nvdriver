@@ -589,6 +589,24 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/pmu_ls_start/unsigned.rs` (comment `Stock divergence SD-5667`).
 - **Status:** intentional hardening. Not called by the driver yet, and not run on a card.
 
+### SD-5683: with `gm107_pmu=1` the PMU program of a GM107 starts alone, and its memory is in the top of the video memory
+- **Stock:** 580.178.04 starts the program on each GM107. The image and the surface are in video memory, the instance block
+  and one more buffer (0x19d0 bytes) in system memory. Stock also sets the fan from the CPU (registers `0x20340` and
+  `0x20344`). At the unload `_nv052000rm` sends the detach command, clears the page table entries, and `_nv052303rm` takes the
+  address space away from the Falcon.
+- **nvdriver:** the program starts only with the module parameter `gm107_pmu=1`. All of its memory is in the 4 MiB at the top
+  of the video memory, above what the driver gives out, and the second buffer is not there. The driver sends the detach
+  command and nothing else. The table entries stay, because nothing uses the tables again. A start or a detach that fails
+  ends with a reset of the PMU (the enable bit in `0x200`), and the runtime goes on without the program. The driver does not
+  set the fan: the start ends the program of the VBIOS that controls it, and the fan keeps its last speed.
+- **Why:** this is the base for the memory clock change of a GM107, whose script runs on the PMU. Work for the program comes
+  in later changes.
+- **Stock's likely reason:** Stock uses the program for clocks, voltage and power.
+- **Suspect it when:** a GM107 with `gm107_pmu=1` gets hot or loud, or the kernel log has `bringup note 4c4700c0` with a value
+  above 2.
+- **Code:** `src/nvidia/src/gpu/pmu_gm107.rs` (comment `Stock divergence SD-5683`), `src/nvidia/kernel/gm107_pmu.rs`.
+- **Status:** opt-in. Not run on a card yet.
+
 ## GSP-RM events and RC
 
 ### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING

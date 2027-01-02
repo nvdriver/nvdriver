@@ -20,6 +20,8 @@ mod devinit_bringup;
 #[allow(dead_code)]
 mod gp104_bar1_dynamic;
 #[cfg(not(nv_rs_edu_guest))]
+mod gm107_pmu;
+#[cfg(not(nv_rs_edu_guest))]
 mod gp104_pmu_i2c;
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(dead_code)]

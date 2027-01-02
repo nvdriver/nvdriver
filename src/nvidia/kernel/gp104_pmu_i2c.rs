@@ -89,7 +89,7 @@ const POLL_STEP_US: u32 = 10;
 const TIMEOUT_POLLS: u32 = 200_000;
 const INIT_TIMEOUT_POLLS: u32 = 100_000;
 
-struct Bus<'a>(&'a mut LockedGpuRegisters);
+pub(crate) struct Bus<'a>(pub(crate) &'a mut LockedGpuRegisters);
 
 fn refresh_pramin_window(
     guard: &mut LockedGpuRegisters,
@@ -109,7 +109,7 @@ impl pramin::Registers for Bus<'_> {
     }
 }
 
-fn pramin_zero_range(
+pub(crate) fn pramin_zero_range(
     guard: &mut LockedGpuRegisters,
     win: &mut pramin::Window,
     zero_page: &[u8],

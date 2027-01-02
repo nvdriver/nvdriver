@@ -217,6 +217,7 @@ int nv_rs_pci_upstream_restore_target_gen(struct nv_rs_pci *pci, u32 target_gen,
                                           u64 expected_dsn);
 u32 nv_rs_gddr5x_timing_profile(void);
 u32 nv_rs_gm107_cg(void);
+bool nv_rs_gm107_pmu(void);
 u32 nv_rs_gm107_gddr5_profile(void);
 u32 nv_rs_gp104_mclk_p0(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);

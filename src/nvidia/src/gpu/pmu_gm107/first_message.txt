@@ -1,0 +1,6 @@
+# A GTX 750 Ti under 580.178.04: the PMU registers that the driver reads and writes for the first
+# message of the PMU program, as r/w:offset:value in hexadecimal.
+r:10a008:40 r:10a018:3871 r:10a01c:10072 r:10a094:10038 r:10a4cc:5780 w:10a1c0:2005780
+r:10a1c4:3c0f w:10a1c0:2005784 r:10a1c4:f00 r:10a1c4:380000 r:10a1c4:0 r:10a1c4:17d40ee0
+r:10a1c4:800080 r:10a1c4:80 r:10a1c4:5680 r:10a1c4:8005800 r:10a1c4:eb4 r:10a1c4:0 r:10a1c4:0
+r:10a1c4:0 r:10a1c4:0 r:10a1c4:0 w:10a4cc:57bc

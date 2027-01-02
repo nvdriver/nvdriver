@@ -4919,6 +4919,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 _ => None,
             };
+            #[cfg(not(nv_rs_edu_guest))]
+            let mut gm107_pmu = if profile.id == ChipId::Gm107 && crate::gm107_pmu::enabled() {
+                crate::gm107_pmu::Session::start(lease, &legacy_fw, probed_vram_bytes, vram_bytes)
+            } else {
+                None
+            };
             let mut park_err: Option<i32> = pmu_i2c_err;
             // GP104 leaves PGRAPH/FECS gated until `gp104_pmu_i2c::Session::start` finishes;
             // arming earlier causes repeated `NOTE_IRQ_STORM(-5)` retries against PRI-faulting
@@ -5132,6 +5138,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 }
                                 #[cfg(not(nv_rs_edu_guest))]
                                 p4_clock.tick(lease);
+                                #[cfg(not(nv_rs_edu_guest))]
+                                if let Some(pmu) = gm107_pmu.as_mut() {
+                                    pmu.tick(lease);
+                                }
                             }
                             3 => nv_rs_runtime_hshub_complete(pci, -95),
                             rc => {
@@ -5186,6 +5196,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 None
             };
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some(pmu) = gm107_pmu {
+                pmu.stop(lease);
+            }
             let stop_err = if let Some(session) = pmu_i2c.take() {
                 let pack_ref = gp104_runtime_fw
                     .as_ref()
