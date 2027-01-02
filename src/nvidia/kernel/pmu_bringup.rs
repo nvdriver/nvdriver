@@ -8628,15 +8628,17 @@ fn transport_has_failed(parts_ptr: *mut Parts<'_>) -> bool {
 
 /// Evaluates an already-sampled `NV_PPWR_FALCON_CPUCTL` value for a genuine Falcon halt (bit 4).
 ///
-/// Rejects bus-error (`0xffff_ffff`) and PRI-fault (`0xbad0_xxxx`, matching
-/// `devinit_bringup.rs`) words before testing bit 4 so a transient PRI read fault never
-/// disables the PMU transport. A genuine halt latches explicit halt evidence and
-/// disables PMU power polling (stock divergence SD-36). Log ICD `(PC, SP, r14)` only
-/// when the transport had not already failed.
+/// Delegates bus-error (`0xffff_ffff`), PRI-fault (`0xbad0_0000..=0xbadf_ffff`), and
+/// `CPUCTL_HALTED` (bit 4) checks to `nv_rs_core::gpu::nvdec_hs_run::cpuctl_is_halted`
+/// (backed by `bar0_poll::is_pri_fault_word`, matching `devinit_bringup.rs` and
+/// `acr_bringup.rs`) so a transient PRI read fault never disables the PMU transport.
+/// A genuine halt latches explicit halt evidence and disables PMU power polling (stock
+/// divergence SD-36). Log ICD `(PC, SP, r14)` only when the transport had not already
+/// failed.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_handle_halted_cpuctl(io: &mut PmuIo<'_, '_>, gpu_id: u32, cpuctl: u32) -> bool {
-    if cpuctl == u32::MAX || (cpuctl & 0xfff0_0000) == 0xbad0_0000 || (cpuctl & 0x10) == 0 {
+    if !nv_rs_core::gpu::nvdec_hs_run::cpuctl_is_halted(cpuctl) {
         return false;
     }
     // Stock divergence SD-47: revoke the published voltage at detection, even

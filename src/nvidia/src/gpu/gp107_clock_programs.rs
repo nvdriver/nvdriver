@@ -1,18 +1,28 @@
 //! Pascal clock programs for the legacy CLK unit's class 0x02 group.
 
 use super::{
-    gp107_clock_domains::ClockDomains, gp107_clock_fll::LUT_POINTS,
-    gp107_clock_points::VF_POINT_CAPACITY, gp107_clock_vfe::ClockVfe, rom_bit,
+    gp107_clock_domains::ClockDomains,
+    gp107_clock_fll::{LUT_POINTS, LUT_STEP_UV},
+    gp107_clock_points::VF_POINT_CAPACITY,
+    gp107_clock_vfe::ClockVfe,
+    gp107_vfe_boards::BoardInfo,
+    rom_bit,
 };
 use crate::le;
+use crate::rmapi::nvml_ctrl::GP102_LOW_SYS_BOARDS;
 use nv_rs_abi::NvStatus;
 
 const CLASS: u8 = 0x02;
 const ROM_HEADER_BYTES: usize = 8;
 // Clock Programming Table 1.0 record layout: 13-byte base entry (header byte 2) +
 // 3 * SLAVE_COUNT (4) slave entries + 2 * VF_ENTRY_COUNT (1) VF entry = 27 bytes.
-// Tesla P40 populates record[5..13] within the 13-byte base entry (total stride stays 27).
 const ROM_PROGRAM_BYTES: usize = 27;
+const ROM_MAX_MHZ_OFFSET: usize = 1;
+// The limit of an FLL program on how steep its V/F curve is. From the base voltage (uV) up, the PMU lets the clock of a
+// point be at most one step above the clock of the point before it. The ramp is in MHz for each uV (20.12 fixed point);
+// 0 is no limit.
+const ROM_SMOOTH_BASE_OFFSET: usize = 5;
+const ROM_SMOOTH_RAMP_OFFSET: usize = 9;
 const ROM_SLAVES_OFFSET: usize = 13;
 const ROM_VFE_INDEX_OFFSET: usize = 25;
 const SLAVE_COUNT: u8 = 4;
@@ -29,8 +39,88 @@ const SLAVE: u8 = 2;
 const PLL: u8 = 0;
 const FLL: u8 = 2;
 
+/// The programs that stock changes on some boards after it reads the VBIOS. Later VBIOS images of the boards have the
+/// same numbers in the table.
+#[derive(Clone, Copy)]
+struct BoardPrograms {
+    /// For [`GPC_PROGRAM`]: see [`ROM_SMOOTH_RAMP_OFFSET`].
+    smooth_ramp: Option<u32>,
+    /// SYS at 85 % of GPC and 3240 MHz, not 90 % and 3417 MHz.
+    low_sys: bool,
+}
+
+const GPC_PROGRAM: usize = 12;
+const SYS_PROGRAM: usize = 26;
+const SYS_RATIO_OFFSET: usize = ROM_SLAVES_OFFSET + 3 + 1;
+
+impl BoardPrograms {
+    fn of(rom: &[u8], records: &[[u8; ROM_PROGRAM_BYTES]]) -> Self {
+        // [D] `_nv020001rm` of 580.178.04.
+        const GP102_TO_GP106: u32 = 0x0152_1937;
+        const GP107_AND_GP108: u32 = 0x0152_7a2e;
+        const RAMP_48: [(&[u8], u32); 17] = [
+            (b"G6100000400", GP102_TO_GP106),
+            (b"G6110000400", GP102_TO_GP106),
+            (b"G6110030450", GP102_TO_GP106),
+            (b"G6110050350", GP102_TO_GP106),
+            (b"G6110051350", GP102_TO_GP106),
+            (b"G4100015140", GP102_TO_GP106),
+            (b"G4100020300", GP102_TO_GP106),
+            (b"G4100025150", GP102_TO_GP106),
+            (b"G4100030400", GP102_TO_GP106),
+            (b"G4100040410", GP102_TO_GP106),
+            (b"G4100050410", GP102_TO_GP106),
+            (b"G4100100100", GP102_TO_GP106),
+            (b"G4110000400", GP102_TO_GP106),
+            (b"G4110020200", GP102_TO_GP106),
+            (b"G4110077200", GP102_TO_GP106),
+            (b"G4130000400", GP102_TO_GP106),
+            (b"G4130005410", GP102_TO_GP106),
+        ];
+        const RAMP_54: [(&[u8], u32); 6] = [
+            (b"G2100000400", GP107_AND_GP108),
+            (b"G2100001300", GP107_AND_GP108),
+            (b"G1100000300", GP107_AND_GP108),
+            (b"G1100002310", GP107_AND_GP108),
+            (b"G1110000310", GP107_AND_GP108),
+            (b"G1110001310", GP107_AND_GP108),
+        ];
+        let board = BoardInfo::of(rom);
+        let ratio_program = |record: &&[u8; ROM_PROGRAM_BYTES]| record[0] & 0x0f == MASTER_RATIO;
+        let gpc = records.get(GPC_PROGRAM).filter(ratio_program);
+        let sys = records.get(SYS_PROGRAM);
+        Self {
+            smooth_ramp: gpc.and_then(|_| {
+                if board.is_on(&RAMP_48) {
+                    Some(48)
+                } else {
+                    board.is_on(&RAMP_54).then_some(54)
+                }
+            }),
+            low_sys: gpc.is_some_and(|gpc| gpc[SYS_RATIO_OFFSET] == 90)
+                && sys.is_some_and(|sys| le::idx::u16(sys, ROM_MAX_MHZ_OFFSET) == 3417)
+                && board.is_on(&GP102_LOW_SYS_BOARDS),
+        }
+    }
+
+    fn apply(self, index: usize, record: &mut [u8; ROM_PROGRAM_BYTES]) {
+        if index == GPC_PROGRAM {
+            if let Some(ramp) = self.smooth_ramp {
+                le::idx::put_u32(record, ROM_SMOOTH_BASE_OFFSET, 500_000);
+                le::idx::put_u32(record, ROM_SMOOTH_RAMP_OFFSET, ramp);
+            }
+            if self.low_sys {
+                record[SYS_RATIO_OFFSET] = 85;
+            }
+        } else if index == SYS_PROGRAM && self.low_sys {
+            le::idx::put_u16(record, ROM_MAX_MHZ_OFFSET, 3240);
+        }
+    }
+}
+
 pub struct ClockPrograms<'a> {
-    records: &'a [[u8; ROM_PROGRAM_BYTES]],
+    vbios_records: &'a [[u8; ROM_PROGRAM_BYTES]],
+    board: BoardPrograms,
 }
 
 #[derive(Clone, Copy)]
@@ -88,9 +178,7 @@ fn clock_source(flags: u8) -> u8 {
 }
 
 impl<'a> ClockPrograms<'a> {
-    /// Parse the Pascal single-rail clock programming table (including boards such as
-    /// Tesla P40 whose VBIOS entries carry extended `source_data` bytes in `record[5..13]`
-    /// not consumed by `serialize_group`).
+    /// Parse the Pascal single-rail clock programming table.
     pub fn from_rom(rom: &'a [u8]) -> Result<Self, NvStatus> {
         let token = super::gp107_voltage::locate_token_v2(rom, rom_bit::BitTokenId::Clock)?;
         if token.len() < 0x18 {
@@ -129,11 +217,25 @@ impl<'a> ClockPrograms<'a> {
                 }
             }
         }
-        Ok(Self { records })
+        Ok(Self {
+            vbios_records: records,
+            board: BoardPrograms::of(rom, records),
+        })
+    }
+
+    /// Program `index` with the change that stock makes for the board.
+    fn record(&self, index: usize) -> Option<[u8; ROM_PROGRAM_BYTES]> {
+        let mut record = *self.vbios_records.get(index)?;
+        self.board.apply(index, &mut record);
+        Some(record)
+    }
+
+    fn records(&self) -> impl Iterator<Item = [u8; ROM_PROGRAM_BYTES]> + '_ {
+        (0..self.vbios_records.len()).filter_map(|index| self.record(index))
     }
 
     pub fn validate_vfe(&self, vfe: &ClockVfe<'_>) -> Result<(), NvStatus> {
-        for record in self.records {
+        for record in self.records() {
             let index = record[ROM_VFE_INDEX_OFFSET];
             if record[0] & 0x0f != SLAVE && index != u8::MAX && !vfe.has_equation(index) {
                 return Err(NvStatus::NOT_SUPPORTED);
@@ -143,7 +245,7 @@ impl<'a> ClockPrograms<'a> {
     }
 
     pub fn slave_ratio(&self, program: u8, domain: u8) -> Option<u8> {
-        let record = self.records.get(usize::from(program))?;
+        let record = self.record(usize::from(program))?;
         if record[0] & 0x0f != MASTER_RATIO {
             return None;
         }
@@ -169,7 +271,7 @@ impl<'a> ClockPrograms<'a> {
             let Some((first, last)) = domain.program_range else {
                 continue;
             };
-            if first > last || usize::from(last) >= self.records.len() {
+            if first > last || usize::from(last) >= self.vbios_records.len() {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
             if domain.master_index.is_some() {
@@ -178,14 +280,14 @@ impl<'a> ClockPrograms<'a> {
             let mut previous_max = 0u16;
             for program_index in first..=last {
                 let index = usize::from(program_index);
-                let record = self.records.get(index).ok_or(NvStatus::INVALID_ARGUMENT)?;
+                let record = self.record(index).ok_or(NvStatus::INVALID_ARGUMENT)?;
                 let bit = 1 << (index % 8);
                 if record[0] & 0x0f == SLAVE || visited[index / 8] & bit != 0 {
                     return Err(NvStatus::NOT_SUPPORTED);
                 }
                 visited[index / 8] |= bit;
 
-                let max_mhz = le::idx::u16(record, 1);
+                let max_mhz = le::idx::u16(&record, ROM_MAX_MHZ_OFFSET);
                 let lower_bound = previous_max;
                 if max_mhz <= lower_bound {
                     return Err(NvStatus::NOT_SUPPORTED);
@@ -251,11 +353,11 @@ impl<'a> ClockPrograms<'a> {
             CLASS,
             u8::MAX,
             CLASS,
-            self.records.len() as u16,
+            self.vbios_records.len() as u16,
         );
         out[0x28] = SLAVE_COUNT;
         out[0x29] = VF_ENTRY_COUNT;
-        for (index, record) in self.records.iter().enumerate() {
+        for (index, record) in self.records().enumerate() {
             out[8 + index / 8] |= 1 << (index % 8);
             let start = HEADER_BYTES + index * PROGRAM_BYTES;
             let row = &mut out[start..start + PROGRAM_BYTES];
@@ -281,6 +383,15 @@ impl<'a> ClockPrograms<'a> {
             // 16-bit V/F point indices. Byte 0x0f is alignment padding.
             le::idx::put_u16(row, 0x10, u16::MAX);
             le::idx::put_u16(row, 0x12, u16::MAX);
+            if row[6] == FLL {
+                let ramp = le::idx::u32(&record, ROM_SMOOTH_RAMP_OFFSET);
+                let step_mhz = (u64::from(ramp) * u64::from(LUT_STEP_UV)) >> 12;
+                let base_uv = le::idx::u32(&record, ROM_SMOOTH_BASE_OFFSET);
+                le::idx::put_u32(row, 0x50, base_uv);
+                le::idx::put_u32(row, 0x54, ramp);
+                // Stock too keeps only the low 16 bits.
+                le::idx::put_u16(row, 0x58, step_mhz as u16);
+            }
             for (slot, entry) in record[ROM_SLAVES_OFFSET..ROM_VFE_INDEX_OFFSET]
                 .as_chunks::<3>()
                 .0
@@ -353,12 +464,18 @@ mod tests {
             records[2][1..3].copy_from_slice(&second_count.to_le_bytes());
             records[2][4] = 1;
             let mut next = 0;
-            let actual =
-                ClockPrograms { records: &records }.visit_vf_programs(&domains, 1, |program| {
-                    assert_eq!(program.first, next);
-                    next = program.last + 1;
-                    Ok(())
-                });
+            let actual = ClockPrograms {
+                vbios_records: &records,
+                board: BoardPrograms {
+                    smooth_ramp: None,
+                    low_sys: false,
+                },
+            }
+            .visit_vf_programs(&domains, 1, |program| {
+                assert_eq!(program.first, next);
+                next = program.last + 1;
+                Ok(())
+            });
             assert_eq!(actual, expected);
             if actual.is_ok() {
                 assert_eq!(next, first_count + second_count);
@@ -396,12 +513,11 @@ mod tests {
             rec[4] = 0;
         }
 
+        // The numbers in the VBIOS of a Tesla P40: 500 mV and a ramp of 46.
         let mut rom_p40 = rom_zero.clone();
         for idx in 0..2 {
             let off = 0x408 + idx * ROM_PROGRAM_BYTES;
-            rom_p40[off + 5] = 0x12u8.wrapping_add(idx as u8);
-            rom_p40[off + 8] = 0x34;
-            rom_p40[off + 12] = 0x56;
+            rom_p40[off + 5..off + 13].copy_from_slice(&[0x20, 0xa1, 0x07, 0, 0x2e, 0, 0, 0]);
         }
 
         let vfe_rom = super::super::gp107_voltage::test_rom::synthetic_vfe_rom(16, &[0, 8]);
@@ -410,7 +526,7 @@ mod tests {
         let progs_zero = ClockPrograms::from_rom(&rom_zero).unwrap();
         let progs_p40 =
             ClockPrograms::from_rom(&rom_p40).expect("P40 extended source_data accepted");
-        assert_eq!(progs_p40.records.len(), 4);
+        assert_eq!(progs_p40.vbios_records.len(), 4);
 
         let mut out_zero = std::vec![0u8; GROUP_BYTES];
         let mut out_p40 = std::vec![0u8; GROUP_BYTES];
@@ -425,6 +541,12 @@ mod tests {
         progs_p40
             .serialize_group(&domains, &vfe, LUT_POINTS, &mut out_p40)
             .unwrap();
+        // NVIDIA's driver sends 500000 uV, 46 and 112 MHz for them.
+        for idx in 0..2 {
+            let row = HEADER_BYTES + idx * PROGRAM_BYTES;
+            out_zero[row + 0x50..row + 0x5a]
+                .copy_from_slice(&[0x20, 0xa1, 0x07, 0, 0x2e, 0, 0, 0, 0x70, 0]);
+        }
         assert_eq!(out_p40, out_zero);
         // A master program referencing a disabled VFE equation (eq 0 disabled) fails closed.
         let bad_vfe_rom = super::super::gp107_voltage::test_rom::synthetic_vfe_rom(16, &[1]);
@@ -458,6 +580,129 @@ mod tests {
             .unwrap();
         assert_eq!(vf_p40, vf_zero);
         assert_eq!(vf_p40.len(), 4);
+    }
+
+    /// A VBIOS of the board `name` with 27 programs, from `change` of the table.
+    fn board_rom(
+        name: &[u8; 11],
+        build: u32,
+        change: impl FnOnce(&mut [[u8; ROM_PROGRAM_BYTES]]),
+    ) -> std::vec::Vec<u8> {
+        use super::super::gp107_voltage::test_rom::{
+            synthetic_bit_rom, synthetic_pascal_clock_rom,
+        };
+        let tokens = [(b'C', 2, 0x20, 0x0200), (b'i', 2, 0x42, 0x0780)];
+        let mut rom = synthetic_bit_rom(0x800, 0x100, &tokens);
+        rom[0x200..0x600].copy_from_slice(&synthetic_pascal_clock_rom()[0x200..0x600]);
+        le::idx::put_u32(&mut rom, 0x780 + 7, build);
+        rom[0x780 + 0x34..0x780 + 0x3c].copy_from_slice(&name[..8]);
+        rom[0x780 + 0x30..0x780 + 0x33].copy_from_slice(&name[8..]);
+        // One program for each of the three master domains.
+        for (domain, program) in [(0, 0), (2, 1), (7, 2)] {
+            let at = 0x307 + domain * 9;
+            rom[at + 1..at + 3].copy_from_slice(&[program, program]);
+        }
+        le::idx::put_u32(&mut rom, 0x20c, 0x0400);
+        rom[0x400..0x408].copy_from_slice(&[0x10, 8, 13, 27, 3, SLAVE_COUNT, 2, VF_ENTRY_COUNT]);
+        let table = rom[0x408..0x408 + 27 * ROM_PROGRAM_BYTES]
+            .as_chunks_mut::<ROM_PROGRAM_BYTES>()
+            .0;
+        for record in &mut *table {
+            record[ROM_MAX_MHZ_OFFSET] = 100;
+        }
+        change(table);
+        rom
+    }
+
+    /// What the PMU gets for the programs of a VBIOS.
+    fn sent(rom: &[u8]) -> std::vec::Vec<[u8; PROGRAM_BYTES]> {
+        let vfe_rom = super::super::gp107_voltage::test_rom::synthetic_vfe_rom(4, &[0]);
+        let mut out = std::vec![0u8; GROUP_BYTES];
+        ClockPrograms::from_rom(rom)
+            .unwrap()
+            .serialize_group(
+                &ClockDomains::from_rom(rom).unwrap(),
+                &ClockVfe::from_rom(&vfe_rom).unwrap(),
+                LUT_POINTS,
+                &mut out,
+            )
+            .unwrap();
+        out[HEADER_BYTES..].as_chunks::<PROGRAM_BYTES>().0[..27].to_vec()
+    }
+
+    /// The expected numbers are the ones that 580.178.04 makes from a VBIOS of each of these boards.
+    #[test]
+    fn a_board_gets_the_curve_limit_of_stock() {
+        const RATIO: u8 = MASTER_RATIO | FLL << 4;
+        // Base voltage, ramp and step of program 12. No other program has a limit.
+        let curve_limit = |name, build, flags, vbios: [u32; 2]| {
+            let rows = sent(&board_rom(name, build, |table| {
+                table[12][0] = flags;
+                le::idx::put_u32(&mut table[12], 5, vbios[0]);
+                le::idx::put_u32(&mut table[12], 9, vbios[1]);
+            }));
+            let limit =
+                |row: &[u8; PROGRAM_BYTES]| [0x50, 0x54, 0x58].map(|at| le::idx::u32(row, at));
+            for (index, row) in rows.iter().enumerate() {
+                assert!(index == 12 || limit(row) == [0; 3], "program {index}");
+            }
+            limit(&rows[12])
+        };
+        for (name, newer, expected) in [
+            (b"G6110050350", 0x0152_1937, [500_000, 48, 117]), // GTX 1080 Ti
+            (b"G4130000400", 0x0152_1937, [500_000, 48, 117]), // GTX 1080
+            (b"G4100020300", 0x0152_1937, [500_000, 48, 117]), // GTX 1060 3 GB
+            (b"G2100001300", 0x0152_7a2e, [500_000, 54, 131]), // GTX 1050
+            (b"G1100000300", 0x0152_7a2e, [500_000, 54, 131]), // GT 1030
+        ] {
+            let sent = |build, flags, vbios| curve_limit(name, build, flags, vbios);
+            assert_eq!(sent(newer - 1, RATIO, [0, 0]), expected, "{name:?}");
+            // A newer VBIOS has its own numbers.
+            assert_eq!(sent(newer, RATIO, [0, 0]), [0; 3]);
+            assert_eq!(sent(newer, RATIO, [500_000, 46]), [500_000, 46, 112]);
+            // Stock changes only a program of the ratio type.
+            assert_eq!(sent(newer - 1, MASTER_TABLE | FLL << 4, [0, 0]), [0; 3]);
+            assert_eq!(sent(newer - 1, SLAVE | FLL << 4, [0, 0]), [0; 3]);
+        }
+        let other = |flags| curve_limit(b"G6100200895", 0, flags, [500_000, 46]);
+        assert_eq!(other(RATIO), [500_000, 46, 112]); // Tesla P40
+        assert_eq!(other(MASTER_TABLE | FLL << 4), [500_000, 46, 112]);
+        // Stock reads the numbers only for an FLL, and sends none for a slave.
+        assert_eq!(other(MASTER_RATIO | PLL << 4), [0; 3]);
+        assert_eq!(other(SLAVE | FLL << 4), [0; 3]);
+    }
+
+    /// The expected numbers are the ones that 580.178.04 makes from a VBIOS of a GTX 1080 Ti.
+    #[test]
+    fn a_gtx_1080_ti_gets_the_sys_clock_of_stock() {
+        // The ratio in the two places that use it, and the maximum clock.
+        let sys = |name, build, percent: u8, mhz: u16| {
+            let rom = board_rom(name, build, |table| {
+                table[12][0] = MASTER_RATIO | FLL << 4;
+                table[12][13..19].copy_from_slice(&[1, 97, 0, 3, percent, 0]);
+                table[26][0] = SLAVE | FLL << 4;
+                le::idx::put_u16(&mut table[26], 1, mhz);
+            });
+            let rows = sent(&rom);
+            assert_eq!(rows[12][0x5d..0x60], [1, 97, 3]);
+            let programs = ClockPrograms::from_rom(&rom).unwrap();
+            assert_eq!(programs.slave_ratio(12, 1), Some(97));
+            (
+                rows[12][0x60],
+                programs.slave_ratio(12, 3),
+                le::idx::u16(&rows[26], 8),
+            )
+        };
+        let vbios = (90, Some(90), 3417);
+        assert_eq!(
+            sys(b"G6110050350", 0x015d_87de, 90, 3417),
+            (85, Some(85), 3240)
+        );
+        // A newer VBIOS, another board, and a listed one without both of the numbers that stock looks for.
+        assert_eq!(sys(b"G6110050350", 0x015d_87df, 90, 3417), vbios);
+        assert_eq!(sys(b"G6110500875", 0, 90, 3417), vbios);
+        assert_eq!(sys(b"G6110050350", 0, 90, 3416), (90, Some(90), 3416));
+        assert_eq!(sys(b"G6110050350", 0, 91, 3417), (91, Some(91), 3417));
     }
 
     #[test]

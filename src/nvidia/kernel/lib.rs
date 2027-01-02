@@ -27,6 +27,9 @@ mod gp104_video;
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(dead_code)]
 mod gp104_video_fw;
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+mod gp104_video_io;
 #[allow(dead_code)]
 mod dma;
 #[cfg(not(nv_rs_edu_guest))]
@@ -175,6 +178,7 @@ mod uvm_kchan;
 #[cfg(not(nv_rs_edu_guest))]
 mod uvm_r620;
 mod uvm_node;
+mod vgpu_ffi;
 #[allow(dead_code)]
 mod vram;
 #[allow(dead_code)]
