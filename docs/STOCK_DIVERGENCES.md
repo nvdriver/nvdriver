@@ -468,7 +468,9 @@ Existing entries keep their original numbers.
   word, is tried again at each check and at the release, and the log says it once. The release of the signed engine
   puts the VBIOS's words back before the PMU is stopped; when it could not, it returns `-EIO` after the release and the
   card does not open again before the module is reloaded (`Stop::Restore`), as for any register that was not put back. Every
-  end of the runtime goes through it: unbind and module unload, shutdown, system suspend and AER recovery. A card
+  end of the runtime goes through it: unbind and module unload, shutdown, system suspend and AER recovery. After an AER
+  with a frozen or failed link the MMIO is blocked before the runtime stops, so the words are not written back, and the
+  card stays refused until the module is reloaded, even after a successful slot reset. A card
   whose four requests are not the VBIOS's known words is left alone. The clock stays at 1012.5 MHz while the card is
   idle, and the power is not read or limited (the board's power is not read with `gp100_signed_gr=1`).
 - **Why:** no clock request to this PMU firmware is known to be safe (SD-262), and at the VBIOS's clocks a P100 is

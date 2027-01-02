@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Every way the runtime of a GP100 ends puts the open-loop clocks (`gp100_gpc_ndiv`) back.
+"""Every way the runtime of a GP100 ends puts the open-loop clocks (`gp100_gpc_ndiv`) back while
+the link still accepts MMIO.
 
 The kernel unit tests (`adapter_start::pm_verify_tests`, `*clock*`) show that the release of the
 signed engine puts the VBIOS's words back. This test follows the paths to that release in the
 source: module unload and unbind (remove), shutdown, system suspend and AER recovery each stop the
 runtime worker and wait for it; the worker leaves its park loop only through the stop, and then
-releases the signed engine; the release puts the clocks back before the PMU is stopped.
+releases the signed engine; the release puts the clocks back before the PMU is stopped. An AER
+with a frozen or failed link blocks the MMIO before the worker stops, so the words are not written
+back there, and the card stays refused until the module is reloaded, even after a slot reset.
 """
 
 from __future__ import annotations
@@ -94,6 +97,24 @@ class OpenLoopTeardownTest(unittest.TestCase):
         start = rust_function(source, "start")
         self.assertEqual(start.count("raise_clocks(pci, guard"), 2)
         self.assertLess(start.index("started.map_err"), start.rindex("raise_clocks(pci, guard"))
+
+    def test_a_frozen_link_leaves_the_clocks_raised_and_the_card_refused(self) -> None:
+        aer = c_function(PCI_DRIVER.read_text(), "nv_rs_aer_error_detected")
+        stop = RUNTIME_STOP.search(aer)
+        assert stop, "no runtime stop in nv_rs_aer_error_detected"
+        # A failed link closes the access and a frozen one blocks the MMIO before the worker stops.
+        for blocked in ("nv_rs_pci_close_access(lease)", "nv_rs_pci_set_aer_mmio_blocked(lease, true)"):
+            with self.subTest(blocked=blocked):
+                self.assertLess(aer.index(blocked), stop.start())
+        # A restore that did not work refuses the card until the module is reloaded.
+        retire = rust_function(SIGNED_GR.read_text(), "retire_with")
+        self.assertRegex(retire, r"if clocks\.is_err\(\) \{[^}]*refuse\(pci, Stop::Restore\);")
+        # The documents say so instead of promising the clocks back after every AER.
+        for doc in ("docs/MODULE_PARAMETERS.md", "docs/STOCK_DIVERGENCES.md"):
+            text = " ".join((ROOT / doc).read_text().split())
+            with self.subTest(doc=doc):
+                self.assertIn("frozen or failed link", text)
+                self.assertIn("refused until the module is reloaded, even after a successful slot reset", text)
 
 if __name__ == "__main__":
     unittest.main()
