@@ -5026,6 +5026,8 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static bool ca_dp_route_matches(")}
 {extract_function(source, "static u32 ca_possible_heads(")}
 {extract_function(source, "static int ca_check_route(")}
+{extract_function(source, "static void ca_release_firmware_sors(")}
+{extract_function(source, "static void ca_assign_own_tile(")}
 {extract_function(source, "static int ca_secondary_tile(")}
 {extract_block(source, "struct ca_boot_state {", "};")}
 {extract_function(source, "static void ca_restore_boot(")}
@@ -5615,10 +5617,22 @@ int main(void) {{
                     dev.heads[0].hw_active = true;
                     dev.heads[0].hw_dpy_id = dev.ca_boot_dpy;
                 }}
+                {{ /* the GOP can leave other SORs and shared tiles; releasing them takes room too */
+                    const u32 left = 0x900U | BIT(head), tiles = route ? 0U : 0xfU;
+
+                    for (k = 0U; cls == 0xca7dU && k < 4U; k++)
+                        memcpy(bar0 + 0x2060U + k * 0x800U, &tiles, sizeof(tiles));
+
+                    memcpy(bar0 + NVDISP_CORE_SOR_SET_CTRL_BASE + 2U * 0x20U, &left, sizeof(left));
+                    memcpy(bar0 + NVDISP_CORE_SOR_SET_CTRL_BASE + 3U * 0x20U, &left, sizeof(left));
+                }}
                 clear_logs();
                 core_room = 0U;
                 assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
                 assert(core_log[NVDISP_CORE_UPDATE / 4U].n == (route == 1U ? 2U : 1U)); /* with the detach */
+                for (k = 2U; k < 4U; k++)
+                    assert(core_log[(NVDISP_CORE_SOR_SET_CTRL_BASE + k * 0x20U) / 4U].n == (cls == 0xca7dU) &&
+                           core_log[(NVDISP_CORE_SOR_SET_CTRL_BASE + k * 0x20U) / 4U].d == 0U);
                 assert(core_log[(hbase + 0x020U) / 4U].d == c.dpy_id); /* DISPLAY_ID(0) */
 
                 /* DSC control and PPS as planned; Volta has no DSC methods, and without DSC no PPS words are sent */
@@ -5633,7 +5647,11 @@ int main(void) {{
                 /* NVCA7D_HEAD_SET_DITHER_CONTROL: only with ca_rgb8, and on only for a 10 bpc framebuffer */
                 assert(core_log[(hbase + 0x18U) / 4U].n == (route != 0U));
                 assert(core_log[(hbase + 0x18U) / 4U].d == (route && fb10 ? 0x11U : 0U));
-                assert(core_log[(hbase + 0x60U) / 4U].n == (route == 2U)); /* the second head's tile */
+                /* each head's own tile; with the takeover only the second head's, a free one */
+                assert(core_log[(hbase + 0x60U) / 4U].n == (cls == 0xca7dU && route != 1U));
+                for (k = 0U; cls == 0xca7dU && !route && k < 4U; k++)
+                    assert(core_log[(0x2060U + k * 0x800U) / 4U].n == 1U &&
+                           core_log[(0x2060U + k * 0x800U) / 4U].d == BIT(k));
 
                 /* A cursor change alone: a short Core update with its own reservation, and no modeset */
                 c.cursor_mem = cursor ? NULL : &cur;
@@ -7879,6 +7897,8 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static int ca_secondary_tile(")}
 {extract_block(source, "struct ca_boot_state {", "};")}
 {extract_function(source, "static void ca_independent_core_update(")}
+{extract_function(source, "static void ca_release_firmware_sors(")}
+{extract_function(source, "static void ca_assign_own_tile(")}
 {extract_function(source, "static void ca_restore_boot(")}
 {extract_function(source, "static bool kms_rearm_head_vblank_irq(")}
 {extract_function(source, "static bool kms_audio_returns(")}

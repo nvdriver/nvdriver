@@ -4286,8 +4286,8 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   its window.
 - **Suspect it when:** the picture goes dark a frame before the monitor turns off, another monitor stutters while one is
   turned off or changes its mode, or dmesg has `window not off before the detach`. The channels keep their interlock
-  words. nvdriver clears those of the core in updates that wait for the core notifier (up to class C77D), and does not
-  write those of the window. A bit that the firmware left there makes the window wait for
+  words. nvdriver clears those of the core in updates that wait for the core notifier, and on class CA7D in every
+  detach and mode set. It does not write those of the window. A bit that the firmware left there makes the window wait for
   another channel and is one possible reason for the warning.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_window`, `kms_hw_detach_head_core`).
 - **Status:** open.
