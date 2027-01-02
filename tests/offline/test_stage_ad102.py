@@ -17,6 +17,8 @@ SUBPROCESS_TIMEOUT = 60
 
 class StageAdaTests(unittest.TestCase):
     def setUp(self):
+        # A root-run stage reads this fixture as an unprivileged user, so the caller's umask must not reach it.
+        self.addCleanup(os.umask, os.umask(0o022))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -160,6 +162,18 @@ class StageAdaTests(unittest.TestCase):
 
     def staged(self):
         return {p.name: p.read_bytes() for p in self.dest.iterdir()} if self.dest.exists() else {}
+
+    def test_packed_archive_stays_readable_under_a_private_umask(self):
+        self.addCleanup(os.umask, os.umask(0o077))  # what a caller with a private umask starts the test with
+        case = type(self)()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.good = case.obj.read_bytes()
+        path = case.pack()
+        self.assertEqual(path.stat().st_mode & 0o044, 0o044, path)
+        while path != case.root:
+            path = path.parent
+            self.assertEqual(path.stat().st_mode & 0o011, 0o011, path)
 
     def test_object_packed_in_an_akmod_archive_is_used_when_no_directory_has_it(self):
         self.good = self.obj.read_bytes()
