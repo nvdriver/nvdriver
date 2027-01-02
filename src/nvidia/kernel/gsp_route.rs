@@ -2752,6 +2752,11 @@ fn free_retryable(staged: Result<u32, (i32, bool)>) -> bool {
     !is_ga10x_ambiguous_staged(staged) && !rm_free_confirmed(staged.map_err(|(err, _)| err))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_BULK_HOLD: core::cell::Cell<Option<(u32, u64)>> = const { core::cell::Cell::new(None) };
+}
+
 // Run under RM before releasing the channel records. The address-space
 // identity, unlike a client or channel handle, survives aliasing and reuse.
 // A missing channel identity may cover any *requester* space on this GPU.
@@ -2774,7 +2779,10 @@ fn note_bulk_free(
     if staged == Ok(0) && native && peer_session_slot(gpu).is_some() && channel_evidence_intact(gpu) {
         let hold = |space| {
             // SAFETY: RM serializes this snapshot with peer installs and releases.
+            #[cfg(not(test))]
             unsafe { nv_rs_peer_hold_space(gpu, space) };
+            #[cfg(test)]
+            TEST_BULK_HOLD.set(Some((gpu, space)));
         };
         if unknown { hold(0); } else { g.objs.visit_client_spaces(client, hold); }
         return true;
@@ -3013,6 +3021,22 @@ fn root_process_id(node: &Node, client: u32, owner: u64) -> u32 {
     }
 }
 
+fn retry_root_for_reuse(g: &mut Ga10xGpu, native: bool, client: u32, drop_all: bool) -> bool {
+    let gpu = g.gpu_id;
+    let staged = g.rm_free_staged(client, 0, client);
+    let held = note_bulk_free(g, client, native, staged);
+    if !pending_root_free_confirmed(staged.map_err(|(err, _)| err)) {
+        return false;
+    }
+    g.purge_gsp_posted_events(client, None);
+    objs::client_free(g, client);
+    if drop_all {
+        retire_client_mirrors(gpu, client, true);
+    }
+    if held { retry_native_drain(); }
+    true
+}
+
 /// Makes the firmware root of `client` (`NV0000_ALLOC_PARAMETERS` with `process_id`, see [`root_process_id`]) unless
 /// it has one; false when it cannot, or when the root belongs to another owner.
 ///
@@ -3021,7 +3045,7 @@ fn root_process_id(node: &Node, client: u32, owner: u64) -> u32 {
 /// work, and [`token_ns_pid`] finds the process through the `struct pid` the slot keeps (stock divergence SD-285). The
 /// `struct pid` is that of the process `process_id` names now: the caller's own when it made the client, as in stock.
 #[inline(never)]
-fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> bool {
+fn ensure_client(g: &mut Ga10xGpu, native: bool, client: u32, owner: u64, process_id: u32) -> bool {
     if let Some(root) = find_root(g.gpu_id, client) {
         // A root whose firmware free was refused keeps its mirror after the native object is gone,
         // and native RM is free to hand the same number to another file.  Approving the new file's
@@ -3037,30 +3061,19 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> 
             if !pr.from_free && has_retired_trees_of(g.gpu_id, client) {
                 return false;
             }
-            let free_r = g.rm_free(client, 0, client);
-            if !pending_root_free_confirmed(free_r) {
+            if !retry_root_for_reuse(g, native, client, pr.from_free) {
                 return false;
             }
-            g.purge_gsp_posted_events(client, None);
-            objs::client_free(g, client);
-            if pr.from_free {
-                drop_client(g.gpu_id, client);
-            } else {
+            if !pr.from_free {
                 pending_roots().clear(idx);
             }
         }
     } else if let Some(slot) = find_retired_root(g.gpu_id, client) {
-        if mirrors()[slot].owner != owner {
+        if mirrors()[slot].owner != owner || !retry_root_for_reuse(g, native, client, true) {
             return false;
         }
-        let free_r = g.rm_free(client, 0, client);
-        if !pending_root_free_confirmed(free_r) {
-            return false;
-        }
-        g.purge_gsp_posted_events(client, None);
-        objs::client_free(g, client);
-        drop_client(g.gpu_id, client);
     }
+
     // Check per-owner quota, global mirror capacity, and root-slot capacity before
     // allocating the firmware root so a rejected mirror can never orphan an untracked
     // root on GSP-RM.
@@ -8197,7 +8210,7 @@ fn post_dup_object(
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_NO_MEMORY);
     }
-    if !ensure_client(g, dst_client, owner, root_process_id(node, dst_client, owner)) {
+    if !ensure_client(g, node.gpus.native_teardown(g.gpu_id), dst_client, owner, root_process_id(node, dst_client, owner)) {
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_INVALID_STATE);
     }
@@ -10205,7 +10218,7 @@ fn post_alloc(
             if !has_mirror_slots(need) {
                 return Some(ST_NO_MEMORY);
             }
-            if !ensure_client(g, client, owner, root_process_id(node, client, owner)) {
+            if !ensure_client(g, node.gpus.native_teardown(g.gpu_id), client, owner, root_process_id(node, client, owner)) {
                 return Some(ST_INVALID_STATE);
             }
             // NV0080_ALLOC_PARAMETERS (56 bytes): GSP-RM has one device (deviceId = 0).
@@ -17971,7 +17984,7 @@ pub(crate) fn modeset_gsp_register_mem(
     if h_client == 0 || h_device == 0 || h_memory == 0 || size == 0 {
         return ST_INVALID_ARGUMENT;
     }
-    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER, nv_rs_core::gpu::kchan::KERNEL_PID) {
+    if !ensure_client(g, crate::rmapi_node::native_teardown(g.gpu_id), h_client, KERNEL_MODESET_OWNER, nv_rs_core::gpu::kchan::KERNEL_PID) {
         return ST_INVALID_STATE;
     }
     // Map standard RM memory classes (`0x0040` / `0x003e`) to GSP-RM's `NV01_MEMORY_LIST_FBMEM`
@@ -18105,7 +18118,7 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     if h_client == 0 || h_device == 0 || h_ctxdma == 0 || h_memory == 0 {
         return ST_INVALID_ARGUMENT;
     }
-    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER, nv_rs_core::gpu::kchan::KERNEL_PID) {
+    if !ensure_client(g, crate::rmapi_node::native_teardown(g.gpu_id), h_client, KERNEL_MODESET_OWNER, nv_rs_core::gpu::kchan::KERNEL_PID) {
         return ST_INVALID_STATE;
     }
     // `NV01_CONTEXT_DMA` (`0x0002`) is 100% host-side in 580.x open-RM (`ctxdmaConstruct_IMPL`);
@@ -19863,10 +19876,10 @@ mod tests {
         crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 let g = ga10x::get(gpu).unwrap();
-                assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                assert!(ensure_client(g, false, user, owner, root_process_id(&node, user, owner)));
                 // a client that GSP-RM has already: no second root, no second reference
-                assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
-                assert!(ensure_client(g, modeset, KERNEL_MODESET_OWNER, KERNEL_PID));
+                assert!(ensure_client(g, false, user, owner, root_process_id(&node, user, owner)));
+                assert!(ensure_client(g, false, modeset, KERNEL_MODESET_OWNER, KERNEL_PID));
                 assert_eq!(refs(), before + 1);
                 token = find_root_slot(gpu, user).map(|i| roots_table()[i].pid_token).unwrap();
                 assert_ne!(token, 0);
@@ -19912,7 +19925,7 @@ mod tests {
                 for (task, confirmed) in [(4242, true), (4300, false)] {
                     let _task = CurrentTaskGuard::enter(task, 0);
                     let _root = Mirrors(gpu, user);
-                    assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                    assert!(ensure_client(g, false, user, owner, root_process_id(&node, user, owner)));
                     let root = active_roots()[find_root_slot(gpu, user).unwrap()];
                     assert_eq!((root.pid_ref as u32, root.pid_is_creator), (4242, confirmed));
                 }
@@ -22805,6 +22818,29 @@ mod tests {
             run(&mut node, gpu, client, owner);
             drop_client(gpu, client);
             peer_session_published(gpu);
+        });
+    }
+
+    #[test]
+    fn retained_root_reuse_preserves_peer_admission_after_refusals() {
+        let mut busy = [0; 16];
+        wr(&mut busy, 12, ST_BUSY_RETRY);
+        crate::ga10x_gsp::with_test_rm_replies(&[
+            (fw::function::FREE, &busy), (fw::function::FREE, &busy),
+            (fw::function::FREE, &[0; 16]), (fw::function::GSP_RM_ALLOC, &[0; 120]),
+        ], |gsp| {
+            with_peer_close_gpu(gsp, true, |node, gpu, client, owner| {
+                assert_eq!(free_client(&mut node.gpu_nice, &node.gpus, client, owner), ST_BUSY_RETRY);
+                assert!(find_pending_root(gpu, client).is_some());
+                let session = peer_session(gpu);
+                TEST_BULK_HOLD.set(None);
+                assert!(ensure_client(ga10x::get(gpu).unwrap(), node.gpus.native_teardown(gpu),
+                    client, owner, nv_rs_core::gpu::kchan::KERNEL_PID));
+                assert_eq!(peer_session(gpu), session);
+                assert_eq!(TEST_BULK_HOLD.get(), Some((gpu, 0)));
+                assert!(peer_space_idle(gpu, 7));
+                assert!(peer_evidence_ready_for(gpu, PeerCheck::MapOwner));
+            });
         });
     }
 
@@ -38955,8 +38991,8 @@ mod tests {
             |gsp| {
                 ga10x::with_test_control_gpu(gpu, gsp, || {
                     let g = ga10x::get(gpu).unwrap();
-                    assert!(!ensure_client(g, client, owner + 1, 1));
-                    assert!(ensure_client(g, client, owner, 1));
+                    assert!(!ensure_client(g, false, client, owner + 1, 1));
+                    assert!(ensure_client(g, false, client, owner, 1));
                     assert!(find_root(gpu, client).is_some() && find_retired_root(gpu, client).is_none());
                     drop_client(gpu, client);
                 });
