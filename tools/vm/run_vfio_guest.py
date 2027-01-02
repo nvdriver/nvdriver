@@ -4448,7 +4448,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         workload_started = False
         for line in serial_lines(out):
             s_ = line.strip()
-            marker = re.sub(r"^\[\s*\d+\.\d+\]\s*", "", s_)
+            # Strip the printk timestamp and the optional CONFIG_PRINTK_CALLER task or CPU ID.
+            marker = re.sub(r"^\[\s*\d+\.\d+\](?:\[\s*[TC]\d+\])?\s*", "", s_)
             if marker == "NV_RS_VFIO_RUN_START":
                 workload_started = True
             if not workload_started and marker == "NV_RS_VFIO_ERROR requested_mount_failed":

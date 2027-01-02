@@ -3415,13 +3415,16 @@ class MainEndToEndTests(unittest.TestCase):
             self.assertNotEqual(rc, 0)
 
     def test_a_failed_requested_mount_is_a_setup_error_only_before_the_workload(self) -> None:
-        mount, start = "print('NV_RS_VFIO_ERROR requested_mount_failed'); ", "print('NV_RS_VFIO_RUN_START'); "
         end = "print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')"
-        for body, error in ((mount + start, "requested_mount_failed"), (start + mount, None)):
-            _, report, _, _, _ = self._run(stub=self.STUB_HEAD + body + end)
-            self.assertEqual((report["guest_setup_error"], report["insmod_failed"]), (error, False), body)
-            if error:
-                self.assertEqual((report["state"], report["passed"]), ("failed", False), body)
+        # printk may put a timestamp and a CONFIG_PRINTK_CALLER task ID before each marker.
+        for prefix in ("", "[    1.000000] ", "[    1.000000][    T1] "):
+            mount = f"print('{prefix}NV_RS_VFIO_ERROR requested_mount_failed'); "
+            start = f"print('{prefix}NV_RS_VFIO_RUN_START'); "
+            for body, error in ((mount + start, "requested_mount_failed"), (start + mount, None)):
+                _, report, _, _, _ = self._run(stub=self.STUB_HEAD + body + end)
+                self.assertEqual((report["guest_setup_error"], report["insmod_failed"]), (error, False), body)
+                if error:
+                    self.assertEqual((report["state"], report["passed"]), ("failed", False), body)
 
     def test_first_nonzero_workload_marker_is_kept_over_a_later_marker(self) -> None:
         for first, second, expected in (("3", "0", 3), ("0", "3", 3), ("3", "5", 3), ("0", "0", 0)):
