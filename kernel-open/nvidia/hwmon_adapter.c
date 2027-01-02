@@ -249,6 +249,8 @@ struct nv_rs_hwmon_slot {
     u8 pin_valid_mask;
     u8 pin_source;
     u8 pin_guard_flags;
+    u8 pin_time_mask;
+    u64 pin_times_ns[NV_RS_HWMON_PIN_COUNT];
     unsigned long pin_stamps[NV_RS_HWMON_PIN_COUNT];
     u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
     u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
@@ -472,31 +474,31 @@ static void nv_rs_hwmon_apply_pin_sample(struct nv_rs_hwmon_slot *slot,
 
     if (!incoming)
         return;
-    if (replace_all) {
-        slot->pin_valid_mask = incoming;
-        for (p = 0; p < NV_RS_HWMON_PIN_COUNT; p++) {
-            if (incoming & (1u << p)) {
-                slot->curr_pin_ma[p] = s->curr_pin_ma[p];
-                slot->in_pin_mv[p] = s->in_pin_mv[p];
-                slot->pin_stamps[p] = pin_stamp;
+    if (replace_all)
+        slot->pin_valid_mask = 0;
+    for (p = 0; p < NV_RS_HWMON_PIN_COUNT; p++) {
+        u8 bit = (u8)(1u << p);
+
+        if (incoming & bit) {
+            slot->curr_pin_ma[p] = s->curr_pin_ma[p];
+            slot->in_pin_mv[p] = s->in_pin_mv[p];
+            slot->pin_stamps[p] = pin_stamp;
+            if (s->pin_time_valid) {
+                slot->pin_times_ns[p] = s->pin_time_ns;
+                slot->pin_time_mask |= bit;
             } else {
-                slot->curr_pin_ma[p] = 0;
-                slot->in_pin_mv[p] = 0;
+                slot->pin_time_mask &= (u8)~bit;
             }
-        }
-    } else {
-        for (p = 0; p < NV_RS_HWMON_PIN_COUNT; p++) {
-            if (incoming & (1u << p)) {
-                slot->curr_pin_ma[p] = s->curr_pin_ma[p];
-                slot->in_pin_mv[p] = s->in_pin_mv[p];
-                slot->pin_stamps[p] = pin_stamp;
-                slot->pin_valid_mask |= (u8)(1u << p);
-            } else if ((slot->pin_valid_mask & (1u << p)) &&
-                       !nv_rs_hwmon_pin_age_fresh(slot->pin_stamps[p])) {
-                slot->pin_valid_mask &= (u8)~(1u << p);
-            }
+            slot->pin_valid_mask |= bit;
+        } else if (replace_all) {
+            slot->curr_pin_ma[p] = 0;
+            slot->in_pin_mv[p] = 0;
+        } else if ((slot->pin_valid_mask & bit) &&
+                   !nv_rs_hwmon_pin_age_fresh(slot->pin_stamps[p])) {
+            slot->pin_valid_mask &= (u8)~bit;
         }
     }
+    slot->pin_time_mask &= slot->pin_valid_mask;
     slot->pin_source = s->pin_source;
     slot->pin_guard_flags = s->pin_guard_flags;
     atomic_or(NV_RS_HWMON_VALID_PIN_TELEMETRY, &slot->valid_mask);
@@ -694,21 +696,50 @@ static unsigned long nv_rs_hwmon_observe_ttl(unsigned long poll_ttl)
 }
 
 /* Pin/rail telemetry enforces an independent 2-second TTL measured from the
- * sample's acquisition time (carried via pin_acq_age_ms), independent of
- * hwmon_poll_ms. */
+ * sample's acquisition time, independent of hwmon_poll_ms. */
 static bool nv_rs_hwmon_pin_age_fresh(unsigned long stamp)
 {
     return (unsigned long)(jiffies - stamp) < msecs_to_jiffies(NV_RS_HWMON_PIN_MAX_AGE_MS);
 }
 
+/* Absolute PMGR times are converted under sample_lock. Other providers
+ * supply an age relative to receipt, as before. */
 static bool nv_rs_hwmon_pin_stamp_for_sample(const struct nv_rs_hwmon_sample *sample,
-                                             unsigned long now,
+                                             unsigned long received,
                                              unsigned long *out_stamp)
 {
-    if (sample->pin_acq_age_ms >= NV_RS_HWMON_PIN_MAX_AGE_MS)
+    u32 age_ms;
+
+    if (sample->pin_time_valid) {
+        /* Sample both clocks here. Backdating the earlier receipt stamp
+         * would count the wait for sample_lock twice. Check the full
+         * elapsed time before narrowing it to a rounded-up age. */
+        u64 elapsed_ns;
+
+        received = jiffies;
+        elapsed_ns = ktime_get_ns() - sample->pin_time_ns;
+        if (elapsed_ns >= NV_RS_HWMON_PIN_MAX_AGE_MS * (u64)NSEC_PER_MSEC)
+            return false;
+        age_ms = (u32)div_u64(elapsed_ns + NSEC_PER_MSEC - 1, NSEC_PER_MSEC);
+    } else {
+        age_ms = sample->pin_acq_age_ms;
+    }
+    if (age_ms >= NV_RS_HWMON_PIN_MAX_AGE_MS)
         return false;
-    *out_stamp = now - msecs_to_jiffies(sample->pin_acq_age_ms);
-    return true;
+    *out_stamp = received - msecs_to_jiffies(age_ms);
+    return !sample->pin_time_valid || nv_rs_hwmon_pin_age_fresh(*out_stamp);
+}
+
+/* Rounding each age up to ticks can tie or even reverse two request
+ * times, so compare the request times themselves. Keep tick ordering for
+ * relative ages. */
+static bool nv_rs_hwmon_pin_older(const struct nv_rs_hwmon_slot *slot,
+                                  const struct nv_rs_hwmon_sample *sample,
+                                  unsigned int p, unsigned long stamp)
+{
+    if (sample->pin_time_valid && (slot->pin_time_mask & (1u << p)))
+        return sample->pin_time_ns < slot->pin_times_ns[p];
+    return time_after(slot->pin_stamps[p], stamp);
 }
 
 /* Keep opt-in curr1..6 / in1..6 channel semantics immutable per GPU registration:
@@ -1642,6 +1673,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
         slot->pin_valid_mask = 0;
         slot->pin_source = NV_RS_HWMON_PIN_SRC_NONE;
         slot->pin_guard_flags = 0;
+        slot->pin_time_mask = 0;
         memset(slot->pin_stamps, 0, sizeof(slot->pin_stamps));
         memset(slot->curr_pin_ma, 0, sizeof(slot->curr_pin_ma));
         memset(slot->in_pin_mv, 0, sizeof(slot->in_pin_mv));
@@ -2002,7 +2034,7 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
     eff = *sample;
     now = jiffies;
     if ((eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) &&
-        !nv_rs_hwmon_pin_stamp_for_sample(&eff, now, &pin_stamp)) {
+        !eff.pin_time_valid && !nv_rs_hwmon_pin_stamp_for_sample(&eff, now, &pin_stamp)) {
         eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
         if (!eff.valid_mask)
             return;
@@ -2012,11 +2044,26 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
         return;
     if ((eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) &&
         (!(eff.pin_valid_mask & 0x3fu) ||
-         !nv_rs_hwmon_pin_source_compatible(slot, eff.pin_source)))
+         !nv_rs_hwmon_pin_source_compatible(slot, eff.pin_source) ||
+         (eff.pin_time_valid && !nv_rs_hwmon_pin_stamp_for_sample(&eff, now, &pin_stamp))))
         eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
     /* Stage voltage during startup, but discard diagnostic and retiring ticks' voltage. */
     if (slot->worker_gv100 && !nv_rs_hwmon_worker_admitted(slot))
         eff.valid_mask &= ~NV_RS_HWMON_VALID_VOLT;
+    /* An active poll may have published after the mirror request began.
+     * Filter under sample_lock, before advancing publication sequences.
+     * Other rails and board power from this reply remain independent. */
+    if (eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) {
+        unsigned int p;
+
+        for (p = 0; p < NV_RS_HWMON_PIN_COUNT; p++)
+            if ((eff.pin_valid_mask & slot->pin_valid_mask & (1u << p)) &&
+                nv_rs_hwmon_pin_age_fresh(slot->pin_stamps[p]) &&
+                nv_rs_hwmon_pin_older(slot, &eff, p, pin_stamp))
+                eff.pin_valid_mask &= (u8)~(1u << p);
+        if (!(eff.pin_valid_mask & 0x3fu))
+            eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    }
     if (!eff.valid_mask) {
         spin_unlock_irqrestore(&slot->sample_lock, flags);
         return;

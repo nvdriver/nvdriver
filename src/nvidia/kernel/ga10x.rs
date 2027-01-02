@@ -1389,7 +1389,11 @@ pub(crate) struct Ga10xGpu {
     hwmon_temp_crit_mc: i32,
     hwmon_volt_rails: nv_rs_core::gpu::hwmon_telemetry::VoltRailMap,
     hwmon_pwr_rails: nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap,
-    hwmon_i2c_state: u8,
+    #[cfg(test)]
+    pub(crate) test_mirror_pin_mode: u32,
+    #[cfg(test)]
+    pub(crate) test_mirror_poll_ms: u32,
+    pub(crate) hwmon_i2c_state: u8,
     hwmon_i2c_port: u8,
     hwmon_i2c_addr_7bit: u8,
     hwmon_i2c_reg_base: u8,
@@ -4144,13 +4148,17 @@ impl Ga10xGpu {
     fn hwmon_pin_channels_reserved_for_i2c(&self, mode: u32) -> bool {
         use nv_rs_core::gpu::hwmon_12vhpwr as p12;
         use nv_rs_core::gpu::hwmon_telemetry as ht;
+        #[cfg(test)]
+        let poll_ms = self.test_mirror_poll_ms;
+        #[cfg(not(test))]
+        let poll_ms = hwmon_poll_ms_val();
         match hwmon_bound_pin_source(self.gpu_id) {
             p12::PIN_SOURCE_PMGR_RAIL => false,
             p12::PIN_SOURCE_12VHPWR_PIN => true,
             _ => {
                 self.hwmon_i2c_state == ht::PROBE_READY
                     || (self.hwmon_i2c_state == ht::PROBE_PENDING
-                        && hwmon_poll_ms_val() != 0
+                        && poll_ms != 0
                         && self.hwmon_i2c_probe_eligible(mode))
             }
         }
@@ -4162,6 +4170,9 @@ impl Ga10xGpu {
     pub(crate) fn hwmon_pwr_rails_for_mirror(
         &self,
     ) -> Option<&nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap> {
+        #[cfg(test)]
+        let mode = self.test_mirror_pin_mode;
+        #[cfg(not(test))]
         let mode = hwmon_12vhpwr_pins_mode();
         if mode == 0
             || self.hwmon_pwr_rails.is_empty()
@@ -4635,11 +4646,11 @@ impl Ga10xGpu {
                 Ok(rsp) => {
                     let (gpu, mem) = ht::decode_perf_util_v2(rsp);
                     if let Some(p) = gpu {
-                        s.gpu_util_pct = p;
+                        s.gpu_util_pct = p as u16;
                         s.valid_mask |= ht::VALID_GPU_UTIL;
                     }
                     if let Some(p) = mem {
-                        s.mem_util_pct = p;
+                        s.mem_util_pct = p as u16;
                         s.valid_mask |= ht::VALID_MEM_UTIL;
                     }
                 }
@@ -4702,19 +4713,13 @@ impl Ga10xGpu {
             }
         }
         // Preserve a fresh PMGR rail snapshot across normal polling or fast post-PMGR transport
-        // errors only when `curr1..6` are not reserved for a dedicated 12V-2x6 monitor, carrying
-        // elapsed acquisition age in ms so `hwmon_adapter.c` enforces the 2 s TTL from acquisition.
-        const HWMON_PIN_ACQ_MAX_AGE_MS: u64 = 2_000;
+        // errors only when `curr1..6` are not reserved for a dedicated 12V-2x6 monitor.
         if !dedicated_applied
             && !self.hwmon_pin_channels_reserved_for_i2c(pin_mode)
             && pmgr_pin_snap.valid_mask != 0
+            && s.date_pmgr_shunts(pmgr_pin_acq_ns, pin_now_ns())
         {
-            let age_ms = pin_now_ns()
-                .saturating_sub(pmgr_pin_acq_ns)
-                .div_ceil(1_000_000);
-            if age_ms < HWMON_PIN_ACQ_MAX_AGE_MS && s.apply_pin_telemetry(&pmgr_pin_snap) {
-                s.pin_acq_age_ms = age_ms as u32;
-            }
+            let _ = s.apply_pin_telemetry(&pmgr_pin_snap);
         }
     }
 
@@ -9652,12 +9657,12 @@ mod tests {
         let rpc = function::GSP_RM_CONTROL;
         let mut replies = [(rpc, refused.as_slice()); 5];
         replies[1] = (rpc, &status);
-        for (status_ns, later_ns, age_ms) in [
-            (1_500_000_001, 0, Some(1501)),
-            (1_999_000_000, 0, Some(1999)),
-            (1_999_000_001, 0, None),
-            (2_000_000_000, 0, None),
-            (1_500_000_000, 500_000_000, None),
+        for (status_ns, later_ns, fresh) in [
+            (1_500_000_001, 0, true),
+            (1_999_000_000, 0, true),
+            (1_999_000_001, 0, false),
+            (2_000_000_000, 0, false),
+            (1_500_000_000, 500_000_000, false),
         ] {
             let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
             ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
@@ -9691,7 +9696,9 @@ mod tests {
                     assert_ne!(sample.valid_mask & ht::VALID_POWER, 0);
                     assert_eq!(sample.power_uw, 39_500_000);
                     let pins = sample.valid_mask & ht::VALID_PIN_TELEMETRY != 0;
-                    assert_eq!(pins.then_some(sample.pin_acq_age_ms), age_ms);
+                    assert_eq!(pins, fresh);
+                    assert_eq!(sample.pin_time_valid, u8::from(fresh));
+                    assert_eq!(sample.pin_time_ns, if fresh { 1_000_000_000 } else { 0 });
                     assert_eq!(sample.pin_valid_mask, if pins { 3 } else { 0 });
                 });
             });

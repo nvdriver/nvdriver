@@ -58,18 +58,26 @@ struct nv_rs_hwmon_sample {
     u32 volt_mv;
     u32 gpc_mhz;
     u32 mem_mhz;
-    u32 gpu_util_pct;
-    u32 mem_util_pct;
+    /* Percentages, 16 bits each so the full pin_time_ns fits in 128 bytes. */
+    u16 gpu_util_pct;
+    u16 mem_util_pct;
     u32 pstate;
     s32 temp_hotspot_mc;
     s32 temp_mem_mc;
     u8 pin_valid_mask;
     u8 pin_source;
     u8 pin_guard_flags;
-    u8 _pin_pad;
+    u8 pin_time_valid;
     u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
     u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
-    u32 pin_acq_age_ms;
+    /* PMGR sets pin_time_valid and supplies the full CLOCK_MONOTONIC
+     * request time in ns, so no handoff delay can wrap its age. Other
+     * providers give an age relative to adapter receipt (zero for a
+     * fresh measurement). */
+    union {
+        u64 pin_time_ns;
+        u32 pin_acq_age_ms;
+    };
     /* With NV_RS_HWMON_VALID_SOURCE_AGE, on CLOCK_MONOTONIC (ktime_get_ns) in
      * milliseconds, the low 32 bits: when the oldest value was measured, and the
      * time after which the source serves none of the values. Absolute, so a

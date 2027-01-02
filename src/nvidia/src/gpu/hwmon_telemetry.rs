@@ -126,20 +126,23 @@ pub struct HwmonSample {
     pub volt_mv: u32,
     pub gpc_mhz: u32,
     pub mem_mhz: u32,
-    pub gpu_util_pct: u32,
-    pub mem_util_pct: u32,
+    /// Percentages (`0..=100`), 16 bits each so the full `pin_time_ns` fits in 128 bytes.
+    pub gpu_util_pct: u16,
+    pub mem_util_pct: u16,
     pub pstate: u32,
     pub temp_hotspot_mc: i32,
     pub temp_mem_mc: i32,
     pub pin_valid_mask: u8,
     pub pin_source: u8,
     pub pin_guard_flags: u8,
-    pub _pin_pad: u8,
+    /// Nonzero when `pin_time_ns` is an absolute timestamp.
+    pub pin_time_valid: u8,
     pub curr_pin_ma: [u32; super::hwmon_12vhpwr::PIN_COUNT],
     pub in_pin_mv: [u32; super::hwmon_12vhpwr::PIN_COUNT],
-    /// Elapsed milliseconds between pin/rail acquisition and sample publication (`0` = now).
-    /// Allows `hwmon_adapter.c` to enforce the 2-second TTL from acquisition rather than publication.
-    pub pin_acq_age_ms: u32,
+    /// With `pin_time_valid`, the full PMGR request time in monotonic nanoseconds, so no
+    /// handoff delay can wrap its age. Otherwise the low 32 bits are an age in ms relative to
+    /// adapter receipt.
+    pub pin_time_ns: u64,
     /// With [`VALID_SOURCE_AGE`]: earliest possible live measurement (`CLOCK_MONOTONIC`, ms, the low
     /// 32 bits: [`monotonic_ms`]).
     pub source_time_ms: u32,
@@ -171,6 +174,27 @@ impl HwmonSample {
         self.valid_mask |= VALID_SOURCE_AGE;
         self.source_time_ms = monotonic_ms(measured_ns);
         self.source_deadline_ms = monotonic_ms(measured_ns.saturating_add(max_age_ns));
+    }
+
+    /// Exclude expired shunts before decoding or applying them. Keep the
+    /// request time so the adapter can include any subsequent handoff delay.
+    /// Only meaningful alongside [`VALID_PIN_TELEMETRY`].
+    pub fn date_pmgr_shunts(&mut self, request_ns: u64, now_ns: u64) -> bool {
+        // Match NV_RS_HWMON_PIN_MAX_AGE_MS, rounding elapsed time up.
+        if now_ns.saturating_sub(request_ns).div_ceil(1_000_000) >= 2_000 {
+            return false;
+        }
+        self.pin_time_ns = request_ns;
+        self.pin_time_valid = 1;
+        true
+    }
+
+    /// Drop shunt telemetry from a decoded sample, keeping board power and the other channels.
+    pub fn drop_pin_telemetry(&mut self) {
+        self.valid_mask &= !VALID_PIN_TELEMETRY;
+        self.pin_valid_mask = 0;
+        self.pin_time_valid = 0;
+        self.pin_time_ns = 0;
     }
 
     /// Builds a field-masked snapshot containing ONLY measurements that actually
@@ -206,11 +230,11 @@ impl HwmonSample {
             }
         }
         if let Some(pct) = gpu_util_pct {
-            s.gpu_util_pct = pct.min(100);
+            s.gpu_util_pct = pct.min(100) as u16;
             s.valid_mask |= VALID_GPU_UTIL;
         }
         if let Some(pct) = mem_util_pct {
-            s.mem_util_pct = pct.min(100);
+            s.mem_util_pct = pct.min(100) as u16;
             s.valid_mask |= VALID_MEM_UTIL;
         }
         s
@@ -1161,12 +1185,12 @@ pub fn mirror_control_reply_with_rails(
             let (gpu, mem) = decode_perf_util_v2(params);
             let mut hit = false;
             if let Some(p) = gpu {
-                out.gpu_util_pct = p;
+                out.gpu_util_pct = p as u16;
                 out.valid_mask |= VALID_GPU_UTIL;
                 hit = true;
             }
             if let Some(p) = mem {
-                out.mem_util_pct = p;
+                out.mem_util_pct = p as u16;
                 out.valid_mask |= VALID_MEM_UTIL;
                 hit = true;
             }
