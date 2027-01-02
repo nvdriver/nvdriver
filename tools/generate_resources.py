@@ -80,27 +80,22 @@ def main(argv=None) -> None:
         '}',
     ]
     target = ROOT / 'src/nvidia/src/resources.rs'
-    target.parent.mkdir(parents=True, exist_ok=True)
     formatted = subprocess.check_output(
         [find_rustfmt(), '--edition', '2024', '--emit', 'stdout', '--config-path', str(ROOT / 'rustfmt.toml')],
         input='\n'.join(out) + '\n', text=True, timeout=60,
     )
-    target.write_text(formatted, encoding='utf-8')
     report = ROOT / 'reports/resource-metadata-provenance.json'
-    report.parent.mkdir(parents=True, exist_ok=True)
-    report.write_text(
-        json.dumps(
-            {
-                'source': str(inp),
-                'source_sha256': j['input_sha256'],
-                'record_count': len(rows),
-                'scope': j['scope'],
-            },
-            indent=2,
-        )
-        + '\n',
-        encoding='utf-8',
-    )
+    provenance = json.dumps(
+        {
+            'source': str(inp),
+            'source_sha256': j['input_sha256'],
+            'record_count': len(rows),
+            'scope': j['scope'],
+        },
+        indent=2,
+    ) + '\n'
+    publish_outputs = runpy.run_path(str(Path(__file__).with_name('generator_publication.py')))['publish_outputs']
+    publish_outputs(ROOT, ((target, formatted), (report, provenance)))
 
 
 if __name__ == '__main__':
