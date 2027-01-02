@@ -1226,11 +1226,11 @@ pub fn init_pmgr_channel_status_request(
     Ok(())
 }
 
-/// Parse total board power in milliwatts from a completed `PMGR` class `0x28` `GET_STATUS` buffer.
-/// Requires every enabled INA3221 channel (`shunt_mohm[ch] > 0`) to report a sane 12 V bus voltage
-/// (`9..=15 V`) so an uninitialized, dead, or partial I2C read cannot under-report board power.
-pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option<u32> {
-    if status.len() != PMGR_PWR_CHANNEL_STATUS_BYTES || cfg.validated_channels().is_err() {
+fn sum_active_ina3221_channels(
+    cfg: Ina3221Config,
+    mut channel: impl FnMut(usize) -> Option<(u32, u32)>,
+) -> Option<u32> {
+    if cfg.validated_channels().is_err() {
         return None;
     }
     let mut total_mw = 0u32;
@@ -1238,19 +1238,45 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
         if mohm == 0 {
             continue;
         }
-        let base = 0x10 + ch * 0x60;
-        let pwrmw = le::idx::u32(status, base + 0x0c);
-        let volt_uv = le::idx::u32(status, base + 0x14);
+        let (power_mw, volt_uv) = channel(ch)?;
         if !(9_000_000..=15_000_000).contains(&volt_uv) {
             return None;
         }
-        total_mw = total_mw.saturating_add(pwrmw);
+        total_mw = total_mw.saturating_add(power_mw);
     }
-    if (5_000..=500_000).contains(&total_mw) {
-        Some(total_mw)
-    } else {
-        None
+    (5_000..=500_000).contains(&total_mw).then_some(total_mw)
+}
+
+/// Parse total board power in milliwatts from a completed `PMGR` class `0x28` `GET_STATUS` buffer.
+/// Requires every enabled INA3221 channel (`shunt_mohm[ch] > 0`) to report a sane 12 V bus voltage
+/// (`9..=15 V`) so an uninitialized, dead, or partial I2C read cannot under-report board power.
+pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option<u32> {
+    if status.len() != PMGR_PWR_CHANNEL_STATUS_BYTES {
+        return None;
     }
+    sum_active_ina3221_channels(cfg, |ch| {
+        let base = 0x10 + ch * 0x60;
+        Some((
+            le::idx::u32(status, base + 0x0c),
+            le::idx::u32(status, base + 0x14),
+        ))
+    })
+}
+
+/// Parse total board power in milliwatts from a completed `PMGR` fn `0x08`
+/// (`PWR_MONITOR_GET_STATUS`) reply.
+///
+/// Sums the active INA3221 channels reported by PMU firmware and accepts the total only
+/// when every active channel has a live 12 V bus reading (`9..=15 V`) and the sum is
+/// plausible (`5..=500 W`), matching [`parse_pmgr_channel_status_mw`].
+pub fn parse_pwr_monitor_status_mw(
+    cfg: Ina3221Config,
+    rpc: &[u8; super::pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS],
+) -> Option<u32> {
+    sum_active_ina3221_channels(cfg, |ch| {
+        super::pmu_pmgr::parse_pwr_channel_status(rpc, ch)
+            .map(|reading| (reading.pwr_avg_mw, reading.volt_avg_uv))
+    })
 }
 
 /// Power-regulation thresholds for [`Boost3Governor`] scaled to the board's TDP envelope
@@ -2766,6 +2792,64 @@ mod tests {
             status[base + 0x14..base + 0x18].copy_from_slice(&uv.to_le_bytes());
         }
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), Some(21_937));
+    }
+
+    #[test]
+    fn parse_pwr_monitor_status_sums_active_ina3221_channels() {
+        use crate::gpu::pmu_pmgr;
+        let cfg = Ina3221Config {
+            port: 2,
+            addr_7bit: 0x40,
+            shunt_mohm: [5, 5, 5],
+        };
+        let (mask, _) = cfg.validated_channels().unwrap();
+        let mut rpc = [0u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS];
+        pmu_pmgr::init_pwr_monitor_status_rpc(&mut rpc, mask);
+        assert_eq!(&rpc[0x10..0x14], &mask.to_le_bytes());
+        // All-zero reply: no live bus reading and no plausible total.
+        assert_eq!(parse_pwr_monitor_status_mw(cfg, &rpc), None);
+
+        // Same readings as the class 0x28 fixture, at the fn 0x08 entry stride/base.
+        for (ch, (mw, uv, ma)) in [
+            (4_889u32, 11_984_000u32, 408u32),
+            (4_314, 11_984_000, 360),
+            (12_734, 11_968_000, 1_064),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let off = 0x14 + ch * pmu_pmgr::PWR_CHANNEL_STATUS_BYTES;
+            rpc[off..off + 4].copy_from_slice(&mw.to_le_bytes());
+            rpc[off + 4..off + 8].copy_from_slice(&uv.to_le_bytes());
+            rpc[off + 8..off + 12].copy_from_slice(&ma.to_le_bytes());
+            let reading = pmu_pmgr::parse_pwr_channel_status(&rpc, ch).unwrap();
+            assert_eq!(
+                (reading.pwr_avg_mw, reading.volt_avg_uv, reading.curr_avg_ma),
+                (mw, uv, ma)
+            );
+        }
+        assert_eq!(parse_pwr_monitor_status_mw(cfg, &rpc), Some(21_937));
+
+        // An inactive channel is not summed even though its entry still holds a reading.
+        let two_rails = Ina3221Config {
+            shunt_mohm: [5, 0, 5],
+            ..cfg
+        };
+        assert_eq!(parse_pwr_monitor_status_mw(two_rails, &rpc), Some(17_623));
+
+        // An invalid shunt configuration is refused instead of reading a partial total.
+        let invalid = Ina3221Config {
+            shunt_mohm: [256, 0, 0],
+            ..cfg
+        };
+        assert_eq!(parse_pwr_monitor_status_mw(invalid, &rpc), None);
+
+        // Every active channel off the 12 V bus -> no live sensor -> None.
+        for ch in 0..3 {
+            let off = 0x14 + ch * pmu_pmgr::PWR_CHANNEL_STATUS_BYTES;
+            rpc[off + 4..off + 8].copy_from_slice(&5_000_000u32.to_le_bytes());
+        }
+        assert_eq!(parse_pwr_monitor_status_mw(cfg, &rpc), None);
     }
 
     #[test]
