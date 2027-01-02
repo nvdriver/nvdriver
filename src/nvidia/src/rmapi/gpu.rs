@@ -4799,7 +4799,8 @@ impl GpuFacts {
             2..13 => CeMapping::words_used(arch) >> (index - 2) & 1 != 0,
             23..=28 => arch[0] == 0x140 || arch[..2] == [0x130, 0],
             ATTACH_FB..ATTACH_VGX_FUSE => match index - ATTACH_FB {
-                6 | 10 => maxwell,
+                6 => maxwell,
+                10 => matches!(arch[0], 0x0e0 | 0x110 | 0x120),
                 7..=9 => !maxwell,
                 _ => true,
             },
@@ -7200,7 +7201,8 @@ fn fill_gr_info(
             _ => 0,
         };
         let val = match (arch, gm107_gr_info(idx, sm_count)) {
-            ([0x0e0, _, _], _) => super::r470_compat::gk104_gr_info(idx, sm_count).unwrap_or(val),
+            // Implementation 4 is GK104; the GK104 table does not describe GK106 or GK107.
+            ([0x0e0, 4, _], _) => super::r470_compat::gk104_gr_info(idx, sm_count).unwrap_or(val),
             ([0x110, 7, _], Some(gm107)) => gm107,
             ([0x130, chip, _], _) => pascal_gr_info(chip, idx).unwrap_or(val),
             _ => val,
@@ -24425,5 +24427,18 @@ mod lowest_indexed_slot_tests {
         assert_eq!(get(&entries[0], 4), 0x300);
         assert_eq!(get(&entries[1], 4), 1344);
         assert_eq!(get(&entries[2], 4), 0);
+    }
+
+    #[test]
+    fn kepler_gk107_does_not_take_gk104_gr_info() {
+        let gk107 = [0x0e0, 7, 0xa1];
+        let fs = GrFloorsweeping {
+            gpc_mask: 0x3,
+            tpc_masks: [0x3, 0x3, 0, 0, 0, 0, 0, 0],
+        };
+        let mut entries = [[0u8; 8]; 1];
+        put(&mut entries[0], 0, 0x14); // LITTER_NUM_GPCS, fixed at 4 in the GK104 table
+        assert_eq!(fill_gr_info(gk107, &fs, 0, &mut entries), status::OK);
+        assert_ne!(get(&entries[0], 4), 4);
     }
 }
