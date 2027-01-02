@@ -3464,13 +3464,7 @@ impl<A: RmAlloc> Table<A> {
         if !engine.present(group.gpu) {
             return status::NOT_SUPPORTED;
         }
-        // GP107 RAMFC can address only subcontext zero. Keep the reservation
-        // bitmap authoritative even for ASYNC and explicitly requested shares.
-        let max_subcontexts = if engine.uses_gp107_ramfc(group.gpu) {
-            1
-        } else {
-            engine.max_subcontexts(group.gpu)
-        };
+        let max_subcontexts = engine.max_subcontexts(group.gpu);
         let Some(slot_idx) = self.shares.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
@@ -4499,7 +4493,8 @@ impl<A: RmAlloc> Table<A> {
             gpfifo_va: physical.gpfifo,
             gpfifo_entries: physical.entries,
             channel_id: physical.id as u16,
-            veid: physical.veid as u8,
+            // GP107 keeps the share ID in software but has no RAMFC VEID field.
+            veid: if gp107 { 0 } else { physical.veid as u8 },
             device_mask: 0,
             default_device: policy.subdevice,
             acquire_timeout_ms: 0,

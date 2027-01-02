@@ -6903,7 +6903,39 @@ fn gp107_client_ramfc_matches_nvidia() {
         world.engine.max_subcontexts = 2;
         world.engine.pascal_pool = Some(0xfee0_0000);
         world.populate(world.client);
-        world.compute_group(TSG, SHARE);
+        for legacy in [false, true] {
+            let group = if legacy { COPY_TSG } else { TSG };
+            let space = if legacy { SPACE } else { 0 };
+            assert_eq!(
+                world.alloc(DEVICE, group, channel::CLASS_GROUP, &group_params(0, space, 1)).0,
+                0
+            );
+            if !legacy {
+                for (handle, flags) in [(SHARE, channel::SHARE_SYNC), (SHARE + 1, channel::SHARE_ASYNC)] {
+                    let (result, output) = world.alloc(
+                        group,
+                        handle,
+                        channel::CLASS_SHARE,
+                        &share_params(SPACE, flags, 0),
+                    );
+                    assert_eq!(result, 0);
+                    assert_eq!(word(&output, 8), flags);
+                }
+            }
+            let handle = if legacy { CH1 } else { CH1 + 1 };
+            let share = if legacy { 0 } else { SHARE + 1 };
+            let mut params = ChannelParams::workload(0, NOTIFIER, share);
+            params.flags = 0x1000_0010; // ASYNC on runqueue 1
+            params.userd = 0;
+            params.userd_offset = 0;
+            assert_eq!(
+                world.alloc(group, handle, channel::CLASS_CHANNEL_PASCAL, &params.bytes()).0,
+                0
+            );
+            let channel = world.node.classes.channels.channel(world.client, handle).unwrap();
+            assert_eq!(channel.veid, 1);
+            assert_eq!(world.engine.word(channel.instance.address, 0x218), None);
+        }
         let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
         params.gpfifo = 0x2_0020_0000;
         params.userd = 0;
