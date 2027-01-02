@@ -1605,9 +1605,9 @@ pub(crate) struct Ga10xGsp {
     /// Optional requests left unanswered so far: not counted in `rpc_timeouts`, but a step that would ask GSP-RM again
     /// ([`Self::any_unanswered`]) does not.
     optional_timeouts: u8,
-    /// When each timeout that still owes its `GPU_UNAVAILABLE` event was counted ([`next_event_order`]), oldest
-    /// first; 0 for none.
-    timeout_events: [u64; RPC_TIMEOUT_RESET_THRESHOLD as usize],
+    /// When each timeout that still owes its `GPU_UNAVAILABLE` event occurred ([`next_event_order`]), oldest
+    /// first; 0 for none. NVLink can add one optional timeout before it stops sending requests.
+    timeout_events: [u64; RPC_TIMEOUT_RESET_THRESHOLD as usize + 1],
     /// `KernelGsp::bFatalError` (`PMU_HALTED`, `FORCED_DRIVER_SHUTDOWN`, too many RPC timeouts): no RPC is sent any more
     /// (`_kgspRpcSanityCheck` returns `NV_ERR_RESET_REQUIRED`).
     pub fatal: bool,
@@ -4283,13 +4283,14 @@ impl Ga10xGsp {
                 0,
                 0,
             );
-            return;
+        } else {
+            self.rpc_timeouts = self.rpc_timeouts.saturating_add(1);
         }
-        self.rpc_timeouts = self.rpc_timeouts.saturating_add(1);
-        // 580.178.04 posts `GPU_UNAVAILABLE` at each of them (`_kgspLogXid119`), 615.71.09 and later only at the
+        // 580.178.04 posts `GPU_UNAVAILABLE` for each timeout (`_kgspLogXid119`), 615.71.09 and later only at the
         // one that gives GSP-RM up (`_kgspHandleFatalTimeout`).
+        let fatal_timeout = !self.optional_rpcs && self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD;
         let owes = if gmc_active() {
-            self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD
+            fatal_timeout
         } else {
             self.rpc_timeouts <= RPC_TIMEOUT_RESET_THRESHOLD
         };
@@ -4297,7 +4298,7 @@ impl Ga10xGsp {
             *free = next_event_order();
             self.ask_timeout_events();
         }
-        if self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD {
+        if fatal_timeout {
             self.error(
                 b"GSP-RM left too many requests unanswered (count); no further RPC is sent, GPU marked for reset\0",
                 u64::from(self.rpc_timeouts),
@@ -4318,7 +4319,7 @@ impl Ga10xGsp {
         }
     }
 
-    /// The oldest timeout that still owes its event ([`Self::rpc_timed_out`]): when it was counted. It owes none after.
+    /// The oldest timeout that still owes its event ([`Self::rpc_timed_out`]): when it occurred. It owes none after.
     pub(crate) fn take_timeout_event(&mut self) -> Option<u64> {
         let at = self.timeout_events[0];
         for i in 1..self.timeout_events.len() {
@@ -9418,7 +9419,10 @@ pub(crate) fn with_test_malformed_reply_transport<T>(run: impl FnOnce(&mut Ga10x
 fn an_optional_request_left_unanswered_is_not_counted() {
     with_test_rm_replies(&[], |gsp| {
         gsp.set_optional_rpcs(true);
-        for _ in 0..RPC_TIMEOUT_RESET_THRESHOLD {
+        gsp.rpc_timed_out();
+        assert_eq!(gsp.take_timeout_event().is_some(), !gmc_active());
+        assert_eq!(gsp.take_timeout_event(), None);
+        for _ in 1..RPC_TIMEOUT_RESET_THRESHOLD {
             gsp.rpc_timed_out();
         }
         assert_eq!((gsp.rpc_timeouts(), gsp.fatal), (0, false), "optional: none counted, GSP-RM not given up");
