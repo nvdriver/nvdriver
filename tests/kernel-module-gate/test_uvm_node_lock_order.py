@@ -2595,6 +2595,10 @@ static bool bitmap_empty(const unsigned long *src, unsigned int nbits) {
 }
 static void set_bit(unsigned long nr, unsigned long *addr) { addr[nr / 64] |= 1UL << (nr % 64); }
 static void clear_bit(unsigned long nr, unsigned long *addr) { addr[nr / 64] &= ~(1UL << (nr % 64)); }
+static void bitmap_clear(unsigned long *map, unsigned int start, unsigned int len) {
+    while (len--)
+        clear_bit(start++, map);
+}
 static bool test_bit(unsigned long nr, const unsigned long *addr) {
     return (addr[nr / 64] & (1UL << (nr % 64))) != 0;
 }
@@ -2676,12 +2680,16 @@ void nv_rs_uvm_hmm_migrated_prepare(void *file, u32 gpu_id, u64 va_space, u64 tr
     (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address;
 }
 u32 nv_rs_uvm_hmm_migrated_map(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address, u64 vid,
-                               bool writable, struct nv_rs_hmm_pte_slot *slot) {
-    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address; (void)vid; (void)writable; (void)slot;
+                               bool video, bool writable, struct nv_rs_hmm_pte_slot *slot) {
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address; (void)vid; (void)video;
+    (void)writable; (void)slot;
     return 0;
 }
 u32 nv_rs_uvm_hmm_migrated_check(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address) {
     (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address; return 2;
+}
+bool nv_rs_uvm_hmm_policy_cpu(const void *table, u32 gpu_id, u64 address, bool cpu_resident) {
+    (void)table; (void)gpu_id; (void)address; (void)cpu_resident; return false;
 }
 void nv_rs_uvm_file_refuse_pageable(void *file) { (void)file; }
 bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write,
@@ -3576,12 +3584,15 @@ int main(void) {
         unretained_body = c_body(raw_uvm_c, "nv_rs_uvm_mm_unretained")
         ensure_body = c_body(raw_uvm_c, "nv_rs_uvm_mm_notifier_ensure")
         handle_struct = re.search(r"^struct nv_rs_uvm_handle \{.*?^\};", raw_uvm_c, flags=re.M | re.S).group(0)
+        policy_call_struct = re.search(
+            r"^struct nv_rs_uvm_hmm_policy_call \{.*?^\};", raw_uvm_c, flags=re.M | re.S
+        ).group(0)
         fn_cls = c_body(uvm_c, "nv_rs_uvm_cmd_needs_rm_lock")
         macro_defs = "\n".join(
             m.group(0)
             for m in re.finditer(
                 r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|REGISTER_GPU|MIGRATE|MAP_EXTERNAL_ALLOCATION"
-                r"|EXPORT_DMABUF|PAGEABLE_MIGRATE_(?:CPU|GPU))\b[^\n]*",
+                r"|EXPORT_DMABUF|PAGEABLE_MIGRATE_(?:CPU|GPU)|PAGEABLE_POLICY)\b[^\n]*",
                 raw_uvm_c,
                 flags=re.M,
             )
@@ -3607,6 +3618,7 @@ typedef uint64_t u64;
 #define EBADFD 77
 #define ENOMEM 12
 #define EFAULT 14
+#define EINVAL 22
 #define ERESTARTSYS 512
 #define EINTR 4
 #define EBUSY 16
@@ -3639,6 +3651,7 @@ static struct mm_struct mock_mm;
 static struct task_struct mock_task = {{ &mock_mm }};
 static struct task_struct *current = &mock_task;
 {handle_struct}
+{policy_call_struct}
 /* What the Rust side keeps of a file here: its type (0 none, 1 VA space, 2 mm) and the VA space's mm state. */
 struct mock_state {{ int kind; enum {{ MM_UNBOUND, MM_ALIVE, MM_RELEASED }} mm; int shutdowns; }};
 struct nv_rs_external_map_diagnostic {{
@@ -3847,6 +3860,25 @@ static bool nv_rs_uvm_hmm_migrate_target(void *st, u32 *gpu_id, u64 *va_space, u
 }}
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *h, const u8 *buf, size_t sz) {{
     (void)h; (void)buf; (void)sz;
+    abort();
+}}
+/* only for a pageable policy ioctl, which the mock ioctl never defers either */
+static bool nv_rs_uvm_hmm_policy_take(void *st, struct nv_rs_uvm_hmm_policy_call *call) {{
+    (void)st; (void)call;
+    abort();
+}}
+static void nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t off,
+                                     const struct nv_rs_uvm_hmm_policy_call *call, u32 unregisters) {{
+    (void)h; (void)buf; (void)off; (void)call; (void)unregisters;
+    abort();
+}}
+static u32 nv_rs_uvm_hmm_policy_unregisters(const struct nv_rs_uvm_handle *h, u32 processor) {{
+    (void)h; (void)processor;
+    abort();
+}}
+/* a VA space's policy notifier, which no file here has */
+static void nv_rs_hmm_notifier_remove(struct nv_rs_hmm_notifier *n) {{
+    (void)n;
     abort();
 }}
 static bool nv_rs_uvm_file_is_mm(void *st) {{ return ((struct mock_state *)st)->kind == 2; }}

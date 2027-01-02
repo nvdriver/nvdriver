@@ -382,6 +382,7 @@ enum mmu_notifier_event {
     MMU_NOTIFY_RELEASE = 2,
     MMU_NOTIFY_MIGRATE = 3,
     MMU_NOTIFY_EXCLUSIVE = 4,
+    MMU_NOTIFY_CLEAR = 5,
 };
 
 struct mmu_notifier_range {
@@ -429,6 +430,7 @@ MOCK_HMM_H = r"""
 
 #define HMM_PFN_VALID (1ULL << 63)
 #define HMM_PFN_WRITE (1ULL << 62)
+#define HMM_PFN_ERROR (1ULL << 61)
 #define HMM_PFN_REQ_FAULT (1UL << 0)
 #define HMM_PFN_REQ_WRITE (1UL << 1)
 #define HMM_PFN_MASK ((1ULL << 52) - 1ULL)
@@ -1021,9 +1023,12 @@ void mmu_interval_notifier_remove(struct mmu_interval_notifier *mni)
     mock_mni_remove_calls++;
 }
 
+/* the policy notifier takes no nv_rs_hmm_mutex: nothing reads its sequence */
+static bool mock_set_seq_unlocked = false;
+
 void mmu_interval_set_seq(struct mmu_interval_notifier *mni, unsigned long cur_seq)
 {
-    assert(mock_hmm_mutex_depth > 0);
+    assert(mock_set_seq_unlocked ? mock_hmm_mutex_depth == 0 : mock_hmm_mutex_depth > 0);
     mni->invalidate_seq = cur_seq;
 }
 
@@ -1079,6 +1084,19 @@ void nv_rs_uvm_hmm_vma_unmapped(u64 cookie, u64 start, u64 end)
     mock_uvm_unmapped_cookie = cookie;
     mock_uvm_unmapped_start = start;
     mock_uvm_unmapped_end = end;
+}
+
+static int mock_policy_unmapped_calls = 0;
+static u64 mock_policy_unmapped_cookie = 0;
+static u64 mock_policy_unmapped_start = 0;
+static u64 mock_policy_unmapped_last = 0;
+
+void nv_rs_uvm_hmm_policy_unmapped(u64 cookie, u64 start, u64 last)
+{
+    mock_policy_unmapped_calls++;
+    mock_policy_unmapped_cookie = cookie;
+    mock_policy_unmapped_start = start;
+    mock_policy_unmapped_last = last;
 }
 
 /* ---------------- Devmem / memremap / migrate mocks ---------------- */
@@ -1377,6 +1395,45 @@ static void test_notifier_and_invalidate(void)
     assert(mock_live_allocs == 0);
 }
 
+/* Only an unmap or a clear takes the policy, its end inclusive; every event is served, blockable or not. */
+static void test_policy_notifier(void)
+{
+    struct mm_struct mm = { 0 };
+    struct nv_rs_hmm_notifier *n = NULL;
+    struct mmu_notifier_range r = {
+        .start = 0x3000, .end = 0x5000, .event = MMU_NOTIFY_UNMAP, .blockable = false,
+    };
+
+    assert(nv_rs_hmm_policy_notifier_insert(NULL, 0x1000, 0x1000, 1, &n) == -EINVAL);
+    mock_mni_insert_ret = -ENOMEM;
+    assert(nv_rs_hmm_policy_notifier_insert(&mm, 0x1000, 0x8000, 0xcafeULL, &n) == -ENOMEM);
+    assert(n == NULL && mock_live_allocs == 0);
+    mock_mni_insert_ret = 0;
+    assert(nv_rs_hmm_policy_notifier_insert(&mm, 0x1000, 0x8000, 0xcafeULL, &n) == 0 && n != NULL);
+
+    mock_set_seq_unlocked = true;
+    mock_uvm_invalidate_calls = 0;
+    mock_policy_unmapped_calls = 0;
+    assert(mock_last_mni->ops->invalidate(mock_last_mni, &r, 21) == true);
+    assert(mock_last_mni->invalidate_seq == 21 && mock_policy_unmapped_calls == 1);
+    assert(mock_policy_unmapped_cookie == 0xcafeULL);
+    assert(mock_policy_unmapped_start == 0x3000 && mock_policy_unmapped_last == 0x4fff);
+
+    r.event = MMU_NOTIFY_CLEAR;
+    r.blockable = true;
+    assert(mock_last_mni->ops->invalidate(mock_last_mni, &r, 22) == true);
+    assert(mock_policy_unmapped_calls == 2);
+
+    r.event = MMU_NOTIFY_MIGRATE;
+    assert(mock_last_mni->ops->invalidate(mock_last_mni, &r, 23) == true);
+    assert(mock_last_mni->invalidate_seq == 23 && mock_policy_unmapped_calls == 2);
+    assert(mock_uvm_invalidate_calls == 0);
+    mock_set_seq_unlocked = false;
+
+    nv_rs_hmm_notifier_remove(n);
+    assert(mock_live_allocs == 0);
+}
+
 static void test_vma_check_and_make_resident_cpu(void)
 {
     struct mm_struct mm = { 0 };
@@ -1458,6 +1515,14 @@ static void test_range_fault_pfn_and_dma(void)
     assert(mock_last_hmm_default_flags == (HMM_PFN_REQ_FAULT | HMM_PFN_REQ_WRITE));
     assert(nv_rs_hmm_pfn_writable(pfns[0]));
     assert(!nv_rs_hmm_pfn_writable(20ULL));
+
+    /* A snapshot asks for no fault. */
+    mock_read_begin_seq = 78;
+    assert(nv_rs_hmm_range_snapshot(NULL, 0x1000, 1, pfns, &seq) == -EINVAL);
+    assert(nv_rs_hmm_range_snapshot(n, 0x1000, 2, pfns, &seq) == 0);
+    assert(seq == 78 && mock_last_hmm_default_flags == 0);
+    assert(nv_rs_hmm_pfn_present(pfns[0]) && !nv_rs_hmm_pfn_writable(pfns[0]));
+    assert(!nv_rs_hmm_pfn_present(20ULL) && !nv_rs_hmm_pfn_present(20ULL | HMM_PFN_VALID | HMM_PFN_ERROR));
 
     assert(nv_rs_hmm_read_retry(NULL, 77) == true);
     mock_read_retry_ret = false;
@@ -1863,6 +1928,7 @@ int main(void)
     test_vma_range_valid();
     test_register_mm();
     test_notifier_and_invalidate();
+    test_policy_notifier();
     test_vma_check_and_make_resident_cpu();
     test_range_fault_pfn_and_dma();
     test_devmem_roots_and_reuse();
@@ -1914,11 +1980,14 @@ int main(void)
     assert(nv_rs_hmm_register_mm(&mm) == -EOPNOTSUPP);
     assert(nv_rs_hmm_register_mm_try(&mm) == -EOPNOTSUPP);
     assert(nv_rs_hmm_notifier_insert(&mm, 0, 4096, 1, &n) == -EOPNOTSUPP);
+    assert(nv_rs_hmm_policy_notifier_insert(&mm, 0, 4096, 1, &n) == -EOPNOTSUPP);
     nv_rs_hmm_notifier_remove(NULL);
     assert(nv_rs_hmm_vma_check(&mm, 0, NULL, NULL, NULL, NULL) == -EOPNOTSUPP);
     assert(nv_rs_hmm_make_resident_cpu(&mm, 0, 4096) == -EOPNOTSUPP);
     assert(nv_rs_hmm_vma_eligible_range(&mm, 0, 4096) == -EOPNOTSUPP);
     assert(nv_rs_hmm_range_fault(NULL, 0, 1, false, &pfn, &seq) == -EOPNOTSUPP);
+    assert(nv_rs_hmm_range_snapshot(NULL, 0, 1, &pfn, &seq) == -EOPNOTSUPP);
+    assert(nv_rs_hmm_pfn_present(0) == false);
     assert(nv_rs_hmm_read_retry(NULL, 0) == true);
     assert(nv_rs_hmm_pfn_writable(0) == false);
     nv_rs_hmm_pfn_get(0);

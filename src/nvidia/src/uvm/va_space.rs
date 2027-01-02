@@ -18,6 +18,7 @@
 //! created by `mmap` is tracked but never populated), tools, peer access, ATS.
 pub use super::channel_stop::{ChannelStop, TreeHold};
 use super::gpu_ops::Unavailable;
+use super::hmm_policy::{PolicyOp, PolicyRequest};
 use super::ioctl::{self, errno, get32, get64, put32, put64, uuid, MappingAttributes};
 use super::status;
 use super::table::Table;
@@ -918,6 +919,13 @@ pub trait Backend {
     fn pageable_service_withdrawn(&self, _gpu_va_space: u64) -> bool {
         false
     }
+    /// A policy ioctl over pageable memory (`UVM_API_RANGE_TYPE_CDMM`, HMM H4f-3): the checks the VA space makes
+    /// passed, and the kernel side finishes the call without the ioctl's locks (the VMA half of the type check, then
+    /// `request.status`, then the rest) and writes its status.
+    fn defer_pageable_policy(&mut self, _request: super::hmm_policy::PolicyRequest) {}
+    /// `UVM_UNREGISTER_GPU` of GPU `_gpu`: the VA space's policy of pageable memory, which the kernel side keeps,
+    /// forgets it (`hmm_va_block_unregister_gpu`, `uvm_hmm.c:306-314` [OGKM 615]).
+    fn forget_pageable_policy(&mut self, _gpu: u8) {}
     /// Release a 32-bit UVM semaphore in a semaphore pool (`uvm_migrate.c:semaphore_release`).
     fn semaphore_pool_release(
         &mut self,
@@ -2318,6 +2326,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 _ => {}
             }
         }
+        // uvm_hmm_unregister_gpu follows the ranges (`uvm_va_space.c:404-406` [OGKM 615])
+        backend.forget_pageable_policy(id);
         backend.release_gpu(id, &gpu.properties.uuid)?;
         Ok(status::OK)
     }
@@ -4214,6 +4224,26 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         })
     }
 
+    /// `uvm_api_range_type_check`'s `UVM_API_RANGE_TYPE_CDMM` as far as the VA space decides it ([OGKM 615]
+    /// `uvm_policy.c:60-80`): a valid span no VA range overlaps, pageable access and the VA space's mm. The VMA half
+    /// (`uvm_is_valid_vma_range`) is the kernel side's, after the ioctl's locks. For the policy ioctls; `UVM_MIGRATE`
+    /// makes the same checks one by one, for its own status when the pageable fault service was withdrawn.
+    fn pageable_span(&self, environment: &Environment, base: u64, length: u64) -> bool {
+        !range_invalid(base, length, 0x1000)
+            && self.range_empty(base, length)
+            && self.pageable_mm(environment)
+    }
+
+    /// A policy ioctl on a pageable span goes to the kernel side with the answer of its processor checks; the ioctl's
+    /// own status stays `NV_OK` until that side writes the call's.
+    fn defer_policy(backend: &mut impl Backend, op: PolicyOp, checked: NvStatus) -> NvStatus {
+        backend.defer_pageable_policy(PolicyRequest {
+            op,
+            status: checked.0,
+        });
+        status::OK
+    }
+
     /// True iff `[base, base + length - 1]` is valid, page-aligned, and completely covered
     /// by contiguous `RangeKind::Managed` ranges.
     fn is_managed_range(&self, base: u64, length: u64) -> bool {
@@ -4618,22 +4648,40 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let length = get64(block, 8);
         let proc_uuid = uuid(block, 16);
         let cpu_nid = get32(block, 32) as i32;
-        if !self.is_managed_range(base, length) {
+        let managed = self.is_managed_range(base, length);
+        if !managed && !self.pageable_span(environment, base, length) {
             return status::INVALID_ADDRESS;
         }
-        let (loc, pref_nid) = if is_cpu_uuid(&proc_uuid) {
+        let target = if is_cpu_uuid(&proc_uuid) {
             if cpu_nid < -1 {
-                return status::INVALID_ARGUMENT;
+                Err(status::INVALID_ARGUMENT)
+            } else {
+                Ok((ProcessorId::Cpu, cpu_nid))
             }
-            (ProcessorId::Cpu, cpu_nid)
         } else {
-            let Some(gpu) = self.gpu_by_uuid(&proc_uuid) else {
-                return status::INVALID_DEVICE;
-            };
-            if !can_address(environment, &gpu.properties, base, length) {
-                return status::OUT_OF_RANGE;
+            match self.gpu_by_uuid(&proc_uuid) {
+                None => Err(status::INVALID_DEVICE),
+                Some(gpu) if !can_address(environment, &gpu.properties, base, length) => {
+                    Err(status::OUT_OF_RANGE)
+                }
+                Some(gpu) => Ok((ProcessorId::Gpu(gpu.properties.id), -1)),
             }
-            (ProcessorId::Gpu(gpu.properties.id), -1)
+        };
+        if !managed {
+            // HMM H4f-3: `uvm_hmm_set_preferred_location` after the kernel side's checks
+            let (location, nid, checked) = match target {
+                Ok((location, nid)) => (Some(location), nid, status::OK),
+                Err(st) => (None, -1, st),
+            };
+            return Self::defer_policy(
+                backend,
+                PolicyOp::PreferredLocation { location, nid },
+                checked,
+            );
+        }
+        let (loc, pref_nid) = match target {
+            Ok(target) => target,
+            Err(st) => return st,
         };
         let end = base + length - 1;
         if let Err(st) = self.split_managed_span(base, end, |p| {
@@ -4654,11 +4702,23 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `uvm_api_unset_preferred_location` (`uvm_policy.c:456-501`).
     #[inline(never)]
-    fn unset_preferred_location(&mut self, backend: &mut impl Backend, block: &[u8]) -> NvStatus {
+    fn unset_preferred_location(
+        &mut self,
+        environment: &Environment,
+        backend: &mut impl Backend,
+        block: &[u8],
+    ) -> NvStatus {
         let base = get64(block, 0);
         let length = get64(block, 8);
         if !self.is_managed_range(base, length) {
-            return status::INVALID_ADDRESS;
+            if !self.pageable_span(environment, base, length) {
+                return status::INVALID_ADDRESS;
+            }
+            let op = PolicyOp::PreferredLocation {
+                location: None,
+                nid: -1,
+            };
+            return Self::defer_policy(backend, op, status::OK);
         }
         let end = base + length - 1;
         if let Err(st) = self.split_managed_span(base, end, |p| {
@@ -4681,6 +4741,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     #[inline(never)]
     fn set_read_duplication(
         &mut self,
+        environment: &Environment,
         backend: &mut impl Backend,
         block: &[u8],
         enable: bool,
@@ -4688,7 +4749,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let base = get64(block, 0);
         let length = get64(block, 8);
         if !self.is_managed_range(base, length) {
-            return status::INVALID_ADDRESS;
+            // HMM H4f-3: `uvm_hmm_set_read_duplication` does nothing once the span's VMAs are checked
+            if !self.pageable_span(environment, base, length) {
+                return status::INVALID_ADDRESS;
+            }
+            return Self::defer_policy(backend, PolicyOp::ReadDuplication, status::OK);
         }
         let new_policy = if enable {
             ReadDuplicationPolicy::Enabled
@@ -4721,19 +4786,36 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let base = get64(block, 0);
         let length = get64(block, 8);
         let proc_uuid = uuid(block, 16);
-        if !self.is_managed_range(base, length) {
+        let managed = self.is_managed_range(base, length);
+        if !managed && !self.pageable_span(environment, base, length) {
             return Ok(status::INVALID_ADDRESS);
         }
-        let (target, gpu_va_token) = if is_cpu_uuid(&proc_uuid) {
-            (ProcessorId::Cpu, None)
+        let checked = if is_cpu_uuid(&proc_uuid) {
+            Ok((ProcessorId::Cpu, None))
         } else {
-            let Some(gpu) = self.gpu_by_uuid(&proc_uuid) else {
-                return Ok(status::INVALID_DEVICE);
-            };
-            if !can_address(environment, &gpu.properties, base, length) {
-                return Ok(status::OUT_OF_RANGE);
+            match self.gpu_by_uuid(&proc_uuid) {
+                None => Err(status::INVALID_DEVICE),
+                Some(gpu) if !can_address(environment, &gpu.properties, base, length) => {
+                    Err(status::OUT_OF_RANGE)
+                }
+                Some(gpu) => Ok((ProcessorId::Gpu(gpu.properties.id), gpu.va_space)),
             }
-            (ProcessorId::Gpu(gpu.properties.id), gpu.va_space)
+        };
+        if !managed {
+            // HMM H4f-3: `uvm_hmm_set_accessed_by` after the kernel side's checks
+            let (processor, st) = match checked {
+                Ok((processor, _)) => (processor, status::OK),
+                Err(st) => (ProcessorId::Cpu, st),
+            };
+            let op = PolicyOp::AccessedBy {
+                processor,
+                set: set_bit,
+            };
+            return Ok(Self::defer_policy(backend, op, st));
+        }
+        let (target, gpu_va_token) = match checked {
+            Ok(checked) => checked,
+            Err(st) => return Ok(st),
         };
         let end = base + length - 1;
         if let Err(st) = self.split_managed_span(base, end, |p| p.is_accessed_by(target) != set_bit)
@@ -5944,12 +6026,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_ENABLE_PEER_ACCESS => self.set_peer_access(block, true),
             ioctl::UVM_DISABLE_PEER_ACCESS => self.set_peer_access(block, false),
             // uvm_policy.c:66..961: uvm_api_range_type_check precedes processor lookup.
-            ioctl::UVM_ENABLE_READ_DUPLICATION => self.set_read_duplication(backend, block, true),
-            ioctl::UVM_DISABLE_READ_DUPLICATION => self.set_read_duplication(backend, block, false),
+            ioctl::UVM_ENABLE_READ_DUPLICATION => {
+                self.set_read_duplication(environment, backend, block, true)
+            }
+            ioctl::UVM_DISABLE_READ_DUPLICATION => {
+                self.set_read_duplication(environment, backend, block, false)
+            }
             ioctl::UVM_SET_PREFERRED_LOCATION => {
                 self.set_preferred_location(environment, backend, block)
             }
-            ioctl::UVM_UNSET_PREFERRED_LOCATION => self.unset_preferred_location(backend, block),
+            ioctl::UVM_UNSET_PREFERRED_LOCATION => {
+                self.unset_preferred_location(environment, backend, block)
+            }
             ioctl::UVM_SET_ACCESSED_BY => {
                 self.set_accessed_by(environment, backend, block, true)?
             }

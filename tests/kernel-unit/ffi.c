@@ -1391,6 +1391,7 @@ bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
     return !fail_uvm_hmm_range_taken;
 }
 void nv_rs_uvm_hmm_tree_lost(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
+void nv_rs_uvm_hmm_policy_unregister(const void *file, u32 minor) { (void)file; (void)minor; }
 void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_uvm_gpu_unpublished(u32 gpu_id) { (void)gpu_id; }
 static u32 uvm_drains_scheduled;

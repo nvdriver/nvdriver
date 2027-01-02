@@ -78,6 +78,7 @@ struct nv_rs_uvm_handle {
 
 static bool test_bit(u64 nr, const unsigned long *addr) { return addr[nr / 64] & (1UL << (nr % 64)); }
 static void set_bit(u64 nr, unsigned long *addr) { addr[nr / 64] |= 1UL << (nr % 64); }
+static void clear_bit(u64 nr, unsigned long *addr) { addr[nr / 64] &= ~(1UL << (nr % 64)); }
 """
 
 MODEL = r"""
@@ -91,7 +92,9 @@ static struct nv_rs_uvm_handle m_handle;
 static u32 m_map_res, m_gone_at_stop, m_withdrawn_at_stop, m_refused_at_stop, m_live_gen;
 /* what happened */
 static int m_rm_tries, m_copies, m_commits, m_maps, m_resident, m_released, m_kept, m_sleeps, m_stop_checks;
-static int m_registers, m_core_refusals;
+static int m_registers, m_core_refusals, m_retired;
+/* the GPU does not confirm that a mapping of the block is gone */
+static bool m_retire_fails;
 /* the notifier's registration while other callers want it: it lasts, and one that only tries comes meanwhile */
 static bool m_slow_register;
 /* a whole CPU invalidation of the block runs during each copy */
@@ -286,6 +289,8 @@ static int nv_rs_uvm_hmm_copy(u32 gpu_id, u64 dst, bool dst_video, u64 src, bool
     m_copies++;
     CHECK(m_rm_held == 1 && m_uvm_held == 1, "the copy ran without the RM API node lock and nv_rs_uvm_lock");
     CHECK(dst_video && !src_video, "the copy does not go from system memory to video memory");
+    /* each page is copied once, in order */
+    CHECK(!test_bit(m_copies - 1, m_block.mapped), "a page was copied while the GPU could write it");
     if (m_invalidated)
         m_block.invalidations++;
     return m_copy_err;
@@ -299,8 +304,15 @@ static bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id) { (void)gpu_id; return true
 static void nv_rs_uvm_hmm_stale_drop(struct nv_rs_hmm_block *block, u64 i) { (void)block; (void)i; }
 static bool nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 last)
 {
-    (void)block; (void)first; (void)last;
-    return true;
+    u64 i;
+
+    for (i = first; i <= last; i++) {
+        clear_bit(i, block->mapped);
+        if (m_retire_fails)
+            set_bit(i, block->held);
+    }
+    m_retired++;
+    return !m_retire_fails;
 }
 static void nv_rs_uvm_hmm_link(struct nv_rs_hmm_block *block, u64 page, struct nv_rs_hmm_devmem *devmem, u64 vid)
 {
@@ -323,10 +335,24 @@ static u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool wr
     CHECK(0, "a UVM_MIGRATE page was answered as a fault");
     return NV_RS_HMM_NOT_MAPPED;
 }
+/* HMM H4f-3: the policy keeps no page of a UVM_MIGRATE in system memory, and the scenarios set no accessed-by GPU */
+static bool nv_rs_uvm_hmm_policy_keeps_cpu(const struct nv_rs_uvm_deferred *d)
+{
+    (void)d;
+    CHECK(0, "a UVM_MIGRATE page was held to the residency policy of a fault");
+    return true;
+}
+static void nv_rs_uvm_hmm_cpu_forget(struct nv_rs_uvm_handle *va, u64 addr) { (void)va; (void)addr; }
+static int nv_rs_uvm_hmm_migrated_accessed(struct nv_rs_uvm_handle *va, struct mm_struct *mm, u64 base, u64 length)
+{
+    (void)va; (void)mm; (void)base; (void)length;
+    return 0;
+}
 static u32 nv_rs_uvm_hmm_migrated_map(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address, u64 vid,
-                                      bool writable, struct nv_rs_hmm_pte_slot *slot)
+                                      bool video, bool writable, struct nv_rs_hmm_pte_slot *slot)
 {
     (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address; (void)vid; (void)slot;
+    CHECK(video, "a moved page was mapped as a system page");
     m_maps++;
     CHECK(writable, "a writable VMA was mapped read-only");
     return m_map_res;
@@ -358,7 +384,8 @@ static void reset(const char *name)
 {
     scenario = name;
     m_copy_err = m_rm_busy_tries = m_fatal = m_notifier_err = 0;
-    m_registers = m_core_refusals = 0;
+    m_registers = m_core_refusals = m_retired = 0;
+    m_retire_fails = false;
     m_map_res = NV_RS_HMM_MAPPED;
     m_gone_at_stop = m_withdrawn_at_stop = m_refused_at_stop = 0;
     m_slow_register = m_invalidated = m_settled = false;
@@ -449,6 +476,22 @@ int main(void)
     m_invalidated = true;
     CHECK(migrate(2, 7) == 0x00u, "the status is not NV_OK");
     CHECK(m_commits == 2 && !m_maps && !test_bit(0, m_block.mapped), "the page was mapped, or did not move");
+
+    /* advised accessed-by, then migrated to the CPU: the GPU maps the system pages */
+    reset("system pages the destination GPU maps already are unmapped and move");
+    set_bit(0, m_block.mapped);
+    set_bit(1, m_block.mapped);
+    CHECK(migrate(3, 7) == 0x00u, "the status is not NV_OK");
+    CHECK(m_retired == 2 && m_copies == 3 && m_commits == 3 && m_maps == 3, "a mapped page did not move");
+    CHECK(!m_resident && m_released == 1, "a page stayed in system memory, or no semaphore release");
+
+    reset("a mapping of the destination GPU that is not confirmed gone fails the call with NV_ERR_RC_ERROR");
+    set_bit(0, m_block.mapped);
+    m_retire_fails = true;
+    CHECK(migrate(2, 7) == 0x60u, "the status is not NV_ERR_RC_ERROR");
+    CHECK(m_retired == 1 && !m_copies && !m_resident && !m_released, "a page moved or the semaphore was released");
+    m_retire_fails = false;
+    CHECK(migrate(2, 7) == 0x60u && !m_copies && !m_resident && !m_released, "a held page is taken as moved");
 
     reset("a tree of another generation stops the span before its first page with NV_OK");
     CHECK(migrate(3, 6) == 0x00u, "the status is not NV_OK");

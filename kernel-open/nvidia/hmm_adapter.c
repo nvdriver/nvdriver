@@ -111,6 +111,25 @@ static const struct mmu_interval_notifier_ops nv_rs_hmm_notifier_ops = {
     .invalidate = nv_rs_hmm_invalidate,
 };
 
+/*
+ * HMM H4f-3: the policy's part of hmm_invalidate (uvm_hmm.c:502-503 [OGKM 615]): an unmap or clear event takes the
+ * policy of the range (uvm_va_block_munmap_region -> uvm_va_policy_clear), its end made inclusive as stock
+ * computes it; other events leave it. The table is under a leaf spinlock, so a non-blockable range is served too.
+ */
+static bool nv_rs_hmm_policy_invalidate(struct mmu_interval_notifier *mni, const struct mmu_notifier_range *range,
+                                        unsigned long cur_seq)
+{
+    mmu_interval_set_seq(mni, cur_seq);
+    if (range->event == MMU_NOTIFY_UNMAP || range->event == MMU_NOTIFY_CLEAR)
+        nv_rs_uvm_hmm_policy_unmapped(container_of(mni, struct nv_rs_hmm_notifier, mni)->cookie, range->start,
+                                      range->end - 1);
+    return true;
+}
+
+static const struct mmu_interval_notifier_ops nv_rs_hmm_policy_notifier_ops = {
+    .invalidate = nv_rs_hmm_policy_invalidate,
+};
+
 int nv_rs_hmm_register_mm(struct mm_struct *mm)
 {
     int ret;
@@ -136,8 +155,9 @@ int nv_rs_hmm_register_mm_try(struct mm_struct *mm)
     return ret;
 }
 
-int nv_rs_hmm_notifier_insert(struct mm_struct *mm, u64 start, u64 length, u64 cookie,
-                              struct nv_rs_hmm_notifier **out)
+static int nv_rs_hmm_notifier_insert_ops(struct mm_struct *mm, u64 start, u64 length, u64 cookie,
+                                         const struct mmu_interval_notifier_ops *ops,
+                                         struct nv_rs_hmm_notifier **out)
 {
     struct nv_rs_hmm_notifier *notifier;
     int ret;
@@ -148,14 +168,25 @@ int nv_rs_hmm_notifier_insert(struct mm_struct *mm, u64 start, u64 length, u64 c
     if (!notifier)
         return -ENOMEM;
     notifier->cookie = cookie;
-    ret = mmu_interval_notifier_insert(&notifier->mni, mm, (unsigned long)start, (unsigned long)length,
-                                       &nv_rs_hmm_notifier_ops);
+    ret = mmu_interval_notifier_insert(&notifier->mni, mm, (unsigned long)start, (unsigned long)length, ops);
     if (ret) {
         kfree(notifier);
         return ret;
     }
     *out = notifier;
     return 0;
+}
+
+int nv_rs_hmm_notifier_insert(struct mm_struct *mm, u64 start, u64 length, u64 cookie,
+                              struct nv_rs_hmm_notifier **out)
+{
+    return nv_rs_hmm_notifier_insert_ops(mm, start, length, cookie, &nv_rs_hmm_notifier_ops, out);
+}
+
+int nv_rs_hmm_policy_notifier_insert(struct mm_struct *mm, u64 start, u64 length, u64 cookie,
+                                     struct nv_rs_hmm_notifier **out)
+{
+    return nv_rs_hmm_notifier_insert_ops(mm, start, length, cookie, &nv_rs_hmm_policy_notifier_ops, out);
 }
 
 void nv_rs_hmm_notifier_remove(struct nv_rs_hmm_notifier *notifier)
@@ -280,16 +311,15 @@ int nv_rs_hmm_vma_eligible_range(struct mm_struct *mm, u64 start, u64 length)
     return nv_rs_hmm_vma_walk(mm, start, length, false);
 }
 
-int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *notifier, u64 start, u64 npages, bool write, u64 *pfns,
-                          unsigned long *seq)
+static int nv_rs_hmm_range_walk(struct nv_rs_hmm_notifier *notifier, u64 start, u64 npages, unsigned long flags,
+                                u64 *pfns, unsigned long *seq)
 {
     struct hmm_range range = {
         .notifier = notifier ? &notifier->mni : NULL,
         .start = (unsigned long)start,
         .end = (unsigned long)(start + npages * PAGE_SIZE),
         .hmm_pfns = (unsigned long *)pfns,
-        /* stock asks for write access when the fault is a write or the VMA is writable; the caller decides */
-        .default_flags = HMM_PFN_REQ_FAULT | (write ? HMM_PFN_REQ_WRITE : 0),
+        .default_flags = flags,
         .pfn_flags_mask = 0,
         /* device-private pages are H4 (dev_private_owner = &g_uvm_global in stock) */
         .dev_private_owner = NULL,
@@ -306,6 +336,20 @@ int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *notifier, u64 start, u64 np
     return 0;
 }
 
+int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *notifier, u64 start, u64 npages, bool write, u64 *pfns,
+                          unsigned long *seq)
+{
+    /* stock asks for write access when the fault is a write or the VMA is writable; the caller decides */
+    return nv_rs_hmm_range_walk(notifier, start, npages, HMM_PFN_REQ_FAULT | (write ? HMM_PFN_REQ_WRITE : 0), pfns,
+                                seq);
+}
+
+int nv_rs_hmm_range_snapshot(struct nv_rs_hmm_notifier *notifier, u64 start, u64 npages, u64 *pfns,
+                             unsigned long *seq)
+{
+    return nv_rs_hmm_range_walk(notifier, start, npages, 0, pfns, seq);
+}
+
 bool nv_rs_hmm_read_retry(struct nv_rs_hmm_notifier *notifier, unsigned long seq)
 {
     return !notifier || mmu_interval_read_retry(&notifier->mni, seq);
@@ -315,6 +359,11 @@ void nv_rs_hmm_notifier_settle(struct nv_rs_hmm_notifier *notifier)
 {
     if (notifier)
         mmu_interval_read_begin(&notifier->mni);
+}
+
+bool nv_rs_hmm_pfn_present(u64 hmm_pfn)
+{
+    return (hmm_pfn & HMM_PFN_VALID) && !(hmm_pfn & HMM_PFN_ERROR);
 }
 
 bool nv_rs_hmm_pfn_writable(u64 hmm_pfn)
@@ -397,6 +446,12 @@ int nv_rs_hmm_notifier_insert(struct mm_struct *mm, u64 start, u64 length, u64 c
     return -EOPNOTSUPP;
 }
 
+int nv_rs_hmm_policy_notifier_insert(struct mm_struct *mm, u64 start, u64 length, u64 cookie,
+                                     struct nv_rs_hmm_notifier **out)
+{
+    return -EOPNOTSUPP;
+}
+
 void nv_rs_hmm_notifier_remove(struct nv_rs_hmm_notifier *notifier)
 {
 }
@@ -423,6 +478,12 @@ int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *notifier, u64 start, u64 np
     return -EOPNOTSUPP;
 }
 
+int nv_rs_hmm_range_snapshot(struct nv_rs_hmm_notifier *notifier, u64 start, u64 npages, u64 *pfns,
+                             unsigned long *seq)
+{
+    return -EOPNOTSUPP;
+}
+
 bool nv_rs_hmm_read_retry(struct nv_rs_hmm_notifier *notifier, unsigned long seq)
 {
     return true;
@@ -430,6 +491,11 @@ bool nv_rs_hmm_read_retry(struct nv_rs_hmm_notifier *notifier, unsigned long seq
 
 void nv_rs_hmm_notifier_settle(struct nv_rs_hmm_notifier *notifier)
 {
+}
+
+bool nv_rs_hmm_pfn_present(u64 hmm_pfn)
+{
+    return false;
 }
 
 bool nv_rs_hmm_pfn_writable(u64 hmm_pfn)

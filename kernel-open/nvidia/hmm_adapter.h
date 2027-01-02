@@ -28,6 +28,12 @@ int nv_rs_hmm_register_mm_try(struct mm_struct *mm);
 int nv_rs_hmm_notifier_insert(struct mm_struct *mm, u64 start, u64 length, u64 cookie,
                               struct nv_rs_hmm_notifier **out);
 
+/* HMM H4f-3: a notifier over [start, start + length) of a file's pageable policy (cookie: its handle), whose unmap and
+ * clear events clear the policy there (nv_rs_uvm_hmm_policy_unmapped). The same conditions as
+ * nv_rs_hmm_notifier_insert; removed with nv_rs_hmm_notifier_remove. */
+int nv_rs_hmm_policy_notifier_insert(struct mm_struct *mm, u64 start, u64 length, u64 cookie,
+                                     struct nv_rs_hmm_notifier **out);
+
 /* mmu_interval_notifier_remove: waits for a running invalidate, so no lock the invalidate takes may be held. */
 void nv_rs_hmm_notifier_remove(struct nv_rs_hmm_notifier *notifier);
 
@@ -60,6 +66,15 @@ int nv_rs_hmm_vma_eligible_range(struct mm_struct *mm, u64 start, u64 length);
  * are used. -EBUSY means a concurrent invalidation: retry. Caller holds the mmap_lock for read. */
 int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *notifier, u64 start, u64 npages, bool write, u64 *pfns,
                           unsigned long *seq);
+
+/* HMM H4f-3c-2: nv_rs_hmm_range_fault without populating anything (uvm_hmm_va_block_update_residency_info with
+ * populate false, uvm_hmm.c:3820-3884 [OGKM 615]): a page that is not present gives a pfn nv_rs_hmm_pfn_present
+ * refuses. Caller holds the mmap_lock for read. */
+int nv_rs_hmm_range_snapshot(struct nv_rs_hmm_notifier *notifier, u64 start, u64 npages, u64 *pfns,
+                             unsigned long *seq);
+
+/* Whether an HMM pfn of nv_rs_hmm_range_snapshot names a present page (valid, no error). */
+bool nv_rs_hmm_pfn_present(u64 hmm_pfn);
 
 /* mmu_interval_read_retry under nv_rs_hmm_mutex: true when an invalidation ran since nv_rs_hmm_range_fault. */
 bool nv_rs_hmm_read_retry(struct nv_rs_hmm_notifier *notifier, unsigned long seq);

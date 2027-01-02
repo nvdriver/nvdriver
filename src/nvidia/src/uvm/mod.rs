@@ -26,6 +26,7 @@ pub mod gpu_ops;
 pub mod gpu_slots;
 pub mod hmm;
 pub mod hmm_faults;
+pub mod hmm_policy;
 pub mod interface_abi;
 pub mod interface_dispatch;
 pub mod ioctl;
@@ -61,6 +62,8 @@ mod gpu_ops2_tests;
 mod gpu_ops_tests;
 #[cfg(test)]
 mod hmm_faults_tests;
+#[cfg(test)]
+mod hmm_policy_tests;
 #[cfg(test)]
 mod lock_order_tests;
 #[cfg(test)]

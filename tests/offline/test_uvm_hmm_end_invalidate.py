@@ -93,7 +93,17 @@ struct nv_rs_hmm_block {
     /* fixture: the range retired by the last pass, the passes (or unmaps) and the releases after a confirmation */
     u64 first, last;
     unsigned passes, released;
+    unsigned long cpu_resident[NV_RS_HMM_BLOCK_PAGES / 64];
 };
+/* the range whose CPU residency an invalidation dropped (HMM H4f-3b) */
+static const unsigned long *forgot_map;
+static u64 forgot_first, forgot_pages;
+static void bitmap_clear(unsigned long *map, unsigned int start, unsigned int len)
+{
+    forgot_map = map;
+    forgot_first = start;
+    forgot_pages = len;
+}
 struct nv_rs_uvm_handle {
     struct list_head link;
     struct list_head hmm_blocks;
@@ -189,12 +199,24 @@ static void reset(bool is_published, bool is_reachable, unsigned fail)
     attempts = sleeps = kept_logs = 0;
 }
 
-/* the notifier calls it under nv_rs_hmm_lock */
+/* the notifier calls it under nv_rs_hmm_lock. The residency clear is unconditional (the CPU unmap drops the range's CPU
+ * chunks, whether or not the GPU retirement is confirmed), so it is checked on every path: the forgotten range is
+ * reset first, so that nothing is left over from an earlier call. */
 static void invalidate(struct nv_rs_hmm_block *b, u64 start, u64 end)
 {
+    forgot_map = NULL;
+    forgot_first = forgot_pages = 0;
     nv_rs_hmm_lock();
     nv_rs_uvm_hmm_invalidate((u64)(uintptr_t)b, start, end);
     nv_rs_hmm_unlock();
+    if (start >= b->end || end <= b->start) {
+        assert(!forgot_map);
+        return;
+    }
+    /* the pages it was for, and no others, are no longer known resident on the CPU, also when their retirement was not
+     * confirmed */
+    assert(forgot_map == b->cpu_resident && forgot_first == (max(start, b->start) - b->start) >> PAGE_SHIFT);
+    assert(forgot_pages == (min(end, b->end) - max(start, b->start)) >> PAGE_SHIFT);
 }
 
 static struct nv_rs_hmm_block block_at(u32 gpu_id)
@@ -232,10 +254,14 @@ int main(void)
     invalidate(&b, 0x40000000, 0x40001000);
     assert(attempts == 1 && sleeps == 0 && kept_logs == 1);
 
-    /* outside the block: nothing to do */
+    /* outside the block: nothing to do, and no residency dropped */
     reset(false, false, 0);
-    invalidate(&b, 0x50000000, 0x50001000);
-    assert(attempts == 0);
+    forgot_map = NULL;
+    forgot_first = forgot_pages = 0;
+    nv_rs_hmm_lock();
+    nv_rs_uvm_hmm_invalidate((u64)(uintptr_t)&b, 0x50000000, 0x50001000);
+    nv_rs_hmm_unlock();
+    assert(attempts == 0 && forgot_map == NULL && forgot_pages == 0);
 
     /* the end's unmap: every block of the GPU, whole, an orphan's too but not a lost tree's, and no other GPU's;
      * one TLB invalidate for all of them, then each block's released pages go */

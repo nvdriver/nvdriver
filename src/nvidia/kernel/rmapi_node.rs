@@ -3144,6 +3144,19 @@ pub(crate) unsafe fn gpu_id_of_minor(minor: u8) -> Option<u32> {
     }
 }
 
+/// The device-node minor of `gpu_id`, the inverse of [`gpu_id_of_minor`] (`GpuProperties::id` of a UVM-registered GPU).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn minor_of_gpu_id(gpu_id: u32) -> Option<u8> {
+    // SAFETY: the caller holds the RM API node's lock, so a published node is live and nobody changes it meanwhile.
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        (&*ptr).gpus.minor_of(gpu_id).and_then(|minor| u8::try_from(minor).ok())
+    }
+}
+
 /// Returns the `NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` code for `minor` (0 if unknown).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gpu_arch_of_minor(minor: u8) -> u32 {

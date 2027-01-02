@@ -560,6 +560,23 @@ static bool nv_rs_uvm_hmm_migrate_target(void *file, u32 *gpu_id, u64 *va_space,
     (void)file; (void)gpu_id; (void)va_space; (void)tree_gen;
     abort();
 }
+/* only for a pageable policy ioctl, which this fixture's ioctl never defers either */
+static bool nv_rs_uvm_hmm_policy_take(void *file, struct nv_rs_uvm_hmm_policy_call *call)
+{
+    (void)file; (void)call;
+    abort();
+}
+static void nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t status_off,
+                                     const struct nv_rs_uvm_hmm_policy_call *call, u32 unregisters)
+{
+    (void)handle; (void)buf; (void)status_off; (void)call; (void)unregisters;
+    abort();
+}
+static u32 nv_rs_uvm_hmm_policy_unregisters(const struct nv_rs_uvm_handle *handle, u32 processor)
+{
+    (void)handle; (void)processor;
+    abort();
+}
 /* REGISTER_GPU's retain_gpu -> retain_parent_slot: the pending GPUs first, then the new one. */
 static unsigned registrations;
 static int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length, bool mm_same,
@@ -732,6 +749,8 @@ class DeferredRemoveTest(unittest.TestCase):
                 define(source, "NV_RS_UVM_MIGRATE"),
                 define(source, "NV_RS_UVM_PAGEABLE_MIGRATE_CPU"),
                 define(source, "NV_RS_UVM_PAGEABLE_MIGRATE_GPU"),
+                define(source, "NV_RS_UVM_PAGEABLE_POLICY"),
+                struct(source, "nv_rs_uvm_hmm_policy_call"),
                 "struct rw_semaphore { int unused; };",
                 "struct list_head { struct list_head *next, *prev; };",
                 "typedef struct { int unused; } spinlock_t;",

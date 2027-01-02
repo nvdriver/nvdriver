@@ -35,6 +35,8 @@ const UUID_C: [u8; 16] = [0xc3; 16];
 #[derive(Default)]
 struct Mock {
     log: Vec<String>,
+    /// The GPUs [`Backend::forget_pageable_policy`] named.
+    forgotten_policies: Vec<u8>,
     fail: Option<(&'static str, NvStatus)>,
     /// The operation that gives `Err(Unavailable)` instead of running.
     unavailable: Option<&'static str>,
@@ -781,6 +783,15 @@ impl Backend for Mock {
             Some(token) => format!("defer_pageable_migrate gpu {token:x}"),
             None => String::from("defer_pageable_migrate cpu"),
         });
+    }
+    fn defer_pageable_policy(&mut self, request: super::hmm_policy::PolicyRequest) {
+        self.log.push(format!(
+            "defer_pageable_policy {:?} {:#x}",
+            request.op, request.status
+        ));
+    }
+    fn forget_pageable_policy(&mut self, gpu: u8) {
+        self.forgotten_policies.push(gpu);
     }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
         Ok(self.step(
@@ -1592,6 +1603,153 @@ fn a_pageable_migrate_needs_the_mm_pageable_access_and_no_range() {
     mock.taken();
     assert_eq!(
         pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
+}
+
+/// One of the policy ioctls on `file`, its status at `status_at`.
+fn policy_ioctl(
+    file: &mut KernelFile<16, 4>,
+    mock: &mut Mock,
+    env: &Environment,
+    command: u32,
+    block: &mut [u8],
+    status_at: usize,
+) -> u32 {
+    assert_eq!(
+        file.ioctl(env, mock, command, block, false, None, None, false),
+        Ok(0)
+    );
+    ioctl::get32(block, status_at)
+}
+
+/// HMM H4f-3: the six policy ioctls over memory no VA range covers are `UVM_API_RANGE_TYPE_CDMM` with pageable access
+/// and the VA space's mm ([OGKM 615] `uvm_policy.c:60-104`), else `NV_ERR_INVALID_ADDRESS` as before; the processor
+/// checks run here, and their answer goes to the kernel side with the change, which finishes the call after the VMA
+/// check (`NV_OK` here until then).
+#[test]
+fn a_pageable_policy_ioctl_goes_to_the_kernel_side_with_its_processor_checks() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    const SPAN: u64 = 0x5500_0000_0000;
+    let mut preferred = [0u8; 0x28];
+    put64(&mut preferred, 0, SPAN);
+    put64(&mut preferred, 8, 0x20_0000);
+    preferred[16..32].copy_from_slice(&CPU_UUID);
+    put32(&mut preferred, 32, 1);
+    let mut accessed = [0u8; 0x28];
+    put64(&mut accessed, 0, SPAN);
+    put64(&mut accessed, 8, 0x20_0000);
+    accessed[16..32].copy_from_slice(&CPU_UUID);
+    let mut span = [0u8; 0x18];
+    put64(&mut span, 0, SPAN);
+    put64(&mut span, 8, 0x20_0000);
+    let set = ioctl::UVM_SET_PREFERRED_LOCATION;
+    // no mm bound yet
+    assert_eq!(
+        policy_ioctl(&mut target, &mut mock, &MM_ENV, set, &mut preferred, 0x24),
+        status::INVALID_ADDRESS.0
+    );
+    bind_mm(&mut target, &mut mock);
+    // without pageable access (the 580 environment)
+    assert_eq!(
+        policy_ioctl(&mut target, &mut mock, &ENV, set, &mut preferred, 0x24),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
+    assert_eq!(
+        policy_ioctl(&mut target, &mut mock, &MM_ENV, set, &mut preferred, 0x24),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        ["defer_pageable_policy PreferredLocation { location: Some(Cpu), nid: 1 } 0x0"]
+    );
+    // a CPU node below -1: the kernel side gives NV_ERR_INVALID_ARGUMENT once the VMAs are checked
+    put32(&mut preferred, 32, -2i32 as u32);
+    assert_eq!(
+        policy_ioctl(&mut target, &mut mock, &MM_ENV, set, &mut preferred, 0x24),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        ["defer_pageable_policy PreferredLocation { location: None, nid: -1 } 0x1f"]
+    );
+    // a GPU the VA space does not have: NV_ERR_INVALID_DEVICE, the same way
+    preferred[16..32].copy_from_slice(&UUID_A);
+    assert_eq!(
+        policy_ioctl(&mut target, &mut mock, &MM_ENV, set, &mut preferred, 0x24),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        ["defer_pageable_policy PreferredLocation { location: None, nid: -1 } 0x26"]
+    );
+    register_gpu_a(&mut target, &mut mock);
+    assert_eq!(
+        policy_ioctl(&mut target, &mut mock, &MM_ENV, set, &mut preferred, 0x24),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        ["defer_pageable_policy PreferredLocation { location: Some(Gpu(0)), nid: -1 } 0x0"]
+    );
+    let unset = ioctl::UVM_UNSET_PREFERRED_LOCATION;
+    assert_eq!(
+        policy_ioctl(&mut target, &mut mock, &MM_ENV, unset, &mut span, 0x10),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        ["defer_pageable_policy PreferredLocation { location: None, nid: -1 } 0x0"]
+    );
+    accessed[16..32].copy_from_slice(&UUID_A);
+    for (command, set) in [
+        (ioctl::UVM_SET_ACCESSED_BY, true),
+        (ioctl::UVM_UNSET_ACCESSED_BY, false),
+    ] {
+        assert_eq!(
+            policy_ioctl(
+                &mut target,
+                &mut mock,
+                &MM_ENV,
+                command,
+                &mut accessed,
+                0x20
+            ),
+            0
+        );
+        assert_eq!(
+            mock.taken(),
+            [format!(
+                "defer_pageable_policy AccessedBy {{ processor: Gpu(0), set: {set} }} 0x0"
+            )]
+        );
+    }
+    for command in [
+        ioctl::UVM_ENABLE_READ_DUPLICATION,
+        ioctl::UVM_DISABLE_READ_DUPLICATION,
+    ] {
+        assert_eq!(
+            policy_ioctl(&mut target, &mut mock, &MM_ENV, command, &mut span, 0x10),
+            0
+        );
+        assert_eq!(mock.taken(), ["defer_pageable_policy ReadDuplication 0x0"]);
+    }
+    // a misaligned span is refused here, as before
+    put64(&mut span, 0, SPAN + 1);
+    assert_eq!(
+        policy_ioctl(&mut target, &mut mock, &MM_ENV, unset, &mut span, 0x10),
+        status::INVALID_ADDRESS.0
+    );
+    // the mm released: no HMM any more
+    put64(&mut span, 0, SPAN);
+    target.mm_shutdown(&mut mock).unwrap();
+    mock.taken();
+    assert_eq!(
+        policy_ioctl(&mut target, &mut mock, &MM_ENV, unset, &mut span, 0x10),
         status::INVALID_ADDRESS.0
     );
     assert!(mock.taken().is_empty());
@@ -9337,6 +9495,8 @@ mod policy_tests {
             ),
             0
         );
+        // pageable memory's policy, which the kernel side keeps, forgets it too
+        assert_eq!(mock.forgotten_policies, [0]);
 
         let managed: Vec<(u64, ManagedPolicy)> = file
             .va_space()

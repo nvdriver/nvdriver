@@ -25,6 +25,9 @@ bool nv_rs_uvm_vma_is_managed(struct vm_area_struct *vma);
 void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end);
 void nv_rs_uvm_hmm_vma_unmapped(u64 cookie, u64 start, u64 end);
 bool nv_rs_uvm_hmm_cpu_fault_retire(void *block, u64 address);
+/* HMM H4f-3 (uvm_node.c): the CPU mapping of [start, last] went, and the policy there of the file whose handle is
+ * cookie goes too; for the policy notifier (hmm_adapter.c), which may not sleep. */
+void nv_rs_uvm_hmm_policy_unmapped(u64 cookie, u64 start, u64 last);
 /* Rust-called UVM/HMM lifecycle and budget callbacks (uvm_node.rs, ga10x.rs). */
 void nv_rs_uvm_fault_poll_r620_abandon(void);
 u64 nv_rs_uvm_eager_budget_bytes(void);
@@ -33,5 +36,6 @@ void nv_rs_uvm_hmm_tree_lost(u32 gpu_id, u64 va_space);
 void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id);
 void nv_rs_uvm_hmm_tree_held(u32 gpu_id, u64 va_space);
 bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end);
+void nv_rs_uvm_hmm_policy_unregister(const void *file, u32 minor);
 void nv_rs_uvm_gpu_unpublished(u32 gpu_id);
 #endif

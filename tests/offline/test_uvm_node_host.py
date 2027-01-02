@@ -81,6 +81,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define min(a, b) ((a) < (b) ? (a) : (b))
         #define max(a, b) ((a) > (b) ? (a) : (b))
         #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+        #define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
         #define container_of(ptr, type, member) \
             ((type *)((char *)(ptr) - offsetof(type, member)))
 
@@ -184,6 +185,16 @@ MOCK_HEADERS: dict[str, str] = {
         static inline void bitmap_zero(unsigned long *dst, unsigned int nbits) {
             memset(dst, 0, BITS_TO_LONGS(nbits) * sizeof(unsigned long));
         }
+        static inline void bitmap_fill(unsigned long *dst, unsigned int nbits) {
+            memset(dst, 0xff, BITS_TO_LONGS(nbits) * sizeof(unsigned long));
+        }
+        static inline bool bitmap_andnot(unsigned long *dst, const unsigned long *a, const unsigned long *b,
+                                         unsigned int nbits) {
+            unsigned long any = 0;
+            for (unsigned int i = 0; i < BITS_TO_LONGS(nbits); i++)
+                any |= dst[i] = a[i] & ~b[i];
+            return any != 0;
+        }
         static inline bool bitmap_empty(const unsigned long *src, unsigned int nbits) {
             unsigned int words = BITS_TO_LONGS(nbits);
             for (unsigned int i = 0; i < words; i++) {
@@ -191,6 +202,11 @@ MOCK_HEADERS: dict[str, str] = {
                     return false;
             }
             return true;
+        }
+
+        static inline void bitmap_clear(unsigned long *map, unsigned int start, unsigned int nbits) {
+            for (unsigned int i = start; i < start + nbits; i++)
+                clear_bit(i, map);
         }
 
         /* ---- Lists ---- */
@@ -773,6 +789,7 @@ MOCK_HEADERS: dict[str, str] = {
 
         void *kzalloc(size_t size, gfp_t gfp);
         void *kvmalloc(size_t size, gfp_t gfp);
+        #define kmalloc_array(n, size, gfp) kzalloc((size_t)(n) * (size), gfp)
         void *kvzalloc(size_t size, gfp_t gfp);
         void kfree(const void *p);
         void kvfree(const void *p);
@@ -2143,6 +2160,21 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void nv_rs_hmm_lock(void) { assert(M.hmm_locked == 0); M.hmm_locked = 1; }
     void nv_rs_hmm_unlock(void) { assert(M.hmm_locked == 1); M.hmm_locked = 0; }
     bool nv_rs_hmm_pfn_writable(u64 hmm_pfn) { return (hmm_pfn & 1ULL) != 0; }
+    bool nv_rs_hmm_pfn_present(u64 hmm_pfn) { return hmm_pfn != 0; }
+    int nv_rs_hmm_range_snapshot(struct nv_rs_hmm_notifier *notifier, u64 start, u64 npages, u64 *pfns,
+                                 unsigned long *seq)
+    {
+        (void)notifier; (void)start;
+        memset(pfns, 0, npages * sizeof(*pfns));
+        *seq = M.hmm_fault_seq;
+        return 0;
+    }
+    int nv_rs_hmm_policy_notifier_insert(struct mm_struct *mm, u64 start, u64 length, u64 cookie,
+                                         struct nv_rs_hmm_notifier **out)
+    {
+        (void)mm; (void)start; (void)length; (void)cookie; (void)out;
+        return -ENOMEM;
+    }
     void nv_rs_hmm_pfn_get(u64 hmm_pfn) { (void)hmm_pfn; M.hmm_pfn_get_calls++; }
     void nv_rs_hmm_pfn_put(u64 hmm_pfn)
     {
@@ -2297,8 +2329,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address;
     }
     u32 nv_rs_uvm_hmm_migrated_map(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address, u64 vid,
-                                   bool writable, struct nv_rs_hmm_pte_slot *slot)
+                                   bool video, bool writable, struct nv_rs_hmm_pte_slot *slot)
     {
+        (void)video;
         (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address; (void)vid; (void)writable; (void)slot;
         return 0;
     }
@@ -2308,6 +2341,50 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return 0;
     }
     bool nv_rs_uvm_hmm_migrate_target(void *file, u32 *gpu_id, u64 *va_space, u64 *tree_gen)
+    {
+        (void)file; (void)gpu_id; (void)va_space; (void)tree_gen;
+        return false;
+    }
+
+    /* The policy of pageable memory: the file has none */
+    struct nv_rs_uvm_hmm_policy_call;
+    bool nv_rs_uvm_hmm_policy_take(void *file, struct nv_rs_uvm_hmm_policy_call *call)
+    {
+        (void)file; (void)call;
+        return false;
+    }
+    size_t nv_rs_uvm_hmm_policy_size(void) { return 64; }
+    u32 nv_rs_uvm_hmm_policy_apply(void *table, const struct nv_rs_uvm_hmm_policy_call *call, u64 start, u64 length)
+    {
+        (void)table; (void)call; (void)start; (void)length;
+        return 0;
+    }
+    void nv_rs_uvm_hmm_policy_clear(void *table, u64 start, u64 last) { (void)table; (void)start; (void)last; }
+    void nv_rs_uvm_hmm_policy_forget(void *table, u32 minor) { (void)table; (void)minor; }
+    bool nv_rs_uvm_hmm_policy_cpu(const void *table, u32 gpu_id, u64 address, bool cpu_resident)
+    {
+        (void)table; (void)gpu_id; (void)address; (void)cpu_resident;
+        return false;
+    }
+    size_t nv_rs_uvm_hmm_policy_changes(const void *table, u64 base, u64 length, u32 processor, int nid,
+                                        u64 (*out)[2], size_t cap)
+    {
+        (void)table; (void)base; (void)length; (void)processor; (void)nid; (void)out; (void)cap;
+        return 0;
+    }
+    u32 nv_rs_uvm_hmm_policy_gpu(u32 processor) { (void)processor; return 0; }
+    size_t nv_rs_uvm_hmm_policy_old_accessed(const void *table, u64 base, u64 length, u32 processor, int nid,
+                                             u64 (*out)[3], size_t cap)
+    {
+        (void)table; (void)base; (void)length; (void)processor; (void)nid; (void)out; (void)cap;
+        return 0;
+    }
+    size_t nv_rs_uvm_hmm_policy_accessed(const void *table, u64 base, u64 length, u64 (*out)[3], size_t cap)
+    {
+        (void)table; (void)base; (void)length; (void)out; (void)cap;
+        return 0;
+    }
+    bool nv_rs_uvm_hmm_policy_target(void *file, u32 gpu_id, u64 *va_space, u64 *tree_gen)
     {
         (void)file; (void)gpu_id; (void)va_space; (void)tree_gen;
         return false;
