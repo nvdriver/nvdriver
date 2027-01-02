@@ -2737,12 +2737,64 @@ pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
 /// Offset of the Power Policy Table, and offset, size and number of its rows.
 fn pwr_policy_rows(vb: &Vbios<'_>) -> Option<(usize, usize, usize, usize)> {
     let t = vb.table(0x2c)?;
-    let (hs, es, n) = (
-        usize::from(vb.b(t + 1)?),
-        usize::from(vb.b(t + 2)?),
-        usize::from(vb.b(t + 3)?),
-    );
-    (hs > 0x0a && es >= 14 && n <= 32).then_some((t, t + hs, es, n))
+    pwr_policy_rows_from(vb.rom, t)
+}
+
+/// [`pwr_policy_tgp_limits`] over a table located at `t` in an in-memory image, for
+/// callers that decode a raw ROM slice (such as the GP102 Boost 3.0 VBIOS table reader).
+/// The selected row (or the sole entry of a single-entry table with the unused selector
+/// `0xff`) must be the TGP policy (complete class 1: low nibble of `raw_type` plus, on
+/// rows longer than `0x42` bytes, the upper class nibble at offset `0x42`; channel 0,
+/// with bit 4 clear so limits are mW), matching `pwr_policy_class` and
+/// `prom_pwr_policy_built`; the captured stock row is type `0x21`, and `0x01` is the
+/// serializer's synthetic row.
+pub fn pwr_policy_tgp_limits_at(rom: &[u8], t: usize) -> Option<(u32, u32, u32)> {
+    let (t_rows, first, es, n) = pwr_policy_rows_from(rom, t)?;
+    let tgp_idx = usize::from(*rom.get(t_rows.checked_add(0x0a)?)?);
+    let idx = if tgp_idx < n {
+        tgp_idx
+    } else if n == 1 && tgp_idx == 0xff {
+        0
+    } else {
+        return None;
+    };
+    let row = first.checked_add(idx.checked_mul(es)?)?;
+    // The row must be the Total GPU policy: complete class 1 (low nibble, plus
+    // the upper class nibble at +0x42 on extended rows), channel 0.
+    let ty = *rom.get(row)?;
+    let chan = *rom.get(row.checked_add(1)?)?;
+    let upper_class = if es > 0x42 {
+        *rom.get(row.checked_add(0x42)?)? & 0x0f
+    } else {
+        0
+    };
+    if ty & 0x10 != 0 || (pwr_policy_class(ty) | (upper_class << 4)) != 1 || chan != 0 {
+        return None;
+    }
+    validate_tgp_limits((
+        crate::le::get::u32(rom, row.checked_add(2)?)?,
+        crate::le::get::u32(rom, row.checked_add(6)?)?,
+        crate::le::get::u32(rom, row.checked_add(10)?)?,
+    ))
+}
+
+/// Minimum Power Policy Table 3.x header size (`_nv013040rm` refuses shorter headers).
+pub(crate) const PWR_POLICY_V3_MIN_HEADER: usize = 0x1e;
+
+/// [`pwr_policy_rows`] over a raw ROM image.
+fn pwr_policy_rows_from(rom: &[u8], t: usize) -> Option<(usize, usize, usize, usize)> {
+    let b = |offset: usize| rom.get(t.checked_add(offset)?).copied();
+    // Only Power Policy Table 3.0 is decoded here; the version byte selects
+    // the header layout, so reject unsupported versions before reading the
+    // version-specific selector and TGP limit fields (matching NVML).
+    if b(0)? != 0x30 {
+        return None;
+    }
+    let (hs, es, n) = (usize::from(b(1)?), usize::from(b(2)?), usize::from(b(3)?));
+    let first = t.checked_add(hs)?;
+    let end = first.checked_add(es.checked_mul(n)?)?;
+    (hs >= PWR_POLICY_V3_MIN_HEADER && es >= 14 && n <= 32 && end <= rom.len())
+        .then_some((t, first, es, n))
 }
 
 /// The limit in mW of one power channel. 0: no limit.
@@ -3400,7 +3452,7 @@ fn pwr_policy_violation_refs(
 /// class nibble is zero, which holds for every GV100 image in the corpus. Class 0x0a also
 /// maps raw bit 5 to object state at +0x348 (serialized at policy payload +0xc8) and bit 7
 /// to +0x368.
-fn pwr_policy_class(raw_type: u8) -> u8 {
+pub(crate) fn pwr_policy_class(raw_type: u8) -> u8 {
     raw_type & 0x0f
 }
 

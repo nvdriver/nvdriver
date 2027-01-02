@@ -2652,6 +2652,8 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
     rom[t + 3] = 4; // 4 policy entries
     rom[t + 0x0a] = 2; // tgpPolicyIdx = 2 (stock V100-PCIE-32GB)
     let p2 = t + hs + 2 * es;
+    rom[p2] = 0x21;
+    rom[p2 + 1] = 0;
     rom[p2 + 2..p2 + 6].copy_from_slice(&100_000u32.to_le_bytes());
     rom[p2 + 6..p2 + 10].copy_from_slice(&250_000u32.to_le_bytes());
     rom[p2 + 10..p2 + 14].copy_from_slice(&250_000u32.to_le_bytes());
@@ -2669,9 +2671,245 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
 
     // Inverted bounds (min > rated) return None.
     rom[t + 0x0a] = 2;
+    rom[p2] = 0x21;
+    rom[p2 + 1] = 0;
     rom[p2 + 2..p2 + 6].copy_from_slice(&300_000u32.to_le_bytes());
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);
+
+    // Restore valid bounds so the raw row type is the only rejection cause, and keep a
+    // type 0x21 positive control with the same limits.
+    rom[p2 + 2..p2 + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[p2] = 0x21;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    // A class-1 row with the mA unit bit set (0x31) is not a mW TGP envelope.
+    rom[p2] = 0x31;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    // The Boost 3.0 config reader requires the selected row to be the Total GPU policy
+    // (class 1, channel 0).
+    rom[p2] = 0x03;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    rom[p2] = 0x21;
+    rom[p2 + 1] = 1;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    // Raw type 0x01 is also a class-1 Total GPU policy row (the serializer's
+    // synthetic example); channel 0 is still required.
+    rom[p2] = 0x01;
+    rom[p2 + 1] = 0;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    rom[p2 + 1] = 1;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    rom[p2] = 0x21;
+    rom[p2 + 1] = 0;
+
+    // A single-entry table accepts the unused selector 0xff only when entry 0 is the
+    // Total GPU policy; a multi-entry table still rejects one.
+    rom[t + 3] = 1;
+    rom[t + 0x0a] = 0xff;
+    let p0 = t + hs;
+    rom[p0] = 0x21;
+    rom[p0 + 1] = 0;
+    rom[p0 + 2..p0 + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[p0 + 6..p0 + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[p0 + 10..p0 + 14].copy_from_slice(&250_000u32.to_le_bytes());
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    // A single non-TGP entry (type 0x03) must not be accepted as the TGP envelope.
+    rom[p0] = 0x03;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    // The single-entry fallback accepts both class-1 raw types on channel 0.
+    rom[p0] = 0x01;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    // A nonzero channel and selector 1 are rejected on the fallback path too.
+    rom[p0 + 1] = 1;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    rom[p0 + 1] = 0;
+    rom[t + 0x0a] = 1;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    // An out-of-range raw table offset is rejected without overflow.
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, usize::MAX), None);
+    rom[p0] = 0x21;
+    rom[t + 3] = 4;
+    rom[t + 0x0a] = 2;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    assert_eq!(
+        pwr_policy_tgp_limits(&Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap()),
+        Some((100_000, 250_000, 250_000))
+    );
+}
+
+#[test]
+fn pwr_policy_tgp_limits_checks_upper_class_nibble_on_extended_rows() {
+    let mut rom = vec![0u8; 0x800];
+    rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+    rom[12..18].copy_from_slice(&[0x50, 2, 0x70, 0, 0x40, 0]);
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x100u32.to_le_bytes());
+    let t = 0x100usize;
+    let hs = 0x20usize;
+    let es = 0x43usize;
+    rom[t..t + 4].copy_from_slice(&[0x30, hs as u8, es as u8, 2]);
+    rom[t + 0x0a] = 1;
+    let row = t + hs + es;
+    rom[row] = 0x21;
+    rom[row + 1] = 0;
+    rom[row + 2..row + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[row + 6..row + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[row + 10..row + 14].copy_from_slice(&250_000u32.to_le_bytes());
+
+    // A genuine class-1 row has a clear upper class nibble at +0x42; high bits
+    // of that byte are not part of the class nibble.
+    rom[row + 0x42] = 0;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    rom[row + 0x42] = 0xf0;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    // A nonzero upper class nibble makes class 0x11, not class 1.
+    for upper in [0x01u8, 0x11, 0xff] {
+        rom[row + 0x42] = upper;
+        assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None, "{upper:#04x}");
+    }
+    // The serializer's synthetic raw type 0x01 is held to the same rule.
+    rom[row] = 0x01;
+    rom[row + 0x42] = 0;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    rom[row + 0x42] = 0x01;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+}
+
+#[test]
+fn pwr_policy_rejects_declared_rows_past_the_rom_image() {
+    let mut rom = vec![0u8; 0x400];
+    rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+    rom[12..18].copy_from_slice(&[0x50, 2, 0x70, 0, 0x40, 0]);
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x100u32.to_le_bytes());
+    let t = 0x100usize;
+    let hs = 0x20usize;
+    let es = 42usize;
+    rom[t..t + 4].copy_from_slice(&[0x30, hs as u8, es as u8, 4]);
+    rom[t + 0x0a] = 2;
+    let p2 = t + hs + 2 * es;
+    rom[p2..p2 + 2].copy_from_slice(&[0x21, 0]);
+    rom[p2 + 2..p2 + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[p2 + 6..p2 + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[p2 + 10..p2 + 14].copy_from_slice(&250_000u32.to_le_bytes());
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        pwr_policy_tgp_limits(&vb),
+        Some((100_000, 250_000, 250_000))
+    );
+    // The selected row is intact, but the declared fourth row extends past the image.
+    let truncated = &rom[..p2 + 14];
+    assert_eq!(pwr_policy_tgp_limits_at(truncated, t), None);
+    let vb = Vbios::new(truncated, 0, truncated.len() as u32, 0).unwrap();
+    assert_eq!(pwr_policy_tgp_limits(&vb), None);
+    assert_eq!(pwr_policy_input_limits(&vb), PwrInputLimits::default());
+    // A declared header that itself extends past the image is rejected too.
+    assert_eq!(pwr_policy_tgp_limits_at(&rom[..t + hs - 1], t), None);
+}
+
+#[test]
+fn pwr_policy_rejects_unsupported_table_versions() {
+    let mut rom = vec![0u8; 0x400];
+    rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+    rom[12..18].copy_from_slice(&[0x50, 2, 0x70, 0, 0x40, 0]);
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x100u32.to_le_bytes());
+    let t = 0x100usize;
+    let hs = 0x20usize;
+    let es = 42usize;
+    rom[t..t + 4].copy_from_slice(&[0x30, hs as u8, es as u8, 2]);
+    rom[t + 0x0a] = 0;
+    let row = t + hs;
+    rom[row] = 0x21;
+    rom[row + 1] = 0;
+    rom[row + 2..row + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[row + 6..row + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[row + 10..row + 14].copy_from_slice(&250_000u32.to_le_bytes());
+    // Class-4 row: channel 3, rated 66 W. Valid input limits must be rejected with the table.
+    let input_row = row + es;
+    rom[input_row..input_row + 14]
+        .copy_from_slice(&[4, 3, 1, 0, 0, 0, 0xd0, 1, 1, 0, 0xd0, 1, 1, 0]);
+    let input_limits = [
+        PwrInputLimit {
+            channel: 3,
+            limit_mw: 66_000,
+            sampled: false,
+        },
+        PwrInputLimit::default(),
+        PwrInputLimit::default(),
+        PwrInputLimit::default(),
+    ];
+
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(pwr_policy_input_limits(&vb), input_limits);
+    for unsupported in [0x00, 0x20, 0x31, 0xff] {
+        rom[t] = unsupported;
+        assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None, "{unsupported:#x}");
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        assert_eq!(pwr_policy_tgp_limits(&vb), None, "{unsupported:#x}");
+        assert_eq!(
+            pwr_policy_input_limits(&vb),
+            PwrInputLimits::default(),
+            "{unsupported:#x}"
+        );
+    }
+    rom[t] = 0x30;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    // A 3.x header below 0x1e bytes is refused (matching NVML's `_nv013040rm` check).
+    rom[t + 1] = 0x1d;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(pwr_policy_tgp_limits(&vb), None);
+    assert_eq!(pwr_policy_input_limits(&vb), PwrInputLimits::default());
+    // 0x1e is the minimum accepted header with the first row immediately after it.
+    rom[t + 1] = 0x1e;
+    let row = t + 0x1e;
+    rom[row] = 0x21;
+    rom[row + 1] = 0;
+    rom[row + 2..row + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[row + 6..row + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[row + 10..row + 14].copy_from_slice(&250_000u32.to_le_bytes());
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    let input_row = row + es;
+    rom[input_row..input_row + 14]
+        .copy_from_slice(&[4, 3, 1, 0, 0, 0, 0xd0, 1, 1, 0, 0xd0, 1, 1, 0]);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(pwr_policy_input_limits(&vb), input_limits);
 }
 
 #[test]
@@ -2734,8 +2972,10 @@ fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
     ] {
         assert_eq!(parse(&[bad, input0]), [(3, 66_000)], "{bad:?}");
     }
-    // No table, and a table that ends after its first row.
+    // No table, and a table whose declared rows fit (including one ending after its
+    // first populated row) parses the populated rows.
     let mut rom = rom_with_p(0x80);
+    rom.resize(0x600, 0);
     let limits =
         |rom: &[u8]| pwr_policy_input_limits(&Vbios::new(rom, 0, rom.len() as u32, 0).unwrap());
     assert_eq!(limits(&rom), PwrInputLimits::default());
@@ -2753,6 +2993,16 @@ fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
         };
         assert_eq!(limits(&rom)[..2], [first, Default::default()], "{es}");
     }
+    // Declared rows extending past the ROM image are rejected as truncated. Keep the
+    // populated first row active by using a stride that does not read its byte 16 flag.
+    rom[0x3c2] = 14;
+    let first = PwrInputLimit {
+        channel: 3,
+        limit_mw: 66_000,
+        sampled: false,
+    };
+    assert_eq!(limits(&rom)[..2], [first, Default::default()]);
+    assert_eq!(limits(&rom[..0x400]), PwrInputLimits::default());
 }
 
 /// The poll mask of these eleven channels is 0xff: channel 10 always reads 0, and there is no channel 12.
