@@ -3,10 +3,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from make_fixture import stage_make_inputs  # noqa: E402
 
 
 class LlvmToolsTests(unittest.TestCase):
@@ -14,12 +17,10 @@ class LlvmToolsTests(unittest.TestCase):
         names = ("ld.lld", "llvm-ar", "llvm-nm", "llvm-objcopy")
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp)
-            (tree / "tools").mkdir()
-            shutil.copyfile(ROOT / "tools/timer-timeout-build-product.py",
-                            tree / "tools/timer-timeout-build-product.py")
+            stage_make_inputs(tree)
             makefile = tree / "Makefile"
             makefile.write_text(
-                f"ROOT := {tree}\ninclude {ROOT}/utils.mk\n"
+                f"ROOT := {tree}\ninclude $(ROOT)/utils.mk\n"
                 ".PHONY: tools\ntools:\n\t@printf '%s\\n' \"$(LD)\" \"$(AR)\" \"$(NM)\" \"$(OBJCOPY)\"\n"
             )
             for mode in (str(tree) + "/", "-fixture"):

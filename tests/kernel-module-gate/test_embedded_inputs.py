@@ -1,12 +1,15 @@
 """Check Make's dependencies on data embedded in production Rust crates."""
 import os
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from make_fixture import stage_make_inputs  # noqa: E402
+
 SUBPROCESS_TIMEOUT = 60
 
 
@@ -14,10 +17,7 @@ class EmbeddedInputTests(unittest.TestCase):
     def test_editing_a_binary_rebuilds_core(self):
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp)
-            for name in ("utils.mk", "src/nvidia/Makefile", "tools/timer-timeout-build-product.py"):
-                dest = tree / name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / name, dest)
+            stage_make_inputs(tree, "src/nvidia/Makefile")
             driver = tree / "src/nvidia"
             for name in ("src/lib.rs", "kernel/lib.rs", "src/compute/native_hello_sm70.bin",
                          "../common/abi/src/lib.rs"):

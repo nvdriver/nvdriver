@@ -11,6 +11,9 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from make_fixture import stage_make_inputs  # noqa: E402
+
 SUBPROCESS_TIMEOUT = 30
 
 
@@ -171,9 +174,7 @@ class GuestModuleBuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             scratch = Path(work)
             checkout, script, _, external_target = self._setup_checkout(scratch)
-            shutil.copyfile(ROOT / "utils.mk", checkout / "utils.mk")
-            shutil.copyfile(ROOT / "tools/timer-timeout-build-product.py",
-                            checkout / "tools/timer-timeout-build-product.py")
+            stage_make_inputs(checkout)
             kernel = checkout / " kernel $headers"
             kernel.mkdir()
             (kernel / ".config").write_text(
