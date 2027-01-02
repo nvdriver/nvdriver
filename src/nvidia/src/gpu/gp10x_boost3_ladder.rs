@@ -111,6 +111,9 @@ const fn is_safe_baseline(
         || point.clocks.xbar_khz >= rated.clocks.xbar_khz
         || point.clocks.sys_khz >= rated.clocks.sys_khz;
     validate_operating_point(point)
+        && validate_operating_point(expected_baseline)
+        && !slaves_exceed_gpc(point.clocks)
+        && !slaves_exceed_gpc(expected_baseline.clocks)
         && !above_rated(point, rated)
         && clocks_within_baseline
         && rail_supports(point.rail, expected_baseline.rail)
@@ -370,7 +373,7 @@ where
     if current.is_confirmed()
         && ((current.is_at_baseline()
             && is_safe_baseline(current.upper_bound, expected_baseline, rated))
-            || current.upper_bound == rated)
+            || (current.upper_bound == rated && current.lower_bound == rated))
     {
         return FailClosedOutcome::AlreadyAtRated;
     }
@@ -1052,10 +1055,6 @@ impl Boost3Ladder {
             if stop_admitting {
                 return Ok(());
             }
-            if len >= MAX_LADDER_POINTS {
-                stop_admitting = true;
-                return Ok(());
-            }
             let Ok(vid_uv) = regulator.round_up_uv(pt.voltage_uv) else {
                 stop_admitting = true;
                 return Ok(());
@@ -1083,10 +1082,15 @@ impl Boost3Ladder {
                 // `rated_idx` is already proven covered at `rated_peak.rail.target_uv` by Pass 1;
                 // a strictly higher raw frequency that rounds down to `rated_peak` does not
                 // undervolt `rated_peak`. For emitted boost rungs (`len - 1 > rated_idx`), raise
-                // the stored rung's voltage to cover every raw row that collapsed onto this step.
+                // the stored rung's voltage to cover every raw row that collapsed onto this step
+                // (even when `len == MAX_LADDER_POINTS`).
                 if len - 1 > rated_idx && target_uv > self.points[len - 1].rail.target_uv {
                     self.points[len - 1].rail.target_uv = target_uv;
                 }
+                return Ok(());
+            }
+            if len >= MAX_LADDER_POINTS {
+                stop_admitting = true;
                 return Ok(());
             }
             // FLL scales were validated upfront; if a boost step's slave clock cannot be
@@ -1113,9 +1117,6 @@ impl Boost3Ladder {
             }
             self.points[len] = point;
             len += 1;
-            if len >= MAX_LADDER_POINTS {
-                stop_admitting = true;
-            }
             Ok(())
         })?;
 
@@ -2610,6 +2611,107 @@ mod tests {
         let rung_3214 = ladder.get(idx_3214).unwrap();
         assert_eq!(rung_3214.clocks.gpc_khz, 3_214_000);
         assert_eq!(rung_3214.rail.target_uv, 893_750);
+        // Capacity-boundary final-rung voltage collapse (Astra regression):
+        // Fill all `MAX_LADDER_POINTS` (80) slots via a two-program curve (40 sub-rated rungs in
+        // program 0 + 1 rated anchor + 39 distinct boost rungs in program 1), then follow slot 79
+        // with a higher raw frequency that rounds down to slot 79's exact FLL step at a higher,
+        // still-permitted voltage. Slot 79 MUST absorb the higher voltage rather than keeping the
+        // earlier lower VID!
+        let mut cap_rom = mp_rom.clone();
+        let active_mp = ClockPstates::from_rom(&cap_rom)
+            .unwrap()
+            .state_by_id(0)
+            .unwrap();
+        let gpc_bounds_c = active_mp.clocks[usize::from(GPC_DOMAIN)];
+        let floor_c = gpc_bounds_c
+            .nominal_mhz
+            .max(gpc_bounds_c.min_mhz)
+            .max(MIN_SUBRATED_GPC2_MHZ);
+        let base_step = (u32::from(floor_c) * 16).div_ceil(405).max(41);
+        let p0_last_mhz = (((base_step + 39) * 405) / 16 + 2) as u16;
+        let rated_step = base_step + 40;
+        let rated_cap_mhz = (rated_step * 405) / 16;
+        let last_step = rated_step + 39;
+        let last_mhz = (last_step * 405) / 16;
+        // Adjust program 0 max_mhz to `p0_last_mhz` (< `rated_cap_mhz`) and program 1 max_mhz to 3950.
+        cap_rom[mp0 + 1..mp0 + 3].copy_from_slice(&p0_last_mhz.to_le_bytes());
+        cap_rom[mp1 + 1..mp1 + 3].copy_from_slice(&3950u16.to_le_bytes());
+        let mut cap_status = mp_status.clone();
+        // Program 0 (indices 0..80): rows 0..40 emit 40 distinct sub-rated FLL steps at exact
+        // `expected_uv = 450_000 + i * 10_000` (max 840 mV <= rated 862.5 mV); rows 40..80 clamp
+        // at `p0_last_mhz` plateau with `expected_uv` so VF validation passes and plateau dedup
+        // keeps the lowest voltage for `p0_last_mhz`.
+        for i in 0..usize::from(LUT_POINTS) {
+            let off = 0x110 + i * 0xa0;
+            let mhz = if i < 40 {
+                let step = base_step + (i as u32);
+                (((step * 405) / 16) + 2) as u16
+            } else {
+                p0_last_mhz
+            };
+            let uv = 450_000 + (i as u32) * 10_000;
+            cap_status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            cap_status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
+        }
+        let rated_cap = {
+            let domains_c = ClockDomains::from_rom(&cap_rom).unwrap();
+            let progs_c = ClockPrograms::from_rom(&cap_rom).unwrap();
+            build_ladder_point(
+                &domains_c,
+                &progs_c,
+                &fll_group,
+                rated_cap_mhz,
+                active_mp.clocks[usize::from(XBAR_DOMAIN)],
+                active_mp.clocks[usize::from(SYS_DOMAIN)],
+                862_500,
+                781_250,
+                false,
+            )
+            .unwrap()
+        };
+        // Program 1 (indices 80..160):
+        // - i=0: `rated_cap_mhz` @ 862.5 mV (covers `rated_cap`)
+        // - i=1..=38: 38 distinct boost FLL steps (slots 41..=78)
+        // - i=39 (slot 79, `len == MAX_LADDER_POINTS`): raw `last_mhz + 2` -> `last_mhz` @ 945 mV (950 mV VID)
+        // - i=40: raw `last_mhz + 18` (STILL rounds down to `last_mhz`!) @ 970 mV (975 mV VID <= vrel 1000 mV)
+        // - i=41..80: monotone tail >= `expected_uv`
+        for i in 0..usize::from(LUT_POINTS) {
+            let idx = usize::from(LUT_POINTS) + i;
+            let off = 0x110 + idx * 0xa0;
+            let exp_uv = 450_000 + (i as u32) * 10_000;
+            let (mhz, uv) = if i == 0 {
+                (rated_cap_mhz as u16, 862_500u32)
+            } else if i < 39 {
+                let step = rated_step + (i as u32);
+                let m = (((step * 405) / 16) + 2) as u16;
+                (m, (862_500 + (i as u32) * 2_000).max(exp_uv))
+            } else if i == 39 {
+                ((last_mhz + 2) as u16, 945_000u32.max(exp_uv))
+            } else if i == 40 {
+                ((last_mhz + 18) as u16, 970_000u32.max(exp_uv))
+            } else {
+                let m = (last_mhz + 30 + ((i - 41) as u32) * 8).min(3950) as u16;
+                (m, (980_000 + ((i - 41) as u32) * 10_000).max(exp_uv))
+            };
+            cap_status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            cap_status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
+        }
+        let n_cap = ladder
+            .populate_from_curve(
+                &cap_rom,
+                &fll_group,
+                &cap_status,
+                &test_regulator(),
+                rated_cap,
+                0,
+                1_000_000,
+            )
+            .unwrap();
+        assert_eq!(n_cap, MAX_LADDER_POINTS);
+        assert_eq!(ladder.rated_idx(), MAX_LADDER_POINTS / 2);
+        let last_rung = ladder.get(MAX_LADDER_POINTS - 1).unwrap();
+        assert_eq!(last_rung.clocks.gpc_khz, last_mhz * 1000);
+        assert_eq!(last_rung.rail.target_uv, 975_000);
     }
 
     #[test]
@@ -4203,6 +4305,107 @@ mod tests {
                 }
             );
         }
+        // Malformed restored baseline (`900/1100/1000 MHz`: slave > GPC) MUST be rejected rather
+        // than marked confirmed at baseline, and a cached malformed baseline MUST NOT return
+        // AlreadyAtRated; expected baseline with slave > GPC is rejected identically in both
+        // `select_refreshed_rated_point` and `execute_fail_closed_step_down`.
+        let bad_slave_restored = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 900_000,
+                xbar_khz: 1_100_000,
+                sys_khz: 1_000_000,
+            },
+            rail: baseline.rail,
+        };
+        let mut cur_bad_rst = TrackedOperatingPoint::confirmed(boosted);
+        cur_bad_rst.invalidate_confirmed_bounds();
+        assert_eq!(
+            execute_fail_closed_step_down(
+                &mut (),
+                &mut cur_bad_rst,
+                rated,
+                baseline,
+                |_| false,
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_| Ok(bad_slave_restored),
+            ),
+            FailClosedOutcome::Failed {
+                err: NvStatus::INVALID_LOCK_STATE,
+                clocks_lowered: false,
+            }
+        );
+        assert!(!cur_bad_rst.is_confirmed());
+        let mut cur_cached_bad = TrackedOperatingPoint::baseline(bad_slave_restored);
+        assert_eq!(
+            execute_fail_closed_step_down(
+                &mut (),
+                &mut cur_cached_bad,
+                rated,
+                baseline,
+                |_| false,
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_| Ok(baseline),
+            ),
+            FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+        );
+        assert_eq!(
+            select_refreshed_rated_point(
+                rated,
+                Some(rated),
+                rated.clocks,
+                bad_slave_restored,
+                test_vid_grid_ok,
+            ),
+            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
+        );
+
+        // Post-`set_rated_voltage`-failure transport-dead -> retry when transport recovers:
+        // must NOT return `AlreadyAtRated` (even though `upper_bound.clocks == rated.clocks`)
+        // and must restore P8 baseline.
+        let mut cur_vfail = TrackedOperatingPoint::confirmed(boosted);
+        let mut vfail_dead = false;
+        let out_vfail = execute_fail_closed_step_down(
+            &mut vfail_dead,
+            &mut cur_vfail,
+            rated,
+            baseline,
+            |d| *d,
+            |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
+            |_, _| Ok(()),
+            |d, _| {
+                *d = true;
+                Err(NvStatus(0xffff))
+            },
+            |_| unreachable!("transport dead before restore_baseline"),
+        );
+        assert_eq!(
+            out_vfail,
+            FailClosedOutcome::Failed {
+                err: NvStatus::NOT_SUPPORTED,
+                clocks_lowered: true,
+            }
+        );
+        assert!(!cur_vfail.is_confirmed());
+        let out_vfail_retry = execute_fail_closed_step_down(
+            &mut (),
+            &mut cur_vfail,
+            rated,
+            baseline,
+            |_| false,
+            |_, _| unreachable!("unconfirmed rail lower bound must not step directly to rated"),
+            |_, _| unreachable!("unconfirmed rail lower bound must not run clocks-first FLL"),
+            |_, _| unreachable!(),
+            |_| Ok(baseline),
+        );
+        assert_eq!(
+            out_vfail_retry,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+        );
+        assert_eq!(cur_vfail, TrackedOperatingPoint::baseline(baseline));
 
         // Safe P8 baseline with rail strictly above `expected_baseline.rail` and at or below
         // `rated.rail` (1215 MHz @ 800 mV vs 781.25 mV expected baseline and 843.75 mV rated) is
