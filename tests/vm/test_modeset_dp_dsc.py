@@ -2651,6 +2651,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_keep_live_caps_while_asleep("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
+            source[source.index("struct kms_dp_fit {"):source.index("static bool kms_train_dp_link_locked(")],
             extract_function(source, "static bool kms_train_dp_link_locked("),
             extract_function(source, "static bool kms_dp_prepare_modeset_power_locked("),
             extract_function(source, "static bool kms_train_dp_link_gsp("),
@@ -8410,6 +8411,12 @@ static u32 kms_dp_ctrl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 {train_fn}
 {capped_train_fn}
 
+static bool reject_candidate(void *ctx, u32 bw, u32 lanes) {{
+    assert(bw == 0x0aU && lanes == 4U);
+    *(bool *)ctx = true;
+    return false;
+}}
+
 int main(void) {{
     struct nv_rs_kms_device dev;
     struct nv_rs_kms_dp_sink sink;
@@ -8439,9 +8446,10 @@ int main(void) {{
     /* 2. LINK_STATUS_DISCONNECTED aborts immediately without fallback retry. */
     reset_mock();
     default_reply.st = 0xffffU;
+    default_reply.retry_ms = 10U;
     default_reply.err = NV0073_DP_ERR_LINK_STATUS_DISCONNECTED | NV0073_DP_ERR_CLOCK_RECOVERY;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x1eU, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
-    assert(st == 0xffffU && call_n == 1U);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x1eU, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL, 0x1eU, NULL, NULL);
+    assert(st == 0xffffU && call_n == 1U && msleep_calls == 0U);
 
     /* 3. LTTPR INVALID_PARAMETER | TRAIN_PHY_REPEATER drops to transparent mode (target=0). */
     reset_mock();
@@ -8454,7 +8462,7 @@ int main(void) {{
     replies[0].err = NV0073_DP_ERR_INVALID_PARAMETER | NV0073_DP_ERR_TRAIN_PHY_REPEATER;
     replies[1].st = 0U;
     reply_n = 2U;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err, 0ULL);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err, 0ULL, 0x1eU, NULL, NULL);
     assert(st == 0U && call_n == 2U);
     assert((calls[0].cmd & NV0073_DP_CMD_TRAIN_PHY_REPEATER) != 0U);
     assert(((calls[0].data >> 19) & 0xfU) == 1U);
@@ -8471,7 +8479,7 @@ int main(void) {{
     replies[3].st = 0xffffU; replies[3].err = NV0073_DP_ERR_CLOCK_RECOVERY | (2U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT);
     replies[4].st = 0U;
     reply_n = 5U;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x1eU, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x1eU, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL, 0x1eU, NULL, NULL);
     assert(st == 0U && call_n == 5U);
     assert(calls[0].data == 0x1e04U);
     assert(calls[1].data == 0x1404U);
@@ -8484,7 +8492,7 @@ int main(void) {{
     reset_mock();
     default_reply.st = 0xffffU;
     default_reply.err = NV0073_DP_ERR_CLOCK_RECOVERY | (4U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT);
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x0aU, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x0aU, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL, 0x1eU, NULL, NULL);
     /* 3 passes of (HBR 0x0a -> RBR 0x06) = 6 calls until rbr_fallback_count == 3, then one same-rate retry. */
     assert(st == 0xffffU && call_n == 7U);
     assert(calls[6].data == 0x0604U && (calls[6].cmd & NV0073_DP_CMD_FALLBACK_CONFIG) != 0U);
@@ -8496,7 +8504,7 @@ int main(void) {{
     replies[2].st = 0xffffU; replies[2].err = NV0073_DP_ERR_CHANNEL_EQUALIZATION | (1U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT);
     replies[3].st = 0U;
     reply_n = 4U;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL, 0x1eU, NULL, NULL);
     assert(st == 0U && call_n == 4U);
     assert(calls[0].data == 0x1404U);
     assert(calls[1].data == 0x1402U);
@@ -8507,7 +8515,7 @@ int main(void) {{
     reset_mock();
     default_reply.st = 0xffffU;
     default_reply.err = NV0073_DP_ERR_CHANNEL_EQUALIZATION;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL, 0x1eU, NULL, NULL);
     assert(st == 0xffffU && call_n == 4U);
     assert(calls[0].data == 0x1404U);
     assert(calls[1].data == 0x0a04U);
@@ -8521,14 +8529,14 @@ int main(void) {{
     default_reply.err = NV0073_DP_ERR_CLOCK_RECOVERY;
     st = kms_dp_ctrl_train(&dev, 0x100U,
                            0x83U | NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION,
-                           0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
+                           0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL, 0x1eU, NULL, NULL);
     assert(st == 0xffffU && call_n == 2U && calls[0].data == 0x1404U && calls[1].data == 0x1404U);
 
     reset_mock();
     default_reply.st = 0U;
     default_reply.err = NV0073_DP_ERR_ENABLE_FEC | NV0073_DP_ERR_CHANNEL_EQUALIZATION;
     st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U | NV0073_DP_CMD_ENABLE_FEC_TRUE,
-                           0x06U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
+                           0x06U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL, 0x1eU, NULL, NULL);
     assert(st != 0U);
 
     /* 9. Repeater (N=1) success, then CR failure resets the walk to the sink at the lower rate. */
@@ -8545,7 +8553,7 @@ int main(void) {{
     replies[2].st = 0U; replies[2].err = 0U;
     replies[3].st = 0U; replies[3].err = 0U;
     reply_n = 4U;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err, 0ULL);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err, 0ULL, 0x1eU, NULL, NULL);
     assert(st == 0U && call_n == 4U);
     assert(calls[0].data == 0x81404U);
     assert(calls[1].data == 0x1404U);
@@ -8557,7 +8565,7 @@ int main(void) {{
     reset_mock();
     default_reply.st = 0xffffU;
     default_reply.err = NV0073_DP_ERR_CLOCK_RECOVERY;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err, 0ULL);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err, 0ULL, 0x1eU, NULL, NULL);
     assert(st == 0xffffU && call_n == 10U);
     {{
         u32 i;
@@ -8576,7 +8584,7 @@ int main(void) {{
     replies[1].st = 0U; replies[1].err = 0U;
     replies[2].st = 0U; replies[2].err = 0U;
     reply_n = 3U;
-    st = kms_dp_ctrl_train_capped(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err, 0ULL);
+    st = kms_dp_ctrl_train_capped(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err, 0ULL, 0x1eU, NULL, NULL);
     assert(st != 0U && call_n == 3U);
 
     /* 12. Uncompressed SST starts at the lowest fitting rate (HBR2 x4, ~17.18 Gbps
@@ -8586,7 +8594,7 @@ int main(void) {{
     reset_mock();
     default_reply.st = 0xffffU;
     default_reply.err = NV0073_DP_ERR_CLOCK_RECOVERY;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 17000000000ULL);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 17000000000ULL, 0x1eU, NULL, NULL);
     assert(st == 0xffffU && call_n == 2U);
     assert(calls[0].data == 0x1404U && (calls[0].cmd & NV0073_DP_CMD_FALLBACK_CONFIG) == 0U);
     assert(calls[1].data == 0x1404U && (calls[1].cmd & NV0073_DP_CMD_FALLBACK_CONFIG) != 0U);
@@ -8596,7 +8604,7 @@ int main(void) {{
     replies[0].st = 0xffffU; replies[0].err = NV0073_DP_ERR_CHANNEL_EQUALIZATION | (4U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT);
     replies[1].st = 0U; replies[1].err = 0U;
     reply_n = 2U;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 17000000000ULL);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 17000000000ULL, 0x1eU, NULL, NULL);
     assert(st == 0U && err == 0U && call_n == 2U);
     assert(calls[1].data == 0x1404U && (calls[1].cmd & NV0073_DP_CMD_FALLBACK_CONFIG) != 0U);
     assert(out_data == 0x1404U);
@@ -8606,9 +8614,28 @@ int main(void) {{
     replies[0].st = 0xffffU; replies[0].err = NV0073_DP_ERR_CLOCK_RECOVERY;
     replies[1].st = 0U; replies[1].err = 0U;
     reply_n = 2U;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 8000000000ULL);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 8000000000ULL, 0x1eU, NULL, NULL);
     assert(st == 0U && call_n == 2U);
     assert(calls[1].data == 0x0a04U);
+    reset_mock();
+    replies[0].st = 1U;
+    replies[0].err = NV0073_DP_ERR_CHANNEL_EQUALIZATION;
+    reply_n = 1U;
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x0aU, 4U, &sink, NULL, 0U,
+                           &out_data, &err, 8000000000ULL, 0x1eU, NULL, NULL);
+    assert(st == 0U && call_n == 2U && calls[1].data == 0x1e02U);
+    for (unsigned i = 0; i < 2; i++) {{
+        bool checked = false;
+        reset_mock();
+        replies[0].st = 1U;
+        replies[0].err = NV0073_DP_ERR_CLOCK_RECOVERY;
+        reply_n = 1U;
+        st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U,
+                               &out_data, &err, i ? 8000000000ULL : 0ULL,
+                               0x14U, reject_candidate, &checked);
+        assert(checked && st == 0U && call_n == 2U && calls[1].data == 0x1404U);
+        assert(calls[1].cmd & NV0073_DP_CMD_FALLBACK_CONFIG);
+    }}
     return 0;
 }}
 """

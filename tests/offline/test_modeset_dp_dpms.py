@@ -2501,6 +2501,7 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp14_lower_config("),
             extract_function(source, "static u32 kms_dp_ctrl_train("),
             extract_function(source, "static void kms_dp_fake_train_locked("),
+            source[source.index("struct kms_dp_fit {"):source.index("static bool kms_train_dp_link_locked(")],
             extract_function(source, "static bool kms_train_dp_link_locked("),
             extract_function(source, "static bool kms_dp_prepare_modeset_power_locked("),
             extract_function(source, "static bool kms_train_dp_link_gsp("),

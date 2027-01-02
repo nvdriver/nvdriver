@@ -3618,7 +3618,9 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   transparent-mode fallback, and `lowerConfig` / `CR_DONE_LANE` rate/lane fallback ladder (clamping 1-lane
   wraparound to the sink's max lane count so 2-lane sinks never train at 4 lanes, and validating auto-watermark SST
   and DSC capacity against the trained fallback link). For uncompressed SST the ladder takes only steps that still
-  carry the mode's bitrate. nvdriver keeps one same-rate `DP_CTRL` retry with `FALLBACK_CONFIG` (bit 14) set for
+  carry the mode's bitrate. Manual SST and DSC also precheck watermarks or the DSC plan.
+  When a step fails these checks, nvdriver can try a faster rate on fewer lanes within
+  the effective ceiling. nvdriver keeps one same-rate `DP_CTRL` retry with `FALLBACK_CONFIG` (bit 14) set for
   non-CR/EQ refusals (such as FEC-only errors or generic refusals with `err == 0`), and for CR/EQ refusals once no
   ladder step is left: the next step cannot carry the mode, rates and lanes are exhausted, or the RBR bound is
   reached. Uncompressed SST often starts at the lowest rate that fits, so there this retry can be the only one.

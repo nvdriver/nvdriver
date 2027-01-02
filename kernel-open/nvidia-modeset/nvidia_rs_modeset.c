@@ -8485,14 +8485,15 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 cmd, u32 bw, u32 lanes,
 			     const struct nv_rs_kms_dp_sink *sink,
 			     const u8 *caps, u32 caps_len,
-			     u32 *out_data, u32 *err, u64 req_bps)
+			     u32 *out_data, u32 *err, u64 req_bps,
+			     u32 max_bw, bool (*fits)(void *, u32, u32), void *ctx)
 {
 	u32 target = 0U;
 	u32 st = 0xffffffffU;
 	u32 init_bw = bw, init_lanes = lanes;
 	u32 cur_bw = bw, cur_lanes = lanes;
 	u32 rbr_fallback_count = 0U;
-	u32 outer_iters = 0U;
+	u32 outer_iters = 0U, tried = 0U;
 	bool is_fake_lt = (cmd & NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U;
 	bool did_same_rate_fallback = false;
 	bool sink_trained = false;
@@ -8526,7 +8527,8 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 					     out_data, &last_err, &retry_ms);
 			fec_bad = (try_cmd & NV0073_DP_CMD_ENABLE_FEC_TRUE) != 0U &&
 				  (last_err & NV0073_DP_ERR_ENABLE_FEC) != 0U;
-			if (st == 0U && !fec_bad)
+			if ((last_err & NV0073_DP_ERR_LINK_STATUS_DISCONNECTED) != 0U ||
+			    (st == 0U && !fec_bad))
 				break;
 			/* A completed call that only failed FEC is not an RM retry. */
 			if (st == 0U || retry_ms == 0U || attempt + 1U >= 3U)
@@ -8535,7 +8537,7 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 		}
 		if (err)
 			*err = last_err;
-		if (st == 0U && fec_bad)
+		if (st == 0U && (fec_bad || (last_err & NV0073_DP_ERR_LINK_STATUS_DISCONNECTED)))
 			st = 0xffffffffU;
 		if (st == 0U) {
 			if (!phy || target == 0U) {
@@ -8563,6 +8565,8 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 		    (last_err & (NV0073_DP_ERR_CLOCK_RECOVERY | NV0073_DP_ERR_CHANNEL_EQUALIZATION)) != 0U) {
 			u32 next_bw = cur_bw, next_lanes = cur_lanes;
 			bool fell_back = true;
+
+			tried |= 1U << (cur_bw + cur_lanes / 2U);
 
 			if ((last_err & NV0073_DP_ERR_CLOCK_RECOVERY) != 0U) {
 				if (cur_bw != 0x06U) {
@@ -8594,6 +8598,24 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 					    kms_dp14_lower_config(&next_bw, &next_lanes, init_lanes,
 								  cr_lanes != 0U, req_bps);
 			}
+			if (fell_back && fits && !fits(ctx, next_bw, next_lanes))
+				fell_back = false;
+			/* SD-21: a faster rate on fewer lanes can still carry the mode. */
+			if (!fell_back && cur_bw != 0x06U && max_bw > cur_bw) {
+				for (next_lanes = cur_lanes / 2U; next_lanes; next_lanes /= 2U) {
+					for (next_bw = max_bw; next_bw > cur_bw;
+					     next_bw = kms_dp14_lower_rate(next_bw)) {
+						if (!(tried & (1U << (next_bw + next_lanes / 2U))) &&
+						    kms_dp14_cfg_carries(next_bw, next_lanes, req_bps) &&
+						    (!fits || fits(ctx, next_bw, next_lanes))) {
+							fell_back = true;
+							break;
+						}
+					}
+					if (fell_back)
+						break;
+				}
+			}
 			if (fell_back) {
 				cur_bw = next_bw;
 				cur_lanes = next_lanes;
@@ -8618,7 +8640,7 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 				*err = last_err;
 			fec_bad = (try_cmd & NV0073_DP_CMD_ENABLE_FEC_TRUE) != 0U &&
 				  (last_err & NV0073_DP_ERR_ENABLE_FEC) != 0U;
-			if (st == 0U && fec_bad)
+			if (st == 0U && (fec_bad || (last_err & NV0073_DP_ERR_LINK_STATUS_DISCONNECTED)))
 				st = 0xffffffffU;
 			if (st == 0U && !fec_bad) {
 				if (!phy || target == 0U) {
@@ -8654,7 +8676,38 @@ static void kms_dp_fake_train_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		       NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION;
 
 	(void)kms_dp_ctrl_train(dev, dpy_id, fake_cmd, bw, lanes, sink,
-				caps, caps_len, &fake_data, &fake_err, 0ULL);
+				caps, caps_len, &fake_data, &fake_err, 0ULL, bw, NULL, NULL);
+}
+
+struct kms_dp_fit {
+	const u8 *caps;
+	u32 caps_len;
+	const struct nv_rs_kms_mode_timings *mode;
+	u64 pclk_hz;
+	u32 bpc;
+	const u8 *dpcd;
+	const struct nv_rs_dp_dsc_mode *dsc;
+};
+
+static bool kms_dp_fits(void *ctx, u32 bw, u32 lanes)
+{
+	const struct kms_dp_fit *fit = ctx;
+	u32 tu, wm, hb, vb;
+
+	if (fit->dsc) {
+		struct nv_rs_dp_dsc_mode mode = *fit->dsc;
+		struct nv_rs_dp_dsc_plan plan;
+
+		mode.sink_max_link_bw = (u8)bw;
+		mode.sink_max_lanes = (u8)lanes;
+		return nv_rs_modeset_plan_dp_dsc(fit->caps, fit->caps_len, fit->dpcd,
+						NV_DPCD14_DSC_CAPS_LEN, &mode, &plan) == 0 &&
+		       plan.dsc_enabled && plan.link_bw == bw && plan.lane_count == lanes;
+	}
+	return nv_rs_modeset_calc_dp_sst_watermark(fit->caps, fit->caps_len, bw, lanes,
+						   fit->pclk_hz, fit->mode->hdisplay,
+						   fit->mode->htotal, fit->bpc,
+						   &tu, &wm, &hb, &vb) == 0;
 }
 
 static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -8664,6 +8717,7 @@ static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 				     bool prev_dsc_enabled,
 				     struct nv_rs_dp_dsc_plan *out_plan)
 {
+	struct kms_dp_fit fit = { .mode = mode, .pclk_hz = pclk_hz, .bpc = is_10bpc ? 10U : 8U };
 	u8 caps[NV0073_DP_GET_CAPS_SIZE_620];
 	struct nv_rs_kms_dp_sink sink;
 	struct kms_dp_ceiling ceil;
@@ -8866,9 +8920,13 @@ static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		/* NV0073_DP_CMD_ENABLE_FEC_TRUE causes RM to write Sink DPCD 0x00120 FEC_READY
 		 * before link training; track it immediately so any abort/rejection clears it. */
 		kms_dp_mark_dsc_cleanup(dev, 0U, 0U, dpy_id);
+		fit.caps = caps;
+		fit.caps_len = caps_len;
+		fit.dpcd = dpcd_60;
+		fit.dsc = &dsc_mode;
 		st = kms_dp_ctrl_train(dev, dpy_id, cmd, out_plan->link_bw,
 				       out_plan->lane_count, &sink, caps_ok ? caps : NULL,
-				       caps_len, &trained_data, &err, 0ULL);
+				       caps_len, &trained_data, &err, 0ULL, eff_max_bw, kms_dp_fits, &fit);
 		lt_ok = (st == 0) && ((err & NV0073_DP_ERR_ENABLE_FEC) == 0U);
 
 		/* Verify actual trained link rate & lane count returned in DP_CTRL params.data
@@ -9037,9 +9095,13 @@ rm_sst:
 		if ((dev->dp_manual_enabled || head_live) && attached && !flush_entered)
 			return kms_fail(false, "dpy 0x%x: SOR %u flush mode not entered", dpy_id, sor);
 
+		fit.caps = caps_ok ? caps : NULL;
+		fit.caps_len = caps_len;
+		fit.dsc = NULL;
 		st = kms_dp_ctrl_train(dev, dpy_id, cmd, link_bw, eff_max_lanes, &sink,
 				       caps_ok ? caps : NULL, caps_len,
-				       &trained_data, &dp_err, req_bps);
+				       &trained_data, &dp_err, req_bps, eff_max_bw,
+				       dev->dp_manual_enabled ? kms_dp_fits : NULL, &fit);
 
 		if (st != 0U && flush_entered && head_live)
 			kms_dp_fake_train_locked(dev, dpy_id, eff_max_bw, eff_max_lanes,
