@@ -36,7 +36,7 @@ use super::{
 use nv_rs_abi::NvStatus;
 
 /// True when `current` is above `rated` in any FLL clock domain or in rail voltage.
-pub fn above_rated(current: OperatingPoint, rated: OperatingPoint) -> bool {
+pub const fn above_rated(current: OperatingPoint, rated: OperatingPoint) -> bool {
     current.clocks.gpc_khz > rated.clocks.gpc_khz
         || current.clocks.xbar_khz > rated.clocks.xbar_khz
         || current.clocks.sys_khz > rated.clocks.sys_khz
@@ -51,6 +51,13 @@ const fn strictly_below_clocks(clocks: FllClocks, rated: FllClocks) -> bool {
 
 const fn rail_supports(rail: LogicRail, required: LogicRail) -> bool {
     rail.target_uv >= required.target_uv && rail.minimum_uv >= required.minimum_uv
+}
+
+const fn is_safe_baseline(point: OperatingPoint, rated: OperatingPoint) -> bool {
+    validate_operating_point(point)
+        && !above_rated(point, rated)
+        && (strictly_below_clocks(point.clocks, rated.clocks)
+            || rail_supports(point.rail, rated.rail))
 }
 
 /// The point to assume after a transition from `cur` to `target` failed part-way: per
@@ -272,11 +279,10 @@ where
             clocks_lowered: false,
         };
     }
-    let baseline_still_safe =
-        current.is_at_baseline() && strictly_below_clocks(current.upper_bound.clocks, rated.clocks);
     if current.is_confirmed()
-        && !above_rated(current.upper_bound, rated)
-        && (baseline_still_safe || current.confirmed_rail_supports(rated.rail))
+        && ((current.is_at_baseline() && is_safe_baseline(current.upper_bound, rated))
+            || (!above_rated(current.upper_bound, rated)
+                && current.confirmed_rail_supports(rated.rail)))
     {
         return FailClosedOutcome::AlreadyAtRated;
     }
@@ -339,12 +345,7 @@ where
 
     if !is_transport_failed(ctx) {
         match restore_baseline(ctx) {
-            Ok(baseline)
-                if validate_operating_point(baseline)
-                    && !above_rated(baseline, rated)
-                    && (strictly_below_clocks(baseline.clocks, rated.clocks)
-                        || rail_supports(baseline.rail, rated.rail)) =>
-            {
+            Ok(baseline) if is_safe_baseline(baseline, rated) => {
                 *current = TrackedOperatingPoint::baseline(baseline);
                 return FailClosedOutcome::RestoredToBaseline(first_err);
             }
@@ -376,7 +377,7 @@ impl Default for Boost3Ladder {
     }
 }
 
-fn validate_operating_point(point: OperatingPoint) -> bool {
+const fn validate_operating_point(point: OperatingPoint) -> bool {
     point.clocks.gpc_khz != 0
         && point.clocks.xbar_khz != 0
         && point.clocks.sys_khz != 0
@@ -730,6 +731,14 @@ impl Boost3Ladder {
                 ) else {
                     return Ok(true);
                 };
+                if point.clocks.xbar_khz > rated_peak.clocks.xbar_khz
+                    || point.clocks.sys_khz > rated_peak.clocks.sys_khz
+                    || (len > 0
+                        && (point.clocks.xbar_khz < self.points[len - 1].clocks.xbar_khz
+                            || point.clocks.sys_khz < self.points[len - 1].clocks.sys_khz))
+                {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
                 self.points[len] = point;
                 len += 1;
                 Ok(true)
@@ -801,6 +810,11 @@ impl Boost3Ladder {
                 ) else {
                     return Ok(false);
                 };
+                if point.clocks.xbar_khz < self.points[len - 1].clocks.xbar_khz
+                    || point.clocks.sys_khz < self.points[len - 1].clocks.sys_khz
+                {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
                 self.points[len] = point;
                 len += 1;
                 Ok(len < MAX_LADDER_POINTS)
@@ -1097,8 +1111,11 @@ mod tests {
                 pt.clocks.gpc_khz
             );
             if i > 0 {
-                assert!(pt.clocks.gpc_khz > ladder.get(i - 1).unwrap().clocks.gpc_khz);
-                assert!(pt.rail.target_uv >= ladder.get(i - 1).unwrap().rail.target_uv);
+                let prev = ladder.get(i - 1).unwrap();
+                assert!(pt.clocks.gpc_khz > prev.clocks.gpc_khz);
+                assert!(pt.clocks.xbar_khz >= prev.clocks.xbar_khz);
+                assert!(pt.clocks.sys_khz >= prev.clocks.sys_khz);
+                assert!(pt.rail.target_uv >= prev.rail.target_uv);
             }
         }
         assert_eq!(ladder.cap_index_for_voltage(845_000), rated_idx);
@@ -1197,7 +1214,8 @@ mod tests {
             )
             .unwrap();
         let top_spike = ladder.get(n_spike - 1).unwrap();
-        assert!(top_spike.clocks.gpc_khz < 3_538_000);
+        // Row 42 (3386 + 152 = 3538 MHz) quantizes to 3518 MHz (139 * 405 / 16); must stay strictly below it.
+        assert!(top_spike.clocks.gpc_khz < 3_518_000);
         assert!(top_spike.rail.target_uv <= 950_000);
 
         // Pass 1 monotonic envelope violation: a sub-rated point (row 20 = 1758 MHz) requiring
@@ -1547,6 +1565,65 @@ mod tests {
                 &status,
                 &test_regulator(),
                 off_grid_min,
+                0,
+                950_000,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
+        // Mismatched but individually valid on-grid rated slave clocks MUST fail closed on BOTH
+        // sides of the anchor so stepping down never raises XBAR/SYS and boost steps never regress
+        // slave clocks below rated:
+        // (a) Rated 3164 MHz GPC with low on-grid XBAR 2505 MHz (< preceding sub-rated row's XBAR).
+        let _ = ladder
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                rated_3164,
+                0,
+                950_000,
+            )
+            .unwrap();
+        let mut low_xbar_rated = rated_3164;
+        low_xbar_rated.clocks.xbar_khz = 2_505_000;
+        assert_eq!(
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                low_xbar_rated,
+                0,
+                950_000,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
+        // (b) Rated 2607 MHz GPC with high on-grid XBAR 3670 MHz (> following boost row's XBAR).
+        let _ = ladder
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                rated,
+                0,
+                950_000,
+            )
+            .unwrap();
+        let mut high_xbar_rated = rated;
+        high_xbar_rated.clocks.xbar_khz = 3_670_000; // 145 * 405 / 16 = 3670 MHz (on-grid, <= P0 max 3695)
+        assert_eq!(
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                high_xbar_rated,
                 0,
                 950_000,
             ),
