@@ -6134,14 +6134,6 @@ impl<A: RmAlloc> Table<A> {
         }
         Ok(())
     }
-    #[inline(never)]
-    fn collect_occupied_with_engine(
-        &mut self,
-        engine: &dyn super::channel::Engine,
-        gpu: u32,
-    ) -> Result<usize, NvStatus> {
-        self.collect_occupied_with_pins(gpu, &mut |visit| engine.visit_bar1_pinned_vram(gpu, visit))
-    }
 
     /// Why `obj` in `slot` stays in video memory; `None`: it can move. `spans`: the extents of all users of video memory
     /// that overlap in no other way than being equal. `exclude` sees the object with each piece of its memory.

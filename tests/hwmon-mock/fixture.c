@@ -2137,7 +2137,8 @@ static void test_gv100_worker_power(void)
     CHECK(nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_power, hwmon_power_input, 0) == 0444 &&
           nv_rs_hwmon_is_visible(slot_of(&tesla.dev), hwmon_power, hwmon_power_input, 0) == 0444 &&
           nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_power, hwmon_power_average, 0) == 0444 &&
-          nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_power, hwmon_power_cap, 0) == 0444,
+          nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_power, hwmon_power_cap, 0) == 0444 &&
+          nv_rs_hwmon_write(&quadro.dev, hwmon_power, hwmon_power_cap, 0, 200000000L) == -EOPNOTSUPP,
           "migrated power attributes are read-only from registration");
     CHECK(nv_rs_hwmon_is_visible(slot_of(&sxm.dev), hwmon_power, hwmon_power_input, 0) == 0 &&
           nv_rs_hwmon_is_visible(slot_of(&custom.dev), hwmon_power, hwmon_power_input, 0) == 0 &&
@@ -3102,6 +3103,16 @@ static void test_power_cap_write_and_llm_health(void)
               strstr(buf, "dv_mv=154") != NULL &&
               strstr(buf, "inst_mw=210000") != NULL,
           "power_rails prints dv_mv and inst_mw when both are valid");
+    /* Cached power_rails read inside the poll window must omit inst_mw so cached RUSD
+     * instantaneous power is never served past its 2000 ms producer source-age bound. */
+    {
+        int calls_before = mock_deep_calls;
+        CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
+                  mock_deep_calls == calls_before &&
+                  strstr(buf, "dv_mv=154") != NULL &&
+                  strstr(buf, "inst_mw=") == NULL,
+              "cached power_rails serves rails without re-serving cached inst_mw");
+    }
 
     /* Passive mode (hwmon_poll_ms=0) must never issue live deep-telemetry RPCs. */
     {
@@ -3194,11 +3205,23 @@ static void test_power_cap_write_and_llm_health(void)
                                      NV_RS_DEEP_VALID_TPC | NV_RS_DEEP_VALID_VIDEO_CLK;
     mock_deep_telemetry.tpc_count = 35;
     mock_deep_telemetry.sm_count = 70;
+    mock_deep_telemetry.cores_per_sm = 128;
     mock_deep_telemetry.video_clock_mhz = 1650;
     CHECK(die_info_show(&mock_dev, &dev_attr_die_info, buf) > 0 &&
               strstr(buf, "phys_gpc_mask=0x3f gpcs=6 tpcs=35 sms=70 cuda_cores=8960 rops=96 ") != NULL &&
               strstr(buf, "l2_kib=49152 bus_bits=256 ram_type=20 ram_vendor=1 video_mhz=1650\n") != NULL,
           "die_info prints all valid die groups and video_mhz");
+    mock_deep_telemetry.tpc_count = 20;
+    mock_deep_telemetry.sm_count = 40;
+    mock_deep_telemetry.cores_per_sm = 64;
+    CHECK(die_info_show(&mock_dev, &dev_attr_die_info, buf) > 0 &&
+              strstr(buf, "tpcs=20 sms=40 cuda_cores=2560 ") != NULL,
+          "die_info uses 64 cores/SM on Turing instead of hardcoded 128");
+    mock_deep_telemetry.cores_per_sm = 0;
+    CHECK(die_info_show(&mock_dev, &dev_attr_die_info, buf) > 0 &&
+              strstr(buf, "tpcs=20 sms=40 rops=96 ") != NULL &&
+              strstr(buf, "cuda_cores=") == NULL,
+          "die_info omits cuda_cores when cores_per_sm is unknown");
     mock_deep_telemetry_rc = -ENODEV;
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }

@@ -4399,16 +4399,20 @@ pub(crate) fn resume_perf_boosts(g: &mut Ga10xGpu) {
     }
 }
 
-/// Returns `true` iff no mirrored Device currently holds an active or bypassed
-/// `0x0080_1909` CUDA limit reference and no active GPU holds pending teardown
-/// CUDA-limit disable debt, so toggling `disable_cuda_p2` cannot unbalance
-/// refcount accounting or defer firmware cleanup. Caller must hold `nv_rs_rmapi_node_lock`.
+/// Returns `true` iff no mirrored Device currently holds an active, bypassed,
+/// in-flight, or desynced `0x0080_1909` CUDA limit reference and no active GPU holds
+/// pending teardown CUDA-limit disable debt, so toggling `disable_cuda_p2` cannot
+/// unbalance refcount accounting or defer firmware cleanup. Caller must hold
+/// `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn cuda_p2_toggle_allowed() -> bool {
     for m in table().iter() {
         if m.used
             && m.is_device()
-            && (m.cuda_limit_refcnt != 0 || m.cuda_limit_bypassed != 0 || m.cuda_limit_desynced)
+            && (m.cuda_limit_refcnt != 0
+                || m.cuda_limit_bypassed != 0
+                || m.cuda_limit_inflight
+                || m.cuda_limit_desynced)
         {
             return false;
         }
@@ -21929,6 +21933,11 @@ mod tests {
                     assert_eq!(table()[slot].cuda_limit_refcnt, 0);
                     assert!(!table()[slot].cuda_limit_desynced);
                     assert_eq!(table()[slot].cuda_limit_bypassed, 0);
+                    assert!(cuda_p2_toggle_allowed());
+                    // An in-flight final disable (refcnt already tentatively 0) must still block toggles.
+                    table()[slot].cuda_limit_inflight = true;
+                    assert!(!cuda_p2_toggle_allowed());
+                    table()[slot].cuda_limit_inflight = false;
                     assert!(cuda_p2_toggle_allowed());
                     assert_eq!(
                         pre(

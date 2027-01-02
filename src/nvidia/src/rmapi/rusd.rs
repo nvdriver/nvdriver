@@ -1428,10 +1428,8 @@ impl<A: RmAlloc> Table<A> {
         let no_objects = !self.objects.iter().flatten().any(|o| o.gpu == gpu);
         // Only a pure core retry from a known empty state can skip repair.
         // A freed object's bits may still be polled after a lost reply.
-        let empty_core_retry = all_kernel
-            && kernel == CORE_TELEMETRY_MASK
-            && objects_confirmed
-            && confirmed.mask == 0;
+        let empty_core_retry =
+            all_kernel && kernel == CORE_TELEMETRY_MASK && objects_confirmed && confirmed.mask == 0;
         if st != status::OK
             && (st != UNCONFIRMED || (no_objects && !empty_core_retry))
             && union.mask & !objects.mask != 0

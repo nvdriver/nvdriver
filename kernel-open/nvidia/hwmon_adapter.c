@@ -101,7 +101,7 @@ static_assert(sizeof(struct nv_rs_hwmon_sample) == 128,
               "nv_rs_hwmon_sample ABI mismatch with Rust HwmonSample");
 static_assert(sizeof(struct nv_rs_llm_health) == 128,
               "nv_rs_llm_health ABI mismatch with Rust LlmHealth");
-static_assert(sizeof(struct nv_rs_deep_telemetry) == 144,
+static_assert(sizeof(struct nv_rs_deep_telemetry) == 148,
               "nv_rs_deep_telemetry ABI mismatch with Rust R620DeepTelemetry");
 
 /*
@@ -1022,7 +1022,7 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
                 (attr == hwmon_power_input && slot && slot->worker_gv100))
                 return 0444;
             if (attr == hwmon_power_cap)
-                return (slot && !slot->poll_fn) ? 0644 : 0444;
+                return (slot && !slot->poll_fn && !slot->worker_gv100) ? 0644 : 0444;
         }
         return 0;
     case hwmon_in:
@@ -1484,7 +1484,7 @@ static int nv_rs_hwmon_write(struct device *dev,
 
     if (!slot || channel != 0 || type != hwmon_power || attr != hwmon_power_cap)
         return -EOPNOTSUPP;
-    if (slot->poll_fn || READ_ONCE(slot->removing))
+    if (slot->poll_fn || slot->worker_gv100 || READ_ONCE(slot->removing))
         return -EOPNOTSUPP;
     /* Let firmware enforce exact board [min, max] (e.g. 55 W laptops); guard uW->mW bounds only. */
     if (val < 1000000L || val > 1500000000L)
@@ -1846,6 +1846,9 @@ static int nv_rs_hwmon_read_deep(struct nv_rs_hwmon_slot *slot,
         if (slot->deep_valid[group] &&
             (unsigned long)(now - slot->deep_last_jiffies[group]) < max_age) {
             *out = slot->deep_cache[group];
+            /* inst_power_mw comes from RUSD with its own producer source-age bound;
+             * omit it on cached reads rather than serving a sample past that bound. */
+            out->valid_mask &= ~NV_RS_DEEP_VALID_INST_PWR;
             mutex_unlock(&slot->poll_lock);
             return 0;
         }
@@ -1986,9 +1989,15 @@ static ssize_t die_info_show(struct device *dev,
     if (d.valid_mask & NV_RS_DEEP_VALID_DIE_GPC)
         len += sysfs_emit_at(buf, len, "%sphys_gpc_mask=0x%x gpcs=%u",
                              len ? " " : "", d.phys_gpc_mask, d.gpc_count);
-    if (d.valid_mask & NV_RS_DEEP_VALID_TPC)
-        len += sysfs_emit_at(buf, len, "%stpcs=%u sms=%u cuda_cores=%u",
-                             len ? " " : "", d.tpc_count, d.sm_count, d.sm_count * 128u);
+    if (d.valid_mask & NV_RS_DEEP_VALID_TPC) {
+        if (d.cores_per_sm)
+            len += sysfs_emit_at(buf, len, "%stpcs=%u sms=%u cuda_cores=%u",
+                                 len ? " " : "", d.tpc_count, d.sm_count,
+                                 d.sm_count * d.cores_per_sm);
+        else
+            len += sysfs_emit_at(buf, len, "%stpcs=%u sms=%u",
+                                 len ? " " : "", d.tpc_count, d.sm_count);
+    }
     if (d.valid_mask & NV_RS_DEEP_VALID_DIE_ROP)
         len += sysfs_emit_at(buf, len, "%srops=%u",
                              len ? " " : "", d.rop_count);

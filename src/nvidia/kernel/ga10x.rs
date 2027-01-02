@@ -1432,6 +1432,7 @@ pub(crate) struct Ga10xGpu {
     r620_pwr_ch: nv_rs_core::gpu::hwmon_telemetry::R620PwrChannels,
     r620_therm_pol_mask: u32,
     r620_therm_gpu_max_idx: u8,
+    r620_therm_gpu_max_valid: bool,
     r620_fan_mask: u32,
     r620_temp_target_mc: i32,
     r620_temp_max_mc: i32,
@@ -4660,6 +4661,11 @@ impl Ga10xGpu {
                                 && (mask & (1u32 << idx)) != 0
                             {
                                 self.r620_therm_gpu_max_idx = idx;
+                                self.r620_therm_gpu_max_valid = true;
+                            } else {
+                                // Leave GET_CONTROL limits unavailable without falling back to policy 0;
+                                // keep r620_therm_pol_mask so live thermal status (0x2080_852b) still works.
+                                self.r620_therm_state = ht::PROBE_UNSUPPORTED;
                             }
                             progress = true;
                         }
@@ -4675,7 +4681,12 @@ impl Ga10xGpu {
                     }
                 }
             }
-            if self.r620_therm_pol_mask != 0 && self.r620_therm_state == ht::PROBE_PENDING {
+            if self.r620_therm_pol_mask != 0
+                && self.r620_therm_state == ht::PROBE_PENDING
+                && self.r620_therm_gpu_max_valid
+                && self.r620_therm_gpu_max_idx < 16
+                && (self.r620_therm_pol_mask & (1u32 << self.r620_therm_gpu_max_idx)) != 0
+            {
                 let mask = self.r620_therm_pol_mask;
                 let gpu_max_idx = self.r620_therm_gpu_max_idx;
                 match self.scratch_subdev_control_status(
@@ -8552,7 +8563,7 @@ const DEEP_VALID_DIE_GPC: u32 = 1 << 20;
 const DEEP_VALID_DIE_ROP: u32 = 1 << 21;
 const DEEP_VALID_DIE_FB: u32 = 1 << 22;
 
-/// Layout-identical to `struct nv_rs_deep_telemetry` in `hwmon_adapter.h` (144 bytes, zero padding).
+/// Layout-identical to `struct nv_rs_deep_telemetry` in `hwmon_adapter.h` (148 bytes, zero padding).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct R620DeepTelemetry {
@@ -8588,13 +8599,36 @@ pub struct R620DeepTelemetry {
     pub gpc_count: u32,
     pub tpc_count: u32,
     pub sm_count: u32,
+    pub cores_per_sm: u32,
     pub rop_count: u32,
     pub l2_kib: u32,
     pub bus_bits: u32,
     pub ram_type_vendor: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<R620DeepTelemetry>() == 144);
+const _: () = assert!(core::mem::size_of::<R620DeepTelemetry>() == 148);
+
+/// FP32 CUDA cores per SM for architectures supported by `deep_telemetry` (`0` when unknown).
+pub(crate) const fn cuda_cores_per_sm(boot_id: nv_rs_core::gpu::chip_arch::BootId) -> u32 {
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    match boot_id.arch_family() {
+        Some(ArchFamily::Turing) => 64,
+        Some(ArchFamily::Ampere) => {
+            if boot_id.implementation == 0 {
+                64
+            } else {
+                128
+            }
+        }
+        Some(
+            ArchFamily::Hopper
+            | ArchFamily::Ada
+            | ArchFamily::Blackwell1
+            | ArchFamily::Blackwell2,
+        ) => 128,
+        _ => 0,
+    }
+}
 
 /// Populates deep R620 electrical rails (12V-2x6 / PCIe 12V / NVVDD / MSVDD), thermal junctions
 /// (Core / Hotspot / GDDR7), fan PWM duty, and die floorplan for `gpu_id`.
@@ -8627,6 +8661,7 @@ pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTel
         if g.r620_tpc_state == ht::PROBE_READY {
             d.tpc_count = g.r620_tpc_count;
             d.sm_count = g.r620_tpc_count.saturating_mul(2);
+            d.cores_per_sm = cuda_cores_per_sm(g.boot_id());
             d.valid_mask |= DEEP_VALID_TPC;
         }
     }
@@ -12131,5 +12166,56 @@ mod tests {
                 gpu.scratch = saved;
             });
         });
+    }
+
+    #[test]
+    fn cuda_cores_per_sm_matches_architecture() {
+        use nv_rs_core::gpu::chip_arch::BootId;
+        assert_eq!(cuda_cores_per_sm(BootId::from_pmc_boot(0, 0x1660_00a1)), 64); // TU106
+        assert_eq!(cuda_cores_per_sm(BootId::from_pmc_boot(0, 0x1700_00a1)), 64); // GA100
+        assert_eq!(cuda_cores_per_sm(BootId::from_pmc_boot(0, 0x1720_00a1)), 128); // GA102
+        assert_eq!(cuda_cores_per_sm(BootId::from_pmc_boot(0, 0x1800_00a1)), 128); // GH100
+        assert_eq!(cuda_cores_per_sm(BootId::from_pmc_boot(0, 0x1920_00a1)), 128); // AD102
+        assert_eq!(cuda_cores_per_sm(BootId::from_pmc_boot(0, 0x1a00_00a1)), 128); // GB100
+        assert_eq!(cuda_cores_per_sm(BootId::from_pmc_boot(0, 0x1b30_00a1)), 128); // GB203
+        assert_eq!(cuda_cores_per_sm(BootId::from_pmc_boot(0, 0)), 0);
+    }
+
+    #[test]
+    fn r620_thermal_probe_rejects_absent_gpu_max_idx_without_decoding_policy0() {
+        use nv_rs_core::gpu::{gsp_rpc::NVDM_TYPE_RM_RPC, hwmon_telemetry as ht};
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut info = std::vec![0u8; h + ht::LEN_THERMAL_POLICY_GET_INFO];
+        fw::wr32(&mut info, h + 0x04, 0x3).unwrap(); // policy 0 and 1 present
+        info[h + 0x13] = 0xff; // invalid/absent GPU-max policy index
+        let mut ctrl = std::vec![0u8; h + ht::LEN_THERMAL_POLICY_GET_CONTROL];
+        fw::wr32(&mut ctrl, h + 0x24, 85 << 8).unwrap(); // policy 0 looks valid; must not be decoded
+        fw::wr32(&mut ctrl, h + 0x18, (-10i32 * 256) as u32).unwrap();
+        fw::wr32(&mut ctrl, h + 0x1c, (-5i32 * 256) as u32).unwrap();
+        let rec0 = crate::ga10x_gsp::test_gmc_rpc_record(function::GSP_RM_CONTROL, 0, 0, &info);
+        let rec1 = crate::ga10x_gsp::test_gmc_rpc_record(function::GSP_RM_CONTROL, 1, 0, &ctrl);
+        crate::ga10x_gsp::with_test_gmc_pci(
+            &[(NVDM_TYPE_RM_RPC, rec0.as_slice()), (NVDM_TYPE_RM_RPC, rec1.as_slice())],
+            |gsp| {
+                let id = 0x0007_0b20;
+                with_test_control_gpu(id, gsp, || {
+                    let g = get(id).unwrap();
+                    g.r620_pwr_state = ht::PROBE_UNSUPPORTED;
+                    g.r620_therm_state = ht::PROBE_PENDING;
+                    g.r620_fan_state = ht::PROBE_UNSUPPORTED;
+                    g.r620_gpc_state = ht::PROBE_UNSUPPORTED;
+                    g.r620_tpc_state = ht::PROBE_UNSUPPORTED;
+                    g.r620_rop_state = ht::PROBE_UNSUPPORTED;
+                    g.r620_fb_state = ht::PROBE_UNSUPPORTED;
+                    assert!(g.probe_r620_static_locked());
+                    assert_eq!(g.r620_therm_pol_mask, 0x3);
+                    assert!(!g.r620_therm_gpu_max_valid);
+                    assert_eq!(g.r620_therm_state, ht::PROBE_UNSUPPORTED);
+                    assert_eq!(g.r620_temp_max_mc, 0);
+                });
+                // Must stop after GET_INFO (1 RPC) and never decode GET_CONTROL policy 0.
+                assert_eq!(gsp.rpc_ok_count, 1);
+            },
+        );
     }
 }

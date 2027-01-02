@@ -148,7 +148,7 @@ struct nv_rs_llm_health {
 #define NV_RS_DEEP_VALID_DIE_ROP       (1u << 21)
 #define NV_RS_DEEP_VALID_DIE_FB        (1u << 22)
 
-/* Layout-identical to Rust `kernel::ga10x::R620DeepTelemetry` (144 bytes, zero padding). */
+/* Layout-identical to Rust `kernel::ga10x::R620DeepTelemetry` (148 bytes, zero padding). */
 struct nv_rs_deep_telemetry {
     u32 valid_mask;
     u32 total_mw;
@@ -182,6 +182,7 @@ struct nv_rs_deep_telemetry {
     u32 gpc_count;
     u32 tpc_count;
     u32 sm_count;
+    u32 cores_per_sm;
     u32 rop_count;
     u32 l2_kib;
     u32 bus_bits;
