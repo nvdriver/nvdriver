@@ -3450,8 +3450,9 @@ impl GpuNiceTable {
         n
     }
 
-    /// True when any active TSG has a pending sync, preempt backoff tick, or free-pending check,
-    /// or any active channel still requires a preemption-mode update. Used by the periodic poller
+    /// True when any active TSG has a pending sync, preempt backoff tick, or free-pending check.
+    /// Channel retries queue a TSG sync. A direct mode write can differ from policy without
+    /// queuing one. Used by the periodic poller
     /// to bypass `nv_rs_rmapi_lock` when steady-state PID metadata and policy are unchanged.
     pub fn has_pending_work(&self) -> bool {
         let mut i = 0usize;
@@ -3459,13 +3460,6 @@ impl GpuNiceTable {
             let t = &self.tsgs[i];
             if t.active && (t.needs_sync || t.preempt_backoff > 0 || t.free_pending) {
                 return true;
-            }
-            if t.active {
-                if let Some(policy) = t.applied_policy {
-                    if self.tsg_has_pending_channel_preempt(i, policy) {
-                        return true;
-                    }
-                }
             }
             i += 1;
         }
@@ -7198,6 +7192,23 @@ mod tests {
         );
         assert!(!tbl.has_pending_work());
 
+        // A successful direct 0x2080_1210 write can override graphics mode
+        // while the PID sample and the group's applied policy stay unchanged.
+        let (gfx, compute) = direct_ctxsw_preempt_observation(2, 0, 0);
+        tbl.observe_channel_preempt_ioctl(0, 0xc1d0_4001, 0x100, gfx, compute);
+        assert!(needs_gfx_preempt_write(
+            tbl.channel_preempt_state(0xc1d0_4001, 0x100)
+                .unwrap()
+                .applied_gfx,
+            ch_act.policy.gfx_preempt_mode,
+        ));
+        assert_eq!(
+            tbl.update_linux_nice(400_001, 400_001, 10, Some(b"game-vk")),
+            0
+        );
+        assert!(tbl.pop_next_sync().is_none());
+        assert!(!tbl.has_pending_work());
+
         tbl.record_channel_preempt_result(
             0,
             0xc1d0_4001,
@@ -7205,10 +7216,8 @@ mod tests {
             Some(ChannelModeWriteResult::Unknown),
             None,
         );
-        // Isolate channel work from the dirty bit set by the unknown reply.
-        let tsg = tbl.tsgs.iter_mut().find(|t| t.active).unwrap();
-        tsg.needs_sync = false;
         assert!(tbl.has_pending_work());
+        assert!(tbl.pop_next_sync().unwrap().channel_preempt_now);
 
         tbl.set_tsg_channel_preempt_supported(0xc1d0_4001, 0x10, false);
         assert!(
