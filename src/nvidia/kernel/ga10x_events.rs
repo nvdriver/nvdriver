@@ -81,13 +81,13 @@ unsafe extern "C" {
 }
 
 #[inline(always)]
-fn current_thread_token() -> u64 {
+pub(crate) fn current_thread_token() -> u64 {
     // SAFETY: `nv_rs_current_thread_token` is provided by `thread_adapter.c` (and the
     // kernel-unit C shim) and only reads the calling thread's identity pointer (`current`).
     unsafe { nv_rs_current_thread_token() }
 }
 
-struct DispIrqGuard {
+pub(crate) struct DispIrqGuard {
     pci: *mut c_void,
     flags: usize,
 }
@@ -203,7 +203,7 @@ pub(crate) struct PendingKernelCb {
     pub ev_data_words: u8,
 }
 
-const KERNEL_CB_RING: usize = 512;
+pub(crate) const KERNEL_CB_RING: usize = 512;
 const SEMSURF_CB_RING: usize = 1024;
 
 /// RAII guard for a single reserved slot in a [`KcbQueue`].
@@ -367,6 +367,9 @@ pub(crate) struct Events {
     /// Serialized ring of deferred `0x78`/`0x7e` kernel event callbacks (producer: `nv_rs_gpu_events`
     /// under `nv_rs_rmapi_lock`; consumer: `ga10x_thread` / deferred retry outside all RM locks).
     kcb: KcbQueue<KERNEL_CB_RING>,
+    pub(crate) awaken_handoff: AtomicBool,
+    pub(crate) awaken_deferred: AtomicBool,
+    pub(crate) awaken_draining: AtomicBool,
     irqs: AtomicU64,
     seen: [AtomicU64; SLOTS],
     posts: AtomicU64,
@@ -914,14 +917,30 @@ impl Events {
         }
     }
 
+    pub(crate) fn peek_awaken_win(&self) -> u32 {
+        self.awaken_win_pending.load(Ordering::Acquire)
+    }
+
     pub(crate) fn take_awaken_win(&self) -> u32 {
         self.awaken_win_pending.swap(0, Ordering::AcqRel)
+    }
+
+    /// Atomically steals and clears only the bits selected by `mask` from `awaken_win_pending`.
+    pub(crate) fn take_awaken_win_masked(&self, mask: u32) -> u32 {
+        if mask == 0 {
+            return 0;
+        }
+        self.awaken_win_pending.fetch_and(!mask, Ordering::AcqRel) & mask
     }
 
     pub(crate) fn requeue_awaken_win(&self, bits: u32) {
         if bits != 0 {
             self.awaken_win_pending.fetch_or(bits, Ordering::AcqRel);
         }
+    }
+
+    pub(crate) fn peek_awaken_core(&self) -> u32 {
+        self.awaken_core_pending.load(Ordering::Acquire)
     }
 
     pub(crate) fn take_awaken_core(&self) -> u32 {
@@ -932,6 +951,80 @@ impl Events {
         if bits != 0 {
             self.awaken_core_pending.fetch_or(bits, Ordering::AcqRel);
         }
+    }
+
+    pub(crate) fn has_pending_awaken(&self) -> bool {
+        self.peek_awaken_win() != 0 || self.peek_awaken_core() != 0
+    }
+
+    #[inline]
+    fn ack_awaken_hw_locked(
+        win_mask: u32,
+        core: bool,
+        mut read32: impl FnMut(u32) -> u32,
+        mut write32: impl FnMut(u32, u32),
+    ) -> (u32, bool) {
+        let mut ack = |addr, mask| {
+            let value = read32(addr);
+            let bits = if value == u32::MAX { 0 } else { value & mask };
+            if bits != 0 {
+                write32(addr, bits);
+            }
+            bits
+        };
+        let win = if win_mask != 0 {
+            ack(PDISP_EVT_STAT_AWAKEN_WIN, win_mask)
+        } else {
+            0
+        };
+        let core_hit = core && ack(PDISP_EVT_STAT_AWAKEN_OTHER, 1) != 0;
+        // Drain posted W1C writes before releasing the IRQ guard.
+        if core_hit {
+            let _ = read32(PDISP_EVT_STAT_AWAKEN_OTHER);
+        } else if win != 0 {
+            let _ = read32(PDISP_EVT_STAT_AWAKEN_WIN);
+        }
+        (win, core_hit)
+    }
+
+    fn ack_awaken_irq(
+        &self,
+        read32: impl FnMut(u32) -> u32,
+        write32: impl FnMut(u32, u32),
+    ) -> bool {
+        let _guard = DispIrqGuard::acquire(self.pci);
+        let (win, core) = Self::ack_awaken_hw_locked(u32::MAX, true, read32, write32);
+        self.requeue_awaken_win(win);
+        self.requeue_awaken_core(u32::from(core));
+        win != 0 || core
+    }
+
+    fn poll_and_clear_awaken_hw_with(
+        &self,
+        is_core: bool,
+        win_inst: u32,
+        read32: impl FnMut(u32) -> u32,
+        write32: impl FnMut(u32, u32),
+    ) -> (DispIrqGuard, bool) {
+        let guard = DispIrqGuard::acquire(self.pci);
+        let mask = if is_core { 0 } else { 1u32.checked_shl(win_inst).unwrap_or(0) };
+        let (win, core) = Self::ack_awaken_hw_locked(mask, is_core, read32, write32);
+        (guard, win != 0 || core)
+    }
+
+    /// Keep the innermost IRQ lock through software handoff and listener retirement.
+    #[inline(never)]
+    pub(crate) fn poll_and_clear_awaken_hw(&self, is_core: bool, win_inst: u32) -> (DispIrqGuard, bool) {
+        let pci = self.pci;
+        if pci.is_null() || self.sleep_quiesced.load(Ordering::Acquire) {
+            return (DispIrqGuard::acquire(core::ptr::null_mut()), false);
+        }
+        self.poll_and_clear_awaken_hw_with(
+            is_core,
+            win_inst,
+            |addr| rd(pci, addr),
+            |addr, val| wr(pci, addr, val),
+        )
     }
 
     pub(crate) fn take_win_sem(&self) -> u32 {
@@ -960,6 +1053,9 @@ impl Events {
 /// all GPU generations, including GV100, and immune to per-GPU teardown drops).
 pub(crate) struct KcbQueue<const N: usize> {
     ring: [core::cell::UnsafeCell<PendingKernelCb>; N],
+    // (batch id, saved callback) for entries detached from dispatch under lock_kcb.
+    detached: [core::cell::UnsafeCell<(u64, u64)>; N],
+    detached_count: AtomicU32,
     head: AtomicU32,
     tail: AtomicU32,
     reserved: AtomicU32,
@@ -1007,6 +1103,8 @@ impl Drop for KcbLockGuard<'_> {
 impl<const N: usize> KcbQueue<N> {
     pub(crate) const fn new() -> Self {
         Self {
+            detached: [const { core::cell::UnsafeCell::new((0, 0)) }; N],
+            detached_count: AtomicU32::new(0),
             ring: [const {
                 core::cell::UnsafeCell::new(PendingKernelCb {
                     gpu: 0,
@@ -1064,17 +1162,30 @@ impl<const N: usize> KcbQueue<N> {
     }
 
     /// Remaining unreserved free slots in the deferred `0x78`/`0x7e` kernel callback ring.
+    fn available(&self, _guard: &KcbLockGuard<'_>) -> usize {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Relaxed);
+        let limit = N - tail.wrapping_sub(head) as usize;
+        if self.detached_count.load(Ordering::Relaxed) == 0 {
+            return limit;
+        }
+        for offset in 0..limit {
+            let idx = tail.wrapping_add(offset as u32) as usize % N;
+            // SAFETY: the ring lock protects detached entries from reuse.
+            if unsafe { (*self.detached[idx].get()).0 } != 0 {
+                return offset;
+            }
+        }
+        limit
+    }
+
     pub(crate) fn free_slots(&self) -> usize {
         if self.stopped.load(Ordering::Acquire) {
             return 0;
         }
         let guard = self.lock_kcb();
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Relaxed);
-        let used = tail.wrapping_sub(head) as usize;
         let reserved = self.reserved.load(Ordering::Relaxed) as usize;
-        drop(guard);
-        N.saturating_sub(used.saturating_add(reserved))
+        self.available(&guard).saturating_sub(reserved)
     }
 
     /// True once kernel-callback delivery has been stopped for GPU teardown.
@@ -1090,9 +1201,7 @@ impl<const N: usize> KcbQueue<N> {
         if self.stopped.load(Ordering::Acquire) {
             return false;
         }
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Relaxed);
-        let used = tail.wrapping_sub(head) as usize;
+        let used = N - self.available(&_guard);
         let reserved = self.reserved.load(Ordering::Relaxed) as usize;
         if used
             .saturating_add(reserved)
@@ -1180,8 +1289,7 @@ impl<const N: usize> KcbQueue<N> {
             return false;
         }
         let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Relaxed);
-        let used = tail.wrapping_sub(head) as usize;
+        let used = N - self.available(_guard);
         let reserved = self.reserved.load(Ordering::Relaxed) as usize;
         if used.saturating_add(reserved).saturating_add(reserve) >= N {
             return false;
@@ -1271,20 +1379,151 @@ impl<const N: usize> KcbQueue<N> {
     /// entries whose `gpu` is in `authorized`, preventing cross-owner cancellation on client-ID reuse.
     #[inline(never)]
     pub(crate) fn cancel_scoped(&self, client: u32, h_event: u32, gpus: Option<&[u32]>) {
+        let _ = self.remove_and_sync_scoped(client, h_event, gpus, false);
+    }
+
+    /// Extracts the oldest queued callback for `(gpu, client, h_event)` (zeroing its ring slot so
+    /// [`Self::dispatch`] will not also invoke it) and waits until any currently executing
+    /// matching callback returns.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(crate) fn take_and_sync(
+        &self,
+        gpu: u32,
+        client: u32,
+        h_event: u32,
+    ) -> Option<PendingKernelCb> {
+        if h_event == 0 {
+            return None;
+        }
+        self.remove_and_sync_scoped(client, h_event, Some(&[gpu]), true)
+    }
+
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(crate) fn count_matching(&self, gpu: u32, client: u32, h_event: u32) -> usize {
+        if h_event == 0 {
+            return 0;
+        }
+        let guard = self.lock_kcb();
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut idx = head;
+        let mut count = 0usize;
+        while idx != tail {
+            // SAFETY: `guard` holds the KCB lock, serializing access to `self.ring`.
+            let entry = unsafe { &*self.ring[(idx as usize) % N].get() };
+            if entry.gpu == gpu
+                && entry.client == client
+                && entry.h_event == h_event
+                && entry.callback_fn != 0
+            {
+                count += 1;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        drop(guard);
+        count
+    }
+
+    /// Extracts and zeroes ALL queued callbacks matching `(gpu, client, h_event)` in FIFO ring
+    /// order under a single `lock_kcb()` hold so concurrent [`Self::dispatch`] cannot overtake an
+    /// extracted entry with a later entry for the same listener. Does not wait for a matching
+    /// callback that is currently executing; [`Self::cancel_queued`] reports that one for a join.
+    ///
+    /// `collect` runs under `lock_kcb()` and MUST NOT sleep, allocate, or acquire outer locks.
+    #[inline(never)]
+    #[allow(dead_code)]
+    pub(crate) fn take_all_queued(
+        &self,
+        gpu: u32,
+        client: u32,
+        h_event: u32,
+        mut collect: impl FnMut(PendingKernelCb),
+    ) {
+        if h_event == 0 {
+            return;
+        }
+        let _guard = self.lock_kcb();
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut idx = head;
+        while idx != tail {
+            // SAFETY: `_guard` holds the KCB lock, serializing exclusive access to `self.ring`.
+            let entry = unsafe { &mut *self.ring[(idx as usize) % N].get() };
+            if entry.gpu == gpu
+                && entry.client == client
+                && entry.h_event == h_event
+                && entry.callback_fn != 0
+            {
+                let cb = *entry;
+                entry.callback_fn = 0;
+                collect(cb);
+            }
+            idx = idx.wrapping_add(1);
+        }
+    }
+
+    fn wait_executing_matching(
+        &self,
+        client: u32,
+        h_event: u32,
+        gpu_matches: impl Fn(u32) -> bool,
+    ) {
+        let mut spins = 0u32;
+        loop {
+            let guard = self.lock_kcb();
+            let wait = self.executing_elsewhere(client, h_event, &gpu_matches);
+            drop(guard);
+            if !wait {
+                return;
+            }
+            spin_then_sleep_pause(&mut spins);
+        }
+    }
+
+    #[inline(never)]
+    fn remove_and_sync_scoped(
+        &self,
+        client: u32,
+        h_event: u32,
+        gpus: Option<&[u32]>,
+        extracting: bool,
+    ) -> Option<PendingKernelCb> {
         let gpu_matches = |gpu: u32| -> bool {
             match gpus {
                 None => true,
                 Some(list) => list.iter().any(|&g| g == gpu),
             }
         };
-        let mut wait = self.cancel_matching(client, h_event, gpu_matches).is_some();
-        let mut spins = 0u32;
-        while wait {
-            spin_then_sleep_pause(&mut spins);
-            let guard = self.lock_kcb();
-            wait = self.executing_elsewhere(client, h_event, gpu_matches);
-            drop(guard);
+        let mut taken = None;
+        let guard = self.lock_kcb();
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut idx = head;
+        while idx != tail {
+            // SAFETY: `guard` holds the KCB lock, serializing exclusive access to `self.ring`.
+            let entry = unsafe { &mut *self.ring[(idx as usize) % N].get() };
+            if entry.client == client
+                && (h_event == 0 || entry.h_event == h_event)
+                && gpu_matches(entry.gpu)
+            {
+                if entry.callback_fn != 0 {
+                    taken = Some(*entry);
+                    entry.callback_fn = 0;
+                    if extracting {
+                        break;
+                    }
+                }
+            }
+            idx = idx.wrapping_add(1);
         }
+        let wait = self.executing_elsewhere(client, h_event, gpu_matches);
+        drop(guard);
+        if wait {
+            self.wait_executing_matching(client, h_event, gpu_matches);
+        }
+        taken
     }
 
     pub(crate) fn has_pending(&self) -> bool {
@@ -1337,33 +1576,16 @@ impl<const N: usize> KcbQueue<N> {
                     .store(current_thread_token(), Ordering::Relaxed);
                 self.exec_active.store(true, Ordering::Release);
                 drop(guard);
-                unsafe {
-                    if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK {
-                        let f: extern "C" fn(*mut c_void) =
-                            core::mem::transmute(cb.callback_fn as usize);
-                        f(cb.callback_arg as usize as *mut c_void);
-                    } else if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX {
-                        let f: extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32) =
-                            core::mem::transmute(cb.callback_fn as usize);
-                        // NULL only where stock passes none (`osNotifyEvent`, a list notification without event
-                        // data); a GSP-RM list post always has words (see `deliver_gsp_post`). The words past
-                        // `ev_data_words` are zero, and the buffer holds an `NvNotification` (16 bytes, read by
-                        // `FrameLockEvent`) so no callback read leaves it.
-                        let mut ev_buf = [cb.ev_data[0], cb.ev_data[1], 0, 0];
-                        let ev_ptr = if cb.ev_data_words != 0 {
-                            ev_buf.as_mut_ptr().cast::<c_void>()
-                        } else {
-                            core::ptr::null_mut()
-                        };
-                        f(
-                            cb.callback_arg as usize as *mut c_void,
-                            ev_ptr,
-                            cb.h_event,
-                            cb.data,
-                            cb.status,
-                        );
-                    }
-                }
+                invoke_kernel_cb_args(
+                    cb.class,
+                    cb.h_event,
+                    cb.callback_fn,
+                    cb.callback_arg,
+                    cb.ev_data,
+                    cb.ev_data_words,
+                    cb.data,
+                    cb.status,
+                );
                 {
                     let _guard = self.lock_kcb();
                     self.exec_active.store(false, Ordering::Release);
@@ -1404,6 +1626,54 @@ impl<const N: usize> KcbQueue<N> {
     }
 }
 
+/// Invokes a `0x78` (`CLASS_KERNEL_CALLBACK`) or `0x7e` (`CLASS_KERNEL_CALLBACK_EX`) kernel
+/// event callback strictly outside all RM locks and spinlocks.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn invoke_kernel_cb_args(
+    class: u32,
+    h_event: u32,
+    callback_fn: u64,
+    callback_arg: u64,
+    ev_data: [u32; 2],
+    ev_data_words: u8,
+    data: u32,
+    status: u32,
+) {
+    if callback_fn == 0 {
+        return;
+    }
+    // SAFETY: `callback_fn` and `callback_arg` come from a live kernel RM event registration
+    // (`NVOS10_EVENT_KERNEL_CALLBACK[_EX]`) pinned against concurrent teardown by the caller
+    // (`KcbQueue::exec_active`, `FAST_DISP_AWAKEN_INFLIGHT`, or synchronous `RM_FREE` flush).
+    unsafe {
+        if class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK {
+            let f: extern "C" fn(*mut c_void) = core::mem::transmute(callback_fn as usize);
+            f(callback_arg as usize as *mut c_void);
+        } else if class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX {
+            let f: extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32) =
+                core::mem::transmute(callback_fn as usize);
+            // NULL only where stock passes none (`osNotifyEvent`, a list notification without event
+            // data); a GSP-RM list post always has words (see `deliver_gsp_post`). The words past
+            // `ev_data_words` are zero, and the buffer holds an `NvNotification` (16 bytes, read by
+            // `FrameLockEvent`) so no callback read leaves it.
+            let mut ev_buf = [ev_data[0], ev_data[1], 0, 0];
+            let ev_ptr = if ev_data_words != 0 {
+                ev_buf.as_mut_ptr().cast::<c_void>()
+            } else {
+                core::ptr::null_mut()
+            };
+            f(
+                callback_arg as usize as *mut c_void,
+                ev_ptr,
+                h_event,
+                data,
+                status,
+            );
+        }
+    }
+}
+
 impl Events {
     /// Remaining free slots in the deferred `0x78`/`0x7e` kernel callback ring.
     #[allow(dead_code)]
@@ -1421,6 +1691,11 @@ impl Events {
         let ev = GSP_EVENT_EMPTY.into_inner();
         ev.kcb.stop_begin();
         ev
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_running_for_test() -> Self {
+        GSP_EVENT_EMPTY.into_inner()
     }
 
     /// Queues a `0x78`/`0x7e` kernel callback from GSP `EVENT_POST_EVENT` for post-lock delivery.
@@ -1454,6 +1729,107 @@ impl Events {
     #[cfg(test)]
     pub(crate) fn cancel_kernel_cb(&self, client: u32, h_event: u32) {
         self.kcb.cancel(client, h_event);
+    }
+
+    /// Extracts the oldest queued `0x78`/`0x7e` callback for `(gpu, client, h_event)` and waits for any
+    /// currently executing invocation to return.
+    #[allow(dead_code)]
+    pub(crate) fn take_kernel_cb_and_sync(
+        &self,
+        gpu: u32,
+        client: u32,
+        h_event: u32,
+    ) -> Option<PendingKernelCb> {
+        self.kcb.take_and_sync(gpu, client, h_event)
+    }
+
+    /// Detach in FIFO order. The saved head identifies the first slot even across wrap.
+    pub(crate) fn detach_awaken(&self, gpu: u32, client: u32, handle: u32, id: u64) -> u32 {
+        let q = &self.kcb;
+        let _guard = q.lock_kcb();
+        let head = q.head.load(Ordering::Relaxed);
+        let tail = q.tail.load(Ordering::Relaxed);
+        let mut pos = head;
+        while pos != tail {
+            let idx = pos as usize % KERNEL_CB_RING;
+            // SAFETY: the ring lock protects both arrays throughout the transfer.
+            unsafe {
+                let cb = &mut *q.ring[idx].get();
+                if cb.gpu == gpu && cb.client == client && cb.h_event == handle && cb.callback_fn != 0 {
+                    q.detached_count.fetch_add(1, Ordering::Relaxed);
+                    *q.detached[idx].get() = (id, cb.callback_fn);
+                    cb.callback_fn = 0;
+                }
+            }
+            pos = pos.wrapping_add(1);
+        }
+        head
+    }
+
+    pub(crate) fn pop_awaken(&self, id: u64, head: u32) -> Option<PendingKernelCb> {
+        let q = &self.kcb;
+        let _guard = q.lock_kcb();
+        for offset in 0..KERNEL_CB_RING {
+            let idx = head.wrapping_add(offset as u32) as usize % KERNEL_CB_RING;
+            // SAFETY: the ring lock protects both arrays until the payload is copied.
+            unsafe {
+                let tag = &mut *q.detached[idx].get();
+                if tag.0 == id {
+                    let mut cb = *q.ring[idx].get();
+                    cb.callback_fn = tag.1;
+                    *tag = (0, 0);
+                    q.detached_count.fetch_sub(1, Ordering::Relaxed);
+                    return Some(cb);
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn count_kernel_cb(&self, gpu: u32, client: u32, h_event: u32) -> usize {
+        self.kcb.count_matching(gpu, client, h_event)
+    }
+
+    /// Atomically extracts and zeroes all queued `0x78`/`0x7e` callbacks for
+    /// `(gpu, client, h_event)` in FIFO ring order under a single `lock_kcb()` hold.
+    #[allow(dead_code)]
+    pub(crate) fn take_all_kernel_cbs_queued(
+        &self,
+        gpu: u32,
+        client: u32,
+        h_event: u32,
+        collect: impl FnMut(PendingKernelCb),
+    ) {
+        self.kcb.take_all_queued(gpu, client, h_event, collect);
+    }
+
+    /// Reserve the same consumer as ring dispatch. The caller holds the fast lock
+    /// across the matching-entry check and the AWAKEN claim.
+    pub(crate) fn begin_fast_awaken(&self, matches: impl Fn(&PendingKernelCb) -> bool) -> bool {
+        if self.kcb.draining.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let guard = self.kcb.lock_kcb();
+        let mut idx = self.kcb.head.load(Ordering::Relaxed);
+        let tail = self.kcb.tail.load(Ordering::Relaxed);
+        while idx != tail {
+            // SAFETY: the ring lock protects all live slots between head and tail.
+            let cb = unsafe { &*self.kcb.ring[idx as usize % KERNEL_CB_RING].get() };
+            if cb.callback_fn != 0 && matches(cb) {
+                self.kcb.draining.store(false, Ordering::Release);
+                return false;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        drop(guard);
+        self.awaken_draining.store(true, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn end_fast_awaken(&self) {
+        self.awaken_draining.store(false, Ordering::Release);
+        self.kcb.draining.store(false, Ordering::Release);
     }
 
     pub(crate) fn has_pending_kcb(&self) -> bool {
@@ -1493,6 +1869,9 @@ impl Events {
             // The acknowledged IRQ may be the last one, so kick the RM event worker.
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
+        // Dispatch lock-decoupled display AWAKEN (`0x7e` flip-completion) callbacks directly
+        // without contending on `nv_rs_rmapi_lock` (matching stock `kern_disp.c:1207-1215`).
+        crate::gsp_route::dispatch_fast_disp_awaken(gpu_id, self);
         self.dispatch_kernel_cbs();
         if SEMSURF_KCB.has_pending() {
             SEMSURF_KCB.dispatch();
@@ -1607,17 +1986,10 @@ impl Ga10xTopBus for EventsTopBus<'_> {
         let disp_evt = rd(self.e.pci, PDISP_EVT_DISPATCH);
         if disp_evt != u32::MAX {
             if (disp_evt & PDISP_EVT_DISPATCH_AWAKEN_BIT) != 0 {
-                let win = rd(self.e.pci, PDISP_EVT_STAT_AWAKEN_WIN);
-                if win != 0 && win != u32::MAX {
-                    wr(self.e.pci, PDISP_EVT_STAT_AWAKEN_WIN, win);
-                    self.e.awaken_win_pending.fetch_or(win, Ordering::AcqRel);
-                    handled_disp = true;
-                    disp_rm_events = true;
-                }
-                let other = rd(self.e.pci, PDISP_EVT_STAT_AWAKEN_OTHER);
-                if other != u32::MAX && (other & 1) != 0 {
-                    wr(self.e.pci, PDISP_EVT_STAT_AWAKEN_OTHER, 1);
-                    self.e.awaken_core_pending.fetch_or(1, Ordering::AcqRel);
+                if self.e.ack_awaken_irq(
+                    |addr| rd(self.e.pci, addr),
+                    |addr, val| wr(self.e.pci, addr, val),
+                ) {
                     handled_disp = true;
                     disp_rm_events = true;
                 }
@@ -2054,6 +2426,8 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
     if closed {
         // The IRQ thread can no longer restore undelivered modeset events.
         e.vblank_pending.store(0, Ordering::Release);
+        e.awaken_win_pending.store(0, Ordering::Release);
+        e.awaken_core_pending.store(0, Ordering::Release);
         e.hotplug_plug_pending.store(0, Ordering::Release);
         e.hotplug_unplug_pending.store(0, Ordering::Release);
         e.armed.store(false, Ordering::Release);
@@ -2333,6 +2707,9 @@ pub(crate) fn retry(
             {
                 p |= 1 << SLOT_GSP;
             }
+            if e.has_pending_awaken() {
+                p |= 1 << SLOT_DISP;
+            }
             if p != 0 {
                 if e.on.load(Ordering::Acquire) {
                     post_now(gpu, p);
@@ -2488,6 +2865,9 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     hotplug_plug_pending: AtomicU32::new(0),
     hotplug_unplug_pending: AtomicU32::new(0),
     kcb: KcbQueue::new(),
+    awaken_handoff: AtomicBool::new(false),
+    awaken_deferred: AtomicBool::new(false),
+    awaken_draining: AtomicBool::new(false),
     irqs: AtomicU64::new(0),
     seen: [const { AtomicU64::new(0) }; SLOTS],
     posts: AtomicU64::new(0),
@@ -4712,6 +5092,308 @@ mod tests {
         assert_eq!(unsafe { ga10x_unmask((e as *mut Events).cast()) }, 0);
         assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
         assert!(!e.disp_storm_masked.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn poll_and_clear_awaken_hw_clears_only_target_bit_and_guards_all_ones() {
+        use core::cell::Cell;
+
+        let ev = Events::new_running_for_test();
+        let reg_win = Cell::new(0b0011u32); // heads 0 and 1 pending in AWAKEN_WIN
+        let reg_other = Cell::new(0b0001u32); // core pending in AWAKEN_OTHER
+        let mut writes: std::vec::Vec<(u32, u32)> = std::vec::Vec::new();
+
+        // 1. Head 0 Window poll reads 0x611858 and W1C-clears ONLY bit 0 (leaving bit 1 set).
+        let hit0 = ev.poll_and_clear_awaken_hw_with(
+            false,
+            0,
+            |addr| match addr {
+                PDISP_EVT_STAT_AWAKEN_WIN => reg_win.get(),
+                PDISP_EVT_STAT_AWAKEN_OTHER => reg_other.get(),
+                _ => u32::MAX,
+            },
+            |addr, val| {
+                writes.push((addr, val));
+                if addr == PDISP_EVT_STAT_AWAKEN_WIN {
+                    reg_win.set(reg_win.get() & !val);
+                } else if addr == PDISP_EVT_STAT_AWAKEN_OTHER {
+                    reg_other.set(reg_other.get() & !val);
+                }
+            },
+        ).1;
+        assert!(hit0);
+        assert_eq!(writes.as_slice(), &[(PDISP_EVT_STAT_AWAKEN_WIN, 1 << 0)]);
+        assert_eq!(reg_win.get(), 0b0010, "head 1 bit must survive head 0 W1C clear");
+
+        // 2. Re-polling head 0 returns false with no write; Core poll clears ONLY bit 0 of 0x61185c.
+        writes.clear();
+        assert!(!ev.poll_and_clear_awaken_hw_with(
+            false,
+            0,
+            |_| reg_win.get(),
+            |a, v| writes.push((a, v)),
+        ).1);
+        assert!(writes.is_empty());
+
+        let hit_core = ev.poll_and_clear_awaken_hw_with(
+            true,
+            0,
+            |addr| match addr {
+                PDISP_EVT_STAT_AWAKEN_OTHER => reg_other.get(),
+                _ => u32::MAX,
+            },
+            |addr, val| {
+                writes.push((addr, val));
+                if addr == PDISP_EVT_STAT_AWAKEN_OTHER {
+                    reg_other.set(reg_other.get() & !val);
+                }
+            },
+        ).1;
+        assert!(hit_core);
+        assert_eq!(writes.as_slice(), &[(PDISP_EVT_STAT_AWAKEN_OTHER, 1)]);
+        assert_eq!(reg_other.get(), 0);
+
+        // 3. Hot-unplugged GPU (all-ones 0xffff_ffff) returns false and performs zero writes.
+        writes.clear();
+        assert!(!ev.poll_and_clear_awaken_hw_with(
+            false,
+            0,
+            |_| u32::MAX,
+            |a, v| writes.push((a, v)),
+        ).1);
+        assert!(!ev.poll_and_clear_awaken_hw_with(
+            true,
+            0,
+            |_| u32::MAX,
+            |a, v| writes.push((a, v)),
+        ).1);
+        assert!(writes.is_empty());
+
+        // 4. Sleep-quiesced `Events` never touches BAR0 even with a non-null `pci` pointer.
+        let mut ev = GSP_EVENT_EMPTY.into_inner();
+        ev.pci = core::ptr::dangling_mut();
+        ev.set_sleep_quiesced(true);
+        assert!(!ev.poll_and_clear_awaken_hw(false, 0).1);
+        assert!(!ev.poll_and_clear_awaken_hw(true, 0).1);
+    }
+
+    #[test]
+    fn ack_awaken_hw_and_poll_are_mutually_exclusive_under_disp_irq_guard() {
+        use core::cell::{Cell, RefCell};
+        use core::sync::atomic::AtomicU32 as Reg;
+        use std::sync::{Arc, Barrier};
+
+        // 1. Verify trailing BAR0 readback flush on both `ack_awaken_hw_locked` and
+        //    `poll_and_clear_awaken_hw_with` (W1C write strictly followed by readback).
+        let ops: RefCell<std::vec::Vec<(&'static str, u32, u32)>> =
+            RefCell::new(std::vec::Vec::new());
+        let win_reg = Cell::new(1u32 << 0);
+        let core_reg = Cell::new(1u32);
+        let (w, c) = Events::ack_awaken_hw_locked(
+            u32::MAX,
+            true,
+            |addr| {
+                let v = match addr {
+                    PDISP_EVT_STAT_AWAKEN_WIN => win_reg.get(),
+                    PDISP_EVT_STAT_AWAKEN_OTHER => core_reg.get(),
+                    _ => 0,
+                };
+                ops.borrow_mut().push(("rd", addr, v));
+                v
+            },
+            |addr, val| {
+                ops.borrow_mut().push(("wr", addr, val));
+                if addr == PDISP_EVT_STAT_AWAKEN_WIN {
+                    win_reg.set(win_reg.get() & !val);
+                } else if addr == PDISP_EVT_STAT_AWAKEN_OTHER {
+                    core_reg.set(core_reg.get() & !val);
+                }
+            },
+        );
+        assert_eq!((w, c), (1, true));
+        assert_eq!(
+            ops.borrow().last().copied(),
+            Some(("rd", PDISP_EVT_STAT_AWAKEN_OTHER, 0))
+        );
+
+        ops.borrow_mut().clear();
+        let ev = Events::new_running_for_test();
+        let win_reg2 = Cell::new(1u32 << 2);
+        assert!(ev.poll_and_clear_awaken_hw_with(
+            false,
+            2,
+            |addr| {
+                let v = if addr == PDISP_EVT_STAT_AWAKEN_WIN {
+                    win_reg2.get()
+                } else {
+                    0
+                };
+                ops.borrow_mut().push(("rd", addr, v));
+                v
+            },
+            |addr, val| {
+                ops.borrow_mut().push(("wr", addr, val));
+                if addr == PDISP_EVT_STAT_AWAKEN_WIN {
+                    win_reg2.set(win_reg2.get() & !val);
+                }
+            },
+        ).1);
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ("rd", PDISP_EVT_STAT_AWAKEN_WIN, 1 << 2),
+                ("wr", PDISP_EVT_STAT_AWAKEN_WIN, 1 << 2),
+                ("rd", PDISP_EVT_STAT_AWAKEN_WIN, 0),
+            ]
+        );
+
+        struct SyncEv(&'static Events);
+        // SAFETY: only atomic fields and the fixture's PCI mutex are shared.
+        unsafe impl Send for SyncEv {}
+
+        let mut events = Events::new_running_for_test();
+        events.pci = core::ptr::dangling_mut();
+        let ev = std::boxed::Box::leak(std::boxed::Box::new(events));
+        let ev: &'static Events = ev;
+        let hw = Arc::new(Reg::new(1));
+        let entered = Arc::new(Barrier::new(2));
+        let irq_hw = Arc::clone(&hw);
+        let irq_entered = Arc::clone(&entered);
+        let irq_ev = SyncEv(ev);
+        let irq = std::thread::spawn(move || {
+            let irq_ev = irq_ev;
+            irq_ev.0.ack_awaken_irq(
+                |addr| {
+                    if addr == PDISP_EVT_STAT_AWAKEN_WIN {
+                        irq_hw.load(Ordering::Acquire)
+                    } else {
+                        0
+                    }
+                },
+                |_, bits| {
+                    irq_hw.fetch_and(!bits, Ordering::AcqRel);
+                    irq_entered.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                },
+            )
+        });
+        entered.wait();
+        let (guard, hit) = ev.poll_and_clear_awaken_hw_with(
+            false,
+            0,
+            |_| hw.load(Ordering::Acquire),
+            |_, bits| {
+                hw.fetch_and(!bits, Ordering::AcqRel);
+            },
+        );
+        assert!(!hit);
+        assert_eq!(ev.take_awaken_win_masked(1), 1);
+        drop(guard);
+        assert!(irq.join().unwrap());
+    }
+
+    #[test]
+    fn kcb_take_and_sync_extracts_queued_entry_and_waits_for_executing_callback() {
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        static FINISHED: AtomicBool = AtomicBool::new(false);
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn slow_cb(
+            _arg: *mut c_void,
+            _ev: *mut c_void,
+            _h_event: u32,
+            _data: u32,
+            _status: u32,
+        ) {
+            ENTERED.store(true, Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            CALLS.fetch_add(1, Ordering::AcqRel);
+            FINISHED.store(true, Ordering::Release);
+        }
+
+        ENTERED.store(false, Ordering::Release);
+        FINISHED.store(false, Ordering::Release);
+        CALLS.store(0, Ordering::Release);
+
+        let q: &'static KcbQueue<16> =
+            std::boxed::Box::leak(std::boxed::Box::new(KcbQueue::new()));
+        let mk = |h: u32| PendingKernelCb {
+            gpu: 0x42,
+            client: 0xc1d0,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+            h_event: h,
+            data: 0,
+            status: 0,
+            callback_fn: slow_cb as *const () as usize as u64,
+            callback_arg: u64::from(h),
+            ev_data: [0, 0],
+            ev_data_words: 0,
+        };
+
+        // 1. Queued entry is extracted cleanly and zeroed in ring so dispatch() skips it.
+        assert!(q.queue(mk(0xe001)));
+        assert!(q.queue(mk(0xe002)));
+        assert!(q.queue(PendingKernelCb { data: 7, ..mk(0xe001) }));
+        let taken = q.take_and_sync(0x42, 0xc1d0, 0xe001).expect("queued cb taken");
+        assert_eq!(taken.h_event, 0xe001);
+        assert_eq!(taken.data, 0);
+        assert_eq!(q.take_and_sync(0x42, 0xc1d0, 0xe001).unwrap().data, 7);
+        assert!(q.take_and_sync(0x42, 0xc1d0, 0xe001).is_none());
+
+        // 2. While dispatch() executes 0xe002, take_and_sync waits until execution returns.
+        let disp_thread = std::thread::spawn(move || q.dispatch());
+        while !ENTERED.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        let taken_while_exec = q.take_and_sync(0x42, 0xc1d0, 0xe002);
+        assert!(
+            FINISHED.load(Ordering::Acquire),
+            "take_and_sync must not return while callback is still executing"
+        );
+        assert!(taken_while_exec.is_none());
+        disp_thread.join().unwrap();
+        assert_eq!(CALLS.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn kcb_take_all_queued_extracts_all_matching_entries_in_one_pass_in_order() {
+        static OTHER_CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn count_other(
+            _arg: *mut c_void,
+            _ev: *mut c_void,
+            _h_event: u32,
+            _data: u32,
+            _status: u32,
+        ) {
+            OTHER_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+        OTHER_CALLS.store(0, Ordering::Release);
+        let q = KcbQueue::<8>::new();
+        let mk = |h: u32, data: u32| PendingKernelCb {
+            gpu: 0x42,
+            client: 0xc1d0,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+            h_event: h,
+            data,
+            status: data + 10,
+            callback_fn: count_other as *const () as usize as u64,
+            callback_arg: u64::from(h),
+            ev_data: [data, data + 1],
+            ev_data_words: 2,
+        };
+        assert!(q.queue(mk(0xe001, 1)));
+        assert!(q.queue(mk(0xe002, 99)));
+        assert!(q.queue(mk(0xe001, 2)));
+        assert!(q.queue(mk(0xe001, 3)));
+        assert_eq!(q.count_matching(0x42, 0xc1d0, 0xe001), 3);
+
+        let mut got = std::vec::Vec::new();
+        q.take_all_queued(0x42, 0xc1d0, 0xe001, |cb| got.push(cb.data));
+        assert_eq!(got, std::vec![1, 2, 3]);
+        assert_eq!(q.count_matching(0x42, 0xc1d0, 0xe001), 0);
+
+        // Dispatching afterwards invokes only the unrelated 0xe002 entry, never 0xe001.
+        q.dispatch();
+        assert_eq!(OTHER_CALLS.load(Ordering::Acquire), 1);
     }
 }
 

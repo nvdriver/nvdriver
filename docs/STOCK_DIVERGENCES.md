@@ -4188,6 +4188,25 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_commit_head`), `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_plane_atomic_check`), comment `stock divergence SD-4866c`.
 - **Status:** open.
 
+### SD-3364: display AWAKEN callbacks bypass the node lock, and `RM_FREE` delivers a pending one before it returns
+- **Stock:** notifies the AWAKEN listeners of a display channel from its display interrupt service (`kern_disp.c:1207-1215`).
+  Whether stock's event free delivers a completion that is still pending has not been checked.
+- **nvdriver:** a table of its own (`FAST_DISP_AWAKEN`) lets the interrupt thread call the kernel callbacks (`0x78`,
+  `0x7e`) of window and core channels without `nv_rs_rmapi_lock`. It is off while any AWAKEN listener is not in the
+  table; the event ring delivers then. `RM_FREE` of such an event by nvidia-modeset polls and clears the channel's
+  AWAKEN status, takes what is still queued for the event, and calls the callback after both RM locks are released but
+  before the free returns. A free waits for a callback that runs on another thread, not for one on its own thread. For
+  a callback from the table that wait holds `nv_rs_rmapi_lock`, so such a callback must not wait for that lock while
+  another thread frees its event.
+- **Why:** the interrupt thread could lose the race for the lock against the free. The free then dropped the completion
+  and nvidia-modeset reported a flip timeout.
+- **Stock's likely reason:** guess: stock's interrupt path does not wait for a lock that the free holds for long.
+- **Suspect it when:** nvidia-modeset logs `Flip event timeout`, a flip completes twice or after its event was freed, or
+  an `RM_FREE` of a display event hangs.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`dispatch_fast_disp_awaken`, `flush_disp_awaken_on_free`), comment `stock
+  divergence SD-3364`.
+- **Status:** open.
+
 ## DRM
 
 ### SD-5246: Non-GPL fallbacks in `nvidia_rs_modeset.c` and `nvidia_rs_drm.c` for DMA-BUF, `mmgrab`, `hrtimer`, `platform_device`, and `split_page`

@@ -910,21 +910,30 @@ pub(crate) unsafe fn test_iface_registry() -> &'static mut UvmInterfaceRegistry 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) mod test_locks {
     std::thread_local! {
+        static DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
         pub(crate) static API_TRYLOCK_BUSY_COUNT: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rm_api_lock() {}
+    extern "C" fn nv_rs_rm_api_lock() {
+        DEPTH.set(DEPTH.get() + 1);
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rm_api_trylock() -> bool {
         let remaining = API_TRYLOCK_BUSY_COUNT.get();
         API_TRYLOCK_BUSY_COUNT.set(remaining.saturating_sub(1));
-        remaining == 0
+        if remaining != 0 || DEPTH.get() != 0 {
+            return false;
+        }
+        nv_rs_rm_api_lock();
+        true
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rm_api_unlock() {}
+    extern "C" fn nv_rs_rm_api_unlock() {
+        DEPTH.set(DEPTH.get().saturating_sub(1));
+    }
 }
 
 /// Registers a live GPU in the RM↔UVM interface table with its live PCI/BAR0/DMA/PMA metadata.

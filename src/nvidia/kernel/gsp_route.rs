@@ -2710,6 +2710,7 @@ fn drop_client(gpu: u32, client: u32) {
 /// is not aliased; pass `None` only when no `Node` borrow is active.
 pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::GpuNiceTable>) {
     unpublish_fast_semsurf_gpu(gpu);
+    unpublish_fast_disp_awaken_gpu(gpu);
     purge_deferred_kcbs_gpu(gpu);
     kcb_track_remove_all_gpu(gpu);
     disp_bind_track_remove_gpu(gpu);
@@ -4653,10 +4654,13 @@ pub(crate) fn pre_for_file(
     owed_sink: Option<&mut OwedCtrlSink>,
 ) -> Option<i32> {
     clear_pre_unmapped_dma();
+    clear_flushed_disp_awaken();
+    clear_pending_disp_awaken_free();
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
         let (client, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
-        if client != 0 && node.server.client_owner(client) == Some(owner) {
+        let client_owned = client != 0 && node.server.client_owner(client) == Some(owner);
+        if client_owned {
             if object == client {
                 unpublish_fast_semsurf_client(client);
             } else if object != 0 {
@@ -4669,6 +4673,14 @@ pub(crate) fn pre_for_file(
             if let Some(st) = pre_free(node, owner, client, parent, object) {
                 wr(top, 12, st);
                 return Some(0);
+            }
+            // Snapshot any display AWAKEN kernel callback before native `RM_FREE` deletes the
+            // event record, without deactivating `FAST_DISP_AWAKEN` or polling hardware yet.
+            // The actual flush and deactivation run inside `cancel_kernel_event()` only when
+            // native `RM_FREE` commits to destroying the event, so a refused free never creates
+            // a deactivation coverage gap or stages a duplicate callback for a retained listener.
+            if client_owned && object != 0 {
+                snapshot_disp_awaken_free(node, owner, client, object);
             }
             if accepted {
                 unbind_ctxdmas_of(node, owner, client, object);
@@ -7795,6 +7807,7 @@ pub(crate) fn post(
     if value != 0 {
         node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
         clear_pre_unmapped_dma();
+        clear_pending_disp_awaken_free();
         return;
     }
     match escape {
@@ -7887,6 +7900,7 @@ pub(crate) fn post(
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             let st = rd(top, 12);
             if st != 0 {
+                clear_pending_disp_awaken_free();
                 // A retained root is the only case where this escape still has work: `free_client`
                 // keeps the `CLASS_ROOT` mirror when the firmware does not confirm the free, and a
                 // retry gets either `INVALID_OBJECT_HANDLE` (native object gone) or `INVALID_CLIENT`
@@ -7905,11 +7919,16 @@ pub(crate) fn post(
                     // park the DMA buffers of a client whose mirror this free just dropped,
                     // with nothing left that could free them later.
                     wr(top, 12, free_client(&mut node.gpu_nice, root, owner));
+                } else if object != root {
+                    if let Some(ev) = node.classes.events.event(root, object) {
+                        maybe_publish_fast_disp_awaken(node, ev.gpu_id, root, object);
+                    }
                 }
                 clear_pre_unmapped_dma();
                 return;
             }
             if object == root {
+                clear_pending_disp_awaken_free();
                 // Authorize by the file that asked for this free, not by a mirror found by number.
                 // A retained mirror of another file can hold the same number, and taking its owner
                 // would run the firmware and scheduler cleanup for that other client while leaving
@@ -7923,6 +7942,9 @@ pub(crate) fn post(
                     wr(top, 12, st);
                 }
             } else {
+                // Native `RM_FREE` succeeded: clear any unconsumed display AWAKEN free snapshot
+                // (normal event frees already consumed and flushed it inside `cancel_kernel_event`).
+                clear_pending_disp_awaken_free();
                 if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true) {
                     let st = err(r);
                     if st != 0 {
@@ -10425,10 +10447,13 @@ fn post_alloc(
                 eff_class,
                 err(r),
             );
-            if r != Ok(0) {
-                return Some(if is_event { 0 } else { status(r) });
-            }
-            Some(
+            let st = if r != Ok(0) {
+                if is_event {
+                    0
+                } else {
+                    status(r)
+                }
+            } else {
                 record(
                     g,
                     Mirror {
@@ -10437,8 +10462,12 @@ fn post_alloc(
                     },
                 )
                 .err()
-                .unwrap_or(0),
-            )
+                .unwrap_or(0)
+            };
+            if st == 0 && is_event {
+                maybe_publish_fast_disp_awaken(node, par.gpu, client, object);
+            }
+            Some(st)
         }
         // NV50_MEMORY_VIRTUAL (`0x50a0`): host-side in Node; sparsify GA10x page tables
         // immediately when `NVOS32_ALLOC_FLAGS_SPARSE` (`0x0400_0000`) is set.
@@ -10603,6 +10632,7 @@ fn rm_free_object(
     // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
     // returning to the caller, including on `ENDING`/`QUARANTINED` slots that still
     // retain `Ga10xGpu` for live callback ownership.
+    unpublish_fast_disp_awaken_object(root, object);
     crate::ga10x_events::SEMSURF_KCB.cancel(root, object);
     if kcb_may_exist(root, object) {
         purge_deferred_kcbs(root, object);
@@ -11104,61 +11134,29 @@ fn channel(
 /// Display DMA/PIO channel classes requiring `0x2080_0a58` (`INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER`)
 /// before `GSP_RM_ALLOC` (`kdispSetPushBufferParamsToPhysical_IMPL`, `0x1a5d10`).
 #[inline]
-fn is_disp_channel_class(class: u32) -> bool {
+fn is_disp_win_channel_class(class: u32) -> bool {
+    matches!(class, 0xc37e | 0xc57e | 0xc67e | 0xc97e | 0xca7e | 0xcb7e)
+}
+
+#[inline]
+fn is_disp_core_channel_class(class: u32) -> bool {
     matches!(
         class,
-        0xc37d
-            | 0xc57d
-            | 0xc67d
-            | 0xc77d
-            | 0xc97d
-            | 0xca7d
-            | 0xcb7d
-            | 0xc37e
-            | 0xc57e
-            | 0xc67e
-            | 0xc97e
-            | 0xca7e
-            | 0xcb7e
-            | 0xc37b
-            | 0xc57b
-            | 0xc67b
-            | 0xc97b
-            | 0xca7b
-            | 0xcb7b
-            | 0xc37a
-            | 0xc57a
-            | 0xc67a
-            | 0xc97a
-            | 0xca7a
-            | 0xcb7a
+        0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d | 0xca7d | 0xcb7d
     )
 }
 
 #[inline]
+fn is_disp_channel_class(class: u32) -> bool {
+    is_disp_dma_channel_class(class)
+        || matches!(class, 0xc37a | 0xc57a | 0xc67a | 0xc97a | 0xca7a | 0xcb7a)
+}
+
+#[inline]
 fn is_disp_dma_channel_class(class: u32) -> bool {
-    matches!(
-        class,
-        0xc37d
-            | 0xc57d
-            | 0xc67d
-            | 0xc77d
-            | 0xc97d
-            | 0xca7d
-            | 0xcb7d
-            | 0xc37e
-            | 0xc57e
-            | 0xc67e
-            | 0xc97e
-            | 0xca7e
-            | 0xcb7e
-            | 0xc37b
-            | 0xc57b
-            | 0xc67b
-            | 0xc97b
-            | 0xca7b
-            | 0xcb7b
-    )
+    is_disp_core_channel_class(class)
+        || is_disp_win_channel_class(class)
+        || matches!(class, 0xc37b | 0xc57b | 0xc67b | 0xc97b | 0xca7b | 0xcb7b)
 }
 
 /// One SINGLE or REPEAT notification action CPU-RM keeps for an object's notifier index (`Subdevice::notifyActions`,
@@ -11486,6 +11484,7 @@ pub(crate) fn sync_fast_nonstall_table(node: &Node) {
     LAST_FAST_EV_GEN.store(ev_gen, Ordering::Relaxed);
     LAST_FAST_ACT_GEN.store(act_gen, Ordering::Relaxed);
     LAST_FAST_ASYNC.store(has_async, Ordering::Relaxed);
+    sync_fast_disp_awaken_flags(node);
 
     let entries = unsafe { &mut *core::ptr::addr_of_mut!(FAST_NONSTALL_ENTRIES) };
     let gpus = unsafe { &mut *core::ptr::addr_of_mut!(FAST_NONSTALL_GPUS) };
@@ -11537,14 +11536,18 @@ enum KcbQueueOutcome {
 
 #[derive(Clone, Copy)]
 struct DeferredKernelCb {
+    batch: u64,
     used: bool,
     gpu: u32,
+    seq: u64,
     cb: crate::ga10x_events::PendingKernelCb,
 }
 
 const EMPTY_DEFERRED_KCB: DeferredKernelCb = DeferredKernelCb {
+    batch: 0,
     used: false,
     gpu: 0,
+    seq: 0,
     cb: crate::ga10x_events::PendingKernelCb {
         gpu: 0,
         client: 0,
@@ -11561,8 +11564,41 @@ const EMPTY_DEFERRED_KCB: DeferredKernelCb = DeferredKernelCb {
 
 static mut DEFERRED_KCBS: [DeferredKernelCb; DEFERRED_KCB_CAP] =
     [EMPTY_DEFERRED_KCB; DEFERRED_KCB_CAP];
+static mut DEFERRED_KCB_SEQ: u64 = 0;
 static mut DEFERRED_KCB_OVERFLOW: crate::kernel_vec::KernelVec<DeferredKernelCb> =
     crate::kernel_vec::KernelVec::new();
+
+#[inline]
+fn next_deferred_kcb_seq_locked(_guard: &FastSemSurfLockGuard) -> u64 {
+    // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing monotonic sequence assignment.
+    let seq = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_SEQ) };
+    *seq = seq.wrapping_add(1);
+    *seq
+}
+
+/// Finds the matching deferred callback with the earliest enqueue `seq` across both
+/// `DEFERRED_KCBS` and `ov` (`(is_overflow, index)`).
+#[inline]
+fn find_oldest_deferred_kcb_locked(
+    _guard: &FastSemSurfLockGuard,
+    ov: &[DeferredKernelCb],
+    mut matches: impl FnMut(&DeferredKernelCb) -> bool,
+) -> Option<(bool, usize)> {
+    // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing reads of `DEFERRED_KCBS`.
+    let buf = unsafe { &*core::ptr::addr_of!(DEFERRED_KCBS) };
+    let mut best: Option<(bool, usize, u64)> = None;
+    for (idx, slot) in buf.iter().enumerate() {
+        if matches(slot) && best.is_none_or(|(_, _, s)| slot.seq < s) {
+            best = Some((false, idx, slot.seq));
+        }
+    }
+    for (idx, slot) in ov.iter().enumerate() {
+        if matches(slot) && best.is_none_or(|(_, _, s)| slot.seq < s) {
+            best = Some((true, idx, slot.seq));
+        }
+    }
+    best.map(|(is_ov, idx, _)| (is_ov, idx))
+}
 
 #[inline]
 fn same_deferred_kcb(
@@ -11970,6 +12006,66 @@ fn purge_deferred_kcbs_scoped(client: u32, h_event: u32, authorized: Option<&[u3
     }
 }
 
+/// Claim matching entries in place. The node lock protects the overflow vector
+/// even if another producer grows it before the batch is delivered.
+fn detach_deferred_awaken(gpu: u32, client: u32, handle: u32, id: u64) -> usize {
+    let _guard = FastSemSurfLockGuard::acquire();
+    // SAFETY: the fast lock protects the static slots and the caller holds the node lock.
+    let (buf, ov) = unsafe {
+        (&mut *core::ptr::addr_of_mut!(DEFERRED_KCBS),
+         &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW))
+    };
+    let mut count = 0;
+    for slot in buf.iter_mut().chain(ov.as_mut_slice()) {
+        if slot.used && slot.gpu == gpu && slot.cb.client == client && slot.cb.h_event == handle {
+            slot.used = false;
+            slot.batch = id;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn pop_deferred_awaken(id: u64) -> Option<crate::ga10x_events::PendingKernelCb> {
+    // SAFETY: callers hold neither RM lock and release the node lock before invoking callbacks.
+    let _node = unsafe { crate::rmapi_node::RmapiNodeLockGuard::acquire() };
+    // SAFETY: the node lock serializes the overflow vector.
+    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
+    let cb = {
+        let guard = FastSemSurfLockGuard::acquire();
+        let (overflow, idx) = find_oldest_deferred_kcb_locked(&guard, ov.as_slice(), |slot| {
+            slot.batch == id
+        })?;
+        let slot = if overflow {
+            &mut ov.as_mut_slice()[idx]
+        } else {
+            // SAFETY: the fast lock protects the selected static slot.
+            unsafe { &mut (*core::ptr::addr_of_mut!(DEFERRED_KCBS))[idx] }
+        };
+        slot.batch = 0;
+        slot.cb
+    };
+    ov.retain(|slot| slot.used || slot.batch != 0);
+    if ov.is_empty() {
+        ov.clear_and_free();
+    }
+    Some(cb)
+}
+
+#[cfg(test)]
+fn take_deferred_kcb(
+    gpu: u32,
+    client: u32,
+    h_event: u32,
+    mut collect: impl FnMut(crate::ga10x_events::PendingKernelCb),
+) {
+    let id = next_awaken_batch();
+    detach_deferred_awaken(gpu, client, h_event, id);
+    while let Some(cb) = pop_deferred_awaken(id) {
+        collect(cb);
+    }
+}
+
 /// Drops all deferred kernel callbacks for `gpu` on GPU teardown.
 fn purge_deferred_kcbs_gpu(gpu: u32) {
     {
@@ -11988,37 +12084,60 @@ fn purge_deferred_kcbs_gpu(gpu: u32) {
     }
 }
 
-/// Attempts to flush deferred kernel callbacks for `gpu` into `g.ev.kcb_ring`.
+/// Attempts to flush deferred kernel callbacks for `gpu` into `g.ev.kcb_ring` in enqueue order.
 /// Returns `true` if all deferred callbacks for `gpu` were queued, or `false` if the ring filled.
 pub(crate) fn flush_deferred_kcbs(g: &crate::ga10x::Ga10xGpu, gpu: u32) -> bool {
-    {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, exclusively serializing `DEFERRED_KCB_OVERFLOW`.
+    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
+    let mut ring_full = false;
+    let mut ov_removed = false;
+    loop {
         let guard = FastSemSurfLockGuard::acquire();
-        let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
-        for slot in buf.iter_mut() {
-            if slot.used && slot.gpu == gpu {
+        let chosen =
+            find_oldest_deferred_kcb_locked(&guard, ov.as_slice(), |slot| slot.used && slot.gpu == gpu);
+        match chosen {
+            Some((false, idx)) => {
+                // SAFETY: `guard` protects `DEFERRED_KCBS` and `idx < DEFERRED_KCB_CAP`.
+                let slot = unsafe { &mut (*core::ptr::addr_of_mut!(DEFERRED_KCBS))[idx] };
                 if queue_kernel_cb_tracked_locked(&guard, g, gpu, slot.cb) {
                     slot.used = false;
                 } else {
-                    return false;
+                    ring_full = true;
+                    break;
                 }
             }
+            Some((true, idx)) => {
+                let slot = &mut ov.as_mut_slice()[idx];
+                if queue_kernel_cb_tracked_locked(&guard, g, gpu, slot.cb) {
+                    slot.used = false;
+                    ov_removed = true;
+                } else {
+                    ring_full = true;
+                    break;
+                }
+            }
+            None => break,
         }
     }
-    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
-    let mut ring_full = false;
-    ov.retain(|slot| {
-        if slot.used && slot.gpu == gpu && !ring_full {
-            if queue_kernel_cb_tracked(g, gpu, slot.cb) {
-                return false;
-            }
-            ring_full = true;
+    if ov_removed {
+        ov.retain(|slot| slot.used || slot.batch != 0);
+        if ov.is_empty() {
+            ov.clear_and_free();
         }
-        true
-    });
-    if ov.is_empty() {
-        ov.clear_and_free();
+    }
+    if !ring_full {
+        refresh_awaken_deferred(g.events(), gpu);
     }
     !ring_full
+}
+
+/// Called under the node lock once the overflow vector has no entries for this GPU.
+fn refresh_awaken_deferred(events: &crate::ga10x_events::Events, gpu: u32) {
+    let _guard = FastSemSurfLockGuard::acquire();
+    // SAFETY: the fast lock protects the static deferred slots.
+    let buf = unsafe { &*core::ptr::addr_of!(DEFERRED_KCBS) };
+    let pending = buf.iter().any(|slot| slot.used && slot.gpu == gpu);
+    events.awaken_deferred.store(pending, core::sync::atomic::Ordering::Release);
 }
 
 /// Counts free slots in `DEFERRED_KCBS` under `FastSemSurfLockGuard`.
@@ -12026,7 +12145,7 @@ pub(crate) fn flush_deferred_kcbs(g: &crate::ga10x::Ga10xGpu, gpu: u32) -> bool 
 fn deferred_kcb_free_slots() -> usize {
     let _guard = FastSemSurfLockGuard::acquire();
     let buf = unsafe { &*core::ptr::addr_of!(DEFERRED_KCBS) };
-    buf.iter().filter(|s| !s.used).count()
+    buf.iter().filter(|s| !s.used && s.batch == 0).count()
 }
 
 fn defer_kcb_inner(
@@ -12041,6 +12160,7 @@ fn defer_kcb_inner(
         if e.kcb_is_stopped() {
             return KcbQueueOutcome::Stopped;
         }
+        e.awaken_deferred.store(true, core::sync::atomic::Ordering::Release);
     }
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
     if coalesce {
@@ -12055,7 +12175,7 @@ fn defer_kcb_inner(
     let mut free_count = 0usize;
     let mut first_free: Option<usize> = None;
     for (idx, slot) in buf.iter().enumerate() {
-        if !slot.used {
+        if !slot.used && slot.batch == 0 {
             if first_free.is_none() {
                 first_free = Some(idx);
             }
@@ -12066,9 +12186,12 @@ fn defer_kcb_inner(
         return KcbQueueOutcome::Full;
     }
     if let Some(idx) = first_free {
+        let seq = next_deferred_kcb_seq_locked(&_guard);
         buf[idx] = DeferredKernelCb {
+            batch: 0,
             used: true,
             gpu,
+            seq,
             cb,
         };
         kcb_track_add_locked(gpu, cb.client, cb.h_event);
@@ -12092,11 +12215,17 @@ fn defer_kcb_or_grow_ev(
         KcbQueueOutcome::Stopped => return false,
         KcbQueueOutcome::Full => {}
     }
+    let seq = {
+        let guard = FastSemSurfLockGuard::acquire();
+        next_deferred_kcb_seq_locked(&guard)
+    };
     let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
     let pushed = ov
         .push(DeferredKernelCb {
+            batch: 0,
             used: true,
             gpu,
+            seq,
             cb,
         })
         .is_some();
@@ -12844,6 +12973,13 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 /// `_gpu`.
 #[inline(never)]
 pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
+    // When native `RM_FREE` commits to destroying a snapshotted display AWAKEN listener,
+    // flush any pending HW/SW/deferred/ring completion and atomically deactivate it in
+    // `FAST_DISP_AWAKEN` BEFORE cancellation discards queued entries.
+    if let Some(pending) = take_pending_disp_awaken_free_for(client, handle) {
+        flush_disp_awaken_on_free(pending);
+    }
+    unpublish_fast_disp_awaken_event(gpu, client, handle);
     if gpu != 0 {
         crate::ga10x_events::SEMSURF_KCB.cancel_scoped(client, handle, Some(&[gpu]));
     } else {
@@ -12963,6 +13099,7 @@ fn free_client(
     // session on another GPU, an unscoped purge would wipe that session's records and still leave
     // its firmware root bound.
     if !authorized.is_empty() {
+        unpublish_fast_disp_awaken_client(client, Some(authorized));
         crate::ga10x_events::SEMSURF_KCB.cancel_scoped(client, 0, Some(authorized));
     }
     if kcb_may_exist(client, 0) {
@@ -15176,6 +15313,904 @@ fn pump_fast_semsurf_waiters_inner(
         .0
 }
 
+/// Lock-decoupled fast table for NVDisplay Window/Core channel AWAKEN (`0x78`/`0x7e`,
+/// `notifyIndex == 0`) kernel callbacks. Lets `ga10x_thread` dispatch `CompletionNotifierEvent`
+/// (`nvkms-evo.c:4966-4974`, ISR/BH-safe via `nvkms_alloc_timer_with_ref_ptr`) directly outside
+/// `nv_rs_rmapi_lock` (matching stock `kern_disp.c:1207-1215`) while `nvRmApiFree` unpublishes,
+/// drains in-flight invocations, and flushes any already-fired AWAKEN synchronously outside RM
+/// locks before returning to `nvidia-modeset.ko` (zero dropped flips, zero UAF).
+const MAX_FAST_DISP_AWAKEN: usize = 64;
+
+#[derive(Clone, Copy)]
+struct FastDispAwaken {
+    active: bool,
+    queued: u64,
+    is_core: bool,
+    win_inst: u8,
+    gpu: u32,
+    client: u32,
+    source: u32,
+    handle: u32,
+    class: u32,
+    callback_fn: u64,
+    callback_arg: u64,
+}
+
+impl FastDispAwaken {
+    const EMPTY: Self = Self {
+        active: false,
+        queued: 0,
+        is_core: false,
+        win_inst: 0,
+        gpu: 0,
+        client: 0,
+        source: 0,
+        handle: 0,
+        class: 0,
+        callback_fn: 0,
+        callback_arg: 0,
+    };
+
+    #[inline(always)]
+    fn as_flushed(&self) -> FlushedDispAwaken {
+        FlushedDispAwaken {
+            class: self.class,
+            h_event: self.handle,
+            callback_fn: self.callback_fn,
+            callback_arg: self.callback_arg,
+            ..FlushedDispAwaken::default()
+        }
+    }
+}
+
+/// Flushed display AWAKEN kernel callback staged during `pre(0x29)` under `nv_rs_rmapi_lock`
+/// and invoked strictly outside all RM locks by `modeset_op_locked` before returning to
+/// `nvidia-modeset.ko`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FlushedDispAwaken {
+    ev_data: [u32; 2],
+    ev_data_words: u8,
+    data: u32,
+    status: u32,
+    pub(crate) class: u32,
+    pub(crate) h_event: u32,
+    pub(crate) callback_fn: u64,
+    pub(crate) callback_arg: u64,
+}
+
+static mut FAST_DISP_AWAKEN: [FastDispAwaken; MAX_FAST_DISP_AWAKEN] =
+    [FastDispAwaken::EMPTY; MAX_FAST_DISP_AWAKEN];
+static FAST_DISP_AWAKEN_INFLIGHT: [core::sync::atomic::AtomicU32; MAX_FAST_DISP_AWAKEN] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; MAX_FAST_DISP_AWAKEN];
+/// Token of the thread that runs the callback of each slot, 0 while none does. One consumer per
+/// GPU (`Events::begin_fast_awaken`) means at most one thread per slot.
+static FAST_DISP_AWAKEN_EXEC_THREAD: [core::sync::atomic::AtomicU64; MAX_FAST_DISP_AWAKEN] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_FAST_DISP_AWAKEN];
+static FAST_DISP_AWAKEN_COUNT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+static FAST_DISP_AWAKEN_OVERFLOW: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static FAST_DISP_AWAKEN_HAS_NONFAST: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[derive(Clone, Copy)]
+struct PendingDispAwakenFree {
+    ancestors: [u32; MAX_SUBTREE_DEPTH],
+    gpu_id: u32,
+    client: u32,
+    object: u32,
+    is_core: bool,
+    src_inst: u32,
+    other_listener: bool,
+    cb: FlushedDispAwaken,
+}
+
+/// Protected by `nv_rs_rmapi_lock`: snapshotted in `pre(0x29)` before native `RM_FREE` deletes
+/// the event record, consumed in `cancel_kernel_event()` only when native `RM_FREE` commits,
+/// and cleared on refusal or exit in `post(0x29)`.
+static mut PENDING_DISP_AWAKEN_FREE: Option<PendingDispAwakenFree> = None;
+
+// Protected by the node lock. A parent or client free may retire multiple
+// listeners without an individual AWAKEN snapshot.
+static mut MODESET_AWAKEN_JOINS: Option<u64> = None;
+
+pub(crate) fn begin_modeset_awaken_joins() {
+    // SAFETY: the caller holds the node lock across the entire free.
+    unsafe { *core::ptr::addr_of_mut!(MODESET_AWAKEN_JOINS) = Some(0) };
+}
+
+pub(crate) fn take_modeset_awaken_joins() -> u64 {
+    // SAFETY: the caller still holds the node lock.
+    unsafe { (*core::ptr::addr_of_mut!(MODESET_AWAKEN_JOINS)).take().unwrap_or(0) }
+}
+
+pub(crate) fn next_awaken_batch() -> u64 {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Queue entries remain in their original storage until this batch consumes them.
+pub(crate) struct FlushedAwakenBatch {
+    client: u32,
+    ancestors: [u32; MAX_SUBTREE_DEPTH],
+    head: u32,
+    deferred: usize,
+    ring: Option<crate::ga10x::AwakenRingPin>,
+    id: u64,
+    wait_mask: u64,
+    fast: u64,
+    fired: bool,
+    cb: FlushedDispAwaken,
+}
+
+/// Protected by `nv_rs_rmapi_lock` until `modeset_op_locked` takes the batch.
+static mut PENDING_FLUSHED_AWAKEN: Option<FlushedAwakenBatch> = None;
+
+#[inline]
+fn clear_pending_disp_awaken_free() {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` (or serialized test guard), exclusively guarding
+    // `PENDING_DISP_AWAKEN_FREE`.
+    unsafe {
+        *core::ptr::addr_of_mut!(PENDING_DISP_AWAKEN_FREE) = None;
+    }
+}
+
+#[inline]
+fn take_pending_disp_awaken_free_for(client: u32, object: u32) -> Option<PendingDispAwakenFree> {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` (or serialized test guard), exclusively guarding
+    // `PENDING_DISP_AWAKEN_FREE`.
+    let pending = unsafe { (*core::ptr::addr_of_mut!(PENDING_DISP_AWAKEN_FREE)).take() }?;
+    (pending.client == client && pending.object == object).then_some(pending)
+}
+
+#[inline]
+fn clear_flushed_disp_awaken() {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` (or serialized test guard), exclusively guarding
+    // `PENDING_FLUSHED_AWAKEN`.
+    unsafe {
+        *core::ptr::addr_of_mut!(PENDING_FLUSHED_AWAKEN) = None;
+    }
+}
+
+/// Steals any display AWAKEN callback flushed during the just-executed `RM_FREE`
+/// (caller holds `nv_rs_rmapi_lock`).
+#[inline]
+pub(crate) fn take_flushed_disp_awaken() -> Option<FlushedAwakenBatch> {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, exclusively guarding `PENDING_FLUSHED_AWAKEN`.
+    unsafe { (*core::ptr::addr_of_mut!(PENDING_FLUSHED_AWAKEN)).take() }
+}
+
+// Stack registrations allow nested flushes without allocating on the free path.
+// The fast lock protects the links. Only the owning thread accesses the pin.
+pub(crate) struct LocalAwakenPin {
+    id: u64,
+    client: u32,
+    handle: u32,
+    ancestors: [u32; MAX_SUBTREE_DEPTH],
+    has_ring: bool,
+    cancelled: core::cell::Cell<bool>,
+    thread: u64,
+    gpu: u32,
+    pin: core::cell::Cell<Option<crate::ga10x::AwakenRingPin>>,
+    next: core::cell::Cell<*const LocalAwakenPin>,
+}
+
+static mut LOCAL_AWAKEN_PINS: *const LocalAwakenPin = core::ptr::null();
+
+pub(crate) struct AwakenRegistration<'a>(&'a LocalAwakenPin);
+
+impl LocalAwakenPin {
+    pub(crate) fn new(batch: &mut FlushedAwakenBatch) -> Self {
+        Self {
+            id: batch.id,
+            client: batch.client,
+            handle: batch.cb.h_event,
+            ancestors: batch.ancestors,
+            has_ring: batch.ring.is_some(),
+            cancelled: core::cell::Cell::new(false),
+            thread: crate::ga10x_events::current_thread_token(),
+            gpu: batch.ring.as_ref().map_or(0, crate::ga10x::AwakenRingPin::gpu_id),
+            pin: core::cell::Cell::new(batch.ring.take()),
+            next: core::cell::Cell::new(core::ptr::null()),
+        }
+    }
+
+    pub(crate) fn register(&self) -> AwakenRegistration<'_> {
+        let _guard = FastSemSurfLockGuard::acquire();
+        // SAFETY: the fast lock serializes the list and the guard borrows this node until unlink.
+        unsafe {
+            self.next.set(LOCAL_AWAKEN_PINS);
+            LOCAL_AWAKEN_PINS = self;
+        }
+        AwakenRegistration(self)
+    }
+}
+
+impl Drop for AwakenRegistration<'_> {
+    fn drop(&mut self) {
+        let _guard = FastSemSurfLockGuard::acquire();
+        // SAFETY: the lock keeps every registered stack node live during traversal.
+        unsafe {
+            let mut link = core::ptr::addr_of_mut!(LOCAL_AWAKEN_PINS);
+            while *link != core::ptr::from_ref(self.0) {
+                link = (**link).next.as_ptr();
+            }
+            *link = self.0.next.get();
+        }
+    }
+}
+
+/// Join older matching batches after both RM locks are released. A nested
+/// free cancels the rest of its own batch instead of waiting on itself.
+pub(crate) fn join_flushed_awaken(client: u32, object: u32, boundary: u64) {
+    let me = crate::ga10x_events::current_thread_token();
+    let mut spins = 0;
+    loop {
+        let mut wait = false;
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: the fast lock keeps registered nodes live and protects their links.
+            unsafe {
+                let mut current = LOCAL_AWAKEN_PINS;
+                while let Some(node) = current.as_ref() {
+                    if node.id < boundary && node.client == client
+                        && nv_rs_core::gpu::display::vblank_drain_selects(
+                            client, object, true, node.handle, &node.ancestors,
+                        )
+                    {
+                        if node.thread == me {
+                            node.cancelled.set(true);
+                        } else {
+                            wait = true;
+                        }
+                    }
+                    current = node.next.get();
+                }
+            }
+        }
+        if !wait {
+            return;
+        }
+        crate::ga10x_events::spin_then_sleep_pause(&mut spins);
+    }
+}
+
+pub(crate) fn release_local_awaken_pins(gpu: u32) {
+    let thread = crate::ga10x_events::current_thread_token();
+    let _guard = FastSemSurfLockGuard::acquire();
+    // SAFETY: the lock protects the list and only this thread can access its own pins.
+    unsafe {
+        let mut current = LOCAL_AWAKEN_PINS;
+        while let Some(node) = current.as_ref() {
+            if node.thread == thread && node.gpu == gpu {
+                drop(node.pin.take());
+            }
+            current = node.next.get();
+        }
+    }
+}
+
+/// Invokes a display AWAKEN kernel callback (`0x78`/`0x7e`) strictly outside all RM locks
+/// and spinlocks.
+#[inline(never)]
+#[cfg(test)]
+fn invoke_flushed_disp_awaken(mut batch: FlushedAwakenBatch) {
+    let local = LocalAwakenPin::new(&mut batch);
+    let registration = local.register();
+    registration.invoke(batch);
+}
+
+impl AwakenRegistration<'_> {
+    #[inline(never)]
+    pub(crate) fn invoke(self, batch: FlushedAwakenBatch) {
+        let local = self.0;
+        let invoke_pending = |entry: &crate::ga10x_events::PendingKernelCb| {
+            if local.cancelled.get() {
+                return;
+            }
+            invoke_disp_awaken(FlushedDispAwaken {
+                class: entry.class,
+                h_event: entry.h_event,
+                callback_fn: entry.callback_fn,
+                callback_arg: entry.callback_arg,
+                ev_data: entry.ev_data,
+                ev_data_words: entry.ev_data_words,
+                data: entry.data,
+                status: entry.status,
+            });
+        };
+        wait_fast_disp_awaken_inflight(batch.wait_mask);
+        if local.has_ring {
+            while let Some(pin) = local.pin.take() {
+                let entry = pin.events().pop_awaken(batch.id, batch.head);
+                local.pin.set(Some(pin));
+                let Some(entry) = entry else { break };
+                invoke_pending(&entry);
+            }
+            if local.pin.take().is_none() {
+                // Teardown retired the ring. Discard the remaining detached callbacks.
+                if batch.deferred != 0 {
+                    while pop_deferred_awaken(batch.id).is_some() {}
+                }
+                return;
+            }
+        }
+        if batch.deferred != 0 {
+            while let Some(entry) = pop_deferred_awaken(batch.id) {
+                invoke_pending(&entry);
+            }
+        }
+        for _ in 0..batch.fast {
+            if local.cancelled.get() {
+                return;
+            }
+            invoke_disp_awaken(batch.cb);
+        }
+        if batch.fired && !local.cancelled.get() {
+            invoke_disp_awaken(batch.cb);
+        }
+    }
+}
+
+#[inline(never)]
+fn invoke_disp_awaken(cb: FlushedDispAwaken) {
+    crate::ga10x_events::invoke_kernel_cb_args(
+        cb.class,
+        cb.h_event,
+        cb.callback_fn,
+        cb.callback_arg,
+        cb.ev_data,
+        cb.ev_data_words,
+        cb.data,
+        cb.status,
+    );
+}
+
+/// Resolves an event's source object on `gpu` as an NVDisplay Window (`(false, win_inst)`) or
+/// Core (`(true, 0)`) channel. Returns `None` for non-display or out-of-range sources.
+#[inline]
+fn disp_awaken_channel(
+    node: &Node,
+    gpu: u32,
+    client: u32,
+    source: u32,
+    notify_index: u32,
+) -> Option<(bool, u32)> {
+    if notify_index & 0xffff != 0 {
+        return None;
+    }
+    let m_src = find(client, source)?;
+    if m_src.gpu != gpu {
+        return None;
+    }
+    let is_win = is_disp_win_channel_class(m_src.class);
+    let is_core = is_disp_core_channel_class(m_src.class);
+    if !is_win && !is_core {
+        return None;
+    }
+    if is_core {
+        return Some((true, 0));
+    }
+    let src_inst = node.classes.find(client, source).map_or(0, |en| en.instance);
+    if src_inst >= 32 {
+        return None;
+    }
+    Some((false, src_inst))
+}
+
+#[inline]
+fn is_fast_disp_awaken_published(gpu: u32, client: u32, handle: u32) -> bool {
+    let _guard = FastSemSurfLockGuard::acquire();
+    // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing reads of `FAST_DISP_AWAKEN`.
+    let table = unsafe { &*core::ptr::addr_of!(FAST_DISP_AWAKEN) };
+    table
+        .iter()
+        .any(|s| s.active && s.gpu == gpu && s.client == client && s.handle == handle)
+}
+
+#[inline]
+fn is_awaken_callback(class: u32, callback_fn: u64) -> bool {
+    callback_fn != 0
+        && matches!(
+            class,
+            nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK
+                | nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX
+        )
+}
+
+/// Recomputes `FAST_DISP_AWAKEN_HAS_NONFAST` and `FAST_DISP_AWAKEN_OVERFLOW` whenever
+/// `node.classes.events` changes (caller holds `nv_rs_rmapi_lock`). Any live display
+/// Window/Core AWAKEN registration missing from `FAST_DISP_AWAKEN` keeps fast dispatch
+/// disabled so it can never consume a shared channel bit on behalf of only a subset of
+/// live listeners.
+#[inline(never)]
+fn sync_fast_disp_awaken_flags(node: &Node) {
+    use core::sync::atomic::Ordering;
+
+    let mut has_nonfast = false;
+    let mut missing_fast = false;
+    for e in node.classes.events.events.iter().flatten() {
+        if disp_awaken_channel(node, e.gpu_id, e.client, e.source, e.notify_index).is_none()
+            || ga10x::get(e.gpu_id).is_none()
+        {
+            continue;
+        }
+        if !is_awaken_callback(e.class, e.callback_fn) {
+            has_nonfast = true;
+            continue;
+        }
+        if !missing_fast && !is_fast_disp_awaken_published(e.gpu_id, e.client, e.handle) {
+            missing_fast = true;
+        }
+    }
+    FAST_DISP_AWAKEN_HAS_NONFAST.store(has_nonfast, Ordering::Release);
+    FAST_DISP_AWAKEN_OVERFLOW.store(missing_fast, Ordering::Release);
+}
+
+/// Publishes a newly allocated display Window/Core AWAKEN event (`nidx == 0`) into
+/// `FAST_DISP_AWAKEN` (or flags `FAST_DISP_AWAKEN_HAS_NONFAST` for an OS-event `0x79` or
+/// unsupported callback class). Caller holds `nv_rs_rmapi_lock`.
+#[inline(never)]
+fn maybe_publish_fast_disp_awaken(node: &Node, gpu: u32, client: u32, handle: u32) {
+    use core::sync::atomic::Ordering;
+
+    let Some(ev) = node.classes.events.event(client, handle) else {
+        return;
+    };
+    if ev.gpu_id != gpu {
+        return;
+    }
+    let Some((is_core, src_inst)) =
+        disp_awaken_channel(node, gpu, client, ev.source, ev.notify_index)
+    else {
+        return;
+    };
+    if !is_awaken_callback(ev.class, ev.callback_fn) {
+        FAST_DISP_AWAKEN_HAS_NONFAST.store(true, Ordering::Release);
+        return;
+    }
+    let _guard = FastSemSurfLockGuard::acquire();
+    // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing mutable access to `FAST_DISP_AWAKEN`.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_DISP_AWAKEN) };
+    let mut free_slot: Option<usize> = None;
+    let mut i = 0usize;
+    while i < MAX_FAST_DISP_AWAKEN {
+        let slot = &table[i];
+        if slot.active && slot.gpu == gpu && slot.client == client && slot.handle == handle {
+            return;
+        }
+        if !slot.active
+            && free_slot.is_none()
+            && FAST_DISP_AWAKEN_INFLIGHT[i].load(Ordering::Acquire) == 0
+        {
+            free_slot = Some(i);
+        }
+        i += 1;
+    }
+    let Some(idx) = free_slot else {
+        FAST_DISP_AWAKEN_OVERFLOW.store(true, Ordering::Release);
+        return;
+    };
+    table[idx] = FastDispAwaken {
+        active: true,
+        queued: 0,
+        is_core,
+        win_inst: if is_core { 0 } else { src_inst as u8 },
+        gpu,
+        client,
+        source: ev.source,
+        handle,
+        class: ev.class,
+        callback_fn: ev.callback_fn,
+        callback_arg: ev.callback_arg,
+    };
+    FAST_DISP_AWAKEN_COUNT.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Deactivates active `FAST_DISP_AWAKEN` entries matching `pred` and takes a reuse-guard
+/// `INFLIGHT` pin on each matching slot.
+/// A flush only claims active entries. Other frees also join retired callbacks.
+/// Caller MUST hold `FastSemSurfLockGuard` and MUST
+/// call [`wait_fast_disp_awaken_inflight`] on the returned mask outside `FastSemSurfLockGuard`.
+#[inline]
+fn deactivate_fast_disp_awaken_locked<F: Fn(&FastDispAwaken) -> bool>(
+    _guard: &FastSemSurfLockGuard,
+    pred: F,
+    already_joined: Option<u64>,
+) -> u64 {
+    use core::sync::atomic::Ordering;
+
+    // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing mutable access to `FAST_DISP_AWAKEN`.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_DISP_AWAKEN) };
+    let mut wait_mask = 0u64;
+    let mut i = 0usize;
+    while i < MAX_FAST_DISP_AWAKEN {
+        let bit = 1u64 << i;
+        let retired_running = already_joined.is_some_and(|mask| {
+            mask & bit == 0 && FAST_DISP_AWAKEN_EXEC_THREAD[i].load(Ordering::Acquire) != 0
+        });
+        if (table[i].active || retired_running) && pred(&table[i]) {
+            if table[i].active {
+                table[i].active = false;
+                FAST_DISP_AWAKEN_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+            // Hold a reuse-guard pin until every in-flight `dispatch_fast_disp_awaken`
+            // invocation on this slot returns.
+            FAST_DISP_AWAKEN_INFLIGHT[i].fetch_add(1, Ordering::AcqRel);
+            wait_mask |= bit;
+        }
+        i += 1;
+    }
+    wait_mask
+}
+
+/// Waits outside `FastSemSurfLockGuard` for every in-flight `dispatch_fast_disp_awaken`
+/// invocation on slots in `bits` to complete, then releases the reuse-guard pins. An invocation
+/// on the calling thread (a callback that frees its own event) is not waited for: its own pin
+/// keeps the slot from being reused until it returns.
+#[inline(never)]
+pub(crate) fn wait_fast_disp_awaken_inflight(mut bits: u64) {
+    use core::sync::atomic::Ordering;
+
+    if bits == 0 {
+        return;
+    }
+    let me = crate::ga10x_events::current_thread_token();
+    while bits != 0 {
+        let idx = bits.trailing_zeros() as usize;
+        let mut spins = 0u32;
+        loop {
+            let exec_thread = FAST_DISP_AWAKEN_EXEC_THREAD[idx].load(Ordering::Acquire);
+            if exec_thread == 0 || exec_thread == me {
+                break;
+            }
+            crate::ga10x_events::spin_then_sleep_pause(&mut spins);
+        }
+        FAST_DISP_AWAKEN_INFLIGHT[idx].fetch_sub(1, Ordering::Release);
+        bits &= bits - 1;
+    }
+}
+
+#[inline(never)]
+fn unpublish_fast_disp_awaken_matching<F: Fn(&FastDispAwaken) -> bool>(pred: F) {
+    // SAFETY: the node lock serializes the modeset free scope and pending batch.
+    let joins = unsafe { &mut *core::ptr::addr_of_mut!(MODESET_AWAKEN_JOINS) };
+    // SAFETY: the node lock protects the batch until it is taken for delivery.
+    let batch = unsafe { &*core::ptr::addr_of!(PENDING_FLUSHED_AWAKEN) };
+    let covered = joins.unwrap_or(0) | batch.as_ref().map_or(0, |b| b.wait_mask);
+    let wait_mask = {
+        let guard = FastSemSurfLockGuard::acquire();
+        deactivate_fast_disp_awaken_locked(&guard, pred, Some(covered))
+    };
+    if let Some(mask) = joins {
+        *mask |= wait_mask;
+    } else {
+        wait_fast_disp_awaken_inflight(wait_mask);
+    }
+}
+
+fn unpublish_fast_disp_awaken_event(gpu: u32, client: u32, handle: u32) {
+    if client == 0 {
+        return;
+    }
+    unpublish_fast_disp_awaken_matching(|e| {
+        (gpu == 0 || e.gpu == gpu) && e.client == client && (handle == 0 || e.handle == handle)
+    });
+}
+
+fn unpublish_fast_disp_awaken_object(client: u32, object: u32) {
+    if client == 0 || object == 0 {
+        return;
+    }
+    unpublish_fast_disp_awaken_matching(|e| {
+        e.client == client && (e.handle == object || e.source == object)
+    });
+}
+
+fn unpublish_fast_disp_awaken_client(client: u32, authorized: Option<&[u32]>) {
+    if client == 0 {
+        return;
+    }
+    unpublish_fast_disp_awaken_matching(|e| {
+        e.client == client && authorized.is_none_or(|gpus| gpus.contains(&e.gpu))
+    });
+}
+
+pub(crate) fn unpublish_fast_disp_awaken_gpu(gpu: u32) {
+    unpublish_fast_disp_awaken_matching(|e| e.gpu == gpu);
+}
+
+/// Dispatches pending display Window/Core AWAKEN kernel callbacks for `gpu` strictly outside
+/// `nv_rs_rmapi_lock` and `nv_rs_rm_api_lock`. Queues matching listeners under the fast lock
+/// and pins only the callback being invoked (stock divergence SD-3364).
+#[inline(never)]
+pub(crate) fn dispatch_fast_disp_awaken(gpu: u32, ev: &crate::ga10x_events::Events) {
+    use core::sync::atomic::Ordering;
+
+    if FAST_DISP_AWAKEN_COUNT.load(Ordering::Acquire) == 0
+        || FAST_DISP_AWAKEN_OVERFLOW.load(Ordering::Acquire)
+        || FAST_DISP_AWAKEN_HAS_NONFAST.load(Ordering::Acquire)
+        || ev.kcb_is_stopped()
+    {
+        return;
+    }
+    if !ev.has_pending_awaken() {
+        return;
+    }
+    {
+        let _guard = FastSemSurfLockGuard::acquire();
+        if FAST_DISP_AWAKEN_OVERFLOW.load(Ordering::Acquire)
+            || FAST_DISP_AWAKEN_HAS_NONFAST.load(Ordering::Acquire)
+            || ev.kcb_is_stopped()
+            || ev.awaken_handoff.load(Ordering::Acquire)
+            || ev.awaken_deferred.load(Ordering::Acquire)
+        {
+            return;
+        }
+        // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing mutable access of `FAST_DISP_AWAKEN`.
+        let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_DISP_AWAKEN) };
+        let mut claim_win = 0u32;
+        let mut claim_core = false;
+        let mut i = 0usize;
+        while i < MAX_FAST_DISP_AWAKEN {
+            let e = &table[i];
+            if e.active && e.gpu == gpu {
+                if e.is_core {
+                    claim_core = true;
+                } else if e.win_inst < 32 {
+                    claim_win |= 1u32 << e.win_inst;
+                }
+            }
+            i += 1;
+        }
+        if ev.peek_awaken_win() & claim_win == 0 && (!claim_core || ev.peek_awaken_core() & 1 == 0) {
+            return;
+        }
+        // Reserve the consumer before clearing bits. A competing fast dispatcher
+        // can still count another assertion while the owner invokes a callback.
+        let owner = !ev.awaken_draining.load(Ordering::Acquire);
+        if owner && !ev.begin_fast_awaken(|cb| {
+            table.iter().any(|e| {
+                e.active && e.gpu == gpu && e.client == cb.client && e.handle == cb.h_event
+            })
+        }) {
+            ev.requeue_pending(1 << crate::ga10x_events::SLOT_DISP);
+            return;
+        }
+        let taken_win = if claim_win != 0 {
+            ev.take_awaken_win_masked(claim_win)
+        } else {
+            0
+        };
+        let taken_core = if claim_core {
+            ev.take_awaken_core() & 1
+        } else {
+            0
+        };
+        if taken_win == 0 && taken_core == 0 {
+            if owner {
+                ev.end_fast_awaken();
+            }
+            return;
+        }
+        for e in table.iter_mut() {
+            if e.active && e.gpu == gpu
+                && ((e.is_core && taken_core != 0)
+                    || (!e.is_core && (taken_win & (1u32 << e.win_inst)) != 0))
+            {
+                e.queued += 1;
+            }
+        }
+        if !owner {
+            return;
+        }
+    }
+    loop {
+        let (cb, inflight, exec_thread) = {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: the fast lock protects the slot through the transition to execution.
+            let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_DISP_AWAKEN) };
+            let Some(idx) = table.iter().position(|e| e.active && e.gpu == gpu && e.queued != 0)
+            else {
+                ev.end_fast_awaken();
+                break;
+            };
+            let e = &mut table[idx];
+            e.queued -= 1;
+            let inflight = &FAST_DISP_AWAKEN_INFLIGHT[idx];
+            inflight.fetch_add(1, Ordering::AcqRel);
+            let exec_thread = &FAST_DISP_AWAKEN_EXEC_THREAD[idx];
+            exec_thread.store(crate::ga10x_events::current_thread_token(), Ordering::Release);
+            (e.as_flushed(), inflight, exec_thread)
+        };
+        invoke_disp_awaken(cb);
+        // Clear the owner before the pin: the slot may be reused once the pin is gone.
+        exec_thread.store(0, Ordering::Release);
+        inflight.fetch_sub(1, Ordering::Release);
+    }
+    if ev.has_pending_kcb() {
+        ev.dispatch_kernel_cbs();
+    }
+}
+
+#[cfg(test)]
+static TEST_DISP_AWAKEN_FLUSH_HOOK: std::sync::Mutex<
+    Option<fn(u32, &crate::ga10x_events::Events)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_test_disp_awaken_flush_hook(gpu: u32, events: &crate::ga10x_events::Events) {
+    let hook = *TEST_DISP_AWAKEN_FLUSH_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = hook {
+        f(gpu, events);
+    }
+}
+
+/// Snapshots a retiring display AWAKEN kernel callback in `pre(0x29)` without deactivating
+/// `FAST_DISP_AWAKEN` or polling hardware so a refused `RM_FREE` leaves delivery untouched.
+#[inline(never)]
+fn snapshot_disp_awaken_free(node: &Node, owner: u64, client: u32, object: u32) {
+    if owner != KERNEL_MODESET_OWNER || client == 0 || object == 0 || object == client {
+        return;
+    }
+    if node.server.object(client, object).is_none() {
+        return;
+    }
+    let Some(ev) = node.classes.events.event(client, object) else {
+        return;
+    };
+    if !is_awaken_callback(ev.class, ev.callback_fn) {
+        return;
+    }
+    let Some((is_core, src_inst)) =
+        disp_awaken_channel(node, ev.gpu_id, client, ev.source, ev.notify_index)
+    else {
+        return;
+    };
+    let other_listener = node.classes.events.events.iter().flatten().any(|o| {
+        if (o.client, o.handle) == (client, object) || o.gpu_id != ev.gpu_id {
+            return false;
+        }
+        disp_awaken_channel(node, ev.gpu_id, o.client, o.source, o.notify_index)
+            == Some((is_core, src_inst))
+    });
+    let mut ancestors = [0; MAX_SUBTREE_DEPTH];
+    // SAFETY: the node lock protects the live event and its parents until native free.
+    unsafe {
+        crate::rmapi_node::object_ancestors(client, object, &mut ancestors);
+        *core::ptr::addr_of_mut!(PENDING_DISP_AWAKEN_FREE) = Some(PendingDispAwakenFree {
+            ancestors,
+            gpu_id: ev.gpu_id,
+            client,
+            object,
+            is_core,
+            src_inst,
+            other_listener,
+            cb: FlushedDispAwaken {
+                class: ev.class,
+                h_event: ev.handle,
+                callback_fn: ev.callback_fn,
+                callback_arg: ev.callback_arg,
+                ..FlushedDispAwaken::default()
+            },
+        });
+    }
+}
+
+/// Flushes any pending AWAKEN notification for a confirmed-freed display AWAKEN (`0x78`/`0x7e`,
+/// `notifyIndex == 0`) event on a GA10x+ GPU when native `RM_FREE` commits (`cancel_kernel_event`):
+/// keeps the retiring listener active in `FAST_DISP_AWAKEN` while polling hardware
+/// `0x611858`/`0x61185c` under `DispIrqGuard` (exclusively serialized against hard-IRQ `ack_disp`),
+/// then atomically under `FastSemSurfLockGuard` observes `awaken_{win,core}_pending` and
+/// deactivates this listener, pins it for a post-lock join, and extracts any
+/// already-queued/deferred callback from `DEFERRED_KCBS` + `g.events().kcb`. A callback that
+/// `kcb.dispatch()` currently executes is joined outside the node lock: `cancel_kernel_event()`
+/// records that join right after this flush. If an AWAKEN had already fired and was not claimed by
+/// fast dispatch on this listener's behalf, stages it in `PENDING_FLUSHED_AWAKEN` so
+/// `modeset_op_locked` invokes it synchronously outside all RM locks, after that join, before
+/// `nvRmApiFree` returns to `nvidia-modeset.ko` (stock divergence SD-3364).
+#[inline(never)]
+fn flush_disp_awaken_on_free(pending: PendingDispAwakenFree) {
+    let PendingDispAwakenFree {
+        ancestors,
+        gpu_id,
+        client,
+        object,
+        is_core,
+        src_inst,
+        other_listener,
+        cb,
+    } = pending;
+    let Some(g) = ga10x::get(gpu_id) else {
+        return;
+    };
+    let events = g.events();
+
+    #[cfg(test)]
+    run_test_disp_awaken_flush_hook(gpu_id, events);
+
+    // Take the innermost IRQ lock last and retain it through retirement.
+    let (wait_mask, hw_fired, fired, fast) = {
+        let guard = FastSemSurfLockGuard::acquire();
+        let (_irq, hw_fired) = events.poll_and_clear_awaken_hw(is_core, src_inst);
+        let mut fired = hw_fired;
+        let sw_pending = if is_core {
+            if other_listener {
+                events.peek_awaken_core() & 1
+            } else {
+                events.take_awaken_core() & 1
+            }
+        } else {
+            let bit = 1u32 << src_inst;
+            if other_listener {
+                events.peek_awaken_win() & bit
+            } else {
+                events.take_awaken_win_masked(bit)
+            }
+        };
+        if sw_pending != 0 {
+            fired = true;
+        }
+        let mask = deactivate_fast_disp_awaken_locked(
+            &guard,
+            |e| e.gpu == gpu_id && e.client == client && e.handle == object,
+            None,
+        );
+        let fast = if mask != 0 {
+            // SAFETY: the fast lock and reuse pin protect the retiring slot.
+            let table = unsafe { &*core::ptr::addr_of!(FAST_DISP_AWAKEN) };
+            table[mask.trailing_zeros() as usize].queued
+        } else {
+            0
+        };
+        if hw_fired && other_listener {
+            if is_core {
+                events.requeue_awaken_core(1);
+            } else {
+                events.requeue_awaken_win(1u32 << src_inst);
+            }
+        }
+        (mask, hw_fired, fired, fast)
+    };
+
+    if hw_fired && other_listener {
+        events.requeue_pending(1 << crate::ga10x_events::SLOT_DISP);
+        schedule_engine_events_now();
+    }
+
+    let id = next_awaken_batch();
+    let mut ring = None;
+    let mut head = 0;
+    let mut deferred = 0;
+    let deliver = !events.kcb_is_stopped();
+    if deliver {
+        ring = crate::ga10x::AwakenRingPin::new(gpu_id);
+        head = events.detach_awaken(gpu_id, client, object, id);
+        deferred = detach_deferred_awaken(gpu_id, client, object, id);
+        // SAFETY: the node lock protects the overflow vector during retirement.
+        let overflow = unsafe { &*core::ptr::addr_of!(DEFERRED_KCB_OVERFLOW) };
+        if !overflow.as_slice().iter().any(|slot| slot.used && slot.gpu == gpu_id) {
+            refresh_awaken_deferred(events, gpu_id);
+        }
+    }
+    // SAFETY: the node lock protects the batch until modeset takes it for post-lock delivery.
+    unsafe {
+        *core::ptr::addr_of_mut!(PENDING_FLUSHED_AWAKEN) = Some(FlushedAwakenBatch {
+            client,
+            ancestors,
+            head,
+            deferred,
+            ring,
+            id,
+            wait_mask,
+            fast: if deliver { fast } else { 0 },
+            fired: deliver && fired,
+            cb,
+        });
+    }
+}
+
 /// Evaluates lock-decoupled `0x00da` SemaphoreSurface waiters for `gpu` outside
 /// `nv_rs_rmapi_lock` and invokes satisfied kernel callbacks immediately.
 /// Fast-path no-op (single atomic load) when no lock-decoupled waiters exist.
@@ -15933,8 +16968,12 @@ unsafe fn gpu_events(
             write_rc_notifiers(g, gpu, &node.classes);
             g.log_gsp_xids(gpu);
             if mask & (1 << crate::ga10x_events::SLOT_DISP) != 0 {
-                let awaken_win = g.events().take_awaken_win();
-                let awaken_core = g.events().take_awaken_core();
+                let (awaken_win, awaken_core) = {
+                    let _guard = FastSemSurfLockGuard::acquire();
+                    let ev = g.events();
+                    ev.awaken_handoff.store(true, core::sync::atomic::Ordering::Release);
+                    (ev.take_awaken_win(), ev.take_awaken_core())
+                };
                 let win_sem = g.events().take_win_sem();
                 let mut rg_sem = [0u32; 4];
                 let mut any_rg_sem = false;
@@ -15961,14 +17000,8 @@ unsafe fn gpu_events(
                             .classes
                             .find(e.client, e.source)
                             .map_or(0, |en| en.instance);
-                        let is_win = matches!(
-                            m_src.class,
-                            0xc37e | 0xc57e | 0xc67e | 0xc97e | 0xca7e | 0xcb7e
-                        );
-                        let is_core = matches!(
-                            m_src.class,
-                            0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d | 0xca7d | 0xcb7d
-                        );
+                        let is_win = is_disp_win_channel_class(m_src.class);
+                        let is_core = is_disp_core_channel_class(m_src.class);
                         let win_hit =
                             is_win && src_inst < 32 && (awaken_win & (1 << src_inst)) != 0;
                         let core_hit = is_core && awaken_core != 0;
@@ -15987,7 +17020,7 @@ unsafe fn gpu_events(
                                     ev_data: [0, 0],
                                     ev_data_words: 0,
                                 };
-                                if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
+                                if !queue_or_defer_kcb_inner(g, gpu, cb, &mut kcb_ring_full, true) {
                                     if win_hit {
                                         g.events().requeue_awaken_win(1 << src_inst);
                                     }
@@ -16031,6 +17064,7 @@ unsafe fn gpu_events(
                         g.events().requeue_pending(1 << crate::ga10x_events::SLOT_DISP);
                     }
                 }
+                g.events().awaken_handoff.store(false, core::sync::atomic::Ordering::Release);
             }
         }
         let p4 = is_tesla_p4_gpu(node, gpu);
@@ -23419,6 +24453,13 @@ mod tests {
             }
             HAS_RM_SEMSURF_OR_MM_WAITERS.store(false, Ordering::Release);
             FAST_SEMSURF_WAITERS_OVERFLOWED.store(false, Ordering::Release);
+            unpublish_fast_disp_awaken_matching(|_| true);
+            FAST_DISP_AWAKEN_OVERFLOW.store(false, Ordering::Release);
+            FAST_DISP_AWAKEN_HAS_NONFAST.store(false, Ordering::Release);
+            clear_flushed_disp_awaken();
+            *TEST_DISP_AWAKEN_FLUSH_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
 
         fn acquire() -> Self {
@@ -23429,7 +24470,7 @@ mod tests {
             {
                 core::hint::spin_loop();
             }
-            // Reset global fast-semsurf state cleanly before each serialized test.
+            // Reset global fast-semsurf and fast-disp-awaken state cleanly before each serialized test.
             Self::reset_all();
             TEST_RM_ENGINE_EVENTS_KICKS.store(0, Ordering::Release);
             TEST_QUEUED_KCBS.store(0, Ordering::Release);
@@ -36761,6 +37802,81 @@ mod tests {
         let _ = &mut node;
     }
 
+    fn awaken_alloc(
+        caller: nv_rs_core::rmapi::server::Caller,
+        node: &mut Node,
+        cli: u32,
+        par: u32,
+        h: u32,
+        cls: u32,
+        params: &mut [u8],
+    ) -> u32 {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::client::UserWrites;
+        use nv_rs_core::rmapi::node::Call;
+
+        let mut top = [0u8; 48];
+        wr(&mut top, 0, cli);
+        wr(&mut top, 4, par);
+        wr(&mut top, 8, h);
+        wr(&mut top, 12, cls);
+        if !params.is_empty() {
+            let p_addr = params.as_ptr() as usize as u64;
+            top[16..24].copy_from_slice(&p_addr.to_le_bytes());
+            wr(&mut top, 32, params.len() as u32);
+        }
+        let call = Call {
+            caller,
+            escape: nv_rs_core::rmapi::escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut os = crate::rmapi_node::memory_os::KernelOs;
+        let mut engine = NoEngine;
+        let mut writes = UserWrites::default();
+        assert_eq!(
+            node.execute_full_kernel(
+                &mut os,
+                &mut engine,
+                &call,
+                &mut top,
+                params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        if cli == 0 {
+            assert_eq!(rd(&top, 40), 0);
+            rd(&top, 8)
+        } else {
+            rd(&top, 40)
+        }
+    }
+
+    fn awaken_register(
+        caller: nv_rs_core::rmapi::server::Caller,
+        node: &mut Node,
+        client: u32,
+        par: u32,
+        h_ev: u32,
+        nidx: u32,
+        cb: &[u64; 2],
+    ) {
+        use nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX;
+
+        let mut p = [0u8; 24];
+        wr(&mut p, 0, client);
+        wr(&mut p, 4, par);
+        wr(&mut p, 8, CLASS_KERNEL_CALLBACK_EX);
+        wr(&mut p, 12, nidx);
+        let cb_addr = cb.as_ptr() as usize as u64;
+        p[16..24].copy_from_slice(&cb_addr.to_le_bytes());
+        assert_eq!(
+            awaken_alloc(caller, node, client, par, h_ev, CLASS_KERNEL_CALLBACK_EX, &mut p),
+            0
+        );
+    }
+
     /// A display channel's push buffer is read through its context DMA like an image (`disp_channel.c:816-835`): the
     /// memory the context DMA was made over. Without one, nothing is sent.
     #[test]
@@ -37334,5 +38450,1329 @@ mod tests {
             crate::rmapi_node::TEST_HWMON_TEMP_INVALIDATED.with(|last| last.get()),
             Some(gpu)
         );
+    }
+
+    #[test]
+    fn head0_awaken_case_a_and_b_flush_synchronously_on_rm_free_without_post_free_uaf() {
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use nv_rs_abi::{CardInfo, PciInfo};
+        use nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX;
+        use nv_rs_core::rmapi::gpu::GpuFacts;
+        use nv_rs_core::rmapi::server::Caller;
+        use nv_rs_core::rmapi::system::Gpu;
+
+        #[repr(C)]
+        struct TestCbCtx {
+            count: AtomicU32,
+            last_event: AtomicU32,
+            freed: AtomicBool,
+            uaf_hits: AtomicU32,
+        }
+        impl TestCbCtx {
+            const fn new() -> Self {
+                Self {
+                    count: AtomicU32::new(0),
+                    last_event: AtomicU32::new(0),
+                    freed: AtomicBool::new(false),
+                    uaf_hits: AtomicU32::new(0),
+                }
+            }
+        }
+        extern "C" fn test_completion_notifier(
+            arg: *mut core::ffi::c_void,
+            ev: *mut core::ffi::c_void,
+            h_event: u32,
+            data: u32,
+            status: u32,
+        ) {
+            // SAFETY: nonblocking probes follow RM lock order and drop on this task.
+            unsafe {
+                let _api = crate::modeset_ffi::LockGuard::try_acquire().expect("RM API lock held");
+                let _node = crate::rmapi_node::RmapiNodeLockGuard::try_acquire().expect("node lock held");
+            }
+            // SAFETY: the fixture keeps the context alive through the synchronous flush.
+            let ctx = unsafe { &*(arg as *const TestCbCtx) };
+            if h_event == 0xe000_0005 && !ev.is_null() {
+                assert_eq!((data, status), (7, 9));
+                assert!(!ev.is_null());
+                // SAFETY: the extended callback receives a live notification buffer.
+                assert_eq!(unsafe { *ev.cast::<[u32; 2]>() }, [11, 12]);
+            } else if h_event == 0xe000_0003 {
+                let expected = [0, 0, 2, 3, 0];
+                assert_eq!(data, expected[ctx.count.load(Ordering::Acquire) as usize]);
+                assert_eq!(status, 0);
+            } else {
+                assert_eq!((data, status), (0, 0));
+            }
+            if ctx.freed.load(Ordering::Acquire) {
+                ctx.uaf_hits.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+            ctx.last_event.store(h_event, Ordering::Release);
+            ctx.count.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        // SAFETY: the serialized fixture probes both guards in RM lock order.
+        unsafe {
+            let _api = crate::modeset_ffi::LockGuard::acquire();
+            assert!(crate::modeset_ffi::LockGuard::try_acquire().is_none());
+            let _node = crate::rmapi_node::RmapiNodeLockGuard::acquire();
+            assert!(crate::rmapi_node::RmapiNodeLockGuard::try_acquire().is_none());
+        }
+        let gpu = 0x208u32;
+        let owner = KERNEL_MODESET_OWNER;
+        let caller = Caller {
+            owner,
+            admin: true,
+            pid: 0,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+
+        let live = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: the serialized fixture owns the live node throughout this test.
+        let mut node = unsafe { &mut *live.node };
+        {
+            // Ada AD103 (`0x1930_00a1`) supporting NvDisplay `0xc770`, Core `0xc77d`, Win `0xc67e`.
+            let pci_id = (0x2705u32 << 16) | 0x10de;
+            let facts = GpuFacts::new(0x1930_00a1, pci_id, pci_id, 0xa1);
+            node.gpus
+                .add(Gpu {
+                    card: CardInfo {
+                        valid: 0,
+                        pci_info: PciInfo {
+                            domain: 0,
+                            bus: 0x09,
+                            slot: 0,
+                            function: 0,
+                            vendor_id: 0x10de,
+                            device_id: 0x2705,
+                        },
+                        gpu_id: gpu,
+                        interrupt_line: 0x9a,
+                        reg_address: 0xf600_0000,
+                        reg_size: 0x100_0000,
+                        fb_address: 0x3800_0000_0000,
+                        fb_size: 0x4_0000_0000,
+                        minor_number: 0,
+                        dev_name: [0; 10],
+                    },
+                    extra: 0,
+                    excluded: false,
+                    attached: None,
+                    facts: Some(facts),
+                    opens: 0,
+                })
+                .unwrap();
+            node.gpu_open(0).unwrap();
+        }
+
+        let alloc_kernel = |node: &mut Node, cli, par, h, cls, params: &mut [u8]| {
+            awaken_alloc(caller, node, cli, par, h, cls, params)
+        };
+
+        let free_kernel_like_modeset = |cli: u32, par: u32, h: u32| -> u32 {
+            let mut op = [
+                nv_rs_core::gpu::display::display_channels::RmKernelOp::Free as u32,
+                0,
+                cli,
+                par,
+                h,
+                u32::MAX,
+            ];
+            // SAFETY: the aligned operation contains the complete inline NVOS00 block.
+            unsafe {
+                crate::modeset_ffi::nv_rs_modeset_op(core::ptr::null_mut(), op.as_mut_ptr().cast());
+            }
+            op[5]
+        };
+
+        let client = alloc_kernel(&mut node, 0, 0, 0, 0, &mut []);
+        assert_ne!(client, 0);
+        let h_dev = 0x8000_0001u32;
+        let h_sub = 0x8000_0002u32;
+        let h_disp = 0x8000_0003u32;
+        let h_win0 = 0x8000_0010u32;
+        let h_win1 = 0x8000_0011u32;
+        let h_core = 0x8000_0012u32;
+        let mut dev_p = [0u8; 56];
+        assert_eq!(alloc_kernel(&mut node, client, client, h_dev, 0x80, &mut dev_p), 0);
+        let mut sub_p = [0u8; 4];
+        assert_eq!(alloc_kernel(&mut node, client, h_dev, h_sub, 0x2080, &mut sub_p), 0);
+        assert_eq!(alloc_kernel(&mut node, client, h_dev, h_disp, 0xc770, &mut []), 0);
+        let mut win0_p = [0u8; 40];
+        wr(&mut win0_p, 0, 0); // window instance 0 (head 0)
+        assert_eq!(alloc_kernel(&mut node, client, h_disp, h_win0, 0xc67e, &mut win0_p), 0);
+        let mut win1_p = [0u8; 40];
+        wr(&mut win1_p, 0, 1); // window instance 1 (head 1)
+        assert_eq!(alloc_kernel(&mut node, client, h_disp, h_win1, 0xc67e, &mut win1_p), 0);
+        let mut core_p = [0u8; 40];
+        assert_eq!(alloc_kernel(&mut node, client, h_disp, h_core, 0xc77d, &mut core_p), 0);
+
+        let reg_kcb_ex = |node: &mut Node, par: u32, h_ev: u32, nidx: u32, ctx: &TestCbCtx| {
+            let cb = [
+                test_completion_notifier as *const () as usize as u64,
+                core::ptr::from_ref(ctx) as usize as u64,
+            ];
+            awaken_register(caller, node, client, par, h_ev, nidx, &cb);
+        };
+
+        let ctx_h0_a = TestCbCtx::new();
+        let ctx_h1_a = TestCbCtx::new();
+        let ctx_h0_b = TestCbCtx::new();
+        let ctx_h1_b = TestCbCtx::new();
+        let ctx_core_b = TestCbCtx::new();
+        let ctx_sub = TestCbCtx::new();
+
+        let ev_h0_a = 0xe000_0001u32;
+        let ev_h1_a = 0xe000_0002u32;
+        let ev_h0_b = 0xe000_0003u32;
+        let ev_h1_b = 0xe000_0004u32;
+        let ev_core_b = 0xe000_0005u32;
+        let ev_sub = 0xe000_0006u32;
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                // Mirror client + display channels + subdevice on GPU `gpu`.
+                for (par, obj, cls) in [
+                    (client, client, CLASS_ROOT),
+                    (client, h_dev, 0x80),
+                    (h_dev, h_sub, 0x2080),
+                    (h_dev, h_disp, 0xc770),
+                    (h_disp, h_win0, 0xc67e),
+                    (h_disp, h_win1, 0xc67e),
+                    (h_disp, h_core, 0xc77d),
+                ] {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: par,
+                        object: obj,
+                        class: cls,
+                        ..EMPTY
+                    }));
+                }
+
+                // === CASE A: hardware `awaken_win_pending` latched before `nvRmApiFree(head 0)` ===
+                reg_kcb_ex(&mut node, h_win0, ev_h0_a, 0, &ctx_h0_a);
+                reg_kcb_ex(&mut node, h_win1, ev_h1_a, 0, &ctx_h1_a);
+                maybe_publish_fast_disp_awaken(&node, gpu, client, ev_h0_a);
+                maybe_publish_fast_disp_awaken(&node, gpu, client, ev_h1_a);
+
+                let g = ga10x::get(gpu).expect("test gpu active");
+                g.events().requeue_awaken_win((1 << 0) | (1 << 1));
+
+                // `nvRmApiFree(head 0)` wins `nv_rs_rmapi_lock` BEFORE `ga10x_thread` runs!
+                assert_eq!(free_kernel_like_modeset(client, h_win0, ev_h0_a), 0);
+                // Head 0 callback MUST have fired synchronously before `nvRmApiFree` returned.
+                assert_eq!(ctx_h0_a.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_h0_a.last_event.load(Ordering::Acquire), ev_h0_a);
+                assert_eq!(ctx_h1_a.count.load(Ordering::Acquire), 0);
+                // Immediately poison Head 0 context after `nvRmApiFree` returns (UAF check).
+                ctx_h0_a.freed.store(true, Ordering::Release);
+
+                // Late `ga10x_thread` wake + another HW AWAKEN on bit 0 MUST NEVER fire Head 0,
+                // while Head 1's preserved pending bit IS delivered lock-free!
+                dispatch_fast_disp_awaken(gpu, g.events());
+                assert_eq!(ctx_h1_a.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_h1_a.last_event.load(Ordering::Acquire), ev_h1_a);
+                g.events().requeue_awaken_win(1 << 0);
+                dispatch_fast_disp_awaken(gpu, g.events());
+                // SAFETY: `node` is exclusively owned by this serialized test.
+                unsafe {
+                    nv_rs_gpu_events(
+                        live.node.cast(),
+                        gpu,
+                        1 << crate::ga10x_events::SLOT_DISP,
+                    );
+                }
+                g.events().dispatch_kernel_cbs();
+                assert_eq!(ctx_h0_a.uaf_hits.load(Ordering::Acquire), 0);
+                assert_eq!(ctx_h0_a.count.load(Ordering::Acquire), 1);
+
+                // Clean up Head 1 before Case B.
+                assert_eq!(free_kernel_like_modeset(client, h_win1, ev_h1_a), 0);
+                ctx_h1_a.freed.store(true, Ordering::Release);
+
+                // === CASE B: `g.events().kcb` (ring) + `DEFERRED_KCBS` enqueued before `nvRmApiFree` ===
+                // SAFETY: the previous FFI call has returned and released the live node.
+                let mut node = unsafe { &mut *live.node };
+                reg_kcb_ex(&mut node, h_win0, ev_h0_b, 0, &ctx_h0_b);
+                reg_kcb_ex(&mut node, h_win1, ev_h1_b, 0, &ctx_h1_b);
+                reg_kcb_ex(&mut node, h_core, ev_core_b, 0, &ctx_core_b);
+                reg_kcb_ex(&mut node, h_sub, ev_sub, 0x05, &ctx_sub); // non-display negative control
+                maybe_publish_fast_disp_awaken(&node, gpu, client, ev_h0_b);
+                maybe_publish_fast_disp_awaken(&node, gpu, client, ev_h1_b);
+                maybe_publish_fast_disp_awaken(&node, gpu, client, ev_core_b);
+
+                // Simulate `ga10x_thread` having already drained `awaken_win_pending` into
+                // `g.events().kcb` via `nv_rs_gpu_events`, NOT YET reaching `dispatch_kernel_cbs()`.
+                g.events().requeue_awaken_win((1 << 0) | (1 << 1));
+                // SAFETY: `node` is exclusively owned by this serialized test.
+                unsafe {
+                    nv_rs_gpu_events(
+                        live.node.cast(),
+                        gpu,
+                        1 << crate::ga10x_events::SLOT_DISP,
+                    );
+                }
+                assert_eq!(g.events().peek_awaken_win(), 0);
+                assert!(g.events().has_pending_kcb());
+
+                // A newer assertion must wait behind the older ring entries.
+                g.events().requeue_awaken_win(1);
+                dispatch_fast_disp_awaken(gpu, g.events());
+                assert_eq!(ctx_h0_b.count.load(Ordering::Acquire), 0);
+                assert_eq!(g.events().peek_awaken_win(), 1);
+                // SAFETY: the serialized fixture exclusively owns the live node.
+                unsafe {
+                    nv_rs_gpu_events(live.node.cast(), gpu, 1 << crate::ga10x_events::SLOT_DISP);
+                }
+                for data in 2..4 {
+                    assert_eq!(
+                        defer_kcb_inner(
+                            gpu,
+                            Some(g.events()),
+                            crate::ga10x_events::PendingKernelCb {
+                                gpu,
+                                client,
+                                class: CLASS_KERNEL_CALLBACK_EX,
+                                h_event: ev_h0_b,
+                                data,
+                                callback_fn: test_completion_notifier as *const () as usize as u64,
+                                callback_arg: (&ctx_h0_b as *const TestCbCtx) as usize as u64,
+                                ..Default::default()
+                            },
+                            false,
+                            false,
+                        ),
+                        KcbQueueOutcome::Queued
+                    );
+                }
+
+                // Also stage Core AWAKEN in `DEFERRED_KCBS` (ring-full deferral path) AND stage
+                // a non-display `0x2080` KCB in `g.events().kcb` as negative control.
+                assert_eq!(
+                    defer_kcb_inner(
+                        gpu,
+                        Some(g.events()),
+                        crate::ga10x_events::PendingKernelCb {
+                            gpu,
+                            client,
+                            class: CLASS_KERNEL_CALLBACK_EX,
+                            h_event: ev_core_b,
+                            data: 7,
+                            status: 9,
+                            callback_fn: test_completion_notifier as *const () as usize as u64,
+                            callback_arg: (&ctx_core_b as *const TestCbCtx) as usize as u64,
+                            ev_data: [11, 12],
+                            ev_data_words: 2,
+                        },
+                        false,
+                        false,
+                    ),
+                    KcbQueueOutcome::Queued
+                );
+                assert!(queue_kernel_cb_tracked(
+                    g,
+                    gpu,
+                    crate::ga10x_events::PendingKernelCb {
+                        gpu,
+                        client,
+                        class: CLASS_KERNEL_CALLBACK_EX,
+                        h_event: ev_sub,
+                        data: 0,
+                        status: 0,
+                        callback_fn: test_completion_notifier as *const () as usize as u64,
+                        callback_arg: (&ctx_sub as *const TestCbCtx) as usize as u64,
+                        ev_data: [0, 0],
+                        ev_data_words: 0,
+                    },
+                ));
+
+                // A second completion arrives after the older ring and deferred entries.
+                g.events().requeue_awaken_win(1);
+                g.events().requeue_awaken_core(1);
+                assert_eq!(free_kernel_like_modeset(client, h_win0, ev_h0_b), 0);
+                assert_eq!(ctx_h0_b.count.load(Ordering::Acquire), 5);
+                assert_eq!(ctx_h0_b.last_event.load(Ordering::Acquire), ev_h0_b);
+                ctx_h0_b.freed.store(true, Ordering::Release);
+
+                assert_eq!(free_kernel_like_modeset(client, h_core, ev_core_b), 0);
+                assert_eq!(ctx_core_b.count.load(Ordering::Acquire), 2);
+                assert_eq!(ctx_core_b.last_event.load(Ordering::Acquire), ev_core_b);
+                ctx_core_b.freed.store(true, Ordering::Release);
+
+                // Negative control: non-display `0x2080` `0x7e` event MUST remain cancelled, NOT flushed!
+                assert_eq!(free_kernel_like_modeset(client, h_sub, ev_sub), 0);
+                assert_eq!(ctx_sub.count.load(Ordering::Acquire), 0);
+                ctx_sub.freed.store(true, Ordering::Release);
+
+                // Late `dispatch_kernel_cbs` + `flush_deferred_kcbs` + `dispatch_fast_disp_awaken`
+                // MUST deliver ONLY surviving Head 1, and ZERO UAFs on freed Head 0 / Core / Subdev.
+                assert!(flush_deferred_kcbs(g, gpu));
+                dispatch_fast_disp_awaken(gpu, g.events());
+                g.events().dispatch_kernel_cbs();
+                assert_eq!(ctx_h0_b.count.load(Ordering::Acquire), 5);
+                assert_eq!(ctx_h0_b.uaf_hits.load(Ordering::Acquire), 0);
+                assert_eq!(ctx_core_b.count.load(Ordering::Acquire), 2);
+                assert_eq!(ctx_core_b.uaf_hits.load(Ordering::Acquire), 0);
+                assert_eq!(ctx_sub.count.load(Ordering::Acquire), 0);
+                assert_eq!(ctx_sub.uaf_hits.load(Ordering::Acquire), 0);
+                assert_eq!(ctx_h1_b.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_h1_b.last_event.load(Ordering::Acquire), ev_h1_b);
+
+                assert_eq!(free_kernel_like_modeset(client, h_win1, ev_h1_b), 0);
+                unpublish_fast_disp_awaken_gpu(gpu);
+                purge_deferred_kcbs_gpu(gpu);
+                kcb_track_remove_all_gpu(gpu);
+                drop_client(gpu, client);
+            });
+        });
+    }
+
+    #[test]
+    fn fast_awaken_callback_can_cancel_next_listener() {
+        use core::sync::atomic::Ordering;
+
+        static CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+        extern "C" fn cancel_next(arg: *mut core::ffi::c_void) {
+            if CALLS.fetch_add(1, Ordering::AcqRel) == 0 {
+                unpublish_fast_disp_awaken_event(1, 2, 4);
+                // SAFETY: the fixture keeps Events alive through both dispatches.
+                let ev = unsafe { &*arg.cast::<crate::ga10x_events::Events>() };
+                for _ in 0..2 {
+                    ev.requeue_awaken_win(1);
+                    dispatch_fast_disp_awaken(1, ev);
+                    assert_eq!(CALLS.load(Ordering::Acquire), 1);
+                }
+            }
+        }
+        extern "C" fn ring_cb(arg: *mut core::ffi::c_void) {
+            // SAFETY: the fixture keeps Events alive through ring dispatch.
+            let ev = unsafe { &*arg.cast::<crate::ga10x_events::Events>() };
+            dispatch_fast_disp_awaken(1, ev);
+            assert_eq!(CALLS.load(Ordering::Acquire), 0);
+        }
+        extern "C" fn cancelled(_: *mut core::ffi::c_void) {
+            panic!("cancelled listener invoked");
+        }
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        let ev = crate::ga10x_events::Events::new_running_for_test();
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: the serialized fixture starts with an empty table under the fast lock.
+            let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_DISP_AWAKEN) };
+            for (slot, handle, callback) in [
+                (0, 3, cancel_next as *const ()),
+                (1, 4, cancelled as *const ()),
+            ] {
+                table[slot] = FastDispAwaken {
+                    active: true,
+                    gpu: 1,
+                    client: 2,
+                    handle,
+                    class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                    callback_fn: callback as usize as u64,
+                    callback_arg: core::ptr::from_ref(&ev) as usize as u64,
+                    ..FastDispAwaken::EMPTY
+                };
+            }
+            FAST_DISP_AWAKEN_COUNT.store(2, Ordering::Release);
+        }
+        assert!(ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+            gpu: 1,
+            client: 2,
+            h_event: 3,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+            callback_fn: ring_cb as *const () as usize as u64,
+            callback_arg: core::ptr::from_ref(&ev) as usize as u64,
+            ..Default::default()
+        }));
+        ev.requeue_awaken_win(1);
+        dispatch_fast_disp_awaken(1, &ev);
+        assert_eq!(CALLS.load(Ordering::Acquire), 0);
+        ev.dispatch_kernel_cbs();
+        dispatch_fast_disp_awaken(1, &ev);
+        assert_eq!(CALLS.load(Ordering::Acquire), 3);
+        assert_eq!(FAST_DISP_AWAKEN_COUNT.load(Ordering::Acquire), 1);
+        unpublish_fast_disp_awaken_gpu(1);
+    }
+
+    /// A callback that frees its own event must not wait for its own invocation to return.
+    #[test]
+    fn fast_awaken_callback_can_free_its_own_event() {
+        use core::sync::atomic::Ordering;
+
+        static CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+        extern "C" fn free_self(_: *mut core::ffi::c_void) {
+            CALLS.fetch_add(1, Ordering::AcqRel);
+            unpublish_fast_disp_awaken_event(1, 2, 3);
+            // The running invocation still pins the slot against reuse.
+            assert_eq!(FAST_DISP_AWAKEN_INFLIGHT[0].load(Ordering::Acquire), 1);
+        }
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        CALLS.store(0, Ordering::Release);
+        let ev = crate::ga10x_events::Events::new_running_for_test();
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: the serialized fixture starts with an empty table under the fast lock.
+            let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_DISP_AWAKEN) };
+            table[0] = FastDispAwaken {
+                active: true,
+                gpu: 1,
+                client: 2,
+                handle: 3,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                callback_fn: free_self as *const () as usize as u64,
+                ..FastDispAwaken::EMPTY
+            };
+            FAST_DISP_AWAKEN_COUNT.store(1, Ordering::Release);
+        }
+        for _ in 0..2 {
+            ev.requeue_awaken_win(1);
+            dispatch_fast_disp_awaken(1, &ev);
+            assert_eq!(CALLS.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(FAST_DISP_AWAKEN_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(FAST_DISP_AWAKEN_INFLIGHT[0].load(Ordering::Acquire), 0);
+        assert_eq!(FAST_DISP_AWAKEN_EXEC_THREAD[0].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn fast_disp_awaken_unpublish_waits_for_inflight_callback_preventing_uaf() {
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX;
+
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        static FINISHED: AtomicBool = AtomicBool::new(false);
+        static FREED: AtomicBool = AtomicBool::new(false);
+        static UAF_HITS: AtomicU32 = AtomicU32::new(0);
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+
+        extern "C" fn slow_awaken_cb(
+            _arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h_event: u32,
+            _data: u32,
+            _status: u32,
+        ) {
+            ENTERED.store(true, Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if FREED.load(Ordering::Acquire) {
+                UAF_HITS.fetch_add(1, Ordering::AcqRel);
+            }
+            CALLS.fetch_add(1, Ordering::AcqRel);
+            FINISHED.store(true, Ordering::Release);
+        }
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        ENTERED.store(false, Ordering::Release);
+        FINISHED.store(false, Ordering::Release);
+        FREED.store(false, Ordering::Release);
+        UAF_HITS.store(0, Ordering::Release);
+        CALLS.store(0, Ordering::Release);
+
+        let gpu = 0x209u32;
+        let client = 0xc1d9_0209u32;
+        let h_win0 = 0x8000_0209u32;
+        let h_ev = 0xe000_0209u32;
+        unpublish_fast_disp_awaken_gpu(gpu);
+
+        // Publish directly into `FAST_DISP_AWAKEN` and fire from a background thread simulating `ga10x_thread`.
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing mutable access to `FAST_DISP_AWAKEN`.
+            let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_DISP_AWAKEN) };
+            let idx = table
+                .iter()
+                .position(|s| !s.active)
+                .expect("free FAST_DISP_AWAKEN slot");
+            table[idx] = FastDispAwaken {
+                active: true,
+                queued: 0,
+                is_core: false,
+                win_inst: 0,
+                gpu,
+                client,
+                source: h_win0,
+                handle: h_ev,
+                class: CLASS_KERNEL_CALLBACK_EX,
+                callback_fn: slow_awaken_cb as *const () as usize as u64,
+                callback_arg: 0,
+            };
+            FAST_DISP_AWAKEN_COUNT.fetch_add(1, Ordering::AcqRel);
+            FAST_DISP_AWAKEN_OVERFLOW.store(false, Ordering::Release);
+            FAST_DISP_AWAKEN_HAS_NONFAST.store(false, Ordering::Release);
+        }
+
+        struct SyncEv(&'static crate::ga10x_events::Events);
+        // SAFETY: only atomic fields of `Events` are touched across test threads; `pci` is null.
+        unsafe impl Send for SyncEv {}
+        unsafe impl Sync for SyncEv {}
+
+        let ev: &'static crate::ga10x_events::Events = std::boxed::Box::leak(std::boxed::Box::new(
+            crate::ga10x_events::Events::new_running_for_test(),
+        ));
+        ev.requeue_awaken_win(1 << 0);
+        let ev_bg = SyncEv(ev);
+        let disp_thread = std::thread::spawn(move || {
+            let ev_bg = ev_bg;
+            dispatch_fast_disp_awaken(gpu, ev_bg.0);
+        });
+
+        while !ENTERED.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        // Stage the first free's post-lock join, then overlap a second free
+        // while the listener is inactive and the first still owns its pin.
+        begin_modeset_awaken_joins();
+        unpublish_fast_disp_awaken_event(gpu, client, h_ev);
+        let first = take_modeset_awaken_joins();
+        assert_ne!(first, 0);
+        assert_eq!(FAST_DISP_AWAKEN_COUNT.load(Ordering::Acquire), 0);
+        unpublish_fast_disp_awaken_event(gpu, client, h_ev);
+        assert!(
+            FINISHED.load(Ordering::Acquire),
+            "second unpublish returned before in-flight AWAKEN callback finished"
+        );
+        wait_fast_disp_awaken_inflight(first);
+        assert_eq!(FAST_DISP_AWAKEN_INFLIGHT[0].load(Ordering::Acquire), 0);
+        FREED.store(true, Ordering::Release);
+        disp_thread.join().unwrap();
+        assert_eq!(CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(UAF_HITS.load(Ordering::Acquire), 0);
+
+        // Any subsequent AWAKEN after unpublish MUST NOT invoke the freed callback.
+        ev.requeue_awaken_win(1 << 0);
+        dispatch_fast_disp_awaken(gpu, ev);
+        assert_eq!(CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(UAF_HITS.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rm_free_disp_awaken_shared_channel_two_listeners_race_preserves_retiring_callback() {
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use nv_rs_abi::{CardInfo, PciInfo};
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::client::UserWrites;
+        use nv_rs_core::rmapi::escape;
+        use nv_rs_core::rmapi::gpu::GpuFacts;
+        use nv_rs_core::rmapi::node::Call;
+        use nv_rs_core::rmapi::server::Caller;
+        use nv_rs_core::rmapi::system::Gpu;
+
+        #[repr(C)]
+        struct SharedCbCtx {
+            count: AtomicU32,
+            last_event: AtomicU32,
+            freed: AtomicBool,
+            uaf_hits: AtomicU32,
+            slow_ms: AtomicU32,
+            finished: AtomicBool,
+        }
+        impl SharedCbCtx {
+            const fn new(slow_ms: u32) -> Self {
+                Self {
+                    count: AtomicU32::new(0),
+                    last_event: AtomicU32::new(0),
+                    freed: AtomicBool::new(false),
+                    uaf_hits: AtomicU32::new(0),
+                    slow_ms: AtomicU32::new(slow_ms),
+                    finished: AtomicBool::new(false),
+                }
+            }
+        }
+        extern "C" fn shared_cb(
+            arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            h_event: u32,
+            data: u32,
+            status: u32,
+        ) {
+            assert_eq!(data, 0);
+            assert_eq!(status, 0);
+            // SAFETY: `arg` points to a stack-pinned `SharedCbCtx` that outlives this test.
+            let ctx = unsafe { &*(arg as *const SharedCbCtx) };
+            let delay = ctx.slow_ms.load(Ordering::Acquire);
+            if delay != 0 {
+                ENTERED.store(true, Ordering::Release);
+                let _gate = RM_GATE.lock().unwrap();
+                // SAFETY: the fixture models RM entry in API then node lock order.
+                unsafe {
+                    let _api = crate::modeset_ffi::LockGuard::acquire();
+                    let _node = crate::rmapi_node::RmapiNodeLockGuard::acquire();
+                }
+            }
+            if ctx.freed.load(Ordering::Acquire) {
+                ctx.uaf_hits.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+            ctx.last_event.store(h_event, Ordering::Release);
+            ctx.count.fetch_add(1, Ordering::AcqRel);
+            ctx.finished.store(true, Ordering::Release);
+        }
+
+        static BG_JOIN: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+            std::sync::Mutex::new(None);
+        static HOOK_IS_CORE: AtomicBool = AtomicBool::new(false);
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        static RM_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        fn race_fast_dispatch_hook(gpu: u32, events: &crate::ga10x_events::Events) {
+            struct RawEv(*const crate::ga10x_events::Events);
+            // SAFETY: `events` points to the test GPU's `Events`, which stays live until the
+            // spawned thread is joined before `with_test_control_gpu` exits.
+            unsafe impl Send for RawEv {}
+
+            let raw = RawEv(events as *const crate::ga10x_events::Events);
+            ENTERED.store(false, Ordering::Release);
+            let is_core = HOOK_IS_CORE.load(Ordering::Acquire);
+            let jh = std::thread::spawn(move || {
+                let raw = raw;
+                // SAFETY: `raw.0` remains valid until joined by the test thread below.
+                let ev = unsafe { &*raw.0 };
+                dispatch_fast_disp_awaken(gpu, ev);
+            });
+            // Wait until the concurrent fast dispatcher has acquired `FAST_SEMSURF_LOCK` and
+            // consumed the shared channel's pending bit before `flush_disp_awaken_on_free`
+            // proceeds into its atomic handoff.
+            while if is_core {
+                events.peek_awaken_core() != 0
+            } else {
+                events.peek_awaken_win() != 0
+            } {
+                core::hint::spin_loop();
+            }
+            while !ENTERED.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            *BG_JOIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(jh);
+        }
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        *BG_JOIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        let gpu = 0x20au32;
+        let owner = KERNEL_MODESET_OWNER;
+        let caller = Caller {
+            owner,
+            admin: true,
+            pid: 0,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+
+        let mut node = std::boxed::Box::new(Node::new());
+        let pci_id = (0x2705u32 << 16) | 0x10de;
+        let facts = GpuFacts::new(0x1930_00a1, pci_id, pci_id, 0xa1);
+        node.gpus
+            .add(Gpu {
+                card: CardInfo {
+                    valid: 0,
+                    pci_info: PciInfo {
+                        domain: 0,
+                        bus: 0x0a,
+                        slot: 0,
+                        function: 0,
+                        vendor_id: 0x10de,
+                        device_id: 0x2705,
+                    },
+                    gpu_id: gpu,
+                    interrupt_line: 0x9b,
+                    reg_address: 0xf600_0000,
+                    reg_size: 0x100_0000,
+                    fb_address: 0x3800_0000_0000,
+                    fb_size: 0x4_0000_0000,
+                    minor_number: 0,
+                    dev_name: [0; 10],
+                },
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            })
+            .unwrap();
+        node.gpu_open(0).unwrap();
+
+        let alloc_kernel = |node: &mut Node, cli, par, h, cls, params: &mut [u8]| {
+            awaken_alloc(caller, node, cli, par, h, cls, params)
+        };
+
+        let free_kernel_like_modeset = |node: &mut Node, cli: u32, par: u32, h: u32| -> u32 {
+            let gate = RM_GATE.lock().unwrap();
+            // SAFETY: the serialized free holds both guards in RM lock order.
+            let (api, node_guard) = unsafe {
+                (crate::modeset_ffi::LockGuard::acquire(), crate::rmapi_node::RmapiNodeLockGuard::acquire())
+            };
+            let mut top = [0u8; 16];
+            wr(&mut top, 0, cli);
+            wr(&mut top, 4, par);
+            wr(&mut top, 8, h);
+            let mut os = crate::rmapi_node::memory_os::KernelOs;
+            let mut engine = NoEngine;
+            let mut writes = UserWrites::default();
+            let call = Call {
+                caller,
+                escape: escape::RM_FREE,
+                control_node: true,
+            };
+            assert!(pre(
+                node,
+                &mut engine,
+                owner,
+                true,
+                escape::RM_FREE,
+                &mut top,
+                &mut [],
+                &mut [],
+            )
+            .is_none());
+            let val = node.execute_full_kernel(
+                &mut os,
+                &mut engine,
+                &call,
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut writes,
+            );
+            post(
+                node,
+                &mut os,
+                &mut engine,
+                escape::RM_FREE,
+                &mut top,
+                &mut [],
+                owner,
+                val,
+            );
+            let batch = take_flushed_disp_awaken();
+            drop(node_guard);
+            drop(api);
+            drop(gate);
+            if let Some(cb) = batch {
+                invoke_flushed_disp_awaken(cb);
+            }
+            rd(&top, 12)
+        };
+
+        let client = alloc_kernel(&mut node, 0, 0, 0, 0, &mut []);
+        assert_ne!(client, 0);
+
+        let h_dev = 0x8100_0001u32;
+        let h_disp = 0x8100_0003u32;
+        let h_win0 = 0x8100_0010u32;
+        let h_core = 0x8100_0012u32;
+        let mut dev_p = [0u8; 56];
+        assert_eq!(alloc_kernel(&mut node, client, client, h_dev, 0x80, &mut dev_p), 0);
+        assert_eq!(alloc_kernel(&mut node, client, h_dev, h_disp, 0xc770, &mut []), 0);
+        let mut win0_p = [0u8; 40];
+        wr(&mut win0_p, 0, 0);
+        assert_eq!(alloc_kernel(&mut node, client, h_disp, h_win0, 0xc67e, &mut win0_p), 0);
+        let mut core_p = [0u8; 40];
+        assert_eq!(alloc_kernel(&mut node, client, h_disp, h_core, 0xc77d, &mut core_p), 0);
+
+        let reg_kcb_ex = |node: &mut Node, par: u32, h_ev: u32, ctx: &SharedCbCtx| {
+            let cb = [
+                shared_cb as *const () as usize as u64,
+                core::ptr::from_ref(ctx) as usize as u64,
+            ];
+            awaken_register(caller, node, client, par, h_ev, 0, &cb);
+        };
+
+        let ctx_a = SharedCbCtx::new(20);
+        let ctx_b = SharedCbCtx::new(0);
+        let ctx_a2 = SharedCbCtx::new(0);
+        let ctx_ca = SharedCbCtx::new(20);
+        let ctx_cb = SharedCbCtx::new(0);
+        let ctx_a3 = SharedCbCtx::new(0);
+
+        let ev_a = 0xe100_0001u32;
+        let ev_b = 0xe100_0002u32;
+        let ev_a2 = 0xe100_0003u32;
+        let ev_ca = 0xe100_0004u32;
+        let ev_cb = 0xe100_0005u32;
+        let ev_a3 = 0xe100_0006u32;
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                for (par, obj, cls) in [
+                    (client, client, CLASS_ROOT),
+                    (client, h_dev, 0x80),
+                    (h_dev, h_disp, 0xc770),
+                    (h_disp, h_win0, 0xc67e),
+                    (h_disp, h_core, 0xc77d),
+                ] {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: par,
+                        object: obj,
+                        class: cls,
+                        ..EMPTY
+                    }));
+                }
+
+                // === 1. Shared Window ch 0: fast dispatch consumes AWAKEN while Listener A retires ===
+                reg_kcb_ex(&mut node, h_win0, ev_a, &ctx_a);
+                reg_kcb_ex(&mut node, h_win0, ev_b, &ctx_b);
+                maybe_publish_fast_disp_awaken(&node, gpu, client, ev_a);
+                maybe_publish_fast_disp_awaken(&node, gpu, client, ev_b);
+                sync_fast_disp_awaken_flags(&node);
+
+                let g = ga10x::get(gpu).expect("test gpu active");
+                g.events().requeue_awaken_win(1 << 0);
+                HOOK_IS_CORE.store(false, Ordering::Release);
+                *TEST_DISP_AWAKEN_FLUSH_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(race_fast_dispatch_hook);
+
+                assert_eq!(free_kernel_like_modeset(&mut node, client, h_win0, ev_a), 0);
+                *TEST_DISP_AWAKEN_FLUSH_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+
+                // Listener A MUST have completed exactly once BEFORE RM_FREE returned (no drop,
+                // no double-fire, and wait_fast_disp_awaken_inflight waited for slow callback).
+                assert!(ctx_a.finished.load(Ordering::Acquire));
+                assert_eq!(ctx_a.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_a.last_event.load(Ordering::Acquire), ev_a);
+                // Poison A immediately after RM_FREE returns (UAF check).
+                ctx_a.freed.store(true, Ordering::Release);
+
+                if let Some(jh) = BG_JOIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    jh.join().unwrap();
+                }
+                assert_eq!(ctx_b.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_b.last_event.load(Ordering::Acquire), ev_b);
+                assert_eq!(ctx_a.uaf_hits.load(Ordering::Acquire), 0);
+
+                // Subsequent AWAKEN on ch 0 notifies ONLY surviving Listener B, never freed A.
+                g.events().requeue_awaken_win(1 << 0);
+                dispatch_fast_disp_awaken(gpu, g.events());
+                assert_eq!(ctx_b.count.load(Ordering::Acquire), 2);
+                assert_eq!(ctx_a.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_a.uaf_hits.load(Ordering::Acquire), 0);
+
+                // === 2. Shared Window ch 0: RM_FREE wins handoff lock BEFORE fast dispatch ===
+                reg_kcb_ex(&mut node, h_win0, ev_a2, &ctx_a2);
+                maybe_publish_fast_disp_awaken(&node, gpu, client, ev_a2);
+                sync_fast_disp_awaken_flags(&node);
+                g.events().requeue_awaken_win(1 << 0);
+
+                assert_eq!(free_kernel_like_modeset(&mut node, client, h_win0, ev_a2), 0);
+                // A2 fired synchronously once; shared bit remains queued for surviving B.
+                assert_eq!(ctx_a2.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_a2.last_event.load(Ordering::Acquire), ev_a2);
+                assert_eq!(ctx_b.count.load(Ordering::Acquire), 2);
+                assert_eq!(g.events().peek_awaken_win(), 1 << 0);
+                ctx_a2.freed.store(true, Ordering::Release);
+
+                // Fast dispatch now consumes the preserved bit for ONLY B (zero double-fire/UAF on A2).
+                dispatch_fast_disp_awaken(gpu, g.events());
+                assert_eq!(ctx_b.count.load(Ordering::Acquire), 3);
+                assert_eq!(ctx_a2.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_a2.uaf_hits.load(Ordering::Acquire), 0);
+
+                // === 3. Shared Core channel: fast dispatch consumes AWAKEN while Core A retires ===
+                reg_kcb_ex(&mut node, h_core, ev_ca, &ctx_ca);
+                reg_kcb_ex(&mut node, h_core, ev_cb, &ctx_cb);
+                maybe_publish_fast_disp_awaken(&node, gpu, client, ev_ca);
+                maybe_publish_fast_disp_awaken(&node, gpu, client, ev_cb);
+                sync_fast_disp_awaken_flags(&node);
+
+                g.events().requeue_awaken_core(1);
+                HOOK_IS_CORE.store(true, Ordering::Release);
+                *TEST_DISP_AWAKEN_FLUSH_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(race_fast_dispatch_hook);
+
+                assert_eq!(free_kernel_like_modeset(&mut node, client, h_core, ev_ca), 0);
+                *TEST_DISP_AWAKEN_FLUSH_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+
+                assert!(ctx_ca.finished.load(Ordering::Acquire));
+                assert_eq!(ctx_ca.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_ca.last_event.load(Ordering::Acquire), ev_ca);
+                ctx_ca.freed.store(true, Ordering::Release);
+
+                if let Some(jh) = BG_JOIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    jh.join().unwrap();
+                }
+                assert_eq!(ctx_cb.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_ca.uaf_hits.load(Ordering::Acquire), 0);
+
+                g.events().requeue_awaken_core(1);
+                dispatch_fast_disp_awaken(gpu, g.events());
+                assert_eq!(ctx_cb.count.load(Ordering::Acquire), 2);
+                assert_eq!(ctx_ca.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_ca.uaf_hits.load(Ordering::Acquire), 0);
+
+                // === 4. Live-listener coverage gap & failed-RM_FREE republish invariants ===
+                reg_kcb_ex(&mut node, h_win0, ev_a3, &ctx_a3);
+                // Live kernel callback missing from FAST_DISP_AWAKEN must disable fast dispatch
+                // so B cannot steal a shared bit behind A3's back.
+                sync_fast_disp_awaken_flags(&node);
+                assert!(FAST_DISP_AWAKEN_OVERFLOW.load(Ordering::Acquire));
+                g.events().requeue_awaken_win(1 << 0);
+                dispatch_fast_disp_awaken(gpu, g.events());
+                assert_eq!(g.events().peek_awaken_win(), 1 << 0);
+                assert_eq!(ctx_b.count.load(Ordering::Acquire), 3);
+
+                // Failed post(0x29) (`st != 0`) while A3 remains live republishes A3 cleanly.
+                let mut fail_top = [0u8; 16];
+                wr(&mut fail_top, 0, client);
+                wr(&mut fail_top, 4, h_win0);
+                wr(&mut fail_top, 8, ev_a3);
+                wr(&mut fail_top, 12, ST_INVALID_STATE);
+                let mut os = crate::rmapi_node::memory_os::KernelOs;
+                let mut engine = NoEngine;
+                post(
+                    &mut node,
+                    &mut os,
+                    &mut engine,
+                    escape::RM_FREE,
+                    &mut fail_top,
+                    &mut [],
+                    owner,
+                    0,
+                );
+                sync_fast_disp_awaken_flags(&node);
+                assert!(!FAST_DISP_AWAKEN_OVERFLOW.load(Ordering::Acquire));
+                dispatch_fast_disp_awaken(gpu, g.events());
+                assert_eq!(ctx_a3.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_b.count.load(Ordering::Acquire), 4);
+
+                // === 5. Refused RM_FREE on a shared channel neither drops nor duplicates delivery ===
+                // Call `pre(0x29)` then simulate a refused native free (`st != 0`) -> `post(0x29)`:
+                // A3 stays published across `pre(0x29)`, no flushed callback is staged, and a
+                // concurrent `dispatch_fast_disp_awaken` delivers the shared bit ONCE to both A3 and B.
+                let mut refused_top = [0u8; 16];
+                wr(&mut refused_top, 0, client);
+                wr(&mut refused_top, 4, h_win0);
+                wr(&mut refused_top, 8, ev_a3);
+                g.events().requeue_awaken_win(1 << 0);
+                assert!(pre(
+                    &mut node,
+                    &mut engine,
+                    owner,
+                    true,
+                    escape::RM_FREE,
+                    &mut refused_top,
+                    &mut [],
+                    &mut [],
+                )
+                .is_none());
+                // Mid-free (before `post(0x29)`), A3 is still active in `FAST_DISP_AWAKEN` so
+                // fast dispatch delivers a shared completion to BOTH A3 and B (zero drop window).
+                dispatch_fast_disp_awaken(gpu, g.events());
+                assert_eq!(ctx_a3.count.load(Ordering::Acquire), 2);
+                assert_eq!(ctx_b.count.load(Ordering::Acquire), 5);
+                // Native free refuses with ST_INVALID_STATE; post(0x29) discards the snapshot
+                // without staging any duplicate flushed callback.
+                wr(&mut refused_top, 12, ST_INVALID_STATE);
+                post(
+                    &mut node,
+                    &mut os,
+                    &mut engine,
+                    escape::RM_FREE,
+                    &mut refused_top,
+                    &mut [],
+                    owner,
+                    0,
+                );
+                assert!(
+                    take_flushed_disp_awaken().is_none(),
+                    "refused RM_FREE must never stage a duplicate flushed callback"
+                );
+                assert_eq!(ctx_a3.count.load(Ordering::Acquire), 2);
+                assert_eq!(ctx_b.count.load(Ordering::Acquire), 5);
+
+                // Clean up all remaining listeners and assert zero leaked INFLIGHT pins or slots.
+                assert_eq!(free_kernel_like_modeset(&mut node, client, h_win0, ev_a3), 0);
+                assert_eq!(free_kernel_like_modeset(&mut node, client, h_win0, ev_b), 0);
+                assert_eq!(free_kernel_like_modeset(&mut node, client, h_core, ev_cb), 0);
+                assert_eq!(FAST_DISP_AWAKEN_COUNT.load(Ordering::Acquire), 0);
+                for slot in &FAST_DISP_AWAKEN_INFLIGHT {
+                    assert_eq!(slot.load(Ordering::Acquire), 0);
+                }
+
+                unpublish_fast_disp_awaken_gpu(gpu);
+                purge_deferred_kcbs_gpu(gpu);
+                kcb_track_remove_all_gpu(gpu);
+                drop_client(gpu, client);
+            });
+        });
+    }
+
+    #[test]
+    fn deferred_kcb_drains_in_enqueue_order_after_lower_slot_reuse() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        let gpu = 0x5150;
+        purge_deferred_kcbs_gpu(gpu);
+        let mk = |h: u32, data: u32| crate::ga10x_events::PendingKernelCb {
+            gpu,
+            client: 0xc100,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+            h_event: h,
+            data,
+            status: 0,
+            callback_fn: 0x1000,
+            callback_arg: 0x2000,
+            ev_data: [data, data + 1],
+            ev_data_words: 2,
+        };
+
+        // Fill slot 0 with a decoy listener, slot 1 with older entry `data=1`, then remove the
+        // decoy so newer entry `data=2` reuses slot 0 (lower array index than `data=1`).
+        assert!(defer_kcb_or_grow(gpu, mk(0xe900, 99)));
+        assert!(defer_kcb_or_grow(gpu, mk(0xe901, 1)));
+        take_deferred_kcb(gpu, 0xc100, 0xe900, |_| {});
+        assert!(defer_kcb_or_grow(gpu, mk(0xe901, 2)));
+
+        let mut taken = std::vec::Vec::new();
+        take_deferred_kcb(gpu, 0xc100, 0xe901, |cb| taken.push(cb.data));
+        assert_eq!(
+            taken,
+            std::vec![1, 2],
+            "take_deferred_kcb must preserve enqueue order after lower-index slot reuse"
+        );
+
+        // Verify `flush_deferred_kcbs` also preserves enqueue order after lower-index slot reuse.
+        assert!(defer_kcb_or_grow(gpu, mk(0xe900, 99)));
+        assert!(defer_kcb_or_grow(gpu, mk(0xe902, 10)));
+        take_deferred_kcb(gpu, 0xc100, 0xe900, |_| {});
+        assert!(defer_kcb_or_grow(gpu, mk(0xe902, 20)));
+
+        let replies: [(u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = crate::ga10x::get(gpu).unwrap();
+                assert!(flush_deferred_kcbs(g, gpu));
+                let mut flushed = std::vec::Vec::new();
+                g.events()
+                    .take_all_kernel_cbs_queued(gpu, 0xc100, 0xe902, |cb| flushed.push(cb.data));
+                assert_eq!(
+                    flushed,
+                    std::vec![10, 20],
+                    "flush_deferred_kcbs must preserve enqueue order after lower-index slot reuse"
+                );
+            });
+        });
+
+        purge_deferred_kcbs_gpu(gpu);
+        kcb_track_remove_all_gpu(gpu);
+    }
+
+    #[test]
+    fn overlapping_subtree_free_joins_detached_awaken() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        static FINISHED: AtomicBool = AtomicBool::new(false);
+
+        extern "C" fn callback(_: *mut core::ffi::c_void) {
+            ENTERED.store(true, Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            FINISHED.store(true, Ordering::Release);
+        }
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        for target in [2, 1] {
+            ENTERED.store(false, Ordering::Release);
+            FINISHED.store(false, Ordering::Release);
+            let mut ancestors = [0; MAX_SUBTREE_DEPTH];
+            ancestors[0] = 2;
+            let mut batch = FlushedAwakenBatch {
+                client: 1,
+                ancestors,
+                id: next_awaken_batch(),
+                head: 0,
+                ring: None,
+                deferred: 0,
+                wait_mask: 0,
+                fast: 0,
+                fired: true,
+                cb: FlushedDispAwaken {
+                    h_event: 3,
+                    class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                    callback_fn: callback as *const () as usize as u64,
+                    ..Default::default()
+                },
+            };
+            let local = LocalAwakenPin::new(&mut batch);
+            let registration = local.register();
+            let boundary = next_awaken_batch();
+            let free = std::thread::spawn(move || {
+                join_flushed_awaken(1, 4, boundary);
+                join_flushed_awaken(1, target, boundary);
+                assert!(FINISHED.load(Ordering::Acquire));
+            });
+            registration.invoke(batch);
+            free.join().unwrap();
+            assert!(ENTERED.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn flushed_ring_callback_can_drain_its_gpu() {
+        const GPU: u32 = 0x5153;
+        static CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+        extern "C" fn teardown(_: *mut core::ffi::c_void) {
+            CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            ga10x::test_drain_awaken_callback(GPU);
+        }
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        let replies: [(u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let events = ga10x::get(GPU).unwrap().events();
+                for _ in 0..2 {
+                    assert!(events.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+                        gpu: GPU,
+                        client: 1,
+                        h_event: 2,
+                        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                        callback_fn: teardown as *const () as usize as u64,
+                        ..Default::default()
+                    }));
+                }
+                let id = next_awaken_batch();
+                invoke_flushed_disp_awaken(FlushedAwakenBatch {
+                    client: 1,
+                    ancestors: [0; MAX_SUBTREE_DEPTH],
+                    head: events.detach_awaken(GPU, 1, 2, id),
+                    ring: ga10x::AwakenRingPin::new(GPU),
+                    id,
+                    deferred: 0,
+                    wait_mask: 0,
+                    fast: 0,
+                    fired: false,
+                    cb: FlushedDispAwaken::default(),
+                });
+                assert_eq!(CALLS.load(core::sync::atomic::Ordering::Relaxed), 1);
+            });
+        });
+    }
+
+    #[test]
+    fn flushed_awaken_preserves_queued_payloads_and_order_under_oom() {
+        use core::sync::atomic::Ordering;
+        use nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX;
+
+        static PAYLOADS: std::sync::Mutex<std::vec::Vec<(u32, u32, [u32; 2], u8)>> =
+            std::sync::Mutex::new(std::vec::Vec::new());
+
+        extern "C" fn record_payload(
+            _arg: *mut core::ffi::c_void,
+            ev: *mut core::ffi::c_void,
+            _h_event: u32,
+            data: u32,
+            status: u32,
+        ) {
+            let (words, ev_words) = if ev.is_null() {
+                ([0u32, 0u32], 0u8)
+            } else {
+                // SAFETY: `invoke_kernel_cb_args` passes a valid 4-u32 stack buffer when non-null.
+                let s = unsafe { core::slice::from_raw_parts(ev.cast::<u32>(), 2) };
+                ([s[0], s[1]], 2u8)
+            };
+            PAYLOADS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((data, status, words, ev_words));
+        }
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        PAYLOADS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let gpu = 0x5151;
+        let client = 0xc151;
+        let object = 0xe151;
+        purge_deferred_kcbs_gpu(gpu);
+        clear_flushed_disp_awaken();
+
+        let replies: [(u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = crate::ga10x::get(gpu).unwrap();
+                let mk = |data: u32, status: u32, w0: u32, w1: u32| {
+                    crate::ga10x_events::PendingKernelCb {
+                        gpu,
+                        client,
+                        class: CLASS_KERNEL_CALLBACK_EX,
+                        h_event: object,
+                        data,
+                        status,
+                        callback_fn: record_payload as *const () as usize as u64,
+                        callback_arg: 0,
+                        ev_data: [w0, w1],
+                        ev_data_words: 2,
+                    }
+                };
+                let mut expected = std::vec::Vec::new();
+                for data in 1..=330 {
+                    let cb = mk(data, data + 1, data + 2, data + 3);
+                    expected.push((data, data + 1, [data + 2, data + 3], 2));
+                    if data <= 65 {
+                        assert!(g.events().queue_kernel_cb(cb));
+                    } else {
+                        assert!(defer_kcb_or_grow_ev(gpu, Some(g.events()), cb));
+                    }
+                }
+
+                // Both the ring and deferred overflow must survive allocation failure during free.
+                let batch = {
+                    let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                    flush_disp_awaken_on_free(PendingDispAwakenFree {
+                        ancestors: [0; MAX_SUBTREE_DEPTH],
+                        gpu_id: gpu,
+                        client,
+                        object,
+                        is_core: false,
+                        src_inst: 0,
+                        other_listener: false,
+                        cb: FlushedDispAwaken {
+                            class: CLASS_KERNEL_CALLBACK_EX,
+                            h_event: object,
+                            callback_fn: record_payload as *const () as usize as u64,
+                            callback_arg: 0,
+                            ..FlushedDispAwaken::default()
+                        },
+                    });
+                    take_flushed_disp_awaken().expect("OOM flush must still stage queued batch")
+                };
+                g.events().dispatch_kernel_cbs();
+                assert!(PAYLOADS.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+                // Wrap the producer up to the detached slots. They must stay reserved.
+                let mut queued = 0;
+                while g.events().queue_kernel_cb(mk(999, 0, 0, 0)) {
+                    queued += 1;
+                }
+                assert_eq!(queued, crate::ga10x_events::KERNEL_CB_RING - 65);
+                g.events().cancel_kernel_cb(client, object);
+                invoke_flushed_disp_awaken(batch);
+
+                let got = PAYLOADS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                assert_eq!(got, expected);
+                assert!(!has_deferred_kcbs(gpu));
+                assert_eq!(g.events().count_kernel_cb(gpu, client, object), 0);
+                assert!(!g.events().awaken_deferred.load(Ordering::Acquire));
+            });
+        });
+
+        purge_deferred_kcbs_gpu(gpu);
+        kcb_track_remove_all_gpu(gpu);
     }
 }

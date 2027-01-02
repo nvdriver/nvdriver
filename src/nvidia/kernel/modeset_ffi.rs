@@ -176,7 +176,7 @@ impl LockGuard {
     }
 
     #[inline(always)]
-    unsafe fn try_acquire() -> Option<Self> {
+    pub(crate) unsafe fn try_acquire() -> Option<Self> {
         if unsafe { nv_rs_rm_api_trylock() } {
             Some(Self)
         } else {
@@ -1434,6 +1434,8 @@ unsafe fn modeset_op(sp: *mut core::ffi::c_void, ops_cmd: *mut core::ffi::c_void
 /// [`nv_rs_modeset_op`] once `nv_rs_rm_api_lock` is held (`guard`), for every op but `NVOS61`.
 #[inline(never)]
 unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard: LockGuard) {
+    // SAFETY: Caller (`nv_rs_modeset_op`) holds `nv_rs_rm_api_lock` via `guard` and passes a valid
+    // kernel RM op command block `ops_cmd` matching `op_raw`.
     unsafe {
         // The client and object of a generic free, to reconcile with its callbacks (`vblank_cb_reconcile`).
         let mut free_client = None;
@@ -1568,7 +1570,21 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
                 }
             }
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        if op_raw == RmKernelOp::Free as u32 {
+            crate::gsp_route::begin_modeset_awaken_joins();
+        }
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
+        #[cfg(not(nv_rs_edu_guest))]
+        let fast_joins = crate::gsp_route::take_modeset_awaken_joins();
+        #[cfg(not(nv_rs_edu_guest))]
+        let mut flushed_awaken = crate::gsp_route::take_flushed_disp_awaken();
+        #[cfg(not(nv_rs_edu_guest))]
+        let boundary = free_client.map(|_| crate::gsp_route::next_awaken_batch());
+        #[cfg(not(nv_rs_edu_guest))]
+        let local = flushed_awaken.as_mut().map(crate::gsp_route::LocalAwakenPin::new);
+        #[cfg(not(nv_rs_edu_guest))]
+        let registration = local.as_ref().map(crate::gsp_route::LocalAwakenPin::register);
         #[cfg(not(nv_rs_edu_guest))]
         let kcb_joins = crate::ga10x::take_pending_kcb_joins();
         drop(_node_guard);
@@ -1610,6 +1626,20 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
         #[cfg(not(nv_rs_edu_guest))]
         if kcb_joins.mask != 0 {
             crate::ga10x::finish_pending_kcb_joins(&kcb_joins);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gsp_route::wait_fast_disp_awaken_inflight(fast_joins);
+        // Invoke any flushed display AWAKEN (`0x78`/`0x7e`) callback strictly outside both
+        // `nv_rs_rmapi_lock` and `nv_rs_rm_api_lock`, before `nv_rs_modeset_op` returns to
+        // `nvidia-modeset.ko` (zero UAF, zero lock inversion). The join above comes first, so an
+        // older callback of the same listener has returned.
+        #[cfg(not(nv_rs_edu_guest))]
+        if let (Some(registration), Some(batch)) = (registration, flushed_awaken) {
+            registration.invoke(batch);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if let (Some((client, object)), Some(boundary)) = (free_client, boundary) {
+            crate::gsp_route::join_flushed_awaken(client, object, boundary);
         }
     }
 }

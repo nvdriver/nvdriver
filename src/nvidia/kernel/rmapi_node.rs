@@ -14629,6 +14629,10 @@ pub(crate) mod test_locks {
         if TRYLOCK_BUSY.replace(false) {
             return 0;
         }
+        if DEPTH.get() != 0 {
+            return 0;
+        }
+        DEPTH.set(1);
         if let Some(hook) = AFTER_TRYLOCK.take() {
             hook();
         }
@@ -25194,6 +25198,7 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
 /// As for `nv_rs_rmapi_gpu_open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) -> i32 {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` and passes a `Node` pointer validated below by `valid(node)`.
     unsafe {
         if !valid(node) {
             return EINVAL;
@@ -25207,6 +25212,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(gpu_id) = last_open_gpu {
             crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
+            crate::gsp_route::unpublish_fast_disp_awaken_gpu(gpu_id);
             crate::gsp_route::free_channel_groups_of_gpu(
                 &mut *node,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
