@@ -171,6 +171,8 @@ pub struct Gp100LtcEccAccumulator {
     pub base_sbe: [[u8; LTC_MAX_SLICES]; LTC_MAX_PARTITIONS],
     pub base_dbe: [[u8; LTC_MAX_SLICES]; LTC_MAX_PARTITIONS],
     pub established_mask: u32,
+    /// Expected slices that missed their initial baseline (stock divergence SD-148).
+    pub missing_baseline_mask: u32,
     /// Bit `2 * partition + slice`: a sentinel was counted or baselined without its status event
     /// bit, so an event bit on the next sample is the delayed acknowledgement of that event.
     pub sbe_pending_ack_mask: u32,
@@ -186,6 +188,7 @@ impl Gp100LtcEccAccumulator {
         base_sbe: [[0; LTC_MAX_SLICES]; LTC_MAX_PARTITIONS],
         base_dbe: [[0; LTC_MAX_SLICES]; LTC_MAX_PARTITIONS],
         established_mask: 0,
+        missing_baseline_mask: 0,
         sbe_pending_ack_mask: 0,
         dbe_pending_ack_mask: 0,
     };
@@ -203,6 +206,7 @@ impl Gp100LtcEccAccumulator {
             // hygiene-allow: black_box (prevent LLVM memset/memcpy lowering in forbid(unsafe_code) core)
             base_dbe: [[core::hint::black_box(0u8); LTC_MAX_SLICES]; LTC_MAX_PARTITIONS],
             established_mask: 0,
+            missing_baseline_mask: 0,
             sbe_pending_ack_mask: 0,
             dbe_pending_ack_mask: 0,
         }
@@ -243,6 +247,7 @@ impl Gp100LtcEccAccumulator {
         }
         self.valid_slice_mask = 0;
         self.established_mask = 0;
+        self.missing_baseline_mask = 0;
         self.sbe_pending_ack_mask = 0;
         self.dbe_pending_ack_mask = 0;
         self.valid = false;
@@ -255,6 +260,7 @@ impl Gp100LtcEccAccumulator {
             return;
         }
         self.established_mask &= expected_slice_mask;
+        self.missing_baseline_mask &= expected_slice_mask;
         self.valid_slice_mask &= expected_slice_mask;
         self.sbe_pending_ack_mask &= expected_slice_mask;
         self.dbe_pending_ack_mask &= expected_slice_mask;
@@ -273,7 +279,8 @@ impl Gp100LtcEccAccumulator {
             }
             p += 1;
         }
-        self.valid = Self::has_all_expected(expected_slice_mask, self.valid_slice_mask);
+        self.valid = self.missing_baseline_mask == 0
+            && Self::has_all_expected(expected_slice_mask, self.valid_slice_mask);
     }
 
     /// Applies one raw poll sample. Slices outside `snap.valid_slice_mask` or outside
@@ -283,6 +290,8 @@ impl Gp100LtcEccAccumulator {
         let expected = Self::normalize_expected(expected_slice_mask);
         self.reconcile_expected_mask(expected);
         let effective_valid = snap.valid_slice_mask & expected;
+        // A later byte cannot distinguish pre-existing counts from events during the gap.
+        self.missing_baseline_mask |= expected & !self.established_mask & !effective_valid;
         let mut p = 0usize;
         while p < LTC_MAX_PARTITIONS {
             let mut s = 0usize;
@@ -329,7 +338,8 @@ impl Gp100LtcEccAccumulator {
             p += 1;
         }
         self.valid_slice_mask = effective_valid;
-        self.valid = Self::has_all_expected(expected, effective_valid)
+        self.valid = self.missing_baseline_mask == 0
+            && Self::has_all_expected(expected, effective_valid)
             && ((self.established_mask & expected) & !effective_valid) == 0;
     }
 
@@ -338,6 +348,7 @@ impl Gp100LtcEccAccumulator {
     pub fn copy_outputs_from(&mut self, src: &Self, expected_slice_mask: u32) {
         let expected = Self::normalize_expected(expected_slice_mask);
         self.reconcile_expected_mask(expected);
+        self.missing_baseline_mask = src.missing_baseline_mask & expected;
         let effective_valid = src.valid_slice_mask & expected;
         let copy_mask = (src.valid_slice_mask | src.established_mask) & expected;
         let mut p = 0usize;
@@ -820,11 +831,25 @@ mod tests {
         snap.valid_slice_mask = 0x0f;
         snap.sbe[0][0] = 105;
         snap.sbe[1][0] = 77;
+        snap.dbe[1][1] = LTC_COUNTER_SENTINEL;
+        snap.dbe_event_mask = 0x08;
         acc.update_from_snapshot(&snap, 0x0f);
-        assert!(acc.valid);
+        assert!(!acc.valid);
         assert_eq!(acc.sbe[0][0], 5);
-        assert_eq!(acc.sbe[1][0], 0);
         assert_eq!(acc.base_sbe[1][0], 77);
+
+        snap.dbe_event_mask = 0;
+        acc.update_from_snapshot(&snap, 0x0f);
+        assert!(!acc.valid);
+        let mut copy = Gp100LtcEccAccumulator::new();
+        copy.copy_outputs_from(&acc, 0x0f);
+        copy.reconcile_expected_mask(0x0f);
+        assert!(!copy.valid);
+        copy.reconcile_expected_mask(0x3);
+        assert!(copy.valid);
+        copy.clear();
+        copy.update_from_snapshot(&snap, 0x0f);
+        assert!(copy.valid);
 
         snap.valid_slice_mask = 0x3;
         snap.sbe[0][0] = 106;
