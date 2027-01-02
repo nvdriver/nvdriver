@@ -285,7 +285,10 @@ pub fn checked_pfifo_interrupts(
     }
     io.wr(PFIFO_SCHEDULER_REG, PFIFO_SCHEDULER_MASK);
     io.wr(PFIFO_INTR_EN_0, PFIFO_INTR_ENABLE_MASK);
-    for (i, &rmw) in saved.pbdma_rmw[..usize::from(saved.pbdmas)].iter().enumerate() {
+    for (i, &rmw) in saved.pbdma_rmw[..usize::from(saved.pbdmas)]
+        .iter()
+        .enumerate()
+    {
         let base = PBDMA_BASE + (i as u32) * PBDMA_STRIDE;
         io.wr(base + PBDMA_INTR_RMW_OFF, rmw & PBDMA_INTR_ENABLE_MASK);
         io.wr(base + PBDMA_INTR_EN_0_OFF, PBDMA_INTR_ENABLE_MASK);
