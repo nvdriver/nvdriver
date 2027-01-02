@@ -187,9 +187,10 @@ static enum hrtimer_restart nv_rs_kdrm_vblank_tick(struct hrtimer *timer)
         else
             kdrm->tick_missed++;
     }
-    hrtimer_set_expires(timer, ktime_add_ns(hrtimer_cb_get_time(timer),
-                                            nv_rs_kdrm_ns_to_vblank(kdrm)));
-    return HRTIMER_RESTART;
+    /* hrtimer_start takes the base lock, so it is safe if vblank was disabled and re-enabled
+     * while this callback ran (it requeues the timer instead of changing a queued expiry). */
+    hrtimer_start(timer, ns_to_ktime(nv_rs_kdrm_ns_to_vblank(kdrm)), HRTIMER_MODE_REL);
+    return HRTIMER_NORESTART;
 }
 
 static int nv_rs_kdrm_enable_vblank(struct drm_crtc *crtc)
@@ -309,7 +310,8 @@ static void nv_rs_kdrm_plane_update(struct drm_plane *plane, nv_rs_kdrm_state_t 
 
         rc = nv_rs_kepler_display_frame_begin(kdrm->gpu_id, x0, y, width, bottom - y, r);
         if (rc) {
-            if (rc != -ENODEV)
+            /* -EAGAIN: the last flip is still latching; this picture waits for the next. */
+            if (rc != -ENODEV && rc != -EAGAIN)
                 drm_err_ratelimited(&kdrm->drm, "picture start failed (%d)\n", rc);
             return;
         }
@@ -508,7 +510,11 @@ static const struct drm_crtc_helper_funcs nv_rs_kdrm_crtc_helpers = {
 };
 
 static const struct drm_crtc_funcs nv_rs_kdrm_crtc_funcs = {
+#ifdef NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE
+    .atomic_create_state = drm_atomic_helper_crtc_create_state,
+#else
     .reset = drm_atomic_helper_crtc_reset,
+#endif
     .set_config = drm_atomic_helper_set_config,
     .page_flip = drm_atomic_helper_page_flip,
 #ifdef NV_RS_KDRM_VBLANK
@@ -763,8 +769,12 @@ static int nv_rs_kdrm_probe(struct auxiliary_device *adev,
     drm_kms_helper_poll_init(&kdrm->drm);
 #endif
     rc = drm_dev_register(&kdrm->drm, 0);
-    if (rc)
+    if (rc) {
+#ifndef NV_RS_HAVE_DRMM_POLL_INIT
+        drm_kms_helper_poll_fini(&kdrm->drm);
+#endif
         return rc;
+    }
 #ifdef NV_RS_KDRM_CONSOLE
     /* Lights the monitor at once; unplugging the device removes it again. */
     if (console)

@@ -755,7 +755,8 @@ pub extern "C" fn nv_rs_kepler_display_buffers(gpu_id: u32) -> i32 {
     }
 }
 /// Starts a picture: `damage` (x, y, width, height) changed. Writes the rectangle to copy into the
-/// hidden buffer (the damage since it was last drawn) to `out` as four words. `-19` while dark.
+/// hidden buffer (the damage since it was last drawn) to `out` as four words. `-19` while dark,
+/// `-11` (`-EAGAIN`) while the previous flip is still latching, `-5` if polling it failed.
 ///
 /// # Safety
 /// `out` must be writable for four words.
@@ -775,8 +776,17 @@ pub unsafe extern "C" fn nv_rs_kepler_display_frame_begin(
     }
     unsafe {
         let _guard = DisplayGuard::acquire();
-        if kepler_display_of(gpu_id).is_none() {
+        let Some((lease, _)) = kepler_display_of(gpu_id) else {
             return -19;
+        };
+        let mut io = KeplerBar0Io { lease };
+        let display = &mut *ptr::addr_of_mut!(KEPLER_DISPLAY);
+        // A flip from the last picture may still be latching: poll it before admitting another.
+        match display.poll_flip_latch(&mut io) {
+            None => return -19,
+            Some(Err(_)) => return -5,
+            Some(Ok(false)) => return -11,
+            Some(Ok(true)) => {}
         }
         let damage = Rect {
             x,
@@ -784,7 +794,7 @@ pub unsafe extern "C" fn nv_rs_kepler_display_frame_begin(
             width,
             height,
         };
-        let Some(copy) = (&mut *ptr::addr_of_mut!(KEPLER_DISPLAY)).begin_frame(damage) else {
+        let Some(copy) = display.begin_frame(damage) else {
             return -19;
         };
         for (i, word) in [copy.x, copy.y, copy.width, copy.height]
