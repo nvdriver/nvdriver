@@ -127,6 +127,10 @@ static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
 MODULE_PARM_DESC(hardware_inventory, "Log a read-only register inventory at first open");
 bool nv_rs_hardware_inventory(void) { return hardware_inventory; }
+static bool experimental_kepler;
+module_param(experimental_kepler, bool, 0400);
+MODULE_PARM_DESC(experimental_kepler, "Opt in to experimental Kepler (GK10x) runtime and display paths (default: 0; fail-closed -EOPNOTSUPP)");
+bool nv_rs_experimental_kepler(void) { return experimental_kepler; }
 static bool preserve_tu106_bar1;
 module_param(preserve_tu106_bar1, bool, 0444);
 MODULE_PARM_DESC(preserve_tu106_bar1, "Opt in to the exact verified TU106 boot-ROM BAR1 plan (default: 0)");
