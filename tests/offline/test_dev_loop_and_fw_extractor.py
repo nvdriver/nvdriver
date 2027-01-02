@@ -8,6 +8,7 @@ import errno
 import fcntl
 import hashlib
 import importlib.util
+from inspect import getattr_static
 import itertools
 import os
 from pathlib import Path
@@ -2799,21 +2800,38 @@ def run_recorded(test, failfast):
 
 
 class ConcurrentSuite(unittest.TestSuite):
-    """A suite that runs concurrently when it holds only TestDevLoopScripts tests, and as usual otherwise."""
+    """Run nonempty TestDevLoopScripts-only batches in parallel unless debugging or buffering output."""
 
     def run(self, result, debug=False):
+        if result.shouldStop:
+            return result
         tests = list(self)
-        if debug or not tests or not all(isinstance(test, TestDevLoopScripts) for test in tests):
+        # unittest's -b redirects process-wide stdout/stderr during each test.
+        if debug or result.buffer or not tests or not all(isinstance(test, TestDevLoopScripts) for test in tests):
+            return super().run(result, debug)
+        # TestCase.run does not execute class fixtures.
+        if any(getattr_static(type(test), hook) is not getattr_static(unittest.TestCase, hook)
+               for test in tests for hook in ("setUpClass", "tearDownClass")):
             return super().run(result, debug)
         rank = {name: i for i, name in enumerate(SLOWEST_FIRST)}
         tests.sort(key=lambda test: rank.get(test._testMethodName, len(rank)))
         pool = ThreadPoolExecutor(min(8, 4 * (os.cpu_count() or 1)))
         try:
-            futures = [pool.submit(run_recorded, test, result.failfast) for test in tests]
+            futures = {}
+            for test in tests:
+                if result.shouldStop:
+                    for queued in futures:
+                        queued.cancel()
+                    break
+                futures[pool.submit(run_recorded, test, result.failfast)] = test
             for future in as_completed(futures):
                 if future.cancelled():
                     continue
-                test, calls = future.result()
+                test = futures[future]
+                try:
+                    _, calls = future.result()
+                except Exception:
+                    calls = [("addError", (test, sys.exc_info()))]
                 result.startTest(test)
                 for name, args in calls:
                     getattr(result, name)(*args)
@@ -2824,6 +2842,74 @@ class ConcurrentSuite(unittest.TestSuite):
         finally:
             pool.shutdown(cancel_futures=True)  # an interrupted run starts no further test
         return result
+
+
+class ConcurrentClassFixtureTests(unittest.TestCase):
+    def test_worker_error_is_attributed_to_the_submitted_test(self):
+        test = TestDevLoopScripts("runTest")
+        pool = mock.Mock()
+        future = pool.submit.return_value
+        future.cancelled.return_value = False
+        future.result.side_effect = RuntimeError("worker lost response")
+        result = unittest.TestResult()
+        with mock.patch.dict(ConcurrentSuite.run.__globals__,
+                             ThreadPoolExecutor=mock.Mock(return_value=pool), as_completed=iter):
+            ConcurrentSuite([test]).run(result)
+        self.assertEqual(result.testsRun, 1)
+        self.assertFalse(result.wasSuccessful())
+        self.assertEqual(len(result.errors), 1)
+        owner, error = result.errors[0]
+        self.assertIs(owner, test)
+        self.assertIn("RuntimeError: worker lost response", error)
+        pool.shutdown.assert_called_once_with(cancel_futures=True)
+
+    def test_inherited_class_teardown_error_is_reported_once(self):
+        class Fixture(TestDevLoopScripts):
+            @classmethod
+            def tearDownClass(cls):
+                raise RuntimeError("dummy class teardown failed")
+
+        class Dummy(Fixture):
+            def setUp(self):
+                pass
+
+            def tearDown(self):
+                pass
+
+            def test_ok(self):
+                pass
+
+            def test_also_ok(self):
+                pass
+
+        result = unittest.TestResult()
+        with mock.patch.dict(ConcurrentSuite.run.__globals__, ThreadPoolExecutor=mock.Mock()) as env:
+            ConcurrentSuite([Dummy("test_ok"), Dummy("test_also_ok")]).run(result)
+            env["ThreadPoolExecutor"].assert_not_called()
+        self.assertEqual(result.testsRun, 2)
+        self.assertFalse(result.wasSuccessful())
+        self.assertEqual(len(result.errors), 1)
+        owner, error = result.errors[0]
+        self.assertEqual(owner.id(), f"tearDownClass ({Dummy.__module__}.{Dummy.__qualname__})")
+        self.assertIn("RuntimeError: dummy class teardown failed", error)
+
+    def test_hook_free_dev_loop_case_still_uses_executor(self):
+        class Dummy(TestDevLoopScripts):
+            def test_ok(self):
+                pass
+
+        test = Dummy("test_ok")
+        pool = mock.Mock()
+        future = pool.submit.return_value
+        future.cancelled.return_value = False
+        future.result.return_value = test, [("addSuccess", (test,))]
+        result = unittest.TestResult()
+        with mock.patch.dict(ConcurrentSuite.run.__globals__,
+                             ThreadPoolExecutor=mock.Mock(return_value=pool), as_completed=iter):
+            ConcurrentSuite([test]).run(result)
+        pool.submit.assert_called_once_with(run_recorded, test, False)
+        self.assertEqual(result.testsRun, 1)
+        self.assertTrue(result.wasSuccessful())
 
 
 if __name__ == "__main__":

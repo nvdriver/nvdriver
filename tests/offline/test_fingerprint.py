@@ -1,6 +1,7 @@
 import datetime
 import importlib.util
 import json
+import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -319,6 +320,98 @@ class RateLimit(unittest.TestCase):
 
 
 class IssueDedupTests(unittest.TestCase):
+    def test_issue_lookup_uses_match_on_second_page(self):
+        repo = "example/project"
+        info = {"url": "https://example.invalid/runs/42", "headSha": "0123456789abcdef",
+                "jobs": [{"name": "build", "conclusion": "failure"}]}
+        marker = fp.fingerprint(LOG_A, ["build"])
+        issues = [{"number": n, "state": "open", "body": None,
+                   "createdAt": "2000-01-01T00:00:00Z"} for n in range(1, 101)]
+        issues.append({**issues[-1], "number": 101, "body": f"<!-- {fp.MARKER}: {marker} -->"})
+
+        def fake_gh(args):
+            if args[:2] == ["run", "view"]:
+                return LOG_A if "--log-failed" in args else json.dumps(info)
+            if args[0] == "api":
+                # gh emits the jq-selected issues as one stream across pages.
+                rows = issues if "--paginate" in args else issues[:100]
+                return "\n".join(map(json.dumps, rows))
+            return ""
+
+        with patch.object(fp, "_gh", side_effect=fake_gh) as gh:
+            self.assertEqual(fp.run(repo, 42, False), 0)
+            writes = [call.args[0][:3] for call in gh.call_args_list if call.args[0][0] == "issue"]
+            self.assertEqual(writes, [["issue", "comment", "101"]])
+
+    def test_issue_lookup_error_aborts_reporting(self):
+        repo = "example/project"
+        info = {"url": "https://example.invalid/runs/42", "headSha": "0123456789abcdef",
+                "jobs": [{"name": "build", "conclusion": "failure"}]}
+        error = subprocess.CalledProcessError(1, ["gh", "api"], stderr="HTTP 503")
+        with patch.object(fp, "_gh", side_effect=[json.dumps(info), LOG_A, error, ""]) as gh:
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                fp.run(repo, 42, False)
+            self.assertIs(raised.exception, error)
+            self.assertEqual(gh.call_count, 3)
+            self.assertEqual(gh.call_args.args[0][:2], ["api", "--paginate"])
+
+    def test_existing_open_issue_is_only_commented_once(self):
+        repo = "example/project"
+        url = "https://example.invalid/runs/42"
+        sha = "0123456789abcdef"
+        info = {"url": url, "headSha": sha, "jobs": [{"name": "build", "conclusion": "failure"}]}
+        marker = fp.fingerprint(LOG_A, ["build"])
+        issue = {"number": 8, "state": "open", "body": f"<!-- {fp.MARKER}: {marker} -->"}
+        with patch.object(
+            fp, "_gh", side_effect=[json.dumps(info), LOG_B, json.dumps(issue), "", ""],
+        ) as gh:
+            self.assertEqual(fp.run(repo, 42, False), 0)
+            self.assertEqual([call.args[0] for call in gh.call_args_list[3:]], [
+                ["issue", "comment", "8", "-R", repo,
+                 "--body", f"Same failure again: run {url} at `{sha[:12]}`."],
+            ])
+
+    def test_issue_creation_uses_utc_instants_at_the_24_hour_cutoff(self):
+        now = datetime.datetime(2026, 12, 17, 12, tzinfo=datetime.timezone.utc)
+        cutoff = now - datetime.timedelta(days=1)
+        offsets = (datetime.timezone.utc, datetime.timezone(datetime.timedelta(hours=-5)))
+        repo = "example/project"
+        info = {"url": "https://example.invalid/runs/42", "headSha": "0123456789abcdef",
+                "jobs": [{"name": "build", "conclusion": "failure"}]}
+        for microseconds in (-1, 0, 1):
+            instant = cutoff + datetime.timedelta(microseconds=microseconds)
+            timestamps = [instant.astimezone(offset).isoformat() for offset in offsets]
+            timestamps.append(timestamps[0].replace("+00:00", "Z"))
+            for timestamp in timestamps:
+                dates = [now.isoformat()] * 4 + [timestamp]
+                issues = "\n".join(json.dumps({"number": n, "body": None, "createdAt": date})
+                                   for n, date in enumerate(dates, 1))
+                with self.subTest(timestamp=timestamp), patch.object(
+                    fp.datetime, "datetime", wraps=datetime.datetime,
+                ) as clock, patch.object(
+                    fp, "_gh", side_effect=[json.dumps(info), LOG_A, issues, ""],
+                ) as gh:
+                    clock.now.return_value = now
+                    self.assertEqual(fp.run(repo, 42, False), 0)
+                    clock.now.assert_called_once_with(datetime.timezone.utc)
+                    writes = [tuple(call.args[0][:2]) for call in gh.call_args_list[3:]]
+                    self.assertEqual(writes, [] if microseconds > 0 else [("issue", "create")])
+
+    def test_new_issue_creation_stops_at_daily_cap(self):
+        repo = "example/project"
+        info = {"url": "https://example.invalid/runs/42", "headSha": "0123456789abcdef",
+                "jobs": [{"name": "build", "conclusion": "failure"}]}
+        recent = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        for count, expected_writes in ((4, [("issue", "create")]), (5, [])):
+            issues = "\n".join(json.dumps({"number": n, "body": None, "createdAt": recent})
+                               for n in range(1, count + 1))
+            with self.subTest(count=count), patch.object(
+                fp, "_gh", side_effect=[json.dumps(info), LOG_A, issues, ""],
+            ) as gh:
+                self.assertEqual(fp.run(repo, 42, False), 0)
+                writes = [tuple(call.args[0][:2]) for call in gh.call_args_list[3:]]
+                self.assertEqual(writes, expected_writes)
+
     def test_existing_closed_issue_is_reopened_and_commented_once(self):
         repo = "example/project"
         url = "https://example.invalid/runs/42"

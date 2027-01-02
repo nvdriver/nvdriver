@@ -13,7 +13,9 @@ import driver_profile as profile  # noqa: E402
 
 class MissingProfileFields(unittest.TestCase):
     def test_every_release_in_the_tree_has_every_field(self):
-        for facts in sorted((ROOT / "analysis/driver-profiles").glob("*/facts.json")):
+        releases = sorted((ROOT / "analysis/driver-profiles").glob("*/facts.json"))
+        self.assertTrue(releases, "No profile fixtures matched analysis/driver-profiles/*/facts.json")
+        for facts in releases:
             with self.subTest(release=facts.parent.name):
                 self.assertEqual(profile.missing_profile_fields(profile.json.loads(facts.read_text())), [])
 
