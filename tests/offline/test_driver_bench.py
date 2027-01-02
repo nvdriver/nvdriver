@@ -300,6 +300,19 @@ class DriverBenchTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.validate(parsed)
 
+    def test_single_report_distinguishes_stock_only_from_missing_stock(self):
+        for module, label in (("nvidia", "stock only"), ("nvidia_rs", "no stock baseline")):
+            run = capture(module, {"init_us": samples([40] * 5)})
+            self.assertIn(f"**{label}**", bench.render_tables(run))
+            run["llm"] = {"cuda": {"output_sha256": "a" * 64}}
+            self.assertEqual(next(bench.digest_rows(run))[-1], label)
+        run = capture("nvidia", {"init_us": samples([40] * 5)})
+        del run["driver"]["module"]
+        bench.validate(run)
+        self.assertIn("**no stock baseline**", bench.render_tables(run))
+        run["llm"] = {"cuda": {"output_sha256": "a" * 64}}
+        self.assertEqual(next(bench.digest_rows(run))[-1], "no stock baseline")
+
     def test_compare_directions_noise_and_unavailable(self):
         left = capture("nvidia", {
             "init_us": samples([10] * 5),
