@@ -179,10 +179,11 @@ pub fn gp104_ram_type(rom: &[u8], io: &mut impl RegisterIo) -> Result<u32, NvSta
         0
     })
 }
-// _nv000180rm packed format validation; invalid/OOB/unpopulated tables fall back to FBIO.
+// _nv000180rm (0x27a1fc..0x27a800) accepts strides 4|5|7..=12|14|22.. ("1d1b1w5b1w2d" for >=22);
+// invalid/OOB/unpopulated tables fall back to FBIO.
 fn parse_memory_table(table: &[u8]) -> Option<(&[u8], usize)> {
     let h = table.get(..5)?;
-    if h[0] != 0x10 || h[1] < 5 || !matches!(h[2], 4 | 5 | 7..=12 | 14) {
+    if h[0] != 0x10 || h[1] < 5 || !matches!(h[2], 4 | 5 | 7..=12 | 14 | 22..) {
         return None;
     }
     let (start, stride) = (usize::from(h[1]), usize::from(h[2]));
@@ -356,6 +357,29 @@ mod tests {
             assert_eq!(ram(&rom, &[(fbio, mode)]), Ok(want));
         }
         assert_eq!(ram(&build_rom(&[]), &[(fbio, 8)]), Ok(16));
+    }
+    #[test]
+    fn memory_table_accepts_strides_22_and_above() {
+        let fbio = FBPA_FBIO_BROADCAST;
+        let ram = |r: &[u8], io: &[(u32, u32)]| run_io(io, |m| gp104_ram_type(r, m));
+        let base = build_rom(&[(BitTokenId::Memory, 2, 13, 0x40)]);
+        for stride in [22u8, 23, 255] {
+            let mut rom = [0u8; 512];
+            le::idx::copy(&mut rom[..256], &base);
+            le::set::u16(&mut rom, 0x43, 0x80);
+            // Version 0x10, header 5 B, 1 entry: strap 1, group 0, kind 3 (GDDR5 -> 8).
+            le::idx::copy(&mut rom[0x80..0x86], &[0x10, 5, stride, 1, 0, 0x13]);
+            assert_eq!(ram(&rom, &[(STRAP, 1)]), Ok(8), "stride={stride}");
+        }
+        // Stride 21 is rejected by stock _nv000180rm (cmp $0x15; ja) -> FBIO fallback.
+        let mut rom = [0u8; 512];
+        le::idx::copy(&mut rom[..256], &base);
+        le::set::u16(&mut rom, 0x43, 0x80);
+        le::idx::copy(&mut rom[0x80..0x86], &[0x10, 5, 21, 1, 0, 0x13]);
+        assert_eq!(ram(&rom, &[(fbio, 8)]), Ok(16));
+        // Stride 22 truncated before the end of entry 0 falls back to FBIO.
+        le::idx::copy(&mut rom[0x80..0x86], &[0x10, 5, 22, 1, 0, 0x13]);
+        assert_eq!(ram(&rom[..0x80 + 5 + 21], &[(fbio, 8)]), Ok(16));
     }
     #[test]
     fn narrow_direct_and_indexed_32_descriptors() {
