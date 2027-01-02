@@ -42,6 +42,16 @@ pub fn above_rated(current: OperatingPoint, rated: OperatingPoint) -> bool {
         || current.rail.target_uv > rated.rail.target_uv
 }
 
+const fn strictly_below_clocks(clocks: FllClocks, rated: FllClocks) -> bool {
+    clocks.gpc_khz < rated.gpc_khz
+        && clocks.xbar_khz < rated.xbar_khz
+        && clocks.sys_khz < rated.sys_khz
+}
+
+const fn rail_supports(rail: LogicRail, required: LogicRail) -> bool {
+    rail.target_uv >= required.target_uv && rail.minimum_uv >= required.minimum_uv
+}
+
 /// The point to assume after a transition from `cur` to `target` failed part-way: per
 /// field, the higher of the two. Which requests took effect is not known (the rail may be
 /// raised before a rejected FLL request, and an FLL request may be accepted before its
@@ -262,9 +272,11 @@ where
             clocks_lowered: false,
         };
     }
+    let baseline_still_safe =
+        current.is_at_baseline() && strictly_below_clocks(current.upper_bound.clocks, rated.clocks);
     if current.is_confirmed()
         && !above_rated(current.upper_bound, rated)
-        && (current.is_at_baseline() || current.confirmed_rail_supports(rated.rail))
+        && (baseline_still_safe || current.confirmed_rail_supports(rated.rail))
     {
         return FailClosedOutcome::AlreadyAtRated;
     }
@@ -302,6 +314,8 @@ where
             if set_fll_at_current_rail(ctx, clocks_at_cur_rail).is_ok() {
                 current.upper_bound.clocks = rated.clocks;
                 current.lower_bound.clocks = rated.clocks;
+                current.confirmed = false;
+                current.at_baseline = false;
                 clocks_lowered = true;
                 if !is_transport_failed(ctx) {
                     if set_rated_voltage(ctx, rated.rail).is_ok() {
@@ -325,7 +339,12 @@ where
 
     if !is_transport_failed(ctx) {
         match restore_baseline(ctx) {
-            Ok(baseline) if validate_operating_point(baseline) && !above_rated(baseline, rated) => {
+            Ok(baseline)
+                if validate_operating_point(baseline)
+                    && !above_rated(baseline, rated)
+                    && (strictly_below_clocks(baseline.clocks, rated.clocks)
+                        || rail_supports(baseline.rail, rated.rail)) =>
+            {
                 *current = TrackedOperatingPoint::baseline(baseline);
                 return FailClosedOutcome::RestoredToBaseline(first_err);
             }
@@ -374,7 +393,6 @@ fn visit_gpc_vf_points(
     mut on_point: impl FnMut(VfPair, u8, u8) -> Result<bool, NvStatus>,
 ) -> Result<(), NvStatus> {
     let mut stop = false;
-    let mut prev_mhz: Option<u16> = None;
     programs.visit_vf_programs(domains, LUT_POINTS, |program| {
         if stop || !(first_prog..=last_prog).contains(&program.program_index) {
             return Ok(());
@@ -389,6 +407,7 @@ fn visit_gpc_vf_points(
         let sys_ratio = programs
             .slave_ratio(program.program_index, SYS_DOMAIN)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
+        let mut prev_mhz: Option<u16> = None;
         for index in program.first..=program.last {
             let pt = evaluated_point_with_kind(status, usize::from(index), Some(expected_kind))?;
             if prev_mhz.is_some_and(|prev| pt.frequency_mhz < prev) {
@@ -405,8 +424,10 @@ fn visit_gpc_vf_points(
             {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
-            if pt.frequency_mhz > program.max_mhz {
-                return Err(NvStatus::INVALID_ARGUMENT);
+            // Match `gp107_clock_transition::point_at_or_above`: skip rows outside this
+            // program's frequency interval (each FLL program owns a full voltage-indexed LUT).
+            if pt.frequency_mhz <= program.min_mhz || pt.frequency_mhz > program.max_mhz {
+                continue;
             }
             if !on_point(pt, xbar_ratio, sys_ratio)? {
                 stop = true;
@@ -638,6 +659,7 @@ impl Boost3Ladder {
         // leaving the ladder empty.
         let mut sub_running_max_uv = min_uv;
         let mut saw_above_rated_over_volt = false;
+        let mut rated_covered = false;
         visit_gpc_vf_points(
             &domains,
             &programs,
@@ -658,6 +680,13 @@ impl Boost3Ladder {
                     // Stop admitting further sub-rated points, but keep scanning the full VF
                     // curve so a later frequency regression cannot bypass rated-anchor validation.
                     saw_above_rated_over_volt = true;
+                }
+                if !saw_above_rated_over_volt
+                    && sub_running_max_uv <= rated_peak.rail.target_uv
+                    && pt.voltage_uv <= rated_peak.rail.target_uv
+                    && gpc_khz >= rated_peak.clocks.gpc_khz
+                {
+                    rated_covered = true;
                 }
                 if saw_above_rated_over_volt || len >= sub_rated_cap {
                     return Ok(true);
@@ -693,6 +722,10 @@ impl Boost3Ladder {
             },
         )?;
 
+        if !rated_covered {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+
         let rated_idx = len;
         self.points[len] = rated_peak;
         len += 1;
@@ -701,7 +734,7 @@ impl Boost3Ladder {
         // (`BIT 'P' +0x98`, e.g. +152 MHz GPC2 on factory-OC GP102 boards) as a rightward
         // frequency shift of the PMU-evaluated base VF curve at each row's evaluated voltage
         // (`SD-5588`), bounded by `min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`.
-        // Require the unshifted base VF row to sit at or above `rated_peak.clocks.gpc_khz` so a
+        // Require the unshifted base VF row to sit strictly above `rated_peak.clocks.gpc_khz` so a
         // sub-rated base row can never be promoted above `rated_peak` at `rated_peak`'s voltage,
         // and stop immediately once `boost_running_max_uv` exceeds `max_uv` so a subsequent
         // dipped voltage row can never be admitted as an undervolt.
@@ -772,7 +805,7 @@ pub fn select_refreshed_rated_point(
     current_rated: OperatingPoint,
     candidate: Option<OperatingPoint>,
     peak_clocks: FllClocks,
-    vid_valid: impl FnOnce(u32) -> bool,
+    mut vid_valid: impl FnMut(u32) -> bool,
 ) -> OperatingPoint {
     match candidate {
         Some(live)
@@ -783,7 +816,8 @@ pub fn select_refreshed_rated_point(
                 && live.rail.target_uv >= current_rated.rail.target_uv
                 && live.rail.minimum_uv >= current_rated.rail.minimum_uv
                 && live.rail.target_uv <= MAX_BOOST3_VOLTAGE_UV
-                && vid_valid(live.rail.target_uv) =>
+                && vid_valid(live.rail.target_uv)
+                && vid_valid(live.rail.minimum_uv) =>
         {
             live
         }
@@ -1178,8 +1212,20 @@ mod tests {
         );
         assert!(ladder.is_empty());
 
-        // (d) Wrong VF source kind, voltage below LUT expected floor, or frequency above
-        //     program.max_mhz (3822 MHz) MUST fail closed and clear any populated ladder.
+        // (d) Rows above program.max_mhz (3822 MHz) are skipped (matching `point_at_or_above`
+        //     for full voltage-indexed FLL LUTs) rather than aborting the curve.
+        let mut over_prog_max = status.clone();
+        for idx in 70..usize::from(LUT_POINTS) {
+            over_prog_max[0x110 + idx * 0xa0 + 12..0x110 + idx * 0xa0 + 14]
+                .copy_from_slice(&3900u16.to_le_bytes());
+        }
+        let n_skip = ladder
+            .populate_from_curve(&rom, &fll_group, &over_prog_max, rated, 0, 1_068_750)
+            .unwrap();
+        assert!(ladder.get(n_skip - 1).unwrap().clocks.gpc_khz <= 3_822_000);
+
+        // (e) Wrong VF source kind or voltage below LUT expected floor MUST fail closed and clear
+        //     any populated ladder.
         for mutate in [
             |st: &mut [u8]| {
                 st[0x110 + 10 * 0xa0] = 2; // Frequency kind on FllVoltage program
@@ -1188,11 +1234,6 @@ mod tests {
                 // Row 40 expected_voltage_uv is 850 mV; drop to 800 mV.
                 st[0x110 + 40 * 0xa0 + 16..0x110 + 40 * 0xa0 + 20]
                     .copy_from_slice(&800_000u32.to_le_bytes());
-            },
-            |st: &mut [u8]| {
-                // Row 70 above program.max_mhz (3822 MHz).
-                st[0x110 + 70 * 0xa0 + 12..0x110 + 70 * 0xa0 + 14]
-                    .copy_from_slice(&3900u16.to_le_bytes());
             },
         ] {
             let _ = ladder
@@ -1284,8 +1325,27 @@ mod tests {
         let first_boost = ladder.get(ladder.rated_idx() + 1).unwrap();
         assert!(
             first_boost.rail.target_uv > rated_3164.rail.target_uv,
-            "first boost entry must come from base VF row >= rated, not sub-rated row 38 at rated voltage"
+            "first boost entry must come from base VF row > rated, not sub-rated row 38 at rated voltage"
         );
+
+        // Positive VF coverage of `rated_peak`: lowering row 39 from 3164 MHz to 3100 MHz
+        // (keeping 840 mV) while row 40 stays 3238 MHz @ 850 mV leaves no VF row reaching
+        // 3164 MHz within 843.75 mV -> MUST fail closed and clear any populated ladder.
+        let mut uncovered_status = status.clone();
+        let r39 = 0x110 + 39 * 0xa0;
+        uncovered_status[r39 + 12..r39 + 14].copy_from_slice(&3100u16.to_le_bytes());
+        assert_eq!(
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &uncovered_status,
+                rated_3164,
+                152_000,
+                950_000,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
 
         // Sub-rated points that pass raw `floor_gpc_mhz` (1139 MHz) but round down below it
         // on the FLL grid (405/16 = 25.3125 MHz -> 45*25.3125 = 1139.06 -> 1139, while 1139
@@ -1476,10 +1536,21 @@ mod tests {
             select_refreshed_rated_point(current, Some(over_volt), peak.clocks, test_vid_grid_ok),
             current
         );
-        // Off-grid VID voltage -> rejected.
+        // Off-grid VID target or minimum voltage -> rejected.
         let off_grid = test_point(3_164_000, 860_000);
         assert_eq!(
             select_refreshed_rated_point(current, Some(off_grid), peak.clocks, test_vid_grid_ok),
+            current
+        );
+        let mut off_grid_min = warmer;
+        off_grid_min.rail.minimum_uv = 781_251;
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(off_grid_min),
+                peak.clocks,
+                test_vid_grid_ok
+            ),
             current
         );
         // Legal per-domain refresh where XBAR/SYS exceed GPC peak (matching P0 tables whose
@@ -2390,5 +2461,58 @@ mod tests {
                 clocks_lowered: false,
             }
         );
+
+        // 10. Equal-clock undervolted `restore_baseline` return (warm rated 3164 MHz @ 862.5 mV,
+        // baseline callback returns 3164 MHz @ 843.75 mV) MUST be rejected instead of setting
+        // `at_baseline = true` and causing a future `AlreadyAtRated`.
+        let mut uv_base_cur = TrackedOperatingPoint::confirmed(boosted);
+        let uv_base_out = execute_fail_closed_step_down(
+            &mut (),
+            &mut uv_base_cur,
+            warm_rated,
+            |_| false,
+            |_, _| Err(TransitionFailure::Partial(NvStatus::NOT_SUPPORTED)),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| Ok(rated), // 3164 MHz @ 843.75 mV < warm_rated 862.5 mV
+        );
+        assert_eq!(
+            uv_base_out,
+            FailClosedOutcome::Failed {
+                err: NvStatus::NOT_SUPPORTED,
+                clocks_lowered: false,
+            }
+        );
+        assert_eq!(uv_base_cur.upper_bound, MAX_POINT);
+        assert!(!uv_base_cur.is_confirmed());
+        assert!(!uv_base_cur.is_at_baseline());
+
+        // 11. FLL fallback succeeding from a stale baseline (downward rated refresh) clears
+        // `at_baseline` BEFORE checking transport failure so non-baseline clocks never keep
+        // `at_baseline == true`.
+        let mut fll_base_cur = TrackedOperatingPoint::baseline(baseline);
+        let mut fll_base_dead = false;
+        let fll_base_out = execute_fail_closed_step_down(
+            &mut fll_base_dead,
+            &mut fll_base_cur,
+            lower_rated,
+            |dead| *dead,
+            |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
+            |dead, _| {
+                *dead = true;
+                Ok(())
+            },
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(
+            fll_base_out,
+            FailClosedOutcome::Failed {
+                err: NvStatus::NOT_SUPPORTED,
+                clocks_lowered: true,
+            }
+        );
+        assert!(!fll_base_cur.is_at_baseline());
+        assert!(!fll_base_cur.is_confirmed());
     }
 }
