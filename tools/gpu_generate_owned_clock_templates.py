@@ -121,6 +121,12 @@ def main(argv=None):
             'fixed_bindings_from_context': {k: hex(v) for k, v in fixed.items()},
             'limits': 'Original immutable headers only. Constructed object/owner state and all missing services remain required.',
         }
+    write_outputs(r, code, report, check=a.check)
+    print('Original owned clock templates:35headers,020711/020712bindings')
+    return 0
+
+
+def write_outputs(r, code, report, *, check):
     rustfmt = find_rustfmt(r)
     code = subprocess.run(
         [str(rustfmt), '--edition', '2024'],
@@ -134,13 +140,11 @@ def main(argv=None):
         (r / 'src/nvidia/src/gpu/clock_owned_templates.rs', code),
         (r / 'reports/gpu-clock-owned-templates.json', json.dumps(report, indent=2) + '\n'),
     ]:
-        if a.check:
+        if check:
             if out.read_text() != text:
                 raise SystemExit('Stale ' + str(out))
         else:
             out.write_text(text)
-    print('Original owned clock templates:35headers,020711/020712bindings')
-    return 0
 
 
 if __name__ == '__main__':

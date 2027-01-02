@@ -37,6 +37,29 @@ def read_text(path):
         return None
 
 
+def uts_release_values(text):
+    """Distinct UTS_RELEASE strings defined at top level, outside comments and any conditional."""
+    text = re.sub(r"\\\n", "", text)
+    text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n") or " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    values = set()
+    depth = 0  # open #if blocks; a define inside any of them is not verified
+    for line in text.splitlines():
+        m = re.match(r"\s*#\s*(\w+)\s*(.*)", line)
+        if not m:
+            continue
+        kw, arg = m[1], m[2].strip()
+        if kw in ("if", "ifdef", "ifndef"):
+            depth += 1
+        elif kw == "endif":
+            depth = max(depth - 1, 0)
+        elif kw == "define" and depth == 0:
+            define = re.match(r'UTS_RELEASE\s+"([^"]+)"\s*$', arg)
+            if define:
+                values.add(define[1])
+    return values
+
+
 def file_state(path):
     try:
         with path.open("rb") as handle:
@@ -868,6 +891,14 @@ def collect(release, output, sys_root=Path("/sys"),
                 missing.append(f"Kernel build file {name}: {files[name]}")
     if configured_release is not None and configured_release != release:
         missing.append("Prepared kernel release differs from requested release")
+    if output is not None:
+        uts_releases = uts_release_values(read_text(output / "include/generated/utsrelease.h") or "")
+        if not uts_releases:
+            warnings.append("Generated UTS_RELEASE unavailable; kernel release unverified")
+        elif len(uts_releases) > 1:
+            warnings.append("Multiple active UTS_RELEASE definitions; kernel release unverified")
+        elif uts_releases != {release}:
+            missing.append("Generated UTS_RELEASE differs from requested kernel release")
     if config.get("CONFIG_MODULES") == "n":
         missing.append("Target kernel explicitly has CONFIG_MODULES disabled")
     if config.get("CONFIG_MODVERSIONS") == "y" and files["Module.symvers"] != "readable":

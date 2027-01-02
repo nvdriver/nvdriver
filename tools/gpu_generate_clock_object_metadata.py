@@ -50,6 +50,18 @@ def load_symbols(raw: bytes, sections, sym_idx: int):
     return syms
 
 
+def load_relocations(raw, offset, size, entry_size):
+    if entry_size < 24 or size % entry_size or offset + size > len(raw):
+        raise SystemExit('invalid .rela.rodata size or entry size')
+    relocations = {}
+    for pos in range(offset, offset + size, entry_size):
+        target_offset, info, addend = struct.unpack_from('<QQq', raw, pos)
+        if target_offset in relocations:
+            raise SystemExit(f'duplicate .rela.rodata relocation at {target_offset:#x}')
+        relocations[target_offset] = (info >> 32, addend)
+    return relocations
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--check', action='store_true')
@@ -69,11 +81,7 @@ def main(argv=None) -> None:
     data = raw[rd_h[4]:rd_h[4] + rd_h[5]]
 
     rel_h = sections[by_name['.rela.rodata']][1]
-    rel_entsize = rel_h[9] or 24
-    rels = {}
-    for i in range(rel_h[5] // rel_entsize):
-        r_offset, r_info, r_addend = struct.unpack_from('<QQq', raw, rel_h[4] + i * rel_entsize)
-        rels[r_offset] = (r_info >> 32, r_addend)
+    rels = load_relocations(raw, rel_h[4], rel_h[5], rel_h[9] or 24)
 
     methods = {}
     for n in METHOD_IDS:

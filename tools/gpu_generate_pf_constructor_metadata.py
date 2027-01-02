@@ -55,6 +55,13 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def validate_store_traces(traces):
+    require(traces[0] == traces[1], "Metadata unexpectedly depends on prior image bytes")
+    binding_stores, field_stores = traces[0]
+    require(bool(binding_stores), "Metadata trace has no binding stores")
+    require(bool(field_stores), "Metadata trace has no field initializer stores")
+
+
 def main(argv: list[str] | None = None) -> int:
     opt = build_parser().parse_args(argv)
     unicorn, x86 = require_unicorn()
@@ -268,19 +275,20 @@ def main(argv: list[str] | None = None) -> int:
             struct.pack_into("<Q", image, off, value)
         return bytes(image)
 
-    outputs = []
-    binding_len = 0
+    traces = []
     for pattern in (0, 0xA5):
         uc.mem_write(GPU, bytes([pattern]) * 0x6E70)
         state["stores"] = []
         call("_nv005722rm", [GPU, 0x14, 0, 0, 0, 3, 0])
         binding_len = len(state["stores"])
         call("_nv005825rm", [GPU])
-        outputs.append(state["stores"].copy())
-    require(outputs[0] == outputs[1], "Metadata unexpectedly depends on prior image bytes")
+        traces.append((state["stores"][:binding_len], state["stores"][binding_len:]))
+    validate_store_traces(traces)
+    binding_stores, field_stores = traces[0]
+    binding_len = len(binding_stores)
 
     rows = []
-    for off, size, value in outputs[0]:
+    for off, size, value in binding_stores + field_stores:
         if GPU <= value < GPU + 0x6E70:
             kind = "Gpu"
             value -= GPU

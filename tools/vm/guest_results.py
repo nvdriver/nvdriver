@@ -71,9 +71,9 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"result {index}: invalid GPU parity claim")
         if not _exact_int(result, "dma_roundtrip_bytes", 64):
             errors.append(f"result {index}: missing DMA round trip")
-    capabilities = re.findall(r"NV_RS_VM_PAGE_BATCH_CAPABILITY ([01])(?:\s|$)", serial)
-    user_modes = re.findall(r"NV_RS_VM_PAGE_BATCH_USER_MODE ([01])(?:\s|$)", serial)
-    if (len(capabilities) != 2 or len(set(capabilities)) != 1 or
+    capabilities = [value.strip() for value in re.findall(r"\bNV_RS_VM_PAGE_BATCH_CAPABILITY\b([^\r\n]*)", serial)]
+    user_modes = [value.strip() for value in re.findall(r"\bNV_RS_VM_PAGE_BATCH_USER_MODE\b([^\r\n]*)", serial)]
+    if (capabilities not in (["0", "0"], ["1", "1"]) or
             user_modes != capabilities):
         errors.append("missing or inconsistent page batch capability evidence")
     batch_enabled = capabilities == ["1", "1"]
@@ -86,12 +86,15 @@ def validate_guest_results(results, serial, iommu):
         if len(blocks) != 2:
             errors.append("expected two page batch benchmark blocks")
         for block in blocks:
-            pairs = re.findall(r"NV_RS_VM_PAGE_BATCH_PAIR (\{[^\n]*\})", block)
+            pairs = re.findall(r"\bNV_RS_VM_PAGE_BATCH_PAIR\b([^\r\n]*)", block)
             try:
+                if any(not row.startswith(" {") for row in pairs):
+                    raise ValueError("expected a page batch JSON object")
                 rows = [json.loads(row) for row in pairs]
                 expected = [(pages, pair) for pages in (16, 512) for pair in range(16)]
                 if (len(rows) != 32 or
-                    any(set(row) != {"pages", "pair", "maps", "scalar_ns", "batch_ns"}
+                    any(not isinstance(row, dict)
+                        or set(row) != {"pages", "pair", "maps", "scalar_ns", "batch_ns"}
                         or any(type(value) is not int for value in row.values())
                         or row["maps"] != 8 or min(row["scalar_ns"], row["batch_ns"]) <= 0
                         for row in rows) or
@@ -147,9 +150,11 @@ def validate_gp100_result(serial, iommu):
         errors.append("guest reported a GP100 load or unload failure")
     domain = "true" if iommu else "false"
     expected = f'{{"checks":{GP100_CHECKS},"iommu_dma_domain":{domain},"gpu_parity":false}}'
-    found = re.findall(r"NV_RS_VM_GP100_PASS ([^\r\n]*)", serial)
+    passes = list(re.finditer(r"NV_RS_VM_GP100_PASS ([^\r\n]*)", serial))
+    found = [match[1] for match in passes]
     if found != [expected]:
         errors.append(f"expected one GP100 result {expected}, found {found}")
-    if serial.count("NV_RS_VM_GP100_CLEAN_UNLOAD") != 1:
+    unloads = list(re.finditer(r"\bNV_RS_VM_GP100_CLEAN_UNLOAD\b", serial))
+    if len(unloads) != 1 or (passes and unloads[0].start() < passes[-1].end()):
         errors.append("missing clean unload after the GP100 profile")
     return errors

@@ -19,7 +19,7 @@ class RpcProfileCheckTests(unittest.TestCase):
             output.relative_to.return_value = Path("base.rs")
             inputs = Mock()
             inputs.read_text.return_value = "{}"
-            namespace = dict(argparse=argparse, json=json, BASE_JSON=inputs, BASE_RS=output,
+            namespace = dict(argparse=argparse, json=json, sys=sys, BASE_JSON=inputs, BASE_RS=output,
                              ROOT=Path("."), render_base=lambda _: "candidate", die=sys.exit)
             exec(compile(ast.Module(body=[main], type_ignores=[]), str(source), "exec"), namespace)
             for exists, formatted in ((False, ""), (True, "candidate")):

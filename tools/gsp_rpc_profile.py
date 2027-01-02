@@ -113,12 +113,19 @@ def digest(body: str) -> str:
 
 
 def enums(tree: Path) -> "tuple[dict, dict]":
-    text = (tree / "src/nvidia/inc/kernel/vgpu/rpc_global_enums.h").read_text(errors="replace")
+    text = mask((tree / "src/nvidia/inc/kernel/vgpu/rpc_global_enums.h").read_text(errors="replace"))
     # every unit (RM, GSP, UVM): GSP_RM_CONTROL, GSP_RM_ALLOC and GET_GSP_STATIC_INFO are X(GSP, ...); the value
     # must be a number, which leaves out the macro's own definition X(UNIT, RPC, VAL)
-    fns = {m.group(1): int(m.group(2), 0)
-           for m in re.finditer(r"X\(\w+,\s*(\w+),\s*(0x[0-9a-fA-F]+|\d+)\)", text)}
-    evs = {m.group(1): int(m.group(2), 0) for m in re.finditer(r"\bE\((\w+),\s*(0x[0-9a-fA-F]+|\d+)\)", text)}
+    def values(pattern):
+        result = {}
+        for name, raw in re.findall(pattern, text):
+            number = int(raw, 0)
+            if result.setdefault(name, number) != number:
+                die(f"rpc_global_enums.h: conflicting values for {name}")
+        return result
+
+    fns = values(r"\bX\(\w+,\s*(\w+),\s*(0x[0-9a-fA-F]+|\d+)\)")
+    evs = values(r"\bE\((\w+),\s*(0x[0-9a-fA-F]+|\d+)\)")
     if "NUM_FUNCTIONS" not in fns or "NUM_EVENTS" not in evs:
         die("rpc_global_enums.h: no NUM_FUNCTIONS / NUM_EVENTS")
     return fns, evs
@@ -257,11 +264,11 @@ def dispatch(tree: Path) -> "tuple[list, list]":
 
 def bugcodes(tree: Path) -> list:
     """`OS_BUG_CHECK_BUGCODE_STR` (`g_os_nvoc.h`): the text `osBugCheck` panics with, by bug code."""
-    text = (tree / "src/nvidia/generated/g_os_nvoc.h").read_text(errors="replace")
-    m = re.search(r"#define OS_BUG_CHECK_BUGCODE_STR\s*\\\s*\{(.*?)\}", text, re.S)
+    text = strip_comments((tree / "src/nvidia/generated/g_os_nvoc.h").read_text(errors="replace"))
+    m = re.search(r"#define OS_BUG_CHECK_BUGCODE_STR\s*\\\s*\{(.*?)\}", mask(text), re.S)
     if not m:
         die("g_os_nvoc.h: no OS_BUG_CHECK_BUGCODE_STR")
-    return re.findall(r'"([^"]*)"', m.group(1))
+    return re.findall(r'"([^"]*)"', text[m.start(1):m.end(1)])
 
 
 # Enumerations an event's handler switches on, by the name the RpcAbi carries them under. The members are numbered
@@ -372,6 +379,9 @@ def boot(tree: Path) -> dict:
 def extract(tree: Path) -> dict:
     fns, evs = enums(tree)
     disp, unlocked = dispatch(tree)
+    undefined = sorted(({entry["event"] for entry in disp} | set(unlocked)) - evs.keys())
+    if undefined:
+        die(f"event references without enum definitions: {', '.join(undefined)}")
     lay = Layouts(tree)
     layouts = {}
     for d in disp:
@@ -451,6 +461,7 @@ def main() -> int:
     ap.add_argument("--base", action="store_true", help="render gsp_event_base.rs from the 580.178.04 JSON")
     ap.add_argument("--check", action="store_true", help="with --base: fail if the file is not current")
     a = ap.parse_args()
+    status_stream = sys.stderr if a.root and not a.out else sys.stdout
     if a.root:
         data = extract(Path(a.root))
         text = json.dumps(data, indent=1, sort_keys=True) + "\n"
@@ -477,10 +488,10 @@ def main() -> int:
         if a.check:
             if not BASE_RS.is_file() or have != want:
                 die(f"{BASE_RS.relative_to(ROOT)} is not current; run tools/gsp_rpc_profile.py --base")
-            print(f"ok {BASE_RS.relative_to(ROOT)}")
+            print(f"ok {BASE_RS.relative_to(ROOT)}", file=status_stream)
         elif have != want:
             BASE_RS.write_text(want)
-            print(f"wrote {BASE_RS.relative_to(ROOT)}")
+            print(f"wrote {BASE_RS.relative_to(ROOT)}", file=status_stream)
     if not a.root and not a.base:
         ap.error("--root or --base")
     return 0
