@@ -2565,6 +2565,39 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 ## GSP
 
+### SD-3772: GMCAPI boot timer selection and final queue drain
+
+- **Stock:** NVIDIA 620.73.04 and 620.85.02 `timeoutInitializeGpuDefault` obtains the Linux defaults from
+  `osGetTimeoutParams`. On ordinary silicon without vGPU offload, `kgspRecvPoll_IMPL` adds half the
+  configured microseconds to the base in 32 bits. `timeoutSet` adds one tick for OS_TIMER.
+  The ordinary graphics default gives 6 seconds before tick rounding. The compute default gives 45.
+  `timeoutRegistryOverride` accepts a forced internal interval or a nonzero `RmDefaultTimeout` in ms.
+  The same override precedence appears in 580.178.04 `_nv059508rm`. On both releases, `kgspRecvPoll_IMPL`
+  samples the timer before `_kgspRpcDrainEvents`, which reads until the expected reply, an empty
+  queue or an error. The host reads the registry independently. For GSP, `_kgspPrepareRegistry`
+  sizes the packed table with `osPackageRegistry` before allocating it.
+- **nvdriver:** For all supported R620 profiles the CPU side honors an explicit OS_TIMER interval for the initial
+  `GSP_INIT` reply, including a forced zero. At boot it reads the module settings `NVreg_RegistryDwords`
+  and `NVreg_RegistryDwordsPerDevice`. Both sides use one merged table. The fixed table reserves
+  three extra slots and their name bytes exclusively for the two interval keys and the flags key,
+  so ordinary option overflow cannot discard an explicit timer. Other keys keep the existing bounds.
+  Platform registry inputs available to the later runtime
+  timeout path are outside this lookup. At expiry the final poll drains complete records up to
+  the sampled producer position. If the deadline passes during a poll, the next poll takes the
+  snapshot without sleeping first. Later arrivals cannot extend the drain. With no override,
+  a counted OS_DELAY timer or a non-R620 profile, the 15-second fallback in SD-40 remains.
+  Later RPC waits are unchanged.
+- **Why:** The boot queue has a monotonic deadline. It does not own the RM compute-mode reference count,
+  the OS_DELAY counter, or the thread timeout state. Inferring these from PCI identity would select
+  the wrong policy. The bounded queue drain and DMA quarantine on an unconfirmed halt remain in force.
+- **Stock's likely reason:** (guess) The device mode and the selected timer determine how long the firmware
+  has to respond. Polling RPCs get additional time to process asynchronous events.
+- **Suspect it when:** a guest times out during initialization with no reply or a different wait from
+  the stock guest. Compare the host override log, command sequence and firmware events before retrying.
+- **Code:** `src/nvidia/src/gpu/gsp_gmc.rs` (`init_reply_override_us`) and
+  `src/nvidia/kernel/ga10x_gsp.rs` (`wait_gsp_init_gmc`), both marked stock divergence SD-3772.
+- **Status:** Open for automatic timeout selection, other profiles, counted delays and the bounded final drain.
+
 ### SD-243: mapped memory of idle programs moves to system memory when another program needs room
 
 - **Stock**: UVM never moves an external mapping (580.178.04 `uvm_migrate.c`, `uvm_va_block.c`, `uvm_pmm_gpu.c` and
@@ -2741,7 +2774,8 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `gpuWritePBusScratch_TU102` (not GB10x and later). The count starts again when GSP-RM is booted again; stock keeps it
   as long as the `OBJRPC` lives.
   An ordinary reply is waited for 10 s (`RPC_TIMEOUT_MS`) and `GSP_INIT_DONE` for 15 s (`INIT_DONE_TIMEOUT_MS`),
-  whatever runs on the GPU. The host's timeout path writes no Xid 119 line. A wait that runs out logs `rpc timeout
+  whatever runs on the GPU. For the separate GMCAPI `GSP_INIT` reply, see SD-3772.
+  The host's timeout path writes no Xid 119 line. A wait that runs out logs `rpc timeout
   (fn, seq, cmdq r|w, msgq r|w)`, or `gmc: rpc timeout (function, sequence)` on the GMC transport. A parked request
   (`lock_park`) that is out of time when it is collected logs neither: it is counted only when the queue was read
   to its end (`park_end`), and then the only line is the third count's `GSP-RM left too many requests unanswered

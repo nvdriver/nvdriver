@@ -190,6 +190,11 @@ impl Session {
             .check(io, &self.data, source_line)
     }
 }
+/// `timeoutSet` adds one OS tick to the requested interval on the OS_TIMER path.
+pub fn os_timer_deadline(ns: u64, resolution: u64, now: u64) -> u64 {
+    ns.wrapping_add(resolution).wrapping_add(now)
+}
+
 impl Token {
     /// No timeout interval or clock source is invented when defaults are used.
     pub fn start<I: Io + ?Sized>(
@@ -219,7 +224,7 @@ impl Token {
             // Original calls tick-resolution before the monotonic clock.
             let resolution = io.tick_resolution_ns()?;
             let now = io.monotonic_ns()?;
-            token.remaining_or_deadline = ns.wrapping_add(resolution).wrapping_add(now);
+            token.remaining_or_deadline = os_timer_deadline(ns, resolution, now);
         } else if flags & (GPU_TIMER | GPU_DELAY) != 0 {
             let gpu = data.gpu.ok_or(INVALID_STATE)?;
             let selected = io.timer_candidates(gpu)?.selected();

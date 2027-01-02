@@ -366,7 +366,7 @@ impl Msgq {
         if !self.rx_linked {
             return 0;
         }
-        let write = self.rx_write_from(regs.read(self.reg_rx_head));
+        let write = self.rx_published_head(regs);
         self.rx_write_ptr = write;
         self.rx_avail = self.rx_write_ptr.wrapping_sub(self.rx_read_ptr);
         self.rx_avail
@@ -386,10 +386,20 @@ impl Msgq {
         }
     }
 
+    /// Sample the validated producer position without advancing the consumer or changing its cache.
+    /// A bounded drain may use this value for all RX head reads until it reaches that position.
+    pub fn rx_published_head(&self, regs: &mut impl Regs) -> u32 {
+        if self.rx_linked {
+            self.rx_write_from(regs.read(self.reg_rx_head))
+        } else {
+            self.rx_read_ptr
+        }
+    }
+
     /// Whether [`Self::rx_available`] would report entries, as a read-only hint (the cached write pointer is used
     /// for the same out-of-window decision but not updated), for a caller that only decides whether to drain.
     pub fn rx_maybe_available(&self, regs: &mut impl Regs) -> bool {
-        self.rx_linked && self.rx_write_from(regs.read(self.reg_rx_head)) != self.rx_read_ptr
+        self.rx_published_head(regs) != self.rx_read_ptr
     }
 
     /// `msgqRxGetReadBuffer`: byte offset of available entry `n` in their backing store.

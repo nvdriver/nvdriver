@@ -6,8 +6,26 @@
 //! and `pci=DDDD:BB:DD.F` / `DDDD:BB:DD` / `BB:DD` per-device selectors).
 
 use crate::gpu::gv100::load::access::PciAddress;
+use crate::gpu::timeout::config::registry::Key;
 
-/// Maximum merged DWORD entries sent to GSP-RM (`SET_REGISTRY` or GMCAPI `SystemInfo::registry`).
+// Stock sizes the firmware table after reading the registry. Our fixed boot table
+// needs room for every R620 timer key even if all ordinary slots are used (SD-3772).
+const INIT_TIMERS: [Key; 3] = [
+    Key::OverrideInternalTimeoutsMs,
+    Key::DefaultTimeout,
+    Key::DefaultTimeoutFlags,
+];
+const TIMER_BYTES: usize = {
+    let mut bytes = 0;
+    let mut i = 0;
+    while i < INIT_TIMERS.len() {
+        bytes += INIT_TIMERS[i].name().len() + 1;
+        i += 1;
+    }
+    bytes
+};
+
+/// Ordinary merged DWORD slots, excluding the R620 timer reserve.
 pub const MAX_MERGED_ENTRIES: usize = 64;
 /// Maximum registry key name length without trailing NUL (well within `gsp_gmc::REGKEY_NAME_MAX_LEN = 256`).
 pub const MAX_MERGED_KEY_LEN: usize = 128;
@@ -45,13 +63,14 @@ impl MergedSlot {
 /// 615/620 GMCAPI `SystemInfo::registry`).
 ///
 /// The all-zero bit pattern is valid so kernel callers can heap-allocate it via
-/// `Heap::<MergedDwordTable>::zeroed()` without placing ~3.8 KiB on the kernel stack.
+/// `Heap::<MergedDwordTable>::zeroed()` without placing ~4 KiB on the kernel stack.
 pub struct MergedDwordTable {
-    names: [u8; MERGED_NAME_ARENA_BYTES],
+    names: [u8; MERGED_NAME_ARENA_BYTES + TIMER_BYTES],
     name_used: usize,
-    entries: [MergedSlot; MAX_MERGED_ENTRIES],
+    entries: [MergedSlot; MAX_MERGED_ENTRIES + INIT_TIMERS.len()],
     len: usize,
     skipped: usize,
+    init_timers: bool,
 }
 
 fn before_nul(bytes: &[u8]) -> &[u8] {
@@ -70,12 +89,30 @@ impl Default for MergedDwordTable {
 impl MergedDwordTable {
     pub const fn new() -> Self {
         Self {
-            names: [0; MERGED_NAME_ARENA_BYTES],
+            names: [0; MERGED_NAME_ARENA_BYTES + TIMER_BYTES],
             name_used: 0,
-            entries: [MergedSlot::ZERO; MAX_MERGED_ENTRIES],
+            entries: [MergedSlot::ZERO; MAX_MERGED_ENTRIES + INIT_TIMERS.len()],
             len: 0,
             skipped: 0,
+            init_timers: false,
         }
+    }
+
+    /// Only R620 GMCAPI boot uses this host timer policy. Set before merging
+    /// the options, so CPU selection and the serialized table use one snapshot.
+    pub fn reserve_init_timers(&mut self, profile: &crate::profile::DriverProfile) {
+        self.init_timers = profile.major() == 620;
+    }
+
+    pub(super) fn init_timer(&self, key: Key) -> Option<u32> {
+        if !self.init_timers {
+            return None;
+        }
+        let name = key.name().as_bytes();
+        self.entries[..self.len]
+            .iter()
+            .find(|slot| self.matches_slot(slot, name.len(), name))
+            .map(|slot| slot.value)
     }
 
     pub const fn len(&self) -> usize {
@@ -185,16 +222,7 @@ impl MergedDwordTable {
         }
         let start = slot.off as usize;
         let stored = &self.names[start..start + stripped_len];
-        let mut it = strip_spaces(trimmed_src);
-        for &b in stored {
-            let Some(c) = it.next() else {
-                return false;
-            };
-            if !b.eq_ignore_ascii_case(&c) {
-                return false;
-            }
-        }
-        it.next().is_none()
+        eq_ignore_ascii_space_and_case(trimmed_src, stored)
     }
 
     fn upsert(&mut self, raw_name: &[u8], value: u32, from_user: bool, precedence: u8) -> bool {
@@ -221,7 +249,17 @@ impl MergedDwordTable {
             i += 1;
         }
         let needed = stripped_len + 1;
-        if self.len >= MAX_MERGED_ENTRIES || self.name_used + needed > MERGED_NAME_ARENA_BYTES {
+        if self.len >= self.entries.len() || self.name_used + needed > self.names.len() {
+            return false;
+        }
+        // Keep the existing limits for every other key. Duplicate assignments
+        // above replace in place, so each reserved key can spill at most once.
+        if (self.len >= MAX_MERGED_ENTRIES || self.name_used + needed > MERGED_NAME_ARENA_BYTES)
+            && !(self.init_timers
+                && INIT_TIMERS
+                    .iter()
+                    .any(|key| eq_ignore_ascii_space_and_case(trimmed, key.name().as_bytes())))
+        {
             return false;
         }
         let off = self.name_used;
@@ -629,6 +667,18 @@ mod tests {
         }
         assert_eq!(arena_table.len(), 30);
         assert_eq!(arena_table.skipped(), 2);
+
+        // A timer must also fit when names exhaust the arena before the slots.
+        let mut boot = MergedDwordTable::new();
+        boot.reserve_init_timers(&crate::profile::v620_85_02::PROFILE);
+        for i in 0..24 {
+            let name = std::format!("K{i:02}{}", "z".repeat(124));
+            assert!(boot.push_builtin(name.as_bytes(), 1));
+        }
+        assert_eq!(boot.name_used, MERGED_NAME_ARENA_BYTES);
+        boot.apply_user_options(b"RmDefaultTimeout=1;Other=0", b"", DEV);
+        assert_eq!(boot.init_timer(Key::DefaultTimeout), Some(1));
+        assert_eq!(boot.skipped(), 1);
     }
 
     #[test]

@@ -43,6 +43,29 @@ pub trait Io: Read {
 pub trait SetupIo: Read {
     fn setup_diagnostic(&mut self, old: u32, new: u32) -> Result<(), NvStatus>;
 }
+
+/// `timeoutRegistryOverride` (580.178.04 and 620.73.04). A forced value
+/// suppresses the second read, including when its low 24 bits are zero.
+pub fn select_override_us<E>(
+    internal: u32,
+    read_default: impl FnOnce() -> Result<Option<u32>, E>,
+) -> Result<Option<u32>, E> {
+    let ms = if internal & (1 << 31) != 0 {
+        Some(internal & 0x00ff_ffff)
+    } else {
+        read_default()?.filter(|&value| value != 0)
+    };
+    Ok(ms.map(|value| value.saturating_mul(1000)))
+}
+
+pub fn timeout_flags(value: u32) -> Option<u32> {
+    match value {
+        4 => Some(super::super::OS_TIMER),
+        8 => Some(super::super::OS_DELAY),
+        _ => None,
+    }
+}
+
 /// `internal_value` is actual GPU1e28, adjacent to TIMEOUT_DATA, not a registry
 /// cache independent of that owner. The parent commits all partial state even
 /// after an outer service failure and quarantines the unfinished operation.
@@ -59,14 +82,11 @@ pub fn apply<I: Io>(
         0
     };
     io.checkpoint(data, *internal_value)?;
-    let milliseconds = if first.status == NvStatus::OK && first.value & (1 << 31) != 0 {
-        Some(first.value & 0x00ff_ffff)
-    } else {
+    let timeout = select_override_us(*internal_value, || {
         let second = io.read(gpu, Key::DefaultTimeout)?;
-        (second.status == NvStatus::OK && second.value != 0).then_some(second.value)
-    };
-    if let Some(ms) = milliseconds {
-        let us = ms.saturating_mul(1000);
+        Ok::<_, NvStatus>((second.status == NvStatus::OK).then_some(second.value))
+    })?;
+    if let Some(us) = timeout {
         data.default_us = us;
         data.reset_us = us;
         data.overridden = true;
@@ -77,11 +97,10 @@ pub fn apply<I: Io>(
     }
     let flags = io.read(gpu, Key::DefaultTimeoutFlags)?;
     if flags.status == NvStatus::OK {
-        match flags.value {
-            4 => data.flags = super::super::OS_TIMER,
-            8 => data.flags = super::super::OS_DELAY,
-            value => {
-                io.diagnostic(data, Diagnostic::InvalidDefaultFlags(value))?;
+        match timeout_flags(flags.value) {
+            Some(value) => data.flags = value,
+            None => {
+                io.diagnostic(data, Diagnostic::InvalidDefaultFlags(flags.value))?;
                 io.checkpoint(data, *internal_value)?;
                 io.diagnostic(data, Diagnostic::InvalidDefaultFlagsContext)?;
                 io.checkpoint(data, *internal_value)?;

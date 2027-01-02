@@ -336,7 +336,7 @@ impl Ga10xGsp {
     /// GSP-RM fatal, and then it did not resume.
     fn resume_done_gmc(&mut self, end: u64) -> Result<bool, i32> {
         let mut out = DrainOut::default();
-        self.drain_gmc(u32::MAX, 0, end, &mut out)?;
+        self.drain_gmc(u32::MAX, 0, GmcDrain::Deadline(end), &mut out)?;
         if self.rpc_refused() {
             return Err(ENODEV);
         }

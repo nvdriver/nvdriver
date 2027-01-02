@@ -4625,7 +4625,7 @@ impl Ga10xGsp {
     /// logging `no_posted_room` on repeated polls: `CanRead` to proceed, `Stop(Empty | Incomplete)`
     /// when nothing can be read, `BehindPost` when blocked on an `EVENT_POST_EVENT` or stale head.
     #[inline(never)]
-    fn check_gmc_posted_room(&mut self, expected: u32, seq: u32) -> Result<GmcRoomCheck, i32> {
+    fn check_gmc_posted_room(&mut self, expected: u32, seq: u32, head: Option<u32>) -> Result<GmcRoomCheck, i32> {
         if self.posted_room() {
             return Ok(GmcRoomCheck::CanRead);
         }
@@ -4636,7 +4636,7 @@ impl Ga10xGsp {
             cmd,
             stat,
         };
-        let mut regs = PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed));
+        let mut regs = GmcStatusIo(PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)), head);
         // the MCTP/NVDM header and the RM RPC header up to its sequence (`classify_status_record`)
         let mut head = [0u8; ELEM_PAYLOAD + 28];
         let post = match msgq_gmc::peek_status(&mut self.mq, &mut regs, &mut mem) {
@@ -4670,8 +4670,8 @@ impl Ga10xGsp {
     /// and read unless it is an RM RPC `EVENT_POST_EVENT` (`ENOMEM`). A stale head (`MCTP_MAGIC_SEEN`) also ends the
     /// read with `ENOMEM`: the receive would retire it and read the record behind it, not looked at here.
     #[inline(never)]
-    fn posted_room_for_gmc_read(&mut self, expected: u32, seq: u32) -> Result<Option<GmcRx>, i32> {
-        match self.check_gmc_posted_room(expected, seq)? {
+    fn posted_room_for_gmc_read(&mut self, expected: u32, seq: u32, head: Option<u32>) -> Result<Option<GmcRx>, i32> {
+        match self.check_gmc_posted_room(expected, seq, head)? {
             GmcRoomCheck::CanRead => Ok(None),
             GmcRoomCheck::Empty => Ok(Some(GmcRx::Empty)),
             GmcRoomCheck::Incomplete => Ok(Some(GmcRx::Incomplete)),
@@ -4884,7 +4884,7 @@ impl Ga10xGsp {
         let mut records = 0usize;
         while records < 64 && (self.posted_count as usize) < POSTED_EVENT_RING {
             records += 1;
-            let t = match self.recv_gmc() {
+            let t = match self.recv_gmc(None) {
                 Ok(GmcRx::Record(t)) => t,
                 Ok(GmcRx::Empty | GmcRx::Incomplete) => break,
                 Err(e) => {
@@ -5189,7 +5189,7 @@ impl Ga10xGsp {
                         hit_limit = false;
                         break;
                     }
-                    match self.check_gmc_posted_room(function, seq) {
+                    match self.check_gmc_posted_room(function, seq, None) {
                         Ok(GmcRoomCheck::CanRead) => {}
                         Ok(GmcRoomCheck::Empty) => {
                             hit_limit = false;
@@ -5212,7 +5212,7 @@ impl Ga10xGsp {
                         }
                     }
                 }
-                let t = match self.recv_gmc() {
+                let t = match self.recv_gmc(None) {
                     Ok(GmcRx::Record(t)) => t,
                     Ok(GmcRx::Empty) => {
                         hit_limit = false;
@@ -5866,7 +5866,7 @@ impl Ga10xGsp {
         // so waiters sleep instead of burning cores in `osq_lock` / `mutex_spin_on_owner`.
         let start = now_ns();
         loop {
-            match self.poll_gmc(function, seq, end) {
+            match self.poll_gmc(function, seq, GmcDrain::Deadline(end)) {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(e) => {
@@ -6613,13 +6613,14 @@ impl Ga10xGsp {
     ) -> Result<Heap<nv_rs_core::gpu::registry_options::MergedDwordTable>, i32> {
         use nv_rs_core::gpu::registry_options::MergedDwordTable;
 
-        // SAFETY: `MergedDwordTable` consists solely of integer primitives and byte arrays,
-        // so the all-zero bit pattern is a valid empty table.
+        // SAFETY: All-zero bytes give empty arrays of integer slots, zero counts
+        // and a false timer flag, exactly the initial state of MergedDwordTable.
         let mut table = unsafe { Heap::<MergedDwordTable>::zeroed() }.ok_or(ENOMEM)?;
         if let Some(opts) = boot_opts {
             fw::populate_boot_registry(table.get(), opts);
         } else {
             gsp_gmc::populate_boot_registry_with_options(table.get(), gmc_relaxed_ordering);
+            table.get().reserve_init_timers(nv_rs_core::profile::current());
         }
         let (_, global, per_device) = crate::irq::module_registry_options();
         if !global.is_empty() || !per_device.is_empty() {
@@ -8036,6 +8037,34 @@ enum GmcRx {
     Incomplete,
 }
 
+/// A normal poll stops between records at its deadline. The final GSP_INIT poll instead
+/// stops at the validated RX head sampled on entry (stock divergence SD-3772).
+#[derive(Clone, Copy)]
+enum GmcDrain {
+    Deadline(u64),
+    Published(u32),
+}
+
+/// Both the posted-event room check and the receiver (including stale-record skips and
+/// continuation checks) must see the same producer boundary. Tail writes still go to BAR0.
+struct GmcStatusIo<R>(R, Option<u32>);
+
+impl<R: msgq_gmc::Regs> msgq_gmc::Regs for GmcStatusIo<R> {
+    fn read(&mut self, reg: u32) -> u32 {
+        // The RX path only reads the status head, and only writes the tail.
+        self.1.unwrap_or_else(|| self.0.read(reg))
+    }
+
+    fn write_checked(
+        &mut self,
+        reg: u32,
+        value: u32,
+        before_write: impl FnOnce(),
+    ) -> Result<(), i32> {
+        self.0.write_checked(reg, value, before_write)
+    }
+}
+
 /// How a `drain_gmc` ended, for a caller that waits on a condition between drains.
 #[derive(Default)]
 struct DrainOut {
@@ -8271,7 +8300,7 @@ impl Ga10xGsp {
     /// not yet published whole (`msgq_gmc::peek_status`: left queued, read once complete, so the reference's
     /// retirement of a record's declared elements never passes ones it did not read).
     #[inline(never)]
-    fn recv_gmc(&mut self) -> Result<GmcRx, i32> {
+    fn recv_gmc(&mut self, head: Option<u32>) -> Result<GmcRx, i32> {
         let (cmd, stat) = Self::stat_queue_offset_gmc();
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let mut mem = ShmMem {
@@ -8311,17 +8340,14 @@ impl Ga10xGsp {
                 }
             }
         }
+        let drain = DrainRegs(PciRegIo(
+            self.pci,
+            self.tearing_down.then_some(&self.teardown_write_failed),
+        ));
+        let mut regs = GmcStatusIo(drain, head);
         let mut seen_ignores = msgq_gmc::MAX_STALE_STATUS_RECORDS;
         let r = loop {
-            match msgq_gmc::receive_status_whole(
-                &mut self.mq,
-                &mut DrainRegs(PciRegIo(
-                    self.pci,
-                    self.tearing_down.then_some(&self.teardown_write_failed),
-                )),
-                &mut mem,
-                elem,
-            ) {
+            match msgq_gmc::receive_status_whole(&mut self.mq, &mut regs, &mut mem, elem) {
                 Ok(msgq_gmc::Received::Stale) if seen_ignores != 0 => seen_ignores -= 1,
                 Ok(msgq_gmc::Received::Stale) => break Err(msgq_gmc::QueueError::InvalidData),
                 result => break result,
@@ -8400,7 +8426,7 @@ impl Ga10xGsp {
         let mut read_failures = 0u32;
         loop {
             let mut out = DrainOut::default();
-            let r = self.drain_gmc(u32::MAX, 0, end, &mut out);
+            let r = self.drain_gmc(u32::MAX, 0, GmcDrain::Deadline(end), &mut out);
             if r.is_ok() && (out.records > 0 || out.empty) {
                 return Ok(());
             }
@@ -8428,10 +8454,10 @@ impl Ga10xGsp {
         }
     }
 
-    /// `_kgspRpcDrainEvents` / `_kgspRpcDrainOneEvent`: handles records until the queue is empty or `end` (ns) has
-    /// passed (`Ok(false)`), or the awaited one is in the element scratch (`Ok(true)`). `expected` is an RM RPC
+    /// `_kgspRpcDrainEvents` / `_kgspRpcDrainOneEvent`: handles records until the queue is empty or its limit
+    /// is reached (`Ok(false)`), or the awaited one is in the element scratch (`Ok(true)`). `expected` is an RM RPC
     /// function or a GMCAPI command ID (`u32::MAX`: none). `out` counts the status records taken from the queue and
-    /// says whether the drain ended on an empty queue (not on a record still being published, nor on `end`).
+    /// says whether the drain ended on an empty queue (not on a record still being published, nor on its deadline).
     /// Stock's drain has no deadline (580.178.04 `kernel_gsp.c:1846`). Nor has this one once the GPU is gone: nothing
     /// is added to the queue then, and the reply may be behind the records read so far.
     #[inline(never)]
@@ -8439,22 +8465,28 @@ impl Ga10xGsp {
         &mut self,
         expected: u32,
         seq: u32,
-        end: u64,
+        limit: GmcDrain,
         out: &mut DrainOut,
     ) -> Result<bool, i32> {
         use gsp_gmc::StatusRecord;
         loop {
-            if out.records > 0 && now_ns() > end && !self.gpu_gone() {
-                return Ok(false);
-            }
+            let head = match limit {
+                GmcDrain::Published(head) => Some(head),
+                GmcDrain::Deadline(end) => {
+                    if out.records > 0 && now_ns() > end && !self.gpu_gone() {
+                        return Ok(false);
+                    }
+                    None
+                }
+            };
             // an awaited record can sit behind posts read while the ring is full, as in `wait`
             if expected != u32::MAX {
-                if let Some(rx) = self.posted_room_for_gmc_read(expected, seq)? {
+                if let Some(rx) = self.posted_room_for_gmc_read(expected, seq, head)? {
                     out.empty = rx == GmcRx::Empty;
                     return Ok(false);
                 }
             }
-            let t = match self.recv_gmc().inspect_err(|&e| {
+            let t = match self.recv_gmc(head).inspect_err(|&e| {
                 out.rx_failed = true;
                 self.fail_waiting_owed(e);
             })? {
@@ -8491,8 +8523,8 @@ impl Ga10xGsp {
 
     /// One round of a wait for the record `(expected, seq)` (`kgspRecvPoll`): the status queue is drained, then
     /// `ENODEV` ends the wait if GSP-RM cannot answer any more ([`Self::lost`]).
-    fn poll_gmc(&mut self, expected: u32, seq: u32, end: u64) -> Result<bool, i32> {
-        let got = self.drain_gmc(expected, seq, end, &mut DrainOut::default())?;
+    fn poll_gmc(&mut self, expected: u32, seq: u32, limit: GmcDrain) -> Result<bool, i32> {
+        let got = self.drain_gmc(expected, seq, limit, &mut DrainOut::default())?;
         if !got && self.rpc_refused() {
             return Err(ENODEV);
         }
@@ -8875,10 +8907,10 @@ impl Ga10xGsp {
         }
     }
 
-    /// `_kgspEncodeSystemInfo` input from this GPU, encoded as NVKV at `ELEM_GMC_DATA`; returns the word count.
+    /// Encode this GPU's NVKV at `ELEM_GMC_DATA` and return its word count and optional host reply timeout.
     /// ACPI method data is not sent (GSP-RM then treats it as invalid; desktop boards without a mux).
     #[inline(never)]
-    fn system_info_gmc(&mut self) -> Result<u64, i32> {
+    fn system_info_gmc(&mut self) -> Result<(u64, Option<u32>), i32> {
         let mut info = PciInfo::default();
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut info) } != 0 {
             return Err(ENODEV);
@@ -8936,7 +8968,7 @@ impl Ga10xGsp {
             - nv_rs_core::gpu::gsp_rpc::GMCAPI_HEADER_BYTES)
             & !7;
         let out = &mut elem[ELEM_GMC_DATA..ELEM_GMC_DATA + limit];
-        gsp_gmc::encode_system_info_with_registry(out, &s, Some(table.as_ref())).map_err(|e| {
+        let words = gsp_gmc::encode_system_info_with_registry(out, &s, Some(table.as_ref())).map_err(|e| {
             let needed = match e {
                 gsp_gmc::SystemInfoError::BufferTooSmall { needed_words } => needed_words,
                 gsp_gmc::SystemInfoError::RegistryNameTooLong => 0,
@@ -8949,7 +8981,9 @@ impl Ga10xGsp {
                 0,
             );
             EINVAL
-        })
+        })?;
+        let reply_us = gsp_gmc::init_reply_override_us(table.as_ref());
+        Ok((words, reply_us))
     }
 
     /// After Booter Load on 615 (`kgspBootstrap_TU102`, normal boot): `GspStatusQueueInit`, then
@@ -8966,15 +9000,31 @@ impl Ga10xGsp {
         r
     }
 
+    fn gmc_final_drain(&self) -> GmcDrain {
+        let mut io = PciRegIo(self.pci, self.teardown_writes());
+        GmcDrain::Published(self.mq.rx_published_head(&mut io))
+    }
+
     /// Waits for the answer to the `GSP_INIT` sent with `seq`: it is in the element scratch then.
     #[inline(never)]
-    fn wait_gsp_init_gmc(&mut self, seq: u32) -> Result<(), i32> {
-        let end = now_ns() + INIT_DONE_TIMEOUT_MS * 1_000_000;
+    fn wait_gsp_init_gmc(&mut self, seq: u32, reply_us: Option<u32>) -> Result<(), i32> {
+        let (end, budget_us) = if let Some(us) = reply_us {
+            let us = u64::from(us);
+            let tick = crate::clock::LinuxClock.tick_resolution_ns();
+            let end = nv_rs_core::gpu::timeout::os_timer_deadline(us * 1000, tick, now_ns());
+            (end, us)
+        } else {
+            // stock divergence SD-3772: retain the existing boot limit without an OS_TIMER override.
+            (now_ns() + INIT_DONE_TIMEOUT_MS * 1_000_000, INIT_DONE_TIMEOUT_MS * 1000)
+        };
         loop {
             if self.ada_tpc_ovr.is_active() {
                 self.step_ada_tpc_ovr();
             }
-            match self.poll_gmc(nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT, seq, end) {
+            // kgspRecvPoll_IMPL samples the timer first. A queued answer or a GPU error wins over expiry.
+            let expired = reply_us.is_some() && now_ns() >= end;
+            let limit = if expired { self.gmc_final_drain() } else { GmcDrain::Deadline(end) };
+            match self.poll_gmc(nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT, seq, limit) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(e) => {
@@ -8984,10 +9034,10 @@ impl Ga10xGsp {
                     return Err(e);
                 }
             }
-            if now_ns() > end {
+            if expired || (reply_us.is_none() && now_ns() > end) {
                 self.error(
-                    b"gmc: no GSP_INIT answer (ms)\0",
-                    INIT_DONE_TIMEOUT_MS,
+                    b"gmc: no GSP_INIT answer (us)\0",
+                    budget_us,
                     0,
                     0,
                     0,
@@ -8997,7 +9047,11 @@ impl Ga10xGsp {
                 self.running = false;
                 return Err(ETIMEDOUT);
             }
-            sleep_us(100);
+            // If draining events crossed the deadline, take the final snapshot
+            // immediately. Sleeping here would admit another batch of arrivals.
+            if reply_us.is_none() || now_ns() < end {
+                sleep_us(100);
+            }
         }
     }
 
@@ -9043,7 +9097,10 @@ impl Ga10xGsp {
             0,
         );
         // GSP_INIT
-        let words = self.system_info_gmc()?;
+        let (words, reply_us) = self.system_info_gmc()?;
+        if let Some(us) = reply_us {
+            self.note(b"gmc: GSP_INIT reply override (us)\0", u64::from(us), 0, 0, 0);
+        }
         let size = (words * 8) as u32;
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
@@ -9076,7 +9133,7 @@ impl Ga10xGsp {
             0,
             0,
         );
-        self.wait_gsp_init_gmc(seq)?;
+        self.wait_gsp_init_gmc(seq, reply_us)?;
         *answered = true;
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         let (status, len) = gsp_gmc::finish_gmc_response(
@@ -9212,7 +9269,7 @@ impl Ga10xGsp {
         loop {
             let suspended = self.gsp_suspended();
             let mut out = DrainOut::default();
-            match self.drain_gmc(u32::MAX, 0, end, &mut out) {
+            match self.drain_gmc(u32::MAX, 0, GmcDrain::Deadline(end), &mut out) {
                 Ok(_) => {}
                 Err(e) => {
                     self.error(
@@ -10801,7 +10858,10 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
             let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
             gsp.wait_gmc_record(function::FREE, 1, &mut [], fw::MAX_ELEMENT_BYTES, end).map(|_| ())
         });
-        ends(gsp, "GSP_INIT", &|gsp| gsp.wait_gsp_init_gmc(1));
+        ends(gsp, "GSP_INIT", &|gsp| gsp.wait_gsp_init_gmc(1, None));
+        ends(gsp, "GSP_INIT with override", &|gsp| {
+            gsp.wait_gsp_init_gmc(1, Some(30_000_000))
+        });
         ends(gsp, "GSP_SUSPEND", &|gsp| {
             assert!(!gsp.suspend_gmc(0));
             Err(ENODEV)
@@ -10971,7 +11031,7 @@ fn recv_gmc_skips_up_to_max_stale_records_and_rejects_overflow() {
                 .wr32(&gsp.dma, stat + u64::from(off), MCTP_MAGIC_SEEN)
                 .unwrap();
         }
-        assert!(matches!(gsp.recv_gmc(), Ok(GmcRx::Record(RM_RPC))));
+        assert!(matches!(gsp.recv_gmc(None), Ok(GmcRx::Record(RM_RPC))));
     });
 
     // MAX_STALE_STATUS_RECORDS + 1 (17) stale records fails closed with EIO (InvalidData).
@@ -10989,7 +11049,7 @@ fn recv_gmc_skips_up_to_max_stale_records_and_rejects_overflow() {
                 .wr32(&gsp.dma, stat + u64::from(off), MCTP_MAGIC_SEEN)
                 .unwrap();
         }
-        assert!(matches!(gsp.recv_gmc(), Err(EIO)));
+        assert!(matches!(gsp.recv_gmc(None), Err(EIO)));
     });
 }
 
@@ -11000,6 +11060,87 @@ fn test_gmc_rpc_header(function: u32, sequence: u32) -> [u8; 32] {
     fw::wr32(&mut p, 12, function).unwrap();
     fw::wr32(&mut p, 24, sequence).unwrap();
     p
+}
+
+#[cfg(all(test, feature = "host"))]
+#[test]
+fn gsp_init_wait_honors_the_os_timer_and_legacy_deadlines() {
+    use crate::clock::tests::freeze_host_clock;
+    use nv_rs_core::gpu::registry_options::parse_pci_address;
+    let dev = parse_pci_address(b"0000:03:00.0").unwrap();
+    // The host adapter has a 4 ms tick. OS_TIMER expires at equality, the fallback strictly after.
+    for (options, elapsed_ns) in [
+        (
+            b"RmOverrideInternalTimeoutsMs=0x80000000".as_slice(),
+            4_000_000,
+        ),
+        (b"RmDefaultTimeout=1", 5_500_000),
+        (b"RmDefaultTimeout=20000", 30_004_000_000),
+        (b"", 15_000_100_000),
+    ] {
+        for profile in [
+            &nv_rs_core::profile::v620_73_04::PROFILE,
+            &nv_rs_core::profile::v620_85_02::PROFILE,
+        ] {
+            let mut table = nv_rs_core::gpu::registry_options::MergedDwordTable::new();
+            table.reserve_init_timers(profile);
+            table.apply_user_options(options, b"", dev);
+            let reply = gsp_gmc::init_reply_override_us(&table);
+            with_test_gmc_pci(&[], |gsp| {
+                let _clock = freeze_host_clock(0);
+                let start = now_ns();
+                assert_eq!(gsp.wait_gsp_init_gmc(5, reply), Err(ETIMEDOUT));
+                assert_eq!(now_ns() - start, elapsed_ns);
+                assert!(!gsp.running);
+            });
+        }
+    }
+}
+
+#[cfg(all(test, feature = "host"))]
+#[test]
+fn gsp_init_wait_drains_published_events_before_timing_out() {
+    use crate::clock::tests::freeze_host_clock;
+    use nv_rs_core::gpu::gsp_rpc::{GMCAPI_HEADER_BYTES, NVDM_TYPE_GMCAPI as GMC, gmcapi_cmd::*};
+    let mut reply = [0; GMCAPI_HEADER_BYTES];
+    let mut event = [0; GMCAPI_HEADER_BYTES];
+    gsp_gmc::stage_gmc_request(&mut reply, GSP_INIT, 5, 0, 0).unwrap();
+    gsp_gmc::stage_gmc_request(&mut event, MMU_FAULT_QUEUED, 1, 0, 0).unwrap();
+    let records: &[(u8, &[u8])] = &[(GMC, &event), (GMC, &reply)];
+    // Preempted for 5 ms after setting the deadline, beyond the forced-zero timer's one tick.
+    for queued in [&records[1..], records] {
+        with_test_gmc_pci(queued, |gsp| {
+            let _clock = freeze_host_clock(5_000_000);
+            assert_eq!(gsp.wait_gsp_init_gmc(5, Some(0)), Ok(()));
+            assert!(gsp.running);
+        });
+    }
+    // A preemption after sampling expiry, before consuming the event, must
+    // not add a poll sleep before retrieving the already published reply.
+    with_test_gmc_pci(records, |gsp| {
+        let clock = freeze_host_clock(0);
+        let start = now_ns();
+        clock.delay_after(2, 5_000_000);
+        assert_eq!(gsp.wait_gsp_init_gmc(5, Some(0)), Ok(()));
+        assert_eq!(now_ns() - start, 5_000_000);
+    });
+    // Firmware posts another event and a reply after the final poll has sampled the head.
+    // The first event is retired, the newly published records remain for a later poll.
+    with_test_gmc_pci(&[(GMC, &event), (GMC, &event), (GMC, &reply)], |gsp| {
+        let head = msgq_gmc::gsp_msgq_head(0);
+        Regs(gsp.pci).wr(head, 1);
+        let limit = gsp.gmc_final_drain();
+        Regs(gsp.pci).wr(head, 3);
+        assert_eq!(gsp.poll_gmc(GSP_INIT, 5, limit), Ok(false));
+        assert_eq!(Regs(gsp.pci).rd(msgq_gmc::gsp_msgq_tail(0)), 1);
+        assert_eq!(gsp.poll_gmc(GSP_INIT, 5, gsp.gmc_final_drain()), Ok(true));
+    });
+    // The missing continuation must not be retired, even on the final pass.
+    with_test_gmc_pci(&[(GMC, &event), (GMC, &[0; 0x1800])], |gsp| {
+        let _clock = freeze_host_clock(5_000_000);
+        assert_eq!(gsp.wait_gsp_init_gmc(5, Some(0)), Err(ETIMEDOUT));
+        assert_eq!(Regs(gsp.pci).rd(msgq_gmc::gsp_msgq_tail(0)), 1);
+    });
 }
 
 #[cfg(test)]
@@ -11014,7 +11155,7 @@ fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
         // no room for a post: the awaited reply is read all the same
         let mut out = DrainOut::default();
         assert_eq!(
-            gsp.drain_gmc(function::GSP_RM_CONTROL, 5, u64::MAX, &mut out),
+            gsp.drain_gmc(function::GSP_RM_CONTROL, 5, GmcDrain::Deadline(u64::MAX), &mut out),
             Ok(true)
         );
         assert_eq!(out.records, 1);
@@ -11022,7 +11163,7 @@ fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
         // the post behind it is not: the next awaited drain ends before it, and it stays queued
         let mut out = DrainOut::default();
         assert_eq!(
-            gsp.drain_gmc(function::GSP_RM_CONTROL, 6, u64::MAX, &mut out),
+            gsp.drain_gmc(function::GSP_RM_CONTROL, 6, GmcDrain::Deadline(u64::MAX), &mut out),
             Err(ENOMEM)
         );
         assert_eq!(out.records, 0);
