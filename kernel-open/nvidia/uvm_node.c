@@ -46,6 +46,7 @@
 #include "gpu_owner.h"
 #include "dmabuf_p2p.h"
 #include "entry_gate.h"
+#include "idle_power.h"
 #include "nv_rs_vm_flags.h"
 #include "nv_rs_wq.h"
 #include "rmapi_node.h"
@@ -4120,10 +4121,15 @@ out_interrupted:
 static long nv_rs_uvm_ioctl_entry(struct file *file, unsigned int cmd, unsigned long arg)
 {
     long result = nv_rs_gate_enter();
+    u32 awake;
 
     if (result)
         return result;
-    result = nv_rs_uvm_ioctl(file, cmd, arg);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_uvm_ioctl(file, cmd, arg);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
@@ -4511,10 +4517,13 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 
 static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file)
 {
+    u32 awake;
     int result;
 
     nv_rs_gate_enter_release();
+    awake = nv_rs_idle_get_all();
     result = nv_rs_uvm_release(inode, file);
+    nv_rs_idle_put_all(awake);
     nv_rs_gate_exit();
     return result;
 }
@@ -5006,6 +5015,10 @@ static u32 nv_rs_uvm_module_config(void)
 {
     u32 bits = 0;
 
+    /* Default non-GPL KBUILD builds never grab or publish handle->mm (stock divergence SD-5225);
+     * match stock's proprietary build where UVM_CAN_USE_MMU_NOTIFIERS() / UVM_IS_CONFIG_HMM()
+     * are 0 so UVM_MM_INITIALIZE returns NV_WARN_NOTHING_TO_DO instead of NV_ERR_PAGE_TABLE_NOT_AVAIL (#5536). */
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_MM_REF)
     /* UVM_CAN_USE_MMU_NOTIFIERS() (uvm_linux.h:121-125) */
     if (IS_ENABLED(CONFIG_MMU_NOTIFIER))
         bits |= NV_RS_UVM_CFG_MMU_NOTIFIERS;
@@ -5015,6 +5028,7 @@ static u32 nv_rs_uvm_module_config(void)
      * PTE): on a kernel with bigger pages it does not advertise HMM at all */
     if (PAGE_SIZE == 4096)
         bits |= NV_RS_UVM_CFG_CONFIG_HMM;
+#endif
 #endif
     if (uvm_enable_va_space_mm)
         bits |= NV_RS_UVM_CFG_ENABLE_VA_SPACE_MM;

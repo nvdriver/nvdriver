@@ -1103,8 +1103,10 @@ fn pmu_is_halted_or_reset(guard: &mut LockedGpuRegisters) -> bool {
 fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     io.read32(pmu_unload::REG_1221FC)?;
     let allowed = io.read32(pmu_unload::ENGINE_RESET_STATUS)?;
+    // Fail closed on an unreadable status (all ones or `0xbad*`), and match stock
+    // `_nv052194rm` (`0xa1cae2`) / `pmu_unload::engine_reset` (`0x1b`).
     if !legacy_hal::readable_u32(allowed) {
-        return Err(pmu_unload::NOT_SUPPORTED);
+        return Err(pmu_unload::RESET_NOT_ALLOWED);
     }
     if (allowed >> 4) & 1 == 0 {
         pmu_reset_through_pmc(io)?;
@@ -1137,12 +1139,13 @@ fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
 /// `gm200_flcn_disable` does with `reset_pmc` (`gp102_pmu_flcn`) and as `gp100_secure_boot::pmu::reset`
 /// does on the P100, whose signed code is stopped the same way: interface and interrupts off,
 /// its `NV_PMC_ENABLE` bit off, checked, and the register written back as it was. A PMU whose bit
-/// is already off is not ours to turn on: `NOT_SUPPORTED`, as before (stock divergence SD-5560).
+/// is already off is not ours to turn on: `RESET_NOT_ALLOWED`, as for a locked engine reset (stock
+/// divergence SD-5560).
 fn pmu_reset_through_pmc(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     use legacy_hal::pre_gsp_boot::{NV_PMC_ENABLE, NV_PMC_ENABLE_PMU_BIT};
     let pmc = io.read32(NV_PMC_ENABLE)?;
     if !legacy_hal::readable_u32(pmc) || pmc & NV_PMC_ENABLE_PMU_BIT == 0 {
-        return Err(pmu_unload::NOT_SUPPORTED);
+        return Err(pmu_unload::RESET_NOT_ALLOWED);
     }
     let itfen = io.read32(pmu_ls_start::ITFEN)?;
     if legacy_hal::readable_u32(itfen) {
@@ -3416,12 +3419,53 @@ mod tests {
         assert_eq!(io.writes.last(), Some(&(NV_PMC_ENABLE, pmc)));
         assert_eq!(io.pmc, pmc);
 
-        // A PMU already held off by NV_PMC_ENABLE is not turned on: NOT_SUPPORTED, no writes.
+        // A PMU already held off by NV_PMC_ENABLE is not turned on: RESET_NOT_ALLOWED, no writes.
         let off = pmc & !NV_PMC_ENABLE_PMU_BIT;
         let mut io = Io { pmc: off, sticky: false, writes: std::vec![] };
-        assert_eq!(pmu_reset_hold_release(&mut io), Err(pmu_unload::NOT_SUPPORTED));
+        assert_eq!(pmu_reset_hold_release(&mut io), Err(pmu_unload::RESET_NOT_ALLOWED));
         assert!(io.writes.is_empty());
         assert_eq!(io.pmc, off);
+    }
+
+    #[test]
+    fn pmu_reset_refuses_disallowed_or_all_ones_status_with_0x1b() {
+        extern crate std;
+        struct Io {
+            status: u32,
+            reads: std::vec::Vec<u32>,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Io {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.reads.push(offset);
+                Ok(match offset {
+                    pmu_unload::ENGINE_RESET_STATUS => self.status,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset, value));
+                Ok(())
+            }
+        }
+        for status in [0u32, 0xef, u32::MAX] {
+            let mut io = Io {
+                status,
+                reads: std::vec![],
+                writes: std::vec![],
+            };
+            assert_eq!(
+                pmu_reset_hold_release(&mut io),
+                Err(pmu_unload::RESET_NOT_ALLOWED)
+            );
+            assert_eq!(pmu_unload::RESET_NOT_ALLOWED, NvStatus(0x1b));
+            // Status 0 and 0xef have bit 4 clear, so the PMC path reads NV_PMC_ENABLE too.
+            assert_eq!(
+                &io.reads[..2],
+                [pmu_unload::REG_1221FC, pmu_unload::ENGINE_RESET_STATUS]
+            );
+            assert!(io.writes.is_empty());
+        }
     }
 
     #[test]
