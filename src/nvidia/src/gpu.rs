@@ -111,6 +111,7 @@ pub mod gm107_clock;
 pub mod gm107_clock_gating;
 pub mod gm107_gddr5_timings;
 pub mod gm107_p0_boost;
+pub mod gm206_ls_boot;
 pub mod gmmu_fault_buffer_size;
 pub mod gp100_acr;
 pub mod gp100_app_clock;

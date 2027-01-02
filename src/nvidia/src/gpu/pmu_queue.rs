@@ -3,7 +3,9 @@
 //! The queue position registers come from the PMU function at +3b8: `_nv052162rm` on GV100
 //! (heads 0x10a800, tails 0x10a820) and `_nv052160rm` on GM200/GM204/GM206 (heads 0x10a4a0,
 //! tails 0x10a4b0). Both use four queues, with the message queue at 0x10a4c8/0x10a4cc.
-use super::{pmu_dmem::write_dmem, pmu_init::Queue, registers::RegisterIo};
+use super::{
+    falcon_dmem::Port, pmu_dmem::write_dmem_with_port, pmu_init::Queue, registers::RegisterIo,
+};
 use nv_rs_abi::NvStatus;
 
 /// Head and tail registers of physical command queue 0; queue `n` adds `4 * n`.
@@ -42,6 +44,7 @@ pub enum Error {
 pub struct Publisher {
     uncertain: Option<NvStatus>,
     registers: QueueRegisters,
+    port: Port,
 }
 
 impl Default for Publisher {
@@ -52,9 +55,14 @@ impl Default for Publisher {
 
 impl Publisher {
     pub const fn new(registers: QueueRegisters) -> Self {
+        Self::with_port(registers, Port::extended(0x10a000))
+    }
+
+    pub const fn with_port(registers: QueueRegisters, port: Port) -> Self {
         Self {
             uncertain: None,
             registers,
+            port,
         }
     }
 
@@ -121,9 +129,10 @@ impl Publisher {
             return Err(Error::Unpublished(INVALID_STATE));
         }
         if offset != head {
-            write_dmem(registers, head, &REWIND).map_err(Error::Unpublished)?;
+            write_dmem_with_port(registers, head, &REWIND, self.port)
+                .map_err(Error::Unpublished)?;
         }
-        write_dmem(registers, offset, frame).map_err(Error::Unpublished)?;
+        write_dmem_with_port(registers, offset, frame, self.port).map_err(Error::Unpublished)?;
         if let Err(status) = registers.write32(head_reg, offset + needed) {
             self.uncertain = Some(status);
             return Err(Error::HeadUncertain(status));

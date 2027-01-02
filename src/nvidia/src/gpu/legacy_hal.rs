@@ -233,11 +233,25 @@ pub mod chip {
                 // Kepler GK10x: ACR/SEC2 absent on GK107 (470 REA B3); no 580 pack.
                 Self::Gk104 | Self::Gk106 | Self::Gk107 => None,
                 Self::Gm107 | Self::Gm108 => None,
-                Self::Gm200 | Self::Gm204 | Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
+                // Stock `_nv005947rm` (`0xc98c3b..0xc98c5a`): GM200/GM204 take `_nv016824rm`
+                // (`0x1143248`), GM206 takes `_nv016823rm` (`0x1143200`).
+                Self::Gm200 | Self::Gm204 => Some((0x0114_32b8, 0x0114_3248)),
+                Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
                 Self::Gp100 => Some((0x0114_3290, 0x0114_31b8)),
                 Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => {
                     Some((0x0114_3150, 0x0114_3150))
                 }
+            }
+        }
+
+        /// REA-verified 580.178.04 `(acr_unload_bundle, acr_unload_sig_bundle)` pair for
+        /// Maxwell Gen2 (`_nv016850rm` `0x11413e8`, `_nv016841rm` `0x1141130` GM206,
+        /// `_nv016840rm` `0x1141178` GM200/GM204).
+        pub const fn acr_unload_firmware_bundles(self) -> Option<(u32, u32)> {
+            match self {
+                Self::Gm200 | Self::Gm204 => Some((0x0114_13e8, 0x0114_1178)),
+                Self::Gm206 => Some((0x0114_13e8, 0x0114_1130)),
+                _ => None,
             }
         }
 
@@ -3750,6 +3764,22 @@ mod tests {
                 .unwrap()
                 .bundle_offset,
             0x0114_32b8
+        );
+        assert_eq!(
+            chip::ChipId::Gm200.acr_firmware_bundles(),
+            Some((0x0114_32b8, 0x0114_3248))
+        );
+        assert_eq!(
+            chip::ChipId::Gm206.acr_firmware_bundles(),
+            Some((0x0114_32b8, 0x0114_3200))
+        );
+        assert_eq!(
+            chip::ChipId::Gm200.acr_unload_firmware_bundles(),
+            Some((0x0114_13e8, 0x0114_1178))
+        );
+        assert_eq!(
+            chip::ChipId::Gm206.acr_unload_firmware_bundles(),
+            Some((0x0114_13e8, 0x0114_1130))
         );
         assert_eq!(
             pre_gsp_boot::acr_bootstrap_plan(chip::ChipId::Gp100)

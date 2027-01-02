@@ -1,6 +1,7 @@
 //! GV100 direct-DMEM runtime message consumer.
 use super::{
-    pmu_dmem::{read_dmem, MESSAGE_HEAD, MESSAGE_TAIL},
+    falcon_dmem::Port,
+    pmu_dmem::{read_dmem_with_port, MESSAGE_HEAD, MESSAGE_TAIL},
     pmu_init::{Queue, MAX_FRAME},
     registers::RegisterIo,
 };
@@ -11,9 +12,24 @@ const MAX_RUNTIME_FRAME: usize = 0x40;
 const HEADER: u32 = 4;
 const INVALID_FRAME: NvStatus = NvStatus(0xffff);
 
-#[derive(Default)]
 pub struct Receiver {
     uncertain_tail: Option<NvStatus>,
+    port: Port,
+}
+
+impl Default for Receiver {
+    fn default() -> Self {
+        Self::with_port(Port::extended(0x10a000))
+    }
+}
+
+impl Receiver {
+    pub const fn with_port(port: Port) -> Self {
+        Self {
+            uncertain_tail: None,
+            port,
+        }
+    }
 }
 
 pub enum Message<'a> {
@@ -90,7 +106,12 @@ impl Receiver {
             if available(registers, cursor)? == 0 || available(registers, cursor)? < HEADER {
                 return Err(INVALID_FRAME);
             }
-            read_dmem(registers, cursor, &mut scratch[..HEADER as usize])?;
+            read_dmem_with_port(
+                registers,
+                cursor,
+                &mut scratch[..HEADER as usize],
+                self.port,
+            )?;
             if scratch[0] != 0 {
                 break;
             }
@@ -114,7 +135,12 @@ impl Receiver {
             if available(registers, body)? == 0 || available(registers, body)? < advance - HEADER {
                 return Err(INVALID_FRAME);
             }
-            read_dmem(registers, body, &mut scratch[HEADER as usize..length])?;
+            read_dmem_with_port(
+                registers,
+                body,
+                &mut scratch[HEADER as usize..length],
+                self.port,
+            )?;
         }
         let frame = &scratch[..length];
         classify(frame)?;

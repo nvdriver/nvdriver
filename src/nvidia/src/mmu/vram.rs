@@ -603,6 +603,27 @@ pub const STOCK_GM107_2G_RESERVED_BYTES: u64 = 0x0365_0000;
 /// allocator never uses (placement/PMU/WPR surfaces).
 pub const LEGACY_TOP_GUARD_BYTES: u64 = 48 * 1024 * 1024;
 
+/// GM206 WPR1 shadow starts this far below the top of VRAM (`adapter_start::gm206_wpr_region`).
+pub const GM206_WPR_BELOW_TOP: u64 = 128 << 20;
+/// Size of each GM206 WPR1 copy (shadow and primary), also the alignment of the shadow base.
+pub const GM206_WPR_REGION_BYTES: u32 = 0x10_0000;
+/// Least allocator window the GM206 WPR may leave below its shadow base.
+pub const GM206_WPR_MIN_INTERNAL: u64 = 64 << 20;
+
+/// GM206 WPR1 shadow base when the WPR is placed, else `None`. Matches
+/// `adapter_start::gm206_wpr_region`.
+#[inline]
+pub const fn gm206_wpr_shadow(vram_bytes: u64, floor: u64) -> Option<u64> {
+    let Some(below) = vram_bytes.checked_sub(GM206_WPR_BELOW_TOP) else {
+        return None;
+    };
+    let shadow = below & !(GM206_WPR_REGION_BYTES as u64 - 1);
+    match floor.checked_add(GM206_WPR_MIN_INTERNAL) {
+        Some(min) if shadow >= min => Some(shadow),
+        _ => None,
+    }
+}
+
 /// Minimum internal allocator window (`vram_cursor - vram_floor`) the legacy runtime needs
 /// below the top guard so activation and channel-group creation do not run out of VRAM:
 /// - 4 MiB: 16 runlist pairs at 128 KiB (`RUNLIST_BYTES = 0x2_0000`),
@@ -690,7 +711,16 @@ pub const fn legacy_board_vram_window(
         if guard > LEGACY_TOP_GUARD_BYTES {
             guard = LEGACY_TOP_GUARD_BYTES;
         }
-        let cursor = vram_bytes.saturating_sub(guard & !0xfff);
+        let mut cursor = vram_bytes.saturating_sub(guard & !0xfff);
+        // The GM206 WPR1 copies and the PMU instance/surface blocks sit above the shadow base, so
+        // the downward allocator must start at or below it.
+        if matches!(chip, ChipId::Gm206) {
+            if let Some(shadow) = gm206_wpr_shadow(vram_bytes, floor) {
+                if shadow < cursor {
+                    cursor = shadow;
+                }
+            }
+        }
         return (cursor, floor, floor.saturating_sub(1));
     }
     let top = vram_bytes & !0xfff;
@@ -722,6 +752,22 @@ fn only_gk104_reserves_display_vram_below_the_heap() {
     assert_eq!(legacy_video_base(ChipId::Gp100), 0);
     let (start, bytes) = KEPLER_DISPLAY_VRAM;
     assert_eq!(start + bytes, legacy_video_base(ChipId::Gk104));
+}
+
+#[test]
+fn gm206_allocator_cursor_stays_below_wpr_shadow() {
+    // 4 GiB: WPR shadow at 0xf800_0000, so the cursor must not start above it.
+    let (cursor, floor, _) = legacy_vram_window(ChipId::Gm206, 4u64 << 30);
+    assert_eq!(cursor, 0xf800_0000);
+    assert_eq!(gm206_wpr_shadow(4u64 << 30, floor), Some(0xf800_0000));
+    // 2 GiB: WPR shadow at 0x7800_0000, inside the old window.
+    let (cursor, floor, _) = legacy_vram_window(ChipId::Gm206, 2u64 << 30);
+    assert_eq!(cursor, 0x7800_0000);
+    assert_eq!(gm206_wpr_shadow(2u64 << 30, floor), Some(0x7800_0000));
+    // Too small for a WPR: the window is unchanged.
+    let (cursor, floor, _) = legacy_vram_window(ChipId::Gm206, 1u64 << 30);
+    assert_eq!(gm206_wpr_shadow(1u64 << 30, floor), None);
+    assert_eq!(cursor, (1u64 << 30) - LEGACY_TOP_GUARD_BYTES);
 }
 
 #[test]

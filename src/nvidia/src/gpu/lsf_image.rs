@@ -105,7 +105,30 @@ impl<'a> Plan<'a> {
         actual_falcon_650: u32,
         actual_lsfm_190: bool,
     ) -> Result<Self, Error> {
-        if images.netlist_slot != 3 || actual_lsfm_190 {
+        Self::selected_with_slot(images, 3, kind, assets, actual_falcon_650, actual_lsfm_190)
+    }
+
+    /// GM206 (HAL `0x1c`, netlist slot 1) FECS/GPCCS light-secure image assembly from the
+    /// verified 580.178.04 records (`_nv032807rm`, `_nv027425rm`, `_nv029687rm`).
+    #[inline(never)]
+    pub fn selected_gm206(
+        images: &Images<'a>,
+        kind: Kind,
+        assets: Assets<'a>,
+    ) -> Result<Self, Error> {
+        Self::selected_with_slot(images, 1, kind, assets, 1, false)
+    }
+
+    #[inline(never)]
+    fn selected_with_slot(
+        images: &Images<'a>,
+        expected_slot: u32,
+        kind: Kind,
+        assets: Assets<'a>,
+        actual_falcon_650: u32,
+        actual_lsfm_190: bool,
+    ) -> Result<Self, Error> {
+        if images.netlist_slot != expected_slot || actual_lsfm_190 {
             return Err(Error::Variant);
         }
         if actual_falcon_650 != 1 {

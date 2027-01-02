@@ -66,7 +66,11 @@ fn compare_original_pmu_dmem_reads() {
         let expected = fields.next().unwrap();
         let mut registers = Registers::from_transcript(events);
         let mut buffer = vec![0x5a; length];
-        let result = BootstrapPort(&mut registers).read_dmem(offset, &mut buffer);
+        let result = BootstrapPort {
+            registers: &mut registers,
+            port: super::super::falcon_dmem::Port::extended(0x10a000),
+        }
+        .read_dmem(offset, &mut buffer);
         assert_eq!(result.err().map_or(0, |err| err.0), status, "{row}");
         for (index, actual) in buffer.into_iter().enumerate() {
             assert_eq!(

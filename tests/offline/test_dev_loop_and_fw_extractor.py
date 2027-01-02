@@ -2248,6 +2248,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
         # Two GM20x bundles share a descriptor; the second retains its own record.
         entries = {0x11432e0: ((0x12, 0x114fb00), (0x23, 0x114fb18)),
                    0x11432b8: ((0x23, 0x1157000), (0x18, 0x1157030)),
+                   0x11413e8: ((0x23, 0x11570a8), (0x18, 0x11570c0)),
                    0x1143200: ((0x23, 0x1157000), (0x18, 0x1157018)),
                    0x1143290: ((0x23, 0x1157048), (0x18, 0x1157060)),
                    0x1143150: ((0x23, 0x1157078), (0x18, 0x1157090)),
@@ -2265,7 +2266,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 pointers[bundle + 16 + 16 * index] = descriptor(address)
         for address in (*mod.DIRECT, *mod.LATER_DIRECT, *mod.UNLOAD_DIRECT, *mod.MSENC_DIRECT,
                         *mod.GP104_WPR_DESCRIPTORS, *mod.GP104_NVENC_DESCRIPTORS,
-                        *mod.GP100_WPR_DESCRIPTORS, *mod.GM107_GR_DESCRIPTORS):
+                        *mod.GP100_WPR_DESCRIPTORS, *mod.GM107_GR_DESCRIPTORS,
+                        *mod.GM206_WPR_DESCRIPTORS):
             descriptor(address)
 
         def table(path):
@@ -2291,6 +2293,33 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 for family in ("gm20x", "gp100", "gp10x"):
                     with self.subTest(family=family):
                         mod.verify_pack(root / f"{family}.fw", family)
+                # Dropping either GM20x ACR unload image (0x23) or layout (0x18) must fail verification.
+                gm20x_blob = (root / "gm20x.fw").read_bytes()
+                gm20x_count, = struct.unpack_from("<I", gm20x_blob, 12)
+                gm20x_rows = [
+                    gm20x_blob[48 + 64 * i:48 + 64 * (i + 1)] for i in range(gm20x_count)
+                ]
+                for drop_tag in (0x23, 0x18):
+                    kept = [
+                        row for row in gm20x_rows
+                        if struct.unpack_from("<II", row, 4) != (0x11413e8, drop_tag)
+                    ]
+                    self.assertEqual(len(kept), len(gm20x_rows) - 1)
+                    hdr = bytearray(gm20x_blob[:48])
+                    struct.pack_into("<I", hdr, 12, len(kept))
+                    bad_pack = root / f"gm20x-missing-{drop_tag:x}.fw"
+                    # Preserve payload offsets with a 64-byte zero gap where the dropped row sat.
+                    bad_pack.write_bytes(
+                        bytes(hdr)
+                        + b"".join(kept)
+                        + (b"\x00" * 64)
+                        + gm20x_blob[48 + 64 * gm20x_count:]
+                    )
+                    with self.subTest(drop_unload_tag=hex(drop_tag)), self.assertRaisesRegex(
+                        SystemExit,
+                        rf"missing required gm20x records.*0x11413e8.*{drop_tag:#x}",
+                    ):
+                        mod.verify_pack(bad_pack, "gm20x")
                 gp100 = table(root / "gp100.fw")
                 gp104 = table(root / "gp104-runtime.fw")
                 gp10x = table(root / "gp10x.fw")

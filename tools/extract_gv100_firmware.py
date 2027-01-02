@@ -91,7 +91,8 @@ MINION_BUNDLES = (0x1143968,)
 
 # Maxwell & Pascal pre-GSP firmware bundles recovered via REA from 580.178.04 nv-kernel.o_binary:
 #   GM20x (gm20x.fw): _nv016827rm (0x11432b8 ACR HS), _nv016823rm/_nv016824rm (0x1143200/0x1143248 ACR sigs),
-#                     _nv052064rm (0x1143330 PMU HS bl), _nv052095rm/_nv052096rm (0x11437b8/0x1143790 PMU LS)
+#                     _nv052065rm (0x1143308 GM20x PMU HS bl), _nv052064rm (0x1143330 GM10x PMU HS bl),
+#                     _nv052095rm/_nv052096rm (0x11437b8/0x1143790 PMU LS)
 #   GP100 (gp100.fw): _nv016828rm (0x1143290 ACR HS), _nv016825rm (0x11431b8 ACR sigs),
 #                     _nv052065rm (0x1143308 PMU HS bl), _nv052097rm (0x1143740 PMU LS)
 #   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
@@ -111,7 +112,11 @@ GP104_NVDEC_HS_ENTRIES = (
 GP104_NVDEC_HS_TAGS = tuple(tag for tag, *_ in GP104_NVDEC_HS_ENTRIES)
 
 LEGACY_FAMILY_BUNDLES = {
-    "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
+    "gm20x": (
+        0x11432b8, 0x1143200, 0x1143248, 0x1143308, 0x1143330, 0x11437b8, 0x1143790,
+        # True ACR HS unload image (_nv016850rm) and signatures: GM206 (_nv016841rm), GM200/GM204 (_nv016840rm)
+        0x11413e8, 0x1141130, 0x1141178,
+    ),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
     "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
     # ACR load, SEC2 boot loader, ACR unload image and signatures, PMU boot loader,
@@ -123,6 +128,16 @@ LEGACY_FAMILY_BUNDLES = {
 
 # GM107 GR netlist: FECS/GPCCS non-secure images and init lists (`_nv032796rm`, HAL 0x18).
 GM107_GR_DESCRIPTORS = (0x1147e08,)
+
+# GM206 (HAL 0x1c) GR/FECS/GPCCS/PMU light-secure descriptors verified from 580.178.04
+# nv-kernel.o_binary (`_nv005889rm`, `_nv005875rm`, `_nv005879rm`, `_nv006035rm`):
+GM206_WPR_DESCRIPTORS = (
+    0x1147fe8,  # GM206 GR netlist (_nv032807rm, slot 1)
+    0x11492f0, 0x11493f8, 0x1148828,  # FECS BL (_nv027386rm), meta (_nv027375rm), LS sig (_nv027425rm, fid=2)
+    0x114a478, 0x114a568, 0x11499e0,  # GPCCS BL (_nv029649rm), meta (_nv029639rm), LS sig (_nv029687rm, fid=3)
+    0x114b0f0,  # PMU LS sig (_nv052122rm, fid=0)
+    0x114f650, 0x114f668,  # PMU LS layout and image (required by gm206 WPR composition)
+)
 
 # Direct descriptors used by the GP104 protected-region image writer.
 GP104_WPR_DESCRIPTORS = (
@@ -151,7 +166,7 @@ GP100_WPR_DESCRIPTORS = (
     0x1153898, 0x11538b0, 0x11538f8,  # SEC2
 )
 FAMILY_DESCRIPTORS = {
-    "gm20x": GM107_GR_DESCRIPTORS,
+    "gm20x": GM107_GR_DESCRIPTORS + GM206_WPR_DESCRIPTORS,
     "gp100": GP100_WPR_DESCRIPTORS,
     "gp104-runtime": GP104_WPR_DESCRIPTORS + GP104_NVENC_DESCRIPTORS,
 }
@@ -177,7 +192,10 @@ FAMILY_REQUIRED_TAGS = {
         (0x1143968, 0x23), (0x1143968, 0x18),
         *((bundle, tag) for bundle in NVDEC_HS_BUNDLES for tag in (0x31, 0x32, 0x0d, 0x0e)),
     ),
-    "gm20x": ((0x11432b8, 0x23), (0x11432b8, 0x18)),
+    "gm20x": (
+        (0x11432b8, 0x23), (0x11432b8, 0x18),
+        (0x11413e8, 0x23), (0x11413e8, 0x18),
+    ),
     "gp100": ((0x1143290, 0x23), (0x1143290, 0x18)),
     "gp10x": ((0x1143150, 0x23), (0x1143150, 0x18)),
     "gp104-runtime": (

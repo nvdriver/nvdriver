@@ -37,69 +37,110 @@ pub fn write_command(
     offset: u32,
     bytes: &[u8],
 ) -> Result<(), NvStatus> {
+    write_command_with_port(
+        registers,
+        memory,
+        offset,
+        bytes,
+        super::falcon_dmem::Port::extended(0x10a000),
+    )
+}
+
+/// Stage a command in its retained DMEM allocation using the specified DMEM port mode.
+pub fn write_command_with_port(
+    registers: &mut impl RegisterIo,
+    memory: &CommandMemory,
+    offset: u32,
+    bytes: &[u8],
+    port: super::falcon_dmem::Port,
+) -> Result<(), NvStatus> {
     if !memory.contains_command(offset, bytes.len()) {
         return Err(INVALID_ARGUMENT);
     }
-    write_dmem(registers, offset, bytes)
+    write_dmem_with_port(registers, offset, bytes, port)
 }
 
+#[cfg(test)]
 pub(super) fn write_dmem(
     registers: &mut impl RegisterIo,
     offset: u32,
     bytes: &[u8],
 ) -> Result<(), NvStatus> {
+    write_dmem_with_port(
+        registers,
+        offset,
+        bytes,
+        super::falcon_dmem::Port::extended(0x10a000),
+    )
+}
+
+pub(super) fn write_dmem_with_port(
+    registers: &mut impl RegisterIo,
+    offset: u32,
+    bytes: &[u8],
+    port: super::falcon_dmem::Port,
+) -> Result<(), NvStatus> {
     if !valid_dmem_range(offset, bytes.len()) {
         return Err(INVALID_ARGUMENT);
     }
-    transfer_status(super::falcon_dmem::write(
-        registers,
-        super::falcon_dmem::Port::extended(0x10a000),
-        offset,
-        bytes,
-    ))
+    transfer_status(super::falcon_dmem::write(registers, port, offset, bytes))
 }
 
-struct BootstrapPort<'a, R>(&'a mut R);
+struct BootstrapPort<'a, R> {
+    registers: &'a mut R,
+    port: super::falcon_dmem::Port,
+}
 
+#[cfg(test)]
 pub(super) fn read_dmem(
     registers: &mut impl RegisterIo,
     offset: u32,
     bytes: &mut [u8],
 ) -> Result<(), NvStatus> {
+    read_dmem_with_port(
+        registers,
+        offset,
+        bytes,
+        super::falcon_dmem::Port::extended(0x10a000),
+    )
+}
+
+pub(super) fn read_dmem_with_port(
+    registers: &mut impl RegisterIo,
+    offset: u32,
+    bytes: &mut [u8],
+    port: super::falcon_dmem::Port,
+) -> Result<(), NvStatus> {
     if !valid_dmem_range(offset, bytes.len()) {
         return Err(INVALID_ARGUMENT);
     }
-    transfer_status(super::falcon_dmem::read(
-        registers,
-        super::falcon_dmem::Port::extended(0x10a000),
-        offset,
-        bytes,
-    ))
+    transfer_status(super::falcon_dmem::read(registers, port, offset, bytes))
 }
 
-pub(super) fn read_command(
+pub(super) fn read_command_with_port(
     registers: &mut impl RegisterIo,
     memory: &CommandMemory,
     offset: u32,
     bytes: &mut [u8],
+    port: super::falcon_dmem::Port,
 ) -> Result<(), NvStatus> {
     if !memory.contains_command(offset, bytes.len()) {
         return Err(INVALID_ARGUMENT);
     }
-    read_dmem(registers, offset, bytes)
+    read_dmem_with_port(registers, offset, bytes, port)
 }
 
 impl<R: RegisterIo> DmemInitIo for BootstrapPort<'_, R> {
     fn read_tail(&mut self) -> Result<u32, NvStatus> {
-        self.0.read32(MESSAGE_TAIL)
+        self.registers.read32(MESSAGE_TAIL)
     }
 
     fn read_dmem(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), NvStatus> {
-        read_dmem(self.0, offset, bytes)
+        read_dmem_with_port(self.registers, offset, bytes, self.port)
     }
 
     fn publish_tail(&mut self, tail: u32) -> Result<(), NvStatus> {
-        self.0.write32(MESSAGE_TAIL, tail)
+        self.registers.write32(MESSAGE_TAIL, tail)
     }
 }
 
@@ -112,7 +153,25 @@ pub fn receive_init(
     dmem_bytes: u32,
     scratch: &mut [u8; MAX_FRAME],
 ) -> Result<Init, Error> {
-    receiver.receive(&mut BootstrapPort(registers), dmem_bytes, scratch)
+    receive_init_with_port(
+        receiver,
+        registers,
+        dmem_bytes,
+        scratch,
+        super::falcon_dmem::Port::extended(0x10a000),
+    )
+}
+
+/// Receives the bootstrap INIT message using the specified DMEM port mode
+/// (e.g. `Port::plain(0x10a000)` on GM20x/GP100).
+pub fn receive_init_with_port(
+    receiver: &mut Receiver,
+    registers: &mut impl RegisterIo,
+    dmem_bytes: u32,
+    scratch: &mut [u8; MAX_FRAME],
+    port: super::falcon_dmem::Port,
+) -> Result<Init, Error> {
+    receiver.receive(&mut BootstrapPort { registers, port }, dmem_bytes, scratch)
 }
 
 /// Snapshot the DMEM message queue after closing the active read transaction.

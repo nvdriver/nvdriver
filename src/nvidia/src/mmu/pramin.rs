@@ -248,6 +248,28 @@ mod tests {
         }
     }
     #[test]
+    fn failed_transfer_and_recovery_preserve_original_base() {
+        for write in [false, true] {
+            let mut io = io();
+            let mut window = Window::new();
+            io.fail = Some(6);
+            let result = if write {
+                window.write(&mut io, 0x300000, &[0; 4])
+            } else {
+                window.read(&mut io, 0x300000, &mut [0; 4])
+            };
+            assert!(result.is_err());
+            io.fail = Some(io.calls + 1);
+            assert!(window.recover(&mut io).is_err());
+            let mut retry = Window::new();
+            assert_eq!(window.pending_restore(), Some(0x200000));
+            retry.set_pending_restore(window.pending_restore());
+            retry.recover(&mut io).unwrap();
+            assert_eq!(io.raw, 0xa0000020);
+        }
+    }
+
+    #[test]
     fn real_window_boundaries_flush_and_restore_order() {
         let mut io = io();
         let mut window = Window::new();

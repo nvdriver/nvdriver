@@ -1,7 +1,8 @@
 //! The normal GV100 host-RM PMU command transaction and sequence table.
 use super::{
+    falcon_dmem::Port,
     pmu_command_memory::{Allocation, CommandMemory},
-    pmu_dmem::{read_command, write_command},
+    pmu_dmem::{read_command_with_port, write_command_with_port},
     pmu_init::Init,
     pmu_queue::{Error as QueueError, Publisher},
     registers::RegisterIo,
@@ -70,6 +71,7 @@ pub struct Sequences {
     entries: [Entry; SEQUENCE_COUNT as usize],
     last: u8,
     next_cookie: u32,
+    port: Port,
 }
 
 impl Default for Sequences {
@@ -83,11 +85,25 @@ impl Default for Sequences {
             }; SEQUENCE_COUNT as usize],
             last: 0,
             next_cookie: 0,
+            port: Port::extended(0x10a000),
         }
     }
 }
 
 impl Sequences {
+    /// Initializes every slot in place and sets the DMEM port mode without constructing a large
+    /// stack temporary.
+    pub fn reset_with_port(&mut self, port: Port) {
+        for entry in &mut self.entries {
+            entry.cookie = 0;
+            entry.offset = 0;
+            entry.input_bytes = 0;
+            entry.phase = Phase::Free;
+        }
+        self.last = 0;
+        self.next_cookie = 0;
+        self.port = port;
+    }
     fn reserve(&mut self) -> Option<Ticket> {
         // _nv028648rm starts at the successor of the last allocated index.
         let sequence = (1..=SEQUENCE_COUNT)
@@ -142,6 +158,7 @@ impl Sequences {
         registers: &mut impl RegisterIo,
         pending: &Pending<'_>,
     ) -> Result<(), Error> {
+        let port = self.port;
         let entry = self.entry_mut(pending.ticket).map_err(Error::Rejected)?;
         if entry.phase != Phase::Reserved {
             return Err(Error::Rejected(NvStatus(0x40)));
@@ -152,8 +169,14 @@ impl Sequences {
             Allocation::Rejected(status) => return Err(Error::Rejected(status)),
         };
         entry.phase = Phase::TransferFailed;
-        write_command(registers, memory, entry.offset, pending.request.payload)
-            .map_err(Error::Rejected)?;
+        write_command_with_port(
+            registers,
+            memory,
+            entry.offset,
+            pending.request.payload,
+            port,
+        )
+        .map_err(Error::Rejected)?;
         entry.phase = Phase::Staged;
         Ok(())
     }
@@ -279,7 +302,7 @@ impl Sequences {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let reply = scratch.get_mut(..bytes).ok_or(NvStatus(0x1a))?;
-        read_command(registers, memory, entry.offset, reply)?;
+        read_command_with_port(registers, memory, entry.offset, reply, self.port)?;
         Ok(reply)
     }
 

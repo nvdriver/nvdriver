@@ -1141,7 +1141,12 @@ pub fn check_gp100_stored_records(pack: &Pack<'_>) -> Result<(), Error> {
 /// data lie in the application, the boot loader ends within the IMEM when it is placed at its
 /// offset in the 256-byte blocks its header states, and the data fits below the argument block at
 /// the end of the DMEM. `hwcfg` is the PMU's `0x108`.
-fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, hwcfg: u32) -> Result<Loader, Error> {
+fn pmu_loader_for(
+    layout_desc: u32,
+    layout: &[u8],
+    image_bytes: u32,
+    hwcfg: u32,
+) -> Result<Loader, Error> {
     let loader = Loader::parse(layout)?;
     let within = |offset: u32, size: u32, limit: u32| {
         offset.checked_add(size).is_some_and(|end| end <= limit)
@@ -1162,9 +1167,13 @@ fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, hwcfg: u32) -> Result<Loade
             dmem_bytes(hwcfg),
         );
     if !fits {
-        return Err(Error::Layout(GP100_RECORDS.pmu.layout));
+        return Err(Error::Layout(layout_desc));
     }
     Ok(loader)
+}
+
+fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, hwcfg: u32) -> Result<Loader, Error> {
+    pmu_loader_for(GP100_RECORDS.pmu.layout, layout, image_bytes, hwcfg)
 }
 
 /// The GP100 image with the clients GPCCS, FECS and PMU, from the 580.178.04 records of
@@ -1259,6 +1268,204 @@ fn compose_gp100_clients(
         &mut [&mut gpccs, &mut fecs, &mut pmu],
         inputs.region_base,
         inputs.pmu_debug_word & 0x10_0000 != 0,
+        workspace,
+        output,
+        composed,
+    )
+}
+
+/// GM206 (HAL `0x1c`, netlist slot 1) light-secure graphics and PMU owner records from
+/// 580.178.04 (`_nv005889rm`, `_nv005875rm`, `_nv005879rm`, `_nv006035rm`, `_nv052096rm`).
+pub mod gm206 {
+    pub const NETLIST: u32 = 0x0114_7fe8;
+    pub const NETLIST_SLOT: u32 = 1;
+    pub const FECS_BOOT_LOADER: u32 = 0x0114_92f0;
+    pub const FECS_METADATA: u32 = 0x0114_93f8;
+    pub const FECS_SIGNATURE: u32 = 0x0114_8828;
+    pub const GPCCS_BOOT_LOADER: u32 = 0x0114_a478;
+    pub const GPCCS_METADATA: u32 = 0x0114_a568;
+    pub const GPCCS_SIGNATURE: u32 = 0x0114_99e0;
+    pub const PMU_LAYOUT: u32 = 0x0114_f650;
+    pub const PMU_IMAGE: u32 = 0x0114_f668;
+    pub const PMU_SIGNATURE: u32 = 0x0114_b0f0;
+}
+
+/// Scratch bytes `compose_gm206_into` needs: `max(pmu_layout, netlist + fecs_bl + gpccs_bl)`.
+pub fn gm206_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
+    let mut gr_total = 0usize;
+    for descriptor in [
+        gm206::NETLIST,
+        gm206::FECS_BOOT_LOADER,
+        gm206::GPCCS_BOOT_LOADER,
+    ] {
+        gr_total += record(pack, descriptor)?.header.decoded_size as usize;
+    }
+    let pmu_layout = record(pack, gm206::PMU_LAYOUT)?.header.decoded_size as usize;
+    // Fail early if metadata, image, or signature records are absent from an older `gm20x.fw`.
+    for descriptor in [
+        gm206::FECS_METADATA,
+        gm206::FECS_SIGNATURE,
+        gm206::GPCCS_METADATA,
+        gm206::GPCCS_SIGNATURE,
+        gm206::PMU_IMAGE,
+        gm206::PMU_SIGNATURE,
+    ] {
+        record(pack, descriptor)?;
+    }
+    Ok(gr_total.max(pmu_layout))
+}
+
+#[inline(never)]
+fn gm206_pmu_loader(
+    pack: &Pack<'_>,
+    scratch: &mut [u8],
+    workspace: &mut Workspace,
+    pmu_hwcfg: u32,
+) -> Result<Loader, Error> {
+    pmu_loader_for(
+        gm206::PMU_LAYOUT,
+        small(pack, gm206::PMU_LAYOUT, scratch, workspace)?,
+        record(pack, gm206::PMU_IMAGE)?.header.decoded_size,
+        pmu_hwcfg,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn gm206_decode_graphics<'s>(
+    pack: &Pack<'_>,
+    scratch: &'s mut [u8],
+    workspace: &mut Workspace,
+) -> Result<(Netlist<'s>, &'s [u8], &'s [u8]), Error> {
+    let netlist_record = record(pack, gm206::NETLIST)?;
+    let fecs_record = record(pack, gm206::FECS_BOOT_LOADER)?;
+    let gpccs_record = record(pack, gm206::GPCCS_BOOT_LOADER)?;
+    let (netlist_bytes, rest) = scratch.split_at_mut(netlist_record.header.decoded_size as usize);
+    let (fecs_bootloader, rest) = rest.split_at_mut(fecs_record.header.decoded_size as usize);
+    let gpccs_bootloader = rest
+        .get_mut(..gpccs_record.header.decoded_size as usize)
+        .ok_or(Error::Scratch)?;
+    decode(&netlist_record, netlist_bytes, workspace)?;
+    decode(&fecs_record, fecs_bootloader, workspace)?;
+    decode(&gpccs_record, gpccs_bootloader, workspace)?;
+    let netlist = Netlist::parse(
+        netlist_bytes,
+        gr_netlist::Limits {
+            max_bytes: netlist_bytes.len(),
+            max_regions: 4096,
+        },
+    )
+    .map_err(Error::Netlist)?;
+    Ok((netlist, fecs_bootloader, gpccs_bootloader))
+}
+
+/// Composes the 3-client GM206 WPR image (`GPCCS` lazy, `FECS` lazy, `PMU` bootstrap owner)
+/// matching 580.178.04 `GM20X_ACR_LOAD` (`0x11432b8`) and `_nv052096rm` (`0x1143790`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn compose_gm206_into(
+    pack: &Pack<'_>,
+    region_base: u64,
+    pmu_debug_word: u32,
+    pmu_hwcfg: u32,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut [u8],
+    composed: &mut Composed,
+) -> Result<(), Error> {
+    if scratch.len() < gm206_scratch_bytes(pack)? {
+        return Err(Error::Scratch);
+    }
+    let pmu_loader = gm206_pmu_loader(pack, scratch, workspace, pmu_hwcfg)?;
+    let (netlist, fecs_bootloader, gpccs_bootloader) =
+        gm206_decode_graphics(pack, scratch, workspace)?;
+    let images = Images::from_selected(&netlist, gm206::NETLIST_SLOT, Architecture::Falcon)
+        .map_err(Error::Images)?;
+    let fecs = Plan::selected_gm206(
+        &images,
+        Kind::Fecs,
+        Assets {
+            bootloader: fecs_bootloader,
+            metadata: stored(pack, gm206::FECS_METADATA, 24)?,
+            signature: stored(pack, gm206::FECS_SIGNATURE, 192)?,
+        },
+    )
+    .map_err(Error::Image)?;
+    let gpccs = Plan::selected_gm206(
+        &images,
+        Kind::Gpccs,
+        Assets {
+            bootloader: gpccs_bootloader,
+            metadata: stored(pack, gm206::GPCCS_METADATA, 24)?,
+            signature: stored(pack, gm206::GPCCS_SIGNATURE, 192)?,
+        },
+    )
+    .map_err(Error::Image)?;
+    let debug_mode = pmu_debug_word != u32::MAX
+        && (pmu_debug_word >> 20) != 0xbad
+        && (pmu_debug_word & 0x10_0000) != 0;
+    gm206_clients(
+        pack,
+        pmu_loader,
+        pmu_hwcfg,
+        &fecs,
+        &gpccs,
+        region_base,
+        debug_mode,
+        workspace,
+        output,
+        composed,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn gm206_clients(
+    pack: &Pack<'_>,
+    pmu_loader: Loader,
+    pmu_hwcfg: u32,
+    fecs: &Plan<'_>,
+    gpccs: &Plan<'_>,
+    region_base: u64,
+    debug_mode: bool,
+    workspace: &mut Workspace,
+    output: &mut [u8],
+    composed: &mut Composed,
+) -> Result<(), Error> {
+    let pmu_image = record(pack, gm206::PMU_IMAGE)?;
+    let pmu_arguments = dmem_bytes(pmu_hwcfg)
+        .checked_sub(gv100::PMU_ARGUMENT_BYTES)
+        .ok_or(Error::Layout(gm206::PMU_LAYOUT))?;
+    let mut gpccs_client = Client {
+        entry: Entry::from_plan(gpccs, GP100_GRAPHICS),
+        image: Image::Assembled(gpccs),
+        dma_context: 0,
+        arguments: None,
+        required: true,
+    };
+    let mut fecs_client = Client {
+        entry: Entry::from_plan(fecs, GP100_GRAPHICS),
+        image: Image::Assembled(fecs),
+        dma_context: 0,
+        arguments: None,
+        required: true,
+    };
+    let mut pmu_client = Client {
+        entry: Entry::from_loader(
+            signature(pack, gm206::PMU_SIGNATURE, FALCON_PMU)?,
+            pmu_loader,
+            pmu_image.header.decoded_size,
+            GP100_PMU,
+        ),
+        image: Image::Packed(pmu_image),
+        dma_context: 0,
+        arguments: Some(pmu_arguments),
+        required: true,
+    };
+    compose_into(
+        &mut [&mut gpccs_client, &mut fecs_client, &mut pmu_client],
+        region_base,
+        debug_mode,
         workspace,
         output,
         composed,
