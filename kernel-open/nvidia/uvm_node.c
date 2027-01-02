@@ -22,6 +22,7 @@
 #include <linux/numa.h>
 #include <linux/pid.h>
 #include <linux/pid_namespace.h>
+#include <linux/poll.h>
 #include <linux/rcupdate.h>
 #include <linux/pci.h>
 #include <linux/proc_fs.h>
@@ -4540,20 +4541,109 @@ static const struct file_operations nv_rs_uvm_fops = {
     /* Match stock 580.178.04 uvm_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 
+/* Stock 580.178.04 uvm_tools.c uvm_tools_unlocked_ioctl: minor 1 (/dev/nvidia-uvm-tools) serves
+ * only the 7 UVM tools tracker/counter ioctls and returns -EINVAL for every other command. */
+static inline bool nv_rs_uvm_is_tools_cmd(unsigned int cmd)
+{
+    switch (cmd) {
+    case 0x38U: /* UVM_TOOLS_INIT_EVENT_TRACKER */
+    case 0x39U: /* UVM_TOOLS_SET_NOTIFICATION_THRESHOLD */
+    case 0x3aU: /* UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS */
+    case 0x3bU: /* UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS */
+    case 0x3cU: /* UVM_TOOLS_ENABLE_COUNTERS */
+    case 0x3dU: /* UVM_TOOLS_DISABLE_COUNTERS */
+    case 0x4cU: /* UVM_TOOLS_INIT_EVENT_TRACKER_V2 */
+        return true;
+    default:
+        return false;
+    }
+}
+
+#ifdef NV_RS_GPL_CLASS_DEVICE
+static long nv_rs_uvm_tools_ioctl_entry(struct file *file, unsigned int cmd, unsigned long arg)
+{
+    if (!nv_rs_uvm_is_tools_cmd(cmd))
+        return -EINVAL;
+    /* Stock divergence SD-252: no event queue exists, so a tracker would deliver no events. Fail the tracker
+     * init here instead of reporting success on minor 1 (UVM_TOOLS_INIT_EVENT_TRACKER and _V2). */
+    if (cmd == 0x38U || cmd == 0x4cU)
+        return -EOPNOTSUPP;
+    return nv_rs_uvm_ioctl_entry(file, cmd, arg);
+}
+
+#ifdef CONFIG_COMPAT
+static long nv_rs_uvm_tools_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+    return nv_rs_uvm_tools_ioctl_entry(file, cmd, (unsigned long)compat_ptr(arg));
+}
+#endif
+
+/* No event queue exists yet (stock divergence SD-252), so nothing can become readable. Return EPOLLERR rather than
+ * 0 with no poll_wait, so a poller without a timeout does not sleep until a signal. */
+static __poll_t nv_rs_uvm_tools_poll(struct file *file, poll_table *wait)
+{
+    (void)file;
+    (void)wait;
+    return EPOLLERR;
+}
+
+/* Match stock 580.178.04 uvm_tools_fops: omit .mmap (-ENODEV) and .llseek (-ESPIPE). */
+static const struct file_operations nv_rs_uvm_tools_fops = {
+    .owner = THIS_MODULE,
+    .open = nv_rs_uvm_open,
+    .release = nv_rs_uvm_release_entry,
+    .unlocked_ioctl = nv_rs_uvm_tools_ioctl_entry,
+#ifdef CONFIG_COMPAT
+    .compat_ioctl = nv_rs_uvm_tools_compat_ioctl,
+#endif
+    .poll = nv_rs_uvm_tools_poll,
+};
+#endif
+
 static struct miscdevice nv_rs_uvm_device = {
     .minor = MISC_DYNAMIC_MINOR,
     .name = "nvidia-rs-uvm",
     .fops = &nv_rs_uvm_fops,
 };
 
-/* Stock's device number (uvm_chardev_create in uvm.c, the minors in uvm_common.h). libnvidia-ml and libcuda look for
- * the major of "nvidia-uvm" in /proc/devices and compare it with /dev/nvidia-uvm. When that fails, every start of a
- * program runs the setuid nvidia-modprobe. Minor 1 (nvidia-uvm-tools) is reserved but not served: its open fails, and
- * a failure here does not stop the load (stock divergence SD-252). */
+/* Stock's device number (uvm_chardev_create in uvm.c, uvm_tools_init in uvm_tools.c, minors in uvm_common.h).
+ * libnvidia-ml and libcuda look for the major of "nvidia-uvm" in /proc/devices and compare it with /dev/nvidia-uvm.
+ * Under NV_RS_GPL_CLASS_DEVICE, minor 0 (nvidia-rs-uvm) is the character device, and minor 1 (nvidia-rs-uvm-tools,
+ * own file_operations) is added when it can be; a failure of minor 0 falls back to the misc device instead of stopping
+ * the load, and a failure of minor 1 leaves minor 0 served without it (stock divergence SD-252). */
 #define NV_RS_UVM_MINORS 2
+#define NV_RS_UVM_TOOLS_MINOR 1
 static dev_t __attribute__((unused)) nv_rs_uvm_devno;
 static struct cdev __attribute__((unused)) nv_rs_uvm_cdev;
+static struct cdev __attribute__((unused)) nv_rs_uvm_tools_cdev;
 static struct device *nv_rs_uvm_chardev; /* NULL: nv_rs_uvm_device is registered instead */
+static struct device *__attribute__((unused)) nv_rs_uvm_tools_chardev; /* NULL: minor 1 is not served */
+
+#ifdef NV_RS_GPL_CLASS_DEVICE
+/* Best effort: minor 0 is already registered and stays served when this fails. */
+static void nv_rs_uvm_tools_chardev_create(struct class *class)
+{
+    dev_t tools_devno = nv_rs_uvm_devno + NV_RS_UVM_TOOLS_MINOR;
+    struct device *tools_dev;
+    int err;
+
+    cdev_init(&nv_rs_uvm_tools_cdev, &nv_rs_uvm_tools_fops);
+    nv_rs_uvm_tools_cdev.owner = THIS_MODULE;
+    err = cdev_add(&nv_rs_uvm_tools_cdev, tools_devno, 1);
+    if (err) {
+        pr_warn("nvidia_rs: no nvidia-uvm-tools character device (%d); /dev/nvidia-rs-uvm-tools is not served\n", err);
+        return;
+    }
+    tools_dev = device_create(class, NULL, tools_devno, NULL, "%s", "nvidia-rs-uvm-tools");
+    if (IS_ERR(tools_dev)) {
+        pr_warn("nvidia_rs: no nvidia-uvm-tools device (%d); /dev/nvidia-rs-uvm-tools is not served\n",
+                (int)PTR_ERR(tools_dev));
+        cdev_del(&nv_rs_uvm_tools_cdev);
+        return;
+    }
+    nv_rs_uvm_tools_chardev = tools_dev;
+}
+#endif
 
 static int nv_rs_uvm_chardev_create(void)
 {
@@ -4568,6 +4658,7 @@ static int nv_rs_uvm_chardev_create(void)
 
         if (!IS_ERR(dev)) {
             nv_rs_uvm_chardev = dev;
+            nv_rs_uvm_tools_chardev_create(class);
             return 0;
         }
         err = PTR_ERR(dev);
@@ -4585,6 +4676,11 @@ static int nv_rs_uvm_chardev_create(void)
 static void nv_rs_uvm_chardev_destroy(void)
 {
 #ifdef NV_RS_GPL_CLASS_DEVICE
+    if (nv_rs_uvm_tools_chardev) {
+        device_unregister(nv_rs_uvm_tools_chardev);
+        nv_rs_uvm_tools_chardev = NULL;
+        cdev_del(&nv_rs_uvm_tools_cdev);
+    }
     device_unregister(nv_rs_uvm_chardev);
     nv_rs_uvm_chardev = NULL;
     cdev_del(&nv_rs_uvm_cdev);

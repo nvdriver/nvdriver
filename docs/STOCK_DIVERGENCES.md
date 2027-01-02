@@ -2384,24 +2384,29 @@ Existing entries keep their original numbers.
   `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_fault_work_fn`, `nv_rs_uvm_r620_fault_mutex`).
 - **Status:** open.
 
-### SD-252: the UVM device has no `nvidia-uvm-tools` minor, and a failure to make it does not stop the load
+### SD-252: UVM character-device creation falls back to a misc device on failure or non-GPL builds
 
 - **Stock:** `uvm_init` takes one major for minor 0 (`nvidia-uvm`) and minor 1 (`nvidia-uvm-tools`, own file
   operations) and fails the module load when either cannot be made (580.178.04 `uvm.c` `uvm_chardev_create`,
   `uvm_tools.c` `uvm_tools_init`; the same in 620.73.04).
-- **nvdriver:** reserves both minors under stock's name and serves only minor 0. The commands of the tools node are
-  answered on the UVM file (`TOOLS_NODE_COMMANDS`). When a step fails, `/dev/nvidia-rs-uvm` is a misc device and the
-  load goes on.
-- **Why:** NVML and CUDA only compare the numbers of both nodes with the major in `/proc/devices`; they do not need a
-  tools node that opens. The misc device worked before; the right number saves them a run of `nvidia-modprobe` at every
-  start.
-- **Stock's likely reason:** Guess: a profiler or debugger opens the tools node and passes the UVM file of the process
-  it watches (`uvmFd`), so the two need different file operations.
-- **Suspect it when:** a profiler or debugger gets `ENXIO` from `/dev/nvidia-uvm-tools`, or every start of an NVML or
-  CUDA program runs `nvidia-modprobe` and klog has "no nvidia-uvm character device".
-- **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_chardev_create`, comment `stock divergence SD-252`),
+- **nvdriver:** when built with `NV_RS_GPL_CLASS_DEVICE` and owning the standard nodes, reserves both minors under
+  stock's `"nvidia-uvm"` name and serves minor 0 (`nvidia-rs-uvm`, `nv_rs_uvm_fops`) and minor 1
+  (`nvidia-rs-uvm-tools`, `nv_rs_uvm_tools_fops`, dispatching only the 7 `TOOLS_NODE_COMMANDS` and returning `-EINVAL`
+  for other ioctls, `-ENODEV` for `mmap`, and `-ESPIPE` for `llseek`, matching `uvm_tools.c`). The 7 tools commands
+  remain accepted on minor 0 for misc-device fallback callers (`TOOLS_NODE_COMMANDS`). When a chardev step fails or
+  `NV_RS_GPL_CLASS_DEVICE` is disabled, `/dev/nvidia-rs-uvm` falls back to a misc device without minor 1 and the load
+  continues.
+- **Why:** default non-GPL builds omit `class_create`/`device_create` (`#5214`), and falling back to the misc device
+  keeps CUDA working instead of failing module load.
+- **Stock's likely reason:** a profiler or debugger opens `/dev/nvidia-uvm-tools` (minor 1) with its own file
+  operations (`uvm_tools_fops`) separate from the process's `/dev/nvidia-uvm` VA-space file.
+- **Suspect it when:** a non-GPL build or failed chardev registration leaves `/dev/nvidia-uvm-tools` returning `ENXIO`,
+  or every start of an NVML or CUDA program runs `nvidia-modprobe` and klog has "no nvidia-uvm character device".
+- **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_tools_fops`, `nv_rs_uvm_chardev_create`,
+  `nv_rs_uvm_chardev_destroy`, comment `stock divergence SD-252`),
   `src/nvidia/src/uvm/ioctl.rs` (`TOOLS_NODE_COMMANDS`).
-- **Status:** open.
+- **Status:** partially closed (minor 1 `nvidia-rs-uvm-tools` served with `nv_rs_uvm_tools_fops` under
+  `NV_RS_GPL_CLASS_DEVICE`; non-fatal misc fallback and non-GPL builds remain open).
 
 ### SD-4359: `UvmPmmPool` and `BlockResidency` carry persistent per-page clean-zero tracking across partial chunk use (planner awaiting integration)
 

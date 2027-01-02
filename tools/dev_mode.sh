@@ -26,7 +26,8 @@ off)
     sudo udevadm control --reload
     for n in /sys/class/misc/nvidia-rs-rmapi-ctl /sys/class/misc/nvidia-rs-rmapi-gpu[0-9]* \
         /sys/class/nvidia-rs-compat/nvidia-rs-rmapi-gpu[0-9]* \
-        /sys/class/misc/nvidia-rs-uvm /sys/class/nvidia-rs-compat/nvidia-rs-uvm; do
+        /sys/class/misc/nvidia-rs-uvm /sys/class/nvidia-rs-compat/nvidia-rs-uvm \
+        /sys/class/nvidia-rs-compat/nvidia-rs-uvm-tools; do
         if [ -e "$n" ]; then
             sudo udevadm trigger --action=add "$n"
         fi
@@ -42,7 +43,7 @@ status)
     else
         echo "development mode: the installed rule is not this tree's; run: sh tools/dev_mode.sh on"
     fi
-    ls -l /dev/nvidia-rs-rmapi-ctl /dev/nvidia-rs-rmapi-gpu[0-9]* /dev/nvidia-rs-uvm 2>/dev/null || true
+    ls -l /dev/nvidia-rs-rmapi-ctl /dev/nvidia-rs-rmapi-gpu[0-9]* /dev/nvidia-rs-uvm /dev/nvidia-rs-uvm-tools 2>/dev/null || true
     ;;
 *)
     echo "usage: $0 on|off|status" >&2

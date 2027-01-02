@@ -654,8 +654,10 @@ and the tested revision predates the class support added in #1213.
 
 When `nvidia_rs` stands in for `nvidia_uvm` (the case above), `/dev/nvidia-rs-uvm` has stock's kind of number: minor 0
 of a major that `/proc/devices` lists as `nvidia-uvm`. NVML and CUDA compare the two at every start and otherwise run
-the setuid `nvidia-modprobe`. The first start after a boot still runs it, to make `/dev/nvidia-uvm-tools` (nvdriver does
-not serve that node). With `uvm_sysfs_compat=0`, or when stock `nvidia` owns major 195, the node is a misc device.
+the setuid `nvidia-modprobe`. The first start after a boot still runs it, to make `/dev/nvidia-uvm-tools`. A module built
+with `-DNV_RS_GPL_CLASS_DEVICE=1` serves that minor 1 node (`nvidia-rs-uvm-tools`) with its own file operations, and it
+opens. The default `make modules` build does not serve it, and neither does the misc-device fallback. With
+`uvm_sysfs_compat=0`, or when stock `nvidia` owns major 195, the node is a misc device.
 
 - As with stock, `nvidia-modprobe` gives the UVM node to root with mode 0666, whatever `NVreg_DeviceFileUID`,
   `NVreg_DeviceFileGID`, `NVreg_DeviceFileMode`, your udev rules or `tools/dev_mode.sh` say. NVML and CUDA do the same

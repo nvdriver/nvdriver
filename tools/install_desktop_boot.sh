@@ -342,7 +342,7 @@ cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
 # evaluates all later admin rules (73-..99-*.rules) before touching the node once;
 # covers boot, install-time refresh, reload, and subsequent PCI rebinds.
 ACTION!="add", GOTO="nv_rs_devnode_policy_end"
-SUBSYSTEM=="nvidia-rs-compat", KERNEL=="nvidiactl|nvidia[0-9]*|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm", GOTO="nv_rs_devnode_policy_apply"
+SUBSYSTEM=="nvidia-rs-compat", KERNEL=="nvidiactl|nvidia[0-9]*|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm|nvidia-rs-uvm-tools", GOTO="nv_rs_devnode_policy_apply"
 SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm|nvidia-rs-modeset|nvidia-modeset", GOTO="nv_rs_devnode_policy_apply"
 GOTO="nv_rs_devnode_policy_end"
 LABEL="nv_rs_devnode_policy_apply"
@@ -351,6 +351,7 @@ IMPORT{program}="/usr/local/sbin/nvidia-rs-devnode-policy"
 ENV{NV_RS_DEVFILE_APPLY}=="1", OWNER="$env{NV_RS_DEVFILE_UID}", GROUP="$env{NV_RS_DEVFILE_GID}", MODE="$env{NV_RS_DEVFILE_MODE}"
 LABEL="nv_rs_devnode_policy_end"
 KERNEL=="nvidia-rs-uvm", SYMLINK+="nvidia-uvm"
+KERNEL=="nvidia-rs-uvm-tools", SYMLINK+="nvidia-uvm-tools"
 KERNEL=="nvidia-rs-modeset", SYMLINK+="nvidia-modeset"
 SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
 SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
@@ -366,7 +367,8 @@ if [ -d /sys/module/nvidia_rs ]; then
         --sysname-match='nvidiactl' \
         --sysname-match='nvidia[0-9]*' \
         --sysname-match='nvidia-rs-rmapi-gpu[0-9]*' \
-        --sysname-match='nvidia-rs-uvm' || true
+        --sysname-match='nvidia-rs-uvm' \
+        --sysname-match='nvidia-rs-uvm-tools' || true
     udevadm trigger --action=add \
         --subsystem-match=misc \
         --sysname-match='nvidia-rs-rmapi-ctl' \
@@ -550,6 +552,9 @@ if command -v udevadm >/dev/null 2>&1; then
 fi
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm
+fi
+if [ -e /dev/nvidia-rs-uvm-tools ] && [ ! -e /dev/nvidia-uvm-tools ]; then
+    ln -sf nvidia-rs-uvm-tools /dev/nvidia-uvm-tools
 fi
 
 if [ "$STAGE" = "stage1" ]; then

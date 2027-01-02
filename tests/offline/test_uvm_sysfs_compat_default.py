@@ -6,7 +6,8 @@ the user to pass uvm_sysfs_compat=1; the parameter stays as an opt-out (=0).
 
 Under the same condition /dev/nvidia-rs-uvm is minor 0 of a two-minor region "nvidia-uvm", as stock's
 uvm_chardev_create makes it: NVML and libcuda compare /dev/nvidia-uvm with that major in /proc/devices and start the
-setuid nvidia-modprobe when it does not match. In every other case, and when a step fails, it is a misc device.
+setuid nvidia-modprobe when it does not match. In every other case, and when a minor-0 step fails, it is a misc device.
+A failed minor-1 step leaves minor 0 as the character device.
 
 The fixture compiles the nv_rs_uvm_node_init() and character device code as written from
 kernel-open/nvidia/uvm_node.c, and nv_rs_devnode_class() from rmapi_node.c, against mock
@@ -79,16 +80,17 @@ static int misc_register(struct miscdevice *dev)
 #define NV_RS_CLASS_CREATE_NO_OWNER
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 #define LINUX_VERSION_CODE KERNEL_VERSION(6, 4, 0)
-enum { REGION = 1, CDEV = 2, DEVICE = 4 };
+enum { REGION = 1, CDEV = 2, DEVICE = 4, TOOLS_CDEV = 8, TOOLS_DEVICE = 16 };
 typedef uint32_t dev_t_fixture;
 #define dev_t dev_t_fixture
 struct file_operations { int unused; };
 static const struct file_operations nv_rs_uvm_fops;
+static const struct file_operations nv_rs_uvm_tools_fops;
 struct cdev { const struct file_operations *ops; struct module *owner; };
 struct device { int unused; };
 struct class { char *(*devnode)(struct device *dev, umode_t *mode); };
 static struct class fixture_class, *nv_rs_compat_class;
-static struct device fixture_device;
+static struct device fixture_device, fixture_tools_device;
 static int fixture_fail, fixture_step, fixture_classes;
 static unsigned int live;
 static bool fails(void) { return ++fixture_step == fixture_fail; }
@@ -118,15 +120,28 @@ static void unregister_chrdev_region(dev_t dev, unsigned int count)
 static void cdev_init(struct cdev *cdev, const struct file_operations *ops) { cdev->ops = ops; }
 static int cdev_add(struct cdev *cdev, dev_t dev, unsigned int count)
 {
-    assert(cdev->ops == &nv_rs_uvm_fops && cdev->owner == THIS_MODULE);
-    assert(dev == 237u << 20 && count == 1 && live == REGION);
+    assert(cdev->owner == THIS_MODULE && count == 1);
+    if (cdev->ops == &nv_rs_uvm_fops) {
+        assert(dev == 237u << 20 && live == REGION);
+        if (fails())
+            return -ENOMEM;
+        live |= CDEV;
+        return 0;
+    }
+    assert(cdev->ops == &nv_rs_uvm_tools_fops);
+    assert(dev == ((237u << 20) + 1u) && live == (REGION | CDEV | DEVICE));
     if (fails())
         return -ENOMEM;
-    live |= CDEV;
+    live |= TOOLS_CDEV;
     return 0;
 }
 static void cdev_del(struct cdev *cdev)
 {
+    if (cdev->ops == &nv_rs_uvm_tools_fops) {
+        assert(live == (REGION | CDEV | DEVICE | TOOLS_CDEV));
+        live &= ~TOOLS_CDEV;
+        return;
+    }
     assert(cdev->ops == &nv_rs_uvm_fops && live == (REGION | CDEV));
     live &= ~CDEV;
 }
@@ -134,15 +149,28 @@ static struct device *device_create(struct class *class, struct device *parent, 
                                     const char *fmt, const char *name)
 {
     assert(class == &fixture_class && class->devnode == nv_rs_compat_devnode && !parent && !data);
-    assert(dev == 237u << 20 && !strcmp(fmt, "%%s") && !strcmp(name, "nvidia-rs-uvm"));
-    assert(live == (REGION | CDEV));
+    assert(!strcmp(fmt, "%%s"));
+    if (dev == 237u << 20) {
+        assert(!strcmp(name, "nvidia-rs-uvm") && live == (REGION | CDEV));
+        if (fails())
+            return ERR_PTR(-ENOMEM);
+        live |= DEVICE;
+        return &fixture_device;
+    }
+    assert(dev == ((237u << 20) + 1u) && !strcmp(name, "nvidia-rs-uvm-tools"));
+    assert(live == (REGION | CDEV | DEVICE | TOOLS_CDEV));
     if (fails())
         return ERR_PTR(-ENOMEM);
-    live |= DEVICE;
-    return &fixture_device;
+    live |= TOOLS_DEVICE;
+    return &fixture_tools_device;
 }
 static void device_unregister(struct device *dev)
 {
+    if (dev == &fixture_tools_device) {
+        assert(live == (REGION | CDEV | DEVICE | TOOLS_CDEV | TOOLS_DEVICE));
+        live &= ~TOOLS_DEVICE;
+        return;
+    }
     assert(dev == &fixture_device && live == (REGION | CDEV | DEVICE));
     live &= ~DEVICE;
 }
@@ -161,10 +189,20 @@ static int sysfs_create_link_nowarn(struct kobject *parent, struct kobject *targ
 
 %s
 
+%s
+
 int main(int argc, char **argv)
 {
     if (argc != 6)
         return 2;
+    /* Verify the 7 stock uvm_tools_unlocked_ioctl commands and reject non-tools ioctls. */
+    const unsigned int tools_cmds[] = { 0x38u, 0x39u, 0x3au, 0x3bu, 0x3cu, 0x3du, 0x4cu };
+    for (size_t i = 0; i < sizeof(tools_cmds) / sizeof(tools_cmds[0]); i++)
+        assert(nv_rs_uvm_is_tools_cmd(tools_cmds[i]));
+    const unsigned int non_tools_cmds[] = { 0x00u, 0x01u, 0x25u, 0x3eu, 0x4du, 0x7ffu };
+    for (size_t i = 0; i < sizeof(non_tools_cmds) / sizeof(non_tools_cmds[0]); i++)
+        assert(!nv_rs_uvm_is_tools_cmd(non_tools_cmds[i]));
+
     fixture_owns = atoi(argv[1]);
     int disable = atoi(argv[2]);
     fixture_link_result = atoi(argv[3]);
@@ -177,12 +215,17 @@ int main(int argc, char **argv)
     printf("rc=%%d linked=%%d calls=%%d param=%%d mode=0o%%o\n", rc,
            (int)nv_rs_sysfs_nvidia_uvm_linked, fixture_link_calls, (int)uvm_sysfs_compat,
            (unsigned int)nv_rs_uvm_device.mode);
-    /* One device or the other, and a failed step leaves nothing behind. */
-    assert(live == (nv_rs_uvm_chardev ? REGION | CDEV | DEVICE : 0));
-    printf("chardev=%%d misc=%%d\n", nv_rs_uvm_chardev != NULL, fixture_misc_calls);
+    /* Minor 0 or the misc fallback; minor 1 only on top of minor 0. A failed step leaves nothing behind. */
+    const unsigned int tools = TOOLS_CDEV | TOOLS_DEVICE;
+    assert(!fixture_fail || fixture_step >= fixture_fail);
+    assert((live & ~tools) == (nv_rs_uvm_chardev ? (REGION | CDEV | DEVICE) : 0));
+    assert((live & tools) == (nv_rs_uvm_tools_chardev ? tools : 0));
+    assert(nv_rs_uvm_chardev || !nv_rs_uvm_tools_chardev);
+    printf("chardev=%%d tools_chardev=%%d misc=%%d\n",
+           nv_rs_uvm_chardev != NULL, nv_rs_uvm_tools_chardev != NULL, fixture_misc_calls);
     if (nv_rs_uvm_chardev) {
         nv_rs_uvm_chardev_destroy();
-        assert(!live && !nv_rs_uvm_chardev);
+        assert(!live && !nv_rs_uvm_chardev && !nv_rs_uvm_tools_chardev);
         assert(nv_rs_devnode_class() == &fixture_class && fixture_classes == 1);
     }
     return 0;
@@ -204,6 +247,7 @@ def between(path, first, last):
 def extract_sources():
     return (
         between(RMAPI_SOURCE, "struct class *nv_rs_devnode_class(void)\n{", "static DEFINE_MUTEX("),
+        between(SOURCE, "static inline bool nv_rs_uvm_is_tools_cmd(", "#ifdef NV_RS_GPL_CLASS_DEVICE"),
         between(SOURCE, "#define NV_RS_UVM_MINORS", "/* /proc/driver/nvidia-uvm: the entries stock"),
         between(SOURCE, "static bool uvm_sysfs_compat", "static void nv_rs_uvm_drain_cpu_dma_ht"),
     )
@@ -243,34 +287,64 @@ class UvmSysfsCompatDefault(unittest.TestCase):
 
     def test_default_links_nvidia_uvm_when_nvdriver_owns_major_195(self):
         state = self.run_init(owns=1)
-        self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600, "chardev": 1, "misc": 0})
+        self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600,
+                                 "chardev": 1, "tools_chardev": 1, "misc": 0})
 
     def test_default_build_keeps_the_misc_device_and_no_alias(self):
         # Without the GPL opt-ins: no character device (-EOPNOTSUPP) and no sysfs alias.
         state = self.run_init(owns=1, binary=self.default_binary)
-        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 1, "mode": 0o600, "chardev": 0, "misc": 1})
+        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 1, "mode": 0o600,
+                                 "chardev": 0, "tools_chardev": 0, "misc": 1})
 
     def test_explicit_disable_keeps_link_off(self):
         state = self.run_init(owns=1, disable=True)
-        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 0, "mode": 0o600, "chardev": 0, "misc": 1})
+        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 0, "mode": 0o600,
+                                 "chardev": 0, "tools_chardev": 0, "misc": 1})
 
     def test_link_stays_off_when_stock_owns_major_195(self):
         state = self.run_init(owns=0)
-        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 1, "mode": 0o600, "chardev": 0, "misc": 1})
+        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 1, "mode": 0o600,
+                                 "chardev": 0, "tools_chardev": 0, "misc": 1})
 
     def test_failed_link_leaves_state_unlinked(self):
         state = self.run_init(owns=1, link_result=-17)
-        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 1, "param": 1, "mode": 0o600, "chardev": 1, "misc": 0})
+        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 1, "param": 1, "mode": 0o600,
+                                 "chardev": 1, "tools_chardev": 1, "misc": 0})
 
     def test_failed_character_device_falls_back_to_the_misc_device(self):
         for fail_step, step in enumerate(("class", "region", "cdev", "device"), 1):
             with self.subTest(step=step):
                 state = self.run_init(owns=1, fail_step=fail_step)
                 self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600,
-                                         "chardev": 0, "misc": 1})
+                                         "chardev": 0, "tools_chardev": 0, "misc": 1})
                 state = self.run_init(owns=1, fail_step=fail_step, misc_result=-16)
                 self.assertEqual(state, {"rc": -16, "linked": 0, "calls": 0, "param": 1, "mode": 0o600,
-                                         "chardev": 0, "misc": 1})
+                                         "chardev": 0, "tools_chardev": 0, "misc": 1})
+
+    def test_failed_tools_node_keeps_minor_zero_served(self):
+        for fail_step, step in enumerate(("tools_cdev", "tools_device"), 5):
+            with self.subTest(step=step):
+                state = self.run_init(owns=1, fail_step=fail_step)
+                self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600,
+                                         "chardev": 1, "tools_chardev": 0, "misc": 0})
+                state = self.run_init(owns=1, fail_step=fail_step, misc_result=-16)
+                self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600,
+                                         "chardev": 1, "tools_chardev": 0, "misc": 0})
+
+    def test_scripts_know_the_tools_node_in_compat_subsystem(self):
+        for name in ("tools/install_desktop_boot.sh", "packaging/arch/62-nvdriver-dev.rules"):
+            rules = re.findall(r'(?m)^SUBSYSTEM=="([^"]*)", KERNEL=="([^"]*)"', (ROOT / name).read_text())
+            subsystems = {
+                sub for subs, kernel in rules
+                if "nvidia-rs-uvm-tools" in kernel.split("|") for sub in subs.split("|")
+            }
+            self.assertIn("nvidia-rs-compat", subsystems, name)
+        desktop = (ROOT / "tools/install_desktop_boot.sh").read_text()
+        trigger = desktop.split("--subsystem-match=nvidia-rs-compat ", 1)[1].split("|| true", 1)[0]
+        self.assertIn("--sysname-match='nvidia-rs-uvm-tools'", trigger)
+        self.assertIn("/sys/class/nvidia-rs-compat/nvidia-rs-uvm-tools", (ROOT / "tools/dev_mode.sh").read_text())
+        self.assertIn("/dev/nvidia-rs-uvm-tools", (ROOT / "tools/dev_mode.sh").read_text())
+        self.assertIn("/dev/nvidia-rs-uvm-tools", (ROOT / "tools/dev_health.sh").read_text())
 
     def test_scripts_know_the_node_in_both_subsystems(self):
         for name in ("tools/install_desktop_boot.sh", "packaging/arch/62-nvdriver-dev.rules"):
