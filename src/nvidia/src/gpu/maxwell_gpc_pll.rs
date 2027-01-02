@@ -178,8 +178,11 @@ impl GpcPll {
     }
 
     /// The setting for `khz` at `uv` on the rail. Between the two switch clocks, the range in use stays: `in_use` is
-    /// that of the setting before, [`Range::High`] when there is none. `None` if no setting is inside the limits or
-    /// fits the registers.
+    /// that of the setting before, [`Range::High`] when there is none. `None` if the search finds none or if a value
+    /// does not fit its register.
+    ///
+    /// A setting can be above the highest VCO clock of the VBIOS: on GM107 stock raises that limit to 2 % above
+    /// `khz`. So the caller has to keep `khz` within what the board allows.
     pub fn setting(
         &self,
         khz: u32,
