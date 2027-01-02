@@ -6965,10 +6965,6 @@ impl PmgrMirror {
         if let Some(start) = self.request_ns {
             sample.date_r580_live(start);
         }
-        #[cfg(test)]
-        if hit && cmd == ht::CMD_PMGR_PWR_MONITOR_GET_STATUS {
-            tests::TEST_PMGR_SAMPLE.set(Some(*sample));
-        }
         hit
     }
 }
@@ -17176,7 +17172,10 @@ mod tests {
                         if cmd == pmgr {
                             let sample = crate::rmapi_node::TEST_HWMON_SAMPLE
                                 .with(|last| last.borrow_mut().take().unwrap());
-                            assert_eq!(sample.valid_mask, ht::VALID_POWER | ht::VALID_PIN_TELEMETRY);
+                            assert_eq!(
+                                sample.valid_mask,
+                                ht::VALID_POWER | ht::VALID_PIN_TELEMETRY | ht::VALID_SOURCE_AGE
+                            );
                             assert_eq!(sample.power_uw, u64::from(rd(data, 8)) * 1000);
                             assert_eq!(sample.pin_source, p12::PIN_SOURCE_PMGR_RAIL);
                             assert_eq!(sample.pin_valid_mask, 0b11);
@@ -25218,8 +25217,6 @@ mod tests {
     }
 
     std::thread_local! {
-        pub(super) static TEST_PMGR_SAMPLE: std::cell::Cell<Option<nv_rs_core::gpu::hwmon_telemetry::HwmonSample>> =
-            const { std::cell::Cell::new(None) };
         static POSTED_FILES: std::cell::RefCell<std::vec::Vec<u64>> =
             const { std::cell::RefCell::new(std::vec::Vec::new()) };
         static POSTED_EVENT_DATA: std::cell::RefCell<std::vec::Vec<(u64, u32, u32, u32, u16)>> =
@@ -29685,7 +29682,6 @@ mod tests {
                                 ..EMPTY
                             }));
                         }
-                        ga10x::get(gpu).unwrap().test_mirror_pin_mode = pin_mode;
                         let mut node = Node::new();
                         let found = control_through_pre(
                             &mut node,
@@ -29698,7 +29694,8 @@ mod tests {
                         assert_eq!(found, (Some(0), 0));
                         let mut params = std::vec![0; size];
                         wr(&mut params, 4, mask);
-                        TEST_PMGR_SAMPLE.set(None);
+                        crate::rmapi_node::TEST_HWMON_SAMPLE.with(|last| last.borrow_mut().take());
+                        let mode = ga10x::TEST_HWMON_PINS_MODE.replace(pin_mode);
                         let _delay = DoorbellDelay;
                         // SAFETY: The serial fixture owns the mock doorbell and clock.
                         unsafe { fixture_gsp_delay_ns(delay) };
@@ -29712,10 +29709,12 @@ mod tests {
                             &mut params,
                             &mut [],
                         );
+                        ga10x::TEST_HWMON_PINS_MODE.set(mode);
                         drop_client(gpu, client);
                         assert_eq!(result, (Some(0), 0));
                         assert_eq!(rd(&params, if size == power.len() { 8 } else { 0x24 }), 39_500);
-                        let sample = TEST_PMGR_SAMPLE.take().unwrap();
+                        let sample = crate::rmapi_node::TEST_HWMON_SAMPLE
+                            .with(|last| last.borrow_mut().take().unwrap());
                         assert_ne!(sample.valid_mask & ht::VALID_POWER, 0);
                         assert_eq!(sample.power_uw, 39_500_000);
                         assert_ne!(sample.valid_mask & ht::VALID_SOURCE_AGE, 0);
