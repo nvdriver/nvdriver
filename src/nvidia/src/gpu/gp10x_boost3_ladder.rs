@@ -625,6 +625,12 @@ impl Boost3Ladder {
             })
     }
 
+    fn clear_logical(&mut self) {
+        self.len = 0;
+        self.rated_idx = 0;
+        self.curve_generation = 0;
+    }
+
     /// Clear the ladder when it is stale relative to `(required_rated, curve_generation)`,
     /// preventing any stale boost entries from being read until rebuilt against the new VF curve.
     /// Returns `true` if a populated stale ladder was cleared.
@@ -634,9 +640,7 @@ impl Boost3Ladder {
         curve_generation: u64,
     ) -> bool {
         if self.len > 0 && !self.is_fresh_for(required_rated, curve_generation) {
-            self.len = 0;
-            self.rated_idx = 0;
-            self.curve_generation = 0;
+            self.clear_logical();
             true
         } else {
             false
@@ -671,9 +675,8 @@ impl Boost3Ladder {
         Some(self.cap_index_for_voltage(vrel_uv))
     }
 
-    /// Populate the ladder from an evaluated VF curve and bind it to the caller's non-zero
-    /// `curve_generation` counter. Fails closed (`len = 0, curve_generation = 0`) on error or
-    /// `curve_generation == 0`.
+    /// Populate the ladder from an evaluated VF curve with the default GP102 ceiling and bind
+    /// it to the caller's non-zero `curve_generation` counter.
     #[allow(clippy::too_many_arguments)]
     pub fn populate_from_curve_for_generation(
         &mut self,
@@ -686,13 +689,7 @@ impl Boost3Ladder {
         vrel_uv: u32,
         curve_generation: u64,
     ) -> Result<usize, NvStatus> {
-        if curve_generation == 0 {
-            self.len = 0;
-            self.rated_idx = 0;
-            self.curve_generation = 0;
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let n = self.populate_from_curve(
+        self.populate_from_curve_bounded_for_generation(
             rom,
             fll,
             status,
@@ -700,6 +697,40 @@ impl Boost3Ladder {
             rated_peak,
             factory_delta_khz,
             vrel_uv,
+            MAX_BOOST3_GPC2_MHZ,
+            curve_generation,
+        )
+    }
+
+    /// Populate the ladder with an explicit board-specific `max_boost_gpc2_mhz` ceiling (e.g.
+    /// `GP104_TESLA_P4_MAX_BOOST3_GPC2_MHZ`) and bind it to the caller's non-zero
+    /// `curve_generation` counter. Fails closed (`clear_logical`) on error or `curve_generation == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn populate_from_curve_bounded_for_generation(
+        &mut self,
+        rom: &[u8],
+        fll: &[u8],
+        status: &[u8],
+        regulator: &ThermalVid,
+        rated_peak: OperatingPoint,
+        factory_delta_khz: i32,
+        vrel_uv: u32,
+        max_boost_gpc2_mhz: u16,
+        curve_generation: u64,
+    ) -> Result<usize, NvStatus> {
+        if curve_generation == 0 {
+            self.clear_logical();
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let n = self.populate_from_curve_bounded(
+            rom,
+            fll,
+            status,
+            regulator,
+            rated_peak,
+            factory_delta_khz,
+            vrel_uv,
+            max_boost_gpc2_mhz,
         )?;
         self.curve_generation = curve_generation;
         Ok(n)
@@ -792,9 +823,7 @@ impl Boost3Ladder {
         vrel_uv: u32,
         max_boost_gpc2_mhz: u16,
     ) -> Result<usize, NvStatus> {
-        self.len = 0;
-        self.rated_idx = 0;
-        self.curve_generation = 0;
+        self.clear_logical();
 
         if max_boost_gpc2_mhz == 0
             || max_boost_gpc2_mhz > MAX_BOOST3_GPC2_MHZ
@@ -1141,9 +1170,15 @@ pub fn select_rated_operating_point(
                 } else {
                     min_clocks(ladder_rated.clocks, stored_rated.clocks)
                 };
-                OperatingPoint { clocks, rail }
+                OperatingPoint {
+                    clocks: min_clocks(clocks, peak_bound.clocks),
+                    rail,
+                }
             }
-            None => stored_rated,
+            None => OperatingPoint {
+                clocks: min_clocks(stored_rated.clocks, peak_bound.clocks),
+                rail: stored_rated.rail,
+            },
         },
         None => peak_bound,
     }
@@ -2834,6 +2869,18 @@ mod tests {
             }
         );
 
+        // Boot-time per-domain peak bound enforcement: a higher-voltage ladder anchor (3164 MHz
+        // @ 862.5 mV) above `peak_bound` (2607 MHz) must be capped to `peak_bound.clocks` while
+        // preserving its warmer 862.5 mV rail.
+        let low_peak = test_point(2_607_000, 843_750);
+        let mut high_ladder = Boost3Ladder::empty();
+        high_ladder.points[0] = warmer; // 3164 MHz @ 862.5 mV
+        high_ladder.len = 1;
+        high_ladder.rated_idx = 0;
+        let peak_capped = select_rated_operating_point(low_peak, Some((&high_ladder, low_peak)));
+        assert_eq!(peak_capped.clocks, low_peak.clocks);
+        assert_eq!(peak_capped.rail, warmer.rail);
+
         // Malformed baseline rejects candidate.
         assert_eq!(
             select_refreshed_rated_point(
@@ -3137,6 +3184,43 @@ mod tests {
             FailClosedOutcome::RestoredToBaseline(NvStatus::NOT_SUPPORTED)
         );
         assert_eq!(cur_down, TrackedOperatingPoint::baseline(p8_baseline));
+
+        // Board-specific ceiling (Tesla P4) + generation binding hold together:
+        // enforces `GP104_TESLA_P4_MAX_BOOST3_GPC2_MHZ` AND passes generation-gated lookups.
+        let p4_rated = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 2_607_000,
+                xbar_khz: 2_505_000,
+                sys_khz: 2_328_000,
+            },
+            rail: LogicRail {
+                target_uv: 843_750,
+                minimum_uv: 781_250,
+            },
+        };
+        let mut p4_ladder = Boost3Ladder::empty();
+        let p4_gen = 7u64;
+        let p4_n = p4_ladder
+            .populate_from_curve_bounded_for_generation(
+                &rom,
+                &fll_group,
+                &cold_status,
+                &test_regulator(),
+                p4_rated,
+                0,
+                1_068_750,
+                GP104_TESLA_P4_MAX_BOOST3_GPC2_MHZ,
+                p4_gen,
+            )
+            .unwrap();
+        assert!(p4_n > p4_ladder.rated_idx());
+        assert!(p4_ladder.is_fresh_for(p4_rated, p4_gen));
+        let p4_cap = p4_ladder
+            .cap_index_for_rated_voltage(p4_rated, p4_gen, 1_068_750)
+            .unwrap();
+        let p4_top = p4_ladder.get_for_rated(p4_cap, p4_rated, p4_gen).unwrap();
+        assert!(p4_top.clocks.gpc_khz <= u32::from(GP104_TESLA_P4_MAX_BOOST3_GPC2_MHZ) * 1000);
+        assert!(!p4_ladder.is_fresh_for(p4_rated, p4_gen + 1));
 
         // Empty ladder falls back to `stored_rated`, never reverting to cold `boot_peak`.
         let empty = Boost3Ladder::empty();
