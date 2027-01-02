@@ -175,10 +175,7 @@ fn required_perf_table<'a>(
     ptr_offset: usize,
     err: Boost3Refusal,
 ) -> Result<&'a [u8], Boost3Refusal> {
-    let ptr = le::get::u32(perf, ptr_offset)
-        .filter(|&p| p != 0)
-        .ok_or(err)? as usize;
-    rom.get(ptr..).ok_or(err)
+    optional_perf_table(rom, perf, ptr_offset, err)?.ok_or(err)
 }
 
 fn optional_perf_table<'a>(
@@ -394,6 +391,9 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
             return Err(Boost3Refusal::Ina3221Vbios);
         }
         let ext_row = &ext_entries[ext_id * ext_esz..(ext_id + 1) * ext_esz];
+        if ext_row[0] == u8::MAX {
+            return Err(Boost3Refusal::Ina3221Vbios);
+        }
         if ext_row[0] != EXTDEV_TYPE_INA3221 {
             continue;
         }
@@ -418,17 +418,26 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
         if drive_port >= PMGR_I2C_MAX_PORTS {
             return Err(Boost3Refusal::Ina3221Vbios);
         }
-        // Pascal ICCSENSE v2.0 stores three UFXP8.8 mOhm shunt values at entry[5..11]:
-        // fractional byte at 5+2*i, integer mOhm at 6+2*i (verified vs mmiotrace PMGR_27 0x0500).
+        // ICCSENSE v2.0 bit 0 of entry[2] selects UFXP8.8 mOhm (`1`, Pascal/Volta: fractional
+        // byte at 5+2*i, integer mOhm at 6+2*i) vs integer u16 mOhm (`0`, `_nv013039rm` /
+        // `nvml_ctrl.rs:14576-14593`).
+        let use_fxp8_8 = (entry[2] & 0x01) != 0;
         let mut shunt_mohm = [0u32; 3];
         let mut any_nonzero = false;
         for (ch, dst) in shunt_mohm.iter_mut().enumerate() {
-            let frac = entry[5 + ch * 2];
-            let whole = entry[6 + ch * 2];
-            if frac != 0 || whole > 20 {
+            let whole = if use_fxp8_8 {
+                let frac = entry[5 + ch * 2];
+                if frac != 0 {
+                    return Err(Boost3Refusal::Ina3221Vbios);
+                }
+                u32::from(entry[6 + ch * 2])
+            } else {
+                u32::from(le::get::u16(entry, 5 + ch * 2).ok_or(Boost3Refusal::Ina3221Vbios)?)
+            };
+            if whole > 20 {
                 return Err(Boost3Refusal::Ina3221Vbios);
             }
-            *dst = u32::from(whole);
+            *dst = whole;
             if whole != 0 {
                 any_nonzero = true;
             }
@@ -548,10 +557,11 @@ mod tests {
         rom[0x0980..0x0985].copy_from_slice(&[0x40, 5, 2, 4, 1]);
         rom[0x0985..0x0989].copy_from_slice(&[0x4e, 0x80, 0x00, 0x00]);
 
-        // ICCSENSE v2.0 @ 0x0400: mode=1, extdev=0, 3x shunt_mohm.
+        // ICCSENSE v2.0 @ 0x0400: mode=1, extdev=0, unit_bit=1 (UFXP8.8), 3x shunt_mohm.
         rom[0x0400..0x0408].copy_from_slice(&[0x20, 8, 21, 1, 0, 0, 0, 0]);
         rom[0x0408] = 1;
         rom[0x0409] = 0;
+        rom[0x040a] = 1;
         rom[0x0408 + 6] = shunt_mohm;
         rom[0x0408 + 8] = shunt_mohm;
         rom[0x0408 + 10] = shunt_mohm;
@@ -668,6 +678,24 @@ mod tests {
         assert_eq!(
             Boost3VbiosConfig::from_rom(&frac_shunt, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::Ina3221Vbios)
+        );
+        // Shunt unit bit clear (`entry[2] & 1 == 0`) decodes integer u16 mOhm (rejecting raw
+        // UFXP8.8 `0x0500` = 1280 mOhm > 20 and accepting plain integer `[5, 10, 0]`).
+        let mut int_shunt_bad = rom.clone();
+        int_shunt_bad[0x040a] = 0; // unit bit clear, shunts still 0x0500 -> 1280 mOhm > 20
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&int_shunt_bad, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
+        );
+        let mut int_shunt_ok = rom.clone();
+        int_shunt_ok[0x040a] = 0;
+        int_shunt_ok[0x0408 + 5..0x0408 + 11].copy_from_slice(&[5, 0, 10, 0, 0, 0]);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&int_shunt_ok, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                .unwrap()
+                .ina3221
+                .shunt_mohm,
+            [5, 10, 0]
         );
         let mut bad_rail = rom.clone();
         bad_rail[0x0809] = 0xff;
@@ -794,6 +822,7 @@ mod tests {
         let e1 = 0x0408 + 21;
         rom[e1] = 1;
         rom[e1 + 1] = 1;
+        rom[e1 + 2] = 1;
         rom[e1 + 6] = 5;
         rom[e1 + 8] = 10;
         rom[e1 + 10] = 0;
@@ -889,6 +918,27 @@ mod tests {
             Boost3VbiosConfig::from_rom(&trailing_bad_icc, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::Ina3221Vbios)
         );
+
+        // Dangling enabled ICCSENSE entry referencing an unused EXTDEV slot (type 0xff) MUST
+        // fail closed in both record orders (before or after a valid INA3221 entry).
+        for (slot0_ext, slot1_ext) in [(0u8, 1u8), (1u8, 0u8)] {
+            let mut dangling = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+            dangling[0x0989] = u8::MAX; // EXTDEV entry 1 = unused sentinel 0xff
+            dangling[0x0403] = 2; // 2 ICCSENSE entries
+            let e0 = 0x0408usize;
+            let e1 = 0x0408usize + 21;
+            dangling[e0] = 1;
+            dangling[e0 + 1] = slot0_ext;
+            dangling[e0 + 6] = 5;
+            dangling[e1] = 1;
+            dangling[e1 + 1] = slot1_ext;
+            dangling[e1 + 2] = 1;
+            dangling[e1 + 6] = 5;
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&dangling, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+                Err(Boost3Refusal::Ina3221Vbios)
+            );
+        }
 
         // Conflicting/duplicate INA3221 entries (e.g. [5,5,5] vs [10,10,10]) fail closed in both orders.
         for (shunt0, shunt1) in [(5u8, 10u8), (10u8, 5u8)] {
