@@ -8191,6 +8191,10 @@ int main(void) {{
         lower_rate_fn = extract_function(source, "static u32 kms_dp14_lower_rate(")
         lower_cfg_fn = extract_function(source, "static bool kms_dp14_lower_config(")
         train_fn = extract_function(source, "static u32 kms_dp_ctrl_train(")
+        assert train_fn.count("outer_iters++ < 256U") == 1
+        capped_train_fn = train_fn.replace("kms_dp_ctrl_train(", "kms_dp_ctrl_train_capped(", 1).replace(
+            "outer_iters++ < 256U", "outer_iters++ < 3U", 1
+        )
         harness = f"""
 #include <assert.h>
 #include <stdbool.h>
@@ -8271,6 +8275,7 @@ static u32 kms_dp_ctrl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 {lower_rate_fn}
 {lower_cfg_fn}
 {train_fn}
+{capped_train_fn}
 
 int main(void) {{
     struct nv_rs_kms_device dev;
@@ -8389,6 +8394,53 @@ int main(void) {{
     st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U | NV0073_DP_CMD_ENABLE_FEC_TRUE,
                            0x06U, 4U, &sink, NULL, 0U, &out_data, &err);
     assert(st != 0U);
+
+    /* 9. Repeater (N=1) success, then CR failure resets the walk to the sink at the lower rate. */
+    reset_mock();
+    memset(caps, 0, sizeof(caps));
+    caps[0x1a] = 1U;
+    memset(&sink, 0, sizeof(sink));
+    sink.phy_dpcd_ok = true;
+    sink.phy_rm_ok = true;
+    sink.phy_dpcd = 1U;
+    sink.phy_rm = 1U;
+    replies[0].st = 0U; replies[0].err = 0U;
+    replies[1].st = 0xffffU; replies[1].err = NV0073_DP_ERR_CLOCK_RECOVERY;
+    replies[2].st = 0U; replies[2].err = 0U;
+    replies[3].st = 0U; replies[3].err = 0U;
+    reply_n = 4U;
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err);
+    assert(st == 0U && call_n == 4U);
+    assert(calls[0].data == 0x81404U);
+    assert(calls[1].data == 0x1404U);
+    assert(calls[2].data == 0x80a04U);
+    assert(calls[3].data == 0x0a04U);
+
+    /* 10. Repeater (N=1) with persistent CR failure walks the ladder to lane exhaustion and fails. */
+    reset_mock();
+    default_reply.st = 0xffffU;
+    default_reply.err = NV0073_DP_ERR_CLOCK_RECOVERY;
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err);
+    assert(st == 0xffffU && call_n == 9U);
+    {{
+        u32 i;
+        for (i = 0U; i < call_n; i++)
+            assert(((calls[i].data >> 19) & 0xfU) == 1U);
+    }}
+
+    /* 11. Iteration cap reached after a repeater step (N=3, cap 3) must not report success. */
+    reset_mock();
+    memset(&sink, 0, sizeof(sink));
+    sink.phy_dpcd_ok = true;
+    sink.phy_rm_ok = true;
+    sink.phy_dpcd = 3U;
+    sink.phy_rm = 3U;
+    replies[0].st = 0U; replies[0].err = 0U;
+    replies[1].st = 0U; replies[1].err = 0U;
+    replies[2].st = 0U; replies[2].err = 0U;
+    reply_n = 3U;
+    st = kms_dp_ctrl_train_capped(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err);
+    assert(st != 0U && call_n == 3U);
     return 0;
 }}
 """

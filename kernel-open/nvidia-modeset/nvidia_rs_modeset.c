@@ -8426,6 +8426,7 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 	u32 outer_iters = 0U;
 	bool is_fake_lt = (cmd & NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U;
 	bool did_same_rate_fallback = false;
+	bool sink_trained = false;
 	bool phy;
 	bool notified;
 
@@ -8439,7 +8440,10 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (dp_notify_lt && dev->caps.rm_abi_flags & NV_RS_KMS_ABI_FLAG_GMC)
 		notified = kms_dp_notify_lt_send(dev, dpy_id, true);
 
-	while (outer_iters++ < 48U) {
+	/* Worst case: at most 15 CR/EQ fallback steps (12 rate/lane states plus 3 RBR
+	 * re-walks), each resetting target to the sink and walking up to 9 targets,
+	 * plus the transparent-mode drop: about 160 iterations. 256 leaves margin. */
+	while (outer_iters++ < 256U) {
 		u32 attempt;
 		u32 data = (cur_bw << 8) | (cur_lanes & 0x1fU) | ((target & 0xfU) << 19);
 		u32 try_cmd = cmd & ~NV0073_DP_CMD_FALLBACK_CONFIG;
@@ -8465,8 +8469,10 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 		if (st == 0U && fec_bad)
 			st = 0xffffffffU;
 		if (st == 0U) {
-			if (!phy || target == 0U)
+			if (!phy || target == 0U) {
+				sink_trained = true;
 				break;
+			}
 			target--;
 			did_same_rate_fallback = false;
 			continue;
@@ -8548,8 +8554,10 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 			if (st == 0U && fec_bad)
 				st = 0xffffffffU;
 			if (st == 0U && !fec_bad) {
-				if (!phy || target == 0U)
+				if (!phy || target == 0U) {
+					sink_trained = true;
 					break;
+				}
 				target--;
 				did_same_rate_fallback = false;
 				continue;
@@ -8557,6 +8565,9 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 		}
 		break;
 	}
+	/* Reaching the iteration cap after a repeater step leaves st == 0 with the sink untrained. */
+	if (!sink_trained && st == 0U)
+		st = 0xffffffffU;
 	if (notified && !kms_dp_notify_lt_send(dev, dpy_id, false))
 		notified = false;
 	return st;
