@@ -776,6 +776,7 @@ int run_tests(void) {
     dev.caps.arch_family = 0x131U;
     dev.caps.bar1_size = NV_RS_KMS_BAR1_IDENTITY_BYTES;
     reset_evs();
+    vram_alloc_calls = 0;
     mock_vram_off = 0x20000000ULL;
     mem = kms_alloc_memory(&dev, 65536ULL, 0, 0, 0);
     if (!mem || !mem->is_vidmem || mem->vram_offset != 0x20000000ULL || mem->bar1_phys != 0ULL ||
