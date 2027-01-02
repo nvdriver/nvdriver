@@ -61,7 +61,7 @@ if "AArch64" in header:
             break
 else:
     simd = re.search(
-        r"%(?:[xyz]mm\d+|mm\d|st(?:\(\d+\))?)\b|\bf(?:ld|st|add|sub|mul|div)\w*\s",
+        r"%(?:[xyz]mm\d+|mm\d|st(?:\(\d+\))?)\b|\tf(?:ld|st|add|sub|mul|div)\w*\b",
         disasm,
     )
     if simd:
