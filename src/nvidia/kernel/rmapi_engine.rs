@@ -4054,7 +4054,15 @@ impl LiveEngine {
     /// `PMC_BIT_HUB` for non-replayable / PRI MMU faults (`0x100e4c..0x100e60`) while
     /// legacy non-Volta architectures keep `PMC_BIT_PFIFO | PMC_BIT_PGRAPH`.
     #[inline]
-    const fn live_irq_mask(&self) -> u32 {
+    fn live_irq_mask(&self) -> u32 {
+        // SAFETY: reads a module parameter.
+        if !unsafe { nv_rs_live_pci_irq() } {
+            #[cfg(not(nv_rs_edu_guest))]
+            if crate::host_events::chip(self.arch_mode).is_some_and(crate::host_events::gp102_stall) {
+                return PMC_BIT_PGRAPH;
+            }
+            return 0;
+        }
         if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             GV100_LIVE_IRQ_MASK
         } else {
@@ -4340,8 +4348,7 @@ impl LiveEngine {
         #[cfg(not(nv_rs_edu_guest))]
         if self.active
             && !self.pci.is_null()
-            // SAFETY: reads a module parameter.
-            && !unsafe { nv_rs_live_pci_irq() }
+            && self.live_irq_mask() == 0
             && self.irq_handle.is_null()
             && let Some(chip) = crate::host_events::chip(self.arch_mode)
         {
@@ -4359,7 +4366,7 @@ impl LiveEngine {
             register_live_irq_handle(self.gpu_id, raw);
             return true;
         }
-        if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
+        if !self.active || self.pci.is_null() || self.live_irq_mask() == 0 {
             return true;
         }
         if !self.disarm_pgraph_irq_inner(false) {
@@ -4655,7 +4662,7 @@ impl LiveEngine {
         only_if_stuck: bool,
         batch: &mut FatalFaultBatch,
     ) -> bool {
-        if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
+        if !self.active || self.pci.is_null() || self.live_irq_mask() == 0 {
             return true;
         }
         if let Some(irq_ctx) = self.live_irq_ctx() {
@@ -23708,7 +23715,7 @@ mod tests {
     #[test]
     fn events_have_the_vector_alone_without_the_stall_service() {
         for (arch, nonstall) in PASCALS_WITH_EVENTS.into_iter().zip([0x1020, 0x1420]) {
-            let gpu = ColdOwner::new(arch, 3, false);
+            let gpu = ColdOwner::new(arch, 1, false);
             assert_eq!(gpu.enabled(), [0, nonstall]);
             gpu.irq.0.with(|m| m.reg_writes.clear());
             assert_eq!(gpu.interrupt(|_| {}), crate::irq::NONE);
@@ -23719,13 +23726,28 @@ mod tests {
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp102_stall_service_is_independent_of_live_pci_irq() {
+        for (parameter, nonstall) in [(2, 0), (3, 0x1420)] {
+            let gpu = ColdOwner::new(EngineArchMode::Pascal(ChipId::Gp102), parameter, false);
+            let enabled = [PMC_BIT_PGRAPH, nonstall];
+            assert_eq!(gpu.enabled(), enabled);
+            assert_eq!(gpu.interrupt(|p| p.pgraph = 0x10), WAKE_THREAD);
+            gpu.thread();
+            assert_eq!(gpu.irq.pfifo(|p| p.pgraph), 0);
+            assert_eq!(gpu.enabled(), enabled);
+            assert_eq!(gpu.posted(), [0; 3]);
+        }
+    }
+
     /// The other chips, and a parameter with bit 0 off, get only the callbacks of nvdriver.
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn chips_without_events_get_the_plain_bind() {
         use ChipId::{Gm107, Gp104, Gp106, Gp107, Gp108};
         let others = [Gp104, Gp106, Gp107, Gp108].map(|chip| (EngineArchMode::Pascal(chip), 3));
-        let off = PASCALS_WITH_EVENTS.map(|arch| (arch, 2));
+        let off = PASCALS_WITH_EVENTS.map(|arch| (arch, 0));
         for (arch, parameter) in others.into_iter().chain(off).chain([(EngineArchMode::Maxwell(Gm107), 3)]) {
             let gpu = ColdOwner::new(arch, parameter, true);
             assert_eq!((gpu.enabled(), crate::host_events::entries()), ([0x1100, 0], 0), "{arch:?}");

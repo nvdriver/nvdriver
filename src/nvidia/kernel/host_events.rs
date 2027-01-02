@@ -94,6 +94,12 @@ static GP100: Chip = Chip {
     gr_ack: 2,
     fifo: false,
 };
+/// GP102 bit 1 requests PGRAPH service independently of the non-stall events.
+pub(crate) fn gp102_stall(chip: &Chip) -> bool {
+    // SAFETY: reads a module parameter.
+    core::ptr::eq(chip, &GP102) && unsafe { nv_rs_gp102_events() } & 2 != 0
+}
+
 static GP102: Chip = Chip {
     // SAFETY: reads a module parameter.
     enabled: || unsafe { nv_rs_gp102_events() } & 1 != 0,
@@ -388,7 +394,7 @@ impl HostEvents {
         self.routing_error = error;
         self.gr_bit = routing.gr_bit;
         self.ce_bit = routing.ce_bit;
-        let mut m = routing.nonstall_mask();
+        let mut m = if self.chip.events_on() { routing.nonstall_mask() } else { 0 };
         if m != 0 && self.chip.fifo {
             m |= PMC_BIT_PFIFO;
         }
@@ -926,7 +932,10 @@ unsafe fn bind(
     inner_ctx: *mut c_void,
     inner_is_live_irq: bool,
 ) -> Option<i32> {
-    if !(chip.enabled)() || pci.is_null() || owner.is_null() {
+    if !chip.events_on() && !(inner.is_some() && gp102_stall(chip)) {
+        return None;
+    }
+    if pci.is_null() || owner.is_null() {
         return None;
     }
     let e = {

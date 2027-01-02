@@ -401,7 +401,7 @@ MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (defa
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
 static unsigned int gp102_events = 3;
 module_param(gp102_events, uint, 0444);
-MODULE_PARM_DESC(gp102_events, "GP102: bit 0 the engines' non-stall interrupts become the RM events libcuda waits on; bit 1 has no effect (default: 3)");
+MODULE_PARM_DESC(gp102_events, "GP102: bit 0 non-stall RM events, bit 1 PGRAPH stall service even with live_pci_irq=0 (default: 3)");
 unsigned int nv_rs_gp102_events(void) { return gp102_events; }
 static bool uvm_pma_window = false;
 module_param(uvm_pma_window, bool, 0444);
