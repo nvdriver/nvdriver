@@ -834,19 +834,16 @@ fn cold_post_mode_auto_admits_only_exact_p100_pcie_16gb() {
 }
 
 #[test]
-fn cold_post_mode_acr_pmu_reset_follows_board_admission() {
-    for device in [P100_DEVICE_ID, 0x15f9] {
-        assert!(!ColdPostMode::Off.resets_pmu_before_acr(device));
-        assert!(ColdPostMode::Force.resets_pmu_before_acr(device));
-        assert_eq!(
-            ColdPostMode::Auto.resets_pmu_before_acr(device),
-            device == P100_DEVICE_ID
-        );
+fn cold_post_mode_acr_pmu_reset_follows_post_history() {
+    for posted in [false, true] {
+        assert!(!ColdPostMode::Off.resets_pmu_before_acr(posted));
+        assert!(ColdPostMode::Force.resets_pmu_before_acr(posted));
+        assert_eq!(ColdPostMode::Auto.resets_pmu_before_acr(posted), posted);
     }
 }
 
 #[test]
-fn a_posted_open_that_failed_before_the_acr_upload_still_resets_on_retry_and_reload() {
+fn a_posted_open_that_failed_before_the_acr_upload_resets_on_retry_only() {
     let mut m = Model::cold();
     let mut latch = FakeLatch::default();
     assert!(matches!(
@@ -857,12 +854,12 @@ fn a_posted_open_that_failed_before_the_acr_upload_still_resets_on_retry_and_rel
     assert_eq!(run(&mut m, &mut latch), Ok(Outcome::Warm));
     assert!(m.writes.is_empty());
     assert_eq!(latch.attempted(), Some(true));
-    assert!(ColdPostMode::Auto.resets_pmu_before_acr(P100_DEVICE_ID));
+    assert!(ColdPostMode::Auto.resets_pmu_before_acr(latch.attempted() == Some(true)));
 
     let mut reloaded = FakeLatch::default();
     assert_eq!(run(&mut m, &mut reloaded), Ok(Outcome::Warm));
     assert_eq!(reloaded.attempted(), None);
-    assert!(ColdPostMode::Auto.resets_pmu_before_acr(P100_DEVICE_ID));
+    assert!(!ColdPostMode::Auto.resets_pmu_before_acr(reloaded.attempted() == Some(true)));
 }
 
 #[test]
