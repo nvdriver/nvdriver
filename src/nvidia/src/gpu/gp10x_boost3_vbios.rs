@@ -8,10 +8,13 @@
 //! - Thermal Policy v1.0 target temperature (`BIT 'P' +0x50`)
 //! - DCB 4.1 I2C / EXTDEV v4.0 + Power Sensors / ICCSENSE v2.0 INA3221 coordinates (`BIT 'P' +0x28`)
 //!
-//! Evidence classes:
+//! Evidence classes (paired with [`super::gp10x_boost3_governor`] under documented stock
+//! divergence `SD-3973` in `docs/STOCK_DIVERGENCES.md`, where host-side Boost 3.0 admission
+//! validates these VBIOS tables before enabling host-regulated power/thermal boost):
 //! - Open source:
-//!   - Linux v6.8 / v7.3 Nouveau (MIT): `nvkm/subdev/bios/{extdev,i2c,iccsense}.c`
-//!     (DCB 4.1 I2C port mapping, EXTDEV v4.0 INA3221 `0x4e`, ICCSENSE v2.0)
+//!   - Linux v6.8 / v7.3 Nouveau (MIT): `nvkm/subdev/bios/{dcb,extdev,i2c,iccsense}.c`
+//!     (DCB 4.1 header/signature `0x4edcbdcb`, I2C v4.1 port mapping, EXTDEV v4.0 INA3221
+//!     `0x4e`, ICCSENSE v2.0)
 //!   - `NVIDIA/open-gpu-doc` `BIOS-Information-Table.html`: BIT `P` v2 pointers
 //!     `+0x28` (Power Sensors), `+0x2c` (Power Policy), `+0x50` (Thermal Policy),
 //!     `+0x68` (Voltage Rail)
@@ -20,6 +23,8 @@
 //!   - `CLK_01` `dom[0]+0x24 = 0x000251c0` (+152,000 kHz GPC2CLK factory offset from BIT `P` +0x98)
 //!   - `PMGR_2A` / `PMGR_27` (L753760-L759629): INA3221 at port 2, 7-bit addr `0x40`,
 //!     3 channels at `0x0500` UFXP8.8 = 5.0 mOhm each.
+//! - Refusal ordering and structural bounds (strict fail-closed admission) belong to the
+//!   host-side `SD-3973` admission gate rather than reproducing stock PMU-side policy.
 
 use super::{
     gp107_voltage,
@@ -259,12 +264,7 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
             .ok_or(Boost3Refusal::Ina3221Vbios)?,
     );
     let dcb_tail = rom.get(dcb_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
-    if dcb_tail.len() < 0x16 || dcb_tail[0] != 0x41 || dcb_tail[1] < 0x16 {
-        return Err(Boost3Refusal::Ina3221Vbios);
-    }
-    let dcb = dcb_tail
-        .get(..usize::from(dcb_tail[1]))
-        .ok_or(Boost3Refusal::Ina3221Vbios)?;
+    let (dcb, _, _, _) = checked_dcb_table(dcb_tail, 0x41, 0x16, 4, Boost3Refusal::Ina3221Vbios)?;
     if le::get::u32(dcb, 6) != Some(DCB_SIGNATURE) {
         return Err(Boost3Refusal::Ina3221Vbios);
     }
@@ -299,7 +299,7 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
         }
         let ext_id = usize::from(entry[1]);
         if ext_id >= ext_cnt {
-            continue;
+            return Err(Boost3Refusal::Ina3221Vbios);
         }
         let ext_row = &ext_entries[ext_id * ext_esz..(ext_id + 1) * ext_esz];
         if ext_row[0] != EXTDEV_TYPE_INA3221 {
@@ -427,6 +427,8 @@ mod tests {
         rom[0x36..0x38].copy_from_slice(&0x0900u16.to_le_bytes());
         rom[0x0900] = 0x41;
         rom[0x0901] = 0x23;
+        rom[0x0902] = 1; // 1 DCB device entry
+        rom[0x0903] = 8; // 8-byte DCB 4.1 entry stride
         rom[0x0904..0x0906].copy_from_slice(&0x0940u16.to_le_bytes());
         rom[0x0906..0x090a].copy_from_slice(&DCB_SIGNATURE.to_le_bytes());
         rom[0x0912..0x0914].copy_from_slice(&0x0980u16.to_le_bytes());
@@ -626,6 +628,15 @@ mod tests {
             Boost3VbiosConfig::from_rom(&trunc_dcb, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::Ina3221Vbios)
         );
+        // DCB declaring an entry array extending past the ROM (count=0xff, esz=0xff) fails closed
+        // even when its header, signature, and I2C/EXTDEV subtable pointers remain intact.
+        let mut bad_dcb_extent = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        bad_dcb_extent[0x0902] = 0xff;
+        bad_dcb_extent[0x0903] = 0xff;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&bad_dcb_extent, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
+        );
 
         // Truncated EXTDEV table leaving referenced entry 0 intact but dropping declared trailing
         // entry 1 (ROM truncated to 0x0989 bytes) must fail closed.
@@ -705,6 +716,16 @@ mod tests {
             Boost3VbiosConfig::from_rom(&trunc_i2c, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::Ina3221Vbios)
         );
+
+        // Mixed-validity ICCSENSE: enabled entry 0 referencing out-of-range EXTDEV index fails
+        // closed instead of silently falling through to valid entry 1.
+        let mut mixed_icc = rom.clone();
+        mixed_icc[0x0408] = 1; // enable entry 0
+        mixed_icc[0x0409] = 9; // out-of-range EXTDEV id (>= ext_cnt == 2)
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&mixed_icc, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
+        );
     }
 
     #[test]
@@ -729,7 +750,31 @@ mod tests {
         let p40_na = Boost3VbiosConfig::from_rom(&rom_na, GP102_BOOT0, PCI_ID_TESLA_P40).unwrap();
         assert_eq!(p40_na.thermal_target_c, DEFAULT_THERMAL_TARGET_C);
 
-        // Case 3: Corrupt Thermal Policy header fails closed even on Tesla P40.
+        // Case 3: Structurally valid zero-entry-count Thermal Policy table with non-sentinel
+        // target_idx falls back on Tesla P40 and refuses on GTX 1080 Ti.
+        let mut rom_zero_cnt = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        rom_zero_cnt[0x0703] = 0; // cnt = 0, target_idx stays 0
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom_zero_cnt, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
+        let p40_zero =
+            Boost3VbiosConfig::from_rom(&rom_zero_cnt, GP102_BOOT0, PCI_ID_TESLA_P40).unwrap();
+        assert_eq!(p40_zero.thermal_target_c, DEFAULT_THERMAL_TARGET_C);
+
+        // Case 4: Nonempty Thermal Policy table with out-of-range target_idx refuses on both.
+        let mut rom_oob_idx = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        rom_oob_idx[0x0704] = 2; // target_idx 2 >= cnt 1
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom_oob_idx, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom_oob_idx, GP102_BOOT0, PCI_ID_TESLA_P40),
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
+
+        // Case 5: Corrupt Thermal Policy header fails closed even on Tesla P40.
         let mut rom_corrupt = make_synthetic_gp102_rom(0, 250_000, 84, 5);
         rom_corrupt[0x0700] = 0x20;
         assert_eq!(
