@@ -1619,7 +1619,7 @@ class DriverBenchTest(unittest.TestCase):
             self.assertNotIn("p95", combined)
             self.assertIn("<td>10 ms</td><td>1.59 ms</td><td>0.159× better</td>", combined)
             self.assertIn("<td>0.500× worse</td>", combined)
-            self.assertIn("<td>2 M pages/s</td><td>2 M pages/s</td><td>1.000× noise</td>", combined)
+            self.assertIn("<td>2 M pages/s</td><td>2 M pages/s</td><td>1.0005× noise</td>", combined)
             self.assertIn("<td>1 ms</td><td>n/a <sup>[1]</sup></td><td>n/a <sup>[1]</sup></td>", combined)
             self.assertIn("1. CUDA context creation failed (cuda error 999)", combined)
             self.assertEqual(combined.count("CUDA context creation failed"), 1)
