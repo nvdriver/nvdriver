@@ -154,6 +154,7 @@ struct nv_rs_kms_device {
         u32 core_channel_class;
         u32 window_channel_class;
         u32 cursor_channel_class;
+        u32 disp_class;
         u32 max_sors;
         u8 generic_page_kind;
         u8 page_kind_generation;
@@ -897,7 +898,181 @@ int main(void) {
 """
 
 
+# No device here is EVO.
+KMS_HW_COMMIT_HEAD_EVO_STUB = """
+static int kms_hw_commit_head_evo(struct nv_rs_kms_device *d,
+                                  const struct nv_rs_kms_head_commit *c) {
+    (void)d; (void)c; abort();
+}
+"""
+
+
+EVO_PREFIX = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+struct nv_rs_kms_memory {
+    u64 size;
+    u32 surface_layout, log2_gobs_per_block_y, pitch_in_blocks;
+    u8 block_linear, has_surface_params;
+};
+struct nv_rs_kms_device { struct { u8 sector_layout, page_kind_generation, generic_page_kind; } caps; };
+struct nv_rs_kms_head_commit {
+    struct nv_rs_kms_memory *primary_mem;
+    u64 fb_modifier;
+    u32 fb_width, fb_height, fb_pitch, fb_offset;
+};
+#include "nv_rs_surface_valid.h"
+"""
+
+# EVO HEAD_SET_STORAGE comes from the layout the framebuffer was validated with.
+EVO_STORAGE_MAIN = r"""
+int main(void)
+{
+    struct nv_rs_kms_device *dev = calloc(1, sizeof(*dev));
+    struct nv_rs_kms_memory mem = { 0 };
+    struct nv_rs_kms_head_commit c = { 0 };
+    struct nv_rs_surface_resolved surf;
+
+    assert(dev);
+    dev->caps.sector_layout = 1U;
+    dev->caps.generic_page_kind = 0xfeU;
+    c.primary_mem = &mem;
+    c.fb_width = 1920U;
+    c.fb_height = 1080U;
+    c.fb_pitch = 8192U;
+    c.fb_modifier = NV_RS_DRM_MOD_INVALID;
+    mem.size = 8192ULL * 1080ULL;
+
+    /* An imported surface: its own block height and pitch count, not the framebuffer's. */
+    mem.block_linear = 1U;
+    mem.has_surface_params = 1U;
+    mem.surface_layout = NV_RS_SURFACE_LAYOUT_BLOCK_LINEAR;
+    mem.log2_gobs_per_block_y = 2U;
+    mem.pitch_in_blocks = 120U;
+    assert(evo_resolve_surface(dev, &c, &surf));
+    assert(evo_head_storage(&surf) == ((120U << 8) | 2U));
+
+    /* Block-linear memory of this driver: 16 GOBs high. */
+    mem.has_surface_params = 0U;
+    assert(evo_resolve_surface(dev, &c, &surf));
+    assert(evo_head_storage(&surf) == ((128U << 8) | 4U));
+
+    /* A modifier decides on its own. */
+    c.fb_modifier = nv_rs_surface_encode_bl_mod(0U, 1U, 0U, 0xfeU, 3U);
+    assert(evo_resolve_surface(dev, &c, &surf));
+    assert(evo_head_storage(&surf) == ((128U << 8) | 3U));
+    c.fb_modifier = NV_RS_DRM_MOD_LINEAR;
+    assert(evo_resolve_surface(dev, &c, &surf));
+    assert(evo_head_storage(&surf) == (0x01000000U | (32U << 8)));
+
+    c.fb_pitch = 7680U + 64U; /* linear rows are 256-byte aligned */
+    assert(!evo_resolve_surface(dev, &c, &surf));
+    c.fb_pitch = 8192U;
+    mem.size--; /* the last row does not fit */
+    assert(!evo_resolve_surface(dev, &c, &surf));
+    free(dev);
+    return 0;
+}
+"""
+
+
+EVO_TMDS_PREFIX = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+#define NV_KMS_H_DISP_COMMON 1U
+#define NV0073_CMD_SPECIFIC_OR_GET_INFO 2U
+#define NVDISP_SOR_PROTO_SINGLE_TMDS_A 1U
+#define NVDISP_SOR_PROTO_SINGLE_TMDS_B 2U
+#define NVDISP_SOR_PROTO_DUAL_TMDS 5U
+enum { NV_RS_KMS_CONN_DP = 1, NV_RS_KMS_CONN_HDMI, NV_RS_KMS_CONN_DVI };
+struct nv_rs_kms_device { u32 h_client; struct { u32 core_channel_class; } caps; };
+static u32 or_info[3];
+static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 size)
+{
+    (void)client; (void)object; (void)cmd; (void)size;
+    memcpy((u8 *)params + 0x08, or_info, sizeof(or_info));
+    return 0;
+}
+"""
+
+EVO_TMDS_MAIN = r"""
+/* The protocol for `khz` on `core`, or 0 when the mode is refused. */
+static u32 link(u32 core, u32 conn, u32 board_proto, u32 khz)
+{
+    struct nv_rs_kms_device dev = { .h_client = 1, .caps = { core } };
+    u32 proto = 0, or_index = 0;
+
+    or_info[0] = 1; or_info[1] = 2; or_info[2] = board_proto;
+    assert(kms_query_evo_tmds_proto(&dev, 0x100, khz, &proto, &or_index) == 0 && or_index == 1);
+    return kms_evo_tmds_rate_ok(conn, proto, khz) ? proto : 0;
+}
+
+int main(void)
+{
+    /* A dual-link DVI output: Maxwell uses both links above 165 MHz, Pascal refuses the mode. */
+    assert(link(0x957dU, NV_RS_KMS_CONN_DVI, 5, 165000) == 1);
+    assert(link(0x957dU, NV_RS_KMS_CONN_DVI, 5, 268500) == 5);
+    assert(link(0x957dU, NV_RS_KMS_CONN_DVI, 5, 330000) == 5);
+    assert(link(0x957dU, NV_RS_KMS_CONN_DVI, 5, 330001) == 0);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DVI, 5, 165000) == 1);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DVI, 5, 165001) == 0);
+    /* One link: DVI and passive DisplayPort adapters end at 165 MHz, HDMI at 340 MHz. */
+    assert(link(0x987dU, NV_RS_KMS_CONN_DVI, 2, 165001) == 0);
+    assert(link(0x987dU, NV_RS_KMS_CONN_HDMI, 2, 340000) == 2);
+    assert(link(0x987dU, NV_RS_KMS_CONN_HDMI, 2, 340001) == 0);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DP, 1, 148500) == 1);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DP, 1, 165000) == 1);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DP, 1, 170000) == 0);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DP, 5, 170000) == 0);
+    assert(link(0x957dU, NV_RS_KMS_CONN_HDMI, 5, 340001) == 0);
+    return 0;
+}
+"""
+
+
 class TestModesetWinSurfaceValidation(unittest.TestCase):
+    def test_evo_tmds_link_limits(self) -> None:
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        compile_and_run_c(
+            self,
+            "test_evo_tmds",
+            "\n".join(
+                [
+                    EVO_TMDS_PREFIX,
+                    extract_function(source, "static int kms_query_evo_tmds_proto("),
+                    extract_function(source, "static bool kms_evo_tmds_rate_ok("),
+                    EVO_TMDS_MAIN,
+                ]
+            ),
+        )
+
+    def test_evo_storage_follows_the_resolved_layout(self) -> None:
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        compile_and_run_c(
+            self,
+            "test_evo_storage",
+            "\n".join(
+                [
+                    EVO_PREFIX,
+                    extract_function(source, "static bool evo_resolve_surface("),
+                    extract_function(source, "static u32 evo_head_storage("),
+                    EVO_STORAGE_MAIN,
+                ]
+            ),
+        )
+
     def test_compiled_window_surface_validation_all_generations(self) -> None:
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         defines = extract_block(
@@ -921,6 +1096,8 @@ class TestModesetWinSurfaceValidation(unittest.TestCase):
                 extract_function(source, "static u32 nvdisp_fourcc_to_hw_fmt("),
                 extract_function(source, "static int nvdisp_win_resolve_src_rect("),
                 extract_function(source, "static bool kms_audio_returns("),
+                extract_function(source, "static inline bool kms_is_evo("),
+                KMS_HW_COMMIT_HEAD_EVO_STUB,
                 extract_function(source, "static int kms_hw_commit_head("),
             ]
         )

@@ -12371,8 +12371,22 @@ pub(crate) unsafe fn legacy_pmu_i2c_carve_constraints(
             )
         };
         nv_rs_rmapi_node_unlock();
-        ok
+        // The display was set up before this session and is not in the node's facts.
+        ok && push_evo_vram_ranges(gpu_id, reserved_ranges)
     }
+}
+
+/// # Safety
+/// Caller holds the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn push_evo_vram_ranges(
+    gpu_id: u32,
+    reserved_ranges: &mut crate::kernel_vec::KernelVec<nv_rs_core::gpu::pmu_i2c::ReservedRange>,
+) -> bool {
+    // SAFETY: the caller's lock guards the display slots.
+    unsafe { crate::evo_display::vram_ranges(gpu_id) }
+        .into_iter()
+        .all(|range| reserved_ranges.push(range).is_some())
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -13697,6 +13711,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             );
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
+        let mut legacy_boot0 = 0u32;
+        let mut legacy_opt_display = 1u32;
+        let mut legacy_bar1_size = 0u64;
         let mut pascal_thermal_limits: Option<(i32, i32)> = None;
         let mut vbios = LegacyVbiosTables::default();
         let mut legacy_arch = u32::from(profile.arch) << 4;
@@ -13711,6 +13728,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
         };
         let mut inforom_seed = None;
         if let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id) {
+            legacy_boot0 = facts.boot0;
+            legacy_bar1_size = facts.bars.map_or(0, |b| b.bar1_size);
+            legacy_opt_display = facts
+                .display_fuse
+                .map_or_else(|| try_rd(0x21c04).unwrap_or(0), |d| d.fuse);
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
             }
@@ -13867,6 +13889,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_pdev_cookie,
             legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),
+        );
+        crate::modeset_ffi::configure_live_display(legacy_boot0, legacy_opt_display);
+        crate::evo_display::configure_pre_gsp_display(
+            gpu_id,
+            pci,
+            legacy_boot0,
+            legacy_opt_display,
+            total_vram,
+            legacy_bar1_size,
+            has_pascal_userd_bar1,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if has_pascal_userd_bar1 {
@@ -20949,6 +20981,16 @@ unsafe fn modeset_bar1_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64)
     }
     let facts = node.gpus.facts_mut(gpu_id)?;
     let (bar1, bar1_size) = facts.bars.map_or((0, 0), |b| (b.bar1, b.bar1_size));
+    // If Maxwell EVO runtime attempted a BAR1 identity bind for this GPU, publish only
+    // its confirmed mapped extent (capped at 256 MiB, or 0 if bind/invalidate failed)
+    // instead of the raw PCI BAR1 aperture size.
+    if let Some(evo_bytes) = unsafe { crate::evo_display::bar1_identity_window(gpu_id) } {
+        return if bar1 != 0 && evo_bytes != 0 {
+            Some((bar1, evo_bytes.min(bar1_size)))
+        } else {
+            Some((0, 0))
+        };
+    }
     let runtime = runtime_bar1_window(gpu_id, facts.boot0);
     Some(nv_rs_core::mmu::bar1_setup::resolve_modeset_bar1_window(
         bar1, bar1_size, runtime,
@@ -21060,6 +21102,9 @@ pub(crate) unsafe fn modeset_vram_alloc(
         } else {
             client_last
         };
+        // Pascal GOP takeover: keep display buffers above the GOP's live scanout surface, which
+        // stays on the GOP's console (`pascal_gop_fb_reserve`). Only on the GPU the GOP lit.
+        let heap_base = heap_base.max(crate::evo_display::pascal_gop_fb_reserve(gpu_id));
         if heap_base > region_last {
             return -12; // -ENOMEM
         }

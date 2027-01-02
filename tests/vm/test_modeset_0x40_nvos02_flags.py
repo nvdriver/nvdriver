@@ -10,9 +10,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .cc_helper import available_cc_cmds
+    from .cc_helper import NOT_EVO, available_cc_cmds
 else:
-    from cc_helper import available_cc_cmds
+    from cc_helper import NOT_EVO, available_cc_cmds
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODESET_SOURCE = REPO_ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
@@ -218,6 +218,8 @@ struct nv_rs_kms_mem_entry {
     bool bar1_put_queued;
     u32 quarantine_gpu_id;
     u32 quarantine_h_client;
+    bool quarantine_scanout;
+    u64 quarantine_dma_session_id;
 };
 static spinlock_t nv_rs_kms_disowned_lock;
 static spinlock_t nv_rs_kms_quarantined_lock;
@@ -232,10 +234,13 @@ static int kms_quarantine_work;
 static unsigned long jiffies = 0;
 #define HZ 250UL
 #define pr_err(...) do { } while (0)
+#define pr_info_once(...) do { } while (0)
 struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_open; bool rm_disp_ready; bool hw_channels_ready;
+    bool rm_open; bool rm_disp_ready; bool hw_channels_ready; bool has_physical_connectors;
+    bool evo_scanout_unconfirmed;
+    u64 dma_session_id;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
@@ -780,6 +785,7 @@ int run_tests(void) {
                         *compiler,
                         "-shared",
                         "-fPIC",
+                        *NOT_EVO,
                         "-Wall",
                         "-Wextra",
                         "-Werror",

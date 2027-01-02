@@ -14,6 +14,7 @@ if __package__:
         KMS_HDMI_COMMIT_NOOP_STUBS,
         KMS_HW_DETACH_HEAD_CORE_STUB,
         KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB,
+        NOT_EVO,
         cc_cmd,
         extract_block,
     )
@@ -24,6 +25,7 @@ else:
         KMS_HDMI_COMMIT_NOOP_STUBS,
         KMS_HW_DETACH_HEAD_CORE_STUB,
         KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB,
+        NOT_EVO,
         cc_cmd,
         extract_block,
     )
@@ -1932,6 +1934,7 @@ int c_test_main(void) {
 """
 
 DRM_CLOCK_TEST_HEADER = r"""
+#undef nv_rs_is_evo /* the real one: an EVO head needs its primary plane */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -1964,9 +1967,11 @@ struct drm_crtc_state {
     bool active;
     bool async_flip;
     bool needs_modeset;
+    u32 plane_mask;
     struct drm_display_mode adjusted_mode;
 };
 typedef struct drm_crtc_state nv_rs_drm_atomic_state_t;
+static u32 drm_plane_mask(const struct drm_plane *plane) { (void)plane; return 1U << 2; }
 
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_kms_mode_timings {
@@ -1977,6 +1982,7 @@ struct nv_rs_kms_mode_timings {
 };
 struct nv_rs_kms_gpu_caps {
     u8  display_present;
+    u32 disp_class;
     u32 core_channel_class;
 };
 struct nv_rs_kms_connector_info {
@@ -2028,6 +2034,7 @@ static void nv_rs_conn_get_route_info(struct nv_rs_drm_connector *nv_conn,
 struct nv_rs_drm_device {
     struct nv_rs_kms_gpu_caps caps;
     struct nv_rs_kms_device *kms_dev;
+    bool has_physical_connectors;
     u32 num_connectors;
     struct nv_rs_drm_connector connectors[2];
 };
@@ -2221,6 +2228,28 @@ int main(void) {
     st.needs_modeset = true;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
     assert(mock_validate_calls == 1U && mock_validate_last_fmt == 0x30335258U);
+
+    /* A lit EVO head keeps its primary plane: an atomic disable of the plane alone is refused
+     * with the -EINVAL that makes atomic_remove_fb() turn the CRTC off as well. */
+    mock_validate_rc = 0;
+    st.plane_mask = 1U << 3; /* the cursor only */
+    for (int modeset = 0; modeset < 2; modeset++) {
+        st.needs_modeset = modeset;
+        mock_nv_dev.caps.disp_class = 0x9870U;
+        mock_nv_dev.has_physical_connectors = true;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+        st.plane_mask |= 1U << 2;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        st.plane_mask &= ~(1U << 2);
+        st.active = false; /* DPMS off, or the CRTC goes off with it */
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        st.active = true;
+        mock_nv_dev.has_physical_connectors = false; /* a virtual head */
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        mock_nv_dev.has_physical_connectors = true;
+        mock_nv_dev.caps.disp_class = 0xc370U; /* window channels */
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    }
     return 0;
 }
 """
@@ -2471,7 +2500,8 @@ CLOSE_CHANNEL_FIELDS = r"""
 
 def close_device(source):
     signature = "static void kms_put_device_locked(struct nv_rs_kms_device *dev)\n{"
-    return extract_function(source, signature) + "\n" + extract_function(source, "static void kms_close_device(")
+    return "\n".join(extract_function(source, s) for s in (
+        "static void kms_free_device_mem_list(", signature, "static void kms_close_device("))
 
 
 def close_dependencies(source):
@@ -2690,7 +2720,7 @@ fn main() {{
             probe_obj = tmp_path / "probe.o"
             probe = tmp_path / "dp_dsc_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-fPIC", "-c", "-x", "c",
+                [*cc_cmd(), *NOT_EVO, "-std=c11", "-Wall", "-Werror", "-fPIC", "-c", "-x", "c",
                  f"-I{ROOT / 'kernel-open/nvidia-modeset'}", "-", "-o", probe_obj],
                 input=program,
                 text=True,
@@ -2715,7 +2745,8 @@ fn main() {{
         drm_source = DRM_SOURCE.read_text()
         timings_helper = extract_function(drm_source, "static void nv_rs_drm_mode_to_kms_timings(")
         pclk_helper = extract_function(drm_source, "static bool nv_rs_drm_pclk_exceeds_31bit_limit(")
-        atomic_check = (extract_function(drm_source, "static int nv_rs_crtc_atomic_check_kms(") + "\n\n" +
+        atomic_check = (extract_function(drm_source, "static bool nv_rs_is_evo(") + "\n\n" +
+                        extract_function(drm_source, "static int nv_rs_crtc_atomic_check_kms(") + "\n\n" +
                         extract_function(drm_source, "static int nv_rs_crtc_atomic_check("))
         mode_valid_typedef = extract_block(
             drm_source,
@@ -2739,7 +2770,7 @@ fn main() {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "drm_clock_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), *NOT_EVO, "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=program,
                 text=True,
                 check=True,
@@ -3052,7 +3083,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "disable_order_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), *NOT_EVO, "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -3142,6 +3173,7 @@ struct nv_rs_kms_retained_session {{
     u32 gpu_id;
     u64 dma_session_id;
     u32 h_client;
+    bool unquiesced_evo_client;
     u32 unquiesced_sink_mask;
     u32 unquiesced_fec_mask;
     u32 unquiesced_fec_ready_mask;
@@ -3195,6 +3227,7 @@ struct nv_rs_kms_device {{
     int fb_slot_ida;
     int scanout_bind_lock, commit_lock, retained_mem_lock, dp_aux_lock[32];
     struct list_head retained_mem_list;
+    bool evo_scanout_unconfirmed;
 }};
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)dev; (void)hs; (void)pre_modeset;
@@ -3440,7 +3473,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "close_quiesce_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), *NOT_EVO, "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -3512,7 +3545,7 @@ struct nv0073_specific_get_connector_data_params {{
 }};
 struct nv_rs_kms_connector_info {{
     u32 dpy_id, physical_index, sor_index, possible_heads, type;
-    u8 display_type, connected, internal;
+    u8 display_type, connected, internal, is_virtual;
     u32 physical_location, or_type, or_protocol, or_location;
     u32 ddc_partners;
 }};
@@ -3787,7 +3820,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "disconnect_gen_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), *NOT_EVO, "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -3911,6 +3944,7 @@ struct nv_rs_kms_retained_session {{
     u32 gpu_id;
     u64 dma_session_id;
     u32 h_client;
+    bool unquiesced_evo_client;
     u32 unquiesced_sink_mask;
     u32 unquiesced_fec_mask;
     u32 unquiesced_fec_ready_mask;
@@ -3962,6 +3996,7 @@ struct nv_rs_kms_device {{
     mutex_t scanout_bind_lock, commit_lock, dp_aux_lock[32];
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
+    bool evo_scanout_unconfirmed;
     struct list_head bar1_put_link;
     bool bar1_quiesced;
     struct list_head vblank_sem_list;
@@ -4554,7 +4589,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "open_close_sync_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), *NOT_EVO, "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -4594,7 +4629,7 @@ int main(void)
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), *NOT_EVO, "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -5703,7 +5738,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "commit_rebind_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", f"-I{MODESET_SOURCE.parent}", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), *NOT_EVO, "-std=c11", "-Wall", "-Werror", f"-I{MODESET_SOURCE.parent}", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -5795,6 +5830,7 @@ static struct mutex nv_rs_dp_sink_lock;
 #define GFP_KERNEL 0
 /* Production KAPI connector values from nv_rs_kms_abi.h (DP=1, HDMI=2, eDP=3). */
 #define NV_RS_KMS_CONN_DP    1U
+#define NV_RS_KMS_CONN_DVI   4U
 #define NV_RS_KMS_CONN_HDMI  2U
 #define NV_RS_KMS_CONN_EDP   3U
 #define msleep(ms) ((void)(ms))
@@ -6167,7 +6203,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "validate_mode_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c",
+                [*cc_cmd(), *NOT_EVO, "-std=c11", "-Wall", "-Werror", "-x", "c",
                  f"-I{ROOT / 'kernel-open/nvidia-modeset'}", "-", "-o", probe],
                 input=harness,
                 text=True,
@@ -7099,7 +7135,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "alloc_dev_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), *NOT_EVO, "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -7286,7 +7322,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             init_probe = Path(tmp) / "init_disp_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", init_probe],
+                [*cc_cmd(), *NOT_EVO, "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", init_probe],
                 input=init_disp_harness,
                 text=True,
                 check=True,
@@ -7556,7 +7592,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "perm_latch_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), *NOT_EVO, "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -8119,7 +8155,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "cursor_off_owner_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", f"-I{MODESET_SOURCE.parent}", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), *NOT_EVO, "-std=c11", "-Wall", "-Werror", f"-I{MODESET_SOURCE.parent}", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -8296,7 +8332,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "enable_vblank_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-D__KERNEL__", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
+                [*cc_cmd(), *NOT_EVO, "-std=c11", "-D__KERNEL__", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
                 input=harness,
                 text=True,
                 check=True,

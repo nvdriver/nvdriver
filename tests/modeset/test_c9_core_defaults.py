@@ -21,7 +21,7 @@ class C9CoreDefaults(unittest.TestCase):
     def test_no_crc_notifier_on_c9(self):
         crc_init = self.src.split("\nwin_crc_notifier:", 1)[1]
         guarded_crc = re.search(
-            r"(?m)^([ \t]+)if \(!nvdisp_core_is_c9_plus\(dev\)\) \{([\s\S]*?)^\1\}",
+            r"(?m)^([ \t]+)if \(!nvdisp_core_is_c9_plus\(dev\) && !kms_is_evo\(dev\)\) \{([\s\S]*?)^\1\}",
             crc_init,
         )
         self.assertIsNotNone(guarded_crc)

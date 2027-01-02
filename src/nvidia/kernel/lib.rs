@@ -30,6 +30,8 @@ mod gp104_video_fw;
 #[allow(dead_code)]
 mod dma;
 #[cfg(not(nv_rs_edu_guest))]
+mod evo_display;
+#[cfg(not(nv_rs_edu_guest))]
 mod gp100_devinit;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp100_events;

@@ -64,7 +64,11 @@ class ModesetCoreNotifierBindTests(unittest.TestCase):
         self.assertGreater(kickoff_pos, gate_pos)
 
         # kms_core_update_sync() relies on it: no notifier, no hw_channels_ready.
-        self.assertEqual(re.findall(r"core_init_ok = (\w+)", init_fn), ["false", "nvdisp_pb_wait_idle"])
+        # EVO (kms_is_evo) has no core notifier and never calls it.
+        self.assertRegex(init_fn, r"if \(kms_is_evo\(dev\)\) \{[^{}]*core_init_ok = true;\s*\}")
+        self.assertEqual(
+            re.findall(r"core_init_ok = (\w+)", init_fn), ["false", "true", "nvdisp_pb_wait_idle"]
+        )
         self.assertLess(init_fn.index("if (dev->notify_ready && dev->disp_bar0 &&"), not_c9_pos)
         self.assertEqual(re.findall(r"hw_channels_ready = (\w+);", source), ["core_init_ok", "false"])
 

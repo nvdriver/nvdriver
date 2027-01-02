@@ -22,6 +22,8 @@ MODESET_C = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 DRM_C = ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
 
 MODESET_FUNCS = (
+    "static inline bool kms_is_evo(",
+    "static inline bool kms_binds_head_ctxdma(",
     "static int kms_attach_sysmem_rm_handle(",
     "static struct nv_rs_kms_memory *kms_alloc_memory(",
     "static int kms_export_memory_fd(",
@@ -74,6 +76,7 @@ typedef u64 dma_addr_t;
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((int)(intptr_t)(p))
 #define kzalloc(sz, fl) calloc(1, (sz))
+#define pr_info_once(...) ((void)0)
 #define kvcalloc(n, sz, fl) calloc((n), (sz))
 
 #define atomic64_inc_return(p) (++*(p))
@@ -107,8 +110,9 @@ struct nv_rs_kms_mem_entry {
 };
 struct nv_rs_kms_device {
     u32 gpu_id, h_client;
-    bool rm_open, rm_disp_ready, hw_channels_ready, win_ready[NV_RS_KMS_MAX_HEADS];
-    struct { u64 bar1_phys; u32 generic_page_kind, window_channel_class; void *os_device_ptr; } caps;
+    bool rm_open, rm_disp_ready, hw_channels_ready, has_physical_connectors;
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
+    struct { u64 bar1_phys; u32 generic_page_kind, window_channel_class, core_channel_class, disp_class; void *os_device_ptr; } caps;
     int mem_list; u64 bar1_revoke_epoch; struct ida fb_slot_ida; bool bar1_quiesced;
 };
 struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; struct pci_dev *pdev; };

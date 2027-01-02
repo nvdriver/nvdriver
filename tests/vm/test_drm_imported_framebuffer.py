@@ -6,9 +6,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .cc_helper import cc_cmd, extract_block, run_probe
+    from .cc_helper import NOT_EVO, cc_cmd, extract_block, run_probe
 else:
-    from cc_helper import cc_cmd, extract_block, run_probe
+    from cc_helper import NOT_EVO, cc_cmd, extract_block, run_probe
 
 
 DRIVER = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
@@ -481,7 +481,7 @@ class ImportedFramebufferTest(unittest.TestCase):
                      extract_block(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
-            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror",
+            subprocess.run([*cc_cmd(), *NOT_EVO, "-std=gnu11", "-Wall", "-Werror",
                             f"-I{MODESET_INCLUDE}", f"-I{VM_TEST_INCLUDE}",
                             "-x", "c", "-", "-o", str(probe)],
                            input="\n".join([MOCK, *callbacks, CASES]), text=True, check=True)

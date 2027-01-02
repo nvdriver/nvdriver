@@ -595,6 +595,10 @@ MOCK_HEADERS: dict[str, str] = {
         #define DRM_MODE_ENCODER_DAC           1
         #define DRM_MODE_ENCODER_TMDS          2
         #define DRM_CONNECTOR_POLL_HPD         1
+        #define DRM_CONNECTOR_POLL_CONNECT     2
+        #define DRM_CONNECTOR_POLL_DISCONNECT  4
+        #define DRM_MODE_TYPE_PREFERRED        (1u << 3)
+        #define DRM_MODE_TYPE_DRIVER           (1u << 6)
         #define DRM_PLANE_COMMIT_ACTIVE_ONLY   1
         #define DRM_MODE_FLAG_NHSYNC (1u << 1)
         #define DRM_MODE_FLAG_NVSYNC (1u << 3)
@@ -640,6 +644,7 @@ MOCK_HEADERS: dict[str, str] = {
             u16 hdisplay, hsync_start, hsync_end, htotal;
             u16 vdisplay, vsync_start, vsync_end, vtotal;
             u32 flags;
+            u8 type;
         };
 
         struct drm_format_info {
@@ -723,7 +728,8 @@ MOCK_HEADERS: dict[str, str] = {
         struct drm_modeset_lock { int locked; };
         struct drm_modeset_acquire_ctx { int dummy; };
         struct drm_crtc_commit { struct completion hw_done; };
-        struct drm_pending_vblank_event { int id; };
+        struct drm_pending_event { struct dma_fence *fence; };
+        struct drm_pending_vblank_event { struct drm_pending_event base; int id; };
         struct drm_crtc_state {
             struct drm_crtc *crtc;
             bool enable;
@@ -769,6 +775,7 @@ MOCK_HEADERS: dict[str, str] = {
             struct list_head head;
         };
         static inline u32 drm_crtc_mask(const struct drm_crtc *c) { return 1U << c->index; }
+        static inline u32 drm_plane_mask(const struct drm_plane *plane) { (void)plane; return 1U; }
         static inline bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *s) {
             return s->mode_changed || s->active_changed || s->connectors_changed;
         }
@@ -896,6 +903,7 @@ MOCK_HEADERS: dict[str, str] = {
             int prefer_shadow;
             bool async_page_flip;
             bool allow_fb_modifiers;
+            bool poll_enabled;
             const struct drm_mode_config_funcs *funcs;
             const struct drm_mode_config_helper_funcs *helper_private;
             struct list_head plane_list;
@@ -1381,6 +1389,11 @@ MOCK_HEADERS: dict[str, str] = {
         int drm_framebuffer_init(struct drm_device *dev, struct drm_framebuffer *fb,
                                  const struct drm_framebuffer_funcs *funcs);
         void drm_framebuffer_cleanup(struct drm_framebuffer *fb);
+        void drm_framebuffer_get(struct drm_framebuffer *fb);
+        void drm_framebuffer_put(struct drm_framebuffer *fb);
+        struct drm_display_mode *drm_mode_create(struct drm_device *dev);
+        void drm_mode_set_name(struct drm_display_mode *mode);
+        void drm_mode_probed_add(struct drm_connector *connector, struct drm_display_mode *mode);
 
         int drm_atomic_helper_check(struct drm_device *dev, struct drm_atomic_state *state);
         int drm_atomic_helper_commit(struct drm_device *dev, struct drm_atomic_state *state, bool nonblock);
@@ -2447,6 +2460,14 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return 0;
     }
     void drm_framebuffer_cleanup(struct drm_framebuffer *fb) { (void)fb; }
+    /* Only EVO flip recovery and a GOP-lit output's fixed mode use these; no device here has either. */
+    void drm_framebuffer_get(struct drm_framebuffer *fb) { (void)fb; abort(); }
+    void drm_framebuffer_put(struct drm_framebuffer *fb) { (void)fb; abort(); }
+    struct drm_display_mode *drm_mode_create(struct drm_device *dev) { (void)dev; abort(); }
+    void drm_mode_set_name(struct drm_display_mode *mode) { (void)mode; abort(); }
+    void drm_mode_probed_add(struct drm_connector *connector, struct drm_display_mode *mode) {
+        (void)connector; (void)mode; abort();
+    }
 
     int drm_atomic_helper_check(struct drm_device *dev, struct drm_atomic_state *state) {
         (void)dev; (void)state; return 0;

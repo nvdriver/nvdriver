@@ -6,9 +6,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .cc_helper import cc_cmd, run_probe
+    from .cc_helper import NOT_EVO, cc_cmd, run_probe
 else:
-    from cc_helper import cc_cmd, run_probe
+    from cc_helper import NOT_EVO, cc_cmd, run_probe
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
@@ -86,7 +86,7 @@ class ConnectorReprobeTests(unittest.TestCase):
         callback = source[start:source.index("\n}", wrapper) + 2]
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
-            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
+            subprocess.run([*cc_cmd(), *NOT_EVO, "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
                            input="\n".join((MOCK, callback, CASES)), text=True, check=True)
             run_probe(probe, "drm_connector_reprobe", cwd=tmp)
 

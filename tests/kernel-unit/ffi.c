@@ -2099,6 +2099,7 @@ int nv_rs_irq_close_lost(void *irq)
     return fixture_gp102_irq_close_rc;
 }
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_get, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_map, void *, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
 /* A failing BAR1 window read (`fixture_bar1_read_fails`): `nv_rs_pci_bar1_wc_read64` returns the code while set. */

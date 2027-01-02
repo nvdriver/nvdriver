@@ -456,6 +456,12 @@ struct nv_rs_drm_file_priv {
 struct nv_rs_drm_crtc {
 	struct drm_crtc base;
 	u32 head;
+	struct drm_pending_vblank_event *pending_event;
+	struct drm_framebuffer *recovery_fb;
+	struct nv_rs_kms_head_commit recovery_commit;
+	bool recovery_active;
+	u32 recovery_attempts;
+	struct delayed_work recovery_work;
 	struct mutex cursor_lock;
 	u32 hw_cursor_fb_id;
 };
@@ -520,6 +526,7 @@ struct nv_rs_drm_device {
 	u32 num_heads;
 	u32 num_connectors;
 	bool mode_config_inited;
+	bool has_physical_connectors;
 	bool is_placeholder;
 	bool removing;
 	/* GEM objects of this device (nv_rs_gem_track), so the GPU's removal can take each off its KMS memory. */
@@ -675,6 +682,23 @@ static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev)
 	return (struct nv_rs_drm_device *)dev->dev_private;
 }
 
+/* A display core older than Volta (EVO): no window channels */
+static bool nv_rs_is_evo(const struct nv_rs_drm_device *nv_dev)
+{
+	return nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
+}
+
+/* Stops the connector poll worker and waits for a running pass to finish, so no
+ * output_poll_execute() -> .detect() runs once teardown has started.  Needed before
+ * drm_dev_unplug()/drm_atomic_helper_shutdown() and before dev_private is cleared:
+ * on a guest reboot the poll worker hit nv_rs_conn_detect() with dev_private already
+ * NULL (NULL dereference at nv_rs_conn_detect+0x29 from output_poll_execute). */
+static void nv_rs_drm_stop_polling(struct drm_device *dev)
+{
+	if (dev && dev->mode_config.poll_enabled)
+		drm_kms_helper_poll_disable(dev);
+}
+
 static inline struct nv_rs_gem_object *to_nv_gem(struct drm_gem_object *obj)
 {
 	return container_of(obj, struct nv_rs_gem_object, base);
@@ -785,6 +809,16 @@ static const u32 nv_rs_primary_formats[] = {
 #ifdef DRM_FORMAT_XBGR16161616F
 	DRM_FORMAT_XBGR16161616F,
 #endif
+	DRM_FORMAT_RGB565,
+};
+
+static const u32 nv_rs_evo_primary_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_ABGR8888,
+	DRM_FORMAT_ABGR2101010,
+	DRM_FORMAT_XBGR2101010,
 	DRM_FORMAT_RGB565,
 };
 
@@ -5997,6 +6031,37 @@ static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 #endif
 #endif
 
+/* Physical EVO (pre-C370) primary plane: what the 987D base channel can scan out. nv_rs_plane_atomic_check() checks
+ * the pitch. */
+static int nv_rs_evo_primary_atomic_check(struct drm_plane *plane,
+					  struct drm_plane_state *new_state)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
+
+	if (nv_dev->has_physical_connectors && nv_rs_is_evo(nv_dev)) {
+		struct nv_rs_gem_object *nv_gem = to_nv_fb(new_state->fb)->nv_gem;
+		struct nv_rs_kms_device *kms;
+		bool has_ctxdma;
+		int idx;
+
+		/* Physical EVO primary scanout requires a KMS memory object with a bound
+		 * ContextDMA and 256-byte-aligned offset (`fb_offset >> 8` hardware field). */
+		if (!nv_gem || nv_gem->kind == NV_RS_GEM_DMABUF)
+			return -EINVAL;
+		/* A commit can get here after the GPU's removal let go of the modeset locks. */
+		kms = nv_rs_kms_enter(nv_dev, &idx);
+		has_ctxdma = kms && nv_gem->kms_mem && nv_gem->kms_mem->rm_ctxdma_handle != 0U;
+		nv_rs_kms_exit(idx);
+		if (!has_ctxdma)
+			return -EINVAL;
+		if ((new_state->fb->offsets[0] & 0xffU) != 0U)
+			return -EINVAL;
+		if (new_state->src_x != 0U || new_state->src_y != 0U)
+			return -EINVAL;
+	}
+	return 0;
+}
+
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 				    nv_rs_drm_atomic_state_t *state)
 {
@@ -6010,6 +6075,12 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
+	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
+		int rc = nv_rs_evo_primary_atomic_check(plane, new_state);
+
+		if (rc)
+			return rc;
+	}
 	/* Stock refuses every sysmem fb here (pSurface NULL). Ours that got a ContextDma when it was allocated passes
 	 * (stock divergence SD-1964d). */
 	nv_gem = to_nv_fb(new_state->fb)->nv_gem;
@@ -6374,6 +6445,11 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
 						       crtc_state->adjusted_mode.clock))
 			return -EINVAL;
+		/* EVO has no commit for a lit head without its primary surface. On -EINVAL
+		 * atomic_remove_fb() turns the CRTC off together with the plane. */
+		if (nv_dev->has_physical_connectors && nv_rs_is_evo(nv_dev) && crtc->primary &&
+		    !(crtc_state->plane_mask & drm_plane_mask(crtc->primary)))
+			return -EINVAL;
 		if (crtc_state->async_flip) {
 			struct drm_plane_state *aps = crtc->primary ?
 				drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
@@ -6456,6 +6532,115 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 	return 0;
 }
 
+#define NV_RS_EVO_RECOVERY_MAX_ATTEMPTS 8U
+
+static void nv_rs_crtc_finish_recovery_locked(struct nv_rs_drm_crtc *nv_crtc,
+					      struct drm_framebuffer **out_fb,
+					      struct drm_pending_vblank_event **out_ev)
+{
+	nv_crtc->recovery_active = false;
+	nv_crtc->recovery_attempts = 0U;
+	*out_fb = nv_crtc->recovery_fb;
+	nv_crtc->recovery_fb = NULL;
+	*out_ev = nv_crtc->pending_event;
+	nv_crtc->pending_event = NULL;
+}
+
+static void nv_rs_crtc_complete_failed_event_locked(
+	struct drm_crtc *crtc,
+	struct drm_pending_vblank_event *ev,
+	int err)
+{
+	if (!ev)
+		return;
+	if (ev->base.fence)
+		dma_fence_set_error(ev->base.fence, err ? err : -EIO);
+	drm_crtc_send_vblank_event(crtc, ev);
+}
+
+static void nv_rs_crtc_recovery_work(struct work_struct *work)
+{
+	struct nv_rs_drm_crtc *nv_crtc =
+		container_of(work, struct nv_rs_drm_crtc, recovery_work.work);
+	struct drm_crtc *crtc = &nv_crtc->base;
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+	struct nv_rs_kms_head_commit commit;
+	struct drm_framebuffer *held_fb;
+	struct drm_framebuffer *drop_fb = NULL;
+	struct drm_pending_vblank_event *ev = NULL;
+	struct nv_rs_kms_device *kms;
+	unsigned long flags;
+	bool exhausted = false;
+	u32 attempt;
+	int rc, idx;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (!nv_crtc->recovery_active) {
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		return;
+	}
+	commit = nv_crtc->recovery_commit;
+	held_fb = nv_crtc->recovery_fb;
+	if (held_fb)
+		drm_framebuffer_get(held_fb);
+	attempt = ++nv_crtc->recovery_attempts;
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+
+	/* No framebuffer reference is dropped inside the section: freeing its GEM object may wait
+	 * for the GPU's removal, which waits for the section. */
+	kms = nv_rs_kms_enter(nv_dev, &idx);
+	rc = kms ? nv_kms.commit_head(kms, &commit) : -ENODEV;
+	nv_rs_kms_exit(idx);
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (!nv_crtc->recovery_active) {
+		/* canceled meanwhile: the canceler completes the event */
+	} else if (rc == 0) {
+		nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
+		if (ev && drm_crtc_vblank_get(crtc) == 0)
+			drm_crtc_arm_vblank_event(crtc, ev);
+		else if (ev)
+			drm_crtc_send_vblank_event(crtc, ev);
+	} else if (rc != -ENODEV && attempt < NV_RS_EVO_RECOVERY_MAX_ATTEMPTS && !nv_dev->removing) {
+		schedule_delayed_work(&nv_crtc->recovery_work, msecs_to_jiffies(16));
+	} else {
+		nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
+		nv_rs_crtc_complete_failed_event_locked(crtc, ev, rc);
+		exhausted = true;
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	if (held_fb)
+		drm_framebuffer_put(held_fb);
+	if (drop_fb)
+		drm_framebuffer_put(drop_fb);
+	if (exhausted)
+		pr_warn_ratelimited("nvidia_rs_drm: head %u EVO flip recovery failed after %u attempts (%d)\n",
+				    nv_crtc->head, attempt, rc);
+}
+
+/* Ends a flip recovery and completes the event it held. Called outside a section (nv_rs_kms_enter): it waits for the
+ * work and may drop the last reference of its framebuffer. */
+static void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *nv_crtc)
+{
+	struct drm_crtc *crtc = &nv_crtc->base;
+	struct drm_framebuffer *drop_fb = NULL;
+	struct drm_pending_vblank_event *ev = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	nv_crtc->recovery_active = false;
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+
+	cancel_delayed_work_sync(&nv_crtc->recovery_work);
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
+	nv_rs_crtc_complete_failed_event_locked(crtc, ev, -ECANCELED);
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	if (drop_fb)
+		drm_framebuffer_put(drop_fb);
+}
+
 /* nv_rs_crtc_atomic_check_kms() inside a section (nv_rs_kms_enter), which the GPU's removal waits for */
 static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 				   nv_rs_drm_atomic_state_t *state)
@@ -6521,6 +6706,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 {
 	int idx;
 
+	nv_rs_crtc_cancel_recovery(to_nv_crtc(crtc));
 	nv_rs_crtc_atomic_disable_kms(crtc, state, nv_rs_kms_enter(to_nv_drm_dev(crtc->dev), &idx));
 	nv_rs_kms_exit(idx);
 }
@@ -6736,8 +6922,8 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct nv_rs_kms_head_commit commit;
 	unsigned long flags;
-
 	int commit_rc = 0;
+	bool is_phys_evo = nv_dev->has_physical_connectors && nv_rs_is_evo(nv_dev);
 
 	if (kms && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
@@ -6867,7 +7053,24 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
-	if (crtc_state && crtc_state->event) {
+	/* nv_rs_crtc_atomic_flush() ended any earlier recovery, so no event or framebuffer is held here.
+	 * The recovery holds the new framebuffer, because it commits that one again. The old one, which
+	 * the head may still scan out, is held by the KMS side (kms_evo_hold_scanout). */
+	if (is_phys_evo && commit_rc != 0) {
+		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
+
+		if (ps && ps->fb)
+			drm_framebuffer_get(ps->fb);
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		nv_crtc->pending_event = crtc_state->event;
+		crtc_state->event = NULL;
+		nv_crtc->recovery_commit = commit;
+		nv_crtc->recovery_fb = ps ? ps->fb : NULL;
+		nv_crtc->recovery_active = true;
+		nv_crtc->recovery_attempts = 0U;
+		schedule_delayed_work(&nv_crtc->recovery_work, msecs_to_jiffies(16));
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	} else if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		if (crtc_state->async_flip && commit_rc == 0)
 			drm_crtc_send_vblank_event(crtc, crtc_state->event);
@@ -6886,6 +7089,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 {
 	int idx;
 
+	nv_rs_crtc_cancel_recovery(to_nv_crtc(crtc));
 	nv_rs_crtc_atomic_flush_kms(crtc, state, nv_rs_kms_enter(to_nv_drm_dev(crtc->dev), &idx));
 	nv_rs_kms_exit(idx);
 }
@@ -6998,8 +7202,32 @@ static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 	u8 *edid_buf;
 	u32 edid_len = 0;
 	int count = 0;
+	struct nv_rs_kms_mode_timings fixed;
 
 	nv_rs_conn_get_route_info(nv_conn, true, &route_info);
+	/* A DP output a Pascal GOP lit: only the GOP's own mode (kms_gop_fixed_mode). */
+	if (kms && nv_kms.get_fixed_mode &&
+	    nv_kms.get_fixed_mode(kms, route_info.dpy_id, &fixed) == 0) {
+		struct drm_display_mode *mode = drm_mode_create(connector->dev);
+
+		if (!mode)
+			return 0;
+		mode->clock = fixed.pixel_clock_khz;
+		mode->hdisplay = fixed.hdisplay;
+		mode->hsync_start = fixed.hsync_start;
+		mode->hsync_end = fixed.hsync_end;
+		mode->htotal = fixed.htotal;
+		mode->vdisplay = fixed.vdisplay;
+		mode->vsync_start = fixed.vsync_start;
+		mode->vsync_end = fixed.vsync_end;
+		mode->vtotal = fixed.vtotal;
+		mode->flags = fixed.flags;
+		mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
+		return 1;
+	}
+
 	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
 	if (edid_buf && kms &&
 	    nv_kms.get_edid(kms, route_info.dpy_id,
@@ -7119,10 +7347,12 @@ static enum drm_connector_status nv_rs_conn_detect_kms(struct drm_connector *con
 						       struct nv_rs_kms_device *kms)
 {
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
 	unsigned long flags;
 	bool connected;
 
-	if (force && kms) {
+	/* EVO has no hotplug interrupt here: its connectors are polled, unforced. */
+	if ((force || nv_rs_is_evo(nv_dev)) && kms) {
 		struct nv_rs_kms_connector_info *conns;
 		u32 count = 0, i;
 		u32 primary_dpy = nv_conn->primary_dpy_id;
@@ -7309,6 +7539,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	struct drm_device *dev = nv_dev->dev;
 	struct nv_rs_kms_connector_info *conns;
 	u32 i, conn_count = 0, order, boot, dpy, sides;
+	bool is_evo;
 	int ret;
 
 	drm_mode_config_init(dev);
@@ -7335,60 +7566,6 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	if (nv_dev->num_heads == 0 || nv_dev->num_heads > NV_RS_KMS_MAX_HEADS)
 		nv_dev->num_heads = 1;
 
-	/* The atomic helpers flush CRTCs in DRM index order. Register the
-	 * firmware head first, keeping the hardware arrays indexed by head. */
-	nv_rs_kms_boot_route(nv_dev->kms_dev, &boot, &dpy, &sides);
-	if (boot >= nv_dev->num_heads)
-		boot = 0;
-	for (order = 0; order < nv_dev->num_heads; order++) {
-		u32 crtc_mask = BIT(order);
-
-		i = !order ? boot : (order <= boot ? order - 1U : order);
-
-		ret = drm_universal_plane_init(dev, &nv_dev->primary_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_primary_formats,
-					       ARRAY_SIZE(nv_rs_primary_formats),
-					       nv_dev->modifiers,
-					       DRM_PLANE_TYPE_PRIMARY, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_plane_helper_add(&nv_dev->primary_planes[i],
-				     &nv_rs_plane_helper_funcs);
-#ifdef DRM_MODE_BLEND_PREMULTI
-		drm_plane_create_blend_mode_property(&nv_dev->primary_planes[i],
-						     BIT(DRM_MODE_BLEND_PREMULTI));
-#endif
-
-		ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_cursor_formats,
-					       ARRAY_SIZE(nv_rs_cursor_formats),
-					       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_plane_helper_add(&nv_dev->cursor_planes[i],
-				     &nv_rs_cursor_plane_helper_funcs);
-#ifdef DRM_MODE_BLEND_PREMULTI
-		drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
-						     BIT(DRM_MODE_BLEND_PREMULTI));
-#endif
-
-		nv_dev->crtcs[i].head = i;
-		mutex_init(&nv_dev->crtcs[i].cursor_lock);
-		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
-						&nv_dev->primary_planes[i],
-						&nv_dev->cursor_planes[i],
-						&nv_rs_crtc_funcs, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
-	}
-
-	ret = drm_vblank_init(dev, nv_dev->num_heads);
-	if (ret)
-		goto err_cleanup;
-
 	conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
 	if (!conns) {
 		ret = -ENOMEM;
@@ -7412,6 +7589,84 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	}
 	if (conn_count > NV_RS_KMS_MAX_CONNECTORS)
 		conn_count = NV_RS_KMS_MAX_CONNECTORS;
+
+	is_evo = nv_rs_is_evo(nv_dev);
+	nv_dev->has_physical_connectors = false;
+	for (i = 0; i < conn_count; i++)
+		if (!conns[i].is_virtual)
+			nv_dev->has_physical_connectors = true;
+
+	/* The atomic helpers flush CRTCs in DRM index order. Register the
+	 * firmware head first, keeping the hardware arrays indexed by head. */
+	nv_rs_kms_boot_route(nv_dev->kms_dev, &boot, &dpy, &sides);
+	if (boot >= nv_dev->num_heads)
+		boot = 0;
+	for (order = 0; order < nv_dev->num_heads; order++) {
+		struct drm_plane *cursor_plane = NULL;
+		u32 crtc_mask = BIT(order);
+
+		i = !order ? boot : (order <= boot ? order - 1U : order);
+
+		ret = drm_universal_plane_init(dev, &nv_dev->primary_planes[i],
+					       crtc_mask, &nv_rs_plane_funcs,
+					       is_evo ? nv_rs_evo_primary_formats
+						      : nv_rs_primary_formats,
+					       is_evo ? ARRAY_SIZE(nv_rs_evo_primary_formats)
+						      : ARRAY_SIZE(nv_rs_primary_formats),
+					       nv_dev->modifiers,
+					       DRM_PLANE_TYPE_PRIMARY, NULL);
+		if (ret) {
+			kfree(conns);
+			goto err_cleanup;
+		}
+		drm_plane_helper_add(&nv_dev->primary_planes[i],
+				     &nv_rs_plane_helper_funcs);
+#ifdef DRM_MODE_BLEND_PREMULTI
+		drm_plane_create_blend_mode_property(&nv_dev->primary_planes[i],
+						     BIT(DRM_MODE_BLEND_PREMULTI));
+#endif
+
+		/* No hardware cursor plane on physical EVO until its cursor is programmed:
+		 * compositors then draw the cursor themselves. */
+		if (!is_evo || !nv_dev->has_physical_connectors) {
+			ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
+						       crtc_mask, &nv_rs_plane_funcs,
+						       nv_rs_cursor_formats,
+						       ARRAY_SIZE(nv_rs_cursor_formats),
+						       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
+			if (ret) {
+				kfree(conns);
+				goto err_cleanup;
+			}
+			drm_plane_helper_add(&nv_dev->cursor_planes[i],
+					     &nv_rs_cursor_plane_helper_funcs);
+#ifdef DRM_MODE_BLEND_PREMULTI
+			drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
+							     BIT(DRM_MODE_BLEND_PREMULTI));
+#endif
+			cursor_plane = &nv_dev->cursor_planes[i];
+		}
+
+		nv_dev->crtcs[i].head = i;
+		mutex_init(&nv_dev->crtcs[i].cursor_lock);
+		INIT_DELAYED_WORK(&nv_dev->crtcs[i].recovery_work,
+				  nv_rs_crtc_recovery_work);
+		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
+						&nv_dev->primary_planes[i],
+						cursor_plane,
+						&nv_rs_crtc_funcs, NULL);
+		if (ret) {
+			kfree(conns);
+			goto err_cleanup;
+		}
+		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
+	}
+
+	ret = drm_vblank_init(dev, nv_dev->num_heads);
+	if (ret) {
+		kfree(conns);
+		goto err_cleanup;
+	}
 
 	{
 		bool consumed[NV_RS_KMS_MAX_CONNECTORS] = {};
@@ -7482,7 +7737,9 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 				goto err_cleanup;
 			}
 			drm_connector_helper_add(&nv_conn->base, &nv_rs_conn_helper_funcs);
-			nv_conn->base.polled = DRM_CONNECTOR_POLL_HPD;
+			nv_conn->base.polled = is_evo ? (DRM_CONNECTOR_POLL_CONNECT |
+							 DRM_CONNECTOR_POLL_DISCONNECT)
+						      : DRM_CONNECTOR_POLL_HPD;
 			nv_conn->base.status = active->connected
 						       ? connector_status_connected
 						       : connector_status_disconnected;
@@ -7632,9 +7889,17 @@ static void nv_rs_drm_release(struct drm_device *dev)
 	if (!nv_dev)
 		return;
 	nv_rs_drm_clear_master(nv_dev);
+	/* Stop the poll worker and the recovery work while dev_private is still valid;
+	 * only then clear it. */
+	if (nv_dev->mode_config_inited) {
+		u32 i;
+
+		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++)
+			nv_rs_crtc_cancel_recovery(&nv_dev->crtcs[i]);
+		drm_kms_helper_poll_fini(dev);
+	}
 	dev->dev_private = NULL;
 	if (nv_dev->mode_config_inited) {
-		drm_kms_helper_poll_fini(dev);
 		drm_mode_config_cleanup(dev);
 		nv_dev->mode_config_inited = false;
 	}
@@ -7779,6 +8044,7 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
 	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
 	if (dev) {
+		nv_rs_drm_stop_polling(dev);
 		drm_dev_unplug(dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
@@ -7971,6 +8237,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		return;
 	nv_rs_drm_clear_master(nv_dev);
 	if (nv_dev->dev) {
+		nv_rs_drm_stop_polling(nv_dev->dev);
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
@@ -8244,6 +8511,7 @@ static void __exit nv_rs_drm_exit(void)
 		}
 		mutex_unlock(&nv_rs_drm_list_lock);
 		for (i = 0; i < n; i++) {
+			nv_rs_drm_stop_polling(devs[i]);
 			drm_atomic_helper_shutdown(devs[i]);
 			drm_dev_put(devs[i]);
 		}

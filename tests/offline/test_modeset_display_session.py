@@ -314,6 +314,7 @@ class ModesetDisplaySessionTests(unittest.TestCase):
                     "nvdisp_pio_ch_alloc_params",
                 )
             ),
+            extract(source, "static inline bool kms_is_evo(", "}"),
             MOCKS,
             extract(source, "static void kms_push_notifier_addr_c9(", "}"),
             extract(source, "static u32 kms_register_sysmem_ctxdma(", "}"),

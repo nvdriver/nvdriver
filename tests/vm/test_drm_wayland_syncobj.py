@@ -7,9 +7,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .cc_helper import available_cc_cmds, cc_cmd, run_probe
+    from .cc_helper import NOT_EVO, available_cc_cmds, cc_cmd, run_probe
 else:
-    from cc_helper import available_cc_cmds, cc_cmd, run_probe
+    from cc_helper import NOT_EVO, available_cc_cmds, cc_cmd, run_probe
 
 
 DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
@@ -2601,6 +2601,8 @@ struct nv_rs_kms_mem_entry {
     bool bar1_put_queued;
     u32 quarantine_gpu_id;
     u32 quarantine_h_client;
+    bool quarantine_scanout;
+    u64 quarantine_dma_session_id;
 };
 static int nv_rs_kms_disowned_lock;
 static int nv_rs_kms_quarantined_lock;
@@ -2618,6 +2620,8 @@ struct nv_rs_kms_device {
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
+    bool evo_scanout_unconfirmed;
+    u64 dma_session_id;
     struct list_head retained_mem_list;
     int retained_mem_lock;
     u64 bar1_revoke_epoch;
@@ -2689,6 +2693,7 @@ static u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 gpu_id, u32 h_client, u32 h_device
     live_ctx_handles++;
     return 0;
 }
+#define nv_rs_modeset_gsp_register_mem(...) (__builtin_trap(), 1U) /* EVO only */
 static u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel, u32 h_ctxdma) {
     (void)gpu_id; (void)h_client; (void)h_channel; (void)h_ctxdma;
     bind_calls++;
@@ -2946,7 +2951,7 @@ int run_tests(void) {
             with tempfile.TemporaryDirectory() as tmp:
                 lib_path = Path(tmp) / f"lazy_ctxdma_{idx}.so"
                 subprocess.run(
-                    [*compiler, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(lib_path)],
+                    [*compiler, *NOT_EVO, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(lib_path)],
                     input=harness,
                     text=True,
                     check=True,

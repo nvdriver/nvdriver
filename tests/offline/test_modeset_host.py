@@ -1614,6 +1614,13 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.last_drm_master_pid = pid;
         M.last_drm_master_start = start_time;
     }
+    /* Pre-Volta (EVO) display: no GOP takeover, and no supervisor to service. */
+    u32 nv_rs_modeset_evo_gop_heads(u32 gpu_id) { (void)gpu_id; return 0; }
+    u32 nv_rs_modeset_evo_gop_dpys(u32 gpu_id) { (void)gpu_id; return 0; }
+    u32 nv_rs_modeset_evo_rg_dpca(u32 gpu_id, u32 head) { (void)gpu_id; (void)head; return 0; }
+    int nv_rs_modeset_evo_service_sv(u32 gpu_id, u32 head, u32 sor, u32 dpy_id, u32 pclk_khz, u32 enable) {
+        (void)gpu_id; (void)head; (void)sor; (void)dpy_id; (void)pclk_khz; (void)enable; return -ENODEV;
+    }
     int nv_rs_modeset_plan_dp_dsc(const u8 *a, u32 b, const u8 *c, u32 d, const void *e, void *f) {
         (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return -EOPNOTSUPP;
     }

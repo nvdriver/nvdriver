@@ -13,7 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tests/vm") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests/vm"))
-from cc_helper import KMS_DP_SLEEP_RESTORE_STUBS, cc_cmd, run_probe  # noqa: E402
+from cc_helper import KMS_DP_SLEEP_RESTORE_STUBS, NOT_EVO, cc_cmd, run_probe  # noqa: E402
 
 MODESET_DIR = ROOT / "kernel-open/nvidia-modeset"
 MODESET_SOURCE = MODESET_DIR / "nvidia_rs_modeset.c"
@@ -73,6 +73,7 @@ static inline u64 div_u64(u64 n, u32 d) { return n / d; }
 #define NV_KMS_H_DISP_COMMON 0x00080003U
 #define NV_RS_KMS_EDID_MAX_BYTES 2048U
 #define NV_RS_KMS_CONN_DP   1U
+#define NV_RS_KMS_CONN_DVI  4U
 #define NV_RS_KMS_CONN_HDMI 2U
 #define NV_RS_KMS_CONN_EDP  3U
 #define NV0073_CMD_SPECIFIC_GET_EDID_V2     0x00730245U
@@ -81,6 +82,7 @@ static inline u64 div_u64(u64 n, u32 d) { return n / d; }
 #define NV0073_DP_GET_CAPS_SIZE_620 64U
 #define NV_DPCD14_DSC_CAPS_LEN 16U
 #define NVDISP_SOR_PROTO_DP_A 0x8U
+#define NVDISP_SOR_PROTO_DUAL_TMDS 0x5U
 #define NVDISP_SOR_PROTO_DP_B 0x9U
 
 struct mutex { bool held; };
@@ -1188,7 +1190,7 @@ class HdmiSinkCapsTests(unittest.TestCase):
             probe = Path(tmp) / "hdmi_sink_caps_probe"
             subprocess.run(
                 [
-                    *cc_cmd(), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                    *cc_cmd(), *NOT_EVO, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     f"-I{MODESET_DIR}", "-x", "c", "-", "-o", str(probe),
                 ],
                 input=program,
@@ -1238,7 +1240,7 @@ class HdmiSinkCapsTests(unittest.TestCase):
             probe = Path(tmp) / "hdmi_commit_probe"
             subprocess.run(
                 [
-                    *cc_cmd(), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                    *cc_cmd(), *NOT_EVO, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-parameter",
                     f"-I{MODESET_DIR}", "-x", "c", "-", "-o", str(probe),
                 ],

@@ -115,6 +115,7 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
+	u8  is_virtual;       /* Nonzero for headless/VM virtual fallback connectors */
 	u32 physical_location; /* GET_CONNECTOR_DATA data[0].location, or U32_MAX */
 	u32 or_type;          /* OR_GET_INFO type (NV0073_CTRL_SPECIFIC_OR_TYPE_*), 0 if unknown */
 	u32 or_protocol;      /* OR_GET_INFO protocol, U32_MAX if unknown */
@@ -372,6 +373,10 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+	/* The only mode `dpy_id` accepts (a DP output a Pascal GOP lit, driven in place on the
+	 * GOP's head): 0 and the timings, or -ENOENT for an ordinary output. */
+	int (*get_fixed_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
+			      struct nv_rs_kms_mode_timings *out);
 	/* 0 and the caps (os_device_ptr set) of a GPU that nvidia_rs has bound and whose removal has not begun, without
 	 * opening it; else -ENODEV. An open_device() error does not tell whether the GPU is there. */
 	int (*query_bound_gpu)(u32 gpu_id, struct nv_rs_kms_gpu_caps *out_caps);
@@ -383,7 +388,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      10U
+#define NV_RS_KMS_ABI_VERSION      11U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

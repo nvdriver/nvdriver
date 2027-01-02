@@ -8,6 +8,10 @@ import subprocess
 from collections.abc import Mapping
 
 
+# Compiler arguments for probes whose mock KMS device is not EVO (see kms_not_evo.h).
+NOT_EVO = ["-include", os.path.join(os.path.dirname(os.path.abspath(__file__)), "kms_not_evo.h")]
+
+
 def _resolve_relative_executable(argv: list[str]) -> list[str]:
     if argv and (os.sep in argv[0] or (os.altsep and os.altsep in argv[0])) and not os.path.isabs(argv[0]):
         return [os.path.join(os.getcwd(), argv[0]), *argv[1:]]

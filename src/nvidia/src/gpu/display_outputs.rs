@@ -10,6 +10,7 @@ use super::display::nvdisp_pushbuf::{
     SOR_PROTOCOL_SINGLE_TMDS_A, SOR_PROTOCOL_SINGLE_TMDS_B,
 };
 use super::display::DisplayProfile;
+#[cfg(test)]
 use super::rom;
 use super::rom_bit;
 use super::rom_dcb::{
@@ -76,6 +77,7 @@ pub struct BoardOutputs {
     outputs: [Option<DisplayOutput>; MAX_BOARD_OUTPUTS],
     count: usize,
     distinct_connectors: usize,
+    pub dcb_version: u8,
 }
 
 impl BoardOutputs {
@@ -85,6 +87,7 @@ impl BoardOutputs {
             outputs: [None; MAX_BOARD_OUTPUTS],
             count: 0,
             distinct_connectors: 0,
+            dcb_version: 0,
         }
     }
 
@@ -188,6 +191,7 @@ impl BoardDisplayInfo {
     pub fn reset_empty(&mut self) {
         self.outputs.count = 0;
         self.outputs.distinct_connectors = 0;
+        self.outputs.dcb_version = 0;
         self.ccb_present = false;
         let mut i = 0usize;
         while i < MAX_BOARD_OUTPUTS {
@@ -421,13 +425,15 @@ impl BoardDisplayInfo {
         (idx as u8).min(5)
     }
 
-    /// Returns the display IDs of outputs flagged as boot devices in DCB 4.x.
+    /// Returns the display IDs of outputs with DCB 4.x bit 22 (`boot_device`: "boot device removed",
+    /// not active boot displays; `GET_BOOT_DISPLAYS` uses `active_mask & sup_mask` instead).
     pub fn boot_display_mask(&self) -> u32 {
         self.display_mask(|i| self.outputs.get(i).is_some_and(|out| out.entry.boot_device))
     }
 }
 
 /// BAR0 PROM base (`NV_PROM_DATA`, shared with [`super::rom::PROM_BASE`]).
+#[cfg(test)]
 const PROM_BASE: u64 = rom::PROM_BASE as u64;
 /// 16-bit PCI option-ROM address space enclosing DCB 4.x headers and subtables (64 KiB).
 const DCB_ROM_LIMIT: usize = 0x1_0000;
@@ -516,6 +522,7 @@ where
     let i2c_ptr = le::idx::u32(&hdr, 8) as usize;
     let gpio_ptr = le::idx::u32(&hdr, 16) as usize;
     let conn_ptr = le::idx::u32(&hdr, 36) as usize;
+    info.outputs.dcb_version = raw_hdr[0];
 
     // Parse connector table (`conn_ptr`): absent (`0`) or disabled (`ver == 0`) is valid;
     // any present table whose header or advertised extent does not fit fails cleanly (`None`).
@@ -705,7 +712,7 @@ where
 /// Parses VBIOS DCB 4.x outputs, connectors, I2C/AUX ports, and HPD GPIOs directly into `info`
 /// through a `PROM_BASE = 0x30_0000` 32-bit reader (BAR0 PROM or `CachedPromPage` ACPI `_ROM`)
 /// without allocating `BoardDisplayInfo` on the kernel stack.
-#[inline(never)]
+#[cfg(test)]
 pub fn read_prom_dcb_board_info_into(
     info: &mut BoardDisplayInfo,
     mut rd32: impl FnMut(u64) -> u32,
