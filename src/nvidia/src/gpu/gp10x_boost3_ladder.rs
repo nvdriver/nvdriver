@@ -123,8 +123,6 @@ fn is_safe_baseline(
     let touches_rated_clock = clocks_touch_or_exceed(point.clocks, rated.clocks);
     validate_operating_point(point)
         && validate_operating_point(expected_baseline)
-        && !slaves_exceed_gpc(point.clocks)
-        && !slaves_exceed_gpc(expected_baseline.clocks)
         && !above_rated(point, rated)
         && clocks_within_baseline
         && rail_supports(point.rail, expected_baseline.rail)
@@ -139,7 +137,6 @@ fn recovery_bounds_valid(
     vid_valid: &mut dyn FnMut(u32) -> bool,
 ) -> bool {
     validate_operating_point(rated)
-        && !slaves_exceed_gpc(rated.clocks)
         && rated.rail.target_uv <= MAX_BOOST3_VOLTAGE_UV
         && rail_vid_valid(rated.rail, vid_valid)
         && is_safe_baseline(expected_baseline, expected_baseline, rated, vid_valid)
@@ -518,9 +515,7 @@ impl Default for Boost3Ladder {
 }
 
 const fn validate_operating_point(point: OperatingPoint) -> bool {
-    point.clocks.gpc_khz != 0
-        && point.clocks.xbar_khz != 0
-        && point.clocks.sys_khz != 0
+    clocks_valid(point.clocks)
         && point.rail.minimum_uv != 0
         && point.rail.target_uv >= point.rail.minimum_uv
 }
@@ -1254,30 +1249,22 @@ pub fn select_refreshed_rated_point(
     // Validate `baseline` independently before merging or publishing so a malformed or off-grid
     // baseline can neither be silently repaired by `merge_rails` nor accepted alongside a valid
     // rated candidate.
-    let baseline_valid = validate_operating_point(baseline)
-        && !slaves_exceed_gpc(baseline.clocks)
-        && rail_vid_valid(baseline.rail, &mut vid_valid);
+    let baseline_valid =
+        validate_operating_point(baseline) && rail_vid_valid(baseline.rail, &mut vid_valid);
     if !baseline_valid {
         return RatedRefreshOutcome::Invalidated {
             err: NvStatus::INVALID_ARGUMENT,
             recovery: None,
         };
     }
-    let invalidated = |live_rail: Option<LogicRail>,
-                       baseline_rejected: bool,
-                       vid_valid: &mut dyn FnMut(u32) -> bool| {
-        // - For candidates failing basic validity/peak/VID checks (`baseline_rejected == false`),
-        //   only treat `live` as overlapping the P8 baseline region when the whole clock tuple
-        //   sits at or below `baseline.clocks` (a single slow slave clock on an above-peak
-        //   candidate must not block real P8 restoration).
-        // - For valid in-peak candidates whose live merged point failed `is_safe_baseline`
-        //   (`baseline_rejected == true`, e.g. equal P8 clocks, below P8 clocks, or single-domain
-        //   baseline touch): only an exact P8 evaluation (`live.clocks == baseline.clocks`) with
-        //   a valid VID-representable `live_rail` can synthesize updated recovery bounds; any
-        //   other rejection of `baseline` returns `recovery: None`.
-        let in_baseline_region =
-            baseline_rejected || clocks_at_or_below(live.clocks, baseline.clocks);
-        let (required_baseline, recovery_rated) = if in_baseline_region {
+    let invalidated = |live_rail: Option<LogicRail>, vid_valid: &mut dyn FnMut(u32) -> bool| {
+        // Any candidate whose clocks touch or fall below `baseline.clocks` in any domain overlaps
+        // the baseline region regardless of whether the candidate also failed clock, peak, rail,
+        // or VID validation. Only an exact P8 evaluation (`live.clocks == baseline.clocks`) with
+        // a valid, VID-representable `live_rail` may synthesize updated recovery bounds; every
+        // other baseline-touching invalidation fails closed with `recovery: None`.
+        let touches_baseline = clocks_touch_or_exceed(baseline.clocks, live.clocks);
+        let (required_baseline, recovery_rated) = if touches_baseline {
             let Some(rail) = live_rail else {
                 return RatedRefreshOutcome::Invalidated {
                     err: NvStatus::INVALID_ARGUMENT,
@@ -1313,17 +1300,9 @@ pub fn select_refreshed_rated_point(
             }),
         }
     };
-    let live_clocks_in_peak =
-        clocks_valid(live.clocks) && clocks_at_or_below(live.clocks, peak_clocks);
-    let live_rail_ok = validate_operating_point(live) && rail_vid_valid(live.rail, &mut vid_valid);
-    if !live_clocks_in_peak || !live_rail_ok {
-        let baseline_rejected =
-            live_clocks_in_peak && clocks_touch_or_exceed(baseline.clocks, live.clocks);
-        return invalidated(
-            live_rail_ok.then_some(live.rail),
-            baseline_rejected,
-            &mut vid_valid,
-        );
+    let live_valid = validate_operating_point(live) && rail_vid_valid(live.rail, &mut vid_valid);
+    if !live_valid || !clocks_at_or_below(live.clocks, peak_clocks) {
+        return invalidated(live_valid.then_some(live.rail), &mut vid_valid);
     }
     // Conservatively join the rail requirements (`max(target_uv)`, `max(minimum_uv)`) across both
     // incomparable directions (higher target / lower floor OR lower target / higher floor), then
@@ -1339,7 +1318,7 @@ pub fn select_refreshed_rated_point(
         || merged.rail.target_uv > MAX_BOOST3_VOLTAGE_UV
         || !rail_vid_valid(merged.rail, &mut vid_valid)
     {
-        return invalidated(Some(merged.rail), !baseline_ok, &mut vid_valid);
+        return invalidated(Some(merged.rail), &mut vid_valid);
     }
     RatedRefreshOutcome::Accepted(merged)
 }
@@ -3414,9 +3393,9 @@ mod tests {
                 recovery: None,
             }
         );
-        // Mixed-direction candidate (Grok regression): GPC=3200 MHz (above peak) with SYS=100 MHz
-        // (below baseline) at 900 mV is NOT in the baseline region, so recovery keeps the original
-        // 781.25 mV P8 baseline and a real P8 restore still confirms cleanly.
+        // Mixed-direction candidate: GPC=3200 MHz (above peak) with SYS=100 MHz (below baseline)
+        // at 900 mV touches the baseline region on SYS while != baseline.clocks, so fail closed
+        // with `recovery: None` (never inflating baseline nor authorizing the old 781.25 mV rail).
         let mixed_dir = OperatingPoint {
             clocks: FllClocks {
                 gpc_khz: 3_200_000,
@@ -3432,6 +3411,32 @@ mod tests {
             select_refreshed_rated_point(
                 current,
                 Some(mixed_dir),
+                peak.clocks,
+                baseline,
+                test_vid_grid_ok,
+            ),
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                recovery: None,
+            }
+        );
+        // Above-peak candidate strictly above `baseline` in all three domains preserves the
+        // validated `(baseline, current)` recovery bounds so fail-closed step-down still works.
+        let above_peak_all_high = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 3_200_000,
+                xbar_khz: 2_000_000,
+                sys_khz: 2_000_000,
+            },
+            rail: LogicRail {
+                target_uv: 900_000,
+                minimum_uv: 781_250,
+            },
+        };
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(above_peak_all_high),
                 peak.clocks,
                 baseline,
                 test_vid_grid_ok,
@@ -3567,6 +3572,23 @@ mod tests {
             select_refreshed_rated_point(
                 current,
                 Some(sdt_inverted_rail),
+                peak.clocks,
+                baseline,
+                test_vid_grid_ok,
+            ),
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                recovery: None,
+            }
+        );
+        // Single-domain touch with a malformed zero SYS clock MUST also return `recovery: None`
+        // rather than bypassing baseline protection via failed clock validation.
+        let mut sdt_zero_sys = single_domain_touch;
+        sdt_zero_sys.clocks.sys_khz = 0;
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(sdt_zero_sys),
                 peak.clocks,
                 baseline,
                 test_vid_grid_ok,
