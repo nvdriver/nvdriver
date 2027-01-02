@@ -47,6 +47,45 @@ class LayoutAlignment(unittest.TestCase):
                 layouts.layout("rpc_z_v01_00")
 
 
+class PteDesc(unittest.TestCase):
+    """`struct pte_desc`, which ends rpc_alloc_memory, is taken by its one known definition."""
+    HEADER = "src/nvidia/inc/kernel/vgpu/sdk-structures.h"
+    KNOWN = ("struct pte_desc\n{\n    NvU32 idr:2;\n    NvU32 reserved1:14;\n    NvU32 length:16;\n    union {\n"
+             "        NvU64 pte; // PTE when IDR==0\n        NvU64 pde;\n    } pte_pde[]  NV_ALIGN_BYTES(8);\n};\n")
+    STRUCTURES = ("typedef struct rpc_m_v01_00 {\n    NvU32 pageCount;\n    struct pte_desc pteDesc;\n"
+                  "} rpc_m_v01_00;\n")
+
+    def layout(self, header: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            return profile.Layouts(tree(Path(tmp), structures=self.STRUCTURES,
+                                        headers={self.HEADER: header})).layout("rpc_m_v01_00")
+
+    def test_the_known_definition_is_eight_aligned_bytes(self):
+        m = self.layout(self.KNOWN)
+        self.assertEqual([(f["name"], f["offset"], f["size"]) for f in m["fields"]],
+                         [("pageCount", 0, 4), ("pteDesc", 8, 8)])
+        self.assertEqual(m["bytes"], 16)
+
+    def test_a_second_different_definition_is_refused(self):
+        other = self.KNOWN.replace("NvU32 length:16", "NvU32 length:15")
+        self.assertNotEqual(other, self.KNOWN)
+        for second in (other, other.replace("struct pte_desc", "struct  pte_desc"),
+                       "typedef struct pte_desc { NvU64 pte; } PTE;\n"):
+            with self.subTest(second=second), self.assertRaisesRegex(KeyError, "pte_desc"):
+                self.layout("#if 0\n" + self.KNOWN + "#else\n" + second + "#endif\n")
+
+    def test_packing_around_the_definition_is_refused(self):
+        for pack in ("#pragma pack(push, 1)\n", "#  pragma pack(1)\n", "#pragma \\\npack(1)\n", "#pra\\\r\ngma pack(1)\n",
+                     '_Pragma("pack(1)")\n'):
+            with self.subTest(pack=pack), self.assertRaisesRegex(KeyError, "pte_desc"):
+                self.layout(pack + self.KNOWN)
+
+    def test_another_definition_is_refused(self):
+        for header in (self.KNOWN.replace("length:16", "length:14"), ""):
+            with self.assertRaises(KeyError):
+                self.layout(header)
+
+
 class LayoutBounds(unittest.TestCase):
     def test_an_octal_bound_is_read_as_c_reads_it(self):
         # `NvU8 b[010]` has 8 elements, and so does a bound defined as 010

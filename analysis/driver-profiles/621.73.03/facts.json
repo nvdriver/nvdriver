@@ -236,11 +236,11 @@
   "wpr.vgaWorkspaceSize": 192
  },
  "generation": {
-  "data/class-db.json": "c3e99af3ac647b4e04c1c5909f10f8d3fbf4c75937c0a89cbbb6dda2d4347a7e",
+  "data/class-db.json": "fe25926a8b45af9100d38fe29bbee35bf8076cc4b89d90b365f9291e8bb5189e",
   "data/keys.json": "a4e9ff5e65c54a31df138c8d426ab52dde9c479b7c6648da07428397727fbe6b",
-  "data/references.json": "a18fcb16ff9ab3eff05fe6938ce723f5d353e66455d9c1c1494a24e1c0e9c56e",
+  "data/references.json": "ab0bb5d425240377251079c7584f794461667862460f9d4ffc00f2b53829fce0",
   "data/rmapi-tables-open.json": "06f0df6abc9bc32648f453f1b2a81f40181527a4dbd85a51029a5570e1ac4608",
-  "data/rpc.json": "dc7eb57e30775d16cd02c6e787dd3012bc97261f39e93f19571fdb327fc2f8bb",
+  "data/rpc.json": "7df63c76cc6de5f3f22a3cc796e6706863c7b2d25aba78cf6f514b40c4b232ae",
   "data/sources.json": "be6211b66c5ed1938069e583eaf141415824d3a77eb47704cb6ae540834ed450",
   "data/uvm.json": "73ccc525826d94d874741a844cd1e57e70103da317c3552e1ddcb633a8c75c67",
   "vectors/generic_bl.rs": "8c9aee5d6a41448cf2b026a10cfddbaebbb323d464d8c8774099d154be5a6329",

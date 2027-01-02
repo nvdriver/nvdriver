@@ -261,7 +261,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_uvm_unlock();
     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-    fn nv_rs_firmware_installed(name: *const u8) -> bool;
+    fn nv_rs_firmware_installed(name: *const u8) -> i32;
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn fixture_pci_create() -> *mut core::ffi::c_void;
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -24740,20 +24740,17 @@ fn auto_default_version_for_abi(abi: nv_rs_core::gpu::gsp_rpc::GspAbiVersion) ->
             // Probe both the stock `nvidia/` and private `nvdriver/` firmware namespaces
             // (matching `nv_rs_request_gsp_firmware` in `firmware_store.h`).
             // SAFETY: Each argument is a static NUL-terminated C string literal.
-            let has_178 = unsafe {
-                nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_ga10x.bin\0".as_ptr())
-                    || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_ga10x.bin\0".as_ptr())
-                    || nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_tu10x.bin\0".as_ptr())
-                    || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_tu10x.bin\0".as_ptr())
-            };
+            // A probe that fails counts as not installed here: the 580.178.04 default is then the one kept.
+            let found = |name: &[u8]| firmware_probe(name) == FirmwareProbe::Installed;
+            let has_178 = found(b"nvidia/580.178.04/gsp_ga10x.bin\0")
+                || found(b"nvdriver/580.178.04/gsp_ga10x.bin\0")
+                || found(b"nvidia/580.178.04/gsp_tu10x.bin\0")
+                || found(b"nvdriver/580.178.04/gsp_tu10x.bin\0");
             if !has_178 {
-                // SAFETY: Each argument is a static NUL-terminated C string literal.
-                let has_196 = unsafe {
-                    nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_ga10x.bin\0".as_ptr())
-                        || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_ga10x.bin\0".as_ptr())
-                        || nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_tu10x.bin\0".as_ptr())
-                        || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_tu10x.bin\0".as_ptr())
-                };
+                let has_196 = found(b"nvidia/580.196.07/gsp_ga10x.bin\0")
+                    || found(b"nvdriver/580.196.07/gsp_ga10x.bin\0")
+                    || found(b"nvidia/580.196.07/gsp_tu10x.bin\0")
+                    || found(b"nvdriver/580.196.07/gsp_tu10x.bin\0");
                 if has_196 {
                     return b"580.196.07";
                 }
@@ -24939,7 +24936,7 @@ static TEST_FIRMWARE_PROBES: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(all(not(nv_rs_edu_guest), test))]
-unsafe fn nv_rs_firmware_installed(name: *const u8) -> bool {
+unsafe fn nv_rs_firmware_installed(name: *const u8) -> i32 {
     assert!(
         !TEST_VERSION_LOCK_HELD.with(|held| held.get()),
         "nv_rs_firmware_installed must not run while nv_rs_version_lock_mtx is held"
@@ -24948,11 +24945,64 @@ unsafe fn nv_rs_firmware_installed(name: *const u8) -> bool {
     if TEST_FW_196_ONLY.load(core::sync::atomic::Ordering::Acquire) && !name.is_null() {
         // SAFETY: Test callers always pass a valid NUL-terminated static C string literal.
         let path = unsafe { core::ffi::CStr::from_ptr(name.cast()) }.to_bytes();
-        return path
-            .windows(b"580.196.07".len())
-            .any(|w| nv_rs_core::le::idx::eq(w, b"580.196.07"));
+        return i32::from(
+            path.windows(b"580.196.07".len())
+                .any(|w| nv_rs_core::le::idx::eq(w, b"580.196.07")),
+        );
     }
-    false
+    0
+}
+
+/// What a firmware probe found: the file is there, it is not, or the probe itself failed (the kernel could not
+/// allocate its lookup buffers, so nothing is known about the file).
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirmwareProbe {
+    Installed,
+    Absent,
+    Error,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl FirmwareProbe {
+    /// Both files are installed. An error in either is an error, which a plain `&&` of two bools could not tell
+    /// from an absent file.
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Error, _) | (_, Self::Error) => Self::Error,
+            (Self::Installed, Self::Installed) => Self::Installed,
+            _ => Self::Absent,
+        }
+    }
+}
+
+/// Probes the NUL-terminated firmware path `name` (`nv_rs_firmware_installed`): an empty name is absent.
+#[cfg(not(nv_rs_edu_guest))]
+fn firmware_probe(name: &[u8]) -> FirmwareProbe {
+    if name.is_empty() {
+        return FirmwareProbe::Absent;
+    }
+    // SAFETY: `name` is a NUL-terminated firmware path of a profile or a static C string literal, borrowed for the call.
+    match unsafe { nv_rs_firmware_installed(name.as_ptr()) } {
+        1 => FirmwareProbe::Installed,
+        0 => FirmwareProbe::Absent,
+        _ => FirmwareProbe::Error,
+    }
+}
+
+#[cfg(all(not(nv_rs_edu_guest), test))]
+mod firmware_probe_tests {
+    use super::FirmwareProbe::{Absent, Error, Installed};
+
+    #[test]
+    fn a_failed_probe_is_not_taken_for_an_absent_file() {
+        assert_eq!(Installed.and(Installed), Installed);
+        assert_eq!(Installed.and(Absent), Absent);
+        assert_eq!(Absent.and(Installed), Absent);
+        assert_eq!(Installed.and(Error), Error);
+        assert_eq!(Error.and(Absent), Error);
+        assert_eq!(Absent.and(Error), Error);
+    }
 }
 
 /// `nv_rs_profile_select` result bits for a selected profile (the `NV_RS_PROFILE_*` of `kernel-open/nvidia/rmapi_node.c`).
@@ -24965,6 +25015,8 @@ const PROFILE_GB20X_NAMED: i32 = 4;
 const PROFILE_GB20X: i32 = 8;
 /// The profile's TU10x container pair (`gsp_tu10x.bin`, `ucodes_tu10x.bin`) is installed.
 const PROFILE_TU10X: i32 = 16;
+/// A firmware file of the profile could not be checked (`FirmwareProbe::Error`): its bits above are not known absent.
+const PROFILE_PROBE_FAILED: i32 = 32;
 
 /// Selects the driver profile from `ga10x_gsp_rm` (`nv_rs_core::profile::request`): `580` keeps the 580.178.04 path,
 /// `<release>` / `<major>` a compiled-in profile, `auto` the newest profile whose GA10x pair is
@@ -24973,8 +25025,9 @@ const PROFILE_TU10X: i32 = 16;
 /// `version` and its open report items to `open_items`. With a profile it returns `PROFILE_SELECTED` and the
 /// `PROFILE_*` bits of the firmware that is installed (an explicitly requested profile is selected even without any:
 /// the firmware is loaded at the first open, so the operator may still install it; the caller warns about what is
-/// missing). Otherwise 0 for the 580 path, -1 for a release no profile covers, -2 for `auto` without an installed
-/// GA10x pair (both keep the 580 path). Called once during module init, before
+/// missing; a file whose probe failed sets `PROFILE_PROBE_FAILED`). Otherwise 0 for the 580 path, -1 for a release no
+/// profile covers, -2 for `auto` without an installed GA10x pair, -3 for `auto` stopped by a probe that failed (each
+/// keeps the 580 path). Called once during module init, before
 /// `nv_rs_rmapi_set_driver_version` (whose `auto` default follows the interface) and before the device nodes are
 /// registered.
 ///
@@ -24997,30 +25050,54 @@ pub unsafe extern "C" fn nv_rs_profile_select(
     } else {
         unsafe { core::slice::from_raw_parts(value, len) }
     };
-    // an empty name (no such file in the release) is not installed
-    let installed = |name: &[u8]| !name.is_empty() && unsafe { nv_rs_firmware_installed(name.as_ptr()) };
+    // an empty name (no such file in the release) is absent
+    let installed = |name: &[u8]| firmware_probe(name);
     // a whole firmware set the boot loads (GSP-RM image and the boot ucodes): a partial install would commit the
     // release's userspace interface and then fail at the first open
-    let pair = |set: &profile::FirmwareSet| installed(set.gsp) && installed(set.ucodes);
+    let pair = |set: &profile::FirmwareSet| installed(set.gsp).and(installed(set.ucodes));
     // GB20x also needs the FMC and bootloader; they are reported, not required
     let readiness = |i: usize| {
         let fw = &PROFILES[i].firmware;
         let named = !fw.gsp_fmc_gb20x.is_empty() && !fw.gsp_bootloader_gb20x.is_empty();
-        let gb20x = installed(fw.gsp_fmc_gb20x) && installed(fw.gsp_bootloader_gb20x);
+        let ga10x = pair(&fw.ga10x);
+        let tu10x = pair(&fw.tu10x);
+        let gb20x = installed(fw.gsp_fmc_gb20x).and(installed(fw.gsp_bootloader_gb20x));
+        let failed = [ga10x, tu10x, gb20x].contains(&FirmwareProbe::Error);
         PROFILE_SELECTED
-            | if pair(&fw.ga10x) { PROFILE_GA10X } else { 0 }
-            | if pair(&fw.tu10x) { PROFILE_TU10X } else { 0 }
+            | if ga10x == FirmwareProbe::Installed { PROFILE_GA10X } else { 0 }
+            | if tu10x == FirmwareProbe::Installed { PROFILE_TU10X } else { 0 }
             | if named { PROFILE_GB20X_NAMED } else { 0 }
-            | if gb20x { PROFILE_GB20X } else { 0 }
+            | if gb20x == FirmwareProbe::Installed { PROFILE_GB20X } else { 0 }
+            | if failed { PROFILE_PROBE_FAILED } else { 0 }
     };
     let (index, result) = match profile::request(value) {
         Request::R580 => (None, 0),
         Request::Unknown => (None, -1),
         Request::Profile(i) => (Some(i), readiness(i)),
-        Request::Auto => match profile::newest_first().find(|&i| pair(&PROFILES[i].firmware.ga10x)) {
-            Some(i) => (Some(i), readiness(i)),
-            None => (None, -2),
-        },
+        Request::Auto => {
+            // Fail closed: a GA10x pair that cannot be checked is not known absent, so no older release is chosen
+            // in its place (-3); only a pair known absent moves on to the next release.
+            let mut chosen = None;
+            let mut failed = false;
+            for i in profile::newest_first() {
+                match pair(&PROFILES[i].firmware.ga10x) {
+                    FirmwareProbe::Installed => {
+                        chosen = Some(i);
+                        break;
+                    }
+                    FirmwareProbe::Absent => {}
+                    FirmwareProbe::Error => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            match (chosen, failed) {
+                (Some(i), _) => (Some(i), readiness(i)),
+                (None, true) => (None, -3),
+                (None, false) => (None, -2),
+            }
+        }
     };
     profile::select(index);
     if let Some(i) = index {

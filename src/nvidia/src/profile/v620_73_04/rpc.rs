@@ -354,10 +354,56 @@ pub static RPC: RpcAbi = RpcAbi {
     ],
     boot: Boot { guest_system_info: false, vgx_version: (0x30, 0xc), trace_records: 50, trace_record_bytes: 32 },
     layouts: &[
+        Struct { name: "NVOS00_PARAMETERS_v03_00", bytes: 16, fields: &[
+            Field { name: "hRoot", offset: 0, size: 4, count: 1 },
+            Field { name: "hObjectParent", offset: 4, size: 4, count: 1 },
+            Field { name: "hObjectOld", offset: 8, size: 4, count: 1 },
+            Field { name: "status", offset: 12, size: 4, count: 1 },
+        ] },
+        Struct { name: "NVOS46_PARAMETERS_v2C_05", bytes: 56, fields: &[
+            Field { name: "hClient", offset: 0, size: 4, count: 1 },
+            Field { name: "hDevice", offset: 4, size: 4, count: 1 },
+            Field { name: "hDma", offset: 8, size: 4, count: 1 },
+            Field { name: "hMemory", offset: 12, size: 4, count: 1 },
+            Field { name: "offset", offset: 16, size: 8, count: 1 },
+            Field { name: "length", offset: 24, size: 8, count: 1 },
+            Field { name: "flags", offset: 32, size: 4, count: 1 },
+            Field { name: "kindOverride", offset: 36, size: 4, count: 1 },
+            Field { name: "dmaOffset", offset: 40, size: 8, count: 1 },
+            Field { name: "status", offset: 48, size: 4, count: 1 },
+        ] },
+        Struct { name: "NVOS55_PARAMETERS_v03_00", bytes: 28, fields: &[
+            Field { name: "hClient", offset: 0, size: 4, count: 1 },
+            Field { name: "hParent", offset: 4, size: 4, count: 1 },
+            Field { name: "hObject", offset: 8, size: 4, count: 1 },
+            Field { name: "hClientSrc", offset: 12, size: 4, count: 1 },
+            Field { name: "hObjectSrc", offset: 16, size: 4, count: 1 },
+            Field { name: "flags", offset: 20, size: 4, count: 1 },
+            Field { name: "status", offset: 24, size: 4, count: 1 },
+        ] },
         Struct { name: "idle_channel_list_v03_00", bytes: 12, fields: &[
             Field { name: "phClient", offset: 0, size: 4, count: 1 },
             Field { name: "phDevice", offset: 4, size: 4, count: 1 },
             Field { name: "phChannel", offset: 8, size: 4, count: 1 },
+        ] },
+        Struct { name: "rpc_alloc_memory_v30_0A", bytes: 64, fields: &[
+            Field { name: "hClient", offset: 0, size: 4, count: 1 },
+            Field { name: "hDevice", offset: 4, size: 4, count: 1 },
+            Field { name: "hMemory", offset: 8, size: 4, count: 1 },
+            Field { name: "hClass", offset: 12, size: 4, count: 1 },
+            Field { name: "flags", offset: 16, size: 4, count: 1 },
+            Field { name: "pteAdjust", offset: 20, size: 4, count: 1 },
+            Field { name: "format", offset: 24, size: 4, count: 1 },
+            Field { name: "length", offset: 32, size: 8, count: 1 },
+            Field { name: "pageCount", offset: 40, size: 4, count: 1 },
+            Field { name: "pageArrayGranularity", offset: 44, size: 4, count: 1 },
+            Field { name: "numaNode", offset: 48, size: 4, count: 1 },
+            Field { name: "pteDesc", offset: 56, size: 8, count: 1 },
+        ] },
+        Struct { name: "rpc_alloc_root_v07_00", bytes: 108, fields: &[
+            Field { name: "hClient", offset: 0, size: 4, count: 1 },
+            Field { name: "processID", offset: 4, size: 4, count: 1 },
+            Field { name: "processName", offset: 8, size: 1, count: 100 },
         ] },
         Struct { name: "rpc_dump_protobuf_component_v18_12", bytes: 16, fields: &[
             Field { name: "component", offset: 0, size: 2, count: 1 },
@@ -368,6 +414,9 @@ pub static RPC: RpcAbi = RpcAbi {
             Field { name: "bufferSize", offset: 12, size: 4, count: 1 },
             Field { name: "blob", offset: 16, size: 1, count: 0 },
         ] },
+        Struct { name: "rpc_dup_object_v03_00", bytes: 28, fields: &[
+            Field { name: "params", offset: 0, size: 28, count: 1 },
+        ] },
         Struct { name: "rpc_extdev_intr_service_v17_00", bytes: 4, fields: &[
             Field { name: "lossRegStatus", offset: 0, size: 1, count: 1 },
             Field { name: "gainRegStatus", offset: 1, size: 1, count: 1 },
@@ -377,6 +426,9 @@ pub static RPC: RpcAbi = RpcAbi {
         Struct { name: "rpc_fecs_error_v26_02", bytes: 8, fields: &[
             Field { name: "grIdx", offset: 0, size: 4, count: 1 },
             Field { name: "error_type", offset: 4, size: 1, count: 1 },
+        ] },
+        Struct { name: "rpc_free_v03_00", bytes: 16, fields: &[
+            Field { name: "params", offset: 0, size: 16, count: 1 },
         ] },
         Struct { name: "rpc_gpu_exec_reg_ops_v12_01", bytes: 56, fields: &[
             Field { name: "hClient", offset: 0, size: 4, count: 1 },
@@ -395,6 +447,29 @@ pub static RPC: RpcAbi = RpcAbi {
         Struct { name: "rpc_gsp_post_nocat_record_v01_00", bytes: 4, fields: &[
             Field { name: "data", offset: 0, size: 4, count: 1 },
         ] },
+        Struct { name: "rpc_gsp_rm_alloc_v03_00", bytes: 32, fields: &[
+            Field { name: "hClient", offset: 0, size: 4, count: 1 },
+            Field { name: "hParent", offset: 4, size: 4, count: 1 },
+            Field { name: "hObject", offset: 8, size: 4, count: 1 },
+            Field { name: "hClass", offset: 12, size: 4, count: 1 },
+            Field { name: "status", offset: 16, size: 4, count: 1 },
+            Field { name: "paramsSize", offset: 20, size: 4, count: 1 },
+            Field { name: "flags", offset: 24, size: 4, count: 1 },
+            Field { name: "reserved", offset: 28, size: 1, count: 4 },
+            Field { name: "params", offset: 32, size: 1, count: 0 },
+        ] },
+        Struct { name: "rpc_gsp_rm_control_v03_00", bytes: 40, fields: &[
+            Field { name: "hClient", offset: 0, size: 4, count: 1 },
+            Field { name: "hObject", offset: 4, size: 4, count: 1 },
+            Field { name: "cmd", offset: 8, size: 4, count: 1 },
+            Field { name: "status", offset: 12, size: 4, count: 1 },
+            Field { name: "paramsSize", offset: 16, size: 4, count: 1 },
+            Field { name: "rmapiRpcFlags", offset: 20, size: 4, count: 1 },
+            Field { name: "rmctrlFlags", offset: 24, size: 4, count: 1 },
+            Field { name: "rmctrlAccessRight", offset: 28, size: 4, count: 1 },
+            Field { name: "reserved0", offset: 32, size: 8, count: 1 },
+            Field { name: "params", offset: 40, size: 1, count: 0 },
+        ] },
         Struct { name: "rpc_idle_channels_v03_00", bytes: 12, fields: &[
             Field { name: "flags", offset: 0, size: 4, count: 1 },
             Field { name: "timeout", offset: 4, size: 4, count: 1 },
@@ -411,6 +486,9 @@ pub static RPC: RpcAbi = RpcAbi {
             Field { name: "level", offset: 0, size: 4, count: 1 },
             Field { name: "log_len", offset: 4, size: 4, count: 1 },
             Field { name: "log_msg", offset: 8, size: 1, count: 0 },
+        ] },
+        Struct { name: "rpc_map_memory_dma_v2C_05", bytes: 56, fields: &[
+            Field { name: "params", offset: 0, size: 56, count: 1 },
         ] },
         Struct { name: "rpc_nvlink_fatal_error_recovery_v17_00", bytes: 2, fields: &[
             Field { name: "params", offset: 0, size: 2, count: 1 },
@@ -537,6 +615,11 @@ pub static RPC: RpcAbi = RpcAbi {
             Field { name: "ucodeEngDesc", offset: 0, size: 4, count: 1 },
             Field { name: "libosPrintBufSize", offset: 4, size: 4, count: 1 },
             Field { name: "libosPrintBuf", offset: 8, size: 1, count: 0 },
+        ] },
+        Struct { name: "rpc_unloading_guest_driver_v1F_07", bytes: 8, fields: &[
+            Field { name: "bInPMTransition", offset: 0, size: 1, count: 1 },
+            Field { name: "bGc6Entering", offset: 1, size: 1, count: 1 },
+            Field { name: "newLevel", offset: 4, size: 4, count: 1 },
         ] },
         Struct { name: "rpc_update_bar_pde_v15_00", bytes: 24, fields: &[
             Field { name: "info", offset: 0, size: 24, count: 1 },

@@ -209,7 +209,7 @@ The report lists, per section, what changed:
    NVKV, static info, system info, GMCAPI dispatch, HS binary and generic bootloader handlers): compare, REA, port.
 4. **GMCAPI keys and commands**: keys nvdriver uses that were dropped or changed, new system-info keys (does stock
    send them?), changed GMCAPI commands.
-5. **RM controls nvdriver answers itself** whose table entry changed.
+5. **RM controls nvdriver answers itself**, or sends to GSP-RM with a size it names, whose table entry changed.
 6. **UVM ioctls** added or removed, or whose number, parameter layout or dispatch (needs a VA space, heap
    parameters) changed (the routes are in the profile; the handlers are not).
 7. **Reference functions** nvdriver cites (`kgsp*_IMPL`, `_kgsp*`, ...) whose body changed (`body_sha256` in
@@ -217,7 +217,9 @@ The report lists, per section, what changed:
    as written; a release extracted before that field compares its older digest).
 8. **GSP-RM RPC interface** (`rpc.json`, `tools/gsp_rpc_profile.py`, `crate::gpu::gsp_event`): RPC functions
    nvidia_rs sends with a fixed number that were renumbered or removed, event handlers of `_kgspProcessRpcEvent` that
-   are new or whose body changed, request layouts nvidia_rs encodes, and what `kgspInitRm` sends once GSP-RM answers.
+   are new or whose body changed, request layouts nvidia_rs encodes (`SENT`; `gsp_event_tests` compares the `gsp_rpc`
+   encoders with every release's layout, but not the requests the kernel side writes itself, `FREE`, `DUP_OBJECT` and
+   `GSP_RM_CONTROL`: check those by hand), and what `kgspInitRm` sends once GSP-RM answers.
    The 580.178.04 interface built into nvdriver is `analysis/gsp-rpc/580.178.04.json`
    (`src/nvidia/src/gpu/gsp_event_base.rs`, `python3 tools/gsp_rpc_profile.py --base [--check]`).
 
@@ -240,9 +242,9 @@ predecessor and would replace a report made against another base.
 
 A report compares a release with its base only. What is still open in the base's report (and, in turn, its base's)
 is open in the release as well: `open_items` adds those items, each id once, and they are closed in the
-`reviewed.json` of the release whose report raised them (for 621.73.03's inherited items, 620.85.02's or 615.71.09's), not in the
-release's own. For example, 621.73.03 against 620.85.02 lists no blocking item of its own (4 data and 1
-informational hardware line). All four compiled-in profiles (`615.71.09`, `620.73.04`, `620.85.02`, `621.73.03`)
+`reviewed.json` of the release whose report raised them (for 621.73.03's inherited items, that of 620.85.02, 620.73.04
+or 615.71.09), not in the release's own. For example, 621.73.03 against 620.85.02 lists no blocking item of its own
+(4 data and 1 informational hardware line). All four compiled-in profiles (`615.71.09`, `620.73.04`, `620.85.02`, `621.73.03`)
 currently have `open_items: 0` offline, while bare-`master` silicon trial runs are to be recorded in
 [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).
 
@@ -293,7 +295,8 @@ has; the module that is installed or loaded may come from another build. `genera
 `kernel-open/nvidia/nv-rs-profiles.h`, which `nvidia_rs.ko` states as `modinfo -F nv_rs_profiles` (the compiled-in
 releases, oldest first), `modinfo -F nv_rs_profile_chips` (the chip families each of them accepts; an accepted
 family need not have booted on hardware yet: `docs/PARITY_AND_UNLOCKS.md` has the runs) and
-`modinfo -F nv_rs_profile_gb20x_fw` (the GB20x bootloader and FMC each of them requests; none: 580's). Install and
+`modinfo -F nv_rs_profile_gb20x_fw` (the GB20x bootloader and FMC each of them requests; none: 580's, which are not
+known to work with a newer release: the 580 FMC failed under 620.85.02 on an RTX 5090). Install and
 reload refuse a staged `nvidia_rs.ko` that does not list the release, or not this GPU's family for it, or whose GB20x
 files are not installed, before they change anything. Set `NV_RS_PCI_TARGET` to the GPU's PCI address first: the
 default is `0000:01:00.0`, and when no device can be read there, the checks of the family and of the boot files are
