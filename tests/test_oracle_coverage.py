@@ -72,6 +72,25 @@ class OracleCoverageTests(unittest.TestCase):
         self.assertEqual(len(cov["uncovered_blocks"]), 1)
         self.assertEqual(cov["uncovered_blocks"][0]["start"], "0x10001004")
 
+    def test_prefixed_branches_end_basic_blocks(self) -> None:
+        # A jump table reaches the arms, so no direct branch target marks where they start.
+        for branch in (
+            "repz ret", "bnd ret", "cs jmp 2000 <g>", "bnd jmp 2000 <g>",
+            "notrack jmp *%rax", "rex.W jmp *%rax", "je,pn  2000 <g>", "bnd je 2000 <g>",
+        ):
+            with self.subTest(branch=branch):
+                insns = [(0x1000, "xor    %eax,%eax"), (0x1002, branch), (0x1008, "mov    $0x3,%eax"), (0x100D, "ret")]
+                cov = oc.compute_function_coverage("f", insns, {0x1000, 0x1002})
+                self.assertEqual((cov["covered_bbs"], cov["total_bbs"]), (1, 2))
+                self.assertEqual(cov["bb_coverage_pct"], 50.0)
+                self.assertEqual([blk["start"] for blk in cov["uncovered_blocks"]], ["0x1008"])
+
+    def test_prefixed_non_branches_do_not_split_blocks(self) -> None:
+        for text in ("rep stos %rax,%es:(%rdi)", "lock incl (%rdi)", "cs nopw 0x0(%rax,%rax,1)", "repz"):
+            with self.subTest(text=text):
+                insns = [(0x1000, "xor    %eax,%eax"), (0x1002, text), (0x1008, "ret")]
+                self.assertEqual(oc.build_basic_blocks(insns), [insns])
+
     def test_profiling_failure_restores_hooks_and_preserves_oracle_error(self) -> None:
         class Emulator:
             def __init__(self):

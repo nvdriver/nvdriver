@@ -36,6 +36,11 @@ COND_JUMPS = (
     "jg", "jge", "jl", "jle", "jo", "jno", "js", "jns",
     "jp", "jnp", "jrcxz", "jecxz",
 )
+# Words objdump prints before the mnemonic, for example "repz ret" and "notrack jmp".
+PREFIXES = (
+    "bnd", "notrack", "rep", "repz", "repnz", "lock", "data16", "addr32",
+    "cs", "ds", "es", "ss", "fs", "gs", "rex.w",
+)
 
 
 def parse_objdump_functions(asm_text: str, *, base_addr: int = 0) -> dict[str, list[tuple[int, str]]]:
@@ -63,6 +68,13 @@ def parse_objdump_functions(asm_text: str, *, base_addr: int = 0) -> dict[str, l
     return funcs
 
 
+def mnemonic(text: str) -> str:
+    """Return an instruction's mnemonic without its prefixes or a ",pn" / ",pt" branch hint."""
+    words = text.lower().split()
+    op = next((word for word in words if word not in PREFIXES), words[0])
+    return op.partition(",")[0]
+
+
 def build_basic_blocks(insns: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
     """Split a function's ordered instruction list into basic blocks."""
     if not insns:
@@ -70,7 +82,7 @@ def build_basic_blocks(insns: list[tuple[int, str]]) -> list[list[tuple[int, str
     addr_set = {addr for addr, _ in insns}
     leaders: set[int] = {insns[0][0]}
     for idx, (_addr, text) in enumerate(insns):
-        op = text.split()[0].lower()
+        op = mnemonic(text)
         is_cond = op in COND_JUMPS
         is_uncond = op in UNCOND_TERMINATORS
         if is_cond or is_uncond:
