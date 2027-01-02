@@ -191,7 +191,8 @@ impl SavedRegs {
 /// that walks gm107 table rows with its own counters, while this wraps the
 /// `RegisterIo` the load path drives, so each write the loader makes is saved
 /// without the loader knowing. The baseline read before each write is a
-/// divergence from stock, which reads nothing (stock divergence SD-5201).
+/// divergence from stock: the traced segment 56 issues six reads, but none of
+/// a register it writes, so stock keeps no baseline (stock divergence SD-5201).
 struct SavingIo<'a, R> {
     inner: &'a mut R,
     saved: &'a mut SavedRegs,
