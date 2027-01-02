@@ -91,6 +91,53 @@ class RelocatedNvKmsTableTest(unittest.TestCase):
         mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
         return mod
 
+    def test_mode_validation_follows_only_the_checked_non_index_path(self):
+        mod = self.load_generator()
+        modeset = pathlib.Path("kernel-open/nvidia-modeset/nvidia_rs_modeset.c")
+        nvkms = pathlib.Path("src/nvidia/src/nvkms/mod.rs")
+        source = (ROOT / modeset).read_text()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(mod, "ROOT", pathlib.Path(folder)):
+            root = mod.ROOT
+            (root / "nvidia-modeset.ko").touch()
+            for path in (modeset, nvkms):
+                (root / path).parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / nvkms, root / nvkms)
+
+            def audit(text, size=640):
+                (root / modeset).write_text(text)
+                with mock.patch.object(mod, "nvkms_param_sizes", return_value=[0] * 7 + [720, size]):
+                    return mod.audit_nvkms(root, root)
+
+            entries = audit(source)
+            for cmd, test in ((7, "test_validate_mode_index"), (8, "test_validate_mode")):
+                self.assertEqual(entries[cmd]["status"], "PORTED")
+                self.assertEqual(entries[cmd]["verification"], f"cargo test nvkms::tests::{test}")
+            self.assertIn("via nv_rs_modeset_validate_begin", entries[8]["note"])
+            self.assertEqual(audit(source, size=641)[8]["status"], "MISSING")
+
+            call = "rc = nv_rs_modeset_validate_begin(f, p, false, abi, req_len, reply_len, &ctx);"
+            dispatch = "rc = nv_rs_nvkms_validate_mode(p->address, p->size, abi,"
+            for old, new in (
+                ("return nv_rs_modeset_validate_mode(f, &p);", "return nv_rs_modeset_validate_mode_index(f, &p);"),
+                ("return nv_rs_modeset_validate_mode(f, &p);", "return nv_rs_modeset_validate_mode(f, NULL);"),
+                (call, "/* nv_rs_nvkms_validate_mode( */ " + call.replace("false", "true")),
+                (call, "return 0; " + call),
+                (call, "if (0) " + call),
+                (call, "/* " + call + " */"),
+                (call, '#if 0\n' + call + '\n#endif'),
+                (call, 'const char *unused = "nv_rs_nvkms_validate_mode(";'),
+                (call + " if (rc) return rc;", call + " if (rc) return 0;"),
+                (dispatch, "return 0; " + dispatch),
+                (dispatch, dispatch.replace("mode(", "mode_index(")),
+                ("if (is_index) rc = nv_rs_nvkms_validate_mode_index", "if (!is_index) rc = stub"),
+                ("ctx->req_buf = NULL; return rc;", "ctx->req_buf = NULL; return 0;"),
+            ):
+                with self.subTest(change=new):
+                    pattern = r"\s+".join(map(re.escape, old.split()))
+                    changed, count = re.subn(pattern, lambda _: new, source)
+                    self.assertEqual(count, 1)
+                    self.assertEqual(audit(changed)[8]["status"], "PARTIAL")
+
     def test_table_follows_elf_symbol_not_link_layout(self):
         import tempfile
         mod=self.load_generator()
