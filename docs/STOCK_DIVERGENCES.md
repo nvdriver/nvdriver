@@ -5740,6 +5740,20 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fb_c0e1_get_ecc_counts`, `fb_c0e1_get_ecc_addresses`, `fb_c0e1_get_latest_ecc_addresses`, `fb_c0e1_get_ecc_enabled_mask`, `fb_c0e1_get_ltc_ecc_counts`, `ecc_aggregate_keep_dram_only`, comments `stock divergence SD-148`), `src/nvidia/src/rmapi/gpu.rs` (`counts_dram_ecc_only`, `ecc_raw_enabled`, `c0e1_ecc_geometry`).
 - **Status**: Open.
 
+### SD-5109: the GP100 ECC state is refused when one of its registers reads as a PRI fault or all ones
+
+- **Stock:** 580.178.04 reads FECS `0x409658` (`_nv044344rm`, `_nv044316rm`, `_nv031925rm`, `_nv031929rm`,
+  `_nv031931rm`), `0x9a0470` (`_nv044321rm`) and `0x9a050c` (`_nv044317rm`) and decodes the bits without a test for a
+  PRI fault word (static reading, [A]).
+- **nvdriver:** a failed read, a PRI fault word (`0xbad00000` to `0xbadfffff`) or all ones in any of the three registers
+  refuses the whole state (`None`). Bit 0 of `0x9a050c` is not used instead. No runtime path calls the reader yet.
+- **Why:** the bits of a fault word are not ECC state, and decoding them would report units as on or off at random.
+- **Stock's likely reason:** Guess: stock reads these registers only when the GPU is up and expects the reads to work.
+- **Suspect it when:** once a runtime path uses the reader, a GP100 has no ECC state where stock reports one.
+- **Code:** `src/nvidia/src/gpu/gp100_ecc_state.rs` (`read_gp100_ecc_state_with_overrides`), comment `stock divergence
+  SD-5109`.
+- **Status:** open, not run on hardware.
+
 ## Pascal `GR_GET_INFO`
 
 ### SD-209: Pascal `GR_GET_INFO` answers 8 clip rectangles on every board

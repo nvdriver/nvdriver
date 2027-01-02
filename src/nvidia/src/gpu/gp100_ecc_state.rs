@@ -202,6 +202,7 @@ pub fn read_gp100_ecc_state_with_overrides(
     mut rd32: impl FnMut(u64) -> Option<u32>,
     overrides: Gp100EccOverrides,
 ) -> Option<Gp100EccDecoded> {
+    // Stock decodes PRI fault and all-ones words like any other (stock divergence SD-5109).
     let mut read = |addr: u64| rd32(addr).filter(|&word| !is_pri_fault_word(word));
     let fecs = read(FECS_ECC_READOUT)?;
     let reg_9a0470 = read(FBPA_ECC_STATE)?;
