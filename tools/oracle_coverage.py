@@ -20,6 +20,7 @@ import runpy
 import subprocess
 import sys
 from bisect import bisect_left
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -246,6 +247,16 @@ def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None
         "functions_profiled": len(reports),
         "functions": reports,
     }
+    # objdump prints one header per address, so an alias at an already
+    # disassembled address is covered by that address, not by its name.
+    disassembled = {addr for insns in disasm.values() for addr, _ in insns}
+    starts = {name: start for start, _size, name in emu.functions}
+    missing = sorted(
+        sym for sym in target_syms
+        if sym not in disasm and starts.get(sym) not in disassembled
+    )
+    if missing:
+        report["error"] = f"no disassembly for coverage targets: {', '.join(missing)}"
     if exit_code != 0:
         report["exit_code"] = exit_code
     return report
@@ -259,7 +270,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="Write JSON coverage report to file (not written if the objdump input cannot be staged)")
     args = ap.parse_args(argv)
 
-    report = profile_oracle_script(Path(args.script), symbols=args.symbol)
+    with redirect_stdout(sys.stderr):
+        report = profile_oracle_script(Path(args.script), symbols=args.symbol)
     if args.output and not report.get("error", "").startswith(STAGING_ERROR):
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -85,7 +85,8 @@ device configuration and fixed-clock evidence outside the runner.
     python -B paired_analysis.py --plan evidence/paired-plan-001.json --root evidence/paired --case stream-1-idle --output evidence/paired-analysis.json
 
 Analysis rereads and hashes raw data and rejects incomplete or mismatched
-pairs. Each observed NVML row must match the run's PCI address and all
+pairs. Timeline runs in a case must record the same `VK_DRIVER_FILES` value.
+Each observed NVML row must match the run's PCI address and all
 observed GPU UUIDs must agree across the case. A dedicated nvdriver run
 without NVML still relies on its PCI binding and executable's device report.
 Analysis reports a conservative distribution-free median ratio confidence
