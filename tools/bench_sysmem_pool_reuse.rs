@@ -6,8 +6,9 @@
 // Repeat with candidate ledger.rs and --cfg batch -o candidate.
 // Pin both processes to the same allowed CPU, alternate order, retain CSV.
 // CSV: request size, pool fill percent, repetitions, aggregate ns,
-// mutex acquisitions, p99 request ns. Measures host mutex and bookkeeping
-// only; fresh allocation and clear_highpage are represented by synthetic tokens.
+// mutex acquisitions, nearest-rank p99 request ns. Measures host mutex and
+// bookkeeping only; fresh allocation and clear_highpage are represented by
+// synthetic tokens.
 #![allow(dead_code)]
 #[path = "ledger.rs"]
 mod ledger;
@@ -88,7 +89,7 @@ fn main() {
             samples.sort_unstable();
             println!(
                 "{n},{fill},{rounds},{total},{calls},{}",
-                samples[(samples.len() - 1) * 99 / 100]
+                samples[(samples.len() * 99).div_ceil(100) - 1]
             );
         }
     }
