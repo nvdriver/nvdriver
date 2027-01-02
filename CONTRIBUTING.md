@@ -171,6 +171,7 @@ even when you are not building the driver module.
 make check                                           # cargo fmt, clippy, lib tests and generated-file checks
 make modules KERNEL_OUTPUT=/path/to/kernel/headers   # builds nvidia_rs.ko; needs Linux kernel headers
 pip install -r requirements-ci.txt                   # pinned ruff, actionlint and pyyaml
+python3 tools/test_nv_nice.py -v                       # separate offline CLI suite, outside discovery
 python3 -m unittest discover -s tests/offline
 SHELLCHECK_OPTS='-e SC2012' actionlint               # same shellcheck option as CI
 python3 tools/check_workflow_policy.py               # policy checks for .yml and .yaml workflows
