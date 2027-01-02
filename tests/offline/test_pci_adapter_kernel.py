@@ -1472,7 +1472,34 @@ static void test_bar_mmio_and_config_access(void)
     reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_read64(p, 0x48, &v64) == 0 && v64 == 0ULL);
     assert_wc_read64(1);
+
+    /* 4-byte-aligned WC byte copy: offset and length checks, then one memcpy_toio */
+    u8 src8[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    reset_mmio_counts();
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x80, src8, sizeof(src8)) == 0);
+    assert(M.memcpy_toio_calls == 1);
+    assert(g_bar1_mem[0x80] == 1 && g_bar1_mem[0x87] == 8 && g_bar1_mem[0x88] == 0);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x82, src8, 4) == -EINVAL);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x80, src8, 6) == -EINVAL);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x80, NULL, 4) == -EINVAL);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x1ffc, src8, 8) == -ERANGE);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x2000, src8, 4) == -ERANGE);
+    reset_mmio_counts();
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x80, src8, 0) == 0 && M.memcpy_toio_calls == 0);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x2000, src8, 0) == 0 && M.memcpy_toio_calls == 0);
     nv_rs_pci_bar1_wc_unmap(p);
+
+    /* Byte BAR0 accessors: width 1 allows any offset, bounds are checked against the BAR length */
+    reset_mmio_counts();
+    assert(nv_rs_pci_write8(p, 0x101, 0x1234u) == 0 && M.writeb_calls == 1);
+    assert(g_bar0_mem[0x101] == 0x34 && g_bar0_mem[0x100] == 0 && g_bar0_mem[0x102] == 0);
+    assert(nv_rs_pci_read8(p, 0x101, &v32) == 0 && v32 == 0x34u && M.readb_calls == 1);
+    assert(nv_rs_pci_read8(p, 0x102, &v32) == 0 && v32 == 0u);
+    assert(nv_rs_pci_read8(p, 0x3fff, &v32) == 0);
+    assert(nv_rs_pci_read8(p, 0x4000, &v32) == -ERANGE);
+    assert(nv_rs_pci_write8(p, 0x4000, 1u) == -ERANGE);
+    assert(nv_rs_pci_read32(p, 0x102, &v32) == -EINVAL);
+    assert(M.readb_calls == 3 && M.writeb_calls == 1 && M.readl_calls == 0 && M.writel_calls == 0);
 
     /* function_present & read_config32 validation */
     bool present = false;
