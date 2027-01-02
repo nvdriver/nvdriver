@@ -321,11 +321,14 @@ where
 /// 2. Two-phase fallback: lower clocks to `rated.clocks` at `current.upper_bound.rail`, then
 ///    lower rail to `rated.rail`.
 /// 3. Last resort: `restore_baseline`, a safe P8 reset (plus MCLK P8 if active) whose callback
-///    contract is: (a) preserve the current rail (or raise it to at least `expected_baseline.rail`
-///    if currently lower) so the rail supports any potentially live clocks until reduced clocks
-///    `<= expected_baseline.clocks` are programmed and confirmed, and (b) only *after* clock
-///    reduction is confirmed, lower the rail to a target in `[expected_baseline.rail, rated.rail]`,
-///    returning the confirmed baseline [`OperatingPoint`] validated by `is_safe_baseline`.
+///    contract is: (a) before programming clocks, ensure the rail supports all potentially active
+///    live clocks and `expected_baseline.clocks` — never lowering the rail first, and raising it
+///    first when the live state may already be undervolted (for example after a warm VF refresh
+///    or partial failure; if raising the rail fails, abort and return `Err` without lowering the
+///    rail), (b) program and confirm reduced P8 clocks `<= expected_baseline.clocks` while that
+///    safe rail is held, and (c) only *after* clock reduction is confirmed, lower the rail to a
+///    target in `[expected_baseline.rail, rated.rail]`, returning the confirmed baseline
+///    [`OperatingPoint`] validated by `is_safe_baseline`.
 ///
 /// Clocks-first recovery stages (1 and 2) run only from a confirmed state (`current.is_confirmed()`)
 /// with `current.lower_bound.clocks >= rated.clocks` and `current.lower_bound.rail >= rated.rail`,
@@ -439,11 +442,19 @@ where
 /// Sorted ladder of PMU-evaluated Boost 3.0 operating points, anchored at `rated_idx`
 /// with optional sub-rated power/thermal cap entries below (`0..rated_idx`) and
 /// boost entries above (`(rated_idx + 1)..len`).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Eq)]
 pub struct Boost3Ladder {
     points: [OperatingPoint; MAX_LADDER_POINTS],
     len: usize,
     rated_idx: usize,
+}
+
+impl PartialEq for Boost3Ladder {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len
+            && self.rated_idx == other.rated_idx
+            && self.points[..self.len] == other.points[..other.len]
+    }
 }
 
 impl Default for Boost3Ladder {
@@ -579,6 +590,57 @@ impl Boost3Ladder {
     /// The validated rated operating point anchored in this ladder, if populated.
     pub fn rated_point(&self) -> Option<OperatingPoint> {
         self.get(self.rated_idx)
+    }
+
+    /// True when the ladder is populated and its anchored rated point satisfies `required_rated`
+    /// (rail supports `required_rated.rail` and clocks do not exceed `required_rated.clocks`).
+    /// Returns `false` for an empty or stale ladder whose boost rungs may carry voltages below a
+    /// warmer `stored_rated`.
+    pub fn is_fresh_for(&self, required_rated: OperatingPoint) -> bool {
+        self.rated_point().is_some_and(|lr| {
+            rail_supports(lr.rail, required_rated.rail)
+                && clocks_at_or_below(lr.clocks, required_rated.clocks)
+        })
+    }
+
+    /// Clear the ladder when it is stale relative to `required_rated`, preventing any stale boost
+    /// entries from being read until the ladder is rebuilt against the refreshed VF curve.
+    /// Returns `true` if a populated stale ladder was cleared.
+    pub fn invalidate_if_stale(&mut self, required_rated: OperatingPoint) -> bool {
+        if self.len > 0 && !self.is_fresh_for(required_rated) {
+            self.len = 0;
+            self.rated_idx = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return entry `idx` only when the ladder is fresh for `required_rated` (preventing boost
+    /// selection from a stale cold ladder whose above-rated entries sit below a warmer
+    /// `required_rated.rail`).
+    pub fn get_for_rated(
+        &self,
+        idx: usize,
+        required_rated: OperatingPoint,
+    ) -> Option<OperatingPoint> {
+        if !self.is_fresh_for(required_rated) {
+            return None;
+        }
+        self.get(idx)
+    }
+
+    /// Like [`Self::cap_index_for_voltage`], but returns `None` when the ladder is stale for
+    /// `required_rated` so callers cannot select boost rungs before rebuilding the ladder.
+    pub fn cap_index_for_rated_voltage(
+        &self,
+        required_rated: OperatingPoint,
+        vrel_uv: u32,
+    ) -> Option<usize> {
+        if !self.is_fresh_for(required_rated) {
+            return None;
+        }
+        Some(self.cap_index_for_voltage(vrel_uv))
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -1396,6 +1458,7 @@ mod tests {
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(ladder.is_empty());
+        assert_eq!(ladder, Boost3Ladder::empty());
 
         // Frequency regressions anywhere in the VF curve MUST fail closed and clear any
         // previously populated ladder:
@@ -2781,11 +2844,40 @@ mod tests {
         );
         assert_eq!(refreshed, warm_live);
         // Ordering A: `stored_rated` updated before the ladder is rebuilt -> stale cold ladder
-        // entry (843.75 mV) must be rejected in favor of warm `stored_rated` (862.5 mV).
+        // entry (843.75 mV) must be rejected in favor of warm `stored_rated` (862.5 mV), AND
+        // gated boost lookups must refuse to expose stale above-rated rungs (e.g. 850 mV < 862.5 mV)
+        // until the ladder is rebuilt against the warm curve.
+        let cold_boost_idx = ladder.rated_idx() + 1;
+        let cold_boost_pt = ladder.get(cold_boost_idx).unwrap();
+        assert!(cold_boost_pt.rail.target_uv < warm_live.rail.target_uv);
         assert_eq!(
             select_rated_operating_point(boot_peak, Some((&ladder, refreshed))),
             warm_live
         );
+        assert!(!ladder.is_fresh_for(refreshed));
+        assert_eq!(ladder.get_for_rated(cold_boost_idx, refreshed), None);
+        assert_eq!(
+            ladder.cap_index_for_rated_voltage(refreshed, 1_068_750),
+            None
+        );
+        // Clearing a stale populated ladder via `invalidate_if_stale` makes it compare equal to
+        // `Boost3Ladder::empty()` (manual `PartialEq` ignores unpublished trailing slots).
+        let mut stale_copy = Boost3Ladder::empty();
+        stale_copy
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &cold_status,
+                &test_regulator(),
+                boot_peak,
+                152_000,
+                1_068_750,
+            )
+            .unwrap();
+        assert_eq!(stale_copy, ladder);
+        assert!(stale_copy.invalidate_if_stale(refreshed));
+        assert!(stale_copy.is_empty());
+        assert_eq!(stale_copy, Boost3Ladder::empty());
         // Downward-clock `stored_rated` before ladder rebuild -> stale higher-clock ladder rejected.
         let lower_stored = test_point(2_000_000, 862_500);
         assert_eq!(
@@ -2808,6 +2900,13 @@ mod tests {
             .unwrap();
         let ladder_rated = ladder.rated_point().unwrap();
         assert_eq!(ladder_rated, warm_live);
+        assert!(ladder.is_fresh_for(refreshed));
+        let warm_cap_idx = ladder
+            .cap_index_for_rated_voltage(refreshed, 1_068_750)
+            .unwrap();
+        assert!(warm_cap_idx > ladder.rated_idx());
+        let warm_boost = ladder.get_for_rated(warm_cap_idx, refreshed).unwrap();
+        assert!(warm_boost.rail.target_uv >= warm_live.rail.target_uv);
         // Populated warm ladder takes precedence over cold `stored_rated` (same clocks OR lower
         // clocks from an earlier downward refresh at lower voltage).
         assert_eq!(
@@ -3547,6 +3646,87 @@ mod tests {
             FailClosedOutcome::RestoredToBaseline(NvStatus::NOT_SUPPORTED)
         );
         assert_eq!((hw_boost.gpc_khz, hw_boost.rail_uv), (1_215_000, 781_250));
+
+        // Stateful recovery from an already-undervolted mixed-direction state (3300 MHz @ 843.75 mV
+        // after a warm VF refresh raised rated to 3164 MHz @ 862.5 mV and 3300 MHz requires 900 mV):
+        // (1) `restore_baseline` must FIRST raise the rail to >= 900 mV, THEN lower clocks to P8,
+        //     THEN lower the rail to 781.25 mV (never lowering the rail while clocks are 3300 MHz).
+        let warm_rated_uv = test_point(rated.clocks.gpc_khz, 862_500);
+        let mixed_undervolted = test_point(3_300_000, 843_750);
+        let mut hw_uv = SimHw {
+            gpc_khz: mixed_undervolted.clocks.gpc_khz,
+            rail_uv: mixed_undervolted.rail.target_uv,
+        };
+        let mut hw_uv_cur = TrackedOperatingPoint::confirmed(mixed_undervolted);
+        let mut uv_ops = std::vec::Vec::new();
+        let uv_ok = execute_fail_closed_step_down(
+            &mut hw_uv,
+            &mut hw_uv_cur,
+            warm_rated_uv,
+            baseline,
+            |_| false,
+            |_, _| unreachable!("undervolted rail 843.75 mV < 862.5 mV skips direct transition"),
+            |_, _| unreachable!("undervolted rail skips FLL fallback"),
+            |_, _| unreachable!(),
+            |hw| {
+                // Step (a): raise rail to safe recovery voltage (900 mV >= warm req for 3300 MHz)
+                assert!(hw.rail_uv < 900_000);
+                hw.rail_uv = 900_000;
+                uv_ops.push(("raise_rail", hw.gpc_khz, hw.rail_uv));
+                // Step (b): lower clocks to P8 while safe rail is held
+                hw.gpc_khz = baseline.clocks.gpc_khz;
+                assert!(hw.rail_uv >= 900_000);
+                uv_ops.push(("lower_clocks", hw.gpc_khz, hw.rail_uv));
+                // Step (c): lower rail to P8 only after reduced clocks are confirmed
+                hw.rail_uv = baseline.rail.target_uv;
+                assert_eq!(hw.gpc_khz, baseline.clocks.gpc_khz);
+                uv_ops.push(("lower_rail", hw.gpc_khz, hw.rail_uv));
+                Ok(baseline)
+            },
+        );
+        assert_eq!(
+            uv_ok,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+        );
+        assert_eq!(
+            uv_ops,
+            std::vec![
+                ("raise_rail", 3_300_000, 900_000),
+                ("lower_clocks", 1_215_000, 900_000),
+                ("lower_rail", 1_215_000, 781_250),
+            ]
+        );
+        // (2) If raising the rail fails, `restore_baseline` aborts without lowering the rail and
+        //     `execute_fail_closed_step_down` fails closed with invalidated bounds.
+        let mut hw_uv_fail = SimHw {
+            gpc_khz: mixed_undervolted.clocks.gpc_khz,
+            rail_uv: mixed_undervolted.rail.target_uv,
+        };
+        let mut hw_uv_fail_cur = TrackedOperatingPoint::confirmed(mixed_undervolted);
+        let uv_err = execute_fail_closed_step_down(
+            &mut hw_uv_fail,
+            &mut hw_uv_fail_cur,
+            warm_rated_uv,
+            baseline,
+            |_| false,
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |hw| {
+                assert_eq!(hw.rail_uv, 843_750);
+                Err(NvStatus::NOT_SUPPORTED)
+            },
+        );
+        assert_eq!(
+            uv_err,
+            FailClosedOutcome::Failed {
+                err: NvStatus::INVALID_LOCK_STATE,
+                clocks_lowered: false,
+            }
+        );
+        assert_eq!(hw_uv_fail.rail_uv, 843_750); // never lowered on rail-raise failure
+        assert_eq!(hw_uv_fail_cur.upper_bound, MAX_POINT);
+        assert_eq!(hw_uv_fail_cur.lower_bound, ZERO_POINT);
 
         // Retry after two-phase FLL succeeded and transport died before voltage (`record_clocks_lowered`
         // left `confirmed == false` while retaining rated clock & boosted rail lower bounds):
