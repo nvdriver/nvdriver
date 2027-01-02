@@ -250,6 +250,8 @@ int main(void){
  p.pending_timeout=true;
  CHECK(nv_rs_pci_quiesce_retained_dma(lease)==-ETIMEDOUT);
  nv_rs_pci_mark_removed(lease);
+ CHECK(nv_rs_pci_is_removed(lease)&&!nv_rs_pci_is_disconnected(lease));
+ p.disconnected=true;CHECK(nv_rs_pci_is_disconnected(lease));p.disconnected=false;
  nv_rs_pci_put(lease);
  CHECK(nv_rs_pci_open(&p,&second_lease)==-ETIMEDOUT&&!second_lease);
  CHECK(nv_rs_pci_quiesce_dma(lease)==-ENODEV);
@@ -452,6 +454,19 @@ int main(void){
      CHECK(hda.dev.power.runtime_usage == 1 && hda.references == 2);
      nv_rs_pci_put(lease); clean(&p);
      CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+
+     /* close_access refuses new wakes without draining; the paired release still drops the hold. */
+     p = initial(); p.bus = 9; p.slot = 0; p.function = 0;
+     CHECK(!nv_rs_pci_open(&p, &lease));
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     nv_rs_pci_close_access(lease);
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == -ENODEV);
+     CHECK(hda.dev.power.runtime_usage == 1 && hda.references == 2 && lease->audio_pm_refs == 1);
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     CHECK(lease->audio_pm_refs == 0 && lease->audio_pm_dev == NULL);
+     CHECK(mock_hda_codec.power.runtime_usage == 0 && mock_hda_codec_refs == 0);
+     nv_rs_pci_put(lease); clean(&p);
 
      /* Skip gracefully on system sleep, disabled runtime PM, wrong PCI class, or missing sibling. */
      p = initial(); p.bus = 9; p.slot = 0; p.function = 0;
