@@ -21727,7 +21727,9 @@ fn modeset_rm_import_refuses_raw_compressed_video() {
 
     let _engine_lock = lock_test_engine_pool();
     let fixture = test_rmapi_node();
-    let _node_lock = RmapiNodeLockGuard::acquire();
+    // SAFETY: The host test can block, takes the node lock after the engine lock,
+    // and drops the guard on this thread.
+    let _node_lock = unsafe { RmapiNodeLockGuard::acquire() };
     let gpu = add_test_gpu(fixture.node, 42, 0x2204, 0x1720_00a1);
     // SAFETY: The fixture owns the live node and the node lock protects the imported handles and queries.
     unsafe {
