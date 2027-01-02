@@ -5825,8 +5825,11 @@ pub(crate) mod tests {
         let timeout = make_free_reply(ST_TIMEOUT);
         let gone = make_free_reply(ST_OBJECT_NOT_FOUND);
         let free = fw::function::FREE;
+        let replies: [(u32, &[u8]); 2] = [(free, &timeout), (free, &gone)];
         for device_goes in [false, true] {
-            with_zero_fb_replies(&[(free, &timeout), (free, &gone)], |g| {
+            // the device's own free takes the group with it: no second FREE for the group
+            let replies = if device_goes { &replies[..1] } else { &replies[..] };
+            with_zero_fb_replies(replies, |g| {
                 g.objs.test_seed_tsg(0, 1, 3, 1);
                 g.objs.tsg[0].parent = 2;
                 assert_eq!(tsg_dup(g, 1, 3, 4, 0x40), Ok(()));
