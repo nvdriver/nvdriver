@@ -10,9 +10,16 @@
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
+#include <linux/pci.h>
 #include <linux/uaccess.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+
+#ifdef NV_RS_HAVE_LINUX_APERTURE_H
+#include <linux/aperture.h>
+#elif defined(NV_RS_HAVE_DRM_APERTURE_H)
+#include <drm/drm_aperture.h>
+#endif
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_modes.h>
@@ -790,6 +797,20 @@ static int nv_rs_kdrm_probe(struct auxiliary_device *adev,
     rc = nv_rs_kdrm_objects(kdrm);
     if (rc)
         return rc;
+    /* Hand off simpledrm/efifb/vesafb only after KMS object setup succeeds and before
+     * drm_dev_register so a failed setup leaves the firmware framebuffer intact. */
+    if (adev->dev.parent && dev_is_pci(adev->dev.parent)) {
+        struct pci_dev *pdev = to_pci_dev(adev->dev.parent);
+#ifdef NV_RS_HAVE_LINUX_APERTURE_H
+        rc = aperture_remove_conflicting_pci_devices(pdev, nv_rs_kdrm_driver.name);
+        if (rc)
+            return rc;
+#elif defined(NV_RS_HAVE_DRM_APERTURE_H)
+        rc = drm_aperture_remove_conflicting_pci_framebuffers(pdev, &nv_rs_kdrm_driver);
+        if (rc)
+            return rc;
+#endif
+    }
     drm_info(&kdrm->drm, "driving the %s output\n",
              kdrm->kind == NV_RS_KEPLER_OUTPUT_DVI ? "DVI" : "DisplayPort");
     auxiliary_set_drvdata(adev, kdrm);
