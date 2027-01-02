@@ -789,6 +789,9 @@ impl ReplayableFaultRing {
             slot.inst_ptr = core::hint::black_box(0);
             slot.page_va = core::hint::black_box(0);
         }
+        for mapped in &mut self.carried_mapped {
+            *mapped = core::hint::black_box(false);
+        }
         for slot in &mut self.released {
             slot.inst_ptr = core::hint::black_box(0);
             slot.page_va = core::hint::black_box(0);
@@ -5155,6 +5158,30 @@ mod tests {
         );
         assert!(!ring_state.pending_cancel_global);
         assert_eq!(ring_state.cancelled_len, 0);
+    }
+
+    /// `reset` leaves the carry's mapped marks as [`ReplayableFaultRing::new`] does (randomchaos7800-hub, review
+    /// 6587999850).
+    #[test]
+    fn reset_clears_the_carried_mapped_marks() {
+        let mut ring_state = ReplayableFaultRing::new();
+        let mut a = CoalescedFault::empty();
+        a.inst_ptr = 0x3_fbfd_4000;
+        a.page_va = 0x7000_0000;
+        assert!(ring_state.carry_cancelled(&a));
+        released_all_but_one(&mut ring_state);
+        let mut filler = CoalescedFault::empty();
+        filler.inst_ptr = 0x9_0000;
+        filler.page_va = 0x7f40_0000_0000;
+        assert!(ring_state.hold_released(&filler));
+        // The released set is full, so the mapped identity stays in the carry, marked mapped.
+        ring_state.release_mapped_carried(&mut OneLivePage);
+        assert!(ring_state.carried_mapped[0]);
+        ring_state.reset();
+        assert_eq!(
+            ring_state.carried_mapped,
+            ReplayableFaultRing::new().carried_mapped
+        );
     }
 
     /// A global cancel retained from an earlier pass takes the carried identities to the recovery queue before it goes
