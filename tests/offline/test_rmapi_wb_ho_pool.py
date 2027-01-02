@@ -234,7 +234,7 @@ struct shrinker {
 };
 struct kernel_param { void *arg; };
 struct device { int dummy; };
-struct nv_rs_ext_release_work { struct work_struct work; };
+struct nv_rs_ext_release_work { struct list_head list; };
 struct nv_rs_rmapi_gpu_node {
     bool gsp_rm_gpu;
     bool wb_ho_tracked;
@@ -574,7 +574,6 @@ static char nv_rs_profile_version[32];
 static bool nv_rs_ga10x_gsp_enabled(void) { return g_ga10x_gsp; }
 static int system_memory_pool_retain_mb;
 static u64 nv_rs_rmapi_total_atomic_pins;
-static void *nv_rs_ext_release_wq;
 
 static unsigned int get_order(unsigned long size)
 {
@@ -807,7 +806,7 @@ static void unpin_user_pages_dirty_lock(struct page **p, u64 n, bool w)
 static void nv_rs_rmapi_put_sources(void *s, u64 n) { (void)s; (void)n; }
 static void nv_rs_rmapi_shared_release(void *e) { (void)e; }
 static void nv_rs_gtt_release(u64 count) { (void)count; abort(); /* no spilled allocation here */ }
-static void nv_rs_ext_release_work_fn(struct work_struct *w) { (void)w; }
+static void nv_rs_ext_release_enqueue(struct nv_rs_ext_release_work *rel) { (void)rel; }
 static int nv_rs_sysmem_make_wc(struct page **p, u64 n)
 {
     int rc = 0;

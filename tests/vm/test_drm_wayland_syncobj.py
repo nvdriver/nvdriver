@@ -60,6 +60,7 @@ class TestDrmSemsurfRefcount(unittest.TestCase):
         funcs = "\n".join(
             [
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
+                extract_function(source, "static void nv_rs_semsurf_queue_signal_wcb("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wait_list("),
                 extract_function(source, "static void nv_rs_semsurf_drop_queued("),
                 extract_function(source, "static int nv_rs_semsurf_signal_retry("),
@@ -105,7 +106,6 @@ static inline void complete_all(struct completion *c) { c->done = true; }
 
 static inline void refcount_set(refcount_t *r, int n) { r->refs = n; }
 static inline void refcount_inc(refcount_t *r) { assert(r->refs > 0); r->refs++; }
-static inline void refcount_dec(refcount_t *r) { assert(r->refs > 1); r->refs--; }
 static inline bool refcount_dec_and_test(refcount_t *r) {
     assert(r->refs > 0);
     return --r->refs == 0;
@@ -134,6 +134,7 @@ static inline void list_splice_init(struct list_head *list, struct list_head *he
         INIT_LIST_HEAD(list);
     }
 }
+
 #define list_first_entry(h, type, member) container_of((h)->next, type, member)
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
 #define list_for_each_entry_safe(pos, n, head, member) \
@@ -144,7 +145,12 @@ static inline void list_splice_init(struct list_head *list, struct list_head *he
 
 struct dma_fence { int refs; u64 context; u64 seqno; };
 struct dma_fence_cb { int dummy; };
-struct work_struct { int dummy; };
+struct work_struct;
+typedef void (*work_func_t)(struct work_struct *);
+struct work_struct { work_func_t func; };
+struct delayed_work { struct work_struct work; bool pending; unsigned long delay; };
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+#define usecs_to_jiffies(us) ((unsigned long)(us) / 1000UL)
 struct workqueue_struct { int dummy; };
 struct nv_rs_kms_semsurf { int id; };
 struct drm_gem_object { int refs; };
@@ -167,7 +173,9 @@ struct nv_rs_semsurf_wait_cb {
     struct dma_fence_cb cb;
     struct list_head node;
     struct list_head pending_link;
-    struct work_struct signal_work;
+    struct delayed_work signal_work;
+    struct list_head signal_work_link;
+    unsigned int signal_runs;
     struct completion handoff_done;
     struct dma_fence *in_fence;
     refcount_t refs;
@@ -183,13 +191,13 @@ struct nv_rs_semsurf_wait_cb {
 };
 
 static spinlock_t nv_rs_pending_waits_lock;
+static spinlock_t nv_rs_signal_work_lock;
+static LIST_HEAD(nv_rs_signal_work_list);
 static struct workqueue_struct dummy_wq;
-static struct workqueue_struct *nv_rs_fence_wq = &dummy_wq;
+#define NV_RS_SYSTEM_PERCPU_WQ (&dummy_wq)
+static void nv_rs_semsurf_wait_cb_work(struct work_struct *work);
 static bool nv_rs_drm_exiting = false;
 static bool in_atomic_ctx = false;
-static bool mock_queue_fail = false;
-static struct work_struct *queued_wq_work = NULL;
-static struct work_struct *scheduled_sys_work = NULL;
 static int mod_refs = 0;
 static int live_allocs = 0;
 static int mock_signal_calls = 0;
@@ -220,22 +228,24 @@ static void kfree(void *p) {
     live_allocs--;
     free(p);
 }
-static bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
+/* One pending bit per delayed_work, as in the kernel: a second queue while pending returns false. */
+static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay) {
     assert(wq == &dummy_wq);
     /* Handoff invariant: nv_rs_pending_waits_lock must remain held across
-     * pending_link removal and queue_work so close cannot slip in between. */
+     * pending_link removal and publishing the wcb so close cannot slip in between. */
     if (in_atomic_ctx)
         assert(nv_rs_pending_waits_lock == 1);
-    if (mock_queue_fail) return false;
-    queued_wq_work = w;
+    if (dw->pending) return false;
+    dw->pending = true;
+    dw->delay = delay;
     return true;
 }
-static bool schedule_work(struct work_struct *w) {
-    if (in_atomic_ctx)
-        assert(nv_rs_pending_waits_lock == 1);
-    if (mock_queue_fail) return false;
-    scheduled_sys_work = w;
-    return true;
+/* Run a pending delayed_work the way a kworker would (process context). */
+static void run_dwork(struct delayed_work *dw) {
+    assert(!in_atomic_ctx);
+    assert(dw->pending);
+    dw->pending = false;
+    dw->work.func(&dw->work);
 }
 
 static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 pre, u64 val) {
@@ -266,6 +276,8 @@ static struct nv_rs_semsurf_wait_cb *alloc_wcb(struct nv_rs_gem_object *gem,
     live_allocs++;
     INIT_LIST_HEAD(&wcb->node);
     INIT_LIST_HEAD(&wcb->pending_link);
+    INIT_LIST_HEAD(&wcb->signal_work_link);
+    wcb->signal_work.work.func = nv_rs_semsurf_wait_cb_work;
     init_completion(&wcb->handoff_done);
     refcount_set(&wcb->refs, 1);
     wcb->in_fence = fence;
@@ -290,82 +302,76 @@ int main(void) {
     gem.semsurf = &ss;
     INIT_LIST_HEAD(&gem.fence_signal_list);
 
-    /* 1. Atomic dma_fence_cb enqueues & schedules signal_work without signaling in atomic ctx. */
+    /* 1. Atomic dma_fence_cb publishes the wcb to the callback worker without signaling in atomic ctx.
+     *    The callback's own ref is dropped under fence_signal_lock; the FIFO node and the worker
+     *    link keep it non-final (kfree/drm_gem_object_put assert !in_atomic_ctx). */
     wcb = alloc_wcb(&gem, &ss, &fence, 99);
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
-    assert(wcb->fired && queued_wq_work == &wcb->signal_work);
+    assert(wcb->fired && wcb->signal_work.pending && wcb->signal_work.delay == 0);
+    assert(!list_empty(&wcb->signal_work_link) && wcb->refs.refs == 2);
     assert(mock_signal_calls == 0 && gem.base.refs == 2 && mod_refs == 1 && fence.refs == 1);
 
-    /* 2. Transient -EAGAIN retries in worker and succeeds; all refs drop cleanly. */
+    /* Transient busy responses are retried in the same worker. */
     mock_eagain_budget = 2;
-    nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    run_dwork(&wcb->signal_work);
     assert(mock_signal_calls == 3 && signaled_log_n == 1 && signaled_log[0] == 99);
-    assert(list_empty(&gem.fence_signal_list));
+    assert(list_empty(&gem.fence_signal_list) && list_empty(&nv_rs_signal_work_list));
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
-    /* A deferred registration keeps its original work and list references
-     * across allocation pressure, then publishes exactly once. */
     wcb = alloc_wcb(&gem, &ss, &fence, 100);
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     mock_signal_rc = -ENOMEM;
-    queued_wq_work = NULL;
-    nv_rs_semsurf_wait_cb_work(&wcb->signal_work);
-    assert(!list_empty(&gem.fence_signal_list) && queued_wq_work == &wcb->signal_work);
-    assert(wcb->refs.refs == 2 && !atomic_read(&gem.fence_signal_err));
-    assert(wcb->retry_us == 1000);
-    for (unsigned i = 0; i < 6; i++)
-        nv_rs_semsurf_wait_cb_work(queued_wq_work);
-    assert(wcb->retry_us == 16000 && wcb->refs.refs == 2);
+    for (unsigned i = 0; i < 7; i++) {
+        run_dwork(&wcb->signal_work);
+        assert(wcb->signal_work.pending && wcb->refs.refs == 2);
+    }
+    assert(wcb->retry_us == 16000);
     mock_signal_rc = 0;
-    nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    run_dwork(&wcb->signal_work);
     assert(signaled_log_n == 2 && signaled_log[1] == 100);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
     /* 3. Strict FIFO ordering: queued callback (val=5) drains BEFORE inline wait (val=1). */
     signaled_log_n = 0;
-    queued_wq_work = NULL;
     wcb = alloc_wcb(&gem, &ss, &fence, 5);
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
-    assert(queued_wq_work == &wcb->signal_work);
-    /* Inline -ENOENT path drains pending first, then signals val=1. */
+    assert(wcb->signal_work.pending);
+    /* Inline -ENOENT path drains pending first, waiting for a busy RM in place, then signals val=1. */
+    mock_eagain_budget = 2;
     nv_rs_semsurf_drain_pending(&gem);
     assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 0, 1) == 0);
     assert(signaled_log_n == 2 && signaled_log[0] == 5 && signaled_log[1] == 1);
-    /* Deferred worker runs later on empty list and drops its worker ref cleanly. */
-    nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    /* The worker runs later on an empty FIFO and drops its link ref cleanly. */
+    run_dwork(&wcb->signal_work);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
-    /* 4. Fallback to schedule_work when nv_rs_fence_wq == NULL, plus error propagation. */
-    nv_rs_fence_wq = NULL;
-    scheduled_sys_work = NULL;
+    /* 4. Error propagation from the worker. */
     wcb = alloc_wcb(&gem, &ss, &fence, 123);
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
-    assert(scheduled_sys_work == &wcb->signal_work);
     mock_signal_rc = -ERANGE;
-    nv_rs_semsurf_wait_cb_work(scheduled_sys_work);
+    run_dwork(&wcb->signal_work);
     mock_signal_rc = 0;
     assert(atomic_read(&gem.fence_signal_err) == -ERANGE);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
-    nv_rs_fence_wq = &dummy_wq;
 
-    /* 5. Rejected queue_work leaves wcb on fence_signal_list without freeing in atomic ctx,
-     *    and nv_rs_semsurf_drop_queued cleans it up safely in process context! */
+    /* Drop the FIFO reference while the callback work is pending. */
     wcb = alloc_wcb(&gem, &ss, &fence, 201);
-    mock_queue_fail = true;
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
-    mock_queue_fail = false;
-    assert(!list_empty(&gem.fence_signal_list) && wcb->refs.refs == 1);
+    assert(!list_empty(&gem.fence_signal_list) && !list_empty(&wcb->signal_work_link));
+    assert(wcb->refs.refs == 2);
     assert(gem.base.refs == 2 && mod_refs == 1 && fence.refs == 1 && live_allocs == 1);
     nv_rs_semsurf_drop_queued(&gem);
-    assert(list_empty(&gem.fence_signal_list));
+    assert(list_empty(&gem.fence_signal_list) && wcb->refs.refs == 1 && live_allocs == 1);
+    run_dwork(&wcb->signal_work);
+    assert(list_empty(&nv_rs_signal_work_list) && signaled_log_n == 2);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
     /* 6. fence_ctx_closing stops -EAGAIN retry loop after 1 attempt (no 20-retry spin). */
@@ -377,35 +383,31 @@ int main(void) {
     mock_eagain_budget = 0;
 
     /* 7. Fired callback racing after fence_ctx_closing: must NOT drop GEM/module/fence
-     *    refs in atomic context, must mark drop_only=true, and worker drops all refs
+     *    refs in atomic context, must mark drop_only=true, and the worker drops all refs
      *    in process context without calling semsurf_signal. */
     mock_signal_calls = 0;
-    queued_wq_work = NULL;
     wcb = alloc_wcb(&gem, &ss, &fence, 303);
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
     assert(wcb->fired && wcb->drop_only && wcb->handoff_done.done);
-    assert(queued_wq_work == &wcb->signal_work);
+    assert(wcb->signal_work.pending);
     assert(gem.base.refs == 2 && mod_refs == 1 && fence.refs == 1 && live_allocs == 1);
-    nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    run_dwork(&wcb->signal_work);
     assert(mock_signal_calls == 0);
     assert(list_empty(&gem.fence_signal_list));
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
-    /* 8. Fired callback after fence_ctx_closing with rejected queue_work: still atomic-safe,
-     *    dropped safely in process context by drop_queued with zero semsurf_signal calls. */
-    mock_signal_calls = 0;
+    /* Drop the FIFO reference while the callback work is pending. */
     wcb = alloc_wcb(&gem, &ss, &fence, 404);
-    mock_queue_fail = true;
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
-    mock_queue_fail = false;
     assert(wcb->fired && wcb->drop_only && wcb->handoff_done.done);
-    assert(!list_empty(&gem.fence_signal_list) && wcb->refs.refs == 1);
+    assert(!list_empty(&gem.fence_signal_list) && wcb->refs.refs == 2);
     assert(gem.base.refs == 2 && mod_refs == 1 && fence.refs == 1);
     nv_rs_semsurf_drop_queued(&gem);
+    run_dwork(&wcb->signal_work);
     assert(mock_signal_calls == 0 && list_empty(&gem.fence_signal_list));
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
@@ -414,16 +416,16 @@ int main(void) {
     gem.fence_ctx_closing = false;
     gem.fence_ctx_gen = 2;
     mock_signal_calls = 0;
-    queued_wq_work = NULL;
     wcb = alloc_wcb(&gem, &ss, &fence, 505);
     wcb->ctx_gen = 1;
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
-    assert(wcb->drop_only && queued_wq_work == &wcb->signal_work);
-    nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    assert(wcb->drop_only && wcb->signal_work.pending);
+    run_dwork(&wcb->signal_work);
     assert(mock_signal_calls == 0);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
+
     return 0;
 }
 """
@@ -444,9 +446,11 @@ int main(void) {
                 "static bool nv_rs_cancel_active_fences(struct nv_rs_gem_object *match_ctx);",
                 "static bool nv_rs_cancel_pending_waits(struct nv_rs_gem_object *match_ctx);",
                 "static void nv_rs_semsurf_drop_queued(struct nv_rs_gem_object *ctx_gem);",
+                "static void nv_rs_drain_semsurf_signal_work_for_ctx(struct nv_rs_gem_object *ctx_gem);",
+                extract_function(source, "static void nv_rs_take_work_list("),
                 extract_function(source, "static int nv_rs_gem_open_object("),
                 extract_function(source, "static void nv_rs_gem_close_object("),
-                extract_function(source, "static void nv_rs_fence_release_work("),
+                extract_function(source, "static void nv_rs_fence_release_drain_fn("),
                 extract_function(source, "static void nv_rs_fence_release("),
                 extract_function(source, "static void nv_rs_semsurf_waiter_fired("),
                 extract_function(source, "static void nv_rs_semsurf_force_complete("),
@@ -467,6 +471,8 @@ int main(void) {
                 extract_function(source, "static void nv_rs_semsurf_drop_wait_list("),
                 extract_function(source, "static void nv_rs_semsurf_drop_queued("),
                 extract_function(source, "static int nv_rs_semsurf_signal_retry("),
+                extract_function(source, "static void nv_rs_semsurf_queue_signal_wcb("),
+                extract_function(source, "static void nv_rs_drain_semsurf_signal_work_for_ctx("),
                 extract_function(source, "static void nv_rs_semsurf_drain_pending("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
@@ -522,6 +528,7 @@ struct completion { bool done; };
 #define spin_unlock_irqrestore(l, f) do { *(l) = 0; (void)(f); } while (0)
 #define lockdep_assert_held(m) ((void)(m))
 #define mutex_lock(m) ((void)(m))
+#define mutex_trylock(m) ((void)(m), true)
 #define mutex_unlock(m) ((void)(m))
 #define atomic_read(p) (*(p))
 #define atomic_set(p, v) do { *(p) = (v); } while (0)
@@ -534,7 +541,6 @@ static inline void wait_for_completion(struct completion *c) { assert(c->done); 
 
 static inline void refcount_set(refcount_t *r, int n) { r->refs = n; }
 static inline void refcount_inc(refcount_t *r) { assert(r->refs > 0); r->refs++; }
-static inline void refcount_dec(refcount_t *r) { assert(r->refs > 1); r->refs--; }
 static inline bool refcount_dec_and_test(refcount_t *r) {
     assert(r->refs > 0);
     return --r->refs == 0;
@@ -548,6 +554,7 @@ static inline bool list_empty(const struct list_head *h) { return h->next == h; 
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n;
 }
+static inline void list_add(struct list_head *n, struct list_head *h) { list_add_tail(n, h->next); }
 static inline void list_del_init(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e);
 }
@@ -601,16 +608,23 @@ struct dma_fence {
 };
 
 struct work_struct;
+struct delayed_work;
 typedef void (*work_func_t)(struct work_struct *work);
 struct work_struct {
     work_func_t func;
     bool queued;
+    struct delayed_work *owner;
 };
 struct delayed_work {
     struct work_struct work;
     bool pending;
 };
 struct workqueue_struct { int dummy; };
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+#define usecs_to_jiffies(us) ((unsigned long)(us) / 1000UL)
+#define list_for_each_entry(pos, head, member) \
+    for (pos = list_entry((head)->next, typeof(*pos), member); &pos->member != (head); \
+         pos = list_entry(pos->member.next, typeof(*pos), member))
 
 struct drm_device { void *dev_private; };
 struct drm_file { int unused; };
@@ -672,7 +686,7 @@ struct nv_rs_semsurf_fence {
     struct nv_rs_kms_semsurf *semsurf;
     struct nv_rs_kms_semsurf_waiter *waiter;
     struct delayed_work timeout_work;
-    struct work_struct release_work;
+    struct list_head release_link;
     u64 ctx_gen;
     u64 wait_value;
     u64 sem_index;
@@ -701,7 +715,9 @@ struct nv_rs_semsurf_wait_cb {
     struct dma_fence_cb cb;
     struct list_head node;
     struct list_head pending_link;
-    struct work_struct signal_work;
+    struct delayed_work signal_work;
+    struct list_head signal_work_link;
+    unsigned int signal_runs;
     struct completion handoff_done;
     struct dma_fence *in_fence;
     refcount_t refs;
@@ -725,7 +741,7 @@ struct drm_nvidia_semsurf_fence_wait_params {
 static bool nv_rs_drm_exiting = false;
 static unsigned long jiffies = 1000UL;
 static struct workqueue_struct dummy_wq;
-static struct workqueue_struct *nv_rs_fence_wq = &dummy_wq;
+#define NV_RS_SYSTEM_PERCPU_WQ (&dummy_wq)
 static spinlock_t nv_rs_active_fences_lock;
 static struct list_head nv_rs_active_fences = { &nv_rs_active_fences, &nv_rs_active_fences };
 static spinlock_t nv_rs_pending_waits_lock;
@@ -737,7 +753,6 @@ static int g_mod_put_calls = 0;
 static int g_live_allocs = 0;
 static bool g_try_mod_fail = false;
 static bool g_oom_fail = false;
-static bool g_queue_w_fail = false;
 static bool g_queue_dw_fail = false;
 static int g_add_cb_mode = 0; /* 0=normal, 1=fire+drain immediately, 2=close ctx during add_cb, 3=return -EINVAL */
 static bool g_fire_during_remove_cb = false;
@@ -811,57 +826,96 @@ static struct drm_gem_object *drm_gem_object_lookup(struct drm_file *fp, u32 h) 
     g_lookup_gem->base.refs++;
     return &g_lookup_gem->base;
 }
-static void INIT_WORK(struct work_struct *w, work_func_t fn) { w->func = fn; w->queued = false; }
 static void INIT_DELAYED_WORK(struct delayed_work *dw, work_func_t fn) {
-    dw->work.func = fn; dw->work.queued = false; dw->pending = false;
+    dw->work.func = fn; dw->work.queued = false; dw->work.owner = dw; dw->pending = false;
 }
-static bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
-    (void)wq;
-    if (g_queue_w_fail || w->queued) return false;
-    w->queued = true;
-    assert(g_wq_count < 64);
-    g_wq_items[g_wq_count++] = w;
-    return true;
+#define DECLARE_DELAYED_WORK(n, fn) struct delayed_work n = { .work = { .func = (fn), .owner = &(n) } }
+/* The driver's fence release drainer: one delayed_work on the system queue, queued with delay 0. */
+static void nv_rs_fence_release_drain_fn(struct work_struct *work);
+static void nv_rs_semsurf_wait_cb_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_fence_release_dwork, nv_rs_fence_release_drain_fn);
+static spinlock_t nv_rs_fence_release_lock;
+static LIST_HEAD(nv_rs_fence_release_list);
+static spinlock_t nv_rs_signal_work_lock;
+static LIST_HEAD(nv_rs_signal_work_list);
+
+static bool mock_is_shared_dwork(const struct delayed_work *dw) {
+    return dw == &nv_rs_fence_release_dwork;
 }
-static bool schedule_work(struct work_struct *w) { return queue_work(NULL, w); }
+/* Caller holds the queue lock. */
+static void mock_fifo_remove(struct work_struct *w) {
+    for (int i = 0; i < g_wq_count; i++) {
+        if (g_wq_items[i] == w) {
+            memmove(&g_wq_items[i], &g_wq_items[i + 1], (size_t)(g_wq_count - i - 1) * sizeof(w));
+            g_wq_count--;
+            w->queued = false;
+            return;
+        }
+    }
+}
+/* One pending bit per delayed_work, as in the kernel. Delay 0 puts the work on the FIFO a kworker runs;
+ * a timer (delay > 0) only marks it pending. g_queue_dw_fail refuses timers, never the release drainer. */
 static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long d) {
-    (void)wq; (void)d;
-    if (g_queue_dw_fail || dw->pending) return false;
+    (void)wq;
+    (void)0;
+    if ((g_queue_dw_fail && !mock_is_shared_dwork(dw)) || dw->pending) {
+        (void)0;
+        return false;
+    }
     dw->pending = true;
+    if (d == 0) {
+        dw->work.queued = true;
+        assert(g_wq_count < 64);
+        g_wq_items[g_wq_count++] = &dw->work;
+    }
+    (void)0;
     return true;
-}
-static bool schedule_delayed_work(struct delayed_work *dw, unsigned long d) {
-    return queue_delayed_work(NULL, dw, d);
 }
 static bool cancel_delayed_work(struct delayed_work *dw) {
-    if (!dw->pending) return false;
+    bool ret;
+    (void)0;
+    ret = dw->pending;
     dw->pending = false;
-    return true;
+    if (dw->work.queued)
+        mock_fifo_remove(&dw->work);
+    (void)0;
+    return ret;
 }
 static bool cancel_delayed_work_sync(struct delayed_work *dw) {
     return cancel_delayed_work(dw);
 }
-static void flush_workqueue(struct workqueue_struct *wq) {
-    (void)wq;
-    while (g_wq_count > 0) {
-        struct work_struct *w = g_wq_items[0];
-        memmove(&g_wq_items[0], &g_wq_items[1], (size_t)(g_wq_count - 1) * sizeof(w));
-        g_wq_count--;
-        w->queued = false;
+/* flush_delayed_work(): a pending item (queued or on its timer) runs now; returns whether it was pending. */
+static bool flush_delayed_work(struct delayed_work *dw) {
+    bool run;
+    (void)0;
+    run = dw->pending;
+    if (run) {
+        dw->pending = false;
+        if (dw->work.queued)
+            mock_fifo_remove(&dw->work);
+    }
+    (void)0;
+    if (run)
+        dw->work.func(&dw->work);
+    return run;
+}
+/* A kworker catching up: run queued work until the FIFO is empty. */
+static void mock_drain_workers(void) {
+    for (;;) {
+        struct work_struct *w = NULL;
+        (void)0;
+        if (g_wq_count > 0) {
+            w = g_wq_items[0];
+            memmove(&g_wq_items[0], &g_wq_items[1], (size_t)(g_wq_count - 1) * sizeof(w));
+            g_wq_count--;
+            w->queued = false;
+            if (w->owner)
+                w->owner->pending = false;
+        }
+        (void)0;
+        if (!w) break;
         w->func(w);
     }
-}
-static bool flush_work(struct work_struct *target) {
-    for (int i = 0; i < g_wq_count; i++) {
-        if (g_wq_items[i] == target) {
-            memmove(&g_wq_items[i], &g_wq_items[i + 1], (size_t)(g_wq_count - i - 1) * sizeof(target));
-            g_wq_count--;
-            target->queued = false;
-            target->func(target);
-            return true;
-        }
-    }
-    return false;
 }
 
 static void dma_fence_init(struct dma_fence *f, const struct dma_fence_ops *ops,
@@ -913,7 +967,7 @@ static int dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb,
     if (g_add_cb_mode == 1) {
         /* Simulate immediate signal + full worker drain before ioctl resumes! */
         dma_fence_signal(f);
-        flush_workqueue(nv_rs_fence_wq);
+        mock_drain_workers();
     } else if (g_add_cb_mode == 2) {
         /* Simulate concurrent close marking context closing while add_callback runs! */
         g_lookup_gem->fence_ctx_closing = true;
@@ -1173,7 +1227,7 @@ int main(void) {
     g_queue_dw_fail = false;
     assert(pf->signaled && pf->error == -ETIMEDOUT);
     dma_fence_put(pf);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(pgem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0 && list_empty(&nv_rs_active_fences));
 
     /* 6b. nv_rs_create_prime_fence on already-closing ctx or failed queue falls back cleanly. */
@@ -1181,7 +1235,7 @@ int main(void) {
     pf = nv_rs_create_prime_fence(&pgem, 5U);
     assert(!IS_ERR(pf) && pf->signaled && pf->error == -ETIMEDOUT);
     dma_fence_put(pf);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(pgem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0 && list_empty(&nv_rs_active_fences));
     pgem.fence_ctx_closing = false;
 
@@ -1223,7 +1277,7 @@ int main(void) {
     nv_rs_prime_poll_work(&pnf->timeout_work.work);
     assert(pf->signaled && pf->error == 0);
     dma_fence_put(pf);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(vpgem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0 && list_empty(&nv_rs_active_fences));
 
     /* 7a. LEAK #3a: waiter fires synchronously BEFORE timeout_work is armed -> no dangling timer! */
@@ -1238,7 +1292,7 @@ int main(void) {
         struct nv_rs_semsurf_fence *snf = container_of(sf, struct nv_rs_semsurf_fence, base);
         assert(!snf->timeout_work.pending && !snf->timeout_armed && list_empty(&nv_rs_active_fences));
         dma_fence_put(sf);
-        flush_workqueue(nv_rs_fence_wq);
+        mock_drain_workers();
         assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
         if (!g_reg_waiter_err)
             break;
@@ -1269,7 +1323,7 @@ int main(void) {
         assert(sf->signaled && sf->error == cases[i].expected);
         assert(sf->refs == 1 && !g_waiter_live);
         dma_fence_put(sf);
-        flush_workqueue(nv_rs_fence_wq);
+        mock_drain_workers();
         assert(gem.base.refs == 1 && !g_live_allocs && !g_mod_refs && list_empty(&nv_rs_active_fences));
     }
 
@@ -1280,7 +1334,7 @@ int main(void) {
     g_reg_waiter_mode = 0;
     assert(!IS_ERR(sf) && sf->signaled && sf->error == -ETIMEDOUT && !g_waiter_live);
     dma_fence_put(sf);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
 
     /* 7c. Normal unsignaled semsurf fence canceled by nv_rs_gem_close_object -> mod_refs == 0! */
@@ -1297,20 +1351,20 @@ int main(void) {
     sf = nv_rs_create_semsurf_fence(&gem, 10ULL, 5000U);
     assert(!IS_ERR(sf) && sf->signaled);
     dma_fence_put(sf);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
 
     g_reg_waiter_mode = 2;
     sf = nv_rs_create_semsurf_fence(&gem, 10ULL, 5000U);
     g_reg_waiter_mode = 0;
     assert(IS_ERR(sf) && PTR_ERR(sf) == -EAGAIN);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
 
     gem.fence_signal_err = -EIO;
     sf = nv_rs_create_semsurf_fence(&gem, 10ULL, 5000U);
     assert(IS_ERR(sf) && PTR_ERR(sf) == -EIO && !g_waiter_live);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
 
     g_queue_dw_fail = true;
@@ -1318,19 +1372,20 @@ int main(void) {
     g_queue_dw_fail = false;
     assert(!IS_ERR(sf) && sf->signaled && sf->error == -ETIMEDOUT && !g_waiter_live);
     dma_fence_put(sf);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
 
-    /* 8. Stranded fence_signal_list on !queued in wait_cb_fn cleaned by nv_rs_gem_close_object! */
+    /* 8. A fired wcb whose callback work has not run yet is drained by nv_rs_gem_close_object. */
     init_semsurf_ctx(&gem, &ss);
     init_foreign_fence(&foreign, false);
     assert(nv_rs_ioctl_semsurf_fence_wait(&dev, &wp, &fp) == 0);
     dma_fence_put(&foreign);
-    g_queue_w_fail = true;
-    dma_fence_signal(&foreign); /* Enqueues wcb, queue_work fails -> stranded on fence_signal_list! */
-    g_queue_w_fail = false;
-    assert(!list_empty(&gem.fence_signal_list) && g_mod_refs == 1);
-    nv_rs_gem_close_object(&gem.base, &fp); /* nv_rs_semsurf_drop_queued cleans up stranded wcb! */
+    g_signal_calls = 0;
+    dma_fence_signal(&foreign); /* Enqueues wcb on the FIFO and the worker list; the worker has not run. */
+    assert(!list_empty(&gem.fence_signal_list) && !list_empty(&nv_rs_signal_work_list));
+    assert(g_wq_count == 1 && g_mod_refs == 1);
+    nv_rs_gem_close_object(&gem.base, &fp); /* Close flushes the worker; closing makes the wcb drop-only. */
+    assert(g_signal_calls == 0 && list_empty(&nv_rs_signal_work_list) && g_wq_count == 0);
     assert(list_empty(&gem.fence_signal_list) && foreign.refs == 0 && gem.base.refs == 1);
     assert(g_mod_refs == 0 && g_live_allocs == 0);
 
@@ -1353,7 +1408,7 @@ int main(void) {
     assert(g_mod_refs == 3);
     assert(nv_rs_cancel_pending_waits(NULL));
     assert(nv_rs_cancel_active_fences(NULL));
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(foreign.refs == 0 && foreign2.refs == 0 && !g_waiter_live);
     assert(gem.base.refs == 1 && gem2.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
     assert(list_empty(&nv_rs_pending_waits) && list_empty(&nv_rs_active_fences));
@@ -1403,7 +1458,7 @@ int main(void) {
     dma_fence_put(&foreign);
     assert(!list_empty(&nv_rs_pending_waits) && g_mod_refs == 1);
     dma_fence_signal(&foreign);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(g_signal_calls == 1 && foreign.refs == 0 && g_mod_refs == 0);
 
     sf = nv_rs_create_semsurf_fence(&gem, 10ULL, 5000U);
@@ -1426,7 +1481,7 @@ int main(void) {
     nv_rs_prime_poll_work(&pnf->timeout_work.work);
     assert(pf->signaled && pf->error == 0);
     dma_fence_put(pf);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(pgem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
     nv_rs_gem_close_object(&pgem.base, &fp);
 
@@ -1453,7 +1508,7 @@ int main(void) {
     nv_rs_prime_poll_work(&pnf->timeout_work.work);
     assert(pf->signaled && pf->error == 0);
     dma_fence_put(pf);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(pgem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
     mock_kms_gone = false;
     pgem.kms_disowned = false;
@@ -1467,7 +1522,7 @@ int main(void) {
     nv_rs_prime_poll_work(&pnf->timeout_work.work);
     assert(pf->signaled && pf->error == -ENODEV);
     dma_fence_put(pf);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(pgem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
     mock_kms_gone = false;
     nv_rs_gem_close_object(&pgem.base, &fp);
@@ -1496,9 +1551,11 @@ int main(void) {
                 "static bool nv_rs_cancel_active_fences(struct nv_rs_gem_object *match_ctx);",
                 "static bool nv_rs_cancel_pending_waits(struct nv_rs_gem_object *match_ctx);",
                 "static void nv_rs_semsurf_drop_queued(struct nv_rs_gem_object *ctx_gem);",
+                "static void nv_rs_drain_semsurf_signal_work_for_ctx(struct nv_rs_gem_object *ctx_gem);",
+                extract_function(source, "static void nv_rs_take_work_list("),
                 extract_function(source, "static int nv_rs_gem_open_object("),
                 extract_function(source, "static void nv_rs_gem_close_object("),
-                extract_function(source, "static void nv_rs_fence_release_work("),
+                extract_function(source, "static void nv_rs_fence_release_drain_fn("),
                 extract_function(source, "static void nv_rs_fence_release("),
                 extract_function(source, "static void nv_rs_semsurf_waiter_fired("),
                 extract_function(source, "static void nv_rs_semsurf_force_complete("),
@@ -1512,6 +1569,8 @@ int main(void) {
                 extract_function(source, "static void nv_rs_semsurf_drop_wait_list("),
                 extract_function(source, "static void nv_rs_semsurf_drop_queued("),
                 extract_function(source, "static int nv_rs_semsurf_signal_retry("),
+                extract_function(source, "static void nv_rs_semsurf_queue_signal_wcb("),
+                extract_function(source, "static void nv_rs_drain_semsurf_signal_work_for_ctx("),
                 extract_function(source, "static void nv_rs_semsurf_drain_pending("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
@@ -1577,6 +1636,7 @@ static inline void mutex_lock(struct mutex *mx) {
         g_on_mutex_lock(mx);
     pthread_mutex_lock(&mx->m);
 }
+#define mutex_trylock(mx) (pthread_mutex_trylock(&(mx)->m) == 0)
 #define mutex_unlock(mx) pthread_mutex_unlock(&(mx)->m)
 #define atomic_read(p) atomic_load(p)
 #define atomic_set(p, v) atomic_store((p), (v))
@@ -1592,10 +1652,6 @@ static inline void refcount_set(refcount_t *r, int n) { atomic_store(&r->refs, n
 static inline void refcount_inc(refcount_t *r) {
     int prev = atomic_fetch_add(&r->refs, 1);
     assert(prev > 0);
-}
-static inline void refcount_dec(refcount_t *r) {
-    int prev = atomic_fetch_sub(&r->refs, 1);
-    assert(prev > 1);
 }
 static inline bool refcount_dec_and_test(refcount_t *r) {
     int prev = atomic_fetch_sub(&r->refs, 1);
@@ -1629,6 +1685,7 @@ static inline bool list_empty(const struct list_head *h) { return h->next == h; 
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n;
 }
+static inline void list_add(struct list_head *n, struct list_head *h) { list_add_tail(n, h->next); }
 static inline void list_del_init(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e);
 }
@@ -1680,16 +1737,23 @@ struct dma_fence {
 };
 
 struct work_struct;
+struct delayed_work;
 typedef void (*work_func_t)(struct work_struct *work);
 struct work_struct {
     work_func_t func;
     bool queued;
+    struct delayed_work *owner;
 };
 struct delayed_work {
     struct work_struct work;
     bool pending;
 };
 struct workqueue_struct { int dummy; };
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+#define usecs_to_jiffies(us) ((unsigned long)(us) / 1000UL)
+#define list_for_each_entry(pos, head, member) \
+    for (pos = list_entry((head)->next, typeof(*pos), member); &pos->member != (head); \
+         pos = list_entry(pos->member.next, typeof(*pos), member))
 struct drm_device { void *dev_private; };
 struct drm_file { int unused; };
 struct nv_rs_kms_device { int dummy; };
@@ -1726,7 +1790,7 @@ struct nv_rs_semsurf_fence {
     struct nv_rs_kms_semsurf *semsurf;
     struct nv_rs_kms_semsurf_waiter *waiter;
     struct delayed_work timeout_work;
-    struct work_struct release_work;
+    struct list_head release_link;
     u64 ctx_gen;
     u64 wait_value;
     u64 sem_index;
@@ -1757,7 +1821,9 @@ struct nv_rs_semsurf_wait_cb {
     struct dma_fence_cb cb;
     struct list_head node;
     struct list_head pending_link;
-    struct work_struct signal_work;
+    struct delayed_work signal_work;
+    struct list_head signal_work_link;
+    unsigned int signal_runs;
     struct completion handoff_done;
     struct dma_fence *in_fence;
     refcount_t refs;
@@ -1780,7 +1846,7 @@ struct drm_nvidia_semsurf_fence_wait_params {
 
 static bool nv_rs_drm_exiting = false;
 static struct workqueue_struct dummy_wq;
-static struct workqueue_struct *nv_rs_fence_wq = &dummy_wq;
+#define NV_RS_SYSTEM_PERCPU_WQ (&dummy_wq)
 static spinlock_t nv_rs_active_fences_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct list_head nv_rs_active_fences = { &nv_rs_active_fences, &nv_rs_active_fences };
 static spinlock_t nv_rs_pending_waits_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1799,6 +1865,7 @@ static struct nv_rs_gem_object *g_lookup_gem = NULL;
 static struct dma_fence *g_sync_fd_fence = NULL;
 static struct work_struct *g_wq_items[64];
 static int g_wq_count = 0;
+static bool g_queue_dw_fail = false;
 static __thread bool tls_in_callback = false;
 
 /* Hooks to deterministically force cross-thread interleavings. */
@@ -1849,54 +1916,87 @@ static struct drm_gem_object *drm_gem_object_lookup(struct drm_file *fp, u32 h) 
     drm_gem_object_get(&g_lookup_gem->base);
     return &g_lookup_gem->base;
 }
-static void INIT_WORK(struct work_struct *w, work_func_t fn) { w->func = fn; w->queued = false; }
 static void INIT_DELAYED_WORK(struct delayed_work *dw, work_func_t fn) {
-    dw->work.func = fn; dw->work.queued = false; dw->pending = false;
+    dw->work.func = fn; dw->work.queued = false; dw->work.owner = dw; dw->pending = false;
 }
-static bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
+#define DECLARE_DELAYED_WORK(n, fn) struct delayed_work n = { .work = { .func = (fn), .owner = &(n) } }
+/* The driver's fence release drainer: one delayed_work on the system queue, queued with delay 0. */
+static void nv_rs_fence_release_drain_fn(struct work_struct *work);
+static void nv_rs_semsurf_wait_cb_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_fence_release_dwork, nv_rs_fence_release_drain_fn);
+static spinlock_t nv_rs_fence_release_lock = PTHREAD_MUTEX_INITIALIZER;
+static LIST_HEAD(nv_rs_fence_release_list);
+static spinlock_t nv_rs_signal_work_lock = PTHREAD_MUTEX_INITIALIZER;
+static LIST_HEAD(nv_rs_signal_work_list);
+
+static bool mock_is_shared_dwork(const struct delayed_work *dw) {
+    return dw == &nv_rs_fence_release_dwork;
+}
+/* Caller holds the queue lock. */
+static void mock_fifo_remove(struct work_struct *w) {
+    for (int i = 0; i < g_wq_count; i++) {
+        if (g_wq_items[i] == w) {
+            memmove(&g_wq_items[i], &g_wq_items[i + 1], (size_t)(g_wq_count - i - 1) * sizeof(w));
+            g_wq_count--;
+            w->queued = false;
+            return;
+        }
+    }
+}
+/* One pending bit per delayed_work, as in the kernel. Delay 0 puts the work on the FIFO a kworker runs;
+ * a timer (delay > 0) only marks it pending. g_queue_dw_fail refuses timers, never the release drainer. */
+static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long d) {
     (void)wq;
     pthread_mutex_lock(&g_wq_lock);
-    if (w->queued) {
-        pthread_mutex_unlock(&g_wq_lock);
-        return false;
-    }
-    w->queued = true;
-    assert(g_wq_count < 64);
-    g_wq_items[g_wq_count++] = w;
-    pthread_mutex_unlock(&g_wq_lock);
-    return true;
-}
-static bool schedule_work(struct work_struct *w) { return queue_work(NULL, w); }
-static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long d) {
-    (void)wq; (void)d;
-    pthread_mutex_lock(&g_wq_lock);
-    if (dw->pending) {
+    if ((g_queue_dw_fail && !mock_is_shared_dwork(dw)) || dw->pending) {
         pthread_mutex_unlock(&g_wq_lock);
         return false;
     }
     dw->pending = true;
+    if (d == 0) {
+        dw->work.queued = true;
+        assert(g_wq_count < 64);
+        g_wq_items[g_wq_count++] = &dw->work;
+    }
     pthread_mutex_unlock(&g_wq_lock);
     return true;
-}
-static bool schedule_delayed_work(struct delayed_work *dw, unsigned long d) {
-    return queue_delayed_work(NULL, dw, d);
 }
 static bool cancel_delayed_work(struct delayed_work *dw) {
     bool ret;
     pthread_mutex_lock(&g_wq_lock);
     ret = dw->pending;
     dw->pending = false;
+    if (dw->work.queued)
+        mock_fifo_remove(&dw->work);
     pthread_mutex_unlock(&g_wq_lock);
     return ret;
 }
 static bool cancel_delayed_work_sync(struct delayed_work *dw) {
     return cancel_delayed_work(dw);
 }
-static void flush_workqueue(struct workqueue_struct *wq) {
-    (void)wq;
-    atomic_fetch_add(&g_flush_wq_calls, 1);
-    if (g_on_flush_wq)
-        g_on_flush_wq();
+/* flush_delayed_work(): a pending item (queued or on its timer) runs now; returns whether it was pending. */
+static bool flush_delayed_work(struct delayed_work *dw) {
+    bool run;
+    if (dw == &nv_rs_fence_release_dwork) {
+        /* The last close drains the fence release list once per teardown. */
+        atomic_fetch_add(&g_flush_wq_calls, 1);
+        if (g_on_flush_wq)
+            g_on_flush_wq();
+    }
+    pthread_mutex_lock(&g_wq_lock);
+    run = dw->pending;
+    if (run) {
+        dw->pending = false;
+        if (dw->work.queued)
+            mock_fifo_remove(&dw->work);
+    }
+    pthread_mutex_unlock(&g_wq_lock);
+    if (run)
+        dw->work.func(&dw->work);
+    return run;
+}
+/* A kworker catching up: run queued work until the FIFO is empty. */
+static void mock_drain_workers(void) {
     for (;;) {
         struct work_struct *w = NULL;
         pthread_mutex_lock(&g_wq_lock);
@@ -1905,30 +2005,13 @@ static void flush_workqueue(struct workqueue_struct *wq) {
             memmove(&g_wq_items[0], &g_wq_items[1], (size_t)(g_wq_count - 1) * sizeof(w));
             g_wq_count--;
             w->queued = false;
+            if (w->owner)
+                w->owner->pending = false;
         }
         pthread_mutex_unlock(&g_wq_lock);
         if (!w) break;
         w->func(w);
     }
-}
-static bool flush_work(struct work_struct *target) {
-    struct work_struct *w = NULL;
-    pthread_mutex_lock(&g_wq_lock);
-    for (int i = 0; i < g_wq_count; i++) {
-        if (g_wq_items[i] == target) {
-            w = g_wq_items[i];
-            memmove(&g_wq_items[i], &g_wq_items[i + 1], (size_t)(g_wq_count - i - 1) * sizeof(w));
-            g_wq_count--;
-            w->queued = false;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_wq_lock);
-    if (w) {
-        w->func(w);
-        return true;
-    }
-    return false;
 }
 
 static void dma_fence_init(struct dma_fence *f, const struct dma_fence_ops *ops,
@@ -2254,7 +2337,7 @@ int main(void) {
     assert(nv_rs_ioctl_semsurf_fence_wait(&dev, &wp, &fp) == 0);
     dma_fence_put(&foreign);
     dma_fence_signal(&foreign);
-    flush_workqueue(nv_rs_fence_wq);
+    mock_drain_workers();
     assert(atomic_load(&g_signal_calls) == 1 && atomic_load(&g_mod_refs) == 0);
     nv_rs_gem_close_object(&gem.base, &fp);
 

@@ -1496,18 +1496,20 @@ struct nv_rs_rmapi_dma_map {
     u64 encoded[]; /* 0 = unmapped; otherwise (u64)dma_addr + 1 */
 };
 struct nv_rs_ext_release_work {
-    struct work_struct work;
+    struct list_head list;
     void (*release_fn)(void *priv);
     void *release_priv;
     struct module *release_owner;
 };
 
-static struct workqueue_struct *nv_rs_ext_release_wq;
+static DEFINE_SPINLOCK(nv_rs_ext_release_lock);
+static LIST_HEAD(nv_rs_ext_release_list);
+static bool nv_rs_ext_release_enabled;
+static void nv_rs_ext_release_drain_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_ext_release_work, nv_rs_ext_release_drain_fn);
 
-static void nv_rs_ext_release_work_fn(struct work_struct *work)
+static void nv_rs_ext_release_run_one(struct nv_rs_ext_release_work *rel)
 {
-    struct nv_rs_ext_release_work *rel =
-        container_of(work, struct nv_rs_ext_release_work, work);
     void (*fn)(void *) = rel->release_fn;
     void *priv = rel->release_priv;
     struct module *owner = rel->release_owner;
@@ -1517,6 +1519,63 @@ static void nv_rs_ext_release_work_fn(struct work_struct *work)
         fn(priv);
     if (owner)
         module_put(owner);
+}
+
+static void nv_rs_ext_release_drain_fn(struct work_struct *work)
+{
+    LIST_HEAD(batch);
+    struct nv_rs_ext_release_work *rel, *tmp;
+    unsigned long flags;
+
+    (void)work;
+    for (;;) {
+        spin_lock_irqsave(&nv_rs_ext_release_lock, flags);
+        list_splice_init(&nv_rs_ext_release_list, &batch);
+        spin_unlock_irqrestore(&nv_rs_ext_release_lock, flags);
+        if (list_empty(&batch))
+            break;
+        list_for_each_entry_safe(rel, tmp, &batch, list) {
+            list_del(&rel->list);
+            nv_rs_ext_release_run_one(rel);
+        }
+    }
+}
+
+static void nv_rs_ext_release_enqueue(struct nv_rs_ext_release_work *rel)
+{
+    unsigned long flags;
+    bool queued = false;
+
+    spin_lock_irqsave(&nv_rs_ext_release_lock, flags);
+    if (nv_rs_ext_release_enabled) {
+        list_add_tail(&rel->list, &nv_rs_ext_release_list);
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_ext_release_work, 0);
+        queued = true;
+    }
+    spin_unlock_irqrestore(&nv_rs_ext_release_lock, flags);
+    if (!queued)
+        nv_rs_ext_release_run_one(rel);
+}
+
+static void nv_rs_ext_release_init(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_ext_release_lock, flags);
+    INIT_LIST_HEAD(&nv_rs_ext_release_list);
+    nv_rs_ext_release_enabled = true;
+    spin_unlock_irqrestore(&nv_rs_ext_release_lock, flags);
+}
+
+static void nv_rs_ext_release_shutdown(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_ext_release_lock, flags);
+    nv_rs_ext_release_enabled = false;
+    spin_unlock_irqrestore(&nv_rs_ext_release_lock, flags);
+    flush_delayed_work(&nv_rs_ext_release_work);
+    nv_rs_ext_release_drain_fn(NULL);
 }
 
 struct nv_rs_rmapi_alloc {
@@ -1534,7 +1593,7 @@ struct nv_rs_rmapi_alloc {
     /* Pre-mapped DMA addresses owned externally (e.g. imported PRIME DMA-BUF sg_table
      * exported via DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY). `pages[]` has 0 entries;
      * GPU DMA lookups read `external_dma_addrs[]` directly and final teardown defers
-     * `external_rel_work` onto `nv_rs_ext_release_wq` outside `nv_rs_rmapi_lock`. */
+     * `external_rel_work` onto `nv_rs_ext_release_work` outside `nv_rs_rmapi_lock`. */
     bool external_dma;
     /* `kernel_uc` is true whenever `cache` is uncached (1) or write-combined (2) and the kernel
      * direct-map attribute was changed away from WB (`set_pages_array_uc` or `set_pages_array_wc`),
@@ -5614,12 +5673,8 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         nv_rs_rmapi_release_charge(charge, user_pinned);
         if (sorted_charge)
             nv_rs_rmapi_uncharge_extra(sorted_charge, user_pinned);
-        if (rel) {
-            if (nv_rs_ext_release_wq)
-                queue_work(nv_rs_ext_release_wq, &rel->work);
-            else
-                nv_rs_ext_release_work_fn(&rel->work);
-        }
+        if (rel)
+            nv_rs_ext_release_enqueue(rel);
         return;
     }
     nv_rs_rmapi_alloc_unmap_dma(alloc);
@@ -6392,7 +6447,7 @@ extern u32 nv_rs_rmapi_reg_ext_user_pages(u32 client, u32 device, u32 handle,
  * Ownership contract:
  *  - Returns 0: ownership of `(release_fn, release_priv, release_owner)` has
  *    transferred to the RM memory object; `release_fn(release_priv)` followed
- *    by `module_put(release_owner)` will run on `nv_rs_ext_release_wq` when
+ *    by `module_put(release_owner)` will run on `nv_rs_ext_release_work` when
  *    the last RM reference drops.
  *  - Returns negative errno: caller retains ownership and must release them.
  */
@@ -6486,7 +6541,7 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
             nv_rs_rmapi_unreserve(count, true);
             return -ENOMEM;
         }
-        INIT_WORK(&rel_work->work, nv_rs_ext_release_work_fn);
+        INIT_LIST_HEAD(&rel_work->list);
         rel_work->release_fn = release_fn;
         rel_work->release_priv = release_priv;
         rel_work->release_owner = release_owner;
@@ -15169,7 +15224,7 @@ enum {
 };
 
 struct nv_rs_pm_bar1_rollback_slot {
-    struct work_struct work;
+    struct delayed_work work;
     u32 gpu_id;
     unsigned int generation;
     int node_slot;
@@ -15215,7 +15270,7 @@ static int nv_rs_notify_modeset_bar1_op_until_gen_pm(u32 gpu_id, u32 op,
 static void nv_rs_pm_bar1_rollback_work_fn(struct work_struct *work)
 {
     struct nv_rs_pm_bar1_rollback_slot *s =
-        container_of(work, struct nv_rs_pm_bar1_rollback_slot, work);
+        container_of(to_delayed_work(work), struct nv_rs_pm_bar1_rollback_slot, work);
     unsigned long flags;
     u32 gpu_id;
     unsigned int generation, ops;
@@ -15451,7 +15506,7 @@ static int nv_rs_bar1_lost_init(void)
         nv_rs_bar1_lost_slots[i].node_slot = i;
         nv_rs_bar1_lost_slots[i].retry_ms = 0;
         nv_rs_bar1_lost_slots[i].queued = false;
-        INIT_WORK(&nv_rs_pm_bar1_rollback_slots[i].work, nv_rs_pm_bar1_rollback_work_fn);
+        INIT_DELAYED_WORK(&nv_rs_pm_bar1_rollback_slots[i].work, nv_rs_pm_bar1_rollback_work_fn);
         nv_rs_pm_bar1_rollback_slots[i].gpu_id = 0;
         nv_rs_pm_bar1_rollback_slots[i].generation = 0;
         nv_rs_pm_bar1_rollback_slots[i].node_slot = i;
@@ -15476,9 +15531,10 @@ static void nv_rs_bar1_lost_flush(void)
     spin_unlock_irqrestore(&nv_rs_bar1_lost_lock, flags);
 
     if (wq) {
-        for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++)
+        for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
             cancel_delayed_work_sync(&nv_rs_bar1_lost_slots[i].work);
-        flush_workqueue(wq);
+            flush_delayed_work(&nv_rs_pm_bar1_rollback_slots[i].work);
+        }
     }
 }
 
@@ -16138,7 +16194,7 @@ void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
             }
             if (!s->queued) {
                 s->queued = true;
-                queue_work(nv_rs_bar1_lost_wq, &s->work);
+                queue_delayed_work(nv_rs_bar1_lost_wq, &s->work, 0);
             }
         }
         spin_unlock_irqrestore(&nv_rs_bar1_lost_lock, lost_flags);
@@ -18106,7 +18162,7 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
             }
             spin_unlock_irqrestore(&nv_rs_bar1_lost_lock, lost_flags);
         }
-        flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ);
+        flush_delayed_work(&nv_rs_pm_bar1_rollback_slots[minor].work);
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         nv_rs_rmapi_revoke_gpu_dyn_bar1(minor, generation, remove_gpu_id);
@@ -18566,7 +18622,7 @@ static bool nv_rs_pgraph_rc_inflight_is_stale(void)
 }
 
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work);
-static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
+static DECLARE_DELAYED_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
 static void nv_rs_pgraph_rc_delayed_poll_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_pgraph_rc_delayed_poll_work, nv_rs_pgraph_rc_delayed_poll_work_fn);
 
@@ -18696,7 +18752,7 @@ u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry)
                 epoch = q->epoch;
             } else if (mark_poll_retry) {
                 q->poll_retry_needed = true;
-                queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work);
+                queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work, 0);
             }
         }
     }
@@ -18718,7 +18774,7 @@ void nv_rs_rmapi_pgraph_rc_release_slots(u32 gpu_id, u64 reservation_epoch, u32 
             q->reserved = q->reserved > slots ? (q->reserved - slots) : 0u;
             if (!nv_rs_pgraph_rc_stopping && q->poll_retry_needed &&
                 (q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP) {
-                queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work);
+                queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work, 0);
             }
             if (nv_rs_pgraph_rc_gpu_idle_locked(q))
                 q->gpu_id = 0;
@@ -18741,7 +18797,7 @@ void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id)
         if (q) {
             q->poll_retry_needed = true;
             q->poll_retry_delayed = false;
-            queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work);
+            queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work, 0);
         }
     }
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
@@ -18798,7 +18854,7 @@ static void nv_rs_pgraph_rc_delayed_poll_work_fn(struct work_struct *work)
             }
         }
         if (promote)
-            queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work);
+            queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work, 0);
         nv_rs_pgraph_rc_schedule_next_delayed_locked(now);
     }
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
@@ -18890,7 +18946,7 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
         queued = true;
     }
     if (queued)
-        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work);
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work, 0);
     else if (nv_rs_pgraph_rc_gpu_idle_locked(q))
         q->gpu_id = 0;
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
@@ -19171,7 +19227,7 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
         if (!xid_code) {
             if (q->poll_retry_needed &&
                 (q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP)
-                queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work);
+                queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work, 0);
             if (nv_rs_pgraph_rc_gpu_idle_locked(q))
                 q->gpu_id = 0;
             spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
@@ -19197,7 +19253,7 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
                                          ex_mask, detail, warp_esr, restarts, 0);
                 q->diag_valid = true;
             }
-            queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work);
+            queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work, 0);
             spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
             return;
         }
@@ -19221,7 +19277,7 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
             nv_rs_pgraph_rc_fill_req(&q->dropped_sample, gpu_id, runtime_gen,
                                      inst_ptr, xid_code, ex_mask, detail, warp_esr, restarts, 0);
         }
-        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work);
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_pgraph_rc_work, 0);
     }
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
 }
@@ -19371,23 +19427,17 @@ int nv_rs_rmapi_node_init(void)
     state = kvzalloc(nv_rs_rmapi_state_size(), GFP_KERNEL);
     if (!state)
         return -ENOMEM;
-    nv_rs_ext_release_wq = NV_RS_SYSTEM_PERCPU_WQ;
-    if (!nv_rs_ext_release_wq) {
-        kvfree(state);
-        return -ENOMEM;
-    }
+    nv_rs_ext_release_init();
     result = nv_rs_dmabuf_aer_init();
     if (result) {
-        flush_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
+        nv_rs_ext_release_shutdown();
         kvfree(state);
         return result;
     }
     result = nv_rs_bar1_lost_init();
     if (result) {
         nv_rs_dmabuf_flush_aer_invalidations();
-        flush_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
+        nv_rs_ext_release_shutdown();
         kvfree(state);
         return result;
     }
@@ -19402,8 +19452,7 @@ int nv_rs_rmapi_node_init(void)
     if (result) {
         nv_rs_bar1_lost_flush();
         nv_rs_dmabuf_flush_aer_invalidations();
-        flush_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
+        nv_rs_ext_release_shutdown();
         kvfree(state);
         return result;
     }
@@ -19520,10 +19569,7 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_state = NULL;
         nv_rs_bar1_lost_flush();
         nv_rs_dmabuf_flush_aer_invalidations();
-        if (nv_rs_ext_release_wq) {
-            flush_workqueue(nv_rs_ext_release_wq);
-            nv_rs_ext_release_wq = NULL;
-        }
+        nv_rs_ext_release_shutdown();
         kvfree(state);
     } else {
         if (compat_chardev_major) {
@@ -19675,7 +19721,7 @@ void nv_rs_rmapi_node_exit(void)
         spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
     }
     cancel_delayed_work_sync(&nv_rs_pgraph_rc_delayed_poll_work);
-    flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ);
+    cancel_delayed_work_sync(&nv_rs_pgraph_rc_work);
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);
     cancel_delayed_work_sync(&nv_rs_channel_sample_work);
@@ -19795,10 +19841,7 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_alloc_reg_release_storage();
         nv_rs_rmapi_shared_release_storage();
     }
-    if (nv_rs_ext_release_wq) {
-        flush_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
-    }
+    nv_rs_ext_release_shutdown();
     /* every dma-buf is released (each holds the module); drop the pins the last ones handed back */
     nv_rs_dmabuf_flush_unpins();
     nv_rs_rmapi_trim_page_pools(0);

@@ -128,6 +128,8 @@ typedef uint64_t u64;
 #define spin_lock_irqsave(lock, flags) ((void)(flags = 0))
 #define spin_unlock_irqrestore(lock, flags) ((void)(flags))
 #define queue_work(queue, work) ((void)0)
+#define queue_delayed_work(queue, work, delay) ((void)0)
+#define NV_RS_SYSTEM_PERCPU_WQ NULL
 static bool nv_rs_gpu_has_mmu_nack(u32 gpu_id) { return gpu_id == 7; }
 /* CODE */
 static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPUS];
@@ -182,6 +184,8 @@ struct work_struct { int unused; };
 #define spin_lock_irqsave(lock, flags) ((void)(flags = 0))
 #define spin_unlock_irqrestore(lock, flags) ((void)(flags))
 #define queue_work(queue, work) ((void)0)
+#define queue_delayed_work(queue, work, delay) ((void)0)
+#define NV_RS_SYSTEM_PERCPU_WQ NULL
 #define wake_up_all(wq) ((void)0)
 #define wait_event(wq, done) assert(done)
 #define mutex_unlock(lock) ((void)0)

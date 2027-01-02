@@ -74,6 +74,7 @@ struct nv_rs_gem_object {
 #define atomic_xchg(a, n) ((a)->v = (n))
 #define list_add_tail(n, l) ((void)(n), (void)(l))
 #define queue_delayed_work(wq, w, d) ((void)(wq), (void)(w), (void)(d), true)
+#define NV_RS_SYSTEM_PERCPU_WQ NULL
 #define schedule_delayed_work(w, d) queue_delayed_work(NULL, w, d)
 #define cancel_delayed_work_sync(w) ((void)(w), true)
 
@@ -102,11 +103,9 @@ static void dma_fence_init(struct dma_fence *f, const struct dma_fence_ops *ops,
 static const char *nv_rs_fence_driver_name(struct dma_fence *f) { (void)f; return ""; }
 static const char *nv_rs_fence_timeline_name(struct dma_fence *f) { (void)f; return ""; }
 static void nv_rs_fence_release(struct dma_fence *f) { (void)f; }
-static void nv_rs_fence_release_work(struct work_struct *w) { (void)w; }
 static void nv_rs_semsurf_timeout_work(struct work_struct *w) { (void)w; abort(); }
 static void nv_rs_prime_poll_work(struct work_struct *w) { (void)w; }
 static void nv_rs_semsurf_waiter_fired(void *ctx, int err) { (void)ctx; (void)err; }
-static void *nv_rs_fence_wq = &nv_rs_fence_wq;
 static spinlock_t nv_rs_active_fences_lock;
 static struct list_head nv_rs_active_fences;
 

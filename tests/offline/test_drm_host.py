@@ -308,7 +308,10 @@ MOCK_HEADERS: dict[str, str] = {
         static inline void complete_all(struct completion *c) { c->done = 1; }
         static inline bool completion_done(struct completion *c) { return c->done != 0; }
         static inline void wait_for_completion(struct completion *c) { assert(c->done != 0); }
+        void mock_pump_for_completion(const struct completion *c);
         static inline unsigned long wait_for_completion_timeout(struct completion *c, unsigned long t) {
+            if (!c->done)
+                mock_pump_for_completion(c);
             return c->done ? (t ? t : 1UL) : 0UL;
         }
         static inline long wait_for_completion_interruptible_timeout(struct completion *c, unsigned long t) {
@@ -339,6 +342,8 @@ MOCK_HEADERS: dict[str, str] = {
         #define INIT_WORK(w, f) do { (w)->func = (f); } while (0)
         #define DECLARE_WORK(n, f) struct work_struct n = { .func = (f) }
         #define INIT_DELAYED_WORK(dw, f) do { (dw)->work.func = (f); } while (0)
+        #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .work = { .func = (f) } }
+        #define to_delayed_work(w) container_of((w), struct delayed_work, work)
 
         /* ---- Basic kernel structs ---- */
         typedef struct { u64 pgprot; } pgprot_t;
@@ -1141,6 +1146,9 @@ MOCK_HEADERS: dict[str, str] = {
             /* Workqueues */
             struct work_struct *last_queued_work;
             struct delayed_work *last_delayed_work;
+            struct delayed_work *held_dwork; /* its worker is blocked: the pump skips it */
+            void (*on_unmap)(void);
+            bool pump_until_done; /* a completion wait runs works only until it is completed */
             bool run_work_inline;
 
             /* Pages */
@@ -1155,6 +1163,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define jiffies (M.jiffies_val)
 
         static inline unsigned long msecs_to_jiffies(unsigned int m) { return m; }
+        static inline unsigned long usecs_to_jiffies(unsigned int u) { return (u + 999U) / 1000U; }
         static inline bool time_after(unsigned long a, unsigned long b) { return (long)(b - a) < 0; }
         static inline bool time_after_eq(unsigned long a, unsigned long b) { return (long)(a - b) >= 0; }
         static inline void usleep_range(unsigned long a, unsigned long b) { (void)a; (void)b; }
@@ -1166,7 +1175,11 @@ MOCK_HEADERS: dict[str, str] = {
 
         void mock_drm_reset(void);
         void mock_drm_assert_clean(void);
+        int mock_pending_work_count(void);
+        int mock_pending_dwork_count(void);
+        unsigned long mock_pending_dwork_delay(int idx);
         void mock_run_delayed_work(struct delayed_work *dwork);
+        void mock_pump_zero_delay_dworks(void);
 
         /* Kernel & DRM mock declarations */
         int mock_drm_fbdev_probe(struct drm_fb_helper *fbh, void *sizes);
@@ -1208,6 +1221,7 @@ MOCK_HEADERS: dict[str, str] = {
         bool cancel_delayed_work(struct delayed_work *dwork);
         bool cancel_delayed_work_sync(struct delayed_work *dwork);
         bool flush_work(struct work_struct *work);
+        bool flush_delayed_work(struct delayed_work *dwork);
         static inline bool schedule_work(struct work_struct *w) { return queue_work(NULL, w); }
         static inline bool schedule_delayed_work(struct delayed_work *dw, unsigned long d) { return queue_delayed_work(NULL, dw, d); }
         static inline void flush_workqueue(struct workqueue_struct *wq) { (void)wq; }
@@ -1509,6 +1523,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     static struct work_struct *g_pending_works[32];
     static int g_pending_work_count = 0;
     static struct delayed_work *g_pending_dworks[16];
+    static unsigned long g_pending_dwork_delays[16];
     static int g_pending_dwork_count = 0;
 
     static const char *stub_drv_name(struct dma_fence *f) { (void)f; return "stub"; }
@@ -1660,16 +1675,30 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return &g_fence_wq;
     }
     void destroy_workqueue(struct workqueue_struct *wq) { (void)wq; drain_pending_works(); }
+    static bool is_work_pending(struct work_struct *work) {
+        if (!work) return false;
+        for (int i = 0; i < g_pending_work_count; i++) {
+            if (g_pending_works[i] == work)
+                return true;
+        }
+        return false;
+    }
+    static bool is_dwork_work_pending(struct work_struct *work) {
+        if (!work) return false;
+        for (int i = 0; i < g_pending_dwork_count; i++) {
+            if (&g_pending_dworks[i]->work == work)
+                return true;
+        }
+        return false;
+    }
     bool queue_work(struct workqueue_struct *wq, struct work_struct *work) {
         (void)wq;
         M.last_queued_work = work;
         if (!work || !work->func)
             return false;
+        if (is_work_pending(work) || is_dwork_work_pending(work))
+            return false;
         if (!M.run_work_inline || M.active_spinlocks > 0 || M.active_mutex_locks > 0) {
-            for (int i = 0; i < g_pending_work_count; i++) {
-                if (g_pending_works[i] == work)
-                    return false;
-            }
             assert(g_pending_work_count < 32);
             g_pending_works[g_pending_work_count++] = work;
             return true;
@@ -1678,24 +1707,45 @@ MOCK_SUPPORT_C = textwrap.dedent(
         drain_pending_works();
         return true;
     }
-    static bool pending_dwork_add(struct delayed_work *dwork) {
+    static bool pending_dwork_add(struct delayed_work *dwork, unsigned long delay) {
         if (!dwork) return false;
-        for (int i = 0; i < g_pending_dwork_count; i++) {
-            if (g_pending_dworks[i] == dwork)
-                return true;
-        }
+        if (is_dwork_work_pending(&dwork->work) || is_work_pending(&dwork->work))
+            return true;
         assert(g_pending_dwork_count < 16);
-        g_pending_dworks[g_pending_dwork_count++] = dwork;
+        g_pending_dworks[g_pending_dwork_count] = dwork;
+        g_pending_dwork_delays[g_pending_dwork_count] = delay;
+        g_pending_dwork_count++;
         return false;
     }
     static bool pending_dwork_remove(struct delayed_work *dwork) {
         for (int i = 0; i < g_pending_dwork_count; i++) {
             if (g_pending_dworks[i] == dwork) {
                 g_pending_dworks[i] = g_pending_dworks[--g_pending_dwork_count];
+                g_pending_dwork_delays[i] = g_pending_dwork_delays[g_pending_dwork_count];
                 return true;
             }
         }
         return false;
+    }
+    static void pump_zero_delay_dworks_until(const struct completion *until) {
+        for (int guard = 0; guard < 64; guard++) {
+            struct delayed_work *run = NULL;
+            if (until && until->done)
+                break;
+            for (int i = 0; i < g_pending_dwork_count; i++) {
+                if (g_pending_dwork_delays[i] == 0 && g_pending_dworks[i] != M.held_dwork) {
+                    run = g_pending_dworks[i];
+                    break;
+                }
+            }
+            if (!run)
+                break;
+            mock_run_delayed_work(run);
+        }
+    }
+    void mock_pump_zero_delay_dworks(void) { pump_zero_delay_dworks_until(NULL); }
+    void mock_pump_for_completion(const struct completion *c) {
+        pump_zero_delay_dworks_until(M.pump_until_done ? c : NULL);
     }
     void mock_run_delayed_work(struct delayed_work *dwork) {
         assert(dwork != NULL && dwork->work.func != NULL);
@@ -1707,8 +1757,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
         dwork->work.func(&dwork->work);
     }
     bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
-        (void)wq; (void)delay;
-        bool was_pending = pending_dwork_add(dwork);
+        (void)wq;
+        bool was_pending = pending_dwork_add(dwork, delay);
         M.last_delayed_work = dwork;
         return !was_pending;
     }
@@ -1721,7 +1771,51 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return was_pending;
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
-    bool flush_work(struct work_struct *work) { (void)work; drain_pending_works(); return true; }
+    int mock_pending_work_count(void) { return g_pending_work_count; }
+    int mock_pending_dwork_count(void) { return g_pending_dwork_count; }
+    unsigned long mock_pending_dwork_delay(int idx) {
+        assert(idx >= 0 && idx < g_pending_dwork_count);
+        return g_pending_dwork_delays[idx];
+    }
+    static bool pending_work_remove(struct work_struct *work) {
+        if (!work) return false;
+        for (int i = 0; i < g_pending_work_count; i++) {
+            if (g_pending_works[i] == work) {
+                for (int j = i + 1; j < g_pending_work_count; j++)
+                    g_pending_works[j - 1] = g_pending_works[j];
+                g_pending_work_count--;
+                if (M.last_queued_work == work)
+                    M.last_queued_work = NULL;
+                return true;
+            }
+        }
+        return false;
+    }
+    bool flush_work(struct work_struct *work) {
+        if (pending_work_remove(work)) {
+            if (work->func)
+                work->func(work);
+            return true;
+        }
+        return false;
+    }
+    bool flush_delayed_work(struct delayed_work *dwork) {
+        bool was_pending = false;
+        if (!dwork)
+            return false;
+        if (pending_dwork_remove(dwork)) {
+            if (M.last_delayed_work == dwork)
+                M.last_delayed_work = g_pending_dwork_count > 0
+                    ? g_pending_dworks[g_pending_dwork_count - 1]
+                    : NULL;
+            was_pending = true;
+        }
+        if (pending_work_remove(&dwork->work))
+            was_pending = true;
+        if (was_pending && dwork->work.func)
+            dwork->work.func(&dwork->work);
+        return was_pending;
+    }
 
     size_t copy_from_user(void *to, const void __user *from, size_t n) { memcpy(to, from, n); return 0; }
     size_t copy_to_user(void __user *to, const void *from, size_t n) { memcpy(to, from, n); return 0; }
@@ -1791,6 +1885,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void unmap_mapping_range(struct address_space *mapping, loff_t holebegin, loff_t holelen, int even_cows) {
         (void)mapping; (void)holebegin; (void)holelen; (void)even_cows;
         M.unmap_range_calls++;
+        if (M.on_unmap)
+            M.on_unmap();
     }
 
     struct pci_dev *pci_dev_get(struct pci_dev *pdev) {
@@ -3333,6 +3429,7 @@ TEST_HARNESS_C = textwrap.dedent(
         };
         assert(find_ioctl(drv, 0x16)(dev, &fwp, &fp) == 0);
         assert(dma_fence_signal(in_fence) == 0);
+        mock_pump_zero_delay_dworks();
         assert(M.semsurf_advance_calls >= 1 && M.last_semsurf_signaled_val == 21);
         M.sync_fds[20] = NULL;
         dma_fence_put(in_fence);
@@ -4231,6 +4328,195 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_drm_assert_clean();
     }
 
+    struct mock_counted_work {
+        struct work_struct work;
+        int runs;
+    };
+    struct mock_counted_dwork {
+        struct delayed_work dwork;
+        int runs;
+    };
+    static void mock_counted_work_cb(struct work_struct *w)
+    {
+        struct mock_counted_work *cw = container_of(w, struct mock_counted_work, work);
+        cw->runs++;
+    }
+    static void mock_counted_dwork_cb(struct work_struct *w)
+    {
+        struct mock_counted_dwork *cdw = container_of(w, struct mock_counted_dwork, dwork.work);
+        cdw->runs++;
+    }
+    static void test_flush_targets_only_requested_work(void)
+    {
+        mock_drm_reset();
+        M.run_work_inline = false;
+
+        struct mock_counted_work gpu0_w = { 0 };
+        struct mock_counted_work gpu1_w = { 0 };
+        gpu0_w.work.func = mock_counted_work_cb;
+        gpu1_w.work.func = mock_counted_work_cb;
+
+        assert(queue_work(NULL, &gpu0_w.work));
+        assert(queue_work(NULL, &gpu1_w.work));
+        assert(mock_pending_work_count() == 2);
+
+        assert(flush_work(&gpu0_w.work));
+        assert(gpu0_w.runs == 1);
+        assert(gpu1_w.runs == 0);
+        assert(mock_pending_work_count() == 1);
+        assert(!flush_work(&gpu0_w.work));
+
+        struct mock_counted_dwork gpu0_dw = { 0 };
+        struct mock_counted_dwork gpu1_dw = { 0 };
+        gpu0_dw.dwork.work.func = mock_counted_dwork_cb;
+        gpu1_dw.dwork.work.func = mock_counted_dwork_cb;
+
+        assert(queue_delayed_work(NULL, &gpu0_dw.dwork, 1));
+        assert(queue_delayed_work(NULL, &gpu1_dw.dwork, 1));
+        /* Single pending bit across delay=0 and delay>0 queues. */
+        assert(!queue_delayed_work(NULL, &gpu1_dw.dwork, 0));
+        assert(!queue_work(NULL, &gpu1_dw.dwork.work));
+        assert(mock_pending_dwork_count() == 2);
+
+        assert(flush_delayed_work(&gpu0_dw.dwork));
+        assert(gpu0_dw.runs == 1);
+        assert(gpu1_dw.runs == 0);
+        assert(gpu1_w.runs == 0);
+        assert(mock_pending_dwork_count() == 1);
+        assert(mock_pending_work_count() == 1);
+
+        assert(flush_work(&gpu1_w.work));
+        assert(flush_delayed_work(&gpu1_dw.dwork));
+        assert(gpu1_w.runs == 1);
+        assert(gpu1_dw.runs == 1);
+        mock_drm_assert_clean();
+    }
+
+    /* A DMA-BUF put deferred by BAR1 revocation (nv_rs_vidmem_put_dmabuf) is still pending when the module
+     * unloads: module exit must run it (flush_delayed_work(&nv_rs_vidmem_put_work)) and leave no work behind. */
+    static void test_vidmem_deferred_put_drained_on_exit(void)
+    {
+        mock_drm_reset();
+        /* A vidmem export needs the GPU's PCI device (nv_dev->pdev). */
+        struct pci_dev pdev;
+        struct pci_bus pbus = { .number = 0x11, .domain_nr = 0 };
+        memset(&pdev, 0, sizeof(pdev));
+        pdev.dev.bus = &pci_bus_type;
+        pdev.bus = &pbus;
+        pdev.class = (PCI_BASE_CLASS_DISPLAY << 16);
+        M.caps_os_dev_ptr = &pdev.dev;
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x306u;
+        M.run_work_inline = false;
+        assert(mock_drm_module_init() == 0);
+        struct drm_device *dev = M.registered_devs[0];
+        struct drm_driver *drv = M.captured_driver;
+
+        struct file f1 = { .refs = 1 };
+        struct drm_file fp;
+        memset(&fp, 0, sizeof(fp));
+        fp.filp = &f1;
+        assert(drv->open(dev, &fp) == 0);
+
+        M.alloc_vidmem = true;
+        M.alloc_bar1_phys = 0xe2000000ULL;
+        struct uapi_alloc_nvkms ap = { .memory_size = PAGE_SIZE, .block_linear = 0 };
+        assert(find_ioctl(drv, 0x0b)(dev, &ap, &fp) == 0 && ap.handle > 0);
+        struct drm_gem_object *vid_obj = M.handles[ap.handle];
+        struct nv_rs_kms_memory *vid_mem = M.last_alloc_mem;
+        struct dma_buf *dmabuf = vid_obj->funcs->export(vid_obj, 0);
+        assert(!IS_ERR(dmabuf) && dmabuf->refs == 1);
+
+        /* Permanent revocation takes a reference on the export and defers its put to nv_rs_vidmem_put_work. */
+        int pending_before = mock_pending_work_count() + mock_pending_dwork_count();
+        zap_mem_bar1_revokers(vid_mem);
+        assert(dmabuf->refs == 2);
+        assert(mock_pending_work_count() + mock_pending_dwork_count() == pending_before + 1);
+
+        /* Drop every other reference first: the queued put is the last one on the export (and, through it,
+         * on the GEM object), so only module exit can release them. */
+        dma_buf_put(dmabuf);
+        assert(dmabuf->refs == 1);
+        close_handle(&fp, ap.handle);
+        drv->postclose(dev, &fp);
+        assert(mock_pending_work_count() + mock_pending_dwork_count() == pending_before + 1);
+
+        mock_drm_module_exit();
+        assert(mock_pending_work_count() == 0 && mock_pending_dwork_count() == 0);
+        M.alloc_vidmem = false;
+        M.caps_os_dev_ptr = NULL;
+        mock_drm_assert_clean();
+    }
+
+    static struct nv_rs_kms_memory *nested_revoke;
+    static void revoke_during_unmap(void)
+    {
+        M.on_unmap = NULL;
+        int before = M.unmap_range_calls;
+        zap_mem_bar1_revokers(nested_revoke);
+        assert(M.unmap_range_calls > before);
+    }
+
+    /* The put of a zapped object can be its last and then wait for a GPU removal. It runs on its own work: while
+     * that one is blocked, the bounded BAR1 revoke of another object still completes. Module exit runs the puts. */
+    static void test_gem_zap_put_does_not_block_revoke(bool nested)
+    {
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x307u;
+        M.run_work_inline = false;
+        assert(mock_drm_module_init() == 0);
+        struct drm_device *dev = M.registered_devs[0];
+        struct drm_driver *drv = M.captured_driver;
+
+        struct file f1 = { .refs = 1 };
+        struct drm_file fp;
+        memset(&fp, 0, sizeof(fp));
+        fp.filp = &f1;
+        assert(drv->open(dev, &fp) == 0);
+
+        M.alloc_vidmem = true;
+        M.alloc_bar1_phys = 0xe3000000ULL;
+        struct uapi_alloc_nvkms ap_a = { .memory_size = PAGE_SIZE, .block_linear = 0 };
+        struct uapi_alloc_nvkms ap_b = { .memory_size = PAGE_SIZE, .block_linear = 0 };
+        assert(find_ioctl(drv, 0x0b)(dev, &ap_a, &fp) == 0 && ap_a.handle > 0);
+        struct nv_rs_kms_memory *mem_a = M.last_alloc_mem;
+        assert(find_ioctl(drv, 0x0b)(dev, &ap_b, &fp) == 0 && ap_b.handle > 0);
+        struct nv_rs_kms_memory *mem_b = M.last_alloc_mem;
+
+        /* A's revoke returns with the put still queued; block the worker that would run it. */
+        int pending_before = mock_pending_dwork_count();
+        int frees_before = M.free_mem_calls;
+        M.pump_until_done = true;
+        if (nested) {
+            nested_revoke = mem_b;
+            M.on_unmap = revoke_during_unmap;
+        }
+        zap_mem_bar1_revokers(mem_a);
+        assert(!M.on_unmap);
+        assert(mock_pending_dwork_count() == pending_before + 1);
+        M.held_dwork = M.last_delayed_work;
+
+        /* The queued put now holds A's last reference. */
+        close_handle(&fp, ap_a.handle);
+        assert(M.free_mem_calls == frees_before);
+
+        /* B's bounded revoke completes (zap_mem_bar1_revokers asserts its result) without A's put. */
+        int zaps_before = M.unmap_range_calls;
+        if (!nested)
+            zap_mem_bar1_revokers(mem_b);
+        assert(nested || M.unmap_range_calls > zaps_before);
+        assert(M.free_mem_calls == frees_before);
+        assert(mock_pending_dwork_count() == pending_before + 1);
+        close_handle(&fp, ap_b.handle);
+        assert(M.free_mem_calls == frees_before);
+
+        drv->postclose(dev, &fp);
+        mock_drm_module_exit();
+        assert(mock_pending_dwork_count() == 0);
+        mock_drm_assert_clean();
+    }
+
     int main(int argc, char **argv)
     {
         char buf[64] = { 0 };
@@ -4255,6 +4541,14 @@ TEST_HARNESS_C = textwrap.dedent(
             test_fb_dumb_atomic_and_connectors();
         else if (strcmp(name, "dpp_partners") == 0)
             test_dpp_partner_connectors();
+        else if (strcmp(name, "flush_targets_only") == 0)
+            test_flush_targets_only_requested_work();
+        else if (strcmp(name, "vidmem_put_exit") == 0)
+            test_vidmem_deferred_put_drained_on_exit();
+        else if (strcmp(name, "zap_put_isolated") == 0)
+            test_gem_zap_put_does_not_block_revoke(false);
+        else if (strcmp(name, "zap_unmap_isolated") == 0)
+            test_gem_zap_put_does_not_block_revoke(true);
         else {
             fprintf(stderr, "unknown test case: %s\n", name);
             return 2;
@@ -4348,6 +4642,18 @@ class DrmHostTests(unittest.TestCase):
 
     def test_dpp_partner_connectors(self) -> None:
         self._run_case("dpp_partners")
+
+    def test_flush_targets_only_requested_work(self) -> None:
+        self._run_case("flush_targets_only")
+
+    def test_vidmem_deferred_put_drained_on_exit(self) -> None:
+        self._run_case("vidmem_put_exit")
+
+    def test_gem_zap_put_does_not_block_revoke(self) -> None:
+        self._run_case("zap_put_isolated")
+
+    def test_gem_zap_does_not_block_another_revoke(self) -> None:
+        self._run_case("zap_unmap_isolated")
 
 
 if __name__ == "__main__":

@@ -3,9 +3,17 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def call_pattern(api, arg=None):
+    """A C call of api, with optional whitespace before "(" and around a single argument."""
+    if arg is None:
+        return rf"\b{api}\s*\("
+    return rf"\b{api}\s*\(\s*{arg}\s*\)"
 
 
 def function(file, name):
@@ -213,6 +221,145 @@ def run_c(name, text):
         subprocess.run([binary], check=True, timeout=5)
 
 
+EXT_REL_FIXTURE = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdlib.h>
+
+struct list_head { struct list_head *next, *prev; };
+struct work_struct { int unused; };
+struct delayed_work { struct work_struct work; void (*fn)(struct work_struct *); bool queued; };
+struct module { int puts; };
+
+#define INIT_LIST_HEAD(h) do { (h)->next = (h); (h)->prev = (h); } while (0)
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
+#define list_empty(h) ((h)->next == (h))
+#define list_add_tail(n, h) do { (n)->next = (h); (n)->prev = (h)->prev; (h)->prev->next = (n); (h)->prev = (n); } while (0)
+#define list_del(e) do { (e)->prev->next = (e)->next; (e)->next->prev = (e)->prev; INIT_LIST_HEAD(e); } while (0)
+#define list_splice_init(src, dst) do { \
+    if (!list_empty(src)) { \
+        struct list_head *f = (src)->next, *l = (src)->prev; \
+        f->prev = (dst); l->next = (dst)->next; \
+        (dst)->next->prev = l; (dst)->next = f; \
+        INIT_LIST_HEAD(src); \
+    } \
+} while (0)
+#define list_entry(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = list_entry((head)->next, __typeof__(*pos), member), \
+         n = list_entry(pos->member.next, __typeof__(*pos), member); \
+         &pos->member != (head); \
+         pos = n, n = list_entry(n->member.next, __typeof__(*pos), member))
+
+#define DEFINE_SPINLOCK(name) int name
+#define spin_lock_irqsave(lock, flags) do { (flags) = 0; assert(!*(lock)); *(lock) = 1; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(flags); assert(*(lock)); *(lock) = 0; } while (0)
+#define DECLARE_DELAYED_WORK(name, cb) struct delayed_work name = { .fn = (cb) }
+#define NV_RS_SYSTEM_PERCPU_WQ ((void *)1)
+#define kfree free
+
+static unsigned queue_calls;
+static unsigned flush_calls;
+static void queue_delayed_work(void *wq, struct delayed_work *dw, unsigned delay)
+{
+    assert(wq == NV_RS_SYSTEM_PERCPU_WQ && delay == 0);
+    queue_calls++;
+    dw->queued = true;
+}
+static void flush_delayed_work(struct delayed_work *dw)
+{
+    flush_calls++;
+    if (dw->queued) {
+        dw->queued = false;
+        dw->fn(&dw->work);
+    }
+}
+static void module_put(struct module *m) { m->puts++; }
+"""
+
+EXT_REL_CHECKS = r"""
+static int g_order[8];
+static int g_n;
+static void record_cb(void *priv) { g_order[g_n++] = (int)(intptr_t)priv; }
+
+int main(void)
+{
+    struct module m = {0};
+    struct nv_rs_ext_release_work *a = calloc(1, sizeof(*a));
+    struct nv_rs_ext_release_work *b = calloc(1, sizeof(*b));
+    struct nv_rs_ext_release_work *c = calloc(1, sizeof(*c));
+    assert(a && b && c);
+    INIT_LIST_HEAD(&a->list); a->release_fn = record_cb; a->release_priv = (void *)(intptr_t)1; a->release_owner = &m;
+    INIT_LIST_HEAD(&b->list); b->release_fn = record_cb; b->release_priv = (void *)(intptr_t)2; b->release_owner = &m;
+    INIT_LIST_HEAD(&c->list); c->release_fn = record_cb; c->release_priv = (void *)(intptr_t)3; c->release_owner = &m;
+
+    nv_rs_ext_release_init();
+    nv_rs_ext_release_enqueue(a);
+    nv_rs_ext_release_enqueue(b);
+    assert(queue_calls == 2 && g_n == 0 && m.puts == 0);
+
+    nv_rs_ext_release_shutdown();
+    assert(flush_calls == 1 && g_n == 2 && g_order[0] == 1 && g_order[1] == 2 && m.puts == 2);
+
+    /* Post-shutdown enqueue executes synchronously without re-queuing. */
+    nv_rs_ext_release_enqueue(c);
+    assert(queue_calls == 2 && g_n == 3 && g_order[2] == 3 && m.puts == 3);
+}
+"""
+
+
+class SystemWqFlushGuardTests(unittest.TestCase):
+    """Guards against direct or aliased system-queue flushes that trigger Linux 7.3 __warn_flushing_systemwide_wq."""
+
+    def test_no_direct_system_wq_flush(self) -> None:
+        rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
+        drm = (ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c").read_text()
+        for rel, text in (("kernel-open/nvidia/rmapi_node.c", rmapi), ("kernel-open/nvidia-drm/nvidia_rs_drm.c", drm)):
+            for queue in ("NV_RS_SYSTEM_PERCPU_WQ", "system_wq"):
+                self.assertNotRegex(text, call_pattern("flush_workqueue", queue),
+                                    f"{rel} still calls flush_workqueue({queue})")
+        # Follow aliases of the system queue (nv_rs_fence_wq = NV_RS_SYSTEM_PERCPU_WQ, local copies of it) and forbid flushing them.
+        aliases = set(re.findall(r"\b(\w+)\s*=\s*(?:NV_RS_SYSTEM_PERCPU_WQ|system_wq)\s*;", drm))
+        grew = True
+        while grew:
+            grew = False
+            for dst, src in re.findall(r"\b(\w+)\s*=\s*(\w+)\s*;", drm):
+                if src in aliases and dst not in aliases:
+                    aliases.add(dst)
+                    grew = True
+        for name in sorted(aliases):
+            self.assertNotRegex(drm, call_pattern("flush_workqueue", name),
+                                f"nvidia_rs_drm.c flushes {name}, which aliases the system queue")
+        # Optional whitespace before "(" is the same C call ("alloc_workqueue (" too).
+        for forbidden in ("alloc_workqueue", "destroy_workqueue", "flush_workqueue", "flush_work"):
+            self.assertNotRegex(drm, call_pattern(forbidden), f"nvidia_rs_drm.c must not call {forbidden}()")
+        self.assertNotRegex(rmapi, call_pattern("flush_workqueue"),
+                            "rmapi_node.c must not call flush_workqueue() on any queue alias")
+        self.assertNotIn("nv_rs_ext_release_wq", rmapi, "rmapi_node.c must not retain nv_rs_ext_release_wq alias")
+
+    def test_call_pattern_matches_spaced_calls(self) -> None:
+        for call in ('alloc_workqueue("x", 0, 0)', 'alloc_workqueue ("x", 0, 0)', "alloc_workqueue\n\t(0)"):
+            self.assertRegex(call, call_pattern("alloc_workqueue"))
+        for call in ("flush_workqueue(system_wq)", "flush_workqueue ( system_wq )"):
+            self.assertRegex(call, call_pattern("flush_workqueue", "system_wq"))
+        # flush_delayed_work() and flush_workqueue() are not flush_work(); a longer name is not the alias.
+        for call in ("flush_delayed_work(&w)", "flush_workqueue(q)"):
+            self.assertNotRegex(call, call_pattern("flush_work"))
+        self.assertNotRegex("flush_workqueue(system_wq_other)", call_pattern("flush_workqueue", "system_wq"))
+
+    def test_ext_release_list_drain(self) -> None:
+        rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
+        block = re.search(
+            r"struct nv_rs_ext_release_work \{.*?^static void nv_rs_ext_release_shutdown\(void\)\n\{.*?\n\}",
+            rmapi,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(block)
+        run_c("rmapi-ext-release", "\n".join(("#include <stdint.h>", EXT_REL_FIXTURE, block.group(), EXT_REL_CHECKS)))
+
+
 if __name__ == "__main__":
     rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
     reclaim = re.search(r"static DECLARE_DELAYED_WORK\(nv_rs_uvm_backing_reclaim_work,.*?\n#endif", rmapi, re.S)
@@ -228,4 +375,4 @@ if __name__ == "__main__":
     )))
     nonstall = re.search(r"#define NV_RS_FAST_NONSTALL_MAX .*?\nu32 nv_rs_rmapi_nonstall_fast_take_unposted\(u32 gpu_id, u32 mask\)\n\{.*?\n\}", rmapi, re.S)
     run_c("rmapi-fast-nonstall", "\n".join((NONSTALL_FIXTURE, nonstall.group(), NONSTALL_CHECKS)))
-    print("DMA recovery, unconfirmed final drain, reclaim shutdown and the events posted by the hard interrupt passed")
+    unittest.main()
