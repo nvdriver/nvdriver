@@ -16,6 +16,8 @@ Verdict counts apply to the B/A comparison and appear on the candidate row.
 | NVIDIA GeForce RTX 5070 Ti | blackwell | nvidia_rs 580.178.04 | — | — | — | — | 396 tokens/s (worker failed) | — | 0 | 0 | 0 | [B](blackwell/nvidia-geforce-rtx-5070-ti-20261226-a5e9541e.json) |
 | NVIDIA GeForce GTX 1060 3GB | pascal | nvidia 580.196.07 | 7.68 ms | 9.45 ms | 3 GB/s | 2.38 GB/s | 89.6 tokens/s | — | — | — | — | [A](pascal/nvidia-geforce-gtx-1060-3gb-20261215.json) |
 | NVIDIA GeForce GTX 1060 3GB | pascal | nvidia_rs 580.178.04 | 4.77 ms | — | — | — | — | — | 1 | 0 | 2 | [B](pascal/nvidia-geforce-gtx-1060-3gb-20261215.json) † |
+| Tesla P40 | pascal | nvidia 580.196.11 | 174 ms | 14.5 ms | 3.24 GB/s | 2.75 GB/s | — | — | — | — | — | [A](pascal/tesla-p40-20270101-addf4f74.json) |
+| Tesla P40 | pascal | nvidia_rs | 3.32 ms | 201 ms | 0.337 GB/s | 0.0209 GB/s | — | — | 14 | 22 | 3 | [B](pascal/tesla-p40-20270101-addf4f74.json) † |
 | NVIDIA GeForce GTX 1650 | turing | nvidia 580.196.07 | 35.9 ms | 27.9 ms | 11 GB/s | 7.63 GB/s | 92.7 tokens/s | — | — | — | — | [A](turing/nvidia-geforce-gtx-1650-20261215.json) |
 | NVIDIA GeForce GTX 1650 | turing | nvidia_rs 580.196.07 | 10.6 ms | 27.8 ms | 10.4 GB/s | 8.17 GB/s | 92.6 tokens/s | — | 12 | 1 | 27 | [B](turing/nvidia-geforce-gtx-1650-20261215.json) |
 
