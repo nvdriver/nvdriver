@@ -183,6 +183,15 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.compare(f)
 
+    def test_invalid_frame_interval_identifies_pair_and_role(self):
+        for role in ("stock", "candidate"):
+            with self.subTest(role=role):
+                manifest = fixture()
+                pair = manifest["pairs"][1]
+                pair[role]["frame_ms"][0] = 0
+                with self.assertRaisesRegex(ValueError, rf"^{pair['id']} {role}: invalid frame interval$"):
+                    p.compare(manifest)
+
     def test_order_and_duplicates(self):
         f = fixture()
         f["pairs"][1]["order"] = "stock-first"
@@ -200,6 +209,21 @@ class EvidenceTest(unittest.TestCase):
         f["pairs"][1]["candidate"]["driver_version"] = "different"
         with self.assertRaisesRegex(ValueError, "revision mismatch"):
             p.compare(f)
+
+    def test_unknown_driver_version_is_not_a_matched_revision(self):
+        for role, value in (("stock", "unknown"), ("candidate", " Unknown ")):
+            with self.subTest(role=role):
+                manifest = fixture()
+                for pair in manifest["pairs"]:
+                    pair[role]["driver_version"] = value
+                with self.assertRaisesRegex(ValueError, "exact driver version or revision required"):
+                    p.compare(manifest)
+
+    def test_missing_driver_version_identifies_the_pair_and_role(self):
+        manifest = fixture()
+        del manifest["pairs"][2]["candidate"]["driver_version"]
+        with self.assertRaisesRegex(ValueError, "2 candidate: exact driver version or revision required"):
+            p.compare(manifest)
 
     def test_even_count_median_remains_serializable(self):
         import json
@@ -400,6 +424,24 @@ class EvidenceTest(unittest.TestCase):
             self.assertIn("require --artifact-dir", refused.stderr)
             result = subprocess.run(cmd + ["--artifact-dir", tmp], check=True, capture_output=True)
             self.assertTrue(json.loads(result.stdout)["capture_contents_checked"])
+
+    def test_regression_threshold_uses_unrounded_ratios(self):
+        f = fixture()
+        f["required_metrics"] = ["throughput"]
+        for tolerance, stock, candidate, passes in (
+            (0.06, 12, 11.992799999999999, False),
+            (0.06, 12, 11.9928, True),
+            (3.28, 10000, 9672, True),
+        ):
+            with self.subTest(tolerance=tolerance, candidate=candidate):
+                f["regression_tolerance_pct"] = tolerance
+                for pair in f["pairs"]:
+                    pair["stock"]["metrics"] = {"throughput": stock}
+                    pair["candidate"]["metrics"] = {"throughput": candidate}
+                result = p.compare(f)
+                self.assertEqual(result["passes_declared_checks"], passes)
+                self.assertEqual(result["metrics"]["throughput"]["adverse_pairs"],
+                                 0 if passes else len(f["pairs"]))
 
     def test_general_workload(self):
         f = fixture()

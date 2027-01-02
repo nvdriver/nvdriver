@@ -183,7 +183,9 @@ def parse_os_release(etc_root: Path = Path("/etc")) -> dict[str, str | None]:
             key, val = stripped.split("=", 1)
             val = val.strip()
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-                val = val[1:-1]
+                quote, val = val[0], val[1:-1]
+                if quote == '"':
+                    val = re.sub(r'\\(["\\$`])', r'\1', val)
             parsed[key.strip()] = val
     return {
         "pretty_name": parsed.get("PRETTY_NAME"),
@@ -346,7 +348,10 @@ def collect_dmesg_excerpt(
         for line in proc.stdout.splitlines()
         if _DMESG_FILTER_RE.search(line) and not _DMESG_DROP_RE.search(line)
     ]
-    return {"status": "ok", "lines": matched[-max_lines:]}
+    excerpt = {"status": "ok", "lines": matched[-max_lines:]}
+    if len(matched) > max_lines:
+        excerpt["truncated"] = True
+    return excerpt
 
 
 def collect_dkms_status(
@@ -824,6 +829,11 @@ def format_markdown(report: dict[str, Any]) -> str:
     commit_str = git_info.get("commit_short") or git_info.get("status", "unknown")
     if git_info.get("dirty"):
         commit_str = f"{commit_str} (dirty)"
+    git_status_note = ""
+    if git_info.get("commit_short") and git_info.get("status") == "timeout":
+        git_status_note = " (Git status: `timeout`)"
+    elif git_info.get("commit_short") and git_info.get("status") == "partial" and git_info.get("dirty") is None:
+        git_status_note = " (checkout changes unknown)"
 
     lines: list[str] = [
         "### GPU model & PCI ID",
@@ -863,7 +873,7 @@ def format_markdown(report: dict[str, Any]) -> str:
         "",
         "### NVIDIA userspace version & nvdriver commit SHA",
         "",
-        f"libcuda: `{userspace_str}`; nvdriver: `{commit_str}`",
+        f"libcuda: `{userspace_str}`; nvdriver: `{commit_str}`{git_status_note}",
         "",
         "### Module parameters & launch method",
         "",
@@ -892,7 +902,7 @@ def format_markdown(report: dict[str, Any]) -> str:
         if dkms_status == "not_installed":
             lines.append("- `dkms`: not installed")
         elif dkms_status == "empty":
-            lines.append("- `dkms`: no `nvdriver` entries registered")
+            lines.append("- `dkms`: no recognized `nvdriver` status entries")
         elif dkms_status == "ok" and dkms_entries:
             dkms_body = "\n".join(dkms_entries)
             dkms_fence = _markdown_fence(dkms_body)
@@ -956,6 +966,8 @@ def format_markdown(report: dict[str, Any]) -> str:
             lines.append(dmesg_fence)
         else:
             lines.append(f"_No matching lines (status: `{dmesg['status']}`)._")
+        if dmesg.get("truncated"):
+            lines.append("- _(output truncated)_")
 
     lines.extend([
         "",

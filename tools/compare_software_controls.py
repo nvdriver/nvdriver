@@ -100,15 +100,33 @@ def compare_records(original, rust, *, original_path="Original capture", rust_pa
             if oldptr and newptr:
                 pointer_pair = (oldptr, newptr)
                 inp[ptr_offset:ptr_offset + 8] = newptr.to_bytes(8, "little")
+        if kind == 0x2a:
+            for arm, record in (("original", old), ("rust", new)):
+                wrapper = bytes.fromhex(record["input_top"])
+                if len(wrapper) < 32 or not any(wrapper[16:24]):
+                    continue
+                declared = word(wrapper, 24)
+                # The producer captures the whole backing buffer, even for
+                # negative tests that pass a smaller size to the ioctl.
+                for field in ("input_payload", "payload"):
+                    payload = record.get(field)
+                    if payload is not None and len(bytes.fromhex(payload)) < declared:
+                        issues.append(f"{arm} {field} shorter than declared control size {declared}")
         if inp != actual_input:
             issues.append("normalized request wrapper differs")
-        if normalize_payload(old.get("input_payload"), command, mapping) != bytearray.fromhex(
+        if (old.get("input_payload") is None) != (new.get("input_payload") is None):
+            issues.append("input payload presence differs")
+        elif normalize_payload(old.get("input_payload"), command, mapping) != bytearray.fromhex(
             new.get("input_payload") or ""
         ):
             issues.append("normalized input payload differs")
-        if old["linux_errno"] != new["linux_errno"]:
+        if type(old["linux_errno"]) is not int or type(new["linux_errno"]) is not int:
+            issues.append("Linux errno must be an integer")
+        elif old["linux_errno"] != new["linux_errno"]:
             issues.append("Linux errno differs")
-        if old["status"] != new["status"]:
+        if type(old["status"]) is not int or type(new["status"]) is not int:
+            issues.append("NV status must be an integer")
+        elif old["status"] != new["status"]:
             issues.append("NV status differs")
         if kind == 0x2b:
             old_resp = bytes.fromhex(old["response"])
@@ -136,7 +154,9 @@ def compare_records(original, rust, *, original_path="Original capture", rust_pa
                 out[ptr_offset:ptr_offset + 8] = newptr.to_bytes(8, "little")
         if out != actual_out:
             issues.append("normalized response wrapper differs")
-        if normalize_payload(old.get("payload"), command, mapping, success_reply=old["status"] == 0) != bytearray.fromhex(
+        if (old.get("payload") is None) != (new.get("payload") is None):
+            issues.append("output payload presence differs")
+        elif normalize_payload(old.get("payload"), command, mapping, success_reply=old["status"] == 0) != bytearray.fromhex(
             new.get("payload") or ""
         ):
             issues.append("normalized output payload differs")
@@ -164,6 +184,12 @@ def read_unambiguous_capture(path, data):
 
     try:
         return loads(data.decode("utf-8"))
+    except json.JSONDecodeError as error:
+        raise SystemExit(f"{path}:{error.lineno}:{error.colno}: {error.msg}") from None
+    except UnicodeDecodeError as error:
+        raise SystemExit(f"{path}: invalid UTF-8 at byte offset {error.start}: {error.reason}") from None
+    except RecursionError:
+        raise SystemExit(f"{path}: JSON nesting is too deep") from None
     except ValueError as error:
         raise SystemExit(f"{path}: {error}") from None
 

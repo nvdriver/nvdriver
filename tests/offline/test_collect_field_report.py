@@ -74,6 +74,62 @@ def _init_git_repo(repo: Path) -> None:
 
 
 class FieldReportCollectorTests(unittest.TestCase):
+    def test_markdown_preserves_git_commit_and_marks_timeout(self) -> None:
+        for action in ("branch", "status", None):
+            with self.subTest(timeout_at=action):
+                def fake_run(cmd, **kwargs):
+                    operation = cmd[cmd.index("-C") + 2]
+                    if operation == action:
+                        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+                    stdout = {"rev-parse": "abc1234\n", "branch": "synthetic\n", "status": ""}[operation]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+                with mock.patch.object(collector, "_isolated_git_env", return_value={}):
+                    git_info = collector.collect_git_info(Path("/synthetic"), run_cmd=fake_run)
+                self.assertEqual(git_info, {
+                    "commit_short": "abc1234",
+                    "branch": None if action == "branch" else "synthetic",
+                    "dirty": None if action else False,
+                    "status": "timeout" if action else "ok",
+                })
+                report = {
+                    "preflight": {"kernel_build": {}, "pci": {"nvidia_functions": []}, "secure_boot": {}},
+                    "os": {},
+                    "git": git_info,
+                    "loaded_modules": {"modules": {}},
+                    "userspace": {"libcuda_versions": []},
+                    "dmesg": {"status": "skipped"},
+                    "redacted": True,
+                    "safety": "synthetic",
+                }
+                with mock.patch.object(collector.preflight, "format_summary", return_value="synthetic"):
+                    markdown = collector.format_markdown(report)
+                expected = "libcuda: `not found`; nvdriver: `abc1234`"
+                if action:
+                    expected += " (Git status: `timeout`)"
+                self.assertIn(expected, markdown.splitlines())
+
+    def test_markdown_distinguishes_checkout_change_states(self) -> None:
+        report = {
+            "preflight": {"kernel_build": {}, "pci": {"nvidia_functions": []}, "secure_boot": {}},
+            "os": {},
+            "loaded_modules": {"modules": {}},
+            "userspace": {"libcuda_versions": []},
+            "dmesg": {"status": "skipped"},
+            "redacted": True,
+            "safety": "synthetic",
+        }
+        for status, dirty, expected in (
+            ("ok", False, "`abc1234`"),
+            ("ok", True, "`abc1234 (dirty)`"),
+            ("partial", None, "`abc1234` (checkout changes unknown)"),
+        ):
+            with self.subTest(dirty=dirty):
+                report["git"] = {"commit_short": "abc1234", "status": status, "dirty": dirty}
+                with mock.patch.object(collector.preflight, "format_summary", return_value="synthetic"):
+                    markdown = collector.format_markdown(report)
+                self.assertIn(f"libcuda: `not found`; nvdriver: {expected}", markdown.splitlines())
+
     def test_collect_report_synthetic_roots_and_git_env_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -270,6 +326,33 @@ class FieldReportCollectorTests(unittest.TestCase):
             {"status": "permission_denied", "lines": []},
         )
 
+    def test_dmesg_reports_actual_truncation(self) -> None:
+        last_line = "nvidia_rs: rpc timeout regs ffffffff ffffffff"
+        report = {
+            "preflight": {"kernel_build": {}, "pci": {"nvidia_functions": []}, "secure_boot": {}},
+            "os": {},
+            "git": {},
+            "loaded_modules": {"modules": {}},
+            "userspace": {"libcuda_versions": []},
+            "redacted": True,
+            "safety": "synthetic",
+        }
+        for prefix, truncated in (("eth0: link up\n", False), ("nvidia_rs: rpc timeout\n", True)):
+            with self.subTest(truncated=truncated):
+                result = subprocess.CompletedProcess(["dmesg"], 0, prefix + last_line + "\n", "")
+                report["dmesg"] = collector.collect_dmesg_excerpt(
+                    max_lines=1, run_cmd=mock.Mock(return_value=result)
+                )
+                decoded = json.loads(json.dumps(report))
+                expected = {"status": "ok", "lines": [last_line]}
+                if truncated:
+                    expected["truncated"] = True
+                self.assertEqual(decoded["dmesg"], expected)
+                with mock.patch.object(collector.preflight, "format_summary", return_value="synthetic"):
+                    markdown = collector.format_markdown(decoded)
+                self.assertIn(f"```text\n{last_line}\n```", markdown)
+                self.assertEqual("- _(output truncated)_" in markdown, truncated)
+
     def test_dmesg_timeout_discards_partial_bytes_from_json(self) -> None:
         timeout = subprocess.TimeoutExpired(
             ["dmesg"], 5.0, output=b"nvidia_rs: partial line \xff", stderr=b"partial error"
@@ -397,6 +480,27 @@ class FieldReportCollectorTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     collector.main(["--dmesg-lines", "0"])
             self.assertEqual(ctx.exception.code, 2)
+
+    def test_os_release_pretty_name_preserves_spaces_and_decodes_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc_root = Path(td)
+            (etc_root / "os-release").write_text(
+                'PRETTY_NAME="Fixture Linux = \\"Lab Edition\\""\n', encoding="utf-8",
+            )
+            os_info = collector.parse_os_release(etc_root)
+            expected = 'Fixture Linux = "Lab Edition"'
+            self.assertEqual(os_info["pretty_name"], expected)
+            report = {
+                "os": os_info,
+                "preflight": {"kernel_build": {}, "pci": {"nvidia_functions": []}, "secure_boot": {}},
+                "git": {},
+                "loaded_modules": {"modules": {}},
+                "userspace": {"libcuda_versions": []},
+                "dmesg": {"status": "skipped", "lines": []},
+                "redacted": False,
+                "safety": "Synthetic report.",
+            }
+            self.assertIn(expected, collector.format_markdown(report))
 
     def test_os_release_usr_lib_fallback_and_userspace_filters(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1238,7 +1342,7 @@ class FieldReportCollectorTests(unittest.TestCase):
             "mixed_install_warning": None,
         }
         md_empty = collector.format_markdown(report)
-        self.assertIn("`dkms`: no `nvdriver` entries registered", md_empty)
+        self.assertIn("`dkms`: no recognized `nvdriver` status entries", md_empty)
         self.assertIn("``nvdriver-0.4.0`weird ## injected`` _(truncated)_", md_empty)
         self.assertNotIn("`install.sh` units: visibility", md_empty)
 

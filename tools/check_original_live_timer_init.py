@@ -12,6 +12,18 @@ from pathlib import Path
 import re
 
 
+def has_cuda_result(output):
+    for line in output.splitlines():
+        try:
+            result = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(result, dict) and result.get("passed") is True
+                and result.get("verified_words") == 64 and result.get("context_destroyed") is True):
+            return True
+    return False
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report_directory", type=Path)
@@ -23,7 +35,10 @@ def main(argv=None):
             raise SystemExit(f"missing required capture file: {root / rel}")
     before = json.loads((root / "before.json").read_text(encoding="utf-8"))
     after = json.loads((root / "after.json").read_text(encoding="utf-8"))
-    raw = json.loads((root / "rea-capture.json").read_text(encoding="utf-8"))
+    capture_path = root / "rea-capture.json"
+    raw = json.loads(capture_path.read_text(encoding="utf-8"))
+    if raw.get("isError") is True:
+        raise SystemExit(f"REA reported an error in {capture_path}")
     evidence = raw.get("structuredContent")
     if evidence is None:
         text_chunk = next((c["text"] for c in raw.get("content", ()) if c.get("type") == "text"), None)
@@ -90,9 +105,10 @@ def main(argv=None):
     losses = {name: dump.count(name) for name in (
         "PERF_RECORD_LOST", "PERF_RECORD_THROTTLE", "PERF_RECORD_UNTHROTTLE")}
     output = "".join(frame["data"] for frame in capture["frames"])
+    exit_code = capture["exit"]["code"]
     checks = {
-        "original_cuda_passed_64_words_and_destroyed_context": capture["exit"]["code"] == 0
-            and all(s in output for s in ('"passed":true', '"verified_words":64', '"context_destroyed":true')),
+        "original_cuda_passed_64_words_and_destroyed_context": type(exit_code) is int and exit_code == 0
+            and has_cuda_result(output),
         "all_28_samples_parsed": len(events) == 28 and not rejected,
         "function_addresses_match_snapshot": all(
             e["address"] == e["ip"] == before["symbols"].get(e["symbol"]) for e in events
