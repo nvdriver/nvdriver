@@ -2731,7 +2731,7 @@ pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
     if tgp_idx >= n {
         return None;
     }
-    validate_tgp_limits(pwr_policy_limits_at(vb, first + tgp_idx * es)?)
+    validate_tgp_limits(pwr_policy_limits_at(vb.rom, first + tgp_idx * es)?)
 }
 
 /// Offset of the Power Policy Table, and offset, size and number of its rows.
@@ -2771,11 +2771,7 @@ pub fn pwr_policy_tgp_limits_at(rom: &[u8], t: usize) -> Option<(u32, u32, u32)>
     if ty & 0x10 != 0 || (pwr_policy_class(ty) | (upper_class << 4)) != 1 || chan != 0 {
         return None;
     }
-    validate_tgp_limits((
-        crate::le::get::u32(rom, row.checked_add(2)?)?,
-        crate::le::get::u32(rom, row.checked_add(6)?)?,
-        crate::le::get::u32(rom, row.checked_add(10)?)?,
-    ))
+    validate_tgp_limits(pwr_policy_limits_at(rom, row)?)
 }
 
 /// Minimum Power Policy Table 3.x header size (`_nv013040rm` refuses shorter headers).
@@ -2833,7 +2829,7 @@ pub fn pwr_policy_input_limits(vb: &Vbios<'_>) -> PwrInputLimits {
     let rows = (0..n).filter_map(|i| {
         let row = first + i * es;
         let ty = vb.b(row)?;
-        let (_, limit_mw, _) = validate_tgp_limits(pwr_policy_limits_at(vb, row)?)?;
+        let (_, limit_mw, _) = validate_tgp_limits(pwr_policy_limits_at(vb.rom, row)?)?;
         let channel = vb.b(row + 1)?;
         let requests_limit = es <= 16 || vb.b(row + 16)? & 1 == 0;
         (pwr_policy_class(ty) == 4
@@ -2982,8 +2978,13 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
     })
 }
 
-fn pwr_policy_limits_at(vb: &Vbios<'_>, row: usize) -> Option<(u32, u32, u32)> {
-    Some((vb.u32(row + 2)?, vb.u32(row + 6)?, vb.u32(row + 10)?))
+fn pwr_policy_limits_at(rom: &[u8], row: usize) -> Option<(u32, u32, u32)> {
+    // The table bounds check guarantees at least 14 bytes for each selected row.
+    Some((
+        crate::le::get::u32(rom, row + 2)?,
+        crate::le::get::u32(rom, row + 6)?,
+        crate::le::get::u32(rom, row + 10)?,
+    ))
 }
 
 fn validate_tgp_limits(limits: (u32, u32, u32)) -> Option<(u32, u32, u32)> {
