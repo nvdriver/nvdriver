@@ -6358,12 +6358,35 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   share the PBDMA of the runqueue (`kfifoGetEnginePartnerList_GM107`): `OK` also for copy engines, video engines and
   SEC2, `0x57` for an engine that is not there.
 - **nvdriver:** answers graphics engine 0 of a GV100 with the classes `0xc36f`, `0xa06c` and `0x9067`. All other queries
-  and chips are refused as before. It also refuses if the device-info table can't be read or has another shape, or if
-  either of the two copy engines has no PCE.
+  and chips are refused as before — the GP100 exception of SD-5249 answers its GR/GRCE pair and the two async copy
+  engines. It also refuses if the device-info table can't be read or has another shape, or if either of the two copy
+  engines has no PCE.
 - **Why:** the graphics engine is the case that this change covers.
 - **Stock's likely reason:** one rule for every engine.
 - **Suspect it when:** a program gets `0x56` or `0x1f` from `0x20800147` where stock returns a list.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`stock divergence SD-3535`).
+- **Status:** open.
+
+### SD-5249: the GP100 engine partner list answers the GR/GRCE pair and the two async CEs only
+
+- **Stock:** 580.178.04 `0x20800147` on a GP100 runs the GM107+ HAL of the SD-3535 record
+  (`kfifoGetEnginePartnerList_GM107`): it lists for any engine the other engines on its runlist that share the PBDMA
+  of the runqueue — `OK` also for the video engines and SEC2 — and answers `0x57` for an engine that is not there.
+- **nvdriver:** on a GP100 it answers the graphics engine (1) with its dedicated GRCE (11) and the GRCE with the
+  graphics engine; the two async copy engines (9, 10) get an empty list while their LCE exists, and `0x57` when the
+  LCE is stubbed, as stock does; an async CE query does not depend on the dedicated GRCE (COPY2), which only the GR
+  and GRCE queries need — they are NOT_SUPPORTED without it. Every other engine (video, SEC2, ...) is NOT_SUPPORTED,
+  and an active NVLink mask is NOT_SUPPORTED: a P100-SXM2 board has NVLink links and its partner layout is not
+  modelled, so it is refused. The
+  `partnershipClassId` must be a FIFO class of the GP100 class database: an unlisted class is INVALID_CLASS and a
+  listed non-FIFO class is NOT_SUPPORTED. No stock record of this control's class gate exists; the statuses follow
+  the repository's lookup-miss convention (INVALID_CLASS) and the FIFO-class requirement of the control.
+- **Why:** the GR <-> GRCE partnership is the case #5249 covers; the other engines and the SXM2 NVLink layout need
+  their own REA and were left out of the scope reduction.
+- **Stock's likely reason:** one rule for every engine and chip.
+- **Suspect it when:** a program gets `0x56` or `0x22` from `0x20800147` on a Tesla P100 where stock returns a list,
+  or a P100-SXM2 partner query is refused.
+- **Code:** `gp100_engine_partnerlist` in `src/nvidia/src/rmapi/gpu.rs`, comment `stock divergence SD-5249`.
 - **Status:** open.
 
 ### SD-280 — Native RM reports an empty encoder list but does not enumerate live sessions

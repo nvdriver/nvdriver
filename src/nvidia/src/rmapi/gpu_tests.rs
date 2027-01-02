@@ -5510,6 +5510,179 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
 }
 
+#[test]
+fn gp100_ce_caps_v2_and_engine_partnerlist() {
+    // GP100 PCIe mapping from the stock 580.178.04 Tesla P100 recording above.
+    let mut regs = [0x0fu32; 11];
+    regs[0] = 0;
+    regs[1] = 1;
+    regs[2] = 2;
+    regs[9] = 0;
+    regs[10] = 0;
+    let arch = [0x130, 0, 0xa1];
+    let map = CeMapping::from_registers_for_arch(arch, &regs).unwrap();
+    let stage = class_db::Stage::Constructed;
+
+    // 0x20802a03 CE_GET_CAPS_V2: 8 bytes, in ceEngineType@0, out capsTbl[2]@4. The words come
+    // from the same GET_ALL_CAPS reply the control reads on GM107/GP102/GV100 (#5119 extraction).
+    let mut all = [0u8; 136];
+    assert_eq!(ce_all_caps_for_arch(arch, 0, &map, &mut all), status::OK);
+    for (eng, caps, st) in [
+        (9u32, [0x64u8, 0x03], status::OK),
+        (10, [0x68, 0x03], status::OK),
+        (11, [0x61, 0x03], status::OK),
+        (12, [0, 0], status::NOT_SUPPORTED),
+    ] {
+        let mut p = [0xa5u8; 8];
+        p[..4].copy_from_slice(&eng.to_le_bytes());
+        assert_eq!(ce_caps_v2(&all, &mut p), st);
+        if st == status::OK {
+            assert_eq!(&p[4..6], &caps);
+        }
+    }
+    let mut bad = [0u8; 4];
+    assert_eq!(ce_caps_v2(&all, &mut bad), status::INVALID_PARAM_STRUCT);
+    // A non-copy engine type keeps the refusal of `ce_caps_v2_index`, as on GM107/GP102/GV100.
+    let mut p = [0u8; 8];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(ce_caps_v2(&all, &mut p), status::NOT_SUPPORTED);
+
+    // 0x20800147 GPU_GET_ENGINE_PARTNERLIST: 144 bytes, in engineType@0, class@4, runqueue@8.
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(p[0x10..0x14].try_into().unwrap()), 11);
+    // COPY2 names GR back; async CE0/CE1 have no partner.
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&11u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(p[0x10..0x14].try_into().unwrap()), 1);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&9u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 0);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    p[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
+        status::INVALID_ARGUMENT
+    );
+    // The class must be a FIFO class of the GP100 table: class 0 is listed there but with the
+    // non-FIFO engine 0x7ef3cb00, 0xc0b5 is a copy-engine class, and 0xc36f (the GV100 channel
+    // class) is not listed for GP100 at all.
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
+        status::NOT_SUPPORTED
+    );
+    p[4..8].copy_from_slice(&0xc0b5u32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
+        status::NOT_SUPPORTED
+    );
+    p[4..8].copy_from_slice(&0xc36fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
+        status::INVALID_CLASS
+    );
+    // A stubbed async CE is an engine that is not there (stock: 0x57), while a present one keeps
+    // its empty list. PCE assignments [1, 2, 0xf, ...] leave LCE0 unassigned (stubbed) and LCE1
+    // and LCE2 assigned; the GRCE words are zero.
+    let mut stub_regs = [0x0fu32; 11];
+    stub_regs[0] = 1;
+    stub_regs[1] = 2;
+    stub_regs[9] = 0;
+    stub_regs[10] = 0;
+    let stub_map = CeMapping::from_registers_for_arch(arch, &stub_regs).unwrap();
+    assert_eq!(stub_map.stubbed() & 0x07, 0x01);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&9u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &stub_map, &mut p),
+        status::OBJECT_NOT_FOUND
+    );
+    // LCE1 and LCE2 are present: CE1 keeps its empty list, GRCE names GR back, GR names GRCE.
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&10u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &stub_map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 0);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&11u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &stub_map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0x10..0x14].try_into().unwrap()), 1);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &stub_map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0x10..0x14].try_into().unwrap()), 11);
+    // An async CE depends only on its own LCE, not on COPY2: with CE0 and CE1 present and
+    // COPY2 (LCE2) absent, engine 9 and 10 keep their empty list; only the GR/GRCE queries
+    // need the dedicated GRCE.
+    let mut async_regs = [0x0fu32; 11];
+    async_regs[0] = 0;
+    async_regs[1] = 1;
+    async_regs[9] = 0;
+    async_regs[10] = 0;
+    let async_map = CeMapping::from_registers_for_arch(arch, &async_regs).unwrap();
+    assert_eq!(async_map.stubbed() & 0x07, 0x04);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&9u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &async_map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 0);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&10u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &async_map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 0);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &async_map, &mut p),
+        status::NOT_SUPPORTED
+    );
+    let mut p = [0u8; 143];
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
+        status::INVALID_PARAM_STRUCT
+    );
+}
+
 /// Stock 580.196.07 replies to `0x2080183c` (`BUS_GET_PCI_INFO_V2`, 28 bytes), captured with
 /// `tools/ioctl_capture`: (device id word, subsystem word, revision, class code, reply).
 /// ASUS GTX 1080 Ti 10de:1b06 / 1043:85f1 (gdevenyi on #564, PCI bus 02) and EVGA GTX 1080 Ti
@@ -50412,8 +50585,11 @@ fn ce_caps_v2_gives_one_engine_of_the_all_caps_reply() {
         };
         assert_eq!(ask(GV100, 9 + lce as u32), expected, "{lce}");
     }
-    // not run offline: GP100 keeps the refusal
-    assert_eq!(ask(GP100, 9), refused);
+    // GP100 answers since the #5119 extraction (scope-reduced focus PR): on the PCIe default
+    // map (present 0x0f, shared 0x03) CE0 is 0x0364, per the stock 580.178.04 Tesla P100
+    // recording; the earlier "not run offline: GP100 keeps the refusal" stood while the
+    // GP100 branch was unverified.
+    assert_eq!(ask(GP100, 9), Ok(0x0364));
 }
 
 #[test]
