@@ -991,14 +991,7 @@ impl ReplayableFaultRing {
         for offset in 0..len {
             let slot = self.carried[offset];
             let fault = slot.to_coalesced();
-            if fault.inst_ptr != 0
-                && matches!(
-                    mapper.map_fault_page(&fault),
-                    FaultMapResult::Mapped { .. } | FaultMapResult::AlreadyMapped { .. }
-                )
-            {
-                self.pending_replay_start = true;
-                self.record_pending_replay_pdb(None, true);
+            if self.recheck_maps(mapper, &fault) {
                 if self.hold_released(&fault) {
                     continue;
                 }
