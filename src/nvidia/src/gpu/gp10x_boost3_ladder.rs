@@ -19,13 +19,13 @@
 
 use super::{
     gp107_clock_domains::ClockDomains,
-    gp107_clock_fll::{self, LUT_POINTS},
-    gp107_clock_points::{evaluated_point_with_kind, VfPair},
-    gp107_clock_programs::{ClockPrograms, VfSource},
+    gp107_clock_fll,
+    gp107_clock_points::VfPair,
+    gp107_clock_programs::ClockPrograms,
     gp107_clock_pstate::{ClockBounds, ClockPstates},
     gp107_clock_transition::{
-        slave_frequency, FllClocks, LogicRail, OperatingPoint, GPC2CLK, GPC_DOMAIN, SYS2CLK,
-        SYS_DOMAIN, XBAR2CLK, XBAR_DOMAIN,
+        slave_frequency, visit_validated_vf_points, FllClocks, LogicRail, OperatingPoint, GPC2CLK,
+        GPC_DOMAIN, SYS2CLK, SYS_DOMAIN, XBAR2CLK, XBAR_DOMAIN,
     },
     gp107_voltage::ThermalVid,
     gp10x_boost3_governor::{
@@ -51,6 +51,48 @@ const fn slaves_exceed_gpc(clocks: FllClocks) -> bool {
 
 const fn rail_supports(rail: LogicRail, required: LogicRail) -> bool {
     rail.target_uv >= required.target_uv && rail.minimum_uv >= required.minimum_uv
+}
+
+const fn merge_rails(a: LogicRail, b: LogicRail) -> LogicRail {
+    let minimum_uv = if a.minimum_uv >= b.minimum_uv {
+        a.minimum_uv
+    } else {
+        b.minimum_uv
+    };
+    let target_raw = if a.target_uv >= b.target_uv {
+        a.target_uv
+    } else {
+        b.target_uv
+    };
+    let target_uv = if target_raw >= minimum_uv {
+        target_raw
+    } else {
+        minimum_uv
+    };
+    LogicRail {
+        target_uv,
+        minimum_uv,
+    }
+}
+
+const fn min_clocks(a: FllClocks, b: FllClocks) -> FllClocks {
+    FllClocks {
+        gpc_khz: if a.gpc_khz <= b.gpc_khz {
+            a.gpc_khz
+        } else {
+            b.gpc_khz
+        },
+        xbar_khz: if a.xbar_khz <= b.xbar_khz {
+            a.xbar_khz
+        } else {
+            b.xbar_khz
+        },
+        sys_khz: if a.sys_khz <= b.sys_khz {
+            a.sys_khz
+        } else {
+            b.sys_khz
+        },
+    }
 }
 
 /// True when `point` satisfies an independently established safe P8 baseline contract
@@ -425,59 +467,20 @@ const fn validate_operating_point(point: OperatingPoint) -> bool {
         && point.rail.target_uv >= point.rail.minimum_uv
 }
 
-// Standalone per-program VF walk matching `gp107_clock_transition::point_at_or_above` without
-// widening this PR into `gp107_clock_transition.rs`; callers quantize voltages via `ThermalVid`.
 fn visit_gpc_vf_points(
     domains: &ClockDomains<'_>,
     programs: &ClockPrograms<'_>,
     status: &[u8],
-    first_prog: u8,
-    last_prog: u8,
     mut on_point: impl FnMut(VfPair, u8, u8) -> Result<bool, NvStatus>,
 ) -> Result<(), NvStatus> {
-    let mut stop = false;
-    programs.visit_vf_programs(domains, LUT_POINTS, |program| {
-        if stop || !(first_prog..=last_prog).contains(&program.program_index) {
-            return Ok(());
-        }
-        let expected_kind = match program.source {
-            VfSource::FllVoltage => 3,
-            VfSource::Frequency { .. } => 2,
-        };
+    visit_validated_vf_points(domains, programs, status, GPC_DOMAIN, |prog_idx, pt, _| {
         let xbar_ratio = programs
-            .slave_ratio(program.program_index, XBAR_DOMAIN)
+            .slave_ratio(prog_idx, XBAR_DOMAIN)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
         let sys_ratio = programs
-            .slave_ratio(program.program_index, SYS_DOMAIN)
+            .slave_ratio(prog_idx, SYS_DOMAIN)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
-        let mut prev_mhz: Option<u16> = None;
-        for index in program.first..=program.last {
-            let pt = evaluated_point_with_kind(status, usize::from(index), Some(expected_kind))?;
-            if prev_mhz.is_some_and(|prev| pt.frequency_mhz < prev) {
-                return Err(NvStatus::INVALID_ARGUMENT);
-            }
-            prev_mhz = Some(pt.frequency_mhz);
-            if let Some(expected_mhz) = program.expected_frequency_mhz(index)?
-                && pt.frequency_mhz != expected_mhz
-            {
-                return Err(NvStatus::INVALID_ARGUMENT);
-            }
-            if let Some(expected_uv) = program.expected_voltage_uv(index)?
-                && pt.voltage_uv < expected_uv
-            {
-                return Err(NvStatus::INVALID_ARGUMENT);
-            }
-            // Match `gp107_clock_transition::point_at_or_above`: skip rows outside this
-            // program's frequency interval (each FLL program owns a full voltage-indexed LUT).
-            if pt.frequency_mhz <= program.min_mhz || pt.frequency_mhz > program.max_mhz {
-                continue;
-            }
-            if !on_point(pt, xbar_ratio, sys_ratio)? {
-                stop = true;
-                break;
-            }
-        }
-        Ok(())
+        on_point(pt, xbar_ratio, sys_ratio)
     })
 }
 
@@ -664,12 +667,6 @@ impl Boost3Ladder {
         }) {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let (first_prog, last_prog) = domains
-            .domains()
-            .find(|d| d.index == GPC_DOMAIN)
-            .and_then(|d| d.program_range)
-            .ok_or(NvStatus::NOT_SUPPORTED)?;
-
         let clamped_delta_khz = factory_delta_khz.clamp(0, MAX_FACTORY_DELTA_KHZ);
         let delta_mhz = u16::try_from(clamped_delta_khz / 1000).unwrap_or(0);
         let gpc_bounds = active.clocks[usize::from(GPC_DOMAIN)];
@@ -714,112 +711,105 @@ impl Boost3Ladder {
         let mut sub_running_max_uv = min_uv;
         let mut saw_above_rated_over_volt = false;
         let mut rated_covered = false;
-        visit_gpc_vf_points(
-            &domains,
-            &programs,
-            status,
-            first_prog,
-            last_prog,
-            |pt, xbar_ratio, sys_ratio| {
-                let raw_gpc_khz = u32::from(pt.frequency_mhz).saturating_mul(1000);
-                let rounded_gpc_mhz = gpc_scale.round_down(pt.frequency_mhz);
-                let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
-                let pt_vid_uv = regulator.round_up_uv(pt.voltage_uv);
-                if raw_gpc_khz < rated_peak.clocks.gpc_khz {
-                    let vid_uv = pt_vid_uv?;
-                    sub_running_max_uv = sub_running_max_uv.max(vid_uv);
-                    if sub_running_max_uv > rated_peak.rail.target_uv {
-                        return Err(NvStatus::INVALID_ARGUMENT);
-                    }
-                } else {
-                    match pt_vid_uv {
-                        Ok(vid_uv) if vid_uv <= rated_peak.rail.target_uv => {
-                            if !saw_above_rated_over_volt
-                                && !rated_covered
-                                && gpc_khz >= rated_peak.clocks.gpc_khz
-                            {
-                                let expected_rated = build_ladder_point(
-                                    fll,
-                                    rated_peak.clocks.gpc_khz / 1000,
-                                    xbar_ratio,
-                                    sys_ratio,
-                                    xbar_bounds,
-                                    sys_bounds,
-                                    rated_peak.rail.target_uv,
-                                    rated_peak.rail.minimum_uv,
-                                )
-                                .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-                                if expected_rated.clocks != rated_peak.clocks {
-                                    return Err(NvStatus::INVALID_ARGUMENT);
-                                }
-                                rated_covered = true;
-                            }
-                        }
-                        _ => {
-                            // At-or-above-rated row requiring more voltage than rated (or above
-                            // regulator ceiling): stop admitting further sub-rated points while
-                            // preserving prior plateau coverage and continuing VF validation.
-                            saw_above_rated_over_volt = true;
-                        }
-                    }
-                }
-                if saw_above_rated_over_volt {
-                    return Ok(true);
-                }
-                if pt.frequency_mhz < floor_gpc_mhz || rounded_gpc_mhz < u32::from(floor_gpc_mhz) {
-                    return Ok(true);
-                }
-                if gpc_khz == 0 || gpc_khz >= rated_peak.clocks.gpc_khz {
-                    return Ok(true);
-                }
-                let last_sub_idx = if len > 0 {
-                    Some((sub_head + len - 1) % sub_rated_cap)
-                } else {
-                    None
-                };
-                if let Some(prev_idx) = last_sub_idx
-                    && gpc_khz <= self.points[prev_idx].clocks.gpc_khz
-                {
-                    return Ok(true);
-                }
-                let target_uv = sub_running_max_uv;
-                // FLL scales for GPC2CLK/XBAR2CLK/SYS2CLK were validated upfront, so an error
-                // here means this point's slave frequency does not fit P0 bounds; skip it rather
-                // than discarding the rated anchor and other representable points.
-                let Ok(point) = build_ladder_point(
-                    fll,
-                    rounded_gpc_mhz,
-                    xbar_ratio,
-                    sys_ratio,
-                    xbar_bounds,
-                    sys_bounds,
-                    target_uv,
-                    min_uv,
-                ) else {
-                    return Ok(true);
-                };
-                if point.clocks.xbar_khz > rated_peak.clocks.xbar_khz
-                    || point.clocks.sys_khz > rated_peak.clocks.sys_khz
-                    || last_sub_idx.is_some_and(|prev_idx| {
-                        point.clocks.xbar_khz < self.points[prev_idx].clocks.xbar_khz
-                            || point.clocks.sys_khz < self.points[prev_idx].clocks.sys_khz
-                    })
-                {
+        visit_gpc_vf_points(&domains, &programs, status, |pt, xbar_ratio, sys_ratio| {
+            let raw_gpc_khz = u32::from(pt.frequency_mhz).saturating_mul(1000);
+            let rounded_gpc_mhz = gpc_scale.round_down(pt.frequency_mhz);
+            let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
+            let pt_vid_uv = regulator.round_up_uv(pt.voltage_uv);
+            if raw_gpc_khz < rated_peak.clocks.gpc_khz {
+                let vid_uv = pt_vid_uv?;
+                sub_running_max_uv = sub_running_max_uv.max(vid_uv);
+                if sub_running_max_uv > rated_peak.rail.target_uv {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
-                // Retain the highest `sub_rated_cap` sub-rated rungs immediately below
-                // `rated_peak` using an in-place ring buffer (no overlapping `copy_within` /
-                // `memmove` relocation in kernel objects); P8 restore covers lower frequencies.
-                if len < sub_rated_cap {
-                    self.points[len] = point;
-                    len += 1;
-                } else {
-                    self.points[sub_head] = point;
-                    sub_head = (sub_head + 1) % sub_rated_cap;
+            } else {
+                match pt_vid_uv {
+                    Ok(vid_uv) if vid_uv <= rated_peak.rail.target_uv => {
+                        if !saw_above_rated_over_volt
+                            && !rated_covered
+                            && gpc_khz >= rated_peak.clocks.gpc_khz
+                        {
+                            let expected_rated = build_ladder_point(
+                                fll,
+                                rated_peak.clocks.gpc_khz / 1000,
+                                xbar_ratio,
+                                sys_ratio,
+                                xbar_bounds,
+                                sys_bounds,
+                                rated_peak.rail.target_uv,
+                                rated_peak.rail.minimum_uv,
+                            )
+                            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+                            if expected_rated.clocks != rated_peak.clocks {
+                                return Err(NvStatus::INVALID_ARGUMENT);
+                            }
+                            rated_covered = true;
+                        }
+                    }
+                    _ => {
+                        // At-or-above-rated row requiring more voltage than rated (or above
+                        // regulator ceiling): stop admitting further sub-rated points while
+                        // preserving prior plateau coverage and continuing VF validation.
+                        saw_above_rated_over_volt = true;
+                    }
                 }
-                Ok(true)
-            },
-        )?;
+            }
+            if saw_above_rated_over_volt {
+                return Ok(true);
+            }
+            if pt.frequency_mhz < floor_gpc_mhz || rounded_gpc_mhz < u32::from(floor_gpc_mhz) {
+                return Ok(true);
+            }
+            if gpc_khz == 0 || gpc_khz >= rated_peak.clocks.gpc_khz {
+                return Ok(true);
+            }
+            let last_sub_idx = if len > 0 {
+                Some((sub_head + len - 1) % sub_rated_cap)
+            } else {
+                None
+            };
+            if let Some(prev_idx) = last_sub_idx
+                && gpc_khz <= self.points[prev_idx].clocks.gpc_khz
+            {
+                return Ok(true);
+            }
+            let target_uv = sub_running_max_uv;
+            // FLL scales for GPC2CLK/XBAR2CLK/SYS2CLK were validated upfront, so an error
+            // here means this point's slave frequency does not fit P0 bounds; skip it rather
+            // than discarding the rated anchor and other representable points.
+            let Ok(point) = build_ladder_point(
+                fll,
+                rounded_gpc_mhz,
+                xbar_ratio,
+                sys_ratio,
+                xbar_bounds,
+                sys_bounds,
+                target_uv,
+                min_uv,
+            ) else {
+                return Ok(true);
+            };
+            if point.clocks.xbar_khz > rated_peak.clocks.xbar_khz
+                || point.clocks.sys_khz > rated_peak.clocks.sys_khz
+                || last_sub_idx.is_some_and(|prev_idx| {
+                    point.clocks.xbar_khz < self.points[prev_idx].clocks.xbar_khz
+                        || point.clocks.sys_khz < self.points[prev_idx].clocks.sys_khz
+                })
+            {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            // Retain the highest `sub_rated_cap` sub-rated rungs immediately below
+            // `rated_peak` using an in-place ring buffer (no overlapping `copy_within` /
+            // `memmove` relocation in kernel objects); P8 restore covers lower frequencies.
+            if len < sub_rated_cap {
+                self.points[len] = point;
+                len += 1;
+            } else {
+                self.points[sub_head] = point;
+                sub_head = (sub_head + 1) % sub_rated_cap;
+            }
+            Ok(true)
+        })?;
         // Unwrap the in-place sub-rated ring buffer via 3-reversal element swaps (0 extra stack,
         // no `memmove`) when eviction occurred.
         if sub_head != 0 {
@@ -854,64 +844,57 @@ impl Boost3Ladder {
         // and stop immediately once the quantized running voltage exceeds `max_uv` (or the
         // regulator ceiling) so a subsequent dipped voltage row can never be admitted.
         let mut boost_running_max_uv = min_uv;
-        visit_gpc_vf_points(
-            &domains,
-            &programs,
-            status,
-            first_prog,
-            last_prog,
-            |pt, xbar_ratio, sys_ratio| {
-                if len >= MAX_LADDER_POINTS {
-                    return Ok(false);
-                }
-                let Ok(vid_uv) = regulator.round_up_uv(pt.voltage_uv) else {
-                    return Ok(false);
-                };
-                boost_running_max_uv = boost_running_max_uv.max(vid_uv);
-                if boost_running_max_uv > max_uv {
-                    return Ok(false);
-                }
-                let raw_gpc_khz = u32::from(pt.frequency_mhz).saturating_mul(1000);
-                if raw_gpc_khz <= rated_peak.clocks.gpc_khz
-                    || boost_running_max_uv < rated_peak.rail.target_uv
-                {
-                    return Ok(true);
-                }
-                let target_uv = boost_running_max_uv.max(self.points[len - 1].rail.target_uv);
-                if target_uv > max_uv {
-                    return Ok(false);
-                }
-                let eff_mhz = pt.frequency_mhz.saturating_add(delta_mhz).min(max_gpc_mhz);
-                let rounded_gpc_mhz = gpc_scale.round_down(eff_mhz);
-                let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
-                if gpc_khz <= self.points[len - 1].clocks.gpc_khz {
-                    return Ok(true);
-                }
-                // FLL scales were validated upfront; if a boost step's slave clock cannot be
-                // represented within P0 bounds, stop Pass 2 while preserving the valid rated
-                // anchor and all lower points.
-                let Ok(point) = build_ladder_point(
-                    fll,
-                    rounded_gpc_mhz,
-                    xbar_ratio,
-                    sys_ratio,
-                    xbar_bounds,
-                    sys_bounds,
-                    target_uv,
-                    min_uv,
-                ) else {
-                    return Ok(false);
-                };
-                if point.clocks.xbar_khz < self.points[len - 1].clocks.xbar_khz
-                    || point.clocks.sys_khz < self.points[len - 1].clocks.sys_khz
-                {
-                    return Err(NvStatus::INVALID_ARGUMENT);
-                }
-                self.points[len] = point;
-                len += 1;
-                Ok(len < MAX_LADDER_POINTS)
-            },
-        )?;
+        visit_gpc_vf_points(&domains, &programs, status, |pt, xbar_ratio, sys_ratio| {
+            if len >= MAX_LADDER_POINTS {
+                return Ok(false);
+            }
+            let Ok(vid_uv) = regulator.round_up_uv(pt.voltage_uv) else {
+                return Ok(false);
+            };
+            boost_running_max_uv = boost_running_max_uv.max(vid_uv);
+            if boost_running_max_uv > max_uv {
+                return Ok(false);
+            }
+            let raw_gpc_khz = u32::from(pt.frequency_mhz).saturating_mul(1000);
+            if raw_gpc_khz <= rated_peak.clocks.gpc_khz
+                || boost_running_max_uv < rated_peak.rail.target_uv
+            {
+                return Ok(true);
+            }
+            let target_uv = boost_running_max_uv.max(self.points[len - 1].rail.target_uv);
+            if target_uv > max_uv {
+                return Ok(false);
+            }
+            let eff_mhz = pt.frequency_mhz.saturating_add(delta_mhz).min(max_gpc_mhz);
+            let rounded_gpc_mhz = gpc_scale.round_down(eff_mhz);
+            let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
+            if gpc_khz <= self.points[len - 1].clocks.gpc_khz {
+                return Ok(true);
+            }
+            // FLL scales were validated upfront; if a boost step's slave clock cannot be
+            // represented within P0 bounds, stop Pass 2 while preserving the valid rated
+            // anchor and all lower points.
+            let Ok(point) = build_ladder_point(
+                fll,
+                rounded_gpc_mhz,
+                xbar_ratio,
+                sys_ratio,
+                xbar_bounds,
+                sys_bounds,
+                target_uv,
+                min_uv,
+            ) else {
+                return Ok(false);
+            };
+            if point.clocks.xbar_khz < self.points[len - 1].clocks.xbar_khz
+                || point.clocks.sys_khz < self.points[len - 1].clocks.sys_khz
+            {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            self.points[len] = point;
+            len += 1;
+            Ok(len < MAX_LADDER_POINTS)
+        })?;
 
         self.len = len;
         self.rated_idx = rated_idx;
@@ -937,42 +920,40 @@ pub fn select_refreshed_rated_point(
         return current_rated;
     };
     if !validate_operating_point(live)
-        || !is_safe_baseline(baseline, baseline, live)
-        || !rail_supports(live.rail, baseline.rail)
         || !clocks_at_or_below(live.clocks, peak_clocks)
-        || live.rail.target_uv < current_rated.rail.target_uv
-        || live.rail.target_uv > MAX_BOOST3_VOLTAGE_UV
         || !vid_valid(live.rail.target_uv)
         || !vid_valid(live.rail.minimum_uv)
     {
         return current_rated;
     }
-    // Preserve the conservative rail floor across incomparable rail requirements (e.g. a warmer
-    // refresh with higher `target_uv` but lower `minimum_uv` than `current_rated`) instead of
-    // rejecting the warmer target voltage.
-    let merged_min_uv = live.rail.minimum_uv.max(current_rated.rail.minimum_uv);
-    if merged_min_uv > live.rail.target_uv || !vid_valid(merged_min_uv) {
+    // Conservatively join the rail requirements (`max(target_uv)`, `max(minimum_uv)`) across both
+    // incomparable directions (higher target / lower floor OR lower target / higher floor), then
+    // validate the *final* merged point against `baseline`, ceiling, and VID grid before publishing.
+    let merged = OperatingPoint {
+        clocks: live.clocks,
+        rail: merge_rails(live.rail, current_rated.rail),
+    };
+    if !validate_operating_point(merged)
+        || !is_safe_baseline(baseline, baseline, merged)
+        || !rail_supports(merged.rail, baseline.rail)
+        || merged.rail.target_uv > MAX_BOOST3_VOLTAGE_UV
+        || !vid_valid(merged.rail.target_uv)
+        || !vid_valid(merged.rail.minimum_uv)
+    {
         return current_rated;
     }
-    OperatingPoint {
-        clocks: live.clocks,
-        rail: LogicRail {
-            target_uv: live.rail.target_uv,
-            minimum_uv: merged_min_uv,
-        },
-    }
+    merged
 }
 
 /// Select the single validated rated operating point shared by acquire, voltage-cap
 /// validation, and fail-closed recovery.
 ///
 /// When Boost 3.0 is present and the ladder is populated:
-/// - If `ladder_rated.rail == stored_rated.rail`, chooses whichever has lower clocks
-///   (conservative clock cap across downward refreshes).
-/// - If one rail dominates the other (`rail_supports`), chooses the warmer (higher-rail) point.
-/// - If rails are incomparable (one has higher `target_uv`, the other higher `minimum_uv`),
-///   takes the higher-target point with the conservative `max(minimum_uv)` rail floor so neither
-///   required target nor required floor is dropped.
+/// - Rail is always the conservative lattice join `merge_rails(ladder_rated.rail, stored_rated.rail)`
+///   so neither a higher target voltage nor a higher minimum rail floor is ever discarded.
+/// - Clocks come from the strictly warmer (higher-rail) candidate when one dominates the other;
+///   for equal rails or equal-target incomparable rails, clocks take the componentwise minimum
+///   (`min_clocks`) so no domain exceeds either candidate.
 ///
 /// Never reverts to the cold-boot `peak_bound` while Boost 3.0 is present; returns `peak_bound`
 /// when Boost 3.0 is absent.
@@ -982,36 +963,22 @@ pub fn select_rated_operating_point(
 ) -> OperatingPoint {
     match boost3 {
         Some((ladder, stored_rated)) => match ladder.rated_point() {
-            Some(ladder_rated) if ladder_rated.rail == stored_rated.rail => {
-                if clocks_at_or_below(ladder_rated.clocks, stored_rated.clocks) {
-                    ladder_rated
-                } else {
-                    stored_rated
-                }
-            }
-            Some(ladder_rated) if rail_supports(ladder_rated.rail, stored_rated.rail) => {
-                ladder_rated
-            }
-            Some(ladder_rated) if rail_supports(stored_rated.rail, ladder_rated.rail) => {
-                stored_rated
-            }
             Some(ladder_rated) => {
-                let merged_min = ladder_rated
-                    .rail
-                    .minimum_uv
-                    .max(stored_rated.rail.minimum_uv);
-                let chosen = if ladder_rated.rail.target_uv >= stored_rated.rail.target_uv {
-                    ladder_rated
+                let rail = merge_rails(ladder_rated.rail, stored_rated.rail);
+                let clocks = if ladder_rated.rail == stored_rated.rail {
+                    min_clocks(ladder_rated.clocks, stored_rated.clocks)
+                } else if rail_supports(ladder_rated.rail, stored_rated.rail) {
+                    ladder_rated.clocks
+                } else if rail_supports(stored_rated.rail, ladder_rated.rail) {
+                    stored_rated.clocks
+                } else if ladder_rated.rail.target_uv > stored_rated.rail.target_uv {
+                    ladder_rated.clocks
+                } else if stored_rated.rail.target_uv > ladder_rated.rail.target_uv {
+                    stored_rated.clocks
                 } else {
-                    stored_rated
+                    min_clocks(ladder_rated.clocks, stored_rated.clocks)
                 };
-                OperatingPoint {
-                    clocks: chosen.clocks,
-                    rail: LogicRail {
-                        target_uv: chosen.rail.target_uv,
-                        minimum_uv: merged_min.min(chosen.rail.target_uv),
-                    },
-                }
+                OperatingPoint { clocks, rail }
             }
             None => stored_rated,
         },
@@ -1023,6 +990,7 @@ pub fn select_rated_operating_point(
 mod tests {
     extern crate std;
     use super::*;
+    use crate::gpu::gp107_clock_fll::LUT_POINTS;
     use crate::gpu::gp107_clock_vfe::ClockVfe;
     use crate::gpu::gp10x_boost3_governor::{
         resolve_voltage_cap_uv, Boost3Governor, VoltageCapError, GP104_TESLA_P4_MAX_BOOST3_GPC2_MHZ,
@@ -1951,6 +1919,92 @@ mod tests {
         // step 84 (84 * 405 / 16 = 2126 MHz).
         assert_eq!(ladder.get(0).unwrap().clocks.gpc_khz, 2_126_000);
 
+        // Multi-program GPC fixture: 2 GPC programs (program 0: 0..=2400 MHz with 95%/88% ratios,
+        // program 1: 2400..=3822 MHz with 97%/90% ratios) verifying program-boundary traversal,
+        // per-program slave ratios, and fail-closed rejection on a malformed row in program 1.
+        let mut mp_rom = floor_rom.clone();
+        // ClockDomains: GPC domain 0 owns programs 0..=1; MCLK domain 2 -> prog 2; VIDEO -> prog 3.
+        mp_rom[0x607 + 1] = 0;
+        mp_rom[0x607 + 2] = 1;
+        mp_rom[0x607 + 2 * 9 + 1] = 2;
+        mp_rom[0x607 + 2 * 9 + 2] = 2;
+        mp_rom[0x607 + 7 * 9 + 1] = 3;
+        mp_rom[0x607 + 7 * 9 + 2] = 3;
+        // ClockPrograms @ 0x680: 4 programs (each 27 bytes, 4 * 27 = 108B; fits before FLL @ 0x700).
+        mp_rom[0x680..0x688].copy_from_slice(&[0x10, 8, 13, 4, 3, 4, 2, 1]);
+        // Program 0: FLL (source=2<<4), max_mhz=2400, ratios XBAR=95%, SYS=88%
+        let mp0 = 0x688usize;
+        mp_rom[mp0..mp0 + 27].fill(0);
+        mp_rom[mp0] = 2 << 4;
+        mp_rom[mp0 + 1..mp0 + 3].copy_from_slice(&2400u16.to_le_bytes());
+        mp_rom[mp0 + 13..mp0 + 16].copy_from_slice(&[1, 95, 0]);
+        mp_rom[mp0 + 16..mp0 + 19].copy_from_slice(&[3, 88, 0]);
+        // Program 1: FLL (source=2<<4), max_mhz=3822, ratios XBAR=97%, SYS=90%
+        let mp1 = mp0 + 27;
+        mp_rom[mp1..mp1 + 27].fill(0);
+        mp_rom[mp1] = 2 << 4;
+        mp_rom[mp1 + 1..mp1 + 3].copy_from_slice(&3822u16.to_le_bytes());
+        mp_rom[mp1 + 13..mp1 + 16].copy_from_slice(&[1, 97, 0]);
+        mp_rom[mp1 + 16..mp1 + 19].copy_from_slice(&[3, 90, 0]);
+        // Programs 2 & 3: MCLK / VIDEO fixed PLL
+        for (slot, mhz) in [(2usize, 3615u16), (3usize, 1600u16)] {
+            let o = mp0 + slot * 27;
+            mp_rom[o..o + 27].fill(0);
+            mp_rom[o + 1..o + 3].copy_from_slice(&mhz.to_le_bytes());
+        }
+        let mp_domains = ClockDomains::from_rom(&mp_rom).unwrap();
+        let mp_progs = ClockPrograms::from_rom(&mp_rom).unwrap();
+        let mut mp_pts = std::vec![0u8; crate::gpu::gp107_clock_points::GROUP_BYTES];
+        crate::gpu::gp107_clock_points::serialize_group(&mp_progs, &mp_domains, &mut mp_pts)
+            .unwrap();
+        let mut mp_status = std::vec![0u8; crate::gpu::gp107_clock_points::STATUS_BYTES];
+        crate::gpu::gp107_clock_points::serialize_status(&mp_pts, &mut mp_status).unwrap();
+        // Program 0 owns VF indices 0..80, Program 1 owns VF indices 80..160.
+        for prog_base in [0usize, usize::from(LUT_POINTS)] {
+            for i in 0..usize::from(LUT_POINTS) {
+                let idx = prog_base + i;
+                let off = 0x110 + idx * 0xa0;
+                mp_status[off] = 3;
+                let mhz = (278 + (i as u32) * 74).min(3900) as u16;
+                let uv = 450_000 + (i as u32) * 10_000;
+                mp_status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+                mp_status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
+            }
+        }
+        let n_mp = ladder
+            .populate_from_curve(
+                &mp_rom,
+                &fll_group,
+                &mp_status,
+                &test_regulator(),
+                rated_3164,
+                0,
+                950_000,
+            )
+            .unwrap();
+        assert!(n_mp > ladder.rated_idx() + 1);
+        assert_eq!(ladder.rated_point(), Some(rated_3164));
+        // A sub-rated rung from program 0 (<= 2400 MHz) uses program 0's 95% XBAR ratio.
+        let p0_rung = ladder.get(0).unwrap();
+        assert!(p0_rung.clocks.gpc_khz <= 2_400_000);
+        // Malformed non-monotonic row in program 1 (index 80+10 < 80+9) fails closed.
+        let mut mp_bad = mp_status.clone();
+        let bad_off = 0x110 + (usize::from(LUT_POINTS) + 10) * 0xa0;
+        mp_bad[bad_off + 12..bad_off + 14].copy_from_slice(&500u16.to_le_bytes());
+        assert_eq!(
+            ladder.populate_from_curve(
+                &mp_rom,
+                &fll_group,
+                &mp_bad,
+                &test_regulator(),
+                rated_3164,
+                0,
+                950_000,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
         // Rated anchor above requested board ceiling fails closed and empties ladder.
         let above_ceiling = OperatingPoint {
             clocks: FllClocks {
@@ -2440,6 +2494,124 @@ mod tests {
                 |_| Ok(baseline),
             ),
             FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+        );
+
+        // Reverse-incomparable rails (current 862.5/781.25 mV vs candidate 843.75/800.0 mV at
+        // identical clocks): preserves BOTH the higher 862.5 mV target AND the higher 800.0 mV floor.
+        let reverse_cand = OperatingPoint {
+            clocks: current.clocks,
+            rail: LogicRail {
+                target_uv: 843_750,
+                minimum_uv: 800_000,
+            },
+        };
+        let merged_rev = select_refreshed_rated_point(
+            warmer,
+            Some(reverse_cand),
+            peak.clocks,
+            baseline,
+            test_vid_grid_ok,
+        );
+        assert_eq!(
+            merged_rev.rail,
+            LogicRail {
+                target_uv: 862_500,
+                minimum_uv: 800_000,
+            }
+        );
+
+        // Post-merge baseline revalidation: baseline 1215 MHz @ 843.75/781.25 mV, current rated
+        // 3164 MHz @ 843.75/800.0 mV, candidate == baseline. Pre-merge candidate matches baseline,
+        // but merged rail (843.75/800.0 mV) at baseline clocks would leave the original baseline
+        // (781.25 mV min) rejected by `is_safe_baseline` -> MUST reject candidate and keep current.
+        let high_target_base = OperatingPoint {
+            clocks: baseline.clocks,
+            rail: LogicRail {
+                target_uv: 843_750,
+                minimum_uv: 781_250,
+            },
+        };
+        let post_merge_kept = select_refreshed_rated_point(
+            raised_floor_cur,
+            Some(high_target_base),
+            peak.clocks,
+            high_target_base,
+            test_vid_grid_ok,
+        );
+        assert_eq!(post_merge_kept, raised_floor_cur);
+        // Recovery with the retained rated point and original baseline succeeds (not INVALID_ARGUMENT).
+        let mut pm_cur = TrackedOperatingPoint::confirmed(raised_floor_cur);
+        assert_eq!(
+            execute_fail_closed_step_down(
+                &mut (),
+                &mut pm_cur,
+                post_merge_kept,
+                high_target_base,
+                |_| false,
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_| unreachable!(),
+            ),
+            FailClosedOutcome::AlreadyAtRated
+        );
+
+        // Incomparable rails where one floor exceeds the other's target (800/790 vs 750/820):
+        // `select_rated_operating_point` must never discard the 820 uV floor.
+        let mut floor_ladder = Boost3Ladder::empty();
+        floor_ladder.points[0] = OperatingPoint {
+            clocks: current.clocks,
+            rail: LogicRail {
+                target_uv: 800_000,
+                minimum_uv: 790_000,
+            },
+        };
+        floor_ladder.len = 1;
+        floor_ladder.rated_idx = 0;
+        let high_floor_stored = OperatingPoint {
+            clocks: current.clocks,
+            rail: LogicRail {
+                target_uv: 750_000,
+                minimum_uv: 820_000,
+            },
+        };
+        assert_eq!(
+            select_rated_operating_point(peak, Some((&floor_ladder, high_floor_stored))).rail,
+            LogicRail {
+                target_uv: 820_000,
+                minimum_uv: 820_000,
+            }
+        );
+
+        // Same-rail incomparable per-domain clocks (3000/2000/2000 vs 2500/2900/2000):
+        // `select_rated_operating_point` takes componentwise min (2500/2000/2000) so no domain
+        // exceeds either candidate.
+        let mut cmp_ladder = Boost3Ladder::empty();
+        cmp_ladder.points[0] = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 3_000_000,
+                xbar_khz: 2_000_000,
+                sys_khz: 2_000_000,
+            },
+            rail: current.rail,
+        };
+        cmp_ladder.len = 1;
+        cmp_ladder.rated_idx = 0;
+        let cmp_stored = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 2_500_000,
+                xbar_khz: 2_900_000,
+                sys_khz: 2_000_000,
+            },
+            rail: current.rail,
+        };
+        assert_eq!(
+            select_rated_operating_point(peak, Some((&cmp_ladder, cmp_stored))).clocks,
+            FllClocks {
+                gpc_khz: 2_500_000,
+                xbar_khz: 2_000_000,
+                sys_khz: 2_000_000,
+            }
         );
 
         // Malformed baseline rejects candidate.

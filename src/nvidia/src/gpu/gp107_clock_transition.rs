@@ -129,22 +129,25 @@ impl FllClocks {
     }
 }
 
-fn point_at_or_above(
+/// Traverse and validate all evaluated VF rows belonging to `domain_index`, enforcing kind,
+/// per-program FLL monotonicity, expected frequency, and expected voltage floor across every
+/// program row, and invoking `on_point(program_index, point, expected_uv)` for each in-range row
+/// (`program.min_mhz < frequency_mhz <= program.max_mhz`). Returning `Ok(false)` stops traversal.
+pub(crate) fn visit_validated_vf_points(
     domains: &ClockDomains<'_>,
     programs: &ClockPrograms<'_>,
     status: &[u8],
-    regulator: Option<&ThermalVid>,
     domain_index: u8,
-    requested_mhz: u16,
-) -> Result<(u8, VfPair), NvStatus> {
+    mut on_point: impl FnMut(u8, VfPair, Option<u32>) -> Result<bool, NvStatus>,
+) -> Result<(), NvStatus> {
     let (first, last) = domains
         .domains()
         .find(|domain| domain.index == domain_index)
         .and_then(|domain| domain.program_range)
         .ok_or(NvStatus::NOT_SUPPORTED)?;
-    let mut chosen = None;
+    let mut stop = false;
     programs.visit_vf_programs(domains, LUT_POINTS, |program| {
-        if !(first..=last).contains(&program.program_index) {
+        if stop || !(first..=last).contains(&program.program_index) {
             return Ok(());
         }
         let expected_kind = match program.source {
@@ -165,35 +168,59 @@ fn point_at_or_above(
             {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
-            let is_candidate = point.frequency_mhz >= requested_mhz
-                && point.frequency_mhz > program.min_mhz
-                && point.frequency_mhz <= program.max_mhz;
-            if let Some(expected_uv) = program.expected_voltage_uv(index)? {
+            let expected_uv = program.expected_voltage_uv(index)?;
+            if let Some(expected_uv) = expected_uv
+                && point.voltage_uv < expected_uv
+            {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            if point.frequency_mhz <= program.min_mhz || point.frequency_mhz > program.max_mhz {
+                continue;
+            }
+            if !on_point(program.program_index, point, expected_uv)? {
+                stop = true;
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn point_at_or_above(
+    domains: &ClockDomains<'_>,
+    programs: &ClockPrograms<'_>,
+    status: &[u8],
+    regulator: Option<&ThermalVid>,
+    domain_index: u8,
+    requested_mhz: u16,
+) -> Result<(u8, VfPair), NvStatus> {
+    let mut chosen = None;
+    visit_validated_vf_points(
+        domains,
+        programs,
+        status,
+        domain_index,
+        |program_index, point, expected_uv| {
+            if point.frequency_mhz >= requested_mhz {
                 // FLL V/F points are indexed by voltage (`LUT_MIN_UV + step * LUT_STEP_UV`):
                 // the PMU quantizes the requested voltage upward onto the regulator PWM grid.
-                // Reject any evaluated point whose voltage drops below its LUT input, or for
-                // an in-range candidate point diverges from the regulator-quantized LUT input.
-                if point.voltage_uv < expected_uv {
-                    return Err(NvStatus::INVALID_ARGUMENT);
-                }
-                if is_candidate
+                // Reject an in-range candidate point that diverges from the quantized LUT input.
+                if let Some(expected_uv) = expected_uv
                     && let Some(reg) = regulator
                     && let Ok(quantized_uv) = reg.round_up_uv(expected_uv)
                     && point.voltage_uv != quantized_uv
                 {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
-            }
-            if is_candidate
-                && chosen.is_none_or(|(_, old): (u8, VfPair)| {
+                if chosen.is_none_or(|(_, old): (u8, VfPair)| {
                     (point.frequency_mhz, point.voltage_uv) < (old.frequency_mhz, old.voltage_uv)
-                })
-            {
-                chosen = Some((program.program_index, point));
+                }) {
+                    chosen = Some((program_index, point));
+                }
             }
-        }
-        Ok(())
-    })?;
+            Ok(true)
+        },
+    )?;
     chosen.ok_or(NvStatus::NOT_SUPPORTED)
 }
 
