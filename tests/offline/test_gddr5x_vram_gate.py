@@ -682,6 +682,19 @@ class GateTests(unittest.TestCase):
             self.assertGreaterEqual(summary["bit_flips_detected"], 1)
             self.assertEqual(summary["first_mismatch"]["chunk"], expected_chunk)
 
+    def test_multi_context_rejects_replay_of_first_readback(self):
+        class ReplayCuda(FakeCuda):
+            first_readback = None
+
+            def cuMemcpyDtoH_v2(self, dst_addr, src, nbytes):
+                if self.first_readback is None:
+                    self.first_readback = bytes(self.mem[src])
+                ctypes.memmove(dst_addr, self.first_readback, nbytes)
+                return 0
+
+        with self.assertRaisesRegex(gate.GateError, "multi-context check mismatch on context 1"):
+            gate._check_multi_context(ReplayCuda(), 0)
+
     def test_multi_context_detects_noop_dtoh_on_second_context(self):
         cu = NoopDtoHCuda({2})
         with self.assertRaisesRegex(

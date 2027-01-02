@@ -401,13 +401,13 @@ def _check_multi_context(cu, device: int) -> None:
     size = 4 * 1024 * 1024
     tx = bytearray(size)
     rx = bytearray(size)
-    fill_pattern(tx, "addr_xor", 0, 0)
-    poison_byte = int(tx[0]) ^ 0xFF
     tx_view = (ctypes.c_ubyte * size).from_buffer(tx)
     rx_view = (ctypes.c_ubyte * size).from_buffer(rx)
     tx_addr = ctypes.addressof(tx_view)
     rx_addr = ctypes.addressof(rx_view)
     for attempt in range(2):
+        fill_pattern(tx, "addr_xor", 0, attempt)
+        poison_byte = int(tx[0]) ^ 0xFF
         ctx = ctypes.c_void_p()
         _check_rc(cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, device), "cuCtxCreate_v2")
         body_ok = False
