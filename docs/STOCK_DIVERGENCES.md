@@ -3127,7 +3127,9 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `0x20800a87` discovered (580 layout: `0x20800a90` for the links below 32, as stock's `KNVLINK_GET_MASK(..., 32)`),
   with nothing before them, logs the answers and keeps nothing. A failed discovery (`0x20800a87` or any
   `0x20800a8e`) ends it, as stock then treats KernelNvlink as absent; a refused `0x20800a90` or `0x20800a93` is
-  logged and the next query is still sent.
+  logged and the next query is still sent. Its requests are optional (`Ga10xGpu::optional_rpcs`): one GSP-RM leaves
+  unanswered is logged but not counted toward the three that give GSP-RM up (SD-40), where stock counts every
+  request; it is not sent once a request went unanswered and stops at its first transport error.
 - **Why:** to see what GSP-RM reports on a GSP-route GPU when the CPU side has sent it nothing, before any of the
   StateLoad, training and peer setup steps are written. The probe needs only controls whose stock use is a query.
 - **Stock's likely reason:** guess: stock asks for the state of links it has set up itself, and has no use for a view
