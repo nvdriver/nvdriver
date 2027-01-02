@@ -251,7 +251,7 @@ fn plan_emits_ordered_minimal_writes_for_the_boot_snapshot() {
         write_reg(REG_PCI_154, MASK_PCI_154, 0xdead_0020),
         write_reg(REG_137450, MASK_137450, 0x32a),
         write_reg(REG_8E008, MASK_8E008, 8),
-        write_reg(REG_PCI_658, MASK_PCI_658, 0x1234_5f4c),
+        write_reg(REG_PCI_658, 0x0000_0f35, 0x1234_5f4c),
         write_reg(REG_8D324, MASK_8D324, 0x03d0_901e),
         write_reg(REG_PCI_88, MASK_PCI_88, 0x1234_5779),
         write_reg(REG_8D100, MASK_8D100, 0x1234_ffff),
@@ -394,8 +394,11 @@ fn plan_refuses_every_unexpected_prestate_without_a_plan() {
     ];
     for (mutate, field, value) in cases {
         let mut snapshot = baseline();
+        let mut plan = HostClockPrepPlan::from_snapshot(&snapshot).unwrap();
+        assert!(!plan.writes().is_empty());
         mutate(&mut snapshot);
-        let refusal = HostClockPrepPlan::from_snapshot(&snapshot).unwrap_err();
+        let refusal = plan.build_into(&snapshot).unwrap_err();
+        assert!(plan.writes().is_empty(), "{field:?}");
         assert_eq!(
             refusal,
             HostClockRefusal::Unexpected { field, value },

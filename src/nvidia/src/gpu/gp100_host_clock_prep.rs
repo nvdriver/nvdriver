@@ -166,7 +166,7 @@ pub const MASK_137450: u32 = 0x800f_ffff;
 /// `0x8e008` affected bits (clear bit4, set bit3) [A].
 pub const MASK_8E008: u32 = 0x0000_0018;
 /// PCI config `0x658` affected bits [A].
-pub const MASK_PCI_658: u32 = 0x0000_0f31;
+pub const MASK_PCI_658: u32 = 0x0000_0f35;
 /// `0x8d324` affected bits (bits 4,5,7 preserved from the old value) [A].
 pub const MASK_8D324: u32 = 0xffff_ff4f;
 /// PCI config `0x88` affected bit [A].
@@ -769,8 +769,8 @@ impl HostClockPrepPlan {
     /// zero writes. Writing into an existing plan avoids a large struct copy.
     #[inline(never)]
     pub fn build_into(&mut self, snapshot: &HostClockSnapshot) -> Result<(), HostClockRefusal> {
-        validate_snapshot(snapshot)?;
         self.count = 0;
+        validate_snapshot(snapshot)?;
         let mut push = |reg: u32, mask: u32, value: u32| -> Result<(), HostClockRefusal> {
             if !write_permitted(reg) {
                 return Err(HostClockRefusal::TooManyWrites);
