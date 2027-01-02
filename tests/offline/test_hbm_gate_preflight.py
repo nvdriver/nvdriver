@@ -77,6 +77,40 @@ class HbmPrewriteTests(unittest.TestCase):
         self.assertEqual(events, ["telemetry"])
         self.assertIsNone(json.loads(stdout)["restore_ok"])
 
+    def test_read_only_cli_reports_missing_telemetry_and_conflicting_digests(self):
+        healthy = hbm_gate.EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_clock_mhz=1755)
+        for sample, second_digest, verdict in (
+            (hbm_gate.EccSample(available=False), "a", "FAIL_TELEMETRY_UNAVAILABLE"),
+            (healthy, "b", "FAIL_DIGEST"),
+            (healthy, "a", "PASS"),
+        ):
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as td:
+                report_path = Path(td) / "report.json"
+                with (mock.patch.object(hbm_gate.signal, "signal"),
+                      mock.patch.object(hbm_gate, "run_negative_control", return_value=True),
+                      mock.patch.object(hbm_gate, "resolve_live_nvidia_smi_id", return_value="0"),
+                      mock.patch.object(hbm_gate, "sysfs_param_lock", return_value=contextlib.nullcontext()),
+                      mock.patch.object(hbm_gate, "write_sysfs_ndiv") as write,
+                      mock.patch.object(hbm_gate, "query_ecc_and_temp_nvidia_smi", return_value=sample),
+                      mock.patch.object(hbm_gate, "run_cuda_sweep_subprocess",
+                                        return_value=(0, ["a", second_digest], ["c", "c"], 2, [], False)) as sweep,
+                      contextlib.redirect_stdout(io.StringIO()) as stdout):
+                    rc = hbm_gate.main(["--arch", "ga100", "--no-sysfs", "--sweeps", "2",
+                                        "--json-out", str(report_path)])
+                passed = verdict == "PASS"
+                self.assertEqual(rc, 0 if passed else 1)
+                report = json.loads(stdout.getvalue())
+                self.assertEqual(report, json.loads(report_path.read_text()))
+                self.assertIs(report["live_clock_qualified"], passed)
+                self.assertIsNone(report["recommended_ndiv"])
+                self.assertIsNone(report["probe_error"])
+                self.assertEqual([rung["verdict"] for rung in report["history"]], [verdict])
+                write.assert_not_called()
+                if sample.available:
+                    sweep.assert_called_once()
+                else:
+                    sweep.assert_not_called()
+
     def test_volatile_ecc_deltas_cover_the_whole_observation(self):
         baseline = "10, 2, 50, 55, 877"
         increased = "11, 4, 50, 55, 877"

@@ -2017,15 +2017,18 @@ class HmmAdapterHostTests(unittest.TestCase):
         )
 
     def test_hmm_adapter_disabled_stubs(self) -> None:
-        self._compile_and_run(
-            HARNESS_STUBS_C,
-            [
-                "-DCONFIG_HMM_MIRROR=0",
-                "-DCONFIG_MMU_NOTIFIER=0",
-                "-DCONFIG_DEVICE_PRIVATE=0",
-            ],
-            extra_cflags=["-Wno-unused-parameter"],
-        )
+        for mirror, notifier, device_private in ((0, 0, 0), (0, 1, 1), (1, 0, 1)):
+            with self.subTest(mirror=mirror, notifier=notifier):
+                self._compile_and_run(
+                    HARNESS_STUBS_C,
+                    [
+                        f"-DCONFIG_HMM_MIRROR={mirror}",
+                        f"-DCONFIG_MMU_NOTIFIER={notifier}",
+                        f"-DCONFIG_DEVICE_PRIVATE={device_private}",
+                        *(["-DNV_RS_HAVE_MIGRATE_DEVICE_RANGE=1"] if device_private else []),
+                    ],
+                    extra_cflags=["-Wno-unused-parameter"],
+                )
 
     def test_hmm_adapter_default_module_build_uses_stubs_even_when_hmm_configured(self) -> None:
         # Default KBUILD_MODNAME builds take the non-HMM fallback even if the kernel config enables HMM (SD-5247).

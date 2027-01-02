@@ -3,6 +3,7 @@
 under both NV_RS_MODESET_INTERFACE=580 and NV_RS_MODESET_INTERFACE=615."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -417,6 +418,33 @@ class ModesetBridgeHostTests(unittest.TestCase):
 
     def test_modeset_bridge_615_interface(self) -> None:
         self._run_for_interface(615, "615.71.09")
+
+
+@unittest.skipUnless(shutil.which("make"), "requires make")
+class ModesetBridgeKbuildTests(unittest.TestCase):
+    def test_unknown_release_is_rejected(self) -> None:
+        # The host C tests set the interface directly and bypass this selection.
+        release = "999.0.0"
+        result = subprocess.run(
+            [
+                "make", "-n", "-f", "Kbuild", "-f", "-",
+                "probe", "src=.", f"NV_RS_MODESET_RELEASE={release}",
+            ],
+            cwd=MODESET_BRIDGE_DIR,
+            # Do not inherit parent make flags or preloaded makefiles.
+            env={"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"},
+            input=".PHONY: probe\nprobe:\n",
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            f"NV_RS_MODESET_RELEASE={release} is neither a 580.x release "
+            "nor a compiled-in driver profile",
+            result.stderr,
+        )
 
 
 if __name__ == "__main__":

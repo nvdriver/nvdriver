@@ -21,6 +21,77 @@ MODESET_IFACE_C = ROOT / "kernel-open/nvidia/modeset_iface_exports.c"
 
 
 class ModesetAudioEldTests(unittest.TestCase):
+    def test_commit_ignores_stale_eld_after_audio_capability_loss(self) -> None:
+        source = DRM_C.read_text(encoding="utf-8")
+        fill = extract_function(source, "static void nv_rs_fill_commit_audio_eld(")
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+#define NV_RS_KMS_ELD_MAX_BYTES 96
+#define NV_RS_KMS_CONN_HDMI 1
+#define NV_RS_KMS_CONN_DP 2
+#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+struct drm_connector {
+    struct { bool has_audio; } display_info;
+    u8 eld[NV_RS_KMS_ELD_MAX_BYTES];
+};
+struct nv_rs_drm_connector {
+    struct drm_connector base;
+    struct { bool internal; u32 type; } info;
+    bool edid_has_audio;
+};
+struct nv_rs_kms_head_commit {
+    u32 dpy_id;
+    u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
+};
+static u8 nv_rs_eld_max_freq_code(const u8 *eld, u32 len)
+{
+    assert(eld[0] == 16 && len == 20);
+    return 7;
+}
+""" + fill + r"""
+int main(void)
+{
+    struct nv_rs_drm_connector conn = { .info.type = NV_RS_KMS_CONN_HDMI };
+    struct nv_rs_kms_head_commit commit = { .dpy_id = 0x100 };
+#ifdef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+    bool *has_audio = &conn.base.display_info.has_audio;
+#else
+    bool *has_audio = &conn.edid_has_audio;
+#endif
+    *has_audio = true;
+    conn.base.eld[0] = 16;
+    conn.base.eld[2] = 4;
+    nv_rs_fill_commit_audio_eld(&conn, &commit);
+    assert(commit.audio_eld_len == NV_RS_KMS_ELD_MAX_BYTES);
+    assert(commit.audio_max_freq == 7);
+
+    /* A fresh atomic commit must ignore even a still-valid cached ELD. */
+    *has_audio = false;
+    commit = (struct nv_rs_kms_head_commit){ .dpy_id = 0x100 };
+    nv_rs_fill_commit_audio_eld(&conn, &commit);
+    assert(commit.audio_eld_len == 0 && commit.audio_max_freq == 0);
+    const u8 empty[NV_RS_KMS_ELD_MAX_BYTES] = {0};
+    assert(!memcmp(commit.audio_eld, empty, sizeof(empty)));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_eld_audio_loss"
+            for flags in ([], ["-DNV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO"]):
+                with self.subTest(flags=flags):
+                    subprocess.run(
+                        [*cc_cmd(), *flags, "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                        input=harness,
+                        text=True,
+                        check=True,
+                    )
+                    run_probe(exe, "eld_audio_loss", cwd=tmp)
+
     def test_eld_max_freq_and_modeset_rm_sequence(self) -> None:
         drm_src = DRM_C.read_text(encoding="utf-8")
         modeset_src = MODESET_C.read_text(encoding="utf-8")
@@ -62,7 +133,7 @@ typedef uint32_t u32;
 #define NV0073_CMD_DFP_SET_AUDIO_ENABLE               0x00731150U
 #define NV0073_CMD_DP_SET_AUDIO_MUTESTREAM            0x00731359U
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
-#define pr_info(...) do {} while (0)
+#define pr_info(...) ((void)++eld_programmed_logs)
 #define pr_warn_ratelimited(...) do {} while (0)
 
 enum nv_rs_kms_connector_type {
@@ -123,7 +194,9 @@ struct rm_call {
 
 static struct rm_call calls[32];
 static int call_count;
+static int eld_programmed_logs;
 static u32 fail_cmd;
+static int fail_call;
 static struct pci_dev fake_hda;
 static int pm_refcount;
 static int pm_get_rc;
@@ -168,7 +241,7 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     memcpy(calls[call_count].payload, params, size);
     calls[call_count].pm_active_at_call = pm_refcount;
     call_count++;
-    if (fail_cmd != 0U && cmd == fail_cmd)
+    if (fail_cmd != 0U && cmd == fail_cmd && (!fail_call || call_count == fail_call))
         return 0x0000001fU;
     return 0U;
 }
@@ -223,6 +296,7 @@ int main(void)
     /* Basic audio (0 SADs) -> 48 kHz (code 3). */
     eld[5] = 0U;
     assert(nv_rs_eld_max_freq_code(eld, 32) == 3U);
+    eld[5] = 2U << 4;
 
     /* 2. Test HDMI enable + disable sequence & exact byte layout. */
     struct nv_rs_kms_device dev = { .h_client = 0xc1d00001U };
@@ -256,6 +330,30 @@ int main(void)
     assert(rd32(calls[1].payload + 0x70) == 3U); /* PD=1 | ELDV=1 */
     assert(rd32(calls[1].payload + 0x74) == 0U); /* deviceEntry=0 */
 
+    /* Switch directly to another connected HDMI sink with one LPCM SAD. */
+    struct nv_rs_kms_head_commit replacement = commit;
+    replacement.dpy_id = 0x00000400U;
+    replacement.audio_eld[5] = 1U << 4;
+    memset(replacement.audio_eld + 27, 0, 3U); /* Drop the 192 kHz SAD. */
+    replacement.audio_eld_len = 32U;
+    replacement.audio_max_freq = nv_rs_eld_max_freq_code(replacement.audio_eld,
+                                                        replacement.audio_eld_len);
+    assert(replacement.audio_max_freq == 3U);
+    call_count = 0;
+    kms_audio_enable_head(&dev, 0, &hs, &replacement);
+    assert(call_count == 4);
+    assert(calls[0].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
+    assert(rd32(calls[0].payload + 4) == commit.dpy_id);
+    assert(rd32(calls[0].payload + 8) == 0U && rd32(calls[0].payload + 0x70) == 0U);
+    assert(calls[3].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
+    assert(rd32(calls[3].payload + 4) == replacement.dpy_id);
+    assert(rd32(calls[3].payload + 8) == replacement.audio_eld_len);
+    assert(memcmp(calls[3].payload + 0x0c, replacement.audio_eld, replacement.audio_eld_len) == 0);
+    assert(rd32(calls[3].payload + 0x6c) == replacement.audio_max_freq);
+    assert(hs.hw_audio_active && hs.hw_audio_dpy_id == replacement.dpy_id);
+    assert(hs.hw_audio_eld_len == replacement.audio_eld_len && hs.hw_audio_max_freq == 3U);
+    assert(memcmp(hs.hw_audio_eld, replacement.audio_eld, replacement.audio_eld_len) == 0);
+
     /* HDMI power-off disable: SET_ELD_AUDIO_CAPS(ctrl=0,len=0) -> HDMI mute=1. */
     call_count = 0;
     kms_audio_disable_head(&dev, &hs, false);
@@ -266,6 +364,29 @@ int main(void)
     assert(rd32(calls[0].payload + 0x70) == 0U); /* PD=0, ELDV=0 */
     assert(calls[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
     assert(calls[1].payload[8] == 1U);
+
+    /* Clear the old sink successfully, then refuse only the new sink's ELD. */
+    call_count = 0;
+    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    assert(hs.hw_audio_active && hs.hw_audio_dpy_id == commit.dpy_id);
+    call_count = 0;
+    fail_cmd = NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS;
+    fail_call = 4;
+    kms_audio_enable_head(&dev, 0, &hs, &replacement);
+    assert(call_count == 4);
+    assert(calls[0].cmd == fail_cmd && rd32(calls[0].payload + 4) == commit.dpy_id);
+    assert(rd32(calls[0].payload + 8) == 0U);
+    assert(calls[3].cmd == fail_cmd && rd32(calls[3].payload + 4) == replacement.dpy_id);
+    assert(rd32(calls[3].payload + 8) == replacement.audio_eld_len);
+    assert(!hs.hw_audio_active && hs.hw_audio_dpy_id == 0U);
+    assert(hs.hw_audio_eld_len == 0U && hs.hw_audio_max_freq == 0U);
+    assert(hs.hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_MUTE);
+    assert(hs.hw_audio_cleanup_dpy_id == replacement.dpy_id);
+    fail_cmd = 0U;
+    fail_call = 0;
+    call_count = 0;
+    kms_audio_disable_head(&dev, &hs, false);
+    assert(hs.hw_audio_cleanup_mask == 0U);
 
     /* 3. Test DP enable + pre-modeset disable sequence. */
     eld[28] = 0x17U; /* 96 kHz */
@@ -351,8 +472,9 @@ int main(void)
 
     /* 7. Live ELD refresh failure on active HDMI preserves ELD + mute cleanup bits. */
     call_count = 0;
+    eld_programmed_logs = 0;
     kms_audio_enable_head(&dev, 0, &hs, &commit);
-    assert(hs.hw_audio_active);
+    assert(hs.hw_audio_active && eld_programmed_logs == 1);
     fail_cmd = NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS;
     call_count = 0;
     kms_audio_enable_head(&dev, 0, &hs, &commit);
@@ -360,7 +482,26 @@ int main(void)
     assert(hs.hw_audio_cleanup_mask == (NV_KMS_AUDIO_CLEANUP_ELD | NV_KMS_AUDIO_CLEANUP_MUTE));
     assert(hs.hw_audio_cleanup_dpy_id == 0x00000100U);
 
+    /* A retry must issue a fresh ELD control without logging another success. */
+    assert(call_count == 2 && eld_programmed_logs == 1);
+    call_count = 0;
+    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    assert(call_count == 2 && calls[1].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
+    assert(!hs.hw_audio_active && eld_programmed_logs == 1);
+
+    /* Keep the failed state for the display-switch case below. */
+    struct nv_rs_kms_head_state retry = hs;
+    fail_cmd = 0U;
+    call_count = 0;
+    kms_audio_enable_head(&dev, 0, &retry, &commit);
+    assert(call_count == 2 && calls[1].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
+    assert(rd32(calls[1].payload + 0x04) == commit.dpy_id);
+    assert(retry.hw_audio_active && retry.hw_audio_dpy_id == commit.dpy_id);
+    assert(retry.hw_audio_cleanup_mask == 0U && retry.hw_audio_cleanup_dpy_id == 0U);
+    assert(eld_programmed_logs == 2);
+
     /* Switching to another display while prior cleanup still fails keeps old display ID intact. */
+    fail_cmd = NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS;
     commit = dp;
     kms_audio_enable_head(&dev, 0, &hs, &commit);
     assert(!hs.hw_audio_active);
@@ -415,6 +556,26 @@ int main(void)
     assert(call_count == 1 && calls[0].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS &&
            rd32(calls[0].payload + 0x70) == 0U);
     assert(dev.heads[0].hw_audio_cleanup_mask == 0U && dev.heads[0].hw_audio_cleanup_dpy_id == 0U);
+
+    /* A refused ELD refresh on one HDMI display must leave the other alone. */
+    memset(dev.heads, 0, sizeof(dev.heads));
+    commit.audio_eld_len = sizeof(eld);
+    commit.dpy_id = 0x00000100U;
+    kms_audio_enable_head(&dev, 0, &dev.heads[0], &commit);
+    commit.dpy_id = 0x00000200U;
+    kms_audio_enable_head(&dev, 1, &dev.heads[1], &commit);
+    assert(dev.heads[0].hw_audio_active && dev.heads[1].hw_audio_active);
+
+    call_count = 0;
+    commit.dpy_id = 0x00000100U;
+    fail_cmd = NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS;
+    kms_audio_enable_head(&dev, 0, &dev.heads[0], &commit);
+    assert(!dev.heads[0].hw_audio_active && call_count == 2);
+    assert(calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
+    assert(calls[1].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
+    assert(rd32(calls[0].payload + 4) == commit.dpy_id && rd32(calls[1].payload + 4) == commit.dpy_id);
+    assert(dev.heads[1].hw_audio_active && dev.heads[1].hw_audio_dpy_id == 0x00000200U);
+    assert(dev.heads[1].hw_audio_cleanup_mask == 0U && dev.heads[1].hw_audio_cleanup_dpy_id == 0U);
 
     return 0;
 }
@@ -972,11 +1133,12 @@ typedef uint32_t u32;
 #define NVC370_CMD_GET_CHANNEL_INFO 0xc3700104U
 #define pr_warn_ratelimited(fmt, head, avi, gcp) (warnings++, warned[0] = (head), warned[1] = (avi), warned[2] = (gcp))
 #define kms_fail(rc, fmt, arg) (fails++, fail_rc = (int)(rc), fail_arg = (arg))
-#define usleep_range(a, b) ((void)0)
+#define usleep_range(a, b) ((void)++poll_delays)
 struct nv_rs_kms_device { u32 h_client; struct { u32 core_channel_class; } caps; };
 static int fail_rc;
 static u32 fails, fail_arg;
 static u32 warnings, warned[3], polls, idle_after, status, npkt;
+static u32 poll_delays;
 static u32 pkt_status[2]; /* RM status of the AVI and the GCP packet */
 static u8 pkt[2][60];
 static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 size)
@@ -985,6 +1147,7 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 siz
     assert(client == 7U);
     if (cmd == NVC370_CMD_GET_CHANNEL_INFO) {
         assert(object == NV_KMS_H_NVDISPLAY && size == 20U && w[1] == 0xc77dU);
+        assert(poll_delays == polls); /* Each preceding busy reply needs one delay. */
         w[4] = ++polls > idle_after ? 1U : 2U;
     } else {
         assert(object == NV_KMS_H_DISP_COMMON && cmd == NV0073_CMD_SPECIFIC_SET_OD_PACKET);
@@ -1005,13 +1168,14 @@ int main(void)
     u8 sum = 0;
 
     idle_after = 3U;
-    assert(kms_wait_core_idle_gsp(&dev) && polls == 4U && !fails);
-    polls = 0; idle_after = ~0U;
-    assert(!kms_wait_core_idle_gsp(&dev) && polls == 250U);
+    assert(kms_wait_core_idle_gsp(&dev) && polls == 4U && poll_delays == 3U && !fails);
+    polls = 0; poll_delays = 0; idle_after = ~0U;
+    assert(!kms_wait_core_idle_gsp(&dev) && polls == 250U && poll_delays == 250U);
     /* The timeout is logged once, with the last state that RM reported. */
     assert(fails == 1U && fail_rc == -ETIMEDOUT && fail_arg == 2U);
-    polls = 0; status = 0x56U;
-    assert(!kms_wait_core_idle_gsp(&dev) && polls == 1U);
+    /* A failed query must not accept an idle value in its output buffer. */
+    polls = 0; poll_delays = 0; idle_after = 0; status = 0x56U;
+    assert(!kms_wait_core_idle_gsp(&dev) && polls == 1U && poll_delays == 0U);
     assert(fails == 2U && fail_rc == 0x56 && fail_arg == 0x56U);
 
     status = 0;

@@ -90,6 +90,45 @@ class TestGpuStageEngineWorklist(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "Stale worklist report"):
                     mod.main(["--check", "--output", str(out), "--rm-object", td])
 
+    def test_build_report_keeps_distinct_engines_with_shared_callback(self):
+        mod = _load_mod()
+        fake_rm = b"synthetic object bytes"
+        labels = {
+            "engines": [
+                {
+                    "engine_ordinal0": ordinal,
+                    "class_label": label,
+                    "phase_positions0": {"Load": position},
+                    "callbacks": {"Load": {"symbol": "synthetic_shared_callback"}},
+                }
+                for ordinal, label, position in [(2, "Engine A", 0), (7, "Engine B", 1)]
+            ],
+            "method_catalog": {},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            labels_path = Path(td) / "labels.json"
+            rm_path = Path(td) / "synthetic-object"
+            labels_path.write_text(json.dumps(labels), encoding="utf-8")
+            rm_path.write_bytes(fake_rm)
+            with (
+                mock.patch.object(mod, "DIGEST", hashlib.sha256(fake_rm).hexdigest()),
+                mock.patch.object(mod, "_parse_elf64", return_value=(1, b"", [], [])) as parser,
+            ):
+                report = mod.build_report(labels_path, rm_path)
+
+        parser.assert_called_once_with(fake_rm)
+        self.assertEqual(report["engine_count"], 2)
+        self.assertEqual(report["engines_with_callbacks"], 2)
+        self.assertEqual(report["callback_attempts"], 2)
+        self.assertEqual(report["unique_callbacks"], 1)
+        self.assertEqual(report["unique_callbacks_by_stage"]["Load"], ["synthetic_shared_callback"])
+        self.assertEqual(
+            [(e["engine_ordinal0"], e["class_label"], e["load_position0"], e["callbacks"])
+             for e in report["engines"]],
+            [(2, "Engine A", 0, {"Load": "synthetic_shared_callback"}),
+             (7, "Engine B", 1, {"Load": "synthetic_shared_callback"})],
+        )
+
     def test_build_report_handles_empty_wanted_single_class_default_and_external_path(self):
         mod = _load_mod()
         fake_rm = b"fake-rm"
