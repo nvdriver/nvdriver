@@ -1157,10 +1157,9 @@ impl ReplayableFaultRing {
             && raw < self.max_entries
         {
             if usize::from(self.released_len) >= MAX_QUEUED_CANCELLED_FAULTS {
-                let (get, put) = self.read_cursors(io)?;
-                if get == put {
+                let Some(put) = self.unread_put(io)? else {
                     break;
-                }
+                };
                 self.pending_replay_start = true;
                 self.record_pending_replay_pdb(None, true);
                 self.issue_pending_replay(io)?;
@@ -1168,9 +1167,8 @@ impl ReplayableFaultRing {
                 // GET behind `cached_get` (CodeRabbit comment 5120223403).
                 before_replay = (put + self.max_entries - self.cached_get) % self.max_entries;
             }
-            // The ring holds a packet no fetch has read only while GET != PUT.
-            let (get, put) = self.read_cursors(io)?;
-            if get == put {
+            // The ring holds a packet no fetch has read only while PUT != `cached_get`.
+            if self.unread_put(io)?.is_none() {
                 break;
             }
             let cap = scratch
@@ -1789,6 +1787,17 @@ impl ReplayableFaultRing {
         }
     }
 
+    /// PUT when the ring holds packets no fetch has read, `None` when it holds none. Unread means between
+    /// `cached_get`, where the next fetch reads, and PUT: a GET write that failed and is still owed
+    /// (`pending_get_sync`) leaves the hardware GET behind `cached_get`, so comparing PUT with the hardware GET would
+    /// count packets already read as unread, and would see an empty ring when PUT wraps to the hardware GET with
+    /// packets still unread (randomchaos7800-hub, review 6587999850). The cursors are read with
+    /// [`Self::read_cursors`], so a bad GET or PUT word is still refused.
+    fn unread_put(&self, io: &mut impl RegisterIo) -> Result<Option<u32>, NvStatus> {
+        let (_, put) = self.read_cursors(io)?;
+        Ok((put != self.cached_get).then_some(put))
+    }
+
     /// Disables the hardware fault buffer and resets software enable state. When this fails, the
     /// hardware may still write to the ring ([`Self::off_unconfirmed`]).
     pub fn disable(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
@@ -2028,7 +2037,7 @@ impl ReplayableFaultRing {
         self.issue_pending_replay(io)?;
         for _ in 0..REFAULT_PUT_READS {
             // Without the flags of lost faults: on Pascal a read of them clears them, and the fetch counts them.
-            if self.read_cursors(io)?.1 != self.cached_get {
+            if self.unread_put(io)?.is_some() {
                 break;
             }
         }
@@ -2139,7 +2148,7 @@ impl ReplayableFaultRing {
             let mut unconfirmed = false;
             // Packets the GPU wrote past GET that no fetch has read yet (an error counts as unread). A global cancel
             // would end their accesses too, and their identities would not be queued.
-            let unread = confirmed && self.read_cursors(io).map_or(true, |(get, put)| get != put);
+            let unread = confirmed && self.unread_put(io).map_or(true, |put| put.is_some());
             for fault in &scratch[..fetched.coalesced_count] {
                 // An entry scrubbed by `invalidate_unread_ring_inst`: its channel is gone, so the GPU
                 // has no fault left to cancel for it. `REPLAY_CANCEL_GLOBAL` has no target and would
@@ -3660,38 +3669,75 @@ mod tests {
         );
     }
 
+    /// [`RefaultGpu`] whose GET write of slot `stuck_at` fails over BAR0 `failures` times, so the GET stays owed
+    /// (`pending_get_sync`) and the hardware GET stays behind `cached_get`.
+    struct StuckGetGpu {
+        inner: RefaultGpu,
+        stuck_at: u32,
+        failures: u32,
+    }
+    impl StuckGetGpu {
+        fn new(refaults: u32, stuck_at: u32, failures: u32) -> Self {
+            Self {
+                inner: RefaultGpu {
+                    inner: MockGpu::new(),
+                    refaults,
+                    refaults_each: 0,
+                    put_mod: 0,
+                    info: 0,
+                    lost_on_replay: 0,
+                },
+                stuck_at,
+                failures,
+            }
+        }
+    }
+    impl RegisterIo for StuckGetGpu {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == FAULT_BUFFER_GET
+                && (value & PTR_MASK) == self.stuck_at
+                && self.failures > 0
+            {
+                self.failures -= 1;
+                return Err(NvStatus(0x65));
+            }
+            self.inner.write32(offset, value)
+        }
+    }
+
+    /// Fills the released set but one slot, so the next mapped refault the drain reads fills it.
+    fn released_all_but_one(ring_state: &mut ReplayableFaultRing) {
+        for i in 0..MAX_QUEUED_CANCELLED_FAULTS as u64 - 1 {
+            let mut held = CoalescedFault::empty();
+            held.inst_ptr = 0x1_0000 + i * 0x1000;
+            held.page_va = 0x7f30_0000_0000 + i * 0x1000;
+            assert!(ring_state.hold_released(&held));
+        }
+    }
+
     /// The packets from before the drain's replay are counted from where the fetch reads, not from
     /// the hardware GET (CodeRabbit comment 5120223403). The GET write after A's refault fails and
     /// stays owed, so the hardware GET is one slot behind `cached_get` when the full released set's
-    /// replay goes out. B faults after that replay; counted from the hardware GET, B would pass for a
-    /// packet from before it and its identity would not be kept. Its replay then times out and its
-    /// range closes, and the retry's drain must queue it.
+    /// replay goes out. C, written before that replay, is still unread, so the replay is owed
+    /// (randomchaos7800-hub, review 6587999850: the test must not rely on the hardware GET differing from
+    /// PUT). B faults after that replay; counted from the hardware GET, B would pass for a packet from
+    /// before it and its identity would not be kept. Its replay then times out and its range closes,
+    /// and the retry's drain must queue it.
     #[test]
     fn a_deferred_get_write_does_not_count_a_later_refault_as_before_the_replay() {
         const INST: u64 = 0x3_fbfd_4000;
         const A_VA: u64 = 0x7000_0000;
         const B_VA: u64 = 0x7000_1000;
-        /// [`RefaultGpu`] whose GET write to slot 1 fails over BAR0.
-        struct StuckGetGpu {
-            inner: RefaultGpu,
-        }
-        impl RegisterIo for StuckGetGpu {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                self.inner.read32(offset)
-            }
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                if offset == FAULT_BUFFER_GET && (value & PTR_MASK) == 1 {
-                    return Err(NvStatus(0x65));
-                }
-                self.inner.write32(offset, value)
-            }
-        }
+        const C_VA: u64 = 0x7000_2000;
         struct Ranges {
             open: bool,
         }
         impl FaultPageMapper for Ranges {
             fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
-                if self.open && (fault.page_va == A_VA || fault.page_va == B_VA) {
+                if self.open && [A_VA, B_VA, C_VA].contains(&fault.page_va) {
                     FaultMapResult::Mapped {
                         pdb_phys: 0x1_0000_0000,
                     }
@@ -3700,35 +3746,22 @@ mod tests {
                 }
             }
         }
-        let mut gpu = StuckGetGpu {
-            inner: RefaultGpu {
-                inner: MockGpu::new(),
-                refaults: 1,
-                refaults_each: 0,
-                put_mod: 0,
-                info: 0,
-                lost_on_replay: 0,
-            },
-        };
+        let mut gpu = StuckGetGpu::new(1, 1, u32::MAX);
         let mut ring_state = ReplayableFaultRing::new();
         ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
-        // One slot free: A's refault fills the released set.
-        for i in 0..MAX_QUEUED_CANCELLED_FAULTS as u64 - 1 {
-            let mut held = CoalescedFault::empty();
-            held.inst_ptr = 0x1_0000 + i * 0x1000;
-            held.page_va = 0x7f30_0000_0000 + i * 0x1000;
-            assert!(ring_state.hold_released(&held));
-        }
+        released_all_but_one(&mut ring_state);
         let mut buf = [[0u32; 8]; 8];
         buf[0] = make_pkt(INST, A_VA, 2, 0, true);
+        // C's refault, written before the full set's replay and unread when it goes out.
+        buf[1] = make_pkt(INST, C_VA, 2, 0, true);
         // B's refault, written after the full set's replay.
-        buf[1] = make_pkt(INST, B_VA, 2, 0, true);
-        gpu.inner.inner.put = 1;
+        buf[2] = make_pkt(INST, B_VA, 2, 0, true);
+        gpu.inner.inner.put = 2;
         gpu.inner.inner.writes.clear();
         let mut scratch = [CoalescedFault::empty(); 8];
         let mut mapper = Ranges { open: true };
         let (mut cancelled, mut first) = (0, None);
-        ring_state
+        let (raw, _) = ring_state
             .carry_unread_refaults(
                 &mut gpu,
                 &mut buf,
@@ -3738,6 +3771,7 @@ mod tests {
                 &mut first,
             )
             .unwrap();
+        assert_eq!(raw, 3, "A, C and B are all read");
         assert!(gpu.inner.inner.writes.contains(&REPLAY_START_ALL));
         let kept: Vec<u64> = ring_state.released[..usize::from(ring_state.released_len)]
             .iter()
@@ -3746,7 +3780,7 @@ mod tests {
         assert_eq!(
             kept,
             [B_VA],
-            "B's refault was counted as from before the replay"
+            "B's refault was counted as from before the replay, or C's as after it"
         );
 
         // B's replay times out and its range closes; the retry's drain queues B.
@@ -3756,6 +3790,129 @@ mod tests {
         b.inst_ptr = INST;
         b.page_va = B_VA;
         assert!(ring_state.contains_cancelled(&b, usize::from(ring_state.cancelled_len)));
+    }
+
+    /// An owed GET write does not make an empty ring look unread (randomchaos7800-hub, review 6587999850). A's refault
+    /// fills the released set and its GET write fails, so the hardware GET is behind PUT while `cached_get` equals it:
+    /// every packet is read. Comparing PUT with the hardware GET would issue the full set's replay for a ring that holds
+    /// nothing; the released identities keep their owed replay for the caller instead.
+    #[test]
+    fn a_deferred_get_write_issues_no_drain_replay_for_an_empty_ring() {
+        const A_VA: u64 = 0x7000_0000;
+        let mut gpu = StuckGetGpu::new(0, 1, u32::MAX);
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        released_all_but_one(&mut ring_state);
+        let mut buf = [[0u32; 8]; 8];
+        buf[0] = make_pkt(0x3_fbfd_4000, A_VA, 2, 0, true);
+        gpu.inner.inner.put = 1;
+        gpu.inner.inner.writes.clear();
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let (mut cancelled, mut first) = (0, None);
+        let (raw, _) = ring_state
+            .carry_unread_refaults(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                &mut cancelled,
+                &mut first,
+            )
+            .unwrap();
+        assert_eq!(raw, 1);
+        assert!(ring_state.pending_get_sync);
+        assert_eq!((gpu.inner.inner.get, ring_state.cached_get), (0, 1));
+        assert!(
+            !gpu.inner.inner.writes.contains(&REPLAY_START_ALL),
+            "a replay went out for a ring with nothing unread"
+        );
+        assert_eq!(
+            usize::from(ring_state.released_len),
+            MAX_QUEUED_CANCELLED_FAULTS
+        );
+        assert!(ring_state.pending_replay_start);
+    }
+
+    /// An owed GET write does not hide packets when PUT wraps to the hardware GET (randomchaos7800-hub, review
+    /// 6587999850). A's refault is read and its GET write fails, so the hardware GET stays at 0; then PUT wraps to 0 with
+    /// seven range-less refaults unread from `cached_get` on. Comparing PUT with the hardware GET would see an empty ring
+    /// and let the drain's cancel end those accesses without their identities; read from `cached_get`, they are carried.
+    #[test]
+    fn a_deferred_get_write_reads_the_refaults_a_wrapped_put_left_unread() {
+        const A_VA: u64 = 0x7000_0000;
+        let mut gpu = StuckGetGpu::new(0, 1, u32::MAX);
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        released_all_but_one(&mut ring_state);
+        let mut buf = [[0u32; 8]; 8];
+        buf[0] = make_pkt(0x3_fbfd_4000, A_VA, 2, 0, true);
+        gpu.inner.inner.put = 1;
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let (mut cancelled, mut first) = (0, None);
+        ring_state
+            .carry_unread_refaults(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                &mut cancelled,
+                &mut first,
+            )
+            .unwrap();
+        assert_eq!((gpu.inner.inner.get, ring_state.cached_get), (0, 1));
+        // The GPU writes slots 1..7 and PUT wraps to the hardware GET.
+        for slot in 1..8u64 {
+            buf[slot as usize] =
+                make_pkt(0x3_fbfd_4000, 0xdead_0000_0000 + slot * 0x1000, 2, 0, true);
+        }
+        gpu.inner.inner.put = 0;
+        let (raw, _) = ring_state
+            .carry_unread_refaults(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                &mut cancelled,
+                &mut first,
+            )
+            .unwrap();
+        assert_eq!(raw, 7, "the refaults past the wrapped PUT were left unread");
+        assert_eq!(ring_state.carried_len, 7);
+        assert_eq!(ring_state.cached_get, 0);
+    }
+
+    /// A confirming pass reads "unread" from `cached_get`, not the hardware GET (randomchaos7800-hub, review
+    /// 6587999850). The confirming refetch reads the range-less refault and its GET write fails once, so the hardware
+    /// GET is behind PUT with nothing left to read. Compared with the hardware GET the ring would look unread and the
+    /// confirmed identity would be carried and its cancel deferred; read from `cached_get` it is cancelled and queued.
+    #[test]
+    fn a_deferred_get_write_does_not_defer_a_confirmed_cancel() {
+        let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        // The replay of `flush_and_refetch` brings the fault back in slot 1; the GET write of slot 2 fails once.
+        let mut gpu = StuckGetGpu::new(1, 2, 1);
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut buf = [[0u32; 8]; 8];
+        buf[0] = bad;
+        buf[1] = bad;
+        gpu.inner.inner.put = 1;
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let out = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            out.cancelled, 1,
+            "the confirmed fault was carried as if the ring held unread packets"
+        );
+        assert_eq!(ring_state.carried_len, 0);
+        assert_eq!(ring_state.cancelled_len, 1);
+        assert!(gpu.inner.inner.writes.contains(&CANCEL_GLOBAL));
     }
 
     /// The sequence of CodeRabbit comment 5118333709's last reply: the released set is full and
@@ -4019,7 +4176,9 @@ mod tests {
     /// A drain whose bounded refetch is interrupted still owes its cancel (CodeRabbit comment
     /// 5115911041). The carry holds 15 confirmed `NoRange` identities and the confirming batch
     /// confirms one of them again, so the drain cancels; its first refetch consumes the fatal
-    /// packet and the GET sync that follows it fails over BAR0. The fatal identity is already
+    /// packet and the GET sync that follows it fails over BAR0, and so does the drain's next
+    /// cursor read (the drain compares PUT with `cached_get`, so an owed GET write alone does not
+    /// make it read on, randomchaos7800-hub, review 6587999850). The fatal identity is already
     /// queued and counted, but the pass's `cancelled` count and `first_cancelled` are locals, and
     /// a bare `?` would drop them with the error — leaving a drain whose cancels are never
     /// delivered and a carry no later pass owes a cancel for. The obligation, the count and the
@@ -4027,7 +4186,7 @@ mod tests {
     /// cancellation once and hands every held identity to recovery.
     #[test]
     fn a_drain_a_fetch_interrupts_still_owes_its_cancel_on_the_next_pass() {
-        /// [`RefaultGpu`] whose GET sync to slot `fail_get_at` fails over BAR0.
+        /// [`RefaultGpu`] whose GET sync to slot `fail_get_at` fails over BAR0, after which GET reads fail too.
         struct InterruptedDrainGpu {
             inner: RefaultGpu,
             fail_get_at: u32,
@@ -4041,6 +4200,7 @@ mod tests {
                 if offset == FAULT_BUFFER_GET && (value & PTR_MASK) == self.fail_get_at {
                     // The MMU reports the ring overflowed while the driver could not sync GET.
                     self.inner.inner.put |= PUT_OVERFLOW;
+                    self.inner.inner.fail_get_read = true;
                     return Err(NvStatus(0x65));
                 }
                 self.inner.write32(offset, value)
@@ -4090,11 +4250,11 @@ mod tests {
         let mut scratch = [CoalescedFault::empty(); 2];
         let mut mapper = OneLivePage;
 
-        // The drain's refetch consumes the fatal packet, then the interrupted GET sync leaves the
-        // drain with the fatal identity queued and nothing to cancel it with.
+        // The drain's refetch consumes the fatal packet, then the interrupted GET sync and the failed
+        // cursor read leave the drain with the fatal identity queued and nothing to cancel it with.
         assert_eq!(
             ring_state.service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper),
-            Err(NvStatus(0x65))
+            Err(INVALID_STATE)
         );
         assert!(
             ring_state.pending_cancel_global,
@@ -4126,6 +4286,7 @@ mod tests {
         // moved the carry into the recovery queue, so the count it delivers must be kept with the
         // obligation, not recomputed by a later retry that finds the carry empty.
         gpu.fail_get_at = u32::MAX;
+        gpu.inner.inner.fail_get_read = false;
         gpu.inner.inner.inv_status = 0x0000_8000; // FIFO stalled: the replay times out
         assert!(ring_state
             .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
