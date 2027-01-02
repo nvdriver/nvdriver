@@ -13,6 +13,9 @@ readings of a file agree, the ratio is scaled by their mean. When they differ, t
 the time of a pair is not known, and it need not lie between the readings; the scaled ratio is
 then printed once for each reading and never as one number.
 
+An --expect check fails when a run did not complete. A cuda_stride_sweep file without its final
+"# complete=" line counts as such a run.
+
 --csv never writes to a file that is also A or B, by name, symlink or hard link.
 
 Exit status: 0 done, 1 an --expect check failed, 2 the files cannot be compared or --csv names an input.
@@ -109,6 +112,16 @@ def load(path):
     medians = {key: positive_median(values) for key, values in samples.items()}
     spreads = {key: (max(v) - min(v)) / medians[key] for key, v in samples.items()}
     return header, medians, spreads
+
+
+def incomplete(header):
+    """True when the run did not complete.
+
+    cuda_stride_sweep writes "# complete=" as its last line, and only after a clean teardown. Its
+    file without that line was cut short or comes from a failed run, so the last rate can be cut too.
+    """
+    complete = header.get("complete")
+    return complete != "1" if header.get("tool") == "cuda_stride_sweep" else complete == "0"
 
 
 def clocks(header):
@@ -222,7 +235,8 @@ def main(argv=None):
     for key in ("grid", "loads_per_launch_min", "reps", "min_slots"):
         if ha.get(key) != hb.get(key):
             print(f"note: {key} differs: A {ha.get(key)}, B {hb.get(key)}")
-    if "0" in (ha.get("complete"), hb.get("complete")):
+    any_incomplete = incomplete(ha) or incomplete(hb)
+    if any_incomplete:
         print("note: at least one run did not complete")
 
     print("\nB / A, million reads/s, not scaled")
@@ -277,7 +291,7 @@ def main(argv=None):
                     print(f"warning: cannot remove temporary CSV {tmp_path}: {err}", file=sys.stderr)
 
     failed = []
-    if (args.expect_min_ratio is not None or expect_within) and "0" in (ha.get("complete"), hb.get("complete")):
+    if (args.expect_min_ratio is not None or expect_within) and any_incomplete:
         failed.append("at least one run did not complete")
     if args.expect_min_ratio is not None and min(ratios.values()) < args.expect_min_ratio:
         worst = min(keys, key=lambda k: ratios[k])
