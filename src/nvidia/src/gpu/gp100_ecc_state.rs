@@ -228,6 +228,8 @@ pub fn gp100_ecc_place(
     subloc: u32,
 ) -> nv_rs_abi::NvStatus {
     let exists = match unit {
+        // Unit 6 omits its request-word check against FB method `0x9e8` (stock divergence
+        // SD-5109c); only its GPC/TPC bounds are checked here.
         0 | 5 | 6 => gr.is_some_and(|gr| {
             loc < gr.gpc_mask.count_ones()
                 && gr
@@ -236,7 +238,8 @@ pub fn gp100_ecc_place(
                     .is_some_and(|tpcs| subloc < tpcs.count_ones())
         }),
         // Units 8/9: `_nv044862rm` gates on the records and checks FB-method bounds;
-        // the bounds are not modelled here, so the place is never validated.
+        // the bounds are not modelled here, so the place is never validated (stock divergence
+        // SD-5109b).
         8 | 9 => return status::NOT_SUPPORTED,
         _ => false,
     };

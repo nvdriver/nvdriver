@@ -5754,6 +5754,36 @@ Existing entries keep their original numbers.
   SD-5109`.
 - **Status:** open, not run on hardware.
 
+### SD-5109b: GP100 `0x2080b402` units 8 and 9 always answer `NOT_SUPPORTED`, without the record gate
+
+- **Stock:** 580.178.04 `_nv057610rm` sends units 8 and 9 to `_nv044862rm`, which gates unit 8 on the unit 1 record
+  (`FB+0x1820`) and unit 9 on the unit 0 record (`FB+0x17f8`): a disabled record answers `NV_ERR_NOT_SUPPORTED`, while
+  an enabled one checks FB-method location/sublocation bounds (`FB+0xb10`, `0xb28`, `0xb30`, `FB+0x1348`), reads
+  records (`FB+0x18b8`, `FB+0x18c0`) and validates the place (static reading, [A]).
+- **nvdriver:** `gp100_ecc_place` answers `NV_ERR_NOT_SUPPORTED` for units 8 and 9 in both record states. The record
+  gate is not applied and the FB-method bounds and records are not modelled, so an enabled record never validates
+  a place. No runtime path calls it yet.
+- **Why:** the enabled case needs a wider FB topology/record model; until then failing closed avoids admitting an
+  unchecked place.
+- **Stock's likely reason:** not applicable (the nvdriver side is the shortcut).
+- **Suspect it when:** once a runtime path calls `gp100_ecc_place`, `0x2080b402` for unit 8 or 9 on a P100 whose
+  unit 1/0 record is enabled answers `NOT_SUPPORTED` where stock answers `OK` or `INVALID_ARGUMENT`.
+- **Code:** `src/nvidia/src/gpu/gp100_ecc_state.rs` (`gp100_ecc_place`), comment `stock divergence SD-5109b`.
+- **Status:** open, not run on hardware.
+
+### SD-5109c: GP100 `0x2080b402` unit 6 omits the request-word check
+
+- **Stock:** 580.178.04 `_nv031951rm` checks unit 6's request word at `+0xc` against FB method `0x9e8` in addition
+  to the GPC/TPC location/sublocation bounds (static reading, [A]).
+- **nvdriver:** `gp100_ecc_place` checks only the GPC/TPC bounds for units 0, 5 and 6; the unit 6 request-word
+  comparison is not modelled. No runtime path calls it yet.
+- **Why:** the pure place helper has no request word for the caller's method, so it can only check the bounds.
+- **Stock's likely reason:** not applicable (the nvdriver side is the shortcut).
+- **Suspect it when:** once a runtime path calls `gp100_ecc_place`, a `0x2080b402` unit 6 query whose request word is
+  not FB method `0x9e8` gets a bounds-only answer where stock refuses it.
+- **Code:** `src/nvidia/src/gpu/gp100_ecc_state.rs` (`gp100_ecc_place`), comment `stock divergence SD-5109c`.
+- **Status:** open, not run on hardware.
+
 ## Pascal `GR_GET_INFO`
 
 ### SD-209: Pascal `GR_GET_INFO` answers 8 clip rectangles on every board
