@@ -993,11 +993,6 @@ impl FbpaEccSnapshot {
     }
 }
 
-#[inline]
-fn is_valid_bar0_word(v: u32) -> bool {
-    v != 0xffff_ffff && (v >> 20) != 0xbad
-}
-
 /// The count as in stock: the whole word, plus 2^32 when the `overflow` bit is set in the status word. This driver never
 /// clears that bit, so a second overflow makes the count fall by 2^32 (stock divergence SD-120).
 fn fbpa_ecc_count(word: u32, status: u32, overflow: u32) -> u64 {
@@ -1028,7 +1023,7 @@ pub fn poll_fbpa_ecc_partitions(io: &mut impl RegisterIo, partition_mask: u16) -
             let Ok(status) = io.read32(base + FBPA_ECC_STATUS_OFF + subp) else {
                 continue;
             };
-            if !is_valid_bar0_word(status) {
+            if is_bus_error(status) {
                 continue;
             }
             let Ok(sec) = io.read32(base + FBPA_ECC_SEC_COUNT_OFF + subp) else {
@@ -1037,7 +1032,7 @@ pub fn poll_fbpa_ecc_partitions(io: &mut impl RegisterIo, partition_mask: u16) -
             let Ok(ded) = io.read32(base + FBPA_ECC_DED_COUNT_OFF + subp) else {
                 continue;
             };
-            if !is_valid_bar0_word(sec) || !is_valid_bar0_word(ded) {
+            if is_bus_error(sec) || is_bus_error(ded) {
                 continue;
             }
             part_valid = true;
