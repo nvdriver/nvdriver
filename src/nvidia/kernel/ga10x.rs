@@ -8629,7 +8629,7 @@ pub(crate) const fn cuda_cores_per_sm(boot_id: nv_rs_core::gpu::chip_arch::BootI
 /// Populates deep R620 electrical rails (12V-2x6 / PCIe 12V / NVVDD / MSVDD), thermal junctions
 /// (Core / Hotspot / GDDR7), fan PWM duty, and die floorplan for `gpu_id`.
 /// `query_mask` selects which live RPC groups to refresh (bits matching `DEEP_VALID_*`);
-/// `0` refreshes only static die info + zero-RPC RUSD extra fields.
+/// `0` reads cached die info and RUSD extra fields without RPCs.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[inline(never)]
 pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTelemetry) -> i32 {
@@ -8643,7 +8643,7 @@ pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTel
     if !g.gmc() {
         return EOPNOTSUPP;
     }
-    let transport_ok = g.probe_r620_static_locked();
+    let transport_ok = query_mask == 0 || g.probe_r620_static_locked();
     // SAFETY: `out` is non-null (checked above) and points to a caller-zeroed
     // `R620DeepTelemetry` valid for mutable access for the duration of this synchronous FFI call.
     let d = unsafe { &mut *out };
@@ -8685,8 +8685,7 @@ pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTel
         }
     }
     if !transport_ok {
-        // Keep resolved die groups available without issuing another RPC.
-        return if query_mask == 0 { 0 } else { -5 };
+        return -5;
     }
     if (query_mask & DEEP_VALID_RAILS) != 0
         && g.r620_pwr_state == ht::PROBE_READY
@@ -12216,6 +12215,15 @@ mod tests {
                     assert_eq!(g.r620_tpc_probed_mask, 1);
                     assert_eq!(g.r620_tpc_state, ht::PROBE_PENDING);
                     assert_eq!(g.r620_tpc_count, 0);
+
+                    // A die_info read must leave the queued retry reply for discovery.
+                    let mut d = R620DeepTelemetry::default();
+                    assert_eq!(deep_telemetry(id, 0, &mut d), 0);
+                    assert_eq!(d.valid_mask, DEEP_VALID_DIE_INFO | DEEP_VALID_DIE_GPC);
+                    assert_eq!(d.phys_gpc_mask, 1 | (1 << 16));
+
+                    let g = get(id).unwrap();
+                    assert_eq!(g.r620_tpc_state, ht::PROBE_PENDING);
                     assert!(g.probe_r620_static_locked());
                     assert_eq!(g.r620_tpc_state, ht::PROBE_READY);
                     assert_eq!(g.r620_tpc_count, 5);
