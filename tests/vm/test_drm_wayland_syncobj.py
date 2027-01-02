@@ -59,16 +59,13 @@ class TestDrmSemsurfRefcount(unittest.TestCase):
         source = DRM_SOURCE.read_text(encoding="utf-8")
         funcs = "\n".join(
             [
-                extract_function(source, "static void nv_rs_take_work_list("),
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
                 extract_function(source, "static void nv_rs_semsurf_queue_signal_wcb("),
-                extract_function(source, "static void nv_rs_semsurf_schedule_ctx_retry_locked("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wait_list("),
                 extract_function(source, "static void nv_rs_semsurf_drop_queued("),
                 extract_function(source, "static int nv_rs_semsurf_signal_retry("),
-                extract_function(source, "static int nv_rs_semsurf_drain_pending("),
-                extract_function(source, "static void nv_rs_semsurf_ctx_retry_fn("),
-                extract_function(source, "static void nv_rs_semsurf_signal_drain_fn("),
+                extract_function(source, "static void nv_rs_semsurf_drain_pending("),
+                extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
             ]
         )
@@ -97,7 +94,6 @@ struct completion { bool done; };
 #define WRITE_ONCE(x, v) (__atomic_store_n(&(x), (v), __ATOMIC_RELAXED))
 #define lockdep_assert_held(m) ((void)(m))
 #define mutex_lock(m) ((void)(m))
-#define mutex_trylock(m) ((void)(m), !mock_mutex_busy)
 #define mutex_unlock(m) ((void)(m))
 #define spin_lock(l) do { *(l) = 1; } while (0)
 #define spin_unlock(l) do { *(l) = 0; } while (0)
@@ -123,7 +119,6 @@ static inline bool list_empty(const struct list_head *h) { return h->next == h; 
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n;
 }
-static inline void list_add(struct list_head *n, struct list_head *h) { list_add_tail(n, h->next); }
 static inline void list_del_init(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e);
 }
@@ -139,6 +134,7 @@ static inline void list_splice_init(struct list_head *list, struct list_head *he
         INIT_LIST_HEAD(list);
     }
 }
+
 #define list_first_entry(h, type, member) container_of((h)->next, type, member)
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
 #define list_for_each_entry_safe(pos, n, head, member) \
@@ -171,16 +167,15 @@ struct nv_rs_gem_object {
     unsigned int fence_ctx_open_handles;
     u64 fence_ctx_gen;
     bool fence_ctx_closing;
-    struct delayed_work fence_signal_retry_dwork;
-    struct list_head fence_retry_link;
-    bool fence_signal_retry_armed;
 };
 
 struct nv_rs_semsurf_wait_cb {
     struct dma_fence_cb cb;
     struct list_head node;
     struct list_head pending_link;
+    struct delayed_work signal_work;
     struct list_head signal_work_link;
+    unsigned int signal_runs;
     struct completion handoff_done;
     struct dma_fence *in_fence;
     refcount_t refs;
@@ -198,12 +193,9 @@ struct nv_rs_semsurf_wait_cb {
 static spinlock_t nv_rs_pending_waits_lock;
 static spinlock_t nv_rs_signal_work_lock;
 static LIST_HEAD(nv_rs_signal_work_list);
-static LIST_HEAD(nv_rs_signal_retry_ctxs);
 static struct workqueue_struct dummy_wq;
 #define NV_RS_SYSTEM_PERCPU_WQ (&dummy_wq)
-static void nv_rs_semsurf_signal_drain_fn(struct work_struct *work);
-static void nv_rs_semsurf_ctx_retry_fn(struct work_struct *work);
-static struct delayed_work nv_rs_semsurf_signal_dwork = { .work = { .func = nv_rs_semsurf_signal_drain_fn } };
+static void nv_rs_semsurf_wait_cb_work(struct work_struct *work);
 static bool nv_rs_drm_exiting = false;
 static bool in_atomic_ctx = false;
 static int mod_refs = 0;
@@ -211,8 +203,6 @@ static int live_allocs = 0;
 static int mock_signal_calls = 0;
 static int mock_eagain_budget = 0;
 static int mock_signal_rc = 0;
-static int mock_fail_once_rc = 0;
-static bool mock_mutex_busy = false; /* fence_signal_mutex is held by an ioctl */
 static u64 signaled_log[8];
 static int signaled_log_n = 0;
 
@@ -221,10 +211,6 @@ static void module_put(void *m) {
     assert(!in_atomic_ctx);
     assert(mod_refs > 0);
     mod_refs--;
-}
-static void drm_gem_object_get(struct drm_gem_object *obj) {
-    assert(obj->refs > 0);
-    obj->refs++;
 }
 static void drm_gem_object_put(struct drm_gem_object *obj) {
     assert(!in_atomic_ctx);
@@ -267,11 +253,6 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
     (void)ss; (void)idx;
     assert(!in_atomic_ctx);
     mock_signal_calls++;
-    if (mock_fail_once_rc != 0) {
-        int rc = mock_fail_once_rc;
-        mock_fail_once_rc = 0;
-        return rc;
-    }
     if (mock_eagain_budget > 0) {
         mock_eagain_budget--;
         return -EAGAIN;
@@ -296,6 +277,7 @@ static struct nv_rs_semsurf_wait_cb *alloc_wcb(struct nv_rs_gem_object *gem,
     INIT_LIST_HEAD(&wcb->node);
     INIT_LIST_HEAD(&wcb->pending_link);
     INIT_LIST_HEAD(&wcb->signal_work_link);
+    wcb->signal_work.work.func = nv_rs_semsurf_wait_cb_work;
     init_completion(&wcb->handoff_done);
     refcount_set(&wcb->refs, 1);
     wcb->in_fence = fence;
@@ -319,57 +301,36 @@ int main(void) {
     gem.base.refs = 1;
     gem.semsurf = &ss;
     INIT_LIST_HEAD(&gem.fence_signal_list);
-    INIT_LIST_HEAD(&gem.fence_retry_link);
-    gem.fence_signal_retry_dwork.work.func = nv_rs_semsurf_ctx_retry_fn;
 
-    /* 1. Atomic dma_fence_cb publishes the wcb to the shared drainer without signaling in atomic ctx.
-     *    The callback's own ref is dropped under fence_signal_lock; the FIFO node and the drainer
+    /* 1. Atomic dma_fence_cb publishes the wcb to the callback worker without signaling in atomic ctx.
+     *    The callback's own ref is dropped under fence_signal_lock; the FIFO node and the worker
      *    link keep it non-final (kfree/drm_gem_object_put assert !in_atomic_ctx). */
     wcb = alloc_wcb(&gem, &ss, &fence, 99);
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
-    assert(wcb->fired && nv_rs_semsurf_signal_dwork.pending && nv_rs_semsurf_signal_dwork.delay == 0);
+    assert(wcb->fired && wcb->signal_work.pending && wcb->signal_work.delay == 0);
     assert(!list_empty(&wcb->signal_work_link) && wcb->refs.refs == 2);
     assert(mock_signal_calls == 0 && gem.base.refs == 2 && mod_refs == 1 && fence.refs == 1);
 
-    /* 2. Transient -EAGAIN: the drainer tries once and leaves the rest to the context's retry work, which
-     *    tries once per run; all refs drop cleanly. */
+    /* Transient busy responses are retried in the same worker. */
     mock_eagain_budget = 2;
-    run_dwork(&nv_rs_semsurf_signal_dwork);
-    assert(mock_signal_calls == 1 && signaled_log_n == 0);
-    assert(gem.fence_signal_retry_armed && gem.fence_signal_retry_dwork.delay == 1);
-    assert(wcb->refs.refs == 1 && gem.base.refs == 3);
-    run_dwork(&gem.fence_signal_retry_dwork);
-    assert(mock_signal_calls == 2 && signaled_log_n == 0 && gem.fence_signal_retry_armed);
-    run_dwork(&gem.fence_signal_retry_dwork);
+    run_dwork(&wcb->signal_work);
     assert(mock_signal_calls == 3 && signaled_log_n == 1 && signaled_log[0] == 99);
-    assert(!gem.fence_signal_retry_armed && !gem.fence_signal_retry_dwork.pending);
     assert(list_empty(&gem.fence_signal_list) && list_empty(&nv_rs_signal_work_list));
-    assert(!nv_rs_semsurf_signal_dwork.pending);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
-    /* A deferred registration keeps its list reference across allocation pressure, backs off on the
-     * context's own retry work (never on the shared drainer), then publishes exactly once. */
     wcb = alloc_wcb(&gem, &ss, &fence, 100);
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     mock_signal_rc = -ENOMEM;
-    run_dwork(&nv_rs_semsurf_signal_dwork);
-    assert(!list_empty(&gem.fence_signal_list) && !nv_rs_semsurf_signal_dwork.pending);
-    assert(gem.fence_signal_retry_armed && gem.fence_signal_retry_dwork.pending);
-    assert(gem.fence_signal_retry_dwork.delay == 1 && !list_empty(&gem.fence_retry_link));
-    assert(wcb->refs.refs == 1 && !atomic_read(&gem.fence_signal_err));
-    assert(wcb->retry_us == 1000 && gem.base.refs == 3);
-    for (unsigned i = 0; i < 6; i++)
-        run_dwork(&gem.fence_signal_retry_dwork);
-    assert(wcb->retry_us == 16000 && wcb->refs.refs == 1);
-    assert(gem.fence_signal_retry_dwork.pending && gem.fence_signal_retry_dwork.delay == 16);
-    assert(gem.base.refs == 3 && !nv_rs_semsurf_signal_dwork.pending);
+    for (unsigned i = 0; i < 7; i++) {
+        run_dwork(&wcb->signal_work);
+        assert(wcb->signal_work.pending && wcb->refs.refs == 2);
+    }
+    assert(wcb->retry_us == 16000);
     mock_signal_rc = 0;
-    run_dwork(&gem.fence_signal_retry_dwork);
+    run_dwork(&wcb->signal_work);
     assert(signaled_log_n == 2 && signaled_log[1] == 100);
-    assert(!gem.fence_signal_retry_armed && !gem.fence_signal_retry_dwork.pending);
-    assert(list_empty(&gem.fence_retry_link) && list_empty(&nv_rs_signal_retry_ctxs));
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
     /* 3. Strict FIFO ordering: queued callback (val=5) drains BEFORE inline wait (val=1). */
@@ -378,32 +339,28 @@ int main(void) {
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
-    assert(nv_rs_semsurf_signal_dwork.pending);
+    assert(wcb->signal_work.pending);
     /* Inline -ENOENT path drains pending first, waiting for a busy RM in place, then signals val=1. */
     mock_eagain_budget = 2;
-    assert(nv_rs_semsurf_drain_pending(&gem, true) == 0);
-    assert(!gem.fence_signal_retry_armed);
+    nv_rs_semsurf_drain_pending(&gem);
     assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 0, 1) == 0);
     assert(signaled_log_n == 2 && signaled_log[0] == 5 && signaled_log[1] == 1);
-    /* The drainer runs later on an empty FIFO and drops its link ref cleanly. */
-    run_dwork(&nv_rs_semsurf_signal_dwork);
+    /* The worker runs later on an empty FIFO and drops its link ref cleanly. */
+    run_dwork(&wcb->signal_work);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
-    /* 4. Error propagation from the drainer. */
+    /* 4. Error propagation from the worker. */
     wcb = alloc_wcb(&gem, &ss, &fence, 123);
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
     mock_signal_rc = -ERANGE;
-    run_dwork(&nv_rs_semsurf_signal_dwork);
+    run_dwork(&wcb->signal_work);
     mock_signal_rc = 0;
     assert(atomic_read(&gem.fence_signal_err) == -ERANGE);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
-    /* 5. Drainer already pending (queue_delayed_work returns false): the wcb still joins the drainer
-     *    list with its ref, nothing is freed in atomic ctx, nv_rs_semsurf_drop_queued drops the FIFO
-     *    ref in process context and the one pending run drops the last ref. */
-    nv_rs_semsurf_signal_dwork.pending = true;
+    /* Drop the FIFO reference while the callback work is pending. */
     wcb = alloc_wcb(&gem, &ss, &fence, 201);
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
@@ -413,7 +370,7 @@ int main(void) {
     assert(gem.base.refs == 2 && mod_refs == 1 && fence.refs == 1 && live_allocs == 1);
     nv_rs_semsurf_drop_queued(&gem);
     assert(list_empty(&gem.fence_signal_list) && wcb->refs.refs == 1 && live_allocs == 1);
-    run_dwork(&nv_rs_semsurf_signal_dwork);
+    run_dwork(&wcb->signal_work);
     assert(list_empty(&nv_rs_signal_work_list) && signaled_log_n == 2);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
@@ -426,7 +383,7 @@ int main(void) {
     mock_eagain_budget = 0;
 
     /* 7. Fired callback racing after fence_ctx_closing: must NOT drop GEM/module/fence
-     *    refs in atomic context, must mark drop_only=true, and the drainer drops all refs
+     *    refs in atomic context, must mark drop_only=true, and the worker drops all refs
      *    in process context without calling semsurf_signal. */
     mock_signal_calls = 0;
     wcb = alloc_wcb(&gem, &ss, &fence, 303);
@@ -434,18 +391,14 @@ int main(void) {
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
     assert(wcb->fired && wcb->drop_only && wcb->handoff_done.done);
-    assert(nv_rs_semsurf_signal_dwork.pending);
+    assert(wcb->signal_work.pending);
     assert(gem.base.refs == 2 && mod_refs == 1 && fence.refs == 1 && live_allocs == 1);
-    run_dwork(&nv_rs_semsurf_signal_dwork);
+    run_dwork(&wcb->signal_work);
     assert(mock_signal_calls == 0);
     assert(list_empty(&gem.fence_signal_list));
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
-    /* 8. Fired callback after fence_ctx_closing with the drainer already pending: still atomic-safe,
-     *    dropped in process context by drop_queued and the drainer with zero semsurf_signal calls.
-     *    A closing context never arms its retry work. */
-    mock_signal_calls = 0;
-    nv_rs_semsurf_signal_dwork.pending = true;
+    /* Drop the FIFO reference while the callback work is pending. */
     wcb = alloc_wcb(&gem, &ss, &fence, 404);
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
@@ -454,9 +407,8 @@ int main(void) {
     assert(!list_empty(&gem.fence_signal_list) && wcb->refs.refs == 2);
     assert(gem.base.refs == 2 && mod_refs == 1 && fence.refs == 1);
     nv_rs_semsurf_drop_queued(&gem);
-    run_dwork(&nv_rs_semsurf_signal_dwork);
+    run_dwork(&wcb->signal_work);
     assert(mock_signal_calls == 0 && list_empty(&gem.fence_signal_list));
-    assert(!gem.fence_signal_retry_armed && !gem.fence_signal_retry_dwork.pending);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
     /* 9. Stale generation wcb firing after context reopened to new generation: marked
@@ -469,72 +421,11 @@ int main(void) {
     in_atomic_ctx = true;
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
-    assert(wcb->drop_only && nv_rs_semsurf_signal_dwork.pending);
-    run_dwork(&nv_rs_semsurf_signal_dwork);
+    assert(wcb->drop_only && wcb->signal_work.pending);
+    run_dwork(&wcb->signal_work);
     assert(mock_signal_calls == 0);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
-    /* 10. One context backing off does not hold up another: ctx A's -ENOMEM or -EAGAIN arms only A's
-     *     retry work after one try, and the same drainer run still signals ctx B. */
-    for (int i = 0; i < 2; i++) {
-        struct nv_rs_gem_object gem_b;
-        struct nv_rs_semsurf_wait_cb *wa, *wb;
-
-        memset(&gem_b, 0, sizeof(gem_b));
-        gem_b.base.refs = 1;
-        gem_b.semsurf = &ss;
-        gem_b.fence_ctx_gen = 0;
-        INIT_LIST_HEAD(&gem_b.fence_signal_list);
-        INIT_LIST_HEAD(&gem_b.fence_retry_link);
-        gem_b.fence_signal_retry_dwork.work.func = nv_rs_semsurf_ctx_retry_fn;
-        gem.fence_ctx_gen = 0;
-        signaled_log_n = 0;
-        wa = alloc_wcb(&gem, &ss, &fence, 601);
-        wb = alloc_wcb(&gem_b, &ss, &fence, 602);
-        nv_rs_semsurf_wait_cb_fn(&fence, &wa->cb);
-        nv_rs_semsurf_wait_cb_fn(&fence, &wb->cb);
-        mock_signal_calls = 0;
-        mock_fail_once_rc = i ? -EAGAIN : -ENOMEM; /* Only ctx A's advance fails. */
-        run_dwork(&nv_rs_semsurf_signal_dwork);
-        assert(mock_signal_calls == 2 && signaled_log_n == 1 && signaled_log[0] == 602);
-        assert(gem.fence_signal_retry_armed && !gem_b.fence_signal_retry_armed);
-        assert(!gem_b.fence_signal_retry_dwork.pending && gem_b.base.refs == 1);
-        run_dwork(&gem.fence_signal_retry_dwork);
-        assert(signaled_log_n == 2 && signaled_log[1] == 601);
-        assert(gem.base.refs == 1 && gem_b.base.refs == 1);
-        assert(mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
-    }
-
-    /* 11. A deferred advance stays ahead of the later ones of its context. */
-    {
-        struct nv_rs_semsurf_wait_cb *w1, *w2;
-
-        signaled_log_n = 0;
-        w1 = alloc_wcb(&gem, &ss, &fence, 701);
-        w2 = alloc_wcb(&gem, &ss, &fence, 702);
-        nv_rs_semsurf_wait_cb_fn(&fence, &w1->cb);
-        nv_rs_semsurf_wait_cb_fn(&fence, &w2->cb);
-        mock_fail_once_rc = -EAGAIN;
-        run_dwork(&nv_rs_semsurf_signal_dwork);
-        assert(signaled_log_n == 2 && signaled_log[0] == 701 && signaled_log[1] == 702);
-        run_dwork(&gem.fence_signal_retry_dwork); /* Armed by the first try, finds an empty FIFO. */
-        assert(signaled_log_n == 2 && !gem.fence_signal_retry_armed);
-        assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
-    }
-
-    /* 12. An ioctl that holds fence_signal_mutex does not block the shared drainer: the context's retry
-     *     work signals instead. */
-    signaled_log_n = 0;
-    wcb = alloc_wcb(&gem, &ss, &fence, 801);
-    nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
-    mock_mutex_busy = true;
-    run_dwork(&nv_rs_semsurf_signal_dwork);
-    mock_mutex_busy = false;
-    assert(signaled_log_n == 0 && !list_empty(&gem.fence_signal_list) && wcb->refs.refs == 1);
-    assert(gem.fence_signal_retry_armed && gem.fence_signal_retry_dwork.delay == 1);
-    run_dwork(&gem.fence_signal_retry_dwork);
-    assert(signaled_log_n == 1 && signaled_log[0] == 801 && !gem.fence_signal_retry_armed);
-    assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
     return 0;
 }
 """
@@ -581,12 +472,9 @@ int main(void) {
                 extract_function(source, "static void nv_rs_semsurf_drop_queued("),
                 extract_function(source, "static int nv_rs_semsurf_signal_retry("),
                 extract_function(source, "static void nv_rs_semsurf_queue_signal_wcb("),
-                extract_function(source, "static void nv_rs_semsurf_schedule_ctx_retry_locked("),
-                extract_function(source, "static void nv_rs_semsurf_cancel_ctx_retry_dwork("),
                 extract_function(source, "static void nv_rs_drain_semsurf_signal_work_for_ctx("),
-                extract_function(source, "static int nv_rs_semsurf_drain_pending("),
-                extract_function(source, "static void nv_rs_semsurf_ctx_retry_fn("),
-                extract_function(source, "static void nv_rs_semsurf_signal_drain_fn("),
+                extract_function(source, "static void nv_rs_semsurf_drain_pending("),
+                extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
                 extract_function(source, "static inline struct nv_rs_drm_device *to_nv_drm_dev("),
                 extract_function(source, "static inline bool nv_rs_drm_modeset_ready("),
@@ -789,9 +677,6 @@ struct nv_rs_gem_object {
     unsigned int fence_ctx_open_handles;
     u64 fence_ctx_gen;
     bool fence_ctx_closing;
-    struct delayed_work fence_signal_retry_dwork;
-    struct list_head fence_retry_link;
-    bool fence_signal_retry_armed;
 };
 struct nv_rs_semsurf_fence {
     struct dma_fence base;
@@ -830,7 +715,9 @@ struct nv_rs_semsurf_wait_cb {
     struct dma_fence_cb cb;
     struct list_head node;
     struct list_head pending_link;
+    struct delayed_work signal_work;
     struct list_head signal_work_link;
+    unsigned int signal_runs;
     struct completion handoff_done;
     struct dma_fence *in_fence;
     refcount_t refs;
@@ -943,20 +830,17 @@ static void INIT_DELAYED_WORK(struct delayed_work *dw, work_func_t fn) {
     dw->work.func = fn; dw->work.queued = false; dw->work.owner = dw; dw->pending = false;
 }
 #define DECLARE_DELAYED_WORK(n, fn) struct delayed_work n = { .work = { .func = (fn), .owner = &(n) } }
-/* The driver's shared drainers (#5498): one delayed_work each on the system queue, queued with delay 0. */
+/* The driver's fence release drainer: one delayed_work on the system queue, queued with delay 0. */
 static void nv_rs_fence_release_drain_fn(struct work_struct *work);
-static void nv_rs_semsurf_signal_drain_fn(struct work_struct *work);
-static void nv_rs_semsurf_ctx_retry_fn(struct work_struct *work);
+static void nv_rs_semsurf_wait_cb_work(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_fence_release_dwork, nv_rs_fence_release_drain_fn);
-static DECLARE_DELAYED_WORK(nv_rs_semsurf_signal_dwork, nv_rs_semsurf_signal_drain_fn);
 static spinlock_t nv_rs_fence_release_lock;
 static LIST_HEAD(nv_rs_fence_release_list);
 static spinlock_t nv_rs_signal_work_lock;
 static LIST_HEAD(nv_rs_signal_work_list);
-static LIST_HEAD(nv_rs_signal_retry_ctxs);
 
 static bool mock_is_shared_dwork(const struct delayed_work *dw) {
-    return dw == &nv_rs_fence_release_dwork || dw == &nv_rs_semsurf_signal_dwork;
+    return dw == &nv_rs_fence_release_dwork;
 }
 /* Caller holds the queue lock. */
 static void mock_fifo_remove(struct work_struct *w) {
@@ -970,7 +854,7 @@ static void mock_fifo_remove(struct work_struct *w) {
     }
 }
 /* One pending bit per delayed_work, as in the kernel. Delay 0 puts the work on the FIFO a kworker runs;
- * a timer (delay > 0) only marks it pending. g_queue_dw_fail refuses timers, never the shared drainers. */
+ * a timer (delay > 0) only marks it pending. g_queue_dw_fail refuses timers, never the release drainer. */
 static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long d) {
     (void)wq;
     (void)0;
@@ -1177,8 +1061,6 @@ static void init_semsurf_ctx(struct nv_rs_gem_object *gem, struct nv_rs_kms_sems
     gem->semsurf = ss;
     gem->fence_ctx_id = 1;
     INIT_LIST_HEAD(&gem->fence_signal_list);
-    INIT_DELAYED_WORK(&gem->fence_signal_retry_dwork, nv_rs_semsurf_ctx_retry_fn);
-    INIT_LIST_HEAD(&gem->fence_retry_link);
     assert(nv_rs_gem_open_object(&gem->base, &fp) == 0);
 }
 
@@ -1493,17 +1375,17 @@ int main(void) {
     mock_drain_workers();
     assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
 
-    /* 8. A fired wcb whose shared drainer has not run yet is drained by nv_rs_gem_close_object. */
+    /* 8. A fired wcb whose callback work has not run yet is drained by nv_rs_gem_close_object. */
     init_semsurf_ctx(&gem, &ss);
     init_foreign_fence(&foreign, false);
     assert(nv_rs_ioctl_semsurf_fence_wait(&dev, &wp, &fp) == 0);
     dma_fence_put(&foreign);
     g_signal_calls = 0;
-    dma_fence_signal(&foreign); /* Enqueues wcb on the FIFO and the drainer list; the drainer has not run. */
+    dma_fence_signal(&foreign); /* Enqueues wcb on the FIFO and the worker list; the worker has not run. */
     assert(!list_empty(&gem.fence_signal_list) && !list_empty(&nv_rs_signal_work_list));
-    assert(nv_rs_semsurf_signal_dwork.pending && g_mod_refs == 1);
-    nv_rs_gem_close_object(&gem.base, &fp); /* Close flushes the drainer; closing makes the wcb drop-only. */
-    assert(g_signal_calls == 0 && list_empty(&nv_rs_signal_work_list) && !nv_rs_semsurf_signal_dwork.pending);
+    assert(g_wq_count == 1 && g_mod_refs == 1);
+    nv_rs_gem_close_object(&gem.base, &fp); /* Close flushes the worker; closing makes the wcb drop-only. */
+    assert(g_signal_calls == 0 && list_empty(&nv_rs_signal_work_list) && g_wq_count == 0);
     assert(list_empty(&gem.fence_signal_list) && foreign.refs == 0 && gem.base.refs == 1);
     assert(g_mod_refs == 0 && g_live_allocs == 0);
 
@@ -1688,12 +1570,9 @@ int main(void) {
                 extract_function(source, "static void nv_rs_semsurf_drop_queued("),
                 extract_function(source, "static int nv_rs_semsurf_signal_retry("),
                 extract_function(source, "static void nv_rs_semsurf_queue_signal_wcb("),
-                extract_function(source, "static void nv_rs_semsurf_schedule_ctx_retry_locked("),
-                extract_function(source, "static void nv_rs_semsurf_cancel_ctx_retry_dwork("),
                 extract_function(source, "static void nv_rs_drain_semsurf_signal_work_for_ctx("),
-                extract_function(source, "static int nv_rs_semsurf_drain_pending("),
-                extract_function(source, "static void nv_rs_semsurf_ctx_retry_fn("),
-                extract_function(source, "static void nv_rs_semsurf_signal_drain_fn("),
+                extract_function(source, "static void nv_rs_semsurf_drain_pending("),
+                extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
                 extract_function(source, "static inline struct nv_rs_drm_device *to_nv_drm_dev("),
                 extract_function(source, "static inline bool nv_rs_drm_modeset_ready("),
@@ -1902,9 +1781,6 @@ struct nv_rs_gem_object {
     unsigned int fence_ctx_open_handles;
     u64 fence_ctx_gen;
     bool fence_ctx_closing;
-    struct delayed_work fence_signal_retry_dwork;
-    struct list_head fence_retry_link;
-    bool fence_signal_retry_armed;
 };
 struct nv_rs_semsurf_fence {
     struct dma_fence base;
@@ -1945,7 +1821,9 @@ struct nv_rs_semsurf_wait_cb {
     struct dma_fence_cb cb;
     struct list_head node;
     struct list_head pending_link;
+    struct delayed_work signal_work;
     struct list_head signal_work_link;
+    unsigned int signal_runs;
     struct completion handoff_done;
     struct dma_fence *in_fence;
     refcount_t refs;
@@ -2042,20 +1920,17 @@ static void INIT_DELAYED_WORK(struct delayed_work *dw, work_func_t fn) {
     dw->work.func = fn; dw->work.queued = false; dw->work.owner = dw; dw->pending = false;
 }
 #define DECLARE_DELAYED_WORK(n, fn) struct delayed_work n = { .work = { .func = (fn), .owner = &(n) } }
-/* The driver's shared drainers (#5498): one delayed_work each on the system queue, queued with delay 0. */
+/* The driver's fence release drainer: one delayed_work on the system queue, queued with delay 0. */
 static void nv_rs_fence_release_drain_fn(struct work_struct *work);
-static void nv_rs_semsurf_signal_drain_fn(struct work_struct *work);
-static void nv_rs_semsurf_ctx_retry_fn(struct work_struct *work);
+static void nv_rs_semsurf_wait_cb_work(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_fence_release_dwork, nv_rs_fence_release_drain_fn);
-static DECLARE_DELAYED_WORK(nv_rs_semsurf_signal_dwork, nv_rs_semsurf_signal_drain_fn);
 static spinlock_t nv_rs_fence_release_lock = PTHREAD_MUTEX_INITIALIZER;
 static LIST_HEAD(nv_rs_fence_release_list);
 static spinlock_t nv_rs_signal_work_lock = PTHREAD_MUTEX_INITIALIZER;
 static LIST_HEAD(nv_rs_signal_work_list);
-static LIST_HEAD(nv_rs_signal_retry_ctxs);
 
 static bool mock_is_shared_dwork(const struct delayed_work *dw) {
-    return dw == &nv_rs_fence_release_dwork || dw == &nv_rs_semsurf_signal_dwork;
+    return dw == &nv_rs_fence_release_dwork;
 }
 /* Caller holds the queue lock. */
 static void mock_fifo_remove(struct work_struct *w) {
@@ -2069,7 +1944,7 @@ static void mock_fifo_remove(struct work_struct *w) {
     }
 }
 /* One pending bit per delayed_work, as in the kernel. Delay 0 puts the work on the FIFO a kworker runs;
- * a timer (delay > 0) only marks it pending. g_queue_dw_fail refuses timers, never the shared drainers. */
+ * a timer (delay > 0) only marks it pending. g_queue_dw_fail refuses timers, never the release drainer. */
 static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long d) {
     (void)wq;
     pthread_mutex_lock(&g_wq_lock);
@@ -2283,8 +2158,6 @@ static void init_ctx(struct nv_rs_gem_object *gem, struct nv_rs_kms_semsurf *ss)
     gem->fence_ctx_id = 1;
     spin_lock_init(&gem->fence_signal_lock);
     INIT_LIST_HEAD(&gem->fence_signal_list);
-    INIT_DELAYED_WORK(&gem->fence_signal_retry_dwork, nv_rs_semsurf_ctx_retry_fn);
-    INIT_LIST_HEAD(&gem->fence_retry_link);
     mutex_init(&gem->fence_signal_mutex);
     mutex_init(&gem->fence_ctx_lifecycle_lock);
     assert(nv_rs_gem_open_object(&gem->base, &fp) == 0);

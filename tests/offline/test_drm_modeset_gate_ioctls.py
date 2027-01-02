@@ -122,10 +122,6 @@ struct mutex { int dummy; };
 #define mutex_lock(m) do { (void)(m); } while (0)
 #define mutex_unlock(m) do { (void)(m); } while (0)
 #define atomic_set(a, v) do { *(a) = (v); } while (0)
-struct work_struct { int dummy; };
-struct delayed_work { struct work_struct work; };
-#define INIT_DELAYED_WORK(dw, fn) do { (dw)->work.dummy = 0; (void)(fn); } while (0)
-static void nv_rs_semsurf_ctx_retry_fn(struct work_struct *work) { (void)work; }
 
 enum nv_rs_gem_kind {
     NV_RS_GEM_NVKMS = 0,
@@ -203,9 +199,6 @@ struct nv_rs_gem_object {
     struct list_head vidmem_dmabufs;
     spinlock_t fence_signal_lock;
     struct list_head fence_signal_list;
-    struct delayed_work fence_signal_retry_dwork;
-    struct list_head fence_retry_link;
-    bool fence_signal_retry_armed;
     struct mutex fence_signal_mutex;
     struct mutex fence_ctx_lifecycle_lock;
     atomic_t fence_signal_err;

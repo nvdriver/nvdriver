@@ -1123,10 +1123,6 @@ MOCK_HEADERS: dict[str, str] = {
             u64 last_semsurf_signaled_val;
             bool semsurf_cancel_advances_ret;
             int semsurf_advance_calls;
-            u64 semsurf_fail_index;
-            int semsurf_fail_rc;
-            int semsurf_fail_remaining;
-            int usleep_calls;
 
             /* Head commit recording */
             int commit_head_calls;
@@ -1151,6 +1147,7 @@ MOCK_HEADERS: dict[str, str] = {
             struct work_struct *last_queued_work;
             struct delayed_work *last_delayed_work;
             struct delayed_work *held_dwork; /* its worker is blocked: the pump skips it */
+            void (*on_unmap)(void);
             bool pump_until_done; /* a completion wait runs works only until it is completed */
             bool run_work_inline;
 
@@ -1169,7 +1166,7 @@ MOCK_HEADERS: dict[str, str] = {
         static inline unsigned long usecs_to_jiffies(unsigned int u) { return (u + 999U) / 1000U; }
         static inline bool time_after(unsigned long a, unsigned long b) { return (long)(b - a) < 0; }
         static inline bool time_after_eq(unsigned long a, unsigned long b) { return (long)(a - b) >= 0; }
-        static inline void usleep_range(unsigned long a, unsigned long b) { (void)a; (void)b; M.usleep_calls++; }
+        static inline void usleep_range(unsigned long a, unsigned long b) { (void)a; (void)b; }
         static inline void rcu_barrier(void) {}
         static inline bool capable(int cap) { (void)cap; return true; }
         static inline unsigned long rlimit(unsigned int r) { (void)r; return 64UL << 20; }
@@ -1888,6 +1885,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void unmap_mapping_range(struct address_space *mapping, loff_t holebegin, loff_t holelen, int even_cows) {
         (void)mapping; (void)holebegin; (void)holelen; (void)even_cows;
         M.unmap_range_calls++;
+        if (M.on_unmap)
+            M.on_unmap();
     }
 
     struct pci_dev *pci_dev_get(struct pci_dev *pdev) {
@@ -2650,13 +2649,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)ss; return M.semsurf_cancel_advances_ret;
     }
     int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index, u64 pre, u64 post) {
-        (void)ss; (void)pre;
+        (void)ss; (void)index; (void)pre;
         assert(M.active_spinlocks == 0);
         M.semsurf_advance_calls++;
-        if (M.semsurf_fail_remaining > 0 && index == M.semsurf_fail_index) {
-            M.semsurf_fail_remaining--;
-            return M.semsurf_fail_rc;
-        }
         M.last_semsurf_signaled_val = post;
         return 0;
     }
@@ -4397,137 +4392,6 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_drm_assert_clean();
     }
 
-    static void test_semsurf_retry_isolated_per_context(void)
-    {
-        mock_drm_reset();
-        M.enum_gpu_count = 1;
-        M.enum_gpu_ids[0] = 0x305u;
-        M.run_work_inline = false;
-        assert(mock_drm_module_init() == 0);
-        struct drm_device *dev = M.registered_devs[0];
-        struct drm_driver *drv = M.captured_driver;
-
-        struct file f1 = { .refs = 1 };
-        struct drm_file fp;
-        memset(&fp, 0, sizeof(fp));
-        fp.filp = &f1;
-        assert(drv->open(dev, &fp) == 0);
-
-        struct uapi_semsurf_ctx ctx_a = { .index = 0 };
-        struct uapi_semsurf_ctx ctx_b = { .index = 1 };
-        assert(find_ioctl(drv, 0x14)(dev, &ctx_a, &fp) == 0 && ctx_a.handle > 0);
-        assert(find_ioctl(drv, 0x14)(dev, &ctx_b, &fp) == 0 && ctx_b.handle > 0);
-
-        struct dma_fence *fence_a = kzalloc(sizeof(*fence_a), GFP_KERNEL);
-        struct dma_fence *fence_b = kzalloc(sizeof(*fence_b), GFP_KERNEL);
-        spinlock_t lock_a = { 0 }, lock_b = { 0 };
-        dma_fence_init64(fence_a, NULL, &lock_a, 101, 1);
-        dma_fence_init64(fence_b, NULL, &lock_b, 102, 1);
-        M.sync_fds[21] = fence_a;
-        M.sync_fds[22] = fence_b;
-
-        struct uapi_semsurf_fence_wait wait_a = {
-            .fence_context_handle = ctx_a.handle, .fd = 21,
-            .pre_wait_value = 10, .post_wait_value = 11,
-        };
-        struct uapi_semsurf_fence_wait wait_b = {
-            .fence_context_handle = ctx_b.handle, .fd = 22,
-            .pre_wait_value = 30, .post_wait_value = 31,
-        };
-        assert(find_ioctl(drv, 0x16)(dev, &wait_a, &fp) == 0);
-        assert(find_ioctl(drv, 0x16)(dev, &wait_b, &fp) == 0);
-
-        /* RM stays busy (-EAGAIN) for context A, queue both A and B on the shared drainer. */
-        M.semsurf_fail_index = 0;
-        M.semsurf_fail_rc = -EAGAIN;
-        M.semsurf_fail_remaining = 1000;
-        M.usleep_calls = 0;
-        M.semsurf_advance_calls = 0;
-        assert(dma_fence_signal(fence_a) == 0);
-        assert(dma_fence_signal(fence_b) == 0);
-        mock_pump_zero_delay_dworks();
-
-        /* One try each and zero sleeps: B finished, A backed off onto its own delayed work. */
-        assert(M.usleep_calls == 0 && M.semsurf_advance_calls == 2);
-        assert(M.last_semsurf_signaled_val == 31);
-        assert(mock_pending_dwork_count() == 1);
-        assert(mock_pending_dwork_delay(0) > 0);
-
-        /* Still busy: every run of A's retry work tries once and arms the next one. */
-        for (int i = 0; i < 30; i++) {
-            mock_run_delayed_work(M.last_delayed_work);
-            assert(M.usleep_calls == 0 && M.semsurf_advance_calls == 3 + i);
-            assert(mock_pending_dwork_count() == 1 && mock_pending_dwork_delay(0) > 0);
-        }
-
-        /* The already-signaled fence takes the inline path. Exhaust all 20
-         * attempts on A's FIFO head, leaving the next advance free to succeed. */
-        struct uapi_semsurf_fence_wait later = {
-            .fence_context_handle = ctx_a.handle, .fd = 21,
-            .pre_wait_value = 0, .post_wait_value = 1,
-        };
-        int calls_before = M.semsurf_advance_calls;
-        M.semsurf_fail_remaining = 20;
-        assert(find_ioctl(drv, 0x16)(dev, &later, &fp) == -EAGAIN);
-        assert(M.semsurf_advance_calls == calls_before + 20);
-        assert(M.semsurf_fail_remaining == 0 && M.last_semsurf_signaled_val == 31);
-        assert(mock_pending_dwork_count() == 1 && mock_pending_dwork_delay(0) > 0);
-
-        /* The older advance succeeds before the caller retries the inline wait. */
-        mock_run_delayed_work(M.last_delayed_work);
-        assert(M.last_semsurf_signaled_val == 11);
-        assert(mock_pending_dwork_count() == 0);
-        assert(find_ioctl(drv, 0x16)(dev, &later, &fp) == 0);
-        assert(M.last_semsurf_signaled_val == 1);
-
-        /* Re-arm A's retry work and verify context close cancels it cleanly. */
-        struct dma_fence *fence_a2 = kzalloc(sizeof(*fence_a2), GFP_KERNEL);
-        dma_fence_init64(fence_a2, NULL, &lock_a, 101, 2);
-        M.sync_fds[23] = fence_a2;
-        struct uapi_semsurf_fence_wait wait_a2 = {
-            .fence_context_handle = ctx_a.handle, .fd = 23,
-            .pre_wait_value = 11, .post_wait_value = 12,
-        };
-        assert(find_ioctl(drv, 0x16)(dev, &wait_a2, &fp) == 0);
-        M.semsurf_fail_remaining = 1;
-        assert(dma_fence_signal(fence_a2) == 0);
-        mock_pump_zero_delay_dworks();
-        assert(mock_pending_dwork_count() == 1);
-        close_handle(&fp, ctx_a.handle);
-        assert(mock_pending_dwork_count() == 0);
-
-        /* Re-arm B's retry work and verify module exit drains it cleanly with no leaks. */
-        struct dma_fence *fence_b2 = kzalloc(sizeof(*fence_b2), GFP_KERNEL);
-        dma_fence_init64(fence_b2, NULL, &lock_b, 102, 2);
-        M.sync_fds[24] = fence_b2;
-        struct uapi_semsurf_fence_wait wait_b2 = {
-            .fence_context_handle = ctx_b.handle, .fd = 24,
-            .pre_wait_value = 31, .post_wait_value = 32,
-        };
-        assert(find_ioctl(drv, 0x16)(dev, &wait_b2, &fp) == 0);
-        M.semsurf_fail_index = 1;
-        M.semsurf_fail_remaining = 1;
-        assert(dma_fence_signal(fence_b2) == 0);
-        mock_pump_zero_delay_dworks();
-        assert(mock_pending_dwork_count() == 1);
-
-        M.sync_fds[21] = M.sync_fds[22] = M.sync_fds[23] = M.sync_fds[24] = NULL;
-        dma_fence_put(fence_a);
-        dma_fence_put(fence_b);
-        dma_fence_put(fence_a2);
-        dma_fence_put(fence_b2);
-        /* Keep the device alive across mock exit for the final handle cleanup.
-         * Closing B first would cancel the timer via the context close path. */
-        drm_dev_get(dev);
-        assert(mock_pending_dwork_count() == 1 && mock_pending_dwork_delay(0) > 0);
-        mock_drm_module_exit();
-        assert(mock_pending_dwork_count() == 0);
-        close_handle(&fp, ctx_b.handle);
-        drv->postclose(dev, &fp);
-        drm_dev_put(dev);
-        mock_drm_assert_clean();
-    }
-
     /* A DMA-BUF put deferred by BAR1 revocation (nv_rs_vidmem_put_dmabuf) is still pending when the module
      * unloads: module exit must run it (flush_delayed_work(&nv_rs_vidmem_put_work)) and leave no work behind. */
     static void test_vidmem_deferred_put_drained_on_exit(void)
@@ -4584,9 +4448,18 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_drm_assert_clean();
     }
 
+    static struct nv_rs_kms_memory *nested_revoke;
+    static void revoke_during_unmap(void)
+    {
+        M.on_unmap = NULL;
+        int before = M.unmap_range_calls;
+        zap_mem_bar1_revokers(nested_revoke);
+        assert(M.unmap_range_calls > before);
+    }
+
     /* The put of a zapped object can be its last and then wait for a GPU removal. It runs on its own work: while
      * that one is blocked, the bounded BAR1 revoke of another object still completes. Module exit runs the puts. */
-    static void test_gem_zap_put_does_not_block_revoke(void)
+    static void test_gem_zap_put_does_not_block_revoke(bool nested)
     {
         mock_drm_reset();
         M.enum_gpu_count = 1;
@@ -4615,7 +4488,12 @@ TEST_HARNESS_C = textwrap.dedent(
         int pending_before = mock_pending_dwork_count();
         int frees_before = M.free_mem_calls;
         M.pump_until_done = true;
+        if (nested) {
+            nested_revoke = mem_b;
+            M.on_unmap = revoke_during_unmap;
+        }
         zap_mem_bar1_revokers(mem_a);
+        assert(!M.on_unmap);
         assert(mock_pending_dwork_count() == pending_before + 1);
         M.held_dwork = M.last_delayed_work;
 
@@ -4625,8 +4503,9 @@ TEST_HARNESS_C = textwrap.dedent(
 
         /* B's bounded revoke completes (zap_mem_bar1_revokers asserts its result) without A's put. */
         int zaps_before = M.unmap_range_calls;
-        zap_mem_bar1_revokers(mem_b);
-        assert(M.unmap_range_calls > zaps_before);
+        if (!nested)
+            zap_mem_bar1_revokers(mem_b);
+        assert(nested || M.unmap_range_calls > zaps_before);
         assert(M.free_mem_calls == frees_before);
         assert(mock_pending_dwork_count() == pending_before + 1);
         close_handle(&fp, ap_b.handle);
@@ -4664,12 +4543,12 @@ TEST_HARNESS_C = textwrap.dedent(
             test_dpp_partner_connectors();
         else if (strcmp(name, "flush_targets_only") == 0)
             test_flush_targets_only_requested_work();
-        else if (strcmp(name, "semsurf_retry_isolated") == 0)
-            test_semsurf_retry_isolated_per_context();
         else if (strcmp(name, "vidmem_put_exit") == 0)
             test_vidmem_deferred_put_drained_on_exit();
         else if (strcmp(name, "zap_put_isolated") == 0)
-            test_gem_zap_put_does_not_block_revoke();
+            test_gem_zap_put_does_not_block_revoke(false);
+        else if (strcmp(name, "zap_unmap_isolated") == 0)
+            test_gem_zap_put_does_not_block_revoke(true);
         else {
             fprintf(stderr, "unknown test case: %s\n", name);
             return 2;
@@ -4767,14 +4646,14 @@ class DrmHostTests(unittest.TestCase):
     def test_flush_targets_only_requested_work(self) -> None:
         self._run_case("flush_targets_only")
 
-    def test_semsurf_retry_isolated_per_context(self) -> None:
-        self._run_case("semsurf_retry_isolated")
-
     def test_vidmem_deferred_put_drained_on_exit(self) -> None:
         self._run_case("vidmem_put_exit")
 
     def test_gem_zap_put_does_not_block_revoke(self) -> None:
         self._run_case("zap_put_isolated")
+
+    def test_gem_zap_does_not_block_another_revoke(self) -> None:
+        self._run_case("zap_unmap_isolated")
 
 
 if __name__ == "__main__":
