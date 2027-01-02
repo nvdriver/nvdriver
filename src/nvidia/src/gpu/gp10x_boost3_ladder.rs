@@ -685,10 +685,11 @@ impl Boost3Ladder {
         let mut len = 0usize;
 
         // Pass 1: Sub-rated points below `rated_peak` for power-limit / thermal-target step-down.
-        // Verify that every VF row at or below `rated_peak.clocks.gpc_khz` fits within
-        // `rated_peak.rail.target_uv`; if any such row exceeds `rated_peak.rail.target_uv`, the
-        // rated anchor is inconsistent with the monotonic voltage envelope and we fail closed
-        // leaving the ladder empty.
+        // Every strictly sub-rated VF row (`raw_gpc_khz < rated_peak.clocks.gpc_khz`) must fit
+        // within `rated_peak.rail.target_uv`. Rows at or above `rated_peak.clocks.gpc_khz`
+        // establish `rated_covered` while their voltage stays within `rated_peak.rail.target_uv`;
+        // subsequent higher-voltage rows (including equal-frequency FLL plateaus at rated) stop
+        // sub-rated admission without invalidating an already-covered rated anchor.
         let mut sub_running_max_uv = min_uv;
         let mut saw_above_rated_over_volt = false;
         let mut rated_covered = false;
@@ -703,14 +704,11 @@ impl Boost3Ladder {
                 let rounded_gpc_mhz = gpc_scale.round_down(pt.frequency_mhz);
                 let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
                 let pt_vid_uv = regulator.round_up_uv(pt.voltage_uv);
-                if raw_gpc_khz <= rated_peak.clocks.gpc_khz {
+                if raw_gpc_khz < rated_peak.clocks.gpc_khz {
                     let vid_uv = pt_vid_uv?;
                     sub_running_max_uv = sub_running_max_uv.max(vid_uv);
                     if sub_running_max_uv > rated_peak.rail.target_uv {
                         return Err(NvStatus::INVALID_ARGUMENT);
-                    }
-                    if gpc_khz >= rated_peak.clocks.gpc_khz {
-                        rated_covered = true;
                     }
                 } else {
                     match pt_vid_uv {
@@ -720,9 +718,9 @@ impl Boost3Ladder {
                             }
                         }
                         _ => {
-                            // Strictly above-rated frequency requiring more voltage than rated
-                            // (or above regulator ceiling): stop admitting further sub-rated
-                            // points while continuing to validate remaining VF rows.
+                            // At-or-above-rated row requiring more voltage than rated (or above
+                            // regulator ceiling): stop admitting further sub-rated points while
+                            // preserving prior plateau coverage and continuing VF validation.
                             saw_above_rated_over_volt = true;
                         }
                     }
@@ -1632,20 +1630,26 @@ mod tests {
         );
         assert!(ladder.is_empty());
 
-        // (b) Rated 2607 MHz GPC with high on-grid XBAR 3670 MHz (> following boost row's XBAR).
-        let _ = ladder
+        // (b) Rated 3164 MHz GPC with on-grid XBAR 3164 MHz (<= GPC so upfront domain check
+        // passes, but > the first generated boost step's XBAR ~3113 MHz so Pass 2 catches the
+        // slave-clock regression).
+        let ok_count = ladder
             .populate_from_curve(
                 &rom,
                 &fll_group,
                 &status,
                 &test_regulator(),
-                rated,
+                rated_3164,
                 0,
                 950_000,
             )
             .unwrap();
-        let mut high_xbar_rated = rated;
-        high_xbar_rated.clocks.xbar_khz = 3_670_000; // 145 * 405 / 16 = 3670 MHz (on-grid, <= P0 max 3695)
+        let first_boost = ladder.get(ladder.rated_idx() + 1).unwrap();
+        assert!(ok_count > ladder.rated_idx() + 1);
+        let mut high_xbar_rated = rated_3164;
+        high_xbar_rated.clocks.xbar_khz = rated_3164.clocks.gpc_khz; // 3164 MHz: <= GPC, on-grid
+        assert!(high_xbar_rated.clocks.xbar_khz <= high_xbar_rated.clocks.gpc_khz);
+        assert!(first_boost.clocks.xbar_khz < high_xbar_rated.clocks.xbar_khz);
         assert_eq!(
             ladder.populate_from_curve(
                 &rom,
@@ -1653,6 +1657,45 @@ mod tests {
                 &status,
                 &test_regulator(),
                 high_xbar_rated,
+                0,
+                950_000,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
+        // Equal-frequency voltage-indexed FLL plateau at the rated frequency: row 39 covers
+        // 3164 MHz at 840 mV (quantized 843.75 mV) while row 40 stays at 3164 MHz / 850 mV.
+        // Pass 1 must preserve the valid plateau coverage rather than rejecting on row 40.
+        let mut plateau_status = status.clone();
+        let row40_off = 0x110 + 40 * 0xa0;
+        plateau_status[row40_off + 12..row40_off + 14].copy_from_slice(&3164u16.to_le_bytes());
+        plateau_status[row40_off + 16..row40_off + 20].copy_from_slice(&850_000u32.to_le_bytes());
+        let plateau_count = ladder
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &plateau_status,
+                &test_regulator(),
+                rated_3164,
+                0,
+                950_000,
+            )
+            .unwrap();
+        assert!(plateau_count > 1);
+        assert_eq!(ladder.rated_point(), Some(rated_3164));
+
+        // Conversely, if row 39 itself also requires 850 mV (> rated 843.75 mV), no row covers
+        // rated_3164 at or below rated voltage and populate_from_curve must still fail closed.
+        let row39_off = 0x110 + 39 * 0xa0;
+        plateau_status[row39_off + 16..row39_off + 20].copy_from_slice(&850_000u32.to_le_bytes());
+        assert_eq!(
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &plateau_status,
+                &test_regulator(),
+                rated_3164,
                 0,
                 950_000,
             ),
