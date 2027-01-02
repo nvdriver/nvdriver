@@ -551,7 +551,13 @@ pub unsafe extern "C" fn nv_rs_kepler_display_enable(
             return -19;
         };
         let display = &mut *ptr::addr_of_mut!(KEPLER_DISPLAY);
-        if display.lit().is_some() || display.teardown_pending() {
+        if display.teardown_pending() {
+            let _ = kepler_disable(display, lease, rom);
+            if display.teardown_pending() {
+                return -16;
+            }
+        }
+        if display.lit().is_some() {
             return -16;
         }
         let mut io = KeplerBar0Io { lease };
