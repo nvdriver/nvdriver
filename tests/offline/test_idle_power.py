@@ -178,6 +178,7 @@ u32 nv_rs_ga10x_idle_blockers(u32 id, u64 limit)
     return blockers | (limit && used <= limit ? 0 : NV_RS_IDLE_BLOCK_VRAM);
 }
 static bool lost;
+bool nv_rs_ga10x_can_sleep(u32 id) { return id == 7; }
 bool nv_rs_ga10x_asleep(u32 id) { return id == 7 && asleep; }
 bool nv_rs_ga10x_not_back(u32 id) { return id == 7 && (asleep || lost); }
 void nv_rs_ga10x_sleep_reserve(u32 id, bool r) { }
@@ -258,15 +259,10 @@ int main(void)
     assert(nv_rs_idle_status(7, &status) && status.blockers == NV_RS_IDLE_BLOCK_UNSUPPORTED); /* until it is known */
 
     /* the second unused look puts it to sleep, and a call wakes it */
-    /* until a look knows that it can sleep, a mapping gets its pages at once, and its reference stops an attempt */
-    assert(nv_rs_idle_map_begin(8, &taken) && !taken);
-    assert(nv_rs_idle_map_begin(7, &taken) && taken == 1 && gpu.dev.usage == 3);
-    look(4);
-    assert(nv_rs_idle_status(7, &status) && status.blockers == NV_RS_IDLE_BLOCK_PM_HELD);
-    nv_rs_idle_put_all(taken);
+    /* only a GPU that can sleep and is armed maps by fault, from the start */
+    assert(nv_rs_idle_maps_by_fault(7) && !nv_rs_idle_maps_by_fault(8));
     look(1);
     awake_with(2);
-    assert(!nv_rs_idle_map_begin(7, &taken) && !taken);
     while_settling = settling_locked;
     look(1);
     while_settling = NULL;
@@ -456,6 +452,13 @@ int main(void)
     nv_rs_pci_pm_lendable_add(&pci);
     look(3);
     asleep_now();
+    /* the restart worker leaves it alone, until its state is lost */
+    nv_rs_idle_restart_lock();
+    assert(!nv_rs_idle_restart_wanted(&gpu) && nv_rs_idle_restart_wanted(&other_gpu));
+    nv_rs_idle_restart_due(&gpu);
+    assert(nv_rs_idle_restart_wanted(&gpu));
+    g->restarting = false;
+    nv_rs_idle_restart_unlock();
     no_power = true;
     nv_rs_idle_system_sleep(true);
     assert(gpu.dev.suspended && gpu.dev.usage == 0 && !g->look.work.queued);
@@ -480,6 +483,7 @@ int main(void)
     assert(!other_gpu.dev.suspended && other_gpu.dev.usage == 1 && !other_pci.pm_lent);
     assert(nv_rs_idle_enter(&taken) == 0 && taken == 3);
     nv_rs_idle_put_all(taken);
+    assert(!nv_rs_idle_maps_by_fault(8)); /* armed, but it cannot sleep */
     /* one of two fails: the call is refused and the other one's reference given back; a release goes on with it */
     other_error = -EIO;
     assert(nv_rs_idle_enter(&taken) == -EIO && !taken && gpu.dev.usage == 1);

@@ -39,7 +39,7 @@ int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_
 void nv_rs_idle_disarm(struct pci_dev *pdev);
 bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out); /* false: not armed */
 bool nv_rs_idle_armed(u32 gpu_id);
-bool nv_rs_idle_map_begin(u32 gpu_id, u32 *taken); /* false: no page before the first fault; put `taken` after the mmap() */
+bool nv_rs_idle_maps_by_fault(u32 gpu_id); /* a new mapping gets no page before its first fault */
 
 /* Wakes every armed GPU and keeps it awake until the put, because a call may reach any of them. Returns what to pass to
  * the put. May sleep; no lock of the driver may be held. */
@@ -80,7 +80,7 @@ static inline int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
 static inline void nv_rs_idle_disarm(struct pci_dev *pdev) { (void)pdev; }
 static inline bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out) { (void)gpu_id; (void)out; return false; }
 static inline bool nv_rs_idle_armed(u32 gpu_id) { (void)gpu_id; return false; }
-static inline bool nv_rs_idle_map_begin(u32 gpu_id, u32 *taken) { (void)gpu_id; *taken = 0; return true; }
+static inline bool nv_rs_idle_maps_by_fault(u32 gpu_id) { (void)gpu_id; return false; }
 static inline u32 nv_rs_idle_get_all(void) { return 0; }
 static inline int nv_rs_idle_enter(u32 *taken) { *taken = 0; return 0; }
 static inline int nv_rs_idle_enter_gpu(u32 gpu_id, u32 *taken) { (void)gpu_id; *taken = 0; return 0; }

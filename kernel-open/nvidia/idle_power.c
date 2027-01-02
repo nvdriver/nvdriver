@@ -36,6 +36,7 @@ MODULE_PARM_DESC(rtd3_idle_vram_mb, "rtd3_idle=1: a GPU whose programs use more 
 extern u32 nv_rs_ga10x_idle_blockers(u32 gpu_id, u64 vram_limit);
 extern bool nv_rs_ga10x_asleep(u32 gpu_id);
 extern bool nv_rs_ga10x_not_back(u32 gpu_id);
+extern bool nv_rs_ga10x_can_sleep(u32 gpu_id);
 extern void nv_rs_ga10x_sleep_reserve(u32 gpu_id, bool reserve);
 extern bool nv_rs_ga10x_sleep_quiesce(u32 gpu_id);
 extern bool nv_rs_ga10x_sleep_end(u32 gpu_id);
@@ -539,34 +540,11 @@ bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out)
     return armed;
 }
 
-/* For mmap(), under the mmap lock, so this neither sleeps nor wakes the GPU. A pause does not find a mapping before its
- * mmap() has returned, so on a GPU that may sleep the pages come with the faults. Else the reference keeps an attempt from
- * starting, or ends one that runs, until the mapping is there. */
-bool nv_rs_idle_map_begin(u32 gpu_id, u32 *taken)
+/* A pause does not find a mapping before the kernel has linked it, which is after its mmap() has returned. So on a GPU that
+ * can sleep, no page comes before the first fault, which looks for a pause. For mmap(): does not sleep. */
+bool nv_rs_idle_maps_by_fault(u32 gpu_id)
 {
-    unsigned long flags;
-    unsigned int i;
-    bool now = true;
-
-    *taken = 0;
-    if (!atomic_read(&nv_rs_idle_count))
-        return true;
-    spin_lock_irqsave(&nv_rs_idle_lock, flags);
-    for (i = 0; i < NV_RS_IDLE_GPUS; i++) {
-        struct nv_rs_idle_gpu *g = &nv_rs_idle_gpus[i];
-
-        if (!g->pdev || g->stopping || g->gpu_id != gpu_id)
-            continue;
-        now = (READ_ONCE(g->blockers) & NV_RS_IDLE_BLOCK_UNSUPPORTED) &&
-              nv_rs_pci_dev_power_get_if_active(g->pdev) > 0;
-        if (now) {
-            atomic64_inc_return(&g->takes);
-            atomic_inc(&g->users);
-            *taken = 1u << i;
-        }
-    }
-    spin_unlock_irqrestore(&nv_rs_idle_lock, flags);
-    return now;
+    return nv_rs_idle_armed(gpu_id) && nv_rs_ga10x_can_sleep(gpu_id);
 }
 
 bool nv_rs_idle_armed(u32 gpu_id)

@@ -368,6 +368,8 @@ struct Slot {
     rusd_session: AtomicU32,
     /// See [`vid_pte_clears`].
     vid_pte_clears: AtomicU64,
+    /// Its GSP-RM can save its state. Fixed from the boot on, and read without a lock.
+    can_sleep: AtomicBool,
     /// Active lockless IRQ/modeset readers accessing `Events` via `with_active_events_irq`.
     irq_readers: AtomicU32,
     /// Active out-of-lock KCB/modeset dispatch and deferred join pins keeping `Slot::gpu` alive.
@@ -387,6 +389,7 @@ const EMPTY: Slot = Slot {
     pending_hbm_baseline: AtomicU32::new(0),
     rusd_session: AtomicU32::new(0),
     vid_pte_clears: AtomicU64::new(0),
+    can_sleep: AtomicBool::new(false),
     irq_readers: AtomicU32::new(0),
     dispatch_refs: AtomicU32::new(0),
 };
@@ -1084,6 +1087,9 @@ impl Slot {
         self.dsn.store(dsn, Ordering::Relaxed);
         self.ev.store(ev, Ordering::Relaxed);
         self.gpu.store(gpu, Ordering::Relaxed);
+        // SAFETY: the caller's GPU, which nothing else refers to before the slot is published. Its GSP lives as long.
+        let can_sleep = unsafe { (*gpu).gsp.as_ref() }.is_some_and(|gsp| gsp.sleep_supported());
+        self.can_sleep.store(can_sleep, Ordering::Relaxed);
         unsafe {
             nv_rs_pci_store_u32_release_for_gen(pci, self.state.as_ptr(), ACTIVE, generation) == 0
         }
@@ -7551,6 +7557,17 @@ pub extern "C" fn nv_rs_ga10x_asleep(gpu_id: u32) -> bool {
     SLOTS
         .iter()
         .any(|s| s.state.load(Ordering::Acquire) == SLEEPING && s.gpu_id.load(Ordering::Relaxed) == gpu_id)
+}
+
+/// Whether the GSP-RM that runs on `gpu_id` can save its state. Unlike [`nv_rs_ga10x_sleep_supported`] this needs no lock
+/// and does not change until the next boot.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_can_sleep(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|s| {
+        matches!(s.state.load(Ordering::Acquire), ACTIVE | SLEEPING)
+            && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+            && s.can_sleep.load(Ordering::Relaxed)
+    })
 }
 
 /// Whether `gpu_id` is not back from a sleep: it still sleeps, or its restore failed and it waits for the restart that
