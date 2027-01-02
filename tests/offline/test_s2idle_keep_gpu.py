@@ -155,6 +155,7 @@ static int nv_rs_pm_do_suspend(struct device *d, u32 action) {
 /* lets gp100_cold_post start a card again: only when the PM core resumes it, and before the resume */
 static int slept;
 static void nv_rs_gpu_pm_system_slept(void *g) { assert(g == &owner && gate_closed && !resumes); ++slept; }
+static void nv_rs_rmapi_pm_complete_peer_restart(u32 id) { assert(id == 0x100); }
 static int nv_rs_pm_do_resume(struct device *d) { (void)d; assert(gate_closed); if (suspended) ++resumes; suspended = false; return 0; }
 """
 MAIN = r"""

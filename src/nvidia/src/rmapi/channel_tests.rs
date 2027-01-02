@@ -137,6 +137,18 @@ pub(super) struct RecordingEngine {
     pub irq: Option<u32>,
     /// The peer ids the next P2P link gets on its two GPUs; `None` refuses it.
     pub peer_ids: Option<(u8, u8)>,
+    /// Optional error returned by `p2p_mailbox_setup` to simulate hardware setup failure.
+    pub p2p_setup_error: Option<NvStatus>,
+    /// When `true`, `p2p_mailbox_setup` returns `P2pSetupOutcome::DirectBar1(slot_gen)`.
+    pub p2p_direct_bar1: bool,
+    /// Slot generation returned with `P2pSetupOutcome::DirectBar1`.
+    pub p2p_direct_bar1_gen: u64,
+    /// Slot generation returned with `P2pSetupOutcome::Hardware`.
+    pub p2p_hw_slot_gen: u64,
+    /// Number of `p2p_mailbox_teardown` calls observed.
+    pub p2p_teardowns: usize,
+    /// Last `(gpu_a, gpu_b, expected_gen)` passed to `p2p_mailbox_teardown_gen`.
+    pub p2p_teardown_gen: Option<(u32, u32, u64)>,
     /// The P2P link: (local GPU, remote GPU, peer id) of each side.
     pub p2p_link: Option<[(u32, u32, u8); 2]>,
     /// `channel::restarts()` when a channel was last switched on.
@@ -205,6 +217,12 @@ impl Default for RecordingEngine {
             bar0_reads: Vec::new(),
             irq: None,
             peer_ids: None,
+            p2p_setup_error: None,
+            p2p_direct_bar1: false,
+            p2p_direct_bar1_gen: 0,
+            p2p_hw_slot_gen: 0,
+            p2p_teardowns: 0,
+            p2p_teardown_gen: None,
             p2p_link: None,
             restarts: 0,
             pascal_runtime_ramfc: false,
@@ -300,13 +318,38 @@ impl Engine for RecordingEngine {
         gpu_b: u32,
         _: u64,
         _: u64,
-    ) -> Option<(u8, u8)> {
-        let (a, b) = self.peer_ids?;
+    ) -> Result<super::channel::P2pSetupOutcome, NvStatus> {
+        if let Some(st) = self.p2p_setup_error {
+            return Err(st);
+        }
+        if self.p2p_direct_bar1 {
+            let slot_gen = if self.p2p_direct_bar1_gen != 0 {
+                self.p2p_direct_bar1_gen
+            } else {
+                1
+            };
+            return Ok(super::channel::P2pSetupOutcome::DirectBar1(slot_gen));
+        }
+        let Some((a, b)) = self.peer_ids else {
+            return Ok(super::channel::P2pSetupOutcome::Offline);
+        };
         self.p2p_link = Some([(gpu_a, gpu_b, a), (gpu_b, gpu_a, b)]);
-        Some((a, b))
+        Ok(super::channel::P2pSetupOutcome::Hardware(
+            a,
+            b,
+            self.p2p_hw_slot_gen,
+        ))
     }
     fn p2p_mailbox_teardown(&mut self, _: u32, _: u32) {
+        self.p2p_teardowns += 1;
         self.p2p_link = None;
+    }
+    fn p2p_mailbox_teardown_gen(&mut self, gpu_a: u32, gpu_b: u32, expected_gen: u64) {
+        self.p2p_teardown_gen = Some((gpu_a, gpu_b, expected_gen));
+        if expected_gen != 0 {
+            self.p2p_teardowns += 1;
+            self.p2p_link = None;
+        }
     }
     fn p2p_peer_id(&self, local: u32, remote: u32) -> Option<u8> {
         self.p2p_link?

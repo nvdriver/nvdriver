@@ -71,7 +71,8 @@ def _extract_worker() -> str:
             (
                 "static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,\n"
                 "                                               unsigned int timeout_ms, bool wait_forever,\n"
-                "                                               unsigned long deadline, bool *out_retired)\n{\n"
+                "                                               unsigned long deadline, bool *out_retired,\n"
+                "                                               bool *out_stop_posted)\n{\n"
             ),
             "static bool nv_rs_gpu_owner_runtime_stop_impl(",
             "static bool nv_rs_runtime_stop_pending(",

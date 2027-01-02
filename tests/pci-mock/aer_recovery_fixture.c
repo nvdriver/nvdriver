@@ -96,7 +96,17 @@ static bool lease_available = true;
 #define nv_rs_rmapi_runtime_retirement_pending(gpu_id, check) ((void)(gpu_id), (void)(check), false)
 #define nv_rs_pci_is_aer_mmio_blocked(lease) ((void)(lease), false)
 #define nv_rs_pci_set_aer_mmio_blocked(lease, blocked) ((void)(lease), (void)(blocked))
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#endif
 #define nv_rs_rmapi_aer_finish_retirement(lease, gpu_id, timeout) ((void)(lease), (void)(gpu_id), (void)(timeout), true)
+#define nv_rs_rmapi_inbound_direct_bar1_peers(gpu_id, out_ids, cap, count) \
+    ((void)(gpu_id), (void)(out_ids), (void)(cap), *(count) = 0, true)
+#define nv_rs_rmapi_aer_quiesce_direct_bar1_peers(gpu_id, deadline, stopped, count, cap) \
+    ((void)(gpu_id), (void)(deadline), (void)(stopped), (void)(cap), *(count) = 0, true)
+#define nv_rs_rmapi_aer_restart_direct_bar1_peers(stopped, count) ((void)(stopped), (void)(count))
+#define nv_rs_rmapi_aer_peer_restart_kick(gpu_id) ((void)(gpu_id))
+#define nv_rs_rmapi_aer_peer_restart_cancel(gpu_id) ((void)(gpu_id))
 #define nv_rs_pci_close_access(lease) ((void)(lease))
 #define nv_rs_pci_aer_quiesce_until(lease, hard, deadline) ((void)(lease), (void)(hard), (void)(deadline), true)
 #define nv_rs_pci_clear_suspend_dma_revoked(lease) ((void)(lease), false)

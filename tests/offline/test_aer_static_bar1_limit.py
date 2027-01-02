@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def extract_function(rel_path: str, qualifiers: str, name: str) -> str:
     source = (ROOT / rel_path).read_text()
-    pattern = rf"(?m)^{re.escape(qualifiers)} {re.escape(name)}\([\s\S]*?\n\}}"
+    # The parameter list may not contain `;` or `{`, so a forward declaration of the same function
+    # (rmapi_node.c declares some of them ahead of the AER peer-recovery worker) is skipped.
+    pattern = rf"(?m)^{re.escape(qualifiers)} {re.escape(name)}\([^;{{]*\)\s*\{{[\s\S]*?\n\}}"
     match = re.search(pattern, source)
     if not match:
         raise AssertionError(f"could not find `{qualifiers} {name}` in {rel_path}")
@@ -175,7 +177,7 @@ int main(void)
     assert(limit == 0);
 
     assert(nv_rs_rmapi_runtime_userd_ready_until(gpu_id, true, false, 0,
-                                                 false, 0, false, 0, NULL) == 0);
+                                                 false, 0, false, 0, false, 0, NULL) == 0);
     limit = 0;
     assert(nv_rs_rmapi_pdev_bar1_static_limit(&pdev, &limit));
     assert(limit == static_end);
@@ -195,7 +197,7 @@ int main(void)
     assert(nv_rs_rmapi_gpu_nodes[0].dyn_bar1_static_end == 0);
     assert(revoke_dyn_calls == 1);
     assert(nv_rs_rmapi_runtime_userd_ready_until(gpu_id, true, false, 0,
-                                                 false, 0, false, 0, NULL) == 0);
+                                                 false, 0, false, 0, false, 0, NULL) == 0);
     limit = 0xdeadULL;
     assert(nv_rs_rmapi_pdev_bar1_static_limit(&pdev, &limit));
     assert(limit == 0);
@@ -207,7 +209,11 @@ int main(void)
 class AerStaticBar1LimitTests(unittest.TestCase):
     def test_static_limit_preserved_on_pm_commit_and_zeroed_on_runtime_commit(self) -> None:
         src_text = "\n".join((
-            FIXTURE,
+            FIXTURE.replace(
+                "    u32 gpu_id;\n    struct pci_dev *pdev;",
+                "    u32 gpu_id;\n    unsigned int generation;\n    struct pci_dev *pdev;",
+                1,
+            ),
             extract_function("kernel-open/nvidia/rmapi_node.c", "bool", "nv_rs_rmapi_pdev_bar1_static_limit"),
             extract_function("kernel-open/nvidia/rmapi_node.c", "static bool", "nv_rs_mutex_lock_pair"),
             extract_function("kernel-open/nvidia/rmapi_node.c", "static int", "nv_rs_rmapi_commit_bar1_with_op_until"),

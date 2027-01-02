@@ -196,7 +196,8 @@ static bool nv_rs_gpu_owner_pm_lost_verified(struct nv_rs_gpu_owner *owner, u32 
 }
 static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
                                                unsigned int timeout_ms, bool wait_forever,
-                                               unsigned long deadline, bool *out_retired)
+                                               unsigned long deadline, bool *out_retired,
+                                               bool *out_stop_posted)
 {
     (void)owner;
     (void)timeout_ms;
@@ -204,6 +205,8 @@ static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
     (void)deadline;
     if (out_retired)
         *out_retired = true;
+    if (out_stop_posted)
+        *out_stop_posted = false;
     return 0;
 }
 static u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id)
@@ -641,6 +644,8 @@ static void nv_rs_dmabuf_restore_aer_pdev(struct pci_dev *p) { (void)p; restore_
 static void nv_rs_rmapi_block_pm_bar1_admission(u32 id) { (void)id; }
 static bool nv_rs_rmapi_runtime_retirement_pending(u32 id, bool allow_defer) { (void)id; (void)allow_defer; return retirement_pending; }
 static void nv_rs_rmapi_schedule_revoke_lost(u32 id) { (void)id; revoke_lost_calls++; }
+static void nv_rs_rmapi_aer_peer_restart_kick(u32 id) { (void)id; }
+static void nv_rs_rmapi_aer_peer_restart_cancel(u32 id) { (void)id; }
 static unsigned long bar1_deadline;
 static int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 id, bool lost, unsigned long d)
 { (void)id; (void)lost; bar1_deadline = d; return 0; }

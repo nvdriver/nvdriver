@@ -250,6 +250,7 @@ extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern int nv_rs_rmapi_set_v100_cilp(void *node, u32 enabled);
 extern int nv_rs_rmapi_set_v100_bar1_p2p(void *node, u32 enabled);
+extern int nv_rs_rmapi_set_sli_over_pcie(void *node, bool enable);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
@@ -1703,6 +1704,15 @@ static unsigned int nv_rs_v100_bar1_p2p;
 module_param_named(v100_bar1_p2p, nv_rs_v100_bar1_p2p, uint, 0444);
 MODULE_PARM_DESC(v100_bar1_p2p,
                  "Opt-in GV100 PCIe P2P through the peer's BAR1 window instead of the P2P mailbox (default 0 = stock mailbox; 1 = BAR1)");
+
+/*
+ * Opt-in bridgeless PCIe-SLI peer topology (0x219 GET_VIDEO_LINKS + direct
+ * BAR1 PCIe P2P via dma_map_resource across identical GPUs, default 0).
+ */
+static bool sli_over_pcie = false;
+module_param(sli_over_pcie, bool, 0444);
+MODULE_PARM_DESC(sli_over_pcie,
+                 "Opt-in bridgeless PCIe-SLI RMAPI peer topology (0x219 GET_VIDEO_LINKS + direct BAR1 PCIe P2P across identical GPUs, default 0)");
 
 /*
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:
@@ -12206,6 +12216,549 @@ int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned 
                                                true, deadline, NULL);
 }
 
+static void nv_rs_rmapi_start_done(struct nv_rs_rmapi_gpu_node *node);
+static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_resume,
+                                                 bool has_deadline, unsigned long deadline,
+                                                 bool check_pm_gen, u64 expected_pm_gen,
+                                                 bool check_runtime_seq, u64 expected_runtime_seq,
+                                                 bool check_node_gen, unsigned int expected_node_gen,
+                                                 bool *out_matched);
+static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadline,
+                                                     unsigned long deadline,
+                                                     bool check_pm_gen, u64 expected_pm_gen,
+                                                     bool check_runtime_seq,
+                                                     u64 expected_runtime_seq,
+                                                     bool check_node_gen,
+                                                     unsigned int expected_node_gen);
+
+extern int nv_rs_gpu_pm_verify_alive(void *storage);
+extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
+extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
+extern bool nv_rs_rmapi_inbound_direct_bar1_peers(u32 target_gpu_id, u32 *out_gpu_ids,
+                                                  u32 cap, u32 *out_count);
+extern bool nv_rs_rmapi_aer_retire_inactive_peer(u32 target_gpu_id, u32 peer_gpu_id,
+                                                 unsigned int timeout_ms, bool peer_post_reset);
+
+struct nv_rs_aer_peer_recovery_slot {
+    bool pending_restart;
+    /* Set before a peer quiesce stops this GPU's runtime and kept until a restart finished, also across a system
+     * sleep. `stop_seq` tells a later stop from the one that a restart belongs to. */
+    bool restart_owed;
+    u16 stop_seq;
+    unsigned int stops_in_progress;
+    u32 gpu_id;
+    unsigned int generation;
+    unsigned int retries;
+    u64 rollback_quiesce_seq;
+};
+
+static struct nv_rs_aer_peer_recovery_slot nv_rs_aer_peer_recovery[NV_RS_RMAPI_MAX_GPUS];
+static bool nv_rs_aer_peer_recovery_stopping;
+static void nv_rs_aer_peer_restart_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_aer_peer_restart_work, nv_rs_aer_peer_restart_work_fn);
+
+static void nv_rs_aer_queue_quiesce_rollback(u32 peer_gpu_id, u64 quiesce_seq)
+{
+    unsigned long flags;
+    int slot;
+
+    if (!peer_gpu_id || !quiesce_seq)
+        return;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (!READ_ONCE(nv_rs_aer_peer_recovery_stopping)) {
+        for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+            struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[slot];
+
+            if (node->live && node->gpu_id == peer_gpu_id) {
+                nv_rs_aer_peer_recovery[slot].gpu_id = peer_gpu_id;
+                nv_rs_aer_peer_recovery[slot].generation = node->generation;
+                nv_rs_aer_peer_recovery[slot].rollback_quiesce_seq = quiesce_seq;
+                queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_aer_peer_restart_work, 0);
+                break;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+static void nv_rs_aer_advance_stop_seq(struct nv_rs_aer_peer_recovery_slot *rec)
+{
+    if (++rec->stop_seq == 0)
+        rec->stop_seq = 1;
+}
+
+/* Returns the stop's sequence when the restart was not owed before, otherwise 0. The caller holds the node's
+ * runtime_start_users reference. */
+static u16 nv_rs_aer_note_restart_owed(int slot, u32 peer_gpu_id)
+{
+    struct nv_rs_aer_peer_recovery_slot *rec = &nv_rs_aer_peer_recovery[slot];
+    struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[slot];
+    unsigned long flags;
+    u16 seq = 0;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (node->live && node->gpu_id == peer_gpu_id) {
+        bool owed = rec->restart_owed && rec->generation == node->generation;
+
+        rec->gpu_id = peer_gpu_id;
+        rec->generation = node->generation;
+        rec->restart_owed = true;
+        rec->stops_in_progress++;
+        nv_rs_aer_advance_stop_seq(rec);
+        if (!owed)
+            seq = rec->stop_seq;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    /* The peer's own suspend callback may run in parallel: whoever sees the runtime stopped must see this record. */
+    smp_mb();
+    return seq;
+}
+
+/* Keep restart ownership across the entire bounded stop, including the
+ * interval before runtime_lock is acquired. Invalidate snapshots taken
+ * during preparation once the stop has actually been posted. */
+static void nv_rs_aer_finish_peer_stop(int slot, u16 seq, bool posted)
+{
+    struct nv_rs_aer_peer_recovery_slot *rec = &nv_rs_aer_peer_recovery[slot];
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (!rec->stops_in_progress) {
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+        return;
+    }
+    rec->stops_in_progress--;
+    if (posted) {
+        rec->restart_owed = true;
+        nv_rs_aer_advance_stop_seq(rec);
+    } else if (seq && rec->stop_seq == seq && !rec->pending_restart) {
+        rec->restart_owed = false;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+static void nv_rs_aer_clear_restart_owed(int slot, u16 seq, struct nv_rs_gpu_owner *owner)
+{
+    struct nv_rs_aer_peer_recovery_slot *rec = &nv_rs_aer_peer_recovery[slot];
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (rec->stop_seq == seq && !rec->stops_in_progress && !rec->pending_restart &&
+        nv_rs_gpu_owner_runtime_started(owner))
+        rec->restart_owed = false;
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+static void nv_rs_aer_peer_restart_work_fn(struct work_struct *work)
+{
+    struct nv_rs_aer_peer_recovery_slot todo[NV_RS_RMAPI_MAX_GPUS];
+    unsigned long flags;
+    bool requeue = false;
+    int slot;
+
+    (void)work;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+        todo[slot] = nv_rs_aer_peer_recovery[slot];
+        nv_rs_aer_peer_recovery[slot].pending_restart = false;
+        nv_rs_aer_peer_recovery[slot].rollback_quiesce_seq = 0;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+
+    for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+        u32 peer_gpu_id = todo[slot].gpu_id;
+        unsigned int gen = todo[slot].generation;
+        u64 rollback_seq = todo[slot].rollback_quiesce_seq;
+
+        if (!peer_gpu_id || READ_ONCE(nv_rs_aer_peer_recovery_stopping))
+            continue;
+        if (rollback_seq) {
+            /* silent-ok: unbounded rollback cannot return -EBUSY; checks node generation + seq */
+            (void)nv_rs_rmapi_runtime_userd_ready_until(peer_gpu_id, false, false, 0,
+                                                        false, 0, true, rollback_seq,
+                                                        true, gen, NULL);
+            (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(peer_gpu_id, false, 0,
+                                                            false, 0, true, rollback_seq,
+                                                            true, gen);
+        }
+        if (todo[slot].pending_restart) {
+            struct nv_rs_rmapi_gpu_node *peer_node = NULL;
+            struct nv_rs_gpu_owner *peer_owner = NULL;
+            int rc;
+
+            nv_rs_rmapi_lock_acquire();
+            if (nv_rs_rmapi_gpu_nodes[slot].live &&
+                nv_rs_rmapi_gpu_nodes[slot].gpu_id == peer_gpu_id &&
+                nv_rs_rmapi_gpu_nodes[slot].generation == gen &&
+                nv_rs_rmapi_gpu_nodes[slot].owner) {
+                peer_node = &nv_rs_rmapi_gpu_nodes[slot];
+                peer_owner = peer_node->owner;
+                atomic_inc(&peer_node->runtime_start_users);
+            }
+            nv_rs_rmapi_node_unlock();
+            if (!peer_owner)
+                continue;
+            rc = nv_rs_gpu_owner_runtime_start(peer_owner);
+            if (!rc)
+                nv_rs_aer_clear_restart_owed(slot, todo[slot].stop_seq, peer_owner);
+            if (rc == -EAGAIN && !READ_ONCE(nv_rs_aer_peer_recovery_stopping)) {
+                bool armed = false;
+
+                spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+                if (!READ_ONCE(nv_rs_aer_peer_recovery_stopping) &&
+                    nv_rs_rmapi_gpu_nodes[slot].live &&
+                    nv_rs_rmapi_gpu_nodes[slot].gpu_id == peer_gpu_id &&
+                    nv_rs_rmapi_gpu_nodes[slot].generation == gen &&
+                    !nv_rs_aer_peer_recovery[slot].pending_restart) {
+                    nv_rs_aer_peer_recovery[slot].pending_restart = true;
+                    nv_rs_aer_peer_recovery[slot].gpu_id = peer_gpu_id;
+                    nv_rs_aer_peer_recovery[slot].generation = gen;
+                    nv_rs_aer_peer_recovery[slot].retries = todo[slot].retries;
+                    armed = true;
+                }
+                spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+                if (armed) {
+                    bool still_recovering;
+
+                    smp_mb();
+                    still_recovering = nv_rs_gpu_owner_aer_recovering(peer_owner);
+                    if (!still_recovering) {
+                        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+                        if (!READ_ONCE(nv_rs_aer_peer_recovery_stopping) &&
+                            nv_rs_aer_peer_recovery[slot].pending_restart &&
+                            nv_rs_aer_peer_recovery[slot].gpu_id == peer_gpu_id &&
+                            nv_rs_aer_peer_recovery[slot].generation == gen) {
+                            if (todo[slot].retries < 200) {
+                                nv_rs_aer_peer_recovery[slot].retries = todo[slot].retries + 1;
+                                requeue = true;
+                            } else {
+                                nv_rs_aer_peer_recovery[slot].pending_restart = false;
+                            }
+                        }
+                        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+                    }
+                }
+                nv_rs_rmapi_start_done(peer_node);
+            } else {
+                /* A posted stop can outlast the normal retry budget. Keep
+                 * polling until the worker finishes or the node goes away. */
+                bool stopping = rc == -EBUSY && nv_rs_gpu_owner_runtime_active(peer_owner) &&
+                                !nv_rs_gpu_owner_runtime_started(peer_owner);
+
+                if (rc == -EBUSY && (stopping || todo[slot].retries < 200) &&
+                    !READ_ONCE(nv_rs_aer_peer_recovery_stopping)) {
+                    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+                    if (!READ_ONCE(nv_rs_aer_peer_recovery_stopping) &&
+                        peer_node->live && peer_node->generation == gen &&
+                        !nv_rs_aer_peer_recovery[slot].pending_restart) {
+                        nv_rs_aer_peer_recovery[slot].pending_restart = true;
+                        nv_rs_aer_peer_recovery[slot].gpu_id = peer_gpu_id;
+                        nv_rs_aer_peer_recovery[slot].generation = gen;
+                        nv_rs_aer_peer_recovery[slot].retries = todo[slot].retries + !stopping;
+                        requeue = true;
+                    }
+                    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+                }
+                nv_rs_rmapi_start_done(peer_node);
+            }
+
+        }
+    }
+    if (requeue && !READ_ONCE(nv_rs_aer_peer_recovery_stopping))
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_aer_peer_restart_work,
+                           msecs_to_jiffies(10));
+}
+
+static void nv_rs_aer_record_stopped_peer(u32 *stopped_peers, u32 *stopped_count,
+                                          u32 max_peers, u32 peer_gpu_id)
+{
+    u32 i;
+
+    if (!stopped_peers || !stopped_count || max_peers == 0)
+        return;
+    for (i = 0; i < *stopped_count; i++) {
+        if (stopped_peers[i] == peer_gpu_id)
+            return;
+    }
+    if (*stopped_count < max_peers)
+        stopped_peers[(*stopped_count)++] = peer_gpu_id;
+}
+
+static unsigned int nv_rs_aer_remaining_ms(unsigned long deadline)
+{
+    unsigned long now = jiffies;
+
+    return time_before(now, deadline) ? jiffies_to_msecs(deadline - now) : 0;
+}
+
+/* Coordinates stopping surviving direct-BAR1 peer runtime owners, quiescing their
+ * client BAR1/USERD mappings, and retrying inactive peer engines via each peer's own
+ * PCI lease — all outside held RM/engine recovery locks. */
+bool nv_rs_rmapi_aer_quiesce_direct_bar1_peers(u32 gpu_id, unsigned long deadline,
+                                               u32 *stopped_peers, u32 *stopped_count,
+                                               u32 max_peers)
+{
+    if (stopped_count)
+        *stopped_count = 0;
+    if (gpu_id == 0)
+        return true;
+    for (;;) {
+        u32 peer_ids[NV_RS_RMAPI_MAX_GPUS];
+        u32 n_peers = 0;
+        u32 i;
+
+        if (!nv_rs_rmapi_inbound_direct_bar1_peers(gpu_id, peer_ids,
+                                                   ARRAY_SIZE(peer_ids), &n_peers)) {
+            if (!time_before(jiffies, deadline))
+                return false;
+            msleep(1);
+            continue;
+        }
+        if (n_peers == 0)
+            return true;
+        for (i = 0; i < n_peers; i++) {
+            u32 peer_gpu_id = peer_ids[i];
+            struct nv_rs_rmapi_gpu_node *peer_node = NULL;
+            struct nv_rs_gpu_owner *peer_owner = NULL;
+            int slot;
+
+            if (!nv_rs_mutex_lock_until(&nv_rs_rmapi_lock, deadline))
+                return false;
+            for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+                struct nv_rs_rmapi_gpu_node *cand = &nv_rs_rmapi_gpu_nodes[slot];
+
+                if (cand->live && cand->gpu_id == peer_gpu_id && cand->owner) {
+                    peer_node = cand;
+                    peer_owner = cand->owner;
+                    atomic_inc(&cand->runtime_start_users);
+                    break;
+                }
+            }
+            nv_rs_rmapi_node_unlock();
+            if (peer_owner) {
+                struct nv_rs_pci *peer_lease = NULL;
+                bool peer_frozen = false;
+
+                if (nv_rs_gpu_owner_runtime_active(peer_owner)) {
+                    u64 quiesce_seq = 0;
+                    bool stop_posted = false;
+                    bool retired;
+                    u16 owed_seq = nv_rs_aer_note_restart_owed(slot, peer_gpu_id);
+
+                    (void)nv_rs_rmapi_revoke_runtime_userd_op(
+                        peer_gpu_id, false, NV_RS_BAR1_OP_QUIESCE_RUNTIME,
+                        true, deadline, &quiesce_seq);
+                    retired = nv_rs_gpu_owner_runtime_stop_bounded_status(
+                        peer_owner, nv_rs_aer_remaining_ms(deadline), &stop_posted);
+                    nv_rs_aer_finish_peer_stop(slot, owed_seq, stop_posted);
+                    if (stop_posted) {
+                        nv_rs_aer_record_stopped_peer(stopped_peers, stopped_count,
+                                                      max_peers, peer_gpu_id);
+                    } else if (!retired && quiesce_seq) {
+                        int urc = nv_rs_rmapi_runtime_userd_ready_until(
+                            peer_gpu_id, false, true, deadline, false, 0,
+                            true, quiesce_seq, false, 0, NULL);
+                        int drc = nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(
+                            peer_gpu_id, true, deadline, false, 0,
+                            true, quiesce_seq, false, 0);
+                        if (urc == -EBUSY || drc == -EBUSY)
+                            nv_rs_aer_queue_quiesce_rollback(peer_gpu_id, quiesce_seq);
+                    }
+                }
+                peer_lease = nv_rs_gpu_owner_pci_get(peer_owner);
+                peer_frozen = peer_lease && nv_rs_pci_is_aer_mmio_blocked(peer_lease);
+                if (peer_frozen) {
+                    struct pci_dev *peer_pdev = (struct pci_dev *)nv_rs_pci_pdev(peer_lease);
+                    void *peer_gpu = nv_rs_gpu_owner_state(peer_owner);
+                    u16 cmd = 0;
+
+                    if (peer_pdev && peer_gpu) {
+                        pci_clear_master(peer_pdev);
+                        if (!pci_read_config_word(peer_pdev, PCI_COMMAND, &cmd) &&
+                            cmd != U16_MAX && !(cmd & PCI_COMMAND_MASTER)) {
+                            nv_rs_pci_set_aer_mmio_blocked(peer_lease, false);
+                            if (nv_rs_gpu_pm_verify_alive(peer_gpu) == 0) {
+                                (void)nv_rs_rmapi_aer_retire_inactive_peer(
+                                    gpu_id, peer_gpu_id, nv_rs_aer_remaining_ms(deadline), true);
+                            }
+                            nv_rs_pci_set_aer_mmio_blocked(peer_lease, true);
+                        }
+                    }
+                } else {
+                    (void)nv_rs_rmapi_aer_retire_inactive_peer(
+                        gpu_id, peer_gpu_id, nv_rs_aer_remaining_ms(deadline), false);
+                }
+                if (peer_lease)
+                    nv_rs_pci_put(peer_lease);
+                nv_rs_rmapi_start_done(peer_node);
+            } else {
+                (void)nv_rs_rmapi_aer_retire_inactive_peer(
+                    gpu_id, peer_gpu_id, nv_rs_aer_remaining_ms(deadline), false);
+            }
+        }
+        if (!time_before(jiffies, deadline))
+            break;
+        msleep(1);
+    }
+    {
+        u32 peer_ids[NV_RS_RMAPI_MAX_GPUS];
+        u32 n_peers = 0;
+
+        return nv_rs_rmapi_inbound_direct_bar1_peers(gpu_id, peer_ids,
+                                                     ARRAY_SIZE(peer_ids), &n_peers) &&
+               n_peers == 0;
+    }
+}
+
+void nv_rs_rmapi_aer_restart_direct_bar1_peers(const u32 *stopped_peers, u32 stopped_count)
+{
+    unsigned long flags;
+    bool queued = false;
+    u32 i;
+
+    if (!stopped_peers || stopped_count == 0)
+        return;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (!READ_ONCE(nv_rs_aer_peer_recovery_stopping)) {
+        for (i = 0; i < stopped_count; i++) {
+            u32 peer_gpu_id = stopped_peers[i];
+            int slot;
+
+            for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+                struct nv_rs_rmapi_gpu_node *cand = &nv_rs_rmapi_gpu_nodes[slot];
+
+                if (cand->live && cand->gpu_id == peer_gpu_id && cand->owner) {
+                    nv_rs_aer_peer_recovery[slot].pending_restart = true;
+                    nv_rs_aer_peer_recovery[slot].gpu_id = peer_gpu_id;
+                    nv_rs_aer_peer_recovery[slot].generation = cand->generation;
+                    nv_rs_aer_peer_recovery[slot].retries = 0;
+                    queued = true;
+                    break;
+                }
+            }
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (queued)
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_aer_peer_restart_work, 0);
+}
+
+void nv_rs_rmapi_aer_peer_restart_kick(u32 gpu_id)
+{
+    unsigned long flags;
+    bool queued = false;
+    int slot;
+
+    if (!gpu_id)
+        return;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (!READ_ONCE(nv_rs_aer_peer_recovery_stopping)) {
+        for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+            if (nv_rs_aer_peer_recovery[slot].pending_restart &&
+                nv_rs_aer_peer_recovery[slot].gpu_id == gpu_id) {
+                queued = true;
+                break;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (queued)
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_aer_peer_restart_work, 0);
+}
+
+void nv_rs_rmapi_aer_peer_restart_cancel(u32 gpu_id)
+{
+    unsigned long flags;
+    int slot;
+
+    if (!gpu_id)
+        return;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+        if (nv_rs_aer_peer_recovery[slot].gpu_id == gpu_id) {
+            nv_rs_aer_peer_recovery[slot].pending_restart = false;
+            nv_rs_aer_peer_recovery[slot].restart_owed = false;
+            nv_rs_aer_peer_recovery[slot].retries = 0;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+/* Whether a peer's quiesce stopped the runtime of `gpu_id` and it has not been restarted yet. A system suspend that
+ * finds the runtime stopped saves it as active then. */
+bool nv_rs_rmapi_peer_restart_owed(u32 gpu_id)
+{
+    unsigned long flags;
+    bool owed = false;
+    int slot;
+
+    if (!gpu_id)
+        return false;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[slot];
+
+        if (node->live && node->gpu_id == gpu_id) {
+            owed = nv_rs_aer_peer_recovery[slot].restart_owed &&
+                   nv_rs_aer_peer_recovery[slot].generation == node->generation;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return owed;
+}
+
+/* The end of a system sleep, also of one that was given up before the suspend callback of `gpu_id`: queues the restart
+ * that is still owed. A GPU whose resume failed keeps it in its PM state instead. */
+void nv_rs_rmapi_pm_complete_peer_restart(u32 gpu_id)
+{
+    unsigned long flags;
+    bool queued = false;
+    int slot;
+
+    if (!nv_rs_rmapi_peer_restart_owed(gpu_id) || nv_rs_rmapi_gpu_is_runtime_suspended(gpu_id))
+        return;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (!READ_ONCE(nv_rs_aer_peer_recovery_stopping)) {
+        for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+            if (nv_rs_aer_peer_recovery[slot].restart_owed &&
+                nv_rs_aer_peer_recovery[slot].gpu_id == gpu_id) {
+                nv_rs_aer_peer_recovery[slot].pending_restart = true;
+                nv_rs_aer_peer_recovery[slot].retries = 0;
+                queued = true;
+                break;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (queued)
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_aer_peer_restart_work, 0);
+}
+
+bool nv_rs_rmapi_gpu_is_runtime_suspended(u32 gpu_id)
+{
+    unsigned long flags;
+    bool suspended = false;
+    int slot;
+
+    if (!gpu_id)
+        return false;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[slot];
+
+        if (node->live && node->gpu_id == gpu_id && node->owner) {
+            void *gpu = nv_rs_gpu_owner_state(node->owner);
+
+            suspended = nv_rs_gpu_pm_is_runtime_suspended(gpu) ||
+                        nv_rs_gpu_pm_is_suspended(gpu);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return suspended;
+}
+
 int nv_rs_rmapi_quiesce_runtime_bar1_seq(u32 gpu_id, u64 *out_seq)
 {
     return nv_rs_rmapi_revoke_runtime_userd_op(gpu_id, false, NV_RS_BAR1_OP_QUIESCE_RUNTIME,
@@ -12223,6 +12776,7 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
                                                  bool has_deadline, unsigned long deadline,
                                                  bool check_pm_gen, u64 expected_pm_gen,
                                                  bool check_runtime_seq, u64 expected_runtime_seq,
+                                                 bool check_node_gen, unsigned int expected_node_gen,
                                                  bool *out_matched)
 {
     unsigned long flags;
@@ -12240,6 +12794,8 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
 
         if (!node->live || node->gpu_id != gpu_id)
+            continue;
+        if (check_node_gen && node->generation != expected_node_gen)
             continue;
         if (check_pm_gen && node->pm_bar1_gen != expected_pm_gen)
             continue;
@@ -12273,7 +12829,7 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
 {
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, verified_pm_resume, false, 0,
-                                                false, 0, false, 0, NULL);
+                                                false, 0, false, 0, false, 0, NULL);
 }
 
 void nv_rs_rmapi_runtime_userd_ready_seq(u32 gpu_id, u64 expected_seq)
@@ -12282,7 +12838,8 @@ void nv_rs_rmapi_runtime_userd_ready_seq(u32 gpu_id, u64 expected_seq)
         return;
     /* silent-ok: unbounded (has_deadline=false) USERD ready cannot return -EBUSY */
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, false, 0,
-                                                false, 0, true, expected_seq, NULL);
+                                                false, 0, true, expected_seq,
+                                                false, 0, NULL);
 }
 
 u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id)
@@ -12311,7 +12868,7 @@ bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen)
     /* silent-ok: unbounded (has_deadline=false) USERD ready cannot return -EBUSY */
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, true, false, 0,
                                                 true, expected_pm_gen, false, 0,
-                                                &matched);
+                                                false, 0, &matched);
     return matched;
 }
 
@@ -14791,7 +15348,9 @@ static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadli
                                                      unsigned long deadline,
                                                      bool check_pm_gen, u64 expected_pm_gen,
                                                      bool check_runtime_seq,
-                                                     u64 expected_runtime_seq)
+                                                     u64 expected_runtime_seq,
+                                                     bool check_node_gen,
+                                                     unsigned int expected_node_gen)
 {
     unsigned long flags;
     int i;
@@ -14804,6 +15363,7 @@ static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadli
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
 
         if (node->live && node->gpu_id == gpu_id &&
+            (!check_node_gen || node->generation == expected_node_gen) &&
             (!check_pm_gen || node->pm_bar1_gen == expected_pm_gen) &&
             (!check_runtime_seq || node->runtime_bar1_seq == expected_runtime_seq) &&
             node->dyn_bar1_runtime_quiescing &&
@@ -14821,7 +15381,8 @@ static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadli
 /* silent-ok: unbounded (has_deadline=false) cancel_quiesce cannot return -EBUSY */
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32 gpu_id)
 {
-    (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, false, 0, false, 0);
+    (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, false, 0,
+                                                    false, 0, false, 0);
 }
 
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32 gpu_id, u64 expected_seq)
@@ -14830,7 +15391,7 @@ void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32 gpu_id, u64 expected_seq)
         return;
     /* silent-ok: unbounded (has_deadline=false) cancel_quiesce cannot return -EBUSY */
     (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, false, 0,
-                                                    true, expected_seq);
+                                                    true, expected_seq, false, 0);
 }
 
 static void nv_rs_dyn_bar1_free(struct kref *kref)
@@ -15259,12 +15820,14 @@ static void nv_rs_pm_bar1_rollback_work_fn(struct work_struct *work)
         /* silent-ok: unbounded (has_deadline=false) USERD ready rollback cannot return -EBUSY */
         (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, false, 0,
                                                     true, expected_pm_gen,
-                                                    true, expected_runtime_seq, NULL);
+                                                    true, expected_runtime_seq,
+                                                    true, generation, NULL);
     if (ops & NV_RS_PM_ROLLBACK_CANCEL_QUIESCE)
         /* silent-ok: unbounded (has_deadline=false) cancel_quiesce rollback cannot return -EBUSY */
         (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0,
                                                         true, expected_pm_gen,
-                                                        true, expected_runtime_seq);
+                                                        true, expected_runtime_seq,
+                                                        true, generation);
 }
 
 static void nv_rs_bar1_lost_work_fn(struct work_struct *work)
@@ -16098,11 +16661,13 @@ void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
         if (restore_runtime) {
             if (nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, true, deadline,
                                                       true, expected_pm_gen,
-                                                      true, expected_runtime_seq, NULL) != 0)
+                                                      true, expected_runtime_seq,
+                                                      true, generation, NULL) != 0)
                 pending_ops |= NV_RS_PM_ROLLBACK_USERD_READY;
             if (nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, true, deadline,
                                                           true, expected_pm_gen,
-                                                          true, expected_runtime_seq) != 0)
+                                                          true, expected_runtime_seq,
+                                                          true, generation) != 0)
                 pending_ops |= NV_RS_PM_ROLLBACK_CANCEL_QUIESCE;
         }
     } else {
@@ -18106,6 +18671,20 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
             }
             spin_unlock_irqrestore(&nv_rs_bar1_lost_lock, lost_flags);
         }
+        {
+            unsigned long rec_flags;
+
+            spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, rec_flags);
+            if (nv_rs_aer_peer_recovery[minor].gpu_id == remove_gpu_id &&
+                nv_rs_aer_peer_recovery[minor].generation == generation) {
+                nv_rs_aer_peer_recovery[minor].pending_restart = false;
+                nv_rs_aer_peer_recovery[minor].restart_owed = false;
+                nv_rs_aer_peer_recovery[minor].rollback_quiesce_seq = 0;
+                nv_rs_aer_peer_recovery[minor].retries = 0;
+            }
+            spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, rec_flags);
+        }
+        flush_delayed_work(&nv_rs_aer_peer_restart_work);
         flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ);
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
@@ -19428,6 +20007,7 @@ int nv_rs_rmapi_node_init(void)
         }
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, nv_rs_force_p2p);
+        nv_rs_rmapi_set_sli_over_pcie(state, sli_over_pcie);
         nv_rs_rmapi_set_v100_cilp(state, nv_rs_v100_cilp());
         nv_rs_rmapi_set_v100_bar1_p2p(state, nv_rs_v100_bar1_p2p);
         if (nv_rs_v100_bar1_p2p)
@@ -19664,6 +20244,8 @@ void nv_rs_rmapi_node_exit(void)
     smp_store_release(&nv_rs_std_major_ready, false);
 #ifndef NV_RS_PCI_TEST_EDU
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
+    WRITE_ONCE(nv_rs_aer_peer_recovery_stopping, true);
+    cancel_delayed_work_sync(&nv_rs_aer_peer_restart_work);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
     {

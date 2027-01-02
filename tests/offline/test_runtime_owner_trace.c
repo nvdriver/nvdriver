@@ -331,7 +331,10 @@ static void check_reuse(struct nv_rs_gpu_owner *owner)
 
 static void stop_worker(struct nv_rs_gpu_owner *owner)
 {
-    assert(!nv_rs_gpu_owner_runtime_stop_impl(owner, 1, false, NULL));
+    bool stop_posted = false;
+
+    assert(!nv_rs_gpu_owner_runtime_stop_impl(owner, 1, false, NULL, &stop_posted));
+    assert(stop_posted);
     check_stop_counts(1);
     assert(owner->runtime_stopping && owner->runtime_task == current);
     assert(open_gpu_locked(owner) == -EBUSY);
@@ -452,7 +455,7 @@ static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
     assert(open_gpu_locked(owner) == -ECANCELED);
     if (removal) {
         int stop_err = 1;
-        assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &stop_err));
+        assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &stop_err, NULL));
         check_stop_counts(2);
         assert(stop_err == test->expected_error);
     } else {

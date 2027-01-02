@@ -78,6 +78,17 @@ pub const CTXSW_PREEMPT_PARAMS: usize = 32;
 /// Byte offset of the compute preemption mode in the GV100 GR MAIN image.
 pub const MAIN_COMPUTE_PREEMPT_OFFSET: u32 = 0x84;
 
+/// Outcome of hardware or direct-BAR1 P2P setup for an `NV50_P2P` (`0x503b`) object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum P2pSetupOutcome {
+    /// No live engine pair present (offline/mock caller).
+    Offline,
+    /// Hardware NVLink or PCIe P2P Mailbox programmed with local/remote peer IDs and `slot_gen`.
+    Hardware(u8, u8, u64),
+    /// Direct `dma_map_resource` BAR1 bookkeeping slot armed (carries acquired `slot_gen`).
+    DirectBar1(u64),
+}
+
 #[inline]
 pub const fn is_compute_class(class: u32) -> bool {
     matches!(
@@ -1103,8 +1114,8 @@ pub trait Engine {
 
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
-    /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
-    /// Returns `Some((peer_id_a, peer_id_b))` when hardware mailbox setup succeeded.
+    /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`,
+    /// or arms a direct `dma_map_resource` BAR1 bookkeeping slot.
     fn p2p_mailbox_setup(
         &mut self,
         _gpu_a: u32,
@@ -1113,14 +1124,22 @@ pub trait Engine {
         _gpu_b: u32,
         _bar0_b: u64,
         _bar1_b: u64,
-    ) -> Option<(u8, u8)> {
-        None
+    ) -> Result<P2pSetupOutcome, NvStatus> {
+        Ok(P2pSetupOutcome::Offline)
     }
 
     /// Releases one reference on the GV100 hardware PCIe P2P Mailbox between `gpu_a`
     /// and `gpu_b`, clearing `0x139048..0x13905c`, `0x1392fc..0x139300`, and writing
     /// `0x139064 = 0x7ffff` (`_nv018452rm`) when the refcount reaches 0.
     fn p2p_mailbox_teardown(&mut self, _gpu_a: u32, _gpu_b: u32) {}
+
+    /// Generation-guarded variant of [`Self::p2p_mailbox_teardown`] for direct-BAR1 P2P links:
+    /// releases only if the currently active slot still matches `expected_gen`.
+    fn p2p_mailbox_teardown_gen(&mut self, gpu_a: u32, gpu_b: u32, expected_gen: u64) {
+        if expected_gen != 0 {
+            self.p2p_mailbox_teardown(gpu_a, gpu_b);
+        }
+    }
 
     /// The peer id that `local` uses for `remote`, `None` while the two have no P2P link (0x12b).
     fn p2p_peer_id(&self, _local: u32, _remote: u32) -> Option<u8> {

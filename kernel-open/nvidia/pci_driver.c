@@ -762,6 +762,20 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
         dev_warn(&pdev->dev, "diagnostic session cleanup reported error during PM suspend (%d)\n",
                  clean_err);
 
+    {
+        u32 peer_ids[1];
+        u32 n_peers = 0;
+
+        if (!nv_rs_rmapi_inbound_direct_bar1_peers(gpu_id, peer_ids, 1, &n_peers) ||
+            n_peers > 0) {
+            dev_warn(&pdev->dev,
+                     "inbound direct-BAR1 peer present before D3hot (gpu_id=0x%08x, n_peers=%u, runtime=%d); aborting suspend\n",
+                     gpu_id, n_peers, runtime ? 1 : 0);
+            nv_rs_pci_put(lease);
+            return -EBUSY;
+        }
+    }
+
     nv_rs_pci_advance_suspend_dma_gen(lease);
     nv_rs_pci_put(lease);
     return nv_rs_pm_enter_d3hot(pdev, runtime);
@@ -804,13 +818,18 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     u32 gpu_id = 0;
     int decision, error;
     bool diagnostic_locked, lost;
+    u32 stopped_peers[32];
+    u32 stopped_peer_count = 0;
 
     if (!owner)
         return 0;
     nv_rs_pm_flush_runtime_err_recovery(owner);
     gpu = nv_rs_gpu_owner_state(owner);
+    /* Another GPU's suspend may have stopped this runtime already (direct-BAR1 peers): the resume restarts it too. */
     decision = nv_rs_gpu_pm_suspend_begin(gpu, action,
-                                          nv_rs_gpu_owner_runtime_active(owner), &gpu_id);
+                                          nv_rs_gpu_owner_runtime_active(owner) ||
+                                              nv_rs_rmapi_peer_restart_owed(nv_rs_pdev_gpu_id(pdev)),
+                                          &gpu_id);
     if (decision < 0)
         return -EIO;
     if (decision == 0) {
@@ -853,6 +872,24 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         }
         nv_rs_dmabuf_commit_pdev_suspend(pdev);
         nv_rs_rmapi_commit_pm_bar1_suspend(gpu_id);
+        if (!nv_rs_rmapi_aer_quiesce_direct_bar1_peers(
+                gpu_id, pm_deadline, stopped_peers, &stopped_peer_count,
+                ARRAY_SIZE(stopped_peers))) {
+            dev_warn(dev,
+                     "inbound direct-BAR1 peer quiesce incomplete during PM suspend (gpu_id=0x%08x); aborting sleep\n",
+                     gpu_id);
+            nv_rs_dmabuf_restore_pdev_bounded(pdev, pm_deadline, pm_gen);
+            nv_rs_rmapi_rollback_pm_bar1_bounded(gpu_id, pm_deadline,
+                                                 nv_rs_gpu_owner_runtime_active(owner),
+                                                 rmapi_pm_gen, rmapi_runtime_seq);
+            nv_rs_gpu_pm_suspend_rollback(gpu);
+            nv_rs_pm_queue_modeset_resume(owner);
+            if (stopped_peer_count > 0)
+                nv_rs_rmapi_aer_restart_direct_bar1_peers(stopped_peers, stopped_peer_count);
+            if (diagnostic_locked)
+                nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+            return -EBUSY;
+        }
     } else {
         error = nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
         if (error) {
@@ -870,8 +907,11 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     error = lost ? nv_rs_pm_suspend_lost(pdev, owner, gpu_id, false)
                  : nv_rs_pm_suspend_alive(pdev, owner, gpu_id, false);
 
-    if (error)
+    if (error) {
         nv_rs_pm_do_resume(dev);
+        if (stopped_peer_count > 0)
+            nv_rs_rmapi_aer_restart_direct_bar1_peers(stopped_peers, stopped_peer_count);
+    }
     if (diagnostic_locked)
         nv_rs_gpu_owner_unlock_diagnostic_open(owner);
     return error ? -EIO : 0;
@@ -1375,6 +1415,7 @@ static void nv_rs_pmops_complete(struct device *dev)
             return;
         nv_rs_pm_resume_last(dev, pdev, owner);
     }
+    nv_rs_rmapi_pm_complete_peer_restart(nv_rs_pdev_gpu_id(pdev));
     nv_rs_gate_open(dev);
 }
 #endif
@@ -1754,9 +1795,28 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
         nv_rs_gpu_owner_unlock_diagnostic_open(owner);
         return error;
     }
+    {
+        u32 peer_ids[1];
+        u32 n_peers = 0;
+
+        if (!nv_rs_rmapi_inbound_direct_bar1_peers(gpu_id, peer_ids, 1, &n_peers) ||
+            n_peers > 0) {
+            nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+            return -EBUSY;
+        }
+    }
     decision = nv_rs_gpu_pm_runtime_suspend(gpu, nv_rs_gpu_owner_runtime_active(owner),
                                             nv_rs_gpu_owner_runtime_pm_parked(owner));
     if (decision == 1) {
+        u32 peer_ids[1];
+        u32 n_peers = 0;
+
+        if (!nv_rs_rmapi_inbound_direct_bar1_peers(gpu_id, peer_ids, 1, &n_peers) ||
+            n_peers > 0) {
+            nv_rs_gpu_pm_runtime_resume_finish(gpu);
+            nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+            return -EBUSY;
+        }
         if (nv_rs_gpu_pm_verify_alive(gpu)) {
             error = nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
             if (error) {
@@ -1961,8 +2021,10 @@ static pci_ers_result_t nv_rs_aer_disconnect(struct pci_dev *pdev,
                                              struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
     nv_rs_aer_close_access(owner);
-    if (gpu_id)
+    if (gpu_id) {
+        nv_rs_rmapi_aer_peer_restart_cancel(gpu_id);
         nv_rs_rmapi_schedule_revoke_lost(gpu_id);
+    }
     nv_rs_dmabuf_invalidate_pdev_nowait(pdev);
     return PCI_ERS_RESULT_DISCONNECT;
 }
@@ -2206,9 +2268,29 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     }
 
     if (was_frozen) {
-        if (!nv_rs_aer_bus_master_disabled(pdev) ||
-            !nv_rs_rmapi_aer_finish_retirement(lease, gpu_id, timeout_ms) ||
-            !nv_rs_aer_bus_master_disabled(pdev)) {
+        u32 stopped_peers[32];
+        u32 stopped_peer_count = 0;
+        bool peers_quiesced;
+        bool retired = false;
+
+        if (!nv_rs_aer_bus_master_disabled(pdev)) {
+            dev_err(&pdev->dev,
+                    "nvidia_rs: AER slot_reset could not complete frozen engine retirement with Bus Master disabled (gpu_id=0x%08x)\n",
+                    gpu_id);
+            goto err_disable;
+        }
+        peers_quiesced = nv_rs_rmapi_aer_quiesce_direct_bar1_peers(
+            gpu_id, deadline, stopped_peers, &stopped_peer_count, ARRAY_SIZE(stopped_peers));
+        if (peers_quiesced) {
+            unsigned long now = jiffies;
+            unsigned int rem_ms = time_before(now, deadline)
+                                      ? jiffies_to_msecs(deadline - now)
+                                      : 0;
+            retired = nv_rs_rmapi_aer_finish_retirement(lease, gpu_id, rem_ms);
+        }
+        if (stopped_peer_count > 0)
+            nv_rs_rmapi_aer_restart_direct_bar1_peers(stopped_peers, stopped_peer_count);
+        if (!peers_quiesced || !retired || !nv_rs_aer_bus_master_disabled(pdev)) {
             dev_err(&pdev->dev,
                     "nvidia_rs: AER slot_reset could not complete frozen engine retirement with Bus Master disabled (gpu_id=0x%08x)\n",
                     gpu_id);
@@ -2304,6 +2386,8 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
             nv_rs_rmapi_restore_bar1_suspend(gpu_id);
         nv_rs_gpu_owner_set_aer_drain_ok(owner, false);
         nv_rs_gpu_owner_set_aer_recovering(owner, false);
+        if (gpu_id)
+            nv_rs_rmapi_aer_peer_restart_kick(gpu_id);
     } else {
         nv_rs_dmabuf_restore_aer_pdev(pdev);
     }

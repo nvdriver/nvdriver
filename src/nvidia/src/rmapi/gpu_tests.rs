@@ -3451,6 +3451,185 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
 }
 
+#[test]
+fn direct_bar1_p2p_leaves_peer_masks_zero_and_arms_teardown() {
+    use super::{channel_tests::RecordingEngine, client, memory::NoOs};
+    let mut node = Box::new(Node::new());
+    let mut gpu0 = v100(0);
+    gpu0.card.gpu_id = 0x1700;
+    gpu0.facts = Some(GpuFacts::new(0x1173_a0a2, 0x13ba_10de, 0x1097_10de, 0xa2));
+    let mut gpu1 = v100(1);
+    gpu1.card.gpu_id = 0x6500;
+    gpu1.facts = Some(GpuFacts::new(0x1173_a0a2, 0x13ba_10de, 0x1097_10de, 0xa2));
+    node.gpus.add(gpu0).unwrap();
+    node.gpus.add(gpu1).unwrap();
+    node.gpus.force_p2p = client::FORCE_P2P_BAR1_DIRECT_MASK;
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+
+    let who = caller(0, false, 0b11);
+    let owner = root(&mut node, &who);
+    let mut subdevices = [0u32; 2];
+    for (i, subdevice) in subdevices.iter_mut().enumerate() {
+        let mut block = [0u8; 56];
+        block[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+        let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &block);
+        assert_eq!(rc, 0);
+        let (rc, handle) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        *subdevice = handle;
+    }
+    let call = |escape: u32| Call {
+        caller: who,
+        escape,
+        control_node: true,
+    };
+    let mut engine = RecordingEngine::default();
+    engine.p2p_direct_bar1 = true;
+    engine.p2p_direct_bar1_gen = 42;
+
+    const P2P: u32 = 0x5001;
+    let mut top = [0u8; 0x30];
+    for (at, value) in [
+        (0, owner),
+        (4, owner),
+        (8, P2P),
+        (12, CLASS_P2P),
+        (16, 0x1000),
+    ] {
+        top[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut params = [0u8; 72];
+    params[0..4].copy_from_slice(&subdevices[0].to_le_bytes());
+    params[4..8].copy_from_slice(&subdevices[1].to_le_bytes());
+    params[8..12].copy_from_slice(&1u32.to_le_bytes());
+    params[12..16].copy_from_slice(&2u32.to_le_bytes());
+    let mut writes = UserWrites::default();
+    assert_eq!(
+        node.execute_full(
+            &mut NoOs,
+            &mut engine,
+            &call(escape::RM_ALLOC),
+            &mut top,
+            &mut params,
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&top, 40), 0);
+    assert_eq!([word(&params, 8), word(&params, 12)], [0, 0]);
+    assert_eq!(engine.p2p_teardowns, 0);
+
+    let mut free_top = [0u8; 0x10];
+    for (at, value) in [(0, owner), (4, owner), (8, P2P)] {
+        free_top[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(
+        node.execute_full(
+            &mut NoOs,
+            &mut engine,
+            &call(escape::RM_FREE),
+            &mut free_top,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(engine.p2p_teardowns, 1);
+    assert_eq!(engine.p2p_teardown_gen, Some((0x1700, 0x6500, 42)));
+}
+
+#[test]
+fn p2p_hardware_alloc_binds_teardown_to_slot_gen() {
+    use super::{channel_tests::RecordingEngine, memory::NoOs};
+    const IDS: [u32; 2] = [0x1700, 0x6500];
+    for hw_gen in [77u64, 0u64] {
+        let mut node = Box::new(Node::new());
+        for (i, id) in IDS.into_iter().enumerate() {
+            let mut gpu = v100(i as u32);
+            gpu.card.gpu_id = id;
+            gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(i as u32).unwrap();
+        }
+        let who = caller(0, false, 0b11);
+        let owner = root(&mut node, &who);
+        let mut subdevices = [0u32; 2];
+        for (i, subdevice) in subdevices.iter_mut().enumerate() {
+            let mut block = [0u8; 56];
+            block[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+            let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &block);
+            assert_eq!(rc, 0);
+            let (rc, handle) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+            assert_eq!(rc, 0);
+            *subdevice = handle;
+        }
+        let call = |escape: u32| Call {
+            caller: who,
+            escape,
+            control_node: true,
+        };
+        let mut engine = RecordingEngine::default();
+        engine.peer_ids = Some((1, 3));
+        engine.p2p_hw_slot_gen = hw_gen;
+
+        const P2P: u32 = 0x5002;
+        let mut top = [0u8; 0x30];
+        for (at, value) in [
+            (0, owner),
+            (4, owner),
+            (8, P2P),
+            (12, CLASS_P2P),
+            (16, 0x1000),
+        ] {
+            top[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut params = [0u8; 72];
+        params[0..4].copy_from_slice(&subdevices[0].to_le_bytes());
+        params[4..8].copy_from_slice(&subdevices[1].to_le_bytes());
+        let mut writes = UserWrites::default();
+        assert_eq!(
+            node.execute_full(
+                &mut NoOs,
+                &mut engine,
+                &call(escape::RM_ALLOC),
+                &mut top,
+                &mut params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&top, 40), 0);
+        assert_eq!([word(&params, 8), word(&params, 12)], [1 << 1, 1 << 3]);
+
+        let mut free_top = [0u8; 0x10];
+        for (at, value) in [(0, owner), (4, owner), (8, P2P)] {
+            free_top[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(
+            node.execute_full(
+                &mut NoOs,
+                &mut engine,
+                &call(escape::RM_FREE),
+                &mut free_top,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(engine.p2p_teardowns, 1);
+        if hw_gen != 0 {
+            assert_eq!(engine.p2p_teardown_gen, Some((0x1700, 0x6500, hw_gen)));
+        } else {
+            assert_eq!(engine.p2p_teardown_gen, None);
+        }
+    }
+}
+
 /// 0x12b answers with the peer ids of the link that a P2P object made, and with none before and after it. NVIDIA's
 /// driver 580.178.04 with two Tesla P100 and no P2P object was observed to answer `INVALID_PEER` for every pair, 0 in
 /// the second table, and to leave the rest of the block alone.
@@ -3606,6 +3785,70 @@ fn pcie_p2p_requires_registered_endpoints() {
     table.remove(AD102).unwrap();
     table.remove(REPLACEMENT).unwrap();
     assert!(!table.pcie_p2p_allowed_pair(AD102, TU102));
+}
+
+#[test]
+fn p2p_alloc_rolls_back_when_live_transport_setup_fails() {
+    use super::{channel_tests::RecordingEngine, memory::NoOs};
+    const IDS: [u32; 2] = [0x0500, 0x0600];
+    let mut node = Box::new(Node::new());
+    for (i, id) in IDS.into_iter().enumerate() {
+        let mut gpu = v100(i as u32);
+        gpu.card.gpu_id = id;
+        gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(i as u32).unwrap();
+    }
+    let who = caller(0, false, 0b11);
+    let owner = root(&mut node, &who);
+    let mut subdevices = [0u32; 2];
+    for (i, subdevice) in subdevices.iter_mut().enumerate() {
+        let mut block = [0u8; 56];
+        block[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+        let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &block);
+        assert_eq!(rc, 0);
+        let (rc, handle) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        *subdevice = handle;
+    }
+    let mut engine = RecordingEngine::default();
+    engine.p2p_setup_error = Some(status::NOT_SUPPORTED);
+    const P2P: u32 = 0x5002;
+    let mut top = [0u8; 0x30];
+    for (at, value) in [
+        (0, owner),
+        (4, owner),
+        (8, P2P),
+        (12, CLASS_P2P),
+        (16, 0x1000),
+    ] {
+        top[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut params = [0u8; 72];
+    params[0..4].copy_from_slice(&subdevices[0].to_le_bytes());
+    params[4..8].copy_from_slice(&subdevices[1].to_le_bytes());
+    let mut writes = UserWrites::default();
+    assert_eq!(
+        node.execute_full(
+            &mut NoOs,
+            &mut engine,
+            &Call {
+                caller: who,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &mut top,
+            &mut params,
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&top, 40), status::NOT_SUPPORTED.0);
+    assert!(node.classes.find(owner, P2P).is_none());
+    assert!(engine.p2p_link.is_none());
+    assert_eq!(engine.p2p_teardowns, 0);
+    assert!(engine.p2p_teardown_gen.is_none());
 }
 
 #[test]
@@ -3770,6 +4013,70 @@ fn intel_root_port_erratum_controls_pcie_p2p_caps() {
         link.remote_gpu_id = remote;
     }
     check(&node.gpus, [ids[0], ids[1]], 0x1b, 0);
+}
+
+#[test]
+fn direct_bar1_rejects_root_port_erratum_and_sli_reports_loopback_caps() {
+    use crate::le::idx::put_u32 as put;
+    use crate::rmapi::client::{p2p_caps_matrix, FORCE_P2P_BAR1_DIRECT_MASK, FORCE_P2P_DEFAULT};
+
+    // 1. Both force_p2p=0x411 and sli_over_pcie=true must stay blocked across affected Intel root ports.
+    let mut node = Box::new(Node::new());
+    let ids = [0x0400, 0x0c00, 0x0e00];
+    for (minor, id) in ids.into_iter().enumerate() {
+        let mut gpu = v100(minor as u32);
+        gpu.card.gpu_id = id;
+        gpu.card.pci_info.device_id = 0x13ba; // same PCI device ID for sli_over_pcie
+        gpu.facts = Some(GpuFacts::new(0x1170_00a2, 0x13ba_10de, 0, 0xa2));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(minor as u32).unwrap();
+    }
+    let ports = [0x10, 0x18, 0x18].map(|bdf| PciePort {
+        vendor: 0x8086,
+        device: 0x6f08,
+        bdf,
+    });
+    for (id, port) in ids.into_iter().zip(ports) {
+        node.gpus.set_pcie_root_port(id, port);
+    }
+
+    node.gpus.force_p2p = FORCE_P2P_BAR1_DIRECT_MASK;
+    node.gpus.sli_over_pcie = false;
+    assert!(!node.gpus.pcie_direct_bar1_allowed_pair(ids[0], ids[1]));
+    assert!(node.gpus.pcie_direct_bar1_allowed_pair(ids[1], ids[2]));
+
+    node.gpus.force_p2p = FORCE_P2P_DEFAULT;
+    node.gpus.sli_over_pcie = true;
+    assert!(!node.gpus.pcie_direct_bar1_allowed_pair(ids[0], ids[1]));
+    assert!(node.gpus.pcie_direct_bar1_allowed_pair(ids[1], ids[2]));
+
+    // 2. Matching mailboxless GPUs with sli_over_pcie=true and default force_p2p=0x11
+    //    must report self loopback caps 0x67 and peer caps 0x47 (same root port).
+    let mut matrix = [0u8; 1352];
+    put(&mut matrix, 0, 2);
+    put(&mut matrix, 8, ids[1]);
+    put(&mut matrix, 12, ids[2]);
+    assert_eq!(p2p_caps_matrix(&node.gpus, &mut matrix), status::OK);
+    assert_eq!(word(&matrix, 72), 0x67);
+    assert_eq!(word(&matrix, 72 + 4), 0x47);
+    assert_eq!(word(&matrix, 72 + 8 * 4), 0x47);
+    assert_eq!(word(&matrix, 72 + 9 * 4), 0x67);
+
+    // 3. Unmatched single mailboxless GPU still reports self=0 under default force_p2p.
+    let mut solo = Box::new(Node::new());
+    let mut g_solo = v100(0);
+    g_solo.card.gpu_id = 0x1000;
+    g_solo.card.pci_info.device_id = 0x13ba;
+    g_solo.facts = Some(GpuFacts::new(0x1170_00a2, 0x13ba_10de, 0, 0xa2));
+    solo.gpus.add(g_solo).unwrap();
+    solo.gpu_open(0).unwrap();
+    solo.gpus.force_p2p = FORCE_P2P_DEFAULT;
+    solo.gpus.sli_over_pcie = true;
+    let mut m_solo = [0u8; 1352];
+    put(&mut m_solo, 0, 1);
+    put(&mut m_solo, 8, 0x1000);
+    assert_eq!(p2p_caps_matrix(&solo.gpus, &mut m_solo), status::OK);
+    assert_eq!(word(&m_solo, 72), 0);
 }
 
 #[test]

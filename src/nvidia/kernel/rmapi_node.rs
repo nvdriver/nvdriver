@@ -169,6 +169,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_note_kernel_status(escape: u32, id: u32, status: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_is_live(gpu_id: u32) -> bool;
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    fn nv_rs_rmapi_gpu_is_runtime_suspended(gpu_id: u32) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_drop_revoked_dmabuf_pins(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
@@ -2422,13 +2424,7 @@ fn live_state_slot_stays_owned_until_post_join_release() {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
     if let Some(e) = unsafe { (*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) } {
-        return if e.bar1_identity_base == 0 {
-            0
-        } else if e.bar1_ext_bytes != 0 {
-            e.bar1_ext_bytes
-        } else {
-            e.bar1_identity_bytes
-        };
+        return e.effective_bar1_identity_bytes();
     }
     let gsp_bytes = crate::gsp_bringup::bar1_identity_window_locked(gpu_id).1;
     if gsp_bytes != 0 {
@@ -3001,9 +2997,275 @@ pub(crate) unsafe fn peer_atomics_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
     false
 }
 
-/// Ensures the GV100 hardware PCIe P2P Mailbox is programmed between `local_gpu` and
-/// `remote_gpu`, returning `local_gpu`'s 3-bit `peer_id` (0..7) for
-/// `NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` PTEs.
+
+/// Returns `true` when `dma_map_resource`-backed direct BAR1 PCIe P2P is explicitly allowed.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn pcie_direct_bar1_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+    // SAFETY: `RMAPI_NODE_PTR` is either null (checked below) or the live node published by
+    // `nv_rs_rmapi_node_init`, read under the caller's RM API node lock.
+    unsafe {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return false;
+        }
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        (&*ptr).gpus.pcie_direct_bar1_allowed_pair(gpu_a, gpu_b)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn pcie_direct_bar1_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
+    false
+}
+
+/// True when `force_p2p` includes the full `FORCE_P2P_BAR1_DIRECT_MASK` (`0x411`) or
+/// `sli_over_pcie` is enabled.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+pub(crate) unsafe fn direct_bar1_p2p_requested() -> bool {
+    // SAFETY: `RMAPI_NODE_PTR` is either null (checked below) or the live node published by
+    // `nv_rs_rmapi_node_init`; only scalar fields are read under the caller's node lock.
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        let gpus = &(&*ptr).gpus;
+        let required = nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
+        (gpus.force_p2p & required) == required || gpus.sli_over_pcie
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn direct_bar1_p2p_requested() -> bool {
+    false
+}
+
+/// True when `gpu_id` uses Maxwell MMU v1 page tables instead of MMU v2.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn is_mmu_v1(gpu_id: u32) -> bool {
+    // SAFETY: `RMAPI_NODE_PTR` is null-checked before dereference and remains live for the
+    // duration of the RM API node lock held by callers; `LIVE_ENGINES` is read by shared
+    // reference only under the same lock, which serializes engine-pool mutation.
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null()
+            && (&*ptr)
+                .gpus
+                .facts(gpu_id)
+                .is_some_and(|f| matches!(f.arch()[0], 0x110 | 0x120))
+        {
+            return true;
+        }
+        (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|e| !e.uses_mmu_v2())
+    }
+}
+
+/// True when `gpu_id` is a chip without the `0x139000` PCIe P2P mailbox registers (e.g. GM107).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn lacks_p2p_mailbox(gpu_id: u32) -> bool {
+    // SAFETY: `RMAPI_NODE_PTR` is null-checked before dereference and remains live for the
+    // duration of the RM API node lock held by callers; `LIVE_ENGINES` is read by shared
+    // reference only under the same lock, which serializes engine-pool mutation.
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() && (&*ptr).gpus.lacks_p2p_mailbox_for(gpu_id) {
+            return true;
+        }
+        (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|e| !e.has_p2p_mailbox())
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) fn lacks_p2p_mailbox(_gpu_id: u32) -> bool {
+    false
+}
+
+/// Returns `true` when `local_gpu` currently holds an active direct-BAR1 peer slot for `owner_gpu`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn has_direct_bar1_slot(local_gpu: u32, owner_gpu: u32) -> bool {
+    // SAFETY: `LIVE_ENGINES` is a static pool read by address only; the caller holds the RM API
+    // node lock, so no other thread mutates the engine table during this read.
+    unsafe { (*ptr::addr_of!(LIVE_ENGINES)).has_direct_bar1_slot(local_gpu, owner_gpu) }
+}
+
+/// Returns `true` when `gpu_id` sits behind a translating IOMMU.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn has_translating_iommu(gpu_id: u32) -> bool {
+    // SAFETY: `RMAPI_NODE_PTR` is null-checked before the dereference, and the node is live
+    // under the caller's RM API node lock.
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        !ptr.is_null() && (&*ptr).gpus.has_translating_iommu(gpu_id)
+    }
+}
+
+/// Read-only lookup of an existing reciprocal direct-BAR1 peer mapping; never modifies refcounts.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn lookup_direct_peer_bar1_bus(
+    local_gpu: u32,
+    owner_gpu: u32,
+    vram_off: u64,
+    len: u64,
+) -> Option<u64> {
+    // SAFETY: `LIVE_ENGINES` is read by shared reference only, under the caller's RM API node
+    // lock; the lookup does not modify refcounts or slots.
+    unsafe { (*ptr::addr_of!(LIVE_ENGINES)).direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len) }
+}
+
+/// Returns the generation token of the active direct-BAR1 peer slot on `local_gpu` for `owner_gpu`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn direct_bar1_slot_gen(local_gpu: u32, owner_gpu: u32) -> Option<u64> {
+    // SAFETY: `LIVE_ENGINES` is read by shared reference only, under the caller's RM API node
+    // lock.
+    unsafe { (*ptr::addr_of!(LIVE_ENGINES)).direct_bar1_slot_gen(local_gpu, owner_gpu) }
+}
+
+/// Pair setup can select direct BAR1, while peer-ID callers require hardware transport.
+pub(crate) fn p2p_setup_policy(gpu_a: u32, gpu_b: u32) -> Option<(bool, bool)> {
+    // SAFETY: Both setup callers hold the RM API node lock for these policy reads.
+    unsafe {
+        let direct = pcie_direct_bar1_allowed(gpu_a, gpu_b);
+        if !direct && !p2p_transport_allowed(gpu_a, gpu_b) {
+            return None;
+        }
+        let nvlink = nvlink_link_count(gpu_a, gpu_b) > 0 && nvlink_link_count(gpu_b, gpu_a) > 0;
+        let force_direct = direct && !nvlink;
+        if force_direct && !direct_bar1_pm_ready(gpu_a, gpu_b) {
+            return None;
+        }
+        Some((force_direct, pcie_p2p_allowed(gpu_a, gpu_b)))
+    }
+}
+
+pub(crate) fn direct_bar1_pm_ready(gpu_a: u32, gpu_b: u32) -> bool {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_a, gpu_b);
+        false
+    }
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    {
+        // The host engine fixtures have no PCI power state.
+        let _ = (gpu_a, gpu_b);
+        true
+    }
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    {
+        // SAFETY: The C query takes GPU IDs by value and checks live owners under its lock.
+        unsafe {
+            !nv_rs_rmapi_gpu_is_runtime_suspended(gpu_a)
+                && !nv_rs_rmapi_gpu_is_runtime_suspended(gpu_b)
+        }
+    }
+}
+
+/// Validates and retains one direct-BAR1 peer reference (creating the mapping or incrementing
+/// an existing slot's refcount). Returns `(bus_addr, slot_gen)` and never leaves an extra
+/// reference if range validation fails.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retain_direct_peer_bar1_bus(
+    local_gpu: u32,
+    owner_gpu: u32,
+    vram_off: u64,
+    len: u64,
+) -> Option<(u64, u64)> {
+    // SAFETY: `RMAPI_NODE_PTR` is null-checked before use and `LIVE_ENGINES` is borrowed mutably
+    // only here, under the caller's RM API node lock, for the duration of the setup call.
+    unsafe {
+        if !pcie_direct_bar1_allowed(local_gpu, owner_gpu) {
+            return None;
+        }
+        if !direct_bar1_pm_ready(local_gpu, owner_gpu) {
+            return None;
+        }
+        let end = vram_off.checked_add(len)?;
+        if end > bar1_identity_bytes(owner_gpu) {
+            return None;
+        }
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let gpus = &(&*ptr).gpus;
+        let bar0_a = gpus.bar0_phys(local_gpu)?;
+        let bar1_a = gpus.bar1_phys(local_gpu)?;
+        let bar0_b = gpus.bar0_phys(owner_gpu)?;
+        let bar1_b = gpus.bar1_phys(owner_gpu)?;
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        engines.setup_p2p_mailbox(
+            local_gpu, bar0_a, bar1_a, owner_gpu, bar0_b, bar1_b, true, false,
+        )?;
+        if let (Some(bus), Some(slot_gen)) = (
+            engines.direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len),
+            engines.direct_bar1_slot_gen(local_gpu, owner_gpu),
+        ) {
+            Some((bus, slot_gen))
+        } else {
+            engines.teardown_p2p_mailbox(local_gpu, owner_gpu);
+            None
+        }
+    }
+}
+
+/// Returns the DMA/bus address of `owner_gpu`'s VRAM at `[vram_off, vram_off + len)` via a
+/// direct-BAR1 (`dma_map_resource`) peer slot on `local_gpu`, returning `(bus, newly_acquired)`.
+/// Never increments a peer refcount on an out-of-window range, and releases any newly acquired
+/// pair if the final lookup fails.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+pub(crate) unsafe fn acquire_direct_peer_bar1_bus(
+    local_gpu: u32,
+    owner_gpu: u32,
+    vram_off: u64,
+    len: u64,
+) -> Option<(u64, bool)> {
+    // SAFETY: `LIVE_ENGINES` is read by shared reference for the existence check; the retain
+    // path below carries its own invariant under the caller's RM API node lock.
+    unsafe {
+        if (*ptr::addr_of!(LIVE_ENGINES)).has_direct_bar1_slot(local_gpu, owner_gpu) {
+            return lookup_direct_peer_bar1_bus(local_gpu, owner_gpu, vram_off, len)
+                .map(|bus| (bus, false));
+        }
+        retain_direct_peer_bar1_bus(local_gpu, owner_gpu, vram_off, len).map(|(bus, _)| (bus, true))
+    }
+}
+
+/// Returns the DMA/bus address of `owner_gpu`'s VRAM at `[vram_off, vram_off + len)` via a
+/// direct-BAR1 (`dma_map_resource`) peer slot on `local_gpu`, creating the slot if allowed.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+pub(crate) unsafe fn direct_peer_bar1_bus(
+    local_gpu: u32,
+    owner_gpu: u32,
+    vram_off: u64,
+    len: u64,
+) -> Option<u64> {
+    // SAFETY: forwards to `acquire_direct_peer_bar1_bus`; the caller holds the RM API node lock
+    // that protects `LIVE_ENGINES` and `RMAPI_NODE_PTR`.
+    unsafe { acquire_direct_peer_bar1_bus(local_gpu, owner_gpu, vram_off, len).map(|(b, _)| b) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn direct_peer_bar1_bus(
+    _local_gpu: u32,
+    _owner_gpu: u32,
+    _vram_off: u64,
+    _len: u64,
+) -> Option<u64> {
+    None
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Option<u8> {
     unsafe {
@@ -3026,8 +3288,28 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         let bar1_a = gpus.bar1_phys(local_gpu)?;
         let bar0_b = gpus.bar0_phys(remote_gpu)?;
         let bar1_b = gpus.bar1_phys(remote_gpu)?;
+        let has_nvlink =
+            nvlink_link_count(local_gpu, remote_gpu) > 0 && nvlink_link_count(remote_gpu, local_gpu) > 0;
+        let force_direct = !has_nvlink
+            && (lacks_p2p_mailbox(local_gpu)
+                || lacks_p2p_mailbox(remote_gpu)
+                || gpus.has_translating_iommu(local_gpu)
+                || gpus.has_translating_iommu(remote_gpu)
+                || engines.has_direct_bar1_slot(local_gpu, remote_gpu));
+        if force_direct {
+            return None;
+        }
         engines
-            .setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, remote_gpu, bar0_b, bar1_b)
+            .setup_p2p_mailbox(
+                local_gpu,
+                bar0_a,
+                bar1_a,
+                remote_gpu,
+                bar0_b,
+                bar1_b,
+                false,
+                true,
+            )
             .map(|(peer_a, _)| peer_a)
     }
 }
@@ -3079,9 +3361,7 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
             return None;
         }
         let _node_guard = RmapiNodeLockGuard::acquire();
-        if !p2p_transport_allowed(gpu_a, gpu_b) {
-            return None;
-        }
+        let (force_direct, allow_mailbox_fallback) = p2p_setup_policy(gpu_a, gpu_b)?;
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
             return None;
@@ -3091,14 +3371,58 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
         let bar1_a = gpus.bar1_phys(gpu_a)?;
         let bar0_b = gpus.bar0_phys(gpu_b)?;
         let bar1_b = gpus.bar1_phys(gpu_b)?;
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .setup_p2p_mailbox(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).setup_p2p_mailbox(
+            gpu_a,
+            bar0_a,
+            bar1_a,
+            gpu_b,
+            bar0_b,
+            bar1_b,
+            force_direct,
+            allow_mailbox_fallback,
+        )
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn setup_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32) -> Option<(u8, u8)> {
     None
+}
+
+/// Decrements refcount and tears down the peer link between `gpu_a` and `gpu_b` when the
+/// caller already holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn teardown_p2p_mailbox_pair_unlocked(gpu_a: u32, gpu_b: u32) {
+    // SAFETY: the caller holds the RM API node lock, so `LIVE_ENGINES` is exclusively borrowed
+    // here and no other thread observes the engine table during the teardown.
+    unsafe {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return;
+        }
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox(gpu_a, gpu_b);
+    }
+}
+
+/// Generation-guarded variant of [`teardown_p2p_mailbox_pair_unlocked`] for late page-tree
+/// teardowns, preventing release of a successor GPU pair that reused the same GPU IDs.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn teardown_p2p_mailbox_pair_gen_unlocked(
+    gpu_a: u32,
+    gpu_b: u32,
+    expected_gen: u64,
+) {
+    // SAFETY: the caller holds the RM API node lock (see `SysmemPageTree::destroy`), so
+    // `LIVE_ENGINES` is exclusively borrowed here for the generation-guarded teardown.
+    unsafe {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b || expected_gen == 0 {
+            return;
+        }
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox_gen(
+            gpu_a,
+            gpu_b,
+            expected_gen,
+        );
+    }
 }
 
 /// Decrements refcount and tears down the GV100 hardware PCIe P2P Mailbox between
@@ -3110,7 +3434,7 @@ pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) {
             return;
         }
         let _node_guard = RmapiNodeLockGuard::acquire();
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox(gpu_a, gpu_b);
+        teardown_p2p_mailbox_pair_unlocked(gpu_a, gpu_b);
     }
 }
 
@@ -5072,9 +5396,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_
 /// Retires any removed PCI handles whose DMA unmap was deferred solely due to a
 /// pending deferred cold IRQ close (after `retry_all_deferred_cold_irq_closes`
 /// has closed that PCI's IRQ owners). Returns `true` if any remain pending.
+///
+/// Acquires `RmapiNodeLockGuard` (`nv_rs_rmapi_lock`) before taking the IRQ table
+/// or UVM locks (lock order `rm_api` -> `node` -> `irq` / `UVM`), so
+/// `SysmemPageTree::destroy()` -> `teardown_p2p_mailbox_pair_gen_unlocked()` is
+/// serialized against concurrent P2P setup and teardown. Callers must not already
+/// hold `nv_rs_rmapi_lock` or `nv_rs_uvm_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn retire_deferred_irq_removed_pcis() -> bool {
+    // SAFETY: All callers (`CLOSE_SHUTDOWN_OWNER`, `nv_rs_uvm_reclaim_backings`, and
+    // `irq::reserve_deferred_close_slot`) run outside `RmapiNodeLockGuard` and `nv_rs_uvm_lock`.
+    let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
     crate::irq::retire_removed_pcis_for_closed_irqs(|pci| {
         // SAFETY: `pci` was retained by `nv_rs_pci_retain_removed_dma` before publication.
         if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
@@ -5113,6 +5446,14 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
         }
         // SAFETY: `pci` is the retained removed PCI handle recorded on `slot`.
         if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
+            drained = false;
+            continue;
+        }
+        // SAFETY: caller serializes `LIVE_ENGINES` under the RM API lock; borrow ends before teardown callbacks.
+        if !unsafe {
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                .unmap_direct_bar1_peers_for_removed_slot(slot, gpu_id, pci)
+        } {
             drained = false;
             continue;
         }
@@ -14835,40 +15176,40 @@ pub unsafe extern "C" fn nv_rs_rmapi_aer_finish_retirement(
         // SAFETY: The callback holds neither RM lock and the guard stays on this task.
         unsafe { crate::adapter_start::ApiGuard::try_acquire() }
     };
-    let Some((api, guard)) = aer_retry_until(deadline_ns, || {
+    let Some(recovered) = aer_retry_until(deadline_ns, || {
         let api = try_api()?;
         // SAFETY: The API lock precedes the node lock. On failure, drop API before retrying.
         let node = unsafe { RmapiNodeLockGuard::try_acquire() }?;
-        Some((api, node))
-    }) else {
+        if nv_rs_rmapi_runtime_retirement_pending(gpu_id, true) {
+            return Some(None);
+        }
+        // SAFETY: The node guard serializes access to both pools and C keeps the PCI lease pinned.
+        let res = unsafe {
+            let mut node = RMAPI_NODE_PTR.as_mut();
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            prepare_runtime_start(
+                node.as_deref_mut(),
+                &mut KernelOs,
+                engines,
+                gpu_id,
+                pci,
+                generation,
+                true,
+            )
+            .inspect(|_| {
+                if let Some(node) = node {
+                    node.classes
+                        .release_stopped_evictions(&mut KernelOs, engines, gpu_id);
+                }
+            })
+        };
+        drop(node);
+        drop(api);
+        res.ok().map(Some)
+    })
+    .flatten() else {
         return false;
     };
-    if nv_rs_rmapi_runtime_retirement_pending(gpu_id, true) {
-        return false;
-    }
-    // SAFETY: The node guard serializes access to both pools and C keeps the PCI lease pinned.
-    let Ok(recovered) = (unsafe {
-        let mut node = RMAPI_NODE_PTR.as_mut();
-        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        prepare_runtime_start(
-            node.as_deref_mut(),
-            &mut KernelOs,
-            engines,
-            gpu_id,
-            pci,
-            generation,
-            true,
-        )
-        .inspect(|_| {
-            if let Some(node) = node {
-                node.classes.release_stopped_evictions(&mut KernelOs, engines, gpu_id);
-            }
-        })
-    }) else {
-        return false;
-    };
-    drop(guard);
-    drop(api);
     if recovered {
         // Static exports were suspended across error_detected and now refer to old VRAM.
         // The C revocation takes the KMS lock, so neither RM lock may be held.
@@ -14883,6 +15224,149 @@ pub unsafe extern "C" fn nv_rs_rmapi_aer_finish_retirement(
             crate::uvm_interface_ffi::queue_backing_reclaim();
         }
     }
+    true
+}
+
+/// Lists distinct peer GPUs holding active inbound direct-BAR1 mappings to `target_gpu_id`.
+/// Returns `false` if either RM lock is currently contended so the caller can retry.
+///
+/// # Safety
+/// `out_gpu_ids` must be valid for `cap` elements when `cap > 0`, and `out_count` must be
+/// valid and non-null. Caller holds neither RM lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_inbound_direct_bar1_peers(
+    target_gpu_id: u32,
+    out_gpu_ids: *mut u32,
+    cap: u32,
+    out_count: *mut u32,
+) -> bool {
+    if out_count.is_null() || (cap > 0 && out_gpu_ids.is_null()) {
+        return false;
+    }
+    // SAFETY: Caller holds neither RM lock; the guard stays on this task.
+    let Some(_api) = (unsafe { crate::adapter_start::ApiGuard::try_acquire() }) else {
+        return false;
+    };
+    // SAFETY: API lock precedes node lock.
+    let Some(_node) = (unsafe { RmapiNodeLockGuard::try_acquire() }) else {
+        return false;
+    };
+    let mut peers = [(0u32, 0u64, false); crate::rmapi_engine::MAX_LIVE_GPUS];
+    // SAFETY: Node lock serializes `LIVE_ENGINES`.
+    let n = unsafe { (*ptr::addr_of!(LIVE_ENGINES)).inbound_direct_bar1_peers(target_gpu_id, &mut peers) };
+    let copy = n.min(cap as usize);
+    for (i, &(peer_gpu_id, _, _)) in peers[..copy].iter().enumerate() {
+        // SAFETY: Caller guaranteed `out_gpu_ids` is valid for `cap` elements.
+        unsafe { out_gpu_ids.add(i).write(peer_gpu_id) };
+    }
+    // SAFETY: `out_count` was checked non-null above.
+    unsafe { out_count.write(copy as u32) };
+    true
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_inbound_direct_bar1_peers(
+    _target_gpu_id: u32,
+    _out_gpu_ids: *mut u32,
+    _cap: u32,
+    out_count: *mut u32,
+) -> bool {
+    if !out_count.is_null() {
+        // SAFETY: `out_count` was checked non-null.
+        unsafe { out_count.write(0) };
+    }
+    true
+}
+
+/// Retries retirement of an inactive peer engine holding an inbound direct-BAR1 mapping to
+/// `target_gpu_id` using the peer's own verified `GpuLease` acquired from `pci_generation`
+/// outside held RM locks. Returns `false` if the peer is still active, removed, or could not
+/// retire before `timeout_ms`.
+///
+/// # Safety
+/// Caller runs in sleepable context with neither RM lock held.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_aer_retire_inactive_peer(
+    target_gpu_id: u32,
+    peer_gpu_id: u32,
+    timeout_ms: u32,
+    peer_post_reset: bool,
+) -> bool {
+    let deadline_ns = crate::clock::LinuxClock
+        .monotonic_ns()
+        .saturating_add(u64::from(timeout_ms) * 1_000_000);
+    let try_api = || {
+        // SAFETY: Caller holds neither RM lock and the guard stays on this task.
+        unsafe { crate::adapter_start::ApiGuard::try_acquire() }
+    };
+    aer_retry_until(deadline_ns, || {
+        let lookup = {
+            let _api = try_api()?;
+            // SAFETY: API lock precedes node lock.
+            let _node = unsafe { RmapiNodeLockGuard::try_acquire() }?;
+            let mut peers = [(0u32, 0u64, false); crate::rmapi_engine::MAX_LIVE_GPUS];
+            // SAFETY: Node lock serializes `LIVE_ENGINES`.
+            let n = unsafe {
+                (*ptr::addr_of!(LIVE_ENGINES)).inbound_direct_bar1_peers(target_gpu_id, &mut peers)
+            };
+            peers[..n].iter().copied().find(|&(gid, _, _)| gid == peer_gpu_id)
+        };
+        let Some((_, peer_gen, is_active)) = lookup else {
+            return Some(true);
+        };
+        if is_active || peer_gen == 0 {
+            return Some(false);
+        }
+        // SAFETY: Neither RM lock is held while acquiring or dropping `peer_lease`.
+        let Some(peer_lease) = (unsafe { crate::gpu_registry::acquire_by_generation(peer_gen) })
+        else {
+            return Some(false);
+        };
+        let peer_pci = peer_lease.pci_token();
+        let retired = {
+            let Some(_api) = try_api() else {
+                drop(peer_lease);
+                return None;
+            };
+            // SAFETY: API lock precedes node lock.
+            let Some(_node) = (unsafe { RmapiNodeLockGuard::try_acquire() }) else {
+                drop(peer_lease);
+                return None;
+            };
+            // SAFETY: Node lock serializes `LIVE_ENGINES`, and `peer_lease` keeps `peer_pci` live.
+            let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+            let ok = engines.retry_inactive_peer_retirement_for_target(
+                target_gpu_id,
+                peer_gpu_id,
+                peer_pci,
+                peer_gen,
+                peer_post_reset,
+            );
+            publish_retirement_pending_locked(engines);
+            ok
+        };
+        // Both RM locks are already dropped before dropping `peer_lease`.
+        drop(peer_lease);
+        if retired {
+            Some(true)
+        } else {
+            None
+        }
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_aer_retire_inactive_peer(
+    _target_gpu_id: u32,
+    _peer_gpu_id: u32,
+    _timeout_ms: u32,
+    _peer_post_reset: bool,
+) -> bool {
     true
 }
 
@@ -24666,6 +25150,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_v100_bar1_p2p(node: *mut Node, enabled:
             return EINVAL;
         }
         (&mut *node).gpus.props.v100_bar1_p2p = enabled != 0;
+        0
+    }
+}
+
+
+/// Enables/disables opt-in bridgeless PCIe-SLI peer topology (`sli_over_pcie` module param).
+///
+/// # Safety
+/// `node` was initialized; the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_sli_over_pcie(node: *mut Node, enable: bool) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        (&mut *node).gpus.sli_over_pcie = enable;
         0
     }
 }

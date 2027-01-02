@@ -109,8 +109,10 @@ pub struct GpuTable {
     util_logs: [UtilLog; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
-    /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
+    /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics; `0x411` enables direct BAR1 P2P).
     pub force_p2p: u32,
+    /// Opt-in bridgeless PCIe-SLI peer topology (`sli_over_pcie`, default `false`).
+    pub sli_over_pcie: bool,
     pub props: SystemProps,
 }
 
@@ -146,6 +148,7 @@ impl GpuTable {
             util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
             force_p2p: FORCE_P2P_DEFAULT,
+            sli_over_pcie: false,
             props: SystemProps::new(),
         }
     }
@@ -339,12 +342,20 @@ impl GpuTable {
         self.slot_of_gpu(gpu_id)
             .is_some_and(|slot| self.translating_iommu[slot])
     }
+    /// Returns `true` when `gpu_a` and `gpu_b` are distinct present GPUs with the same non-zero PCI device ID.
+    pub fn same_pci_device_id(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return false;
+        }
+        let dev_a = self.pci_device_id(gpu_a).filter(|&d| d != 0);
+        let dev_b = self.pci_device_id(gpu_b).filter(|&d| d != 0);
+        matches!((dev_a, dev_b), (Some(a), Some(b)) if a == b)
+    }
 
     /// Whether raw physical BAR0/BAR1 PCIe P2P is permitted for this pair.
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
         self.pcie_p2p_status(gpu_a, gpu_b) == PcieP2pStatus::Allowed
     }
-
     /// Whether the opt-in `v100_bar1_p2p` routes peer video memory between `gpu_a` and `gpu_b` through
     /// the owner's BAR1 window instead of the P2P mailbox (stock divergence SD-5488): the option is
     /// on, both GPUs are GV100, PCIe P2P is allowed for the pair and neither has an active NVLink to the
@@ -384,6 +395,42 @@ impl GpuTable {
             && self.root_ports[b].vendor != 0
             && self.root_ports[a].bdf == self.root_ports[b].bdf;
         same_root_port || (self.atomic_root_route[a] && self.atomic_root_route[b])
+    }
+
+    /// Returns `true` when `dma_map_resource`-backed direct BAR1 PCIe P2P is enabled for two
+    /// non-GSP-RM GPUs: either explicitly via `FORCE_P2P_BAR1_DIRECT_MASK` (`0x411`), or via
+    /// `sli_over_pcie` for two GPUs sharing the same non-zero PCI device ID.
+    /// Rejects cross-root-port pairs flagged by `RootPortErratum` (SD-5181).
+    /// GSP-RM (GA10x+) GPUs use the raw BAR1 path in `gsp_route::pcie_peer_bar1` and must
+    /// never be admitted behind a translating IOMMU by `FORCE_P2P_BAR1_DIRECT`.
+    pub fn pcie_direct_bar1_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        let required = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
+        gpu_a != gpu_b
+            && self.slot_of_gpu(gpu_a).is_some()
+            && self.slot_of_gpu(gpu_b).is_some()
+            && self.pcie_p2p_status(gpu_a, gpu_b) != PcieP2pStatus::RootPortErratum
+            && ((self.force_p2p & required) == required
+                || (self.sli_over_pcie && self.same_pci_device_id(gpu_a, gpu_b)))
+            && !self.uses_gsp_rm_for(gpu_a)
+            && !self.uses_gsp_rm_for(gpu_b)
+    }
+
+    pub fn uses_gsp_rm_for(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| gpu.facts.as_ref())
+            .is_some_and(|facts| facts.uses_gsp_rm())
+    }
+
+    pub fn lacks_p2p_mailbox_for(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| gpu.facts.as_ref()?.maxwell_pascal_chip())
+            .is_some_and(|chip| !chip.id.has_p2p_mailbox())
     }
 }
 
@@ -1025,12 +1072,20 @@ impl SystemView for GpuTable {
     /// Whether `gpu_id`'s chip is known to have no PCIe P2P mailbox. A GPU without facts, which
     /// no probed GPU is, does not count as one.
     fn lacks_p2p_mailbox(&self, gpu_id: u32) -> bool {
+        self.lacks_p2p_mailbox_for(gpu_id)
+    }
+    fn sli_over_pcie(&self) -> bool {
+        self.sli_over_pcie
+    }
+    fn pci_device_id(&self, gpu_id: u32) -> Option<u16> {
         self.gpus
             .iter()
             .flatten()
             .find(|gpu| gpu.card.gpu_id == gpu_id)
-            .and_then(|gpu| gpu.facts.as_ref()?.maxwell_pascal_chip())
-            .is_some_and(|chip| !chip.id.has_p2p_mailbox())
+            .map(|gpu| gpu.card.pci_info.device_id)
+    }
+    fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        self.pcie_p2p_allowed_pair(gpu_a, gpu_b) || self.pcie_direct_bar1_allowed_pair(gpu_a, gpu_b)
     }
     fn pcie_p2p_status(&self, gpu_a: u32, gpu_b: u32) -> PcieP2pStatus {
         let Some((a, b)) = self.slot_of_gpu(gpu_a).zip(self.slot_of_gpu(gpu_b)) else {
@@ -1040,7 +1095,9 @@ impl SystemView for GpuTable {
             return PcieP2pStatus::RootPortErratum;
         }
         // Stock divergence SD-5181: product, switch allowlist and passthrough gates remain unlocked.
-        if (self.force_p2p & FORCE_P2P_DEFAULT) == 0
+        let opted_in = (self.force_p2p & FORCE_P2P_DEFAULT) != 0
+            || (self.sli_over_pcie && self.same_pci_device_id(gpu_a, gpu_b));
+        if !opted_in
             || self.translating_iommu[a]
             || self.translating_iommu[b]
             || self.lacks_p2p_mailbox(gpu_a)
@@ -2073,5 +2130,110 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn partial_direct_bar1_mask_does_not_pass_direct_admission() {
+        let mut table = GpuTable::new();
+        let make_gpu = |bus: u8, minor: u32| Gpu {
+            card: card(bus, minor),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        assert_eq!(table.add(make_gpu(0x04, 0)), Ok(0));
+        assert_eq!(table.add(make_gpu(0x17, 1)), Ok(1));
+
+        table.force_p2p = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT | 0x01;
+        assert!(table.pcie_p2p_allowed_pair(0x0400, 0x1700));
+        assert!(!table.pcie_direct_bar1_allowed_pair(0x0400, 0x1700));
+
+        table.force_p2p = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
+        assert!(table.pcie_p2p_allowed_pair(0x0400, 0x1700));
+        assert!(table.pcie_direct_bar1_allowed_pair(0x0400, 0x1700));
+
+        // Unregistered/removed endpoints must fail closed for direct BAR1 as well (#3764).
+        assert!(!table.pcie_direct_bar1_allowed_pair(0x0400, 0x9900));
+        table.remove(0x1700).unwrap();
+        assert!(!table.pcie_direct_bar1_allowed_pair(0x0400, 0x1700));
+    }
+
+    #[test]
+    fn sli_over_pcie_requires_identical_pci_device_id() {
+        let mut table = GpuTable::new();
+        let make_gpu = |bus: u8, minor: u32, dev_id: u16| {
+            let mut g = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: None,
+                opens: 0,
+            };
+            g.card.pci_info.device_id = dev_id;
+            g
+        };
+        assert_eq!(table.add(make_gpu(0x04, 0, 0x13ba)), Ok(0));
+        assert_eq!(table.add(make_gpu(0x17, 1, 0x13ba)), Ok(1));
+        assert_eq!(table.add(make_gpu(0x65, 2, 0x1db5)), Ok(2));
+
+        table.force_p2p = 0;
+        table.sli_over_pcie = true;
+        assert!(table.pcie_p2p_allowed_pair(0x0400, 0x1700));
+        assert!(table.pcie_direct_bar1_allowed_pair(0x0400, 0x1700));
+        assert!(!table.pcie_p2p_allowed_pair(0x0400, 0x6500));
+        assert!(!table.pcie_direct_bar1_allowed_pair(0x0400, 0x6500));
+
+        // Explicit full force_p2p mask still admits mixed non-GSP pairs.
+        table.force_p2p = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
+        table.sli_over_pcie = false;
+        assert!(table.pcie_direct_bar1_allowed_pair(0x0400, 0x6500));
+    }
+
+    /// SD-5181 still applies to both direct-BAR1 opt-ins: GPUs below two different Broadwell-EP root ports
+    /// (8086:6f04, on stock's cross-root P2P erratum list) are refused, below one root port they are not.
+    #[test]
+    fn direct_bar1_opt_ins_keep_the_cross_root_port_erratum() {
+        let root = |bdf: u32| PciePort {
+            vendor: 0x8086,
+            device: 0x6f04,
+            bdf,
+        };
+        let mut table = GpuTable::new();
+        for (bus, minor) in [(0x04u8, 0u32), (0x82, 1), (0x05, 2)] {
+            let mut gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: None,
+                opens: 0,
+            };
+            gpu.card.pci_info.device_id = 0x13ba;
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+        }
+        table.set_pcie_root_port(0x0400, root(0x0000_0010));
+        table.set_pcie_root_port(0x8200, root(0x0080_0010));
+        table.set_pcie_root_port(0x0500, root(0x0000_0010));
+
+        for (force_p2p, sli_over_pcie) in [
+            (crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK, false),
+            (0, true),
+        ] {
+            table.force_p2p = force_p2p;
+            table.sli_over_pcie = sli_over_pcie;
+            assert!(
+                SystemView::pcie_p2p_status(&table, 0x0400, 0x8200)
+                    == PcieP2pStatus::RootPortErratum
+            );
+            assert!(!table.pcie_direct_bar1_allowed_pair(0x0400, 0x8200));
+            assert!(!table.pcie_direct_bar1_allowed_pair(0x8200, 0x0400));
+            assert!(!SystemView::pcie_p2p_allowed(&table, 0x0400, 0x8200));
+            // Same root port: not the erratum path.
+            assert!(table.pcie_direct_bar1_allowed_pair(0x0400, 0x0500));
+            assert!(SystemView::pcie_p2p_allowed(&table, 0x0400, 0x0500));
+        }
     }
 }

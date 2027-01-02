@@ -87,6 +87,10 @@ unsafe extern "C" {
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_disconnected(pci: *mut c_void) -> bool;
+    #[cfg(all(not(test), not(feature = "host"), not(nv_rs_edu_guest)))]
+    fn nv_rs_pci_map_peer_bar1(local: *mut c_void, remote_phys: u64, size: u64) -> u64;
+    #[cfg(all(not(test), not(feature = "host"), not(nv_rs_edu_guest)))]
+    fn nv_rs_pci_unmap_peer_bar1(local: *mut c_void, dma_addr: u64, size: u64);
     fn nv_rs_os_schedule_tick();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -2457,13 +2461,20 @@ impl ScrubCeState {
     }
 }
 
-/// One GV100 hardware P2P peer slot (`peer_id` in `0..8`, NVLink HSHUB or PCIe Mailbox).
+static NEXT_P2P_SLOT_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// One GV100/Maxwell hardware P2P peer slot (`peer_id` in `0..8`, NVLink HSHUB, PCIe Mailbox,
+/// or direct PCIe BAR1 mapped via `dma_map_resource`).
 #[derive(Clone, Copy)]
 pub struct P2pPeerSlot {
     pub remote_gpu_id: u32,
     pub remote_peer_id: u8,
     pub refcount: u32,
     pub is_nvlink: bool,
+    pub is_direct_bar1: bool,
+    pub peer_bar1_dma: u64,
+    pub peer_bar1_size: u64,
+    pub slot_gen: u64,
 }
 
 impl P2pPeerSlot {
@@ -2473,8 +2484,44 @@ impl P2pPeerSlot {
             remote_peer_id: 0,
             refcount: 0,
             is_nvlink: false,
+            is_direct_bar1: false,
+            peer_bar1_dma: 0,
+            peer_bar1_size: 0,
+            slot_gen: 0,
         }
     }
+}
+
+// stock divergence SD-3240: opt-in direct-BAR1 P2P maps peer BAR1 via dma_map_resource.
+#[cfg(all(not(test), not(feature = "host"), not(nv_rs_edu_guest)))]
+#[inline(never)]
+fn pci_map_peer_bar1(local_pci: *mut c_void, remote_phys: u64, size: u64) -> u64 {
+    // SAFETY: `local_pci` is the live PCI handle of an active engine (or null, which the C
+    // side rejects), and `remote_phys`/`size` are plain scalars validated by the caller.
+    unsafe { nv_rs_pci_map_peer_bar1(local_pci, remote_phys, size) }
+}
+
+#[cfg(all(not(test), not(feature = "host"), not(nv_rs_edu_guest)))]
+#[inline(never)]
+fn pci_unmap_peer_bar1(local_pci: *mut c_void, dma_addr: u64, size: u64) {
+    // SAFETY: `local_pci` is the live PCI handle (or null, which the C side rejects) and
+    // `dma_addr`/`size` are the exact pair returned by `pci_map_peer_bar1` for this slot.
+    unsafe { nv_rs_pci_unmap_peer_bar1(local_pci, dma_addr, size) }
+}
+
+#[cfg(any(test, feature = "host", nv_rs_edu_guest))]
+#[inline(never)]
+fn pci_map_peer_bar1(_local_pci: *mut c_void, remote_phys: u64, _size: u64) -> u64 {
+    remote_phys
+}
+
+#[cfg(any(test, feature = "host", nv_rs_edu_guest))]
+#[inline(never)]
+fn pci_unmap_peer_bar1(local_pci: *mut c_void, dma_addr: u64, size: u64) {
+    #[cfg(test)]
+    tests::record_peer_bar1_unmap(local_pci, dma_addr, size);
+    #[cfg(not(test))]
+    let _ = (local_pci, dma_addr, size);
 }
 
 /// Active hardware architecture HAL mode for one `LiveEngine` instance.
@@ -12563,6 +12610,12 @@ impl LiveEngine {
         !self.irq_handle.is_null() || self.irq_armed || self.aer_irq_mask_pending
     }
 
+    fn has_direct_bar1_peer_mappings(&self) -> bool {
+        self.p2p_peers
+            .iter()
+            .any(|slot| slot.is_direct_bar1 && slot.peer_bar1_dma != 0)
+    }
+
     fn has_retirement_work(&self) -> bool {
         #[cfg(not(nv_rs_edu_guest))]
         if self.deferred_bar1.is_some() || self.aer_flush.is_some() || !self.removing_pci.is_null() {
@@ -12574,12 +12627,18 @@ impl LiveEngine {
             || self.has_pascal_userd_bar1()
             || self.dyn_bar1_restore_pending()
             || self.has_bar1_pinned_vram()
+            || self.has_direct_bar1_peer_mappings()
             || self.fault_ring.off_unconfirmed()
             || self.maxwell_flush.is_some()
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    fn retry_retirement_inner(&mut self, pci: *mut c_void, stop_fault_poll: bool) -> (bool, bool) {
+    fn retry_retirement_inner(
+        &mut self,
+        pci: *mut c_void,
+        preserve_bar1_translations: bool,
+        stop_fault_poll: bool,
+    ) -> (bool, bool) {
         if self.aer_flush.is_some() {
             if crate::bar1_bringup::RuntimeFlush::retire_pending(&mut self.aer_flush, pci).is_err() {
                 return (false, false);
@@ -12588,12 +12647,16 @@ impl LiveEngine {
                 self.gpu_id = 0;
             }
         }
-        self.retry_retirement_with_flush(pci, stop_fault_poll, None)
+        self.retry_retirement_with_flush(pci, preserve_bar1_translations, stop_fault_poll, None)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
-    fn retry_retirement_after_aer_reset(&mut self, pci: *mut c_void) -> (bool, bool) {
+    fn retry_retirement_after_aer_reset(
+        &mut self,
+        pci: *mut c_void,
+        preserve_bar1_translations: bool,
+    ) -> (bool, bool) {
         use crate::bar1_bringup::RuntimeFlush;
 
         if RuntimeFlush::retire_pending(&mut self.aer_flush, pci).is_err() {
@@ -12604,7 +12667,12 @@ impl LiveEngine {
         };
         let gpu_id = self.gpu_id;
         let mut enable_aer_flush = || flush.program(pci, true);
-        let (mut retired, stopped) = self.retry_retirement_with_flush(pci, false, Some(&mut enable_aer_flush));
+        let (mut retired, stopped) = self.retry_retirement_with_flush(
+            pci,
+            preserve_bar1_translations,
+            false,
+            Some(&mut enable_aer_flush),
+        );
         self.aer_flush = Some(flush);
         if RuntimeFlush::retire_pending(&mut self.aer_flush, pci).is_err() {
             self.gpu_id = gpu_id;
@@ -12619,6 +12687,7 @@ impl LiveEngine {
             && !self.has_pascal_userd_bar1()
             && !self.dyn_bar1_restore_pending()
             && !self.has_bar1_pinned_vram()
+            && !self.has_direct_bar1_peer_mappings()
             && !self.fault_ring.off_unconfirmed()
         {
             self.pci = pci;
@@ -12639,6 +12708,7 @@ impl LiveEngine {
     fn retry_retirement_with_flush(
         &mut self,
         pci: *mut c_void,
+        preserve_bar1_translations: bool,
         stop_fault_poll: bool,
         enable_aer_flush: Option<&mut dyn FnMut() -> Result<(), i32>>,
     ) -> (bool, bool) {
@@ -12649,6 +12719,7 @@ impl LiveEngine {
             && !self.has_pascal_userd_bar1()
             && !self.dyn_bar1_restore_pending()
             && !self.has_bar1_pinned_vram()
+            && !self.has_direct_bar1_peer_mappings()
             && !self.fault_ring.off_unconfirmed()
             && self.maxwell_flush.is_none()
         {
@@ -12656,41 +12727,92 @@ impl LiveEngine {
         }
         self.pci = pci;
         self.active = true;
-        self.deactivate_with_flush(stop_fault_poll, enable_aer_flush)
+        self.deactivate_with_flush(preserve_bar1_translations, stop_fault_poll, enable_aer_flush)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
     #[allow(dead_code)]
     fn retry_retirement(&mut self, pci: *mut c_void) -> bool {
-        self.retry_retirement_inner(pci, true).0
+        self.retry_retirement_inner(pci, false, true).0
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn retry_deferred_retirement_inner(
+        &mut self,
+        pci: *mut c_void,
+        preserve_bar1_translations: bool,
+        stop_fault_poll: bool,
+    ) -> (bool, bool) {
+        if preserve_bar1_translations {
+            // Keep `self.deferred_bar1` held so owner BAR1 is not restored while inbound
+            // direct-BAR1 mappings still reference it.
+            return self.retry_retirement_inner(pci, true, stop_fault_poll);
+        }
+        if let Some(mut bar1) = self.deferred_bar1.take() {
+            let saved_gpu_id = self.gpu_id;
+            let mut stopped_inner = false;
+            let res = bar1.finish_deferred_runtime_hold(pci, false, |_| {
+                let (r, st) = self.retry_retirement_inner(pci, false, stop_fault_poll);
+                stopped_inner |= st;
+                r
+            });
+            if res.is_err() {
+                self.gpu_id = saved_gpu_id;
+                self.deferred_bar1 = Some(bar1);
+                (false, stopped_inner)
+            } else {
+                if !self.has_retirement_work() {
+                    self.gpu_id = 0;
+                }
+                (!self.has_retirement_work(), stopped_inner)
+            }
+        } else {
+            self.retry_retirement_inner(pci, false, stop_fault_poll)
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn retry_deferred_retirement_after_aer_reset(
+        &mut self,
+        pci: *mut c_void,
+        preserve_bar1_translations: bool,
+    ) -> (bool, bool) {
+        if preserve_bar1_translations {
+            return self.retry_retirement_after_aer_reset(pci, true);
+        }
+        if let Some(mut bar1) = self.deferred_bar1.take() {
+            let saved_gpu_id = self.gpu_id;
+            let mut stopped_inner = false;
+            let res = bar1.finish_deferred_runtime_hold(pci, true, |enable_aer_flush| {
+                let (r, st) = self.retry_retirement_with_flush(pci, false, false, enable_aer_flush);
+                stopped_inner |= st;
+                r
+            });
+            if res.is_err() {
+                self.gpu_id = saved_gpu_id;
+                self.deferred_bar1 = Some(bar1);
+                (false, stopped_inner)
+            } else {
+                if !self.has_retirement_work() {
+                    self.gpu_id = 0;
+                }
+                (!self.has_retirement_work(), stopped_inner)
+            }
+        } else {
+            self.retry_retirement_after_aer_reset(pci, false)
+        }
     }
 
     #[cfg(not(nv_rs_edu_guest))]
     #[allow(dead_code)]
     fn retry_deferred_retirement_with_pci(&mut self, pci: *mut c_void) -> bool {
-        if let Some(mut bar1) = self.deferred_bar1.take() {
-            let saved_gpu_id = self.gpu_id;
-            if bar1
-                .finish_deferred_runtime_hold(pci, false, |_| self.retry_retirement(pci))
-                .is_err()
-            {
-                self.gpu_id = saved_gpu_id;
-                self.deferred_bar1 = Some(bar1);
-                false
-            } else {
-                if !self.has_retirement_work() {
-                    self.gpu_id = 0;
-                }
-                !self.has_retirement_work()
-            }
-        } else {
-            self.retry_retirement(pci)
-        }
+        self.retry_deferred_retirement_inner(pci, false, true).0
     }
 
     #[inline(never)]
     pub fn deactivate(&mut self) -> bool {
-        self.deactivate_inner(true).0
+        self.deactivate_inner(false, true).0
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -12715,13 +12837,18 @@ impl LiveEngine {
     }
 
     #[inline(never)]
-    fn deactivate_inner(&mut self, stop_fault_poll: bool) -> (bool, bool) {
-        self.deactivate_with_flush(stop_fault_poll, None)
+    fn deactivate_inner(
+        &mut self,
+        preserve_bar1_translations: bool,
+        stop_fault_poll: bool,
+    ) -> (bool, bool) {
+        self.deactivate_with_flush(preserve_bar1_translations, stop_fault_poll, None)
     }
 
     #[inline(never)]
     fn deactivate_with_flush(
         &mut self,
+        preserve_bar1_translations: bool,
         stop_fault_poll: bool,
         enable_aer_flush: Option<&mut dyn FnMut() -> Result<(), i32>>,
     ) -> (bool, bool) {
@@ -12739,7 +12866,17 @@ impl LiveEngine {
         self.scrub_ce.timeout_reported = false;
         let after_aer_reset = enable_aer_flush.is_some();
         self.aer_irq_mask_pending |= after_aer_reset;
-        let mut gv100_bar1_clean = after_aer_reset || self.restore_gv100_runtime_bar1();
+        let mut gv100_bar1_clean = if after_aer_reset {
+            true
+        } else {
+            let dyn_bar1_clean = self.restore_dynamic_bar1().is_ok();
+            let ext_bar1_clean = if preserve_bar1_translations {
+                false
+            } else {
+                self.restore_bar1_extended_pde1().is_ok()
+            };
+            dyn_bar1_clean && ext_bar1_clean
+        };
         let (fault_ring_clean, stopped_fault_ring) = if stop_fault_poll {
             (self.disable_replayable_fault_buffer_checked().is_ok(), false)
         } else {
@@ -12998,7 +13135,12 @@ impl LiveEngine {
                 self.pci = core::ptr::null_mut();
                 return (false, stopped_fault_ring);
             }
-            gv100_bar1_clean = self.restore_gv100_runtime_bar1();
+            gv100_bar1_clean = if preserve_bar1_translations {
+                let _ = self.restore_dynamic_bar1();
+                false
+            } else {
+                self.restore_gv100_runtime_bar1()
+            };
         }
         // Keep hidden-BAR2 method-buffer mappings and plan intact while channel/runlist
         // retirement or GR idle remains unconfirmed so hardware retains its fault buffers
@@ -13030,14 +13172,69 @@ impl LiveEngine {
                 if slot.remote_gpu_id != 0 {
                     if slot.is_nvlink {
                         nv_rs_core::gpu::nvlink_gv100::clear_hshub_peer(self, peer_id as u8);
+                        // SAFETY: `peer_id` is in `0..8` and `self.p2p_peers` is a live array
+                        // owned by this engine; the write is a plain slot reset.
+                        unsafe {
+                            core::ptr::write_volatile(
+                                &mut self.p2p_peers[peer_id],
+                                P2pPeerSlot::empty(),
+                            )
+                        };
+                    } else if slot.is_direct_bar1 {
+                        // Retain direct DMA mappings until channel/GR quiescence is confirmed
+                        // so an unstopped channel cannot fault against an unmapped IOVA.
+                        if quiesced {
+                            if slot.peer_bar1_dma != 0 {
+                                pci_unmap_peer_bar1(
+                                    self.pci,
+                                    slot.peer_bar1_dma,
+                                    slot.peer_bar1_size,
+                                );
+                            }
+                            // SAFETY: `peer_id` is in `0..8` and the slot is owned by this
+                            // engine under the RM API lock; the write is a plain slot reset.
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    &mut self.p2p_peers[peer_id],
+                                    P2pPeerSlot::empty(),
+                                )
+                            };
+                        } else {
+                            let mut retained = slot;
+                            retained.refcount = 0;
+                            // SAFETY: `peer_id` is in `0..8` and the slot is owned by this
+                            // engine under the RM API lock; the write stores the retained copy.
+                            unsafe {
+                                core::ptr::write_volatile(&mut self.p2p_peers[peer_id], retained)
+                            };
+                        }
                     } else {
                         self.destroy_p2p_mailbox_slot(peer_id as u8);
+                        // SAFETY: `peer_id` is in `0..8` and the slot is owned by this engine
+                        // under the RM API lock; the write is a plain slot reset.
+                        unsafe {
+                            core::ptr::write_volatile(
+                                &mut self.p2p_peers[peer_id],
+                                P2pPeerSlot::empty(),
+                            )
+                        };
                     }
                 }
             }
-        }
-        for slot in self.p2p_peers.iter_mut() {
-            unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
+        } else {
+            for slot in self.p2p_peers.iter_mut() {
+                if slot.is_direct_bar1 && slot.peer_bar1_dma != 0 {
+                    // Retain the unmapped direct-BAR1 record until a quiesced teardown with a
+                    // valid PCI handle or `retire_removed_pci` can unmap it.
+                    let mut retained = *slot;
+                    retained.refcount = 0;
+                    // SAFETY: `slot` is an element of `self.p2p_peers`, exclusively borrowed here.
+                    unsafe { core::ptr::write_volatile(slot, retained) };
+                } else {
+                    // SAFETY: `slot` is an element of `self.p2p_peers`, exclusively borrowed here.
+                    unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
+                }
+            }
         }
         self.nvlink_ready = false;
         self.nvlink_phy_init_done = false;
@@ -13285,11 +13482,39 @@ impl LiveEngine {
         (retired, stopped_fault_ring)
     }
 
+    /// Whether this engine's chip implements the `0x139000` PCIe P2P mailbox registers.
+    pub fn has_p2p_mailbox(&self) -> bool {
+        match self.arch_mode {
+            EngineArchMode::Maxwell(c) | EngineArchMode::Pascal(c) => c.has_p2p_mailbox(),
+            EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => true,
+        }
+    }
+
+    /// Whether this engine uses Maxwell MMU v1 page tables (40-bit sysmem/peer BAR1 ceiling).
+    pub fn is_mmu_v1(&self) -> bool {
+        matches!(self.arch_mode, EngineArchMode::Maxwell(_))
+    }
+
+    /// Effective mapped size of this engine's static 1:1 BAR1 identity window.
+    pub fn effective_bar1_identity_bytes(&self) -> u64 {
+        if self.bar1_identity_base == 0 {
+            return match self.arch_mode {
+                EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_) => self.bar1_identity_bytes,
+                _ => 0,
+            };
+        }
+        if self.bar1_ext_bytes != 0 {
+            self.bar1_ext_bytes
+        } else {
+            self.bar1_identity_bytes
+        }
+    }
+
     /// Clears one GV100 hardware PCIe P2P Mailbox peer slot (`_nv018452rm`
     /// `busDestroyMailbox_GP100`/`GV100`).
     #[inline(never)]
     pub fn destroy_p2p_mailbox_slot(&self, peer_id: u8) {
-        if self.pci.is_null() || peer_id >= 8 {
+        if self.pci.is_null() || peer_id >= 8 || !self.has_p2p_mailbox() {
             return;
         }
         let off = u64::from(peer_id) * 0x40;
@@ -14320,6 +14545,22 @@ impl LiveEngine {
         }
         #[cfg(nv_rs_edu_guest)]
         let _ = arm_irq;
+        // Only a stable physical BAR1 exposes VRAM starting at offset zero.
+        // The USERD page tables and dynamic apertures map selected pages.
+        self.bar1_identity_base = 0;
+        self.bar1_identity_bytes = 0;
+        if vram_probed
+            && !self.has_pascal_userd_bar1()
+            && !self.dyn_bar1_restore_pending()
+            && self.wait_pascal_bar1_bind()
+            && self.read_pri_register(nv_rs_core::mmu::bar1_setup::BAR1_BLOCK) == Some(0)
+        {
+            let mut aperture = 0;
+            // SAFETY: Activation holds the live PCI lease and aperture is writable.
+            if unsafe { nv_rs_pci_bar1_bytes(pci, &mut aperture) } == 0 {
+                self.bar1_identity_bytes = aperture.min(floor);
+            }
+        }
         self.start_pex_util_counters();
         Ok(())
     }
@@ -18464,11 +18705,21 @@ impl LiveEnginePool {
                         link.remote_link = 0;
                     }
                 }
+                for peer_id in 0..8usize {
+                    let slot = eng.p2p_peers[peer_id];
+                    if slot.remote_gpu_id == gpu_id && slot.is_direct_bar1 {
+                        // Mark the inbound direct-BAR1 route unavailable so new lookups
+                        // refuse it, but retain the DMA mapping until this surviving engine
+                        // itself retires and confirms quiescence.
+                        eng.p2p_peers[peer_id].refcount = 0;
+                    }
+                }
             }
         }
+        let has_inbound = self.has_inbound_direct_bar1_to(gpu_id);
         for (idx, eng) in self.engines.iter_mut().enumerate() {
             if eng.gpu_id == gpu_id && (eng.active || !eng.pci.is_null()) {
-                let (clean, eng_stopped) = eng.deactivate_inner(false);
+                let (clean, eng_stopped) = eng.deactivate_inner(has_inbound, false);
                 if eng_stopped {
                     stopped_fault_ring = true;
                     retired_mask |= 1u32 << idx;
@@ -18479,7 +18730,108 @@ impl LiveEnginePool {
             }
         }
         self.finish_stopped_fault_rings(stopped_fault_ring, retired_mask);
-        all_clean && !self.has_retained_recovery(gpu_id)
+        all_clean && !self.has_retained_recovery(gpu_id) && !self.has_inbound_direct_bar1_to(gpu_id)
+    }
+
+    fn has_inbound_direct_bar1_from(&self, peer_gpu_id: u32, target_gpu_id: u32) -> bool {
+        self.engines.iter().any(|eng| {
+            eng.gpu_id == peer_gpu_id
+                && eng.p2p_peers.iter().any(|slot| {
+                    slot.remote_gpu_id == target_gpu_id
+                        && slot.is_direct_bar1
+                        && slot.peer_bar1_dma != 0
+                })
+        })
+    }
+
+    /// Collects distinct peer engines holding an inbound direct-BAR1 mapping to `target_gpu_id`:
+    /// `(peer_gpu_id, peer_pci_generation, peer_active)`.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn inbound_direct_bar1_peers(
+        &self,
+        target_gpu_id: u32,
+        out: &mut [(u32, u64, bool)],
+    ) -> usize {
+        let mut count = 0usize;
+        for eng in &self.engines {
+            if eng.gpu_id == 0 || eng.gpu_id == target_gpu_id {
+                continue;
+            }
+            let has_slot = eng.p2p_peers.iter().any(|slot| {
+                slot.remote_gpu_id == target_gpu_id
+                    && slot.is_direct_bar1
+                    && slot.peer_bar1_dma != 0
+            });
+            if !has_slot {
+                continue;
+            }
+            if out[..count].iter().any(|&(gid, _, _)| gid == eng.gpu_id) {
+                continue;
+            }
+            if count < out.len() {
+                out[count] = (eng.gpu_id, eng.pci_generation, eng.active);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Retries retirement of an inactive peer engine holding an inbound direct-BAR1 mapping to
+    /// `target_gpu_id` using that peer's own verified PCI lease and retained `pci_generation`.
+    /// Never reuses a cleared `eng.pci` or another GPU's lease, and preserves the peer's own
+    /// BAR1 translations if inbound direct-BAR1 mappings still point to it.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn retry_inactive_peer_retirement_for_target(
+        &mut self,
+        target_gpu_id: u32,
+        peer_gpu_id: u32,
+        peer_pci: *mut c_void,
+        peer_generation: u64,
+        peer_post_reset: bool,
+    ) -> bool {
+        if peer_pci.is_null() || peer_generation == 0 || pci_is_removed(peer_pci) {
+            return false;
+        }
+        let preserve_peer_bar1 = self.has_inbound_direct_bar1_to(peer_gpu_id);
+        let mut stopped_fault_ring = false;
+        let mut retired_mask = 0u32;
+        for (idx, eng) in self.engines.iter_mut().enumerate() {
+            if eng.gpu_id != peer_gpu_id {
+                continue;
+            }
+            let has_slot = eng.p2p_peers.iter().any(|slot| {
+                slot.remote_gpu_id == target_gpu_id
+                    && slot.is_direct_bar1
+                    && slot.peer_bar1_dma != 0
+            });
+            if !has_slot {
+                continue;
+            }
+            if eng.active || !eng.removing_pci.is_null() || eng.pci_generation != peer_generation {
+                return false;
+            }
+            let (_ok, stopped) = if peer_post_reset {
+                eng.retry_deferred_retirement_after_aer_reset(peer_pci, preserve_peer_bar1)
+            } else {
+                eng.retry_deferred_retirement_inner(peer_pci, preserve_peer_bar1, false)
+            };
+            if stopped {
+                stopped_fault_ring = true;
+                retired_mask |= 1u32 << idx;
+            }
+        }
+        self.finish_stopped_fault_rings(stopped_fault_ring, retired_mask);
+        !self.has_inbound_direct_bar1_from(peer_gpu_id, target_gpu_id)
+    }
+
+    fn has_inbound_direct_bar1_to(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|eng| {
+            eng.gpu_id != gpu_id
+                && eng.p2p_peers.iter().any(|slot| {
+                    slot.remote_gpu_id == gpu_id && slot.is_direct_bar1 && slot.peer_bar1_dma != 0
+                })
+        })
     }
 
     #[allow(dead_code)]
@@ -18626,6 +18978,31 @@ impl LiveEnginePool {
         if pci.is_null() || generation == 0 || pci_is_removed(pci) {
             return false;
         }
+        if self.has_inbound_direct_bar1_to(gpu_id) {
+            let mut stopped_fault_ring = false;
+            let mut retired_mask = 0u32;
+            if !after_aer_reset {
+                // Retire channels and unmap outgoing direct-BAR1 slots so reciprocal peers
+                // can unwind, while keeping this GPU's BAR1 translations and deferred hold
+                // intact until all inbound peers retire.
+                for (idx, engine) in self.engines.iter_mut().enumerate() {
+                    if Self::retains_recovery(engine, gpu_id)
+                        && engine.pci_generation == generation
+                        && engine.removing_pci.is_null()
+                    {
+                        let (_ok, stopped) = engine.retry_retirement_inner(pci, true, false);
+                        if stopped {
+                            stopped_fault_ring = true;
+                            retired_mask |= 1u32 << idx;
+                        }
+                    }
+                }
+                self.finish_stopped_fault_rings(stopped_fault_ring, retired_mask);
+            }
+            // Peer runtime owners must be stopped and inactive peers retried with their own
+            // valid PCI leases outside held recovery locks before releasing this GPU's BAR1.
+            return false;
+        }
         let mut clean = true;
         let mut stopped_fault_ring = false;
         let mut retired_mask = 0u32;
@@ -18639,8 +19016,14 @@ impl LiveEnginePool {
             }
             let mut eng_stopped = false;
             if let Some(mut bar1) = engine.deferred_bar1.take() {
-                let retired = bar1.finish_deferred_runtime_hold(pci, after_aer_reset, |enable_aer_flush| {
-                    let (ok, stopped) = engine.retry_retirement_with_flush(pci, false, enable_aer_flush);
+                let retired =
+                    bar1.finish_deferred_runtime_hold(pci, after_aer_reset, |enable_aer_flush| {
+                        let (ok, stopped) = engine.retry_retirement_with_flush(
+                            pci,
+                            false,
+                            false,
+                            enable_aer_flush,
+                        );
                     eng_stopped |= stopped;
                     ok
                 });
@@ -18653,9 +19036,9 @@ impl LiveEnginePool {
                 }
             } else {
                 let (ok, stopped) = if after_aer_reset {
-                    engine.retry_retirement_after_aer_reset(pci)
+                    engine.retry_retirement_after_aer_reset(pci, false)
                 } else {
-                    engine.retry_retirement_inner(pci, false)
+                    engine.retry_retirement_inner(pci, false, false)
                 };
                 eng_stopped = stopped;
                 clean &= ok;
@@ -18795,12 +19178,45 @@ impl LiveEnginePool {
         (stopped_fault_ring, 1u32 << slot)
     }
 
+    /// Unmaps outbound direct-BAR1 peer mappings on a removed PCI slot and reports whether
+    /// retirement may proceed (false while another live GPU still maps this GPU's BAR1 directly).
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn unmap_direct_bar1_peers_for_removed_slot(
+        &mut self,
+        slot: usize,
+        gpu_id: u32,
+        removing_pci: *mut c_void,
+    ) -> bool {
+        let Some(engine) = self.engines.get_mut(slot) else {
+            return true;
+        };
+        if engine.gpu_id != gpu_id || engine.removing_pci != removing_pci {
+            return true;
+        }
+        for peer_id in 0..8usize {
+            let peer = engine.p2p_peers[peer_id];
+            if peer.is_direct_bar1 && peer.peer_bar1_dma != 0 {
+                pci_unmap_peer_bar1(removing_pci, peer.peer_bar1_dma, peer.peer_bar1_size);
+                // SAFETY: caller exclusively borrows `engine` under the RM API lock.
+                unsafe {
+                    core::ptr::write_volatile(
+                        &mut engine.p2p_peers[peer_id],
+                        P2pPeerSlot::empty(),
+                    );
+                }
+            }
+        }
+        !self.has_inbound_direct_bar1_to(gpu_id)
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     pub(crate) fn retire_removed_pci(
         &mut self,
         gpu_id: u32,
         mut drain_dma: impl FnMut(*mut c_void) -> bool,
+        mut finish_retire: impl FnMut(*mut c_void),
     ) -> bool {
         let mut drained = true;
         let mut stopped_fault_ring = false;
@@ -18812,6 +19228,11 @@ impl LiveEnginePool {
                 drained = false;
                 continue;
             }
+            if !self.unmap_direct_bar1_peers_for_removed_slot(slot, gpu_id, pci) {
+                drained = false;
+                continue;
+            }
+            finish_retire(pci);
             let (slot_stopped, slot_mask) = self.finish_retire_removed_pci_slot(slot, gpu_id, pci);
             stopped_fault_ring |= slot_stopped;
             retired_mask |= slot_mask;
@@ -19976,8 +20397,66 @@ impl LiveEnginePool {
         let eng = self.by_gpu(local_gpu)?;
         eng.p2p_peers
             .iter()
-            .position(|s| s.remote_gpu_id == remote_gpu && s.refcount > 0)
+            .position(|s| s.remote_gpu_id == remote_gpu && s.refcount > 0 && !s.is_direct_bar1)
             .map(|idx| idx as u8)
+    }
+
+    /// Returns `true` when `local_gpu` already holds a live direct-BAR1 peer slot for `owner_gpu`.
+    pub fn has_direct_bar1_slot(&self, local_gpu: u32, owner_gpu: u32) -> bool {
+        self.direct_bar1_slot_gen(local_gpu, owner_gpu).is_some()
+    }
+
+    /// Returns the non-zero generation token of the active P2P slot (hardware or direct-BAR1) on
+    /// `local_gpu` for `owner_gpu`, so late teardowns never release a successor GPU's slot that
+    /// reused the ID.
+    pub fn active_p2p_slot_gen(&self, local_gpu: u32, owner_gpu: u32) -> Option<u64> {
+        let eng = self.by_gpu(local_gpu)?;
+        eng.p2p_peers
+            .iter()
+            .find(|s| s.remote_gpu_id == owner_gpu && s.refcount > 0 && s.slot_gen != 0)
+            .map(|s| s.slot_gen)
+    }
+
+    /// Returns the non-zero generation token of the active direct-BAR1 slot on `local_gpu` for
+    /// `owner_gpu`, so late teardowns never release a successor GPU's slot that reused the ID.
+    pub fn direct_bar1_slot_gen(&self, local_gpu: u32, owner_gpu: u32) -> Option<u64> {
+        let eng = self.by_gpu(local_gpu)?;
+        eng.p2p_peers
+            .iter()
+            .find(|s| {
+                s.remote_gpu_id == owner_gpu && s.refcount > 0 && s.is_direct_bar1 && s.slot_gen != 0
+            })
+            .map(|s| s.slot_gen)
+    }
+
+    /// Returns the DMA/bus address of `owner_gpu`'s VRAM at `[vram_off, vram_off + len)` if an
+    /// active reciprocal direct-BAR1 P2P slot is established between `local_gpu` and `owner_gpu`.
+    pub fn direct_peer_bar1_dma(
+        &self,
+        local_gpu: u32,
+        owner_gpu: u32,
+        vram_off: u64,
+        len: u64,
+    ) -> Option<u64> {
+        let eng = self.by_gpu(local_gpu)?;
+        let owner = self.by_gpu(owner_gpu)?;
+        let slot = eng
+            .p2p_peers
+            .iter()
+            .find(|s| s.remote_gpu_id == owner_gpu && s.refcount > 0 && s.is_direct_bar1)?;
+        let reciprocal = usize::from(slot.remote_peer_id);
+        if reciprocal >= 8 {
+            return None;
+        }
+        let rev = owner.p2p_peers[reciprocal];
+        if rev.remote_gpu_id != local_gpu || rev.refcount == 0 || !rev.is_direct_bar1 {
+            return None;
+        }
+        let end = vram_off.checked_add(len)?;
+        if slot.peer_bar1_dma == 0 || end > slot.peer_bar1_size {
+            return None;
+        }
+        slot.peer_bar1_dma.checked_add(vram_off)
     }
 
     fn update_nvlink_peer_route(eng: &mut LiveEngine, peer_id: u8, link_mask: Option<u8>) {
@@ -19992,8 +20471,11 @@ impl LiveEnginePool {
     }
 
     /// Allocates peer IDs and programs the bidirectional GV100 hardware PCIe P2P Mailbox
-    /// (`_nv039348rm` -> `_nv039581rm` in both directions) between `gpu_a` and `gpu_b`.
+    /// (`_nv039348rm` -> `_nv039581rm` in both directions) — or establishes direct
+    /// `dma_map_resource`-backed BAR1 P2P slots when `use_direct_bar1` is true or either chip
+    /// lacks the `0x139000` mailbox (e.g. GM107).
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub fn setup_p2p_mailbox(
         &mut self,
         gpu_a: u32,
@@ -20002,6 +20484,8 @@ impl LiveEnginePool {
         gpu_b: u32,
         bar0_b: u64,
         bar1_b: u64,
+        force_direct_bar1: bool,
+        allow_mailbox_fallback: bool,
     ) -> Option<(u8, u8)> {
         if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
             return None;
@@ -20047,7 +20531,12 @@ impl LiveEnginePool {
         let mask_a = self.nvlink_mask_between(gpu_a, gpu_b);
         let mask_b = self.nvlink_mask_between(gpu_b, gpu_a);
         let use_nvlink = mask_a != 0 && mask_b != 0;
+        let mut use_direct_bar1 = !use_nvlink
+            && (force_direct_bar1
+                || !self.engines[idx_a].has_p2p_mailbox()
+                || !self.engines[idx_b].has_p2p_mailbox());
 
+        let (mut dma_a_to_b, mut len_b, mut dma_b_to_a, mut len_a) = (0u64, 0u64, 0u64, 0u64);
         if use_nvlink {
             let apply_hshub =
                 |eng: &mut LiveEngine, peer_id: u8, link_mask: u8| -> (u32, u32, u32) {
@@ -20066,39 +20555,123 @@ impl LiveEnginePool {
                 nv_rs_nvlink_hshub_log(gpu_b, u32::from(peer_b), u32::from(mask_b), c0b, c1b, c2b);
             }
         } else {
-            Self::program_p2p_mailbox_one_way(
-                &self.engines[idx_a],
-                bar0_a,
-                peer_a,
-                &self.engines[idx_b],
-                bar0_b,
-                bar1_b,
-                peer_b,
-            );
-            Self::program_p2p_mailbox_one_way(
-                &self.engines[idx_b],
-                bar0_b,
-                peer_b,
-                &self.engines[idx_a],
-                bar0_a,
-                bar1_a,
-                peer_a,
-            );
+            let mut direct_ok = false;
+            if use_direct_bar1 {
+                let base_a = self.engines[idx_a].bar1_identity_base;
+                let base_b = self.engines[idx_b].bar1_identity_base;
+                len_a = self.engines[idx_a].effective_bar1_identity_bytes();
+                len_b = self.engines[idx_b].effective_bar1_identity_bytes();
+                if len_a != 0
+                    && len_b != 0
+                    && let (Some(phys_a), Some(phys_b)) =
+                        (bar1_a.checked_add(base_a), bar1_b.checked_add(base_b))
+                {
+                    let pci_a = self.engines[idx_a].pci;
+                    let pci_b = self.engines[idx_b].pci;
+                    dma_a_to_b = pci_map_peer_bar1(pci_a, phys_b, len_b);
+                    let a_ok = dma_a_to_b != 0
+                        && (!self.engines[idx_a].is_mmu_v1()
+                            || dma_a_to_b
+                                .checked_add(len_b)
+                                .is_some_and(|end| end <= (1u64 << 40)));
+                    if a_ok {
+                        dma_b_to_a = pci_map_peer_bar1(pci_b, phys_a, len_a);
+                        let b_ok = dma_b_to_a != 0
+                            && (!self.engines[idx_b].is_mmu_v1()
+                                || dma_b_to_a
+                                    .checked_add(len_a)
+                                    .is_some_and(|end| end <= (1u64 << 40)));
+                        if b_ok {
+                            direct_ok = true;
+                        } else {
+                            if dma_b_to_a != 0 {
+                                pci_unmap_peer_bar1(pci_b, dma_b_to_a, len_a);
+                            }
+                            pci_unmap_peer_bar1(pci_a, dma_a_to_b, len_b);
+                            dma_a_to_b = 0;
+                            dma_b_to_a = 0;
+                        }
+                    } else if dma_a_to_b != 0 {
+                        pci_unmap_peer_bar1(pci_a, dma_a_to_b, len_b);
+                        dma_a_to_b = 0;
+                    }
+                }
+                if !direct_ok {
+                    if allow_mailbox_fallback
+                        && self.engines[idx_a].has_p2p_mailbox()
+                        && self.engines[idx_b].has_p2p_mailbox()
+                    {
+                        use_direct_bar1 = false;
+                        dma_a_to_b = 0;
+                        dma_b_to_a = 0;
+                        len_a = 0;
+                        len_b = 0;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            if !use_direct_bar1 {
+                Self::program_p2p_mailbox_one_way(
+                    &self.engines[idx_a],
+                    bar0_a,
+                    peer_a,
+                    &self.engines[idx_b],
+                    bar0_b,
+                    bar1_b,
+                    peer_b,
+                );
+                Self::program_p2p_mailbox_one_way(
+                    &self.engines[idx_b],
+                    bar0_b,
+                    peer_b,
+                    &self.engines[idx_a],
+                    bar0_a,
+                    bar1_a,
+                    peer_a,
+                );
+            }
         }
 
+        let mut slot_gen = NEXT_P2P_SLOT_GEN.fetch_add(1, Ordering::Relaxed);
+        if slot_gen == 0 {
+            slot_gen = NEXT_P2P_SLOT_GEN.fetch_add(1, Ordering::Relaxed);
+        }
         self.engines[idx_a].p2p_peers[peer_a as usize] = P2pPeerSlot {
             remote_gpu_id: gpu_b,
             remote_peer_id: peer_b,
             refcount: 1,
             is_nvlink: use_nvlink,
+            is_direct_bar1: use_direct_bar1,
+            peer_bar1_dma: dma_a_to_b,
+            peer_bar1_size: len_b,
+            slot_gen,
         };
         self.engines[idx_b].p2p_peers[peer_b as usize] = P2pPeerSlot {
             remote_gpu_id: gpu_a,
             remote_peer_id: peer_a,
             refcount: 1,
             is_nvlink: use_nvlink,
+            is_direct_bar1: use_direct_bar1,
+            peer_bar1_dma: dma_b_to_a,
+            peer_bar1_size: len_a,
+            slot_gen,
         };
         Some((peer_a, peer_b))
+    }
+
+    /// Releases one reference on the peer link between `gpu_a` and `gpu_b` only if the current
+    /// slot generation matches `expected_gen` (preventing stale trees from releasing a successor
+    /// GPU pair that later reused the same GPU IDs).
+    #[inline(never)]
+    pub fn teardown_p2p_mailbox_gen(&mut self, gpu_a: u32, gpu_b: u32, expected_gen: u64) {
+        if expected_gen == 0 {
+            return;
+        }
+        if self.active_p2p_slot_gen(gpu_a, gpu_b) != Some(expected_gen) {
+            return;
+        }
+        self.teardown_p2p_mailbox(gpu_a, gpu_b);
     }
 
     /// Decrements the refcount on the P2P Mailbox link between `gpu_a` and `gpu_b` and
@@ -20138,6 +20711,15 @@ impl LiveEnginePool {
             if new_rc == 0 {
                 if self.engines[idx_a].p2p_peers[peer_a].is_nvlink {
                     Self::update_nvlink_peer_route(&mut self.engines[idx_a], peer_a as u8, None);
+                } else if self.engines[idx_a].p2p_peers[peer_a].is_direct_bar1 {
+                    let slot = self.engines[idx_a].p2p_peers[peer_a];
+                    if slot.peer_bar1_dma != 0 {
+                        pci_unmap_peer_bar1(
+                            self.engines[idx_a].pci,
+                            slot.peer_bar1_dma,
+                            slot.peer_bar1_size,
+                        );
+                    }
                 } else {
                     self.engines[idx_a].destroy_p2p_mailbox_slot(peer_a as u8);
                 }
@@ -20145,6 +20727,15 @@ impl LiveEnginePool {
                 if peer_b < 8 && self.engines[idx_b].p2p_peers[peer_b].remote_gpu_id == gpu_a {
                     if self.engines[idx_b].p2p_peers[peer_b].is_nvlink {
                         Self::update_nvlink_peer_route(&mut self.engines[idx_b], peer_b as u8, None);
+                    } else if self.engines[idx_b].p2p_peers[peer_b].is_direct_bar1 {
+                        let slot = self.engines[idx_b].p2p_peers[peer_b];
+                        if slot.peer_bar1_dma != 0 {
+                            pci_unmap_peer_bar1(
+                                self.engines[idx_b].pci,
+                                slot.peer_bar1_dma,
+                                slot.peer_bar1_size,
+                            );
+                        }
                     } else {
                         self.engines[idx_b].destroy_p2p_mailbox_slot(peer_b as u8);
                     }
@@ -20167,17 +20758,52 @@ impl LiveEnginePool {
         }
         #[cfg(nv_rs_edu_guest)]
         {
-            let mut retired = true;
-            for eng in self.engines.iter_mut() {
-                if eng.active {
-                    retired &= eng.deactivate();
+            let mut pass_clean = [true; MAX_LIVE_GPUS];
+            let mut deferred_restore = [false; MAX_LIVE_GPUS];
+            let mut saved_pci = [core::ptr::null_mut(); MAX_LIVE_GPUS];
+            let mut stopped_fault_ring = false;
+            let mut retired_mask = 0u32;
+            for idx in 0..self.engines.len() {
+                if self.engines[idx].active {
+                    saved_pci[idx] = self.engines[idx].pci;
+                    let gpu_id = self.engines[idx].gpu_id;
+                    let has_inbound = gpu_id != 0 && self.has_inbound_direct_bar1_to(gpu_id);
+                    deferred_restore[idx] = has_inbound;
+                    let (clean, eng_stopped) =
+                        self.engines[idx].deactivate_inner(has_inbound, false);
+                    pass_clean[idx] = clean;
+                    if eng_stopped {
+                        stopped_fault_ring = true;
+                        retired_mask |= 1u32 << idx;
+                    }
                 }
-                if eng.has_retirement_work() || eng.runtime_bar1_reserved {
+            }
+            for idx in 0..self.engines.len() {
+                if !deferred_restore[idx] || saved_pci[idx].is_null() {
+                    continue;
+                }
+                let gpu_id = self.engines[idx].gpu_id;
+                if gpu_id != 0 && !self.has_inbound_direct_bar1_to(gpu_id) {
+                    self.engines[idx].pci = saved_pci[idx];
+                    self.engines[idx].active = true;
+                    let (clean, eng_stopped) = self.engines[idx].deactivate_inner(false, false);
+                    pass_clean[idx] = clean;
+                    if eng_stopped {
+                        stopped_fault_ring = true;
+                        retired_mask |= 1u32 << idx;
+                    }
+                }
+            }
+            let mut retired = true;
+            for idx in 0..self.engines.len() {
+                let eng = &mut self.engines[idx];
+                if !pass_clean[idx] || eng.has_retirement_work() || eng.runtime_bar1_reserved {
                     retired = false;
                 } else {
                     eng.clear_and_free();
                 }
             }
+            self.finish_stopped_fault_rings(stopped_fault_ring, retired_mask);
             retired
         }
     }
@@ -20188,53 +20814,88 @@ impl LiveEnginePool {
     where
         F: FnMut(u64) -> Option<(*mut c_void, Option<crate::gpu::GpuLease>)>,
     {
-        let mut retired = true;
+        let mut pass_clean = [true; MAX_LIVE_GPUS];
+        let mut deferred_active_restore = [false; MAX_LIVE_GPUS];
+        let mut deferred_inactive_retry = [false; MAX_LIVE_GPUS];
+        let mut saved_pci = [core::ptr::null_mut(); MAX_LIVE_GPUS];
         let mut stopped_fault_ring = false;
         let mut retired_mask = 0u32;
-        for (idx, eng) in self.engines.iter_mut().enumerate() {
-            if eng.active {
-                let (clean, eng_stopped) = eng.deactivate_inner(false);
-                retired &= clean;
+        for idx in 0..self.engines.len() {
+            if self.engines[idx].active {
+                saved_pci[idx] = self.engines[idx].pci;
+                let gpu_id = self.engines[idx].gpu_id;
+                let has_inbound = gpu_id != 0 && self.has_inbound_direct_bar1_to(gpu_id);
+                deferred_active_restore[idx] = has_inbound;
+                let (clean, eng_stopped) = self.engines[idx].deactivate_inner(has_inbound, false);
+                pass_clean[idx] = clean;
                 if eng_stopped {
                     stopped_fault_ring = true;
                     retired_mask |= 1u32 << idx;
                 }
-                } else if eng.has_retirement_work()
-                    && eng.removing_pci.is_null()
-                    && eng.pci_generation != 0
-                    && !eng.runtime_bar1_reserved
-                    && let Some((pci, _lease)) = acquire_pci(eng.pci_generation)
+            } else if self.engines[idx].has_retirement_work()
+                && self.engines[idx].removing_pci.is_null()
+                && self.engines[idx].pci_generation != 0
+                && !self.engines[idx].runtime_bar1_reserved
+            {
+                let gpu_id = self.engines[idx].gpu_id;
+                let has_inbound = gpu_id != 0 && self.has_inbound_direct_bar1_to(gpu_id);
+                if let Some((pci, _lease)) = acquire_pci(self.engines[idx].pci_generation)
                     && !pci.is_null()
                     && !pci_is_removed(pci)
                 {
-                    let (ok, eng_stopped) = if let Some(mut bar1) = eng.deferred_bar1.take() {
-                        let saved_gpu_id = eng.gpu_id;
-                        let mut stopped_inner = false;
-                        let res = bar1.finish_deferred_runtime_hold(pci, false, |_| {
-                            let (r, st) = eng.retry_retirement_inner(pci, false);
-                            stopped_inner |= st;
-                            r
-                        });
-                        if res.is_err() {
-                            eng.gpu_id = saved_gpu_id;
-                            eng.deferred_bar1 = Some(bar1);
-                            (false, stopped_inner)
-                        } else {
-                            if !eng.has_retirement_work() {
-                                eng.gpu_id = 0;
-                            }
-                            (!eng.has_retirement_work(), stopped_inner)
-                        }
-                    } else {
-                        eng.retry_retirement_inner(pci, false)
-                    };
-                    let _ = ok;
+                    let (_ok, eng_stopped) = self.engines[idx]
+                        .retry_deferred_retirement_inner(pci, has_inbound, false);
+                    if has_inbound {
+                        deferred_inactive_retry[idx] = true;
+                    }
                     if eng_stopped {
                         stopped_fault_ring = true;
                         retired_mask |= 1u32 << idx;
                     }
+                }
             }
-            if eng.has_retirement_work() || eng.runtime_bar1_reserved {
+        }
+        for idx in 0..self.engines.len() {
+            if deferred_active_restore[idx] {
+                if saved_pci[idx].is_null() {
+                    continue;
+                }
+                let gpu_id = self.engines[idx].gpu_id;
+                if gpu_id != 0 && !self.has_inbound_direct_bar1_to(gpu_id) {
+                    self.engines[idx].pci = saved_pci[idx];
+                    self.engines[idx].active = true;
+                    let (clean, eng_stopped) = self.engines[idx].deactivate_inner(false, false);
+                    pass_clean[idx] = clean;
+                    if eng_stopped {
+                        stopped_fault_ring = true;
+                        retired_mask |= 1u32 << idx;
+                    }
+                }
+            } else if deferred_inactive_retry[idx] {
+                let gpu_id = self.engines[idx].gpu_id;
+                if gpu_id != 0
+                    && !self.has_inbound_direct_bar1_to(gpu_id)
+                    && self.engines[idx].has_retirement_work()
+                    && self.engines[idx].removing_pci.is_null()
+                    && self.engines[idx].pci_generation != 0
+                    && !self.engines[idx].runtime_bar1_reserved
+                    && let Some((pci, _lease)) = acquire_pci(self.engines[idx].pci_generation)
+                    && !pci.is_null()
+                    && !pci_is_removed(pci)
+                {
+                    let (_ok, eng_stopped) =
+                        self.engines[idx].retry_deferred_retirement_inner(pci, false, false);
+                    if eng_stopped {
+                        stopped_fault_ring = true;
+                        retired_mask |= 1u32 << idx;
+                    }
+                }
+            }
+        }
+        let mut retired = true;
+        for idx in 0..self.engines.len() {
+            let eng = &mut self.engines[idx];
+            if !pass_clean[idx] || eng.has_retirement_work() || eng.runtime_bar1_reserved {
                 retired = false;
             } else {
                 eng.clear_and_free();
@@ -21307,15 +21968,49 @@ impl Engine for LiveEnginePool {
         gpu_b: u32,
         bar0_b: u64,
         bar1_b: u64,
-    ) -> Option<(u8, u8)> {
-        if !unsafe { crate::rmapi_node::p2p_transport_allowed(gpu_a, gpu_b) } {
-            return None;
+    ) -> Result<nv_rs_core::rmapi::channel::P2pSetupOutcome, NvStatus> {
+        let (force_direct, allow_mailbox_fallback) =
+            crate::rmapi_node::p2p_setup_policy(gpu_a, gpu_b).ok_or(status::NOT_SUPPORTED)?;
+        let both_active = self.engines.iter().any(|e| e.active && e.gpu_id == gpu_a)
+            && self.engines.iter().any(|e| e.active && e.gpu_id == gpu_b);
+        if !both_active {
+            return Ok(nv_rs_core::rmapi::channel::P2pSetupOutcome::Offline);
         }
-        self.setup_p2p_mailbox(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
+        match self.setup_p2p_mailbox(
+            gpu_a,
+            bar0_a,
+            bar1_a,
+            gpu_b,
+            bar0_b,
+            bar1_b,
+            force_direct,
+            allow_mailbox_fallback,
+        ) {
+            Some((peer_a, peer_b)) => {
+                if let Some(slot_gen) = self.direct_bar1_slot_gen(gpu_a, gpu_b) {
+                    Ok(nv_rs_core::rmapi::channel::P2pSetupOutcome::DirectBar1(
+                        slot_gen,
+                    ))
+                } else {
+                    let Some(slot_gen) = self.active_p2p_slot_gen(gpu_a, gpu_b) else {
+                        self.teardown_p2p_mailbox(gpu_a, gpu_b);
+                        return Err(status::NOT_SUPPORTED);
+                    };
+                    Ok(nv_rs_core::rmapi::channel::P2pSetupOutcome::Hardware(
+                        peer_a, peer_b, slot_gen,
+                    ))
+                }
+            }
+            None => Err(status::NOT_SUPPORTED),
+        }
     }
 
     fn p2p_mailbox_teardown(&mut self, gpu_a: u32, gpu_b: u32) {
         self.teardown_p2p_mailbox(gpu_a, gpu_b);
+    }
+
+    fn p2p_mailbox_teardown_gen(&mut self, gpu_a: u32, gpu_b: u32, expected_gen: u64) {
+        self.teardown_p2p_mailbox_gen(gpu_a, gpu_b, expected_gen);
     }
 
     fn p2p_peer_id(&self, local: u32, remote: u32) -> Option<u8> {
@@ -21695,6 +22390,14 @@ mod tests {
     use super::*;
     use core::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
+
+    std::thread_local! {
+        static PEER_BAR1_UNMAPS: RefCell<Vec<(usize, u64, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_peer_bar1_unmap(local_pci: *mut c_void, dma_addr: u64, size: u64) {
+        PEER_BAR1_UNMAPS.with(|log| log.borrow_mut().push((local_pci as usize, dma_addr, size)));
+    }
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
@@ -22729,6 +23432,8 @@ mod tests {
 
     std::thread_local! {
         static ACTIVE_MOCK_PCI: Cell<*mut c_void> = const { Cell::new(core::ptr::null_mut()) };
+        static SECONDARY_MOCK_PCI: Cell<*mut c_void> = const { Cell::new(core::ptr::null_mut()) };
+        static SECONDARY_MOCK_AER_BLOCKED: Cell<bool> = const { Cell::new(false) };
         static MOCK_PRAMIN: RefCell<Option<MockPramin>> = const { RefCell::new(None) };
     }
 
@@ -22739,6 +23444,9 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     pub(super) fn mock_pci_aer_mmio_blocked(pci: *mut c_void) -> Option<bool> {
+        if !pci.is_null() && SECONDARY_MOCK_PCI.with(|c| c.get() == pci) {
+            return Some(SECONDARY_MOCK_AER_BLOCKED.with(|b| b.get()));
+        }
         mock_pci_flag(pci, |p| p.aer_mmio_blocked)
     }
 
@@ -22758,6 +23466,9 @@ mod tests {
     }
 
     pub(super) fn mock_pci_read32(pci: *mut c_void, offset: u64) -> Option<Result<u32, NvStatus>> {
+        if !pci.is_null() && SECONDARY_MOCK_PCI.with(|c| c.get() == pci) {
+            return Some(Ok(0));
+        }
         if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
             return None;
         }
@@ -22792,6 +23503,9 @@ mod tests {
         offset: u64,
         val: u32,
     ) -> Option<Result<(), NvStatus>> {
+        if !pci.is_null() && SECONDARY_MOCK_PCI.with(|c| c.get() == pci) {
+            return Some(Ok(()));
+        }
         if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
             return None;
         }
@@ -23397,6 +24111,7 @@ mod tests {
     impl Drop for MockPraminGuard {
         fn drop(&mut self) {
             ACTIVE_MOCK_PCI.with(|c| c.set(core::ptr::null_mut()));
+            SECONDARY_MOCK_PCI.with(|c| c.set(core::ptr::null_mut()));
             MOCK_PRAMIN.with(|m| *m.borrow_mut() = None);
         }
     }
@@ -23567,6 +24282,10 @@ mod tests {
                 remote_peer_id: remote_id,
                 refcount: 1,
                 is_nvlink: false,
+                is_direct_bar1: false,
+                peer_bar1_dma: 0,
+                peer_bar1_size: 0,
+                slot_gen: 0,
             };
         }
         let ids = |pool: &LiveEnginePool| {
@@ -23579,6 +24298,1146 @@ mod tests {
         assert_eq!(ids(&pool), [None; 4]);
         pool.engines[1].active = false;
         assert_eq!(ids(&pool), [None; 4]);
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    #[test]
+    fn mailboxless_pair_setup_accepts_direct_opt_in() {
+        use nv_rs_abi::{CardInfo, Wire};
+        use nv_rs_core::rmapi::{
+            channel::{Engine, P2pSetupOutcome},
+            gpu::GpuFacts,
+            system::Gpu,
+        };
+
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let rm = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: The fixture owns the node and the pool lock excludes other users.
+        let gpus = unsafe { &mut (*rm.node).gpus };
+        let mut pool = LiveEnginePool::new();
+        for (idx, id) in [A, B].into_iter().enumerate() {
+            let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
+            card.gpu_id = id;
+            let facts = Some(GpuFacts::new(0x1170_00a2, 0x13ba_10de, 0, 0xa2));
+            gpus.add(Gpu {
+                card,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts,
+                opens: 0,
+            })
+            .unwrap();
+            let eng = &mut pool.engines[idx];
+            eng.active = true;
+            eng.gpu_id = id;
+            eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+            eng.bar1_identity_base = 0x40_0000;
+            eng.bar1_identity_bytes = 0x100_0000;
+        }
+        let setup = |pool: &mut LiveEnginePool| {
+            Engine::p2p_mailbox_setup(pool, A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000)
+        };
+        assert_eq!(setup(&mut pool), Err(status::NOT_SUPPORTED));
+        // SAFETY: The fixture still owns the locked node and setup's borrow has ended.
+        unsafe { (*rm.node).gpus.force_p2p = nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK };
+        assert!(matches!(setup(&mut pool), Ok(P2pSetupOutcome::DirectBar1(gen)) if gen != 0));
+        assert_eq!(pool.peer_id_for(A, B), None);
+        pool.teardown_p2p_mailbox(A, B);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn legacy_activation_only_publishes_physical_bar1() {
+        const APERTURE: u64 = 256 << 20;
+        let mock = MockPraminGuard::install();
+        let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp108);
+        let window = nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 4 << 30);
+        for (block, expected) in [(0, APERTURE), (0x8000_0100, 0)] {
+            mock.with(|m| {
+                m.bar1_bytes = Some(APERTURE);
+                m.bar1_block = block;
+            });
+            let mut pool = Box::new(LiveEnginePool::new());
+            pool.activate_legacy(0x1700, mock.pci(), profile, 0x1000, window, true)
+                .unwrap();
+            let engine = pool.by_gpu(0x1700).unwrap();
+            assert_eq!(engine.bar1_identity_base, 0);
+            assert_eq!(engine.effective_bar1_identity_bytes(), expected);
+        }
+    }
+
+    #[test]
+    fn maxwell_direct_bar1_p2p_skips_mailbox_and_enforces_40bit_limit() {
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        let mut pool = LiveEnginePool::new();
+        for (idx, gpu) in [(0usize, A), (1usize, B)] {
+            let eng = &mut pool.engines[idx];
+            eng.active = true;
+            eng.gpu_id = gpu;
+            eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+            eng.bar1_identity_base = 0x40_0000;
+            eng.bar1_identity_bytes = 252 * 1024 * 1024;
+            assert!(!eng.has_p2p_mailbox());
+            assert!(eng.is_mmu_v1());
+        }
+        // > 40-bit BAR1 address is rejected by Maxwell MMU v1 bound check (mock returns remote_phys).
+        assert_eq!(
+            pool.setup_p2p_mailbox(
+                A,
+                0xb400_0000,
+                0x3800_6000_0000,
+                B,
+                0xd700_0000,
+                0x3800_a000_0000,
+                true,
+                false,
+            ),
+            None
+        );
+        // <= 40-bit addresses succeed with zero mailbox MMIO and report peer BAR1 window.
+        let (pa, pb) = pool
+            .setup_p2p_mailbox(
+                A,
+                0xb400_0000,
+                0xe000_0000,
+                B,
+                0xd700_0000,
+                0xc000_0000,
+                false,
+                false,
+            )
+            .expect("direct BAR1 P2P");
+        assert_eq!((pa, pb), (0, 0));
+        assert_eq!(
+            pool.direct_peer_bar1_dma(A, B, 0x10_0000, 0x4000),
+            Some(0xc000_0000 + 0x40_0000 + 0x10_0000)
+        );
+        assert_eq!(
+            pool.direct_peer_bar1_dma(A, B, 252 * 1024 * 1024, 0x1000),
+            None
+        );
+        pool.teardown_p2p_mailbox(A, B);
+        assert_eq!(pool.peer_id_for(A, B), None);
+        assert_eq!(pool.direct_peer_bar1_dma(A, B, 0, 0x1000), None);
+    }
+
+    #[test]
+    fn direct_bar1_failure_falls_back_to_mailbox_when_eligible() {
+        const A: u32 = 0x8100;
+        const B: u32 = 0x8200;
+        let mut pool = LiveEnginePool::new();
+        for (idx, gpu) in [(0usize, A), (1usize, B)] {
+            let eng = &mut pool.engines[idx];
+            eng.active = true;
+            eng.gpu_id = gpu;
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            // Force direct-BAR1 attempt to fail (no identity window configured).
+            eng.bar1_identity_base = 0;
+            eng.bar1_identity_bytes = 0;
+            assert!(eng.has_p2p_mailbox());
+        }
+        // Without fallback eligibility, setup fails closed.
+        assert_eq!(
+            pool.setup_p2p_mailbox(A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000, true, false),
+            None
+        );
+        // With mailbox fallback allowed, setup falls back cleanly to mailbox transport.
+        let (pa, pb) = pool
+            .setup_p2p_mailbox(A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000, true, true)
+            .expect("mailbox fallback");
+        assert!(!pool.engines[0].p2p_peers[pa as usize].is_direct_bar1);
+        assert!(!pool.engines[1].p2p_peers[pb as usize].is_direct_bar1);
+        assert_eq!(pool.engines[0].p2p_peers[pa as usize].peer_bar1_dma, 0);
+        assert_eq!(pool.engines[1].p2p_peers[pb as usize].peer_bar1_dma, 0);
+        let slot_gen = pool.active_p2p_slot_gen(A, B).expect("mailbox generation");
+        pool.teardown_p2p_mailbox_gen(A, B, slot_gen);
+        assert_eq!(pool.peer_id_for(A, B), None);
+        assert_eq!(pool.peer_id_for(B, A), None);
+    }
+
+    #[test]
+    fn stale_slot_gen_teardown_does_not_touch_successor_peer_pair() {
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        let mut pool = LiveEnginePool::new();
+        for (idx, gpu) in [(0usize, A), (1usize, B)] {
+            let eng = &mut pool.engines[idx];
+            eng.active = true;
+            eng.gpu_id = gpu;
+            eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+            eng.bar1_identity_base = 0x40_0000;
+            eng.bar1_identity_bytes = 252 * 1024 * 1024;
+        }
+        let _ = pool
+            .setup_p2p_mailbox(A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000, true, false)
+            .expect("first pair");
+        let gen1 = pool.direct_bar1_slot_gen(A, B).expect("gen1");
+        pool.teardown_p2p_mailbox_gen(A, B, gen1);
+        assert_eq!(pool.direct_bar1_slot_gen(A, B), None);
+
+        // Successor pair reusing the same GPU IDs receives a distinct generation.
+        let _ = pool
+            .setup_p2p_mailbox(A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000, true, false)
+            .expect("successor pair");
+        let gen2 = pool.direct_bar1_slot_gen(A, B).expect("gen2");
+        assert_ne!(gen1, gen2);
+
+        // Late teardown with stale gen1 must leave the successor pair intact.
+        pool.teardown_p2p_mailbox_gen(A, B, gen1);
+        assert_eq!(pool.direct_bar1_slot_gen(A, B), Some(gen2));
+
+        // Teardown with matching gen2 releases the successor pair cleanly.
+        pool.teardown_p2p_mailbox_gen(A, B, gen2);
+        assert_eq!(pool.direct_bar1_slot_gen(A, B), None);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn rmapi_direct_bar1_stale_gen_does_not_release_reactivated_replacement() {
+        use nv_rs_core::rmapi::channel::{Engine, P2pSetupOutcome};
+
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        let mock_a = MockPraminGuard::install();
+        let mock_b = MockPraminGuard::install();
+        let pci_a = mock_a.pci();
+        let pci_b = mock_b.pci();
+        let mut pool = LiveEnginePool::new();
+        for (idx, (gpu_id, pci)) in [(A, pci_a), (B, pci_b)].into_iter().enumerate() {
+            let eng = &mut pool.engines[idx];
+            eng.active = true;
+            eng.gpu_id = gpu_id;
+            eng.pci = pci;
+            eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+            eng.bar1_identity_base = 0x40_0000;
+            eng.bar1_identity_bytes = 252 * 1024 * 1024;
+        }
+        let _ = pool
+            .setup_p2p_mailbox(A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000, true, false)
+            .expect("initial direct BAR1 setup");
+        let gen1 = pool.direct_bar1_slot_gen(A, B).expect("gen1");
+
+        // Deactivating GPU A zeroes GPU B's inbound refcount while leaving an old RMAPI object armed.
+        pool.engines[0].active = false;
+        pool.engines[0].p2p_peers[0] = P2pPeerSlot::empty();
+        pool.engines[1].p2p_peers[0].refcount = 0;
+
+        // Reactivate GPU A and acquire a replacement mapping for the same GPU IDs.
+        pool.engines[0].active = true;
+        pool.engines[0].pci = pci_a;
+        let _ = pool
+            .setup_p2p_mailbox(A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000, true, false)
+            .expect("replacement direct BAR1 setup");
+        let gen2 = pool.direct_bar1_slot_gen(A, B).expect("gen2");
+        assert_ne!(gen1, gen2);
+        let outcome = P2pSetupOutcome::DirectBar1(gen1);
+        assert!(matches!(outcome, P2pSetupOutcome::DirectBar1(g) if g == gen1));
+
+        // Freeing the stale RMAPI object with gen1 must leave replacement gen2 live.
+        Engine::p2p_mailbox_teardown_gen(&mut pool, A, B, gen1);
+        assert_eq!(pool.direct_bar1_slot_gen(A, B), Some(gen2));
+        assert!(pool.engines[0].p2p_peers.iter().any(|s| s.slot_gen == gen2 && s.refcount == 1));
+
+        // Freeing the replacement object with gen2 releases it cleanly.
+        Engine::p2p_mailbox_teardown_gen(&mut pool, A, B, gen2);
+        assert_eq!(pool.direct_bar1_slot_gen(A, B), None);
+    }
+
+    #[test]
+    fn rmapi_hardware_p2p_stale_gen_does_not_release_direct_bar1_successor() {
+        use nv_rs_core::rmapi::channel::Engine;
+
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        let mock_a = MockPraminGuard::install();
+        let mock_b = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        for (idx, (gpu_id, pci)) in [(A, mock_a.pci()), (B, mock_b.pci())].into_iter().enumerate() {
+            let eng = &mut pool.engines[idx];
+            eng.active = true;
+            eng.gpu_id = gpu_id;
+            eng.pci = pci;
+            eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+            eng.bar1_identity_base = 0x40_0000;
+            eng.bar1_identity_bytes = 252 * 1024 * 1024;
+        }
+        // Seed a hardware P2P slot pair with generation 101.
+        pool.engines[0].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: B,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: false,
+            is_direct_bar1: false,
+            peer_bar1_dma: 0,
+            peer_bar1_size: 0,
+            slot_gen: 101,
+        };
+        pool.engines[1].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: A,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: false,
+            is_direct_bar1: false,
+            peer_bar1_dma: 0,
+            peer_bar1_size: 0,
+            slot_gen: 101,
+        };
+        assert_eq!(pool.active_p2p_slot_gen(A, B), Some(101));
+        assert_eq!(pool.direct_bar1_slot_gen(A, B), None);
+
+        // GPU A deactivates and reactivates with a direct-BAR1 successor slot.
+        pool.engines[0].p2p_peers[0] = P2pPeerSlot::empty();
+        pool.engines[1].p2p_peers[0].refcount = 0;
+        let _ = pool
+            .setup_p2p_mailbox(A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000, true, false)
+            .expect("direct BAR1 successor setup");
+        let gen2 = pool.direct_bar1_slot_gen(A, B).expect("gen2");
+        assert_ne!(gen2, 101);
+
+        // Late hardware teardown carrying stale gen 101 must leave successor gen2 intact.
+        Engine::p2p_mailbox_teardown_gen(&mut pool, A, B, 101);
+        assert_eq!(pool.direct_bar1_slot_gen(A, B), Some(gen2));
+
+        // Matching gen2 releases cleanly.
+        Engine::p2p_mailbox_teardown_gen(&mut pool, A, B, gen2);
+        assert_eq!(pool.active_p2p_slot_gen(A, B), None);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn retire_removed_pci_unmaps_retained_direct_bar1_before_finish_retire() {
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        let mock = MockPraminGuard::install();
+        let pci_a = mock.pci();
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = false;
+        pool.engines[0].pt_quiescence_unconfirmed = true;
+        pool.engines[0].gpu_id = A;
+        pool.engines[0].pci = pci_a;
+        pool.engines[0].pci_generation = 1;
+        pool.engines[0].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: B,
+            remote_peer_id: 0,
+            refcount: 0,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xc000_0000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 7,
+        };
+        assert!(pool.defer_pci_removal(A, 1, pci_a));
+        PEER_BAR1_UNMAPS.with(|log| log.borrow_mut().clear());
+        // Failed DMA drain must retain the outgoing direct-BAR1 mapping.
+        assert!(!pool.retire_removed_pci(A, |_| false, |_| panic!("must not finish")));
+        assert_eq!(pool.engines[0].p2p_peers[0].peer_bar1_dma, 0xc000_0000);
+        assert!(PEER_BAR1_UNMAPS.with(|log| log.borrow().is_empty()));
+        // Successful drain unmaps outgoing direct-BAR1 BEFORE finish_retire runs.
+        let mut saw_unmapped_in_finish = false;
+        assert!(pool.retire_removed_pci(
+            A,
+            |pci| pci == pci_a,
+            |pci| {
+                assert_eq!(pci, pci_a);
+                saw_unmapped_in_finish = PEER_BAR1_UNMAPS.with(|log| {
+                    log.borrow().as_slice() == [(pci_a as usize, 0xc000_0000, 252 * 1024 * 1024)]
+                });
+            },
+        ));
+        assert!(saw_unmapped_in_finish);
+        assert_eq!(pool.engines[0].p2p_peers[0].peer_bar1_dma, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn survivor_deactivate_unmaps_zero_refcount_inbound_direct_bar1_slot() {
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        let mock = MockPraminGuard::install();
+        let pci_b = mock.pci();
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = A;
+        pool.engines[1].active = true;
+        pool.engines[1].gpu_id = B;
+        pool.engines[1].pci = pci_b;
+        pool.engines[1].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: A,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xe000_0000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 9,
+        };
+        // Removing A zeros survivor B's refcount and refuses clean retirement of A.
+        assert!(!pool.deactivate_gpu(A));
+        assert_eq!(pool.engines[1].p2p_peers[0].refcount, 0);
+        assert_eq!(pool.engines[1].p2p_peers[0].peer_bar1_dma, 0xe000_0000);
+        // Once survivor B itself deactivates cleanly, the zero-refcount mapping is unmapped.
+        PEER_BAR1_UNMAPS.with(|log| log.borrow_mut().clear());
+        assert!(pool.deactivate_gpu(B));
+        assert_eq!(pool.engines[1].p2p_peers[0].peer_bar1_dma, 0);
+        assert!(PEER_BAR1_UNMAPS.with(|log| {
+            log.borrow().as_slice() == [(pci_b as usize, 0xe000_0000, 252 * 1024 * 1024)]
+        }));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn frozen_aer_retirement_quiesces_surviving_inbound_peer_and_recovers() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+            fn fixture_live_dma() -> u32;
+        }
+        const A: u32 = 0x1701;
+        const B: u32 = 0x6501;
+        let pci_a = unsafe { fixture_pci_create() };
+        let pci_b = unsafe { fixture_pci_create() };
+        assert!(!pci_a.is_null() && !pci_b.is_null());
+        let mock_a = MockPraminGuard::install_for(pci_a);
+        SECONDARY_MOCK_PCI.with(|c| c.set(pci_b));
+        let mut pool = LiveEnginePool::new();
+        let slot_a = pool.reserve_runtime_bar1(A, 1).unwrap();
+        pool.engines[slot_a].active = true;
+        pool.engines[slot_a].pci = pci_a;
+        assert!(pool.deactivate_gpu(A));
+        let (hold, pte, root) = crate::bar1_bringup::runtime_hold_fixture();
+        pool.complete_runtime_bar1(slot_a, Some(hold));
+        const EXT_PDB: u64 = 0x1000_1000;
+        const EXT_PDE1: u64 = 0x1000_0000;
+        let pde1_slot = EXT_PDE1 + 4 * 8;
+        let orig_pde1 = 0x0020_0001u64;
+        mock_a.with(|m| {
+            m.win = 7;
+            m.bar1_block = 0x8000_0100;
+            m.vram.insert(root, 0x8002);
+            m.vram.insert(pte, 0x0004_0001);
+            m.vram.insert(pde1_slot, orig_pde1 as u32);
+            m.vram.insert(pde1_slot + 4, (orig_pde1 >> 32) as u32);
+            m.aer_mmio_blocked = true;
+        });
+        pool.engines[slot_a].active = true;
+        pool.engines[slot_a].pci = pci_a;
+        pool.engines[slot_a].bar1_ext_pdb = EXT_PDB;
+        pool.engines[slot_a].bar1_ext_pde1 = EXT_PDE1;
+        pool.engines[slot_a].bar1_ext_dir_end = 5;
+        pool.engines[slot_a].bar1_ext_bytes = 0x8000_0000;
+        pool.engines[1].active = true;
+        pool.engines[1].gpu_id = B;
+        pool.engines[1].pci = pci_b;
+        pool.engines[1].pci_generation = 2;
+        pool.engines[1].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: A,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xe000_1000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 12,
+        };
+
+        // Simulate frozen AER error detection on A: defers A's teardown and marks B's slot refcount 0.
+        assert!(!pool.deactivate_gpu(A));
+        assert!(pool.has_inbound_direct_bar1_to(A));
+        assert_eq!(pool.engines[1].p2p_peers[0].refcount, 0);
+
+        // Simulate PCIe slot_reset readiness on A (Bus Master disabled, BAR0 readable).
+        unsafe { fixture_pci_set_aer_recovering(pci_a, true) };
+        mock_a.with(|m| {
+            m.aer_mmio_blocked = false;
+            m.sysmem_flush_addr = 0x1234;
+        });
+
+        PEER_BAR1_UNMAPS.with(|log| log.borrow_mut().clear());
+        // While peer B still maps A's BAR1, retry_retained_recovery fails closed without
+        // touching A's BAR1 translations or reaching into peer B's engine.
+        assert!(!pool.retry_retained_recovery(A, pci_a, 1, true));
+        assert!(pool.has_inbound_direct_bar1_to(A));
+        assert!(pool.has_retained_recovery(A));
+        assert_eq!(mock_a.with(|m| m.read64(pde1_slot)), orig_pde1);
+
+        // Simulate peer B failing its first retirement attempt (active=false, pci=null)
+        // while retaining pci_generation=2 and its direct-BAR1 mapping to A.
+        pool.engines[1].active = false;
+        pool.engines[1].pci = core::ptr::null_mut();
+        let mut peers = [(0u32, 0u64, false); 8];
+        assert_eq!(pool.inbound_direct_bar1_peers(A, &mut peers), 1);
+        assert_eq!(peers[0], (B, 2, false));
+
+        // Wrong PCI lease/generation must be refused; peer B's own valid lease + generation
+        // retries the inactive engine, unmaps peer_bar1_dma via pci_b, and unblocks A.
+        assert!(!pool.retry_inactive_peer_retirement_for_target(A, B, pci_a, 1, false));
+        assert!(pool.has_inbound_direct_bar1_to(A));
+        assert!(pool.retry_inactive_peer_retirement_for_target(A, B, pci_b, 2, false));
+        assert!(!pool.has_inbound_direct_bar1_to(A));
+        assert!(PEER_BAR1_UNMAPS.with(|log| {
+            log.borrow().as_slice() == [(pci_b as usize, 0xe000_1000, 252 * 1024 * 1024)]
+        }));
+
+        assert!(pool.retry_retained_recovery(A, pci_a, 1, true));
+        assert!(!pool.has_retained_recovery(A));
+        assert!(pool.engines[slot_a].deferred_bar1.is_none());
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci_a) }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci_b) }, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn dual_frozen_aer_direct_bar1_peers_coordinate_post_reset_retirement() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+            fn fixture_live_dma() -> u32;
+        }
+        const A: u32 = 0x1711;
+        const B: u32 = 0x1712;
+        let pci_a = unsafe { fixture_pci_create() };
+        let pci_b = unsafe { fixture_pci_create() };
+        assert!(!pci_a.is_null() && !pci_b.is_null());
+        let mock_a = MockPraminGuard::install_for(pci_a);
+        SECONDARY_MOCK_PCI.with(|c| c.set(pci_b));
+        let mut pool = LiveEnginePool::new();
+        let slot_a = pool.reserve_runtime_bar1(A, 1).unwrap();
+        pool.engines[slot_a].active = true;
+        pool.engines[slot_a].pci = pci_a;
+        assert!(pool.deactivate_gpu(A));
+        let (hold_a, pte_a, root_a) = crate::bar1_bringup::runtime_hold_fixture();
+        pool.complete_runtime_bar1(slot_a, Some(hold_a));
+        let slot_b = pool.reserve_runtime_bar1(B, 2).unwrap();
+        pool.engines[slot_b].active = true;
+        pool.engines[slot_b].pci = pci_b;
+        assert!(pool.deactivate_gpu(B));
+        let (hold_b, pte_b, root_b) = crate::bar1_bringup::runtime_hold_fixture();
+        pool.complete_runtime_bar1(slot_b, Some(hold_b));
+        const EXT_PDB: u64 = 0x1000_1000;
+        const EXT_PDE1: u64 = 0x1000_0000;
+        let pde1_slot = EXT_PDE1 + 4 * 8;
+        let orig_pde1 = 0x0020_0001u64;
+        mock_a.with(|m| {
+            m.win = 7;
+            m.bar1_block = 0x8000_0100;
+            m.vram.insert(root_a, 0x8002);
+            m.vram.insert(pte_a, 0x0004_0001);
+            m.vram.insert(root_b, 0x8002);
+            m.vram.insert(pte_b, 0x0004_0001);
+            m.vram.insert(pde1_slot, orig_pde1 as u32);
+            m.vram.insert(pde1_slot + 4, (orig_pde1 >> 32) as u32);
+            m.aer_mmio_blocked = true;
+            m.sysmem_flush_addr = 0x1234;
+        });
+        pool.engines[slot_a].active = true;
+        pool.engines[slot_a].pci = pci_a;
+        pool.engines[slot_a].pci_generation = 1;
+        pool.engines[slot_a].bar1_ext_pdb = EXT_PDB;
+        pool.engines[slot_a].bar1_ext_pde1 = EXT_PDE1;
+        pool.engines[slot_a].bar1_ext_dir_end = 5;
+        pool.engines[slot_a].bar1_ext_bytes = 0x8000_0000;
+        pool.engines[slot_a].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: B,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xf000_1000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 21,
+        };
+        pool.engines[slot_b].active = true;
+        pool.engines[slot_b].pci = pci_b;
+        pool.engines[slot_b].pci_generation = 2;
+        pool.engines[slot_b].bar1_ext_pdb = EXT_PDB;
+        pool.engines[slot_b].bar1_ext_pde1 = EXT_PDE1;
+        pool.engines[slot_b].bar1_ext_dir_end = 5;
+        pool.engines[slot_b].bar1_ext_bytes = 0x8000_0000;
+        pool.engines[slot_b].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: A,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xf000_2000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 22,
+        };
+        // Both peers freeze under the same AER event.
+        SECONDARY_MOCK_AER_BLOCKED.with(|b| b.set(true));
+        assert!(!pool.deactivate_gpu(A));
+        assert!(!pool.deactivate_gpu(B));
+        assert!(pool.has_inbound_direct_bar1_to(A));
+        assert!(pool.has_inbound_direct_bar1_to(B));
+
+        // Shared reset completes; A enters slot_reset first while B's own slot_reset has not run.
+        unsafe { fixture_pci_set_aer_recovering(pci_a, true) };
+        mock_a.with(|m| {
+            m.aer_mmio_blocked = false;
+            m.sysmem_flush_addr = 0x1234;
+        });
+        assert!(!pool.retry_retained_recovery(A, pci_a, 1, true));
+
+        // Post-reset retirement on frozen peer B clears B->A while preserving B's own BAR1 (A still maps B).
+        unsafe { fixture_pci_set_aer_recovering(pci_b, true) };
+        SECONDARY_MOCK_AER_BLOCKED.with(|b| b.set(false));
+        SECONDARY_MOCK_PCI.with(|c| c.set(core::ptr::null_mut()));
+        ACTIVE_MOCK_PCI.with(|c| c.set(pci_b));
+        mock_a.with(|m| {
+            m.aer_mmio_blocked = false;
+            m.sysmem_flush_addr = 0x1234;
+        });
+        PEER_BAR1_UNMAPS.with(|log| log.borrow_mut().clear());
+        assert!(pool.retry_inactive_peer_retirement_for_target(A, B, pci_b, 2, true));
+        assert!(!pool.has_inbound_direct_bar1_to(A));
+        assert!(pool.has_inbound_direct_bar1_to(B));
+        assert_eq!(mock_a.with(|m| m.read64(pde1_slot)), orig_pde1);
+        assert!(pool.engines[slot_b].deferred_bar1.is_some());
+
+        // Now A completes post-reset recovery (unmapping A->B and freeing A's BAR1).
+        ACTIVE_MOCK_PCI.with(|c| c.set(pci_a));
+        mock_a.with(|m| {
+            m.aer_mmio_blocked = false;
+            m.sysmem_flush_addr = 0x1234;
+        });
+        assert!(pool.retry_retained_recovery(A, pci_a, 1, true));
+        assert!(!pool.has_retained_recovery(A));
+        assert!(!pool.has_inbound_direct_bar1_to(B));
+
+        // Finally B's own slot_reset completes post-reset recovery cleanly.
+        ACTIVE_MOCK_PCI.with(|c| c.set(pci_b));
+        mock_a.with(|m| {
+            m.aer_mmio_blocked = false;
+            m.sysmem_flush_addr = 0x1234;
+        });
+        assert!(pool.retry_retained_recovery(B, pci_b, 2, true));
+        assert!(!pool.has_retained_recovery(B));
+        assert!(pool.engines[slot_a].deferred_bar1.is_none());
+        assert!(pool.engines[slot_b].deferred_bar1.is_none());
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        ACTIVE_MOCK_PCI.with(|c| c.set(pci_a));
+        SECONDARY_MOCK_AER_BLOCKED.with(|b| b.set(false));
+        assert_eq!(unsafe { fixture_pci_close(pci_a) }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci_b) }, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn asymmetric_frozen_aer_peer_retires_bound_deferred_hold_via_post_reset_flush() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+            fn fixture_live_dma() -> u32;
+        }
+        const A: u32 = 0x1721;
+        const B: u32 = 0x1722;
+        let pci_a = unsafe { fixture_pci_create() };
+        let pci_b = unsafe { fixture_pci_create() };
+        assert!(!pci_a.is_null() && !pci_b.is_null());
+        let mock_a = MockPraminGuard::install_for(pci_a);
+        SECONDARY_MOCK_PCI.with(|c| c.set(pci_b));
+        let mut pool = LiveEnginePool::new();
+        let slot_b = pool.reserve_runtime_bar1(B, 2).unwrap();
+        pool.engines[slot_b].active = true;
+        pool.engines[slot_b].pci = pci_b;
+        assert!(pool.deactivate_gpu(B));
+        let (hold_b, pte_b, root_b) = crate::bar1_bringup::runtime_hold_fixture();
+        pool.complete_runtime_bar1(slot_b, Some(hold_b));
+        const EXT_PDB: u64 = 0x1000_1000;
+        const EXT_PDE1: u64 = 0x1000_0000;
+        let pde1_slot = EXT_PDE1 + 4 * 8;
+        let orig_pde1 = 0x0020_0001u64;
+        mock_a.with(|m| {
+            m.win = 7;
+            m.bar1_block = 0x8000_0100;
+            m.vram.insert(root_b, 0x8002);
+            m.vram.insert(pte_b, 0x0004_0001);
+            m.vram.insert(pde1_slot, orig_pde1 as u32);
+            m.vram.insert(pde1_slot + 4, (orig_pde1 >> 32) as u32);
+            m.aer_mmio_blocked = true;
+            m.sysmem_flush_addr = 0x1234;
+        });
+        pool.engines[slot_b].active = true;
+        pool.engines[slot_b].pci = pci_b;
+        pool.engines[slot_b].pci_generation = 2;
+        pool.engines[slot_b].bar1_ext_pdb = EXT_PDB;
+        pool.engines[slot_b].bar1_ext_pde1 = EXT_PDE1;
+        pool.engines[slot_b].bar1_ext_dir_end = 5;
+        pool.engines[slot_b].bar1_ext_bytes = 0x8000_0000;
+        pool.engines[slot_b].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: A,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xf000_2000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 23,
+        };
+        // B freezes with an outgoing B->A mapping while A has no A->B mapping (preserve_peer_bar1=false).
+        SECONDARY_MOCK_AER_BLOCKED.with(|b| b.set(true));
+        assert!(!pool.deactivate_gpu(B));
+        assert!(pool.has_inbound_direct_bar1_to(A));
+        assert!(!pool.has_inbound_direct_bar1_to(B));
+        assert!(pool.engines[slot_b].deferred_bar1.is_some());
+
+        // B is AER-recovering: ordinary bus-master enable fails (-EACCES), so retirement must use
+        // finish_deferred_runtime_hold(..., true, ...) and forward enable_aer_flush.
+        unsafe { fixture_pci_set_aer_recovering(pci_b, true) };
+        SECONDARY_MOCK_AER_BLOCKED.with(|b| b.set(false));
+        SECONDARY_MOCK_PCI.with(|c| c.set(core::ptr::null_mut()));
+        ACTIVE_MOCK_PCI.with(|c| c.set(pci_b));
+        mock_a.with(|m| {
+            m.aer_mmio_blocked = false;
+            m.sysmem_flush_addr = 0x1234;
+        });
+        PEER_BAR1_UNMAPS.with(|log| log.borrow_mut().clear());
+        assert!(pool.retry_inactive_peer_retirement_for_target(A, B, pci_b, 2, true));
+        assert!(!pool.has_inbound_direct_bar1_to(A));
+        assert!(pool.engines[slot_b].deferred_bar1.is_none());
+        assert!(!pool.has_retained_recovery(B));
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        ACTIVE_MOCK_PCI.with(|c| c.set(pci_a));
+        assert_eq!(unsafe { fixture_pci_close(pci_a) }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci_b) }, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn frozen_aer_retirement_fails_closed_when_inbound_peer_cannot_quiesce() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_live_dma() -> u32;
+        }
+        const A: u32 = 0x1702;
+        const B: u32 = 0x6502;
+        let pci_a = unsafe { fixture_pci_create() };
+        let pci_b = unsafe { fixture_pci_create() };
+        assert!(!pci_a.is_null() && !pci_b.is_null());
+        let mock_a = MockPraminGuard::install_for(pci_a);
+        let mut pool = LiveEnginePool::new();
+        let slot_a = pool.reserve_runtime_bar1(A, 1).unwrap();
+        pool.engines[slot_a].active = true;
+        pool.engines[slot_a].pci = pci_a;
+        assert!(pool.deactivate_gpu(A));
+        let (hold, pte, root) = crate::bar1_bringup::runtime_hold_fixture();
+        pool.complete_runtime_bar1(slot_a, Some(hold));
+        const EXT_PDB: u64 = 0x1000_1000;
+        const EXT_PDE1: u64 = 0x1000_0000;
+        let pde1_slot = EXT_PDE1 + 4 * 8;
+        let orig_pde1 = 0x0020_0001u64;
+        mock_a.with(|m| {
+            m.win = 7;
+            m.bar1_block = 0x8000_0100;
+            m.vram.insert(root, 0x8002);
+            m.vram.insert(pte, 0x0004_0001);
+            m.vram.insert(pde1_slot, orig_pde1 as u32);
+            m.vram.insert(pde1_slot + 4, (orig_pde1 >> 32) as u32);
+        });
+        pool.engines[slot_a].active = true;
+        pool.engines[slot_a].pci = pci_a;
+        pool.engines[slot_a].bar1_ext_pdb = EXT_PDB;
+        pool.engines[slot_a].bar1_ext_pde1 = EXT_PDE1;
+        pool.engines[slot_a].bar1_ext_dir_end = 5;
+        pool.engines[slot_a].bar1_ext_bytes = 0x8000_0000;
+        // Peer B has no live PCI handle -> cannot be quiesced safely.
+        pool.engines[1].active = false;
+        pool.engines[1].gpu_id = B;
+        pool.engines[1].pci = core::ptr::null_mut();
+        pool.engines[1].pci_generation = 2;
+        pool.engines[1].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: A,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xe000_2000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 13,
+        };
+
+        PEER_BAR1_UNMAPS.with(|log| log.borrow_mut().clear());
+        assert!(!pool.retry_retained_recovery(A, pci_a, 1, true));
+        assert!(pool.has_inbound_direct_bar1_to(A));
+        assert!(pool.has_retained_recovery(A));
+        assert!(PEER_BAR1_UNMAPS.with(|log| log.borrow().is_empty()));
+        assert_eq!(mock_a.with(|m| m.read64(pde1_slot)), orig_pde1);
+        assert!(pool.engines[slot_a].deferred_bar1.is_some());
+
+        // Cleanup test allocations cleanly.
+        pool.engines[1].p2p_peers[0] = P2pPeerSlot::empty();
+        assert!(pool.retry_retained_recovery(A, pci_a, 1, false));
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci_a) }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci_b) }, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn owner_bar1_restore_and_deferred_hold_wait_for_inbound_direct_bar1_retirement() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_live_dma() -> u32;
+        }
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        let pci_a = unsafe { fixture_pci_create() };
+        let pci_b = unsafe { fixture_pci_create() };
+        assert!(!pci_a.is_null() && !pci_b.is_null());
+        let mock_a = MockPraminGuard::install_for(pci_a);
+        let mut pool = LiveEnginePool::new();
+        let slot_a = pool.reserve_runtime_bar1(A, 1).unwrap();
+        pool.engines[slot_a].active = true;
+        pool.engines[slot_a].pci = pci_a;
+        assert!(pool.deactivate_gpu(A));
+        let (hold, pte, root) = crate::bar1_bringup::runtime_hold_fixture();
+        pool.complete_runtime_bar1(slot_a, Some(hold));
+        const EXT_PDB: u64 = 0x1000_1000;
+        const EXT_PDE1: u64 = 0x1000_0000;
+        let pde1_slot = EXT_PDE1 + 4 * 8;
+        let orig_pde1 = 0x0020_0001u64;
+        mock_a.with(|m| {
+            m.win = 7;
+            m.bar1_block = 0x8000_0100;
+            m.vram.insert(root, 0x8002);
+            m.vram.insert(pte, 0x0004_0001);
+            m.vram.insert(pde1_slot, orig_pde1 as u32);
+            m.vram.insert(pde1_slot + 4, (orig_pde1 >> 32) as u32);
+        });
+        pool.engines[slot_a].active = true;
+        pool.engines[slot_a].pci = pci_a;
+        pool.engines[slot_a].bar1_ext_pdb = EXT_PDB;
+        pool.engines[slot_a].bar1_ext_pde1 = EXT_PDE1;
+        pool.engines[slot_a].bar1_ext_dir_end = 5;
+        pool.engines[slot_a].bar1_ext_bytes = 0x8000_0000;
+        pool.engines[1].active = true;
+        pool.engines[1].gpu_id = B;
+        pool.engines[1].pci = pci_b;
+        pool.engines[1].pci_generation = 2;
+        pool.engines[1].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: A,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xe000_0000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 11,
+        };
+
+        // Deactivating A while B holds an inbound direct-BAR1 mapping must preserve both
+        // extended BAR1 PDE1 translations and the deferred base BAR1 hold.
+        assert!(!pool.deactivate_gpu(A));
+        assert_eq!(mock_a.with(|m| m.read64(pde1_slot)), orig_pde1);
+        assert_eq!(pool.engines[slot_a].bar1_ext_dir_end, 5);
+        assert_eq!(pool.engines[slot_a].bar1_ext_bytes, 0x8000_0000);
+        assert!(pool.engines[slot_a].deferred_bar1.is_some());
+        assert_eq!(pool.engines[1].p2p_peers[0].refcount, 0);
+        assert_eq!(pool.engines[1].p2p_peers[0].peer_bar1_dma, 0xe000_0000);
+
+        // Recovery retry must also refuse to release A's BAR1 hold while B still maps A.
+        assert!(!pool.retry_retained_recovery(A, pci_a, 1, false));
+        assert_eq!(mock_a.with(|m| m.read64(pde1_slot)), orig_pde1);
+        assert_eq!(mock_a.with(|m| m.read64(pte)), 0x0004_0001);
+        assert_eq!(pool.engines[slot_a].bar1_ext_dir_end, 5);
+        assert!(pool.engines[slot_a].deferred_bar1.is_some());
+
+        // Once survivor B deactivates cleanly and unmaps its inbound slot, A's recovery
+        // restores extended PDE1 to SPARSE_PTE and releases the deferred base BAR1 hold.
+        PEER_BAR1_UNMAPS.with(|log| log.borrow_mut().clear());
+        ACTIVE_MOCK_PCI.with(|c| c.set(pci_b));
+        assert!(pool.deactivate_gpu(B));
+        ACTIVE_MOCK_PCI.with(|c| c.set(pci_a));
+        assert!(PEER_BAR1_UNMAPS.with(|log| {
+            log.borrow().as_slice() == [(pci_b as usize, 0xe000_0000, 252 * 1024 * 1024)]
+        }));
+        assert!(pool.retry_retained_recovery(A, pci_a, 1, false));
+        assert_eq!(
+            mock_a.with(|m| m.read64(pde1_slot)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(pool.engines[slot_a].bar1_ext_dir_end, 0);
+        assert_eq!(pool.engines[slot_a].bar1_ext_bytes, 0);
+        assert!(pool.engines[slot_a].deferred_bar1.is_none());
+        assert!(!pool.has_retained_recovery(A));
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci_a) }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci_b) }, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn bidirectional_retire_removed_pci_unmaps_outgoing_before_checking_inbound() {
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        let mock_a = MockPraminGuard::install_for(0x1000 as *mut c_void);
+        let pci_a = mock_a.pci();
+        let pci_b = 0x2000 as *mut c_void;
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = false;
+        pool.engines[0].pt_quiescence_unconfirmed = true;
+        pool.engines[0].gpu_id = A;
+        pool.engines[0].pci = pci_a;
+        pool.engines[0].pci_generation = 1;
+        pool.engines[0].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: B,
+            remote_peer_id: 0,
+            refcount: 0,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xc000_0000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 1,
+        };
+        pool.engines[1].active = false;
+        pool.engines[1].pt_quiescence_unconfirmed = true;
+        pool.engines[1].gpu_id = B;
+        pool.engines[1].pci = pci_b;
+        pool.engines[1].pci_generation = 2;
+        pool.engines[1].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: A,
+            remote_peer_id: 0,
+            refcount: 0,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xd000_0000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 2,
+        };
+        assert!(pool.defer_pci_removal(A, 1, pci_a));
+        assert!(pool.defer_pci_removal(B, 2, pci_b));
+        PEER_BAR1_UNMAPS.with(|log| log.borrow_mut().clear());
+
+        // Step 1: A unmaps outgoing A->B, but defers finish_retire while B->A exists.
+        let mut finished_a = false;
+        assert!(!pool.retire_removed_pci(A, |pci| pci == pci_a, |_| finished_a = true));
+        assert!(!finished_a);
+        assert_eq!(pool.engines[0].p2p_peers[0].peer_bar1_dma, 0);
+        assert_eq!(pool.engines[0].removing_pci, pci_a);
+        assert_eq!(pool.engines[0].gpu_id, A);
+
+        // Step 2: B unmaps outgoing B->A; since A->B is already gone, B finishes cleanly.
+        let mut finished_b = false;
+        assert!(pool.retire_removed_pci(B, |pci| pci == pci_b, |_| finished_b = true));
+        assert!(finished_b);
+        assert_eq!(pool.engines[1].p2p_peers[0].peer_bar1_dma, 0);
+        assert!(pool.engines[1].removing_pci.is_null());
+
+        // Step 3: A now has zero inbound mappings and finishes cleanly.
+        assert!(pool.retire_removed_pci(A, |pci| pci == pci_a, |_| finished_a = true));
+        assert!(finished_a);
+        assert!(pool.engines[0].removing_pci.is_null());
+        assert_eq!(pool.engines[0].gpu_id, 0);
+        assert!(PEER_BAR1_UNMAPS.with(|log| {
+            log.borrow().as_slice()
+                == [
+                    (pci_a as usize, 0xc000_0000, 252 * 1024 * 1024),
+                    (pci_b as usize, 0xd000_0000, 252 * 1024 * 1024),
+                ]
+        }));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn reciprocal_retry_retained_recovery_breaks_cycle_without_restoring_owner_bar1_early() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_live_dma() -> u32;
+        }
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        let pci_a = unsafe { fixture_pci_create() };
+        let pci_b = unsafe { fixture_pci_create() };
+        assert!(!pci_a.is_null() && !pci_b.is_null());
+        let mock_a = MockPraminGuard::install_for(pci_a);
+        let mut pool = LiveEnginePool::new();
+        let slot_a = pool.reserve_runtime_bar1(A, 1).unwrap();
+        pool.engines[slot_a].active = true;
+        pool.engines[slot_a].pci = pci_a;
+        assert!(pool.deactivate_gpu(A));
+        let (hold, pte, root) = crate::bar1_bringup::runtime_hold_fixture();
+        pool.complete_runtime_bar1(slot_a, Some(hold));
+        const EXT_PDB: u64 = 0x1000_1000;
+        const EXT_PDE1: u64 = 0x1000_0000;
+        let pde1_slot = EXT_PDE1 + 4 * 8;
+        let orig_pde1 = 0x0020_0001u64;
+        mock_a.with(|m| {
+            m.win = 7;
+            m.bar1_block = 0x8000_0100;
+            m.vram.insert(root, 0x8002);
+            m.vram.insert(pte, 0x0004_0001);
+            m.vram.insert(pde1_slot, orig_pde1 as u32);
+            m.vram.insert(pde1_slot + 4, (orig_pde1 >> 32) as u32);
+        });
+        pool.engines[slot_a].active = false;
+        pool.engines[slot_a].pt_quiescence_unconfirmed = true;
+        pool.engines[slot_a].bar1_ext_pdb = EXT_PDB;
+        pool.engines[slot_a].bar1_ext_pde1 = EXT_PDE1;
+        pool.engines[slot_a].bar1_ext_dir_end = 5;
+        pool.engines[slot_a].bar1_ext_bytes = 0x8000_0000;
+        pool.engines[slot_a].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: B,
+            remote_peer_id: 0,
+            refcount: 0,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xc000_0000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 1,
+        };
+        pool.engines[1].active = false;
+        pool.engines[1].pt_quiescence_unconfirmed = true;
+        pool.engines[1].gpu_id = B;
+        pool.engines[1].pci_generation = 2;
+        pool.engines[1].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: A,
+            remote_peer_id: 0,
+            refcount: 0,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xd000_0000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 2,
+        };
+
+        PEER_BAR1_UNMAPS.with(|log| log.borrow_mut().clear());
+        // Step 1: A unmaps outgoing A->B while keeping its own extended BAR1 and deferred hold.
+        assert!(!pool.retry_retained_recovery(A, pci_a, 1, false));
+        assert_eq!(pool.engines[slot_a].p2p_peers[0].peer_bar1_dma, 0);
+        assert_eq!(mock_a.with(|m| m.read64(pde1_slot)), orig_pde1);
+        assert_eq!(pool.engines[slot_a].bar1_ext_dir_end, 5);
+        assert!(pool.engines[slot_a].deferred_bar1.is_some());
+
+        // Step 2: B now has no inbound slot, so B retires cleanly and unmaps B->A.
+        ACTIVE_MOCK_PCI.with(|c| c.set(pci_b));
+        assert!(pool.retry_retained_recovery(B, pci_b, 2, false));
+        ACTIVE_MOCK_PCI.with(|c| c.set(pci_a));
+        assert_eq!(pool.engines[1].p2p_peers[0].peer_bar1_dma, 0);
+
+        // Step 3: A now restores extended PDE1 to SPARSE_PTE and releases its deferred hold.
+        assert!(pool.retry_retained_recovery(A, pci_a, 1, false));
+        assert_eq!(
+            mock_a.with(|m| m.read64(pde1_slot)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(pool.engines[slot_a].bar1_ext_dir_end, 0);
+        assert_eq!(pool.engines[slot_a].bar1_ext_bytes, 0);
+        assert!(pool.engines[slot_a].deferred_bar1.is_none());
+        assert!(!pool.has_retained_recovery(A));
+        assert!(PEER_BAR1_UNMAPS.with(|log| {
+            log.borrow().as_slice()
+                == [
+                    (pci_a as usize, 0xc000_0000, 252 * 1024 * 1024),
+                    (pci_b as usize, 0xd000_0000, 252 * 1024 * 1024),
+                ]
+        }));
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci_a) }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci_b) }, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn shutdown_quiesced_preserves_lower_index_owner_bar1_until_peer_retires() {
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        const EXT_PDB_A: u64 = 0x1000_1000;
+        const EXT_PDE1_A: u64 = 0x1000_0000;
+        const EXT_PDB_B: u64 = 0x1000_3000;
+        const EXT_PDE1_B: u64 = 0x1000_2000;
+        let slot_a = EXT_PDE1_A + 4 * 8;
+        let slot_b = EXT_PDE1_B + 4 * 8;
+        let orig_pde1 = 0x0020_0001u64;
+
+        // Part 1: Peer B at index 1 cannot quiesce -> owner A at index 0 keeps extended BAR1.
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.vram.insert(slot_a, orig_pde1 as u32);
+            m.vram.insert(slot_a + 4, (orig_pde1 >> 32) as u32);
+            m.vram.insert(slot_b, orig_pde1 as u32);
+            m.vram.insert(slot_b + 4, (orig_pde1 >> 32) as u32);
+        });
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = A;
+        pool.engines[0].pci = mock.pci();
+        pool.engines[0].bar1_ext_pdb = EXT_PDB_A;
+        pool.engines[0].bar1_ext_pde1 = EXT_PDE1_A;
+        pool.engines[0].bar1_ext_dir_end = 5;
+        pool.engines[0].bar1_ext_bytes = 0x8000_0000;
+        pool.engines[1].active = true;
+        pool.engines[1].gpu_id = B;
+        pool.engines[1].used_runlists = 1;
+        pool.engines[1].pci = core::ptr::null_mut();
+        pool.engines[1].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: A,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xe000_0000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 1,
+        };
+        assert!(!pool.shutdown_quiesced());
+        assert_eq!(mock.with(|m| m.read64(slot_a)), orig_pde1);
+        assert_eq!(pool.engines[0].bar1_ext_dir_end, 5);
+        assert_eq!(pool.engines[1].p2p_peers[0].peer_bar1_dma, 0xe000_0000);
+
+        // Part 2: Reciprocal A<->B where both quiesce cleanly -> both unmap and restore BAR1.
+        PEER_BAR1_UNMAPS.with(|log| log.borrow_mut().clear());
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = A;
+        pool.engines[0].pci = mock.pci();
+        pool.engines[0].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: B,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: false,
+            is_direct_bar1: true,
+            peer_bar1_dma: 0xc000_0000,
+            peer_bar1_size: 252 * 1024 * 1024,
+            slot_gen: 2,
+        };
+        pool.engines[1].active = true;
+        pool.engines[1].gpu_id = B;
+        pool.engines[1].used_runlists = 0;
+        pool.engines[1].pci = mock.pci();
+        pool.engines[1].bar1_ext_pdb = EXT_PDB_B;
+        pool.engines[1].bar1_ext_pde1 = EXT_PDE1_B;
+        pool.engines[1].bar1_ext_dir_end = 5;
+        pool.engines[1].bar1_ext_bytes = 0x8000_0000;
+        assert!(pool.shutdown_quiesced());
+        assert_eq!(pool.engines[0].p2p_peers[0].peer_bar1_dma, 0);
+        assert_eq!(pool.engines[1].p2p_peers[0].peer_bar1_dma, 0);
+        assert_eq!(
+            mock.with(|m| m.read64(slot_a)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(slot_b)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(pool.engines[0].bar1_ext_dir_end, 0);
+        assert_eq!(pool.engines[1].bar1_ext_dir_end, 0);
+        assert!(PEER_BAR1_UNMAPS.with(|log| {
+            log.borrow().as_slice()
+                == [
+                    (mock.pci() as usize, 0xc000_0000, 252 * 1024 * 1024),
+                    (mock.pci() as usize, 0xe000_0000, 252 * 1024 * 1024),
+                ]
+        }));
     }
 
     /// A mock PCI lease whose `NV_UFLUSH_*` registers (0x70000, 0x70010, 0x70004) read
@@ -23925,9 +25784,9 @@ mod tests {
             assert_eq!(pool.retirement_pending_gpu_at(0), gpu);
 
             assert!(pool.defer_pci_removal(gpu, generation, pci));
-            assert!(!pool.retire_removed_pci(gpu, |_| false));
+            assert!(!pool.retire_removed_pci(gpu, |_| false, |_| {}));
             assert!(pool.engines[0].aer_flush.is_some());
-            assert!(pool.retire_removed_pci(gpu, |removed| removed == pci));
+            assert!(pool.retire_removed_pci(gpu, |removed| removed == pci, |_| {}));
             assert!(pool.engines[0].aer_flush.is_none());
             assert!(pool.engines[0].available());
         });
@@ -24088,7 +25947,7 @@ mod tests {
         assert!(pool.engines[0].fault_ring.off_unconfirmed());
         assert_eq!(SERVICED_FAULT_RINGS.load(Ordering::Relaxed), 1);
         assert!(pool.defer_pci_removal(0xa387, 1, mock.pci()));
-        assert!(pool.retire_removed_pci(0xa387, |_| true));
+        assert!(pool.retire_removed_pci(0xa387, |_| true, |_| {}));
         assert!(!pool.aer_retirement_deferred_at(0));
         let reused = pool.reserve_runtime_bar1(0xa389, 2).unwrap();
         assert_eq!(reused, 0);
@@ -24104,7 +25963,7 @@ mod tests {
         // Forced PCI retirement must also debit an enabled ring that never ran frozen deferral.
         pool.mark_retirement_pending(0xa388);
         assert!(pool.defer_pci_removal(0xa388, 1, mock.pci()));
-        assert!(pool.retire_removed_pci(0xa388, |_| true));
+        assert!(pool.retire_removed_pci(0xa388, |_| true, |_| {}));
         assert_eq!(SERVICED_FAULT_RINGS.swap(previous, Ordering::Relaxed), 0);
     }
 
@@ -24352,9 +26211,9 @@ mod tests {
 
         assert!(!pool.defer_pci_removal(gpu, 2, mock.pci()));
         assert!(pool.defer_pci_removal(gpu, 1, mock.pci()));
-        assert!(!pool.retire_removed_pci(gpu, |_| false));
+        assert!(!pool.retire_removed_pci(gpu, |_| false, |_| {}));
         assert!(pool.engines[0].deferred_bar1.is_some());
-        assert!(pool.retire_removed_pci(gpu, |pci| pci == mock.pci()));
+        assert!(pool.retire_removed_pci(gpu, |pci| pci == mock.pci(), |_| {}));
         assert!(pool.engines[0].deferred_bar1.is_none());
         assert!(!pool.has_retained_recovery(gpu));
         assert!(mock.with(|m| m.vram.is_empty() && m.tlb_commands.is_empty() && m.bus_flushes == 0));
@@ -24453,9 +26312,9 @@ mod tests {
             });
             assert!(!pool.deactivate_gpu(TSG_GPU));
             assert!(pool.defer_pci_removal(TSG_GPU, 1, mock.pci()));
-            assert!(!pool.retire_removed_pci(TSG_GPU, |_| false));
+            assert!(!pool.retire_removed_pci(TSG_GPU, |_| false, |_| {}));
             assert_eq!(RINGS_HELD.get(), 1);
-            assert!(pool.retire_removed_pci(TSG_GPU, |_| true));
+            assert!(pool.retire_removed_pci(TSG_GPU, |_| true, |_| {}));
             assert_eq!(RINGS_HELD.get(), 0);
             assert!(!pool.has_retained_recovery(TSG_GPU));
         }
@@ -25826,7 +27685,7 @@ mod tests {
             assert_ne!(mock.with(|m| m.sysmem_flush_addr), 0);
             assert!(pool.defer_pci_removal(TSG_GPU, 1, pci));
             assert_eq!((mock.with(|m| m.sysmem_flush_addr), live_dma()), (0, 1));
-            assert!(pool.retire_removed_pci(TSG_GPU, |_| true));
+            assert!(pool.retire_removed_pci(TSG_GPU, |_| true, |_| {}));
             assert_eq!(live_dma(), 0);
         });
     }
@@ -25977,8 +27836,8 @@ mod tests {
                     assert_eq!(mock.with(|m| m.reg_writes.len()), writes);
                 }
                 assert_eq!(mock.with(|m| u64::from(m.sysmem_flush_addr)), address >> 8);
-                assert!(!pool.retire_removed_pci(TSG_GPU, |_| false));
-                assert!(pool.retire_removed_pci(TSG_GPU, |_| true));
+                assert!(!pool.retire_removed_pci(TSG_GPU, |_| false, |_| {}));
+                assert!(pool.retire_removed_pci(TSG_GPU, |_| true, |_| {}));
                 assert_eq!(live_dma(), 1);
 
                 mock.with(|m| m.fail_sysmem_flush_write_val = None);
@@ -26010,12 +27869,12 @@ mod tests {
                     unplug();
                 }
                 assert!(pool.defer_pci_removal(TSG_GPU, 1, pci));
-                assert!(!pool.retire_removed_pci(TSG_GPU, |_| false));
+                assert!(!pool.retire_removed_pci(TSG_GPU, |_| false, |_| {}));
                 assert_eq!(live_dma(), 1);
                 if unplugged_after_the_unbind {
                     unplug();
                 }
-                assert!(pool.retire_removed_pci(TSG_GPU, |_| true));
+                assert!(pool.retire_removed_pci(TSG_GPU, |_| true, |_| {}));
                 assert_eq!(live_dma(), 0);
                 assert!(!pool.has_retained_recovery(TSG_GPU));
             });
@@ -26225,7 +28084,7 @@ mod tests {
             // SAFETY: a live test GPU, which is gone from here on.
             unsafe { fixture_pci_disconnect(pci) };
             assert!(pool.defer_pci_removal(TSG_GPU, 1, pci));
-            assert!(pool.retire_removed_pci(TSG_GPU, |_| true));
+            assert!(pool.retire_removed_pci(TSG_GPU, |_| true, |_| {}));
             assert_eq!(live_dma(), 0);
             assert!(!pool.has_retained_recovery(TSG_GPU));
         });
@@ -30532,10 +32391,14 @@ mod tests {
         assert!(pool.engines[0].has_pascal_userd_bar1());
         assert!(!pool.defer_pci_removal(gpu_id, 2, original.pci()));
         assert!(pool.defer_pci_removal(gpu_id, 1, original.pci()));
-        assert!(!pool.retire_removed_pci(gpu_id, |pci| {
-            assert_eq!(pci, original.pci());
-            false
-        }));
+        assert!(!pool.retire_removed_pci(
+            gpu_id,
+            |pci| {
+                assert_eq!(pci, original.pci());
+                false
+            },
+            |_| {},
+        ));
         assert!(!pool.uvm_lifetime_retired(lifetime));
 
         let old_pci = original.pci();
@@ -30543,7 +32406,7 @@ mod tests {
         let replacement = MockPraminGuard::install();
         assert_eq!(replacement.pci(), old_pci);
         assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Err(-16));
-        assert!(pool.retire_removed_pci(gpu_id, |pci| pci == old_pci));
+        assert!(pool.retire_removed_pci(gpu_id, |pci| pci == old_pci, |_| {}));
         assert!(pool.uvm_lifetime_retired(lifetime));
         assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Ok(false));
         assert!(replacement.with(|m| m.tlb_commands.is_empty() && m.bar1_block == 0 && m.bus_flushes == 0));
@@ -38516,7 +40379,7 @@ mod tests {
         // Recovery: retry retirement with BAR1_BLOCK writes healthy. Both the saved limit and the
         // original `previous_block` BAR1 binding must be restored, and the slot released.
         mock.with(|m| m.fail_bar1_write = false);
-        assert!(eng.retry_retirement_with_flush(mock.pci(), true, None).0);
+        assert!(eng.retry_retirement_with_flush(mock.pci(), false, true, None).0);
         assert_eq!(eng.gp104_dyn_bar1_prev_limit, None);
         assert!(!eng.has_pascal_userd_bar1());
         assert!(!eng.has_retirement_work());
@@ -38750,7 +40613,7 @@ mod tests {
         assert!(!pool.deactivate_gpu(GPU_A));
         assert!(pool.has_retained_recovery(GPU_A));
         assert!(pool.defer_pci_removal(GPU_A, 1, mock.pci()));
-        assert!(pool.retire_removed_pci(GPU_A, |_| true));
+        assert!(pool.retire_removed_pci(GPU_A, |_| true, |_| {}));
         assert_eq!(
             pool.activate(
                 GPU_B,
@@ -45358,7 +47221,7 @@ mod tests {
             Err(-16)
         );
         assert!(pool.defer_pci_removal(GPU_ID, 7, mock.pci()));
-        assert!(pool.retire_removed_pci(GPU_ID, |pci| pci == mock.pci()));
+        assert!(pool.retire_removed_pci(GPU_ID, |pci| pci == mock.pci(), |_| {}));
         assert!(!pool.engines[0].active);
         assert!(!pool.engines[0].fault_ring.enabled);
         assert!(pool.engines[0].pci.is_null());

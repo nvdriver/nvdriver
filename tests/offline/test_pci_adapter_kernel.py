@@ -372,10 +372,20 @@ MOCK_DMA_MAPPING_H = """\
 #define _MOCK_LINUX_DMA_MAPPING_H
 #include <linux/types.h>
 struct device;
+enum dma_data_direction {
+    DMA_BIDIRECTIONAL = 0,
+};
+#define DMA_ATTR_SKIP_CPU_SYNC (1UL << 5)
 int dma_set_mask_and_coherent(struct device *dev, u64 mask);
 int dma_set_mask(struct device *dev, u64 mask);
 u64 dma_get_mask(struct device *dev);
 int dma_set_max_seg_size(struct device *dev, unsigned int size);
+dma_addr_t dma_map_resource(struct device *dev, phys_addr_t phys_addr,
+                            size_t size, enum dma_data_direction dir,
+                            unsigned long attrs);
+void dma_unmap_resource(struct device *dev, dma_addr_t addr, size_t size,
+                        enum dma_data_direction dir, unsigned long attrs);
+int dma_mapping_error(struct device *dev, dma_addr_t dma_addr);
 #endif
 """
 
@@ -1004,6 +1014,20 @@ int dma_set_mask(struct device *dev, u64 mask) {
 }
 u64 dma_get_mask(struct device *dev) { return dev->dma_mask; }
 int dma_set_max_seg_size(struct device *dev, unsigned int size) { dev->max_seg_size = size; return 0; }
+dma_addr_t dma_map_resource(struct device *dev, phys_addr_t phys_addr,
+                            size_t size, enum dma_data_direction dir,
+                            unsigned long attrs) {
+    (void)dev; (void)size; (void)dir; (void)attrs;
+    return (dma_addr_t)phys_addr;
+}
+void dma_unmap_resource(struct device *dev, dma_addr_t addr, size_t size,
+                        enum dma_data_direction dir, unsigned long attrs) {
+    (void)dev; (void)addr; (void)size; (void)dir; (void)attrs;
+}
+int dma_mapping_error(struct device *dev, dma_addr_t dma_addr) {
+    (void)dev;
+    return dma_addr == ~(dma_addr_t)0;
+}
 
 bool pm_runtime_enabled(struct device *dev) { (void)dev; return M.pm_rt_enabled > 0; }
 void pm_runtime_disable(struct device *dev) { (void)dev; M.pm_rt_enabled--; }

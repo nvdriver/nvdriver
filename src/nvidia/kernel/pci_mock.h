@@ -13,7 +13,11 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int32_t s32;
 typedef int64_t s64;
+typedef uint64_t dma_addr_t;
+typedef uint64_t phys_addr_t;
 typedef uint64_t resource_size_t;
+#define DMA_BIDIRECTIONAL 0
+#define DMA_ATTR_SKIP_CPU_SYNC (1UL << 5)
 #define __iomem
 #define GFP_KERNEL 0
 #define IORESOURCE_MEM 0x200
@@ -190,7 +194,6 @@ kzalloc_calls++;if(kzalloc_fail_at&&kzalloc_calls==kzalloc_fail_at)return NULL;
 #endif
 void*p=calloc(1,n);if(p)allocations++;return p;}
 static void kfree(void*p){if(p){allocations--;free(p);}}
-typedef u64 dma_addr_t;
 static unsigned int fixture_pci_claim_refs;
 enum { BUS_NOTIFY_UNBOUND_DRIVER, BUS_NOTIFY_DEL_DEVICE };
 static inline void dma_free_coherent(struct device *dev, size_t len, void *cpu, dma_addr_t address)
@@ -355,6 +358,19 @@ static int dma_set_mask(struct device*d,u64 mask){if(fail_at==6)return -EIO;d->s
 /* The device's max DMA segment size (the mock maps no scatterlists). */
 static void dma_set_max_seg_size(struct device*d,unsigned int size){(void)d;(void)size;}
 static u64 dma_get_mask(struct device*d){return d->stream;}
+static unsigned int fixture_peer_bar1_maps,fixture_peer_bar1_unmaps;
+static dma_addr_t dma_map_resource(struct device*d,phys_addr_t phys_addr,size_t size,int dir,unsigned long attrs){
+ (void)d;(void)dir;(void)attrs;
+ if(!phys_addr||!size)return (dma_addr_t)-1;
+ fixture_peer_bar1_maps++;
+ return (dma_addr_t)phys_addr;
+}
+static int dma_mapping_error(struct device*d,dma_addr_t dma_addr){(void)d;return dma_addr==(dma_addr_t)-1;}
+static void dma_unmap_resource(struct device*d,dma_addr_t dma_addr,size_t size,int dir,unsigned long attrs){
+ (void)d;(void)dma_addr;(void)size;(void)dir;(void)attrs;
+ assert(fixture_peer_bar1_unmaps<fixture_peer_bar1_maps);
+ fixture_peer_bar1_unmaps++;
+}
 static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
 static void pci_set_master(struct pci_dev*p){if(!p->ignore_set_master)p->master=true;}
 static void pci_clear_master(struct pci_dev*p){p->master=false;p->master_clears++;}

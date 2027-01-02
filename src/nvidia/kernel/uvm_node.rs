@@ -622,6 +622,8 @@ struct SysmemPageTree {
     /// deferred unmap still owes; 0 again once an invalidate of the tree is confirmed ([`Self::note_tlb_invalidated`],
     /// [`managed_tlb_flushed`]), as each finished unmap has one.
     take_recovery_wait: u16,
+    /// Peer GPUs and slot generations for which this tree retains a direct-BAR1 P2P reference until `destroy()`.
+    direct_bar1_peers: [(u32, u64); 8],
 }
 
 impl SysmemPageTree {
@@ -671,6 +673,7 @@ impl SysmemPageTree {
             tlb_flush_needed: false,
             take_left_out: false,
             take_recovery_wait: 0,
+            direct_bar1_peers: [(0, 0); 8],
         }
     }
 
@@ -1095,6 +1098,7 @@ impl SysmemPageTree {
         self.managed_unmap_skipped = false;
         self.tlb_flush_needed = false;
         self.channel_tlb_dirty = false;
+        self.direct_bar1_peers = [(0, 0); 8];
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.rm_space_id = rm_space_id;
@@ -1374,6 +1378,26 @@ impl SysmemPageTree {
         self.unmapped.clear_and_free();
         self.unmapped_lost = false;
         self.has_pending_splits = false;
+        #[cfg(not(nv_rs_edu_guest))]
+        for peer in self.direct_bar1_peers.iter_mut() {
+            if peer.0 != 0 {
+                // SAFETY: Every `SysmemPageTree::destroy` path — including deferred PCI
+                // retirement via `rmapi_node::retire_deferred_irq_removed_pcis` — holds
+                // `RmapiNodeLockGuard` (`nv_rs_rmapi_lock`), serializing `LIVE_ENGINES`.
+                unsafe {
+                    rmapi_node::teardown_p2p_mailbox_pair_gen_unlocked(
+                        self.gpu_id,
+                        peer.0,
+                        peer.1,
+                    )
+                };
+                *peer = (0, 0);
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            self.direct_bar1_peers = [(0, 0); 8];
+        }
         self.tlb_rollback_pending = false;
         self.pending_big_restore = None;
         self.pending_orphan_clear = None;
@@ -5166,6 +5190,8 @@ fn map_peer_bar1(
     prot: Protection,
     kind: u64,
 ) -> Result<(), (u64, NvStatus)> {
+    // MMU v1 direct-BAR1 uses 4 KiB SYSTEM_NON_COHERENT_MEMORY PTEs with 40-bit ceiling
+    // enforced by `mmu_v1::try_make_pte_sys_non_coherent_kind`.
     let mut cur = 0u64;
     while cur < length {
         if !tree.v1
@@ -5202,6 +5228,69 @@ fn map_peer_bar1(
         cur += PAGE_4K;
     }
     Ok(())
+}
+
+/// Selects direct-BAR1 vs mailbox transport once across every segment of a peer mapping before
+/// retaining any direct-BAR1 slot. Returns `(use_direct_bar1, retained_slot_gen)`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn choose_peer_bar1_transport<V, R>(
+    direct_required: bool,
+    peer_already_held: bool,
+    has_free_slot: bool,
+    bar1_limit: u64,
+    visit_segments: V,
+    retain_first: R,
+) -> Result<(bool, Option<u64>), NvStatus>
+where
+    V: FnOnce(&mut dyn FnMut(u64, u64, u64) -> Result<(), NvStatus>) -> Result<(), NvStatus>,
+    R: FnOnce(u64, u64) -> Option<u64>,
+{
+    let mut all_fit_direct = true;
+    let mut first_seg: Option<(u64, u64)> = None;
+    visit_segments(&mut |cur, seg_phys, seg_len| {
+        if (cur & (PAGE_4K - 1)) != 0
+            || (seg_phys & (PAGE_4K - 1)) != 0
+            || (seg_len & (PAGE_4K - 1)) != 0
+        {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if first_seg.is_none() {
+            first_seg = Some((seg_phys, seg_len));
+        }
+        if !seg_phys.checked_add(seg_len).is_some_and(|e| e <= bar1_limit) {
+            all_fit_direct = false;
+        }
+        Ok(())
+    })?;
+    if !all_fit_direct {
+        return if direct_required {
+            Err(status::NOT_SUPPORTED)
+        } else {
+            Ok((false, None))
+        };
+    }
+    if peer_already_held {
+        return Ok((true, None));
+    }
+    if !has_free_slot {
+        return if direct_required {
+            Err(status::INSUFFICIENT_RESOURCES)
+        } else {
+            Ok((false, None))
+        };
+    }
+    if let Some((first_phys, first_len)) = first_seg {
+        if let Some(slot_gen) = retain_first(first_phys, first_len) {
+            Ok((true, Some(slot_gen)))
+        } else if direct_required {
+            Err(status::NOT_SUPPORTED)
+        } else {
+            Ok((false, None))
+        }
+    } else {
+        Ok((true, None))
+    }
 }
 
 /// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
@@ -6388,6 +6477,86 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::INVALID_ARGUMENT);
             }
             let mut peer_id: Option<u8> = None;
+            #[cfg(not(nv_rs_edu_guest))]
+            let cur_direct_gen =
+                unsafe { rmapi_node::direct_bar1_slot_gen(tree.gpu_id, mem_gpu_id) };
+            #[cfg(not(nv_rs_edu_guest))]
+            let peer_already_held = cur_direct_gen
+                .is_some_and(|g| tree.direct_bar1_peers.contains(&(mem_gpu_id, g)));
+            #[cfg(not(nv_rs_edu_guest))]
+            let mut retained_direct_bar1: Option<u64> = None;
+            #[cfg(not(nv_rs_edu_guest))]
+            let mut use_direct_bar1 = false;
+            #[cfg(not(nv_rs_edu_guest))]
+            let is_ga10x_pair = is_peer_vram
+                && (crate::gsp_route::ga10x_gpu(tree.gpu_id)
+                    || crate::gsp_route::ga10x_gpu(mem_gpu_id));
+            #[cfg(not(nv_rs_edu_guest))]
+            if is_peer_vram && !is_ga10x_pair {
+                let is_v1 = rmapi_node::is_mmu_v1(tree.gpu_id);
+                let has_nvlink = unsafe {
+                    rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) > 0
+                        && rmapi_node::nvlink_link_count(mem_gpu_id, tree.gpu_id) > 0
+                };
+                let had_direct_slot =
+                    unsafe { rmapi_node::has_direct_bar1_slot(tree.gpu_id, mem_gpu_id) };
+                let direct_allowed =
+                    unsafe { rmapi_node::pcie_direct_bar1_allowed(tree.gpu_id, mem_gpu_id) };
+                let direct_required = !has_nvlink
+                    && (rmapi_node::lacks_p2p_mailbox(tree.gpu_id)
+                        || rmapi_node::lacks_p2p_mailbox(mem_gpu_id)
+                        || unsafe { rmapi_node::has_translating_iommu(tree.gpu_id) }
+                        || unsafe { rmapi_node::has_translating_iommu(mem_gpu_id) }
+                        || had_direct_slot
+                        || (is_v1 && direct_allowed));
+                let mailbox_already_active = !has_nvlink
+                    && !had_direct_slot
+                    && unsafe { rmapi_node::p2p_peer_ids(tree.gpu_id, mem_gpu_id).is_some() };
+                if mailbox_already_active && direct_required {
+                    return Ok(status::NOT_SUPPORTED);
+                }
+                let direct_preferred = !has_nvlink
+                    && !mailbox_already_active
+                    && (direct_required || direct_allowed);
+                if direct_preferred {
+                    let bar1_limit = rmapi_node::bar1_identity_bytes(mem_gpu_id);
+                    let has_free_slot = tree.direct_bar1_peers.iter().any(|p| p.0 == 0);
+                    let choice = choose_peer_bar1_transport(
+                        direct_required,
+                        peer_already_held,
+                        has_free_slot,
+                        bar1_limit,
+                        |f| unsafe {
+                            rmapi_node::visit_video_range(
+                                memory.client,
+                                memory.object,
+                                offset,
+                                length,
+                                |cur, seg_phys, seg_len| f(cur, seg_phys, seg_len),
+                            )
+                        },
+                        |first_phys, first_len| unsafe {
+                            rmapi_node::retain_direct_peer_bar1_bus(
+                                tree.gpu_id,
+                                mem_gpu_id,
+                                first_phys,
+                                first_len,
+                            )
+                            .map(|(_, slot_gen)| slot_gen)
+                        },
+                    );
+                    match choice {
+                        Ok((use_direct, slot_gen)) => {
+                            use_direct_bar1 = use_direct;
+                            retained_direct_bar1 = slot_gen;
+                        }
+                        Err(st) => return Ok(st),
+                    }
+                }
+                if is_v1 && !use_direct_bar1 {
+                    return Ok(status::NOT_SUPPORTED);
+                }
+            }
             // Preflight all segments before writing any PTE: reject unaligned segments and
             // resolve non-BAR1 peer-ID eligibility up front so a failing later segment cannot
             // leave an earlier BAR1/P2P prefix mapped on this GPU. The tables left in the windows of all segments go
@@ -6408,15 +6577,35 @@ impl Backend for KernelUvmBackend {
                         }
                         if is_peer_vram {
                             #[cfg(not(nv_rs_edu_guest))]
-                            if crate::gsp_route::pcie_peer_bar1(
-                                tree.gpu_id,
-                                mem_gpu_id,
-                                seg_phys,
-                                seg_len,
-                            )
-                            .is_some()
                             {
-                                return Ok(());
+                                if use_direct_bar1 {
+                                    if rmapi_node::lookup_direct_peer_bar1_bus(
+                                        tree.gpu_id,
+                                        mem_gpu_id,
+                                        seg_phys,
+                                        seg_len,
+                                    )
+                                    .is_some()
+                                    {
+                                        return Ok(());
+                                    }
+                                    return Err(status::NOT_SUPPORTED);
+                                }
+                                if crate::gsp_route::pcie_peer_bar1(
+                                    tree.gpu_id,
+                                    mem_gpu_id,
+                                    seg_phys,
+                                    seg_len,
+                                )
+                                .is_some()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            if rmapi_node::lacks_p2p_mailbox(tree.gpu_id)
+                                || rmapi_node::lacks_p2p_mailbox(mem_gpu_id)
+                            {
+                                return Err(status::NOT_SUPPORTED);
                             }
                             if peer_id.is_none() {
                                 let Some(pid) =
@@ -6432,10 +6621,33 @@ impl Backend for KernelUvmBackend {
                     },
                 )
             };
-            if detached && let Err(st) = tree.flush_tlb_or_latch() {
+            if let Err(st) = preflight {
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(slot_gen) = retained_direct_bar1 {
+                    unsafe {
+                        rmapi_node::teardown_p2p_mailbox_pair_gen_unlocked(
+                            tree.gpu_id,
+                            mem_gpu_id,
+                            slot_gen,
+                        );
+                    }
+                }
+                if detached && let Err(fl) = tree.flush_tlb_or_latch() {
+                    return Ok(fl);
+                }
                 return Ok(st);
             }
-            if let Err(st) = preflight {
+            if detached && let Err(st) = tree.flush_tlb_or_latch() {
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(slot_gen) = retained_direct_bar1 {
+                    unsafe {
+                        rmapi_node::teardown_p2p_mailbox_pair_gen_unlocked(
+                            tree.gpu_id,
+                            mem_gpu_id,
+                            slot_gen,
+                        );
+                    }
+                }
                 return Ok(st);
             }
             let mut mapped_bytes = 0u64;
@@ -6448,16 +6660,27 @@ impl Backend for KernelUvmBackend {
                     offset,
                     length,
                     |cur, seg_phys, seg_len| {
-                        // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window,
-                        // system-memory PTEs (uncached, no atomics): a PCIe write to the peer's BAR; no mailbox
+                        // Direct BAR1 (when opted in) or GA10x / opted-in GV100 BAR1 identity window:
+                        // system-memory PTEs (uncached, no atomics), decided per segment so an
+                        // out-of-window mailbox segment never suppresses BAR1 on an in-window segment.
                         #[cfg(not(nv_rs_edu_guest))]
                         if is_peer_vram {
-                            if let Some(bus) = crate::gsp_route::pcie_peer_bar1(
-                                tree.gpu_id,
-                                mem_gpu_id,
-                                seg_phys,
-                                seg_len,
-                            ) {
+                            let bus = if use_direct_bar1 {
+                                rmapi_node::lookup_direct_peer_bar1_bus(
+                                    tree.gpu_id,
+                                    mem_gpu_id,
+                                    seg_phys,
+                                    seg_len,
+                                )
+                            } else {
+                                crate::gsp_route::pcie_peer_bar1(
+                                    tree.gpu_id,
+                                    mem_gpu_id,
+                                    seg_phys,
+                                    seg_len,
+                                )
+                            };
+                            if let Some(bus) = bus {
                                 match map_peer_bar1(
                                     tree,
                                     base + cur,
@@ -6505,12 +6728,23 @@ impl Backend for KernelUvmBackend {
                     },
                 )
             };
-            return Ok(finish_or_rollback_external_map(
-                tree,
-                base,
-                mapped_bytes,
-                map_res.err(),
-            ));
+            let map_err = map_res.err();
+            let final_st = finish_or_rollback_external_map(tree, base, mapped_bytes, map_err);
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some(slot_gen) = retained_direct_bar1 {
+                if final_st != status::OK && !tree.tlb_rollback_pending && !tree.clear_refused {
+                    unsafe {
+                        rmapi_node::teardown_p2p_mailbox_pair_gen_unlocked(
+                            tree.gpu_id,
+                            mem_gpu_id,
+                            slot_gen,
+                        );
+                    }
+                } else if let Some(slot) = tree.direct_bar1_peers.iter_mut().find(|s| s.0 == 0) {
+                    *slot = (mem_gpu_id, slot_gen);
+                }
+            }
+            return Ok(final_st);
         }
         if (base & (PAGE_4K - 1)) != 0
             || (offset & (PAGE_4K - 1)) != 0
@@ -16215,6 +16449,44 @@ mod tests {
         pools.pools.clear_and_free();
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn map_peer_bar1_supports_mmu_v1_and_enforces_40bit_limit() {
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.v1 = true;
+        tree.gpu_id = 0x3240_0001;
+        let root = tree.alloc_page(0).expect("root pt");
+        tree.root_phys = tree.pages.as_slice()[root].phys;
+
+        let va = 0x1000_0000u64;
+        let ok_bus = 0x0000_00f0_0000_0000u64;
+        assert_eq!(
+            map_peer_bar1(&mut tree, va, ok_bus, 2 * PAGE_4K, Protection::ReadWrite, 0),
+            Ok(())
+        );
+        let pte0 = read_pte_v1(&tree, va);
+        let pte1 = read_pte_v1(&tree, va + PAGE_4K);
+        assert_ne!(pte0, 0);
+        assert_ne!(pte1, 0);
+        // Reject addresses at or above Maxwell MMU v1's 40-bit ceiling.
+        assert_eq!(
+            map_peer_bar1(
+                &mut tree,
+                va + 0x10000,
+                mmu_v1::MAX_SYSMEM_PHYS,
+                PAGE_4K,
+                Protection::ReadWrite,
+                0
+            ),
+            Err((0, status::INVALID_ADDRESS))
+        );
+
+        tree.destroy(&mut pools);
+        pools.pools.clear_and_free();
+    }
+
     #[test]
     fn partial_map_peer_bar1_failure_uses_checked_rollback() {
         let mut pools = SemaphorePoolTable::new();
@@ -17966,6 +18238,10 @@ mod tests {
             remote_peer_id: 0,
             refcount: 1,
             is_nvlink: false,
+            is_direct_bar1: false,
+            peer_bar1_dma: 0,
+            peer_bar1_size: 0,
+            slot_gen: 0,
         };
         let peer_mem = RmUserObject {
             control_fd: -1,
@@ -27454,6 +27730,131 @@ mod tests {
         assert_eq!(take_migrate_target(&mut target, FILE), None);
     }
 
+    #[test]
+    fn direct_bar1_peers_survive_tlb_invalidate_and_reset_on_destroy_and_init() {
+        let mut tree = SysmemPageTree::new();
+        let initial = [
+            (0x0400, 1),
+            (0x1700, 2),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ];
+        tree.direct_bar1_peers = initial;
+
+        // Ordinary successful TLB invalidate must keep retained direct-BAR1 peer records.
+        tree.tlb_rollback_pending = false;
+        tree.clear_refused = false;
+        tree.note_tlb_invalidated();
+        assert_eq!(tree.direct_bar1_peers, initial);
+
+        // Rollback TLB invalidate must also preserve ownership rather than erasing records.
+        tree.tlb_rollback_pending = true;
+        tree.clear_refused = true;
+        tree.note_tlb_invalidated();
+        assert_eq!(tree.direct_bar1_peers, initial);
+
+        // destroy() releases and clears all retained peer slots.
+        let mut pools = SemaphorePoolTable::new();
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        assert_eq!(tree.direct_bar1_peers, [(0, 0); 8]);
+
+        // init() clears any stale peer entries before reusing a tree slot.
+        tree.direct_bar1_peers = [
+            (0x6500, 3),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ];
+        let _ = tree.init(0, 0, 0);
+        assert_eq!(tree.direct_bar1_peers, [(0, 0); 8]);
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn peer_transport_falls_back_to_mailbox_when_later_segment_exceeds_bar1() {
+        const BAR1_LIMIT: u64 = 0x1000_0000;
+        let overflow_segs = [
+            (0u64, 0x0010_0000u64, 0x0010_0000u64),
+            (0x0010_0000u64, BAR1_LIMIT, 0x0010_0000u64),
+        ];
+
+        // Mailbox-capable pair: segment 0 fits BAR1, segment 1 overflows -> mailbox for the whole
+        // range, zero direct slots retained.
+        let mut retain_calls = 0usize;
+        let res = choose_peer_bar1_transport(
+            false,
+            false,
+            true,
+            BAR1_LIMIT,
+            |f| {
+                for &(cur, phys, len) in &overflow_segs {
+                    f(cur, phys, len)?;
+                }
+                Ok(())
+            },
+            |_, _| {
+                retain_calls += 1;
+                Some(7)
+            },
+        );
+        assert_eq!(res, Ok((false, None)));
+        assert_eq!(retain_calls, 0);
+
+        // Direct-required pair: same overflow fails cleanly without retaining a direct slot.
+        let mut retain_calls = 0usize;
+        let res = choose_peer_bar1_transport(
+            true,
+            false,
+            true,
+            BAR1_LIMIT,
+            |f| {
+                for &(cur, phys, len) in &overflow_segs {
+                    f(cur, phys, len)?;
+                }
+                Ok(())
+            },
+            |_, _| {
+                retain_calls += 1;
+                Some(7)
+            },
+        );
+        assert_eq!(res, Err(status::NOT_SUPPORTED));
+        assert_eq!(retain_calls, 0);
+
+        // Control: when both segments fit inside BAR1, direct BAR1 retains the first segment once.
+        let fit_segs = [
+            (0u64, 0x0010_0000u64, 0x0010_0000u64),
+            (0x0010_0000u64, 0x0020_0000u64, 0x0010_0000u64),
+        ];
+        let mut retained = None;
+        let res = choose_peer_bar1_transport(
+            false,
+            false,
+            true,
+            BAR1_LIMIT,
+            |f| {
+                for &(cur, phys, len) in &fit_segs {
+                    f(cur, phys, len)?;
+                }
+                Ok(())
+            },
+            |phys, len| {
+                retained = Some((phys, len));
+                Some(9)
+            },
+        );
+        assert_eq!(res, Ok((true, Some(9))));
+        assert_eq!(retained, Some((0x0010_0000, 0x0010_0000)));
+    }
     fn read_pte_v1(tree: &SysmemPageTree, va: u64) -> u64 {
         let (pde_idx, pte_idx) = mmu_v1::va_indices_4k(va, tree.v1_big_128k).unwrap();
         let Some(pt) = tree.find_child(0, pde_idx) else {

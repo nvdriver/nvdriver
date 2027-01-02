@@ -16671,28 +16671,36 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
 /// such a pair, or outside the window (the caller then uses the peer aperture).
 #[inline(never)]
 pub(crate) fn pcie_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
-    if !ga10x_gpu(local)
-        && !ga10x_gpu(owner)
+    if ga10x_gpu(local)
+        || ga10x_gpu(owner)
         // SAFETY: `v100_bar1_p2p_pair` checks `RMAPI_NODE_PTR` for null before it dereferences it; a non-null
         // value is the registered node, the same invariant the `pcie_p2p_allowed` call below relies on.
-        && !unsafe { crate::rmapi_node::v100_bar1_p2p_pair(local, owner) }
+        || unsafe { crate::rmapi_node::v100_bar1_p2p_pair(local, owner) }
     {
-        return None;
-    }
-    if !unsafe { crate::rmapi_node::pcie_p2p_allowed(local, owner) } {
-        return None;
-    }
-    let end = vram_off.checked_add(len)?;
-    if let Some(g) = ga10x::get(owner) {
-        if end > g.mem.bar1_mapped {
+        if !unsafe { crate::rmapi_node::pcie_p2p_allowed(local, owner) } {
             return None;
         }
-        return Some(g.mem.bar1_phys + vram_off);
+        let end = vram_off.checked_add(len)?;
+        if let Some(g) = ga10x::get(owner) {
+            if end > g.mem.bar1_mapped {
+                return None;
+            }
+            return Some(g.mem.bar1_phys + vram_off);
+        }
+        if end > crate::rmapi_node::bar1_identity_bytes(owner) {
+            return None;
+        }
+        return unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.map(|b| b + vram_off);
     }
-    if end > crate::rmapi_node::bar1_identity_bytes(owner) {
-        return None;
+    if (unsafe { crate::rmapi_node::pcie_direct_bar1_allowed(local, owner) }
+        || unsafe { crate::rmapi_node::pcie_p2p_allowed(local, owner) })
+        && (unsafe { crate::rmapi_node::pcie_direct_bar1_allowed(local, owner) }
+            || crate::rmapi_node::lacks_p2p_mailbox(local)
+            || crate::rmapi_node::lacks_p2p_mailbox(owner))
+    {
+        return unsafe { crate::rmapi_node::lookup_direct_peer_bar1_bus(local, owner, vram_off, len) };
     }
-    unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.map(|b| b + vram_off)
+    None
 }
 
 // ---- for nvidia_rs_modeset.ko (display scanout / pushbuffer memory & CtxDMA) ----

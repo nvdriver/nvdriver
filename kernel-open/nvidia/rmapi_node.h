@@ -154,6 +154,17 @@ enum nv_rs_bar1_op {
 
 int nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned long deadline);
+extern bool nv_rs_rmapi_inbound_direct_bar1_peers(u32 target_gpu_id, u32 *out_gpu_ids,
+                                                  u32 cap, u32 *out_count);
+bool nv_rs_rmapi_aer_quiesce_direct_bar1_peers(u32 gpu_id, unsigned long deadline,
+                                               u32 *stopped_peers, u32 *stopped_count,
+                                               u32 max_peers);
+void nv_rs_rmapi_aer_restart_direct_bar1_peers(const u32 *stopped_peers, u32 stopped_count);
+void nv_rs_rmapi_aer_peer_restart_kick(u32 gpu_id);
+void nv_rs_rmapi_aer_peer_restart_cancel(u32 gpu_id);
+bool nv_rs_rmapi_peer_restart_owed(u32 gpu_id);
+void nv_rs_rmapi_pm_complete_peer_restart(u32 gpu_id);
+bool nv_rs_rmapi_gpu_is_runtime_suspended(u32 gpu_id);
 int nv_rs_rmapi_quiesce_runtime_bar1(u32 gpu_id);
 int nv_rs_rmapi_quiesce_runtime_bar1_seq(u32 gpu_id, u64 *out_seq);
 void nv_rs_rmapi_commit_pm_bar1_suspend(u32 gpu_id);

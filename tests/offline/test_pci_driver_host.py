@@ -702,6 +702,34 @@ bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id, bool allow_defer)
     (void)gpu_id;
     return mock_engine_pending && !(allow_defer && mock_engine_frozen_deferred);
 }
+static int mock_peer_quiesce_calls;
+static int mock_peer_restart_calls;
+bool nv_rs_rmapi_inbound_direct_bar1_peers(u32 target_gpu_id, u32 *out_gpu_ids,
+                                           u32 cap, u32 *out_count)
+{
+    (void)target_gpu_id; (void)out_gpu_ids; (void)cap;
+    if (out_count) *out_count = 0;
+    return true;
+}
+bool nv_rs_rmapi_aer_quiesce_direct_bar1_peers(u32 gpu_id, unsigned long deadline,
+                                               u32 *stopped_peers, u32 *stopped_count,
+                                               u32 max_peers)
+{
+    (void)gpu_id; (void)deadline; (void)stopped_peers; (void)max_peers;
+    mock_peer_quiesce_calls++;
+    assert(mock_peer_quiesce_calls > mock_engine_retry_calls);
+    if (stopped_count) *stopped_count = 0;
+    return true;
+}
+void nv_rs_rmapi_aer_restart_direct_bar1_peers(const u32 *stopped_peers, u32 stopped_count)
+{
+    (void)stopped_peers; (void)stopped_count;
+    mock_peer_restart_calls++;
+}
+void nv_rs_rmapi_aer_peer_restart_kick(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_rmapi_aer_peer_restart_cancel(u32 gpu_id) { (void)gpu_id; }
+bool nv_rs_rmapi_peer_restart_owed(u32 gpu_id) { (void)gpu_id; return false; }
+void nv_rs_rmapi_pm_complete_peer_restart(u32 gpu_id) { (void)gpu_id; }
 bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id, unsigned int timeout_ms)
 {
     (void)gpu_id;

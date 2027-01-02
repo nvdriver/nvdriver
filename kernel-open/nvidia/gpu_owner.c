@@ -2421,7 +2421,8 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
 
 static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
                                                unsigned int timeout_ms, bool wait_forever,
-                                               unsigned long deadline, bool *out_retired);
+                                               unsigned long deadline, bool *out_retired,
+                                               bool *out_stop_posted);
 
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
 {
@@ -2486,7 +2487,7 @@ retry_runtime_start:
                 nv_rs_rmapi_pm_lost_latched(gpu_id)) {
                 bool retired = true;
 
-                err = nv_rs_gpu_owner_runtime_stop_locked(owner, 0, true, 0, &retired);
+                err = nv_rs_gpu_owner_runtime_stop_locked(owner, 0, true, 0, &retired, NULL);
                 if (err || !retired) {
                     mutex_unlock(&owner->runtime_lock);
                     nv_rs_pci_power_put(pci);
@@ -2639,6 +2640,11 @@ out_starting:
     return err;
 }
 
+bool nv_rs_gpu_owner_runtime_started(struct nv_rs_gpu_owner *owner)
+{
+    return owner && smp_load_acquire(&owner->runtime_started);
+}
+
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
 {
     if (!owner)
@@ -2738,19 +2744,24 @@ const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner)
 
 static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
                                                unsigned int timeout_ms, bool wait_forever,
-                                               unsigned long deadline, bool *out_retired)
+                                               unsigned long deadline, bool *out_retired,
+                                               bool *out_stop_posted)
 {
     bool retired = true;
     int stop_err = 0;
 
     if (out_retired)
         *out_retired = true;
+    if (out_stop_posted)
+        *out_stop_posted = false;
     if (READ_ONCE(owner->runtime_started) || READ_ONCE(owner->runtime_task)) {
         struct task_struct *task = READ_ONCE(owner->runtime_task);
 
         /* Mark teardown in progress and drop runtime_started before waking the
          * worker so concurrent diagnostic open_gpu calls see -EBUSY rather than
          * reusing a dying session or racing into first-open before retirement. */
+        if (out_stop_posted)
+            *out_stop_posted = true;
         smp_store_release(&owner->runtime_stopping, true);
         smp_store_release(&owner->runtime_started, false);
         smp_store_release(&owner->worker_state, NV_RS_WORKER_STOPPING);
@@ -2802,7 +2813,7 @@ static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
 
 static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
                                               unsigned int timeout_ms, bool wait_forever,
-                                              int *out_err)
+                                              int *out_err, bool *out_stop_posted)
 {
     bool retired = true;
     int stop_err = 0;
@@ -2810,6 +2821,8 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
 
     if (out_err)
         *out_err = 0;
+    if (out_stop_posted)
+        *out_stop_posted = false;
     if (!owner)
         return true;
     if (wait_forever) {
@@ -2827,7 +2840,7 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
         }
     }
     stop_err = nv_rs_gpu_owner_runtime_stop_locked(owner, timeout_ms, wait_forever,
-                                                 deadline, &retired);
+                                                 deadline, &retired, out_stop_posted);
     mutex_unlock(&owner->runtime_lock);
     if (out_err)
         *out_err = stop_err;
@@ -2843,7 +2856,7 @@ int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *owner, bool *out
     if (!owner) return 0;
     mutex_lock(&owner->runtime_lock);
     had_runtime = READ_ONCE(owner->runtime_started) || READ_ONCE(owner->runtime_task);
-    stop_err = nv_rs_gpu_owner_runtime_stop_locked(owner, 0, true, 0, &retired);
+    stop_err = nv_rs_gpu_owner_runtime_stop_locked(owner, 0, true, 0, &retired, NULL);
     if (had_runtime && !retired && stop_err == 0)
         stop_err = -EBUSY;
     if (had_runtime && retired && out_stopped) *out_stopped = true;
@@ -2856,9 +2869,15 @@ int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
     return nv_rs_gpu_owner_runtime_stop_detail(owner, NULL);
 }
 
+bool nv_rs_gpu_owner_runtime_stop_bounded_status(struct nv_rs_gpu_owner *owner,
+                                                 unsigned int timeout_ms, bool *out_stop_posted)
+{
+    return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false, NULL, out_stop_posted);
+}
+
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
-    return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false, NULL);
+    return nv_rs_gpu_owner_runtime_stop_bounded_status(owner, timeout_ms, NULL);
 }
 
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)

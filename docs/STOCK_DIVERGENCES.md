@@ -4631,6 +4631,16 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `0000:00:03.0`. A same-switch query can still return `0x47`.
 - **Code and status** — Active in `PciePort::blocks_cross_root_p2p` and `GpuTable::pcie_p2p_status`.
 
+### SD-3240: Direct-BAR1 P2P maps peer BAR1 through `dma_map_resource`
+
+- **Stock:** unverified in stock `580.178.04` proprietary RM internals; on the Linux OS layer (`open-gpu-kernel-modules` `580.178.04`, `nv_dma_map_peer` / `os-interface`), stock maps peer BAR1 apertures through its own peer-DMA interface and relies on GPU P2P mailbox registers (`0x139000` range, observed missing on GM107) or NVLink where present.
+- **nvdriver:** when opted in via `force_p2p` (or `sli_over_pcie=1` for GPUs sharing the same non-zero PCI device ID), for non-GSP-RM pairs where direct BAR1 P2P is allowed, `pci_map_peer_bar1` maps the remote GPU's extended BAR1 aperture into the local GPU's DMA domain using Linux `dma_map_resource` instead of programming P2P mailbox registers.
+- **Why:** enables PCIe peer-to-peer transfers between pre-GSP GPUs that lack P2P mailbox hardware or usable mailbox P2P links without fabricating mailbox state.
+- **Stock's likely reason:** Guess: stock relies on mailbox registers / NVLink hardware transport rather than generic `dma_map_resource` peer BAR1 apertures on these parts.
+- **Suspect it when:** opt-in `force_p2p` / `sli_over_pcie=1` peer mappings fail to bind, stall on teardown ordering across paired GPUs, or exhibit hardware instability under peer traffic. (Unconfirmed caveat: a simultaneous-read reset has been reported on Tesla M10, but it has not been proven to be caused by this path.)
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`pci_map_peer_bar1`, comment `stock divergence SD-3240`), `src/nvidia/kernel/rmapi_node.rs` (`pcie_direct_bar1_allowed`, `retain_direct_peer_bar1_bus`).
+- **Status:** open.
+
 ### SD-273: ThirdPartyP2P registration used to accept overlapping ranges on different handles
 - **Stock:** 580.178.04 `third_party_p2p_ctrl.c` and `third_party_p2p.c` keep registrations by memory handle and in
   a tree of their virtual address ranges per ThirdPartyP2P object. Siblings on the same device can register

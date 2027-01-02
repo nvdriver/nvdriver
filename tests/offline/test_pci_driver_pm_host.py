@@ -614,6 +614,15 @@ struct mock_state {
     bool diagnostic_only;
     int runtime_suspend_decision;
     int runtime_resume_begin_decision;
+    int inbound_direct_bar1_peers;
+    bool inbound_direct_bar1_contended;
+    bool peer_quiesce_fails;
+    int peer_quiesce_calls;
+    int peer_restart_calls;
+    u32 peer_quiesce_stopped_id;
+    u32 peer_restart_owed_id;
+    u32 peer_restart_completed_id;
+    bool suspend_begin_runtime_active;
     u32 runtime_resume_flags;
     int runtime_resume_finish_calls;
     int verify_alive_ret;
@@ -898,6 +907,43 @@ void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked) { (void
 bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *pci) { (void)pci; return false; }
 bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id, unsigned int timeout_ms)
 { (void)pci; (void)gpu_id; (void)timeout_ms; return false; }
+bool nv_rs_rmapi_inbound_direct_bar1_peers(u32 target_gpu_id, u32 *out_gpu_ids,
+                                           u32 cap, u32 *out_count)
+{
+    (void)target_gpu_id;
+    if (M.inbound_direct_bar1_contended)
+        return false;
+    if (out_count)
+        *out_count = (u32)M.inbound_direct_bar1_peers;
+    if (out_gpu_ids && cap > 0 && M.inbound_direct_bar1_peers > 0)
+        out_gpu_ids[0] = 0x00000200u;
+    return true;
+}
+bool nv_rs_rmapi_aer_quiesce_direct_bar1_peers(u32 gpu_id, unsigned long deadline,
+                                               u32 *stopped_peers, u32 *stopped_count,
+                                               u32 max_peers)
+{
+    (void)gpu_id; (void)deadline;
+    M.peer_quiesce_calls++;
+    if (M.peer_quiesce_stopped_id && stopped_peers && stopped_count && max_peers > 0) {
+        stopped_peers[0] = M.peer_quiesce_stopped_id;
+        *stopped_count = 1;
+        M.peer_restart_owed_id = M.peer_quiesce_stopped_id;
+    } else if (stopped_count) {
+        *stopped_count = 0;
+    }
+    if (M.peer_quiesce_fails)
+        return false;
+    M.inbound_direct_bar1_peers = 0;
+    return true;
+}
+void nv_rs_rmapi_aer_restart_direct_bar1_peers(const u32 *stopped_peers, u32 stopped_count)
+{ (void)stopped_peers; M.peer_restart_calls += (int)stopped_count; }
+void nv_rs_rmapi_aer_peer_restart_kick(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_rmapi_aer_peer_restart_cancel(u32 gpu_id) { (void)gpu_id; }
+bool nv_rs_rmapi_peer_restart_owed(u32 gpu_id) { return gpu_id && M.peer_restart_owed_id == gpu_id; }
+void nv_rs_rmapi_pm_complete_peer_restart(u32 gpu_id)
+{ if (nv_rs_rmapi_peer_restart_owed(gpu_id)) M.peer_restart_completed_id = gpu_id; }
 bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *pci, bool revoke_dma, unsigned long deadline)
 {
     (void)pci; (void)revoke_dma; (void)deadline;
@@ -1155,7 +1201,8 @@ int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned 
 
 /* Rust GPU PM exports */
 int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action, bool runtime_was_active, u32 *out_gpu_id) {
-    (void)storage; (void)action; (void)runtime_was_active;
+    (void)storage; (void)action;
+    M.suspend_begin_runtime_active = runtime_was_active;
     *out_gpu_id = 0x00000100u;
     if (M.suspend_begin_decision == 1)
         M.is_suspended = true;
@@ -2041,6 +2088,83 @@ static void test_runtime_pm_suspend_resume(void)
     assert(M.modeset_resume_calls == 1);
     assert_binding_attr(&pdev, M.registered_drv, "system_resume_failed", "0\n");
     assert_binding_attr(&pdev, M.registered_drv, "resume_count", "1\n");
+
+    /* Active inbound direct-BAR1 peer or RM lock contention blocks runtime PM suspend. */
+    M.runtime_suspend_decision = 1;
+    M.inbound_direct_bar1_peers = 1;
+    assert(M.registered_drv->driver.pm->runtime_suspend(&pdev.dev) == -EBUSY);
+    assert(!M.is_runtime_suspended);
+    M.inbound_direct_bar1_peers = 0;
+    M.inbound_direct_bar1_contended = true;
+    assert(M.registered_drv->driver.pm->runtime_suspend(&pdev.dev) == -EBUSY);
+    assert(!M.is_runtime_suspended);
+    M.inbound_direct_bar1_contended = false;
+    assert(M.registered_drv->driver.pm->runtime_suspend(&pdev.dev) == 0);
+    assert(M.is_runtime_suspended);
+    assert(M.registered_drv->driver.pm->runtime_resume(&pdev.dev) == 0);
+    assert(!M.is_runtime_suspended);
+
+    /* System sleep quiesces inbound direct-BAR1 peers before D3hot and aborts/restarts on failure. */
+    M.inbound_direct_bar1_peers = 1;
+    M.peer_quiesce_stopped_id = 0x00000200u;
+    M.peer_quiesce_fails = true;
+    M.peer_quiesce_calls = 0;
+    M.peer_restart_calls = 0;
+    assert(pm->suspend(&pdev.dev) == -EBUSY);
+    assert(M.peer_quiesce_calls == 1);
+    assert(M.peer_restart_calls == 1);
+    assert(!M.is_suspended);
+    M.peer_quiesce_fails = false;
+    assert(pm->suspend(&pdev.dev) == 0);
+    assert(M.peer_quiesce_calls == 2);
+    assert(M.inbound_direct_bar1_peers == 0);
+    assert(M.is_suspended);
+    assert(pm->resume(&pdev.dev) == 0);
+    assert(!M.is_suspended);
+    M.peer_quiesce_stopped_id = 0;
+}
+
+/* GPU A (01:00.0) suspends before its direct-BAR1 peer B (02:00.0) and stops B's runtime: B's own suspend still saves
+ * that it was active, and .complete asks for the restart when the sleep was given up before B's suspend. */
+static void test_system_suspend_keeps_stopped_peer_restart(void)
+{
+    struct pci_dev a, b;
+    struct pci_bus bus_a, bus_b;
+    const struct dev_pm_ops *pm = M.registered_drv->driver.pm;
+
+    for (int b_suspends = 0; b_suspends < 2; b_suspends++) {
+        reset_mock();
+        init_test_pdev(&a, &bus_a);
+        init_test_pdev(&b, &bus_b);
+        bus_b.number = 0x02;
+        pci_set_drvdata(&a, &M.owner_obj);
+        pci_set_drvdata(&b, &M.owner_obj);
+        M.inbound_direct_bar1_peers = 1;
+        M.peer_quiesce_stopped_id = 0x00000200u;
+        assert(pm->suspend(&a.dev) == 0);
+        assert(M.suspend_begin_runtime_active && !M.runtime_active);
+        assert(M.peer_restart_calls == 0 && M.peer_restart_owed_id == 0x00000200u);
+        if (b_suspends) {
+            M.peer_quiesce_stopped_id = 0;
+            M.suspend_begin_runtime_active = false;
+            assert(pm->suspend(&b.dev) == 0);
+            assert(M.suspend_begin_runtime_active);
+        }
+        pm->complete(&a.dev);
+        assert(M.peer_restart_completed_id == 0);
+        pm->complete(&b.dev);
+        assert(M.peer_restart_completed_id == 0x00000200u);
+    }
+
+    /* A runtime that was not active and that no peer stopped is not saved as active. */
+    reset_mock();
+    init_test_pdev(&b, &bus_b);
+    pci_set_drvdata(&b, &M.owner_obj);
+    M.runtime_active = false;
+    M.suspend_begin_runtime_active = true;
+    assert(pm->suspend(&b.dev) == 0);
+    assert(!M.suspend_begin_runtime_active);
+    reset_mock();
 }
 
 int main(void)
@@ -2062,6 +2186,7 @@ int main(void)
     test_sleep_save_vram_modes();
     test_sleep_save_vram_and_hibernate();
     test_runtime_pm_suspend_resume();
+    test_system_suspend_keeps_stopped_peer_restart();
 
     struct notifier_block *saved_nb = M.registered_pm_nb;
     struct delayed_work *saved_dw = M.last_dwork;

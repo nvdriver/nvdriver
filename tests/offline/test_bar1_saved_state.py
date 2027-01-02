@@ -104,7 +104,7 @@ static void expect_limit(struct pci_dev *dev, bool bounded, u64 expected)
 static void resume_verified(void)
 {
     assert(nv_rs_rmapi_runtime_userd_ready_until(gpu_id, true, false, 0,
-                                                 false, 0, false, 0, NULL) == 0);
+                                                 false, 0, false, 0, false, 0, NULL) == 0);
 }
 
 static void expect_sample(struct nv_rs_gpu_owner *binding, int error, u64 expected)
