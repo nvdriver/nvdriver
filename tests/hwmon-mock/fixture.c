@@ -1506,6 +1506,22 @@ static void test_mirrored_board_power_age(void)
           "expired board power leaves a fresh rail available");
     CHECK(!(atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_SOURCE_AGE),
           "source timing metadata is not a channel");
+    mock_set_hwmon_poll_ms(500);
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_POWER;
+    mock_sample.power_uw = 31000000;
+    sample_source_dated(mock_jiffies, 2000);
+    CHECK(read_power() == 31000000, "poll publishes during an older board request");
+    mock_set_hwmon_poll_ms(0);
+    seq = slot->pub_seq[NV_RS_HWMON_LIVE_POWER];
+    mock_sample.power_uw = 39500000;
+    sample_source_dated(mock_jiffies - 500, 2000);
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(read_power() == 31000000 && slot->pub_seq[NV_RS_HWMON_LIVE_POWER] == seq,
+          "still-fresh older reply preserves the poll and its sequence");
+    mock_jiffies += 1500;
+    CHECK(read_power() == 31000000, "poll survives the older reply's deadline");
+    mock_jiffies += 500;
+    CHECK(read_power() == -ENODATA, "poll expires at its own deadline");
     mock_session = 0;
     unregister_delayed_shunt();
 }
@@ -1612,6 +1628,26 @@ static void test_pin_request_order(void)
     CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 6, &v) == 0 && v == 890,
           "same-tick mirror preserves newer voltage");
     CHECK(read_power() == 17000000, "rail order does not filter board power");
+
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    mock_sample.pin_valid_mask = 0x20;
+    mock_sample.pin_time_ms = 9998;
+    mock_sample.pin_time_valid = 126;
+    mock_sample.curr_pin_ma[5] = 400;
+    mock_sample.in_pin_mv[5] = 900;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    seq = slot->pub_seq[NV_RS_HWMON_LIVE_PIN_TELEMETRY];
+    mock_sample.pin_time_valid = 125;
+    mock_sample.curr_pin_ma[5] = 300;
+    mock_sample.in_pin_mv[5] = 800;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(slot->pub_seq[NV_RS_HWMON_LIVE_PIN_TELEMETRY] == seq,
+          "older fraction cannot advance the rail sequence");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 400,
+          "newer fraction retains current");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 6, &v) == 0 && v == 900,
+          "newer fraction retains voltage");
+    mock_sample.pin_time_valid = 1;
 
     /* Two sequential requests straddle the low-word wrap. The tick spans
      * +0.5 to +4.5 ms. At +0.75 ms the first request dates back one tick.
