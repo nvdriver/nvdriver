@@ -1010,6 +1010,7 @@ fn a_close_frees_the_surfaces_that_a_gpu_teardown_left() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
