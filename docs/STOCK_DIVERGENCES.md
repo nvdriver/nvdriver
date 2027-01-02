@@ -3271,10 +3271,11 @@ Existing entries keep their original numbers.
   `NVreg_PreserveVideoMemoryAllocations` (`kernel-open/nvidia/nv-reg.h`); only allocated memory is copied
   (`memmgrSavePowerMgmtState_KERNEL` in `mem_mgr_pwr_mgmt.c`). `nv_preempt_user_channels` in `kernel-open/nvidia/nv.c`
   revokes the programs' mappings and stops their channels at once, without a wait for running kernels.
-- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM, AD10x
-  with the 615 one) the programs are paused, their video memory and all of the kernel side's area are copied to system
-  memory, and GSP-RM saves itself. Free memory is left out, as in stock. The driver hands free memory out as zeroed, so
-  it queues the zero of the free heap again after the sleep. The system memory is reserved before the programs are
+- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x and Turing with the 580
+  GSP-RM, AD10x and Turing with the 615 one or a later one) the programs are paused, their video memory and all of the
+  kernel side's area are copied to system memory, and GSP-RM saves itself. Free memory is left out, as in stock. The
+  driver hands free memory out as zeroed, so it queues the zero of the free heap again after the sleep. The system
+  memory is reserved before the programs are
   frozen, with room for 256 MiB that they allocate until then. When they allocate more, the sleep is refused with
   `EBUSY` before any device suspends; the next one has room for it. That holds also when `s2idle_keep_gpu=1` would
   leave the GPU on, as AC power can go before the GPU's turn. If any step fails the GPU is torn down as before. A
@@ -3300,8 +3301,12 @@ Existing entries keep their original numbers.
   that is refused, so it is tried again every 5 s and the programs stay blocked until then.
   A GPU whose context buffers have outgrown the kernel side's area, so that it borrows memory of the client heap
   (SD-102), is torn down instead of saved.
-  A GPU that does not get quiet before the freeze, or is busy again after it, is torn down instead of saved. The page list of GSP-RM's own video memory
-  has to fit four RPC records (about 127 MiB); a GPU with more is torn down too.
+  A GPU that does not get quiet before the freeze, or is busy again after it, is torn down instead of saved. On Turing
+  that includes a channel that was disabled with work left, as after an error, while its program is still open.
+  Copies do not count as work. A kernel that waits for one can therefore start between the last look and the pause, and
+  is then interrupted.
+  The page list of GSP-RM's own video memory has to fit four RPC records (about 127 MiB); a GPU with more is torn down
+  too.
 - **Stock's likely reason** (a guess): a sleep must never cost a program its state.
 - **Why**: a program with a GPU VA space in UVM is what cannot start over by itself. A desktop session cannot either,
   but its save is less tested, so it is a value of its own.
@@ -3311,6 +3316,11 @@ Existing entries keep their original numbers.
 - **Seen on hardware**: AD102 with the 615.71.09 GSP-RM, 2026-12-27, suspend to RAM for 20 s: a CUDA program with
   8.9 GiB of video memory, and (`2`) an X server with a GL program beside it went on with their data intact. The save
   takes 0.6 s and the restore 0.9 s. Hibernation was not run there.
+  TU104 with 620.73.04 and 620.85.02, 2026-12-31, suspend to RAM for 30 s (`1`): a CUDA program with 4 GiB that kept
+  running small kernels went on with its data intact; save 0.6 s, restore 0.7 s. Only with `pm_test=devices`, so without
+  a loss of power: a stream that waits for a semaphore, and with 620.73.04 a kernel of 6 s, whose end the save waited
+  for. One program at a time. With 580.178.04 a TU104 slept with an earlier build and no open program. Not run:
+  Turing with 615 or 621, TU11x, hibernation on Turing.
 - **Status**: Open.
 
 ### SD-311: Before FSP, GSP-RM that did not suspend is not saved
@@ -3322,8 +3332,8 @@ Existing entries keep their original numbers.
   it is suspended. With 615 a report does not count when GSP-RM is marked fatal or the GPU is gone by the end of the
   same round; stock's `_kgspRpcDrainEvents` takes it before `_kgspRpcSanityCheck` looks. Nor does it count after a
   falcon request of GSP-RM failed, because GSP-RM shows the same mailbox bit while it waits for one. Otherwise the save
-  fails and the normal teardown follows. `sleep_save_vram` reaches this on AD10x with 615, and `gsp_sleep_selftest=1` there, on
-  GA10x with 615, on GA10x and AD10x with 620, and on Turing with 580, 615 and 620.
+  fails and the normal teardown follows. `sleep_save_vram` reaches this on AD10x with 615
+  or later and on Turing with 580 and with 615 or later, and `gsp_sleep_selftest=1` there and on GA10x with 615 or later.
 - **Why:** a state that GSP-RM did not finish must not be booted again.
 - **Stock's likely reason:** guess: it has no other way on once the system goes to sleep.
 - **Suspect it when:** a save fails with `GSP-RM did not save itself` where stock sleeps and resumes.
@@ -4719,7 +4729,8 @@ Existing entries keep their original numbers.
   `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
   group keeps the buffers, and the next GR object in it gets `EBUSY`.
   The falcon context buffer of a video channel is recorded the same way (`unmap_falcon`), at the channel's release or
-  when a failed `media_object_alloc` takes it back.
+  when a failed `media_object_alloc` takes it back. So are the buffers of the driver's own GR channels, for the golden
+  context and the workaround for bug 4208224 (`golden_release`).
 - **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
   go to the next allocation.
 - **Stock's likely reason:** guess: the channel is off the runlist by then, so nothing uses the context's mappings, and a
@@ -4727,7 +4738,8 @@ Existing entries keep their original numbers.
 - **Suspect it when:** after a failed unmap or TLB invalidation, the kernel-side video memory stays in use although the
   clients are gone (`kernel-side video memory full` in dmesg), or a new channel group or GR object is refused.
 - **Code:** `src/nvidia/kernel/ga10x_objects.rs` (`UnretiredGrBacking`, `record_unretired_gr_backing`,
-  `drain_unretired_gr_backing_for_root`, `unmap_falcon`, `Tsg::retain_gr_backing`, comments `stock divergence SD-91`).
+  `drain_unretired_gr_backing_for_root`, `unmap_falcon`, `Tsg::retain_gr_backing`, `golden_release`,
+  comments `stock divergence SD-91`).
 - **Status:** open. Tested on the host only.
 
 ### SD-182: a program cannot free anything in a client that used a GPU whose GSP-RM ended without a confirmed stop
@@ -7410,6 +7422,33 @@ Existing entries keep their original numbers.
 - **Suspect it when:** registering a channel with UVM fails with `NV_ERR_NOT_SUPPORTED` on a GPU newer than Blackwell.
 - **Code:** `src/nvidia/src/uvm/channel.rs` (`get_channel_resource_ptes`, stock divergence SD-1818b).
 - **Status:** open.
+
+### SD-5338: the NVLink unit is reset before GSP-RM starts on Turing when its controller still runs
+
+- **Stock:** the CPU side leaves NVLink alone at a boot. At unload, GSP-RM 620.73.04 and 620.85.02 only mask the
+  interrupts of the NVLink controller MINION on Turing (620.73.04 `gsp_tu10x.bin` `0x497f2bc`) and leave it running. From
+  GA100 on GSP-RM resets the unit (`0x4980d08`), where `PDB_PROP_KNVLINK_LANE_SHUTDOWN_ON_UNLOAD` is set
+  (`g_kernel_nvlink_nvoc.c:233-241`). A second flag in GSP-RM allows that reset; it is off for Turing too, without a reason
+  that we found.
+- **nvdriver:** on Turing with a GMCAPI release, if MINION runs when GSP-RM is about to start, the unit's bit in
+  `NV_PMC_ENABLE` (from `NV_PTOP_DEVICE_INFO`) is turned off and on again. While a link of the unit is up it is left
+  alone, as the reset would drop the link; a sleep then fails, as without the reset.
+- **Why:** a GSP-RM that finds MINION running never fetches its image. After a sleep MINION is stopped, GSP-RM wants to
+  load the image, but the files of its boot are freed by then: it fails with status 0x75 and does not come back.
+- **Stock's likely reason:** guess: stock is rarely unloaded, so the first GSP-RM after power-on is the one that sleeps,
+  and it has loaded the image itself. A stock reload followed by a sleep should fail the same way; not tried.
+- **Suspect it when:** NVLink between two Turing GPUs drops when nvidia_rs starts on one of them, or the log has
+  `NVLink unit did not come back on after its reset` or `NVLink unit is off in NV_PMC_ENABLE`. The other way round, when
+  GSP-RM does not return from a sleep: `NVLink unit not reset` and `NVLink unit left alone, a link is up` mean that
+  the reset did not run, `MINION not confirmed as stopped` that it may have had no effect.
+- **Code:** `src/nvidia/src/gpu/nvlink_reset.rs` (`reset_running_minion`), `src/nvidia/kernel/ga10x_gsp.rs`
+  (`reset_nvlink_unit`, stock divergence SD-5338).
+- **Status:** open. Shown to work on a TU104 without an NVLink bridge: loads with this code, and suspends to RAM with
+  builds from before the check for a link that is up. Those also had the change that makes `sleep_save_vram` work on
+  Turing, which a sleep needs besides the reset. Not tested with a bridge, or with 615.71.09 and 621.73.03, which get
+  the reset too, or with a unit that stays off. That a link that is up is seen is only unit tested. The check follows
+  GSP-RM 620.73.04 (`0x4986c8c`): only a link out of reset has a state; if that cannot be read, nothing is reset.
+  Evidence: `reports/gsp-620-nvlink-minion-rea/`.
 
 ## NVDEC, SEC2, and Falcon
 

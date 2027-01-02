@@ -485,17 +485,21 @@ fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
         let _ = g.pause_user_channels(false);
         return Err(e);
     }
+    // before the copy of the area, as its free changes the area; stock: `kgraphicsStatePreUnload_IMPL`. When GSP-RM
+    // refuses the free, the sleep goes on as in stock: the channel never gets work, and its memory stays allocated and
+    // is copied with the area.
+    crate::ga10x_objects::gr_scrubber_stop(g);
     let pte_clears = pte_clears(g.gpu_id);
     if pte_clears & 1 != 0 {
         // a PTE is being cleared right now: the copy could miss it, and the count would not change again
-        let _ = g.pause_user_channels(false);
+        let _ = let_programs_go_on(g);
         return Err(ga10x_gsp::EBUSY);
     }
     let saved = copy_runs(g, used.runs(), &client, true).and_then(|()| copy(g, floor, &area, true));
     if let Err(e) = saved {
         client.abandon(g.gpu_id);
         area.abandon(g.gpu_id);
-        let _ = g.pause_user_channels(false);
+        let _ = let_programs_go_on(g);
         return Err(e);
     }
     let stopped = crate::ga10x_events::sleep(g, true)
@@ -512,7 +516,7 @@ fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
     if let Err(e) = stopped {
         let _ = g.sleep_kernel_channels(false);
         let _ = crate::ga10x_events::sleep(g, false);
-        let _ = g.pause_user_channels(false);
+        let _ = let_programs_go_on(g);
         return Err(e);
     }
     g.sleep_gsp(true)?;
@@ -590,6 +594,15 @@ fn restore(g: &mut Ga10xGpu, mut saved: Saved) -> Result<(), i32> {
         return Err(crate::pci::ESTALE); // a restored table may map a page that the kernel has taken back
     }
     crate::ga10x::zero_heap_after_sleep(g);
+    let_programs_go_on(g)
+}
+
+/// The end of a [`restore`], and of a [`save`] that failed after it stopped the GR scrubber channel.
+#[inline(never)]
+fn let_programs_go_on(g: &mut Ga10xGpu) -> Result<(), i32> {
+    if g.golden_done {
+        crate::ga10x_objects::gr_scrubber_start(g);
+    }
     g.pause_user_channels(false)
 }
 

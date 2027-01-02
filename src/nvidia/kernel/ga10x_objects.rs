@@ -2613,9 +2613,14 @@ const fn needs_gr_scrubber(architecture: u32, implementation: u32) -> bool {
 /// `NV0080_CTRL_CMD_INTERNAL_KGR_INIT_BUG4208224_WAR` { bTeardown }. Without it FECS raises an interrupt at each
 /// context load and waits about 1.5 ms for GSP-RM. A failure is logged and leaves that delay.
 #[inline(never)]
-fn gr_scrubber_start(g: &mut Ga10xGpu) {
+pub(crate) fn gr_scrubber_start(g: &mut Ga10xGpu) {
     let id = g.boot_id();
-    if g.gr_scrubber || g.is_zero_fb() || !needs_gr_scrubber(id.architecture, id.implementation) {
+    if g.is_zero_fb() || !needs_gr_scrubber(id.architecture, id.implementation) {
+        return;
+    }
+    // one whose client free failed: that again first, as in `golden`, because a new one has the same handles
+    gr_scrubber_stop(g);
+    if g.gr_scrubber.held {
         return;
     }
     let (r, t) = internal_gr_channel(g, GR_SCRUBBER);
@@ -2623,40 +2628,42 @@ fn gr_scrubber_start(g: &mut Ga10xGpu) {
         g.rm_control(GR_SCRUBBER.client, GOLD_DEVICE, CMD_KGR_INIT_BUG4208224_WAR, &mut [0])
     });
     if r == Ok(0) {
-        // its memory and ChID stay in use for the life of this GSP-RM
-        g.gr_scrubber = true;
-    } else {
-        // what GSP-RM does not confirm as freed stays allocated the same way
-        let _ = free_internal_gr_channel(g, GR_SCRUBBER, t);
+        g.gr_scrubber = t;
+    } else if let Some(t) = free_internal_gr_channel(g, GR_SCRUBBER, t) {
+        g.gr_scrubber = t;
     }
     ga10x_gsp::note(
         g.pci,
         b"GR scrubber channel (on, status, error)\0",
-        u64::from(g.gr_scrubber),
+        u64::from(r == Ok(0)),
         u64::from(r.unwrap_or(0)),
         r.err().unwrap_or(0) as u64,
         0,
     );
 }
 
-/// `kgraphicsTeardownBug4208224State_TU102`, before GSP-RM goes. The memory goes with the kernel-side area.
+/// `kgraphicsTeardownBug4208224State_TU102`, before GSP-RM goes or saves itself. What GSP-RM does not confirm as freed
+/// stays allocated and `held`.
 #[inline(never)]
 pub(crate) fn gr_scrubber_stop(g: &mut Ga10xGpu) {
-    if !core::mem::take(&mut g.gr_scrubber) {
+    let t = g.gr_scrubber;
+    if !t.held {
         return;
     }
-    let c = GR_SCRUBBER.client;
-    let stopped = g.rm_control(c, GOLD_DEVICE, CMD_KGR_INIT_BUG4208224_WAR, &mut [1]);
-    let freed = g.rm_free(c, 0, c);
-    if stopped != Ok(0) || freed != Ok(0) {
+    g.gr_scrubber.held = false;
+    let stopped = g.rm_control(GR_SCRUBBER.client, GOLD_DEVICE, CMD_KGR_INIT_BUG4208224_WAR, &mut [1]);
+    if stopped != Ok(0) {
         ga10x_gsp::error(
             g.pci,
-            b"GR scrubber channel: teardown (control status, free status)\0",
+            b"GR scrubber channel: teardown (control status)\0",
             u64::from(stopped.unwrap_or(u32::MAX)),
-            u64::from(freed.unwrap_or(u32::MAX)),
+            0,
             0,
             0,
         );
+    }
+    if let Some(t) = free_internal_gr_channel(g, GR_SCRUBBER, t) {
+        g.gr_scrubber = t;
     }
 }
 
@@ -2760,12 +2767,26 @@ fn free_internal_gr_channel(g: &mut Ga10xGpu, h: GrHandles, t: GoldenTemps) -> O
 /// no such client.
 #[inline(never)]
 fn golden_release(g: &mut Ga10xGpu, h: GrHandles, t: GoldenTemps) {
-    release_kernel_vas(g, h.client, h.vas);
+    let unmapped = release_kernel_vas_returning_quarantined(g, h.client, h.vas);
     if t.chid != 0 {
         g.objs.chid_set(t.chid as usize, false);
     }
     // A confirmed client free, including a retry, does not evict ZERO_FB lines from GPU L2.
-    if t.held {
+    if let Err((root, _)) = unmapped {
+        // the GPU may still reach them through a stale TLB entry: they wait for the root (stock divergence SD-91), and
+        // without room for that until this GSP-RM ends
+        let [main, patch, inst, userd] = t.pages;
+        let kept = record_unretired_gr_backing(g, root, [main.0, patch.0, inst.0], [main.1, patch.1, inst.1])
+            & record_unretired_gr_backing(g, root, [userd.0, 0, 0], [userd.1, 0, 0]);
+        ga10x_gsp::error(
+            g.pci,
+            b"internal GR channel: TLB invalidation failed, its memory kept (client, for a retry)\0",
+            u64::from(h.client),
+            u64::from(kept),
+            0,
+            0,
+        );
+    } else if t.held {
         g.mem.retire_channel_pages(&t.pages);
     } else {
         for (pa, sz) in t.pages {
@@ -2843,11 +2864,12 @@ fn internal_gr_channel_run(
         let p = &mut pb.get()[..120];
         fw::wr32(p, 0, h.client).map_err(|_| EINVAL)?;
         fw::wr32(p, 4, u32::MAX).map_err(|_| EINVAL)?;
-        // from here GSP-RM may have the client (a transport error leaves that open); a refusal says it has not
+        // from here GSP-RM may have the client (a transport error or a timeout leaves that open); a refusal says it has
+        // not
         *client = true;
         let st = g.rm_alloc(h.client, 0, h.client, 0, p)?;
         if st != 0 {
-            *client = false;
+            *client = crate::ga10x::is_ga10x_ambiguous_staged(Ok(st));
             return fail(g, b"golden: client (status)\0", st);
         }
     }
@@ -3502,6 +3524,38 @@ fn reconcile_pending_channel(g: &mut Ga10xGpu, client: u32, object: u32) -> Resu
 }
 
 // ---- channel queries and controls the kernel side answers ----
+/// Whether a program's channel on GR0 of a Turing GPU has unfinished work; yes too when that cannot be read. One that
+/// is off the engine and waits for a semaphore has none that runs. Nor has one that is on the PBDMA (the unit that
+/// reads its commands) and not on the engine: measured on a TU104 with one program, a stream that waits with nothing
+/// before it stays there, while channels are always on the engine as long as a kernel runs, also with a wait behind it
+/// or in another stream. One that waits on the engine counts, as do a faulted one and a disabled one with work left.
+/// Copy channels that share GR0's runlist do not count: the pause preempts their copies without harm. `seen` collects
+/// the status bits.
+pub(crate) fn turing_gr0_busy(g: &Ga10xGpu, seen: &mut u32) -> bool {
+    const GR0: u32 = 1; // NV2080_ENGINE_TYPE_GR0
+    // NV_PCCSR_CHANNEL_STATUS 27:24 (reports/native-fifo-gv100-dev-fifo.ref.txt); with a context to reload (4) it was
+    // interrupted. GSP-RM 620.73.04 (0x46e2f58) keeps the same cases apart: KERNEL_FIFO_CHANNEL_SEMA_ACQ_PEND is 3 or 8,
+    // _PBDMA_BUSY is 5 alone, _CTX_RELOAD is 2, 4 or from 0xa on
+    const PENDING_ACQUIRE: u32 = 3;
+    const ON_PBDMA: u32 = 5;
+    const FAULTED: u32 = 0b11 << 22; // PBDMA_FAULTED, ENG_FAULTED
+    let mut busy = false;
+    for i in 0..g.objs.chan_end {
+        // a channel whose group is not known counts as one on GR0
+        if g.objs.chan[i].handle == 0 || chan_engine_nv2080(g, i).is_some_and(|engine| engine != GR0) {
+            continue;
+        }
+        let status = channel_status(g, i)
+            .and_then(|(at, decode)| Some((g.mem.regs.try_rd(at).ok().filter(readable)?, decode)));
+        *seen |= status.map_or(0, |(status, _)| status);
+        busy |= status.is_none_or(|(status, decode)| {
+            decode(status).busy
+                && (status & FAULTED != 0 || !matches!((status >> 24) & 0xf, PENDING_ACQUIRE | ON_PBDMA))
+        });
+    }
+    busy
+}
+
 /// Notes what every channel of the GPU does now, for [`program_idle`]; false without any channel. With `asleep` it
 /// reads nothing: a later sample still sees what changed. The caller holds the RM API node's lock.
 pub(crate) fn sample_channels(g: &mut Ga10xGpu, asleep: bool) -> bool {
@@ -5902,6 +5956,29 @@ pub(crate) mod tests {
                 set(put(10), 5);
                 sample_channels(g, false);
                 assert_eq!((program_idle(g, other, 200), program_in_use(g, other, 200)), (false, false));
+                // Before a sleep only the channels on GR0 count.
+                g.objs.test_seed_chan_engine(0, 1, 0);
+                g.objs.test_seed_chan_engine(2, 9, 0);
+                let mut seen = 0;
+                set(status(8), 0x1300_0001);
+                set(status(9), 1);
+                set(status(10), 0x1700_0003);
+                assert!(!turing_gr0_busy(g, &mut seen), "waits for a semaphore; channel 10 is on a copy engine");
+                assert_eq!(seen, 0x1300_0001);
+                set(status(8), 0x1500_0003);
+                assert!(!turing_gr0_busy(g, &mut seen), "waits for a semaphore on the PBDMA");
+                // on both, on the engine, on it and waiting, interrupted (2), faulted (2), not readable
+                for word in [
+                    0x1600_0003, 0x1700_0003, 0x1800_0003, 0x1400_0001, 0x1a00_0003, 0x1540_0003, 0x1580_0003,
+                    u32::MAX, 0xbadf_5040,
+                ] {
+                    set(status(8), word);
+                    assert!(turing_gr0_busy(g, &mut seen), "{word:#x}");
+                }
+                // a channel made without an engine type runs on GR0
+                set(status(8), 1);
+                set(status(9), 0x1700_0003);
+                assert!(turing_gr0_busy(g, &mut seen));
                 unsafe { fixture_gsp_regs(false) };
             })
         });
@@ -6895,6 +6972,91 @@ pub(crate) mod tests {
                     Some(1)
                 );
             });
+        });
+    }
+
+    /// A timeout leaves open whether GSP-RM has the client, so it has to be freed; a refusal does not.
+    #[test]
+    fn an_internal_gr_client_counts_as_made_after_a_timeout() {
+        for (status, made) in [(nv_rs_core::rmapi::status::TIMEOUT.0, true), (ST_INVALID_ARGUMENT, false)] {
+            let mut reply = [0u8; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 0x180];
+            fw::wr32(&mut reply, 16, status).unwrap();
+            crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_ALLOC, &reply)], |gsp| {
+                crate::ga10x::with_test_control_gpu(0x0007_0067, gsp, || {
+                    let g = crate::ga10x::get(0x0007_0067).unwrap();
+                    let mut client = false;
+                    let r = internal_gr_channel_run(g, GR_SCRUBBER, 0, 0, [0; 3], 0x3000, 0x4000, 1, 0x5000, 0x1000, &mut client);
+                    assert_eq!((r, client), (Err(ga10x_gsp::EIO), made), "{status:#x}");
+                })
+            });
+        }
+    }
+
+    /// Memory goes back to the pool only when no stale TLB entry can lead there any more.
+    #[test]
+    fn an_internal_gr_channel_keeps_its_memory_when_the_tlb_invalidation_fails() {
+        for ok in [true, false] {
+            with_ram_backed_test_gpu(0x0007_0066, 0x400_0000, 64, false, |g| {
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                seed_test_vas(g, 1, GR_SCRUBBER.client, GOLD_DEVICE, GR_SCRUBBER.vas, root, 0);
+                let pages = [(); 4].map(|()| (g.mem.alloc(0x1000, 0x1000).unwrap(), 0x1000));
+                g.objs.chid_set(1, true);
+                test_set_tlb_inval_ok(Some(ok));
+                g.mem.zero_fb = false; // Turing
+                golden_release(g, GR_SCRUBBER, GoldenTemps { held: true, chid: 1, pages, mthd: 0, mthd_size: 0 });
+                assert!(!g.objs.chid_used(1));
+                // four pages of page directories, four of buffers
+                assert_eq!(g.mem.int_used, if ok { 0 } else { 8 * 0x1000 });
+                if !ok {
+                    test_set_tlb_inval_ok(Some(true));
+                    assert_eq!(retry_unretired_vas(g, root, 0), Some(true));
+                    assert_eq!(g.mem.int_used, 0, "a later invalidation gives all of it back");
+                }
+            });
+        }
+    }
+
+    /// Each sleep stops the channel and makes a new one: what the old one used has to come back.
+    #[test]
+    fn a_stopped_gr_scrubber_channel_gives_its_chid_back() {
+        let replies = [(fw::function::GSP_RM_CONTROL, &[0u8; 0x40][..]), (fw::function::FREE, &[0u8; 16][..])];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x0007_0065, gsp, || {
+                let g = crate::ga10x::get(0x0007_0065).unwrap();
+                g.objs.chid_set(1, true);
+                g.gr_scrubber = GoldenTemps { held: true, chid: 1, pages: [(0, 0); 4], mthd: 0, mthd_size: 0 };
+                gr_scrubber_stop(g);
+                assert!(!g.gr_scrubber.held && !g.objs.chid_used(1));
+                gr_scrubber_stop(g); // nothing left to stop: no further call
+            })
+        });
+    }
+
+    /// GSP-RM may still use what it did not free: nothing of it is given back, and no new channel gets its handles.
+    #[test]
+    fn a_gr_scrubber_channel_that_is_not_freed_is_kept() {
+        let mut refused = [0u8; 16];
+        fw::wr32(&mut refused, 12, ST_INVALID_ARGUMENT).unwrap();
+        let (control, free) = (fw::function::GSP_RM_CONTROL, fw::function::FREE);
+        // refused for the stop and for the start, then done
+        let replies = [
+            (control, &[0u8; 0x40][..]), (free, &refused[..]),
+            (control, &[0u8; 0x40]), (free, &refused),
+            (control, &[0u8; 0x40]), (free, &[0u8; 16]),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1640_00a1, 0x1640_a100); // TU104
+            crate::ga10x::with_test_control_gpu(0x0007_0065, gsp, || {
+                let g = crate::ga10x::get(0x0007_0065).unwrap();
+                g.objs.chid_set(1, true);
+                g.gr_scrubber = GoldenTemps { held: true, chid: 1, pages: [(0, 0); 4], mthd: 0, mthd_size: 0 };
+                gr_scrubber_stop(g);
+                assert!(g.gr_scrubber.held && g.objs.chid_used(1));
+                gr_scrubber_start(g);
+                assert!(g.gr_scrubber.held && g.gr_scrubber.chid == 1 && g.objs.chid_used(1));
+                gr_scrubber_stop(g);
+                assert!(!g.gr_scrubber.held && !g.objs.chid_used(1));
+            })
         });
     }
 

@@ -1336,8 +1336,8 @@ pub(crate) struct Ga10xGpu {
     pub(crate) golden_fecs_promoted: bool,
     /// A golden attempt whose client free failed: its temporaries, kept until a later free of that client succeeds.
     pub golden_held: GoldenTemps,
-    /// The TU10x GR scrubber channel is up in GSP-RM (`ga10x_objects::gr_scrubber_start`).
-    pub gr_scrubber: bool,
+    /// The TU10x GR scrubber channel (`ga10x_objects::gr_scrubber_start`); `held` while GSP-RM has it.
+    pub gr_scrubber: GoldenTemps,
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
@@ -5283,11 +5283,14 @@ impl Ga10xGpu {
 
     /// Whether a channel of GR0's runlist keeps the engine busy (`NV_CHRAM_CHANNEL_ENG_BUSY`). Work that waits for a
     /// semaphore does not. Without the address of the channel RAM the answer is yes. `seen` collects the status bits of
-    /// all channels.
+    /// all channels. On Turing [`crate::ga10x_objects::turing_gr0_busy`] decides, which is stricter.
     #[inline(never)]
     fn gr0_busy(&self, seen: &mut u32) -> bool {
         const CHANNELS: u32 = 2048;
         const ENG_BUSY: u32 = 1 << 11;
+        if self.turing() {
+            return crate::ga10x_objects::turing_gr0_busy(self, seen);
+        }
         if self.gr0_chram == 0 {
             return true;
         }

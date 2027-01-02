@@ -148,7 +148,7 @@ static const struct kernel_param_ops nv_rs_sleep_save_vram_ops = {
     .get = param_get_int,
 };
 module_param_cb(sleep_save_vram, &nv_rs_sleep_save_vram_ops, &sleep_save_vram, 0644);
-MODULE_PARM_DESC(sleep_save_vram, "Save the video memory and the GSP-RM state of a GPU to system memory during suspend and hibernation, so the programs on it survive: 1 = if a CUDA program uses it, 2 = whatever uses it (GB20x with 580, AD10x with 615; experimental; default: 0)");
+MODULE_PARM_DESC(sleep_save_vram, "Save the video memory and the GSP-RM state of a GPU to system memory during suspend and hibernation, so the programs on it survive: 1 = if a CUDA program uses it, 2 = whatever uses it (GB20x and Turing with 580, AD10x and Turing with 615 or later; experimental; default: 0)");
 
 static inline bool nv_rs_rtd3_active(void)
 {

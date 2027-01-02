@@ -63,10 +63,10 @@ fn heap_list_bytes(pages: u64) -> usize {
 pub(crate) struct HeapRequest(Bytes);
 
 impl Ga10xGsp {
-    /// A whole sleep, with the programs' memory: on GPUs that boot through FSP, and on AD10x. The other GPUs of
-    /// [`Self::saves_itself`] have only the self-test so far.
+    /// A whole sleep, with the programs' memory: on GPUs that boot through FSP, on AD10x and on Turing. GA10x has only
+    /// the self-test so far.
     pub(crate) fn sleep_supported(&self) -> bool {
-        self.saves_itself() && (!self.sleeps_through_booter() || self.fw_family == GspFirmwareChipFamily::Ad10x)
+        self.saves_itself() && self.fw_family != GspFirmwareChipFamily::Ga10x
     }
 
     /// GSP-RM can save itself and boot from there.
@@ -403,16 +403,17 @@ mod tests {
     use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily as Family;
 
     #[test]
-    fn fsp_gpus_and_ad10x_with_615_sleep_whole() {
+    fn all_that_save_themselves_but_ga10x_sleep_whole() {
         let mut state = alloc_state().unwrap();
         let gsp = state.get();
         for (gmc, family, saves, sleeps) in [
-            (false, Family::Tu10x, true, false),
+            (false, Family::Tu10x, true, true),
+            (false, Family::Tu11x, true, true),
             (false, Family::Ga10x, false, false),
             (false, Family::Ad10x, false, false),
             (false, Family::Gb20x, true, true),
-            (true, Family::Tu10x, true, false),
-            (true, Family::Tu11x, true, false),
+            (true, Family::Tu10x, true, true),
+            (true, Family::Tu11x, true, true),
             (true, Family::Ga10x, true, false),
             (true, Family::Ad10x, true, true),
             (true, Family::Gb20x, false, false),

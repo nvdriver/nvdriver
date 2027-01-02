@@ -22,6 +22,27 @@ pub enum PtopError {
     IncompleteChain,
 }
 
+/// Calls `f` with each complete record of the 64 words of `NV_PTOP_DEVICE_INFO` (`read(i)` = word `i`).
+pub(crate) fn for_each_ptop_chain(
+    mut read: impl FnMut(u32) -> Option<u32>,
+    mut f: impl FnMut(Chain),
+) -> Result<(), PtopError> {
+    let mut current = Chain::EMPTY;
+    for index in 0..64u32 {
+        let word = read(index).ok_or(PtopError::Bar0Failed)?;
+        if is_pri_fault_word(word) {
+            return Err(PtopError::Bar0Failed);
+        }
+        if let Some(chain) = current.push(word) {
+            f(chain);
+        }
+    }
+    if !current.empty() {
+        return Err(PtopError::IncompleteChain);
+    }
+    Ok(())
+}
+
 impl Routing {
     pub const NONE: Self = Self {
         gr_bit: u32::MAX,
@@ -31,29 +52,21 @@ impl Routing {
     /// Decodes the 64 words of `NV_PTOP_DEVICE_INFO` (`read(i)` = word `i`), keeping only the LCEs
     /// in `ce_present` (bit `i` = LCE `i`).
     pub fn from_ptop(
-        mut read: impl FnMut(u32) -> Option<u32>,
+        read: impl FnMut(u32) -> Option<u32>,
         ce_present: u32,
     ) -> Result<Self, PtopError> {
         let mut out = Self::NONE;
-        let mut current = Chain::EMPTY;
-        for index in 0..64u32 {
-            let word = read(index).ok_or(PtopError::Bar0Failed)?;
-            if is_pri_fault_word(word) {
-                return Err(PtopError::Bar0Failed);
-            }
-            let Some(chain) = current.push(word) else {
-                continue;
-            };
+        for_each_ptop_chain(read, |chain| {
             let Some(enumeration) = chain.enumeration else {
-                continue;
+                return;
             };
             if enumeration & 8 == 0 {
-                continue;
+                return;
             }
-            let Some(data) = chain.data else { continue };
+            let Some(data) = chain.data else { return };
             // Keep GP102's existing acceptance rule: DATA bit 30 identifies non-instance data.
             if data & 0x4000_0000 != 0 {
-                continue;
+                return;
             }
             let instance = (data >> 26) & 0xf;
             let interrupt = (enumeration >> 15) & 0x1f;
@@ -66,10 +79,7 @@ impl Routing {
                 }
                 _ => {}
             }
-        }
-        if !current.empty() {
-            return Err(PtopError::IncompleteChain);
-        }
+        })?;
         Ok(out)
     }
 
