@@ -9437,7 +9437,7 @@ static void ca_release_firmware_sors(struct nv_rs_kms_device *dev, u32 head, u32
 /* CA7D: the GOP can give its head more than one tile, for example tile 1 of head 1. Two heads on one tile are refused
  * (Xid 56) or hang the engine (stock EvoInitWindowMappingCA). Each head gets the tile and the physical window of its
  * own number here, the hardware default, and so does every head that is off and holds the tile of `head`. The opt-in
- * takeover (ca_sst, ca_multi) keeps the tiles of the GOP and picks others. */
+ * takeover (ca_sst, ca_multi) keeps the tiles of the GOP and picks others. Stock divergence SD-5694. */
 static void ca_assign_own_tile(struct nv_rs_kms_device *dev, u32 head, u32 hdisplay)
 {
 	u32 i;

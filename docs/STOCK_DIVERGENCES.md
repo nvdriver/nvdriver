@@ -4292,6 +4292,22 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_window`, `kms_hw_detach_head_core`).
 - **Status:** open.
 
+### SD-5694: on class CA7D head n always gets tile n and physical window n
+- **Stock:** `EvoInitWindowMappingCA` (580.178.04 `nvkms-evo4.c:2472`, closed `_nv000224kms`) clears the tile mask of
+  every inactive head and the physical window of every window that is not in use. NVKMS then assigns tiles in each mode
+  set and may pick others than the hardware default.
+- **nvdriver:** has no such first step. Each mode set gives the head the tile and the physical window of its own number,
+  the hardware default. A head that is off but holds that tile is set back to its own in the same update. The opt-in
+  takeover (`ca_sst`, `ca_multi`) keeps the firmware's tiles and picks a free one.
+- **Why:** the firmware can leave its head with the tile of another head, and two heads on one tile give Xid 56. One
+  fixed tile per head is enough for modes that need a single tile.
+- **Stock's likely reason:** a mode can need more than one tile, so NVKMS keeps all of them free until it knows the
+  modes.
+- **Suspect it when:** a mode that needs more than one tile gives Xid 56 or no picture on a CA7D card, or Xid 56 comes
+  up when a second head is turned on.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`ca_assign_own_tile`).
+- **Status:** open.
+
 ### SD-3841: with `modeset=0` nvidia-drm still opens the KMS device, and goes on without it when that fails
 - **Stock:** with `modeset=0`, `nv_drm_dev_load` returns before it allocates the NVKMS device (580.178.04
   `nvidia-drm-drv.c:684`), so the render node depends on no NVKMS state.
