@@ -8412,9 +8412,14 @@ static u32 kms_dp_ctrl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 {capped_train_fn}
 
 static bool reject_candidate(void *ctx, u32 bw, u32 lanes) {{
-    assert(bw == 0x0aU && lanes == 4U);
-    *(bool *)ctx = true;
+    if (bw == 0x0aU && lanes == 4U)
+        *(bool *)ctx = true;
     return false;
+}}
+
+static bool reject_hbr3_x1(void *ctx, u32 bw, u32 lanes) {{
+    (void)ctx;
+    return bw != 0x1eU || lanes != 1U;
 }}
 
 int main(void) {{
@@ -8636,13 +8641,36 @@ int main(void) {{
         assert(checked && st == 0U && call_n == 2U && calls[1].data == 0x1404U);
         assert(calls[1].cmd & NV0073_DP_CMD_FALLBACK_CONFIG);
     }}
+    /* Skip HBR3 x1 on either a DSC rejection or insufficient capacity. */
+    for (unsigned i = 0; i < 2; i++) {{
+        reset_mock();
+        replies[0] = replies[1] = (struct mock_reply){{
+            .st = 1U, .err = NV0073_DP_ERR_CHANNEL_EQUALIZATION | (2U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT)
+        }};
+        reply_n = 2U;
+        st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x1eU, 4U, &sink, NULL, 0U,
+                               &out_data, &err, i ? 8000000000ULL : 0ULL,
+                               0x1eU, i ? NULL : reject_hbr3_x1, NULL);
+        assert(st == 0U && call_n == 3U && calls[1].data == 0x1e02U);
+        assert(calls[2].data == 0x1404U && !(calls[2].cmd & NV0073_DP_CMD_FALLBACK_CONFIG));
+    }}
+
+    /* RBR x2 cannot carry the mode, but HBR x2 can. */
+    reset_mock();
+    replies[0].st = 1U;
+    replies[0].err = NV0073_DP_ERR_CHANNEL_EQUALIZATION;
+    reply_n = 1U;
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x06U, 4U, &sink, NULL, 0U,
+                           &out_data, &err, 4000000000ULL, 0x0aU, NULL, NULL);
+    assert(st == 0U && call_n == 2U && calls[1].data == 0x0a02U);
     return 0;
 }}
 """
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "dp_fallback_ladder_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-D__KERNEL__", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
+                [*cc_cmd(), "-std=c11", "-D__KERNEL__", "-Wall", "-Werror",
+                 "-fsanitize=shift", "-fno-sanitize-recover=shift", "-x", "c", "-", "-o", str(probe)],
                 input=harness,
                 text=True,
                 check=True,

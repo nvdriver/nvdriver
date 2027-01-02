@@ -8493,7 +8493,8 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 	u32 init_bw = bw, init_lanes = lanes;
 	u32 cur_bw = bw, cur_lanes = lanes;
 	u32 rbr_fallback_count = 0U;
-	u32 outer_iters = 0U, tried = 0U;
+	u32 outer_iters = 0U;
+	u64 tried = 0ULL;
 	bool is_fake_lt = (cmd & NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U;
 	bool did_same_rate_fallback = false;
 	bool sink_trained = false;
@@ -8564,14 +8565,14 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 		if (!is_fake_lt &&
 		    (last_err & (NV0073_DP_ERR_CLOCK_RECOVERY | NV0073_DP_ERR_CHANNEL_EQUALIZATION)) != 0U) {
 			u32 next_bw = cur_bw, next_lanes = cur_lanes;
-			bool fell_back = true;
+			bool fell_back = true, reduce_lane_cnt = false;
 
-			tried |= 1U << (cur_bw + cur_lanes / 2U);
+			tried |= 1ULL << (cur_bw + cur_lanes / 2U);
 
 			if ((last_err & NV0073_DP_ERR_CLOCK_RECOVERY) != 0U) {
 				if (cur_bw != 0x06U) {
 					fell_back = kms_dp14_lower_config(&next_bw, &next_lanes, init_lanes,
-									  false, req_bps);
+									  false, 0ULL);
 				} else {
 					u32 cr_lanes = (last_err >> NV0073_DP_ERR_CR_DONE_LANE_SHIFT) &
 						       NV0073_DP_ERR_CR_DONE_LANE_MASK;
@@ -8586,26 +8587,34 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 					next_bw = init_bw;
 					rbr_fallback_count++;
 					/* Stock displayport.h:870 NV_DP_RBR_FALLBACK_MAX_TRIES = 3. */
-					fell_back = cr_lanes != 0U && rbr_fallback_count < 3U &&
-						    kms_dp14_cfg_carries(init_bw, cr_lanes, req_bps);
+					fell_back = cr_lanes != 0U && rbr_fallback_count < 3U;
 				}
 			}
 			if (fell_back && (last_err & NV0073_DP_ERR_CHANNEL_EQUALIZATION) != 0U) {
 				u32 cr_lanes = (last_err >> NV0073_DP_ERR_CR_DONE_LANE_SHIFT) &
 					       NV0073_DP_ERR_CR_DONE_LANE_MASK;
 
+				reduce_lane_cnt = cr_lanes != 0U;
 				fell_back = (cr_lanes != 0U || next_bw != 0x06U) &&
 					    kms_dp14_lower_config(&next_bw, &next_lanes, init_lanes,
-								  cr_lanes != 0U, req_bps);
+								  reduce_lane_cnt, 0ULL);
 			}
-			if (fell_back && fits && !fits(ctx, next_bw, next_lanes))
-				fell_back = false;
+			/* SD-21: advance past infeasible steps without training them. */
+			while (fell_back &&
+			       (!kms_dp14_cfg_carries(next_bw, next_lanes, req_bps) ||
+				(fits && !fits(ctx, next_bw, next_lanes)))) {
+				if (!reduce_lane_cnt && next_bw == 0x06U)
+					fell_back = false;
+				else
+					fell_back = kms_dp14_lower_config(&next_bw, &next_lanes, init_lanes,
+									  reduce_lane_cnt, 0ULL);
+			}
 			/* SD-21: a faster rate on fewer lanes can still carry the mode. */
-			if (!fell_back && cur_bw != 0x06U && max_bw > cur_bw) {
+			if (!fell_back && rbr_fallback_count < 3U && max_bw > cur_bw) {
 				for (next_lanes = cur_lanes / 2U; next_lanes; next_lanes /= 2U) {
 					for (next_bw = max_bw; next_bw > cur_bw;
 					     next_bw = kms_dp14_lower_rate(next_bw)) {
-						if (!(tried & (1U << (next_bw + next_lanes / 2U))) &&
+						if (!(tried & (1ULL << (next_bw + next_lanes / 2U))) &&
 						    kms_dp14_cfg_carries(next_bw, next_lanes, req_bps) &&
 						    (!fits || fits(ctx, next_bw, next_lanes))) {
 							fell_back = true;
