@@ -3594,6 +3594,7 @@ mod tests {
         writes: Cell<usize>,
         fail_reset: Cell<bool>,
         fail_memory: Cell<bool>,
+        busy_on_core: Cell<bool>,
         external_memory: Cell<bool>,
         fault_on_settle: Cell<bool>,
         faulted: Cell<bool>,
@@ -3809,7 +3810,8 @@ mod tests {
             self.hwmon.get(bdf).copied().unwrap_or_default()
         }
         fn is_gpu_busy(&self, gpu: &DiscoveredGpu) -> bool {
-            self.busy_bdfs.iter().any(|b| b == &gpu.bdf)
+            (self.vf.busy_on_core.get() && self.vf.live.get()[0] != 0)
+                || self.busy_bdfs.iter().any(|b| b == &gpu.bdf)
         }
         fn read_sysfs_map(&self, param: &str) -> io::Result<BdfClockMap> {
             if self.fail_read_param.as_deref() == Some(param) {
@@ -3930,6 +3932,57 @@ mod tests {
         if path.exists() {
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn tu102_recovery_after_dsn_loss() {
+        for reset in [false, true] {
+            with_tu102(|b, s, path, id| {
+                calibrate_gpus(b, s, Some(path), None, false).unwrap();
+                let gpu = &mut b.gpus[0];
+                gpu.dsn = None;
+                gpu.id = format!("uuid:{}", gpu.uuid.as_deref().unwrap());
+                reconcile_and_apply(b, s, Some(path)).unwrap();
+                if reset {
+                    reset_profiles(b, s, Some(path), Some(id)).unwrap();
+                } else {
+                    let ev = FaultEvent {
+                        bdf: Some(b.gpus[0].bdf.clone()),
+                        gpu_id: None,
+                        bound_gpu_id: None,
+                        kmsg_ts_us: None,
+                        kind: FaultKind::SmFault { xid: 13 },
+                    };
+                    assert!(handle_fault_event(b, s, Some(path), &ev, None).unwrap());
+                }
+                assert_eq!(b.vf.live.get(), [0, 0]);
+                let saved = ProfileStore::load(path).unwrap();
+                assert!(saved.profiles.get(id).is_none_or(|p| p.vf.is_none()));
+            });
+        }
+    }
+
+    #[test]
+    fn tu102_workload_between_setters_allows_retry() {
+        with_tu102(|b, s, path, id| {
+            b.vf.busy_on_core.set(true);
+            calibrate_gpus(b, s, Some(path), None, false).unwrap();
+            assert_eq!(b.vf.live.get(), [0, 0]);
+            assert_eq!(s.profiles[id].status, ProfileStatus::Unprofiled);
+            b.vf.busy_on_core.set(false);
+            calibrate_gpus(b, s, Some(path), None, false).unwrap();
+            let pair = s.profiles[id].vf.clone();
+            b.vf.live.set([0, 0]);
+            b.vf.busy_on_core.set(true);
+            reconcile_and_apply(b, s, Some(path)).unwrap();
+            assert_eq!(b.vf.live.get(), [0, 0]);
+            *s = ProfileStore::load(path).unwrap();
+            assert_eq!(s.profiles[id].status, ProfileStatus::Calibrated);
+            assert_eq!(s.profiles[id].vf, pair);
+            b.vf.busy_on_core.set(false);
+            reconcile_and_apply(b, s, Some(path)).unwrap();
+            assert_eq!(b.vf.live.get(), [40, 100]);
+        });
     }
 
     #[test]

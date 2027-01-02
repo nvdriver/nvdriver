@@ -82,13 +82,13 @@ fn restore(dev: &dyn VfControl, owned: [u16; 2]) -> io::Result<()> {
 fn persist(
     store: &mut ProfileStore,
     path: &Path,
-    gpu: &DiscoveredGpu,
+    id: &str,
     vf: Option<VfProfile>,
     status: ProfileStatus,
 ) -> io::Result<()> {
     let p = store
         .profiles
-        .get_mut(&gpu.id)
+        .get_mut(id)
         .ok_or_else(|| io::Error::other("missing TU102 profile"))?;
     let previous = p.clone();
     p.vf = vf;
@@ -96,7 +96,7 @@ fn persist(
     p.updated_epoch = now_epoch();
     store.save_atomic_classified(path).map_err(|e| {
         if !e.committed_rename {
-            store.profiles.insert(gpu.id.clone(), previous);
+            store.profiles.insert(id.to_owned(), previous);
         }
         e.io_error
     })
@@ -104,7 +104,10 @@ fn persist(
 
 fn unique_device<B: TuneBackend>(backend: &B, gpu: &DiscoveredGpu) -> bool {
     let devices = backend.discover_gpus();
-    devices.contains(gpu) && devices.iter().filter(|g| g.id == gpu.id).count() == 1
+    devices.contains(gpu) && devices
+        .iter()
+        .filter(|g| g.id == gpu.id || g.uuid == gpu.uuid)
+        .count() == 1
 }
 
 fn idle<B: TuneBackend>(backend: &B, gpu: &DiscoveredGpu) -> bool {
@@ -147,21 +150,24 @@ fn raise<B: TuneBackend>(
     store: &mut ProfileStore,
     path: &Path,
     attempted: &mut [u16; 2],
-) -> io::Result<()> {
+) -> io::Result<bool> {
     check_pair(dev, STOCK)?;
     for (i, value) in target.into_iter().enumerate() {
         if value == 0 {
             continue;
         }
-        if !idle(backend, gpu)
+        if !unique_device(backend, gpu)
             || readback(dev, i)? != 0
             || !dev
                 .bounds(i)
                 .is_some_and(|(lo, hi)| lo <= 0 && hi >= i32::from(value))
         {
             return Err(io::Error::other(
-                "GPU busy, changed, or offset no longer available",
+                "GPU changed or offset no longer available",
             ));
+        }
+        if backend.is_gpu_busy(gpu) {
+            return Ok(false);
         }
         // Journal only the next setter and previously attempted domains.
         let mut intent = *attempted;
@@ -174,21 +180,26 @@ fn raise<B: TuneBackend>(
                 uncertain,
             })
         };
-        persist(store, path, gpu, journal(intent, Some(i)), ProfileStatus::Failed)?;
+        persist(store, path, &gpu.id, journal(intent, Some(i)), ProfileStatus::Failed)?;
         let live = readback(dev, i);
         let fault = backend.vf_fault(gpu);
-        if fault || !matches!(live, Ok(0)) || !idle(backend, gpu) {
-            persist(store, path, gpu, journal(*attempted, None), ProfileStatus::Failed)?;
+        if fault || !matches!(live, Ok(0)) || !unique_device(backend, gpu) {
+            persist(store, path, &gpu.id, journal(*attempted, None), ProfileStatus::Failed)?;
             live?;
             return Err(io::Error::other("GPU, fault state or VF offset changed before setter"));
+        }
+        if backend.is_gpu_busy(gpu) {
+            persist(store, path, &gpu.id, journal(*attempted, None), ProfileStatus::Failed)?;
+            return Ok(false);
         }
         *attempted = intent;
         let result = set_verified(dev, i, value);
         // Even a failed setter can have changed the hardware.
-        persist(store, path, gpu, journal(intent, None), ProfileStatus::Failed)?;
+        persist(store, path, &gpu.id, journal(intent, None), ProfileStatus::Failed)?;
         result?;
     }
-    check_pair(dev, target)
+    check_pair(dev, target)?;
+    Ok(true)
 }
 
 fn check_pair(dev: &dyn VfControl, target: [u16; 2]) -> io::Result<()> {
@@ -255,17 +266,24 @@ fn manage_board<B: TuneBackend>(
     let Some(path) = path else {
         return Ok(false);
     };
-    let Some(profile) = store.profiles.get(&gpu.id) else {
+    let mut records = store.profiles.values().filter(|p| {
+        p.vf.is_some() && gpu.uuid.is_some() && p.uuid == gpu.uuid
+    });
+    let id = records.next().map_or_else(|| gpu.id.clone(), |p| p.id.clone());
+    if records.next().is_some() {
+        return Err(io::Error::other("ambiguous VF records for GPU UUID"));
+    }
+    let Some(profile) = store.profiles.get(&id) else {
         return Ok(false);
     };
     let cleanup = matches!(action, VfAction::Reset | VfAction::Fault);
     if cleanup {
         if let Some(mut pending) = profile.vf.clone() {
             pending.pending = true;
-            persist(store, path, gpu, Some(pending), ProfileStatus::Failed)?;
+            persist(store, path, &id, Some(pending), ProfileStatus::Failed)?;
         }
     }
-    let profile = &store.profiles[&gpu.id];
+    let profile = &store.profiles[&id];
     if gpu.family != GpuFamily::Tu102
         || profile.family != gpu.family
         || profile.pci_device != gpu.pci_device
@@ -274,6 +292,9 @@ fn manage_board<B: TuneBackend>(
         || !gpu.has_board_uuid()
         || profile.uuid != gpu.uuid
     {
+        return Ok(false);
+    }
+    if id != gpu.id && !cleanup && !profile.vf.as_ref().is_some_and(|v| v.pending) {
         return Ok(false);
     }
     let saved = profile.vf.clone();
@@ -339,7 +360,7 @@ fn manage_board<B: TuneBackend>(
             if action == VfAction::Reset
                 && (0..2).all(|i| vf.mhz[i] == 0 || dev.current(i) == Some(0))
             {
-                persist(store, path, gpu, None, ProfileStatus::Demoted)?;
+                persist(store, path, &id, None, ProfileStatus::Demoted)?;
                 return Ok(true);
             }
             if recovering || cleanup {
@@ -358,7 +379,7 @@ fn manage_board<B: TuneBackend>(
                 persist(
                     store,
                     path,
-                    gpu,
+                    &id,
                     Some(VfProfile {
                         pending: true,
                         ..vf.clone()
@@ -378,7 +399,7 @@ fn manage_board<B: TuneBackend>(
             } else {
                 ProfileStatus::Unprofiled
             };
-            persist(store, path, gpu, None, status)?;
+            persist(store, path, &id, None, status)?;
             if !calibrating || recovering {
                 return Ok(!calibrating);
             }
@@ -419,7 +440,7 @@ fn manage_board<B: TuneBackend>(
                 Ok(Some(sample)) => sample,
                 Ok(None) => return Ok(false),
                 Err(e) => {
-                    persist(store, path, gpu, None, ProfileStatus::Failed)?;
+                    persist(store, path, &gpu.id, None, ProfileStatus::Failed)?;
                     return Err(e);
                 }
             };
@@ -446,7 +467,13 @@ fn manage_board<B: TuneBackend>(
             }
             let mut attempted = STOCK;
             let result = raise(backend, gpu, dev, candidate, store, path, &mut attempted)
-                .and_then(|()| verify_pair(backend, gpu, dev, candidate, &baseline));
+                .and_then(|raised| {
+                    if raised {
+                        verify_pair(backend, gpu, dev, candidate, &baseline)
+                    } else {
+                        Ok(None)
+                    }
+                });
             restore(dev, attempted)?;
             match result {
                 Ok(Some(score)) if score > best_score => {
@@ -455,17 +482,17 @@ fn manage_board<B: TuneBackend>(
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    persist(store, path, gpu, None, ProfileStatus::Unprofiled)?;
+                    persist(store, path, &gpu.id, None, ProfileStatus::Unprofiled)?;
                     return Ok(false);
                 }
                 Err(e) => {
-                    persist(store, path, gpu, None, ProfileStatus::Failed)?;
+                    persist(store, path, &gpu.id, None, ProfileStatus::Failed)?;
                     return Err(e);
                 }
             }
         }
         if best == STOCK {
-            persist(store, path, gpu, None, ProfileStatus::Failed)?;
+            persist(store, path, &gpu.id, None, ProfileStatus::Failed)?;
             eprintln!(
                 "nvdriver-tune: {} no verified improvement; retaining stock",
                 gpu.bdf
@@ -474,11 +501,14 @@ fn manage_board<B: TuneBackend>(
         }
     }
     if !calibrating {
-        persist(store, path, gpu, record(best, true), ProfileStatus::Failed)?;
+        persist(store, path, &gpu.id, record(best, true), ProfileStatus::Failed)?;
         restore(dev, best)?;
     }
     let mut attempted = STOCK;
-    let commit = raise(backend, gpu, dev, best, store, path, &mut attempted).and_then(|()| {
+    let commit = raise(backend, gpu, dev, best, store, path, &mut attempted).and_then(|raised| {
+        if !raised {
+            return Ok(false);
+        }
         check_pair(dev, best)?;
         if backend.vf_fault(gpu) {
             return Err(io::Error::other("attributed fault during VF qualification"));
@@ -486,15 +516,25 @@ fn manage_board<B: TuneBackend>(
         persist(
             store,
             path,
-            gpu,
+            &gpu.id,
             record(best, false),
             ProfileStatus::Calibrated,
-        )
+        )?;
+        Ok(true)
     });
+    if matches!(commit, Ok(false)) {
+        restore(dev, attempted)?;
+        if calibrating {
+            persist(store, path, &gpu.id, None, ProfileStatus::Unprofiled)?;
+        } else {
+            persist(store, path, &gpu.id, record(best, false), ProfileStatus::Calibrated)?;
+        }
+        return Ok(false);
+    }
     if let Err(e) = commit {
         // A post-rename sync error leaves the calibrated pair visible. Only
         // undo writes when the pending journal is still authoritative.
-        if store.profiles[&gpu.id]
+        if store.profiles[&id]
             .vf
             .as_ref()
             .is_some_and(|v| !v.pending)
@@ -502,7 +542,7 @@ fn manage_board<B: TuneBackend>(
             return Err(e);
         }
         restore(dev, attempted)?;
-        persist(store, path, gpu, None, ProfileStatus::Failed)?;
+        persist(store, path, &gpu.id, None, ProfileStatus::Failed)?;
         return Err(e);
     }
     eprintln!(
