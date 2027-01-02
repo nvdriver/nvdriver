@@ -104,6 +104,7 @@ pub mod gk104_evo917d;
 pub mod gk104_fifo;
 pub mod gk104_gr;
 mod gk104_gr_data;
+pub mod gk104_irq_service;
 pub mod gk104_vbios_script;
 pub mod gk104_vpll;
 pub mod gm107_clock;
