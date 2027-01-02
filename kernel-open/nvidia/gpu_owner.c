@@ -2062,19 +2062,22 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 #define RUNTIME_REQUEST_PENDING() (READ_ONCE(owner->runtime_stop_req) || \
     atomic_read(&owner->runtime_gr_reset_state) == 1 || \
     READ_ONCE(owner->runtime_hshub_pending_seq) != READ_ONCE(owner->runtime_hshub_done_seq))
-    if (owner->runtime_idle_poll)
+    if (owner->runtime_idle_poll) {
 #ifdef KBUILD_MODNAME
-        /* Non-GPL: __wait_event_hrtimeout uses EXPORT_SYMBOL_GPL hrtimer_init_sleeper. */
-        wait_event_idle_timeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(), 1);
+        /* Non-GPL: __wait_event_hrtimeout uses EXPORT_SYMBOL_GPL hrtimer_init_sleeper;
+         * usleep_range() is EXPORT_SYMBOL and preserves the 1 ms activity-poll cadence. */
+        if (!RUNTIME_REQUEST_PENDING())
+            usleep_range(900, 1100);
 #else
         __wait_event_hrtimeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(),
                                ns_to_ktime(NV_RS_RUNTIME_IDLE_POLL_NS), TASK_IDLE);
 #endif
-    else
+    } else {
         wait_event_idle_timeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(),
                                 msecs_to_jiffies(owner->runtime_short_wait ?
                                                  NV_RS_RUNTIME_FAST_TICK_MS :
                                                  NV_RS_RUNTIME_TICK_MS));
+    }
 #undef RUNTIME_REQUEST_PENDING
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {

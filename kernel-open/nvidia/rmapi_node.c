@@ -1665,6 +1665,9 @@ MODULE_PARM_DESC(pat_page_pool_mb,
  */
 #define NV_RS_WB_HO_POOL_R620_AUTO_MB 256U
 static int wb_highorder_pool_mb = -1;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0) && defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_SHRINKER)
+static bool nv_rs_wb_ho_init_ran;
+#endif
 static int nv_rs_wb_ho_pool_cap_set(const char *val, const struct kernel_param *kp);
 static const struct kernel_param_ops nv_rs_wb_ho_pool_cap_ops = {
     .set = nv_rs_wb_ho_pool_cap_set,
@@ -3827,7 +3830,9 @@ static int nv_rs_wb_ho_pool_cap_set(const char *val, const struct kernel_param *
     if (new_mb < -1)
         return -EINVAL;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0) && defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_SHRINKER)
-    if (new_mb > 0)
+    /* Allow load-time module parameters (before pool init) so existing modprobe configs
+     * do not block module load, while rejecting runtime sysfs writes that request a pool. */
+    if (new_mb > 0 && READ_ONCE(nv_rs_wb_ho_init_ran))
         return -EOPNOTSUPP;
 #endif
     if (smp_load_acquire(&nv_rs_wb_ho_pool.inited)) {
@@ -3978,11 +3983,10 @@ static void nv_rs_ho_pool_init(struct nv_rs_ho_pool *pool)
     }
 #else
     /* shrinker_alloc/register/free are EXPORT_SYMBOL_GPL on Linux 6.7+; leave the
-     * optional high-order page pool disabled in non-GPL builds. */
+     * optional high-order page pool disabled in non-GPL builds and report it once. */
     pool->shrinker = NULL;
-    if (pool->cfg->cap_mb_fn() > 0)
-        pr_info("nvidia_rs: %s pool unavailable on Linux 6.7+ non-GPL builds (shrinker API is GPL-only); leaving pool disabled\n",
-                pool->cfg->label);
+    pr_info("nvidia_rs: %s pool unavailable on Linux 6.7+ non-GPL builds (shrinker API is GPL-only); leaving pool disabled\n",
+            pool->cfg->label);
 #endif
 #else
     {
@@ -4011,6 +4015,10 @@ static void nv_rs_ho_pool_init(struct nv_rs_ho_pool *pool)
         atomic_set(&pool->stopping, 0);
         smp_store_release(&pool->inited, true);
     }
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0) && defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_SHRINKER)
+    if (pool == &nv_rs_wb_ho_pool)
+        WRITE_ONCE(nv_rs_wb_ho_init_ran, true);
+#endif
 }
 
 static void nv_rs_ho_pool_exit(struct nv_rs_ho_pool *pool)

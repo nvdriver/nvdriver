@@ -606,7 +606,8 @@ modules unloaded or masked) `cuInit` aborts with 999. Because `nvidia_rs.ko` is 
 `NV_RS_GPL_SYSFS` symlink path (`/sys/module/nvidia_uvm -> /sys/module/nvidia_rs`) is unavailable in
 `LicenseRef-MITNC-1.1` builds regardless of `uvm_sysfs_compat`. For stock `libcuda.so` workloads that
 probe `/sys/module/nvidia_uvm/initstate`, use stock `nvidia_uvm` paired with `uvm_bridge.ko` (next
-section).
+section); if you previously masked `nvidia_uvm` in `/etc/modprobe.d/` (`install nvidia_uvm /bin/false`),
+remove that line first so `nvidia_uvm` can load.
 
 **Built-in UVM only.** The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
 (`/dev/nvidia-rs-uvm`, `tools/bind_dev_nodes.sh` / `tools/vm/run_vfio_guest.py` bind it). A stale
