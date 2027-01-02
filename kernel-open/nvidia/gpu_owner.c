@@ -375,6 +375,26 @@ bool nv_rs_uvm_pma_window_enabled(void)
     }
     return uvm_pma_window;
 }
+/* stock divergence SD-5459. Select one exact BDF, independently of the driver ownership list. */
+static char *v100_disable_dbi = "";
+module_param(v100_disable_dbi, charp, 0444);
+MODULE_PARM_DESC(v100_disable_dbi, "Experimental V100-SXM2-16GB DBI workaround for one PCI BDF (default off, reboot after use)");
+bool nv_rs_v100_disable_dbi(struct nv_rs_pci *pci)
+{
+    struct device *dev;
+    struct pci_dev *p;
+
+    if (!v100_disable_dbi || !*v100_disable_dbi || !pci)
+        return false;
+    dev = nv_rs_pci_device(pci);
+    if (!dev)
+        return false;
+    p = to_pci_dev(dev);
+    return p->vendor == 0x10de && p->device == 0x1db1 &&
+           p->subsystem_vendor == 0x10de && p->subsystem_device == 0x1212 &&
+           !strcmp(v100_disable_dbi, pci_name(p));
+}
+
 static unsigned int gv100_cg = 0;
 module_param(gv100_cg, uint, 0444);
 MODULE_PARM_DESC(gv100_cg, "Opt-in GV100 BLCG/SLCG clock gating from 580.178.04 _nv030976rm/_nv030977rm (0=off default, 1=OBJBUS region 0x1000 loaded in the StateLoad order of the original first open, 2=OBJBIF BLCG tables 0x0 and 0x8b000; saved baselines restored on teardown) (#1803)");
@@ -464,6 +484,26 @@ static unsigned int p100_hbm_ndiv = 0;
 module_param(p100_hbm_ndiv, uint, 0644);
 MODULE_PARM_DESC(p100_hbm_ndiv, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");
 u32 nv_rs_p100_hbm_ndiv(void) { return READ_ONCE(p100_hbm_ndiv); }
+static unsigned int p4_gpc_ndiv = 0;
+module_param(p4_gpc_ndiv, uint, 0644);
+MODULE_PARM_DESC(p4_gpc_ndiv, "Opt-in Tesla P4 (GP104 10de:1bb3) core clock in open loop at the boot voltage: the GPC NAFLL NDIV under load (405/32 MHz per step, capped at 88 = 1113.75 MHz; XBAR and SYS follow at 97 and 90 percent), back to the VBIOS clocks at 80 C until 70 C, after idle_pstate_delay_s without load when idle_pstate=1, and at runtime stop; stock divergence SD-5499 (default 0 = VBIOS clocks, runtime-writable while the controller runs)");
+u32 nv_rs_p4_gpc_ndiv(void) { return READ_ONCE(p4_gpc_ndiv); }
+/* p4_gpc_ndiv, src/nvidia/kernel/adapter_start.rs (P4Clock): a clock line, or with `hex` a register and its word. */
+void nv_rs_p4_clock_log(struct nv_rs_pci *pci, const char *what, u32 first, u32 second, bool hex)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!what)
+        what = "";
+    if (dev) {
+        if (hex)
+            dev_info(dev, "%s 0x%08x 0x%08x\n", what, first, second);
+        else
+            dev_info(dev, "%s %u %d\n", what, first, (int)second);
+    } else {
+        pr_info("nvidia_rs: %s %u %u\n", what, first, second);
+    }
+}
 static char p100_hbm_ndiv_map[256] = "";
 module_param_string(p100_hbm_ndiv_map, p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map), 0644);
 MODULE_PARM_DESC(p100_hbm_ndiv_map, "Optional per-PCI-BDF GP100 HBM2 NDIV overrides, e.g. '0000:01:00.0=58,02:00.0=0' (runtime-writable via sysfs, #1 #170)");
@@ -2895,6 +2935,11 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
     if (!pci)
         return;
+    if (code == 0x44424902) {
+        dev_warn(nv_rs_pci_device(pci),
+                 "Ignoring live HBM NDIV %u because v100_disable_dbi requires stock clocks\n", value);
+        return;
+    }
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
