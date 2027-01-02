@@ -1224,6 +1224,7 @@ class HdmiSinkCapsTests(unittest.TestCase):
                 "static void kms_audio_enable_head(",
                 "static u32 kms_query_or_protocol_gsp(",
                 "static bool kms_train_hdmi_frl_gsp(",
+                "static u32 kms_win_commit_bytes(",
                 "static int kms_hw_commit_head(",
             )
         ]
