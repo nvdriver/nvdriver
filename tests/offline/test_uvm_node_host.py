@@ -839,7 +839,6 @@ MOCK_HEADERS: dict[str, str] = {
         struct device *device_create(const struct class *cls, struct device *parent,
                                      dev_t devt, void *drvdata, const char *fmt, ...);
         void device_unregister(struct device *dev);
-        void cdev_del(struct cdev *p);
         void unregister_chrdev_region(dev_t from, unsigned int count);
         int sysfs_create_link_nowarn(struct kobject *kobj, struct kobject *target, const char *name);
         void sysfs_remove_link(struct kobject *kobj, const char *name);
@@ -1569,7 +1568,6 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return &g_chrdev;
     }
     void device_unregister(struct device *dev) { (void)dev; }
-    void cdev_del(struct cdev *p) { p->added = 0; }
     void unregister_chrdev_region(dev_t from, unsigned int count)
     {
         (void)from; (void)count;
@@ -1714,17 +1712,27 @@ MOCK_SUPPORT_C = textwrap.dedent(
     bool nv_rs_rmapi_owns_standard_nodes(void) { return M.owns_standard_nodes; }
     u16 nv_rs_device_file_initial_mode(void) { return 0666; }
     struct class *nv_rs_devnode_class(void) { return M.devnode_class_null ? NULL : &M.dev_class; }
-    int nv_rs_chrdev_add(struct cdev *cdev, const struct file_operations *fops, dev_t *devno,
+    int nv_rs_chrdev_add(struct cdev **out_cdev, const struct file_operations *fops, dev_t *devno,
                          unsigned int served, unsigned int minors, const char *name)
     {
+        static struct cdev g_cdev;
+
         (void)served; (void)minors; (void)name;
+        *out_cdev = NULL;
         if (M.chrdev_add_rc)
             return M.chrdev_add_rc;
-        cdev->added = 1;
+        g_cdev.added = 1;
+        *out_cdev = &g_cdev;
         *devno = 0x00c30000u;
         M.chrdev_registered = true;
         M.captured_fops = fops;
         return 0;
+    }
+    void nv_rs_chrdev_del(struct cdev **cdev)
+    {
+        assert(*cdev && (*cdev)->added && M.chrdev_registered);
+        (*cdev)->added = 0;
+        *cdev = NULL;
     }
     struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
     {

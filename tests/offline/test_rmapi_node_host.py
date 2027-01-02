@@ -862,6 +862,7 @@ MOCK_HEADERS: dict[str, str] = {
         struct class { const char *name; char *(*devnode)(const struct device *dev, umode_t *mode); };
         struct file_operations;
         struct cdev {
+            struct kobject kobj;
             struct module *owner;
             const struct file_operations *ops;
             dev_t dev;
@@ -1282,7 +1283,8 @@ MOCK_HEADERS: dict[str, str] = {
         int register_chrdev_region(dev_t from, unsigned int count, const char *name);
         int alloc_chrdev_region(dev_t *dev, unsigned int baseminor, unsigned int count, const char *name);
         void unregister_chrdev_region(dev_t from, unsigned int count);
-        void cdev_init(struct cdev *cdev, const struct file_operations *fops);
+        struct cdev *cdev_alloc(void);
+        void kobject_put(struct kobject *kobj);
         int cdev_add(struct cdev *p, dev_t dev, unsigned int count);
         void cdev_del(struct cdev *p);
         struct class *class_create(const char *name);
@@ -1442,6 +1444,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/io.h": '#include "mock_rmapi_state.h"\n',
     "linux/ioctl.h": '#include "mock_rmapi_state.h"\n',
     "linux/iommu.h": '#include "mock_rmapi_state.h"\n',
+    "linux/kobject.h": '#include "mock_rmapi_state.h"\n',
     "linux/list.h": '#include "mock_rmapi_state.h"\n',
     "linux/lockdep.h": '#include "mock_rmapi_state.h"\n',
     "linux/miscdevice.h": '#include "mock_rmapi_state.h"\n',
@@ -1913,10 +1916,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return 0;
     }
     void unregister_chrdev_region(dev_t from, unsigned int count) { (void)from; (void)count; }
-    void cdev_init(struct cdev *cdev, const struct file_operations *fops) {
-        memset(cdev, 0, sizeof(*cdev));
-        cdev->ops = fops;
-    }
+    struct cdev *cdev_alloc(void) { return kzalloc(sizeof(struct cdev), GFP_KERNEL); }
+    /* only cdevs are released through this mock */
+    void kobject_put(struct kobject *kobj) { kfree(container_of(kobj, struct cdev, kobj)); }
     int cdev_add(struct cdev *p, dev_t dev, unsigned int count) {
         p->dev = dev; p->count = count; p->added = true;
         M.active_cdevs++;
@@ -1924,11 +1926,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return 0;
     }
     void cdev_del(struct cdev *p) {
-        if (p->added) {
-            p->added = false;
-            assert(M.active_cdevs > 0);
-            M.active_cdevs--;
-        }
+        assert(p->added && M.active_cdevs > 0);
+        p->added = false;
+        M.active_cdevs--;
+        kobject_put(&p->kobj);
     }
     struct class *class_create(const char *name) { (void)name; return &g_devnode_class; }
     void class_destroy(struct class *cls) { (void)cls; }
