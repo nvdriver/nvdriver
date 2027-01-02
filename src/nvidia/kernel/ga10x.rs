@@ -1425,6 +1425,8 @@ pub(crate) struct Ga10xGpu {
     r620_fan_state: u8,
     r620_gpc_state: u8,
     r620_tpc_state: u8,
+    r620_tpc_probed_mask: u32,
+    r620_tpc_partial: u32,
     r620_rop_state: u8,
     r620_fb_state: u8,
     r620_probe_backoff: u8,
@@ -2008,25 +2010,23 @@ impl Ga10xGpu {
                 }
                 let patched = (applied.patched_mask as u8)
                     & (CLK_DOMAIN_GPC_BIT | CLK_DOMAIN_MEM_BIT);
-                let gpc_clear_unsatisfied = need_gpc
-                    && gpc_mhz == 0
-                    && self.clk_gpc_tracker.is_owned()
+                let gpc_unsatisfied = need_gpc
+                    && (gpc_mhz != 0 || force_gpc_zero)
                     && domains.gpc.is_some()
                     && (patched & CLK_DOMAIN_GPC_BIT) == 0;
-                let mem_clear_unsatisfied = need_mem
-                    && mem_mhz == 0
-                    && self.clk_mem_tracker.is_owned()
+                let mem_unsatisfied = need_mem
+                    && (mem_mhz != 0 || force_mem_zero)
                     && domains.mclk.is_some()
                     && (patched & CLK_DOMAIN_MEM_BIT) == 0;
-                let clear_unsatisfied = gpc_clear_unsatisfied || mem_clear_unsatisfied;
+                let unsatisfied = gpc_unsatisfied || mem_unsatisfied;
                 if patched == 0 {
-                    if need_gpc && !gpc_clear_unsatisfied {
+                    if need_gpc && !gpc_unsatisfied {
                         self.clk_gpc_tracker.clear_uncertain();
                     }
-                    if need_mem && !mem_clear_unsatisfied {
+                    if need_mem && !mem_unsatisfied {
                         self.clk_mem_tracker.clear_uncertain();
                     }
-                    completed = !clear_unsatisfied;
+                    completed = !unsatisfied;
                 } else {
                     let res = self.rm_control_staged(
                         client,
@@ -2056,7 +2056,7 @@ impl Ga10xGpu {
                                     .record_confirmed(eff_mem_mhz, applied.mclk_khz);
                             }
                             self.rm_ctrl_cache.invalidate_large(0x2080_a026);
-                            completed = !clear_unsatisfied;
+                            completed = !unsatisfied;
                             0
                         }
                         Ok(s) => u64::from(s),
@@ -4758,10 +4758,8 @@ impl Ga10xGpu {
             }
         }
         if self.r620_gpc_state == ht::PROBE_READY && self.r620_tpc_state == ht::PROBE_PENDING {
-            let gpc_mask = self.r620_phys_gpc_mask;
-            let mut total_tpcs = 0u32;
-            let mut all_ok = true;
-            for g in 0u32..16 {
+            let gpc_mask = self.r620_phys_gpc_mask & !self.r620_tpc_probed_mask;
+            for g in 0u32..32 {
                 if (gpc_mask & (1u32 << g)) == 0 {
                     continue;
                 }
@@ -4774,30 +4772,27 @@ impl Ga10xGpu {
                 ) {
                     Ok(trsp) => {
                         if let Ok(tmask) = fw::rd32(trsp, 20) {
-                            total_tpcs = total_tpcs.saturating_add(tmask.count_ones());
+                            self.r620_tpc_partial += tmask.count_ones();
+                            self.r620_tpc_probed_mask |= 1u32 << g;
+                            progress = true;
                         } else {
-                            all_ok = false;
                             break;
                         }
                     }
                     Err(SubdevCtrlErr::RmPermanent) => {
                         self.r620_tpc_state = ht::PROBE_UNSUPPORTED;
                         progress = true;
-                        all_ok = false;
                         break;
                     }
-                    Err(SubdevCtrlErr::RmTransient) => {
-                        all_ok = false;
-                        break;
-                    }
+                    Err(SubdevCtrlErr::RmTransient) => break,
                     Err(SubdevCtrlErr::Transport) => {
                         self.finish_r620_probe(progress);
                         return false;
                     }
                 }
             }
-            if all_ok {
-                self.r620_tpc_count = total_tpcs;
+            if self.r620_tpc_probed_mask == self.r620_phys_gpc_mask {
+                self.r620_tpc_count = self.r620_tpc_partial;
                 self.r620_tpc_state = ht::PROBE_READY;
                 progress = true;
             }
@@ -8648,9 +8643,7 @@ pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTel
     if !g.gmc() {
         return EOPNOTSUPP;
     }
-    if !g.probe_r620_static_locked() {
-        return -5;
-    }
+    let transport_ok = g.probe_r620_static_locked();
     // SAFETY: `out` is non-null (checked above) and points to a caller-zeroed
     // `R620DeepTelemetry` valid for mutable access for the duration of this synchronous FFI call.
     let d = unsafe { &mut *out };
@@ -8690,6 +8683,10 @@ pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTel
                 d.valid_mask |= DEEP_VALID_RUSD_EXTRA | DEEP_VALID_VIDEO_CLK;
             }
         }
+    }
+    if !transport_ok {
+        // Keep resolved die groups available without issuing another RPC.
+        return if query_mask == 0 { 0 } else { -5 };
     }
     if (query_mask & DEEP_VALID_RAILS) != 0
         && g.r620_pwr_state == ht::PROBE_READY
@@ -12183,6 +12180,48 @@ mod tests {
         assert_eq!(cuda_cores_per_sm(BootId::from_pmc_boot(0, 0x1a00_00a1)), 128); // GB100
         assert_eq!(cuda_cores_per_sm(BootId::from_pmc_boot(0, 0x1b30_00a1)), 128); // GB203
         assert_eq!(cuda_cores_per_sm(BootId::from_pmc_boot(0, 0)), 0);
+    }
+
+    #[test]
+    fn r620_tpc_retry_keeps_confirmed_gpcs_without_publishing_a_partial_total() {
+        use nv_rs_core::gpu::{gsp_rpc::NVDM_TYPE_RM_RPC, hwmon_telemetry as ht};
+        let h = RM_CONTROL_HEADER_BYTES;
+        let reply = |seq, mask| {
+            let mut data = std::vec![0u8; h + ht::LEN_GR_GET_TPC_MASK];
+            fw::wr32(&mut data, h + 20, mask).unwrap();
+            crate::ga10x_gsp::test_gmc_rpc_record(function::GSP_RM_CONTROL, seq, 0, &data)
+        };
+        let first = reply(0, 3);
+        let short = crate::ga10x_gsp::test_gmc_rm_ctrl_record(1, 0, 0);
+        let last = reply(2, 7);
+        crate::ga10x_gsp::with_test_gmc_pci(
+            &[
+                (NVDM_TYPE_RM_RPC, first.as_slice()),
+                (NVDM_TYPE_RM_RPC, short.as_slice()),
+                (NVDM_TYPE_RM_RPC, last.as_slice()),
+            ],
+            |gsp| {
+                let id = 0x0007_0b20;
+                with_test_control_gpu(id, gsp, || {
+                    let g = get(id).unwrap();
+                    g.r620_pwr_state = ht::PROBE_UNSUPPORTED;
+                    g.r620_therm_state = ht::PROBE_UNSUPPORTED;
+                    g.r620_fan_state = ht::PROBE_UNSUPPORTED;
+                    g.r620_rop_state = ht::PROBE_UNSUPPORTED;
+                    g.r620_fb_state = ht::PROBE_UNSUPPORTED;
+                    g.r620_gpc_state = ht::PROBE_READY;
+                    g.r620_phys_gpc_mask = 1 | (1 << 16);
+                    g.r620_tpc_state = ht::PROBE_PENDING;
+                    assert!(g.probe_r620_static_locked());
+                    assert_eq!(g.r620_tpc_probed_mask, 1);
+                    assert_eq!(g.r620_tpc_state, ht::PROBE_PENDING);
+                    assert_eq!(g.r620_tpc_count, 0);
+                    assert!(g.probe_r620_static_locked());
+                    assert_eq!(g.r620_tpc_state, ht::PROBE_READY);
+                    assert_eq!(g.r620_tpc_count, 5);
+                });
+            },
+        );
     }
 
     #[test]

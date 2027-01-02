@@ -771,7 +771,9 @@ pub struct Buffer {
 
 impl Buffer {
     fn core_retry_pending(&self) -> bool {
-        self.dirty && self.kernel_mask == CORE_TELEMETRY_MASK && self.kernel_mask & !self.last_mask != 0
+        self.dirty
+            && self.kernel_mask == CORE_TELEMETRY_MASK
+            && self.kernel_mask & !self.last_mask != 0
     }
 }
 
@@ -1372,7 +1374,10 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// One bounded reconciliation pass for pending core subscriptions only.
-    pub fn retry_core(&mut self, mut send: impl FnMut(u32, PollRequest) -> NvStatus) -> Option<u32> {
+    pub fn retry_core(
+        &mut self,
+        mut send: impl FnMut(u32, PollRequest) -> NvStatus,
+    ) -> Option<u32> {
         let mut next = None;
         for i in 0..self.buffers.len() {
             let Some(b) = self.buffers.as_slice()[i].filter(|b| b.core_retry_pending()) else {
