@@ -26,6 +26,12 @@ The following named offline checks PASS on both commits, numbered so nothing can
 
 `pci_target` only selects a probe candidate; it does not take a device away from stock NVIDIA. So the idle test card (`0000:05:00.0`) must be released from stock first. Do this only when nothing uses it; unbinding does not wait for clients. Leave `0000:04:00.0` bound to stock.
 
+Preflight, before unbinding anything: stop every client of the test card first (we stopped
+the five GPU1 inference containers; unbind does not wait for open fds), confirm the driver
+symlink reads `nvidia`, and record a dmesg baseline plus the card's `lspci -vv` `LnkSta:`
+line. Read `LnkSta:` on the KVM host using the card's host PCI address — every link-state
+figure in this report is a host-side read — and take it both before unbind and after rebind.
+
 ```sh
 echo 0000:05:00.0 | sudo tee /sys/bus/pci/drivers/nvidia/unbind
 ```
@@ -44,9 +50,6 @@ basename "$(readlink /sys/bus/pci/devices/0000:05:00.0/driver)"   # must print n
 
 If it prints anything else, or nothing, stop and do not open `/dev/nvidia*`.
 
-Preflight: stop every client of the test card first (we stopped the five GPU1 inference
-containers; unbind does not wait for open fds), confirm the driver symlink reads `nvidia`
-before unbinding, and record a dmesg baseline and the card's `lspci -vv` `LnkSta:` line.
 Stop conditions: if the driver link survives the unbind, or `rmmod nvidia_rs` reports
 "Module is in use" after a successful unbind, stop — do not retry in a loop and do not
 force it with PCI `remove`/`rescan`; on GP102 that refusal was seen (twice, refcount 2)
