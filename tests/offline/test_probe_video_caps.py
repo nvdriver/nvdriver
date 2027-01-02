@@ -136,12 +136,12 @@ class VideoCapsTests(unittest.TestCase):
             self.assertEqual((ctl, client, obj), (10, 101, 202))
             return self.control(cmd, size, data)
 
-        stdout = io.StringIO()
+        stdout, self.stderr = io.StringIO(), io.StringIO()
         with (mock.patch.object(Path, "read_text", side_effect=["0x10de", "0x1e30"]),
               mock.patch.object(rm, "os") as os, mock.patch.object(rm, "ioctl", ioctl),
               mock.patch.object(rm, "alloc", side_effect=[(101, 0), (202, 0), (303, 0)]),
               mock.patch.object(rm, "device_minor", return_value=7), mock.patch.object(rm, "control", control),
-              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO())):
+              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(self.stderr)):
             os.open.side_effect = [10, 11]
             rc = probe.main(["--capture", "tu102"])
             expected = [mock.call(fd) for fd in (10, 11)[:os.open.call_count]]
@@ -163,6 +163,12 @@ class VideoCapsTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(self.cli(**args), (1, ""))
                 self.assertEqual(len(self.calls), 4 if "free" in args else 0)
+
+    def test_cleanup_failure_keeps_query_error(self):
+        self.fault = "header"
+        self.assertEqual(self.cli(free=31), (1, ""))
+        self.assertIn("client cleanup also failed: client free 0x1f", self.stderr.getvalue())
+        self.assertIn("probe_video_caps: invalid V1 reply", self.stderr.getvalue())
 
     def test_opt_in_precedes_access(self):
         with mock.patch.object(rm, "run_r580_guest_probe") as run, contextlib.redirect_stderr(io.StringIO()):

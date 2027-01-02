@@ -69,6 +69,12 @@ def sample(ctl, client, sub, indices):
         # Only compare endpoint aliases. Root port and downstream words differ.
         matches = all(hex(values[k]) == before["lnkcap"] for k in (3, 5, 22) if k in values)
         matches &= all(hex(values[k]) == before["lnkctl_sta"] for k in (7, 9, 23) if k in values)
+        # PCIE_GEN_INFO encodes Gen1 as zero. RM can clamp the current
+        # generation to the configured speed, so report it separately.
+        if 45 in values:
+            row["rm_gen"] = ((values[45] >> 16) & 15) + 1
+            row["generation_matches"] = row["rm_gen"] == before["gen"]
+            matches &= row["generation_matches"]
         row["comparison"] = "match" if matches else "mismatch"
     return row
 

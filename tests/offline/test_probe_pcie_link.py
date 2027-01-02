@@ -34,6 +34,7 @@ class LinkTests(unittest.TestCase):
         self.cleanup = 0
         self.registers = iter([FAST] * 4 + [IDLE] * 4)
         self.fault = None
+        self.commands = []
 
     def patch(self, obj, name, **kwargs):
         patcher = mock.patch.object(obj, name, **kwargs)
@@ -57,6 +58,9 @@ class LinkTests(unittest.TestCase):
         return data[:12] + struct.pack("<I", self.cleanup)
 
     def control_reply(self, ctl, client, obj, cmd, size, init=b""):
+        self.commands.append(cmd)
+        if cmd in (0x20801320, 0x20801303):
+            return 0, bytes(size)
         if cmd == 0x214:
             return 0, struct.pack("<I", 123).ljust(size, b"\xff")
         if cmd == 0x21B:
@@ -75,6 +79,8 @@ class LinkTests(unittest.TestCase):
         caps, status = (int(s, 16) for s in self.raw.splitlines())
         for pos, index in enumerate(indices):
             value = caps if index in (3, 5, 22) else status if index in (7, 9, 23) else int(index == 15)
+            if index == 45 and self.fault != "generation":
+                value = (((status >> 16) & 15) - 1) << 16
             if self.fault == "alias" and index == 22:
                 value ^= 0x7000
             struct.pack_into("<I", reply, 8 + pos * 8, value)
@@ -98,6 +104,8 @@ class LinkTests(unittest.TestCase):
         for key, gen, latency in [("immediate", 3, 4), ("settled", 1, 3)]:
             mixed, host = result[key]
             self.assertTrue(mixed["location_matches"])
+            self.assertEqual(mixed["rm_gen"], gen)
+            self.assertTrue(mixed["generation_matches"])
             self.assertTrue({"0xf", "0x10", "0x2c"}.isdisjoint(mixed["values"]))
             for row in (mixed, host):
                 self.assertEqual(row["comparison"], "match")
@@ -111,6 +119,28 @@ class LinkTests(unittest.TestCase):
         mixed, host = self.cli(("--capture", "ad102"))["immediate"]
         self.assertEqual(mixed["comparison"], "unstable")
         self.assertEqual(host["comparison"], "mismatch")
+
+    def test_generation_only_mismatch(self):
+        self.fault = "generation"
+        mixed, host = self.cli()["immediate"]
+        self.assertEqual(mixed["rm_gen"], 1)
+        self.assertFalse(mixed["generation_matches"])
+        self.assertEqual(mixed["comparison"], "mismatch")
+        self.assertEqual(host["comparison"], "match")
+
+    def test_fb_open_and_close_failures_leave_stdout_empty(self):
+        with mock.patch.object(sys, "argv", ["probe_fb_stats.py"]), mock.patch("builtins.open", side_effect=OSError):
+            for failure in ("open", "close"):
+                with self.subTest(failure=failure), contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.commands.clear()
+                    self.opens.side_effect = OSError if failure == "open" else [10, 11]
+                    self.close.side_effect = OSError
+                    with self.assertRaises(OSError):
+                        rm.main()
+                    self.assertEqual(output.getvalue(), "")
+                    if failure == "close":
+                        # both framebuffer queries completed before the cleanup failure replaced the output
+                        self.assertEqual(self.commands[-2:], [0x20801320, 0x20801303])
 
     def test_requires_opt_in(self):
         with self.assertRaises(SystemExit):
@@ -139,9 +169,11 @@ class LinkTests(unittest.TestCase):
             self.registers = iter([raw])
             with self.subTest(raw=raw), self.assertRaises(RuntimeError):
                 probe.sample(10, 77, 99, probe.MIXED)
+        self.assertEqual(self.events, ["read"] * 4)
+        self.events.clear()
         self.pci.side_effect = subprocess.TimeoutExpired("setpci", 2)
         self.cli(success=False)
-        self.assertEqual(self.events, ["read"] * 4 + ["free"])
+        self.assertEqual(self.events, ["free"])
         self.sleep.assert_not_called()
 
     def test_invalid_rm_reply_stops_before_next_access(self):
