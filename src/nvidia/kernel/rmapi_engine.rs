@@ -48375,6 +48375,56 @@ mod tests {
             assert_eq!(pool.engines[0].io_error_poll_retries, 0);
         }
 
+        // Case E: An exhausted `io_error_poll_retries` streak is reset by a clean `Complete`
+        // drain even when `!refresh_ok`, without arming a competing poll, so a subsequent
+        // `RetryableIoError` with `rearm_ok == true` resumes at the fast `5 ms` delay.
+        register_live_irq_handle(gpu_id, core::ptr::null_mut());
+        clear_gr_reset_deferred(gpu_id);
+        {
+            // SAFETY: serialized under `lock_test_engine_pool`; borrow ends before service calls.
+            let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+            pool.engines[0].irq_handle = core::ptr::null_mut();
+            pool.engines[0].bound_irq_handle = core::ptr::null_mut();
+            pool.engines[0].bound_irq_gen = 0;
+            pool.engines[0].irq_armed = false;
+            pool.engines[0].io_error_poll_retries = MAX_IO_ERROR_POLL_FAST_RETRIES + 1;
+        }
+        mock.with(|m| {
+            m.plain_regs.insert(0x140, 0);
+            m.plain_regs.insert(0x144, 0x1);
+            m.plain_regs.insert(0x2100, 0);
+            m.plain_regs.insert(0x40_0100, 0);
+        });
+        mark_irq_rearm_after_gr_reset(gpu_id, mock.pci());
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        POLL_REQUESTS.with(|v| v.borrow_mut().clear());
+        // SAFETY: serialized under `lock_test_engine_pool` with no live `&mut` borrow of `LIVE_ENGINES`.
+        unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id) };
+        POLL_REQUESTS.with(|v| assert!(v.borrow().is_empty()));
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(v.borrow().as_slice(), &[(gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]);
+        });
+        {
+            // SAFETY: serialized under `lock_test_engine_pool`; borrow ends before service calls.
+            let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+            assert_eq!(pool.engines[0].io_error_poll_retries, 0);
+        }
+        // Subsequent `RetryableIoError` with `refresh_ok && rearm_ok` starts back at `5 ms`.
+        assert!(take_irq_rearm_after_gr_reset(gpu_id));
+        clear_gr_reset_deferred(gpu_id);
+        mock.with(|m| {
+            m.plain_regs.insert(0x144, 0);
+            m.plain_regs.insert(0x40_0100, 0xbadf_1201);
+        });
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        POLL_REQUESTS.with(|v| v.borrow_mut().clear());
+        // SAFETY: serialized under `lock_test_engine_pool` with no live `&mut` borrow of `LIVE_ENGINES`.
+        unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id) };
+        POLL_REQUESTS.with(|v| assert!(v.borrow().is_empty()));
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(v.borrow().as_slice(), &[(gpu_id, IO_ERROR_POLL_RETRY_DELAY_MS)]);
+        });
+
         // Cleanup shared static test state.
         register_live_irq_handle(gpu_id, core::ptr::null_mut());
         clear_gr_reset_deferred(gpu_id);
