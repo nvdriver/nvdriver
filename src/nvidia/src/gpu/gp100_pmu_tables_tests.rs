@@ -95,6 +95,7 @@ fn vpstate_numbers_present_entries_by_their_vbios_position() {
         &[
             (0x400, &[0x20, 12, 2, 3, 4, 2][..]),
             (0x40c, &[0, 0, 0x00, 0x01, 0, 0, 0, 0, 0, 0][..]),
+            (0x408, &[1][..]),
             (0x416, &[0, 0, 0x00, 0x02, 0, 0, 0, 0, 0, 0][..]),
             (0x420, &[0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]),
         ],
@@ -102,6 +103,8 @@ fn vpstate_numbers_present_entries_by_their_vbios_position() {
     let buf = run(&rom, 0x1b).expect("a VPSTATE table with a trailing absent entry");
     assert_eq!(u32_at(&buf, 4), 2);
     assert_eq!(buf[8], 0b11);
+    assert_eq!(buf[0x28], 1);
+    assert_eq!(u32_at(&buf, 0x40 + usize::from(buf[0x28]) * 0x110 + 0x0c), 512);
     assert_eq!(u32_at(&buf, 0x40), 3);
     assert_eq!(u32_at(&buf, 0x48), 1);
     assert_eq!(u32_at(&buf, 0x150), 3);
@@ -207,7 +210,7 @@ fn pwr_device_smasks_relationship_entries_not_the_channels_they_name() {
     // from the entry indices, so marking channels instead of entries would give a
     // different header (and the dependentChMask sums would not match either).
     // Table: v2.0, hs 6, es 22, n 4; ch0/ch1 type 2 over entry ranges [0,1] and [1,2];
-    // ch2/ch3 type 1; relationships: entry 0 -> ch 5 (+0x1000), entry 1 -> ch 2 (-0x1000),
+    // ch2/ch3 type 1; relationships: entry 0 -> ch 3 (+0x1000), entry 1 -> ch 2 (-0x1000),
     // entry 2 empty (type 0).
     let mut table = vec![0x20, 6, 22, 4, 6, 3];
     let mut ch0 = vec![0u8; 22];
@@ -231,21 +234,26 @@ fn pwr_device_smasks_relationship_entries_not_the_channels_they_name() {
     table.extend_from_slice(&[1, 2, 0x00, 0xf0, 0xff, 0xff]);
     table.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
     let rom = image(1, &[(0x3c, 0x400)], &[(0x400, &table)]);
+    assert!(run(&rom, 0x28).is_none());
+    let mut rom = rom;
+    rom[0x400 + 6 + 4 * 22 + 1] = 3;
     let buf = run(&rom, 0x28).expect("a PWR_DEVICE v2.0 table with relationships");
+    rom[0x405] = 1;
+    assert!(run(&rom, 0x28).is_none());
     // Sub-group header at 0x30 + 32*0x150: type-1 entries 0 and 1 -> smask 0b11 (entry
-    // indices) and top 2; NOT 1<<5|1<<2 = 0x24 (the channels) and NOT top 6.
+    // indices) and top 2; NOT 1<<3|1<<2 = 0x0c (the channels) and NOT top 4.
     let sub = 0x30 + 32 * 0x150;
     assert_eq!(u32_at(&buf, sub), 0x00ff_ff01);
     assert_eq!(u32_at(&buf, sub + 8), 0b11);
     assert_eq!(u32_at(&buf, sub + 4) & 0xffff, 2);
     // Entry slots keep the VBIOS position and name the channel at +4.
-    assert_eq!(u32_at(&buf, sub + 0x10 + 4), 5);
+    assert_eq!(u32_at(&buf, sub + 0x10 + 4), 3);
     assert_eq!(u32_at(&buf, sub + 0x10 + 8), 0x1000);
     assert_eq!(u32_at(&buf, sub + 0x10 + 0x40 + 4), 2);
     assert_eq!(u32_at(&buf, sub + 0x10 + 0x40 + 8), 0xffff_f000);
-    // The channels feed dependentChMask (+0x20): ch0 over entries [0,1] -> ch 5 and 2;
+    // The channels feed dependentChMask (+0x20): ch0 over entries [0,1] -> ch 3 and 2;
     // ch1 over entries [1,2] -> ch 2 (entry 2 is empty, no bit).
-    assert_eq!(u32_at(&buf, 0x30 + 0x20), 0b10_0100);
+    assert_eq!(u32_at(&buf, 0x30 + 0x20), 0b1100);
     assert_eq!(u32_at(&buf, 0x30 + 0x150 + 0x20), 0b100);
 }
 
@@ -294,6 +302,12 @@ fn pwr_sensor_refuses_a_device_that_emits_no_i2c_object() {
     };
     assert!(run(&with_device(0x4e), 0x27).is_some());
     assert!(run(&with_device(0x44), 0x27).is_none());
+    assert!(run(&with_device(0xff), 0x27).is_none());
+    let mut rom = with_device(0x4e);
+    rom[0x302] = 33;
+    rom[0x344] = 0x4e;
+    rom[0x405] = 32;
+    assert!(run(&rom, 0x27).is_none());
 }
 
 #[test]
@@ -341,6 +355,11 @@ fn pwr_policy_refuses_populated_entries_above_its_sixteen_slots() {
     };
     assert!(run(&with_rows(16), 0x29).is_some());
     assert!(run(&with_rows(17), 0x29).is_none());
+    let mut rom = with_rows(2);
+    rom[0x41f] = 0x2a;
+    assert!(run(&rom, 0x29).is_none());
+    rom[0x40a] = 1;
+    assert!(run(&rom, 0x29).is_some());
 }
 
 #[test]

@@ -812,9 +812,12 @@ fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
                 0x01 => {
                     // I2C sensor: PMU type = the I2C device's type (0x4e INA3221).
                     let dev = usize::from(vb.b(v + 1)?);
+                    if ies < 2 || dev >= in_ || dev >= 32 {
+                        return None;
+                    }
                     let dev_ty = vb.b(i2c + ihs + dev * ies)?;
                     // The named device must emit an I2C object (`i2c_dev`) within its 32 slots.
-                    if dev >= in_ || dev >= 32 || !i2c_emits(dev_ty) {
+                    if !i2c_emits(dev_ty) {
                         return None;
                     }
                     o.u32(e, u32::from(dev_ty))?;
@@ -918,7 +921,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
             0x02 => {
                 mask |= 1 << i;
                 let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
-                if a >= 32 || b >= 32 {
+                if a >= 32 || b >= 32 || (rel_n > 0 && (a as usize >= rel_n || b as usize >= rel_n)) {
                     return None;
                 }
             }
@@ -946,7 +949,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
             match ty {
                 0 => {}
                 1 => {
-                    if ch >= 32 {
+                    if ch >= 32 || mask & (1 << ch) == 0 {
                         return None;
                     }
                     smask |= 1 << j;
@@ -1232,6 +1235,10 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     if hs < 0x1f {
         return None;
     }
+    let tgp = vb.b(t + 0x0a)?;
+    if vb.b(t)? == 0x30 && tgp != 0xff && (tgp >= 32 || mask & (1 << tgp) == 0) {
+        return None;
+    }
     let (mut m0a, mut m0a0, mut m0a1, mut m04) = (0u32, 0u32, 0u32, 0u32);
     let mut i = 0;
     while i < n {
@@ -1259,7 +1266,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
         o.u8(k, 0xff)?;
         k += 1;
     }
-    o.u8(0x12, vb.b(t + 0x0a)?)?;
+    o.u8(0x12, tgp)?;
     o.u8(0x15, vb.b(t + 9)?)?;
     o.copy(0x24, vb, t + 4, 4)?;
     o.u32(0x28, m0a)?;

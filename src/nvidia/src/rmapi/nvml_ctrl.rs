@@ -7,6 +7,7 @@
 use crate::gpu::maxwell_cstep_boost::{boost11, cstep10, gpc_row, Cstep};
 use crate::gpu::pmgr_i2c::Ina3221Reading;
 use crate::gpu::pstate40_table;
+use crate::gpu::rom_dcb::thermal_sensor_left_out;
 use crate::gpu::thermal_power::{NvTemp, ThermalPowerPolicy};
 use crate::gpu::vbios_image::{
     if_present, if_usable, ImageChain, Shape, Table, TableRule, Token, VbiosError, VbiosImage,
@@ -4741,6 +4742,16 @@ pub fn read_prom_vbios_thermal_device_into(
     }
 }
 
+const THERMAL_DEVICE_RULE: TableRule = TableRule {
+    sizes: |v| (v & 0xf0 == 0x10).then_some((4, 0)),
+    max_count: MAX_VBIOS_THERMAL_DEVICES as u8,
+};
+
+/// The row of device `index` in the thermal device table. Stock treats an entry size below 3 as 3.
+fn thermal_device_row(table: Table, index: u32) -> u32 {
+    table.at + u32::from(table.header_size) + index * u32::from(table.entry_size.max(3))
+}
+
 pub(crate) fn read_prom_vbios_thermal_device_from_image<R>(
     image: &mut VbiosImage<R>,
     out: &mut VbiosThermalDevice,
@@ -4748,37 +4759,22 @@ pub(crate) fn read_prom_vbios_thermal_device_from_image<R>(
 where
     R: FnMut(u32) -> Option<u32>,
 {
-    let rule = TableRule {
-        sizes: |v| (v & 0xf0 == 0x10).then_some((4, 0)),
-        max_count: MAX_VBIOS_THERMAL_DEVICES as u8,
-    };
-    let Some(table) = image.perf_table(0x14, &rule)? else {
+    let Some(table) = image.perf_table(0x14, &THERMAL_DEVICE_RULE)? else {
         reset_vbios_thermal_device(out);
         return Ok(true);
     };
-    let ptr = table.at;
-    // The stock thermal-device reader treats strides below three as three-byte rows.
-    let header_size = u32::from(table.header_size);
-    let raw_entry_size = u32::from(table.entry_size);
+    let raw_entry_size = table.entry_size;
     let entry_count = u32::from(table.count);
-    let entry_stride = raw_entry_size.max(3);
-    if ptr
-        .checked_add(header_size)
-        .and_then(|v| v.checked_add(entry_count.checked_mul(entry_stride)?))
-        .is_none_or(|end| end > PROM_BYTES)
-    {
+    if thermal_device_row(table, entry_count) > PROM_BYTES {
         return Err(VbiosError::Bounds);
     }
 
     reset_vbios_thermal_device(out);
     for idx in 0..entry_count {
-        let eoff = ptr
-            .checked_add(header_size)
-            .and_then(|v| v.checked_add(idx.checked_mul(entry_stride)?))
-            .ok_or(VbiosError::Bounds)?;
-        let vbios_class = image.u8(eoff)?;
+        let eoff = thermal_device_row(table, idx);
+        let [vbios_class, data] = image.bytes(eoff)?;
         let rm_class = map_vbios_thermal_device_v10_class(vbios_class);
-        if rm_class == 0 {
+        if rm_class == 0 || thermal_sensor_left_out([vbios_class, data], &mut |at| image.u8(at))? {
             continue;
         }
         // Reject classes refused with 0x40 in `_nv013051rm` / `_nv059431rm` (`0x06..0x08`, `0x0a`, `0x0f`).
@@ -4788,12 +4784,12 @@ where
                 // `GPU_SCI+0xe8` (`+0x05` in `0x20808536`). With `entry_size == 3` (Tesla P4
                 // `01 00 00`), stock `580.178.04` reports `0x01` at `+0x05` (matching GV100).
                 if raw_entry_size > 3 {
-                    image.u8(eoff + 1)? & 1
+                    data & 1
                 } else {
                     1
                 }
             }
-            0x02 | 0x09 | 0x0b..=0x0e | 0x10 | 0x12 => image.u8(eoff + 1)?,
+            0x02 | 0x09 | 0x0b..=0x0e | 0x10 | 0x12 => data,
             0x03 | 0x04 | 0x05 | 0x11 | 0x13 => 0,
             _ => return Err(VbiosError::Version),
         };
@@ -5009,6 +5005,9 @@ where
         Err(VbiosError::Absent) => None,
         Err(error) => return Err(error),
     };
+    let devices = if_usable(image.perf_table(0x14, &THERMAL_DEVICE_RULE))?
+        .flatten()
+        .filter(|table| thermal_device_row(*table, table.count.into()) <= PROM_BYTES);
     if adj_table.is_some_and(|adj| adj.count > 0 && adj.entry_size < 5) {
         return Err(VbiosError::Bounds);
     }
@@ -5025,6 +5024,12 @@ where
             continue;
         }
         let dev_idx = image.u8(ep + 1)?;
+        if let Some(table) = devices.filter(|table| dev_idx < table.count) {
+            let sensor = image.bytes(thermal_device_row(table, dev_idx.into()))?;
+            if thermal_sensor_left_out(sensor, &mut |at| image.u8(at))? {
+                continue;
+            }
+        }
         let dev_prov_idx = image.u8(ep + 2)?;
         let rel_byte = image.u8(ep + 3)?;
         let flags = image.u8(ep + 4)?;
@@ -5244,13 +5249,41 @@ pub fn thermal_channel_info_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     with_gpu_vbios_thermal_channel(gpu, |vc| {
-        thermal_channel_info_with_tables(
+        let rc = thermal_channel_info_with_tables(
             vc,
             gpu.vbios_thermal_device,
             gpu.thermal_event_regs.as_ref(),
             params,
-        )
+        );
+        if let (status::OK, Some(vc), 0x110 | 0x120) = (rc, vc, gpu.arch()[0]) {
+            put_maxwell_channel_ranges(vc, gpu.vbios_thermal_device, params);
+        }
+        rc
     })
+}
+
+/// Stock picks the range of the GPU's own sensor by chip (`_nv006048rm`, slot `0x1b8`). GM107 to GM206 have
+/// `_nv059293rm`: provider 0 covers all of FXP8.8. [`raw_provider_temp_bounds`] has the range of GP100 to GP108
+/// (`_nv059294rm`).
+fn put_maxwell_channel_ranges(
+    vc: &VbiosThermalChannel,
+    vbios_device: Option<&VbiosThermalDevice>,
+    params: &mut [u8],
+) {
+    for (ch, e) in vc.entries.iter().enumerate() {
+        if (vc.channel_mask & (1u32 << ch)) == 0
+            || e.therm_dev_prov_idx != 0
+            || !is_local_gpu_die_channel(e, vbios_device)
+        {
+            continue;
+        }
+        // Without an adjustment row the scaling is 1.0 and the offset 0.
+        let base = 0x030 + ch * 0x2c;
+        for (offset, raw) in [(0x08, -256 << 8), (0x0c, 0xfff8)] {
+            let limit = apply_channel_hw_scaling(raw, e.scaling, e.offset_hw_fxp as i16);
+            put(params, base + offset, limit as u32);
+        }
+    }
 }
 
 /// 0x2080853c `_nv058637rm` -> `_nv059424rm` -> `_nv017919rm`
@@ -9222,10 +9255,61 @@ const GP100_P0_CLOCKS: [(u32, [u32; 3], u32); 10] = [
     (3, [3; 3], 3),                                    // PCIEGENCLK
 ];
 
+/// Resolves one GP100 P0 clock row (`idx` into `GP100_P0_CLOCKS`), overlaying VBIOS P0 GPC2 max
+/// (rows 0, 1, 2, 4) and MCLK (row 3) when `clocks` is supplied (non-recorded GP100 boards such as
+/// SXM2 `10de:15f9`, #5430). When `clocks` is `None`, returns the recorded `10de:15f8` row verbatim.
+/// Rows are resolved one at a time: copying the whole table lowers to a `memcpy`, which the kernel
+/// module gate refuses.
+fn gp100_p0_row(clocks: Option<&VbiosP0Clocks>, idx: usize) -> (u32, [u32; 3], u32) {
+    let (flags, mut khz, mut nominal) = GP100_P0_CLOCKS[idx];
+    let Some(c) = clocks else {
+        return (flags, khz, nominal);
+    };
+    // Greatest of P0, boost and CUDA_MAX, as `resolve_p0_clock_khz` takes it.
+    let gpc_max_1x = c
+        .p0_gpc_max_khz
+        .max(c.boost_gpc_khz)
+        .max(c.cuda_max_gpc_khz);
+    let gpc_max_2x = gpc_max_1x.saturating_mul(2);
+    if gpc_max_2x != 0 {
+        if matches!(idx, 0 | 1 | 2 | 4) && gpc_max_2x >= khz[0] {
+            khz[1] = gpc_max_2x;
+        }
+        if gpc_max_2x != GP100_P0_CLOCKS[0].1[1] {
+            match idx {
+                0..=2 => nominal = khz[1],
+                4 => {
+                    let base_2x = c.base_gpc_khz.saturating_mul(2);
+                    nominal = if base_2x >= khz[0] && base_2x <= khz[1] {
+                        base_2x
+                    } else {
+                        khz[1]
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    if idx == 3 && c.p0_mclk_khz != 0 {
+        khz = [c.p0_mclk_khz; 3];
+        nominal = c.p0_mclk_khz;
+    }
+    (flags, khz, nominal)
+}
+
 /// `0x2080a0a7` on GP100 (14988 bytes): the header GV100's answer has too (one P-state, P0),
 /// then per domain from 0x59c (stride 0x1c) flags and min, max, nominal, each twice.
 #[inline(never)]
 pub fn perf_pstates_info_gp100(params: &mut [u8]) -> NvStatus {
+    perf_pstates_info_gp100_with_clocks(None, params)
+}
+
+/// [`perf_pstates_info_gp100`] with optional VBIOS clock overlay for non-recorded GP100 boards (#5430).
+#[inline(never)]
+pub fn perf_pstates_info_gp100_with_clocks(
+    clocks: Option<&VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 14988 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -9241,9 +9325,10 @@ pub fn perf_pstates_info_gp100(params: &mut [u8]) -> NvStatus {
         (0x598, 0xffff_0000),
     ];
     apply_words(params, &HEADER);
-    let rows = GP100_P0_CLOCKS
-        .iter()
-        .map(|&(flags, khz, _)| (flags, khz, khz));
+    let rows = (0..GP100_P0_CLOCKS.len()).map(|idx| {
+        let (flags, khz, _) = gp100_p0_row(clocks, idx);
+        (flags, khz, khz)
+    });
     put_pstate_rows(params, 0x59c, rows);
     status::OK
 }
@@ -9252,6 +9337,15 @@ pub fn perf_pstates_info_gp100(params: &mut [u8]) -> NvStatus {
 /// of each pair 0 for a fixed clock and the status maximum for a range's maximum.
 #[inline(never)]
 pub fn perf_pstates_status_gp100(params: &mut [u8]) -> NvStatus {
+    perf_pstates_status_gp100_with_clocks(None, params)
+}
+
+/// [`perf_pstates_status_gp100`] with optional VBIOS clock overlay for non-recorded GP100 boards (#5430).
+#[inline(never)]
+pub fn perf_pstates_status_gp100_with_clocks(
+    clocks: Option<&VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 19724 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -9260,7 +9354,8 @@ pub fn perf_pstates_status_gp100(params: &mut [u8]) -> NvStatus {
         params,
         &[(0x000, 0x4), (0x004, 0x8), (0x008, 0x30), (0x744, 0x303)],
     );
-    let rows = GP100_P0_CLOCKS.iter().map(|&(flags, khz, status_max)| {
+    let rows = (0..GP100_P0_CLOCKS.len()).map(|idx| {
+        let (flags, khz, status_max) = gp100_p0_row(clocks, idx);
         let second = if flags == 3 {
             [0; 3]
         } else {
@@ -9293,6 +9388,42 @@ const GP100_VPSTATES: [[[u16; 4]; 6]; 7] = {
     ]
 };
 
+/// Resolves one slot of one GP100 virtual P-state (`index` into `GP100_VPSTATES`, `slot` 0..6),
+/// overlaying VBIOS base (vpstates 0, 1), boost (vpstate 2), CUDA_MAX (vpstate 3), and MCLK (slot 3
+/// of vpstates 0, 4, 5, 6) when `clocks` is supplied (#5430). Resolved one 8-byte slot at a time,
+/// as `gp100_p0_row` does, so no whole vpstate is copied (a 48-byte copy lowers to a `memcpy` the
+/// kernel module gate refuses).
+fn gp100_vpstate_slot(clocks: Option<&VbiosP0Clocks>, index: usize, slot: usize) -> [u16; 4] {
+    let mut value = GP100_VPSTATES[index][slot];
+    let Some(c) = clocks else {
+        return value;
+    };
+    let boost_1x = if c.boost_gpc_khz != 0 {
+        c.boost_gpc_khz
+    } else {
+        c.p0_gpc_max_khz
+    };
+    let cuda_1x = if c.cuda_max_gpc_khz != 0 {
+        c.cuda_max_gpc_khz
+    } else {
+        boost_1x
+    };
+    let gpc_2x = match index {
+        0 | 1 => u16::try_from(c.base_gpc_khz / 500).unwrap_or(0),
+        2 => u16::try_from(boost_1x / 500).unwrap_or(0),
+        3 => u16::try_from(cuda_1x / 500).unwrap_or(0),
+        _ => 0,
+    };
+    if slot == 0 && gpc_2x != 0 {
+        value = [gpc_2x; 4];
+    }
+    let mclk_mhz = u16::try_from(c.p0_mclk_khz / 1000).unwrap_or(0);
+    if slot == 3 && matches!(index, 0 | 4 | 5 | 6) && mclk_mhz != 0 {
+        value = [mclk_mhz; 4];
+    }
+    value
+}
+
 fn put16(buf: &mut [u8], offset: usize, value: u16) {
     buf[offset] = value as u8;
     buf[offset + 1] = (value >> 8) as u8;
@@ -9303,6 +9434,15 @@ fn put16(buf: &mut [u8], offset: usize, value: u16) {
 /// vpstate 0x0303 and from byte 6 eight bytes per slot.
 #[inline(never)]
 pub fn perf_vpstates_info_gp100(params: &mut [u8]) -> NvStatus {
+    perf_vpstates_info_gp100_with_clocks(None, params)
+}
+
+/// [`perf_vpstates_info_gp100`] with optional VBIOS clock overlay for non-recorded GP100 boards (#5430).
+#[inline(never)]
+pub fn perf_vpstates_info_gp100_with_clocks(
+    clocks: Option<&VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 67396 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -9314,9 +9454,13 @@ pub fn perf_vpstates_info_gp100(params: &mut [u8]) -> NvStatus {
         (0x40, 0xffff_ffff), (0x44, 0xffff_ffff),
     ];
     apply_words(params, &HEADER);
-    for (index, slots) in GP100_VPSTATES.iter().enumerate() {
+    for index in 0..GP100_VPSTATES.len() {
         let entry = 0x4c + index * 0x108;
-        put_vpstate(params, entry, slots.iter().copied());
+        put_vpstate(
+            params,
+            entry,
+            (0..6).map(|slot| gp100_vpstate_slot(clocks, index, slot)),
+        );
     }
     status::OK
 }
@@ -9327,6 +9471,15 @@ pub fn perf_vpstates_info_gp100(params: &mut [u8]) -> NvStatus {
 /// both answers carry the default.
 #[inline(never)]
 pub fn perf_vpstates_control_gp100(params: &mut [u8]) -> NvStatus {
+    perf_vpstates_control_gp100_with_clocks(None, params)
+}
+
+/// [`perf_vpstates_control_gp100`] with optional VBIOS clock overlay for non-recorded GP100 boards (#5430).
+#[inline(never)]
+pub fn perf_vpstates_control_gp100_with_clocks(
+    clocks: Option<&VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 34720 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -9337,9 +9490,16 @@ pub fn perf_vpstates_control_gp100(params: &mut [u8]) -> NvStatus {
     if default_flag == 1 {
         put(params, 0x24, 1);
     }
-    for (index, slots) in GP100_VPSTATES.iter().enumerate() {
+    for index in 0..GP100_VPSTATES.len() {
         let entry = 0x28 + index * 0x88;
-        put_vpstate(params, entry, slots.iter().map(|v| [v[0], v[1]]));
+        put_vpstate(
+            params,
+            entry,
+            (0..6).map(|slot| {
+                let v = gp100_vpstate_slot(clocks, index, slot);
+                [v[0], v[1]]
+            }),
+        );
     }
     status::OK
 }
@@ -9728,11 +9888,8 @@ fn gm107_steps(
 ) -> Result<(), VbiosError> {
     let (range_count, step_count) = (table.ranges.count, table.steps.count);
     let ranges = out.ranges.get_mut(..usize::from(range_count));
-    for (range, at) in ranges
-        .ok_or(VbiosError::Bounds)?
-        .iter_mut()
-        .zip(table.ranges.entries())
-    {
+    let ranges = ranges.ok_or(VbiosError::Bounds)?;
+    for (range, at) in ranges.iter_mut().zip(table.ranges.entries()) {
         let key = image.u16(at)?;
         let [first, last] = image.bytes(at + 2)?;
         *range = match (key & 0x1f, (key >> 5 & 0x1f) as u8) {
@@ -9753,6 +9910,7 @@ fn gm107_steps(
             _ => return Err(VbiosError::Version),
         };
     }
+    sort_ranges(ranges);
     let steps = out.steps.get_mut(..usize::from(step_count));
     for (step, at) in steps
         .ok_or(VbiosError::Bounds)?
@@ -9768,6 +9926,25 @@ fn gm107_steps(
     }
     (out.range_count, out.step_count) = (range_count, step_count);
     Ok(())
+}
+
+/// The order of stock's ranges (`_nv015102rm`): by P-state, unused ones last. Stock changes places with the row that it
+/// finds and does not move the rows between, so P8, P5, P0 becomes P0, P8, P5.
+fn sort_ranges(ranges: &mut [StepRange]) {
+    // The VBIOS counts from P15, and 0 is an unused row.
+    let key = |range: &StepRange| match range.pstate {
+        0 => u8::MAX,
+        byte => 15 - (byte & 15),
+    };
+    for i in 1..ranges.len() {
+        let new = key(&ranges[i]);
+        let larger = ranges[..i]
+            .iter()
+            .rev()
+            .take_while(|&range| key(range) > new);
+        let to = i - larger.count();
+        ranges.swap(i, to);
+    }
 }
 
 /// Minimum and maximum of GPC2CLK and SYS2CLK in one P-state, twice the clocks that NVML shows.
@@ -9945,7 +10122,8 @@ fn max_clocks_gp10x(
             break;
         }
     }
-    if gp102 && (percent, sys_end) == (90, 3417) && gp102_low_sys_board(image)? {
+    if gp102 && (percent, sys_end) == (90, 3417) && bit_board_listed(image, &GP102_LOW_SYS_BOARDS)?
+    {
         (percent, sys_end) = (85, 3240);
     }
 
@@ -9984,21 +10162,16 @@ fn clock_programs(
     Ok((table.whole()?, curves))
 }
 
-/// Whether stock lowers the SYS2CLK program of this GP102 board from 3417 to 3240 MHz and its ratio
-/// from 90 to 85 percent (`_nv019999rm`, list at `0xfb8980`): project, board SKU and chip SKU in BIT
-/// `'i'`, and a VBIOS build number below the one listed. Among them is the GTX 1080 Ti.
-fn gp102_low_sys_board(
-    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
-) -> Result<bool, VbiosError> {
-    const BOARDS: [(&[u8], u32); 5] = [
-        (b"G6110000400", 0x015d_87df),
-        (b"G6110030450", 0x015d_87df),
-        (b"G6110050350", 0x015d_87df),
-        (b"G6110031450", 0x015d_adb3),
-        (b"G6110032450", 0x015d_adb3),
-    ];
-    bit_board_listed(image, &BOARDS)
-}
+/// The GP102 boards whose SYS2CLK program stock lowers from 3417 to 3240 MHz and its ratio from 90 to
+/// 85 percent (`_nv019999rm`, list at `0xfb8980`): project, board SKU and chip SKU in BIT `'i'`, and a
+/// VBIOS build number below the one listed. Among them is the GTX 1080 Ti.
+pub(crate) const GP102_LOW_SYS_BOARDS: [(&[u8], u32); 5] = [
+    (b"G6110000400", 0x015d_87df),
+    (b"G6110030450", 0x015d_87df),
+    (b"G6110050350", 0x015d_87df),
+    (b"G6110031450", 0x015d_adb3),
+    (b"G6110032450", 0x015d_adb3),
+];
 
 /// [`prom_board_listed`] over a shared image. An image without an `'i'` token is an error.
 pub(crate) fn bit_board_listed(
@@ -20937,6 +21110,18 @@ pub(crate) mod tests {
         assert_eq!(half(&gv_vp_info, 0x364 + 6), 1178);
     }
 
+    /// A DCB at 0x300 with an I2C devices table at 0x340, and one row of each type.
+    fn put_dcb_i2c_devices(rom: &mut [u8], types: [u8; 3]) {
+        rom[0x36..0x38].copy_from_slice(&[0x00, 0x03]);
+        rom[0x300..0x302].copy_from_slice(&[0x41, 35]);
+        rom[0x306..0x30a].copy_from_slice(&[0xcb, 0xbd, 0xdc, 0x4e]);
+        rom[0x312..0x314].copy_from_slice(&[0x40, 0x03]);
+        rom[0x340..0x344].copy_from_slice(&[0x40, 0x05, 0x03, 0x04]);
+        for (i, kind) in types.into_iter().enumerate() {
+            rom[0x345 + i * 4] = kind;
+        }
+    }
+
     #[test]
     fn vbios_thermal_device_table_decodes_p4_and_multi_device_and_rejects_bad() {
         // Construct a synthetic expansion-ROM image resembling Tesla P4:
@@ -21000,6 +21185,13 @@ pub(crate) mod tests {
         prom[0x3210..0x3214].copy_from_slice(&[0x03, 0x99, 0x00, 0x00]);
         prom[0x3214..0x3218].copy_from_slice(&[0x70, 0x03, 0x00, 0x00]);
         prom[0x3218..0x321c].copy_from_slice(&[0x71, 0x88, 0x00, 0x00]);
+        // Without a device in the DCB I2C devices table, stock leaves the I2C sensor out (`_nv013051rm`).
+        assert!(read_prom_vbios_thermal_device_into(
+            prom_reader(&prom),
+            &mut dev
+        ));
+        assert_eq!(dev.device_mask, 0b11_1001);
+        put_dcb_i2c_devices(&mut prom, [0xff, 0xff, 0x02]);
         assert!(read_prom_vbios_thermal_device_into(
             prom_reader(&prom),
             &mut dev
@@ -21016,6 +21208,39 @@ pub(crate) mod tests {
         assert_eq!((get(&out, 0x0bc), get(&out, 0x0c0)), (0x03, 0x000));
         assert_eq!((get(&out, 0x0f4), get(&out, 0x0f8)), (0x10, 0x300));
         assert_eq!((get(&out, 0x12c), get(&out, 0x130)), (0x11, 0x000));
+
+        // The temperature channels of a notebook GTX 1070 and 1080 VBIOS: 2 and 3 are of the I2C sensor.
+        prom[0x10e] = 0x50;
+        prom[0x248..0x24c].copy_from_slice(&0x2300u32.to_le_bytes());
+        prom[0x3300..0x3309].copy_from_slice(&[0x10, 9, 5, 4, 0, 2, 0xff, 0xff, 0xff]);
+        prom[0x3309..0x331d]
+            .copy_from_slice(&[1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 2, 0, 2, 1, 1, 2, 1, 2, 1]);
+        for (i2c_type, mask, primary) in [(0x02, 0b1111, 2), (0xff, 0b0011, 0xff)] {
+            put_dcb_i2c_devices(&mut prom, [0xff, 0xff, i2c_type]);
+            let mut channels = VbiosThermalChannel::EMPTY;
+            assert!(read_prom_vbios_thermal_channel_into(
+                prom_reader(&prom),
+                &mut channels
+            ));
+            assert_eq!(channels.channel_mask, mask);
+            assert_eq!(channels.pri_ch_idx, [0, primary, 0xff, 0xff, 0xff]);
+        }
+
+        // A device table with rows behind the end of the PROM is not used: all channels stay.
+        prom[0x214..0x218].copy_from_slice(&0xf_effau32.to_le_bytes());
+        let mut channels = VbiosThermalChannel::EMPTY;
+        {
+            let mut inside = prom_reader(&prom);
+            assert!(read_prom_vbios_thermal_channel_into(
+                |addr| match addr - 0x30_0000 {
+                    0xf_fff8 => 0x0410_0000,
+                    0xf_fffc => 0x0000_0400,
+                    _ => inside(addr),
+                },
+                &mut channels
+            ));
+        }
+        assert_eq!(channels.channel_mask, 0b1111);
 
         // Slot 0x14 == 0 => valid empty table (device_mask = 0).
         prom[0x214..0x218].copy_from_slice(&0u32.to_le_bytes());

@@ -71,6 +71,7 @@ static bool in_worker;
 #define queue_delayed_work(wq, work, delay) (queued = true)
 #define cancel_delayed_work_sync(work) (queued = false)
 #define pr_info(...) ((void)0)
+#define pr_debug(...) ((void)0)
 static char xid[256], note[256];
 #define pr_err(...) snprintf(xid, sizeof(xid), __VA_ARGS__)
 #define pr_info_ratelimited(...) snprintf(note, sizeof(note), __VA_ARGS__)
@@ -125,9 +126,10 @@ static void nv_rs_rmapi_requeue_replayable_cancelled(u32 gpu, u64 inst, u64 va)
     cancels++;
 }
 static bool nv_rs_rmapi_has_ready_cancelled(void) { assert(node_locked); return cancels != 0; }
+static u32 nv_rs_uvm_service_r620(void) { return 0; }
 static bool nv_rs_rmapi_owes_take_backfill(void) { assert(node_locked); return owed_passes != 0; }
-static u32 nv_rs_uvm_service_r620(bool held) { (void)held; return 0; }
 static void nv_rs_uvm_hmm_pass(void) {}
+static void nv_rs_uvm_hmm_deny(void) {}
 /* CODE */
 static void tick(void)
 {

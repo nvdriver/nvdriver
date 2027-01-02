@@ -118,6 +118,7 @@ struct nv_rs_kms_device {
         u32 rm_abi_flags;
     } caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
+    struct nv_rs_kms_dp_caps_log dp_caps_log[32];
     u32 dp_sink_gen[32];
     struct mutex conn_probe_lock, commit_lock, dp_aux_lock[32];
     struct nv_rs_modeset_dma_buf core_pb;
@@ -180,7 +181,9 @@ static bool mock_aux_sink_enable_lost_reply = false;
 static bool mock_aux_sink_disable_fail = false;
 static bool mock_aux_fec_ready_clear_fail = false;
 static bool mock_aux_0e_fail = false;
+static u32  mock_aux_0e_fail_n = 0;
 static bool mock_aux_ext_caps_fail = false;
+static u32  mock_aux_base_caps_fail_n = 0;
 static bool mock_flush_enter_fail = false;
 static bool mock_flush_exit_fail = false;
 static u32  mock_dp_ctrl_err = 0;
@@ -239,7 +242,9 @@ static void reset_mock(void) {
     mock_aux_sink_disable_fail = false;
     mock_aux_fec_ready_clear_fail = false;
     mock_aux_0e_fail = false;
+    mock_aux_0e_fail_n = 0;
     mock_aux_ext_caps_fail = false;
+    mock_aux_base_caps_fail_n = 0;
     mock_flush_enter_fail = false;
     mock_flush_exit_fail = false;
     mock_dp_ctrl_err = 0;
@@ -347,9 +352,17 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
                 assert(nbytes == 1U);
                 if (mock_aux_0e_fail)
                     return 0x1fU;
+                if (mock_aux_0e_fail_n > 0U) {
+                    mock_aux_0e_fail_n--;
+                    return 0x1fU;
+                }
                 p[0x14] = mock_dpcd_0e;
             } else if (addr == 0x00000U) {
                 assert(nbytes == 16U);
+                if (mock_aux_base_caps_fail_n > 0U) {
+                    mock_aux_base_caps_fail_n--;
+                    return 0x1fU;
+                }
                 memset(p + 0x14, 0, 16);
                 p[0x15] = mock_dpcd_01[0];
                 p[0x16] = mock_dpcd_01[1];
@@ -1070,8 +1083,55 @@ int c_test_main(void) {
     }
     assert(dev.dp_sink[13].state == KMS_DP_SINK_FAKE);
     assert(dpcd_caps_logs == 1U);
-    assert(log_n == 2U && log_ev[0].arg1 == 0x0eU);
+    /* Stock notifyHPD(true) runs 1 initial read + 3 faultyRetries = 4 attempts (8 log events). */
+    assert(log_n == 8U && log_ev[0].arg1 == 0x0eU);
     assert(log_ev[1].cmd == NV0073_CMD_SYSTEM_GET_CONNECT_STATE);
+    assert(log_ev[6].arg1 == 0x0eU && log_ev[7].cmd == NV0073_CMD_SYSTEM_GET_CONNECT_STATE);
+
+    /* Transient 0x0e failure for 3 attempts recovers on attempt 4 to live HBR2 x4 (not fake HBR3). */
+    reset_mock();
+    reset_dev_masks(&dev);
+    mock_dsc_supported = false;
+    mock_dpcd_01[0] = 0x14U;
+    mock_dpcd_01[1] = 0x84U;
+    mock_aux_0e_fail_n = 3U;
+    {
+        u32 gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
+
+        kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen);
+    }
+    assert(mock_aux_0e_fail_n == 0U);
+    assert(dev.dp_sink[13].state == KMS_DP_SINK_LIVE);
+    assert(dev.dp_sink[13].bw == 0x14U && dev.dp_sink[13].lanes == 4U);
+
+    /* Transient 0x0000 primary block failure for 3 attempts recovers on attempt 4 to live HBR2 x4. */
+    reset_mock();
+    reset_dev_masks(&dev);
+    mock_dsc_supported = false;
+    mock_dpcd_01[0] = 0x14U;
+    mock_dpcd_01[1] = 0x84U;
+    mock_aux_base_caps_fail_n = 3U;
+    {
+        u32 gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
+
+        kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen);
+    }
+    assert(mock_aux_base_caps_fail_n == 0U);
+    assert(dev.dp_sink[13].state == KMS_DP_SINK_LIVE);
+    assert(dev.dp_sink[13].bw == 0x14U && dev.dp_sink[13].lanes == 4U);
+
+    /* Asleep D3 sink preserves its live slot immediately after 1 failed read (no extra retries). */
+    clear_rm_log();
+    dev.dp_link_down_mask = 0x2000U;
+    mock_aux_0e_fail = true;
+    {
+        u32 gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
+
+        kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen);
+    }
+    assert(dev.dp_sink[13].state == KMS_DP_SINK_LIVE && dev.dp_sink[13].bw == 0x14U);
+    assert(log_n == 2U && log_ev[0].arg1 == 0x0eU && log_ev[1].cmd == NV0073_CMD_SYSTEM_GET_CONNECT_STATE);
+    dev.dp_link_down_mask = 0U;
     reset_mock();
     reset_dev_masks(&dev);
     mock_dsc_supported = false;
@@ -2296,8 +2356,44 @@ def extract_function(source: str, signature: str) -> str:
         if 0 <= semi < brace:
             start = semi + 1
             continue
-        end = source.index("\n}", start)
-        return source[start:end + 2]
+        depth = 0
+        i = brace
+        n = len(source)
+        in_str = None
+        in_line_comment = False
+        in_block_comment = False
+        while i < n:
+            ch = source[i]
+            nxt = source[i + 1] if i + 1 < n else ""
+            if in_line_comment:
+                if ch == "\n":
+                    in_line_comment = False
+            elif in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 1
+            elif in_str is not None:
+                if ch == "\\":
+                    i += 1
+                elif ch == in_str:
+                    in_str = None
+            else:
+                if ch == "/" and nxt == "/":
+                    in_line_comment = True
+                    i += 1
+                elif ch == "/" and nxt == "*":
+                    in_block_comment = True
+                    i += 1
+                elif ch in ('"', "'"):
+                    in_str = ch
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return source[start:i + 1]
+            i += 1
+        raise ValueError(f"unterminated body for {signature!r}")
 
 
 def kms_fail_macro(source):
@@ -2393,7 +2489,30 @@ def close_dependencies(source):
 #define udelay(us) ((void)(us))
 #define usleep_range(lo, hi) ((void)(lo), (void)(hi))
 #define pr_warn_ratelimited pr_info
-static void pr_info(const char *fmt, ...) { (void)fmt; }
+#include <stdarg.h>
+#include <stdio.h>
+static unsigned int channel_failures;
+static bool core_detach_info, win0_detach_debug;
+static void channel_log(bool info, const char *fmt, ...) {
+    if (!strstr(fmt, "teardown detach ") && !strstr(fmt, "teardown free "))
+        return;
+    char message[128];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+    if (info)
+        channel_failures++;
+    if (strstr(message, "teardown detach core class=0xc67d rc=0x65\n"))
+        core_detach_info = info;
+    if (strstr(message, "teardown detach win 0 rc=0x0\n"))
+        win0_detach_debug = !info;
+}
+#define pr_info(...) channel_log(true, __VA_ARGS__)
+#define pr_debug(...) channel_log(false, __VA_ARGS__)
+static void nv_rs_rmapi_kernel_open_lendable(u32 g, bool on) { (void)g; (void)on; }
+static u32 nv_rs_idle_get(u32 g) { (void)g; return 0; }
+static void nv_rs_idle_put_all(u32 taken) { (void)taken; }
 static bool kms_hdmi_drain_pending_disable(struct nv_rs_kms_device *d, u32 skip) { (void)d; (void)skip; return true; }
 static u32 readl(const void *p) { return *(const u32 *)p; }
 /* Kept only from the FE block, which these probes never reach without an FE mapping. */
@@ -2484,8 +2603,8 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static bool kms_train_dp2x_uhbr_gsp("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
             extract_function(source, "static void kms_dp_log_connect_state("),
-            extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static int kms_dp_sink_index("),
+            extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static void kms_dp_sink_make_fake("),
             extract_function(source, "static u32 kms_dp_sink_bump_obs_locked("),
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
@@ -3056,7 +3175,7 @@ struct nv_rs_kms_device {{
     u32 gpu_id;
     u64 dma_session_id;
     u32 h_client;
-    bool rm_open;
+    bool rm_open, rm_open_lendable;
     bool hw_channels_ready, dp_manual_enabled;
     u32 ca_boot_dpy, ca_boot_head;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class; }} caps;
@@ -3826,7 +3945,7 @@ struct nv_rs_kms_device {{
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
     u64 dma_session_id;
-    bool rm_open, hw_channels_ready, is_placeholder, removing;
+    bool rm_open, rm_open_lendable, hw_channels_ready, is_placeholder, removing;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_teardown_sleep_mask;
@@ -4019,7 +4138,7 @@ static u32 kms_rm_free_status(u32 r, u32 p, u32 o) {{
             assert(!(freed_windows & (1U << h)));
             freed_windows |= 1U << h;
         }}
-        return 0;
+        return o == NV_KMS_H_CORE_CH ? 0x65U : 0U;
     }}
     if (mock_pause_free_client != 0U && o == mock_pause_free_client) {{
         pthread_mutex_lock(&sync_m);
@@ -4077,7 +4196,7 @@ static u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu, u32 client, u32 cls, u32 he
         detached_windows |= 1U << head;
     else
         assert(cls == 0xc67dU);
-    return 0;
+    return cls == 0xc67dU ? 0x65U : 0U;
 }}
 {close_fn}
 {open_fn}
@@ -4128,7 +4247,12 @@ static void test_partial_window_open(void) {{
         assert(irq_calls == 1 + dev->num_heads);
         /* A head whose vblank IRQ cannot be armed is recorded and does not fail the open. */
         assert(!dev->heads[0].vblank_irq_armed && dev->heads[1].vblank_irq_armed);
+        channel_failures = 0;
+        core_detach_info = win0_detach_debug = false;
         kms_close_device(dev);
+        assert(core_detach_info);
+        assert(win0_detach_debug);
+        assert(channel_failures == 2); /* Failed core detach and free only. */
         assert(gpu_closes == 2 && core_frees == 1 && client_frees == 1);
         assert(freed_windows == (1U << NV_RS_KMS_MAX_HEADS) - 1);
     }}
@@ -5617,8 +5741,8 @@ int main(void) {{
             kms_fail_macro(source),
             extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             extract_function(source, "static void kms_dp_log_connect_state("),
-            extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static int kms_dp_sink_index("),
+            extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static void kms_dp_sink_make_fake("),
             extract_function(source, "static u32 kms_dp_sink_bump_obs_locked("),
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
@@ -5697,6 +5821,7 @@ struct nv_rs_kms_device {{
     int dp_unplug_seq[32];
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
+    struct nv_rs_kms_dp_caps_log dp_caps_log[32];
     struct nv_rs_kms_hdmi_sink hdmi_sink[32];
     u32 dp_sink_gen[32];
     struct mutex conn_probe_lock, dp_aux_lock[32];
@@ -8177,6 +8302,108 @@ int main(void) {{
                 check=True,
             )
             self._run_probe(probe, "kms_enable_vblank_updates_vblank_irq_armed", cwd=tmp)
+
+    def test_dp_log_caps_deduplicates_per_device_and_display(self) -> None:
+        source = MODESET_SOURCE.read_text()
+        funcs = "\n\n".join(
+            [
+                extract_function(source, "static int kms_dp_sink_index("),
+                extract_function(source, "static void kms_dp_log_caps("),
+                extract_function(source, "static bool kms_dp_sink_store_checked("),
+            ]
+        )
+        harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+struct mutex {{ bool held; }};
+static void mutex_lock(struct mutex *m) {{ assert(!m->held); m->held = true; }}
+static void mutex_unlock(struct mutex *m) {{ assert(m->held); m->held = false; }}
+#define atomic_read(p) (*(p))
+static struct mutex nv_rs_dp_sink_lock;
+
+#include "dp_sink_caps.h"
+
+struct nv_rs_kms_device {{
+    u32 dp_link_down_mask;
+    int dp_unplug_seq[32];
+    struct nv_rs_kms_dp_sink dp_sink[32];
+    struct nv_rs_kms_dp_caps_log dp_caps_log[32];
+    u32 dp_sink_gen[32];
+    struct mutex conn_probe_lock;
+}};
+
+static u32 mock_pr_info_calls = 0U;
+static void pr_info(const char *fmt, ...) {{
+    (void)fmt;
+    mock_pr_info_calls++;
+}}
+
+{funcs}
+
+int main(void) {{
+    struct nv_rs_kms_device dev0, dev1;
+    struct nv_rs_kms_dp_sink disc;
+    int idx200;
+    u32 i;
+
+    memset(&dev0, 0, sizeof(dev0));
+    memset(&dev1, 0, sizeof(dev1));
+    memset(&disc, 0, sizeof(disc));
+    idx200 = kms_dp_sink_index(0x200U);
+    assert(idx200 >= 0);
+
+    /* Alternating 3 monitors repeatedly must log once per monitor, not on every poll. */
+    for (i = 0U; i < 10U; i++) {{
+        kms_dp_log_caps(&dev0, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 4U, true);
+        kms_dp_log_caps(&dev0, 0x800U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 4U, true);
+        kms_dp_log_caps(&dev0, 0x2000U, 0x00U, false, 0x0aU, 0x84U, true, 0U, 0U, false, 0x0aU, 4U, true);
+    }}
+    assert(mock_pr_info_calls == 3U);
+
+    /* Independent GPU with the same displayId logs independently. */
+    kms_dp_log_caps(&dev1, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 4U, true);
+    assert(mock_pr_info_calls == 4U);
+    kms_dp_log_caps(&dev1, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 4U, true);
+    assert(mock_pr_info_calls == 4U);
+
+    /* Changing lanes, bw, or live state logs immediately without hash collision. */
+    kms_dp_log_caps(&dev0, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 2U, true);
+    assert(mock_pr_info_calls == 5U);
+    kms_dp_log_caps(&dev0, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 2U, false);
+    assert(mock_pr_info_calls == 6U);
+
+    /* Stale disconnect (gen != dp_sink_gen[idx]) must NOT clear dp_caps_log. */
+    dev0.dp_sink_gen[idx200] = 2U;
+    assert(kms_dp_sink_store_checked(&dev0, 0x200U, &disc, 1U, false, 0U));
+    assert(dev0.dp_caps_log[idx200].valid == 1U);
+    kms_dp_log_caps(&dev0, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 2U, false);
+    assert(mock_pr_info_calls == 6U);
+
+    /* Current disconnect (gen == dp_sink_gen[idx]) clears valid so replug logs again. */
+    assert(kms_dp_sink_store_checked(&dev0, 0x200U, &disc, 2U, false, 0U));
+    assert(dev0.dp_caps_log[idx200].valid == 0U);
+    kms_dp_log_caps(&dev0, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 2U, false);
+    assert(mock_pr_info_calls == 7U);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "dp_log_caps_probe"
+            subprocess.run(
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c",
+                 f"-I{ROOT / 'kernel-open/nvidia-modeset'}", "-", "-o", str(probe)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            self._run_probe(probe, "dp_log_caps_deduplicates_per_device_and_display", cwd=tmp)
 
 
 if __name__ == "__main__":
