@@ -1110,8 +1110,10 @@ Existing entries keep their original numbers.
   memory size. When the start fails, the open fails with `-EIO` (`rm_init_adapter failed` in `nv.c`).
 - **nvdriver:** runs devinit by default only on the GTX 1080 Ti, Tesla P40, GTX 1070, Tesla P4 and Quadro P400, and with
   `pascal_cold_post_unverified=1` on other GP102, GP104 (not GTX 1080), GP106, GP107 and GP108 cards. With
-  `gp100_cold_post=1` it runs devinit on a Tesla P100 PCIe 16 GB (`10de:15f8`) too, only from the exact power-on
-  state and once per card and module load. After the kernel called the driver's `.resume` or `.restore`, a P100
+  `gp100_cold_post=2` (auto, the default) it runs devinit on a Tesla P100 PCIe 16 GB (`10de:15f8`) too, only
+  from the exact power-on state and once per card and module load; every other GP100 board is untouched.
+  `gp100_cold_post=1` (force) runs the same check on any GP100 (only the exact power-on state, including the
+  `15f8` PCI identity, can post), and `gp100_cold_post=0` (off) never cold POSTs. After the kernel called the driver's `.resume` or `.restore`, a P100
   whose last start succeeded and that reads cold may start once more, also when it lost its power before the sleep.
   This ends when the card reads as started at that resume or before a later runtime suspend. When a start is refused,
   the open fails with `-ENODEV`. On any other card without a measured size the open fails with `-EIO`, a log line and

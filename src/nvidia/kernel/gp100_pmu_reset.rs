@@ -7,7 +7,7 @@
 //! MAILBOX0 left by its ACR unload). Linux v6.8 Nouveau `nvkm/falcon/gm200.c`,
 //! `nvkm/subdev/pmu/gm200.c`.
 //!
-//! This is the minimal helper the opt-in cold POST (`gp100_cold_post`) needs; the
+//! This is the minimal helper the cold POST (`gp100_cold_post`) needs; the
 //! full ACR/PMU bring-up stage brings the rest of the Falcon code.
 use crate::gpu::LockedGpuRegisters;
 

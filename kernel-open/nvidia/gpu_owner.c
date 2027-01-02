@@ -20,6 +20,7 @@
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
+#include <linux/ctype.h>
 #include <linux/firmware.h>
 #include <crypto/hash.h>
 #include "firmware_store.h"
@@ -340,10 +341,48 @@ static bool pascal_cold_post_unverified;
 module_param(pascal_cold_post_unverified, bool, 0400);
 MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on unverified GP102, GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1080 Ti, Tesla P40, GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
 bool nv_rs_pascal_cold_post_unverified(void) { return pascal_cold_post_unverified; }
-static bool gp100_cold_post;
-module_param(gp100_cold_post, bool, 0400);
-MODULE_PARM_DESC(gp100_cold_post, "Opt-in: POST a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load, another after a system sleep if it succeeded; default: 0)");
-bool nv_rs_gp100_cold_post(void) { return gp100_cold_post; }
+/* It was a bool, so the bare name and the letters of a bool still work (1/0 as before); the new
+ * value 2 is auto. Only 0, 1 and 2 themselves are taken, or an old setting could turn on more than
+ * it did (the sleep_save_vram rule). */
+static unsigned int gp100_cold_post = 2;
+/* Shared by the tri-state setters of gp100_cold_post and sleep_save_vram (pci_driver.c). */
+int nv_rs_parse_mode_param(const char *val, unsigned int *out)
+{
+    unsigned int mode = 1;
+
+    if (val && isdigit(*val)) {
+        mode = *val - '0';
+        if (mode > 2 || (val[1] && strcmp(val + 1, "\n")))
+            return -EINVAL;
+    } else if (val) {
+        bool on;
+        int error = kstrtobool(val, &on);
+
+        if (error)
+            return error;
+        mode = on;
+    }
+    *out = mode;
+    return 0;
+}
+static int nv_rs_gp100_cold_post_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int mode;
+    int error = nv_rs_parse_mode_param(val, &mode);
+
+    if (error)
+        return error;
+    WRITE_ONCE(*(unsigned int *)kp->arg, mode);
+    return 0;
+}
+static const struct kernel_param_ops nv_rs_gp100_cold_post_ops = {
+    .flags = KERNEL_PARAM_OPS_FL_NOARG,
+    .set = nv_rs_gp100_cold_post_set,
+    .get = param_get_uint,
+};
+module_param_cb(gp100_cold_post, &nv_rs_gp100_cold_post_ops, &gp100_cold_post, 0400);
+MODULE_PARM_DESC(gp100_cold_post, "POST a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load, another after a system sleep if it succeeded): 2 = auto (default), cold POST only an exact Tesla P100 PCIe 16 GB (10de:15f8) in its exact power-on state, every other board untouched; 1 = force the historical opt-in check on any GP100 (only the exact power-on state, incl. 15f8 PCI identity, can post); 0 = off, never cold POST (explicit opt-out); any other value is refused at load");
+unsigned int nv_rs_gp100_cold_post(void) { return READ_ONCE(gp100_cold_post); }
 static unsigned int gp100_cold_fb = 7;
 module_param(gp100_cold_fb, uint, 0400);
 MODULE_PARM_DESC(gp100_cold_fb, "Tesla P100 (10de:15f8) only, and only right after gp100_cold_post POSTed the card in this load: set the memory-controller (FBPA) words NVIDIA's driver sets at every start and this driver otherwise never does (report 36). Bit mask: 1 = 0x9a0584 &= ~0x11000000 then 0x10ecc0 = ~0 (as nouveau gp100_ram_init), 2 = 0x9a0450 &= ~6, 4 = the 0x9a0388/0x9a0474..0x9a048c block, 0x80 = read and log only. No clock or voltage register. Every FBPA copy is read first and must hold a value NVIDIA's driver was seen to read; any doubt writes nothing. Measured on two cards: without group 2 a cold-started card runs its memory at 8/9 of the speed (477 against 537 GB/s). 0 = off (default: 7, all three groups, the state NVIDIA's driver sets)");

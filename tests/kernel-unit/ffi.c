@@ -2851,9 +2851,9 @@ static bool fixture_ri_inforom;
 void fixture_ri_inforom_set(bool value) { fixture_ri_inforom = value; }
 bool nv_rs_ri_inforom(void) { return fixture_ri_inforom; }
 bool nv_rs_pascal_cold_post_unverified(void) { return false; }
-static bool fixture_gp100_cold_post;
-void fixture_gp100_cold_post_set(bool value) { fixture_gp100_cold_post = value; }
-bool nv_rs_gp100_cold_post(void) { return fixture_gp100_cold_post; }
+static _Thread_local unsigned int fixture_gp100_cold_post = 2;
+void fixture_gp100_cold_post_set(unsigned int mode) { fixture_gp100_cold_post = mode; }
+unsigned int nv_rs_gp100_cold_post(void) { return fixture_gp100_cold_post; }
 u32 nv_rs_gp100_cold_fb(void) { return 0; }
 static u32 fixture_gp100_events_mask;
 void fixture_gp100_events_set(u32 mask) { fixture_gp100_events_mask = mask; }

@@ -1,5 +1,22 @@
 """Kernel helpers shared by the pci_driver.c host tests."""
 
+from __future__ import annotations
+
+from pathlib import Path
+import re
+
+GPU_OWNER_C = Path(__file__).resolve().parents[2] / "kernel-open/nvidia/gpu_owner.c"
+
+
+def parse_mode_param_source() -> str:
+    """The production `nv_rs_parse_mode_param` definition, verbatim from `gpu_owner.c`."""
+    source = GPU_OWNER_C.read_text(encoding="utf-8")
+    match = re.search(r"^int nv_rs_parse_mode_param\([^;]*?\n\{.*?^\}\n", source, re.S | re.M)
+    if match is None:
+        raise AssertionError("nv_rs_parse_mode_param not found in gpu_owner.c")
+    return match.group(0)
+
+
 MOCK_SYSFS_H = r"""
 #ifndef _MOCK_LINUX_SYSFS_H
 #define _MOCK_LINUX_SYSFS_H

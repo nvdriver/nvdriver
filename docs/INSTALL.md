@@ -745,7 +745,7 @@ Binding the connected function to `nvidia_rs` retries the drain during PCI probe
 
 ### Starting a Tesla P100 that no firmware initialized
 
-A Tesla P100 stays uninitialized when no firmware runs its option ROM, for example in a VM without the ROM or on a host whose UEFI skips the slot. Its memory then has no size, and the kernel log says `GPU not started: its memory size cannot be measured`. Load the module with `gp100_cold_post=1`, and the first open starts the card from its own VBIOS, the way nouveau does. Only the Tesla P100 PCIe 16 GB (`10de:15f8`) is supported.
+A Tesla P100 stays uninitialized when no firmware runs its option ROM, for example in a VM without the ROM or on a host whose UEFI skips the slot. Its memory then has no size. When no cold POST runs (`gp100_cold_post=0`), the open fails and the kernel log says `GPU not started: its memory size cannot be measured`. A successful cold POST does not log this line, and a refused one fails the open with its own reason (below). By default (`gp100_cold_post=2`, auto) the first open starts such a card from its own VBIOS, the way nouveau does, but only an exact Tesla P100 PCIe 16 GB (`10de:15f8`) in its exact power-on state; pass `gp100_cold_post=0` to never cold POST, or `gp100_cold_post=1` for the historical check on any GP100 (which still only posts from that exact state).
 
 The kernel log has one `bringup note` per step. `4c47035d` is the result:
 

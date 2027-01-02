@@ -34,7 +34,7 @@ unsafe extern "C" {
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_pascal_cold_post_unverified() -> bool;
-    fn nv_rs_gp100_cold_post() -> bool;
+    fn nv_rs_gp100_cold_post() -> u32;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     #[cfg(not(nv_rs_edu_guest))]
@@ -130,8 +130,6 @@ unsafe extern "C" {
     fn fixture_mmio_get(offset: u64) -> u32;
     #[cfg(test)]
     fn fixture_mmio_halt_on_write(offset: u64, mask: u32);
-    #[cfg(test)]
-    fn fixture_gp100_cold_post_set(value: bool);
     #[cfg(test)]
     fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
     #[cfg(test)]
@@ -2886,6 +2884,8 @@ fn run_legacy_acr_hs_falcon(
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
     chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     falcon_base: u32,
+    cold_post: nv_rs_core::gpu::gp100_cold_post::ColdPostMode,
+    posted_this_load: bool,
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
 
@@ -2991,10 +2991,9 @@ fn run_legacy_acr_hs_falcon(
     // every signed firmware (`nvkm_falcon_fw_boot` -> `gm200_flcn_fw_reset`). Only here, after the
     // records have unpacked and their ranges are checked, so that a bad firmware file leaves the
     // PMU alone.
-    // SAFETY: the option is a read-only module parameter; the call has no other effect.
     #[cfg(not(nv_rs_edu_guest))]
     if chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
-        && unsafe { nv_rs_gp100_cold_post() }
+        && cold_post.resets_pmu_before_acr(posted_this_load)
     {
         crate::gp100_pmu_reset::reset_pmu(guard)?;
     }
@@ -4473,21 +4472,40 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         gp100_baseline
     };
-
-    // Opt-in cold POST of a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT
-    // on the PMU (module parameter `gp100_cold_post`, default off), before the VRAM-size
-    // read below sees a cold card's `0x100ce0` at or below 512 MiB. Off: no call, no
-    // register access, and a cold card is refused below (stock divergence SD-130).
+    // `gp100_cold_post` tri-state, read once here (0400, fixed at load on the real module;
+    // the value cannot drift mid-open): 2 auto (default), 1 force, 0 off. An out-of-range
+    // value fails closed before any GP100 cold-POST/ACR decision.
     #[cfg(not(nv_rs_edu_guest))]
-    if runtime
-        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
-        && unsafe { nv_rs_gp100_cold_post() }
+    let gp100_cold_post_mode = if profile.id == ChipId::Gp100 {
+        // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
+        nv_rs_core::gpu::gp100_cold_post::ColdPostMode::from_param(unsafe {
+            nv_rs_gp100_cold_post()
+        })
+        .ok_or(-22)?
+    } else {
+        nv_rs_core::gpu::gp100_cold_post::ColdPostMode::Off
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let gp100_cold_post_mode = nv_rs_core::gpu::gp100_cold_post::ColdPostMode::Off;
+    // Cold POST of a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT
+    // on the PMU (module parameter `gp100_cold_post`: 2 auto on exact `10de:15f8` by default,
+    // 1 force on any GP100, 0 off), before the VRAM-size read below sees a cold card's
+    // `0x100ce0` at or below 512 MiB. Auto on any other board and Off never call in: no
+    // register access, and a cold card is refused below (stock divergence SD-130). Force
+    // keeps the historical call; classify still refuses anything not exactly power-on.
+    #[cfg(not(nv_rs_edu_guest))]
+    let posted_this_load = if runtime
+        && profile.id == ChipId::Gp100
+        && gp100_cold_post_mode.admits(lease.device()?)
     {
-        if let Err(error) = crate::gp100_devinit::post_if_cold(&mut guard) {
+        crate::gp100_devinit::post_if_cold(&mut guard).inspect_err(|_| {
             restore_retained_refusal_baselines(lease, pci, &mut guard);
-            return Err(error);
-        }
-    }
+        })?
+    } else {
+        false
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let posted_this_load = false;
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
@@ -4563,7 +4581,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             unsafe {
                 let cold_post_option =
                     if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-                        nv_rs_gp100_cold_post()
+                        gp100_cold_post_mode.admits(pci_device)
                     } else {
                         nv_rs_pascal_cold_post_unverified()
                     };
@@ -4679,6 +4697,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             &pack,
                             profile.id,
                             plan.falcon_base,
+                            gp100_cold_post_mode,
+                            posted_this_load,
                         );
                         if let Ok(mb0) = result {
                             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
@@ -7831,7 +7851,7 @@ mod pm_verify_tests {
         fixture_gpu_owner_unlock,
         run_first_open_stages, verify_boot0_alive, StageOwner, FIRST_OPEN_INIT_LOAD,
         PRE_INIT_CONTINUED, PRE_INIT_DEVINIT_ENTERED,
-        fixture_gp100_cold_post_set, fixture_mmio_halt_on_write,
+        fixture_mmio_halt_on_write,
         run_legacy_acr_hs_falcon,
     };
     use crate::gpu::{self, DevinitProgress, ProbeInfo};
@@ -8164,13 +8184,52 @@ mod pm_verify_tests {
 
     const PCIE_16GB: u16 = 0x15f8;
 
+    #[test]
+    fn gp100_cold_post_startup_checks_only_admitted_boards() {
+        unsafe extern "C" {
+            fn fixture_gp100_cold_post_set(mode: u32);
+        }
+
+        // A clear POST bit with a measured size is mixed state. Cold POST refuses it
+        // with -ENODEV before the ordinary startup check can return -EIO.
+        let start = |device| {
+            with_gp100(device, |gpu| {
+                // SAFETY: this fixture owns the MMIO map for this start.
+                unsafe { fixture_mmio_set(0x2240c, 0) };
+                start_inner(gpu)
+            })
+        };
+        assert_eq!(start(PCIE_16GB), (Err(-19), 0));
+        assert_eq!(start(0x15f9), (Err(-5), 0));
+
+        for (mode, device, error) in [
+            (1, 0x15f9, -19),
+            (0, PCIE_16GB, -5),
+            (3, PCIE_16GB, -22),
+        ] {
+            // SAFETY: the setter changes only this thread's fixture parameter.
+            unsafe { fixture_gp100_cold_post_set(mode) };
+            let result = start(device);
+            // SAFETY: restore the thread's default before checking the result.
+            unsafe { fixture_gp100_cold_post_set(2) };
+            assert_eq!(result, (Err(error), 0));
+        }
+    }
+
     /// With `gp100_signed_gr=1` a missing file ends the start before its first register write; only
     /// `boot_maxwell_pascal_pre_gsp` has written the flush page by then, and it takes that back. On
     /// another board, and with every file there, the start is the one of the parameter's value 0.
     #[test]
     fn a_missing_file_of_the_signed_start_ends_it_before_the_card_is_set_up() {
         use crate::gp100_signed_gr::tests::Files;
+        unsafe extern "C" {
+            fn fixture_gp100_cold_post_set(mode: u32);
+        }
         const SXM2: u16 = 0x15f9;
+        // This test covers the start of the parameter's value 0, where the fixture's
+        // default auto mode would cold-POST-classify the fixture's 15f8 board first.
+        // SAFETY: the setter changes only this thread's fixture parameter.
+        unsafe { fixture_gp100_cold_post_set(0) };
         let without = start_gp100(PCIE_16GB);
         assert_ne!(without.1, 0);
 
@@ -8537,41 +8596,54 @@ mod pm_verify_tests {
     const PMC: u64 = 0x200;
 
     /// Runs the ACR image of `chip` on the PMU, which the fixture halts at its start.
-    fn run_acr_on_pmu(chip: ChipId, cold_post: bool, pmc: u32) -> Result<u32, i32> {
-        run_acr_pack_on_pmu(chip, cold_post, pmc, &acr_pack(chip, [4, 4, 4]))
+    fn run_acr_on_pmu(
+        chip: ChipId,
+        cold_post: nv_rs_core::gpu::gp100_cold_post::ColdPostMode,
+        posted_this_load: bool,
+        pmc: u32,
+    ) -> Result<u32, i32> {
+        run_acr_pack_on_pmu(
+            chip,
+            cold_post,
+            posted_this_load,
+            pmc,
+            &acr_pack(chip, [4, 4, 4]),
+        )
     }
 
     fn run_acr_pack_on_pmu(
         chip: ChipId,
-        cold_post: bool,
+        cold_post: nv_rs_core::gpu::gp100_cold_post::ColdPostMode,
+        posted_this_load: bool,
         pmc: u32,
         bytes: &[u8],
     ) -> Result<u32, i32> {
         let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1300_0000);
-        // SAFETY: configure only this fixture's isolated MMIO map and module option.
+        // SAFETY: configure only this fixture's isolated MMIO map.
         unsafe {
             fixture_mmio_set(PMC, pmc);
             fixture_mmio_halt_on_write(PMU + 0x100, 0x10);
-            fixture_gp100_cold_post_set(cold_post);
         }
         let pack = nv_rs_core::gpu::firmware_pack::Pack::parse(bytes).unwrap();
         let lease = fixture.lease();
         // SAFETY: the fixture holds a live GPU lease and serializes register access.
         let mut guard = unsafe { lease.lock_register_io().unwrap() };
-        let result = run_legacy_acr_hs_falcon(&mut guard, &pack, chip, PMU as u32);
-        // SAFETY: back to the default of the module option.
-        unsafe { fixture_gp100_cold_post_set(false) };
-        result
+        run_legacy_acr_hs_falcon(&mut guard, &pack, chip, PMU as u32, cold_post, posted_this_load)
     }
 
     /// PMU + 0x084 takes the chip id at the end of the PMU reset, and only there.
     #[test]
-    fn a_cold_started_gp100_resets_the_pmu_before_the_acr_upload() {
+    fn acr_upload_resets_the_pmu_by_mode_and_post_history() {
+        use nv_rs_core::gpu::gp100_cold_post::ColdPostMode;
         let reset_seen = || {
             // SAFETY: this reads the isolated MMIO map, which stays readable after the run.
             unsafe { fixture_mmio_get(PMU + 0x084) == 0x1300_00a1 }
         };
-        assert_eq!(run_acr_on_pmu(ChipId::Gp100, true, 0x4000_2020), Ok(0));
+        // Force (1) keeps the historical unconditional reset.
+        assert_eq!(
+            run_acr_on_pmu(ChipId::Gp100, ColdPostMode::Force, false, 0x4000_2020),
+            Ok(0)
+        );
         assert!(reset_seen());
         // SAFETY: as above. The PMU is enabled again, and the image was uploaded and started.
         unsafe {
@@ -8579,10 +8651,22 @@ mod pm_verify_tests {
             assert_eq!(fixture_mmio_get(PMU + 0x184), 0x1111_1111);
             assert_eq!(fixture_mmio_get(PMU + 0x100), 0x12);
         }
-        // Without the option, and on a GM200, nothing changes.
-        assert_eq!(run_acr_on_pmu(ChipId::Gp100, false, 0x4000_2020), Ok(0));
-        assert!(!reset_seen());
-        assert_eq!(run_acr_on_pmu(ChipId::Gm200, true, 0x4000_2020), Ok(0));
+        for (mode, posted_this_load, resets) in [
+            (ColdPostMode::Auto, true, true),
+            (ColdPostMode::Auto, false, false),
+            (ColdPostMode::Off, true, false),
+        ] {
+            assert_eq!(
+                run_acr_on_pmu(ChipId::Gp100, mode, posted_this_load, 0x4000_2020),
+                Ok(0)
+            );
+            assert_eq!(reset_seen(), resets, "{mode:?} {posted_this_load}");
+        }
+        // A GM200 never resets.
+        assert_eq!(
+            run_acr_on_pmu(ChipId::Gm200, ColdPostMode::Force, true, 0x4000_2020),
+            Ok(0)
+        );
         assert!(!reset_seen());
     }
 
@@ -8592,7 +8676,13 @@ mod pm_verify_tests {
     fn an_acr_header_beyond_its_image_leaves_the_pmu_alone() {
         for sizes in [[12, 4, 4], [4, 4, 8], [4, 12, 0], [4, 7, 1], [4, 5, 3]] {
             let pack = acr_pack(ChipId::Gp100, sizes);
-            let result = run_acr_pack_on_pmu(ChipId::Gp100, true, 0x4000_2020, &pack);
+            let result = run_acr_pack_on_pmu(
+                ChipId::Gp100,
+                nv_rs_core::gpu::gp100_cold_post::ColdPostMode::Force,
+                true,
+                0x4000_2020,
+                &pack,
+            );
             assert_eq!(result, Err(-22), "{sizes:?}");
             for register in [0x084, 0x180, 0x184, 0x1c0, 0x1c4, 0x100, 0x104] {
                 // SAFETY: this reads the isolated MMIO map.
@@ -8603,7 +8693,15 @@ mod pm_verify_tests {
 
     #[test]
     fn a_failed_pmu_reset_keeps_the_acr_image_off_the_pmu() {
-        assert_eq!(run_acr_on_pmu(ChipId::Gp100, true, 0xbadf_1100), Err(-5));
+        assert_eq!(
+            run_acr_on_pmu(
+                ChipId::Gp100,
+                nv_rs_core::gpu::gp100_cold_post::ColdPostMode::Force,
+                true,
+                0xbadf_1100
+            ),
+            Err(-5)
+        );
         for register in [0x180, 0x184, 0x1c0, 0x1c4, 0x100, 0x104] {
             // SAFETY: this reads the isolated MMIO map.
             assert_eq!(unsafe { fixture_mmio_get(PMU + register) }, 0, "{register:#x}");

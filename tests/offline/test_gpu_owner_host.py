@@ -125,6 +125,14 @@ int kstrtouint(const char *s, unsigned int base, unsigned int *res);
 #endif
 """
 
+MOCK_CTYPE_H = """\
+#ifndef _MOCK_LINUX_CTYPE_H
+#define _MOCK_LINUX_CTYPE_H
+/* a macro: a function of this name shadows the compiler's own */
+#define isdigit(c) ((unsigned int)((c) - '0') < 10u)
+#endif
+"""
+
 MOCK_ATOMIC_H = """\
 #ifndef _MOCK_LINUX_ATOMIC_H
 #define _MOCK_LINUX_ATOMIC_H
@@ -424,9 +432,37 @@ MOCK_MODULEPARAM_H = """\
 
 struct kernel_param;
 struct kernel_param_ops {
+    unsigned int flags;
     int (*set)(const char *val, const struct kernel_param *kp);
     int (*get)(char *buffer, const struct kernel_param *kp);
 };
+#define KERNEL_PARAM_OPS_FL_NOARG 1u
+/* lib/kstrtox.c: the first letter decides, and the second one after an 'o' */
+static inline int kstrtobool(const char *s, bool *res)
+{
+    if (!s)
+        return -EINVAL;
+    switch (s[0]) {
+    case 'y': case 'Y': case 't': case 'T': case '1':
+        *res = true;
+        return 0;
+    case 'n': case 'N': case 'f': case 'F': case '0':
+        *res = false;
+        return 0;
+    case 'o': case 'O':
+        if (s[1] == 'n' || s[1] == 'N') {
+            *res = true;
+            return 0;
+        }
+        if (s[1] == 'f' || s[1] == 'F') {
+            *res = false;
+            return 0;
+        }
+        return -EINVAL;
+    default:
+        return -EINVAL;
+    }
+}
 struct kparam_string {
     unsigned int maxlen;
     char *string;
@@ -2216,6 +2252,7 @@ class GpuOwnerHostTests(unittest.TestCase):
 
             linux_headers = {
                 "types.h": MOCK_TYPES_H,
+                "ctype.h": MOCK_CTYPE_H,
                 "atomic.h": MOCK_ATOMIC_H,
                 "mutex.h": MOCK_MUTEX_H,
                 "spinlock.h": MOCK_SPINLOCK_H,

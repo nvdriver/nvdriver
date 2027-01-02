@@ -9,7 +9,11 @@ import unittest
 _VM_TESTS = str(Path(__file__).resolve().parents[1] / "vm")
 if _VM_TESTS not in sys.path:
     sys.path.insert(0, _VM_TESTS)
+_OFFLINE_TESTS = str(Path(__file__).resolve().parent)
+if _OFFLINE_TESTS not in sys.path:
+    sys.path.insert(0, _OFFLINE_TESTS)
 from cc_helper import cc_cmd, run_probe  # noqa: E402
+from pci_driver_param_mocks import parse_mode_param_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PRELUDE = r"""
@@ -484,7 +488,9 @@ class S2idleKeepGpu(unittest.TestCase):
             self.assertRegex(table, rf"\.{phase}\s*= nv_rs_pmops_{phase},")
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory, "test")
-            Path(directory, "test.c").write_text(PRELUDE + passes + "\n".join(functions) + MAIN)
+            Path(directory, "test.c").write_text(
+                PRELUDE + parse_mode_param_source() + "\n" + passes + "\n".join(functions) + MAIN
+            )
             subprocess.run(
                 [*cc_cmd(), "-std=c2x", "-Wall", "-Wextra", "-Werror",
                  f"{directory}/test.c", "-o", program], check=True)

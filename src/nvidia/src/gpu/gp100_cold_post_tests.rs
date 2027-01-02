@@ -812,6 +812,57 @@ fn a_refused_open_says_whether_the_power_must_be_cut() {
 }
 
 #[test]
+fn cold_post_mode_from_param_is_tri_state_and_fail_closed() {
+    assert_eq!(ColdPostMode::from_param(0), Some(ColdPostMode::Off));
+    assert_eq!(ColdPostMode::from_param(1), Some(ColdPostMode::Force));
+    assert_eq!(ColdPostMode::from_param(2), Some(ColdPostMode::Auto));
+    for value in [3u32, 4, u32::MAX] {
+        assert_eq!(ColdPostMode::from_param(value), None, "{value:#x}");
+    }
+}
+
+#[test]
+fn cold_post_mode_auto_admits_only_exact_p100_pcie_16gb() {
+    assert!(!ColdPostMode::Off.admits(0x15f8));
+    assert!(ColdPostMode::Force.admits(0x15f8));
+    assert!(ColdPostMode::Force.admits(0x15f7));
+    assert!(ColdPostMode::Force.admits(0x15f9));
+    assert!(ColdPostMode::Auto.admits(0x15f8));
+    for device in [0x15f7u16, 0x15f9, 0x1b06, 0x1db5, 0] {
+        assert!(!ColdPostMode::Auto.admits(device), "{device:#x}");
+    }
+}
+
+#[test]
+fn cold_post_mode_acr_pmu_reset_follows_post_history() {
+    for posted in [false, true] {
+        assert!(!ColdPostMode::Off.resets_pmu_before_acr(posted));
+        assert!(ColdPostMode::Force.resets_pmu_before_acr(posted));
+        assert_eq!(ColdPostMode::Auto.resets_pmu_before_acr(posted), posted);
+    }
+}
+
+#[test]
+fn a_posted_open_that_failed_before_the_acr_upload_resets_on_retry_only() {
+    let mut m = Model::cold();
+    let mut latch = FakeLatch::default();
+    assert!(matches!(
+        run(&mut m, &mut latch),
+        Ok(Outcome::Posted { .. })
+    ));
+    m.writes.clear();
+    assert_eq!(run(&mut m, &mut latch), Ok(Outcome::Warm));
+    assert!(m.writes.is_empty());
+    assert_eq!(latch.attempted(), Some(true));
+    assert!(ColdPostMode::Auto.resets_pmu_before_acr(latch.attempted() == Some(true)));
+
+    let mut reloaded = FakeLatch::default();
+    assert_eq!(run(&mut m, &mut reloaded), Ok(Outcome::Warm));
+    assert_eq!(reloaded.attempted(), None);
+    assert!(!ColdPostMode::Auto.resets_pmu_before_acr(reloaded.attempted() == Some(true)));
+}
+
+#[test]
 fn allowlists_exclude_the_fbpa_broadcast_window() {
     for register in [0x009a_0000, 0x009a_02f0, 0x009a_065c, 0x009a_0ffc] {
         assert!(!read_allowed(register));

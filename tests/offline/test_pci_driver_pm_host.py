@@ -43,6 +43,7 @@ from pci_driver_param_mocks import (
     MOCK_KERNEL_H,
     MOCK_PARAM_CB,
     MOCK_SYSFS_H,
+    parse_mode_param_source,
 )
 
 MOCK_TYPES_H = """\
@@ -460,6 +461,7 @@ HARNESS_C = r"""
 #include <stdio.h>
 #include <string.h>
 
+#include <linux/ctype.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -2156,7 +2158,7 @@ class PciDriverPmHostTests(unittest.TestCase):
             (root / "inc" / "binding_status.h").write_text(MOCK_BINDING_STATUS_H, encoding="utf-8")
 
             harness = root / "harness.c"
-            harness.write_text(HARNESS_C, encoding="utf-8")
+            harness.write_text(HARNESS_C + "\n" + parse_mode_param_source(), encoding="utf-8")
             binary = root / "pci_driver_pm_test"
 
             compile_res = subprocess.run(

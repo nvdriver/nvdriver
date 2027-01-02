@@ -102,6 +102,53 @@ pub mod reason {
 
 pub const BOOT0: u32 = 0x0000_0000;
 pub const GP100_BOOT0: u32 = 0x1300_00a1;
+
+/// Tesla P100 PCIe 16 GB PCI device id (`10de:15f8`); the only board the auto mode admits.
+pub const P100_DEVICE_ID: u16 = 0x15f8;
+
+/// Module parameter `gp100_cold_post`: `2` auto (default), `1` force, `0` off. Any other
+/// value is refused at module load / start (fail closed), never treated as on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColdPostMode {
+    /// `gp100_cold_post=0`: never cold POST; a cold card is refused by the VRAM-size gate below.
+    Off,
+    /// `gp100_cold_post=1` (historical opt-in): run the unchanged classify path on any GP100.
+    /// Only the exact power-on state (incl. PCI identity `10de:15f8`) can post; warm is a no-op;
+    /// anything else is refused exactly as before this parameter had three values.
+    Force,
+    /// `gp100_cold_post=2` (default, unset): board-scoped default-on. Call the classify path
+    /// only on exact `10de:15f8`; every other GP100 board skips cold POST entirely (no reads),
+    /// so its start is byte-for-byte the `Off` path. Timing/identity failures still fail closed
+    /// inside classify: a `15f8` card that is not exactly power-on is refused, never posted.
+    Auto,
+}
+
+impl ColdPostMode {
+    pub const fn from_param(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Off),
+            1 => Some(Self::Force),
+            2 => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    /// True when this open should enter the cold-POST path at all. `Off` never; `Force`
+    /// always (historical gate); `Auto` only for the exact `10de:15f8` board.
+    pub const fn admits(self, pci_device: u16) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Force => true,
+            Self::Auto => pci_device == P100_DEVICE_ID,
+        }
+    }
+
+    /// Auto resets only after a successful cold POST in this module load.
+    pub const fn resets_pmu_before_acr(self, posted_this_load: bool) -> bool {
+        matches!(self, Self::Force) || (matches!(self, Self::Auto) && posted_this_load)
+    }
+}
+
 /// PCI config dword 0 through the BAR0 config mirror (Nouveau `subdev/pci/gp100.c`
 /// `.cfg.addr = 0x088000`): device `0x15f8`, vendor `0x10de`.
 pub const PCI_ID: u32 = 0x0008_8000;
