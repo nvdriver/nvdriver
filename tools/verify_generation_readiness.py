@@ -179,22 +179,31 @@ fn main() {
     assert!(BoundPlan::new(&m, scope, ORDER, ORDER, Policy::PhysicallyQualified, &providers).is_err());
 
     let mut baseline_cases = 0;
-    // Reviewed local dispatch routes and AD102 table size, independent of
-    // both the candidate's admission list and its generated class databases.
-    const ADA: &[u32] = &[0x192, 0x193, 0x194, 0x196, 0x197];
-    const BASELINE: &[(&str, &[u32], usize)] = &[
-        ("615.71.09", ADA, 132),
-        ("620.73.04", ADA, 132),
-        ("620.85.02", ADA, 132),
-        ("621.73.03", ADA, 132),
+    // Reviewed local dispatch routes and class counts, independent of both
+    // the candidate's admission list and its generated class databases.
+    // Ada and five Turing chips; the 620 releases also have Blackwell.
+    const R615: &[(u32, usize)] = &[
+        (0x192, 132), (0x193, 132), (0x194, 132), (0x196, 132), (0x197, 132),
+        (0x162, 109), (0x164, 110), (0x166, 111), (0x167, 109), (0x168, 109),
+    ];
+    const R620: &[(u32, usize)] = &[
+        (0x192, 132), (0x193, 132), (0x194, 132), (0x196, 132), (0x197, 132),
+        (0x1b2, 170), (0x1b3, 165), (0x1b5, 161), (0x1b6, 161), (0x1b7, 160),
+        (0x162, 109), (0x164, 110), (0x166, 111), (0x167, 109), (0x168, 109),
+    ];
+    const BASELINE: &[(&str, &[(u32, usize)])] = &[
+        ("615.71.09", R615),
+        ("620.73.04", R620),
+        ("620.85.02", R620),
+        ("621.73.03", R615),
     ];
     assert_eq!(PROFILES.len(), BASELINE.len());
-    for &(version, chips, rows) in BASELINE {
+    for &(version, routes) in BASELINE {
         let p = PROFILES.iter().find(|p| p.version == version).expect(version);
         for a in 0..64u32 {
             for i in 0..16u32 {
                 let chip = (a << 4) | i;
-                let expected = chips.contains(&chip).then_some(rows);
+                let expected = routes.iter().find(|r| r.0 == chip).map(|r| r.1);
                 let actual = local_class_db(p, a << 4, i).map(|db| db.len());
                 assert_eq!(actual, expected, "{version} BOOT42 {chip:#x}");
                 baseline_cases += 1;

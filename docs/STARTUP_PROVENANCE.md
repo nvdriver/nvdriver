@@ -10,9 +10,10 @@ Version 5 of the existing split-RM loader associates observations with a module-
 attempt ID and the existing suspend/DMA generation. After a main GSP-RM
 container or the GMC auxiliary ucodes container has staged successfully,
 and before its original firmware handle is released, the kernel hashes the
-loader-owned container using the Linux crypto API. Missing crypto support,
-allocation failure or hash failure emits a digest_error record; it does not
-change the loader result. The observed SHA-256 identifies the original
+loader-owned container using the driver's own SHA-256, which needs no kernel
+crypto support. A digest that cannot be computed (for the compiled catalog, a
+failed allocation) emits a digest_error record; it does not change the loader
+result. The observed SHA-256 identifies the original
 container bytes, not transformed DMA data or all firmware inputs. This is
 not an attestation of signature validation or successful firmware execution.
 
@@ -51,7 +52,7 @@ The attempt begins before the existing initialization step. The capture records
 the already-prepared bootloader input (bundled image or external container),
 external booter inputs before handle release, and the final bundled load/unload
 pair after release fallback is settled. On non-FMC paths it also hashes the
-existing VBIOS copy (including its normalized padding), not a new ROM read.
+existing VBIOS copy (the image chain read from the PROM, without padding), not a new ROM read.
 An explicit required-role mask records the existing FMC/non-FMC path selection.
 From V4 the parser checks this mask against the recorded chip family.
 The parser requires role 0 (bootloader) for FMC and all four roles (bootloader,
@@ -64,7 +65,7 @@ DMA images, all FWSEC inputs, or an authenticated ABI/board-limit scope.
 
 The selected RM API method tables (including extra methods), class ancestry,
 and resource descriptors are streamed in an explicitly framed, fixed-width
-little-endian format into the Linux SHA-256 API. No pointers, Rust padding,
+little-endian format into the driver's own SHA-256. No pointers, Rust padding,
 or temporary full-catalog allocation enter the digest. This is a fingerprint
 of the compiled catalog, not all RPC, UVM, firmware wire layouts or behavior.
 
