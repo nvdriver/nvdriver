@@ -939,7 +939,7 @@ Existing entries keep their original numbers.
 - **nvdriver:** the opt-in provider (`gv100_cg=1`, #1803) reads each register's original value once before writing it, records the pair, and the teardown attempts to restore every baseline in reverse order (`SavingIo`, `restore_saved_baselines`): a register-lock failure skips the restoration, and write or read-back failures are reported under `NOTE_RESTORE` instead of failing the teardown (`restore_gv100_cg`). The write sequence is the exact oracle for the traced segment's first eleven writes; the twelfth trace write, the `0x1140` rewrite with the same value, is not part of the provider's oracle or its test (`gv100_objbus_load_tests.rs`).
 - **Why:** a diagnostic provider that changes hardware must be able to put it back; the save mechanism is the `gm107_cg` wrapper's (#2999).
 - **Stock's likely reason:** guess: the tables are load-once configuration for the bus unit's clock gating, never expected to be undone, and the registers need no read-back.
-- **Suspect it when:** a trace comparison shows nvdriver's OBJBUS load issuing baseline reads of `0x1c00`/`0x1c04` that stock does not, or a teardown/suspend cycle where nvdriver rewrites the table registers (what stock leaves there is unverified: no teardown trace or unload-body analysis exists, see SD-5201d).
+- **Suspect it when:** a trace comparison shows nvdriver's OBJBUS load issuing a baseline read before each of the eleven registers it writes (`0x1140`, `0x1c00`, `0x1c04` and `0x1900`..`0x191c`) that stock does not, or a teardown/suspend cycle where nvdriver rewrites those registers (what stock leaves there is unverified: no teardown trace or unload-body analysis exists, see SD-5201d).
 - **Code:** `src/nvidia/kernel/gv100_objbus_load.rs` (`SavingIo::write32`, comments `stock divergence SD-5201`).
 - **Status:** open.
 
@@ -969,7 +969,7 @@ Existing entries keep their original numbers.
 - **nvdriver:** the teardown attempts to restore every saved baseline in reverse order (`restore_saved_baselines`); the attempt can fail — a register-lock failure skips the restoration, and write or read-back failures set `NOTE_RESTORE` instead of failing the teardown (`restore_gv100_cg`). Stock's PreUnload/Unload bodies are not modeled.
 - **Why:** the opt-in provider promises to leave the bus unit as it found it; stock offers no such promise for these tables.
 - **Stock's likely reason:** guess: the tables are load-once configuration and unload does not undo them.
-- **Suspect it when:** comparing a driver-unload or suspend cycle, nvdriver's teardown writes `0x1c00`/`0x1c04` back to their baselines. Whether stock's OBJBUS PreUnload/Unload also rewrites them is unverified (its bodies are not analyzed and no teardown trace exists), so a difference here is not yet known to be a divergence.
+- **Suspect it when:** comparing a driver-unload or suspend cycle, nvdriver's teardown writes all eleven saved registers (`0x1140`, `0x1c00`, `0x1c04` and `0x1900`..`0x191c`) back to their baselines. Whether stock's OBJBUS PreUnload/Unload also rewrites them is unverified (its bodies are not analyzed and no teardown trace exists), so a difference here is not yet known to be a divergence.
 - **Code:** `src/nvidia/kernel/adapter_start.rs` (teardown comment `stock divergence SD-5201d`), `src/nvidia/kernel/gv100_objbus_load.rs` (`restore_saved_baselines`).
 - **Status:** open.
 
