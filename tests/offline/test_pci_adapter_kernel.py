@@ -995,8 +995,13 @@ struct pci_dev *pci_get_domain_bus_and_slot(int domain, unsigned int bus, unsign
     if (!M.lookup_dev) return NULL;
     return pci_dev_get(M.lookup_dev);
 }
-/* No HDA sibling here: pci-fixtures.c covers the audio runtime PM. */
-struct pci_dev *pci_get_slot(struct pci_bus *bus, unsigned int devfn) { (void)bus; (void)devfn; return NULL; }
+static struct pci_dev *audio_sibling;
+struct pci_dev *pci_get_slot(struct pci_bus *bus, unsigned int devfn) {
+    (void)bus;
+    if (audio_sibling && devfn == PCI_DEVFN(0, 1))
+        return pci_dev_get(audio_sibling);
+    return NULL;
+}
 int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda, struct device **devs, unsigned int max_devs) {
     (void)hda; (void)devs; (void)max_devs;
     return 0;
@@ -1715,8 +1720,27 @@ static void test_retention_and_aer_recovery_hooks(void)
     assert(M.bus_notifiers_registered == 0);
 }
 
+static void test_default_module_audio_wake(void)
+{
+    struct pci_dev pdev, hda = {0};
+    struct pci_bus bus;
+    struct nv_rs_pci *p = NULL;
+
+    reset_mock();
+    init_pdev(&pdev, &bus, false);
+    assert(nv_rs_pci_open(&pdev, &p) == 0);
+    hda.class = PCI_CLASS_MULTIMEDIA_HD_AUDIO << 8;
+    audio_sibling = &hda;
+    assert(nv_rs_pci_audio_dynamic_power(p, false) == -EOPNOTSUPP);
+    assert(hda.refcount == 0);
+    audio_sibling = NULL;
+    assert(nv_rs_pci_audio_dynamic_power(p, true) == 0);
+    nv_rs_pci_put(p);
+}
+
 int main(void)
 {
+    test_default_module_audio_wake();
     test_bar_index_open_and_ro();
     assert(mock_active_mutex_locks == 0);
     test_pm_holds_and_runtime_err_recovery();
@@ -1794,6 +1818,7 @@ class PciAdapterKernelHostTests(unittest.TestCase):
                     "-Wno-sign-compare",
                     "-Wno-unused-parameter",
                     "-DCONFIG_PM=1",
+                    "-DKBUILD_MODNAME=nvidia_rs",
                     f"-I{root / 'inc'}",
                     f"-I{NVIDIA_INC}",
                     f"-I{COMMON_INC}",

@@ -1495,7 +1495,7 @@ int nv_rs_pci_audio_dynamic_power(struct nv_rs_pci *p, bool enter)
             pci_dev_put(hda);
             goto count_wake;
         }
-/* stock divergence SD-5247: a default module build only counts the wakes. */
+/* stock divergence SD-5247: default modules lack GPL-only HDA runtime PM. */
 #if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME)
 #if defined(CONFIG_PM_SLEEP) || defined(NV_RS_PCI_HOST_FIXTURE)
         if (hda->dev.power.is_suspended) {
@@ -1525,6 +1525,8 @@ int nv_rs_pci_audio_dynamic_power(struct nv_rs_pci *p, bool enter)
         rc = 0;
 #else
         pci_dev_put(hda);
+        rc = -EOPNOTSUPP;
+        goto out;
 #endif
 count_wake:
         if (rc == 0)
