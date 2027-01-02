@@ -758,15 +758,18 @@ pub const TESLA_P40_PCI_DEVICE: u16 = 0x1b38;
 
 /// Boards that are refused without a measured size in the diagnostic mode (`runtime_engines=0`)
 /// too. The runtime refuses every legacy board without one ([`legacy_runtime_capacity`]).
+///
+/// Every GP102 board is gated: GP102 framebuffers span 10 GiB (P102-100) and 11 GiB (GTX 1080 Ti)
+/// to 24 GiB (Tesla P40), so none matches the 16 GiB window fallback. The gate used to name only
+/// the Tesla P40.
 pub const fn legacy_requires_physical_probe(
     chip: crate::gpu::legacy_hal::chip::ChipId,
     pci_device: u16,
 ) -> bool {
     use crate::gpu::legacy_hal::chip::ChipId;
     chip.is_kepler()
-        || matches!(chip, ChipId::Gp100)
+        || matches!(chip, ChipId::Gp100 | ChipId::Gp102)
         || (matches!(chip, ChipId::Gm204) && pci_device == TESLA_M60_PCI_DEVICE)
-        || (matches!(chip, ChipId::Gp102) && pci_device == TESLA_P40_PCI_DEVICE)
 }
 
 /// The framebuffer size a legacy board starts with, or `-EIO` when no usable size was measured.
@@ -811,7 +814,7 @@ pub const fn no_vram_size_log(
         None => false,
     };
     if opt_in_would_admit && !cold_post_option {
-        b"GPU not started: its memory size cannot be measured; if the system firmware did not initialize this card, see pascal_cold_post_unverified in docs/MODULE_PARAMETERS.md\0"
+        b"GPU not started: its memory size cannot be measured; if the system firmware did not initialize this card, Pascal cold POST requires runtime_engines=1; see pascal_cold_post_unverified in docs/MODULE_PARAMETERS.md\0"
     } else if matches!(chip, ChipId::Gp100)
         && !cold_post_option
         && pci_device == (crate::gpu::gp100_cold_post::P100_PCI_ID >> 16) as u16
@@ -872,15 +875,44 @@ fn the_diagnostic_mode_goes_on_without_a_size_except_on_the_gated_boards() {
     let (m60, p40) = (TESLA_M60_PCI_DEVICE, TESLA_P40_PCI_DEVICE);
     for measured in [None, Some(0), Some(128 << 20)] {
         let stages = |chip, dev| legacy_runtime_capacity(chip, dev, measured, 0, false);
-        for (chip, dev) in [(Gk107, 0x0ffd), (Gp100, 0x15f8), (Gm204, m60), (Gp102, p40)] {
-            assert_eq!(stages(chip, dev), Err(-5), "{chip:?}");
+        for (chip, dev) in [
+            (Gk107, 0x0ffd),
+            (Gp100, 0x15f8),
+            (Gm204, m60),
+            (Gp102, p40),
+            (Gp102, 0x1b06),
+            (Gp102, 0x1b07),
+            (Gp102, 0x1b02),
+        ] {
+            assert_eq!(stages(chip, dev), Err(-5), "{chip:?} {dev:#x}");
         }
-        for (chip, dev) in [(Gm204, 0x13c2), (Gp102, 0x1b06), (Gp107, 0x1c81)] {
-            assert_eq!(stages(chip, dev), Ok(None), "{chip:?}");
+        for (chip, dev) in [
+            (Gm204, 0x13c2),
+            (Gp104, 0x1b80),
+            (Gp106, 0),
+            (Gp107, 0x1c81),
+            (Gp108, 0),
+        ] {
+            assert_eq!(stages(chip, dev), Ok(None), "{chip:?} {dev:#x}");
         }
     }
     let measured = legacy_runtime_capacity(Gp102, p40, Some(23040 << 20), 4096, false);
     assert_eq!(measured, Ok(Some(4096 << 20)));
+}
+
+#[test]
+fn every_gp102_board_requires_a_physical_probe() {
+    use crate::gpu::legacy_hal::chip::ChipId::*;
+    // Any GP102 PCI device is gated, including the GTX 1080 Ti, P102-100 and TITAN Xp.
+    for device in [0, 0x1b02, 0x1b06, 0x1b07, TESLA_P40_PCI_DEVICE, u16::MAX] {
+        assert!(legacy_requires_physical_probe(Gp102, device), "{device:#x}");
+    }
+    // Other Pascal boards keep the diagnostic-mode fallback; M60 stays device-gated.
+    for chip in [Gp104, Gp106, Gp107, Gp108] {
+        assert!(!legacy_requires_physical_probe(chip, 0x1b06), "{chip:?}");
+    }
+    assert!(legacy_requires_physical_probe(Gm204, TESLA_M60_PCI_DEVICE));
+    assert!(!legacy_requires_physical_probe(Gm204, 0x13c2));
 }
 
 /// `adapter_start.rs` is not built for host tests: check in its source that a refused start first
@@ -916,6 +948,7 @@ fn the_refusal_names_the_cold_post_option_only_where_it_can_help() {
     assert!(names(Gp107, 0x1c81, false));
     assert!(names(Gp106, 0x1c20, false));
     assert!(names(Gp102, 0x1b07, false)); // P102-100: unverified GP102 opt-in
+    assert!(has(Gp102, 0x1b07, false, "requires runtime_engines=1"));
     assert!(!names(Gp102, 0x1b07, true)); // already on
     assert!(!names(Gp107, 0x1c81, true)); // already on
     assert!(!names(Gp104, 0x1b80, false)); // GTX 1080: refused with the option too
