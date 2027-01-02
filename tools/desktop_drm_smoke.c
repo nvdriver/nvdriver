@@ -353,6 +353,8 @@ struct smoke_result {
 	uint32_t first_connector_id;
 	struct drm_mode_modeinfo first_mode;
 	uint32_t dpy_id;
+	uint32_t generic_page_kind;
+	uint32_t page_kind_generation;
 	int gpu_id_known; /* GET_DEV_INFO succeeded: gpu_id is the GPU of the DRM node */
 	uint64_t unique_id_1;
 	uint64_t unique_id_2;
@@ -362,6 +364,19 @@ struct smoke_result {
 static int virtual_device(const struct smoke_result *r)
 {
 	return r->gpu_id_known && r->gpu_id == 0;
+}
+
+/* Maxwell/Pascal EVO (and Volta) GPUs report GOB page kind 0xfe, generation 0.
+ * EVO devices reject NvDisplay-only cursor, LUT, IDLE_BASE_CHANNEL, and LAYER_POSITION ioctls with -EOPNOTSUPP. */
+static int evo_page_kind(const struct smoke_result *r)
+{
+	return r->gpu_id_known && r->gpu_id != 0 &&
+	       r->generic_page_kind == 0xfe && r->page_kind_generation == 0;
+}
+
+static int allow_evo_unsupported(const struct smoke_result *r, int err)
+{
+	return evo_page_kind(r) && err == EOPNOTSUPP;
 }
 
 static void gem_close(int fd, uint32_t handle)
@@ -702,6 +717,8 @@ static int check_dev_info(int fd, struct smoke_result *r)
 		return 0;
 
 	r->gpu_id = info.gpu_id;
+	r->generic_page_kind = info.generic_page_kind;
+	r->page_kind_generation = info.page_kind_generation;
 	r->gpu_id_known = 1;
 	return (info.supports_alloc == 1 &&
 		info.supports_sync_fd == 1 &&
@@ -1237,54 +1254,69 @@ static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie,
 	}
 }
 
-static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
-{
-	struct drm_mode_create_dumb dumb, dumb2;
-	struct drm_mode_destroy_dumb destroy;
-	struct drm_mode_fb_cmd2 fb, fb2;
-	struct drm_mode_create_blob blob;
-	struct drm_mode_destroy_blob dblob;
-	uint32_t plane_id, fb_id = 0, fb_id2 = 0, blob_id = 0;
-	uint32_t p_conn_crtc, p_crtc_active, p_crtc_mode;
-	uint32_t p_fb, p_crtc, p_sx, p_sy, p_sw, p_sh, p_cx, p_cy, p_cw, p_ch;
-	uint32_t objs[3];
-	uint32_t counts[3];
-	uint32_t prop_ids[16];
-	uint64_t prop_vals[16];
-	struct drm_mode_atomic req;
-	int ok = 0;
+struct smoke_atomic_props {
+	uint32_t conn_id;
+	uint32_t crtc_id;
+	uint32_t plane_id;
+	uint32_t p_conn_crtc;
+	uint32_t p_crtc_active;
+	uint32_t p_crtc_mode;
+	uint32_t p_fb;
+	uint32_t p_crtc;
+	uint32_t p_sx;
+	uint32_t p_sy;
+	uint32_t p_sw;
+	uint32_t p_sh;
+	uint32_t p_cx;
+	uint32_t p_cy;
+	uint32_t p_cw;
+	uint32_t p_ch;
+};
 
+static int lookup_atomic_props(int fd, const struct smoke_result *r,
+			       struct smoke_atomic_props *p)
+{
+	memset(p, 0, sizeof(*p));
 	if (!r->first_crtc_id || !r->first_connector_id ||
 	    r->first_mode.hdisplay == 0 || r->first_mode.vdisplay == 0)
 		return 0;
 
-	plane_id = find_primary_plane_id(fd, r->crtc_mask);
-	if (!plane_id)
+	p->conn_id = r->first_connector_id;
+	p->crtc_id = r->first_crtc_id;
+	p->plane_id = find_primary_plane_id(fd, r->crtc_mask);
+	if (!p->plane_id)
 		return 0;
 
-	p_conn_crtc = find_drm_prop_id(fd, r->first_connector_id,
-				       DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
-	p_crtc_active = find_drm_prop_id(fd, r->first_crtc_id,
-					 DRM_MODE_OBJECT_CRTC, "ACTIVE");
-	p_crtc_mode = find_drm_prop_id(fd, r->first_crtc_id,
-				       DRM_MODE_OBJECT_CRTC, "MODE_ID");
-	p_fb = find_drm_prop_id(fd, plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID");
-	p_crtc = find_drm_prop_id(fd, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID");
-	p_sx = find_drm_prop_id(fd, plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X");
-	p_sy = find_drm_prop_id(fd, plane_id, DRM_MODE_OBJECT_PLANE, "SRC_Y");
-	p_sw = find_drm_prop_id(fd, plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W");
-	p_sh = find_drm_prop_id(fd, plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H");
-	p_cx = find_drm_prop_id(fd, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X");
-	p_cy = find_drm_prop_id(fd, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y");
-	p_cw = find_drm_prop_id(fd, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W");
-	p_ch = find_drm_prop_id(fd, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
-	if (!p_conn_crtc || !p_crtc_active || !p_crtc_mode || !p_fb || !p_crtc ||
-	    !p_sw || !p_sh || !p_cw || !p_ch)
-		return 0;
+	p->p_conn_crtc = find_drm_prop_id(fd, p->conn_id,
+					  DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
+	p->p_crtc_active = find_drm_prop_id(fd, p->crtc_id,
+					    DRM_MODE_OBJECT_CRTC, "ACTIVE");
+	p->p_crtc_mode = find_drm_prop_id(fd, p->crtc_id,
+					  DRM_MODE_OBJECT_CRTC, "MODE_ID");
+	p->p_fb = find_drm_prop_id(fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID");
+	p->p_crtc = find_drm_prop_id(fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID");
+	p->p_sx = find_drm_prop_id(fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X");
+	p->p_sy = find_drm_prop_id(fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_Y");
+	p->p_sw = find_drm_prop_id(fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W");
+	p->p_sh = find_drm_prop_id(fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H");
+	p->p_cx = find_drm_prop_id(fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X");
+	p->p_cy = find_drm_prop_id(fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y");
+	p->p_cw = find_drm_prop_id(fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W");
+	p->p_ch = find_drm_prop_id(fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
+	return p->p_conn_crtc && p->p_crtc_active && p->p_crtc_mode &&
+	       p->p_fb && p->p_crtc && p->p_sw && p->p_sh && p->p_cw && p->p_ch;
+}
+
+static int create_dumb_xrgb_fb(int fd, uint32_t w, uint32_t h,
+			       uint32_t *handle_out, uint32_t *fb_out)
+{
+	struct drm_mode_create_dumb dumb;
+	struct drm_mode_destroy_dumb destroy;
+	struct drm_mode_fb_cmd2 fb;
 
 	memset(&dumb, 0, sizeof(dumb));
-	dumb.width = r->first_mode.hdisplay;
-	dumb.height = r->first_mode.vdisplay;
+	dumb.width = w;
+	dumb.height = h;
 	dumb.bpp = 32;
 	if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) != 0 || dumb.handle == 0)
 		return 0;
@@ -1295,26 +1327,177 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	fb.pixel_format = NV_DRM_FORMAT_XRGB8888;
 	fb.handles[0] = dumb.handle;
 	fb.pitches[0] = dumb.pitch;
-	if (ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb) != 0 || fb.fb_id == 0)
-		goto out_dumb;
-	fb_id = fb.fb_id;
+	if (ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb) != 0 || fb.fb_id == 0) {
+		memset(&destroy, 0, sizeof(destroy));
+		destroy.handle = dumb.handle;
+		(void)ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+		return 0;
+	}
+	*handle_out = dumb.handle;
+	*fb_out = fb.fb_id;
+	return 1;
+}
 
-	memset(&dumb2, 0, sizeof(dumb2));
-	dumb2.width = r->first_mode.hdisplay;
-	dumb2.height = r->first_mode.vdisplay;
-	dumb2.bpp = 32;
-	if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb2) != 0 || dumb2.handle == 0)
-		goto out_fb;
+static void destroy_dumb_xrgb_fb(int fd, uint32_t handle, uint32_t fb_id)
+{
+	struct drm_mode_destroy_dumb destroy;
 
-	memset(&fb2, 0, sizeof(fb2));
-	fb2.width = dumb2.width;
-	fb2.height = dumb2.height;
-	fb2.pixel_format = NV_DRM_FORMAT_XRGB8888;
-	fb2.handles[0] = dumb2.handle;
-	fb2.pitches[0] = dumb2.pitch;
-	if (ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb2) != 0 || fb2.fb_id == 0)
-		goto out_dumb2;
-	fb_id2 = fb2.fb_id;
+	if (fb_id != 0)
+		(void)ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb_id);
+	if (handle != 0) {
+		memset(&destroy, 0, sizeof(destroy));
+		destroy.handle = handle;
+		(void)ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+	}
+}
+
+static int atomic_commit_crtc(int fd, const struct smoke_atomic_props *p,
+			      uint32_t blob_id, uint32_t fb_id,
+			      uint32_t width, uint32_t height,
+			      uint32_t flags, uint64_t cookie, int enable)
+{
+	uint32_t objs[3] = { p->conn_id, p->crtc_id, p->plane_id };
+	uint32_t counts[3] = { 1, 2, 10 };
+	uint32_t prop_ids[13] = {
+		p->p_conn_crtc, p->p_crtc_active, p->p_crtc_mode,
+		p->p_fb, p->p_crtc, p->p_sx, p->p_sy, p->p_sw, p->p_sh,
+		p->p_cx, p->p_cy, p->p_cw, p->p_ch
+	};
+	uint64_t prop_vals[13] = {
+		enable ? p->crtc_id : 0,
+		enable ? 1u : 0,
+		enable ? blob_id : 0,
+		enable ? fb_id : 0,
+		enable ? p->crtc_id : 0,
+		0,
+		0,
+		(uint64_t)width << 16,
+		(uint64_t)height << 16,
+		0,
+		0,
+		width,
+		height
+	};
+	struct drm_mode_atomic req;
+
+	memset(&req, 0, sizeof(req));
+	req.flags = flags;
+	req.count_objs = 3;
+	req.objs_ptr = (uint64_t)(uintptr_t)objs;
+	req.count_props_ptr = (uint64_t)(uintptr_t)counts;
+	req.props_ptr = (uint64_t)(uintptr_t)prop_ids;
+	req.prop_values_ptr = (uint64_t)(uintptr_t)prop_vals;
+	req.user_data = cookie;
+	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
+		return 0;
+	return 1;
+}
+
+struct smoke_active_crtc {
+	int drm_fd;
+	struct smoke_atomic_props props;
+	uint32_t dumb_handle;
+	uint32_t fb_id;
+	uint32_t blob_id;
+	uint32_t width;
+	uint32_t height;
+	int active;
+};
+
+static int smoke_crtc_scanout_end(struct smoke_active_crtc *s)
+{
+	struct drm_mode_destroy_blob dblob;
+	int ok = 1;
+
+	if (!s)
+		return 1;
+	if (s->drm_fd < 0)
+		return 1;
+	if (s->active) {
+		ok = atomic_commit_crtc(s->drm_fd, &s->props, 0, 0, s->width, s->height,
+					DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT,
+					0xdeadcafe0002ULL, 0);
+		if (ok)
+			ok = wait_drm_flip_event(s->drm_fd, 1000, 0xdeadcafe0002ULL, s->props.crtc_id);
+		s->active = 0;
+	}
+	if (s->blob_id) {
+		memset(&dblob, 0, sizeof(dblob));
+		dblob.blob_id = s->blob_id;
+		(void)ioctl(s->drm_fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &dblob);
+		s->blob_id = 0;
+	}
+	destroy_dumb_xrgb_fb(s->drm_fd, s->dumb_handle, s->fb_id);
+	s->dumb_handle = 0;
+	s->fb_id = 0;
+	return ok;
+}
+
+static int smoke_crtc_scanout_begin(int fd, const struct smoke_result *r,
+				    struct smoke_active_crtc *s)
+{
+	struct drm_mode_create_blob blob;
+
+	memset(s, 0, sizeof(*s));
+	s->drm_fd = fd;
+	s->width = r->first_mode.hdisplay;
+	s->height = r->first_mode.vdisplay;
+	if (fd < 0 || !lookup_atomic_props(fd, r, &s->props))
+		return 0;
+
+	if (!create_dumb_xrgb_fb(fd, s->width, s->height,
+				 &s->dumb_handle, &s->fb_id))
+		return 0;
+
+	memset(&blob, 0, sizeof(blob));
+	blob.data = (uint64_t)(uintptr_t)&r->first_mode;
+	blob.length = sizeof(r->first_mode);
+	if (ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob) != 0 || blob.blob_id == 0)
+		goto fail;
+	s->blob_id = blob.blob_id;
+
+	if (!atomic_commit_crtc(fd, &s->props, s->blob_id, s->fb_id,
+				r->first_mode.hdisplay, r->first_mode.vdisplay,
+				DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT,
+				0xdeadcafe0001ULL, 1))
+		goto fail;
+	s->active = 1;
+	if (!wait_drm_flip_event(fd, 1000, 0xdeadcafe0001ULL, s->props.crtc_id))
+		goto fail;
+	return 1;
+
+fail:
+	(void)smoke_crtc_scanout_end(s);
+	return 0;
+}
+
+static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
+{
+	struct smoke_atomic_props props;
+	struct drm_mode_create_blob blob;
+	struct drm_mode_destroy_blob dblob;
+	uint32_t handle1 = 0, handle2 = 0, fb_id1 = 0, fb_id2 = 0, blob_id = 0;
+	uint32_t w = r->first_mode.hdisplay, h = r->first_mode.vdisplay;
+	int ok = 0;
+
+	uint64_t active;
+
+	/* The destructive flip sequence requires an idle CRTC. */
+	if (!drm_object_property(fd, r->first_crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE", &active))
+		return 0;
+	if (active) {
+		fprintf(stderr, "atomic_modeset_vblank skipped: CRTC %u is active. "
+			"Release it from the display server or fbdev console before retrying.\n",
+			r->first_crtc_id);
+		return 0;
+	}
+	if (!lookup_atomic_props(fd, r, &props))
+		return 0;
+
+	if (!create_dumb_xrgb_fb(fd, w, h, &handle1, &fb_id1))
+		return 0;
+	if (!create_dumb_xrgb_fb(fd, w, h, &handle2, &fb_id2))
+		goto out_fb1;
 
 	memset(&blob, 0, sizeof(blob));
 	blob.data = (uint64_t)(uintptr_t)&r->first_mode;
@@ -1323,63 +1506,30 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 		goto out_fb2;
 	blob_id = blob.blob_id;
 
-	objs[0] = r->first_connector_id; counts[0] = 1;
-	objs[1] = r->first_crtc_id;      counts[1] = 2;
-	objs[2] = plane_id;              counts[2] = 10;
-
-	prop_ids[0] = p_conn_crtc;   prop_vals[0] = r->first_crtc_id;
-	prop_ids[1] = p_crtc_active; prop_vals[1] = 1;
-	prop_ids[2] = p_crtc_mode;   prop_vals[2] = blob_id;
-	prop_ids[3] = p_fb;          prop_vals[3] = fb_id;
-	prop_ids[4] = p_crtc;        prop_vals[4] = r->first_crtc_id;
-	prop_ids[5] = p_sx;          prop_vals[5] = 0;
-	prop_ids[6] = p_sy;          prop_vals[6] = 0;
-	prop_ids[7] = p_sw;          prop_vals[7] = (uint64_t)dumb.width << 16;
-	prop_ids[8] = p_sh;          prop_vals[8] = (uint64_t)dumb.height << 16;
-	prop_ids[9] = p_cx;          prop_vals[9] = 0;
-	prop_ids[10] = p_cy;         prop_vals[10] = 0;
-	prop_ids[11] = p_cw;         prop_vals[11] = dumb.width;
-	prop_ids[12] = p_ch;         prop_vals[12] = dumb.height;
-
 	/* 1. Atomic TEST_ONLY. */
-	memset(&req, 0, sizeof(req));
-	req.flags = DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET;
-	req.count_objs = 3;
-	req.objs_ptr = (uint64_t)(uintptr_t)objs;
-	req.count_props_ptr = (uint64_t)(uintptr_t)counts;
-	req.props_ptr = (uint64_t)(uintptr_t)prop_ids;
-	req.prop_values_ptr = (uint64_t)(uintptr_t)prop_vals;
-	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
+	if (!atomic_commit_crtc(fd, &props, blob_id, fb_id1, w, h,
+				DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET,
+				0, 1))
 		goto out_blob;
 
 	/* 2. Live atomic modeset + PAGE_FLIP_EVENT -> wait for this CRTC and cookie. */
-	req.flags = DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT;
-	req.user_data = 0x11223344ULL;
-	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
-		goto out_blob;
-	if (!wait_drm_flip_event(fd, 1000, req.user_data, r->first_crtc_id))
+	if (!atomic_commit_crtc(fd, &props, blob_id, fb_id1, w, h,
+				DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT,
+				0x11223344ULL, 1) ||
+	    !wait_drm_flip_event(fd, 1000, 0x11223344ULL, props.crtc_id))
 		goto out_blob;
 
 	/* 3. Live non-modeset atomic page flip switching to fb_id2 + PAGE_FLIP_EVENT. */
-	prop_vals[3] = fb_id2;
-	req.flags = DRM_MODE_PAGE_FLIP_EVENT;
-	req.user_data = 0x55667788ULL;
-	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
-		goto out_blob;
-	if (!wait_drm_flip_event(fd, 1000, req.user_data, r->first_crtc_id))
+	if (!atomic_commit_crtc(fd, &props, blob_id, fb_id2, w, h,
+				DRM_MODE_PAGE_FLIP_EVENT, 0x55667788ULL, 1) ||
+	    !wait_drm_flip_event(fd, 1000, 0x55667788ULL, props.crtc_id))
 		goto out_blob;
 
 	/* 4. Atomic CRTC disable with PAGE_FLIP_EVENT (tests atomic_disable event delivery). */
-	prop_vals[0] = 0; /* conn CRTC_ID = 0 */
-	prop_vals[1] = 0; /* crtc ACTIVE = 0 */
-	prop_vals[2] = 0; /* crtc MODE_ID = 0 */
-	prop_vals[3] = 0; /* plane FB_ID = 0 */
-	prop_vals[4] = 0; /* plane CRTC_ID = 0 */
-	req.flags = DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT;
-	req.user_data = 0x99aabbccULL;
-	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
-		goto out_blob;
-	if (!wait_drm_flip_event(fd, 1000, req.user_data, r->first_crtc_id))
+	if (!atomic_commit_crtc(fd, &props, 0, 0, w, h,
+				DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT,
+				0x99aabbccULL, 0) ||
+	    !wait_drm_flip_event(fd, 1000, 0x99aabbccULL, props.crtc_id))
 		goto out_blob;
 
 	ok = 1;
@@ -1389,17 +1539,9 @@ out_blob:
 	dblob.blob_id = blob_id;
 	(void)ioctl(fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &dblob);
 out_fb2:
-	(void)ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb_id2);
-out_dumb2:
-	memset(&destroy, 0, sizeof(destroy));
-	destroy.handle = dumb2.handle;
-	(void)ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
-out_fb:
-	(void)ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb_id);
-out_dumb:
-	memset(&destroy, 0, sizeof(destroy));
-	destroy.handle = dumb.handle;
-	(void)ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+	destroy_dumb_xrgb_fb(fd, handle2, fb_id2);
+out_fb1:
+	destroy_dumb_xrgb_fb(fd, handle1, fb_id1);
 	return ok;
 }
 
@@ -1503,6 +1645,38 @@ static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t d
 	return found;
 }
 
+/* One-shot NOTIFY_VBLANK (cmd 59) on a hardware head: it must deliver asynchronously on the next vblank.
+ * Returns 0, or the check_modeset_ioctl() stage that failed. A waiter that never fires holds its own
+ * reference to the event file and goes away with FREE_DEVICE, so the fd is never reused. */
+static int nvkms_notify_vblank(int ms_fd, const char *ms_path, uint32_t dev_h, uint32_t disp_h, uint32_t head)
+{
+	uint8_t nvb[20], cue[8];
+	struct pollfd pfd;
+	int stage = 0;
+	int ev_fd = open(ms_path, O_RDWR | O_CLOEXEC);
+
+	if (ev_fd < 0)
+		return 83;
+	memset(nvb, 0, sizeof(nvb));
+	memcpy(nvb + 0, &dev_h, 4);
+	memcpy(nvb + 4, &disp_h, 4);
+	memcpy(nvb + 8, &head, 4);
+	memcpy(nvb + 12, &ev_fd, 4);
+	pfd.fd = ev_fd;
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	memset(cue, 0, sizeof(cue));
+	memcpy(cue + 0, &ev_fd, 4);
+	if (nvkms_call(ms_fd, 59, nvb, sizeof(nvb)) != 0)
+		stage = 84;
+	else if (poll(&pfd, 1, 500) <= 0 || !(pfd.revents & POLLIN))
+		stage = 85;
+	else if (nvkms_call(ms_fd, 34, cue, sizeof(cue)) != 0)
+		stage = 86;
+	close(ev_fd);
+	return stage;
+}
+
 /* PCI devices root; a variable only so a test can point it at a temporary tree */
 static const char *pci_devices_root = "/sys/bus/pci/devices";
 
@@ -1602,12 +1776,12 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 	size_t n = 0;
 	size_t i;
 	int ms_fd = -1, ms_fd2 = -1;
-	int surf_grant_fd = -1, perm_grant_fd = -1, sg_grant_fd = -1, ev_fd = -1;
+	int surf_grant_fd = -1, perm_grant_fd = -1, sg_grant_fd = -1;
 	int dmabuf_fd = -1;
 	uint32_t drm_gem_handle = 0;
 	uint32_t dev_h = 0, dev_h2 = 0, disp_h = 0, dpy_id = 0, conn_h = 0;
 	uint32_t surf_h = 0, acq_surf_h = 0, fifo_h = 0, sg_h = 0, acq_sg_h = 0;
-	uint32_t vbsync_h = 0, vbsem_h = 0;
+	uint32_t vbsync_h = 0, vbsem_h = 0, num_heads = 0;
 	int ok = 0;
 	int fail_stage = 0;
 	(void)fail_stage;
@@ -1651,6 +1825,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(&disp_h, buf + 644, 4);
 		if (st != 0 || dev_h == 0 || nh < 1 || nd < 1 || disp_h == 0)
 			MS_FAIL(2);
+		num_heads = nh < 32 ? nh : 32; /* one bit per head in the NOTIFY_VBLANK step */
 	}
 
 	/* Second client fd for cross-fd surface/permissions/swap-group sharing. */
@@ -1974,7 +2149,8 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(cur + 4, &disp_h, 4);
 		memcpy(cur + 8, &head, 4);
 		memcpy(cur + 12, &surf_h, 4);
-		if (nvkms_call(ms_fd, 10, cur, sizeof(cur)) != 0 && errno != ENODEV)
+		if (nvkms_call(ms_fd, 10, cur, sizeof(cur)) != 0 && errno != ENODEV &&
+		    !allow_evo_unsupported(r, errno))
 			MS_FAIL(37);
 
 		/* Unauthorized non-owner ms_fd2 must fail MOVE_CURSOR with EPERM. */
@@ -1996,7 +2172,8 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(lut + 0, &dev_h, 4);
 		memcpy(lut + 4, &disp_h, 4);
 		memcpy(lut + 8, &head, 4);
-		if (nvkms_call(ms_fd, 12, lut, sizeof(lut)) != 0 && errno != ENODEV)
+		if (nvkms_call(ms_fd, 12, lut, sizeof(lut)) != 0 && errno != ENODEV &&
+		    !allow_evo_unsupported(r, errno))
 			MS_FAIL(39);
 
 		memset(clut, 0, sizeof(clut));
@@ -2013,28 +2190,29 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		/* Stock 580 succeeds whether or not the heads idle; the reply (stop bit per head) is at +20. */
 		{
 			struct timespec ts0, ts1;
-			int idle_rc;
+			int idle_rc, idle_errno;
+			uint32_t stop[4], j;
 
 			clock_gettime(CLOCK_MONOTONIC, &ts0);
 			idle_rc = nvkms_call(ms_fd, 14, idle, sizeof(idle));
+			idle_errno = errno;
 			clock_gettime(CLOCK_MONOTONIC, &ts1);
 			/* Timestamps share CLOCK_MONOTONIC with tools/vm/window_chan_sampler.c. */
-			fprintf(stderr, "IDLE_BASE_CHANNEL start_ns=%lld end_ns=%lld rc=%d stop=%u,%u,%u,%u\n",
+			fprintf(stderr, "IDLE_BASE_CHANNEL start_ns=%lld end_ns=%lld rc=%d errno=%d stop=%u,%u,%u,%u\n",
 				(long long)ts0.tv_sec * 1000000000LL + ts0.tv_nsec,
 				(long long)ts1.tv_sec * 1000000000LL + ts1.tv_nsec, idle_rc,
+				idle_rc != 0 ? idle_errno : 0,
 				((uint32_t *)(idle + 20))[0], ((uint32_t *)(idle + 20))[1],
 				((uint32_t *)(idle + 20))[2], ((uint32_t *)(idle + 20))[3]);
-			if (idle_rc != 0)
+			if (idle_rc != 0 && !allow_evo_unsupported(r, idle_errno))
 				MS_FAIL(41);
-		}
-		{
-			uint32_t stop[4], j;
-
-			memcpy(stop, idle + 20, sizeof(stop));
-			/* Nothing is queued here, so a head still busy after 2 s is a wedged channel. */
-			for (j = 0; j < 4; j++)
-				if (stop[j] != 0)
-					MS_FAIL(41);
+			if (idle_rc == 0) {
+				memcpy(stop, idle + 20, sizeof(stop));
+				/* Nothing is queued here, so a head still busy after 2 s is a wedged channel. */
+				for (j = 0; j < 4; j++)
+					if (stop[j] != 0)
+						MS_FAIL(41);
+			}
 		}
 
 		memset(ddpy, 0, sizeof(ddpy));
@@ -2050,7 +2228,8 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(lpos + 0, &dev_h, 4);
 		memcpy(lpos + 4, &hmask, 4);
 		memcpy(lpos + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 37, lpos, 1196) != 0 && errno != ENODEV) {
+		if (nvkms_call(ms_fd, 37, lpos, 1196) != 0 && errno != ENODEV &&
+		    !allow_evo_unsupported(r, errno)) {
 			free(lpos);
 			MS_FAIL(44);
 		}
@@ -2298,10 +2477,9 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 	/* 11. Mux (54,55), VRR export (56), Vblank Sync/Notify/ClearUnicast (57..59,34),
 	 * FlipLock (60), Vblank Sem (61..63), VRR signal (64), FBCON_DISABLED (65). */
 	{
-		uint8_t swm[24], gm[16], vrr_exp[12], evbs[20], dvbs[20], nvb[20], cue[8];
+		uint8_t swm[24], gm[16], vrr_exp[12], evbs[20], dvbs[20];
 		uint8_t flg[328], evsem[32], dvsem[16], avsem[16], vrr_sig[12], fbcon[8];
 		uint32_t head = 0, target = 2u, mstate = 0, grp = 1u, idx = 7u, hmask = 1u;
-		struct pollfd pfd;
 
 		memset(swm, 0, sizeof(swm));
 		memcpy(swm + 0, &dev_h, 4);
@@ -2341,28 +2519,54 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd, 58, dvbs, sizeof(dvbs)) == 0 || errno != EINVAL)
 			MS_FAIL(82);
 
-		ev_fd = open(r->modeset_path, O_RDWR | O_CLOEXEC);
-		if (ev_fd < 0)
-			MS_FAIL(83);
-		memset(nvb, 0, sizeof(nvb));
-		memcpy(nvb + 0, &dev_h, 4);
-		memcpy(nvb + 4, &disp_h, 4);
-		memcpy(nvb + 8, &head, 4);
-		memcpy(nvb + 12, &ev_fd, 4);
-		if (nvkms_call(ms_fd, 59, nvb, sizeof(nvb)) != 0)
-			MS_FAIL(84);
+		{
+			struct smoke_active_crtc scanout;
+			int physical = !virtual_device(r) && drm_fd >= 0;
+			uint32_t vb_head, vb_heads = physical ? num_heads : 1u, busy = 0;
+			int stage, rc;
 
-		/* One-shot NOTIFY_VBLANK must deliver asynchronously on the next vblank. */
-		pfd.fd = ev_fd;
-		pfd.events = POLLIN;
-		pfd.revents = 0;
-		if (poll(&pfd, 1, 500) <= 0 || !(pfd.revents & POLLIN))
-			MS_FAIL(85);
+			/* DRM indices can differ from hardware heads. For an idle CRTC,
+			 * only a newly delivering head can identify its temporary scanout. */
+			uint64_t active = 0;
 
-		memset(cue, 0, sizeof(cue));
-		memcpy(cue + 0, &ev_fd, 4);
-		if (nvkms_call(ms_fd, 34, cue, sizeof(cue)) != 0)
-			MS_FAIL(86);
+			if (physical && !drm_object_property(drm_fd, r->first_crtc_id,
+							    DRM_MODE_OBJECT_CRTC, "ACTIVE", &active))
+				MS_FAIL(99);
+			for (vb_head = 0; physical && vb_head < vb_heads; vb_head++) {
+				rc = nvkms_notify_vblank(ms_fd, r->modeset_path, dev_h, disp_h, vb_head);
+				if (rc == 0)
+					busy |= 1u << vb_head;
+				else if (rc != 85)
+					MS_FAIL(rc);
+			}
+			if (active && !busy)
+				MS_FAIL(85);
+			if (active && (busy & (busy - 1))) {
+				fprintf(stderr, "NOTIFY_VBLANK inconclusive: multiple heads delivered "
+					"(mask %#x), cannot identify CRTC %u\n", busy, r->first_crtc_id);
+				MS_FAIL(101);
+			}
+
+			memset(&scanout, 0, sizeof(scanout));
+			if (physical && !active && !smoke_crtc_scanout_begin(drm_fd, r, &scanout))
+				MS_FAIL(99);
+
+			/* Report the furthest stage any head reached; 0 is the delivered vblank. */
+			stage = active ? 0 : (busy ? 85 : 83);
+			for (vb_head = 0; !active && vb_head < vb_heads; vb_head++) {
+				if (busy & (1u << vb_head))
+					continue;
+				rc = nvkms_notify_vblank(ms_fd, r->modeset_path, dev_h, disp_h, vb_head);
+				if (rc == 0 || rc > stage)
+					stage = rc;
+				if (rc == 0)
+					break;
+			}
+			if (!smoke_crtc_scanout_end(&scanout) && stage == 0)
+				stage = 100;
+			if (stage != 0)
+				MS_FAIL(stage);
+		}
 
 		/* This checks rejection only: FlipLock returns EINVAL for every size (SD-15). */
 		memset(flg, 0, sizeof(flg));
@@ -2438,8 +2642,6 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 	ok = 1;
 
 out:
-	if (ev_fd >= 0)
-		close(ev_fd);
 	if (sg_grant_fd >= 0)
 		close(sg_grant_fd);
 	if (perm_grant_fd >= 0)

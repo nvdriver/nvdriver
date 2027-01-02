@@ -98,6 +98,14 @@ static int mock_ioctl(int fd, unsigned long op, ...) {
         q->possible_crtcs = q->plane_id == 33 ? 2 : 1;
     } else if (op == DRM_IOCTL_MODE_OBJ_GETPROPERTIES) {
         struct drm_mode_obj_get_properties *q = arg;
+        if (q->obj_type == DRM_MODE_OBJECT_CRTC) {
+            if (q->count_props >= 1 && q->props_ptr) {
+                *(uint32_t *)(uintptr_t)q->props_ptr = 300;
+                *(uint64_t *)(uintptr_t)q->prop_values_ptr = 0;
+            }
+            q->count_props = 1;
+            return 0;
+        }
         if (q->obj_type != DRM_MODE_OBJECT_PLANE) { q->count_props = 0; return 0; }
         if (q->count_props >= 1 && q->props_ptr) {
             *(uint32_t *)(uintptr_t)q->props_ptr = q->obj_id + 100;
@@ -106,6 +114,10 @@ static int mock_ioctl(int fd, unsigned long op, ...) {
         q->count_props = 1;
     } else if (op == DRM_IOCTL_MODE_GETPROPERTY) {
         struct drm_mode_get_property *q = arg;
+        if (q->prop_id == 300) {
+            strcpy(q->name, "ACTIVE");
+            return 0;
+        }
         strcpy(q->name, "type");
         atomic_plane = q->prop_id - 100;
     } else if (op == DRM_IOCTL_NVIDIA_GET_DEV_INFO) {
@@ -346,6 +358,371 @@ class DesktopOutputRouteTests(unittest.TestCase):
             subprocess.run([*cc_cmd(), "-UNDEBUG", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(probe)],
                            input=FIXTURE, text=True, cwd=ROOT, check=True, timeout=60)
             run_probe(probe, "desktop_output_route", cwd=tmp, capture_output=True, text=True)
+
+    def test_evo_eopnotsupp_and_physical_notify_vblank_scanout(self):
+        evo_fixture = r'''
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+static int evo_open(const char *path, int flags, ...);
+static int evo_ioctl(int fd, unsigned long op, ...);
+static int evo_poll(struct pollfd *fds, nfds_t nfds, int timeout);
+static ssize_t evo_read(int fd, void *buf, size_t count);
+
+#define open evo_open
+#define ioctl evo_ioctl
+#define poll evo_poll
+#define read evo_read
+#define main desktop_smoke_main
+#include "tools/desktop_drm_smoke.c"
+#undef open
+#undef ioctl
+#undef poll
+#undef read
+#undef main
+
+static int ms_open_seq, next_ev_fd = -1, last_nvkms_cmd = -1;
+static uint32_t crtc_hw_head, other_active_heads; /* head behind CRTC 42; heads other CRTCs keep scanning out */
+static int mock_drm_fd = 900;
+static uint32_t g_gpu_id = 7, g_page_kind = 0xfe, g_page_gen = 0;
+static int scanout_active, atomic_enable_cnt, atomic_disable_cnt;
+static int blob_cnt, fb_cnt, dumb_cnt, pending_flip, nvkms_cmd59_head = -1;
+static int delivered_head = -1;
+static uint64_t pending_cookie;
+static uint32_t pending_crtc;
+static int drop_enable_flip;
+static uint32_t evo_unsupported_cmd = 10;
+
+static int evo_open(const char *path, int flags, ...) {
+    (void)flags;
+    if (!strcmp(path, "./mock-ms")) {
+        return 1000 + ms_open_seq++;
+    }
+    errno = ENOENT;
+    return -1;
+}
+
+static int evo_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+    (void)timeout;
+    for (nfds_t i = 0; i < nfds; i++) {
+        if ((fds[i].fd == mock_drm_fd && pending_flip) || fds[i].fd == next_ev_fd) {
+            if (fds[i].fd == next_ev_fd) delivered_head = nvkms_cmd59_head;
+            fds[i].revents = POLLIN;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static ssize_t evo_read(int fd, void *buf, size_t count) {
+    if (fd == mock_drm_fd && pending_flip && count >= sizeof(struct drm_event_vblank)) {
+        struct drm_event_vblank ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.base.type = DRM_EVENT_FLIP_COMPLETE;
+        ev.base.length = sizeof(ev);
+        ev.user_data = pending_cookie;
+        ev.crtc_id = pending_crtc;
+        memcpy(buf, &ev, sizeof(ev));
+        pending_flip = 0;
+        return (ssize_t)sizeof(ev);
+    }
+    errno = EAGAIN;
+    return -1;
+}
+
+static int evo_ioctl(int fd, unsigned long op, ...) {
+    va_list ap;
+    va_start(ap, op);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+
+    if (op == DRM_IOCTL_NVIDIA_GET_DEV_INFO) {
+        struct drm_nvidia_get_dev_info_params *q = arg;
+        q->gpu_id = g_gpu_id;
+        q->generic_page_kind = g_page_kind;
+        q->page_kind_generation = g_page_gen;
+        q->supports_alloc = q->supports_sync_fd = q->supports_semsurf = 1;
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_GETPLANERESOURCES) {
+        struct drm_mode_get_plane_res *q = arg;
+        if (q->count_planes >= 1 && q->plane_id_ptr) *(uint32_t *)(uintptr_t)q->plane_id_ptr = 33;
+        q->count_planes = 1;
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_GETPLANE) {
+        struct drm_mode_get_plane *q = arg;
+        q->possible_crtcs = 0xf;
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_OBJ_GETPROPERTIES) {
+        struct drm_mode_obj_get_properties *q = arg;
+        if (q->obj_type == DRM_MODE_OBJECT_PLANE) {
+            uint32_t pids[11] = {100,101,102,103,104,105,106,107,108,109,110};
+            uint64_t pvals[11] = {DRM_PLANE_TYPE_PRIMARY,0,0,0,0,0,0,0,0,0,0};
+            if (q->count_props >= 11 && q->props_ptr) {
+                memcpy((void *)(uintptr_t)q->props_ptr, pids, sizeof(pids));
+                memcpy((void *)(uintptr_t)q->prop_values_ptr, pvals, sizeof(pvals));
+            }
+            q->count_props = 11;
+        } else if (q->obj_type == DRM_MODE_OBJECT_CONNECTOR) {
+            if (q->count_props >= 1 && q->props_ptr) {
+                *(uint32_t *)(uintptr_t)q->props_ptr = 200;
+                *(uint64_t *)(uintptr_t)q->prop_values_ptr = 0;
+            }
+            q->count_props = 1;
+        } else if (q->obj_type == DRM_MODE_OBJECT_CRTC) {
+            uint32_t pids[2] = {300, 301};
+            uint64_t pvals[2] = {scanout_active, 0};
+            if (q->count_props >= 2 && q->props_ptr) {
+                memcpy((void *)(uintptr_t)q->props_ptr, pids, sizeof(pids));
+                memcpy((void *)(uintptr_t)q->prop_values_ptr, pvals, sizeof(pvals));
+            }
+            q->count_props = 2;
+        }
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_GETPROPERTY) {
+        struct drm_mode_get_property *q = arg;
+        const char *names[] = {"type","FB_ID","CRTC_ID","SRC_X","SRC_Y","SRC_W","SRC_H","CRTC_X","CRTC_Y","CRTC_W","CRTC_H"};
+        if (q->prop_id >= 100 && q->prop_id <= 110) strcpy(q->name, names[q->prop_id - 100]);
+        else if (q->prop_id == 200) strcpy(q->name, "CRTC_ID");
+        else if (q->prop_id == 300) strcpy(q->name, "ACTIVE");
+        else if (q->prop_id == 301) strcpy(q->name, "MODE_ID");
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_CREATE_DUMB) { ((struct drm_mode_create_dumb *)arg)->handle = 77; dumb_cnt++; return 0; }
+    if (op == DRM_IOCTL_MODE_DESTROY_DUMB) {
+        assert(dumb_cnt == 1 && ((struct drm_mode_destroy_dumb *)arg)->handle == 77);
+        dumb_cnt--;
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_ADDFB2) { ((struct drm_mode_fb_cmd2 *)arg)->fb_id = 88; fb_cnt++; return 0; }
+    if (op == DRM_IOCTL_MODE_RMFB) {
+        assert(fb_cnt == 1 && *(uint32_t *)arg == 88);
+        fb_cnt--;
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_CREATEPROPBLOB) { ((struct drm_mode_create_blob *)arg)->blob_id = 99; blob_cnt++; return 0; }
+    if (op == DRM_IOCTL_MODE_DESTROYPROPBLOB) {
+        assert(blob_cnt == 1 && ((struct drm_mode_destroy_blob *)arg)->blob_id == 99);
+        blob_cnt--;
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_ATOMIC) {
+        struct drm_mode_atomic *q = arg;
+        uint64_t *vals = (uint64_t *)(uintptr_t)q->prop_values_ptr;
+        const uint32_t objects[] = {55, 42, 33}, counts[] = {1, 2, 10};
+        const uint32_t props[] = {200, 300, 301, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110};
+        const uint32_t *ids = (const uint32_t *)(uintptr_t)q->objs_ptr;
+        assert(q->flags == (DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT));
+        assert(q->count_objs == 3 && !memcmp(ids, objects, sizeof(objects)));
+        assert(!memcmp((void *)(uintptr_t)q->count_props_ptr, counts, sizeof(counts)));
+        assert(!memcmp((void *)(uintptr_t)q->props_ptr, props, sizeof(props)));
+        assert(vals[1] <= 1 && vals[1] != (uint64_t)scanout_active);
+        assert(vals[0] == (vals[1] ? ids[1] : 0) && vals[4] == vals[0]);
+        assert(vals[2] == (vals[1] ? 99 : 0) && vals[3] == (vals[1] ? 88 : 0));
+        assert(blob_cnt == 1 && fb_cnt == 1);
+        scanout_active = (int)vals[1];
+        if (scanout_active) atomic_enable_cnt++;
+        else atomic_disable_cnt++;
+        if (!(drop_enable_flip && scanout_active)) {
+            pending_crtc = ids[1];
+            pending_flip = 1;
+            pending_cookie = q->user_data;
+        }
+        return 0;
+    }
+    if (op == DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY) {
+        ((struct drm_nvidia_gem_alloc_nvkms_memory_params *)arg)->handle = 55;
+        return 0;
+    }
+    if (op == DRM_IOCTL_PRIME_HANDLE_TO_FD) {
+        ((struct drm_prime_handle *)arg)->fd = 901;
+        return 0;
+    }
+    if (op == NVKMS_IOCTL_IOWR) {
+        struct nv_rs_nvkms_ioctl_params *q = arg;
+        uint8_t *b = (uint8_t *)(uintptr_t)q->address;
+        uint32_t dev_in = 0, cmd_head = 0;
+        memcpy(&dev_in, b, 4);
+        last_nvkms_cmd = (int)q->cmd;
+        /* Non-owner fd (1001) gets EPERM on owner-only ops */
+        if (fd == 1001 && (q->cmd == 9 || q->cmd == 11 || q->cmd == 15 || q->cmd == 40)) {
+            errno = EPERM;
+            return -1;
+        }
+        switch (q->cmd) {
+        case 0: {
+            uint32_t v[5] = {0, (fd == 1000) ? 1u : 2u, 4u, 1u, 10u};
+            memcpy(b + 624, &v[0], 4); memcpy(b + 628, &v[1], 4); memcpy(b + 636, &v[2], 4);
+            memcpy(b + 640, &v[3], 4); memcpy(b + 644, &v[4], 4);
+            return 0;
+        }
+        case 1: return 0;
+        case 2: {
+            uint32_t valid = 1u, n = 1u, c = 1u;
+            memcpy(b + 8, &valid, 4); memcpy(b + 24, &n, 4); memcpy(b + 28, &c, 4);
+            return 0;
+        }
+        case 3: { uint32_t dpy = 1u, sf = 1u; memcpy(b + 12, &dpy, 4); memcpy(b + 32, &sf, 4); return 0; }
+        case 4: b[12] = 1; return 0;
+        case 5: { uint32_t c = 1u; memcpy(b + 12, &c, 4); return 0; }
+        case 6: {
+            uint32_t max_pclk = 148500u;
+            uint16_t edid_sz = 128u;
+            b[0x818 + 0x084] = 1;
+            b[0x818 + 0x0d0] = 1;
+            memcpy(b + 0x818 + 0x080, &max_pclk, 4);
+            memcpy(b + 0x818 + 0x0ce, &edid_sz, 2);
+            return 0;
+        }
+        case 7: {
+            uint32_t idx = 0; memcpy(&idx, b + 188, 4);
+            if (idx == 99) { b[0xd0] = 1; b[0xd1] = 0; }
+            else {
+                uint16_t w = 1920, h = (uint16_t)(1080 + idx);
+                b[0xd0] = 0; b[0xd1] = 1;
+                memcpy(b + 0xd0 + 8 + 12, &w, 2); memcpy(b + 0xd0 + 8 + 22, &h, 2);
+            }
+            return 0;
+        }
+        case 8: b[0x120] = 1; return 0;
+        case 9: case 15: case 22: case 25: case 35: case 36: case 50: case 54:
+            errno = ENODEV; return -1;
+        case 10: case 12: case 14: case 37:
+            if (q->cmd == evo_unsupported_cmd) {
+                errno = EOPNOTSUPP; return -1;
+            }
+            if (q->cmd == 14)
+                memset(b + 20, 0, 16); /* idle reply: no head busy */
+            return 0;
+        case 11: case 44:
+            errno = EOPNOTSUPP; return -1;
+        case 13:
+            errno = ENODEV; return -1;
+        case 17: { uint32_t s = 11; memcpy(b + 144, &s, 4); return 0; }
+        case 20: { uint32_t d = 2, s = 12; memcpy(b + 4, &d, 4); memcpy(b + 8, &s, 4); return 0; }
+        case 24: { uint32_t vt = 3; int64_t mn = -1024, mx = 1023;
+            b[16] = 1; b[17] = 1; memcpy(b + 20, &vt, 4); memcpy(b + 24, &mn, 8); memcpy(b + 32, &mx, 8); return 0; }
+        case 41: { uint32_t d = 2, pt = 2; memcpy(b + 4, &d, 4); memcpy(b + 8, &pt, 4); b[12] = 0x03; return 0; }
+        case 46: { uint32_t sg = 21; memcpy(b + 36, &sg, 4); return 0; }
+        case 52: { uint32_t d = 2, sg = 22; memcpy(b + 4, &d, 4); memcpy(b + 8, &sg, 4); return 0; }
+        case 55: { uint32_t ms = 2; memcpy(b + 12, &ms, 4); return 0; }
+        case 48: case 49: case 56: case 57: case 58: case 60: case 61: case 62:
+            errno = EINVAL; return -1;
+        case 65: errno = EPERM; return -1;
+        case 59: {
+            /* Accepted on every head; only a head that scans out delivers the event. */
+            uint32_t active = other_active_heads | (scanout_active ? 1u << crtc_hw_head : 0);
+            int ev_fd;
+            memcpy(&cmd_head, b + 8, 4);
+            memcpy(&ev_fd, b + 12, 4);
+            assert(cmd_head < 4);
+            nvkms_cmd59_head = (int)cmd_head;
+            next_ev_fd = (active & (1u << cmd_head)) ? ev_fd : -1;
+            return 0;
+        }
+        default: return 0;
+        }
+    }
+    return 0;
+}
+
+int main(void) {
+    struct smoke_result r;
+
+    /* 1. EVO physical GPU: each of cmds 10/12/14/37 may be the lone -EOPNOTSUPP and must still pass.
+     * Scanout is enabled around cmd 59 on the selected CRTC. Its DRM index never equals its hardware head here,
+     * and other heads may scan out. Borrow an active CRTC only when its head is unambiguous. */
+    static const uint32_t evo_cmds[] = {10, 12, 14, 37};
+    size_t k;
+    {
+        for (k = 0; k < sizeof(evo_cmds) / sizeof(evo_cmds[0]); k++) {
+            evo_unsupported_cmd = evo_cmds[k];
+            crtc_hw_head = (uint32_t)k;
+            scanout_active = k == 1;
+            other_active_heads = k == 1 ? 0 : 1u << ((k + 2) % 4);
+            ms_open_seq = 0; next_ev_fd = -1; nvkms_cmd59_head = delivered_head = -1;
+            atomic_enable_cnt = atomic_disable_cnt = 0;
+            memset(&r, 0, sizeof(r));
+            r.first_crtc_id = 42; r.crtc_mask = 1u << ((k + 1) % 4); r.first_connector_id = 55;
+            r.first_mode.hdisplay = 1920; r.first_mode.vdisplay = 1080;
+            assert(check_dev_info(mock_drm_fd, &r) == 1);
+            assert(evo_page_kind(&r) == 1);
+            assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 1);
+            assert(delivered_head == (int)crtc_hw_head);
+            if (k == 1) assert(nvkms_cmd59_head == 3);
+            assert(atomic_enable_cnt == (k != 1) && atomic_disable_cnt == (k != 1));
+            assert(scanout_active == (k == 1));
+            if (k == 1) {
+                assert(!check_atomic_modeset_vblank(mock_drm_fd, &r));
+                other_active_heads = 1u << 3;
+                delivered_head = -1;
+                ms_open_seq = 0;
+                assert(!check_modeset_ioctl("./mock-ms", mock_drm_fd, &r));
+                assert(last_nvkms_cmd == 34 && scanout_active);
+                assert(delivered_head == 3); /* Both heads delivered, so attribution is inconclusive. */
+                assert(!atomic_enable_cnt && !atomic_disable_cnt);
+            }
+            assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);
+        }
+
+        /* A selected CRTC whose head never delivers fails at cmd 59, whatever another active head does. */
+        crtc_hw_head = 31; other_active_heads = 0x1;
+        ms_open_seq = 0; next_ev_fd = -1;
+        atomic_enable_cnt = atomic_disable_cnt = 0;
+        assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 0);
+        assert(last_nvkms_cmd == 59);
+        assert(atomic_enable_cnt == 1 && atomic_disable_cnt == 1 && !scanout_active);
+        assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);
+        crtc_hw_head = 0; other_active_heads = 0;
+
+        /* The enable committed even though its completion event was lost. */
+        struct smoke_active_crtc scanout;
+        drop_enable_flip = 1;
+        atomic_enable_cnt = atomic_disable_cnt = 0;
+        assert(!smoke_crtc_scanout_begin(mock_drm_fd, &r, &scanout));
+        assert(atomic_enable_cnt == 1 && atomic_disable_cnt == 1 && !scanout_active);
+        assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);
+        drop_enable_flip = 0;
+    }
+
+    /* 2. Non-EVO physical GPU: -EOPNOTSUPP on each of these commands must still fail, and at that command: each is
+     * sent at one stage only, and nothing is sent to NVKMS after a failed stage. */
+    g_page_kind = 0x00; g_page_gen = 2;
+    for (k = 0; k < sizeof(evo_cmds) / sizeof(evo_cmds[0]); k++) {
+        evo_unsupported_cmd = evo_cmds[k];
+        ms_open_seq = 0; next_ev_fd = -1; last_nvkms_cmd = -1;
+        memset(&r, 0, sizeof(r));
+        r.first_crtc_id = 42; r.crtc_mask = 0x2; r.first_connector_id = 55;
+        r.first_mode.hdisplay = 1920; r.first_mode.vdisplay = 1080;
+        assert(check_dev_info(mock_drm_fd, &r) == 1);
+        assert(evo_page_kind(&r) == 0);
+        assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 0);
+        assert(last_nvkms_cmd == (int)evo_cmds[k]);
+    }
+
+    /* 3. Virtual GPU reporting 0xfe/0 is never treated as EVO */
+    g_gpu_id = 0; g_page_kind = 0xfe; g_page_gen = 0;
+    assert(check_dev_info(mock_drm_fd, &r) == 1);
+    assert(evo_page_kind(&r) == 0);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "evo_probe"
+            subprocess.run([*cc_cmd(), "-UNDEBUG", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(probe)],
+                           input=evo_fixture, text=True, cwd=ROOT, check=True, timeout=60)
+            run_probe(probe, "desktop_output_route_evo", cwd=tmp, capture_output=True, text=True)
 
 
 if __name__ == "__main__":
