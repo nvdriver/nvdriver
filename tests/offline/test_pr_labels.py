@@ -72,6 +72,11 @@ class Areas(unittest.TestCase):
         _, areas, _ = pl.classify([f("src/a.rs", 1), f("docs/a.md", 1), f("tests/t.py", 1)])
         self.assertEqual(areas, {"area/rust-core", "area/docs", "area/tests"})
 
+    def test_similar_paths_do_not_match(self):
+        for path in ("src-extra/a.rs", "kernel-open-old/a.c", "tools2/a.py",
+                     "packaging-old/a", "install.sh.bak", "dkms.conf.d/a"):
+            self.assertEqual(pl.area_labels(path), set(), path)
+
 
 class Plan(unittest.TestCase):
     def test_swap_size_label_keeps_foreign_labels(self):

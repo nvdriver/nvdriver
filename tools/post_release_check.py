@@ -29,8 +29,13 @@ def check(tag):
         raise ValueError("invalid release tag")
     release = json.loads(run("gh", "release", "view", tag, "-R", REPO,
                              "--json", "tagName,isPrerelease,assets"))
-    if release["tagName"] != tag or release["isPrerelease"] != ("-rc" in tag):
-        raise ValueError("release tag or prerelease flag mismatch")
+    if release["tagName"] != tag:
+        raise ValueError(f"release tag mismatch: requested {tag!r}, received {release['tagName']!r}")
+    prerelease = release.get("isPrerelease")
+    if type(prerelease) is not bool:
+        raise ValueError(f"release {tag!r}: isPrerelease must be a JSON boolean")
+    if prerelease != ("-rc" in tag):
+        raise ValueError(f"release prerelease flag mismatch for {tag!r}")
     names = [asset["name"] for asset in release["assets"]]
     archive = f"nvdriver-dkms-{tag[1:]}.tar.gz"
     sboms = [name for name in names if name.endswith(".cdx.json") and ASSET.fullmatch(name)]
@@ -51,10 +56,14 @@ def check(tag):
         if set(checksums) != required - {"SHA256SUMS"}:
             raise ValueError("checksum entries do not match release artifacts")
         for name, digest in checksums.items():
-            if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
+            contents = (root / name).read_bytes()
+            if not contents:
+                raise ValueError(f"empty release artifact: {name}")
+            if hashlib.sha256(contents).hexdigest() != digest:
                 raise ValueError(f"checksum mismatch: {name}")
         for name in sboms:
-            if json.loads((root / name).read_text()).get("bomFormat") != "CycloneDX":
+            sbom = json.loads((root / name).read_text())
+            if not isinstance(sbom, dict) or sbom.get("bomFormat") != "CycloneDX":
                 raise ValueError(f"not a CycloneDX SBOM: {name}")
         for name in sorted(required):
             run("gh", "attestation", "verify", str(root / name), "--repo", REPO,

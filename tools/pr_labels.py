@@ -58,7 +58,9 @@ def size_label(changed_lines: int) -> str:
 
 
 def area_labels(path: str) -> set[str]:
-    out = {a for a, pre in AREA_PREFIXES.items() if path.startswith(pre)}
+    out = {area for area, entries in AREA_PREFIXES.items()
+           if any(path.startswith(entry) if entry.endswith("/") else path == entry
+                  for entry in entries)}
     if path.endswith(".md"):
         out.add("area/docs")
     low = path.lower()
@@ -68,11 +70,14 @@ def area_labels(path: str) -> set[str]:
 
 
 def classify(files: list[dict]) -> tuple[str, set[str], int]:
-    """files: dicts with filename, additions, deletions -> (size, areas, lines)."""
+    """Classify changed files, including both subsystem paths of a rename."""
     lines = 0
     areas: set[str] = set()
     for f in files:
         name = f["filename"]
+        previous = f.get("previous_filename") if f.get("status") == "renamed" else None
+        if previous and not is_ignored(previous):
+            areas |= area_labels(previous)
         if is_ignored(name):
             continue
         lines += int(f.get("additions", 0)) + int(f.get("deletions", 0))
@@ -109,7 +114,7 @@ def fetch_files(repo: str, pr: int) -> list[dict]:
     error, so a list shorter than `changed_files` is refused, not trusted."""
     files = _gh_lines(
         ["api", "--paginate", f"repos/{repo}/pulls/{pr}/files",
-         "--jq", ".[] | {filename, additions, deletions}"]
+         "--jq", ".[] | {filename, previous_filename, status, additions, deletions}"]
     )
     total = int(_gh(["api", f"repos/{repo}/pulls/{pr}", "--jq", ".changed_files"]))
     check_complete(files, total)
@@ -178,6 +183,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise MissingLabels("labels missing in repo: " + ", ".join(sorted(absent)))
             print(f"#{pr} lines={lines} {size} {sorted(areas)} +{sorted(add)} -{sorted(rem)}")
             if a.apply:
+                # The PR files endpoint is not pinned to the workflow head.
+                if (add or rem) and a.head_sha and pr == found:
+                    head = _gh(["api", f"repos/{a.repo}/pulls/{pr}", "--jq", ".head.sha"]).strip()
+                    if head != a.head_sha:
+                        print(f"#{pr}: head changed; skipping label update")
+                        continue
                 # add first: an interrupted run then leaves a PR with an extra
                 # label rather than a missing one
                 if add:
@@ -188,9 +199,19 @@ def main(argv: list[str] | None = None) -> int:
                 for name in sorted(rem):  # names hold "/": encode as one segment
                     _gh(["api", "-X", "DELETE",
                          f"repos/{a.repo}/issues/{pr}/labels/{quote(name, safe='')}"])
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
+        except (subprocess.CalledProcessError,
                 IncompleteFileList, MissingLabels) as e:
-            print(f"#{pr} failed: {getattr(e, 'stderr', e)}", file=sys.stderr)
+            print(f"#{pr} failed: {getattr(e, 'stderr', None) or e}", file=sys.stderr)
+            rc = 1
+        except subprocess.TimeoutExpired as e:
+            # Keep this local: the PR Labels workflow checks out only this script.
+            detail = e.stderr
+            if isinstance(detail, bytes):
+                detail = detail.decode("utf-8", errors="replace")
+            message = f"GitHub API command timed out after {e.timeout} seconds"
+            if detail:
+                message += f": {detail.rstrip()}"
+            print(f"#{pr} failed: {message}", file=sys.stderr)
             rc = 1
     return rc
 

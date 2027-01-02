@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+from queue import Empty
 import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -276,6 +277,29 @@ def _nccl_worker(rank: int, world_size: int, ret_queue: mp.Queue, rendezvous: st
             dist.destroy_process_group()
 
 
+def _collect_rank_results(queue, world_size: int) -> list[dict]:
+    required = {
+        "rank", "all_reduce_digest", "broadcast_digest", "all_gather_digest",
+        "reduce_scatter_val", "reduce_scatter_digest", "ddp_parameters_finite",
+        "ddp_weight_digest", "ddp_parameters_digest",
+    }
+    results = {}
+    for _ in range(world_size):
+        try:
+            result = queue.get(timeout=1)
+        except Empty:
+            missing = sorted(set(range(world_size)) - results.keys())
+            raise ValueError(f"missing NCCL results for ranks {missing}") from None
+        rank = result.get("rank") if isinstance(result, dict) else None
+        if type(rank) is not int or rank not in range(world_size) or rank in results:
+            raise ValueError(f"invalid or duplicate NCCL result rank: {rank!r}")
+        missing_fields = sorted(required - result.keys())
+        if missing_fields:
+            raise ValueError(f"incomplete NCCL result for rank {rank}: missing {missing_fields}")
+        results[rank] = result
+    return [results[rank] for rank in range(world_size)]
+
+
 def main() -> int:
     n_gpus = torch.cuda.device_count()
     if n_gpus < 1:
@@ -295,7 +319,14 @@ def main() -> int:
         with TemporaryDirectory(prefix="nv-rs-nccl-") as directory:
             rendezvous = str(Path(directory) / "process-group")
             mp.spawn(_nccl_worker, args=(n_gpus, q, rendezvous), nprocs=n_gpus, join=True)
-        items = sorted([q.get() for _ in range(n_gpus)], key=lambda d: d["rank"])
+        try:
+            items = _collect_rank_results(q, n_gpus)
+        except ValueError as exc:
+            print(json.dumps({
+                "passed": False, "error": str(exc), "single_gpu": single,
+                "nccl": {"world_size": n_gpus, "all_synced": False},
+            }, allow_nan=False))
+            return 1
         ddp_finite = all(r["ddp_parameters_finite"] for r in items)
         all_synced = (
             _collectives_match_expected(items, n_gpus)
