@@ -427,7 +427,7 @@ static int parse_size(const char *text, uint64_t *out) {
     case 'm': case 'M': scale = 1ull << 20; end++; break;
     case 'g': case 'G': scale = 1ull << 30; end++; break;
     }
-    if (*end == 'i') end++;
+    if (scale > 1 && *end == 'i') end++;     /* KiB, MiB, GiB; 64iB lost its prefix and is not 64 bytes */
     if (*end == 'B' || *end == 'b') end++;
     if (*end)
         return 0;

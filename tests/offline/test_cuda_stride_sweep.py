@@ -114,6 +114,23 @@ class StrideSweepTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(self.run_tool(*args, "--print-matrix", fake=False, timeout=20).returncode, 0)
 
+    def test_binary_suffix_needs_its_prefix(self):
+        # 64iB is 64KiB or 64MiB with the prefix lost; it used to be read as 64 bytes.
+        pattern = ("--address-pattern", "P1")
+        for args in (("--min-stride", "64iB"), ("--max-stride", "512i"), ("--min-span", "64ib"),
+                     (*pattern, "--pattern-offset", "4iB")):
+            with self.subTest(args=args):
+                done = self.run_tool(*args, "--print-matrix", fake=False, timeout=20)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertEqual(done.stdout, "")
+        outputs = set()
+        for size in ("65536", "65536B", "64K", "64KB", "64Ki", "64KiB", "64kib"):
+            with self.subTest(size=size):
+                done = self.run_tool("--min-stride", size, "--print-matrix", fake=False, timeout=20)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                outputs.add(done.stdout)
+        self.assertEqual(len(outputs), 1)
+
     def test_stride_range_is_bounded(self):
         # 2^63 made `stride <<= 1` wrap to zero (an endless loop); 4096G needed a 41st summary column.
         for stride in ("9223372036854775808", "4096G", "16G"):
