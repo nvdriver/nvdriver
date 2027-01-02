@@ -153,7 +153,7 @@ static const struct kernel_param_ops nv_rs_sleep_save_vram_ops = {
     .get = param_get_int,
 };
 module_param_cb(sleep_save_vram, &nv_rs_sleep_save_vram_ops, &sleep_save_vram, 0644);
-MODULE_PARM_DESC(sleep_save_vram, "Save the video memory and the GSP-RM state of a GPU to system memory during suspend and hibernation, so the programs on it survive: 1 = if a CUDA program uses it, 2 = whatever uses it (GB20x with 580, AD10x with 615; experimental; default: 0)");
+MODULE_PARM_DESC(sleep_save_vram, "Save the video memory and the GSP-RM state of a GPU to system memory during suspend and hibernation, so the programs on it survive: 1 = if a CUDA program uses it, 2 = whatever uses it (GB20x with 580, non-GMC GA10x with 580, AD10x with 615; experimental; default: 0)");
 
 static inline bool nv_rs_rtd3_active(void)
 {
@@ -1113,12 +1113,16 @@ static suspend_state_t nv_rs_pm_target(void)
 }
 
 /* Not while video memory is exported to another device, which could use its addresses during the sleep: only the teardown
- * takes them back. */
+ * takes them back. This checks the GPU's own exports (pdev). */
 static bool nv_rs_pm_can_save(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
 {
     int save = READ_ONCE(sleep_save_vram);
 
-    return save && !nv_rs_dmabuf_any_live() && nv_rs_pm_running(pdev, owner) &&
+    /* A native RM export always uses addresses that must survive; an external DRM PRIME export
+     * blocks only while an importer has a live DMA mapping (mapped > 0). CPU mmaps are
+     * intentionally not counted: user tasks are frozen and sleep_copy restores VRAM/BAR1 in
+     * place. The PM admission block then keeps new mappings out through the save (SD-190). */
+    return save && !nv_rs_dmabuf_pm_save_blocked(pdev) && nv_rs_pm_running(pdev, owner) &&
            (save == 2 || nv_rs_uvm_gpu_in_use(nv_rs_pdev_gpu_id(pdev))) &&
            nv_rs_pm_session_alive(pdev, owner) && nv_rs_ga10x_sleep_supported(nv_rs_pdev_gpu_id(pdev));
 }
@@ -1192,11 +1196,20 @@ static bool nv_rs_pm_saved(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, 
 
     if (!nv_rs_pm_can_save(pdev, owner))
         return false;
+    /* Refuse new dma-buf mappings of this GPU before the final check, so an importer cannot map
+     * an export between the check and the save. The block stays through the save and D3hot and
+     * is removed by the successful restore, or on a refused/failed save below. */
+    (void)nv_rs_dmabuf_block_pdev_pm(pdev);
+    if (!nv_rs_pm_can_save(pdev, owner)) {
+        nv_rs_dmabuf_restore_pdev(pdev);
+        return false;
+    }
     nv_rs_modeset_notify_suspend(gpu_id);
     error = nv_rs_ga10x_sleep_save(gpu_id, hibernate);
     if (error) {
         /* the teardown stops the display again, unless it is refused and the GPU runs on */
         nv_rs_modeset_notify_resume(gpu_id);
+        nv_rs_dmabuf_restore_pdev(pdev);
         dev_warn(&pdev->dev, "video memory not saved (%d): the sleep ends the programs that use the GPU\n", error);
     }
     return error == 0;
@@ -1220,6 +1233,7 @@ static int nv_rs_pm_restore_saved(struct device *dev, struct pci_dev *pdev)
         nv_rs_acpi_sync_initial(lease);
         nv_rs_acpi_request_dnotifier(lease);
         nv_rs_pci_put(lease);
+        nv_rs_dmabuf_restore_pdev(pdev);
         nv_rs_modeset_notify_resume(gpu_id);
         return 0;
     }

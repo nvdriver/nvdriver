@@ -1412,6 +1412,82 @@ static void test_dmabuf_runtime_bar1_static_window(void)
     mock_static_limit = 0;
 }
 
+static struct dma_buf *make_external_dmabuf(u64 size)
+{
+    static const struct dma_buf_ops ext_ops = { 0 };
+    struct dma_buf_export_info info = { .ops = &ext_ops, .size = (size_t)size };
+
+    return dma_buf_export(&info);
+}
+
+static void test_pm_save_blocked_and_admission(void)
+{
+    struct pci_dev gpu = make_gpu(0xe000000000ULL, 0x10000000ULL);
+    struct pci_dev gpu2 = make_gpu(0xe000000000ULL, 0x10000000ULL);
+    struct device importer_dev = { .name = "0000:05:00.0", .is_pci = true };
+    struct nv_rs_dmabuf_extent ext = { .bar1_phys = 0xe000010000ULL, .size = 0x4000ULL };
+    struct nv_rs_dmabuf_pin pin = {
+        .gpu = 1, .offset = 0, .bytes = 0x4000ULL, .bar1_deferred = NV_RS_DMABUF_BAR1_PLACED,
+    };
+    struct dma_buf_attachment att = { .dev = &importer_dev, .peer2peer = true, .revocable = true };
+
+    /* No exports (and no pdev) never block. */
+    assert(!nv_rs_dmabuf_pm_save_blocked(NULL));
+    assert(!nv_rs_dmabuf_pm_save_blocked(&gpu));
+
+    /* A live native RM export blocks its own GPU only. */
+    struct dma_buf *db_native = nv_rs_dmabuf_export_create(
+        &gpu, 1, 2, 2, 1, 0x4000ULL, true, &ext, 1, &pin, 1);
+    assert(!IS_ERR(db_native));
+    assert(nv_rs_dmabuf_pm_save_blocked(&gpu));
+    assert(!nv_rs_dmabuf_pm_save_blocked(&gpu2));
+    assert(!nv_rs_dmabuf_pm_save_blocked(NULL));
+    dma_buf_put(db_native);
+    nv_rs_dmabuf_flush_unpins();
+    assert(!nv_rs_dmabuf_pm_save_blocked(&gpu) && gpu.refcount == 1);
+
+    /* An unmapped external DRM PRIME export does not block; a live importer mapping does. */
+    struct dma_buf *db = make_external_dmabuf(0x4000);
+    struct nv_rs_dmabuf_priv *priv = nv_rs_dmabuf_ext_register(&gpu, db, 0, 0);
+    assert(!IS_ERR(priv));
+    att.dmabuf = db;
+    assert(!nv_rs_dmabuf_pm_save_blocked(&gpu));
+    assert(!nv_rs_dmabuf_pm_save_blocked(&gpu2));
+    assert(nv_rs_dmabuf_ext_map_begin(priv) == 0);
+    assert(nv_rs_dmabuf_pm_save_blocked(&gpu));
+    assert(!nv_rs_dmabuf_pm_save_blocked(&gpu2));
+    nv_rs_dmabuf_ext_map_end(priv);
+    assert(!nv_rs_dmabuf_pm_save_blocked(&gpu));
+
+    /* peer_mapped is sticky until revoke and does not count as a live mapping. */
+    nv_rs_dmabuf_ext_mark_peer_mapped(priv);
+    assert(!nv_rs_dmabuf_pm_save_blocked(&gpu));
+
+    /* Releasing a live mapping's export removes its blocker. */
+    assert(nv_rs_dmabuf_ext_map_begin(priv) == 0);
+    assert(nv_rs_dmabuf_pm_save_blocked(&gpu));
+    nv_rs_dmabuf_ext_release(priv);
+    assert(!nv_rs_dmabuf_pm_save_blocked(&gpu));
+    dma_buf_put(db);
+
+    /* PM admission block refuses new external mappings and attachments; restore re-allows them. */
+    db = make_external_dmabuf(0x4000);
+    priv = nv_rs_dmabuf_ext_register(&gpu, db, 0, 0);
+    assert(!IS_ERR(priv));
+    att.dmabuf = db;
+    assert(nv_rs_dmabuf_ext_attach_check(priv, &att) == 0);
+    assert(nv_rs_dmabuf_block_pdev_pm(&gpu) != 0);
+    assert(nv_rs_dmabuf_ext_map_begin(priv) == -ENODEV);
+    assert(nv_rs_dmabuf_ext_attach_check(priv, &att) == -ENODEV);
+    nv_rs_dmabuf_restore_pdev(&gpu);
+    assert(nv_rs_dmabuf_ext_map_begin(priv) == 0);
+    assert(nv_rs_dmabuf_ext_attach_check(priv, &att) == 0);
+    nv_rs_dmabuf_ext_map_end(priv);
+    nv_rs_dmabuf_ext_release(priv);
+    dma_buf_put(db);
+    assert(!nv_rs_dmabuf_pm_save_blocked(&gpu));
+}
+
 static void test_p2p_page_tables(void)
 {
     struct pci_dev gpu = make_gpu(0xe000000000ULL, 0x100000ULL);
@@ -1452,6 +1528,7 @@ int main(void)
     test_multibatch_sg_coalesce_split_and_mmap();
     test_deferred_bar1_and_scoped_revocation();
     test_dmabuf_runtime_bar1_static_window();
+    test_pm_save_blocked_and_admission();
     test_p2p_page_tables();
     assert(mock_live_allocs == 0);
     assert(mock_mutex_depth == 0);

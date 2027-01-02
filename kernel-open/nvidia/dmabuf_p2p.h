@@ -151,6 +151,12 @@ void nv_rs_dmabuf_revoke_all_pdev(struct pci_dev *pdev);
 void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev);
 /* Whether an export of any GPU exists. */
 bool nv_rs_dmabuf_any_live(void);
+/* Whether an export of this GPU keeps addresses in use that it needs during sleep: a native RM
+ * export always does; an external DRM PRIME export only while an importer holds a live DMA
+ * mapping (mapped > 0). CPU mmaps are not counted: user tasks are frozen and sleep_copy restores
+ * VRAM/BAR1 in place. The PM admission block stops new mappings while the save is decided and
+ * runs (SD-190). */
+bool nv_rs_dmabuf_pm_save_blocked(struct pci_dev *pdev);
 /* The static BAR1 window now ends at static_end: revoke the exports with an address above it. As
  * with a removal, the caller then drops their pins under nv_rs_rmapi_lock. */
 void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *pdev, u64 static_end);

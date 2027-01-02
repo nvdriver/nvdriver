@@ -21,6 +21,7 @@ PRELUDE = r"""
 #include <stdlib.h>
 #include <string.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
 typedef int suspend_state_t;
 #define EIO 5
 #define EBUSY 16
@@ -104,7 +105,13 @@ static int nv_rs_ga10x_sleep_save(u32 id, bool hibernate)
 static void nv_rs_rmapi_fail_user_mappings(u32 id) { (void)id; assert(mappings_away); gone = true; }
 static void nv_rs_ga10x_sleep_discard(u32 id) { (void)id; assert(asleep); kept = false; }
 static bool unsupported; static bool nv_rs_ga10x_sleep_supported(u32 id) { (void)id; return !unsupported; }
-static bool exported; static bool nv_rs_dmabuf_any_live(void) { return exported; }
+static bool exported, exported_blocked;
+static bool pm_blocked;
+static int pm_blocks, pm_restores;
+static bool nv_rs_dmabuf_any_live(void) { return exported; }
+static bool nv_rs_dmabuf_pm_save_blocked(struct pci_dev *p) { (void)p; return exported_blocked; }
+static u64 nv_rs_dmabuf_block_pdev_pm(struct pci_dev *p) { (void)p; ++pm_blocks; pm_blocked = true; return 1; }
+static void nv_rs_dmabuf_restore_pdev(struct pci_dev *p) { (void)p; ++pm_restores; pm_blocked = false; }
 static bool nv_rs_ga10x_asleep(u32 id) { (void)id; return asleep; }
 static int idle_restarts;
 static void nv_rs_idle_restarted(struct pci_dev *p, bool back) { (void)p; (void)back; idle_restarts++; }
@@ -164,6 +171,7 @@ static void reset(void) {
     late_save = kept = channels_off = mappings_away = gone = false;
     pm_suspend_target_state = PM_SUSPEND_TO_IDLE; saves = save_error = teardowns = resumes = slept = 0;
     gate_error = 0; gate_closed = false; gate_timeouts = nv_rs_pm_gate_timeouts; boosts_paused = false; boost_calls = 0;
+    pm_blocked = false; pm_blocks = pm_restores = 0;
 }
 #define TORN_DOWN(change) do { reset(); change; assert(nv_rs_pmops_suspend(&pdev.dev) == 0); \
     assert(teardowns == 1 && gate_closed && !slept); assert(nv_rs_pmops_resume(&pdev.dev) == 0 && !gate_closed); \
@@ -289,15 +297,22 @@ int main(void) {
     /* not without a program, and not when the save fails */
     TORN_DOWN((sleep_save_vram = 1, supplied = 0, in_use = false));
     TORN_DOWN((sleep_save_vram = 1, supplied = 0, save_result = -EIO));
-    assert(displays == 0);
+    assert(displays == 0 && pm_blocks == 1 && pm_restores == 1 && !pm_blocked);
     /* 2: also for a desktop, without a CUDA program */
     reset(); sleep_save_vram = 2; supplied = 0; in_use = false;
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep && teardowns == 0);
     assert(nv_rs_pmops_resume(&pdev.dev) == 0 && !asleep && teardowns == 0 && resumes == 0 && displays == 0);
-    /* nor while another device can use its video memory */
-    exported = true;
+    /* nor while another device can use its video memory (native RM export or mapped PRIME export) */
+    exported = exported_blocked = true;
     TORN_DOWN((sleep_save_vram = 1, supplied = 0));
     TORN_DOWN((sleep_save_vram = 2, supplied = 0));
+    exported_blocked = false;
+    /* an unmapped DRM PRIME export is live but does not block the save */
+    reset(); sleep_save_vram = 1; supplied = 0;
+    assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep && teardowns == 0);
+    assert(pm_blocks == 1 && pm_blocked && pm_restores == 0);
+    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && !asleep && teardowns == 0);
+    assert(pm_restores == 1 && !pm_blocked);
     exported = false;
     /* a GPU whose GSP-RM cannot save itself is not prepared either */
     reset(); sleep_save_vram = 1; unsupported = true; quiesces = 0;

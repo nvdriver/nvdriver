@@ -3416,9 +3416,9 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `NVreg_PreserveVideoMemoryAllocations` (`kernel-open/nvidia/nv-reg.h`); only allocated memory is copied
   (`memmgrSavePowerMgmtState_KERNEL` in `mem_mgr_pwr_mgmt.c`). `nv_preempt_user_channels` in `kernel-open/nvidia/nv.c`
   revokes the programs' mappings and stops their channels at once, without a wait for running kernels.
-- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM, AD10x
-  with the 615 one) the programs are paused, their video memory and all of the kernel side's area are copied to system
-  memory, and GSP-RM saves itself. Free memory is left out, as in stock. The driver hands free memory out as zeroed, so
+- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM, non-GMC
+  GA10x with the 580 one, AD10x with the 615 one) the programs are paused, their video memory and all of the kernel side's
+  area are copied to system memory, and GSP-RM saves itself. Free memory is left out, as in stock. The driver hands free memory out as zeroed, so
   it queues the zero of the free heap again after the sleep. The system memory is reserved before the programs are
   frozen, with room for 256 MiB that they allocate until then. When they allocate more, the sleep is refused with
   `EBUSY` before any device suspends; the next one has room for it. That holds also when `s2idle_keep_gpu=1` would
@@ -3429,7 +3429,11 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   one that computes.
   With `1`, a GPU without a CUDA program is torn down as before, also when a graphics program uses it; with `2` it is
   saved whatever uses it. With either, a GPU is torn down while
-  video memory is exported to another device as a dma-buf (RM exports; not the PRIME path of the DRM driver). A GPU
+  video memory is exported to another device as a dma-buf (RM exports; for the PRIME path of the DRM driver only while an
+  importer holds a live DMA mapping, `mapped > 0`, since CPU mmaps do not count: user tasks are frozen and `sleep_copy`
+  restores VRAM/BAR1 in place). Before the final save check the driver blocks new dma-buf mappings of that GPU and keeps
+  the block through the save and D3hot; the block is removed on a successful resume or restore, or when the save is
+  refused or fails. A GPU
   with the replayable fault service (`uvm_r620_faults`) is not saved either: unless `s2idle_keep_gpu` keeps it powered, it
   is torn down. On resume or restore the driver opens the entry gate (SD-39) before user tasks run again.
   If hibernation stops after the snapshot, the saved GPU stays off until the post-hibernation notifier runs.

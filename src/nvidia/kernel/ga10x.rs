@@ -1088,7 +1088,7 @@ impl Slot {
         self.ev.store(ev, Ordering::Relaxed);
         self.gpu.store(gpu, Ordering::Relaxed);
         // SAFETY: the caller's GPU, which nothing else refers to before the slot is published. Its GSP lives as long.
-        let can_sleep = unsafe { (*gpu).gsp.as_ref() }.is_some_and(|gsp| gsp.sleep_supported());
+        let can_sleep = unsafe { (*gpu).gsp.as_ref() }.is_some_and(|gsp| gsp.idle_sleep_supported());
         self.can_sleep.store(can_sleep, Ordering::Relaxed);
         unsafe {
             nv_rs_pci_store_u32_release_for_gen(pci, self.state.as_ptr(), ACTIVE, generation) == 0
@@ -7632,6 +7632,8 @@ pub extern "C" fn nv_rs_ga10x_idle_blockers(gpu_id: u32, vram_limit: u64) -> u32
     let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     match get(gpu_id) {
         Some(g) if g.user_channels_off => idle_blocker::UNSUPPORTED,
+        // SAFETY: `gsp` is live while the slot is published, which the node lock keeps so.
+        Some(g) if g.gsp.is_null() || !unsafe { (*g.gsp).idle_sleep_supported() } => idle_blocker::UNSUPPORTED,
         Some(_) if crate::ga10x_scrub::sleep_copy::another_sleeps(gpu_id) => idle_blocker::ANOTHER_SLEEPS,
         Some(g) if g.gr0_busy(&mut 0) => idle_blocker::ENGINE,
         Some(g) => match crate::ga10x_scrub::sleep_copy::used_bytes(g) {

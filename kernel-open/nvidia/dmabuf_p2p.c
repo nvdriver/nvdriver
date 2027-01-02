@@ -130,6 +130,31 @@ bool nv_rs_dmabuf_any_live(void)
 {
     return atomic_read(&nv_rs_dmabuf_live_count) != 0;
 }
+bool nv_rs_dmabuf_pm_save_blocked(struct pci_dev *pdev)
+{
+    struct nv_rs_dmabuf_priv *priv;
+    bool blocked = false;
+
+    if (!pdev || !atomic_read(&nv_rs_dmabuf_live_count))
+        return false;
+    mutex_lock(&nv_rs_dmabuf_list_lock);
+    list_for_each_entry(priv, &nv_rs_dmabuf_list, list) {
+        if (priv->pdev != pdev)
+            continue;
+        if (!priv->external) {
+            blocked = true;
+            break;
+        }
+        mutex_lock(&priv->lock);
+        if (priv->mapped > 0)
+            blocked = true;
+        mutex_unlock(&priv->lock);
+        if (blocked)
+            break;
+    }
+    mutex_unlock(&nv_rs_dmabuf_list_lock);
+    return blocked;
+}
 static const struct nv_rs_dmabuf_extent *nv_rs_dmabuf_map_extents(const struct nv_rs_dmabuf_priv *priv,
                                                                   u32 *num);
 static int nv_rs_dmabuf_bar1_get_locked(struct nv_rs_dmabuf_priv *priv);
@@ -3990,6 +4015,7 @@ void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal 
 void nv_rs_dmabuf_revoke_all_pdev(struct pci_dev *pdev) { (void)pdev; }
 void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev) { (void)pdev; }
 bool nv_rs_dmabuf_any_live(void) { return false; }
+bool nv_rs_dmabuf_pm_save_blocked(struct pci_dev *pdev) { (void)pdev; return false; }
 void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *pdev, u64 static_end) { (void)pdev; (void)static_end; }
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev) { (void)pdev; }
 void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal) { (void)removal; }

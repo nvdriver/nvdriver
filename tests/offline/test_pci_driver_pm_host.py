@@ -14,8 +14,9 @@ then verifies:
   runtime_start failure re-revocation)
 - s2idle_keep_gpu stay-on path (suspend, suspend_noirq, resume_noirq, resume,
   and lost-during-s2idle fallback teardown)
-- sleep_save_vram + hibernation (PM notifier reserve/quiesce, dmabuf_any_live
-  exclusion, freeze/thaw image_made deferral, complete, PM_POST_HIBERNATION
+- sleep_save_vram + hibernation (PM notifier reserve/quiesce, per-GPU dmabuf PM
+  admission block/restore and save exclusion, freeze/thaw image_made deferral,
+  complete, PM_POST_HIBERNATION
   wake, failed restore restart fallback, and nv_rs_pm_restart_work retry)
 - RTD3 runtime_suspend / runtime_resume (asleep/diagnostic refusal, -EAGAIN,
   state_saved=false handoff to PCI core, permanent quarantine refusal,
@@ -563,6 +564,18 @@ struct mock_state {
     int power_supplied;
     bool uvm_in_use;
     bool dmabuf_live;
+    bool dmabuf_pm_save_blocked;
+    bool dmabuf_pm_block_active;
+    bool dmabuf_block_sets_save_blocked;
+    bool dmabuf_pm_blocked_at_sleep_save;
+    int dmabuf_block_calls;
+    int dmabuf_save_blocked_calls;
+    int dmabuf_restore_calls;
+    int dmabuf_block_calls_at_sleep_save;
+    int dmabuf_modeset_resume_blocked_calls;
+    struct pci_dev *dmabuf_block_last_pdev;
+    struct pci_dev *dmabuf_save_blocked_last_pdev;
+    struct pci_dev *dmabuf_restore_last_pdev;
 
     /* Gate mock */
     int event_seq;
@@ -1117,20 +1130,46 @@ bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, u64 s, bool quiesced) { (
 void nv_rs_modeset_clear_disp_instmem(u32 gpu_id) { (void)gpu_id; }
 bool nv_rs_modeset_unregister_gpu(u32 gpu_id) { (void)gpu_id; return true; }
 void nv_rs_modeset_notify_suspend(u32 gpu_id) { (void)gpu_id; M.modeset_suspend_calls++; }
-void nv_rs_modeset_notify_resume(u32 gpu_id) { (void)gpu_id; M.modeset_resume_calls++; }
+void nv_rs_modeset_notify_resume(u32 gpu_id) {
+    (void)gpu_id;
+    M.modeset_resume_calls++;
+    if (M.dmabuf_pm_block_active)
+        M.dmabuf_modeset_resume_blocked_calls++;
+}
 bool nv_rs_has_retained(struct device *dev) { (void)dev; return false; }
 unsigned int nv_rs_free_retained(struct device *dev) { (void)dev; return 0; }
 bool nv_rs_uvm_gpu_in_use(unsigned int gpu_id) { (void)gpu_id; return M.uvm_in_use; }
 bool nv_rs_dmabuf_any_live(void) { return M.dmabuf_live; }
+bool nv_rs_dmabuf_pm_save_blocked(struct pci_dev *pdev) {
+    M.dmabuf_save_blocked_calls++;
+    M.dmabuf_save_blocked_last_pdev = pdev;
+    return M.dmabuf_pm_save_blocked;
+}
 int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) { (void)pdev; }
-u64 nv_rs_dmabuf_block_pdev_pm(struct pci_dev *pdev) { (void)pdev; return 1; }
+u64 nv_rs_dmabuf_block_pdev_pm(struct pci_dev *pdev) {
+    M.dmabuf_block_calls++;
+    M.dmabuf_block_last_pdev = pdev;
+    M.dmabuf_pm_block_active = true;
+    if (M.dmabuf_block_sets_save_blocked)
+        M.dmabuf_pm_save_blocked = true;
+    return 1;
+}
 void nv_rs_dmabuf_block_pdev_reason(struct pci_dev *pdev, u32 reason, bool blocked) { (void)pdev; (void)reason; (void)blocked; }
 int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *pdev, unsigned long dl, bool perm) { (void)pdev; (void)dl; (void)perm; return 0; }
 void nv_rs_dmabuf_commit_pdev_suspend(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_dmabuf_commit_pdev_suspend_bounded(struct pci_dev *pdev, unsigned long dl) { (void)pdev; (void)dl; return 0; }
-void nv_rs_dmabuf_restore_pdev(struct pci_dev *pdev) { (void)pdev; }
-void nv_rs_dmabuf_restore_pdev_bounded(struct pci_dev *pdev, unsigned long dl, u64 gen) { (void)pdev; (void)dl; (void)gen; }
+void nv_rs_dmabuf_restore_pdev(struct pci_dev *pdev) {
+    M.dmabuf_restore_calls++;
+    M.dmabuf_restore_last_pdev = pdev;
+    M.dmabuf_pm_block_active = false;
+}
+void nv_rs_dmabuf_restore_pdev_bounded(struct pci_dev *pdev, unsigned long dl, u64 gen) {
+    (void)dl; (void)gen;
+    M.dmabuf_restore_calls++;
+    M.dmabuf_restore_last_pdev = pdev;
+    M.dmabuf_pm_block_active = false;
+}
 void nv_rs_dmabuf_restore_aer_pdev(struct pci_dev *pdev) { (void)pdev; }
 void nv_rs_dmabuf_invalidate_pdev_nowait(struct pci_dev *pdev) { (void)pdev; }
 void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *o, bool ok) { (void)o; (void)ok; }
@@ -1283,6 +1322,8 @@ int nv_rs_ga10x_sleep_save(u32 gpu_id, bool hibernate) {
     (void)gpu_id;
     M.sleep_save_calls++;
     M.sleep_save_last_hibernate = hibernate;
+    M.dmabuf_block_calls_at_sleep_save = M.dmabuf_block_calls;
+    M.dmabuf_pm_blocked_at_sleep_save = M.dmabuf_pm_block_active;
     if (M.sleep_save_ret == 0) {
         M.ga10x_asleep = true;
         M.ga10x_saved_image = true;
@@ -1853,16 +1894,73 @@ static void test_sleep_save_vram_and_hibernate(void)
     assert(M.cancel_dwork_calls == 1);
     assert(M.sleep_reserve_calls == 2 && M.sleep_reserve_last == false);
 
-    /* dmabuf_any_live=true blocks sleep_save_vram and falls back to normal teardown. */
+    /* A blocking export (native RM, or a mapped PRIME export) blocks sleep_save_vram and falls back to normal teardown. */
     reset_mock();
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
     *(int *)mock_param_sleep_save_vram() = 1;
     M.uvm_in_use = true;
     M.dmabuf_live = true;
+    M.dmabuf_pm_save_blocked = true;
     assert(pm->prepare(&pdev.dev) == 1);
     assert(pm->freeze(&pdev.dev) == 0);
     assert(M.sleep_save_calls == 0);
+    assert(M.runtime_stop_calls == 1);
+
+    /* Unmapped DRM PRIME exports are live but block nothing: sleep_save_vram still runs.
+     * The save path closes PM admission before its final eligibility check and keeps it
+     * closed through D3hot; saved resume restores it before modeset resumes. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    *(int *)mock_param_sleep_save_vram() = 1;
+    M.uvm_in_use = true;
+    M.dmabuf_live = true;
+    M.dmabuf_pm_save_blocked = false;
+    assert(pm->prepare(&pdev.dev) == 1);
+    assert(pm->freeze(&pdev.dev) == 0);
+    assert(M.sleep_save_calls == 1 && M.sleep_save_last_hibernate == true);
+    assert(M.dmabuf_block_calls == 1 && M.dmabuf_block_last_pdev == &pdev);
+    assert(M.dmabuf_block_calls_at_sleep_save == 1 && M.dmabuf_pm_blocked_at_sleep_save);
+    assert(M.dmabuf_restore_calls == 0 && M.dmabuf_pm_block_active);
+    assert(M.runtime_stop_calls == 0);
+    assert(pm->restore(&pdev.dev) == 0);
+    assert(M.sleep_restore_calls == 1);
+    assert(M.dmabuf_restore_calls == 1 && M.dmabuf_restore_last_pdev == &pdev);
+    assert(!M.dmabuf_pm_block_active && M.dmabuf_modeset_resume_blocked_calls == 0);
+
+    /* A failed save restores the admission block before the teardown fallback re-blocks. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    *(int *)mock_param_sleep_save_vram() = 1;
+    M.uvm_in_use = true;
+    M.sleep_save_ret = -EIO;
+    assert(pm->prepare(&pdev.dev) == 1);
+    assert(pm->suspend(&pdev.dev) == 0);
+    assert(M.sleep_save_calls == 1);
+    assert(M.dmabuf_block_calls_at_sleep_save == 1 && M.dmabuf_pm_blocked_at_sleep_save);
+    assert(M.dmabuf_block_calls == 2);
+    assert(M.dmabuf_restore_calls == 1 && M.dmabuf_restore_last_pdev == &pdev);
+    assert(M.dmabuf_pm_block_active); /* the fallback teardown re-blocks */
+    assert(M.runtime_stop_calls == 1);
+    assert(pm->resume(&pdev.dev) == 0);
+    assert(M.dmabuf_restore_calls == 2 && !M.dmabuf_pm_block_active);
+
+    /* An importer that maps after the initial eligibility check is caught by the
+     * re-check and the save gives up with the block restored. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    *(int *)mock_param_sleep_save_vram() = 1;
+    M.uvm_in_use = true;
+    M.dmabuf_block_sets_save_blocked = true;
+    assert(pm->prepare(&pdev.dev) == 1);
+    assert(pm->suspend(&pdev.dev) == 0);
+    assert(M.sleep_save_calls == 0);
+    assert(M.dmabuf_block_calls == 2 && M.dmabuf_block_last_pdev == &pdev);
+    assert(M.dmabuf_restore_calls == 1 && M.dmabuf_restore_last_pdev == &pdev);
+    assert(M.dmabuf_save_blocked_last_pdev == &pdev);
     assert(M.runtime_stop_calls == 1);
 
     /* Full hibernate save -> thaw (image_made=true) -> complete (deferred) -> PM_POST_HIBERNATION wake. */
