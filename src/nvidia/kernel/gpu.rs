@@ -3186,6 +3186,15 @@ impl VprIdentity {
         self.silicon_uuid != [0u8; 16] || self.dsn != 0
     }
 
+    fn check_older_slots(self, slots: &[RetainedVprSlot], owner_gen: u64) -> Result<(), i32> {
+        if slots.iter().any(|slot| {
+            slot.occupied && slot.owner_gen < owner_gen && self.compare_slot(slot).is_none()
+        }) {
+            return Err(-95);
+        }
+        Ok(())
+    }
+
     fn matches_slot(self, slot: &RetainedVprSlot) -> bool {
         self.compare_slot(slot) == Some(true)
     }
@@ -3338,6 +3347,7 @@ unsafe fn reserve_vpr_recovery_slot(gpu: *mut KernelGpu) -> Result<(), i32> {
         let _guard = VprRetentionGuard::lock();
         // SAFETY: `_guard` holds `RETAINED_VPR_LOCK`, so exclusive access is safe.
         let slots = &mut *RETAINED_VPR_RECOVERY.0.get();
+        id.check_older_slots(slots, owner_gen)?;
         if let Some(slot) = slots.iter_mut().find(|slot| slot.occupied && id.matches_slot(slot)) {
             if slot.reserved && slot.owner_gen != owner_gen {
                 return Err(-16);
@@ -3453,11 +3463,7 @@ unsafe fn adopt_waiting_vpr_recovery_for_open_live(gpu: *mut KernelGpu) -> Resul
         let _guard = VprRetentionGuard::lock();
         // SAFETY: `_guard` holds `RETAINED_VPR_LOCK`, so exclusive access is safe.
         let slots = &mut *RETAINED_VPR_RECOVERY.0.get();
-        if slots.iter().any(|slot| {
-            slot.occupied && slot.owner_gen < owner_gen && id.compare_slot(slot).is_none()
-        }) {
-            return Err(-95);
-        }
+        id.check_older_slots(slots, owner_gen)?;
         if slots.iter().any(|slot| {
             slot.occupied
                 && slot.owner_gen < owner_gen

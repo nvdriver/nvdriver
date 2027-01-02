@@ -9626,6 +9626,15 @@ mod pm_verify_tests {
             // A failed DSN read (all ones) is no identity, so it cannot rule out the stop.
             super::fixture_vpr_dsn(u64::MAX);
             returning.set_probe_identity(0x1a, false);
+            // The firmware request drops the register guard. Reservation must
+            // independently refuse an incomparable slot before any NVDEC write.
+            super::fixture_vpr_dsn(0);
+            {
+                let lease = returning.lease();
+                let mut guard = lease.lock_register_io().unwrap();
+                assert_eq!(guard.reserve_vpr_recovery(), Err(-95));
+                assert_eq!(guard.vpr_recovery().pending_engine(), None);
+            }
             for dsn in [0, u64::MAX, 0xffff_ffff_0000_002a, 0x0000_002a_ffff_ffff] {
                 super::fixture_vpr_dsn(dsn);
                 assert_eq!(
