@@ -178,6 +178,7 @@ mod gp107_vfe_boards;
 pub mod gp107_voltage;
 pub mod gp107_wpr;
 pub mod gp10x_boost3_governor;
+pub mod gp10x_boost3_vbios;
 pub mod gp10x_fan;
 pub mod gp10x_gr_buffers;
 pub mod gp10x_lpwr;
