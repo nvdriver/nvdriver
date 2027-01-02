@@ -1049,11 +1049,9 @@ impl ReplayableFaultRing {
     /// page no longer maps is queued (CodeRabbit comments 5118333705, 5118814526), one that still maps stays kept. A
     /// released identity moves there until its replay is acknowledged.
     ///
-    /// Returns `(released, queued)`: how many identities the re-check released and how many the
-    /// drain handed to the recovery queue, so the caller can decide whether the cancel this drain
-    /// serves still owes a `REPLAY_CANCEL_GLOBAL`.
-    fn drain_carried_to_queue(&mut self, mapper: &mut impl FaultPageMapper) -> (u32, u32) {
-        let mut released = 0u32;
+    /// Returns how many identities the drain handed to the recovery queue, so the caller can decide whether the
+    /// cancel this drain serves still owes a `REPLAY_CANCEL_GLOBAL`.
+    fn drain_carried_to_queue(&mut self, mapper: &mut impl FaultPageMapper) -> u32 {
         let mut queued = 0u32;
         // The kept identities first, compacted in place (no temporary array: the kernel object must not call
         // `memcpy`/`memset`), then the carry, whose mapped identities join them.
@@ -1063,7 +1061,6 @@ impl ReplayableFaultRing {
             let slot = self.released[offset];
             let fault = slot.to_coalesced();
             if self.recheck_maps(mapper, &fault) {
-                released += 1;
                 self.released[kept] = slot;
                 kept += 1;
                 continue;
@@ -1079,7 +1076,6 @@ impl ReplayableFaultRing {
             let slot = self.carried[offset];
             let fault = slot.to_coalesced();
             if self.recheck_maps(mapper, &fault) {
-                released += 1;
                 if !self.hold_released(&fault) {
                     self.carried[carry_kept] = slot;
                     self.carried_mapped[carry_kept] = true;
@@ -1092,7 +1088,7 @@ impl ReplayableFaultRing {
         }
         self.carried_len = carry_kept as u8;
         self.drain_stalled = false;
-        (released, queued)
+        queued
     }
 
     /// Carries the refault packets a bounded confirming refetch left unread, before a drain's cancel
@@ -2306,22 +2302,21 @@ impl ReplayableFaultRing {
         let cancel_pass = cancelled > 0 || drain_cancel || self.pending_cancel_global;
         let retained_cancel = self.pending_cancel_global;
         let carried_queued = cancel_pass && (self.carried_len > 0 || self.released_len > 0);
-        let (drain_released, drain_queued) = if cancel_pass {
+        let drain_queued = if cancel_pass {
             self.drain_carried_to_queue(mapper)
         } else {
-            (0, 0)
+            0
         };
-        // When the re-check released every carried identity and nothing else owes a cancel in this
-        // pass, the global cancel is skipped: `REPLAY_CANCEL_GLOBAL` names no fault, and it would
-        // end the waiting accesses of every other context without their identities queued, while
-        // the replay the releases owe follows the mappings that resolved them. A fatal or
-        // unserviceable fault of the batch (`cancelled`), a drain that queued identities
-        // (`drain_queued`), or a cancel retained from an earlier pass still owes it.
-        let skip_global_cancel = cancel_pass
-            && drain_released > 0
-            && drain_queued == 0
-            && cancelled == 0
-            && !retained_cancel;
+        // When the drain queued no identity and nothing else owes a cancel in this pass, the global
+        // cancel is skipped: `REPLAY_CANCEL_GLOBAL` names no fault, and it would end the waiting
+        // accesses of every other context without their identities queued, while the replay any
+        // release owes follows the mappings that resolved it. That holds whether the re-check
+        // released every carried identity or the drain found the carry and the released set empty
+        // (randomchaos7800-hub, review 6587999850): either way a cancel would have nothing queued to
+        // deliver. A fatal or unserviceable fault of the batch (`cancelled`), a drain that queued
+        // identities (`drain_queued`), or a cancel retained from an earlier pass still owes it.
+        let skip_global_cancel =
+            cancel_pass && drain_queued == 0 && cancelled == 0 && !retained_cancel;
         if cancel_pass && !skip_global_cancel {
             self.pending_cancel_global = true;
             // The cancel delivers every identity still waiting for it, the drained ones included, so the
@@ -5083,6 +5078,83 @@ mod tests {
         assert_eq!(out.replay_issued, ReplayType::Start);
         assert_eq!(ring_state.total_replays, 1);
         assert!(!ring_state.pending_replay_start);
+    }
+
+    /// A drain that finds the carry and the released set empty owes no global cancel either (randomchaos7800-hub,
+    /// review 6587999850): the cancel would have no identity to deliver, and it would end the waiting accesses of every
+    /// other context. X is carried and confirmed again, so the drain fires. Before its cancel, the unread-refault read
+    /// finds X's page mapped (X moves to the released set) and 15 more mapped refaults fill that set; the replay the
+    /// full set owes is acknowledged and empties it, and the last packet, from before that replay, maps too. The drain
+    /// then has neither a carried nor a released identity: nothing was released by its re-check and nothing queued.
+    #[test]
+    fn a_drain_with_nothing_carried_owes_no_global_cancel() {
+        const X_INST: u64 = 0x3_fbfd_4000;
+        const X_VA: u64 = 0xdead_beef_0000;
+        /// X has no range for its first three lookups (the batch, the re-check before the confirming replay, the
+        /// confirmed batch) and maps after that; every other page maps.
+        struct LateX {
+            x_lookups: u32,
+        }
+        impl FaultPageMapper for LateX {
+            fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
+                if fault.page_va == X_VA {
+                    self.x_lookups += 1;
+                    if self.x_lookups <= 3 {
+                        return FaultMapResult::NoRange;
+                    }
+                }
+                FaultMapResult::Mapped {
+                    pdb_phys: 0x1_0000_0000,
+                }
+            }
+        }
+        let x = make_pkt(X_INST, X_VA, 2, 0, true);
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            // The confirming replay makes slots 1..=18 visible: X twice, 15 mapped refaults, one more.
+            refaults: 18,
+            refaults_each: 0,
+            put_mod: 0,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 32, false).unwrap();
+        let mut carried = CoalescedFault::empty();
+        carried.inst_ptr = X_INST;
+        carried.page_va = X_VA;
+        assert!(ring_state.carry_cancelled(&carried));
+        ring_state.drain_stalled = true;
+        let mut buf = [[0u32; 8]; 32];
+        buf[0] = x;
+        buf[1] = x;
+        buf[2] = x;
+        for slot in 3..19u64 {
+            buf[slot as usize] = make_pkt(0x3_fbfd_8000, 0x7100_0000 + slot * 0x1000, 2, 0, true);
+        }
+        gpu.inner.put = 1;
+        // One distinct fault per fetch, so the confirming refetch leaves X's second refault unread.
+        let mut scratch = [CoalescedFault::empty(); 1];
+        let mut mapper = LateX { x_lookups: 0 };
+        let out = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                false,
+            )
+            .unwrap();
+        assert_eq!(mapper.x_lookups, 4, "the drain did not read X's refault");
+        assert_eq!(out.raw_fetched, 19);
+        assert_eq!((ring_state.carried_len, ring_state.released_len), (0, 0));
+        assert_eq!(out.cancelled, 0);
+        assert!(
+            !gpu.inner.writes.contains(&CANCEL_GLOBAL),
+            "a global cancel went out with no identity to deliver"
+        );
+        assert!(!ring_state.pending_cancel_global);
+        assert_eq!(ring_state.cancelled_len, 0);
     }
 
     /// A global cancel retained from an earlier pass takes the carried identities to the recovery queue before it goes
