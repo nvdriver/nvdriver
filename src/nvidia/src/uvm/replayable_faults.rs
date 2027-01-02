@@ -1133,7 +1133,7 @@ impl ReplayableFaultRing {
         // error with the released identities kept for the retry.
         // A cursor read that fails returns its error too: the ring may still hold unread refaults, so the caller keeps
         // the cancel owed for the retry instead of issuing it now (randomchaos7800-hub, PR comment 8291979215).
-        // The packets between GET and PUT when the drain's own replay goes out were written before it
+        // The packets between `cached_get` and PUT when the drain's own replay goes out were written before it
         // (`before_replay` counts those still unread), and the MMU acknowledged that replay before they are read.
         // A non-fatal one whose page maps carries no identity to keep (CodeRabbit comments 5119903558, 5120031477):
         // if the page was mapped at the replay, the replay resolved the access; if it is mapped only now, the access
@@ -2138,7 +2138,7 @@ impl ReplayableFaultRing {
 
         loop {
             let mut unconfirmed = false;
-            // Packets the GPU wrote past GET that no fetch has read yet (an error counts as unread). A global cancel
+            // Packets the GPU wrote past `cached_get` that no fetch has read yet (an error counts as unread). A global cancel
             // would end their accesses too, and their identities would not be queued.
             let unread = confirmed && self.unread_put(io).map_or(true, |put| put.is_some());
             for fault in &scratch[..fetched.coalesced_count] {
@@ -3828,6 +3828,8 @@ mod tests {
     /// 6587999850). A's refault is read and its GET write fails, so the hardware GET stays at 0; then PUT wraps to 0 with
     /// seven range-less refaults unread from `cached_get` on. Comparing PUT with the hardware GET would see an empty ring
     /// and let the drain's cancel end those accesses without their identities; read from `cached_get`, they are carried.
+    /// A defensive guard rather than a traced case: the GPU treats `PUT + 1 == GET` as full, so it stops one packet short
+    /// of this wrap; the mock writes it to pin the comparison.
     #[test]
     fn a_deferred_get_write_reads_the_refaults_a_wrapped_put_left_unread() {
         const A_VA: u64 = 0x7000_0000;
@@ -4162,6 +4164,60 @@ mod tests {
         mapper.mapped = false;
         ring_state.drain_carried_to_queue(&mut mapper);
         assert!(!ring_state.contains_cancelled(&a, usize::from(ring_state.cancelled_len)));
+    }
+
+    /// A drain whose only failure is the GET sync after its refetch finishes on the success path (the companion of
+    /// [`a_drain_a_fetch_interrupts_still_owes_its_cancel_on_the_next_pass`], whose cursor read fails too). The fetch
+    /// defers the failed GET write (`pending_get_sync`); the drain compares PUT with `cached_get`, so it reads nothing
+    /// more, the cancel goes out with the carried identities and the fatal one queued, and the owed GET write is
+    /// retried before the pass returns.
+    #[test]
+    fn a_drain_whose_get_sync_fails_once_still_cancels_and_syncs_get() {
+        let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let mapped = make_pkt(0x3_fbfd_c000, 0x7000_0000, 2, 0, true);
+        let fatal = make_pkt(0x3_fbfd_8000, 0x7f00_0000_0000, 3, 0, true);
+        let mut gpu = StuckGetGpu::new(0, 5, 1);
+        // The replay uncovers the carried identity, the mapped page and the fatal packet.
+        gpu.inner.refaults_each = 3;
+        gpu.inner.put_mod = 8;
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut fault = CoalescedFault::empty();
+        fault.inst_ptr = 0x3_fbfd_4000;
+        fault.page_va = 0xdead_beef_0000;
+        assert!(ring_state.carry_cancelled(&fault));
+        for i in 0..14_u64 {
+            fault.inst_ptr = 0x4000 + i * 0x1000;
+            fault.page_va = 0x7f10_0000_0000 + i * 0x1000;
+            assert!(ring_state.carry_cancelled(&fault));
+        }
+        let mut buf = [[0u32; 8]; 8];
+        buf[..5].copy_from_slice(&[bad, mapped, bad, mapped, fatal]);
+        gpu.inner.inner.put = 2;
+        gpu.inner.inner.writes.clear();
+        let mut scratch = [CoalescedFault::empty(); 2];
+        let out = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut OneLivePage)
+            .unwrap();
+        assert_eq!(gpu.failures, 0, "the drain's GET sync did not fail");
+        assert_eq!(
+            gpu.inner
+                .inner
+                .writes
+                .iter()
+                .filter(|&&write| write == CANCEL_GLOBAL)
+                .count(),
+            1
+        );
+        assert_eq!(ring_state.carried_len, 0);
+        // The fatal identity and the 15 carried ones reach RC recovery with that one cancel.
+        assert_eq!(out.cancelled, 16);
+        assert!(!ring_state.pending_cancel_global);
+        assert!(
+            !ring_state.pending_get_sync,
+            "the owed GET write was not retried"
+        );
+        assert_eq!(gpu.inner.inner.get, ring_state.cached_get);
     }
 
     /// A drain whose bounded refetch is interrupted still owes its cancel (CodeRabbit comment
@@ -5158,6 +5214,9 @@ mod tests {
         );
         assert!(!ring_state.pending_cancel_global);
         assert_eq!(ring_state.cancelled_len, 0);
+        // The replay the last mapped packet owes still goes out, without the cancel.
+        assert_eq!(out.replay_issued, ReplayType::Start);
+        assert!(!ring_state.pending_replay_start);
     }
 
     /// `reset` leaves the carry's mapped marks as [`ReplayableFaultRing::new`] does (randomchaos7800-hub, review
