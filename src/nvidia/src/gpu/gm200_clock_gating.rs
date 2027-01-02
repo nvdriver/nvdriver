@@ -335,11 +335,20 @@ mod tests {
             let writes = apply_blcg_slcg(&mut io, mode, &mut saved);
             assert_eq!(writes as usize, apply.len(), "{mode:?}");
             assert_eq!(io.writes, apply, "{mode:?}");
+            for &(reg, value) in &apply {
+                assert_eq!(io.regs[&reg], value, "{mode:?} reg {reg:#x}");
+            }
+            if mode == CgMode::AllPoweredBoth {
+                assert_eq!(saved.blcg.count, 83 - 1);
+            }
 
             io.writes.clear();
             let result = restore_blcg_slcg(&mut io, &saved);
             assert_eq!(result, (restore.len() as u32, false), "{mode:?}");
             assert_eq!(io.writes, restore, "{mode:?}");
+            for &(reg, value) in &restore {
+                assert_eq!(io.regs[&reg], value, "{mode:?} reg {reg:#x}");
+            }
             assert_eq!(io.regs[&fault_reg], 0xbadf_5040);
         }
     }
