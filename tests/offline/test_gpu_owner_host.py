@@ -2337,6 +2337,7 @@ static void test_runtime_kthread_and_requests(void)
     assert(M.signed_gr_active_polls == 3);
     *(bool *)mock_param_gp100_signed_gr() = true;
 
+    pdev.device = 0x15f8;
     /* Shutdown quiesce posts cancellation and waits until the signed start leaves. */
     M.signed_gr_cancel = false;
     M.signed_gr_cancel_calls = 0;

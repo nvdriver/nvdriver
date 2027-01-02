@@ -141,8 +141,10 @@ static bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p)
     return p ? p->aer_recovering : false;
 }
 static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
-struct device;
-static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return NULL; }
+struct device { unsigned short device; };
+#define to_pci_dev(dev) (dev)
+static struct device board = { .device = 0x15f8 };
+static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return &board; }
 static void nv_rs_hwmon_worker_stop(struct device *dev) { (void)dev; }
 #define dev_warn(dev, ...) ((void)(dev))
 static void msleep(unsigned int ms) { (void)ms; }
@@ -585,8 +587,10 @@ int main(void)
     reset_counters();
     owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
     owner.runtime_starting = 1;
+    board.device = 0x1db1;
     nv_rs_gpu_owner_quiesce_signed_gr(&owner);
-    assert(signed_gr_cancel_calls == 1);
+    assert(signed_gr_cancel_calls == 0);
+    board.device = 0x15f8;
     assert(owner.runtime_starting == 1);
     assert(runtime_stop_calls == 0);
 
@@ -703,6 +707,64 @@ int main(void)
 
 
 class AerRuntimeStartGateTests(unittest.TestCase):
+    def test_quiesce_with_access_held_on_unrelated_gpu(self) -> None:
+        owner = CSource(ROOT / "kernel-open/nvidia/gpu_owner.c")
+        adapter = CSource(ROOT / "kernel-open/nvidia/pci_adapter.c")
+        src_text = "\n".join((
+            r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <pthread.h>
+struct device { unsigned short device; };
+#define to_pci_dev(dev) (dev)
+struct nv_rs_pci {
+    struct device dev;
+    pthread_mutex_t access;
+    bool signed_gr_cancel, signed_gr_active, signed_gr_handoff, signed_gr_live;
+};
+struct nv_rs_gpu_owner { struct nv_rs_pci *pci; };
+static bool gp100_signed_gr = true;
+static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { return &p->dev; }
+#define mutex_lock(m) assert(!pthread_mutex_lock(m))
+#define mutex_unlock(m) assert(!pthread_mutex_unlock(m))
+#define smp_store_release(p, v) __atomic_store_n(p, v, __ATOMIC_RELEASE)
+#define smp_load_acquire(p) __atomic_load_n(p, __ATOMIC_ACQUIRE)
+#define dev_warn(dev, ...) ((void)(dev))
+#define msleep(ms) assert(false)
+static int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o)
+{ (void)o; assert(false); return 0; }
+""",
+            adapter.function("static void nv_rs_pci_publish_signed_gr_cancel_state("),
+            adapter.function("void nv_rs_pci_publish_signed_gr_cancel("),
+            adapter.function("void nv_rs_pci_cancel_signed_gr("),
+            adapter.function("bool nv_rs_pci_signed_gr_busy("),
+            adapter.function("bool nv_rs_pci_signed_gr_live("),
+            owner.function("void nv_rs_gpu_owner_quiesce_signed_gr("),
+            r"""
+int main(void)
+{
+    struct nv_rs_pci pci = { .access = PTHREAD_MUTEX_INITIALIZER };
+    struct nv_rs_gpu_owner owner = { .pci = &pci };
+
+    /* A second acquisition would block until the harness times out. */
+    mutex_lock(&pci.access);
+    pci.dev.device = 0x1db1;
+    nv_rs_gpu_owner_quiesce_signed_gr(&owner);
+    pci.dev.device = 0x15f9;
+    nv_rs_gpu_owner_quiesce_signed_gr(&owner);
+    assert(!pci.signed_gr_cancel);
+    mutex_unlock(&pci.access);
+
+    pci.dev.device = 0x15f8;
+    nv_rs_gpu_owner_quiesce_signed_gr(&owner);
+    assert(pci.signed_gr_cancel);
+    return 0;
+}
+""",
+        ))
+        with compiled_c_harness("quiesce_access", src_text, ("-std=c11", "-pthread")) as binary:
+            subprocess.run([str(binary)], check=True, timeout=5)
+
     def test_aer_recovering_blocks_runtime_start_fast_and_locked(self) -> None:
         owner = CSource(ROOT / "kernel-open/nvidia/gpu_owner.c")
         start = owner.text.index("enum nv_rs_worker_state {")

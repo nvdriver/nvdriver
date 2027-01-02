@@ -2973,6 +2973,10 @@ void nv_rs_gpu_owner_quiesce_signed_gr(struct nv_rs_gpu_owner *owner)
 
     if (!owner || !owner->pci || !gp100_signed_gr)
         return;
+    /* Match board_tested() before taking access. Even a start that has yet
+     * to publish its handoff can only enter the gate on this board. */
+    if (to_pci_dev(nv_rs_pci_device(owner->pci))->device != 0x15f8)
+        return;
     nv_rs_pci_cancel_signed_gr(owner->pci);
     while (nv_rs_pci_signed_gr_busy(owner->pci)) {
         if (waited_ms && waited_ms % 10000 == 0)
