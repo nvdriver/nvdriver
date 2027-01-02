@@ -1408,7 +1408,10 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   Use `runtime_engines=1` and `v100_hbm_ndiv=0`. After WPR setup and before GR activation,
   check the 16 GiB layout, GR size, register values and all 32 ECC counters. Within the SD-193
   traffic stop/resume sequence, write zero to 0x9a0300 then 0x9a0594, waiting 1000 PTIMER units
-  after each. Verify readbacks and ECC before continuing. Allow one attempt per module load.
+  after each. Verify readbacks and ECC before continuing. Submit at most once per module load.
+  Subsequent runtime starts verify the post-write state. A failed trial or failed verification
+  blocks later starts before HBM clock setup. A failure after submission also inhibits clock
+  restoration in the current session.
 - **Why:** a V100-SXM2 showed data-dependent byte inversions and DBEs on 3/1. In the experimental
   driver, the paired writes passed the mixed-pattern trial on two boots. DBI semantics are inferred.
   Changing 0x9a0300 alone produced silent corruption, including all FF reading as zero.

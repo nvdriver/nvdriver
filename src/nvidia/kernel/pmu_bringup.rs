@@ -3129,6 +3129,22 @@ fn run_runtime_engines(
     reload: &mut gr_bringup::GrReloadState<'_>,
     runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
 ) {
+                                static DBI_STATE: core::sync::atomic::AtomicU8 =
+                                    core::sync::atomic::AtomicU8::new(DbiAttempt::UNUSED);
+                                let pci = io.registers.pci_token();
+                                // SAFETY: the locked register owner holds the live PCI token.
+                                let dbi = if unsafe { nv_rs_v100_disable_dbi(pci) } {
+                                    match DbiAttempt::claim(&DBI_STATE, || effective_v100_hbm_ndiv(pci).ndiv) {
+                                        Ok(claim) => Some(claim),
+                                        Err(stage) => {
+                                            io.parts.notes.note(0x4442_49ff, stage);
+                                            *runtime_result = Err(RuntimeHoldError::Startup(-5));
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
                                 // SEC2 already sent the region request. The only LPQ
                                 // publication here is the optional NVDEC bootstrap.
                                 if let Some(nvdec_wpr_addr) = nvdec_wpr_addr {
@@ -5303,8 +5319,10 @@ fn run_runtime_engines(
                                     ce_ready,
                                     runtime_result,
                                     |submitted| {
-                                        v100_dbi_workaround(io, main_ctx_size, submitted)
-                                            .inspect_err(|&stage| io.parts.notes.note(0x4442_49ff, stage))
+                                        let Some(claim) = dbi else { return Ok(()) };
+                                        claim.run(submitted, |verify, sent| {
+                                            v100_dbi_workaround(io, main_ctx_size, verify, sent)
+                                        }).inspect_err(|&stage| io.parts.notes.note(0x4442_49ff, stage))
                                     },
                                     || tick_aux.hbm_session.refuse_unconfirmed_precharge(),
                                 );
@@ -5934,6 +5952,107 @@ fn v100_dbi_ecc_clean(regs: &mut LockedGpuRegisters) -> bool {
     snap.valid_subp_mask == u32::MAX && snap.total_sbe == 0 && snap.total_dbe == 0
 }
 
+// SD-5459. The immutable selector matches one BDF per module load. Claim
+// it before runtime_init_tick_aux can start or restore an HBM clock.
+#[cfg(not(nv_rs_edu_guest))]
+struct DbiAttempt<'a> {
+    state: &'a core::sync::atomic::AtomicU8,
+    next: u8,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl<'a> DbiAttempt<'a> {
+    const UNUSED: u8 = 0;
+    const BUSY: u8 = 1;
+    const VERIFIED: u8 = 2;
+    const PREFLIGHT_FAILED: u8 = 3;
+    const UNCONFIRMED: u8 = 4;
+
+    fn claim(state: &'a core::sync::atomic::AtomicU8, ndiv: impl FnOnce() -> u8) -> Result<Self, u32> {
+        use core::sync::atomic::Ordering;
+        let next = state.load(Ordering::Acquire);
+        // In particular, a failed submission must stop even a changed
+        // clock request before a new HbmSession can touch the PLL.
+        if !matches!(next, Self::UNUSED | Self::VERIFIED)
+            || state.compare_exchange(next, Self::BUSY, Ordering::AcqRel, Ordering::Acquire).is_err()
+        {
+            return Err(2);
+        }
+        let claim = Self { state, next };
+        if ndiv() != 0 {
+            return Err(1);
+        }
+        Ok(claim)
+    }
+
+    fn run(
+        mut self,
+        submitted: &mut bool,
+        attempt: impl FnOnce(bool, &mut bool) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        let verify_only = self.next == Self::VERIFIED;
+        // On re-entry a previous submission is already in effect.
+        *submitted = verify_only;
+        let result = attempt(verify_only, submitted);
+        self.next = match result {
+            Ok(()) => Self::VERIFIED,
+            Err(_) if *submitted => Self::UNCONFIRMED,
+            Err(_) => Self::PREFLIGHT_FAILED,
+        };
+        result
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for DbiAttempt<'_> {
+    fn drop(&mut self) {
+        // A skipped trial (e.g. CE setup failed) leaves the old state intact.
+        self.state.store(self.next, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[test]
+fn v100_dbi_reopen_verifies_without_resubmitting_and_latches_failures() {
+    use core::sync::atomic::AtomicU8;
+    let state = AtomicU8::new(DbiAttempt::UNUSED);
+    let claim = || DbiAttempt::claim(&state, || 0).unwrap();
+    let first = claim();
+    assert!(DbiAttempt::claim(&state, || panic!()).is_err());
+    drop(first);
+    let mut submitted = false;
+    for expected in [false, true, true] {
+        claim().run(&mut submitted, |verify, sent| {
+            assert_eq!(verify, expected);
+            assert_eq!(*sent, expected);
+            *sent = true;
+            Ok(())
+        }).unwrap();
+    }
+    assert_eq!(claim().run(&mut submitted, |_, _| Err(5)), Err(5));
+    assert!(submitted);
+    assert!(DbiAttempt::claim(&state, || panic!()).is_err());
+
+    for sent in [false, true] {
+        let state = AtomicU8::new(DbiAttempt::UNUSED);
+        let trial = DbiAttempt::claim(&state, || 0).unwrap();
+        assert_eq!(trial.run(&mut submitted, |_, flag| {
+            *flag = sent;
+            Err(0x9a0300)
+        }), Err(0x9a0300));
+        assert_eq!(submitted, sent);
+        for ndiv in [0, 65] {
+            let mut read = false;
+            let retry = DbiAttempt::claim(&state, || {
+                read = true;
+                ndiv
+            });
+            assert!(matches!(retry, Err(2)));
+            assert!(!read);
+        }
+    }
+}
+
 // SD-5459. Once submitted, even a clean PMU reply needs good readbacks
 // and a clean ECC snapshot before teardown can safely restore the clock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -5997,33 +6116,34 @@ fn v100_dbi_startup_preserves_ce_errors_and_inhibits_only_after_submission() {
 fn v100_dbi_workaround(
     io: &mut PmuIo<'_, '_>,
     main_ctx_size: u64,
+    verify_only: bool,
     submitted: &mut bool,
 ) -> Result<(), u32> {
-    use core::sync::atomic::{AtomicBool, Ordering};
     use nv_rs_core::gpu::hbm_precharge as rp;
-    static STARTED: AtomicBool = AtomicBool::new(false);
     let pci = io.registers.pci_token();
-    // SAFETY: the locked register owner retains this token throughout startup.
-    if !unsafe { nv_rs_v100_disable_dbi(pci) } {
-        return Ok(());
-    }
     if io.parts.computed.usable != 16 << 30 || main_ctx_size != 0x111800
         || effective_v100_hbm_ndiv(pci).ndiv != 0 {
         return Err(1);
     }
-    if STARTED.swap(true, Ordering::AcqRel) {
-        return Err(2);
-    }
+    // VBIOS board configuration signatures (ROM offsets 0x8f41 and
+    // 0x8ef3). Check whole words without inferring individual fields.
+    // NV_PFB_FBPA_ECC_CONTROL bit 0 must still report ECC enabled.
     for (reg, mask, expected) in [
         (0x9a0200, u32::MAX, 0x06901800), (0x9a0204, u32::MAX, 0x02669000),
-        (0x9a050c, 1, 1), (rp::FBPA_CONFIG0, 0x7f000000, rp::STOCK_RP << 24),
+        (0x9a050c, 1, 1),
     ] {
         if !io.registers.read32(reg).is_ok_and(|v|
             !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && v & mask == expected) {
             return Err(reg);
         }
     }
+    if !io.registers.read32(rp::FBPA_CONFIG0).is_ok_and(|v| rp::precharge_confirmed(true, v)) {
+        return Err(rp::FBPA_CONFIG0);
+    }
     for after in [false, true] {
+        if verify_only && !after {
+            continue;
+        }
         for (reg, expected) in [
             (rp::V100_MR, if after { 0 } else { 3 }),
             (rp::V100_FBIO, if after { 0 } else { 0x101 }),

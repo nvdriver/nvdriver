@@ -165,16 +165,25 @@ sudo dmesg | grep -iE '444249|Xid|DBE|HBM2'
 | Bringup note | Meaning |
 |---|---|
 | `44424900 00000001` | About to submit the sequence |
-| `44424901 00000001` | Sequence, readbacks and ECC checks passed |
+| `44424901 00000001` | Readbacks and ECC checks passed |
 | `444249ff` | Failure. The next word identifies the stage or register |
 
 Require the success note for the target device. The
 [driver](../src/nvidia/kernel/pmu_bringup.rs) checks the board configuration
 and ECC state, then uses the [22-word sequence](../src/nvidia/src/gpu/hbm_precharge.rs)
-once per module load. It writes zero to `0x9a0300`, waits 1,000 PTIMER
+at most once per module load. It writes zero to `0x9a0300`, waits 1,000 PTIMER
 units, writes zero to `0x9a0594`, waits another 1,000 units and resumes
 traffic. It checks that `0x9a0390` and `0x9a0394` retain their expected
-values. The experimental pattern generators and tracing tools are absent
+values.
+
+Opening a client on an already running GPU does not repeat initialisation.
+If the runtime starts again during the same module load after a successful
+trial, the driver checks the board, the zero settings and ECC again without
+resubmitting the script. A reset that restored the original values will fail
+this check. After a failed trial or failed recheck, reboot before trying
+again. Later starts are refused before HBM clock setup.
+
+The experimental pattern generators and tracing tools are absent
 from the patch.
 
 ## Back to the original test
