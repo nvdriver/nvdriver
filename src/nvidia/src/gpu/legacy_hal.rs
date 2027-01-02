@@ -2087,6 +2087,13 @@ pub mod pre_gsp_boot {
         Ok(())
     }
 
+    /// The bounds a decoded GM107 GR netlist record (`0x1147e08`) is parsed with.
+    pub const GM107_GR_NETLIST_LIMITS: crate::gpu::gr_netlist::Limits =
+        crate::gpu::gr_netlist::Limits {
+            max_bytes: GM107_GR_NETLIST_MAX_BYTES,
+            max_regions: 4096,
+        };
+
     /// Parses regions 0..4 (FECS data, FECS code, GPCCS data, GPCCS code) from a decoded
     /// GM107 GR netlist record (`0x1147e08`).
     pub fn extract_gm107_fecs_images(
@@ -2095,14 +2102,8 @@ pub mod pre_gsp_boot {
         if netlist_bytes.is_empty() || netlist_bytes.len() > GM107_GR_NETLIST_MAX_BYTES {
             return Err(Gm107FecsError::NetlistInvalid);
         }
-        let parsed = crate::gpu::gr_netlist::Netlist::parse(
-            netlist_bytes,
-            crate::gpu::gr_netlist::Limits {
-                max_bytes: GM107_GR_NETLIST_MAX_BYTES,
-                max_regions: 4096,
-            },
-        )
-        .map_err(|_| Gm107FecsError::NetlistInvalid)?;
+        let parsed = crate::gpu::gr_netlist::Netlist::parse(netlist_bytes, GM107_GR_NETLIST_LIMITS)
+            .map_err(|_| Gm107FecsError::NetlistInvalid)?;
         let fecs_dmem = parsed.get(0).ok_or(Gm107FecsError::NetlistInvalid)?.bytes;
         let fecs_imem = parsed.get(1).ok_or(Gm107FecsError::NetlistInvalid)?.bytes;
         let gpccs_dmem = parsed.get(2).ok_or(Gm107FecsError::NetlistInvalid)?.bytes;
@@ -2582,14 +2583,35 @@ pub mod pre_gsp_boot {
 
     /// Full standalone GM107 FECS/GPCCS non-secure boot: resets PGRAPH, waits for Falcon
     /// scrubbing, loads and verifies FECS/GPCCS netlist images, starts GPCCS then FECS,
-    /// and discovers GR context buffer sizes via `0x409800`.
-    pub fn boot_gm107_fecs_gpccs(
+    /// and discovers GR context buffer sizes via `0x409800`. No PGRAPH setup runs between
+    /// reset and load; [`boot_gm107_fecs_gpccs_with_gr_init`] adds it.
+    pub fn boot_gm107_fecs_gpccs<R: crate::gpu::registers::RegisterIo>(
         chip: ChipId,
         images: &Gm107FecsImages<'_>,
-        io: &mut impl crate::gpu::registers::RegisterIo,
+        io: &mut R,
         delay_us: &mut impl FnMut(u32),
     ) -> Result<Gm107FecsSizes, Gm107FecsFailure> {
+        boot_gm107_fecs_gpccs_with_gr_init(chip, images, io, delay_us, |_| Ok(()))
+    }
+
+    /// [`boot_gm107_fecs_gpccs`] with `gr_init` (the PGRAPH non-context setup,
+    /// `gm107_gr_init::init`) run between the reset and the Falcon load, where stock 580.178.04
+    /// runs its GR HAL setup. A `gr_init` error is cleaned up like a load error.
+    pub fn boot_gm107_fecs_gpccs_with_gr_init<R: crate::gpu::registers::RegisterIo>(
+        chip: ChipId,
+        images: &Gm107FecsImages<'_>,
+        io: &mut R,
+        delay_us: &mut impl FnMut(u32),
+        gr_init: impl FnOnce(&mut R) -> Result<(), NvStatus>,
+    ) -> Result<Gm107FecsSizes, Gm107FecsFailure> {
         reset_gm107_gr_and_wait_scrub(chip, io, delay_us)?;
+        if let Err(status) = gr_init(io) {
+            let recovered = cleanup_gm107_gr_after_error(io, delay_us, true, true, None);
+            return Err(Gm107FecsFailure {
+                error: Gm107FecsError::Register(status),
+                recovered,
+            });
+        }
         load_and_start_gm107_fecs_gpccs(chip, images, io, delay_us)
     }
 
@@ -5149,6 +5171,52 @@ mod tests {
             assert_eq!(waited, 0);
             assert!(io.started.is_empty());
         }
+    }
+
+    #[test]
+    fn gm107_fecs_boot_runs_gr_init_between_reset_and_load() {
+        let imgs = pre_gsp_boot::Gm107FecsImages {
+            fecs_dmem: &[1, 2, 3, 4],
+            fecs_imem: &[5, 6, 7, 8],
+            gpccs_dmem: &[9, 10, 11, 12],
+            gpccs_imem: &[13, 14, 15, 16],
+        };
+        let mut io = MockGm107FecsBar0::new();
+        let mut ran = false;
+        let sizes = pre_gsp_boot::boot_gm107_fecs_gpccs_with_gr_init(
+            chip::ChipId::Gm107,
+            &imgs,
+            &mut io,
+            &mut |_| {},
+            |io: &mut MockGm107FecsBar0| {
+                // Reset pulsed, PGRAPH enabled again and both scrubs done; no Falcon loaded or
+                // started yet.
+                assert_eq!(io.pgraph_reset_pulses, 1);
+                assert_ne!(io.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH, 0);
+                assert_eq!((io.fecs_scrub_polls, io.gpccs_scrub_polls), (0, 0));
+                assert!(io.started.is_empty() && io.fecs_imem.is_empty());
+                ran = true;
+                Ok(())
+            },
+        );
+        assert!(ran && sizes.is_ok());
+        assert_eq!(io.started, std::vec![(0x0041_a130, 2), (0x0040_9100, 2)]);
+
+        let mut io = MockGm107FecsBar0::new();
+        assert_eq!(
+            pre_gsp_boot::boot_gm107_fecs_gpccs_with_gr_init(
+                chip::ChipId::Gm107,
+                &imgs,
+                &mut io,
+                &mut |_| {},
+                |_| Err(NvStatus::INVALID_ARGUMENT),
+            ),
+            Err(pre_gsp_boot::Gm107FecsFailure {
+                error: pre_gsp_boot::Gm107FecsError::Register(NvStatus::INVALID_ARGUMENT),
+                recovered: true,
+            })
+        );
+        assert!(io.started.is_empty() && io.fecs_imem.is_empty());
     }
 
     #[test]
