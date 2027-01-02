@@ -23,7 +23,13 @@ mod gp104_bar1_dynamic;
 mod gp104_pmu_i2c;
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(dead_code)]
+mod gp104_video;
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
 mod gp104_video_fw;
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+mod gp104_video_io;
 #[allow(dead_code)]
 mod dma;
 #[cfg(not(nv_rs_edu_guest))]
@@ -174,6 +180,7 @@ mod uvm_kchan;
 #[cfg(not(nv_rs_edu_guest))]
 mod uvm_r620;
 mod uvm_node;
+mod vgpu_ffi;
 #[allow(dead_code)]
 mod vram;
 #[allow(dead_code)]
@@ -428,6 +435,19 @@ pub extern "C" fn nv_rs_pci_admitted(
     // only returns a module parameter that is fixed at load.
     let inventory = unsafe { nv_rs_hardware_inventory() };
     nv_rs_core::hardware::claim_allowed(device, inventory, named)
+}
+
+/// Returns whether the user opted in via `experimental_kepler=1` (default: `false`).
+/// Used to keep upcoming Kepler runtime and standalone `nvidia_rs_kepler_drm.ko`
+/// display wiring fail-closed (`-EOPNOTSUPP`) by default.
+#[allow(dead_code)]
+pub(crate) fn experimental_kepler_enabled() -> bool {
+    unsafe extern "C" {
+        fn nv_rs_experimental_kepler() -> bool;
+    }
+    // SAFETY: gpu_owner.c defines this with the same signature; it takes no arguments and
+    // only returns a module parameter that is fixed at load.
+    unsafe { nv_rs_experimental_kepler() }
 }
 
 /// CPU manager startup precedes PCI registration; shutdown follows all owner
