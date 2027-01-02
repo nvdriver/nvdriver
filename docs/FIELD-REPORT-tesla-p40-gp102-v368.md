@@ -3,8 +3,10 @@
 On 2026-12-29 one bare-metal Tesla P40 (`10de:1b38`, GP102GL, 24 GiB GDDR5) ran
 the same LLM workloads first on the `nvdriver` `v3.6.8` development test build
 and then on NVIDIA `580.178.04` on the same machine and userspace. These are
-historical physical-card measurements from a development test build. They do not
-establish full parity or Boost 3.0 clock support on current `master`.
+historical physical-card measurements from a development test build; the archive
+does not record the exact `nvdriver` commit SHA, inference engine revision, or
+model file digests. They do not establish full parity or Boost 3.0 clock support
+on current `master`.
 
 ## Setup
 
@@ -28,13 +30,15 @@ Each figure is a single run (nvdriver first, stock second).
 | Qwen4 decode: code (`temp=0.7`) | 81.53 | 81.53 | 0.0% | identical (`token_ids_sha`) |
 | Qwen4 decode: reasoning (`temp=0.7`) | 75.20 | 75.25 | -0.1% | identical (`token_ids_sha`) |
 | Qwen4 decode: story (`temp=0.8`) | 69.90 | 70.36 | -0.7% | identical (`token_ids_sha`) |
-| Qwen4 prefill: 4K prompt | 917.48 | 922.07 | -0.5% | identical (`token_ids_sha`) |
-| Qwen4 prefill: 16K prompt | 909.41 | 923.56 | -1.5% | identical (`token_ids_sha`) |
-| Qwen4 prefill: 32K prompt | 880.27 | 894.62 | -1.6% | identical (`token_ids_sha`) |
+| Qwen4 prefill: 4K prompt | 917.48 | 922.07 | -0.5% | found passphrase (no `token_ids_sha`) |
+| Qwen4 prefill: 16K prompt | 909.41 | 923.56 | -1.5% | found passphrase (no `token_ids_sha`) |
+| Qwen4 prefill: 32K prompt | 880.27 | 894.62 | -1.6% | found passphrase (no `token_ids_sha`) |
 | NemoChonk 95B decode (160 tok, `temp=0.7`) | 37.71 | 37.40 | +0.8% | differs (draft non-deterministic) |
 
-- All nine Qwen4 runs produced identical token sequences (`token_ids_sha`) on
-  both drivers; throughput was within 0.0–0.9% on decode and 0.5–1.6% on prefill.
+- All six Qwen4 decode runs produced identical `token_ids_sha` on both drivers,
+  and all three prefill runs retrieved the embedded passphrase (`summary.json`
+  does not record `token_ids_sha` for the prefill cases); throughput was within
+  0.0–0.9% on decode and 0.5–1.6% on prefill.
 - NemoChonk 95B is a single 160-token run per driver and its drafted outputs also
   vary between repeated runs on the same driver, so 37.71 vs. 37.40 tok/s should
   be read as level rather than a win.
@@ -48,15 +52,19 @@ Each figure is a single run (nvdriver first, stock second).
   at 3615 MHz). nvdriver stayed at 1531 MHz core / 3615 MHz memory and 51–52 W.
 - **Card empty, idle:** nvdriver settled at **15.77 W** average (`15.74–15.84 W`
   across 15 samples in `empty_idle_after`, core 139–531 MHz, memory 405 MHz).
-  On stock, polling the unused card with `nvidia-smi` woke it to 3615 MHz memory
-  and ~43.5–44.3 W; during the void run below (where the other card kept the
-  driver open), the idle P40 averaged **10.7 W** (`9.3–14.2 W` across 61 samples).
+  On stock, polling the unused card with `nvidia-smi` read ~43.5–44.3 W at
+  3615 MHz memory, while during the void run below (where the companion GPU kept
+  the driver open), the idle P40 averaged **10.7 W** (`9.3–14.2 W` across 61
+  samples). Polling waking the otherwise-unused card is the likely explanation
+  for the ~44 W readings, though this was not tested separately.
 
 ## Caveats and Exclusions
 
 - The first stock NemoChonk-95B run (`runs/bench-stock-p40`) mistakenly targeted
   the companion GTX 1080 Ti and is void; the table uses the clean P40 rerun in
   `runs/bench-stock-p40-rerun`.
+- The archive does not identify the exact `nvdriver` commit SHA, inference
+  engine revision, or model file digests.
 - Fixed driver order (nvdriver first, stock second) and one run per prompt;
   ~1% deltas are within normal run-to-run variance.
 - Power figures are self-reported by each driver (hwmon on nvdriver, `nvidia-smi`
