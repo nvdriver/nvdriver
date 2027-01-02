@@ -169,16 +169,16 @@ fn required_dcb_subtable<'a>(
     rom.get(ptr..).ok_or(err)
 }
 
-fn required_perf_table<'a>(
+fn required_bit_table<'a>(
     rom: &'a [u8],
     perf: &[u8],
     ptr_offset: usize,
     err: Boost3Refusal,
 ) -> Result<&'a [u8], Boost3Refusal> {
-    optional_perf_table(rom, perf, ptr_offset, err)?.ok_or(err)
+    optional_bit_table(rom, perf, ptr_offset, err)?.ok_or(err)
 }
 
-fn optional_perf_table<'a>(
+fn optional_bit_table<'a>(
     rom: &'a [u8],
     perf: &[u8],
     ptr_offset: usize,
@@ -206,12 +206,12 @@ fn parse_gpc_clock_domain_oc_range(rom: &[u8]) -> Result<Option<(i32, i32)>, Boo
     const MAX_CLOCK_DOMAINS: usize = 32;
     let clock = gp107_voltage::locate_token_v2(rom, rom_bit::BitTokenId::Clock)
         .map_err(|_| Boost3Refusal::FactoryOcTable)?;
-    let ptr = le::get::u32(clock, BIT_C_CLOCK_DOMAINS_PTR)
-        .filter(|&p| p != 0)
-        .ok_or(Boost3Refusal::FactoryOcTable)?;
-    let tbl = rom
-        .get(ptr as usize..)
-        .ok_or(Boost3Refusal::FactoryOcTable)?;
+    let tbl = required_bit_table(
+        rom,
+        clock,
+        BIT_C_CLOCK_DOMAINS_PTR,
+        Boost3Refusal::FactoryOcTable,
+    )?;
     let version = *tbl.first().ok_or(Boost3Refusal::FactoryOcTable)?;
     if !matches!(version, 0x10 | 0x35) {
         return Err(Boost3Refusal::FactoryOcTable);
@@ -240,7 +240,7 @@ fn parse_gpc_clock_domain_oc_range(rom: &[u8]) -> Result<Option<(i32, i32)>, Boo
 /// `targets`).
 fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refusal> {
     const MAX_FACTORY_OC_ROWS: usize = 32;
-    let Some(tbl) = optional_perf_table(
+    let Some(tbl) = optional_bit_table(
         rom,
         perf,
         BIT_P_FACTORY_OC_PTR,
@@ -278,7 +278,14 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
     if total_bytes > tbl.len() {
         return Err(Boost3Refusal::FactoryOcTable);
     }
-    if delta_cnt == 0 {
+    let deltas = &tbl[hsz..hsz + deltas_bytes];
+    let targets = &tbl[hsz + deltas_bytes..total_bytes];
+    // Match stock `nvml_ctrl::factory_oc`: after validating both array extents, treat wholly
+    // unused zero rows as absent (0 delta) before requiring the `BIT 'C'` Clock Domains table.
+    let row_used = |row: &[u8]| row[0] > 1 || le::get::u32(row, 1).is_none_or(|v| v != 0);
+    let any_used = (delta_cnt > 0 && deltas.chunks_exact(delta_esz).any(row_used))
+        || (target_cnt > 0 && targets.chunks_exact(target_esz).any(row_used));
+    if !any_used || delta_cnt == 0 {
         return Ok(0);
     }
     let Some((min_mhz, max_mhz)) = parse_gpc_clock_domain_oc_range(rom)? else {
@@ -309,7 +316,7 @@ const MAX_THERMAL_POLICY_ENTRIES: usize = 16;
 const MAX_ICCSENSE_ENTRIES: usize = 16;
 
 fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal> {
-    let tbl = required_perf_table(rom, perf, BIT_P_VOLT_RAIL_PTR, Boost3Refusal::VoltRailTable)?;
+    let tbl = required_bit_table(rom, perf, BIT_P_VOLT_RAIL_PTR, Boost3Refusal::VoltRailTable)?;
     let (header, entries, esz) =
         checked_vbios_table(tbl, 0x10, 5, 11, false, Boost3Refusal::VoltRailTable)?;
     if usize::from(header[3]) > MAX_VOLT_RAIL_ENTRIES || !matches!(header[4], 0 | 1) {
@@ -323,7 +330,7 @@ fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal>
 }
 
 fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boost3Refusal> {
-    let tbl = required_perf_table(
+    let tbl = required_bit_table(
         rom,
         perf,
         BIT_P_POWER_POLICY_PTR,
@@ -363,7 +370,7 @@ fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boo
 /// [`Boost3Refusal::VoltRailTable`]. Enforces the scaled S11.5 fixed-point range
 /// `[MIN_THERMAL_TARGET_C << 5, DEFAULT_THERMAL_TARGET_C << 5]` before converting to whole degrees.
 fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<Option<u32>, Boost3Refusal> {
-    let Some(tbl) = optional_perf_table(
+    let Some(tbl) = optional_bit_table(
         rom,
         perf,
         BIT_P_THERM_POLICY_PTR,
@@ -427,7 +434,7 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
         checked_dcb_table(ext_tail, 0x40, 4, 4, false, Boost3Refusal::Ina3221Vbios)?;
 
     // BIT 'P' +0x28 Power Sensors / ICCSENSE v2.0 (Nouveau bios/iccsense.c + PMGR_27 mmiotrace).
-    let ps = required_perf_table(rom, perf, BIT_P_ICCSENSE_PTR, Boost3Refusal::Ina3221Vbios)?;
+    let ps = required_bit_table(rom, perf, BIT_P_ICCSENSE_PTR, Boost3Refusal::Ina3221Vbios)?;
     let (ps_hdr, ps_entries, ps_esz) =
         checked_vbios_table(ps, 0x20, 8, 13, false, Boost3Refusal::Ina3221Vbios)?;
     if usize::from(ps_hdr[3]) > MAX_ICCSENSE_ENTRIES {
@@ -555,16 +562,20 @@ mod tests {
 
     const GP102_BOOT0: u32 = 0x1320_00a1;
 
+    fn update_bit_header_checksum(rom: &mut [u8], bit_off: usize) {
+        let sum = rom[bit_off..bit_off + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit_off + 11] = 0u8.wrapping_sub(sum);
+    }
+
     fn write_bit_perf_header(rom: &mut [u8], bit_off: usize, perf_off: u16, perf_len: u16) {
         rom[bit_off..bit_off + 6].copy_from_slice(b"\xff\xb8BIT\x00");
         rom[bit_off + 6..bit_off + 8].copy_from_slice(&0x0100u16.to_le_bytes());
         rom[bit_off + 8] = 12;
         rom[bit_off + 9] = 6;
         rom[bit_off + 10] = 1;
-        let sum = rom[bit_off..bit_off + 11]
-            .iter()
-            .fold(0u8, |acc, &b| acc.wrapping_add(b));
-        rom[bit_off + 11] = 0u8.wrapping_sub(sum);
+        update_bit_header_checksum(rom, bit_off);
         let tok = bit_off + 12;
         rom[tok] = b'P';
         rom[tok + 1] = 2;
@@ -582,10 +593,7 @@ mod tests {
     ) {
         let idx = usize::from(rom[bit_off + 10]);
         rom[bit_off + 10] = (idx + 1) as u8;
-        let sum = rom[bit_off..bit_off + 11]
-            .iter()
-            .fold(0u8, |acc, &b| acc.wrapping_add(b));
-        rom[bit_off + 11] = 0u8.wrapping_sub(sum);
+        update_bit_header_checksum(rom, bit_off);
         let tok = bit_off + 12 + idx * 6;
         rom[tok] = b'C';
         rom[tok + 1] = 2;
@@ -888,6 +896,16 @@ mod tests {
         assert_eq!(
             Boost3VbiosConfig::from_rom(&no_bit_c, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::FactoryOcTable)
+        );
+        // Wholly unused zero Factory OC arrays return 0 even without a `BIT 'C'` token.
+        let mut unused_oc_no_bit_c = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        unused_oc_no_bit_c[0x112] = b'X';
+        unused_oc_no_bit_c[0x0886] = 0; // type=0, delta=0
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&unused_oc_no_bit_c, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                .unwrap()
+                .factory_delta_khz,
+            0
         );
 
         // Table-driven refusal precedence when multiple tables are broken simultaneously:
