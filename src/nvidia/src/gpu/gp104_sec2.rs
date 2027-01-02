@@ -102,6 +102,9 @@ impl<R: RegisterIo, W: FnMut()> Bus<'_, R, W> {
     }
     fn cursors(&mut self, head_reg: u32, tail_reg: u32, ring: Ring) -> Result<(u32, u32), Error> {
         let (h, t) = (self.io.read32(head_reg)?, self.io.read32(tail_reg)?);
+        if is_pri_error(h) || is_pri_error(t) {
+            return Err(Error::Malformed);
+        }
         if !ring.contains(h) || !ring.contains(t) {
             return Err(Error::Malformed);
         }
@@ -295,5 +298,50 @@ mod tests {
         assert_eq!((r, c.started, le::idx::u32(&c.mem, 36)), (Ok(()), 2, 0x400));
         let (r, c, _) = Sec2::run(10, |c| c.status = 7);
         assert_eq!((r, c.r[3]), (Err(Rejected(Firmware(7))), B + 0xa0));
+    }
+    #[test]
+    fn recv_accepts_a_wrapped_reply_and_cursors_reject_fault_words() {
+        let ring = Ring(EMEM_BASE + 0x80, EMEM_BASE + 0x100);
+        for fault in [u32::MAX, 0xbad0_0000] {
+            let mut c = Sec2 {
+                mem: [0; 256],
+                pos: 0,
+                r: [EMEM_BASE, EMEM_BASE, fault, fault],
+                status: 0,
+                started: 0,
+            };
+            let mut waits = 0;
+            let result = {
+                let mut bus = Bus {
+                    io: &mut c,
+                    polls: 3,
+                    wait: || waits += 1,
+                };
+                bus.recv(ring, Fecs, 0)
+            };
+            assert_eq!(result, Err(Malformed));
+            assert_eq!(waits, 0, "a fault word fails closed without polling");
+        }
+        // MSG_HEAD wrapped past the ring start while MSG_TAIL still points at the old slot:
+        // recv must read the reply from ring.0 and advance MSG_TAIL to ring.0 + 16.
+        let mut c = Sec2 {
+            mem: [0; 256],
+            pos: 0,
+            r: [EMEM_BASE, EMEM_BASE, EMEM_BASE + 0x90, EMEM_BASE + 0xa0],
+            status: 0,
+            started: 0,
+        };
+        c.mem[0x80..0x90].copy_from_slice(&pkt(0, 0, 0, 2));
+        {
+            let mut bus = Bus {
+                io: &mut c,
+                polls: 10,
+                wait: || {},
+            };
+            assert_eq!(bus.recv(ring, Fecs, 0), Ok(()));
+        }
+        assert_eq!(c.r[2], EMEM_BASE + 0x90);
+        assert_eq!(c.r[3], EMEM_BASE + 0x90);
+        assert_eq!(c.pos, 0x90, "reply read from ring.0");
     }
 }
