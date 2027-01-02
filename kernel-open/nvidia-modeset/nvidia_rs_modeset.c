@@ -5359,6 +5359,9 @@ static bool kms_bar1_outside_pascal_window(const struct nv_rs_kms_device *dev,
 	if (dev->caps.is_gsp_rm || (dev->caps.arch_family & 0x1f0U) != 0x130U ||
 	    dev->caps.arch_family == 0x130U)
 		return false;
+	/* A BAR1 smaller than the window gets no identity map, so its buffers keep bar1_phys as before. */
+	if (dev->caps.bar1_size < NV_RS_KMS_BAR1_IDENTITY_BYTES)
+		return false;
 	return vram_off + size > NV_RS_KMS_BAR1_IDENTITY_BYTES;
 }
 
