@@ -75,7 +75,7 @@ def collect_citations(paths: list[Path], root: Path = ROOT) -> dict[str, list[st
             raise FileNotFoundError(f"source path not found: {p}")
     if not files:
         raise ValueError("no source files found under requested paths")
-    for f in files:
+    for f in dict.fromkeys(files):
         try:
             rel = str(f.relative_to(root))
         except ValueError:

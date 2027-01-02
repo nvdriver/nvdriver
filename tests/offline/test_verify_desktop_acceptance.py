@@ -166,10 +166,12 @@ ps() { return 0; }
             (drm / "card0/device").mkdir(parents=True)
             (drm / "card0/device/vendor").write_text("0x8086\n")
             (drm / "card0-HDMI-A-1").mkdir(parents=True)
+            (drm / "card0-HDMI-A-1/status").write_text("connected\n")
             (drm / "card0-HDMI-A-1/modes").write_text("1920x1080\n")
             (drm / "card1/device").mkdir(parents=True)
             (drm / "card1/device/vendor").write_text("0x10de\n")
             (drm / "card1-DP-1").mkdir(parents=True)
+            (drm / "card1-DP-1/status").write_text("connected\n")
             (drm / "card1-DP-1/modes").write_text("1280x720\n")
 
             # Must not match card0's mode when looking for 1920x1080 on NVIDIA card1.
@@ -192,6 +194,31 @@ ps() { return 0; }
             )
             self.assertEqual(p_safe.returncode, 0, p_safe.stderr)
             self.assertFalse(marker.exists())
+
+    def test_connected_mode_probe_requires_a_full_match_on_a_connected_output(self) -> None:
+        helpers = _source_helpers_snippet()
+        with tempfile.TemporaryDirectory() as tmp:
+            drm = Path(tmp)
+            for name, status, modes in (
+                ("card1-DP-1", "connected\n", ""),
+                ("card1-DP-2", "disconnected\n", "800x600\n"),
+            ):
+                connector = drm / name
+                connector.mkdir()
+                (connector / "status").write_text(status)
+                (connector / "modes").write_text(modes)
+            command = [
+                "bash", "-c",
+                f'{helpers}\nfind_nvidia_drm_card() {{ echo card1; }}\n'
+                'DRM_SYSFS_ROOT=$1 EXPECTED_MODE_PATTERN=$2 run_connected_mode_probe',
+                "test", str(drm),
+            ]
+            self.assertEqual(subprocess.run([*command, "800x600"], check=False).returncode, 1)
+            (drm / "card1-DP-1/modes").write_text("1800x600\n")
+            self.assertEqual(subprocess.run([*command, "800x600"], check=False).returncode, 1)
+            (drm / "card1-DP-1/modes").write_text("800x600\n")
+            self.assertEqual(subprocess.run([*command, "800x600"], check=False).returncode, 0)
+            self.assertEqual(subprocess.run([*command, "^800x"], check=False).returncode, 0)
 
     def test_hda_eld_probe_requires_the_selected_cards_audio_function(self) -> None:
         helpers = _source_helpers_snippet()
@@ -365,6 +392,61 @@ cat() {
             p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
             self.assertIn("PASS: x_probe", p.stdout, p.stderr)
             self.assertIn("n=1 fail=0 pass=1", p.stdout)
+
+    def test_vaapi_report_names_the_render_node_passed_to_probe(self) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        section = text[text.index('NV_RENDER_NODE="$(find_nvidia_render_node'):
+                       text.index('echo "=== 5c.')]
+        probe = _source_helpers_snippet() + r"""
+DRM_SYSFS_ROOT=$1
+EXPECTED_RENDER_NODE=$2
+REQUIRE_VAAPI=1
+GPU_PROBE_ABORTED=0
+PASS=0
+FAIL=0
+find_nvidia_drm_card() { echo card0; }
+vainfo() { return 99; }
+expected=$3
+# Resolve the automatically selected node against the fixture, not host /dev.
+function [ {
+    if [[ "$1" == -e && "$2" == /dev/dri/renderD129 ]]; then
+        builtin test -e "$DRM_SYSFS_ROOT/card0/device/drm/renderD129"
+    elif [[ "$1" == -c && "$2" == "$DRM_SYSFS_ROOT/override-renderD128" ]]; then
+        builtin test -e "$2"
+    else
+        builtin test "${@:1:$#-1}"
+    fi
+}
+stat() {
+    if [[ "$*" == *"$DRM_SYSFS_ROOT/override-renderD128"* ]]; then
+        echo "e2:80"
+    else
+        command stat "$@"
+    fi
+}
+run_vaapi_probe() { [[ "$1" == "$expected" ]]; }
+""" + section
+        with tempfile.TemporaryDirectory() as tmp:
+            automatic = Path(tmp) / "card0/device/drm/renderD129"
+            automatic.parent.mkdir(parents=True)
+            automatic.touch()
+            (Path(tmp) / "card0/device/vendor").write_text("0x10de\n", encoding="utf-8")
+            override_sysfs = Path(tmp) / "card1/device/drm/renderD128"
+            override_sysfs.mkdir(parents=True)
+            (override_sysfs / "dev").write_text("226:128\n", encoding="utf-8")
+            (Path(tmp) / "card1/device/vendor").write_text("0x10de\n", encoding="utf-8")
+            override = Path(tmp) / "override-renderD128"
+            override.touch()
+            for requested, expected in (("", "/dev/dri/renderD129"), (str(override), str(override))):
+                with self.subTest(override=requested):
+                    result = subprocess.run(
+                        ["bash", "-c", probe, "test", tmp, requested, str(expected)],
+                        text=True, capture_output=True, check=True, timeout=5,
+                    )
+                    self.assertEqual(result.stdout.splitlines(), [
+                        f"VA-API render node: {expected}",
+                        "PASS: vaapi_nvdec_profiles",
+                    ])
 
     def test_vaapi_probe_requires_a_decode_entrypoint_on_the_same_profile(self) -> None:
         probe = _source_helpers_snippet() + r"""

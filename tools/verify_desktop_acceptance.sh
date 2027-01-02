@@ -82,6 +82,10 @@ run_gl_egl_gbm_probe() {
 EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN:-NVIDIA}"
 EXPECTED_MODE_PATTERN="${EXPECTED_MODE_PATTERN:-[0-9]+x[0-9]+}"
 DRM_SYSFS_ROOT="${DRM_SYSFS_ROOT:-/sys/class/drm}"
+# REQUIRE_VAAPI=0 runs the probe automatically when vainfo, the render node,
+# and the NVIDIA VA-API backend are available; otherwise it skips the check.
+# REQUIRE_VAAPI=1 fails the check if vainfo or the render node is missing.
+# Once the probe runs, a failed result counts as a failure in either mode.
 REQUIRE_VAAPI="${REQUIRE_VAAPI:-0}"
 REQUIRE_AUDIO_ELD="${REQUIRE_AUDIO_ELD:-0}"
 
@@ -168,14 +172,24 @@ run_hyprland_outputs() {
 }
 
 run_connected_mode_probe() {
-    local card
+    local card mode
     card="$(find_nvidia_drm_card)" || return 1
     local modes=()
+    local match_flags=(-qE)
+    if [[ $EXPECTED_MODE_PATTERN =~ ^[0-9]+x[0-9]+$ ]]; then
+        match_flags+=(-x)
+    fi
     shopt -s nullglob
     modes=("${DRM_SYSFS_ROOT}/${card}"-*/modes)
     shopt -u nullglob
     [ "${#modes[@]}" -gt 0 ] || return 1
-    grep -qE -- "${EXPECTED_MODE_PATTERN}" "${modes[@]}" 2>/dev/null
+    for mode in "${modes[@]}"; do
+        if grep -qxF -- connected "${mode%/*}/status" 2>/dev/null &&
+           grep "${match_flags[@]}" -- "${EXPECTED_MODE_PATTERN}" "$mode" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 extract_vulkan_device_names() {
@@ -363,6 +377,8 @@ fi
 
 # Opt in from the logged-in session with CHECK_GLX=1. A working EGL
 # render node and an Xwayland process do not establish direct GLX.
+# CHECK_GLX=0 skips only the GLX probe; xwayland_running remains required.
+# A missing Xwayland process alone does not establish a scanout failure.
 run_glx_probe() {
     local renderer
     renderer="$(timeout -k 2 15 python3 "$REPO_ROOT/tools/probe_desktop_glx.py")" || return $?
@@ -558,6 +574,7 @@ if [ "${REQUIRE_VAAPI}" = "1" ] || {
         # Run without tripping GPU_PROBE_ABORTED on a benign backend/profile mismatch,
         # but re-check driver health and abort subsequent GPU probes on timeout or oops/D-state.
         vaapi_rc=0
+        printf 'VA-API render node: %s\n' "${NV_RENDER_NODE}"
         run_vaapi_probe "${NV_RENDER_NODE}" || vaapi_rc=$?
         if [ "${vaapi_rc}" -eq 0 ]; then
             echo "PASS: vaapi_nvdec_profiles"

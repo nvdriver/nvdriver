@@ -20,6 +20,8 @@ import ctypes
 import math
 import struct
 
+INVERT_BYTES = bytes(range(255, -1, -1))
+
 
 def scatter_probe_offsets(chunk, scatter_size, probe_bytes):
     return (
@@ -55,6 +57,15 @@ def fill_pattern(buf, seed, count_u32):
     vals = [(seed ^ (i * 0x9E3779B1)) & 0xFFFFFFFF for i in range(count_u32)]
     struct.pack_into(f"<{count_u32}I", buf, 0, *vals)
     return vals
+
+
+def verify_readback(cuda, received, address, expected, label, mismatch):
+    wanted = expected.raw
+    # Any byte left untouched by an incomplete download must differ.
+    received.raw = wanted.translate(INVERT_BYTES)
+    check_cu(cuda.cuMemcpyDtoH_v2(received, address, len(wanted)), label)
+    if received.raw != wanted:
+        raise RuntimeError(mismatch)
 
 
 def run_scatter_sgemm(cuda, cublas, handle, base, chunk, b_scale, label):
@@ -225,9 +236,8 @@ def main():
         tx = ctypes.create_string_buffer(probe_bytes)
         fill_pattern(tx, 0x5CA70000 + idx, probe_u32)
         check_cu(cuda.cuMemcpyHtoD_v2(big.value + off, tx, probe_bytes), f"H2D scatter[{idx}]")
-        check_cu(cuda.cuMemcpyDtoH_v2(rx, big.value + off, probe_bytes), f"D2H scatter[{idx}]")
-        if rx.raw != tx.raw:
-            raise RuntimeError(f"scatter H2D/D2H mismatch at offset 0x{off:x}")
+        verify_readback(cuda, rx, big.value + off, tx, f"D2H scatter[{idx}]",
+                        f"scatter H2D/D2H mismatch at offset 0x{off:x}")
 
     # Verify D2D copy spanning the nominal `chunk` offset inside the scattered allocation.
     src_off = chunk - 2 * 1024 * 1024
@@ -238,9 +248,7 @@ def main():
     check_cu(cuda.cuMemcpyHtoD_v2(big.value + src_off, d2d_tx, d2d_bytes), "H2D D2D src")
     check_cu(cuda.cuMemcpyDtoD_v2(big.value + dst_off, big.value + src_off, d2d_bytes), "D2D scatter")
     d2d_rx = ctypes.create_string_buffer(d2d_bytes)
-    check_cu(cuda.cuMemcpyDtoH_v2(d2d_rx, big.value + dst_off, d2d_bytes), "D2H D2D dst")
-    if d2d_rx.raw != d2d_tx.raw:
-        raise RuntimeError("scatter D2D mismatch")
+    verify_readback(cuda, d2d_rx, big.value + dst_off, d2d_tx, "D2H D2D dst", "scatter D2D mismatch")
     print("SCATTER_MEMCPY_OK")
 
     max_err = run_scatter_sgemm(cuda, cublas, handle, big.value, chunk, 0.25, "SGEMM")
@@ -253,9 +261,8 @@ def main():
         ("D lo", ptrs[3].value, sent_d_lo),
         ("D hi", ptrs[3].value + chunk - sentinel_bytes, sent_d_hi),
     ]:
-        check_cu(cuda.cuMemcpyDtoH_v2(rx, addr, sentinel_bytes), f"D2H {label}")
-        if rx.raw != expected.raw:
-            raise RuntimeError(f"blocker {label} corrupted by scatter allocation!")
+        verify_readback(cuda, rx, addr, expected, f"D2H {label}",
+                        f"blocker {label} corrupted by scatter allocation!")
     print("BLOCKERS_INTACT_OK")
 
     # Free scattered buffer, then also verify VMM single-handle cuMemCreate(scatter_size)
@@ -340,9 +347,8 @@ def main():
     fill_pattern(vmm_tx, 0x77115CA7, probe_u32)
     straddle = chunk - probe_bytes // 2
     check_cu(cuda.cuMemcpyHtoD_v2(vmm_va.value + straddle, vmm_tx, probe_bytes), "H2D VMM straddle")
-    check_cu(cuda.cuMemcpyDtoH_v2(rx, vmm_va.value + straddle, probe_bytes), "D2H VMM straddle")
-    if rx.raw != vmm_tx.raw:
-        raise RuntimeError("VMM scatter straddle mismatch")
+    verify_readback(cuda, rx, vmm_va.value + straddle, vmm_tx, "D2H VMM straddle",
+                    "VMM scatter straddle mismatch")
 
     # A readback of the earlier allocation also has to fail this pass.
     run_scatter_sgemm(cuda, cublas, handle, vmm_va.value, chunk, -0.25, "VMM SGEMM")
@@ -355,9 +361,8 @@ def main():
         ("D lo", ptrs[3].value, sent_d_lo),
         ("D hi", ptrs[3].value + chunk - sentinel_bytes, sent_d_hi),
     ]:
-        check_cu(cuda.cuMemcpyDtoH_v2(rx, addr, sentinel_bytes), f"D2H post-VMM {label}")
-        if rx.raw != expected.raw:
-            raise RuntimeError(f"blocker {label} corrupted by VMM scatter allocation!")
+        verify_readback(cuda, rx, addr, expected, f"D2H post-VMM {label}",
+                        f"blocker {label} corrupted by VMM scatter allocation!")
     print("VMM_BLOCKERS_INTACT_OK")
 
     check_cu(cuda.cuMemUnmap(vmm_va.value, vmm_size), "cuMemUnmap")
