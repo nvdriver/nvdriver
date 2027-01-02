@@ -517,6 +517,8 @@ struct pci_dev {
     int cfg_size;
     u16 vendor;
     u16 device;
+    u16 subsystem_vendor;
+    u16 subsystem_device;
     u32 lnkcap;
     u16 lnkctl2;
     unsigned int lnkctl2_writes;
@@ -531,6 +533,7 @@ struct pci_dev {
 #define PCI_HEADER_TYPE_BRIDGE 1
 #define to_pci_dev(d) container_of((d), struct pci_dev, dev)
 static inline const char *dev_name(const struct device *dev) { return dev->init_name; }
+static inline const char *pci_name(const struct pci_dev *pdev) { return dev_name(&pdev->dev); }
 static inline int pci_domain_nr(struct pci_bus *bus) { return bus ? bus->domain : 0; }
 static inline struct pci_dev *pci_upstream_bridge(struct pci_dev *dev) { return dev->upstream_bridge; }
 static inline bool pci_is_pcie(const struct pci_dev *dev) { return dev->is_pcie; }
