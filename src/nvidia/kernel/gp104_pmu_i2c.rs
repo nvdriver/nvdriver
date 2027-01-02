@@ -3457,8 +3457,35 @@ mod tests {
                 writes: std::vec![],
             };
             assert_eq!(pmu_reset_hold_release(&mut io), Err(NvStatus(0xffff)), "{fault:#x}");
-            assert_eq!(io.writes.last(), Some(&(NV_PMC_ENABLE, pmc)));
-            assert_eq!(io.pmc, pmc);
+            assert_eq!(
+                io.writes,
+                [
+                    (pmu_ls_start::ITFEN, 0x4),
+                    (pmu_ls_start::IRQMCLR, u32::MAX),
+                    (NV_PMC_ENABLE, pmc & !NV_PMC_ENABLE_PMU_BIT),
+                    (NV_PMC_ENABLE, pmc),
+                ],
+                "{fault:#x}"
+            );
+            assert_eq!(io.pmc_reads, 3, "{fault:#x}");
+        }
+
+        // An unreadable first NV_PMC_ENABLE word is refused even with bit 13 set: no writes.
+        for word in [u32::MAX, 0xbadf_2000] {
+            assert_ne!(word & NV_PMC_ENABLE_PMU_BIT, 0);
+            let mut io = Io {
+                pmc: word,
+                sticky: false,
+                off_read: None,
+                pmc_reads: 0,
+                writes: std::vec![],
+            };
+            assert_eq!(
+                pmu_reset_hold_release(&mut io),
+                Err(pmu_unload::RESET_NOT_ALLOWED),
+                "{word:#x}"
+            );
+            assert!(io.writes.is_empty(), "{word:#x}");
         }
     }
 
