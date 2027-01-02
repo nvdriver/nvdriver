@@ -3221,10 +3221,7 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
             gpu_access: 0,
             pinned: false,
         };
-        match (&*ptr).server.may_share(&caller, client, handle) {
-            Ok(()) => nv_rs_core::rmapi::status::OK,
-            Err(st) => st,
-        }
+        (&*ptr).uvm_may_use_object(&caller, client, handle)
     }
 }
 
@@ -4085,6 +4082,27 @@ pub(crate) unsafe fn on_gsp_interleave_request(
     }
 }
 
+/// Resolves the external RM class of `(src_client, src_object)` from `Server` or `GpuClasses`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn resolve_gsp_dup_class(src_client: u32, src_object: u32) -> u32 {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` with no active `&mut Node` borrow, so
+    // `RMAPI_NODE_PTR` (when non-null) refers to a live `Node` valid for shared access.
+    unsafe {
+        let Some(node) = RMAPI_NODE_PTR.as_ref() else {
+            return 0;
+        };
+        if let Some((class, _, _)) = node.server.resource_meta(src_client, src_object) {
+            return class;
+        }
+        node.classes
+            .find(src_client, src_object)
+            .map_or(0, |e| nv_rs_core::rmapi::node::ControlNode::<1, 1>::resolve_class_entry(&e).0)
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn prepare_legacy_video(gpu: u32, client: u32, parent: u32, request: &mut [u8]) -> bool {
     // SAFETY: the caller holds the RM API lock and no mutable node reference spans the lookup.
@@ -4265,9 +4283,8 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32, dma_quiesced: bool) {
             // caller has taken them out of the fast table.
             crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             crate::gsp_route::end_rm_semsurf_callbacks(node, gpu_id, &mut KernelOs);
-            let server = &node.server;
-            node.classes.remove_gpu_except(gpu_id, |client| {
-                client_device_pinned(gpu_id, client, server.client_owner(client))
+            node.retire_gsp_gpu_except(gpu_id, |client, owner| {
+                client_device_pinned(gpu_id, client, owner)
             });
             if dma_quiesced {
                 reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
@@ -22359,9 +22376,13 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 // policy naming it speaks for modeset, not for the process on whose behalf modeset duplicates,
                 // so no destination client is passed and only the requester's own rights count.
                 if src_is_modeset
-                    || !(&*node)
-                        .server
-                        .may_dup_from(&user_caller, 0, h_client_src, h_object_src)
+                    || !(&*node).may_dup_source_device(
+                        &user_caller,
+                        None,
+                        h_client_src,
+                        h_object_src,
+                        false,
+                    )
                 {
                     nv_rs_core::le::idx::put_u32(
                         top,

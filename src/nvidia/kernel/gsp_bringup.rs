@@ -298,6 +298,16 @@ impl<const N: usize> LegacyObjectTable<N> {
         false
     }
 
+    fn class_of(&self, client: u32, object: u32) -> Option<u32> {
+        if client == 0 || object == 0 || object == client {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|e| e.state == LEGACY_OBJECT_LIVE && e.client == client && e.object == object)
+            .map(|e| e.class)
+    }
+
     fn record(&mut self, client: u32, parent: u32, object: u32, class: u32) -> bool {
         if client == 0 || object == 0 || object == client {
             return true;
@@ -4499,16 +4509,35 @@ pub fn forward_escape(
                 .unwrap_or_else(|e| e);
             #[cfg(not(nv_rs_edu_guest))]
             if st == NvStatus::OK {
-                let _ = ws
+                let mut dup_class = ws
                     .legacy_objects
-                    .record(payload.client, payload.parent, payload.object, 0);
+                    .class_of(payload.client_src, payload.object_src)
+                    .unwrap_or(0);
+                if dup_class == 0 {
+                    // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                    // `&mut Node` borrow (all call sites hold only shared `&*node` access).
+                    dup_class = unsafe {
+                        crate::rmapi_node::resolve_gsp_dup_class(
+                            payload.client_src,
+                            payload.object_src,
+                        )
+                    };
+                }
+                let _ = ws.legacy_objects.record(
+                    payload.client,
+                    payload.parent,
+                    payload.object,
+                    dup_class,
+                );
+                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                // `&Node`/`&mut Node` borrow inside this path.
                 let _ = unsafe {
                     crate::rmapi_node::on_gsp_legacy_object_alloc(
                         session.gpu_id,
                         payload.client,
                         payload.parent,
                         payload.object,
-                        0,
+                        dup_class,
                         0,
                     )
                 };
@@ -5690,6 +5719,12 @@ mod tests {
             let mut params = [0; memory::PARAMS];
             idx::put_u64(&mut params, 64, 0x10000);
             let sent = params;
+            let mut expected = sent;
+            // Duplicating `sub` mirrors its `0x2080` class under `dev`, so `prepare_video_request`
+            // inherits `dev`'s default physicality override (`1 << 27`).
+            if parent == sub + 1 {
+                idx::put_u32(&mut expected, 24, 1 << 27);
+            }
             // SAFETY: the lookup borrows the fixture's node only until forwarding starts.
             let target = unsafe { (*fixture.node).escape_target_gpu_id(escape::RM_ALLOC, &top, &params) };
             assert_eq!(target, (parent != 0xdead).then_some(FORWARD_GPU));
@@ -5697,8 +5732,15 @@ mod tests {
                 forward_with_reply((func::GSP_RM_ALLOC, st.0, &reply), escape::RM_ALLOC, &mut top, &mut params);
             assert_eq!(result, Some(st), "parent {parent:#x}");
             assert_eq!(idx::u32(&top, 40), st.0);
-            assert_eq!(params, [0x5a; memory::PARAMS]);
-            check_legacy_vidmem_command(&mut ws, client, parent, object, &sent);
+            // Mirrored duplicated parents take the private request buffer, so a failed
+            // `RM_ALLOC` retains the caller's input instead of publishing the reply block.
+            let expected_params = if parent != 0xdead && st != NvStatus::OK {
+                sent
+            } else {
+                [0x5a; memory::PARAMS]
+            };
+            assert_eq!(params, expected_params);
+            check_legacy_vidmem_command(&mut ws, client, parent, object, &expected);
         }
     }
 
