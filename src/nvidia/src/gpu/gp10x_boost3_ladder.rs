@@ -19,7 +19,7 @@
 
 use super::{
     gp107_clock_domains::ClockDomains,
-    gp107_clock_fll,
+    gp107_clock_fll::{self, LUT_POINTS},
     gp107_clock_points::VfPair,
     gp107_clock_programs::ClockPrograms,
     gp107_clock_pstate::{ClockBounds, ClockPstates},
@@ -39,10 +39,12 @@ const fn clocks_at_or_below(a: FllClocks, b: FllClocks) -> bool {
     a.gpc_khz <= b.gpc_khz && a.xbar_khz <= b.xbar_khz && a.sys_khz <= b.sys_khz
 }
 
-/// True when `current` is above `rated` in any FLL clock domain or in rail voltage.
+/// True when `current` is above `rated` in any FLL clock domain or in either rail voltage
+/// requirement (`target_uv` or `minimum_uv`).
 pub const fn above_rated(current: OperatingPoint, rated: OperatingPoint) -> bool {
     !clocks_at_or_below(current.clocks, rated.clocks)
         || current.rail.target_uv > rated.rail.target_uv
+        || current.rail.minimum_uv > rated.rail.minimum_uv
 }
 
 const fn slaves_exceed_gpc(clocks: FllClocks) -> bool {
@@ -120,22 +122,13 @@ const fn is_safe_baseline(
 /// raised before a rejected FLL request, and an FLL request may be accepted before its
 /// readback times out), so the cache must not understate either.
 pub fn unverified_point(cur: OperatingPoint, target: OperatingPoint) -> OperatingPoint {
-    let minimum_uv = cur.rail.minimum_uv.max(target.rail.minimum_uv);
-    let target_uv = cur
-        .rail
-        .target_uv
-        .max(target.rail.target_uv)
-        .max(minimum_uv);
     OperatingPoint {
         clocks: FllClocks {
             gpc_khz: cur.clocks.gpc_khz.max(target.clocks.gpc_khz),
             xbar_khz: cur.clocks.xbar_khz.max(target.clocks.xbar_khz),
             sys_khz: cur.clocks.sys_khz.max(target.clocks.sys_khz),
         },
-        rail: LogicRail {
-            target_uv,
-            minimum_uv,
-        },
+        rail: merge_rails(cur.rail, target.rail),
     }
 }
 
@@ -467,35 +460,83 @@ const fn validate_operating_point(point: OperatingPoint) -> bool {
         && point.rail.target_uv >= point.rail.minimum_uv
 }
 
+/// Resolve `(xbar_ratio, sys_ratio)` from the GPC clock program whose `(min_mhz, max_mhz]`
+/// interval owns the *published* FLL-quantized `gpc_mhz`, so quantization or factory-OC shifts
+/// across a program boundary always apply the destination program's slave ratios.
+fn slave_ratios_for_gpc_mhz(
+    domains: &ClockDomains<'_>,
+    programs: &ClockPrograms<'_>,
+    gpc_mhz: u16,
+    allow_above_top_program: bool,
+) -> Result<(u8, u8), NvStatus> {
+    let (first, last) = domains
+        .domains()
+        .find(|d| d.index == GPC_DOMAIN)
+        .and_then(|d| d.program_range)
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let mut found = None;
+    let mut top: Option<(u16, (u8, u8))> = None;
+    programs.visit_vf_programs(domains, LUT_POINTS, |program| {
+        if !(first..=last).contains(&program.program_index) {
+            return Ok(());
+        }
+        let xbar = programs
+            .slave_ratio(program.program_index, XBAR_DOMAIN)
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        let sys = programs
+            .slave_ratio(program.program_index, SYS_DOMAIN)
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        if found.is_none() && gpc_mhz > program.min_mhz && gpc_mhz <= program.max_mhz {
+            found = Some((xbar, sys));
+        }
+        if top.is_none_or(|(max_mhz, _)| program.max_mhz >= max_mhz) {
+            top = Some((program.max_mhz, (xbar, sys)));
+        }
+        Ok(())
+    })?;
+    if let Some(ratios) = found {
+        return Ok(ratios);
+    }
+    if allow_above_top_program
+        && let Some((top_max, ratios)) = top
+        && gpc_mhz > top_max
+    {
+        return Ok(ratios);
+    }
+    Err(NvStatus::NOT_SUPPORTED)
+}
+
+/// Walk validated GPC VF rows via [`visit_validated_vf_points`]. Unlike
+/// `gp107_clock_transition::point_at_or_above` (which checks exact `point.voltage_uv ==
+/// round_up_uv(expected_uv)` on the single selected target), ladder construction only enforces
+/// `point.voltage_uv >= expected_uv` and quantizes every emitted rung upward via `ThermalVid`,
+/// preserving monotonicity across thermally shifted curves without mutating `point_at_or_above`.
 fn visit_gpc_vf_points(
     domains: &ClockDomains<'_>,
     programs: &ClockPrograms<'_>,
     status: &[u8],
-    mut on_point: impl FnMut(VfPair, u8, u8) -> Result<bool, NvStatus>,
+    mut on_point: impl FnMut(VfPair) -> Result<bool, NvStatus>,
 ) -> Result<(), NvStatus> {
-    visit_validated_vf_points(domains, programs, status, GPC_DOMAIN, |prog_idx, pt, _| {
-        let xbar_ratio = programs
-            .slave_ratio(prog_idx, XBAR_DOMAIN)
-            .ok_or(NvStatus::NOT_SUPPORTED)?;
-        let sys_ratio = programs
-            .slave_ratio(prog_idx, SYS_DOMAIN)
-            .ok_or(NvStatus::NOT_SUPPORTED)?;
-        on_point(pt, xbar_ratio, sys_ratio)
+    visit_validated_vf_points(domains, programs, status, GPC_DOMAIN, |_, pt, _| {
+        on_point(pt)
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_ladder_point(
+    domains: &ClockDomains<'_>,
+    programs: &ClockPrograms<'_>,
     fll: &[u8],
     rounded_gpc_mhz: u32,
-    xbar_ratio: u8,
-    sys_ratio: u8,
     xbar_bounds: ClockBounds,
     sys_bounds: ClockBounds,
     target_uv: u32,
     minimum_uv: u32,
+    allow_above_top_program: bool,
 ) -> Result<OperatingPoint, NvStatus> {
     let rounded_u16 = u16::try_from(rounded_gpc_mhz).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    let (xbar_ratio, sys_ratio) =
+        slave_ratios_for_gpc_mhz(domains, programs, rounded_u16, allow_above_top_program)?;
     let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
     let xbar_khz = slave_frequency(fll, XBAR2CLK, rounded_u16, xbar_ratio, xbar_bounds)?;
     let sys_khz = slave_frequency(fll, SYS2CLK, rounded_u16, sys_ratio, sys_bounds)?;
@@ -711,7 +752,7 @@ impl Boost3Ladder {
         let mut sub_running_max_uv = min_uv;
         let mut saw_above_rated_over_volt = false;
         let mut rated_covered = false;
-        visit_gpc_vf_points(&domains, &programs, status, |pt, xbar_ratio, sys_ratio| {
+        visit_gpc_vf_points(&domains, &programs, status, |pt| {
             let raw_gpc_khz = u32::from(pt.frequency_mhz).saturating_mul(1000);
             let rounded_gpc_mhz = gpc_scale.round_down(pt.frequency_mhz);
             let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
@@ -730,14 +771,15 @@ impl Boost3Ladder {
                             && gpc_khz >= rated_peak.clocks.gpc_khz
                         {
                             let expected_rated = build_ladder_point(
+                                &domains,
+                                &programs,
                                 fll,
                                 rated_peak.clocks.gpc_khz / 1000,
-                                xbar_ratio,
-                                sys_ratio,
                                 xbar_bounds,
                                 sys_bounds,
                                 rated_peak.rail.target_uv,
                                 rated_peak.rail.minimum_uv,
+                                false,
                             )
                             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                             if expected_rated.clocks != rated_peak.clocks {
@@ -778,14 +820,15 @@ impl Boost3Ladder {
             // here means this point's slave frequency does not fit P0 bounds; skip it rather
             // than discarding the rated anchor and other representable points.
             let Ok(point) = build_ladder_point(
+                &domains,
+                &programs,
                 fll,
                 rounded_gpc_mhz,
-                xbar_ratio,
-                sys_ratio,
                 xbar_bounds,
                 sys_bounds,
                 target_uv,
                 min_uv,
+                false,
             ) else {
                 return Ok(true);
             };
@@ -844,7 +887,7 @@ impl Boost3Ladder {
         // and stop immediately once the quantized running voltage exceeds `max_uv` (or the
         // regulator ceiling) so a subsequent dipped voltage row can never be admitted.
         let mut boost_running_max_uv = min_uv;
-        visit_gpc_vf_points(&domains, &programs, status, |pt, xbar_ratio, sys_ratio| {
+        visit_gpc_vf_points(&domains, &programs, status, |pt| {
             if len >= MAX_LADDER_POINTS {
                 return Ok(false);
             }
@@ -875,14 +918,15 @@ impl Boost3Ladder {
             // represented within P0 bounds, stop Pass 2 while preserving the valid rated
             // anchor and all lower points.
             let Ok(point) = build_ladder_point(
+                &domains,
+                &programs,
                 fll,
                 rounded_gpc_mhz,
-                xbar_ratio,
-                sys_ratio,
                 xbar_bounds,
                 sys_bounds,
                 target_uv,
                 min_uv,
+                true,
             ) else {
                 return Ok(false);
             };
@@ -990,7 +1034,6 @@ pub fn select_rated_operating_point(
 mod tests {
     extern crate std;
     use super::*;
-    use crate::gpu::gp107_clock_fll::LUT_POINTS;
     use crate::gpu::gp107_clock_vfe::ClockVfe;
     use crate::gpu::gp10x_boost3_governor::{
         resolve_voltage_cap_uv, Boost3Governor, VoltageCapError, GP104_TESLA_P4_MAX_BOOST3_GPC2_MHZ,
@@ -1984,9 +2027,66 @@ mod tests {
             .unwrap();
         assert!(n_mp > ladder.rated_idx() + 1);
         assert_eq!(ladder.rated_point(), Some(rated_3164));
-        // A sub-rated rung from program 0 (<= 2400 MHz) uses program 0's 95% XBAR ratio.
-        let p0_rung = ladder.get(0).unwrap();
-        assert!(p0_rung.clocks.gpc_khz <= 2_400_000);
+        // Boundary-crossing quantization check: insert a raw 2401 MHz row in program 1
+        // (2400..=3822, ratios 97%/90%) that rounds down on the 405/16 FLL grid to 2379 MHz
+        // (94 * 405 / 16 = 2379 <= 2400, inside program 0 with ratios 95%/88%). Ensure the
+        // emitted 2379 MHz rung carries program 0's exact 95%/88% slave clocks.
+        let mut mp_cross = mp_status.clone();
+        // In program 1 (indices 80..160), row i=28 is 2350 MHz (<= 2400, skipped in prog 1),
+        // row i=29 is 2424 MHz; move row i=29 to 2401 MHz (between 2350 and row 30 = 2498 MHz).
+        let p1_r29 = 0x110 + (usize::from(LUT_POINTS) + 29) * 0xa0;
+        mp_cross[p1_r29 + 12..p1_r29 + 14].copy_from_slice(&2401u16.to_le_bytes());
+        // Move program 0 row 28 (originally 2350 MHz) to 2410 MHz (> prog 0 max 2400, so skipped
+        // in program 0 while keeping rows 29..80 monotonically >= 2424 MHz above prog 0's ceiling)
+        // so the ONLY VF row producing 2379 MHz comes from program 1's 2401 MHz row!
+        let p0_r28 = 0x110 + 28 * 0xa0;
+        mp_cross[p0_r28 + 12..p0_r28 + 14].copy_from_slice(&2410u16.to_le_bytes());
+        let n_cross = ladder
+            .populate_from_curve(
+                &mp_rom,
+                &fll_group,
+                &mp_cross,
+                &test_regulator(),
+                rated_3164,
+                0,
+                950_000,
+            )
+            .unwrap();
+        let idx_2379 = ladder.index_at_or_below(2_379_000).unwrap();
+        let rung_2379 = ladder.get(idx_2379).unwrap();
+        assert_eq!(rung_2379.clocks.gpc_khz, 2_379_000);
+        let p0_active = ClockPstates::from_rom(&mp_rom)
+            .unwrap()
+            .state_by_id(0)
+            .unwrap();
+        let exp_p0_xbar = slave_frequency(
+            &fll_group,
+            XBAR2CLK,
+            2379,
+            95,
+            p0_active.clocks[usize::from(XBAR_DOMAIN)],
+        )
+        .unwrap();
+        let exp_p0_sys = slave_frequency(
+            &fll_group,
+            SYS2CLK,
+            2379,
+            88,
+            p0_active.clocks[usize::from(SYS_DOMAIN)],
+        )
+        .unwrap();
+        let p1_xbar = slave_frequency(
+            &fll_group,
+            XBAR2CLK,
+            2379,
+            97,
+            p0_active.clocks[usize::from(XBAR_DOMAIN)],
+        )
+        .unwrap();
+        assert_ne!(exp_p0_xbar, p1_xbar);
+        assert_eq!(rung_2379.clocks.xbar_khz, exp_p0_xbar);
+        assert_eq!(rung_2379.clocks.sys_khz, exp_p0_sys);
+        assert!(n_cross > ladder.rated_idx() + 1);
         // Malformed non-monotonic row in program 1 (index 80+10 < 80+9) fails closed.
         let mut mp_bad = mp_status.clone();
         let bad_off = 0x110 + (usize::from(LUT_POINTS) + 10) * 0xa0;
@@ -3529,6 +3629,38 @@ mod tests {
             ),
             FailClosedOutcome::AlreadyAtRated
         );
+
+        // P8 callback whose `minimum_uv` exceeds `rated.rail.minimum_uv` (843.75/825.0 mV vs
+        // rated 843.75/781.25 mV) MUST be rejected by `above_rated` / `is_safe_baseline`.
+        let high_min_p8 = OperatingPoint {
+            clocks: baseline.clocks,
+            rail: LogicRail {
+                target_uv: rated.rail.target_uv,
+                minimum_uv: 825_000,
+            },
+        };
+        assert!(above_rated(high_min_p8, rated));
+        let mut hm_cur = TrackedOperatingPoint::confirmed(boosted);
+        let hm_out = execute_fail_closed_step_down(
+            &mut (),
+            &mut hm_cur,
+            rated,
+            baseline,
+            |_| false,
+            |_, _| Err(TransitionFailure::Partial(NvStatus::NOT_SUPPORTED)),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| Ok(high_min_p8),
+        );
+        assert_eq!(
+            hm_out,
+            FailClosedOutcome::Failed {
+                err: NvStatus::NOT_SUPPORTED,
+                clocks_lowered: false,
+            }
+        );
+        assert_eq!(hm_cur.upper_bound, MAX_POINT);
+        assert!(!hm_cur.is_at_baseline());
         assert_eq!(bp8_log, std::vec!["baseline"]);
 
         // 3d. Failed baseline restoration from boosted state invalidates `lower_bound.rail`,
