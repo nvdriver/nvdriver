@@ -2652,6 +2652,7 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
     rom[t + 3] = 4; // 4 policy entries
     rom[t + 0x0a] = 2; // tgpPolicyIdx = 2 (stock V100-PCIE-32GB)
     let p2 = t + hs + 2 * es;
+    rom[p2] = 0x21;
     rom[p2 + 2..p2 + 6].copy_from_slice(&100_000u32.to_le_bytes());
     rom[p2 + 6..p2 + 10].copy_from_slice(&250_000u32.to_le_bytes());
     rom[p2 + 10..p2 + 14].copy_from_slice(&250_000u32.to_le_bytes());
@@ -2662,7 +2663,19 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
         Some((100_000, 250_000, 250_000))
     );
 
-    // Unset tgpPolicyIdx (0xff) returns None.
+    rom[p2] = 0x11;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(pwr_policy_tgp_limits(&vb), None);
+    rom[p2] = 0x21;
+
+    // A multi-entry table rejects the unused selector. Row 0xff is a valid TGP row, so only
+    // the selector check rejects it; without that check the read would be in range.
+    let far = t + hs + 0xff * es;
+    rom.resize(far + es, 0);
+    rom[far] = 0x21;
+    rom[far + 2..far + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[far + 6..far + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[far + 10..far + 14].copy_from_slice(&250_000u32.to_le_bytes());
     rom[t + 0x0a] = 0xff;
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);
@@ -2672,6 +2685,229 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
     rom[p2 + 2..p2 + 6].copy_from_slice(&300_000u32.to_le_bytes());
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);
+}
+
+#[test]
+fn pwr_policy_tgp_limits_at_requires_tgp_class_channel_and_selector() {
+    let mut rom = vec![0u8; 0x800];
+    let t = 0x100usize;
+    let hs = 0x20usize;
+    let es = 42usize;
+    rom[t] = 0x30;
+    rom[t + 1] = hs as u8;
+    rom[t + 2] = es as u8;
+    rom[t + 3] = 4; // 4 policy entries
+    rom[t + 0x0a] = 2; // tgpPolicyIdx = 2 (stock V100-PCIE-32GB)
+    let p2 = t + hs + 2 * es;
+    rom[p2] = 0x21;
+    rom[p2 + 1] = 0;
+    rom[p2 + 2..p2 + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[p2 + 6..p2 + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[p2 + 10..p2 + 14].copy_from_slice(&250_000u32.to_le_bytes());
+
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+
+    // In-range rows must still identify the Total GPU policy (class 1, channel 0).
+    rom[p2] = 0x03;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    rom[p2] = 0x21;
+    rom[p2 + 1] = 1;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    // Raw type 0x01 is also a class-1 Total GPU policy row (the serializer's
+    // synthetic example); channel 0 is still required.
+    rom[p2] = 0x01;
+    rom[p2 + 1] = 0;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    rom[p2 + 1] = 1;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    rom[p2] = 0x21;
+    rom[p2 + 1] = 0;
+
+    // Inverted bounds (min > rated) return None.
+    rom[p2 + 2..p2 + 6].copy_from_slice(&300_000u32.to_le_bytes());
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+
+    // A single-entry table accepts the unused selector 0xff only when entry 0 is the
+    // Total GPU policy; a multi-entry table still rejects it.
+    rom[t + 3] = 1;
+    rom[t + 0x0a] = 0xff;
+    let p0 = t + hs;
+    rom[p0] = 0x21;
+    rom[p0 + 1] = 0;
+    rom[p0 + 2..p0 + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[p0 + 6..p0 + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[p0 + 10..p0 + 14].copy_from_slice(&250_000u32.to_le_bytes());
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    // A 1.x table is not a TGP policy table even with one valid TGP row and selector 0xff.
+    rom[t] = 0x10;
+    rom[p0] = 0x21;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    rom[t] = 0x30;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    // A single non-TGP entry (type 0x03) must not be accepted as the TGP envelope.
+    rom[p0] = 0x03;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    // The single-entry fallback accepts both class-1 raw types on channel 0.
+    rom[p0] = 0x01;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    // A nonzero channel rejects the single-entry fallback.
+    rom[p0] = 0x21;
+    rom[p0 + 1] = 1;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    rom[p0] = 0x01;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    rom[p0] = 0x21;
+    rom[p0 + 1] = 0;
+    // Only selector 0xff falls back on a one-row table. Row 1 is a valid TGP row, so only the
+    // selector check rejects selector 1 (out of range); selector 0 is the positive control.
+    let p1 = p0 + es;
+    rom[p1] = 0x21;
+    rom[p1 + 1] = 0;
+    rom[p1 + 2..p1 + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[p1 + 6..p1 + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[p1 + 10..p1 + 14].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[t + 0x0a] = 1;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+    rom[t + 0x0a] = 0;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    // Multi-entry tables reject selector 0xff. Restore the in-range row 2 first (the bounds
+    // above were inverted), and place a valid TGP row at index 255 so only the selector check
+    // rejects 0xff.
+    rom[p2 + 2..p2 + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[t + 3] = 4;
+    rom[t + 0x0a] = 2;
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom, t),
+        Some((100_000, 250_000, 250_000))
+    );
+    let far = t + hs + 0xff * es;
+    rom.resize(far + es, 0);
+    rom[far] = 0x21;
+    rom[far + 2..far + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[far + 6..far + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[far + 10..far + 14].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[t + 0x0a] = 0xff;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+}
+
+#[test]
+fn pwr_policy_tgp_limits_at_rejects_out_of_range_table_and_rows() {
+    let rom = vec![0u8; 0x200];
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, usize::MAX), None);
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, usize::MAX - 3), None);
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, rom.len()), None);
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, rom.len() - 2), None);
+
+    // Table header inside the image, but the selected row runs past its end.
+    let mut rom = vec![0u8; 0x200];
+    let t = 0x100usize;
+    rom[t] = 0x30;
+    rom[t + 1] = 0xf0;
+    rom[t + 2] = 42;
+    rom[t + 3] = 4;
+    rom[t + 0x0a] = 2;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom, t), None);
+
+    // Row header in bounds, but its limits extend past the end of the image.
+    let mut rom = vec![0u8; 0x200];
+    let t = 0x100usize;
+    rom[t] = 0x30;
+    rom[t + 1] = 0x20;
+    rom[t + 2] = 42;
+    rom[t + 3] = 4;
+    rom[t + 0x0a] = 2;
+    let row = t + 0x20 + 2 * 42;
+    rom[row] = 0x21;
+    rom[row + 1] = 0;
+    assert_eq!(pwr_policy_tgp_limits_at(&rom[..row + 10], t), None);
+
+    // All limits fit, but the declared 42-byte row must fit too.
+    rom[row + 2..row + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[row + 6..row + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[row + 10..row + 14].copy_from_slice(&250_000u32.to_le_bytes());
+    assert_eq!(pwr_policy_tgp_limits_at(&rom[..row + 14], t), None);
+    assert_eq!(
+        pwr_policy_tgp_limits_at(&rom[..row + 42], t),
+        Some((100_000, 250_000, 250_000))
+    );
+}
+
+#[test]
+fn pwr_policy_tgp_row_index_maps_the_unused_selector_of_a_single_row() {
+    assert_eq!(pwr_policy_tgp_row_index(0xff, 1), Some(0));
+    assert_eq!(pwr_policy_tgp_row_index(0xff, 2), None);
+    assert_eq!(pwr_policy_tgp_row_index(0, 1), Some(0));
+    assert_eq!(pwr_policy_tgp_row_index(1, 1), None);
+    assert_eq!(pwr_policy_tgp_row_index(1, 2), Some(1));
+}
+
+/// The single-row fallback belongs to the limits reader: the PMU payload keeps the unused
+/// selector `0xff` at +0x12, whatever the sole row is and whether or not it has a relationship.
+#[test]
+fn pwr_policy_serializer_keeps_the_unused_tgp_selector_of_a_single_row() {
+    use crate::le::idx;
+    let encode = |ty: u8, channel: u8, relationships: u8, selector: u8| {
+        let (table, row, rel) = (0x300, 0x327, 0x327 + 54);
+        let mut rom = rom_with_pwr_devices(&[1], &[]);
+        rom.resize(0x800, 0);
+        rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&(table as u32).to_le_bytes());
+        // Empty first subgroup input, read for a table without a selected TGP row.
+        rom[0x40 + 0x4c..0x40 + 0x50].copy_from_slice(&0x500u32.to_le_bytes());
+        rom[0x500..0x504].copy_from_slice(&[0x20, 6, 3, 0]);
+        rom[table..table + 4].copy_from_slice(&[0x30, 39, 54, 1]);
+        rom[table + 8..table + 11].copy_from_slice(&[10, relationships, selector]);
+        rom[table + 0x1f..table + 0x21].copy_from_slice(&[0xff, 0xff]);
+        rom[row..row + 2].copy_from_slice(&[ty, channel]);
+        for (offset, value) in [(2, 100_000u32), (6, 250_000), (10, 250_000)] {
+            rom[row + offset..row + offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        rom[rel..rel + 4].copy_from_slice(&[1, 0, 0, 0x10]);
+        let limits = pwr_policy_tgp_limits_at(&rom, table);
+        let (status, payload) = pmgr_group(&rom, 0x29, None);
+        (limits, status.map(|()| payload))
+    };
+    let tgp_limits = Some((100_000, 250_000, 250_000));
+
+    // (type, channel, limits of the reader, policy mask). Only class 4 builds a policy here.
+    for (ty, channel, expected, mask) in [
+        (0x01, 0, tgp_limits, 0),
+        (0x01, 1, None, 0),
+        (0x04, 0, None, 1),
+    ] {
+        for relationships in [0, 1] {
+            let (limits, payload) = encode(ty, channel, relationships, 0xff);
+            let payload = payload.expect("unused selector builds");
+            assert_eq!(limits, expected, "{ty:#x} {channel}");
+            assert_eq!(payload[0x12], 0xff, "{ty:#x} {channel} {relationships}");
+            assert_eq!(idx::u32(&payload, 8), mask, "{ty:#x} {channel}");
+        }
+    }
+
+    // Selector 0 names the same row: it builds with its relationship and is refused without it.
+    let (limits, payload) = encode(0x01, 0, 1, 0);
+    let payload = payload.expect("TGP row with a relationship builds");
+    assert_eq!(limits, tgp_limits);
+    assert_eq!(payload[0x12], 0);
+    assert_eq!(idx::u32(&payload, 8), 1);
+    assert!(encode(0x01, 0, 0, 0).1.is_none());
 }
 
 #[test]

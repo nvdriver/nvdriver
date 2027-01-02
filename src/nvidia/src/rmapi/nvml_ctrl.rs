@@ -4,6 +4,7 @@
 //!
 //! All handlers are `#[inline(never)]` to keep the main `gpu.rs` dispatch frame well
 //! below the 1,024-byte kernel stack limit.
+use crate::gpu::gv100_pmu_tables::tgp_row_ok;
 use crate::gpu::maxwell_cstep_boost::{boost11, cstep10, gpc_row, Cstep};
 use crate::gpu::pmgr_i2c::Ina3221Reading;
 use crate::gpu::pstate40_table;
@@ -13282,6 +13283,7 @@ struct PromPwrPolicyIndex {
     entry: Option<u32>,
     /// Stock puts [`PwrFix::BoardLimit`] in the place of the TGP policy.
     replaced: bool,
+    entry_size: u32,
 }
 
 /// Reads the board power policy envelope `(min_mw, default_mw, max_mw)` from PROM VBIOS
@@ -13294,17 +13296,49 @@ struct PromPwrPolicyIndex {
 /// Many laptop boards have no TGP policy (index 0xff). Stock copies the header indices into
 /// the table that `0x2080a618` returns at `+0x44`, and NVML takes the first one that is not
 /// 0xff: TGP (`+0x28`), table entry 8 (`+0x2a`), then table entry 3 (`+0x47`).
+pub fn read_prom_vbios_pwr_policy(rd32: impl FnMut(u64) -> u32) -> Option<VbiosPwrPolicy> {
+    read_prom_vbios_pwr_policy_impl(rd32, false)
+}
+
+/// [`read_prom_vbios_pwr_policy`] for the GV100 activation path. A TGP entry in current units
+/// (bit 4) is rejected, as the GV100 PMU TGP reader rejects it, so runtime activation does
+/// not publish limits that the PMU reader discarded. Other architectures keep the plain
+/// PROM policy contract.
+pub fn read_prom_vbios_pwr_policy_gv100(rd32: impl FnMut(u64) -> u32) -> Option<VbiosPwrPolicy> {
+    read_prom_vbios_pwr_policy_impl(rd32, true)
+}
+
 #[inline(never)]
-pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosPwrPolicy> {
+fn read_prom_vbios_pwr_policy_impl(
+    mut rd32: impl FnMut(u64) -> u32,
+    reject_current_unit_tgp: bool,
+) -> Option<VbiosPwrPolicy> {
     let PromPwrPolicyIndex {
         family,
         tgp,
         entry,
+        entry_size,
         replaced,
     } = prom_pwr_policy_index(&mut rd32).ok()??;
     let entry = entry?;
+    if reject_current_unit_tgp && tgp && entry.checked_add(entry_size)? > PROM_BYTES {
+        return None;
+    }
     let first = prom_u8(&mut rd32, entry);
-    if !tgp && first & 0x10 != 0 {
+    let limits = PwrLimits {
+        min_mw: prom_u32(&mut rd32, entry + 2),
+        default_mw: prom_u32(&mut rd32, entry + 6),
+        max_mw: prom_u32(&mut rd32, entry + 10),
+    };
+    if reject_current_unit_tgp && tgp {
+        // The GV100 PMU TGP reader accepts only the shared TGP row rule; runtime activation
+        // must not republish a row that reader rejected.
+        let channel = prom_u8(&mut rd32, entry + 1);
+        let bounds = (limits.min_mw, limits.default_mw, limits.max_mw);
+        if !tgp_row_ok(first, channel, bounds) {
+            return None;
+        }
+    } else if first & 0x10 != 0 && !tgp {
         // Bit 4 is the unit (entry `+6` of the `0x2080a618` reply). NVML reports an error, not
         // limits, when it is set. No known TGP entry has it.
         return None;
@@ -13324,11 +13358,7 @@ pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<Vb
             max_mw: FIX_UP_BOARD_LIMIT[1],
         }
     } else {
-        PwrLimits {
-            min_mw: prom_u32(&mut rd32, entry + 2),
-            default_mw: prom_u32(&mut rd32, entry + 6),
-            max_mw: prom_u32(&mut rd32, entry + 10),
-        }
+        limits
     };
     // Laptop GP107 and GP108 images hold 5001 W as "no limit", and stock reports it.
     (limits.is_ordered() && limits.max_mw <= 10_000_000).then_some(VbiosPwrPolicy { limits, tgp })
@@ -13427,6 +13457,7 @@ fn prom_pwr_policy_index(
     };
     let hdr_sz = u32::from(table.header_size);
     let ent_cnt = u32::from(table.count);
+    let ent_sz = u32::from(table.entry_size);
     if ent_cnt == 0 {
         return Err(VbiosError::Bounds);
     }
@@ -13464,6 +13495,7 @@ fn prom_pwr_policy_index(
         family,
         tgp: nth == 0,
         entry,
+        entry_size: ent_sz,
         replaced,
     }))
 }
@@ -15773,6 +15805,129 @@ pub(crate) mod tests {
         let mut short = prom;
         short[0x10e] = 0x2c;
         assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&short)), None);
+    }
+
+    /// The GV100 activation path rejects a TGP row in current units (bit 4), as the GV100 PMU
+    /// TGP reader does; the plain PROM policy contract used by other architectures still
+    /// accepts the selection.
+    #[test]
+    fn read_prom_vbios_pwr_policy_gv100_rejects_current_unit_tgp() {
+        fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+            buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 6, 2, true);
+        prom[0x10c..0x112].copy_from_slice(&[0x50, 2, 0x9c, 0x00, 0x00, 0x02]);
+        prom[0x112..0x118].copy_from_slice(&[b'P', 2, 4, 0, 0x60, 0x02]);
+        put_u32(&mut prom, 0x200 + 0x2c, 0x300);
+        prom[0x300..0x30b].copy_from_slice(&[
+            0x30, 0x27, 0x36, 0x14, 0x14, 0x00, 0x14, 0x00, 0x0a, 0x0f, 0x02,
+        ]);
+        let entry = 0x300 + 0x27 + 2 * 0x36;
+        put_u32(&mut prom, entry + 2, 60_000);
+        put_u32(&mut prom, entry + 6, 75_000);
+        put_u32(&mut prom, entry + 10, 75_000);
+        let expected = Some(PwrLimits {
+            min_mw: 60_000,
+            default_mw: 75_000,
+            max_mw: 75_000,
+        });
+
+        // A TGP row in mW is accepted by both readers.
+        prom[entry] = 0x21;
+        assert_eq!(
+            read_prom_vbios_pwr_policy(prom_reader(&prom)).map(|policy| policy.limits),
+            expected
+        );
+        assert_eq!(
+            read_prom_vbios_pwr_policy_gv100(prom_reader(&prom)).map(|policy| policy.limits),
+            expected
+        );
+        // A selected TGP row in current units is rejected only by the GV100 activation reader.
+        prom[entry] = 0x11;
+        assert_eq!(
+            read_prom_vbios_pwr_policy(prom_reader(&prom)).map(|policy| policy.limits),
+            expected
+        );
+        assert_eq!(read_prom_vbios_pwr_policy_gv100(prom_reader(&prom)), None);
+        // A wrong class or a non-zero channel is rejected on the GV100 activation path while
+        // the generic PROM reader keeps its prior acceptance.
+        prom[entry] = 0x24;
+        assert_eq!(
+            read_prom_vbios_pwr_policy(prom_reader(&prom)).map(|policy| policy.limits),
+            expected
+        );
+        assert_eq!(read_prom_vbios_pwr_policy_gv100(prom_reader(&prom)), None);
+        prom[entry] = 0x21;
+        prom[entry + 1] = 1;
+        assert_eq!(
+            read_prom_vbios_pwr_policy(prom_reader(&prom)).map(|policy| policy.limits),
+            expected
+        );
+        assert_eq!(read_prom_vbios_pwr_policy_gv100(prom_reader(&prom)), None);
+        // An ordered GV100 TGP envelope above the PMU 1,000,000 mW bound is rejected.
+        prom[entry + 1] = 0;
+        put_u32(&mut prom, entry + 2, 1_000_000);
+        put_u32(&mut prom, entry + 6, 1_100_000);
+        put_u32(&mut prom, entry + 10, 1_200_000);
+        assert_eq!(
+            read_prom_vbios_pwr_policy(prom_reader(&prom)).map(|policy| policy.limits),
+            Some(PwrLimits {
+                min_mw: 1_000_000,
+                default_mw: 1_100_000,
+                max_mw: 1_200_000
+            })
+        );
+        assert_eq!(read_prom_vbios_pwr_policy_gv100(prom_reader(&prom)), None);
+        // A zero minimum is rejected by the PMU TGP reader, so runtime activation rejects it too.
+        put_u32(&mut prom, entry + 2, 0);
+        put_u32(&mut prom, entry + 6, 75_000);
+        put_u32(&mut prom, entry + 10, 75_000);
+        assert_eq!(read_prom_vbios_pwr_policy_gv100(prom_reader(&prom)), None);
+    }
+
+    #[test]
+    fn read_prom_vbios_pwr_policy_gv100_preserves_alternate_selector() {
+        fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+            buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 6, 2, true);
+        prom[0x10c..0x112].copy_from_slice(&[0x50, 2, 0x9c, 0x00, 0x00, 0x02]);
+        prom[0x112..0x118].copy_from_slice(&[b'P', 2, 4, 0, 0x60, 0x02]);
+        put_u32(&mut prom, 0x200 + 0x2c, 0x300);
+        prom[0x300..0x30b].copy_from_slice(&[
+            0x30, 0x27, 0x36, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+        ]);
+        prom[0x300 + 0x26] = 0xff;
+        prom[0x300 + 0x0d] = 0;
+        let entry = 0x300 + 0x27;
+        prom[entry..entry + 2].copy_from_slice(&[0x21, 0]);
+        put_u32(&mut prom, entry + 2, 60_000);
+        put_u32(&mut prom, entry + 6, 75_000);
+        put_u32(&mut prom, entry + 10, 75_000);
+        let expected = PwrLimits {
+            min_mw: 60_000,
+            default_mw: 75_000,
+            max_mw: 75_000,
+        };
+        assert_eq!(
+            read_prom_vbios_pwr_policy(prom_reader(&prom)),
+            Some(VbiosPwrPolicy {
+                limits: expected,
+                tgp: false
+            })
+        );
+        assert_eq!(
+            read_prom_vbios_pwr_policy_gv100(prom_reader(&prom)),
+            Some(VbiosPwrPolicy {
+                limits: expected,
+                tgp: false
+            })
+        );
+
+        prom[0x300 + 0x0d] = 0xff;
+        assert_eq!(read_prom_vbios_pwr_policy_gv100(prom_reader(&prom)), None);
     }
 
     /// Laptop boards without a TGP policy (index 0xff). The headers and entries are the bytes

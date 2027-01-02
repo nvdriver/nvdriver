@@ -10128,6 +10128,20 @@ unsafe fn read_acpi_nvenc_flags(
     }
 }
 
+/// The GV100 activation path rejects a TGP row in current units, matching the GV100 PMU
+/// TGP reader; other architectures keep the plain PROM policy contract.
+#[cfg(not(nv_rs_edu_guest))]
+fn read_prom_vbios_pwr_policy_for_gpu(
+    gv100: bool,
+    rd32: impl FnMut(u64) -> u32,
+) -> Option<nv_rs_core::rmapi::nvml_ctrl::VbiosPwrPolicy> {
+    if gv100 {
+        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy_gv100(rd32)
+    } else {
+        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(rd32)
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn read_vbios_facts(
@@ -10262,6 +10276,7 @@ unsafe fn read_vbios_facts_with_volt(
         if let Some(slot) = pwr_policy.as_deref_mut() {
             *slot = None;
         }
+        let gv100 = facts.is_gv100();
         if let Some(slot) = fan_tests.as_deref_mut() {
             *slot = None;
         }
@@ -10314,7 +10329,7 @@ unsafe fn read_vbios_facts_with_volt(
             }
             facts.vbios_fan_cooler_built =
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
-            vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
+            vbios_pwr = read_prom_vbios_pwr_policy_for_gpu(gv100, &rd);
             facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
             if let Some(slot) = pwr_devices.as_deref_mut() {
                 *slot = decode_vbios_pwr_devices(true, try_rd);
@@ -10438,17 +10453,16 @@ unsafe fn read_vbios_facts_with_volt(
                             nv_rs_core::rmapi::nvml_ctrl::try_read_prom_gm107_gpc_volt_flag(true, try_rd)
                         });
                     }
-                    let acpi_pwr =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(|addr| {
-                            acpi_cache.read32(addr, acpi_fetch)
-                        });
+                    let acpi_pwr = read_prom_vbios_pwr_policy_for_gpu(gv100, |addr| {
+                        acpi_cache.read32(addr, acpi_fetch)
+                    });
                     let acpi_pwr = if acpi_cache.take_read_failure() {
                         None
                     } else {
                         acpi_pwr
                     };
-                    vbios_pwr = acpi_pwr
-                        .or_else(|| nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd));
+                    vbios_pwr =
+                        acpi_pwr.or_else(|| read_prom_vbios_pwr_policy_for_gpu(gv100, &rd));
                     let acpi_ina = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(|addr| {
                         acpi_cache.read32(addr, acpi_fetch)
                     });
@@ -10681,7 +10695,7 @@ unsafe fn read_vbios_facts_with_volt(
                 }
                 facts.vbios_fan_cooler_built =
                     nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
-                vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
+                vbios_pwr = read_prom_vbios_pwr_policy_for_gpu(gv100, &rd);
                 facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
                 if let Some(slot) = thermal_policy.as_deref_mut() {
                     *slot = decode_vbios_thermal_policy_for(facts.is_gv100(), true, try_rd);
@@ -27700,6 +27714,98 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
     }
     nv_rs_rmapi_gpu_release_power_slot(gpu_id);
     assert_eq!(gpu_vbios_power_limits(gpu_id), None);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_gv100_rejects_current_unit_tgp_policy() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+
+    // 4 KiB synthetic VBIOS image: BIT header at 0x100 with B and P tokens.
+    let mut prom = [0u8; 0x1000];
+    prom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+    prom[0x108] = 12;
+    prom[0x109] = 6;
+    prom[0x10a] = 2;
+    prom_token(&mut prom, 0x10c, b'B', 0, 0, 0x200);
+    prom_token(&mut prom, 0x112, b'P', 2, 0x9c, 0x300);
+    let mut sum = 0u8;
+    for byte in &prom[0x100..0x10b] {
+        sum = sum.wrapping_add(*byte);
+    }
+    prom[0x10b] = 0u8.wrapping_sub(sum);
+
+    put_u32(&mut prom, 0x200, 0x0102_0304);
+    prom[0x204] = 0x02;
+
+    // BIT 'P' v2 data slot 0x2c -> single-row PWR_POLICY table 3.x at 0x400.
+    put_u32(&mut prom, 0x300 + 0x2c, 0x400);
+    prom[0x400] = 0x30;
+    prom[0x401] = 0x0b;
+    prom[0x402] = 14;
+    prom[0x403] = 1;
+    prom[0x40a] = 0;
+    put_u32(&mut prom, 0x40b + 2, 150_000);
+    put_u32(&mut prom, 0x40b + 6, 260_000);
+    put_u32(&mut prom, 0x40b + 10, 260_000);
+
+    let prom = core::cell::RefCell::new(prom);
+    let rd = |addr: u64| -> u32 {
+        let Some(off) = addr.checked_sub(0x30_0000) else {
+            return 0;
+        };
+        let off = off as usize;
+        let image = prom.borrow();
+        if off + 4 <= image.len() {
+            u32::from_le_bytes([image[off], image[off + 1], image[off + 2], image[off + 3]])
+        } else {
+            0
+        }
+    };
+    let try_rd = |addr: u64| -> Option<u32> { Some(rd(addr)) };
+    let pci = core::ptr::null_mut();
+    let expected = nv_rs_core::rmapi::nvml_ctrl::PwrLimits {
+        min_mw: 150_000,
+        default_mw: 260_000,
+        max_mw: 260_000,
+    };
+    let gpu_id = 0xec00_0e31u32;
+
+    // GV100 rejects a selected TGP row in current units, so activation has no limits to
+    // publish and leaves the power-limit slot empty.
+    prom.borrow_mut()[0x40b] = 0x11;
+    let mut facts =
+        nv_rs_core::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x0000_10de, 0xa1);
+    // SAFETY: host test invokes `read_vbios_facts` with mock closures and null `pci`.
+    let (_, limits) = unsafe {
+        read_vbios_facts(pci, &mut facts, rd, try_rd, true, None, None, None)
+    };
+    assert_eq!(limits, None);
+    assert!(!facts.vbios_pwr_limits_not_tgp);
+    let limits = runtime_power_limits(gpu_id, limits);
+    assert_eq!(limits, None);
+    apply_vbios_power_limits(&mut facts, gpu_id, limits);
+    assert_eq!(facts.vbios_pwr_limits, None);
+    assert_eq!(gpu_vbios_power_limits(gpu_id), None);
+
+    // The same row in mW is accepted on GV100.
+    prom.borrow_mut()[0x40b] = 0x21;
+    // SAFETY: host test invokes `read_vbios_facts` with mock closures and null `pci`.
+    let (_, limits) = unsafe {
+        read_vbios_facts(pci, &mut facts, rd, try_rd, true, None, None, None)
+    };
+    assert_eq!(limits, Some(expected));
+
+    // Other architectures keep the plain PROM policy contract and still accept the row.
+    prom.borrow_mut()[0x40b] = 0x11;
+    let mut other =
+        nv_rs_core::rmapi::gpu::GpuFacts::new(0x1620_00a1, 0x1e30_10de, 0x0000_10de, 0xa1);
+    // SAFETY: host test invokes `read_vbios_facts` with mock closures and null `pci`.
+    let (_, limits) = unsafe {
+        read_vbios_facts(pci, &mut other, rd, try_rd, true, None, None, None)
+    };
+    assert_eq!(limits, Some(expected));
+    nv_rs_rmapi_gpu_release_power_slot(gpu_id);
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
