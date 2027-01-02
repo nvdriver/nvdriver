@@ -656,9 +656,6 @@ fn read_r620_telemetry_with_filter(
         if inst != 0 {
             out.inst_power_uw = Some(u64::from(inst).saturating_mul(1000));
         }
-        if pwr_mw == 0 {
-            pwr_mw = inst;
-        }
     }
     if pwr_mw == 0
         && let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2520)
@@ -668,6 +665,8 @@ fn read_r620_telemetry_with_filter(
     }
     if pwr_mw != 0 {
         out.power_uw = Some(u64::from(pwr_mw).saturating_mul(1000));
+    } else {
+        out.power_uw = out.inst_power_uw;
     }
 
     // pciBusData @ 2536: data[0..9] @ +8 (cl00de.h:322-330: 0=PCIE_GEN_INFO bits 19:16 = CURR_LEVEL
@@ -920,7 +919,7 @@ impl<A: RmAlloc> Table<A> {
     /// does not take that request, the update stays pending for [`Self::reconcile`], as a failed one of freed objects.
     /// The kernel side's subscription starts here. Without live objects its bits go in that first request, so the
     /// link sends one request, as without them: a refused one is followed by the empty one (no kernel subscription
-    /// then). An unanswered expanded telemetry request schedules a core retry on reconciliation.
+    /// then). A refused or unanswered expanded request schedules a core retry on reconciliation.
     pub fn link(
         &mut self,
         gpu: u32,
@@ -935,6 +934,7 @@ impl<A: RmAlloc> Table<A> {
         b.dirty = false;
         b.unconfirmed = false; // a GSP-RM just linked has no earlier request
         b.reconcile_failures = 0;
+        let expanded = b.kernel_mask & KERNEL_TELEMETRY_MASK == KERNEL_TELEMETRY_MASK;
         let (kernel, interval_ms) = (
             if objects { 0 } else { b.kernel_mask },
             b.default_interval_ms,
@@ -978,15 +978,15 @@ impl<A: RmAlloc> Table<A> {
                 b.dirty = true;
             }
         }
-        if in_doubt && st == status::OK {
-            // Retry the core subscription on the next reconciliation pass, without
-            // issuing another RPC during the timed-out link.
-            if kernel & KERNEL_TELEMETRY_MASK == KERNEL_TELEMETRY_MASK {
-                if let Some(b) = self.buffer_mut(gpu) {
-                    b.kernel_mask = CORE_TELEMETRY_MASK;
-                    b.dirty = true;
-                }
+        // stock divergence SD-1551b: retry core sensors on reconciliation
+        // after either a refusal or a lost reply, without another link RPC.
+        if expanded && !self.kernel_subscribed(gpu, KERNEL_TELEMETRY_MASK) {
+            if let Some(b) = self.buffer_mut(gpu) {
+                b.kernel_mask = CORE_TELEMETRY_MASK;
+                b.dirty = true;
             }
+        }
+        if in_doubt && st == status::OK {
             return UNCONFIRMED;
         }
         st
@@ -1426,8 +1426,14 @@ impl<A: RmAlloc> Table<A> {
         // With no object left on the GPU an unanswered request falls back too: nobody else would correct a
         // subscription GSP-RM may keep for freed objects' bits, and the empty mask is stock's request here.
         let no_objects = !self.objects.iter().flatten().any(|o| o.gpu == gpu);
+        // Only a pure core retry from a known empty state can skip repair.
+        // A freed object's bits may still be polled after a lost reply.
+        let empty_core_retry = all_kernel
+            && kernel == CORE_TELEMETRY_MASK
+            && objects_confirmed
+            && confirmed.mask == 0;
         if st != status::OK
-            && (st != UNCONFIRMED || (no_objects && !(all_kernel && kernel == CORE_TELEMETRY_MASK)))
+            && (st != UNCONFIRMED || (no_objects && !empty_core_retry))
             && union.mask & !objects.mask != 0
         {
             st = self.send_rpc(gpu, objects, &mut send, false);
