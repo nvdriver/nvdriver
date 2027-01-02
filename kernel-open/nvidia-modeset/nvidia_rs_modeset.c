@@ -501,7 +501,7 @@ module_param_named(hp_sst_trial, ca_sst, bool, 0444);
 static bool virtual_display = true;
 module_param(virtual_display, bool, 0444);
 MODULE_PARM_DESC(virtual_display,
-		 "Expose a virtual DP connector when no physical display is attached (default 1)");
+		 "Virtual DP only without physical connectors. Unplugged connectors count (default 1)");
 
 static unsigned int virtual_heads = 1;
 module_param(virtual_heads, uint, 0444);
