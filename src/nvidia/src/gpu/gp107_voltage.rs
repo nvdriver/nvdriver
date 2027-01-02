@@ -521,6 +521,17 @@ fn programmable_clocks(rom: &[u8]) -> Result<u32, NvStatus> {
     }
 }
 
+/// Returns the VBIOS voltage rail table's minimum-voltage VFE equation index (entry byte 9)
+/// for the single LOGIC rail, or `None` when byte 9 is `0xff` (unset).
+pub fn logic_rail_vmin_vfe_index(rom: &[u8]) -> Result<Option<u8>, NvStatus> {
+    let power = locate_token_v2(rom, rom_bit::BitTokenId::Perf)?;
+    let (header, record, stride) = table_v10(rom, power, RAIL_POINTER, 5, 11)?;
+    if record.len() != 11 || stride != 11 || header[4] != 0 {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    Ok((record[9] != u8::MAX).then_some(record[9]))
+}
+
 fn serialize_rail(
     rom: &[u8],
     power: &[u8],
