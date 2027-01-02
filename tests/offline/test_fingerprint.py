@@ -1,5 +1,7 @@
+import contextlib
 import datetime
 import importlib.util
+import io
 import json
 import time
 import unittest
@@ -329,8 +331,9 @@ class IssueDedupTests(unittest.TestCase):
         ]}
         marker = fp.fingerprint(LOG_A, ["build"])
         issues = "\n".join(json.dumps(issue) for issue in (
-            {"number": 7, "state": "open", "body": None},
-            {"number": 8, "state": "closed", "body": f"<!-- {fp.MARKER}: {marker} -->"},
+            {"number": 7, "state": "open", "body": None, "createdAt": "2026-01-01T00:00:00Z"},
+            {"number": 8, "state": "closed", "body": f"<!-- {fp.MARKER}: {marker} -->",
+             "createdAt": "2026-01-01T00:00:00Z"},
         ))
         expected_writes = [
             ["issue", "reopen", "8", "-R", repo],
@@ -347,6 +350,20 @@ class IssueDedupTests(unittest.TestCase):
                     "api", "--paginate", f"repos/{repo}/issues?labels={fp.LABEL}&state=all&per_page=100",
                 ])
                 self.assertEqual(reads_and_writes[3:], [] if dry else expected_writes)
+
+    def test_missing_failed_job_log_skips_issue_lookup(self):
+        info = {"url": "https://example.invalid/runs/42", "headSha": "0123456789abcdef",
+                "jobs": [{"name": "build", "conclusion": "failure"}]}
+        for log in ("", " \n\t", "build\tcompile\t2026-12-17T16:19:46Z \n"
+                    "build\tcompile\t2026-12-17T16:19:47Z \t \n"):
+            with (self.subTest(log=log),
+                  patch.object(fp, "_gh", side_effect=[json.dumps(info), log]) as gh,
+                  contextlib.redirect_stderr(io.StringIO()) as stderr,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                self.assertEqual(fp.run("example/project", 42, False), 1)
+            self.assertEqual(gh.call_count, 2)
+            self.assertIn("run 42: no failed-job log", stderr.getvalue())
+            self.assertEqual(stdout.getvalue(), "")
 
 
 if __name__ == "__main__":

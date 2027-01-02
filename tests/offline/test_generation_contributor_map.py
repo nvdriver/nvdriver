@@ -116,6 +116,30 @@ class ContributorMap(unittest.TestCase):
         self.assertIn("[`src/nvidia/src/gpu/chip_arch*.rs`](../src/nvidia/src/gpu)", generated)
         self.assertIn("[`tools/verify_generation_readiness.py`](../tools)", generated)
 
+    def test_guide_links_are_relative_to_map(self):
+        generated = self.generate().decode("utf-8")
+        self.assertIn("[Integration guidance](GENERATION_INTEGRATION_PLAN.md)", generated)
+        self.assertIn("[Integration guidance](COMPOSABLE_HARDWARE_ONBOARDING.md)", generated)
+        self.assertNotIn("](docs/", generated)
+
+    def test_missing_link_directory_is_rejected(self):
+        self.generate()
+        self.make("src/nvidia/chip_arch.rs")
+        domain = GUIDE.DOMAINS[0]
+        # The wildcard sits in a directory component, so its link target is not a real directory.
+        unlinkable = (domain[0], domain[1], ("src/*/chip_arch*.rs",), domain[3], domain[4])
+        with patch.object(GUIDE, "DOMAINS", (unlinkable, *GUIDE.DOMAINS[1:])):
+            with self.assertRaisesRegex(ValueError, r"missing source link directory: src/\* "):
+                GUIDE.render(self.root)
+            self.assertEqual(self.check(), 1)
+
+    def test_unmapped_sources_are_reported_in_sorted_order(self):
+        self.generate()
+        self.make("src/nvidia/src/gpu/z_component_manifest.rs")
+        self.make("src/nvidia/src/gpu/a_component_manifest.rs")
+        with self.assertRaisesRegex(ValueError, r"unmapped source: src/nvidia/src/gpu/a_component_manifest\.rs"):
+            GUIDE.render(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()

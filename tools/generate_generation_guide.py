@@ -2,6 +2,7 @@
 """Generate the future-GPU contributor map; no driver or network access."""
 import argparse
 from pathlib import Path
+from posixpath import relpath
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,8 +89,9 @@ def render(root):
     for domain, role, paths, review, guide in DOMAINS:
         if not (root / guide).is_file():
             raise ValueError(f"missing guide: {guide}")
+        guide_link = relpath(guide, Path(OUTPUT).parent.as_posix())
         lines.extend((f"## {domain}", "", f"Review role: **{role}**.",
-                      "", review, "", f"[Integration guidance]({Path(guide).name})", "",
+                      "", review, "", f"[Integration guidance]({guide_link})", "",
                       "| Source path or module family | Integration note |", "| --- | --- |"))
         for name in paths:
             if name in selectors:
@@ -109,7 +111,11 @@ def render(root):
             wildcard = any(c in name for c in "*?[")
             # Keep output stable when matching modules arrive or move within
             # a family. Optional files link to their parent even when absent.
-            target = Path(name).parent.as_posix() if wildcard or name in PENDING_SOURCES else name
+            target = name
+            if wildcard or name in PENDING_SOURCES:
+                target = Path(name).parent.as_posix()
+                if not (root / target).is_dir():
+                    raise ValueError(f"missing source link directory: {target} (selector: {name})")
             note = (f"Optional integration: [{PENDING_SOURCES[name]}](https://github.com/nvdriver/nvdriver/"
                     f"{'issues' if PENDING_SOURCES[name] == '#1034' else 'pull'}/{PENDING_SOURCES[name][1:]})"
                     if name in PENDING_SOURCES else "Required")
@@ -118,7 +124,7 @@ def render(root):
     if set(PENDING_SOURCES) - selectors:
         raise ValueError("optional selector is not mapped")
     for pattern in SCOPE_PATTERNS:
-        for source in root.glob(pattern):
+        for source in sorted(root.glob(pattern)):
             if source.is_file() and source.relative_to(root).as_posix() not in seen:
                 raise ValueError(f"unmapped source: {source.relative_to(root)}")
     return "\n".join(lines)

@@ -92,8 +92,12 @@ def render():
         class_ids.add(class_id)
         name = child["name"] or f"class_{class_id:06x}"
         slots = []
+        stage_slots = child.get("stage_slots", {})
+        unknown_slots = stage_slots.keys() - set(SLOTS)
+        if unknown_slots:
+            raise SystemExit(f"unknown stage slots for {name}: {sorted(unknown_slots)}")
         for slot in SLOTS:
-            entry = child.get("stage_slots", {}).get(slot)
+            entry = stage_slots.get(slot)
             if entry is None:
                 slots.append("None")
                 continue

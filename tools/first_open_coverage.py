@@ -303,18 +303,23 @@ def walk(raw):
         fields = line.split(" ")
         try:
             if fields[0] == "class":
+                descriptor = int(fields[1], 16)
+                if descriptor in classes:
+                    raise ValueError(f"duplicate class {descriptor:#x}")
                 slots = {}
                 for item in fields[3:]:
                     if item != "-":
                         name, value = item.split("=")
+                        if name in slots:
+                            raise ValueError(f"duplicate slot {name}")
                         slots[name] = int(value.split(":")[1])
-                classes[int(fields[1], 16)] = slots
+                classes[descriptor] = slots
             elif fields[0] == "callback":
                 callbacks.append((int(fields[1], 16), fields[2], int(fields[4])))
         except (IndexError, ValueError) as error:
             raise MissingCoverageInput(
                 f"coverage was not checked; callback walk line {number} malformed: "
-                f"{line!r}") from error
+                f"{line!r}: {error}") from error
     return callbacks, classes
 
 

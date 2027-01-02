@@ -74,8 +74,22 @@ def find_rustfmt() -> str:
 
 
 def render_source() -> str:
+    struct_names = set()
+    for name, _, _ in S:
+        if name in struct_names:
+            raise ValueError(f'duplicate ABI struct: {name}')
+        struct_names.add(name)
+
     code = [HEAD]
     for name, n, fields in S:
+        field_names = set()
+        for field, field_type, _ in fields:
+            if field in field_names:
+                raise ValueError(f'duplicate ABI field: {name}.{field}')
+            field_names.add(field)
+            if field_type == 'PciInfo' and field_type not in struct_names:
+                raise ValueError(f'{name}.{field} references undefined {field_type}')
+
         code += [
             '#[derive(Clone, Copy, Debug, PartialEq, Eq)]',
             '#[repr(C)]',

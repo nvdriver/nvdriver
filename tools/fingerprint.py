@@ -195,8 +195,17 @@ def all_labeled_issues(repo: str) -> list[dict]:
     """Every issue with the label, all pages: a bounded list would stop
     deduplicating once it overflows."""
     out = _gh(["api", "--paginate", f"repos/{repo}/issues?labels={LABEL}&state=all&per_page=100",
-               "--jq", ".[] | select(.pull_request|not) | {number, state, body, createdAt: .created_at}"])
-    return [json.loads(x) for x in out.splitlines() if x.strip()]
+               "--jq", 'if type != "array" then error("expected an issue array") '
+               'else .[] | select(.pull_request|not) | {number, state, body, createdAt: .created_at} end'])
+    issues = [json.loads(x) for x in out.splitlines() if x.strip()]
+    for issue in issues:
+        if (not isinstance(issue, dict)
+                or type(issue.get("number")) is not int or issue["number"] < 1
+                or issue.get("state") not in ("open", "closed")
+                or "body" not in issue or not isinstance(issue["body"], (str, type(None)))
+                or not isinstance(issue.get("createdAt"), str)):
+            raise ValueError("invalid issue record in build failure lookup")
+    return issues
 
 
 def run(repo: str, run_id: int, dry: bool) -> int:
@@ -204,10 +213,14 @@ def run(repo: str, run_id: int, dry: bool) -> int:
                            "url,headSha,jobs"]))
     jobs = [j["name"] for j in info["jobs"] if j.get("conclusion") == "failure"]
     log = _gh(["run", "view", str(run_id), "-R", repo, "--log-failed"])
+    if not any(clean_line(line).strip() for line in log.splitlines()):
+        print(f"run {run_id}: no failed-job log; skipping fingerprint", file=sys.stderr)
+        return 1
     fp = fingerprint(log, jobs)
     print(f"fingerprint {fp} jobs {jobs}")
     existing = all_labeled_issues(repo)
-    hit = next((i for i in existing if f"{MARKER}: {fp} " in (i["body"] or "")), None)
+    hit = min((i for i in existing if f"{MARKER}: {fp} " in (i["body"] or "")),
+              key=lambda issue: (issue["state"] != "open", issue["number"]), default=None)
     note = f"Same failure again: run {info['url']} at `{info['headSha'][:12]}`."
     if hit:
         print(f"existing issue #{hit['number']} ({hit['state']})")
