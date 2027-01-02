@@ -12762,7 +12762,7 @@ fn prom_vfield_fuse(
             return None;
         }
         let raw = fuse(u64::from(address))?;
-        if raw >> 20 == 0xbad || raw == u32::MAX {
+        if crate::gpu::bar0_poll::is_pri_fault_word(raw) {
             return None;
         }
         let width = high - low + 1;
