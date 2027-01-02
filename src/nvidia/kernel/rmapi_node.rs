@@ -20793,13 +20793,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
 }
 
 /// Returns 1 and fills `(input, output, length)` when the control carries a nested buffer.
-/// A stateless query (null node) returns 2 when it needs a retry with the file's negotiated ABI.
+/// A stateless query (null node) returns 2 when it needs a retry with the file's negotiated ABI. 3 is 1 with a zeroed
+/// buffer in place of the caller's bytes ([`Node::nested_zero_in`]).
 ///
 /// # Safety
 /// `top` and `params` are readable for their lengths; output pointers are writable.
 /// A non-null node is initialized and the caller holds the RM API node mutex.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
+    escape: u32,
     node: *mut Node,
     owner: u64,
     file_owner: u64,
@@ -20831,7 +20833,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
         } else {
             slice::from_raw_parts(params, params_length)
         };
-        let plan = if let Some(table) = Node::ce_caps_v1_nested(top_slice, params_slice) {
+        let plan = if escape != nv_rs_core::rmapi::escape::RM_CONTROL {
+            None
+        } else if let Some(table) = Node::ce_caps_v1_nested(top_slice, params_slice) {
             if node.is_null() {
                 return 2;
             }
@@ -20853,14 +20857,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
             let gsp = crate::gsp_route::is_gsp_device_for(owner, top_slice);
             ((&*node).userspace_from_r620_for(file_owner, owner) && gsp).then_some(table)
         } else {
-            Node::nested_plan(top_slice, params_slice)
+            Node::nested_plan_for(escape, top_slice, params_slice)
         };
         match plan {
             Some(plan) => {
                 ptr::write(input, plan.input);
                 ptr::write(output, plan.output);
                 ptr::write(length, plan.len);
-                1
+                if Node::nested_zero_in(top_slice) { 3 } else { 1 }
             }
             None => 0,
         }
@@ -22398,7 +22402,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         } else {
             &mut []
         };
-        let nested = match Node::nested_plan(top, params) {
+        let nested = match Node::nested_plan_for(escape, top, params) {
             Some(plan) if plan.input != 0 && plan.len != 0 => {
                 slice::from_raw_parts_mut(plan.input as *mut u8, plan.len)
             }

@@ -50,6 +50,7 @@ pub mod maxwell_therm;
 pub mod mem_mapper;
 pub mod memory;
 pub mod node;
+pub mod nvenc_session;
 pub mod nvml_ctrl;
 pub mod page_set;
 pub mod pid_info;

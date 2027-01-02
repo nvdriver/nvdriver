@@ -33694,7 +33694,7 @@ mod tests {
                 os: &mut NoOs, engine: &mut NoEngine, nested: &mut [],
             };
             let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
-            let scope = Scope { caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1), internal: &|_, _| None };
+            let scope = Scope { caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1), pid_of: &|_| Some(0), internal: &|_, _| None };
             let mut construct = |parent, handle, class, params: &mut [u8]| {
                 let object = ObjectRef { client, handle, parent, class, internal_class: class };
                 assert_eq!(bound.construct(&object, nv_rs_core::resources::lookup(class).unwrap(), params, &scope), status::OK);
@@ -33789,6 +33789,7 @@ mod tests {
             let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
             let scope = Scope {
                 caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1),
+                pid_of: &|_| Some(0),
                 internal: &|_, class| Some(0x100 + class),
             };
             let mut construct = |parent, handle, class, params: &mut [u8]| {
@@ -33910,6 +33911,7 @@ mod tests {
                 caller: &caller,
                 owner_of: &|_| Some(1),
                 isolation_of: &|_| Some(1),
+                pid_of: &|_| Some(0),
                 internal: &|_, class| Some(0x100 + class),
             };
             let mut construct = |parent, handle, class, params: &mut [u8]| {
@@ -35385,7 +35387,7 @@ mod tests {
                 os: &mut NoOs, engine: &mut NoEngine, nested: &mut [],
             };
             let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
-            let scope = Scope { caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1), internal: &|_, _| None };
+            let scope = Scope { caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1), pid_of: &|_| Some(0), internal: &|_, _| None };
             let object = ObjectRef { client, handle: dev, parent: client, class: 0x80, internal_class: 0x80 };
             assert_eq!(bound.construct(&object, nv_rs_core::resources::lookup(0x80).unwrap(), &mut [0; 0x38], &scope), status::OK);
         }
@@ -35507,6 +35509,7 @@ mod tests {
                 caller: &caller,
                 owner_of: &|_| Some(1),
                 isolation_of: &|_| Some(1),
+                pid_of: &|_| Some(0),
                 internal: &|_, class| Some(0x100 + class),
             };
             let mut construct = |parent, handle, class, params: &mut [u8]| {
@@ -39289,6 +39292,7 @@ mod tests {
                 pinned: false,
             };
             let scope = Scope {
+                pid_of: &|_| None,
                 caller: &caller,
                 owner_of: &|_| Some(1),
                 isolation_of: &|_| Some(1),
@@ -39745,6 +39749,7 @@ mod tests {
                     pinned: false,
                 };
                 let scope2 = Scope {
+                    pid_of: &|_| None,
                     caller: &caller2,
                     owner_of: &|_| Some(2),
                     isolation_of: &|_| Some(2),

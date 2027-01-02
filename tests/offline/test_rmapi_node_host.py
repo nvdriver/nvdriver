@@ -2819,8 +2819,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_rmapi_prepare_alloc(bool cn, const u8 *top, size_t tl, u64 *addr, size_t *len) {
         (void)cn; (void)top; (void)tl; *addr = 0; *len = 0; return 0;
     }
-    int nv_rs_rmapi_nested_plan(const u8 *top, size_t tl, const u8 *p, size_t pl, u64 *in, u64 *out, size_t *len) {
-        (void)top; (void)tl; (void)p; (void)pl; *in = 0; *out = 0; *len = 0; return 0;
+    int nv_rs_rmapi_nested_plan(u32 esc, void *n, u64 o, u64 fo, const u8 *top, size_t tl, const u8 *p, size_t pl,
+                                u64 *in, u64 *out, size_t *len) {
+        (void)esc; (void)n; (void)o; (void)fo; (void)top; (void)tl; (void)p; (void)pl; *in = 0; *out = 0; *len = 0; return 0;
     }
     bool nv_rs_rmapi_os_desc_request(u32 esc, const u8 *top, size_t len, bool cn, void *out) {
         (void)esc; (void)top; (void)len; (void)cn; (void)out; return false;

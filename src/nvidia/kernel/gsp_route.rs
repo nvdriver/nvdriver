@@ -31434,6 +31434,7 @@ mod tests {
                     // SAFETY: node is null or the fixture's exclusive node, and every buffer is local.
                     let step = unsafe {
                         crate::rmapi_node::nv_rs_rmapi_nested_plan(
+                            nv_rs_core::rmapi::escape::RM_CONTROL,
                             node,
                             owner,
                             file_owner,
@@ -34241,6 +34242,7 @@ mod tests {
             // SAFETY: node is null or the fixture's exclusive node, and every buffer is local.
             let step = unsafe {
                 crate::rmapi_node::nv_rs_rmapi_nested_plan(
+                    nv_rs_core::rmapi::escape::RM_CONTROL,
                     node,
                     owner,
                     file_owner,
