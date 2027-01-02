@@ -2,8 +2,10 @@
 //! of the application clock limit (`gp100_app_clock`).
 //!
 //! NVIDIA's own power policies (PMGR class 0x29) halt the PMU firmware under our plan, so the
-//! cap is kept by the host: from the board power measured over the read-only PMU I2C poll (1 s),
-//! the governor lowers a ceiling over the plan's rungs one rung at a time, and the application
+//! cap is kept by the host (stock divergence SD-5108). Nothing calls this yet: `nvidia-smi -pl`
+//! stays refused on GP100 by `GpuFacts::has_power_governor` (SD-155).
+//!
+//! From the board power measured over the read-only PMU I2C poll (1 s), the governor lowers a ceiling over the plan's rungs one rung at a time, and the application
 //! clock limit's own checked moves (`gp100_app_clock::target_rung`,
 //! `gp100_operating_point::move_to`) take the card there. Nothing here writes a register or asks
 //! for a voltage: the governor only ever lowers the rung the limit moves aim at, never below the
