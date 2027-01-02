@@ -139,6 +139,44 @@ class ClockRegisterPolicyAndTimerToolsTest(unittest.TestCase):
             ):
                 self.assertEqual(mod.find_rustfmt(), str(fake))
 
+    def test_engine_set_generator_rejects_colliding_rows(self):
+        mod = _load("gen_engine_set_tables", "tools/gen_engine_set_tables.py")
+        child = {
+            "name": "Example", "class_id": 0x123, "gpu_offset": 0x10,
+            "slots": 1, "early": False, "gv100_instances": 1,
+        }
+        order = {"index": 0, "class_id": "0x123", "flags": 1}
+        cases = (
+            ([child], [order, {"index": 1, "class_id": "000123", "flags": 2}], None),
+            ([child, {**child, "gpu_offset": 0x18}], [order], "duplicate child class ID 0x123"),
+            ([child], [order, {"index": 1, "class_id": "000123", "flags": 3}],
+             "overlapping order flags 0x1 for class 0x123"),
+            *(
+                ([child], [order, row], f"order_list row 1: expected index 1, got {row.get('index')!r}")
+                for row in (
+                    {"index": 0, "class_id": "0x99", "flags": 2},
+                    {"index": 2, "class_id": "0x99", "flags": 2},
+                    {"class_id": "0x99", "flags": 2},
+                    {"index": True, "class_id": "0x99", "flags": 2},
+                )
+            ),
+        )
+        for children, order_list, error in cases:
+            with self.subTest(error=error):
+                source = mock.Mock()
+                source.read_text.return_value = json.dumps({"children": children, "order_list": order_list})
+                with (
+                    mock.patch.object(mod, "SOURCE", source),
+                    mock.patch.object(mod, "CORRECTIONS", {}),
+                    mock.patch.object(mod, "formatted", side_effect=lambda text: text) as formatted,
+                ):
+                    if error is None:
+                        self.assertIn("pub static ORDER: [Order; 2]", mod.render())
+                    else:
+                        with self.assertRaisesRegex(SystemExit, error):
+                            mod.render()
+                        formatted.assert_not_called()
+
     def test_rm_object_sha256_rejection_under_O(self):
         for rel in (
             "tools/gpu_generate_clock_object_metadata.py",

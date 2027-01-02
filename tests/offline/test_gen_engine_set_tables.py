@@ -35,7 +35,7 @@ class EngineSetTablesTest(unittest.TestCase):
 
     def test_duplicate_child_class_is_rejected(self):
         duplicate = dict(self.child, gpu_offset=16)
-        with self.assertRaisesRegex(SystemExit, "duplicate child class_id 0x000001"):
+        with self.assertRaisesRegex(SystemExit, "duplicate child class ID 0x1"):
             self.render([self.child, duplicate], self.order)
 
     def test_duplicate_or_missing_order_row_is_rejected(self):

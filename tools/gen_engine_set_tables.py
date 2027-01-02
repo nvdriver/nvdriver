@@ -88,7 +88,7 @@ def render():
     for child in data["children"]:
         class_id = child["class_id"]
         if class_id in class_ids:
-            raise SystemExit(f"duplicate child class_id {class_id:#08x}")
+            raise SystemExit(f"duplicate child class ID {class_id:#x}")
         class_ids.add(class_id)
         name = child["name"] or f"class_{class_id:06x}"
         slots = []
@@ -128,15 +128,23 @@ def render():
         "/// (1 init, 2 load, 4 unload, 8 destroy).",
         f"pub static ORDER: [Order; {len(data['order_list'])}] = [",
     ]
+    order_flags = {}
     # Class IDs may repeat; the dossier's row index identifies each occurrence.
     for index, entry in enumerate(data["order_list"]):
         source_index = entry.get("index")
-        if source_index != index:
+        if type(source_index) is not int or source_index != index:
             raise SystemExit(f"order_list row {index}: expected index {index}, got {source_index!r}")
+        class_id = int(entry["class_id"], 16)
+        flags = entry["flags"]
+        previous = order_flags.get(class_id, 0)
+        overlap = previous & flags
+        if overlap:
+            raise SystemExit(f"overlapping order flags {overlap:#x} for class {class_id:#x}")
+        order_flags[class_id] = previous | flags
         lines += [
             "    Order {",
-            f"        class_id: {int(entry['class_id'], 16):#08x},",
-            f"        flags: {entry['flags']},",
+            f"        class_id: {class_id:#08x},",
+            f"        flags: {flags},",
             "    },",
         ]
     lines += ["];", ""]
