@@ -39,6 +39,25 @@ class ReportTests(unittest.TestCase):
                     self.assertFalse(checks["binutils_output_present"])
                     self.assertTrue(checks["actual_constructor_and_payload_roots_present"])
 
+    def test_failed_binutils_does_not_publish_partial_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original, report = root / "audit.o", root / "report.json"
+            original.write_bytes(b"synthetic object")
+            for output in ("", "partial disassembly\n"):
+                with self.subTest(output=output):
+                    error = subprocess.CalledProcessError(7, "objdump", output=output)
+                    with (
+                        patch.object(sys, "argv", [str(SCRIPT), "--object", str(original),
+                                                   "--report", str(report)]),
+                        patch.object(subprocess, "check_output", side_effect=error) as command,
+                        self.assertRaises(subprocess.CalledProcessError) as raised,
+                    ):
+                        runpy.run_path(str(SCRIPT), run_name="__main__")
+                    self.assertEqual(raised.exception.returncode, 7)
+                    command.assert_called_once()
+                    self.assertFalse(report.exists())
+
     def test_binutils_and_digest_use_the_same_object(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

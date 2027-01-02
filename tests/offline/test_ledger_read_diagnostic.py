@@ -1,10 +1,11 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import runpy
-import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 
 class LedgerReadDiagnosticTests(unittest.TestCase):
@@ -15,10 +16,12 @@ class LedgerReadDiagnosticTests(unittest.TestCase):
             valid = Path(tmp) / "valid.json"
             nested = Path(tmp) / "nested.json"
             valid.write_text('{"summary":{},"totals":{},"entries":[]}', encoding="utf-8")
-            depth = sys.getrecursionlimit() + 10
-            nested.write_text("[" * depth + "0" + "]" * depth, encoding="utf-8")
+            nested.write_text("[[0]]", encoding="utf-8")
+            # The nesting depth the decoder accepts depends on the Python version, so raise its error directly.
+            decoded = [{"summary": {}, "totals": {}, "entries": []}, RecursionError("maximum recursion depth exceeded")]
             stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
+            with patch.object(json, "loads", side_effect=decoded), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
                 self.assertEqual(compare(valid, nested), 2)
             self.assertEqual(stdout.getvalue(), "")
             self.assertIn(f"cannot read ledger {nested}:", stderr.getvalue())

@@ -93,7 +93,7 @@ def strip_rust_comments(
     """Remove Rust comments; optionally hide string and character literal contents.
 
     A block comment is replaced by block_comment_gap. The default joins the tokens on
-    either side of it, which every caller but the checked-read poll audit relies on.
+    either side of it, which every caller but the UVM and checked-read poll audits relies on.
 
     When offsets is a list, it receives one entry for each character of the result: the
     index in text that the character came from. The result itself does not change."""
@@ -425,6 +425,7 @@ def audit_uvm(stock_dir: pathlib.Path) -> list[dict]:
             if not p.name.endswith("_tests.rs")
         ),
         mask_literals=True,
+        block_comment_gap=" ",
     )
     aliases = {
         "uvm_api_register_gpu_va_space": "UVM_REGISTER_GPU_VASPACE",

@@ -41,6 +41,11 @@ def run(*args: str) -> str:
     return subprocess.check_output(args, text=True, timeout=TOOL_TIMEOUT)
 
 
+class DecompressionError(SystemExit):
+    """A module could not be decompressed. Uncaught, it ends a tool with the message and status 1;
+    a tool with its own status for unreadable modules catches it."""
+
+
 @contextmanager
 def uncompressed_ko(path: Path) -> Iterator[Path]:
     suffix = path.suffix
@@ -55,13 +60,13 @@ def uncompressed_ko(path: Path) -> Iterator[Path]:
                 cmd + [str(path)], stderr=subprocess.PIPE, timeout=TOOL_TIMEOUT,
             )
         except FileNotFoundError as exc:
-            raise SystemExit(f"ERROR: cannot decompress {path}: {cmd[0]} not found") from exc
+            raise DecompressionError(f"ERROR: cannot decompress {path}: {cmd[0]} not found") from exc
         except subprocess.CalledProcessError as exc:
             detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
             message = f"ERROR: cannot decompress {path}: {cmd[0]} exited with status {exc.returncode}"
-            raise SystemExit(f"{message}: {detail}" if detail else message) from exc
+            raise DecompressionError(f"{message}: {detail}" if detail else message) from exc
         if not data:
-            raise SystemExit(f"ERROR: cannot decompress {path}: {cmd[0]} produced an empty module")
+            raise DecompressionError(f"ERROR: cannot decompress {path}: {cmd[0]} produced an empty module")
         out.write_bytes(data)
         yield out
 

@@ -23,6 +23,17 @@ const UVM_PRESENT: u32 = 1;
             "uvm_api_range_type_check": "MISSING", "uvm_api_present": "PORTED",
         })
 
+    def test_block_comment_separates_tokens(self):
+        source = Path(__file__).resolve().parents[2] / "tools/build_parity_ledger.py"
+        audit = runpy.run_path(str(source))["audit_uvm"]
+        path = SimpleNamespace(name="fixture.rs", read_text=lambda: "const/* gap */UVM_PRESENT: u32 = 1;")
+        with (
+            patch.object(Path, "glob", return_value=[path]),
+            patch("subprocess.check_output", return_value="uvm_api_present\n"),
+        ):
+            statuses = {row["id"]: row["status"] for row in audit(Path("synthetic"))}
+        self.assertEqual(statuses, {"uvm_api_present": "PORTED"})
+
     def test_longer_identifier_does_not_count_as_the_requested_control(self):
         source = Path(__file__).resolve().parents[2] / "tools/build_parity_ledger.py"
         audit = runpy.run_path(str(source))["audit_uvm"]
