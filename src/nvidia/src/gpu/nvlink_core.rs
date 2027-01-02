@@ -438,7 +438,7 @@ pub trait CoreTransport {
 }
 
 /// Most devices and links per device this port keeps (GA10x has 4 links, GA100 12).
-pub const MAX_DEVICES: usize = 4;
+pub const MAX_DEVICES: usize = 8;
 pub const MAX_LINKS: usize = 12;
 /// `NV_MAX_DEVICES`: the GPU instances `peerLinkMasks` is indexed by (`kernel_nvlink.h` A :331).
 pub const MAX_INSTANCES: usize = 32;

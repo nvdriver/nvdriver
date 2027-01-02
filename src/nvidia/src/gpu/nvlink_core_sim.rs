@@ -661,7 +661,7 @@ impl<'a> SimPorts<'a> {
     pub fn new(sim: &'a mut Sim) -> SimPorts<'a> {
         SimPorts {
             sim,
-            gpu: [0, 1, 2, 3],
+            gpu: core::array::from_fn(|i| i),
             error_from: [usize::MAX; MAX_DEVICES],
             calls: [0; MAX_DEVICES],
             spent: [false; MAX_DEVICES],

@@ -4630,6 +4630,19 @@ pub(crate) fn pre(
     pre_for_file(node, engine, owner, owner, control_node, escape, top, params, nested, None)
 }
 
+fn admit_local_control(
+    top: &[u8],
+    cmd: u32,
+    len: usize,
+    owner: u64,
+    userspace_major: Option<u32>,
+) -> Result<(), u32> {
+    if rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED != 0 {
+        return Err(nv_rs_core::rmapi::status::LIB_RM_VERSION_MISMATCH.0);
+    }
+    validate(cmd, len, owner == KERNEL_MODESET_OWNER, false, userspace_major)
+}
+
 use nv_rs_core::rmapi::client::{
     CMD_P2P_CAPS_MATRIX as P2P_CAPS_MATRIX, CMD_P2P_GET_CAPS_V2 as P2P_CAPS_V2,
     CMD_P2P_GET_CAPS_V2_EXT as P2P_CAPS_V2_EXT,
@@ -4863,7 +4876,11 @@ pub(crate) fn pre_for_file(
         )
         && node.server.client_owner(client) == Some(owner)
     {
-        nvlink_p2p_caps_query(node, cmd, params);
+        if rd(top, 24) as usize == params.len()
+            && admit_local_control(top, cmd, params.len(), owner, node.negotiated_major_for(file_owner, owner)).is_ok()
+        {
+            nvlink_p2p_caps_query(node, cmd, params);
+        }
     }
     // `NV_CONFIDENTIAL_COMPUTE` (`0xcb33`) is made under the client, so it has no per-GPU mirror here: a control on it
     // goes to GSP-RM through the session's forwarder unless answered first. The CPU-RM answers this one.
@@ -4876,11 +4893,7 @@ pub(crate) fn pre_for_file(
     {
         // the control prologue first, as for the controls forwarded below (`validate`, and the server's serialized
         // refusal)
-        let admitted = if rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED != 0 {
-            Err(nv_rs_core::rmapi::status::LIB_RM_VERSION_MISMATCH.0)
-        } else {
-            validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false, None)
-        };
+        let admitted = admit_local_control(top, cmd, params.len(), owner, None);
         let st = match admitted {
             Ok(()) => cc_vidmem_size(node, client, params),
             Err(st) => Some(st),
@@ -28497,6 +28510,12 @@ mod tests {
                 let mut p2p = std::vec![0u8; 176];
                 wr(&mut p2p, 0, gpu);
                 wr(&mut p2p, 0x80, 1);
+                for (len, flags) in [(175, 0), (176, nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED)] {
+                    let _ = control_through_pre_with_flags(
+                        &mut node, (client, owner), client, 0x127, flags, &mut p2p[..len], &mut [],
+                    );
+                    assert!(!TEST_P2P_CAPS_QUERIES.lock().unwrap().contains(&gpu));
+                }
                 let _ = control_through_pre(&mut node, (client, owner), client, 0x127, &mut p2p, &mut []);
                 assert!(TEST_P2P_CAPS_QUERIES.lock().unwrap().contains(&gpu));
                 // last close: detached, so the next operation takes it out of the library

@@ -241,7 +241,7 @@ fn one_link_pair_golden_sequence() {
         changed,
         Discovery {
             status: 0,
-            changed: [1, 1, 0, 0]
+            changed: [1, 1, 0, 0, 0, 0, 0, 0]
         }
     );
     let want_discovery = lines(&[
@@ -1028,16 +1028,17 @@ fn nv4_crossed_pair_activation_golden() {
     }
 }
 
-/// Four GA102s in one library, two bridged pairs (0-1, 2-3), each GPU with its own GSP-RM: the first discovery
-/// brings every registered link of all four GPUs up and pairs both connections; each pair is activated by its own
+/// Eight GA102s in one library, three bridged pairs (0-1, 2-3, 4-7), each GPU with its own GSP-RM: the first discovery
+/// brings every registered link of all eight GPUs up and pairs all three connections; each pair is activated by its own
 /// query; a query between GPUs of different pairs finds no link, sends nothing more and trains nothing.
 #[test]
-fn four_gpus_share_one_library() {
-    let mut lib = library(4, 1);
-    let mut sim = Sim::new(4, 1);
+fn eight_gpus_share_one_library() {
+    let mut lib = library(8, 1);
+    let mut sim = Sim::new(8, 1);
+    sim.wire(4, 0, 7, 0);
     sim.wire(0, 0, 1, 0);
     sim.wire(2, 0, 3, 0);
-    let mut t = Routed::new(SimPorts::new(&mut sim), 0b1111);
+    let mut t = Routed::new(SimPorts::new(&mut sim), 0xff);
     assert!(lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(0), Some(1)]));
     assert!(t.sent.iter().all(|&n| n > 0), "{:?}", t.sent);
     let log = t.ports.sim.log.clone();
@@ -1050,7 +1051,7 @@ fn four_gpus_share_one_library() {
     assert!(!rpcs(&log)
         .iter()
         .any(|l| l.starts_with('2') || l.starts_with('3')));
-    assert_eq!(lib.conn_count, 2);
+    assert_eq!(lib.conn_count, 3);
     assert_eq!(lib.device(2).disconnected_links, 1);
 
     t.ports.sim.log.clear();
@@ -1074,6 +1075,8 @@ fn four_gpus_share_one_library() {
         lib.p2p_connection_status(&mut t, 0, 2),
         NV_ERR_NOT_SUPPORTED
     );
+    assert!(lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(4), Some(7)]));
+    assert_eq!(lib.links_to_peer(7, 4), 1);
     // a GPU without KernelNvlink
     assert!(!lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(0), None]));
     assert_eq!(t.transport_error, [None; MAX_DEVICES]);
@@ -1126,7 +1129,7 @@ fn unloading_one_gpu_of_a_pair() {
         r,
         Discovery {
             status: 0,
-            changed: [1, 0, 0, 0]
+            changed: [1, 0, 0, 0, 0, 0, 0, 0]
         }
     );
     assert_eq!(
@@ -1159,7 +1162,7 @@ fn a_transport_error_on_one_gpu_only() {
     ports.error_from[1] = 25;
     let mut t = Routed::new(ports, 0b11);
     assert!(!lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(0), Some(1)]));
-    assert_eq!(t.transport_error, [None, Some(-110), None, None]);
+    assert_eq!(t.transport_error, [None, Some(-110), None, None, None, None, None, None]);
     assert_eq!(t.sent[1], 26);
     assert_eq!(
         rpcs(&t.ports.sim.log),
@@ -1197,7 +1200,7 @@ fn a_spent_budget_on_one_gpu_only() {
     ports.spent[1] = true;
     let mut t = Routed::new(ports, 0b11);
     assert!(!lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(0), Some(1)]));
-    assert_eq!(t.transport_error, [None, Some(0), None, None]);
+    assert_eq!(t.transport_error, [None, Some(0), None, None, None, None, None, None]);
     assert_eq!((t.sent[1], t.ports.calls[1]), (0, 0));
     assert!(t.sent[0] > 0);
     assert!(
