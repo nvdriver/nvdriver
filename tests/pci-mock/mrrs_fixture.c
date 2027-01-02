@@ -393,8 +393,9 @@ int main(void)
     {
         unsigned int mrrs_sets_before = p.mrrs_sets;
         p.mrrs_set_error = 0;
-        p.mrrs_all_ones_at = p.mrrs_reads + 2; /* match read #1 OK; pre-write read #2 -> 0xffff */
+        p.mrrs_all_ones_at = p.mrrs_reads + 3; /* #1 pending match, #2 MPS, #3 pre-write -> 0xffff */
         CHECK(!nv_rs_pci_open(&p, &lease));
+        CHECK(p.mrrs_reads == p.mrrs_all_ones_at);
         CHECK(p.mrrs_sets == mrrs_sets_before && p.mrrs_bytes == 4096);
         CHECK(lease->mrrs_changed && lease->saved_mrrs == 512);
         p.mrrs_all_ones_at = 0;
