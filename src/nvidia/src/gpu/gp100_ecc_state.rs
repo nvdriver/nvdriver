@@ -1,5 +1,5 @@
 //! Pure GP100 (Tesla P100, `10de:15f8`) ECC state decode for `0x2080012f` and `0xc0e10108`,
-//! and the GP100 place rules for `0x2080b402`.
+//! and partial GP100 place checks for `0x2080b402`.
 //!
 //! [A] Static reading of stock 580.178.04 (`nv-kernel.o_binary`). GP100 does not use the
 //! GV100/Turing FECS ECC register `0x409660`; it reads `0x409658`:
@@ -13,7 +13,7 @@
 //!   field is not identified statically; it is supplied as
 //!   [`Gp100EccOverrides::child_318_bit0`].
 //! - `_nv044610rm` builds units 0/1: unit 0 = `a && (!c || d)`, unit 1 = `b || (c && d)` with
-//!   `a = 0x9a0470[0]`, `b = child_318[0]`, `c = 0x8cba`, `d = 0x8cbb`; supported bytes are
+//!   `a = FB+0x8cf2`, `b = FB+0x8cb9`, `c = 0x8cba`, `d = 0x8cbb`; supported bytes are
 //!   `FB+0x1330` / `FB+0x1332`.
 //! - `_nv031925rm` / `_nv031929rm` / `_nv031931rm` build units 3/7/8 from FECS bits 3&0, 7&4
 //!   and 11&8, falling back to GPU config bytes `0x28b` / `0x29f` / `0x2a1` only when the
@@ -38,17 +38,12 @@
 //! GPC/TPC-bounded (`_nv033002rm` gives the TPC count of a GPC). Units 8 and 9 go to
 //! `_nv044862rm`, which gates unit 8 on the unit 1 record (`FB+0x1820`) and unit 9 on the unit 0
 //! record (`FB+0x17f8`), answering `NV_ERR_NOT_SUPPORTED` when the record is disabled. All other
-//! units that reach `_nv031951rm` answer `NV_ERR_INVALID_ARGUMENT`. This crate does not apply
-//! that record gate: `gp100_ecc_place` answers `NOT_SUPPORTED` for units 8/9 in both record
-//! states, because the enabled case is also unmodelled (see Follow-ups).
+//! units that reach `_nv031951rm` answer `NV_ERR_INVALID_ARGUMENT`.
+//! Unit 6 requires the request word at +0xc to match the FB method 0x9e8 result.
+//! Enabled units 8/9 require further FB bounds (0xb10, 0xb28, 0xb30, 0x1348) and
+//! record checks (0x18b8, 0x18c0). The helper returns None at that point.
 //!
 //! Follow-ups for `0x2080b402` outside this slice:
-//! - Unit 8/9 also check FB-method location/sublocation bounds (`FB+0xb10`, `0xb28`, `0xb30`,
-//!   `FB+0x1348`) and read records (`FB+0x18b8`, `FB+0x18c0`); those need a wider FB
-//!   topology/record model, so an enabled unit 8/9 answers `NOT_SUPPORTED` here (the place is
-//!   not validated), as it does for a disabled record.
-//! - Unit 6 checks its request word `+0xc` against FB method `0x9e8`; only its GPC/TPC bounds
-//!   are checked here.
 //! - Units `0x19`/`0x1a` and the Nvlink dispatch for `0x20..0x23` are not modelled.
 
 use super::bar0_poll::is_pri_fault_word;
@@ -79,7 +74,9 @@ pub struct Gp100EccOverrides {
     pub unit7_supported_2a0: bool,
     /// GPU config byte `+0x1fb8+0x2a2`: unit 8 record supported byte (`!= 0`).
     pub unit8_supported_2a2: bool,
-    /// `FB+0x8cb9`: bit 0 of the child object field `0x318` read by `_nv044321rm`. Semantics of
+    /// Effective `FB+0x8cf2` retained on early exit, or None to use `0x9a0470` bit 0.
+    pub fb_8cf2: Option<bool>,
+    /// Effective `FB+0x8cb9` (including retained state): bit 0 of the child object field `0x318` read by `_nv044321rm`. Semantics of
     /// field `0x318` are not identified statically.
     pub child_318_bit0: bool,
     /// Virtual GPU (`GPU+0x916 != 0`): `_nv044317rm` skips the `0x9a050c` bit-4 read.
@@ -141,7 +138,7 @@ pub fn gp100_ecc_decode(
     let fb_1330 = fb_1330 || (!overrides.virtual_gpu && (reg_9a050c & 0x10) != 0);
 
     // `FB+0x8cf2` (a) and `FB+0x8cb9` (b) feed `_nv044610rm`; 0x9a0470 bit 6 is unused.
-    let a = (reg_9a0470 & 1) != 0;
+    let a = overrides.fb_8cf2.unwrap_or(reg_9a0470 & 1 != 0);
     let b = overrides.child_318_bit0;
     let unit0_enabled = a && (!flag_8cba || flag_8cbb);
     let unit1_enabled = b || (flag_8cba && flag_8cbb);
@@ -212,24 +209,20 @@ pub fn read_gp100_ecc_state_with_overrides(
     ))
 }
 
-/// GP100 `0x2080b402` place rule for the units `_nv031951rm` and `_nv044862rm` handle.
-///
-/// `decoded` is unused: units 8/9 answer `NOT_SUPPORTED` (`0x56`) whatever the record state.
-/// Stock gates them on the unit 1/0 records, but an enabled record still needs the unmodelled
-/// FB-method bounds, so the record gate is not applied here and does not change the answer.
-/// `gr` is the active GPC/TPC floorsweeping; without it no graphics place exists. Returns `OK`
-/// when the place exists and `INVALID_ARGUMENT` (`0x1f`) for an unsupported unit or an
-/// out-of-range graphics location/sublocation.
+/// Check graphics places and FB record prerequisites for GP100 `0x2080b402`.
+/// `request_word` and `fb_9e8` are the unit 6 request field and method result.
+/// None means the caller must still validate the FB place for an enabled record.
 pub fn gp100_ecc_place(
-    _decoded: &Gp100EccDecoded,
+    decoded: &Gp100EccDecoded,
     gr: Option<&GrFloorsweeping>,
     unit: u32,
     loc: u32,
     subloc: u32,
-) -> nv_rs_abi::NvStatus {
+    request_word: u32,
+    fb_9e8: u32,
+) -> Option<nv_rs_abi::NvStatus> {
     let exists = match unit {
-        // Unit 6 omits its request-word check against FB method `0x9e8` (stock divergence
-        // SD-5109c); only its GPC/TPC bounds are checked here.
+        6 if request_word != fb_9e8 => false,
         0 | 5 | 6 => gr.is_some_and(|gr| {
             loc < gr.gpc_mask.count_ones()
                 && gr
@@ -237,17 +230,16 @@ pub fn gp100_ecc_place(
                     .get(loc as usize)
                     .is_some_and(|tpcs| subloc < tpcs.count_ones())
         }),
-        // Units 8/9: `_nv044862rm` gates on the records and checks FB-method bounds;
-        // the bounds are not modelled here, so the place is never validated (stock divergence
-        // SD-5109b).
-        8 | 9 => return status::NOT_SUPPORTED,
+        8 if decoded.unit1_enabled => return None,
+        9 if decoded.unit0_enabled => return None,
+        8 | 9 => return Some(status::NOT_SUPPORTED),
         _ => false,
     };
-    if exists {
+    Some(if exists {
         status::OK
     } else {
         status::INVALID_ARGUMENT
-    }
+    })
 }
 
 #[cfg(test)]
@@ -493,33 +485,33 @@ mod tests {
         let d = gp100_ecc_decode(0, 0, 0, false, false, overrides());
         for unit in [0, 5, 6] {
             assert_eq!(
-                gp100_ecc_place(&d, Some(&gr), unit, 0, 6),
-                status::OK,
+                gp100_ecc_place(&d, Some(&gr), unit, 0, 6, 3, 3),
+                Some(status::OK),
                 "unit {unit} valid place"
             );
             assert_eq!(
-                gp100_ecc_place(&d, Some(&gr), unit, 0, 7),
-                status::INVALID_ARGUMENT,
+                gp100_ecc_place(&d, Some(&gr), unit, 0, 7, 3, 3),
+                Some(status::INVALID_ARGUMENT),
                 "unit {unit} subloc past TPC count"
             );
             assert_eq!(
-                gp100_ecc_place(&d, Some(&gr), unit, 4, 5),
-                status::OK,
+                gp100_ecc_place(&d, Some(&gr), unit, 4, 5, 3, 3),
+                Some(status::OK),
                 "unit {unit} GPC with 6 TPCs"
             );
             assert_eq!(
-                gp100_ecc_place(&d, Some(&gr), unit, 4, 6),
-                status::INVALID_ARGUMENT,
+                gp100_ecc_place(&d, Some(&gr), unit, 4, 6, 3, 3),
+                Some(status::INVALID_ARGUMENT),
                 "unit {unit} subloc past that GPC's TPC count"
             );
             assert_eq!(
-                gp100_ecc_place(&d, Some(&gr), unit, 6, 0),
-                status::INVALID_ARGUMENT,
+                gp100_ecc_place(&d, Some(&gr), unit, 6, 0, 3, 3),
+                Some(status::INVALID_ARGUMENT),
                 "unit {unit} inactive GPC"
             );
             assert_eq!(
-                gp100_ecc_place(&d, None, unit, 0, 0),
-                status::INVALID_ARGUMENT,
+                gp100_ecc_place(&d, None, unit, 0, 0, 3, 3),
+                Some(status::INVALID_ARGUMENT),
                 "unit {unit} without topology"
             );
         }
@@ -534,40 +526,66 @@ mod tests {
         let d = gp100_ecc_decode(0, 0, 0, false, false, overrides());
         for unit in [1, 2, 3, 4, 7, 0xa, 0xb] {
             assert_eq!(
-                gp100_ecc_place(&d, Some(&gr), unit, 0, 0),
-                status::INVALID_ARGUMENT,
+                gp100_ecc_place(&d, Some(&gr), unit, 0, 0, 3, 3),
+                Some(status::INVALID_ARGUMENT),
                 "unit {unit}"
             );
         }
     }
 
     #[test]
-    fn place_units_8_and_9_are_not_supported_with_or_without_records() {
-        let gr = GrFloorsweeping {
-            gpc_mask: 0x3f,
-            tpc_masks: [0x7f; 8],
-        };
-        let disabled = gp100_ecc_decode(0, 0, 0, false, false, overrides());
-        assert_eq!(
-            gp100_ecc_place(&disabled, Some(&gr), 8, 0, 0),
-            status::NOT_SUPPORTED
-        );
-        assert_eq!(
-            gp100_ecc_place(&disabled, Some(&gr), 9, 0, 0),
-            status::NOT_SUPPORTED
-        );
-
-        // fecs 0x98000 with 0x9a0470 bit 0 enables units 0 and 1. Enabled records do
-        // not validate the place: units 8/9 are NOT_SUPPORTED until the FB-method
-        // bounds are modelled, for any coordinates.
-        let enabled = gp100_ecc_decode(0x0009_8000, 1, 0, false, false, overrides());
-        assert!(enabled.unit0_enabled && enabled.unit1_enabled);
-        for (unit, loc, subloc) in [(8, 0, 0), (9, 0, 0), (8, 0, u32::MAX), (9, 0, u32::MAX)] {
-            assert_eq!(
-                gp100_ecc_place(&enabled, Some(&gr), unit, loc, subloc),
-                status::NOT_SUPPORTED,
-                "unit {unit} enabled but FB bounds unmodelled"
+    fn place_units_8_and_9_gate_on_distinct_records() {
+        for (word, child, unit0, unit1) in [
+            (0, false, false, false),
+            (1, false, true, false),
+            (0, true, false, true),
+            (1, true, true, true),
+        ] {
+            let d = gp100_ecc_decode(
+                0,
+                word,
+                0,
+                false,
+                true,
+                Gp100EccOverrides {
+                    child_318_bit0: child,
+                    ..overrides()
+                },
             );
+            for (unit, enabled) in [(8, unit1), (9, unit0)] {
+                assert_eq!(
+                    gp100_ecc_place(&d, None, unit, 0, 0, 0, 0),
+                    (!enabled).then_some(status::NOT_SUPPORTED)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unit6_requires_matching_request_word_at_valid_place() {
+        let gr = GrFloorsweeping {
+            gpc_mask: 1,
+            tpc_masks: [1, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let d = Gp100EccDecoded::default();
+        assert_eq!(
+            gp100_ecc_place(&d, Some(&gr), 6, 0, 0, 2, 3),
+            Some(status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn retained_fb_8cf2_wins_over_current_register() {
+        for (word, retained) in [(0, true), (1, false)] {
+            let d = read_gp100_ecc_state_with_overrides(
+                |addr| Some(if addr == FBPA_ECC_STATE { word } else { 0 }),
+                Gp100EccOverrides {
+                    fb_8cf2: Some(retained),
+                    ..overrides()
+                },
+            )
+            .expect("valid words decode");
+            assert_eq!(d.unit0_enabled, retained);
         }
     }
 }
