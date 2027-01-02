@@ -522,10 +522,11 @@ impl<R: RegisterIo> bus_stage::LoadServices for ObjbusLoad<'_, R> {
     fn nv039553(&mut self) -> Result<ExecutedStatus, NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
     }
-    /// _nv036619rm, `os_is_vgx_hyper`: an OS-level vGPU-host check with no
-    /// BAR0 access. False on the bare-metal board the trace came from. Stock
-    /// answers from the host OS; this provider always answers false (stock
-    /// divergence SD-5201c).
+    /// _nv036619rm, `os_is_vgx_hyper`: in stock the compile-time
+    /// `NV_VGX_HYPER` flag, not a GPU or host query. This provider always
+    /// answers false, the value of the bare-metal build the trace came from,
+    /// without consulting `BuildProduct::current()`; with OBJBUS+461 zero on
+    /// GV100 the answer changes no write (stock divergence SD-5201c).
     fn nv036619(&mut self) -> Result<bool, NvStatus> {
         Ok(false)
     }
