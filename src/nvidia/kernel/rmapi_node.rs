@@ -18526,6 +18526,23 @@ fn refresh_live_pdi_from_fuses(
     });
 }
 
+/// `0xc0e1` controls that read the live ECC sample and must refresh it from `LIVE_ECC_STATES`
+/// before dispatch. `0xc0e1_0108` answers the live LTC-valid bit and `0xc0e1_010a` encodes the
+/// live LTC list, so both depend on the current sample even when no other ECC control ran first.
+#[cfg(not(nv_rs_edu_guest))]
+fn c0e1_control_consumes_live_ecc(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        0xc0e1_0101
+            | 0xc0e1_0103
+            | 0xc0e1_0104
+            | 0xc0e1_0106
+            | 0xc0e1_0108
+            | 0xc0e1_0109
+            | 0xc0e1_010a
+    )
+}
+
 /// Refreshes pre-GSP framebuffer, L2 cache, and DRAM bus geometry from BAR0 after Devinit/POST.
 /// A failed read keeps the geometry known before, as in the attach: a fuse word of 0 is valid, so a
 /// failed read must not count as one.
@@ -18662,6 +18679,25 @@ fn gp100_nvlink_mask_refreshes_before_attach_for_uvm_registration() {
         _ => Some(0),
     });
     assert_eq!(facts.active_nvlink_mask, 0x0b);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn c0e1_live_ecc_sync_covers_enabled_mask_and_ltc_list() {
+    for cmd in [
+        0xc0e1_0101,
+        0xc0e1_0103,
+        0xc0e1_0104,
+        0xc0e1_0106,
+        0xc0e1_0108,
+        0xc0e1_0109,
+        0xc0e1_010a,
+    ] {
+        assert!(c0e1_control_consumes_live_ecc(cmd), "{cmd:#x}");
+    }
+    for cmd in [0xc0e1_0105, 0xc0e1_010b, 0xc0e1_010c] {
+        assert!(!c0e1_control_consumes_live_ecc(cmd), "{cmd:#x}");
+    }
 }
 
 /// Boards with parts fused off, with the words of `fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa`
@@ -23649,17 +23685,9 @@ unsafe fn execute(
                                     };
                                     refresh_live_fb_geometry(f, &rd);
                                 }
-                                if matches!(
-                                    cmd,
-                                    0x2080_b400
-                                        | 0x2080_b402
-                                        | 0xc3e1_0101
-                                        | 0xc0e1_0101
-                                        | 0xc0e1_0103
-                                        | 0xc0e1_0104
-                                        | 0xc0e1_0106
-                                        | 0xc0e1_0109
-                                ) {
+                                if matches!(cmd, 0x2080_b400 | 0x2080_b402 | 0xc3e1_0101)
+                                    || c0e1_control_consumes_live_ecc(cmd)
+                                {
                                     let expected_gen = engine_pci
                                         .and_then(crate::gpu_registry::generation_for_pci)
                                         .unwrap_or(0);

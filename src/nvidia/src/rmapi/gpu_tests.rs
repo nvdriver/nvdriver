@@ -2048,16 +2048,17 @@ fn gp10x_class_lists_match_stock_attach() {
 }
 
 /// A GP100 lists `0xc0e1` for its ECC counts, and not `0xc0e0`, which cannot be made here (SD-117). The replies have
-/// the DRAM counts and say that they have no L2 count, because nothing reads one (SD-148).
+/// the DRAM counts and, once a live GP100 LTC sample is valid, the two LTC slices per partition (SD-148).
 #[test]
-fn gp100_ecc_counts_come_from_c0e1_without_the_l2_counts() {
+fn gp100_ecc_counts_come_from_c0e1_with_live_ltc_counts() {
     use super::{channel::NoEngine, ctrl_ext10};
     const REFUSED: u32 = status::NOT_SUPPORTED.0;
-    // ECC, valid live sample; mask of `0xc0e10108`; status, slices, corrected and uncorrected count of `0xc0e10101`.
-    for (ecc, live, mask, status, slices, sbe, dbe) in [
-        (true, true, 1, 0, 0, 7, 1),
-        (true, false, 1, REFUSED, 2, 0, 0),
-        (false, false, 0, 0, 2, 0, 0),
+    // ECC, valid DRAM sample, valid LTC sample; mask of `0xc0e10108`; status of `0xc0e10101`;
+    // DRAM SBE/DBE; LTC slice SBE/DBE; status of `0xc0e1010a`.
+    for (ecc, live, ltc_live, mask, status, dram_sbe, dram_dbe, ltc_sbe, ltc_dbe, ltc_status) in [
+        (true, true, true, 3, 0, 7, 1, 5, 2, 0),
+        (true, false, false, 1, REFUSED, 0, 0, 0, 0, REFUSED),
+        (false, false, false, 0, 0, 0, 0, 0, 0, REFUSED),
     ] {
         let mut node = Box::new(Node::new());
         let mut gpu = v100(0);
@@ -2067,6 +2068,9 @@ fn gp100_ecc_counts_come_from_c0e1_without_the_l2_counts() {
         facts.live_ecc.per_subp_sbe[3][0] = 7;
         facts.live_ecc.per_subp_dbe[3][1] = 1;
         facts.live_ecc.valid = live;
+        facts.live_ecc.ltc.valid = ltc_live;
+        facts.live_ecc.ltc.sbe[3][0] = ltc_sbe;
+        facts.live_ecc.ltc.dbe[3][1] = ltc_dbe;
         gpu.facts = Some(facts);
         node.gpus.add(gpu).unwrap();
         node.gpu_open(0).unwrap();
@@ -2102,16 +2106,34 @@ fn gp100_ecc_counts_come_from_c0e1_without_the_l2_counts() {
             counts[4 * index..4 * index + 4].copy_from_slice(&room.to_le_bytes());
         }
         assert_eq!(ask(ctrl_ext10::CMD_CLS_C0E1_0101, &mut counts), status);
-        assert_eq!([0, 4, 8].map(|at| word(&counts, at)), [slices, 2, 16]);
-        // Partition 3: corrected errors of subpartition 0, uncorrected of subpartition 1. Every other count is 0.
+        assert_eq!([0, 4, 8].map(|at| word(&counts, at)), [2, 2, 16]);
+        // Partition 3: LTC slice 0 SBE and slice 1 DBE at +0x00/+0x18; DRAM subpartition 0
+        // corrected and subpartition 1 uncorrected at +0x20/+0x38. Every other count is 0.
         let part = 0x10 + 3 * 0x40;
-        assert_eq!([0x20, 0x38].map(|at| word(&counts, part + at)), [sbe, dbe]);
-        counts[part + 0x20] = 0;
-        counts[part + 0x38] = 0;
+        assert_eq!(
+            [0x00, 0x18, 0x20, 0x38].map(|at| word(&counts, part + at)),
+            [ltc_sbe, ltc_dbe, dram_sbe, dram_dbe]
+        );
+        for at in [0x00, 0x18, 0x20, 0x38] {
+            counts[part + at] = 0;
+        }
         assert!(counts[0x10..].iter().all(|&byte| byte == 0));
 
-        // The volatile L2 counts alone.
-        assert_eq!(ask(ctrl_ext10::CMD_CLS_C0E1_010A, &mut [0; 520]), REFUSED);
+        // The volatile LTC counts alone: OK with entries when the GP100 LTC sample is valid,
+        // otherwise fail closed without touching the caller buffer.
+        let mut ltc = [0xa5u8; 520];
+        assert_eq!(ask(ctrl_ext10::CMD_CLS_C0E1_010A, &mut ltc), ltc_status);
+        if ltc_status == 0 {
+            assert_eq!(word(&ltc, 0x204), 2);
+            assert_eq!(word(&ltc, 0x04), 3);
+            assert_eq!(word(&ltc, 0x08), 0);
+            assert_eq!(word(&ltc, 0x0c), ltc_sbe);
+            assert_eq!(word(&ltc, 0x14), 3);
+            assert_eq!(word(&ltc, 0x18), 1);
+            assert_eq!(word(&ltc, 0x20), ltc_dbe);
+        } else {
+            assert!(ltc.iter().all(|&byte| byte == 0xa5));
+        }
     }
 }
 
@@ -48828,6 +48850,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         subpartition_count: 2,
         ltc_slice_count: 2,
         ecc_disabled_known: false,
+        ltc_valid: false,
     };
     let mut fs_sbe = [[0u64; 2]; 16];
     fs_sbe[2][0] = 9;
@@ -49140,6 +49163,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         is_gp100: true,
         geometry_valid: true,
         ecc_disabled_known: false,
+        ltc_valid: true,
     };
     let mut gp100_counts = [0xAAu8; 0x410];
     gp100_counts[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -49147,6 +49171,10 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
     gp100_counts[8..12].copy_from_slice(&16u32.to_le_bytes());
     let mut gp100_dram_sbe = [[0u64; 2]; 16];
     gp100_dram_sbe[1][0] = 7;
+    let mut gp100_ltc_sbe = [[0u32; 2]; 16];
+    let mut gp100_ltc_dbe = [[0u32; 2]; 16];
+    gp100_ltc_sbe[1][0] = 9;
+    gp100_ltc_dbe[1][1] = 4;
     assert_eq!(
         crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
             gp100_geo,
@@ -49154,14 +49182,35 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
             true,
             &gp100_dram_sbe,
             &[[0; 2]; 16],
+            &gp100_ltc_sbe,
+            &gp100_ltc_dbe,
             &mut gp100_counts,
         ),
         status::OK
     );
-    assert_eq!([0, 4, 8].map(|at| word(&gp100_counts, at)), [0, 2, 16]);
-    assert_eq!(word(&gp100_counts, 0x10 + 0x40 + 0x20), 7);
+    assert_eq!([0, 4, 8].map(|at| word(&gp100_counts, at)), [2, 2, 16]);
+    let gp100_p1 = 0x10 + 0x40;
+    assert_eq!(word(&gp100_counts, gp100_p1), 9);
+    assert_eq!(word(&gp100_counts, gp100_p1 + 0x18), 4);
+    assert_eq!(word(&gp100_counts, gp100_p1 + 0x20), 7);
+    let mut gp100_ltc_invalid = gp100_geo;
+    gp100_ltc_invalid.ltc_valid = false;
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            gp100_ltc_invalid,
+            0,
+            true,
+            &gp100_dram_sbe,
+            &[[0; 2]; 16],
+            &gp100_ltc_sbe,
+            &gp100_ltc_dbe,
+            &mut gp100_counts,
+        ),
+        status::NOT_SUPPORTED
+    );
     let mut gp100_dram_only = gp100_geo;
     gp100_dram_only.ltc_ecc_enabled = false;
+    gp100_dram_only.ltc_valid = false;
     assert_eq!(
         crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
             gp100_dram_only,
@@ -49169,6 +49218,8 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
             false,
             &gp100_dram_sbe,
             &[[0; 2]; 16],
+            &gp100_ltc_sbe,
+            &gp100_ltc_dbe,
             &mut gp100_counts,
         ),
         status::NOT_SUPPORTED
@@ -49180,22 +49231,48 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
             true,
             &gp100_dram_sbe,
             &[[0; 2]; 16],
+            &gp100_ltc_sbe,
+            &gp100_ltc_dbe,
             &mut gp100_counts,
         ),
         status::OK
     );
-    assert_eq!(word(&gp100_counts, 0x10 + 0x40 + 0x20), 7);
+    assert_eq!(word(&gp100_counts, gp100_p1 + 0x20), 7);
     let mut gp100_ltc = [0xAAu8; 520];
     assert_eq!(
         crate::rmapi::nvml_ctrl::fb_c0e1_get_ltc_ecc_counts(
-            gp100_geo,
+            gp100_ltc_invalid,
+            0,
             false,
             false,
             &[[0; 8]; 16],
+            &gp100_ltc_sbe,
+            &gp100_ltc_dbe,
             &mut gp100_ltc,
         ),
         status::NOT_SUPPORTED
     );
+    assert!(gp100_ltc.iter().all(|&byte| byte == 0xAA));
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ltc_ecc_counts(
+            gp100_geo,
+            0,
+            false,
+            false,
+            &[[0; 8]; 16],
+            &gp100_ltc_sbe,
+            &gp100_ltc_dbe,
+            &mut gp100_ltc,
+        ),
+        status::OK
+    );
+    assert_eq!(word(&gp100_ltc, 0x204), 2);
+    assert_eq!(word(&gp100_ltc, 0x04), 1);
+    assert_eq!(word(&gp100_ltc, 0x08), 0);
+    assert_eq!(word(&gp100_ltc, 0x0c), 9);
+    assert_eq!(word(&gp100_ltc, 0x14), 1);
+    assert_eq!(word(&gp100_ltc, 0x18), 1);
+    assert_eq!(word(&gp100_ltc, 0x20), 4);
     // Floorswept partition (partition 1 absent -> active_subp_mask = 0xf3, bus_width = 192)
     // and half-width FBPA (partition 3 half -> active_subp_mask = 0x7f, bus_width = 224):
     // partition_count matches active FBPAs, and logical index packs physical slots without dropping P3.
@@ -49234,6 +49311,8 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
                 fs_facts.live_ecc.valid,
                 &fs_facts.live_ecc.per_subp_sbe,
                 &fs_facts.live_ecc.per_subp_dbe,
+                &fs_facts.live_ecc.ltc.sbe,
+                &fs_facts.live_ecc.ltc.dbe,
                 &mut fs_counts,
             ),
             status::OK
@@ -49319,6 +49398,8 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
                 fs_facts.live_ecc.valid,
                 &fs_facts.live_ecc.per_subp_sbe,
                 &fs_facts.live_ecc.per_subp_dbe,
+                &fs_facts.live_ecc.ltc.sbe,
+                &fs_facts.live_ecc.ltc.dbe,
                 &mut half_counts,
             ),
             status::OK
@@ -49440,6 +49521,8 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
                 unavail_geo,
                 0,
                 true,
+                &[[0; 2]; 16],
+                &[[0; 2]; 16],
                 &[[0; 2]; 16],
                 &[[0; 2]; 16],
                 &mut fs_counts,
@@ -49707,6 +49790,68 @@ fn reconcile_expected_mask_invalidates_partial_sample_on_u32_max_widening() {
 }
 
 #[test]
+fn gp100_live_ltc_ecc_state_tracks_snapshot_clear_and_copy() {
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+    facts.ecc_enabled = true;
+    facts.ecc_active_subp_mask = Some(0x0f);
+    assert!(!facts.c0e1_ecc_geometry().ltc_valid);
+
+    let mut snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    snap.valid_subp_mask = 0x0f;
+    snap.ltc.valid = true;
+    snap.ltc.valid_slice_mask = 0x0f;
+    snap.ltc.sbe[0][0] = 10;
+    snap.ltc.sbe[1][1] = 20;
+    facts.update_live_ecc_from_snapshot(&snap);
+    assert!(facts.live_ecc.valid);
+    assert!(facts.live_ecc.ltc.valid);
+    assert_eq!(facts.live_ecc.ltc.sbe[0][0], 0);
+    assert_eq!(facts.live_ecc.ltc.base_sbe[0][0], 10);
+    assert_eq!(facts.live_ecc.ltc.base_sbe[1][1], 20);
+    assert!(facts.c0e1_ecc_geometry().ltc_valid);
+
+    let mut snap2 = snap;
+    snap2.ltc.sbe[0][0] = 13;
+    snap2.ltc.sbe[1][1] = 25;
+    snap2.ltc.dbe[0][1] = 2;
+    facts.update_live_ecc_from_snapshot(&snap2);
+    assert!(facts.live_ecc.ltc.valid);
+    assert_eq!(facts.live_ecc.ltc.sbe[0][0], 3);
+    assert_eq!(facts.live_ecc.ltc.sbe[1][1], 5);
+    assert_eq!(facts.live_ecc.ltc.dbe[0][1], 2);
+
+    let mut partial = snap2;
+    partial.ltc.valid = false;
+    partial.ltc.valid_slice_mask = 0x07;
+    facts.update_live_ecc_from_snapshot(&partial);
+    assert!(!facts.live_ecc.ltc.valid);
+    assert_eq!(facts.live_ecc.ltc.sbe[0][0], 3);
+    assert_eq!(facts.live_ecc.ltc.sbe[1][1], 5);
+    assert!(!facts.c0e1_ecc_geometry().ltc_valid);
+
+    let mut recovered = snap2;
+    recovered.ltc.sbe[0][0] = 14;
+    facts.update_live_ecc_from_snapshot(&recovered);
+    assert!(facts.live_ecc.ltc.valid);
+    assert_eq!(facts.live_ecc.ltc.sbe[0][0], 4);
+
+    let mut copy = LiveEccState::new();
+    copy.copy_outputs_from(&facts.live_ecc, 0x0f);
+    assert!(copy.ltc.valid);
+    assert_eq!(copy.ltc.sbe[0][0], 4);
+    assert_eq!(copy.ltc.sbe[1][1], 5);
+    assert_eq!(copy.ltc.base_sbe[0][0], 14);
+
+    facts.clear_live_ecc();
+    assert!(!facts.live_ecc.ltc.valid);
+    assert_eq!(facts.live_ecc.ltc.valid_slice_mask, 0);
+    assert_eq!(facts.live_ecc.ltc.established_mask, 0);
+    assert_eq!(facts.live_ecc.ltc.sbe[0][0], 0);
+    assert_eq!(facts.live_ecc.ltc.dbe[0][1], 0);
+    assert!(!facts.c0e1_ecc_geometry().ltc_valid);
+}
+
+#[test]
 fn active_fbpa_subp_mask_from_fuses_rejects_unrepresentable_fbpa_ge_16() {
     // GP104 boot0 with 17 FBPAs and bit 16 active (`opt_fbio = 0`) cannot fit in the 32-bit
     // subpartition completeness mask and must fail closed (`None`).
@@ -49770,6 +49915,8 @@ fn c0e1_geometry_and_active_mask_agree_when_fb_geo_lacks_subp_mask() {
             facts.live_ecc.valid,
             &facts.live_ecc.per_subp_sbe,
             &facts.live_ecc.per_subp_dbe,
+            &facts.live_ecc.ltc.sbe,
+            &facts.live_ecc.ltc.dbe,
             &mut counts,
         ),
         status::OK

@@ -9,6 +9,8 @@
 //!
 //! Hardware register map & safety invariants derived from `FBR-RAM-Downloader` (`v100-unlock`, MIT).
 use crate::fifo::load::SCHEDULING_DISABLE;
+use crate::gpu::bar0_poll::is_pri_fault_word;
+use crate::gpu::gp100_ltc_ecc::Gp100LtcEccSnapshot;
 use crate::gpu::legacy_hal::{fifo::ptop_runlist_mask, mmu_v1::NV_PTOP_DEVICE_INFO_BASE};
 use crate::gpu::registers::RegisterIo;
 
@@ -921,6 +923,8 @@ pub struct FbpaEccSnapshot {
     pub valid_partitions: u32,
     /// Bit `2 * i + s`: subpartition `s` (`0..2`) of partition `i` read cleanly. The partition number is physical, as in stock.
     pub valid_subp_mask: u32,
+    /// Live GP100 LTC per-slice sample; invalid on other chips (only GP100 reads LTC ECC).
+    pub ltc: Gp100LtcEccSnapshot,
 }
 
 /// Double-bit (or single-bit) count of each subpartition, by partition.
@@ -943,6 +947,7 @@ impl FbpaEccSnapshot {
                 FBPA_COUNT],
             valid_partitions: 0,
             valid_subp_mask: 0,
+            ltc: Gp100LtcEccSnapshot::zero(),
         }
     }
 
@@ -993,11 +998,6 @@ impl FbpaEccSnapshot {
     }
 }
 
-#[inline]
-fn is_valid_bar0_word(v: u32) -> bool {
-    v != 0xffff_ffff && (v >> 20) != 0xbad
-}
-
 /// The count as in stock: the whole word, plus 2^32 when the `overflow` bit is set in the status word. This driver never
 /// clears that bit, so a second overflow makes the count fall by 2^32 (stock divergence SD-120).
 fn fbpa_ecc_count(word: u32, status: u32, overflow: u32) -> u64 {
@@ -1028,7 +1028,7 @@ pub fn poll_fbpa_ecc_partitions(io: &mut impl RegisterIo, partition_mask: u16) -
             let Ok(status) = io.read32(base + FBPA_ECC_STATUS_OFF + subp) else {
                 continue;
             };
-            if !is_valid_bar0_word(status) {
+            if is_pri_fault_word(status) {
                 continue;
             }
             let Ok(sec) = io.read32(base + FBPA_ECC_SEC_COUNT_OFF + subp) else {
@@ -1037,7 +1037,7 @@ pub fn poll_fbpa_ecc_partitions(io: &mut impl RegisterIo, partition_mask: u16) -
             let Ok(ded) = io.read32(base + FBPA_ECC_DED_COUNT_OFF + subp) else {
                 continue;
             };
-            if !is_valid_bar0_word(sec) || !is_valid_bar0_word(ded) {
+            if is_pri_fault_word(sec) || is_pri_fault_word(ded) {
                 continue;
             }
             part_valid = true;

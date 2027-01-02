@@ -2796,6 +2796,8 @@ pub struct LiveEccState {
     pub established_subp_mask: u32,
     pub valid_subp_mask: u32,
     pub valid: bool,
+    /// Live GP100 per-slice LTC ECC counts (physical partition and slice indexing).
+    pub ltc: crate::gpu::gp100_ltc_ecc::Gp100LtcEccAccumulator,
 }
 
 impl Default for LiveEccState {
@@ -2817,6 +2819,7 @@ impl LiveEccState {
         established_subp_mask: 0,
         valid_subp_mask: 0,
         valid: false,
+        ltc: crate::gpu::gp100_ltc_ecc::Gp100LtcEccAccumulator::EMPTY,
     };
 
     pub fn new() -> Self {
@@ -2838,6 +2841,7 @@ impl LiveEccState {
             established_subp_mask: 0,
             valid_subp_mask: 0,
             valid: false,
+            ltc: crate::gpu::gp100_ltc_ecc::Gp100LtcEccAccumulator::new(),
         }
     }
 }
@@ -2960,6 +2964,10 @@ impl LiveEccState {
         self.established_subp_mask &= active_subps;
         self.valid = Self::has_all_expected_subps(expected_subp_mask, effective_valid)
             && ((self.established_subp_mask & active_subps) & !effective_valid) == 0;
+        let expected_ltc_slices =
+            crate::gpu::gp100_ltc_ecc::ltc_slice_mask_from_subp_mask(active_subps);
+        self.ltc
+            .update_from_snapshot(&snap.ltc, expected_ltc_slices);
     }
 
     /// Prunes established subpartition bits and baselines outside `expected_subp_mask` when a
@@ -2967,6 +2975,9 @@ impl LiveEccState {
     /// `dram_*` totals from the remaining subpartitions.
     #[inline(never)]
     pub fn reconcile_expected_mask(&mut self, expected_subp_mask: u32) {
+        let expected_ltc_slices =
+            crate::gpu::gp100_ltc_ecc::ltc_slice_mask_from_subp_mask(expected_subp_mask);
+        self.ltc.reconcile_expected_mask(expected_ltc_slices);
         if expected_subp_mask == 0 {
             return;
         }
@@ -3022,6 +3033,7 @@ impl LiveEccState {
         self.established_subp_mask = 0;
         self.valid_subp_mask = 0;
         self.valid = false;
+        self.ltc.clear();
     }
 
     /// Copies the published volatile outputs from `src` without `memcpy`, filtering to active
@@ -3046,6 +3058,9 @@ impl LiveEccState {
         });
         self.valid_subp_mask = effective_valid;
         self.valid = src.valid && Self::has_all_expected_subps(expected_subp_mask, effective_valid);
+        let expected_ltc_slices =
+            crate::gpu::gp100_ltc_ecc::ltc_slice_mask_from_subp_mask(active_subps);
+        self.ltc.copy_outputs_from(&src.ltc, expected_ltc_slices);
     }
 }
 
@@ -4451,6 +4466,8 @@ impl GpuFacts {
             is_gp100,
             geometry_valid,
             ecc_disabled_known: self.ecc_raw_enabled == Some(false),
+            // Live LTC counters exist only after the GP100 BAR0 poll; other chips keep false.
+            ltc_valid: is_gp100 && self.ecc_enabled && self.live_ecc.ltc.valid,
         }
     }
     /// Active FBPA subpartition mask used to map logical `0xc0e1` partition indices onto
@@ -23236,6 +23253,8 @@ fn dispatch_c0e1_control(
             gpu.live_ecc.valid,
             &gpu.live_ecc.per_subp_sbe,
             &gpu.live_ecc.per_subp_dbe,
+            &gpu.live_ecc.ltc.sbe,
+            &gpu.live_ecc.ltc.dbe,
             params,
         ),
         ctrl_ext10::CMD_CLS_C0E1_0103 | ctrl_ext10::CMD_CLS_C0E1_0104 => {
@@ -23291,9 +23310,12 @@ fn dispatch_c0e1_control(
             with_v41(&mut |ecc_v41_valid, ecc_v41| {
                 crate::rmapi::nvml_ctrl::fb_c0e1_get_ltc_ecc_counts(
                     geo,
+                    active_subp_mask,
                     method_id == ctrl_ext10::CMD_CLS_C0E1_010C,
                     ecc_v41_valid,
                     ecc_v41,
+                    &gpu.live_ecc.ltc.sbe,
+                    &gpu.live_ecc.ltc.dbe,
                     params,
                 )
             })

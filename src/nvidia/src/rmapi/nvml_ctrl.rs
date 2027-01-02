@@ -2049,11 +2049,18 @@ pub struct C0e1EccGeometry {
     /// `0xc0e10106` may return their empty replies without a live DRAM sample. Unknown stays
     /// `false`, keeping the fail-closed path.
     pub ecc_disabled_known: bool,
+    /// Live GP100 LTC per-slice sample is complete and readable.
+    pub ltc_valid: bool,
 }
 
 #[inline]
 const fn is_subp_active(active_subp_mask: u32, phys: usize, subp: usize) -> bool {
     active_subp_mask == 0 || (active_subp_mask & (1u32 << (phys * 2 + subp))) != 0
+}
+
+#[inline]
+const fn is_fbpa_active(active_subp_mask: u32, phys: usize) -> bool {
+    active_subp_mask == 0 || (active_subp_mask & (0b11u32 << (phys * 2))) != 0
 }
 
 fn nth_active_phys_fbpa(active_subp_mask: u32, logical_p: usize) -> usize {
@@ -2070,13 +2077,15 @@ fn nth_active_phys_fbpa(active_subp_mask: u32, logical_p: usize) -> usize {
 /// 0xc0e10101 `_nv029276rm` -> `_nv044860rm` (`NVC0E1_CTRL_CMD_FB_GET_ECC_COUNTS`, 1040 = 0x410 B).
 /// Verified in `nv-kernel.o_binary` (`0x4908d0`) and `libnvidia-ml.so.580.178.04` (`0xd7580`):
 /// clamps `[ltcSliceCount, subPartitionCount, partitionCount]`, zeroes `params[0x10..0x410]`,
-/// and writes 16 × 64-byte partition blocks where subpartitions `0..subPartitionCount` sit at
-/// `+0x20` and `+0x30` with `{ u64 corrected_sbe (+0x00), u64 uncorrected_dbe (+0x08) }`.
+/// and writes 16 × 64-byte partition blocks where LTC slice slots sit at `+0x00/+0x08` and
+/// `+0x10/+0x18` (u64 SBE/DBE, zero-extended from the per-slice record) and subpartitions
+/// `0..subPartitionCount` sit at `+0x20` and `+0x30` with `{ u64 corrected_sbe, u64 uncorrected_dbe }`.
 /// Maps logical partition index `p` to its physical FBPA slot via `active_subp_mask` so
 /// floorswept holes never drop higher active partitions.
-/// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when hardware FB geometry is unavailable, or when
-/// `dram_ecc_enabled` is true without a valid live FBPA sample. When `ltc_ecc_enabled` is true the
-/// header says 0 slices (stock divergence SD-148: volatile GP100 LTC ECC counters are not wired yet).
+/// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when hardware FB geometry is unavailable, when
+/// `dram_ecc_enabled` is true without a valid live FBPA sample, or when `ltc_ecc_enabled` is
+/// true without a valid live GP100 LTC sample (SD-148). The slice count is limited by the
+/// caller's request, hardware geometry and the two available slots per partition.
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_counts(
     geo: C0e1EccGeometry,
@@ -2084,12 +2093,17 @@ pub fn fb_c0e1_get_ecc_counts(
     live_ecc_valid: bool,
     per_subp_sbe: &[[u64; 2]; 16],
     per_subp_dbe: &[[u64; 2]; 16],
+    ltc_sbe: &[[u32; 2]; 16],
+    ltc_dbe: &[[u32; 2]; 16],
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 0x410 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if !geo.geometry_valid || (geo.dram_ecc_enabled && !live_ecc_valid) {
+    if !geo.geometry_valid
+        || (geo.dram_ecc_enabled && !live_ecc_valid)
+        || (geo.ltc_ecc_enabled && !(geo.is_gp100 && geo.ltc_valid))
+    {
         return status::NOT_SUPPORTED;
     }
     let in_slices = get(params, 0x00);
@@ -2097,8 +2111,7 @@ pub fn fb_c0e1_get_ecc_counts(
     let in_part = get(params, 0x08);
     let parts = in_part.min(geo.partition_count.min(16));
     let subp = in_subp.min(geo.subpartition_count.min(2));
-    // stock divergence SD-148: 0 slices instead of fabricated zero volatile LTC counts on GP100.
-    let slices = if parts == 0 || geo.ltc_ecc_enabled {
+    let slices = if parts == 0 {
         0
     } else {
         in_slices.min(geo.ltc_slice_count.min(2))
@@ -2116,6 +2129,24 @@ pub fn fb_c0e1_get_ecc_counts(
             if subp >= 2 && is_subp_active(active_subp_mask, phys, 1) {
                 crate::le::idx::put_u64(params, entry + 0x30, per_subp_sbe[phys][1]);
                 crate::le::idx::put_u64(params, entry + 0x38, per_subp_dbe[phys][1]);
+            }
+            p += 1;
+        }
+    }
+    if geo.ltc_ecc_enabled && geo.is_gp100 && geo.ltc_valid && slices > 0 {
+        let mut p = 0usize;
+        while p < parts as usize {
+            let phys = nth_active_phys_fbpa(active_subp_mask, p);
+            if is_fbpa_active(active_subp_mask, phys) {
+                let entry = 0x10 + p * 0x40;
+                if slices >= 1 {
+                    crate::le::idx::put_u64(params, entry, u64::from(ltc_sbe[phys][0]));
+                    crate::le::idx::put_u64(params, entry + 0x08, u64::from(ltc_dbe[phys][0]));
+                }
+                if slices >= 2 {
+                    crate::le::idx::put_u64(params, entry + 0x10, u64::from(ltc_sbe[phys][1]));
+                    crate::le::idx::put_u64(params, entry + 0x18, u64::from(ltc_dbe[phys][1]));
+                }
             }
             p += 1;
         }
@@ -2258,15 +2289,21 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
 }
 
 /// 0xc0e10108 `_nv029290rm` (`GET_ECC_GEOMETRY` / enabled mask, 4 B):
-/// bit 0 = DRAM ECC enabled (`OBJFB+0x1330`), bit 1 = LTC ECC enabled (`OBJFB+0x1332`).
-/// Stock divergence SD-148: bit 1 stays 0 on GP100 too, although its LTC has ECC. With the bit set,
-/// nvidia-smi shows the LTC counts, and nothing reads the volatile ones.
+/// bit 0 = DRAM ECC enabled (`OBJFB+0x1330`), bit 1 = LTC ECC enabled (`OBJFB+0x1332` on GP100).
+/// Stock sets bit 1 statically from GP100 property init; nvdriver sets it only when GP100 LTC is
+/// enabled and a live LTC sample is valid, so an unavailable counter cannot be advertised (SD-148).
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_enabled_mask(geo: C0e1EccGeometry, params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put(params, 0, u32::from(geo.dram_ecc_enabled));
+    let mask = u32::from(geo.dram_ecc_enabled)
+        | if geo.is_gp100 && geo.ltc_ecc_enabled && geo.ltc_valid {
+            2
+        } else {
+            0
+        };
+    put(params, 0, mask);
     status::OK
 }
 
@@ -2350,57 +2387,88 @@ pub fn fb_c0e1_get_fbpa_ecc_counts(
 /// LTC slice nonzero-entry ECC list (520 = 0x208 B).
 ///
 /// Stock `_nv005938rm` wires `0xc0e1010a` to `_nv045004rm` (`NV_ERR_NOT_SUPPORTED`) on
-/// non-GP100 Pascal (`GP102..GP108`, which lack LTC ECC) and to `_nv045005rm` on GP100
-/// (`status::OK` with zero nonzero entries until an LTC ECC interrupt increments counts).
+/// non-GP100 Pascal (`GP102..GP108`, which lack LTC ECC) and to `_nv045005rm` on GP100.
+/// On GP100 with a valid live LTC sample it returns a zeroed `status::OK` reply when all slices
+/// are zero and otherwise appends non-zero `(partition, slice, sbe, dbe)` entries (32 cap,
+/// `params[0] = 2` overflow). Non-GP100 or an invalid/missing live sample fail closed with
+/// `NV_ERR_NOT_SUPPORTED` and leave the caller buffer untouched.
 #[inline(never)]
 pub fn fb_c0e1_get_ltc_ecc_counts(
     geo: C0e1EccGeometry,
+    active_subp_mask: u32,
     aggregate: bool,
     inforom_ecc_v41_valid: bool,
     inforom_ecc_v41: &[[u32; 8]; 16],
+    ltc_sbe: &[[u32; 2]; 16],
+    ltc_dbe: &[[u32; 2]; 16],
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 520 {
         return status::INVALID_PARAM_STRUCT;
     }
-    // stock divergence SD-148: volatile GP100 LTC ECC counters are not wired yet, so fail closed
-    // (`NV_ERR_NOT_SUPPORTED`) on both non-GP100 and volatile GP100 `0xc0e1010a` queries.
-    if !geo.geometry_valid || !aggregate || !inforom_ecc_v41_valid {
+    if aggregate {
+        if !geo.geometry_valid || !inforom_ecc_v41_valid {
+            return status::NOT_SUPPORTED;
+        }
+        zero_slice(&mut params[..520]);
+        let parts = geo.partition_count.min(16) as usize;
+        let slices = geo.ltc_slice_count.min(2) as usize;
+        let mut count = 0usize;
+        let mut overflow = 0u32;
+        let mut p = 0usize;
+        while p < parts {
+            let mut sl = 0usize;
+            while sl < slices {
+                let (sbe, dbe) = if sl == 0 {
+                    (inforom_ecc_v41[p][0], inforom_ecc_v41[p][1])
+                } else {
+                    (inforom_ecc_v41[p][2], inforom_ecc_v41[p][3])
+                };
+                if sbe != 0 || dbe != 0 {
+                    if count < 32 {
+                        let off = 0x04 + count * 16;
+                        put(params, off, p as u32);
+                        put(params, off + 4, sl as u32);
+                        put(params, off + 8, sbe);
+                        put(params, off + 12, dbe);
+                        count += 1;
+                    } else {
+                        overflow = 2;
+                    }
+                }
+                sl += 1;
+            }
+            p += 1;
+        }
+        put(params, 0x00, overflow);
+        put(params, 0x204, count as u32);
+        return status::OK;
+    }
+    if !geo.geometry_valid || !geo.is_gp100 || !geo.ltc_valid {
         return status::NOT_SUPPORTED;
     }
-    zero_slice(&mut params[..520]);
     let parts = geo.partition_count.min(16) as usize;
     let slices = geo.ltc_slice_count.min(2) as usize;
-    let mut count = 0usize;
-    let mut overflow = 0u32;
-    let mut p = 0usize;
-    while p < parts {
-        let mut sl = 0usize;
-        while sl < slices {
-            let (sbe, dbe) = if sl == 0 {
-                (inforom_ecc_v41[p][0], inforom_ecc_v41[p][1])
+    let entries = (0..parts).flat_map(move |p| {
+        let phys = nth_active_phys_fbpa(active_subp_mask, p);
+        let sbe_row = ltc_sbe[phys];
+        let dbe_row = ltc_dbe[phys];
+        (0..slices).filter_map(move |sl| {
+            let sbe = sbe_row[sl];
+            let dbe = dbe_row[sl];
+            if sbe == 0 && dbe == 0 {
+                None
             } else {
-                (inforom_ecc_v41[p][2], inforom_ecc_v41[p][3])
-            };
-            if sbe != 0 || dbe != 0 {
-                if count < 32 {
-                    let off = 0x04 + count * 16;
-                    put(params, off, p as u32);
-                    put(params, off + 4, sl as u32);
-                    put(params, off + 8, sbe);
-                    put(params, off + 12, dbe);
-                    count += 1;
-                } else {
-                    overflow = 2;
-                }
+                Some(crate::gpu::gp100_ltc_ecc::Entry {
+                    partition: p as u32,
+                    slice: sl as u32,
+                    sbe,
+                    dbe,
+                })
             }
-            sl += 1;
-        }
-        p += 1;
-    }
-    put(params, 0x00, overflow);
-    put(params, 0x204, count as u32);
-    status::OK
+        })
+    });
+    crate::gpu::gp100_ltc_ecc::encode_volatile_ltc_list(true, entries, params)
 }
 
 /// 0x20800513 `_nv058657rm` / `_nv058656rm` -> `_nv059402rm`
@@ -23143,6 +23211,7 @@ pub(crate) mod tests {
             is_gp100: false,
             geometry_valid: true,
             ecc_disabled_known: false,
+            ltc_valid: false,
         };
         let mut v41 = [[0u32; 8]; 16];
         v41[0][4] = 10; // logical 0, subp 0 SBE
@@ -23195,6 +23264,7 @@ pub(crate) mod tests {
             is_gp100: false,
             geometry_valid: true,
             ecc_disabled_known: true,
+            ltc_valid: false,
         };
         let counts = [[1u64; 2]; 16];
         let zero = [[0u64; 2]; 16];
@@ -23247,6 +23317,7 @@ pub(crate) mod tests {
             is_gp100: false,
             geometry_valid: true,
             ecc_disabled_known: false,
+            ltc_valid: false,
         };
         let zero = [[0u64; 2]; 16];
         let mut sbe = [[0u64; 2]; 16];
@@ -23270,6 +23341,259 @@ pub(crate) mod tests {
             status::OK
         );
         assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    fn gp100_ecc_geometry(partition_count: u32, ltc_valid: bool) -> C0e1EccGeometry {
+        C0e1EccGeometry {
+            partition_count,
+            subpartition_count: 2,
+            ltc_slice_count: 2,
+            dram_ecc_enabled: true,
+            ltc_ecc_enabled: true,
+            is_gp100: true,
+            geometry_valid: true,
+            ecc_disabled_known: false,
+            ltc_valid,
+        }
+    }
+
+    #[test]
+    fn c0e1_ecc_counts_reports_live_gp100_ltc_slices_and_dram_slots() {
+        let geo = gp100_ecc_geometry(3, true);
+        // Sparse floorswept mask 0xf3: logical partitions 0, 1, 2 map to physical 0, 2, 3.
+        let active_subp_mask = 0xf3;
+        let mut ltc_sbe = [[0u32; 2]; 16];
+        let mut ltc_dbe = [[0u32; 2]; 16];
+        ltc_sbe[0] = [1, 3];
+        ltc_dbe[0] = [2, 4];
+        ltc_sbe[2] = [5, 6];
+        ltc_dbe[2] = [7, 8];
+        ltc_sbe[3][1] = 42;
+        let mut dram_sbe = [[0u64; 2]; 16];
+        let mut dram_dbe = [[0u64; 2]; 16];
+        dram_sbe[0][0] = 10;
+        dram_dbe[0][1] = 11;
+        dram_sbe[2][1] = 12;
+        dram_dbe[3][0] = 9;
+
+        for requested in 0..=2 {
+            let mut params = [0xa5u8; 0x410];
+            put(&mut params, 0x00, requested);
+            put(&mut params, 0x04, 2);
+            put(&mut params, 0x08, 3);
+            assert_eq!(
+                fb_c0e1_get_ecc_counts(
+                    geo,
+                    active_subp_mask,
+                    true,
+                    &dram_sbe,
+                    &dram_dbe,
+                    &ltc_sbe,
+                    &ltc_dbe,
+                    &mut params,
+                ),
+                status::OK
+            );
+            assert_eq!(
+                [get(&params, 0x00), get(&params, 0x04), get(&params, 0x08)],
+                [requested, 2, 3]
+            );
+            for (p, expected) in [[1, 2, 3, 4], [5, 7, 6, 8], [0, 0, 42, 0]]
+                .into_iter()
+                .enumerate()
+            {
+                let base = 0x10 + p * 0x40;
+                for (slot, count) in expected.into_iter().enumerate() {
+                    let want = if slot / 2 < requested as usize {
+                        count
+                    } else {
+                        0
+                    };
+                    assert_eq!(crate::le::idx::u64(&params, base + slot * 8), want);
+                }
+            }
+            let logical0 = 0x10;
+            assert_eq!(crate::le::idx::u64(&params, logical0 + 0x20), 10);
+            assert_eq!(crate::le::idx::u64(&params, logical0 + 0x38), 11);
+            let logical1 = 0x10 + 0x40;
+            assert_eq!(crate::le::idx::u64(&params, logical1 + 0x30), 12);
+            let logical2 = 0x10 + 2 * 0x40;
+            assert_eq!(crate::le::idx::u64(&params, logical2 + 0x28), 9);
+            assert_eq!(crate::le::idx::u64(&params, logical2 + 0x20), 0);
+            assert!(params[0x10 + 3 * 0x40..0x410].iter().all(|&b| b == 0));
+        }
+
+        let mut untouched = [0xa5u8; 0x410];
+        assert_eq!(
+            fb_c0e1_get_ecc_counts(
+                gp100_ecc_geometry(3, false),
+                active_subp_mask,
+                true,
+                &dram_sbe,
+                &dram_dbe,
+                &ltc_sbe,
+                &ltc_dbe,
+                &mut untouched,
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert!(untouched.iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn c0e1_ltc_ecc_list_gp100_valid_empty_entries_boundary_and_invalid() {
+        let geo = gp100_ecc_geometry(16, true);
+        let zero_sbe = [[0u32; 2]; 16];
+        let zero_dbe = [[0u32; 2]; 16];
+        let mut params = [0xa5u8; 520];
+        assert_eq!(
+            fb_c0e1_get_ltc_ecc_counts(
+                geo,
+                0,
+                false,
+                false,
+                &[[0u32; 8]; 16],
+                &zero_sbe,
+                &zero_dbe,
+                &mut params,
+            ),
+            status::OK
+        );
+        assert!(params.iter().all(|&b| b == 0));
+
+        let mut ltc_sbe = [[0u32; 2]; 16];
+        let mut ltc_dbe = [[0u32; 2]; 16];
+        ltc_sbe[2][1] = 5;
+        ltc_dbe[4][0] = 9;
+        let mut params = [0xa5u8; 520];
+        assert_eq!(
+            fb_c0e1_get_ltc_ecc_counts(
+                geo,
+                0,
+                false,
+                false,
+                &[[0u32; 8]; 16],
+                &ltc_sbe,
+                &ltc_dbe,
+                &mut params,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&params, 0), 0);
+        assert_eq!(get(&params, 0x204), 2);
+        assert_eq!(get(&params, 0x04), 2);
+        assert_eq!(get(&params, 0x08), 1);
+        assert_eq!(get(&params, 0x0c), 5);
+        assert_eq!(get(&params, 0x10), 0);
+        assert_eq!(get(&params, 0x14), 4);
+        assert_eq!(get(&params, 0x18), 0);
+        assert_eq!(get(&params, 0x1c), 0);
+        assert_eq!(get(&params, 0x20), 9);
+
+        // 16 partitions x 2 slices is the reply builder's 32-entry boundary: no overflow flag.
+        let mut full_sbe = [[0u32; 2]; 16];
+        for (p, row) in full_sbe.iter_mut().enumerate() {
+            row[0] = p as u32 + 1;
+            row[1] = p as u32 + 101;
+        }
+        let mut params = [0u8; 520];
+        assert_eq!(
+            fb_c0e1_get_ltc_ecc_counts(
+                geo,
+                0,
+                false,
+                false,
+                &[[0u32; 8]; 16],
+                &full_sbe,
+                &zero_dbe,
+                &mut params,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&params, 0), 0);
+        assert_eq!(get(&params, 0x204), 32);
+        let last = 0x04 + 31 * 16;
+        assert_eq!(get(&params, last), 15);
+        assert_eq!(get(&params, last + 4), 1);
+        assert_eq!(get(&params, last + 8), 116);
+
+        let mut refused = [0xa5u8; 520];
+        assert_eq!(
+            fb_c0e1_get_ltc_ecc_counts(
+                gp100_ecc_geometry(16, false),
+                0,
+                false,
+                false,
+                &[[0u32; 8]; 16],
+                &ltc_sbe,
+                &ltc_dbe,
+                &mut refused,
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert!(refused.iter().all(|&b| b == 0xa5));
+        let mut non_gp100 = geo;
+        non_gp100.is_gp100 = false;
+        assert_eq!(
+            fb_c0e1_get_ltc_ecc_counts(
+                non_gp100,
+                0,
+                false,
+                false,
+                &[[0u32; 8]; 16],
+                &ltc_sbe,
+                &ltc_dbe,
+                &mut refused,
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert!(refused.iter().all(|&b| b == 0xa5));
+
+        // The helper itself sets the overflow flag for a 33rd nonzero slice.
+        let entries: std::vec::Vec<crate::gpu::gp100_ltc_ecc::Entry> = (0..33)
+            .map(|i| crate::gpu::gp100_ltc_ecc::Entry {
+                partition: i,
+                slice: 0,
+                sbe: 1,
+                dbe: 0,
+            })
+            .collect();
+        let mut overflow = [0u8; 520];
+        assert_eq!(
+            crate::gpu::gp100_ltc_ecc::encode_volatile_ltc_list(
+                true,
+                entries.iter().copied(),
+                &mut overflow,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&overflow, 0), 2);
+        assert_eq!(get(&overflow, 0x204), 32);
+    }
+
+    #[test]
+    fn c0e1_enabled_mask_sets_bit1_only_for_live_gp100_ltc() {
+        let mut geo = gp100_ecc_geometry(16, true);
+        for (dram, ltc_enabled, is_gp100, ltc_valid, want) in [
+            (true, true, true, true, 3),
+            (true, true, true, false, 1),
+            (true, false, true, true, 1),
+            (false, true, true, true, 2),
+            (true, true, false, true, 1),
+            (false, false, false, false, 0),
+        ] {
+            geo.dram_ecc_enabled = dram;
+            geo.ltc_ecc_enabled = ltc_enabled;
+            geo.is_gp100 = is_gp100;
+            geo.ltc_valid = ltc_valid;
+            let mut out = [0xa5u8; 4];
+            assert_eq!(fb_c0e1_get_ecc_enabled_mask(geo, &mut out), status::OK);
+            assert_eq!(get(&out, 0), want);
+        }
+        assert_eq!(
+            fb_c0e1_get_ecc_enabled_mask(geo, &mut [0u8; 3]),
+            status::INVALID_PARAM_STRUCT
+        );
     }
 
     #[test]
