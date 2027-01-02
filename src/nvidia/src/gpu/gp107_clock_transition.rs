@@ -462,6 +462,97 @@ where
     Ok(())
 }
 
+/// CLK `0x0d` fn `0x0c` client clock update request (`_nv020897rm`), posted
+/// asynchronously with `request[0] = 2`.
+pub const CLOCK_CLIENT_REQUEST_BYTES: usize = 0x1c;
+
+/// The non-FLL video clock targets for the GP102 deep park: the VBIOS P8
+/// state's minimum video clock and the boot P8 nominal it is restored to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParkedVideoClient {
+    pub target_khz: u32,
+    pub restore_khz: u32,
+}
+
+impl ParkedVideoClient {
+    /// CLK `0x0d` fn `0x0c` request (`_nv020897rm`): the request carries the
+    /// domain's target frequency in kHz at +0x10 and the caller flag byte at
+    /// +0x18, and is posted asynchronously (`request[0] = 2`). The domain is
+    /// the single non-FLL clock client the ClockManager selected before the
+    /// request; the frequency is the same `domain+0x50` value the FLL CLK_0d
+    /// 0x0b packet carries, so it uses the same kHz units.
+    pub fn video_request(
+        self,
+        target_khz: u32,
+        transition: u8,
+        out: &mut [u8; CLOCK_CLIENT_REQUEST_BYTES],
+    ) -> Result<(), NvStatus> {
+        if target_khz == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        le::idx::zero(&mut out[..]);
+        out[0] = 2;
+        out[1] = 0x0d;
+        out[2] = 0x0c;
+        le::idx::put_u32(out, 0x10, target_khz);
+        out[0x18] = transition;
+        Ok(())
+    }
+
+    /// Request the video client's P8 minimum frequency.
+    pub fn park_request(
+        self,
+        transition: u8,
+        out: &mut [u8; CLOCK_CLIENT_REQUEST_BYTES],
+    ) -> Result<(), NvStatus> {
+        self.video_request(self.target_khz, transition, out)
+    }
+
+    /// Request the video client's boot P8 nominal frequency.
+    pub fn restore_request(
+        self,
+        transition: u8,
+        out: &mut [u8; CLOCK_CLIENT_REQUEST_BYTES],
+    ) -> Result<(), NvStatus> {
+        self.video_request(self.restore_khz, transition, out)
+    }
+}
+
+/// The VBIOS boot P-state's video clock bounds when the P8 minimum is below
+/// the P8 nominal (GTX 1080 Ti P8: 405 MHz min, 1080 MHz nominal).
+pub fn p8_video_client(rom: &[u8]) -> Result<Option<ParkedVideoClient>, NvStatus> {
+    let pstates = ClockPstates::from_rom(rom)?;
+    let p8 = pstates
+        .state_by_id(pstates.initial_id())
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let video = p8
+        .clocks
+        .get(usize::from(VIDEO_DOMAIN))
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    if video.min_mhz == 0 || video.nominal_mhz == 0 || video.min_mhz >= video.nominal_mhz {
+        return Ok(None);
+    }
+    Ok(Some(ParkedVideoClient {
+        target_khz: u32::from(video.min_mhz) * 1000,
+        restore_khz: u32::from(video.nominal_mhz) * 1000,
+    }))
+}
+
+/// `(min_mhz, max_mhz)` of clock domain `domain` in the VBIOS boot P-state (P8).
+///
+/// The idle park's descending CLK_0b request carries only GPC2CLK, XBAR2CLK and
+/// SYS2CLK; the other P8-bounded domains (HAL domain 4, video domain 7) keep
+/// whatever clock the PMU left them at. This reads their bounds from the VBIOS
+/// boot P-state for the park diagnostic note.
+pub fn p8_domain_bounds(rom: &[u8], domain: usize) -> Result<(u16, u16), NvStatus> {
+    let pstates = ClockPstates::from_rom(rom)?;
+    let p8 = pstates
+        .state_by_id(pstates.initial_id())
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let bounds = p8.clocks.get(domain).ok_or(NvStatus::NOT_SUPPORTED)?;
+    Ok((bounds.min_mhz, bounds.max_mhz))
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -1522,5 +1613,155 @@ mod tests {
             p8_idle_operating_point(&rom, &fll, &status, &bad_vfe, &regulator, baseline, None),
             Err(NvStatus::NOT_SUPPORTED)
         );
+    }
+
+    /// Minimal GP102 BIT 'P' v2 ROM whose P8 state bounds every clock domain, as
+    /// the board VBIOS does (P8 id 8, initial_level 7, P0 level 15).
+    fn p8_domain_bounds_rom(bounds: [(u16, u16); 8]) -> std::vec::Vec<u8> {
+        // 3-byte base plus 9 six-byte domain slots (gp107_clock_pstate::PSTATE_BYTES).
+        const PSTATE_BYTES: usize = 3 + 9 * 6;
+        let mut rom = std::vec![0u8; 0x1000];
+        let bit = 0x100usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 1;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+        let tok = bit + 12;
+        rom[tok] = b'P';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x40u16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+        rom[0x200..0x204].copy_from_slice(&0x0300u32.to_le_bytes());
+        rom[0x238..0x23c].copy_from_slice(&0x0500u32.to_le_bytes());
+        // PState 5.0: P8 (lvl 7) and P0 (lvl 15), initial_level = 7.
+        rom[0x300..0x30a].copy_from_slice(&[0x50, 10, 3, 2, 6, 9, 0, 7, 0, 5]);
+        for (slot, lvl) in [(0usize, 7u8), (1, 15)] {
+            let off = 0x30a + slot * PSTATE_BYTES;
+            rom[off] = lvl;
+            for (domain, &(min, max)) in bounds.iter().enumerate() {
+                let co = off + 3 + domain * 6;
+                let (nominal, min, max) = if slot == 0 {
+                    (max, min, max)
+                } else {
+                    (3822, 3822, 3822)
+                };
+                rom[co..co + 2].copy_from_slice(&nominal.to_le_bytes());
+                let limits = u32::from(min) | (u32::from(max) << 14);
+                rom[co + 2..co + 6].copy_from_slice(&limits.to_le_bytes());
+            }
+            // PCIe domain (slot 8) stores a rate code, not MHz.
+            let pcie = off + 3 + 8 * 6;
+            rom[pcie..pcie + 6].fill(0);
+        }
+        // VPState 2.0 at 0x500: 3 records, boost index 0 (P0 level 15), no turbo.
+        rom[0x500..0x508].copy_from_slice(&[0x20, 0x10, 1, 3, 4, 10, 0, 0xff]);
+        rom[0x510] = 15;
+        rom[0x510 + 41] = 0xff;
+        rom[0x510 + 82] = 0xff;
+        rom
+    }
+
+    #[test]
+    fn p8_domain_bounds_reads_the_boot_pstate_bounds_of_every_domain() {
+        let bounds = [
+            (278, 1215),  // GPC2CLK
+            (1088, 1215), // XBAR2CLK
+            (405, 405),   // MCLK
+            (1088, 1215), // SYS2CLK
+            (810, 1296),  // HAL domain 4
+            (0, 0),
+            (0, 0),
+            (405, 1080), // video domain 7
+        ];
+        let rom = p8_domain_bounds_rom(bounds);
+        for (domain, expected) in bounds.into_iter().enumerate() {
+            assert_eq!(
+                p8_domain_bounds(&rom, domain),
+                Ok(expected),
+                "domain {domain}"
+            );
+        }
+        assert_eq!(p8_domain_bounds(&rom, 9), Err(NvStatus::NOT_SUPPORTED));
+        // A ROM without the Perf token is refused, not answered zero.
+        assert_eq!(p8_domain_bounds(&[], 4), Err(NvStatus::INVALID_ARGUMENT));
+    }
+
+    #[test]
+    fn p8_video_client_requests_the_p8_minimum_and_restores_the_nominal_clock() {
+        let bounds = [
+            (278, 1215),
+            (1088, 1215),
+            (405, 405),
+            (1088, 1215),
+            (810, 1296),
+            (0, 0),
+            (0, 0),
+            (405, 1080), // GTX 1080 Ti P8 video: 405..=1080 MHz
+        ];
+        let rom = p8_domain_bounds_rom(bounds);
+        let client = p8_video_client(&rom).unwrap().unwrap();
+        assert_eq!(
+            client,
+            ParkedVideoClient {
+                target_khz: 405_000,
+                restore_khz: 1_080_000,
+            }
+        );
+
+        let mut request = [0u8; CLOCK_CLIENT_REQUEST_BYTES];
+        client.park_request(1, &mut request).unwrap();
+        assert_eq!(request[..3], [2, 0x0d, 0x0c]);
+        assert_eq!(
+            u32::from_le_bytes(request[0x10..0x14].try_into().unwrap()),
+            405_000
+        );
+        assert_eq!(request[0x18], 1);
+        assert!(request[3..0x10].iter().all(|&byte| byte == 0));
+        assert!(request[0x14..0x18].iter().all(|&byte| byte == 0));
+        assert!(request[0x19..].iter().all(|&byte| byte == 0));
+
+        let mut restore = [0u8; CLOCK_CLIENT_REQUEST_BYTES];
+        client.restore_request(2, &mut restore).unwrap();
+        assert_eq!(restore[..3], [2, 0x0d, 0x0c]);
+        assert_eq!(
+            u32::from_le_bytes(restore[0x10..0x14].try_into().unwrap()),
+            1_080_000
+        );
+        assert_eq!(restore[0x18], 2);
+
+        // A zero target frequency is refused without writing the packet.
+        let mut unchanged = [0xa5u8; CLOCK_CLIENT_REQUEST_BYTES];
+        assert_eq!(
+            client.video_request(0, 1, &mut unchanged),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(unchanged, [0xa5u8; CLOCK_CLIENT_REQUEST_BYTES]);
+    }
+
+    #[test]
+    fn p8_video_client_is_absent_when_p8_has_no_lower_video_minimum() {
+        let mut bounds = [
+            (278, 1215),
+            (1088, 1215),
+            (405, 405),
+            (1088, 1215),
+            (810, 1296),
+            (0, 0),
+            (0, 0),
+            (405, 1080),
+        ];
+        // The P8 nominal already equals or sits below the minimum: nothing to park.
+        bounds[7] = (405, 405);
+        assert_eq!(p8_video_client(&p8_domain_bounds_rom(bounds)), Ok(None));
+        // A zero P8 minimum is not a lowering target.
+        bounds[7] = (0, 1080);
+        assert_eq!(p8_video_client(&p8_domain_bounds_rom(bounds)), Ok(None));
+        // A ROM without the Perf token is refused.
+        assert_eq!(p8_video_client(&[]), Err(NvStatus::INVALID_ARGUMENT));
     }
 }
