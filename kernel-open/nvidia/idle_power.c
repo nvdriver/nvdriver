@@ -204,16 +204,24 @@ static void nv_rs_idle_look_fn(struct work_struct *work)
     nv_rs_idle_queue_look(g);
 }
 
-/* Outside the PM callback, where a task that it waits for could itself wait for the GPU. */
+/* Outside the PM callback, where a task that it waits for could itself wait for the GPU. It has a runtime PM reference from
+ * nv_rs_idle_resumed(), because the last program may close the GPU before it runs. */
 static void nv_rs_idle_resumed_fn(struct work_struct *work)
 {
     struct nv_rs_idle_gpu *g = container_of(work, struct nv_rs_idle_gpu, resumed);
 
-    /* what the firmware sent during the sleep reached nobody */
     nv_rs_ga10x_sleep_reserve(g->gpu_id, false); /* what GSP-RM's own save took */
-    nv_rs_acpi_sync_initial(g->pci);
-    nv_rs_acpi_request_dnotifier(g->pci);
-    nv_rs_modeset_notify_resume(g->gpu_id);
+    /* This waits for a wake-up that still runs, and wakes a GPU that came back with the system for the PM core, too. */
+    if (nv_rs_pci_power_get(g->pci)) {
+        WRITE_ONCE(g->notify, true); /* for the next time that it is back */
+    } else {
+        /* what the firmware sent during the sleep reached nobody */
+        nv_rs_acpi_sync_initial(g->pci);
+        nv_rs_acpi_request_dnotifier(g->pci);
+        nv_rs_modeset_notify_resume(g->gpu_id);
+        nv_rs_pci_power_put_autosuspend(g->pci);
+    }
+    nv_rs_pci_power_put_autosuspend(g->pci);
 }
 
 bool nv_rs_idle_is_sleep(struct pci_dev *pdev)
@@ -286,7 +294,9 @@ void nv_rs_idle_resumed(struct pci_dev *pdev, bool back)
         WRITE_ONCE(g->restarting, true);
     if (back && READ_ONCE(g->notify)) {
         WRITE_ONCE(g->notify, false);
-        queue_work(system_freezable_wq, &g->resumed);
+        nv_rs_pci_power_get_noresume(g->pci); /* the work's */
+        if (!queue_work(system_freezable_wq, &g->resumed))
+            nv_rs_pci_power_put(g->pci); /* it has one already */
     }
 }
 
@@ -368,7 +378,8 @@ void nv_rs_idle_disarm(struct pci_dev *pdev)
     spin_unlock_irq(&nv_rs_idle_lock);
     up_write(&nv_rs_idle_sem);
     cancel_delayed_work_sync(&g->look);
-    cancel_work_sync(&g->resumed);
+    if (cancel_work_sync(&g->resumed))
+        nv_rs_pci_power_put(g->pci);
     /* without the semaphore: a user may ask for the GPU again inside its call */
     wait_event(nv_rs_idle_users_wq, atomic_read(&g->users) == 0);
     atomic_dec(&nv_rs_idle_count);
