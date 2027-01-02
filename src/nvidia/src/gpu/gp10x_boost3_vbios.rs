@@ -329,7 +329,12 @@ fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal>
     Ok(rel_vfe)
 }
 
+/// Parse the Total GPU Power (TGP) policy envelope `(min_mw, rated_mw, max_mw)` from Power
+/// Policy Table v3.0 (`BIT 'P' +0x2c`), selecting the row indexed by header `+0x0a`
+/// (`tgpPolicyIdx`, matching `gv100_pmu_tables::pwr_policy_tgp_limits` and verified on GP102
+/// `10de:1b06` ROM where `tgpPolicyIdx = 2` points to `type = 0x21, ch = 0`).
 fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boost3Refusal> {
+    const POWER_POLICY_TGP_IDX_OFF: usize = 0x0a;
     let tbl = required_bit_table(
         rom,
         perf,
@@ -338,24 +343,19 @@ fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boo
     )?;
     let (header, entries, esz) =
         checked_vbios_table(tbl, 0x30, 38, 46, false, Boost3Refusal::PowerPolicyTable)?;
-    if usize::from(header[3]) > MAX_POWER_POLICY_ENTRIES {
+    let cnt = usize::from(header[3]);
+    let tgp_idx = usize::from(header[POWER_POLICY_TGP_IDX_OFF]);
+    if cnt > MAX_POWER_POLICY_ENTRIES || tgp_idx >= cnt {
         return Err(Boost3Refusal::PowerPolicyTable);
     }
-    let mut found: Option<(u32, u32, u32)> = None;
-    for entry in entries.chunks_exact(esz) {
-        if entry[0] == POWER_POLICY_TYPE_TOTAL_GPU && entry[1] == 0 {
-            let min_mw = le::get::u32(entry, 2).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            let rated_mw = le::get::u32(entry, 6).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            let max_mw = le::get::u32(entry, 10).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            let env = power_envelope_mw(min_mw, rated_mw, max_mw)
-                .ok_or(Boost3Refusal::PowerPolicyTable)?;
-            if found.is_some() {
-                return Err(Boost3Refusal::PowerPolicyTable);
-            }
-            found = Some(env);
-        }
+    let entry = &entries[tgp_idx * esz..(tgp_idx + 1) * esz];
+    if entry[0] != POWER_POLICY_TYPE_TOTAL_GPU || entry[1] != 0 {
+        return Err(Boost3Refusal::PowerPolicyTable);
     }
-    found.ok_or(Boost3Refusal::PowerPolicyTable)
+    let min_mw = le::get::u32(entry, 2).ok_or(Boost3Refusal::PowerPolicyTable)?;
+    let rated_mw = le::get::u32(entry, 6).ok_or(Boost3Refusal::PowerPolicyTable)?;
+    let max_mw = le::get::u32(entry, 10).ok_or(Boost3Refusal::PowerPolicyTable)?;
+    power_envelope_mw(min_mw, rated_mw, max_mw).ok_or(Boost3Refusal::PowerPolicyTable)
 }
 
 /// Parse the Thermal Policy v1.0 target temperature (`BIT 'P' +0x50`, stock `_nv013046rm`
@@ -1308,6 +1308,29 @@ mod tests {
             Boost3VbiosConfig::from_rom(&rom_corrupt, GP102_BOOT0, PCI_ID_TESLA_P40),
             Err(Boost3Refusal::ThermalPolicyTable)
         );
+
+        // Case 7: Thermal lower boundary (exact MIN_THERMAL_TARGET_C = 65.0 C accepted;
+        // 1 S11.5 unit below = 64.96875 C and negative S11.5 values rejected on BOTH 1080 Ti and
+        // Tesla P40 without triggering the P40 absence fallback).
+        let rom_min_th = make_synthetic_gp102_rom(0, 250_000, 65, 5);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom_min_th, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                .unwrap()
+                .thermal_target_c,
+            65
+        );
+        for raw_s11_5 in [(65i16 << 5) - 1, -1i16, -(5i16 << 5)] {
+            let mut bad_low_th = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+            bad_low_th[0x0706 + 2..0x0706 + 4].copy_from_slice(&raw_s11_5.to_le_bytes());
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&bad_low_th, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+                Err(Boost3Refusal::ThermalPolicyTable)
+            );
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&bad_low_th, GP102_BOOT0, PCI_ID_TESLA_P40),
+                Err(Boost3Refusal::ThermalPolicyTable)
+            );
+        }
     }
 
     #[test]
@@ -1324,26 +1347,43 @@ mod tests {
             Err(Boost3Refusal::PowerPolicyTable)
         );
 
-        // Duplicate TOTAL_GPU ch-0 entries (whether valid+invalid, invalid+valid, or conflicting)
-        // must fail closed regardless of record order.
-        for (first_rated, second_rated) in [
-            (250_000u32, 350_000u32),
-            (350_000, 250_000),
-            (250_000, 220_000),
-        ] {
-            let mut dup = make_synthetic_gp102_rom(0, first_rated, 84, 5);
-            dup[0x0503] = 2; // 2 power policy entries
-            let pp2 = 0x0500 + 38 + 46;
-            dup[pp2] = POWER_POLICY_TYPE_TOTAL_GPU;
-            dup[pp2 + 1] = 0;
-            dup[pp2 + 2..pp2 + 6].copy_from_slice(&125_000u32.to_le_bytes());
-            dup[pp2 + 6..pp2 + 10].copy_from_slice(&second_rated.to_le_bytes());
-            dup[pp2 + 10..pp2 + 14].copy_from_slice(&300_000u32.to_le_bytes());
+        // When two matching TOTAL_GPU ch-0 rows exist, header `tgpPolicyIdx` (+0x0a) selects
+        // which row supplies the power limits (here row 1 = 220 W, not first-match row 0 = 250 W).
+        let mut two_tgp = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        two_tgp[0x0503] = 2; // 2 power policy entries
+        two_tgp[0x050a] = 1; // tgpPolicyIdx = 1
+        let pp1 = 0x0500 + 38 + 46;
+        two_tgp[pp1] = POWER_POLICY_TYPE_TOTAL_GPU;
+        two_tgp[pp1 + 1] = 0;
+        two_tgp[pp1 + 2..pp1 + 6].copy_from_slice(&125_000u32.to_le_bytes());
+        two_tgp[pp1 + 6..pp1 + 10].copy_from_slice(&220_000u32.to_le_bytes());
+        two_tgp[pp1 + 10..pp1 + 14].copy_from_slice(&280_000u32.to_le_bytes());
+        let cfg_idx1 =
+            Boost3VbiosConfig::from_rom(&two_tgp, GP102_BOOT0, PCI_ID_GTX_1080_TI).unwrap();
+        assert_eq!(cfg_idx1.rated_power_mw, 220_000);
+        assert_eq!(cfg_idx1.max_power_mw, 280_000);
+
+        // Unset (0xff), out-of-range, non-TOTAL_GPU, or nonzero-channel `tgpPolicyIdx` fails closed.
+        for bad_idx in [0xffu8, 2] {
+            let mut bad_tgp_idx = two_tgp.clone();
+            bad_tgp_idx[0x050a] = bad_idx;
             assert_eq!(
-                Boost3VbiosConfig::from_rom(&dup, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+                Boost3VbiosConfig::from_rom(&bad_tgp_idx, GP102_BOOT0, PCI_ID_GTX_1080_TI),
                 Err(Boost3Refusal::PowerPolicyTable)
             );
         }
+        let mut wrong_type = two_tgp.clone();
+        wrong_type[pp1] = 0x04;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&wrong_type, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        let mut wrong_ch = two_tgp.clone();
+        wrong_ch[pp1 + 1] = 1;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&wrong_ch, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
     }
 
     #[test]
@@ -1455,8 +1495,9 @@ mod tests {
         rom[0x1008 + 5 * 21] = 2;
         rom[0x1008 + 6 * 21] = 2;
 
-        // Power Policy v3.0 @ 0x1200: hsz=38, esz=46, cnt=20; entry[2]=TOTAL_GPU ch 0.
+        // Power Policy v3.0 @ 0x1200: hsz=38, esz=46, cnt=20, tgpPolicyIdx=2 -> entry[2].
         rom[0x1200..0x1204].copy_from_slice(&[0x30, 38, 46, 20]);
+        rom[0x120a] = 2;
         let pp2 = 0x1200 + 38 + 2 * 46;
         rom[pp2] = POWER_POLICY_TYPE_TOTAL_GPU;
         rom[pp2 + 1] = 0;
@@ -1655,12 +1696,15 @@ mod tests {
         let path = std::env::var_os("NVDRIVER_TEST_GP102_ROM")
             .expect("NVDRIVER_TEST_GP102_ROM must be set when running this ignored test");
         let raw = std::fs::read(&path).expect("read NVDRIVER_TEST_GP102_ROM");
-        // Accept either a raw multi-image PROM dump (assembled via `assemble_prom_image`) or
-        // an already-assembled runtime VBIOS image.
+        // Distinguish raw multi-image PROM dumps (`NVDRIVER_TEST_GP102_RAW_PROM=1`, requiring
+        // `assemble_prom_image` to succeed) from already-assembled runtime VBIOS images.
         let mut buf = std::vec![0u8; raw.len()];
-        let assembled = match gp107_voltage::assemble_prom_image(&raw, &mut buf) {
-            Ok(len) => &buf[..len],
-            Err(_) => &raw[..],
+        let assembled = if std::env::var_os("NVDRIVER_TEST_GP102_RAW_PROM").is_some() {
+            let len = gp107_voltage::assemble_prom_image(&raw, &mut buf)
+                .expect("assemble raw multi-image GP102 PROM dump");
+            &buf[..len]
+        } else {
+            &raw[..]
         };
         let expect = std::env::var("NVDRIVER_TEST_GP102_EXPECT").ok();
         let pci_id = match expect.as_deref() {
