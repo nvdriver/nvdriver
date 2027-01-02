@@ -1616,32 +1616,89 @@ Existing entries keep their original numbers.
   `sparse_virtual_free_flushes_and_invalidates_once` (`gsp_route.rs`).
 - **Status:** open.
 
-### SD-109: GA10x-route video memory asked for optional compression is allocated uncompressed
-- **Stock:** on Turing and later the CPU-RM grants a vidmem request with `NVOS32_ATTR_COMPR_ANY` a compressible PTE kind
-  (`memmgrAllocHal_GM107`, `memmgrChooseKind_TU102`, `kmemsysAllocComprResources_KERNEL`: `GENERIC_MEMORY_COMPRESSIBLE`
-  0x08, `COMPR_REQUIRED` and `ZBC_PREFER_ZBC` written back) and scrubs it with a compressible kind
-  (`memmgrGetPteKindForScrubber_TU102`, kind 0x09), through CeUtils in virtual mode when comptags are 1:1
-  (`memmgrInitCeUtils_IMPL`), so the CE memset also clears the compression bits. Observed [O]: stock
-  620.85.02 on an RTX 3090 answers the Vulkan video images' `NVOS32_FUNCTION_ALLOC_SIZE` (flags 0xc10d, attr
-  0x01002000, attr2 0x4) with attr 0x11001000, attr2 0x6, format 0x08.
-- **nvdriver:** with `ga10x_gsp=1` the asynchronous scrubber (`ga10x_scrub`) is up, so client video allocations
-  (class 0x40) come back as clean grants (`ScrubGrant::Clean`). `Bound::video_memory`'s clean branch
-  (`clean_grant_compr`, `downgrade_compressible`) rewrites a compressible kind to the uncompressed one, because that
-  scrubber zeroes through the physical aperture and leaves the compression bits alone: attr 0x11000000
-  (`COMPR_NONE`), attr2 0x5 (`ZBC_PREFER_NO_ZBC`), format 0x06. `COMPR_REQUIRED` fails with NOT_SUPPORTED. When the
-  scrubber is down, the synchronous path does the same: `scrub_video_memory_for_kind` refuses the compressible kind
-  and `video_memory` downgrades. The GSP-RM sessions of `gsp_bringup` keep compression when their scrubber has a BAR1
-  scratch window.
-- **Why:** there is no compression-aware scrub on that route; a compressible surface zeroed with an uncompressed kind
-  could read back stale compressed data.
+### SD-109: GA10x-route video memory asked for compression is allocated uncompressed (opt-in `ga10x_raw_compr` keeps it)
+- **Stock:** on Turing and later the CPU-RM grants a vidmem request with `NVOS32_ATTR_COMPR_ANY` or `_REQUIRED` a
+  compressible PTE kind (`memmgrAllocHal_GM107`, `memmgrChooseKind_TU102`, `kmemsysAllocComprResources_KERNEL`:
+  `GENERIC_MEMORY_COMPRESSIBLE` 0x08, `COMPR_REQUIRED` and `ZBC_PREFER_ZBC` written back), and tells GSP-RM when the
+  first ZBC surface comes and the last goes (`memmgrSetZbcReferenced`, `NV0080_CTRL_CMD_INTERNAL_MEMSYS_SET_ZBC_REFERENCED`
+  on the allocating client's device; a failure fails the allocation). How the frames are scrubbed depends on GSP-RM's
+  comptag mode (`NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG`, 620.85.02 sources):
+  - 1:1 comptags (`bOneToOneComptagLineAllocation`): the scrubber and copies go through a virtual CeUtils with a
+    compressible kind (`memmgrScrubRegistryOverrides_GM107`, `mem_mgr_gm107.c:1432-1436`; `kern_mem_sys.c:505-508`).
+  - raw comptags (`bUseRawModeComptaglineAllocation`), the RTX 3090 case: the GA10x HAL
+    (`memmgrScrubRegistryOverrides_GA100`, `mem_mgr_ga100.c:120-144`) leaves the PMA scrubber physical
+    (`mem_scrub.c:152-155`): `SET_DST_PHYS_MODE = LOCAL_FB`, `DST_TYPE_PHYSICAL`, `REMAP_ENABLE | DISABLE_PLC`
+    (`channel_utils.c:1081-1103`, `:1152-1166`). The grant only needs scrub-on-free (`kern_mem_sys.c:488-504`). The
+    client PTEs get comptagline 1 for every page size (`kgmmuFieldSetKindCompTags_IMPL`, `kern_gmmu.c:980-984`;
+    `gmmu_fmt.c:256-286`), a 4 KiB mapping stays 4 KiB (`virt_mem_allocator_gm107.c:733-746`), and a mapping must
+    start on a compression page (`virt_mem_allocator_gm107.c:2243-2248`). BAR1 maps take the same path. CE copies of
+    the surface need a virtual CeUtils (`mem_utils.c:96-108`), and a sleep restore turns raw mode off while it writes
+    video memory back (`fbsr_ga100.c:56-108`): a physical write in raw mode changes the compression state of what it
+    writes.
+  Observed [O]: stock 620.85.02 on an RTX 3090 answers `FB_GET_INFO_V2` index 0x28 (`1TO1_COMPTAG_ENABLED`) with 0,
+  the Vulkan video images' `NVOS32_FUNCTION_ALLOC_SIZE` (flags 0xc10d, attr 0x01002000, attr2 0x4) with attr
+  0x11001000, attr2 0x6, format 0x08, and class 0x40 attr 0x38002008 (CUDA `CU_MEM_ALLOCATION_COMP_GENERIC`) with attr
+  0x31801008, attr2 0x100006, format 0x08.
+- **nvdriver (default, `ga10x_raw_compr=0`):** with `ga10x_gsp=1` client video allocations (class 0x40) come back as
+  clean grants (`ScrubGrant::Clean`). `Bound::video_memory`'s clean branch (`clean_grant_compr`,
+  `downgrade_compressible`) rewrites a compressible kind to the uncompressed one: attr 0x31800008 (`COMPR_NONE`), attr2
+  0x100005 (`ZBC_PREFER_NO_ZBC`), format 0x06 for the CUDA request above; `COMPR_REQUIRED` fails with NOT_SUPPORTED.
+  When the scrubber is down, the synchronous path does the same: `scrub_video_memory_for_kind` refuses the
+  compressible kind and `video_memory` downgrades. The GSP-RM sessions of `gsp_bringup` keep compression when their
+  scrubber has a BAR1 scratch window.
+- **nvdriver (`ga10x_raw_compr=1`):** at each publish of the facts without live compressible surfaces (with them the
+  earlier answer stays) the kernel asks GSP-RM's static config
+  (`Ga10xGpu::probe_raw_compr`, logged as `raw compression: (on, status, flags, compression page)`). When it is raw
+  mode, not 1:1, with compbit backing and a 64 KiB compression page (`MemsysCompr::raw_mode_usable`; nvdriver aligns
+  compressible allocations to 64 KiB, stock to `comprPageSize`), `GpuFacts::raw_compr` is set and:
+  - a clean grant keeps the compressible kind with stock's reply when the CE scrubber is up and no frame of the GPU was
+    ever zeroed by the CPU (`RawCompr::grant_ok`; every CPU fallback of `ga10x_scrub` goes through `cpu_zero`, which
+    turns the grant off for the life of the GPU). The free scrub is the same physical CE memset as stock's. The
+    synchronous fallback grant still downgrades.
+  - the first and last surface send `SET_ZBC_REFERENCED` (`Ga10xGpu::raw_compr_surface`), on the kernel's own internal
+    device, with the 580 (8 bytes) or 620 (1 byte) layout of the firmware's control table. A failure is logged, not
+    returned.
+  - `MAP_MEMORY_DMA` writes comptagline 1 into every PTE of a compressible kind (`map4k_range_vram_ctl_tracked`) and
+    refuses a mapping whose VA is not on a compression page (INVALID_ARGUMENT); integrated UVM's external map does the
+    same for the owner GPU (`make_pte_4k_kind` carries the comptagline of its kind word).
+  - refused with NOT_SUPPORTED where stock would map the surface with its kind but nvdriver can only give a PITCH view:
+    CPU/BAR1 `RM_MAP_MEMORY` (`memory::raw_compr_no_cpu_view`), dma-buf export, and a peer GPU's UVM map. RM peer maps
+    were already refused. System sleep is refused (EBUSY) while such surfaces live, in `.prepare` before any GPU
+    suspends (`nv_rs_pmops_prepare`, again in `nv_rs_pm_system_suspend` and `sleep_copy::sleep`). Only a
+    suspend-to-idle with `s2idle_keep_gpu=2` proceeds: with 1 the GPU stays on only on AC power, which can be lost
+    after `.prepare`. No idle sleep starts (`nv_rs_ga10x_idle_blockers`). Eviction already skips compressible kinds.
+  Observed [O] on an RTX 3090 (580 GSP-RM): the probe reads raw mode, compbit backing, 64 KiB pages. CUDA
+  `CU_MEM_ALLOCATION_COMP_GENERIC` handles come back compressed as on stock (`cuMemGetAllocationPropertiesFromHandle`
+  GENERIC, `EnabledNoPlc` UVM maps taking kind 0x09); 18 GiB written compressed reads back what was written, and the
+  next process's allocation of the same frames, compressed or not, reads zero (eight rounds of each pair); fill
+  bandwidth on compressible memory matches stock's.
+- **Why:** the default path has no proof that a compressible surface is clean; the opt-in follows stock's raw-mode
+  rules where nvdriver can and refuses where its mechanism differs (static PITCH BAR1 window, physical sleep copy
+  without the raw-mode toggle `NV2080_CTRL_CMD_INTERNAL_MEMSYS_PROGRAM_RAW_COMPRESSION_MODE`, CPU zero fallbacks).
 - **Stock's likely reason:** guess: memory bandwidth, and ZBC fast clears, which need a compressible surface.
-- **Suspect it when:** a graphics or video workload passes on stock and fails or runs slower here, and the capture
-  shows `COMPR_ANY` allocations answered with format 0x06 instead of 0x08 (for example #2518, Vulkan encode QP
-  feedback, where this is the only allocation-level difference before the first failing query; not confirmed as the
-  cause).
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`Bound::video_memory`, `clean_grant_compr`, `downgrade_compressible`),
-  `src/nvidia/kernel/rmapi_engine.rs` (`scrub_video_memory_for_kind`).
-- **Status:** open.
+- **Suspect it when:** a graphics, video or CUDA workload passes on stock and fails or runs slower here, and the
+  capture shows compressible allocations answered with format 0x06 instead of 0x08 (for example #2518, Vulkan encode
+  QP feedback; not confirmed as the cause). With `ga10x_raw_compr=1`: a CPU map, dma-buf export or peer map of such
+  memory failing with NOT_SUPPORTED, a suspend failing with EBUSY, or the format going back to 0x06 after a
+  `CE scrubber` timeout message (the CPU-zero mark).
+- **Not done (opt-in):** the BAR1/CPU view with the compressible kind (needs a per-mapping BAR1 PTE of that kind and
+  comptagline), the sleep save/restore of the compression backing store and the raw-mode toggle, the ZBC reference on
+  the client's own device with its failure returned, copies of compressible memory, compressible kinds of the
+  `gsp_bringup` route, the GV100 bridge's external PTEs (`external_ptes.rs`, refused), `nvidia_p2p_get_pages`
+  (BAR1 offsets, kind not known), and kernel reads of client memory (USERD, notifiers) placed in a compressible
+  allocation (a USERD orphan dropped after its channel, `drop_video_orphan`, also leaves the surface count and with it
+  the sleep refusal up).
+- **Code:** `src/nvidia/src/gpu/raw_compr.rs`, `src/nvidia/src/rmapi/gpu.rs` (`Bound::video_memory`,
+  `clean_grant_compr`, `downgrade_compressible`, `GpuFacts::raw_compr`), `src/nvidia/src/rmapi/channel.rs`
+  (`Engine::raw_compr_grant_ok`, `Engine::raw_compr_surface`, `release_video_final`, `video_released`),
+  `src/nvidia/src/rmapi/memory.rs` (`raw_compr_no_cpu_view`, `Table::unpin_object`), `src/nvidia/src/rmapi/node.rs` (`map_memory_580`), `src/nvidia/src/uvm/mmu_v2.rs`
+  (`make_pte_4k_kind`), `src/nvidia/kernel/rmapi_engine.rs` (`scrub_video_memory_for_kind`), `src/nvidia/kernel/ga10x.rs`
+  (`RawCompr`, `probe_raw_compr`, `raw_compr_surface`), `src/nvidia/kernel/ga10x_scrub.rs` (`cpu_zero`),
+  `src/nvidia/kernel/ga10x_scrub/sleep_copy.rs` (`sleep`), `src/nvidia/kernel/ga10x_mem.rs`
+  (`map4k_range_vram_ctl_tracked`), `src/nvidia/kernel/gsp_route.rs` (`map_dma_ga10x`, `raw_compr_ptes`),
+  `src/nvidia/kernel/uvm_node.rs` (`map_external`), `src/nvidia/kernel/rmapi_node.rs`
+  (`nv_rs_rmapi_resolve_dmabuf_object`), `kernel-open/nvidia/ga10x_adapter.c` (`ga10x_raw_compr`).
+- **Status:** open; narrowed by the opt-in `ga10x_raw_compr` (offline only, not yet run on an RTX 3090).
 
 ### SD-112: a double-bit memory error on GV100 is reported once a second, without its address
 - **Stock:** the FBPA ECC interrupt service `_nv044644rm` prints Xid 48 and Xid 171 with physical address, partition and

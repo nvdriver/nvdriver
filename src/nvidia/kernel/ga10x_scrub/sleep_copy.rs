@@ -616,6 +616,13 @@ pub(crate) fn sleep(g: &mut Ga10xGpu, hibernate: bool) -> i32 {
     if slot.is_some() {
         return EINVAL; // one GPU at a time
     }
+    // Raw-mode compressible surfaces (`ga10x_raw_compr`, stock divergence SD-109): their compression state is not
+    // saved, and stock turns raw mode off while it writes video memory back (`fbsr_ga100.c:56-108`). Neither is here.
+    if g.raw_compr.surfaces != 0 {
+        let msg = b"sleep: refused, raw-mode compressible surfaces live (count)\0";
+        ga10x_gsp::error(g.pci, msg, u64::from(g.raw_compr.surfaces), 0, 0, 0);
+        return ga10x_gsp::EBUSY;
+    }
     let t0 = ga10x_gsp::now_ns();
     g.sleep_kind(hibernate);
     match save(g) {

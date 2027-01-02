@@ -2326,7 +2326,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 });
                 status::OK
             }
-            Backing::Video { .. } => {
+            Backing::Video { pte_kind, .. } => {
+                if memory::raw_compr_no_cpu_view(self.gpus.facts(object.gpu), pte_kind) {
+                    return status::NOT_SUPPORTED;
+                }
                 let Some((phys, seg_avail)) = self.classes.memory.video_phys_at(&object, offset)
                 else {
                     return status::INVALID_BASE;

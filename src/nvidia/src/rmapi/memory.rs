@@ -10392,6 +10392,15 @@ pub const fn sysmem_map_kind_ok(kind: u8) -> bool {
     kind <= 0x06
 }
 
+/// Whether video memory of `pte_kind` on the GPU of `facts` has no CPU, BAR1 or peer view: a raw-mode compressible
+/// surface (`ga10x_raw_compr`). Stock maps it through BAR1 with its own kind and comptagline
+/// (`kbusMapFbAperture` -> `dmaAllocMapping_GM107`, `virt_mem_allocator_gm107.c:722-746`); the BAR1 window here maps
+/// all video memory with the PITCH kind, which would read the compressed bytes raw and write past the compression
+/// state. Stock divergence SD-109.
+pub fn raw_compr_no_cpu_view(facts: Option<&super::gpu::GpuFacts>, pte_kind: u8) -> bool {
+    is_turing_compressible_kind(pte_kind) && facts.is_some_and(|f| f.raw_compr)
+}
+
 /// Returns the Turing+ uncompressed equivalent for a compressible PTE kind
 /// (`memmgrGetUncompressedKind_TU102`).
 pub const fn turing_uncompressed_kind(kind: u8) -> u8 {

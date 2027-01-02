@@ -71,6 +71,20 @@ bool nv_rs_gsp_strict_enabled(void)
     return gsp_strict;
 }
 
+/* Off by default: stock divergence SD-109 (docs/STOCK_DIVERGENCES.md). */
+static bool ga10x_raw_compr;
+module_param(ga10x_raw_compr, bool, 0444);
+MODULE_PARM_DESC(ga10x_raw_compr,
+                 "GA10x/AD10x on GSP-RM: when GSP-RM runs raw-mode comptags, keep the compressible kind stock grants to "
+                 "video memory (e.g. CU_MEM_ALLOCATION_COMP_GENERIC), with its comptagline in GPU page tables; such "
+                 "memory has no CPU, BAR1, dma-buf or peer mapping and blocks system sleep (default: 0, downgraded)");
+
+bool nv_rs_ga10x_raw_compr_enabled(void);
+bool nv_rs_ga10x_raw_compr_enabled(void)
+{
+    return ga10x_raw_compr;
+}
+
 static char *ga10x_gsp_rm = "580";
 module_param(ga10x_gsp_rm, charp, 0444);
 MODULE_PARM_DESC(ga10x_gsp_rm, "GA10x path: GSP-RM release to boot. 580 (580.178.04, default); a release with a "

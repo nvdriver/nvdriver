@@ -106,6 +106,7 @@ static void nv_rs_ga10x_sleep_discard(u32 id) { (void)id; assert(asleep); kept =
 static bool unsupported; static bool nv_rs_ga10x_sleep_supported(u32 id) { (void)id; return !unsupported; }
 static bool exported; static bool nv_rs_dmabuf_any_live(void) { return exported; }
 static bool nv_rs_ga10x_asleep(u32 id) { (void)id; return asleep; }
+static bool compressed; static bool nv_rs_ga10x_raw_compr_live(u32 id) { assert(id == 0x100); return compressed; }
 static int idle_restarts;
 static void nv_rs_idle_restarted(struct pci_dev *p, bool back) { (void)p; (void)back; idle_restarts++; }
 static bool nv_rs_idle_restart_wanted(struct pci_dev *p) { (void)p; return true; }
@@ -299,6 +300,18 @@ int main(void) {
     TORN_DOWN((sleep_save_vram = 1, supplied = 0));
     TORN_DOWN((sleep_save_vram = 2, supplied = 0));
     exported = false;
+    /* neither the save nor the teardown keeps raw-mode compressed surfaces; a GPU that stays on does */
+    compressed = true;
+    for (int save = 0; save < 2; ++save) {
+        reset(); sleep_save_vram = save; supplied = 0;
+        assert(nv_rs_pmops_prepare(&pdev.dev) == -EBUSY && !asleep && teardowns == 0 && !gate_closed);
+        assert(nv_rs_pmops_suspend(&pdev.dev) == -EBUSY && !asleep && teardowns == 0 && !gate_closed);
+    }
+    /* on AC s2idle_keep_gpu=1 would keep it on, but it can be unplugged before .suspend: refused before any teardown */
+    reset();
+    assert(nv_rs_pmops_prepare(&pdev.dev) == -EBUSY && teardowns == 0 && !gate_closed);
+    STAYS_ON(s2idle_keep_gpu = 2; in_use = false; supplied = 0);
+    compressed = false;
     /* a GPU whose GSP-RM cannot save itself is not prepared either */
     reset(); sleep_save_vram = 1; unsupported = true; quiesces = 0;
     assert(prepare_sleep() == 0 && quiesces == 0);
@@ -468,7 +481,7 @@ class S2idleKeepGpu(unittest.TestCase):
             for name in (
                 "nv_rs_sleep_save_vram_set",
                 "nv_rs_pm_running", "nv_rs_pm_session_alive", "nv_rs_pm_save_state", "nv_rs_pm_target",
-                "nv_rs_pm_can_save", "nv_rs_pmops_prepare", "nv_rs_pm_stays_on", "nv_rs_pm_saved",
+                "nv_rs_pm_can_save", "nv_rs_pm_stays_on", "nv_rs_pm_raw_compr_busy", "nv_rs_pmops_prepare", "nv_rs_pm_saved",
                 "nv_rs_pm_power_on_saved", "nv_rs_pm_restore_saved", "nv_rs_pm_resume_saved",
                 "nv_rs_pm_queue_restart", "nv_rs_pm_restart_later", "nv_rs_pm_resume_last", "nv_rs_pmops_complete", "nv_rs_pm_restart_blocked", "nv_rs_pm_restart_asleep",
                 "nv_rs_pm_restart_one", "nv_rs_pm_turn", "nv_rs_pm_quiesce", "nv_rs_pm_system_suspend", "nv_rs_pm_system_resume",

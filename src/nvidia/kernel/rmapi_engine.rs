@@ -21097,6 +21097,28 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn raw_compr_grant_ok(&mut self, gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::gsp_route::raw_compr_grant_ok(gpu)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            false
+        }
+    }
+
+    fn raw_compr_surface(&mut self, gpu: u32, live: bool) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        return crate::gsp_route::raw_compr_surface(gpu, live);
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, live);
+            false
+        }
+    }
+
     /// Background scrub-on-free hook. Dispatches to the GSP CE scrubber only when the
     /// session has an active CE channel (`scrub_ce.active`); until follow-up GSP channel
     /// bring-up activates `SCRUB_CE_CLIENT`, `has_async_scrub_ready_locked` returns `false`.

@@ -1305,6 +1305,8 @@ void nv_rs_ga10x_sleep_discard(u32 gpu_id) {
     M.ga10x_saved_image = false;
 }
 bool nv_rs_ga10x_asleep(u32 gpu_id) { return M.ga10x_asleep && (!M.asleep_id || gpu_id == M.asleep_id); }
+/* the refusal is tested in tests/offline/test_s2idle_keep_gpu.py */
+bool nv_rs_ga10x_raw_compr_live(u32 gpu_id) { (void)gpu_id; return false; }
 
 /* ---- Test cases ---- */
 

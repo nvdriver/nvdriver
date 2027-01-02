@@ -8416,6 +8416,10 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
+            // Raw-mode compression (`ga10x_raw_compr`, stock divergence SD-109): comptagline 1 in each PTE of a
+            // compressible kind (`kgmmuFieldSetKindCompTags_IMPL`), and the mapping starts on a compression page
+            // (`dmaUpdateVASpace_GF100`, INVALID_ARGUMENT).
+            let comptagline = raw_compr_ptes(g, kind, va).map_err(|st| (st, 0, true))?;
             let empty_backing = nv_rs_core::rmapi::memory::backing_is_empty(mem.backing);
             // An empty backing names no frames, so its only valid PTE is the SMSKED_MESSAGE kind
             // whose address the GPU ignores. An explicit or virtual kind override that resolves
@@ -8457,7 +8461,7 @@ fn map_dma_ga10x(
                             return Err(nv_rs_abi::NvStatus(ST_INVALID_ARGUMENT));
                         }
                         let chunk_pages = chunk.div_ceil(0x1000);
-                        if let Err((_, partial)) = g.mem.map4k_range_vram_flags_tracked(
+                        if let Err((_, partial)) = g.mem.map4k_range_vram_ctl_tracked(
                             root,
                             va + delta,
                             phys,
@@ -8465,6 +8469,7 @@ fn map_dma_ga10x(
                             kind,
                             read_only,
                             volatile,
+                            comptagline,
                         ) {
                             written_pages = mapped_pages.saturating_add(partial);
                             return Err(nv_rs_abi::NvStatus(ST_NO_MEMORY));
@@ -16312,6 +16317,40 @@ pub(crate) fn channel_holds_memory(gpu: u32, client: u32, memory: u32) -> bool {
 /// CE scrubber is up and may own scrub-on-free. `false` for a non-GA10x gpu.
 pub(crate) fn scrub_active(gpu: u32) -> bool {
     ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::is_active(g))
+}
+
+/// The comptagline bits of the video-memory PTEs of a mapping of `kind` at `va` on `g`: 0 unless the kind is
+/// compressible and raw-mode compression is on. `Err(INVALID_ARGUMENT)`: a compressible mapping that does not start on
+/// a compression page.
+fn raw_compr_ptes(g: &Ga10xGpu, kind: u8, va: u64) -> Result<u64, u32> {
+    use nv_rs_core::gpu::raw_compr::{map_va_ok, pte_comptagline};
+    if !g.raw_compr.usable {
+        return Ok(0);
+    }
+    if !map_va_ok(kind, va, g.raw_compr.page_size) {
+        return Err(ST_INVALID_ARGUMENT);
+    }
+    Ok(pte_comptagline(kind))
+}
+
+/// Whether `kind` is compressible and video memory of `gpu` runs raw-mode compression (`ga10x_raw_compr`).
+pub(crate) fn raw_compr_kind(gpu: u32, kind: u8) -> bool {
+    nv_rs_core::gpu::raw_compr::compressible(kind) && ga10x::get(gpu).is_some_and(|g| g.raw_compr.usable)
+}
+
+/// Whether a mapping of `kind` at `va` starts on a compression page of `gpu` ([`raw_compr_ptes`]'s check).
+pub(crate) fn raw_compr_map_ok(gpu: u32, kind: u8, va: u64) -> bool {
+    ga10x::get(gpu).is_none_or(|g| nv_rs_core::gpu::raw_compr::map_va_ok(kind, va, g.raw_compr.page_size))
+}
+
+/// [`ga10x::RawCompr::grant_ok`]. `false` for a non-GA10x gpu.
+pub(crate) fn raw_compr_grant_ok(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| g.raw_compr.grant_ok(crate::ga10x_scrub::is_active(g)))
+}
+
+/// [`ga10x::Ga10xGpu::raw_compr_surface`].
+pub(crate) fn raw_compr_surface(gpu: u32, live: bool) -> bool {
+    ga10x::get(gpu).is_some_and(|g| g.raw_compr_surface(live))
 }
 
 pub(crate) fn scrub_submit(gpu: u32, base: u64, bytes: u64) -> bool {

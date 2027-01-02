@@ -976,6 +976,17 @@ pub trait Engine {
         self.scrub_video_memory(gpu, offset, bytes, runlists)
     }
 
+    /// Whether a clean grant on `gpu` may keep a compressible kind in raw mode (`ga10x_raw_compr`, stock divergence
+    /// SD-109): its CE scrubber is up and has zeroed every freed frame itself, with no CPU fallback.
+    fn raw_compr_grant_ok(&mut self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// A raw-mode compressible (ZBC) surface of `gpu` came (`live`) or went (`memmgrSetZbcReferenced`).
+    fn raw_compr_surface(&mut self, _gpu: u32, _live: bool) -> bool {
+        false
+    }
+
     /// Background scrub when a VRAM extent is freed (`pmaFreePages` -> `scrubSubmitPages`).
     ///
     /// The default is a no-op. A GSP-RM GPU with an active CE scrubber does not use this:
@@ -1970,6 +1981,18 @@ pub fn release_video_final<A: RmAlloc>(
     };
     scrub_freed_video(memory, engine, gpu, offset, bytes, scatter_id);
     memory.release_video_scatter(backing);
+    video_released(engine, gpu, backing);
+}
+
+/// The last reference of the video memory `backing` went (`memmgrFreeHal_GM107`, `mem_mgr_gm107.c:521-532`): a
+/// compressible surface leaves the engine's count of raw-mode surfaces (`Engine::raw_compr_surface`), which counts only
+/// those it counted at the grant.
+pub fn video_released(engine: &mut dyn Engine, gpu: u32, backing: Backing) {
+    if let Backing::Video { pte_kind, .. } = backing
+        && crate::gpu::raw_compr::compressible(pte_kind)
+    {
+        engine.raw_compr_surface(gpu, false);
+    }
 }
 
 /// [`release_video_final`] once no live memory handle or export pin still holds
@@ -2199,6 +2222,9 @@ pub trait Resolver {
     }
     /// A `Memory`-class object of the client.
     fn memory(&self, client: u32, handle: u32) -> Option<MemoryInfo>;
+    fn raw_compr_no_cpu_view(&self, _gpu: u32, _kind: u8) -> bool {
+        false
+    }
     /// Whether `handle` names any live object of `client` (used to distinguish
     /// `OBJECT_NOT_FOUND` from `INVALID_OBJECT_HANDLE` / `INVALID_CHANNEL`).
     fn exists(&self, _client: u32, _handle: u32) -> bool {
@@ -3585,8 +3611,9 @@ impl<A: RmAlloc> Table<A> {
             Backing::Video {
                 offset,
                 scatter_id: 0,
+                pte_kind,
                 ..
-            } => Ok(Some(Notifier {
+            } if !resolver.raw_compr_no_cpu_view(gpu, pte_kind) => Ok(Some(Notifier {
                 memory: handle,
                 pages: 0,
                 video: Some(offset + base),
@@ -3947,8 +3974,9 @@ impl<A: RmAlloc> Table<A> {
                     Backing::Video {
                         offset: base,
                         scatter_id: 0,
+                        pte_kind,
                         ..
-                    } => {
+                    } if !resolver.raw_compr_no_cpu_view(memory.gpu, pte_kind) => {
                         let Some(addr) = base.checked_add(memory_offset) else {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ADDRESS;

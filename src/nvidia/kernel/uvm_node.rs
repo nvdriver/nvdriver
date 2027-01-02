@@ -2938,9 +2938,10 @@ impl SysmemPageTree {
     fn external_leaf_kind(
         &self,
         backing: &rmapi_node::ExternalMemory,
-        format_type: u32,
+        base: u64,
+        attributes: &MappingAttributes,
     ) -> Result<u64, NvStatus> {
-        let kind = backing.external_pte_kind(self.gpu_id, format_type);
+        let kind = external_kind(backing, self.gpu_id, base, attributes)?;
         if self.v3 && backing.is_video && is_peer_vram(self.gpu_id, backing.gpu) {
             if self.sysmem_pte_template(Protection::ReadWrite, false, kind) == 0 {
                 return Err(status::NOT_SUPPORTED);
@@ -6075,6 +6076,38 @@ impl KernelUvmBackend {
     }
 }
 
+/// The PTE kind word of an external mapping of `backing` on the GPU `tree_gpu`, as `map_external` writes it, or the
+/// status that refuses the mapping; [`Backend::external_alloc_access`] runs the same checks before a replacement
+/// removes the mapping already there.
+/// Uses the mapping GPU's layout, with PLC disabled on request. Raw compressed peer memory
+/// has no supported aperture (SD-109). Owner mappings carry comptagline 1 and require page alignment.
+fn external_kind(
+    backing: &rmapi_node::ExternalMemory,
+    tree_gpu: u32,
+    base: u64,
+    attributes: &MappingAttributes,
+) -> Result<u64, NvStatus> {
+    let is_video = backing.is_video;
+    let kind = backing.external_pte_kind(tree_gpu, attributes.format_type);
+    let kind = mmu_v2::external_compression_kind(kind, attributes.compression_type)?;
+    #[cfg(not(nv_rs_edu_guest))]
+    if is_video
+        && is_peer_vram(tree_gpu, backing.gpu)
+        && crate::gsp_route::raw_compr_kind(backing.gpu, backing.pte_kind_on(backing.gpu))
+    {
+        return Err(status::NOT_SUPPORTED);
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    if is_video && crate::gsp_route::raw_compr_kind(backing.gpu, kind as u8) {
+        // a compression page is the unit of its compression state, as for the RM API's maps (`raw_compr_ptes`)
+        if !crate::gsp_route::raw_compr_map_ok(backing.gpu, kind as u8, base) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        return Ok(kind | nv_rs_core::gpu::raw_compr::RAW_COMPTAGLINE);
+    }
+    Ok(kind)
+}
+
 impl Backend for KernelUvmBackend {
     fn table<T: 'static>(
         &mut self,
@@ -6294,6 +6327,7 @@ impl Backend for KernelUvmBackend {
     fn external_layout_supported(
         &self,
         gpu_va_space: u64,
+        base: u64,
         memory: &RmUserObject,
         length: u64,
         offset: u64,
@@ -6306,17 +6340,14 @@ impl Backend for KernelUvmBackend {
             backing.device_read_only,
             backing.gpu_cacheable,
         )?;
-        if backing.is_video
-            && let Some(tree) = find_tree(gpu_va_space)
-            && tree.v3
-        {
-            return match tree.external_leaf_kind(&backing, attributes.format_type) {
-                Ok(_) => Ok(true),
-                Err(status::NOT_SUPPORTED) => Ok(false),
-                Err(st) => Err(st),
-            };
+        let Some(tree) = find_tree(gpu_va_space) else {
+            return Ok(true);
+        };
+        match tree.external_leaf_kind(&backing, base, attributes) {
+            Ok(_) => Ok(true),
+            Err(status::NOT_SUPPORTED) => Ok(false),
+            Err(st) => Err(st),
         }
-        Ok(true)
     }
 
     fn map_external(
@@ -6354,7 +6385,7 @@ impl Backend for KernelUvmBackend {
             Ok(attrs) => attrs,
             Err(st) => return Ok(st),
         };
-        let kind = match tree.external_leaf_kind(&backing, attributes.format_type) {
+        let kind = match tree.external_leaf_kind(&backing, base, attributes) {
             Ok(kind) => kind,
             Err(st) => return Ok(st),
         };
@@ -11340,6 +11371,49 @@ fn retire_page_trees(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_kind_checks_plc_and_refuses_a_raw_compressed_peer() {
+        use nv_rs_core::gpu::raw_compr::RAW_COMPTAGLINE;
+        let attrs = |compression_type: u32| MappingAttributes {
+            gpu_uuid: [0; 16],
+            mapping_type: 1,
+            caching_type: 1,
+            format_type: 0,
+            element_bits: 0,
+            compression_type,
+        };
+        // GPUs 7 and 8 are no GA10x GPU here: the recorded kind as it is
+        let compressible = rmapi_node::ExternalMemory::test_video(7, 0x08);
+        let plain = rmapi_node::ExternalMemory::test_video(7, 0x06);
+        assert_eq!(external_kind(&compressible, 7, 0x20_0000, &attrs(1)), Ok(0x09));
+        assert_eq!(external_kind(&compressible, 7, 0x20_0000, &attrs(0)), Ok(0x08));
+        assert_eq!(external_kind(&plain, 7, 0x20_0000, &attrs(1)), Err(status::INVALID_ARGUMENT));
+        assert_eq!(external_kind(&plain, 7, 0x20_0000, &attrs(0)), Ok(0x06));
+        assert_eq!(external_kind(&compressible, 8, 0x20_0000, &attrs(1)), Ok(0x09));
+        // a peer gets the same EnabledNoPlc check: stock's nvGpuOpsGetPteKind refuses an uncompressed kind
+        assert_eq!(external_kind(&plain, 8, 0x20_0000, &attrs(1)), Err(status::INVALID_ARGUMENT));
+        assert_eq!(external_kind(&plain, 8, 0x20_0000, &attrs(0)), Ok(0x06));
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                g.raw_compr.usable = true;
+                g.raw_compr.page_size = 0x1_0000;
+                let raw = rmapi_node::ExternalMemory::test_video(1, 0x08);
+                assert_eq!(external_kind(&raw, 1, 0x20_0000, &attrs(0)), Ok(0x08 | RAW_COMPTAGLINE));
+                assert_eq!(external_kind(&raw, 1, 0x20_0000, &attrs(1)), Ok(0x09 | RAW_COMPTAGLINE));
+                // The peer cannot access the owner’s raw compression state.
+                assert_eq!(external_kind(&raw, 2, 0x20_0000, &attrs(0)), Err(status::NOT_SUPPORTED));
+                // not on a 64 KiB compression page
+                assert_eq!(external_kind(&raw, 1, 0x20_1000, &attrs(0)), Err(status::INVALID_ARGUMENT));
+                let raw_plain = rmapi_node::ExternalMemory::test_video(1, 0x06);
+                assert_eq!(external_kind(&raw_plain, 1, 0x20_1000, &attrs(0)), Ok(0x06));
+                assert_eq!(external_kind(&raw_plain, 2, 0x20_0000, &attrs(0)), Ok(u64::from(raw_plain.pte_kind_on(2))));
+                assert_eq!(external_kind(&raw_plain, 2, 0x20_0000, &attrs(1)), Err(status::INVALID_ARGUMENT));
+                g.raw_compr.usable = false;
+            });
+        });
+    }
 
     /// HMM end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`) and
     /// whether a driver profile is active, [`environment`] is the stock mapping limited to the implemented steps: since
@@ -17707,15 +17781,15 @@ mod tests {
             (5, GPU, 0x11, status::OK),
         ] {
             let mem = pin(handle, gpu, pte_kind);
-            assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &attrs), Ok(expected));
+            assert_eq!(backend.external_alloc_access(token, BASE, &mem, PAGE_4K, 0, &attrs), Ok(expected));
             if expected == status::NOT_SUPPORTED {
                 assert_eq!(backend.map_external(token, &mem, BASE, PAGE_4K, 0, &attrs), Ok(expected));
-                assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &block), Ok(status::OK));
+                assert_eq!(backend.external_alloc_access(token, BASE, &mem, PAGE_4K, 0, &block), Ok(status::OK));
                 let mut v2 = tree_with_root(GPU);
                 v2.token = token + 1;
                 v2.ga10x_leaf = true;
                 page_trees.push(v2);
-                assert_eq!(backend.external_alloc_access(token + 1, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
+                assert_eq!(backend.external_alloc_access(token + 1, BASE, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
             }
             assert_eq!(read_pte(find_tree(token).unwrap(), BASE), old);
         }
@@ -17729,14 +17803,14 @@ mod tests {
                     for kind in (1..=5).chain(0xa..=0xe) {
                         let mem = pin(0x100 + u32::from(kind), PEER, kind);
                         let denied = Ok(status::NOT_SUPPORTED);
-                        assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &attrs), denied);
+                        assert_eq!(backend.external_alloc_access(token, BASE, &mem, PAGE_4K, 0, &attrs), denied);
                         assert_eq!(backend.map_external(token, &mem, BASE, PAGE_4K, 0, &attrs), denied);
                         assert_eq!(read_pte(find_tree(token).unwrap(), BASE), old);
-                        assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &block), Ok(status::OK));
+                        assert_eq!(backend.external_alloc_access(token, BASE, &mem, PAGE_4K, 0, &block), Ok(status::OK));
                     }
                     for (handle, owner, kind) in [(6, GPU, 1), (7, PEER, 6), (8, PEER, 8), (9, PEER, 9)] {
                         let mem = pin(handle, owner, kind);
-                        assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
+                        assert_eq!(backend.external_alloc_access(token, BASE, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
                     }
                 });
             });

@@ -318,6 +318,7 @@ impl Backend for Mock {
     fn external_layout_supported(
         &self,
         token: u64,
+        _base: u64,
         _memory: &RmUserObject,
         _length: u64,
         _offset: u64,
@@ -334,6 +335,7 @@ impl Backend for Mock {
         {
             return Err(status::INVALID_ACCESS_TYPE);
         }
+        crate::uvm::mmu_v2::external_compression_kind(0x06, attributes.compression_type)?;
         Ok(self.unsupported_layout != Some(token) || attributes.format_type != 0)
     }
     fn map_external(
@@ -1058,7 +1060,17 @@ fn ready() -> (TestFile, Mock) {
 
 /// [`ready`] at any capacity.
 fn ready_in<const R: usize, const C: usize>() -> (File<R, C>, Mock) {
-    let (mut file, mut mock) = (File::open(), Mock::default());
+    ready_with_arch(0)
+}
+
+fn ready_with_arch<const R: usize, const C: usize>(arch: u32) -> (File<R, C>, Mock) {
+    let (mut file, mut mock) = (
+        File::open(),
+        Mock {
+            arch,
+            ..Mock::default()
+        },
+    );
     assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
     assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
     assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
@@ -9623,6 +9635,32 @@ fn external_replace_on_a_gpu_va_space_that_is_not_ready_keeps_all_old_maps() {
     mock.not_ready = None;
     assert_eq!(map(&mut file, &mut mock, base, len, &gpus, 2), 0);
     assert_eq!(checked_maps(&file), old);
+}
+
+#[test]
+fn rejected_no_plc_replacement_preserves_the_original_mapping() {
+    let (mut file, mut mock): (TestFile, Mock) = ready_with_arch(0x170);
+    let base = 0x2_0000_0000;
+    let len = 0x20_0000;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            len
+        ),
+        0
+    );
+    let plain = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, len, &plain, 1), 0);
+    let old = checked_maps(&file);
+    mock.taken();
+    let no_plc = [attributes(&UUID_A, [0, 0, 0, 0, 1])];
+    assert_eq!(map(&mut file, &mut mock, base, len, &no_plc, 1), ARGUMENT);
+    assert_eq!(checked_maps(&file), old);
+    assert_eq!(mock.mapped(0x101), vec![(base, base + len)]);
+    assert!(!mock.taken().iter().any(|m| m.starts_with("unmap_external")));
 }
 
 /// Multi-GPU external replacement must prepare required splits and small tables across ALL

@@ -674,7 +674,7 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
             // while VAS retirement was pending. Wake settlement once more.
             g.scrub.needs_release = true;
         }
-        return g.mem.zero(phys, bytes);
+        return cpu_zero(g, phys, bytes);
     }
 
     let mut cur = phys;
@@ -682,15 +682,15 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
     while rem > 0 {
         let seq = g.scrub.last_submit.wrapping_add(1).max(1);
         let Some((dwords, covered)) = encode_scrub_push(g, cur, rem, seq) else {
-            return g.mem.zero(cur, rem);
+            return cpu_zero(g, cur, rem);
         };
         if dwords == 0 || covered == 0 {
-            return g.mem.zero(cur, rem);
+            return cpu_zero(g, cur, rem);
         }
         if let Err(e) = drain_for(g, 1, GPFIFO_ROOM) {
             let _ = retire(g);
             return if !g.scrub.client_live {
-                g.mem.zero(cur, rem)
+                cpu_zero(g, cur, rem)
             } else {
                 Err(e)
             };
@@ -706,7 +706,7 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
             );
             let _ = retire(g);
             return if !g.scrub.client_live {
-                g.mem.zero(cur, rem)
+                cpu_zero(g, cur, rem)
             } else {
                 Err(ETIMEDOUT)
             };
@@ -1117,6 +1117,15 @@ pub(crate) fn submit_noted(
     true
 }
 
+/// Zeroes `[phys, phys + bytes)` with CPU writes (`Ga10xMem::zero`, BAR1 or PRAMIN). Raw-mode compression then stops
+/// keeping the compressible kind on this GPU (`ga10x_raw_compr`, stock divergence SD-109): stock only ever scrubs with
+/// the copy engine's physical memset, and nothing shows that a CPU write through the PITCH BAR1 window leaves a frame
+/// that reads zero through a compressible kind.
+fn cpu_zero(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i32> {
+    g.raw_compr.cpu_zeroed = true;
+    g.mem.zero(phys, bytes)
+}
+
 /// CPU-zero `[phys, phys + bytes)`. Does not start or use the copy engine: a timed-out
 /// CE is the reason this path exists, and waiting on it again is how one timeout used
 /// to stick for the rest of the boot.
@@ -1125,7 +1134,7 @@ pub(crate) fn sync_zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<
     if bytes == 0 {
         return Ok(());
     }
-    g.mem.zero(phys, bytes)
+    cpu_zero(g, phys, bytes)
 }
 
 /// After a clean stop, build a new scrub channel. False when the old client is still

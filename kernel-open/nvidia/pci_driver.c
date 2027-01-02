@@ -75,6 +75,7 @@ extern int nv_rs_ga10x_sleep_save(u32 gpu_id, bool hibernate);
 extern int nv_rs_ga10x_sleep_restore(u32 gpu_id, bool powered);
 extern void nv_rs_ga10x_sleep_discard(u32 gpu_id);
 extern bool nv_rs_ga10x_asleep(u32 gpu_id);
+extern bool nv_rs_ga10x_raw_compr_live(u32 gpu_id);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
@@ -1123,6 +1124,26 @@ static bool nv_rs_pm_can_save(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
            nv_rs_pm_session_alive(pdev, owner) && nv_rs_ga10x_sleep_supported(nv_rs_pdev_gpu_id(pdev));
 }
 
+/* Whether this suspend leaves the GPU running (s2idle_keep_gpu): suspend-to-idle does not cut its power, and a
+ * teardown would end the programs that use it. */
+static bool nv_rs_pm_stays_on(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    int keep = READ_ONCE(s2idle_keep_gpu);
+
+    return keep && nv_rs_pm_target() == PM_SUSPEND_TO_IDLE && nv_rs_pm_running(pdev, owner) &&
+           (keep == 2 ||
+            (power_supply_is_system_supplied() > 0 && /* a desktop has no AC adapter device and counts as supplied */
+             nv_rs_uvm_gpu_in_use(nv_rs_pdev_gpu_id(pdev)))) &&
+           nv_rs_pm_session_alive(pdev, owner);
+}
+
+/* Neither save nor teardown preserves raw-mode compression state (stock divergence SD-109). */
+static int nv_rs_pm_raw_compr_busy(struct device *dev)
+{
+    dev_warn(dev, "system sleep refused: raw-mode compressible surfaces are live\n");
+    return -EBUSY;
+}
+
 #if defined(CONFIG_PM_SLEEP) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
 static int nv_rs_pmops_prepare(struct device *dev)
 {
@@ -1134,6 +1155,11 @@ static int nv_rs_pmops_prepare(struct device *dev)
     nv_rs_pm_gate_timeouts = nv_rs_gate_timeouts();
     if (!owner)
         return 1;
+    /* Only s2idle_keep_gpu=2 keeps the GPU on whatever the power source is. With 1, AC power lost before .suspend would
+     * refuse the sleep there, when another GPU may have ended its programs already. */
+    if (nv_rs_ga10x_raw_compr_live(nv_rs_pdev_gpu_id(pdev)) &&
+        !(READ_ONCE(s2idle_keep_gpu) == 2 && nv_rs_pm_stays_on(pdev, owner)))
+        return nv_rs_pm_raw_compr_busy(dev);
     /* No device is suspended yet: a sleep that is refused here costs nothing. */
     if (READ_ONCE(s2idle_keep_gpu) == 2 && nv_rs_pm_target() > PM_SUSPEND_TO_IDLE && nv_rs_pm_running(pdev, owner) &&
         nv_rs_pm_session_alive(pdev, owner)) {
@@ -1169,19 +1195,6 @@ static int nv_rs_pmops_prepare(struct device *dev)
     return 1;
 }
 #endif
-
-/* Whether this suspend leaves the GPU running (s2idle_keep_gpu): suspend-to-idle does not cut its power, and a
- * teardown would end the programs that use it. */
-static bool nv_rs_pm_stays_on(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
-{
-    int keep = READ_ONCE(s2idle_keep_gpu);
-
-    return keep && nv_rs_pm_target() == PM_SUSPEND_TO_IDLE && nv_rs_pm_running(pdev, owner) &&
-           (keep == 2 ||
-            (power_supply_is_system_supplied() > 0 && /* a desktop has no AC adapter device and counts as supplied */
-             nv_rs_uvm_gpu_in_use(nv_rs_pdev_gpu_id(pdev)))) &&
-           nv_rs_pm_session_alive(pdev, owner);
-}
 
 /* Saves the video memory and the GSP-RM state of a GPU (sleep_save_vram). When this fails the GPU is torn down as in
  * every other suspend. */
@@ -1575,6 +1588,12 @@ static int nv_rs_pm_system_suspend(struct device *dev, u32 action)
         dev_info(dev, "programs use the GPU: it stays powered during suspend-to-idle\n");
         nv_rs_ga10x_sleep_perf_boosts(nv_rs_pdev_gpu_id(pdev), true);
         return 0;
+    }
+    /* Raw-mode compressible surfaces (ga10x_raw_compr, stock divergence SD-109): neither the save nor the teardown
+     * keeps their compression state, so the sleep is refused whichever path it would take. */
+    if (owner && nv_rs_ga10x_raw_compr_live(nv_rs_pdev_gpu_id(pdev))) {
+        nv_rs_gate_open(dev);
+        return nv_rs_pm_raw_compr_busy(dev);
     }
     if (owner && nv_rs_pm_saved(pdev, owner, action == NV_RS_PM_ACTION_HIBERNATE)) {
         error = nv_rs_pm_enter_d3hot(pdev, false);
