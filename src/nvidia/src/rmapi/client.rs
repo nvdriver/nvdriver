@@ -1063,11 +1063,13 @@ pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x214 `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS` (384 bytes): `gpuIds[32]`, `excludedGpuIds[32]`
-/// and a third array at 0x100 that is written only for the listed GPUs.
+/// and a third array at 0x100 that is written only for the listed GPUs. The R470 block is
+/// 256 bytes: the first two arrays only, so the third is not written.
 pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
-    if params.len() < 384 {
+    if !super::r470_compat::is_probed_ids_len(params.len()) {
         return status::INVALID_PARAM_STRUCT;
     }
+    let has_listed_extra = params.len() >= 384;
     let (mut listed, mut excluded) = (0, 0);
     for index in 0..MAX_GPUS {
         let Some(gpu) = system.probed(index) else {
@@ -1078,7 +1080,9 @@ pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
             excluded += 1;
         } else {
             put(params, 4 * listed, gpu.gpu_id);
-            put(params, 0x100 + 4 * listed, gpu.extra);
+            if has_listed_extra {
+                put(params, 0x100 + 4 * listed, gpu.extra);
+            }
             listed += 1;
         }
     }
@@ -2310,6 +2314,15 @@ pub(crate) mod tests {
         let mut links = [0xa5u8; 1152];
         assert_eq!(video_links(&two, &mut links), status::NOT_SUPPORTED);
         assert!(links.iter().all(|byte| *byte == 0xa5));
+    }
+
+    #[test]
+    fn r470_256_byte_probed_ids_writes_only_the_two_arrays() {
+        let mut block = [0xa5u8; 256];
+        assert_eq!(probed_ids(&ONE, &mut block), status::OK);
+        assert_eq!(get(&block, 0), 0xb300);
+        assert_eq!(get(&block, 4), INVALID_ID);
+        assert_eq!(get(&block, 0x80), INVALID_ID);
     }
 
     #[test]

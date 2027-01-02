@@ -43633,6 +43633,22 @@ fn passthru_virtualization_mode_matches_580_rm() {
     assert_eq!(word(&params, 0), 1); // NV0080_CTRL_GPU_VIRTUALIZATION_MODE_PASSTHROUGH
     assert_eq!(params[4], 0); // isGridBuild = false
     assert_eq!(&params[5..8], &[0xff, 0xff, 0xff]);
+
+    // R470 sends the 4-byte block with no isGridBuild byte: the mode word is written and nothing past it.
+    let mut short = [0xffu8; 4];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [cl, dev],
+            CMD_VIRTUALIZATION_MODE,
+            &mut short,
+            &mut [],
+        ),
+        0
+    );
+    assert_eq!(word(&short, 0), 1);
 }
 
 #[test]
