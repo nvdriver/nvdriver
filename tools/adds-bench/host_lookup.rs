@@ -25,6 +25,17 @@ fn scan(slots: &Slots, surfaces: &[u32], key: Key, value: u64, out: &mut Vec<usi
         }
     }
 }
+/// The cheaper fixed scan: reject on the key before looking the surface up.
+fn key_scan(slots: &Slots, surfaces: &[u32], key: Key, value: u64, out: &mut Vec<usize>) {
+    out.clear();
+    for (i, slot) in slots.iter().enumerate() {
+        if let Some(w) = slot {
+            if w.key == key && surfaces.contains(&w.key.0) && value >= w.threshold {
+                out.push(i);
+            }
+        }
+    }
+}
 fn surface_scan(
     slots: &Slots,
     surfaces: &BTreeMap<u32, ()>,
@@ -94,12 +105,19 @@ impl Index {
         }
     }
 }
-fn fixture(n: usize, density: usize, surface_count: usize) -> (Slots, Vec<u32>, Key) {
+/// `n` live waiters, one in every `stride` slab slots; the slots between are holes.
+fn fixture(
+    n: usize,
+    density: usize,
+    surface_count: usize,
+    stride: usize,
+) -> (Slots, Vec<u32>, Key) {
     let key = Key(1, 0, 0);
     let surfaces = (1..=surface_count as u32).collect();
-    let slots = (0..n)
-        .map(|i| {
-            Some(Waiter {
+    let slots = (0..n * stride)
+        .map(|slot| {
+            let i = slot / stride;
+            (slot % stride == 0).then_some(Waiter {
                 key: if i < density {
                     key
                 } else {
@@ -124,34 +142,38 @@ fn timed(mut f: impl FnMut(), count: usize) -> u128 {
 }
 fn main() {
     println!(
-        "waiters,surfaces,density,rep,operations,scan_ns,surface_index_ns,target_index_ns,churn_ns,build_ns"
+        "waiters,slots,surfaces,density,rep,operations,scan_ns,key_scan_ns,surface_index_ns,target_index_ns,churn_ns,build_ns"
     );
     for n in [1usize, 8, 64, 512] {
-        for surface_count in [1, n]
+        for surface_count in [1, n.min(8), n]
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>()
         {
-            for density in [0, 1, n]
+            for (stride, density) in [1, 4]
                 .into_iter()
+                .flat_map(|s| [(s, 0), (s, 1), (s, n)])
                 .collect::<std::collections::BTreeSet<_>>()
             {
-                let (slots, surfaces, key) = fixture(n, density, surface_count);
+                let (slots, surfaces, key) = fixture(n, density, surface_count, stride);
                 let surface_map = surfaces.iter().map(|&s| (s, ())).collect();
                 let mut index = Index::from_slots(&slots);
                 let mut a = Vec::with_capacity(n);
                 let mut b = Vec::with_capacity(n);
                 let mut c = Vec::with_capacity(n);
+                let mut d = Vec::with_capacity(n);
                 for value in [0, 2, 1, 0] {
                     scan(&slots, &surfaces, key, value, &mut a);
                     surface_scan(&slots, &surface_map, key, value, &mut b);
                     index.candidates(&slots, &surface_map, key, value, &mut c);
+                    key_scan(&slots, &surfaces, key, value, &mut d);
+                    assert_eq!(a, d);
                     assert_eq!(a, b);
                     assert_eq!(a, c);
                 }
                 let count = (100_000 / n).max(100);
                 for rep in 0..9 {
-                    let mut elapsed = [0; 3];
-                    for mode in [rep % 3, (rep + 1) % 3, (rep + 2) % 3] {
+                    let mut elapsed = [0; 4];
+                    for mode in (0..4).map(|m| (rep + m) % 4) {
                         elapsed[mode] = match mode {
                             0 => timed(
                                 || {
@@ -179,6 +201,19 @@ fn main() {
                                 },
                                 count,
                             ),
+                            2 => timed(
+                                || {
+                                    key_scan(
+                                        black_box(&slots),
+                                        black_box(&surfaces),
+                                        black_box(key),
+                                        black_box(2),
+                                        &mut d,
+                                    );
+                                    black_box(&d);
+                                },
+                                count,
+                            ),
                             _ => timed(
                                 || {
                                     index.candidates(
@@ -194,11 +229,12 @@ fn main() {
                             ),
                         };
                     }
-                    let w = slots[n - 1].unwrap();
+                    let last = (n - 1) * stride;
+                    let w = slots[last].unwrap();
                     let churn = timed(
                         || {
-                            index.remove(w.key, n - 1);
-                            index.insert(w.key, n - 1);
+                            index.remove(w.key, last);
+                            index.insert(w.key, last);
                             black_box(&index);
                         },
                         count,
@@ -210,8 +246,12 @@ fn main() {
                         1,
                     );
                     println!(
-                        "{n},{surface_count},{density},{rep},{count},{},{},{},{churn},{build}",
-                        elapsed[0], elapsed[1], elapsed[2]
+                        "{n},{},{surface_count},{density},{rep},{count},{},{},{},{},{churn},{build}",
+                        slots.len(),
+                        elapsed[0],
+                        elapsed[2],
+                        elapsed[1],
+                        elapsed[3]
                     );
                 }
             }
@@ -225,7 +265,7 @@ mod tests {
     fn sparse_dense_and_nonmonotonic_values() {
         for n in [1, 8, 64, 512] {
             for density in [0, 1, n] {
-                let (slots, surfaces, key) = fixture(n, density, n);
+                let (slots, surfaces, key) = fixture(n, density, n, 1);
                 let map = surfaces.iter().map(|&s| (s, ())).collect();
                 let index = Index::from_slots(&slots);
                 let (mut a, mut b, mut c) = (vec![], vec![], vec![]);
@@ -241,7 +281,7 @@ mod tests {
     }
     #[test]
     fn cancellation_reuse_teardown_and_order() {
-        let (mut slots, surfaces, key) = fixture(8, 8, 8);
+        let (mut slots, surfaces, key) = fixture(8, 8, 8, 1);
         let mut map: BTreeMap<_, _> = surfaces.iter().map(|&s| (s, ())).collect();
         let mut index = Index::from_slots(&slots);
         index.remove(key, 2);
@@ -263,7 +303,7 @@ mod tests {
     }
     #[test]
     fn no_implicit_readiness_or_other_gpu_match() {
-        let (slots, surfaces, key) = fixture(8, 8, 8);
+        let (slots, surfaces, key) = fixture(8, 8, 8, 1);
         let map = surfaces.iter().map(|&s| (s, ())).collect();
         let index = Index::from_slots(&slots);
         let mut out = vec![];
@@ -271,5 +311,19 @@ mod tests {
         assert!(out.is_empty());
         index.candidates(&slots, &map, key, 0, &mut out);
         assert_eq!(out, vec![0, 3, 6]);
+    }
+    #[test]
+    fn slab_holes_and_shared_surfaces_keep_slot_order() {
+        let (slots, surfaces, key) = fixture(64, 3, 8, 4);
+        assert_eq!(slots.len(), 256);
+        assert_eq!(slots.iter().flatten().count(), 64);
+        let map = surfaces.iter().map(|&s| (s, ())).collect();
+        let (mut a, mut b) = (vec![], vec![]);
+        scan(&slots, &surfaces, key, 2, &mut a);
+        key_scan(&slots, &surfaces, key, 2, &mut b);
+        assert_eq!(a, b);
+        Index::from_slots(&slots).candidates(&slots, &map, key, 2, &mut b);
+        assert_eq!(a, vec![0, 4, 8]);
+        assert_eq!(a, b);
     }
 }
