@@ -5205,7 +5205,7 @@ impl Ga10xGpu {
     ///   logged, nothing kept (stock divergence SD-300).
     /// - `status`: [`Self::nvlink_discover`], which keeps what it finds for `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS`
     ///   (stock divergence SD-301).
-    /// - `stateload`: `status`, then stock's StatePreInit and StateLoad ([`Self::nvlink_state_load`]; SD-303).
+    /// - `stateload`: `status`, then stock's StatePreInit and StateLoad ([`Self::nvlink_state_load`]; SD-3008).
     /// - `train`: `stateload`, then the core library's discovery on the library StateLoad registered the GPU in
     ///   ([`Self::nvlink_core_discovery`]; SD-302).
     /// Each step runs only while [`Self::nvlink_boot_budget_spent`] says no.
@@ -5314,10 +5314,10 @@ impl Ga10xGpu {
     /// `PROGRAM_BUFFERREADY`) on GSP-RM's internal client, registering it in an NVLink core library of its own at
     /// stock's points; every answer is logged. [`Self::nvlink`] then holds StateLoad's masks. A failure that ends
     /// StateLoad (not the bridge-filter SYNC, `ARE_LINKS_TRAINED` or `0x20800aae`, whose RM errors stock ignores), or
-    /// one that keeps it from starting, leaves NVLink absent and the boot goes on (stock divergence SD-303: stock fails
+    /// one that keeps it from starting, leaves NVLink absent and the boot goes on (stock divergence SD-3008: stock fails
     /// the GPU's load); the first transport error ends it. The library, when StateLoad completed.
     fn nvlink_state_load(&mut self) -> Option<Heap<nvlink_core::CoreLib>> {
-        // NVLink stays absent unless StateLoad completes, also when it cannot start (SD-303).
+        // NVLink stays absent unless StateLoad completes, also when it cannot start (SD-3008).
         let mut state = core::mem::replace(&mut self.nvlink, nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT);
         let Some(layout) = nvlink_stateload::for_firmware(self.gmc()) else {
             ga10x_gsp::note(self.pci, b"nvlink stateload: no verified layout for this GSP-RM; nothing sent\0", 0, 0, 0, 0);

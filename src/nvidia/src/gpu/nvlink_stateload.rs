@@ -64,7 +64,7 @@
 //! `ARE_LINKS_TRAINED` and the fabric-address query are not checked. The SYNC answer is copied whatever the status
 //! (KN A :1588-1604).
 //!
-//! What this does not do as stock does: stock divergence SD-303 (a failed StateLoad leaves NVLink absent instead of
+//! What this does not do as stock does: stock divergence SD-3008 (a failed StateLoad leaves NVLink absent instead of
 //! failing the GPU's load; `platformLineRate`; the CPU-only steps; the external-fabric property per GPU).
 //!
 //! Unload: stock's StateUnload and StatePostUnload send GSP-RM no NVLink control on such a GPU (KS A :834-995:
@@ -361,7 +361,7 @@ pub fn decode_init_disabled(layout: Layout, buf: &[u8]) -> Option<u32> {
 }
 
 /// `PROGRAM_LINK_SPEED` (`0x20800a8f`) with `bPlatformLinerateDefined` 0 and `platformLineRate` 0 (stock divergence
-/// SD-303: stock passes its uninitialised local, `kernel_nvlink_gv100.c` A :432, :441).
+/// SD-3008: stock passes its uninitialised local, `kernel_nvlink_gv100.c` A :432, :441).
 pub fn encode_link_speed(out: &mut [u8]) -> Option<usize> {
     le::idx::zero(out.get_mut(..LINK_SPEED_BYTES)?);
     Some(LINK_SPEED_BYTES)
@@ -542,7 +542,7 @@ fn and_not(a: LinkMask, b: LinkMask) -> LinkMask {
 /// (`knvlinkIsPresent`, [`ctrl::discover`]) kept, `lib` the NVLink core library the GPU is registered in (with RM GPU ID
 /// `gpu_id`), `scratch` at least [`scratch_bytes`]. On success `state` holds StateLoad's masks (discovered, enabled,
 /// bridge-sensable, bridged) and `lib` the device and its enabled links with GSP-RM's `initializedLinks`; on failure
-/// NVLink is absent (`state` is [`KernelNvlinkLite::ABSENT`]; stock divergence SD-303). The first transport error ends
+/// NVLink is absent (`state` is [`KernelNvlinkLite::ABSENT`]; stock divergence SD-3008). The first transport error ends
 /// it. Every answer is logged.
 pub fn run<T: ProbeTransport, L: ProbeLog>(
     layout: Layout,
@@ -565,7 +565,7 @@ pub fn run<T: ProbeTransport, L: ProbeLog>(
         && steps(layout, state, lib, gpu_id, &mut c, scratch).is_ok();
     c.r.completed = ok;
     if !ok {
-        // `_knvlinkPurgeState`, and the GPU's load fails (stock divergence SD-303: NVLink absent instead)
+        // `_knvlinkPurgeState`, and the GPU's load fails (stock divergence SD-3008: NVLink absent instead)
         *state = KernelNvlinkLite::ABSENT;
     }
     c.log.note(
@@ -612,7 +612,7 @@ fn steps<T: ProbeTransport, L: ProbeLog>(
     c.must_sync(layout, &m, scratch)?;
     // 2. `_knvlinkFilterDiscoveredLinks` (KS A :76-104): VBIOS-disabled links; the regkey mask is zero
     m.discovered = and_not(m.discovered, get_mask(layout, c.r.sync.vbios_disabled, 64));
-    // `_knvlinkFilterIoctrls` and `knvlinkSetPowerFeatures` change no control's input (stock divergence SD-303)
+    // `_knvlinkFilterIoctrls` and `knvlinkSetPowerFeatures` change no control's input (stock divergence SD-3008)
 
     // 3. `knvlinkCoreAddDevice` (KS A :415)
     let id = DeviceId::from_gpu_id(gpu_id, state.ip_ver_nvlink, state.pci_device_id);

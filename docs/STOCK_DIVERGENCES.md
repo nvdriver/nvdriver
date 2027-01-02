@@ -3060,7 +3060,7 @@ Existing entries keep their original numbers.
   go to GSP-RM as before, which answers every mask zero.
 - **Why:** NVML and `nvidia-smi nvlink` read CAPS bit SUPPORTED and STATUS; GSP-RM's zero answers make them report "Device
   does not have or support Nvlink" where stock reports four inactive links. The SYNC control writes GSP-RM state and
-  belongs to StateLoad, which `stateload` and `train` send after this discovery (SD-303); with them CAPS and STATUS
+  belongs to StateLoad, which `stateload` and `train` send after this discovery (SD-3008); with them CAPS and STATUS
   are answered from StateLoad's masks instead.
 - **Stock's likely reason:** the SYNC carries the VBIOS and hypervisor link disables to the CPU side; the core-library
   discovery is what finds a bridge's far end.
@@ -3087,7 +3087,7 @@ Existing entries keep their original numbers.
   (KCB :583-662). `knvlinkCoreSetRxSublinkModeCallback` alone sends its block without clearing it first (:989-1029).
 - **nvdriver:** `nvlink_core.rs` ports the core library's NVLink 3.x path (OFF to SWCFG, SID/token discovery, the
   ALT training to ACTIVE, `knvlinkTrainP2pLinksToActive`) and is exercised offline against a simulated bridge. With
-  `ga10x_nvlink=train` the boot runs StateLoad first (SD-303), which registers the GPU alone in a library of its own
+  `ga10x_nvlink=train` the boot runs StateLoad first (SD-3008), which registers the GPU alone in a library of its own
   at stock's points; when StateLoad completes, discovery runs once for that GPU and the library is dropped (nothing
   kept, no second GPU, no connection RPCs, no training). The token is a per-library counter; `POST_INITOPTIMIZE` is sent at most 11 times (10
   s of polls); the `SET_RX_SUBLINK_MODE` block is zeroed like every other one.
@@ -3100,7 +3100,7 @@ Existing entries keep their original numbers.
   (`nvlink_core_discovery`).
 - **Status:** open (opt-in, default off). Not run on hardware.
 
-### SD-303: `ga10x_nvlink=stateload` sends KernelNvlink's StateLoad after the boot, and a failure leaves NVLink absent
+### SD-3008: `ga10x_nvlink=stateload` sends KernelNvlink's StateLoad after the boot, and a failure leaves NVLink absent
 
 - **Stock:** KernelNvlink is an engine of CPU-RM's GPU state machine. Its StatePreInit copies the device info again
   (`GET_NVLINK_DEVICE_INFO` `0x20800a87`, `kernel_nvlinkstate.c` 580.178.04 :289-333) and its StateLoad (:347-706;
@@ -3135,7 +3135,7 @@ Existing entries keep their original numbers.
 - **Suspect it when:** with `stateload` or `train`, GSP-RM refuses one of the controls (`nvlink stateload: control
   failed`), an Xid or GSP-RM error follows `ENABLE_LINKS` or `PROGRAM_BUFFERREADY`, the link speed GSP-RM answers is
   0, SYNC asks for training or safe mode at load, or the next stock load on the same GPU behaves differently.
-- **Code:** `src/nvidia/src/gpu/nvlink_stateload.rs` (comments `stock divergence SD-303`), `src/nvidia/kernel/ga10x.rs`
+- **Code:** `src/nvidia/src/gpu/nvlink_stateload.rs` (comments `stock divergence SD-3008`), `src/nvidia/kernel/ga10x.rs`
   (`nvlink_state_load`, `NvlinkGsp`).
 - **Status:** open (opt-in, default off). Not run on hardware.
 
