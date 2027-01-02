@@ -2210,9 +2210,11 @@ Existing entries keep their original numbers.
 - **nvdriver:** on GV100 and GP100 only a fault that no live range covers is confirmed. A packet that the GPU marked
   fatal, and a page that has a range but cannot be mapped, are cancelled without confirmation. If the same batch holds a
   fault to confirm, their cancel waits for that fetch, because the cancel is global. After the replay the pass polls
-  GET and PUT at most `REFAULT_PUT_READS` times, then the fetch reads PUT once more. If nothing came, or if the flush met
-  an unfinished packet, the pass cancels no unconfirmed fault itself; but a fatal fault in the same batch still owes its
-  global cancel, which goes out and ends the unconfirmed access too, and that access is left without a queued identity.
+  GET and PUT at most `REFAULT_PUT_READS` times, then the fetch reads PUT once more. If nothing came, if the flush met
+  an unfinished packet, or if a register access of the flush failed, the pass cancels no unconfirmed fault itself; but a
+  fatal fault in the same batch, or a global cancel kept from an earlier pass whose replay or cancel timed out, still
+  owes its global cancel, which goes out and ends the unconfirmed access too, and that access is left without a queued
+  identity. An access that faults again within the wait is confirmed and queued before that cancel.
   A confirmed range-less identity read while the ring still holds unread packets is held in a carry that takes no
   recovery-queue slot. Before each replay and before any global cancel the carry is checked against the mappings: an
   identity whose page now maps (through a path outside the ring) is released and the replay goes to all PDBs, and the

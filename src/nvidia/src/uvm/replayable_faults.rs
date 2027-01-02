@@ -1139,12 +1139,15 @@ impl ReplayableFaultRing {
         // set is emptied by issuing the replay its identities owe, and the read goes on, so the cancel does not go out
         // while a range-less refault is still unread (CodeRabbit comment 5119399074). A replay that fails returns the
         // error with the released identities kept for the retry.
+        // A cursor read that fails returns its error too: the ring may still hold unread refaults, so the caller keeps
+        // the cancel owed for the retry instead of issuing it now (randomchaos7800-hub, PR comment 8291979215).
         while usize::from(self.carried_len) < MAX_QUEUED_CANCELLED_FAULTS
             && !scratch.is_empty()
             && raw < self.max_entries
         {
             if usize::from(self.released_len) >= MAX_QUEUED_CANCELLED_FAULTS {
-                if !self.read_cursors(io).is_ok_and(|(get, put)| get != put) {
+                let (get, put) = self.read_cursors(io)?;
+                if get == put {
                     break;
                 }
                 self.pending_replay_start = true;
@@ -1152,7 +1155,8 @@ impl ReplayableFaultRing {
                 self.issue_pending_replay(io)?;
             }
             // The ring holds a packet no fetch has read only while GET != PUT.
-            if !self.read_cursors(io).is_ok_and(|(get, put)| get != put) {
+            let (get, put) = self.read_cursors(io)?;
+            if get == put {
                 break;
             }
             let cap = scratch
@@ -3617,6 +3621,126 @@ mod tests {
             ),
             (A_INST, A_VA)
         );
+    }
+
+    /// The sequence of CodeRabbit comment 5118333709's last reply: the released set is full and
+    /// the 17th mapped refault is unread when the drain's replay times out. The drain returns the
+    /// error with the 16 identities kept and the refault left in the ring, and the caller keeps
+    /// the cancel owed. The refault's range closes. The retry fetches it, confirms it (the replay
+    /// brings the waiting access back) and queues its identity before the retained global cancel.
+    #[test]
+    fn a_replay_timeout_in_the_unread_drain_keeps_the_seventeenth_refault_for_recovery() {
+        const A_INST: u64 = 0x3_fbfd_4000;
+        const A_VA: u64 = 0x7000_0000;
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 0,
+            refaults_each: 0,
+            put_mod: 0,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        for i in 0..MAX_QUEUED_CANCELLED_FAULTS as u64 {
+            let mut held = CoalescedFault::empty();
+            held.inst_ptr = 0x1_0000 + i * 0x1000;
+            held.page_va = 0x7f30_0000_0000 + i * 0x1000;
+            assert!(ring_state.hold_released(&held));
+        }
+        let mut buf = [[0u32; 8]; 8];
+        buf[0] = make_pkt(A_INST, A_VA, 2, 0, true);
+        // The packet the access writes when the retry's replay brings it back.
+        buf[1] = make_pkt(A_INST, A_VA, 2, 0, true);
+        gpu.inner.put = 1;
+        gpu.inner.writes.clear();
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let mut mapper = TogglePage {
+            va: A_VA,
+            mapped: true,
+        };
+        gpu.inner.inv_status = 0x0000_8000; // FIFO stalled: the replay times out
+        let (mut cancelled, mut first) = (0, None);
+        assert!(ring_state
+            .carry_unread_refaults(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                &mut cancelled,
+                &mut first,
+            )
+            .is_err());
+        assert_eq!(gpu.inner.get, 0, "the drain consumed the 17th refault");
+        assert_eq!(
+            usize::from(ring_state.released_len),
+            MAX_QUEUED_CANCELLED_FAULTS
+        );
+        assert!(ring_state.pending_replay_start);
+        // What the drain's caller records on the error (pinned by
+        // `a_drain_a_fetch_interrupts_still_owes_its_cancel_on_the_next_pass`).
+        ring_state.pending_cancel_global = true;
+
+        // The range closes; the retry's replay brings the access back once.
+        mapper.mapped = false;
+        gpu.inner.inv_status = 0x0020_8001;
+        gpu.refaults = 1;
+        ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                false,
+            )
+            .unwrap();
+        let replay = gpu
+            .inner
+            .writes
+            .iter()
+            .position(|w| *w == REPLAY_START_ALL)
+            .expect("the owed replay did not go out");
+        let cancel = gpu
+            .inner
+            .writes
+            .iter()
+            .position(|w| *w == CANCEL_GLOBAL)
+            .expect("the retained cancel did not go out");
+        assert!(replay < cancel);
+        assert!(
+            ring_state.has_cancelled(&|inst| inst == A_INST),
+            "the retained cancel ended the 17th access without its identity"
+        );
+        assert!(!ring_state.pending_cancel_global);
+    }
+
+    /// A cursor read that fails in the unread drain returns its error (randomchaos7800-hub, PR
+    /// comment 8291979215). Read as "nothing unread", it let the drain's global cancel go out while
+    /// the ring could still hold a range-less refault, whose access the cancel would end without
+    /// its identity queued.
+    #[test]
+    fn a_cursor_read_error_in_the_unread_drain_is_returned() {
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut buf = [[0u32; 8]; 8];
+        buf[0] = make_pkt(0x3_fbfd_4000, 0xa000_0000, 2, 0, true);
+        gpu.put = 1;
+        gpu.fail_get_read = true;
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let (mut cancelled, mut first) = (0, None);
+        assert_eq!(
+            ring_state.carry_unread_refaults(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                &mut cancelled,
+                &mut first,
+            ),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(ring_state.carried_len, 0);
     }
 
     /// A carried identity found mapped while the released set is full stays carried, marked; the
