@@ -2398,6 +2398,113 @@ pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStat
     thermal_system_execute_v2_opt(legacy_positive_temp_celsius(temp_celsius), params)
 }
 
+/// Executes `count` 44-byte thermal instructions in `instrs`, matching
+/// `NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2` (`SD-238`) semantics.
+fn exec_thermal_system_instructions(
+    temp_celsius: Option<i32>,
+    count: usize,
+    exec_flags: u32,
+    ok_init: u32,
+    instrs: &mut [u8],
+) -> u32 {
+    let mut ok_count = ok_init;
+    // stock divergence SD-238: static answers as from a filled cache, and the temperature that was read last.
+    let mut left = false;
+    for base in (0..count).map(|i| 44 * i) {
+        let (at, answer) = match (get(instrs, base + 8), get(instrs, base + 12)) {
+            (0x500, _) => (12, 1),         // 1 sensor (GPU)
+            (0x510 | 0x520, 0) => (16, 0), // provider / target index 0
+            (0x101 | 0x301, 0) => (16, 1), // TARGET_GPU / PROVIDER_TYPE_GPU_INTERNAL
+            (0x540, 0) => {
+                put(instrs, base + 20, 127); // 0 to 127 C
+                (16, 0)
+            }
+            // Stock ctrl2080thermal.h: NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPERANDS
+            // defines `NvS32 value`, so two's-complement `c as u32` preserves signed readings.
+            (0x1500, 0) if temp_celsius.is_some() => (16, temp_celsius.map_or(0, |c| c as u32)),
+            _ => {
+                left = true;
+                continue;
+            }
+        };
+        put(instrs, base + at, answer);
+        put(instrs, base, 0);
+        put(instrs, base + 4, 1);
+        ok_count = ok_count.wrapping_add(1);
+    }
+    if left {
+        ok_count = 0;
+        for base in (0..count).map(|i| 44 * i) {
+            if get(instrs, base + 4) != 0 {
+                continue;
+            }
+            let result = match (get(instrs, base + 8), get(instrs, base + 12)) {
+                (0x100 | 0x300, _) => {
+                    put(instrs, base + 12, 1); // 1 target / provider (GPU)
+                    status::OK
+                }
+                (0x1500, 0) => status::NOT_SUPPORTED, // no reading
+                // No such target, provider or sensor.
+                (0x101 | 0x301 | 0x510 | 0x520 | 0x540 | 0x1500, _) => status::GENERIC,
+                // stock divergence SD-238: includes stock instructions we do not implement.
+                _ => status::INVALID_ARGUMENT,
+            };
+            put(instrs, base, result.0);
+            put(instrs, base + 4, 1);
+            if result == status::OK {
+                ok_count += 1;
+            } else if exec_flags & 1 == 0 {
+                break;
+            }
+        }
+    }
+    ok_count
+}
+
+/// 0x20800512 (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE` v1, 32 bytes + nested 44-byte list).
+/// Legacy wrapper treating `<= 0` as unknown (`None`).
+#[inline(never)]
+pub fn thermal_system_execute_v1(
+    temp_celsius: i32,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    thermal_system_execute_v1_opt(legacy_positive_temp_celsius(temp_celsius), params, nested)
+}
+
+/// 0x20800512 (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE` v1, 32 bytes + nested 44-byte list).
+/// Verified on stock R470.256.02 `nvidia-smi`: `+0` apiVer(1), `+4` apiRev(0), `+8` instrSize(0x2c),
+/// `+12` executeFlags, `+16` successfulInstructions, `+20` listSize, `+24` NvP64 list.
+#[inline(never)]
+pub fn thermal_system_execute_v1_opt(
+    temp_celsius: Option<i32>,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    if params.len() < 32 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = get(params, 20) as usize;
+    if count > 32 || nested.len() < count * 44 {
+        return status::INVALID_ARGUMENT;
+    }
+    if get(params, 0) != 1 || get(params, 4) != 0 || get(params, 8) != 0x2c {
+        return status::NOT_SUPPORTED;
+    }
+    for i in 0..count {
+        put(nested, 44 * i + 4, 0);
+    }
+    let ok_count = exec_thermal_system_instructions(
+        temp_celsius,
+        count,
+        get(params, 12),
+        get(params, 16),
+        &mut nested[..count * 44],
+    );
+    put(params, 16, ok_count);
+    status::OK
+}
+
 #[inline(never)]
 pub fn thermal_system_execute_v2_opt(temp_celsius: Option<i32>, params: &mut [u8]) -> NvStatus {
     if params.len() < 1432 {
@@ -2411,57 +2518,15 @@ pub fn thermal_system_execute_v2_opt(temp_celsius: Option<i32>, params: &mut [u8
         return status::NOT_SUPPORTED;
     }
     thermal_system_execute_v2_clear_executed(params);
-    let mut ok_count = get(params, 16);
-    // stock divergence SD-238: static answers as from a filled cache, and the temperature that was read last.
-    let mut left = false;
-    for base in (0..count).map(|i| 24 + 44 * i) {
-        let (at, answer) = match (get(params, base + 8), get(params, base + 12)) {
-            (0x500, _) => (12, 1),         // 1 sensor (GPU)
-            (0x510 | 0x520, 0) => (16, 0), // provider / target index 0
-            (0x101 | 0x301, 0) => (16, 1), // TARGET_GPU / PROVIDER_TYPE_GPU_INTERNAL
-            (0x540, 0) => {
-                put(params, base + 20, 127); // 0 to 127 C
-                (16, 0)
-            }
-            // Stock ctrl2080thermal.h: NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPERANDS
-            // defines `NvS32 value`, so two's-complement `c as u32` preserves signed readings.
-            (0x1500, 0) if temp_celsius.is_some() => (16, temp_celsius.map_or(0, |c| c as u32)),
-            _ => {
-                left = true;
-                continue;
-            }
-        };
-        put(params, base + at, answer);
-        put(params, base, 0);
-        put(params, base + 4, 1);
-        ok_count = ok_count.wrapping_add(1);
-    }
-    if left {
-        ok_count = 0;
-        for base in (0..count).map(|i| 24 + 44 * i) {
-            if get(params, base + 4) != 0 {
-                continue;
-            }
-            let result = match (get(params, base + 8), get(params, base + 12)) {
-                (0x100 | 0x300, _) => {
-                    put(params, base + 12, 1); // 1 target / provider (GPU)
-                    status::OK
-                }
-                (0x1500, 0) => status::NOT_SUPPORTED, // no reading
-                // No such target, provider or sensor.
-                (0x101 | 0x301 | 0x510 | 0x520 | 0x540 | 0x1500, _) => status::GENERIC,
-                // stock divergence SD-238: includes stock instructions we do not implement.
-                _ => status::INVALID_ARGUMENT,
-            };
-            put(params, base, result.0);
-            put(params, base + 4, 1);
-            if result == status::OK {
-                ok_count += 1;
-            } else if get(params, 12) & 1 == 0 {
-                break;
-            }
-        }
-    }
+    let exec_flags = get(params, 12);
+    let ok_init = get(params, 16);
+    let ok_count = exec_thermal_system_instructions(
+        temp_celsius,
+        count,
+        exec_flags,
+        ok_init,
+        &mut params[24..],
+    );
     put(params, 16, ok_count);
     status::OK
 }
@@ -24789,5 +24854,40 @@ pub(crate) mod tests {
             }
             changed[at] = rom[at];
         }
+    }
+
+    #[test]
+    fn thermal_system_execute_v1_answers_sensor_reading_and_rejects_short_buffers() {
+        let mut params = [0u8; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, 0);
+        put(&mut params, 8, 0x2c);
+        put(&mut params, 20, 2);
+
+        let mut nested = [0u8; 88];
+        // instr 0: 0x500 (sensor count -> 1)
+        put(&mut nested, 8, 0x500);
+        // instr 1: 0x1500 index 0 (sensor reading -> 42 C)
+        put(&mut nested, 44 + 8, 0x1500);
+        put(&mut nested, 44 + 12, 0);
+
+        assert_eq!(
+            thermal_system_execute_v1_opt(Some(42), &mut params, &mut nested),
+            status::OK
+        );
+        assert_eq!(get(&params, 16), 2);
+        assert_eq!(get(&nested, 4), 1);
+        assert_eq!(get(&nested, 12), 1);
+        assert_eq!(get(&nested, 44 + 4), 1);
+        assert_eq!(get(&nested, 44 + 16), 42);
+
+        assert_eq!(
+            thermal_system_execute_v1_opt(Some(42), &mut [0u8; 28], &mut nested),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            thermal_system_execute_v1_opt(Some(42), &mut params, &mut [0u8; 44]),
+            status::INVALID_ARGUMENT
+        );
     }
 }
