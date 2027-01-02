@@ -6984,6 +6984,7 @@ fn preflight_video_range(
 
 impl Backend for KernelUvmBackend {
     fn peer_access_supported(&self, gpu_a: u8, gpu_b: u8) -> bool {
+        // SAFETY: The caller holds nv_rs_rmapi_lock, keeping the RM node and GPU table stable for both lookups.
         match unsafe {
             (
                 rmapi_node::gpu_id_of_minor(gpu_a),
