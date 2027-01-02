@@ -44,6 +44,26 @@ class DecodeCaptureTest(unittest.TestCase):
             "errors": [{"name": "NVIDIA_0x02", "errno": 25, "count": 2}],
         })
 
+    def test_listing_separates_zero_duration_from_missing(self):
+        layout = {"core": {"1": {"name": "KNOWN_CORE", "fields": {}}}, "nv": {}}
+        record = {"tid": 1, "dev": "/dev/dri/card0", "request": "0x6401", "rc": 0, "errno": 0}
+        durations = [{"dur_ns": 0}, {}, {"dur_ns": None}, {"dur_ns": 1500}]
+        stdout = io.StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "capture.jsonl"
+            path.write_text("".join(
+                json.dumps({"seq": seq, **record, **duration}) + "\n" for seq, duration in enumerate(durations)
+            ), encoding="utf-8")
+            with (
+                mock.patch.object(decode_nv_drm, "load_layout", return_value=layout),
+                contextlib.redirect_stdout(stdout),
+            ):
+                self.assertEqual(decode_nv_drm.main([str(path)]), 0)
+        lines = stdout.getvalue().splitlines()
+        self.assertEqual([line.split()[2] for line in lines], ["0ns", "-", "-", "1500ns"])
+        # The columns after the duration stay aligned.
+        self.assertEqual({line.index("card0") for line in lines}, {30})
+
     def test_reads_utf8_device_name_under_ascii_locale(self):
         record = {"seq": 507, "dev": "/dev/dri/réndérD128", "request": "0xc0186455"}
         with tempfile.TemporaryDirectory() as td:

@@ -236,7 +236,8 @@ def main(argv=None) -> int:
             kv = " ".join(f"{k}={v}" for k, v in d["fields"].items())
             res = "ok" if d["rc"] >= 0 else f"rc={d['rc']} errno={d['errno']}"
             src = f"{path.name} " if len(args.captures) > 1 else ""
-            print(f"{src}{d['seq']:>7} {d['tid']:>7} {d['dur_ns'] or 0:>11}ns {d['dev']:<11} {d['name']:<36} {res:<6} {kv}".rstrip())
+            dur = "-" if d["dur_ns"] is None else f"{d['dur_ns']}ns"  # 0 is a measured duration
+            print(f"{src}{d['seq']:>7} {d['tid']:>7} {dur:>13} {d['dev']:<11} {d['name']:<36} {res:<6} {kv}".rstrip())
     if args.summary:
         if args.json:
             print(json.dumps({"counts": dict(counts), "errors": [{"name": n, "errno": e, "count": c} for (n, e), c in errors.items()]}))
