@@ -1143,14 +1143,15 @@ impl ReplayableFaultRing {
         // the cancel owed for the retry instead of issuing it now (randomchaos7800-hub, PR comment 8291979215).
         // The packets between GET and PUT when the drain's own replay goes out were written before it
         // (`before_replay` counts those still unread), and the MMU acknowledged that replay before they are read.
-        // One whose page was already mapped then (`AlreadyMapped`, with no page mapped by this drain since the
-        // replay) belongs to an access the replay resolved: if it still waited it faults again after the replay,
-        // and that packet is read as a live refault. It is neither kept nor owed a replay, so a later replay that
-        // times out and a range that closes cannot bring its completed access to recovery (CodeRabbit comment
-        // 5119903558). The fault servicer holds the ranges against changes, so no other path maps a page between
-        // the replay and the read.
+        // A non-fatal one whose page maps carries no identity to keep (CodeRabbit comments 5119903558, 5120031477):
+        // if the page was mapped at the replay, the replay resolved the access; if it is mapped only now, the access
+        // was still waiting at the replay, so the replay made it fault again and that later packet is read and kept
+        // as a live refault. The mapper cannot tell the two apart (the production mapper reports `Mapped` for an
+        // existing mapping too), and neither needs it. Keeping the old packet's identity would let a later replay
+        // that times out and a range that closes bring an access the replay completed to recovery. A mapping made
+        // now still owes a replay. One whose page has no range is carried as before: the fault servicer holds the
+        // ranges against changes, so its page had no mapping at the replay either and its access still waits.
         let mut before_replay = 0u32;
-        let mut mapped_since_replay = false;
         while usize::from(self.carried_len) < MAX_QUEUED_CANCELLED_FAULTS
             && !scratch.is_empty()
             && raw < self.max_entries
@@ -1164,7 +1165,6 @@ impl ReplayableFaultRing {
                 self.record_pending_replay_pdb(None, true);
                 self.issue_pending_replay(io)?;
                 before_replay = (put + self.max_entries - get) % self.max_entries;
-                mapped_since_replay = false;
             }
             // The ring holds a packet no fetch has read only while GET != PUT.
             let (get, put) = self.read_cursors(io)?;
@@ -1201,12 +1201,14 @@ impl ReplayableFaultRing {
                 // mapping owes and must not take a carry slot: a full carry stops this read before a later
                 // range-less refault, whose access the global cancel would then end without its identity
                 // (CodeRabbit comment 5118333709).
-                let result = mapper.map_fault_page(fault);
-                match result {
-                    FaultMapResult::AlreadyMapped { .. }
-                        if from_before_replay && !mapped_since_replay => {}
+                match mapper.map_fault_page(fault) {
+                    FaultMapResult::Mapped { .. } | FaultMapResult::AlreadyMapped { .. }
+                        if from_before_replay =>
+                    {
+                        self.pending_replay_start = true;
+                        self.record_pending_replay_pdb(None, true);
+                    }
                     FaultMapResult::Mapped { .. } | FaultMapResult::AlreadyMapped { .. } => {
-                        mapped_since_replay |= matches!(result, FaultMapResult::Mapped { .. });
                         // Its access waits on that replay: the identity is kept until the replay is acknowledged,
                         // so a retry after a timeout re-checks it (CodeRabbit comment 5118814526).
                         self.uncarry(fault);
@@ -3594,12 +3596,21 @@ mod tests {
 
     /// The released set is bounded (CodeRabbit comments 5118333709, 5119399074). With its 16 slots
     /// full, the unread drain issues the replay those identities owe, which empties the set, and
-    /// reads on: it neither drops the 17th mapped refault nor leaves it unread for the cancel.
+    /// reads on: it neither drops the 17th mapped access nor leaves it unread for the cancel. Its
+    /// packet from before the replay carries no identity to keep; the access faults again after the
+    /// replay and that refault is kept (CodeRabbit comment 5120031477).
     #[test]
     fn a_full_released_set_replays_and_reads_the_seventeenth_refault() {
         const A_INST: u64 = 0x3_fbfd_4000;
         const A_VA: u64 = 0x7000_0000;
-        let mut gpu = MockGpu::new();
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 1,
+            refaults_each: 0,
+            put_mod: 0,
+            info: 0,
+            lost_on_replay: 0,
+        };
         let mut ring_state = ReplayableFaultRing::new();
         ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
         for i in 0..MAX_QUEUED_CANCELLED_FAULTS as u64 {
@@ -3610,8 +3621,10 @@ mod tests {
         }
         let mut buf = [[0u32; 8]; 8];
         buf[0] = make_pkt(A_INST, A_VA, 2, 0, true);
-        gpu.put = 1;
-        gpu.writes.clear();
+        // A's refault after the replay.
+        buf[1] = make_pkt(A_INST, A_VA, 2, 0, true);
+        gpu.inner.put = 1;
+        gpu.inner.writes.clear();
         let mut scratch = [CoalescedFault::empty(); 8];
         let mut mapper = TogglePage {
             va: A_VA,
@@ -3630,11 +3643,11 @@ mod tests {
             )
             .unwrap();
         assert!(
-            gpu.writes.contains(&REPLAY_START_ALL),
+            gpu.inner.writes.contains(&REPLAY_START_ALL),
             "the full set's replay did not go out"
         );
-        assert_eq!(raw, 1, "the 17th refault was left unread");
-        assert_eq!(gpu.get, 1);
+        assert_eq!(raw, 2, "the 17th access's refault was left unread");
+        assert_eq!(gpu.inner.get, 2);
         assert_eq!(ring_state.released_len, 1);
         assert_eq!(
             (
@@ -3765,22 +3778,25 @@ mod tests {
         assert_eq!(ring_state.carried_len, 0);
     }
 
-    /// A packet written before the drain's own replay, whose page was already mapped, belongs to an
-    /// access the acknowledged replay resolved (CodeRabbit comment 5119903558). The drain neither keeps
-    /// it nor owes it a replay, so a later replay timeout and a range close cannot bring it to
-    /// recovery. A packet written after that replay (a live refault) is still kept.
+    /// Packets written before the drain's own replay carry no identity to keep once the MMU
+    /// acknowledged it (CodeRabbit comments 5119903558, 5120031477). The mapper answers `Mapped`
+    /// for every page with a range, as the production `ManagedFaultMapper` does. M's packet is a
+    /// stale duplicate of an access the replay resolved. N's page is mapped only now, after another
+    /// page was mapped in the same drain; its access waited at the replay and faults again after
+    /// it (N'). Only N is kept, through its later packet, and after the ranges close the drain
+    /// queues N and not M.
     #[test]
     fn a_packet_from_before_the_drains_replay_is_not_kept_for_recovery() {
-        const M_INST: u64 = 0x3_fbfd_4000;
+        const INST: u64 = 0x3_fbfd_4000;
         const M_VA: u64 = 0x7000_0000;
-        const L_VA: u64 = 0x7000_1000;
-        struct Resident {
-            mapped: bool,
+        const N_VA: u64 = 0x7000_1000;
+        struct Ranges {
+            open: bool,
         }
-        impl FaultPageMapper for Resident {
+        impl FaultPageMapper for Ranges {
             fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
-                if self.mapped && (fault.page_va == M_VA || fault.page_va == L_VA) {
-                    FaultMapResult::AlreadyMapped {
+                if self.open && (fault.page_va == M_VA || fault.page_va == N_VA) {
+                    FaultMapResult::Mapped {
                         pdb_phys: 0x1_0000_0000,
                     }
                 } else {
@@ -3805,14 +3821,15 @@ mod tests {
             assert!(ring_state.hold_released(&held));
         }
         let mut buf = [[0u32; 8]; 8];
-        // M's duplicate, written before the drain's replay.
-        buf[0] = make_pkt(M_INST, M_VA, 2, 0, true);
-        // L's refault, written after it.
-        buf[1] = make_pkt(M_INST, L_VA, 2, 0, true);
-        gpu.inner.put = 1;
+        // Written before the drain's replay: M's stale duplicate and N's first packet.
+        buf[0] = make_pkt(INST, M_VA, 2, 0, true);
+        buf[1] = make_pkt(INST, N_VA, 2, 0, true);
+        // N', written after it.
+        buf[2] = make_pkt(INST, N_VA, 2, 0, true);
+        gpu.inner.put = 2;
         gpu.inner.writes.clear();
         let mut scratch = [CoalescedFault::empty(); 8];
-        let mut mapper = Resident { mapped: true };
+        let mut mapper = Ranges { open: true };
         let (mut cancelled, mut first) = (0, None);
         let (raw, _) = ring_state
             .carry_unread_refaults(
@@ -3824,25 +3841,31 @@ mod tests {
                 &mut first,
             )
             .unwrap();
-        assert_eq!(raw, 2);
+        assert_eq!(raw, 3);
         assert!(gpu.inner.writes.contains(&REPLAY_START_ALL));
         let kept: Vec<u64> = ring_state.released[..usize::from(ring_state.released_len)]
             .iter()
             .map(|slot| slot.page_va)
             .collect();
-        assert_eq!(kept, [L_VA], "only the live refault is kept");
+        assert_eq!(kept, [N_VA], "only the live refault is kept");
         assert_eq!(ring_state.carried_len, 0);
+        assert!(
+            ring_state.pending_replay_start,
+            "N's new mapping owes a replay"
+        );
 
-        // The replay L owes times out, and the ranges close; the retry's drain queues L only.
-        mapper.mapped = false;
+        // The replay N owes times out, and the ranges close; the retry's drain queues N only.
+        mapper.open = false;
         ring_state.drain_carried_to_queue(&mut mapper);
         let mut m = CoalescedFault::empty();
-        m.inst_ptr = M_INST;
+        m.inst_ptr = INST;
         m.page_va = M_VA;
         assert!(
             !ring_state.contains_cancelled(&m, usize::from(ring_state.cancelled_len)),
             "an access the acknowledged replay resolved reached recovery"
         );
+        m.page_va = N_VA;
+        assert!(ring_state.contains_cancelled(&m, usize::from(ring_state.cancelled_len)));
         assert_eq!(ring_state.cancelled_len, 1);
     }
 
