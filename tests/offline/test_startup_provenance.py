@@ -67,6 +67,20 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(r["capture_complete"] for r in rows))
 
+    def test_interleaved_domains_with_same_bus_slot_and_function(self):
+        for domain in ("0001", "10000"):
+            with self.subTest(domain=domain):
+                one = lines()
+                two = [x.replace("0000:0d:00.0", f"{domain}:0d:00.0")
+                       .replace("attempt=10", "attempt=11").replace(") a ", ") b ")
+                       for x in lines(1)]
+                rows = parse("\n".join([one[0], two[0], *two[1:], *one[1:]]))
+                self.assertEqual(
+                    {r["bdf"]: (r["attempt"], len(r["firmware"]), r["capture_complete"])
+                     for r in rows},
+                    {"0000:0d:00.0": (10, 1, True), f"{domain}:0d:00.0": (11, 2, True)},
+                )
+
     def test_interleaved_attempts_on_same_device_keep_missing_markers_separate(self):
         first = lines()
         second = [line.replace("attempt=10", "attempt=11").replace(") a ", ") b ")

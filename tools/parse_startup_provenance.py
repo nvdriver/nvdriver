@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 import re
 
-PREFIX = re.compile(r"\bnvidia_rs\s+([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]):\s+(?:ga10x: )?provenance v([12]) (.+)$")
+# Linux names PCI devices with %04x for the domain, a minimum width.
+PREFIX = re.compile(r"\bnvidia_rs\s+([0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]):\s+(?:ga10x: )?provenance v([12]) (.+)$")
 BEGIN = re.compile(r"begin attempt=([0-9]+) generation=([0-9]+)")
 DIGEST = r"(?:sha256=([0-9a-fA-F]{64})|digest_error=(-[1-9][0-9]*))"
 STAGED = re.compile(r"staged attempt=([0-9]+) role=([01]) version=([0-9]+\.[0-9]+\.[0-9]+) size=([0-9]+) " + DIGEST)
