@@ -41,9 +41,14 @@ modules:
 		grep -Eq '(^|/)nvidia_rs_drm\.(o|ko)$$' modules.order || \
 			{ test $$? -eq 1 && $(RM) nvidia_rs_drm.ko; }; \
 	fi
+	@cd $(ROOT)/kernel-open && if test -f nvidia_rs_kepler_drm.ko; then \
+		grep -Eq '(^|/)nvidia_rs_kepler_drm\.(o|ko)$$' modules.order || \
+			{ test $$? -eq 1 && $(RM) nvidia_rs_kepler_drm.ko; }; \
+	fi
 	cd $(ROOT) && \
 		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(NV_RS_KERNEL_DIR)) \
-		python3 tools/check_kernel_module.py
+		python3 tools/check_kernel_module.py && \
+		python3 tools/check_kepler_drm_module.py
 uvm-bridge: modules
 	$(MAKE) $(NV_RS_KBUILD_ARGS) M=$(ROOT)/kernel-open/uvm_bridge NV_RS_UVM_ABI_620=$(NV_RS_UVM_ABI_620) KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
 	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py $(TARGET_STOCK_ABI_ARG) $(UVM_CONFORMANCE_ARGS)

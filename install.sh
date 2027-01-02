@@ -249,7 +249,7 @@ make modules
 KO_FILES=(kernel-open/nvidia_rs.ko kernel-open/nvidia_rs_dma_retention.ko)
 HAS_MODESET_KO=0
 HAS_DRM_KO=0
-for opt_ko in kernel-open/nvidia_rs_modeset.ko kernel-open/nvidia_rs_drm.ko kernel-open/nvidia_rs_peermem.ko; do
+for opt_ko in kernel-open/nvidia_rs_modeset.ko kernel-open/nvidia_rs_drm.ko kernel-open/nvidia_rs_kepler_drm.ko kernel-open/nvidia_rs_peermem.ko; do
   if [ -f "$opt_ko" ]; then
     KO_FILES+=("$opt_ko")
   fi
@@ -399,7 +399,7 @@ else
   STOCK_WAS_PINNED=0
   echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
 fi
-for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs nvidia_rs_dma_retention; do
+for m in nvidia_rs_drm nvidia_rs_kepler_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs nvidia_rs_dma_retention; do
   # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
   module_list=$(lsmod)
   if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m"; fi
