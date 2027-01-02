@@ -38,6 +38,7 @@ const BIT_P_THERM_POLICY_PTR: usize = 0x50;
 const BIT_P_VOLT_RAIL_PTR: usize = 0x68;
 const BIT_P_FACTORY_OC_PTR: usize = 0x98;
 
+const DCB_SIGNATURE: u32 = 0x4edc_bdcb;
 const EXTDEV_TYPE_INA3221: u8 = 0x4e;
 const POWER_POLICY_TYPE_TOTAL_GPU: u8 = 0x21;
 
@@ -71,21 +72,21 @@ pub struct Boost3VbiosConfig {
 
 /// Validate a standard NVIDIA VBIOS table header (`[version, header_size, entry_size, count]`)
 /// and return `(header, entries, entry_size)` covering the full declared header and entry array.
-fn checked_vbios_table(
+fn slice_checked_table(
     tbl: &[u8],
     version: u8,
     min_hsz: usize,
     min_esz: usize,
     allow_empty: bool,
+    hsz: usize,
+    esz: usize,
+    cnt: usize,
     err: Boost3Refusal,
-) -> Result<(&[u8], &[u8], usize), Boost3Refusal> {
-    if tbl.len() < min_hsz || tbl[0] != version {
+) -> Result<(&[u8], &[u8], usize, usize), Boost3Refusal> {
+    if tbl.len() < min_hsz || tbl[0] != version || hsz < min_hsz || esz < min_esz {
         return Err(err);
     }
-    let hsz = usize::from(tbl[1]);
-    let esz = usize::from(tbl[2]);
-    let cnt = usize::from(tbl[3]);
-    if hsz < min_hsz || esz < min_esz || (!allow_empty && cnt == 0) {
+    if !allow_empty && cnt == 0 {
         return Err(err);
     }
     let header = tbl.get(..hsz).ok_or(err)?;
@@ -94,13 +95,69 @@ fn checked_vbios_table(
         .and_then(|n| hsz.checked_add(n))
         .ok_or(err)?;
     let entries = tbl.get(hsz..total).ok_or(err)?;
+    Ok((header, entries, esz, cnt))
+}
+
+/// Validate a standard BIT `P` VBIOS table (`[version, header_size, entry_size, count]`)
+/// covering the full declared header and entry array.
+fn checked_vbios_table(
+    tbl: &[u8],
+    version: u8,
+    min_hsz: usize,
+    min_esz: usize,
+    allow_empty: bool,
+    err: Boost3Refusal,
+) -> Result<(&[u8], &[u8], usize), Boost3Refusal> {
+    if tbl.len() < 4 {
+        return Err(err);
+    }
+    let (header, entries, esz, _) = slice_checked_table(
+        tbl,
+        version,
+        min_hsz,
+        min_esz,
+        allow_empty,
+        usize::from(tbl[1]),
+        usize::from(tbl[2]),
+        usize::from(tbl[3]),
+        err,
+    )?;
     Ok((header, entries, esz))
 }
 
+/// Validate a DCB sub-table (`[version, header_size, count, entry_size]`) covering the full
+/// declared header and entry array.
+fn checked_dcb_table(
+    tbl: &[u8],
+    version: u8,
+    min_hsz: usize,
+    min_esz: usize,
+    err: Boost3Refusal,
+) -> Result<(&[u8], &[u8], usize, usize), Boost3Refusal> {
+    if tbl.len() < 4 {
+        return Err(err);
+    }
+    slice_checked_table(
+        tbl,
+        version,
+        min_hsz,
+        min_esz,
+        false,
+        usize::from(tbl[1]),
+        usize::from(tbl[3]),
+        usize::from(tbl[2]),
+        err,
+    )
+}
+
 fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refusal> {
-    let Some(ptr) = le::get::u32(perf, BIT_P_FACTORY_OC_PTR).filter(|&p| p != 0) else {
+    if perf.len() <= BIT_P_FACTORY_OC_PTR {
         return Ok(0);
-    };
+    }
+    let ptr = le::get::u32(perf, BIT_P_FACTORY_OC_PTR).ok_or(Boost3Refusal::FactoryOcTable)?;
+    if ptr == 0 {
+        return Ok(0);
+    }
     let tbl = rom
         .get(ptr as usize..)
         .ok_or(Boost3Refusal::FactoryOcTable)?;
@@ -201,8 +258,14 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
             .filter(|&p| p != 0)
             .ok_or(Boost3Refusal::Ina3221Vbios)?,
     );
-    let dcb = rom.get(dcb_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
-    if dcb.len() < 0x16 || dcb[0] != 0x41 || dcb[1] < 0x16 {
+    let dcb_tail = rom.get(dcb_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
+    if dcb_tail.len() < 0x16 || dcb_tail[0] != 0x41 || dcb_tail[1] < 0x16 {
+        return Err(Boost3Refusal::Ina3221Vbios);
+    }
+    let dcb = dcb_tail
+        .get(..usize::from(dcb_tail[1]))
+        .ok_or(Boost3Refusal::Ina3221Vbios)?;
+    if le::get::u32(dcb, 6) != Some(DCB_SIGNATURE) {
         return Err(Boost3Refusal::Ina3221Vbios);
     }
     let i2c_ptr = usize::from(
@@ -215,14 +278,12 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
             .filter(|&p| p != 0)
             .ok_or(Boost3Refusal::Ina3221Vbios)?,
     );
-    let i2c = rom.get(i2c_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
-    let ext = rom.get(ext_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
-    if i2c.len() < 6 || i2c[0] != 0x41 || i2c[1] < 6 || i2c[2] == 0 || i2c[3] < 4 {
-        return Err(Boost3Refusal::Ina3221Vbios);
-    }
-    if ext.len() < 5 || ext[0] != 0x40 || ext[1] < 5 || ext[2] == 0 || ext[3] < 4 {
-        return Err(Boost3Refusal::Ina3221Vbios);
-    }
+    let i2c_tail = rom.get(i2c_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
+    let ext_tail = rom.get(ext_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
+    let (i2c_hdr, i2c_entries, ccb_esz, i2c_cnt) =
+        checked_dcb_table(i2c_tail, 0x41, 6, 4, Boost3Refusal::Ina3221Vbios)?;
+    let (_, ext_entries, ext_esz, ext_cnt) =
+        checked_dcb_table(ext_tail, 0x40, 5, 4, Boost3Refusal::Ina3221Vbios)?;
 
     // BIT 'P' +0x28 Power Sensors / ICCSENSE v2.0 (Nouveau bios/iccsense.c + PMGR_27 mmiotrace).
     let ps_ptr = le::get::u32(perf, BIT_P_ICCSENSE_PTR)
@@ -237,22 +298,10 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
             continue;
         }
         let ext_id = usize::from(entry[1]);
-        if ext_id >= usize::from(ext[2]) {
+        if ext_id >= ext_cnt {
             continue;
         }
-        let ext_esz = usize::from(ext[3]);
-        let Some(ext_off) = ext_id
-            .checked_mul(ext_esz)
-            .and_then(|n| usize::from(ext[1]).checked_add(n))
-        else {
-            continue;
-        };
-        let Some(ext_end) = ext_off.checked_add(ext_esz) else {
-            continue;
-        };
-        let Some(ext_row) = ext.get(ext_off..ext_end) else {
-            continue;
-        };
+        let ext_row = &ext_entries[ext_id * ext_esz..(ext_id + 1) * ext_esz];
         if ext_row[0] != EXTDEV_TYPE_INA3221 {
             continue;
         }
@@ -264,21 +313,11 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
             return Err(Boost3Refusal::Ina3221Vbios);
         }
         let bus_sel = usize::from((ext_row[2] >> 4) & 1);
-        let ccb_idx = usize::from(i2c[4 + bus_sel]);
-        if ccb_idx >= usize::from(i2c[2]) {
+        let ccb_idx = usize::from(i2c_hdr[4 + bus_sel]);
+        if ccb_idx >= i2c_cnt {
             return Err(Boost3Refusal::Ina3221Vbios);
         }
-        let ccb_esz = usize::from(i2c[3]);
-        let ccb_off = ccb_idx
-            .checked_mul(ccb_esz)
-            .and_then(|n| usize::from(i2c[1]).checked_add(n))
-            .ok_or(Boost3Refusal::Ina3221Vbios)?;
-        let ccb_end = ccb_off
-            .checked_add(ccb_esz)
-            .ok_or(Boost3Refusal::Ina3221Vbios)?;
-        let ccb_row = i2c
-            .get(ccb_off..ccb_end)
-            .ok_or(Boost3Refusal::Ina3221Vbios)?;
+        let ccb_row = &i2c_entries[ccb_idx * ccb_esz..(ccb_idx + 1) * ccb_esz];
         let drive_port =
             u32::from(le::get::u16(ccb_row, 0).ok_or(Boost3Refusal::Ina3221Vbios)? & 0x1f);
         if drive_port >= PMGR_I2C_MAX_PORTS {
@@ -389,6 +428,7 @@ mod tests {
         rom[0x0900] = 0x41;
         rom[0x0901] = 0x23;
         rom[0x0904..0x0906].copy_from_slice(&0x0940u16.to_le_bytes());
+        rom[0x0906..0x090a].copy_from_slice(&DCB_SIGNATURE.to_le_bytes());
         rom[0x0912..0x0914].copy_from_slice(&0x0980u16.to_le_bytes());
         // DCB I2C v4.1: primary idx = 2 -> entry 2 has drive port 2; secondary idx = 3 -> port 4.
         rom[0x0940..0x0946].copy_from_slice(&[0x41, 6, 4, 4, 2, 3]);
@@ -565,6 +605,52 @@ mod tests {
         assert_eq!(
             Boost3VbiosConfig::from_rom(&trunc_th, GP102_BOOT0, PCI_ID_TESLA_P40),
             Err(Boost3Refusal::ThermalPolicyTable)
+        );
+
+        // Corrupt DCB signature and truncated declared DCB header must fail closed.
+        let mut bad_dcb_sig = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        bad_dcb_sig[0x0906..0x090a].fill(0);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&bad_dcb_sig, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
+        );
+        let mut trunc_dcb = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        let dcb_pos = trunc_dcb.len() - 0x16;
+        trunc_dcb[0x36..0x38].copy_from_slice(&(dcb_pos as u16).to_le_bytes());
+        trunc_dcb[dcb_pos] = 0x41;
+        trunc_dcb[dcb_pos + 1] = 0x23; // declares 0x23B header but only 0x16B remain
+        trunc_dcb[dcb_pos + 4..dcb_pos + 6].copy_from_slice(&0x0940u16.to_le_bytes());
+        trunc_dcb[dcb_pos + 6..dcb_pos + 10].copy_from_slice(&DCB_SIGNATURE.to_le_bytes());
+        trunc_dcb[dcb_pos + 0x12..dcb_pos + 0x14].copy_from_slice(&0x0980u16.to_le_bytes());
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&trunc_dcb, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
+        );
+
+        // Truncated EXTDEV table leaving referenced entry 0 intact but dropping declared trailing
+        // entry 1 (ROM truncated to 0x0989 bytes) must fail closed.
+        let mut trunc_ext = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        trunc_ext.truncate(0x0989);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&trunc_ext, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
+        );
+
+        // BIT 'P' token wholly omitting the optional factory OC pointer (len 0x98) yields 0,
+        // whereas a partially truncated 2-byte pointer (len 0x9a) fails closed.
+        let mut short_ok = make_synthetic_gp102_rom(152_000, 250_000, 84, 5);
+        short_ok[0x10e..0x110].copy_from_slice(&0x98u16.to_le_bytes());
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&short_ok, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                .unwrap()
+                .factory_delta_khz,
+            0
+        );
+        let mut partial_oc = make_synthetic_gp102_rom(152_000, 250_000, 84, 5);
+        partial_oc[0x10e..0x110].copy_from_slice(&0x9au16.to_le_bytes());
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&partial_oc, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::FactoryOcTable)
         );
     }
 
