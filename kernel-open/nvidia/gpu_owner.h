@@ -44,6 +44,8 @@ unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *);
 bool nv_rs_runtime_engines(void);
 bool nv_rs_pascal_cold_post_unverified(void);
 unsigned int nv_rs_gp100_cold_post(void);
+/* Tri-state parameter parser (0/1/2, bool spellings); -EINVAL or kstrtobool error leaves *out alone. */
+int nv_rs_parse_mode_param(const char *val, unsigned int *out);
 unsigned int nv_rs_gp100_cold_fb(void);
 bool nv_rs_gp100_signed_gr(void);
 unsigned int nv_rs_gp100_events(void);

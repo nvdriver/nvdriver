@@ -341,7 +341,8 @@ bool nv_rs_pascal_cold_post_unverified(void) { return pascal_cold_post_unverifie
  * value 2 is auto. Only 0, 1 and 2 themselves are taken, or an old setting could turn on more than
  * it did (the sleep_save_vram rule). */
 static unsigned int gp100_cold_post = 2;
-static int nv_rs_gp100_cold_post_set(const char *val, const struct kernel_param *kp)
+/* Shared by the tri-state setters of gp100_cold_post and sleep_save_vram (pci_driver.c). */
+int nv_rs_parse_mode_param(const char *val, unsigned int *out)
 {
     unsigned int mode = 1;
 
@@ -355,11 +356,18 @@ static int nv_rs_gp100_cold_post_set(const char *val, const struct kernel_param 
 
         if (error)
             return error;
-        if (on)
-            mode = 1;
-        else
-            mode = 0;
+        mode = on;
     }
+    *out = mode;
+    return 0;
+}
+static int nv_rs_gp100_cold_post_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int mode;
+    int error = nv_rs_parse_mode_param(val, &mode);
+
+    if (error)
+        return error;
     WRITE_ONCE(*(unsigned int *)kp->arg, mode);
     return 0;
 }

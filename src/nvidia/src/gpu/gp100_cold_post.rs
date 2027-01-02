@@ -149,11 +149,7 @@ impl ColdPostMode {
     /// load, and the card then reads as warm, so the state cannot be told apart from here. `Off`
     /// never.
     pub const fn resets_pmu_before_acr(self, pci_device: u16) -> bool {
-        match self {
-            Self::Off => false,
-            Self::Force => true,
-            Self::Auto => pci_device == P100_DEVICE_ID,
-        }
+        self.admits(pci_device)
     }
 }
 

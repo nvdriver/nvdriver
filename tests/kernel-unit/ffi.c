@@ -2795,7 +2795,6 @@ void fixture_ri_inforom_set(bool value) { fixture_ri_inforom = value; }
 bool nv_rs_ri_inforom(void) { return fixture_ri_inforom; }
 bool nv_rs_pascal_cold_post_unverified(void) { return false; }
 static unsigned int fixture_gp100_cold_post;
-void fixture_gp100_cold_post_set(unsigned int value) { fixture_gp100_cold_post = value; }
 unsigned int nv_rs_gp100_cold_post(void) { return fixture_gp100_cold_post; }
 u32 nv_rs_gp100_cold_fb(void) { return 0; }
 static u32 fixture_gp100_events_mask;

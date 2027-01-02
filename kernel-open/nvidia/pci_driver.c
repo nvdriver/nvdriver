@@ -125,21 +125,12 @@ static int sleep_save_vram;
  * digit alone ("02" was off): only 0, 1 and 2 themselves are taken, or an old setting could turn on more than it did. */
 static int nv_rs_sleep_save_vram_set(const char *val, const struct kernel_param *kp)
 {
-    int mode = 1;
+    unsigned int mode;
+    int error = nv_rs_parse_mode_param(val, &mode);
 
-    if (val && isdigit(*val)) {
-        mode = *val - '0';
-        if (mode > 2 || (val[1] && strcmp(val + 1, "\n")))
-            return -EINVAL;
-    } else if (val) {
-        bool on;
-        int error = kstrtobool(val, &on);
-
-        if (error)
-            return error;
-        mode = on;
-    }
-    WRITE_ONCE(*(int *)kp->arg, mode);
+    if (error)
+        return error;
+    WRITE_ONCE(*(int *)kp->arg, (int)mode);
     return 0;
 }
 static const struct kernel_param_ops nv_rs_sleep_save_vram_ops = {

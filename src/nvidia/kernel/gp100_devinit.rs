@@ -11,7 +11,7 @@ use core::ffi::c_void;
 
 use nv_rs_core::gpu::gp100_cold_devinit_pio::Io;
 use nv_rs_core::gpu::gp100_cold_fb::{self as cold_fb, FbIo};
-use nv_rs_core::gpu::gp100_cold_post::{self as cold, DeviceLatch, Latch, Outcome, PROM_BYTES};
+use nv_rs_core::gpu::gp100_cold_post::{self as cold, DeviceLatch, Outcome, PROM_BYTES};
 
 use crate::devinit_bringup::HeapBuf;
 use crate::gpu::LockedGpuRegisters;
