@@ -327,7 +327,8 @@ def sizes(original):
 
 def survey_row_incomplete(observed):
     """A missing worker context/record is incomplete, even without a worker-state marker."""
-    return bool(observed.get("incomplete") or
+    return bool(type(observed.get("completed")) is not bool or
+                observed.get("incomplete") or
                 observed.get("earlier_callbacks_context") is None or
                 observed.get("worker_result_state") in
                     ("timeout", "harness_error", "missing_identity"))
@@ -652,11 +653,14 @@ def markdown(report):
         elif survey_row_incomplete(observed):
             context = observed.get("earlier_callbacks_context")
             state = observed.get("worker_result_state")
+            invalid = type(observed.get("completed")) is not bool
             detail = ("timeout" if state == "timeout" else state
                       if state in ("harness_error", "missing_identity") else
+                      "invalid completion value" if invalid else
                       "context unknown" if context is None else
                       state or "worker record incomplete")
-            outcome = (f"incomplete ({detail}; earlier-callback context not returned): "
+            not_returned = "; earlier-callback context not returned" if context is None else ""
+            outcome = (f"incomplete ({detail}{not_returned}): "
                        + (observed.get("stopped") or "")[:70])
         elif observed.get("completed"):
             context = observed.get("earlier_callbacks_context") or []
