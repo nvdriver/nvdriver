@@ -13798,6 +13798,16 @@ mod tests {
         assert_eq!(flushed(), [4]);
         assert!(ranges.as_slice()[second].pending_free, "still held for GPU 3");
         assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+
+        trees.as_mut_slice()[0].hold = TreeHold::Normal;
+        TLB_FLUSHES.with(|f| f.borrow_mut().clear());
+        // SAFETY: the test fixture is single-threaded and owns the RM API lock state that
+        // `with_rmapi_lock` takes, so the drain runs under the same lock as the earlier calls.
+        let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+        assert_eq!(flushed(), [3]);
+        for index in [slot, second] {
+            assert!(!ranges.as_slice()[index].pending_free, "range {index} still pending");
+        }
         release_real_flush_fixture();
     }
 
