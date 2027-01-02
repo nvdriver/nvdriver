@@ -118,6 +118,35 @@ class DesktopStockModulesTests(unittest.TestCase):
             self.assertIn("driver_version=580.178.04", insmods)
             self.assertNotIn("driver_version=580.196.07", insmods)
 
+    def test_bind_preserves_existing_capability_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for name in ("sys", "modules", "firmware", "caps"):
+                (work / name).mkdir()
+            (work / "cmdline").touch()
+            (work / "devices").write_text("Character devices:\n240 nvidia-caps\n")
+            # Use private character devices and supply the NVIDIA numbers without privileged mknod.
+            (work / "hooks").write_text(
+                "stat() { case $3 in *cap*) printf 'f0:%x\\n' \"${3##*cap}\" ;;"
+                " *) command stat \"$@\" ;; esac; }\n"
+                "chmod() { echo \"$*\" >> /work/changes; }\n"
+                "mknod() { echo \"$*\" >> /work/changes; }\n"
+            )
+            (work / "loader").write_text(
+                "NV_RS_BIND_ALLOW_NONHOST_NS=1 bash /work/helper --bind --only nvidiactl\n"
+            )
+            (work / "helper").write_bytes((ROOT / "tools/bind_dev_nodes.sh").read_bytes())
+            mounts = ["--ro-bind", str(work / "devices"), "/proc/devices",
+                      "--symlink", "/dev/null", "/dev/nvidia-rs-rmapi-ctl",
+                      "--dev-bind", "/dev/null", "/dev/nvidiactl",
+                      "--dir", "/dev/nvidia-caps"]
+            for minor in (1, 2):
+                mounts.extend(["--dev-bind", "/dev/null", f"/dev/nvidia-caps/nvidia-cap{minor}"])
+            proc = _run_boot_loader(work, mounts)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual((work / "changes").read_text(),
+                             "-m 400 /dev/nvidia-caps/nvidia-cap4323 c 240 4323\n")
+
     def test_caps_nodes_are_made_between_the_core_and_the_display_modules(self) -> None:
         # bind_dev_nodes.sh needs nvidia_rs's character devices and refuses once stock nvidia-drm is loaded. Its failure
         # or nodes that are missing afterwards are reported and do not stop the boot.
