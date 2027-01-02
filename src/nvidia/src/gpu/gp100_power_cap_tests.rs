@@ -1,4 +1,5 @@
 extern crate std;
+
 use super::*;
 use std::vec::Vec;
 
@@ -244,6 +245,35 @@ fn the_floor_warning_resets_after_leaving_the_floor() {
         }
     )
     .is_empty());
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+}
+
+#[test]
+fn the_floor_warning_resets_after_an_idle_drop() {
+    let mut governor = Governor::NEW;
+    let at_floor = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR)
+    };
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    // Idle drop to rung 0 (below the floor), then a new stay at the floor warns again.
+    let idle = Input {
+        free: 0,
+        ..input(40_000, 0)
+    };
+    assert!(run(&mut governor, 2, idle).is_empty());
     assert_eq!(
         run(&mut governor, WINDOW as u32, at_floor),
         [Decision::Floor {

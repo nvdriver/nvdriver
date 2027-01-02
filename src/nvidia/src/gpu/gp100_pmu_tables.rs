@@ -886,10 +886,6 @@ struct PwrDevices {
     smask: u32,
     top: u16,
     has_rel_table: bool,
-    /// True when the sub-group entries are safe to emit (always true when backed by a
-    /// VBIOS `PWR_CHRELATIONSHIP` table; for synthetic tables without one, true only
-    /// when type-2 `(a, b)` input pairs do not collide).
-    subgroup_safe: bool,
 }
 
 fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
@@ -939,7 +935,6 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     // directly from the VBIOS PWR_CHRELATIONSHIP entries (`type`, `chIdx`, `weight`).
     let (mut smask, mut top) = (0u32, 0u16);
     let has_rel_table = rel_n > 0;
-    let mut subgroup_safe = true;
     if has_rel_table {
         let rel_base = t + hs + n * es;
         let mut j = 0;
@@ -966,8 +961,6 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     } else {
         // Fallback for synthetic VBIOS tables without a trailing relationship section:
         // derive sub-group indices from type-2 `(first, last)` pairs only when disjoint.
-        // If two type-2 devices share an input, skip emitting colliding sub-group entries.
-        let mut claimed = [false; 32];
         let mut i = 0;
         while i < n {
             let v = t + hs + i * es;
@@ -977,19 +970,13 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
                 if a != 0 || b != 1 || mask & 3 != 3 {
                     return None;
                 }
-                if claimed[a as usize] || claimed[b as usize] {
-                    subgroup_safe = false;
+                if smask != 0 {
+                    return None;
                 }
-                claimed[a as usize] = true;
-                claimed[b as usize] = true;
-                smask |= 1 << a | 1 << b;
-                top = top.max(u16::from(a) + 1).max(u16::from(b) + 1);
+                smask = 3;
+                top = 2;
             }
             i += 1;
-        }
-        if !subgroup_safe {
-            smask = 0;
-            top = 0;
         }
     }
 
@@ -1005,7 +992,6 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         smask,
         top,
         has_rel_table,
-        subgroup_safe,
     })
 }
 
@@ -1125,7 +1111,7 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             }
             j += 1;
         }
-    } else if d.subgroup_safe {
+    } else {
         let mut i = 0;
         while i < d.n {
             let v = d.t + d.hs + i * d.es;

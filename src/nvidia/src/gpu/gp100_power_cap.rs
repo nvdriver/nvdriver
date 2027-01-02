@@ -1,16 +1,15 @@
 //! GP100 (Tesla P100): the board power cap (`nvidia-smi -pl <W>`) as a host-side governor on top
-//! of the application clock limit (module parameter `gp100_pwr_cap`, report 41).
+//! of the application clock limit (`gp100_app_clock`).
 //!
-//! NVIDIA's own power policies (PMGR class 0x29) halt the PMU firmware under our plan (report 37
-//! addendum B), so the cap is kept by the host (stock divergence SD-5250): from the board power
-//! NVIDIA's firmware measures
-//! (the 1 s PMGR status reading, `gp100_pmgr`, or the INA3221 readings over `gp100_pmu_i2c`),
-//! the governor lowers a ceiling over the plan's rungs one rung at a time, and the application
-//! clock limit's own checked moves
-//! (`gp100_app_clock::target_rung`, `Rtos::follow_limit`) take the card there. Nothing here
-//! writes a register or asks for a voltage: the governor only ever lowers the rung the limit
-//! moves aim at, never below the floor rung (`gp100_app_clock::floor_rung`, 797 MHz) and never
-//! above the rung they would hold without it.
+//! NVIDIA's power policies (PMGR class 0x29) halt the PMU firmware under our plan, so the
+//! host keeps the cap (stock divergence SD-5250, also documented in SD-5108). Nothing calls
+//! this yet. `GpuFacts::has_power_governor` still refuses `nvidia-smi -pl` on GP100 (SD-155).
+//!
+//! The governor lowers a ceiling over the card's VBIOS clock plan one rung at a time.
+//! The application clock limit's checked moves take the card there, bounded by the floor
+//! and the rung it would hold without the cap. A fast transient can exceed the limit.
+//! The caller supplies live board power from PMGR or the read-only INA3221 I2C poll.
+//! A retry, stopped poll or missing poll gives `None` for that second.
 //!
 //! The rules (`Governor::tick`, once a second with the reading):
 //! - active only with a cap below the default (`active_cap`) and a live reading;
@@ -210,6 +209,10 @@ impl Governor {
             self.restart();
             self.held = NONE;
             self.waited = false;
+            // Below the floor the card has left its floor stay: the next stay warns again.
+            if input.held < input.floor {
+                self.floor_warned = false;
+            }
             return Decision::None;
         }
         let held = compact(input.held);

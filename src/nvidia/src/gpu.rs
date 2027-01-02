@@ -113,6 +113,7 @@ pub mod gm107_gddr5_timings;
 pub mod gm107_p0_boost;
 pub mod gmmu_fault_buffer_size;
 pub mod gp100_acr;
+pub mod gp100_app_clock;
 pub mod gp100_board_ids;
 pub mod gp100_clock_domains;
 pub mod gp100_clock_plan;

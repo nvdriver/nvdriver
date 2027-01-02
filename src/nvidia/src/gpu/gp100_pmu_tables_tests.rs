@@ -250,6 +250,14 @@ fn pwr_device_refuses_missing_synthetic_targets() {
     assert!(pwr_device_status_shape(&vbios(&rom)).is_none());
     rom[0x414] = 1;
     assert!(run(&rom, 0x28).is_some());
+    assert_eq!(pwr_device_status_shape(&vbios(&rom)), Some((7, 2)));
+
+    // A second summation claims the same synthetic entries 0 and 1.
+    rom[0x403] = 4;
+    rom[0x434] = 2;
+    rom[0x443] = 1;
+    assert!(run(&rom, 0x28).is_none());
+    assert!(pwr_device_status_shape(&vbios(&rom)).is_none());
 }
 
 #[test]

@@ -2937,7 +2937,7 @@ fn uflush_checked_pci(pci: *mut c_void, reg: u64, mask: u32) -> Result<(), NvSta
 fn uflush_wait_pci(pci: *mut c_void, reg: u64, mask: u32) -> Result<(), NvStatus> {
     for _ in 0..10_000 {
         let v = pci_read32_checked(pci, reg)?;
-        if v == u32::MAX || v >> 20 == 0xbad {
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) {
             return Err(status::INVALID_STATE);
         }
         if v & mask == 0 {
@@ -2950,7 +2950,7 @@ fn uflush_wait_pci(pci: *mut c_void, reg: u64, mask: u32) -> Result<(), NvStatus
 fn wait_gv100_mmu_pci(pci: *mut c_void, mask: u32) -> Result<(), NvStatus> {
     for _ in 0..10_000 {
         let state = pci_read32_checked(pci, 0x10_0c80)?;
-        if state == u32::MAX || state >> 20 == 0xbad {
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(state) {
             return Err(status::INVALID_STATE);
         }
         if state & mask != 0 {
@@ -8141,7 +8141,7 @@ impl LiveEngine {
 
     fn read_uvm_ccsr_status(&self, reg: u64) -> Result<u32, NvStatus> {
         let value = self.pci_read32_checked(reg)?;
-        if value == u32::MAX || value >> 20 == 0xbad {
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value) {
             return Err(status::RESOURCE_LOST);
         }
         Ok(value)
@@ -13437,7 +13437,7 @@ impl LiveEngine {
             }
             MmioOp::Read32 { reg } => {
                 let v = self.pci_read32_checked(u64::from(reg))?;
-                if v == u32::MAX || v >> 20 == 0xbad {
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) {
                     return Err(status::INVALID_STATE);
                 }
                 Ok(v)
@@ -13445,7 +13445,7 @@ impl LiveEngine {
             MmioOp::Poll32 { reg, mask, expect } => {
                 for _ in 0..10_000 {
                     let v = self.pci_read32_checked(u64::from(reg))?;
-                    if v == u32::MAX || v >> 20 == 0xbad {
+                    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) {
                         return Err(status::INVALID_STATE);
                     }
                     if (v & mask) == expect {
@@ -13462,7 +13462,7 @@ impl LiveEngine {
     fn poll_mmu_ctrl_checked(&self, ready: fn(u32) -> bool) -> Result<(), NvStatus> {
         for _ in 0..10_000 {
             let v = self.pci_read32_checked(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL))?;
-            if v == u32::MAX || v >> 20 == 0xbad {
+            if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) {
                 return Err(status::INVALID_STATE);
             }
             if ready(v) {
