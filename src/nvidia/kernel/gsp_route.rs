@@ -8341,7 +8341,11 @@ pub(crate) fn rewrite_dma_maps(node: &Node, gpu: u32, client: u32, handle: u32) 
         if !objs::has_vas_root_for_space(g, rec.space_pdb, rec.space_id) {
             return false;
         }
-        let Ok(access_ro) = nv_rs_core::rmapi::memory::dma_map_read_only(&mem.backing, made.flags) else {
+        let Ok(access_ro) = nv_rs_core::rmapi::memory::dma_map_read_only(
+            &mem.backing,
+            mem.device_read_only,
+            made.flags,
+        ) else {
             return false;
         };
         // Alive as long as the mapping: a free of the virtual object unmaps it.

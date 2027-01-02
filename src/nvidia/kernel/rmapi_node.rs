@@ -17403,7 +17403,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
             return EINVAL;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let caller_pid = nv_rs_os_tgid();
+        let caller_pid = set_negotiation_caller(&mut *node);
         #[cfg(nv_rs_edu_guest)]
         let caller_pid = 0u32;
         let call = Call {
@@ -19894,7 +19894,7 @@ unsafe fn execute(
         ptr::write(build_major, 0);
         let top = block(top, top_length);
         #[cfg(not(nv_rs_edu_guest))]
-        let caller_pid = nv_rs_os_tgid();
+        let caller_pid = set_negotiation_caller(&mut *node);
         #[cfg(nv_rs_edu_guest)]
         let caller_pid = 0u32;
         let caller = Caller {
@@ -21475,8 +21475,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_hint_caller_version(
         let s = slice::from_raw_parts(version, len.min(63));
         let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
         let _ver_guard = VersionLockGuard::acquire();
+        #[cfg(not(nv_rs_edu_guest))]
+        set_negotiation_caller(&mut *node);
         (&mut *node).hint_caller_build_version(file_owner, pid, &s[..end])
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn set_negotiation_caller(node: &mut Node) -> u32 {
+    // SAFETY: Both helpers read the current process during the locked request.
+    let (pid, start_time) = unsafe { (nv_rs_os_tgid(), nv_rs_current_start_time()) };
+    node.set_caller_start_time(start_time);
+    pid
 }
 
 /// Publishes a driver-version configuration update while holding [`VersionLockGuard`],

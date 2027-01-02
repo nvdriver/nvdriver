@@ -4861,6 +4861,19 @@ fn read_only_user_pages_never_get_a_writable_dma_map() {
     assert!(log[0].ends_with(" ro=1"));
 }
 
+#[test]
+fn reused_tgid_does_not_inherit_a_live_files_version() {
+    let mut node = Node::new();
+    node.configure_version_for_test(false, true, b"580.178.04");
+    node.set_caller_start_time(100);
+    assert_eq!(node.hint_caller_build_version(1, 42, b"620.85.02"), 0);
+    assert!(node.userspace_from_r620_for_caller(2, 2, 42, None));
+
+    node.set_caller_start_time(200);
+    assert!(!node.userspace_from_r620_for_caller(2, 2, 42, None));
+    assert!(node.userspace_from_r620_for_caller(1, 1, 42, None));
+}
+
 /// The shared decision: only DEVICE_READ_ONLY backing refuses; ACCESS READ_ONLY gives
 /// read-only PTEs on any backing.
 #[test]
@@ -4943,7 +4956,9 @@ fn modeset_video_uses_pre_turing_allocation_settings() {
 fn ga10x_dma_map_call_sites_use_the_read_only_decision() {
     let route = include_str!("../../kernel/gsp_route.rs");
     let prepare = fn_body(route, "prepare_ga10x_dma_map");
-    assert!(prepare.contains("memory::dma_map_read_only(&mem.backing, mem.device_read_only, flags)"));
+    assert!(
+        prepare.contains("memory::dma_map_read_only(&mem.backing, mem.device_read_only, flags)")
+    );
     let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     // The decision travels in `Ga10xDmaMap` from the checks to the PTE writes.
     assert!(flat(prepare).contains("space, access_ro, }))"));
@@ -4954,7 +4969,7 @@ fn ga10x_dma_map_call_sites_use_the_read_only_decision() {
         "let eff_ro = read_only || shared || access_ro || ",
         "node.classes.rusd.is_buffer(mem.gpu, pages);"
     )));
-    assert!(map.contains("read_only || access_ro || mem.user_pages_read_only(writable),"));
+    assert!(map.contains("read_only || access_ro,"));
     for caller in ["exec_mm_map", "post_map_memory_dma"] {
         let body = fn_body(route, caller);
         assert!(body.contains("prepare_ga10x_dma_map(") && body.contains("map_dma_ga10x("));
