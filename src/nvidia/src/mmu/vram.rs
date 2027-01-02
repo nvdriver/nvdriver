@@ -814,7 +814,7 @@ pub const fn no_vram_size_log(
         None => false,
     };
     if opt_in_would_admit && !cold_post_option {
-        b"GPU not started: its memory size cannot be measured; if the system firmware did not initialize this card, see pascal_cold_post_unverified in docs/MODULE_PARAMETERS.md\0"
+        b"GPU not started: its memory size cannot be measured; if the system firmware did not initialize this card, Pascal cold POST requires runtime_engines=1; see pascal_cold_post_unverified in docs/MODULE_PARAMETERS.md\0"
     } else if matches!(chip, ChipId::Gp100)
         && !cold_post_option
         && pci_device == (crate::gpu::gp100_cold_post::P100_PCI_ID >> 16) as u16
@@ -948,6 +948,7 @@ fn the_refusal_names_the_cold_post_option_only_where_it_can_help() {
     assert!(names(Gp107, 0x1c81, false));
     assert!(names(Gp106, 0x1c20, false));
     assert!(names(Gp102, 0x1b07, false)); // P102-100: unverified GP102 opt-in
+    assert!(has(Gp102, 0x1b07, false, "requires runtime_engines=1"));
     assert!(!names(Gp102, 0x1b07, true)); // already on
     assert!(!names(Gp107, 0x1c81, true)); // already on
     assert!(!names(Gp104, 0x1b80, false)); // GTX 1080: refused with the option too
