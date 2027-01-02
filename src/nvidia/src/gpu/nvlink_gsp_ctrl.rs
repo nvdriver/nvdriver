@@ -98,6 +98,9 @@ pub struct KernelNvlinkLite {
     pub l2_power_state: bool,
     /// `pGpu->idInfo.PCIDeviceID`: device ID << 16 | vendor ID.
     pub pci_device_id: u32,
+    /// `nvlinkLinks[i].ipVerDlPl` from `linkInfo[i]` (`knvlinkCopyNvlinkDeviceInfo_IMPL`, `kernel_nvlink.c` A :1856),
+    /// for the links the core library may register ([`super::nvlink_core::MAX_LINKS`]).
+    pub ip_ver_dlpl: [u32; super::nvlink_core::MAX_LINKS],
 }
 
 impl KernelNvlinkLite {
@@ -113,6 +116,7 @@ impl KernelNvlinkLite {
         nvlink_enabled: false,
         l2_power_state: false,
         pci_device_id: 0,
+        ip_ver_dlpl: [0; super::nvlink_core::MAX_LINKS],
     };
 
     /// The state stock's StateLoad leaves on a GA10x GeForce after discovery (module comment): every discovered link
@@ -135,6 +139,7 @@ impl KernelNvlinkLite {
             nvlink_enabled: true,
             l2_power_state: false,
             pci_device_id,
+            ip_ver_dlpl: [0; super::nvlink_core::MAX_LINKS],
         }
     }
 }
@@ -175,8 +180,8 @@ pub fn discover<T: ProbeTransport>(
         Ok((st, _)) => return Err(absent(CMD_GET_NVLINK_DEVICE_INFO, u64::from(st))),
         Err(e) => return Err(absent(CMD_GET_NVLINK_DEVICE_INFO, e as i64 as u64)),
     }
-    let dev =
-        gsp::decode_device_info(layout, block).ok_or(absent(CMD_GET_NVLINK_DEVICE_INFO, 0))?;
+    let (dev, state) = copy_device_info(layout, block, pci_device_id)
+        .ok_or(absent(CMD_GET_NVLINK_DEVICE_INFO, 0))?;
     for idx in 0..MAX_IOCTRLS {
         if dev.ioctrl_mask & (1 << idx) == 0 {
             continue;
@@ -189,11 +194,24 @@ pub fn discover<T: ProbeTransport>(
             Err(e) => return Err(absent(CMD_GET_IOCTRL_DEVICE_INFO, e as i64 as u64)),
         }
     }
-    Ok(KernelNvlinkLite::after_discovery(
-        layout,
-        &dev,
-        pci_device_id,
-    ))
+    Ok(state)
+}
+
+/// What `knvlinkCopyNvlinkDeviceInfo_IMPL` keeps of a `GET_NVLINK_DEVICE_INFO` answer (`kernel_nvlink.c` A
+/// :1836-1857): the answer's scalars, and the state [`KernelNvlinkLite::after_discovery`] builds from them with each
+/// link's `ipVerDlPl`. Stock copies it at `knvlinkIsPresent` and again at StatePreInit (`kernel_nvlinkstate.c` A :270,
+/// :319).
+pub fn copy_device_info(
+    layout: Layout,
+    block: &[u8],
+    pci_device_id: u32,
+) -> Option<(gsp::DeviceInfo, KernelNvlinkLite)> {
+    let dev = gsp::decode_device_info(layout, block)?;
+    let mut state = KernelNvlinkLite::after_discovery(layout, &dev, pci_device_id);
+    for (i, v) in state.ip_ver_dlpl.iter_mut().enumerate() {
+        *v = gsp::decode_device_link(layout, block, i).map_or(0, |l| l.ip_ver_dlpl);
+    }
+    Some((dev, state))
 }
 
 /// The caller's layout of `GET_NVLINK_CAPS`, by its size.
@@ -401,8 +419,7 @@ pub fn status_links(state: &KernelNvlinkLite) -> LinkMask {
     }
 }
 
-/// The far end of a link, as the core library's discovery leaves it (`remoteEndInfo`, A :951-961). Nothing gives
-/// one yet on the GSP route: the core library does not run.
+/// The far end of a link, as the core library's discovery leaves it (`remoteEndInfo`, A :945-954).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RemoteEnd {
     pub link_number: u8,
@@ -415,6 +432,18 @@ pub struct RemoteEnd {
     pub pci_device_id: u32,
     /// `knvlinkIsP2pLoopbackSupportedPerLink`.
     pub loopback_supported: bool,
+}
+
+/// What STATUS reads of a link from KernelNvlink and the core library (A :940-959): `None` for a link without them
+/// (no core library: `status` mode, stock divergence SD-301).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoreLink {
+    /// `nvlinkLinks[i].laneRxdetStatusMask`, the lanes receiver detect found.
+    pub lane_rxdet_status_mask: u32,
+    /// `core_link->localSid`, when the link is registered in the core library.
+    pub local_sid: Option<u64>,
+    /// The far end, when discovery found the link connected.
+    pub remote: Option<RemoteEnd>,
 }
 
 /// GSP-RM's answer to `GET_LINK_AND_CLOCK_INFO`, in the firmware's layout.
@@ -470,6 +499,7 @@ mod link {
     pub const REMOTE_LINK_NUMBER: usize = 0x3a;
     pub const LOCAL_LINK_NUMBER: usize = 0x3b;
     pub const REMOTE_LINK_SID: usize = 0x40;
+    pub const LOCAL_LINK_SID: usize = 0x48;
     pub const LANE_RXDET: usize = 0x50;
     pub const MIN_L1: usize = 0x54;
     pub const MAX_L1: usize = 0x58;
@@ -503,8 +533,8 @@ const fn status_version(ip: u32, layout: &StatusLayout) -> u8 {
 
 /// `subdeviceCtrlCmdBusGetNvlinkStatus_IMPL` (A :726-985, B :739-998) for a bare-metal GPU without MIG, after its
 /// `GET_LINK_AND_CLOCK_INFO` (for [`status_links`]) was answered: writes what stock writes and keeps the caller's
-/// other bytes (`bSublinkStateInst`, the UUIDs, the SIDs of unconnected links, records of other links). `remote`
-/// gives the far end of a link the core library found connected. `None` for a block of another size.
+/// other bytes (`bSublinkStateInst`, the UUIDs, the SIDs of unconnected links, records of other links). `core` gives
+/// what the core library keeps of a link ([`CoreLink`]). `None` for a block of another size.
 ///
 /// Where the firmware's `GET_LINK_AND_CLOCK_INFO` has no `nvlpwIdx` (A) and the caller's block does (595, 620), each
 /// link's `nvlpwIdx` is its index and `enabledNvlpwMask` the enabled links, as 620.85.02 GSP-RM answered on a GA102
@@ -513,7 +543,7 @@ pub fn encode_status(
     state: &KernelNvlinkLite,
     gpu_id: u32,
     lc: Option<LinkAndClock<'_>>,
-    remote: impl Fn(usize) -> Option<RemoteEnd>,
+    core: impl Fn(usize) -> Option<CoreLink>,
     out: &mut [u8],
 ) -> Option<()> {
     let l = StatusLayout::for_len(out.len())?;
@@ -555,7 +585,8 @@ pub fn encode_status(
         let v = lc.link(i);
         let at = l.links_at + i * l.stride;
         let rec = &mut out[at..at + l.stride];
-        let rem = remote(i);
+        let cl = core(i);
+        let rem = cl.and_then(|c| c.remote);
         let mut tbl = [0u8; CAPS_TBL_SIZE];
         if state.nvlink_enabled {
             set(&mut tbl, caps::VALID);
@@ -608,8 +639,15 @@ pub fn encode_status(
         rec[link::REMOTE_LINK_NUMBER] = link::REMOTE_LINK_INVALID;
         idx::put_u64(rec, link::REMOTE + dev::DEVICE_TYPE, DEVICE_TYPE_NONE);
         rec[link::LOCAL_LINK_NUMBER] = i as u8;
-        // the core library's receiver-detect lanes: none without it
-        idx::put_u32(rec, link::LANE_RXDET, 0);
+        // the core library's receiver-detect lanes (none without it) and the link's SID (the caller's without it)
+        idx::put_u32(
+            rec,
+            link::LANE_RXDET,
+            cl.map_or(0, |c| c.lane_rxdet_status_mask),
+        );
+        if let Some(sid) = cl.and_then(|c| c.local_sid) {
+            idx::put_u64(rec, link::LOCAL_LINK_SID, sid);
+        }
         super::nvlink::put_local_device_info(rec, 0, gpu_id, state.pci_device_id);
         idx::put_u32(rec, link::LINK_CLOCK_KHZ, v.link_clock_khz);
         idx::put_u32(rec, link::REF_CLK_KHZ, ref_clk_khz);

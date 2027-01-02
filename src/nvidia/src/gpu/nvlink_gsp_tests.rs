@@ -419,11 +419,13 @@ fn mode_parses_the_parameter() {
     assert_eq!(Mode::parse(b"probe\n"), Some(Mode::Probe));
     assert_eq!(Mode::parse(b"status"), Some(Mode::Status));
     assert_eq!(Mode::parse(b" status\n"), Some(Mode::Status));
+    assert_eq!(Mode::parse(b"train"), Some(Mode::Train));
+    assert_eq!(Mode::parse(b"train\n"), Some(Mode::Train));
     for v in [
         &b"1"[..],
         b"on",
         b"Probe",
-        b"train",
+        b"Train",
         b"Status",
         b"probe,status",
     ] {
