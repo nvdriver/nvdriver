@@ -381,7 +381,7 @@ int main(void) {
     assert(nv_rs_semsurf_signal_dwork.pending);
     /* Inline -ENOENT path drains pending first, waiting for a busy RM in place, then signals val=1. */
     mock_eagain_budget = 2;
-    nv_rs_semsurf_drain_pending(&gem, true);
+    assert(nv_rs_semsurf_drain_pending(&gem, true) == 0);
     assert(!gem.fence_signal_retry_armed);
     assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 0, 1) == 0);
     assert(signaled_log_n == 2 && signaled_log[0] == 5 && signaled_log[1] == 1);

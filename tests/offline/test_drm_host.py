@@ -4460,11 +4460,25 @@ TEST_HARNESS_C = textwrap.dedent(
             assert(mock_pending_dwork_count() == 1 && mock_pending_dwork_delay(0) > 0);
         }
 
-        /* Trigger A's delayed retry work: succeeds now and clears pending work. */
-        M.semsurf_fail_remaining = 0;
+        /* The already-signaled fence takes the inline path. Exhaust all 20
+         * attempts on A's FIFO head, leaving the next advance free to succeed. */
+        struct uapi_semsurf_fence_wait later = {
+            .fence_context_handle = ctx_a.handle, .fd = 21,
+            .pre_wait_value = 0, .post_wait_value = 1,
+        };
+        int calls_before = M.semsurf_advance_calls;
+        M.semsurf_fail_remaining = 20;
+        assert(find_ioctl(drv, 0x16)(dev, &later, &fp) == -EAGAIN);
+        assert(M.semsurf_advance_calls == calls_before + 20);
+        assert(M.semsurf_fail_remaining == 0 && M.last_semsurf_signaled_val == 31);
+        assert(mock_pending_dwork_count() == 1 && mock_pending_dwork_delay(0) > 0);
+
+        /* The older advance succeeds before the caller retries the inline wait. */
         mock_run_delayed_work(M.last_delayed_work);
         assert(M.last_semsurf_signaled_val == 11);
         assert(mock_pending_dwork_count() == 0);
+        assert(find_ioctl(drv, 0x16)(dev, &later, &fp) == 0);
+        assert(M.last_semsurf_signaled_val == 1);
 
         /* Re-arm A's retry work and verify context close cancels it cleanly. */
         struct dma_fence *fence_a2 = kzalloc(sizeof(*fence_a2), GFP_KERNEL);
@@ -4502,11 +4516,15 @@ TEST_HARNESS_C = textwrap.dedent(
         dma_fence_put(fence_b);
         dma_fence_put(fence_a2);
         dma_fence_put(fence_b2);
-        close_handle(&fp, ctx_b.handle);
-        assert(mock_pending_dwork_count() == 0);
-        drv->postclose(dev, &fp);
+        /* Keep the device alive across mock exit for the final handle cleanup.
+         * Closing B first would cancel the timer via the context close path. */
+        drm_dev_get(dev);
+        assert(mock_pending_dwork_count() == 1 && mock_pending_dwork_delay(0) > 0);
         mock_drm_module_exit();
         assert(mock_pending_dwork_count() == 0);
+        close_handle(&fp, ctx_b.handle);
+        drv->postclose(dev, &fp);
+        drm_dev_put(dev);
         mock_drm_assert_clean();
     }
 

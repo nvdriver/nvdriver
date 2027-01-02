@@ -3669,7 +3669,7 @@ static int nv_rs_semsurf_signal_retry(struct nv_rs_gem_object *ctx_gem,
 
 /* `may_wait`: the ioctl retries a busy RM in place, so that its own advance stays behind the queued ones. The workers
  * try once and leave a busy RM to the context's retry work. */
-static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem, bool may_wait)
+static int nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem, bool may_wait)
 {
 	lockdep_assert_held(&ctx_gem->fence_signal_mutex);
 	for (;;) {
@@ -3718,7 +3718,7 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem, bool m
 					list_add(&wcb->node, &ctx_gem->fence_signal_list);
 					nv_rs_semsurf_schedule_ctx_retry_locked(ctx_gem, next_delay);
 					spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
-					return;
+					return rc;
 				}
 				spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
 			} else if (rc < 0) {
@@ -3729,6 +3729,7 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem, bool m
 		}
 		nv_rs_semsurf_put_wcb(wcb);
 	}
+	return 0;
 }
 
 static void nv_rs_semsurf_ctx_retry_fn(struct work_struct *work)
@@ -4917,12 +4918,12 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		/* Input fence is already signaled; flush any older queued
 		 * signals for this context first so inline completion stays ordered. */
 		mutex_lock(&ctx_gem->fence_signal_mutex);
-		nv_rs_semsurf_drain_pending(ctx_gem, true);
+		ret = nv_rs_semsurf_drain_pending(ctx_gem, true);
 		if (READ_ONCE(ctx_gem->fence_ctx_closing) ||
 		    READ_ONCE(ctx_gem->fence_ctx_gen) != ctx_gen ||
 		    nv_rs_drm_exiting) {
 			ret = -ENODEV;
-		} else {
+		} else if (!ret) {
 			ret = nv_rs_semsurf_signal_retry(ctx_gem, ctx_gem->semsurf,
 							 ctx_gem->fence_sem_index,
 							 p->pre_wait_value, p->post_wait_value);
