@@ -1114,6 +1114,8 @@ struct nv_rs_rmapi_file {
     /* A PCI BAR mapping of this file: the page offset of its VMAs, 0 before the first mmap (nv_rs_rmapi_io_lock). */
     unsigned long io_pgoff;
     struct list_head io_link;
+    /* That mapping's range is registered as write-combined until the file is released (nv_rs_rmapi_io_lock). */
+    bool io_wc_registered;
     /* Active dynamic BAR1 mapping attached to this GPU file (protected by nv_rs_dyn_bar1_lock). */
     struct nv_rs_dyn_bar1_map *dyn_bar1_map;
     wait_queue_head_t wait;
@@ -12889,6 +12891,8 @@ static void nv_rs_rmapi_finish_kcb_joins_unlocked(struct nv_rs_kcb_join_batch *j
 }
 #endif
 
+static void nv_rs_rmapi_io_free_wc(const struct nv_rs_file_map_record *mapping);
+
 static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -12921,6 +12925,8 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     nv_rs_rmapi_take_kcb_joins_locked(&kcb_joins);
     nv_rs_rmapi_node_unlock();
     nv_rs_rmapi_finish_kcb_joins_unlocked(&kcb_joins);
+    if (had_map && context->io_wc_registered)
+        nv_rs_rmapi_io_free_wc(&removed);
     if (had_map && removed.alloc_ptr) {
         if (removed.is_io)
             kvfree(removed.alloc_ptr);
@@ -16529,6 +16535,35 @@ static void nv_rs_rmapi_io_track(struct nv_rs_rmapi_file *context, struct vm_are
     mutex_unlock(&nv_rs_rmapi_io_lock);
 }
 
+/* For a write-combined mapping whose pages come with the faults (see nv_rs_dyn_bar1_register_wc()) or in several
+ * segments: remap_pfn_range() registers only a range that fills the VMA. */
+static void nv_rs_rmapi_io_register_wc(struct nv_rs_rmapi_file *context, const struct nv_rs_file_map_record *mapping)
+{
+    mutex_lock(&nv_rs_rmapi_io_lock);
+    if (!context->io_wc_registered) {
+        if (mapping->alloc_ptr)
+            context->io_wc_registered = nv_rs_dyn_bar1_register_wc(mapping->alloc_ptr);
+        else if (!arch_io_reserve_memtype_wc(mapping->io_phys, mapping->io_bytes))
+            context->io_wc_registered = true;
+        else
+            pr_warn_ratelimited("nvidia_rs: BAR1 mapping not registered as write-combined; CPU writes will be slow\n");
+    }
+    mutex_unlock(&nv_rs_rmapi_io_lock);
+}
+
+static void nv_rs_rmapi_io_free_wc(const struct nv_rs_file_map_record *mapping)
+{
+    const struct nv_rs_io_scatter *sc = mapping->alloc_ptr;
+    u32 i;
+
+    if (!sc) {
+        arch_io_free_memtype_wc(mapping->io_phys, mapping->io_bytes);
+        return;
+    }
+    for (i = 0; i < sc->count; i++)
+        arch_io_free_memtype_wc(sc->segs[i].io_phys, sc->segs[i].io_bytes);
+}
+
 static int nv_rs_rmapi_minor_of(u32 gpu_id)
 {
     unsigned long flags;
@@ -16692,6 +16727,8 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             put_device(plat_dev);
             return rc;
         }
+        if (mapping.caching == 2)
+            nv_rs_rmapi_io_register_wc(context, &mapping);
         /* A pause finds the pages of a mapping only once mmap() has returned, and an idle sleep can come at any time. */
         if (READ_ONCE(nv_rs_rmapi_io_paused[context->gpu]) ||
             nv_rs_idle_maps_by_fault(READ_ONCE(nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id))) {
