@@ -3912,36 +3912,68 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let existing_live =
             self.classes
                 .find_dma_map(plan.client, plan.dma, plan.handle, plan.va_aligned);
-        let mut mapped_bytes = 0u64;
-        let mut failed_extent_len = 0u64;
-        match self.classes.memory.visit_video_range(
-            &plan.mem,
-            plan.mem_off_aligned,
-            plan.map_len_aligned,
-            |cur, phys, chunk| {
-                let dst_va = plan.va_aligned.checked_add(cur).ok_or(status::NO_MEMORY)?;
-                let seg_len = chunk.min(plan.map_len.saturating_sub(cur));
-                let st = engine.map_space_vram_with_flags_for_space(
-                    plan.gpu,
-                    plan.space_pdb,
-                    plan.space_id,
+        // Keep the per-extent mapping body out of line so this function's frame does not
+        // absorb the 10-argument mapping call's outgoing stack arguments.
+        struct VideoScatterMap<'a> {
+            engine: &'a mut dyn Engine,
+            plan: &'a DmaMapExecPlan,
+            kind: u8,
+            read_only: bool,
+            volatile: bool,
+            mapped_bytes: u64,
+            failed_extent_len: u64,
+        }
+
+        impl VideoScatterMap<'_> {
+            #[inline(never)]
+            fn map_extent(&mut self, cur: u64, phys: u64, chunk: u64) -> Result<(), NvStatus> {
+                let dst_va = self
+                    .plan
+                    .va_aligned
+                    .checked_add(cur)
+                    .ok_or(status::NO_MEMORY)?;
+                let seg_len = chunk.min(self.plan.map_len.saturating_sub(cur));
+                let st = self.engine.map_space_vram_with_flags_for_space(
+                    self.plan.gpu,
+                    self.plan.space_pdb,
+                    self.plan.space_id,
                     dst_va,
                     phys,
                     seg_len,
-                    kind,
-                    read_only,
-                    volatile,
-                    plan.dma_sparse,
+                    self.kind,
+                    self.read_only,
+                    self.volatile,
+                    self.plan.dma_sparse,
                 );
                 if st == status::OK {
-                    mapped_bytes = mapped_bytes.saturating_add(chunk);
+                    self.mapped_bytes = self.mapped_bytes.saturating_add(chunk);
                     Ok(())
                 } else {
-                    failed_extent_len = chunk;
+                    self.failed_extent_len = chunk;
                     Err(st)
                 }
-            },
-        ) {
+            }
+        }
+
+        let mut scatter = VideoScatterMap {
+            engine,
+            plan,
+            kind,
+            read_only,
+            volatile,
+            mapped_bytes: 0,
+            failed_extent_len: 0,
+        };
+        let visit = self.classes.memory.visit_video_range(
+            &plan.mem,
+            plan.mem_off_aligned,
+            plan.map_len_aligned,
+            |cur, phys, chunk| scatter.map_extent(cur, phys, chunk),
+        );
+        let mapped_bytes = scatter.mapped_bytes;
+        let failed_extent_len = scatter.failed_extent_len;
+        drop(scatter);
+        match visit {
             Ok(()) => Ok(status::OK),
             Err(st) => {
                 let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
