@@ -5,7 +5,7 @@ from pathlib import Path
 _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
  sys.path.insert(0, _TOOLS_DIR)
-from _bench_subprocess import BENCH_TIMEOUT, COMPILE_TIMEOUT, GIT_TIMEOUT, TOOL_TIMEOUT, run_in_process_group  # noqa: E402
+from _bench_subprocess import BENCH_TIMEOUT, COMPILE_TIMEOUT, GIT_TIMEOUT, TOOL_TIMEOUT, parse_timing_samples, run_in_process_group  # noqa: E402
 ROOT=Path(__file__).resolve().parents[1]
 SRC='src/nvidia/src/fifo/ids.rs'
 FLAGS=['--edition=2024','-C','opt-level=2','-C','overflow-checks=yes','-C','codegen-units=1']
@@ -27,15 +27,6 @@ fn main(){
 }
 '''
 def sha(x):return hashlib.sha256(x).hexdigest()
-
-def parse_timing_samples(output, label):
- samples=output.splitlines()
- if len(samples)!=11:  # The harness omits the first of twelve batches.
-  raise ValueError(f'{label}: expected 11 timing rows, got {len(samples)}')
- values=[float(sample) for sample in samples]
- if any(not math.isfinite(value) or value<0 for value in values):
-  raise ValueError(f'{label}: timing values must be finite and nonnegative')
- return values
 
 def parse_samples(output):
     samples = [float(value) for value in output.split()]

@@ -21,6 +21,7 @@ from _bench_subprocess import (  # noqa: E402
     COMPILE_TIMEOUT,
     GIT_TIMEOUT,
     TOOL_TIMEOUT,
+    parse_timing_samples,
     run_in_process_group,
 )
 
@@ -52,12 +53,6 @@ fn main() {
 '''
 
 def sha(data): return hashlib.sha256(data).hexdigest()
-
-def parse_timing_samples(output, label):
- samples=output.split()
- if len(samples)!=11:  # Twelve batches, excluding the warmup.
-  raise ValueError(f'{label}: expected 11 timing samples, got {len(samples)}')
- return list(map(float,samples))
 
 def summarize_side(pairs,name):
  samples=[pair[name] for pair in pairs]

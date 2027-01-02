@@ -7,8 +7,12 @@ class ReviewRegressionTests(unittest.TestCase):
  def test_process_output_requires_all_timed_batches(self):
   self.assertEqual(mod.parse_timing_samples('2\n'*11,'candidate'),[2.0]*11)
   for count in (10,12):
-   with self.subTest(count=count),self.assertRaisesRegex(ValueError,f'expected 11 timing samples, got {count}'):
+   with self.subTest(count=count),self.assertRaisesRegex(ValueError,f'expected 11 timing rows, got {count}'):
     mod.parse_timing_samples('2\n'*count,'candidate')
+ def test_process_output_requires_finite_nonnegative_timings(self):
+  for value in ('-1','nan','inf','-inf'):
+   with self.subTest(value=value),self.assertRaisesRegex(ValueError,'candidate: timing values must be finite and nonnegative'):
+    mod.parse_timing_samples('2\n'*10+f'{value}\n','candidate')
  def test_p99_uses_observed_batch_means(self):
   for samples,expected in (([7],7),([100,1],100),(list(range(100,0,-1)),99)):
    with self.subTest(sample_count=len(samples)):

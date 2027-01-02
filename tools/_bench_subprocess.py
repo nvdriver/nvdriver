@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""Bounded subprocess helpers shared by host benchmark scripts."""
+"""Bounded subprocess and timing-output helpers shared by host benchmark scripts."""
 
+import math
 import os
 import selectors
 import signal
@@ -15,6 +16,17 @@ BENCH_TIMEOUT = 120
 TOOL_TIMEOUT = 30
 TERM_GRACE = 5.0
 DIAG_BYTES = 1 << 20  # Newest bytes kept from each piped stream.
+
+
+def parse_timing_samples(output, label):
+    """Parse the 11 timing rows a harness prints after omitting its warmup batch."""
+    samples = output.splitlines()
+    if len(samples) != 11:  # The harness omits the first of twelve batches.
+        raise ValueError(f"{label}: expected 11 timing rows, got {len(samples)}")
+    values = [float(sample) for sample in samples]
+    if any(not math.isfinite(value) or value < 0 for value in values):
+        raise ValueError(f"{label}: timing values must be finite and nonnegative")
+    return values
 
 
 def _wait_leader_unreaped(pid, timeout):
