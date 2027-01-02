@@ -259,9 +259,8 @@ struct Chan {
     engine: u32,
     /// Bound `FERMI_VASPACE_A` handle (from `hContextShare`, `hVASpace`, parent TSG, or `DEV_DEFAULT_VAS`).
     vas: u32,
-    /// Where `vas` resolves when it is not a handle of the channel's own client ([`Chan::vas_owner`]): inherited from
-    /// a group whose record is another client's (a duplicated channel group, `tsg_dup`), the group's client and
-    /// `Device`. `0`: the channel's own client, with the channel as the object whose device's default `0` names.
+    /// The group's original client and Device for an inherited zero handle or a foreign client's VA space.
+    /// `0` selects the channel's own client and handle ([`Chan::vas_owner`]).
     vas_client: u32,
     vas_anchor: u32,
     chid: u32,
@@ -332,8 +331,7 @@ struct Chan {
 }
 
 impl Chan {
-    /// `(client, anchor)` to resolve `vas` with: a group's VA space inherited from another client's record resolves in
-    /// that client ([`Chan::vas_client`]), anything else in the channel's own.
+    /// `(client, anchor)` to resolve `vas` with, using the group's Device for its default VA space.
     fn vas_owner(&self) -> (u32, u32) {
         if self.vas_client != 0 { (self.vas_client, self.vas_anchor) } else { (self.client, self.handle) }
     }
@@ -2663,10 +2661,10 @@ pub(crate) fn channel_alloc(
         } else if chan_vas_key != 0 {
             (chan_vas_key, None)
         } else if let Some(t) = tsg_idx {
-            // the group's VA space, by its handle in the client the group was made in, which a duplicate's channel
-            // does not share (stock binds the channel to the group's `OBJVASPACE` itself, `kchannelConstruct`)
-            let owner = g.objs.tsg[t].vas_owner();
-            (g.objs.tsg[t].vas, (owner.0 != client).then_some(owner))
+            // A zero handle names the original Device's default even across Devices of one client.
+            let group = &g.objs.tsg[t];
+            let owner = group.vas_owner();
+            (group.vas, (group.vas == 0 || owner.0 != client).then_some(owner))
         } else {
             (0, None)
         };
@@ -7140,17 +7138,29 @@ pub(crate) mod tests {
     fn a_channel_under_a_duplicated_group_resolves_the_groups_va_space_in_the_groups_client() {
         let ok = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
         let alloc = fw::function::GSP_RM_ALLOC;
+        let channel = |g: &mut Ga10xGpu, client: u32, parent: u32, object: u32, userd_mem: u32| {
+            let mut user = [0; 0x170];
+            fw::wr32(&mut user, channel_layout(g).h_userd_memory, userd_mem).unwrap();
+            channel_alloc(g, client, parent, object, 0xc56f, &mut user, 0x10_0000, false,
+                          0x20_0000, 0, 0, 64, false, 5, 0, 0, 0)
+        };
+        with_zero_fb_replies(&[(alloc, &ok), (alloc, &ok)], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            // The duplicate is under another Device of client 1. Zero names Device 0xde1's default.
+            (g.objs.tsg[0].vas, g.objs.tsg[0].vas_client, g.objs.tsg[0].vas_anchor) = (0, 1, 0xde1);
+            assert_eq!(tsg_dup(g, 1, 3, 1, 0x30), Ok(()));
+            assert_eq!(channel(g, 1, 0x30, 0x20, 4), Ok(0));
+            assert_eq!(chan_vas(g, 1, 0x20), Some((1, 0, 0xde1)));
+            obj_free(g, 1, 3);
+            assert_eq!(g.objs.tsg_record(1, 0x30), Some(0));
+            assert_eq!(channel(g, 1, 0x30, 0x21, 6), Ok(0));
+            assert_eq!(chan_vas(g, 1, 0x21), Some((1, 0, 0xde1)));
+        });
         with_zero_fb_replies(&[(alloc, &ok), (alloc, &ok), (alloc, &ok)], |g| {
             g.objs.test_seed_tsg(0, 1, 3, 1);
             // client 1's group with VA space 0x77, made under its device 0xde1
             (g.objs.tsg[0].vas, g.objs.tsg[0].vas_client, g.objs.tsg[0].vas_anchor) = (0x77, 1, 0xde1);
             assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
-            let channel = |g: &mut Ga10xGpu, client: u32, parent: u32, object: u32, userd_mem: u32| {
-                let mut user = [0; 0x170];
-                fw::wr32(&mut user, channel_layout(g).h_userd_memory, userd_mem).unwrap();
-                channel_alloc(g, client, parent, object, 0xc56f, &mut user, 0x10_0000, false,
-                              0x20_0000, 0, 0, 64, false, 5, 0, 0, 0)
-            };
             assert_eq!(channel(g, 1, 3, 2, 4), Ok(0));
             assert_eq!(chan_vas(g, 1, 2), Some((1, 0x77, 2)), "the group's own client");
             assert_eq!(channel(g, 2, 0x30, 0x20, 4), Ok(0));
