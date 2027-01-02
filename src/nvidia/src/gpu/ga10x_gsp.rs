@@ -1144,36 +1144,81 @@ impl VfTlbInvalidate {
     }
 }
 
-/// GB20x PF: sysmembar, dirty writeback, then invalidate clean sysmem lines.
-/// The request read starts each operation. Stock memdescFlushGpuCaches ignores
-/// operation status, including a timeout, but attachment loss ends MMIO.
-pub fn gb20x_evict_sysmem(
+/// Hopper+ (`GH100`/`GB10x`/`GB20x`/`GR100`) `NV_XAL_EP_ZB_UFLUSH_L2_FLUSH_DIRTY`
+/// (`XAL_BASE 0x10_f000 + 0x810`, `_COMPLETED` at `+4`).
+pub const XAL_UFLUSH_L2_FLUSH_DIRTY: u32 = 0x10_f810;
+/// Hopper+ `NV_VIRTUAL_FUNCTION_PRIV_FUNC_L2_SYSMEM_INVALIDATE`
+/// (`VF 0xb8_0000 + 0xf10`, `_COMPLETED` at `+4`).
+pub const VF_L2_SYSMEM_INVALIDATE: u32 = 0xb8_0f10;
+
+/// Polls Hopper+ XAL/VF UFLUSH token register pairs `(req, req + 4)` (`kmemsysDoCacheOp_GH100`,
+/// `kern_mem_sys_gh100.c:45-185`): reading `req` starts the operation and yields the start token;
+/// `req + 4` is polled until [`xal_uflush_completed`]. A failed or bus-lost (`u32::MAX`) read stops
+/// immediately; a timed-out register is recorded (first stuck register wins) while remaining
+/// registers still execute, matching stock `kmemsysCacheOp_GH100`.
+fn xal_uflush_evict_regs(
+    regs: &[u32],
     mut read: impl FnMut(u32) -> Option<u32>,
     mut expired: impl FnMut() -> bool,
-) -> bool {
-    let mut completed = true;
+) -> Option<u32> {
+    let mut stuck = None;
     let mut read = |reg| read(reg).filter(|&value| value != u32::MAX);
-    for request in [XAL_UFLUSH_FB_FLUSH, 0x10_f810, 0xb8_0f10] {
+    for &request in regs {
         let Some(start) = read(request) else {
-            return false;
+            return stuck.or(Some(request));
         };
         let mut last = false;
         loop {
             let Some(done) = read(request + 4) else {
-                return false;
+                return stuck.or(Some(request + 4));
             };
             if xal_uflush_completed(start, done) {
                 break;
             }
             if last {
-                completed = false;
+                stuck = stuck.or(Some(request));
                 break;
             }
             last = expired();
             core::hint::spin_loop();
         }
     }
-    completed
+    stuck
+}
+
+/// GB20x PF: sysmembar, dirty writeback, then invalidate clean sysmem lines.
+/// The request read starts each operation. Stock memdescFlushGpuCaches ignores
+/// operation status, including a timeout, but attachment loss ends MMIO.
+pub fn gb20x_evict_sysmem(
+    read: impl FnMut(u32) -> Option<u32>,
+    expired: impl FnMut() -> bool,
+) -> bool {
+    xal_uflush_evict_regs(
+        &[
+            XAL_UFLUSH_FB_FLUSH,
+            XAL_UFLUSH_L2_FLUSH_DIRTY,
+            VF_L2_SYSMEM_INVALIDATE,
+        ],
+        read,
+        expired,
+    )
+    .is_none()
+}
+
+/// The L2 operations of `kmemsysCacheOp_GH100` for a GPU-cacheable system-memory free/unmap
+/// (`FB_CACHE_EVICT`) on Hopper, Blackwell 1/2, and Rubin after `kbusSendSysmembarSingle` (the
+/// caller's `fb_flush`): `NV_XAL_EP_ZB_UFLUSH_L2_FLUSH_DIRTY` (`0x10_f810`), then
+/// `NV_VIRTUAL_FUNCTION_PRIV_FUNC_L2_SYSMEM_INVALIDATE` (`0xb8_0f10`). Returns the first register
+/// that timed out or failed due to bus/attachment loss.
+pub fn hopper_evict_sysmem(
+    read: impl FnMut(u32) -> Option<u32>,
+    expired: impl FnMut() -> bool,
+) -> Option<u32> {
+    xal_uflush_evict_regs(
+        &[XAL_UFLUSH_L2_FLUSH_DIRTY, VF_L2_SYSMEM_INVALIDATE],
+        read,
+        expired,
+    )
 }
 
 /// The L2 operations of `kmemsysCacheOp_GM200` for a GPU-cacheable system-memory free (`FB_CACHE_EVICT`),
@@ -5204,6 +5249,63 @@ mod tests {
         );
         assert!(!completed);
         assert_eq!((reads.len(), timeouts.len()), (0, 0));
+    }
+
+    #[test]
+    fn hopper_evict_sysmem_order_timeout_and_bus_loss() {
+        // Normal completion: XAL L2 dirty writeback (0x10_f810/+4), then VF sysmem invalidate (0xb8_0f10/+4).
+        let mut reads = [
+            (XAL_UFLUSH_L2_FLUSH_DIRTY, 10),
+            (XAL_UFLUSH_L2_FLUSH_DIRTY + 4, XAL_UFLUSH_STATUS_BUSY | 10),
+            (XAL_UFLUSH_L2_FLUSH_DIRTY + 4, 10), // IDLE
+            (VF_L2_SYSMEM_INVALIDATE, 0x7fff_ffff),
+            (VF_L2_SYSMEM_INVALIDATE + 4, XAL_UFLUSH_STATUS_BUSY), // wrapped token 0 > 0x7fff_ffff
+        ]
+        .into_iter();
+        let res = hopper_evict_sysmem(
+            |reg| {
+                let (expected, val) = reads.next().unwrap();
+                assert_eq!(reg, expected);
+                Some(val)
+            },
+            || false,
+        );
+        assert_eq!(res, None);
+        assert_eq!(reads.len(), 0);
+
+        // Timeout on dirty writeback still executes VF sysmem invalidate and reports the first stuck reg.
+        let mut reads = [
+            (XAL_UFLUSH_L2_FLUSH_DIRTY, 1),
+            (XAL_UFLUSH_L2_FLUSH_DIRTY + 4, XAL_UFLUSH_STATUS_BUSY | 1),
+            (XAL_UFLUSH_L2_FLUSH_DIRTY + 4, XAL_UFLUSH_STATUS_BUSY | 1),
+            (VF_L2_SYSMEM_INVALIDATE, 2),
+            (VF_L2_SYSMEM_INVALIDATE + 4, 2),
+        ]
+        .into_iter();
+        let res = hopper_evict_sysmem(
+            |reg| {
+                let (expected, val) = reads.next().unwrap();
+                assert_eq!(reg, expected);
+                Some(val)
+            },
+            || true,
+        );
+        assert_eq!(res, Some(XAL_UFLUSH_L2_FLUSH_DIRTY));
+        assert_eq!(reads.len(), 0);
+
+        // Attachment/bus loss (None or u32::MAX) stops immediately without touching the second register.
+        assert_eq!(
+            hopper_evict_sysmem(|_| None, || panic!("polled after detach")),
+            Some(XAL_UFLUSH_L2_FLUSH_DIRTY)
+        );
+        let mut loss_reads = [Some(5), Some(u32::MAX)].into_iter();
+        assert_eq!(
+            hopper_evict_sysmem(
+                |_| loss_reads.next().unwrap(),
+                || panic!("polled after bus loss"),
+            ),
+            Some(XAL_UFLUSH_L2_FLUSH_DIRTY + 4)
+        );
     }
 
     #[test]

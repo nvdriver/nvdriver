@@ -694,26 +694,14 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// `memdescFlushGpuCaches` for a GPU-cacheable system-memory free: GB20x evicts through
-    /// `gb20x_evict_sysmem`; a GSP GPU before Hopper does the sysmembar then the L2 writeback and sysmem
-    /// invalidate of `kmemsysCacheOp_GM200`. Hopper and GB10x do nothing (stock divergence SD-25); the
-    /// native families evict in `Engine::evict_sysmem_from_l2` (SD-70). The node mutex keeps the published GPU alive until eviction completes.
+    /// `memdescFlushGpuCaches` for a GPU-cacheable system-memory free: GSP-RM families run their
+    /// architecture-matched sysmembar plus `kmemsysCacheOp_{GM200,GH100}` in
+    /// `Ga10x::evict_sysmem_from_l2`; native families evict in `Engine::evict_sysmem_from_l2`
+    /// (SD-70). The node mutex keeps the published GPU alive until eviction completes.
     fn flush_gpu_cache(&mut self, _gpu: u32) -> Result<(), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(g) = crate::ga10x::get(_gpu) {
-            if g.is_gb20x() {
-                use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
-                let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
-                let completed = nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
-                    |reg| g.mem.regs.try_rd(reg).ok(),
-                    || now_ns() >= deadline,
-                );
-                if !completed {
-                    return Err(status::TIMEOUT);
-                }
-            } else {
-                return g.evict_sysmem_from_l2();
-            }
+            return g.evict_sysmem_from_l2();
         }
         Ok(())
     }
