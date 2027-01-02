@@ -4597,12 +4597,9 @@ impl LiveEngine {
     /// Tries again the MMU fault cleanup of every block in `unconfirmed_blocks`, and releases the ones
     /// it confirms. Each block is tried once per call; a block that is still unconfirmed stays listed.
     fn retry_unconfirmed_blocks(&mut self, while_waiting: &mut dyn FnMut()) {
-        if self.unconfirmed_blocks.is_empty() {
-            return;
-        }
-        // Taken out so the retry can borrow the engine, then compacted in place and put back: the
-        // blocks still unconfirmed keep their slots, and the retry allocates nothing (a failed push
-        // would lose the block).
+        // The list is taken out, so `self` can be used in the closure, and it goes back with the same
+        // buffer: `retain` compacts the blocks that stay unconfirmed in place, with no allocation that
+        // could fail and drop an address.
         let mut pending = core::mem::replace(&mut self.unconfirmed_blocks, KernelVec::new());
         pending.retain(|&addr| {
             if !self.drop_pascal_mmu_faults_of(addr) {
