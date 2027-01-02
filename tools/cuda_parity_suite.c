@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "cuda_json_string.h"
 #include "cuda_ptx_target.h"
 
 typedef int CUresult;
@@ -293,7 +294,7 @@ static void parity_progress(int line, const char *phase, const char *operation) 
     if (_r != 0) { \
         parity_progress(__LINE__, "failed", #expr); \
         fprintf(stderr, "FAIL %s: status=%d\n", #expr, _r); \
-        printf("{\"passed\":false,\"failed_call\":\"%s\",\"status\":%d}\n", #expr, _r); \
+        printf("{\"passed\":false,\"failed_call\":%s,\"status\":%d}\n", JSON_STRING(#expr), _r); \
         return 1; \
     } \
     parity_progress(__LINE__, "done", #expr); \

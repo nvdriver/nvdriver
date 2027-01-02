@@ -10,6 +10,7 @@ No GPU or CUDA library is needed; the harness never calls main().
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -47,11 +48,12 @@ static int check(const char *name, const char *src, int major, int minor, const 
 int main(int argc, char **argv) {
     if (argc == 2) {
         int calls = 0;
+        if (strcmp(argv[1], "string") == 0)
+            CHECK(strcmp("a\\b", "") != 0);
         CHECK(calls++);
         CHECK(calls++);
         return 2;
     }
-    (void)argv;
     const struct { const char *name; const char *src; } ptx[] = {
         {"shmem_atomic", PTX_SHMEM_ATOMIC},
         {"fp64_3d_dynshmem", PTX_FP64_3D_DYNSHMEM},
@@ -116,6 +118,12 @@ class CudaParitySuiteArchTests(unittest.TestCase):
         self.assertEqual([line.split(maxsplit=3)[3] for line in lines[:-1]],
                          ["begin calls++", "done calls++", "begin calls++", "failed calls++"])
         self.assertEqual(lines[-1], quiet.stderr.rstrip("\n"))
+
+    def test_failed_call_with_a_string_argument_is_valid_json(self) -> None:
+        run = self._build_and_run("string")
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(json.loads(run.stdout),
+                         {"passed": False, "failed_call": r'strcmp("a\\b", "") != 0', "status": 1})
 
     def test_ptx_retargeting(self) -> None:
         run = self._build_and_run()

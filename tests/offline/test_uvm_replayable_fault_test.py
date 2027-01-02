@@ -114,6 +114,8 @@ CUresult cuModuleUnload(CUmodule mod) {
 }
 CUresult cuModuleGetFunction(CUfunction *fn, CUmodule mod, const char *name) {
     (void)mod;
+    int fail = env_int("FAIL_GET_FUNCTION");
+    if (fail) return fail;
     if (strcmp(name, "multipage_uvm_rw") == 0) *fn = (CUfunction)(uintptr_t)1;
     else if (strcmp(name, "shmem_atomic_sum") == 0) *fn = (CUfunction)(uintptr_t)2;
     else return 500;
@@ -272,6 +274,18 @@ class UvmReplayableFaultTests(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertEqual(report["rc_teardown"], 701)
         self._assert_balanced(res.stderr, want_mem="2/2", want_mods="1/1")
+
+    def test_failed_call_with_a_string_argument_is_valid_json(self) -> None:
+        res = self._run(extra_env={"FAIL_GET_FUNCTION": "500"})
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(
+            json.loads(res.stdout),
+            {
+                "passed": False,
+                "failed_call": 'cuModuleGetFunction(&fn1, mod1, "multipage_uvm_rw")',
+                "status": 500,
+            },
+        )
 
     def test_bad_cli_args_exit_2(self) -> None:
         for argv in (("",), ("-h",), ("a", "b")):

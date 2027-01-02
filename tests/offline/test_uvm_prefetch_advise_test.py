@@ -201,6 +201,8 @@ CUresult cuModuleUnload(CUmodule mod) {
 }
 CUresult cuModuleGetFunction(CUfunction *fn, CUmodule mod, const char *name) {
     (void)mod;
+    int fail = env_int("FAIL_GET_FUNCTION");
+    if (fail) return fail;
     if (strcmp(name, "multipage_uvm_rw") != 0) return 500;
     *fn = (CUfunction)(uintptr_t)0x400;
     return 0;
@@ -360,6 +362,18 @@ class UvmPrefetchAdviseTests(unittest.TestCase):
                 self.assertFalse(report["passed"])
                 self.assertEqual(report["rc_teardown"], 712)
                 self._assert_freed(res.stderr)
+
+    def test_failed_call_with_a_string_argument_is_valid_json(self) -> None:
+        res = self._run(extra_env={"FAIL_GET_FUNCTION": "500"})
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(
+            json.loads(res.stdout),
+            {
+                "passed": False,
+                "failed_call": 'cuModuleGetFunction(&fn, mod, "multipage_uvm_rw")',
+                "status": 500,
+            },
+        )
 
     def test_bad_cli_args_exit_2(self) -> None:
         for argv in (("--mode",), ("--mode", "invalid"), ("--bad",), ("",)):

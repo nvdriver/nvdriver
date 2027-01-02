@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_json_string.h"
 #include "cuda_ptx_target.h"
 
 typedef int CUresult;
@@ -102,7 +103,7 @@ static char PTX_SHMEM_ATOMIC[] =
     CUresult _r = (expr); \
     if (_r != 0) { \
         fprintf(stderr, "FAIL %s: status=%d\n", #expr, _r); \
-        printf("{\"passed\":false,\"failed_call\":\"%s\",\"status\":%d}\n", #expr, _r); \
+        printf("{\"passed\":false,\"failed_call\":%s,\"status\":%d}\n", JSON_STRING(#expr), _r); \
         return 1; \
     } \
 } while (0)
