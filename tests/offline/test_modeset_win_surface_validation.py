@@ -898,6 +898,8 @@ int main(void) {
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
             assert(win_kickoffs == 1U && win_off_calls == 0U);
             assert(dev.heads[0].hw_win_off && !dev.heads[0].hw_win_has_surface);
+            /* Nobody waited for the window-off of 3h, so it is still unconfirmed on every pre-C9 class. */
+            assert(dev.heads[0].hw_win_off_unconfirmed);
             /* The complete log: geometry, present control and a plain UPDATE, nothing else. */
             static const u32 nodma_methods[] = {
                 NVDISP_WIN_SET_SIZE, NVDISP_WIN_SET_STORAGE, NVDISP_WIN_SET_PARAMS,

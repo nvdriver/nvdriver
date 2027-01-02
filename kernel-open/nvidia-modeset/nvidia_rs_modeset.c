@@ -11060,9 +11060,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 	if (will_flip || win_off) {
 		if (win_surface_unchanged) {
-			/* Pre-C9 flip without a ContextDma leaves the previous surface armed:
-			 * kick UPDATE without changing hw_win_has_surface/hw_win_off or
-			 * emitting Turing MCLK transition bookends. */
+			/* Pre-C9 flip without a ContextDma leaves the previous surface (or none) armed:
+			 * kick UPDATE without Turing MCLK bookends and keep the hw_win_* state on every
+			 * generation. Clearing hw_win_off here would record a window that is still off
+			 * as on, and clearing hw_win_off_unconfirmed would drop a pending wait (SD-51). */
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_UPDATE, 0x1U);
 			nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
