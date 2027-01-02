@@ -30,7 +30,7 @@
 #                compute runs, to tell the cost of a lit display from that of copying
 #   OUTPUT=dvi   with the display modes: drive the DVI output (default DisplayPort);
 #                the monitor on it must be the one you watch
-#   LATE_REPLUG=1  with KEEP_DISPLAY: start with the monitor unplugged; compute runs
+#   LATE_REPLUG=1  with KEEP_DISPLAY: start every cycle with the monitor unplugged; compute runs
 #                until it is plugged back in (COMPUTE_SECS, default 150), then once more
 #   RULER=1      with CONSOLE or KEEP_DISPLAY: fill the text screen with a ruler
 #                (tools/kepler_text_ruler.py) and hold it RULER_HOLD seconds
@@ -49,7 +49,6 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 USERSPACE=${USERSPACE:-/opt/r470-userspace}
 LIB=$USERSPACE/usr/lib/x86_64-linux-gnu
 LOG=${LOG:-$HOME/kepler-smoke/$(date +%Y%m%d-%H%M%S)}
-GOLDEN=$ROOT/captures/golden/gk104
 mkdir -p "$LOG"
 
 fault() { sudo -n dmesg | grep -E 'BUG:|Oops:|rust_begin_unwind|hung task|blocked for more than|WARNING: CPU|fallen off|AER:.*(Uncorrected|Fatal)'; }
@@ -111,8 +110,8 @@ for _v in MODESET_TEST FLIP_TEST CONSOLE DISPLAY_CYCLES; do
         eval "$_v=\$((10#\$_val))"
     fi
 done
-for g in cuda_probe.py device_query.py bandwidth_test.py; do
-    [ -f "$GOLDEN/$g" ] || die "preflight: $GOLDEN/$g not found"
+for g in kepler_cuda_probe.py kepler_device_query.py kepler_bandwidth.py; do
+    [ -f "$ROOT/tools/$g" ] || die "preflight: $ROOT/tools/$g not found"
 done
 if [ -n "${DEMO_SUITE:-}" ]; then
     # env -C changes directory before the suite runs, so the suite path must be absolute.
@@ -246,6 +245,7 @@ if [ "${SKIP_POST:-0}" != 1 ]; then
     step remove_nouveau 30 sudo -n modprobe -r nouveau
 fi
 for i in $(seq 1 "${CYCLES:-1}"); do
+    shown=$(sudo -n dmesg | grep -c 'Kepler display test showed')
     step "c${i}_load_nvidia_rs" $((90 + 2 * ${MODESET_TEST:-0})) sudo -n insmod "$ROOT/kernel-open/nvidia_rs.ko" \
         "pci_target=$BDF" driver_version=470.256.02 compat_chardev_major=1 uvm_sysfs_compat=1 \
         "kepler_modeset_test_s=${MODESET_TEST:-0}" "kepler_wc_bench=${WC_BENCH:-0}" \
@@ -257,6 +257,9 @@ for i in $(seq 1 "${CYCLES:-1}"); do
     fi
     if [ "${MODESET_TEST:-0}" -gt 0 ]; then
         sudo -n dmesg | grep 'Kepler display test' | tail -3 | tee -a "$LOG/steps.log"
+        # An earlier load's result in the same boot must not count as this one's.
+        [ "$(sudo -n dmesg | grep -c 'Kepler display test showed')" -gt "$shown" ] ||
+            die "c${i}: this load logged no display test result"
         sudo -n dmesg | grep 'Kepler display test showed' | tail -1 |
             grep -q 'off: stage=0 ' || die "c${i}: display test did not pass"
     fi
@@ -312,7 +315,7 @@ for i in $(seq 1 "${CYCLES:-1}"); do
                 ( p=""
                   trap '[ -z "$p" ] || { kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; }; exit 1' TERM
                   for _ in $(seq 8); do
-                      timeout -k 5 90 env LD_LIBRARY_PATH="$LIB" python3 "$GOLDEN/bandwidth_test.py" &
+                      timeout -k 5 90 env LD_LIBRARY_PATH="$LIB" python3 "$ROOT/tools/kepler_bandwidth.py" &
                       p=$!
                       wait "$p" || exit 1
                       p=""
@@ -409,8 +412,14 @@ for i in $(seq 1 "${CYCLES:-1}"); do
         off=$(drm_lines 'disabled (0)' | wc -l)
         step "c${i}_load_picture" 60 sudo -n insmod "$ROOT/kernel-open/nvidia_rs_kepler_drm.ko" $DRM_ARGS
         sleep 2
-        [ -n "${LATE_REPLUG:-}" ] || [ "$(drm_lines 'enabled ' | wc -l)" -eq $((on + 1)) ] ||
-            die "c${i}: the console did not light the display"
+        if [ -n "${LATE_REPLUG:-}" ]; then
+            # A display lit by the load itself would pass the replug check below without a replug.
+            [ "$(drm_lines 'enabled ' | wc -l)" -eq "$on" ] ||
+                die "c${i}: LATE_REPLUG needs the monitor unplugged before the load"
+        else
+            [ "$(drm_lines 'enabled ' | wc -l)" -eq $((on + 1)) ] ||
+                die "c${i}: the console did not light the display"
+        fi
         step "c${i}_show_tty" 10 sudo -n chvt 1
         # The console keeps what the last session left in its 80x25 buffer and
         # shows it in a corner of the new 240x75 screen; start from a clear one.
@@ -423,10 +432,10 @@ for i in $(seq 1 "${CYCLES:-1}"); do
     fi
     step "c${i}_uvm_node" 10 sudo -n ln -sf /dev/nvidia-rs-uvm /dev/nvidia-uvm
     step "c${i}_nvidia_smi" 30 env LD_LIBRARY_PATH="$LIB" "$SMI"
-    step "c${i}_cuda_probe_1" 60 env LD_LIBRARY_PATH="$LIB" python3 "$GOLDEN/cuda_probe.py"
-    step "c${i}_cuda_probe_2" 60 env LD_LIBRARY_PATH="$LIB" python3 "$GOLDEN/cuda_probe.py"
-    step "c${i}_device_query" 60 env LD_LIBRARY_PATH="$LIB" python3 "$GOLDEN/device_query.py"
-    step "c${i}_bandwidth" 90 env LD_LIBRARY_PATH="$LIB" python3 "$GOLDEN/bandwidth_test.py"
+    step "c${i}_cuda_probe_1" 60 env LD_LIBRARY_PATH="$LIB" python3 "$ROOT/tools/kepler_cuda_probe.py"
+    step "c${i}_cuda_probe_2" 60 env LD_LIBRARY_PATH="$LIB" python3 "$ROOT/tools/kepler_cuda_probe.py"
+    step "c${i}_device_query" 60 env LD_LIBRARY_PATH="$LIB" python3 "$ROOT/tools/kepler_device_query.py"
+    step "c${i}_bandwidth" 90 env LD_LIBRARY_PATH="$LIB" python3 "$ROOT/tools/kepler_bandwidth.py"
     step "c${i}_vecadd" 60 env LD_LIBRARY_PATH="$LIB" KEPLER_BDF="$BDF" python3 "$ROOT/tools/kepler_vecadd.py"
     if [ -n "${LATE_REPLUG:-}" ]; then
         # The monitor was unplugged before the load: keep compute busy until it is
@@ -435,10 +444,10 @@ for i in $(seq 1 "${CYCLES:-1}"); do
         t0=$SECONDS
         while [ "$(drm_lines 'enabled ' | wc -l)" -le "$on" ] && [ $((SECONDS - t0)) -lt "${COMPUTE_SECS:-150}" ]; do
             n=$((n + 1))
-            step "c${i}_bandwidth_wait_$n" 90 env LD_LIBRARY_PATH="$LIB" python3 "$GOLDEN/bandwidth_test.py"
+            step "c${i}_bandwidth_wait_$n" 90 env LD_LIBRARY_PATH="$LIB" python3 "$ROOT/tools/kepler_bandwidth.py"
         done
         [ "$(drm_lines 'enabled ' | wc -l)" -gt "$on" ] || die "c${i}: no monitor came back"
-        step "c${i}_bandwidth_lit" 90 env LD_LIBRARY_PATH="$LIB" python3 "$GOLDEN/bandwidth_test.py"
+        step "c${i}_bandwidth_lit" 90 env LD_LIBRARY_PATH="$LIB" python3 "$ROOT/tools/kepler_bandwidth.py"
     fi
     if [ -n "${DEMO_SUITE:-}" ]; then
         # Its vectorAdd has no sm_30 kernel image and fails on stock R470 too.
