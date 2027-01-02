@@ -34,6 +34,12 @@ _RE_A64_INS = re.compile(r"^\s*([0-9a-f]+):\s+(?:(?:[0-9a-f]{2}\s+){4}|[0-9a-f]{
 _RE_A64_STRIP = re.compile(r"\b[0-9a-f]+\s+<[^>]+>|<[^>]+>|//.*")
 _RE_A64_BRANCH = re.compile(r"^(?:b(?:\.[a-z]+)?|bl|cbn?z|tbn?z|adrp?)$")
 _RE_A64_REG = re.compile(r"\b[vqdsbh](?:[0-9]|[12][0-9]|3[01])\b")
+_RE_X86_INS = re.compile(r"^\s*[0-9a-f]+:\s+(?:[0-9a-f]{2}\s+)+\t([^\n]+)$")
+_RE_X86_PREFIX = re.compile(
+    r"^(?:(?:rep[nez]?|lock|data16|addr16|data32|addr32|cs|ds|es|fs|gs|ss|notrack|bnd|rex(?:\.[wrxb]+)?|cs\.|ds\.)\s+)+"
+)
+_RE_X86_X87 = re.compile(r"^f(?:ld|st|add|sub|mul|div)\w*\b")
+_RE_X86_SIMD_REG = re.compile(r"%(?:[xyz]mm\d+|mm\d|st(?:\(\d+\))?)\b")
 
 relocs = run("readelf", "-rW", str(module))
 got = sorted(set(re.findall(r"R_X86_64_\w*GOT\w*|R_AARCH64_\w*GOT\w*", relocs)))
@@ -60,12 +66,18 @@ if "AArch64" in header:
             problems.append("AArch64 NEON/FP instruction near " + cleaned)
             break
 else:
-    simd = re.search(
-        r"%(?:[xyz]mm\d+|mm\d|st(?:\(\d+\))?)\b|\tf(?:ld|st|add|sub|mul|div)\w*\b",
-        disasm,
-    )
-    if simd:
-        problems.append("SIMD/x87 instruction near " + simd.group(0).strip())
+    for line in disasm.splitlines():
+        m = _RE_X86_INS.match(line)
+        if not m:
+            continue
+        ins = m.group(1).strip()
+        if _RE_X86_SIMD_REG.search(ins):
+            problems.append("SIMD/x87 instruction near " + ins)
+            break
+        stripped = _RE_X86_PREFIX.sub("", ins)
+        if _RE_X86_X87.match(stripped):
+            problems.append("SIMD/x87 instruction near " + ins)
+            break
 if problems:
     raise SystemExit(f"check_kepler_drm_module: {module.name}: " + "; ".join(problems))
 print(f"check_kepler_drm_module: {module.name} ok")
