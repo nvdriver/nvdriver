@@ -256,10 +256,15 @@ where
     V: FnMut(&mut C, LogicRail) -> Result<(), NvStatus>,
     R: FnMut(&mut C) -> Result<OperatingPoint, NvStatus>,
 {
+    if !validate_operating_point(rated) {
+        return FailClosedOutcome::Failed {
+            err: NvStatus::INVALID_ARGUMENT,
+            clocks_lowered: false,
+        };
+    }
     if current.is_confirmed()
-        && (current.is_at_baseline()
-            || (!above_rated(current.upper_bound, rated)
-                && current.confirmed_rail_supports(rated.rail)))
+        && !above_rated(current.upper_bound, rated)
+        && (current.is_at_baseline() || current.confirmed_rail_supports(rated.rail))
     {
         return FailClosedOutcome::AlreadyAtRated;
     }
@@ -692,10 +697,14 @@ impl Boost3Ladder {
         self.points[len] = rated_peak;
         len += 1;
 
-        // Pass 2: Boost 3.0 points above `rated_peak`, applying the VBIOS factory OC delta
-        // and enforcing a monotonic voltage envelope up to `min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`.
-        // Stop immediately once `boost_running_max_uv` exceeds `max_uv` so a subsequent dipped
-        // voltage row at a higher frequency can never be admitted as an undervolt.
+        // Pass 2: Boost 3.0 points above `rated_peak`, applying the VBIOS Factory OC delta
+        // (`BIT 'P' +0x98`, e.g. +152 MHz GPC2 on factory-OC GP102 boards) as a rightward
+        // frequency shift of the PMU-evaluated base VF curve at each row's evaluated voltage
+        // (`SD-5588`), bounded by `min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`.
+        // Require the unshifted base VF row to sit at or above `rated_peak.clocks.gpc_khz` so a
+        // sub-rated base row can never be promoted above `rated_peak` at `rated_peak`'s voltage,
+        // and stop immediately once `boost_running_max_uv` exceeds `max_uv` so a subsequent
+        // dipped voltage row can never be admitted as an undervolt.
         let mut boost_running_max_uv = min_uv;
         visit_gpc_vf_points(
             &domains,
@@ -711,7 +720,10 @@ impl Boost3Ladder {
                 if boost_running_max_uv > max_uv {
                     return Ok(false);
                 }
-                if boost_running_max_uv < rated_peak.rail.target_uv {
+                let raw_gpc_khz = u32::from(pt.frequency_mhz).saturating_mul(1000);
+                if raw_gpc_khz <= rated_peak.clocks.gpc_khz
+                    || boost_running_max_uv < rated_peak.rail.target_uv
+                {
                     return Ok(true);
                 }
                 let target_uv = boost_running_max_uv.max(self.points[len - 1].rail.target_uv);
@@ -1239,6 +1251,41 @@ mod tests {
         assert_eq!(n_kept, 1);
         assert_eq!(ladder.rated_idx(), 0);
         assert_eq!(ladder.rated_point(), Some(rated));
+
+        // Sub-rated base VF row sitting just below `rated` clock at `rated` voltage (row 38 =
+        // 3090 MHz @ 843.75 mV vs rated 3164 MHz @ 843.75 mV) MUST NOT be promoted into Pass 2
+        // by `factory_delta_khz = +152_000` (which would otherwise publish 3242 MHz @ 843.75 mV).
+        let rated_3164 = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 3_164_000,
+                xbar_khz: 3_062_000,
+                sys_khz: 2_835_000,
+            },
+            rail: LogicRail {
+                target_uv: 843_750,
+                minimum_uv: 781_250,
+            },
+        };
+        let mut sub_promo_status = status.clone();
+        let r38 = 0x110 + 38 * 0xa0;
+        sub_promo_status[r38 + 16..r38 + 20]
+            .copy_from_slice(&rated_3164.rail.target_uv.to_le_bytes());
+        let n_promo = ladder
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &sub_promo_status,
+                rated_3164,
+                152_000,
+                950_000,
+            )
+            .unwrap();
+        assert!(n_promo > ladder.rated_idx() + 1);
+        let first_boost = ladder.get(ladder.rated_idx() + 1).unwrap();
+        assert!(
+            first_boost.rail.target_uv > rated_3164.rail.target_uv,
+            "first boost entry must come from base VF row >= rated, not sub-rated row 38 at rated voltage"
+        );
 
         // Sub-rated points that pass raw `floor_gpc_mhz` (1139 MHz) but round down below it
         // on the FLL grid (405/16 = 25.3125 MHz -> 45*25.3125 = 1139.06 -> 1139, while 1139
@@ -2290,5 +2337,58 @@ mod tests {
             assert!(!cur.is_confirmed());
             assert!(!cur.is_at_baseline());
         }
+
+        // 8. Confirmed baseline (1215 MHz) followed by a downward rated refresh (1139 MHz) MUST
+        // NOT return `AlreadyAtRated`; it must re-enter recovery (`restore_baseline`).
+        let mut base_cur = TrackedOperatingPoint::baseline(baseline);
+        let lower_rated = test_point(1_139_000, 781_250);
+        let lower_baseline = test_point(900_000, 781_250);
+        let mut base_log = std::vec::Vec::new();
+        let down_out = execute_fail_closed_step_down(
+            &mut base_log,
+            &mut base_cur,
+            lower_rated,
+            |_| false,
+            |log, pt| {
+                log.push(("transition", pt.clocks.gpc_khz));
+                Err(TransitionFailure::Partial(NvStatus::NOT_SUPPORTED))
+            },
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |log| {
+                log.push(("baseline", lower_baseline.clocks.gpc_khz));
+                Ok(lower_baseline)
+            },
+        );
+        assert_eq!(
+            down_out,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(base_cur, TrackedOperatingPoint::baseline(lower_baseline));
+        assert_eq!(
+            base_log,
+            std::vec![("transition", 1_139_000), ("baseline", 900_000)]
+        );
+
+        // 9. Malformed/zero `rated` input fails closed immediately with `INVALID_ARGUMENT`
+        // before authorizing any hardware callback.
+        let mut zero_cur = TrackedOperatingPoint::confirmed(boosted);
+        let zero_out = execute_fail_closed_step_down(
+            &mut (),
+            &mut zero_cur,
+            ZERO_POINT,
+            |_| false,
+            |_, _| unreachable!("must not invoke transition with malformed rated"),
+            |_, _| unreachable!("must not invoke set_fll_at_current_rail with malformed rated"),
+            |_, _| unreachable!("must not invoke set_rated_voltage with malformed rated"),
+            |_| unreachable!("must not invoke restore_baseline with malformed rated"),
+        );
+        assert_eq!(
+            zero_out,
+            FailClosedOutcome::Failed {
+                err: NvStatus::INVALID_ARGUMENT,
+                clocks_lowered: false,
+            }
+        );
     }
 }
