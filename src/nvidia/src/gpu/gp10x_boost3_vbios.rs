@@ -9,7 +9,7 @@
 //! - DCB 4.1 I2C / EXTDEV v4.0 + Power Sensors / ICCSENSE v2.0 INA3221 coordinates (`BIT 'P' +0x28`)
 //!
 //! Evidence classes (paired with [`super::gp10x_boost3_governor`] under documented stock
-//! divergence `SD-3973` in `docs/STOCK_DIVERGENCES.md`, where host-side Boost 3.0 admission
+//! divergence `SD-5596` (paired with `SD-3973`) in `docs/STOCK_DIVERGENCES.md`, where host-side Boost 3.0 admission
 //! validates these VBIOS tables before enabling host-regulated power/thermal boost):
 //! - Open source:
 //!   - Linux v6.8 / v7.3 Nouveau (MIT): `nvkm/subdev/bios/{dcb,extdev,i2c,iccsense}.c`
@@ -23,8 +23,8 @@
 //!   - `CLK_01` `dom[0]+0x24 = 0x000251c0` (+152,000 kHz GPC2CLK factory offset from BIT `P` +0x98)
 //!   - `PMGR_2A` / `PMGR_27` (L753760-L759629): INA3221 at port 2, 7-bit addr `0x40`,
 //!     3 channels at `0x0500` UFXP8.8 = 5.0 mOhm each.
-//! - Refusal ordering and structural bounds (strict fail-closed admission) belong to the
-//!   host-side `SD-3973` admission gate rather than reproducing stock PMU-side policy.
+//! - Refusal ordering, strict structural extent checks, and Tesla P40 absent-thermal
+//!   fallback belong to the host-side `SD-5596` admission gate (see `docs/STOCK_DIVERGENCES.md`).
 
 use super::{
     gp107_voltage,
@@ -155,17 +155,44 @@ fn checked_dcb_table(
     )
 }
 
-fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refusal> {
-    if perf.len() <= BIT_P_FACTORY_OC_PTR {
-        return Ok(0);
+fn required_perf_table<'a>(
+    rom: &'a [u8],
+    perf: &[u8],
+    ptr_offset: usize,
+    err: Boost3Refusal,
+) -> Result<&'a [u8], Boost3Refusal> {
+    let ptr = le::get::u32(perf, ptr_offset)
+        .filter(|&p| p != 0)
+        .ok_or(err)? as usize;
+    rom.get(ptr..).ok_or(err)
+}
+
+fn optional_perf_table<'a>(
+    rom: &'a [u8],
+    perf: &[u8],
+    ptr_offset: usize,
+    err: Boost3Refusal,
+) -> Result<Option<&'a [u8]>, Boost3Refusal> {
+    if perf.len() <= ptr_offset {
+        return Ok(None);
     }
-    let ptr = le::get::u32(perf, BIT_P_FACTORY_OC_PTR).ok_or(Boost3Refusal::FactoryOcTable)?;
+    let ptr = le::get::u32(perf, ptr_offset).ok_or(err)?;
     if ptr == 0 {
-        return Ok(0);
+        return Ok(None);
     }
-    let tbl = rom
-        .get(ptr as usize..)
-        .ok_or(Boost3Refusal::FactoryOcTable)?;
+    rom.get(ptr as usize..).map(Some).ok_or(err)
+}
+
+fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refusal> {
+    let Some(tbl) = optional_perf_table(
+        rom,
+        perf,
+        BIT_P_FACTORY_OC_PTR,
+        Boost3Refusal::FactoryOcTable,
+    )?
+    else {
+        return Ok(0);
+    };
     let (_, entries, esz) =
         checked_vbios_table(tbl, 0x10, 6, 5, false, Boost3Refusal::FactoryOcTable)?;
     let entry0 = &entries[..esz];
@@ -185,10 +212,7 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
 }
 
 fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal> {
-    let ptr = le::get::u32(perf, BIT_P_VOLT_RAIL_PTR)
-        .filter(|&p| p != 0)
-        .ok_or(Boost3Refusal::VoltRailTable)? as usize;
-    let tbl = rom.get(ptr..).ok_or(Boost3Refusal::VoltRailTable)?;
+    let tbl = required_perf_table(rom, perf, BIT_P_VOLT_RAIL_PTR, Boost3Refusal::VoltRailTable)?;
     let (_, entries, esz) =
         checked_vbios_table(tbl, 0x10, 5, 11, false, Boost3Refusal::VoltRailTable)?;
     let rel_vfe = entries[..esz][4];
@@ -199,10 +223,12 @@ fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal>
 }
 
 fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boost3Refusal> {
-    let ptr = le::get::u32(perf, BIT_P_POWER_POLICY_PTR)
-        .filter(|&p| p != 0)
-        .ok_or(Boost3Refusal::PowerPolicyTable)? as usize;
-    let tbl = rom.get(ptr..).ok_or(Boost3Refusal::PowerPolicyTable)?;
+    let tbl = required_perf_table(
+        rom,
+        perf,
+        BIT_P_POWER_POLICY_PTR,
+        Boost3Refusal::PowerPolicyTable,
+    )?;
     let (_, entries, esz) =
         checked_vbios_table(tbl, 0x30, 38, 46, false, Boost3Refusal::PowerPolicyTable)?;
     for entry in entries.chunks_exact(esz) {
@@ -220,17 +246,21 @@ fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boo
 /// Parse the Thermal Policy v1.0 target temperature.
 ///
 /// Validates the full declared table extent before returning `Ok(None)` when the VBIOS
-/// explicitly omits a thermal policy target (`BIT 'P' +0x50 == 0`, zero entries, or
-/// `target_idx == 0xff`, as on passive datacenter Tesla P40 boards). Enforces the scaled
-/// S11.5 fixed-point range `[MIN_THERMAL_TARGET_C << 5, DEFAULT_THERMAL_TARGET_C << 5]`
-/// before converting to whole degrees so fractional targets above the ceiling are rejected.
+/// explicitly omits a thermal policy target (`perf.len() <= 0x50`, `BIT 'P' +0x50 == 0`,
+/// zero entries, or `target_idx == 0xff`, as on passive datacenter Tesla P40 boards).
+/// Rejects partially truncated pointers (`0x51..=0x53`) and enforces the scaled S11.5
+/// fixed-point range `[MIN_THERMAL_TARGET_C << 5, DEFAULT_THERMAL_TARGET_C << 5]` before
+/// converting to whole degrees.
 fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<Option<u32>, Boost3Refusal> {
-    let Some(ptr) = le::get::u32(perf, BIT_P_THERM_POLICY_PTR).filter(|&p| p != 0) else {
+    let Some(tbl) = optional_perf_table(
+        rom,
+        perf,
+        BIT_P_THERM_POLICY_PTR,
+        Boost3Refusal::ThermalPolicyTable,
+    )?
+    else {
         return Ok(None);
     };
-    let tbl = rom
-        .get(ptr as usize..)
-        .ok_or(Boost3Refusal::ThermalPolicyTable)?;
     let (header, entries, esz) =
         checked_vbios_table(tbl, 0x10, 6, 28, true, Boost3Refusal::ThermalPolicyTable)?;
     let cnt = usize::from(header[3]);
@@ -264,7 +294,7 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
             .ok_or(Boost3Refusal::Ina3221Vbios)?,
     );
     let dcb_tail = rom.get(dcb_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
-    let (dcb, _, _, _) = checked_dcb_table(dcb_tail, 0x41, 0x16, 4, Boost3Refusal::Ina3221Vbios)?;
+    let (dcb, _, _, _) = checked_dcb_table(dcb_tail, 0x41, 0x16, 8, Boost3Refusal::Ina3221Vbios)?;
     if le::get::u32(dcb, 6) != Some(DCB_SIGNATURE) {
         return Err(Boost3Refusal::Ina3221Vbios);
     }
@@ -286,13 +316,11 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
         checked_dcb_table(ext_tail, 0x40, 5, 4, Boost3Refusal::Ina3221Vbios)?;
 
     // BIT 'P' +0x28 Power Sensors / ICCSENSE v2.0 (Nouveau bios/iccsense.c + PMGR_27 mmiotrace).
-    let ps_ptr = le::get::u32(perf, BIT_P_ICCSENSE_PTR)
-        .filter(|&p| p != 0)
-        .ok_or(Boost3Refusal::Ina3221Vbios)? as usize;
-    let ps = rom.get(ps_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
+    let ps = required_perf_table(rom, perf, BIT_P_ICCSENSE_PTR, Boost3Refusal::Ina3221Vbios)?;
     let (_, ps_entries, ps_esz) =
         checked_vbios_table(ps, 0x20, 8, 13, false, Boost3Refusal::Ina3221Vbios)?;
 
+    let mut found: Option<Ina3221Config> = None;
     for entry in ps_entries.chunks_exact(ps_esz) {
         if entry[0] != 1 {
             continue;
@@ -341,13 +369,16 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
         if !any_nonzero {
             return Err(Boost3Refusal::Ina3221Vbios);
         }
-        return Ok(Ina3221Config {
+        let cfg = Ina3221Config {
             port: drive_port,
             addr_7bit,
             shunt_mohm,
-        });
+        };
+        if found.is_none() {
+            found = Some(cfg);
+        }
     }
-    Err(Boost3Refusal::Ina3221Vbios)
+    found.ok_or(Boost3Refusal::Ina3221Vbios)
 }
 
 impl Boost3VbiosConfig {
@@ -637,6 +668,13 @@ mod tests {
             Boost3VbiosConfig::from_rom(&bad_dcb_extent, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::Ina3221Vbios)
         );
+        // DCB 4.1 undersized entry stride (< 8 bytes) fails closed even if total size fits.
+        let mut bad_dcb_stride = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        bad_dcb_stride[0x0903] = 4;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&bad_dcb_stride, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
+        );
 
         // Truncated EXTDEV table leaving referenced entry 0 intact but dropping declared trailing
         // entry 1 (ROM truncated to 0x0989 bytes) must fail closed.
@@ -726,6 +764,18 @@ mod tests {
             Boost3VbiosConfig::from_rom(&mixed_icc, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::Ina3221Vbios)
         );
+
+        // Order independence: valid INA3221 entry 0 followed by malformed enabled entry 1 must
+        // still fail closed instead of early-returning entry 0.
+        let mut trailing_bad_icc = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        trailing_bad_icc[0x0403] = 2; // 2 ICCSENSE entries
+        let e1_bad = 0x0408 + 21;
+        trailing_bad_icc[e1_bad] = 1; // enabled
+        trailing_bad_icc[e1_bad + 1] = 9; // out-of-range EXTDEV id
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&trailing_bad_icc, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
+        );
     }
 
     #[test]
@@ -774,7 +824,20 @@ mod tests {
             Err(Boost3Refusal::ThermalPolicyTable)
         );
 
-        // Case 5: Corrupt Thermal Policy header fails closed even on Tesla P40.
+        // Case 5: Partially truncated BIT 'P' thermal pointer (len 0x52) fails closed even on P40.
+        let rom_trunc_th_ptr = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        let perf_short = &rom_trunc_th_ptr[0x200..0x252];
+        assert_eq!(
+            parse_thermal_target_c(&rom_trunc_th_ptr, perf_short),
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
+        // Whole omission (len 0x50) returns Ok(None) for P40 fallback.
+        assert_eq!(
+            parse_thermal_target_c(&rom_trunc_th_ptr, &rom_trunc_th_ptr[0x200..0x250]),
+            Ok(None)
+        );
+
+        // Case 6: Corrupt Thermal Policy header fails closed even on Tesla P40.
         let mut rom_corrupt = make_synthetic_gp102_rom(0, 250_000, 84, 5);
         rom_corrupt[0x0700] = 0x20;
         assert_eq!(
