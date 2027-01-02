@@ -290,6 +290,10 @@ fn full_save_buffer_refuses_further_writes() {
     // The refused write never reached the surface.
     assert_eq!(fixture.writes.len(), MAX_SAVED_REGS);
     assert!(!fixture.writes.iter().any(|(offset, _)| *offset == 0x2000 + MAX_SAVED_REGS as u32));
+    // The full-record check comes before the baseline read (SD-5201b): the
+    // refused register is not read either.
+    assert_eq!(fixture.reads.len(), MAX_SAVED_REGS);
+    assert!(!fixture.reads.contains(&(0x2000 + MAX_SAVED_REGS as u32)));
 }
 
 /// The two BLCG registers the OBJBIF segment traces written, with their

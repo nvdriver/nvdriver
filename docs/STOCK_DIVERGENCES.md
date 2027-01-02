@@ -946,10 +946,10 @@ Existing entries keep their original numbers.
 ### SD-5201b: a register whose baseline cannot be recorded is skipped, never written
 
 - **Stock:** no readability check and no skip branch exists in the OBJBUS load — the trace shows the direct `W 001c00`/`W 001c04` with no PRI probe of the table registers (stock's only PRI-fault probe in the first-open capture is of register `0x2634`, segment 10, `reports/original-trace-b3-segment-map.json`).
-- **nvdriver:** `SavingIo::write32` leaves a register untouched and counts it as skipped when its baseline read fails or answers with a PRI fault word; the skipped writes are noted under `NOTE_DIAGNOSTIC` (#1803).
+- **nvdriver:** `SavingIo::write32` leaves a register untouched and counts it as skipped in three cases: the save record is already full (`MAX_SAVED_REGS`, 16 pairs; checked first, so no baseline read is issued), the baseline read fails, or the read answers with a PRI fault word. The skipped writes are noted under `NOTE_DIAGNOSTIC` (#1803). The traced load writes eleven registers, so the full-record case does not arise on it.
 - **Why:** the provider must not change a register it cannot restore — an opt-in diagnostic may not leave a bus unit in a state teardown cannot undo.
 - **Stock's likely reason:** guess: stock treats BAR0 as accessible during first open and leaves PRI-fault handling to the RC/recovery path rather than to the table loaders.
-- **Suspect it when:** a machine where a table register PRI-faults shows nvdriver's load completing with a skipped-write note where stock's load would have written the register anyway.
+- **Suspect it when:** a machine where a table register PRI-faults, or a load that writes more registers than the save record holds, shows nvdriver's load completing with a skipped-write note where stock's load would have written the register anyway.
 - **Code:** `src/nvidia/kernel/gv100_objbus_load.rs` (`SavingIo::write32`, comments `stock divergence SD-5201b`).
 - **Status:** open.
 
