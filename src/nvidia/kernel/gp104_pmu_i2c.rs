@@ -1097,16 +1097,23 @@ fn pmu_is_halted_or_reset(guard: &mut LockedGpuRegisters) -> bool {
     pmu_stop_observation(cpuctl, reset)
 }
 
+/// Resets the PMU Falcon: the engine reset `0x10a3c0` (hold, release) when `0x10a3c4` bit 4
+/// allows it, else a cycle of its `NV_PMC_ENABLE` bit ([`pmu_reset_through_pmc`]); then waits for
+/// the memory scrub.
 fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     io.read32(pmu_unload::REG_1221FC)?;
     let allowed = io.read32(pmu_unload::ENGINE_RESET_STATUS)?;
-    if allowed == u32::MAX || (allowed >> 4) & 1 == 0 {
+    if !legacy_hal::readable_u32(allowed) {
         return Err(pmu_unload::NOT_SUPPORTED);
     }
-    pmu_reset::set_hold(io, true).map_err(|e| e.status)?;
-    pmu_reset::set_hold(io, false).map_err(|e| e.status)?;
-    if io.read32(pmu_unload::ENGINE_RESET)? & 1 != 0 {
-        return Err(NvStatus(0xffff));
+    if (allowed >> 4) & 1 == 0 {
+        pmu_reset_through_pmc(io)?;
+    } else {
+        pmu_reset::set_hold(io, true).map_err(|e| e.status)?;
+        pmu_reset::set_hold(io, false).map_err(|e| e.status)?;
+        if io.read32(pmu_unload::ENGINE_RESET)? & 1 != 0 {
+            return Err(NvStatus(0xffff));
+        }
     }
     for _ in 0..10_000 {
         let word = io.read32(pmu_ls_start::DMACTL)?;
@@ -1122,6 +1129,35 @@ fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         unsafe { nv_rs_os_busy_us(1) };
     }
     Err(NvStatus(0x65))
+}
+
+/// The PMU with its engine reset locked (`0x10a3c4` bit 4 clear): a Tesla P4 whose LS PMU stopped
+/// during CUDA reads `CPUCTL 0x60`, `0x10a3c4 = 0x67` (p4-fecs-start-9cd1ec702 run 2), and the
+/// engine reset is refused. This is the reset of a GM200-style PMU instead, as Nouveau's
+/// `gm200_flcn_disable` does with `reset_pmc` (`gp102_pmu_flcn`) and as `gp100_secure_boot::pmu::reset`
+/// does on the P100, whose signed code is stopped the same way: interface and interrupts off,
+/// its `NV_PMC_ENABLE` bit off, checked, and the register written back as it was. A PMU whose bit
+/// is already off is not ours to turn on: `NOT_SUPPORTED`, as before (stock divergence SD-5560).
+fn pmu_reset_through_pmc(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    use legacy_hal::pre_gsp_boot::{NV_PMC_ENABLE, NV_PMC_ENABLE_PMU_BIT};
+    let pmc = io.read32(NV_PMC_ENABLE)?;
+    if !legacy_hal::readable_u32(pmc) || pmc & NV_PMC_ENABLE_PMU_BIT == 0 {
+        return Err(pmu_unload::NOT_SUPPORTED);
+    }
+    let itfen = io.read32(pmu_ls_start::ITFEN)?;
+    if legacy_hal::readable_u32(itfen) {
+        io.write32(pmu_ls_start::ITFEN, itfen & !3)?;
+    }
+    io.write32(pmu_ls_start::IRQMCLR, u32::MAX)?;
+    io.write32(NV_PMC_ENABLE, pmc & !NV_PMC_ENABLE_PMU_BIT)?;
+    let off = io.read32(NV_PMC_ENABLE);
+    io.write32(NV_PMC_ENABLE, pmc)?;
+    let on = io.read32(NV_PMC_ENABLE)?;
+    match off {
+        Ok(w) if w & NV_PMC_ENABLE_PMU_BIT == 0 && on == pmc => Ok(()),
+        Ok(_) => Err(NvStatus(0xffff)),
+        Err(st) => Err(st),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3325,6 +3361,67 @@ mod tests {
                 [(pmu_unload::ENGINE_RESET, 1), (pmu_unload::ENGINE_RESET, 0)]
             );
         }
+    }
+
+    /// The Tesla P4's PMU after it stopped during CUDA: `0x10a3c4 = 0x67` (bit 4 clear, engine
+    /// reset locked). The reset goes through the PMU bit of `NV_PMC_ENABLE` instead of returning
+    /// `NOT_SUPPORTED`, which kept the PMU unresolved and made `rmmod` return EAGAIN.
+    #[test]
+    fn a_locked_pmu_engine_reset_cycles_its_pmc_enable_bit() {
+        extern crate std;
+        use legacy_hal::pre_gsp_boot::{NV_PMC_ENABLE, NV_PMC_ENABLE_PMU_BIT};
+        struct Io {
+            pmc: u32,
+            /// The PMU bit does not go off (a write that did not take).
+            sticky: bool,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Io {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    pmu_unload::ENGINE_RESET_STATUS => 0x67,
+                    NV_PMC_ENABLE => self.pmc,
+                    pmu_ls_start::ITFEN => 0x7,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset, value));
+                if offset == NV_PMC_ENABLE {
+                    self.pmc = if self.sticky { value | NV_PMC_ENABLE_PMU_BIT } else { value };
+                }
+                Ok(())
+            }
+        }
+        // integration/all on the P4 after OBJMC StateLoad (note 4c470026).
+        let pmc = 0x1c6c_f1e1;
+        assert_ne!(pmc & NV_PMC_ENABLE_PMU_BIT, 0);
+        let mut io = Io { pmc, sticky: false, writes: std::vec![] };
+        assert_eq!(pmu_reset_hold_release(&mut io), Ok(()));
+        assert_eq!(
+            io.writes,
+            [
+                (pmu_ls_start::ITFEN, 0x4),
+                (pmu_ls_start::IRQMCLR, u32::MAX),
+                (NV_PMC_ENABLE, pmc & !NV_PMC_ENABLE_PMU_BIT),
+                (NV_PMC_ENABLE, pmc),
+            ]
+        );
+        assert_eq!(io.pmc, pmc);
+        assert!(!io.writes.iter().any(|&(r, _)| r == pmu_unload::ENGINE_RESET));
+
+        // A bit that does not go off is an error, and the register is still written back.
+        let mut io = Io { pmc, sticky: true, writes: std::vec![] };
+        assert_eq!(pmu_reset_hold_release(&mut io), Err(NvStatus(0xffff)));
+        assert_eq!(io.writes.last(), Some(&(NV_PMC_ENABLE, pmc)));
+        assert_eq!(io.pmc, pmc);
+
+        // A PMU already held off by NV_PMC_ENABLE is not turned on: NOT_SUPPORTED, no writes.
+        let off = pmc & !NV_PMC_ENABLE_PMU_BIT;
+        let mut io = Io { pmc: off, sticky: false, writes: std::vec![] };
+        assert_eq!(pmu_reset_hold_release(&mut io), Err(pmu_unload::NOT_SUPPORTED));
+        assert!(io.writes.is_empty());
+        assert_eq!(io.pmc, off);
     }
 
     #[test]

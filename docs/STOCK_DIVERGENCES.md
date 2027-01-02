@@ -4792,6 +4792,29 @@ Existing entries keep their original numbers.
   `src/nvidia/kernel/ga10x_objects.rs` (`alloc_ctx_zeroed`), comments `stock divergence SD-102`.
 - **Status:** open.
 
+### SD-5560: a GP104 PMU whose engine reset is locked is reset through its `NV_PMC_ENABLE` bit
+- **Stock:** the PMU reset of the GV100 class, which `gp104_pmu_i2c` reuses (`_nv052194rm` / `_nv052252rm`, 580.178.04
+  `nv-kernel.o_binary`; `src/nvidia/src/gpu/pmu_unload.rs`, `acr_unload.rs` `reset_register`), writes the engine reset
+  `0x10a3c0` only if `0x10a3c4` bit 4 allows it, and returns `NOT_SUPPORTED` (0x56) otherwise. What stock does on GP104
+  is not traced.
+- **nvdriver:** `gp104_pmu_i2c::pmu_reset_hold_release` keeps that reset when bit 4 is set. When it is clear, it resets
+  the PMU as a GM200-style Falcon instead (`pmu_reset_through_pmc`): `ITFEN` bits 1:0 off, all interrupts cleared,
+  the PMU bit (13) of `NV_PMC_ENABLE` off, checked off, the register written back as it was and checked, then the
+  memory-scrub wait as before. If the PMU bit is already off, or `NV_PMC_ENABLE` does not read, it still returns
+  `NOT_SUPPORTED`.
+- **Why:** on a Tesla P4 the LS PMU stopped during CUDA (`CPUCTL 0x60`, `MAILBOX0 0`, `0x10a3c4 = 0x67`, run
+  `p4-fecs-start-9cd1ec702` r2). The detach got no reply, the reset was refused, `Session::stop` kept the PMU
+  unresolved, skipped the ACR unload and kept the GP104 recovery record with its module pin, and `reconcile_recovery`
+  was refused in the same way: `rmmod` returned `EAGAIN` until a reboot. Nouveau resets this PMU both ways
+  (`gp102_pmu_flcn`: `reset_pmc` and `gp102_flcn_reset_eng`, `gm200_flcn_disable`), and master's GP100 signed path
+  stops its PMU with the same `NV_PMC_ENABLE` cycle (`gp100_secure_boot::pmu::reset`).
+- **Stock's likely reason:** guess: stock's PMU does not stop with its reset locked, or stock resets it through the
+  ACR unload's own launcher (`_nv052043rm`) without checking this path.
+- **Suspect it when:** a GP104 stop or reopen resets a PMU that should have kept running, or PMU-dependent units
+  (I2C telemetry, fan) stop after a failed detach; bring-up notes `50490003` with a `0x10a3c4` word that has bit 4 clear.
+- **Code:** `src/nvidia/kernel/gp104_pmu_i2c.rs` (`pmu_reset_hold_release`, `pmu_reset_through_pmc`, comment
+  `stock divergence SD-5560`). **Status:** open. Not yet run on the card.
+
 ### SD-116: ACR unload image and PMU mappings kept after an unconfirmed PMU stop on GV100
 - **Stock:** logs a failed ACR unload and frees the memory anyway. `_nv016972rm` frees the unload image on every path
   (the failure branch `0xa3fad2` joins the normal one at `0xa3f831`), and the shutdown `_nv000842rm` frees the PMU
