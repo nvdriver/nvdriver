@@ -16868,16 +16868,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let (kind_arch, geom) = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .map_or(
-                (
-                    memory::PteKindArch::Legacy,
-                    memory::PageGeometry::V2_DEFAULT,
-                ),
-                |f| (f.pte_kind_arch(), f.page_geometry()),
-            );
+        let (kind_arch, geom) = self.gpus.facts_mut(device.gpu_id).map_or(
+            (
+                memory::PteKindArch::Legacy,
+                memory::PageGeometry::V2_DEFAULT,
+            ),
+            |f| (f.pte_kind_arch(), f.page_geometry()),
+        );
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let request = match memory::system_for_geom(&mut reply, kind_arch, geom) {
@@ -17093,16 +17090,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let (kind_arch, geom) = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .map_or(
-                (
-                    memory::PteKindArch::Legacy,
-                    memory::PageGeometry::V2_DEFAULT,
-                ),
-                |f| (f.pte_kind_arch(), f.page_geometry()),
-            );
+        let (kind_arch, geom) = self.gpus.facts_mut(device.gpu_id).map_or(
+            (
+                memory::PteKindArch::Legacy,
+                memory::PageGeometry::V2_DEFAULT,
+            ),
+            |f| (f.pte_kind_arch(), f.page_geometry()),
+        );
         let target_space_pdb =
             self.classes
                 .resolve_space_pdb(object.client, handle, device.handle, 0);
