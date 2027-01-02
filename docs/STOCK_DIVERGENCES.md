@@ -7416,7 +7416,6 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`PFIFO_REPEAT_SCHED_ERR_RC_THRESHOLD`, `PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD`, `StormGuardedServicer::account_acknowledged_pfifo`, `StormGuardedServicer::thread_service_into_with_sink`, comments `stock divergence SD-5148`); `src/nvidia/kernel/rmapi_engine.rs` (`IrqContext::load_servicer`, currently zero-defaulted without cross-IRQ persistence).
 - **Status:** open — logic exists in `StormGuardedServicer` only and has no effect in the live kernel driver yet; cross-IRQ state persistence in `IrqContext` is deferred to a follow-up PR (update this entry when that follow-up lands).
 
-
 ### SD-5505: the steps of a memory clock switch are refused where no compared script of stock shows them
 
 - **Stock:** 580.178.04 builds a PMU script for each memory clock switch. It has more parts than the 1,543 scripts that
@@ -7659,6 +7658,18 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Stock's likely reason:** 620 counts a "GTA work queue" among the context buffers (comment at `nv_gpu_ops.c:361`).
 - **Suspect it when:** registering a channel with UVM fails with `NV_ERR_NOT_SUPPORTED` on a GPU newer than Blackwell.
 - **Code:** `src/nvidia/src/uvm/channel.rs` (`get_channel_resource_ptes`, stock divergence SD-1818b).
+- **Status:** open.
+
+## GP106 Stage 1 ACR
+
+### SD-2774: GP106 Stage 1 allows a 3-client WPR1 fallback (`SEC2`, `FECS`, `GPCCS`) without PMU when only standalone SEC2 fallback firmware is staged
+
+- **Stock:** 580.178.04 `gp106_wpr` (`_nv016967rm` / `wpr_blob` 4-client layout) composes a 4-client WPR1 (`PMU`, `SEC2`, `FECS`, `GPCCS`) with PMU non-lazy (`falcon_3a2 = false`) and SEC2 lazy (`falcon_3a2 = true`), and unloads WPR1 with its embedded 580 unload binary (`MAILBOX0 == 0`).
+- **nvdriver:** when `gp104-runtime.fw` carries the PMU client, `compose_with_sec2` composes the exact 4-client WPR1 (`PMU`, `SEC2`, `FECS`, `GPCCS`) with `pmu_policy.falcon_3a2 = false` and `sec2_policy.falcon_3a2 = true`. When `gp104-runtime.fw` is absent or omits the PMU client but standalone `nvidia/gp106/sec2/{desc-1,image-1,sig-1}.bin` and `ucode_load.bin` / `ucode_unload.bin` are staged, `compose_with_sec2` allows a 3-client fallback (`SEC2`, `FECS`, `GPCCS`) with `pmu_client = None`, flipping `sec2_policy.falcon_3a2 = false` so HS ACR boots SEC2 directly while leaving PMU outside WPR1 (`gp106_pmu_ls_ready = false`, so `adapter_start.rs` still executes stock's `pmu_pri_reset`). When unloading WPR1 with standalone `linux-firmware` `nvidia/gp106/acr/ucode_unload.bin` (symlinked to `gp102`), `finalize_pmu_hs_unload_outcome` accepts `MAILBOX0 == 0` or `0x1d` (matching upstream Linux Nouveau `gp102_acr_unload_fwif`, because that blob resets SEC2 via `NV_PMC_ENABLE` bit 14 while holding `NV_PSEC_MUTEX(3)` and reports `0x1d` only when all unload steps and WPR1 unlock returned `0`) while still requiring confirmed PMU halt, HS exit, and unlocked WPR1 readback.
+- **Why:** allows GP106 systems that only have upstream `linux-firmware` standalone SEC2/GR/ACR blobs (without an extracted 580 `gp104-runtime.fw` pack) to authenticate GR (`FECS`/`GPCCS`) and SEC2 into LS mode and cleanly retire WPR1 on teardown without blocking on PMU extraction.
+- **Stock's likely reason:** Guess: stock ships all four client images and its newer ACR unload binary inside its own RM binary and never runs the older `linux-firmware` `gp102/acr/ucode_unload.bin`.
+- **Suspect it when:** GP106 Stage 1 succeeds with `has_pmu = false` (`gp106_pmu_ls_ready = false`), `SEC2` exits HS directly into LS mode (`falcon_3a2 = false`), `PMU` remains non-LS and undergoes `pmu_pri_reset`, or teardown logs `4c470268 0000001d` with `4c47026a 00000000` (unlocked WPR1).
+- **Code:** `src/nvidia/kernel/gp106_acr_boot.rs` (`compose_with_sec2`, `finalize_pmu_hs_unload_outcome`, comment `stock divergence SD-2774`).
 - **Status:** open.
 
 ## NVDEC, SEC2, and Falcon

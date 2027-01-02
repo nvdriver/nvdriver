@@ -135,7 +135,9 @@ pub struct CarveLayout {
     pub base: u64,
 }
 
-fn range_is_clear(
+/// Returns `true` iff `[base, base + bytes)` is non-overflowing and disjoint from
+/// every 4 KiB page in `retired_pages` and every non-empty interval in `reserved_ranges`.
+pub fn range_is_clear(
     base: u64,
     bytes: u64,
     retired_pages: &[u64],
