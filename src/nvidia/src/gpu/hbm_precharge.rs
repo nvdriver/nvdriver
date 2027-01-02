@@ -55,8 +55,14 @@ pub const PRECHARGE_SEQUENCE: [u32; 14] = [
 
 /// stock divergence SD-5459. Experimental V100 DBI workaround. Preserve the precharge
 /// script's traffic stop, resume, timestamp slots and termination.
+/// The tested VBIOS has these addresses at offsets 0x8fad and 0x8a22.
+/// Their DBI roles are inferred from paired readback and data tests.
 pub const V100_MR: u32 = 0x009a_0300;
 pub const V100_FBIO: u32 = 0x009a_0594;
+/// In the decoded GV100 PMU image from 580.178.04, the three-word
+/// 0x21 path at 0xdbde passes its operands to 0xe019. Opcode 0x2e at
+/// 0xdc00 passes the delay to 0x1b07. Both 1000 counts are experimental.
+/// We have no stock trace of this pair or a specified minimum delay.
 pub const V100_DBI_SEQUENCE: [u32; 22] = [
     0x0002_0034,
     10,

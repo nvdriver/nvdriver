@@ -5299,14 +5299,15 @@ fn run_runtime_engines(
                                     runtime_result,
                                 );
                                 #[cfg(not(nv_rs_edu_guest))]
-                                let ce_ready = ce_ready && match v100_dbi_workaround(io, main_ctx_size, &mut tick_aux.hbm_session) {
-                                    Ok(()) => true,
-                                    Err(stage) => {
-                                        io.parts.notes.note(0x4442_49ff, stage);
-                                        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
-                                        false
-                                    }
-                                };
+                                let ce_ready = v100_dbi_startup(
+                                    ce_ready,
+                                    runtime_result,
+                                    |submitted| {
+                                        v100_dbi_workaround(io, main_ctx_size, submitted)
+                                            .inspect_err(|&stage| io.parts.notes.note(0x4442_49ff, stage))
+                                    },
+                                    || tick_aux.hbm_session.refuse_unconfirmed_precharge(),
+                                );
                                 if ce_ready {
                                     let now = crate::clock::LinuxClock.monotonic_ns();
                                     crate::rmapi_node::add_live_energy_mj(
@@ -5933,6 +5934,62 @@ fn v100_dbi_ecc_clean(regs: &mut LockedGpuRegisters) -> bool {
     snap.valid_subp_mask == u32::MAX && snap.total_sbe == 0 && snap.total_dbe == 0
 }
 
+// SD-5459. Once submitted, even a clean PMU reply needs good readbacks
+// and a clean ECC snapshot before teardown can safely restore the clock.
+#[cfg(not(nv_rs_edu_guest))]
+fn v100_dbi_startup(
+    ce_ready: bool,
+    runtime_result: &mut Result<(), RuntimeHoldError>,
+    attempt: impl FnOnce(&mut bool) -> Result<(), u32>,
+    refuse_clock_writes: impl FnOnce(),
+) -> bool {
+    if !ce_ready {
+        return false;
+    }
+    let mut submitted = false;
+    if attempt(&mut submitted).is_err() {
+        if submitted {
+            refuse_clock_writes();
+        }
+        *runtime_result = Err(RuntimeHoldError::Startup(-5));
+        return false;
+    }
+    true
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[test]
+fn v100_dbi_startup_preserves_ce_errors_and_inhibits_only_after_submission() {
+    let mut result = Err(RuntimeHoldError::Startup(-22));
+    assert!(!v100_dbi_startup(false, &mut result, |_| panic!(), || panic!()));
+    assert!(matches!(result, Err(RuntimeHoldError::Startup(-22))));
+
+    // Preflight and postflight can fail at the very same register.
+    for (submitted, outcome) in [
+        (false, Ok(())), (true, Ok(())),
+        (false, Err(1)), (false, Err(2)), (false, Err(3)), (false, Err(0x9a0300)),
+        (true, Err(4)), (true, Err(0x9a0300)), (true, Err(5)),
+    ] {
+        let mut result = Ok(());
+        let mut inhibited = false;
+        let ready = v100_dbi_startup(
+            true,
+            &mut result,
+            |sent| {
+                *sent = submitted;
+                outcome
+            },
+            || inhibited = true,
+        );
+        assert_eq!(ready, outcome.is_ok());
+        assert_eq!(inhibited, submitted && outcome.is_err());
+        assert!(matches!(
+            (result, outcome),
+            (Ok(()), Ok(())) | (Err(RuntimeHoldError::Startup(-5)), Err(_))
+        ));
+    }
+}
+
 /// stock divergence SD-5459. Before client access, submit at most once per module load.
 /// A failed PMU transaction may have partially applied. Never retry it, and refuse later clock writes.
 #[cfg(not(nv_rs_edu_guest))]
@@ -5940,7 +5997,7 @@ fn v100_dbi_ecc_clean(regs: &mut LockedGpuRegisters) -> bool {
 fn v100_dbi_workaround(
     io: &mut PmuIo<'_, '_>,
     main_ctx_size: u64,
-    hbm_session: &mut nv_rs_core::gpu::hbm_clock::HbmSession,
+    submitted: &mut bool,
 ) -> Result<(), u32> {
     use core::sync::atomic::{AtomicBool, Ordering};
     use nv_rs_core::gpu::hbm_precharge as rp;
@@ -5981,10 +6038,8 @@ fn v100_dbi_workaround(
         }
         if !after {
             io.parts.notes.note(0x4442_4900, 1);
+            *submitted = true;
             if !run_pmu_sequence(io, &rp::V100_DBI_SEQUENCE, rp::PRECHARGE_VARIABLE_BYTES) {
-                // Stock divergence SD-193. The failed script may have left traffic stopped or the
-                // precharge partly applied, so teardown must not write the coefficient back.
-                hbm_session.refuse_unconfirmed_precharge();
                 return Err(4);
             }
         }
