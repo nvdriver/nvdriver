@@ -7571,6 +7571,18 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`effective_invalidate_pdb`, comment `stock divergence SD-5452`).
 - **Status:** open (intentional safety invariant while `page_directory_hold` is active).
 
+### SD-3043: Maxwell HW idle percentage and FB-utilization scaling use widened `u64` division instead of truncating `total / 100`
+
+- **Stock:** `580.178.04` (`nv-kernel.o_binary` `_nv049903rm` `0x8ef1f0`, `_nv050960rm` `0x8ece60`, `_nv051004rm` `0x8ef390` `[D]`) divides `total / 100` before scaling percentages for GPU, NVDEC, NVENC, and FB counters, computing FB utilization as `min(100, ((raw_fb * multiplier) / divisor) / (total / 100))` with `multiplier = 100 * XBAR2CLK` (or `LTC2CLK` on chips with `pPerf+0x1b6c & 0x2000 != 0`) and `divisor = 40 * MCLK`.
+- **nvdriver:** Two primitives in `src/nvidia/src/gpu/pmu_pmgr.rs` avoid truncating `total / 100` first:
+  1. `sample_maxwell_hw_idle_counters` uses widened `u64` `(busy * 100) / total` via `maxwell_idle_pct` for GPU, unscaled FB, NVDEC, and NVENC counters.
+  2. `scale_maxwell_fb_util` computes `min(100, (raw_fb * 500 * bus_khz) / (total * mclk_khz))` in widened `u64` arithmetic, taking `bus_khz` explicitly so callers can supply `XBAR2CLK` or `LTC2CLK` per `_nv049903rm`.
+- **Why:** Small valid windows (`100 <= total < 1000`, e.g. `total = 150`) otherwise skew upward (`40%` exact vs `61%` in stock). Live NVML/hwmon reporting is intentionally split into a separate follow-up PR.
+- **Stock's likely reason:** Guess: stock assumes larger polling windows (`total >> 100`) where integer truncation of `total / 100` is negligible and avoids 64-bit intermediate scaling.
+- **Suspect it when:** Maxwell GPU, memory, NVDEC, or NVENC utilization reports differ from stock `580.178.04` over short sample windows (`100 <= total < 1000`).
+- **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`scale_maxwell_fb_util`, `sample_maxwell_hw_idle_counters`, comments `stock divergence SD-3043`).
+- **Status:** open.
+
 ### SD-5325: `gp106_acr::prepare` fails closed on PRI-fault or bus-loss words in debug-fuse reads
 
 - **Stock:** In 580.178.04 GP106 ACR image preparation (`gp106_acr::prepare`, reading `hs::REG_10AC08` bit 20 to select the image and again to select its signature), the BAR0 fuse readbacks are consumed as read without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words.

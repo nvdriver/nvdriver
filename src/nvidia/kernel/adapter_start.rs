@@ -5077,6 +5077,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 } else {
                     (None, None)
                 };
+                #[cfg(not(nv_rs_edu_guest))]
+                let maxwell_idle_park = if matches!(
+                    profile.id,
+                    ChipId::Gm107 | ChipId::Gm108 | ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206
+                ) {
+                    Some(init_maxwell_idle_for_runtime(pci, lease))
+                } else {
+                    None
+                };
                 #[cfg(nv_rs_edu_guest)]
                 let gm107_gddr5_err: Option<i32> = None;
                 // The controller starts only with the GP104 PMU session up (its start leaves
@@ -5147,6 +5156,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Err(err) = p4_clock.stop(lease) {
                     park_err = park_err.or(Some(err));
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(mut idle_park) = maxwell_idle_park {
+                    finish_maxwell_idle_for_runtime(pci, lease, &mut idle_park);
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some(meter) = &ba_power {
@@ -5461,6 +5474,19 @@ fn restore_retained_memory_baselines(
     if let RetainedGddr5xLookup::Verified(snap) = lookup_retained_gddr5x_baseline(lease, pci) {
         if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
             clear_retained_gddr5x_baseline(lease, pci);
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    if !require_verified_endpoint || lease.legacy_pcie_endpoint_identity().is_verifiable() {
+        if let RetainedMaxwellIdleLookup::Verified(saved) =
+            lookup_retained_maxwell_idle_baseline(lease, pci)
+        {
+            if nv_rs_core::gpu::pmu_pmgr::restore_maxwell_hw_idle_counters(
+                &mut McRegisters(guard),
+                &saved,
+            ) {
+                clear_retained_maxwell_idle_baseline(lease, pci);
+            }
         }
     }
 }
@@ -6981,6 +7007,494 @@ fn restore_gm107_gddr5_timings(
         Ok(())
     } else {
         Err(-5)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const MAXWELL_IDLE_RECOVERY_SLOTS: usize = 16;
+
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetainedMaxwellIdleLookup {
+    None,
+    Verified(nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters),
+    UnresolvedIdentity,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaxwellIdleReserve {
+    Reserved {
+        token: u64,
+        retained: Option<nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters>,
+    },
+    TableFull,
+    UnresolvedIdentity,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct RetainedMaxwellIdleSlot {
+    occupied: bool,
+    has_baseline: bool,
+    module_pinned: bool,
+    token: u64,
+    bdf_key: u64,
+    identity: crate::gpu::LegacyPcieIdentity,
+    saved: nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const EMPTY_MAXWELL_IDLE_SLOT: RetainedMaxwellIdleSlot = RetainedMaxwellIdleSlot {
+    occupied: false,
+    has_baseline: false,
+    module_pinned: false,
+    token: 0,
+    bdf_key: 0,
+    identity: crate::gpu::LegacyPcieIdentity {
+        dsn: 0,
+        silicon_uuid: [0u8; 16],
+        boot0: 0,
+    },
+    saved: nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters::zeroed(),
+};
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RetainedMaxwellIdleTable(
+    core::cell::UnsafeCell<[RetainedMaxwellIdleSlot; MAXWELL_IDLE_RECOVERY_SLOTS]>,
+);
+// SAFETY: All access goes through `MaxwellIdleRecoveryGuard`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe impl Sync for RetainedMaxwellIdleTable {}
+
+#[cfg(not(nv_rs_edu_guest))]
+static RETAINED_MAXWELL_IDLE_BASELINES: RetainedMaxwellIdleTable = RetainedMaxwellIdleTable(
+    core::cell::UnsafeCell::new([EMPTY_MAXWELL_IDLE_SLOT; MAXWELL_IDLE_RECOVERY_SLOTS]),
+);
+#[cfg(not(nv_rs_edu_guest))]
+static RETAINED_MAXWELL_IDLE_LOCK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(not(nv_rs_edu_guest))]
+static RETAINED_MAXWELL_IDLE_NEXT_TOKEN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+
+#[cfg(not(nv_rs_edu_guest))]
+struct MaxwellIdleRecoveryGuard;
+#[cfg(not(nv_rs_edu_guest))]
+impl MaxwellIdleRecoveryGuard {
+    fn lock() -> Self {
+        use core::sync::atomic::Ordering;
+        while RETAINED_MAXWELL_IDLE_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for MaxwellIdleRecoveryGuard {
+    fn drop(&mut self) {
+        RETAINED_MAXWELL_IDLE_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn maxwell_idle_slot_matches_verified(
+    slot: &RetainedMaxwellIdleSlot,
+    ident: crate::gpu::LegacyPcieIdentity,
+) -> bool {
+    slot.occupied
+        && slot.identity.is_verifiable()
+        && crate::gpu::match_endpoint_identity(slot.identity, ident)
+            == crate::gpu::RetainedLegacyPcieMatch::SameVerified
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn maxwell_idle_slot_is_unresolved(
+    slot: &RetainedMaxwellIdleSlot,
+    bdf_key: u64,
+    ident: crate::gpu::LegacyPcieIdentity,
+) -> bool {
+    if !slot.occupied {
+        return false;
+    }
+    if slot.identity.is_verifiable() {
+        crate::gpu::match_endpoint_identity(slot.identity, ident)
+            == crate::gpu::RetainedLegacyPcieMatch::Unverified
+    } else {
+        slot.bdf_key == bdf_key
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn clear_maxwell_idle_slot(slot: &mut RetainedMaxwellIdleSlot) -> bool {
+    let was_pinned = slot.module_pinned;
+    *slot = EMPTY_MAXWELL_IDLE_SLOT;
+    was_pinned
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn put_maxwell_idle_pins(count: u32) {
+    for _ in 0..count {
+        // SAFETY: Matches one successful `nv_rs_gpu_module_get()` recorded in `slot.module_pinned`.
+        unsafe { nv_rs_gpu_module_put() };
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn lookup_retained_maxwell_idle_baseline_with_identity(
+    bdf_key: u64,
+    ident: crate::gpu::LegacyPcieIdentity,
+) -> RetainedMaxwellIdleLookup {
+    let _lock = MaxwellIdleRecoveryGuard::lock();
+    // SAFETY: `MaxwellIdleRecoveryGuard` serializes access to `RETAINED_MAXWELL_IDLE_BASELINES`.
+    let slots = unsafe { &*RETAINED_MAXWELL_IDLE_BASELINES.0.get() };
+    for slot in slots.iter() {
+        if slot.has_baseline && maxwell_idle_slot_matches_verified(slot, ident) {
+            return RetainedMaxwellIdleLookup::Verified(slot.saved);
+        }
+    }
+    if slots
+        .iter()
+        .any(|slot| maxwell_idle_slot_is_unresolved(slot, bdf_key, ident))
+    {
+        return RetainedMaxwellIdleLookup::UnresolvedIdentity;
+    }
+    RetainedMaxwellIdleLookup::None
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn lookup_retained_maxwell_idle_baseline(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+) -> RetainedMaxwellIdleLookup {
+    lookup_retained_maxwell_idle_baseline_with_identity(
+        gddr5x_pci_key(pci),
+        lease.legacy_pcie_endpoint_identity(),
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn clear_retained_maxwell_idle_baseline_with_identity(
+    token: Option<u64>,
+    ident: crate::gpu::LegacyPcieIdentity,
+) {
+    let dropped_pins = {
+        let _lock = MaxwellIdleRecoveryGuard::lock();
+        // SAFETY: `MaxwellIdleRecoveryGuard` serializes access to `RETAINED_MAXWELL_IDLE_BASELINES`.
+        let slots = unsafe { &mut *RETAINED_MAXWELL_IDLE_BASELINES.0.get() };
+        let mut dropped = 0u32;
+        for slot in slots.iter_mut() {
+            let token_hit = token.is_some_and(|t| slot.occupied && slot.token == t);
+            let ident_hit = maxwell_idle_slot_matches_verified(slot, ident);
+            if (token_hit || ident_hit) && clear_maxwell_idle_slot(slot) {
+                dropped = dropped.saturating_add(1);
+            }
+        }
+        dropped
+    };
+    put_maxwell_idle_pins(dropped_pins);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn clear_retained_maxwell_idle_baseline_keep_slot(
+    token: u64,
+    ident: crate::gpu::LegacyPcieIdentity,
+) {
+    let dropped_pins = {
+        let _lock = MaxwellIdleRecoveryGuard::lock();
+        // SAFETY: `MaxwellIdleRecoveryGuard` serializes access to `RETAINED_MAXWELL_IDLE_BASELINES`.
+        let slots = unsafe { &mut *RETAINED_MAXWELL_IDLE_BASELINES.0.get() };
+        let mut dropped = 0u32;
+        for slot in slots.iter_mut() {
+            if slot.occupied
+                && (slot.token == token || maxwell_idle_slot_matches_verified(slot, ident))
+            {
+                slot.has_baseline = false;
+                slot.saved = nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters::zeroed();
+                if slot.module_pinned {
+                    slot.module_pinned = false;
+                    dropped = dropped.saturating_add(1);
+                }
+            }
+        }
+        dropped
+    };
+    put_maxwell_idle_pins(dropped_pins);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn clear_unpinned_maxwell_idle_reservation(
+    token: Option<u64>,
+    ident: crate::gpu::LegacyPcieIdentity,
+) {
+    let dropped_pins = {
+        let _lock = MaxwellIdleRecoveryGuard::lock();
+        // SAFETY: `MaxwellIdleRecoveryGuard` serializes access to `RETAINED_MAXWELL_IDLE_BASELINES`.
+        let slots = unsafe { &mut *RETAINED_MAXWELL_IDLE_BASELINES.0.get() };
+        let mut dropped = 0u32;
+        for slot in slots.iter_mut() {
+            let token_hit = token.is_some_and(|t| slot.occupied && slot.token == t);
+            let ident_hit = maxwell_idle_slot_matches_verified(slot, ident);
+            if (token_hit || ident_hit) && !slot.has_baseline && clear_maxwell_idle_slot(slot) {
+                dropped = dropped.saturating_add(1);
+            }
+        }
+        dropped
+    };
+    put_maxwell_idle_pins(dropped_pins);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn clear_retained_maxwell_idle_baseline(lease: &GpuLease, pci: *mut core::ffi::c_void) {
+    let _ = pci;
+    clear_retained_maxwell_idle_baseline_with_identity(None, lease.legacy_pcie_endpoint_identity());
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn reserve_maxwell_idle_slot_with_identity(
+    bdf_key: u64,
+    ident: crate::gpu::LegacyPcieIdentity,
+) -> MaxwellIdleReserve {
+    if !ident.is_verifiable() {
+        return MaxwellIdleReserve::UnresolvedIdentity;
+    }
+    let _lock = MaxwellIdleRecoveryGuard::lock();
+    // SAFETY: `MaxwellIdleRecoveryGuard` serializes access to `RETAINED_MAXWELL_IDLE_BASELINES`.
+    let slots = unsafe { &mut *RETAINED_MAXWELL_IDLE_BASELINES.0.get() };
+    if slots
+        .iter()
+        .any(|slot| maxwell_idle_slot_is_unresolved(slot, bdf_key, ident))
+    {
+        return MaxwellIdleReserve::UnresolvedIdentity;
+    }
+    for slot in slots.iter_mut() {
+        if maxwell_idle_slot_matches_verified(slot, ident) {
+            slot.bdf_key = bdf_key;
+            if slot.token == 0 {
+                slot.token = RETAINED_MAXWELL_IDLE_NEXT_TOKEN
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            return MaxwellIdleReserve::Reserved {
+                token: slot.token,
+                retained: slot.has_baseline.then_some(slot.saved),
+            };
+        }
+    }
+    for slot in slots.iter_mut() {
+        if !slot.occupied {
+            let token = RETAINED_MAXWELL_IDLE_NEXT_TOKEN
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            *slot = RetainedMaxwellIdleSlot {
+                occupied: true,
+                has_baseline: false,
+                module_pinned: false,
+                token,
+                bdf_key,
+                identity: ident,
+                saved: nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters::zeroed(),
+            };
+            return MaxwellIdleReserve::Reserved {
+                token,
+                retained: None,
+            };
+        }
+    }
+    MaxwellIdleReserve::TableFull
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn retain_maxwell_idle_baseline_with_identity(
+    token: Option<u64>,
+    bdf_key: u64,
+    ident: crate::gpu::LegacyPcieIdentity,
+    saved: nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters,
+) -> bool {
+    // SAFETY: Acquires a module reference before storing a baseline that requires unload deferral.
+    let pinned = unsafe { nv_rs_gpu_module_get() };
+    let stored = {
+        let _lock = MaxwellIdleRecoveryGuard::lock();
+        // SAFETY: `MaxwellIdleRecoveryGuard` serializes access to `RETAINED_MAXWELL_IDLE_BASELINES`.
+        let slots = unsafe { &mut *RETAINED_MAXWELL_IDLE_BASELINES.0.get() };
+        let target = slots.iter_mut().find(|slot| {
+            slot.occupied
+                && (token.is_some_and(|t| slot.token == t)
+                    || (ident.is_verifiable() && maxwell_idle_slot_matches_verified(slot, ident)))
+        });
+        let slot = match target {
+            Some(s) => Some(s),
+            None => slots.iter_mut().find(|s| !s.occupied),
+        };
+        if let Some(slot) = slot {
+            let already_pinned = slot.module_pinned;
+            slot.occupied = true;
+            slot.has_baseline = true;
+            slot.bdf_key = bdf_key;
+            slot.identity = ident;
+            slot.saved = saved;
+            if !already_pinned && pinned {
+                slot.module_pinned = true;
+                (true, false)
+            } else {
+                (true, pinned)
+            }
+        } else {
+            (false, pinned)
+        }
+    };
+    if stored.1 {
+        // SAFETY: Releases unused or duplicate module pin acquired above.
+        unsafe { nv_rs_gpu_module_put() };
+    }
+    stored.0
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct MaxwellIdleParkBox {
+    state: nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit,
+    reserved_token: Option<u64>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct MaxwellIdleParkGuard(*mut MaxwellIdleParkBox);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for MaxwellIdleParkGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `nv_rs_clock_store_alloc` and is freed once on drop.
+            let _ = unsafe { nv_rs_clock_store_free(self.0.cast()) };
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn maxwell_fecs_is_running(cpuctl: Result<u32, i32>) -> bool {
+    matches!(
+        cpuctl,
+        Ok(val)
+            if val != u32::MAX
+                && !nv_rs_core::gpu::legacy_hal::pre_gsp_boot::fecs_is_stopped(val)
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn init_maxwell_idle_with_regs<R: nv_rs_core::gpu::registers::RegisterIo>(
+    bdf_key: u64,
+    ident: crate::gpu::LegacyPcieIdentity,
+    mut regs: Option<&mut R>,
+    read_fecs: impl FnOnce(&mut R) -> Result<u32, i32>,
+) -> (nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit, Option<u64>) {
+    use nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit;
+    if !ident.is_verifiable() {
+        return (MaxwellIdleInit::NotConfigured, None);
+    }
+    let MaxwellIdleReserve::Reserved { token, retained } =
+        reserve_maxwell_idle_slot_with_identity(bdf_key, ident)
+    else {
+        return (MaxwellIdleInit::NotConfigured, None);
+    };
+    if let Some(prev_saved) = retained {
+        let restored = regs.as_deref_mut().is_some_and(|r| {
+            nv_rs_core::gpu::pmu_pmgr::restore_maxwell_hw_idle_counters(r, &prev_saved)
+        });
+        if !restored {
+            // Preserve the unrestored baseline and module pin; skip initialization.
+            return (MaxwellIdleInit::NotConfigured, None);
+        }
+        clear_retained_maxwell_idle_baseline_keep_slot(token, ident);
+    }
+    let init = match regs {
+        Some(r) => {
+            if maxwell_fecs_is_running(read_fecs(r)) {
+                nv_rs_core::gpu::pmu_pmgr::init_maxwell_hw_idle_counters(r)
+            } else {
+                MaxwellIdleInit::NotConfigured
+            }
+        }
+        None => MaxwellIdleInit::NotConfigured,
+    };
+    if matches!(init, MaxwellIdleInit::NotConfigured) {
+        clear_unpinned_maxwell_idle_reservation(Some(token), ident);
+        return (MaxwellIdleInit::NotConfigured, None);
+    }
+    (init, Some(token))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn init_maxwell_idle_for_runtime(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+) -> MaxwellIdleParkGuard {
+    // SAFETY: `nv_rs_clock_store_alloc` returns a zero-initialized or null heap buffer.
+    let ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<MaxwellIdleParkBox>()) }
+        .cast::<MaxwellIdleParkBox>();
+    if ptr.is_null() {
+        return MaxwellIdleParkGuard(core::ptr::null_mut());
+    }
+    // SAFETY: `ptr` is uniquely owned and aligned for `MaxwellIdleParkBox`.
+    unsafe {
+        ptr.write(MaxwellIdleParkBox {
+            state: nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::NotConfigured,
+            reserved_token: None,
+        });
+    }
+    let bdf_key = gddr5x_pci_key(pci);
+    let ident = lease.legacy_pcie_endpoint_identity();
+    // SAFETY: Called in sleepable park-thread context with a live `GpuLease` and no register lock held.
+    let (init, token) = match unsafe { lease.lock_register_io() } {
+        Ok(mut guard) => {
+            let mut regs = McRegisters(&mut guard);
+            init_maxwell_idle_with_regs(bdf_key, ident, Some(&mut regs), |r| {
+                r.0.read(nv_rs_core::gpu::legacy_hal::pre_gsp_boot::NV_PGRAPH_PRI_FECS_CPUCTL)
+            })
+        }
+        Err(_) => init_maxwell_idle_with_regs::<McRegisters<'_>>(bdf_key, ident, None, |_| Ok(0)),
+    };
+    if matches!(init, nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::NotConfigured) {
+        return MaxwellIdleParkGuard(ptr);
+    }
+    // SAFETY: `ptr` is uniquely owned on this park thread.
+    unsafe {
+        (*ptr).state = init;
+        (*ptr).reserved_token = token;
+    }
+    MaxwellIdleParkGuard(ptr)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn finish_maxwell_idle_for_runtime(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    park_guard: &mut MaxwellIdleParkGuard,
+) {
+    if park_guard.0.is_null() {
+        return;
+    }
+    // SAFETY: `park_guard.0` is uniquely owned on this park thread.
+    let (state, token) = unsafe { ((*park_guard.0).state, (*park_guard.0).reserved_token) };
+    let saved = match state {
+        nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::Active(s)
+        | nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::RollbackFailed(s) => s,
+        nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::NotConfigured => return,
+    };
+    let ident = lease.legacy_pcie_endpoint_identity();
+    // SAFETY: Called in sleepable park-thread context with a live `GpuLease` and no register lock held.
+    let restored = unsafe { lease.lock_register_io() }.is_ok_and(|mut guard| {
+        nv_rs_core::gpu::pmu_pmgr::restore_maxwell_hw_idle_counters(
+            &mut McRegisters(&mut guard),
+            &saved,
+        )
+    });
+    if restored {
+        clear_retained_maxwell_idle_baseline_with_identity(token, ident);
+    } else {
+        let _ = retain_maxwell_idle_baseline_with_identity(token, gddr5x_pci_key(pci), ident, saved);
     }
 }
 
@@ -9892,5 +10406,309 @@ mod pm_verify_tests {
             super::reserve_gddr5x_baseline_slot(bdf_key, 50, ident_a),
             super::Gddr5xReserve::TableFull
         );
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn maxwell_idle_retained_recovery_requires_verified_endpoint_identity() {
+        use super::{
+            clear_retained_maxwell_idle_baseline_with_identity,
+            lookup_retained_maxwell_idle_baseline_with_identity,
+            reserve_maxwell_idle_slot_with_identity, retain_maxwell_idle_baseline_with_identity,
+            MaxwellIdleReserve, RetainedMaxwellIdleLookup, MAXWELL_IDLE_RECOVERY_SLOTS,
+        };
+        use nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters;
+
+        let bdf_key = 0x0000_0000_cafe_0001u64;
+        let ident_dsn = gpu::LegacyPcieIdentity {
+            dsn: 0x1122_3344_5566_7788,
+            silicon_uuid: [0u8; 16],
+            boot0: 0x1170_00a2,
+        };
+        let ident_uuid = gpu::LegacyPcieIdentity {
+            dsn: 0,
+            silicon_uuid: [0xaa; 16],
+            boot0: 0x1170_00a2,
+        };
+        let ident_unverified = gpu::LegacyPcieIdentity {
+            dsn: 0,
+            silicon_uuid: [0u8; 16],
+            boot0: 0x1170_00a2,
+        };
+        let ident_other = gpu::LegacyPcieIdentity {
+            dsn: 0x8877_6655_4433_2211,
+            silicon_uuid: [0u8; 16],
+            boot0: 0x1170_00a2,
+        };
+        let saved = SavedMaxwellIdleCounters::from_entries([
+            (0x1, 0x2),
+            (0x3, 0x4),
+            (0x5, 0x6),
+            (0x7, 0x8),
+            (0x9, 0xa),
+        ]);
+        // SAFETY: Reads the serialized host fixture module pin counter.
+        let pins_before = unsafe { fixture_module_pins() };
+
+        // Verified DSN baseline matches across rebind and releases its pin when cleared.
+        let MaxwellIdleReserve::Reserved {
+            token: tok_dsn,
+            retained: None,
+        } = reserve_maxwell_idle_slot_with_identity(bdf_key, ident_dsn)
+        else {
+            panic!("expected Reserved for verified DSN");
+        };
+        assert!(retain_maxwell_idle_baseline_with_identity(
+            Some(tok_dsn),
+            bdf_key,
+            ident_dsn,
+            saved
+        ));
+        assert_eq!(
+            lookup_retained_maxwell_idle_baseline_with_identity(bdf_key ^ 0x10, ident_dsn),
+            RetainedMaxwellIdleLookup::Verified(saved)
+        );
+        assert_eq!(
+            lookup_retained_maxwell_idle_baseline_with_identity(bdf_key, ident_other),
+            RetainedMaxwellIdleLookup::None
+        );
+        clear_retained_maxwell_idle_baseline_with_identity(Some(tok_dsn), ident_dsn);
+        // SAFETY: Reads the serialized host fixture module pin counter.
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before);
+
+        // Verified silicon-UUID baseline matches without DSN.
+        let MaxwellIdleReserve::Reserved {
+            token: tok_uuid,
+            retained: None,
+        } = reserve_maxwell_idle_slot_with_identity(bdf_key, ident_uuid)
+        else {
+            panic!("expected Reserved for verified UUID");
+        };
+        assert!(retain_maxwell_idle_baseline_with_identity(
+            Some(tok_uuid),
+            bdf_key,
+            ident_uuid,
+            saved
+        ));
+        assert_eq!(
+            lookup_retained_maxwell_idle_baseline_with_identity(bdf_key ^ 0x20, ident_uuid),
+            RetainedMaxwellIdleLookup::Verified(saved)
+        );
+        clear_retained_maxwell_idle_baseline_with_identity(Some(tok_uuid), ident_uuid);
+
+        // Unverified (zero-DSN, zero-UUID) baseline is never returned as Verified and blocks
+        // new reservations on the same BDF until cleared.
+        assert_eq!(
+            reserve_maxwell_idle_slot_with_identity(bdf_key, ident_unverified),
+            MaxwellIdleReserve::UnresolvedIdentity
+        );
+        assert!(retain_maxwell_idle_baseline_with_identity(
+            None,
+            bdf_key,
+            ident_unverified,
+            saved
+        ));
+        assert_eq!(
+            lookup_retained_maxwell_idle_baseline_with_identity(bdf_key, ident_unverified),
+            RetainedMaxwellIdleLookup::UnresolvedIdentity
+        );
+        assert_eq!(
+            lookup_retained_maxwell_idle_baseline_with_identity(bdf_key, ident_dsn),
+            RetainedMaxwellIdleLookup::UnresolvedIdentity
+        );
+        // Clear the synthetic unverified slot directly under its table lock.
+        {
+            let _lock = super::MaxwellIdleRecoveryGuard::lock();
+            // SAFETY: `MaxwellIdleRecoveryGuard` serializes access to the recovery table.
+            let slots = unsafe { &mut *super::RETAINED_MAXWELL_IDLE_BASELINES.0.get() };
+            let mut dropped = 0u32;
+            for slot in slots.iter_mut() {
+                if super::clear_maxwell_idle_slot(slot) {
+                    dropped = dropped.saturating_add(1);
+                }
+            }
+            drop(_lock);
+            super::put_maxwell_idle_pins(dropped);
+        }
+        // SAFETY: Reads the serialized host fixture module pin counter.
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before);
+
+        // Full table reports TableFull and releases every pin on cleanup.
+        let mut tokens = [0u64; MAXWELL_IDLE_RECOVERY_SLOTS];
+        for (i, slot_tok) in tokens.iter_mut().enumerate() {
+            let id_i = gpu::LegacyPcieIdentity {
+                dsn: 0x2000_0000 + i as u64 + 1,
+                silicon_uuid: [0u8; 16],
+                boot0: 0x1170_00a2,
+            };
+            let MaxwellIdleReserve::Reserved {
+                token: t,
+                retained: None,
+            } = reserve_maxwell_idle_slot_with_identity(bdf_key ^ ((i as u64 + 1) << 12), id_i)
+            else {
+                panic!("expected Reserved for slot {i}");
+            };
+            *slot_tok = t;
+            assert!(retain_maxwell_idle_baseline_with_identity(
+                Some(t),
+                bdf_key ^ ((i as u64 + 1) << 12),
+                id_i,
+                saved
+            ));
+        }
+        assert_eq!(
+            reserve_maxwell_idle_slot_with_identity(bdf_key, ident_dsn),
+            MaxwellIdleReserve::TableFull
+        );
+        for (i, &t) in tokens.iter().enumerate() {
+            let id_i = gpu::LegacyPcieIdentity {
+                dsn: 0x2000_0000 + i as u64 + 1,
+                silicon_uuid: [0u8; 16],
+                boot0: 0x1170_00a2,
+            };
+            clear_retained_maxwell_idle_baseline_with_identity(Some(t), id_i);
+        }
+        // SAFETY: Reads the serialized host fixture module pin counter.
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn maxwell_idle_restart_restores_retained_baseline_before_reinit() {
+        use super::{
+            clear_retained_maxwell_idle_baseline_with_identity, init_maxwell_idle_with_regs,
+            lookup_retained_maxwell_idle_baseline_with_identity,
+            retain_maxwell_idle_baseline_with_identity, RetainedMaxwellIdleLookup,
+        };
+        use nv_rs_core::gpu::pmu_pmgr::{
+            MaxwellIdleInit, SavedMaxwellIdleCounters, PMU_IDLE_COUNT_BASE, PMU_IDLE_CTRL_BASE,
+            PMU_IDLE_MASK_BASE, PMU_IDLE_STRIDE,
+        };
+        use nv_rs_core::gpu::registers::RegisterIo;
+
+        struct MockIdleRegs {
+            masks: [u32; 5],
+            ctrls: [u32; 5],
+            counts: [u32; 5],
+            fail_writes: bool,
+        }
+        impl MockIdleRegs {
+            fn new(mask: u32, ctrl: u32) -> Self {
+                Self {
+                    masks: [mask; 5],
+                    ctrls: [ctrl; 5],
+                    counts: [0; 5],
+                    fail_writes: false,
+                }
+            }
+            fn idx(offset: u32, base: u32) -> Option<usize> {
+                let d = offset.checked_sub(base)?;
+                (d % PMU_IDLE_STRIDE == 0)
+                    .then_some((d / PMU_IDLE_STRIDE) as usize)
+                    .filter(|&i| i < 5)
+            }
+        }
+        impl RegisterIo for MockIdleRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if let Some(i) = Self::idx(offset, PMU_IDLE_MASK_BASE) {
+                    return Ok(self.masks[i]);
+                }
+                if let Some(i) = Self::idx(offset, PMU_IDLE_CTRL_BASE) {
+                    return Ok(self.ctrls[i]);
+                }
+                if let Some(i) = Self::idx(offset, PMU_IDLE_COUNT_BASE) {
+                    return Ok(self.counts[i]);
+                }
+                Ok(0)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if self.fail_writes {
+                    return Err(NvStatus::INVALID_LOCK_STATE);
+                }
+                if let Some(i) = Self::idx(offset, PMU_IDLE_MASK_BASE) {
+                    self.masks[i] = value;
+                    return Ok(());
+                }
+                if let Some(i) = Self::idx(offset, PMU_IDLE_CTRL_BASE) {
+                    self.ctrls[i] = value;
+                    return Ok(());
+                }
+                if let Some(i) = Self::idx(offset, PMU_IDLE_COUNT_BASE) {
+                    self.counts[i] = 0;
+                    return Ok(());
+                }
+                Ok(())
+            }
+        }
+
+        let bdf_key = 0x0000_0000_beef_3043u64;
+        let ident = gpu::LegacyPcieIdentity {
+            dsn: 0x3043_0000_0000_0001,
+            silicon_uuid: [0u8; 16],
+            boot0: 0x1170_00a2,
+        };
+        let orig = SavedMaxwellIdleCounters::from_entries([(0x12, 0x01); 5]);
+        // SAFETY: Reads the serialized host fixture module pin counter.
+        let pins_before = unsafe { fixture_module_pins() };
+
+        // 1. Running FECS + restore succeeds: restores 0x12 before capturing new baseline.
+        assert!(retain_maxwell_idle_baseline_with_identity(None, bdf_key, ident, orig));
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before + 1);
+        let mut regs = MockIdleRegs::new(0x28_0001, 0x03);
+        let (init, tok) = init_maxwell_idle_with_regs(bdf_key, ident, Some(&mut regs), |_| Ok(0));
+        assert!(tok.is_some());
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before);
+        assert_eq!(
+            lookup_retained_maxwell_idle_baseline_with_identity(bdf_key, ident),
+            RetainedMaxwellIdleLookup::None
+        );
+        match init {
+            MaxwellIdleInit::Active(captured) => assert_eq!(captured, orig),
+            other => panic!("expected Active(orig), got {other:?}"),
+        }
+        assert!(nv_rs_core::gpu::pmu_pmgr::restore_maxwell_hw_idle_counters(&mut regs, &orig));
+        clear_retained_maxwell_idle_baseline_with_identity(tok, ident);
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before);
+
+        // 2. Stopped FECS + restore succeeds: restores 0x12, drops baseline/pin and reservation.
+        assert!(retain_maxwell_idle_baseline_with_identity(None, bdf_key, ident, orig));
+        let mut regs = MockIdleRegs::new(0x28_0001, 0x03);
+        let (init, tok) =
+            init_maxwell_idle_with_regs(bdf_key, ident, Some(&mut regs), |_| Ok(0x10));
+        assert_eq!((init, tok), (MaxwellIdleInit::NotConfigured, None));
+        assert_eq!(regs.masks, [0x12; 5]);
+        assert_eq!(regs.ctrls, [0x01; 5]);
+        assert_eq!(
+            lookup_retained_maxwell_idle_baseline_with_identity(bdf_key, ident),
+            RetainedMaxwellIdleLookup::None
+        );
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before);
+
+        // 3. Restore fails (running FECS, stopped FECS, regs=None): preserves 0x12 and module pin.
+        assert!(retain_maxwell_idle_baseline_with_identity(None, bdf_key, ident, orig));
+        for fecs in [0u32, 0x10u32] {
+            let mut regs = MockIdleRegs::new(0x28_0001, 0x03);
+            regs.fail_writes = true;
+            let (init, tok) =
+                init_maxwell_idle_with_regs(bdf_key, ident, Some(&mut regs), |_| Ok(fecs));
+            assert_eq!((init, tok), (MaxwellIdleInit::NotConfigured, None));
+            assert_eq!(regs.masks, [0x28_0001; 5]);
+            assert_eq!(
+                lookup_retained_maxwell_idle_baseline_with_identity(bdf_key, ident),
+                RetainedMaxwellIdleLookup::Verified(orig)
+            );
+            assert_eq!(unsafe { fixture_module_pins() }, pins_before + 1);
+        }
+        let (init, tok) =
+            init_maxwell_idle_with_regs::<MockIdleRegs>(bdf_key, ident, None, |_| Ok(0));
+        assert_eq!((init, tok), (MaxwellIdleInit::NotConfigured, None));
+        assert_eq!(
+            lookup_retained_maxwell_idle_baseline_with_identity(bdf_key, ident),
+            RetainedMaxwellIdleLookup::Verified(orig)
+        );
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before + 1);
+
+        clear_retained_maxwell_idle_baseline_with_identity(None, ident);
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before);
     }
 }
