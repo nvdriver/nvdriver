@@ -677,19 +677,20 @@ Existing entries keep their original numbers.
   VBIOS's multiplier. They rise before the core clock and fall after it. Each request is read before and after it is
   written, and an unexpected word ends the move. The requests are also read when there is no move to make. A move that
   broke off is finished downwards. Whose word is in each request is tracked per request, apart from the thermal
-  recovery: a request is this driver's only while it holds the word this driver last read back from it, or the word of
-  a write that went out and was not read back. Any other word is somebody else's and is not written; a move that meets
-  one gives the request up, and it is this driver's again only once it holds the VBIOS's word. When the core request
-  can hold a word of this driver that is not an end of the move before (the VBIOS's word after such a refusal, or a
-  restore whose readback failed), `settle()` and `stop()` put every clock back to the VBIOS's first, because finishing
-  that move would write its end over the VBIOS's word in one write. From 80 °C, or without a temperature, the clocks go
-  back to the VBIOS's until the chip is at 70 °C, also when that move broke off. When a step of that way back breaks
-  off, at any request and whether or not the core clock had fallen, `settle()` puts the core clock and then every other
-  request of this driver back to the VBIOS's words at once, as `stop()` does, and returns the error, so a follower
-  that is refused or cannot be read, or a core step that is not taken, does not hold the others up. While the card is
-  hot, a restore that broke off is retried request by request, also while a follower is refused. No voltage regulator
-  is written. A card whose four requests are not the known words of the VBIOS is left alone. No runtime path calls it
-  yet.
+  recovery: a request is this driver's only while it holds the word this driver last read back from it, or the word of a
+  write that went out and was not read back. Any other word is somebody else's and is not written; a move, or the
+  readback of a write, that meets one gives the request up, and it is this driver's again only once it holds the VBIOS's
+  word. When the core request can hold a word of this driver that is not an end of the move before (the VBIOS's word
+  after such a refusal, or a restore whose readback failed), `settle()` and `stop()` put every clock back to the VBIOS's
+  first, because finishing that move would write its end over the VBIOS's word in one write. From 80 °C, or without a
+  temperature, the clocks go back to the VBIOS's until the chip is at 70 °C, also when that move broke off. When a step
+  of that way back breaks off, at any request and whether or not the core clock had fallen, `settle()` tries to put
+  every request of this driver back to the VBIOS's words at once, as `stop()` does, and returns the error. The core
+  clock goes first: if it cannot be read, holds somebody else's word or does not take its VBIOS word, the other requests
+  are not written and can stay raised until a later call puts the core clock back. Once the core clock is back, a
+  follower that is refused or cannot be read does not hold the others up. While the card is hot, a restore that broke
+  off is retried request by request, also while a follower is refused. No voltage regulator is written. A card whose
+  four requests are not the known words of the VBIOS is left alone. No runtime path calls it yet.
 - **Why:** no clock request to this card's PMU firmware is known to be safe, and at the VBIOS's 405 MHz a P100 is about
   three times slower than it can be. The limit is a clock at which stock needs no more voltage than the VBIOS sets: in 97
   points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value only above
