@@ -17,11 +17,16 @@ FUNCTIONS = [
     "pmu_power_record",
     "runtime_pmu_power_poll_status",
     "log_card_rail",
+    "cap_on_rail",
+    "runtime_startup_card_rail",
     "pmu_write_group",
     "pmu_ask_vfe_vars",
     "pmu_power_read_has_no_time",
     "pmu_tick_is_short",
     "pmu_power_read_blocked",
+    "publish_hwmon_power",
+    "begin_hwmon_pcie_inputs",
+    "publish_hwmon_pcie_inputs",
     "pmu_power_read",
     "pmu_check_input_limits",
     "pmu_has_input_limits",
@@ -156,7 +161,9 @@ def extract_tick(source: str) -> str:
         "let parts_ptr = io.state;\n"
         "let Runtime { p0_state, tick_aux, volt_raised: raised, boot_volt_cap, ina3221_loc } = run;\n"
         "let (mut p0_state, mut volt_raised, boot_volt_cap) = (p0_state, *raised, *boot_volt_cap);\n"
-        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, 0, 0, *ina3221_loc);\n"
+        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, FIXED_UV.get(), 0, *ina3221_loc);\n"
+        "let nvlink_ready = NVLINK_READY.get();\n"
+        "let gpu_id = nv_rs_pci_gpu_id(io.registers.pci_token());\n"
         + on_host_io(body) + "\n*raised = volt_raised;\n}"
     )
 
@@ -200,6 +207,12 @@ def extract_production(bringup_path: Path) -> str:
                                 "(*parts_ptr.vbios_volt_bounds.borrow())")
         if name == "compute_startup_gpc_and_volt":
             body = body.replace("pci: *mut c_void", "pci: u32")
+        if name == "runtime_startup_card_rail":
+            body = body.replace("*field!(io, vbios_volt_bounds)", "*io.state.vbios_volt_bounds.borrow()")
+            body = body.replace("let parts_ptr: &State = io.parts;", "let parts_ptr = io.state;")
+            body, n = re.subn(r"io\.registers,(\s*)parts_ptr,", r"io,\1parts_ptr,", body)
+            assert n == 1
+            body = body.replace("cap_on_rail(io.registers,", "cap_on_rail(&mut io.registers,")
         if name == "runtime_rail_uv_for_ndiv":
             body = body.replace("crate::gpu::", "gpu::")
         if name == "runtime_startup_pmu_volt_and_pmgr":
@@ -213,7 +226,8 @@ def extract_production(bringup_path: Path) -> str:
             end_io = body.index("\n        };", start_io) + len("\n        };")
             body = body[:start_io] + "let pio = io;" + body[end_io:]
             body = body.replace("runtime_pmu_volt_step_dir(&mut pio,", "runtime_pmu_volt_step_dir(pio,")
-        chunks.append(body)
+        chunks.append(body.replace("runtime_pmu_volt_restore_to(", "restore_to_measured_rail(")
+                      .replace("runtime_pmu_volt_init_and_scale(", "init_and_scale_with_baseline("))
     start = source.index("fn pmu_unload_step(")
     start = source.index("    let mut io = PmuIo { registers, parts };\n", start)
     entry = source[source.index("\n", start):source.index("    let state =", start)]
@@ -249,7 +263,8 @@ def extract_production(bringup_path: Path) -> str:
         assert source.count(check) == 1, check
     bar1 = (bringup_path.parent / "bar1_bringup.rs").read_text(encoding="utf-8")
     gate = bar1[bar1.index("        // The first wait below lets the opener go on.\n"):]
-    gate = gate[:gate.index("        let startup = startup.and_then(")].replace("io.registers", "io")
+    assert gate.index("        let startup = startup.map(") < gate.index("        let startup = startup.and_then(")
+    gate = gate[:gate.index("        let startup = startup.map(")].replace("io.registers", "io")
     chunks.append(
         "fn bar1_pre_park_gate(startup: Result<(), i32>, io: &mut PmuIo<'_, '_>,\n"
         "    on_active: &dyn Fn(&mut PmuIo<'_, '_>) -> bool) -> Result<(), i32> {\n"
@@ -279,8 +294,12 @@ def extract_production(bringup_path: Path) -> str:
 
     # The fan start in the start-up, through the shared failure assignment after power polling.
     start = source.index("    let fan_ok = runtime_pmu_fan_start(io);")
-    tail = source[start:source.index("    result\n}", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
+    tail = source[start:source.index("    (raised, live_volt_uv)\n}", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
     tail = tail.replace("unsafe { nv_rs_v100_power_balance() }", "nv_rs_v100_power_balance()")
+    # The second voltage step needs the whole state of the start. `runtime_startup_pmu_volt_and_pmgr` runs it.
+    tail = tail.replace("log_card_rail(io, &mut st.card, ", "log_card_rail(io, &mut None, ")
+    tail, n = re.subn(r"    // A fixed voltage is.*?runtime_startup_card_rail\([^;]*\);\s*\}\n", "", tail, flags=re.S)
+    assert n == 1
     chunks.append(
         "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
         "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "    power\n}"
@@ -325,10 +344,18 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertEqual(source.count("volt_raised = true;"), 1)
         # A live 0 asks for the boot clock once the driver has raised the clock, so the power cap keeps a target.
         self.assertIn(
-            "let raw_new_req_gpc = gpc_lock.live_request( effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf), "
+            "let asked_new_req_gpc = gpc_lock.live_request( effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf), "
             "p0_state.restore.is_some(), );",
             source,
         )
+        # Without the curve of the die the request is not above the VBIOS boost clock (SD-5479), and neither is a
+        # clock that a lock floor, a wake or the power governor raises before the write.
+        self.assertIn("let raw_new_req_gpc = asked_new_req_gpc.min(p0_state.gpc_limit);", source)
+        self.assertEqual(source.count("p0_state.pmu_volt_loaded, tick_aux.live_volt_uv, p0_state.gpc_limit, );"), 3)
+        self.assertIn("if st.card.is_some() { st.gpc_limit = u16::MAX; }", source)
+        self.assertIn("st.max_gpc_ndiv = safe_max.min(p0_state.gpc_limit);", source)
+        self.assertIn("tick_aux.last_target_gpc } .min(p0_state.gpc_limit);", source)
+        self.assertIn("eff_max = eff_max.min(p0_state.gpc_limit); // A failed power read while idle", source)
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
         # The log says which limited input nobody watches.
@@ -391,13 +418,14 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             source,
         )
         # The governor sets the pace, and a change of it reaches the wait of the worker.
-        self.assertIn(
-            "let fast = power_capping && tick_aux.power_cap_gov.wants_fast_tick(); "
-            "if tick_aux.tick_pace.set_fast(fast) {",
-            source,
+        self.assertIn("let fast = power_capping && tick_aux.power_cap_gov.wants_fast_tick();", source)
+        self.assertIn("let pace_changed = tick_aux.tick_pace.set_fast(fast);", source)
+        self.assertIn("if pace_changed || idle_poll != poll_idle_next {", source)
+        self.assertIn("nv_rs_runtime_set_short_wait(regs.pci_token(), fast, poll_idle_next)", source)
+        self.assertLess(
+            source.index("let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);"),
+            source.index("if is_1hz_tick || lock_changed || wake_now {"),
         )
-        self.assertIn("unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) }; }", source)
-        self.assertLess(source.index("let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);"), source.index("if is_1hz_tick || lock_changed {"))
         self.assertEqual((source.count("work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));"), source.count("pmu_pmgr::reset_hw_idle_counters")), (2, 0))
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         for cases in ("test_gv100_fan_hwmon.rs", "test_gv100_telemetry_provenance.rs"):
