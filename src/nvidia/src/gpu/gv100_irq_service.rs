@@ -382,6 +382,9 @@ pub struct PgraphExceptionSummary {
     /// The first register that could not be read, 0 if there is none: an error in it is not in this
     /// summary.
     pub unread: u32,
+    /// The TPCs whose TEX and L1C error registers the sweep reset (Maxwell and Pascal):
+    /// `(gpc << 28) | (tpc << 24)` of the first one, and their number in the low byte. 0 if none.
+    pub tex_l1c_reset: u32,
 }
 
 /// Updates `(detail, valid, fatal)` with a candidate TPC detail without using `0`
@@ -1151,6 +1154,13 @@ pub fn clear_pgraph_exceptions_capturing(
                 let base = tpc_base(gpc, tpc);
                 if tex & bit != 0 {
                     reset_tex_l1c(io, base).map_err(failed)?;
+                    let count = (out.tex_l1c_reset & 0xff).saturating_add(1).min(0xff);
+                    let first = if out.tex_l1c_reset == 0 {
+                        (gpc << 28) | (tpc << 24)
+                    } else {
+                        out.tex_l1c_reset & !0xff
+                    };
+                    out.tex_l1c_reset = first | count;
                 }
                 if (pe | unread_tpcs) & bit != 0 {
                     let exists = (pe | has) & bit != 0;
@@ -1598,6 +1608,10 @@ pub struct ServiceOutcome {
     pub pgraph_exception_detail_fatal: bool,
     pub pgraph_warp_esr: u32,
     pub pgraph_sm_global_esr: u32,
+    /// [`PgraphExceptionSummary::tex_l1c_reset`] of the first pass that reset a TEX or L1C error register, as
+    /// `(gpc << 12) | (tpc << 8) | count`. A `u16`, so that the outcome stays within the size that its zeroing
+    /// needs no `memset` in the kernel object.
+    pub pgraph_tex_l1c_reset: u16,
     pub hub_intr_serviced: u32,
     pub non_replayable_mmu_fault: Option<NonReplayableMmuFault>,
     pub hub_paused_for_capacity: bool,
@@ -2532,7 +2546,8 @@ impl StormGuardedServicer {
     /// the ucode's error code (mailbox 6) for the log, write the bits to [`FECS_HOST_INT_CLEAR`].
     /// Without this the summary bit comes back after its acknowledge and the storm breaker turns
     /// PGRAPH off. Any bit but `CTXSW_INTR1` is an error of the context switch: the pass is
-    /// marked incomplete. An unreadable status clears nothing.
+    /// marked incomplete. An unreadable status clears nothing. The bits are logged, not reported
+    /// (stock divergence SD-5265d).
     fn service_fecs_host_intr(
         io: &mut impl RegisterIo,
         outcome: &mut ServiceOutcome,
@@ -2675,6 +2690,11 @@ impl StormGuardedServicer {
                 }
                 if summary.exception != 0 {
                     last_serviced_real_exception = true;
+                }
+                if outcome.pgraph_tex_l1c_reset == 0 {
+                    let reset = summary.tex_l1c_reset;
+                    outcome.pgraph_tex_l1c_reset =
+                        (((reset >> 16) & 0xff00) | (reset & 0xff)) as u16;
                 }
                 if let Some(xid) = summary.fatal_xid_code() {
                     if outcome.fatal_xid == 0 {
@@ -4075,14 +4095,19 @@ mod tests {
                     .any(|&(warp, global)| {
                         summary.unread == TPC3 + warp && gpu.regs.get(&(TPC3 + global)) == Some(&4)
                     });
+                // Only the last attempt resets TEX and L1C behind an unread TPC word.
+                let same = PgraphExceptionSummary {
+                    tex_l1c_reset: first.tex_l1c_reset,
+                    ..summary
+                };
                 let expected = PgraphExceptionSummary {
                     sm_global_esr: 0,
                     sm_global_esr_fatal: 0,
                     gpc_detail_fatal: false,
-                    ..summary
+                    ..same
                 };
                 if summary.unread != FECS_CURRENT_CTX {
-                    assert_eq!(first, if held { expected } else { summary });
+                    assert_eq!(first, if held { expected } else { same });
                 }
                 (once, summary, first_gpu)
             };

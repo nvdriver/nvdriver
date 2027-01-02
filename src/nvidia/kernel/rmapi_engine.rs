@@ -1228,6 +1228,12 @@ impl LiveIrqContext {
                 nv_rs_bringup_note(pci, NOTE_FECS_HOST_INTR, outcome.fecs_mailbox6);
             }
         }
+        if outcome.pgraph_tex_l1c_reset != 0 {
+            let reset = u32::from(outcome.pgraph_tex_l1c_reset);
+            let note = ((reset & 0xff00) << 16) | (reset & 0xff);
+            // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
+            unsafe { nv_rs_bringup_note(pci, NOTE_PGRAPH_TEX_L1C_RESET, note) };
+        }
         note_pgraph_unread(pci, outcome.pgraph_unread);
         if succeeded {
             let need_remask = {
@@ -2055,6 +2061,9 @@ const NOTE_PGRAPH_UNREAD: u32 = 0x4952_0008;
 /// `FECS_HOST_INT_STATUS` bits (`0x409c18`) and the ucode's error code in `FECS_CTXSW_MAILBOX(6)`
 /// (`0x409818`).
 const NOTE_FECS_HOST_INTR: u32 = 0x4952_0009;
+/// The sweep reset the TEX and L1C error registers of Maxwell or Pascal TPCs: `(gpc << 28) | (tpc << 24)` of the
+/// first one, and their number in the low byte.
+const NOTE_PGRAPH_TEX_L1C_RESET: u32 = 0x4952_000a;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 /// Internal VRAM window: size in KiB (`..._0001`) and bytes consumed so far in KiB (`..._0002`).
@@ -22546,6 +22555,9 @@ mod tests {
         /// A TEX error of this TPC (`gpc * 8 + tpc`) keeps the graphics exception up, level-triggered as in
         /// hardware, until bit 30 of the TPC's TEX error register (`TPC+0x224`) is written.
         gr_tex_error: Option<u32>,
+        /// FECS host interrupt bits (`0x409c18`). While any is set, `PGRAPH_INTR` bit 19 and PMC's PGRAPH bit
+        /// read set, level-triggered as in hardware; a write to `0x409c20` clears the bits it has.
+        gr_fecs_host: u32,
         bar1_bytes: Option<u64>,
         bar1_bytes_queries: usize,
         mock_bar1_map_ok: bool,
@@ -22651,6 +22663,7 @@ mod tests {
                 latching_regs: Vec::new(),
                 gr_stuck_until_reset: false,
                 gr_tex_error: None,
+                gr_fecs_host: 0,
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
                 mock_bar1_map_ok: false,
@@ -22808,6 +22821,15 @@ mod tests {
             }
             if let Some(v) = self.gr_tex_word(offset) {
                 return Ok(v);
+            }
+            if self.gr_fecs_host != 0 {
+                match offset {
+                    o if o == u64::from(PMC_INTR_0) => return Ok(PMC_BIT_PGRAPH),
+                    0x40_0100 => return Ok(0x0008_0000),
+                    0x40_0108 => return Ok(0),
+                    0x40_9c18 => return Ok(self.gr_fecs_host),
+                    _ => {}
+                }
             }
             if offset == u64::from(PMC_INTR_0) && self.replayable_notify_enabled == Some(true)
                 && self.plain_regs.get(&u64::from(PFB_NISO_INTR))
@@ -22977,6 +22999,9 @@ mod tests {
                 && val & 0x4000_0000 != 0
             {
                 self.gr_tex_error = None;
+            }
+            if offset == 0x40_9c20 {
+                self.gr_fecs_host &= !val;
             }
             if self.pfifo.as_mut().is_some_and(|p| p.write(offset, val)) {
                 return Ok(());
@@ -43511,6 +43536,62 @@ mod tests {
         assert_eq!(tex, [(0x2c4, 1), (0x224, 0xc000_0002), (0x2c4, 2), (0x224, 0x4000_0000), (0x2c4, 0)]);
         // No Xid 13 of its own: the MMU fault reports the error (stock divergence SD-5265).
         assert_eq!(batch.len(), 0);
+    }
+
+    /// p100-rc-events E (fa9a8f3d4): the TEX reset of the Xid 31 pass works (no second `ex=0x1000000`), but
+    /// 1.2 s later FECS raises `PGRAPH_INTR` bit 19 (`PGRAPH event ... gr_intr=0x80000 ex=0x0`, then
+    /// `IRQ storm quarantine ... stuck_mask=0x1000 active_mask=0x100 pmc0=0x41001000` and Xid 8 every 4.3 s).
+    /// Writing bit 19 back alone does not lower it while the FECS host status stays up. The service now clears
+    /// the status through `0x409c20` first, as stock's `_nv032475rm` does, for each bit GP100 enables in
+    /// `0x409c24` (`0xe0002`), and notes both resets.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_fecs_error_after_a_tex_fault_of_a_gp100_does_not_quarantine_the_graphics_interrupt() {
+        const GP100: u32 = 0x1300_00a1;
+        // GPC 1, TPC 0, as on the card (`detail=0x10000000`).
+        const PLACE: u32 = 8;
+        struct IrqRegs;
+        impl Drop for IrqRegs {
+            fn drop(&mut self) {
+                // SAFETY: takes the model of the fixture away again.
+                unsafe { fixture_irq_regs(None) };
+            }
+        }
+        for fecs in [1u32 << 1, 1 << 17, 1 << 18, 1 << 19, 0x000e_0002] {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.plain_regs.extend([(0, GP100), (0x40_9b00, 0x8000_0100)]);
+                m.gr_tex_error = Some(PLACE);
+            });
+            // SAFETY: the unit tests run one at a time, and `IrqRegs` takes the model away.
+            unsafe { fixture_irq_regs(Some(irq_regs_of_mock)) };
+            let _irq_regs = IrqRegs;
+            let irq = LiveIrqContext::new(0);
+            irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(PMC_BIT_PGRAPH));
+            irq.armed.store(true, Ordering::Release);
+            take_test_notes();
+            // The Xid 31 pass: the TEX exception of GPC 1 TPC 0.
+            irq.thread_service(&mut FatalFaultBatch::new(0x100));
+            let notes = take_test_notes();
+            assert!(notes.contains(&(NOTE_PGRAPH_TEX_L1C_RESET, 0x1000_0001)), "{notes:x?}");
+            assert_eq!(irq.stuck_mask.load(Ordering::Acquire), 0);
+            // Then the FECS error.
+            mock.with(|m| m.gr_fecs_host = fecs);
+            let mut batch = FatalFaultBatch::new(0x100);
+            irq.thread_service(&mut batch);
+            let (left, writes) = mock.with(|m| (m.gr_fecs_host, m.reg_writes.clone()));
+            let notes = take_test_notes();
+            assert_eq!(irq.stuck_mask.load(Ordering::Acquire), 0, "PGRAPH quarantined for {fecs:#x}");
+            assert_eq!(left, 0, "the FECS host status is still up: {fecs:#x}");
+            assert_ne!(irq.healthy_active_mask() & PMC_BIT_PGRAPH, 0);
+            assert!(notes.contains(&(NOTE_FECS_HOST_INTR, fecs)), "{notes:x?}");
+            assert!(!notes.iter().any(|n| n.0 == NOTE_IRQ_STORM), "{notes:x?}");
+            // The status is cleared before bit 19 of `PGRAPH_INTR` is written back.
+            let clear = writes.iter().rposition(|w| *w == (0x40_9c20, fecs)).expect("no FECS clear");
+            let ack = writes.iter().rposition(|w| *w == (0x40_0100, 0x0008_0000)).expect("no bit 19 ack");
+            assert!(clear < ack);
+            assert_eq!(batch.len(), 0);
+        }
     }
 
     /// Two errors of one channel in one batch: an MMU_NACK stays the warp ESR of the request only if

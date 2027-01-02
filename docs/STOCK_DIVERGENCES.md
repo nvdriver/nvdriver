@@ -7175,8 +7175,9 @@ Existing entries keep their original numbers.
   `TPC+0x224` with bit 30, then `TPC+0x2c4` gets its old value back (0 if it can't be read), then `TPC+0x48c` with
   bit 30. A register that can't be read gets its start-up value with bit 30. The last attempt of a sweep does this
   also for a TPC whose word can't be read. An MMU fault of a TEX client (Xid 31 `GPCCLIENT_T1_*`) raises TEX too; it
-  is reported by its Xid 31. Of the Pascal chips only the start of a GP104 enables both registers
-  (`gp106_gr_init::init`); `gp100_gr_init::init` would, but has no caller. PE, MPC and the SM errors are handled on all
+  is reported by its Xid 31. Of the Pascal chips the start of a GP104 (`gp106_gr_init::init`) and of a GP100
+  (`gp100_gr_init::init`, called by the signed start in `gp100_signed_gr.rs` and by the GR reset in
+  `gp100_gr_reset.rs`) enable both registers. PE, MPC and the SM errors are handled on all
   these chips.
 - **Why:** not built yet. Until the reset was added, the TEX error of such an MMU fault kept the exception up on a
   Tesla P100: the PGRAPH interrupt came back at once until the storm breaker turned it off, and the card ran no new
@@ -7261,6 +7262,26 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`SM_HWW_GLOBAL_ESR_FATAL_MASK`, comment
   `stock divergence SD-5265c`).
 - **Status:** open.
+
+### SD-5265d: a FECS host interrupt is cleared and noted, not reported
+
+- **Stock:** for bit 19 of `PGRAPH_INTR` (FECS error), 580.178.04 calls Graphics slot +0x1e0 (`_nv032475rm`, the same
+  slot on GP100 and GV100). It reads `FECS_HOST_INT_STATUS` (`0x409c18`), handles each bit (CILP save done, FECS
+  exception, watchdog, ctxsw log) and clears it through `FECS_HOST_INT_CLEAR` (`0x409c20`), then writes bit 19 back.
+  GP100's start-up enables bits 1, 17, 18 and 19 (`0x409c24 = 0xe0002`).
+- **nvdriver:** the PGRAPH service of GV100, Pascal and Maxwell writes the status it read to `0x409c20` before it writes
+  bit 19 back. It logs two bring-up notes `0x49520009`: the status bits, then FECS mailbox 6 (`0x409818`, the ucode's
+  error code). Any bit but `CTXSW_INTR1` marks the pass incomplete. It does not report them: no Xid, no ctxsw log, no
+  recovery of the context. A status that can't be read clears nothing.
+- **Why:** before, only bit 19 was written back. The status stays up, so the bit came back at once. On a Tesla P100
+  after an Xid 31 of a TEX client that was the PGRAPH IRQ storm (`gr_intr=0x80000`, `stuck_mask=0x1000`, Xid 8
+  "without valid FECS_CURRENT_CTX" every 4.3 s) that left the card without work until a reload
+  (hw-results/p100-rc-events, run E). Which bit FECS raised there is not known yet; the note gives it.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a context switch fails (FECS watchdog or exception) and no Xid says so; look for note
+  `0x49520009` in the log.
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`service_fecs_host_intr`, comment `stock divergence SD-5265d`).
+- **Status:** open (the report); the clear is closed.
 
 ### SD-239: Tesla P4 (GP104) subdevice non-stall events accept OS events only
 
