@@ -299,6 +299,15 @@ On both cards, hwmon and `nvidia-smi` reported 1251 MHz on the base of #1820
 and 405 MHz on its head. Both builds reported P8. CUDA failed on both builds,
 so the test covers idle readback only.
 
+## Tesla P40 (GP102GL, `10de:1b38`), bare-metal openSUSE, kernel 7.3.6-2-default ([full report](FIELD-REPORT-tesla-p40-gp102-v368.md))
+
+One headless 24 GiB Tesla P40 ran Qwen4-35B-A3B (9/9 identical `token_ids_sha`,
+69.90–81.53 tok/s decode and 880.27–917.48 tok/s prefill, within 0–1.6% of
+stock `580.178.04`) and NemoChonk-95B (37.71 vs. 37.40 tok/s) on the `v3.6.8`
+development test build. Empty-card idle settled at 15.77 W (vs. 10.7 W average
+on stock when not woken by polling). Historical development-branch measurements;
+does not cover display or current `master`.
+
 ## GeForce GTX 1050 Mobile (GP107M, `10de:1c8d`) — [#1960](https://github.com/nvdriver/nvdriver/issues/1960)
 
 The retest on #332 at `6810aed9` used a local diagnostic change to include
