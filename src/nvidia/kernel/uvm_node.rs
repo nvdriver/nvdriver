@@ -7023,13 +7023,19 @@ impl Backend for KernelUvmBackend {
     }
 
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
-        #[cfg(not(nv_rs_edu_guest))]
-        if (channel as u32) == 0 && (channel >> 32) != 0 {
-            return Ok(unsafe { rmapi_node::stop_channel_context_by_uvm_pin(channel, immediate) });
-        }
-        let client = (channel >> 32) as u32;
-        let handle = channel as u32;
-        Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
+        // SAFETY: UVM holds `nv_rs_rmapi_node_lock`, which guards the RM node and the live engines.
+        Ok(unsafe { rmapi_node::stop_uvm_channel(channel, immediate, None) })
+    }
+
+    fn stop_channel_for_teardown(
+        &mut self,
+        gpu_va_space: u64,
+        channel: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
+        let going = find_held_tree(gpu_va_space).map(|tree| (tree.gpu_id, tree.rm_space_id));
+        // SAFETY: UVM holds `nv_rs_rmapi_node_lock`, which guards the RM node and the live engines.
+        Ok(unsafe { rmapi_node::stop_uvm_channel(channel, immediate, going) })
     }
 
     fn remove_user_channel(&mut self, gpu_va_space: u64, channel: u64) -> Result<(), Unavailable> {
