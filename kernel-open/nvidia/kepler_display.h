@@ -4,18 +4,29 @@
 #ifndef NV_RS_KEPLER_DISPLAY_H
 #define NV_RS_KEPLER_DISPLAY_H
 
+#if defined(__KERNEL__) && defined(KBUILD_MODNAME)
 #include <linux/auxiliary_bus.h>
 #include <linux/build_bug.h>
 #include <linux/types.h>
+#else
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#ifndef _Static_assert
+#define static_assert _Static_assert
+#endif
+#endif
 
 #define NV_RS_KEPLER_AUX_NAME "kepler_disp"
 #define NV_RS_KEPLER_OUTPUT_DP 0
 #define NV_RS_KEPLER_OUTPUT_DVI 1
 
+#if defined(__KERNEL__) && defined(KBUILD_MODNAME)
 struct nv_rs_kepler_aux {
     struct auxiliary_device adev;
     u32 gpu_id;
 };
+#endif
 
 /* What a mode switch did. Stages count from 1; the lane status, scan lines and
  * core channel pointers are sampled once the picture is up. */
@@ -44,6 +55,9 @@ int nv_rs_kepler_display_set_rom(u32 gpu_id, const u8 *rom, size_t len);
 int nv_rs_kepler_init_display(u32 gpu_id, void *lease, u32 *out_conns, u32 *out_connected_mask,
                               u32 *out_edid_len);
 int nv_rs_kepler_fini_display(u32 gpu_id);
+/* Last-resort release when bounded fini retries stay -16 during PCI remove: unmaps WC and
+ * resets all display statics without issuing further register accesses. */
+int nv_rs_kepler_abandon_display(u32 gpu_id);
 /* kind: which output, NV_RS_KEPLER_OUTPUT_DP or NV_RS_KEPLER_OUTPUT_DVI. */
 int nv_rs_kepler_display_detect(u32 gpu_id, u32 kind, struct nv_rs_kepler_monitor *out);
 int nv_rs_kepler_display_enable(u32 gpu_id, u32 kind, struct nv_rs_kepler_modeset_result *out);
@@ -67,9 +81,11 @@ int nv_rs_kepler_display_frame_end(u32 gpu_id);
 int nv_rs_kepler_display_crc(u32 gpu_id, u32 start, u32 *out);
 int nv_rs_kepler_display_disable(u32 gpu_id, struct nv_rs_kepler_modeset_result *out);
 
+#if defined(__KERNEL__) && defined(KBUILD_MODNAME)
 /* Offers the display of one GPU to a display driver, and withdraws it. Removal
  * unbinds that driver, which turns the output off. */
 void nv_rs_kepler_aux_add(struct device *parent, u32 gpu_id);
 void nv_rs_kepler_aux_remove(u32 gpu_id);
+#endif
 
 #endif

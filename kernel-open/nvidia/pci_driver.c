@@ -42,7 +42,9 @@ static struct pci_driver nv_rs_driver;
 #include "acpi_power_adapter.h"
 #include "gpu_bridge.h"
 #include "gsp_dma_adapter.h"
+#if defined(__KERNEL__) && defined(KBUILD_MODNAME)
 #include "kepler_display.h"
+#endif
 #include "rom_buffer.h"
 #include "modeset_iface_exports.h"
 #include "uvm_node.h"
@@ -261,6 +263,7 @@ static bool nv_rs_sriov_teardown_pending(const struct pci_dev *pdev)
 }
 #endif
 
+#if defined(__KERNEL__) && defined(KBUILD_MODNAME)
 /* Kepler display (experimental_kepler=1 only, Kepler architecture only): the VBIOS goes to the display
  * runner, the display is initialized on the GPU's lease, and only then is the auxiliary device offered
  * to the DRM driver, which probes at once. */
@@ -299,7 +302,8 @@ static void nv_rs_kepler_display_down(struct pci_dev *pdev, struct nv_rs_gpu_own
 {
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     struct nv_rs_pci *lease;
-    int rc;
+    int rc = -16;
+    int tries;
 
     nv_rs_kepler_aux_remove(gpu_id);
     if (!nv_rs_experimental_kepler())
@@ -307,13 +311,24 @@ static void nv_rs_kepler_display_down(struct pci_dev *pdev, struct nv_rs_gpu_own
     lease = nv_rs_gpu_owner_pci_get(owner);
     if (!lease)
         return;
-    rc = nv_rs_kepler_fini_display(gpu_id);
-    nv_rs_pci_put(lease);
-    if (rc == -16)
-        dev_warn(&pdev->dev, "Kepler display teardown pending; lease released anyway\n");
-    else if (rc < 0 && rc != -19)
+    for (tries = 0; tries < 3; tries++) {
+        rc = nv_rs_kepler_fini_display(gpu_id);
+        if (rc != -16)
+            break;
+    }
+    if (rc == -16) {
+        dev_warn(&pdev->dev,
+                 "Kepler display teardown still pending after retries; abandoning state before lease release\n");
+        nv_rs_kepler_abandon_display(gpu_id);
+    } else if (rc < 0 && rc != -19) {
         dev_warn(&pdev->dev, "Kepler display teardown reported error (%d)\n", rc);
+    }
+    nv_rs_pci_put(lease);
 }
+#else
+static inline void nv_rs_kepler_display_up(struct pci_dev *pdev, struct nv_rs_pci *lease, u32 boot42) {}
+static inline void nv_rs_kepler_display_down(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner) {}
+#endif
 
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {

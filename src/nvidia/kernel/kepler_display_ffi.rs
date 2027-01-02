@@ -463,6 +463,10 @@ pub unsafe extern "C" fn nv_rs_kepler_display_set_rom(
     // SAFETY: the guard is taken here; `rom` holds `len` bytes per the # Safety contract.
     unsafe {
         let _guard = DisplayGuard::acquire();
+        let active = KEPLER_DISP_LEASE.load(Ordering::Acquire);
+        if !active.is_null() && KEPLER_DISP_GPU_ID.load(Ordering::Acquire) != gpu_id {
+            return -16;
+        }
         let display = &*ptr::addr_of!(KEPLER_DISPLAY);
         if display.lit().is_some() || display.teardown_pending() {
             return -16;
@@ -1117,11 +1121,11 @@ pub unsafe extern "C" fn nv_rs_kepler_fini_display(gpu_id: u32) -> i32 {
     // SAFETY: the guard is taken here; the display statics are torn down only while it is held.
     unsafe {
         let _guard = DisplayGuard::acquire();
-        KEPLER_SCAN_HEAD.store(u32::MAX, Ordering::Release);
         let lease = KEPLER_DISP_LEASE.load(Ordering::Acquire);
         if lease.is_null() || KEPLER_DISP_GPU_ID.load(Ordering::Acquire) != gpu_id {
             return -19;
         }
+        KEPLER_SCAN_HEAD.store(u32::MAX, Ordering::Release);
         let display = &mut *ptr::addr_of_mut!(KEPLER_DISPLAY);
         if let Some((lease, rom)) = kepler_display_of(gpu_id) {
             // Retain recovery inputs if turn-off fails before teardown completes.
@@ -1145,5 +1149,35 @@ pub unsafe extern "C" fn nv_rs_kepler_fini_display(gpu_id: u32) -> i32 {
             Ok(found) => found as i32,
             Err(_) => -5,
         }
+    }
+}
+/// Last-resort cleanup when bounded `nv_rs_kepler_fini_display` retries still return `-16`
+/// during PCI removal: unmaps BAR1 WC and resets all display statics without issuing further
+/// hardware register accesses so the lease is never left dangling.
+///
+/// Returns `0` on release, or `-19` if `gpu_id` does not own the active display.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_kepler_abandon_display(gpu_id: u32) -> i32 {
+    // SAFETY: the guard is taken here; all display statics are cleared before the lease drops.
+    unsafe {
+        let _guard = DisplayGuard::acquire();
+        let lease = KEPLER_DISP_LEASE.load(Ordering::Acquire);
+        if lease.is_null() || KEPLER_DISP_GPU_ID.load(Ordering::Acquire) != gpu_id {
+            return -19;
+        }
+        KEPLER_SCAN_HEAD.store(u32::MAX, Ordering::Release);
+        if KEPLER_WC_MAPPED {
+            nv_rs_pci_bar1_wc_unmap(lease);
+            KEPLER_WC_MAPPED = false;
+        }
+        *ptr::addr_of_mut!(KEPLER_DISPLAY) = nv_rs_core::gpu::gk104_disp_run::Display::new();
+        KEPLER_ROM_LEN = 0;
+        KEPLER_ROM_GPU_ID = 0;
+        *ptr::addr_of_mut!(KEPLER_PRAMIN_WINDOW) = nv_rs_core::mmu::pramin::Window::new();
+        *ptr::addr_of_mut!(KEPLER_PRAMIN_LEASE) = ptr::null_mut();
+        KEPLER_DISP_LEASE.store(ptr::null_mut(), Ordering::Release);
+        KEPLER_DISP_GPU_ID.store(0, Ordering::Release);
+        0
     }
 }
