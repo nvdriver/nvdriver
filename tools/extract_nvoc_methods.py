@@ -12,6 +12,9 @@ The result is validated against the release's own binary by `tools/driver_profil
 release must be these, per owner class. `analysis/closed-driver-580/rmapi-userspace.json` is no reference for it: it
 was decoded from the proprietary kernel/nvidia/nv-kernel.o_binary, whose RM is built with more controls and classes
 than the open-kernel build the generated NVOC files describe.
+
+Exit status: 0 the methods were extracted and, with --diff, the second tree has the same ones; 1 the second tree
+differs (each method is listed); 2 a tree could not be read or extracted, or the output not written.
 """
 import argparse
 import json
@@ -123,6 +126,14 @@ def main() -> int:
     ap.add_argument("--out")
     ap.add_argument("--diff", help="second tree: report methods added, removed or changed in it")
     args = ap.parse_args()
+    try:
+        return report(args)
+    except (SystemExit, OSError) as error:  # `checkout` and `makefile_flags` stop with a message, which would exit 1
+        print(error, file=sys.stderr)
+        return 2
+
+
+def report(args: argparse.Namespace) -> int:
     args.root = str(checkout(args.root))
     if args.diff:
         args.diff = str(checkout(args.diff, "--diff"))
@@ -134,7 +145,7 @@ def main() -> int:
         if failed:
             # a partial method list would read as methods the release removed
             print(f"FAILED: {len(failed)} NVOC file(s) not extracted; nothing written or compared")
-            return 1
+            return 2
         if args.out:
             Path(args.out).write_text(json.dumps(methods, indent=0))
         rc = 0
@@ -144,7 +155,7 @@ def main() -> int:
                 print(f"compile failed (second tree): {name}: {err}")
             if failed2:
                 print(f"FAILED: {len(failed2)} NVOC file(s) of the second tree not extracted; no diff")
-                return 1
+                return 2
             a, b = by_key(methods), by_key(other)
             added = sorted(set(b) - set(a))
             removed = sorted(set(a) - set(b))
@@ -161,6 +172,7 @@ def main() -> int:
                 print(f"  added   {k[1]:#010x} {k[0]} size {b[k][0]['size']}")
             for k in removed:
                 print(f"  removed {k[1]:#010x} {k[0]} size {a[k][0]['size']}")
+            rc = 1 if added or removed or changed else 0
         return rc
 
 
