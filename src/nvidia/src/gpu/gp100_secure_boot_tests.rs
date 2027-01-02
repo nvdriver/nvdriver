@@ -755,3 +755,44 @@ fn the_debug_fuse_needs_a_running_pmu() {
     card.set(PMC_ENABLE, PMC & !NV_PMC_ENABLE_PMU_BIT);
     assert_eq!(pmu::debug_mode(&mut card), Err(Error::Absent));
 }
+
+/// One `sw_nonctx` record that `gp100_gr_init::sw_nonctx_ok` takes.
+const ONE_RECORD: [u8; 8] = [0x00, 0x01, 0x40, 0x00, 0, 0, 0, 0];
+
+/// A card whose registers no longer read, as after a removal.
+struct Unreadable;
+
+impl RegisterIo for Unreadable {
+    fn read32(&mut self, _register: u32) -> Result<u32, NvStatus> {
+        Err(crate::gpu::stage::GPU_IS_LOST)
+    }
+    fn write32(&mut self, _register: u32, _value: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+}
+
+impl Host for Unreadable {
+    fn delay_us(&mut self, _microseconds: u32) {}
+    fn monotonic_ns(&mut self) -> u64 {
+        0
+    }
+    fn tick(&mut self) {}
+    fn note(&mut self, _code: u32, _value: u32) {}
+}
+
+#[test]
+fn the_pgraph_setup_fails_with_the_status_of_a_read_that_failed() {
+    // Read as zeros, the setup would go on and fail later with another error, or not at all.
+    assert_eq!(
+        graphics::init_pgraph(&mut Unreadable, &ONE_RECORD),
+        Err(LOST)
+    );
+}
+
+#[test]
+fn the_pgraph_setup_fails_with_the_status_of_a_write_that_failed() {
+    let mut card = Card::new();
+    // The first write: FIFO access off.
+    card.refused = Some((0x40_0500, 0));
+    assert_eq!(graphics::init_pgraph(&mut card, &ONE_RECORD), Err(LOST));
+}

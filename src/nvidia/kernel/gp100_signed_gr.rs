@@ -16,7 +16,6 @@ use crate::{
     ga10x_gsp::Heap,
     gpu::{GpuLease, LockedGpuRegisters},
     gpu_registry::MAX_GPUS,
-    pmu_bringup::RegsGoldenIo,
 };
 use core::{
     ffi::{c_void, CStr},
@@ -873,9 +872,8 @@ pub(super) fn start(
         },
     };
     let mut started = secure_boot::start(guard, session.get(), layout, &images, pmu, |guard| {
-        // The topology it read is for the golden context, which nothing makes yet.
-        gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
-        Ok(())
+        // The topology it reads is for the golden context, which nothing makes yet.
+        secure_boot::graphics::init_pgraph(guard, firmware.sw_nonctx())
     });
     // A stop posted during the last step must not report a running engine.
     if started.is_ok() {
