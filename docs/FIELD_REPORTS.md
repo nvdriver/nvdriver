@@ -275,6 +275,12 @@ One headless 11 GiB card ran Qwen4-35B-A3B with partial CPU offload on the
 The report separates prompt processing from generation at two context settings
 and records the different memory clocks. It covers neither display nor current `master`.
 
+## Two GeForce GTX 1080 Ti cards (GP102, `10de:1b06`), bare-metal P8 memory clock ([full report](FIELD-REPORT-gtx-1080-ti-gp102-p8.md))
+
+On both cards, hwmon and `nvidia-smi` reported 1251 MHz on the base of #1820
+and 405 MHz on its head. Both builds reported P8. CUDA failed on both builds,
+so the test covers idle readback only.
+
 ## GeForce GTX 1050 Mobile (GP107M, `10de:1c8d`) — [#1960](https://github.com/nvdriver/nvdriver/issues/1960)
 
 The retest on #332 at `6810aed9` used a local diagnostic change to include
