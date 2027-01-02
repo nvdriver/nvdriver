@@ -16535,7 +16535,8 @@ static void nv_rs_rmapi_io_track(struct nv_rs_rmapi_file *context, struct vm_are
     mutex_unlock(&nv_rs_rmapi_io_lock);
 }
 
-/* For a write-combined mapping whose pages come with the faults: see nv_rs_dyn_bar1_register_wc(). */
+/* For a write-combined mapping whose pages come with the faults (see nv_rs_dyn_bar1_register_wc()) or in several
+ * segments: remap_pfn_range() registers only a range that fills the VMA. */
 static void nv_rs_rmapi_io_register_wc(struct nv_rs_rmapi_file *context, const struct nv_rs_file_map_record *mapping)
 {
     mutex_lock(&nv_rs_rmapi_io_lock);
@@ -16726,12 +16727,12 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             put_device(plat_dev);
             return rc;
         }
+        if (mapping.caching == 2)
+            nv_rs_rmapi_io_register_wc(context, &mapping);
         /* A pause finds the pages of a mapping only once mmap() has returned, and an idle sleep can come at any time. */
         if (READ_ONCE(nv_rs_rmapi_io_paused[context->gpu]) ||
             nv_rs_idle_maps_by_fault(READ_ONCE(nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id))) {
             rc = 0; /* the pages come with the faults */
-            if (mapping.caching == 2)
-                nv_rs_rmapi_io_register_wc(context, &mapping);
         } else if (mapping.alloc_ptr) {
             const struct nv_rs_io_scatter *sc = (const struct nv_rs_io_scatter *)mapping.alloc_ptr;
             unsigned long cur_addr = vma->vm_start;

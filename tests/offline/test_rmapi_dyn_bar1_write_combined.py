@@ -136,10 +136,10 @@ class DynBar1WriteCombined(unittest.TestCase):
         body = SOURCE.read_text().split("u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id", 2)[-1].split("\n}\n", 1)[0]
         self.assertIn("map->wc_registered = nv_rs_dyn_bar1_register_wc(sc);", body)
 
-    def test_a_static_mapping_filled_by_faults_is_registered(self):
+    def test_a_static_mapping_is_registered_before_its_pages_are_filled(self):
         source = SOURCE.read_text()
-        by_fault = source.split("rc = 0; /* the pages come with the faults */", 1)[1].split("} else if", 1)[0]
-        self.assertRegex(by_fault, r"caching == 2\)\s+nv_rs_rmapi_io_register_wc\(context, &mapping\);")
+        before_fill = source.split("rc = 0; /* the pages come with the faults */", 1)[0].rsplit("if (plat_dev) {", 1)[1]
+        self.assertRegex(before_fill, r"caching == 2\)\s+nv_rs_rmapi_io_register_wc\(context, &mapping\);")
         release = source.split("static int nv_rs_rmapi_release(", 1)[1].split("\n}\n", 1)[0]
         self.assertLess(release.index("nv_rs_rmapi_io_free_wc(&removed)"), release.index("kvfree(removed.alloc_ptr)"))
 
