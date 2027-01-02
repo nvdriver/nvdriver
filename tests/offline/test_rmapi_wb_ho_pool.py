@@ -936,6 +936,25 @@ static u64 nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve_
 
 /* SLICE_TRIM */
 
+static bool nv_rs_alloc_reg_within_limits(u64 pool, u64 total_max, u64 mem_max)
+{
+    u64 idle = pool > g_ledger_pool_claim ? pool - g_ledger_pool_claim : 0;
+    u64 used = g_ledger_live + g_ledger_reserved + g_ledger_map_reserved + idle;
+    return used <= total_max && used <= mem_max;
+}
+
+static bool nv_rs_rmapi_pool_fit_fresh(u64 need, bool user_pinned)
+{
+    u64 pool = nv_rs_rmapi_total_pool_pages();
+    u64 used = g_ledger_live + g_ledger_reserved + g_ledger_map_reserved + need;
+    u64 target;
+    (void)user_pinned;
+    if (used > g_ledger_memory_max)
+        return false;
+    target = g_ledger_memory_max - used + g_ledger_pool_claim;
+    return pool <= target || nv_rs_rmapi_trim_pools_to(target, pool, false);
+}
+
 static bool nv_rs_alloc_reg_admits_at_an_empty_pool(u64 count, u64 map_pages, u64 total_max, u64 mem_max)
 {
     u64 used = g_ledger_live + g_ledger_reserved + g_ledger_map_reserved + count + map_pages;

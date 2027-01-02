@@ -1263,6 +1263,18 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_reserved_pages() -> u64 {
     ledger.reserved_pages()
 }
 
+/// Recheck the admitted footprint under nv_rs_rmapi_alloc_lock after trimming.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_within_limits(
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+) -> bool {
+    // SAFETY: The caller holds nv_rs_rmapi_alloc_lock for the ledger access.
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    ledger.within_limits(pool_pages, total_max, mem_max)
+}
+
 /// The pool size the driver should trim to before retrying a failed admission, or `false` when no trim can help
 /// (`AllocLedger::pool_trim_target`). `pool_reuse` is the admission's own decision: `false` for a request that cannot
 /// take its pages out of the pool (a contiguous run), whose pages the target must leave room for. Called with

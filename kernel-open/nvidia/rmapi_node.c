@@ -1387,6 +1387,7 @@ bool nv_rs_alloc_reg_admits_at_an_empty_pool(u64 count, u64 map_pages, u64 total
 /* Makes sure the record table has a free slot before anything is trimmed (nv_rs_alloc_reg_reserve_slot): the table
  * grows with kvzalloc, so a record that cannot be filed must be refused before its pool eviction is paid for. */
 bool nv_rs_alloc_reg_reserve_slot(void);
+bool nv_rs_alloc_reg_within_limits(u64 pool, u64 total_max, u64 mem_max);
 bool nv_rs_alloc_reg_pool_trim_target_fresh(u64 pages, bool user_pinned, u64 pool_pages, u64 total_max,
                                             u64 mem_max, u64 *out_target);
 /* A charge no record carries - an extent's pages, a record's per-device DMA map - admitted and released as a unit. */
@@ -4239,12 +4240,13 @@ static bool nv_rs_rmapi_free_idle_pooled(u64 need, bool bounded)
     u64 freed = 0, detached = 0;
     size_t i;
 
-    for (i = 0; i < ARRAY_SIZE(pools) && detached < need; i++) {
+    for (i = 0; i < ARRAY_SIZE(pools) && (bounded ? detached : freed) < need; i++) {
         LIST_HEAD(reclaim);
 
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         if (nv_rs_pool_claims[pools[i]->cfg->kind] == 0)
-            detached += nv_rs_ho_pool_detach_locked(pools[i], &reclaim, need - detached,
+            detached += nv_rs_ho_pool_detach_locked(pools[i], &reclaim,
+                                                     need - (bounded ? detached : freed),
                                                      0, NULL, bounded);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         freed += nv_rs_ho_chunk_free_list(pools[i], &reclaim);
@@ -7022,7 +7024,10 @@ retry_admission:
          * chunk can prevent reaching the target, so verify before using the reservation. */
         nv_rs_rmapi_trim_pools_to(target, pool, true);
         mutex_lock(&nv_rs_rmapi_alloc_lock);
-        ok = nv_rs_rmapi_total_pool_pages() <= target;
+        pool = nv_rs_rmapi_total_pool_pages();
+        ok = pool <= target &&
+             nv_rs_alloc_reg_within_limits(pool, nv_rs_rmapi_total_max_pages(),
+                                           nv_rs_rmapi_memory_max_pages());
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (!ok) {
             nv_rs_rmapi_unreserve_alloc_parts(count, map_pages, claim_kind, &local_claim);

@@ -514,6 +514,7 @@ static void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool pinned)
 static void nv_rs_alloc_reg_return_map_charge(u64 token, u64 pages, bool pinned)
 {
     (void)pinned;
+    if (!pages) return;
     assert(token != 0 && token == g_charged_token);
     assert(pages <= g_charged_reserved);
     g_return_map_charge_calls++;

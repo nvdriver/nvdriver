@@ -2545,8 +2545,18 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void nv_rs_alloc_reg_pool_popped(u64 p) { (void)p; }
     u64 nv_rs_alloc_reg_pool_claim(void) { return 0; }
     u64 nv_rs_alloc_reg_reserved_pages(void) { return 0; }
-    bool nv_rs_alloc_reg_pool_trim_target(u64 c, u64 mp, u64 pp, u64 tm, u64 mm, u64 *out) {
-        (void)c; (void)mp; (void)pp; (void)tm; (void)mm;
+    bool nv_rs_alloc_reg_within_limits(u64 pool, u64 total_max, u64 mem_max) {
+        (void)pool; (void)total_max; (void)mem_max; return true;
+    }
+    bool nv_rs_alloc_reg_admits_at_an_empty_pool(u64 c, u64 mp, u64 tm, u64 mm) {
+        (void)c; (void)mp; (void)tm; (void)mm; return true;
+    }
+    bool nv_rs_alloc_reg_reserve_slot(void) { return true; }
+    bool nv_rs_alloc_reg_reserve_for_trim(u64 c, u64 mp, bool reuse, u64 pp, u64 tm, u64 mm, u64 *out) {
+        (void)c; (void)mp; (void)reuse; (void)pp; (void)tm; (void)mm; (void)out; return false;
+    }
+    bool nv_rs_alloc_reg_pool_trim_target(u64 c, u64 mp, bool reuse, u64 pp, u64 tm, u64 mm, u64 *out) {
+        (void)reuse; (void)c; (void)mp; (void)pp; (void)tm; (void)mm;
         if (out) *out = 0;
         return false;
     }

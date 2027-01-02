@@ -139,6 +139,12 @@ impl AllocLedger {
         pool_pages.saturating_sub(claimed)
     }
 
+    /// Recheck existing charges after a trim, including any change in pool claims.
+    pub const fn within_limits(&self, pool_pages: u64, total_max: u64, mem_max: u64) -> bool {
+        self.driver_pages(pool_pages) <= mem_max
+            && self.footprint().saturating_add(self.unclaimed_pool(pool_pages)) <= total_max
+    }
+
     /// Admits `count` pages that cannot come from the page pool - pinned user pages, a page array, a DMA map - and
     /// still counts the pool beside them, because its pages are real and this request will not take any of them.
     pub const fn admits_fresh(
@@ -1891,6 +1897,21 @@ mod tests {
         slots[2] = None;
         assert_eq!(ledger.free_slot_index(&slots), Some(2));
         assert!(ledger.has_free_slot(&slots));
+    }
+
+    #[test]
+    fn retired_claim_can_invalidate_a_trim_reservation() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 1];
+        ledger.insert(&mut slots, 0x1000, 30, 30, 0, false).unwrap();
+        assert!(ledger.reserve(32, false, true, 96, 128, 128));
+        assert!(ledger.reserve_map(2, false, 96, 128, 128));
+        assert_eq!(ledger.reserve_for_trim(8, 2, false, 96, 128, 128), Some(86));
+        assert!(ledger.within_limits(86, 128, 128));
+        ledger.pool_popped(32);
+        assert!(!ledger.within_limits(64, 128, 256));
+        assert!(!ledger.within_limits(64, 256, 128));
+        assert!(ledger.within_limits(54, 128, 128));
     }
 
     #[test]
