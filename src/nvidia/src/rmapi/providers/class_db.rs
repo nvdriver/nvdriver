@@ -132,7 +132,7 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
             ArchFamily::Blackwell2 | ArchFamily::Rubin => Some(0xc761),
         },
         0xc369 => match family {
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => None,
+            ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => None,
             ArchFamily::Pascal => Some(0xb069),
             _ => Some(class),
         },
@@ -837,5 +837,12 @@ mod tests {
                 "stock _nv030181rm excludes ENGINE_INVALID class {cls:#x}"
             );
         }
+    }
+
+    #[test]
+    fn kepler_omits_0xc369_fault_buffer() {
+        let gk104 = [0x0e0, 4, 0xa1];
+        assert_eq!(map_class_for_arch(gk104, 0xc361), None);
+        assert_eq!(map_class_for_arch(gk104, 0xc369), None);
     }
 }
