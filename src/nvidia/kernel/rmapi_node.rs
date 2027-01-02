@@ -21720,6 +21720,48 @@ pub(crate) unsafe fn import_modeset_rm_file(
     }
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn modeset_rm_import_refuses_raw_compressed_video() {
+    use nv_rs_core::rmapi::memory::{Backing, Object};
+
+    let _engine_lock = lock_test_engine_pool();
+    let fixture = test_rmapi_node();
+    let _node_lock = RmapiNodeLockGuard::acquire();
+    let gpu = add_test_gpu(fixture.node, 42, 0x2204, 0x1720_00a1);
+    // SAFETY: The fixture owns the live node and the node lock protects the imported handles and queries.
+    unsafe {
+        (*fixture.node).gpus.facts_mut(gpu).unwrap().raw_compr = true;
+        for (handle, pte_kind) in [(1, 0x06), (2, 0x08)] {
+            let offset = u64::from(handle) * 0x1_0000;
+            let object = Object {
+                gpu,
+                client: 1,
+                handle,
+                size: 0x1_0000,
+                backing: Backing::Video {
+                    offset,
+                    bytes: 0x1_0000,
+                    page: 0x1_0000,
+                    pte_kind,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: true,
+            };
+            (*fixture.node).classes.memory.insert(object).unwrap();
+        }
+        let mut out = crate::modeset_ffi::NvRsModesetVramAlloc::default();
+        assert_eq!(query_modeset_rm_mem(1, 1, &mut out), 0);
+        assert_eq!(out.vram_offset, 0x1_0000);
+        assert_eq!(query_modeset_rm_mem(1, 2, &mut out), -95);
+        assert_eq!((out.size, out.bar1_phys, out.bar1_mappable), (0, 0, 0));
+        (*fixture.node).gpus.facts_mut(gpu).unwrap().raw_compr = false;
+        assert_eq!(query_modeset_rm_mem(1, 2, &mut out), 0);
+    }
+}
+
 /// Resolves a client-owned RM video memory object (`0x0040` / `0x00003d06` imported FD)
 /// into its VRAM offset, BAR1 physical address, size, and `pte_kind` so `nvidia_rs_modeset.ko`
 /// can bind host-side `NV01_CONTEXT_DMA` descriptors for Ada/Ampere scanout.
@@ -21755,6 +21797,10 @@ pub(crate) unsafe fn query_modeset_rm_mem(
             } => {
                 if scatter_id != 0 || bytes == 0 {
                     return -22; // -EINVAL
+                }
+                // Modeset imports would expose the static PITCH BAR1 view (stock divergence SD-109).
+                if nv_rs_core::rmapi::memory::raw_compr_no_cpu_view(node.gpus.facts(gpu_id), pte_kind) {
+                    return -95; // -EOPNOTSUPP
                 }
                 // Never hand out an unrefcounted dynamic BAR1 physical address to modeset/DRM;
                 // only expose ranges inside a permanent 1:1 static BAR1 window/prefix.
