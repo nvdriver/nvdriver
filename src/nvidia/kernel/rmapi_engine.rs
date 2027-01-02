@@ -18102,6 +18102,10 @@ fn hshub_route_confirmed(
     let Some(hshub_ltcs2) = hshub_read32_checked(eng, nvl::HSHUB_NUM_ACTIVE_LTCS2) else {
         return false;
     };
+    #[cfg(not(nv_rs_edu_guest))]
+    if !nvl::gpc_mmu_ltcs_confirmed(&mut PciCheckedIo(eng.pci), snapshot.ltcs, snapshot.ltcs2) {
+        return false;
+    }
     if hshub_ltcs2 != snapshot.ltcs2 {
         return false;
     }
@@ -18134,6 +18138,10 @@ fn write_hshub_direct_checked(eng: &LiveEngine, target: &HshubSnapshot) -> Optio
 /// Whether every routing word that [`write_hshub_direct_checked`] writes reads back as in `target`.
 fn hshub_snapshot_confirmed(eng: &LiveEngine, target: &HshubSnapshot) -> bool {
     use nv_rs_core::gpu::nvlink_gv100 as nvl;
+    #[cfg(not(nv_rs_edu_guest))]
+    if !nvl::gpc_mmu_ltcs_confirmed(&mut PciCheckedIo(eng.pci), target.ltcs, target.ltcs2) {
+        return false;
+    }
     read_hshub_snapshot(eng).is_some_and(|now| {
         now.c0 == target.c0
             && now.c1 == target.c1
@@ -20485,6 +20493,7 @@ impl LiveEnginePool {
             || eng.gpu_id == 0
             || slot.remote_gpu_id != remote_gpu
             || slot.refcount == 0
+            || eng.p2p_route_cleanup_pending & (1u8 << peer_id) != 0
             || (!slot.is_nvlink && !slot.mailbox_valid)
         {
             return false;
@@ -49701,6 +49710,7 @@ mod tests {
         // GR is out of reset, so the direct write also mirrors LTCS to the GPC MMU (0x4188ac).
         mock.with(|m| {
             m.plain_regs.insert(u64::from(PMC_ENABLE), PMC_ENABLE_GR);
+            m.latching_regs.extend([0x41_88ac, 0x41_833c]);
             m.fail_reg_writes.push(0x41_88ac);
         });
         assert_eq!(
@@ -49717,6 +49727,50 @@ mod tests {
             Some((4, 4, 1))
         );
         assert_eq!(pool.engines[0].p2p_route_cleanup_pending, 0);
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_p2p_dropped_mirror_write_blocks_lookup_until_repair() {
+        use nv_rs_core::gpu::gr_golden::{PMC_ENABLE, PMC_ENABLE_GR};
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        let mut pool = hshub_pool(&mock, 121, 122);
+        mock.with(|m| {
+            m.plain_regs.insert(u64::from(PMC_ENABLE), PMC_ENABLE_GR);
+            m.latching_regs.extend([0x41_88ac, 0x41_833c]);
+        });
+        let setup = |pool: &mut LiveEnginePool| {
+            pool.setup_p2p_mailbox(121, 0x1000, 0x2000, 122, 0x3000, 0x4000)
+        };
+        assert_eq!(setup(&mut pool), Some((4, 4, 1)));
+
+        // The worker reports success, but the second mirror stays stale even
+        // after direct fallback. The mock accepts writes to non-latching registers.
+        mock.with(|m| {
+            m.latching_regs.retain(|&reg| reg != 0x41_833c);
+            m.plain_regs.insert(0x41_833c, 0);
+        });
+        set_mock_runtime_hshub_update(Some(0));
+        assert_eq!(setup(&mut pool), None);
+        assert_eq!(pool.engines[0].p2p_route_cleanup_pending, 1 << 4);
+        assert_eq!(pool.peer_id_for(121, 122), None);
+
+        // A matching readback alone cannot clear the failed rollback.
+        mock.with(|m| {
+            m.plain_regs.insert(0x41_833c, 0x000f_0010);
+            m.latching_regs.push(0x41_833c);
+        });
+        assert_eq!(pool.peer_id_for(122, 121), None);
+        set_mock_runtime_hshub_update(Some(-115));
+        assert_eq!(setup(&mut pool), None);
+        assert_eq!(pool.engines[0].p2p_peers[4].refcount, 1);
+        set_mock_runtime_hshub_update(Some(-19));
+        assert_eq!(setup(&mut pool), Some((4, 4, 1)));
+        assert_eq!(pool.engines[0].p2p_route_cleanup_pending, 0);
+        assert_eq!(pool.peer_id_for(121, 122), Some(4));
         set_mock_runtime_hshub_update(None);
     }
 
