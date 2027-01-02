@@ -111,12 +111,22 @@ difference. For that comparison, repeat both runs with the same model hash and w
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+## Quadro K4200 (GK104GL, `10de:11b4`, 4 GiB), bare-metal Ubuntu 26.04.1 LTS kernel `7.0.0-48-generic` (`feat/kepler-gk104`, R470 / CUDA 11.4) — [full report](FIELD-REPORT-quadro-k4200-gk104.md)
+
+Single-card (`N=1`) bare-metal validation notes on development branch `feat/kepler-gk104` (`418b3167`, not yet active on `master`): unmodified R470 `nvidia-smi`, CUDA 11.4 `deviceQuery`/`bandwidthTest`, UVM, and standalone `nvidia_rs_kepler_drm.ko` DP/DVI KMS with hotplug and vblank page flips (all results labeled `[R]`, no VFIO run).
+
 ## GeForce RTX 4070 Ti SUPER (AD102, `10de:2689`, 16 GiB), Fedora 43 — [full report](FIELD-REPORT-rtx-4070-ti-super-ad102-fedora.md)
 
 Trial install next to RPM Fusion's 580.178.04 on kernel 7.2.11, with the two Fedora-specific steps it needed.
 NVIDIA Container Toolkit 1.20.1 on `nvidia_rs`: Docker with `--gpus`, the `nvidia` runtime and CDI devices, and
 rootless Podman, each with CUDA in the container. In a VFIO guest both drivers pass the CUDA smoke suite and
 `ga10x_core_parity.py`; the report lists the `nvidia-smi` differences and an idle, load and fan time series.
+
+## GeForce RTX 4090 (AD102, `10de:2684`, 24 GiB), Linux Mint 27, Cinnamon Wayland, `620.85.02` — [full report](FIELD-REPORT-rtx-4090-ad102-620-mint-wayland.md)
+
+On `748c4defeab7`, Stage 1 drove one DisplayPort monitor at 3840×2160 160 Hz. Stage 2 reached
+the Cinnamon session target with a black screen. HBR2 ×4 training failed at 3840×2160 60 Hz
+with `st=0xffff err=0x80000000` on the initial request and fallback.
 
 ## 2× GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB, ReBAR), VFIO guest, Linux `7.3.8` (`620.85.02` Stage 2) — [full report](FIELD-REPORT-2x-rtx-5070-ti-gb203-vfio-620.md)
 

@@ -104,7 +104,12 @@ static inline ktime_t nv_rs_kms_ktime_get(void)
 #define mod_delayed_work(wq, dwork, delay) nv_rs_kms_mod_delayed_work(wq, dwork, delay)
 #define dma_map_sgtable(dev, sgt, dir, attrs) nv_rs_dma_map_sgt(dev, sgt, dir, attrs)
 #define ktime_get() nv_rs_kms_ktime_get()
+/* The virtual hrtimer takes absolute CLOCK_MONOTONIC deadlines. A raw
+ * deadline can expire before kms_virtual_tick() considers the frame due,
+ * leaving no timer armed for the next vblank. The timer_list uses deltas. */
+#ifndef NV_RS_GPL_HRTIMER
 #define ktime_get_ns() nv_rs_kms_ktime_get_ns()
+#endif
 #define ktime_get_boottime_ns() nv_rs_kms_ktime_get_ns()
 #ifdef CONFIG_X86
 /* stock divergence SD-5246: keep WC in module builds (pgprot_writecombine is GPL-only); cachemode2protval must be usable from a module. */
