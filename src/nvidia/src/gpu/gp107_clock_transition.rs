@@ -421,6 +421,7 @@ pub fn p8_idle_operating_point(
         Err(err) => return Err(err),
     };
     let snapped_gpc_mhz = gpc_scale.round_down(gpc_point.1.frequency_mhz);
+    let snapped_gpc_u16 = u16::try_from(snapped_gpc_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?;
     let gpc_khz = snapped_gpc_mhz.saturating_mul(1000);
     if snapped_gpc_mhz == 0 || gpc_khz > baseline.clocks.gpc_khz {
         return Err(NvStatus::NOT_SUPPORTED);
@@ -457,23 +458,17 @@ pub fn p8_idle_operating_point(
             .find(|entry| entry.index == domain)
             .and_then(|entry| entry.master_index)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
-        let (master, point) = match master_index {
-            GPC_DOMAIN => gpc_point,
-            MEMORY_DOMAIN => memory_point,
-            VIDEO_DOMAIN => video_point,
+        let (master, master_mhz) = match master_index {
+            GPC_DOMAIN => (gpc_point.0, snapped_gpc_u16),
+            MEMORY_DOMAIN => (memory_point.0, memory_point.1.frequency_mhz),
+            VIDEO_DOMAIN => (video_point.0, video_point.1.frequency_mhz),
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
         let ratio = programs
             .slave_ratio(master, domain)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
-        let khz = slave_frequency(
-            fll,
-            mask,
-            point.frequency_mhz,
-            ratio,
-            p8.clocks[usize::from(domain)],
-        )?;
-        if khz > baseline_khz {
+        let khz = slave_frequency(fll, mask, master_mhz, ratio, p8.clocks[usize::from(domain)])?;
+        if khz > baseline_khz || (master_index == GPC_DOMAIN && khz > gpc_khz) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         Ok(khz)
@@ -1405,6 +1400,45 @@ mod tests {
         assert_eq!(
             p8_idle_operating_point(&rom, &fll, &bad_mem_v_status, &vfe, &regulator, baseline),
             Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        // Split FLL grids (GPC 100 MHz step, XBAR/SYS 50 MHz step) with 100% slave ratio:
+        // GPC V/F point 260 MHz snaps to 200 MHz; slaves must derive from snapped 200 MHz
+        // (returning 200 MHz, not 250 MHz from the pre-snap 260 MHz point).
+        let mut split_rom = rom.clone();
+        split_rom[0x408 + 14] = 100; // XBAR ratio 100%
+        split_rom[0x408 + 17] = 100; // SYS ratio 100%
+        split_rom[0x606 + 7] = 1; // GPC divisor 1 -> 100 MHz step
+        split_rom[0x606 + 15 + 7] = 2; // XBAR divisor 2 -> 50 MHz step
+        split_rom[0x606 + 30 + 7] = 2; // SYS divisor 2 -> 50 MHz step
+        let split_domains = ClockDomains::from_rom(&split_rom).unwrap();
+        let mut split_fll = std::vec![0u8; gp107_clock_fll::GROUP_BYTES];
+        gp107_clock_fll::serialize_group(&split_rom, &split_domains, &vfe, &mut split_fll).unwrap();
+        let split_idle =
+            p8_idle_operating_point(&split_rom, &split_fll, &status, &vfe, &regulator, baseline)
+                .unwrap();
+        assert_eq!(split_idle.clocks.gpc_khz, 200_000);
+        assert_eq!(split_idle.clocks.xbar_khz, 200_000);
+        assert_eq!(split_idle.clocks.sys_khz, 200_000);
+
+        // If P8 slave min_mhz clamps XBAR above the snapped GPC clock (250 MHz > 200 MHz),
+        // fail closed rather than returning a slave faster than its programmed GPC master.
+        let mut high_xbar_min_rom = split_rom.clone();
+        let p8_xbar_off = 0x4aa + (3 + 9 * 6) + 3 + 6;
+        high_xbar_min_rom[p8_xbar_off..p8_xbar_off + 2].copy_from_slice(&250u16.to_le_bytes());
+        let high_lim = 250u32 | (1200u32 << 14);
+        high_xbar_min_rom[p8_xbar_off + 2..p8_xbar_off + 6]
+            .copy_from_slice(&high_lim.to_le_bytes());
+        assert_eq!(
+            p8_idle_operating_point(
+                &high_xbar_min_rom,
+                &split_fll,
+                &status,
+                &vfe,
+                &regulator,
+                baseline
+            ),
+            Err(NvStatus::NOT_SUPPORTED)
         );
 
         // Reject when VFE validation fails.
