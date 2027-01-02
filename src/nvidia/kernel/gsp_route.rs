@@ -15666,13 +15666,16 @@ fn maybe_publish_fast_disp_awaken(node: &Node, gpu: u32, client: u32, handle: u3
     FAST_DISP_AWAKEN_COUNT.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Deactivates all active `FAST_DISP_AWAKEN` entries matching `pred` and takes a reuse-guard
-/// `INFLIGHT` pin on each deactivated slot. Caller MUST hold `FastSemSurfLockGuard` and MUST
+/// Deactivates active `FAST_DISP_AWAKEN` entries matching `pred` and takes a reuse-guard
+/// `INFLIGHT` pin on each matching slot.
+/// A flush only claims active entries. Other frees also join retired callbacks.
+/// Caller MUST hold `FastSemSurfLockGuard` and MUST
 /// call [`wait_fast_disp_awaken_inflight`] on the returned mask outside `FastSemSurfLockGuard`.
 #[inline]
 fn deactivate_fast_disp_awaken_locked<F: Fn(&FastDispAwaken) -> bool>(
     _guard: &FastSemSurfLockGuard,
     pred: F,
+    already_joined: Option<u64>,
 ) -> u64 {
     use core::sync::atomic::Ordering;
 
@@ -15681,13 +15684,19 @@ fn deactivate_fast_disp_awaken_locked<F: Fn(&FastDispAwaken) -> bool>(
     let mut wait_mask = 0u64;
     let mut i = 0usize;
     while i < MAX_FAST_DISP_AWAKEN {
-        if table[i].active && pred(&table[i]) {
-            table[i].active = false;
-            FAST_DISP_AWAKEN_COUNT.fetch_sub(1, Ordering::AcqRel);
+        let bit = 1u64 << i;
+        let retired_running = already_joined.is_some_and(|mask| {
+            mask & bit == 0 && FAST_DISP_AWAKEN_EXEC_THREAD[i].load(Ordering::Acquire) != 0
+        });
+        if (table[i].active || retired_running) && pred(&table[i]) {
+            if table[i].active {
+                table[i].active = false;
+                FAST_DISP_AWAKEN_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
             // Hold a reuse-guard pin until every in-flight `dispatch_fast_disp_awaken`
             // invocation on this slot returns.
             FAST_DISP_AWAKEN_INFLIGHT[i].fetch_add(1, Ordering::AcqRel);
-            wait_mask |= 1u64 << i;
+            wait_mask |= bit;
         }
         i += 1;
     }
@@ -15709,9 +15718,9 @@ pub(crate) fn wait_fast_disp_awaken_inflight(mut bits: u64) {
     while bits != 0 {
         let idx = bits.trailing_zeros() as usize;
         let mut spins = 0u32;
-        while FAST_DISP_AWAKEN_INFLIGHT[idx].load(Ordering::Acquire) > 1 {
+        loop {
             let exec_thread = FAST_DISP_AWAKEN_EXEC_THREAD[idx].load(Ordering::Acquire);
-            if exec_thread != 0 && exec_thread == me {
+            if exec_thread == 0 || exec_thread == me {
                 break;
             }
             crate::ga10x_events::spin_then_sleep_pause(&mut spins);
@@ -15723,17 +15732,16 @@ pub(crate) fn wait_fast_disp_awaken_inflight(mut bits: u64) {
 
 #[inline(never)]
 fn unpublish_fast_disp_awaken_matching<F: Fn(&FastDispAwaken) -> bool>(pred: F) {
-    use core::sync::atomic::Ordering;
-
-    if FAST_DISP_AWAKEN_COUNT.load(Ordering::Acquire) == 0 {
-        return;
-    }
+    // SAFETY: the node lock serializes the modeset free scope and pending batch.
+    let joins = unsafe { &mut *core::ptr::addr_of_mut!(MODESET_AWAKEN_JOINS) };
+    // SAFETY: the node lock protects the batch until it is taken for delivery.
+    let batch = unsafe { &*core::ptr::addr_of!(PENDING_FLUSHED_AWAKEN) };
+    let covered = joins.unwrap_or(0) | batch.as_ref().map_or(0, |b| b.wait_mask);
     let wait_mask = {
         let guard = FastSemSurfLockGuard::acquire();
-        deactivate_fast_disp_awaken_locked(&guard, pred)
+        deactivate_fast_disp_awaken_locked(&guard, pred, Some(covered))
     };
-    // SAFETY: the node lock serializes the modeset free scope.
-    if let Some(mask) = unsafe { &mut *core::ptr::addr_of_mut!(MODESET_AWAKEN_JOINS) } {
+    if let Some(mask) = joins {
         *mask |= wait_mask;
     } else {
         wait_fast_disp_awaken_inflight(wait_mask);
@@ -16000,9 +16008,11 @@ fn flush_disp_awaken_on_free(pending: PendingDispAwakenFree) {
         if sw_pending != 0 {
             fired = true;
         }
-        let mask = deactivate_fast_disp_awaken_locked(&guard, |e| {
-            e.gpu == gpu_id && e.client == client && e.handle == object
-        });
+        let mask = deactivate_fast_disp_awaken_locked(
+            &guard,
+            |e| e.gpu == gpu_id && e.client == client && e.handle == object,
+            None,
+        );
         let fast = if mask != 0 {
             // SAFETY: the fast lock and reuse pin protect the retiring slot.
             let table = unsafe { &*core::ptr::addr_of!(FAST_DISP_AWAKEN) };
@@ -38874,12 +38884,20 @@ mod tests {
         while !ENTERED.load(Ordering::Acquire) {
             core::hint::spin_loop();
         }
-        // Unpublish MUST block until `slow_awaken_cb` completes before caller frees context.
+        // Stage the first free's post-lock join, then overlap a second free
+        // while the listener is inactive and the first still owns its pin.
+        begin_modeset_awaken_joins();
+        unpublish_fast_disp_awaken_event(gpu, client, h_ev);
+        let first = take_modeset_awaken_joins();
+        assert_ne!(first, 0);
+        assert_eq!(FAST_DISP_AWAKEN_COUNT.load(Ordering::Acquire), 0);
         unpublish_fast_disp_awaken_event(gpu, client, h_ev);
         assert!(
             FINISHED.load(Ordering::Acquire),
-            "unpublish returned before in-flight AWAKEN callback finished"
+            "second unpublish returned before in-flight AWAKEN callback finished"
         );
+        wait_fast_disp_awaken_inflight(first);
+        assert_eq!(FAST_DISP_AWAKEN_INFLIGHT[0].load(Ordering::Acquire), 0);
         FREED.store(true, Ordering::Release);
         disp_thread.join().unwrap();
         assert_eq!(CALLS.load(Ordering::Acquire), 1);

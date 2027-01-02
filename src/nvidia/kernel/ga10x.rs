@@ -7839,26 +7839,17 @@ unsafe fn gpu_events<'a>(p: *mut Ga10xGpu) -> Option<&'a Events> {
 }
 
 /// Keeps the ring alive while a free owns entries across the RM unlock.
-pub(crate) struct AwakenRingPin(usize);
+pub(crate) struct AwakenRingPin(DispatchRefGuard);
 
 impl AwakenRingPin {
     pub(crate) fn new(gpu: u32) -> Option<Self> {
-        let idx = SLOTS.iter().position(|s| {
-            s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu
-        })?;
-        SLOTS[idx].dispatch_refs.fetch_add(1, Ordering::SeqCst);
-        Some(Self(idx))
+        SLOTS.iter().find_map(|s| s.try_pin_active_dispatch(gpu)).map(Self)
     }
 
     pub(crate) fn events(&self) -> &Events {
+        let slot = self.0.0;
         // SAFETY: the dispatch reference pins the published GPU and its events.
-        unsafe { gpu_events(SLOTS[self.0].gpu.load(Ordering::Acquire)) }.unwrap()
-    }
-}
-
-impl Drop for AwakenRingPin {
-    fn drop(&mut self) {
-        SLOTS[self.0].dispatch_refs.fetch_sub(1, Ordering::SeqCst);
+        unsafe { gpu_events(slot.gpu.load(Ordering::Acquire)) }.unwrap()
     }
 }
 
@@ -9116,6 +9107,29 @@ fn end_with_restore(
     result
 }
 
+#[cfg(test)]
+#[test]
+fn skipped_teardown_drains_awaken_ring_pin_before_unpublishing() {
+    let replies: [(u32, &[u8]); 0] = [];
+    ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+        let gpu = 0x5152;
+        with_test_control_gpu(gpu, gsp, || {
+            let slot = &SLOTS[0];
+            let pin = AwakenRingPin::new(gpu).unwrap();
+            slot.state.store(ENDING, Ordering::SeqCst);
+            assert!(AwakenRingPin::new(gpu).is_none());
+            // Model the post-lock batch releasing its pin during the drain.
+            let mut pin = Some(pin);
+            slot.wait_dispatch_refs_drain_with(false, || {
+                assert!(ptr::eq(pin.as_ref().unwrap().events(), slot.ev.load(Ordering::Acquire)));
+                drop(pin.take());
+            }, || {});
+            assert!(pin.is_none());
+            assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
+        });
+    });
+}
+
 /// Quarantines an active GA10x slot or freezes a booting slot until its owner returns.
 /// Caller holds the RM API node lock.
 #[inline(never)]
@@ -9132,15 +9146,15 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             // as in `end`
             crate::uvm_r620::close(gpu_id);
             vid_area_ending(gpu_id);
+            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
+            crate::gsp_route::unpublish_fast_disp_awaken_gpu(gpu_id);
+            // A flushed batch can still read the ring after releasing the node lock.
+            s.wait_dispatch_refs_drain(true);
             s.ev.store(ptr::null_mut(), Ordering::SeqCst);
             let p = s.gpu.swap(ptr::null_mut(), Ordering::SeqCst);
             s.drain_irq_readers();
-            // an HMM invalidation that got `p` before is done with it before it goes
+            // SAFETY: the slot is unpublished and the allocation remains live through the HMM drain.
             unsafe { nv_rs_uvm_gpu_unpublished(gpu_id) };
-            // Drain every in-flight lock-decoupled fast semsurf and display AWAKEN pin on
-            // `gpu_id` before quarantining/retiring `Ga10xGpu`.
-            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
-            crate::gsp_route::unpublish_fast_disp_awaken_gpu(gpu_id);
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 h.get().quarantine_skipped_teardown();
                 s.retire_gpu(h.into_raw());
