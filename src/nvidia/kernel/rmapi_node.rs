@@ -6652,7 +6652,8 @@ unsafe fn populate_live_inforom_located(
         scratch.info.clear();
         scratch.pbl.clear();
         scratch.ecc_v41_valid = false;
-        scratch.flat_prom_no_rom_dir = false;
+        // Without an `RI` record the scan has nothing to find, so it does not run.
+        scratch.flat_prom_no_rom_dir = ri_absent;
         props.apply_inforom(&scratch.info);
     } else {
         props.populate_inforom_from_prom(&mut regs, scratch);
@@ -13355,6 +13356,7 @@ fn maxwell_ri_inforom_activation_uses_the_vbios_walk_and_located_area() {
             let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
             let area = facts.gp100_inforom.map(|ir| (ir.area, ir.area_size));
             populate_live_inforom_located(gpu_id, pci, 0x110, area, absent, &mut facts.props);
+            let flash_list = facts.has_flash_page_list();
             let published = facts.flash_inforom().is_some();
             let area = facts.gp100_inforom.map(|ir| (ir.area, ir.area_size));
             let mut version = [0xa5u8; 16];
@@ -13362,6 +13364,12 @@ fn maxwell_ri_inforom_activation_uses_the_vbios_walk_and_located_area() {
                 facts.flash_inforom(),
                 &mut version,
             );
+            (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).vbios_inforom_absent = absent;
+            let node = &mut *test_node.node;
+            let applied = apply_live_inforom_retired_pages(node, gpu_id, Some(false), pci, flash_list);
+            assert_eq!(applied, Ok(()));
+            // Only a board without an InfoROM is known to have no retired pages (`gm107_pmu`).
+            assert_eq!(node.gpus.pbl_carve_verified(gpu_id), absent);
             drop(guard);
             (gpu_id, absent, published, area, status.0, version)
         };
