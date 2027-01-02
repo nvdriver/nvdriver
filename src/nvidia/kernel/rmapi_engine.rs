@@ -3079,6 +3079,10 @@ pub struct LiveEngine {
     pub bundle_cb_phys: u64,
     pub pagepool_phys: u64,
     pub attrib_cb_phys: u64,
+    /// Optional per-chip overrides for the global GR circular buffer VAs and sizes when a
+    /// pre-GSP runtime (e.g. GP104) hands off its own saved golden context. Zero = GV100 default.
+    pub global_cb_va: [u64; 3],
+    pub global_cb_size: [u64; 3],
     /// Tracking state for clean preemption/unbind on `deactivate()` (unbounded TSG/ChIDs).
     pub used_runlists: u32,
     pub tracked_tsgs: KernelVec<TsgTrack>,
@@ -3465,6 +3469,8 @@ impl LiveEngine {
             bundle_cb_phys: 0,
             pagepool_phys: 0,
             attrib_cb_phys: 0,
+            global_cb_va: [0; 3],
+            global_cb_size: [0; 3],
             used_runlists: 0,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
@@ -9544,6 +9550,8 @@ impl LiveEngine {
         };
         self.gr_ctx_count = 2;
         self.gr_golden_ready = false;
+        self.global_cb_va = [0; 3];
+        self.global_cb_size = [0; 3];
         self.shared_globals_retained_in_default = false;
         self.pending_runlist_reenable_mask = 0;
         let mut golden_ok = false;
@@ -12266,6 +12274,25 @@ impl LiveEngine {
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
     pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
+        if self.global_cb_va[0] != 0 {
+            return [
+                (
+                    self.global_cb_va[0],
+                    self.bundle_cb_phys,
+                    self.global_cb_size[0],
+                ),
+                (
+                    self.global_cb_va[1],
+                    self.pagepool_phys,
+                    self.global_cb_size[1],
+                ),
+                (
+                    self.global_cb_va[2],
+                    self.attrib_cb_phys,
+                    self.global_cb_size[2],
+                ),
+            ];
+        }
         let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
         [
             (
@@ -12276,6 +12303,52 @@ impl LiveEngine {
             (GOLDEN_PAGEPOOL_VA, self.pagepool_phys, GOLDEN_PAGEPOOL_SIZE),
             (GOLDEN_ATTRIB_CB_VA, self.attrib_cb_phys, attrib_bytes),
         ]
+    }
+
+    /// Publishes an externally saved pre-GSP golden GR context (e.g. from `gp104_pmu_i2c`)
+    /// into this active MMU-v2 engine so `gr_object_alloc` binds per-TSG GR contexts.
+    pub fn install_saved_golden(
+        &mut self,
+        handoff: &crate::gp104_pmu_i2c::GoldenGrHandoff,
+    ) -> bool {
+        if !self.active || !self.uses_mmu_v2() || self.gr_golden_ready {
+            return false;
+        }
+        let main_sz = handoff.main_ctx_bytes;
+        let phys_ok = |p: u64| p != 0 && p & 0xfff == 0;
+        let va_ok = |v: u64| v != 0 && v & 0xfff == 0 && v < (1u64 << 40);
+        let sz_ok = |s: u64| s != 0 && s & 0xfff == 0;
+        if main_sz == 0
+            || main_sz & 3 != 0
+            || !phys_ok(handoff.ctx_phys)
+            || !phys_ok(handoff.bundle_phys)
+            || !phys_ok(handoff.pagepool_phys)
+            || !phys_ok(handoff.attrib_phys)
+            || !va_ok(handoff.bundle_va)
+            || !va_ok(handoff.pagepool_va)
+            || !va_ok(handoff.attrib_va)
+            || !sz_ok(handoff.bundle_bytes)
+            || !sz_ok(handoff.pagepool_bytes)
+            || !sz_ok(handoff.attrib_bytes)
+        {
+            return false;
+        }
+        self.gr_ctx_sizes[0] = ContextBuffer {
+            size: main_sz,
+            alignment: 0x1000,
+        };
+        self.gr_ctx_vram = handoff.ctx_phys;
+        self.bundle_cb_phys = handoff.bundle_phys;
+        self.pagepool_phys = handoff.pagepool_phys;
+        self.attrib_cb_phys = handoff.attrib_phys;
+        self.global_cb_va = [handoff.bundle_va, handoff.pagepool_va, handoff.attrib_va];
+        self.global_cb_size = [
+            handoff.bundle_bytes,
+            handoff.pagepool_bytes,
+            handoff.attrib_bytes,
+        ];
+        self.gr_golden_ready = true;
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13259,6 +13332,8 @@ impl LiveEngine {
             self.bundle_cb_phys = 0;
             self.pagepool_phys = 0;
             self.attrib_cb_phys = 0;
+            self.global_cb_va = [0; 3];
+            self.global_cb_size = [0; 3];
         }
         if gv100_bar1_clean {
             self.bar1_identity_base = 0;
@@ -14300,6 +14375,8 @@ impl LiveEngine {
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
+        self.global_cb_va = [0; 3];
+        self.global_cb_size = [0; 3];
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
@@ -18363,6 +18440,17 @@ impl LiveEnginePool {
         )
     }
 
+    pub fn install_legacy_golden_gr(
+        &mut self,
+        gpu_id: u32,
+        handoff: &crate::gp104_pmu_i2c::GoldenGrHandoff,
+    ) -> bool {
+        let Some(engine) = self.by_gpu_mut(gpu_id) else {
+            return false;
+        };
+        engine.install_saved_golden(handoff)
+    }
+
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.
     #[allow(dead_code)]
     #[inline(never)]
@@ -18756,6 +18844,8 @@ impl LiveEnginePool {
         engine.bundle_cb_phys = 0;
         engine.pagepool_phys = 0;
         engine.attrib_cb_phys = 0;
+        engine.global_cb_va = [0; 3];
+        engine.global_cb_size = [0; 3];
         engine.bar1_ext_pdb = 0;
         engine.bar1_ext_pde1 = 0;
         engine.bar1_ext_dir_end = 0;
@@ -47667,6 +47757,60 @@ mod tests {
         clear_gr_reset_deferred(eng.gpu_id);
         POLL_REQUESTS.with_borrow_mut(|v| v.clear());
         eng.pci = core::ptr::null_mut();
+    }
+
+    #[test]
+    fn install_saved_golden_overrides_global_cbs_and_resets_on_deactivate() {
+        let mut engine = LiveEngine::new();
+        engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        engine.active = true;
+        // Default fallback preserves GV100 VAs when no external golden handoff was installed.
+        let gv100 = engine.global_ctx_buffers_phys();
+        assert_eq!(gv100[0].0, GOLDEN_BUNDLE_CB_VA);
+        assert_eq!(gv100[1].0, GOLDEN_PAGEPOOL_VA);
+        assert_eq!(gv100[2].0, GOLDEN_ATTRIB_CB_VA);
+        assert_eq!(gv100[0].2, u64::from(GOLDEN_BUNDLE_CB_SIZE));
+        assert!(!engine.gr_golden_ready);
+
+        let handoff = crate::gp104_pmu_i2c::GoldenGrHandoff {
+            ctx_phys: 0x1_ff01_0000,
+            main_ctx_bytes: 0x5bf00,
+            bundle_va: 0x0000_00f0_0020_0000,
+            bundle_phys: 0x1_ff21_0000,
+            bundle_bytes: 0x3000,
+            pagepool_va: 0x0000_00f0_0020_3000,
+            pagepool_phys: 0x1_ff21_3000,
+            pagepool_bytes: 0x2_0000,
+            attrib_va: 0x0000_00f0_0022_3000,
+            attrib_phys: 0x1_ff23_3000,
+            attrib_bytes: 0x62_8000,
+        };
+        // Rejects unaligned/out-of-range fields without publishing any state.
+        let mut bad = handoff;
+        bad.attrib_va = 1u64 << 40;
+        assert!(!engine.install_saved_golden(&bad));
+        assert!(!engine.gr_golden_ready);
+        assert!(engine.install_saved_golden(&handoff));
+        assert!(engine.gr_golden_ready);
+        assert_eq!(engine.gr_ctx_vram, handoff.ctx_phys);
+        assert_eq!(engine.gr_ctx_sizes[0].size, 0x5bf00);
+        assert_eq!(
+            engine.global_ctx_buffers_phys(),
+            [
+                (handoff.bundle_va, handoff.bundle_phys, handoff.bundle_bytes),
+                (handoff.pagepool_va, handoff.pagepool_phys, handoff.pagepool_bytes),
+                (handoff.attrib_va, handoff.attrib_phys, handoff.attrib_bytes),
+            ]
+        );
+        // Rejects double-install while the saved golden is still installed.
+        assert!(!engine.install_saved_golden(&handoff));
+        assert!(engine.gr_golden_ready);
+        // `deactivate` resets all golden override fields cleanly.
+        assert!(engine.deactivate());
+        assert!(!engine.gr_golden_ready);
+        assert_eq!(engine.global_cb_va, [0; 3]);
+        assert_eq!(engine.global_cb_size, [0; 3]);
+        assert_eq!(engine.global_ctx_buffers_phys()[0].0, GOLDEN_BUNDLE_CB_VA);
     }
 
     #[test]

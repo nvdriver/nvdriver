@@ -14022,6 +14022,27 @@ pub(crate) unsafe fn with_rmapi_node_lock_from_api(op: &mut dyn FnMut()) {
     }
 }
 
+/// Installs an externally saved pre-GSP golden GR context (from `gp104_pmu_i2c`) into the
+/// GPU's active `LiveEngine`. Caller holds `nv_rs_rm_api_lock` and no other locks.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn install_legacy_golden_gr(
+    pci: *mut core::ffi::c_void,
+    handoff: &crate::gp104_pmu_i2c::GoldenGrHandoff,
+) -> bool {
+    let mut installed = false;
+    // SAFETY: Caller guarantees `nv_rs_rm_api_lock` is held and no other locks; `pci` is live.
+    unsafe {
+        with_rmapi_node_lock_from_api(&mut || {
+            let gpu_id = nv_rs_pci_gpu_id(pci);
+            if gpu_id != u32::MAX {
+                let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+                installed = engines.install_legacy_golden_gr(gpu_id, handoff);
+            }
+        });
+    }
+    installed
+}
+
 /// Caller holds `nv_rs_rm_api_lock` (e.g. `ApiGuard`). Releases `nv_rs_rm_api_lock` before
 /// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.

@@ -61,10 +61,27 @@ const NOTE_STAGE_GP104_GR_GOLDEN: u32 = 0x06;
 const FECS_SCTL: u32 = 0x0040_9240;
 const GPCCS_SCTL: u32 = 0x0041_a240;
 const NV_UFLUSH_FB_FLUSH: u32 = 0x0007_0000;
-const GOLDEN_VA: u64 = pmu_bar2::VA_START;
+const GOLDEN_VA: u64 = crate::ga10x_objects::KERNEL_CTX_VA_START;
+const GOLDEN_VA_LIMIT: u64 = crate::ga10x_objects::KERNEL_CTX_VA_END;
 const GOLDEN_BUNDLE_VA: u64 = GOLDEN_VA + pmu_i2c::GOLDEN_CTX_MAX_BYTES as u64;
 const GOLDEN_PAGEPOOL_VA: u64 = GOLDEN_BUNDLE_VA + pmu_i2c::GOLDEN_BUNDLE_BYTES;
 const GOLDEN_ATTRIB_VA: u64 = GOLDEN_PAGEPOOL_VA + pmu_i2c::GOLDEN_PAGEPOOL_BYTES;
+
+/// Saved GP104 golden GR context and global circular buffer addresses handed to `LiveEngine`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoldenGrHandoff {
+    pub ctx_phys: u64,
+    pub main_ctx_bytes: u64,
+    pub bundle_va: u64,
+    pub bundle_phys: u64,
+    pub bundle_bytes: u64,
+    pub pagepool_va: u64,
+    pub pagepool_phys: u64,
+    pub pagepool_bytes: u64,
+    pub attrib_va: u64,
+    pub attrib_phys: u64,
+    pub attrib_bytes: u64,
+}
 
 const PMU_SURF_BYTES: u32 = 0x20_7a00;
 const PMU_SURF_ALLOC_BYTES: u64 = 0x20_8000;
@@ -261,6 +278,7 @@ fn encode_pascal_v2_inst_and_pds(
     pages: &mut [u8],
     base_phys: u64,
     va_start: u64,
+    va_limit: u64,
     pt_count: usize,
     wfi_ptr: Option<u64>,
 ) -> Result<(), NvStatus> {
@@ -296,7 +314,7 @@ fn encode_pascal_v2_inst_and_pds(
             bar2_setup::directory_pointer(pp(5 + pt)),
         );
     }
-    put64(pages, 0, 0x208, pmu_bar2::VA_LIMIT);
+    put64(pages, 0, 0x208, va_limit);
     if let Some(wfi) = wfi_ptr {
         put64(pages, 0, 0x210, wfi);
     }
@@ -357,13 +375,13 @@ fn map_pascal_4k_range(
 }
 
 fn encode_pmu_page_tables(pages: &mut [u8], layout: &CarveLayout) -> Result<(), NvStatus> {
-    encode_pascal_v2_inst_and_pds(pages, layout.pmu_page(0), PMU_VA_START, 2, None)?;
+    encode_pascal_v2_inst_and_pds(pages, layout.pmu_page(0), PMU_VA_START, pmu_bar2::VA_LIMIT, 2, None)?;
     map_pascal_4k_range(pages, PMU_VA_START, 0, layout.pmu_surface(), u64::from(PMU_SURF_BYTES).div_ceil(K4))
 }
 
 fn encode_golden_page_tables(pages: &mut [u8], golden_base: u64, main_ctx_bytes: u32) -> Result<(), NvStatus> {
     if main_ctx_bytes == 0 || main_ctx_bytes > pmu_i2c::GOLDEN_CTX_MAX_BYTES || main_ctx_bytes & 3 != 0 { return Err(NvStatus::INVALID_ARGUMENT); }
-    encode_pascal_v2_inst_and_pds(pages, golden_base, GOLDEN_VA, pmu_i2c::GOLDEN_PT_PAGES - 5, Some((GOLDEN_VA & !0xfff) | 0x4))?;
+    encode_pascal_v2_inst_and_pds(pages, golden_base, GOLDEN_VA, GOLDEN_VA_LIMIT, pmu_i2c::GOLDEN_PT_PAGES - 5, Some((GOLDEN_VA & !0xfff) | 0x4))?;
     map_pascal_4k_range(pages, GOLDEN_VA, 0, golden_base + pmu_i2c::GOLDEN_CTX_OFFSET, u64::from(main_ctx_bytes).div_ceil(K4))?;
     let cb = pmu_i2c::GOLDEN_BUNDLE_BYTES + pmu_i2c::GOLDEN_PAGEPOOL_BYTES + pmu_i2c::GOLDEN_ATTRIB_ALLOC_BYTES;
     map_pascal_4k_range(pages, GOLDEN_BUNDLE_VA, 1, golden_base + pmu_i2c::GOLDEN_BUNDLE_OFFSET, cb.div_ceil(K4))
@@ -1160,6 +1178,7 @@ fn apply_pgraph_restore(rec: &mut crate::gpu::Gp104PmuI2cRecovery, restore: Pgra
 struct SessionInner {
     layout: CarveLayout,
     golden_base: Option<u64>,
+    golden_main_ctx_bytes: u32,
     transport: pmu_fbq::Transport,
     pramin: pramin::Window,
     cmd_buf: HeapBuf,
@@ -1183,6 +1202,37 @@ fn has_prior_unresolved(lease: &GpuLease) -> bool {
 }
 
 impl Session {
+    fn inner_ref(&self) -> &SessionInner {
+        // SAFETY: `Session::storage` is initialized to a valid `SessionInner`.
+        unsafe { &*(self.storage.as_slice().as_ptr() as *const SessionInner) }
+    }
+
+    /// Returns the saved GP104 golden GR context handoff once `create_golden` succeeded.
+    pub fn golden_gr_handoff(&self) -> Option<GoldenGrHandoff> {
+        let inner = self.inner_ref();
+        let base = inner.golden_base?;
+        let main_ctx_bytes = inner.golden_main_ctx_bytes;
+        if main_ctx_bytes == 0 || main_ctx_bytes > pmu_i2c::GOLDEN_CTX_MAX_BYTES {
+            return None;
+        }
+        let bundle_phys = base.checked_add(pmu_i2c::GOLDEN_BUNDLE_OFFSET)?;
+        let pagepool_phys = bundle_phys.checked_add(pmu_i2c::GOLDEN_BUNDLE_BYTES)?;
+        let attrib_phys = pagepool_phys.checked_add(pmu_i2c::GOLDEN_PAGEPOOL_BYTES)?;
+        Some(GoldenGrHandoff {
+            ctx_phys: base.checked_add(pmu_i2c::GOLDEN_CTX_OFFSET)?,
+            main_ctx_bytes: u64::from(main_ctx_bytes),
+            bundle_va: GOLDEN_BUNDLE_VA,
+            bundle_phys,
+            bundle_bytes: pmu_i2c::GOLDEN_BUNDLE_BYTES,
+            pagepool_va: GOLDEN_PAGEPOOL_VA,
+            pagepool_phys,
+            pagepool_bytes: pmu_i2c::GOLDEN_PAGEPOOL_BYTES,
+            attrib_va: GOLDEN_ATTRIB_VA,
+            attrib_phys,
+            attrib_bytes: pmu_i2c::GOLDEN_ATTRIB_ALLOC_BYTES,
+        })
+    }
+
     fn inner_mut(&mut self) -> &mut SessionInner {
         // SAFETY: `Session::storage` is exclusively owned, aligned via `HeapBuf`, and initialized to a valid `SessionInner`.
         unsafe { &mut *(self.storage.as_mut_slice().as_mut_ptr() as *mut SessionInner) }
@@ -1316,6 +1366,7 @@ impl Session {
         unsafe {
             (&raw mut (*inner).layout).write(layout);
             (&raw mut (*inner).golden_base).write(golden_base);
+            (&raw mut (*inner).golden_main_ctx_bytes).write(0);
             (&raw mut (*inner).transport).write(pmu_fbq::Transport::default());
             (*inner).transport.set_pascal_command_heads();
             (&raw mut (*inner).pramin).write(pramin::Window::new());
@@ -1638,6 +1689,7 @@ impl Session {
             let SessionInner {
                 layout,
                 golden_base: _,
+                golden_main_ctx_bytes: _,
                 transport,
                 pramin,
                 cmd_buf,
@@ -3095,6 +3147,7 @@ fn boot_gr_init(
         }
         return Err(-5);
     }
+    inner.golden_main_ctx_bytes = main_ctx_bytes;
     note(NOTE_STAGE_GP104_GR_GOLDEN, main_ctx_bytes);
     Ok(())
 }
@@ -3637,6 +3690,7 @@ mod tests {
                 inner_ptr.cast::<SessionInner>().write(SessionInner {
                     layout,
                     golden_base: None,
+                    golden_main_ctx_bytes: 0,
                     transport: pmu_fbq::Transport::for_pascal(),
                     pramin,
                     cmd_buf,
@@ -6130,9 +6184,29 @@ mod tests {
             let mut pts = std::vec![0u8; pmu_i2c::GOLDEN_PT_PAGES * K4 as usize];
             assert!(encode_golden_page_tables(&mut pts, gbase, 0).is_err() && encode_golden_page_tables(&mut pts, gbase, 0x1001).is_err() && encode_golden_page_tables(&mut pts, gbase, pmu_i2c::GOLDEN_CTX_MAX_BYTES + 4).is_err());
             encode_golden_page_tables(&mut pts, gbase, 0x9_0000).unwrap();
-            assert_eq!(nv_rs_core::le::idx::u64(&pts, 0x208), pmu_bar2::VA_LIMIT);
+            assert_eq!(nv_rs_core::le::idx::u64(&pts, 0x208), GOLDEN_VA_LIMIT);
             assert_eq!(nv_rs_core::le::idx::u64(&pts, 0x210), (GOLDEN_VA & !0xfff) | 0x4);
             assert!(nv_rs_core::le::idx::u64(&pts, 0x200) & 0xfff == 0xc00 && nv_rs_core::le::idx::u64(&pts, 5 * K4 as usize) != 0 && nv_rs_core::le::idx::u64(&pts, 9 * K4 as usize) != 0);
+            assert_eq!(GOLDEN_VA, 0x0000_00f0_0000_0000);
+            assert_eq!(GOLDEN_BUNDLE_VA, 0x0000_00f0_0020_0000);
+            assert_eq!(GOLDEN_PAGEPOOL_VA, 0x0000_00f0_0020_3000);
+            assert_eq!(GOLDEN_ATTRIB_VA, 0x0000_00f0_0022_3000);
+            assert!(GOLDEN_ATTRIB_VA + pmu_i2c::GOLDEN_ATTRIB_ALLOC_BYTES < 0x0000_00f1_0000_0000);
+            assert!(GOLDEN_ATTRIB_VA < (1u64 << 40));
+            let mut s = make_session_for_test(layout, None, false, None);
+            assert_eq!(s.golden_gr_handoff(), None);
+            s.inner_mut().golden_base = Some(gbase);
+            assert_eq!(s.golden_gr_handoff(), None);
+            s.inner_mut().golden_main_ctx_bytes = 0x5bf00;
+            let h = s.golden_gr_handoff().unwrap();
+            assert_eq!(h.ctx_phys, gbase + pmu_i2c::GOLDEN_CTX_OFFSET);
+            assert_eq!(h.main_ctx_bytes, 0x5bf00);
+            assert_eq!(h.bundle_phys, gbase + pmu_i2c::GOLDEN_BUNDLE_OFFSET);
+            assert_eq!(h.pagepool_phys, h.bundle_phys + pmu_i2c::GOLDEN_BUNDLE_BYTES);
+            assert_eq!(h.attrib_phys, h.pagepool_phys + pmu_i2c::GOLDEN_PAGEPOOL_BYTES);
+            assert_eq!(h.bundle_va, GOLDEN_BUNDLE_VA);
+            assert_eq!(h.pagepool_va, GOLDEN_PAGEPOOL_VA);
+            assert_eq!(h.attrib_va, GOLDEN_ATTRIB_VA);
             struct FecsMock {
                 mb0: u32,
                 cpuctl: u32,

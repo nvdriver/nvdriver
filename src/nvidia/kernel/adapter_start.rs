@@ -2816,6 +2816,61 @@ const NOTE_GM107_GDDR5_APPLIED: u32 = 0x4c47_00bc;
 const NOTE_GM107_GDDR5_CONFIG0: u32 = 0x4c47_00bd;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GM107_GDDR5_RESTORE: u32 = 0x4c47_00be;
+/// `install_legacy_golden_gr` rejected the GP104 golden GR handoff; the session is stopped immediately.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_LEGACY_GOLDEN_GR_REJECT: u32 = 0x4c47_00c0;
+
+#[cfg(any(not(nv_rs_edu_guest), test))]
+#[inline(never)]
+fn attach_gp104_golden_handoff<S, FInstall, FReject, FStop>(
+    session: S,
+    has_handoff: bool,
+    install: FInstall,
+    on_reject: FReject,
+    stop: FStop,
+) -> (Option<S>, Option<i32>)
+where
+    FInstall: FnOnce() -> bool,
+    FReject: FnOnce(),
+    FStop: FnOnce(S) -> Result<(), i32>,
+{
+    if !has_handoff || install() {
+        return (Some(session), None);
+    }
+    on_reject();
+    (None, Some(stop(session).err().unwrap_or(-5)))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn attach_gp104_golden_handoff_for_boot(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    fw: &Result<LoadedPack, firmware_pack::Error>,
+    session: crate::gp104_pmu_i2c::Session,
+) -> (Option<crate::gp104_pmu_i2c::Session>, Option<i32>) {
+    // stock divergence SD-5253: publish the saved golden GR context to
+    // LiveEngine; stop the session immediately if publication is rejected.
+    let handoff = session.golden_gr_handoff();
+    let pack_ref = fw.as_ref().ok().and_then(|l| l.pack().ok());
+    attach_gp104_golden_handoff(
+        session,
+        handoff.is_some(),
+        || {
+            let Some(h) = handoff.as_ref() else {
+                return false;
+            };
+            // SAFETY: caller holds the RM API lock across this activation, and `pci` is kept live by `lease`.
+            unsafe { crate::rmapi_node::install_legacy_golden_gr(pci, h) }
+        },
+        || {
+            // SAFETY: `pci` is kept live by `lease`.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GOLDEN_GR_REJECT, 1) };
+        },
+        |s| s.stop(lease, pack_ref.as_ref()),
+    )
+}
+
 /// `gp104_mclk_p0=1`: `gp104_mclk_check::Preflight::note_word`, or `u32::MAX` when the
 /// snapshot read failed.
 #[cfg(not(nv_rs_edu_guest))]
@@ -4909,7 +4964,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         reserved_ranges.0.as_slice(),
                     );
                     match res {
-                        Ok(session) => Some(session),
+                        Ok(session) => {
+                            #[cfg(not(nv_rs_edu_guest))]
+                            {
+                                let (attached, handoff_err) =
+                                    attach_gp104_golden_handoff_for_boot(pci, lease, fw, session);
+                                pmu_i2c_err = handoff_err;
+                                attached
+                            }
+                            #[cfg(nv_rs_edu_guest)]
+                            {
+                                Some(session)
+                            }
+                        }
                         Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
                         Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
                             pmu_i2c_err = Some(err);
@@ -7849,7 +7916,7 @@ mod pm_verify_tests {
     }
     struct GpuFixture {
         mmio: MmioFixture,
-        pci: *mut c_void,
+        pci: *mut core::ffi::c_void,
         raw: *mut gpu::KernelGpu,
     }
     impl GpuFixture {
@@ -9892,5 +9959,78 @@ mod pm_verify_tests {
             super::reserve_gddr5x_baseline_slot(bdf_key, 50, ident_a),
             super::Gddr5xReserve::TableFull
         );
+    }
+
+    #[test]
+    fn attach_gp104_golden_handoff_stops_session_on_reject() {
+        // 1. No handoff: keeps session without invoking install, reject, or stop.
+        let (mut install_n, mut reject_n, mut stop_n) = (0usize, 0usize, 0usize);
+        let (s, err) = super::attach_gp104_golden_handoff(
+            42u32,
+            false,
+            || {
+                install_n += 1;
+                false
+            },
+            || reject_n += 1,
+            |_| {
+                stop_n += 1;
+                Ok(())
+            },
+        );
+        assert_eq!((s, err, install_n, reject_n, stop_n), (Some(42), None, 0, 0, 0));
+
+        // 2. Install succeeds: keeps session without invoking reject or stop.
+        let (mut install_n, mut reject_n, mut stop_n) = (0usize, 0usize, 0usize);
+        let (s, err) = super::attach_gp104_golden_handoff(
+            42u32,
+            true,
+            || {
+                install_n += 1;
+                true
+            },
+            || reject_n += 1,
+            |_| {
+                stop_n += 1;
+                Ok(())
+            },
+        );
+        assert_eq!((s, err, install_n, reject_n, stop_n), (Some(42), None, 1, 0, 0));
+
+        // 3. Install rejected, stop succeeds: reports a startup error to skip the park loop.
+        let (mut install_n, mut reject_n, mut stop_n) = (0usize, 0usize, 0usize);
+        let (s, err) = super::attach_gp104_golden_handoff(
+            42u32,
+            true,
+            || {
+                install_n += 1;
+                false
+            },
+            || reject_n += 1,
+            |v| {
+                assert_eq!(v, 42);
+                stop_n += 1;
+                Ok(())
+            },
+        );
+        assert_eq!((s, err, install_n, reject_n, stop_n), (None, Some(-5), 1, 1, 1));
+
+        // 4. Install rejected, stop fails: logs reject, stops session, propagates stop error.
+        let (mut install_n, mut reject_n, mut stop_n) = (0usize, 0usize, 0usize);
+        let (s, err) = super::attach_gp104_golden_handoff(
+            42u32,
+            true,
+            || {
+                install_n += 1;
+                false
+            },
+            || reject_n += 1,
+            |v| {
+                assert_eq!(v, 42);
+                stop_n += 1;
+                Err(-16)
+            },
+        );
+        assert_eq!((s, err, install_n, reject_n, stop_n), (None, Some(-16), 1, 1, 1));
     }
 }
