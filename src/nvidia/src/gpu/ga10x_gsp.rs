@@ -1370,7 +1370,7 @@ pub const fn xal_uflush_completed(start_token: u32, completed_raw: u32) -> bool 
 
 /// Hopper/Blackwell sysmembar wait (`kbusSendSysmembarSingleWithXalUflush_GH100`):
 /// takes `start_raw` read from [`XAL_UFLUSH_FB_FLUSH`], then polls [`XAL_UFLUSH_FB_FLUSH_COMPLETED`]
-/// until [`xal_uflush_completed`], timeout, bus loss (`u32::MAX`), or a PRI error word, which never completes a flush.
+/// until [`xal_uflush_completed`], timeout, bus loss (`u32::MAX`).
 pub fn xal_fb_flush_wait(
     start_raw: u32,
     mut read_completed: impl FnMut() -> u32,
@@ -1383,7 +1383,7 @@ pub fn xal_fb_flush_wait(
     let start_token = start_raw & XAL_UFLUSH_TOKEN_MASK;
     for _ in 0..FB_FLUSH_FAST_READS {
         let raw = read_completed();
-        if raw == u32::MAX || super::bar0_poll::is_pri_error_word(raw) {
+        if raw == u32::MAX {
             return false;
         }
         if xal_uflush_completed(start_token, raw) {
@@ -1393,18 +1393,14 @@ pub fn xal_fb_flush_wait(
     let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
     loop {
         let raw = read_completed();
-        if raw == u32::MAX || super::bar0_poll::is_pri_error_word(raw) {
+        if raw == u32::MAX {
             return false;
         }
         if xal_uflush_completed(start_token, raw) {
             return true;
         }
         if now_ns() > end {
-            let raw = read_completed();
-            if raw == u32::MAX || super::bar0_poll::is_pri_error_word(raw) {
-                return false;
-            }
-            return xal_uflush_completed(start_token, raw);
+            return xal_uflush_completed(start_token, read_completed());
         }
         pause();
     }
@@ -5561,8 +5557,8 @@ mod tests {
         assert!(!xal_uflush_completed(500, u32::MAX));
         assert!(!xal_fb_flush_wait(u32::MAX, || 0, || 0, || {}));
         assert!(!xal_fb_flush_wait(500, || u32::MAX, || 0, || {}));
-        // A PRI error word has bit 31 set and a token far from the start: not a completed flush.
-        assert!(!xal_fb_flush_wait(500, || 0xbadf_1100, || 0, || {}));
+        // A valid token can overlap the PRI error pattern.
+        assert!(xal_fb_flush_wait(0x3adf_1100, || 0xbadf_1101, || 0, || {}));
         let mut step = 0u32;
         let ok = xal_fb_flush_wait(
             500,
@@ -5582,18 +5578,16 @@ mod tests {
     }
 
     #[test]
-    fn xal_flush_wait_rejects_a_pri_word_on_the_final_read() {
-        // Busy through the fast reads and the first poll after them, then a PRI error word on the read after the
-        // deadline: that word never completes the flush.
+    fn xal_flush_wait_accepts_an_overlapping_token_on_the_final_read() {
         let (mut reads, mut clock) = (0u32, 0u64);
         let ok = xal_fb_flush_wait(
-            500,
+            0x3adf_1100,
             || {
                 reads += 1;
                 if reads <= FB_FLUSH_FAST_READS + 1 {
-                    XAL_UFLUSH_STATUS_BUSY | 495
-                } else {
                     0xbadf_1100
+                } else {
+                    0xbadf_1101
                 }
             },
             || {
@@ -5606,7 +5600,7 @@ mod tests {
             },
             || {},
         );
-        assert!(!ok);
+        assert!(ok);
         assert_eq!(reads, FB_FLUSH_FAST_READS + 2);
     }
 

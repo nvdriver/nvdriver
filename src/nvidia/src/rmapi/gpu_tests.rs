@@ -32221,8 +32221,13 @@ mod pr10_tests {
 
     #[test]
     fn kernel_physical_bar1_map_refuses_a_compressible_surface() {
+        check_physical_bar1_kind(ga106(0, 0x1083), status::NOT_SUPPORTED.0);
+        check_physical_bar1_kind(v100(0), 0);
+    }
+
+    fn check_physical_bar1_kind(gpu: Gpu, expected_kind_status: u32) {
         let mut node = Box::new(Node::new());
-        node.gpus.add(ga106(0, 0x1083)).unwrap();
+        node.gpus.add(gpu).unwrap();
         node.gpu_open(0).unwrap();
         let kern = Caller {
             owner: crate::rmapi::server::KERNEL_MODESET_OWNER,
@@ -32257,12 +32262,13 @@ mod pr10_tests {
                 0
             );
         }
-        assert!(matches!(
-            node.classes.memory.find(cl, 0x4030).map(|m| m.backing),
-            Some(memory::Backing::Video { pte_kind, .. }) if memory::is_turing_compressible_kind(pte_kind)
-        ));
-        // NVOS33_FLAGS_MEM_SPACE_USER (0x4000): the physical BAR1 window is refused for the compressible one.
-        for (handle, expected) in [(0x4030u32, status::NOT_SUPPORTED.0), (0x4031, 0)] {
+        let object = node.classes.memory.find_mut(cl, 0x4030).unwrap();
+        let memory::Backing::Video { pte_kind, .. } = &mut object.backing else {
+            panic!("expected video memory");
+        };
+        // The same recorded kind is a different format on Volta.
+        *pte_kind = 0x08;
+        for (handle, expected) in [(0x4030u32, expected_kind_status), (0x4031, 0)] {
             let mut top = [0u8; 0x38];
             top[0..4].copy_from_slice(&cl.to_le_bytes());
             top[4..8].copy_from_slice(&dev.to_le_bytes());
