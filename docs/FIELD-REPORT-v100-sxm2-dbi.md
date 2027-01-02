@@ -150,6 +150,18 @@ free of other drivers, substitute your own full PCI address below.
 
 ```sh
 bdf=0000:61:00.0
+# nvidia_rs.ko needs the helper module first, and insmod resolves no dependencies.
+# If a helper from an earlier build is loaded, its GNU build-id must match this build.
+if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+  note_dir=$(mktemp -d) || exit 1
+  objcopy -O binary --only-section=.note.gnu.build-id ./kernel-open/nvidia_rs_dma_retention.ko "$note_dir/dma_retention.note" &&
+    sudo cmp -s "$note_dir/dma_retention.note" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id
+  note_status=$?
+  rm -rf "$note_dir"
+  [ "$note_status" -eq 0 ] || { echo "helper build-id differs or cannot be read: stop" >&2; exit 1; }
+else
+  sudo insmod ./kernel-open/nvidia_rs_dma_retention.ko
+fi
 sudo insmod ./kernel-open/nvidia_rs.ko \
     runtime_engines=1 uvm_sysfs_compat=1 \
     pci_target="$bdf" v100_disable_dbi="$bdf" v100_hbm_ndiv=0

@@ -6168,6 +6168,12 @@ fn v100_dbi_workaround(
         || effective_v100_hbm_ndiv(pci).ndiv != 0 {
         return Err(1);
     }
+    // The live coefficient on every enabled FBPA, not the configured request, must be stock.
+    // An earlier load may have raised the clock. An unreadable or disagreeing survey refuses too.
+    let live = nv_rs_core::gpu::hbm_clock::survey_gv100_hbm_checked(io.registers).map_err(|_| 6u32)?;
+    if live.ndiv() != nv_rs_core::gpu::hbm_clock::STOCK_V100_NDIV {
+        return Err(6);
+    }
     // VBIOS board configuration signatures (ROM offsets 0x8f41 and
     // 0x8ef3). Check whole words without inferring individual fields.
     // NV_PFB_FBPA_ECC_CONTROL bit 0 must still report ECC enabled.
