@@ -1,6 +1,34 @@
 # GNU Make's $(shell) does not receive newly exported command-line variables.
 # Single-quote each resolved Make value, including literal quotes/dollars/newlines.
 nv_rs_shell_quote = '$(subst ','"'"',$(1))'
+# A tool override (CARGO, REA_PYTHON, RUSTC, CC, LD, OBJCOPY) is either one
+# executable path -- which may itself contain spaces or an apostrophe -- or a
+# command with arguments (ccache gcc -m64, env CARGO_NET_OFFLINE=true cargo,
+# python3 -W "ignore:fixture warning:UserWarning"). nv_rs_shell_quote carries
+# the whole value through the shell intact; this dispatch loads it into the
+# recipe shell's positional parameters: the whole value as one quoted word
+# when it names an executable, and otherwise an eval of the quoted value --
+# the shell's own parse, which splits on unquoted whitespace AND keeps each
+# quoted argument one word, exactly as a direct $(CARGO) expansion did before
+# the dispatch. A bare unquoted split would break a quoted argument (the
+# warning filter above) into pieces; quoting the override as a single word
+# ("$(CARGO)") breaks the command form -- the shell looks for one program
+# named "env CARGO_NET_OFFLINE=true cargo" and fails with status 127. Recipes
+# chain the dispatch with && and put any environment assignments on the final
+# "$$@" command, where the tool actually runs. It lives here, not in the top
+# Makefile, because src/nvidia/Makefile includes utils.mk and dispatches its
+# LD/OBJCOPY overrides through it too.
+nv_rs_tool_dispatch = nv_rs_tool=$(call nv_rs_shell_quote,$($(1))) && { if [ -x "$$nv_rs_tool" ]; then set -- "$$nv_rs_tool"; else eval "set -- $$nv_rs_tool"; fi; } && { nv_rs_key=$${1%%=*}; if [ "$$nv_rs_key" != "$$1" ] && [ ! -x "$$nv_rs_tool" ] && printf "%s\n" "$$nv_rs_key" | grep -qE '^[a-zA-Z_][a-zA-Z0-9_]*$$'; then set -- env "$$@"; fi; }
+# Backslash-escape spaces so a path stays one word where GNU make splits on
+# whitespace (include directives, rule targets, prerequisites). Repeated on
+# purpose: the top-level Makefile and src/nvidia/Makefile must define it before
+# their first include -- including this file, whose own include line needs the
+# escaping -- and utils.mk is also included directly by consumers with no
+# bootstrap of their own (tests/software-manager/codegen.mk,
+# tools/test_gpu_arch_codegen.sh), whose escaped rule targets below would
+# otherwise expand to empty.
+nv_rs_make_space := $(empty) $(empty)
+nv_rs_make_escape = $(subst $(nv_rs_make_space),\$(nv_rs_make_space),$(1))
 # Paths may be overridden for an explicit kernel/header tree and staging area.
 KERNEL_UNAME ?= $(shell uname -r)
 KERNEL_SOURCES ?= $(or $(KDIR),$(SYSSRC),/lib/modules/$(KERNEL_UNAME)/build)
@@ -150,7 +178,7 @@ endif
 export VGX_BUILD VGX_KVM_BUILD VGX_DEVICE_VM_BUILD
 RUST_RECEIPT_DIR ?= $(ROOT)/target/build-product
 RUST_BUILD_PRODUCT_RECEIPT ?= $(RUST_RECEIPT_DIR)/config.json
-RUST_BUILD_PRODUCT_FLAGS := $(shell VGX_BUILD=$(call nv_rs_shell_quote,$(VGX_BUILD)) VGX_KVM_BUILD=$(call nv_rs_shell_quote,$(VGX_KVM_BUILD)) VGX_DEVICE_VM_BUILD=$(call nv_rs_shell_quote,$(VGX_DEVICE_VM_BUILD)) python3 $(ROOT)/tools/timer-timeout-build-product.py --receipt $(RUST_BUILD_PRODUCT_RECEIPT))
+RUST_BUILD_PRODUCT_FLAGS := $(shell VGX_BUILD=$(call nv_rs_shell_quote,$(VGX_BUILD)) VGX_KVM_BUILD=$(call nv_rs_shell_quote,$(VGX_KVM_BUILD)) VGX_DEVICE_VM_BUILD=$(call nv_rs_shell_quote,$(VGX_DEVICE_VM_BUILD)) python3 "$(ROOT)/tools/timer-timeout-build-product.py" --receipt "$(RUST_BUILD_PRODUCT_RECEIPT)")
 ifeq ($(strip $(RUST_BUILD_PRODUCT_FLAGS)),)
 $(error Cannot resolve Rust build-product configuration)
 endif
@@ -173,19 +201,19 @@ endif
 RUST_CALL_PADDING_RECEIPT ?= $(RUST_RECEIPT_DIR)/call-padding.txt
 RUST_CALL_PADDING_STATE := $(if $(filter 1,$(NV_RS_KERNEL_CALL_PADDING)),1:$(NV_RS_KERNEL_CALL_PADDING_BYTES),0)
 ifneq ($(strip $(shell cat $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) 2>/dev/null)),$(strip $(RUST_CALL_PADDING_STATE)))
-ifneq ($(shell mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_CALL_PADDING_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) > $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) && echo ok),ok)
+ifneq ($(shell mkdir -p "$$(dirname -- $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)))" && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) > $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) && echo ok),ok)
 $(error Cannot write Rust call-padding receipt $(RUST_CALL_PADDING_RECEIPT))
 endif
 endif
 RUST_FLAGS_RECEIPT ?= $(RUST_RECEIPT_DIR)/rust-flags.txt
 RUSTC_VERSION_STATE := $(shell cd $(call nv_rs_shell_quote,$(ROOT)) && $(call nv_rs_shell_quote,$(RUSTC)) -vV 2>/dev/null | tr '\n' ' ')
 RUST_FLAGS_STATE := $(RUSTC_VERSION_STATE) $(RUST_KERNEL_FLAGS) $(RUST_KERNEL_EXTRA_FLAGS)
-ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_FLAGS_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) > $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) && echo ok)),ok)
+ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p "$$(dirname -- $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)))" && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) > $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) && echo ok)),ok)
 $(error Cannot write Rust flags receipt $(RUST_FLAGS_RECEIPT))
 endif
 RUST_BINUTILS_RECEIPT ?= $(RUST_RECEIPT_DIR)/binutils.txt
 RUST_BINUTILS_STATE := $(shell for tool in $(call nv_rs_shell_quote,$(AR)) $(call nv_rs_shell_quote,$(NM)) $(call nv_rs_shell_quote,$(LD)) $(call nv_rs_shell_quote,$(OBJCOPY)); do p=$$(command -v "$$tool" 2>/dev/null || printf '%s' "$$tool"); v=$$("$$tool" --version 2>&1 | head -n 1); printf '%s=%s|%s;' "$$tool" "$$p" "$$v"; done)
-ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_BINUTILS_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) > $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)) && echo ok)),ok)
+ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p "$$(dirname -- $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)))" && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) > $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)) && echo ok)),ok)
 $(error Cannot write Rust binutils receipt $(RUST_BINUTILS_RECEIPT))
 endif
 # Per-configuration content keys isolate shared rlibs and audit intermediates
@@ -212,12 +240,23 @@ ifeq ($(RUST_KERNEL_TARGET)-$(NV_RS_KERNEL_SCS),aarch64-unknown-none-1)
 # The configuration key above already includes the compiler and target flags.
 NV_RS_ARM_SYSROOT := $(RUST_KERNEL_RLIB_DIR)/sysroot
 NV_RS_ARM_STD_FLAGS := $(filter-out --edition=% --crate-type=% --target=% --emit=%,$(RUST_KERNEL_FLAGS)) -Cembed-bitcode=yes
-RUST_KERNEL_FLAGS += --sysroot=$(NV_RS_ARM_SYSROOT)
+# Single-quote the sysroot path: the flag reaches recipes unquoted, so a
+# spaced repository path must stay one shell word for rustc --sysroot. The
+# flag is kept OUT of RUST_KERNEL_FLAGS: every consumer builds its list
+# through $(filter-out ...), and make's list functions split on whitespace --
+# a repository path with consecutive spaces would collapse inside the
+# quoted flag and rustc would look in a different directory. Consumers
+# append $(NV_RS_SYSROOT_FLAG) after filtering, unchanged. RUST_FLAGS_STATE
+# cannot hold it: the path contains RUST_CONFIG_KEY, which hashes that state,
+# so every input that moves the sysroot already changes the flags receipt.
+NV_RS_SYSROOT_FLAG := --sysroot='$(NV_RS_ARM_SYSROOT)'
 # Build in a private directory so stale archives cannot enter this sysroot.
 # Enough codegen units keep the weak C builtins in separable archive members
 # for prepare_kernel_archive.py. Never change rustup's installed libraries.
 NV_RS_ARM_SYSROOT_READY := $(NV_RS_ARM_SYSROOT)/.ready
-$(NV_RS_ARM_SYSROOT_READY): $(ROOT)/utils.mk $(ROOT)/rust-toolchain.toml $(ROOT)/Cargo.lock
+# Rule targets and prerequisites are make filenames (see ROOT_ESC in the
+# top-level Makefile): escape spaces so a spaced repository path stays whole.
+$(call nv_rs_make_escape,$(NV_RS_ARM_SYSROOT_READY)): $(call nv_rs_make_escape,$(ROOT))/utils.mk $(call nv_rs_make_escape,$(ROOT))/rust-toolchain.toml $(call nv_rs_make_escape,$(ROOT))/Cargo.lock
 	@set -eu; cd "$(ROOT)"; mkdir -p "$(RUST_KERNEL_RLIB_DIR)"; \
 	tmp=$$(mktemp -d "$(RUST_KERNEL_RLIB_DIR)/std.XXXXXXXX"); \
 	trap 'rm -rf "$$tmp"' EXIT; \
@@ -238,10 +277,12 @@ endif
 # EXTRA_PREREQS preserves the original first prerequisite used by rustc $<.
 # Changed receipts invalidate every Rust artifact using the selected configuration and compiler flags.
 ifeq ($(RUST_RECEIPT_DIR),$(ROOT)/target/build-product)
-$(ROOT)/kernel-open/nvidia/libnv_rs_abi.rlib \
-$(ROOT)/kernel-open/nvidia/libnv_rs_core.rlib \
-$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT) $(RUST_CALL_PADDING_RECEIPT) $(RUST_FLAGS_RECEIPT)
-$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.kernel.a \
-$(ROOT)/kernel-open/nvidia/nv-rust.o_binary: .EXTRA_PREREQS := $(RUST_BINUTILS_RECEIPT)
+# .EXTRA_PREREQS values are prerequisite words like any other: escape the
+# spaces in both the targets and the receipt paths below.
+$(call nv_rs_make_escape,$(ROOT))/kernel-open/nvidia/libnv_rs_abi.rlib \
+$(call nv_rs_make_escape,$(ROOT))/kernel-open/nvidia/libnv_rs_core.rlib \
+$(call nv_rs_make_escape,$(ROOT))/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(call nv_rs_make_escape,$(RUST_BUILD_PRODUCT_RECEIPT)) $(call nv_rs_make_escape,$(RUST_CALL_PADDING_RECEIPT)) $(call nv_rs_make_escape,$(RUST_FLAGS_RECEIPT))
+$(call nv_rs_make_escape,$(ROOT))/kernel-open/nvidia/libnv_rs_kernel.kernel.a \
+$(call nv_rs_make_escape,$(ROOT))/kernel-open/nvidia/nv-rust.o_binary: .EXTRA_PREREQS := $(call nv_rs_make_escape,$(RUST_BINUTILS_RECEIPT))
 endif
 .DEFAULT_GOAL := $(NV_RS_PRIOR_DEFAULT_GOAL)

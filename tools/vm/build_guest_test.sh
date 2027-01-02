@@ -100,7 +100,10 @@ export RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "${HOME
 # compiler and derived flags. The resolver is a single, independent target.
 # Export the kernel selector rather than passing a Make assignment, which
 # would strip leading whitespace. The resolver freezes both paths literally.
-KERNEL_OUTPUT="$KERNEL_BUILD" MAKEFLAGS= MFLAGS= MAKEOVERRIDES= make --no-print-directory -f "$ROOT/tools/vm/guest_rust.mk" flags
+# NV_RS_GUEST_ROOT carries the root explicitly: guest_rust.mk's MAKEFILE_LIST
+# fallback keeps a spaced -f path in one piece, but an exported MAKEFILES
+# would prepend its own entries there.
+KERNEL_OUTPUT="$KERNEL_BUILD" NV_RS_GUEST_ROOT="$ROOT" MAKEFLAGS= MFLAGS= MAKEOVERRIDES= make --no-print-directory -f "$ROOT/tools/vm/guest_rust.mk" flags
 # Preserve the already selected compiler; command substitution would strip
 # trailing newlines from an explicit executable name.
 RUSTFLAGS=$(cat "$OUT/rust-flags.txt")
@@ -268,5 +271,97 @@ copy_if_changed "$OUT/Makefile.tmp.$$" "$OUT/Makefile"
 rm -f "$OUT/Makefile.tmp.$$"
 # clang-built kernels need LLVM=1 for external modules (see utils.mk).
 if [ -z "${LLVM+x}" ] && grep -q '^CONFIG_CC_IS_CLANG=y$' "$KERNEL_BUILD/.config" 2>/dev/null; then export LLVM=1; fi
-make -C "$KERNEL_BUILD" -j"$KBUILD_JOBS" M="$OUT" modules
+
+# kbuild rejects an M= value containing whitespace (it counts words) and
+# '%' and ':' as well, so a checkout under a spaced directory cannot hand
+# its staged $OUT over directly. tools/kbuild_m.sh mirrors the kernel-open
+# tree itself, but this script copies its sources into $OUT, so only the
+# build directory must be space-free: stage the build into a private
+# directory under a validated temporary base (the same base rules
+# kbuild_m.sh applies -- resolved, space-free, no ':' or '%', owned and
+# not group/other-writable), build there, and copy the artifacts back.
+# The lock, the receipts and the hash temporaries are bookkeeping of the
+# real tree and stay beside the sources.
+VM_BUILD=$OUT
+vm_out_real=$(realpath "$OUT" 2>/dev/null) || vm_out_real=$OUT
+# Both forms decide, as kbuild_m.sh mirror does: kbuild counts words in the
+# M= string itself, and then re-derives the physical path with realpath --
+# a spaced $OUT fails the word count even when a target symlink would make
+# its resolution plain, and a plain $OUT whose resolution is spaced leaks
+# the spaces into the unquoted -C and the source prerequisites.
+vm_spaced=0
+case $OUT$vm_out_real in
+*[[:space:]]*|*:*|*%*) vm_spaced=1 ;;
+esac
+if [ "$vm_spaced" = 1 ]; then
+    vm_uid=$(id -u 2>/dev/null || echo 0)
+    vm_base=${TMPDIR:-/tmp}
+    # Created with an explicit 0700: a default mkdir under umask 0002 yields
+    # 0775, and the ancestor walk below would refuse a base this invocation
+    # just created. An existing directory keeps its mode.
+    mkdir -p -m 0700 -- "$vm_base" 2>/dev/null || vm_base=/tmp
+    vm_resolved=$(realpath "$vm_base" 2>/dev/null) || vm_resolved=$vm_base
+    case $vm_resolved in
+    *[[:space:]]*|*:*|*%*) vm_base=/tmp ;;
+    *) vm_base=$vm_resolved ;;
+    esac
+    # Keep this walk local because the guest builder also runs standalone
+    # in guest fixtures without tools/kbuild_m.sh.
+    # The same ancestor walk kbuild_m.sh's safe_tmp_base applies: in a
+    # group/other-writable directory without the sticky bit another local
+    # account can rename the staging directory after the check below passes
+    # and have kbuild read its planted rules as the builder (CWE-367), and
+    # an ancestor owned by anyone other than the builder or root has write
+    # access whatever its mode. An unsafe chain falls back to /tmp.
+    d=$vm_base
+    while :; do
+        if [ -n "$(find "$d" -maxdepth 0 \( -perm -g+w -o -perm -o+w \) ! -perm -1000 2>/dev/null)" ] \
+            || [ -z "$(find "$d" -maxdepth 0 \( -uid "$vm_uid" -o -uid 0 \) 2>/dev/null)" ]; then
+            vm_base=/tmp
+            break
+        fi
+        [ "$d" = / ] && break
+        d=${d%/*}
+        [ -n "$d" ] || d=/
+    done
+    vm_sum=$(printf '%s' "$vm_out_real" | cksum | tr -d ' ')
+    VM_BUILD="$vm_base/nvdriver-vm-module-$vm_uid-$vm_sum"
+    mkdir -m 0700 -- "$VM_BUILD" 2>/dev/null || :
+    if [ ! -d "$VM_BUILD" ] || [ -L "$VM_BUILD" ]; then
+        echo "error: could not create the staging directory $VM_BUILD under $vm_base" >&2
+        exit 1
+    fi
+    if [ -z "$(find "$VM_BUILD" -maxdepth 0 -uid "$vm_uid" ! -perm -g+w ! -perm -o+w 2>/dev/null)" ]; then
+        echo "error: $VM_BUILD is not owned by uid $vm_uid or is writable by group/other; remove it and retry" >&2
+        exit 1
+    fi
+    for entry in "$OUT"/* "$OUT"/.[!.]*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        name=${entry##*/}
+        # build-product is the receipt directory the flag generation wrote
+        # (RUST_RECEIPT_DIR in guest_rust.mk): bookkeeping of the real
+        # tree, not a build input -- and copy_if_changed's plain cp does
+        # not recurse, so staging it would stop the script under set -e
+        # before kbuild runs.
+        case $name in
+        .build.lock|.hash.*|*.receipt*|*.tmp.*|build-product) continue ;;
+        esac
+        # Any other directory is the same: an interrupted or failed
+        # in-place build can leave .tmp_versions behind, and a spaced
+        # checkout activates staging. The inputs are flat files; a
+        # directory is never one of them.
+        [ -d "$entry" ] && continue
+        copy_if_changed "$entry" "$VM_BUILD/$name"
+    done
+fi
+make -C "$KERNEL_BUILD" -j"$KBUILD_JOBS" M="$VM_BUILD" modules
+if [ "$VM_BUILD" != "$OUT" ]; then
+    # The consumers (build_initramfs.sh, run_guest.py, verify_rust_guest.py)
+    # read the module from the real tree beside the receipts.
+    for artifact in nv_rs_edu_test.ko Module.symvers modules.order; do
+        if [ -e "$VM_BUILD/$artifact" ]; then
+            copy_if_changed "$VM_BUILD/$artifact" "$OUT/$artifact"
+        fi
+    done
+fi
 KERNEL_OUTPUT="$KERNEL_BUILD" RUSTC="$RUSTC" python3 "$ROOT/tools/vm/verify_rust_guest.py" --build-flags="$RUSTFLAGS"

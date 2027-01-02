@@ -21,14 +21,18 @@ def _write_noop_tool(path):
 
 
 class GuestModuleBuildTests(unittest.TestCase):
-    def _setup_checkout(self, scratch, with_src=False):
-        checkout = scratch / "checkout"
+    def _setup_checkout(self, scratch, with_src=False, name="checkout"):
+        checkout = scratch / name
         script = checkout / "tools/vm/build_guest_test.sh"
         script.parent.mkdir(parents=True)
         shutil.copyfile(ROOT / "tools/vm/build_guest_test.sh", script)
         shutil.copyfile(ROOT / "tools/vm/guest_rust.mk", script.with_name("guest_rust.mk"))
         (checkout / "utils.mk").write_text(
             "nv_rs_shell_quote = '$(1)'\n"
+            # The production utils.mk escapes its rule targets the same
+            # way; the fixture needs it when the checkout itself is spaced.
+            "nv_rs_make_space := $(empty) $(empty)\n"
+            "nv_rs_make_escape = $(subst $(nv_rs_make_space),\\$(nv_rs_make_space),$(1))\n"
             "ifneq ($(NV_RS_ARCH):$(RUST_KERNEL_TARGET),x86_64:x86_64-unknown-none)\n"
             "$(error unsupported guest architecture)\n"
             "endif\n"
@@ -37,8 +41,8 @@ class GuestModuleBuildTests(unittest.TestCase):
             "$(error guest inherited a production override)\n"
             "endif\n"
             "NV_RS_ARM_SYSROOT_READY := $(OUT)/fixture.ready\n"
-            "$(NV_RS_ARM_SYSROOT_READY):\n"
-            "\t@printf ready > $@\n"
+            "$(call nv_rs_make_escape,$(NV_RS_ARM_SYSROOT_READY)):\n"
+            "\t@printf ready > \"$(NV_RS_ARM_SYSROOT_READY)\"\n"
             "RUST_KERNEL_FLAGS := --cfg=guest_fixture\n"
             "export RUSTC_BOOTSTRAP := 1\n",
             encoding="utf-8",
@@ -89,8 +93,215 @@ class GuestModuleBuildTests(unittest.TestCase):
         )
         return checkout, script, kernel, external_target
 
+    def test_spaced_checkout_builds_in_a_space_free_mirror(self):
+        # kbuild rejects an M= value with whitespace, so under a spaced
+        # checkout the script stages the build into a space-free directory
+        # and copies the artifacts back; the lock and the receipts stay in
+        # the real tree. The stub kernel build asserts the M= it receives
+        # is space-free and drops the artifacts a consumer reads back.
+        with tempfile.TemporaryDirectory(dir="/tmp") as work:
+            scratch = Path(work)
+            checkout, script, kernel, external_target = self._setup_checkout(
+                scratch, with_src=False, name="space repo"
+            )
+            out = external_target / "vm-module"
+            # The flag generation leaves its receipt directory in $OUT
+            # (RUST_RECEIPT_DIR); the staging copy must skip it -- the
+            # non-recursive cp would stop the script under set -e before
+            # kbuild runs.
+            (out / "build-product").mkdir(parents=True)
+            (out / "build-product" / "config.json").write_text("{}\n")
+            # And a stray directory an interrupted in-place build could
+            # leave: the staging copy skips directories in general, not
+            # only the named receipt one.
+            (out / ".tmp_versions").mkdir()
+            (out / ".tmp_versions" / "btest.symvers").write_text("x\n")
+            bin_dir = scratch / "bin"
+            bin_dir.mkdir()
+            for name in ("gcc", "ld", "objcopy", "python3"):
+                _write_noop_tool(bin_dir / name)
+            make = bin_dir / "make"
+            make.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = --no-print-directory ]; then\n'
+                f'  exec "{shutil.which("make")}" "$@"\n'
+                'fi\n'
+                '[ "$1" = -C ] && [ "$2" = "$EXPECTED_TREE" ] || '
+                '{ echo "unexpected kernel tree: $2" >&2; exit 98; }\n'
+                'm=\n'
+                'for a in "$@"; do case $a in M=*) m=${a#M=} ;; esac; done\n'
+                'printf "%s\\n" "$m" >> "$MAKE_LOG"\n'
+                'case $m in\n'
+                '*[[:space:]]*) { echo "spaced M=: $m" >&2; exit 99; } ;;\n'
+                'esac\n'
+                'printf "stub module\\n" > "$m/nv_rs_edu_test.ko"\n'
+                'printf "stub symvers\\n" > "$m/Module.symvers"\n',
+                encoding="utf-8",
+            )
+            make.chmod(0o755)
+            _write_noop_tool(bin_dir / "rustc")
+            make_log = scratch / "kbuild-m.txt"
+            make_log.write_text("")
+            env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel),
+                       NV_RS_KERNEL_SLS="0", VGX_BUILD="1", NV_RS_ARCH="arm64",
+                       MAKE_LOG=str(make_log),
+                       PATH=f"{bin_dir}:{os.environ['PATH']}")
+            for name in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC",
+                         "NV_RS_KBUILD_JOBS"):
+                env.pop(name, None)
+            env["KERNEL_OUTPUT"] = str(kernel)
+            result = subprocess.run(["sh", str(script)], check=False, env=env,
+                                    capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            m_paths = make_log.read_text().splitlines()
+            self.assertEqual(len(m_paths), 1, make_log.read_text())
+            mirror = Path(m_paths[0])
+            self.addCleanup(shutil.rmtree, mirror, ignore_errors=True)
+            self.assertNotIn(" ", str(mirror))
+            # The staged build saw the sources it compiles from ...
+            self.assertTrue((mirror / "Makefile").is_file())
+            self.assertTrue((mirror / "edu_adapter_test.c").is_file())
+            # ... and the artifacts landed back in the real tree beside the
+            # lock, which never left it.
+            self.assertEqual((out / "nv_rs_edu_test.ko").read_text(), "stub module\n")
+            self.assertEqual((out / "Module.symvers").read_text(), "stub symvers\n")
+            self.assertTrue((out / ".build.lock").is_file())
+
+    def test_staging_base_follows_the_kbuild_m_rules(self):
+        # The staging base follows the same rules tools/kbuild_m.sh applies:
+        # a missing base is created private (a plain mkdir failed outright
+        # when the base did not exist yet, and a default mkdir under umask
+        # 0002 would yield 0775 that the ancestor walk then refuses), an
+        # unsafe base (group/other-writable, non-sticky) falls back to /tmp,
+        # and a staging directory another account can write is refused before
+        # kbuild runs.
+        with tempfile.TemporaryDirectory(dir="/tmp") as work:
+            scratch = Path(work)
+            checkout, script, kernel, external_target = self._setup_checkout(
+                scratch, with_src=False, name="base repo"
+            )
+            bin_dir = scratch / "bin"
+            bin_dir.mkdir()
+            for name in ("gcc", "ld", "objcopy", "python3"):
+                _write_noop_tool(bin_dir / name)
+            make = bin_dir / "make"
+            make.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = --no-print-directory ]; then\n'
+                f'  exec "{shutil.which("make")}" "$@"\n'
+                'fi\n'
+                '[ "$1" = -C ] && [ "$2" = "$EXPECTED_TREE" ] || '
+                '{ echo "unexpected kernel tree: $2" >&2; exit 98; }\n'
+                'm=\n'
+                'for a in "$@"; do case $a in M=*) m=${a#M=} ;; esac; done\n'
+                'printf "%s\\n" "$m" >> "$MAKE_LOG"\n'
+                'printf "stub\\n" > "$m/nv_rs_edu_test.ko"\n',
+                encoding="utf-8",
+            )
+            make.chmod(0o755)
+            _write_noop_tool(bin_dir / "rustc")
+            make_log = scratch / "staging-m.txt"
+            make_log.write_text("")
+
+            # An exported MAKEFILES must not leak its entries into
+            # guest_rust.mk's ROOT: the script passes NV_RS_GUEST_ROOT
+            # explicitly. make skips a missing entry and leaves it out of
+            # MAKEFILE_LIST, so the direct runs below must not rely on
+            # MAKEFILES matching the start of that list.
+            shared = scratch / "shared.mk"
+            shared.write_text("")
+            preloads = f"{scratch / 'missing.mk'} {shared}"
+
+            def make_env(tmpdir):
+                env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel),
+                           NV_RS_KERNEL_SLS="0", VGX_BUILD="1", NV_RS_ARCH="arm64",
+                           MAKE_LOG=str(make_log), KERNEL_OUTPUT=str(kernel),
+                           PATH=f"{bin_dir}:{os.environ['PATH']}",
+                           TMPDIR=str(tmpdir), MAKEFILES=preloads)
+                for name in ("SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC",
+                             "NV_RS_KBUILD_JOBS"):
+                    env.pop(name, None)
+                return env
+
+            def run(tmpdir):
+                make_log.write_text("")
+                # A fixed umask: mkdir -p creates the missing PARENT levels
+                # with the umask mode, and under 0002 a 0775 intermediate
+                # is group-writable, which the ancestor walk (correctly,
+                # conservatively) refuses in favour of /tmp. 0022 keeps the
+                # fresh-base assertion about the base being USED.
+                result = subprocess.run(
+                    ["sh", "-c", 'umask 0022; exec sh "$1"', "sh", str(script)],
+                    check=False, env=make_env(tmpdir),
+                    capture_output=True, text=True,
+                    timeout=SUBPROCESS_TIMEOUT,
+                )
+                lines = make_log.read_text().splitlines()
+                return result, (Path(lines[-1]) if lines else None)
+
+            # A missing base -- including missing PARENT levels, which a
+            # plain mkdir without -p cannot create -- is created private
+            # and used.
+            fresh = scratch / "fresh" / "base-dir"
+            result, mirror = run(fresh)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.addCleanup(shutil.rmtree, mirror, ignore_errors=True)
+            self.assertTrue(str(mirror).startswith(str(fresh) + os.sep),
+                            f"staging escaped the fresh base: {mirror}")
+            self.assertEqual(oct(fresh.stat().st_mode & 0o777), "0o700")
+
+            # A group-writable, non-sticky base falls back to /tmp.
+            unsafe = scratch / "unsafe-base"
+            unsafe.mkdir()
+            unsafe.chmod(0o777)
+            result, mirror = run(unsafe)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.addCleanup(shutil.rmtree, mirror, ignore_errors=True)
+            self.assertFalse(str(mirror).startswith(str(unsafe) + os.sep),
+                             f"staging stayed in the unsafe base: {mirror}")
+
+            # A staging directory that is group/other-writable is refused.
+            mirror.chmod(0o777)
+            result, _ = run(unsafe)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not owned by uid", result.stderr)
+
+            # A bare relative -f (the documented style, from the checkout
+            # root) resolves through the fallback as well: the lock is held
+            # on fd 9 and MAKEFILES must not leak into ROOT.
+            result = subprocess.run(
+                ["sh", "-c",
+                 'exec 9>>"target/vm-module/.build.lock"; flock 9; '
+                 'exec make --no-print-directory -f tools/vm/guest_rust.mk flags'],
+                cwd=checkout, env=make_env(unsafe),
+                capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((external_target / "vm-module" / "rust-flags.txt").is_file())
+
+            # An absolute -f whose path contains consecutive spaces: the
+            # ROOT fallback must not pass MAKEFILE_LIST through make's list
+            # functions -- they collapse the double space and the include of
+            # utils.mk would fail.
+            dbl_scratch = scratch / "dbl"
+            dbl_scratch.mkdir()
+            dbl_checkout, _, _, dbl_target = self._setup_checkout(
+                dbl_scratch, with_src=False, name="base  repo"
+            )
+            (dbl_target / "vm-module").mkdir(parents=True)
+            result = subprocess.run(
+                ["sh", "-c",
+                 'exec 9>>"target/vm-module/.build.lock"; flock 9; '
+                 'exec make --no-print-directory -f "$1" flags', "sh",
+                 str(dbl_checkout / "tools/vm/guest_rust.mk")],
+                cwd=dbl_checkout, env=make_env(unsafe),
+                capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((dbl_target / "vm-module" / "rust-flags.txt").is_file())
+
     def test_external_target_uses_guest_kernel_header_probes(self):
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory(dir="/tmp") as work:
             scratch = Path(work)
             checkout, script, kernel, external_target = self._setup_checkout(scratch, with_src=False)
 
@@ -168,7 +379,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             self._check_staged_headers(external_target / "vm-module")
 
     def test_real_guest_flags_require_lock_and_keep_kernel_policy(self):
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory(dir="/tmp") as work:
             scratch = Path(work)
             checkout, script, _, external_target = self._setup_checkout(scratch)
             shutil.copyfile(ROOT / "utils.mk", checkout / "utils.mk")
@@ -255,7 +466,7 @@ class GuestModuleBuildTests(unittest.TestCase):
         self.assertEqual(missing, [])
 
     def test_kbuild_jobs_validation_and_forwarding(self):
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory(dir="/tmp") as work:
             scratch = Path(work)
             _, script, kernel, _ = self._setup_checkout(scratch, with_src=False)
             bin_dir = scratch / "bin"
@@ -294,7 +505,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             self.assertIn(f"-C {kernel} -j3 ", make_args_log.read_text(encoding="utf-8"))
 
     def test_incremental_receipts_skip_unchanged_and_invalidate_on_edits(self):
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory(dir="/tmp") as work:
             scratch = Path(work)
             checkout, script, kernel, external_target = self._setup_checkout(scratch, with_src=True)
             bin_dir = scratch / "bin"
@@ -473,7 +684,7 @@ class GuestModuleBuildTests(unittest.TestCase):
         # nv_rs_acpi_nvpcf_present() in the EDU build too, so the staging manifest must copy
         # acpi_power_adapter.{c,h} and Kbuild must link acpi_power_adapter.o (the adapter's
         # non-ACPI branch provides the stub that returns false).
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory(dir="/tmp") as work:
             scratch = Path(work)
             _, script, kernel, external_target = self._setup_checkout(scratch, with_src=False)
             bin_dir = scratch / "bin"

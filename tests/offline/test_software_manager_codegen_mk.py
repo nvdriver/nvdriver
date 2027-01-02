@@ -73,9 +73,20 @@ class TestSoftwareManagerCodegenMk(unittest.TestCase):
     def test_uses_toolchain_vars_and_quotes_rustc(self):
         text = MK.read_text()
         self.assertIn('"$(RUSTC)"', text)
-        self.assertIn("$(LD) -r", text)
-        self.assertIn("$(OBJCOPY) --remove-section", text)
-        self.assertIn("rm -f $(TASK_OUT)/libnv_rs_abi.rlib", text)
+        # LD/OBJCOPY dispatch like every other tool override: a command with
+        # arguments or an executable path with spaces, not the whole value
+        # quoted as one program name.
+        self.assertIn('$(call nv_rs_tool_dispatch,LD) && "$$@" -r', text)
+        self.assertIn(
+            '$(call nv_rs_tool_dispatch,OBJCOPY) && "$$@" --remove-section', text
+        )
+        self.assertIn('rm -f "$(TASK_OUT)/libnv_rs_abi.rlib"', text)
+        # A spaced checkout: the file's own include line, the sysroot-ready
+        # target and the recipe paths survive make's whitespace splitting.
+        self.assertIn("include $(ROOT_ESC)/utils.mk", text)
+        self.assertIn("all: $(call nv_rs_make_escape,$(NV_RS_ARM_SYSROOT_READY))", text)
+        self.assertIn('mkdir -p "$(TASK_OUT)"', text)
+        self.assertIn('cd "$(ROOT)"', text)
 
 
 if __name__ == "__main__":

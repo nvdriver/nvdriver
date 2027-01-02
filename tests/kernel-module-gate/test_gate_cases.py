@@ -406,7 +406,7 @@ class KernelModuleGate(unittest.TestCase):
             (repo / "tools").mkdir(parents=True)
             (repo / "kernel-open").mkdir()
             (repo / "src/nvidia").mkdir(parents=True)
-            for path in ("Makefile", "utils.mk", "version.mk", "tools/timer-timeout-build-product.py"):
+            for path in ("Makefile", "utils.mk", "version.mk", "tools/timer-timeout-build-product.py", "tools/kbuild_m.sh"):
                 shutil.copyfile(ROOT / path, repo / path)
 
             # Exercise the real modules recipe without compiling or loading a module.
