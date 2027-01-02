@@ -1177,6 +1177,7 @@ impl LiveIrqContext {
                 }
             }
         }
+        note_fecs_host_intr(pci, outcome.fecs_host_status, outcome.fecs_mailbox6);
         note_pgraph_unread(pci, outcome.pgraph_unread);
         if succeeded {
             let need_remask = {
@@ -1297,6 +1298,18 @@ fn note_pgraph_unread(pci: *mut c_void, register: u32) {
     if register != 0 {
         // SAFETY: the caller has just read this register with `pci`, a live handle.
         unsafe { nv_rs_bringup_note(pci, NOTE_PGRAPH_UNREAD, register) };
+    }
+}
+
+/// Notes a FECS host interrupt that the service cleared (`status` is its bits, `mailbox6` the
+/// ucode's error code). Shared by the IRQ thread and the probe paths, which clear it too.
+fn note_fecs_host_intr(pci: *mut c_void, status: u32, mailbox6: u32) {
+    if status != 0 {
+        // SAFETY: the caller's `pci` is a live handle (the IRQ context or the engine pins it).
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_FECS_HOST_INTR, status);
+            nv_rs_bringup_note(pci, NOTE_FECS_HOST_INTR, mailbox6);
+        }
     }
 }
 
@@ -2006,6 +2019,10 @@ const NOTE_MMU_FAULT_UNQUEUED: u32 = 0x4952_0007;
 /// A register could not be read during a graphics exception, so an error in it was not reported. The
 /// value is the first such register.
 const NOTE_PGRAPH_UNREAD: u32 = 0x4952_0008;
+/// FECS raised a host interrupt (`PGRAPH_INTR_FECS_ERROR`) and the service cleared it. Two notes: the
+/// `FECS_HOST_INT_STATUS` bits (`0x409c18`) and the ucode's error code in `FECS_CTXSW_MAILBOX(6)`
+/// (`0x409818`).
+const NOTE_FECS_HOST_INTR: u32 = 0x4952_0009;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 /// Internal VRAM window: size in KiB (`..._0001`) and bytes consumed so far in KiB (`..._0002`).
@@ -4104,6 +4121,7 @@ impl LiveEngine {
         {
             let _ = self.write32(PFB_NISO_INTR_EN_CLEAR, GV100_HUB_NON_REPLAYABLE_INTR_MASK);
         }
+        note_fecs_host_intr(self.pci, outcome.fecs_host_status, outcome.fecs_mailbox6);
         (servicer, drained)
     }
 
@@ -47420,6 +47438,57 @@ mod tests {
         let (_, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
         assert!(!drained && outcome.pgraph_unread != 0);
         assert!(!left_to_interrupt(&outcome));
+    }
+
+    /// A FECS host interrupt that the probe (IRQ setup or refresh) clears is noted like one the IRQ
+    /// thread clears: its status and mailbox 6 (`note_fecs_host_intr`, e62419e99). Once cleared,
+    /// the IRQ thread can no longer read them.
+    #[test]
+    fn probe_pgraph_only_servicer_notes_the_fecs_host_interrupt_it_clears() {
+        const FECS: u32 = 1 << 18;
+        const MAILBOX6: u32 = 0x2c;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x1040;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        eng.irq_ctx_slot = 0;
+        mock.with(|m| {
+            m.plain_regs.extend([
+                (0x0, 0x1340_00a1),
+                (0x40_0100, 0),
+                (0x40_0500, 0),
+                (0x40_9c18, 0),
+                (0x40_9818, MAILBOX6),
+                (u64::from(PMC_INTR_0), 0),
+                (u64::from(PMC_INTR_EN_0), 0),
+            ]);
+            // PGRAPH_INTR: the FECS error once, then 0; the host status once, then 0.
+            m.read_seq.insert(0x40_0100, [0x0008_0000].into());
+            m.read_seq.insert(0x40_9c18, [FECS].into());
+            m.reg_writes.clear();
+        });
+        take_test_notes();
+        let mut outcome = ServiceOutcome::default();
+        let (_, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
+        let notes = take_test_notes();
+        assert!(drained, "{outcome:x?}");
+        assert_eq!((outcome.fecs_host_status, outcome.fecs_mailbox6), (FECS, MAILBOX6));
+        assert!(mock.with(|m| m.reg_writes.contains(&(0x40_9c20, FECS))));
+        let fecs: Vec<_> = notes.iter().filter(|n| n.0 == NOTE_FECS_HOST_INTR).collect();
+        assert_eq!(
+            fecs,
+            [&(NOTE_FECS_HOST_INTR, FECS), &(NOTE_FECS_HOST_INTR, MAILBOX6)],
+            "{notes:x?}"
+        );
+
+        // Nothing pending: no note.
+        mock.with(|m| m.reg_writes.clear());
+        let mut outcome = ServiceOutcome::default();
+        let (_, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
+        assert!(drained);
+        assert!(!take_test_notes().iter().any(|n| n.0 == NOTE_FECS_HOST_INTR));
     }
 
     #[test]

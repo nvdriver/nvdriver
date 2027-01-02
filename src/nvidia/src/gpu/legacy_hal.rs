@@ -4465,16 +4465,24 @@ mod tests {
         }
         // adapter_start.rs is not built for host tests: check that the start uses the result.
         let code = strip_rust_comments(include_str!("../../kernel/adapter_start.rs"));
+        // The check is `fecs_stopped_note`, shared with the GP104 check after the PMU session.
+        let note = &code[code.find("fn fecs_stopped_note(").unwrap()..];
+        let note = &note[..note.find("\n}\n").unwrap()];
+        assert!(note.contains("pre_gsp_boot::fecs_is_stopped(cpuctl)"));
         let start = &code[code.find("fn boot_maxwell_pascal_pre_gsp_inner(").unwrap()..];
-        let check = start
-            .find("pre_gsp_boot::fecs_is_stopped(")
+        // The check before activation: one line for each GPU, GP100 has its own
+        // (`no_compute_log`). Only this branch counts, not the GP104 check after the session.
+        let branch = &start[start
+            .find("if runtime && profile.id.no_compute_log().is_none()")
+            .expect("the start has no FECS check before activation")..];
+        let branch = &branch[..branch.find("\n    }\n").unwrap()];
+        let check = branch
+            .find("fecs_stopped_note(cpuctl, acr)")
             .expect("the start does not check FECS");
-        let log = start
+        let log = branch
             .find("nv_rs_legacy_no_compute_log(")
             .expect("the start does not log that CUDA does not run");
         assert!(check < log);
-        // One line for each GPU: GP100 has its own (`no_compute_log`).
-        assert!(start[..check].contains("if runtime && profile.id.no_compute_log().is_none()"));
     }
 
     fn strip_rust_comments(src: &str) -> std::string::String {
