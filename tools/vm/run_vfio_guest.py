@@ -593,7 +593,31 @@ def bindable_members(bdf: str, members: Sequence[str]) -> List[str]:
     return [m for m in members if pci_slot_prefix(m) == slot]
 
 
-def validate_iommu_group(bdf: str, members: Sequence[str], *, sys_root: Path = Path("/sys")) -> List[str]:
+def released_group_member(bdf: str, *, sys_root: Path = Path("/sys")) -> bool:
+    """Whether another member of the GPU's IOMMU group is out of the host's hands, by the kernel's own rule for a
+    viable VFIO group: no driver, `vfio-pci`, `pci-stub`, or a PCI bridge on `pcieport`. False when unreadable.
+    `nvidia_rs_vfio_pci` does not count: its probe binds only SR-IOV VFs in their own IOMMU group (-EBUSY
+    otherwise), so a device on it is never a neighbour in a shared group."""
+    device = sys_root / "bus/pci/devices" / bdf
+    if not device.exists():
+        return False
+    try:
+        driver = os.path.basename(os.readlink(device / "driver"))
+    except FileNotFoundError:
+        # No `driver` symlink means unbound, which the kernel's rule counts as released -- but only while the
+        # device itself is still there. If it vanished between the existence check above and this readlink, the
+        # same FileNotFoundError arrives and must fail closed: a gone device is not a released one.
+        return device.exists()
+    except OSError:
+        return False
+    if driver == "pcieport":
+        return (pci_class(bdf, sys_root=sys_root) or 0) >> 8 == PCI_CLASS_BRIDGE_PCI_TO_PCI
+    return driver in ("pci-stub", DEFAULT_VFIO_DRIVER)
+
+
+def validate_iommu_group(
+    bdf: str, members: Sequence[str], *, sys_root: Path = Path("/sys"), shared_group: bool = False
+) -> List[str]:
     """Validates an IOMMU group for VFIO passthrough.
 
     Accepts a single-device group (`[bdf]`), a consumer multifunction GPU group where
@@ -605,6 +629,9 @@ def validate_iommu_group(bdf: str, members: Sequence[str], *, sys_root: Path = P
     chipset commonly places in the same IOMMU group as the GPU behind it. Rejects any
     group containing a device on an unrelated slot that is not that specific, safely-owned
     bridge.
+
+    `shared_group` (`--shared-group`) also accepts foreign members that `released_group_member()` finds released.
+    The caller must have released them: this tool never unbinds a device it does not pass through.
     """
     ordered = sorted(set(members))
     if bdf not in ordered:
@@ -619,12 +646,22 @@ def validate_iommu_group(bdf: str, members: Sequence[str], *, sys_root: Path = P
             and (pci_class(m, sys_root=sys_root) or 0) >> 8 == PCI_CLASS_BRIDGE_PCI_TO_PCI
             and bridge_driver_ok(m, sys_root=sys_root)
         )
+        and not (shared_group and released_group_member(m, sys_root=sys_root))
     ]
     if bad_foreign:
         raise RuntimeError(
             f"{bdf} IOMMU group is not isolated (unrelated devices: {bad_foreign}, all: {ordered})"
         )
     return ordered
+
+
+def iommu_group_members(bdf: str, *, sys_root: Path = Path("/sys")) -> List[str]:
+    """Every member of `bdf`'s IOMMU group, by sysfs, sorted. RuntimeError when the device has no
+    IOMMU group at all (the IOMMU is off, or the device is gone), so callers fail closed."""
+    iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
+    if not iommu_dir.exists():
+        raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
+    return sorted(p.name for p in iommu_dir.iterdir())
 
 
 def char_device(path: str | Path) -> Optional[int]:
@@ -953,6 +990,7 @@ def validate_vfio_targets(
     force_unbind: bool = False,
     sys_root: Path = Path("/sys"),
     audio_bdfs: dict[str, str] | None = None,
+    shared_group: bool = False,
     vfio_driver: str = DEFAULT_VFIO_DRIVER,
 ) -> list[list[str]]:
     """Validate every requested GPU and its IOMMU group before mutating any driver binding.
@@ -968,10 +1006,8 @@ def validate_vfio_targets(
         # Hard safety guard: verify target is an NVIDIA GPU before inspecting or touching sysfs.
         validate_nvidia_gpu_device(bdf, sys_root=sys_root)
 
-        iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
-        if not iommu_dir.exists():
-            raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
-        members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()], sys_root=sys_root)
+        members = validate_iommu_group(
+        bdf, iommu_group_members(bdf, sys_root=sys_root), sys_root=sys_root, shared_group=shared_group)
 
         # Only the GPU's own same-slot functions get bound to vfio-pci. An upstream PCI
         # bridge validate_iommu_group accepted into the group (e.g. a shared root port) stays
@@ -1054,12 +1090,18 @@ def ensure_all_vfio_bound(
     expect_plans: Optional[List[List[str]]] = None,
     taint_file: Optional[Path] = None,
     audio_bdfs: dict[str, str] | None = None,
+    shared_group: bool = False,
+    expect_lock_set: Optional[Iterable[str]] = None,
     vfio_driver: str = DEFAULT_VFIO_DRIVER,
 ) -> None:
     """Bind every validated same-slot member to `vfio_driver` so VFIO group ownership succeeds.
 
     The plans are rebuilt here, under the caller's locks; if they differ from `expect_plans` (the
-    ones the lock set was derived from) nothing is touched. `flag` is read before every device: a
+    ones the lock set was derived from) nothing is touched. With `expect_lock_set` (the
+    `--shared-group` lock set) the full IOMMU group membership is rebuilt too and compared against
+    it: a released foreign device that joined the group after the locks were taken is not in the
+    set, and binding on from here would leave it outside the locks that serialize the group.
+    `flag` is read before every device: a
     signal before PCI writes stops the switch at the next check, including after module loading.
     Once PCI writes start, the current device is finished before the next device's signal check. A device
     still bound to stock `nvidia` is rechecked for active clients immediately before its unbind, which
@@ -1072,12 +1114,22 @@ def ensure_all_vfio_bound(
     vfio_driver = validate_vfio_driver(vfio_driver)
     q_driver = shlex.quote(vfio_driver)
     plans = validate_vfio_targets(
-        bdfs, force_unbind=force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs, vfio_driver=vfio_driver
+        bdfs, force_unbind=force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs, vfio_driver=vfio_driver,
+        shared_group=shared_group
     )
     separate_audio = {aud for bdf, aud in (audio_bdfs or {}).items()
                       if not (sys_root / "bus/pci/devices" / bdf / "iommu_group/devices" / aud).exists()}
     if expect_plans is not None and plans != expect_plans:
         raise RuntimeError("the binding plan changed after the PCI locks were taken; nothing was unbound")
+    if expect_lock_set is not None:
+        # Revalidate the full group membership under the locks, not only the bindable plans: the
+        # plans cover the same-slot members, so a foreign device that joined the group after the
+        # locks were taken leaves them unchanged while sitting outside the acquired lock set. The
+        # lock set is rebuilt with the same shared_group_lock_set() the caller computed the original
+        # one from -- one construction of the union in one place (AGENTS.md section 4).
+        if shared_group_lock_set(bdfs, (dev for plan in plans for dev in plan), sys_root=sys_root) != sorted(set(expect_lock_set)):
+            raise RuntimeError(
+                "the IOMMU group membership changed after the PCI locks were taken; nothing was unbound")
     if not (sys_root / "bus/pci/drivers" / vfio_driver).exists() and any(
             bound_driver(d, sys_root=sys_root) != vfio_driver for plan in plans for d in plan):
         if taint_file is not None:  # validation ran since the caller's check: no module load after an oops
@@ -1360,6 +1412,19 @@ def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
 # the state comes from decide_state(): "not confirmed gone" (errored, with the PID, whatever else happened) beats a signal
 # (interrupted) beats an exception (refused before the guest started, else errored) beats timed_out;
 # a run that ended before the guest boot marker is errored; only then passed/failed.
+def shared_group_lock_set(bdfs: Sequence[str], planned: Iterable[str], *, sys_root: Path = Path("/sys")) -> List[str]:
+    """The lock set for a `--shared-group` run: every member of every requested BDF's IOMMU group joins
+    `planned`, not only the functions being bound. Two concurrent runs targeting different members of one
+    group (e.g. two P100s behind a shared PLX switch) would otherwise take disjoint locks and race on
+    group-wide VFIO ownership; with this set they take the same locks, and the second run is refused while
+    the first holds them. Group membership is revalidated under those locks by `ensure_all_vfio_bound()`,
+    which rebuilds the plans (and re-runs `validate_iommu_group()`, released-member checks included)."""
+    locked = set(planned) | set(bdfs)
+    for bdf in bdfs:
+        locked.update(iommu_group_members(bdf, sys_root=sys_root))
+    return sorted(locked)
+
+
 def lock_all(bdfs: Iterable[str], sys_root: Path = Path("/sys")) -> List[int]:
     """Lock every device in sorted, deduplicated order; on a failure close what was taken and raise."""
     fds: List[int] = []
@@ -2753,12 +2818,13 @@ def build_acpi_rom_ssdt_aml(acpi_path: str, *, fw_cfg_name: str = ACPI_ROM_FW_CF
     return bytes(hdr) + aml_body
 
 
-def companion_bdfs_for(bdf: str, sys_root: Path = Path("/sys")) -> List[str]:
+def companion_bdfs_for(bdf: str, sys_root: Path = Path("/sys"), *, shared_group: bool = False) -> List[str]:
     """Return non-GPU sibling functions in the same IOMMU group/slot (e.g. .1 HDA audio)."""
     iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
     if not iommu_dir.is_dir():
         return []
-    members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()], sys_root=sys_root)
+    members = validate_iommu_group(
+        bdf, [p.name for p in iommu_dir.iterdir()], sys_root=sys_root, shared_group=shared_group)
     return [m for m in bindable_members(bdf, members) if m != bdf]
 
 
@@ -3805,6 +3871,37 @@ def run_self_check() -> int:
             "missing kmod resolution",
         )
 
+    # 4b. --shared-group: other members of the group pass only once the host has let go of them.
+    with tempfile.TemporaryDirectory() as td:
+        sg = Path(td)
+        (sg / "drivers").mkdir()
+        group = ["0000:09:08.0", "0000:09:09.0", "0000:0a:00.0", "0000:0b:00.0", "0000:08:00.1"]
+        for dev, cls in zip(group, ("0x060400", "0x060400", "0x030200", "0x030200", "0x088000")):
+            (sg / "bus/pci/devices" / dev).mkdir(parents=True)
+            (sg / "bus/pci/devices" / dev / "class").write_text(cls + "\n")
+
+        def _drive(dev: str, driver: str) -> None:
+            link = sg / "bus/pci/devices" / dev / "driver"
+            link.unlink(missing_ok=True)
+            if driver:
+                link.symlink_to(sg / "drivers" / driver)
+
+        def _accepts(shared: bool) -> bool:
+            try:
+                return validate_iommu_group("0000:0a:00.0", group, sys_root=sg, shared_group=shared) == sorted(group)
+            except RuntimeError:
+                return False
+
+        for dev in group[:2]:
+            _drive(dev, "pcieport")
+        for driver, want in (("vfio-pci", True), ("pci-stub", True), ("nvidia_rs_vfio_pci", False), ("", True), ("nvidia", False), ("pcieport", False)):
+            _drive("0000:0b:00.0", driver)
+            _check(_accepts(True) is want, f"--shared-group with a neighbour on {driver or 'no driver'}: {want}")
+            _check(not _accepts(False), "without --shared-group a neighbour GPU is always refused")
+        _drive("0000:0b:00.0", "vfio-pci")
+        _drive("0000:08:00.1", "plx_dma")
+        _check(not _accepts(True), "--shared-group refuses a neighbour that a host driver still uses")
+
     # 5. Active /dev/nvidia* holder scan: detects holders, tolerates vanishing pids, fails closed on errors.
     with tempfile.TemporaryDirectory() as td:
         proc = Path(td)
@@ -4047,6 +4144,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         help="serve a dumped VBIOS as ACPI _ROM on the GPU's own guest node instead of exporting it to SeaBIOS: "
         "the image goes in as -fw_cfg data and a generated SSDT attaches _ROM (implies rombar=0, never romfile=)",
     )
+    ap.add_argument("--shared-group", action="store_true",
+                    help="accept a GPU whose IOMMU group has other devices, when each has no driver, vfio-pci, "
+                    "pci-stub, or is a bridge on pcieport (a GPU behind a PCIe switch). Release them first; this "
+                    "tool does not. Not supported with --vfio-driver nvidia_rs_vfio_pci, which binds only VFs in "
+                    "their own IOMMU group")
     ap.add_argument("--pass-audio", action="store_true", help="Also pass through each GPU's validated NVIDIA HD Audio (.1) PCI sibling as multifunction")
     ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
     ap.add_argument(
@@ -4100,6 +4202,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         ap.error(str(exc))
     try:
         args.vfio_driver = validate_vfio_driver(args.vfio_driver)
+        if args.shared_group and args.vfio_driver == "nvidia_rs_vfio_pci":
+            raise ValueError("--shared-group is not supported with --vfio-driver nvidia_rs_vfio_pci: that driver binds "
+                             "only SR-IOV VFs in their own IOMMU group and refuses a shared one (-EBUSY)")
         if args.machine_uuid is not None:
             args.machine_uuid = validate_machine_uuid(args.machine_uuid)
     except ValueError as exc:
@@ -4281,9 +4386,16 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     else:
         plans = validate_vfio_targets(
             bdfs, force_unbind=args.force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs or None,
-            vfio_driver=args.vfio_driver,
+            vfio_driver=args.vfio_driver, shared_group=args.shared_group
         )
-    lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
+    planned = {d for plan in plans for d in plan} | set(bdfs)
+    if args.shared_group:
+        # Serialize on the whole IOMMU group, not just the requested functions: two concurrent --shared-group
+        # runs on different members of one group would take disjoint locks and race on group-wide VFIO
+        # ownership. Membership is revalidated under these locks by ensure_all_vfio_bound().
+        lock_set = shared_group_lock_set(bdfs, planned, sys_root=sys_root)
+    else:
+        lock_set = sorted(planned)
     companions: Dict[str, List[str]] = {}
     if args.with_companions:
         companions = {bdf: [m for m in plan if m != bdf] for bdf, plan in zip(bdfs, plans, strict=True)}
@@ -4418,7 +4530,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         if not args.mediated_vf:
             ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, flag=flag,
                                   record=phase["bindings"], expect_plans=plans, taint_file=taint_file,
-                                  audio_bdfs=audio_bdfs or None, vfio_driver=args.vfio_driver)
+                                  audio_bdfs=audio_bdfs or None, vfio_driver=args.vfio_driver,
+                                  shared_group=args.shared_group,
+                                  expect_lock_set=lock_set if args.shared_group else None)
         else:
             validate_mediated_vf(bdfs[0], sys_root=sys_root)
             check_vfio_reset_methods(bdfs, sys_root=sys_root)

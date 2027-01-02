@@ -535,6 +535,160 @@ class IommuGroupValidationTests(unittest.TestCase):
                 )
 
 
+class SharedGroupValidationTests(unittest.TestCase):
+    """`--shared-group`: a GPU behind a PCIe switch (the four P100s of a Dell C4130 share one
+    IOMMU group with their switch) may be tested together, but only once the host has let go
+    of every other member of the group: no driver, a VFIO PCI driver from `ALLOWED_VFIO_DRIVERS`,
+    `pci-stub`, or a PCI bridge on `pcieport`. A member a host driver still uses keeps the group
+    refused, and without `shared_group` a foreign member is refused as before."""
+
+    GPU = "0000:0a:00.0"
+    # the switch's downstream ports, another P100, and an unrelated non-bridge device
+    GROUP = ["0000:09:08.0", "0000:09:09.0", GPU, "0000:0b:00.0", "0000:08:00.1"]
+    CLASSES = {"0000:09:08.0": "0x060400", "0000:09:09.0": "0x060400", GPU: "0x030200",
+               "0000:0b:00.0": "0x030200", "0000:08:00.1": "0x088000"}
+
+    def _stage(self, sys_root: Path, drivers: dict[str, str]) -> None:
+        (sys_root / "drivers").mkdir(parents=True, exist_ok=True)
+        for bdf, cls in self.CLASSES.items():
+            d = sys_root / "bus/pci/devices" / bdf
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "class").write_text(cls + "\n")
+            link = d / "driver"
+            link.unlink(missing_ok=True)
+            if drivers.get(bdf):
+                link.symlink_to(sys_root / "drivers" / drivers[bdf])
+
+    def _switch_ports_on_pcieport(self, sys_root: Path) -> None:
+        for bdf in ("0000:09:08.0", "0000:09:09.0"):
+            link = sys_root / "bus/pci/devices" / bdf / "driver"
+            link.unlink(missing_ok=True)
+            link.symlink_to(sys_root / "drivers/pcieport")
+
+    def _accepts(self, sys_root: Path, shared: bool) -> list[str]:
+        return vfio.validate_iommu_group(self.GPU, self.GROUP, sys_root=sys_root, shared_group=shared)
+
+    def test_released_neighbours_are_accepted_only_with_shared_group(self) -> None:
+        # the switch ports stay on pcieport (bridges: released); the other P100 cycles
+        # through every state the kernel's own VFIO-group rule accepts, then refuses.
+        for driver, want in (("vfio-pci", True), ("pci-stub", True), ("nvidia_rs_vfio_pci", False), ("", True),
+                             ("nvidia", False), ("plx_dma", False)):
+            with self.subTest(driver=driver or "unbound"), tempfile.TemporaryDirectory() as td:
+                sys_root = Path(td)
+                self._stage(sys_root, {"0000:0b:00.0": driver})
+                self._switch_ports_on_pcieport(sys_root)
+                if want:
+                    self.assertEqual(self._accepts(sys_root, True), sorted(self.GROUP))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        self._accepts(sys_root, True)
+                # without --shared-group a foreign member is refused whatever its driver
+                with self.assertRaises(RuntimeError):
+                    self._accepts(sys_root, False)
+
+    def test_shared_group_refuses_a_non_bridge_on_pcieport(self) -> None:
+        # pcieport counts as released only for a PCI bridge (class 0x0604); a 3D
+        # controller left on pcieport is still a member the host has not let go of.
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage(sys_root, {"0000:0b:00.0": ""})
+            self._switch_ports_on_pcieport(sys_root)
+            link = sys_root / "bus/pci/devices" / "0000:08:00.1" / "driver"
+            link.symlink_to(sys_root / "drivers/pcieport")
+            with self.assertRaises(RuntimeError):
+                self._accepts(sys_root, True)
+
+    def test_shared_group_refuses_a_member_missing_from_sysfs(self) -> None:
+        # a group member the tool cannot see at all fails closed, never passes as released
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage(sys_root, {})
+            shutil.rmtree(sys_root / "bus/pci/devices" / "0000:08:00.1")
+            self._switch_ports_on_pcieport(sys_root)
+            with self.assertRaises(RuntimeError):
+                self._accepts(sys_root, True)
+
+    def test_released_group_member_reads_the_kernel_rule_directly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage(sys_root, {"0000:0b:00.0": "vfio-pci", "0000:08:00.1": "nvidia"})
+            self._switch_ports_on_pcieport(sys_root)
+            self.assertTrue(vfio.released_group_member("0000:0b:00.0", sys_root=sys_root))
+            self.assertTrue(vfio.released_group_member("0000:09:08.0", sys_root=sys_root))
+            self.assertFalse(vfio.released_group_member("0000:08:00.1", sys_root=sys_root))
+            # a device the tool cannot see at all is never released
+            self.assertFalse(vfio.released_group_member("0000:ff:00.0", sys_root=sys_root))
+            # a neighbour on nvidia_rs_vfio_pci is not released: that driver binds only VFs in
+            # their own IOMMU group, so it never legitimately sits in a shared one
+            nrs_dir = sys_root / "drivers" / "nvidia_rs_vfio_pci"
+            nrs_dir.mkdir()
+            link = sys_root / "bus/pci/devices" / "0000:0b:00.0" / "driver"
+            link.unlink()
+            link.symlink_to(nrs_dir)
+            self.assertFalse(vfio.released_group_member("0000:0b:00.0", sys_root=sys_root))
+
+    def test_released_group_member_fails_closed_when_the_device_vanishes_mid_check(self) -> None:
+        # TOCTOU: the device directory disappears between the existence check at the top of
+        # released_group_member() and the readlink() of its driver symlink. The readlink then
+        # raises the same FileNotFoundError an unbound device produces, and must NOT pass the
+        # member off as released: a device that is gone is not one the host has let go of.
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage(sys_root, {"0000:0b:00.0": "vfio-pci"})
+            victim = sys_root / "bus/pci/devices" / "0000:0b:00.0"
+
+            def vanish_then_raise(path, *args, **kwargs):
+                shutil.rmtree(victim)  # the device departs after the exists() check, before the read
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+
+            with mock.patch.object(vfio.os, "readlink", vanish_then_raise):
+                self.assertFalse(vfio.released_group_member("0000:0b:00.0", sys_root=sys_root))
+
+
+class SharedGroupLockSetTests(unittest.TestCase):
+    """The `--shared-group` lock set covers the whole IOMMU group, not just the requested
+    functions: two concurrent runs targeting different members of one group (e.g. two P100s
+    behind a shared PLX switch) must acquire the same locks, or they race on group-wide VFIO
+    ownership with disjoint lock sets."""
+
+    # one IOMMU group: the switch's downstream ports, two P100s and their .1 HDA functions
+    GROUP = ["0000:09:08.0", "0000:0a:00.0", "0000:0a:00.1", "0000:0b:00.0", "0000:0b:00.1"]
+
+    def _stage(self, sys_root: Path, groups: dict[str, list[str]]) -> None:
+        for members in groups.values():
+            for m in members:
+                (sys_root / "bus/pci/devices" / m).mkdir(parents=True, exist_ok=True)
+        for gid, members in groups.items():
+            gdir = sys_root / "iommu_groups" / gid / "devices"
+            gdir.mkdir(parents=True)
+            for m in members:
+                (gdir / m).symlink_to(sys_root / "bus/pci/devices" / m, target_is_directory=True)
+                (sys_root / "bus/pci/devices" / m / "iommu_group").symlink_to(
+                    sys_root / "iommu_groups" / gid, target_is_directory=True)
+
+    def test_two_targets_in_one_group_take_identical_locks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage(sys_root, {"7": self.GROUP})
+            # Run A targets the first P100, run B the second: their binding plans differ, but
+            # the lock sets must be the same group-wide set, so the two runs serialize on it.
+            lock_a = vfio.shared_group_lock_set(
+                ["0000:0a:00.0"], ["0000:0a:00.0", "0000:0a:00.1"], sys_root=sys_root)
+            lock_b = vfio.shared_group_lock_set(
+                ["0000:0b:00.0"], ["0000:0b:00.0", "0000:0b:00.1"], sys_root=sys_root)
+            self.assertEqual(lock_a, sorted(self.GROUP))
+            self.assertEqual(lock_a, lock_b)
+
+    def test_target_without_an_iommu_group_fails_closed(self) -> None:
+        # a target the tool cannot map to a group is refused before any lock is taken
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage(sys_root, {"7": self.GROUP})
+            (sys_root / "bus/pci/devices" / "0000:ff:00.0").mkdir(parents=True)  # no iommu_group link
+            with self.assertRaises(RuntimeError):
+                vfio.shared_group_lock_set(["0000:ff:00.0"], [], sys_root=sys_root)
+
+
 class GuestCpuTests(unittest.TestCase):
     """The guest must clamp its physical address width to the host IOMMU aperture.
 
@@ -2657,6 +2811,102 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
             cmd = vfio.build_qemu_cmd([gpu], ram_mb=4096, hole64_gb=64, root=Path("/repo"), extra_args=[],
                                       vmlinuz=Path("/k"), initramfs=Path("/i"), companions={gpu: [m for m in plans[0] if m != gpu]})
             self.assertEqual(sum(f"host={aud}" in x for x in cmd), 1)  # and attached once
+
+    def test_a_foreign_device_joining_the_group_after_the_locks_is_refused(self) -> None:
+        # TOCTOU on the --shared-group lock set: a released foreign device joins the IOMMU group
+        # between shared_group_lock_set() and ensure_all_vfio_bound(). The bindable plans cover only
+        # the same-slot members, so they are unchanged and the expect_plans check alone would pass,
+        # leaving the new member outside the locks. The full-membership revalidation must refuse.
+        gpu, foreign = "0000:2b:00.0", "0000:2c:00.0"
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(sysfs, gpu, "0x10de", "0x030000", iommu_members=[gpu])
+            (sysfs / "bus/pci/drivers/vfio-pci").mkdir(parents=True)
+            (sysfs / "bus/pci/drivers/vfio-pci/bind").write_text("")
+            plans = vfio.validate_vfio_targets([gpu], sys_root=sysfs, shared_group=True)
+            lock_set = vfio.shared_group_lock_set([gpu], [d for p in plans for d in p], sys_root=sysfs)
+            self.assertEqual(lock_set, [gpu])
+            # A released foreign device (no driver) joins the group after the locks were taken.
+            self._mkdev(sysfs, foreign, "0x144d", "0x010802", iommu_members=[gpu, foreign])
+            (sysfs / "bus/pci/devices" / gpu / "iommu_group/devices" / foreign).mkdir()
+            # The plans are unchanged - shared_group accepts a released member - so expect_plans
+            # alone cannot see the new one.
+            self.assertEqual(vfio.validate_vfio_targets([gpu], sys_root=sysfs, shared_group=True), plans)
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "membership changed"):
+                    vfio.ensure_all_vfio_bound(
+                        [gpu], sys_root=sysfs, shared_group=True,
+                        expect_plans=plans, expect_lock_set=lock_set
+                    )
+            # Nothing was touched: not one bind, unbind or modprobe.
+            mock_sh.assert_not_called()
+            # With the locks taken after the foreign device joined, the same membership passes and
+            # the GPU is bound.
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                vfio.ensure_all_vfio_bound(
+                    [gpu], sys_root=sysfs, shared_group=True, expect_plans=plans,
+                    expect_lock_set=[gpu, foreign]
+                )
+            binds = [c.args[0] for c in mock_sh.call_args_list if c.args[0].endswith("/vfio-pci/bind")]
+            self.assertEqual([b.split()[1] for b in binds], [gpu])
+
+    def test_two_requested_gpus_with_a_group_membership_change_between_lock_and_revalidation(self) -> None:
+        # The reviewer's scenario with two requested GPUs in separately grouped IOMMU groups: a
+        # foreign device joins the first GPU's group after the initial lock-set computation and
+        # before the under-lock revalidation. The second GPU's group is unchanged, so its lock-set
+        # half matches; the first GPU's now carries the foreign member. The revalidation - rebuilt
+        # with the same shared_group_lock_set() the lock set came from - must refuse.
+        gpu1, gpu2, foreign = "0000:2b:00.0", "0000:2c:00.0", "0000:2d:00.0"
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(sysfs, gpu1, "0x10de", "0x030000", iommu_members=[gpu1])
+            self._mkdev(sysfs, gpu2, "0x10de", "0x030000", iommu_members=[gpu2])
+            (sysfs / "bus/pci/drivers/vfio-pci").mkdir(parents=True)
+            (sysfs / "bus/pci/drivers/vfio-pci/bind").write_text("")
+            plans = vfio.validate_vfio_targets([gpu1, gpu2], sys_root=sysfs, shared_group=True)
+            lock_set = vfio.shared_group_lock_set([gpu1, gpu2], [d for p in plans for d in p], sys_root=sysfs)
+            self.assertEqual(lock_set, sorted([gpu1, gpu2]))
+            # A released foreign device (no driver) joins gpu1's group after the locks were taken;
+            # gpu2's group is untouched. shared_group still accepts the released member, so the
+            # plans are unchanged and expect_plans alone cannot see the new one.
+            self._mkdev(sysfs, foreign, "0x144d", "0x010802", iommu_members=[gpu1, foreign])
+            (sysfs / "bus/pci/devices" / gpu1 / "iommu_group/devices" / foreign).mkdir()
+            self.assertEqual(vfio.validate_vfio_targets([gpu1, gpu2], sys_root=sysfs, shared_group=True), plans)
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "membership changed"):
+                    vfio.ensure_all_vfio_bound(
+                        [gpu1, gpu2], sys_root=sysfs, shared_group=True,
+                        expect_plans=plans, expect_lock_set=lock_set
+                    )
+            # Nothing was touched: not one bind, unbind or modprobe.
+            mock_sh.assert_not_called()
+            # With the locks taken after the foreign device joined, the same plans pass and both
+            # GPUs are bound.
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                vfio.ensure_all_vfio_bound(
+                    [gpu1, gpu2], sys_root=sysfs, shared_group=True, expect_plans=plans,
+                    expect_lock_set=[gpu1, gpu2, foreign]
+                )
+            binds = [c.args[0] for c in mock_sh.call_args_list if c.args[0].endswith("/vfio-pci/bind")]
+            self.assertEqual(sorted(b.split()[1] for b in binds), sorted([gpu1, gpu2]))
+
+    def test_shared_group_refuses_nvidia_rs_vfio_pci_neighbours(self) -> None:
+        # CodeRabbit (PR #5082): nvidia_rs_vfio_pci binds only SR-IOV VFs in their own IOMMU group
+        # (its probe returns -EBUSY on a shared one), so a neighbour on it is not counted as
+        # released and --shared-group refuses the group.
+        gpu1, gpu2 = "0000:2b:00.0", "0000:2c:00.0"
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            drv = sysfs / "bus/pci/drivers/nvidia_rs_vfio_pci"
+            drv.mkdir(parents=True)
+            dev1 = self._mkdev(sysfs, gpu1, "0x10de", "0x030000", iommu_members=[gpu1, gpu2])
+            dev2 = self._mkdev(sysfs, gpu2, "0x10de", "0x030000", iommu_members=[gpu1, gpu2])
+            (dev1 / "driver").symlink_to(drv)
+            (dev2 / "driver").symlink_to(drv)
+            with self.assertRaises(RuntimeError):
+                vfio.validate_iommu_group(gpu1, [gpu1, gpu2], sys_root=sysfs, shared_group=True)
+            with self.assertRaises(RuntimeError):
+                vfio.validate_vfio_targets([gpu1, gpu2], sys_root=sysfs, shared_group=True)
 
     def test_accepts_nvidia_vga_and_3d_controller_with_nvidia_audio_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -6073,6 +6323,8 @@ class VgpuDriverAndMachineUuidTests(unittest.TestCase):
             (["run_vfio_guest.py", "--vfio-driver", ""], "--vfio-driver must not be empty"),
             (["run_vfio_guest.py", "--machine-uuid", "not-a-uuid"], "invalid machine UUID"),
             (["run_vfio_guest.py", "--machine-uuid", ""], "--machine-uuid must not be empty"),
+            (["run_vfio_guest.py", "--shared-group", "--vfio-driver", "nvidia_rs_vfio_pci"],
+             "--shared-group is not supported with --vfio-driver nvidia_rs_vfio_pci"),
         ):
             with mock.patch.object(vfio.sys, "argv", argv), \
                     mock.patch.object(
