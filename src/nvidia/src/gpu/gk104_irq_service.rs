@@ -139,6 +139,12 @@ pub struct Gk104IrqServicer {
     /// Set when `take_pending_outcome()` delivers an in-flight FECS record so a subsequent
     /// retry finishes acknowledging that interrupt without delivering the same record again.
     fecs_record_delivered: bool,
+    /// Set when a core display channel error is captured and cleared right after
+    /// `PDISP_RM_INTR_ERR` is acknowledged, mirroring `fecs_record_in_flight`.
+    disp_err_in_flight: bool,
+    /// Set when `take_pending_outcome()` delivers an in-flight display channel error so a
+    /// retry finishes acknowledging `PDISP_RM_INTR_ERR` without delivering it again.
+    disp_err_delivered: bool,
     /// Acknowledged work retained across an error return so callers can still observe
     /// supervisor stops and FECS error details cleared in hardware before a later failure.
     pending_outcome: Gk104IrqOutcome,
@@ -153,6 +159,8 @@ impl Gk104IrqServicer {
             pending_fifo_restore: false,
             fecs_record_in_flight: false,
             fecs_record_delivered: false,
+            disp_err_in_flight: false,
+            disp_err_delivered: false,
             pending_outcome: Gk104IrqOutcome {
                 pfifo_serviced: 0,
                 pgraph_serviced: 0,
@@ -177,6 +185,9 @@ impl Gk104IrqServicer {
         let taken = core::mem::take(&mut self.pending_outcome);
         if self.fecs_record_in_flight && taken.fecs_err_info != 0 {
             self.fecs_record_delivered = true;
+        }
+        if self.disp_err_in_flight && taken.display_channel_error.is_some() {
+            self.disp_err_delivered = true;
         }
         taken
     }
@@ -324,16 +335,27 @@ impl Gk104IrqServicer {
             let disp_err = read_checked(io, PDISP_RM_INTR_ERR)?;
             if disp_err != 0 {
                 if (disp_err & PDISP_CHANNEL_ERROR_CORE) != 0 {
-                    let mut words = [0u32; 3];
-                    for (i, word) in words.iter_mut().enumerate() {
-                        *word = io.read32(PDISP_CHANNEL_ERROR_METHOD + (i as u32) * 4)?;
+                    if (outcome.display_channel_error.is_some() || self.disp_err_delivered)
+                        && !self.disp_err_in_flight
+                    {
+                        pdisp_deferred = true;
+                    } else {
+                        if !self.disp_err_delivered {
+                            let mut words = [0u32; 3];
+                            for (i, word) in words.iter_mut().enumerate() {
+                                *word = io.read32(PDISP_CHANNEL_ERROR_METHOD + (i as u32) * 4)?;
+                            }
+                            if outcome.display_channel_error.is_none() {
+                                self.disp_err_in_flight = true;
+                                outcome.display_channel_error = Some(words);
+                                self.pending_outcome.display_channel_error = Some(words);
+                            }
+                        }
+                        io.write32(PDISP_RM_INTR_ERR, PDISP_CHANNEL_ERROR_CORE)?;
+                        self.disp_err_in_flight = false;
+                        self.disp_err_delivered = false;
+                        io.write32(PDISP_CHANNEL_ERROR_METHOD, PDISP_CHANNEL_ERROR_CLEAR)?;
                     }
-                    if outcome.display_channel_error.is_none() {
-                        outcome.display_channel_error = Some(words);
-                        self.pending_outcome.display_channel_error = Some(words);
-                    }
-                    io.write32(PDISP_RM_INTR_ERR, PDISP_CHANNEL_ERROR_CORE)?;
-                    io.write32(PDISP_CHANNEL_ERROR_METHOD, PDISP_CHANNEL_ERROR_CLEAR)?;
                 }
                 let other = disp_err & !PDISP_CHANNEL_ERROR_CORE;
                 if other != 0 {
@@ -410,10 +432,11 @@ impl Gk104IrqServicer {
                         if fecs_intr != 0 {
                             io.write32(PGRAPH_FECS_INTR_CLEAR, fecs_intr)?;
                         }
-                        // Clear in-flight right after the FECS leaf ack succeeds: any error latched
-                        // after this point (e.g. during `clear_pgraph_exception_leaves` retry) is a
-                        // new second error and must be deferred instead of dropped.
+                        // Clear in-flight and delivery suppression right after the FECS leaf ack
+                        // succeeds: any error latched after this point is a new error to defer,
+                        // and a consumed record must not keep deferring parent PGRAPH_INTR ack.
                         self.fecs_record_in_flight = false;
+                        self.fecs_record_delivered = false;
                         // `nouveau` `v7.0` `gr/gf100.c:496` (`gf100_gr_init_main_0`): retained to
                         // unstall GRFIFO after FECS errors observed on live GK104 silicon.
                         io.write32(PGRAPH_FECS_POP_FWMTHD, 0)?;
@@ -1205,5 +1228,110 @@ mod tests {
             gpu.regs.get(&PDISP_CHANNEL_ERROR_METHOD).copied(),
             Some(PDISP_CHANNEL_ERROR_CLEAR)
         );
+    }
+
+    #[test]
+    fn consumed_fecs_record_does_not_block_parent_ack_after_exception_fault() {
+        let mut gpu = MockGk104::new();
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs
+            .insert(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR | (1 << 21));
+        gpu.regs.insert(PGRAPH_FECS_INTR, 1);
+        gpu.regs.insert(PGRAPH_FECS_CTXCTL_CODE, 0x0002);
+        gpu.regs.insert(PGRAPH_FIFO, PGRAPH_FIFO_ENABLE_ALL);
+        gpu.inject_read = Some((PGRAPH_FECS_IRQ_STAT, 0xbadf_130a));
+
+        let mut svc = Gk104IrqServicer::new(PMC_BIT_PGRAPH);
+        assert_eq!(svc.thread_service(&mut gpu), Err(NvStatus(0x40)));
+        assert_eq!(svc.take_pending_outcome().fecs_err_info, FECS_ERR_VALID | 2);
+
+        // Retry acks the FECS leaf (clearing both flags) and then faults on PGRAPH_EXCEPTION.
+        gpu.inject_read = Some((PGRAPH_EXCEPTION, 0xbadf_130a));
+        assert_eq!(svc.thread_service(&mut gpu), Err(NvStatus(0x40)));
+        assert_eq!(gpu.regs.get(&PGRAPH_FECS_INTR).copied(), Some(0));
+
+        // Next retry must finish acknowledging PGRAPH_INTR instead of deferring forever.
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.fecs_err_info, 0);
+        assert_eq!(gpu.regs.get(&PGRAPH_INTR).copied(), Some(0));
+        assert_eq!(out.stuck_mask, 0);
+    }
+
+    #[test]
+    fn display_channel_error_defers_second_and_dedups_consumed() {
+        struct FailDispErrAckOnce {
+            inner: MockGk104,
+            fail: bool,
+        }
+        impl RegisterIo for FailDispErrAckOnce {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if self.fail && offset == PDISP_RM_INTR_ERR && value == PDISP_CHANNEL_ERROR_CORE {
+                    self.fail = false;
+                    return Err(NvStatus(0x40));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        // Case 1: consumed record after failed PDISP_RM_INTR_ERR write is not redelivered.
+        let mut gpu = FailDispErrAckOnce {
+            inner: MockGk104::new(),
+            fail: true,
+        };
+        gpu.inner.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.inner
+            .regs
+            .insert(PDISP_RM_INTR_ERR, PDISP_CHANNEL_ERROR_CORE);
+        gpu.inner.regs.insert(PDISP_CHANNEL_ERROR_METHOD, 11);
+        gpu.inner.regs.insert(PDISP_CHANNEL_ERROR_METHOD + 4, 12);
+        gpu.inner.regs.insert(PDISP_CHANNEL_ERROR_METHOD + 8, 13);
+
+        let mut svc = Gk104IrqServicer::new(NV_PMC_INTR_PDISP_BIT);
+        assert_eq!(svc.thread_service(&mut gpu), Err(NvStatus(0x40)));
+        assert_eq!(
+            svc.take_pending_outcome().display_channel_error,
+            Some([11, 12, 13])
+        );
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.display_channel_error, None);
+        assert_eq!(gpu.inner.regs.get(&PDISP_RM_INTR_ERR).copied(), Some(0));
+
+        // Case 2: second core error arriving while first is retained stays latched and is delivered next.
+        let mut gpu2 = MockGk104::new();
+        gpu2.regs.insert(PMC_INTR_EN_0, 1);
+        gpu2.regs
+            .insert(PDISP_RM_INTR_ERR, PDISP_CHANNEL_ERROR_CORE);
+        gpu2.regs.insert(PDISP_CHANNEL_ERROR_METHOD, 1);
+        gpu2.regs.insert(PDISP_CHANNEL_ERROR_METHOD + 4, 2);
+        gpu2.regs.insert(PDISP_CHANNEL_ERROR_METHOD + 8, 3);
+        gpu2.fail_next_en_read = true;
+
+        let mut svc2 = Gk104IrqServicer::new(NV_PMC_INTR_PDISP_BIT);
+        assert_eq!(svc2.thread_service(&mut gpu2), Err(NvStatus(0x40)));
+        assert_eq!(
+            svc2.pending_outcome().display_channel_error,
+            Some([1, 2, 3])
+        );
+
+        gpu2.regs
+            .insert(PDISP_RM_INTR_ERR, PDISP_CHANNEL_ERROR_CORE);
+        gpu2.regs.insert(PDISP_CHANNEL_ERROR_METHOD, 4);
+        gpu2.regs.insert(PDISP_CHANNEL_ERROR_METHOD + 4, 5);
+        gpu2.regs.insert(PDISP_CHANNEL_ERROR_METHOD + 8, 6);
+
+        let first = svc2.thread_service(&mut gpu2).unwrap();
+        assert_eq!(first.display_channel_error, Some([1, 2, 3]));
+        assert_eq!(first.stuck_mask, 0);
+        assert_eq!(
+            gpu2.regs.get(&PDISP_RM_INTR_ERR).copied(),
+            Some(PDISP_CHANNEL_ERROR_CORE)
+        );
+
+        let second = svc2.thread_service(&mut gpu2).unwrap();
+        assert_eq!(second.display_channel_error, Some([4, 5, 6]));
+        assert_eq!(gpu2.regs.get(&PDISP_RM_INTR_ERR).copied(), Some(0));
     }
 }
