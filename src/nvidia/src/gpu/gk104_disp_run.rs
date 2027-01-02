@@ -711,39 +711,15 @@ impl Display {
         }
         target.validate().map_err(&engine)?;
         let locked = unlock_vga(io).map_err(&engine)?;
-        let mut rollback_lit = None;
-        let lit = light_up_inner(
-            rom,
-            io,
-            memory,
-            edid,
-            target,
-            paint,
-            Some(&mut rollback_lit),
-        );
+        let lit = light_up(rom, io, memory, edid, target, paint);
         // A failed relock changes nothing about the picture.
         crate::discard::status(restore_vga(io, locked));
-        match lit {
-            Ok(lit) => {
-                self.teardown_pending = false;
-                self.channel_state = ChannelState::Running;
-                self.detached_ok = false;
-                self.dp_disabled_ok = false;
-                self.quiesced_ok = false;
-                Ok(self.lit.insert(lit))
-            }
-            Err(fault) => {
-                if let Some(lit) = rollback_lit {
-                    self.lit = Some(lit);
-                    self.teardown_pending = true;
-                    self.channel_state = ChannelState::Unknown;
-                    self.detached_ok = false;
-                    self.dp_disabled_ok = false;
-                    self.quiesced_ok = false;
-                }
-                Err(fault)
-            }
-        }
+        let lit = lit?;
+        self.channel_state = ChannelState::Running;
+        self.detached_ok = false;
+        self.dp_disabled_ok = false;
+        self.quiesced_ok = false;
+        Ok(self.lit.insert(lit))
     }
 
     /// [`turn_off`] with the CRTC registers unlocked. Does nothing while dark.
@@ -1270,18 +1246,6 @@ pub fn light_up<H: ScriptHost, M: DisplayMemory + VramWriter>(
     target: Target,
     paint: impl FnOnce(&mut M, &DisplayLayout) -> Result<(), NvStatus>,
 ) -> Result<Lit, Fault> {
-    light_up_inner(rom, io, memory, edid, target, paint, None)
-}
-
-fn light_up_inner<H: ScriptHost, M: DisplayMemory + VramWriter>(
-    rom: &[u8],
-    io: &mut H,
-    memory: &mut M,
-    edid: &mut [u8; 256],
-    target: Target,
-    paint: impl FnOnce(&mut M, &DisplayLayout) -> Result<(), NvStatus>,
-    rollback_out: Option<&mut Option<Lit>>,
-) -> Result<Lit, Fault> {
     target.validate().map_err(Fault::at(Stage::Monitor))?;
     let Target { output, head, vram } = target;
     let detailed = match output {
@@ -1305,29 +1269,24 @@ fn light_up_inner<H: ScriptHost, M: DisplayMemory + VramWriter>(
     memory.flush().map_err(&placing)?;
 
     let engine = Fault::at(Stage::Engine);
-    let mut rollback_link: Option<DpLink> = None;
     let result = init_display(io, &instance)
         .map_err(&engine)
-        .and_then(|()| CoreChannel::start(io, memory, layout.push).map_err(&engine));
-    let mut channel = match result {
-        Ok(ch) => ch,
-        Err(fault) => {
-            crate::discard::status(quiesce_evo(io).map(|_| ()));
-            return Err(fault);
-        }
-    };
-    match show(
-        rom,
-        io,
-        memory,
-        &mut channel,
-        output,
-        head,
-        &detailed,
-        &layout,
-        &mut rollback_link,
-    ) {
-        Ok(link) => Ok(Lit {
+        .and_then(|()| CoreChannel::start(io, memory, layout.push).map_err(&engine))
+        .and_then(|mut channel| {
+            let link = show(
+                rom,
+                io,
+                memory,
+                &mut channel,
+                output,
+                head,
+                &detailed,
+                &layout,
+            )?;
+            Ok((channel, link))
+        });
+    match result {
+        Ok((channel, link)) => Ok(Lit {
             output,
             head,
             link,
@@ -1341,20 +1300,6 @@ fn light_up_inner<H: ScriptHost, M: DisplayMemory + VramWriter>(
         }),
         Err(fault) => {
             crate::discard::status(quiesce_evo(io).map(|_| ()));
-            if let (Some(link), Some(slot)) = (rollback_link, rollback_out) {
-                *slot = Some(Lit {
-                    output,
-                    head,
-                    link,
-                    mode: detailed,
-                    layout,
-                    channel,
-                    front: 0,
-                    front_uncertain: true,
-                    pending_flip: None,
-                    dirty: [Some(Rect::full(&layout)); 2],
-                });
-            }
             Err(fault)
         }
     }
@@ -1371,7 +1316,6 @@ fn show<H: ScriptHost, M: DisplayMemory>(
     head: u8,
     detailed: &DetailedMode,
     layout: &DisplayLayout,
-    rollback_link: &mut Option<DpLink>,
 ) -> Result<DpLink, Fault> {
     let training = Fault::at(Stage::Training);
     let link = match output {
@@ -1460,10 +1404,7 @@ fn show<H: ScriptHost, M: DisplayMemory>(
                     update(io, memory, channel, &detach_words[..count], &mut steps)
                 {
                     crate::discard::status(detach_err.status);
-                    *rollback_link = Some(link);
                 }
-            } else {
-                *rollback_link = Some(link);
             }
         }
         if let Output::Dp(port) = output {

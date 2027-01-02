@@ -11,6 +11,7 @@ use core::slice;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 
+// SAFETY: these are the nvidia_rs C helpers; callers pass a live BAR0 lease or plain values.
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
@@ -43,6 +44,7 @@ struct DisplayGuard {
 impl DisplayGuard {
     #[inline(always)]
     unsafe fn acquire() -> Self {
+        // SAFETY: both locks are taken in the documented order and released by the guard's drop.
         unsafe {
             let api = LockGuard::acquire();
             Self {
@@ -95,6 +97,7 @@ struct KeplerBar0Io {
 impl nv_rs_core::gpu::registers::RegisterIo for KeplerBar0Io {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let mut val = 0u32;
+        // SAFETY: `self.lease` is the BAR0 lease held while the display is bound; `val` is a live local.
         let rc = unsafe { nv_rs_pci_read32(self.lease, u64::from(offset), &mut val) };
         if rc == 0 {
             Ok(val)
@@ -103,6 +106,7 @@ impl nv_rs_core::gpu::registers::RegisterIo for KeplerBar0Io {
         }
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        // SAFETY: `self.lease` is the BAR0 lease held while the display is bound.
         let rc = unsafe { nv_rs_pci_write32(self.lease, u64::from(offset), value) };
         if rc == 0 {
             Ok(())
@@ -117,6 +121,7 @@ const VGA_CR_INDEX: u64 = 0x60_13d4;
 const VGA_CR_DATA: u64 = 0x60_13d5;
 impl KeplerBar0Io {
     fn select_cr(&mut self, index: u8) -> Result<(), NvStatus> {
+        // SAFETY: `self.lease` is the BAR0 lease held while the display is bound.
         match unsafe { nv_rs_pci_write8(self.lease, VGA_CR_INDEX, u32::from(index)) } {
             0 => Ok(()),
             _ => Err(NvStatus(0x0f)),
@@ -125,11 +130,13 @@ impl KeplerBar0Io {
 }
 impl nv_rs_core::gpu::gk104_vbios_script::ScriptHost for KeplerBar0Io {
     fn delay_us(&mut self, microseconds: u32) {
+        // SAFETY: the helper takes a microsecond count only and does not touch Rust memory.
         unsafe { nv_rs_os_sleep_us(microseconds) }
     }
     fn crtc_read(&mut self, _head: u8, index: u8) -> Result<u8, NvStatus> {
         self.select_cr(index)?;
         let mut value = 0u32;
+        // SAFETY: `self.lease` is the BAR0 lease held while the display is bound; `value` is a live local.
         match unsafe { nv_rs_pci_read8(self.lease, VGA_CR_DATA, &mut value) } {
             0 => Ok(value as u8),
             _ => Err(NvStatus(0x0f)),
@@ -137,6 +144,7 @@ impl nv_rs_core::gpu::gk104_vbios_script::ScriptHost for KeplerBar0Io {
     }
     fn crtc_write(&mut self, _head: u8, index: u8, value: u8) -> Result<(), NvStatus> {
         self.select_cr(index)?;
+        // SAFETY: `self.lease` is the BAR0 lease held while the display is bound.
         match unsafe { nv_rs_pci_write8(self.lease, VGA_CR_DATA, u32::from(value)) } {
             0 => Ok(()),
             _ => Err(NvStatus(0x0f)),
@@ -144,12 +152,14 @@ impl nv_rs_core::gpu::gk104_vbios_script::ScriptHost for KeplerBar0Io {
     }
     fn dpcd_read(&mut self, aux_port: u8, addr: u32) -> Result<u8, NvStatus> {
         let mut byte = [0u8; 1];
+        // SAFETY: the sleep callback takes a microsecond count only.
         nv_rs_core::gpu::gk104_disp::aux_dpcd_read(self, aux_port, addr, &mut byte, |us| unsafe {
             nv_rs_os_sleep_us(us);
         })?;
         Ok(byte[0])
     }
     fn dpcd_write(&mut self, aux_port: u8, addr: u32, value: u8) -> Result<(), NvStatus> {
+        // SAFETY: the sleep callback takes a microsecond count only.
         nv_rs_core::gpu::gk104_disp::aux_dpcd_write(self, aux_port, addr, &[value], |us| unsafe {
             nv_rs_os_sleep_us(us);
         })
@@ -216,6 +226,7 @@ struct KeplerWc {
 }
 impl nv_rs_core::gpu::gk104_disp_memory::WcWindow for KeplerWc {
     fn write_wc(&mut self, offset: u64, bytes: &[u8]) -> Result<(), NvStatus> {
+        // SAFETY: `bytes` is a live slice of exactly `bytes.len()` bytes, and `self.lease` is the held BAR1 lease.
         match unsafe {
             nv_rs_pci_bar1_wc_write_bytes(self.lease, offset, bytes.as_ptr(), bytes.len() as u64)
         } {
@@ -246,11 +257,13 @@ unsafe fn with_kepler_memory<R>(
 ) -> R {
     use nv_rs_core::gpu::gk104_disp_memory::{FastMemory, PraminMemory, WcRegion};
     let (base, len) = nv_rs_core::mmu::vram::KEPLER_DISPLAY_VRAM;
+    // SAFETY: the caller holds the display guard, so the mapping flag is not written concurrently.
     let wc = (use_bar1 && unsafe { KEPLER_WC_MAPPED }).then_some(WcRegion {
         base,
         len,
         writer: KeplerWc { lease },
     });
+    // SAFETY: the caller holds the display guard, so the PRAMIN statics are not aliased.
     let saved = unsafe {
         if *ptr::addr_of!(KEPLER_PRAMIN_LEASE) != lease {
             *ptr::addr_of_mut!(KEPLER_PRAMIN_LEASE) = lease;
@@ -267,6 +280,7 @@ unsafe fn with_kepler_memory<R>(
         identity_block,
     );
     let out = f(&mut memory);
+    // SAFETY: the caller holds the display guard; the window state is written back under it.
     unsafe {
         *ptr::addr_of_mut!(KEPLER_PRAMIN_WINDOW) = memory.into_window();
     }
@@ -289,12 +303,14 @@ unsafe fn kepler_enable(
     ) -> Result<(), NvStatus>,
 ) {
     let mut io = KeplerBar0Io { lease };
+    // SAFETY: the caller holds the display guard; KEPLER_EDID is not otherwise borrowed here.
     let edid = unsafe { &mut *ptr::addr_of_mut!(KEPLER_EDID) };
     let target = nv_rs_core::gpu::gk104_disp_run::Target {
         output,
         head: 0,
         vram: nv_rs_core::mmu::vram::KEPLER_DISPLAY_VRAM,
     };
+    // SAFETY: the caller holds the display guard, as `with_kepler_memory` requires.
     match unsafe {
         with_kepler_memory(lease, None, true, |memory| {
             display.enable(rom, &mut io, memory, edid, target, paint)
@@ -319,6 +335,7 @@ unsafe fn kepler_disable(
     rom: &[u8],
 ) -> Result<(), nv_rs_core::gpu::gk104_disp_run::Fault> {
     let mut io = KeplerBar0Io { lease };
+    // SAFETY: the caller holds the display guard, as `with_kepler_memory` requires.
     unsafe {
         with_kepler_memory(lease, None, true, |memory| {
             display.disable(rom, &mut io, memory)
@@ -349,14 +366,18 @@ pub unsafe extern "C" fn nv_rs_kepler_modeset_test(
     if lease.is_null() || rom.is_null() || out.is_null() || u64::from(vram_mib) < display_mib {
         return -22;
     }
+    // SAFETY: the caller guarantees `rom` points to `len` readable bytes (see the # Safety section).
     let rom = unsafe { slice::from_raw_parts(rom, len) };
     let mut io = KeplerBar0Io { lease };
     let port = {
+        // SAFETY: the display guard is taken under the locks for this block.
         let _guard = unsafe { DisplayGuard::acquire() };
+        // SAFETY: the board info is only used while the guard above is held.
         let board = unsafe { &mut *ptr::addr_of_mut!(KEPLER_BOARD_INFO) };
         board.reset_empty();
         let ok = nv_rs_core::gpu::display_outputs::read_prom_dcb_board_info_into(board, |off| {
             let mut val = 0u32;
+            // SAFETY: `lease` is the probe's BAR0 lease, valid for this call; `val` is a live local.
             let rc = unsafe { nv_rs_pci_read32(lease, off, &mut val) };
             if rc == 0 {
                 val
@@ -374,7 +395,9 @@ pub unsafe extern "C" fn nv_rs_kepler_modeset_test(
     report.record_route(output);
     let mut display = run::Display::new();
     let lit = {
+        // SAFETY: the display guard is taken under the locks and held for the whole call.
         let _guard = unsafe { DisplayGuard::acquire() };
+        // SAFETY: `lease` and `rom` come from the validated probe arguments, and the guard is held.
         unsafe {
             kepler_enable(
                 &mut display,
@@ -388,13 +411,17 @@ pub unsafe extern "C" fn nv_rs_kepler_modeset_test(
         display.lit().is_some()
     };
     if lit {
+        // SAFETY: the helper takes a microsecond count only.
         unsafe { nv_rs_os_sleep_us(hold_ms.min(60_000) * 1000) };
+        // SAFETY: the display guard is taken under the locks for the teardown.
         let _guard = unsafe { DisplayGuard::acquire() };
+        // SAFETY: the guard is held, and `lease` and `rom` are the ones the lit display was enabled with.
         if let Err(fault) = unsafe { kepler_disable(&mut display, lease, rom) } {
             report.off_stage = fault.stage as u32 + 1;
             report.off_status = fault.status.0;
         }
     }
+    // SAFETY: `out` is non-null (checked above) and writable per the # Safety contract.
     unsafe { out.write(report) };
     0
 }
@@ -403,6 +430,7 @@ pub unsafe extern "C" fn nv_rs_kepler_modeset_test(
 /// # Safety
 /// Caller holds a [`DisplayGuard`].
 unsafe fn kepler_display_of(gpu_id: u32) -> Option<(*mut core::ffi::c_void, &'static [u8])> {
+    // SAFETY: the caller holds the display guard, which guards the ROM and lease statics.
     unsafe {
         let len = KEPLER_ROM_LEN;
         let lease = KEPLER_DISP_LEASE.load(Ordering::Acquire);
@@ -432,6 +460,7 @@ pub unsafe extern "C" fn nv_rs_kepler_display_set_rom(
     if rom.is_null() || len == 0 || len > KEPLER_ROM_BYTES {
         return -22;
     }
+    // SAFETY: the guard is taken here; `rom` holds `len` bytes per the # Safety contract.
     unsafe {
         let _guard = DisplayGuard::acquire();
         let display = &*ptr::addr_of!(KEPLER_DISPLAY);
@@ -469,6 +498,7 @@ unsafe fn kepler_output(
     io: &mut KeplerBar0Io,
 ) -> Option<nv_rs_core::gpu::gk104_disp_run::Output> {
     use nv_rs_core::gpu::gk104_disp_run::{self as run, Output, OutputKind};
+    // SAFETY: the caller holds the display guard.
     let board = unsafe { &*ptr::addr_of!(KEPLER_BOARD_INFO) };
     match OutputKind::from_u32(kind)? {
         OutputKind::Dp => run::connected_dp_port(board, io).map(Output::Dp),
@@ -492,6 +522,7 @@ pub unsafe extern "C" fn nv_rs_kepler_display_detect(
     if out.is_null() {
         return -22;
     }
+    // SAFETY: `out` is non-null (checked above) and writable per the # Safety contract; the guard is taken here.
     unsafe {
         let _guard = DisplayGuard::acquire();
         let Some((lease, _)) = kepler_display_of(gpu_id) else {
@@ -571,6 +602,7 @@ pub unsafe extern "C" fn nv_rs_kepler_display_enable(
     if out.is_null() {
         return -22;
     }
+    // SAFETY: `out` is non-null (checked above) and writable per the # Safety contract; the guard is taken here.
     unsafe {
         let _guard = DisplayGuard::acquire();
         let Some((lease, rom)) = kepler_display_of(gpu_id) else {
@@ -643,6 +675,7 @@ pub unsafe extern "C" fn nv_rs_kepler_display_blit(
     if source.is_null() {
         return -22;
     }
+    // SAFETY: `source` holds `len` bytes per the # Safety contract; the guard is taken here.
     unsafe {
         let _guard = DisplayGuard::acquire();
         let Some((lease, _)) = kepler_display_of(gpu_id) else {
@@ -722,6 +755,7 @@ pub unsafe extern "C" fn nv_rs_kepler_display_flip_probe(
     if out.is_null() {
         return -22;
     }
+    // SAFETY: `out` is writable for forty words per the # Safety contract; the guard is taken here.
     unsafe {
         let _guard = DisplayGuard::acquire();
         let Some((lease, _)) = kepler_display_of(gpu_id) else {
@@ -763,6 +797,7 @@ pub unsafe extern "C" fn nv_rs_kepler_display_scanout(gpu_id: u32, out: *mut u32
     if head == u32::MAX {
         return -19;
     }
+    // SAFETY: `out` is writable for six words per the # Safety contract; the lease is checked non-null above.
     unsafe {
         let lease = KEPLER_DISP_LEASE.load(Ordering::Acquire);
         if lease.is_null() || KEPLER_DISP_GPU_ID.load(Ordering::Acquire) != gpu_id {
@@ -802,6 +837,7 @@ pub unsafe extern "C" fn nv_rs_kepler_display_scanout(gpu_id: u32, out: *mut u32
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_kepler_display_buffers(gpu_id: u32) -> i32 {
+    // SAFETY: the guard is taken here; the display statics are read only while it is held.
     unsafe {
         let _guard = DisplayGuard::acquire();
         if kepler_display_of(gpu_id).is_none() {
@@ -832,6 +868,7 @@ pub unsafe extern "C" fn nv_rs_kepler_display_frame_begin(
     if out.is_null() {
         return -22;
     }
+    // SAFETY: `out` is writable for four words per the # Safety contract; the guard is taken here.
     unsafe {
         let _guard = DisplayGuard::acquire();
         let Some((lease, _)) = kepler_display_of(gpu_id) else {
@@ -877,6 +914,7 @@ pub unsafe extern "C" fn nv_rs_kepler_display_frame_begin(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_kepler_display_frame_end(gpu_id: u32) -> i32 {
+    // SAFETY: the guard is taken here; the lit display's statics are used only while it is held.
     unsafe {
         let _guard = DisplayGuard::acquire();
         let Some((lease, _)) = kepler_display_of(gpu_id) else {
@@ -902,6 +940,7 @@ pub extern "C" fn nv_rs_kepler_display_frame_end(gpu_id: u32) -> i32 {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_kepler_display_crc(gpu_id: u32, start: u32, out: *mut u32) -> i32 {
+    // SAFETY: `out` is writable for eighteen words when `start` is 0; the guard is taken here.
     unsafe {
         let _guard = DisplayGuard::acquire();
         let Some((lease, _)) = kepler_display_of(gpu_id) else {
@@ -932,6 +971,7 @@ pub unsafe extern "C" fn nv_rs_kepler_display_disable(
     if out.is_null() {
         return -22;
     }
+    // SAFETY: `out` is non-null (checked above) and writable per the # Safety contract; the guard is taken here.
     unsafe {
         let _guard = DisplayGuard::acquire();
         KEPLER_SCAN_HEAD.store(u32::MAX, Ordering::Release);
@@ -969,6 +1009,7 @@ pub unsafe extern "C" fn nv_rs_kepler_init_display(
     if !crate::experimental_kepler_enabled() {
         return -95;
     }
+    // SAFETY: the API lock is taken here; the display statics are written only while it is held.
     unsafe {
         let _guard = LockGuard::acquire();
         let existing = KEPLER_DISP_LEASE.load(Ordering::Acquire);
@@ -1070,6 +1111,7 @@ pub unsafe extern "C" fn nv_rs_kepler_init_display(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_kepler_fini_display(gpu_id: u32) -> i32 {
+    // SAFETY: the guard is taken here; the display statics are torn down only while it is held.
     unsafe {
         let _guard = DisplayGuard::acquire();
         KEPLER_SCAN_HEAD.store(u32::MAX, Ordering::Release);

@@ -168,12 +168,8 @@ pub fn calculate(limits: &VpllLimits, khz: u32) -> Option<VpllCoefficients> {
                 break;
             }
             let remainder = product - n * refclk;
-            // Compute floor((remainder * 8192 + refclk / 2) / refclk) in u64 to avoid
-            // pulling in compiler-builtins __udivti3 (compiled without kernel rethunk).
-            // `r < refclk <= u32::MAX`, so `(r << 13) + refclk / 2` fits in 46 bits.
-            let w = remainder / refclk;
-            let r = remainder % refclk;
-            let scaled = u128::from(w * 8192 + ((r << 13) + refclk / 2) / refclk);
+            let scaled_num = (u128::from(remainder) << 13) + u128::from(refclk / 2);
+            let scaled = scaled_num / u128::from(refclk);
             // Verify the exact post-rounding encoded VCO against `[vco_min, vco_max]`:
             // `vco_min <= refclk * (n * 8192 + scaled) / (m * 8192) <= vco_max`.
             let denom = u128::from(m) * 8192;
