@@ -56,8 +56,13 @@ card_ok() { [ "$(sudo -n head -c2 "/sys/bus/pci/devices/$BDF/config" | od -An -t
 
 die() {
     echo "FAIL $1"
-    # Stop what this run started in the background (samplers, compute loops).
-    for j in $(jobs -p); do kill "$j"; done 2>/dev/null
+    # Stop what this run started in the background (samplers, compute loops) and wait for exit.
+    local bg
+    bg=$(jobs -p)
+    if [ -n "$bg" ]; then
+        kill $bg 2>/dev/null
+        wait $bg 2>/dev/null
+    fi
     # A suspend test that died may have left pm_test on "devices".
     [ -z "${SUSPEND_TEST:-}" ] || timeout 5 sudo -n sh -c 'echo none >/sys/power/pm_test' 2>/dev/null
     sudo -n dmesg > "$LOG/dmesg.txt"
@@ -91,6 +96,8 @@ step() {
 SMI=$(find "$USERSPACE" -name nvidia-smi -type f -perm -u+x | head -1)
 [ -n "$SMI" ] || die "preflight: nvidia-smi not found under $USERSPACE"
 [ -f "$ROOT/kernel-open/nvidia_rs.ko" ] || die "preflight: module not built"
+modinfo -p "$ROOT/kernel-open/nvidia_rs.ko" | grep '^kepler_bar1_copy:' >/dev/null ||
+    die "preflight: nvidia_rs.ko lacks Kepler runtime support (requires the Kepler runtime branch/hooks)"
 lsmod | grep -E '^(nouveau|nvidia)' >/dev/null && die "preflight: a GPU module is already loaded; reboot first"
 card_ok || die "preflight: card does not answer on PCI"
 case "${CYCLES:-1}" in
@@ -231,20 +238,37 @@ for i in $(seq 1 "${CYCLES:-1}"); do
                 # The capture starts 2 s after modetest has lit the screen (slow on DVI, whose
                 # detect reads the EDID), not after a fixed delay.
                 lit_before=$(drm_lines 'enabled ' | wc -l)
-                ( for _ in $(seq 120); do
-                      [ "$(drm_lines 'enabled ' | wc -l)" -gt "$lit_before" ] && break
+                crc_before=$(drm_lines 'crc: entries' | wc -l)
+                ( lit=0
+                  for _ in $(seq 120); do
+                      if [ "$(drm_lines 'enabled ' | wc -l)" -gt "$lit_before" ]; then
+                          lit=1
+                          break
+                      fi
                       sleep 0.5
                   done
+                  [ "$lit" -eq 1 ] || exit 1
                   sleep 2; sudo -n sh -c 'set -- /sys/kernel/debug/dri/*/kepler_crc; echo 1 > "$1"' || exit 1
-                  sleep 3; sudo -n sh -c 'set -- /sys/kernel/debug/dri/*/kepler_crc; echo 0 > "$1"' || exit 1 ) &
+                  sleep 3
+                  pgrep -x modetest >/dev/null || {
+                      sudo -n sh -c 'set -- /sys/kernel/debug/dri/*/kepler_crc; echo 0 > "$1"' 2>/dev/null
+                      exit 1
+                  }
+                  sudo -n sh -c 'set -- /sys/kernel/debug/dri/*/kepler_crc; echo 0 > "$1"' || exit 1 ) &
                 crc_pid=$!
             fi
             if [ -n "${COMPUTE_DURING:-}" ]; then
                 # Compute at the same time (BAR1 bound, the RM locks busy): the pictures must
-                # still arrive whole.
+                # still arrive whole. Forward TERM to the active timeout child since GNU timeout
+                # places itself in its own process group.
                 sudo -n ln -sf /dev/nvidia-rs-uvm /dev/nvidia-uvm
-                ( for _ in $(seq 8); do
-                      timeout -k 5 90 env LD_LIBRARY_PATH="$LIB" python3 "$GOLDEN/bandwidth_test.py" || exit 1
+                ( p=""
+                  trap '[ -z "$p" ] || { kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; }; exit 1' TERM
+                  for _ in $(seq 8); do
+                      timeout -k 5 90 env LD_LIBRARY_PATH="$LIB" python3 "$GOLDEN/bandwidth_test.py" &
+                      p=$!
+                      wait "$p" || exit 1
+                      p=""
                   done >"$LOG/c${i}_flip_compute.log" 2>&1 ) &
                 compute_pid=$!
             fi
@@ -263,8 +287,13 @@ for i in $(seq 1 "${CYCLES:-1}"); do
             echo "$rates" | awk '$1 < 20 || $1 > 130 { bad = 1 } END { exit bad }' ||
                 die "c${i}: flip rate outside 20-130 Hz"
             if [ -n "${TEAR_CHECK:-}" ]; then
-                drm_lines 'crc: entries' | tee -a "$LOG/steps.log"
-                n=$(drm_lines 'crc: entries' | tail -1 | sed 's/.*distinct=\([0-9]*\).*/\1/')
+                crc_after=$(drm_lines 'crc: entries' | wc -l)
+                [ "$crc_after" -gt "$crc_before" ] || die "c${i}: no new CRC summary captured during flip test"
+                crc_line=$(drm_lines 'crc: entries' | tail -1)
+                echo "$crc_line" | tee -a "$LOG/steps.log"
+                entries=$(echo "$crc_line" | sed -n 's/.*entries=\([0-9]*\).*/\1/p')
+                [ -n "$entries" ] && [ "$entries" -ge 30 ] || die "c${i}: insufficient CRC entries ($entries) for 3s flip window"
+                n=$(echo "$crc_line" | sed -n 's/.*distinct=\([0-9]*\).*/\1/p')
                 [ -n "$n" ] && [ "$n" -le 2 ] || die "c${i}: $n distinct frames while flipping two pictures (a torn frame?)"
             fi
             [ -z "$(drm_lines 'copy to the screen failed')" ] || die "c${i}: a copy to the screen failed"
