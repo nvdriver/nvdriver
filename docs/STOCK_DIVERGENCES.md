@@ -2975,6 +2975,24 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 ## PCIe
 
+### SD-1930 — Opt-in Pascal Gen2 declaration latch
+
+- **Stock**: In 580.178.04 `nv-kernel.o_binary`, the XVE writers `_nv017281rm` (0x105ae0)
+  and `_nv017283rm` (0x10cc10) use other masks at 0x8841c. Stock uses mirrored
+  LnkCtl2 at 0x880a8 for link changes and has no LTSSM write at 0x8872c in this flow.
+- **nvdriver**: With `pcie_gen2_unlock=1`, the pre-GSP Pascal path uses the community
+  P106Gen2x4.cs and p104-unlock-v3 sequence to latch the declaration before retraining.
+  Without endpoint DSN, BAR0 recovery ends at removal. A verified bridge retains its
+  pending target and module pin until confirmed restored. A DSN endpoint
+  requires a readable DSN on any upstream bridge to allow recovery across removal.
+- **Why**: Mining VBIOS can declare only 2.5 GT/s, clamping ordinary retraining to Gen1.
+- **Stock's likely reason**: A plausible explanation is that stock respects board speed limits.
+- **Suspect it when**: LnkCap2 changes from 0x02 to 0x06 or the link stays at 5.0 GT/s
+  after failed teardown. Bring-up note 0x4c470025 value 10 indicates refused reservation.
+- **Code**: `src/nvidia/src/gpu/pcie_bif.rs` (stock divergence SD-1930),
+  `src/nvidia/kernel/adapter_start.rs` (`apply_opt_in_pcie_gen2_unlock`).
+- **Status**: Open. This revision has no hardware validation.
+
 ### SD-63 — a failed PEX lane-counter read returns its error instead of OK
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv057450rm` (`0x6272d10`) returns `0x56` without `OBJBIF`, and

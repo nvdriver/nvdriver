@@ -198,6 +198,7 @@ bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *fun
 u32 nv_rs_vram_limit_mb(void);
 size_t nv_rs_vram_limit_mb_map_copy(u8 *out, size_t cap);
 u64 nv_rs_pci_dsn(struct nv_rs_pci *pci);
+int nv_rs_pci_dsn_capable(struct nv_rs_pci *pci);
 u32 nv_rs_p100_hbm_ndiv(void);
 size_t nv_rs_p100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 u32 nv_rs_ga100_hbm_ndiv(void);
@@ -205,9 +206,17 @@ size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
 u32 nv_rs_force_pcie_gen(void);
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap);
+u32 nv_rs_pcie_gen2_unlock(void);
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
+int nv_rs_pci_link_get_target_gen(struct nv_rs_pci *pci, u32 *gpu_tls, u32 *upstream_tls);
+int nv_rs_pci_link_set_target_and_retrain(struct nv_rs_pci *pci, u32 gpu_tls, u32 upstream_tls);
+int nv_rs_pci_link_restore_target_and_retrain(struct nv_rs_pci *pci, u32 gpu_tls, u32 upstream_tls);
+u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *pci);
+u64 nv_rs_pci_upstream_bridge_locator(struct nv_rs_pci *pci);
+u64 nv_rs_pci_upstream_bridge_dsn(struct nv_rs_pci *pci);
+int nv_rs_pci_upstream_bridge_dsn_capable(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_identity(struct nv_rs_pci *pci, u64 *bdf_key_out,
                                 u32 *vid_did_out, u64 *dsn_out);
 int nv_rs_pci_bridge_identity_present(u32 expected_vid_did, u64 expected_dsn);

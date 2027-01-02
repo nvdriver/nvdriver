@@ -52,6 +52,7 @@ unsafe extern "C" {
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_pcie_gen2_unlock() -> u32;
     fn nv_rs_p100_hbm_ndiv() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_p4_gpc_ndiv() -> u32;
@@ -101,6 +102,25 @@ unsafe extern "C" {
     fn nv_rs_pci_upstream_max_gen(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> i32;
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
+    fn nv_rs_pci_link_get_target_gen(
+        pci: *mut core::ffi::c_void,
+        gpu_tls: *mut u32,
+        upstream_tls: *mut u32,
+    ) -> i32;
+    fn nv_rs_pci_link_set_target_and_retrain(
+        pci: *mut core::ffi::c_void,
+        gpu_tls: u32,
+        upstream_tls: u32,
+    ) -> i32;
+    fn nv_rs_pci_link_restore_target_and_retrain(
+        pci: *mut core::ffi::c_void,
+        gpu_tls: u32,
+        upstream_tls: u32,
+    ) -> i32;
+    fn nv_rs_pci_upstream_bridge_key(pci: *mut core::ffi::c_void) -> u64;
+    fn nv_rs_pci_upstream_bridge_locator(pci: *mut core::ffi::c_void) -> u64;
+    fn nv_rs_pci_upstream_bridge_dsn(pci: *mut core::ffi::c_void) -> u64;
+    fn nv_rs_pci_upstream_bridge_dsn_capable(pci: *mut core::ffi::c_void) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
@@ -2406,6 +2426,237 @@ fn apply_opt_in_pcie_gen_override_with_req_gen<R: nv_rs_core::gpu::registers::Re
     )
 }
 
+use crate::gpu::wait_gen2_link_status as wait_gen2_link_settled;
+
+/// Opt-in PCIe Gen2 declaration latch for pre-GSP Pascal cards whose VBIOS
+/// declares 2.5 GT/s only (`LnkCap2` SLSV = 0x02, e.g. P106-090/P104-100; #397).
+/// [D] community P104/P106 register flow (see `pcie_bif.rs`); [O] P106-090:
+/// `LnkCap2` 0x02 -> 0x06, `LnkSta` 2.5 GT/s x4 -> 5.0 GT/s x4 (H2D/D2H x2).
+/// The recovery snapshot (BAR0 backup, original targets/speed) is captured before the
+/// first BAR0 write and cleared only when rollback/restore is confirmed. Cards with a
+/// non-zero PCIe DSN also mirror it into the module-lifetime table under a module pin;
+/// cards without a DSN (P106-090) keep endpoint state on the live instance only.
+/// A verified bridge still reserves a pinned slot for its target. A failed rollback
+/// leaves the record pending so
+/// bring-up refuses and teardown/the next open retries it.
+/// Bring-up note `NOTE_LEGACY_PCIE_GEN2_UNLOCK` values: 1 latch/pre-read failure,
+/// 2 already declared (nothing to do), 3 target request/retrain failed, 4 settle timeout,
+/// 5 restore confirmed, 6 unresolved identity (fail closed), 7 waiting Gen2 record
+/// of this card at another address not verified restored (fail closed), 8 upstream
+/// bridge cannot declare Gen2 (max link speed below 5.0 GT/s or unreadable), 9
+/// waiting record retired on verified card-side readback but its recorded bridge
+/// target could not be verified on the current bridge, high word set for a cleanup
+/// error status (`0x0010_0000 | errno`); success packs tag bit 16 + speed + width.
+/// Note 10 means recovery reservation refused, including a DSN endpoint behind
+/// a bridge without a DSN, an unreadable endpoint DSN or unavailable retention.
+#[inline(never)]
+fn apply_opt_in_pcie_gen2_unlock(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> bool {
+    use nv_rs_core::gpu::pcie_bif::{
+        NV_XVE_LINK_CONTROL_STATUS, PcieGen2Retained, latch_gen2_declaration,
+        read_gen2_backup, restore_gen2_unlock,
+    };
+    use nv_rs_core::gpu::registers::RegisterIo;
+
+    // Identity of the upstream bridge whose LnkCtl2 target this snapshot will capture;
+    // stored with the record so adoption/restore never replay it into another bridge.
+    // SAFETY: `pci` is the lease's live PCI token; the helper only reads the bridge BDF.
+    let upstream_key = unsafe { nv_rs_pci_upstream_bridge_key(pci) };
+    // Location-only identity (BDF + IDs, no DSN) stored with the record so a later
+    // obligation lookup fails closed when the bridge DSN read is transiently unreadable.
+    let upstream_locator = if upstream_key != 0 {
+        // SAFETY: `pci` is the lease's live PCI token; the helper only reads the bridge BDF/IDs.
+        unsafe { nv_rs_pci_upstream_bridge_locator(pci) }
+    } else {
+        0
+    };
+    // Classify the upstream bridge's PCIe DSN capability and checked read separately,
+    // mirroring the endpoint PciDsnState. A DSN-capable bridge whose checked read failed
+    // (zero) also produces a location-only key transiently; reject unreadable or
+    // inconsistent bridge identity before reservation, snapshot storage or any hardware
+    // mutation so a no-DSN card never captures an unstable bridge key. A genuinely
+    // DSN-absent bridge (no extended capability, e.g. 0000:00:1b.4) stays on the
+    // location-scoped path.
+    let bridge_dsn = if upstream_key != 0 {
+        // SAFETY: `pci` is the lease's live PCI token; the helpers only read the bridge's
+        // extended DSN capability and checked DSN config dwords.
+        let raw = unsafe { nv_rs_pci_upstream_bridge_dsn(pci) };
+        // SAFETY: the lease keeps the PCI token live for the bridge capability read.
+        let capable = unsafe { nv_rs_pci_upstream_bridge_dsn_capable(pci) } != 0;
+        crate::gpu::BridgeDsnState::classify(capable, raw)
+    } else {
+        crate::gpu::BridgeDsnState::Absent
+    };
+    if upstream_key != 0 && !crate::gpu::bridge_dsn_identity_usable(upstream_key, bridge_dsn) {
+        // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 6) };
+        return false;
+    }
+    // Independent capability check: a bridge that advertises only Gen1 must not get a
+    // Gen2 request (the merge-base override clamps to the bridge's LnkCap; relaxing the
+    // endpoint declaration does not relax the bridge). 0 from the helper means no bridge
+    // (upstream_key == 0) or an unreadable capability.
+    if upstream_key != 0 {
+        // SAFETY: `pci` is the lease's live PCI token; the helper only reads the bridge capabilities.
+        let max_gen = unsafe { nv_rs_pci_upstream_max_gen(pci) };
+        if max_gen < 2 {
+            // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 8) };
+            return false;
+        }
+    }
+    // Reserve recovery storage and a module reference BEFORE any hardware read/write:
+    // if the card has no recoverable identity, the table is full or the module cannot
+    // be pinned, leave the link untouched.
+    if !guard.reserve_pcie_gen2_recovery(upstream_key, bridge_dsn) {
+        // SAFETY: the lease keeps pci live for the diagnostic note.
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 10) };
+        return false;
+    }
+    // Snapshot the original endpoint/bridge target speeds before touching hardware:
+    // the latch must not be programmed unless both pre-change targets are known.
+    let (mut gpu_tls, mut upstream_tls) = (0u32, 0u32);
+    // SAFETY: `pci` is the lease's live PCI token and both out-pointers reference live stack locals.
+    if unsafe { nv_rs_pci_link_get_target_gen(pci, &mut gpu_tls, &mut upstream_tls) } != 0 {
+        guard.cancel_pcie_gen2_recovery();
+        return false;
+    }
+    if !(1..=5).contains(&gpu_tls) || upstream_tls > 5 {
+        guard.cancel_pcie_gen2_recovery();
+        return false;
+    }
+    let orig_speed = match guard.read32(NV_XVE_LINK_CONTROL_STATUS) {
+        Ok(st) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(st) => (st >> 16) & 0xf,
+        _ => {
+            guard.cancel_pcie_gen2_recovery();
+            return false;
+        }
+    };
+    if !(1..=5).contains(&orig_speed) {
+        guard.cancel_pcie_gen2_recovery();
+        return false;
+    }
+    let backup = match read_gen2_backup(&mut *guard, &mut crate::gpu::gen2_delay_us) {
+        Ok(Some(backup)) => backup,
+        Ok(None) => {
+            guard.cancel_pcie_gen2_recovery();
+            // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 2) };
+            return false;
+        }
+        Err(_) => {
+            guard.cancel_pcie_gen2_recovery();
+            // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 1) };
+            return false;
+        }
+    };
+    if !guard.store_pcie_gen2_recovery(PcieGen2Retained {
+        backup,
+        gpu_tls,
+        upstream_tls,
+        orig_speed,
+        upstream_key,
+        upstream_locator,
+        upstream_restored: false,
+    }) {
+        guard.cancel_pcie_gen2_recovery();
+        return false;
+    }
+    if latch_gen2_declaration(&mut *guard, &backup, &mut crate::gpu::gen2_delay_us).is_err() {
+        // `latch_gen2_declaration` already attempted its own rollback; keep the
+        // record pending so the caller refuses bring-up and a retry restores.
+        // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 1) };
+        return false;
+    }
+    // SAFETY: `pci` is the lease's live PCI token; the helper only writes the PCIe capability/TLS words it validates.
+    let target_err = unsafe { nv_rs_pci_link_set_target_and_retrain(pci, 2, 2) } != 0;
+    if !target_err {
+        if let Some(settled) = wait_gen2_link_settled(guard, 2) {
+            // Log the exact status word that satisfied the settle check, packed into
+            // non-overlapping fields: tag bit 16, settled speed bits 8..11, width bits
+            // 0..5 (width up to x32 fits; speed and width never collide with the tag).
+            // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_LEGACY_PCIE_GEN2_UNLOCK,
+                    (1 << 16) | (((settled >> 16) & 0xf) << 8) | ((settled >> 20) & 0x3f),
+                )
+            };
+            return true;
+        }
+    }
+    let bar0_ok = restore_gen2_unlock(&mut *guard, &backup, &mut crate::gpu::gen2_delay_us).is_ok();
+    // SAFETY: `pci` is the lease's live PCI token; the helper only writes the PCIe capability/TLS words it validates.
+    let tls_ok =
+        unsafe { nv_rs_pci_link_restore_target_and_retrain(pci, gpu_tls, upstream_tls) } == 0;
+    // Effective speed alone does not prove BAR0 or both targets were restored:
+    // clear the record only when both rollback operations succeeded and settled.
+    if bar0_ok && tls_ok && wait_gen2_link_settled(guard, orig_speed).is_some() {
+        guard.clear_pcie_gen2_retained();
+    }
+    // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, if target_err { 3 } else { 4 })
+    };
+    false
+}
+/// Restores the BAR0 registers and target link speeds captured by
+/// [`apply_opt_in_pcie_gen2_unlock`]; returns false (keeping the recovery record)
+/// unless the link settles back at the pre-latch speed.
+#[inline(never)]
+fn restore_pcie_gen2_unlock(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> bool {
+    let Some(retained) = guard.pcie_gen2_retained() else {
+        return true;
+    };
+    if !restore_gen2_record_with_io(pci, &mut *guard, retained) {
+        return false;
+    }
+    guard.clear_pcie_gen2_retained();
+    true
+}
+
+/// Restores one retained Gen2 snapshot over an arbitrary register backend (runtime
+/// `LockedGpuRegisters`, or removal-time `DirectPciRegIo` while BAR0 is still mapped).
+/// Returns true only when BAR0 restore, both target writes and the bounded
+/// training-clear + pre-latch speed check all succeeded; the caller clears the record.
+pub(crate) fn restore_gen2_record_with_io<R: nv_rs_core::gpu::registers::RegisterIo>(
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+    retained: nv_rs_core::gpu::pcie_bif::PcieGen2Retained,
+) -> bool {
+    // Replay the saved bridge target only into the bridge the snapshot was captured on.
+    // SAFETY: `pci` is the lease's live PCI token; the helper only reads the bridge BDF.
+    if unsafe { nv_rs_pci_upstream_bridge_key(pci) } != retained.upstream_key {
+        return false;
+    }
+    // The saved link targets are restored even when the BAR0 readback failed: an
+    // upstream port must not keep the opt-in target for a later occupant. Both steps
+    // must be confirmed before the caller may clear the record.
+    let bar0_ok = nv_rs_core::gpu::pcie_bif::restore_gen2_unlock(io, &retained.backup, &mut crate::gpu::gen2_delay_us).is_ok();
+    // The captured pair is restored as it was captured (no new-request bridge cap clamp).
+    // SAFETY: the lease keeps pci live and the helper validates both target fields.
+    let tls_ok = unsafe {
+        nv_rs_pci_link_restore_target_and_retrain(pci, retained.gpu_tls, retained.upstream_tls)
+    } == 0;
+    if !bar0_ok || !tls_ok {
+        return false;
+    }
+    if wait_gen2_link_settled(io, retained.orig_speed).is_none() {
+        return false;
+    }
+    // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 5) };
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MemoryRestoreGate {
     AllowSameBindingOrVerified,
@@ -2796,6 +3047,7 @@ const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0025;
 /// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
 const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
 const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
+const NOTE_LEGACY_PCIE_GEN2_UNLOCK: u32 = 0x4c47_0025;
 /// `0x100ce0` on a legacy board that is refused because no memory size was measured.
 const NOTE_LEGACY_NO_VRAM: u32 = 0x4c47_0020;
 #[cfg(not(nv_rs_edu_guest))]
@@ -3080,6 +3332,40 @@ fn exec_legacy_mmio_ops(
     })
 }
 
+/// Recover before bus mastering, PMU recovery or the GP100 flush page, even with
+/// the unlock disabled. The common first-open path handles bridge-only obligations.
+#[inline(never)]
+fn recover_pcie_gen2_before_setup(
+    lease: &GpuLease,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    if guard.pcie_gen2_unresolved() && !guard.retry_pcie_gen2_identity() {
+        restore_retained_memory_baselines(lease, pci, guard, true);
+        // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 6) };
+        return Err(-5);
+    }
+    if guard.pcie_gen2_retained().is_some() && !restore_pcie_gen2_unlock(pci, guard) {
+        restore_retained_memory_baselines(lease, pci, guard, true);
+        return Err(-5);
+    }
+    match guard.retire_pcie_gen2_recovery_if_gone() {
+        crate::gpu::Gen2RetireVerdict::CardUnrestored => {
+            restore_retained_memory_baselines(lease, pci, guard, true);
+            // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 7) };
+            return Err(-5);
+        }
+        crate::gpu::Gen2RetireVerdict::BridgeUnverifiable => {
+            // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 9) };
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Live pre-GSP bring-up for Maxwell (`GM107`–`GM206`) and Pascal (`GP100`–`GP108`),
 /// wired directly to `nv_rs_core::gpu::legacy_hal::{chip, mmu_v1, mmu_v2_pascal, pre_gsp_boot, fifo}`.
 ///
@@ -3098,6 +3384,7 @@ fn boot_maxwell_pascal_pre_gsp(
     }
     // SAFETY: sleepable first-open context with no register lock held.
     let mut guard = unsafe { lease.lock_register_io()? };
+    recover_pcie_gen2_before_setup(lease, &mut guard)?;
     let owner_slot = crate::gpu_registry::key_for(lease)?.index() as usize;
     let (page, baseline) = prepare_gp100_runtime_flush(owner_slot, &mut guard)?;
     drop(guard);
@@ -4351,6 +4638,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let pci = lease.pci_token();
+    if profile.id != ChipId::Gp100 || !runtime || level == 0 {
+        // SAFETY: the live lease is in sleepable startup with no register guard held.
+        let mut guard = unsafe { lease.lock_register_io()? };
+        recover_pcie_gen2_before_setup(lease, &mut guard)?;
+    }
     #[cfg(not(nv_rs_edu_guest))]
     let gm107_elcg_mode = if level != 0 && runtime && profile.id == ChipId::Gm107 {
         nv_rs_core::gpu::maxwell_elcg::ElcgMode::from_param(unsafe { nv_rs_gm107_elcg() })
@@ -4641,6 +4933,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     // What ACR answered, or `None` when it did not run.
     let mut acr: Option<Result<u32, i32>> = None;
+
+    // Opt-in PCIe Gen2 declaration latch (P106-090/P104-100 Pascal mining cards, #397).
+    // Placed after the HBM/GDDR5X opt-ins so those error exits cannot strand the latch;
+    // a pending Gen2 record was already retried right after acquiring the register guard.
+    // A failed apply unwinds earlier HBM/GDDR5X tuning and leaves the record pending.
+    // SAFETY: `nv_rs_pcie_gen2_unlock` only reads the module parameter and has no preconditions.
+    if runtime && profile.id.is_pascal() && unsafe { nv_rs_pcie_gen2_unlock() } != 0 {
+        if !apply_opt_in_pcie_gen2_unlock(pci, &mut guard)
+            && guard.pcie_gen2_retained().is_some()
+        {
+            // Latch rollback was not confirmed; unwind earlier memory tuning, keep the
+            // record pending and fail closed.
+            restore_retained_memory_baselines(lease, pci, &mut guard, false);
+            return Err(-5);
+        }
+    }
+
     let mut fault_intr_on = false;
     let init_res: Result<(u64, bool), i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
@@ -4735,6 +5044,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         Ok(pair) => pair,
         Err(err) => {
             restore_retained_memory_baselines(lease, pci, &mut guard, false);
+            if guard.pcie_gen2_retained().is_some() {
+                let _ = restore_pcie_gen2_unlock(pci, &mut guard);
+            }
             // A diagnostic start (`bringup=`) leaves the interrupt on however it ends.
             if runtime && fault_intr_on {
                 mask_pascal_fault_intr(&mut guard);
@@ -4814,6 +5126,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     // Cannot confirm all PMC interrupt banks are masked: fail
                                     // closed instead of entering degraded polled-only mode.
                                     restore_retained_memory_baselines(lease, pci, &mut g, false);
+                                    let _ = restore_pcie_gen2_unlock(pci, &mut g);
                                     drop(g);
                                     return Err(if mask_status == NvStatus(0xf) {
                                         -19
@@ -4875,6 +5188,29 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 {
                     restore_retained_memory_baselines(lease, pci, &mut guard, false);
                     mask_pascal_fault_intr(&mut guard);
+                }
+                let mut cleanup_err: Option<i32> = None;
+                if lease.pcie_gen2_backup_pending() {
+                    match lease.lock_register_io() {
+                        Ok(mut g) => {
+                            if !restore_pcie_gen2_unlock(pci, &mut g) {
+                                cleanup_err = Some(-5);
+                            }
+                        }
+                        Err(lock_err) => cleanup_err = Some(lock_err),
+                    }
+                }
+                if let Some(cleanup_err) = cleanup_err {
+                    // The snapshot stays pending; log the cleanup failure separately and
+                    // return the original activation error unchanged.
+                    // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+                    unsafe {
+                        nv_rs_bringup_note(
+                            pci,
+                            NOTE_LEGACY_PCIE_GEN2_UNLOCK,
+                            0x0010_0000 | (cleanup_err as u32 & 0xffff),
+                        )
+                    };
                 }
                 // The activation error is the one to return; an unload that failed or was skipped is
                 // in the log.
@@ -5233,6 +5569,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             }
                             RetainedGddr5xLookup::None => {}
                         }
+                        if !restore_pcie_gen2_unlock(pci, &mut g) && restore_err.is_none() {
+                            restore_err = Some(-5);
+                        }
                         mask_pascal_fault_intr(&mut g);
                     }
                     Err(err) => {
@@ -5245,6 +5584,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             RetainedGddr5xLookup::None
                         ) && restore_err.is_none()
                         {
+                            restore_err = Some(err);
+                        }
+                        if lease.pcie_gen2_backup_pending() && restore_err.is_none() {
                             restore_err = Some(err);
                         }
                     }
@@ -5273,7 +5615,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         restore_err = Some(-5);
     }
     let has_verified_gddr5x = matches!(gddr5x_state, RetainedGddr5xLookup::Verified(_));
-    if has_gp100_hbm || has_verified_gddr5x {
+    let has_pcie_gen2 = lease.pcie_gen2_backup_pending();
+    if has_gp100_hbm || has_verified_gddr5x || has_pcie_gen2 {
         match unsafe { lease.lock_register_io() } {
             Ok(mut g) => {
                 if let Some(base) = lease.gp100_hbm_baseline() {
@@ -5291,6 +5634,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     } else if restore_err.is_none() {
                         restore_err = Some(-5);
                     }
+                }
+                if has_pcie_gen2 && !restore_pcie_gen2_unlock(pci, &mut g) && restore_err.is_none() {
+                    restore_err = Some(-5);
                 }
             }
             Err(err) => {
@@ -7534,6 +7880,21 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 // - Maxwell (GM107-GM206) / Pascal (GP100-GP108) -> pre-GSP legacy_hal bring-up & runtime.
                 // - Volta (GV100) -> existing pre-GSP faithful first-open path (100% unchanged).
                 let boot = lease.boot()?;
+                // Common pre-dispatch PCIe Gen2 recovery: discharge any outstanding
+                // bridge-side obligation handed off by a verified-restored card that
+                // moved away from this GPU's upstream bridge. Runs while the device is
+                // powered and startup is serialized, independent of architecture and
+                // of `pcie_gen2_unlock`; a failed restore keeps the obligation and
+                // its pin and fails the open closed before any arch bring-up writes.
+                {
+                    let mut guard = lease.lock_register_io()?;
+                    match guard.restore_pcie_gen2_bridge_obligation() {
+                        crate::gpu::Gen2BridgeObligationState::Failed => return Err(-5),
+                        // Note 5 is emitted by the restore helper itself on success.
+                        crate::gpu::Gen2BridgeObligationState::Restored => {}
+                        crate::gpu::Gen2BridgeObligationState::NothingPending => {}
+                    }
+                }
                 open_trace_note(lease.pci_token(), 0x04);
                 let boot_id =
                     nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot.boot0, boot.boot42);
@@ -7819,6 +8180,185 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 }
 
 #[cfg(test)]
+mod gen2_restore_tests {
+    use super::restore_gen2_record_with_io;
+    use nv_rs_abi::NvStatus;
+    use nv_rs_core::gpu::pcie_bif::{
+        NV_VSEC_HIER, NV_XP3G_OVR0, NV_XP3G_OVR3, NV_XP3G_VAL0, NV_XP3G_VAL3,
+        NV_XP_LINK_CONFIG_0, NV_XP_LTSSM_CONTROL, NV_XVE_LINK_CONTROL_STATUS,
+        NV_XVE_PRIV_MISC_1, PcieGen2Backup, PcieGen2Retained,
+    };
+    use nv_rs_core::gpu::registers::RegisterIo;
+
+    unsafe extern "C" {
+        fn fixture_gen2_link_reset();
+        fn fixture_gen2_link_fail_tls_readback(fail: i32);
+        fn fixture_gen2_link_calls() -> i32;
+        fn fixture_gen2_link_restore_calls_get() -> i32;
+    }
+
+    const LINK_GEN1: u32 = (1 << 16) | (4 << 20);
+
+    /// Register model of the BAR0 latch block with one injectable fault: `stuck` makes an
+    /// acknowledged write leave that word unchanged (write returns success, value stays).
+    struct RestoreMock {
+        priv_misc1: u32,
+        vsec_hier: u32,
+        ltssm: u32,
+        link_config0: u32,
+        xp3g_ovr0: u32,
+        xp3g_ovr3: u32,
+        xp3g_val0: u32,
+        xp3g_val3: u32,
+        link_status: u32,
+        stuck: Option<u32>,
+    }
+
+    impl RestoreMock {
+        fn latched() -> Self {
+            Self {
+                priv_misc1: 0xc0b4_ad00,
+                vsec_hier: 0x1,
+                ltssm: 6,
+                link_config0: 0x2004_5800,
+                xp3g_ovr0: 1,
+                xp3g_ovr3: 4,
+                xp3g_val0: 0,
+                xp3g_val3: 0x0020_0000,
+                link_status: LINK_GEN1,
+                stuck: None,
+            }
+        }
+    }
+
+    impl RegisterIo for RestoreMock {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.link_status,
+                NV_XVE_PRIV_MISC_1 => self.priv_misc1,
+                NV_VSEC_HIER => self.vsec_hier,
+                NV_XP_LTSSM_CONTROL => self.ltssm,
+                NV_XP_LINK_CONFIG_0 => self.link_config0,
+                NV_XP3G_OVR0 => self.xp3g_ovr0,
+                NV_XP3G_OVR3 => self.xp3g_ovr3,
+                NV_XP3G_VAL0 => self.xp3g_val0,
+                NV_XP3G_VAL3 => self.xp3g_val3,
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if self.stuck == Some(offset) {
+                return Ok(());
+            }
+            match offset {
+                NV_XVE_PRIV_MISC_1 => self.priv_misc1 = value,
+                NV_VSEC_HIER => self.vsec_hier = value,
+                NV_XP_LTSSM_CONTROL => self.ltssm = value,
+                NV_XP_LINK_CONFIG_0 => self.link_config0 = value & !1,
+                NV_XP3G_OVR0 => self.xp3g_ovr0 = value,
+                NV_XP3G_OVR3 => self.xp3g_ovr3 = value,
+                NV_XP3G_VAL0 => self.xp3g_val0 = value,
+                NV_XP3G_VAL3 => self.xp3g_val3 = value,
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn retained_gen1() -> PcieGen2Retained {
+        PcieGen2Retained {
+            backup: PcieGen2Backup {
+                priv_misc1: 0xc0b4_0500,
+                vsec_hier: 0,
+                ltssm: 0,
+                link_config0: 0x2008_5800,
+                xp3g_ovr0: 0,
+                xp3g_ovr3: 0,
+                xp3g_val0: 0,
+                xp3g_val3: 0,
+            },
+            gpu_tls: 1,
+            upstream_tls: 0,
+            orig_speed: 1,
+            upstream_key: 0,
+            upstream_locator: 0,
+            upstream_restored: false,
+        }
+    }
+
+    fn link_reset() {
+        // SAFETY: fixture stubs touch only test-local state and take no pointers.
+        unsafe { fixture_gen2_link_reset() };
+    }
+    fn link_fail_tls_readback() {
+        // SAFETY: fixture stub sets a test-local flag and takes only an integer.
+        unsafe { fixture_gen2_link_fail_tls_readback(1) };
+    }
+    fn link_calls() -> i32 {
+        // SAFETY: fixture stub reads a test-local counter and takes no pointers.
+        unsafe { fixture_gen2_link_calls() }
+    }
+    fn restore_calls() -> i32 {
+        // SAFETY: fixture stub reads a test-local counter and takes no pointers.
+        unsafe { fixture_gen2_link_restore_calls_get() }
+    }
+
+    #[test]
+    fn restore_confirms_only_after_bar0_and_tls_readback_even_at_saved_speed() {
+        let retained = retained_gen1();
+
+        // Clean restore: BAR0 words match their readback, TLS target write confirmed by
+        // readback, link already at the saved Gen1 speed -> confirmed.
+        link_reset();
+        let mut io = RestoreMock::latched();
+        assert!(restore_gen2_record_with_io(
+            core::ptr::null_mut(),
+            &mut io,
+            retained
+        ));
+        assert_eq!(link_calls(), 1);
+        // The captured pair is written through the restore helper, not the clamped
+        // new-request helper (a saved endpoint target above the bridge LnkCap must
+        // still be restored).
+        assert_eq!(restore_calls(), 1);
+
+        // Fault injection A (BAR0): the write to PRIV_MISC_1 is acknowledged but leaves
+        // the latch bit set. The link already reports the saved Gen1 speed; the restore
+        // must still fail so the caller keeps the recovery record pending.
+        link_reset();
+        let mut io = RestoreMock::latched();
+        io.stuck = Some(NV_XVE_PRIV_MISC_1);
+        assert!(!restore_gen2_record_with_io(
+            core::ptr::null_mut(),
+            &mut io,
+            retained
+        ));
+        assert_eq!(io.priv_misc1 & (1 << 15), 1 << 15);
+        // The saved link targets are still restored even though the BAR0 readback
+        // failed: an upstream port must not keep the opt-in target for a later
+        // occupant. The record stays pending because BAR0 did not confirm.
+        assert_eq!(link_calls(), 1);
+        assert_eq!(restore_calls(), 1);
+
+        // Fault injection B (TLS): BAR0 restore succeeds and the link already reports the
+        // saved Gen1 speed, but the TLS readback mismatch is reported -> not confirmed.
+        link_reset();
+        link_fail_tls_readback();
+        let mut io = RestoreMock::latched();
+        assert!(!restore_gen2_record_with_io(
+            core::ptr::null_mut(),
+            &mut io,
+            retained
+        ));
+        assert_eq!(link_calls(), 1);
+        // BAR0 words were restored; the failure came from the TLS readback check.
+        assert_eq!(io.priv_misc1, 0xc0b4_0500);
+
+        link_reset();
+    }
+}
+
+#[cfg(test)]
 mod pm_verify_tests {
     use super::{
         fixture_live_dma, fixture_mmio_disable, fixture_mmio_enable, fixture_mmio_get,
@@ -7933,6 +8473,38 @@ mod pm_verify_tests {
                 drop(Box::from_raw(self.raw.cast::<MaybeUninit<gpu::KernelGpu>>()));
                 let _ = &self.mmio;
             }
+        }
+    }
+
+    #[test]
+    fn pascal_gen2_restore_failure_precedes_bus_master_and_pmu_setup() {
+        use nv_rs_core::gpu::legacy_hal::chip::profile_for_chip;
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        for (chip, boot) in [(ChipId::Gp104, 0x1340_0000), (ChipId::Gp106, 0x1360_0000)] {
+            let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, boot);
+            let lease = gpu.lease();
+            // SAFETY: this test owns the live fixture and holds no register lock.
+            let mut guard = unsafe { lease.lock_register_io() }.unwrap();
+            let mut retained = super::gen2_restore_tests::retained_gen1();
+            // The fixture has no upstream bridge. A mismatched key must block replay.
+            retained.upstream_key = 1 << 63;
+            assert!(guard.store_pcie_gen2_recovery(retained));
+            drop(guard);
+
+            let before = gpu.writes();
+            assert_eq!(
+                super::boot_maxwell_pascal_pre_gsp_inner(
+                    &lease, profile_for_chip(chip), 1, true, None
+                ),
+                Err(-5)
+            );
+            assert_eq!(gpu.writes(), before);
+            // SAFETY: the fixture is still live and the failed start released its guard.
+            let mut guard = unsafe { lease.lock_register_io() }.unwrap();
+            assert_eq!(guard.read(0x88004).unwrap() & 4, 0);
+            assert_eq!(guard.pcie_gen2_retained(), Some(retained));
+            guard.clear_pcie_gen2_retained();
         }
     }
 

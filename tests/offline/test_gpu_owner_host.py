@@ -490,6 +490,9 @@ MOCK_PCI_H = """\
 #define PCI_FUNC(devfn) ((devfn) & 0x07u)
 #define PCI_EXP_LNKCAP 0x0c
 #define PCI_EXP_LNKCAP_SLS 0x0000000fu
+#define PCIBIOS_SUCCESSFUL 0
+#define PCI_EXP_LNKCTL 0x10
+#define PCI_EXP_LNKCTL_RL 0x0020
 #define PCI_EXP_LNKCTL2 0x30
 #define PCI_EXP_LNKCTL2_TLS 0x000fu
 #define PCI_CFG_SPACE_SIZE 256
@@ -1478,6 +1481,7 @@ void nv_rs_gpu_release_driver(void *storage) {
 }
 void nv_rs_gpu_retry_cleanup(void *storage) { (void)storage; M.retry_cleanup_calls++; }
 int nv_rs_gpu_retry_gp100_hbm_restore(void *storage) { (void)storage; M.hbm_restore_calls++; return 0; }
+int nv_rs_gpu_retry_pcie_gen2_restore(void *storage) { (void)storage; return 0; }
 int nv_rs_gpu_retry_gv100_p0_restore(void *storage) { (void)storage; M.p0_restore_calls++; return 0; }
 
 int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {

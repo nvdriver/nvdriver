@@ -422,6 +422,12 @@ static int fixture_gp104_write(u64 offset,u32 value)
 void fixture_register_reset(void){fixture_register_calls=0;fixture_register_value=0;}
 unsigned fixture_register_accesses(void){return fixture_register_calls;}
 #include "vram_model.h"
+int nv_rs_pci_dsn_capable(struct nv_rs_pci *p){return p && p->dsn != 0;}
+/* No upstream PCIe bridge in the fixture. */
+u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *p){(void)p;return 0;}
+u64 nv_rs_pci_upstream_bridge_locator(struct nv_rs_pci *p){(void)p;return 0;}
+u64 nv_rs_pci_upstream_bridge_dsn(struct nv_rs_pci *p){(void)p;return 0;}
+int nv_rs_pci_upstream_bridge_dsn_capable(struct nv_rs_pci *p){(void)p;return 0;}
 u64 nv_rs_pci_dsn(struct nv_rs_pci *p){return p ? p->dsn : 0;}
 void fixture_pci_set_dsn(struct nv_rs_pci *p,u64 dsn){p->dsn=dsn;}
 int nv_rs_pci_upstream_identity(struct nv_rs_pci *p,u64 *bdf_key_out,u32 *vid_did_out,u64 *dsn_out)
