@@ -29,6 +29,33 @@ int main(void){
  CHECK(!lease->timer_irq.held&&second_lease->timer_irq.held);
  nv_rs_pci_timer_irq_unlock(second_lease,second_flags);
  CHECK(!second_lease->timer_irq.held);
+ /* A peer's BAR1 window maps into the accessing GPU's DMA space, only inside the peer's BAR1 (SD-3566). */
+ {
+  u64 dma=7,bar=second.start;
+  CHECK(nv_rs_pci_map_peer_mmio(NULL,second_lease,bar,4096,&dma)==-EINVAL);
+  CHECK(nv_rs_pci_map_peer_mmio(lease,NULL,bar,4096,&dma)==-EINVAL);
+  CHECK(nv_rs_pci_map_peer_mmio(lease,lease,p.start,4096,&dma)==-EINVAL);
+  CHECK(nv_rs_pci_map_peer_mmio(lease,second_lease,bar,0,&dma)==-EINVAL);
+  CHECK(nv_rs_pci_map_peer_mmio(lease,second_lease,bar,4096,NULL)==-EINVAL);
+  CHECK(nv_rs_pci_map_peer_mmio(lease,second_lease,bar-4096,4096,&dma)==-EINVAL);
+  CHECK(nv_rs_pci_map_peer_mmio(lease,second_lease,bar,second.length+1,&dma)==-EINVAL);
+  CHECK(nv_rs_pci_map_peer_mmio(lease,second_lease,bar+second.length,4096,&dma)==-EINVAL);
+  CHECK(nv_rs_pci_map_peer_mmio(lease,second_lease,UINT64_MAX-4095,8192,&dma)==-EINVAL);
+  CHECK(peer_maps==0&&dma==7);
+  second.disconnected=true;CHECK(nv_rs_pci_map_peer_mmio(lease,second_lease,bar,4096,&dma)==-ENODEV);second.disconnected=false;
+  p.disconnected=true;CHECK(nv_rs_pci_map_peer_mmio(lease,second_lease,bar,4096,&dma)==-ENODEV);p.disconnected=false;
+  CHECK(peer_maps==0&&dma==7);
+  peer_iova_fail=true;CHECK(nv_rs_pci_map_peer_mmio(lease,second_lease,bar,second.length,&dma)==-EIO&&dma==7);peer_iova_fail=false;
+  CHECK(peer_maps==1);
+  CHECK(!nv_rs_pci_map_peer_mmio(lease,second_lease,bar+4096,second.length-4096,&dma));
+  CHECK(dma==peer_iova_next&&peer_maps==2&&peer_last_dev==&p.dev&&peer_last_addr==bar+4096);
+  CHECK(peer_last_size==second.length-4096&&peer_last_dir==DMA_BIDIRECTIONAL&&peer_last_attrs==DMA_ATTR_SKIP_CPU_SYNC);
+  /* the unmap goes to the accessing device, also once it is gone */
+  p.disconnected=true;nv_rs_pci_unmap_peer_mmio(lease,dma,second.length-4096);p.disconnected=false;
+  CHECK(peer_unmaps==1&&peer_last_dev==&p.dev&&peer_last_addr==dma&&peer_last_size==second.length-4096);
+  nv_rs_pci_unmap_peer_mmio(NULL,dma,4096);nv_rs_pci_unmap_peer_mmio(lease,dma,0);CHECK(peer_unmaps==1);
+  CHECK(!mmio_reads&&!mmio_writes);
+ }
  nv_rs_pci_put(second_lease);
  CHECK(second.references==1&&!second.enables&&!second.region&&!second.mappings&&allocations==2);
  u64 mapped=1,physical=2,extent=3;

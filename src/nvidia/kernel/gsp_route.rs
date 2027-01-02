@@ -16669,6 +16669,9 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
 /// VRAM; a V100's nvdriver window as far as `bar1_identity_bytes` says). The mapping GPU's PTEs then point there with
 /// the system-memory aperture: a PCIe write to the peer's BAR (no mailbox, nothing asked of GSP-RM). `None`: not
 /// such a pair, or outside the window (the caller then uses the peer aperture).
+///
+/// Where a translating IOMMU refuses raw-BAR P2P, two GA10x GPUs with the `force_p2p` opt-in bit 0x800 get the
+/// window as mapped into `local`'s IOMMU domain instead (stock divergence SD-3566, [`crate::peer_iova`]).
 #[inline(never)]
 pub(crate) fn pcie_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
     if !ga10x_gpu(local)
@@ -16679,7 +16682,12 @@ pub(crate) fn pcie_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) ->
     {
         return None;
     }
+    // SAFETY: every caller holds `nv_rs_rmapi_node_lock`, which both gates read under.
     if !unsafe { crate::rmapi_node::pcie_p2p_allowed(local, owner) } {
+        // SAFETY: as above.
+        if unsafe { crate::rmapi_node::pcie_p2p_remap_allowed(local, owner) } {
+            return crate::peer_iova::bar1_bus_addr(local, owner, vram_off, len);
+        }
         return None;
     }
     let end = vram_off.checked_add(len)?;

@@ -1246,6 +1246,12 @@ impl nvlink_gsp::ProbeLog for NvlinkLog {
     }
 }
 
+/// A new [`Ga10xGpu::probe`]: 1, 2, ... for the module's life (0 is a record no boot set up).
+pub(crate) fn next_probe() -> u64 {
+    static PROBES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    PROBES.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// Allocates a heap-backed [`Ga10xGpu`] without staging it on the stack, initializing all
 /// non-zero-valid fields of [`Ga10xGpu::vf`] via raw pointer writes before constructing `Heap`.
 #[inline(never)]
@@ -1298,6 +1304,9 @@ fn alloc_ga10x_gpu() -> Option<Heap<Ga10xGpu>> {
 /// One GA10x GPU. Allocated on the heap via [`alloc_ga10x_gpu`] (zeroed plus in-place `vf` init).
 pub(crate) struct Ga10xGpu {
     pub gpu_id: u32,
+    /// This record's probe of its GPU: unique for the module's life ([`next_probe`]), so a GPU removed and probed again
+    /// is told apart from its earlier probe even with the same ID and device handle (peer IOVA windows, SD-3566).
+    pub probe: u64,
     /// Linux PAGE_SIZE used by nv_rs_rmapi_os_page_dma, independent of GPU pages.
     pub host_page_size: u64,
     pub pci: *mut c_void,
@@ -8408,6 +8417,8 @@ fn boot(
         );
         return Err(ga10x_gsp::EOPNOTSUPP);
     }
+    // Reuse a live window's binding generation while the node lock protects the table.
+    let probe = crate::peer_iova::owner_probe(gpu_id, pci as usize);
     #[cfg(not(test))]
     drop(reserve_guard);
     // set once the boot reaches its first step that can start firmware on a falcon, or when teardown could not confirm
@@ -8435,6 +8446,7 @@ fn boot(
         let g = h.get();
         g.ev = ev.into_raw();
         g.gpu_id = gpu_id;
+        g.probe = probe;
         g.pci = pci;
         g.init_ns = ga10x_gsp::now_ns();
         g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
@@ -8991,6 +9003,10 @@ fn end_with_restore(
                 }
             }
             dma_leaked |= s.dma_leaked.load(Ordering::Acquire);
+            // its windows into peers' BAR1 leave its IOMMU domain once its DMA is confirmed stopped; otherwise they
+            // stay mapped like its other DMA mappings, so that no IOVA a stray access may use goes to another mapping
+            // (stock divergence SD-3566)
+            crate::peer_iova::local_ends(gpu_id, stopped && !dma_leaked);
             unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
             if stopped && !dma_leaked {
                 unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
@@ -9080,6 +9096,9 @@ fn end_with_restore(
         }
     }
     if removing {
+        // no new peer address comes from its BAR1; other GPUs' windows into it stay until they end, since their page
+        // tables may still hold addresses there (SD-3566)
+        crate::peer_iova::owner_removed(gpu_id);
         // No later boot can retain another capture: `nv_rs_remove` refuses new opens and joins the runtime worker
         // (`nv_rs_gpu_owner_runtime_stop`), so a boot that lost its GPU has retired before this last `end`.
         ga10x_gsp::drop_retained_logs(gpu_id);
@@ -9115,6 +9134,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
                 h.get().quarantine_skipped_teardown();
                 s.retire_gpu(h.into_raw());
             }
+            crate::peer_iova::local_ends(gpu_id, false);
             s.pci_token.store(0, Ordering::Relaxed);
             s.dma_leaked.store(true, Ordering::Relaxed);
             s.state.store(QUARANTINED, Ordering::Release);
@@ -9170,7 +9190,7 @@ pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
             drained &= s.gpu.load(Ordering::Relaxed).is_null();
         }
     }
-    drained
+    drained && crate::peer_iova::retry_retained(gpu_id)
 }
 
 /// Reports the PM/AER quarantine state for `gpu_id`'s GA10x slot.
@@ -9221,6 +9241,8 @@ pub(crate) fn end_all() {
             _ => {}
         }
     }
+    // Retained windows still require a confirmed DMA stop.
+    crate::peer_iova::release_all();
     // Suspend leaves the GPU unpublished with its capture retained; unload must still free it.
     ga10x_gsp::drop_all_retained_logs();
 }

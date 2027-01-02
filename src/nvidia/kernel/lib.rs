@@ -97,6 +97,8 @@ mod gsp_retire;
 #[cfg(not(nv_rs_edu_guest))]
 mod gsp_route;
 #[cfg(not(nv_rs_edu_guest))]
+mod peer_iova;
+#[cfg(not(nv_rs_edu_guest))]
 mod gv100_objbus_load;
 #[allow(dead_code)]
 mod gv11b_platform;

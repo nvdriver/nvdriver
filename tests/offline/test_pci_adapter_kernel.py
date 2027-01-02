@@ -376,6 +376,13 @@ int dma_set_mask_and_coherent(struct device *dev, u64 mask);
 int dma_set_mask(struct device *dev, u64 mask);
 u64 dma_get_mask(struct device *dev);
 int dma_set_max_seg_size(struct device *dev, unsigned int size);
+enum dma_data_direction { DMA_BIDIRECTIONAL = 0 };
+#define DMA_ATTR_SKIP_CPU_SYNC (1UL << 5)
+dma_addr_t dma_map_resource(struct device *dev, phys_addr_t phys, size_t size,
+                            enum dma_data_direction dir, unsigned long attrs);
+int dma_mapping_error(struct device *dev, dma_addr_t addr);
+void dma_unmap_resource(struct device *dev, dma_addr_t addr, size_t size,
+                        enum dma_data_direction dir, unsigned long attrs);
 #endif
 """
 
@@ -1004,6 +1011,18 @@ int dma_set_mask(struct device *dev, u64 mask) {
 }
 u64 dma_get_mask(struct device *dev) { return dev->dma_mask; }
 int dma_set_max_seg_size(struct device *dev, unsigned int size) { dev->max_seg_size = size; return 0; }
+/* The peer BAR1 mapping (SD-3566) is exercised by src/nvidia/kernel/pci-fixtures.c; no test here maps one. */
+dma_addr_t dma_map_resource(struct device *dev, phys_addr_t phys, size_t size,
+                            enum dma_data_direction dir, unsigned long attrs) {
+    (void)dev; (void)phys; (void)size; (void)dir; (void)attrs;
+    abort();
+}
+int dma_mapping_error(struct device *dev, dma_addr_t addr) { (void)dev; (void)addr; abort(); }
+void dma_unmap_resource(struct device *dev, dma_addr_t addr, size_t size,
+                        enum dma_data_direction dir, unsigned long attrs) {
+    (void)dev; (void)addr; (void)size; (void)dir; (void)attrs;
+    abort();
+}
 
 bool pm_runtime_enabled(struct device *dev) { (void)dev; return M.pm_rt_enabled > 0; }
 void pm_runtime_disable(struct device *dev) { (void)dev; M.pm_rt_enabled--; }

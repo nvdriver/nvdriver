@@ -3683,3 +3683,52 @@ void nv_rs_pci_mmu_invalidate_unlock(struct nv_rs_pci *p)
 {
     mutex_unlock(&p->mmu_invalidate_lock);
 }
+
+/* Maps [phys, phys + size) of `owner`'s BAR1 into `local`'s DMA address space, so that `local`'s engines reach
+ * `owner`'s video memory over PCIe behind a translating IOMMU, as stock's nv_dma_map_peer does with
+ * dma_map_resource (approach of the nv_rs_pci_map_peer_bar1 helper in nvdriver PR #3240). The range must lie inside
+ * `owner`'s BAR1 resource. *dma gets the bus address of its first byte. 0; -EINVAL for bad arguments or a range
+ * outside BAR1; -ENODEV when either device is removed; -EIO when the DMA API refuses the mapping. Process context:
+ * takes `local`'s access mutex. Stock divergence SD-3566. */
+int nv_rs_pci_map_peer_mmio(struct nv_rs_pci *local, struct nv_rs_pci *owner, u64 phys, u64 size, u64 *dma)
+{
+    struct pci_dev *peer;
+    resource_size_t start, len;
+    dma_addr_t addr;
+    int error = 0;
+
+    if (!local || !owner || local == owner || !dma || !size || phys + size < phys)
+        return -EINVAL;
+    peer = owner->pdev;
+    start = pci_resource_start(peer, nv_rs_pci_bar_index(peer, 1));
+    len = pci_resource_len(peer, nv_rs_pci_bar_index(peer, 1));
+    if (!start || phys < start || phys - start >= len || size > len - (phys - start))
+        return -EINVAL;
+    if (nv_rs_pci_is_removed(owner))
+        return -ENODEV;
+    mutex_lock(&local->access);
+    if (nv_rs_pci_is_removed(local)) {
+        error = -ENODEV;
+    } else {
+        addr = dma_map_resource(&local->pdev->dev, (phys_addr_t)phys, (size_t)size,
+                                DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+        if (dma_mapping_error(&local->pdev->dev, addr))
+            error = -EIO;
+        else
+            *dma = (u64)addr;
+    }
+    mutex_unlock(&local->access);
+    return error;
+}
+
+/* Unmaps what nv_rs_pci_map_peer_mmio mapped. Also once `local` is marked removed: its lease, and with it the device,
+ * is still held, and the IOMMU mapping must not outlive it. */
+void nv_rs_pci_unmap_peer_mmio(struct nv_rs_pci *local, u64 dma, u64 size)
+{
+    if (!local || !size)
+        return;
+    mutex_lock(&local->access);
+    dma_unmap_resource(&local->pdev->dev, (dma_addr_t)dma, (size_t)size, DMA_BIDIRECTIONAL,
+                       DMA_ATTR_SKIP_CPU_SYNC);
+    mutex_unlock(&local->access);
+}

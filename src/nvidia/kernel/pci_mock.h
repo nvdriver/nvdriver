@@ -355,6 +355,25 @@ static int dma_set_mask(struct device*d,u64 mask){if(fail_at==6)return -EIO;d->s
 /* The device's max DMA segment size (the mock maps no scatterlists). */
 static void dma_set_max_seg_size(struct device*d,unsigned int size){(void)d;(void)size;}
 static u64 dma_get_mask(struct device*d){return d->stream;}
+/* dma_map_resource for a peer's BAR: hands out IOVAs from `peer_iova_next` (or fails while `peer_iova_fail` is
+ * set) and records the last call; dma_unmap_resource records its call too. */
+typedef u64 phys_addr_t;
+#define DMA_BIDIRECTIONAL 0
+#define DMA_ATTR_SKIP_CPU_SYNC (1UL << 5)
+#define DMA_MAPPING_ERROR (~(dma_addr_t)0)
+static unsigned int peer_maps,peer_unmaps;
+static bool peer_iova_fail;
+static dma_addr_t peer_iova_next=0x7f0000000000ULL;
+static struct device *peer_last_dev;
+static u64 peer_last_addr,peer_last_size;
+static unsigned long peer_last_attrs;
+static int peer_last_dir=-1;
+static dma_addr_t dma_map_resource(struct device*d,phys_addr_t phys,size_t size,int dir,unsigned long attrs)
+{peer_maps++;peer_last_dev=d;peer_last_addr=phys;peer_last_size=size;peer_last_dir=dir;peer_last_attrs=attrs;
+ return peer_iova_fail?DMA_MAPPING_ERROR:peer_iova_next;}
+static int dma_mapping_error(struct device*d,dma_addr_t addr){(void)d;return addr==DMA_MAPPING_ERROR;}
+static void dma_unmap_resource(struct device*d,dma_addr_t addr,size_t size,int dir,unsigned long attrs)
+{peer_unmaps++;peer_last_dev=d;peer_last_addr=addr;peer_last_size=size;peer_last_dir=dir;peer_last_attrs=attrs;}
 static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
 static void pci_set_master(struct pci_dev*p){if(!p->ignore_set_master)p->master=true;}
 static void pci_clear_master(struct pci_dev*p){p->master=false;p->master_clears++;}

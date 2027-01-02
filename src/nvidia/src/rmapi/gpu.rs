@@ -16464,7 +16464,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let (gpu_a, gpu_b) = (entry_a.gpu_id, entry_b.gpu_id);
         if gpu_a != gpu_b
             && !crate::rmapi::client::SystemView::has_reciprocal_nvlink(&*self.gpus, gpu_a, gpu_b)
-            && !self.gpus.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+            && !self.gpus.pcie_p2p_reachable_pair(gpu_a, gpu_b)
         {
             return status::NOT_SUPPORTED;
         }

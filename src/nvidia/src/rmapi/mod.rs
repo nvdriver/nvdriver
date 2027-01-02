@@ -52,6 +52,7 @@ pub mod memory;
 pub mod node;
 pub mod nvml_ctrl;
 pub mod page_set;
+pub mod peer_iova;
 pub mod pid_info;
 pub mod power_log;
 pub mod prom_copy;

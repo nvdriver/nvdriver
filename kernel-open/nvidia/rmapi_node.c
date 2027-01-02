@@ -1684,12 +1684,13 @@ MODULE_PARM_DESC(wb_highorder_pool_mb,
 
 /*
  * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
- * unlocked; pass 0x211 to also opt into PCIe P2P Atomics).
+ * unlocked; pass 0x211 to also opt into PCIe P2P Atomics, 0x811 for GA10x P2P behind a
+ * translating IOMMU through the peer's BAR1 mapped with dma_map_resource, SD-3566).
  */
 unsigned int nv_rs_force_p2p = 0x11;
 module_param_named(force_p2p, nv_rs_force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
-                 "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
+                 "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics; 0x811 = GA10x P2P behind a translating IOMMU via dma_map_resource of the peer BAR1)");
 module_param_named(NVreg_ForceP2P, nv_rs_force_p2p, uint, 0444);
 
 /*

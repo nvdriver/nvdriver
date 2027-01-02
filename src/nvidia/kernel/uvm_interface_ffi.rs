@@ -4798,6 +4798,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
                     } else {
                         0
                     };
+                    // raw-BAR PCIe only: stock UVM's peer setup and external PTEs take the mailbox and peer-ID
+                    // route, which a pair that only the IOMMU remap reaches does not have (stock divergence SD-3566)
                     let ok = crate::rmapi_node::pcie_p2p_allowed(g_a, g_b);
                     match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
                         Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl, ok),
@@ -4835,6 +4837,23 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
             }
             Err(st) => st.0,
         }
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) fn with_test_peer_devices(ids: [u32; 2], run: impl FnOnce([u64; 2])) {
+    // SAFETY: this test exclusively owns the bridge registry. No registry borrow spans the query.
+    unsafe {
+        let session = iface_mut().session_create().unwrap().0;
+        let devices = ids.map(|id| {
+            let uuid = [(id >> 8) as u8; 16];
+            let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+            desc.gpu_id = id;
+            iface_mut().add_probed_gpu(desc).unwrap();
+            iface_mut().device_create(session, &uuid).unwrap()
+        });
+        run(devices);
+        assert_eq!(iface_mut().session_destroy(session, |_| {}).0, NvStatus::OK.0);
     }
 }
 

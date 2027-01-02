@@ -3449,6 +3449,76 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     assert!(node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
     node.gpus.facts_mut(gpu1_id).unwrap().boot0 = 0x1170_00a2; // GM107 lacks P2P mailbox
     assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+
+    // Behind a translating IOMMU a pair of GSP-RM GPUs gets the object only with the opt-in `force_p2p` bit 0x800
+    // (BAR1 through the IOMMU, stock divergence SD-3566); a pair with a pre-GSP GPU never does.
+    assert_eq!(free(&mut node, client, client, 0x5005), 0);
+    for id in [gpu0_id, gpu1_id] {
+        node.gpus.facts_mut(id).unwrap().boot0 = 0x1720_00a1; // GA102
+    }
+    node.gpus.set_translating_iommu(gpu1_id, true);
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5006, CLASS_P2P, &mut rev).0,
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.force_p2p =
+        crate::rmapi::client::FORCE_P2P_DEFAULT | crate::rmapi::client::FORCE_P2P_IOMMU_REMAP_BIT;
+    // with `ga10x_gsp=0` (`gsp_bringup`) there is no BAR1 mapping to give: the raw answer stands
+    node.gpus.bar1_remap_route = false;
+    assert!(!node.gpus.pcie_p2p_remap_pair(gpu0_id, gpu1_id));
+    assert!(!node.gpus.pcie_p2p_reachable_pair(gpu0_id, gpu1_id));
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5006, CLASS_P2P, &mut rev).0,
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.bar1_remap_route = true;
+    assert!(!node.gpus.pcie_p2p_allowed_pair(gpu0_id, gpu1_id));
+    assert!(node.gpus.pcie_p2p_reachable_pair(gpu0_id, gpu1_id));
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5006, CLASS_P2P, &mut rev).0,
+        0
+    );
+    assert_eq!(free(&mut node, client, client, 0x5006), 0);
+    // and 0x12b reports the pair as PCIe BAR1 P2P (READ | WRITE | PCI | BAR1)
+    let mut caps = [0u8; 8348];
+    caps[0..4].copy_from_slice(&gpu0_id.to_le_bytes());
+    caps[4..8].copy_from_slice(&gpu1_id.to_le_bytes());
+    caps[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::client::p2p_get_caps_v2(&node.gpus, &mut caps),
+        status::OK
+    );
+    assert_eq!(word(&caps, 0x84), 0x47);
+    // the Intel root-port erratum refuses the mapped path too, and the caps name it
+    let intel_port = |bdf| crate::rmapi::gpu::PciePort {
+        vendor: 0x8086,
+        device: 0x2f02,
+        bdf,
+    };
+    node.gpus.set_pcie_root_port(gpu0_id, intel_port(0x08));
+    node.gpus.set_pcie_root_port(gpu1_id, intel_port(0x10));
+    assert!(!node.gpus.pcie_p2p_reachable_pair(gpu0_id, gpu1_id));
+    assert_eq!(
+        crate::rmapi::client::p2p_get_caps_v2(&node.gpus, &mut caps),
+        status::OK
+    );
+    assert_eq!(word(&caps, 0x84), 0);
+    assert_eq!(caps[0x90..0x92], [3, 3]);
+    for id in [gpu0_id, gpu1_id] {
+        node.gpus
+            .set_pcie_root_port(id, crate::rmapi::gpu::PciePort::ABSENT);
+    }
+    assert!(node.gpus.pcie_p2p_reachable_pair(gpu0_id, gpu1_id));
+    // the bit alone, without Read/Write, is no P2P
+    node.gpus.force_p2p = crate::rmapi::client::FORCE_P2P_IOMMU_REMAP_BIT;
+    assert!(!node.gpus.pcie_p2p_reachable_pair(gpu0_id, gpu1_id));
+    node.gpus.force_p2p =
+        crate::rmapi::client::FORCE_P2P_DEFAULT | crate::rmapi::client::FORCE_P2P_IOMMU_REMAP_BIT;
+    node.gpus.facts_mut(gpu0_id).unwrap().boot0 = 0x1400_00a1; // GV100
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5007, CLASS_P2P, &mut rev).0,
+        status::NOT_SUPPORTED.0
+    );
 }
 
 /// 0x12b answers with the peer ids of the link that a P2P object made, and with none before and after it. NVIDIA's
