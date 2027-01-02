@@ -7874,6 +7874,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 kernel_ce::GP100_PCIE_PRESENT,
                 0,
             ))
+        } else if facts.has_gp107_four_copy_engines() {
+            // Four-copy GP107 boards advertise four logical copy engines; widen the mapping so a
+            // PCE that selects LCE3 is kept and GET_CE_PCE_MASK for CE3 matches the enumeration.
+            CeMapping::gp107_four_copy_mapping(arch, &words)
         } else {
             CeMapping::from_registers_for_arch(arch, &words)
         };
