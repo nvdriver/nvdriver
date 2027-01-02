@@ -113,6 +113,12 @@ fn rail_vid_valid(rail: LogicRail, vid_valid: &mut dyn FnMut(u32) -> bool) -> bo
     vid_valid(rail.target_uv) && vid_valid(rail.minimum_uv)
 }
 
+fn point_vid_valid(point: OperatingPoint, vid_valid: &mut dyn FnMut(u32) -> bool) -> bool {
+    validate_operating_point(point)
+        && point.rail.target_uv <= MAX_BOOST3_VOLTAGE_UV
+        && rail_vid_valid(point.rail, vid_valid)
+}
+
 fn is_safe_baseline(
     point: OperatingPoint,
     expected_baseline: OperatingPoint,
@@ -121,14 +127,12 @@ fn is_safe_baseline(
 ) -> bool {
     let clocks_within_baseline = clocks_at_or_below(point.clocks, expected_baseline.clocks);
     let touches_rated_clock = clocks_touch_or_exceed(point.clocks, rated.clocks);
-    validate_operating_point(point)
-        && validate_operating_point(expected_baseline)
+    point_vid_valid(point, vid_valid)
+        && point_vid_valid(expected_baseline, vid_valid)
         && !above_rated(point, rated)
         && clocks_within_baseline
         && rail_supports(point.rail, expected_baseline.rail)
         && (!touches_rated_clock || rail_supports(point.rail, rated.rail))
-        && rail_vid_valid(point.rail, vid_valid)
-        && rail_vid_valid(expected_baseline.rail, vid_valid)
 }
 
 fn recovery_bounds_valid(
@@ -136,9 +140,7 @@ fn recovery_bounds_valid(
     expected_baseline: OperatingPoint,
     vid_valid: &mut dyn FnMut(u32) -> bool,
 ) -> bool {
-    validate_operating_point(rated)
-        && rated.rail.target_uv <= MAX_BOOST3_VOLTAGE_UV
-        && rail_vid_valid(rated.rail, vid_valid)
+    point_vid_valid(rated, vid_valid)
         && is_safe_baseline(expected_baseline, expected_baseline, rated, vid_valid)
 }
 
@@ -311,9 +313,8 @@ impl TrackedOperatingPoint {
         mut vid_valid: impl FnMut(u32) -> bool,
     ) -> bool {
         self.is_confirmed()
-            && validate_operating_point(self.upper_bound)
-            && self.upper_bound.rail.target_uv <= MAX_BOOST3_VOLTAGE_UV
-            && rail_vid_valid(self.upper_bound.rail, &mut vid_valid)
+            && point_vid_valid(self.upper_bound, &mut vid_valid)
+            && point_vid_valid(rated, &mut vid_valid)
             && self.confirmed_clocks_at_or_above(rated.clocks)
             && self.confirmed_rail_supports(rated.rail)
     }
@@ -327,24 +328,22 @@ impl TrackedOperatingPoint {
 ///   [`execute_fail_closed_step_down`] first).
 /// - On `Ok(())`, marks `target` confirmed; on `Err(err)`, marks the cache unconfirmed via
 ///   `record_partial_transition`.
-pub fn track_transition<C, A>(
+pub fn track_transition<C, G, A>(
     ctx: &mut C,
     current: &mut TrackedOperatingPoint,
     target: OperatingPoint,
+    mut vid_valid: G,
     apply: A,
 ) -> Result<(), NvStatus>
 where
+    G: FnMut(u32) -> bool,
     A: FnOnce(&mut C, OperatingPoint, OperatingPoint) -> Result<(), NvStatus>,
 {
     if !current.is_confirmed() {
         return Err(NvStatus::INVALID_LOCK_STATE);
     }
     let from = current.upper_bound;
-    if !validate_operating_point(from)
-        || !validate_operating_point(target)
-        || from.rail.target_uv > MAX_BOOST3_VOLTAGE_UV
-        || target.rail.target_uv > MAX_BOOST3_VOLTAGE_UV
-    {
+    if !point_vid_valid(from, &mut vid_valid) || !point_vid_valid(target, &mut vid_valid) {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     match apply(ctx, from, target) {
@@ -1263,8 +1262,7 @@ pub fn select_refreshed_rated_point(
     // Validate `baseline` independently before merging or publishing so a malformed or off-grid
     // baseline can neither be silently repaired by `merge_rails` nor accepted alongside a valid
     // rated candidate.
-    let baseline_valid =
-        validate_operating_point(baseline) && rail_vid_valid(baseline.rail, &mut vid_valid);
+    let baseline_valid = point_vid_valid(baseline, &mut vid_valid);
     if !baseline_valid {
         return RatedRefreshOutcome::Invalidated {
             err: NvStatus::INVALID_ARGUMENT,
@@ -1314,7 +1312,7 @@ pub fn select_refreshed_rated_point(
             }),
         }
     };
-    let live_valid = validate_operating_point(live) && rail_vid_valid(live.rail, &mut vid_valid);
+    let live_valid = point_vid_valid(live, &mut vid_valid);
     if !live_valid || !clocks_at_or_below(live.clocks, peak_clocks) {
         return invalidated(live_valid.then_some(live.rail), &mut vid_valid);
     }
@@ -1326,11 +1324,9 @@ pub fn select_refreshed_rated_point(
         rail: merge_rails(live.rail, current_rated.rail),
     };
     let baseline_ok = is_safe_baseline(baseline, baseline, merged, &mut vid_valid);
-    if !validate_operating_point(merged)
+    if !point_vid_valid(merged, &mut vid_valid)
         || !baseline_ok
         || !rail_supports(merged.rail, baseline.rail)
-        || merged.rail.target_uv > MAX_BOOST3_VOLTAGE_UV
-        || !rail_vid_valid(merged.rail, &mut vid_valid)
     {
         return invalidated(Some(merged.rail), &mut vid_valid);
     }
@@ -4141,10 +4137,16 @@ mod tests {
         let mut ok_cur = TrackedOperatingPoint::confirmed(rated);
         let mut seen_pair = None;
         assert_eq!(
-            track_transition(&mut seen_pair, &mut ok_cur, boosted, |slot, from, to| {
-                *slot = Some((from, to));
-                Ok(())
-            }),
+            track_transition(
+                &mut seen_pair,
+                &mut ok_cur,
+                boosted,
+                test_vid_grid_ok,
+                |slot, from, to| {
+                    *slot = Some((from, to));
+                    Ok(())
+                }
+            ),
             Ok(())
         );
         assert_eq!(seen_pair, Some((rated, boosted)));
@@ -4327,9 +4329,13 @@ mod tests {
         let sub_same_rail = test_point(2_800_000, rated.rail.target_uv);
         let mut sr_cur = TrackedOperatingPoint::confirmed(sub_same_rail);
         assert_eq!(
-            track_transition(&mut (), &mut sr_cur, boosted, |_, _, _| Err(
-                NvStatus::NOT_SUPPORTED
-            )),
+            track_transition(
+                &mut (),
+                &mut sr_cur,
+                boosted,
+                test_vid_grid_ok,
+                |_, _, _| Err(NvStatus::NOT_SUPPORTED)
+            ),
             Err(NvStatus::NOT_SUPPORTED)
         );
         assert_eq!(sr_cur.upper_bound.clocks.gpc_khz, 3_746_000);
@@ -4361,7 +4367,7 @@ mod tests {
         // `lower_bound` to zero on failure so recovery never assumes clocks/rail stayed >= rated.
         let mut cur = TrackedOperatingPoint::confirmed(rated);
         assert_eq!(
-            track_transition(&mut (), &mut cur, boosted, |_, _, _| Err(
+            track_transition(&mut (), &mut cur, boosted, test_vid_grid_ok, |_, _, _| Err(
                 NvStatus::NOT_SUPPORTED
             )),
             Err(NvStatus::NOT_SUPPORTED)
@@ -4377,9 +4383,13 @@ mod tests {
         let sub_rated = test_point(2_800_000, 800_000);
         let mut chained = TrackedOperatingPoint::confirmed(sub_rated);
         assert_eq!(
-            track_transition(&mut (), &mut chained, boosted, |_, _, _| Err(
-                NvStatus::NOT_SUPPORTED
-            )),
+            track_transition(
+                &mut (),
+                &mut chained,
+                boosted,
+                test_vid_grid_ok,
+                |_, _, _| Err(NvStatus::NOT_SUPPORTED)
+            ),
             Err(NvStatus::NOT_SUPPORTED)
         );
         assert!(!chained.is_confirmed());
@@ -4389,15 +4399,25 @@ mod tests {
         // upper bound) must fail closed without calling `apply` until recovery re-confirms state.
         let mid_point = test_point(3_400_000, 950_000);
         assert_eq!(
-            track_transition(&mut (), &mut chained, mid_point, |_, _, _| {
-                unreachable!("must not run normal transition from unconfirmed cache")
-            }),
+            track_transition(
+                &mut (),
+                &mut chained,
+                mid_point,
+                test_vid_grid_ok,
+                |_, _, _| { unreachable!("must not run normal transition from unconfirmed cache") }
+            ),
             Err(NvStatus::INVALID_LOCK_STATE)
         );
         assert_eq!(
-            track_transition(&mut (), &mut chained, boosted, |_, _, _| {
-                unreachable!("must not treat retry to upper bound as a confirmed no-op")
-            }),
+            track_transition(
+                &mut (),
+                &mut chained,
+                boosted,
+                test_vid_grid_ok,
+                |_, _, _| {
+                    unreachable!("must not treat retry to upper bound as a confirmed no-op")
+                }
+            ),
             Err(NvStatus::INVALID_LOCK_STATE)
         );
         let mut log = std::vec::Vec::new();
@@ -5152,6 +5172,50 @@ mod tests {
             );
             assert_eq!(bad_cur, TrackedOperatingPoint::baseline(baseline));
         }
+
+        // `can_step_down_clocks_first` validates `rated` directly as well as `self`: a confirmed
+        // boosted point MUST NOT authorize `ZERO_POINT`, off-grid `rated`, or over-ceiling `rated`.
+        let valid_boosted_cur = TrackedOperatingPoint::confirmed(boosted);
+        assert!(valid_boosted_cur.can_step_down_clocks_first(rated, test_vid_grid_ok));
+        assert!(!valid_boosted_cur.can_step_down_clocks_first(ZERO_POINT, test_vid_grid_ok));
+        let mut offgrid_rated = rated;
+        offgrid_rated.rail.target_uv = 843_751;
+        assert!(!valid_boosted_cur.can_step_down_clocks_first(offgrid_rated, test_vid_grid_ok));
+        let mut overcap_rated = rated;
+        overcap_rated.rail.target_uv = MAX_BOOST3_VOLTAGE_UV + 6_250;
+        assert!(!valid_boosted_cur.can_step_down_clocks_first(overcap_rated, test_vid_grid_ok));
+
+        // `track_transition` validates both source and target against the board VID grid before
+        // invoking `apply`, leaving `current` unchanged when either endpoint is off-grid.
+        let mut offgrid_target = rated;
+        offgrid_target.rail.target_uv = 843_751;
+        let mut tt_cur = TrackedOperatingPoint::confirmed(rated);
+        let tt_before = tt_cur;
+        assert_eq!(
+            track_transition(
+                &mut (),
+                &mut tt_cur,
+                offgrid_target,
+                test_vid_grid_ok,
+                |_, _, _| unreachable!("must not invoke apply for off-grid target"),
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(tt_cur, tt_before);
+
+        let mut tt_offgrid_from = TrackedOperatingPoint::confirmed(offgrid_target);
+        let tt_from_before = tt_offgrid_from;
+        assert_eq!(
+            track_transition(
+                &mut (),
+                &mut tt_offgrid_from,
+                boosted,
+                test_vid_grid_ok,
+                |_, _, _| unreachable!("must not invoke apply for off-grid source"),
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(tt_offgrid_from, tt_from_before);
         assert!(matches!(
             select_refreshed_rated_point(
                 rated,
