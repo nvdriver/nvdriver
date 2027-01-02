@@ -197,10 +197,12 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
         sm = None if m else SMOKE_LINE_RE.match(s)
         if not (m or sm):
             m = COLON_LINE_RE.match(s)
+        marker = False  # a bare completion marker, not an individual check
         if sm:
             name = sm.group(1) or sm.group(3) or sm.group(4)
             status = "FAIL" if sm.group(2) == "FAIL" or sm.group(4) else "PASS"
             detail = sm.group(5).strip()
+            marker = sm.group(3) is not None
             # The producer sorts and prints exactly one successful reply from each worker.
             if name == "MULTIPROC_2X" and status == "PASS" and detail != "[(1, 'OK'), (2, 'OK')]":
                 status = "FAIL"
@@ -224,6 +226,8 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             escaped = name.replace("%", "%25").replace("#", "%23")
             key = escaped if n == 1 else f"{escaped}#{n}"
             checks[key] = {"status": status, "detail": detail}
+            if marker:
+                checks[key]["marker"] = True
     gsp_match = GSP_INIT_RE.search(log_text)
     # Older logs used "up" even on failure. Require both the success label
     # and a zero GSP_INIT_DONE status, without falling through to another GPU.
@@ -825,7 +829,11 @@ def compare_artifacts(
     # An arm must have exercised something: a PASS check or a passing suite summary. SKIP-only or
     # empty output proves nothing, so the comparison fails rather than passing on nothing.
     def _exercised(wl: dict[str, Any]) -> bool:
-        return any(c["status"] == "PASS" for c in wl["checks"].values()) or (
+        # A smoke completion marker is a suite verdict, not an individual check.
+        return any(
+            check["status"] == "PASS" and not check.get("marker")
+            for check in wl["checks"].values()
+        ) or (
             bool(wl["suite_jsons"]) and not wl["suite_failed"])
 
     config_strict = config_problems(stock_report, rust_report, same_invocation=same_invocation)
