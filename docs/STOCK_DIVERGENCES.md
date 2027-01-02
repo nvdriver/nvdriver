@@ -568,6 +568,48 @@ Existing entries keep their original numbers.
   `stock divergence SD-5333`).
 - **Status:** open.
 
+## SEC2
+
+### SD-5659 — GP104 rejects SEC2 EMEM larger than 64 KiB
+
+- **Stock:** In 580.178.04 `nv-kernel.o_binary`, `_nv055738rm` (0xa542b0) returns
+  `(EMEM_CFG & 0x1ff) << 8` bytes. `_nv034127rm` (0x70c0a2–0x70c125) and `_nv035051rm`
+  (0x3f50b0–0x3f50fb) check each transfer against the reported range and mask the
+  `EMEM_CTRL` offset with `0xfffc`.
+- **nvdriver:** Queue initialization returns `Error::Malformed` for a reported size above
+  64 KiB, even when both queues fit in the first 64 KiB.
+- **Why:** The mask maps offset `0x10000` to zero. Rejecting the configuration before
+  reading the init message avoids aliasing and leaves `MSG_TAIL` untouched.
+- **Stock's likely reason:** Stock may rely on firmware placing queues within the
+  addressable window even when the reported capacity is larger.
+- **Suspect it when:** Graphics bootstrap returns `Malformed` before the first command
+  and the low nine bits of `EMEM_CFG` (0x87abc) exceed `0x100`.
+- **Code:** `src/nvidia/src/gpu/gp104_sec2.rs` (`Bus::emem_bounds`, comment `stock divergence SD-5659`).
+- **Status:** open.
+
+### SD-5659b — GP104 rejects SEC2 `HWCFG1` shift counts `>= 32`
+
+- **Stock:** In 580.178.04 `nv-kernel.o_binary`, `_nv055741rm` (`0xa542e0`) reads
+  `HWCFG1` (`0x8712c`), extracts `field = (val >> 21) & 0x1f`, adds `8`, and executes
+  x86-64 `shl %cl, %eax` (`0xa54314`) with `%eax = 1`. Because `shl` masks `%cl` by
+  `0x1f`, `field` values `24..=31` wrap modulo 32 to `0..=7`, returning
+  `1 << ((field + 8) & 0x1f)` (`0x80` for `field = 31`). Note: the binary oracle
+  (`tools/check_gpu_sec2_gp104_binary.py`) exercises only `field = 31` in this range;
+  fields `24..=30` are inferred from the same `shl %cl, %eax` masking.
+- **nvdriver:** `Bus::emem_bounds` uses `1u32.checked_shl(exp).ok_or(Error::Malformed)?`
+  and returns `Error::Malformed` before reading `EMEM_CFG` (`0x87abc`) for `field`
+  `24..=31`.
+- **Why:** Wrapping the shift count produces bogus EMEM base addresses (`0x1..=0x80`)
+  that fail alignment or silently alias instead of failing closed on invalid register
+  state.
+- **Stock's likely reason:** An unchecked C shift (`1U << (field + 8)`) assumes hardware
+  keeps `HWCFG1[25:21]` below `24` (e.g., `0xca0e1136` yields `field = 16`, base
+  `0x100_0000`).
+- **Suspect it when:** Graphics bootstrap returns `Malformed` before reading `EMEM_CFG`
+  (`0x87abc`) and `HWCFG1` (`0x8712c`) bits `[25:21]` are `24..=31`.
+- **Code:** `src/nvidia/src/gpu/gp104_sec2.rs` (`Bus::emem_bounds`, comment `stock divergence SD-5659b`).
+- **Status:** open.
+
 ## GSP-RM events and RC
 
 ### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING
