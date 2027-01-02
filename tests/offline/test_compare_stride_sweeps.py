@@ -169,6 +169,23 @@ class CompareTests(unittest.TestCase):
             # 101.01 is outside 1 %: three pairs within 1 % is not met.
             self.assertEqual(self.run_tool(tmp / "a.csv", tmp / "b.csv", "--expect-within", "1:3").returncode, 1)
 
+    def test_largest_differences_rank_slowdowns_and_gains_by_factor(self):
+        def listed(*args):
+            done = self.run_tool(*args)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            block = done.stdout.split("largest differences", 1)[1].split("\n\n", 1)[0]
+            return [line.rsplit(" ", 1)[1] for line in block.splitlines()[1:]]
+
+        with TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a.csv", Path(tmp) / "b.csv"
+            a.write_text(sweep("a", 400, 400, [100] * 6))
+            b.write_text(sweep("b", 400, 400, [180, 190, 100, 25, 50, 200]))
+            # The 4x slowdown leads; 0.5 and 2 are the same factor and keep span order.
+            self.assertEqual(listed(a, b), ["0.2500", "0.5000", "2.0000", "1.9000", "1.8000", "1.0000"])
+            self.assertEqual(listed(a, b, "--top", "1"), ["0.2500"])
+            # Swapping the inputs inverts the ratios and lists the same pairs.
+            self.assertEqual(listed(b, a, "--top", "3"), ["4.0000", "2.0000", "0.5000"])
+
     def test_rows_that_cannot_be_a_measurement_are_an_input_error(self):
         good = sweep("a", 400, 400, [100, 200, 400])
         row = [line for line in good.splitlines() if line.startswith("sweep,")][-1]

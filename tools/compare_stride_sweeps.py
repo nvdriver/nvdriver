@@ -169,7 +169,8 @@ def main(argv=None):
     parser.add_argument("a")
     parser.add_argument("b")
     parser.add_argument("--within", default="1,2,5,10", help="tolerances in percent (default 1,2,5,10)")
-    parser.add_argument("--top", type=int, default=10, help="largest differences to list (default 10)")
+    parser.add_argument("--top", type=int, default=10,
+                        help="largest differences to list, by factor in either direction (default 10)")
     parser.add_argument("--csv", help="write one row per pair to this file")
     parser.add_argument("--expect-min-ratio", type=float, help="fail if any pair's B/A is below this")
     parser.add_argument("--expect-within", metavar="PCT:COUNT",
@@ -228,7 +229,8 @@ def main(argv=None):
     print("\nB / A, million reads/s, not scaled")
     print("\n".join(summary(ratios, tolerances)))
     print(f"largest differences (of {len(keys)}):")
-    for key in sorted(keys, key=lambda k: -abs(ratios[k] - 1))[:args.top]:
+    # By factor, not by ratio - 1: a slowdown never gets past -1 there, so a 1.9x gain would hide a 4x loss.
+    for key in sorted(keys, key=lambda k: -abs(math.log(ratios[k])))[:args.top]:
         print(f"  span {size(key[0]):>8}  stride {size(key[1]):>8}  addresses {key[0] // key[1]:>8}  "
               f"A {ma[key]:10.2f}  B {mb[key]:10.2f}  B/A {ratios[key]:.4f}")
 
