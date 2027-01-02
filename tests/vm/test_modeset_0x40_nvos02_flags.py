@@ -75,6 +75,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
                 extract_function(source, "static bool kms_scanout_vram_unresolved("),
                 extract_function(source, "static int kms_map_bar1("),
+                extract_function(source, "static bool kms_bar1_outside_pascal_window("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
                 "static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; (void)e; }",
                 extract_function(source, "static void kms_free_memory("),
@@ -103,6 +104,7 @@ typedef int64_t atomic64_t;
 #define MAX_ORDER 10U
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
 #define NV_RS_KMS_ALLOC_STATIC_BAR1 (1U << 30)
+#define NV_RS_KMS_BAR1_IDENTITY_BYTES (256ULL << 20)
 #define PAGE_SHIFT 12
 #define PAGE_SIZE 4096ULL
 #define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1ULL) & ~(PAGE_SIZE - 1ULL))
@@ -232,7 +234,7 @@ static int kms_quarantine_work;
 static unsigned long jiffies = 0;
 #define HZ 250UL
 #define pr_err(...) do { } while (0)
-struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
+struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; u32 arch_family; u64 bar1_size; bool is_gsp_rm; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
     bool rm_open; bool rm_disp_ready; bool hw_channels_ready;
@@ -290,6 +292,7 @@ static int live_vram_tokens = 0;
 static u32 last_vram_free_gpu = 0U;
 static int bar1_map_calls = 0;
 static int vram_alloc_calls = 0;
+static u64 mock_vram_alloc_off = 0;
 static int gsp_reg_calls = 0;
 static bool mock_fail_rm_alloc = false;
 static bool mock_static_full = false;
@@ -473,7 +476,7 @@ static int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 sz, u64 al, u32 fl,
     push_ev(EV_VRAM_ALLOC);
     if (mock_static_full)
         return -ENOMEM;
-    va->vram_offset = 0x06200000ULL;
+    va->vram_offset = mock_vram_alloc_off ? mock_vram_alloc_off : 0x06200000ULL;
     va->size = sz;
     va->token = mock_next_token++;
     va->bar1_phys = mock_bar1_base + va->vram_offset;
@@ -767,6 +770,31 @@ int run_tests(void) {
     mem = kms_alloc_memory(&dev, 65536ULL, 0, 0, NV_RS_KMS_ALLOC_STATIC_BAR1);
     mock_static_full = false;
     if (mem || last_alloc_owner != 0U || page_allocs != 0 || live_vram_tokens != 0) return 54;
+
+    /* 13. SD-5257: Pascal (0x131) with a 256 MiB identity BAR1 window. A scanout buffer that ends above the
+     *     window stays in VRAM with no static bar1_phys, and never goes to sysmem; one inside it keeps bar1_phys. */
+    dev.caps.arch_family = 0x131U;
+    dev.caps.bar1_size = NV_RS_KMS_BAR1_IDENTITY_BYTES;
+    reset_evs();
+    mock_vram_off = 0x20000000ULL;
+    mem = kms_alloc_memory(&dev, 65536ULL, 0, 0, 0);
+    if (!mem || !mem->is_vidmem || mem->vram_offset != 0x20000000ULL || mem->bar1_phys != 0ULL ||
+        mem->rm_ctxdma_handle == 0U || vram_alloc_calls != 0)
+        return 55;
+    kms_free_memory(&dev, mem);
+    dev.rm_disp_ready = false;
+    page_allocs = 0;
+    vram_alloc_calls = 0;
+    mock_vram_alloc_off = 0x20000000ULL;
+    mem = kms_alloc_memory(&dev, 65536ULL, 0, 0, 0);
+    if (!mem || !mem->is_vidmem || mem->vram_token == 0ULL || mem->bar1_phys != 0ULL || mem->pages ||
+        vram_alloc_calls != 1 || page_allocs != 0)
+        return 56;
+    kms_free_memory(&dev, mem);
+    mock_vram_alloc_off = 0;
+    mem = kms_alloc_memory(&dev, 65536ULL, 0, 0, 0);
+    if (!mem || !mem->is_vidmem || mem->bar1_phys != mock_bar1_base + 0x06200000ULL) return 57;
+    kms_free_memory(&dev, mem);
 
     return 0;
 }

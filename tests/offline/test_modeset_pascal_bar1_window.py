@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kms_alloc_memory() refuses a legacy Pascal buffer that ends above the BAR1 identity window (SD-5257).
+"""kms_alloc_memory() gives a legacy Pascal buffer that ends above the BAR1 identity window no bar1_phys (SD-5257).
 
 The identity map exists only on GP102-GP108 (not GP100, not GSP-RM) and only when BAR1 is at least 256 MiB.
 Below that size no map is built, so a buffer there must keep its bar1_phys address. This runs the driver's own

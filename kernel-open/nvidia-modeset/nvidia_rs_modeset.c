@@ -5372,7 +5372,6 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_mem_entry *entry;
 	u64 aligned_size, max_bytes;
 	u32 page_count, i;
-	bool pascal_window_reject = false;
 
 	if (!dev || size == 0)
 		return NULL;
@@ -5453,15 +5452,6 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				if (vram_size < aligned_size)
 					vram_size = aligned_size;
 
-				/* Pascal: the BAR1 identity window ends at 256 MiB; a buffer
-				 * above it cannot use bar1_phys. Free it and fall through. */
-				if (kms_bar1_outside_pascal_window(dev, vram_off, vram_size)) {
-					pascal_window_reject = true;
-					if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
-						ida_free(&dev->fb_slot_ida, slot);
-					goto rm_path_fallthrough;
-				}
-
 				/* BAR1 comes later, from kms_map_bar1() on the first CPU mapping. */
 				entry->fb_slot = slot;
 				entry->scanout_vram_valid = 1;
@@ -5500,7 +5490,6 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		}
 	}
 
-rm_path_fallthrough:
 	if (dev->rm_open && dev->caps.bar1_phys != 0 &&
 	    !(flags & (1U | NV_RS_KMS_ALLOC_FORCE_SYSMEM))) {
 		struct nv_rs_modeset_vram_alloc va;
@@ -5513,11 +5502,6 @@ rm_path_fallthrough:
 			kms_fail(0, "BAR1-mappable video memory 0x%llx: rc %d, size 0x%llx; falling back",
 				 aligned_size, va_rc, va.size);
 		if (va_rc == 0 && va.size >= aligned_size) {
-			if (kms_bar1_outside_pascal_window(dev, va.vram_offset, va.size)) {
-				nv_rs_modeset_vram_free(dev->gpu_id, va.token);
-				pascal_window_reject = true;
-				goto vram_path_fallthrough;
-			}
 			u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
 
 			entry->scanout_vram_valid = 1;
@@ -5530,7 +5514,10 @@ rm_path_fallthrough:
 			entry->mem.no_scanout = 0;
 			entry->mem.vram_offset = va.vram_offset;
 			entry->mem.vram_token = va.token;
-			entry->mem.bar1_phys = va.bar1_phys;
+			/* SD-5257: above the identity window the buffer stays in VRAM without a static BAR1
+			 * address; kms_map_bar1() maps it on the first CPU use. */
+			entry->mem.bar1_phys = kms_bar1_outside_pascal_window(dev, va.vram_offset, va.size) ?
+					       0 : va.bar1_phys;
 			entry->mem.refcount = 1;
 
 			if (dev->rm_disp_ready && dev->h_client != 0) {
@@ -5589,7 +5576,6 @@ rm_path_fallthrough:
 		}
 	}
 
-vram_path_fallthrough:
 	if (!(flags & NV_RS_KMS_ALLOC_STATIC_BAR1))
 		entry->mem.pages = kvcalloc(page_count, sizeof(struct page *), GFP_KERNEL);
 	if (!entry->mem.pages) {
@@ -5651,14 +5637,6 @@ vram_path_fallthrough:
 			kms_free_memory_entry(dev, entry);
 			return NULL;
 		}
-	}
-	/* Pascal: a buffer moved off the BAR1 window is sysmem now; it must still have a bound
-	 * ctxdma or the flip would skip its surface binding and report success. */
-	if (pascal_window_reject && !entry->mem.no_scanout &&
-	    dev->caps.window_channel_class < 0xc97eU &&
-	    entry->mem.rm_ctxdma_handle == 0U) {
-		kms_free_memory_entry(dev, entry);
-		return NULL;
 	}
 
 	mutex_lock(&nv_rs_kms_lock);
