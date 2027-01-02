@@ -99,10 +99,15 @@ const fn min_clocks(a: FllClocks, b: FllClocks) -> FllClocks {
 /// (`expected_baseline`, e.g. from `gp107_clock_transition::p8_idle_operating_point`): clocks at
 /// or below `expected_baseline`, rail supporting `expected_baseline.rail` while remaining at or
 /// below `rated` (and supporting `rated.rail` whenever any clock domain reaches `rated`).
-const fn is_safe_baseline(
+fn rail_vid_valid(rail: LogicRail, vid_valid: &mut dyn FnMut(u32) -> bool) -> bool {
+    vid_valid(rail.target_uv) && vid_valid(rail.minimum_uv)
+}
+
+fn is_safe_baseline(
     point: OperatingPoint,
     expected_baseline: OperatingPoint,
     rated: OperatingPoint,
+    vid_valid: &mut dyn FnMut(u32) -> bool,
 ) -> bool {
     let clocks_within_baseline = clocks_at_or_below(point.clocks, expected_baseline.clocks);
     let touches_rated_clock = point.clocks.gpc_khz >= rated.clocks.gpc_khz
@@ -116,13 +121,20 @@ const fn is_safe_baseline(
         && clocks_within_baseline
         && rail_supports(point.rail, expected_baseline.rail)
         && (!touches_rated_clock || rail_supports(point.rail, rated.rail))
+        && rail_vid_valid(point.rail, vid_valid)
+        && rail_vid_valid(expected_baseline.rail, vid_valid)
 }
 
-fn recovery_bounds_valid(rated: OperatingPoint, expected_baseline: OperatingPoint) -> bool {
+fn recovery_bounds_valid(
+    rated: OperatingPoint,
+    expected_baseline: OperatingPoint,
+    vid_valid: &mut dyn FnMut(u32) -> bool,
+) -> bool {
     validate_operating_point(rated)
         && !slaves_exceed_gpc(rated.clocks)
         && rated.rail.target_uv <= MAX_BOOST3_VOLTAGE_UV
-        && is_safe_baseline(expected_baseline, expected_baseline, rated)
+        && rail_vid_valid(rated.rail, vid_valid)
+        && is_safe_baseline(expected_baseline, expected_baseline, rated, vid_valid)
 }
 
 /// The point to assume after a transition from `cur` to `target` failed part-way: per
@@ -221,6 +233,11 @@ impl TrackedOperatingPoint {
 
     pub const fn is_confirmed(&self) -> bool {
         self.confirmed
+            && self.lower_bound.clocks.gpc_khz == self.upper_bound.clocks.gpc_khz
+            && self.lower_bound.clocks.xbar_khz == self.upper_bound.clocks.xbar_khz
+            && self.lower_bound.clocks.sys_khz == self.upper_bound.clocks.sys_khz
+            && self.lower_bound.rail.target_uv == self.upper_bound.rail.target_uv
+            && self.lower_bound.rail.minimum_uv == self.upper_bound.rail.minimum_uv
     }
 
     pub const fn is_at_baseline(&self) -> bool {
@@ -284,7 +301,7 @@ impl TrackedOperatingPoint {
     /// clocks-first recovery stages. Any unconfirmed state escalates straight to P8 baseline
     /// restoration.
     pub const fn can_step_down_clocks_first(&self, rated: OperatingPoint) -> bool {
-        self.confirmed
+        self.is_confirmed()
             && self.confirmed_clocks_at_or_above(rated.clocks)
             && self.confirmed_rail_supports(rated.rail)
     }
@@ -346,11 +363,12 @@ where
 /// or returns a point violating `is_safe_baseline`, confirmed bounds are invalidated
 /// (`[ZERO_POINT, MAX_POINT]`).
 #[allow(clippy::too_many_arguments)]
-pub fn execute_fail_closed_step_down<C, T, F, V, R, P>(
+pub fn execute_fail_closed_step_down<C, T, F, V, R, P, G>(
     ctx: &mut C,
     current: &mut TrackedOperatingPoint,
     rated: OperatingPoint,
     expected_baseline: OperatingPoint,
+    mut vid_valid: G,
     is_transport_failed: P,
     mut transition: T,
     mut set_fll_at_current_rail: F,
@@ -358,13 +376,14 @@ pub fn execute_fail_closed_step_down<C, T, F, V, R, P>(
     mut restore_baseline: R,
 ) -> FailClosedOutcome
 where
+    G: FnMut(u32) -> bool,
     P: Fn(&C) -> bool,
     T: FnMut(&mut C, OperatingPoint) -> Result<(), TransitionFailure>,
     F: FnMut(&mut C, OperatingPoint) -> Result<(), NvStatus>,
     V: FnMut(&mut C, LogicRail) -> Result<(), NvStatus>,
     R: FnMut(&mut C) -> Result<OperatingPoint, NvStatus>,
 {
-    if !recovery_bounds_valid(rated, expected_baseline) {
+    if !recovery_bounds_valid(rated, expected_baseline, &mut vid_valid) {
         return FailClosedOutcome::Failed {
             err: NvStatus::INVALID_ARGUMENT,
             clocks_lowered: false,
@@ -372,7 +391,12 @@ where
     }
     if current.is_confirmed()
         && ((current.is_at_baseline()
-            && is_safe_baseline(current.upper_bound, expected_baseline, rated))
+            && is_safe_baseline(
+                current.upper_bound,
+                expected_baseline,
+                rated,
+                &mut vid_valid,
+            ))
             || (current.upper_bound == rated && current.lower_bound == rated))
     {
         return FailClosedOutcome::AlreadyAtRated;
@@ -430,7 +454,9 @@ where
 
     if !is_transport_failed(ctx) {
         match restore_baseline(ctx) {
-            Ok(baseline) if is_safe_baseline(baseline, expected_baseline, rated) => {
+            Ok(baseline)
+                if is_safe_baseline(baseline, expected_baseline, rated, &mut vid_valid) =>
+            {
                 *current = TrackedOperatingPoint::baseline(baseline);
                 return FailClosedOutcome::RestoredToBaseline(first_err);
             }
@@ -1271,11 +1297,7 @@ pub fn select_refreshed_rated_point(
         } else {
             (baseline, current_rated)
         };
-        let valid_recovery = recovery_bounds_valid(recovery_rated, required_baseline)
-            && vid_valid(required_baseline.rail.target_uv)
-            && vid_valid(required_baseline.rail.minimum_uv)
-            && vid_valid(recovery_rated.rail.target_uv)
-            && vid_valid(recovery_rated.rail.minimum_uv);
+        let valid_recovery = recovery_bounds_valid(recovery_rated, required_baseline, vid_valid);
         RatedRefreshOutcome::Invalidated {
             err: NvStatus::INVALID_ARGUMENT,
             recovery: valid_recovery.then_some(InvalidatedRecovery {
@@ -1284,15 +1306,24 @@ pub fn select_refreshed_rated_point(
             }),
         }
     };
+    let live_structurally_in_peak = validate_operating_point(live)
+        && !slaves_exceed_gpc(live.clocks)
+        && clocks_at_or_below(live.clocks, peak_clocks);
     let live_vid_ok = vid_valid(live.rail.target_uv) && vid_valid(live.rail.minimum_uv);
-    if !validate_operating_point(live)
-        || slaves_exceed_gpc(live.clocks)
-        || !clocks_at_or_below(live.clocks, peak_clocks)
-        || !live_vid_ok
-    {
+    if !live_structurally_in_peak || !live_vid_ok {
+        let baseline_rejected = live_structurally_in_peak
+            && !is_safe_baseline(
+                baseline,
+                baseline,
+                OperatingPoint {
+                    clocks: live.clocks,
+                    rail: merge_rails(live.rail, current_rated.rail),
+                },
+                &mut vid_valid,
+            );
         return invalidated(
             (validate_operating_point(live) && live_vid_ok).then_some(live.rail),
-            false,
+            baseline_rejected,
             &mut vid_valid,
         );
     }
@@ -1303,7 +1334,7 @@ pub fn select_refreshed_rated_point(
         clocks: live.clocks,
         rail: merge_rails(live.rail, current_rated.rail),
     };
-    let baseline_ok = is_safe_baseline(baseline, baseline, merged);
+    let baseline_ok = is_safe_baseline(baseline, baseline, merged, &mut vid_valid);
     if !validate_operating_point(merged)
         || !baseline_ok
         || !rail_supports(merged.rail, baseline.rail)
@@ -3109,6 +3140,7 @@ mod tests {
                 &mut over_cur,
                 ov_rec_rated,
                 ov_req_base,
+                test_vid_grid_ok,
                 |_| false,
                 |_, _| unreachable!("invalidated state must escalate straight to P8"),
                 |_, _| unreachable!("invalidated state must escalate straight to P8"),
@@ -3317,6 +3349,7 @@ mod tests {
                 &mut cur_eq,
                 eq_rec_rated,
                 eq_req_base,
+                test_vid_grid_ok,
                 |_| false,
                 |_, _| unreachable!(),
                 |_, _| unreachable!(),
@@ -3335,6 +3368,7 @@ mod tests {
                 &mut cur_eq,
                 eq_rec_rated,
                 eq_req_base,
+                test_vid_grid_ok,
                 |_| false,
                 |_, _| unreachable!(),
                 |_, _| unreachable!(),
@@ -3500,6 +3534,24 @@ mod tests {
             select_refreshed_rated_point(
                 current,
                 Some(single_domain_touch),
+                peak.clocks,
+                baseline,
+                test_vid_grid_ok,
+            ),
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                recovery: None,
+            }
+        );
+        // Single-domain touch with an off-grid `minimum_uv` (781_251) MUST still return
+        // `recovery: None` — making the candidate less trustworthy must never authorize the
+        // previously rejected baseline (Astra regression).
+        let mut sdt_offgrid_min = single_domain_touch;
+        sdt_offgrid_min.rail.minimum_uv = 781_251;
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(sdt_offgrid_min),
                 peak.clocks,
                 baseline,
                 test_vid_grid_ok,
@@ -3917,6 +3969,7 @@ mod tests {
             &mut cur,
             reacquire,
             p8_baseline,
+            test_vid_grid_ok,
             |_| false,
             |dst, pt| {
                 *dst = Some(pt);
@@ -3969,6 +4022,7 @@ mod tests {
             &mut cur_down,
             lowered_rated,
             p8_baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| Err(TransitionFailure::Partial(NvStatus::NOT_SUPPORTED)),
             |_, _| unreachable!(),
@@ -4057,6 +4111,7 @@ mod tests {
             &mut su_cur,
             warm_refreshed,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| {
                 unreachable!("must not run clocks-first transition at sub-rated undervolted rail")
@@ -4086,6 +4141,7 @@ mod tests {
             &mut ser_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("must not raise clocks via transition from sub-rated plateau"),
             |_, _| unreachable!("must not raise clocks via FLL fallback from sub-rated plateau"),
@@ -4113,6 +4169,7 @@ mod tests {
             &mut eqb_cur,
             warm_eq_base_rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!(),
             |_, _| unreachable!(),
@@ -4136,6 +4193,7 @@ mod tests {
             &mut eqb_restore_cur,
             warm_eq_base_rated,
             lower_expected_base,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("rail below warm_eq_base_rated skips clocks-first transition"),
             |_, _| unreachable!(),
@@ -4162,6 +4220,7 @@ mod tests {
             &mut eq_cur,
             warm_equal_clk,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| {
                 unreachable!("must not run clocks-first transition at undervolted equal-clock rail")
@@ -4192,6 +4251,7 @@ mod tests {
             &mut sc_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("must not raise clocks from 2800 MHz to 3164 MHz during fault"),
             |_, _| unreachable!("must not raise clocks in two-phase fallback during fault"),
@@ -4229,6 +4289,7 @@ mod tests {
             &mut sr_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("must not risk raising clocks from 2800 to 3164 MHz during fault"),
             |_, _| unreachable!("must not risk raising clocks in two-phase fallback during fault"),
@@ -4294,6 +4355,7 @@ mod tests {
             &mut chained,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| {
                 unreachable!("must not run clocks-first transition with unconfirmed 800 mV rail")
@@ -4320,6 +4382,7 @@ mod tests {
             &mut cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |log, pt| {
                 log.push(("transition", pt.clocks.gpc_khz, pt.rail.target_uv));
@@ -4341,6 +4404,7 @@ mod tests {
             &mut cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
             |log, pt| {
@@ -4373,6 +4437,7 @@ mod tests {
             &mut partial_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |log, _| {
                 log.push("transition-partial");
@@ -4402,6 +4467,7 @@ mod tests {
             &mut fll_dead_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |dead| *dead,
             |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
             |dead, _| {
@@ -4426,6 +4492,7 @@ mod tests {
             &mut fll_dead_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("must not run clocks-first transition after FLL failure"),
             |_, _| unreachable!("must not run clocks-first fallback after FLL failure"),
@@ -4450,6 +4517,7 @@ mod tests {
             &mut cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
             |_, _| Ok(()),
@@ -4468,6 +4536,7 @@ mod tests {
                 &mut cur,
                 rated,
                 baseline,
+                test_vid_grid_ok,
                 |_| false,
                 |_, _| unreachable!(),
                 |_, _| unreachable!(),
@@ -4485,6 +4554,7 @@ mod tests {
             &mut cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |log, _| {
                 log.push("transition");
@@ -4519,6 +4589,7 @@ mod tests {
             &mut cur,
             warm_rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("must not run clocks-first transition at undervolted rail"),
             |_, _| unreachable!("must not program rated clocks at undervolted current rail"),
@@ -4551,6 +4622,7 @@ mod tests {
             &mut bp8_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("must not run clocks-first transition from below P8"),
             |_, _| unreachable!("must not run clocks-first fallback from below P8"),
@@ -4575,6 +4647,7 @@ mod tests {
             &mut bp8_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!(),
             |_, _| unreachable!(),
@@ -4598,6 +4671,7 @@ mod tests {
             &mut bp8_ok_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("must not run clocks-first transition from below P8"),
             |_, _| unreachable!("must not run clocks-first fallback from below P8"),
@@ -4637,6 +4711,7 @@ mod tests {
             &mut hw_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| Err(TransitionFailure::Partial(NvStatus::NOT_SUPPORTED)),
             |_, _| unreachable!(),
@@ -4675,6 +4750,7 @@ mod tests {
             &mut hw_uv_cur,
             warm_rated_uv,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("undervolted rail 843.75 mV < 862.5 mV skips direct transition"),
             |_, _| unreachable!("undervolted rail skips FLL fallback"),
@@ -4719,6 +4795,7 @@ mod tests {
             &mut hw_uv_fail_cur,
             warm_rated_uv,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!(),
             |_, _| unreachable!(),
@@ -4750,6 +4827,7 @@ mod tests {
             &mut post_fll_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |d| *d,
             |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
             |d, _| {
@@ -4773,6 +4851,7 @@ mod tests {
             &mut post_fll_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("unconfirmed state must not authorize direct transition"),
             |_, _| unreachable!("unconfirmed state must not authorize FLL fallback"),
@@ -4796,6 +4875,7 @@ mod tests {
             &mut ro_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |d| *d,
             |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
             |d, pt| {
@@ -4832,6 +4912,7 @@ mod tests {
                     &mut cur_bad,
                     bad_rated,
                     baseline,
+                    test_vid_grid_ok,
                     |_| false,
                     |_, _| unreachable!("invalid rated must not invoke transition"),
                     |_, _| unreachable!("invalid rated must not invoke set_fll_at_current_rail"),
@@ -4864,6 +4945,7 @@ mod tests {
                 &mut cur_bad_rst,
                 rated,
                 baseline,
+                test_vid_grid_ok,
                 |_| false,
                 |_, _| unreachable!(),
                 |_, _| unreachable!(),
@@ -4883,6 +4965,7 @@ mod tests {
                 &mut cur_cached_bad,
                 rated,
                 baseline,
+                test_vid_grid_ok,
                 |_| false,
                 |_, _| unreachable!(),
                 |_, _| unreachable!(),
@@ -4891,6 +4974,58 @@ mod tests {
             ),
             FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
         );
+        // Off-grid restored baseline (`781_251 uV`, neither `expected_baseline.rail` nor
+        // `rated.rail`) MUST be rejected rather than marked confirmed, and a cached off-grid
+        // baseline MUST NOT return `AlreadyAtRated` (Astra regression).
+        let offgrid_restored = OperatingPoint {
+            clocks: baseline.clocks,
+            rail: LogicRail {
+                target_uv: 781_251,
+                minimum_uv: 781_250,
+            },
+        };
+        let mut cur_og_rst = TrackedOperatingPoint::confirmed(boosted);
+        cur_og_rst.invalidate_confirmed_bounds();
+        assert_eq!(
+            execute_fail_closed_step_down(
+                &mut (),
+                &mut cur_og_rst,
+                rated,
+                baseline,
+                test_vid_grid_ok,
+                |_| false,
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_| Ok(offgrid_restored),
+            ),
+            FailClosedOutcome::Failed {
+                err: NvStatus::INVALID_LOCK_STATE,
+                clocks_lowered: false,
+            }
+        );
+        assert!(!cur_og_rst.is_confirmed());
+        let mut cur_cached_og = TrackedOperatingPoint::baseline(offgrid_restored);
+        assert_eq!(
+            execute_fail_closed_step_down(
+                &mut (),
+                &mut cur_cached_og,
+                rated,
+                baseline,
+                test_vid_grid_ok,
+                |_| false,
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_| Ok(baseline),
+            ),
+            FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+        );
+        // Contradictory `confirmed = true` with unequal bounds MUST NOT pass `is_confirmed()`.
+        let mut forged = TrackedOperatingPoint::confirmed(boosted);
+        forged.lower_bound = baseline;
+        assert!(!forged.is_confirmed());
+        assert!(!forged.can_step_down_clocks_first(rated));
         assert!(matches!(
             select_refreshed_rated_point(
                 rated,
@@ -4915,6 +5050,7 @@ mod tests {
             &mut cur_vfail,
             rated,
             baseline,
+            test_vid_grid_ok,
             |d| *d,
             |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
             |_, _| Ok(()),
@@ -4937,6 +5073,7 @@ mod tests {
             &mut cur_vfail,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("unconfirmed rail lower bound must not step directly to rated"),
             |_, _| unreachable!("unconfirmed rail lower bound must not run clocks-first FLL"),
@@ -4959,6 +5096,7 @@ mod tests {
             &mut wp8_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| Err(TransitionFailure::Partial(NvStatus::NOT_SUPPORTED)),
             |_, _| unreachable!(),
@@ -4976,6 +5114,7 @@ mod tests {
                 &mut wp8_cur,
                 rated,
                 baseline,
+                test_vid_grid_ok,
                 |_| false,
                 |_, _| unreachable!(),
                 |_, _| unreachable!(),
@@ -5001,6 +5140,7 @@ mod tests {
             &mut hm_cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| Err(TransitionFailure::Partial(NvStatus::NOT_SUPPORTED)),
             |_, _| unreachable!(),
@@ -5026,6 +5166,7 @@ mod tests {
             &mut cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
             |_, _| Err(NvStatus::INVALID_LOCK_STATE),
@@ -5047,6 +5188,7 @@ mod tests {
             &mut cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("must not run clocks-first transition after partial baseline fail"),
             |_, _| unreachable!("must not run clocks-first fallback after partial baseline fail"),
@@ -5075,6 +5217,7 @@ mod tests {
             &mut sv,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
             |_, _| Ok(()),
@@ -5097,6 +5240,7 @@ mod tests {
             &mut sv,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("must not run clocks-first transition with invalidated rail"),
             |_, _| unreachable!("must not run clocks-first fallback with invalidated rail"),
@@ -5121,6 +5265,7 @@ mod tests {
             &mut cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |dead| *dead,
             |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
             |dead, _| {
@@ -5147,6 +5292,7 @@ mod tests {
             &mut cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
             |_, _| Ok(()),
@@ -5169,6 +5315,7 @@ mod tests {
             &mut cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| true,
             |_, _| unreachable!(),
             |_, _| unreachable!(),
@@ -5183,6 +5330,7 @@ mod tests {
             &mut cur,
             rated,
             baseline,
+            test_vid_grid_ok,
             |_| true,
             |_, _| unreachable!(),
             |_, _| unreachable!(),
@@ -5228,6 +5376,7 @@ mod tests {
                 &mut cur,
                 rated,
                 baseline,
+                test_vid_grid_ok,
                 |_| false,
                 |_, _| Err(TransitionFailure::Partial(NvStatus::NOT_SUPPORTED)),
                 |_, _| unreachable!(),
@@ -5258,6 +5407,7 @@ mod tests {
             &mut base_cur,
             lower_rated,
             lower_baseline,
+            test_vid_grid_ok,
             |_| false,
             |log, pt| {
                 log.push(("transition", pt.clocks.gpc_khz));
@@ -5288,6 +5438,7 @@ mod tests {
             &mut zero_cur,
             ZERO_POINT,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| unreachable!("must not invoke transition with malformed rated"),
             |_, _| unreachable!("must not invoke set_fll_at_current_rail with malformed rated"),
@@ -5311,6 +5462,7 @@ mod tests {
             &mut uv_base_cur,
             warm_rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| Err(TransitionFailure::Partial(NvStatus::NOT_SUPPORTED)),
             |_, _| unreachable!(),
@@ -5338,6 +5490,7 @@ mod tests {
             &mut fll_base_cur,
             lower_rated,
             lower_baseline,
+            test_vid_grid_ok,
             |dead| *dead,
             |_, _| Err(TransitionFailure::Unchanged(NvStatus::NOT_SUPPORTED)),
             |dead, _| {
@@ -5366,6 +5519,7 @@ mod tests {
             &mut sub_base_cur,
             warm_rated,
             baseline,
+            test_vid_grid_ok,
             |_| false,
             |_, _| Err(TransitionFailure::Partial(NvStatus::NOT_SUPPORTED)),
             |_, _| unreachable!(),
