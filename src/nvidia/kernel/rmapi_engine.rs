@@ -3039,6 +3039,7 @@ pub struct LiveEngine {
     /// retry of `ensure_native_space_pdb` completes the retirement, recycles the root and
     /// rebuilds it before returning a root to the caller.
     pub native_space_pdb_quarantine: KernelVec<(u64, u64)>,
+    native_gr_mappings: KernelVec<(u64, GrRanges)>,
     /// True if the most recent failed default-space map could not confirm rollback of written PTEs.
     pub last_map_unconfirmed: bool,
     /// True if the most recent failed default-space map wrote at least one PTE before failing
@@ -3439,6 +3440,7 @@ impl LiveEngine {
             rm_default_pdb: 0,
             native_space_pdbs: KernelVec::new(),
             native_space_pdb_quarantine: KernelVec::new(),
+            native_gr_mappings: KernelVec::new(),
             last_map_unconfirmed: false,
             last_map_touched_ptes: false,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
@@ -3692,6 +3694,7 @@ impl LiveEngine {
         self.bar1_ext_cleared = false;
         self.native_space_pdbs.clear_and_free();
         self.native_space_pdb_quarantine.clear_and_free();
+        self.native_gr_mappings.clear_and_free();
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -5419,7 +5422,7 @@ impl LiveEngine {
         let maps_globals =
             self.uses_mmu_v2() && (self.bundle_cb_phys != 0 || self.pagepool_phys != 0 || self.attrib_cb_phys != 0);
         if maps_globals {
-            if let Err(st) = self.uvm_map_global_ctx_in_pde3(root) {
+            if let Err(st) = self.map_global_ctx_in_pde3(root, true) {
                 // Retire whatever tree the failed mapper left linked to `root` before the
                 // root page itself is recycled; never rewind `vram_cursor` here because the
                 // mapper can already have returned intermediate page tables to
@@ -5872,19 +5875,15 @@ impl LiveEngine {
             .as_slice()
             .iter()
             .any(is_root_detach);
+        if !still_pending {
+            self.native_gr_mappings.retain_unordered(|entry| entry.0 != root);
+        }
         !still_pending
     }
 
     fn is_default_pdb(&self, pde3: u64) -> bool {
         (self.rm_default_pdb != 0 && pde3 == self.rm_default_pdb)
-            || self
-                .native_space_pdbs
-                .iter()
-                .any(|&(_, pdb)| pde3 != 0 && pdb == pde3)
-            || self
-                .native_space_pdb_quarantine
-                .iter()
-                .any(|&(_, pdb)| pde3 != 0 && pdb == pde3)
+            || (pde3 != 0 && self.native_roots().any(|&(_, pdb)| pdb == pde3))
     }
 
     fn pt_floor(&self, is_default_root: bool) -> u64 {
@@ -8831,6 +8830,11 @@ impl LiveEngine {
     /// UVM-created entries, then flushes the bus and invalidates the GV100 MMU TLB.
     #[inline(never)]
     pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) -> Result<(), NvStatus> {
+        let native = self.native_roots().any(|&(_, root)| root == pde3);
+        self.map_global_ctx_in_pde3(pde3, native)
+    }
+
+    fn map_global_ctx_in_pde3(&mut self, pde3: u64, native: bool) -> Result<(), NvStatus> {
         use nv_rs_core::uvm::mmu_v2;
         use nv_rs_core::uvm::va_space::Protection;
 
@@ -8848,6 +8852,16 @@ impl LiveEngine {
         }
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
+        // Reserve storage before touching PTEs, including for a root still under construction.
+        let existing = self.native_gr_mappings.iter().position(|&(root, _)| root == pde3);
+        if native
+            && existing.is_none()
+            && !self
+                .native_gr_mappings
+                .reserve_total(self.native_gr_mappings.len().saturating_add(1))
+        {
+            return Err(status::NO_MEMORY);
+        }
         let st = self.map_ptes_in_pdb(pde3, &ranges, pages, false, |range, page| {
             mmu_v2::make_pte_4k(
                 globals[range].1 + page * mmu_v2::PAGE_4K,
@@ -8858,6 +8872,24 @@ impl LiveEngine {
         });
         if st != status::OK {
             return Err(st);
+        }
+        if native {
+            let mapped = GrRanges(ranges.map(|(base, count)| {
+                (count != 0).then(|| Extent {
+                    base,
+                    last: base + count * mmu_v2::PAGE_4K - 1,
+                })
+            }));
+            if let Some(index) = existing {
+                let current = &mut self.native_gr_mappings.as_mut_slice()[index].1;
+                for (slot, extent) in current.0.iter_mut().zip(mapped.0) {
+                    if extent.is_some() {
+                        *slot = extent;
+                    }
+                }
+            } else {
+                let _ = self.native_gr_mappings.push((pde3, mapped));
+            }
         }
         Ok(())
     }
@@ -12541,36 +12573,27 @@ impl LiveEngine {
     /// and clears (stock divergence SD-4006).
     #[inline(never)]
     pub fn native_gr_reserved_extent(&self, space_id: u64) -> GrRanges {
-        if space_id == 0
-            || !self
-                .native_space_pdbs
-                .as_slice()
-                .iter()
-                .chain(self.native_space_pdb_quarantine.as_slice().iter())
-                .any(|&(id, _)| id == space_id)
-        {
+        if space_id == 0 || !self.uses_mmu_v2() {
             return GrRanges::default();
         }
-        if !self.uses_mmu_v2() {
-            return GrRanges::default();
-        }
-        GrRanges(self.global_ctx_buffers_phys().map(|(base, phys, size)| {
-            (phys != 0).then_some(Extent { base, last: base + size - 1 })
-        }))
+        self.native_roots()
+            .find(|&&(id, _)| id == space_id)
+            .and_then(|&(_, root)| self.native_gr_mappings.iter().find(|&&(pdb, _)| pdb == root))
+            .map_or_else(GrRanges::default, |&(_, ranges)| ranges)
+    }
+
+    fn native_roots(&self) -> impl Iterator<Item = &(u64, u64)> {
+        self.native_space_pdbs.iter().chain(self.native_space_pdb_quarantine.iter())
     }
 
     /// Check the mapped buffers of the root supplied to the MMU writers (stock divergence SD-4006).
     #[inline(never)]
     pub fn gr_reserved_overlap(&self, pde3: u64, va_base: u64, va_end: u64) -> bool {
-        if pde3 == 0 || va_base >= va_end {
-            return false;
-        }
-        self.native_space_pdbs
-            .as_slice()
-            .iter()
-            .chain(self.native_space_pdb_quarantine.as_slice().iter())
-            .any(|&(id, root)| {
-                root == pde3 && self.native_gr_reserved_extent(id).overlaps(va_base, va_end - 1)
+        pde3 != 0
+            && va_base < va_end
+            && self.uses_mmu_v2()
+            && self.native_gr_mappings.iter().any(|&(root, ranges)| {
+                root == pde3 && ranges.overlaps(va_base, va_end - 1)
             })
     }
 
@@ -16338,9 +16361,7 @@ impl Engine for LiveEngine {
     fn native_space_pdb_cached(&self, _gpu: u32, space_id: u64) -> Option<u64> {
         // A quarantined root is still owned by this engine until its retirement is
         // confirmed, so the caller must keep it out of reuse and retry the release.
-        self.native_space_pdbs
-            .iter()
-            .chain(self.native_space_pdb_quarantine.iter())
+        self.native_roots()
             .find(|&&(id, _)| id == space_id)
             .map(|&(_, pdb)| pdb)
     }
@@ -28385,11 +28406,26 @@ mod tests {
     fn native_gr_reservation_blocks_client_map_and_clear_in_native_root() {
         let mock = MockPraminGuard::install();
 
-        // Only the bundle CB is initialised: the reservation covers exactly its range.
         let mut eng = v2_native_test_engine(&mock);
+        let early = eng.ensure_native_space_pdb(20).unwrap().unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(early, GOLDEN_BUNDLE_CB_VA, 0x50_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        // Only the bundle CB is initialised: the reservation covers exactly its range.
         eng.bundle_cb_phys = 0x40_0000;
         let space_id = 21u64;
         let root = eng.ensure_native_space_pdb(space_id).unwrap().unwrap();
+        assert_eq!(eng.native_gr_reserved_extent(20), GrRanges::default());
+        assert_eq!(
+            eng.unmap_in_pdb_checked(early, GOLDEN_BUNDLE_CB_VA, 0x1000, false),
+            status::OK
+        );
+        eng.uvm_map_global_ctx_in_pde3(early).unwrap();
+        assert_eq!(eng.native_gr_reserved_extent(20), eng.native_gr_reserved_extent(space_id));
+        eng.release_cached_native_space_pdb(20);
+
         let reserved = eng.native_gr_reserved_extent(space_id).0[0].unwrap();
         assert_eq!(reserved.base, GOLDEN_BUNDLE_CB_VA);
         assert_eq!(
@@ -28480,6 +28516,8 @@ mod tests {
         assert_eq!(mock.with(|m| m.read64(slot2)), expected_pte);
         assert!(!eng.gr_reserved_overlap(root2, 0x1_0010_0000, 0x1_0011_0000));
         assert!(eng.gr_reserved_overlap(root2, GOLDEN_PAGEPOOL_VA, GOLDEN_PAGEPOOL_VA + 0x1000));
+        assert!(!eng.gr_reserved_overlap(root, GOLDEN_PAGEPOOL_VA, GOLDEN_PAGEPOOL_VA + 0x1000));
+        assert!(eng.native_gr_reserved_extent(space_id).0[1].is_none());
         eng.release_cached_native_space_pdb(space_id);
         assert_eq!(eng.native_gr_reserved_extent(space_id), GrRanges::default());
         assert!(!eng.gr_reserved_overlap(root, GOLDEN_BUNDLE_CB_VA, GOLDEN_BUNDLE_CB_VA + 0x1000));
