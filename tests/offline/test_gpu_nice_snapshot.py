@@ -64,10 +64,10 @@ static void nv_rs_rmapi_lock_acquire(void)
     nv_rs_rmapi_lock.locked = true;
     g_rmapi_lock_acquires++;
 }
-static void mutex_unlock(struct mutex *m)
+static void nv_rs_rmapi_node_unlock(void)
 {
-    assert(m->locked);
-    m->locked = false;
+    assert(nv_rs_rmapi_lock.locked);
+    nv_rs_rmapi_lock.locked = false;
 }
 
 struct work_struct { int dummy; };
@@ -76,7 +76,7 @@ static struct delayed_work nv_rs_gpu_nice_work;
 static DEFINE_SPINLOCK(nv_rs_gpu_nice_sched_lock);
 static atomic_t nv_rs_gpu_nice_stopping = ATOMIC_INIT(0);
 static unsigned int g_queue_calls;
-static int NV_RS_SYSTEM_DFL_WQ;
+static int NV_RS_SYSTEM_PERCPU_WQ;
 static inline unsigned long msecs_to_jiffies(unsigned int ms) { return ms; }
 static inline bool delayed_work_pending(struct delayed_work *dw) { return dw->pending; }
 static inline void queue_delayed_work(int wq, struct delayed_work *dw, unsigned long delay)
@@ -366,7 +366,7 @@ int main(void)
     g_remove_last_on_drain = true;
     nv_rs_rmapi_lock_acquire();
     nv_rs_gpu_nice_sync_all_locked(false);
-    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_node_unlock();
     CHECK(!g_has_tracked && nv_rs_gpu_nice_snap_count == 0);
     run_tick();
     CHECK(!nv_rs_gpu_nice_work.pending);
