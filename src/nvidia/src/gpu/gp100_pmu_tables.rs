@@ -815,60 +815,22 @@ fn vfe(vb: &Vbios<'_>) -> Option<Vfe> {
         if vb.b(e + 0x17)? > 4 {
             return None;
         }
-        let next = usize::from(vb.b(e + 2)?);
-        if next != 0xff && !v.serialized(vb, next)? {
-            return None;
-        }
-        if ty == EQU_MINMAX
-            && (!v.serialized(vb, usize::from(vb.b(e + 11)?))?
-                || !v.serialized(vb, usize::from(vb.b(e + 12)?))?)
-        {
-            return None;
-        }
-        if ty == EQU_COMPARE
-            && (!v.serialized(vb, usize::from(vb.b(e + 15)?))?
-                || !v.serialized(vb, usize::from(vb.b(e + 16)?))?)
-        {
-            return None;
-        }
     }
-    // Reject cycles: resolve equations whose successors are resolved.
-    let mut resolved = [false; MAX_VFE_EQUATIONS];
-    loop {
-        let mut progress = false;
-        let mut pending = false;
-        let mut i = 0;
-        while i < v.ne {
-            if resolved[i] {
-                i += 1;
-                continue;
+    let equations = vb.rom.get(v.equ(0)..v.equ(v.ne))?.as_chunks::<VFE_EQUATION_BYTES>().0;
+    if !super::vfe_table::resolve(
+        |index| equations.get(usize::from(index)).copied(),
+        |row| row[0] != EQU_QUADRATIC_FXP,
+        |_, _| true,
+    ) {
+        return None;
+    }
+    // Omitted FXP rows can still name a serialized successor.
+    for row in equations {
+        if row[0] == EQU_QUADRATIC_FXP && row[2] != 0xff {
+            let next = equations.get(usize::from(row[2]))?;
+            if next[0] == EQU_QUADRATIC_FXP {
+                return None;
             }
-            let e = v.equ(i);
-            let ty = vb.b(e)?;
-            let next = usize::from(vb.b(e + 2)?);
-            let mut ready = next == 0xff || resolved[next];
-            if ty == EQU_MINMAX {
-                ready = ready
-                    && resolved[usize::from(vb.b(e + 11)?)]
-                    && resolved[usize::from(vb.b(e + 12)?)];
-            } else if ty == EQU_COMPARE {
-                ready = ready
-                    && resolved[usize::from(vb.b(e + 15)?)]
-                    && resolved[usize::from(vb.b(e + 16)?)];
-            }
-            if ready {
-                resolved[i] = true;
-                progress = true;
-            } else {
-                pending = true;
-            }
-            i += 1;
-        }
-        if !pending {
-            break;
-        }
-        if !progress {
-            return None;
         }
     }
     Some(v)
@@ -881,12 +843,6 @@ impl Vfe {
 
     fn equ(&self, i: usize) -> usize {
         self.at + self.hdr + self.var_n * self.var_sz + i * self.equ_sz
-    }
-
-    /// Whether equation `k` is written to the group: an enabled entry that `vfe_equ`
-    /// does not skip (type-4 FXP entries are omitted).
-    fn serialized(&self, vb: &Vbios<'_>, k: usize) -> Option<bool> {
-        Some(k < self.ne && vb.b(self.equ(k))? != EQU_QUADRATIC_FXP)
     }
 }
 
@@ -1592,11 +1548,6 @@ struct PwrDevices {
     phys_mask: u32,
     smask: u32,
     top: u16,
-    has_rel_table: bool,
-    /// True when the sub-group entries are safe to emit (always true when backed by a
-    /// VBIOS `PWR_CHRELATIONSHIP` table; for synthetic tables without one, true only
-    /// when type-2 `(a, b)` input pairs do not collide).
-    subgroup_safe: bool,
 }
 
 fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
@@ -1658,9 +1609,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     // When `rel_es >= 6 && rel_n > 0`, the sub-group at `0x30 + 32*0x150` is populated
     // directly from the VBIOS PWR_CHRELATIONSHIP entries (`type`, `chIdx`, `weight`).
     let (mut smask, mut top) = (0u32, 0u16);
-    let has_rel_table = rel_es >= 6 && rel_n > 0;
-    let mut subgroup_safe = true;
-    if has_rel_table {
+    if rel_n > 0 {
         let rel_base = rows_end;
         let rel_end = rel_base.checked_add(rel_n.checked_mul(rel_es)?)?;
         if rel_end > vb.rom.len() {
@@ -1687,42 +1636,9 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
             }
             j += 1;
         }
-    } else {
-        // Fallback for synthetic VBIOS tables without a trailing relationship section:
-        // derive sub-group indices from type-2 `(first, last)` pairs only when disjoint.
-        // If two type-2 devices share an input, skip emitting colliding sub-group entries.
-        let mut claimed = [false; 32];
-        let mut i = 0;
-        while i < n {
-            let v = t + hs + i * es;
-            if vb.b(v)? == 0x02 {
-                // Both are below 32: the row scan above refuses any other type-2 row.
-                let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
-                // The fallback emits one relationship channel (`1`) on the first
-                // slot of each pair; two distinct slots have no established
-                // channel derivation, and channel 1 must be in the device mask.
-                if a != b || mask & (1 << 1) == 0 {
-                    return None;
-                }
-                if claimed[a as usize] || claimed[b as usize] {
-                    subgroup_safe = false;
-                }
-                claimed[a as usize] = true;
-                claimed[b as usize] = true;
-                smask |= 1 << a | 1 << b;
-                top = top.max(u16::from(a) + 1).max(u16::from(b) + 1);
-            }
-            i += 1;
-        }
-        if !subgroup_safe {
-            smask = 0;
-            top = 0;
-        }
     }
 
-    // Every summation device names a nonempty range of relationship slots that
-    // the final subgroup mask contains. Checked after the collision fallback so a
-    // cleared subgroup cannot keep summation channels with unresolved references.
+    // Every summation range must be covered by enabled ROM relationships.
     let mut i = 0;
     while i < n {
         let v = t + hs + i * es;
@@ -1753,8 +1669,6 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         phys_mask,
         smask,
         top,
-        has_rel_table,
-        subgroup_safe,
     })
 }
 
@@ -1776,10 +1690,9 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     let d = pwr_devices(vb)?;
 
     // Build direct relationship channel indices for computing transitive `dependentChMask`
-    // (`+0x20`) of type-2 (SUMMATION) channels, matching stock capture. The synthetic
-    // fallback mirrors the channel its sub-group emission writes (`1` on the first slot).
+    // (`+0x20`) of type-2 (SUMMATION) channels, matching stock capture.
     let mut rel_ch = [0xffu8; 32];
-    if d.has_rel_table {
+    if d.rel_n > 0 {
         let rel_base = d.t + d.hs + d.n * d.es;
         let mut j = 0;
         while j < d.rel_n {
@@ -1788,16 +1701,6 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
                 rel_ch[j] = vb.b(r + 1)?;
             }
             j += 1;
-        }
-    } else if d.subgroup_safe {
-        let mut i = 0;
-        while i < d.n {
-            let v = d.t + d.hs + i * d.es;
-            if vb.b(v)? == 0x02 {
-                let a = usize::from(vb.b(v + 14)?);
-                rel_ch[a] = 1;
-            }
-            i += 1;
         }
     }
     let mut dep_mask = [0u32; 32];
@@ -1886,7 +1789,7 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     // (`2b1d`: u8 type, u8 chIdx, i32 weight FXP4.12); the PMU firmware halts if this
     // header (`01 ff ff 00`) is missing.
     let sub = 0x30 + 32 * 0x150;
-    if d.has_rel_table {
+    if d.rel_n > 0 {
         let rel_base = d.t + d.hs + d.n * d.es;
         let mut j = 0;
         while j < d.rel_n {
@@ -1898,18 +1801,6 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
                 o.u32(sub + 0x10 + j * 0x40 + 8, weight)?;
             }
             j += 1;
-        }
-    } else if d.subgroup_safe {
-        let mut i = 0;
-        while i < d.n {
-            let v = d.t + d.hs + i * d.es;
-            if vb.b(v)? == 0x02 {
-                let (a, b) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
-                o.u32(sub + 0x10 + a * 0x40 + 4, 1)?;
-                o.u32(sub + 0x10 + a * 0x40 + 8, 0xffff_f000)?;
-                o.u32(sub + 0x10 + b * 0x40 + 8, 0x1000)?;
-            }
-            i += 1;
         }
     }
     o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;

@@ -1137,42 +1137,12 @@ fn pwr_device_group_and_copy_out_share_the_table_shape() {
     let vb = image.vbios();
     assert_eq!(pwr_device_status_shape(&vb), Some((0x7f, 2)));
 
-    // Without a trailing relationship section the sub-group falls back to the type-2
-    // input pairs; a collision clears it instead of overwriting a slot.
+    // Even single-slot sums require a ROM relationship for the channel and weight.
     let mut no_rel = Image::new();
-    no_rel.rom[TOPOLOGY + 4] = 0;
     no_rel.rom[TOPOLOGY + 5] = 0;
-    let buf = no_rel.emit_ok(7);
-    let sub = 0x30 + 32 * 0x150;
-    assert_eq!(u16_at(&buf, sub + 4), 2);
-    assert_eq!(u32_at(&buf, sub + 8), 0x3);
-    // Both fallback relationship slots reference channel 1, so both summation
-    // channels depend on channel 1 only (no self or unrelated dependency).
-    assert_eq!(u32_at(&buf, slot(0) + 0x20), 0x2);
-    assert_eq!(u32_at(&buf, slot(6) + 0x20), 0x2);
-    assert_eq!(pwr_device_status_shape(&no_rel.vbios()), Some((0x7f, 2)));
-
-    // A fallback pair with two distinct relationship slots has no emitted channel
-    // for the second slot, so the topology is refused by the SET and status shape.
-    let mut unsupported = Image::new();
-    unsupported.rom[TOPOLOGY + 4] = 0;
-    unsupported.rom[TOPOLOGY + 5] = 0;
-    unsupported.rom[TOPOLOGY + 6 + 14] = 0;
-    unsupported.rom[TOPOLOGY + 6 + 15] = 1;
-    unsupported.rom[TOPOLOGY + 6 + 6 * 22 + 14] = 2;
-    unsupported.rom[TOPOLOGY + 6 + 6 * 22 + 15] = 3;
-    assert_none(&unsupported, 7);
-    assert!(pwr_device_status_shape(&unsupported.vbios()).is_none());
-
-    // A collision clears the fallback subgroup, leaving the retained summation
-    // ranges unresolved; both the SET and the status shape refuse the topology.
-    let mut collide = Image::new();
-    collide.rom[TOPOLOGY + 4] = 0;
-    collide.rom[TOPOLOGY + 5] = 0;
-    collide.rom[TOPOLOGY + 6 + 6 * 22 + 14] = 1;
-    collide.rom[TOPOLOGY + 6 + 6 * 22 + 15] = 1;
-    assert_none(&collide, 7);
-    assert!(pwr_device_status_shape(&collide.vbios()).is_none());
+    assert_none(&no_rel, 7);
+    assert_none(&no_rel, 8);
+    assert!(pwr_device_status_shape(&no_rel.vbios()).is_none());
 }
 
 #[test]
@@ -1702,25 +1672,6 @@ fn pwr_device_refuses_invalid_channels_and_summation_ranges() {
     let mut bad = Image::new();
     bad.rom[TOPOLOGY + 6 + 14] = 0; // row 0: range 0..=2, slot 2 absent
     bad.rom[TOPOLOGY + 6 + 15] = 2;
-    assert_none(&bad, 7);
-    assert!(pwr_device_status_shape(&bad.vbios()).is_none());
-
-    // The range check also applies to the fallback subgroup.
-    let mut bad = Image::new();
-    bad.rom[TOPOLOGY + 4] = 0;
-    bad.rom[TOPOLOGY + 5] = 0;
-    bad.rom[TOPOLOGY + 6 + 14] = 0; // row 0: range 0..=3, slot 2 absent
-    bad.rom[TOPOLOGY + 6 + 15] = 3;
-    bad.rom[TOPOLOGY + 6 + 6 * 22 + 14] = 1;
-    bad.rom[TOPOLOGY + 6 + 6 * 22 + 15] = 1;
-    assert_none(&bad, 7);
-    assert!(pwr_device_status_shape(&bad.vbios()).is_none());
-
-    // The fallback relationship channel (1) must be in the device mask.
-    let mut bad = Image::new();
-    bad.rom[TOPOLOGY + 4] = 0;
-    bad.rom[TOPOLOGY + 5] = 0;
-    bad.rom[TOPOLOGY + 6 + 22] = 0; // row 1 is no longer a channel
     assert_none(&bad, 7);
     assert!(pwr_device_status_shape(&bad.vbios()).is_none());
 
