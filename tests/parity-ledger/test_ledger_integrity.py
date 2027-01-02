@@ -612,6 +612,54 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
                 self.assertEqual(self.scan(_poll_fixture(source)), [guarded])
                 self.assertTrue(exits or not guarded, "a polling loop is certified")
 
+    def test_checked_let_else_requires_immediate_exits_on_error_and_bus_loss(self):
+        read = "let Ok(v) = self.pci_read32_checked(REG) else { break; }; "
+        check = "if v == u32::MAX || (v >> 20) == 0xbad { break; }"
+        def scan(body):
+            return self.scan(_poll_fixture(body + " unsafe { nv_rs_os_busy_us(1) };"))
+        self.assertEqual(scan(read + check), [True])
+        for bad in (read.replace("break", "continue") + check,
+                    read + check.replace("break", "continue"),
+                    read + check.replace("v ==", "other =="),
+                    read + check.replace("||", "&&"),
+                    read + "let v = other; " + check,
+                    read + "if flag { continue; } " + check,
+                    read + "if v & 1 == 0 { break; }"):
+            with self.subTest(bad=bad):
+                self.assertEqual(scan(bad), [False])
+
+    def test_checked_pri_guard_requires_the_exact_read_and_an_immediate_exit(self):
+        helper = "nv_rs_core::gpu::bar0_poll::is_pri_fault_word"
+        call = helper + "(state)"
+        guard = f"if {call} {{ return Err(status::INVALID_STATE); }}"
+        for expr in ("self.pci_read32_checked(u64::from(REG))", "pci_read32_checked(pci, REG)"):
+            read = f"let state = {expr}?; "
+            with self.subTest(expr=expr):
+                self.assertEqual(self.scan(_poll_fixture(read + guard)), [True])
+                with mock.patch.object(self.module, "_shared_pri_fault_helper_ok", return_value=False):
+                    self.assertEqual(self.scan(_poll_fixture(read + guard)), [False])
+                    self.assertEqual(self.scan(_poll_fixture(read + "if state == u32::MAX { break; }")), [True])
+            for bad in ("", "let state = other; " + guard, "if flag { continue; } " + guard,
+                        guard.replace("state", "other"), guard.replace("nv_rs_core", "other"),
+                        guard.replace(call, "!" + call), guard.replace(call, call + " && flag"),
+                        guard.replace(call, helper + "(state & 1)"),
+                        f"if {call} {{ continue; }}", f"if {call} {{ if flag {{ break; }} }}"):
+                with self.subTest(expr=expr, bad=bad):
+                    self.assertEqual(self.scan(_poll_fixture(read + bad)), [False])
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(self.module, "ROOT", pathlib.Path(folder)):
+            path = self.module.ROOT / "src/nvidia/src/gpu/bar0_poll.rs"
+            path.parent.mkdir(parents=True)
+            source = _poll_fixture("let state = self.pci_read32_checked(REG)?; " + guard)
+            good = "fn is_pri_fault_word(v: u32) -> bool { v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000 }"
+            path.write_text(good)
+            self.assertEqual(self.scan(source), [True])
+            for bad in (good + good, good.replace("MAX", "MIN"), good.replace("0xfff0", "0xff00"),
+                        good.replace("0xbad0", "0xbad1"), good.replace("||", "&&")):
+                with self.subTest(bad=bad):
+                    path.write_text(bad)
+                    self.assertEqual(self.scan(source), [False])
+
     def test_free_checked_read_polls_require_the_same_guard(self):
         cases = (
             ("let v = pci_read32_checked(pci, BUS_FLUSH_REG)?; "
@@ -633,6 +681,52 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
                           "    for _ in 0..10_000 {\n" + body + "\n    }\n"
                           "    Err(status::TIMEOUT)\n}\n")
                 self.assertEqual(self.scan(source), [guarded])
+
+    def test_legacy_readable_checks_the_exact_single_or_paired_reads(self):
+        imports = "use nv_rs_core::{gpu::{gr_golden, legacy_hal, registers::RegisterIo}};\n"
+        single = "let v = io.read32(gr_golden::A).unwrap_or(u32::MAX); "
+        guard = "if !legacy_hal::readable_u32(v) { return Err(-5); }"
+        pair = ("let (a, b) = (io.read32(A + R).unwrap_or(u32::MAX), "
+                "io.read32(B + R).unwrap_or(u32::MAX),); ")
+        both = "if !legacy_hal::readable_u32(a) || !legacy_hal::readable_u32(b) { return false; }"
+
+        def scan(body, use=imports):
+            return self.scan(use + _poll_fixture(body))
+
+        self.assertEqual(scan(single + guard), [True])
+        self.assertEqual(scan(pair + both), [True])
+        self.assertEqual(scan(pair.replace(",);", ");") + both), [True])
+        shadow = "use crate::simulation::legacy_hal::{self, Config};"
+        local = _poll_fixture(single + guard).replace("for _", shadow + " for _")
+        self.assertEqual(self.scan(imports + local), [False])
+        self.assertEqual(scan(single + guard, ""), [False])
+        self.assertEqual(scan(pair + both, imports.replace("gpu", "other")), [False])
+        for wrong_import in (imports + "mod legacy_hal {}", imports.replace("gpu::", "other::gpu::"),
+                             imports.replace("legacy_hal", "other::{legacy_hal}"),
+                             "mod unrelated { " + imports + " }",
+                             "use other as nv_rs_core;" + imports,
+                             imports + "use other::legacy_hal;"):
+            with self.subTest(wrong_import=wrong_import):
+                self.assertEqual(scan(single + guard, wrong_import), [False])
+        for bad in (single.replace("MAX", "MIN") + guard, single + guard.replace("(v)", "(other)"),
+                    single + "let v = other; " + guard, single + guard.replace("!", ""),
+                    single + guard.replace("return Err(-5)", "continue"),
+                    "if flag { " + single + guard + " }", single + 'let text = "' + guard + '";',
+                    pair + both.replace("||", "&&"), pair + both.replace("(b)", "(a)"),
+                    pair + both.replace("return false", "return continue"),
+                    pair.replace("u32::MAX", "0", 1) + both, pair + guard.replace("(v)", "(a)"),
+                    pair + both.replace("(b)", "(b) && flag"), pair + both.replace("readable", "read/**/able")):
+            with self.subTest(bad=bad):
+                self.assertEqual(scan(bad), [False])
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(self.module, "ROOT", pathlib.Path(folder)):
+            helper = self.module.ROOT / "src/nvidia/src/gpu/legacy_hal.rs"
+            helper.parent.mkdir(parents=True)
+            self.assertEqual(scan(single + guard), [False])
+            good = "pub const fn readable_u32(value: u32) -> bool { value != u32::MAX && value >> 20 != 0xbad }"
+            for bad in (good.replace("&&", "||"), good.replace("!=", "=="), good + good, "/*" + good + "*/"):
+                helper.write_text(bad)
+                self.assertEqual(scan(pair + both), [False])
 
     def test_inherited_polls_keep_the_inherited_verdict(self):
         for name, guarded, _exits, source in self.INHERITED_POLLS:

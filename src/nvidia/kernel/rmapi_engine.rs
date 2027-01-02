@@ -10529,7 +10529,7 @@ impl LiveEngine {
         if preempt_submitted {
             for _ in 0..50_000 {
                 let v = self.rd32(RUNLIST_PREEMPT_REG);
-                if is_pri_fault_word(v) {
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) {
                     break;
                 }
                 if (v & rl_bit) == 0 {
