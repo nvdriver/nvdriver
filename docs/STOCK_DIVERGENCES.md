@@ -3540,7 +3540,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   after an idle time or a monitor is not noticed.
 - **Code**: `rtd3_enable`, `rtd3_idle` and `nv_rs_probe` in `kernel-open/nvidia/pci_driver.c` (comment
   `stock divergence SD-83`), `kernel-open/nvidia/idle_power.c`, `nv_rs_pci_pm_lend` and `nv_rs_pci_pm_hold_acquire` in
-  `pci_adapter.c`, `IdlePolicy` in `src/nvidia/src/gpu/rtd3_pm.rs`. All of it needs `-DNV_RS_GPL_PM_RUNTIME=1` (SD-5223).
+  `pci_adapter.c`, `IdlePolicy` in `src/nvidia/src/gpu/rtd3_pm.rs`. All of it needs `-DNV_RS_GPL_PM_RUNTIME=1` (SD-5223). With `LicenseRef-MITNC-1.1`, `modpost` rejects the GPL-only runtime PM imports.
 - **Status**: Open.
 
 ### SD-5274: the last power level from the firmware is applied again when the GPU starts
@@ -7833,7 +7833,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Stock's likely reason:** Guess: upstream Linux exports these PCI/IOMMU/platform/PM helpers as `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
 - **Suspect it when:** A default non-GPL build does not auto-reclaim retained DMA on physical hot-unplug, does not detect IOMMU domain changes on retained claims, does not register the Tegra194 platform driver (`tegra_gv11b=1`), or misses a pre-6.9 non-x86 arbiter-selected primary display GPU.
 - **Code:** `kernel-open/nvidia/pci_adapter.c`, `kernel-open/nvidia/pci_dma_retention.c`, `kernel-open/nvidia/pci_driver.c`, `kernel-open/nvidia/platform_driver.c` (`stock divergence SD-5223`).
-- **Status:** open (opt-in via `-DNV_RS_GPL_BUS_NOTIFIER=1`, `-DNV_RS_GPL_IOMMU=1`, `-DNV_RS_GPL_PLATFORM=1`, `-DNV_RS_GPL_SRIOV=1`, `-DNV_RS_GPL_FLR=1`, `-DNV_RS_GPL_PM_RUNTIME=1`).
+- **Status:** open (GPL-compatible modules only, opt-in via `-DNV_RS_GPL_BUS_NOTIFIER=1`, `-DNV_RS_GPL_IOMMU=1`, `-DNV_RS_GPL_PLATFORM=1`, `-DNV_RS_GPL_SRIOV=1`, `-DNV_RS_GPL_FLR=1`, `-DNV_RS_GPL_PM_RUNTIME=1`).
 
 ### SD-5221: Default non-GPL module builds disable kernel hwmon device registration
 
@@ -7843,7 +7843,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Stock's likely reason:** Upstream Linux exports `hwmon_device_register_with_info` as `EXPORT_SYMBOL_GPL`.
 - **Suspect it when:** `lm-sensors` or `/sys/class/hwmon/` does not show an `nvdriver` hwmon node on a default non-GPL build.
 - **Code:** `kernel-open/nvidia/hwmon_adapter.c` (`stock divergence SD-5221`).
-- **Status:** open (opt-in via `-DNV_RS_GPL_HWMON=1`).
+- **Status:** open (GPL-compatible modules only, opt-in via `-DNV_RS_GPL_HWMON=1`).
 
 ### SD-5243: Non-GPL fallbacks in `rmapi_node.c` for PID namespaces, class/sysfs nodes, IOMMU checks, and `gpu-prio` capability gating
 
@@ -7858,7 +7858,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   freed system memory is rarely reused from the high-order pools, because fresh allocations are single pages and the
   pools only take aligned contiguous runs (at least 32 pages for the write-combined pool, 16 for the write-back pool).
 - **Code:** `kernel-open/nvidia/rmapi_node.c` (`stock divergence SD-5243`; `nv_rs_rmapi_gpu_devnode_create`, `nv_rs_rmapi_gpu_misc_open_entry`).
-- **Status:** open (opt-in via `-DNV_RS_GPL_PID_NS=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`, `-DNV_RS_GPL_IOMMU=1`; the order-0 fallback has no opt-in macro).
+- **Status:** open (GPL-compatible modules only, opt-in via `-DNV_RS_GPL_PID_NS=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`, `-DNV_RS_GPL_IOMMU=1`; the order-0 fallback has no opt-in macro).
 
 ### SD-5247: Default module builds disable HMM/MMU-notifier, kernel tracepoint registration, and HDA codec dynamic-power wake
 

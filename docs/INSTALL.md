@@ -597,9 +597,16 @@ See [SD-5483d](STOCK_DIVERGENCES.md). In these cases built-in UVM alone leaves t
 unsatisfied and `cuInit` can still return 999.
 
 Use built-in UVM and display modules. With stock modules unloaded, use
-`tools/bind_dev_nodes.sh --bind` to point `/dev/nvidia-uvm` at `/dev/nvidia-rs-uvm`
+`sudo tools/bind_dev_nodes.sh --bind` to point `/dev/nvidia-uvm` at `/dev/nvidia-rs-uvm`
 and replace stale aliases. The script refuses every bind while stock `nvidia_uvm`
 is loaded, including selective binds and restarts of `nvdriver-devnodes.service`.
+
+The bind repairs the device node only. If the initstate file is missing, try
+the mount namespace launcher from the example above, replacing `nvidia-smi`
+with your CUDA workload and using your GPU node and BDF. With built-in UVM,
+`tools/rmapi_namespace_launcher.py` can stage `/dev/nvidia-uvm` from
+`/dev/nvidia-rs-uvm` and provide `/sys/module/nvidia_uvm/initstate` reading
+`live` inside the workload's namespace.
 
 **Stale `/dev/nvidia-modeset` node after a live swap.** After unloading stock `nvidia_modeset`
 without rebooting, devtmpfs can keep stock's old `195:254` `/dev/nvidia-modeset` node even though
