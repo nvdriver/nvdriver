@@ -16864,7 +16864,7 @@ unsafe fn rc_recover_fault_inner(
                     crate::rmapi_engine::notify_gr_reset_complete(pci_for_note);
                 }
             } else {
-                crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
+                let _ = crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
             }
         } else if !refresh_ok {
             // Initial/recovery binding or arming failed transiently while no live IRQ
@@ -17252,14 +17252,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             eng_runtime_gen,
             &mut follow_up_faults,
         );
-        // When IRQ refresh failed, `defer_irq_refresh_retry` owns the bounded delayed retry
-        // schedule (`10 ms` -> `1000 ms`, pausing during GR reset and stopping on removal).
-        // Skip scheduling a competing `RetryableIoError` poll (`5 ms`) that would override its
-        // slower deadline via `time_before` in `nv_rs_rmapi_pgraph_rc_request_poll_delayed`.
-        if refresh_ok || poll_outcome != crate::rmapi_engine::PfifoPollOutcome::RetryableIoError {
-            crate::rmapi_engine::poll_for_outcome(gpu_id, poll_outcome);
-        }
-        if !refresh_ok {
+        // When IRQ refresh or rearm failed, `defer_irq_refresh_retry` owns the single bounded
+        // delayed retry schedule (`10 ms` -> `1000 ms`, pausing during GR reset and stopping on
+        // PCI removal). Skip `poll_for_outcome` in that case so an immediate/`1 ms`/`5 ms` RC
+        // poll cannot override `defer_irq_refresh_retry`'s slower deadline via `time_before` in
+        // `nv_rs_rmapi_pgraph_rc_request_poll_delayed`.
+        let rearm_ok = if !refresh_ok {
             if irq_quiesced {
                 // `live_irq_mask` only masks managed PFIFO/PGRAPH bits; when refresh fails
                 // before all-bank PMC masking (including Pascal `PMC_BIT_HUB`) is verified,
@@ -17270,8 +17268,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             // Requeue the deferred rebuild, schedule a bounded delayed retry if no GR reset
             // will provide a wakeup, and skip rearming until PMC mask verification succeeds.
             crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
+            false
         } else if irq_quiesced {
-            crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
+            crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note)
+        } else {
+            true
+        };
+        if rearm_ok {
+            crate::rmapi_engine::poll_for_outcome(gpu_id, poll_outcome);
         }
     }
 }
