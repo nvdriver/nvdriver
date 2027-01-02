@@ -384,6 +384,7 @@ static uint32_t g_gpu_id = 7, g_page_kind = 0xfe, g_page_gen = 0;
 static int scanout_active, atomic_enable_cnt, atomic_disable_cnt;
 static int blob_cnt, fb_cnt, dumb_cnt, pending_flip, nvkms_cmd59_head = -1;
 static uint64_t pending_cookie;
+static uint32_t pending_crtc;
 static int drop_enable_flip;
 static uint32_t evo_unsupported_cmd = 10;
 
@@ -414,7 +415,7 @@ static ssize_t evo_read(int fd, void *buf, size_t count) {
         ev.base.type = DRM_EVENT_FLIP_COMPLETE;
         ev.base.length = sizeof(ev);
         ev.user_data = pending_cookie;
-        ev.crtc_id = 42;
+        ev.crtc_id = pending_crtc;
         memcpy(buf, &ev, sizeof(ev));
         pending_flip = 0;
         return (ssize_t)sizeof(ev);
@@ -505,10 +506,22 @@ static int evo_ioctl(int fd, unsigned long op, ...) {
     if (op == DRM_IOCTL_MODE_ATOMIC) {
         struct drm_mode_atomic *q = arg;
         uint64_t *vals = (uint64_t *)(uintptr_t)q->prop_values_ptr;
-        assert(!(q->flags & DRM_MODE_ATOMIC_TEST_ONLY));
-        if (vals[1] == 1) { scanout_active = 1; atomic_enable_cnt++; }
-        else { scanout_active = 0; atomic_disable_cnt++; }
-        if ((q->flags & DRM_MODE_PAGE_FLIP_EVENT) && !(drop_enable_flip && vals[1])) {
+        const uint32_t objects[] = {55, 42, 33}, counts[] = {1, 2, 10};
+        const uint32_t props[] = {200, 300, 301, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110};
+        const uint32_t *ids = (const uint32_t *)(uintptr_t)q->objs_ptr;
+        assert(q->flags == (DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT));
+        assert(q->count_objs == 3 && !memcmp(ids, objects, sizeof(objects)));
+        assert(!memcmp((void *)(uintptr_t)q->count_props_ptr, counts, sizeof(counts)));
+        assert(!memcmp((void *)(uintptr_t)q->props_ptr, props, sizeof(props)));
+        assert(vals[1] <= 1 && vals[1] != (uint64_t)scanout_active);
+        assert(vals[0] == (vals[1] ? ids[1] : 0) && vals[4] == vals[0]);
+        assert(vals[2] == (vals[1] ? 99 : 0) && vals[3] == (vals[1] ? 88 : 0));
+        assert(blob_cnt == 1 && fb_cnt == 1);
+        scanout_active = (int)vals[1];
+        if (scanout_active) atomic_enable_cnt++;
+        else atomic_disable_cnt++;
+        if (!(drop_enable_flip && scanout_active)) {
+            pending_crtc = ids[1];
             pending_flip = 1;
             pending_cookie = q->user_data;
         }
@@ -615,7 +628,7 @@ int main(void) {
 
     /* 1. EVO physical GPU: each of cmds 10/12/14/37 may be the lone -EOPNOTSUPP and must still pass.
      * Scanout is enabled around cmd 59 on the selected CRTC. Its DRM index never equals its hardware head here,
-     * and another head already scans out: cmd 59 must end on the head behind the CRTC. */
+     * and other heads may scan out. Borrow an active CRTC only when its head is unambiguous. */
     static const uint32_t evo_cmds[] = {10, 12, 14, 37};
     size_t k;
     {
@@ -623,7 +636,7 @@ int main(void) {
             evo_unsupported_cmd = evo_cmds[k];
             crtc_hw_head = (uint32_t)k;
             scanout_active = k == 1;
-            other_active_heads = 1u << ((k + 2) % 4);
+            other_active_heads = k == 1 ? 0 : 1u << ((k + 2) % 4);
             ms_open_seq = 0; next_ev_fd = -1; nvkms_cmd59_head = -1;
             atomic_enable_cnt = atomic_disable_cnt = 0;
             memset(&r, 0, sizeof(r));
@@ -633,7 +646,16 @@ int main(void) {
             assert(evo_page_kind(&r) == 1);
             assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 1);
             assert(nvkms_cmd59_head == (int)crtc_hw_head);
-            assert(atomic_enable_cnt == 1 && atomic_disable_cnt == (k == 1 ? 2 : 1) && !scanout_active);
+            assert(atomic_enable_cnt == (k != 1) && atomic_disable_cnt == (k != 1));
+            assert(scanout_active == (k == 1));
+            if (k == 1) {
+                assert(!check_atomic_modeset_vblank(mock_drm_fd, &r));
+                other_active_heads = 1u << 3;
+                ms_open_seq = 0;
+                assert(!check_modeset_ioctl("./mock-ms", mock_drm_fd, &r));
+                assert(last_nvkms_cmd == 59 && scanout_active);
+                assert(!atomic_enable_cnt && !atomic_disable_cnt);
+            }
             assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);
         }
 

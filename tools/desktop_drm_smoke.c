@@ -1474,7 +1474,11 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	uint32_t w = r->first_mode.hdisplay, h = r->first_mode.vdisplay;
 	int ok = 0;
 
-	if (!lookup_atomic_props(fd, r, &props))
+	uint64_t active;
+
+	/* The destructive flip sequence requires an idle CRTC. */
+	if (!drm_object_property(fd, r->first_crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE", &active) ||
+	    active || !lookup_atomic_props(fd, r, &props))
 		return 0;
 
 	if (!create_dumb_xrgb_fb(fd, w, h, &handle1, &fb_id1))
@@ -2508,31 +2512,29 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			uint32_t vb_head, vb_heads = physical ? num_heads : 1u, busy = 0;
 			int stage, rc;
 
-			/* Establish the baseline with the selected CRTC off, even if it
-			 * was already scanning out. Other heads can keep delivering. */
-			if (physical) {
-				uint64_t active;
-				struct smoke_atomic_props props;
+			/* Borrow live scanout without changing its mode, routing or FB. */
+			uint64_t active = 0;
 
-				if (!drm_object_property(drm_fd, r->first_crtc_id, DRM_MODE_OBJECT_CRTC,
-							 "ACTIVE", &active))
-					MS_FAIL(99);
-				if (active && (!lookup_atomic_props(drm_fd, r, &props) ||
-				    !atomic_commit_crtc(drm_fd, &props, 0, 0, r->first_mode.hdisplay,
-							r->first_mode.vdisplay, DRM_MODE_ATOMIC_ALLOW_MODESET, 0, 0)))
-					MS_FAIL(99);
-			}
-			for (vb_head = 0; physical && vb_head < vb_heads; vb_head++)
-				if (nvkms_notify_vblank(ms_fd, r->modeset_path, dev_h, disp_h, vb_head) == 0)
+			if (physical && !drm_object_property(drm_fd, r->first_crtc_id,
+							    DRM_MODE_OBJECT_CRTC, "ACTIVE", &active))
+				MS_FAIL(99);
+			for (vb_head = 0; physical && vb_head < vb_heads; vb_head++) {
+				rc = nvkms_notify_vblank(ms_fd, r->modeset_path, dev_h, disp_h, vb_head);
+				if (rc == 0)
 					busy |= 1u << vb_head;
+				else if (active && rc != 85)
+					MS_FAIL(rc);
+			}
+			if (active && (!busy || (busy & (busy - 1))))
+				MS_FAIL(85);
 
 			memset(&scanout, 0, sizeof(scanout));
-			if (physical && !smoke_crtc_scanout_begin(drm_fd, r, &scanout))
+			if (physical && !active && !smoke_crtc_scanout_begin(drm_fd, r, &scanout))
 				MS_FAIL(99);
 
 			/* Report the furthest stage any head reached; 0 is the delivered vblank. */
-			stage = busy ? 85 : 83;
-			for (vb_head = 0; vb_head < vb_heads; vb_head++) {
+			stage = active ? 0 : (busy ? 85 : 83);
+			for (vb_head = 0; !active && vb_head < vb_heads; vb_head++) {
 				if (busy & (1u << vb_head))
 					continue;
 				rc = nvkms_notify_vblank(ms_fd, r->modeset_path, dev_h, disp_h, vb_head);
