@@ -53,6 +53,9 @@ unsafe extern "C" {
 const NV_PMC_BOOT_0: u32 = 0;
 const NOTE_PMU_I2C_STAGE: u32 = 0x5049_0001;
 const NOTE_PMU_I2C_DETAIL: u32 = 0x5049_0002;
+/// PMU state when an I2C poll or the stop's PMU unload fails: CPUCTL, MAILBOX0, reset status
+/// (`0x10a3c4`, bit 4 = reset allowed) and [`transport_flags`], in that order (diagnostic only).
+const NOTE_PMU_I2C_PMU_STATE: u32 = 0x5049_0003;
 const NOTE_STAGE_GP104_GR_WPR: u32 = 0x02;
 const NOTE_STAGE_GP104_GR_INIT: u32 = 0x03;
 const NOTE_STAGE_GP104_GR_FALCONS: u32 = 0x04;
@@ -1561,6 +1564,9 @@ impl Session {
             Err(err) => {
                 // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                 unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, i2c_err_code(err)) };
+                let t = &inner.transport;
+                let flags = transport_flags(t.is_ready(), t.has_failed(), t.is_falcon_halted());
+                note_pmu_state(&mut guard, flags);
                 None
             }
         }
@@ -1703,6 +1709,12 @@ impl Session {
                     unsafe {
                         nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, 0x8000_0000 | st.0);
                     }
+                    let flags = transport_flags(
+                        was_ready,
+                        transport.has_failed(),
+                        transport.is_falcon_halted(),
+                    );
+                    note_pmu_state(&mut guard, flags);
                 } else if let Ok(out) = unload_res {
                     if !out.detached && was_ready {
                         // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
@@ -3212,6 +3224,23 @@ fn sec2_err_code(e: gp106_sec2_run::Error) -> u32 {
     }
 }
 
+/// Bit 0 ready, bit 1 failed, bit 2 Falcon halt confirmed.
+fn transport_flags(ready: bool, failed: bool, halted: bool) -> u32 {
+    u32::from(ready) | u32::from(failed) << 1 | u32::from(halted) << 2
+}
+
+/// Notes [`NOTE_PMU_I2C_PMU_STATE`]: reads only, a failed read is noted as `u32::MAX`.
+fn note_pmu_state(guard: &mut LockedGpuRegisters, flags: u32) {
+    let pci = guard.pci_token();
+    for reg in [pmu_ls_start::CPUCTL, pmu_ls_start::MAILBOX0, pmu_unload::ENGINE_RESET_STATUS] {
+        let value = guard.read(reg).unwrap_or(u32::MAX);
+        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
+        unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_PMU_STATE, value) };
+    }
+    // SAFETY: as above.
+    unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_PMU_STATE, flags) };
+}
+
 fn i2c_err_code(e: nv_rs_core::gpu::pmgr_i2c::I2cError) -> u32 {
     use nv_rs_core::gpu::pmgr_i2c::I2cError;
     match e {
@@ -3227,6 +3256,15 @@ fn i2c_err_code(e: nv_rs_core::gpu::pmgr_i2c::I2cError) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_flags_pack_ready_failed_and_halted() {
+        assert_eq!(transport_flags(false, false, false), 0);
+        assert_eq!(transport_flags(true, false, false), 1);
+        assert_eq!(transport_flags(false, true, false), 2);
+        assert_eq!(transport_flags(false, true, true), 6);
+        assert_eq!(transport_flags(true, true, true), 7);
+    }
 
     #[test]
     fn carve_layout_is_aligned_and_disjoint_inside_top_band() {
