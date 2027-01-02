@@ -429,6 +429,11 @@ fn parse_modprobe_logical_line(line: &str, out: &mut ManualOverrides) {
         let key = key.as_str();
         let val = raw_val.trim_matches(['"', '\'']);
         match key {
+            "gpc_clk_offset_mhz" | "mem_clk_offset_mhz" => {
+                if !out.global_params.iter().any(|p| p == key) {
+                    out.global_params.push(key.to_string());
+                }
+            }
             "v100_hbm_ndiv" | "p100_hbm_ndiv" | "ga100_hbm_ndiv" => {
                 // Any explicit admin setting in modprobe.d — including `0` / `0x0` (stock HBM
                 // clocks, as documented in the README) — locks HBM auto-tuning.

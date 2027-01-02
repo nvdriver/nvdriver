@@ -1063,6 +1063,23 @@ Existing entries keep their original numbers.
 - **Code:** `src/tools/nvdriver-tune/src/calibrate.rs` (`calibrate_gpus_skipping`, `stock divergence SD-5491`).
 - **Status:** open. The installer enables it by default; making it opt-in is an `install.sh` change.
 
+### SD-1962: `nvdriver-tune` can calibrate NVML VF offsets on a Quadro RTX 8000 and roll them back after faults
+
+- **Stock:** the 580.178.04 NVML library offers per-device VF offset calls (`nvmlDeviceSetGpcClkVfOffset`,
+  `nvmlDeviceSetMemClkVfOffset`, `nvml.h`), which act only on an explicit request. The `.run` package ships no
+  calibrator that picks an offset or removes it after a fault (see SD-5491).
+- **nvdriver:** with a nonzero `NVDRIVER_TU102_CORE_MAX_MHZ` or `NVDRIVER_TU102_MEM_MAX_MHZ`, `nvdriver-tune` probes
+  half and full offsets within the operator and NVML limits on an idle board (`10de:1e30`, subsystem `129e`). It saves
+  the best verified pair for that board and VBIOS and applies it again later. It journals each offset before the write
+  and restores zero after an interrupted trial or an attributed SM or ECC Xid. Without limits the clocks stay at stock.
+- **Why:** core and GDDR6 headroom differs per board, and a fault must not leave an unattended offset in place
+  (docs/AUTO_TUNE.md).
+- **Stock's likely reason:** guess: stock guarantees only the rated clocks and leaves offsets to the operator.
+- **Suspect it when:** an RTX 8000 shows Xids or wrong results only with a limit set, its clocks differ from an
+  identical board, or an offset returns to zero after an Xid; compare with `nvdriver-tune reset --gpu <BDF>`.
+- **Code:** `src/tools/nvdriver-tune/src/turing.rs` (`manage_board`, `raise`, `restore`, `stock divergence SD-1962`).
+- **Status:** open, not run on hardware.
+
 ## Memory and BAR1
 
 ### SD-5204 — Device physicality on EGM requests and duplicated Devices

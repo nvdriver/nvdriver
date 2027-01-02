@@ -8,3 +8,4 @@ pub mod kmsg;
 pub mod profile;
 pub mod sys;
 pub mod sysfs;
+pub mod turing;
