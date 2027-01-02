@@ -338,12 +338,13 @@ static void nv_rs_kdrm_plane_update(struct drm_plane *plane, nv_rs_kdrm_state_t 
         u32 r[4];
         int tries;
 
-        for (tries = 0; tries < 20; tries++) {
+        for (tries = 0; tries < 100; tries++) {
             rc = nv_rs_kepler_display_frame_begin(kdrm->gpu_id, x0, y, width, bottom - y, r);
             if (rc != -EAGAIN)
                 break;
-            /* Previous flip is still waiting for vblank latch (~16.7 ms at 60 Hz);
-             * DisplayGuard is not held here, so retry without discarding damage. */
+            /* Previous flip is still waiting for vblank latch (~16.7 ms at 60 Hz, up to
+             * ~200 ms on slow modes); DisplayGuard is not held here, so retry without
+             * discarding damage. */
             usleep_range(2000, 3000);
         }
         if (rc) {
