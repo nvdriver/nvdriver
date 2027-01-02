@@ -2197,10 +2197,27 @@ struct JournaledPte {
 #[derive(Clone, Copy)]
 struct FailedPteRestore {
     pdb: u64,
+    /// Aperture recorded for `pdb` when this debt was taken. Teardown replays the invalidation with
+    /// the recorded value because the witnesses `tlb_root` reads (`rm_default_pdb`, a registered
+    /// root) can be gone by the time the debt is retried.
+    pdb_vidmem: bool,
     pde0: u64,
     va: u64,
     pte_addr: u64,
+    /// Monotonic creation marker; 0 marks a hand-made record with no default-space owner.
+    seq: u64,
     state: PteRecoveryState,
+}
+
+/// The invalidation debt that existed before a default-space map ran. `confirm_default_space_aperture`
+/// restates only records this map created, so a pre-existing debt at the same number (a colliding
+/// registered host root) keeps the aperture its own owner stated. Monotonic sequence markers, not
+/// vector positions: preflight `reclaim_invalidated_pt()` shrinks and reorders `failed_pte_restores`
+/// inside the map, which a saved length would misdate.
+#[derive(Clone, Copy)]
+struct DefaultSpaceDebtBefore {
+    failed_pte_restores_seq: u64,
+    pending_unmap_invalidation_seq: u64,
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -2221,6 +2238,32 @@ impl PteRecoveryState {
 enum PdRetirement {
     AbandonedOnly,
     Quiesced { dest_restored: bool },
+}
+
+/// The roots one confirmed invalidation actually reached, so the retirement bookkeeping it authorizes
+/// stays inside that set. `All` is the `ALL_VA | ALL_PDB` sweep of the whole address space, the only
+/// confirmation that reaches a root nobody here can name - including the obligation an overflow stands
+/// for. `Roots` lists exactly the roots whose own `ALL_VA | ALL_PDB` invalidate was confirmed: a record
+/// booked on the opposite aperture of one of those numbers describes a walk that command never reached,
+/// so it stays on the book for a confirmation that does reach it. Both sides of that comparison go
+/// through [`normalize_recorded_root`], so on an architecture that encodes no aperture a caller may
+/// name a root with either statement of it.
+#[derive(Clone, Copy)]
+enum InvalidationScope<'a> {
+    All,
+    Roots(&'a [UvmPageDirectoryRoot]),
+}
+
+/// A record's `(phys, aperture)` statement normalized the way [`LiveEngine::tlb_root_recorded`]
+/// normalizes a flush: two records naming one number are two obligations where the invalidate encodes
+/// an aperture and the same obligation everywhere else. A free function so a caller holding `&mut self`
+/// can compare whole roots inside a closure that is not allowed to borrow the engine.
+const fn normalize_recorded_root(
+    phys: u64,
+    recorded_vidmem: bool,
+    encodes_aperture: bool,
+) -> UvmPageDirectoryRoot {
+    UvmPageDirectoryRoot { phys, vidmem: recorded_vidmem && encodes_aperture }
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -2318,6 +2361,12 @@ impl CreatedAncestorTracker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnresolvedPtDetach {
     pub pde3: u64,
+    /// The aperture the invalidation covering this detach claims, recorded when the record was taken
+    /// (an architecture that encodes no aperture normalizes it to host, exactly as the flush does).
+    /// A host directory UVM registered can share `pde3`, so the number alone cannot say whose
+    /// quarantine this is. A merge keeps the aperture the first record of this table was taken with:
+    /// the retry invalidates the whole VA space either way, and a root only migrates on its own.
+    pde3_vidmem: bool,
     pde3_index: u8,
     child_generation: u64,
     pub parent_entry_phys: u64,
@@ -3193,18 +3242,41 @@ pub struct LiveEngine {
     /// preparation (`prepare_space_map` .. `finish_space_map`), unwound on abort so failed
     /// scatter maps never leak linked tables.
     pub prepared_map_pdb: u64,
+    /// The aperture `begin_prepared_v2_tables()` selected for `prepared_map_pdb`, so an abort
+    /// invalidates - and books the quarantine of - the root the preparation actually walked instead of
+    /// re-deriving one from a number a colliding registration can answer for.
+    prepared_map_pdb_vidmem: bool,
     pub prepared_map_links: KernelVec<CreatedPtLink>,
     /// True when `unmap_in_pdb_checked` mutated PTEs and failed to confirm the subsequent
     /// bus flush or MMU TLB invalidation. Cleared once a later `unmap_in_pdb_checked` or
     /// `deactivate()` confirms a checked bus flush + full (`ALL_VA | ALL_PDB`) TLB invalidation.
     pub pending_unmap_invalidation: bool,
     pub pending_unmap_invalidation_pdb: u64,
-    pending_unmap_invalidation_pdbs: KernelVec<u64>,
+    /// Aperture recorded for `pending_unmap_invalidation_pdb` when the debt was taken, so
+    /// `deactivate()` replays the invalidation the failed one was meant to redo instead of
+    /// re-deriving it from witnesses teardown has already dropped.
+    pending_unmap_invalidation_pdb_vidmem: bool,
+    /// Every `(phys, vidmem)` obligation recorded since the last confirmed full invalidation, kept
+    /// whole rather than address-only: the two apertures of one number flush different walks, so a
+    /// dual-aperture failure has to retain both and teardown has to replay both before the debt goes.
+    pending_unmap_invalidation_pdbs: KernelVec<UvmPageDirectoryRoot>,
     pending_unmap_invalidation_overflow: bool,
     failed_pte_restores: KernelVec<FailedPteRestore>,
     failed_pte_restores_overflow: bool,
+    /// Last `seq` handed out to a pushed `FailedPteRestore`; 0 while none was ever pushed.
+    next_failed_pte_restore_seq: u64,
+    /// Counts writes to the single pending-invalidation slot, so the default-space confirmation can
+    /// tell its own map's overwrite of the slot from a pre-existing debt it must not touch.
+    pending_unmap_invalidation_seq: u64,
     unresolved_pd_migrations: KernelVec<UnresolvedPdMigration>,
     external_pd_roots: KernelVec<ExternalPdRoot>,
+    /// Roots this engine built out of its own VRAM window (`uvm_create_vas`,
+    /// `ensure_rm_default_pdb`). UVM states a root's aperture only when it registers that root, so
+    /// without this witness an invalidate for a freshly created VA space claims the host aperture
+    /// until the registration lands. The list is dropped when the VRAM window is reset, which is
+    /// exactly when these numbers stop being owned by this engine: a root the engine built is never
+    /// freed on its own, so no entry can outlive its root and alias a later host directory.
+    vram_pd_roots: KernelVec<u64>,
     /// True when `deactivate()` could not drain `unresolved_pt_detaches` (or left an active
     /// prepared-map journal un-aborted or an unconfirmed explicit-PDB unmap invalidation).
     /// Retained across deactivation so the runtime owner can inspect teardown status and so
@@ -3523,15 +3595,20 @@ impl LiveEngine {
             owned_pt_4k: KernelVec::new(),
             unresolved_pt_detaches: KernelVec::new(),
             prepared_map_pdb: 0,
+            prepared_map_pdb_vidmem: false,
             prepared_map_links: KernelVec::new(),
             pending_unmap_invalidation: false,
             pending_unmap_invalidation_pdb: 0,
+            pending_unmap_invalidation_pdb_vidmem: false,
             pending_unmap_invalidation_pdbs: KernelVec::new(),
             pending_unmap_invalidation_overflow: false,
             failed_pte_restores: KernelVec::new(),
             failed_pte_restores_overflow: false,
+            next_failed_pte_restore_seq: 0,
+            pending_unmap_invalidation_seq: 0,
             unresolved_pd_migrations: KernelVec::new(),
             external_pd_roots: KernelVec::new(),
+            vram_pd_roots: KernelVec::new(),
             pt_quiescence_unconfirmed: false,
             rc_shared_gr_capture_vetoed: false,
             #[cfg(not(nv_rs_edu_guest))]
@@ -3678,14 +3755,17 @@ impl LiveEngine {
         self.dyn_bar1.clear_and_free();
         self.prepared_map_links.clear_and_free();
         self.prepared_map_pdb = 0;
+        self.prepared_map_pdb_vidmem = false;
         self.pending_unmap_invalidation = false;
         self.pending_unmap_invalidation_pdb = 0;
+        self.pending_unmap_invalidation_pdb_vidmem = false;
         self.pending_unmap_invalidation_pdbs.clear_and_free();
         self.pending_unmap_invalidation_overflow = false;
         self.failed_pte_restores.clear_and_free();
         self.failed_pte_restores_overflow = false;
         self.unresolved_pd_migrations.clear_and_free();
         self.external_pd_roots.clear_and_free();
+        self.vram_pd_roots.clear_and_free();
         self.gr_golden_ready = false;
         self.shared_globals_retained_in_default = false;
         self.pending_runlist_reenable_mask = 0;
@@ -4988,6 +5068,41 @@ impl LiveEngine {
         Some(())
     }
 
+    /// Reserves the slot `record_vram_pd_root` needs for a root that is about to be built, so the
+    /// recording cannot fail once the number was already taken from the VRAM window.
+    #[inline]
+    fn reserve_pd_root_witness(&mut self) -> bool {
+        self.vram_pd_roots.reserve_one()
+    }
+
+    /// Records that this engine built `root` out of its own VRAM window, so an invalidate for it
+    /// can claim the video aperture before UVM registers the root, and after teardown dropped the
+    /// default-root witness. Only the allocation records it; the window reset drops it again.
+    /// Returns `false` when the record did not fit, which the caller must treat as a failure to
+    /// create the root: with no witness, the next invalidate for that number answers whatever a
+    /// registered directory sharing it stated, and nothing repairs the record afterwards.
+    #[inline]
+    #[must_use]
+    fn record_vram_pd_root(&mut self, root: u64) -> bool {
+        if root == 0 || self.vram_pd_roots.as_slice().contains(&root) {
+            return true;
+        }
+        self.vram_pd_roots.push(root).is_some()
+    }
+
+    /// Publishes a root the caller reserved witness capacity for: records the allocation, and hands
+    /// the VRAM window back when the record still did not fit, so no number is ever returned whose
+    /// next invalidate would answer with somebody else's aperture.
+    #[inline]
+    #[must_use]
+    fn publish_pd_root_witness(&mut self, root: u64, saved_cursor: u64) -> bool {
+        if self.record_vram_pd_root(root) {
+            return true;
+        }
+        self.vram_cursor = saved_cursor;
+        false
+    }
+
     /// Allocates a live page directory in VRAM:
     /// - Maxwell (`GM107`–`GM206`): 2-level MMU v1 PDE table (`mmu_v1`).
     /// - Pascal (`GP100`–`GP108`) & Volta (`GV100`): 5-level MMU v2 page directory.
@@ -4996,11 +5111,20 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return None;
         }
+        // Both branches reserve the same witness and snapshot the same cursor before allocating,
+        // and neither publishes without them, so hoisting keeps the two paths from drifting apart.
+        if !self.reserve_pd_root_witness() {
+            return None;
+        }
+        let saved_cursor = self.vram_cursor;
         if self.arch_mode.is_maxwell() {
             // Maxwell MMU v1: 2-level 40-bit VA, 8-byte dual PDE table (16 KiB = 2048 PDEs).
             let pde = self.alloc_vram(0x4000, 0x1000)?;
             self.pramin_zero(pde, 0x4000);
             self.flush_bus();
+            if !self.publish_pd_root_witness(pde, saved_cursor) {
+                return None;
+            }
             return Some((pde, pde));
         }
         // One block for the four levels: a full arena then takes nothing, where separate pages
@@ -5016,6 +5140,9 @@ impl LiveEngine {
         self.pramin_write64(pde2, ((pde1 >> 12) << 8) | 2);
         self.pramin_write64(pde1 + 8 * 8, ((pde0 >> 12) << 8) | 2);
         self.flush_bus();
+        if !self.publish_pd_root_witness(pde3, saved_cursor) {
+            return None;
+        }
         Some((pde3, pde0))
     }
 
@@ -5081,6 +5208,10 @@ impl LiveEngine {
         is_video: bool,
         physical_page: impl Fn(u64) -> u64,
     ) -> Result<(), NvStatus> {
+        // The flush below has to reach the tables of the VA space being mapped. Its root was built
+        // by `uvm_create_vas()` out of the engine's own window, so the allocation, and not a host
+        // registration sharing the number, says which aperture to claim.
+        let vas_root = self.tlb_root_for_built_pd(pde3);
         if self.arch_mode.is_maxwell() {
             for p in 0..total_pages {
                 let va = va_base + p * 0x1000;
@@ -5127,7 +5258,7 @@ impl LiveEngine {
                     .map_err(|(st, _)| st)?;
             }
             self.flush_bus_checked()?;
-            return self.flush_tlb_checked(pde3);
+            return self.flush_tlb_for_root_checked(vas_root);
         }
         // PTE flags: VALID=1, VID=0<<1 or SYS_COH=2<<1, VOL=1<<3 for sysmem.
         let pte_flags: u64 = if is_video { 0x01 } else { 0x0d };
@@ -5156,12 +5287,46 @@ impl LiveEngine {
             mapped += chunk;
         }
         self.flush_bus_checked()?;
-        self.flush_tlb_checked(pde3)
+        self.flush_tlb_for_root_checked(vas_root)
     }
 
+    /// Test-only: every production caller holds the root it invalidated and books on
+    /// [`Self::record_failed_unmap_pte_root`], because a number cannot state one.
+    #[cfg(test)]
     fn record_failed_unmap_pte(&mut self, pdb: u64, pde0: u64, va: u64, pte_addr: u64) {
+        let root = self.tlb_root(pdb);
+        self.record_failed_unmap_pte_root(root, pde0, va, pte_addr);
+    }
+
+    /// `record_failed_unmap_pte` for a caller that already knows the aperture the replay has to
+    /// claim, so a PTE debt taken on a root whose number can collide keeps the statement the flush
+    /// it belongs to was issued with.
+    fn record_failed_unmap_pte_root(
+        &mut self,
+        root: UvmPageDirectoryRoot,
+        pde0: u64,
+        va: u64,
+        pte_addr: u64,
+    ) {
+        self.record_failed_pte_restore(root, pde0, va, pte_addr, PteRecoveryState::UnmapClear);
+    }
+
+    /// Books one failed-PTE recovery record on the aperture its replay has to claim, ticketing it so a
+    /// caller that snapshotted the counter can tell it from an older debt. Every creator runs through
+    /// this: a record that did not fit latches the overflow instead of being dropped quietly, because
+    /// teardown has to fail closed for a debt it could not remember.
+    fn record_failed_pte_restore(
+        &mut self,
+        root: UvmPageDirectoryRoot,
+        pde0: u64,
+        va: u64,
+        pte_addr: u64,
+        state: PteRecoveryState,
+    ) {
+        self.next_failed_pte_restore_seq = self.next_failed_pte_restore_seq.wrapping_add(1);
+        let seq = self.next_failed_pte_restore_seq;
         if self.failed_pte_restores.push(FailedPteRestore {
-            pdb, pde0, va, pte_addr, state: PteRecoveryState::UnmapClear,
+            pdb: root.phys, pdb_vidmem: root.vidmem, pde0, va, pte_addr, state, seq,
         }).is_none() {
             self.failed_pte_restores_overflow = true;
         }
@@ -5210,9 +5375,26 @@ impl LiveEngine {
             return st;
         }
         let maxwell = self.arch_mode.is_maxwell();
+        let encoded = self.tlb_encodes_aperture();
+        // The root being unmapped may be one this engine built itself, and its invalidation and its
+        // debts have to name one aperture: book them on the root the flush claims, not on whatever a
+        // registration sharing its number says. `extra_tlb_pde3` is the VA space's active root, which
+        // this call did not build, so the recorded answer is its authority: a host directory UVM
+        // registered at a number the engine also built stays host for the invalidation it owns. Read
+        // both before the book is matched below, so a record this call retires and the flush that
+        // retires it can never be stated in different apertures.
+        let vas_root = self.tlb_root_for_built_pd(pde3);
+        let extra_root = self.tlb_root(extra_tlb_pde3);
+        // A second invalidate is owed only to a root that is a whole different root.
+        let flush_extra = extra_tlb_pde3 != 0 && extra_root != vas_root;
         let prior_pte = |r: &FailedPteRestore| {
             let same_table = if maxwell { r.pdb == pde3 } else { r.pde0 == pde0 };
-            same_table && r.state == PteRecoveryState::UnmapClear && (va_base..va_end).contains(&r.va)
+            // A record naming this number in the other aperture describes a walk this invalidation
+            // never reaches, so it stays on the book for the retry that does reach it.
+            let same_aperture = r.pdb != vas_root.phys
+                || normalize_recorded_root(r.pdb, r.pdb_vidmem, encoded) == vas_root;
+            same_table && same_aperture
+                && r.state == PteRecoveryState::UnmapClear && (va_base..va_end).contains(&r.va)
         };
         let other_ptes = self.failed_pte_restores.iter().filter(|r| !prior_pte(r)).count();
         let Some(capacity) = other_ptes.checked_add(pages as usize) else {
@@ -5231,7 +5413,7 @@ impl LiveEngine {
                 Err(st) => {
                     clear_err.get_or_insert(st);
                     for i in processed..pages {
-                        self.record_failed_unmap_pte(pde3, pde0, va_base + i * 0x1000, 0);
+                        self.record_failed_unmap_pte_root(vas_root, pde0, va_base + i * 0x1000, 0);
                     }
                     break;
                 }
@@ -5246,7 +5428,7 @@ impl LiveEngine {
                             Err((st, _)) => clear_err = Some(st),
                         }
                     }
-                    self.record_failed_unmap_pte(pde3, pde0, va + i * 0x1000, addr);
+                    self.record_failed_unmap_pte_root(vas_root, pde0, va + i * 0x1000, addr);
                 }
             }
             processed += count;
@@ -5255,21 +5437,35 @@ impl LiveEngine {
             Some(st) => Err(st),
             None => (|| {
                 self.flush_bus_checked()?;
-                self.flush_tlb_checked(pde3)?;
-                if extra_tlb_pde3 != 0 && extra_tlb_pde3 != pde3 {
-                    self.flush_tlb_checked(extra_tlb_pde3)?;
+                self.flush_tlb_for_root_checked(vas_root)?;
+                // Compare whole roots, not numbers: the two apertures of one address flush different
+                // walks, so a shared number with a different aperture is never collapsed into one.
+                if flush_extra {
+                    self.flush_tlb_for_root_checked(extra_root)?;
                 }
                 Ok(())
             })(),
         };
         if let Err(st) = ret {
-            self.record_pending_unmap_invalidation(pde3);
-            if extra_tlb_pde3 != 0 && extra_tlb_pde3 != pde3 {
-                self.record_pending_unmap_invalidation(extra_tlb_pde3);
+            self.record_pending_unmap_invalidation_root(vas_root);
+            if flush_extra {
+                self.record_pending_unmap_invalidation_root(extra_root);
             }
             return st;
         }
-        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        // Every flush above is an `ALL_VA | ALL_PDB` invalidation of the root it named, so exactly
+        // those roots are confirmed here. A debt booked on another directory, a restore
+        // waiting on one, and an obligation that never became a record are outside both commands
+        // and have to survive this unmap for teardown to replay.
+        self.confirm_pending_unmap_root(vas_root);
+        if flush_extra {
+            self.confirm_pending_unmap_root(extra_root);
+        }
+        let confirmed = [vas_root, if flush_extra { extra_root } else { vas_root }];
+        let _ = self.retire_confirmed_invalidation_records(
+            PdRetirement::AbandonedOnly,
+            InvalidationScope::Roots(&confirmed),
+        );
         self.release_empty_pte_restore_capacity();
         status::OK
     }
@@ -5322,11 +5518,20 @@ impl LiveEngine {
             } else {
                 0x1000
             };
+            if !self.reserve_pd_root_witness() {
+                return None;
+            }
             let saved_cursor = self.vram_cursor;
             let root = self.alloc_vram(root_bytes, 0x1000)?;
-            if self.pramin_zero_checked(root, root_bytes).is_err()
-                || self.flush_bus_checked().is_err()
-            {
+            // Short-circuit order matters: the witness is only recorded once the table is really
+            // zeroed and the bus flush confirmed, so a failure below cannot leave a record for a
+            // number that goes back to the window.
+            let witnessed = self.pramin_zero_checked(root, root_bytes).is_ok()
+                && self.flush_bus_checked().is_ok()
+                && self.record_vram_pd_root(root);
+            if !witnessed {
+                // The default root is published only with its witness, so no invalidate is ever
+                // issued for it while the lookup has nothing of its own to answer with.
                 self.vram_cursor = saved_cursor;
                 return None;
             }
@@ -5366,8 +5571,8 @@ impl LiveEngine {
                 Err(()) => return Err(status::NO_MEMORY),
             }
         }
-        // Reserve the cache slot before touching the arena so a push failure can never
-        // orphan an allocated root (and a reserve failure allocates nothing).
+        // Reserve the cache slot and the root witness before touching the arena so a push
+        // failure can never orphan an allocated root (and a reserve failure allocates nothing).
         if !self
             .native_space_pdbs
             .reserve_total(self.native_space_pdbs.len().saturating_add(1))
@@ -5377,6 +5582,7 @@ impl LiveEngine {
             || !self
                 .free_blocks
                 .reserve_total(self.free_blocks.len().saturating_add(1))
+            || !self.reserve_pd_root_witness()
         {
             return Err(status::NO_MEMORY);
         }
@@ -5403,9 +5609,13 @@ impl LiveEngine {
                 None => return Err(status::NO_MEMORY),
             }
         };
-        if self.pramin_zero_checked(root, root_bytes).is_err()
-            || self.flush_bus_checked().is_err()
-        {
+        // As in `ensure_rm_default_pdb`: the witness lands only once the table is zeroed and
+        // the bus flush confirmed. A root this engine built is never handed out without a record
+        // of its own, or an invalidate for it answers with another owner's stated aperture.
+        let witnessed = self.pramin_zero_checked(root, root_bytes).is_ok()
+            && self.flush_bus_checked().is_ok()
+            && self.record_vram_pd_root(root);
+        if !witnessed {
             if reused {
                 self.release_block(root);
             } else {
@@ -5419,7 +5629,9 @@ impl LiveEngine {
         let maps_globals =
             self.uses_mmu_v2() && (self.bundle_cb_phys != 0 || self.pagepool_phys != 0 || self.attrib_cb_phys != 0);
         if maps_globals {
-            if let Err(st) = self.uvm_map_global_ctx_in_pde3(root) {
+            // This root came out of this engine's own allocator, so the map of its global buffers
+            // invalidates the aperture that allocation witnessed rather than a colliding statement.
+            if let Err(st) = self.uvm_map_global_ctx_in_built_pde3(root) {
                 // Retire whatever tree the failed mapper left linked to `root` before the
                 // root page itself is recycled; never rewind `vram_cursor` here because the
                 // mapper can already have returned intermediate page tables to
@@ -5544,10 +5756,14 @@ impl LiveEngine {
         if self.failed_pte_restores.as_slice().iter().any(|r| r.pte_addr == root) {
             return false;
         }
+        // A debt is booked on an identity, not on a number: only records naming this root's
+        // own aperture may block its recovery. A host-aperture record sharing the address
+        // describes a walk this sweep never reached, and teardown still owes it.
+        let native_vidmem = self.tlb_root_for_built_pd(root).vidmem;
         let mut pending = false;
         for index in 0..self.failed_pte_restores.len() {
             let restore = self.failed_pte_restores.as_slice()[index];
-            if restore.pdb != root {
+            if restore.pdb != root || restore.pdb_vidmem != native_vidmem {
                 continue;
             }
             pending = true;
@@ -5573,15 +5789,22 @@ impl LiveEngine {
         if !pending {
             return true;
         }
-        if self.flush_bus_checked().is_err() || self.flush_tlb_checked(root).is_err() {
+        // The invalidate below is one root's `ALL_VA | ALL_PDB` flush, so the confirmation it earns is
+        // scoped to exactly that root: a debt booked on the opposite aperture of this number describes
+        // a walk this command never reached, and an obligation no record survived to name still waits
+        // for a sweep that can reach it. Both stay on the book for teardown to replay.
+        let built_root = self.tlb_root_for_built_pd(root);
+        if self.flush_bus_checked().is_err()
+            || self.flush_tlb_for_root_checked(built_root).is_err()
+        {
             return false;
         }
-        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        self.on_root_invalidation_confirmed(built_root, PdRetirement::AbandonedOnly);
         !self
             .failed_pte_restores
             .as_slice()
             .iter()
-            .any(|r| r.pdb == root || r.pte_addr == root)
+            .any(|r| (r.pdb == root && r.pdb_vidmem == native_vidmem) || r.pte_addr == root)
     }
 
     /// Reads one intermediate MMU-v2 directory entry of the 4 KiB walk: `Ok(None)` for an
@@ -5672,14 +5895,18 @@ impl LiveEngine {
     /// so a later retry clears and retires it.
     #[inline(never)]
     fn unlink_native_space_pdb_tree(&mut self, root: u64) -> bool {
+        // The records below belong to the root this engine built, and the invalidation that
+        // confirms them claims that root's own aperture, so they are booked on the recorded root
+        // instead of on whatever a registration sharing the number happens to state.
+        let detach_root = self.tlb_root_for_built_pd(root);
         let detach = |this: &mut Self,
                           pde3_index: u8,
                           slot: u64,
                           child: u64,
                           bytes: u64,
                           cleared: bool| {
-            this.record_unresolved_pt_detach(
-                root,
+            this.record_unresolved_pt_detach_root(
+                detach_root,
                 pde3_index,
                 slot,
                 child,
@@ -5774,19 +6001,27 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || root == 0 || !self.uses_mmu_v2() {
             return false;
         }
+        // The same identity rule as the recovery above: only a debt on this root's own aperture
+        // may block retiring it.
+        let native_vidmem = self.tlb_root_for_built_pd(root).vidmem;
         if self.pdb_has_unresolved_migration(root)
             || self
                 .failed_pte_restores
                 .as_slice()
                 .iter()
-                .any(|r| r.pdb == root || r.pte_addr == root)
+                .any(|r| (r.pdb == root && r.pdb_vidmem == native_vidmem) || r.pte_addr == root)
             || (self.prepared_map_pdb == root && !self.prepared_map_links.is_empty())
         {
             return false;
         }
         let root_end = root.saturating_add(0x1000);
+        // CR 5077807632: on Pascal a host detach can share the native video root's address
+        // while naming a parent slot outside the native root page.  `on_root_invalidation_confirmed`
+        // is scoped to `built_root` and correctly retains that host detach; the completion check
+        // must use the same identity rule so it does not report the retained host detach as a
+        // still-pending native detach after the native root's own retirement succeeds.
         let is_root_detach = |entry: &UnresolvedPtDetach| {
-            entry.pde3 == root
+            (entry.pde3 == root && entry.pde3_vidmem == native_vidmem)
                 || (entry.parent_entry_phys >= root && entry.parent_entry_phys < root_end)
         };
         // A previous unlink attempt may have failed after a slot clear write that may or may
@@ -5861,12 +6096,19 @@ impl LiveEngine {
         if !self.unlink_native_space_pdb_tree(root) {
             return false;
         }
-        if self.flush_bus_checked().is_err() || self.flush_tlb_checked(root).is_err() {
+        // The links `unlink_native_space_pdb_tree` just booked name the root this engine built, so the
+        // confirmation of the flush that answers them is scoped to that same root. A colliding
+        // registration's debt at this number and any obligation only the overflow stands for describe
+        // walks this command never reached, and retiring them here would drop a flush teardown owes.
+        let built_root = self.tlb_root_for_built_pd(root);
+        if self.flush_bus_checked().is_err()
+            || self.flush_tlb_for_root_checked(built_root).is_err()
+        {
             return false;
         }
-        // Confirmed global invalidation: reclaims the `parent_cleared` quarantine records
-        // just pushed (and any earlier parent-cleared records) into the free pools.
-        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        // Confirmed invalidation of this root: reclaims the `parent_cleared` quarantine records just
+        // pushed (and any earlier parent-cleared records of this same root) into the free pools.
+        self.on_root_invalidation_confirmed(built_root, PdRetirement::AbandonedOnly);
         let still_pending = self
             .unresolved_pt_detaches
             .as_slice()
@@ -5885,6 +6127,26 @@ impl LiveEngine {
                 .native_space_pdb_quarantine
                 .iter()
                 .any(|&(_, pdb)| pde3 != 0 && pdb == pde3)
+    }
+
+    /// `true` when `pdb_phys` is the root this engine built for the tracked VA space `space_id`.
+    ///
+    /// A nonzero page-directory number at a space-map adapter is not by itself a directory somebody else
+    /// registered: `reserve_native_space_pdb()` hands the caller the root `ensure_native_space_pdb()`
+    /// allocated out of this engine's own VRAM window as an explicit number, and on a board whose
+    /// internal window sits inside the host `DMA32` zone a host registration can share that address.
+    /// Only the pair states the ownership - the same number under another tracked space, or under no
+    /// tracked space at all, is that other owner's directory and keeps the aperture its registrant
+    /// stated. A quarantined root still counts as owned, because this engine built it and has yet to
+    /// confirm its retirement.
+    fn owns_native_space_pdb(&self, space_id: u64, pdb_phys: u64) -> bool {
+        space_id != 0
+            && self
+                .native_space_pdbs
+                .as_slice()
+                .iter()
+                .chain(self.native_space_pdb_quarantine.as_slice().iter())
+                .any(|&(id, pdb)| id == space_id && pdb == pdb_phys)
     }
 
     fn pt_floor(&self, is_default_root: bool) -> u64 {
@@ -6005,8 +6267,9 @@ impl LiveEngine {
         })
     }
 
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    /// Test-only: a production rollback holds the root it flushed, and books on
+    /// [`Self::record_unresolved_pt_detach_with_sparse_root`].
+    #[cfg(test)]
     fn record_unresolved_pt_detach_with_sparse(
         &mut self,
         pde3: u64,
@@ -6020,6 +6283,40 @@ impl LiveEngine {
         sparse_adopted: bool,
         sparse_adopt_pending: bool,
     ) {
+        let root = self.tlb_root(pde3);
+        self.record_unresolved_pt_detach_with_sparse_root(
+            root,
+            pde3_index,
+            parent_entry_phys,
+            child_phys,
+            child_bytes,
+            parent_cleared,
+            detach_started,
+            owns_child_alloc,
+            sparse_adopted,
+            sparse_adopt_pending,
+        );
+    }
+
+    /// `record_unresolved_pt_detach_with_sparse` for a caller that already knows the aperture the
+    /// invalidation it rolls back claimed, so a quarantine booked by that rollback is later retried and
+    /// migrated as the root that took it instead of as whoever else shares its number.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn record_unresolved_pt_detach_with_sparse_root(
+        &mut self,
+        root: UvmPageDirectoryRoot,
+        pde3_index: u8,
+        parent_entry_phys: u64,
+        child_phys: u64,
+        child_bytes: u64,
+        parent_cleared: bool,
+        detach_started: bool,
+        owns_child_alloc: bool,
+        sparse_adopted: bool,
+        sparse_adopt_pending: bool,
+    ) {
+        let pde3 = root.phys;
         let can_carry_sparse = child_bytes == 0x1000 && !parent_cleared;
         let next_adopted = can_carry_sparse && sparse_adopted;
         let next_pending = can_carry_sparse && !next_adopted && sparse_adopt_pending;
@@ -6045,6 +6342,7 @@ impl LiveEngine {
         }
         let _ = self.unresolved_pt_detaches.push(UnresolvedPtDetach {
             pde3,
+            pde3_vidmem: root.vidmem,
             pde3_index,
             child_generation,
             parent_entry_phys,
@@ -6058,6 +6356,9 @@ impl LiveEngine {
         });
     }
 
+    /// Test-only: every production caller holds the root its detach belongs to and books on
+    /// [`Self::record_unresolved_pt_detach_root`].
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn record_unresolved_pt_detach(
         &mut self,
@@ -6084,6 +6385,33 @@ impl LiveEngine {
         );
     }
 
+    /// `record_unresolved_pt_detach` for a caller that holds the root the detach belongs to.
+    #[allow(clippy::too_many_arguments)]
+    fn record_unresolved_pt_detach_root(
+        &mut self,
+        root: UvmPageDirectoryRoot,
+        pde3_index: u8,
+        parent_entry_phys: u64,
+        child_phys: u64,
+        child_bytes: u64,
+        parent_cleared: bool,
+        detach_started: bool,
+        owns_child_alloc: bool,
+    ) {
+        self.record_unresolved_pt_detach_with_sparse_root(
+            root,
+            pde3_index,
+            parent_entry_phys,
+            child_phys,
+            child_bytes,
+            parent_cleared,
+            detach_started,
+            owns_child_alloc,
+            false,
+            false,
+        );
+    }
+
     /// Unwinds newly created parent->child page-table links (skipping any marked `retain`)
     /// in reverse creation order (child-most first), flushes the bus and invalidates the MMU
     /// TLB for `pde3`, and returns detached pages to `free_pt_4k` / `free_pt_8k` only when
@@ -6092,7 +6420,11 @@ impl LiveEngine {
     /// `unresolved_pt_detaches` (for which capacity was pre-reserved) with
     /// `owns_child_alloc = true`.
     #[inline(never)]
-    fn retire_created_pt_links(&mut self, pde3: u64, created_links: &mut KernelVec<CreatedPtLink>) {
+    fn retire_created_pt_links(
+        &mut self,
+        root: UvmPageDirectoryRoot,
+        created_links: &mut KernelVec<CreatedPtLink>,
+    ) {
         if !created_links.as_slice().iter().any(|link| !link.retain) {
             return;
         }
@@ -6133,7 +6465,8 @@ impl LiveEngine {
                 }
             }
         }
-        let invalidated = self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
+        let invalidated =
+            self.flush_bus_checked().is_ok() && self.flush_tlb_for_root_checked(root).is_ok();
         let retired = all_cleared && invalidated;
         if retired {
             let mut need_4k = 0usize;
@@ -6165,8 +6498,8 @@ impl LiveEngine {
                         link.child_phys,
                         link.child_bytes,
                     ) {
-                        self.record_unresolved_pt_detach(
-                            pde3,
+                        self.record_unresolved_pt_detach_root(
+                            root,
                             link.pde3_index,
                             link.parent_entry_phys,
                             link.child_phys,
@@ -6177,7 +6510,7 @@ impl LiveEngine {
                         );
                     }
                 }
-                self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                self.on_root_invalidation_confirmed(root, PdRetirement::AbandonedOnly);
                 return;
             }
         }
@@ -6187,8 +6520,8 @@ impl LiveEngine {
             if link.retain {
                 continue;
             }
-            self.record_unresolved_pt_detach(
-                pde3,
+            self.record_unresolved_pt_detach_root(
+                root,
                 link.pde3_index,
                 link.parent_entry_phys,
                 link.child_phys,
@@ -6199,7 +6532,9 @@ impl LiveEngine {
             );
         }
         if invalidated {
-            self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            // One root was invalidated, so one root is confirmed: the quarantine booked above and
+            // any prior debt on another directory stay on the books for the retry to replay.
+            self.on_root_invalidation_confirmed(root, PdRetirement::AbandonedOnly);
         }
     }
 
@@ -6210,13 +6545,41 @@ impl LiveEngine {
     /// until their live/failed-rollback entries are unmapped.
     #[inline(never)]
     fn retry_unresolved_pt_detaches_for_pdb(&mut self, target_pde3: u64) {
-        let _ = self.retry_unresolved_pt_detaches_for_pdb_impl(target_pde3, false, PdRetirement::AbandonedOnly);
+        // Walk the quarantined detaches of this number once per aperture booked against it. The
+        // number alone cannot say which root a record was taken on, and the caller that asks for a
+        // reclaim by address does not know either.
+        let mut roots = AutoKernelVec::<UvmPageDirectoryRoot>::new();
+        for entry in self.unresolved_pt_detaches.as_slice() {
+            if entry.pde3 != target_pde3 || target_pde3 == 0 {
+                continue;
+            }
+            let root = self.detach_retry_roots(entry);
+            if !roots.0.as_slice().contains(&root) && roots.0.push(root).is_none() {
+                break;
+            }
+        }
+        for index in 0..roots.0.len() {
+            let root = roots.0.as_slice()[index];
+            let _ = self.retry_unresolved_pt_detaches_for_pdb_impl(
+                target_pde3, root.vidmem, false, PdRetirement::AbandonedOnly,
+            );
+        }
+    }
+
+    /// The recorded roots one quarantine record makes the retry invalidate against: its own root,
+    /// plus the opposite aperture of the same number whenever a record under it was booked there. A
+    /// host directory UVM registered and the engine's own video directory share numbers on a board
+    /// whose internal window sits inside the host `DMA32` zone, so a detach is only reclaimable once
+    /// the walk it was taken from was actually flushed.
+    fn detach_retry_roots(&self, entry: &UnresolvedPtDetach) -> UvmPageDirectoryRoot {
+        self.tlb_root_recorded(entry.pde3, entry.pde3_vidmem)
     }
 
     #[inline(never)]
     fn retry_unresolved_pt_detaches_for_pdb_impl(
         &mut self,
         target_pde3: u64,
+        target_pde3_vidmem: bool,
         allow_sparse_teardown: bool,
         retirement: PdRetirement,
     ) -> (bool, usize) {
@@ -6239,7 +6602,7 @@ impl LiveEngine {
                 .unresolved_pt_detaches
                 .as_slice()
                 .iter()
-                .any(|e| e.pde3 == target_pde3)
+                .any(|e| e.pde3 == target_pde3 && e.pde3_vidmem == target_pde3_vidmem)
             {
                 return (any_full_invalidation, total_promoted);
             }
@@ -6254,7 +6617,10 @@ impl LiveEngine {
             let mut need_8k = 0usize;
             for cur_idx in 0..total {
                 let mut entry = self.unresolved_pt_detaches.as_slice()[cur_idx];
-                if entry.pde3 != target_pde3 || io_failed {
+                if entry.pde3 != target_pde3
+                    || entry.pde3_vidmem != target_pde3_vidmem
+                    || io_failed
+                {
                     let _ = remaining.0.push(entry);
                     continue;
                 }
@@ -6364,8 +6730,24 @@ impl LiveEngine {
                 && self
                     .free_pt_8k
                     .reserve_total(self.free_pt_8k.len().saturating_add(need_8k))
-                && self.flush_bus_checked().is_ok()
-                && self.flush_tlb_checked(target_pde3).is_ok();
+                && self.flush_bus_checked().is_ok();
+            let mut flushed_roots = AutoKernelVec::<UvmPageDirectoryRoot>::new();
+            let can_reclaim = can_reclaim
+                && ready.0.as_slice().iter().all(|detach| {
+                    // Invalidate the root the record was booked on. Asking `tlb_root` here would let
+                    // a registered host directory answer for the engine's own video tables sharing
+                    // the number, confirming a reclaim of a walk this invalidate never reached.
+                    let root = self.detach_retry_roots(detach);
+                    if flushed_roots.0.as_slice().contains(&root) {
+                        return true;
+                    }
+                    if self.flush_tlb_for_root_checked(root).is_err() {
+                        return false;
+                    }
+                    // Record every root this pass confirmed; a bookkeeping failure here means the
+                    // pass cannot state what it flushed, so it reclaims nothing.
+                    flushed_roots.0.push(root).is_some()
+                });
             if can_reclaim {
                 for &entry in ready.0.as_slice() {
                     if !self.reclaim_invalidated_pt(
@@ -6388,8 +6770,23 @@ impl LiveEngine {
             }
             let mut promoted = 0usize;
             if can_reclaim {
-                any_full_invalidation = true;
-                promoted = self.on_full_invalidation_confirmed(retirement);
+                // One checked `ALL_VA | ALL_PDB` invalidate per recorded root that was reclaimed, so
+                // exactly those obligations retire and nothing else does. The book stays open while a
+                // root nobody flushed is still on it: an overflow stands for a debt that never became
+                // a record this retry could have reached, and the opposite aperture of a colliding
+                // number, or another directory entirely, was never invalidated.
+                for index in 0..flushed_roots.0.len() {
+                    let root = flushed_roots.0.as_slice()[index];
+                    self.confirm_pending_unmap_root(root);
+                }
+                // `confirm_pending_unmap_root` re-derives the flag from what is left, so this is the
+                // same claim the old full clear made about the whole book and nothing more: only a
+                // settled book lets the retry say an all-aperture confirmation happened.
+                any_full_invalidation = !self.pending_unmap_invalidation;
+                promoted = self.retire_confirmed_invalidation_records(
+                    retirement,
+                    InvalidationScope::Roots(flushed_roots.0.as_slice()),
+                );
                 total_promoted = total_promoted.saturating_add(promoted);
             }
             if io_failed
@@ -6565,10 +6962,11 @@ impl LiveEngine {
     #[inline(never)]
     fn prepare_v2_tables_tracked(
         &mut self,
-        pde3: u64,
+        root: UvmPageDirectoryRoot,
         ranges: &[(u64, u64)],
         created_links: &mut KernelVec<CreatedPtLink>,
     ) -> Result<(), NvStatus> {
+        let pde3 = root.phys;
         self.retry_unresolved_pt_detaches_for_pdb(pde3);
         let mut ancestors = CreatedAncestorTracker::new();
         for &(va_base, page_count) in ranges {
@@ -6578,7 +6976,7 @@ impl LiveEngine {
                 if let Err(st) =
                     self.walk_or_alloc_v2_pte4k_with_ancestors(pde3, va, created_links, &mut ancestors)
                 {
-                    self.retire_created_pt_links(pde3, created_links);
+                    self.retire_created_pt_links(root, created_links);
                     return Err(st);
                 }
                 let pte_start = (va >> 12) & 0x1ff;
@@ -6654,26 +7052,26 @@ impl LiveEngine {
     #[inline(never)]
     fn rollback_map_failure(
         &mut self,
-        pde3: u64,
+        root: UvmPageDirectoryRoot,
         old_ptes: &mut KernelVec<JournaledPte>,
         created_links: &mut KernelVec<CreatedPtLink>,
         restore_sparse: bool,
     ) {
         Self::mark_retained_created_links(old_ptes, created_links, restore_sparse);
-        let restore_failed = self.rollback_old_ptes(pde3, old_ptes, restore_sparse);
+        let restore_failed = self.rollback_old_ptes(root, old_ptes, restore_sparse);
         // Keep every branch that rollback populated (e.g. restored `SPARSE_PTE` and its
         // ancestors), and retire only untouched newly created links once rollback invalidation
         // is confirmed. On an unconfirmed rollback, queue the non-retained links and any
         // retained links with failed PTE restores so teardown can verify them before detaching.
         if !self.last_map_unconfirmed {
-            self.retire_created_pt_links(pde3, created_links);
+            self.retire_created_pt_links(root, created_links);
         } else {
             while let Some(link) = created_links.pop() {
                 if link.retain && !restore_failed {
                     continue;
                 }
-                self.record_unresolved_pt_detach_with_sparse(
-                    pde3,
+                self.record_unresolved_pt_detach_with_sparse_root(
+                    root,
                     link.pde3_index,
                     link.parent_entry_phys,
                     link.child_phys,
@@ -6705,10 +7103,11 @@ impl LiveEngine {
     #[inline(never)]
     fn rollback_old_ptes(
         &mut self,
-        pde3: u64,
+        root: UvmPageDirectoryRoot,
         old_ptes: &mut KernelVec<JournaledPte>,
         restore_sparse: bool,
     ) -> bool {
+        let pde3 = root.phys;
         if old_ptes.is_empty() {
             return false;
         }
@@ -6723,13 +7122,13 @@ impl LiveEngine {
             };
             if self.pramin_write64_checked(entry.pte_addr, restore_val).is_err() {
                 restore_ok = false;
-                let _ = self.failed_pte_restores.push(FailedPteRestore {
-                    pdb: pde3,
-                    pde0: 0,
-                    va: entry.va,
-                    pte_addr: entry.pte_addr,
-                    state: PteRecoveryState::MapRollback,
-                });
+                self.record_failed_pte_restore(
+                    root,
+                    0,
+                    entry.va,
+                    entry.pte_addr,
+                    PteRecoveryState::MapRollback,
+                );
             }
             if restore_val == nv_rs_core::mmu::bar2_setup::SPARSE_PTE {
                 let leaf_phys = entry.pte_addr & !0xfff;
@@ -6739,17 +7138,24 @@ impl LiveEngine {
                 }
             }
         }
-        let inv_ok = self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
+        // The rollback's own invalidation, and the debt it may not have confirmed, both belong to the
+        // root the map claimed: a lookup here would answer for whoever registered the number last and
+        // would then retire the video cleanup this map still owed on a host acknowledgement.
+        let inv_ok =
+            self.flush_bus_checked().is_ok() && self.flush_tlb_for_root_checked(root).is_ok();
         if !inv_ok {
             // Keep failed rollback invalidation as persistent teardown debt even when no
             // new intermediate tables were allocated, so `deactivate()` retries it and fails
             // closed if it cannot confirm invalidation.
-            self.record_pending_unmap_invalidation(pde3);
+            self.record_pending_unmap_invalidation_root(root);
         } else {
-            // Bus flush + ALL_VA | ALL_PDB TLB invalidation succeeded: clear prior invalidation
-            // debt without clearing `last_map_unconfirmed` (a failed PTE restore requires RM to
-            // keep its pending backing record and unmap the range separately).
-            let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            // Bus flush + ALL_VA | ALL_PDB TLB invalidation of `root` succeeded: clear the debt that
+            // this command discharged, without clearing `last_map_unconfirmed` (a failed PTE restore
+            // requires RM to keep its pending backing record and unmap the range separately). It
+            // discharged that root only: the opposite aperture of one number and an obligation that
+            // never became a record were outside this invalidate, so a rollback of the video root
+            // must not retire host debt that still owes one.
+            let _ = self.on_root_invalidation_confirmed(root, PdRetirement::AbandonedOnly);
         }
         if !restore_ok || !inv_ok {
             self.last_map_unconfirmed = true;
@@ -6777,6 +7183,39 @@ impl LiveEngine {
         read_only: bool,
         volatile: bool,
         restore_sparse: bool,
+    ) -> NvStatus {
+        // A handed-in root is somebody else's directory as far as this engine is concerned, so its
+        // aperture stays the registrant's statement even when the number is the default root's.
+        self.map_sysmem_in_pdb_full_space(
+            pde3,
+            va_base,
+            os_token,
+            start_page,
+            page_count,
+            pte_kind,
+            read_only,
+            volatile,
+            restore_sparse,
+            false,
+        )
+    }
+
+    /// `map_sysmem_in_pdb_full` for a caller that knows which directory `pde3` names: only the caller
+    /// that ensured the engine's own default root may state it, and that is what `default_space` says.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn map_sysmem_in_pdb_full_space(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        restore_sparse: bool,
+        default_space: bool,
     ) -> NvStatus {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
@@ -6830,7 +7269,8 @@ impl LiveEngine {
                 return status::NO_MEMORY;
             }
         }
-        self.map_ptes_in_pdb(pde3, &[(va_base, page_count)], pages_usize, restore_sparse, |_, page| {
+        let root = self.map_flush_root(pde3, default_space);
+        self.map_ptes_in_pdb(root, &[(va_base, page_count)], pages_usize, restore_sparse, |_, page| {
             nv_rs_core::mmu::v2_map::encode_v2_pte(
                 dma_addrs.0.as_slice()[page as usize],
                 nv_rs_core::mmu::v2_map::APERTURE_SYSMEM_COHERENT,
@@ -6844,12 +7284,13 @@ impl LiveEngine {
     #[inline(never)]
     fn map_ptes_in_pdb(
         &mut self,
-        pde3: u64,
+        root: UvmPageDirectoryRoot,
         ranges: &[(u64, u64)],
         pages_usize: usize,
         restore_sparse: bool,
         pte: impl Fn(usize, u64) -> u64,
     ) -> NvStatus {
+        let pde3 = root.phys;
         // Pre-allocate rollback storage for previous PTE values BEFORE modifying the
         // page-table tree so journal OOM never leaves newly published intermediate tables behind.
         let mut old_ptes = AutoKernelVec::<JournaledPte>::new();
@@ -6866,7 +7307,7 @@ impl LiveEngine {
         // existing translations.
         let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
         if let Err(st) =
-            self.prepare_v2_tables_tracked(pde3, ranges, &mut created_links.0)
+            self.prepare_v2_tables_tracked(root, ranges, &mut created_links.0)
         {
             self.release_empty_pte_restore_capacity();
             return st;
@@ -6881,7 +7322,7 @@ impl LiveEngine {
                     Ok(Some(pair)) => pair,
                     Ok(None) => {
                         self.rollback_map_failure(
-                            pde3,
+                            root,
                             &mut old_ptes.0,
                             &mut created_links.0,
                             restore_sparse,
@@ -6890,7 +7331,7 @@ impl LiveEngine {
                     }
                     Err(st) => {
                         self.rollback_map_failure(
-                            pde3,
+                            root,
                             &mut old_ptes.0,
                             &mut created_links.0,
                             restore_sparse,
@@ -6912,7 +7353,7 @@ impl LiveEngine {
                         Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
                         Ok(_) => {
                             self.rollback_map_failure(
-                                pde3,
+                                root,
                                 &mut old_ptes.0,
                                 &mut created_links.0,
                                 restore_sparse,
@@ -6921,7 +7362,7 @@ impl LiveEngine {
                         }
                         Err(st) => {
                             self.rollback_map_failure(
-                                pde3,
+                                root,
                                 &mut old_ptes.0,
                                 &mut created_links.0,
                                 restore_sparse,
@@ -6943,7 +7384,7 @@ impl LiveEngine {
                             });
                         }
                         self.rollback_map_failure(
-                            pde3,
+                            root,
                             &mut old_ptes.0,
                             &mut created_links.0,
                             restore_sparse,
@@ -6961,14 +7402,26 @@ impl LiveEngine {
             }
         }
         if let Err(st) = self.flush_bus_checked() {
-            self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
+            self.rollback_map_failure(root, &mut old_ptes.0, &mut created_links.0, restore_sparse);
             return st;
         }
-        if let Err(st) = self.flush_tlb_checked(pde3) {
-            self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
+        // Invalidate the root this map was booked on rather than whatever a lookup answers for its
+        // number: a registered host directory can collide with it, and a confirmed invalidate for the
+        // wrong aperture would retire the recovery debt still owed here before the video flush of the
+        // root this map actually wrote into ever ran.
+        if let Err(st) = self.flush_tlb_for_root_checked(root) {
+            self.rollback_map_failure(root, &mut old_ptes.0, &mut created_links.0, restore_sparse);
             return st;
         }
-        let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        // This map confirmed one root, so it retires exactly the debt that root discharges: wiping
+        // the whole book here would drop the obligation on the other aperture of a colliding number,
+        // and an overflow this invalidate could never have covered.
+        self.confirm_pending_unmap_root(root);
+        let confirmed = [root];
+        let _ = self.retire_confirmed_invalidation_records(
+            PdRetirement::AbandonedOnly,
+            InvalidationScope::Roots(&confirmed),
+        );
         self.release_empty_pte_restore_capacity();
         status::OK
     }
@@ -7013,7 +7466,8 @@ impl LiveEngine {
             return Err(status::INVALID_STATE);
         }
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
-        let st = self.map_sysmem_in_pdb_full(
+        let before = self.default_space_debt_before();
+        let st = self.map_sysmem_in_pdb_full_space(
             pde3,
             va_base,
             os_token,
@@ -7023,7 +7477,11 @@ impl LiveEngine {
             read_only,
             volatile,
             restore_sparse,
+            true,
         );
+        // `pde3` is the root this engine just ensured, so its aperture is known here and cannot be
+        // looked up from the number.
+        let st = self.confirm_default_space_aperture(true, pde3, st, before);
         if st == status::OK {
             Ok(())
         } else {
@@ -7188,11 +7646,30 @@ impl LiveEngine {
     ///    that table, keeping records whose parent clear is unconfirmed (`!parent_cleared`) or
     ///    whose free-pool return fails under memory pressure.
     /// Returns the number of quarantined leaves promoted from `sparse_adopt_pending`.
+    ///
+    /// Test-only: every production caller holds the root whose invalidate failed and books on
+    /// [`Self::record_pending_unmap_invalidation_root`], because a number cannot state one.
+    #[cfg(test)]
     fn record_pending_unmap_invalidation(&mut self, pde3: u64) {
+        let root = self.tlb_root(pde3);
+        self.record_pending_unmap_invalidation_root(root);
+    }
+
+    /// `record_pending_unmap_invalidation` for a caller that already knows the aperture the replay has
+    /// to claim, so a debt whose root can disagree with its number keeps the statement its owner made.
+    fn record_pending_unmap_invalidation_root(&mut self, root: UvmPageDirectoryRoot) {
+        // Every write to the slot carries a fresh ticket, so a caller that snapshotted the counter
+        // before can tell its own overwrite from a debt that was already on file.
+        self.pending_unmap_invalidation_seq = self.pending_unmap_invalidation_seq.wrapping_add(1);
         self.pending_unmap_invalidation = true;
-        self.pending_unmap_invalidation_pdb = pde3;
-        if pde3 != 0 && !self.pending_unmap_invalidation_pdbs.as_slice().contains(&pde3) {
-            if self.pending_unmap_invalidation_pdbs.push(pde3).is_none() {
+        // Snapshot the aperture the failed flush was meant to have, so `deactivate()` can redo that
+        // same invalidation after the witnesses behind it are gone.
+        self.pending_unmap_invalidation_pdb_vidmem = root.vidmem;
+        self.pending_unmap_invalidation_pdb = root.phys;
+        // Compare whole roots, not numbers: a single slot can name one aperture of an address, so
+        // the list is what keeps the second aperture of a colliding pair from being overwritten.
+        if root.phys != 0 && !self.pending_unmap_invalidation_pdbs.as_slice().contains(&root) {
+            if self.pending_unmap_invalidation_pdbs.push(root).is_none() {
                 self.pending_unmap_invalidation_overflow = true;
             }
         }
@@ -7203,17 +7680,233 @@ impl LiveEngine {
             && pde3 != 0
             && (self.pending_unmap_invalidation_overflow
                 || self.pending_unmap_invalidation_pdb == pde3
-                || self.pending_unmap_invalidation_pdbs.as_slice().contains(&pde3))
+                || self
+                    .pending_unmap_invalidation_pdbs
+                    .as_slice()
+                    .iter()
+                    .any(|root| root.phys == pde3))
     }
 
+    /// Replays every recorded pending-unmap obligation except `flushed`. One slot can only name one
+    /// aperture, so after a dual-aperture failure a teardown that confirms the flush of one root still
+    /// owes the other; retiring the whole debt on the strength of the first flush would drop it.
+    /// Returns `false` as soon as one of the remaining roots cannot be confirmed, and for as long as an
+    /// overflow stands in the book, but it replays everything still recorded either way.
+    fn flush_other_pending_unmap_roots(&mut self, flushed: UvmPageDirectoryRoot) -> bool {
+        // An overflow is an obligation that never became a record, so replaying the recorded roots says
+        // nothing about it: the verdict has to stay `false` and the latch has to stay set, or a teardown
+        // would retire a debt nobody flushed. Refusing to replay is a different matter - the roots that
+        // did make it onto the book are owed their invalidate whether or not an unrecorded one is still
+        // missing next to them, and skipping them here left every sibling obligation cached until a full
+        // all-aperture sweep that a teardown which cannot confirm one may never get to run.
+        let overflow = self.pending_unmap_invalidation_overflow;
+        // Compare the roots the hardware would actually see, not the statements the records carry:
+        // only Maxwell/Pascal encode an aperture, so on Volta/GSP two records naming one number are
+        // the same obligation and a replay of the second would be a duplicate invalidate.
+        let flushed = self.tlb_root_recorded(flushed.phys, flushed.vidmem);
+        let len = self.pending_unmap_invalidation_pdbs.len();
+        for index in 0..len {
+            let entry = self.pending_unmap_invalidation_pdbs.as_slice()[index];
+            let root = self.tlb_root_recorded(entry.phys, entry.vidmem);
+            if root == flushed {
+                continue;
+            }
+            if self.flush_tlb_for_root_checked(root).is_err() {
+                return false;
+            }
+        }
+        // The single slot names a debt in its own right, and an unrecorded one outranks the list:
+        // replay it too unless a recorded root already carries this exact aperture, so the list
+        // never gets the duplicate invalidate the skip above exists to avoid.
+        let slot = self.tlb_root_recorded(
+            self.pending_unmap_invalidation_pdb,
+            self.pending_unmap_invalidation_pdb_vidmem,
+        );
+        if slot.phys != 0
+            && slot != flushed
+            && !(0..len).any(|index| {
+                let entry = self.pending_unmap_invalidation_pdbs.as_slice()[index];
+                self.tlb_root_recorded(entry.phys, entry.vidmem) == slot
+            })
+            && self.flush_tlb_for_root_checked(slot).is_err()
+        {
+            return false;
+        }
+        !overflow
+    }
+
+    /// Replays every `AwaitingInvalidation` restore whose root the teardown has not invalidated
+    /// yet, so a caller may retire the whole restore book. Chain it directly after
+    /// [`Self::flush_other_pending_unmap_roots`], which is what makes the roots it names already
+    /// confirmed: an `ALL_VA | ALL_PDB` invalidate of one root says nothing about a restore booked
+    /// on another, so a stop that drops such a record without replaying it leaves the GPU free to
+    /// walk a page table this driver already gave back. Returns `false` as soon as one of the
+    /// remaining roots cannot be confirmed.
     #[inline(never)]
-    fn on_full_invalidation_confirmed(&mut self, retirement: PdRetirement) -> usize {
-        self.failed_pte_restores
-            .retain_unordered(|restore| restore.state != PteRecoveryState::AwaitingInvalidation);
-        self.pending_unmap_invalidation = false;
-        self.pending_unmap_invalidation_pdb = 0;
-        self.pending_unmap_invalidation_pdbs.clear_len();
-        self.pending_unmap_invalidation_overflow = false;
+    fn flush_other_pending_pte_restore_roots(&mut self, flushed: UvmPageDirectoryRoot) -> bool {
+        let flushed = self.tlb_root_recorded(flushed.phys, flushed.vidmem);
+        let len = self.failed_pte_restores.len();
+        let mut tried = AutoKernelVec::<UvmPageDirectoryRoot>::new();
+        for index in 0..len {
+            let restore = self.failed_pte_restores.as_slice()[index];
+            if restore.state != PteRecoveryState::AwaitingInvalidation {
+                continue;
+            }
+            let root = self.tlb_root_recorded(restore.pdb, restore.pdb_vidmem);
+            if root == flushed || tried.0.as_slice().contains(&root) {
+                continue;
+            }
+            if self.pending_unmap_root_already_flushed(root) {
+                continue;
+            }
+            if self.flush_tlb_for_root_checked(root).is_err() {
+                return false;
+            }
+            // The `tried` list only suppresses a redundant re-flush of one root shared by
+            // several records; an `ALL_VA | ALL_PDB` invalidate is idempotent, so a failed
+            // push must never abort recovery the GPU has already confirmed (which would keep
+            // the whole restore book, and its backing, pinned under transient OOM). Best-effort,
+            // matching the `roots` dedup sweep further down the teardown.
+            let _ = tried.0.push(root);
+        }
+        true
+    }
+
+    /// Replays every distinct root a parent-cleared quarantine is booked on, so a whole-book
+    /// confirmation may retire those detached tables. [`Self::retire_created_pt_links`] can quarantine
+    /// a detach whose invalidation failed without booking a pending-unmap obligation for its root, so
+    /// neither [`Self::flush_other_pending_unmap_roots`] nor
+    /// [`Self::flush_other_pending_pte_restore_roots`] reaches it; a confirmation of some other root
+    /// would otherwise let an `InvalidationScope::All` sweep reclaim a table nobody invalidated, leaving
+    /// the GPU free to walk pages this driver handed back. Returns `false` as soon as one of the
+    /// quarantined roots cannot be confirmed, which keeps the whole-book call from running while any
+    /// still-cached root is outstanding. A quarantine is flushed with the aperture its record states,
+    /// so a root booked as video is invalidated as video even when a colliding host registration was
+    /// recorded first.
+    #[inline(never)]
+    fn flush_other_quarantine_roots(&mut self, flushed: UvmPageDirectoryRoot) -> bool {
+        let flushed = self.tlb_root_recorded(flushed.phys, flushed.vidmem);
+        let len = self.unresolved_pt_detaches.len();
+        let mut tried = AutoKernelVec::<UvmPageDirectoryRoot>::new();
+        for index in 0..len {
+            let entry = self.unresolved_pt_detaches.as_slice()[index];
+            // Only a parent-cleared record with a live child is reclaimable by
+            // `retire_confirmed_invalidation_records`, so flushing any other one would add a
+            // command for a table the confirmation cannot retire. A root still tracked by an
+            // unresolved PD migration is skipped by that reclaim only while the migration is
+            // present, but the `Quiesced { dest_restored: true }` sweep drops every migration
+            // before its reclaim loop runs, so skipping such a quarantine here would leave it
+            // reclaimed without any invalidation of its own root.
+            if !entry.parent_cleared || entry.child_bytes == 0 {
+                continue;
+            }
+            let root = self.detach_retry_roots(&entry);
+            if root == flushed
+                || tried.0.as_slice().contains(&root)
+                || self.pending_unmap_root_already_flushed(root)
+            {
+                continue;
+            }
+            if self.flush_tlb_for_root_checked(root).is_err() {
+                return false;
+            }
+            // A failed dedup push must not abort recovery the GPU already confirmed: an
+            // `ALL_VA | ALL_PDB` invalidate is idempotent, so a re-flush is merely redundant.
+            let _ = tried.0.push(root);
+        }
+        true
+    }
+
+    /// Whether the sweep in [`Self::flush_other_pending_unmap_roots`] already invalidated exactly
+    /// `root`, so a restore booked on it needs no second command. An overflow says the list is
+    /// incomplete, and a root that never became a record cannot be shown to have been covered.
+    fn pending_unmap_root_already_flushed(&self, root: UvmPageDirectoryRoot) -> bool {
+        if self.pending_unmap_invalidation_overflow {
+            return false;
+        }
+        let encoded = self.tlb_encodes_aperture();
+        let norm = |phys: u64, vidmem: bool| normalize_recorded_root(phys, vidmem, encoded);
+        if self.pending_unmap_invalidation_pdb != 0
+            && norm(
+                self.pending_unmap_invalidation_pdb,
+                self.pending_unmap_invalidation_pdb_vidmem,
+            ) == root
+        {
+            return true;
+        }
+        self.pending_unmap_invalidation_pdbs
+            .as_slice()
+            .iter()
+            .any(|entry| norm(entry.phys, entry.vidmem) == root)
+    }
+
+    /// Confirms the pending-unmap obligations one checked `ALL_VA | ALL_PDB` invalidate of exactly
+    /// `flushed` discharges, and nothing else.
+    ///
+    /// This is where the file keeps its invariant: a debt clears only when the exact
+    /// `(phys, aperture)` it was booked with is confirmed, and `pending_unmap_invalidation_overflow`,
+    /// which stands for an obligation that never became a record, is retired only by a full
+    /// all-aperture flush - by [`Self::on_full_invalidation_confirmed`] below, never from here. So
+    /// `pending_unmap_invalidation` goes false only once the list, the single slot and the overflow
+    /// are all settled, and a caller that confirmed one aperture of a colliding pair leaves the other
+    /// one on the books for teardown to replay.
+    #[inline(never)]
+    fn confirm_pending_unmap_root(&mut self, flushed: UvmPageDirectoryRoot) {
+        let flushed = self.tlb_root_recorded(flushed.phys, flushed.vidmem);
+        let encoded = self.tlb_encodes_aperture();
+        let norm = |phys: u64, vidmem: bool| normalize_recorded_root(phys, vidmem, encoded);
+        // Only entries naming this exact root go. The opposite aperture of one number flushed a
+        // different walk, so it still owes an invalidate this confirmation says nothing about.
+        self.pending_unmap_invalidation_pdbs
+            .retain_unordered(|entry| norm(entry.phys, entry.vidmem) != flushed);
+        self.failed_pte_restores.retain_unordered(|restore| {
+            restore.state != PteRecoveryState::AwaitingInvalidation
+                || norm(restore.pdb, restore.pdb_vidmem) != flushed
+        });
+        // The single slot names the aperture the last debt was booked with. If this flush is that
+        // debt, hand the slot to a surviving obligation so a replay still finds a root and an
+        // aperture to claim; if it is not, the slot belongs to another root and stays as it was.
+        if self.pending_unmap_invalidation_pdb != 0
+            && norm(
+                self.pending_unmap_invalidation_pdb,
+                self.pending_unmap_invalidation_pdb_vidmem,
+            ) == flushed
+        {
+            match self.pending_unmap_invalidation_pdbs.as_slice().first() {
+                Some(entry) => {
+                    self.pending_unmap_invalidation_pdb = entry.phys;
+                    self.pending_unmap_invalidation_pdb_vidmem = entry.vidmem;
+                }
+                None => {
+                    self.pending_unmap_invalidation_pdb = 0;
+                    self.pending_unmap_invalidation_pdb_vidmem = false;
+                }
+            }
+        }
+        // An overflow was never a record this flush could have covered, so it keeps the debt alive
+        // even when the list and the slot came out empty.
+        self.pending_unmap_invalidation = self.pending_unmap_invalidation_overflow
+            || self.pending_unmap_invalidation_pdb != 0
+            || !self.pending_unmap_invalidation_pdbs.is_empty();
+    }
+
+    /// The retirement bookkeeping a confirmed invalidation performs once the pending-unmap debt it
+    /// covers has been settled - either by [`Self::confirm_pending_unmap_root`] for one root, or by
+    /// the full clear in [`Self::on_full_invalidation_confirmed`].
+    ///
+    /// `scope` names the roots that confirmation actually invalidated. A quarantined page table is
+    /// handed back, and a pending sparse adoption promoted, only for a root that confirmation can
+    /// answer for: on a board whose internal window sits inside the host `DMA32` zone the opposite
+    /// aperture of a confirmed number names a walk this invalidate never reached, and recycling that
+    /// table while its cached entries are still live is exactly what a completion for the colliding
+    /// root must not authorize. A record of a number this confirmation never names keeps the
+    /// long-standing cross-directory resolution, because the detached table is out of every walk.
+    #[inline(never)]
+    fn retire_confirmed_invalidation_records(
+        &mut self,
+        retirement: PdRetirement,
+        scope: InvalidationScope<'_>,
+    ) -> usize {
         // Any abandoned PD migration already had all its VA-space channels retired; a confirmed
         // checked bus flush + `ALL_VA | ALL_PDB` TLB invalidation retires it cleanly.
         let retire_all_roots = matches!(retirement, PdRetirement::Quiesced { dest_restored: true });
@@ -7221,19 +7914,46 @@ impl LiveEngine {
             .retain_unordered(|m| !retire_all_roots && !m.abandoned);
         self.external_pd_roots
             .retain_unordered(|r| !retire_all_roots && !r.abandoned);
+        // The witnesses below have to be read before the loops, which hold `self` mutably; a
+        // confirmation only ever names whole roots, so both sides are normalized the same way the
+        // flush that produced it was.
+        let encoded = self.tlb_encodes_aperture();
+        let prepared_pdb = self.prepared_map_pdb;
+        let prepared_pdb_vidmem = self.prepared_map_pdb_vidmem;
+        let confirmed = move |phys: u64, recorded_vidmem: bool| match scope {
+            InvalidationScope::All => true,
+            InvalidationScope::Roots(roots) => {
+                let root = normalize_recorded_root(phys, recorded_vidmem, encoded);
+                // Both sides of this comparison are normalized. A caller that hands in the root its
+                // registration stated rather than the one `tlb_root_recorded()` flushed still names
+                // this number, and only where the architecture encodes an aperture does the aperture
+                // it carries describe a second walk this confirmation never reached.
+                if roots
+                    .iter()
+                    .any(|name| normalize_recorded_root(name.phys, name.vidmem, encoded) == root)
+                {
+                    return true;
+                }
+                // Only a number this confirmation names in the other aperture is outside its reach:
+                // that command flushed the other walk, so this record's cached entries are still live.
+                !roots.iter().any(|name| name.phys == phys)
+            }
+        };
         let mut promoted = 0usize;
         for entry in self.unresolved_pt_detaches.as_mut_slice() {
-            if entry.sparse_adopt_pending {
+            if entry.sparse_adopt_pending && confirmed(entry.pde3, entry.pde3_vidmem) {
                 entry.sparse_adopted = true;
                 entry.sparse_adopt_pending = false;
                 promoted = promoted.saturating_add(1);
             }
         }
-        for link in self.prepared_map_links.as_mut_slice() {
-            if link.sparse_adopt_pending {
-                link.sparse_adopted = true;
-                link.sparse_adopt_pending = false;
-                promoted = promoted.saturating_add(1);
+        if confirmed(prepared_pdb, prepared_pdb_vidmem) {
+            for link in self.prepared_map_links.as_mut_slice() {
+                if link.sparse_adopt_pending {
+                    link.sparse_adopted = true;
+                    link.sparse_adopt_pending = false;
+                    promoted = promoted.saturating_add(1);
+                }
             }
         }
         let len = self.unresolved_pt_detaches.len();
@@ -7244,6 +7964,10 @@ impl LiveEngine {
                 || entry.child_bytes == 0
                 || self.pdb_has_unresolved_migration(entry.pde3)
             {
+                continue;
+            }
+            if !confirmed(entry.pde3, entry.pde3_vidmem) {
+                // Nobody invalidated this record's root, so its table is still cached under it.
                 continue;
             }
             if entry.child_generation
@@ -7282,6 +8006,42 @@ impl LiveEngine {
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
         crate::uvm_interface_ffi::notify_backing_retirement();
         promoted
+    }
+
+    /// Clears the whole pending-unmap book and retires what a confirmed invalidation covers.
+    ///
+    /// Only a checked bus flush plus an `ALL_VA | ALL_PDB` invalidate of the address space may call
+    /// this: it is the one confirmation that reaches every recorded root and the overflow no record
+    /// survived to name. A caller that confirmed a single root uses
+    /// [`Self::confirm_pending_unmap_root`] instead, and one that confirmed several named roots
+    /// confirms each of them and retires the records once. The only callers left here are the two
+    /// teardown sweeps, and each of those replays every other booked root and refuses while an
+    /// overflow stands in the book, which is what makes the claim below true.
+    #[inline(never)]
+    fn on_full_invalidation_confirmed(&mut self, retirement: PdRetirement) -> usize {
+        self.failed_pte_restores
+            .retain_unordered(|restore| restore.state != PteRecoveryState::AwaitingInvalidation);
+        self.pending_unmap_invalidation = false;
+        self.pending_unmap_invalidation_pdb = 0;
+        self.pending_unmap_invalidation_pdb_vidmem = false;
+        self.pending_unmap_invalidation_pdbs.clear_len();
+        self.pending_unmap_invalidation_overflow = false;
+        self.retire_confirmed_invalidation_records(retirement, InvalidationScope::All)
+    }
+
+    /// The scoped form of [`Self::on_full_invalidation_confirmed`] for a caller that confirmed one
+    /// root: it retires the obligations that invalidate discharged plus the retirement
+    /// bookkeeping, and leaves every other aperture and the overflow on the books for a teardown
+    /// that can replay them.
+    #[inline(never)]
+    fn on_root_invalidation_confirmed(
+        &mut self,
+        flushed: UvmPageDirectoryRoot,
+        retirement: PdRetirement,
+    ) -> usize {
+        let confirmed = [flushed];
+        self.confirm_pending_unmap_root(flushed);
+        self.retire_confirmed_invalidation_records(retirement, InvalidationScope::Roots(&confirmed))
     }
 
     #[inline(never)]
@@ -7349,6 +8109,25 @@ impl LiveEngine {
         size: u64,
         restore_sparse: bool,
     ) -> NvStatus {
+        // A number a caller was handed says nothing about who built it: an explicitly passed root
+        // keeps the aperture its registrant stated, which is what `map_flush_root()` answers for
+        // `default_space == false`.
+        self.unmap_in_pdb_space_checked(pde3, va_base, size, restore_sparse, false)
+    }
+
+    /// `unmap_in_pdb_checked` for a caller that states whether `pde3` is the root it ensured for the
+    /// engine's own default VA space, so the invalidation, the confirmation of it, and every debt a
+    /// failure leaves behind all name that root instead of whatever a colliding registration says
+    /// about its number.
+    #[inline(never)]
+    fn unmap_in_pdb_space_checked(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        size: u64,
+        restore_sparse: bool,
+        default_space: bool,
+    ) -> NvStatus {
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
@@ -7371,8 +8150,17 @@ impl LiveEngine {
         if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
             return status::INVALID_ARGUMENT;
         }
+        // Every invalidate this function issues is one root's `ALL_VA | ALL_PDB` flush, and every
+        // confirmation and record match below has to name it. Resolve it once, before the debt retry
+        // that can retire a witness for its number, so a confirmation can never claim a root the
+        // flush did not use.
+        let root = self.map_flush_root(pde3, default_space);
+        let encoded = self.tlb_encodes_aperture();
         let prior_pte = |r: &FailedPteRestore| {
-            r.pdb == pde3 && r.pde0 == 0 && r.state == PteRecoveryState::UnmapClear && (va_base..va_end).contains(&r.va)
+            normalize_recorded_root(r.pdb, r.pdb_vidmem, encoded) == root
+                && r.pde0 == 0
+                && r.state == PteRecoveryState::UnmapClear
+                && (va_base..va_end).contains(&r.va)
         };
         let other_ptes = self.failed_pte_restores.iter().filter(|r| !prior_pte(r)).count();
         let Some(capacity) = other_ptes.checked_add(page_count as usize) else {
@@ -7399,12 +8187,12 @@ impl LiveEngine {
             let slot_and_pte4k = match self.walk_v2_pte4k_with_slot_checked(pde3, va) {
                 Ok(p) => p,
                 Err(st) => {
-                    let flush_ok =
-                        self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
+                    let flush_ok = self.flush_bus_checked().is_ok()
+                        && self.flush_tlb_for_root_checked(root).is_ok();
                     if flush_ok {
-                        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                        self.on_root_invalidation_confirmed(root, PdRetirement::AbandonedOnly);
                     } else if mutated_pte {
-                        self.record_pending_unmap_invalidation(pde3);
+                        self.record_pending_unmap_invalidation_root(root);
                     }
                     return st;
                 }
@@ -7422,10 +8210,10 @@ impl LiveEngine {
                         Err((st, may_have_stored)) => {
                             self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
                             for j in i..chunk {
-                                self.record_failed_unmap_pte(pde3, 0, va + j * 0x1000, pte4k + (pte_start + j) * 8);
+                                self.record_failed_unmap_pte_root(root, 0, va + j * 0x1000, pte4k + (pte_start + j) * 8);
                             }
                             for j in idx + chunk..page_count {
-                                self.record_failed_unmap_pte(pde3, 0, va_base + j * 0x1000, 0);
+                                self.record_failed_unmap_pte_root(root, 0, va_base + j * 0x1000, 0);
                             }
                             if may_have_stored {
                                 mutated_pte = true;
@@ -7437,11 +8225,13 @@ impl LiveEngine {
                                 self.mark_sparse_adopt_pending(pde3, pde0_slot, pte4k);
                             }
                             let flush_ok = self.flush_bus_checked().is_ok()
-                                && self.flush_tlb_checked(pde3).is_ok();
+                                && self.flush_tlb_for_root_checked(root).is_ok();
                             if flush_ok {
-                                self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                                self.on_root_invalidation_confirmed(
+                                    root, PdRetirement::AbandonedOnly,
+                                );
                             } else if mutated_pte {
-                                self.record_pending_unmap_invalidation(pde3);
+                                self.record_pending_unmap_invalidation_root(root);
                             }
                             return st;
                         }
@@ -7466,20 +8256,26 @@ impl LiveEngine {
         }
         if let Err(st) = self.flush_bus_checked() {
             if mutated_pte {
-                self.record_pending_unmap_invalidation(pde3);
+                self.record_pending_unmap_invalidation_root(root);
             }
             return st;
         }
-        if let Err(st) = self.flush_tlb_checked(pde3) {
+        if let Err(st) = self.flush_tlb_for_root_checked(root) {
             if mutated_pte {
-                self.record_pending_unmap_invalidation(pde3);
+                self.record_pending_unmap_invalidation_root(root);
             }
             return st;
         }
-        // Checked bus flush and full ALL_VA | ALL_PDB TLB invalidation both succeeded.
-        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
-        self.failed_pte_restores
-            .retain_unordered(|restore| restore.pdb != pde3 || !(va_base..va_end).contains(&restore.va));
+        // Checked bus flush and the ALL_VA | ALL_PDB invalidation of `root` both succeeded, which
+        // settles this directory and nothing else: debt on another root, a restore waiting on
+        // another root, and an unrecorded obligation all stay booked.
+        self.on_root_invalidation_confirmed(root, PdRetirement::AbandonedOnly);
+        // Match the whole root, not its number: this call invalidated one walk of a number that can
+        // name two, and the records of the other one describe entries it never touched.
+        self.failed_pte_restores.retain_unordered(|restore| {
+            normalize_recorded_root(restore.pdb, restore.pdb_vidmem, encoded) != root
+                || !(va_base..va_end).contains(&restore.va)
+        });
         let mut reclaim_failed = self.pdb_has_unresolved_migration(pde3);
         let empty_count = empty_tables.0.as_slice().len();
         if empty_count > 0 && !reclaim_failed {
@@ -7516,19 +8312,19 @@ impl LiveEngine {
                 }
                 if detach_ok
                     && self.flush_bus_checked().is_ok()
-                    && self.flush_tlb_checked(pde3).is_ok()
+                    && self.flush_tlb_for_root_checked(root).is_ok()
                 {
                     for &(pde0_slot, pte4k, pde3_index) in empty_tables.0.as_slice() {
                         // Retire any prior quarantine record for this leaf before making it
                         // available in `free_pt_4k` so a later retry cannot double-pool it.
                         self.retire_unresolved_pt_detach(pde0_slot, pte4k);
                         if !self.reclaim_invalidated_pt(pde0_slot, pte4k, 0x1000) {
-                            self.record_unresolved_pt_detach(
-                                pde3, pde3_index, pde0_slot, pte4k, 0x1000, true, true, false,
+                            self.record_unresolved_pt_detach_root(
+                                root, pde3_index, pde0_slot, pte4k, 0x1000, true, true, false,
                             );
                         }
                     }
-                    self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                    self.on_root_invalidation_confirmed(root, PdRetirement::AbandonedOnly);
                 } else {
                     reclaim_failed = true;
                     for &(pde0_slot, pte4k, pde3_index) in &empty_tables.0.as_slice()[..detached] {
@@ -7536,8 +8332,8 @@ impl LiveEngine {
                             .pramin_write64_checked(pde0_slot, ((pte4k >> 12) << 8) | 2)
                             .is_err()
                         {
-                            self.record_unresolved_pt_detach(
-                                pde3, pde3_index, pde0_slot, pte4k, 0x1000, false, true, false,
+                            self.record_unresolved_pt_detach_root(
+                                root, pde3_index, pde0_slot, pte4k, 0x1000, false, true, false,
                             );
                         }
                     }
@@ -7545,8 +8341,8 @@ impl LiveEngine {
                         for &(pde0_slot, pte4k, pde3_index) in
                             &empty_tables.0.as_slice()[..detached]
                         {
-                            self.record_unresolved_pt_detach(
-                                pde3, pde3_index, pde0_slot, pte4k, 0x1000, false, true, false,
+                            self.record_unresolved_pt_detach_root(
+                                root, pde3_index, pde0_slot, pte4k, 0x1000, false, true, false,
                             );
                         }
                     }
@@ -7580,11 +8376,16 @@ impl LiveEngine {
     #[inline(never)]
     fn abort_prepared_map_links(&mut self) {
         let pde3 = self.prepared_map_pdb;
+        // The journal carries the root the preparation walked, not only its number: on a colliding
+        // address the two apertures are two walks, and an abort has to invalidate the one its own
+        // links were published into and quarantine the detaches against the same statement.
+        let root = self.tlb_root_recorded(pde3, self.prepared_map_pdb_vidmem);
         let mut links = AutoKernelVec(core::mem::replace(
             &mut self.prepared_map_links,
             KernelVec::new(),
         ));
         self.prepared_map_pdb = 0;
+        self.prepared_map_pdb_vidmem = false;
         if pde3 == 0 || links.0.is_empty() || !self.active || self.pci.is_null() {
             return;
         }
@@ -7623,8 +8424,8 @@ impl LiveEngine {
                 || self.table_has_quarantined_child(link.child_phys, link.child_bytes)
             {
                 // Queue failed restores and their ancestors for a fresh teardown scan.
-                self.record_unresolved_pt_detach_with_sparse(
-                    pde3,
+                self.record_unresolved_pt_detach_with_sparse_root(
+                    root,
                     link.pde3_index,
                     link.parent_entry_phys,
                     link.child_phys,
@@ -7648,8 +8449,8 @@ impl LiveEngine {
                     // entry (`detach_started = false`, `owns_child_alloc = false`), preserving any
                     // sparse confirmation carried by the preparation journal, and defer ancestors
                     // until retry confirms whether the child is still linked and empty/sparse.
-                    self.record_unresolved_pt_detach_with_sparse(
-                        pde3,
+                    self.record_unresolved_pt_detach_with_sparse_root(
+                        root,
                         link.pde3_index,
                         link.parent_entry_phys,
                         link.child_phys,
@@ -7682,8 +8483,8 @@ impl LiveEngine {
                             slot.detach_started = true;
                         }
                         Err((_, may_have_stored)) => {
-                            self.record_unresolved_pt_detach_with_sparse(
-                                pde3,
+                            self.record_unresolved_pt_detach_with_sparse_root(
+                                root,
                                 link.pde3_index,
                                 link.parent_entry_phys,
                                 link.child_phys,
@@ -7711,8 +8512,8 @@ impl LiveEngine {
                     // entry (`detach_started = false`, `owns_child_alloc = false`), preserving any
                     // sparse confirmation carried by the preparation journal, and defer ancestors
                     // so retry re-verifies emptiness/sparse-only state before detaching.
-                    self.record_unresolved_pt_detach_with_sparse(
-                        pde3,
+                    self.record_unresolved_pt_detach_with_sparse_root(
+                        root,
                         link.pde3_index,
                         link.parent_entry_phys,
                         link.child_phys,
@@ -7733,7 +8534,7 @@ impl LiveEngine {
             return;
         }
         let retired =
-            all_cleared && self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
+            all_cleared && self.flush_bus_checked().is_ok() && self.flush_tlb_for_root_checked(root).is_ok();
         if retired {
             let mut need_4k = 0usize;
             let mut need_8k = 0usize;
@@ -7764,8 +8565,8 @@ impl LiveEngine {
                         link.child_phys,
                         link.child_bytes,
                     ) {
-                        self.record_unresolved_pt_detach_with_sparse(
-                            pde3,
+                        self.record_unresolved_pt_detach_with_sparse_root(
+                            root,
                             link.pde3_index,
                             link.parent_entry_phys,
                             link.child_phys,
@@ -7778,7 +8579,7 @@ impl LiveEngine {
                         );
                     }
                 }
-                let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                let _ = self.on_root_invalidation_confirmed(root, PdRetirement::AbandonedOnly);
                 return;
             }
         }
@@ -7787,8 +8588,8 @@ impl LiveEngine {
             if link.retain || link.deferred_by_child {
                 continue;
             }
-            self.record_unresolved_pt_detach_with_sparse(
-                pde3,
+            self.record_unresolved_pt_detach_with_sparse_root(
+                root,
                 link.pde3_index,
                 link.parent_entry_phys,
                 link.child_phys,
@@ -7801,15 +8602,24 @@ impl LiveEngine {
             );
         }
         if retired {
-            let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            // The abort invalidated the root its links were published into; that is the only
+            // obligation this can retire, so debt booked elsewhere keeps its replay.
+            let _ = self.on_root_invalidation_confirmed(root, PdRetirement::AbandonedOnly);
         }
     }
 
     /// Starts a transactional scatter-map preparation for `[va_base, va_base + ceil_4k(size))`
     /// in `pde3`, retaining the created-link journal until [`Self::finish_prepared_v2_tables`]
-    /// commits or aborts the scatter map.
+    /// commits or aborts the scatter map. `default_space` states that `pde3` is the root the caller
+    /// ensured for the engine's own default VA space rather than a directory it was handed.
     #[inline(never)]
-    pub fn begin_prepared_v2_tables(&mut self, pde3: u64, va_base: u64, size: u64) -> NvStatus {
+    pub fn begin_prepared_v2_tables(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        size: u64,
+        default_space: bool,
+    ) -> NvStatus {
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
@@ -7835,10 +8645,12 @@ impl LiveEngine {
             return status::OK;
         }
         let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
-        match self.prepare_v2_tables_tracked(pde3, &[(va_base, page_count)], &mut created_links.0) {
+        let root = self.map_flush_root(pde3, default_space);
+        match self.prepare_v2_tables_tracked(root, &[(va_base, page_count)], &mut created_links.0) {
             Ok(()) => {
                 if !created_links.0.is_empty() {
                     self.prepared_map_pdb = pde3;
+                    self.prepared_map_pdb_vidmem = root.vidmem;
                     self.prepared_map_links =
                         core::mem::replace(&mut created_links.0, KernelVec::new());
                 }
@@ -7864,6 +8676,7 @@ impl LiveEngine {
         if commit {
             self.prepared_map_links.clear_and_free();
             self.prepared_map_pdb = 0;
+            self.prepared_map_pdb_vidmem = false;
         } else {
             self.abort_prepared_map_links();
         }
@@ -7898,7 +8711,9 @@ impl LiveEngine {
             return status::INVALID_ARGUMENT;
         }
         let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
-        match self.prepare_v2_tables_tracked(pde3, &[(va_base, page_count)], &mut created_links.0) {
+        // An explicitly handed root keeps the aperture its registrant stated for it.
+        let root = self.map_flush_root(pde3, false);
+        match self.prepare_v2_tables_tracked(root, &[(va_base, page_count)], &mut created_links.0) {
             Ok(()) => status::OK,
             Err(st) => st,
         }
@@ -7927,7 +8742,10 @@ impl LiveEngine {
         if self.rm_default_pdb == 0 {
             return status::OK;
         }
-        self.unmap_in_pdb_checked(self.rm_default_pdb, va_base, size, restore_sparse)
+        // `rm_default_pdb` is the root this engine ensured, so this unmap owns the default space and
+        // states its aperture instead of letting a registration that shares the number answer: the
+        // rollback of a video map cleared through here invalidated and booked against the video root.
+        self.unmap_in_pdb_space_checked(self.rm_default_pdb, va_base, size, restore_sparse, true)
     }
 
     /// Clears 4 KiB PTEs covering `[va_base, va_base + size)` in the RM-managed default VA space
@@ -7954,6 +8772,37 @@ impl LiveEngine {
         read_only: bool,
         volatile: bool,
         restore_sparse: bool,
+    ) -> NvStatus {
+        // A handed-in root is somebody else's directory as far as this engine is concerned, so its
+        // aperture stays the registrant's statement even when the number is the default root's.
+        self.map_vram_in_pdb_full_space(
+            pde3,
+            va_base,
+            vram_phys,
+            size,
+            pte_kind,
+            read_only,
+            volatile,
+            restore_sparse,
+            false,
+        )
+    }
+
+    /// `map_vram_in_pdb_full` for a caller that knows which directory `pde3` names: only the caller
+    /// that ensured the engine's own default root may state it, and that is what `default_space` says.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn map_vram_in_pdb_full_space(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        restore_sparse: bool,
+        default_space: bool,
     ) -> NvStatus {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
@@ -7990,7 +8839,8 @@ impl LiveEngine {
         let Ok(pages_usize) = usize::try_from(page_count) else {
             return status::INVALID_ARGUMENT;
         };
-        self.map_ptes_in_pdb(pde3, &[(va_base, page_count)], pages_usize, restore_sparse, |_, page| {
+        let root = self.map_flush_root(pde3, default_space);
+        self.map_ptes_in_pdb(root, &[(va_base, page_count)], pages_usize, restore_sparse, |_, page| {
             default_space_vram_pte(vram_phys + page * 0x1000, pte_kind, read_only, volatile)
         })
     }
@@ -8035,7 +8885,8 @@ impl LiveEngine {
             return Err(status::INVALID_STATE);
         }
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
-        let st = self.map_vram_in_pdb_full(
+        let before = self.default_space_debt_before();
+        let st = self.map_vram_in_pdb_full_space(
             pde3,
             va_base,
             vram_phys,
@@ -8044,7 +8895,10 @@ impl LiveEngine {
             read_only,
             volatile,
             restore_sparse,
+            true,
         );
+        // Same as the sysmem default-space map: the number came out of this engine's own window.
+        let st = self.confirm_default_space_aperture(true, pde3, st, before);
         if st == status::OK {
             Ok(())
         } else {
@@ -8073,7 +8927,13 @@ impl LiveEngine {
         let Some(pde3) = self.ensure_rm_default_pdb() else {
             return status::NO_MEMORY;
         };
-        self.map_vram_in_pdb(pde3, va_base, vram_phys, size, pte_kind)
+        let before = self.default_space_debt_before();
+        // `pde3` is the root `ensure_rm_default_pdb()` above handed out, so this map does own the
+        // default space and states its aperture instead of letting a colliding registration answer.
+        let st = self.map_vram_in_pdb_full_space(
+            pde3, va_base, vram_phys, size, pte_kind, false, false, false, true,
+        );
+        self.confirm_default_space_aperture(true, pde3, st, before)
     }
 
     /// Allocates and programs a live CE GPFIFO channel instance block + CCSR bind/enable.
@@ -8363,7 +9223,8 @@ impl LiveEngine {
         }
     }
 
-    /// Retires abandoned page directories and migrations after a checked full invalidation.
+    /// Retires abandoned page directories and migrations after a checked invalidation of the
+    /// first abandoned root.
     #[inline(never)]
     fn retry_abandoned_page_directories(&mut self) -> NvStatus {
         let Some(pdb) = self
@@ -8385,12 +9246,18 @@ impl LiveEngine {
         if let Err(st) = self.flush_tlb_for_root_checked(pdb) {
             return st;
         }
-        let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        // Only `pdb` was invalidated here, so only the obligations booked on it are confirmed; a
+        // debt on another abandoned root waits for the retry that flushes it.
+        let _ = self.on_root_invalidation_confirmed(pdb, PdRetirement::AbandonedOnly);
         status::OK
     }
 
+    /// Replays the invalidation the caller still owes on the way out, then retires the debt a
+    /// confirmed full invalidation covers. `pending_root` carries the aperture its owner booked the
+    /// debt with, not just its number: the witnesses a lookup reads can be gone by now, so a root
+    /// that no record covers any more has to be replayed with the aperture it was taken with.
     #[inline(never)]
-    fn invalidate_for_quiesced_teardown(&mut self, pending_pdb: u64) -> bool {
+    fn invalidate_for_quiesced_teardown(&mut self, pending_root: UvmPageDirectoryRoot) -> bool {
         let previous_stop_unconfirmed = self.pt_quiescence_unconfirmed;
         let root = self
             .unresolved_pd_migrations
@@ -8402,9 +9269,9 @@ impl LiveEngine {
                 self.failed_pte_restores
                     .iter()
                     .find(|r| r.state.eligible_for_quiesced_stop(previous_stop_unconfirmed))
-                    .map(|r| self.tlb_root(r.pdb))
+                    .map(|r| UvmPageDirectoryRoot { phys: r.pdb, vidmem: r.pdb_vidmem })
             })
-            .unwrap_or(UvmPageDirectoryRoot { phys: pending_pdb, vidmem: true });
+            .unwrap_or(pending_root);
         for index in 0..self.unresolved_pd_migrations.len() {
             let migration = self.unresolved_pd_migrations.as_slice()[index];
             if !migration.abandoned && !(0..3).any(|_| self.restore_migration_destination(migration).is_ok()) {
@@ -8435,7 +9302,15 @@ impl LiveEngine {
         }
         if root.phys != 0 {
             for _ in 0..3 {
-                if self.flush_bus_checked().is_ok() && self.flush_tlb_for_root_checked(root).is_ok() {
+                // The whole-book clear below is only legal once every root it can retire has been
+                // replayed: the one this stop picked, the other pending-unmap obligations, and every
+                // `AwaitingInvalidation` restore it is about to drop.
+                if self.flush_bus_checked().is_ok()
+                    && self.flush_tlb_for_root_checked(root).is_ok()
+                    && self.flush_other_pending_unmap_roots(root)
+                    && self.flush_other_pending_pte_restore_roots(root)
+                    && self.flush_other_quarantine_roots(root)
+                {
                     self.on_full_invalidation_confirmed(PdRetirement::Quiesced { dest_restored: true });
                     self.release_empty_pte_restore_capacity();
                     break;
@@ -8478,11 +9353,23 @@ impl LiveEngine {
         matched
     }
 
+    /// Moves root-scoped recovery records off a retired root onto `new`, carrying the aperture
+    /// `new` was stated with so a replay does not have to re-derive it from a bare address.
+    ///
+    /// `old` names the retired root with the aperture it was tracked with, and both record kinds are
+    /// gated on it: a host directory UVM registered can share that number, and the records taken
+    /// against it are that owner's debt, not part of this migration. Moving them onto `new` would
+    /// rewrite a host invalidation into a video one for a directory nobody retired here - for a
+    /// quarantined detach it would also hand the retry a parent slot in somebody else's tables.
     #[inline(never)]
-    fn migrate_pde3_recovery(&mut self, old_pde3: u64, new_pde3: u64) {
+    fn migrate_pde3_recovery(&mut self, old: UvmPageDirectoryRoot, new: UvmPageDirectoryRoot) {
+        let old_pde3 = old.phys;
+        let new_pde3 = new.phys;
+        let new_vidmem = self.tlb_root_recorded(new.phys, new.vidmem).vidmem;
         for entry in self.unresolved_pt_detaches.iter_mut() {
-            if entry.pde3 == old_pde3 && entry.pde3_index == 0 {
+            if entry.pde3 == old_pde3 && entry.pde3_vidmem == old.vidmem && entry.pde3_index == 0 {
                 entry.pde3 = new_pde3;
+                entry.pde3_vidmem = new_vidmem;
                 if entry.parent_entry_phys == old_pde3 {
                     entry.parent_entry_phys = new_pde3;
                     entry.parent_cleared = false;
@@ -8490,9 +9377,12 @@ impl LiveEngine {
             }
         }
         for restore in self.failed_pte_restores.iter_mut() {
-            if restore.pdb == old_pde3 && nv_rs_core::uvm::mmu_v2::va_indices_4k(restore.va).0 == 0
+            if restore.pdb == old_pde3
+                && restore.pdb_vidmem == old.vidmem
+                && nv_rs_core::uvm::mmu_v2::va_indices_4k(restore.va).0 == 0
             {
                 restore.pdb = new_pde3;
+                restore.pdb_vidmem = new_vidmem;
             }
         }
     }
@@ -8719,10 +9609,28 @@ impl LiveEngine {
             return st;
         }
         if new.vidmem && recovery_pde3 != 0 && recovery_pde3 != new.phys {
-            self.migrate_pde3_recovery(recovery_pde3, new.phys);
+            // Slot-0 recovery only ever names the engine's last vidmem root, so state that
+            // aperture instead of looking the number up. `tlb_root_recorded()` keeps the statement
+            // only where the architecture encodes one, which is how the records below were booked
+            // as well, so the gate compares apertures in one domain and a colliding host
+            // registration keeps the recovery records its own operation took.
+            let recovery_root = self.tlb_root_recorded(recovery_pde3, true);
+            self.migrate_pde3_recovery(recovery_root, new);
         }
         self.unresolved_pd_migrations.retain_unordered(|m| !m.same_update(&migration));
-        let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        // The commit invalidated `old`, and `new` only where `invalidate_new` said the two are
+        // different roots, so only those two are confirmed here. Whatever else is on the books -
+        // the opposite aperture of one number, an obligation that never became a record - has to
+        // survive this commit instead of riding on an acknowledgement it never received.
+        self.confirm_pending_unmap_root(old);
+        if invalidate_new {
+            self.confirm_pending_unmap_root(new);
+        }
+        let confirmed = [old, if invalidate_new { new } else { old }];
+        let _ = self.retire_confirmed_invalidation_records(
+            PdRetirement::AbandonedOnly,
+            InvalidationScope::Roots(&confirmed),
+        );
         status::OK
     }
 
@@ -8744,7 +9652,19 @@ impl LiveEngine {
                 return st;
             }
             self.unresolved_pd_migrations.retain_unordered(|m| *m != migration);
-            self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            // `restore_uvm_page_directory` replayed exactly these roots, with the same
+            // `invalidate_new` gate the migration commit uses, so the recovery confirms them and
+            // nothing else.
+            self.confirm_pending_unmap_root(migration.old);
+            let migrated = migration.new.vidmem && migration.old != migration.new;
+            if migrated {
+                self.confirm_pending_unmap_root(migration.new);
+            }
+            let confirmed = [migration.old, if migrated { migration.new } else { migration.old }];
+            let _ = self.retire_confirmed_invalidation_records(
+                PdRetirement::AbandonedOnly,
+                InvalidationScope::Roots(&confirmed),
+            );
         }
         let st = if old == default {
             status::OK
@@ -8810,6 +9730,33 @@ impl LiveEngine {
     /// UVM-created entries, then flushes the bus and invalidates the GV100 MMU TLB.
     #[inline(never)]
     pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) -> Result<(), NvStatus> {
+        // `pde3` is the stock-UVM-owned directory the caller handed in, never this engine's default,
+        // so the lookup's answer - the aperture the registrant stated - is the one to invalidate.
+        let root = self.map_flush_root(pde3, false);
+        self.map_global_ctx_in_root(pde3, root)
+    }
+
+    /// `uvm_map_global_ctx_in_pde3` for a root this engine built itself.
+    ///
+    /// `ensure_native_space_pdb()` maps the global buffers into the directory it just allocated out of
+    /// its own VRAM window, so the invalidation has to claim the aperture that allocation witnessed. On
+    /// a board whose internal window sits inside the host `DMA32` zone a host registration sharing the
+    /// number would otherwise send this flush into the other owner's walk and report the video walk -
+    /// the one these PTEs were just published into - as invalidated.
+    #[inline(never)]
+    fn uvm_map_global_ctx_in_built_pde3(&mut self, pde3: u64) -> Result<(), NvStatus> {
+        let root = self.tlb_root_for_built_pd(pde3);
+        self.map_global_ctx_in_root(pde3, root)
+    }
+
+    /// Installs the global-buffer PTEs of `pde3` and invalidates `root`, the directory's caller having
+    /// stated which aperture that flush belongs to.
+    #[inline(never)]
+    fn map_global_ctx_in_root(
+        &mut self,
+        pde3: u64,
+        root: UvmPageDirectoryRoot,
+    ) -> Result<(), NvStatus> {
         use nv_rs_core::uvm::mmu_v2;
         use nv_rs_core::uvm::va_space::Protection;
 
@@ -8827,7 +9774,7 @@ impl LiveEngine {
         }
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        let st = self.map_ptes_in_pdb(pde3, &ranges, pages, false, |range, page| {
+        let st = self.map_ptes_in_pdb(root, &ranges, pages, false, |range, page| {
             mmu_v2::make_pte_4k(
                 globals[range].1 + page * mmu_v2::PAGE_4K,
                 true,
@@ -9485,9 +10432,11 @@ impl LiveEngine {
         self.unresolved_pt_detaches.clear_and_free();
         self.prepared_map_links.clear_and_free();
         self.prepared_map_pdb = 0;
+        self.prepared_map_pdb_vidmem = false;
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
+        self.vram_pd_roots.clear_and_free();
         self.native_space_pdbs.clear_and_free();
         self.native_space_pdb_quarantine.clear_and_free();
         for slot in self.p2p_peers.iter_mut() {
@@ -11874,8 +12823,9 @@ impl LiveEngine {
             let pages = main_sz.div_ceil(mmu_v2::PAGE_4K);
             self.last_map_unconfirmed = false;
             self.last_map_touched_ptes = false;
+            let root = self.tlb_root(pde3);
             let st = self.map_ptes_in_pdb(
-                pde3,
+                root,
                 &[(ctx_va, pages)],
                 pages as usize,
                 false,
@@ -13063,30 +14013,43 @@ impl LiveEngine {
             .any(|e| e.sparse_adopt_pending);
         let mut retirement = PdRetirement::AbandonedOnly;
         if self.active && !self.pci.is_null() {
-            let pending_pdb = if self.pending_unmap_invalidation_pdb != 0 {
-                self.pending_unmap_invalidation_pdb
+            // The root the pending invalidation must claim, not just its number: a registered host
+            // directory can collide with the engine's own default root, and only the caller knows
+            // which of the two it is about to flush.
+            let pending_root = if self.pending_unmap_invalidation_pdb != 0 {
+                UvmPageDirectoryRoot {
+                    phys: self.pending_unmap_invalidation_pdb,
+                    vidmem: self.pending_unmap_invalidation_pdb_vidmem,
+                }
             } else if let Some(entry) = self
                 .unresolved_pt_detaches
                 .as_slice()
                 .iter()
                 .find(|e| e.sparse_adopt_pending && e.pde3 != 0)
             {
-                entry.pde3
+                // Replay the aperture the quarantine was taken with: a host directory UVM registered
+                // at this number is somebody else's walk, and re-deriving it from witnesses teardown
+                // may already have dropped would flush the wrong one.
+                self.tlb_root_recorded(entry.pde3, entry.pde3_vidmem)
             } else if !self.pending_unmap_invalidation && !has_sparse_adopt_pending {
-                0
+                UvmPageDirectoryRoot { phys: 0, vidmem: false }
             } else if self.rm_default_pdb != 0 {
-                self.rm_default_pdb
+                self.tlb_root_recorded(self.rm_default_pdb, true)
             } else {
-                self.vram_floor
+                self.tlb_root_recorded(self.vram_floor, true)
             };
+            let pending_pdb = pending_root.phys;
             if quiesced {
                 retirement = PdRetirement::Quiesced {
-                    dest_restored: self.invalidate_for_quiesced_teardown(pending_pdb),
+                    dest_restored: self.invalidate_for_quiesced_teardown(pending_root),
                 };
             } else {
                 if pending_pdb != 0
                     && self.flush_bus_checked().is_ok()
-                    && self.flush_tlb_checked(pending_pdb).is_ok()
+                    && self.flush_tlb_for_root_checked(pending_root).is_ok()
+                    && self.flush_other_pending_unmap_roots(pending_root)
+                    && self.flush_other_pending_pte_restore_roots(pending_root)
+                    && self.flush_other_quarantine_roots(pending_root)
                 {
                     self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
                 }
@@ -13094,10 +14057,11 @@ impl LiveEngine {
             }
         }
         if self.active && !self.pci.is_null() && !self.unresolved_pt_detaches.is_empty() {
-            let mut pdbs = AutoKernelVec::<u64>::new();
-            for &entry in self.unresolved_pt_detaches.as_slice() {
-                if !pdbs.0.as_slice().contains(&entry.pde3) {
-                    let _ = pdbs.0.push(entry.pde3);
+            let mut roots = AutoKernelVec::<UvmPageDirectoryRoot>::new();
+            for entry in self.unresolved_pt_detaches.as_slice() {
+                let root = self.detach_retry_roots(entry);
+                if !roots.0.as_slice().contains(&root) {
+                    let _ = roots.0.push(root);
                 }
             }
             // Bounded cross-PDB follow-up passes: a confirmed `ALL_VA | ALL_PDB` invalidation
@@ -13109,8 +14073,10 @@ impl LiveEngine {
                 let before_len = self.unresolved_pt_detaches.len();
                 let mut any_full_invalidation = false;
                 let mut promoted = 0usize;
-                for &pdb in pdbs.0.as_slice() {
-                    let (full_inv, p) = self.retry_unresolved_pt_detaches_for_pdb_impl(pdb, quiesced, retirement);
+                for &root in roots.0.as_slice() {
+                    let (full_inv, p) = self.retry_unresolved_pt_detaches_for_pdb_impl(
+                        root.phys, root.vidmem, quiesced, retirement,
+                    );
                     any_full_invalidation |= full_inv;
                     promoted = promoted.saturating_add(p);
                 }
@@ -13304,11 +14270,204 @@ impl LiveEngine {
         self.wr32(0x13_9064 + off, 0x7_ffff);
     }
 
+    /// The aperture a TLB invalidate for `pdb_phys` must claim.
+    ///
+    /// A root comes from two sources and both know its aperture: the engine allocates its own
+    /// directory out of the downward VRAM window (`ensure_rm_default_pdb`, which
+    /// `prepare_space_map` falls back to whenever the caller passes no explicit root), while UVM
+    /// hands in a directory whose aperture its caller states when it registers it
+    /// (`uvm_set_registered_page_directory`). The number alone cannot tell them apart: on a 2-4 GiB
+    /// Maxwell/Pascal board `legacy_vram_window` puts `vram_floor` at 0xe000_0000 and the allocator
+    /// cursor at 0xfd00_0000, so a host `DMA32`/`SystemCoherent` directory shares the whole allocator
+    /// range with video memory. Guessing from the address then claims the video aperture for a host
+    /// root, `0x100cb8` goes out with bit 1 clear, and the invalidate leaves the host-side walk it
+    /// was meant to flush in place. Bare metal showed it on GP107M: every root there whose registration
+    /// stated the host aperture (0xfff2e000, 0xfff4e000, 0xfffed000) was claimed video memory. Ask what
+    /// was recorded instead; a root with no record and no match against the values the engine programs
+    /// itself gets the host aperture, which is the only one left for it.
     fn tlb_root(&self, pdb_phys: u64) -> UvmPageDirectoryRoot {
-        let vidmem = matches!(self.arch_mode, EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_))
-            && pdb_phys >= self.vram_floor
-            && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
-        UvmPageDirectoryRoot { phys: pdb_phys, vidmem }
+        self.tlb_root_recorded(pdb_phys, self.tlb_root_is_vidmem(pdb_phys))
+    }
+
+    /// `tlb_root` for a caller that already knows the aperture, either because it recorded the root
+    /// itself (`deactivate()` flushing its own default root) or because it holds a record written
+    /// while the witnesses were still there. Only Maxwell/Pascal encode an aperture, so the gate
+    /// keeps Volta/GSP invalidations byte-identical however the caller states the root.
+    fn tlb_root_recorded(&self, pdb_phys: u64, recorded_vidmem: bool) -> UvmPageDirectoryRoot {
+        normalize_recorded_root(pdb_phys, recorded_vidmem, self.tlb_encodes_aperture())
+    }
+
+    /// `true` only where the invalidate encodes an aperture, so a caller comparing whole roots can do
+    /// it without asking the engine again: two records naming one number are two obligations on
+    /// Maxwell/Pascal and the same obligation everywhere else.
+    fn tlb_encodes_aperture(&self) -> bool {
+        matches!(self.arch_mode, EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_))
+    }
+
+    /// `tlb_root` for a caller that holds the root itself (number **and** the aperture its owner
+    /// stated). A number can be registered by two VA spaces with different apertures, and the phys-only
+    /// [`Self::tlb_root`] then answers with whichever registration was recorded first - the wrong walk
+    /// for the other owner. Where the caller states the aperture (the flush path must invalidate the
+    /// aperture the registrant stated), a number that carries any registration is resolved from that
+    /// statement; a number nobody registered keeps the engine-built answer of [`Self::tlb_root`]. Only
+    /// Maxwell/Pascal encode an aperture, so the recording gate keeps Volta/GSP byte-identical.
+    fn tlb_root_stated(&self, stated: UvmPageDirectoryRoot) -> UvmPageDirectoryRoot {
+        let registered = self
+            .external_pd_roots
+            .as_slice()
+            .iter()
+            .map(|entry| entry.root)
+            .chain(
+                self.unresolved_pd_migrations
+                    .as_slice()
+                    .iter()
+                    .flat_map(|entry| [entry.old, entry.new]),
+            )
+            .any(|root| root.phys == stated.phys);
+        if registered {
+            self.tlb_root_recorded(stated.phys, stated.vidmem)
+        } else {
+            self.tlb_root(stated.phys)
+        }
+    }
+
+    /// `true` when the invalidate for `pdb_phys` must claim the video-memory aperture.
+    fn tlb_root_is_vidmem(&self, pdb_phys: u64) -> bool {
+        if pdb_phys == 0 {
+            return false;
+        }
+        // A root UVM registered carries the aperture its caller stated. Both apertures reach the
+        // allocator range on a 2-4 GiB board, so that statement is the only witness able to
+        // separate them and it outranks everything below.
+        if let Some(root) = self
+            .external_pd_roots
+            .as_slice()
+            .iter()
+            .map(|entry| entry.root)
+            .chain(
+                self.unresolved_pd_migrations
+                    .as_slice()
+                    .iter()
+                    .flat_map(|entry| [entry.old, entry.new]),
+            )
+            .find(|root| root.phys == pdb_phys)
+        {
+            return root.vidmem;
+        }
+        // Anything else is video memory only if this engine built it: a root it allocated from its
+        // own VRAM window, its default root, or the `vram_floor` sentinel `deactivate()`
+        // invalidates when no default root exists yet. `prepared_map_pdb` is deliberately absent -
+        // it mirrors the caller's root, which is one of these or a registered external directory.
+        if self.vram_pd_roots.as_slice().contains(&pdb_phys) {
+            return true;
+        }
+        pdb_phys == self.rm_default_pdb || (self.vram_floor != 0 && pdb_phys == self.vram_floor)
+    }
+
+    /// The root an invalidate of a page directory this engine built itself has to claim.
+    ///
+    /// `tlb_root()` lets a registered record outrank everything else, because that record is the
+    /// only witness for a directory the engine did not build. For a root `uvm_create_vas()`
+    /// allocated out of its own VRAM window it is the wrong authority: the number names the
+    /// engine's video page, while a host registration sharing it describes somebody else's
+    /// tables. Answering that registration here would make the invalidate of the new VA space
+    /// claim the host aperture and leave its video walk cached, and the corrective restatement
+    /// only covers the default space, so these callers state the aperture their own allocation
+    /// witnessed instead. A number the engine never built keeps the lookup's answer, so a
+    /// registered root still answers exactly as its owner stated it.
+    fn tlb_root_for_built_pd(&self, pdb_phys: u64) -> UvmPageDirectoryRoot {
+        let built = self.vram_pd_roots.as_slice().contains(&pdb_phys);
+        self.tlb_root_recorded(pdb_phys, built || self.tlb_root_is_vidmem(pdb_phys))
+    }
+
+    /// The root a map of `pde3` invalidates against and books its recovery records on.
+    ///
+    /// For a directory somebody else registered this is `tlb_root()`, whose answer is the aperture its
+    /// owner stated. The engine's own default root is the one number where that can be wrong: it came
+    /// out of an internal window sharing its whole range with the host `DMA32` zone, so a registration
+    /// with the same number describes another owner's tables while the map, its rollback and the debt
+    /// they leave behind all belong to the video root. `confirm_default_space_aperture()` restates that
+    /// for a map that reported success; resolving it once here means a failing map's rollback issues its
+    /// own invalidation against the right aperture instead of having to be corrected after the fact.
+    ///
+    /// `default_space` is the caller's statement that it selected this engine's own default root, by
+    /// passing no root at all or by mapping into the `map_rm_default_*` space. It cannot be read back
+    /// from the number: a caller handed `rm_default_pdb`'s value as somebody else's directory is
+    /// mapping that other owner's tables, and forcing video there books a failing map's rollback and
+    /// debt on an aperture nobody selected while the correction afterwards is limited to callers that
+    /// did ensure the root. Such a caller passes `false` and keeps the registrant's answer.
+    fn map_flush_root(&self, pde3: u64, default_space: bool) -> UvmPageDirectoryRoot {
+        if default_space && self.is_default_pdb(pde3) {
+            self.tlb_root_recorded(pde3, true)
+        } else {
+            self.tlb_root(pde3)
+        }
+    }
+
+    /// Snapshots the invalidation debt before a default-space map runs, so the confirmation that
+    /// follows can tell this map's new records from a pre-existing colliding root's debt.
+    fn default_space_debt_before(&self) -> DefaultSpaceDebtBefore {
+        DefaultSpaceDebtBefore {
+            failed_pte_restores_seq: self.next_failed_pte_restore_seq,
+            pending_unmap_invalidation_seq: self.pending_unmap_invalidation_seq,
+        }
+    }
+
+    /// Confirms the aperture a map of the engine's own default VA space just flushed with.
+    ///
+    /// Every map helper reaches the MMU through `flush_tlb_checked`, which asks `tlb_root`, and a root
+    /// UVM registered outranks that answer by design: a directory its owner stated as host must never
+    /// be claimed video. The engine's `rm_default_pdb` is the one number the two can disagree about,
+    /// because the allocator hands it out of an internal window that shares its whole range with the
+    /// host `DMA32` zone on a 2-4 GiB board. A registered host directory of the same number then makes
+    /// the default-space invalidate go out with bit 1 set and leaves the video walk cached, while the
+    /// map reports the flush as confirmed and retires any invalidation debt for that root with it. The
+    /// caller that just ensured or selected its own default root knows better than the lookup, so ask
+    /// it instead: restate the aperture only where the lookup disagreed, and repair the debt records
+    /// this map took so a replay claims the same aperture. The map already invalidated that exact
+    /// root, so no second flush is issued here. Returns the status the caller must propagate.
+    fn confirm_default_space_aperture(
+        &mut self,
+        default_space: bool,
+        pde3: u64,
+        map_status: NvStatus,
+        before: DefaultSpaceDebtBefore,
+    ) -> NvStatus {
+        if !default_space || !self.is_default_pdb(pde3) {
+            return map_status;
+        }
+        let stated = self.tlb_root_recorded(pde3, true);
+        if stated.vidmem == self.tlb_root(pde3).vidmem {
+            // The usual case: the witnesses already agree, and an architecture that encodes no
+            // aperture agrees on host, so its invalidation sequence stays byte-identical.
+            return map_status;
+        }
+        // Restate only debt this map created. Preflight retry can reclaim quarantined leaf tables
+        // inside the map and remove older records from under a length watermark, so ownership rides
+        // on each record's creation sequence: only records ticketed after the snapshot are this
+        // map's. A hand-made record (seq 0) has no default-space owner by construction. An
+        // early-failing map ticketed nothing, so a pre-existing debt is left untouched.
+        for restore in self.failed_pte_restores.as_mut_slice().iter_mut() {
+            if restore.pdb == pde3 && restore.seq != 0 && restore.seq > before.failed_pte_restores_seq {
+                restore.pdb_vidmem = stated.vidmem;
+            }
+        }
+        // The single pending slot is this map's only if the map wrote it: the write counter moved
+        // past the snapshot. An unchanged counter means the slot still holds the debt that was on
+        // file before this map, even if a repeated failure re-booked the same root number.
+        if self.pending_unmap_invalidation
+            && self.pending_unmap_invalidation_pdb == pde3
+            && self.pending_unmap_invalidation_seq != before.pending_unmap_invalidation_seq
+        {
+            self.pending_unmap_invalidation_pdb_vidmem = stated.vidmem;
+        }
+        // No second invalidate: the map reached the MMU through `map_ptes_in_pdb()`, which flushed
+        // `map_flush_root(pde3, true)` - this very root, `stated` - and only reported success once that
+        // flush was confirmed. Repeating it could not confirm anything new, and a failing repeat turned
+        // a map whose PTEs are installed into a reported failure, taking RM's cleanup ownership for an
+        // invalidation that had already succeeded. A map that reported failure is handled the same way:
+        // its rollback invalidated against the root restated above and booked what it could not confirm.
+        map_status
     }
 
     /// Issues an architecture-exact GPU MMU TLB invalidate + FB flush:
@@ -14244,9 +15403,11 @@ impl LiveEngine {
         self.unresolved_pt_detaches.clear_and_free();
         self.prepared_map_links.clear_and_free();
         self.prepared_map_pdb = 0;
+        self.prepared_map_pdb_vidmem = false;
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
+        self.vram_pd_roots.clear_and_free();
         self.native_space_pdbs.clear_and_free();
         self.native_space_pdb_quarantine.clear_and_free();
         self.active = false;
@@ -16318,7 +17479,18 @@ impl Engine for LiveEngine {
         self.unmap_rm_default_vram_checked(va, size, restore_sparse)
     }
 
-    fn prepare_space_map(&mut self, _gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
+    fn prepare_space_map(&mut self, gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
+        self.prepare_space_map_for_space(gpu, pdb_phys, 0, va, size)
+    }
+
+    fn prepare_space_map_for_space(
+        &mut self,
+        _gpu: u32,
+        pdb_phys: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+    ) -> NvStatus {
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
@@ -16333,7 +17505,11 @@ impl Engine for LiveEngine {
             };
             pdb
         };
-        self.begin_prepared_v2_tables(target_pdb, va, size)
+        // The fallback root belongs to this engine, and so does a root it built for the tracked
+        // `space_id`; a root the caller was handed elsewhere keeps the aperture the registrant stated
+        // for it.
+        let default_space = pdb_phys == 0 || self.owns_native_space_pdb(space_id, pdb_phys);
+        self.begin_prepared_v2_tables(target_pdb, va, size, default_space)
     }
 
     fn finish_space_map(&mut self, _gpu: u32, pdb_phys: u64, commit: bool) {
@@ -16362,8 +17538,38 @@ impl Engine for LiveEngine {
     #[allow(clippy::too_many_arguments)]
     fn map_space_sysmem_with_flags(
         &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        self.map_space_sysmem_with_flags_for_space(
+            gpu,
+            pdb_phys,
+            0,
+            va,
+            os_token,
+            start_page,
+            page_count,
+            pte_kind,
+            read_only,
+            volatile,
+            restore_sparse,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_sysmem_with_flags_for_space(
+        &mut self,
         _gpu: u32,
         pdb_phys: u64,
+        space_id: u64,
         va: u64,
         os_token: u64,
         start_page: u64,
@@ -16378,6 +17584,10 @@ impl Engine for LiveEngine {
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
+        // The fallback root belongs to this engine, and so does a root it built for the tracked
+        // `space_id` being mapped into; a root the caller was handed elsewhere keeps the aperture the
+        // registrant stated for it, so the correction stays limited to those two cases.
+        let default_space = pdb_phys == 0 || self.owns_native_space_pdb(space_id, pdb_phys);
         let target_pdb = if pdb_phys != 0 {
             pdb_phys
         } else {
@@ -16389,7 +17599,8 @@ impl Engine for LiveEngine {
             };
             pdb
         };
-        self.map_sysmem_in_pdb_full(
+        let before = self.default_space_debt_before();
+        let st = self.map_sysmem_in_pdb_full_space(
             target_pdb,
             va,
             os_token,
@@ -16399,7 +17610,9 @@ impl Engine for LiveEngine {
             read_only,
             volatile,
             restore_sparse,
-        )
+            default_space,
+        );
+        self.confirm_default_space_aperture(default_space, target_pdb, st, before)
     }
 
     fn map_space_vram(
@@ -16417,8 +17630,36 @@ impl Engine for LiveEngine {
     #[allow(clippy::too_many_arguments)]
     fn map_space_vram_with_flags(
         &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        self.map_space_vram_with_flags_for_space(
+            gpu,
+            pdb_phys,
+            0,
+            va,
+            vram_phys,
+            size,
+            pte_kind,
+            read_only,
+            volatile,
+            restore_sparse,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_vram_with_flags_for_space(
+        &mut self,
         _gpu: u32,
         pdb_phys: u64,
+        space_id: u64,
         va: u64,
         vram_phys: u64,
         size: u64,
@@ -16432,6 +17673,9 @@ impl Engine for LiveEngine {
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
+        // As above: the fallback root and a root this engine built for the tracked `space_id` are its
+        // own allocations; an explicit root from any other caller is not.
+        let default_space = pdb_phys == 0 || self.owns_native_space_pdb(space_id, pdb_phys);
         let target_pdb = if pdb_phys != 0 {
             pdb_phys
         } else {
@@ -16443,7 +17687,8 @@ impl Engine for LiveEngine {
             };
             pdb
         };
-        self.map_vram_in_pdb_full(
+        let before = self.default_space_debt_before();
+        let st = self.map_vram_in_pdb_full_space(
             target_pdb,
             va,
             vram_phys,
@@ -16452,7 +17697,9 @@ impl Engine for LiveEngine {
             read_only,
             volatile,
             restore_sparse,
-        )
+            default_space,
+        );
+        self.confirm_default_space_aperture(default_space, target_pdb, st, before)
     }
 
     fn unmap_space(&mut self, _gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
@@ -16463,12 +17710,17 @@ impl Engine for LiveEngine {
         &mut self,
         _gpu: u32,
         pdb_phys: u64,
-        _space_id: u64,
+        space_id: u64,
         va: u64,
         size: u64,
         restore_sparse: bool,
     ) -> NvStatus {
-        self.unmap_in_pdb_checked(pdb_phys, va, size, restore_sparse)
+        // The tracked `space_id` is what makes an explicit number mean something here: a root this
+        // engine built for that space is unmapped, invalidated and booked as its own allocation, while
+        // the same number under another space - or untracked - stays the directory its registrant
+        // stated.
+        let default_space = self.owns_native_space_pdb(space_id, pdb_phys);
+        self.unmap_in_pdb_space_checked(pdb_phys, va, size, restore_sparse, default_space)
     }
 
     fn clear_last_map_unconfirmed(&mut self, _gpu: u32) {
@@ -17373,20 +18625,27 @@ impl Engine for LiveEngine {
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
         let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
             let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
+            // The root is read back out of the channel's instance block, and `(pdb_lo & 0x3) == 0`
+            // is the aperture `inst_pdb_value()` wrote there: this directory is in video memory,
+            // whoever registered the same number as a host root last. A lookup here would hand the
+            // channel's page-table cleanup to a host invalidate and leave the video walk cached.
+            let root = self.tlb_root_recorded(pde3, true);
             let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
             if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
                 let pte_idx = (va >> 12) & 0x1ff;
                 self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
                 self.flush_bus();
-                if self.flush_tlb(pde3) {
+                // Invalidate the root this cleanup claims, not whatever aperture a lookup on the
+                // number answers with now, so the confirmation below is worth what it says.
+                if self.flush_tlb_for_root_checked(root).is_ok() {
                     (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
                 } else {
                     self.pramin_write64(pte4k + pte_idx * 8, 0);
-                    self.retire_created_pt_links(pde3, &mut created_links.0);
+                    self.retire_created_pt_links(root, &mut created_links.0);
                     ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
                 }
             } else {
-                self.retire_created_pt_links(pde3, &mut created_links.0);
+                self.retire_created_pt_links(root, &mut created_links.0);
                 ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
             }
         } else {
@@ -17605,7 +18864,7 @@ impl Engine for LiveEngine {
             }
             self.last_map_unconfirmed = false;
             self.last_map_touched_ptes = false;
-            let st = self.map_ptes_in_pdb(pde3, &[(ctx_va, pages)], pages as usize, false, |_, page| {
+            let st = self.map_ptes_in_pdb(UvmPageDirectoryRoot { phys: pde3, vidmem: true }, &[(ctx_va, pages)], pages as usize, false, |_, page| {
                 mmu_v2::make_pte_4k(
                     ctx_vram + page * mmu_v2::PAGE_4K,
                     true,
@@ -18884,7 +20143,10 @@ impl LiveEnginePool {
                 || e.failed_pte_restores.as_slice().iter().any(|r| phys.contains(&r.pdb))
                 || (e.pending_unmap_invalidation
                     && (e.pending_unmap_invalidation_overflow || phys.contains(&e.pending_unmap_invalidation_pdb)))
-                || e.pending_unmap_invalidation_pdbs.as_slice().iter().any(|pdb| phys.contains(pdb))
+                || e.pending_unmap_invalidation_pdbs
+                    .as_slice()
+                    .iter()
+                    .any(|root| phys.contains(&root.phys))
         })
     }
 
@@ -21435,8 +22697,19 @@ impl Engine for LiveEnginePool {
     }
 
     fn prepare_space_map(&mut self, gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
+        self.prepare_space_map_for_space(gpu, pdb_phys, 0, va, size)
+    }
+
+    fn prepare_space_map_for_space(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+    ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
-            Some(e) => e.prepare_space_map(gpu, pdb_phys, va, size),
+            Some(e) => e.prepare_space_map_for_space(gpu, pdb_phys, space_id, va, size),
             None => {
                 #[cfg(not(nv_rs_edu_guest))]
                 let gsp_pdb_ok =
@@ -21527,10 +22800,41 @@ impl Engine for LiveEnginePool {
         volatile: bool,
         restore_sparse: bool,
     ) -> NvStatus {
+        self.map_space_sysmem_with_flags_for_space(
+            gpu,
+            pdb_phys,
+            0,
+            va,
+            os_token,
+            start_page,
+            page_count,
+            pte_kind,
+            read_only,
+            volatile,
+            restore_sparse,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_sysmem_with_flags_for_space(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        space_id: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        restore_sparse: bool,
+    ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
-            Some(e) => e.map_space_sysmem_with_flags(
+            Some(e) => e.map_space_sysmem_with_flags_for_space(
                 gpu,
                 pdb_phys,
+                space_id,
                 va,
                 os_token,
                 start_page,
@@ -21582,10 +22886,39 @@ impl Engine for LiveEnginePool {
         volatile: bool,
         restore_sparse: bool,
     ) -> NvStatus {
+        self.map_space_vram_with_flags_for_space(
+            gpu,
+            pdb_phys,
+            0,
+            va,
+            vram_phys,
+            size,
+            pte_kind,
+            read_only,
+            volatile,
+            restore_sparse,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_vram_with_flags_for_space(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        space_id: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        restore_sparse: bool,
+    ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
-            Some(e) => e.map_space_vram_with_flags(
+            Some(e) => e.map_space_vram_with_flags_for_space(
                 gpu,
                 pdb_phys,
+                space_id,
                 va,
                 vram_phys,
                 size,
@@ -22150,6 +23483,9 @@ mod tests {
         fail_tlb_flush: bool,
         fail_tlb_remaining: usize,
         fail_tlb_after: Option<usize>,
+        /// Fail only the invalidations issued for this PDB low word, so a test can make exactly
+        /// one aperture of a colliding pair unconfirmable and still see which one was claimed.
+        fail_tlb_pdb_low: Option<u32>,
         bus_flush_readback: u32,
         bus_flush_readback_after_first: Option<u32>,
         bus_flush_pending_reads: usize,
@@ -22251,6 +23587,7 @@ mod tests {
                 fail_tlb_flush: false,
                 fail_tlb_remaining: 0,
                 fail_tlb_after: None,
+                fail_tlb_pdb_low: None,
                 bus_flush_readback: 0,
                 bus_flush_readback_after_first: None,
                 bus_flush_pending_reads: 0,
@@ -22683,6 +24020,7 @@ mod tests {
                 }
                 let fail = (self.require_sysmem_flush && val & 0x40 != 0 && matches!(self.sysmem_flush_addr, 0 | 0x1234))
                     || self.fail_tlb_flush
+                    || self.fail_tlb_pdb_low == Some(self.tlb_pdb_low)
                     || self.fail_tlb_after.is_some_and(|n| self.tlb_flushes >= n);
                 if fail {
                     return Err(status::INVALID_STATE);
@@ -24733,7 +26071,8 @@ mod tests {
         assert!(eng.failed_pte_restores.reserve_one());
         let reserved = eng.failed_pte_restores.cap();
         let mut created = AutoKernelVec::new();
-        assert_eq!(eng.prepare_v2_tables_tracked(pdb, &[(va, 1)], &mut created.0), Ok(()));
+        let pdb_root = eng.tlb_root(pdb);
+        assert_eq!(eng.prepare_v2_tables_tracked(pdb_root, &[(va, 1)], &mut created.0), Ok(()));
         assert!(eng.unresolved_pt_detaches.is_empty());
         assert!(eng.free_pt_4k.as_slice().contains(&leaf));
         assert_eq!(eng.failed_pte_restores.cap(), reserved);
@@ -24845,7 +26184,15 @@ mod tests {
         assert_eq!(eng.failed_pte_restores.cap(), 0);
 
         let (_, pte) = eng.walk_v2_pte4k_with_slot_checked(pdb, va).unwrap().unwrap();
-        let restore = FailedPteRestore { pdb, pde0: 0, va, pte_addr: pte, state: PteRecoveryState::MapRollback };
+        let restore = FailedPteRestore {
+            pdb,
+            pdb_vidmem: eng.tlb_root(pdb).vidmem,
+            pde0: 0,
+            va,
+            pte_addr: pte,
+            state: PteRecoveryState::MapRollback,
+            seq: 0,
+        };
         assert!(eng.failed_pte_restores.push(restore).is_some());
         let restore_capacity = eng.failed_pte_restores.cap();
         assert_eq!(eng.map_vram_in_pdb(pdb, va + 0x1000, 0x40_1000, 0x1000, 0), status::OK);
@@ -28027,21 +29374,27 @@ mod tests {
         });
         assert!(!eng.retire_native_space_pdb_tree(root));
         eng.unresolved_pd_migrations.clear_len();
+        // v2_native_test_engine runs in VoltaGv100 mode where normalize_recorded_root
+        // always yields vidmem=false, so the blocking record must carry the same aperture.
         let _ = eng.failed_pte_restores.push(FailedPteRestore {
             pdb: root,
+            pdb_vidmem: false,
             pde0: 0,
             va: 0,
             pte_addr: pde0,
             state: PteRecoveryState::MapRollback,
+            seq: 0,
         });
         assert!(!eng.retire_native_space_pdb_tree(root));
         eng.failed_pte_restores.clear_len();
         let _ = eng.failed_pte_restores.push(FailedPteRestore {
             pdb: 0,
+            pdb_vidmem: false,
             pde0: 0,
             va: 0,
             pte_addr: root,
             state: PteRecoveryState::MapRollback,
+            seq: 0,
         });
         assert!(!eng.retire_native_space_pdb_tree(root));
         eng.failed_pte_restores.clear_len();
@@ -28100,7 +29453,7 @@ mod tests {
         // A root with prepared (uncommitted) map links is refused and keeps its links.
         let mut eng = v2_native_test_engine(&mock);
         let root_b = eng.ensure_native_space_pdb(12).unwrap().unwrap();
-        assert_eq!(eng.begin_prepared_v2_tables(root_b, 0x2000_0000, 0x1000), status::OK);
+        assert_eq!(eng.begin_prepared_v2_tables(root_b, 0x2000_0000, 0x1000, false), status::OK);
         assert!(!eng.retire_native_space_pdb_tree(root_b));
         assert_ne!(mock.with(|m| m.read64(root_b)), 0);
         eng.finish_prepared_v2_tables(root_b, false);
@@ -28377,7 +29730,7 @@ mod tests {
             status::OK
         );
         assert_eq!(
-            eng.begin_prepared_v2_tables(pdb, 0x20_0000, PAGE),
+            eng.begin_prepared_v2_tables(pdb, 0x20_0000, PAGE, false),
             status::OK
         );
         assert!(!eng.prepared_map_links.is_empty());
@@ -28396,14 +29749,17 @@ mod tests {
         let detach_cap = eng.unresolved_pt_detaches.cap();
         let prepared = eng.prepared_map_links.as_slice().to_vec();
         let pte_table = eng.walk_v2_pte4k_checked(pdb, PAGE).unwrap().unwrap();
+        let pdb_vidmem = eng.tlb_root(pdb).vidmem;
         assert!(eng
             .failed_pte_restores
             .push(FailedPteRestore {
                 pdb,
+                pdb_vidmem,
                 pde0: 0,
                 va: PAGE,
                 pte_addr: pte_table + 8,
                 state: PteRecoveryState::MapRollback,
+                seq: 0,
             })
             .is_some());
         let failed_restores = eng.failed_pte_restores.as_slice().to_vec();
@@ -28469,7 +29825,7 @@ mod tests {
                 size,
             );
             check(
-                eng.begin_prepared_v2_tables(pdb, va, size),
+                eng.begin_prepared_v2_tables(pdb, va, size, false),
                 &eng,
                 "begin_prepared_v2_tables",
                 va,
@@ -28918,11 +30274,13 @@ mod tests {
             .walk_or_alloc_v2_pte4k_checked(pde3, 0x2000_0000, &mut created.0)
             .unwrap();
         assert_eq!(created.0.len(), 2); // new pde0 + new pte4k
+        let pde3_root = eng.tlb_root(pde3);
         eng.pending_unmap_invalidation = true;
+        eng.pending_unmap_invalidation_pdb_vidmem = pde3_root.vidmem;
         eng.pending_unmap_invalidation_pdb = pde3;
         {
             let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
-            eng.retire_created_pt_links(pde3, &mut created.0);
+            eng.retire_created_pt_links(pde3_root, &mut created.0);
         }
         assert!(created.0.is_empty());
         assert!(!eng.pending_unmap_invalidation);
@@ -28937,6 +30295,52 @@ mod tests {
         assert!(eng.unresolved_pt_detaches.is_empty());
         assert!(eng.free_pt_4k.as_slice().contains(&pte4k_new));
         assert_eq!(eng.free_pt_8k.len(), 1);
+        eng.clear_and_free();
+    }
+
+    /// A root flush the GPU already acknowledged must not be aborted by a failure to allocate
+    /// the temporary `tried` dedup list; doing so would stall already-confirmed recovery and keep
+    /// the whole restore book, and its backing, pinned under transient kernel OOM.
+    #[test]
+    fn quiesced_pte_restore_flush_survives_dedup_list_oom() {
+        let mock = MockPraminGuard::install();
+        let mut eng = v2_native_test_engine(&mock);
+        mock.with(|m| m.fail_tlb_flush = false);
+        // Two distinct `AwaitingInvalidation` roots, both different from the caller's own root.
+        for (seq, pdb) in [0x2000_0000u64, 0x2100_0000].into_iter().enumerate() {
+            assert!(eng
+                .failed_pte_restores
+                .push(FailedPteRestore {
+                    pdb,
+                    pdb_vidmem: false,
+                    pde0: 0,
+                    va: 0,
+                    pte_addr: 0,
+                    seq: seq as u64,
+                    state: PteRecoveryState::AwaitingInvalidation,
+                })
+                .is_some());
+        }
+        mock.with(|m| m.tlb_commands.clear());
+        let flushed = UvmPageDirectoryRoot {
+            phys: 0x0a00_0000,
+            vidmem: false,
+        };
+        // Every allocation fails, including the `tried` push that follows a confirmed flush.
+        let progressed = {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            eng.flush_other_pending_pte_restore_roots(flushed)
+        };
+        assert!(
+            progressed,
+            "a hardware-confirmed root flush must not be aborted by a dedup-list OOM"
+        );
+        // The loop kept going past the failed push and invalidated both distinct roots.
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.len()),
+            2,
+            "both pending restore roots must still be invalidated when the dedup list cannot grow"
+        );
         eng.clear_and_free();
     }
 
@@ -30340,7 +31744,10 @@ mod tests {
         engine.gpu_id = 7;
         engine.pending_unmap_invalidation = true;
         engine.pending_unmap_invalidation_pdb = 0x1000;
-        engine.pending_unmap_invalidation_pdbs.push(0x2000).unwrap();
+        engine
+            .pending_unmap_invalidation_pdbs
+            .push(system_root(0x2000))
+            .unwrap();
         assert!(pool.uvm_fb_backing_in_use(7, 0x1000..0x2000));
         assert!(pool.uvm_fb_backing_in_use(7, 0x2000..0x3000));
         assert!(!pool.uvm_fb_backing_in_use(7, 0x3000..0x4000));
@@ -30572,13 +31979,16 @@ mod tests {
             let (_, pte_a) = engine.walk_v2_pte4k_with_slot_checked(pdb_a, va).unwrap().unwrap();
             let (slot_b, leaf_b) = engine.walk_v2_pte4k_with_slot_checked(pdb_b, va).unwrap().unwrap();
             assert_eq!(engine.pramin_write64_checked(leaf_b, 0), Ok(()));
+            let pdb_vidmem = engine.tlb_root(pdb_a).vidmem;
             for offset in [0, 8] {
                 assert!(engine.failed_pte_restores.push(FailedPteRestore {
                     pdb: pdb_a,
+                    pdb_vidmem,
                     pde0: 0,
                     va: va + offset / 8 * 0x1000,
                     pte_addr: pte_a + offset,
                     state: PteRecoveryState::MapRollback,
+                    seq: 0,
                 }).is_some());
             }
             engine.record_unresolved_pt_detach(pdb_b, 0, slot_b, leaf_b, 0x1000, false, true, false);
@@ -30588,8 +31998,12 @@ mod tests {
                 m.fail_tlb_remaining = 3;
                 m.fail_write_phys = fail_clear.then_some(pte_a);
             });
-            assert_eq!(engine.deactivate(), !fail_clear);
-            assert_eq!(engine.failed_pte_restores.len(), usize::from(fail_clear));
+            // The quarantine is retired by the fourth command, which invalidates `pdb_b`. One
+            // root's `ALL_VA | ALL_PDB` says nothing about the restores booked on `pdb_a`, so the
+            // stop has to carry them and report itself unconfirmed instead of retiring them on
+            // `pdb_b`'s acknowledgement.
+            assert!(!engine.deactivate());
+            assert_eq!(engine.failed_pte_restores.len(), 2);
             mock.with(|m| {
                 assert_eq!(m.read64(pte_a) != 0, fail_clear);
                 assert_eq!(m.read64(pte_a + 8), 0);
@@ -30601,12 +32015,21 @@ mod tests {
             });
 
             if fail_clear {
-                assert_eq!(engine.failed_pte_restores.as_slice()[0].pte_addr, pte_a);
-                engine.active = true;
-                engine.pci = mock.pci();
-                assert!(engine.deactivate());
-                assert_eq!(mock.with(|m| m.read64(pte_a)), 0);
+                assert!(
+                    engine
+                        .failed_pte_restores
+                        .as_slice()
+                        .iter()
+                        .any(|restore| restore.pte_addr == pte_a),
+                    "the refused restore keeps the address a replay has to rewrite"
+                );
             }
+            // Settling the surviving debt takes an invalidate of the root it names, which the next
+            // stop replays now that the transient failures are gone.
+            engine.active = true;
+            engine.pci = mock.pci();
+            assert!(engine.deactivate());
+            assert_eq!(mock.with(|m| m.read64(pte_a)), 0);
             assert!(engine.failed_pte_restores.is_empty());
         }
     }
@@ -31290,7 +32713,9 @@ mod tests {
             ),
             status::OK
         );
-        eng.retry_unresolved_pt_detaches_for_pdb_impl(pde3, true, PdRetirement::AbandonedOnly);
+        eng.retry_unresolved_pt_detaches_for_pdb_impl(
+            pde3, false, true, PdRetirement::AbandonedOnly,
+        );
         assert_eq!(eng.unresolved_pt_detaches.len(), 1);
         assert_eq!(mock.with(|m| m.read64(pde0_slot)), ((pte4k >> 12) << 8) | 2);
 
@@ -31363,7 +32788,9 @@ mod tests {
         assert!(!eng.unresolved_pt_detaches.as_slice()[65].sparse_adopt_pending);
 
         // Teardown retry for `pde3` reclaims the adopted leaf at index 65 cleanly.
-        eng.retry_unresolved_pt_detaches_for_pdb_impl(pde3, true, PdRetirement::AbandonedOnly);
+        eng.retry_unresolved_pt_detaches_for_pdb_impl(
+            pde3, false, true, PdRetirement::AbandonedOnly,
+        );
         assert_eq!(eng.unresolved_pt_detaches.len(), 65);
         assert_eq!(mock.with(|m| m.read64(pde0_slot)), 0);
         eng.clear_and_free();
@@ -31697,6 +33124,2922 @@ mod tests {
             assert_eq!(run(EngineArchMode::Pascal(chip), None, bar1), (true, 1), "{chip:?}");
         }
         assert_eq!(run(EngineArchMode::Maxwell(ChipId::Gm107), None, root), (true, 1));
+    }
+
+    /// The aperture a TLB invalidate claims decides which page-table walk it flushes. Deriving it
+    /// from the root address is wrong on every board whose internal VRAM window falls inside the
+    /// host's `DMA32` zone: a 4 GiB GP107M puts `vram_floor` at 0xe000_0000 and the allocator cursor at
+    /// 0xfd00_0000, so `[vram_floor, vram_floor + 512 MiB)` covers the host range *and* the engine's
+    /// own window, and it reported the `SystemCoherent` roots observed on bare metal (0xfff2e000,
+    /// 0xfff4e000, 0xfffed000) as video memory - `0x100cb8` went out with bit 1 clear, so the invalidate
+    /// never touched the walk the fault afterwards read.
+    #[test]
+    fn tlb_root_uses_the_recorded_aperture_for_a_dma32_sysmem_root() {
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        assert_eq!(floor, 0xe000_0000, "fixture: a 4 GiB board puts vram_floor here");
+        assert_eq!(cursor, 0xfd00_0000, "fixture: a 4 GiB board reserves 48 MiB at the top");
+        // One observed root sits inside the engine's own allocator range, where no address
+        // test can tell a host directory from a video one.
+        assert!(0xf1ff_e000 >= floor && 0xf1ff_e000 < cursor, "fixture: allocator-window root");
+        let mut eng = LiveEngine::new();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+
+        // Every root fell inside the removed heuristic window, so each one proved the same thing:
+        // the address cannot say which aperture it belongs to, only the record of its owner can.
+        for phys in [0xfff2_e000, 0xfff4_e000, 0xfffe_d000, 0xf1ff_e000] {
+            assert!(
+                phys >= floor && phys < floor.saturating_add(512 * 1024 * 1024),
+                "fixture: {phys:#x} sat inside the removed heuristic window",
+            );
+            assert!(!eng.tlb_root(phys).vidmem, "unrecorded host root {phys:#x}");
+            eng.external_pd_roots
+                .push(ExternalPdRoot {
+                    va_space: 1,
+                    root: system_root(phys),
+                    abandoned: false,
+                })
+                .expect("recorded host root");
+            assert!(!eng.tlb_root(phys).vidmem, "recorded host root {phys:#x}");
+            eng.external_pd_roots.retain_unordered(|_| false);
+        }
+
+        // The directory the engine allocated keeps the video aperture while it is the tracked
+        // default root, and an in-window number nobody allocated is a host directory.
+        let vram_pdb = 0xfc00_0000;
+        assert!(vram_pdb >= floor && vram_pdb < cursor, "fixture: vram_pdb is engine VRAM");
+        eng.rm_default_pdb = vram_pdb;
+        assert!(eng.tlb_root(vram_pdb).vidmem, "RM default root");
+        eng.rm_default_pdb = 0;
+        assert!(!eng.tlb_root(vram_pdb).vidmem, "in-window number nobody allocated is host");
+
+        // The record outranks the window in both directions: a video root below `vram_floor`,
+        // where the removed heuristic claimed host, is still flushed as video memory.
+        let low_video = 0x0800_0000;
+        assert!(low_video < floor, "fixture: low_video is below vram_floor");
+        eng.external_pd_roots
+            .push(ExternalPdRoot {
+                va_space: 2,
+                root: video_root(low_video),
+                abandoned: false,
+            })
+            .expect("recorded video root");
+        assert!(eng.tlb_root(low_video).vidmem, "recorded video root below the window");
+        eng.external_pd_roots.retain_unordered(|_| false);
+
+        // `deactivate()` invalidates the `vram_floor` sentinel when no default root exists yet.
+        assert!(eng.tlb_root(floor).vidmem, "deactivate() invalidates at vram_floor");
+
+        // A migration record states the aperture of both of its roots.
+        let old = video_root(vram_pdb);
+        let new = system_root(0xfff4_e000);
+        eng.unresolved_pd_migrations
+            .push(UnresolvedPdMigration {
+                va_space: 7,
+                old,
+                new,
+                copy_pde3_src: None,
+                recovery_pde3: 0,
+                restore_new_pde3: None,
+                abandoned: true,
+            })
+            .expect("recorded migration");
+        assert!(eng.tlb_root(vram_pdb).vidmem, "video side of the migration");
+        assert!(!eng.tlb_root(0xfff4_e000).vidmem, "host side of the migration");
+        assert!(!eng.tlb_root(0).vidmem, "no root programmed is never video");
+        eng.clear_and_free();
+    }
+
+    /// A host directory UVM registered and the engine's own default root can be the same number on
+    /// a board whose internal VRAM window sits inside the host `DMA32` zone, and no lookup can tell
+    /// them apart. The record must still answer a lookup - it is what the owner of that directory
+    /// stated - while the caller that is flushing *its own* default root states the aperture it knows.
+    #[test]
+    fn default_root_flush_keeps_video_when_a_host_root_collides_with_it() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        assert!(root >= floor && root < cursor, "fixture: the default root is in the window");
+        assert!(eng
+            .external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .is_some());
+
+        // The registered record keeps priority for a lookup, exactly as before.
+        assert!(!eng.tlb_root(root).vidmem, "a registered host root outranks the default root");
+        // The caller that knows it is flushing its own default root does not ask the lookup.
+        assert!(eng.tlb_root_recorded(root, true).vidmem, "the engine built this root");
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(eng.flush_tlb_checked(root), Ok(()));
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.last().map(|c| c.0)),
+            Some((((root >> 12) as u32) << 4) | 2),
+            "a lookup flush still honours the host record UVM registered"
+        );
+        assert_eq!(eng.flush_tlb_for_root_checked(eng.tlb_root_recorded(root, true)), Ok(()));
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.last().map(|c| c.0)),
+            Some(((root >> 12) as u32) << 4),
+            "the default-root flush `deactivate()` issues must claim the video aperture"
+        );
+        eng.clear_and_free();
+    }
+
+    /// Teardown replays an invalidation whose debt was taken earlier, and `deactivate()` clears
+    /// `rm_default_pdb` on the way out. Re-deriving the aperture at replay time can therefore be too
+    /// late, so both record kinds carry the aperture they were created with.
+    #[test]
+    fn teardown_replays_the_aperture_recorded_when_the_debt_was_taken() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_vram_in_pdb(root, va, 0x40_0000, 0x1000, 0), status::OK);
+        let (_, pte) = eng.walk_v2_pte4k_with_slot_checked(root, va).unwrap().unwrap();
+        eng.record_failed_unmap_pte(root, 0, va, pte);
+        eng.record_pending_unmap_invalidation(root);
+        assert!(eng.failed_pte_restores.as_slice()[0].pdb_vidmem, "the PTE debt records video");
+        assert!(eng.pending_unmap_invalidation_pdb_vidmem, "the invalidation debt records video");
+
+        // Every witness for this root is gone, which is the state `deactivate()` leaves behind.
+        eng.rm_default_pdb = 0;
+        eng.vram_pd_roots.clear_and_free();
+        assert!(!eng.tlb_root(root).vidmem, "fixture: no witness is left to ask");
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert!(eng.invalidate_for_quiesced_teardown(video_root(root)));
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.last().map(|c| c.0)),
+            Some(((root >> 12) as u32) << 4),
+            "the replayed invalidate kept the video aperture recorded for the debt"
+        );
+        assert!(eng.failed_pte_restores.is_empty(), "a confirmed full invalidation retires the debt");
+        assert!(!eng.pending_unmap_invalidation);
+        assert!(!eng.pending_unmap_invalidation_pdb_vidmem, "the cleared debt clears its aperture");
+        eng.clear_and_free();
+    }
+
+    /// The same replay, for a debt `deactivate()` carries as a pending invalidation instead of as a
+    /// record. The root is handed over precisely because the witnesses behind it can be gone by the
+    /// time the stop runs, and a fallback that hardcoded the video aperture replayed a host
+    /// invalidation against video memory: `0x100cb8` went out with bit 1 clear, so the host walk the
+    /// quiesced stop was owed stayed cached behind a teardown that reported itself clean.
+    #[test]
+    fn quiesced_teardown_replays_a_pending_host_invalidation_as_host() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        // A host directory that has no witness in the lists the teardown consults first, so the
+        // pending root is the only statement of its aperture left to replay.
+        let root = 0xf1ff_e000;
+        eng.record_pending_unmap_invalidation_root(system_root(root));
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root, "fixture: `deactivate()` reads this root");
+        assert!(!eng.pending_unmap_invalidation_pdb_vidmem, "fixture: the debt is booked host");
+        assert!(eng.unresolved_pd_migrations.is_empty(), "fixture: no migration to replay");
+        assert!(eng.external_pd_roots.is_empty(), "fixture: no registration to replay");
+        assert!(eng.failed_pte_restores.is_empty(), "fixture: no PTE debt to replay");
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert!(eng.invalidate_for_quiesced_teardown(system_root(root)));
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.last().map(|c| c.0)),
+            Some((((root >> 12) as u32) << 4) | 2),
+            "the replayed invalidate claimed the host aperture the debt was booked with"
+        );
+        assert!(!eng.pending_unmap_invalidation, "a confirmed full invalidation retires the debt");
+        eng.clear_and_free();
+    }
+
+    /// `uvm_create_vas` builds the directory out of the engine's own VRAM window, but UVM only states
+    /// a root's aperture when it registers that root, so the first invalidations for a new VA space
+    /// would otherwise claim the host aperture. The allocation itself is the witness, and it lives as
+    /// long as the VRAM window that produced the number.
+    #[test]
+    fn created_va_space_root_flushes_as_video_before_it_is_registered() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let (pde3, pde0) = eng.uvm_create_vas().expect("page directory");
+        assert!(pde3 >= floor && pde3 < cursor, "fixture: the new root is in the window");
+        assert!(eng.external_pd_roots.is_empty(), "fixture: UVM has registered nothing yet");
+        assert!(eng.unresolved_pd_migrations.is_empty(), "fixture: and migrated nothing");
+        assert!(eng.tlb_root(pde3).vidmem, "an engine-built root is video before registration");
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(eng.uvm_map_range(pde3, pde0, 0x1_0000_0000, 0x40_0000, 0x1000, true), Some(Ok(())));
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.last().map(|c| c.0)),
+            Some(((pde3 >> 12) as u32) << 4),
+            "the map of the new root invalidated the video aperture"
+        );
+        // A debt taken on that root snapshots the same aperture for its later replay.
+        eng.record_pending_unmap_invalidation(pde3);
+        assert!(eng.pending_unmap_invalidation_pdb_vidmem);
+        // Dropping the window drops the witness, so a recycled number is not claimed forever.
+        eng.vram_pd_roots.clear_and_free();
+        eng.rm_default_pdb = 0;
+        assert!(!eng.tlb_root(pde3).vidmem, "a number the engine no longer built is host again");
+        eng.clear_and_free();
+    }
+
+    /// A root `uvm_create_vas()` built is the engine's own video page, but the number can be shared
+    /// by a host directory another VA space registered, and a registered record outranks a plain
+    /// lookup. For the engine's default space `confirm_default_space_aperture()` restates what the
+    /// lookup answered; a non-default VA space had nobody to state its aperture, so the map flushed
+    /// the host aperture and reported the video walk as invalidated.
+    #[test]
+    fn created_va_space_map_states_video_when_a_host_root_collides_with_it() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let (pde3, pde0) = eng.uvm_create_vas().expect("page directory");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(pde3), abandoned: false })
+            .expect("recorded host root");
+        assert!(
+            !eng.tlb_root(pde3).vidmem,
+            "fixture: a lookup still answers the host record its owner registered"
+        );
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.uvm_map_range(pde3, pde0, va, 0x40_0000, 0x1000, true), Some(Ok(())));
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.last().map(|c| c.0)),
+            Some(((pde3 >> 12) as u32) << 4),
+            "the map of the engine's own root claimed the video aperture"
+        );
+        assert_eq!(eng.uvm_unmap_range(pde3, pde0, va, 0x1000, 0), status::OK);
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.last().map(|c| c.0)),
+            Some(((pde3 >> 12) as u32) << 4),
+            "and so did the unmap of it"
+        );
+
+        // A failed unmap leaves the debt a later stop replays, and that replay runs after the
+        // witnesses are gone, so it has to name the aperture the flush it replaces claimed.
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0xbadf_1000;
+            m.tlb_commands.clear();
+        });
+        assert_ne!(eng.uvm_unmap_range(pde3, pde0, va, 0x1000, 0), status::OK, "fixture: flush fails");
+        assert!(eng.pending_unmap_invalidation, "the failed unmap books invalidation debt");
+        assert_eq!(eng.pending_unmap_invalidation_pdb, pde3);
+        assert!(
+            eng.pending_unmap_invalidation_pdb_vidmem,
+            "the debt is booked with the video aperture the failed flush claimed"
+        );
+        eng.clear_and_free();
+    }
+
+    /// `extra_tlb_pde3` is the VA space's *active* root, which this call did not build, so the aperture of
+    /// the invalidation it owes is the one its registrant stated - even when that is the very number being
+    /// unmapped. Re-deriving it from the engine's own allocations made both roots read video and collapsed
+    /// them into one, and comparing bare addresses collapsed them just as well: one number, two walks, one
+    /// invalidate, with the host directory left cached behind a flush that reported itself clean.
+    #[test]
+    fn unmap_flushes_both_apertures_when_the_active_root_collides_with_the_unmapped_one() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let (pde3, pde0) = eng.uvm_create_vas().expect("page directory");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(pde3), abandoned: false })
+            .expect("recorded host root");
+        assert!(
+            eng.tlb_root_for_built_pd(pde3).vidmem,
+            "fixture: the root being unmapped is the video page this engine built"
+        );
+        assert!(
+            !eng.tlb_root(pde3).vidmem,
+            "fixture: the same number is a host directory for the owner that registered it"
+        );
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.uvm_map_range(pde3, pde0, va, 0x40_0000, 0x1000, true), Some(Ok(())));
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(eng.uvm_unmap_range(pde3, pde0, va, 0x1000, pde3), status::OK);
+        let commands = mock.with(|m| m.tlb_commands.clone());
+        assert_eq!(
+            commands.len(),
+            2,
+            "one number shared by two apertures is two walks, so neither invalidate may be skipped"
+        );
+        assert_eq!(
+            commands[0].0,
+            ((pde3 >> 12) as u32) << 4,
+            "the root being unmapped flushed as the video page this engine built"
+        );
+        assert_eq!(
+            commands[1].0,
+            (((pde3 >> 12) as u32) << 4) | 2,
+            "the active root flushed as the host directory its registrant stated"
+        );
+
+        // The debt of an unconfirmed invalidation is restated the same way: the extra root's booking is
+        // the last write, so a replay during teardown cannot settle the video walk with a host flush.
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0xbadf_1000;
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.uvm_unmap_range(pde3, pde0, va, 0x1000, pde3),
+            status::OK,
+            "fixture: the invalidation cannot be confirmed"
+        );
+        assert!(eng.pending_unmap_invalidation, "the failed unmap books invalidation debt");
+        assert_eq!(eng.pending_unmap_invalidation_pdb, pde3);
+        assert!(
+            !eng.pending_unmap_invalidation_pdb_vidmem,
+            "the colliding active root books its debt as the host aperture it owns"
+        );
+        eng.clear_and_free();
+    }
+
+    /// A default-space map that fails halfway invalidates from inside its own rollback, long before
+    /// `confirm_default_space_aperture()` sees a status, and that confirmation deliberately does not repeat
+    /// the work: a map that reported failure is already telling RM it could not finish. Deriving the
+    /// rollback's aperture from a lookup therefore made the only invalidate of a partially written video
+    /// root claim the colliding host directory, and retired whatever video cleanup was already owed.
+    #[test]
+    fn default_space_partial_map_rollback_invalidates_the_video_root_it_claimed() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(root).vidmem, "fixture: a lookup still answers the registered host root");
+        assert!(
+            eng.tlb_root_recorded(root, true).vidmem,
+            "fixture: the default root is video for the caller that ensured it"
+        );
+
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_rm_default_vram(va, 0x1000, 0x1000, 0), status::OK, "fixture: page 0 is live");
+        let (_, pte4k) = eng.walk_v2_pte4k_with_slot_checked(root, va).unwrap().unwrap();
+        let page1 = pte4k + 8;
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+            m.fail_write_phys = Some(page1);
+        });
+        // Two pages, the second leaf write fails: page 0 is journaled, the rollback restores it and
+        // confirms its own invalidation, which is exactly the case the confirmation leaves alone.
+        assert_ne!(
+            eng.map_rm_default_vram(va, 0x1000, 0x2000, 0),
+            status::OK,
+            "fixture: the map fails halfway"
+        );
+        let commands = mock.with(|m| m.tlb_commands.clone());
+        assert_eq!(commands.len(), 1, "a clean rollback owes exactly one invalidation of its own");
+        assert_eq!(
+            commands[0].0,
+            ((root >> 12) as u32) << 4,
+            "the rollback of a default-space map invalidates the video root, not the colliding host one"
+        );
+        assert!(!eng.pending_unmap_invalidation, "a confirmed rollback leaves no invalidation debt");
+
+        // The same rollback with an invalidation it cannot confirm has to leave its debt booked on that
+        // video root, because a host acknowledgement for the same number settles nothing it still owes.
+        // `fail_tlb_remaining` rejects the acknowledgement *after* the command went out, so the aperture
+        // that was claimed stays observable (`fail_tlb_flush` kills the `MMU_CTRL` read first and no
+        // invalidate is issued at all).
+        mock.with(|m| {
+            m.fail_tlb_remaining = 1;
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.map_rm_default_vram(va, 0x1000, 0x2000, 0),
+            status::OK,
+            "fixture: the map fails halfway again"
+        );
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.last().map(|c| c.0)),
+            Some(((root >> 12) as u32) << 4),
+            "and it claimed the video aperture even when the flush could not be confirmed"
+        );
+        assert!(eng.pending_unmap_invalidation, "an unconfirmed rollback books invalidation debt");
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert!(
+            eng.pending_unmap_invalidation_pdb_vidmem,
+            "the debt is booked on the video root the rollback invalidated, not on the host collision"
+        );
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_tlb_remaining = 0;
+        });
+        eng.clear_and_free();
+    }
+
+    /// Detach quarantine is root-scoped work, so it follows its root across a page directory change -
+    /// and only its root. A host directory UVM registered can share that number, and a record matched on
+    /// the address alone moves onto the next video root with it: the retry then clears a parent slot in
+    /// somebody else's tables and the host invalidation that was actually owed is retired as a video one.
+    #[test]
+    fn migrate_pde3_recovery_leaves_colliding_host_detaches_alone() {
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let colliding = 0xf1ff_e000;
+        let next = 0xf1fe_f000;
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(colliding), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(colliding).vidmem, "fixture: the number cannot tell the two roots apart");
+
+        let host_detach = UnresolvedPtDetach {
+            pde3: colliding,
+            pde3_vidmem: false,
+            pde3_index: 0,
+            child_generation: 0,
+            parent_entry_phys: colliding,
+            child_phys: 0x1_0000,
+            child_bytes: 0x1000,
+            parent_cleared: true,
+            detach_started: true,
+            owns_child_alloc: false,
+            sparse_adopted: false,
+            sparse_adopt_pending: false,
+        };
+        let video_detach = UnresolvedPtDetach { pde3_vidmem: true, ..host_detach };
+        // Outside PDE3 slot 0, so it is not a root-scoped recovery record at all.
+        let other_slot = UnresolvedPtDetach { pde3_index: 1, ..video_detach };
+        for record in [video_detach, host_detach, other_slot] {
+            assert!(eng.unresolved_pt_detaches.push(record).is_some(), "record fits");
+        }
+
+        eng.migrate_pde3_recovery(video_root(colliding), video_root(next));
+        assert_eq!(
+            eng.unresolved_pt_detaches.as_slice(),
+            &[
+                UnresolvedPtDetach {
+                    pde3: next,
+                    pde3_vidmem: true,
+                    parent_entry_phys: next,
+                    parent_cleared: false,
+                    ..video_detach
+                },
+                host_detach,
+                other_slot,
+            ],
+            "only the detach quarantined against the video root followed it"
+        );
+        eng.clear_and_free();
+    }
+
+    /// Recovery records follow the root they were taken against across a page directory change, and
+    /// a host directory UVM registered can share that root's number. Those records belong to the
+    /// directory that took them: moving them onto the next vidmem root loses a host invalidation
+    /// somebody else still owes and marks it with an aperture its owner never stated.
+    #[test]
+    fn migrate_pde3_recovery_leaves_colliding_host_records_alone() {
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let colliding = 0xf1ff_e000;
+        let next = 0xf1fe_f000;
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(colliding), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(colliding).vidmem, "fixture: the number cannot tell the two roots apart");
+
+        let va = 0x1_0000_0000;
+        let host_record = FailedPteRestore {
+            pdb: colliding,
+            pdb_vidmem: false,
+            pde0: 0,
+            va,
+            pte_addr: 0,
+            state: PteRecoveryState::UnmapClear,
+            seq: 0,
+        };
+        let video_record = FailedPteRestore { pdb_vidmem: true, ..host_record };
+        // Outside PDE3 slot 0, so it is not a root-scoped recovery record at all.
+        let other_slot = FailedPteRestore { va: 0x8000_0000_0000, pdb_vidmem: true, ..host_record };
+        for record in [video_record, host_record, other_slot] {
+            assert!(eng.failed_pte_restores.push(record).is_some(), "record fits");
+        }
+
+        eng.migrate_pde3_recovery(video_root(colliding), video_root(next));
+        assert_eq!(
+            eng.failed_pte_restores.as_slice(),
+            &[
+                FailedPteRestore { pdb: next, ..video_record },
+                host_record,
+                other_slot,
+            ],
+            "only the records taken against the vidmem root followed it"
+        );
+        eng.clear_and_free();
+    }
+
+    /// The witness is what makes a root this engine built flushable as video memory, and it cannot be
+    /// recovered after the fact, so the capacity for it is reserved before the number is taken out of
+    /// the VRAM window. A reservation that fails has to behave exactly like a failed allocation: no
+    /// root returned, no window consumed, nothing published for an invalidate to encode wrongly.
+    #[test]
+    fn create_vas_publishes_a_root_only_with_its_witness() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(eng.uvm_create_vas(), None, "no room for the witness means no new VA space");
+            assert_eq!(eng.ensure_rm_default_pdb(), None, "and no default root");
+        }
+        assert_eq!(eng.vram_cursor, cursor, "a root that was refused is not consumed from the window");
+        assert_eq!(eng.rm_default_pdb, 0, "an unwitnessed root is never published");
+        assert!(eng.vram_pd_roots.is_empty(), "and no half-made record is left behind");
+
+        let (pde3, _pde0) = eng.uvm_create_vas().expect("the root once the witness fits");
+        assert_ne!(pde3, 0);
+        assert!(eng.tlb_root(pde3).vidmem, "a published root carries its own witness");
+        let root = eng.ensure_rm_default_pdb().expect("the default root once the witness fits");
+        assert!(eng.tlb_root(root).vidmem, "and so does a published default root");
+        eng.clear_and_free();
+
+        // The Maxwell branch builds its root out of the same window and needs the same guarantee.
+        let mut max = LiveEngine::new();
+        max.active = true;
+        max.pci = mock.pci();
+        max.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        max.vram_floor = 0x1000_0000;
+        max.vram_cursor = 0x1200_0000;
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(max.uvm_create_vas(), None, "no room for the witness means no new VA space");
+            assert_eq!(max.ensure_rm_default_pdb(), None, "and no default root");
+        }
+        assert_eq!(max.vram_cursor, 0x1200_0000, "a root that was refused is not consumed from the window");
+        assert_eq!(max.rm_default_pdb, 0, "an unwitnessed root is never published");
+        let (pde3, _pde0) = max.uvm_create_vas().expect("the root once the witness fits");
+        assert!(max.tlb_root(pde3).vidmem, "a published root carries its own witness");
+        max.clear_and_free();
+    }
+
+    /// `deactivate()` bypasses the lookup when it flushes the engine's own default root, but the maps
+    /// of that same VA space still handed the helper an address, so a registered host directory with
+    /// the same number made the invalidate claim the host aperture while the map reported it as
+    /// confirmed. The caller knows the root it just ensured, so the default-space map path states it.
+    #[test]
+    fn default_space_map_states_video_when_a_host_root_collides_with_it() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        let video_word = ((root >> 12) as u32) << 4;
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(eng.map_rm_default_vram(0x1_0000_0000, 0x40_0000, 0x1000, 0), status::OK);
+        assert!(
+            mock.with(|m| !m.tlb_commands.is_empty() && m.tlb_commands.iter().all(|c| c.0 == video_word)),
+            "while nothing disagrees the map issues exactly the video invalidate it issued before"
+        );
+
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(root).vidmem, "fixture: the lookup still answers the registered record");
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(
+            eng.map_space_vram_with_flags(
+                0, 0, 0x1_0020_0000, 0x41_0000, 0x1000, 0, false, true, false
+            ),
+            status::OK
+        );
+        assert!(
+            mock.with(|m| !m.tlb_commands.is_empty() && m.tlb_commands.iter().all(|c| c.0 == video_word)),
+            "the map helper invalidates the root its caller selected, not the colliding host one"
+        );
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.last().map(|c| c.0)),
+            Some(video_word),
+            "the caller that ensured this root restates the aperture it knows before believing the map"
+        );
+
+        // A default-space map whose invalidate fails keeps teardown debt, and that debt is what
+        // `deactivate()` replays: it has to carry the video aperture too.
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0xbadf_1000;
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.map_space_vram_with_flags(
+                0, 0, 0x1_0030_0000, 0x42_0000, 0x1000, 0, false, true, false
+            ),
+            status::OK,
+            "a default-space map that cannot invalidate does not report success"
+        );
+        assert!(eng.pending_unmap_invalidation, "the failed invalidate stays on the books");
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert!(
+            eng.pending_unmap_invalidation_pdb_vidmem,
+            "and it is booked with the aperture the caller stated, not the one the lookup fell back to"
+        );
+        eng.clear_and_free();
+    }
+
+    /// Blocking #1: the shared map helper used to invalidate `pde3` through the address-only lookup
+    /// and retire the recovery debt on that acknowledgement. A registered host directory colliding
+    /// with the default root then settled a debt the video walk was still owed, before any video
+    /// flush of the directory this map actually wrote into had run. A confirmed flush retires exactly
+    /// the root it reached, so a debt booked on another directory survives it too.
+    #[test]
+    fn default_space_map_flushes_video_before_retiring_debt() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        let video_word = ((root >> 12) as u32) << 4;
+        let host_word = video_word | 2;
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(root).vidmem, "fixture: the lookup answers the registered host record");
+        // A debt owed on another root, which only a confirmed full invalidation may retire.
+        let other = 0xf1ff_e000;
+        eng.record_pending_unmap_invalidation_root(video_root(other));
+        assert!(eng.has_pending_unmap_invalidation_for(other), "fixture: the other debt is on the books");
+
+        // With nothing refusing the flush, the map still invalidates the root it was booked on: the
+        // colliding host record never gets to answer for a directory its caller selected as its own
+        // default space, and only that flush is allowed to retire the debt.
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(
+            eng.map_rm_default_vram(0x1_0000_0000, 0x40_0000, 0x1000, 0),
+            status::OK,
+            "the default-space map succeeds while nothing refuses its flush"
+        );
+        assert_eq!(
+            mock.with(|m| m
+                .tlb_commands
+                .iter()
+                .map(|c| c.0)
+                .find(|w| *w == video_word || *w == host_word)),
+            Some(video_word),
+            "the map invalidates the root it was booked on without asking the collision first"
+        );
+        assert!(
+            eng.has_pending_unmap_invalidation_for(other),
+            "a map confirms only the root it flushed, so a debt owed on another directory survives"
+        );
+        assert!(
+            eng.pending_unmap_invalidation,
+            "and the book stays open for the root this map never invalidated"
+        );
+
+        // A default-space map that cannot confirm its video invalidate keeps everything it owes: the
+        // host walk of the same number was never flushed for it, so a host acknowledgement settles
+        // nothing, and retiring the debt on one would drop recovery work still pending.
+        eng.record_pending_unmap_invalidation_root(video_root(other));
+        assert!(
+            eng.has_pending_unmap_invalidation_for(other),
+            "fixture: the other debt is on the books again"
+        );
+        mock.with(|m| {
+            m.fail_tlb_pdb_low = Some(video_word);
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.map_rm_default_vram(0x1_0010_0000, 0x41_0000, 0x1000, 0),
+            status::OK,
+            "a default-space map whose video invalidate fails does not report success"
+        );
+        assert_eq!(
+            mock.with(|m| m
+                .tlb_commands
+                .iter()
+                .map(|c| c.0)
+                .find(|w| *w == video_word || *w == host_word)),
+            Some(video_word),
+            "and the flush it could not confirm is the video one, not the colliding host walk"
+        );
+        assert!(
+            eng.has_pending_unmap_invalidation_for(other),
+            "a failed video flush must not retire debt a host acknowledgement could never settle"
+        );
+        mock.with(|m| m.fail_tlb_pdb_low = None);
+        eng.clear_and_free();
+    }
+
+    /// Blocking #2: the pending-unmap list keyed its records by address alone, so a failed
+    /// dual-aperture unmap of one number kept only the aperture written last. Teardown replayed that
+    /// one and retired the other obligation without ever flushing it.
+    #[test]
+    fn failed_dual_aperture_unmap_replays_both_apertures() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let (root, pde0) = eng.uvm_create_vas().expect("page directory");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 7, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        let va = 0x1_0000_0000;
+        assert_eq!(
+            eng.uvm_map_range(root, pde0, va, 0x2000, 0x1000, true),
+            Some(Ok(())),
+            "fixture: two live pages in the new VA space"
+        );
+        assert!(
+            eng.tlb_root_for_built_pd(root).vidmem,
+            "fixture: the unmapped root is the video directory this engine built"
+        );
+        assert!(
+            !eng.tlb_root(root).vidmem,
+            "fixture: the active root of the VA space is the host record sharing its number"
+        );
+        let video_word = ((root >> 12) as u32) << 4;
+        let host_word = video_word | 2;
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.fail_tlb_pdb_low = Some(video_word);
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.uvm_unmap_range(root, pde0, va, 0x2000, root),
+            status::OK,
+            "the unmap cannot confirm the invalidation of the root it cleared"
+        );
+        assert!(eng.pending_unmap_invalidation, "the failed unmap books teardown debt");
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert_eq!(
+            eng.pending_unmap_invalidation_pdbs.len(),
+            2,
+            "both apertures of the colliding number stay on the books, neither overwrites the other"
+        );
+
+        mock.with(|m| {
+            m.fail_tlb_pdb_low = None;
+            m.tlb_commands.clear();
+        });
+        let _ = eng.deactivate();
+        let commands = mock.with(|m| m.tlb_commands.clone());
+        assert!(
+            commands.iter().any(|c| c.0 == video_word),
+            "teardown replayed the video obligation of the failed unmap"
+        );
+        assert!(
+            commands.iter().any(|c| c.0 == host_word),
+            "and the host obligation that shares its number, which the slot alone cannot name"
+        );
+        assert!(
+            !eng.pending_unmap_invalidation,
+            "only the two confirmed replays together retire the debt"
+        );
+        eng.clear_and_free();
+    }
+
+    /// Blocking #3: the sparse-adoption branch of `deactivate()` re-derived the root from its number.
+    /// The witnesses a lookup reads are the ones teardown has already dropped, so the replay claimed
+    /// the aperture left over instead of the one the quarantine record was taken with.
+    #[test]
+    fn deactivate_replays_sparse_adoption_with_recorded_aperture() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        assert!(eng.tlb_root(root).vidmem, "fixture: the default root is video while it is on file");
+        eng.unresolved_pt_detaches
+            .push(UnresolvedPtDetach {
+                pde3: root,
+                pde3_vidmem: true,
+                pde3_index: 0,
+                child_generation: 0,
+                parent_entry_phys: root,
+                child_phys: 0x1_0000,
+                child_bytes: 0x1000,
+                parent_cleared: false,
+                detach_started: true,
+                owns_child_alloc: false,
+                sparse_adopted: false,
+                sparse_adopt_pending: true,
+            })
+            .expect("quarantined sparse leaf");
+        // Drop the witnesses the record was booked on, which is the state a stop runs in: a lookup
+        // now answers the only aperture it has left, and that is the wrong one for this quarantine.
+        eng.rm_default_pdb = 0;
+        eng.vram_pd_roots.clear_and_free();
+        assert!(!eng.tlb_root(root).vidmem, "fixture: a lookup now answers host");
+        assert!(!eng.pending_unmap_invalidation, "fixture: no invalidation debt is on the books");
+        assert_eq!(
+            eng.pending_unmap_invalidation_pdb, 0,
+            "fixture: the sparse-adoption branch is what teardown reads"
+        );
+        let video_word = ((root >> 12) as u32) << 4;
+        let host_word = video_word | 2;
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        let _ = eng.deactivate();
+        assert_eq!(
+            mock.with(|m| m
+                .tlb_commands
+                .iter()
+                .map(|c| c.0)
+                .find(|w| *w == video_word || *w == host_word)),
+            Some(video_word),
+            "the replayed sparse adoption claims the aperture the record was taken with"
+        );
+        eng.clear_and_free();
+    }
+
+    /// Blocking #4: `map_flush_root` forced the video aperture from the number alone, so a caller
+    /// handed `rm_default_pdb`'s value as somebody else's directory had its rollback and its debt
+    /// booked on a video root nobody selected. Only a caller that ensured the default root may state
+    /// it.
+    #[test]
+    fn explicit_pdb_colliding_with_default_root_stays_host() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        let video_word = ((root >> 12) as u32) << 4;
+        let host_word = video_word | 2;
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(root).vidmem, "fixture: the registrant states this number as host");
+        assert!(eng.is_default_pdb(root), "fixture: the same number is the default root's");
+
+        // Only the host invalidate is refused, so any video claim this map makes is one it invented.
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.fail_tlb_pdb_low = Some(host_word);
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.map_space_vram_with_flags(0, root, 0x1_0000_0000, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK,
+            "a map that cannot invalidate its root does not report success"
+        );
+        let commands = mock.with(|m| m.tlb_commands.clone());
+        assert!(
+            commands.iter().any(|c| c.0 == host_word),
+            "the explicit root is flushed with the aperture its registrant stated"
+        );
+        assert!(
+            !commands.iter().any(|c| c.0 == video_word),
+            "a root that merely collides with the default one is never forced to video"
+        );
+        assert!(eng.pending_unmap_invalidation, "the unconfirmed invalidate stays on the books");
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert!(
+            !eng.pending_unmap_invalidation_pdb_vidmem,
+            "and it is booked host, the aperture the caller actually mapped through"
+        );
+        mock.with(|m| m.fail_tlb_pdb_low = None);
+        eng.clear_and_free();
+    }
+
+    /// Review 6522311449 (finding 1): a native root's retirement flushed the aperture of the root this
+    /// engine built, then cleared the whole pending-unmap book. A debt booked on the opposite aperture of
+    /// that same number - a walk the invalidate never reached - went with it, and so did the overflow
+    /// latch, which stands for an obligation no record carries.
+    #[test]
+    fn native_root_retirement_confirms_only_the_root_it_flushed() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_native_space_pdb(21).unwrap().unwrap();
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(
+            eng.tlb_root_for_built_pd(root).vidmem,
+            "fixture: this engine built the root out of its own window"
+        );
+        assert!(!eng.tlb_root(root).vidmem, "fixture: a lookup answers the colliding host record");
+        eng.record_pending_unmap_invalidation_root(video_root(root));
+        eng.record_pending_unmap_invalidation_root(system_root(root));
+        eng.pending_unmap_invalidation_overflow = true;
+        let video_word = ((root >> 12) as u32) << 4;
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert!(
+            eng.retire_native_space_pdb_tree(root),
+            "the root's own tree retires on the confirmed flush of its own root"
+        );
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>()),
+            vec![video_word],
+            "the retirement issued exactly one invalidate, for the root it built"
+        );
+        assert!(
+            eng.pending_unmap_invalidation_pdbs.as_slice().contains(&system_root(root)),
+            "the debt of the colliding host walk stays on the book for a flush that reaches it"
+        );
+        assert!(
+            !eng.pending_unmap_invalidation_pdbs.as_slice().contains(&video_root(root)),
+            "while the obligation this invalidate did confirm comes off it"
+        );
+        assert!(eng.pending_unmap_invalidation_overflow, "the overflow latch survives a scoped confirmation");
+        assert!(eng.pending_unmap_invalidation, "and the book stays open for teardown to replay both");
+        eng.clear_and_free();
+    }
+
+    /// The same unscoped confirmation in the quarantined-root recovery: the restores it clears are booked
+    /// on the video root it flushes, so a colliding host debt and an overflow are still owed once the
+    /// recovery reports its own records settled.
+    #[test]
+    fn quarantined_native_root_recovery_leaves_a_colliding_host_debt() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_native_space_pdb(21).unwrap().unwrap();
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(eng.failed_pte_restores.reserve_one(), "room for the fixture record");
+        assert!(eng
+            .failed_pte_restores
+            .push(FailedPteRestore {
+                pdb: root,
+                pdb_vidmem: true,
+                pde0: 0,
+                va: 0x1_0000_0000,
+                pte_addr: 0,
+                state: PteRecoveryState::AwaitingInvalidation,
+                seq: 0,
+            })
+            .is_some());
+        eng.record_pending_unmap_invalidation_root(system_root(root));
+        eng.pending_unmap_invalidation_overflow = true;
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert!(
+            eng.recover_quarantined_native_root_pte_restores(root),
+            "the recovery's own restore is settled by the flush of the root it built"
+        );
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>()),
+            vec![((root >> 12) as u32) << 4],
+            "and it invalidated that root's video aperture, not the registration sharing its number"
+        );
+        assert!(
+            eng.pending_unmap_invalidation_pdbs.as_slice().contains(&system_root(root)),
+            "the colliding host obligation was never reached by this command"
+        );
+        assert!(eng.pending_unmap_invalidation_overflow, "and neither was the unrecorded one");
+        eng.clear_and_free();
+    }
+
+    /// Review 6523940824 (finding 1): a host-aperture `FailedPteRestore` that shares the quarantined
+    /// native root's number names a different walk, so the recovery must settle its own video record
+    /// and report success while leaving the colliding host debt on the book for teardown to replay.
+    /// With an address-only comparison the host record survives the flush, the tail check still sees
+    /// `pdb == root`, and the recovery reports failure - blocking a rebuild that has nothing left owed.
+    #[test]
+    fn quarantined_native_root_recovery_is_not_blocked_by_a_colliding_host_debt() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_native_space_pdb(21).unwrap().unwrap();
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        // The recovery's own debt, booked on the video root it built and is about to flush.
+        assert!(eng.failed_pte_restores.reserve_one(), "room for the video record");
+        assert!(eng
+            .failed_pte_restores
+            .push(FailedPteRestore {
+                pdb: root,
+                pdb_vidmem: true,
+                pde0: 0,
+                va: 0x1_0000_0000,
+                pte_addr: 0,
+                state: PteRecoveryState::AwaitingInvalidation,
+                seq: 0,
+            })
+            .is_some());
+        let video_len = eng.failed_pte_restores.len();
+        // A host-aperture debt on the same number, taken by its own registrant.
+        assert!(eng.failed_pte_restores.reserve_one(), "room for the host record");
+        eng.record_failed_unmap_pte_root(system_root(root), 0, 0x1_0020_0000, 0);
+        assert_eq!(eng.failed_pte_restores.len(), video_len + 1, "both debts are booked");
+        assert!(
+            eng.failed_pte_restores
+                .as_slice()
+                .iter()
+                .any(|r| r.pdb == root && !r.pdb_vidmem && r.va == 0x1_0020_0000),
+            "fixture: the colliding debt is stated host"
+        );
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert!(
+            eng.recover_quarantined_native_root_pte_restores(root),
+            "the host debt sharing the number does not block the native root's own recovery"
+        );
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>()),
+            vec![((root >> 12) as u32) << 4],
+            "the flush still claims only the video aperture the recovery owns"
+        );
+        assert!(
+            eng.failed_pte_restores
+                .as_slice()
+                .iter()
+                .any(|r| r.pdb == root && !r.pdb_vidmem && r.va == 0x1_0020_0000),
+            "the colliding host FailedPteRestore debt stays on the book for teardown"
+        );
+        assert!(
+            !eng.failed_pte_restores
+                .as_slice()
+                .iter()
+                .any(|r| r.pdb == root && r.pdb_vidmem),
+            "while the recovery's own video record is settled"
+        );
+        eng.clear_and_free();
+    }
+
+
+    /// CR 5077807632: the completion check in `retire_native_space_pdb_tree` used an
+    /// address-only `is_root_detach` comparison (`entry.pde3 == root`). On Pascal a host
+    /// `UnresolvedPtDetach` that shares the native video root's pde3 but names a parent slot
+    /// outside the native root page [root, root+0x1000) is correctly retained by the scoped
+    /// confirmation `on_root_invalidation_confirmed(built_root, AbandonedOnly)`. The
+    /// address-only check then saw the retained host record as still pending and returned
+    /// false, preventing cached-root release and quarantined-root rebuild. The pde3 branch
+    /// must compare normalized root identity (aperture included), not just the number.
+    #[test]
+    fn native_root_retirement_completion_check_is_aperture_scoped() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_native_space_pdb(21).unwrap().unwrap();
+        eng.external_pd_roots
+            .push(ExternalPdRoot {
+                va_space: 1,
+                root: system_root(root),
+                abandoned: false,
+            })
+            .expect("recorded host root");
+        assert!(
+            eng.tlb_root_for_built_pd(root).vidmem,
+            "fixture: engine built root from its own window (native_vidmem = true)"
+        );
+        // A host-aperture quarantine record sharing the native root's pde3 but whose parent
+        // slot falls outside the native root page [root, root+0x1000). `on_root_invalidation_confirmed`
+        // scoped to `built_root` (vidmem=true) will not reclaim this record; the completion
+        // check must likewise not count it as still-pending for the native root's retirement.
+        assert!(
+            eng.unresolved_pt_detaches.reserve_one(),
+            "room for the host fixture record"
+        );
+        let host_parent = root + 0x1_0000; // outside [root, root+0x1000)
+        let host_record = UnresolvedPtDetach {
+            pde3: root,
+            pde3_vidmem: false, // host aperture — does not match native_vidmem=true
+            pde3_index: 0,
+            child_generation: 0,
+            parent_entry_phys: host_parent,
+            child_phys: 0x1_0000,
+            child_bytes: 0x1000,
+            parent_cleared: true,
+            detach_started: true,
+            owns_child_alloc: false,
+            sparse_adopted: false,
+            sparse_adopt_pending: false,
+        };
+        assert!(
+            eng.unresolved_pt_detaches.push(host_record).is_some(),
+            "record fits"
+        );
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert!(
+            eng.retire_native_space_pdb_tree(root),
+            "CR 5077807632: host-aperture detach sharing pde3 must not block retirement"
+        );
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.pde3 == root && !e.pde3_vidmem && e.parent_entry_phys == host_parent),
+            "the host-aperture record is correctly retained for its own retry"
+        );
+        eng.clear_and_free();
+    }
+    /// Review 6522311449 (finding 2): `ensure_native_space_pdb()` maps the three global GR buffers into
+    /// the root it just allocated, and that mapper asked the lookup what the new number was. A host
+    /// registration sharing the address answered, so the map of the engine's own video directory
+    /// invalidated the host walk and reported the video one - the walk its PTEs went into - as flushed.
+    #[test]
+    fn native_space_build_maps_global_ctx_through_the_built_root() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        eng.bundle_cb_phys = 0x40_0000;
+        // The first block the downward allocator hands out - the number a host directory can already be
+        // registered under on a board whose internal window sits inside the host `DMA32` zone.
+        let built = cursor - 0x1000;
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(built), abandoned: false })
+            .expect("colliding host root");
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        let root = eng.ensure_native_space_pdb(21).unwrap().unwrap();
+        assert_eq!(root, built, "fixture: the build took the block the host root names");
+        let commands = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        let video_word = ((root >> 12) as u32) << 4;
+        assert!(
+            commands.contains(&video_word),
+            "the global-context map invalidated the video directory it had just written"
+        );
+        assert!(
+            !commands.contains(&(video_word | 2)),
+            "and never claimed the host directory that shares its number"
+        );
+        // The external entry point is unchanged: a directory somebody else registered keeps the
+        // aperture its registrant stated, even where it collides with a root this engine built.
+        mock.with(|m| m.tlb_commands.clear());
+        assert_eq!(eng.uvm_map_global_ctx_in_pde3(root), Ok(()));
+        let commands = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        assert!(
+            commands.contains(&(video_word | 2)),
+            "the stock-UVM entry point still flushes the root as its registration states it"
+        );
+        eng.clear_and_free();
+    }
+
+    /// Review 6522311449 (major): every space-map adapter decided ownership from `pdb_phys == 0`, so a
+    /// nonzero root was somebody else's by construction - including the one `reserve_native_space_pdb()`
+    /// hands back after building it out of this engine's own window. Carrying the tracked space's
+    /// identity through the adapter makes the pair, not the bare address, state the aperture.
+    #[test]
+    fn native_space_dma_map_unmap_keeps_the_engine_built_root_video() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_native_space_pdb(21).unwrap().unwrap();
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(
+            eng.owns_native_space_pdb(21, root),
+            "fixture: space 21 holds the root this engine built for it"
+        );
+        let va = 0x1_0000_0000;
+        let video_word = ((root >> 12) as u32) << 4;
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        // Preparation journals the root the walk belongs to, which is what its abort invalidates.
+        assert_eq!(eng.prepare_space_map_for_space(0, root, 21, 0x2000_0000, 0x40_0000), status::OK);
+        assert!(eng.prepared_map_pdb_vidmem, "the preparation claimed the video root it built");
+        eng.finish_space_map(0, root, false);
+        assert_eq!(
+            eng.map_space_vram_with_flags_for_space(
+                0,
+                root,
+                21,
+                va,
+                0x40_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                false,
+            ),
+            status::OK,
+            "the owning space's map of its own root completes"
+        );
+        let commands = mock.with(|m| m.tlb_commands.clone());
+        assert!(
+            commands.iter().any(|c| c.0 == video_word),
+            "the native-space map flushed the aperture its own allocation witnessed"
+        );
+        assert!(
+            !commands.iter().any(|c| c.0 == video_word | 2),
+            "and never the host directory that shares the number"
+        );
+        // A debt the same map leaves behind is booked the same way, so a replay claims this walk.
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0xbadf_1000;
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.unmap_space_checked(0, root, 21, va, 0x1000, false),
+            status::OK,
+            "fixture: the unmap cannot confirm its invalidation"
+        );
+        assert!(
+            eng.pending_unmap_invalidation_pdbs.as_slice().contains(&video_root(root)),
+            "the unconfirmed native-space unmap books the video root it flushed"
+        );
+        eng.clear_and_free();
+    }
+
+    /// The same statement read the other way: a nonzero `pdb_phys` the caller does not own stays exactly
+    /// as external as it was, so nothing is forced to video by the witness the engine happens to hold
+    /// for that address.
+    #[test]
+    fn explicit_dma_map_of_a_colliding_native_root_stays_host() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_native_space_pdb(21).unwrap().unwrap();
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(
+            !eng.owns_native_space_pdb(22, root),
+            "fixture: another space's root is not the one built for space 21"
+        );
+        assert!(!eng.owns_native_space_pdb(0, root), "fixture: an untracked caller owns nothing");
+        let va = 0x1_0000_0000;
+        let host_word = (((root >> 12) as u32) << 4) | 2;
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(
+            eng.map_space_vram_with_flags_for_space(
+                0,
+                root,
+                22,
+                va,
+                0x40_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                false,
+            ),
+            status::OK,
+            "the explicitly selected root maps through its registrant's aperture"
+        );
+        let commands = mock.with(|m| m.tlb_commands.clone());
+        assert!(
+            commands.iter().any(|c| c.0 == host_word),
+            "a host root selected under another space is never forced to video"
+        );
+        // Inspect only the commands the unmap appends: the map above already proved its own
+        // flush, and leaving its records in the book would let the map satisfy this assertion.
+        mock.with(|m| m.tlb_commands.clear());
+        assert_eq!(
+            eng.unmap_space_checked(0, root, 22, va, 0x1000, false),
+            status::OK,
+            "and its unmap follows the same statement"
+        );
+        let commands = mock.with(|m| m.tlb_commands.clone());
+        assert!(
+            commands.iter().any(|c| c.0 == host_word),
+            "the unmap invalidated the walk its caller mapped through"
+        );
+        assert!(
+            !commands.iter().any(|c| c.0 == host_word & !2),
+            "and it claimed the host aperture, never the video one sharing the number"
+        );
+        eng.clear_and_free();
+    }
+
+    /// A default-space map must restate only the invalidation debt it created itself. A pre-existing
+    /// debt at the same number belongs to whoever took it (here a colliding registered host root), so a
+    /// map that fails before taking any debt leaves it host, while the map's own new debt is stated video.
+    #[test]
+    fn default_space_map_restates_only_debt_it_created() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        let va0 = 0x1_0000_0000;
+
+        // A live PTE to remap later, so its address is known for the forced rollback-restore failure.
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+        });
+        assert_eq!(eng.map_rm_default_vram(va0, 0x40_0000, 0x1000, 0), status::OK);
+        let (_, pte_addr) = eng.walk_v2_pte4k_with_slot_checked(root, va0).unwrap().unwrap();
+
+        // A registered host directory collides with the default root's number, so the lookup answers host.
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(root).vidmem, "fixture: the lookup answers the registered host record");
+
+        // Pre-existing host-aperture debt at the colliding number, taken by an earlier operation.
+        eng.record_failed_unmap_pte(root, 0, va0, pte_addr);
+        eng.record_pending_unmap_invalidation(root);
+        assert!(!eng.failed_pte_restores.as_slice()[0].pdb_vidmem, "fixture: the PTE debt is host");
+        assert!(!eng.pending_unmap_invalidation_pdb_vidmem, "fixture: the invalidation debt is host");
+        let debt_len = eng.failed_pte_restores.len();
+
+        // Phase 1: a default-space map refused before any PTE is written takes no debt of its own, so it
+        // must not flip the pre-existing host debt merely because the number matches.
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(
+            eng.map_space_vram_with_flags(0, 0, 0x1_0020_0000, 0x40_0001, 0x1000, 0, false, true, false),
+            status::INVALID_ARGUMENT,
+            "a misaligned VRAM base is refused before any PTE is written"
+        );
+        assert_eq!(eng.failed_pte_restores.len(), debt_len, "the early-failing map created no PTE debt");
+        assert!(
+            !eng.failed_pte_restores.as_slice()[0].pdb_vidmem,
+            "the pre-existing host PTE debt is not flipped to video"
+        );
+        assert!(
+            !eng.pending_unmap_invalidation_pdb_vidmem,
+            "the pre-existing host invalidation debt is not flipped to video"
+        );
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+
+        // Phase 2: a default-space map that creates its own debt. The inner flush fails and the rollback
+        // restore of the live PTE fails, so the map books a NEW PTE restore and a NEW pending invalidation.
+        // Both are stated video; the pre-existing host PTE debt at index 0 stays host.
+        eng.pending_unmap_invalidation = false;
+        eng.pending_unmap_invalidation_pdb = 0;
+        eng.pending_unmap_invalidation_pdb_vidmem = false;
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0xbadf_1000;
+            m.fail_write_phys = Some(pte_addr);
+            // Skip the 2 dwords of the forward remap PTE write; fail the 2 dwords of the rollback restore.
+            m.skip_fail_write_hits = 2;
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.map_space_vram_with_flags(0, 0, va0, 0x41_0000, 0x1000, 0, false, true, false),
+            status::OK,
+            "a default-space map whose invalidate fails does not report success"
+        );
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+        });
+        assert_eq!(eng.failed_pte_restores.len(), debt_len + 1, "the map booked one new PTE restore");
+        assert!(
+            !eng.failed_pte_restores.as_slice()[0].pdb_vidmem,
+            "the pre-existing host PTE debt survives the new map"
+        );
+        assert!(
+            eng.failed_pte_restores.as_slice()[debt_len].pdb_vidmem,
+            "the map's own new PTE debt is stated as video"
+        );
+        assert!(eng.pending_unmap_invalidation, "the failed map books invalidation debt");
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert!(
+            eng.pending_unmap_invalidation_pdb_vidmem,
+            "the map's own new invalidation debt is stated as video"
+        );
+        eng.clear_and_free();
+    }
+
+    /// A default-space map of a colliding number reaches the MMU through `map_ptes_in_pdb()`, which
+    /// invalidates the root `map_flush_root(pde3, true)` selected - the video root - and only reports
+    /// success once that flush is confirmed. The aperture correction therefore had nothing left to
+    /// confirm: it issued a second invalidate for the very same root, and a failing repeat turned a map
+    /// whose PTEs are installed into a reported failure. One root, one confirmed flush, one invalidate.
+    #[test]
+    fn colliding_default_space_map_issues_exactly_one_invalidate() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(
+            !eng.tlb_root(root).vidmem,
+            "fixture: the lookup answers the host record, so the correction has work to do"
+        );
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_rm_default_vram(va, 0x40_0000, 0x1000, 0), status::OK);
+        let commands = mock.with(|m| m.tlb_commands.clone());
+        assert_eq!(
+            commands.len(),
+            1,
+            "a colliding default-space map invalidates its root once, not once plus a correction"
+        );
+        assert_eq!(
+            commands[0].0,
+            ((root >> 12) as u32) << 4,
+            "and that one flush claims the video aperture the map actually wrote into"
+        );
+        assert!(
+            !eng.last_map_unconfirmed && !eng.last_map_touched_ptes,
+            "a confirmed map keeps RM's release path; no correction can retroactively fail it"
+        );
+        assert!(!eng.pending_unmap_invalidation, "a confirmed flush leaves nothing owed");
+        eng.clear_and_free();
+    }
+
+    /// The failed unmap of a colliding number owes BOTH apertures of its root, because one slot names
+    /// only one of them and only the list keeps the pair. The next map writes into the video root and
+    /// confirms exactly that invalidate, so it may retire exactly that obligation: the whole book was
+    /// cleared on the strength of the map's flush, and the host debt teardown still has to replay
+    /// disappeared with it.
+    #[test]
+    fn an_intervening_map_retires_only_the_root_it_flushed() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        // The state a dual-aperture unmap failure leaves behind: one number, both apertures owed, and
+        // the slot naming the video half because that booking was the last write.
+        eng.record_pending_unmap_invalidation_root(system_root(root));
+        eng.record_pending_unmap_invalidation_root(video_root(root));
+        assert_eq!(eng.pending_unmap_invalidation_pdbs.len(), 2, "fixture: a dual-aperture debt");
+        assert!(eng.pending_unmap_invalidation_pdb_vidmem, "fixture: the slot names the video half");
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_rm_default_vram(va, 0x40_0000, 0x1000, 0), status::OK);
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.last().map(|c| c.0)),
+            Some(((root >> 12) as u32) << 4),
+            "fixture: the intervening map confirmed the video root and nothing else"
+        );
+        assert!(eng.pending_unmap_invalidation, "the host half of the pair is still owed");
+        assert_eq!(
+            eng.pending_unmap_invalidation_pdbs.len(),
+            1,
+            "only the obligation the map actually flushed retires"
+        );
+        assert!(
+            !eng.pending_unmap_invalidation_pdbs.as_slice()[0].vidmem,
+            "the surviving obligation is the host aperture of the same number"
+        );
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert!(
+            !eng.pending_unmap_invalidation_pdb_vidmem,
+            "the slot was promoted to the surviving debt instead of naming a retired one"
+        );
+        eng.clear_and_free();
+    }
+
+    /// The success path of an unmap confirms one root's `ALL_VA | ALL_PDB` invalidate, and it
+    /// used to retire the whole pending-unmap book on the strength of it: the host aperture of the
+    /// number it flushed, a debt on a directory this call never reached, and an overflow standing
+    /// for an obligation that never became a record all vanished from the books while the GPU still
+    /// owed every one of those walks an invalidate.
+    #[test]
+    fn an_unmap_flush_leaves_other_debt_and_the_overflow_booked() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let pde3 = eng.ensure_rm_default_pdb().expect("video default root");
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_vram_in_pdb(pde3, va, 0x40_0000, 0x1000, 0), status::OK);
+        // The debt this unmap does discharge, then the three it cannot: the other aperture of the
+        // number it flushes, a directory it never invalidates, and an obligation no record carries.
+        let other = 0xf1f0_0000;
+        eng.record_pending_unmap_invalidation_root(video_root(pde3));
+        eng.record_pending_unmap_invalidation_root(system_root(pde3));
+        eng.record_pending_unmap_invalidation_root(video_root(other));
+        eng.pending_unmap_invalidation_overflow = true;
+        assert_eq!(eng.pending_unmap_invalidation_pdbs.len(), 3, "fixture: three recorded roots");
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, false), status::OK);
+        let video_word = ((pde3 >> 12) as u32) << 4;
+        let commands = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        assert!(
+            !commands.is_empty() && commands.iter().all(|word| *word == video_word),
+            "fixture: the unmap confirmed an invalidate of the video root and claimed no other"
+        );
+        let booked = |root: UvmPageDirectoryRoot| {
+            eng.pending_unmap_invalidation_pdbs.as_slice().contains(&root)
+        };
+        assert!(
+            eng.pending_unmap_invalidation_overflow,
+            "an unmap of one root never retires an obligation no record carries"
+        );
+        assert!(
+            booked(system_root(pde3)),
+            "nor the host aperture of the number it flushed, which is a different walk"
+        );
+        assert!(booked(video_root(other)), "nor a directory this unmap never invalidated");
+        assert!(
+            !booked(video_root(pde3)),
+            "only the root whose invalidate it confirmed is discharged"
+        );
+        assert!(eng.pending_unmap_invalidation, "so the book stays open for teardown to replay");
+        eng.clear_and_free();
+    }
+
+    /// An overflow records that an obligation was dropped before it could be written down, so replaying
+    /// every root that did survive can never add up to an all-aperture confirmation. The replay reported
+    /// success anyway, and the teardown that trusted it retired the overflow along with a debt nobody had
+    /// flushed.
+    #[test]
+    fn an_overflow_debt_survives_a_replay_of_the_recorded_roots() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        // One recorded obligation the replay can confirm, plus an unrecorded one the overflow stands for.
+        eng.record_pending_unmap_invalidation_root(system_root(root));
+        eng.record_pending_unmap_invalidation_root(video_root(root));
+        eng.pending_unmap_invalidation_overflow = true;
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert!(
+            !eng.flush_other_pending_unmap_roots(video_root(root)),
+            "a replay of the recorded roots cannot confirm an obligation no record carries"
+        );
+        assert!(eng.pending_unmap_invalidation_overflow, "and it leaves the overflow where it was");
+
+        // The same through the teardown that trusts it: a stop that only reached the recorded roots may
+        // not retire the debt, or it reports itself clean with a walk still cached.
+        assert!(eng.invalidate_for_quiesced_teardown(video_root(root)));
+        assert!(eng.pending_unmap_invalidation_overflow, "the stop did not retire the overflow");
+        assert!(eng.pending_unmap_invalidation, "nor the debt the overflow belongs to");
+        assert_eq!(
+            eng.pending_unmap_invalidation_pdbs.len(),
+            2,
+            "and it kept both recorded obligations on the books"
+        );
+        eng.clear_and_free();
+    }
+
+    /// A teardown that confirms a whole-book invalidate must not reclaim a page table quarantined on
+    /// a root it never flushed. `retire_created_pt_links` can quarantine a failed detach without booking
+    /// pending debt for its root, so a debt on one root plus an unflushed quarantine on another used to
+    /// let `on_full_invalidation_confirmed` hand the never-invalidated table back to `free_pt_4k` while
+    /// the GPU still cached the walk. The stop now replays every parent-cleared quarantine root and
+    /// refuses the whole-book retirement until each of them is confirmed.
+    #[test]
+    fn quiesced_teardown_does_not_reclaim_an_unflushed_quarantine_root() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let r1 = eng.ensure_rm_default_pdb().expect("default root");
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_vram_in_pdb(r1, va, 0x40_0000, 0x1000, 0), status::OK);
+        let (slot, pte) = eng.walk_v2_pte4k_with_slot_checked(r1, va).unwrap().unwrap();
+        // Pending debt the teardown is allowed to retire lives on R1; R2 is only a quarantine with no
+        // pending-unmap record at all - exactly what a failed `retire_created_pt_links` leaves behind.
+        let r2 = 0xf2f0_0000;
+        eng.record_pending_unmap_invalidation_root(video_root(r1));
+        eng.unresolved_pt_detaches
+            .push(UnresolvedPtDetach {
+                pde3: r2,
+                pde3_vidmem: true,
+                pde3_index: 0,
+                child_generation: eng.pt_allocation_generation(pte, 0x1000),
+                parent_entry_phys: slot,
+                child_phys: pte,
+                child_bytes: 0x1000,
+                parent_cleared: true,
+                detach_started: true,
+                owns_child_alloc: true,
+                sparse_adopted: false,
+                sparse_adopt_pending: false,
+            })
+            .expect("quarantine fits");
+        // Let the selected R1 flush succeed and fail the very next invalidate (the R2 replay), so a
+        // whole-book confirmation would be reaching an unflushed root.
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.fail_tlb_after = Some(m.tlb_flushes + 1);
+            m.tlb_commands.clear();
+        });
+        assert!(
+            eng.invalidate_for_quiesced_teardown(video_root(r1)),
+            "the stop still reports it handled the roots it could reach"
+        );
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.pde3 == r2 && e.child_bytes == 0x1000),
+            "R2 stays quarantined until its own flush succeeds"
+        );
+        assert!(
+            !eng.free_pt_4k.as_slice().contains(&pte),
+            "and the never-invalidated table is not handed back to the allocator"
+        );
+        // The replay must claim the aperture the record states. `INVALIDATE_PDB` carries the root
+        // number in the upper bits and the aperture in bit 1 (`pdb_is_sysmem`), so a command naming
+        // `r2` reads `0xf2f000` for video and `0xf2f002` for host. Resolving a quarantine through a
+        // registration lookup instead of through the record yields the second one once the
+        // registration is gone, invalidating a walk nobody ever quarantined.
+        let numbered = (r2 >> 12) as u32;
+        let replayed = mock.with(|m| {
+            m.tlb_commands
+                .iter()
+                .filter(|command| command.0 >> 4 == numbered)
+                .map(|command| command.0)
+                .collect::<Vec<u32>>()
+        });
+        assert_eq!(
+            replayed.as_slice(),
+            &[numbered << 4],
+            "the quarantine replay programs the recorded video aperture, not an inferred host one"
+        );
+        eng.clear_and_free();
+    }
+
+    /// A whole-book `Quiesced { dest_restored: true }` sweep drops every unresolved PD
+    /// migration before its reclaim loop runs, so a quarantine that
+    /// `flush_other_quarantine_roots` skipped on the strength of an unresolved migration gets
+    /// reclaimed there with no invalidation of its own root ever having been programmed. The
+    /// replay of that quarantine is what keeps the GPU from walking a table this driver handed
+    /// back, so the migration gate must not stand in the way of flushing it.
+    #[test]
+    fn quiesced_teardown_flushes_a_quarantine_tracked_by_an_unresolved_migration() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let r1 = eng.ensure_rm_default_pdb().expect("default root");
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_vram_in_pdb(r1, va, 0x40_0000, 0x1000, 0), status::OK);
+        let (slot, pte) = eng.walk_v2_pte4k_with_slot_checked(r1, va).unwrap().unwrap();
+        // A second number, distinct from the default, that the migration below tracks as
+        // `new`. Nothing maps through it here; only the quarantine record refers to it.
+        let r2 = 0xf2f0_0000;
+        // A parent-cleared quarantine with a live child that the stop will replay on R2.
+        assert!(eng.unresolved_pt_detaches.reserve_one());
+        eng.unresolved_pt_detaches
+            .push(UnresolvedPtDetach {
+                pde3: r2,
+                pde3_vidmem: true,
+                pde3_index: 0,
+                child_generation: eng.pt_allocation_generation(pte, 0x1000),
+                parent_entry_phys: slot,
+                child_phys: pte,
+                child_bytes: 0x1000,
+                parent_cleared: true,
+                detach_started: true,
+                owns_child_alloc: true,
+                sparse_adopted: false,
+                sparse_adopt_pending: false,
+            })
+            .expect("quarantine fits");
+        // A PD migration whose `new` names the same root: pre-fix,
+        // `flush_other_quarantine_roots` skips the quarantine on the strength of
+        // `pdb_has_unresolved_migration(r2)`, the sweep then drops the migration, and the
+        // reclaim retires the never-invalidated R2 table.
+        assert!(eng.unresolved_pd_migrations.reserve_one());
+        eng.record_unresolved_pd_migration(UnresolvedPdMigration {
+            va_space: 1,
+            old: video_root(r1),
+            new: video_root(r2),
+            copy_pde3_src: None,
+            recovery_pde3: r1,
+            restore_new_pde3: None,
+            abandoned: false,
+        });
+        // Let the R1 flush this stop picked succeed and fail the very next one (the R2 replay),
+        // so a whole-book confirmation would be reaching an unflushed root.
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.fail_tlb_after = Some(m.tlb_flushes + 1);
+            m.tlb_commands.clear();
+        });
+        assert!(
+            eng.invalidate_for_quiesced_teardown(video_root(r1)),
+            "the stop still reports it handled the roots it could reach"
+        );
+        assert!(
+            eng.unresolved_pd_migrations
+                .as_slice()
+                .iter()
+                .any(|m| m.old == video_root(r1) && m.new == video_root(r2)),
+            "the migration stays unresolved once its quarantine replay failed"
+        );
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.pde3 == r2 && e.child_bytes == 0x1000),
+            "R2 stays quarantined until its own flush succeeds"
+        );
+        assert!(
+            !eng.free_pt_4k.as_slice().contains(&pte),
+            "and the never-invalidated table is not handed back to the allocator"
+        );
+        eng.clear_and_free();
+    }
+
+    /// Two VA spaces can register the same directory number with different apertures. The phys-only
+    /// `tlb_root` then answers with whichever registration was recorded first, so a root its owner stated
+    /// as video would flush as the other owner's host walk. Where the caller holds the root itself,
+    /// `tlb_root_stated` must resolve from that statement instead of the first match.
+    #[test]
+    fn tlb_root_stated_resolves_the_registrants_aperture() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let shared = 0xf3f0_0000;
+        // Register the host aperture of the number first, so a first-`phys` lookup reports host.
+        assert!(eng.external_pd_roots.reserve_one(), "room for two registrations");
+        assert!(eng.external_pd_roots.reserve_one(), "room for the second");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(shared), abandoned: false })
+            .expect("host registration");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 2, root: video_root(shared), abandoned: false })
+            .expect("video registration");
+        assert!(
+            !eng.tlb_root(shared).vidmem,
+            "fixture: the phys-only lookup is decided by whichever registration came first"
+        );
+        assert!(
+            eng.tlb_root_stated(video_root(shared)).vidmem,
+            "a caller that states video must resolve to the video walk"
+        );
+        assert!(
+            !eng.tlb_root_stated(system_root(shared)).vidmem,
+            "and a caller that states host resolves to the host walk, same number"
+        );
+        eng.clear_and_free();
+    }
+
+    /// A detach quarantine names the root its rollback invalidated, and the retry has to honour it.
+    /// Asking `flush_tlb_checked` for the aperture re-derives it from the number, so a host directory
+    /// UVM registered at the engine's own video root answered for the video tables: `0x100cb8` went
+    /// out with bit 1 set, the reclaim was confirmed by a walk this detach was never part of, and the
+    /// whole pending-unmap book was retired with it - including an overflow that no invalidate of
+    /// either aperture could have covered.
+    #[test]
+    fn retry_unresolved_pt_detaches_invalidates_the_recorded_root() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        let video_word = ((root >> 12) as u32) << 4;
+        let host_word = video_word | 2;
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(
+            !eng.tlb_root(root).vidmem,
+            "fixture: the number cannot tell the registered host directory from the engine's own"
+        );
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_vram_in_pdb(root, va, 0x40_0000, 0x1000, 0), status::OK);
+        let (slot, pte) = eng.walk_v2_pte4k_with_slot_checked(root, va).unwrap().unwrap();
+        // A debt owed on directories no detach in this retry can reach, plus one that never became a
+        // record at all. Both outrank a single-root confirmation and must survive it.
+        let other = 0xf1f0_0000;
+        eng.record_pending_unmap_invalidation_root(video_root(other));
+        eng.pending_unmap_invalidation_overflow = true;
+        let detach = UnresolvedPtDetach {
+            pde3: root,
+            pde3_vidmem: true,
+            pde3_index: 0,
+            child_generation: 0,
+            parent_entry_phys: slot,
+            child_phys: pte,
+            child_bytes: 0x1000,
+            parent_cleared: true,
+            detach_started: true,
+            owns_child_alloc: false,
+            sparse_adopted: false,
+            sparse_adopt_pending: false,
+        };
+        // The number alone decides nothing: the retry has to answer with the aperture this record
+        // carries, not with the one a lookup on `root` now reports.
+        assert!(eng.unresolved_pt_detaches.push(detach).is_some(), "record fits");
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(root);
+        let commands = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        assert!(
+            commands.contains(&video_word),
+            "the retry of a detach booked on the video root must claim the video aperture"
+        );
+        assert!(
+            !commands.contains(&host_word),
+            "and a video detach must not be settled by the colliding host walk's invalidate"
+        );
+        assert!(
+            eng.free_pt_4k.as_slice().contains(&pte),
+            "the video table is reclaimed only once its own root was invalidated"
+        );
+        assert!(eng.pending_unmap_invalidation_overflow, "the retry does not retire an overflow");
+        assert!(
+            eng.has_pending_unmap_invalidation_for(other),
+            "and it keeps the debt on a directory it never flushed"
+        );
+        assert!(eng.pending_unmap_invalidation, "so the book stays open for teardown to replay");
+        eng.clear_and_free();
+    }
+
+    /// A rollback that confirmed its own invalidate used to hand over the whole pending-unmap book,
+    /// so a failed video map whose rollback invalidated cleanly retired a host obligation on the same
+    /// number, a debt on a directory it never flushed, and an overflow no invalidate of either
+    /// aperture could have covered.
+    #[test]
+    fn rollback_of_a_failed_video_map_keeps_the_other_aperture_booked() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 77;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).expect("video page directory");
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_vram_in_pdb(pde3, va, 0x40_0000, 0x1000, 0), status::OK);
+        let (_, pte_addr) = eng.walk_v2_pte4k_with_slot_checked(pde3, va).unwrap().unwrap();
+        let root = eng.tlb_root_recorded(pde3, true);
+        assert!(root.vidmem, "fixture: pascal encodes the aperture the map claimed");
+        // A host registration makes the collision real: the number alone now answers "host", which
+        // is exactly the statement this video rollback must not be allowed to answer for.
+        assert!(
+            eng.external_pd_roots
+                .push(ExternalPdRoot { va_space: 1, root: system_root(pde3), abandoned: false })
+                .is_some(),
+            "colliding host registration"
+        );
+        // The debt this rollback does discharge, then the debts it cannot possibly discharge: the
+        // other aperture of one number, another directory, and an obligation that never became a
+        // record at all.
+        let other = 0xf1f0_0000;
+        eng.record_pending_unmap_invalidation_root(video_root(pde3));
+        eng.record_pending_unmap_invalidation_root(system_root(pde3));
+        eng.record_pending_unmap_invalidation_root(video_root(other));
+        eng.pending_unmap_invalidation_overflow = true;
+        assert_eq!(eng.pending_unmap_invalidation_pdbs.len(), 3, "fixture: three recorded roots");
+        let mut journal = AutoKernelVec::<JournaledPte>::new();
+        assert!(journal
+            .0
+            .push(JournaledPte {
+                va,
+                pte_addr,
+                prev: 0xdead_beef,
+                created_leaf_idx: NO_CREATED_LINK,
+            })
+            .is_some());
+        assert!(eng.failed_pte_restores.reserve_one(), "room for the failed restore");
+        mock.with(|m| m.fail_write_phys = Some(pte_addr));
+        assert!(
+            eng.rollback_old_ptes(root, &mut journal.0, false),
+            "the refused PTE restore is reported to the caller"
+        );
+        mock.with(|m| m.fail_write_phys = None);
+        let booked = |root: UvmPageDirectoryRoot| {
+            eng.pending_unmap_invalidation_pdbs.as_slice().contains(&root)
+        };
+        assert!(!booked(video_root(pde3)), "the rollback did discharge the root it invalidated");
+        assert!(
+            booked(system_root(pde3)),
+            "the host aperture of one number survives a confirmed invalidate of its video aperture"
+        );
+        assert!(booked(video_root(other)), "and so does a directory this rollback never flushed");
+        assert!(eng.pending_unmap_invalidation_overflow, "a rollback of one root never retires an overflow");
+        assert!(
+            eng.pending_unmap_invalidation_pdb == other && eng.pending_unmap_invalidation_pdb_vidmem,
+            "and the single slot keeps the debt it named instead of being zeroed"
+        );
+        assert_eq!(eng.failed_pte_restores.len(), 1, "the map rollback stays booked");
+        assert!(
+            eng.failed_pte_restores.as_slice()[0].state == PteRecoveryState::MapRollback,
+            "as a record that no invalidation of this root can retire"
+        );
+        assert!(eng.pending_unmap_invalidation, "so the book stays open for teardown to replay");
+        eng.clear_and_free();
+    }
+
+    /// Blocking #1 (round 6): the shared unmap helper derived the root it flushes from the address
+    /// alone, so the engine's own default space - the one number whose owner is old enough to know
+    /// better - invalidated and booked its failure debt against whatever a registration said. A host
+    /// directory UVM registered at the default root then settled a debt for the video walk with a flush
+    /// that never reached it, and the debt a failed video flush leaves behind claimed the host aperture.
+    #[test]
+    fn a_default_space_unmap_keeps_the_root_its_caller_selected() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        let video_word = ((root >> 12) as u32) << 4;
+        let host_word = video_word | 2;
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(
+            !eng.tlb_root(root).vidmem,
+            "fixture: a lookup answers the registered host root, not the engine's own"
+        );
+        assert!(
+            eng.tlb_root_recorded(root, true).vidmem,
+            "fixture: the default root is video for the caller that ensured it"
+        );
+        let va = 0x1_0000_0000;
+        assert_eq!(
+            eng.map_rm_default_vram(va, 0x40_0000, 0x2000, 0),
+            status::OK,
+            "fixture: the leaf table stays populated behind the page this test unmaps"
+        );
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(eng.unmap_rm_default_vram_checked(va, 0x1000, false), status::OK);
+        let commands = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        assert!(
+            !commands.is_empty() && commands.iter().all(|word| *word == video_word),
+            "the unmap of the default space invalidates the root its caller selected, not the collision"
+        );
+        assert!(!eng.pending_unmap_invalidation, "a confirmed flush of that root settles its own debt");
+
+        // The same unmap with an invalidation it cannot confirm has to book its debt on that video root:
+        // a host acknowledgement for the same number settles nothing this call still owes, and the replay
+        // during teardown claims the aperture the record carries.
+        assert_eq!(eng.map_rm_default_vram(va, 0x1000, 0x1000, 0), status::OK, "fixture: one live page");
+        mock.with(|m| {
+            m.fail_tlb_pdb_low = Some(video_word);
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.unmap_rm_default_vram_checked(va, 0x1000, false),
+            status::OK,
+            "a default-space unmap whose video invalidate fails does not report success"
+        );
+        assert!(eng.pending_unmap_invalidation, "the failed unmap books teardown debt");
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert!(
+            eng.pending_unmap_invalidation_pdb_vidmem,
+            "and it books it on the video root it invalidated, not on the colliding host walk"
+        );
+        let retried = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        assert!(
+            !retried.contains(&host_word),
+            "no invalidate of the host walk was issued here, so none can have settled this debt"
+        );
+        mock.with(|m| m.fail_tlb_pdb_low = None);
+        eng.clear_and_free();
+    }
+
+    /// Blocking #2 (round 6): the cleanup a successful unmap runs on the recovery book matched records
+    /// by number, so unmapping one aperture of a colliding number dropped the `UnmapClear`,
+    /// `MapRollback` and `AwaitingInvalidation` records the other aperture still owed - including
+    /// records naming a table whose entries this call never touched.
+    #[test]
+    fn an_unmap_keeps_the_pte_records_of_the_colliding_aperture() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let (pde3, _pde0) = eng.uvm_create_vas().expect("page directory");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(pde3), abandoned: false })
+            .expect("recorded host root");
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_vram_in_pdb(pde3, va, 0x40_0000, 0x2000, 0), status::OK, "fixture: live pages");
+        assert!(
+            !eng.tlb_root(pde3).vidmem,
+            "fixture: the unmap below runs against the host walk of this number"
+        );
+        let video_record = FailedPteRestore {
+            pdb: pde3,
+            pdb_vidmem: true,
+            pde0: 0,
+            va,
+            pte_addr: 0,
+            state: PteRecoveryState::UnmapClear,
+            seq: 0,
+        };
+        assert!(eng.failed_pte_restores.reserve_one(), "room for the fixture records");
+        for state in [PteRecoveryState::MapRollback, PteRecoveryState::AwaitingInvalidation] {
+            assert!(
+                eng.failed_pte_restores.push(FailedPteRestore { state, ..video_record }).is_some(),
+                "video record fits"
+            );
+        }
+        assert!(eng.failed_pte_restores.push(video_record).is_some(), "video record fits");
+        assert_eq!(eng.failed_pte_restores.len(), 3, "fixture: three video records name this VA");
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, false), status::OK);
+        assert_eq!(
+            eng.failed_pte_restores.len(),
+            3,
+            "an unmap of the host walk of one number retires no recovery record of its video walk"
+        );
+        assert!(
+            eng.failed_pte_restores.as_slice().iter().all(|record| record.pdb_vidmem),
+            "and none of them is restated onto the aperture this unmap flushed"
+        );
+        eng.clear_and_free();
+    }
+
+    /// The same statement read the other way round, which is the direction the default space takes: a
+    /// video unmap runs against the root its caller selected, so records a colliding host registration
+    /// took for that number and that VA belong to a walk this call never invalidated.
+    #[test]
+    fn a_default_space_unmap_keeps_the_colliding_host_pte_records() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_rm_default_vram(va, 0x40_0000, 0x2000, 0), status::OK, "fixture: live pages");
+        let host_record = FailedPteRestore {
+            pdb: root,
+            pdb_vidmem: false,
+            pde0: 0,
+            va,
+            pte_addr: 0,
+            state: PteRecoveryState::UnmapClear,
+            seq: 0,
+        };
+        assert!(eng.failed_pte_restores.reserve_one(), "room for the fixture records");
+        for state in [PteRecoveryState::MapRollback, PteRecoveryState::AwaitingInvalidation] {
+            assert!(
+                eng.failed_pte_restores.push(FailedPteRestore { state, ..host_record }).is_some(),
+                "host record fits"
+            );
+        }
+        assert!(eng.failed_pte_restores.push(host_record).is_some(), "host record fits");
+        assert_eq!(eng.failed_pte_restores.len(), 3, "fixture: three host records name this VA");
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(eng.unmap_rm_default_vram_checked(va, 0x1000, false), status::OK);
+        assert_eq!(
+            eng.failed_pte_restores.len(),
+            3,
+            "an unmap of the video root retires no record of the colliding host walk"
+        );
+        assert!(
+            eng.failed_pte_restores.as_slice().iter().all(|record| !record.pdb_vidmem),
+            "and none of them is restated onto the aperture this unmap flushed"
+        );
+        eng.clear_and_free();
+    }
+
+    /// Blocking #3 (round 6): the overflow latch made the teardown replay refuse to touch the book at
+    /// all, so a list that had once overflowed left every root still recorded on it uninvalidated while
+    /// it waited for the full sweep that refusal guaranteed would never come. The latch belongs on the
+    /// verdict, not on the invalidations the recorded roots are owed regardless of it.
+    #[test]
+    fn an_overflow_still_replays_every_recorded_pending_unmap_root() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        let sibling = 0xf1f0_0000;
+        let slot_only = 0xf1e0_0000;
+        eng.record_pending_unmap_invalidation_root(video_root(root));
+        eng.record_pending_unmap_invalidation_root(system_root(sibling));
+        // The single slot names a debt the list never got, which is exactly what an overflow stands for.
+        eng.pending_unmap_invalidation_pdb = slot_only;
+        eng.pending_unmap_invalidation_pdb_vidmem = true;
+        eng.pending_unmap_invalidation_overflow = true;
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert!(
+            !eng.flush_other_pending_unmap_roots(video_root(root)),
+            "a replay of the recorded roots still cannot confirm an obligation no record carries"
+        );
+        let commands = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        let sibling_word = (((sibling >> 12) as u32) << 4) | 2;
+        let slot_word = ((slot_only >> 12) as u32) << 4;
+        assert!(commands.contains(&sibling_word), "the other root on the list was replayed anyway");
+        assert!(commands.contains(&slot_word), "and so was the debt only the slot can name");
+        assert!(eng.pending_unmap_invalidation_overflow, "the overflow stays latched");
+        assert!(eng.pending_unmap_invalidation, "and the book stays open for a sweep that can close it");
+        assert!(eng.has_pending_unmap_invalidation_for(sibling), "the sibling obligation is still booked");
+        eng.clear_and_free();
+    }
+
+    /// Major (CodeRabbit): the retirement a confirmed invalidation performs is scoped to the roots it
+    /// flushed, but it reclaimed every quarantine record on the book. A completion for the host walk of
+    /// a number the engine also built as video gave that video table back to the free pool while its
+    /// entries were still cached under a root this confirmation says nothing about, and dropped the
+    /// record that was the only witness left for it.
+    #[test]
+    fn a_root_scoped_invalidation_leaves_a_colliding_root_quarantine_alone() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_vram_in_pdb(root, va, 0x40_0000, 0x2000, 0), status::OK, "fixture: live pages");
+        let (slot, video_child) = eng.walk_v2_pte4k_with_slot_checked(root, va).unwrap().unwrap();
+        let host_child = 0x0001_0000;
+        let video_detach = UnresolvedPtDetach {
+            pde3: root,
+            pde3_vidmem: true,
+            pde3_index: 0,
+            child_generation: 0,
+            parent_entry_phys: slot,
+            child_phys: video_child,
+            child_bytes: 0x1000,
+            parent_cleared: true,
+            detach_started: true,
+            owns_child_alloc: false,
+            sparse_adopted: false,
+            sparse_adopt_pending: false,
+        };
+        let host_detach = UnresolvedPtDetach {
+            pde3_vidmem: false,
+            parent_entry_phys: slot + 16,
+            child_phys: host_child,
+            sparse_adopt_pending: true,
+            ..video_detach
+        };
+        for record in [video_detach, host_detach] {
+            assert!(eng.unresolved_pt_detaches.push(record).is_some(), "record fits");
+        }
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        // One retry pass, against the video aperture of the number alone: nothing here flushed the
+        // host walk that shares it.
+        let (_full, _promoted) = eng.retry_unresolved_pt_detaches_for_pdb_impl(
+            root,
+            true,
+            false,
+            PdRetirement::AbandonedOnly,
+        );
+        let commands = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        assert!(
+            commands.contains(&(((root >> 12) as u32) << 4)),
+            "fixture: the retry confirmed an invalidate of the video root"
+        );
+        assert!(
+            !commands.contains(&((((root >> 12) as u32) << 4) | 2)),
+            "fixture: and no host invalidate of that number was issued"
+        );
+        assert!(
+            eng.free_pt_4k.as_slice().contains(&video_child),
+            "fixture: the quarantine its own flush did reach is reclaimed"
+        );
+        let survivors: Vec<UnresolvedPtDetach> = eng
+            .unresolved_pt_detaches
+            .as_slice()
+            .iter()
+            .filter(|record| !record.pde3_vidmem)
+            .copied()
+            .collect();
+        assert_eq!(
+            survivors.len(),
+            1,
+            "a confirmation of the video root leaves the host quarantine of the same number tracked"
+        );
+        assert!(
+            !eng.free_pt_4k.as_slice().contains(&host_child),
+            "and never returns a table only the unflushed walk still has cached"
+        );
+        assert!(
+            !survivors[0].sparse_adopted && survivors[0].sparse_adopt_pending,
+            "the sparse adoption a full sweep promotes is root-scoped work too"
+        );
+        eng.clear_and_free();
+    }
+
+    /// CodeRabbit (review 6520527636, :5197): the retirement a confirmed invalidation performs matched
+    /// the normalized record against the root its caller had stated. Only Maxwell/Pascal encode an
+    /// aperture, so on Volta/GSP a record always reads back `vidmem = false`, while
+    /// `uvm_set_page_directory` names the migration destination with the aperture UVM stated for it:
+    /// the same number, never equal, and the same-address fallback then refused a confirmation that had
+    /// flushed the only walk those entries could still be cached under. The quarantine stayed tracked
+    /// and its sparse adoption unpromoted for the life of the engine, where the unscoped retirement this
+    /// commit replaced used to reclaim it.
+    #[test]
+    fn a_volta_commit_reaches_the_records_of_the_root_it_flushed() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let old = eng.alloc_vram(0x1000, 0x1000).expect("old page directory");
+        let new = eng.alloc_vram(0x1000, 0x1000).expect("new page directory");
+        let inst = eng.alloc_vram(0x1000, 0x1000).expect("instance block");
+        eng.pramin_write64(inst + 0x200, old | 0xc00);
+        eng.pramin_write64(inst + 0x2a0, old | 0xc00);
+        let va = 0x1_0000_0000;
+        assert_eq!(
+            eng.map_vram_in_pdb(new, va, 0x40_0000, 0x2000, 0),
+            status::OK,
+            "fixture: a live table under the destination root"
+        );
+        let (slot, child) = eng.walk_v2_pte4k_with_slot_checked(new, va).unwrap().unwrap();
+        // Booked the way the unmap path books it: on the root the flush claims, which on this
+        // architecture carries no aperture at all however the caller states one.
+        let booked = eng.tlb_root_recorded(new, true);
+        assert!(!booked.vidmem, "fixture: Volta drops the aperture a record was stated with");
+        assert!(eng.unresolved_pt_detaches.reserve_one(), "room for the record");
+        eng.record_unresolved_pt_detach_with_sparse_root(
+            booked,
+            0,
+            slot,
+            child,
+            0x1000,
+            false,
+            true,
+            false,
+            false,
+            true,
+        );
+        mock.with(|m| {
+            m.tlb_commands.clear();
+        });
+        assert_eq!(
+            eng.uvm_set_page_directory(1, video_root(old), video_root(new), None, 0, &[inst]),
+            status::OK,
+            "fixture: the commit reached every root it named"
+        );
+        let commands = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        assert!(
+            commands.contains(&((new >> 8) as u32)),
+            "fixture: the commit invalidated the destination root this record names"
+        );
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1, "and left the quarantine on the book");
+        let record = eng.unresolved_pt_detaches.as_slice()[0];
+        assert_eq!(record.pde3, new, "on the root the commit named");
+        assert!(
+            record.sparse_adopted && !record.sparse_adopt_pending,
+            "a confirmation of the only walk of a root reaches the record booked on it"
+        );
+        eng.clear_and_free();
+    }
+
+    /// The quiesced stop retires every `AwaitingInvalidation` restore in the book, so it has to
+    /// replay each root that book names first. Confirming one directory and clearing another's
+    /// restore reported a clean teardown while the GPU still held the stale translation.
+    #[test]
+    fn quiesced_stop_replays_restore_roots_before_retiring_them() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).expect("video page directory");
+        let other = 0xf1ff_e000;
+        let video_word = ((pde3 >> 12) as u32) << 4;
+        let host_word = (((other >> 12) as u32) << 4) | 2;
+        // The stop takes its root from the first eligible restore, so the video record goes first
+        // and the host obligation below is one the flushed root cannot speak for.
+        assert!(eng.failed_pte_restores.reserve_total(2), "room for both restores");
+        for (pdb, vidmem) in [(pde3, true), (other, false)] {
+            assert!(
+                eng.failed_pte_restores
+                    .push(FailedPteRestore {
+                        pdb,
+                        pdb_vidmem: vidmem,
+                        pde0: 0,
+                        va: 0x1_0000_0000,
+                        pte_addr: 0,
+                        state: PteRecoveryState::AwaitingInvalidation,
+                        seq: 0,
+                    })
+                    .is_some()
+            );
+        }
+        assert!(eng.unresolved_pd_migrations.is_empty(), "fixture: no migration to replay");
+        assert!(eng.external_pd_roots.is_empty(), "fixture: no registration to replay");
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert!(eng.invalidate_for_quiesced_teardown(video_root(pde3)));
+        let words = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        assert!(words.contains(&video_word), "fixture: the stop invalidated its own root");
+        assert!(
+            words.contains(&host_word),
+            "and it has to replay the root the other restore names before retiring it"
+        );
+        assert!(eng.failed_pte_restores.is_empty(), "only a replayed restore may be retired");
+        assert!(!eng.pending_unmap_invalidation);
+        eng.clear_and_free();
+    }
+
+    /// A PD migration commit invalidated the two roots of the migration, not the engine's whole
+    /// invalidation book, so anything else on it has to outlive the commit.
+    #[test]
+    fn pd_migration_commit_confirms_only_the_roots_it_invalidated() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let old = eng.alloc_vram(0x1000, 0x1000).expect("old page directory");
+        let new = eng.alloc_vram(0x1000, 0x1000).expect("new page directory");
+        let other = 0xf1f0_0000;
+        eng.record_pending_unmap_invalidation_root(video_root(other));
+        assert!(eng.failed_pte_restores.reserve_one(), "room for the restore");
+        assert!(
+            eng.failed_pte_restores
+                .push(FailedPteRestore {
+                    pdb: other,
+                    pdb_vidmem: true,
+                    pde0: 0,
+                    va: 0x1_0000_0000,
+                    pte_addr: 0,
+                    state: PteRecoveryState::AwaitingInvalidation,
+                    seq: 0,
+                })
+                .is_some()
+        );
+        eng.pending_unmap_invalidation_overflow = true;
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(
+            eng.uvm_set_page_directory(1, video_root(old), video_root(new), None, old, &[]),
+            status::OK
+        );
+        let words = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        assert!(
+            words.contains(&(((old >> 12) as u32) << 4))
+                && words.contains(&(((new >> 12) as u32) << 4)),
+            "fixture: the commit invalidated both roots of the migration"
+        );
+        assert!(
+            !words.contains(&(((other >> 12) as u32) << 4)),
+            "and it never invalidated the directory this test left on the book"
+        );
+        assert!(eng.pending_unmap_invalidation_overflow, "a commit never retires an overflow");
+        assert!(
+            eng.pending_unmap_invalidation_pdbs.as_slice().contains(&video_root(other)),
+            "and keeps a directory it never flushed"
+        );
+        assert_eq!(eng.failed_pte_restores.len(), 1, "an unreached restore is not retired");
+        assert!(eng.pending_unmap_invalidation, "so the book stays open for teardown to replay");
+        eng.clear_and_free();
+    }
+
+    /// `video_object_alloc` reads the channel's root back out of its instance block, which states the
+    /// aperture in bit 1. Normalizing that number through a registration lookup instead handed the
+    /// cleanup of the channel's video page tables to a host invalidate, so the video walk stayed
+    /// cached behind tables the driver was unwinding.
+    #[test]
+    fn channel_wfi_cleanup_keeps_the_aperture_the_instance_block_states() {
+        use nv_rs_core::mmu::ramin::Aperture;
+        use nv_rs_core::rmapi::channel::Instance;
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        // Runlist 0 disabled and preempted at once: this test is about the page-table cleanup the
+        // channel stop runs, not about preemption.
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).expect("channel page directory");
+        let instance = Instance { address: 0x7_7918_000, aperture: Aperture::Video };
+        // The instance block says video: `inst_pdb_value()` states the aperture in bit 1, and the
+        // branch under test is the `(pdb_lo & 0x3) == 0` one.
+        mock.with(|m| m.write64(instance.address + 0x200, inst_pdb_value(video_root(pde3))));
+        assert!(
+            eng.external_pd_roots
+                .push(ExternalPdRoot { va_space: 1, root: system_root(pde3), abandoned: false })
+                .is_some(),
+            "colliding host registration"
+        );
+        assert!(!eng.tlb_root(pde3).vidmem, "fixture: a lookup reports the registered host root");
+        let video_word = ((pde3 >> 12) as u32) << 4;
+        let host_word = video_word | 2;
+        // Make the channel's own video invalidate unconfirmable, which is the case that runs the
+        // page-table cleanup whose aperture this finding is about.
+        eng.record_pending_unmap_invalidation_root(system_root(pde3));
+        eng.pending_unmap_invalidation_overflow = true;
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+            m.fail_tlb_pdb_low = Some(video_word);
+        });
+        assert_eq!(eng.video_object_alloc(0x100, 0, 0, instance, 0xa06c), status::OK);
+        let words = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        mock.with(|m| m.fail_tlb_pdb_low = None);
+        assert!(
+            words.contains(&video_word),
+            "the channel's directory is invalidated in the aperture its instance block states"
+        );
+        assert!(
+            !words.contains(&host_word),
+            "and a colliding host registration cannot redirect that cleanup to the host walk"
+        );
+        assert!(!eng.unresolved_pt_detaches.is_empty(), "fixture: the cleanup quarantined tables");
+        assert!(
+            eng.unresolved_pt_detaches
+                .iter()
+                .all(|entry| entry.pde3 == pde3 && entry.pde3_vidmem),
+            "and it books their retry on the video root the channel actually runs"
+        );
+        assert!(
+            eng.pending_unmap_invalidation_pdbs.as_slice().contains(&system_root(pde3))
+                && eng.pending_unmap_invalidation_overflow,
+            "an unconfirmed cleanup retires no debt at all"
+        );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn preflight_reclaim_does_not_stale_the_default_space_ownership_marker() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+        });
+        let va0 = 0x1_0000_0000;
+        let va2 = 0x1_0200_0000;
+        assert_eq!(eng.map_rm_default_vram(va0, 0x40_0000, 0x1000, 0), status::OK);
+        assert_eq!(eng.map_rm_default_vram(va2, 0x42_0000, 0x1000, 0), status::OK);
+        let (_, pte_addr) = eng.walk_v2_pte4k_with_slot_checked(root, va0).unwrap().unwrap();
+        let (slot2, leaf2) = eng.walk_v2_pte4k_with_slot_checked(root, va2).unwrap().unwrap();
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(root).vidmem, "fixture: the lookup answers the registered host record");
+
+        // An older host-aperture debt the preflight reclaim below must not consume, and a
+        // recovery record inside a quarantined leaf table whose parent slot is already
+        // detached, so the map's preflight retry reclaims that leaf mid-map and removes it.
+        eng.record_failed_unmap_pte(root, 0, 0x1_0040_0000, pte_addr + 0x800);
+        eng.record_failed_unmap_pte(root, 0, va2 + 0x10, leaf2 + 16);
+        eng.record_unresolved_pt_detach(root, 0, slot2, leaf2, 0x1000, true, true, true);
+        eng.pt_quiescence_unconfirmed = true;
+        assert_eq!(eng.failed_pte_restores.len(), 2, "fixture: two host debts on file");
+
+        // The map's own post-write invalidate then fails - exactly one more flush is allowed, so
+        // the preflight reclaim above still confirms - and the rollback restore of the live PTE
+        // fails with it, booking the map's own debt after the vector already shrank.
+        mock.with(|m| {
+            m.fail_write_phys = Some(pte_addr);
+            m.skip_fail_write_hits = 2;
+            m.fail_tlb_after = Some(m.tlb_flushes + 1);
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.map_space_vram_with_flags(0, 0, va0, 0x41_0000, 0x1000, 0, false, true, false),
+            status::OK
+        );
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+            m.fail_tlb_after = None;
+        });
+
+        assert_eq!(eng.unresolved_pt_detaches.len(), 0, "preflight reclaimed the quarantined leaf");
+        assert_eq!(eng.failed_pte_restores.len(), 2, "the victim was reclaimed and one new debt booked");
+        assert!(
+            eng.failed_pte_restores.as_slice().iter().all(|r| r.pte_addr != leaf2 + 16),
+            "the mid-map reclaim removed the victim record"
+        );
+        assert!(
+            !eng.failed_pte_restores.as_slice()[0].pdb_vidmem,
+            "the older host debt is not restated"
+        );
+        assert!(
+            eng.failed_pte_restores.as_slice()[1].pdb_vidmem,
+            "the map's own debt is restated to video despite the mid-map shrink"
+        );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn repeated_default_space_map_failure_keeps_pending_slot_video() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+        });
+        let va0 = 0x1_0000_0000;
+        assert_eq!(eng.map_rm_default_vram(va0, 0x40_0000, 0x1000, 0), status::OK);
+        let (_, pte_addr) = eng.walk_v2_pte4k_with_slot_checked(root, va0).unwrap().unwrap();
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(root).vidmem, "fixture: the lookup answers the registered host record");
+
+        // First failed default-space map: the slot was empty before it, so the host booking
+        // its rollback made is restated to the video the map itself stated.
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0xbadf_1000;
+            m.fail_write_phys = Some(pte_addr);
+            m.skip_fail_write_hits = 2;
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.map_space_vram_with_flags(0, 0, va0, 0x41_0000, 0x1000, 0, false, true, false),
+            status::OK
+        );
+        assert!(eng.pending_unmap_invalidation);
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert!(eng.pending_unmap_invalidation_pdb_vidmem, "the first failure states its video debt");
+        let debt_len = eng.failed_pte_restores.len();
+
+        // A second failed map at the same root overwrites the same slot with the lookup's
+        // host answer. The slot was WRITTEN during this map, so the video statement must
+        // come back even though the root number never changed.
+        mock.with(|m| {
+            m.fail_write_phys = Some(pte_addr);
+            m.skip_fail_write_hits = 2;
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.map_space_vram_with_flags(0, 0, va0, 0x41_0000, 0x1000, 0, false, true, false),
+            status::OK
+        );
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+        });
+        assert!(eng.pending_unmap_invalidation);
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert!(
+            eng.pending_unmap_invalidation_pdb_vidmem,
+            "a repeated failure keeps the video debt instead of the overwritten host answer"
+        );
+        assert_eq!(eng.failed_pte_restores.len(), debt_len + 1);
+        assert!(eng.failed_pte_restores.as_slice().iter().all(|r| r.pdb_vidmem));
+        eng.clear_and_free();
     }
 
     #[test]
@@ -32169,14 +36512,17 @@ mod tests {
         // Zero both leaves directly so both are empty and ready to detach.
         assert_eq!(eng.pramin_write64_checked(pte4k_a, 0), Ok(()));
         assert_eq!(eng.pramin_write64_checked(pte4k_b, 0), Ok(()));
+        let pdb_vidmem = eng.tlb_root(pdb_a).vidmem;
         assert!(eng
             .failed_pte_restores
             .push(FailedPteRestore {
                 pdb: pdb_a,
+                pdb_vidmem,
                 pde0: 0,
                 va,
                 pte_addr: pte4k_a,
                 state: PteRecoveryState::MapRollback,
+                seq: 0,
             })
             .is_some());
         eng.record_unresolved_pt_detach(pdb_a, 0, pde0_slot_a, pte4k_a, 0x1000, false, true, false);
@@ -32189,7 +36535,9 @@ mod tests {
             m.fail_tlb_flush = false;
             m.fail_tlb_remaining = 1;
         });
-        eng.retry_unresolved_pt_detaches_for_pdb_impl(pdb_a, true, PdRetirement::AbandonedOnly);
+        eng.retry_unresolved_pt_detaches_for_pdb_impl(
+            pdb_a, false, true, PdRetirement::AbandonedOnly,
+        );
         assert_eq!(eng.failed_pte_restores.len(), 1);
         assert_eq!(eng.unresolved_pt_detaches.len(), 3);
         assert!(eng
@@ -32567,7 +36915,8 @@ mod tests {
             m.skip_fail_write_hits = 0;
         });
         assert!(eng3.failed_pte_restores.reserve_one());
-        eng3.rollback_old_ptes(pdb3, &mut old_ptes.0, false);
+        let pdb3_root = eng3.tlb_root(pdb3);
+        eng3.rollback_old_ptes(pdb3_root, &mut old_ptes.0, false);
         mock.with(|m| m.fail_write_phys = None);
         assert!(
             eng3.last_map_unconfirmed,
@@ -32650,7 +36999,7 @@ mod tests {
         eng.vram_cursor = cursor;
         let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
 
-        assert_eq!(eng.begin_prepared_v2_tables(pdb, va, 0x2000), status::OK);
+        assert_eq!(eng.begin_prepared_v2_tables(pdb, va, 0x2000, false), status::OK);
         assert!(!eng.prepared_map_links.is_empty());
         assert_eq!(
             eng.map_vram_in_pdb_full(pdb, va, 0x10_0000, 0x1000, 0, false, false, true),
@@ -32707,7 +37056,7 @@ mod tests {
         eng2.vram_floor = floor;
         eng2.vram_cursor = cursor;
         let pdb2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
-        assert_eq!(eng2.begin_prepared_v2_tables(pdb2, va, 0x2000), status::OK);
+        assert_eq!(eng2.begin_prepared_v2_tables(pdb2, va, 0x2000, false), status::OK);
         assert_eq!(
             eng2.map_vram_in_pdb_full(pdb2, va, 0x10_0000, 0x2000, 0, false, false, true),
             status::OK
@@ -32767,10 +37116,12 @@ mod tests {
         assert_eq!(eng.failed_pte_restores.len(), 2);
         let unrelated = FailedPteRestore {
             pdb: old,
+            pdb_vidmem: eng.tlb_root(old).vidmem,
             pde0,
             va: va + 0x2000,
             pte_addr: table + 16,
             state: PteRecoveryState::UnmapClear,
+            seq: 0,
         };
         assert!(eng.failed_pte_restores.push(unrelated).is_some());
 
@@ -32813,14 +37164,17 @@ mod tests {
         eng.record_unresolved_pt_detach(old, 0, slot, leaf, 0x1000, false, true, false);
 
         let old_record = eng.unresolved_pt_detaches.as_slice()[0];
+        let pdb_vidmem = eng.tlb_root(old).vidmem;
         assert!(eng
             .failed_pte_restores
             .push(FailedPteRestore {
                 pdb: old,
+                pdb_vidmem,
                 pde0: 0,
                 va,
                 pte_addr: leaf,
                 state: PteRecoveryState::MapRollback,
+                seq: 0,
             })
             .is_some());
 
@@ -32891,14 +37245,17 @@ mod tests {
             .unwrap();
         assert!(eng.unresolved_pt_detaches.reserve_one());
         eng.record_unresolved_pt_detach(old, 0, slot, leaf, 0x1000, false, true, false);
+        let pdb_vidmem = eng.tlb_root(old).vidmem;
         assert!(eng
             .failed_pte_restores
             .push(FailedPteRestore {
                 pdb: old,
+                pdb_vidmem,
                 pde0: 0,
                 va,
                 pte_addr: leaf,
                 state: PteRecoveryState::MapRollback,
+                seq: 0,
             })
             .is_some());
 
@@ -33206,7 +37563,10 @@ mod tests {
             let retired = failed_flushes == 1;
             assert_eq!(eng.deactivate(), retired);
 
-            assert_eq!(mock.with(|m| m.tlb_commands.len()), if retired { 2 } else { 3 });
+            // The stop now replays the copy-source quarantine as well, so the
+            // retired path (main-fail + main-success + quarantine-success) issues
+            // the same three commands as the not-retired path (three main-fails).
+            assert_eq!(mock.with(|m| m.tlb_commands.len()), 3);
             assert_eq!(eng.unresolved_pd_migrations.is_empty(), retired);
             assert_eq!(eng.unresolved_pt_detaches.is_empty(), retired);
             assert_eq!(eng.pt_quiescence_unconfirmed(), !retired);
@@ -36886,7 +41246,7 @@ mod tests {
         let va = 0x1000_0000u64;
         // Prepare a 2-page scatter map, then fail the first extent on page 2 after writing page 1
         // so `rollback_old_ptes` restores `SPARSE_PTE` on page 1 and confirms invalidation.
-        assert_eq!(eng.begin_prepared_v2_tables(pde3, va, 0x2000), status::OK);
+        assert_eq!(eng.begin_prepared_v2_tables(pde3, va, 0x2000, false), status::OK);
         let (pde0_slot, pte4k) = eng
             .walk_v2_pte4k_with_slot_checked(pde3, va)
             .unwrap()
@@ -36954,7 +41314,7 @@ mod tests {
         let va0 = 0x2000_0000u64;
         // Prepare two distinct 2 MiB leaves (va0 and va0 + 2 MiB) in one scatter transaction.
         assert_eq!(
-            eng.begin_prepared_v2_tables(pde3, va0, 0x40_0000),
+            eng.begin_prepared_v2_tables(pde3, va0, 0x40_0000, false),
             status::OK
         );
         let (pde0_slot0, pte4k0) = eng
