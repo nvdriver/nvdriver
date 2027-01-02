@@ -155,12 +155,13 @@ pub fn poll_gp100_ltc_ecc(
 /// Published GP100 per-slice LTC ECC counts and their baselines.
 ///
 /// Mirrors the FBPA DRAM accumulator: the first readable sample of a slice seeds its baseline
-/// without publishing pre-existing counts; later samples add positive byte deltas. A `0xff`
-/// count byte is stock's sentinel/new-event value and adds one event, then becomes the baseline
-/// so a persistent sentinel is not counted on every poll. Its status event bit is correlated
-/// with that increment: if it arrives on a later sample it acknowledges the counted event, and
-/// only a further event bit while the count stays at `0xff` adds a genuine second event. A byte
-/// below the baseline (clear or wrap) contributes the new byte.
+/// without publishing pre-existing counts, a `0xff` byte included; later samples add positive
+/// byte deltas. A later `0xff` count byte is stock's sentinel/new-event value and adds one event,
+/// then becomes the baseline so a persistent sentinel is not counted on every poll. The status
+/// event bit is paired with the sentinel: if it arrives on the next sample it acknowledges the
+/// event already counted or baselined, and only a further event bit while the count stays at
+/// `0xff` adds a genuine second event. A byte below the baseline (clear or wrap) contributes the
+/// new byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gp100LtcEccAccumulator {
     pub valid: bool,
@@ -170,8 +171,8 @@ pub struct Gp100LtcEccAccumulator {
     pub base_sbe: [[u8; LTC_MAX_SLICES]; LTC_MAX_PARTITIONS],
     pub base_dbe: [[u8; LTC_MAX_SLICES]; LTC_MAX_PARTITIONS],
     pub established_mask: u32,
-    /// Bit `2 * partition + slice`: a sentinel transition was counted without its status event
-    /// bit, so the next event bit for that slice is the delayed acknowledgement of that event.
+    /// Bit `2 * partition + slice`: a sentinel was counted or baselined without its status event
+    /// bit, so an event bit on the next sample is the delayed acknowledgement of that event.
     pub sbe_pending_ack_mask: u32,
     pub dbe_pending_ack_mask: u32,
 }
@@ -395,15 +396,10 @@ fn update_ltc_counter(
     event: bool,
 ) -> u32 {
     if !established {
-        if raw == LTC_COUNTER_SENTINEL {
-            *base = LTC_COUNTER_SENTINEL;
-            if event {
-                count = count.saturating_add(1);
-            }
-        } else {
-            *base = raw;
-        }
-        *pending_ack = false;
+        // Baseline only, the sentinel included: its event predates the baseline, so a status event
+        // bit still owed for it must not count on the next sample either.
+        *base = raw;
+        *pending_ack = raw == LTC_COUNTER_SENTINEL && !event;
         return count;
     }
     if raw == LTC_COUNTER_SENTINEL {
@@ -414,7 +410,7 @@ fn update_ltc_counter(
             *pending_ack = !event;
         } else {
             // A status bit while the count stays at 0xff is a genuine second event, unless it is
-            // the delayed acknowledgement of the sentinel counted on the previous sample. That
+            // the delayed acknowledgement of the sentinel first seen on the previous sample. That
             // acknowledgement must show on the very next sample, so the owed state ends here
             // either way.
             if event && !*pending_ack {
@@ -736,6 +732,52 @@ mod tests {
         assert_eq!(acc.dbe_pending_ack_mask & 1, 0);
         acc.update_from_snapshot(&snap, 0x3);
         assert_eq!(acc.dbe[0][0], 3);
+    }
+
+    #[test]
+    fn accumulator_baselines_initial_sentinel_with_event_bit() {
+        let mut acc = Gp100LtcEccAccumulator::new();
+        let mut snap = Gp100LtcEccSnapshot::zero();
+        snap.valid = true;
+        snap.valid_slice_mask = 0x3;
+        snap.sbe[0][0] = LTC_COUNTER_SENTINEL;
+        snap.dbe[0][0] = LTC_COUNTER_SENTINEL;
+        snap.sbe_event_mask = 0x1;
+        snap.dbe_event_mask = 0x1;
+        acc.update_from_snapshot(&snap, 0x3);
+        assert!(acc.valid);
+        assert_eq!((acc.sbe[0][0], acc.dbe[0][0]), (0, 0));
+        assert_eq!(acc.base_sbe[0][0], LTC_COUNTER_SENTINEL);
+        assert_eq!(acc.base_dbe[0][0], LTC_COUNTER_SENTINEL);
+        assert_eq!((acc.sbe_pending_ack_mask, acc.dbe_pending_ack_mask), (0, 0));
+
+        // A later event bit with the count still at 0xff is a new event.
+        acc.update_from_snapshot(&snap, 0x3);
+        assert_eq!((acc.sbe[0][0], acc.dbe[0][0]), (1, 1));
+    }
+
+    #[test]
+    fn accumulator_baselines_initial_sentinel_with_delayed_event_bit() {
+        let mut acc = Gp100LtcEccAccumulator::new();
+        let mut snap = Gp100LtcEccSnapshot::zero();
+        snap.valid = true;
+        snap.valid_slice_mask = 0x3;
+        snap.sbe[0][0] = LTC_COUNTER_SENTINEL;
+        snap.dbe[0][0] = LTC_COUNTER_SENTINEL;
+        acc.update_from_snapshot(&snap, 0x3);
+        assert_eq!((acc.sbe[0][0], acc.dbe[0][0]), (0, 0));
+        assert_eq!((acc.sbe_pending_ack_mask, acc.dbe_pending_ack_mask), (1, 1));
+
+        // The delayed event bit belongs to the baselined sentinel.
+        snap.sbe_event_mask = 0x1;
+        snap.dbe_event_mask = 0x1;
+        acc.update_from_snapshot(&snap, 0x3);
+        assert_eq!((acc.sbe[0][0], acc.dbe[0][0]), (0, 0));
+        assert_eq!((acc.sbe_pending_ack_mask, acc.dbe_pending_ack_mask), (0, 0));
+
+        // A later event bit with the count still at 0xff is a new event.
+        acc.update_from_snapshot(&snap, 0x3);
+        assert_eq!((acc.sbe[0][0], acc.dbe[0][0]), (1, 1));
     }
 
     #[test]
