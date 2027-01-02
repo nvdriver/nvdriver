@@ -245,10 +245,16 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
     Ok(delta_khz)
 }
 
+const MAX_VOLT_RAIL_ENTRIES: usize = 4;
+const MAX_THERMAL_POLICY_ENTRIES: usize = 16;
+
 fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal> {
     let tbl = required_perf_table(rom, perf, BIT_P_VOLT_RAIL_PTR, Boost3Refusal::VoltRailTable)?;
-    let (_, entries, esz) =
+    let (header, entries, esz) =
         checked_vbios_table(tbl, 0x10, 5, 11, false, Boost3Refusal::VoltRailTable)?;
+    if usize::from(header[3]) > MAX_VOLT_RAIL_ENTRIES {
+        return Err(Boost3Refusal::VoltRailTable);
+    }
     let rel_vfe = entries[..esz][4];
     if rel_vfe == u8::MAX {
         return Err(Boost3Refusal::VoltRailTable);
@@ -306,6 +312,9 @@ fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<Option<u32>, Boost3
     let (header, entries, esz) =
         checked_vbios_table(tbl, 0x10, 6, 24, true, Boost3Refusal::ThermalPolicyTable)?;
     let cnt = usize::from(header[3]);
+    if cnt > MAX_THERMAL_POLICY_ENTRIES {
+        return Err(Boost3Refusal::ThermalPolicyTable);
+    }
     let target_idx_raw = header[4];
     if cnt == 0 || target_idx_raw == u8::MAX {
         return Ok(None);
@@ -1040,7 +1049,8 @@ mod tests {
         // (multi-entry ICCSENSE v2.0 7x21B, Power Policy v3.0 20x46B with TOTAL_GPU at entry[2],
         // Thermal Policy v1.0 4x28B with target_idx=2, VoltRail v1.0 1x11B, Factory OC v1.0
         // 2x5B deltas + 2x5B targets, DCB 4.1 hsz=0x23, CCB 4.1 15x4B defs=0x02, EXTDEV 4.0
-        // 15x4B) and cross-check every BIT 'P' table independently via `vbios_image::VbiosImage`.
+        // 15x4B) and cross-check all five BIT 'P' tables independently via `vbios_image::VbiosImage`
+        // (DCB/CCB/EXTDEV follow `gp100_power_sensor::parse_layout`).
         let mut rom = std::vec![0u8; 0x3000];
         rom[0..2].copy_from_slice(&[0x55, 0xaa]);
         rom[0x18..0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
@@ -1167,27 +1177,83 @@ mod tests {
         assert_eq!((foc_deltas.count, foc_targets.count), (2, 2));
         let oracle_delta_khz = img.u32(foc_deltas.entry(0).unwrap() + 1).unwrap() as i32;
 
+        let pp_rule = TableRule {
+            sizes: |v| (v == 0x30).then_some((38, 46)),
+            max_count: 32,
+        };
+        let pp_tbl = img
+            .perf_table(0x2c, &pp_rule)
+            .expect("perf_table(0x2c)")
+            .expect("power policy present");
+        let pp_row = pp_tbl.entry(2).unwrap();
+        let oracle_power = (
+            img.u32(pp_row + 2).unwrap(),
+            img.u32(pp_row + 6).unwrap(),
+            img.u32(pp_row + 10).unwrap(),
+        );
+
+        let icc_rule = TableRule {
+            sizes: |v| (v == 0x20).then_some((8, 13)),
+            max_count: 16,
+        };
+        let icc_tbl = img
+            .perf_table(0x28, &icc_rule)
+            .expect("perf_table(0x28)")
+            .expect("iccsense present");
+        let icc_row = icc_tbl.entry(0).unwrap();
+        let oracle_shunts = [
+            u32::from(img.u8(icc_row + 6).unwrap()),
+            u32::from(img.u8(icc_row + 8).unwrap()),
+            u32::from(img.u8(icc_row + 10).unwrap()),
+        ];
+
         let cfg = Boost3VbiosConfig::from_rom(&rom, GP102_BOOT0, PCI_ID_GTX_1080_TI).unwrap();
         assert_eq!(cfg.thermal_target_c, oracle_temp_c);
         assert_eq!(cfg.rel_vfe_idx, oracle_rel_vfe);
         assert_eq!(cfg.factory_delta_khz, oracle_delta_khz);
         assert_eq!(
             (cfg.min_power_mw, cfg.rated_power_mw, cfg.max_power_mw),
-            (125_000, 250_000, 300_000)
+            oracle_power
         );
+        assert_eq!(cfg.ina3221.shunt_mohm, oracle_shunts);
+        assert_eq!(cfg.ina3221.port, 2);
+        assert_eq!(cfg.ina3221.addr_7bit, 0x40);
+
+        // VoltRail entry count exceeding MAX_VOLT_RAIL_ENTRIES (5 > 4) fails closed even when
+        // all 5 complete 11-byte entries fit inside the ROM.
+        let mut too_many_rails = rom.clone();
+        too_many_rails[0x1903] = 5;
         assert_eq!(
-            cfg.ina3221,
-            Ina3221Config {
-                port: 2,
-                addr_7bit: 0x40,
-                shunt_mohm: [5, 5, 5],
-            }
+            Boost3VbiosConfig::from_rom(&too_many_rails, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::VoltRailTable)
         );
+
+        // Thermal Policy entry count exceeding MAX_THERMAL_POLICY_ENTRIES (17 > 16) fails closed
+        // on both GTX 1080 Ti and Tesla P40 (including when target_idx == 0xff), even when all
+        // 17 complete entries fit inside the ROM.
+        for target_idx in [0u8, 0xffu8] {
+            let mut too_many_th = rom.clone();
+            let th_pos = 0x2000usize; // 6 + 17 * 28 = 482 bytes, well inside 0x3000 ROM
+            too_many_th[perf_off + 0x50..perf_off + 0x54]
+                .copy_from_slice(&(th_pos as u32).to_le_bytes());
+            too_many_th[th_pos..th_pos + 6].copy_from_slice(&[0x10, 6, 28, 17, target_idx, 0xff]);
+            too_many_th[th_pos + 6] = 1;
+            too_many_th[th_pos + 8..th_pos + 10].copy_from_slice(&(82u16 << 5).to_le_bytes());
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&too_many_th, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+                Err(Boost3Refusal::ThermalPolicyTable)
+            );
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&too_many_th, GP102_BOOT0, PCI_ID_TESLA_P40),
+                Err(Boost3Refusal::ThermalPolicyTable)
+            );
+        }
     }
 
     #[test]
     fn real_gp102_rom_fixture_parses_when_present() {
         let Some(path) = std::env::var_os("NVDRIVER_TEST_GP102_ROM") else {
+            std::println!("skipped: real_gp102_rom_fixture_parses_when_present: NVDRIVER_TEST_GP102_ROM unset");
             return;
         };
         let rom = std::fs::read(&path).expect("read NVDRIVER_TEST_GP102_ROM");
@@ -1198,5 +1264,23 @@ mod tests {
         assert!(cfg.thermal_target_c <= DEFAULT_THERMAL_TARGET_C);
         assert!((0x40..=0x43).contains(&cfg.ina3221.addr_7bit));
         assert!(cfg.ina3221.shunt_mohm.iter().any(|&s| s != 0));
+        if std::env::var("NVDRIVER_TEST_GP102_EXPECT").as_deref() == Ok("1080ti-msi") {
+            assert_eq!(
+                cfg,
+                Boost3VbiosConfig {
+                    factory_delta_khz: 152_000,
+                    rel_vfe_idx: 0,
+                    min_power_mw: 125_000,
+                    rated_power_mw: 250_000,
+                    max_power_mw: 300_000,
+                    thermal_target_c: 84,
+                    ina3221: Ina3221Config {
+                        port: 2,
+                        addr_7bit: 0x40,
+                        shunt_mohm: [5, 5, 5],
+                    },
+                }
+            );
+        }
     }
 }
