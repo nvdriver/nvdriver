@@ -241,14 +241,17 @@ fn read_validated_header(q: &mut impl QueueMem, capacity: u32) -> Option<(u64, u
 /// `circularQueueIsEmpty_IMPL` (queue.c:136-141), `nvGpuOpsHasPendingNonReplayableFaults` (nv_gpu_ops.c:9950-9958),
 /// distinguishing header corruption from an empty queue with the same header checks as [`pop`].
 pub fn pending(q: &mut impl QueueMem, capacity: u32) -> PendingState {
-    let Some((cap, get, put)) = read_validated_header(q, capacity) else {
-        return PendingState::Corrupt;
-    };
-    if count(get, put, cap) == 0 {
-        PendingState::Empty
-    } else {
-        PendingState::Pending
+    match unread(q, capacity) {
+        None => PendingState::Corrupt,
+        Some(0) => PendingState::Empty,
+        Some(_) => PendingState::Pending,
     }
+}
+
+/// How many packets the queue holds unread; `None` when its header is corrupt.
+pub fn unread(q: &mut impl QueueMem, capacity: u32) -> Option<u64> {
+    let (cap, get, put) = read_validated_header(q, capacity)?;
+    Some(count(get, put, cap))
 }
 
 /// `circularQueuePopAndCopyNonManaged_IMPL` (queue.c:241-264): the entry at GET copied out when the queue is not
@@ -421,6 +424,18 @@ pub const fn fault_serviceable(f: &Fault) -> bool {
         )
 }
 
+/// Whether packet number `seq` of the queue (`w`) was queued before the channel that now has its instance block was
+/// registered ([`InstanceTable::set_packet_cut`]): it names a released channel, and servicing it would kill the new one.
+pub fn is_stale(table: &InstanceTable, ctx: &DecodeCtx, w: &[u32; 8], seq: u64) -> bool {
+    let f = decode(w, ctx);
+    table
+        .entries()
+        .iter()
+        .position(|e| e.aperture == f.inst_aperture && e.inst_ptr == f.inst_ptr)
+        .and_then(|i| table.first_packet_at(i))
+        .is_some_and(|first| seq < first)
+}
+
 /// `service_fault_once` (uvm_gpu_non_replayable_faults.c:707-837) for the packet `w`, in mode 3: the fault decoded
 /// (`parse_fault_entry_common`, the same format as a replayable fault, uvm_turing_fault_buffer.c:440-448; fatal when
 /// `fault_type >= UVM_FAULT_TYPE_FATAL`, :240), its VA space looked up in `table` and its channel found there by
@@ -525,6 +540,8 @@ pub struct Kill {
     pub chid: u32,
     pub generation: u64,
     pub packet: [u32; 8],
+    /// Its report failed before and it was queued again ([`KillQueue::requeue`]).
+    pub retried: bool,
 }
 
 /// The fatal non-replayable faults waiting for the kill work (stock: each channel's `kill_channel_q_item` on the
@@ -560,6 +577,7 @@ impl KillQueue {
             chid: 0,
             generation: 0,
             packet: [0; 8],
+            retried: false,
         }; KILL_QUEUE],
         len: 0,
         dropped: 0,
@@ -643,6 +661,28 @@ impl KillQueue {
         slot.chid = ch.chid;
         slot.generation = ch.generation;
         slot.packet = *packet;
+        slot.retried = false;
+        self.len = (n + 1) as u32;
+        true
+    }
+
+    /// Queues `k` again after its report failed, where [`Self::pop_valid`] takes it last, so the other kills are
+    /// reported first. False: its channel registration is no longer live in `table` (counted as stale), or the queue is
+    /// full.
+    pub fn requeue(&mut self, table: &InstanceTable, k: &Kill) -> bool {
+        if !table.holds(k.token, k.aperture, k.inst_ptr, k.chid, k.generation) {
+            self.stale = self.stale.saturating_add(1);
+            return false;
+        }
+        let n = self.len();
+        if n >= KILL_QUEUE {
+            return false;
+        }
+        // the first item moves to the end instead of every item up by one (no memmove in the kernel object)
+        let first = self.items[0];
+        self.items[n] = first;
+        self.items[0] = *k;
+        self.items[0].retried = true;
         self.len = (n + 1) as u32;
         true
     }

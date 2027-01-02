@@ -2494,6 +2494,26 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `nv_rs_uvm_hmm_deferred_mutex`, `nv_rs_uvm_hmm_deny`).
 - **Status:** open.
 
+### SD-5137: a failed kill report of a non-replayable fault is sent again, and stale shadow packets are told by number
+
+- **Stock:** `schedule_kill_channel` and `kill_channel_delayed` (620.73.04 `uvm_gpu_non_replayable_faults.c:549-603`)
+  retain the user channel while its kill is queued, so RM cannot reuse its instance block, and send one
+  REPORT_NON_REPLAYABLE_FAULT in the channel's life (`kill_channel.scheduled` is never cleared).
+- **nvdriver:** keeps no RM reference. A queued kill is dropped when its channel leaves the instance table, and the
+  channel is checked in RM's records before each report. A report that GSP-RM refuses or does not answer is queued again
+  and sent every second until it succeeds or the channel goes; only its first failure is logged. Each registration
+  records how many shadow packets were queued before it, and an older packet that names its instance block is dropped.
+- **Why:** the packet is gone from the shadow queue and the stopped channel raises no new fault, so a lost report would
+  leave it stopped. Draining the queue at a channel's release would need `nv_rs_uvm_lock`.
+- **Stock's likely reason:** Guess: the retained channel makes both the repeat and the stale packet check unnecessary.
+- **Suspect it when:** a channel is stopped up to a second late after a fatal copy-engine or PBDMA fault; one channel is
+  reported to GSP-RM more than once; or a new channel is killed for a fault of an old one (a packet that GSP-RM queues
+  only after the instance block was registered again is not recognised; whether GSP-RM can do that is not established).
+- **Code:** `src/nvidia/kernel/uvm_r620.rs` (`nv_rs_uvm_r620_drain_kills`, `requeue_failed_kill`, `with_table`,
+  `nr_pass`); `src/nvidia/src/uvm/r620_nonreplay.rs` (`KillQueue::requeue`, `is_stale`);
+  `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_r620_kill_work_fn`).
+- **Status:** open; not run on hardware.
+
 ### SD-252: the UVM device has no `nvidia-uvm-tools` minor, and a failure to make it does not stop the load
 
 - **Stock:** `uvm_init` takes one major for minor 0 (`nvidia-uvm`) and minor 1 (`nvidia-uvm-tools`, own file

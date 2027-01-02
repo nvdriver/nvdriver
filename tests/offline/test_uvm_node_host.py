@@ -554,6 +554,7 @@ MOCK_HEADERS: dict[str, str] = {
             int r620_nr_calls;
             bool r620_nr_saw_mutex_locked;
             bool r620_nr_saw_rmapi_locked;
+            bool r620_kill_retry;
             int drain_deferred_frees_calls;
             bool drain_deferred_frees_rc;
             int queue_backing_reclaim_calls;
@@ -1951,7 +1952,11 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.r620_nr_saw_rmapi_locked = (M.rmapi_node_locked != 0);
         return 0;
     }
-    void nv_rs_uvm_r620_drain_kills(void) {}
+    bool nv_rs_uvm_r620_drain_kills(void)
+    {
+        assert(M.rmapi_node_locked != 0);
+        return M.r620_kill_retry;
+    }
     u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_out,
                                             u32 *replays_out, u32 *cancelled_gpu_id_out,
                                             u64 *cancelled_inst_ptr_out, u64 *cancelled_va_out,
@@ -2495,6 +2500,7 @@ TEST_HARNESS_C = textwrap.dedent(
     extern u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
     extern u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
     extern int nv_rs_uvm_cpu_to_dma_batch(u32 gpu_id, void *const *cpus, u64 *dmas_out, u32 count);
+    extern void nv_rs_uvm_r620_schedule_kill_work(void);
     extern int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count);
     extern void nv_rs_uvm_fault_poll_start(void);
     extern void nv_rs_uvm_fault_poll_stop(void);
@@ -2653,6 +2659,18 @@ TEST_HARNESS_C = textwrap.dedent(
         /* R620 fault lock/unlock balance */
         nv_rs_uvm_r620_fault_lock();
         nv_rs_uvm_r620_fault_unlock();
+
+        /* The kill work queues itself again while a report failed, and not once none is left */
+        q_before = M.queue_delayed_calls;
+        nv_rs_uvm_r620_schedule_kill_work();
+        assert(M.queue_delayed_calls == q_before + 1);
+        struct delayed_work *kill_work = M.last_delayed_work;
+        M.r620_kill_retry = true;
+        kill_work->work.func(&kill_work->work);
+        assert(M.queue_delayed_calls == q_before + 2 && M.last_delayed_work == kill_work);
+        M.r620_kill_retry = false;
+        kill_work->work.func(&kill_work->work);
+        assert(M.queue_delayed_calls == q_before + 2);
 
         /* Shutdown on node exit stops worker, cancels drain work, and prevents subsequent start/r620 */
         M.last_cancelled_work = NULL;

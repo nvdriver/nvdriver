@@ -116,7 +116,7 @@ extern bool nv_rs_uvm_r620_sysmem_has_valid(void);
 extern u32 nv_rs_uvm_service_r620(void);
 /* the same GPUs' non-replayable shadow buffers, under nv_rs_uvm_lock (uvm_r620.rs) */
 extern u32 nv_rs_uvm_service_r620_nr(void);
-extern void nv_rs_uvm_r620_drain_kills(void);
+extern bool nv_rs_uvm_r620_drain_kills(void);
 extern u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_out,
                                                u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
@@ -726,21 +726,33 @@ void nv_rs_uvm_fault_poll_r620_abandon(void)
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
-/* Non-replayable fault kill worker: sends REPORT_NON_REPLAYABLE_FAULT RPCs under nv_rs_rmapi_node_lock. */
+/* Non-replayable fault kill worker: sends REPORT_NON_REPLAYABLE_FAULT RPCs under nv_rs_rmapi_node_lock, and comes
+ * again for the failed ones (stock divergence SD-5137). A delayed work, as queue_delayed_work and
+ * cancel_delayed_work_sync need no EXPORT_SYMBOL_GPL symbol, unlike cancel_work_sync (stock divergence SD-5225). */
+#define NV_RS_UVM_R620_KILL_RETRY_MS 1000u
+static void nv_rs_uvm_r620_kill_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_uvm_r620_kill_work, nv_rs_uvm_r620_kill_work_fn);
+
 static void nv_rs_uvm_r620_kill_work_fn(struct work_struct *work)
 {
+    bool retry;
+
     (void)work;
     nv_rs_rmapi_node_lock();
-    nv_rs_uvm_r620_drain_kills();
+    retry = nv_rs_uvm_r620_drain_kills();
     nv_rs_rmapi_node_unlock();
+    /* keeps the delay of a kill queued meanwhile */
+    if (retry && !READ_ONCE(nv_rs_uvm_fault_poll_closed))
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_kill_work,
+                           msecs_to_jiffies(NV_RS_UVM_R620_KILL_RETRY_MS));
 }
-static DECLARE_WORK(nv_rs_uvm_r620_kill_work, nv_rs_uvm_r620_kill_work_fn);
 
+/* A new kill does not wait for the retry of an older one. */
 void nv_rs_uvm_r620_schedule_kill_work(void);
 void nv_rs_uvm_r620_schedule_kill_work(void)
 {
     if (!READ_ONCE(nv_rs_uvm_fault_poll_closed))
-        queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_kill_work);
+        nv_rs_mod_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_kill_work, 0);
 }
 
 /* Module exit: the worker stops whatever still wants it. */
@@ -753,7 +765,7 @@ static void nv_rs_uvm_fault_poll_shutdown(void)
     nv_rs_uvm_fault_poll_set_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
     /* Cancel after dropping nv_rs_uvm_fault_poll_mutex to avoid inverting with nv_rs_rmapi_node_lock. */
-    cancel_work_sync(&nv_rs_uvm_r620_kill_work);
+    cancel_delayed_work_sync(&nv_rs_uvm_r620_kill_work);
 }
 
 /* Mirrors `UvmCpuDmaRecord` in `src/nvidia/src/rmapi/alloc_registry.rs`. */

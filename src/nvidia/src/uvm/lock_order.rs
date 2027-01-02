@@ -284,13 +284,16 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "kill work (nv_rs_uvm_r620_kill_work: REPORT_NON_REPLAYABLE_FAULT for a fatal non-replayable fault, the \
-               channel checked in the instance table and RM's channel records under the service mutex first)",
+               channel checked in the instance table and RM's channel records under the service mutex first, a failed \
+               report queued again under it)",
         servicer: false,
         steps: &[
             Take(RmapiNode),
             Take(FaultService),
             Drop(FaultService),
             Rpc,
+            Take(FaultService),
+            Drop(FaultService),
             Drop(RmapiNode),
         ],
     },

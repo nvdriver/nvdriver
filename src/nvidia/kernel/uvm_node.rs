@@ -7827,8 +7827,10 @@ fn managed_flush_worker_retry() -> bool {
 #[cfg(test)]
 unsafe fn nv_rs_uvm_free_pt_pages_batch(cpus: *const *mut c_void, count: u32) {
     for i in 0..count as usize {
+        // SAFETY: the caller passes `count` readable page pointers, and `i < count`.
         let cpu = unsafe { ptr::read(cpus.add(i)) };
         if !cpu.is_null() {
+            // SAFETY: a non-null slot is a page the caller owns and gives up here.
             unsafe { nv_rs_uvm_free_pt_page(cpu) };
         }
     }
@@ -28031,6 +28033,7 @@ mod tests {
 
         const GPU: u32 = 0x5137;
         let _guard = PageTreesTestGuard::lock();
+        // SAFETY: `_guard` keeps every other test off `PAGE_TREES`, standing in for `nv_rs_uvm_lock`.
         unsafe {
             let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
             trees.clear();

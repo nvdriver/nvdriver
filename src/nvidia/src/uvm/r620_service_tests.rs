@@ -445,7 +445,7 @@ fn the_instance_table_keeps_kill_flags_and_drops_a_freed_client() {
     assert_ne!(gen8_new, gen8);
     assert!(!t.holds(tok(8, 1), Aperture::Vid, 0x12_0000, 8, gen8));
     assert!(t.holds(tok(8, 1), Aperture::Vid, 0x12_0000, 8, gen8_new));
-    // a refused kill report unmarks its live registration only
+    // a kill report given up unmarks its live registration only
     t.set_killed(i);
     t.clear_killed_for(tok(8, 1), Aperture::Vid, 0x12_0000, 8, gen8);
     assert!(t.killed(i));
