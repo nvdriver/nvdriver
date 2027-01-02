@@ -1387,11 +1387,38 @@ const IO_ERROR_POLL_RETRY_DELAY_MS: u32 = 5;
 const MAX_IO_ERROR_POLL_FAST_RETRIES: u32 = MAX_IRQ_REFRESH_RETRIES;
 #[cfg(not(nv_rs_edu_guest))]
 const IO_ERROR_POLL_SLOW_RETRY_DELAY_MS: u32 = IRQ_REFRESH_SLOW_RETRY_DELAY_MS;
+/// Serializes `IO_ERROR_POLL_SLOTS` lookups, inserts, and resets (process/workqueue context only,
+/// never called from hardirq) so concurrent callers can never insert duplicate slots for one GPU.
+#[cfg(not(nv_rs_edu_guest))]
+static IO_ERROR_POLL_LOCK: AtomicBool = AtomicBool::new(false);
 /// Packed `(gpu_id << 32) | consecutive_retries` table bounding repeated
 /// `PfifoPollOutcome::RetryableIoError` delayed polls per GPU (`0` = empty slot).
 #[cfg(not(nv_rs_edu_guest))]
 static IO_ERROR_POLL_SLOTS: [AtomicU64; MAX_LIVE_GPUS] =
     [const { AtomicU64::new(0) }; MAX_LIVE_GPUS];
+
+#[cfg(not(nv_rs_edu_guest))]
+struct IoErrorPollLockGuard;
+
+#[cfg(not(nv_rs_edu_guest))]
+impl IoErrorPollLockGuard {
+    fn acquire() -> Self {
+        while IO_ERROR_POLL_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for IoErrorPollLockGuard {
+    fn drop(&mut self) {
+        IO_ERROR_POLL_LOCK.store(false, Ordering::Release);
+    }
+}
 
 pub(crate) fn is_gr_reset_in_flight(pci: *mut c_void) -> bool {
     if pci.is_null() {
@@ -1523,41 +1550,26 @@ fn increment_io_error_poll_retry(gpu_id: u32) -> Option<u32> {
     if gpu_id == 0 {
         return None;
     }
+    let _guard = IoErrorPollLockGuard::acquire();
     let cap = MAX_IO_ERROR_POLL_FAST_RETRIES.saturating_add(1);
-    'outer: for _ in 0..MAX_LIVE_GPUS {
-        let mut empty_slot = None;
-        for i in 0..MAX_LIVE_GPUS {
-            let cur = IO_ERROR_POLL_SLOTS[i].load(Ordering::Acquire);
-            if cur == 0 {
-                if empty_slot.is_none() {
-                    empty_slot = Some(i);
-                }
-                continue;
+    let mut empty_slot = None;
+    for (i, slot) in IO_ERROR_POLL_SLOTS.iter().enumerate() {
+        let cur = slot.load(Ordering::Relaxed);
+        if cur == 0 {
+            if empty_slot.is_none() {
+                empty_slot = Some(i);
             }
-            if (cur >> 32) as u32 == gpu_id {
-                let next = (cur as u32).saturating_add(1).min(cap);
-                let desired = (u64::from(gpu_id) << 32) | u64::from(next);
-                if IO_ERROR_POLL_SLOTS[i]
-                    .compare_exchange(cur, desired, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    return Some(next);
-                }
-                continue 'outer;
-            }
+            continue;
         }
-        let Some(slot) = empty_slot else {
-            return None;
-        };
-        let desired = (u64::from(gpu_id) << 32) | 1;
-        if IO_ERROR_POLL_SLOTS[slot]
-            .compare_exchange(0, desired, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Some(1);
+        if (cur >> 32) as u32 == gpu_id {
+            let next = (cur as u32).saturating_add(1).min(cap);
+            slot.store((u64::from(gpu_id) << 32) | u64::from(next), Ordering::Relaxed);
+            return Some(next);
         }
     }
-    None
+    let slot = empty_slot?;
+    IO_ERROR_POLL_SLOTS[slot].store((u64::from(gpu_id) << 32) | 1, Ordering::Relaxed);
+    Some(1)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1565,13 +1577,10 @@ pub(crate) fn reset_io_error_poll_retries(gpu_id: u32) {
     if gpu_id == 0 {
         return;
     }
+    let _guard = IoErrorPollLockGuard::acquire();
     for slot in &IO_ERROR_POLL_SLOTS {
-        let mut cur = slot.load(Ordering::Acquire);
-        while (cur >> 32) as u32 == gpu_id {
-            match slot.compare_exchange_weak(cur, 0, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
-                Err(seen) => cur = seen,
-            }
+        if (slot.load(Ordering::Relaxed) >> 32) as u32 == gpu_id {
+            slot.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -48178,6 +48187,62 @@ mod tests {
             );
         });
         clear_gr_reset_deferred(gpu_id);
+
+        // Invalid gpu_id == 0 is a no-op for every outcome.
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        poll_for_outcome(0, PfifoPollOutcome::RetryableIoError);
+        poll_for_outcome(0, PfifoPollOutcome::BudgetExhausted);
+        DELAYED_POLL_CALLS.with(|v| assert!(v.borrow().is_empty()));
+
+        // Concurrent inserts for the same GPU must allocate exactly one slot and never duplicate.
+        let race_gpu = 0x7793u32;
+        clear_gr_reset_deferred(race_gpu);
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let b = &barrier;
+                s.spawn(move || {
+                    b.wait();
+                    for _ in 0..=MAX_IO_ERROR_POLL_FAST_RETRIES {
+                        let _ = increment_io_error_poll_retry(race_gpu);
+                    }
+                });
+            }
+        });
+        let matching_slots = IO_ERROR_POLL_SLOTS
+            .iter()
+            .filter(|slot| (slot.load(Ordering::Acquire) >> 32) as u32 == race_gpu)
+            .count();
+        assert_eq!(matching_slots, 1);
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        poll_for_outcome(race_gpu, PfifoPollOutcome::RetryableIoError);
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(
+                v.borrow().as_slice(),
+                &[(race_gpu, IO_ERROR_POLL_SLOW_RETRY_DELAY_MS)]
+            );
+        });
+        clear_gr_reset_deferred(race_gpu);
+
+        // When all `MAX_LIVE_GPUS` slots are occupied, an overflow GPU fails safe to slow backoff
+        // (`1000 ms`) rather than hot-spinning at `5 ms`.
+        let fill_base = 0x7800u32;
+        for i in 0..MAX_LIVE_GPUS {
+            clear_gr_reset_deferred(fill_base + i as u32);
+            assert_eq!(increment_io_error_poll_retry(fill_base + i as u32), Some(1));
+        }
+        let overflow_gpu = fill_base + MAX_LIVE_GPUS as u32;
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        poll_for_outcome(overflow_gpu, PfifoPollOutcome::RetryableIoError);
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(
+                v.borrow().as_slice(),
+                &[(overflow_gpu, IO_ERROR_POLL_SLOW_RETRY_DELAY_MS)]
+            );
+        });
+        for i in 0..MAX_LIVE_GPUS {
+            clear_gr_reset_deferred(fill_base + i as u32);
+        }
     }
 
     #[cfg(not(nv_rs_edu_guest))]
