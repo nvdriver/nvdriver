@@ -7165,20 +7165,26 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/gpu/gv100_irq_service.rs` (`GV100_HUB_NON_REPLAYABLE_INTR_MASK`, `StormGuardedServicer::thread_service_into_with_sink`), `src/nvidia/kernel/rmapi_engine.rs` (`queue_gv100_non_replayable_mmu_fault`, `rearm_replayable_fault_irq`, comment `stock divergence SD-2209`).
 - **Status**: Open for non-replayable queue 0. NVD-1088 closes the GV100 queue 1 idle polling divergence while HUB IRQ delivery is available.
 
-### SD-5265: a TEX exception of Maxwell and Pascal is not reported, and its error register is not reset
+### SD-5265: a TEX exception of Maxwell and Pascal is not reported
 
 - **Stock:** 580.178.04 stops the channel with Xid 13 for bit 0 (TEX, `_nv032540rm`) and bit 3 (`_nv032522rm`) of
   `TPC+0x508` on Maxwell and Pascal. It sets bit 30 of `TPC+0x224` (for each of two pipes, chosen with `TPC+0x2c4`) or
   `TPC+0x48c`. GV100 has a stub for both. On a GP102 its start-up enables both registers.
-- **nvdriver:** both bits only name the TPC in the exception log. The channel goes on and neither register is reset,
-  so the error can stay pending. Of the Pascal chips only the start of a GP104 enables both (`gp106_gr_init::init`);
-  `gp100_gr_init::init` would, but has no caller. PE, MPC and the SM errors are handled on all these chips.
-- **Why:** not built yet.
+- **nvdriver:** both bits only name the TPC in the exception log, and the channel goes on. On Maxwell and Pascal, with
+  the chip id read, the sweep resets both registers as stock does: `TPC+0x2c4` = 1 and 2 in turn, each followed by
+  `TPC+0x224` with bit 30, then `TPC+0x2c4` gets its old value back (0 if it can't be read), then `TPC+0x48c` with
+  bit 30. A register that can't be read gets its start-up value with bit 30. The last attempt of a sweep does this
+  also for a TPC whose word can't be read. An MMU fault of a TEX client (Xid 31 `GPCCLIENT_T1_*`) raises TEX too; it
+  is reported by its Xid 31. Of the Pascal chips only the start of a GP104 enables both registers
+  (`gp106_gr_init::init`); `gp100_gr_init::init` would, but has no caller. PE, MPC and the SM errors are handled on all
+  these chips.
+- **Why:** not built yet. Until the reset was added, the TEX error of such an MMU fault kept the exception up on a
+  Tesla P100: the PGRAPH interrupt came back at once until the storm breaker turned it off, and the card ran no new
+  CUDA work until a module reload.
 - **Stock's likely reason:** not applicable.
-- **Suspect it when:** a Maxwell or Pascal program waits for ever and the exception detail names a TPC without a warp ESR, or
-  graphics interrupts are masked as stuck after such an exception.
-- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_UNITS`, comment `stock divergence SD-5265`).
-- **Status:** open.
+- **Suspect it when:** a Maxwell or Pascal program with a TEX or L1C error goes on when stock stops it with Xid 13.
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_UNITS`, `reset_tex_l1c`, comment `stock divergence SD-5265`).
+- **Status:** open (the report); the reset of the registers is closed.
 
 ### SD-5265b: a graphics error register that can't be read is no error, is read again and is not written back
 

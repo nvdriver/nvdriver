@@ -210,6 +210,16 @@ const TPC_EX_MPC: u32 = 1 << 4;
 /// The TPC units (`TPC + 0x508`) that `_nv032471rm` treats the same: PE (bit 2) and MPC (4).
 /// TEX (0) and bit 3, which it reports on Maxwell and Pascal only, are stock divergence SD-5265.
 const TPC_EX_UNITS: u32 = TPC_EX_PE | TPC_EX_MPC;
+/// TEX (bit 0) and L1C (bit 3) of `TPC + 0x508`, which only Maxwell and Pascal raise. Their error registers are
+/// reset on those chips, but their errors are not reported (stock divergence SD-5265).
+const TPC_EX_TEX_L1C: u32 = (1 << 0) | (1 << 3);
+/// `TPC + 0x2c4` selects the TEX pipe whose `TPC + 0x224` the next access reaches: 1 and 2 are the two pipes
+/// (`_nv032540rm`; nvgpu's GM20B names: `tex_m_routing`, `sel_pipe0`, `sel_pipe1`).
+const TEX_ROUTING: u32 = 0x2c4;
+const TEX_PIPES: [u32; 2] = [1, 2];
+/// The error registers of TEX (`TPC + 0x224`, one for each pipe) and of L1C (`TPC + 0x48c`, `_nv032522rm`).
+const TEX_HWW_ESR: u32 = 0x224;
+const L1C_HWW_ESR: u32 = 0x48c;
 const PMC_BOOT_0: u32 = 0;
 const PMC_BOOT_42: u32 = 0x0a00;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
@@ -620,6 +630,23 @@ fn clear_sm_regs(
     Ok(())
 }
 
+/// Resets the TEX error register of both pipes and the L1C error register of the TPC at `base` on a Maxwell or
+/// Pascal, as stock's `_nv032540rm` and `_nv032522rm` do: the word as read with bit 30 set. One that can't be read
+/// gets the start-up value with bit 30. The pipe selection gets its old value back, or 0 if it can't be read.
+/// Their errors are not reported (stock divergence SD-5265): an MMU fault of a TEX client, which sets TEX here,
+/// has its own Xid 31.
+fn reset_tex_l1c(io: &mut impl RegisterIo, base: u32) -> Result<(), NvStatus> {
+    let routing = read_word(io, base + TEX_ROUTING).unwrap_or(0);
+    for pipe in TEX_PIPES {
+        io.write32(base + TEX_ROUTING, pipe)?;
+        let esr = read_word(io, base + TEX_HWW_ESR).unwrap_or(HWW_ENABLE);
+        io.write32(base + TEX_HWW_ESR, esr | PGRAPH_HWW_RESET_BIT30)?;
+    }
+    io.write32(base + TEX_ROUTING, routing)?;
+    let esr = read_word(io, base + L1C_HWW_ESR).unwrap_or(HWW_ENABLE);
+    io.write32(base + L1C_HWW_ESR, esr | PGRAPH_HWW_RESET_BIT30)
+}
+
 const fn tpc_base(gpc: u32, tpc: u32) -> u32 {
     0x0050_4000 + gpc * 0x8000 + tpc * 0x800
 }
@@ -801,6 +828,8 @@ pub fn clear_pgraph_exceptions_capturing(
     // The units with an error: of each GPC, and the TPCs (bit `gpc * 8 + tpc`) with one of PE and MPC.
     let mut units = [0u32; 6];
     let (mut pe, mut mpc) = (0u64, 0u64);
+    // The TPCs of a Maxwell or Pascal with a TEX or L1C error.
+    let mut tex = 0u64;
     // The TPCs whose SM registers were looked at.
     let mut read = 0u64;
     if (raised & PGRAPH_EX_GPC) != 0 {
@@ -839,6 +868,11 @@ pub fn clear_pgraph_exceptions_capturing(
                     lost.note(base + 0x508, status);
                 }
                 let tpc_ex = tpc_word.unwrap_or(0);
+                // A TEX or L1C error left there keeps the exception up: the PGRAPH interrupt comes again at once
+                // until the storm breaker turns it off, and the engine takes no new work.
+                if gp10x && chip_known && (tpc_ex & TPC_EX_TEX_L1C) != 0 {
+                    tex |= place;
+                }
                 // Without the chip the MPC ESR is not written, so its error is left like that of an SM:
                 // each pass would report it again, for the context of its own time.
                 let units = if chip_known {
@@ -1072,7 +1106,9 @@ pub fn clear_pgraph_exceptions_capturing(
             let (pe, mpc) = (tpcs_of(pe), tpcs_of(mpc));
             let unread = all && (lost.gpcs >> gpc) & 1 != 0;
             let unread_tpcs = if all { tpcs_of(lost.tpcs) } else { 0 };
-            if raised == 0 && !unread && (pe | mpc | unread_tpcs) == 0 {
+            // Maxwell and Pascal: also behind an unread word of a TPC, each of which has TEX and L1C.
+            let tex = tpcs_of(tex) | if gp10x && chip_known { unread_tpcs } else { 0 };
+            if raised == 0 && !unread && (pe | mpc | tex | unread_tpcs) == 0 {
                 continue;
             }
             // The TPCs of each PPC: 0 if the GPC does not have it or if that is not known.
@@ -1095,10 +1131,13 @@ pub fn clear_pgraph_exceptions_capturing(
                     reset_hww(io, out, place, esr, tpcs != 0).map_err(failed)?;
                 }
             }
-            for tpc in (0..7).filter(|tpc| ((pe | mpc | unread_tpcs) >> tpc) & 1 != 0) {
+            for tpc in (0..7).filter(|tpc| ((pe | mpc | tex | unread_tpcs) >> tpc) & 1 != 0) {
                 let bit = 1 << tpc;
                 let place = || HwwUnit::Gpc((gpc << 28) | (tpc << 24));
                 let base = tpc_base(gpc, tpc);
+                if tex & bit != 0 {
+                    reset_tex_l1c(io, base).map_err(failed)?;
+                }
                 if (pe | unread_tpcs) & bit != 0 {
                     let exists = (pe | has) & bit != 0;
                     reset_hww(io, out, place(), (base + 0x84, HWW_ENABLE), exists)

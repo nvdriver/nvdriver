@@ -22532,6 +22532,9 @@ mod tests {
         latching_regs: Vec<u64>,
         /// The graphics engine waits to save group 0 until it is reset.
         gr_stuck_until_reset: bool,
+        /// A TEX error of this TPC (`gpc * 8 + tpc`) keeps the graphics exception up, level-triggered as in
+        /// hardware, until bit 30 of the TPC's TEX error register (`TPC+0x224`) is written.
+        gr_tex_error: Option<u32>,
         bar1_bytes: Option<u64>,
         bar1_bytes_queries: usize,
         mock_bar1_map_ok: bool,
@@ -22636,6 +22639,7 @@ mod tests {
                 fail_ccsr_command: None,
                 latching_regs: Vec::new(),
                 gr_stuck_until_reset: false,
+                gr_tex_error: None,
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
                 mock_bar1_map_ok: false,
@@ -22769,8 +22773,29 @@ mod tests {
             self.vram.insert(phys + 4, (val >> 32) as u32);
         }
 
+        /// The words of a pending TEX error ([`Self::gr_tex_error`]), from `PMC_INTR_0` down to the TPC.
+        fn gr_tex_word(&self, offset: u64) -> Option<u32> {
+            let place = self.gr_tex_error?;
+            let (gpc, tpc) = (u64::from(place / 8), u64::from(place % 8));
+            let tpc_base = 0x50_4000 + gpc * 0x8000 + tpc * 0x800;
+            match offset {
+                o if o == u64::from(PMC_INTR_0) => Some(PMC_BIT_PGRAPH),
+                0x40_0100 => Some(0x0020_0000),
+                0x40_0108 => Some(1 << 24),
+                0x40_0118 => Some(1 << gpc),
+                o if o == 0x50_2c90 + gpc * 0x8000 => Some(1 << (16 + tpc)),
+                o if o == tpc_base + 0x508 => Some(1),
+                // The error of a client of TEX, with the unit on.
+                o if o == tpc_base + 0x224 => Some(0x8000_0002),
+                _ => None,
+            }
+        }
+
         fn pci_read32(&mut self, offset: u64) -> Result<u32, NvStatus> {
             if let Some(v) = self.read_seq.get_mut(&offset).and_then(|q| q.pop_front()) {
+                return Ok(v);
+            }
+            if let Some(v) = self.gr_tex_word(offset) {
                 return Ok(v);
             }
             if offset == u64::from(PMC_INTR_0) && self.replayable_notify_enabled == Some(true)
@@ -22936,6 +22961,12 @@ mod tests {
         fn pci_write32(&mut self, offset: u64, val: u32) -> Result<(), NvStatus> {
             use nv_rs_core::gpu::gr_golden as gg;
             self.reg_writes.push((offset, val));
+            if let Some(place) = self.gr_tex_error
+                && offset == 0x50_4224 + u64::from(place / 8) * 0x8000 + u64::from(place % 8) * 0x800
+                && val & 0x4000_0000 != 0
+            {
+                self.gr_tex_error = None;
+            }
             if self.pfifo.as_mut().is_some_and(|p| p.write(offset, val)) {
                 return Ok(());
             }
@@ -43421,6 +43452,54 @@ mod tests {
         ] {
             assert_eq!(graphics_request(boot0, &regs, true), Some((13, 0x20)), "{boot0:x} {regs:x?}");
         }
+    }
+
+    /// A Tesla P100 that faults on a TEX client (Xid 31 `GPC1 GPCCLIENT_T1_0`) also raises the TEX error of the
+    /// TPC. Before the TEX error register was reset, the level-triggered exception came back after each pass until
+    /// the storm breaker turned the PGRAPH interrupt off (`IRQ storm quarantine ... stuck_mask=0x1000`, then Xid 8
+    /// and no new work on the card until a reload). Now one pass resets both pipes and the interrupt stays on.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_tex_error_of_a_gp100_does_not_quarantine_the_graphics_interrupt() {
+        const GP100: u32 = 0x1300_00a1;
+        // GPC 1, TPC 0, as on the card.
+        const PLACE: u32 = 8;
+        const TPC: u64 = 0x50_4000 + 0x8000;
+        /// The interrupt's own register accesses (the storm breaker's mask) go to the mock too.
+        struct IrqRegs;
+        impl Drop for IrqRegs {
+            fn drop(&mut self) {
+                // SAFETY: takes the model of the fixture away again.
+                unsafe { fixture_irq_regs(None) };
+            }
+        }
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.plain_regs.extend([(0, GP100), (0x40_9b00, 0x8000_0100)]);
+            m.gr_tex_error = Some(PLACE);
+        });
+        // SAFETY: the unit tests run one at a time, and `IrqRegs` takes the model away.
+        unsafe { fixture_irq_regs(Some(irq_regs_of_mock)) };
+        let _irq_regs = IrqRegs;
+        let irq = LiveIrqContext::new(0);
+        irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(PMC_BIT_PGRAPH));
+        irq.armed.store(true, Ordering::Release);
+        let mut batch = FatalFaultBatch::new(0x100);
+        irq.thread_service(&mut batch);
+        let (pending, writes) = mock.with(|m| (m.gr_tex_error, m.reg_writes.clone()));
+        assert_eq!(irq.stuck_mask.load(Ordering::Acquire), 0, "PGRAPH quarantined");
+        assert_eq!(pending, None, "the TEX error is still up");
+        assert_ne!(irq.healthy_active_mask() & PMC_BIT_PGRAPH, 0);
+        // The pipe selection of both pipes, each followed by the reset of its TEX error register, then the old
+        // selection back. The model has the error on the first pipe; the second one reads 0.
+        let tex: Vec<_> = writes
+            .iter()
+            .filter(|&&(reg, _)| reg == TPC + 0x2c4 || reg == TPC + 0x224)
+            .map(|&(reg, val)| (reg - TPC, val))
+            .collect();
+        assert_eq!(tex, [(0x2c4, 1), (0x224, 0xc000_0002), (0x2c4, 2), (0x224, 0x4000_0000), (0x2c4, 0)]);
+        // No Xid 13 of its own: the MMU fault reports the error (stock divergence SD-5265).
+        assert_eq!(batch.len(), 0);
     }
 
     /// Two errors of one channel in one batch: an MMU_NACK stays the warp ESR of the request only if
