@@ -3820,7 +3820,7 @@ int run_fbdev_ttm_tests(void) {
     reset_create_tracking();
     if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 72;
     fb_gem = last_created_gem;
-    if (!fb_gem || create_calls != 2 || last_create_flags[0] != 0U ||
+    if (!fb_gem || create_calls != 2 || last_create_flags[0] != NV_RS_KMS_ALLOC_STATIC_BAR1 ||
         last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM ||
         handle_create_calls != 1 || !args.handle)
         return 73;

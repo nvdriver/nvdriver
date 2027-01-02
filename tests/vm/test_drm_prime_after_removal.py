@@ -136,7 +136,8 @@ static void *nv_rs_kms_wq;
 #define pr_err(...) assert(0)
 #define list_add_tail(link, head) do { (void)(link); (void)(head); assert(0); } while (0)
 #define queue_delayed_work(wq, work, delay) do { (void)(wq); (void)(work); (void)(delay); assert(0); } while (0)
-#define kms_zap_mem_bar1_revokers_until(...) (assert(0), false)
+#define kms_zap_mem_bar1_revokers_until(mem, deadline, permanent) \
+    ((void)(mem), (void)(deadline), (void)(permanent), assert(0), -1)
 #define kms_bar1_restore_cursor_del_locked(...) assert(0)
 #define iounmap(...) assert(0)
 #define nv_rs_modeset_bar1_unmap(...) assert(0)
