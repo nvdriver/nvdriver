@@ -1638,9 +1638,11 @@ static u64 nv_rs_gtt_pages; /* nv_rs_rmapi_alloc_lock; includes in-flight reserv
  * `cache == 2` (`NV_MEMORY_WRITECOMBINED`) allocations when x86 PAT is active,
  * scrubbing dirty chunks directly through their WC kernel direct-map address at
  * full write-combining DRAM bandwidth (~25-50 GB/s, zero PAT aliasing, zero
- * IPI+WBINVD on reuse). `cache == 1` (`UC-`) pages never enter this pool and are
- * never CPU-`memset()` scrubbed through `UC-`. All pooled pages are restored to
- * WB and freed under kernel shrinker pressure and on module exit.
+ * IPI+WBINVD on reuse). Only clean chunks may back reservations or be returned by
+ * the allocator; the worker zeroes dirty chunks in the background. `cache == 1`
+ * (`UC-`) pages never enter this pool and are never CPU-`memset()` scrubbed
+ * through `UC-`. All pooled pages are restored to WB and freed under kernel
+ * shrinker pressure and on module exit.
  */
 static unsigned int pat_page_pool_mb = 160;
 module_param(pat_page_pool_mb, uint, 0644);
@@ -3122,6 +3124,8 @@ struct nv_rs_ho_pool_cfg {
     int seeks;
     u64 (*cap_mb_fn)(void);
     bool is_wc;
+    /* Only clean chunks back reservations and pops. Dirty chunks count toward the cap and are scrubbed by the worker. */
+    bool clean_only;
 };
 
 /* Parameterized shrinker-backed high-order page pool shared by WC PAT
@@ -3138,6 +3142,11 @@ struct nv_rs_ho_pool {
     u64 order_pages[NV_RS_HO_MAX_NUM_ORDERS];
     u64 pages;
     u64 in_scrub_pages;
+    /* Chunks on `clean_list` only: the pages a `clean_only` pool may reserve and pop. */
+    u64 clean_by_order[NV_RS_HO_MAX_NUM_ORDERS];
+    u64 clean_pages;
+    u64 scrubbed_pages;
+    u64 reused_pages;
     atomic64_t total;
     atomic64_t in_scrub_total;
     atomic64_t pending_free_total;
@@ -3233,6 +3242,7 @@ static const struct nv_rs_ho_pool_cfg nv_rs_pat_pool_cfg = {
     .seeks = DEFAULT_SEEKS,
     .cap_mb_fn = nv_rs_pat_pool_cap_mb,
     .is_wc = true,
+    .clean_only = true,
 };
 
 static const struct nv_rs_ho_pool_cfg nv_rs_wb_ho_pool_cfg = {
@@ -3317,9 +3327,12 @@ static bool nv_rs_ho_pool_enabled(const struct nv_rs_ho_pool *pool)
            atomic_read(&pool->stopping) == 0;
 }
 
-/* Poppable (non-in-scrub) pages currently in `pool`. Caller holds `pool->lock`. */
+/* Poppable pages currently in `pool`: clean pages for a `clean_only` pool, otherwise all non-in-scrub pages.
+ * Caller holds `pool->lock`. */
 static inline u64 nv_rs_ho_pool_ready_pages_locked(const struct nv_rs_ho_pool *pool)
 {
+    if (pool->cfg->clean_only)
+        return pool->clean_pages;
     return pool->pages > pool->in_scrub_pages
                ? pool->pages - pool->in_scrub_pages
                : 0;
@@ -3345,7 +3358,7 @@ static bool nv_rs_ho_pool_can_reuse(struct nv_rs_ho_pool *pool, u64 count, u64 c
         u64 span = 1ULL << (pool->cfg->min_order + (unsigned int)oi);
 
         if (span <= count) {
-            u64 avail_o = pool->order_pages[oi];
+            u64 avail_o = pool->cfg->clean_only ? pool->clean_by_order[oi] : pool->order_pages[oi];
 
             avail_fit += avail_o;
             if (rem >= span && avail_o >= span) {
@@ -3480,12 +3493,17 @@ static u64 nv_rs_ho_pool_detach_locked(struct nv_rs_ho_pool *pool,
             while (!list_empty(&lists[oi]) && detached < target_pages) {
                 struct nv_rs_ho_chunk *c =
                     list_first_entry(&lists[oi], struct nv_rs_ho_chunk, node);
-                if (min_keep_avail > 0 &&
+                /* Dirty chunks are not in the reserve, so only clean chunks are held back for it. */
+                if ((dirty_pass == 1 || !pool->cfg->clean_only) && min_keep_avail > 0 &&
                     (avail_after < min_keep_avail || avail_after - min_keep_avail < c->nr_pages))
                     break;
                 list_move_tail(&c->node, reclaim);
                 pool->order_pages[oi] -= c->nr_pages;
                 pool->pages -= c->nr_pages;
+                if (dirty_pass == 1) {
+                    pool->clean_by_order[oi] -= c->nr_pages;
+                    pool->clean_pages -= c->nr_pages;
+                }
                 nv_rs_ho_pool_mod_reclaimable(pool, c->head, -(long)c->nr_pages);
                 avail_after = nv_rs_ho_pool_ready_pages_locked(pool);
                 detached += c->nr_pages;
@@ -3547,6 +3565,9 @@ static bool nv_rs_ho_pool_scrub_finish(struct nv_rs_ho_pool *pool,
     atomic64_sub((s64)chunk->nr_pages, &pool->in_scrub_total);
     pool->order_pages[chunk->order_idx] += chunk->nr_pages;
     if (completed && !atomic_read(&pool->stopping)) {
+        pool->clean_by_order[chunk->order_idx] += chunk->nr_pages;
+        pool->clean_pages += chunk->nr_pages;
+        pool->scrubbed_pages += chunk->nr_pages;
         list_add(&chunk->node, &pool->clean_list[chunk->order_idx]);
     } else {
         list_add(&chunk->node, &pool->dirty_list[chunk->order_idx]);
@@ -3757,7 +3778,7 @@ static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out
         if (mode == NV_RS_HO_POP_FRESH_O9_NEXT && span < (1ULL << NV_RS_HO_MAX_ORDER) &&
             remain >= (1ULL << NV_RS_HO_MAX_ORDER))
             break;
-        for (dirty_pass = 0; dirty_pass < 2; dirty_pass++) {
+        for (dirty_pass = 0; dirty_pass < (pool->cfg->clean_only ? 1U : 2U); dirty_pass++) {
             struct list_head *head = dirty_pass == 0 ? &pool->clean_list[oi]
                                                      : &pool->dirty_list[oi];
 
@@ -3767,14 +3788,20 @@ static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out
                 list_move_tail(&chunk->node, &picked_chunks);
                 pool->order_pages[oi] -= span;
                 pool->pages -= span;
+                if (!chunk->dirty) {
+                    pool->clean_by_order[oi] -= span;
+                    pool->clean_pages -= span;
+                }
                 nv_rs_ho_pool_mod_reclaimable(pool, chunk->head, -(long)span);
                 remain -= span;
                 popped += span;
             }
         }
     }
-    if (popped)
+    if (popped) {
+        pool->reused_pages += popped;
         atomic64_sub((s64)popped, &pool->total);
+    }
     avail_after = nv_rs_ho_pool_ready_pages_locked(pool);
     spin_unlock(&pool->lock);
     if (popped) {
@@ -3984,9 +4011,13 @@ static void nv_rs_ho_pool_init(struct nv_rs_ho_pool *pool)
         INIT_LIST_HEAD(&pool->clean_list[oi]);
         INIT_LIST_HEAD(&pool->dirty_list[oi]);
         pool->order_pages[oi] = 0;
+        pool->clean_by_order[oi] = 0;
     }
     pool->pages = 0;
     pool->in_scrub_pages = 0;
+    pool->clean_pages = 0;
+    pool->scrubbed_pages = 0;
+    pool->reused_pages = 0;
     atomic64_set(&pool->total, 0);
     atomic64_set(&pool->in_scrub_total, 0);
     atomic64_set(&pool->pending_free_total, 0);
@@ -4085,6 +4116,31 @@ static void nv_rs_ho_pool_exit(struct nv_rs_ho_pool *pool)
     WARN_ON_ONCE(atomic64_read(&pool->in_scrub_total) != 0);
     smp_store_release(&pool->inited, false);
 }
+
+static int nv_rs_pat_stats_get(char *buf, const struct kernel_param *kp)
+{
+    u64 clean = 0, scrubbed = 0, reused = 0;
+
+    (void)kp;
+    /* Module parameters can be read before module init runs. The pool lock is set up in
+     * nv_rs_ho_pool_init(), so report zeros until `inited` is published. */
+    if (smp_load_acquire(&nv_rs_pat_pool.inited)) {
+        spin_lock(&nv_rs_pat_pool.lock);
+        clean = nv_rs_pat_pool.clean_pages;
+        scrubbed = nv_rs_pat_pool.scrubbed_pages;
+        reused = nv_rs_pat_pool.reused_pages;
+        spin_unlock(&nv_rs_pat_pool.lock);
+    }
+    return scnprintf(buf, PAGE_SIZE, "clean=%llu scrubbed=%llu reused=%llu\n",
+                     (unsigned long long)clean, (unsigned long long)scrubbed,
+                     (unsigned long long)reused);
+}
+
+static const struct kernel_param_ops nv_rs_pat_stats_ops = {
+    .get = nv_rs_pat_stats_get,
+};
+module_param_cb(pat_pool_stats, &nv_rs_pat_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(pat_pool_stats, "PAT pages ready now, scrubbed and reused since initialization");
 
 static u32 nv_rs_sysmem_pool_pop_pages(struct page **pages, u32 limit,
                                        enum nv_rs_pool_kind claim_kind, u64 *local_claim)
