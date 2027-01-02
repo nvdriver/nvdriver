@@ -64,9 +64,13 @@ if [ "$MODE" = post ] && [ "$BAD" -eq 0 ]; then
     trap 'rm -f "$SMI"' EXIT
     timeout -k 5 30 sudo -n nvidia-smi -L >"$SMI" 2>&1
     SMI_RC=$?
-    # NVML as root gives the UVM node mode 0666 (docs/INSTALL.md); dev mode wants it root-only.
-    if [ -e /dev/nvidia-rs-uvm ] && dev_mode_on; then
-        sudo -n chmod 0600 /dev/nvidia-rs-uvm || warn "cannot make /dev/nvidia-rs-uvm root-only again"
+    # NVML as root gives the UVM nodes mode 0666 (docs/INSTALL.md); dev mode wants them root-only.
+    if dev_mode_on; then
+        for n in /dev/nvidia-rs-uvm /dev/nvidia-rs-uvm-tools; do
+            if [ -e "$n" ]; then
+                sudo -n chmod 0600 "$n" || warn "cannot make $n root-only again"
+            fi
+        done
     fi
     if [ "$SMI_RC" -ne 0 ]; then
         MISSING=

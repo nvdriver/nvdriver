@@ -217,10 +217,12 @@ int main(int argc, char **argv)
            (unsigned int)nv_rs_uvm_device.mode);
     /* Minor 0 or the misc fallback; minor 1 only on top of minor 0. A failed step leaves nothing behind. */
     const unsigned int tools = TOOLS_CDEV | TOOLS_DEVICE;
+    assert(!fixture_fail || fixture_step >= fixture_fail);
     assert((live & ~tools) == (nv_rs_uvm_chardev ? (REGION | CDEV | DEVICE) : 0));
     assert((live & tools) == (nv_rs_uvm_tools_chardev ? tools : 0));
     assert(nv_rs_uvm_chardev || !nv_rs_uvm_tools_chardev);
-    printf("chardev=%%d misc=%%d\n", nv_rs_uvm_chardev != NULL, fixture_misc_calls);
+    printf("chardev=%%d tools_chardev=%%d misc=%%d\n",
+           nv_rs_uvm_chardev != NULL, nv_rs_uvm_tools_chardev != NULL, fixture_misc_calls);
     if (nv_rs_uvm_chardev) {
         nv_rs_uvm_chardev_destroy();
         assert(!live && !nv_rs_uvm_chardev && !nv_rs_uvm_tools_chardev);
@@ -285,44 +287,64 @@ class UvmSysfsCompatDefault(unittest.TestCase):
 
     def test_default_links_nvidia_uvm_when_nvdriver_owns_major_195(self):
         state = self.run_init(owns=1)
-        self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600, "chardev": 1, "misc": 0})
+        self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600,
+                                 "chardev": 1, "tools_chardev": 1, "misc": 0})
 
     def test_default_build_keeps_the_misc_device_and_no_alias(self):
         # Without the GPL opt-ins: no character device (-EOPNOTSUPP) and no sysfs alias.
         state = self.run_init(owns=1, binary=self.default_binary)
-        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 1, "mode": 0o600, "chardev": 0, "misc": 1})
+        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 1, "mode": 0o600,
+                                 "chardev": 0, "tools_chardev": 0, "misc": 1})
 
     def test_explicit_disable_keeps_link_off(self):
         state = self.run_init(owns=1, disable=True)
-        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 0, "mode": 0o600, "chardev": 0, "misc": 1})
+        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 0, "mode": 0o600,
+                                 "chardev": 0, "tools_chardev": 0, "misc": 1})
 
     def test_link_stays_off_when_stock_owns_major_195(self):
         state = self.run_init(owns=0)
-        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 1, "mode": 0o600, "chardev": 0, "misc": 1})
+        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 1, "mode": 0o600,
+                                 "chardev": 0, "tools_chardev": 0, "misc": 1})
 
     def test_failed_link_leaves_state_unlinked(self):
         state = self.run_init(owns=1, link_result=-17)
-        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 1, "param": 1, "mode": 0o600, "chardev": 1, "misc": 0})
+        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 1, "param": 1, "mode": 0o600,
+                                 "chardev": 1, "tools_chardev": 1, "misc": 0})
 
     def test_failed_character_device_falls_back_to_the_misc_device(self):
         for fail_step, step in enumerate(("class", "region", "cdev", "device"), 1):
             with self.subTest(step=step):
                 state = self.run_init(owns=1, fail_step=fail_step)
                 self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600,
-                                         "chardev": 0, "misc": 1})
+                                         "chardev": 0, "tools_chardev": 0, "misc": 1})
                 state = self.run_init(owns=1, fail_step=fail_step, misc_result=-16)
                 self.assertEqual(state, {"rc": -16, "linked": 0, "calls": 0, "param": 1, "mode": 0o600,
-                                         "chardev": 0, "misc": 1})
+                                         "chardev": 0, "tools_chardev": 0, "misc": 1})
 
     def test_failed_tools_node_keeps_minor_zero_served(self):
         for fail_step, step in enumerate(("tools_cdev", "tools_device"), 5):
             with self.subTest(step=step):
                 state = self.run_init(owns=1, fail_step=fail_step)
                 self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600,
-                                         "chardev": 1, "misc": 0})
+                                         "chardev": 1, "tools_chardev": 0, "misc": 0})
                 state = self.run_init(owns=1, fail_step=fail_step, misc_result=-16)
                 self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600,
-                                         "chardev": 1, "misc": 0})
+                                         "chardev": 1, "tools_chardev": 0, "misc": 0})
+
+    def test_scripts_know_the_tools_node_in_compat_subsystem(self):
+        for name in ("tools/install_desktop_boot.sh", "packaging/arch/62-nvdriver-dev.rules"):
+            rules = re.findall(r'(?m)^SUBSYSTEM=="([^"]*)", KERNEL=="([^"]*)"', (ROOT / name).read_text())
+            subsystems = {
+                sub for subs, kernel in rules
+                if "nvidia-rs-uvm-tools" in kernel.split("|") for sub in subs.split("|")
+            }
+            self.assertIn("nvidia-rs-compat", subsystems, name)
+        desktop = (ROOT / "tools/install_desktop_boot.sh").read_text()
+        trigger = desktop.split("--subsystem-match=nvidia-rs-compat ", 1)[1].split("|| true", 1)[0]
+        self.assertIn("--sysname-match='nvidia-rs-uvm-tools'", trigger)
+        self.assertIn("/sys/class/nvidia-rs-compat/nvidia-rs-uvm-tools", (ROOT / "tools/dev_mode.sh").read_text())
+        self.assertIn("/dev/nvidia-rs-uvm-tools", (ROOT / "tools/dev_mode.sh").read_text())
+        self.assertIn("/dev/nvidia-rs-uvm-tools", (ROOT / "tools/dev_health.sh").read_text())
 
     def test_scripts_know_the_node_in_both_subsystems(self):
         for name in ("tools/install_desktop_boot.sh", "packaging/arch/62-nvdriver-dev.rules"):
