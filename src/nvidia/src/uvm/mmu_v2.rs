@@ -486,7 +486,7 @@ mod tests {
 
     #[test]
     fn user_pte_cache_requires_a_writeback_owner() {
-        use crate::rmapi::memory::user_page_cache_allowed;
+        use crate::rmapi::memory::{user_page_cache_allowed, NoOs};
         for (owner, target, eligible) in [(1, 1, true), (1, 2, false), (1, 0, false), (0, 0, false)]
         {
             for default in [false, true] {
@@ -494,9 +494,16 @@ mod tests {
                     let (_, cached) =
                         external_mapping_attributes(0, policy, false, default).unwrap();
                     assert_eq!(
-                        cached && user_page_cache_allowed(owner, target, default),
-                        eligible && default && policy != 1,
+                        cached && eligible,
+                        eligible && (policy == 2 || (default && policy != 1)),
                     );
+                    assert!(!user_page_cache_allowed(
+                        owner,
+                        target,
+                        default,
+                        3,
+                        &mut NoOs,
+                    ));
                 }
             }
         }

@@ -362,6 +362,7 @@ struct Slot {
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
     retirement_pending: AtomicBool,
+    resuming_cached_pages: AtomicBool,
     pending_hbm_baseline: AtomicU32,
     /// The GPU's RUSD session ([`rusd_session_begin`]): 0 without a linked buffer. Read without the RM API lock by
     /// the hwmon adapter, so it lives in the slot, which is never freed.
@@ -386,6 +387,7 @@ const EMPTY: Slot = Slot {
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
     retirement_pending: AtomicBool::new(false),
+    resuming_cached_pages: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
     rusd_session: AtomicU32::new(0),
     vid_pte_clears: AtomicU64::new(0),
@@ -904,6 +906,10 @@ impl Slot {
         self.gpu_id.store(gpu_id, Ordering::Relaxed);
         self.dma_leaked.store(false, Ordering::Relaxed);
         self.retirement_pending.store(false, Ordering::Release);
+        self.resuming_cached_pages.store(
+            crate::rmapi_node::memory_os::suspended_cache_clean(gpu_id),
+            Ordering::Relaxed,
+        );
         self.state.store(BOOTING, Ordering::Release);
     }
 
@@ -7315,6 +7321,15 @@ pub(crate) fn get_hmm(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
+/// A cold boot can revoke the suspended writeback confirmation without the node lock.
+pub(crate) fn resuming_cached_pages(gpu: u32) -> bool {
+    SLOTS.iter().any(|slot| {
+        matches!(slot.state.load(Ordering::Acquire), BOOTING | BOOTING_SUSPEND_LOST)
+            && slot.gpu_id.load(Ordering::Relaxed) == gpu
+            && slot.resuming_cached_pages.load(Ordering::Relaxed)
+    })
+}
+
 /// The GA10x GPU `gpu_id`, once published.
 pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     for s in SLOTS.iter() {
@@ -8459,7 +8474,7 @@ fn boot(
                 run_ga10x_pcie_gen_hook,
             );
         }
-        state.cache_owner = gpu_id;
+        state.get().cache_owner = gpu_id;
         g.gsp = match ga10x_gsp::boot(state, pci, suspend_gen) {
             Ok(mut gsp) => {
                 ga10x_gsp::clear_pcie_gen_hook(&mut gsp);
@@ -10125,6 +10140,10 @@ mod tests {
         assert!(suspended_cache_clean(7));
         ga10x_gsp::invalidate_before_cot_launch(7);
         assert!(!suspended_cache_clean(7));
+        assert!(resuming_cached_pages(7));
+        assert!(!resuming_cached_pages(8));
+        SLOTS[0].finish_teardown(0, 0, false, 0);
+        assert!(!resuming_cached_pages(7));
         assert!(suspended_cache_clean(8));
         SLOTS[1].begin_boot(8);
         assert!(suspended_cache_clean(8));

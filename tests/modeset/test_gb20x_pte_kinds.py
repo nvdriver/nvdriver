@@ -45,7 +45,8 @@ class Gb20xPteKinds(unittest.TestCase):
         for name, arm in zip(names, arms):
             if name not in ("Video", "System", "UserPages"):
                 continue
-            resolved = arm.find("resolve_mapping_pte_attrs(")
+            resolver = "user_page_pte_attrs(" if name == "UserPages" else "resolve_mapping_pte_attrs("
+            resolved = arm.find(resolver)
             filtered = arm.find("let kind = gpu_pte_kind(g, kind);")
             self.assertNotEqual(resolved, -1, name)
             self.assertNotEqual(filtered, -1, f"{name}: kind not filtered for GB20x")

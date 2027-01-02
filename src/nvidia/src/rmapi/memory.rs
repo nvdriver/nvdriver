@@ -10627,8 +10627,17 @@ pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
 
 /// Only the allocation GPU can confirm writeback on release. Neither
 /// ForceCached nor an unidentified VA space may add a new cache owner.
-pub fn user_page_cache_allowed(owner: u32, target: u32, gpu_cacheable: bool) -> bool {
-    gpu_cacheable && owner != 0 && owner == target
+pub fn user_page_cache_allowed(
+    owner: u32,
+    target: u32,
+    gpu_cacheable: bool,
+    pages: OsToken,
+    os: &mut dyn OsMemory,
+) -> bool {
+    owner != 0
+        && owner == target
+        && os.supports_user_page_cache(owner)
+        && (gpu_cacheable || os.user_page_cache_override(pages, Some(true)))
 }
 
 /// Inherit the uncached default on a foreign GPU. A forced cached
@@ -10646,7 +10655,7 @@ pub fn user_page_pte_attrs(
     pages: OsToken,
     os: &mut dyn OsMemory,
 ) -> Result<(u8, bool, bool), NvStatus> {
-    let eligible = user_page_cache_allowed(owner, target, gpu_cacheable);
+    let eligible = gpu_cacheable && owner == target;
     let attrs = resolve_mapping_pte_attrs(
         turing_plus,
         flags,
@@ -10656,10 +10665,7 @@ pub fn user_page_pte_attrs(
         pte_kind,
         virt_kind,
     )?;
-    if !attrs.2
-        && (!user_page_cache_allowed(owner, target, os.supports_user_page_cache(owner))
-            || (!gpu_cacheable && !os.user_page_cache_override(pages, Some(true))))
-    {
+    if !attrs.2 && !user_page_cache_allowed(owner, target, gpu_cacheable, pages, os) {
         return Err(status::NOT_SUPPORTED);
     }
     Ok(attrs)

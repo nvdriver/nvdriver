@@ -3419,7 +3419,13 @@ pub(crate) struct ExternalMemory {
 impl ExternalMemory {
     pub(crate) fn allows_cache_on(&self, target: u32) -> bool {
         !self.user_pages
-            || nv_rs_core::rmapi::memory::user_page_cache_allowed(self.gpu, target, self.gpu_cacheable)
+            || nv_rs_core::rmapi::memory::user_page_cache_allowed(
+                self.gpu,
+                target,
+                self.gpu_cacheable,
+                self.address,
+                &mut memory_os::KernelOs,
+            )
     }
 }
 
@@ -24352,6 +24358,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
         {
             if owner == RETAINED_GSP_CLOSE_OWNER {
                 return 0;
+            }
+            // Retry before mutating any state. Boot needs the node mutex to publish.
+            if (*node).has_pending_user_page_export(
+                owner,
+                &mut KernelOs,
+                crate::ga10x::resuming_cached_pages,
+            ) {
+                return -11; // EAGAIN
             }
             // Before `gsp_route::close` begins mutating client routing or non-stall action masks: the
             // IRQ thread runs for every slot until Rust teardown and the new table are complete under

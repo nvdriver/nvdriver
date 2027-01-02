@@ -366,17 +366,12 @@ impl PinFailures {
 
 static PIN_FAILURES: PinFailures = PinFailures::new();
 
-pub(super) fn user_pins_quarantined() -> bool {
-    PIN_FAILURES.owners.0.iter().any(|id| id.load(Ordering::Acquire) != 0)
-}
+// An unavailable GPU can strand a pin without a failed hardware operation.
+static UNCONFIRMED_PIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// The node mutex keeps the published GPU alive until eviction completes.
-fn evict_sysmem(_gpu: u32) -> bool {
-    #[cfg(not(nv_rs_edu_guest))]
-    if let Some(g) = crate::ga10x::get(_gpu).filter(|g| g.is_gb20x()) {
-        return evict_sysmem_regs(g.mem.regs);
-    }
-    false
+pub(super) fn user_pins_quarantined() -> bool {
+    UNCONFIRMED_PIN.load(Ordering::Acquire)
+        || PIN_FAILURES.owners.0.iter().any(|id| id.load(Ordering::Acquire) != 0)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -815,13 +810,21 @@ impl OsMemory for KernelOs {
         unsafe { nv_rs_rmapi_user_page_cache_override(pages, mark.is_some(), mark.unwrap_or(false)) }
     }
     fn flush_user_page_cache(&mut self, gpu: u32) -> bool {
-        PIN_FAILURES.flush(gpu, || {
-            #[cfg(not(nv_rs_edu_guest))]
+        if PIN_FAILURES.blocked(gpu) {
+            return false;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
             if suspended_cache_clean(gpu) {
                 return true;
             }
-            evict_sysmem(gpu)
-        })
+            // The node mutex keeps the published GPU alive through eviction.
+            if let Some(g) = crate::ga10x::get(gpu).filter(|g| g.is_gb20x()) {
+                return flush_retiring_user_pages(gpu, g.mem.regs);
+            }
+        }
+        UNCONFIRMED_PIN.store(true, Ordering::Release);
+        false
     }
     /// `memdescFlushGpuCaches` for a GPU-cacheable system-memory free: GSP-RM families run their
     /// architecture-matched sysmembar plus `kmemsysCacheOp_{GM200,GH100}` in

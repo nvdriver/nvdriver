@@ -7537,6 +7537,31 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    pub fn has_pending_user_page_export(
+        &self,
+        owner: u64,
+        os: &mut dyn OsMemory,
+        pending: impl Fn(u32) -> bool,
+    ) -> bool {
+        self.exports.slots.iter().flatten().any(|slot| {
+            if slot.fd_owner != owner {
+                return false;
+            }
+            let Some(obj) = slot.mem.as_ref() else {
+                return false;
+            };
+            let Backing::UserPages {
+                pages,
+                gpu_cacheable,
+                ..
+            } = obj.backing
+            else {
+                return false;
+            };
+            pending(obj.gpu) && (gpu_cacheable || os.user_page_cache_override(pages, None))
+        })
+    }
+
     /// The file `owner` (of either node kind) was closed: its clients are freed.
     pub fn close(&mut self, owner: u64) -> usize {
         self.close_with(&mut NoOs, owner)
@@ -10608,6 +10633,9 @@ mod version_negotiation_tests {
             panic!()
         };
         *gpu_cacheable = true;
+        let owner = os.export_owner;
+        assert!(node.has_pending_user_page_export(owner, &mut os, |id| id == gpu));
+        assert!(!node.has_pending_user_page_export(owner, &mut os, |_| false));
         let mut attempts = 0;
         for success in [false, true] {
             node.retire_user_page_cache(gpu, &mut os, || {
@@ -10620,7 +10648,9 @@ mod version_negotiation_tests {
             );
         }
         assert_eq!(attempts, 2);
+        assert!(!node.has_pending_user_page_export(owner, &mut os, |_| true));
         assert!(os.user_page_cache_override(0xCAFE, Some(true)));
+        assert!(node.has_pending_user_page_export(owner, &mut os, |_| true));
         node.retire_user_page_cache(gpu, &mut os, || false);
         assert!(os.user_page_cache_override(0xCAFE, None));
         node.retire_user_page_cache(gpu, &mut os, || true);

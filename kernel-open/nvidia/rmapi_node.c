@@ -12917,7 +12917,11 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     bool had_map;
     (void)inode;
     nv_rs_rmapi_lock_acquire();
-    nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
+    while (nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner) == -EAGAIN) {
+        mutex_unlock(&nv_rs_rmapi_lock);
+        msleep(1);
+        nv_rs_rmapi_lock_acquire();
+    }
     if (context->gpu >= 0 &&
         nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);

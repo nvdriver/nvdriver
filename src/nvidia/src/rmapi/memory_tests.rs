@@ -327,6 +327,15 @@ fn imported_pages_release_respects_gpu_cacheability() {
             duped: false,
         };
         if override_cache {
+            use super::memory::user_page_cache_allowed;
+            assert!(!user_page_cache_allowed(1, 2, false, 3, &mut os));
+            assert!(!user_page_cache_allowed(2, 2, false, 3, &mut os));
+            assert_eq!(os.cached_override, None);
+            let (_, cached) =
+                crate::uvm::mmu_v2::external_mapping_attributes(0, 2, false, false).unwrap();
+            assert!(cached && user_page_cache_allowed(1, 1, false, 3, &mut os));
+            assert_eq!(os.cached_override, Some(3));
+            os.cached_override = None;
             let mut attrs = |owner, target, flags| {
                 super::memory::user_page_pte_attrs(
                     true, flags, 0, 0, 0, owner, target, false, 3, &mut os,
