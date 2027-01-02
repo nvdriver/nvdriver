@@ -55,6 +55,9 @@ def correlate(transfers, profile):
         a, b = interval(sample)
         if a < last_start:
             raise ValueError("link samples out of order")
+        # The profiler reads samples one after another, so a repeated start is the same record again.
+        if a == last_start:
+            raise ValueError("duplicate link sample")
         last_start = a
         links = sample["links"]
         if not links or canonical_bdf(links[0]["bdf"]) != bdf:
