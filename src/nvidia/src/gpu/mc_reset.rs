@@ -309,7 +309,7 @@ fn full_reset<S: Services>(
     keep_engine_2: bool,
 ) -> Result<(), NvStatus> {
     let alternate = inputs.gpu_52fc && inputs.gpu_6d29;
-    // stock divergence SD-5661: fail closed on PRI-fault or bus-loss PMC_ENABLE reads.
+    // stock divergence SD-5663: fail closed on PRI-fault or bus-loss PMC_ENABLE reads.
     let mut value = read32_checked(services, PMC_ENABLE)? & !(ENGINE_54_ENABLE | ENGINE_4_ENABLE);
     services.write32(PMC_ENABLE, value)?;
     services.delay_us(SETTLE_US)?;
@@ -319,7 +319,7 @@ fn full_reset<S: Services>(
     value |= ENGINE_54_ENABLE | ENGINE_4_ENABLE;
     services.write32(PMC_ENABLE, value)?;
     services.delay_us(SETTLE_US)?;
-    // stock divergence SD-5661: fail closed before latching a fault word into mc_1c0.
+    // stock divergence SD-5663: fail closed before latching a fault word into mc_1c0.
     let enabled = read32_checked(services, PMC_ENABLE)?;
     state.mc_1c0 = if alternate {
         enabled
@@ -346,7 +346,7 @@ fn full_reset<S: Services>(
         value &= 0xffef_ffff;
     }
     services.write32(PMC_ENABLE, value)?;
-    // stock divergence SD-5661: reserved PMC_ENABLE bits read back 0, so all-ones/PRI fault is invalid.
+    // stock divergence SD-5663: reserved PMC_ENABLE bits read back 0, so all-ones/PRI fault is invalid.
     state.gpu_de8 = read32_checked(services, PMC_ENABLE)?;
     Ok(())
 }
@@ -357,7 +357,7 @@ fn partial_reset<S: Services>(
     delay: u32,
     keep_engine_2: bool,
 ) -> Result<(), NvStatus> {
-    // stock divergence SD-5661: fail closed on PRI-fault or bus-loss PMC_ENABLE RMW entry read.
+    // stock divergence SD-5663: fail closed on PRI-fault or bus-loss PMC_ENABLE RMW entry read.
     let saved = read32_checked(services, PMC_ENABLE)?;
     let mut selected = 0;
     if engines.lists(0x54) {
@@ -387,7 +387,7 @@ fn partial_reset<S: Services>(
 /// Chip-gated `_nv043609rm(gpu, mc, engines, delay)` for GV100 (`McChip::Gv100`)
 /// and GP104 (`McChip::Gp104`). Returns the executed original status, which is
 /// always success. A provider failure (or a PRI-fault/bus-loss `PMC_ENABLE`
-/// readback, returning `INVALID_STATE` under `SD-5661`) is the outer error;
+/// readback, returning `INVALID_STATE` under `SD-5663`) is the outer error;
 /// `state` then holds the stores made up to that point.
 pub fn reset_engines_for<S: Services>(
     chip: McChip,
@@ -472,7 +472,7 @@ pub trait Gm107Services: RegisterIo {
 /// GM107 OBJMC+130 (_nv043608rm), all engines, for first-owner VBIOS POST.
 /// The caller runs OBJBUS+220 after this returns successfully. If a provider
 /// fails during reset, a `PMC_ENABLE` read returns a PRI-fault or bus-loss word
-/// (`INVALID_STATE`, `SD-5661`), or the interrupt snapshot needs error recovery,
+/// (`INVALID_STATE`, `SD-5663`), or the interrupt snapshot needs error recovery,
 /// return before restoring bus mastering. Recover the device to a known state
 /// before retrying, since the next attempt samples the current PCI command word.
 pub fn gm107_reset_all_engines(
@@ -483,7 +483,7 @@ pub fn gm107_reset_all_engines(
     let command = services.read32(PCI_COMMAND)?;
     services.write32(PCI_COMMAND, command & !PCI_COMMAND_BUS_MASTER)?;
 
-    // stock divergence SD-5661: fail closed on PRI-fault or bus-loss PMC_ENABLE reads.
+    // stock divergence SD-5663: fail closed on PRI-fault or bus-loss PMC_ENABLE reads.
     let mut enable = (read32_checked(services, PMC_ENABLE)? & !ENGINE_4_ENABLE) | ENGINE_1_ENABLE;
     if !inputs.skip_gr_reset {
         enable &= !ENGINE_54_ENABLE;
@@ -497,7 +497,7 @@ pub fn gm107_reset_all_engines(
     services.write32(PMC_ENABLE, enable)?;
     services.delay_us(SETTLE_US)?;
 
-    // stock divergence SD-5661: fail closed before latching a fault word into mc_1c0.
+    // stock divergence SD-5663: fail closed before latching a fault word into mc_1c0.
     let mut mc_1c0 = read32_checked(services, PMC_ENABLE)? | 0x2000_000c;
     if !inputs.alternate {
         mc_1c0 |= ALTERNATE_ENABLE;
@@ -521,7 +521,7 @@ pub fn gm107_reset_all_engines(
         enable &= !ALTERNATE_ENABLE;
     }
     services.write32(PMC_ENABLE, enable)?;
-    // stock divergence SD-5661: reserved PMC_ENABLE bits read back 0, so all-ones/PRI fault is invalid.
+    // stock divergence SD-5663: reserved PMC_ENABLE bits read back 0, so all-ones/PRI fault is invalid.
     let gpu_de8 = read32_checked(services, PMC_ENABLE)?;
     services.write32(PCI_COMMAND, command)?;
     Ok(Gm107State {
@@ -789,7 +789,7 @@ mod tests {
 
     #[test]
     fn partial_reset_leaves_the_engine_d_bit_clear() {
-        // Use a realistic non-fault PMC_ENABLE word (0xffff_ffff is rejected as bus loss, SD-5661).
+        // Use a realistic non-fault PMC_ENABLE word (0xffff_ffff is rejected as bus loss, SD-5663).
         let mut model = Model::new(&[0x10_0506, 0x1fec_dff1]);
         let mut state = UNSET;
         let engines = EngineList([1 << 0xd | 1 << 4, 0, 0]);
@@ -818,7 +818,7 @@ mod tests {
 
     #[test]
     fn unavailable_timer_stops_with_bus_mastering_still_off() {
-        // Use a realistic non-fault PMC_ENABLE word (0xffff_ffff is rejected as bus loss, SD-5661).
+        // Use a realistic non-fault PMC_ENABLE word (0xffff_ffff is rejected as bus loss, SD-5663).
         let mut model = Model::new(&[0x10_0506, 0x1fec_dff1]);
         model.fail_timer = true;
         let mut state = UNSET;
@@ -924,7 +924,7 @@ mod tests {
         // Partial reset on GP104 uses the same `_nv043605rm` (`OBJMC+0x138`) loop `0..0x14`:
         // CE5 (`0x14`, descriptor `0x793c_eb05`) succeeds while absent CE6 (`0x15`, descriptor
         // `0x793c_eb06`) returns a FIFO error that logs and stops the CE loop without failing reset.
-        // Use a realistic non-fault PMC_ENABLE word (0xffff_ffff is rejected as bus loss, SD-5661).
+        // Use a realistic non-fault PMC_ENABLE word (0xffff_ffff is rejected as bus loss, SD-5663).
         let mut partial_model = Model::new(&[0x10_0506, 0x1fec_dff1]);
         partial_model.fifo_base = 6;
         partial_model.fifo_fail = 6;
@@ -1286,7 +1286,7 @@ mod tests {
 
     /// Returns the expected trace prefix and zero-based `PMC_ENABLE` read index
     /// through the first `PMC_ENABLE` read that replays a PRI-fault or bus-loss
-    /// word (`SD-5661`), matching `falcon_ls_start_tests::checked_read_fault_prefix`.
+    /// word (`SD-5663`), matching `falcon_ls_start_tests::checked_read_fault_prefix`.
     fn pmc_enable_fault_prefix(expected: &str) -> Option<(String, usize)> {
         let tokens: Vec<&str> = expected.split_whitespace().collect();
         let mut pmc_read_index = 0;
