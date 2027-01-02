@@ -116,12 +116,12 @@ const char *nv_rs_ga10x_nvlink(void)
     return ga10x_nvlink ? ga10x_nvlink : "off";
 }
 
-/* Off by default while it is checked on hardware: stock sends this remap at every boot (nvlink_ce.rs state_load). */
+/* Off by default while it is checked on hardware: independent of NVLink discovery (nvlink_ce.rs state_load). */
 static bool ga10x_ce_remap;
 module_param(ga10x_ce_remap, bool, 0444);
-MODULE_PARM_DESC(ga10x_ce_remap, "GA102-GA107 on GSP-RM: send the copy-engine PCE-LCE remap stock's CE StateLoad "
-                 "sends at boot (the DECOMP PCE config query, then the class DB, hub PCE masks, sysmem link mask, "
-                 "the map, the class DB again); a failure is logged and the boot goes on (default: 0, experimental). "
+MODULE_PARM_DESC(ga10x_ce_remap, "GA102-GA107 on GSP-RM: send the copy-engine PCE-LCE remap at boot "
+                 "even without NVLink (the DECOMP PCE config query, then the class DB, hub PCE masks, sysmem link mask, "
+                 "the map, the class DB again); overall status is logged and the boot goes on (default: 0, experimental). "
                  "See docs/MODULE_PARAMETERS.md");
 
 bool nv_rs_ga10x_ce_remap(void);

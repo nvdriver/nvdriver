@@ -5179,8 +5179,9 @@ impl Ga10xGpu {
     /// DECOMP PCE config query, then the PCE-LCE remap with no NVLink peer, on GSP-RM's internal client. Off by
     /// default; it runs only while GSP-RM has answered every request of this boot, optional ones included
     /// ([`Self::nvlink_boot_budget_spent`]'s rule), and stops at its first transport error. Its requests are optional:
-    /// one left unanswered is not counted toward giving GSP-RM up. A refused query or remap is logged and the boot goes on (stock
-    /// fails its StateLoad on either; stock divergence SD-305). The map is kept for the NVLink library.
+    /// one left unanswered is not counted toward giving GSP-RM up. The DECOMP and overall remap statuses are logged.
+    /// The boot continues and the computed map is kept for the NVLink library. This opt-in requests auto-config
+    /// independently of NVLink presence (stock divergence SD-3067).
     #[inline(never)]
     fn ce_state_load(&mut self) {
         // SAFETY: no arguments; reads a module parameter.
@@ -11085,8 +11086,25 @@ pub(crate) mod tests {
                 assert_eq!(writes, 0, "{counted} {optional}");
             }
         }
+        // SD-3067: even a known discovery refusal leaves the explicit CE opt-in in effect.
+        let mut refused = std::vec![0u8; RM_CONTROL_HEADER_BYTES + 1056];
+        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        let sent = crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &refused)], |gsp| {
+            crate::ga10x::with_test_control_gpu(0x0007_0210, &mut *gsp, || {
+                let g = crate::ga10x::get(0x0007_0210).unwrap();
+                g.test_set_ga102();
+                g.nvlink_discover();
+                assert!(!g.nvlink.present);
+                g.ce_state_load();
+            });
+            let writes = gsp.test_cmdq_writes();
+            nvlink_sent(gsp, writes)
+        });
         // SAFETY: as above.
         unsafe { fixture_set_ga10x_ce_remap(false) };
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0, nvlink_gsp::CMD_GET_NVLINK_DEVICE_INFO);
+        assert_eq!(sent[1].0, nvlink_ce::CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE);
     }
 
     /// `ga10x_nvlink` off (the default) or an unknown value: the boot step sends no control at all.
