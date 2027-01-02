@@ -119,6 +119,7 @@ pub(super) struct RecordingEngine {
     allow_vram_dma_map: bool,
     can_recover_retained_gr: bool,
     reserved_group_range: Option<(u32, u32)>,
+    gp107_ramfc: bool,
     pre_volta_ramfc: Option<crate::rmapi::channel_image::PreVoltaRamfc>,
     instances: u64,
     /// Method buffers the core handed back for reuse.
@@ -199,6 +200,7 @@ impl Default for RecordingEngine {
             allow_vram_dma_map: false,
             can_recover_retained_gr: false,
             reserved_group_range: None,
+            gp107_ramfc: false,
             pre_volta_ramfc: None,
             instances: 0,
             bar0: BTreeMap::new(),
@@ -257,6 +259,9 @@ impl Engine for RecordingEngine {
     fn group_id_reserved(&self, _: u32, group: u32) -> bool {
         self.reserved_group_range
             .is_some_and(|(base, end)| (base..end).contains(&group))
+    }
+    fn uses_gp107_ramfc(&self, _: u32) -> bool {
+        self.gp107_ramfc
     }
     fn pre_volta_ramfc(&self, _: u32) -> Option<crate::rmapi::channel_image::PreVoltaRamfc> {
         self.pre_volta_ramfc
@@ -6886,7 +6891,7 @@ fn gp107_client_ramfc_matches_nvidia() {
         facts.video = v100().facts.unwrap().video;
         world.node.gpus.set_facts(GPU, facts).unwrap();
         world.who.admin = admin;
-        world.engine.pre_volta_ramfc = Some(image::PreVoltaRamfc::Pascal);
+        world.engine.gp107_ramfc = true;
         world.engine.max_subcontexts = 2;
         world.engine.pascal_pool = Some(0xfee0_0000);
         world.populate(world.client);

@@ -432,6 +432,11 @@ pub trait Engine {
         None
     }
 
+    /// Select the GP107 RAMFC layout on this GPU.
+    fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// Whether the signed Pascal runtime owns the channel's RAMFC and compute-preemption
     /// path on `gpu`. `false` keeps the legacy `0x20801210` answer.
     fn uses_pascal_runtime_ramfc(&self, _gpu: u32) -> bool {
@@ -4471,9 +4476,10 @@ impl<A: RmAlloc> Table<A> {
             )))
         };
         let pre_volta = engine.pre_volta_ramfc(gpu);
+        let gp107 = engine.uses_gp107_ramfc(gpu);
         let mut result =
             image::directory_words(base, limit, &mut |op| apply(engine, gpu, instance, op));
-        if result == status::OK && mmu_v1_chip.is_none() && pre_volta.is_none() {
+        if result == status::OK && mmu_v1_chip.is_none() && pre_volta.is_none() && !gp107 {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }
@@ -4503,7 +4509,9 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = if let Some(layout) = pre_volta {
+            result = if gp107 {
+                image::gp107_ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            } else if let Some(layout) = pre_volta {
                 image::ramfc_words_pre_volta(&parameters, layout, &mut |op| {
                     apply(engine, gpu, instance, op)
                 })
