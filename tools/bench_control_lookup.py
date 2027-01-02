@@ -5,6 +5,8 @@
 Run: python3 tools/bench_control_lookup.py BASE_REF
 No GPU access or special host configuration is needed. Linux CPU affinity is
 optional. Results measure only the fallback lookup, not complete RM dispatch.
+The report records the candidate HEAD before reading sources and whether the
+two measured inputs match that commit byte for byte.
 """
 import argparse
 import csv
@@ -166,18 +168,33 @@ def main():
     )
     if not linear_baseline(base_server):
         parser.error("baseline does not use the linear fallback under test")
+    candidate_head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=GIT_TIMEOUT
+    ).strip()
     table = (ROOT / TABLE).read_bytes()
     if table != subprocess.check_output(
         ["git", "show", f"{base}:{TABLE}"], cwd=ROOT, timeout=GIT_TIMEOUT
     ):
         parser.error("control method tables differ; choose a matching baseline")
     lookup = (ROOT / LOOKUP).read_bytes()
+    head_paths = subprocess.check_output(
+        ["git", "ls-tree", "--name-only", "-z", candidate_head, "--", TABLE, LOOKUP],
+        cwd=ROOT, text=True, timeout=GIT_TIMEOUT,
+    )
+    head_sources = {
+        path: subprocess.check_output(
+            ["git", "show", f"{candidate_head}:{path}"], cwd=ROOT, timeout=GIT_TIMEOUT,
+        )
+        for path in head_paths.split("\0") if path
+    }
+    candidate_matches_head = head_sources == {TABLE: table, LOOKUP: lookup}
+    harness = HARNESS.encode("utf-8")
     with tempfile.TemporaryDirectory(prefix="nvdriver-control-bench-") as tmp:
         work = Path(tmp)
         (work / "control_table.rs").write_bytes(table)
         (work / "control_lookup.rs").write_bytes(lookup)
         (work / "rmapi").mkdir()
-        (work / "bench.rs").write_text(HARNESS)
+        (work / "bench.rs").write_bytes(harness)
         run_in_process_group([
             "rustc", "--edition", "2024", "-C", "opt-level=2",
             "-C", "overflow-checks=yes", "-C", "codegen-units=1",
@@ -207,7 +224,9 @@ def main():
         }
     print(json.dumps({
         "baseline": base, "table_sha256": hashlib.sha256(table).hexdigest(),
+        "candidate_head": candidate_head, "candidate_matches_head": candidate_matches_head,
         "candidate_sha256": hashlib.sha256(lookup).hexdigest(),
+        "harness_sha256": hashlib.sha256(harness).hexdigest(),
         "architecture": platform.machine(), "cpu_model": cpu_model(), "cpu_affinity": args.cpu,
         "kernel_release": platform.release(),
         "rustc": subprocess.check_output(
