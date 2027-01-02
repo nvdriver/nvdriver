@@ -857,6 +857,37 @@ fn shadow_gsp_dma_is_where_refresh_shadow_reads_for_any_page_size() {
 }
 
 #[test]
+fn failed_link_arms_bounded_core_worker_without_clients() {
+    for failure in [REFUSED, UNCONFIRMED] {
+        let mut t = table();
+        t.add_kernel_mask(GPU, KERNEL_TELEMETRY_MASK);
+        let mut scheduled = None;
+        t.link_and_schedule(
+            GPU,
+            |_, r| if r.mask == 0 { status::OK } else { failure },
+            |ms| scheduled = Some(ms),
+        );
+        assert_eq!(scheduled, Some(500));
+        for attempt in 1..=RECONCILE_RETRIES {
+            let next = t.retry_core(|gpu, r| {
+                assert_eq!((gpu, r), (GPU, req(CORE_TELEMETRY_MASK, 500)));
+                failure
+            });
+            assert_eq!(next, (attempt < RECONCILE_RETRIES).then_some(500));
+        }
+        assert_eq!(t.retry_core(|_, _| unreachable!()), None);
+
+        t.add_kernel_mask(GPU, KERNEL_TELEMETRY_MASK);
+        t.link_and_schedule(GPU, |_, _| UNCONFIRMED, |_| {});
+        let mut gsp = Gsp::new();
+        assert_eq!(t.retry_core(gsp.send()), None);
+        assert_eq!(gsp.sent, [(GPU, req(CORE_TELEMETRY_MASK, 500))]);
+        assert!(t.kernel_subscribed(GPU, CORE_TELEMETRY_MASK));
+        t.link_and_schedule(GPU, |_, _| status::OK, |_| panic!("unexpected retry"));
+    }
+}
+
+#[test]
 fn refused_expanded_link_defers_core_until_reconcile() {
     let mut t = table();
     t.add_kernel_mask(GPU, KERNEL_TELEMETRY_MASK);

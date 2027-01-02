@@ -769,6 +769,12 @@ pub struct Buffer {
     reconcile_failures: u8,
 }
 
+impl Buffer {
+    fn core_retry_pending(&self) -> bool {
+        self.dirty && self.kernel_mask == CORE_TELEMETRY_MASK && self.kernel_mask & !self.last_mask != 0
+    }
+}
+
 /// How many consecutive failed reconcile updates of a GPU stay pending: reconcile runs after every escape, so a
 /// GSP-RM that keeps refusing or timing out must not cost every later escape an RPC. After that the GPU's next
 /// poll request (or a new GSP-RM link) brings the state back.
@@ -1258,9 +1264,7 @@ impl<A: RmAlloc> Table<A> {
         // Optional core-telemetry retry is scoped strictly to reconciliation so foreground
         // object allocations/controls never transmit unconfirmed kernel bits.
         let retry_core = if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
-            let retry = b.dirty
-                && b.kernel_mask == CORE_TELEMETRY_MASK
-                && b.kernel_mask & !b.last_mask != 0;
+            let retry = b.core_retry_pending();
             b.dirty = false;
             retry
         } else {
@@ -1354,6 +1358,35 @@ impl<A: RmAlloc> Table<A> {
             .copied()
     }
 
+    /// Arm the node worker only for a pending core subscription.
+    pub fn link_and_schedule(
+        &mut self,
+        gpu: u32,
+        send: impl FnMut(u32, PollRequest) -> NvStatus,
+        schedule: impl FnOnce(u32),
+    ) {
+        let _ = self.link(gpu, send);
+        if let Some(b) = self.buffer(gpu).filter(|b| b.core_retry_pending()) {
+            schedule(b.default_interval_ms.max(1));
+        }
+    }
+
+    /// One bounded reconciliation pass for pending core subscriptions only.
+    pub fn retry_core(&mut self, mut send: impl FnMut(u32, PollRequest) -> NvStatus) -> Option<u32> {
+        let mut next = None;
+        for i in 0..self.buffers.len() {
+            let Some(b) = self.buffers.as_slice()[i].filter(|b| b.core_retry_pending()) else {
+                continue;
+            };
+            self.reconcile_buffer_at(i, b.gpu, true, &mut send);
+            if self.buffers.as_slice()[i].is_some_and(|b| b.core_retry_pending()) {
+                let ms = b.default_interval_ms.max(1);
+                next = Some(next.map_or(ms, |old: u32| old.min(ms)));
+            }
+        }
+        next
+    }
+
     /// Whether [`Self::reconcile`] has work.
     pub fn needs_reconcile(&self) -> bool {
         self.buffers.iter().flatten().any(|b| b.dirty)
@@ -1428,10 +1461,14 @@ impl<A: RmAlloc> Table<A> {
         let no_objects = !self.objects.iter().flatten().any(|o| o.gpu == gpu);
         // Only a pure core retry from a known empty state can skip repair.
         // A freed object's bits may still be polled after a lost reply.
-        let empty_core_retry =
-            all_kernel && kernel == CORE_TELEMETRY_MASK && objects_confirmed && confirmed.mask == 0;
+        let empty_core_retry = no_objects
+            && all_kernel
+            && kernel == CORE_TELEMETRY_MASK
+            && objects_confirmed
+            && confirmed.mask == 0;
         if st != status::OK
-            && (st != UNCONFIRMED || (no_objects && !empty_core_retry))
+            && !empty_core_retry
+            && (st != UNCONFIRMED || no_objects)
             && union.mask & !objects.mask != 0
         {
             st = self.send_rpc(gpu, objects, &mut send, false);
@@ -1446,10 +1483,7 @@ impl<A: RmAlloc> Table<A> {
             // update an unanswered first request left owed (the fallback's) is settled — unless a deferred
             // core-telemetry retry is still owed and this foreground call deliberately skipped unconfirmed bits.
             if let Some(b) = self.buffer_mut(gpu) {
-                let core_retry_owed = !all_kernel
-                    && b.dirty
-                    && b.kernel_mask == CORE_TELEMETRY_MASK
-                    && b.kernel_mask & !b.last_mask != 0;
+                let core_retry_owed = !all_kernel && b.core_retry_pending();
                 if !core_retry_owed {
                     b.reconcile_failures = 0;
                     b.dirty = false;

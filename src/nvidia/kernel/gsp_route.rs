@@ -17495,10 +17495,17 @@ pub(crate) fn rusd_link(
     // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it. GSP-RM
     // 580 is told the interval once, in this first request (`_gpushareddataInitPollingFrequency`)
     let mut first = true;
-    let _ = node.classes.rusd.link(gpu, |_, req| {
-        let with_interval = core::mem::take(&mut first) || !shadow;
-        rusd_send_on(g, req, with_interval)
-    });
+    node.classes.rusd.link_and_schedule(
+        gpu,
+        |_, req| {
+            let with_interval = core::mem::take(&mut first) || !shadow;
+            rusd_send_on(g, req, with_interval)
+        },
+        |ms| {
+            // SAFETY: The caller holds the RM node lock and the worker checks teardown.
+            unsafe { nv_rs_rusd_schedule(ms) };
+        },
+    );
     rusd_refresh_gpu(node, gpu);
 }
 
@@ -17752,7 +17759,7 @@ fn rusd_shadow_interval(node: &Node) -> u32 {
 }
 
 /// [`rusd_refresh_gpu`] for every shadow some `0xde` object maps; returns when to call it again (ms), 0 when no
-/// shadow is mapped. The caller holds the RM API node's lock.
+/// shadow is mapped and no core retry is pending. The caller holds the RM API node's lock.
 pub(crate) fn rusd_refresh(node: &mut Node) -> u32 {
     let mut i = 0;
     loop {
@@ -17762,7 +17769,12 @@ pub(crate) fn rusd_refresh(node: &mut Node) -> u32 {
         rusd_refresh_gpu(node, b.gpu);
         i += 1;
     }
-    rusd_shadow_interval(node)
+    let shadow_ms = rusd_shadow_interval(node);
+    match node.classes.rusd.retry_core(rusd_send) {
+        Some(ms) if shadow_ms != 0 => ms.min(shadow_ms),
+        Some(ms) => ms,
+        None => shadow_ms,
+    }
 }
 
 /// A RUSD buffer's kernel mapping (one coherent DMA range, `alloc_shared_data`): `bytes` from `base`, the
