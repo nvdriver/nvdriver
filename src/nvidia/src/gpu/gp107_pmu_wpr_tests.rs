@@ -855,7 +855,7 @@ fn compose_pmu_clients_headless_retains_nvdec_and_omits_dpu() {
     // descriptor (bootloader_code_size == 0) is rejected by parse_checked itself (SD-3844),
     // and disjoint ranges [0..0x8000_0000) + [0x8000_0000..0x1_0000_0000) are rejected by
     // checked range arithmetic (valid disjoint ranges within 0..=u32::MAX cannot overflow
-    // the aggregate ucode_size), while legacy Segments::parse wraps ucode_size to 0.
+    // the aggregate ucode_size), while Segments::parse refuses the overflowing ucode_size (SD-3763).
     assert_eq!(
         super::super::lsf_entry::Segments::parse_checked(&empty_nvdec_seg, 0x400),
         Err(super::super::lsf_entry::Error::Descriptor)
@@ -870,10 +870,8 @@ fn compose_pmu_clients_headless_retains_nvdec_and_omits_dpu() {
         Err(super::super::lsf_entry::Error::Descriptor)
     );
     assert_eq!(
-        super::super::lsf_entry::Segments::parse(&wrap_only)
-            .unwrap()
-            .ucode_size,
-        0
+        super::super::lsf_entry::Segments::parse(&wrap_only),
+        Err(super::super::lsf_entry::Error::Overflow)
     );
 
     // Multi-application (count = 2) segment table exercises count-dependent code/data/tail indexing:

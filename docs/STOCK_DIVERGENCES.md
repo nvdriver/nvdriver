@@ -5856,6 +5856,18 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/kernel/ga10x_scrub.rs` (`publish_gp_put`, `alloc_userd`, comments `stock divergence SD-160`).
 - **Status:** open.
 
+## LSF entry headers
+
+### SD-3763 — Segment-table totals use checked arithmetic instead of wrapping
+
+- **Stock**: 580.178.04 `_nv043182rm` sums the segment-table `ucode_size` and `data_size` totals with wrapping 32-bit additions, so an overflowing table wraps to a small total.
+- **nvdriver**: `lsf_entry::Segments::parse` uses `checked_add` for every segment total and returns `Error::Overflow` when a sum exceeds `u32::MAX`; `wpr_blob` surfaces it as `Error::Entry(Error::Overflow)`.
+- **Why**: A wrapped total can pass the later image-bounds checks with a small size and admit a malformed segment table; rejecting the overflow fails closed before any Falcon image is placed.
+- **Stock's likely reason**: Guess: stock assumes the signed segment table fits the 32-bit header fields and does not guard the sums.
+- **Suspect it when**: A crafted or corrupt NVDEC segment table whose segment sizes sum past `u32::MAX` is refused with `Error::Entry(Error::Overflow)` where stock would wrap to a small `ucode_size` or `data_size`.
+- **Code**: `src/nvidia/src/gpu/lsf_entry.rs` (`Segments::parse`, comment `stock divergence SD-3763`).
+- **Status**: Open.
+
 ## VBIOS BIT token admission
 
 ### SD-3222: GP104 virtual-strap reader rejects narrow indexed and VGA virtual-register descriptors
@@ -7974,12 +7986,12 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 ## WPR segment table preflight
 ### SD-3844: GP107/GP102 NVDEC WPR composition rejects 32-bit segment-sum wrap-around and out-of-image offsets
 - **Stock:** 580.178.04 `_nv043182rm` accumulates NVDEC segment table (`Falcon +0x3d8`) ucode and data sizes using wrapping
-  32-bit addition (`lsf_entry::Segments::parse`) without rejecting wrapping sums or out-of-image segment offsets at the
+  32-bit addition without rejecting wrapping sums or out-of-image segment offsets at the
   segment-table parser boundary.
 - **nvdriver:** `gp107_wpr::compose_pmu_clients` validates NVDEC segment tables through `lsf_entry::Segments::parse_checked`
   during preflight, rejecting any 32-bit sum overflow or `(offset, size)` range extending past the supplied image length
   (including zero-sized ranges whose offset exceeds the image, nonzero `bootloader_code_offset`, overlapping non-empty segments, application counts above `MAX_CHECKED_APPLICATIONS` (32) to bound overlap checking to O(1), and empty descriptors with zero `bootloader_code_size`) before clearing the output WPR buffer. `Segments::parse`
-  remains unchanged for callers that require stock wrapping parity.
+  refuses only overflowing totals (SD-3763) and has no image-range or overlap checks.
 - **Why:** security hardening — a crafted or corrupted NVDEC segment descriptor whose sums wrap 32-bit arithmetic or point
   `bootloader_data_offset` past `image_bytes` would otherwise pass aggregate bounds checks and emit an invalid LSB header
   or overlapping WPR placement.

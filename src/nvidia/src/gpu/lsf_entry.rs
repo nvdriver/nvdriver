@@ -175,8 +175,7 @@ pub struct Segments {
 impl Segments {
     /// Word 1 is the bootloader code size, words 2 and 3 the offset and size
     /// of its data, word 4 the segment count `n`; `n` pairs follow from word
-    /// 6, then `n` more, then one word. The sums are the original's, wrapping
-    /// as its 32-bit arithmetic does.
+    /// 6, then `n` more, then one word. The totals must fit the 32-bit header fields.
     pub fn parse(record: &[u8]) -> Result<Self, Error> {
         Self::parse_inner(record, None)
     }
@@ -186,19 +185,23 @@ impl Segments {
     /// fits within `image_bytes` (including zero-sized offsets).
     ///
     /// Intentional hardening (stock divergence SD-3844): stock `_nv043182rm` uses wrapping
-    /// 32-bit addition (`Self::parse`), whereas WPR preflight rejects overflow/OOB descriptors.
+    /// 32-bit addition, which `Self::parse` refuses as SD-3763; this variant also rejects
+    /// out-of-bounds segments and overlaps.
     pub fn parse_checked(record: &[u8], image_bytes: u32) -> Result<Self, Error> {
         Self::parse_inner(record, Some(image_bytes))
     }
 
     fn parse_inner(record: &[u8], image_bytes: Option<u32>) -> Result<Self, Error> {
         let word = |index: usize| field(record, index * 4);
+        // Stock divergence SD-3763: the original wraps these 32-bit segment totals;
+        // refuse an overflow so a wrapped total never reaches the LSB header.
         let add = |acc: u32, term: u32| {
-            if image_bytes.is_some() {
-                acc.checked_add(term).ok_or(Error::Descriptor)
+            let overflow = if image_bytes.is_some() {
+                Error::Descriptor
             } else {
-                Ok(acc.wrapping_add(term))
-            }
+                Error::Overflow
+            };
+            acc.checked_add(term).ok_or(overflow)
         };
         let check_range = |offset: u32, size: u32| -> Result<(), Error> {
             if let Some(limit) = image_bytes {
@@ -212,7 +215,12 @@ impl Segments {
         let last = count
             .checked_mul(4)
             .and_then(|n| n.checked_add(6))
-            .filter(|index| index.checked_mul(4).is_some_and(|end| end < record.len()))
+            .filter(|index| {
+                index
+                    .checked_mul(4)
+                    .and_then(|start| start.checked_add(4))
+                    .is_some_and(|end| end <= record.len())
+            })
             .ok_or(Error::Descriptor)?;
         // Intentional hardening (SD-3844): cap checked application descriptors so the
         // pairwise overlap check below is bounded: at most 3 + 2 * 32 = 67 segments, i.e.
@@ -368,11 +376,11 @@ impl<'a> Entry<'a> {
     /// 256-byte bootloader-data area after its image; a segment-table client
     /// keeps the bootloader data inside the image and reserves nothing.
     pub fn place(&mut self, cursor: u32) -> Result<Placement, Error> {
-        let embedded = match self.format {
+        let embedded_boot_data = match self.format {
             Format::Loader(_) => None,
             Format::Segments(segments) => Some(segments.bootloader_data_offset),
         };
-        let placement = Placement::calculate(cursor, self.image_bytes, embedded)?;
+        let placement = Placement::calculate(cursor, self.image_bytes, embedded_boot_data)?;
         self.placement = Some(placement);
         Ok(placement)
     }
@@ -596,4 +604,51 @@ pub fn write_boot_descriptor(
         None,
         output,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::{Error, Segments};
+    use std::vec::Vec;
+
+    fn table(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn segment_table_rejects_truncated_trailing_word() {
+        // The trailing word starts at byte 40 and needs four bytes, so 41 bytes is short.
+        let mut bytes = table(&[0, u32::MAX, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+        bytes.truncate(41);
+        assert_eq!(Segments::parse(&bytes), Err(Error::Descriptor));
+    }
+
+    #[test]
+    fn segment_totals_reject_overflow() {
+        // Count 1: ucode at word 6, data at word 8, trailing word at word 10.
+        let parse = |words: [u32; 11]| Segments::parse(&table(&words));
+        assert_eq!(
+            parse([0, u32::MAX, 0, 0, 1, 0, 1, 0, 0, 0, 0]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            parse([0, 0, 0, 0, 1, 0, 1, 0, 0, 0, u32::MAX]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            parse([0, 0, 0, u32::MAX, 1, 0, 0, 0, 1, 0, 0]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            parse([0, u32::MAX - 1, 0, u32::MAX, 1, 0, 1, 0, 0, 0, 0]),
+            Ok(Segments {
+                ucode_size: u32::MAX,
+                data_size: u32::MAX,
+                bootloader_code_size: u32::MAX - 1,
+                bootloader_data_offset: 0,
+                bootloader_data_size: u32::MAX,
+            })
+        );
+    }
 }
