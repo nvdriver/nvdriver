@@ -29,6 +29,22 @@ def api_outcome(events, truncated):
     return True if complete and saw_return and not any(pending.values()) else None
 
 
+def decoded_to_source_eof(report_path, output_lines):
+    """Return whether the bounded decoder read its whole capture, or null without its report."""
+    if not report_path.is_file():
+        return None
+    try:
+        report = json.loads(report_path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SystemExit(f"invalid decode report {report_path}: {error}") from error
+    fields = ('command', 'exit_code', 'stop', 'output_lines')
+    if (not isinstance(report, dict) or any(field not in report for field in fields)
+            or not isinstance(report['command'], list)):
+        raise SystemExit(f"decode report must have {', '.join(fields)}: {report_path}")
+    return (report['stop'] is None and report['exit_code'] == 0
+            and report['output_lines'] == output_lines and '--time' not in report['command'])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Summarize REA Frida phases and bounded original-driver PT observations")
     parser.add_argument("report_directory", type=pathlib.Path)
@@ -37,6 +53,7 @@ def main(argv=None):
     p = args.report_directory
     bundle_path = p / 'rea-evidence-bundle.json'
     calls_path = p / 'overflow-aware-init-calls.txt'
+    decode_report_path = calls_path.with_suffix('.json')
     for required in (bundle_path, calls_path):
         if not required.is_file():
             raise SystemExit(f"missing required input file: {required}")
@@ -85,6 +102,7 @@ def main(argv=None):
     errors = collections.Counter()
     events = []
     barrier = 0
+    ln = 0
     with calls_path.open(encoding='utf-8') as handle:
         for ln, line in enumerate(handle, 1):
             if 'instruction trace error' in line:
@@ -125,8 +143,8 @@ def main(argv=None):
         'markers': [dict(e, label=labels.get(sym), observed_source_callsites=counts[sym]) for sym, e in first.items()],
         'errors': dict(errors),
         'capture_size_limited': True,
-        'decoded_to_source_eof': True,
-        'decode_report': 'overflow-aware-init-calls.json',
+        'decoded_to_source_eof': decoded_to_source_eof(decode_report_path, ln),
+        'decode_report': decode_report_path.name,
         'events': events,
     }
     (p / 'live-initialization-timeline.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
