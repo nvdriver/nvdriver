@@ -65,6 +65,7 @@ struct nv_rs_idle_gpu {
     atomic_t users;       /* references that nv_rs_idle_get*() gave out */
     struct delayed_work look;
     struct work_struct resumed;
+    bool sleep_held;      /* the system sleep's runtime PM reference; under nv_rs_idle_lock */
 };
 
 static struct nv_rs_idle_gpu nv_rs_idle_gpus[NV_RS_IDLE_GPUS];
@@ -73,6 +74,9 @@ static DECLARE_RWSEM(nv_rs_idle_sem);
 static DEFINE_SPINLOCK(nv_rs_idle_lock);
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_idle_users_wq);
 static atomic_t nv_rs_idle_count;
+/* A slot is not given to another GPU while this is held. Unlike with nv_rs_idle_sem, the holder may wait for the work items
+ * of a slot, which take that themselves: a removal that waits to write it would stop them. */
+static DEFINE_MUTEX(nv_rs_idle_slots_lock);
 static DEFINE_MUTEX(nv_rs_idle_kms_lock);
 /* An attempt and the restart worker's look at a GPU that sleeps do not run together: the worker would un-pause the
  * mappings that the attempt takes away. Neither holds it for the other's callbacks that take device_lock(). */
@@ -337,6 +341,19 @@ int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_
     return 0;
 }
 
+/* Whoever comes first gives the reference back: the end of the system sleep, or the removal of the GPU. */
+static void nv_rs_idle_sleep_release(struct nv_rs_idle_gpu *g)
+{
+    bool held;
+
+    spin_lock_irq(&nv_rs_idle_lock);
+    held = g->sleep_held;
+    g->sleep_held = false;
+    spin_unlock_irq(&nv_rs_idle_lock);
+    if (held)
+        nv_rs_pci_power_put_autosuspend(g->pci);
+}
+
 void nv_rs_idle_disarm(struct pci_dev *pdev)
 {
     struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);
@@ -355,11 +372,14 @@ void nv_rs_idle_disarm(struct pci_dev *pdev)
     /* without the semaphore: a user may ask for the GPU again inside its call */
     wait_event(nv_rs_idle_users_wq, atomic_read(&g->users) == 0);
     atomic_dec(&nv_rs_idle_count);
+    mutex_lock(&nv_rs_idle_slots_lock);
+    nv_rs_idle_sleep_release(g);
     down_write(&nv_rs_idle_sem);
     spin_lock_irq(&nv_rs_idle_lock);
     WRITE_ONCE(g->pdev, NULL);
     spin_unlock_irq(&nv_rs_idle_lock);
     up_write(&nv_rs_idle_sem);
+    mutex_unlock(&nv_rs_idle_slots_lock);
     nv_rs_pci_put(pci);
 }
 
@@ -481,38 +501,65 @@ void nv_rs_idle_register_kms_blockers(u32 (*fn)(u32 gpu_id))
 }
 EXPORT_SYMBOL(nv_rs_idle_register_kms_blockers);
 
+/* Turns the references of nv_rs_idle_get_all() into the system sleep's. They are no users: a removal waits for those with
+ * the device's lock held, which the PM notifier needs before it can end the sleep. */
+static void nv_rs_idle_sleep_hold(u32 taken)
+{
+    unsigned int i;
+
+    for (i = 0; i < NV_RS_IDLE_GPUS; i++) {
+        struct nv_rs_idle_gpu *g = &nv_rs_idle_gpus[i];
+        bool hold;
+
+        if (!(taken & (1u << i)))
+            continue;
+        spin_lock_irq(&nv_rs_idle_lock);
+        hold = !g->stopping && !g->sleep_held;
+        if (hold)
+            g->sleep_held = true;
+        spin_unlock_irq(&nv_rs_idle_lock);
+        if (!hold)
+            nv_rs_idle_put_all(1u << i);
+        else if (atomic_dec_and_test(&g->users))
+            wake_up_all(&nv_rs_idle_users_wq);
+    }
+}
+
 void nv_rs_idle_system_sleep(bool begin)
 {
-    static u32 held; /* the PM core serializes its notifiers */
     unsigned int i;
 
     /* One that does not come back is left out: the system sleep has its own way for a GPU that is off already
      * (nv_rs_pm_system_suspend), and refusing would keep the machine awake in a closed bag. */
-    if (begin && !held)
-        held = nv_rs_idle_get_all();
+    if (begin) {
+        nv_rs_idle_sleep_hold(nv_rs_idle_get_all());
+        mutex_lock(&nv_rs_idle_slots_lock);
+        for (i = 0; i < NV_RS_IDLE_GPUS; i++) {
+            struct nv_rs_idle_gpu *g = &nv_rs_idle_gpus[i];
+
+            if (!READ_ONCE(g->pdev))
+                continue;
+            cancel_delayed_work_sync(&g->look); /* it uses the same reservation as the system sleep */
+            flush_work(&g->resumed);
+        }
+        mutex_unlock(&nv_rs_idle_slots_lock);
+        return;
+    }
     down_read(&nv_rs_idle_sem);
     for (i = 0; i < NV_RS_IDLE_GPUS; i++) {
         struct nv_rs_idle_gpu *g = &nv_rs_idle_gpus[i];
 
         if (!g->pdev || g->stopping)
             continue;
-        if (begin) {
-            cancel_delayed_work_sync(&g->look); /* it uses the same reservation as the system sleep */
-            flush_work(&g->resumed);
-        } else {
-            if (READ_ONCE(g->sleeping) && !nv_rs_ga10x_asleep(g->gpu_id)) {
-                /* it came back with the system */
-                nv_rs_idle_resumed(g->pdev, !nv_rs_ga10x_not_back(g->gpu_id));
-                pm_request_resume(&g->pdev->dev);
-            }
-            nv_rs_idle_queue_look(g);
+        if (READ_ONCE(g->sleeping) && !nv_rs_ga10x_asleep(g->gpu_id)) {
+            /* it came back with the system */
+            nv_rs_idle_resumed(g->pdev, !nv_rs_ga10x_not_back(g->gpu_id));
+            pm_request_resume(&g->pdev->dev);
         }
+        nv_rs_idle_sleep_release(g);
+        nv_rs_idle_queue_look(g);
     }
     up_read(&nv_rs_idle_sem);
-    if (!begin) {
-        nv_rs_idle_put_all(held);
-        held = 0;
-    }
 }
 
 bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out)

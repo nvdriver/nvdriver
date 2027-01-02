@@ -645,6 +645,7 @@ struct mock_state {
     bool sleep_restore_last_powered;
     int sleep_discard_calls;
     bool ga10x_asleep;
+    u32 asleep_id; /* 0: every GPU */
     bool ga10x_saved_image;
     int fail_user_mappings_calls;
 
@@ -811,9 +812,9 @@ void put_device(struct device *dev) { (void)dev; }
 int driver_for_each_device(struct device_driver *drv, struct device *start, void *data,
                            int (*fn)(struct device *dev, void *data)) {
     (void)drv; (void)start;
-    if (M.iter_dev)
-        fn(&M.iter_dev->dev, data);
-    return M.iter_dev2 ? fn(&M.iter_dev2->dev, data) : 0;
+    int error = M.iter_dev ? fn(&M.iter_dev->dev, data) : 0;
+
+    return !error && M.iter_dev2 ? fn(&M.iter_dev2->dev, data) : error;
 }
 
 int pci_register_driver(struct pci_driver *drv)
@@ -1303,7 +1304,7 @@ void nv_rs_ga10x_sleep_discard(u32 gpu_id) {
     M.sleep_discard_calls++;
     M.ga10x_saved_image = false;
 }
-bool nv_rs_ga10x_asleep(u32 gpu_id) { (void)gpu_id; return M.ga10x_asleep; }
+bool nv_rs_ga10x_asleep(u32 gpu_id) { return M.ga10x_asleep && (!M.asleep_id || gpu_id == M.asleep_id); }
 
 /* ---- Test cases ---- */
 
@@ -1517,6 +1518,57 @@ static void test_idle_sleep(void)
     M.ga10x_asleep = false;
     I.sleeping = false;
     I.sleep_dev = NULL;
+}
+
+/* A system sleep with a GPU that did not wake from its idle sleep, so that the sleep's start left it out, and a second one
+ * that is awake. */
+static void test_system_sleep_with_omitted_gpu(void)
+{
+    struct pci_dev off, held;
+    struct pci_bus off_bus, held_bus;
+    struct nv_rs_gpu_owner held_owner;
+    const struct dev_pm_ops *pm = M.registered_drv->driver.pm;
+    struct notifier_block *nb = M.registered_pm_nb;
+
+    memset(&I, 0, sizeof(I));
+    reset_mock();
+    M.registered_pm_nb = nb;
+    init_test_pdev(&off, &off_bus);
+    init_test_pdev(&held, &held_bus);
+    held_bus.number = 0x02;
+    held_owner = M.owner_obj;
+    pci_set_drvdata(&off, &M.owner_obj);
+    pci_set_drvdata(&held, &held_owner);
+    M.iter_dev = &off;
+    M.iter_dev2 = &held;
+    M.sleep_end_ok = true;
+
+    /* the idle sleep, and the wake-up that fails */
+    I.sleeping = true;
+    I.sleep_dev = &off;
+    M.asleep_id = 0x100;
+    assert(pm->runtime_suspend(&off.dev) == 0 && M.ga10x_asleep);
+    M.verify_alive_ret = -EIO;
+    assert(pm->runtime_resume(&off.dev) == -EIO && M.ga10x_asleep && M.ga10x_saved_image);
+    M.verify_alive_ret = 0;
+
+    assert(!(nb->notifier_call(nb, PM_SUSPEND_PREPARE, NULL) & 0x8000) && I.sleep_begin == 1 && !I.sleep_end);
+    /* the one that is off is not saved or stopped again; the other one is suspended */
+    int saves = M.sleep_save_calls;
+    M.suspend_begin_decision = 1;
+    M.is_suspended = false;
+    assert(pm->suspend(&off.dev) == 0 && M.sleep_save_calls == saves && !M.is_suspended && M.ga10x_asleep);
+    assert(pm->suspend(&held.dev) == 0 && M.is_suspended && M.sleep_save_calls == saves);
+    /* each comes back in its own way: the programs' state returns to the first only */
+    assert(M.sleep_restore_calls == 0);
+    assert(pm->resume(&held.dev) == 0 && M.sleep_restore_calls == 0 && M.ga10x_asleep);
+    assert(pm->resume(&off.dev) == 0 && M.sleep_restore_calls == 1 && !M.ga10x_asleep && !M.sleep_discard_calls);
+    nb->notifier_call(nb, PM_POST_SUSPEND, NULL);
+    assert(I.sleep_end == 1);
+
+    memset(&I, 0, sizeof(I));
+    M.iter_dev = M.iter_dev2 = NULL;
+    M.asleep_id = 0;
 }
 
 static void test_pmops_prepare(void)
@@ -2002,6 +2054,7 @@ int main(void)
     test_probe_hwmon_ready_before_rm_open();
     test_rtd3_probe_and_remove();
     test_idle_sleep();
+    test_system_sleep_with_omitted_gpu();
     test_pmops_prepare();
     test_system_suspend_resume_and_errors();
     test_s2idle_keep_gpu();

@@ -73,7 +73,9 @@ struct delayed_work { struct work_struct work; };
 #define queue_work(q, w) ((w)->queued = true)
 #define queue_delayed_work(q, w, d) ((w)->work.queued = true)
 #define cancel_work_sync(w) ((w)->queued = false)
-#define cancel_delayed_work_sync(w) ((w)->work.queued = false)
+static void no_sem(void);
+/* the work items take the semaphore */
+#define cancel_delayed_work_sync(w) (no_sem(), (w)->work.queued = false)
 static void run(struct work_struct *w) { if (w->queued) { w->queued = false; w->fn(w); } }
 #define flush_work(w) run(w)
 
@@ -236,6 +238,7 @@ static void probe_other(void)
     assert(nv_rs_idle_arm(other_pci.pdev, &(struct nv_rs_gpu_owner){ .pci = &other_pci }, 8) == 0);
     assert(g->pci == &other_pci);
 }
+static void no_sem(void) { assert(!nv_rs_idle_sem); }
 static void touch(void) { nv_rs_idle_fault(7); }
 /* the restart worker cannot act on the GPU meanwhile */
 static void settling_locked(void) { assert(nv_rs_idle_attempt_lock == 1); }
@@ -425,6 +428,9 @@ int main(void)
     asleep_now();
     nv_rs_idle_system_sleep(true);
     assert(!gpu.dev.suspended && gpu.dev.usage == 2 && !g->look.work.queued);
+    assert(!g->users.v); /* a removal meanwhile does not wait for the end of the sleep */
+    nv_rs_idle_system_sleep(true);
+    assert(gpu.dev.usage == 2 && !g->users.v);
     nv_rs_idle_system_sleep(false);
     assert(g->look.work.queued);
     awake_with(1);
@@ -496,7 +502,12 @@ int main(void)
     assert(nv_rs_idle_enter(&taken) == 0 && taken == 1);
     nv_rs_idle_put_all(taken);
     other_error = 0;
-    nv_rs_idle_disarm(&other_gpu);
+    nv_rs_idle_system_sleep(true);
+    assert(other_gpu.dev.usage == 2 && gpu.dev.usage == 2);
+    nv_rs_idle_disarm(&other_gpu); /* removed during the system sleep: it gives that reference back, once */
+    assert(other_gpu.dev.usage == 1);
+    nv_rs_idle_system_sleep(false);
+    assert(other_gpu.dev.usage == 1 && gpu.dev.usage == 1);
     nv_rs_pci_pm_lendable_remove(&other_pci);
     nv_rs_pci_power_put(&other_pci);
     nv_rs_pci_pm_lendable_remove(&pci);
