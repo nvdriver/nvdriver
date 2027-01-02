@@ -46093,6 +46093,14 @@ mod tests {
         eng.arch_mode = EngineArchMode::VoltaGv100;
         eng.irq_ctx_slot = 0;
 
+        // A deferred GR reset that an earlier test left for another GPU on the same mock PCI handle
+        // would take the completion wakeup: `notify_gr_reset_complete` stops at the first slot with
+        // this handle.
+        for i in 0..MAX_LIVE_GPUS {
+            if GR_RESET_DEFER_PCI[i].load(Ordering::Acquire) == eng.pci {
+                clear_gr_reset_deferred(GR_RESET_DEFER_GPU[i].load(Ordering::Acquire));
+            }
+        }
         clear_gr_reset_deferred(eng.gpu_id);
         POLL_REQUESTS.with_borrow_mut(|v| v.clear());
         // SAFETY: `tools/test_kernel_unit.sh` runs each test binary with `--test-threads=1`, so no other test accesses the process-wide GR-reset hooks concurrently.
