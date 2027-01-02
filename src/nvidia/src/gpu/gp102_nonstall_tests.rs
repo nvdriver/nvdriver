@@ -109,6 +109,7 @@ fn ptop_decodes_gr_and_gp102_present_lces_only() {
         1 << 12 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 10
     );
     assert_eq!(r.gr_stall_mask(), 1 << 12);
+    assert_eq!(r.stall_mask(), 1 << 12 | PFIFO_STALL_BIT);
 }
 
 #[test]
@@ -202,6 +203,35 @@ fn top_masks_our_stall_bit_for_the_thread_and_foreign_ones_for_good() {
     assert!(t.claimed && t.stall);
     assert_eq!(t.foreign, 1 << 8);
     assert_eq!(m.wrote(PMC_INTR_EN_CLEAR_STALL), [1 << 12, 1 << 8]);
+}
+
+#[test]
+fn top_services_owned_pfifo_and_pgraph_stall_bits_together() {
+    let r = routing();
+    let mut m = Mock::default();
+    m.set(PMC_INTR_STALL, r.stall_mask());
+    m.set(PMC_INTR_EN_STALL, r.stall_mask());
+    let t = top(
+        &mut m,
+        &r,
+        r.nonstall_mask(),
+        StallMasks::armed(r.stall_mask()),
+    );
+    assert!(t.claimed && t.stall);
+    assert_eq!(t.foreign, 0);
+    assert_eq!(m.wrote(PMC_INTR_EN_CLEAR_STALL), [r.stall_mask()]);
+}
+
+#[test]
+fn top_services_a_pfifo_only_stall_without_pgraph() {
+    let r = routing();
+    let mut m = Mock::default();
+    m.set(PMC_INTR_STALL, PFIFO_STALL_BIT);
+    m.set(PMC_INTR_EN_STALL, PFIFO_STALL_BIT);
+    let t = top(&mut m, &r, 0, StallMasks::armed(r.stall_mask()));
+    assert!(t.claimed && t.stall);
+    assert_eq!(t.foreign, 0);
+    assert_eq!(m.wrote(PMC_INTR_EN_CLEAR_STALL), [r.stall_mask()]);
 }
 
 #[test]

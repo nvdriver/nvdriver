@@ -7544,6 +7544,30 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/gp107_boost.rs` (`State::control`).
 - **Status:** open.
 
+### SD-5577: GP102 runtime events replace the Pascal cold IRQ owner and enable PFIFO/PBDMA interrupt sources
+
+- **Stock:** 580.178.04 registers the Pascal cold PCI IRQ owner on every GP102 activation, and its RM FIFO StateLoad
+  (`_nv027984rm` -> `fifo::init::initialize_interrupts` / `initialize_pbdma_interrupts`; `_nv028308rm`) programs the PFIFO
+  and PBDMA interrupt enables (`NV_PFIFO_INTR_EN_0` `0x2140`, scheduler mask `0x2528`, PBDMA `0x4010c`/`0x4014c`) so
+  `NV_PFIFO_INTR_0` raises `NV_PMC_INTR_0_PFIFO` (bit 8) to the function's single MSI handler.
+- **nvdriver:** With MSI allowed, either GP102 event bit replaces the Pascal cold IRQ owner after masking
+  and verifying both PMC banks. Bit 0 delivers non-stall GR/CE events. Bit 1 enables PFIFO/PBDMA sources
+  and services PFIFO and PGRAPH stalls. A failed source restore retains the snapshot and pins the slot
+  for retry. A clean start failure falls back to cold registration or masked polling. Other Pascal chips,
+  disabled events and MSI exclusion retain the cold owner.
+- **Why:** Linux admits one MSI vector owner per function (a second `pci_alloc_irq_vectors(MSI)` warns that MSI is already
+  enabled and returns `-EINVAL`). The runtime events owner can service the whole `PFIFO | PGRAPH` stall bank and non-stall
+  events on that vector, but the signed Pascal runtime never runs the RM FIFO StateLoad, so `gp102_events::start` must
+  program the PFIFO/PBDMA interrupt enables itself.
+- **Stock's likely reason:** Guess: stock has one Pascal MSI owner and its RM FIFO StateLoad runs during state load, so it
+  never needs a second MSI vector or a separate PFIFO/PBDMA enable step.
+- **Suspect it when:** GP102 stalls require polling in non-stall-only mode or interrupt teardown returns EIO.
+- **Code:** `src/nvidia/kernel/adapter_start.rs` (`pascal_cold_irq_registration_required` and the
+  `mask_all_for_gp102_events_owner` call in `boot_maxwell_pascal_pre_gsp_inner`, comments `Stock divergence SD-5577`;
+  `mask_all_for_gp102_events_owner`, `fallback_pascal_irq_after_gp102_events_start_failure`),
+  `src/nvidia/kernel/gp102_events.rs` (`start`, `claims_runtime_msi`, `close_slot`).
+- **Status:** open.
+
 ## GP102 Tesla P40 LPWR/PG RPC builders and post-GR idle ordering
 
 ### SD-4778: Standalone GP102 P40 LPWR/PG RPC module and deferred post-GR idle entry

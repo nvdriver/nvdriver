@@ -4315,6 +4315,173 @@ where
     }
 }
 
+/// Registers the Pascal cold PCI IRQ owner unless the GP102 events module will replace it for
+/// this activation. Either event bit claims the single MSI vector when policy permits it.
+/// Two owners cannot both enable MSI on the same function: Linux warns when MSI is already
+/// enabled and refuses the second allocation with -EINVAL.
+/// Stock divergence SD-5577: stock registers the Pascal cold owner on every GP102 activation.
+#[cfg(not(nv_rs_edu_guest))]
+fn pascal_cold_irq_registration_required(
+    profile_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    pci: *mut core::ffi::c_void,
+) -> bool {
+    if !profile_id.is_pascal() {
+        return false;
+    }
+    !(profile_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
+        && crate::gp102_events::claims_runtime_msi(pci))
+}
+
+/// Maps a failed all-bank PMC mask to the errno the Pascal IRQ fallback returns.
+#[cfg(not(nv_rs_edu_guest))]
+fn cold_mask_failure_errno(status: NvStatus) -> i32 {
+    if status == NvStatus(0xf) {
+        -19
+    } else {
+        status_errno(status)
+    }
+}
+
+/// Registers and publishes the Pascal cold PCI IRQ owner for `pci`. Returns `Ok(None)` after
+/// masking all PMC enable banks when registration fails, entering the degraded polled-only
+/// fallback shared with the normal cold-owner start path.
+///
+/// # Safety
+/// `lease` keeps `pci` live and no register lock is held across the call.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn register_pascal_cold_irq(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+) -> Result<Option<PublishedColdIrq>, i32> {
+    // SAFETY: `lease` keeps `pci` live, the caller holds the RM API lock, and the register-IO
+    // guard is dropped before returning so no register lock escapes.
+    unsafe {
+        // Reserve the deferred-close slot OUTSIDE `LockedGpuRegisters` so any table-full
+        // reclamation runs without violating the register-lock order.
+        let reserved_slot = crate::irq::reserve_deferred_close_slot(pci);
+        match lease.lock_register_io() {
+            Ok(mut g) => {
+                let reg_res = match reserved_slot {
+                    Ok(slot) => ColdRegistration::register_with_slot(&mut g, slot),
+                    Err(err) => Err(err),
+                };
+                match reg_res {
+                    Ok(irq) => {
+                        drop(g);
+                        Ok(Some(PublishedColdIrq::new(pci, irq)))
+                    }
+                    Err(err) => {
+                        nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
+                        // Verify ALL PMC interrupt enable banks (bank 0 including
+                        // PFIFO/PGRAPH/HUB AND bank 1) are masked before entering degraded
+                        // polled-only fallback without a cold IRQ owner.
+                        if let Err(mask_status) =
+                            nv_rs_core::gpu::gv100_irq_service::StormGuardedServicer::mask_all(
+                                &mut g,
+                            )
+                        {
+                            // Cannot confirm all PMC interrupt banks are masked: fail closed
+                            // instead of entering degraded polled-only mode.
+                            restore_retained_memory_baselines(lease, pci, &mut g, false);
+                            drop(g);
+                            return Err(cold_mask_failure_errno(mask_status));
+                        }
+                        // Degraded polled-only fallback: `NOTE_LEGACY_IRQ_FAIL` is recorded, all
+                        // PMC enable banks (`0x140 == 0 && 0x144 == 0`) are verified masked so no
+                        // unowned interrupt can fire, no cold IRQ owner is published, and
+                        // activation continues with polled PFIFO/PGRAPH servicing
+                        // (`0x2080_1702` / deferred poll).
+                        drop(g);
+                        Ok(None)
+                    }
+                }
+            }
+            Err(err) => {
+                // Cannot lock register IO to confirm Pascal's interrupt enables are masked:
+                // fail closed. Because register IO is unavailable here (e.g. `-ENODEV` on
+                // device removal), any opt-in HBM/GDDR5X tuning baseline cannot be restored on
+                // this open and remains retained in `lease` / `RETAINED_GDDR5X_BASELINES` so
+                // the next open retries restoration before applying any new tuning.
+                nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Masks all PMC interrupt enable banks when `gp102_events` replaces the Pascal cold IRQ
+/// owner, before activation continues. The skipped cold registration normally verifies every
+/// PMC enable bank is masked before binding its vector; `gp102_events::start` later arms only
+/// the enables it owns, so clearing foreign enables here preserves that guarantee.
+///
+/// # Safety
+/// `lease` keeps `pci` live and no register lock is held across the call.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn mask_all_for_gp102_events_owner(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+) -> Result<(), i32> {
+    // SAFETY: `lease` keeps `pci` live, no register lock is held on entry, and the register-IO
+    // guard is dropped before returning so no register lock escapes.
+    unsafe {
+        let mut guard = match lease.lock_register_io() {
+            Ok(guard) => guard,
+            Err(err) => {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
+                return Err(err);
+            }
+        };
+        match nv_rs_core::gpu::gv100_irq_service::StormGuardedServicer::mask_all(&mut guard) {
+            Ok(()) => Ok(()),
+            Err(mask_status) => {
+                let err = cold_mask_failure_errno(mask_status);
+                nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
+                restore_retained_memory_baselines(lease, pci, &mut guard, false);
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Recovers after `gp102_events::start` returned `false` once the GP102 events vector had
+/// replaced the Pascal cold IRQ owner: releases a cleanly closed events slot and registers the
+/// cold `PFIFO | PGRAPH` IRQ owner, with the same masked polled-only fallback when registration
+/// fails. If the events slot is still pinned by a failed close, verifies all PMC enable banks
+/// are masked instead; failing to mask fails closed.
+///
+/// # Safety
+/// `lease` keeps `pci` live, the caller holds `nv_rs_rm_api_lock`, and no register lock is held.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn fallback_pascal_irq_after_gp102_events_start_failure(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+) -> Result<Option<PublishedColdIrq>, i32> {
+    if crate::gp102_events::awaits_release(pci) {
+        // SAFETY: the caller holds `nv_rs_rm_api_lock` and no register lock.
+        unsafe {
+            crate::rmapi_node::with_rmapi_node_lock_from_api(&mut || {
+                crate::gp102_events::release_stopped(pci);
+            });
+        }
+    }
+    if !crate::gp102_events::owns_enables(pci) {
+        // SAFETY: `lease` keeps `pci` live and no register lock is held across the call.
+        return unsafe { register_pascal_cold_irq(lease, pci) };
+    }
+    // The events slot still has a handler that could not be closed, so no cold owner can be
+    // bound; mask every PMC enable bank instead so no unowned source can fire.
+    // SAFETY: `lease` keeps `pci` live and no register lock is held across the call.
+    unsafe {
+        let mut guard = lease.lock_register_io()?;
+        if let Err(mask_status) =
+            nv_rs_core::gpu::gv100_irq_service::StormGuardedServicer::mask_all(&mut guard)
+        {
+            return Err(cold_mask_failure_errno(mask_status));
+        }
+        Ok(None)
+    }
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -4768,6 +4935,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         let vram_bytes = vram_bytes.ok_or(-5)?;
+        let cold_owner_required = pascal_cold_irq_registration_required(profile.id, pci);
         unsafe extern "C" {
             fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
         }
@@ -4776,7 +4944,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         unsafe {
             // Register and publish a storm-guarded cold PCI IRQ owner for Pascal
             // (`GP100`..`GP108` share `NV_PMC_INTR_EN_{SET,CLEAR}_0` `0x160`/`0x180`
-            // and `XVE_EOI` `0x88704` with GV100) before `activate_legacy_runtime()`
+            // and `XVE_EOI` `0x88704` with GV100; a GP102 whose events module replaces it
+            // skips it, see `pascal_cold_irq_registration_required`) before
+            // `activate_legacy_runtime()`
             // runs. `ColdRegistration::register_with_slot` verifies all PMC enable
             // banks (including `PMC_BIT_HUB`) are masked before Linux registers the
             // vector; `PMC_BIT_HUB` stays masked until HUB interrupt servicing is
@@ -4786,64 +4956,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // (scheduling a bounded delayed retry on transient failure). Declared
             // before `_api` so teardown runs `deactivate_runtime` -> drop `_api` ->
             // clear `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
-            let _pascal_irq = if profile.id.is_pascal() {
-                // Reserve the deferred-close slot OUTSIDE `LockedGpuRegisters` so any
-                // table-full reclamation runs without violating the register-lock order.
-                let reserved_slot = crate::irq::reserve_deferred_close_slot(pci);
-                match lease.lock_register_io() {
-                    Ok(mut g) => {
-                        let reg_res = match reserved_slot {
-                            Ok(slot) => ColdRegistration::register_with_slot(&mut g, slot),
-                            Err(err) => Err(err),
-                        };
-                        match reg_res {
-                            Ok(irq) => {
-                                drop(g);
-                                Some(PublishedColdIrq::new(pci, irq))
-                            }
-                            Err(err) => {
-                                nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
-                                // Verify ALL PMC interrupt enable banks (bank 0 including
-                                // PFIFO/PGRAPH/HUB AND bank 1) are masked before entering
-                                // degraded polled-only fallback without a cold IRQ owner.
-                                if let Err(mask_status) =
-                                    nv_rs_core::gpu::gv100_irq_service::StormGuardedServicer::mask_all(
-                                        &mut g,
-                                    )
-                                {
-                                    // Cannot confirm all PMC interrupt banks are masked: fail
-                                    // closed instead of entering degraded polled-only mode.
-                                    restore_retained_memory_baselines(lease, pci, &mut g, false);
-                                    drop(g);
-                                    return Err(if mask_status == NvStatus(0xf) {
-                                        -19
-                                    } else {
-                                        status_errno(mask_status)
-                                    });
-                                }
-                                // Degraded polled-only fallback: `NOTE_LEGACY_IRQ_FAIL` is recorded,
-                                // all PMC enable banks (`0x140 == 0 && 0x144 == 0`) are verified
-                                // masked so no unowned interrupt can fire, no cold IRQ owner is
-                                // published, and activation continues with polled PFIFO/PGRAPH
-                                // servicing (`0x2080_1702` / deferred poll).
-                                drop(g);
-                                None
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        // Cannot lock register IO to confirm Pascal's replayable-fault
-                        // interrupt is masked: fail closed instead of activating runtime.
-                        // Because register IO is unavailable here (e.g. `-ENODEV` on device
-                        // removal), any opt-in HBM/GDDR5X tuning baseline cannot be restored
-                        // on this open and remains retained in `lease` /
-                        // `RETAINED_GDDR5X_BASELINES` so the next open retries restoration
-                        // before applying any new tuning.
-                        nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
-                        return Err(err);
-                    }
-                }
+            let mut _pascal_irq = if cold_owner_required {
+                register_pascal_cold_irq(lease, pci)?
             } else {
+                if profile.id == ChipId::Gp102 {
+                    // Stock divergence SD-5577: `gp102_events` replaces the Pascal cold IRQ owner
+                    // for this activation.
+                    // Mask every PMC enable bank first, as the skipped registration does, so a
+                    // foreign enable cannot fire before `gp102_events::start` arms its own.
+                    mask_all_for_gp102_events_owner(lease, pci)?;
+                }
                 None
             };
             // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
@@ -5010,11 +5132,25 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 {
-                    crate::gp102_events::start(pci, &mut |op| {
+                    let armed = crate::gp102_events::start(pci, &mut |op| {
                         // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
                         crate::rmapi_node::with_rmapi_node_lock_from_api(op);
                     });
                     gp102_events_started = true;
+                    if !armed && !cold_owner_required {
+                        // gp102_events did not arm its MSI vector after replacing the cold owner.
+                        // Release a cleanly closed slot, then bind the cold `PFIFO | PGRAPH`
+                        // servicer that the skip bypassed; if registration still fails, enter
+                        // the same masked polled-only fallback as the normal cold-owner path.
+                        match fallback_pascal_irq_after_gp102_events_start_failure(lease, pci) {
+                            Ok(Some(irq)) => {
+                                _pascal_irq = Some(irq);
+                                crate::rmapi_node::arm_legacy_pgraph_irq(pci, true);
+                            }
+                            Ok(None) => {}
+                            Err(err) => park_err = Some(err),
+                        }
+                    }
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if profile.id == ChipId::Gp100 {
@@ -5086,7 +5222,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let mut p4_clock = P4ClockSlot::start(lease, profile.id, pmu_i2c.is_some());
                 if let Some(err) = gm107_elcg_err.or(gm107_cg_err).or(gm107_gddr5_err) {
                     park_err = Some(err);
-                } else {
+                } else if park_err.is_none() {
                     loop {
                         match nv_rs_runtime_park_wait(pci) {
                             0 => break,
@@ -9892,5 +10028,204 @@ mod pm_verify_tests {
             super::reserve_gddr5x_baseline_slot(bdf_key, 50, ident_a),
             super::Gddr5xReserve::TableFull
         );
+    }
+
+    /// Either GP102 event bit claims MSI exclusively when policy permits it.
+    #[test]
+    fn gp102_events_msi_claim_displaces_only_the_gp102_cold_irq_owner() {
+        unsafe extern "C" {
+            fn fixture_gp102_events_set(mask: u32);
+            fn fixture_registry_msi_options(
+                enable: u32,
+                global: *const i8,
+                per_device: *const i8,
+            );
+        }
+        // SAFETY: single-threaded host fixture with a fresh PCI handle.
+        unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_gp102_events_set(3);
+            fixture_registry_msi_options(1, core::ptr::null(), core::ptr::null());
+            assert!(!super::pascal_cold_irq_registration_required(ChipId::Gp102, pci));
+            assert!(super::pascal_cold_irq_registration_required(ChipId::Gp100, pci));
+            assert!(super::pascal_cold_irq_registration_required(ChipId::Gp104, pci));
+            assert!(!super::pascal_cold_irq_registration_required(ChipId::Gm107, pci));
+            fixture_gp102_events_set(2);
+            assert!(!super::pascal_cold_irq_registration_required(ChipId::Gp102, pci));
+            fixture_gp102_events_set(1);
+            assert!(!super::pascal_cold_irq_registration_required(ChipId::Gp102, pci));
+            fixture_gp102_events_set(0);
+            assert!(super::pascal_cold_irq_registration_required(ChipId::Gp102, pci));
+            fixture_gp102_events_set(3);
+            fixture_registry_msi_options(0, core::ptr::null(), core::ptr::null());
+            assert!(super::pascal_cold_irq_registration_required(ChipId::Gp102, pci));
+            fixture_gp102_events_set(0);
+            fixture_registry_msi_options(1, core::ptr::null(), core::ptr::null());
+            assert_eq!(fixture_pci_close(pci), 0);
+        }
+    }
+
+    /// When `gp102_events` replaces the Pascal cold IRQ owner, the skipped cold registration's
+    /// all-bank PMC mask still runs before activation; failing to confirm it fails the open.
+    #[test]
+    fn gp102_events_owner_skip_masks_all_pmc_enables() {
+        use nv_rs_core::gpu::gv100_irq_service::{
+            PMC_INTR_EN_0, PMC_INTR_EN_CLEAR_0, PMC_INTR_EN_CLEAR_1,
+        };
+        use nv_rs_core::gpu::legacy_hal::chip::{profile_for_chip, ChipId};
+
+        unsafe extern "C" {
+            fn fixture_gp102_events_set(mask: u32);
+        }
+        struct ResetEvents;
+        impl Drop for ResetEvents {
+            fn drop(&mut self) {
+                // SAFETY: restores the process-wide host fixture even if the test panics.
+                unsafe { fixture_gp102_events_set(0) };
+            }
+        }
+        let _reset = ResetEvents;
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        // `gp102_events` bit 1 lets the events vector replace the cold IRQ owner.
+        // SAFETY: single-threaded host fixture setup.
+        unsafe { fixture_gp102_events_set(3) };
+        let profile = profile_for_chip(ChipId::Gp102);
+        let start = |foreign_stall: u32| {
+            let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1320_0000);
+            if foreign_stall != 0 {
+                // SAFETY: the fixture owns this isolated MMIO map.
+                unsafe { fixture_mmio_set(u64::from(PMC_INTR_EN_0), foreign_stall) };
+            }
+            let result = super::boot_maxwell_pascal_pre_gsp_inner(
+                &gpu.lease(),
+                profile,
+                1,
+                true,
+                None,
+            );
+            // SAFETY: read back only this fixture's isolated MMIO map.
+            let masks = unsafe {
+                (
+                    fixture_mmio_get(u64::from(PMC_INTR_EN_CLEAR_0)),
+                    fixture_mmio_get(u64::from(PMC_INTR_EN_CLEAR_1)),
+                )
+            };
+            (result, masks)
+        };
+        // The skip path still clears and verifies both PMC enable banks before activation; this
+        // fixture has no RM node, so activation is where the start stops and its failure cleanup
+        // later rewrites bank 0's last clear with the replayable fault bit.
+        let (result, (clear0, clear1)) = start(0);
+        assert_eq!(result, Err(-19));
+        assert_eq!(clear1, u32::MAX, "all PMC enable bits of bank 1 are cleared");
+        assert_ne!(clear0, 0, "bank 0 was cleared before its later fault-bit clear");
+        // An enable that cannot be confirmed masked fails the open before activation.
+        assert_eq!(start(1 << 20), (Err(-5), (u32::MAX, u32::MAX)));
+    }
+
+    /// A GP102 whose events vector could not be prepared falls back to the Pascal cold IRQ owner
+    /// the events claim replaced, with all PMC enable banks masked first. When cold registration
+    /// also fails, the fallback masks all banks and returns `Ok(None)` for the polled-only path.
+    #[test]
+    fn gp102_events_prepare_failure_falls_back_to_the_cold_irq_owner() {
+        use nv_rs_core::gpu::gp102_nonstall as ns;
+        use nv_rs_core::gpu::gv100_irq_service::{PMC_INTR_EN_CLEAR_0, PMC_INTR_EN_CLEAR_1};
+
+        unsafe extern "C" {
+            fn fixture_cold_irq_set(enabled: bool, register_error: i32);
+            fn fixture_gp102_events_set(mask: u32);
+            fn fixture_gp102_irq_counts(prepares: *mut u32, arms: *mut u32, closes: *mut u32);
+            fn fixture_gp102_irq_mock(enable: bool, prepare_rc: i32, arm_rc: i32, close_rc: i32);
+            fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
+            fn fixture_gsp_regs(on: bool);
+            fn fixture_gsp_regs_of(pci: *mut c_void);
+            fn fixture_registry_msi_options(
+                enable: u32,
+                global: *const i8,
+                per_device: *const i8,
+            );
+            fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+            safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+        }
+        struct ResetFixtures;
+        impl Drop for ResetFixtures {
+            fn drop(&mut self) {
+                // SAFETY: restores process-wide host fixtures even if the test panics.
+                unsafe {
+                    fixture_gp102_irq_mock(false, 0, 0, 0);
+                    fixture_cold_irq_set(false, 0);
+                    fixture_registry_msi_options(1, core::ptr::null(), core::ptr::null());
+                    fixture_gp102_events_set(0);
+                    fixture_gsp_read_fails_once(0, 0);
+                    fixture_gsp_regs(false);
+                    nv_rs_test_pci_gpu_id_set(u32::MAX);
+                }
+            }
+        }
+        let _reset = ResetFixtures;
+        for (register_error, cold_registered) in [(0, true), (-11, false)] {
+            let gpu = GpuFixture::new(DevinitProgress::Fresh, 2);
+            let pci = gpu.pci;
+            // SAFETY: single-threaded host fixture with a live GPU fixture and PCI handle.
+            unsafe {
+                assert_eq!(gpu::nv_rs_gpu_set_probe_identity(gpu.raw, 0, 1, 0, 0, 0), 0);
+                fixture_gsp_regs(true);
+                fixture_gsp_regs_of(pci);
+                fixture_gsp_read_fails_once(0, 0);
+                fixture_gp102_events_set(3);
+                fixture_gp102_irq_mock(true, -19, 0, 0);
+                fixture_cold_irq_set(true, register_error);
+                nv_rs_test_pci_gpu_id_set(0x5201);
+                const CHAIN: u32 = 0x8000_0000;
+                let engine_type = |kind: u32| (kind << 2) | 3 | CHAIN;
+                let data = |inst: u32| (inst << 26) | 1 | CHAIN;
+                let enum_intr = |intr: u32| (intr << 15) | 8 | 2;
+                for (offset, value) in [
+                    (ns::PTOP_DEVICE_INFO, engine_type(0x00)),
+                    (ns::PTOP_DEVICE_INFO + 4, data(0)),
+                    (ns::PTOP_DEVICE_INFO + 8, enum_intr(12)),
+                    (ns::PTOP_DEVICE_INFO + 12, engine_type(0x13)),
+                    (ns::PTOP_DEVICE_INFO + 16, data(0)),
+                    (ns::PTOP_DEVICE_INFO + 20, enum_intr(22)),
+                    (ns::PTOP_DEVICE_INFO + 24, 0),
+                ] {
+                    assert_eq!(nv_rs_pci_write32_irq(pci, u64::from(offset), value), 0);
+                }
+                assert!(!crate::gp102_events::start(pci, &mut |op| op()));
+                let mut prepares = 0;
+                let mut arms = 0;
+                let mut closes = 0;
+                fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes);
+                assert_eq!((prepares, arms, closes), (1, 0, 0));
+                assert!(!crate::gp102_events::owns_enables(pci));
+                let cold = super::fallback_pascal_irq_after_gp102_events_start_failure(
+                    &gpu.lease(),
+                    pci,
+                )
+                .expect("fallback does not fail");
+                assert_eq!(cold.is_some(), cold_registered);
+                if !cold_registered {
+                    // The degraded polled-only fallback fails closed by masking both banks.
+                    assert_eq!(
+                        fixture_mmio_get(u64::from(PMC_INTR_EN_CLEAR_0)),
+                        u32::MAX,
+                        "all PMC enable bits of bank 0 are cleared"
+                    );
+                    assert_eq!(
+                        fixture_mmio_get(u64::from(PMC_INTR_EN_CLEAR_1)),
+                        u32::MAX,
+                        "all PMC enable bits of bank 1 are cleared"
+                    );
+                }
+                assert_eq!(fixture_mmio_get(0x140), 0, "stall enables are masked");
+                assert_eq!(
+                    fixture_mmio_get(0x144),
+                    0,
+                    "non-stall enables are masked"
+                );
+                drop(cold);
+            }
+        }
     }
 }

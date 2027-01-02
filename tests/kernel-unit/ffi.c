@@ -2469,9 +2469,18 @@ int nv_rs_pci_check_bar0_write32(void *pci, u64 offset)
         return -ERANGE;
     return 0;
 }
+static u64 gsp_write_failure;
+void fixture_gsp_write_fails_once(u64 offset)
+{
+    gsp_write_failure = offset;
+}
 int nv_rs_pci_write32_irq_after(void *pci, u64 offset, u32 value,
                                 void (*before_write)(void *), void *ctx)
 {
+    if (gsp_write_failure && offset == gsp_write_failure) {
+        gsp_write_failure = 0;
+        return -EIO;
+    }
     if (irq_regs) {
         /* fixture_irq_regs models register writes without a separate authorization step;
          * callers with a before_write callback must use gsp_regs_on so callback ordering

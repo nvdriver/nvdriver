@@ -29,6 +29,14 @@ unsafe extern "C" {
         global: *mut *const c_char,
         per_device: *mut *const c_char,
     ) -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_pci_bdf(
+        pci: *mut c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        dev: *mut u8,
+        func: *mut u8,
+    ) -> bool;
     fn nv_rs_irq_prepare(
         pci: *mut c_void,
         allowed: u32,
@@ -286,6 +294,44 @@ pub(crate) fn module_registry_options() -> (u32, &'static [u8], &'static [u8]) {
         unsafe { CStr::from_ptr(per_device).to_bytes() }
     };
     (parameter, global, per_device)
+}
+
+/// The effective `NVreg_EnableMSI` policy of this PCI function: module parameter, global
+/// `NVreg_RegistryDwords` and the matching per-device entry, as `ColdPciPolicy::resolve` applies
+/// it before admitting MSI or MSI-X. A runtime event MSI vector is requested only when the same
+/// decision is `1`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn effective_msi_config(pci: *mut c_void) -> u32 {
+    let (parameter, global, per_device) = module_registry_options();
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    // SAFETY: `pci` is a live PCI adapter handle; the out-pointers are live locals.
+    if !unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
+        // Without the PCI address the per-device entries cannot be matched: apply the module
+        // parameter and the global registry only.
+        return msix::startup_msi(
+            parameter,
+            global,
+            &[],
+            PciAddress {
+                domain: 0,
+                bus: 0,
+                slot: 0,
+                function: 0,
+            },
+        );
+    }
+    msix::startup_msi(
+        parameter,
+        global,
+        per_device,
+        PciAddress {
+            domain: u32::from(domain),
+            bus,
+            slot: dev,
+            function: func,
+        },
+    )
 }
 
 impl ColdPciPolicy {

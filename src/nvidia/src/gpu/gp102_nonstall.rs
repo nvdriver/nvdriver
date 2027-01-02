@@ -1,6 +1,6 @@
 //! GP102 (Tesla P40 / GTX 1080 Ti) and GP10x engine interrupts for the Pascal runtime: the engines' non-stall interrupts
-//! as RM events, and prompt service of the PGRAPH stall interrupt. Pure decision logic over
-//! [`Bar0`]; the kernel side (`kernel/gp102_events.rs`) owns the MSI vector, RM event posting,
+//! as RM events, and prompt service of the PGRAPH and PFIFO stall interrupts. Pure decision logic
+//! over [`Bar0`]; the kernel side (`kernel/gp102_events.rs`) owns the MSI vector, RM event posting,
 //! locks, and bring-up notes.
 //!
 //! Adapted from the repo's GP100/GV100 interrupt path (`ga10x_events::Gv100`, `gv100_irq_service`)
@@ -18,6 +18,8 @@
 //! - LCE `i` status `0x104410 + 0x80 * i`, bit 1 `NONBLOCKPIPE` (W1C); enable
 //!   `0x10440c + 0x80 * i` (matching `ga10x_events::Gv100`).
 //! - Pre-Hopper MSI EOI re-arm `NV_XVE` `0x88704 = 0` (`chip_arch.rs`, `gv100_irq_service::XVE_EOI`).
+//! - PFIFO's PMC stall bit (`NV_PMC_INTR_0_PFIFO`, `1 << 8`) and the PFIFO/PBDMA source enables
+//!   are the Pascal registers shared with GP100 ([`gp100_nonstall`]).
 
 pub const PMC_INTR_STALL: u32 = 0x100;
 pub const PMC_INTR_NONSTALL: u32 = 0x104;
@@ -35,7 +37,10 @@ pub const CE_INTR_ENABLE: u32 = 0x10_440c;
 pub const CE_INTR_STATUS: u32 = 0x10_4410;
 pub const CE_STRIDE: u32 = 0x80;
 pub const NONSTALL_BIT: u32 = 2;
-pub use crate::gpu::intr_routing::MAX_LCE;
+pub use crate::gpu::gp100_nonstall::{
+    enable_pfifo_interrupts, restore_pfifo_interrupts, PfifoInterrupts, PFIFO_MAX_PBDMAS,
+};
+pub use crate::gpu::intr_routing::{MAX_LCE, PFIFO_STALL_BIT};
 /// GP102 exposes CE0..CE3 (2 shared GRCEs + 2 async CEs, matching `kernel_ce::default_for_arch`).
 pub const GP102_CE_PRESENT: u32 = 0x0f;
 
@@ -47,10 +52,10 @@ pub const fn slot_of_lce(lce: usize) -> u32 {
 pub const STORM_WINDOW_NS: u64 = 100_000_000;
 pub const STORM_LIMIT: u32 = 20_000;
 pub const STALL_LIMIT: u32 = 500;
-/// Bounded back-to-back GR stall re-service passes before parking a stubborn bit.
+/// Bounded back-to-back stall re-service passes before parking a stubborn bit.
 pub const MAX_STALL_RETRIES: u32 = 4;
 
-/// A GR stall bit that is still pending after a service pass stays masked. The deferred worker
+/// A stall bit that is still pending after a service pass stays masked. The deferred worker
 /// then services it again, at most [`MAX_STALL_RETRIES`] times in a row: `Some(count)` is the
 /// new count for one more queued pass, `None` leaves the bit parked until the next interrupt.
 /// The count restarts when the bit is re-enabled.
@@ -69,6 +74,8 @@ pub mod mode {
 
 /// Bring-up notes `0x4c47_03d0..0x4c47_03df` (separate from GP100's `0x4c47_03e0..0x4c47_03f0`).
 pub mod note {
+    /// Start result: 0 armed; `0x8000_0000 | -errno` for a failure; 1 off (parameter or
+    /// `EnableMSI` excludes MSI); 2 nothing to enable (no GR / LCE bit decoded); 3 no free entry.
     pub const START: u32 = 0x4c47_03d0;
     pub const NONSTALL_MASK: u32 = 0x4c47_03d1;
     pub const STALL_MASK: u32 = 0x4c47_03d2;
@@ -96,9 +103,9 @@ pub trait Bar0 {
     }
 }
 
-/// Separates GR stall ownership from current service eligibility in [`top`] / [`top_irq`].
+/// Separates stall ownership from current service eligibility in [`top`] / [`top_irq`].
 ///
-/// - `owned`: GR stall bit(s) owned by this handler (excluded from `Top::foreign` even while
+/// - `owned`: stall bit(s) owned by this handler (excluded from `Top::foreign` even while
 ///   parked or in flight).
 /// - `active`: subset of `owned` currently armed for top-half dispatch (must be `0` while parked,
 ///   in flight, or storm-disabled; build via [`ParkedStallState::stall_masks`]).
@@ -109,7 +116,7 @@ pub struct StallMasks {
 }
 
 impl StallMasks {
-    /// No GR stall interrupts owned or serviced (any enabled stall bit is treated as foreign).
+    /// No stall interrupts owned or serviced (any enabled stall bit is treated as foreign).
     pub const NONE: Self = Self {
         owned: 0,
         active: 0,
@@ -213,7 +220,7 @@ fn top_inner(
     let Some(raw) = rd_checked(io, PMC_INTR_NONSTALL) else {
         return (t, true);
     };
-    let owned_stall = stall_masks.owned & routing.gr_stall_mask();
+    let owned_stall = stall_masks.owned & routing.stall_mask();
     let active_stall = stall_masks.active & owned_stall;
     let p = raw & nonstall_mask & routing.nonstall_mask();
     let gr_pending = bit_pending(p, routing.gr_bit);
@@ -275,13 +282,13 @@ fn top_inner(
 }
 
 /// Low-level hard-IRQ top-half decoder without MSI re-arming: reads both PMC trees, clears
-/// non-stall sources in `nonstall_mask`, masks stuck non-stall bits, masks our GR stall bit for
-/// the thread, and masks foreign enabled stall bits.
+/// non-stall sources in `nonstall_mask`, masks stuck non-stall bits, masks our GR and PFIFO stall
+/// bits for the thread, and masks foreign enabled stall bits.
 ///
-/// Callers owning GR stall service should build `stall_masks` with
-/// [`ParkedStallState::stall_masks`] (passing `StallMasks::NONE` when GR stall service is not
-/// owned so any enabled GR stall bit is masked as foreign) because `NV_PMC_INTR_EN_0` readback is
-/// not relied on for the active GR bit on GP10x.
+/// Callers owning stall service should build `stall_masks` with
+/// [`ParkedStallState::stall_masks`] (passing `StallMasks::NONE` when stall service is not
+/// owned so any enabled stall bit is masked as foreign) because `NV_PMC_INTR_EN_0` readback is
+/// not relied on for the active stall bits on GP10x.
 ///
 /// MSI callers must use [`top_irq`] instead of calling `top` followed by an unconditional
 /// `MSI_REARM` write, because [`top_irq`] suppresses `MSI_REARM` on checked-read/PRI errors and
@@ -371,7 +378,7 @@ pub fn clear_owned(io: &mut impl Bar0, nonstall: u32, stall: u32) {
     }
 }
 
-/// Live interrupt-vector state checked before enabling the parked GR stall bit.
+/// Live interrupt-vector state checked before enabling the parked stall bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RearmState {
     pub on: bool,
@@ -380,7 +387,7 @@ pub struct RearmState {
 }
 
 impl RearmState {
-    /// Returns `true` when the interrupt vector is active and permitted to enable GR stall.
+    /// Returns `true` when the interrupt vector is active and permitted to enable stall service.
     pub const fn can_enable(self) -> bool {
         self.on && !self.tripped && !self.lost
     }
@@ -398,7 +405,7 @@ pub enum RearmOutcome {
     Rearmed,
 }
 
-/// Re-enables a parked GR stall bit only once its PMC stall bit is clear.
+/// Re-enables parked stall bits only once their PMC stall bits are clear.
 ///
 /// The caller must serialize this against `top_irq`, worker completion, and `stop` (for example
 /// under an `irqsave` spinlock in the kernel adapter) so no concurrent state transition can
@@ -427,7 +434,7 @@ pub fn rearm_stall(
     RearmOutcome::Rearmed
 }
 
-/// Minimum interval between parked GR stall rechecks (`100 ms`, matching `STORM_WINDOW_NS`).
+/// Minimum interval between parked stall rechecks (`100 ms`, matching `STORM_WINDOW_NS`).
 pub const STALL_RECHECK_INTERVAL_NS: u64 = STORM_WINDOW_NS;
 
 /// Live parked-stall state passed to [`recheck_parked_stall`] under the caller's interrupt-state
@@ -446,14 +453,14 @@ impl ParkedStallState {
         !self.deferred && !self.pending && !self.stall_off && self.rearm.can_enable()
     }
 
-    /// Returns `true` when the parked GR stall source is eligible to attempt re-arming.
+    /// Returns `true` when the parked stall sources are eligible to attempt re-arming.
     pub const fn can_rearm(self) -> bool {
         self.parked && self.stall_service_ready()
     }
 
     /// Builds the [`StallMasks`] for [`top`] / [`top_irq`]: always keeps `owned_stall` in
     /// `owned` (so parked or in-flight owned GR bits are never misclassified as foreign), and
-    /// sets `active` to `owned_stall` only when GR stall is currently armed in software.
+    /// sets `active` to `owned_stall` only when stall service is currently armed in software.
     pub const fn stall_masks(self, owned_stall: u32) -> StallMasks {
         StallMasks {
             owned: owned_stall,
@@ -469,7 +476,7 @@ impl ParkedStallState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParkedRecheck {
     /// Not eligible (not parked, active/deferred service in flight, stopped, lost, storm-tripped,
-    /// GR stall disabled, or zero mask).
+    /// stall service disabled, or zero mask).
     Skipped,
     /// Parked, but within [`STALL_RECHECK_INTERVAL_NS`] of the previous recheck.
     RateLimited,
@@ -492,7 +499,7 @@ pub const fn stall_recheck_due(last_ns: Option<u64>, now_ns: u64, interval_ns: u
     }
 }
 
-/// Rate-limited recheck of a parked GR stall source.
+/// Rate-limited recheck of parked stall sources.
 ///
 /// The caller must hold the interrupt-state lock (serializing against `top_irq`, worker
 /// completion, and `stop`). When eligible and [`STALL_RECHECK_INTERVAL_NS`] has elapsed:

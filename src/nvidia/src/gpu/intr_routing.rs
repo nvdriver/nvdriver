@@ -4,6 +4,10 @@ use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::mmu::engine_discovery::Chain;
 
 pub const MAX_LCE: usize = 9;
+/// `NV_PMC_INTR(0)` PFIFO bit (`NV_PMC_INTR_0_PFIFO`), also bit 8 of the stall enable/status bank.
+/// It rolls up `NV_PFIFO_INTR_0`, including PBDMA `DEVICE` traps (`NV_PPBDMA_INTR_0_DEVICE`): a
+/// channel host-class method stalls the PBDMA until the host clears the `NV_PPBDMA_METHOD` slots.
+pub const PFIFO_STALL_BIT: u32 = 1 << 8;
 
 /// PMC bits of GR and the LCEs. `u32::MAX`: not in the table, or masked out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +102,13 @@ impl Routing {
         } else {
             0
         }
+    }
+    /// The PMC stall bits the Pascal runtime services from the IRQ thread: the GR bit decoded
+    /// from PTOP and the fixed PFIFO bit (`NV_PMC_INTR_0_PFIFO`). PFIFO reports PBDMA
+    /// device-method traps (`NV_PPBDMA_INTR_0_DEVICE`), which stall a channel until the host
+    /// clears the method slots.
+    pub fn stall_mask(&self) -> u32 {
+        self.gr_stall_mask() | PFIFO_STALL_BIT
     }
 }
 

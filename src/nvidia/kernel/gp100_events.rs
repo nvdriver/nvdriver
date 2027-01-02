@@ -45,7 +45,6 @@ use crate::rmapi_node::RmapiNodeLockGuard;
 use nv_rs_core::gpu::gp100_cold_post::PCI_ID;
 use nv_rs_core::gpu::gp100_nonstall::{self as ns, flags, mode, note, Bar0, Routing};
 use nv_rs_core::gpu::intr_routing::{errno_note, sat};
-use nv_rs_core::gpu::{gv100::load::access::PciAddress, msix};
 
 unsafe extern "C" {
     fn nv_rs_irq_prepare(
@@ -64,13 +63,6 @@ unsafe extern "C" {
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
-    fn nv_rs_pci_bdf(
-        pci: *mut c_void,
-        domain: *mut u16,
-        bus: *mut u8,
-        dev: *mut u8,
-        func: *mut u8,
-    ) -> bool;
     fn nv_rs_gp100_events() -> u32;
     fn nv_rs_gp100_events_lock() -> usize;
     fn nv_rs_gp100_events_unlock(flags: usize);
@@ -876,43 +868,6 @@ fn release(e: &Entry) {
     e.pci.store(core::ptr::null_mut(), Ordering::Release);
 }
 
-/// The effective `NVreg_EnableMSI` policy of this PCI function: module parameter, global
-/// `NVreg_RegistryDwords` and the matching per-device entry, as `ColdPciPolicy::resolve` applies
-/// it before admitting MSI or MSI-X. The GP100 runtime vector is an MSI and is requested only
-/// when the same decision is `1`.
-#[inline(never)]
-fn effective_msi_config(pci: *mut c_void) -> u32 {
-    let (parameter, global, per_device) = crate::irq::module_registry_options();
-    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
-    // SAFETY: `pci` is a live PCI adapter handle; the out-pointers are live locals.
-    if !unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
-        // Without the PCI address the per-device entries cannot be matched: apply the module
-        // parameter and the global registry only.
-        return msix::startup_msi(
-            parameter,
-            global,
-            &[],
-            PciAddress {
-                domain: 0,
-                bus: 0,
-                slot: 0,
-                function: 0,
-            },
-        );
-    }
-    msix::startup_msi(
-        parameter,
-        global,
-        per_device,
-        PciAddress {
-            domain: u32::from(domain),
-            bus,
-            slot: dev,
-            function: func,
-        },
-    )
-}
-
 /// Re-enables the PMC bits that [`gp100_mask`] cleared out of the enables [`start`] read before
 /// the vector existed: only the intersection with this activation's `owned_*` masks belongs to
 /// this attempt, so an already running cold Pascal handler keeps its interrupt-driven service
@@ -954,7 +909,7 @@ pub(crate) fn start(pci: *mut c_void) {
         unsafe { nv_rs_bringup_note(pci, note::START, 1) };
         return;
     }
-    if effective_msi_config(pci) != 1 {
+    if crate::irq::effective_msi_config(pci) != 1 {
         // The effective `NVreg_EnableMSI`/`NVreg_RegistryDwords` decision excludes MSI for this
         // function: leave the cold Pascal handler's enables and libcuda's poll fallback alone.
         // SAFETY: `pci` is a live PCI adapter handle.
@@ -1052,22 +1007,27 @@ pub(crate) fn start(pci: *mut c_void) {
     // saved configuration is restored at `stop` or on a failed arm; pending status stays.
     let mut saved = ns::PfifoInterrupts::zeroed();
     let mut pfifo_saved = false;
+    let mut rc = 0;
     if owned_stall & ns::PFIFO_STALL_BIT != 0 {
-        let (pfifo_after, pbdma_before) = ns::enable_pfifo_interrupts(&mut io, &mut saved);
-        // SAFETY: `pci` is a live PCI adapter handle; notes are emitted outside `EventsLock`.
-        unsafe {
-            nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_BEFORE, saved.intr_en);
-            nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_AFTER, pfifo_after);
-            nv_rs_bringup_note(pci, note::PBDMA0_INTR_EN_BEFORE, pbdma_before);
-        }
+        if let Some((pfifo_after, pbdma_before)) = ns::checked_pfifo_interrupts(&mut io, &mut saved)
         {
+            // SAFETY: `pci` is live and notes are emitted outside `EventsLock`.
+            unsafe {
+                nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_BEFORE, saved.intr_en);
+                nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_AFTER, pfifo_after);
+                nv_rs_bringup_note(pci, note::PBDMA0_INTR_EN_BEFORE, pbdma_before);
+            }
             let _lock = EventsLock::acquire();
             e.store_pfifo_saved(&saved);
+            pfifo_saved = true;
+        } else {
+            rc = EIO;
         }
-        pfifo_saved = true;
     }
-    // SAFETY: `irq` was returned by `nv_rs_irq_prepare` and `EventsLock` is not held.
-    let rc = unsafe { nv_rs_irq_arm(irq) };
+    if rc == 0 {
+        // SAFETY: `irq` was returned by `nv_rs_irq_prepare` and `EventsLock` is not held.
+        rc = unsafe { nv_rs_irq_arm(irq) };
+    }
     if rc != 0 {
         {
             let _lock = EventsLock::acquire();
