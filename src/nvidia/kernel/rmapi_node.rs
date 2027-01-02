@@ -11640,7 +11640,7 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
 
         // GA10x publish path: a rejected temperature (0 or 151) clears prior known_temp_celsius
         // and omits VALID_TEMP, whereas an absent temperature (None) leaves prior facts intact.
-        ga10x_publish_telemetry(p40_gpu, Some(65), None, None, None, None, None, 0, 0, 0);
+        ga10x_publish_telemetry(p40_gpu, Some(65), None, None, None, None, None, 0, false, 0, 0);
         assert_eq!(
             (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
             Some(65)
@@ -11658,7 +11658,7 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
         );
         // Absent reading (None) keeps prior facts intact and neither publishes nor invalidates temp.
         TEST_HWMON_TEMP_INVALIDATED.with(|last| last.set(None));
-        ga10x_publish_telemetry(p40_gpu, None, None, None, None, None, None, 0, 0, 0);
+        ga10x_publish_telemetry(p40_gpu, None, None, None, None, None, None, 0, false, 0, 0);
         assert_eq!(
             (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
             Some(65)
@@ -11682,6 +11682,7 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
                 None,
                 None,
                 0,
+                false,
                 0,
                 0,
             );

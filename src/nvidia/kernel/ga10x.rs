@@ -9852,7 +9852,8 @@ mod tests {
                 let g = get(id).unwrap();
                 g.hwmon_disc = settled_hwmon_discovery();
                 g.hwmon_disc.therm_ch_state = ht::PROBE_PENDING;
-                assert!(g.probe_hwmon_static());
+                let mut probe_sample = ht::HwmonSample::default();
+                assert!(g.probe_hwmon_static(&mut probe_sample));
                 assert_eq!(g.hwmon_disc, settled_hwmon_discovery());
                 // A later client can supply a channel. A permanent RM refusal on
                 // rediscovery must still terminate retries.
@@ -9862,7 +9863,7 @@ mod tests {
                 });
                 g.record_hwmon_therm_map(ht::ThermalChannelMap::default());
                 assert!(g.hwmon_disc.should_probe());
-                assert!(g.probe_hwmon_static());
+                assert!(g.probe_hwmon_static(&mut probe_sample));
                 assert_eq!(g.hwmon_disc, settled_hwmon_discovery());
                 assert!(!g.hwmon_disc.should_probe());
             });
@@ -9903,7 +9904,8 @@ mod tests {
                 // restore stale slots nor count as progress against the retry cap.
                 for delay in delays {
                     assert!(g.hwmon_disc.should_probe());
-                    assert!(g.probe_hwmon_static());
+                    let mut probe_sample = ht::HwmonSample::default();
+                    assert!(g.probe_hwmon_static(&mut probe_sample));
                     assert_eq!(g.hwmon_therm_map().poll_mask(), 0);
                     assert_eq!(g.hwmon_disc.therm_ch_state, ht::PROBE_PENDING);
                     assert_eq!(g.hwmon_disc.skip_remaining, delay);
