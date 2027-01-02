@@ -187,6 +187,26 @@ class StageAdaTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.staged(), from_directory)
 
+    def test_an_unusable_unpacked_object_does_not_hide_a_usable_archive(self):
+        self.good = self.obj.read_bytes()
+        self.assertEqual(self.stage().returncode, 0)
+        from_directory = self.staged()
+        for unusable in (_make_elf64({"unrelated": b"test"}), b""):  # stripped, then truncated to nothing
+            with self.subTest(size=len(unusable)):
+                for name in self.staged():
+                    (self.dest / name).unlink()
+                self.obj.write_bytes(unusable)
+                self.pack()
+                result = self.stage()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.staged(), from_directory)
+                # An object the user names is still the only one tried.
+                for name in self.staged():
+                    (self.dest / name).unlink()
+                result = self.stage(GSP_RM_OBJECT=str(self.obj))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.staged(), {})
+
     def test_an_archive_member_that_is_a_link_is_not_followed(self):
         elsewhere = self.root / "elsewhere.o"
         self.obj.rename(elsewhere)  # a good object, but not one the archive may name

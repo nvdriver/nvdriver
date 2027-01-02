@@ -90,7 +90,7 @@ stage_ad102_firmware() (
     candidates=("$GSP_RM_OBJECT")
   else
     candidates=("$sources"/nvidia*580.178.04/{kernel-open/nvidia,nvidia}/nv-kernel.o_binary)
-    # RPM Fusion's akmod keeps the same package packed; it is unpacked below only when no directory has the object.
+    # RPM Fusion's akmod keeps the same package packed; it is unpacked below only when no directory has a usable object.
     packed=("$archives"/nvidia-kmod-580.178.04/nvidia-kmod-580.178.04-*.tar.xz)
   fi
   local extractor=tools/extract_gsp_boot_ucode.py input out
@@ -120,38 +120,31 @@ stage_ad102_firmware() (
     extractor=$stage/extract.py
     chmod 0711 "$stage"
   fi
-  local member=kernel-open/nvidia/nv-kernel.o_binary have=0 unpacked
-  for obj in "${candidates[@]}"; do
-    [[ -r "$obj" ]] && have=1
-  done
-  if (( ! have )); then
-    # Every archive that holds the member becomes a candidate of its own, so an unusable object in one
-    # (another architecture's, a damaged one) does not hide a usable one in the next.
-    for obj in "${packed[@]}"; do
-      [[ -r "$obj" ]] || continue
-      unpacked=$stage/packed.${#candidates[@]}
+  local member=kernel-open/nvidia/nv-kernel.o_binary i
+  # Every archive is a candidate of its own after the directories, so an unusable object (stripped, damaged,
+  # another architecture's) in one place does not hide a usable one in the next.
+  local -a all=("${candidates[@]}" "${packed[@]}")
+  for i in "${!all[@]}"; do
+    obj=${all[i]}
+    [[ -r "$obj" ]] || continue
+    if (( i >= ${#candidates[@]} )); then
+      input=$stage/packed.$i
       # Only the one member is written, by the same unprivileged reader that parses it on a root-run install.
       if (( EUID == 0 )); then
-        install -d -m 0700 -o "$priv_id" -g "$priv_id" "$unpacked"
+        install -d -m 0700 -o "$priv_id" -g "$priv_id" "$input"
       else
-        mkdir "$unpacked"
+        mkdir "$input"
       fi
+      "${reader[@]}" tar -xJf "$obj" -C "$input" --no-same-owner "$member" 2>/dev/null || continue
       # The member must come out as a regular file: a link would make the name mean a file the archive chose.
-      if "${reader[@]}" tar -xJf "$obj" -C "$unpacked" --no-same-owner "$member" 2>/dev/null &&
-         [[ -f "$unpacked/$member" && ! -L "$unpacked/$member" ]]; then
-        candidates+=("$unpacked/$member")
-      else
-        rm -rf -- "$unpacked"
-      fi
-    done
-  fi
-  for obj in "${candidates[@]}"; do
-    [[ -r "$obj" ]] || continue
-    input=$obj
-    # An unpacked member already belongs to the reader; root opens no name that came out of an archive.
-    if (( EUID == 0 )) && [[ "$obj" != "$stage"/packed.* ]]; then
+      # It already belongs to the reader; root opens no name that came out of an archive.
+      input+=/$member
+      [[ -f "$input" && ! -L "$input" ]] || continue
+    elif (( EUID == 0 )); then
       input=$stage/nv-kernel.o_binary
       install -m 0400 -o "$priv_id" -g "$priv_id" "$obj" "$input"
+    else
+      input=$obj
     fi
     if "${reader[@]}" python3 -I "$extractor" --chip ad102 --rm-object "$input" --out-dir "$out"; then
       # Publish complete files with a no-replace link on the destination filesystem.
