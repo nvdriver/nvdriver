@@ -3,15 +3,26 @@
 import argparse
 from contextlib import ExitStack
 import ctypes as C
+import sys
 
 from cuda_basic import _bind_cuda, _select_device, logged
 from cuda_driver_api import DEVICE_PTR, HOST_PTR, SIZE, bind, call
 
 MIB = 1 << 20
 CUDA_ERROR_OUT_OF_MEMORY = 2
+BYTE_COMPLEMENT = bytes(range(255, -1, -1))
 
 
 def pressure(cuda, target_mib):
+    cleanup_errors = []
+
+    def free_block(ptr):
+        try:
+            call(cuda.cuMemFree_v2, ptr)
+        except Exception as exc:
+            cleanup_errors.append(exc)
+            print(f"cleanup: {exc}", file=sys.stderr)
+
     with ExitStack() as release:
         blocks = []
         total = 0
@@ -27,7 +38,7 @@ def pressure(cuda, target_mib):
                     if status != CUDA_ERROR_OUT_OF_MEMORY:
                         raise RuntimeError(f"unexpected CUDA allocation status {status}")
                     break
-                release.callback(call, cuda.cuMemFree_v2, ptr)
+                release.callback(free_block, ptr)
                 blocks.append((ptr, size))
                 total += step
         print(f"held={total} MiB blocks={len(blocks)}", flush=True)
@@ -40,14 +51,16 @@ def pressure(cuda, target_mib):
                     call(cuda.cuMemcpyHtoD_v2, ptr, pattern(i, size), size)
             call(cuda.cuCtxSynchronize)
             for i, (ptr, size) in enumerate(blocks):
-                buf = C.create_string_buffer(size)
-                call(cuda.cuMemcpyDtoH_v2, buf, ptr, size)
                 expected = (bytes([(i + 1) % 256]) * size if phase == "memset"
                             else pattern(i, size))
+                buf = (C.c_char * size).from_buffer_copy(expected.translate(BYTE_COMPLEMENT))
+                call(cuda.cuMemcpyDtoH_v2, buf, ptr, size)
                 if buf.raw != expected:
                     raise RuntimeError(f"{phase} readback mismatch in block {i}")
         if total < target_mib:
             raise RuntimeError(f"only {total} MiB allocated, expected {target_mib} MiB")
+    if cleanup_errors:
+        raise cleanup_errors[0]
 
 
 def pattern(index, size):
@@ -71,7 +84,13 @@ def main():
         for run in (1, 2):
             print(f"pass={run}", flush=True)
             pressure(cuda, args.target_mib)
-    finally:
+    except BaseException:
+        try:
+            logged(cuda.cuCtxDestroy_v2, context)
+        except Exception as exc:
+            print(f"cleanup: {exc}", file=sys.stderr)
+        raise
+    else:
         logged(cuda.cuCtxDestroy_v2, context)
 
 
