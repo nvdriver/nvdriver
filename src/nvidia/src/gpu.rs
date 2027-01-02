@@ -309,6 +309,7 @@ pub mod pmu_reply;
 pub mod pmu_reset;
 pub mod pmu_sample_rings;
 pub mod pmu_sequence;
+pub mod pmu_space_gm107;
 pub mod pmu_surface_size;
 pub mod pmu_task_stack;
 pub mod pmu_unload;
