@@ -458,12 +458,9 @@ fn manage_board<B: TuneBackend>(
         };
         let mut missing = false;
         for (i, target) in vf.mhz.into_iter().enumerate() {
-            if target == 0 {
-                continue;
-            }
             match readback(dev, i)? {
-                0 => missing = true,
                 v if v == i32::from(target) => {}
+                0 => missing = true,
                 _ => return Ok(false),
             }
         }

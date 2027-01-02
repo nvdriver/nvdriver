@@ -3972,6 +3972,30 @@ mod tests {
     }
 
     #[test]
+    fn tu102_external_offset_preserves_single_domain_profile_for_retry() {
+        for (limits, external) in [([0, 100], [20, 0]), ([40, 0], [0, 50])] {
+            with_tu102(|b, s, path, id| {
+                b.limits = limits;
+                calibrate_gpus(b, s, Some(path), None, false).unwrap();
+                assert_eq!(b.vf.live.get(), limits);
+                let saved = s.profiles[id].vf.clone();
+                let writes = b.vf.writes.get();
+                b.vf.live.set(external);
+                reconcile_and_apply(b, s, Some(path)).unwrap();
+                assert_eq!(b.vf.writes.get(), writes);
+                assert_eq!(b.vf.live.get(), external);
+                assert_eq!(s.profiles[id].vf, saved);
+                *s = ProfileStore::load(path).unwrap();
+                assert_eq!(s.profiles[id].status, ProfileStatus::Calibrated);
+                assert_eq!(s.profiles[id].vf, saved);
+                b.vf.live.set([0, 0]);
+                reconcile_and_apply(b, s, Some(path)).unwrap();
+                assert_eq!(b.vf.live.get(), limits);
+            });
+        }
+    }
+
+    #[test]
     fn tu102_workload_between_setters_allows_retry() {
         with_tu102(|b, s, path, id| {
             b.vf.busy_on_core.set(true);
