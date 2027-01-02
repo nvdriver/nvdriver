@@ -394,7 +394,8 @@ static void test_msix_unhide(void)
 
 #if defined(CONFIG_PCI_IOV) && defined(CONFIG_DYNAMIC_FTRACE_WITH_REGS) && \
     defined(CONFIG_HAVE_DYNAMIC_FTRACE_WITH_ARGS) && defined(CONFIG_X86_64) && \
-    defined(NV_RS_SRIOV_HAVE_FTRACE_SET_IP)
+    defined(NV_RS_SRIOV_HAVE_FTRACE_SET_IP) && \
+    (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_FTRACE))
 
 static void test_ftrace_hooks_and_clamping(void)
 {

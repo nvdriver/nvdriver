@@ -3876,7 +3876,7 @@ static void nv_rs_wb_ho_note_gpu_change(bool is_gsp, int delta)
     }
 }
 
-static __maybe_unused unsigned long nv_rs_ho_shrinker_count(struct shrinker *s, struct shrink_control *sc)
+static __attribute__((unused)) unsigned long nv_rs_ho_shrinker_count(struct shrinker *s, struct shrink_control *sc)
 {
     struct nv_rs_ho_pool *pool = nv_rs_ho_pool_from_shrinker(s);
     s64 total;
@@ -3898,7 +3898,7 @@ static __maybe_unused unsigned long nv_rs_ho_shrinker_count(struct shrinker *s, 
     return (unsigned long)total;
 }
 
-static __maybe_unused unsigned long nv_rs_ho_shrinker_scan(struct shrinker *s, struct shrink_control *sc)
+static __attribute__((unused)) unsigned long nv_rs_ho_shrinker_scan(struct shrinker *s, struct shrink_control *sc)
 {
     struct nv_rs_ho_pool *pool = nv_rs_ho_pool_from_shrinker(s);
     LIST_HEAD(reclaim);
