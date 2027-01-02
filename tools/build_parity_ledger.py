@@ -564,6 +564,39 @@ def nvkms_param_sizes(artifact: pathlib.Path) -> list[int]:
     return [int.from_bytes(data[i*72+24:i*72+32], 'little') for i in range(66)]
 
 
+def _validate_mode_chain(body: str, begin: str, validator: str) -> bool:
+    """Certify cmd 8's non-index path up to propagation of the validator result."""
+    # Match the reviewed prefixes. A call after an early success, in a dead branch
+    # or in the index handler must not count as validation of a mode.
+    caller = " ".join(body.split())
+    prefix, _, rest = caller.partition("rc = nv_rs_modeset_validate_begin(")
+    if not re.fullmatch(
+        r"(?:struct \w+ \w+; )+"
+        r"const u32 abi = READ_ONCE\(f->abi\); "
+        r"(?:const u32 \w+ = [\w ?:=+]+; )+"
+        r"bool [\w, ]+; long rc; ", prefix
+    ) or not rest.startswith("f, p, false, abi, req_len, reply_len, &ctx); if (rc) return rc;"):
+        return False
+
+    # Require the checked request copy and handle translation before the split.
+    # Only the else arm uses the full ABI argument. Both arms share error cleanup.
+    path = (
+        "u32 dev_h = 0, disp_h = 0, dpy_id = 0; int rc; memset(ctx, 0, sizeof(*ctx)); "
+        "if (!p->address || p->size != req_len + reply_len) return -EINVAL; "
+        "ctx->req_buf = kzalloc(req_len, GFP_KERNEL); if (!ctx->req_buf) return -ENOMEM; "
+        "if (copy_from_user(ctx->req_buf, (const void __user *)(uintptr_t)p->address, req_len)) "
+        "{ kfree(ctx->req_buf); ctx->req_buf = NULL; return -EFAULT; } "
+        "memcpy(&dev_h, ctx->req_buf + 0u, 4); memcpy(&disp_h, ctx->req_buf + 4u, 4); "
+        "memcpy(&dpy_id, ctx->req_buf + 8u, 4); disp_h = nv_rs_kms_client_disp(f, disp_h); "
+        "if (is_index) rc = nv_rs_nvkms_validate_mode_index(p->address, p->size, "
+        "abi != NV_RS_KMS_CLIENT_580, dev_h, disp_h, dpy_id); "
+        f"else rc = {validator}p->address, p->size, abi, dev_h, disp_h, dpy_id); "
+        "if (!rc) rc = nvkms_parse_info_string_req(ctx->req_buf, req_len, &ctx->info_size, &ctx->p_info); "
+        "if (rc) { kfree(ctx->req_buf); ctx->req_buf = NULL; return rc; }"
+    )
+    return " ".join(begin.split()).startswith(path) and "-EOPNOTSUPP" not in begin
+
+
 def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[dict]:
     """Audit all 66 stock 580.178.04 NVKMS ioctl entries directly from nvidia-modeset.ko."""
     nvkms_ko = stock_dir / 'nvidia-modeset.ko'
@@ -644,6 +677,8 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     our_ms = (
         ROOT / "kernel-open" / "nvidia-modeset" / "nvidia_rs_modeset.c"
     ).read_text()
+    # Extract the switch and handlers from code only, before looking for validator calls.
+    our_ms = strip_rust_comments(our_ms, mask_literals=True, block_comment_gap=" ")
     # Parse #define NV_RS_KMS_CMD_* <num> and switch case arms; exclude handlers returning -EOPNOTSUPP
     cmd_macros: dict[str, int] = {}
     for m_def in re.finditer(r"#define\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s+(\d+)u?\b", our_ms):
@@ -679,6 +714,11 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         body = handler_bodies.get(fn_name, "")
         if macro in cmd_macros and body:
             idx = cmd_macros[macro]
+            if idx == 8 and (
+                macro != "NV_RS_KMS_CMD_VALIDATE_MODE" or fn_name != "nv_rs_modeset_validate_mode"
+                or not re.match(r"\s*f\s*,\s*&p\s*\)\s*;", our_ms[m_case.end():])
+            ):
+                continue
             if "return -EOPNOTSUPP;" not in body or idx in conditional_hw_guard_cmds:
                 ported_bodies[idx] = body
 
@@ -765,13 +805,19 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 idx in ported_bodies
                 and our_sizes.get(idx) == stock_sz
                 and ffi_pair is not None
-                and ffi_pair[0] in ported_bodies[idx]
+                and (
+                    _validate_mode_chain(
+                        ported_bodies[idx], handler_bodies.get("nv_rs_modeset_validate_begin", ""), ffi_pair[0]
+                    )
+                    if idx == 8 else ffi_pair[0] in ported_bodies[idx]
+                )
                 and f"fn {ffi_pair[1]}()" in nvkms_rs_text
             )
             if is_verified:
                 status = "PORTED"
                 verif = f"cargo test nvkms::tests::{ffi_pair[1]}"
-                note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, live C handler calls {ffi_pair[0][:-1]} verified by {verif}"
+                via = " via nv_rs_modeset_validate_begin" if idx == 8 else ""
+                note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, live C handler calls {ffi_pair[0][:-1]}{via} verified by {verif}"
             elif our_sizes.get(idx) == stock_sz:
                 status = "PARTIAL"
                 verif = None
