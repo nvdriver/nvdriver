@@ -1953,10 +1953,10 @@ int c_test_main(void) {
     dev.hotplug_dpy_mask = 1U << 2;
     dev.dp_unclassified_mask = 0U;
     dev.dp_dpy_mask = 0U;
+    dev.dp_topology_known = false;
     assert(kms_dp_sink_obs_pending_locked(&dev));
     dev.dp_topology_known = true;
     assert(!kms_dp_sink_obs_pending_locked(&dev));
-    dev.dp_topology_known = false;
     dev.dp_dpy_mask = 1U << 1;
     /* Holding conn_probe_lock proves the latch never takes conn_probe_lock under dp_aux_lock. */
     mutex_lock(&dev.conn_probe_lock);
@@ -2677,7 +2677,7 @@ class ModesetDpDscTests(unittest.TestCase):
 
     def test_dp14_dsc_link_training_teardown_rollback_and_core_push(self):
         source = MODESET_SOURCE.read_text()
-        self.assertIn("if (dp_manual_at_init)", source)
+        self.assertIn("if (dp_manual_at_init && dp_mask != 0U)", source)
 
         defines = "\n".join(
             line for line in source.splitlines()
@@ -8806,7 +8806,10 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_dp_sink dp_sink[32];
     struct nv_rs_kms_dp_caps_log dp_caps_log[32];
     u32 dp_sink_gen[32];
+    u32 dp_sink_pub_gen[32];
+    u32 dp_sink_pub_epoch;
     struct mutex conn_probe_lock;
+    struct mutex dp_manual_latch_lock;
 }};
 
 static u32 mock_pr_info_calls = 0U;
