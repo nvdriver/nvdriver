@@ -402,6 +402,9 @@ impl Gk104IrqServicer {
                             }
                         }
                         io.write32(PDISP_RM_INTR_ERR, ch_bit)?;
+                        self.disp_err_in_flight_chid = None;
+                        self.disp_err_delivered = false;
+                        self.pending_disp_err_clear_mask |= ch_bit;
                         let err_after = read_checked(io, PDISP_RM_INTR_ERR)?;
                         if (err_after & ch_bit) != 0 {
                             self.pdisp_err_stuck_streak =
@@ -409,9 +412,6 @@ impl Gk104IrqServicer {
                         } else {
                             self.pdisp_err_stuck_streak = 0;
                         }
-                        self.disp_err_in_flight_chid = None;
-                        self.disp_err_delivered = false;
-                        self.pending_disp_err_clear_mask |= ch_bit;
                         io.write32(err_reg, PDISP_CHANNEL_ERROR_CLEAR)?;
                         self.pending_disp_err_clear_mask &= !ch_bit;
                         if (disp_err & !ch_bit) != 0 {
@@ -432,15 +432,15 @@ impl Gk104IrqServicer {
             if !pdisp_already_acked && (dispatch & disp_irq_regs::DISPATCH_SV_BIT) != 0 {
                 let stop = gk104_disp_super::ack_supervisor_irq(io)?;
                 if stop != 0 {
+                    outcome.display_stops |= stop;
+                    self.pending_outcome.display_stops |= stop;
+                    pdisp_deferred = true;
                     let sv_after = read_checked(io, disp_irq_regs::NV_PDISP_DSI_RM_INTR_SV)?;
                     if (sv_after & stop) != 0 {
                         self.pdisp_sv_stuck_streak = self.pdisp_sv_stuck_streak.saturating_add(1);
                     } else {
                         self.pdisp_sv_stuck_streak = 0;
                     }
-                    outcome.display_stops |= stop;
-                    self.pending_outcome.display_stops |= stop;
-                    pdisp_deferred = true;
                 }
             }
         }
@@ -504,6 +504,14 @@ impl Gk104IrqServicer {
                         }
                         if fecs_intr != 0 {
                             io.write32(PGRAPH_FECS_INTR_CLEAR, fecs_intr)?;
+                        }
+                        // Clear in-flight and delivery suppression right after the FECS leaf ack
+                        // succeeds (before any fallible readback): any error latched after this
+                        // point is a new error to defer, and a consumed record must not keep
+                        // deferring parent PGRAPH_INTR ack.
+                        self.fecs_record_in_flight = false;
+                        self.fecs_record_delivered = false;
+                        if fecs_intr != 0 {
                             let fecs_after = read_checked(io, PGRAPH_FECS_INTR)?;
                             if (fecs_after & fecs_intr) != 0 {
                                 self.pgraph_fecs_stuck_streak =
@@ -512,11 +520,6 @@ impl Gk104IrqServicer {
                                 self.pgraph_fecs_stuck_streak = 0;
                             }
                         }
-                        // Clear in-flight and delivery suppression right after the FECS leaf ack
-                        // succeeds: any error latched after this point is a new error to defer,
-                        // and a consumed record must not keep deferring parent PGRAPH_INTR ack.
-                        self.fecs_record_in_flight = false;
-                        self.fecs_record_delivered = false;
                         // `nouveau` `v7.0` `gr/gf100.c:496` (`gf100_gr_init_main_0`): retained to
                         // unstall GRFIFO after FECS errors observed on live GK104 silicon.
                         io.write32(PGRAPH_FECS_POP_FWMTHD, 0)?;
