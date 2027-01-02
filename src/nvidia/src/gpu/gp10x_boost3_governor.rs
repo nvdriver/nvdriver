@@ -1246,7 +1246,7 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
         }
         total_mw = total_mw.saturating_add(pwrmw);
     }
-    if (5_000..=500_000).contains(&total_mw) {
+    if super::thermal_power::is_valid_pmu_power_mw(total_mw) {
         Some(total_mw)
     } else {
         None

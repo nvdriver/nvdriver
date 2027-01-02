@@ -1120,6 +1120,15 @@ impl EnergyAccumulator {
         Self { last, rem_n_mj: 0 }
     }
 
+    /// Seeds the accumulator with an optional PMU reading at its acquisition time.
+    pub const fn new_pmu(now_ns: u64, power_mw: Option<u32>) -> Self {
+        let last = match power_mw {
+            Some(mw) if is_valid_pmu_power_mw(mw) => Some((now_ns, mw)),
+            _ => None,
+        };
+        Self { last, rem_n_mj: 0 }
+    }
+
     /// Counts elapsed startup time at the first valid sample, before the worker admits clients.
     pub fn record_startup_interval(&mut self, now_ns: u64) -> u64 {
         self.record(now_ns, self.last.map(|(_, mw)| mw))
@@ -2558,7 +2567,7 @@ mod tests {
         // Idle PMU sampling refreshes once per second; scheduling/query overhead can make
         // consecutive acquisitions 1.1 s apart. The PMU bound bridges them while the normal
         // poll bound still drops a >1 s gap, and a gap past the PMU bound drops and re-anchors.
-        let mut pmu = EnergyAccumulator::new(0, Some(20_000));
+        let mut pmu = EnergyAccumulator::new_pmu(0, Some(20_000));
         let mut sum_pmu = 0u64;
         for step in 1..=10u64 {
             sum_pmu += pmu.record_pmu(step * 1_100 * MS, Some(20_000));
@@ -2567,7 +2576,7 @@ mod tests {
         let mut polled = EnergyAccumulator::new(0, Some(20_000));
         assert_eq!(polled.record(1_100 * MS, Some(20_000)), 0);
         assert_eq!(polled.record(1_200 * MS, Some(20_000)), 2_000);
-        let mut pmu_outage = EnergyAccumulator::new(0, Some(20_000));
+        let mut pmu_outage = EnergyAccumulator::new_pmu(0, Some(20_000));
         assert_eq!(pmu_outage.record_pmu(2_100 * MS, Some(20_000)), 0);
         assert_eq!(pmu_outage.record_pmu(2_200 * MS, Some(20_000)), 2_000);
     }
@@ -2586,10 +2595,18 @@ mod tests {
         assert!(!is_valid_pmu_power_mw(PMU_POWER_MW_MAX + 1));
 
         // PMU readings above the generic 450 W poll ceiling still integrate.
-        let mut pmu_high = EnergyAccumulator::new(0, None);
-        assert_eq!(pmu_high.record_pmu(0, Some(480_000)), 0);
+        let mut pmu_high = EnergyAccumulator::new_pmu(0, Some(480_000));
         assert_eq!(pmu_high.record_pmu(1_000 * MS, Some(480_000)), 480_000);
         assert_eq!(pmu_high.record_pmu(2_000 * MS, Some(500_000)), 490_000);
+
+        for mw in [5_000, 500_000] {
+            let mut pmu = EnergyAccumulator::new_pmu(0, Some(mw));
+            assert_eq!(pmu.record_pmu(1_000 * MS, Some(mw)), u64::from(mw));
+        }
+        for mw in [4_999, 500_001] {
+            let mut pmu = EnergyAccumulator::new_pmu(0, Some(mw));
+            assert_eq!(pmu.record_pmu(1_000 * MS, Some(20_000)), 0);
+        }
 
         // The generic poll path keeps the narrower window and never integrates >450 W.
         let mut poll = EnergyAccumulator::new(0, Some(20_000));
@@ -2597,7 +2614,7 @@ mod tests {
         assert_eq!(poll.record(1_000 * MS, Some(20_000)), 20_000);
 
         // Out-of-window PMU readings are rejected without poisoning the anchor.
-        let mut pmu_out = EnergyAccumulator::new(0, Some(20_000));
+        let mut pmu_out = EnergyAccumulator::new_pmu(0, Some(20_000));
         assert_eq!(pmu_out.record_pmu(500 * MS, Some(500_001)), 0);
         assert_eq!(pmu_out.record_pmu(1_000 * MS, Some(20_000)), 20_000);
     }
