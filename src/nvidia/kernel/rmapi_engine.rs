@@ -47418,6 +47418,57 @@ mod tests {
         assert!(!left_to_interrupt(&outcome));
     }
 
+    /// A FECS host interrupt that the probe (IRQ setup or refresh) clears is noted like one the IRQ
+    /// thread clears: its status and mailbox 6 (`note_fecs_host_intr`, e62419e99). Once cleared,
+    /// the IRQ thread can no longer read them.
+    #[test]
+    fn probe_pgraph_only_servicer_notes_the_fecs_host_interrupt_it_clears() {
+        const FECS: u32 = 1 << 18;
+        const MAILBOX6: u32 = 0x2c;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x1040;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        eng.irq_ctx_slot = 0;
+        mock.with(|m| {
+            m.plain_regs.extend([
+                (0x0, 0x1340_00a1),
+                (0x40_0100, 0),
+                (0x40_0500, 0),
+                (0x40_9c18, 0),
+                (0x40_9818, MAILBOX6),
+                (u64::from(PMC_INTR_0), 0),
+                (u64::from(PMC_INTR_EN_0), 0),
+            ]);
+            // PGRAPH_INTR: the FECS error once, then 0; the host status once, then 0.
+            m.read_seq.insert(0x40_0100, [0x0008_0000].into());
+            m.read_seq.insert(0x40_9c18, [FECS].into());
+            m.reg_writes.clear();
+        });
+        take_test_notes();
+        let mut outcome = ServiceOutcome::default();
+        let (_, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
+        let notes = take_test_notes();
+        assert!(drained, "{outcome:x?}");
+        assert_eq!((outcome.fecs_host_status, outcome.fecs_mailbox6), (FECS, MAILBOX6));
+        assert!(mock.with(|m| m.reg_writes.contains(&(0x40_9c20, FECS))));
+        let fecs: Vec<_> = notes.iter().filter(|n| n.0 == NOTE_FECS_HOST_INTR).collect();
+        assert_eq!(
+            fecs,
+            [&(NOTE_FECS_HOST_INTR, FECS), &(NOTE_FECS_HOST_INTR, MAILBOX6)],
+            "{notes:x?}"
+        );
+
+        // Nothing pending: no note.
+        mock.with(|m| m.reg_writes.clear());
+        let mut outcome = ServiceOutcome::default();
+        let (_, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
+        assert!(drained);
+        assert!(!take_test_notes().iter().any(|n| n.0 == NOTE_FECS_HOST_INTR));
+    }
+
     #[test]
     fn probe_pgraph_only_servicer_propagates_gv100_hub_niso_enable_error() {
         let mock = MockPraminGuard::install();
