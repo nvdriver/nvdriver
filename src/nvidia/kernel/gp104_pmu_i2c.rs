@@ -1619,22 +1619,6 @@ impl Session {
         }
     }
 
-    pub(crate) fn retain_for_recovery(mut self, lease: &GpuLease) {
-        let inner = self.inner_mut();
-        let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
-        let sec2 = inner.sec2_state.take();
-        rec.set_sec2_state(sec2.as_ref());
-        rec.sec2_root = inner.layout.sec2_page(1);
-        rec.set_wpr_obligation(inner.wpr_loaded);
-        if (inner.wpr_loaded || sec2.is_some()) && inner.gr_clients_staged {
-            rec.set_wpr_has_gr_clients(true);
-        }
-        apply_pgraph_restore(&mut rec, inner.pgraph_restore);
-        rec.set_pmu_unresolved(inner.pmu_started);
-        rec.set_pramin_restore(inner.pramin.pending_restore());
-        lease.retain_gp104_pmu_i2c_recovery(rec);
-    }
-
     /// Halts the LS PMU and runs GP104 ACR Unload (`0x11413c0`) via the PMU
     /// generic bootloader (`0x11432e0`) so WPR1 is released cleanly.
     #[inline(never)]
@@ -1647,8 +1631,19 @@ impl Session {
         let mut guard = match unsafe { lease.lock_register_io() } {
             Ok(g) => g,
             Err(err) => {
-                self.inner_mut().pgraph_restore = pgraph_restore;
-                self.retain_for_recovery(lease);
+                let inner = self.inner_mut();
+                let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
+                let sec2 = inner.sec2_state.take();
+                rec.set_sec2_state(sec2.as_ref());
+                rec.sec2_root = inner.layout.sec2_page(1);
+                rec.set_wpr_obligation(inner.wpr_loaded);
+                if (inner.wpr_loaded || sec2.is_some()) && inner.gr_clients_staged {
+                    rec.set_wpr_has_gr_clients(true);
+                }
+                apply_pgraph_restore(&mut rec, pgraph_restore);
+                rec.set_pmu_unresolved(inner.pmu_started);
+                rec.set_pramin_restore(inner.pramin.pending_restore());
+                lease.retain_gp104_pmu_i2c_recovery(rec);
                 return Err(err);
             }
         };
@@ -4133,7 +4128,6 @@ mod tests {
         }
 
         #[test]
-                #[test]
         fn stop_final_pramin_retry_clears_retained_pramin_target_only() {
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();

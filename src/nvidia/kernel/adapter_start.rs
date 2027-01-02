@@ -2820,20 +2820,6 @@ const NOTE_GM107_GDDR5_RESTORE: u32 = 0x4c47_00be;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_LEGACY_GOLDEN_GR_REJECT: u32 = 0x4c47_00c0;
 
-fn retire_before_pmu_stop<S>(
-    session: S,
-    retire: impl FnOnce() -> Result<(), i32>,
-    stop: impl FnOnce(S) -> Result<(), i32>,
-    retain: impl FnOnce(S),
-) -> (Result<(), i32>, Option<i32>) {
-    let retired = retire();
-    if retired.is_err() {
-        retain(session);
-        return (retired, None);
-    }
-    (retired, stop(session).err())
-}
-
 #[cfg(any(not(nv_rs_edu_guest), test))]
 #[inline(never)]
 fn attach_gp104_golden_handoff<S, FInstall, FReject, FStop>(
@@ -5267,26 +5253,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 None
             };
-            let mut early_retirement = None;
             let stop_err = if let Some(session) = pmu_i2c.take() {
                 let pack_ref = gp104_runtime_fw
                     .as_ref()
                     .and_then(|r| r.as_ref().ok())
                     .and_then(|l| l.pack().ok());
-                // The saved golden context can still be bound to live GR channels.
-                let (retired, err) = retire_before_pmu_stop(
-                    session,
-                    || {
-                        if nv_rs_pci_gpu_id(pci) == u32::MAX {
-                            return Err(-5);
-                        }
-                        crate::rmapi_node::deactivate_runtime(pci)
-                    },
-                    |s| s.stop(lease, pack_ref.as_ref()),
-                    |s| s.retain_for_recovery(lease),
-                );
-                early_retirement = Some(retired);
-                err
+                session.stop(lease, pack_ref.as_ref()).err()
             } else {
                 None
             };
@@ -5349,7 +5321,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             if profile.id == ChipId::Gp100 {
                 crate::gp100_events::stop(pci);
             }
-            let retired = early_retirement.unwrap_or_else(|| crate::rmapi_node::deactivate_runtime(pci));
+            let retired = crate::rmapi_node::deactivate_runtime(pci);
             // Only reset PGRAPH to unload the netlist Falcons after RMAPI confirms engines
             // retired; otherwise leave active work undisturbed as master does.
             if let Err(err) =
@@ -9987,35 +9959,6 @@ mod pm_verify_tests {
             super::reserve_gddr5x_baseline_slot(bdf_key, 50, ident_a),
             super::Gddr5xReserve::TableFull
         );
-    }
-
-    #[test]
-    fn bound_gp104_channels_must_retire_before_pmu_stop() {
-        let bound = core::cell::Cell::new(true);
-        let retained = core::cell::Cell::new(false);
-        for result in [Err(-16), Ok(())] {
-            let outcome = super::retire_before_pmu_stop(
-                42,
-                || {
-                    result?;
-                    bound.set(false);
-                    Ok(())
-                },
-                |session| {
-                    assert_eq!(session, 42);
-                    assert!(!bound.get());
-                    Err(-5)
-                },
-                |session| {
-                    assert_eq!(session, 42);
-                    assert!(bound.get());
-                    retained.set(true);
-                },
-            );
-            assert_eq!(outcome, (result, result.is_ok().then_some(-5)));
-            assert_eq!(retained.get(), result.is_err());
-            retained.set(false);
-        }
     }
 
     #[test]
