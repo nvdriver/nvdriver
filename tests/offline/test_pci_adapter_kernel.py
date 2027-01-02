@@ -116,6 +116,7 @@ typedef unsigned int gfp_t;
 #define dev_dbg(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define dev_info(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define dev_warn(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+void dev_warn_ratelimited(const void *dev, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 #define dev_err(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 
 int kstrtouint(const char *s, unsigned int base, unsigned int *res);
@@ -251,8 +252,9 @@ static inline void spin_lock_init(spinlock_t *l) { l->locked = 0; }
 static inline void raw_spin_lock_init(raw_spinlock_t *l) { l->locked = 0; }
 #define spin_lock_irqsave(l, flags) do { (flags) = 0; (l)->locked++; } while (0)
 #define spin_unlock_irqrestore(l, flags) do { (void)(flags); (l)->locked--; } while (0)
-#define raw_spin_lock_irqsave(l, flags) do { (flags) = 0; (l)->locked++; } while (0)
-#define raw_spin_unlock_irqrestore(l, flags) do { (void)(flags); (l)->locked--; } while (0)
+extern int mock_raw_locks;
+#define raw_spin_lock_irqsave(l, flags) do { (flags) = 0; (l)->locked++; mock_raw_locks++; } while (0)
+#define raw_spin_unlock_irqrestore(l, flags) do { (void)(flags); (l)->locked--; mock_raw_locks--; } while (0)
 #endif
 """
 
@@ -569,6 +571,7 @@ HARNESS_C = r"""
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -609,6 +612,7 @@ static u8 g_bar2_mem[0x4000] __attribute__((aligned(64)));
 static struct resource g_parent_res = { .start = 0x10000000ULL, .end = 0xffffffffULL, .flags = IORESOURCE_MEM };
 
 int mock_active_mutex_locks = 0;
+int mock_raw_locks;
 
 static struct {
     int enable_mem_ret;
@@ -668,6 +672,9 @@ static struct {
     int dev_trylock_ok;
     struct device *retired_hwmon_dev;
     u64 now_ns;
+    unsigned warn_count;
+    const void *warn_dev;
+    char warning[128];
     int recover_claim_ret;
     int reap_claim_calls;
     int bus_notifiers_registered;
@@ -677,6 +684,16 @@ static struct {
     volatile void __iomem *drop_writel_addr;
 } M;
 
+void dev_warn_ratelimited(const void *dev, const char *fmt, ...)
+{
+    va_list ap;
+    assert(!mock_active_mutex_locks && !mock_raw_locks);
+    M.warn_count++;
+    M.warn_dev = dev;
+    va_start(ap, fmt);
+    vsnprintf(M.warning, sizeof(M.warning), fmt, ap);
+    va_end(ap);
+}
 static void assert_bar1_zero_holds_access(void)
 {
     if (M.bar1_zero_aer)
@@ -1524,6 +1541,7 @@ static void test_bar_mmio_and_config_access(void)
     nv_rs_pci_put(p);
 }
 
+static void count_boot_write(void *ctx) { (*(unsigned *)ctx)++; }
 static void test_pramin_lock_and_zero(void)
 {
     struct pci_dev pdev;
@@ -1673,8 +1691,15 @@ static void test_retention_and_aer_recovery_hooks(void)
 
     nv_rs_pci_set_aer_recovering(p, false);
     M.now_ns = 100;
-    assert(!nv_rs_pci_is_aer_recovering(p) && nv_rs_pci_write32_boot(p, 0x10, 0xdeadbeef, NULL, NULL, 99) == -ETIMEDOUT);
-    assert(nv_rs_pci_write32_boot(p, 0x10, 0x11223344, NULL, NULL, 100) == 0 && nv_rs_pci_write32_pair_boot(p, 0x10, 0xaa, 0x14, 0xbb) == 0);
+    unsigned before = 0;
+    int writes = M.writel_calls;
+    assert(!M.warn_count && !nv_rs_pci_is_aer_recovering(p));
+    assert(nv_rs_pci_write32_boot(p, 0x10, 0xdeadbeef, count_boot_write, &before, 99) == -ETIMEDOUT);
+    assert(!before && M.writel_calls == writes);
+    assert(M.warn_count == 1 && M.warn_dev == &pdev.dev && strstr(M.warning, "0x10"));
+    assert(nv_rs_pci_write32_boot(p, 0x10, 0x11223344, count_boot_write, &before, 100) == 0);
+    assert(before == 1 && M.writel_calls == writes + 1 && M.warn_count == 1);
+    assert(nv_rs_pci_write32_pair_boot(p, 0x10, 0xaa, 0x14, 0xbb) == 0);
     assert(*(u32 *)(g_bar0_mem + 0x10) == 0xaa && *(u32 *)(g_bar0_mem + 0x14) == 0xbb);
     assert(nv_rs_pci_call_while_operational(p, NULL, NULL) == 0 && nv_rs_pci_store_queue_word(p, &qword, 4, true) == 0 && qword == 4);
     struct nv_rs_dma_context *fake_ctx = (struct nv_rs_dma_context *)(uintptr_t)0x1000, *next_ctx = (struct nv_rs_dma_context *)(uintptr_t)0x2000;

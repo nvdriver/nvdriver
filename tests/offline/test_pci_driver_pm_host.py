@@ -327,6 +327,7 @@ MOCK_PCI_H = """\
 #define PCI_ERS_RESULT_RECOVERED    5u
 
 struct device_driver {
+    bool suppress_bind_attrs;
     const char *name;
     const struct dev_pm_ops *pm;
     const struct attribute_group **dev_groups;
@@ -653,6 +654,8 @@ struct mock_state {
     int modeset_suspend_calls;
     int modeset_resume_calls;
     int revoke_userd_calls;
+    int revoke_userd_ret;
+    int quiesce_ret;
     bool revoke_userd_last_lost;
     int userd_ready_calls;
     int engine_events_later_calls;
@@ -679,6 +682,7 @@ static void reset_mock(void)
     struct notifier_block *nb = M.registered_pm_nb;
     struct pci_dev *iter = M.iter_dev;
     struct delayed_work *last_dw = M.last_dwork;
+    mock_peer_pm_hold = false;
     memset(&M, 0, sizeof(M));
     M.registered_drv = drv;
     M.registered_pm_nb = nb;
@@ -1072,7 +1076,7 @@ int nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost) {
     (void)gpu_id;
     M.revoke_userd_calls++;
     M.revoke_userd_last_lost = pm_lost;
-    return 0;
+    return M.revoke_userd_ret;
 }
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume) {
     (void)gpu_id; (void)verified_pm_resume;
@@ -1126,7 +1130,7 @@ int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev) { (void)pdev; return 
 void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) { (void)pdev; }
 u64 nv_rs_dmabuf_block_pdev_pm(struct pci_dev *pdev) { (void)pdev; return 1; }
 void nv_rs_dmabuf_block_pdev_reason(struct pci_dev *pdev, u32 reason, bool blocked) { (void)pdev; (void)reason; (void)blocked; }
-int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *pdev, unsigned long dl, bool perm) { (void)pdev; (void)dl; (void)perm; return 0; }
+int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *pdev, unsigned long dl, bool perm) { (void)pdev; (void)dl; (void)perm; return M.quiesce_ret; }
 void nv_rs_dmabuf_commit_pdev_suspend(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_dmabuf_commit_pdev_suspend_bounded(struct pci_dev *pdev, unsigned long dl) { (void)pdev; (void)dl; return 0; }
 void nv_rs_dmabuf_restore_pdev(struct pci_dev *pdev) { (void)pdev; }
@@ -1150,7 +1154,7 @@ int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned 
     (void)dl;
     M.revoke_userd_calls++;
     M.revoke_userd_last_lost = pm_lost;
-    return 0;
+    return M.revoke_userd_ret;
 }
 
 /* Rust GPU PM exports */
@@ -1643,6 +1647,28 @@ static void test_system_suspend_resume_and_errors(void)
     assert(pm->suspend(&pdev.dev) == -EBUSY);
     assert(M.suspend_rollback_calls == 1);
     assert(M.gate_open_calls == 1);
+
+    /* A rejected BAR1 drain rolls back both system and runtime PM.
+     * Only a healthy, fully active device can admit peer traffic again. */
+    for (unsigned int i = 0; i < 7; i++) {
+        bool runtime = i & 1;
+        bool lost = i == 4 || i == 5;
+        bool nested = i == 6;
+        reset_mock();
+        init_test_pdev(&pdev, &bus);
+        pci_set_drvdata(&pdev, &M.owner_obj);
+        M.verify_alive_ret = lost ? -EIO : 0;
+        M.is_runtime_suspended = nested;
+        if (i >= 2)
+            M.revoke_userd_ret = -EBUSY;
+        else
+            M.quiesce_ret = -EBUSY;
+        if (!runtime)
+            assert(pm->prepare(&pdev.dev) == 1);
+        assert((runtime ? pm->runtime_suspend(&pdev.dev) : pm->suspend(&pdev.dev)) == -EBUSY);
+        assert(M.revoke_userd_calls == 1 && M.revoke_userd_last_lost == lost);
+        assert(mock_peer_pm_hold == (lost || nested));
+    }
 
     /* Alive GPU normal S3 suspend and resume. */
     reset_mock();

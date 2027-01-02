@@ -37,6 +37,7 @@ def _parse_ram_mb(raw):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--iommu", action="store_true")
+    parser.add_argument("--tcg", action="store_true", help="Use software emulation without /dev/kvm")
     options = parser.parse_args(argv)
     R = Path(__file__).resolve().parents[2]
     O = R / "target/vm"
@@ -64,7 +65,8 @@ def _guest_command(O, options):
     if dedicated:
         kernel = edu_kernel
     ram_mb = _parse_ram_mb(os.environ.get("NV_RS_VM_RAM_MB", "1024"))
-    args = qemu_command() + [
+    accelerator = "tcg" if options.tcg else os.environ.get("NV_RS_VM_ACCEL", "kvm")
+    args = qemu_command(accelerator) + [
         "-m", ram_mb,
         "-smp", "2",
         "-nodefaults",
@@ -81,7 +83,7 @@ def _guest_command(O, options):
     if options.iommu:
         args[args.index("-append") + 1] += " intel_iommu=on iommu.strict=1"
         args += ["-device", "intel-iommu,intremap=off,caching-mode=on"]
-    return args, kernel, initrd
+    return args, kernel, initrd, accelerator
 
 
 def _packaged_module_sha256(image):
@@ -103,7 +105,7 @@ def run_guest(R, O, options, build_busy=False, standalone=False):
     module = R / "target/vm-module/nv_rs_edu_test.ko"
     required_inputs = ()
     try:
-        args, kernel, initrd = _guest_command(O, options)
+        args, kernel, initrd, accelerator = _guest_command(O, options)
     except (SystemExit, KeyError, OSError) as exc:
         # Keep the CLI diagnostic but replace the previous run's report and serial log.
         print(exc, file=sys.stderr)
@@ -131,7 +133,7 @@ def run_guest(R, O, options, build_busy=False, standalone=False):
                 capture_output=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=90,
+                timeout=240 if accelerator == "tcg" else 90,
             )
             stderr = p.stderr
             out = p.stdout + stderr

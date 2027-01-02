@@ -3,8 +3,9 @@ import os
 import pwd
 
 
-def qemu_command() -> list[str]:
-    accelerator = os.environ.get("NV_RS_VM_ACCEL", "kvm")
+def qemu_command(accelerator: str | None = None) -> list[str]:
+    if accelerator is None:
+        accelerator = os.environ.get("NV_RS_VM_ACCEL", "kvm")
     if accelerator == "tcg":
         return ["qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "max"]
     if accelerator != "kvm":

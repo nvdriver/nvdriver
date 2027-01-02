@@ -1704,6 +1704,16 @@ module_param_named(v100_bar1_p2p, nv_rs_v100_bar1_p2p, uint, 0444);
 MODULE_PARM_DESC(v100_bar1_p2p,
                  "Opt-in GV100 PCIe P2P through the peer's BAR1 window instead of the P2P mailbox (default 0 = stock mailbox; 1 = BAR1)");
 
+bool nv_rs_native_policy_enabled(void)
+{
+    return nv_rs_force_p2p == 0x11;
+}
+
+bool nv_rs_pcie_peers_forced_off(void)
+{
+    return nv_rs_force_p2p == 0;
+}
+
 /*
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:
  *   620 (default) = 620.70.06 MCTP+NVDM+GMCAPI framing & firmware paths

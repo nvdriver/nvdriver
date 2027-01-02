@@ -378,6 +378,10 @@ for t in device_software entry_gate software_manager timeout_runtime pf_software
 done
 needs=host_rlibs optional_step test_native_compute sh tools/test_native_compute.sh
 needs=host_rlibs cpus=2 gib=2 secs=60 step test_kernel_unit sh tools/test_kernel_unit.sh
+lock=cargo gib=3 secs=15 step test_peer_pin python3 tools/test_peer_pin.py
+for t in native_ranges peer_channel peer_drain peer_membar peer_pm route_probe route_selector sg tu116_revoke vmm_read; do
+    step "test_$t" python3 "tools/test_$t.py"
+done
 secs=5 step test_kernel_make_flags python3 tests/offline/test_kernel_make_flags.py
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
@@ -402,11 +406,13 @@ needs=kernel_rlibs cpus=2 gib=2 secs=70 step modules make modules
 needs=kernel_rlibs gib=2 secs=40 step audit make -C src/nvidia audit-codegen
 needs=audit step native_codegen python3 tools/check_native_codegen.py
 optional_step gsp_620_headers python3 tools/oracle_gsp_620.py
+guest_args=()
+if [ "${NV_RS_VM_TCG:-0}" = 1 ]; then guest_args=(--tcg); fi
 lock=cargo optional_step gp106_oracles bash tools/gp106/check.sh all
 gib=2 secs=42 step guest_build sh tools/vm/build_guest_test.sh
 gate=guest_build step initramfs sh tools/vm/build_initramfs.sh
-gate=initramfs gib=1 secs=9 step guest python3 tools/vm/run_guest.py
-gate=initramfs gib=1 secs=9 step guest_iommu python3 tools/vm/run_guest.py --iommu
+gate=initramfs gib=1 secs=9 step guest python3 tools/vm/run_guest.py "${guest_args[@]}"
+gate=initramfs gib=1 secs=9 step guest_iommu python3 tools/vm/run_guest.py --iommu "${guest_args[@]}"
 needs="guest guest_iommu" step result_gate python3 tests/vm/test_result_gate.py
 needs="guest guest_iommu" step run_guest_report python3 tests/vm/test_run_guest_report.py
 step git_isolation python3 tests/offline/test_git_isolation.py

@@ -628,6 +628,7 @@ static void usleep_range(unsigned long lo, unsigned long hi)
         mutex_unlock(&aer_owner->pci->access);
 }
 static bool drain_ok;
+static bool nv_rs_peer_block_endpoint(struct pci_dev *d) { (void)d; return false; }
 static bool retirement_pending;
 static int native_drain_error;
 static int restore_calls, revoke_lost_calls;

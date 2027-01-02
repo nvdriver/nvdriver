@@ -23,6 +23,22 @@ Existing entries keep their original numbers.
 
 ---
 
+## UVM
+
+### SD-1622 — Retain mappings if STOP_CHANNEL was never submitted
+
+- **Stock** NVIDIA 580.178.04 asserts the STOP_CHANNEL and graphics EVICT_CTX results in
+  `nv_gpu_ops.c` lines 10960–10988. The UVM wrapper in `nv_uvm_interface.c` lines 1431–1438
+  returns void. See the references in `src/nvidia/src/uvm/channel_stop.rs`.
+- **nvdriver** UVM receives `Unconfirmed` if STOP could not be submitted, even if EVICT answered.
+  A retry can clear the channel blocker. UVM still retains the affected tree and mappings at teardown.
+  A distinct requester address space can continue to create native peer mappings.
+- **Why** An ordered reply to a later command provides no evidence about a command that never
+  entered the queue. The channel could still use the mappings.
+- **Stock's likely reason** Stock may rely on RM completing teardown internally. This is a hypothesis.
+- **Suspect it when** GPU VA mappings stay resident after a STOP submission failure and a successful EVICT.
+- **Code** `src/nvidia/kernel/ga10x_objects.rs`, `stop_channel`.
+- **Status** Active.
 ## PCI error recovery
 
 ### SD-5185 — Bounded AER recovery for frozen or permanently failed links
@@ -1272,6 +1288,8 @@ Existing entries keep their original numbers.
   `FREE` without applying host boost state). An occupied slot falls back synchronously under the lock; kernel RM ops,
   serialized (`CONTROL_FLAG_SERIALIZED`) `0x0080_1909` calls, sleep pause/resume boosts, and teardown disables stay
   synchronous.
+  A TU116 device can be detached while its control is pending. Teardown drains the reply against the original
+  mirror slot. Removing that mirror cancels the pending record before a new device can reuse the slot.
   Mapped-eviction `context_ready` publication uses the pre-enable memory handle boundary, per-client submission
   generation ordering (preventing an older enable on another device from overwriting a newer client boundary), and
   validated original object instance, and firmware `NOT_SUPPORTED` on `0x0080_2009` applies the existing native
@@ -1334,8 +1352,10 @@ Existing entries keep their original numbers.
   - On a first multi-GPU external map, integrated UVM looks for those layout refusals before publishing
     the first mapping. It stops at an intermediate target if readiness needs a rollback retry, a pin buffer
     allocation or another check that can fail. The scan resumes after that target passes its ordered checks.
-    A refusal then unwinds earlier mappings. Other validation failures keep R580’s ordered map and rollback
-    behavior. A layout refusal can precede a failure that only surfaces while pinning or installing a mapping.
+    A refusal then unwinds earlier mappings. A layout refusal can precede a failure that only surfaces while
+    pinning or installing a mapping. UVM checks target identity, attributes and transport policy up front.
+    On a first map that needs TU116 DMA leases, it also checks backing access and prepares every lease before
+    publishing the first target. Other initial maps keep the ordered backing-access and rollback checks.
 - **No longer different**: integrated UVM's own entries (managed memory, semaphore pools) had kind 0 also from Turing
   on. `ga10x_kind` now writes 6 there, in MMU versions 2 and 3. External peer mappings now use the same kind selection
   as local mappings, including BAR1 at 4 KiB and 2 MiB. Both UVM paths resolve an explicit generic block-linear

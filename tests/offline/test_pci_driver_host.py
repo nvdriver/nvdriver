@@ -194,6 +194,7 @@ MOCK_PCI_H = r"""
 #include <linux/sysfs.h>
 
 struct device_driver {
+    bool suppress_bind_attrs;
     const char *name;
     const void *pm;
     const struct attribute_group **dev_groups;

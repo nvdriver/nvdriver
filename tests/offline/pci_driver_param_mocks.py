@@ -52,6 +52,17 @@ int pm_runtime_resume_and_get(struct device *dev)
     return 0;
 }
 
+/* These fixtures exercise PCI callbacks without a TU116 provider. The
+ * native fixture in tools/test_peer_pm.py runs the real PCI lease code. */
+int nv_rs_peer_provider_init(struct pci_dev *d) { (void)d; return 0; }
+void nv_rs_peer_withdraw_provider(struct pci_dev *d, unsigned int id) { (void)d; (void)id; }
+void nv_rs_peer_retire_requester(struct pci_dev *d, struct nv_rs_pci *p) { (void)d; (void)p; }
+static bool mock_peer_pm_hold;
+bool nv_rs_peer_pm_busy(struct pci_dev *d) { (void)d; mock_peer_pm_hold = true; return false; }
+void nv_rs_peer_pm_done(struct pci_dev *d) { (void)d; mock_peer_pm_hold = false; }
+bool nv_rs_peer_block_endpoint(struct pci_dev *d) { (void)d; return false; }
+bool nv_rs_lab_no_unbind(void) { return false; }
+
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering) {
     owner->aer_recovering = recovering;
 }

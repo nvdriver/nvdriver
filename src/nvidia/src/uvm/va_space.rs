@@ -502,6 +502,8 @@ pub trait Backend {
         uuid: &[u8; 16],
         rm: &RmUserObject,
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable>;
+    /// Whether the ordinary user may enable peer access for these registered GPUs.
+    fn peer_access_supported(&self, gpu_a: u8, gpu_b: u8) -> bool;
     /// `uvm_gpu_release`.
     fn release_gpu(&mut self, gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable>;
     /// Whether the GPU still services faults on pageable addresses now: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` asks this
@@ -545,6 +547,34 @@ pub trait Backend {
     fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
     /// The external map request needs a free bookkeeping slot on this GPU.
     fn external_map_table_full(&mut self, _gpu: u8) {}
+    /// Reject forbidden routes before publishing any entry. Return true for a
+    /// transport that needs all its leases prepared before the first install.
+    fn check_external_peer_policy(
+        &mut self,
+        _gpu_va_space: u64,
+        _memory: &RmUserObject,
+    ) -> Result<bool, NvStatus> {
+        Ok(false)
+    }
+    /// Validate every entry. Return true for a single-use transport prepared
+    /// once per requester, shared by all entries for this identical window.
+    fn prepare_external_map(
+        &mut self,
+        _gpu_va_space: u64,
+        _memory: &RmUserObject,
+        _base: u64,
+        _length: u64,
+        _offset: u64,
+        _attributes: &MappingAttributes,
+    ) -> Result<bool, NvStatus> {
+        Ok(false)
+    }
+    /// Recheck prepared DMA leases after preflight, before removing an incumbent.
+    fn validate_prepared_maps(&self) -> NvStatus {
+        status::OK
+    }
+    /// Release preparation that did not become visible to a requester.
+    fn finish_external_maps(&mut self) {}
     /// Object ownership and backing bounds, before an overlapping external mapping
     /// is removed. The default accepts. The kernel backend rejects an unauthorized
     /// object and a range that runs past the allocation.
@@ -2189,7 +2219,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_api_enable_peer_access` / `uvm_api_disable_peer_access` (`uvm_va_space.c:2037`).
-    fn set_peer_access(&mut self, block: &[u8], enable: bool) -> NvStatus {
+    fn set_peer_access(&mut self, backend: &impl Backend, block: &[u8], enable: bool) -> NvStatus {
         let Some(gpu_a) = self.gpu_by_uuid(&uuid(block, 0)) else {
             return status::INVALID_DEVICE;
         };
@@ -2204,6 +2234,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if enable {
             if already {
                 return status::INVALID_DEVICE;
+            }
+            if !backend.peer_access_supported(gpu_a.properties.id, gpu_b.properties.id) {
+                return status::NOT_SUPPORTED;
             }
             self.enabled_peers[word] |= mask;
         } else {
@@ -2705,128 +2738,157 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if !covered {
             return Ok(status::INVALID_ADDRESS);
         }
-        // Phase 1 (multi-GPU replacement only; skipped on initial mappings where no target GPU
-        // has an existing overlap on `[base, end]`): preflight boundary splits and unpublished
-        // page-table reservations across ALL target GPUs before mutating any GPU's mappings, so a
-        // split or reservation NO_MEMORY on a later GPU leaves every earlier GPU's existing
-        // mapping intact. All registered reservations are released via a shared cleanup path on
-        // success, status failure, or backend `Err(Unavailable)`.
         let mut prepared_gpus = 0u32;
+        let mut mapped = 0u32;
         let op_res: Result<NvStatus, Unavailable> = (|| {
-            if count > 1 {
-                let mut any_overlap = false;
-                for index in 0..count as usize {
-                    let attributes =
-                        MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
-                    if let Some((gpu, _)) = self.gpu_with_va_space(&attributes.gpu_uuid)
-                        && self.has_map_overlap(gpu.id, base, end)
-                    {
-                        any_overlap = true;
-                        break;
-                    }
+            // Keep normal initial mappings in readiness order (SD-52).
+            // A replacement or a DMA lease needs full preflight across all
+            // targets, including repeated entries, before any PTE can change.
+            let mut any_overlap = false;
+            let mut preflight = count == 1;
+            for index in 0..count as usize {
+                let (gpu, token, _) =
+                    match self.external_map_target(environment, block, index, base, length) {
+                        Ok(target) => target,
+                        Err(st) => return Ok(st),
+                    };
+                any_overlap |= count > 1 && self.has_map_overlap(gpu.id, base, end);
+                match backend.check_external_peer_policy(token, &memory) {
+                    Ok(needs_dma) => preflight |= needs_dma,
+                    Err(st) => return Ok(st),
                 }
-                if any_overlap {
-                    for index in 0..count as usize {
-                        if let Err(st) = self.validate_external_map_entry(
-                            environment,
-                            backend,
-                            block,
-                            index,
-                            base,
-                            length,
-                            offset,
-                            &memory,
-                        )? {
-                            return Ok(st);
-                        }
-                    }
-                    // Preflight bookkeeping table capacity, GPU VA-space readiness, deferred-pin
-                    // capacity, and page-table preparations across all target GPUs in separate
-                    // passes so an early refusal on any GPU never reserves, splits, or removes
-                    // mappings on earlier GPUs.
-                    let mut projected_maps = self.map_count;
-                    let mut peak_maps = self.map_count;
-                    let st =
-                        self.for_each_unique_external_gpu(block, count as usize, |gpu_id, _| {
-                            projected_maps = self.projected_map_count_after_replace(
-                                projected_maps,
-                                gpu_id,
-                                base,
-                                end,
-                            );
-                            if projected_maps > R {
-                                backend.external_map_table_full(gpu_id);
-                                return Ok(status::NO_MEMORY);
-                            }
-                            peak_maps = peak_maps.max(projected_maps);
-                            Ok(status::OK)
-                        })?;
-                    if st != status::OK {
-                        return Ok(st);
-                    }
-                    let st =
-                        self.for_each_unique_external_gpu(block, count as usize, |_, token| {
-                            backend.flush_pending_external_rollback(token)
-                        })?;
-                    if st != status::OK {
-                        return Ok(st);
-                    }
-                    let pin_reserve = peak_maps.saturating_add(2);
-                    let st =
-                        self.for_each_unique_external_gpu(block, count as usize, |_, token| {
-                            backend.reserve_deferred_external_pins(token, pin_reserve)
-                        })?;
-                    if st != status::OK {
-                        return Ok(st);
-                    }
-                    let st = self.for_each_unique_external_gpu(
+            }
+            preflight |= any_overlap;
+            let mut single_use = 0u32;
+            let mut last = [0u8; MAX_GPUS];
+            if preflight {
+                for index in 0..count as usize {
+                    let (gpu, token, attributes) = match self.validate_external_map_entry(
+                        environment,
+                        backend,
                         block,
-                        count as usize,
-                        |gpu_id, token| {
-                            prepared_gpus |= 1 << gpu_id;
-                            self.prepare_external_replace_for_gpu(
-                                backend, gpu_id, token, base, end, &memory, offset,
-                            )
-                        },
-                    )?;
-                    if st != status::OK {
-                        return Ok(st);
+                        index,
+                        base,
+                        length,
+                        offset,
+                        &memory,
+                    )? {
+                        Ok(entry) => entry,
+                        Err(st) => return Ok(st),
+                    };
+                    match backend.prepare_external_map(
+                        token,
+                        &memory,
+                        base,
+                        length,
+                        offset,
+                        &attributes,
+                    ) {
+                        Ok(true) => {
+                            single_use |= 1 << gpu.id;
+                            last[gpu.id as usize] = index as u8;
+                        }
+                        Ok(false) => {}
+                        Err(st) => return Ok(st),
                     }
                 }
             }
-            let mut mapped = 0u32;
-            let mut result = status::OK;
+            if any_overlap {
+                let mut projected_maps = self.map_count;
+                let mut peak_maps = self.map_count;
+                let st =
+                    self.for_each_unique_external_gpu(block, count as usize, |gpu_id, _| {
+                        projected_maps = self.projected_map_count_after_replace(
+                            projected_maps,
+                            gpu_id,
+                            base,
+                            end,
+                        );
+                        if projected_maps > R {
+                            backend.external_map_table_full(gpu_id);
+                            return Ok(status::NO_MEMORY);
+                        }
+                        peak_maps = peak_maps.max(projected_maps);
+                        Ok(status::OK)
+                    })?;
+                if st != status::OK {
+                    return Ok(st);
+                }
+                let st = self.for_each_unique_external_gpu(block, count as usize, |_, token| {
+                    backend.flush_pending_external_rollback(token)
+                })?;
+                if st != status::OK {
+                    return Ok(st);
+                }
+                let pin_reserve = peak_maps.saturating_add(2);
+                let st = self.for_each_unique_external_gpu(block, count as usize, |_, token| {
+                    backend.reserve_deferred_external_pins(token, pin_reserve)
+                })?;
+                if st != status::OK {
+                    return Ok(st);
+                }
+                let st =
+                    self.for_each_unique_external_gpu(block, count as usize, |gpu_id, token| {
+                        prepared_gpus |= 1 << gpu_id;
+                        self.prepare_external_replace_for_gpu(
+                            backend, gpu_id, token, base, end, &memory, offset,
+                        )
+                    })?;
+                if st != status::OK {
+                    return Ok(st);
+                }
+            }
             let mut scan_at = 0;
-            'targets: for index in 0..count as usize {
-                let (gpu, token, attributes) = match self.validate_external_map_entry(
-                    environment,
-                    backend,
-                    block,
-                    index,
-                    base,
-                    length,
-                    offset,
-                    &memory,
-                )? {
-                    Ok(entry) => entry,
-                    Err(st) => {
-                        result = st;
-                        break;
+            for index in 0..count as usize {
+                let (gpu, token, attributes) = if preflight {
+                    let attributes =
+                        MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
+                    let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
+                        return Ok(status::INVALID_DEVICE);
+                    };
+                    (gpu, token, attributes)
+                } else {
+                    match self.validate_external_map_entry(
+                        environment,
+                        backend,
+                        block,
+                        index,
+                        base,
+                        length,
+                        offset,
+                        &memory,
+                    )? {
+                        Ok(entry) => entry,
+                        Err(st) => return Ok(st),
                     }
                 };
-                // Check the GPU VA space and reserve deferred-pin capacity before
-                // removing or splitting any existing mappings of this GPU so a
-                // refusal leaves prior records and PTEs intact.
+                // Keep the first occurrence's capacity/rollback order, but install
+                // the final attributes without consuming a second DMA lease.
+                let attributes = if single_use >> gpu.id & 1 != 0 {
+                    if mapped >> gpu.id & 1 != 0 {
+                        continue;
+                    }
+                    let final_index = last[gpu.id as usize] as usize;
+                    MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * final_index)
+                } else {
+                    attributes
+                };
+                let ready = backend.validate_prepared_maps();
+                if ready != status::OK {
+                    return Ok(ready);
+                }
+                // Reserve deferred-pin capacity before removing or splitting any
+                // existing mappings of this GPU so a NO_MEMORY failure leaves
+                // prior records and PTEs intact.
                 let reserve_status =
                     Self::ready_external_replace(backend, token, self.map_count.saturating_add(2))?;
                 if reserve_status != status::OK {
-                    result = reserve_status;
-                    break;
+                    return Ok(reserve_status);
                 }
                 // On an initial map, reject incompatible peer layouts before publication
                 // where possible (SD-52). Never skip a flush or fallible reservation to do
                 // so. Resume the scan after that target passes its normal readiness check.
-                if index == scan_at && index + 1 < count as usize && prepared_gpus == 0 {
+                if !preflight && index == scan_at && index + 1 < count as usize {
                     scan_at = count as usize;
                     let mut seen = mapped;
                     let mut projected = self.map_count;
@@ -2850,8 +2912,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         {
                             Ok(false) => {
                                 // A resumed scan can have earlier mappings to roll back.
-                                result = status::NOT_SUPPORTED;
-                                break 'targets;
+                                return Ok(status::NOT_SUPPORTED);
                             }
                             Ok(true) => {}
                             Err(_) => break,
@@ -2885,31 +2946,27 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     Some(&mut prepared_gpus),
                 )?;
                 if split_status != status::OK {
-                    result = split_status;
-                    break;
+                    return Ok(split_status);
                 }
                 if self.map_count == R {
                     backend.external_map_table_full(gpu.id);
-                    result = status::NO_MEMORY;
-                    break;
+                    return Ok(status::NO_MEMORY);
                 }
                 if !self.maps.allocate(backend, || NO_MAP) {
-                    result = status::NO_MEMORY;
-                    break;
+                    return Ok(status::NO_MEMORY);
                 }
                 let ready_status = backend.flush_pending_external_rollback(token)?;
                 if ready_status != status::OK {
-                    result = ready_status;
-                    break;
+                    return Ok(ready_status);
                 }
                 let pin = match backend.pin_external(memory.client, memory.object)? {
                     Ok(pin) => pin,
                     Err(failed) => {
-                        result = failed;
-                        break;
+                        return Ok(failed);
                     }
                 };
-                result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
+                let result =
+                    backend.map_external(token, &memory, base, length, offset, &attributes)?;
                 let cached_sysmem = backend.last_map_cached_sysmem();
                 if result != status::OK {
                     if backend.external_map_rollback_pending(token) {
@@ -2924,7 +2981,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         }
                         backend.unpin_external(pin)?;
                     }
-                    break;
+                    return Ok(result);
                 }
                 // `[base, end]` of this GPU is free now, so this keeps the order.
                 let index = self.map_lower(gpu.id, base);
@@ -2951,28 +3008,30 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 );
                 mapped |= 1 << gpu.id;
             }
-            if result != status::OK {
-                // Tear down only the mappings this call created.
-                for gpu in 0..MAX_GPUS as u8 {
-                    if mapped >> gpu & 1 != 0 {
-                        let token = self.gpu_va_space(gpu);
-                        if matches!(
-                            self.unmap_maps_within(backend, gpu, token, true, base, end)?,
-                            UnmapOutcome::PostUnmapUnconfirmed(_)
-                        ) {
-                            self.quarantine_gpu_va_space(backend, gpu, token)?;
-                        }
-                    }
+            Ok(status::OK)
+        })();
+        backend.finish_external_maps();
+        let release = self.release_external_replace_reservations(backend, prepared_gpus);
+        if !matches!(op_res, Ok(status::OK)) {
+            // Unwind every requester even if an earlier cleanup failed.
+            let mut rollback = Ok(());
+            for gpu in 0..MAX_GPUS as u8 {
+                if mapped >> gpu & 1 != 0 {
+                    let token = self.gpu_va_space(gpu);
+                    let cleanup = self.unmap_maps_within(backend, gpu, token, true, base, end);
+                    rollback = rollback.and(match cleanup {
+                        Ok(UnmapOutcome::Ok) => Ok(()),
+                        Ok(_) => self.quarantine_gpu_va_space(backend, gpu, token),
+                        Err(err) => Err(err),
+                    });
                 }
             }
-            Ok(result)
-        })();
-        if prepared_gpus != 0 {
-            let rel = self.release_external_replace_reservations(backend, prepared_gpus);
-            if op_res.is_ok() {
-                rel?;
-            }
+            let status = op_res?;
+            rollback?;
+            release?;
+            return Ok(status);
         }
+        release?;
         op_res
     }
 
@@ -5941,8 +6000,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_ALLOW_MIGRATION_RANGE_GROUPS => {
                 self.set_range_groups_migration_policy(block, true)
             }
-            ioctl::UVM_ENABLE_PEER_ACCESS => self.set_peer_access(block, true),
-            ioctl::UVM_DISABLE_PEER_ACCESS => self.set_peer_access(block, false),
+            ioctl::UVM_ENABLE_PEER_ACCESS => self.set_peer_access(backend, block, true),
+            ioctl::UVM_DISABLE_PEER_ACCESS => self.set_peer_access(backend, block, false),
             // uvm_policy.c:66..961: uvm_api_range_type_check precedes processor lookup.
             ioctl::UVM_ENABLE_READ_DUPLICATION => self.set_read_duplication(backend, block, true),
             ioctl::UVM_DISABLE_READ_DUPLICATION => self.set_read_duplication(backend, block, false),

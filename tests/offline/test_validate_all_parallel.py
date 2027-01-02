@@ -121,12 +121,15 @@ read() {
         kernel, modules, audit = self.span("rlibs$"), self.span("make.* modules"), self.span("audit-codegen")
         self.assertLess(max(modules[0], audit[0]), min(modules[1], audit[1]), "modules and audit did not overlap")
         self.assertLessEqual(kernel[1], min(modules[0], audit[0]))
+        accel = " --tcg" if os.environ.get("NV_RS_VM_TCG") == "1" else ""
+        guest, iommu = f"run_guest.py{accel}$", f"run_guest.py --iommu{accel}$"
         for first, then in (("audit-codegen", "check_native_codegen"), ("ensure_host_rlibs", "test_dma_bridge"),
-                            ("build_guest_test", "build_initramfs"), ("build_initramfs", "run_guest.py$"),
-                            ("build_initramfs", "run_guest.py --iommu"), ("run_guest.py$", "test_result_gate"),
-                            ("run_guest.py --iommu", "test_run_guest_report"), ("rlibs$", "test_capture_hello")):
+                            ("build_guest_test", "build_initramfs"), ("build_initramfs", guest),
+                            ("build_initramfs", iommu), (guest, "test_result_gate"),
+                            (iommu, "test_run_guest_report"), ("rlibs$", "test_capture_hello")):
             self.assertLessEqual(self.span(first)[1], self.span(then)[0], f"{then} did not wait for {first}")
-        for shared in (("cargo test", "gp106/check.sh"), ("NV_RS_VERIFY_GENERATION", "verify_generation_readiness")):
+        for shared in (("cargo test", "gp106/check.sh"), ("cargo test", "test_peer_pin.py"),
+                       ("gp106/check.sh", "test_peer_pin.py"), ("NV_RS_VERIFY_GENERATION", "verify_generation_readiness")):
             before, after = sorted(self.span(p) for p in shared)
             self.assertLessEqual(before[1], after[0], f"{shared} used one cargo target directory at once")
 
