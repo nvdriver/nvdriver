@@ -123,7 +123,7 @@ impl<R: RegisterIo, W: FnMut()> Bus<'_, R, W> {
         let end = base.checked_add(size).ok_or(Error::Malformed)?;
         Ok(Ring(base, end))
     }
-    fn read_emem(&mut self, emem: Ring, addr: u32, buf: &mut [u8]) -> Result<(), Error> {
+    fn read_emem_in(&mut self, emem: Ring, addr: u32, buf: &mut [u8]) -> Result<(), Error> {
         let off = emem.emem_ctrl_offset(addr, buf.len())?;
         self.io.write32(EMEM_CTRL, EMEM_CTRL_AINCR | off)?;
         // EMEM_DATA is a payload window where 0xffff_ffff / 0xbad0_xxxx can be legal
@@ -133,7 +133,12 @@ impl<R: RegisterIo, W: FnMut()> Bus<'_, R, W> {
         }
         Ok(())
     }
-    fn write_emem(&mut self, emem: Ring, addr: u32, buf: &[u8]) -> Result<(), Error> {
+    fn read_emem(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), Error> {
+        let emem = self.emem_bounds()?;
+        self.read_emem_in(emem, addr, buf)
+    }
+    fn write_emem(&mut self, addr: u32, buf: &[u8]) -> Result<(), Error> {
+        let emem = self.emem_bounds()?;
         let off = emem.emem_ctrl_offset(addr, buf.len())?;
         self.io.write32(EMEM_CTRL, EMEM_CTRL_AINCW | off)?;
         for w in buf.as_chunks::<4>().0 {
@@ -149,7 +154,7 @@ impl<R: RegisterIo, W: FnMut()> Bus<'_, R, W> {
         Ok((h, t))
     }
 
-    fn init_queues(&mut self) -> Result<(Ring, Ring, Ring), Error> {
+    fn init_queues(&mut self) -> Result<(Ring, Ring), Error> {
         for _ in 0..self.polls {
             let h = self.io.read32(MSG_HEAD)?;
             if is_pri_error(h) {
@@ -168,7 +173,7 @@ impl<R: RegisterIo, W: FnMut()> Bus<'_, R, W> {
                 return Err(Error::Malformed);
             }
             let mut init = [0u8; 32];
-            self.read_emem(emem, t, &mut init)?;
+            self.read_emem_in(emem, t, &mut init)?;
             if init[0] != 1 || init[1] != 32 || init[4] != 0 || init[5] != 2 {
                 return Err(Error::Malformed);
             }
@@ -183,35 +188,29 @@ impl<R: RegisterIo, W: FnMut()> Bus<'_, R, W> {
                 return Err(Error::Malformed);
             }
             self.io.write32(MSG_TAIL, h)?;
-            return Ok((emem, cmd, msg));
+            return Ok((cmd, msg));
         }
         Err(Error::Timeout)
     }
-    fn send(&mut self, emem: Ring, ring: Ring, cmd: &[u8; 16]) -> Result<(), Error> {
+    fn send(&mut self, ring: Ring, cmd: &[u8; 16]) -> Result<(), Error> {
         for _ in 0..self.polls {
             let (h, t) = self.cursors(CMD_HEAD, CMD_TAIL, ring)?;
             let addr = if (h < t && t - h > 16) || (h >= t && ring.1 - h >= 20) {
                 h
             } else if h >= t && t - ring.0 > 16 {
-                self.write_emem(emem, h, &[0, 4, 0, 0])?;
+                self.write_emem(h, &[0, 4, 0, 0])?;
                 ring.0
             } else {
                 (self.wait)();
                 continue;
             };
-            self.write_emem(emem, addr, cmd)?;
+            self.write_emem(addr, cmd)?;
             self.io.write32(CMD_HEAD, addr + 16)?;
             return Ok(());
         }
         Err(Error::Timeout)
     }
-    fn recv(
-        &mut self,
-        emem: Ring,
-        ring: Ring,
-        falcon: GraphicsFalcon,
-        seq: u8,
-    ) -> Result<(), Error> {
+    fn recv(&mut self, ring: Ring, falcon: GraphicsFalcon, seq: u8) -> Result<(), Error> {
         for _ in 0..self.polls {
             let (h, t) = self.cursors(MSG_HEAD, MSG_TAIL, ring)?;
             let pos = if h < t { ring.0 } else { t };
@@ -223,7 +222,7 @@ impl<R: RegisterIo, W: FnMut()> Bus<'_, R, W> {
                 return Err(Error::Malformed);
             }
             let mut reply = [0u8; 16];
-            self.read_emem(emem, pos, &mut reply)?;
+            self.read_emem(pos, &mut reply)?;
             check_bootstrap_reply(&reply, falcon, seq).map_err(Error::Rejected)?;
             self.io.write32(MSG_TAIL, pos + 16)?;
             return Ok(());
@@ -240,10 +239,10 @@ pub fn bootstrap_graphics(
     wait: impl FnMut(),
 ) -> Result<(), Error> {
     let mut bus = Bus { io, polls, wait };
-    let (emem, cmd, msg) = bus.init_queues()?;
+    let (cmd, msg) = bus.init_queues()?;
     for (seq, f) in [(0, GraphicsFalcon::Fecs), (1, GraphicsFalcon::Gpccs)] {
-        bus.send(emem, cmd, &bootstrap_command(f, seq))?;
-        bus.recv(emem, msg, f, seq)?;
+        bus.send(cmd, &bootstrap_command(f, seq))?;
+        bus.recv(msg, f, seq)?;
     }
     Ok(())
 }
@@ -269,6 +268,8 @@ mod tests {
         emem_cfg: u32,
         hwcfg1_reads: usize,
         emem_cfg_reads: usize,
+        emem_cfg_fault: Option<(usize, u32)>,
+        msg_tail_reads: usize,
         emem_data_reads: usize,
         emem_data_fault: Option<(usize, u32)>,
         status: u32,
@@ -292,6 +293,8 @@ mod tests {
                 emem_cfg: TEST_EMEM_CFG,
                 hwcfg1_reads: 0,
                 emem_cfg_reads: 0,
+                emem_cfg_fault: None,
+                msg_tail_reads: 0,
                 emem_data_reads: 0,
                 emem_data_fault: None,
                 status: 0,
@@ -319,22 +322,31 @@ mod tests {
                     self.hwcfg1
                 }
                 EMEM_CFG => {
+                    let idx = self.emem_cfg_reads;
                     self.emem_cfg_reads += 1;
+                    if let Some((fault_idx, val)) = self.emem_cfg_fault {
+                        if idx == fault_idx {
+                            return Ok(val);
+                        }
+                    }
                     self.emem_cfg
                 }
                 CMD_HEAD => self.r[0],
                 CMD_TAIL => self.r[1],
                 MSG_HEAD => self.r[2],
-                MSG_TAIL => self.r[3],
+                MSG_TAIL => {
+                    self.msg_tail_reads += 1;
+                    self.r[3]
+                }
                 EMEM_DATA => {
                     let idx = self.emem_data_reads;
                     self.emem_data_reads += 1;
+                    self.pos += 4;
                     if let Some((fault_idx, word)) = self.emem_data_fault {
                         if idx == fault_idx {
                             return Ok(word);
                         }
                     }
-                    self.pos += 4;
                     le::idx::u32(&self.mem, self.pos - 4)
                 }
                 _ => return Err(NvStatus::INVALID_ARGUMENT),
@@ -401,7 +413,7 @@ mod tests {
         let (r, c, _) = Sec2::run(10, |_| {});
         assert_eq!(
             (r, c.started, c.r[3], c.hwcfg1_reads, c.emem_cfg_reads),
-            (Ok(()), 2, c.r[2], 1, 1)
+            (Ok(()), 2, c.r[2], 5, 5)
         );
         let (r, c, _) = Sec2::run(10, |c| c.mem[0x85] = 3);
         assert_eq!((r, c.started, c.r[3]), (Err(Malformed), 0, B + 0x80));
@@ -410,8 +422,13 @@ mod tests {
         for bad in [u32::MAX, 0xbad0_0000] {
             let (r, c, w) = Sec2::run(2, |c| (c.r[2], c.r[3]) = (bad, bad));
             assert_eq!(
-                (r, w, c.hwcfg1_reads, c.emem_cfg_reads),
-                (Err(Malformed), 0, 0, 0)
+                (r, w, c.msg_tail_reads, c.hwcfg1_reads, c.emem_cfg_reads),
+                (Err(Malformed), 0, 0, 0, 0)
+            );
+            let (r, c, w) = Sec2::run(2, |c| c.r[3] = bad);
+            assert_eq!(
+                (r, w, c.msg_tail_reads, c.hwcfg1_reads, c.emem_cfg_reads),
+                (Err(Malformed), 0, 1, 0, 0)
             );
         }
         for (sz, want) in [(32, Err(Malformed)), (36, Ok(()))] {
@@ -529,8 +546,23 @@ mod tests {
         // send wrap-around stalls cleanly when ring.1 - h < 20 and t - ring.0 == 16.
         let (r, c, w) = Sec2::run(3, |c| (c.mem[0x8c], c.r[0], c.r[1]) = (52, B + 48, B + 16));
         assert_eq!((r, c.started, w), (Err(Timeout), 0, 3));
+        // Per-transfer EMEM_CFG re-query catches faults and shrinking bounds after init.
+        let (r, c, _) = Sec2::run(10, |c| c.emem_cfg_fault = Some((1, u32::MAX)));
+        assert_eq!(
+            (r, c.started, c.hwcfg1_reads, c.emem_cfg_reads),
+            (Err(Io(INVALID_STATE)), 0, 2, 2)
+        );
         // send wraps cleanly at exact boundary ring.1 - h == 4 and t - ring.0 == 20.
         let (r, c, _) = Sec2::run(10, |c| (c.mem[0x8c], c.r[0], c.r[1]) = (52, B + 48, B + 20));
-        assert_eq!((r, c.started, le::idx::u32(&c.mem, 48)), (Ok(()), 2, 0x400));
+        assert_eq!(
+            (
+                r,
+                c.started,
+                le::idx::u32(&c.mem, 48),
+                c.hwcfg1_reads,
+                c.emem_cfg_reads
+            ),
+            (Ok(()), 2, 0x400, 6, 6)
+        );
     }
 }
