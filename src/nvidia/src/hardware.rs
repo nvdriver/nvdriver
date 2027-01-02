@@ -202,15 +202,19 @@ pub const POST_580_CHIPS: &[ChipTuple] = &[ChipTuple {
     soc: 0,
 }];
 
-/// Kepler GK10x (`GK104`/`GK106`/`GK107`) products and chip tuples sourced from the
-/// NVIDIA 470.256.02 oracle rather than the pinned 580.178.04 fixtures.
+/// Kepler GK10x (`GK104`/`GK106`/`GK107`) and GK208 (`GK208B`/`GK208`) products
+/// and chip tuples sourced from the NVIDIA 470.256.02 oracle rather than the
+/// pinned 580.178.04 fixtures.
 ///
 /// The 580 product matrix starts at Maxwell, and its legacy blacklist marks the
 /// 470-era Kepler branch unsupported (`branch: 8`), so these entries are admitted
-/// explicitly as an overlay. Chip tuples (`arch 0x0e`, impls 4/6/7) match the
-/// 470 82-row chip table in `analysis/closed-driver-470/chip-tuples.json`
-/// (indices 17..19). PCI IDs and names are from the host `pci.ids`
-/// (sha256 6537dd81c73e63a39897a50be13ba2b177ba25b3e49c71ac92e667bbda179f39).
+/// explicitly as an overlay. Chip tuples (`arch 0x0e`, impls 4/6/7, and `arch
+/// 0x10`, impls 6/8) match the 470 82-row chip table in
+/// `analysis/closed-driver-470/chip-tuples.json` (indices 17..19 and 24/25:
+/// index 24 = GK208 `(0x10, 8)`, index 25 = GK208B `(0x10, 6)`). PCI IDs and
+/// names are from the host `pci.ids`
+/// (sha256 6537dd81c73e63a39897a50be13ba2b177ba25b3e49c71ac92e667bbda179f39);
+/// the GK208B row `1287 GK208B [GeForce GT 730]` is from pci.ids v2.2.
 /// The pinned tables in `abi/hardware/` remain byte-identical.
 #[rustfmt::skip]
 pub const KEPLER_PRODUCTS: &[Product] = &[
@@ -345,13 +349,15 @@ pub const KEPLER_PRODUCTS: &[Product] = &[
     Product { device: 0x11fa, subvendor: None, subdevice: None, name: "NVIDIA Quadro K4000", route: Route::Proprietary }, // GK106GL [Quadro K4000]
     Product { device: 0x11fc, subvendor: None, subdevice: None, name: "NVIDIA Quadro K2100M", route: Route::Proprietary }, // GK106GLM [Quadro K2100M]
     Product { device: 0x11ff, subvendor: None, subdevice: None, name: "NVIDIA NB1Q", route: Route::Proprietary }, // GK106 [NB1Q]
+    Product { device: 0x1287, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 730", route: Route::Proprietary }, // GK208B [GeForce GT 730]
 ];
 
-/// Kepler GK10x chip tuples admitted from the 470.256.02 table.
+/// Kepler GK10x and GK208B/GK208 chip tuples admitted from the 470.256.02 table.
 ///
-/// Only the three `arch 0x0e` implementations with profiles in
-/// `gpu::legacy_hal::chip` are admitted; GK110/GK208 tuples stay out until
-/// their class-set B profiles and HAL are ported.
+/// Only the implementations with profiles in `gpu::legacy_hal::chip` are
+/// admitted: the three `arch 0x0e` GK10x impls and the two `arch 0x10`
+/// GK208B/GK208 impls (470 chip table indices 24/25); GK110 tuples stay out
+/// until their class-set B profile and HAL are ported.
 pub const KEPLER_CHIPS: &[ChipTuple] = &[
     ChipTuple {
         architecture: 0x0e,
@@ -366,6 +372,16 @@ pub const KEPLER_CHIPS: &[ChipTuple] = &[
     ChipTuple {
         architecture: 0x0e,
         implementation: 0x07,
+        soc: 0,
+    },
+    ChipTuple {
+        architecture: 0x10,
+        implementation: 0x06,
+        soc: 0,
+    },
+    ChipTuple {
+        architecture: 0x10,
+        implementation: 0x08,
         soc: 0,
     },
 ];
@@ -472,14 +488,15 @@ fn kepler_product(device: u16) -> Option<&'static Product> {
     KEPLER_PRODUCTS.iter().find(|p| p.device == device)
 }
 
-/// Returns true when `device` is in the 470.256.02-derived Kepler GK10x
+/// Returns true when `device` is in the 470.256.02-derived Kepler
 /// diagnostic-only overlay (not in the pinned 580.178.04 product matrix).
 pub fn is_kepler_device(device: u16) -> bool {
     kepler_product(device).is_some()
 }
-/// Whether probe may take an admitted device. Kepler GK10x is diagnostic-only (first open
-/// returns `-EOPNOTSUPP`), so it needs both `hardware_inventory=1` and a `pci_target` that
-/// names the card: with the `*` default a working driver must stay free to bind it.
+/// Whether probe may take an admitted device. Kepler (GK10x/GK208) is diagnostic-only
+/// (first open returns `-EOPNOTSUPP`), so it needs both `hardware_inventory=1` and a
+/// `pci_target` that names the card: with the `*` default a working driver must stay
+/// free to bind it.
 pub fn claim_allowed(device: u16, inventory: bool, named: bool) -> bool {
     !is_kepler_device(device) || (inventory && named)
 }
@@ -1129,12 +1146,12 @@ mod tests {
             product(0x1184, 0, 0).map(|p| p.name),
             Some("NVIDIA GeForce GTX 770")
         );
-        assert_eq!(KEPLER_PRODUCTS.len(), 131);
+        assert_eq!(KEPLER_PRODUCTS.len(), 132);
         assert!(!kepler_runtime_allowed(0x11b4, false));
         assert!(kepler_runtime_allowed(0x11b4, true));
         assert!(kepler_runtime_allowed(0x1db6, false));
         // The 470 GK10x tuples are admitted, while unrelated Kepler tuples
-        // (GK110/GK208) remain outside the GK10x profile set.
+        // (GK110) remain outside the GK10x profile set.
         for implementation in [0x04u32, 0x06, 0x07] {
             let boot42 = (0x0e << 24) | (implementation << 20);
             assert!(runtime_chip_admitted(0, boot42), "impl {implementation:#x}");
@@ -1143,8 +1160,49 @@ mod tests {
             }));
         }
         assert!(!runtime_chip_admitted(0, 0x0f << 24));
-        assert!(!runtime_chip_admitted(0, (0x10 << 24) | (0x08 << 20)));
-        assert!(!KEPLER_CHIPS.iter().any(|t| t.architecture != 0x0e));
+    }
+
+    #[test]
+    fn kepler_gk208b_product_and_tuples_are_admitted_from_470_overlay() {
+        // GT 730 (GK208B, 10de:1287, subsystem ASUS 1019:884a). The 580 name
+        // table lists the device with null name rows only, and the product
+        // matrix omits it entirely; the overlay supplies the pci.ids v2.2 name.
+        let gt730 = product(0x1287, 0x1019, 0x884a).expect("GT 730 GK208B product entry");
+        assert_eq!(gt730.name, "NVIDIA GeForce GT 730");
+        assert_eq!(gt730.route, Route::Proprietary);
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x1287));
+        assert!(pci_admitted(3, 0, 0x10de, 0x1287, 0x1019, 0x884a));
+        assert_eq!(
+            product(0x1287, 0, 0).map(|p| p.name),
+            Some("NVIDIA GeForce GT 730")
+        );
+        // The pinned table answers "(null)" for the listed GK208B subsystems;
+        // procfs takes the overlay name instead.
+        assert_eq!(device_name(0x1287, 0x1019, 0x1034), "(null)");
+        assert_eq!(
+            procfs_model_name(0x1287, 0x1019, 0x884a),
+            "NVIDIA GeForce GT 730"
+        );
+        // Diagnostic-only: probe takes the card only with inventory + a named
+        // pci_target, exactly like the GK10x slice.
+        for (inventory, named) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(
+                claim_allowed(0x1287, inventory, named),
+                inventory && named,
+                "inventory {inventory} named {named}"
+            );
+        }
+        // Both GK208 tuples from the 470 table (indices 24/25: GK208 (0x10, 8),
+        // GK208B (0x10, 6)) are admitted; GK110 and the pinned factory table
+        // stay out.
+        for implementation in [0x06u32, 0x08] {
+            let boot42 = (0x10 << 24) | (implementation << 20);
+            assert!(runtime_chip_admitted(0, boot42), "impl {implementation:#x}");
+            assert!(!CHIPS.iter().any(|t| {
+                t.soc == 0 && t.architecture == 0x10 && t.implementation == implementation
+            }));
+        }
+        assert!(!runtime_chip_admitted(0, 0x0f << 24));
     }
 
     #[test]

@@ -7290,14 +7290,14 @@ fn pre_gsp_gr_caps(
         Some(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106) => &[(12, 0x01), (21, 0x03)],
         Some(ChipId::Gp107 | ChipId::Gp108) => &[(12, 0x01), (21, 0x02)],
         // Kepler caps are 470-derived and not ported; never borrow Maxwell/Pascal bits.
-        Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107) => &[],
+        Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107 | ChipId::Gk208B | ChipId::Gk208) => &[],
         None => &[(12, 0x01), (18, 0x80)],
     };
     let mut caps = GR_CAPS_PRE_GSP;
     // Kepler keeps its empty set, see above.
     if !matches!(
         chip.map(|p| p.id),
-        Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107)
+        Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107 | ChipId::Gk208B | ChipId::Gk208)
     ) {
         caps[1] |= if quadro { 0x0c } else { 0x40 };
     }

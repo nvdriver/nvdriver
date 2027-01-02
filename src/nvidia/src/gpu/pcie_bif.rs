@@ -568,7 +568,7 @@ impl LegacyBifChip {
     pub const fn from_chip_id(chip: crate::gpu::legacy_hal::chip::ChipId) -> Option<Self> {
         use crate::gpu::legacy_hal::chip::ChipId;
         match chip {
-            ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107 => None,
+            ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107 | ChipId::Gk208B | ChipId::Gk208 => None,
             ChipId::Gm107 | ChipId::Gm108 => Some(Self::Gm107ToGm108),
             ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206 => Some(Self::Gm200ToGm206),
             ChipId::Gp100 => Some(Self::Gp100),

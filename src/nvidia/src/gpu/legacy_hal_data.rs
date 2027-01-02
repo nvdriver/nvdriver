@@ -453,10 +453,11 @@ pub const MAXWELL_PASCAL_PROFILES: [chip::ChipProfile; 11] = [
     },
 ];
 
-/// Kepler GK10x identity profiles sourced from the NVIDIA 470.256.02 oracle
-/// (`analysis/closed-driver-470/KEPLER_FACTS.md`), kept separate from the
-/// 580.178.04 Maxwell/Pascal table (`MAXWELL_PASCAL_PROFILES`) because 470 HAL
-/// slot numbering is different and the 580 driver has no Kepler entries.
+/// Kepler GK10x and GK208B/GK208 identity profiles sourced from the NVIDIA
+/// 470.256.02 oracle (`analysis/closed-driver-470/KEPLER_FACTS.md`), kept
+/// separate from the 580.178.04 Maxwell/Pascal table
+/// (`MAXWELL_PASCAL_PROFILES`) because 470 HAL slot numbering is different and
+/// the 580 driver has no Kepler entries.
 ///
 /// Only identity and class IDs are REA-verified. The 470 Kepler pre-GSP HAL
 /// (devinit, MMU/TLB, FIFO/runlist, GR/FECS/PMU/ACR, firmware route) has not
@@ -464,7 +465,7 @@ pub const MAXWELL_PASCAL_PROFILES: [chip::ChipProfile; 11] = [
 /// explicit conservative values and `boot_maxwell_pascal_pre_gsp_inner` refuses
 /// Kepler with `-EOPNOTSUPP` before consuming them. `hal_index` values are
 /// reserved unique identity indices, not 580 HAL slots.
-pub const KEPLER_PROFILES: [chip::ChipProfile; 3] = [
+pub const KEPLER_PROFILES: [chip::ChipProfile; 5] = [
     // GK104: 470 tuple (arch 0x0e, impl 0x04), class set A.
     chip::ChipProfile {
         id: chip::ChipId::Gk104,
@@ -525,6 +526,51 @@ pub const KEPLER_PROFILES: [chip::ChipProfile; 3] = [
         fault_buffer_class: 0,
         gr_class: 0xa097,
         compute_class: 0xa0c0,
+        copy_class: 0xa0b5,
+        gpfifo_class: 0xa06f,
+    },
+    // GK208B: 470 tuple (arch 0x10, impl 0x06), class set B with A channel
+    // (GeForce GT 730 10de:1287; REA reports/kepler-gk208-470-class-and-arch-REA.md
+    // and chip-tuples.json index 25).
+    chip::ChipProfile {
+        id: chip::ChipId::Gk208B,
+        hal_index: 0x12,
+        arch: 0x10,
+        impl_id: 0x06,
+        mmu_version: chip::MmuVersion::V1,
+        va_bits: 40,
+        supports_sparse: false,
+        supports_per_vas_big_page: false,
+        acr_target: chip::AcrFalconTarget::None,
+        acr_bundle_offset: 0,
+        pmu_pri_reset: false,
+        runlist_entry_bytes: 0,
+        max_channels: 0,
+        fault_buffer_class: 0,
+        gr_class: 0xa197,
+        compute_class: 0xa1c0,
+        copy_class: 0xa0b5,
+        gpfifo_class: 0xa06f,
+    },
+    // GK208: 470 tuple (arch 0x10, impl 0x08), class set B with A channel
+    // (chip-tuples.json index 24; nouveau-probed GK208M 0x108120a1).
+    chip::ChipProfile {
+        id: chip::ChipId::Gk208,
+        hal_index: 0x13,
+        arch: 0x10,
+        impl_id: 0x08,
+        mmu_version: chip::MmuVersion::V1,
+        va_bits: 40,
+        supports_sparse: false,
+        supports_per_vas_big_page: false,
+        acr_target: chip::AcrFalconTarget::None,
+        acr_bundle_offset: 0,
+        pmu_pri_reset: false,
+        runlist_entry_bytes: 0,
+        max_channels: 0,
+        fault_buffer_class: 0,
+        gr_class: 0xa197,
+        compute_class: 0xa1c0,
         copy_class: 0xa0b5,
         gpfifo_class: 0xa06f,
     },

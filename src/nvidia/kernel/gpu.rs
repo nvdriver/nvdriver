@@ -4548,8 +4548,9 @@ pub unsafe extern "C" fn nv_rs_gpu_chip_id(storage: *const KernelGpu) -> u32 {
     nv_rs_core::gpu::chip_arch::BootId::decode(boot.boot0, boot.boot42).chip_id
 }
 
-/// Returns true for GPUs bound solely for read-only diagnostics (Kepler GK10x,
-/// whose first open refuses with `-EOPNOTSUPP` before enabling PCI Bus Master).
+/// Returns true for GPUs bound solely for read-only diagnostics (Kepler
+/// GK10x/GK208, whose first open refuses with `-EOPNOTSUPP` before enabling
+/// PCI Bus Master).
 /// PM resume and AER recovery must not enable Bus Master for these devices.
 /// # Safety
 /// `storage` is a live `KernelGpu` or null.

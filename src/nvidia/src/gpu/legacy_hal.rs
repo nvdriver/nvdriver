@@ -118,10 +118,10 @@ impl LegacyHal {
     }
 }
 
-/// Kepler (`GK104`..`GK107`), Maxwell (`GM107`..`GM206`) & Pascal (`GP100`..`GP108`)
-/// chip identification and HAL capability profiles. Kepler identity is sourced from
-/// the NVIDIA 470.256.02 oracle and kept in a separate profile table; its pre-GSP
-/// HAL is refused before any register write or firmware request.
+/// Kepler (`GK104`..`GK107`, `GK208B`/`GK208`), Maxwell (`GM107`..`GM206`) & Pascal
+/// (`GP100`..`GP108`) chip identification and HAL capability profiles. Kepler identity is
+/// sourced from the NVIDIA 470.256.02 oracle and kept in a separate profile table; its
+/// pre-GSP HAL is refused before any register write or firmware request.
 pub mod chip {
     use super::{KEPLER_PROFILES, MAXWELL_PASCAL_PROFILES};
 
@@ -130,6 +130,10 @@ pub mod chip {
         Gk104,
         Gk106,
         Gk107,
+        /// GK208B: 470 tuple `(arch 0x10, impl 0x06)`; GeForce GT 730 (`10de:1287`).
+        Gk208B,
+        /// GK208: 470 tuple `(arch 0x10, impl 0x08)`.
+        Gk208,
         Gm107,
         Gm108,
         Gm200,
@@ -144,11 +148,15 @@ pub mod chip {
     }
 
     impl ChipId {
-        /// Kepler GK10x (`PMC_BOOT_42` arch `0x0e`, impls 4/6/7). These parts
-        /// predate the 580.178.04 baseline; identity/classes come from 470.256.02
-        /// and the pre-GSP boot path refuses them with `-EOPNOTSUPP`.
+        /// Kepler GK10x (`PMC_BOOT_42` arch `0x0e`, impls 4/6/7) and GK208B/GK208
+        /// (arch `0x10`, impls 6/8). These parts predate the 580.178.04 baseline;
+        /// identity/classes come from 470.256.02 and the pre-GSP boot path refuses
+        /// them with `-EOPNOTSUPP`.
         pub const fn is_kepler(self) -> bool {
-            matches!(self, Self::Gk104 | Self::Gk106 | Self::Gk107)
+            matches!(
+                self,
+                Self::Gk104 | Self::Gk106 | Self::Gk107 | Self::Gk208B | Self::Gk208
+            )
         }
 
         pub const fn is_maxwell(self) -> bool {
@@ -185,7 +193,7 @@ pub mod chip {
         /// Kepler has no 580.178.04 pack; its name is an identifier only.
         pub const fn firmware_pack_name(self) -> &'static str {
             match self {
-                Self::Gk104 | Self::Gk106 | Self::Gk107 => "kepler.fw",
+                Self::Gk104 | Self::Gk106 | Self::Gk107 | Self::Gk208B | Self::Gk208 => "kepler.fw",
                 Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => "gm20x.fw",
                 Self::Gp100 => "gp100.fw",
                 Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => "gp10x.fw",
@@ -196,8 +204,8 @@ pub mod chip {
         /// Names the `request_firmware` path and `tools/extract_gv100_firmware.py`.
         pub const fn missing_firmware_log(self) -> &'static [u8] {
             match self {
-                Self::Gk104 | Self::Gk106 | Self::Gk107 => {
-                    b"pre-gsp firmware: Kepler GK10x has no 580.178.04 pack; the 470.256.02 HAL port has not landed, so first open is refused with -EOPNOTSUPP before firmware is requested\0"
+                Self::Gk104 | Self::Gk106 | Self::Gk107 | Self::Gk208B | Self::Gk208 => {
+                    b"pre-gsp firmware: Kepler (GK10x/GK208) has no 580.178.04 pack; the 470.256.02 HAL port has not landed, so first open is refused with -EOPNOTSUPP before firmware is requested\0"
                 }
                 Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => {
                     b"pre-gsp firmware: nvidia-rs/580.178.04/gm20x.fw failed; extract with tools/extract_gv100_firmware.py --family gm20x, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
@@ -232,6 +240,9 @@ pub mod chip {
             match self {
                 // Kepler GK10x: ACR/SEC2 absent on GK107 (470 REA B3); no 580 pack.
                 Self::Gk104 | Self::Gk106 | Self::Gk107 => None,
+                // Kepler GK208B/GK208: the 470 REA does not establish an ACR route;
+                // stays None until the HAL port answers it.
+                Self::Gk208B | Self::Gk208 => None,
                 Self::Gm107 | Self::Gm108 => None,
                 Self::Gm200 | Self::Gm204 | Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
                 Self::Gp100 => Some((0x0114_3290, 0x0114_31b8)),
@@ -3269,7 +3280,7 @@ mod tests {
 
     #[test]
     fn kepler_gk10x_profiles_match_470_identity_and_fail_closed_fields() {
-        assert_eq!(KEPLER_PROFILES.len(), 3);
+        assert_eq!(KEPLER_PROFILES.len(), 5);
         for (id, arch, implementation_id, hal, gr, compute, copy, gpfifo) in [
             (
                 chip::ChipId::Gk104,
@@ -3351,6 +3362,119 @@ mod tests {
         assert!(chip::profile_for_arch_impl(0x0e, 0x08).is_none());
         assert!(!chip::ChipId::Gm107.is_pascal());
         assert!(chip::ChipId::Gp108.is_pascal());
+    }
+
+    #[test]
+    fn kepler_gk208_profiles_match_470_identity_and_fail_closed_fields() {
+        // GK208B = 470 tuple (arch 0x10, impl 0x06), GK208 = (arch 0x10, impl
+        // 0x08): chip-tuples.json indices 25/24, class set "B with A channel"
+        // (compute 0xa1c0, graphics 0xa197, A channel 0xa06f, copy 0xa0b5).
+        for (id, arch, implementation_id, hal, gr, compute, copy, gpfifo) in [
+            (
+                chip::ChipId::Gk208B,
+                0x10,
+                0x06,
+                0x12,
+                0xa197,
+                0xa1c0,
+                0xa0b5,
+                0xa06f,
+            ),
+            (
+                chip::ChipId::Gk208,
+                0x10,
+                0x08,
+                0x13,
+                0xa197,
+                0xa1c0,
+                0xa0b5,
+                0xa06f,
+            ),
+        ] {
+            let p = chip::profile_for_chip(id);
+            assert_eq!(p.id, id);
+            assert!(id.is_kepler());
+            assert!(!id.is_maxwell());
+            assert!(!id.is_pascal());
+            assert!(!id.uses_bar1_userd());
+            assert_eq!(
+                (p.arch, p.impl_id, p.hal_index),
+                (arch, implementation_id, hal)
+            );
+            assert_eq!(p.mmu_version, chip::MmuVersion::V1);
+            assert_eq!(p.va_bits, 40);
+            assert!(!p.supports_sparse);
+            assert!(!p.supports_per_vas_big_page);
+            assert_eq!(p.acr_target, chip::AcrFalconTarget::None);
+            assert_eq!(p.acr_bundle_offset, 0);
+            assert!(!p.pmu_pri_reset);
+            assert_eq!(p.runlist_entry_bytes, 0);
+            assert_eq!(p.max_channels, 0);
+            assert_eq!(p.fault_buffer_class, 0);
+            assert_eq!(
+                (p.gr_class, p.compute_class, p.copy_class, p.gpfifo_class),
+                (gr, compute, copy, gpfifo)
+            );
+            // The profile carries exactly the chip_arch B+A-channel class set.
+            let classes = crate::gpu::chip_arch::primary_classes_for_chip(
+                crate::gpu::chip_arch::ArchFamily::Kepler,
+                arch as u32,
+                implementation_id as u32,
+            );
+            assert_eq!(
+                (
+                    p.gr_class as u16,
+                    p.compute_class as u16,
+                    p.gpfifo_class as u16,
+                    p.copy_class as u16
+                ),
+                (
+                    classes.graphics,
+                    classes.compute,
+                    classes.channel,
+                    classes.copy
+                )
+            );
+            assert_eq!(id.firmware_pack_name(), "kepler.fw");
+            assert!(id.missing_firmware_log().ends_with(&[0]));
+            assert_eq!(id.acr_firmware_bundles(), None);
+            let boot0 = ((arch as u32) << 24) | ((implementation_id as u32) << 20);
+            assert_eq!(chip::profile_for_pmc_boot(boot0, 0).unwrap().id, id);
+            assert_eq!(chip::profile_for_pmc_boot(0, boot0).unwrap().id, id);
+            assert_eq!(
+                chip::profile_for_arch_impl(arch, implementation_id)
+                    .unwrap()
+                    .id,
+                id
+            );
+            assert_eq!(chip::profile_for_hal_index(hal).unwrap().id, id);
+        }
+        // REA [O] GK208 words: 470.256.02 `PMC_BOOT_42` `0x10800000` and the
+        // nouveau probe `0x108120a1` (rev A1 of the same GK208M) both decode
+        // to (arch 0x10, impl 8). An unreadable `0xa8` word must not hide them.
+        assert_eq!(
+            chip::profile_for_pmc_boot(0, 0x1080_0000).unwrap().id,
+            chip::ChipId::Gk208
+        );
+        for unreadable in [0xbad0_011f, u32::MAX] {
+            assert_eq!(
+                chip::profile_for_pmc_boot(0x1081_20a1, unreadable)
+                    .unwrap()
+                    .id,
+                chip::ChipId::Gk208
+            );
+        }
+        // GK208B boot words stay tuple-shaped until the K1b live read: no
+        // capture of a 10de:1287 board exists yet, and the impl 6 vs 8 answer
+        // for our card is exactly what that read must confirm.
+        for unreadable in [0xbad0_011f, u32::MAX] {
+            assert_eq!(
+                chip::profile_for_pmc_boot(0x1060_0000, unreadable)
+                    .unwrap()
+                    .id,
+                chip::ChipId::Gk208B
+            );
+        }
     }
 
     #[test]

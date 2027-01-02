@@ -4325,10 +4325,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
-    // Kepler GK10x is recognized (admission, identity, classes, VRAM sizing),
-    // but the 470.256.02 pre-GSP HAL (devinit, MMU/TLB, FIFO, GR/FECS/PMU/ACR
-    // and firmware route) is not ported. Refuse before touching BAR0 or
-    // requesting firmware, so a Kepler open is a pure -EOPNOTSUPP refusal.
+    // Kepler (GK10x/GK208) is recognized (admission, identity, classes, VRAM
+    // sizing), but the 470.256.02 pre-GSP HAL (devinit, MMU/TLB, FIFO,
+    // GR/FECS/PMU/ACR and firmware route) is not ported. Refuse before
+    // touching BAR0 or requesting firmware, so a Kepler open is a pure
+    // -EOPNOTSUPP refusal.
     if profile.id.is_kepler() {
         let pci = lease.pci_token();
         if unsafe { nv_rs_hardware_inventory() } {
