@@ -722,7 +722,7 @@ static struct nv_rs_rmapi_alloc *g_reg_allocs[REG_SLOTS];
 static u64 g_reg_next_tok = 1;
 
 static u64 nv_rs_alloc_reg_pool_claim(void) { return g_ledger_pool_claim; }
-static u64 nv_rs_rmapi_dma_map_pages(u64 count) { (void)count; return 0; }
+static u64 nv_rs_rmapi_dma_map_pages(u64 count) { (void)count; return 2; }
 static u64 nv_rs_rmapi_total_max_pages(void) { return g_ledger_memory_max; }
 static u64 nv_rs_rmapi_memory_max_pages(void) { return g_ledger_memory_max; }
 
@@ -747,9 +747,10 @@ static bool nv_rs_alloc_reg_reserve_map(u64 map_pages, bool user_pinned, u64 poo
                                         u64 total_max, u64 memory_max)
 {
     (void)user_pinned;
-    (void)pool_pages;
-    (void)total_max;
-    (void)memory_max;
+    u64 idle = pool_pages > g_ledger_pool_claim ? pool_pages - g_ledger_pool_claim : 0;
+    u64 used = g_ledger_live + g_ledger_reserved + g_ledger_map_reserved + idle + map_pages;
+    if (!map_pages || used > total_max || used > memory_max)
+        return false;
     g_ledger_map_reserved += map_pages;
     if (g_after_admission) {
         g_on_mutex_unlock = g_after_admission;
@@ -1856,7 +1857,8 @@ int main(void)
         reset_all();
         push_chunk(&nv_rs_wb_ho_pool, 0, 32);
         /* At a full budget the pooled pages do not admit it: they are not the pages it will hold. */
-        g_ledger_memory_max = 32;
+        /* The 32 data pages and two DMA-map pages exhaust the budget. */
+        g_ledger_memory_max = 34;
         CHECK(nv_rs_rmapi_os_alloc_pages(32, 0x10000, false, 0, &tok_mixed) == 0 && g_ledger_live == 32 &&
               nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
               "sc8c: 64 KiB-page alloc at a full budget takes the pool's room, not its pages");

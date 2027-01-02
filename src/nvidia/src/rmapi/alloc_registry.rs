@@ -1923,8 +1923,8 @@ mod tests {
         let mut slots = [None; 1];
         ledger.insert(&mut slots, 0x1000, 30, 30, 0, false).unwrap();
         assert!(ledger.reserve(32, false, true, 64, 128, 128));
-        assert_eq!(ledger.pool_trim_target(16, 2, true, 64, 128, 256), Some(62));
-        assert_eq!(ledger.reserve_for_trim(16, 2, true, 64, 256, 128), Some(62));
+        assert_eq!(ledger.pool_trim_target(16, 2, true, 64, 92, 256), Some(62));
+        assert_eq!(ledger.reserve_for_trim(16, 2, true, 64, 256, 92), Some(62));
         assert_eq!(ledger.pool_claim(), 48);
     }
 
