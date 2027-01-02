@@ -1599,6 +1599,12 @@ pub(crate) struct Ga10xGsp {
     ecc_ack_tries: u8,
     /// `OBJRPC::timeoutCount`: unanswered requests since this GSP-RM was booted.
     rpc_timeouts: u8,
+    /// The requests sent now are optional ([`Self::set_optional_rpcs`]): bring-up does without their answers, so one left
+    /// unanswered is not counted in `rpc_timeouts` and takes no slot from the requests GSP-RM must answer.
+    optional_rpcs: bool,
+    /// Optional requests left unanswered so far: not counted in `rpc_timeouts`, but a step that would ask GSP-RM again
+    /// ([`Self::any_unanswered`]) does not.
+    optional_timeouts: u8,
     /// When each timeout that still owes its `GPU_UNAVAILABLE` event was counted ([`next_event_order`]), oldest
     /// first; 0 for none.
     timeout_events: [u64; RPC_TIMEOUT_RESET_THRESHOLD as usize],
@@ -4265,10 +4271,8 @@ impl Ga10xGsp {
         self.fatal = true;
     }
 
-    /// A request went unanswered (`_kgspRpcRecvPoll`; `kgspRecvPoll_IMPL` in 615.71.09+): the third one gives GSP-RM
-    /// up. An answer in between does not restart the count: stock's `timeoutCount = 0` stands behind a loop that is
-    /// left only by `goto done`, in 580.178.04, 615.71.09 and 620.85.02 alike. Stock divergence SD-40.
-    /// Unanswered requests so far ([`Self::rpc_timed_out`]); the [`RPC_TIMEOUT_RESET_THRESHOLD`]th gives GSP-RM up.
+    /// Unanswered requests so far that count ([`Self::rpc_timed_out`]); the [`RPC_TIMEOUT_RESET_THRESHOLD`]th gives
+    /// GSP-RM up.
     pub(crate) fn rpc_timeouts(&self) -> u8 {
         self.rpc_timeouts
     }
@@ -4278,7 +4282,50 @@ impl Ga10xGsp {
         self.rpc_timeouts = n;
     }
 
+    /// Whether GSP-RM has left any request unanswered, optional or not: an opt-in step that may ask again (NVLink's
+    /// polled status, the NVLink library's operations) then sends nothing more, so a GSP-RM gone quiet costs one wait.
+    pub(crate) fn any_unanswered(&self) -> bool {
+        self.rpc_timeouts != 0 || self.optional_timeouts != 0
+    }
+
+    /// Optional requests left unanswered so far ([`Self::any_unanswered`]).
+    pub(crate) fn optional_timeouts(&self) -> u8 {
+        self.optional_timeouts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_optional_timeouts_for_test(&mut self, n: u8) {
+        self.optional_timeouts = n;
+    }
+
+    /// Marks the requests sent from now on as optional, or no longer ([`Ga10xGsp::optional_rpcs`]; bring-up's
+    /// `Ga10xGpu::optional_rpcs` sets it around a step it can do without).
+    pub(crate) fn set_optional_rpcs(&mut self, optional: bool) {
+        self.optional_rpcs = optional;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn optional_rpcs(&self) -> bool {
+        self.optional_rpcs
+    }
+
+    /// A request went unanswered (`_kgspRpcRecvPoll`; `kgspRecvPoll_IMPL` in 615.71.09+): the third one gives GSP-RM
+    /// up. An answer in between does not restart the count: stock's `timeoutCount = 0` stands behind a loop that is
+    /// left only by `goto done`, in 580.178.04, 615.71.09 and 620.85.02 alike. Stock divergence SD-40. An optional
+    /// request ([`Self::set_optional_rpcs`]) is logged and its late answer dropped like any other, but not counted: a
+    /// step bring-up can do without never spends a slot of the requests it needs.
     pub(crate) fn rpc_timed_out(&mut self) {
+        if self.optional_rpcs {
+            self.optional_timeouts = self.optional_timeouts.saturating_add(1);
+            self.error(
+                b"optional request unanswered: not counted toward giving GSP-RM up (count so far)\0",
+                u64::from(self.rpc_timeouts),
+                0,
+                0,
+                0,
+            );
+            return;
+        }
         self.rpc_timeouts = self.rpc_timeouts.saturating_add(1);
         // 580.178.04 posts `GPU_UNAVAILABLE` at each of them (`_kgspLogXid119`), 615.71.09 and later only at the
         // one that gives GSP-RM up (`_kgspHandleFatalTimeout`).
@@ -9405,6 +9452,22 @@ pub(crate) fn with_test_rm_replies<T>(
 #[cfg(test)]
 pub(crate) fn with_test_malformed_reply_transport<T>(run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
     with_test_transport_inner(true, 1, 1, true, run)
+}
+
+#[cfg(test)]
+#[test]
+fn an_optional_request_left_unanswered_is_not_counted() {
+    with_test_rm_replies(&[], |gsp| {
+        gsp.set_optional_rpcs(true);
+        for _ in 0..RPC_TIMEOUT_RESET_THRESHOLD {
+            gsp.rpc_timed_out();
+        }
+        assert_eq!((gsp.rpc_timeouts(), gsp.fatal), (0, false), "optional: none counted, GSP-RM not given up");
+        assert!(gsp.any_unanswered(), "but seen by a step that would ask again");
+        gsp.set_optional_rpcs(false);
+        gsp.rpc_timed_out();
+        assert_eq!((gsp.rpc_timeouts(), gsp.fatal), (1, false), "a required one counts");
+    });
 }
 
 #[cfg(test)]
