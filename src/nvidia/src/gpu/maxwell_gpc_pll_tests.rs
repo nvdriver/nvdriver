@@ -114,7 +114,7 @@ fn gm20x_settings_are_those_of_stock() {
     let pll = pll(&rom(GM204), GM204).unwrap();
     let mut refused = 0;
     for &(zero_uv, step_uv, uv, khz, in_use, used, want) in vectors::GM20X {
-        let detector = Detector { zero_uv, step_uv };
+        let detector = Detector::new(zero_uv, step_uv).unwrap();
         let setting = pll.setting(khz, uv, &detector, range(in_use));
         // Stock gives an N below 0 when the part of the voltage is above the whole multiplier.
         let Some(setting) = setting.filter(|_| want[1] > 0) else {
@@ -131,10 +131,7 @@ fn gm20x_settings_are_those_of_stock() {
 #[test]
 fn between_the_switch_clocks_the_range_stays() {
     let pll = pll(&rom(GM107), GM107).unwrap();
-    let detector = Detector {
-        zero_uv: 900_000,
-        step_uv: 9_000,
-    };
+    let detector = Detector::new(900_000, 9_000).unwrap();
     let used = |khz, in_use| {
         let setting = pll.setting(khz, 1_000_000, &detector, in_use);
         setting.unwrap().range
@@ -150,10 +147,7 @@ fn between_the_switch_clocks_the_range_stays() {
 #[test]
 fn only_n_and_the_fraction_can_slide() {
     let pll = pll(&rom(GM107), GM107).unwrap();
-    let detector = Detector {
-        zero_uv: 900_000,
-        step_uv: 9_000,
-    };
+    let detector = Detector::new(900_000, 9_000).unwrap();
     let at = |khz, in_use| pll.setting(khz, 1_000_000, &detector, in_use).unwrap();
     let high = at(2_000_000, Range::High);
     assert!(high.slides_to(&at(2_200_000, Range::High)));
@@ -165,11 +159,33 @@ fn a_fuse_without_a_slope_is_no_detector() {
     assert_eq!(Detector::gm107(0x0000_3ff0, 0), None);
     assert_eq!(
         Detector::gm107(0x4900_0000 | 250 << 14 | 800 << 4 | 7, 0xe600_0200),
-        Some(Detector {
-            zero_uv: 800_700 + 2 * 9_250 + 11_000,
-            step_uv: 9_250,
-        })
+        Detector::new(800_700 + 2 * 9_250 + 11_000, 9_250)
     );
+}
+
+#[test]
+fn values_far_outside_give_no_setting_and_no_panic() {
+    assert_eq!(Detector::new(900_000, 0), None);
+    assert_eq!(Detector::new(ZERO_MAX_UV + 1, 9_000), None);
+    for chip_id in [GM107, GM204] {
+        let mut wild = rom(chip_id);
+        put(&mut wild, ENTRY + 7, &[u16::MAX, u16::MAX]);
+        for at in [RECORD, RECORD + 16] {
+            put(&mut wild, at, &[1, u16::MAX, 0, u16::MAX]);
+            wild[at + 8..at + 14].copy_from_slice(&[0, 255, 0, 255, 0, 255]);
+        }
+        for image in [rom(chip_id), wild] {
+            let pll = pll(&image, chip_id).unwrap();
+            for detector in [Detector::new(ZERO_MAX_UV, 1), Detector::new(0, 1)] {
+                for khz in [0, 1, 405_000, 2_000_000, u32::MAX] {
+                    for uv in [0, 1_000_000, RAIL_MAX_UV, u32::MAX] {
+                        let setting = pll.setting(khz, uv, &detector.unwrap(), Range::High);
+                        assert!(setting.is_none() || khz != 0 && uv <= RAIL_MAX_UV);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -188,6 +204,7 @@ fn an_image_without_the_tables_is_refused() {
     assert_eq!(refusal(|r| put(r, ENTRY + 7, &[810])), Refusal::Entry);
     assert_eq!(refusal(|r| put(r, ENTRY + 12, &[1900])), Refusal::Entry);
     assert_eq!(refusal(|r| put(r, RECORD + 16, &[0])), Refusal::Entry);
+    assert_eq!(refusal(|r| r[RECORD + 12..][..2].fill(0)), Refusal::Entry);
     assert_eq!(refusal(|r| r[NOISE + 4] = 0), Refusal::NoiseAwareOff);
     assert_eq!(
         refusal(|r| r[NOISE] = 0x30),

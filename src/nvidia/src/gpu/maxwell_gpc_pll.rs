@@ -46,21 +46,35 @@ impl From<VbiosError> for Refusal {
 /// What the voltage detector of the PLL counts: steps of `step_uv` above `zero_uv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Detector {
-    pub zero_uv: i64,
-    pub step_uv: i64,
+    zero_uv: i64,
+    /// Above 0.
+    step_uv: i64,
 }
 
+/// More than the calibration fuse of a GM107 can give.
+const ZERO_MAX_UV: u32 = 10_000_000;
+/// No rail of a GPU gets near this.
+const RAIL_MAX_UV: u32 = 2_000_000;
+
 impl Detector {
+    /// `None` for values that no calibration gives.
+    pub fn new(zero_uv: u32, step_uv: u32) -> Option<Self> {
+        (step_uv != 0 && zero_uv <= ZERO_MAX_UV).then_some(Self {
+            zero_uv: zero_uv.into(),
+            step_uv: step_uv.into(),
+        })
+    }
+
     /// The detector of a GM107 or GM108 (`_nv019849rm`), from its calibration fuse `0x212ac` and `0x137014`. `None`
     /// for a chip without a calibration. A GM20x has other fuses, which are not read here.
     pub fn gm107(fuse: u32, dvfs1: u32) -> Option<Self> {
-        let step_uv = i64::from(((fuse >> 14) & 0x3ff) + ((fuse >> 24) & 0x3f) * 1000);
-        let mut zero_uv = i64::from(((fuse >> 4) & 0x3ff) * 1000 + (fuse & 0xf) * 100)
-            + step_uv * i64::from((dvfs1 >> 8) & 0x7f);
+        let step_uv = ((fuse >> 14) & 0x3ff) + ((fuse >> 24) & 0x3f) * 1000;
+        let mut zero_uv =
+            ((fuse >> 4) & 0x3ff) * 1000 + (fuse & 0xf) * 100 + step_uv * ((dvfs1 >> 8) & 0x7f);
         if fuse >> 30 == 1 {
             zero_uv += 11_000; // the default of the registry value `RmNapllCalVoltOffset`
         }
-        (step_uv != 0).then_some(Self { zero_uv, step_uv })
+        Self::new(zero_uv, step_uv)
     }
 
     /// The nearest step, away from zero at a half (`_nv020518rm`).
@@ -141,7 +155,9 @@ impl GpcPll {
         let switch_khz = [lower?, upper?];
         if highest? != limits[0].reference
             || switch_khz[0] > switch_khz[1]
-            || limits.iter().any(|limits| *limits.vco.start() == 0)
+            || limits.iter().any(|limits| {
+                *limits.vco.start() == 0 || limits.p.is_empty() || *limits.p.end() == 0
+            })
         {
             return Err(Refusal::Entry);
         }
@@ -163,6 +179,9 @@ impl GpcPll {
         detector: &Detector,
         in_use: Range,
     ) -> Option<Setting> {
+        if uv > RAIL_MAX_UV {
+            return None;
+        }
         let khz = i64::from(khz);
         let range = match self.switch_khz {
             [_, upper] if khz > upper as i64 => Range::High,
