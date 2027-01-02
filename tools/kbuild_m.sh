@@ -45,7 +45,7 @@
 #
 # Usage:
 #   kbuild_m.sh mirror <kernel-open> [M=-target-dir-name...]
-#   kbuild_m.sh sync   <mirror-dir> <real-dir> [subdir]
+#   kbuild_m.sh sync   <mirror-dir> <real-dir> [subdir | --exclude subdir...]
 #   kbuild_m.sh unsync <mirror-dir> <real-dir>
 set -eu
 
@@ -272,9 +272,24 @@ sync)
 	# spurious collision can happen, and the merge-base property holds
 	# again -- a bridge recipe copies its own outputs, not the peer's. The
 	# only state the two share is the manifest, and one O_APPEND write per
-	# entry needs no lock. The unscoped form (the modules target) publishes
-	# everything the mirror holds.
-	scope=${4:-}
+	# entry needs no lock. The modules target passes the bridge directories
+	# after --exclude: a bridge output the user replaced must not fail a
+	# sync that did not build it. The plain form publishes everything the
+	# mirror holds.
+	shift 3
+	scope=
+	if [ "${1:-}" = --exclude ]; then
+		shift
+		# Turn each name into a find test in place: the loop walks the
+		# original list while every pass drops one name and appends its test.
+		for d in "$@"; do
+			shift
+			set -- "$@" ! -path "./$d/*"
+		done
+	else
+		scope=${1:-}
+		set --
+	fi
 	if [ "$dst" = "$real" ]; then
 		exit 0
 	fi
@@ -316,7 +331,7 @@ sync)
 	# (recorded or not) and any unrecorded file are refused. The copy loop
 	# re-checks the recorded digest before overwriting such a file, so a
 	# replacement made after the recording survives too (see below).
-	collisions=$(cd "$dst" && find "$scan_root" -type f ! -name "$manifest" | sed 's|^\./||' | while IFS= read -r rel; do
+	collisions=$(cd "$dst" && find "$scan_root" -type f ! -name "$manifest" "$@" | sed 's|^\./||' | while IFS= read -r rel; do
 		if [ -L "$real/$rel" ] \
 			|| { [ -e "$real/$rel" ] \
 				&& ! awk -F '\t' -v p="$rel" '$2 == p { found = 1 } END { exit !found }' "$real/$manifest" 2>/dev/null; }; then
@@ -392,7 +407,7 @@ sync)
 	# would strand in the real tree. SIGKILL cannot be trapped; it can
 	# still land in that window, and only manual removal recovers the file.
 	(cd "$dst" && NV_RS_SYNC_REAL="$real" NV_RS_SYNC_REAL_DIR="$real_dir" NV_RS_SYNC_MANIFEST="$manifest" \
-		find "$scan_root" -type f ! -name "$manifest" \
+		find "$scan_root" -type f ! -name "$manifest" "$@" \
 		-exec sh -c 'inside_real() {
 			case $(readlink -f -- "$1" 2>/dev/null) in
 			"$NV_RS_SYNC_REAL_DIR"|"$NV_RS_SYNC_REAL_DIR"/*) return 0 ;;
@@ -631,16 +646,20 @@ unsync)
 			[ -n "$f" ] || continue
 			# A dangling symlink counts as present: -e alone is false
 			# for it, and an unchecked removal below would delete the
-			# user's replacement link without ever reading it. The link
-			# then fails the digest check and is spared like any
-			# replacement.
+			# user's replacement link without ever reading it. sync
+			# publishes only regular files, so anything else is a
+			# replacement: it gets no digest and is spared without
+			# being opened (reading a FIFO would block the cleanup).
 			if [ -e "$real/$f" ] || [ -L "$real/$f" ]; then
-				out=$(cksum <"$real/$f" 2>/dev/null) || out=
+				out=
+				if [ -f "$real/$f" ] && [ ! -L "$real/$f" ]; then
+					out=$(cksum <"$real/$f" 2>/dev/null) || out=
+				fi
 				# Where the recorded path resolves NOW: the verdict
 				# below and the keep-list entry both speak of the
 				# resolved path, not the recorded one.
 				rf=$(readlink -f -- "$real/$f" 2>/dev/null) || rf=
-				if [ "${out%%[!0-9]*}" != "$sum" ]; then
+				if [ -z "$out" ] || [ "${out%%[!0-9]*}" != "$sum" ]; then
 					echo "kbuild_m.sh: $real/$f no longer matches the recorded artifact; leaving it in place" >&2
 					if [ -n "$rf" ]; then
 						printf '%s\n' "$rf" >>"$keep"
@@ -816,7 +835,7 @@ unsync)
 
 *)
 	echo "usage: kbuild_m.sh mirror <kernel-open> [M=-target-dir-name...]" >&2
-	echo "       kbuild_m.sh sync <mirror-dir> <real-dir> [subdir]" >&2
+	echo "       kbuild_m.sh sync <mirror-dir> <real-dir> [subdir | --exclude subdir...]" >&2
 	echo "       kbuild_m.sh unsync <mirror-dir> <real-dir>" >&2
 	exit 2
 	;;

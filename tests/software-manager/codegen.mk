@@ -2,29 +2,26 @@
 # functions: they split on every whitespace run and rejoin with single
 # spaces, so dir/lastword shred a spaced -f path into words and
 # patsubst/filter-out collapse the consecutive spaces a "repo  spaced"
-# checkout holds. The shell strips this file's own suffix from the END of
-# the list string as plain text -- the last entry is always this file's --
-# removes a leading MAKEFILES prefix, and maps the bare relative form (the
+# checkout holds. The last entry of the list is always this file, so the
+# shell drops leading words (MAKEFILES preloads, of which make lists only
+# those it could read) until the rest names a file, strips this file's own
+# suffix as plain text, and maps the bare relative form (the
 # documented 'make -f tests/software-manager/codegen.mk' from the
 # repository root) onto "."; the guard below resolves a relative result
 # against the working directory through ONE quoted shell cd ($(abspath)
 # would resolve its words separately). A caller that prefers to be explicit
-# -- or a MAKEFILES path with spaces -- passes NV_RS_CODEGEN_ROOT.
+# passes NV_RS_CODEGEN_ROOT.
 # The quoting is utils.mk's, bootstrapped before the include below for the
 # same reason nv_rs_make_escape is repeated there.
 nv_rs_boot_quote = '$(subst ','"'"',$(1))'
 # (No case statements inside: make scans the $(shell) argument's raw text
-# for the matching parenthesis, and a case pattern's ")" would end it. The
-# prefix pattern is unquoted because make hands the shell a backslash-escaped
-# quote as a literal character, which would never match; a MAKEFILES path
-# holding glob characters is the NV_RS_CODEGEN_ROOT case.)
+# for the matching parenthesis, and a case pattern's ")" would end it.)
 ROOT := $(if $(NV_RS_CODEGEN_ROOT),$(NV_RS_CODEGEN_ROOT),$(shell \
 	v=$(call nv_rs_boot_quote,$(MAKEFILE_LIST)); \
-	mf=$(call nv_rs_boot_quote,$(MAKEFILES)); \
+	until [ -f "$$v" ]; do t="$${v#* }"; [ "$$t" != "$$v" ] || break; v="$$t"; done; \
 	suf='/tests/software-manager/codegen.mk'; \
 	t="$${v%$$suf}"; [ "$$t" = "$$v" ] || v="$$t"; \
 	suf="$${suf#/}"; t="$${v%$$suf}"; [ "$$t" = "$$v" ] || v="$$t"; \
-	pfx="$$mf "; t="$${v#$$pfx}"; [ "$$t" = "$$v" ] || v="$$t"; \
 	[ -n "$$v" ] || v='.'; \
 	printf '%s\n' "$$v"))
 ifeq ($(filter /%,$(ROOT)),)
@@ -54,9 +51,9 @@ TASK_FLAGS := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) $(N
 all: $(call nv_rs_make_escape,$(NV_RS_ARM_SYSROOT_READY))
 	mkdir -p "$(TASK_OUT)"
 	rm -f "$(TASK_OUT)/libnv_rs_abi.rlib" "$(TASK_OUT)/libnv_rs_core.rlib" "$(TASK_OUT)/audit.a" "$(TASK_OUT)/audit.o"
-	cd "$(ROOT)" && "$(RUSTC)" $(TASK_FLAGS) --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$(TASK_OUT)/libnv_rs_abi.rlib"
-	cd "$(ROOT)" && "$(RUSTC)" $(TASK_FLAGS) --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$(TASK_OUT)/libnv_rs_abi.rlib" -o "$(TASK_OUT)/libnv_rs_core.rlib"
-	cd "$(ROOT)" && "$(RUSTC)" $(TASK_FLAGS) --crate-type=staticlib -C lto=fat --crate-name software_manager_codegen tests/software-manager/codegen.rs --extern nv_rs_abi="$(TASK_OUT)/libnv_rs_abi.rlib" --extern nv_rs_core="$(TASK_OUT)/libnv_rs_core.rlib" -L dependency="$(TASK_OUT)" -o "$(TASK_OUT)/audit.a"
+	$(nv_rs_rustc_jobs)cd "$(ROOT)" && "$(RUSTC)" $(TASK_FLAGS) --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$(TASK_OUT)/libnv_rs_abi.rlib"
+	$(nv_rs_rustc_jobs)cd "$(ROOT)" && "$(RUSTC)" $(TASK_FLAGS) --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$(TASK_OUT)/libnv_rs_abi.rlib" -o "$(TASK_OUT)/libnv_rs_core.rlib"
+	$(nv_rs_rustc_jobs)cd "$(ROOT)" && "$(RUSTC)" $(TASK_FLAGS) --crate-type=staticlib -C lto=fat --crate-name software_manager_codegen tests/software-manager/codegen.rs --extern nv_rs_abi="$(TASK_OUT)/libnv_rs_abi.rlib" --extern nv_rs_core="$(TASK_OUT)/libnv_rs_core.rlib" -L dependency="$(TASK_OUT)" -o "$(TASK_OUT)/audit.a"
 	$(call nv_rs_tool_dispatch,LD) && "$$@" -r --gc-sections --whole-archive "$(TASK_OUT)/audit.a" --no-whole-archive -u SM_INIT -u SM_SHUT -u SM_RANGE -u SM_KEY -u SM_WITH -o "$(TASK_OUT)/audit.o"
 	$(call nv_rs_tool_dispatch,OBJCOPY) && "$$@" --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table "$(TASK_OUT)/audit.o"
 	python3 "$(ROOT)/tools/check_native_codegen.py" --object "$(TASK_OUT)/audit.o" --report "$(ROOT)/reports/software-manager-production-codegen.json" --entrypoint SM_INIT --entrypoint SM_SHUT --entrypoint SM_RANGE --entrypoint SM_KEY --entrypoint SM_WITH --scope 'Compile-only real manager initialize/shutdown/scoped closure/key/range roots, using exact utils.mk production flags. Never loaded/executed. Conservative individual frames, not whole call-chain proof.'

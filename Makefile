@@ -50,14 +50,46 @@ endef
 TARGET_STOCK_ABI_ARG := $(if $(TARGET_STOCK_ABI),--target-stock-abi $(TARGET_STOCK_ABI))
 # NV_RS_UVM_ABI_620 (620 bridge layouts) is derived once in utils.mk from this
 # same selection plus NV_RS_TARGET_STOCK_ABI, validated by tools/stock_abi.py.
+
+# Resolve relative paths before changing directory for the Rust submake.
+NV_RS_KERNEL_DIR := $(shell CDPATH= cd -P $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)) && pwd -P)
+# Kbuild records relative generated-header dependencies in the shared M= tree.
+# Switching between older header trees can otherwise reuse both the adapters
+# and .module-common.o (vermagic). Header packages can also replace a tree in
+# place with older timestamps. Key the saved compiler command on the directory
+# and the available configuration, release and symbol version inputs together.
+NV_RS_KERNEL_INPUTS := .config include/config/auto.conf include/config/kernel.release \
+	include/generated/autoconf.h include/generated/utsrelease.h \
+	include/generated/uapi/linux/version.h Module.symvers
+NV_RS_KERNEL_KEY = $(shell cd $(call nv_rs_shell_quote,$(NV_RS_KERNEL_DIR)) && \
+	inputs=$$(for file in $(NV_RS_KERNEL_INPUTS); do \
+		if test -f "$$file"; then \
+			digest=$$($(nv_rs_digest_stdin) < "$$file") || exit 1; \
+			printf '%s=%s\n' "$$file" "$${digest%% *}"; \
+		fi; \
+	done) && key=$$(printf '%s\n%s\n' "$$PWD" "$$inputs" | $(nv_rs_digest_stdin)) && \
+	printf '%.16s' "$$key")
+# An unused -U flag in KCFLAGS reaches the final module pass too.
+NV_RS_KERNEL_TAG = -UNV_RS_KERNEL_DIR_$(or $(NV_RS_KERNEL_KEY),$(error Cannot compute kernel output key))
+NV_RS_KBUILD_ARGS = -C $(call nv_rs_shell_quote,$(NV_RS_KERNEL_DIR)) $(if $(LLVM),LLVM=$(LLVM)) \
+	KCFLAGS=$(call nv_rs_shell_quote,$(value KCFLAGS) $(NV_RS_KERNEL_TAG))
+
 .PHONY: all modules uvm-bridge modeset-bridge modules_install clean help
 all: modules
 modules:
 	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "modules builds nvidia_rs only; use uvm-bridge or modeset-bridge for those bridges"; exit 2; }
 	$(nv_rs_require_kbuild_m)
-	$(MAKE) -C "$(ROOT)/src/nvidia" all
-	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)" modules
-	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open"
+	$(MAKE) -C "$(ROOT)/src/nvidia" KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(NV_RS_KERNEL_DIR)) all
+	$(MAKE) $(NV_RS_KBUILD_ARGS) M="$(NV_RS_KBUILD_M)" modules
+	# The bridge targets sync their own directories after building them.
+	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open" --exclude uvm_bridge modeset_bridge
+	# Kbuild leaves an old DRM module behind when the new target omits it.
+	# Installers detect it by existence. modules.order lists .o or .ko by kernel.
+	# This follows the sync, which would copy a mirror's old module back.
+	@cd "$(ROOT)/kernel-open" && if test -f nvidia_rs_drm.ko; then \
+		grep -Eq '(^|/)nvidia_rs_drm\.(o|ko)$$' modules.order || \
+			{ test $$? -eq 1 && $(RM) nvidia_rs_drm.ko; }; \
+	fi
 	# The audit reads its config through KERNEL_OUTPUT: resolve it as one
 	# word from make's working directory -- the directory the kernel build
 	# above resolves a relative path from -- quote before resolving because
@@ -75,7 +107,7 @@ modules:
 		python3 tools/check_kernel_module.py
 uvm-bridge: modules
 	$(nv_rs_require_kbuild_m)
-	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)/uvm_bridge" NV_RS_UVM_ABI_620=$(NV_RS_UVM_ABI_620) KBUILD_EXTRA_SYMBOLS="$(NV_RS_KBUILD_M)/Module.symvers" modules
+	$(MAKE) $(NV_RS_KBUILD_ARGS) M="$(NV_RS_KBUILD_M)/uvm_bridge" NV_RS_UVM_ABI_620=$(NV_RS_UVM_ABI_620) KBUILD_EXTRA_SYMBOLS="$(NV_RS_KBUILD_M)/Module.symvers" modules
 	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open" uvm_bridge
 	cd "$(ROOT)" && python3 tools/check_uvm_symbol_conformance.py $(TARGET_STOCK_ABI_ARG) $(UVM_CONFORMANCE_ARGS)
 # NV_RS_MODESET_RELEASE: release of the stock nvidia-modeset.ko the bridge serves (580.x or a driver profile's).
@@ -92,7 +124,7 @@ NV_RS_MODESET_RELEASE ?= $(strip $(if $(NV_RS_MODESET_TARGET),$(if $(word 3,$(su
 modeset-bridge: modules
 	@test -n "$(NV_RS_MODESET_RELEASE)" || { echo "modeset-bridge: no single driver profile for target stock ABI $(NV_RS_MODESET_TARGET); set NV_RS_MODESET_RELEASE=<release>"; exit 2; }
 	$(nv_rs_require_kbuild_m)
-	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)/modeset_bridge" KBUILD_EXTRA_SYMBOLS="$(NV_RS_KBUILD_M)/Module.symvers" NV_RS_MODESET_RELEASE=$(NV_RS_MODESET_RELEASE) modules
+	$(MAKE) $(NV_RS_KBUILD_ARGS) M="$(NV_RS_KBUILD_M)/modeset_bridge" KBUILD_EXTRA_SYMBOLS="$(NV_RS_KBUILD_M)/Module.symvers" NV_RS_MODESET_RELEASE=$(NV_RS_MODESET_RELEASE) modules
 	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open" modeset_bridge
 	cd "$(ROOT)" && python3 tools/check_modeset_symbol_conformance.py --release $(NV_RS_MODESET_RELEASE) $(TARGET_STOCK_ABI_ARG) $(MODESET_CONFORMANCE_ARGS)
 # Staging is mandatory: this project must never replace the working driver.
@@ -159,6 +191,7 @@ check:
 	cd "$(ROOT)" && python3 tools/generate_hardware.py --check
 	cd "$(ROOT)" && python3 tools/driver_profile.py generate --check
 	cd "$(ROOT)" && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
+	cd "$(ROOT)" && CARGO="$(CARGO)" python3 tools/verify_generation_readiness.py
 	cd "$(ROOT)" && python3 tools/gen_uvm_nr_queue_vectors.py --check
 	cd "$(ROOT)" && python3 tools/gsp_rpc_profile.py --base --check
 	cd "$(ROOT)" && python3 tools/gen_uvm_push_vectors.py --check
@@ -190,6 +223,7 @@ check:
 	cd "$(ROOT)" && python3 tests/vm/test_connector_edid.py
 	cd "$(ROOT)" && python3 tests/vm/test_cuda12_workload_matrix.py
 	cd "$(ROOT)" && python3 tests/vm/test_desktop_crc.py
+	cd "$(ROOT)" && python3 tests/vm/test_desktop_dependencies.py
 	cd "$(ROOT)" && python3 tests/vm/test_desktop_guest_shutdown.py
 	cd "$(ROOT)" && python3 tests/vm/test_desktop_initramfs.py
 	cd "$(ROOT)" && python3 tests/vm/test_desktop_output_route.py
@@ -217,6 +251,7 @@ check:
 	cd "$(ROOT)" && python3 tests/vm/test_nvkms_boot_displays.py
 	cd "$(ROOT)" && python3 tests/vm/test_nvkms_connector_names.py
 	cd "$(ROOT)" && python3 tests/vm/test_nvkms_idle_base_channel.py
+	cd "$(ROOT)" && python3 tests/vm/test_nvkms_mode_description.py
 	cd "$(ROOT)" && python3 tests/vm/test_nvkms_mode_frequency.py
 	cd "$(ROOT)" && python3 tests/vm/test_nvkms_mode_image_size.py
 	cd "$(ROOT)" && python3 tests/vm/test_nvkms_static_routing.py
@@ -257,9 +292,11 @@ check-maintainer:
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_timer_delay_binary.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_gpu_timer_bindings_binary.py
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_generate_aspm_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pascal_link_oracle.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_generate_register_policy_oracle.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_dma_caps_oracle.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_check_lpwr108.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_maxwell_mclk_oracle.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_generate_clock_pool_oracle.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_generate_clock_objects_oracle.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/gpu_generate_clock_object_metadata.py --check
@@ -368,6 +405,7 @@ check-maintainer:
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pf_rom_supplied_oracle.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pf_rom_cached_source_oracle.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_pf_rom_prom_oracle.py --check
+	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_gsp_vbios_extract_oracle.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_vbios_voltage_map_oracle.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/generate_inforom_locate_oracle.py --check
 	cd "$(ROOT)" && $(call nv_rs_tool_dispatch,REA_PYTHON) && "$$@" tools/check_pf_rom_linux_leaves_binary.py

@@ -60,6 +60,14 @@ else
 NM ?= nm
 OBJCOPY ?= objcopy
 endif
+# Before GNU make 4.4, ordinary recipes see closed pipe descriptors in
+# MAKEFLAGS. Pass them to rustc with '+', except when that would compile
+# during a dry run, query or touch. Newer make handles this via FIFO.
+ifeq ($(filter jobserver-fifo,$(.FEATURES)),)
+ifeq ($(strip $(foreach opt,n q t,$(findstring $(opt),$(firstword -$(MAKEFLAGS))))),)
+nv_rs_rustc_jobs = $(if $(filter --jobserver-auth=% --jobserver-fds=%,$(MAKEFLAGS)),+)
+endif
+endif
 # Honor the active toolchain on PATH and retain the rustup fallback.
 CARGO ?= $(or $(shell command -v cargo),$(wildcard $(HOME)/.cargo/bin/cargo),cargo)
 # Resolve rustc via rustup (including ~/.cargo/bin when non-interactive PATH omits it),
@@ -238,7 +246,9 @@ NV_RS_ARM_STD_FLAGS := $(filter-out --edition=% --crate-type=% --target=% --emit
 # through $(filter-out ...), and make's list functions split on whitespace --
 # a repository path with consecutive spaces would collapse inside the
 # quoted flag and rustc would look in a different directory. Consumers
-# append $(NV_RS_SYSROOT_FLAG) after filtering, unchanged.
+# append $(NV_RS_SYSROOT_FLAG) after filtering, unchanged. RUST_FLAGS_STATE
+# cannot hold it: the path contains RUST_CONFIG_KEY, which hashes that state,
+# so every input that moves the sysroot already changes the flags receipt.
 NV_RS_SYSROOT_FLAG := --sysroot='$(NV_RS_ARM_SYSROOT)'
 # Build in a private directory so stale archives cannot enter this sysroot.
 # Enough codegen units keep the weak C builtins in separable archive members

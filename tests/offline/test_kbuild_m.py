@@ -1104,6 +1104,31 @@ class KbuildMTests(unittest.TestCase):
         self.assertTrue((real / "uvm_bridge" / "Module.symvers").is_symlink())
         self.assertFalse((real / ".kbuild-sync-manifest").exists())
 
+    def test_unsync_spares_a_recorded_path_replaced_by_a_fifo(self):
+        # Opening a FIFO without a writer blocks, so the cleanup must check
+        # the file type before it reads the content. run_script's timeout
+        # turns a hang into a failure.
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("0x1\tsym\tEXPORT\t\n")
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+
+        published = real / "uvm_bridge" / "Module.symvers"
+        published.unlink()
+        os.mkfifo(published)
+
+        unsynced = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
+        self.assertIn("no longer matches", unsynced.stderr)
+        self.assertTrue(published.is_fifo())
+        self.assertFalse((real / ".kbuild-sync-manifest").exists())
+
     def test_unsync_does_not_prune_a_directory_outside_the_real_tree(self):
         # The parent-directory rmdir ran even when the recorded file was
         # absent: under a redirected ancestor, a missing file skipped the
@@ -1276,6 +1301,44 @@ class KbuildMTests(unittest.TestCase):
         recorded = (real / ".kbuild-sync-manifest").read_text()
         self.assertIn("modeset_bridge/Module.symvers", recorded)
         self.assertNotIn("uvm_bridge/Module.symvers", recorded)
+
+    def test_main_sync_leaves_the_bridge_directories_alone(self) -> None:
+        # The modules target syncs everything but the bridges. A bridge
+        # output the user replaced must not fail that sync, and the bridge
+        # files must be neither copied nor recorded by it.
+        recipe = [
+            line for line in (ROOT / "Makefile").read_text().splitlines()
+            if 'kbuild_m.sh" sync' in line and "--exclude" in line
+        ]
+        self.assertEqual(len(recipe), 1)
+        exclude = recipe[0].split('"$(ROOT)/kernel-open" ', 1)[1].split()
+        self.assertEqual(exclude, ["--exclude", "uvm_bridge", "modeset_bridge"])
+
+        repo = self.make_repo(self.tmp, "space repo")
+        result = self.run_script(
+            "mirror", str(repo / "kernel-open"), "uvm_bridge", "modeset_bridge"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        real = repo / "kernel-open"
+        self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+
+        bridge_output = real / "uvm_bridge" / "Module.symvers"
+        (mirror / "uvm_bridge" / "Module.symvers").write_text("uvm artifact\n")
+        synced = self.run_script("sync", str(mirror), str(real), "uvm_bridge")
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        bridge_output.write_text("user replacement\n")
+
+        (mirror / "modeset_bridge" / "Module.symvers").write_text("modeset artifact\n")
+        (mirror / "Module.symvers").write_text("main artifact\n")
+        synced = self.run_script("sync", str(mirror), str(real), *exclude)
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        self.assertEqual((real / "Module.symvers").read_text(), "main artifact\n")
+        self.assertEqual(bridge_output.read_text(), "user replacement\n")
+        self.assertFalse((real / "modeset_bridge" / "Module.symvers").exists())
+        recorded = (real / ".kbuild-sync-manifest").read_text()
+        self.assertIn("\tModule.symvers\n", recorded)
+        self.assertNotIn("modeset_bridge/", recorded)
 
     def test_sync_does_not_publish_an_artifact_it_could_not_checksum(self) -> None:
         # The digest is the artifact's identity in the manifest. An

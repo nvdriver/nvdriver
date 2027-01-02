@@ -84,7 +84,11 @@ class GuestModuleBuildTests(unittest.TestCase):
             "objtree := $(CURDIR)\n"
             "include $(src)/Makefile\n"
             "modules:\n"
-            '\t@test -n "$(filter -DNV_RS_HAVE_TIMER_DELETE_SYNC,$(ccflags-y))"\n',
+            '\t@test -n "$(filter -DNV_RS_HAVE_TIMER_DELETE_SYNC,$(ccflags-y))"\n'
+            '\t@test -n "$(filter -DNV_RS_PCI_TEST_EDU,$(ccflags-y))"\n'
+            '\t@test -n "$(filter -DNV_RS_GPL_PM_RUNTIME=1,$(CFLAGS_pci_adapter.o))"\n'
+            '\t@test -n "$(filter -DNV_RS_GPL_CLASS_DEVICE=1,$(CFLAGS_rmapi_node.o))"\n'
+            '\t@test -n "$(filter -DNV_RS_GPL_IOMMU=1,$(CFLAGS_rmapi_node.o))"\n',
             encoding="utf-8",
         )
         return checkout, script, kernel, external_target
@@ -201,16 +205,19 @@ class GuestModuleBuildTests(unittest.TestCase):
 
             # An exported MAKEFILES must not leak its entries into
             # guest_rust.mk's ROOT: the script passes NV_RS_GUEST_ROOT
-            # explicitly.
+            # explicitly. make skips a missing entry and leaves it out of
+            # MAKEFILE_LIST, so the direct runs below must not rely on
+            # MAKEFILES matching the start of that list.
             shared = scratch / "shared.mk"
             shared.write_text("")
+            preloads = f"{scratch / 'missing.mk'} {shared}"
 
             def make_env(tmpdir):
                 env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel),
                            NV_RS_KERNEL_SLS="0", VGX_BUILD="1", NV_RS_ARCH="arm64",
                            MAKE_LOG=str(make_log), KERNEL_OUTPUT=str(kernel),
                            PATH=f"{bin_dir}:{os.environ['PATH']}",
-                           TMPDIR=str(tmpdir), MAKEFILES=str(shared))
+                           TMPDIR=str(tmpdir), MAKEFILES=preloads)
                 for name in ("SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC",
                              "NV_RS_KBUILD_JOBS"):
                     env.pop(name, None)
