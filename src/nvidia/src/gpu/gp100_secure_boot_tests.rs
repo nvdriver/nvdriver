@@ -84,6 +84,62 @@ fn start_boots_both_falcons_and_stop_takes_it_back() {
     });
 }
 
+/// A stop requested before a step's writes ends the start there and rolls back. The card is not
+/// marked as failed firmware, since the stop was the caller's, not the card's.
+#[test]
+fn a_stop_before_a_step_leaves_it_unwritten_and_rolls_back() {
+    let stages = [
+        Stage::Check,
+        Stage::Memory,
+        Stage::PmuProof,
+        Stage::Reset,
+        Stage::Enable,
+        Stage::MmuBuffers,
+        Stage::GraphicsInit,
+        Stage::AcrLoad,
+        Stage::PmuFirmware,
+        Stage::Requests,
+        Stage::Falcons,
+    ];
+    for stage in stages {
+        let mut card = Card::new();
+        card.stop_at = Some(stage);
+        with_start(&mut card, |card, session, _, result| {
+            assert_eq!(result, Err(Error::Stopped), "{stage:?}");
+            assert_eq!(card.note_values(note::STAGE).last(), Some(&(stage as u32)));
+            assert_eq!(card.note_values(note::FAILED_STAGE), [stage as u32]);
+            assert_eq!(
+                card.note_values(note::FAILED_ERROR),
+                [Error::Stopped.errno() as u32]
+            );
+            assert!(!session.distrusted() && !session.needs_stop());
+            card.assert_restored();
+        });
+    }
+    let mut card = Card::new();
+    card.stop_at = Some(Stage::Memory);
+    with_start(&mut card, |card, _, _, result| {
+        assert_eq!(result, Err(Error::Stopped));
+        assert!(
+            card.stores.is_empty(),
+            "video memory was written after the stop"
+        );
+    });
+}
+
+/// The host is told as soon as a voltage register changes, before the PMU is reset and the
+/// rollback begins.
+#[test]
+fn a_voltage_change_is_reported_before_the_rollback() {
+    let mut card = Card::with(Wrong::VoltageAt(0));
+    with_start(&mut card, |card, _, _, result| {
+        assert_eq!(result, Err(Error::Voltage));
+        assert!(card.voltage_changes >= 1);
+        assert!(card.voltage_changed_while_pmu_live);
+        card.assert_restored();
+    });
+}
+
 #[test]
 fn a_failed_step_is_named_and_rolled_back() {
     let check = |change: &dyn Fn(&mut Card), error: Error, stage: Stage| {
@@ -698,4 +754,45 @@ fn the_debug_fuse_needs_a_running_pmu() {
     let mut card = Card::new();
     card.set(PMC_ENABLE, PMC & !NV_PMC_ENABLE_PMU_BIT);
     assert_eq!(pmu::debug_mode(&mut card), Err(Error::Absent));
+}
+
+/// One `sw_nonctx` record that `gp100_gr_init::sw_nonctx_ok` takes.
+const ONE_RECORD: [u8; 8] = [0x00, 0x01, 0x40, 0x00, 0, 0, 0, 0];
+
+/// A card whose registers no longer read, as after a removal.
+struct Unreadable;
+
+impl RegisterIo for Unreadable {
+    fn read32(&mut self, _register: u32) -> Result<u32, NvStatus> {
+        Err(crate::gpu::stage::GPU_IS_LOST)
+    }
+    fn write32(&mut self, _register: u32, _value: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+}
+
+impl Host for Unreadable {
+    fn delay_us(&mut self, _microseconds: u32) {}
+    fn monotonic_ns(&mut self) -> u64 {
+        0
+    }
+    fn tick(&mut self) {}
+    fn note(&mut self, _code: u32, _value: u32) {}
+}
+
+#[test]
+fn the_pgraph_setup_fails_with_the_status_of_a_read_that_failed() {
+    // Read as zeros, the setup would go on and fail later with another error, or not at all.
+    assert_eq!(
+        graphics::init_pgraph(&mut Unreadable, &ONE_RECORD),
+        Err(LOST)
+    );
+}
+
+#[test]
+fn the_pgraph_setup_fails_with_the_status_of_a_write_that_failed() {
+    let mut card = Card::new();
+    // The first write: FIFO access off.
+    card.refused = Some((0x40_0500, 0));
+    assert_eq!(graphics::init_pgraph(&mut card, &ONE_RECORD), Err(LOST));
 }

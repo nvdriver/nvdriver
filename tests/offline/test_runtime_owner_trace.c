@@ -120,6 +120,7 @@ static inline void _ignore_warn(const char *fmt, ...) { (void)fmt; }
 #define time_before(a, b) ((a) < (b))
 #define time_after_eq(a, b) ((a) >= (b))
 #define msecs_to_jiffies(ms) (ms)
+#define jiffies_to_msecs(j) ((unsigned int)(j))
 #define msleep(ms) assert(false)
 #define wake_up(q) wake_runtime(q)
 #define reinit_completion(p) (*(p) = 0)
@@ -292,6 +293,43 @@ static void schedule(void)
 {
     assert(!"the park loop must not block in the single-thread schedule");
 }
+static int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    return 0;
+}
+static int publish_signed_gr_calls;
+static void nv_rs_pci_publish_signed_gr_cancel(struct nv_rs_pci *pci)
+{
+    assert(pci == active->pci);
+    publish_signed_gr_calls++;
+}
+static int publish_clear_signed_gr_calls;
+static void nv_rs_pci_publish_signed_gr_clear_cancel(struct nv_rs_pci *pci)
+{
+    assert(pci == active->pci);
+    publish_clear_signed_gr_calls++;
+}
+static int clear_signed_gr_cancel_calls;
+static void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *pci)
+{
+    assert(pci == active->pci);
+    clear_signed_gr_cancel_calls++;
+}
+static int signed_gr_handoff_done_calls;
+static bool signed_gr_handoff_done_ready;
+static void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *pci, bool ready)
+{
+    assert(pci == active->pci);
+    signed_gr_handoff_done_ready = ready;
+    signed_gr_handoff_done_calls++;
+}
+static int signed_gr_session_done_calls;
+static void nv_rs_pci_signed_gr_session_done(struct nv_rs_pci *pci)
+{
+    assert(pci == active->pci);
+    signed_gr_session_done_calls++;
+}
 static void schedule_wait(struct nv_rs_gpu_owner *, const int *, bool, unsigned);
 extern int mock_hold(struct nv_rs_pci *, int, int, u32, int, bool, bool, bool);
 
@@ -331,7 +369,13 @@ static void check_reuse(struct nv_rs_gpu_owner *owner)
 
 static void stop_worker(struct nv_rs_gpu_owner *owner)
 {
+    int publish_before = publish_signed_gr_calls;
+    int publish_clear_before = publish_clear_signed_gr_calls;
+    int clear_before = clear_signed_gr_cancel_calls;
     assert(!nv_rs_gpu_owner_runtime_stop_impl(owner, 1, false, NULL));
+    assert(publish_signed_gr_calls == publish_before + 1);
+    assert(publish_clear_signed_gr_calls == publish_clear_before + 1);
+    assert(clear_signed_gr_cancel_calls == clear_before);
     check_stop_counts(1);
     assert(owner->runtime_stopping && owner->runtime_task == current);
     assert(open_gpu_locked(owner) == -EBUSY);
@@ -449,11 +493,16 @@ static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
     check_refused(owner, 2);
     assert(owner->runtime_stopping && owner->runtime_task == current && !current->puts);
     assert(!nv_rs_runtime_stop_pending(owner));
+    int handoff_done_before_open = signed_gr_handoff_done_calls;
     assert(open_gpu_locked(owner) == -ECANCELED);
+    assert(signed_gr_handoff_done_calls == handoff_done_before_open + 1);
+    assert(!signed_gr_handoff_done_ready);
     if (removal) {
         int stop_err = 1;
+        int clear_before = clear_signed_gr_cancel_calls;
         assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &stop_err));
         check_stop_counts(2);
+        assert(clear_signed_gr_cancel_calls == clear_before + 1);
         assert(stop_err == test->expected_error);
     } else {
         mutex_lock(&owner->runtime_lock);

@@ -9,7 +9,8 @@ use super::{
     Error, Host,
 };
 use crate::gpu::{
-    gr_golden::FECS_MAILBOX0,
+    gp100_gr_init,
+    gr_golden::{self, FECS_MAILBOX0},
     gv11b_gr::{
         FB_MMU_CTRL, FB_MMU_DEBUG_CTRL, FB_MMU_DEBUG_RD as FB_MMU_READ,
         FB_MMU_DEBUG_WR as FB_MMU_WRITE,
@@ -20,7 +21,9 @@ use crate::gpu::{
         FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE, FECS_METHOD_WATCHDOG, FECS_WATCHDOG_TIMEOUT,
         GPCCS_FALCON_BASE, NV_PMC_ENABLE as PMC_ENABLE,
     },
+    registers::RegisterIo,
 };
+use nv_rs_abi::NvStatus;
 
 const CTRL_BITS: u32 = 0x1800;
 /// The size of the debug buffers in `FB_MMU_DEBUG_CTRL`.
@@ -31,6 +34,38 @@ const SIZE_BITS: u32 = 0x6_0000;
 /// Tesla P100 has 0xb0f00 bytes with the FECS firmware of 580.178.04 and 0x15c600 with that of
 /// linux-firmware.
 pub const MAX_IMAGE_BYTES: u32 = 0xc0_0000;
+
+/// [`gp100_gr_init::init`] on the host's registers: PGRAPH's setup before GPCCS and FECS start.
+/// [`gr_golden::Io`] answers no errors, so here a read that fails answers all-ones, which `init`
+/// refuses, a write that fails is not lost, and the first failed access is the error of the setup.
+pub fn init_pgraph<H: Host>(host: &mut H, sw_nonctx: &[u8]) -> Result<(), Error> {
+    struct Checked<'a, H> {
+        host: &'a mut H,
+        failed: Option<NvStatus>,
+    }
+    impl<H: Host> gr_golden::Io for Checked<'_, H> {
+        fn read32(&mut self, offset: u32) -> u32 {
+            RegisterIo::read32(self.host, offset).unwrap_or_else(|status| {
+                self.failed.get_or_insert(status);
+                u32::MAX
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) {
+            if let Err(status) = RegisterIo::write32(self.host, offset, value) {
+                self.failed.get_or_insert(status);
+            }
+        }
+        fn delay_us(&mut self, microseconds: u32) {
+            Host::delay_us(self.host, microseconds);
+        }
+    }
+    let mut io = Checked { host, failed: None };
+    let result = gp100_gr_init::init(&mut io, sw_nonctx);
+    match io.failed {
+        Some(status) => Err(Error::Register(status)),
+        None => result.map(drop).map_err(Error::from),
+    }
+}
 
 /// Gives these `NV_PMC_ENABLE` bits a value, which has to read back.
 fn enable<H: Host>(host: &mut H, bits: u32, value: u32) -> Result<(), Error> {
