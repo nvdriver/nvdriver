@@ -300,12 +300,12 @@ impl Engine for RecordingEngine {
         gpu_b: u32,
         _: u64,
         _: u64,
-    ) -> Option<(u8, u8)> {
+    ) -> Option<(u8, u8, u64)> {
         let (a, b) = self.peer_ids?;
         self.p2p_link = Some([(gpu_a, gpu_b, a), (gpu_b, gpu_a, b)]);
-        Some((a, b))
+        Some((a, b, 0))
     }
-    fn p2p_mailbox_teardown(&mut self, _: u32, _: u32) {
+    fn p2p_mailbox_teardown(&mut self, _: u32, _: u32, _: u64) {
         self.p2p_link = None;
     }
     fn p2p_peer_id(&self, local: u32, remote: u32) -> Option<u8> {

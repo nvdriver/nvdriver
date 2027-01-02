@@ -132,6 +132,7 @@ pub const LINK_STATE_ACTIVE: u8 = 0x03;
 pub const HSHUB_CONFIG0: u32 = 0x001f_bc00;
 pub const HSHUB_CONFIG1: u32 = 0x001f_bc04;
 pub const HSHUB_CONFIG2: u32 = 0x001f_bc08;
+pub const HSHUB_CONFIG6: u32 = 0x001f_bc18;
 pub const HSHUB_NUM_ACTIVE_LTCS: u32 = 0x001f_bc20;
 pub const HSHUB_NUM_ACTIVE_LTCS2: u32 = 0x001f_bc24;
 pub const FBHUB_NUM_ACTIVE_LTCS: u32 = 0x0010_0800;

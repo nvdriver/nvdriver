@@ -125,6 +125,12 @@ pub enum VfStep {
     SetGpcNdiv(u16),
 }
 
+/// Worst-case transition plan length: 16 voltage steps from `MIN_SAFE_VOLT_UV`
+/// (`650 mV`) to `MAX_SAFE_VOLT_UV` (`1050 mV`) in `25 mV` increments plus the
+/// clock step. The planner reserves the final entry for the clock step so the
+/// voltage-before-frequency contract cannot be violated by a short buffer.
+pub const VF_PLAN_MAX_STEPS: usize = 17;
+
 /// Tracks live PMU task stack readiness, active power limit, and current V/F operating point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PmuTaskStack {
@@ -180,13 +186,18 @@ impl PmuTaskStack {
     /// (when ramping down) transition plan in `<= 25 mV` voltage increments.
     ///
     /// Returns the number of steps written into `out`.
-    pub fn plan_vf_transition(&self, target_ndiv: u16, out: &mut [VfStep; 16]) -> usize {
+    pub fn plan_vf_transition(
+        &self,
+        target_ndiv: u16,
+        out: &mut [VfStep; VF_PLAN_MAX_STEPS],
+    ) -> usize {
         let clamped_ndiv = target_ndiv.clamp(100, 204);
         let target_uv = clamp_safe_volt_uv(target_volt_uv_for_ndiv(clamped_ndiv));
         let mut n = 0usize;
 
         if clamped_ndiv >= self.current_gpc_ndiv {
             // Ramping UP: raise voltage in <= 25 mV steps BEFORE raising GPC NDIV.
+            // Withhold the clock step if the buffer could not complete the ramp.
             let mut v = self.current_volt_uv;
             while v < target_uv && n + 1 < out.len() {
                 let next = v.saturating_add(MAX_VOLT_STEP_UV).min(target_uv);
@@ -194,7 +205,7 @@ impl PmuTaskStack {
                 n += 1;
                 v = next;
             }
-            if n < out.len() {
+            if v >= target_uv && n < out.len() {
                 out[n] = VfStep::SetGpcNdiv(clamped_ndiv);
                 n += 1;
             }
@@ -246,15 +257,16 @@ mod tests {
         assert_eq!(stack.set_power_limit_mw(250_000), NvStatus::OK);
         assert_eq!(stack.power_limit_mw, 250_000);
 
-        // Ramp UP from 172 (1290 MHz, 750 mV) to 204 (1530 MHz, 862.5 mV):
+        // Ramp UP from 172 (1290 MHz, 750 mV) to 204 (1530 MHz, 1050 mV):
         // voltage steps MUST precede SetGpcNdiv(204).
-        let mut steps = [VfStep::SetGpcNdiv(0); 16];
+        let mut steps = [VfStep::SetGpcNdiv(0); VF_PLAN_MAX_STEPS];
         let count = stack.plan_vf_transition(204, &mut steps);
         assert!(count >= 2);
         assert_eq!(steps[count - 1], VfStep::SetGpcNdiv(204));
         for s in &steps[..count - 1] {
             assert!(matches!(s, VfStep::SetVoltageUv(_)));
         }
+        assert_eq!(steps[count - 2], VfStep::SetVoltageUv(1_050_000));
 
         // Commit 1530 MHz @ 862.5 mV, then ramp DOWN to 172:
         // SetGpcNdiv(172) MUST precede voltage drops.
@@ -265,5 +277,24 @@ mod tests {
         for s in &steps[1..down] {
             assert!(matches!(s, VfStep::SetVoltageUv(_)));
         }
+    }
+
+    #[test]
+    fn low_rail_to_ndiv_204_plan_reaches_full_target_before_clock_step() {
+        // 650 mV -> 1050 mV needs the full 16 x 25 mV steps plus the clock step;
+        // the plan must not emit NDIV 204 after only 15 voltage steps.
+        let mut stack = PmuTaskStack::new();
+        stack.commit_vf(74, 650_000);
+        let mut steps = [VfStep::SetGpcNdiv(0); VF_PLAN_MAX_STEPS];
+        let count = stack.plan_vf_transition(204, &mut steps);
+        assert_eq!(count, 17);
+        for (i, step) in steps[..16].iter().enumerate() {
+            assert_eq!(
+                *step,
+                VfStep::SetVoltageUv(650_000 + (i as u32 + 1) * MAX_VOLT_STEP_UV)
+            );
+        }
+        assert_eq!(steps[15], VfStep::SetVoltageUv(1_050_000));
+        assert_eq!(steps[16], VfStep::SetGpcNdiv(204));
     }
 }

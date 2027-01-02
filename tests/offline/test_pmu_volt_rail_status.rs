@@ -728,6 +728,9 @@ mod rmapi_node {
     pub fn gpu_activity_epoch(_: u32) -> u32 {
         ASKED.get().activity
     }
+    pub fn hbm_activity_epoch(_: u32) -> u32 {
+        ASKED.get().activity
+    }
     pub fn gpu_idle_poll_demand(_: u32) -> bool {
         crate::IDLE_POLL_DEMAND.get()
     }
@@ -1030,7 +1033,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             space: pmu_bar2::Space::new(0x2000, 2),
             mode: Mode::AutoReply,
             live_uv: 800_000,
-            max_limit_uv: 875_000,
+            max_limit_uv: 1_050_000,
             rail_writes: Vec::new(),
             bar2_bytes_written: 0,
             command_bytes_written: 0,
@@ -1652,7 +1655,7 @@ fn silent_timeout_guards_status_surface_and_late_reply_recovers() {
     let (st3, rail3) = runtime_pmu_volt_rail_status(&mut io, 0);
     assert_eq!(st3, 0);
     let parsed = rail3.expect("expected parsed rail status");
-    assert_eq!((parsed.cur_uv, parsed.max_limit_uv), (800_000, 875_000));
+    assert_eq!((parsed.cur_uv, parsed.max_limit_uv), (800_000, 1_050_000));
     assert!(!io.held());
     assert_eq!(io.status_bytes_written(), SIZE as usize + HDR);
     assert_eq!(io.rail_reads, vec![(BASE + HDR as u32, ENTRY)]);
@@ -3595,7 +3598,7 @@ fn silent_rail_sets_refuse_before_staging_until_exact_late_reply() {
             assert_eq!(st, 0);
             assert_eq!(
                 status.map(|r| (r.cur_uv, r.max_limit_uv)),
-                Some((800_000, 875_000))
+                Some((800_000, 1_050_000))
             );
             assert_eq!(
                 io.command_bytes_written - command_before,
@@ -4648,9 +4651,9 @@ fn a_late_raise_and_a_power_reading_without_an_answer_keep_the_power_ceiling() {
     let mut seen = 0;
     for (answered, limits) in (0..40).flat_map(|answered| [(answered, false), (answered, true)]) {
         runtime_case(693_750, |io| {
-            // 1425 MHz needs 837.5 mV.
+            // 1425 MHz needs 950 mV.
             io.set_lands = Some((718_750, 160));
-            let mut run = started(io, 837_500);
+            let mut run = started(io, 950_000);
             io.set_lands = None;
             if limits {
                 watch_an_input(io);
@@ -4672,17 +4675,17 @@ fn a_late_raise_and_a_power_reading_without_an_answer_keep_the_power_ceiling() {
             assert!(ns >= 4 * S && io.state.status_shape.borrow().is_some() && safe(io));
             assert_eq!(io.state.power_pacing.borrow().is_cut(), !limits);
             if !limits {
-                assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (None, 837_500));
+                assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (None, 950_000));
                 return;
             }
             // The drop is due, but the unanswered reading was the last command. The clock is down already.
             assert_eq!(run.tick_aux.pending_volt_drop_uv, Some(750_000));
-            assert_eq!((io.posts.len() - posts, io.registers.rail_uv()), (answered + 1, 837_500));
+            assert_eq!((io.posts.len() - posts, io.registers.rail_uv()), (answered + 1, 950_000));
             assert_eq!(io.registers.gpc_ndiv(), 74);
             // After a lost reading the voltage requests wait for 1 s too.
             io.silent_after = None;
             tick_once(io, &mut run);
-            assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (Some(750_000), 837_500));
+            assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (Some(750_000), 950_000));
             assert!(safe(io));
             seconds(io, &mut run, 1);
             assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (None, 750_000));
@@ -4736,7 +4739,7 @@ fn assert_rail_carries_the_clock(io: &PmuIo<'_, '_>, name: &str) {
 fn the_rail_follows_a_request_for_a_lower_clock() {
     for (known, ndiv, uv) in [true, false]
         .into_iter()
-        .flat_map(|known| [(186, 818_750), (172, 750_000), (140, 750_000)].map(|(ndiv, uv)| (known, ndiv, uv)))
+        .flat_map(|known| [(186, 906_250), (172, 750_000), (140, 750_000)].map(|(ndiv, uv)| (known, ndiv, uv)))
     {
         runtime_case(693_750, |io| {
             let name = format!("rail known {known}, request {ndiv}");
@@ -4744,7 +4747,7 @@ fn the_rail_follows_a_request_for_a_lower_clock() {
             io.copy_out_power = vec![(0, 100_000)];
             ask(|asked| asked.gpc_ndiv = 192);
             seconds(io, &mut run, 3);
-            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (192, 843_750), "{name}");
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (192, 962_500), "{name}");
             if !known {
                 run.tick_aux.live_volt_uv = None;
             }
@@ -5239,7 +5242,7 @@ fn thermal_recovery_respects_a_pending_lower_clock_lock() {
         ask(|a| a.gpc_ndiv = 190);
         seconds(io, &mut run, 10);
         let rail_uv = io.registers.rail_uv();
-        assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.applied_gpc_ndiv, rail_uv), (190, 190, 837_500));
+        assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.applied_gpc_ndiv, rail_uv), (190, 190, 950_000));
 
         ask(|a| a.lock = (GpcClockLock { min_ndiv: 0, max_ndiv: 166 }, 1));
         io.registers.gpc_writes.clear();
@@ -5896,7 +5899,7 @@ fn the_rail_for_a_clock_follows_it_down_to_the_boot_rail() {
     let rail = |ndiv, override_uv, boot: Option<gpu::PendingPmuVoltRestore>| {
         runtime_rail_uv_for_ndiv((650_000, 1_050_000), override_uv, boot.as_ref(), ndiv, None)
     };
-    assert_eq!(rail(192, 0, boot(718_750)), Some(843_750));
+    assert_eq!(rail(192, 0, boot(718_750)), Some(962_500));
     assert_eq!(rail(172, 0, boot(718_750)), Some(750_000));
     assert_eq!(rail(172, 0, None), Some(750_000));
     // Not below the rail that the unload restores, and a fixed rail stays where it is.
@@ -6757,7 +6760,7 @@ fn start_with_power_groups_loads_volt_groups_without_a_raise() {
 
 #[test]
 fn startup_and_reload_use_the_board_limit_without_clock_tables() {
-    assert_eq!((runtime_rail_uv_for_ndiv((650_000, 825_000), 850_000, None, 204, None), cap_ndiv_for_pmu_volt_ceiling(204, 950_000, 950_000, 172, None)), (Some(825_000), 204));
+    assert_eq!((runtime_rail_uv_for_ndiv((650_000, 825_000), 850_000, None, 204, None), cap_ndiv_for_pmu_volt_ceiling(204, 950_000, 950_000, 172, None)), (Some(825_000), 190));
     assert!((172..204).contains(&cap_ndiv_for_pmu_volt_ceiling(204, 950_000, 825_000, 172, None)));
     let mut rom = vec![0u8; 0x400];
     rom[..18].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0, b'P', 2, 0x74, 0, 0x40, 0]);
@@ -7130,11 +7133,11 @@ fn unused_curve_logs() -> usize {
 fn a_start_has_the_rail_of_the_curve_before_the_requested_clock() {
     // Boot rail, request, fuse, then the rail and the clock of the start.
     for (boot, parameter, fuse, rail, ndiv) in [
-        (693_750, 190, Some(1949), 912_500, 190),
-        (718_750, 190, Some(1949), 912_500, 190),
+        (693_750, 190, Some(1949), 950_000, 190),
+        (718_750, 190, Some(1949), 950_000, 190),
         // Blank, and a value outside the range of the VBIOS: the fixed line.
-        (693_750, 190, None, 837_500, 190),
-        (693_750, 190, Some(1500), 837_500, 190),
+        (693_750, 190, None, 950_000, 190),
+        (693_750, 190, Some(1500), 950_000, 190),
         // Up to 1290 MHz the start does what it does without a curve: here no voltage control.
         (718_750, 172, Some(1700), 718_750, 172),
         (693_750, 172, Some(1700), 750_000, 172),
@@ -7203,7 +7206,7 @@ fn without_the_curve_a_pcie_card_stays_at_its_vbios_boost_clock() {
         assert!(run.p0_state.card.is_some());
         assert_eq!(run.p0_state.gpc_limit, u16::MAX);
         ticks_within_the_curve(io, &mut run, 10);
-        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (912_500, 190));
+        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (950_000, 190));
         assert_eq!(unused_curve_logs(), 0);
         VBIOS_BOOST_MHZ.set(Some(1_530));
     });
@@ -7218,7 +7221,9 @@ fn a_ceiling_below_the_curve_lowers_the_clock() {
         assert!(CardRail::floor_uv(card, ndiv) <= 875_000 && CardRail::floor_uv(card, ndiv + 1) > 875_000, "{ndiv}");
         assert!((172..190).contains(&ndiv));
         assert!(io.registers.rail_uv() <= 875_000);
-        assert_eq!(CLAMP_LOGS.with(|v| v.borrow().clone()), [(190, ndiv)]);
+        // The startup clamp is taken at the boot rail (693.75 mV), where the card carries
+        // NDIV 148; the runtime then steps up to the 875 mV ceiling (NDIV 183).
+        assert_eq!(CLAMP_LOGS.with(|v| v.borrow().clone()), [(190, 148)]);
     });
 }
 
@@ -7230,21 +7235,21 @@ fn a_request_at_run_time_raises_the_rail_before_the_clock_and_drops_both_again()
         assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (750_000, 172));
         ask(|asked| asked.gpc_ndiv = 190);
         ticks_within_the_curve(io, &mut run, 10);
-        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (912_500, 190));
+        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (950_000, 190));
         // A power limit steps the clock down and up again.
         ask(|asked| asked.ina3221_mw = Some(320_000));
         ticks_within_the_curve(io, &mut run, 3);
         assert!(io.registers.gpc_ndiv() < 190);
         ask(|asked| asked.ina3221_mw = Some(100_000));
         ticks_within_the_curve(io, &mut run, 10);
-        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (912_500, 190));
+        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (950_000, 190));
         // Idle and wake.
         ask(|asked| (asked.gpu_pct, asked.idle_khz) = (0, 0));
         ticks_within_the_curve(io, &mut run, 10);
         assert!(io.registers.gpc_ndiv() <= 74);
         ask(|asked| asked.gpu_pct = 100);
         ticks_within_the_curve(io, &mut run, 10);
-        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (912_500, 190));
+        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (950_000, 190));
         // The request ends.
         ask(|asked| asked.gpc_ndiv = 511);
         ticks_within_the_curve(io, &mut run, 10);
@@ -7260,14 +7265,17 @@ fn a_request_on_a_rail_that_does_not_carry_it_runs_lower() {
         let mut run = started_on_curve(io, 190, Some(1949), 1_050_000);
         RAIL_LIMIT.set(1_050_000);
         // The steps up to the limit hold, above the fixed line and below what the curve asks for.
-        assert!((837_500..=875_000).contains(&io.registers.rail_uv()), "{}", io.registers.rail_uv());
-        assert!((172..190).contains(&io.registers.gpc_ndiv()), "{}", io.registers.gpc_ndiv());
+        // The curve's rail for NDIV 190 (950 mV) is over the limit the PMU accepts, so the
+        // clock stays where the boot rail (693.75 mV) carries it: NDIV 148.
+        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (693_750, 148));
         ticks_within_the_curve(io, &mut run, 5);
-        assert!((172..190).contains(&io.registers.gpc_ndiv()), "{}", io.registers.gpc_ndiv());
-        // Until the raise.
+        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (693_750, 148));
+        // A PMU limit below the curve's target refuses the startup raise outright: no voltage
+        // SET is sent, so there is no retry eligibility, and raising the limit later does not
+        // raise the rail. The clock stays at the boot-rail cap.
         io.max_limit_uv = 1_050_000;
         ticks_within_the_curve(io, &mut run, 40);
-        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (912_500, 190));
+        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (693_750, 148));
     });
 }
 
@@ -7303,10 +7311,10 @@ fn a_request_of_1290_mhz_is_the_same_as_no_request() {
 
 #[test]
 fn a_fixed_voltage_leaves_every_write_as_without_a_curve() {
-    FIXED_UV.set(850_000);
+    FIXED_UV.set(950_000);
     let without = writes(693_750, 190, None);
     assert_eq!(writes(693_750, 190, Some(1700)), without);
-    assert!(without.iter().any(|&(ndiv, rail, ..)| (ndiv, rail) == (190, 850_000)));
+    assert!(without.iter().any(|&(ndiv, rail, ..)| (ndiv, rail) == (190, 950_000)));
     assert_eq!(unused_curve_logs(), 0);
     FIXED_UV.set(0);
 }

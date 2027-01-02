@@ -17961,11 +17961,31 @@ mod tests {
         let engine = unsafe { (*rmapi_node::test_engine_pool()).test_engine() };
         engine.active = true;
         engine.gpu_id = GPU;
+        // Legacy Pascal/Maxwell PCIe pairs have no GV100 HSHUB route to revalidate.
+        engine.arch_mode =
+            crate::rmapi_engine::EngineArchMode::Maxwell(nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200);
         engine.p2p_peers[usize::from(PEER_ID)] = crate::rmapi_engine::P2pPeerSlot {
             remote_gpu_id: PEER_GPU,
             remote_peer_id: 0,
             refcount: 1,
             is_nvlink: false,
+            mailbox_valid: true,
+            generation: 0,
+        };
+        // The reciprocal endpoint: `peer_id_for` names a pair only while both slots point at
+        // each other and both routes confirm.
+        let peer_engine = unsafe { (*rmapi_node::test_engine_pool()).test_engine_at(1) };
+        peer_engine.active = true;
+        peer_engine.gpu_id = PEER_GPU;
+        peer_engine.arch_mode =
+            crate::rmapi_engine::EngineArchMode::Maxwell(nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200);
+        peer_engine.p2p_peers[0] = crate::rmapi_engine::P2pPeerSlot {
+            remote_gpu_id: GPU,
+            remote_peer_id: PEER_ID,
+            refcount: 1,
+            is_nvlink: false,
+            mailbox_valid: true,
+            generation: 0,
         };
         let peer_mem = RmUserObject {
             control_fd: -1,
@@ -18018,7 +18038,13 @@ mod tests {
             }
         }
         // SAFETY: as above.
-        unsafe { (*rmapi_node::test_engine_pool()).clear_test_engine() };
+        unsafe {
+            (*rmapi_node::test_engine_pool()).clear_test_engine();
+            let peer_engine = (*rmapi_node::test_engine_pool()).test_engine_at(1);
+            peer_engine.active = false;
+            peer_engine.gpu_id = 0;
+            peer_engine.p2p_peers[0] = crate::rmapi_engine::P2pPeerSlot::empty();
+        }
 
         // 4. The store of the 2 MiB leaf fails after it landed in a video-memory PDE0: the failed map leaves none.
         let _vid = fake_vid_mem::install(0, 1, 32);

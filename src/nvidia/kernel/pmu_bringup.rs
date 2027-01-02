@@ -3785,9 +3785,11 @@ fn run_runtime_engines(
                                         cur_activity_epoch != tick_aux.last_activity_epoch;
                                     tick_aux.last_activity_epoch = cur_activity_epoch;
                                     if is_1hz_tick {
+                                    let cur_hbm_activity_epoch =
+                                        crate::rmapi_node::hbm_activity_epoch(this_gpu_id);
                                     let hbm_activity_seen =
-                                        cur_activity_epoch != tick_aux.last_hbm_activity_epoch;
-                                    tick_aux.last_hbm_activity_epoch = cur_activity_epoch;
+                                        cur_hbm_activity_epoch != tick_aux.last_hbm_activity_epoch;
+                                    tick_aux.last_hbm_activity_epoch = cur_hbm_activity_epoch;
                                     report_hbm_ecc_backoff(
                                         regs,
                                         hbm_ecc,
@@ -4012,9 +4014,9 @@ fn run_runtime_engines(
                                                         {
                                                             return false;
                                                         }
-                                                        crate::rmapi_node::gpu_activity_epoch(
+                                                        crate::rmapi_node::hbm_activity_epoch(
                                                             this_gpu_id,
-                                                        ) == cur_activity_epoch
+                                                        ) == cur_hbm_activity_epoch
                                                             && nv_rs_core::gpu::hbm_clock::is_gv100_pre_write_quiescent(io)
                                                     },
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
@@ -5670,7 +5672,7 @@ fn runtime_init_tick_aux(
         live_mclk_khz,
         seen_instability_epoch: crate::rmapi_node::hbm_instability_epoch(init_gpu_id),
         last_activity_epoch: crate::rmapi_node::gpu_activity_epoch(init_gpu_id),
-        last_hbm_activity_epoch: crate::rmapi_node::gpu_activity_epoch(init_gpu_id),
+        last_hbm_activity_epoch: crate::rmapi_node::hbm_activity_epoch(init_gpu_id),
         last_clock_lock_epoch: crate::rmapi_node::gpu_locked_gpc_clocks(init_gpu_id).1,
         last_hw_util: None,
         hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep::new(),
@@ -5942,6 +5944,22 @@ fn runtime_prepare_ce_and_video(
         io.parts.notes.note(0x5649_0001, vrep.ready_mask);
     }
     true
+}
+
+/// A BAR0 word read is usable only when it is neither the all-ones nor the
+/// PRI-error (`0xbadx_xxxx`) sentinel a failed PCIe read can return.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn hshub_word_readable(value: u32) -> bool {
+    value != u32::MAX && (value >> 20) != 0xbad
+}
+
+/// Next `0x100ec0` value with the NVLink peer mask in bits `23:16`, or `None`
+/// when the current read is a sentinel (the optional peer-mask write is skipped).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn hshub_peer_mask_value(ec0: u32, nvlink_peer_mask: u32) -> Option<u32> {
+    hshub_word_readable(ec0).then_some((ec0 & 0xff00_ffff) | (nvlink_peer_mask << 16))
 }
 
 /// Runs a script of the PMU's sequencer (`RM_PMU_UNIT_SEQ`) and waits for its end, which stock does
@@ -6252,6 +6270,17 @@ fn runtime_hshub_update(
 ) -> bool {
     use nv_rs_core::gpu::{legacy_hal::readable_u32, nvlink_gv100 as nvl};
 
+    // Reject failed or sentinel LTCS/LTCS2 reads before writing any HSHUB/FBHUB state;
+    // a failed read must not become a sequencer operand (opcodes 0x41/0x42).
+    let Ok(cur_ltcs) = regs.read32(nvl::FBHUB_NUM_ACTIVE_LTCS) else {
+        return false;
+    };
+    let Ok(cur_ltcs2) = regs.read32(nvl::FBHUB_NUM_ACTIVE_LTCS2) else {
+        return false;
+    };
+    if !readable_u32(cur_ltcs) || !readable_u32(cur_ltcs2) {
+        return false;
+    }
     // 0) Program `NV_PFB_FBHUB_PCIE_FLUSH_SYSMEM_ADDR (0x100c10)`
     // (`_nv041625rm`), HSHUB/FBHUB CG prod (`0x1facb0`, `0x100c98`),
     // and sync HSHUB MMU from FBHUB MMU (`_nv045984rm`).
@@ -6270,15 +6299,7 @@ fn runtime_hshub_update(
     let _ = regs.write32(0x0010_0c98, 0x0000_4242);
     let _ = regs.write32(0x0010_0c9c, 0x0000_0000);
 
-    let Ok(cur_ltcs) = regs.read32(nvl::FBHUB_NUM_ACTIVE_LTCS) else {
-        return false;
-    };
-    let Ok(cur_ltcs2) = regs.read32(nvl::FBHUB_NUM_ACTIVE_LTCS2) else {
-        return false;
-    };
-    if !readable_u32(cur_ltcs) || !readable_u32(cur_ltcs2) {
-        return false;
-    }
+    let nvlink_peer_mask = (!c0 >> 16) & 0xff;
     let new_ltcs = (cur_ltcs & !nvl::USE_NVLINK_PEER_MASK) | nvl::use_nvlink_peer_bits(c0);
 
     let mut tmp_io = PmuIo {
@@ -6301,6 +6322,18 @@ fn runtime_hshub_update(
     let transport = field!(tmp_io, transport);
     let hshub_ok = matches!(transport.execute(&mut tmp_io, &mut rpc), Ok(NvStatus::OK));
 
+    // 2) `_nv058089rm` step 5 (`_nv045546rm` + `_nv045547rm` + `_nv045423rm`):
+    // Update `0x100ec0` bits `23:16` and Level-2 `FBHUB/HSHUB_NUM_ACTIVE_LTCS`
+    // (`0x100800`/`0x1fbc20`) via PMU Sequencer RPC (`RM_PMU_UNIT_SEQ`,
+    // opcodes `0x41`/`0x42`/`0x16`, super-surface `0x206f60`).
+    // The peer-mask word is best-effort: some boards return the all-ones or a
+    // PRI-error sentinel (e.g. `0xbadf5040`) there, so skip the write instead of
+    // turning a failed read into a peer mask. The routing words below stay mandatory.
+    if let Ok(ec0) = tmp_io.registers.read32(0x0010_0ec0) {
+        if let Some(next) = hshub_peer_mask_value(ec0, nvlink_peer_mask) {
+            let _ = tmp_io.registers.write32(0x0010_0ec0, next);
+        }
+    }
     // `_nv044684rm` -> `_nv047531rm`: update FBHUB/HSHUB via the PMU sequencer.
     let words: [u32; 6] = [
         0x0002_0041, // LTCS (opcode 0x41, size=2 dwords)
@@ -6317,6 +6350,23 @@ fn runtime_hshub_update(
 
     *field!(tmp_io, budget) = saved_budget;
     seq_ok
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod hshub_peer_mask_tests {
+    use super::{hshub_peer_mask_value, hshub_word_readable};
+
+    #[test]
+    fn hshub_peer_mask_write_skips_sentinels() {
+        // g005 boards read 0xbadf5040 at 0x100ec0; all-ones is the other sentinel.
+        for sentinel in [0xffff_ffffu32, 0xbadf_5040, 0xbad0_0000] {
+            assert!(!hshub_word_readable(sentinel));
+            assert_eq!(hshub_peer_mask_value(sentinel, 0x5a), None);
+        }
+        // A valid word keeps its unrelated bits and takes the peer mask in bits 23:16.
+        assert!(hshub_word_readable(0x1234_0000));
+        assert_eq!(hshub_peer_mask_value(0x1234_5678, 0x5a), Some(0x125a_5678));
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

@@ -3027,13 +3027,14 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         let bar0_b = gpus.bar0_phys(remote_gpu)?;
         let bar1_b = gpus.bar1_phys(remote_gpu)?;
         engines
-            .setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, remote_gpu, bar0_b, bar1_b)
-            .map(|(peer_a, _)| peer_a)
+            .ensure_p2p_mailbox(local_gpu, bar0_a, bar1_a, remote_gpu, bar0_b, bar1_b)
+            .map(|(peer_a, _, _)| peer_a)
     }
 }
 
 /// Returns `(peer_a_to_b, peer_b_to_a)` if the hardware PCIe P2P Mailbox is already
-/// programmed between `gpu_a` and `gpu_b` (without allocating a new link).
+/// programmed between `gpu_a` and `gpu_b` (without allocating a new link). Caller must
+/// hold the RMAPI node mutex.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn p2p_peer_ids(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
     unsafe {
@@ -3041,9 +3042,7 @@ pub(crate) unsafe fn p2p_peer_ids(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
             return None;
         }
         let engines = &*ptr::addr_of!(LIVE_ENGINES);
-        let pa = engines.peer_id_for(gpu_a, gpu_b)?;
-        let pb = engines.peer_id_for(gpu_b, gpu_a)?;
-        Some((pa, pb))
+        engines.pair_peer_ids(gpu_a, gpu_b)
     }
 }
 
@@ -3070,10 +3069,43 @@ pub(crate) unsafe fn nvlink_link_count(_gpu_a: u32, _gpu_b: u32) -> u32 {
     0
 }
 
-/// Programs (or increments refcount on) the bidirectional GV100 hardware PCIe P2P Mailbox
-/// between `gpu_a` and `gpu_b`, returning `(peer_a_to_b, peer_b_to_a)`.
+/// Captures the P2P capability snapshot for `gpu_a`/`gpu_b` under the RMAPI node mutex:
+/// `(min_active_nvlink_links, pcie_p2p_allowed, peer_ids)`. Caller may hold
+/// `nv_rs_rm_api_lock` (lock order is rm_api_lock -> node mutex). Blocks for the node
+/// mutex rather than returning `BUSY_RETRY`: stock UVM's `get_parent_p2p_caps()` callers
+/// (peer enable and `add_gpu` NVLink discovery) treat any non-OK status as a setup
+/// failure, not a retryable condition.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
+pub(crate) unsafe fn p2p_caps_snapshot(
+    gpu_a: u32,
+    gpu_b: u32,
+) -> (u32, bool, Option<(u8, u8)>) {
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        let nvl_ab = nvlink_link_count(gpu_a, gpu_b);
+        let nvl_ba = nvlink_link_count(gpu_b, gpu_a);
+        let nvl = if nvl_ab > 0 && nvl_ba > 0 {
+            nvl_ab.min(nvl_ba)
+        } else {
+            0
+        };
+        let ok = pcie_p2p_allowed(gpu_a, gpu_b);
+        (nvl, ok, p2p_peer_ids(gpu_a, gpu_b))
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn p2p_caps_snapshot(
+    _gpu_a: u32,
+    _gpu_b: u32,
+) -> (u32, bool, Option<(u8, u8)>) {
+    (0, false, None)
+}
+
+/// Programs (or increments refcount on) the bidirectional GV100 hardware PCIe P2P Mailbox
+/// between `gpu_a` and `gpu_b`, returning `(peer_a_to_b, peer_b_to_a, generation)`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8, u64)> {
     unsafe {
         if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
             return None;
@@ -3097,25 +3129,26 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn setup_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32) -> Option<(u8, u8)> {
+pub(crate) unsafe fn setup_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32) -> Option<(u8, u8, u64)> {
     None
 }
 
 /// Decrements refcount and tears down the GV100 hardware PCIe P2P Mailbox between
 /// `gpu_a` and `gpu_b` when the last P2P object referencing the pair is destroyed.
+/// `generation` must match the pair instance that supplied the reference.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) {
+pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32, generation: u64) {
     unsafe {
-        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b || generation == 0 {
             return;
         }
         let _node_guard = RmapiNodeLockGuard::acquire();
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox(gpu_a, gpu_b);
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox(gpu_a, gpu_b, generation);
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn teardown_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32) {}
+pub(crate) unsafe fn teardown_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32, _generation: u64) {}
 
 /// Cross-node lookup of a GPU by its 16-byte UUID, returning `(minor, gpu_id)`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -16190,6 +16223,10 @@ struct PowerLimitSlot {
     /// Accepted operator request before envelope clamping; 0 means no override (reset).
     request_mw: AtomicU32,
     activity_epoch: AtomicU32,
+    /// Channel/TSG schedule or kick control only: GPU work that can start VRAM traffic.
+    /// Unlike `activity_epoch`, RM object allocation (`escape 0x2b`) from routine NVML
+    /// polling does not advance it, so an idle GPU is still recognised as idle (#2062).
+    hbm_activity_epoch: AtomicU32,
     idle_poll_demand: AtomicBool,
     vbios_min_mw: AtomicU32,
     vbios_default_mw: AtomicU32,
@@ -16205,6 +16242,7 @@ impl PowerLimitSlot {
             limit_mw: AtomicU32::new(0),
             request_mw: AtomicU32::new(0),
             activity_epoch: AtomicU32::new(0),
+            hbm_activity_epoch: AtomicU32::new(0),
             idle_poll_demand: AtomicBool::new(false),
             vbios_min_mw: AtomicU32::new(0),
             vbios_default_mw: AtomicU32::new(0),
@@ -16419,6 +16457,7 @@ pub extern "C" fn nv_rs_rmapi_gpu_release_power_slot(gpu_id: u32) {
         slot.limit_mw.store(0, Ordering::Relaxed);
         slot.request_mw.store(0, Ordering::Relaxed);
         slot.activity_epoch.store(0, Ordering::Relaxed);
+        slot.hbm_activity_epoch.store(0, Ordering::Relaxed);
         slot.idle_poll_demand.store(false, Ordering::Relaxed);
         slot.locked_gpc_packed.store(0, Ordering::Relaxed);
         slot.locked_gpc_epoch.store(0, Ordering::Relaxed);
@@ -16482,6 +16521,23 @@ pub(crate) fn signal_gpu_activity(gpu_id: u32) {
 pub(crate) fn gpu_activity_epoch(gpu_id: u32) -> u32 {
     power_limit_slot(gpu_id, false)
         .map(|slot| slot.activity_epoch.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// Records GPU work submission (channel/TSG schedule or kick control) for the HBM2
+/// quiescence gate. Control-plane RM allocations from NVML polling deliberately do not
+/// count, so an otherwise idle GPU can still take a live HBM2 PLL step (#2062).
+#[inline]
+pub(crate) fn signal_hbm_activity(gpu_id: u32) {
+    if let Some(slot) = power_limit_slot(gpu_id, true) {
+        slot.hbm_activity_epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn hbm_activity_epoch(gpu_id: u32) -> u32 {
+    power_limit_slot(gpu_id, false)
+        .map(|slot| slot.hbm_activity_epoch.load(Ordering::Acquire))
         .unwrap_or(0)
 }
 
@@ -23895,6 +23951,7 @@ unsafe fn execute(
                         {
                             // Channel/TSG schedule or kick control: wake idle P-state governor (#169).
                             signal_gpu_activity(gid);
+                            signal_hbm_activity(gid);
                         }
                     }
                 }
@@ -25995,9 +26052,10 @@ fn resolve_dmabuf_bar1_ranges_with(
 /// to the memory. On non-ReBAR GSP-RM GPUs with hybrid dynamic BAR1, the returned ranges are VRAM
 /// offsets and `reserved`/`bar1_deferred` are not [`BAR1_PLACED`]: BAR1 placement waits until the
 /// first importer map (as stock when `kbusIsStaticBar1Enabled` is false) or CPU mmap (stock
-/// divergence SD-34). `ranges`
-/// has room for `max_ranges`; when more are needed, nothing is pinned, `num_ranges` says how
-/// many and the status is `NV_ERR_BUFFER_TOO_SMALL`.
+/// divergence SD-34). Pre-GSP Volta GPUs resolve against their native runtime BAR1 identity
+/// window (`bar1_identity_base` + `bar1_identity_bytes`, or dynamic BAR1 on small-BAR1 boards).
+/// `ranges` has room for `max_ranges`; when more are needed, nothing is pinned, `num_ranges`
+/// says how many and the status is `NV_ERR_BUFFER_TOO_SMALL`.
 ///
 /// [`Table::pin_export`]: nv_rs_core::rmapi::memory::Table::pin_export
 ///

@@ -2253,7 +2253,21 @@ void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc)
     spin_unlock(&owner->runtime_gr_reset_spin);
 }
 
-int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6)
+u32 nv_rs_runtime_hshub_seq(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    u32 seq;
+
+    if (!owner)
+        return 0;
+    spin_lock(&owner->runtime_gr_reset_spin);
+    seq = (u32)owner->runtime_hshub_done_seq;
+    spin_unlock(&owner->runtime_gr_reset_spin);
+    return seq;
+}
+
+int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6,
+                                       u32 expected_seq)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     u64 prev_done, seq;
@@ -2267,6 +2281,15 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
         spin_unlock(&owner->runtime_gr_reset_spin);
         mutex_unlock(&owner->runtime_hshub_lock);
         return -ENODEV;
+    }
+    /* Admit only a payload built from the current completed state: a completed update or an
+     * outstanding (pending/claimed) one supersedes the snapshot the caller read. */
+    if ((u32)owner->runtime_hshub_done_seq != expected_seq ||
+        owner->runtime_hshub_pending_seq != owner->runtime_hshub_done_seq ||
+        owner->runtime_hshub_claimed_seq) {
+        spin_unlock(&owner->runtime_gr_reset_spin);
+        mutex_unlock(&owner->runtime_hshub_lock);
+        return -EAGAIN;
     }
     prev_done = owner->runtime_hshub_done_seq;
     seq = owner->runtime_hshub_pending_seq + 1;
