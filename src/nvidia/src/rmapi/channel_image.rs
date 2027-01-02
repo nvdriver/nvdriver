@@ -326,6 +326,14 @@ pub fn ramfc_pre_volta_slots(
     Ok((slots, len))
 }
 
+/// GP107 shares Pascal's CONFIG and omits the VEID and fault method-buffer words.
+pub fn gp107_ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {
+    if parameters.veid != 0 || parameters.method_buffer.is_some() {
+        return status::INVALID_ARGUMENT;
+    }
+    ramfc_words_pre_volta(parameters, PreVoltaRamfc::Pascal, sink)
+}
+
 /// Emits [`ramfc_pre_volta_slots`] through `sink` for a pre-Volta (`0xb06f`/`0xc06f`) channel.
 pub fn ramfc_words_pre_volta(
     parameters: &RamfcParameters,

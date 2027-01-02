@@ -119,6 +119,7 @@ pub(super) struct RecordingEngine {
     allow_vram_dma_map: bool,
     can_recover_retained_gr: bool,
     reserved_group_range: Option<(u32, u32)>,
+    gp107_ramfc: bool,
     pre_volta_ramfc: Option<crate::rmapi::channel_image::PreVoltaRamfc>,
     instances: u64,
     /// Method buffers the core handed back for reuse.
@@ -199,6 +200,7 @@ impl Default for RecordingEngine {
             allow_vram_dma_map: false,
             can_recover_retained_gr: false,
             reserved_group_range: None,
+            gp107_ramfc: false,
             pre_volta_ramfc: None,
             instances: 0,
             bar0: BTreeMap::new(),
@@ -257,6 +259,9 @@ impl Engine for RecordingEngine {
     fn group_id_reserved(&self, _: u32, group: u32) -> bool {
         self.reserved_group_range
             .is_some_and(|(base, end)| (base..end).contains(&group))
+    }
+    fn uses_gp107_ramfc(&self, _: u32) -> bool {
+        self.gp107_ramfc
     }
     fn pre_volta_ramfc(&self, _: u32) -> Option<crate::rmapi::channel_image::PreVoltaRamfc> {
         self.pre_volta_ramfc
@@ -6442,6 +6447,14 @@ fn ramfc_write_list_reproduces_the_encoder() {
             engine_mode_84c: mode,
             method_buffer: buffer,
         };
+        if veid != 0 && buffer.is_none() {
+            assert_eq!(
+                crate::rmapi::channel_image::gp107_ramfc(&parameters, &mut |_| {
+                    panic!("GP107 emitted RAMFC words for a nonzero VEID")
+                }),
+                status::INVALID_ARGUMENT
+            );
+        }
         let mut expected = [0u8; image::RAMFC_IMAGE_BYTES];
         fifo::initialize_ramfc(&mut expected, parameters, &mut NoServices).unwrap();
         let mut built = [0u8; image::RAMFC_IMAGE_BYTES];
@@ -6876,6 +6889,96 @@ fn gm107_video_classes_are_reported_but_allocation_is_unsupported() {
 fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
     let gp100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
     group_refuses_one_channel_more_than(63, gp100, channel::CLASS_CHANNEL_PASCAL);
+}
+
+#[test]
+fn gp107_client_ramfc_matches_nvidia() {
+    for admin in [false, true] {
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        world.who.admin = admin;
+        world.engine.gp107_ramfc = true;
+        world.engine.max_subcontexts = 2;
+        world.engine.pascal_pool = Some(0xfee0_0000);
+        world.populate(world.client);
+        for legacy in [false, true] {
+            let group = if legacy { COPY_TSG } else { TSG };
+            let space = if legacy { SPACE } else { 0 };
+            assert_eq!(
+                world.alloc(DEVICE, group, channel::CLASS_GROUP, &group_params(0, space, 1)).0,
+                0
+            );
+            if !legacy {
+                for (handle, flags) in [(SHARE, channel::SHARE_SYNC), (SHARE + 1, channel::SHARE_ASYNC)] {
+                    let (result, output) = world.alloc(
+                        group,
+                        handle,
+                        channel::CLASS_SHARE,
+                        &share_params(SPACE, flags, 0),
+                    );
+                    assert_eq!(result, 0);
+                    assert_eq!(word(&output, 8), flags);
+                }
+            }
+            let handle = if legacy { CH1 } else { CH1 + 1 };
+            let share = if legacy { 0 } else { SHARE + 1 };
+            let mut params = ChannelParams::workload(0, NOTIFIER, share);
+            params.flags = 0x1000_0010; // ASYNC on runqueue 1
+            params.userd = 0;
+            params.userd_offset = 0;
+            assert_eq!(
+                world.alloc(group, handle, channel::CLASS_CHANNEL_PASCAL, &params.bytes()).0,
+                0
+            );
+            let channel = world.node.classes.channels.channel(world.client, handle).unwrap();
+            assert_eq!(channel.veid, 1);
+            assert_eq!(world.engine.word(channel.instance.address, 0x218), None);
+        }
+        let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        params.gpfifo = 0x2_0020_0000;
+        params.userd = 0;
+        params.userd_offset = 0;
+        assert_eq!(
+            world
+                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .0,
+            0
+        );
+        let channel = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap();
+        assert_eq!(channel.veid, 0);
+        let instance = channel.instance.address;
+        let observed = [
+            (0x10, 0xface),
+            (0x30, 0x7fff_f902),
+            (0x48, 0x0020_0000),
+            (0x4c, 0x000a_0002),
+            (0x84, 0x2040_0000),
+            (0x94, 0x3000_0001),
+            (0x9c, 0x100),
+            (0xac, 0),
+            (0xe4, if admin { 0x20 } else { 0 }),
+            (0xe8, channel.id),
+            (0xf4, if admin { 0x100 } else { 0 }),
+            (0xf8, 0x1000_3080),
+        ];
+        for (offset, expected) in observed {
+            assert_eq!(
+                world.engine.word(instance, offset).unwrap_or(0),
+                expected,
+                "RAMFC word {offset:#x}, admin={admin}"
+            );
+        }
+        assert_eq!(world.engine.word(instance, 0x218), None);
+        assert_eq!(world.engine.word(instance, 0x220), None);
+        assert_eq!(world.engine.word(instance, 0x224), None);
+    }
 }
 
 #[test]

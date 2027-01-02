@@ -432,6 +432,11 @@ pub trait Engine {
         None
     }
 
+    /// Select the GP107 RAMFC layout on this GPU.
+    fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// Whether the signed Pascal runtime owns the channel's RAMFC and compute-preemption
     /// path on `gpu`. `false` keeps the legacy `0x20801210` answer.
     fn uses_pascal_runtime_ramfc(&self, _gpu: u32) -> bool {
@@ -4471,9 +4476,10 @@ impl<A: RmAlloc> Table<A> {
             )))
         };
         let pre_volta = engine.pre_volta_ramfc(gpu);
+        let gp107 = engine.uses_gp107_ramfc(gpu);
         let mut result =
             image::directory_words(base, limit, &mut |op| apply(engine, gpu, instance, op));
-        if result == status::OK && mmu_v1_chip.is_none() && pre_volta.is_none() {
+        if result == status::OK && mmu_v1_chip.is_none() && pre_volta.is_none() && !gp107 {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }
@@ -4487,7 +4493,8 @@ impl<A: RmAlloc> Table<A> {
             gpfifo_va: physical.gpfifo,
             gpfifo_entries: physical.entries,
             channel_id: physical.id as u16,
-            veid: physical.veid as u8,
+            // GP107 keeps the share ID in software but has no RAMFC VEID field.
+            veid: if gp107 { 0 } else { physical.veid as u8 },
             device_mask: 0,
             default_device: policy.subdevice,
             acquire_timeout_ms: 0,
@@ -4495,7 +4502,7 @@ impl<A: RmAlloc> Table<A> {
             privileged: physical.privileged,
             flag_3f9: policy.flag_3f9 || physical.privileged,
             engine_mode_84c: policy.engine_mode_84c,
-            method_buffer: Some(group.method_buffers[usize::from(physical.runqueue)]),
+            method_buffer: (!gp107).then_some(group.method_buffers[usize::from(physical.runqueue)]),
         };
         let result = engine.instance_begin(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -4503,7 +4510,9 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = if let Some(layout) = pre_volta {
+            result = if gp107 {
+                image::gp107_ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            } else if let Some(layout) = pre_volta {
                 image::ramfc_words_pre_volta(&parameters, layout, &mut |op| {
                     apply(engine, gpu, instance, op)
                 })
