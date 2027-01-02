@@ -145,6 +145,10 @@ pub struct Gk104IrqServicer {
     /// Set when `take_pending_outcome()` delivers an in-flight display channel error so a
     /// retry finishes acknowledging `PDISP_RM_INTR_ERR` without delivering it again.
     disp_err_delivered: bool,
+    /// Set once `PDISP_RM_INTR_ERR` is cleared and cleared only after
+    /// `PDISP_CHANNEL_ERROR_CLEAR` (`0x9000_0000`) succeeds, so a failed reset write
+    /// retries even when `PDISP_RM_INTR_ERR` is already `0`.
+    pending_disp_err_clear: bool,
     /// Acknowledged work retained across an error return so callers can still observe
     /// supervisor stops and FECS error details cleared in hardware before a later failure.
     pending_outcome: Gk104IrqOutcome,
@@ -161,6 +165,7 @@ impl Gk104IrqServicer {
             fecs_record_delivered: false,
             disp_err_in_flight: false,
             disp_err_delivered: false,
+            pending_disp_err_clear: false,
             pending_outcome: Gk104IrqOutcome {
                 pfifo_serviced: 0,
                 pgraph_serviced: 0,
@@ -354,13 +359,19 @@ impl Gk104IrqServicer {
                         io.write32(PDISP_RM_INTR_ERR, PDISP_CHANNEL_ERROR_CORE)?;
                         self.disp_err_in_flight = false;
                         self.disp_err_delivered = false;
+                        self.pending_disp_err_clear = true;
                         io.write32(PDISP_CHANNEL_ERROR_METHOD, PDISP_CHANNEL_ERROR_CLEAR)?;
+                        self.pending_disp_err_clear = false;
                     }
                 }
                 let other = disp_err & !PDISP_CHANNEL_ERROR_CORE;
                 if other != 0 {
                     io.write32(PDISP_RM_INTR_ERR, other)?;
                 }
+            }
+            if self.pending_disp_err_clear && (disp_err & PDISP_CHANNEL_ERROR_CORE) == 0 {
+                io.write32(PDISP_CHANNEL_ERROR_METHOD, PDISP_CHANNEL_ERROR_CLEAR)?;
+                self.pending_disp_err_clear = false;
             }
             if !pdisp_already_acked && (dispatch & disp_irq_regs::DISPATCH_SV_BIT) != 0 {
                 let stop = gk104_disp_super::ack_supervisor_irq(io)?;
@@ -1333,5 +1344,49 @@ mod tests {
         let second = svc2.thread_service(&mut gpu2).unwrap();
         assert_eq!(second.display_channel_error, Some([4, 5, 6]));
         assert_eq!(gpu2.regs.get(&PDISP_RM_INTR_ERR).copied(), Some(0));
+
+        // Case 3: failed PDISP_CHANNEL_ERROR_CLEAR write retries even when PDISP_RM_INTR_ERR == 0.
+        struct FailDispClearOnce {
+            inner: MockGk104,
+            fail: bool,
+        }
+        impl RegisterIo for FailDispClearOnce {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if self.fail
+                    && offset == PDISP_CHANNEL_ERROR_METHOD
+                    && value == PDISP_CHANNEL_ERROR_CLEAR
+                {
+                    self.fail = false;
+                    return Err(NvStatus(0x40));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut gpu3 = FailDispClearOnce {
+            inner: MockGk104::new(),
+            fail: true,
+        };
+        gpu3.inner.regs.insert(PMC_INTR_EN_0, 1);
+        gpu3.inner
+            .regs
+            .insert(PDISP_RM_INTR_ERR, PDISP_CHANNEL_ERROR_CORE);
+        gpu3.inner.regs.insert(PDISP_CHANNEL_ERROR_METHOD, 11);
+        let mut svc3 = Gk104IrqServicer::new(NV_PMC_INTR_PDISP_BIT);
+        assert_eq!(svc3.thread_service(&mut gpu3), Err(NvStatus(0x40)));
+        assert_eq!(gpu3.inner.regs.get(&PDISP_RM_INTR_ERR).copied(), Some(0));
+        assert_eq!(
+            gpu3.inner.regs.get(&PDISP_CHANNEL_ERROR_METHOD).copied(),
+            Some(11)
+        );
+        let _ = svc3.take_pending_outcome();
+        let retried = svc3.thread_service(&mut gpu3).unwrap();
+        assert_eq!(retried.display_channel_error, None);
+        assert_eq!(
+            gpu3.inner.regs.get(&PDISP_CHANNEL_ERROR_METHOD).copied(),
+            Some(PDISP_CHANNEL_ERROR_CLEAR)
+        );
     }
 }
