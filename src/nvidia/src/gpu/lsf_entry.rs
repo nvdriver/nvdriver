@@ -628,9 +628,18 @@ mod tests {
     fn segment_totals_reject_overflow() {
         // Count 1: ucode at word 6, data at word 8, trailing word at word 10.
         let parse = |words: [u32; 11]| Segments::parse(&table(&words));
-        assert_eq!(parse([0, u32::MAX, 0, 0, 1, 0, 1, 0, 0, 0, 0]), Err(Error::Overflow));
-        assert_eq!(parse([0, 0, 0, 0, 1, 0, 1, 0, 0, 0, u32::MAX]), Err(Error::Overflow));
-        assert_eq!(parse([0, 0, 0, u32::MAX, 1, 0, 0, 0, 1, 0, 0]), Err(Error::Overflow));
+        assert_eq!(
+            parse([0, u32::MAX, 0, 0, 1, 0, 1, 0, 0, 0, 0]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            parse([0, 0, 0, 0, 1, 0, 1, 0, 0, 0, u32::MAX]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            parse([0, 0, 0, u32::MAX, 1, 0, 0, 0, 1, 0, 0]),
+            Err(Error::Overflow)
+        );
         assert_eq!(
             parse([0, u32::MAX - 1, 0, u32::MAX, 1, 0, 1, 0, 0, 0, 0]),
             Ok(Segments {

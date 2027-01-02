@@ -7807,12 +7807,12 @@ Existing entries keep their original numbers.
 ## WPR segment table preflight
 ### SD-3844: GP107/GP102 NVDEC WPR composition rejects 32-bit segment-sum wrap-around and out-of-image offsets
 - **Stock:** 580.178.04 `_nv043182rm` accumulates NVDEC segment table (`Falcon +0x3d8`) ucode and data sizes using wrapping
-  32-bit addition (`lsf_entry::Segments::parse`) without rejecting wrapping sums or out-of-image segment offsets at the
+  32-bit addition without rejecting wrapping sums or out-of-image segment offsets at the
   segment-table parser boundary.
 - **nvdriver:** `gp107_wpr::compose_pmu_clients` validates NVDEC segment tables through `lsf_entry::Segments::parse_checked`
   during preflight, rejecting any 32-bit sum overflow or `(offset, size)` range extending past the supplied image length
   (including zero-sized ranges whose offset exceeds the image, nonzero `bootloader_code_offset`, overlapping non-empty segments, application counts above `MAX_CHECKED_APPLICATIONS` (32) to bound overlap checking to O(1), and empty descriptors with zero `bootloader_code_size`) before clearing the output WPR buffer. `Segments::parse`
-  remains unchanged for callers that require stock wrapping parity.
+  refuses only overflowing totals (SD-3763) and has no image-range or overlap checks.
 - **Why:** security hardening — a crafted or corrupted NVDEC segment descriptor whose sums wrap 32-bit arithmetic or point
   `bootloader_data_offset` past `image_bytes` would otherwise pass aggregate bounds checks and emit an invalid LSB header
   or overlapping WPR placement.
