@@ -1,5 +1,7 @@
 import importlib.util
+import io
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -156,6 +158,34 @@ class Nudge(unittest.TestCase):
         self.assertEqual(dn.select([pr(1), pr(2)], NOW, 21, 0), [])
         self.assertEqual(f.run(limit=0), 0)
         self.assertEqual((f.posted, f.unlabeled), ([], [2]))
+
+    def summary(self, fake, **kwargs):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(fake.run(**kwargs), 0)
+        return out.getvalue().splitlines()[-1]
+
+    def test_summary_counts_completed_pending_nudges(self):
+        pending = {"id": 123, "user": "github-actions[bot]", "created_at": "2027-01-02T00:00:00Z",
+                   "body": dn.MARKER + "\n" + dn.PENDING}
+        for dry, note in ((False, ""), (True, " (dry run)")):
+            with self.subTest(dry=dry):
+                f = Fake([pr(1, "2027-01-31T00:00:00Z"), pr(2)], {1: [pending]})
+                self.assertEqual(self.summary(f, dry=dry), f"2 nudged{note}, 1 drafts older than 21 days")
+
+    def test_summary_leaves_out_pending_nudge_labeled_by_an_earlier_run(self):
+        pending = {"id": 123, "user": "github-actions[bot]", "created_at": "2027-01-02T00:00:00Z",
+                   "body": dn.MARKER + "\n" + dn.PENDING}
+        f = Fake([pr(1, "2027-01-31T00:00:00Z", labels=[dn.LABEL])], {1: [pending]})
+        self.assertEqual(self.summary(f), "0 nudged, 0 drafts older than 21 days")
+        self.assertEqual((f.labeled, f.finished), ([], [123]))
+
+    def test_summary_counts_every_old_draft(self):
+        f = Fake([pr(1), pr(2, labels=[dn.LABEL]), pr(3, labels=[dn.EXEMPT]),
+                  pr(4, draft=False), pr(5, "2027-01-25T00:00:00Z")])
+        self.assertEqual(self.summary(f, limit=0), "0 nudged, 3 drafts older than 21 days")
+        self.assertEqual(self.summary(f), "1 nudged, 3 drafts older than 21 days")
+        self.assertEqual(f.posted, [1])
 
 
 if __name__ == "__main__":

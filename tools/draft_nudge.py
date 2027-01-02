@@ -148,9 +148,9 @@ def run(repo: str, days: int, limit: int, dry: bool, now: datetime | None = None
             print(f"#{p['number']}: remove {LABEL}")
             if not dry:
                 do_unlabel(repo, p["number"])
+    older = [p for p in prs if p["isDraft"] and now - parse_time(p["updatedAt"]) >= timedelta(days=days)]
     # the marker is only looked up for old drafts without a label (few API calls)
-    old = [p for p in prs if p["isDraft"] and LABEL not in p["labels"] and EXEMPT not in p["labels"]
-           and now - parse_time(p["updatedAt"]) >= timedelta(days=days)]
+    old = [p for p in older if LABEL not in p["labels"] and EXEMPT not in p["labels"]]
     for p in old:
         p["hasMarker"] = any(MARKER in c["body"] for c in fetch_comments(repo, p["number"]))
     todo = select(old, now, days, remaining)
@@ -158,7 +158,9 @@ def run(repo: str, days: int, limit: int, dry: bool, now: datetime | None = None
         print(f"#{p['number']}: nudge (updated {p['updatedAt']})")
         if not dry:
             do_post(repo, p["number"], days)
-    print(f"{len(todo)} nudged{' (dry run)' if dry else ''}, {len(old)} drafts older than {days} days")
+    # a completed pending nudge took one of the limit and counts like a new one
+    nudged = limit - remaining + len(todo)
+    print(f"{nudged} nudged{' (dry run)' if dry else ''}, {len(older)} drafts older than {days} days")
     return 0
 
 
