@@ -229,16 +229,21 @@ impl nv_rs_core::gpu::gk104_disp_memory::WcWindow for KeplerWc {
     }
 }
 type KeplerMemory = nv_rs_core::gpu::gk104_disp_memory::FastMemory<KeplerBar0Io, KeplerWc>;
+/// Shared PRAMIN window recovery state for the single active Kepler lease.
+static mut KEPLER_PRAMIN_WINDOW: nv_rs_core::mmu::pramin::Window =
+    nv_rs_core::mmu::pramin::Window::new();
+static mut KEPLER_PRAMIN_LEASE: *mut core::ffi::c_void = ptr::null_mut();
 /// Display memory for the GPU behind `lease`: through BAR1 where that is mapped
-/// and free, the window otherwise.
+/// and free, the window otherwise. Preserves PRAMIN restore state across calls.
 ///
 /// # Safety
 /// Caller holds a [`DisplayGuard`].
-unsafe fn kepler_memory(
+unsafe fn with_kepler_memory<R>(
     lease: *mut core::ffi::c_void,
     identity_block: Option<u32>,
     use_bar1: bool,
-) -> KeplerMemory {
+    f: impl FnOnce(&mut KeplerMemory) -> R,
+) -> R {
     use nv_rs_core::gpu::gk104_disp_memory::{FastMemory, PraminMemory, WcRegion};
     let (base, len) = nv_rs_core::mmu::vram::KEPLER_DISPLAY_VRAM;
     let wc = (use_bar1 && unsafe { KEPLER_WC_MAPPED }).then_some(WcRegion {
@@ -246,11 +251,26 @@ unsafe fn kepler_memory(
         len,
         writer: KeplerWc { lease },
     });
-    FastMemory::new(
-        PraminMemory::new(KeplerBar0Io { lease }),
+    let saved = unsafe {
+        if *ptr::addr_of!(KEPLER_PRAMIN_LEASE) != lease {
+            *ptr::addr_of_mut!(KEPLER_PRAMIN_LEASE) = lease;
+            *ptr::addr_of_mut!(KEPLER_PRAMIN_WINDOW) = nv_rs_core::mmu::pramin::Window::new();
+        }
+        core::mem::replace(
+            &mut *ptr::addr_of_mut!(KEPLER_PRAMIN_WINDOW),
+            nv_rs_core::mmu::pramin::Window::new(),
+        )
+    };
+    let mut memory = FastMemory::new(
+        PraminMemory::from_window(KeplerBar0Io { lease }, saved),
         wc,
         identity_block,
-    )
+    );
+    let out = f(&mut memory);
+    unsafe {
+        *ptr::addr_of_mut!(KEPLER_PRAMIN_WINDOW) = memory.into_window();
+    }
+    out
 }
 /// Lights `output` of the GPU behind `lease` with a picture from `paint`, and
 /// records the result.
@@ -269,14 +289,17 @@ unsafe fn kepler_enable(
     ) -> Result<(), NvStatus>,
 ) {
     let mut io = KeplerBar0Io { lease };
-    let mut memory = unsafe { kepler_memory(lease, None, true) };
     let edid = unsafe { &mut *ptr::addr_of_mut!(KEPLER_EDID) };
     let target = nv_rs_core::gpu::gk104_disp_run::Target {
         output,
         head: 0,
         vram: nv_rs_core::mmu::vram::KEPLER_DISPLAY_VRAM,
     };
-    match display.enable(rom, &mut io, &mut memory, edid, target, paint) {
+    match unsafe {
+        with_kepler_memory(lease, None, true, |memory| {
+            display.enable(rom, &mut io, memory, edid, target, paint)
+        })
+    } {
         Ok(lit) => {
             report.record_lit(lit);
             let seen = nv_rs_core::gpu::gk104_disp_run::evidence(&mut io, lit);
@@ -296,8 +319,11 @@ unsafe fn kepler_disable(
     rom: &[u8],
 ) -> Result<(), nv_rs_core::gpu::gk104_disp_run::Fault> {
     let mut io = KeplerBar0Io { lease };
-    let mut memory = unsafe { kepler_memory(lease, None, true) };
-    display.disable(rom, &mut io, &mut memory)
+    unsafe {
+        with_kepler_memory(lease, None, true, |memory| {
+            display.disable(rom, &mut io, memory)
+        })
+    }
 }
 /// Shows colour bars on the first connected DisplayPort monitor for `hold_ms`,
 /// then turns the output off. Returns 0 once both halves ran (see `out` for
@@ -575,7 +601,7 @@ pub unsafe extern "C" fn nv_rs_kepler_display_enable(
             |memory, layout| memory.clear(layout),
         );
         out.write(report);
-        if let Some(lit) = display.lit() {
+        if let Some(lit) = display.lit().filter(|_| !display.teardown_pending()) {
             KEPLER_SCAN_HEAD.store(u32::from(lit.head), Ordering::Release);
             KEPLER_BAR1_FAULTED.store(false, Ordering::Relaxed);
             *ptr::addr_of_mut!(KEPLER_BAR1_FAULT) = None;
@@ -637,34 +663,41 @@ pub unsafe extern "C" fn nv_rs_kepler_display_blit(
         // Phase B wires `kepler_bar1_identity_block(gpu_id)` once GK104 compute lands.
         let identity = None;
         let use_bar1 = !KEPLER_BAR1_FAULTED.load(Ordering::Relaxed);
-        let mut memory = kepler_memory(lease, identity, use_bar1);
         let Some(layout) = lit.back_layout() else {
             return -19;
         };
         let seen = &mut *ptr::addr_of_mut!(KEPLER_BAR1_FAULT);
-        if use_bar1 && seen.is_none() {
-            *seen = memory.bar1_fault();
-        }
-        if memory.blit(&layout, source, pitch as usize, rect).is_err() {
-            return -5;
-        }
-        if memory.wc_bytes() == 0 {
-            return 0;
-        }
-        // A write through BAR1 that faults is dropped without a sign: ask the MMU whether
-        // there was a new fault, and if so draw the rectangle again through the window and
-        // stop using BAR1 until the next light-up.
-        match (*seen, memory.bar1_fault()) {
-            (Some(before), Some(now)) if before != now => {
-                *seen = Some(now);
-                KEPLER_BAR1_FAULTED.store(true, Ordering::Relaxed);
-                let mut window = kepler_memory(lease, identity, false);
+        let (rc, retry_window) = with_kepler_memory(lease, identity, use_bar1, |memory| {
+            if use_bar1 && seen.is_none() {
+                *seen = memory.bar1_fault();
+            }
+            if memory.blit(&layout, source, pitch as usize, rect).is_err() {
+                return (-5, false);
+            }
+            if memory.wc_bytes() == 0 {
+                return (0, false);
+            }
+            // A write through BAR1 that faults is dropped without a sign: ask the MMU whether
+            // there was a new fault, and if so draw the rectangle again through the window and
+            // stop using BAR1 until the next light-up.
+            match (*seen, memory.bar1_fault()) {
+                (Some(before), Some(now)) if before != now => {
+                    *seen = Some(now);
+                    KEPLER_BAR1_FAULTED.store(true, Ordering::Relaxed);
+                    (2, true)
+                }
+                _ => (1, false),
+            }
+        });
+        if retry_window {
+            with_kepler_memory(lease, identity, false, |window| {
                 match window.blit(&layout, source, pitch as usize, rect) {
                     Ok(()) => 2,
                     Err(_) => -5,
                 }
-            }
-            _ => 1,
+            })
+        } else {
+            rc
         }
     }
 }
@@ -696,17 +729,18 @@ pub unsafe extern "C" fn nv_rs_kepler_display_flip_probe(
         };
         let display = &mut *ptr::addr_of_mut!(KEPLER_DISPLAY);
         let mut io = KeplerBar0Io { lease };
-        let mut memory = kepler_memory(lease, None, true);
-        let _ = (
-            display,
-            &mut io,
-            &mut memory,
-            target_line,
-            kicks,
-            gap_frames,
-            crc,
-            deadline,
-        );
+        with_kepler_memory(lease, None, true, |memory| {
+            let _ = (
+                display,
+                &mut io,
+                memory,
+                target_line,
+                kicks,
+                gap_frames,
+                crc,
+                deadline,
+            );
+        });
         -95
     }
 }
@@ -849,8 +883,9 @@ pub extern "C" fn nv_rs_kepler_display_frame_end(gpu_id: u32) -> i32 {
             return -19;
         };
         let mut io = KeplerBar0Io { lease };
-        let mut memory = kepler_memory(lease, None, false);
-        match (&mut *ptr::addr_of_mut!(KEPLER_DISPLAY)).end_frame(&mut io, &mut memory) {
+        match with_kepler_memory(lease, None, false, |memory| {
+            (&mut *ptr::addr_of_mut!(KEPLER_DISPLAY)).end_frame(&mut io, memory)
+        }) {
             None => -19,
             Some(Ok(())) => 0,
             Some(Err(_)) => -5,
@@ -874,8 +909,9 @@ pub unsafe extern "C" fn nv_rs_kepler_display_crc(gpu_id: u32, start: u32, out: 
         };
         let display = &mut *ptr::addr_of_mut!(KEPLER_DISPLAY);
         let mut io = KeplerBar0Io { lease };
-        let mut memory = kepler_memory(lease, None, false);
-        let _ = (display, &mut io, &mut memory, start);
+        with_kepler_memory(lease, None, false, |memory| {
+            let _ = (display, &mut io, memory, start);
+        });
         if out.is_null() && start == 0 {
             return -22;
         }
@@ -1056,6 +1092,8 @@ pub unsafe extern "C" fn nv_rs_kepler_fini_display(gpu_id: u32) -> i32 {
         }
         let mut io = KeplerBar0Io { lease };
         let result = nv_rs_core::gpu::gk104_disp::quiesce_evo(&mut io);
+        *ptr::addr_of_mut!(KEPLER_PRAMIN_WINDOW) = nv_rs_core::mmu::pramin::Window::new();
+        *ptr::addr_of_mut!(KEPLER_PRAMIN_LEASE) = ptr::null_mut();
         KEPLER_DISP_LEASE.store(ptr::null_mut(), Ordering::Release);
         KEPLER_DISP_GPU_ID.store(0, Ordering::Release);
         match result {
