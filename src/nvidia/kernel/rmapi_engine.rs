@@ -4095,6 +4095,8 @@ impl LiveEngine {
             if run(self, &mut pgraph_only, outcome, &mut batch) {
                 servicer = pgraph_only;
                 drained = true;
+                // PFIFO was not read, so a pending MMU fault of a GP100 was not seen. The poll looks for it.
+                outcome.mmu_fault_left |= self.pfifo_left_by_irq() & PFIFO_INTR_0_MMU_FAULT != 0;
             } else {
                 servicer.pgraph_fifo_restore_pending = pgraph_only.pgraph_fifo_restore_pending;
                 servicer.quarantined_hub_fault = pgraph_only.quarantined_hub_fault;
@@ -22122,6 +22124,8 @@ mod tests {
         reg_writes: Vec<(u64, u32)>,
         /// Register offsets whose writes fail.
         fail_reg_writes: Vec<u64>,
+        /// Register offsets whose next read fails, once for each entry.
+        fail_reg_reads: Vec<u64>,
         /// CCSR status word and command bit (0x400 enable, 0x800 disable) whose writes fail.
         fail_ccsr_command: Option<(u64, u32)>,
         /// Plain registers that keep what is written to them (a write updates `plain_regs`).
@@ -22229,6 +22233,7 @@ mod tests {
                 busy_until: BTreeMap::new(),
                 reg_writes: Vec::new(),
                 fail_reg_writes: Vec::new(),
+                fail_reg_reads: Vec::new(),
                 fail_ccsr_command: None,
                 latching_regs: Vec::new(),
                 gr_stuck_until_reset: false,
@@ -22366,6 +22371,10 @@ mod tests {
         }
 
         fn pci_read32(&mut self, offset: u64) -> Result<u32, NvStatus> {
+            if let Some(at) = self.fail_reg_reads.iter().position(|&r| r == offset) {
+                self.fail_reg_reads.remove(at);
+                return Err(status::INVALID_STATE);
+            }
             if let Some(v) = self.read_seq.get_mut(&offset).and_then(|q| q.pop_front()) {
                 return Ok(v);
             }
@@ -23291,6 +23300,15 @@ mod tests {
         assert!(gpu.eng.arm_pgraph_irq());
         assert_eq!(POLL_RETRY_REQUESTS.get(), 2);
         assert_eq!((source(&gpu), gpu.enabled()), (0x6fff_ffff, [0x1100, 0x1020]));
+
+        // Also when the arm cannot read PFIFO, and goes on without it.
+        gpu.irq.pfifo(|p| (p.pending, p.stays) = (0, 0));
+        assert_eq!(gpu.eng.service_interrupts_outcome(&mut FatalFaultBatch::new(0)), PfifoPollOutcome::Complete);
+        gpu.irq.pfifo(|p| (p.pending, p.stays) = (MMU_FAULT, MMU_FAULT));
+        gpu.irq.0.with(|m| m.fail_reg_reads.push(0x2100));
+        assert!(gpu.eng.arm_pgraph_irq());
+        assert_eq!((POLL_RETRY_REQUESTS.get(), gpu.enabled()), (3, [0x1000, 0x1020]));
+        assert!(gpu.irq.0.with(|m| m.fail_reg_reads.is_empty()));
 
         assert!(gpu.eng.disarm_pgraph_irq());
         gpu.eng.restore_gp100_pfifo_sources();
