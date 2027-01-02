@@ -754,7 +754,7 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
             assert!(reg1.has_retained_dma_capacity());
             // 1. Clean production cold-POST exit: reserves slot during run, then releases it cleanly.
             assert_eq!(
-                reg1.with_gp104_cold_post_dma(true, |guard, _dma| {
+                reg1.with_gp104_cold_post_dma(true, None, |guard, _dma| {
                     assert!(
                         guard.gp104_slot_owned(),
                         "production with_gp104_cold_post_dma must reserve recovery slot before DMA work"
@@ -771,7 +771,7 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
 
             // 2. First retained-DMA exit: reserves slot via production path and occupies slot 1 (capacity still true).
             assert_eq!(
-                reg1.with_gp104_cold_post_dma(true, |guard, _dma| {
+                reg1.with_gp104_cold_post_dma(true, None, |guard, _dma| {
                     assert!(guard.gp104_slot_owned());
                     guard
                         .devinit_progress()
@@ -807,7 +807,7 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
             // without consuming a second slot, while preserving the original reservation and
             // `DMA_RETAINED` obligation.
             assert_eq!(
-                reg1.with_gp104_cold_post_dma(true, |_guard, _dma| Ok(())),
+                reg1.with_gp104_cold_post_dma(true, None, |_guard, _dma| Ok(())),
                 kernel_gpu::ColdPostDmaExit::Completed(Ok(()))
             );
             assert!(
@@ -821,7 +821,7 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
 
             // 3. Second retained-DMA exit fills slot 2 -> capacity exhausted -> 3rd call fails closed with -EBUSY (-16).
             assert_eq!(
-                reg1.with_gp104_cold_post_dma(true, |guard, _dma| {
+                reg1.with_gp104_cold_post_dma(true, None, |guard, _dma| {
                     guard
                         .devinit_progress()
                         .set(kernel_gpu::DevinitProgress::DmaRetained);
@@ -835,7 +835,7 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
             );
             let mut ran_when_full = false;
             assert_eq!(
-                reg1.with_gp104_cold_post_dma(true, |_guard, _dma| {
+                reg1.with_gp104_cold_post_dma(true, None, |_guard, _dma| {
                     ran_when_full = true;
                     Ok(())
                 }),
@@ -958,7 +958,7 @@ fn gp104_cold_post_close_failure_retains_dma_and_preserves_reset_evidence() {
             // `dma.close_in_place()` fails naturally while `devinit_progress`
             // is untouched (not manually forced to `DmaRetained`).
             assert_eq!(
-                reg.with_gp104_cold_post_dma(true, |_guard, dma| {
+                reg.with_gp104_cold_post_dma(true, None, |_guard, dma| {
                     let _ = dma.allocate(4096, 4096).unwrap();
                     Err(-5)
                 }),

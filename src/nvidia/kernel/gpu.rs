@@ -452,6 +452,12 @@ pub struct KernelGpu {
     // Last valid Devinit POST bit observed by this binding, captured before any
     // recovery state is created so retirement can require reset evidence.
     gp104_devinit_posted: Cell<Option<bool>>,
+    // First Devinit word observed before any POST was recorded, so reserve-time MC
+    // reconciliation still sees a pre-POST cold reset after `gp104_devinit_posted` is set.
+    gp104_pre_post_devinit: Cell<Option<u32>>,
+    // `NEXT_GP104_MC_PAIR_GEN - 1` snapshot taken when `gp104_pre_post_devinit` was latched,
+    // so a cached pre-POST cold word only retires retained pairs that predated it.
+    gp104_pre_post_devinit_gen: Cell<u64>,
     gp104_pmu_i2c_recovery: Cell<Gp104PmuI2cRecovery>,
     boot: BootRegisters,
     device: u16,
@@ -469,6 +475,36 @@ pub struct KernelGpu {
     // held and attempted words; all 0 = none), kept past the runtime worker so the next start
     // finishes it before it reads the clocks. Only the runtime worker of this GPU touches it.
     p4_clock_retained: [AtomicU32; 9],
+    // Retained GP104 `(saved_pmc, loaded_pmc)` pair packed as `(loaded << 32) | saved`
+    // (0 = none; no-op `saved == loaded` pairs are not retained) so a failed restore
+    // preserves the original pre-open baseline across subsequent opens.
+    gp104_mc_baseline: AtomicU64,
+    // Set when `gp104_mc_baseline` was recorded before `DEVINIT_COMPLETED` was observed
+    // set, preventing a later clear Devinit word alone from retiring the retained pair.
+    gp104_mc_reset_evidence_required: AtomicBool,
+    // True when this lease holds a counted reservation on `RETAINED_GP104_MC_BASELINES`.
+    gp104_mc_slot_reserved: AtomicBool,
+    // True when probe imported `gp104_mc_baseline` while the Devinit reset word was
+    // unreadable, so the next readable word must reconcile both local and retained state.
+    gp104_mc_probe_reconcile_inconclusive: AtomicBool,
+    // Generation of `RETAINED_GP104_MC_BASELINES` whose pair this lease imported
+    // (0 = none; clearing must not wipe a pair published concurrently by another binding).
+    gp104_mc_claimed_gen: AtomicU64,
+    // Generation recorded when this pair was mutated (from `NEXT_GP104_MC_PAIR_GEN`);
+    // carried through handoff so cold-reset reconciliation retires pre-reset pairs even if
+    // published after the reset word was observed.
+    gp104_mc_mut_gen: AtomicU64,
+    // True only when this binding locally mutated `NV_PMC_ENABLE` (owns an un-restored
+    // change); imported-only probe/reconcile baselines leave this false so `close_resources`
+    // does not republish or fail close after another binding restores and clears them.
+    gp104_mc_local_dirty: AtomicBool,
+    // Locally recorded GP104 `(saved_pmc, loaded_pmc)` pair, fallback mutation generation,
+    // and per-bit reset-evidence mask kept separate from imported `gp104_mc_baseline` so close
+    // handoff merges only locally owned toggles with each toggle's own metadata (exact per-bit
+    // mutation generations live in `LOCAL_GP104_MC_BIT_GENS`, keyed by `gp104_owner_gen`).
+    gp104_mc_local_pair: AtomicU64,
+    gp104_mc_local_mut_gen: AtomicU64,
+    gp104_mc_local_reset_ev_bits: AtomicU32,
     // Unrecovered legacy PCIe control baselines from a failed legacy BIF link-speed
     // cleanup (synchronized by `LegacyPcieRetentionGuard`), plus latched recovery identity
     // (PCIe DSN + 128-bit BAR0 silicon fuse UUID), monotonic binding generation, one-way
@@ -998,6 +1034,90 @@ impl GpuLease {
                 let dsn = (*self.raw.as_ptr()).pci_dsn.load(Ordering::Acquire);
                 clear_retained_gp100_baseline(id, dsn, (*self.raw.as_ptr()).boot.boot0);
             }
+        }
+    }
+    /// Returns any retained GP104 `(saved_pmc, loaded_pmc)` pair awaiting verified restore.
+    pub(crate) fn gp104_mc_baseline(&self) -> Option<(u32, u32)> {
+        // SAFETY: `self` holds a live pinned lease to `KernelGpu` and reads an atomic field.
+        let raw = unsafe { (*self.raw.as_ptr()).gp104_mc_baseline.load(Ordering::Acquire) };
+        (raw != 0).then_some((raw as u32, (raw >> 32) as u32))
+    }
+    /// Records the GP104 `(saved_pmc, loaded_pmc)` pair, preserving any earlier retained
+    /// `saved_pmc` baseline and previously toggled bits (or clearing when nothing is toggled).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record_gp104_mc_baseline(&self, saved_pmc: u32, loaded_pmc: u32) {
+        self.record_gp104_mc_baseline_with_evidence(saved_pmc, loaded_pmc, false);
+    }
+    /// Records the GP104 `(saved_pmc, loaded_pmc)` pair together with whether the mutation
+    /// occurred without observing `DEVINIT_COMPLETED` set.
+    fn record_gp104_mc_baseline_with_evidence(
+        &self,
+        saved_pmc: u32,
+        loaded_pmc: u32,
+        requires_reset_evidence: bool,
+    ) {
+        // SAFETY: live pinned lease; `gp104_owner_gen` is immutable and `gp104_mc_baseline`,
+        // `gp104_mc_local_dirty`, `gp104_mc_mut_gen`, `gp104_mc_reset_evidence_required`,
+        // `gp104_mc_local_pair`, `gp104_mc_local_mut_gen`, and `gp104_mc_local_reset_ev_bits`
+        // are atomic.
+        let gpu = unsafe { &*self.raw.as_ptr() };
+        record_gp104_mc_baseline_fields(
+            &gpu.gp104_mc_baseline,
+            &gpu.gp104_mc_reset_evidence_required,
+            &gpu.gp104_mc_mut_gen,
+            &gpu.gp104_mc_local_dirty,
+            &gpu.gp104_mc_local_pair,
+            &gpu.gp104_mc_local_mut_gen,
+            &gpu.gp104_mc_local_reset_ev_bits,
+            gpu.gp104_owner_gen,
+            saved_pmc,
+            loaded_pmc,
+            requires_reset_evidence,
+        );
+    }
+    /// Clears the retained GP104 `NV_PMC_ENABLE` baseline once restore succeeds.
+    pub(crate) fn clear_gp104_mc_baseline(&self) {
+        // SAFETY: live pinned lease; `gp104_mc_baseline`, its flag, and `boot.boot0` are safe to read.
+        unsafe {
+            let gpu = &*self.raw.as_ptr();
+            let claimed_gen = gpu.gp104_mc_claimed_gen.swap(0, Ordering::AcqRel);
+            gpu.gp104_mc_mut_gen.store(0, Ordering::Release);
+            gpu.gp104_mc_baseline.store(0, Ordering::Release);
+            gpu.gp104_mc_local_dirty.store(false, Ordering::Release);
+            gpu.gp104_mc_local_pair.store(0, Ordering::Release);
+            gpu.gp104_mc_local_mut_gen.store(0, Ordering::Release);
+            clear_local_gp104_mc_bit_gens(gpu.gp104_owner_gen);
+            gpu.gp104_mc_local_reset_ev_bits.store(0, Ordering::Release);
+            gpu.gp104_mc_reset_evidence_required
+                .store(false, Ordering::Release);
+            gpu.gp104_mc_probe_reconcile_inconclusive
+                .store(false, Ordering::Release);
+            let released_ref = gpu.gp104_mc_slot_reserved.swap(false, Ordering::AcqRel);
+            if let Some(uuid) = gpu.gp104_silicon_uuid.get() {
+                clear_retained_gp104_mc_baseline(uuid, gpu.boot.boot0, claimed_gen, released_ref);
+            }
+        }
+    }
+    /// Pins the GP104 MC retention slot with a module reference so an unrestored
+    /// `NV_PMC_ENABLE` baseline outlives the runtime worker after a failed or skipped restore.
+    /// Returns `false` if no slot exists or if `module_get` refuses (e.g., during module exit).
+    #[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
+    pub(crate) fn pin_gp104_mc_baseline_slot(&self) -> bool {
+        // SAFETY: live pinned lease; `boot.boot0` is immutable after prepare, and
+        // `gp104_silicon_uuid` is already populated to `Some(uuid)` by probe or
+        // `reserve_gp104_mc_baseline_slot` (so concurrent readers return early without `.set()`).
+        unsafe {
+            let gpu = &*self.raw.as_ptr();
+            let Some(uuid) = gpu.gp104_silicon_uuid.get() else {
+                return false;
+            };
+            pin_gp104_mc_slot_with_hooks(
+                uuid,
+                gpu.boot.boot0,
+                false,
+                real_gv100_module_get,
+                real_gv100_module_put,
+            )
         }
     }
     /// Returns any unrecovered legacy PCIe control baselines persisted from an earlier failed open,
@@ -1596,12 +1716,25 @@ impl LockedGpuRegisters {
     pub(crate) fn release_gp104_recovery_if_clean(&self) {
         self.registers.gpu.release_gp104_recovery_if_clean();
     }
+    /// Captures a `NEXT_GP104_MC_PAIR_GEN - 1` snapshot immediately before reading
+    /// `REG_DEVINIT_COMPLETED` (`0x2240c`) through `self.read`, returning `None` if
+    /// removed, on read error, `0xffff_ffff`, or PRI fault words (`0xbadx_xxxx`).
+    pub(crate) fn read_verified_devinit_observation(&mut self) -> Option<(u32, u64)> {
+        let obs_gen = current_gp104_mc_pair_gen();
+        let word = self
+            .read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED)
+            .ok()?;
+        nv_rs_core::gpu::vbios_devinit::decode_devinit_posted_word(word)?;
+        Some((word, obs_gen))
+    }
     /// Runs `run` with a bus-master-capable cold-POST `LinuxDma` handle while enforcing
-    /// retained-DMA capacity, optional GP104/GP106 recovery-slot reservation before DMA
-    /// publication, clean-exit slot release, and durable DMA retention on incomplete teardown.
+    /// retained-DMA capacity, pre-POST reset-evidence capture, optional GP104/GP106
+    /// recovery-slot reservation before DMA publication, clean-exit slot release, and
+    /// durable DMA retention on incomplete teardown.
     pub(crate) fn with_gp104_cold_post_dma<F>(
         &mut self,
         track_recovery: bool,
+        pre_post_obs: Option<(u32, u64)>,
         run: F,
     ) -> ColdPostDmaExit
     where
@@ -1610,6 +1743,25 @@ impl LockedGpuRegisters {
         if !self.has_retained_dma_capacity() {
             return ColdPostDmaExit::Precondition(-16);
         }
+        // Prefer the caller's verified Devinit observation before each tracked
+        // cold POST, including when `gp104_devinit_posted` is already cached, so
+        // a cold reset between opens replaces any cached pre-POST word and
+        // generation before `run` sets `DEVINIT_COMPLETED`. If no verified
+        // observation is supplied or readable, fail closed before reserving a
+        // slot, allocating DMA, or changing `devinit_progress`.
+        let pre_post = if track_recovery {
+            let obs = pre_post_obs
+                .filter(|&(word, _)| {
+                    nv_rs_core::gpu::vbios_devinit::decode_devinit_posted_word(word).is_some()
+                })
+                .or_else(|| self.read_verified_devinit_observation());
+            let Some(obs) = obs else {
+                return ColdPostDmaExit::Precondition(-5);
+            };
+            Some(obs)
+        } else {
+            None
+        };
         if track_recovery {
             if let Err(err) = self.reserve_gp104_recovery_slot() {
                 return ColdPostDmaExit::Precondition(err);
@@ -1629,6 +1781,18 @@ impl LockedGpuRegisters {
         let prev_progress = self.devinit_progress().get();
         if prev_progress == DevinitProgress::DmaRetained {
             self.devinit_progress().set(DevinitProgress::Idle);
+        }
+        // Only latch `gp104_devinit_posted = Some(false)` on a verified cold
+        // reset so a failed/retained re-POST with `DEVINIT_COMPLETED` already
+        // set stays conservative in `retain_devinit_dma`.
+        if let Some((devinit_word, obs_gen)) = pre_post {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            // SAFETY: `gpu` is live for this active `LockedGpuRegisters`.
+            unsafe {
+                if !record_gp104_cold_reset_if_verified(&*gpu, devinit_word, obs_gen) {
+                    latch_gp104_pre_post_devinit(&*gpu, devinit_word, obs_gen);
+                }
+            }
         }
         let result = run(self, &mut dma);
         let attempt_retained = self.devinit_progress().get() == DevinitProgress::DmaRetained;
@@ -1658,6 +1822,112 @@ impl LockedGpuRegisters {
         // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this locked register guard.
         unsafe { (*self.registers.gpu.raw.as_ptr()).gp104_reset_checked.get() }
     }
+    /// Caches the GP104 silicon fuse UUID, reconciles any retained baseline (applying
+    /// the reset-evidence rule), and pre-reserves retention-table capacity without taking
+    /// a module reference while register I/O is locked, before any `NV_PMC_ENABLE` mutation.
+    /// A module reference is acquired only when an unrestored pair must outlive the worker
+    /// (failed/skipped restore or close handoff), so an idle live runtime never blocks `rmmod`.
+    pub(crate) fn reserve_gp104_mc_baseline_slot(&self) -> bool {
+        // SAFETY: `self` holds `lock_register_io()` on a live pinned `KernelGpu`.
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            let Some(uuid) = read_or_cached_gp104_silicon_uuid(gpu) else {
+                return false;
+            };
+            let boot0 = (*gpu).boot.boot0;
+            // Capture current Devinit POST state if unobserved so a subsequent MC mutation
+            // records the same reset-evidence requirement as PMU recovery state.
+            let mut devinit_word = None;
+            if (*gpu).gp104_devinit_posted.get().is_none() {
+                devinit_word = read_verified_devinit_observation((*gpu).pci.as_ptr());
+                if let Some((word, obs_gen)) = devinit_word {
+                    observe_gp104_devinit_word(&*gpu, word, obs_gen);
+                }
+            }
+            let local_dirty = (*gpu).gp104_mc_local_dirty.load(Ordering::Acquire);
+            if local_dirty {
+                if devinit_word.is_none() {
+                    devinit_word = read_verified_devinit_observation((*gpu).pci.as_ptr());
+                }
+                if let Some((word, obs_gen)) = devinit_word {
+                    record_gp104_cold_reset_if_verified(&*gpu, word, obs_gen);
+                }
+            }
+            let probe_inconclusive = (*gpu)
+                .gp104_mc_probe_reconcile_inconclusive
+                .load(Ordering::Acquire);
+            let has_retained = has_any_retained_gp104_mc_baseline();
+            if should_reconcile_gp104_mc_on_reserve(
+                probe_inconclusive,
+                has_retained,
+                (*gpu).gp104_mc_baseline.load(Ordering::Acquire),
+                (*gpu).gp104_mc_local_dirty.load(Ordering::Acquire),
+            ) {
+                if (probe_inconclusive || has_retained) && devinit_word.is_none() {
+                    devinit_word = read_verified_devinit_observation((*gpu).pci.as_ptr());
+                    if let Some((word, obs_gen)) = devinit_word {
+                        record_gp104_cold_reset_if_verified(&*gpu, word, obs_gen);
+                    }
+                }
+                let reconcile_word =
+                    gp104_mc_reconcile_devinit_word(pre_post_observation(&*gpu), devinit_word);
+                reconcile_gp104_mc_baseline_fields_with_hooks(
+                    &(*gpu).gp104_mc_baseline,
+                    &(*gpu).gp104_mc_reset_evidence_required,
+                    &(*gpu).gp104_mc_probe_reconcile_inconclusive,
+                    &(*gpu).gp104_mc_claimed_gen,
+                    &(*gpu).gp104_mc_mut_gen,
+                    &(*gpu).gp104_mc_local_dirty,
+                    uuid,
+                    boot0,
+                    reconcile_word,
+                    real_gv100_module_put,
+                );
+            }
+            if (*gpu).gp104_mc_slot_reserved.load(Ordering::Acquire) {
+                return true;
+            }
+            // Refuse to start GP104 MC mutations until `nvidia_rs_init` has committed past its
+            // final fallible step, preserving the pre-commit guard that `real_gv100_module_get`
+            // previously enforced during reservation.
+            if !nv_rs_gpu_module_init_committed() {
+                return false;
+            }
+            let reserved = reserve_gp104_mc_slot_unpinned(uuid, boot0);
+            if reserved {
+                (*gpu).gp104_mc_slot_reserved.store(true, Ordering::Release);
+            }
+            reserved
+        }
+    }
+    /// Records a GP104 `(saved_pmc, loaded_pmc)` baseline under the register lock, tagging
+    /// it as requiring reset evidence whenever POST has not been observed complete.
+    pub(crate) fn record_gp104_mc_baseline(&self, saved_pmc: u32, loaded_pmc: u32) {
+        // SAFETY: `self` holds `lock_register_io()` on a live pinned `KernelGpu`.
+        let requires_reset_evidence =
+            unsafe { (*self.registers.gpu.raw.as_ptr()).gp104_devinit_posted.get() != Some(true) };
+        self.registers.gpu.record_gp104_mc_baseline_with_evidence(
+            saved_pmc,
+            loaded_pmc,
+            requires_reset_evidence,
+        );
+    }
+    /// Releases a pre-reserved GP104 MC retention slot when no `NV_PMC_ENABLE` bits changed.
+    pub(crate) fn release_unused_gp104_mc_baseline_slot(&self) {
+        // SAFETY: `self` holds `lock_register_io()` on a live pinned `KernelGpu`.
+        unsafe {
+            let gpu = &*self.registers.gpu.raw.as_ptr();
+            if gpu.gp104_mc_slot_reserved.swap(false, Ordering::AcqRel) {
+                if let Some(uuid) = gpu.gp104_silicon_uuid.get() {
+                    release_unused_gp104_mc_slot_with_hooks(
+                        uuid,
+                        gpu.boot.boot0,
+                        real_gv100_module_put,
+                    );
+                }
+            }
+        }
+    }
     pub(crate) fn gp104_pmu_i2c_recovery(&self) -> Gp104PmuI2cRecovery {
         let _guard = Gp104RetentionGuard::lock();
         // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
@@ -1678,11 +1948,10 @@ impl LockedGpuRegisters {
         // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
         unsafe {
             if (*gpu).gp104_devinit_posted.get().is_none()
-                && let Some(devinit_word) = read_verified_devinit_word((*gpu).pci.as_ptr())
+                && let Some((devinit_word, obs_gen)) =
+                    read_verified_devinit_observation((*gpu).pci.as_ptr())
             {
-                (*gpu).gp104_devinit_posted.set(Some(
-                    devinit_word & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT != 0,
-                ));
+                observe_gp104_devinit_word(&*gpu, devinit_word, obs_gen);
             }
         }
         let _guard = Gp104RetentionGuard::lock();
@@ -1747,20 +2016,25 @@ impl LockedGpuRegisters {
         };
         has_other_reserved_gp104_recovery(uuid, boot0, owner_gen)
     }
-    fn read_and_record_gp104_devinit_if_unchecked(&self) -> Result<Option<u32>, i32> {
+    fn read_and_record_gp104_devinit_if_unchecked(&self) -> Result<Option<(u32, u64)>, i32> {
         let gpu = self.registers.gpu.raw.as_ptr();
         // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this active `LockedGpuRegisters`.
         if unsafe { (*gpu).gp104_reset_checked.get() } {
             return Ok(None);
         }
         // SAFETY: `(*gpu).pci` is a valid live PCI token owned by this active `LockedGpuRegisters`.
-        let Some(devinit_word) = (unsafe { read_verified_devinit_word((*gpu).pci.as_ptr()) }) else {
+        let Some((devinit_word, obs_gen)) =
+            (unsafe { read_verified_devinit_observation((*gpu).pci.as_ptr()) })
+        else {
             return Err(-5);
         };
-        self.record_gp104_devinit_posted(
-            devinit_word & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT != 0,
+        observe_gp104_devinit_word(
+            // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this active `LockedGpuRegisters`.
+            unsafe { &*gpu },
+            devinit_word,
+            obs_gen,
         );
-        Ok(Some(devinit_word))
+        Ok(Some((devinit_word, obs_gen)))
     }
 
     /// Verifies cold-reset status (before any legacy programming runs) and claims any
@@ -1799,9 +2073,34 @@ impl LockedGpuRegisters {
             // create recovery state. Otherwise a later open with pending obligations
             // reads the same uncompleted POST word and mistakes it for a fresh cold
             // reset that superseded them.
-            if self.read_and_record_gp104_devinit_if_unchecked()?.is_some() {
+            if let Some(devinit_word) = self.read_and_record_gp104_devinit_if_unchecked()? {
                 // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
-                unsafe { (*gpu).gp104_reset_checked.set(true) };
+                unsafe {
+                    (*gpu).gp104_reset_checked.set(true);
+                    if ((*gpu)
+                        .gp104_mc_probe_reconcile_inconclusive
+                        .load(Ordering::Acquire)
+                        || (is_verified_cold_reset_word(devinit_word.0)
+                            && has_any_retained_gp104_mc_baseline()))
+                        && let Some(uuid) = read_or_cached_gp104_silicon_uuid(gpu)
+                    {
+                        reconcile_gp104_mc_baseline_fields_with_hooks(
+                            &(*gpu).gp104_mc_baseline,
+                            &(*gpu).gp104_mc_reset_evidence_required,
+                            &(*gpu).gp104_mc_probe_reconcile_inconclusive,
+                            &(*gpu).gp104_mc_claimed_gen,
+                            &(*gpu).gp104_mc_mut_gen,
+                            &(*gpu).gp104_mc_local_dirty,
+                            uuid,
+                            boot0,
+                            gp104_mc_reconcile_devinit_word(
+                                pre_post_observation(&*gpu),
+                                Some(devinit_word),
+                            ),
+                            real_gv100_module_put,
+                        );
+                    }
+                }
             }
             return Ok(());
         }
@@ -1816,7 +2115,7 @@ impl LockedGpuRegisters {
             }
             observed_uuid = Some(uuid);
         }
-        if let Some(devinit_word) = self.read_and_record_gp104_devinit_if_unchecked()? {
+        if let Some((devinit_word, obs_gen)) = self.read_and_record_gp104_devinit_if_unchecked()? {
             if is_verified_cold_reset_word(devinit_word) {
                 // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
                 let Some(uuid) = (unsafe { read_or_cached_gp104_silicon_uuid(gpu) }) else {
@@ -1825,6 +2124,30 @@ impl LockedGpuRegisters {
                 let view = gp104_verified_reset_view(Some(uuid), boot0, owner_gen);
                 if view.other_reserved {
                     return Err(-16);
+                }
+                // Reconcile any probe-imported MC baseline whose Devinit read failed at probe
+                // (or record the verified cold reset on any occupied MC slot) before retiring
+                // PMU recovery or mutating state on this verified cold reset.
+                // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
+                unsafe {
+                    if (*gpu)
+                        .gp104_mc_probe_reconcile_inconclusive
+                        .load(Ordering::Acquire)
+                        || has_any_retained_gp104_mc_baseline()
+                    {
+                        reconcile_gp104_mc_baseline_fields_with_hooks(
+                            &(*gpu).gp104_mc_baseline,
+                            &(*gpu).gp104_mc_reset_evidence_required,
+                            &(*gpu).gp104_mc_probe_reconcile_inconclusive,
+                            &(*gpu).gp104_mc_claimed_gen,
+                            &(*gpu).gp104_mc_mut_gen,
+                            &(*gpu).gp104_mc_local_dirty,
+                            uuid,
+                            boot0,
+                            Some((devinit_word, obs_gen)),
+                            real_gv100_module_put,
+                        );
+                    }
                 }
                 let local_unproven = {
                     // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
@@ -2312,6 +2635,8 @@ impl KernelGpu {
                 gp104_slot_owned: Cell::new(false),
                 gp104_reset_checked: Cell::new(false),
                 gp104_devinit_posted: Cell::new(None),
+                gp104_pre_post_devinit: Cell::new(None),
+                gp104_pre_post_devinit_gen: Cell::new(0),
                 gp104_pmu_i2c_recovery: Cell::new(Gp104PmuI2cRecovery::default()),
                 boot: BootRegisters {
                     boot0: info.boot0,
@@ -2326,6 +2651,16 @@ impl KernelGpu {
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
                 p4_clock_retained: [const { AtomicU32::new(0) }; 9],
+                gp104_mc_baseline: AtomicU64::new(0),
+                gp104_mc_reset_evidence_required: AtomicBool::new(false),
+                gp104_mc_slot_reserved: AtomicBool::new(false),
+                gp104_mc_probe_reconcile_inconclusive: AtomicBool::new(false),
+                gp104_mc_claimed_gen: AtomicU64::new(0),
+                gp104_mc_mut_gen: AtomicU64::new(0),
+                gp104_mc_local_dirty: AtomicBool::new(false),
+                gp104_mc_local_pair: AtomicU64::new(0),
+                gp104_mc_local_mut_gen: AtomicU64::new(0),
+                gp104_mc_local_reset_ev_bits: AtomicU32::new(0),
                 legacy_pcie_pending: UnsafeCell::new(empty_pending_legacy_pcie()),
                 legacy_pcie_owner_gen: NEXT_LEGACY_PCIE_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 legacy_pcie_dsn: AtomicU64::new(0),
@@ -2357,6 +2692,23 @@ impl KernelGpu {
         result
     }
     fn close_resources(&mut self) -> Result<(), i32> {
+        handoff_gp104_mc_baseline_on_close_with_hooks(
+            &self.gp104_mc_baseline,
+            &self.gp104_mc_local_dirty,
+            &self.gp104_mc_reset_evidence_required,
+            &self.gp104_mc_probe_reconcile_inconclusive,
+            &self.gp104_mc_claimed_gen,
+            &self.gp104_mc_mut_gen,
+            &self.gp104_mc_local_pair,
+            &self.gp104_mc_local_mut_gen,
+            &self.gp104_mc_local_reset_ev_bits,
+            &self.gp104_mc_slot_reserved,
+            self.gp104_owner_gen,
+            self.gp104_silicon_uuid.get(),
+            self.boot.boot0,
+            real_gv100_module_get,
+            real_gv100_module_put,
+        )?;
         let pending_hbm = self.gp100_hbm_baseline.load(Ordering::Acquire);
         if pending_hbm != 0 {
             let dsn = self.pci_dsn.load(Ordering::Acquire);
@@ -2525,6 +2877,14 @@ impl KernelGpu {
                 self.gp104_devinit_posted,
             );
             ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_pre_post_devinit),
+                self.gp104_pre_post_devinit,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_pre_post_devinit_gen),
+                self.gp104_pre_post_devinit_gen,
+            );
+            ptr::write(
                 ptr::addr_of_mut!((*storage).gp104_pmu_i2c_recovery),
                 self.gp104_pmu_i2c_recovery,
             );
@@ -2551,6 +2911,46 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).p4_clock_retained),
                 self.p4_clock_retained,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_baseline),
+                self.gp104_mc_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_reset_evidence_required),
+                self.gp104_mc_reset_evidence_required,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_slot_reserved),
+                self.gp104_mc_slot_reserved,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_probe_reconcile_inconclusive),
+                self.gp104_mc_probe_reconcile_inconclusive,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_claimed_gen),
+                self.gp104_mc_claimed_gen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_mut_gen),
+                self.gp104_mc_mut_gen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_local_dirty),
+                self.gp104_mc_local_dirty,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_local_pair),
+                self.gp104_mc_local_pair,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_local_mut_gen),
+                self.gp104_mc_local_mut_gen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_local_reset_ev_bits),
+                self.gp104_mc_local_reset_ev_bits,
             );
             ptr::write(
                 ptr::addr_of_mut!((*storage).legacy_pcie_pending),
@@ -2651,6 +3051,41 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
         if let Ok(retained) = load_retained_gp100_baseline_verified(id, dsn, boot0) {
             (*storage).gp100_hbm_baseline.store(retained, Ordering::Release);
         }
+        if has_any_retained_gp104_mc_baseline()
+            && boot0 != u32::MAX
+            && ((boot0 >> 20) & 0x1ff) == 0x134
+            && let Some(uuid) = read_or_cached_gp104_silicon_uuid(storage)
+        {
+            let devinit_word = read_verified_devinit_observation((*storage).pci.as_ptr());
+            if let Some((retained_mc, reset_ev, pair_gen, mut_gen)) =
+                reconcile_retained_gp104_mc_baseline_with_hooks(
+                    uuid,
+                    boot0,
+                    devinit_word,
+                    real_gv100_module_put,
+                )
+            {
+                if reset_ev {
+                    (*storage)
+                        .gp104_mc_reset_evidence_required
+                        .store(true, Ordering::Release);
+                }
+                (*storage)
+                    .gp104_mc_claimed_gen
+                    .store(pair_gen, Ordering::Release);
+                (*storage)
+                    .gp104_mc_mut_gen
+                    .store(mut_gen, Ordering::Release);
+                (*storage)
+                    .gp104_mc_baseline
+                    .store(retained_mc, Ordering::Release);
+                if devinit_word.is_none() {
+                    (*storage)
+                        .gp104_mc_probe_reconcile_inconclusive
+                        .store(true, Ordering::Release);
+                }
+            }
+        }
         if has_any_retained_legacy_pcie_slot() {
             let silicon_uuid =
                 read_silicon_uuid_from_pci((*storage).pci.as_ptr()).unwrap_or([0u8; 16]);
@@ -2721,10 +3156,10 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
         }
         if is_gp10x_pmu_i2c_boot0(boot0) && has_any_waiting_gp104_recovery() {
             let silicon_uuid = read_or_cached_gp104_silicon_uuid(storage);
-            if let Some(devinit_word) = read_verified_devinit_word((*storage).pci.as_ptr()) {
-                (*storage).gp104_devinit_posted.set(Some(
-                    devinit_word & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT != 0,
-                ));
+            if let Some((devinit_word, obs_gen)) =
+                read_verified_devinit_observation((*storage).pci.as_ptr())
+            {
+                observe_gp104_devinit_word(&*storage, devinit_word, obs_gen);
                 if is_verified_cold_reset_word(devinit_word) {
                     if let Some(uuid) = silicon_uuid {
                         let view = gp104_verified_reset_view(
@@ -3028,6 +3463,8 @@ fn load_retained_gp100_baseline_verified(id: PciIdentity, dsn: u64, boot0: u32) 
     }
     if unverified { Err(-11) } else { Ok(0) }
 }
+
+include!("gp104_mc_retention.rs");
 
 fn clear_retained_gp100_baseline(id: PciIdentity, dsn: u64, boot0: u32) {
     let dsn = normalize_dsn(dsn);
@@ -7755,6 +8192,8 @@ mod pm_tests {
         }
         assert_eq!(PINS.load(Ordering::Acquire), 0);
     }
+
+    include!("gp104_mc_tests.rs");
 
     #[test]
     fn gp100_replacements_keep_independent_baselines_at_the_same_bdf() {
