@@ -194,9 +194,50 @@ fn optional_perf_table<'a>(
     rom.get(ptr as usize..).map(Some).ok_or(err)
 }
 
+/// Read the GPC2CLK (domain 0) signed factory-OC MHz range from the `BIT 'C'` v2 Clock Domains
+/// table (`_nv059905rm` / `nvml_ctrl::factory_oc_deltas`).
+///
+/// Returns `Ok(None)` when domain 0 is not a `MASTER` domain (`usage != 1`) or declares a `(0, 0)`
+/// OC range (meaning domain 0 consumes no Factory OC delta row, so row 0 belongs to a later
+/// domain such as MCLK). Fails closed with `FactoryOcTable` if `BIT 'C'` or the Clock Domains
+/// table is missing or malformed.
+fn parse_gpc_clock_domain_oc_range(rom: &[u8]) -> Result<Option<(i32, i32)>, Boost3Refusal> {
+    const BIT_C_CLOCK_DOMAINS_PTR: usize = 8;
+    const MAX_CLOCK_DOMAINS: usize = 32;
+    let clock = gp107_voltage::locate_token_v2(rom, rom_bit::BitTokenId::Clock)
+        .map_err(|_| Boost3Refusal::FactoryOcTable)?;
+    let ptr = le::get::u32(clock, BIT_C_CLOCK_DOMAINS_PTR)
+        .filter(|&p| p != 0)
+        .ok_or(Boost3Refusal::FactoryOcTable)?;
+    let tbl = rom
+        .get(ptr as usize..)
+        .ok_or(Boost3Refusal::FactoryOcTable)?;
+    let version = *tbl.first().ok_or(Boost3Refusal::FactoryOcTable)?;
+    if !matches!(version, 0x10 | 0x35) {
+        return Err(Boost3Refusal::FactoryOcTable);
+    }
+    let (header, entries, esz) =
+        checked_vbios_table(tbl, version, 5, 7, false, Boost3Refusal::FactoryOcTable)?;
+    if usize::from(header[3]) > MAX_CLOCK_DOMAINS || !matches!(header[4], 0..=2) {
+        return Err(Boost3Refusal::FactoryOcTable);
+    }
+    let dom0 = &entries[..esz];
+    let usage = dom0[0] & 0x1f;
+    let min_mhz = i32::from(le::get::u16(dom0, 3).ok_or(Boost3Refusal::FactoryOcTable)? as i16);
+    let max_mhz = i32::from(le::get::u16(dom0, 5).ok_or(Boost3Refusal::FactoryOcTable)? as i16);
+    if usage != 1 || (min_mhz, max_mhz) == (0, 0) {
+        return Ok(None);
+    }
+    if min_mhz > max_mhz {
+        return Err(Boost3Refusal::FactoryOcTable);
+    }
+    Ok(Some((min_mhz, max_mhz)))
+}
+
 /// Parse the Factory OC v1.0 GPC delta (`BIT 'P' +0x98`), matching the dual-array table layout
-/// decoded by stock `nvml_ctrl::factory_oc` (`[ver=0x10, hsz>=6, delta_esz, delta_cnt,
-/// target_esz, target_cnt]` followed by `deltas` then `targets`).
+/// and Clock Domains domain-0 ownership rule decoded by stock `nvml_ctrl::factory_oc_deltas`
+/// (`[ver=0x10, hsz>=6, delta_esz, delta_cnt, target_esz, target_cnt]` followed by `deltas` then
+/// `targets`).
 fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refusal> {
     const MAX_FACTORY_OC_ROWS: usize = 32;
     let Some(tbl) = optional_perf_table(
@@ -240,6 +281,9 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
     if delta_cnt == 0 {
         return Ok(0);
     }
+    let Some((min_mhz, max_mhz)) = parse_gpc_clock_domain_oc_range(rom)? else {
+        return Ok(0);
+    };
     let entry0 = &tbl[hsz..hsz + delta_esz];
     if entry0[0] == 0 {
         return Ok(0);
@@ -250,7 +294,10 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
     let delta_khz = le::get::u32(entry0, 1)
         .map(|raw| raw as i32)
         .ok_or(Boost3Refusal::FactoryOcTable)?;
-    if !(0..=MAX_FACTORY_DELTA_KHZ).contains(&delta_khz) || delta_khz % 1000 != 0 {
+    if !(min_mhz * 1000..=max_mhz * 1000).contains(&delta_khz)
+        || !(0..=MAX_FACTORY_DELTA_KHZ).contains(&delta_khz)
+        || delta_khz % 1000 != 0
+    {
         return Err(Boost3Refusal::FactoryOcTable);
     }
     Ok(delta_khz)
@@ -265,7 +312,7 @@ fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal>
     let tbl = required_perf_table(rom, perf, BIT_P_VOLT_RAIL_PTR, Boost3Refusal::VoltRailTable)?;
     let (header, entries, esz) =
         checked_vbios_table(tbl, 0x10, 5, 11, false, Boost3Refusal::VoltRailTable)?;
-    if usize::from(header[3]) > MAX_VOLT_RAIL_ENTRIES {
+    if usize::from(header[3]) > MAX_VOLT_RAIL_ENTRIES || !matches!(header[4], 0 | 1) {
         return Err(Boost3Refusal::VoltRailTable);
     }
     let rel_vfe = entries[..esz][4];
@@ -525,6 +572,42 @@ mod tests {
         rom[tok + 4..tok + 6].copy_from_slice(&perf_off.to_le_bytes());
     }
 
+    fn append_bit_clock_domains(
+        rom: &mut [u8],
+        bit_off: usize,
+        clock_off: u16,
+        clk_dom_off: u32,
+        gpc_range_mhz: (i16, i16),
+        mclk_range_mhz: (i16, i16),
+    ) {
+        let idx = usize::from(rom[bit_off + 10]);
+        rom[bit_off + 10] = (idx + 1) as u8;
+        let sum = rom[bit_off..bit_off + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit_off + 11] = 0u8.wrapping_sub(sum);
+        let tok = bit_off + 12 + idx * 6;
+        rom[tok] = b'C';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x1cu16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&clock_off.to_le_bytes());
+        let co = usize::from(clock_off);
+        rom[co + 8..co + 12].copy_from_slice(&clk_dom_off.to_le_bytes());
+        // Clock Domains v0x10 (HAL 2 = GP102): hsz=7, esz=9, cnt=3 (0=GPC2CLK, 1=XBAR, 2=MCLK).
+        let cd = clk_dom_off as usize;
+        rom[cd..cd + 7].copy_from_slice(&[0x10, 7, 9, 3, 2, 0xe8, 0x03]);
+        // Domain 0: GPC2CLK MASTER
+        rom[cd + 7] = 1;
+        rom[cd + 7 + 3..cd + 7 + 5].copy_from_slice(&gpc_range_mhz.0.to_le_bytes());
+        rom[cd + 7 + 5..cd + 7 + 7].copy_from_slice(&gpc_range_mhz.1.to_le_bytes());
+        // Domain 1: XBAR SLAVE
+        rom[cd + 7 + 9] = 2;
+        // Domain 2: MCLK MASTER
+        rom[cd + 7 + 18] = 1;
+        rom[cd + 7 + 18 + 3..cd + 7 + 18 + 5].copy_from_slice(&mclk_range_mhz.0.to_le_bytes());
+        rom[cd + 7 + 18 + 5..cd + 7 + 18 + 7].copy_from_slice(&mclk_range_mhz.1.to_le_bytes());
+    }
+
     fn make_synthetic_gp102_rom(
         factory_delta_khz: i32,
         rated_power_mw: u32,
@@ -533,6 +616,7 @@ mod tests {
     ) -> std::vec::Vec<u8> {
         let mut rom = std::vec![0u8; 0x1000];
         write_bit_perf_header(&mut rom, 0x100, 0x0200, 0x9c);
+        append_bit_clock_domains(&mut rom, 0x100, 0x02c0, 0x0340, (-400, 2400), (-1000, 1000));
 
         rom[0x200 + BIT_P_ICCSENSE_PTR..0x200 + BIT_P_ICCSENSE_PTR + 4]
             .copy_from_slice(&0x0400u32.to_le_bytes());
@@ -740,6 +824,123 @@ mod tests {
             Boost3VbiosConfig::from_rom(&trunc_perf, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::BitOrPerfToken)
         );
+
+        // VoltRail table HAL byte (header[4]): HAL 1 is accepted, unknown HAL 2 is rejected.
+        let mut vr_hal1 = rom.clone();
+        vr_hal1[0x0804] = 1;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&vr_hal1, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                .unwrap()
+                .rel_vfe_idx,
+            0
+        );
+        let mut vr_hal2 = rom.clone();
+        vr_hal2[0x0804] = 2;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&vr_hal2, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::VoltRailTable)
+        );
+
+        // Factory OC row-0 ownership via Clock Domains table:
+        // (a) When GPC2CLK domain 0 has a zero OC range (0, 0) and MCLK has a nonzero range,
+        //     row 0 belongs to MCLK (not GPC2CLK), so `factory_delta_khz` MUST return 0.
+        let mut mclk_only_oc = make_synthetic_gp102_rom(100_000, 250_000, 84, 5);
+        mclk_only_oc[0x0347 + 3..0x0347 + 7].fill(0); // GPC2CLK range = (0, 0)
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&mclk_only_oc, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                .unwrap()
+                .factory_delta_khz,
+            0
+        );
+        // (b) Non-MASTER domain 0 also consumes no Factory OC row -> 0.
+        let mut slave_dom0 = make_synthetic_gp102_rom(100_000, 250_000, 84, 5);
+        slave_dom0[0x0347] = 2; // SLAVE instead of MASTER
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&slave_dom0, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                .unwrap()
+                .factory_delta_khz,
+            0
+        );
+        // (c) Delta outside GPC2CLK's declared Clock Domains range fails closed.
+        let mut narrow_dom0 = make_synthetic_gp102_rom(152_000, 250_000, 84, 5);
+        narrow_dom0[0x0347 + 5..0x0347 + 7].copy_from_slice(&100i16.to_le_bytes()); // max +100 MHz
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&narrow_dom0, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::FactoryOcTable)
+        );
+        // (d) Inverted domain-0 range, unsupported Clock Domains HAL, or missing BIT 'C'
+        //     when Factory OC has delta rows all fail closed with `FactoryOcTable`.
+        let mut inv_dom0 = rom.clone();
+        inv_dom0[0x0347 + 3..0x0347 + 5].copy_from_slice(&200i16.to_le_bytes());
+        inv_dom0[0x0347 + 5..0x0347 + 7].copy_from_slice(&100i16.to_le_bytes());
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&inv_dom0, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::FactoryOcTable)
+        );
+        let mut bad_cd_hal = rom.clone();
+        bad_cd_hal[0x0344] = 3; // GV100 HAL instead of Pascal 0..=2
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&bad_cd_hal, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::FactoryOcTable)
+        );
+        let mut no_bit_c = rom.clone();
+        no_bit_c[0x112] = b'X'; // rename BIT 'C' token while keeping BIT header checksum valid
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&no_bit_c, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::FactoryOcTable)
+        );
+
+        // Table-driven refusal precedence when multiple tables are broken simultaneously:
+        // UnsupportedDevice -> BitOrPerfToken -> FactoryOcTable -> VoltRailTable ->
+        // PowerPolicyTable -> ThermalPolicyTable -> Ina3221Vbios.
+        let mut multi_bad = rom.clone();
+        multi_bad[0x0880] = 0x20; // bad FactoryOcTable
+        multi_bad[0x0804] = 9; // bad VoltRailTable HAL
+        multi_bad[0x0500] = 0x20; // bad PowerPolicyTable
+        multi_bad[0x0700] = 0x20; // bad ThermalPolicyTable
+        multi_bad[0x0400] = 0x10; // bad Ina3221Vbios
+        let precedence: [(u32, Option<(usize, u8)>, Boost3Refusal); 7] = [
+            (0x1b00_10de, None, Boost3Refusal::UnsupportedDevice),
+            (
+                PCI_ID_GTX_1080_TI,
+                Some((0x10d, 1)),
+                Boost3Refusal::BitOrPerfToken,
+            ),
+            (PCI_ID_GTX_1080_TI, None, Boost3Refusal::FactoryOcTable),
+            (
+                PCI_ID_GTX_1080_TI,
+                Some((0x0880, 0x10)),
+                Boost3Refusal::VoltRailTable,
+            ),
+            (
+                PCI_ID_GTX_1080_TI,
+                Some((0x0804, 0)),
+                Boost3Refusal::PowerPolicyTable,
+            ),
+            (
+                PCI_ID_GTX_1080_TI,
+                Some((0x0500, 0x30)),
+                Boost3Refusal::ThermalPolicyTable,
+            ),
+            (
+                PCI_ID_GTX_1080_TI,
+                Some((0x0700, 0x10)),
+                Boost3Refusal::Ina3221Vbios,
+            ),
+        ];
+        for (pci_id, patch, expected) in precedence {
+            let mut probe = multi_bad.clone();
+            if let Some((off, val)) = patch {
+                probe[off] = val;
+                if off != 0x10d {
+                    multi_bad[off] = val;
+                }
+            }
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&probe, GP102_BOOT0, pci_id),
+                Err(expected)
+            );
+        }
     }
 
     #[test]
@@ -1191,6 +1392,14 @@ mod tests {
         rom[0x50..0x52].copy_from_slice(&24u16.to_le_bytes());
         rom[0x55] = 0x80;
         write_bit_perf_header(&mut rom, 0x01e0, 0x02ee, 0x9c);
+        append_bit_clock_domains(
+            &mut rom,
+            0x01e0,
+            0x03a0,
+            0x0d00,
+            (-400, 2400),
+            (-1000, 1000),
+        );
 
         let perf_off = 0x02eeusize;
         rom[perf_off + 0x28..perf_off + 0x2c].copy_from_slice(&0x1000u32.to_le_bytes());
