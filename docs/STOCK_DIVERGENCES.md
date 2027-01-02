@@ -667,6 +667,43 @@ Existing entries keep their original numbers.
 
 ## Clocks and P0 Restore
 
+### SD-5140: the clocks of a GP100 are moved without the PMU, at the voltage of the VBIOS
+
+- **Stock:** 580.178.04 moves the clocks with requests to the PMU, and the voltage with them. On a Tesla P100 PCIe 16 GB
+  under load the four multipliers were 105, 101, 103 and 94 (core, L2 cache, crossbar, system; one step is 12.65625
+  MHz, so the core ran at 1328.9 MHz) and both voltage regulators stood at 825 mV, on a second card at 806.25 mV [O].
+- **nvdriver:** `gp100_open_loop` writes the multipliers of the four `SW_FREQ_REQ` registers from the CPU. The core
+  clock goes up to 80 (1012.5 MHz) four steps at a time; the others follow at 97, 99 and 90 % and never go below the
+  VBIOS's multiplier. They rise before the core clock and fall after it. Each request is read before and after it is
+  written, and an unexpected word ends the move. The requests are also read when there is no move to make. A move that
+  broke off is finished downwards. Whose word is in each request is tracked per request, apart from the thermal
+  recovery: a request is this driver's only while it holds the word this driver last read back from it, or the word of a
+  write that went out and was not read back. Any other word is somebody else's and is not written; a move, or the
+  readback of a write, that meets one gives the request up, and it is this driver's again only once it holds the VBIOS's
+  word. When the core request can hold a word of this driver that is not an end of the move before (the VBIOS's word
+  after such a refusal, or a restore whose readback failed), `settle()` and `stop()` put every clock back to the VBIOS's
+  first, because finishing that move would write its end over the VBIOS's word in one write. From 80 °C, or without a
+  temperature, the clocks go back to the VBIOS's until the chip is at 70 °C, also when that move broke off. When a step
+  of that way back breaks off, at any request and whether or not the core clock had fallen, `settle()` tries to put
+  every request of this driver back to the VBIOS's words at once, as `stop()` does, and returns the error. The core
+  clock goes first: if it cannot be read, holds somebody else's word or does not take its VBIOS word, the other requests
+  are not written and can stay raised until a later call puts the core clock back. Once the core clock is back, a
+  follower that is refused or cannot be read does not hold the others up on that call, and while the card is hot a
+  restore that broke off is retried request by request, also while a follower is refused. A call of `settle()` on a card
+  that is not hot first checks every request and writes nothing while one holds somebody else's word, so a foreign
+  follower then also keeps the other followers raised, even with the core clock at its VBIOS word; `stop()`, or a hot
+  call, retries the restore. No voltage regulator is written. A card whose four requests are not the known words of the
+  VBIOS is left alone. No runtime path calls it yet.
+- **Why:** no clock request to this card's PMU firmware is known to be safe, and at the VBIOS's 405 MHz a P100 is about
+  three times slower than it can be. The limit is a clock at which stock needs no more voltage than the VBIOS sets: in 97
+  points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value only above
+  multiplier 85.
+- **Stock's likely reason:** Guess: a closed loop can use the lowest voltage for each clock, and all of the card's power.
+- **Suspect it when:** once a runtime path calls it, results are wrong or the graphics engine reports faults on a P100
+  that computes correctly at the VBIOS's clocks, or a P100 is slower than with the stock driver.
+- **Code:** `src/nvidia/src/gpu/gp100_open_loop.rs`, comment `stock divergence SD-5140`.
+- **Status:** open.
+
 ### SD-281: the clock-domain info of GV100 and Tesla P4/P40 names no voltage/frequency points
 
 - **Stock:** `0x20809029` gives two indices per clock domain into a list of voltage/frequency points. `_nv019506rm` sets
