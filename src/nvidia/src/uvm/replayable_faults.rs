@@ -579,6 +579,11 @@ impl CancelledFault {
 /// entry is ever consumed without space to retain its recovery identity.
 pub const MAX_QUEUED_CANCELLED_FAULTS: usize = 16;
 
+/// How many times a drain cancel waits for an unread packet the GPU has not finished writing before it goes out anyway
+/// ([`ReplayableFaultRing::drain_deferrals`]). The GPU finishes the write within microseconds, so one pass is
+/// normally enough; the bound keeps a packet that never completes from holding the cancel back for ever.
+const MAX_DRAIN_DEFERRALS: u8 = 4;
+
 /// Outcome of one `service_batch` pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServiceSummary {
@@ -682,6 +687,10 @@ pub struct ReplayableFaultRing {
     /// A `NoRange` identity was held back by the drain on an earlier pass: the next pass either
     /// confirms more (and keeps holding) or confirms nothing new (and cancels what is held).
     drain_stalled: bool,
+    /// Drain cancels deferred since the last one went out, each because the unread-refault read stopped at a packet the
+    /// GPU had not finished writing (CodeRabbit comment 5122987844): `REPLAY_CANCEL_GLOBAL` would end that access
+    /// without its identity queued. Bounded by [`MAX_DRAIN_DEFERRALS`]; cleared when a drain cancel goes out.
+    drain_deferrals: u8,
 }
 
 impl Default for ReplayableFaultRing {
@@ -725,6 +734,7 @@ impl ReplayableFaultRing {
             released: [CancelledFault::empty(); MAX_QUEUED_CANCELLED_FAULTS],
             released_len: 0,
             drain_stalled: false,
+            drain_deferrals: 0,
         }
     }
 
@@ -763,6 +773,7 @@ impl ReplayableFaultRing {
         self.carried_len = 0;
         self.released_len = 0;
         self.drain_stalled = false;
+        self.drain_deferrals = 0;
     }
 
     /// Resets all software state to match [`Self::new`] in place, avoiding large
@@ -1112,7 +1123,8 @@ impl ReplayableFaultRing {
     /// pass and the next. Fatal identities never enter the carry: the carry's re-check asks the
     /// mapper, and a fatal fault must not go through the mapper. Bounded by the carry's free
     /// capacity; a fetch that stalls on a packet the GPU has not finished writing stops the read
-    /// and GET never passes it. Returns `(raw_fetched, coalesced_count)` read here.
+    /// and GET never passes it. Returns `(raw_fetched, coalesced_count, complete)` read here: `complete` is false when
+    /// the read stopped at such a packet, whose access a global cancel would end without its identity.
     fn carry_unread_refaults(
         &mut self,
         io: &mut impl RegisterIo,
@@ -1121,9 +1133,10 @@ impl ReplayableFaultRing {
         mapper: &mut impl FaultPageMapper,
         cancelled: &mut u32,
         first_cancelled: &mut Option<CoalescedFault>,
-    ) -> Result<(u32, usize), NvStatus> {
+    ) -> Result<(u32, usize, bool), NvStatus> {
         let mut raw = 0u32;
         let mut coalesced = 0usize;
+        let mut complete = true;
         // A packet whose page maps takes no carry slot, so the loop can go on past a full batch of them; it reads at
         // most one ring's worth of packets.
         // Each packet read takes a carry slot or a released slot, so the read is bounded by the free slots of both:
@@ -1181,6 +1194,7 @@ impl ReplayableFaultRing {
             if again.coalesced_count == 0 {
                 // The fetch stalled on a packet the GPU has not finished writing; GET must not
                 // pass it, and the access it belongs to is left for a later pass.
+                complete = false;
                 break;
             }
             for fault in &scratch[..again.coalesced_count] {
@@ -1216,7 +1230,7 @@ impl ReplayableFaultRing {
                 }
             }
         }
-        Ok((raw, coalesced))
+        Ok((raw, coalesced, complete))
     }
 
     /// Whether a cancelled fault of a channel that `is_member` accepts still waits for its recovery.
@@ -2246,7 +2260,7 @@ impl ReplayableFaultRing {
         // reachable waiting access, so holding the confirmed range-less identities back any
         // longer only defers them for ever while the ring keeps refaulting. Move them to the
         // recovery queue and cancel; a full carry cancels too, it can hold no more.
-        let drain_cancel = confirmed
+        let mut drain_cancel = confirmed
             && confirm_complete
             && self.drain_stalled
             && (!carry_grew || self.carried_len as usize >= MAX_QUEUED_CANCELLED_FAULTS);
@@ -2263,8 +2277,8 @@ impl ReplayableFaultRing {
                 &mut cancelled,
                 &mut first_cancelled,
             );
-            let (extra_raw, extra_coalesced) = match drained {
-                Ok(pair) => pair,
+            let (extra_raw, extra_coalesced, complete) = match drained {
+                Ok(read) => read,
                 // A refetch that fails part way through the drain leaves its partial progress in
                 // the ring state — the fatal packets it consumed are queued and counted by
                 // `queue_fatal`, the refaults it read are held by the carry — while this pass's
@@ -2294,6 +2308,23 @@ impl ReplayableFaultRing {
             };
             raw_fetched = raw_fetched.saturating_add(extra_raw);
             coalesced_count = coalesced_count.saturating_add(extra_coalesced);
+            // The read stopped at a packet the GPU has not finished writing. Its access waits, and the drain's
+            // `REPLAY_CANCEL_GLOBAL` would end it with its identity unread (CodeRabbit comment 5122987844). When
+            // nothing else owes a cancel, defer the drain's: the carry stays held and `drain_stalled` set, and the
+            // replay the carried accesses wait on is owed, so the next pass reads the finished packet and drains
+            // again. Bounded by `MAX_DRAIN_DEFERRALS`, after which the cancel goes out as before.
+            if !complete
+                && cancelled == 0
+                && !self.pending_cancel_global
+                && self.drain_deferrals < MAX_DRAIN_DEFERRALS
+            {
+                self.drain_deferrals += 1;
+                drain_cancel = false;
+                self.pending_replay_start = true;
+                self.record_pending_replay_pdb(None, true);
+            } else {
+                self.drain_deferrals = 0;
+            }
         }
         // Every pass that issues a global cancel moves the carried identities to the recovery
         // queue first: `REPLAY_CANCEL_GLOBAL` names no fault, so it ends every waiting access,
@@ -3634,7 +3665,7 @@ mod tests {
         };
         let mut cancelled = 0;
         let mut first = None;
-        let (raw, _) = ring_state
+        let (raw, _, _) = ring_state
             .carry_unread_refaults(
                 &mut gpu,
                 &mut buf,
@@ -3752,7 +3783,7 @@ mod tests {
         let mut scratch = [CoalescedFault::empty(); 8];
         let mut mapper = Ranges { open: true };
         let (mut cancelled, mut first) = (0, None);
-        let (raw, _) = ring_state
+        let (raw, _, _) = ring_state
             .carry_unread_refaults(
                 &mut gpu,
                 &mut buf,
@@ -3800,7 +3831,7 @@ mod tests {
         gpu.inner.inner.writes.clear();
         let mut scratch = [CoalescedFault::empty(); 8];
         let (mut cancelled, mut first) = (0, None);
-        let (raw, _) = ring_state
+        let (raw, _, _) = ring_state
             .carry_unread_refaults(
                 &mut gpu,
                 &mut buf,
@@ -3859,7 +3890,7 @@ mod tests {
                 make_pkt(0x3_fbfd_4000, 0xdead_0000_0000 + slot * 0x1000, 2, 0, true);
         }
         gpu.inner.inner.put = 0;
-        let (raw, _) = ring_state
+        let (raw, _, _) = ring_state
             .carry_unread_refaults(
                 &mut gpu,
                 &mut buf,
@@ -4081,7 +4112,7 @@ mod tests {
         let mut scratch = [CoalescedFault::empty(); 8];
         let mut mapper = Ranges { open: true };
         let (mut cancelled, mut first) = (0, None);
-        let (raw, _) = ring_state
+        let (raw, _, _) = ring_state
             .carry_unread_refaults(
                 &mut gpu,
                 &mut buf,
@@ -4596,6 +4627,114 @@ mod tests {
             recovered.contains(&(0x3_fbfd_8000, 0xdead_beef_1000)),
             "the global cancel ended B's access without queueing its identity: {recovered:?}"
         );
+    }
+
+    /// A carried and B waiting, both without a range (CodeRabbit comment 5122987844). A is carried from an earlier pass
+    /// and the drain hold-back is satisfied. The confirming replay brings back A's refault and then B's; the capped
+    /// refetch confirms A again, so the drain fires and reads B's refault before its cancel. With `b_unfinished`, B's
+    /// refault is a packet the GPU has not finished writing when the drain reaches it, and the GPU finishes it before
+    /// the next pass. Each later replay brings A's and B's refaults back while their accesses wait, and none after the
+    /// first `REPLAY_CANCEL_GLOBAL`, which ends every waiting access. Returns the identities the first global cancel
+    /// delivered to RC recovery and the number of the pass that issued it.
+    fn drain_beside_b(b_unfinished: bool, deferrals_used: u8) -> (Vec<(u64, u64)>, usize) {
+        let a = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let b = make_pkt(0x3_fbfd_8000, 0xdead_beef_1000, 2, 0, true);
+        // Slot 0 holds A's packet for the first fetch; every replay exposes two more slots, A's refault then B's.
+        let template = [a, a, b, a, b, a, b, a];
+        let ring_size = 8u32;
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 0,
+            refaults_each: 2,
+            put_mod: ring_size,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state
+            .enable(&mut gpu, 0x5000_0000, ring_size, false)
+            .unwrap();
+        let mut carried = CoalescedFault::empty();
+        carried.inst_ptr = 0x3_fbfd_4000;
+        carried.page_va = 0xdead_beef_0000;
+        assert!(ring_state.carry_cancelled(&carried));
+        ring_state.drain_stalled = true;
+        ring_state.drain_deferrals = deferrals_used;
+        let mut buf = template;
+        if b_unfinished {
+            // B's refault, the slot the drain reads, is still being written.
+            buf[2] = [0; 8];
+        }
+        gpu.inner.put = 1;
+        // Capacity one: the confirming refetch reads A's refault and leaves B's unread.
+        let mut scratch = [CoalescedFault::empty(); 1];
+        let mut recovered: Vec<(u64, u64)> = Vec::new();
+        for pass in 0..8 {
+            if pass > 0 {
+                // The GPU has finished every packet, and the waiting accesses fault again at each replay.
+                buf.copy_from_slice(&template);
+            }
+            gpu.inner.writes.clear();
+            ring_state
+                .service_batch_with_cancel_delivery(
+                    &mut gpu,
+                    &mut buf,
+                    &mut scratch,
+                    &mut OneLivePage,
+                    false,
+                )
+                .unwrap();
+            while let Some(summary) = ring_state.take_ready_cancelled(true) {
+                let fault = summary.first_cancelled.unwrap();
+                recovered.push((fault.inst_ptr, fault.page_va));
+            }
+            if gpu.inner.writes.contains(&CANCEL_GLOBAL) {
+                return (recovered, pass);
+            }
+        }
+        panic!("the drain never cancelled: {recovered:?}");
+    }
+
+    /// B's refault is written when the drain reaches it: the drain carries it, and the one cancel delivers A and B.
+    #[test]
+    fn a_drain_beside_a_finished_refault_cancels_both_identities() {
+        let (recovered, pass) = drain_beside_b(false, 0);
+        assert_eq!(pass, 0);
+        assert!(
+            recovered.contains(&(0x3_fbfd_4000, 0xdead_beef_0000)),
+            "{recovered:?}"
+        );
+        assert!(
+            recovered.contains(&(0x3_fbfd_8000, 0xdead_beef_1000)),
+            "{recovered:?}"
+        );
+    }
+
+    /// B's refault is still being written when the drain reaches it (CodeRabbit comment 5122987844). The drain must not
+    /// cancel then: `REPLAY_CANCEL_GLOBAL` would end B's access with its identity unread, and a cancelled access does
+    /// not fault again, so no later pass could confirm it. The cancel waits for the next pass, which reads the finished
+    /// packet, and its first cancel delivers A and B.
+    #[test]
+    fn a_drain_beside_an_unfinished_refault_defers_its_cancel_until_both_identities_are_held() {
+        let (recovered, pass) = drain_beside_b(true, 0);
+        assert!(pass > 0, "the drain cancelled with B's refault unfinished");
+        assert!(
+            recovered.contains(&(0x3_fbfd_4000, 0xdead_beef_0000)),
+            "{recovered:?}"
+        );
+        assert!(
+            recovered.contains(&(0x3_fbfd_8000, 0xdead_beef_1000)),
+            "the global cancel ended B's access without its identity: {recovered:?}"
+        );
+    }
+
+    /// The deferral is bounded: a drain that has already waited `MAX_DRAIN_DEFERRALS` passes for an unfinished packet
+    /// cancels what it holds, as before, rather than holding the carry back for ever.
+    #[test]
+    fn a_drain_cancel_waits_a_bounded_number_of_passes_for_an_unfinished_refault() {
+        let (recovered, pass) = drain_beside_b(true, MAX_DRAIN_DEFERRALS);
+        assert_eq!(pass, 0);
+        assert_eq!(recovered, std::vec![(0x3_fbfd_4000, 0xdead_beef_0000)]);
     }
 
     /// The Major livelock (CodeRabbit comment 5098211254) at the queue's capacity: more range-less accesses wait than
