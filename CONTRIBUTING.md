@@ -163,9 +163,11 @@ launch the VBIOS corpus parsers: their process-group support requires
 Python 3.11 or newer.
 Use Python 3.12 to match CI.
 
-`make check` also needs the host assembler and ELF tools from `binutils`:
-the kernel-module checker fixtures invoke tools such as `as` and `objdump`
-even when you are not building the driver module.
+`make check` also needs the host assembler and ELF tools from `binutils`, and
+`modinfo` and `modprobe` from `kmod`: the kernel-module checker fixtures invoke
+tools such as `as`, `objdump` and `modinfo` even when you are not building the
+driver module. A container image may lack `kmod`. Without `modinfo`,
+`test_gate_cases.py` stops with a `JSONDecodeError` that does not name it.
 
 ```sh
 make check                                           # cargo fmt, clippy, lib tests and generated-file checks
