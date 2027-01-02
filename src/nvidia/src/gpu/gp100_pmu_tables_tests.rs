@@ -809,9 +809,8 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 
 #[test]
 fn vfe_var_dependencies_follow_minmax_and_compare_chains() {
-    let equ = |i: usize| {
-        VFE + VFE_HEADER_BYTES + VFE_VARS * VFE_VARIABLE_BYTES + i * VFE_EQUATION_BYTES
-    };
+    let equ =
+        |i: usize| VFE + VFE_HEADER_BYTES + VFE_VARS * VFE_VARIABLE_BYTES + i * VFE_EQUATION_BYTES;
     let e3 = 0x30 + 3 * 0x1e0;
     let buf = Image::new().emit_ok(2);
     assert_eq!(u64_at(&buf, e3 + 0x2c), 0x1c);
