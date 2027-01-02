@@ -731,6 +731,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_SET_POINT_IN0       0x0290U /* NVC37E..NVCC7E_SET_POINT_IN(0): (y << 16) | x */
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0298U
 #define NVDISP_WIN_SET_SIZE_OUT        0x02a4U
+/* Turing (NVC57E) SW method for HW bug 2193096 (580.178.04 clc57esw.h / nvkms-evo3.c). */
+#define NVC57E_SW_SET_MCLK_SWITCH      0x02b4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
 /* NVC37E/NVC67E/NVC97E_SET_PRESENT_CONTROL (0x0308):
  * bits [3:0] = MIN_PRESENT_INTERVAL, bits [6:4] = BEGIN_MODE (0=NON_TEARING, 1=IMMEDIATE). */
@@ -1069,6 +1071,7 @@ struct nv_rs_kms_head_state {
 	/* The last window update sent turned the window off. False = it may hold a surface, also one from
 	 * before this driver. */
 	bool hw_win_off;
+	bool hw_win_has_surface; /* true once this driver has sent a non-NULL surface flip without a later window-off */
 	bool hw_win_off_unconfirmed; /* sent, but not seen to take effect: the window may still show the old surface */
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
@@ -6259,15 +6262,30 @@ static void kms_hw_push_window_off(struct nv_rs_kms_device *dev, u32 head)
 			addr ? NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_OFFSET_ISO0, 0U);
 }
 
+/* Window ring space a commit reserves: Turing adds 16 B for the two SW_SET_MCLK_SWITCH bookends (SD-51). */
+static u32 kms_win_commit_bytes(const struct nv_rs_kms_device *dev)
+{
+	return NVDISP_WIN_COMMIT_BYTES + (dev->caps.window_channel_class == 0xc57eU ? 16U : 0U);
+}
+
 static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head, void __iomem *win_ctrl, bool win_off)
 {
 	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+	/* Turing (NVC57D/NVC57E) HW bug 2193096 (580.178.04 nvkms-evo3.c EvoFlipTransitionWARC5 /
+	 * UpdateWindowC3, clc57esw.h): bookend UPDATE with NVC57E_SW_SET_MCLK_SWITCH FALSE -> TRUE
+	 * whenever a window transitions between NULL and non-NULL surface. */
+	bool transition_war = dev->caps.window_channel_class == 0xc57eU &&
+			      (win_off ? !hs->hw_win_off : !hs->hw_win_has_surface);
 
-	/* stock divergence SD-51: no SW_SET_MCLK_SWITCH around the UPDATE when a surface comes or goes. */
+	if (transition_war)
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVC57E_SW_SET_MCLK_SWITCH, 0x0U);
 	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_UPDATE, 0x1U);
+	if (transition_war)
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVC57E_SW_SET_MCLK_SWITCH, 0x1U);
 	nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
 	/* Set when sent, not when latched: after a timed out wait the methods are still in the ring. */
 	hs->hw_win_off = win_off;
+	hs->hw_win_has_surface = !win_off;
 	hs->hw_win_off_unconfirmed = win_off;
 }
 
@@ -6285,7 +6303,7 @@ static void kms_hw_detach_window(struct nv_rs_kms_device *dev, u32 head)
 	if (!kms_hw_window_usable(dev, head))
 		return;
 	if (!hs->hw_win_off &&
-	    nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_COMMIT_BYTES)) {
+	    nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], kms_win_commit_bytes(dev))) {
 		kms_hw_push_window_off(dev, head);
 		kms_hw_kick_window_update(dev, head, win_ctrl, true);
 	}
@@ -10366,7 +10384,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	u32 crop_xy = 0U, crop_wh = 0U, hw_fmt = 0U;
 	struct nv_rs_surface_resolved surf = { 0 };
 	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off;
-	bool have_backing, have_surface, audio_returns;
+	bool have_backing, have_surface, audio_returns, win_surface_unchanged = false;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -10546,7 +10564,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
 	 * split from a Window update that times out with -EBUSY. */
 	if ((will_flip || win_off) &&
-	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_COMMIT_BYTES))
+	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], kms_win_commit_bytes(dev)))
 		return -EBUSY;
 
 	/* 1. Full Core modeset (ONLY on off->on, mode change, or connector change).
@@ -11016,6 +11034,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 * one the window keeps scanning out the previous surface. */
 			const struct nv_rs_kms_memory *m = commit->primary_mem;
 
+			win_surface_unchanged = true;
 			kms_fail(0, "head %u: flip without ContextDma (vidmem %d, no_scanout %d, pages %d, rm_mem 0x%x, dma 0x%llx): old surface stays",
 				 head, is_vid, m ? m->no_scanout : -1, m ? m->pages != NULL : -1,
 				 m ? m->rm_mem_handle : 0, (unsigned long long)commit->primary_dma_addr);
@@ -11040,7 +11059,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		kms_hw_push_window_off(dev, head);
 	}
 	if (will_flip || win_off) {
-		kms_hw_kick_window_update(dev, head, win_ctrl, win_off);
+		if (win_surface_unchanged) {
+			/* Pre-C9 flip without a ContextDma leaves the previous surface (or none) armed:
+			 * kick UPDATE without Turing MCLK bookends and keep the hw_win_* state on every
+			 * generation. Clearing hw_win_off here would record a window that is still off
+			 * as on, and clearing hw_win_off_unconfirmed would drop a pending wait (SD-51). */
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					NVDISP_WIN_UPDATE, 0x1U);
+			nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+		} else {
+			kms_hw_kick_window_update(dev, head, win_ctrl, win_off);
+		}
 		/* For immediate tearing flips, defer the window-channel idle wait until
 		 * after dev->commit_lock is released so a slow flip on one head does not
 		 * block commits on other heads (#1650). A window-off waits there too. */

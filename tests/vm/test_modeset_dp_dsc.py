@@ -2258,6 +2258,7 @@ struct nv_rs_kms_head_state {
     bool hw_10bpc;
     struct nv_rs_kms_mode_timings hw_mode;
     bool hw_win_off;
+    bool hw_win_has_surface;
     bool hw_audio_active;
     u32 hw_audio_dpy_id, hw_audio_cleanup_dpy_id;
     bool crc_notifier_ready;
@@ -2449,11 +2450,13 @@ def detach_head_core(source, detach_window=DETACH_WINDOW_STUB):
 
 def detach_window(source):
     return "\n".join((
+        extract_block(source, "#define NVC57E_SW_SET_MCLK_SWITCH", "\n"),
         extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n"),
         *(extract_function(source, signature) for signature in (
             "static bool nvdisp_poll_eq(", "static bool nvdisp_win_wait_off(",
             "static bool kms_hw_window_usable(", "static void kms_hw_push_window_off(",
-            "static void kms_hw_kick_window_update(", "static void kms_hw_detach_window(")),
+            "static u32 kms_win_commit_bytes(", "static void kms_hw_kick_window_update(",
+            "static void kms_hw_detach_window(")),
     ))
 
 
@@ -3162,6 +3165,7 @@ struct nv_rs_kms_head_state {{
     u32  hw_dpy_id, hw_sor;
     bool hw_dsc_enabled;
     bool hw_win_off;
+    bool hw_win_has_surface;
     struct {{ u32 hdisplay; }} hw_mode;
     bool crc_notifier_ready;
     bool crc_stop_pending;
@@ -4675,6 +4679,7 @@ typedef int32_t s32;
 #define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
 #define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
 #define NVDISP_WIN_UPDATE 0x0200U
+#define NVC57E_SW_SET_MCLK_SWITCH 0x02b4U
 #ifndef ETIMEDOUT
 #define ETIMEDOUT 110
 #endif
@@ -4724,7 +4729,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 struct nv_rs_kms_head_state {{
-    u8 active; u32 dpy_id, flip_seq; bool hw_win_off, hw_win_off_unconfirmed;
+    u8 active; u32 dpy_id, flip_seq; bool hw_win_off, hw_win_has_surface, hw_win_off_unconfirmed;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, hw_10bpc, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
@@ -5431,6 +5436,42 @@ int main(void) {{
             dev.ca_boot_dpy = 0U;
             c.enable = 1U; c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_pitch = 0U; c.fb_format = 0U;
             armed_reg = NULL;
+        }}
+        /* SD-51: on Turing (0xc57e), NULL -> surface and surface -> NULL flips bookend UPDATE with the MCLK switch. */
+        {{
+            dev.caps.window_channel_class = 0xc57eU;
+            memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+            c.enable = 1U;
+            c.primary_mem = NULL;
+            c.fb_width = c.fb_height = c.fb_pitch = c.fb_format = 0U;
+            clear_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(dev.heads[0].hw_win_off && !dev.heads[0].hw_win_has_surface);
+            assert(win_log_n >= 3U &&
+                   win_log[win_log_n - 3U].m == NVC57E_SW_SET_MCLK_SWITCH && win_log[win_log_n - 3U].d == 0U &&
+                   win_log[win_log_n - 2U].m == NVDISP_WIN_UPDATE && win_log[win_log_n - 2U].d == 1U &&
+                   win_log[win_log_n - 1U].m == NVC57E_SW_SET_MCLK_SWITCH && win_log[win_log_n - 1U].d == 1U);
+
+            /* Flip from off state emits both NVC57E_SW_SET_MCLK_SWITCH bookends. */
+            c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U; c.fb_format = 10U;
+            clear_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(!dev.heads[0].hw_win_off && dev.heads[0].hw_win_has_surface);
+            assert(win_log_n >= 3U &&
+                   win_log[win_log_n - 3U].m == NVC57E_SW_SET_MCLK_SWITCH && win_log[win_log_n - 3U].d == 0U &&
+                   win_log[win_log_n - 2U].m == NVDISP_WIN_UPDATE && win_log[win_log_n - 2U].d == 1U &&
+                   win_log[win_log_n - 1U].m == NVC57E_SW_SET_MCLK_SWITCH && win_log[win_log_n - 1U].d == 1U);
+
+            /* Steady-state second valid flip omits the bookends. */
+            clear_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(win_log_n >= 2U &&
+                   win_log[win_log_n - 1U].m == NVDISP_WIN_UPDATE && win_log[win_log_n - 1U].d == 1U &&
+                   win_log[win_log_n - 2U].m != NVC57E_SW_SET_MCLK_SWITCH);
+
+            dev.caps.window_channel_class = 0xc67eU;
+            c.primary_mem = NULL;
+            c.fb_width = c.fb_height = c.fb_pitch = c.fb_format = 0U;
         }}
         /* a head without a window channel has nothing to turn off */
         dev.win_ready[0] = false;
@@ -7573,6 +7614,7 @@ int main(void) {{
         set_cursor_fn = extract_function(source, "static long nv_rs_modeset_set_cursor_image(")
         set_lut_fn = extract_function(source, "static long nv_rs_modeset_set_lut(")
         win_commit_bytes_def = extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n")
+        sw_set_mclk_switch_def = extract_block(source, "#define NVC57E_SW_SET_MCLK_SWITCH", "\n")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -7656,7 +7698,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 struct nv_rs_kms_head_state {{
-    bool hw_active, hw_win_off, hw_win_off_unconfirmed, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, hw_10bpc, crc_notifier_ready, hw_audio_active;
+    bool hw_active, hw_win_off, hw_win_has_surface, hw_win_off_unconfirmed, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, hw_10bpc, crc_notifier_ready, hw_audio_active;
     u32 dpy_id, hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u32 cursor_surface_handle, lut_seq;
@@ -7866,8 +7908,10 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv
 #define msleep(ms) ((void)(ms))
 static bool ca_multi, ca_rgb8;
 {win_commit_bytes_def}
+{sw_set_mclk_switch_def}
 {extract_function(source, "static bool kms_hw_window_usable(")}
 {extract_function(source, "static void kms_hw_push_window_off(")}
+{extract_function(source, "static u32 kms_win_commit_bytes(")}
 {extract_function(source, "static void kms_hw_kick_window_update(")}
 {extract_function(source, "static bool ca_firmware_head(")}
 {extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
@@ -8302,6 +8346,147 @@ int main(void) {{
                 check=True,
             )
             self._run_probe(probe, "kms_enable_vblank_updates_vblank_irq_armed", cwd=tmp)
+
+    def test_turing_sw_set_mclk_switch_bookends_surface_transitions(self) -> None:
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        kick_fn = extract_function(source, "static void kms_hw_kick_window_update(")
+        commit_bytes_fn = extract_function(source, "static u32 kms_win_commit_bytes(")
+        mclk_def = extract_block(source, "#define NVC57E_SW_SET_MCLK_SWITCH", "\n")
+        update_def = extract_block(source, "#define NVDISP_WIN_UPDATE", "\n")
+        commit_bytes_def = extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n")
+        harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint32_t u32;
+#define __iomem
+#define NV_RS_KMS_MAX_HEADS 4U
+{update_def}
+{mclk_def}
+{commit_bytes_def}
+
+struct nv_rs_modeset_dma_buf {{ u32 unused; }};
+struct nv_rs_kms_head_state {{
+    bool hw_win_off;
+    bool hw_win_has_surface;
+    bool hw_win_off_unconfirmed;
+}};
+struct nv_rs_kms_device {{
+    struct {{ u32 window_channel_class; }} caps;
+    struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    u32 win_put[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+}};
+
+struct push_rec {{ u32 method; u32 val; }};
+static struct push_rec pushes[32];
+static u32 push_count;
+static u32 kick_count;
+static u32 last_kick_put;
+
+static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 method, u32 val) {{
+    (void)pb;
+    assert(push_count < 32U);
+    pushes[push_count].method = method;
+    pushes[push_count].val = val;
+    push_count++;
+    *put += 8U;
+}}
+
+static void nvdisp_pb_kickoff(void __iomem *ctrl, u32 put) {{
+    (void)ctrl;
+    kick_count++;
+    last_kick_put = put;
+}}
+
+{commit_bytes_fn}
+
+{kick_fn}
+
+static void assert_bookended(u32 start) {{
+    assert(push_count == start + 3U);
+    assert(pushes[start].method == NVC57E_SW_SET_MCLK_SWITCH && pushes[start].val == 0x0U);
+    assert(pushes[start + 1U].method == NVDISP_WIN_UPDATE && pushes[start + 1U].val == 0x1U);
+    assert(pushes[start + 2U].method == NVC57E_SW_SET_MCLK_SWITCH && pushes[start + 2U].val == 0x1U);
+}}
+
+static void assert_plain_update(u32 start) {{
+    assert(push_count == start + 1U);
+    assert(pushes[start].method == NVDISP_WIN_UPDATE && pushes[start].val == 0x1U);
+}}
+
+int main(void) {{
+    assert(NVC57E_SW_SET_MCLK_SWITCH == 0x02b4U);
+
+    struct nv_rs_kms_device dev;
+    memset(&dev, 0, sizeof(dev));
+    dev.caps.window_channel_class = 0xc57eU;
+    /* Turing reserves 144 B: room for the setup methods plus the two 8 B bookends. */
+    assert(kms_win_commit_bytes(&dev) == 144U);
+
+    /* 1. Turing fresh head -> first flip: bookended. */
+    u32 base = push_count;
+    kms_hw_kick_window_update(&dev, 0U, NULL, false);
+    assert_bookended(base);
+    assert(!dev.heads[0].hw_win_off && dev.heads[0].hw_win_has_surface && !dev.heads[0].hw_win_off_unconfirmed);
+    assert(kick_count == 1U && last_kick_put == 24U);
+
+    /* 2. Turing steady-state flip -> flip: plain UPDATE only. */
+    base = push_count;
+    kms_hw_kick_window_update(&dev, 0U, NULL, false);
+    assert_plain_update(base);
+    assert(!dev.heads[0].hw_win_off && dev.heads[0].hw_win_has_surface);
+
+    /* 3. Turing surface -> NULL (window off): bookended. */
+    base = push_count;
+    kms_hw_kick_window_update(&dev, 0U, NULL, true);
+    assert_bookended(base);
+    assert(dev.heads[0].hw_win_off && !dev.heads[0].hw_win_has_surface && dev.heads[0].hw_win_off_unconfirmed);
+
+    /* 4. Turing NULL -> NULL (repeated window off): plain UPDATE only. */
+    base = push_count;
+    kms_hw_kick_window_update(&dev, 0U, NULL, true);
+    assert_plain_update(base);
+    assert(dev.heads[0].hw_win_off && !dev.heads[0].hw_win_has_surface);
+
+    /* 5. Turing NULL -> surface (flip after off): bookended. */
+    base = push_count;
+    kms_hw_kick_window_update(&dev, 0U, NULL, false);
+    assert_bookended(base);
+    assert(!dev.heads[0].hw_win_off && dev.heads[0].hw_win_has_surface);
+
+    /* 6. Turing fresh head (unknown firmware surface) -> window off: bookended. */
+    base = push_count;
+    kms_hw_kick_window_update(&dev, 1U, NULL, true);
+    assert_bookended(base);
+    assert(dev.heads[1].hw_win_off && !dev.heads[1].hw_win_has_surface);
+
+    /* 7. Non-Turing classes never emit NVC57E_SW_SET_MCLK_SWITCH. */
+    const u32 other_classes[] = {{ 0xc37eU, 0xc67eU, 0xc97eU, 0xca7eU }};
+    for (u32 i = 0; i < 4U; i++) {{
+        memset(&dev, 0, sizeof(dev));
+        push_count = 0U;
+        dev.caps.window_channel_class = other_classes[i];
+        assert(kms_win_commit_bytes(&dev) == NVDISP_WIN_COMMIT_BYTES);
+        kms_hw_kick_window_update(&dev, 0U, NULL, false);
+        assert_plain_update(0U);
+        kms_hw_kick_window_update(&dev, 0U, NULL, true);
+        assert_plain_update(1U);
+    }}
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "turing_mclk_switch_probe"
+            subprocess.run(
+                [*cc_cmd(), "-std=c11", "-D__KERNEL__", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            self._run_probe(probe, "turing_sw_set_mclk_switch_bookends_surface_transitions", cwd=tmp)
 
     def test_dp_log_caps_deduplicates_per_device_and_display(self) -> None:
         source = MODESET_SOURCE.read_text()
