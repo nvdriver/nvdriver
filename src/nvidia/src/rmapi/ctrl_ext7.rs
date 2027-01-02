@@ -512,9 +512,7 @@ fn root_0104(params: &mut [u8]) -> NvStatus {
     zero_slice(&mut params[16..20]);
     let unk = b"Unknown\0";
     for base in [20usize, 52, 84, 116] {
-        for (i, &c) in unk.iter().enumerate() {
-            params[base + i] = core::hint::black_box(c);
-        }
+        crate::le::idx::copy(&mut params[base..base + unk.len()], unk);
     }
     zero_slice(&mut params[148..152]);
     status::OK
@@ -858,7 +856,7 @@ fn subdev_0806(params: &mut [u8]) -> NvStatus {
     if params.len() < 40 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let id = u16::from_le_bytes([params[0], params[1]]);
+    let id = crate::le::idx::u16(params, 0);
     if id == 0xffff {
         put_u16(params, 32, 0xfffb);
         put_u16(params, 34, 0xffff);
@@ -870,8 +868,8 @@ fn subdev_0806(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x2080110b` (`_nv057702rm`): `count = u32@0 == 0 || count > 0x40` -> `INVALID_PARAM_STRUCT`,
-/// else `OBJECT_NOT_FOUND`.
+/// FIFO_DISABLE_CHANNELS fallback returns INVALID_PARAM_STRUCT for a short block or word 0
+/// outside 1..=64, else OBJECT_NOT_FOUND. The GA10x route (`gsp_route`) reads the count at +4.
 #[inline(never)]
 fn subdev_110b(params: &mut [u8]) -> NvStatus {
     if params.len() < 536 {
@@ -1273,7 +1271,7 @@ fn root_0d06(params: &mut [u8]) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let op = u16::from_le_bytes([params[12], params[13]]);
+    let op = crate::le::idx::u16(params, 12);
     if op >= 8 {
         status::INVALID_ARGUMENT
     } else {
@@ -1577,3 +1575,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     };
     Some(st)
 }
+
+#[cfg(test)]
+#[path = "ctrl_ext7_tests.rs"]
+mod tests;

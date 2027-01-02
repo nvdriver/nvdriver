@@ -65,9 +65,9 @@ run_skip77_step() {
     esac
     return 0
 }
-# A heuristic check: PASS when its last output line contains CLEAN, WARN otherwise, both with that line. Never fails the run.
+# A heuristic check: PASS on successful exit with CLEAN in the last line, WARN otherwise. Never fails the run.
 run_warn_step() {
-    local n=$1 clean=$2 last
+    local n=$1 clean=$2 last status
     shift 2
     # the log of an earlier run must not stand in for this one's; `true`, because a failed redirection of `:` ends dash
     if ! true 2>/dev/null >"$LOGS/$n.log"; then
@@ -75,7 +75,12 @@ run_warn_step() {
         return 0
     fi
     "$@" >"$LOGS/$n.log" 2>&1
+    status=$?
     last=$(tail -n 1 "$LOGS/$n.log")
+    if [ "$status" -ne 0 ]; then
+        echo "WARN $n: exited with status $status (see $LOGS/$n.log)"
+        return 0
+    fi
     case $last in
         *"$clean"*) echo "PASS $n: $last" ;;
         *) echo "WARN $n: ${last:-no output} (see $LOGS/$n.log)" ;;
@@ -167,8 +172,8 @@ stop_steps() {
 
 STATUS=() # exit status of each step that ended; "skipped" when its gate did not pass
 run_steps() {
-    local n=${#NAME[@]} i dep best pid status shown=0 cpus_free=$JOBS gib_free=0 key value
-    local -a rank=() state=() why=() began=() gone=() STEP_PID=()
+    local n=${#NAME[@]} i dep best pid candidate status shown=0 cpus_free=$JOBS gib_free=0 key value
+    local -a rank=() state=() why=() began=() STEP_PID=()
     local t0=${EPOCHREALTIME/[.,]/}
     local -A held=()
     while read -r key value _; do [ "$key" != MemAvailable: ] || gib_free=$((value / 1048576 - 1)); done 2>/dev/null </proc/meminfo
@@ -214,7 +219,8 @@ run_steps() {
                 # list is still open after the write, `supervise` will read a complete record; if not, do not start.
                 start_time "$BASHPID" && echo "$STARTED" >"$RUN_DIR/groups/$BASHPID" && [ -d "$RUN_DIR/groups" ] || exit 1
                 eval "run_${KIND[i]} ${NAME[i]} ${CMD[i]}" 5>&-
-                echo "$i $?" >&5
+                printf '%s\n' "$?" >"$RUN_DIR/$i.status" || exit 1
+                printf '\n' >&5
             ) >"$RUN_DIR/$i" </dev/null &
             PID_STEP[$!]=$i STEP_PID[i]=$!
             start_time "$!"
@@ -226,25 +232,23 @@ run_steps() {
             continue
         fi
         ((${#PID_STEP[@]})) || break
-        # Each step writes its number and status to the pipe. `read` gives up after a second to look for a request to
-        # stop, and for a step that was killed before it could write.
-        if read -r -t 1 i status <&4; then
-            [ "${state[i]}" = running ] || continue
-        else
-            i= dep=" $(jobs -rp | tr '\n' ' ')"
-            for pid in "${!PID_STEP[@]}"; do
+        # The pipe only wakes the scheduler. A timed read can consume a notification without reporting it.
+        read -r -t 1 <&4 || :
+        # Look for dead workers before reading statuses so a worker that just finished has a chance to report.
+        i= dep=" $(jobs -rp | tr '\n' ' ')"
+        for pid in "${!PID_STEP[@]}"; do
+            candidate=${PID_STEP[$pid]}
+            if ! read -r status 2>/dev/null <"$RUN_DIR/$candidate.status"; then
                 [[ $dep != *" $pid "* ]] || continue
-                # it wrote before it ended, so only a second empty read in a row proves that there is no message
-                [ -n "${gone[PID_STEP[$pid]]:-}" ] || { gone[PID_STEP[$pid]]=1; continue; }
-                i=${PID_STEP[$pid]}
                 wait "$pid"
                 status=$?
                 [ "$status" -ne 0 ] || status=1
                 stop_steps "$pid" # what it started may still run, and its lock is released below
-                break
-            done
-            [ -n "$i" ] || continue
-        fi
+            fi
+            i=$candidate
+            break
+        done
+        [ -n "$i" ] || continue
         unset "PID_STEP[${STEP_PID[i]}]"
         echo ended >"$RUN_DIR/groups/${STEP_PID[i]}"
         STATUS[i]=$status state[i]=ended value=$(((${EPOCHREALTIME/[.,]/} - t0) / 100000))
@@ -306,9 +310,9 @@ gib=4 secs=50 step clippy env CARGO_TARGET_DIR=target/validate-clippy cargo clip
 lock=cargo cpus=2 gib=6 secs=80 step test cargo test --workspace
 step validate_all_summary python3 tests/offline/test_validate_all_summary.py
 secs=6 step validate_all_parallel python3 tests/offline/test_validate_all_parallel.py
-# Stock clock-gating oracle: exit 2 (SKIP) when Unicorn, pyelftools or the 580.178.04 object
+# Stock oracles: exit 2 (SKIP) when Unicorn, pyelftools or the 580.178.04 object
 # is unavailable, as tools/gp106/check.sh does; an oracle mismatch still fails (exit 1).
-clock_gating_oracle() {
+stock_oracle_preflight() {
     if ! "$ORACLE_PYTHON" -c 'import unicorn, elftools' >/dev/null 2>&1; then
         echo "SKIP: $ORACLE_PYTHON cannot import Unicorn and pyelftools (set REA_PYTHON to run)"
         return 2
@@ -317,10 +321,18 @@ clock_gating_oracle() {
         echo "SKIP: reference 580.178.04 object not found (set NV_RS_580_BINARY to run)"
         return 2
     fi
+}
+clock_gating_oracle() {
+    stock_oracle_preflight || return 2
     "$ORACLE_PYTHON" tools/check_gpu_clock_gating_binary.py --chip-hal "$1" --check || return 1
+}
+gp106_acr_oracle() {
+    stock_oracle_preflight || return 2
+    "$ORACLE_PYTHON" tools/check_gpu_gp106_acr_binary.py || return 1
 }
 optional_step gpu_clock_gating_gv100 clock_gating_oracle 0x23
 optional_step gpu_clock_gating_gm200 clock_gating_oracle 0x1a
+optional_step gpu_gp106_acr_binary gp106_acr_oracle
 step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
 step generation_contributor_map python3 -B tools/generate_generation_guide.py --check
 step test_generation_contributor_map python3 -B tests/offline/test_generation_contributor_map.py
@@ -335,6 +347,11 @@ step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py
 step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs
 step ga10x_parity_cleanup python3 tests/vm/test_ga10x_core_parity_cleanup.py
 step gsp_radix3_adapter python3 tests/offline/test_gsp_radix3_adapter.py
+step sleep_buffer_adapter python3 tests/offline/test_sleep_buffer.py
+step nano_timer_adapter python3 tests/offline/test_nano_timer_adapter.py
+step sriov_reveal_adapter python3 tests/offline/test_sriov_reveal.py
+step rmapi_hold_out python3 tests/offline/test_rmapi_hold_out.py
+step thread_state_adapter python3 tests/offline/test_thread_state_adapter.py
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 secs=15 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
 cpus=0 secs=100 skip77_step ac_unplug_helpers bash tests/vm/test_ac_unplug_log_helpers.sh # exit 77 = parts skipped (no user systemd 254, noexec tmp); a syntax error (2) is a FAIL
@@ -345,6 +362,7 @@ needs=kernel_rlibs secs=7 step test_capture_verdict_tools python3 tests/offline/
 step desktop_output_route python3 tests/vm/test_desktop_output_route.py
 step connector_edid python3 tests/vm/test_connector_edid.py
 step drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
+step drm_prime_after_removal python3 tests/vm/test_drm_prime_after_removal.py
 step nvkms_boot_displays python3 tests/vm/test_nvkms_boot_displays.py
 step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
@@ -379,6 +397,7 @@ step check_silent_errors python3 tests/silent-errors/test_check_silent_errors.py
 secs=8 warn_step silent_errors "; 0 fatal" python3 tools/check_silent_errors.py --warn-only
 step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
 step test_drm_bar1_wc python3 tests/modeset/test_drm_bar1_wc.py
+step test_bar1_saved_state python3 tests/offline/test_bar1_saved_state.py
 needs=kernel_rlibs cpus=2 gib=2 secs=70 step modules make modules
 needs=kernel_rlibs gib=2 secs=40 step audit make -C src/nvidia audit-codegen
 needs=audit step native_codegen python3 tools/check_native_codegen.py

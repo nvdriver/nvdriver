@@ -117,15 +117,15 @@ pub fn find_post_pci_rom_offset(rom: &[u8]) -> usize {
         if rom[off] != 0x55 || rom[off + 1] != 0xaa {
             break;
         }
-        let pcir_rel = u16::from_le_bytes([rom[off + 0x18], rom[off + 0x19]]) as usize;
+        let pcir_rel = crate::le::idx::u16(rom, off + 0x18) as usize;
         let pcir = off.saturating_add(pcir_rel);
         if pcir + 0x18 > rom.len() {
             break;
         }
-        if &rom[pcir..pcir + 4] != b"PCIR" {
+        if !crate::le::idx::eq(&rom[pcir..pcir + 4], b"PCIR") {
             break;
         }
-        let image_blocks = u16::from_le_bytes([rom[pcir + 0x10], rom[pcir + 0x11]]) as usize;
+        let image_blocks = crate::le::idx::u16(rom, pcir + 0x10) as usize;
         let indicator = rom[pcir + 0x15];
         if image_blocks == 0 {
             break;
@@ -137,6 +137,40 @@ pub fn find_post_pci_rom_offset(rom: &[u8]) -> usize {
         }
     }
     off
+}
+
+#[derive(Clone, Copy)]
+enum InfoRomTag {
+    Img,
+    Obd,
+    Oem,
+    Ecc,
+    Pbl,
+    Rrl,
+    Pwr,
+    Bbx,
+}
+
+fn decode_inforom_tag(tag: &[u8; 3]) -> Option<InfoRomTag> {
+    if crate::le::idx::eq(tag, b"IMG") {
+        Some(InfoRomTag::Img)
+    } else if crate::le::idx::eq(tag, b"OBD") {
+        Some(InfoRomTag::Obd)
+    } else if crate::le::idx::eq(tag, b"OEM") {
+        Some(InfoRomTag::Oem)
+    } else if crate::le::idx::eq(tag, b"ECC") {
+        Some(InfoRomTag::Ecc)
+    } else if crate::le::idx::eq(tag, b"PBL") {
+        Some(InfoRomTag::Pbl)
+    } else if crate::le::idx::eq(tag, b"RRL") {
+        Some(InfoRomTag::Rrl)
+    } else if crate::le::idx::eq(tag, b"PWR") {
+        Some(InfoRomTag::Pwr)
+    } else if crate::le::idx::eq(tag, b"BBX") {
+        Some(InfoRomTag::Bbx)
+    } else {
+        None
+    }
 }
 
 /// Parses an InfoROM image from a full ROM/SPI byte slice.
@@ -156,8 +190,8 @@ pub fn scan_inforom_from_bytes(rom: &[u8]) -> LiveInfoRom {
     // Pass 1: probe starting from post-PCI-ROM boundary in 256-byte steps.
     let mut off = start_hint & !0xffusize;
     while off + 16 <= rom.len() {
-        if &rom[off..off + 3] == b"ROM" {
-            let sz = u16::from_le_bytes([rom[off + 5], rom[off + 6]]) as usize;
+        if crate::le::idx::eq(&rom[off..off + 3], b"ROM") {
+            let sz = crate::le::idx::u16(rom, off + 5) as usize;
             if sz >= 16 && off + sz <= rom.len() && inforom_verify_checksum(&rom[off..off + sz]) {
                 rom_dir_off = Some(off);
                 break;
@@ -171,8 +205,8 @@ pub fn scan_inforom_from_bytes(rom: &[u8]) -> LiveInfoRom {
     if rom_dir_off.is_none() {
         let mut scan = 0usize;
         while scan + 16 <= rom.len() {
-            if &rom[scan..scan + 3] == b"ROM" {
-                let sz = u16::from_le_bytes([rom[scan + 5], rom[scan + 6]]) as usize;
+            if crate::le::idx::eq(&rom[scan..scan + 3], b"ROM") {
+                let sz = crate::le::idx::u16(rom, scan + 5) as usize;
                 if sz >= 16
                     && scan + sz <= rom.len()
                     && inforom_verify_checksum(&rom[scan..scan + sz])
@@ -205,45 +239,45 @@ pub fn scan_inforom_from_bytes(rom: &[u8]) -> LiveInfoRom {
         let obj_off = dir_base.saturating_add(entry.offset as usize);
         if obj_off + 8 <= rom.len() {
             let slice = &rom[obj_off..];
-            match &entry.object_type {
-                b"IMG" => {
+            match decode_inforom_tag(&entry.object_type) {
+                Some(InfoRomTag::Img) => {
                     if let Ok(v) = parse_inforom_img(slice) {
                         info.img = Some(v);
                     }
                 }
-                b"OBD" => {
+                Some(InfoRomTag::Obd) => {
                     if let Ok(v) = parse_inforom_obd(slice) {
                         info.obd = Some(v);
                     }
                 }
-                b"OEM" => {
+                Some(InfoRomTag::Oem) => {
                     if let Ok(v) = parse_inforom_oem(slice) {
                         info.oem = Some(v);
                     }
                 }
-                b"ECC" => {
+                Some(InfoRomTag::Ecc) => {
                     if let Ok(v) = parse_inforom_ecc(slice) {
                         info.ecc = Some(v);
                     }
                 }
-                b"PBL" => {
+                Some(InfoRomTag::Pbl) => {
                     if let Ok(v) = parse_inforom_pbl(slice) {
                         info.pbl = Some(v);
                     }
                 }
-                b"RRL" => {
+                Some(InfoRomTag::Rrl) => {
                     if let Ok(v) = parse_inforom_rrl(slice) {
                         info.rrl = Some(v);
                     }
                 }
-                b"PWR" => {
+                Some(InfoRomTag::Pwr) => {
                     if let Ok(v) = parse_inforom_pwr(slice) {
                         info.pwr = Some(v);
                     }
                 }
-                b"BBX" => {
-                    let sz = u16::from_le_bytes([slice[5], slice[6]]) as usize;
-                    if &slice[0..3] == b"BBX"
+                Some(InfoRomTag::Bbx) => {
+                    let sz = crate::le::idx::u16(slice, 5) as usize;
+                    if crate::le::idx::eq(&slice[0..3], b"BBX")
                         && sz >= 8
                         && sz <= slice.len()
                         && inforom_verify_checksum(&slice[..sz])
@@ -253,7 +287,7 @@ pub fn scan_inforom_from_bytes(rom: &[u8]) -> LiveInfoRom {
                         info.bbx_subversion = slice[4];
                     }
                 }
-                _ => {}
+                None => {}
             }
         }
         i += 1;
@@ -275,9 +309,8 @@ pub fn read_prom_bytes<R: RegisterIo>(regs: &mut R, prom_offset: usize, out: &mu
             Ok(w) => w,
             Err(_) => return false,
         };
-        let bytes = word.to_le_bytes();
         let lane = (prom_offset + i) & 3usize;
-        out[i] = bytes[lane];
+        out[i] = (word >> (lane * 8)) as u8;
         i += 1;
     }
     true
@@ -298,6 +331,12 @@ pub struct InfoRomScanScratch {
     pub pbl: crate::gpu::vbios_devinit::PblEntries,
     pub ecc_v41_valid: bool,
     pub ecc_v41_entries: [[u32; 8]; 16],
+    /// True only when the last `scan_inforom_from_prom_with_scratch` completed the full BAR0 PROM
+    /// window with zero read errors and observed no `ROM`/`RFR`/`ROX` root directory signature.
+    pub flat_prom_no_rom_dir: bool,
+    /// Single-use carry from `read_legacy_inforom`'s stock VBIOS `ISBN`/`RI` locate walk into
+    /// `apply_live_inforom_retired_pages` (#3753); cleared on scan start and after consumption.
+    pub vbios_inforom_absent: bool,
 }
 
 impl InfoRomScanScratch {
@@ -309,6 +348,8 @@ impl InfoRomScanScratch {
             pbl: crate::gpu::vbios_devinit::PblEntries::new(),
             ecc_v41_valid: false,
             ecc_v41_entries: [[0u32; 8]; 16],
+            flat_prom_no_rom_dir: false,
+            vbios_inforom_absent: false,
         }
     }
 }
@@ -319,16 +360,43 @@ impl Default for InfoRomScanScratch {
     }
 }
 
+/// Returns whether `w0` starts with the PCI Expansion ROM signature (`0x55 0xaa`).
+pub(crate) const fn has_pci_rom_signature(w0: u32) -> bool {
+    (w0 & 0xffff) == 0xaa55
+}
+
+enum FlatDirLookup {
+    Found(usize, usize),
+    NotPresent,
+    Failed,
+}
+
 #[inline(never)]
 fn find_prom_dir_base_with_buf<R: RegisterIo>(
     regs: &mut R,
     hdr_buf: &mut [u8; 256],
-) -> Option<(usize, usize)> {
+) -> FlatDirLookup {
+    let Ok(first_w0) = regs.read32(NV_PROM_DATA_BASE as u32) else {
+        return FlatDirLookup::Failed;
+    };
+    let saw_pci_rom = has_pci_rom_signature(first_w0);
+    let mut saw_dir_sig = false;
     let mut off = 0usize;
     while off + 16 <= NV_PROM_WINDOW_BYTES {
-        let w0 = regs.read32((NV_PROM_DATA_BASE + off) as u32).ok()?;
-        if (w0 & 0x00ff_ffff) == 0x004d_4f52 {
-            let w1 = regs.read32((NV_PROM_DATA_BASE + off + 4) as u32).ok()?;
+        let w0 = if off == 0 {
+            first_w0
+        } else {
+            let Ok(v) = regs.read32((NV_PROM_DATA_BASE + off) as u32) else {
+                return FlatDirLookup::Failed;
+            };
+            v
+        };
+        let sig = w0 & 0x00ff_ffff;
+        if sig == 0x004d_4f52 {
+            saw_dir_sig = true;
+            let Ok(w1) = regs.read32((NV_PROM_DATA_BASE + off + 4) as u32) else {
+                return FlatDirLookup::Failed;
+            };
             let sz = ((w1 >> 8) & 0xffff) as usize;
             if sz >= 16
                 && sz <= hdr_buf.len()
@@ -336,12 +404,22 @@ fn find_prom_dir_base_with_buf<R: RegisterIo>(
                 && read_prom_bytes(regs, off, &mut hdr_buf[..sz])
                 && inforom_verify_checksum(&hdr_buf[..sz])
             {
-                return Some((off, sz));
+                return FlatDirLookup::Found(off, sz);
             }
+        } else if sig == 0x0052_4652 || sig == 0x0058_4f52 {
+            // Alternate InfoROM root directory tags (`RFR`, `ROX`): keep scanning for `ROM`,
+            // but never classify this PROM as cleanly free of flat InfoROM directories.
+            saw_dir_sig = true;
         }
         off += 256;
     }
-    None
+    if saw_dir_sig || !saw_pci_rom {
+        return FlatDirLookup::Failed;
+    }
+    match regs.read32(NV_PROM_DATA_BASE as u32) {
+        Ok(end_w0) if has_pci_rom_signature(end_w0) => FlatDirLookup::NotPresent,
+        _ => FlatDirLookup::Failed,
+    }
 }
 
 use crate::le::idx::copy as copy_bytes_novecc;
@@ -357,10 +435,10 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
     ecc_v41_out: Option<(&mut bool, &mut [[u32; 8]; 16])>,
 ) {
     let mut hdr = [0u8; 8];
-    if !read_prom_bytes(regs, obj_off, &mut hdr) || &hdr[0..3] != tag {
+    if !read_prom_bytes(regs, obj_off, &mut hdr) || !crate::le::idx::eq(&hdr[0..3], tag) {
         return;
     }
-    let obj_sz = u16::from_le_bytes([hdr[5], hdr[6]]) as usize;
+    let obj_sz = crate::le::idx::u16(&hdr, 5) as usize;
     if obj_sz < 8
         || obj_sz > obj_buf.len()
         || !read_prom_bytes(regs, obj_off, &mut obj_buf[..obj_sz])
@@ -368,16 +446,19 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
         return;
     }
     let slice = &obj_buf[..obj_sz];
-    match tag {
-        b"IMG" => {
+    match decode_inforom_tag(tag) {
+        Some(InfoRomTag::Img) => {
             if let Ok(v) = parse_inforom_img(slice) {
                 info.img = Some(v);
             }
         }
-        b"OBD" => {
+        Some(InfoRomTag::Obd) => {
             if let Ok(header) = parse_inforom_header(slice) {
-                if &header.object_type == b"OBD" && header.size >= 128 && slice.len() >= 72 {
-                    let build_date = u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
+                if crate::le::idx::eq(&header.object_type, b"OBD")
+                    && header.size >= 128
+                    && slice.len() >= 72
+                {
+                    let build_date = crate::le::idx::u32(slice, 8);
                     let dst = info.obd.insert(InfoRomObd {
                         header,
                         build_date,
@@ -391,7 +472,7 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
                 }
             }
         }
-        b"OEM" => {
+        Some(InfoRomTag::Oem) => {
             if let Ok(header) = parse_inforom_header(slice) {
                 if inforom_validate_object_header(b"OEM", 512, slice) == nv_rs_abi::NvStatus::OK
                     && slice.len() >= 72
@@ -405,7 +486,7 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
                 }
             }
         }
-        b"ECC" => {
+        Some(InfoRomTag::Ecc) => {
             if let Ok(v) = parse_inforom_ecc(slice) {
                 info.ecc = Some(v);
                 if let Some((valid_out, entries_out)) = ecc_v41_out {
@@ -413,7 +494,7 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
                 }
             }
         }
-        b"PBL" => {
+        Some(InfoRomTag::Pbl) => {
             if let Ok(v) = parse_inforom_pbl(slice) {
                 info.pbl = Some(v);
             }
@@ -421,17 +502,17 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
                 let _ = parse_inforom_pbl_entries(slice, out);
             }
         }
-        b"RRL" => {
+        Some(InfoRomTag::Rrl) => {
             if let Ok(v) = parse_inforom_rrl(slice) {
                 info.rrl = Some(v);
             }
         }
-        b"PWR" => {
+        Some(InfoRomTag::Pwr) => {
             if let Ok(v) = parse_inforom_pwr(slice) {
                 info.pwr = Some(v);
             }
         }
-        b"BBX" if inforom_verify_checksum(slice) => {
+        Some(InfoRomTag::Bbx) if inforom_verify_checksum(slice) => {
             info.bbx_present = true;
             info.bbx_version = slice[3];
             info.bbx_subversion = slice[4];
@@ -450,15 +531,21 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
     scratch.info.clear();
     scratch.pbl.clear();
     scratch.ecc_v41_valid = false;
+    scratch.flat_prom_no_rom_dir = false;
+    scratch.vbios_inforom_absent = false;
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut scratch.dir_buf) {
-        Some(v) => v,
-        None => return,
+        FlatDirLookup::Found(base, dir_sz) => (base, dir_sz),
+        FlatDirLookup::NotPresent => {
+            scratch.flat_prom_no_rom_dir = true;
+            return;
+        }
+        FlatDirLookup::Failed => return,
     };
 
     if !read_prom_bytes(regs, base, &mut scratch.dir_buf[..dir_sz])
         || !inforom_verify_checksum(&scratch.dir_buf[..dir_sz])
         || dir_sz < 14
-        || &scratch.dir_buf[0..3] != b"ROM"
+        || !crate::le::idx::eq(&scratch.dir_buf[0..3], b"ROM")
     {
         return;
     }
@@ -476,7 +563,7 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
         if tag == [0, 0, 0] || tag == [0xff, 0xff, 0xff] {
             break;
         }
-        let rel_off = u16::from_le_bytes([scratch.dir_buf[pos + 3], scratch.dir_buf[pos + 4]]);
+        let rel_off = crate::le::idx::u16(&scratch.dir_buf, pos + 3);
         let obj_off = base.saturating_add(rel_off as usize);
         let obj_buf_len = if crate::le::idx::eq(&tag, b"PBL") {
             scratch.obj_buf.len().min(1536)
@@ -506,13 +593,13 @@ pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveI
     let mut obj_buf = [0u8; 512];
     info.clear();
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut dir_buf) {
-        Some(v) => v,
-        None => return,
+        FlatDirLookup::Found(base, dir_sz) => (base, dir_sz),
+        FlatDirLookup::NotPresent | FlatDirLookup::Failed => return,
     };
     if !read_prom_bytes(regs, base, &mut dir_buf[..dir_sz])
         || !inforom_verify_checksum(&dir_buf[..dir_sz])
         || dir_sz < 14
-        || &dir_buf[0..3] != b"ROM"
+        || !crate::le::idx::eq(&dir_buf[0..3], b"ROM")
     {
         return;
     }
@@ -525,7 +612,7 @@ pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveI
         if tag == [0, 0, 0] || tag == [0xff, 0xff, 0xff] {
             break;
         }
-        let rel_off = u16::from_le_bytes([dir_buf[pos + 3], dir_buf[pos + 4]]);
+        let rel_off = crate::le::idx::u16(&dir_buf, pos + 3);
         let obj_off = base.saturating_add(rel_off as usize);
         parse_prom_object_with_buf(regs, obj_off, &tag, &mut obj_buf, info, None, None);
         count += 1;

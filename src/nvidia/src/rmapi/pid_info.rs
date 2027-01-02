@@ -6,6 +6,7 @@
 //!
 //! This module is the parameter side. Which clients hold which objects, and what memory they hold, comes from the
 //! caller, which walks its own tables.
+use crate::rmapi::gpu::CLASS_MPS_COMPUTE;
 use crate::rmapi::memory::VideoShare;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -22,7 +23,6 @@ pub const GET_PIDS_MAX: usize = 950;
 pub const GET_PID_INFO_MAX: usize = 200;
 
 const CLASS_SUBDEVICE: u32 = 0x2080;
-const CLASS_MPS_COMPUTE: u32 = 0x900e;
 /// `sizeof(NV2080_CTRL_GPU_PID_INFO)`: pid +0, index +4, result +8, data +16 (48 bytes), smcSubscription +64.
 const PID_INFO: usize = 72;
 const PID_INFO_DATA: usize = 16;
@@ -33,21 +33,11 @@ const INDEX_VIDEO_MEMORY_USAGE: u32 = 0;
 const PARTITION_INVALID: u32 = u32::MAX;
 
 fn get(buf: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        buf[offset],
-        buf[offset + 1],
-        buf[offset + 2],
-        buf[offset + 3],
-    ])
+    crate::le::idx::u32(buf, offset)
 }
 
 fn put(buf: &mut [u8], offset: usize, value: u32) {
-    let bytes = value.to_le_bytes();
-    let mut i = 0;
-    while i < 4 {
-        buf[offset + i] = bytes[i];
-        i += 1;
-    }
+    crate::le::idx::put_u32(buf, offset, value);
 }
 
 fn get64(buf: &[u8], offset: usize) -> u64 {
@@ -66,7 +56,7 @@ pub enum PidQuery {
     Subdevice,
     /// A channel descendant (compute, 3D, copy, ... object) of this external class, on a channel of the GPU.
     ChannelObject(u32),
-    /// Clients holding an `MPS_COMPUTE` (`0x900e`) root-child object and a subdevice on the GPU.
+    /// Clients holding an `MPS_COMPUTE` (`0x900e`) root-child object and a device on the GPU.
     MpsCompute,
     /// vGPU guests (`idType` 1): this driver has none, so no client matches.
     Nothing,
@@ -127,9 +117,7 @@ pub fn pid_info_begin(params: &mut [u8]) -> Result<usize, NvStatus> {
         put(params, entry + PID_INFO_SMC + 4, PARTITION_INVALID);
         let mut result = status::INVALID_ARGUMENT;
         if get(params, entry + 4) == INDEX_VIDEO_MEMORY_USAGE {
-            for b in params[entry + PID_INFO_DATA..entry + PID_INFO_SMC].iter_mut() {
-                *b = core::hint::black_box(0);
-            }
+            crate::le::idx::zero(&mut params[entry + PID_INFO_DATA..entry + PID_INFO_SMC]);
             if get(params, entry) != 0 {
                 result = status::OK;
             }

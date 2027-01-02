@@ -636,6 +636,7 @@ pub mod gp106_bar2_tables;
 pub mod gp106_bootstrap;
 pub mod gp106_sec2;
 pub mod gp106_sec2_remove;
+pub mod gsp_bar2;
 pub mod placement;
 
 pub mod rm_tlb;
@@ -650,3 +651,30 @@ pub mod arena_tables;
 pub mod pramin;
 pub mod v2_map;
 pub mod vram;
+
+/// Element-wise fill matching `slice::fill`'s contract without lowering to `memset`.
+pub(crate) fn fill_slice<T: Copy>(dst: &mut [T], value: T) {
+    for slot in dst {
+        // hygiene-allow: prevents LLVM from lowering element-wise slice fill to memset
+        *slot = core::hint::black_box(value);
+    }
+}
+
+#[cfg(test)]
+mod slice_helper_tests {
+    use super::fill_slice;
+
+    #[test]
+    fn fill_slice_updates_only_target_subslice() {
+        let mut flags = [true; 10];
+        fill_slice(&mut flags[2..7], false);
+        assert_eq!(
+            flags,
+            [true, true, false, false, false, false, false, true, true, true]
+        );
+
+        let mut opts = [Some(1u32), Some(2), Some(3), Some(4)];
+        fill_slice(&mut opts[1..3], None);
+        assert_eq!(opts, [Some(1), None, None, Some(4)]);
+    }
+}

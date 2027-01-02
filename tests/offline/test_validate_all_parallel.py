@@ -50,7 +50,7 @@ class ParallelTests(unittest.TestCase):
 
     def run_all(self, *args, **patterns):
         argv, env = self.command(*args, **patterns)
-        return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
+        return subprocess.run(argv, env=env, capture_output=True, text=True, check=False, timeout=120)
 
     def spans(self):
         """{command line: (start, end)}"""
@@ -87,11 +87,32 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(one.stdout, many.stdout)
         self.assertGreater(len(self.steps(one.stdout)), 80)
 
+    def test_a_lost_wakeup_keeps_the_step_status(self):
+        script = self.root / "tools/validate_all.sh"
+        # Consume the first notification but report a timeout, as in the Bash FIFO race.
+        lose_wakeup = """\
+read() {
+    if [ "$*" = '-r -t 1' ] || [ "$*" = '-r -t 1 i status' ]; then
+        if [ ! -e "$EVENTS.lost" ]; then
+            builtin read "$@" || return
+            : >"$EVENTS.lost"
+            return 142
+        fi
+    fi
+    builtin read "$@"
+}
+"""
+        script.write_text(script.read_text().replace("run_steps() {", lose_wakeup + "run_steps() {", 1))
+        result = self.run_all("--jobs", "1")
+        self.assertTrue(self.events.with_suffix(".lost").exists())
+        self.assertIn("PASS fmt", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_one_job_never_overlaps(self):
         # ac_unplug is listed with cpus=0: with one job it must still run alone
         self.assertEqual(self.run_all("--jobs", "1", SLOW="ac_unplug|fmt").returncode, 0)
         spans = sorted(self.spans().values())
-        for before, after in zip(spans, spans[1:]):
+        for before, after in zip(spans, spans[1:], strict=False):
             self.assertLessEqual(before[1], after[0])
 
     def test_independent_steps_overlap_and_dependent_ones_do_not(self):
@@ -119,8 +140,8 @@ class ParallelTests(unittest.TestCase):
                 reported = [n for n in self.steps(result.stdout) if n not in ("kernel_rlibs", "host_rlibs")]
                 self.assertEqual(reported, names)
                 # skipped: no oracle Python, built on a failed guest build, no live run; a scan that only warns
-                other = {"parity_ledger_strict", "gpu_clock_gating_gv100", "gpu_clock_gating_gm200", "initramfs", "guest",
-                         "guest_iommu", "live", "silent_errors"}
+                other = {"parity_ledger_strict", "gpu_clock_gating_gv100", "gpu_clock_gating_gm200", "gpu_gp106_acr_binary",
+                         "initramfs", "guest", "guest_iommu", "live", "silent_errors"}
                 self.assertEqual(set(names) - set(failed), other)
 
     def test_a_killed_step_is_a_failure(self):
@@ -177,7 +198,7 @@ fi
 """
         for recorded, later, expected in (("", "", "stopped"), ("9", "", "alive"), ("", "1", "stopped")):
             with self.subTest(recorded=recorded, later=later):
-                run = subprocess.run(["/bin/bash", "-c", check], capture_output=True, text=True, timeout=60,
+                run = subprocess.run(["/bin/bash", "-c", check], capture_output=True, text=True, check=False, timeout=60,
                                      env=dict(os.environ, RECORDED=recorded, LATER=later, PIDFILE=str(self.root / "pid")))
                 self.assertEqual(run.stdout.split(), [expected], run.stderr)
 
@@ -210,7 +231,9 @@ fi
     def test_job_control_variables_of_the_caller_are_ignored(self):
         argv, env = self.command("--jobs", "8")
         env.update(needs="nothing", gate="nothing", lock="x", cpus="99", gib="99", secs="x")
-        self.assertEqual(subprocess.run(argv, env=env, capture_output=True, timeout=120).returncode, 0)
+        self.assertEqual(
+            subprocess.run(argv, env=env, capture_output=True, check=False, timeout=120).returncode, 0
+        )
 
 
 if __name__ == "__main__":

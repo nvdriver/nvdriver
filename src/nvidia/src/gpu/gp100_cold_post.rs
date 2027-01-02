@@ -16,6 +16,7 @@
 //! 4. Require POST bit 1, a stable non-zero `0x100ce0`, and two identical FBPA snapshots
 //!    that add up to the `0x100ce0` capacity (PR 453 `gp100_runtime_handoff` rules).
 
+use super::bar0_poll::is_pri_fault_word;
 use super::gp100_cold_devinit::{self as seq, Limits, Phase, PlanError, RunError};
 use super::gp100_cold_devinit_pio::{self as pio, Backend, Io};
 use super::gp100_vbios_devinit as vbios;
@@ -303,7 +304,11 @@ impl DeviceLatch {
         if STATES[slot].load(Ordering::Acquire) != SLEPT {
             return;
         }
-        let mut word = |register| read(register).ok().filter(|&value| !sentinel(value));
+        let mut word = |register| {
+            read(register)
+                .ok()
+                .filter(|&value| !is_pri_fault_word(value))
+        };
         if word(POST).is_some_and(|post| post & POST_DONE != 0)
             && word(CSTATUS).is_some_and(|cstatus| cstatus != 0)
         {
@@ -351,10 +356,6 @@ impl Latch for DeviceLatch {
     }
 }
 
-fn sentinel(value: u32) -> bool {
-    value == u32::MAX || value >> 20 == 0xbad
-}
-
 fn read<I: Io>(io: &mut I, register: u32) -> Result<u32, u32> {
     if !read_allowed(register) {
         return Err(why(reason::ACCESS, register));
@@ -378,7 +379,7 @@ fn stable<I: Io>(io: &mut I, register: u32) -> Result<u32, u32> {
     if first != second {
         return Err(why(reason::UNSTABLE, register));
     }
-    if sentinel(first) {
+    if is_pri_fault_word(first) {
         return Err(why(reason::SENTINEL, register));
     }
     Ok(first)
@@ -458,14 +459,14 @@ fn checked_extent(rom: &[u8], limits: Limits) -> Result<usize, u32> {
 #[inline(never)]
 fn read_and_check_prom<I: Io>(io: &mut I, rom: &mut [u8], limits: Limits) -> Result<usize, u32> {
     for (index, chunk) in rom.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        *chunk = read(io, PROM_BASE + (index as u32) * 4)?.to_le_bytes();
+        crate::le::idx::put_u32(chunk, 0, read(io, PROM_BASE + (index as u32) * 4)?);
     }
     let end = checked_extent(rom, limits)?;
     for (index, chunk) in rom[..end].as_chunks::<4>().0.iter().enumerate() {
         let word = read(io, PROM_BASE + (index as u32) * 4)?;
         // Integer compare: a slice compare would become a `memcmp` call, which the kernel
         // object check forbids.
-        if word != u32::from_le_bytes(*chunk) {
+        if word != crate::le::idx::u32(chunk, 0) {
             return Err(why(reason::PROM_MISMATCH, (index * 4) as u32));
         }
     }
@@ -525,7 +526,7 @@ fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
     for (slot, register) in out.fbpa.iter_mut().zip(head) {
         *slot = read(io, register)?;
     }
-    if out.fbpa[..5].iter().any(|&v| sentinel(v)) {
+    if out.fbpa[..5].iter().any(|&v| is_pri_fault_word(v)) {
         out.fbpa_error = 1;
         return Ok(out);
     }
@@ -543,7 +544,7 @@ fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
     for fbp in 0..GP100_FBPS {
         let value = read(io, LTC_MASK + 4 * fbp)?;
         out.fbpa[5 + fbp as usize] = value;
-        if sentinel(value) {
+        if is_pri_fault_word(value) {
             out.fbpa_error = 1;
             return Ok(out);
         }
@@ -556,7 +557,7 @@ fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
     for fbpa in 0..GP100_FBPAS {
         let value = read(io, FBPA_AMOUNT + 0x4000 * fbpa as u32)?;
         out.fbpa[13 + fbpa] = value;
-        if sentinel(value) {
+        if is_pri_fault_word(value) {
             out.fbpa_error = 1;
             return Ok(out);
         }
@@ -589,11 +590,11 @@ fn post_check<I: Io>(io: &mut I) -> Result<u32, u32> {
         io.note(note::FBPA_MIB, 0x8000_0000);
         return Err(why(reason::POST_UNSTABLE, 0));
     }
-    if sentinel(first.post) || first.post & POST_DONE == 0 {
+    if is_pri_fault_word(first.post) || first.post & POST_DONE == 0 {
         return Err(why(reason::POST_CLEAR, first.post));
     }
     let cstatus_bytes = vram::usable_bytes(first.cstatus);
-    if sentinel(first.cstatus) || first.cstatus == 0 || cstatus_bytes <= MIN_BYTES {
+    if is_pri_fault_word(first.cstatus) || first.cstatus == 0 || cstatus_bytes <= MIN_BYTES {
         return Err(why(reason::CSTATUS, first.cstatus));
     }
     if first.fbpa_error != 0 {
