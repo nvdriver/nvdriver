@@ -305,7 +305,9 @@ One headless 24 GiB Tesla P40 ran Qwen4-35B-A3B (6/6 decode identical `token_ids
 69.90–81.53 tok/s decode and 880.27–917.48 tok/s prefill, within 0–1.6% of
 stock `580.178.04`) and NemoChonk-95B (37.71 vs. 37.40 tok/s) on the `v3.6.8`
 development test build. Empty-card idle settled at 15.77 W (vs. 10.7 W average
-on stock while a companion GPU kept the driver open; ~44 W when polled alone). Historical development-branch measurements;
+on stock while a companion GPU kept the driver open; ~44 W when polled alone,
+with polling waking the unused card as the likely cause, not tested separately).
+Historical development-branch measurements;
 does not cover display or current `master`.
 
 ## GeForce GTX 1050 Mobile (GP107M, `10de:1c8d`) — [#1960](https://github.com/nvdriver/nvdriver/issues/1960)
