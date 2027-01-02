@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -28,10 +29,11 @@ def main(argv=None) -> int:
             check=True,
             timeout=120,
         )
-        tokens = subprocess.check_output([str(binary)], text=True, timeout=60).strip().split()
-    if len(tokens) != 2:
-        raise SystemExit(f"Unexpected oracle output format: {tokens!r}")
-    count_str, digest = tokens
+        output = subprocess.check_output([str(binary)], text=True, timeout=60)
+    match = re.fullmatch(r"(0|[1-9][0-9]{0,9}) ([0-9a-f]{16})\n?", output)
+    if not match or int(match[1]) > 0xFFFFFFFF:
+        raise SystemExit(f"Unexpected oracle output format: {output!r}")
+    count_str, digest = match.groups()
 
     code = (
         "// Generated from literal original inferred C native constructor helpers.\n"
