@@ -42,9 +42,7 @@ const fn clocks_at_or_below(a: FllClocks, b: FllClocks) -> bool {
 /// True when `current` is above `rated` in any FLL clock domain or in either rail voltage
 /// requirement (`target_uv` or `minimum_uv`).
 pub const fn above_rated(current: OperatingPoint, rated: OperatingPoint) -> bool {
-    !clocks_at_or_below(current.clocks, rated.clocks)
-        || current.rail.target_uv > rated.rail.target_uv
-        || current.rail.minimum_uv > rated.rail.minimum_uv
+    !clocks_at_or_below(current.clocks, rated.clocks) || !rail_supports(rated.rail, current.rail)
 }
 
 const fn slaves_exceed_gpc(clocks: FllClocks) -> bool {
@@ -1084,14 +1082,17 @@ impl Boost3Ladder {
                 .map(|vid_uv| boost_running_max_uv.max(vid_uv))
                 .filter(|&uv| uv <= max_uv)
             else {
-                // Unclipped boost row collapsing onto the last emitted boost rung with a voltage
-                // above `max_uv` (or above regulator ceiling): pop that rung so it cannot stay
-                // selectable at the earlier lower voltage, then stop admitting further rungs.
+                // Unclipped boost row collapsing onto the last emitted rung with a voltage above
+                // `max_uv` (or above regulator ceiling): if it collides onto the rated anchor,
+                // fail closed because the rated FLL step is undervolted; if it collides onto an
+                // emitted boost rung, pop that rung so it cannot stay selectable at the lower VID.
                 if raw_gpc_khz > rated_peak.clocks.gpc_khz
                     && !clipped_to_ceiling
-                    && len - 1 > rated_idx
                     && gpc_khz <= self.points[len - 1].clocks.gpc_khz
                 {
+                    if len - 1 == rated_idx {
+                        return Err(NvStatus::INVALID_ARGUMENT);
+                    }
                     len -= 1;
                 }
                 stop_admitting = true;
@@ -1106,16 +1107,16 @@ impl Boost3Ladder {
             // Both `boost_running_max_uv` and `self.points[len - 1].rail.target_uv` are `<= max_uv`.
             let target_uv = boost_running_max_uv.max(self.points[len - 1].rail.target_uv);
             if gpc_khz <= self.points[len - 1].clocks.gpc_khz {
-                // `rated_idx` is already proven covered at `rated_peak.rail.target_uv` by Pass 1;
-                // a strictly higher raw frequency that rounds down to `rated_peak` does not
-                // undervolt `rated_peak`. Similarly, faster rows clipped down to `max_gpc_mhz`
-                // must not inflate the already-stored ceiling rung's voltage. For unclipped
-                // boost rows that collide onto the same FLL step (`len - 1 > rated_idx`), raise
-                // the stored rung's voltage (even when `len == MAX_LADDER_POINTS`).
-                if !clipped_to_ceiling
-                    && len - 1 > rated_idx
-                    && target_uv > self.points[len - 1].rail.target_uv
-                {
+                // Faster rows clipped down to `max_gpc_mhz` must not inflate or reject the
+                // already-stored ceiling rung. For unclipped boost rows colliding onto the same
+                // FLL step at a higher voltage: if colliding onto the rated anchor, fail closed
+                // rather than leaving `rated_point()` undervolted; if colliding onto an emitted
+                // boost rung (`len - 1 > rated_idx`), raise the stored rung's voltage (even when
+                // `len == MAX_LADDER_POINTS`).
+                if !clipped_to_ceiling && target_uv > self.points[len - 1].rail.target_uv {
+                    if len - 1 == rated_idx {
+                        return Err(NvStatus::INVALID_ARGUMENT);
+                    }
                     self.points[len - 1].rail.target_uv = target_uv;
                 }
                 return Ok(());
@@ -1157,6 +1158,14 @@ impl Boost3Ladder {
     }
 }
 
+/// Validated, VID-representable recovery bounds carried by [`RatedRefreshOutcome::Invalidated`]
+/// when a safe P8 baseline rail still exists under the live VF curve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidatedRecovery {
+    pub required_baseline: OperatingPoint,
+    pub recovery_rated: OperatingPoint,
+}
+
 /// Result of validating a candidate refreshed rated operating point against boot-time peak
 /// bounds, the established P8 baseline, the Boost 3.0 voltage ceiling, and the board VID grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1168,13 +1177,17 @@ pub enum RatedRefreshOutcome {
     Unavailable(OperatingPoint),
     /// An evaluated candidate violated ceiling, baseline, peak-clock, or VID invariants (for
     /// example a warm VF curve requiring `> MAX_BOOST3_VOLTAGE_UV` at rated clocks or requiring a
-    /// higher rail at `baseline` clocks). Callers MUST invalidate confirmed bounds and pass
-    /// `recovery_rated` and `required_baseline` to [`execute_fail_closed_step_down`] so an
-    /// undervolted pre-refresh baseline is never marked confirmed.
+    /// higher rail at `baseline` clocks).
+    ///
+    /// Callers MUST invalidate confirmed bounds. When `recovery` is `Some(bounds)`, pass
+    /// `bounds.recovery_rated` and `bounds.required_baseline` to [`execute_fail_closed_step_down`]
+    /// so an undervolted pre-refresh baseline is never marked confirmed. When `recovery` is `None`
+    /// (for example an off-grid or over-ceiling voltage at baseline clocks, or a malformed
+    /// baseline), no validated representable safe recovery point exists and callers MUST refuse to
+    /// mark any baseline confirmed until revalidated.
     Invalidated {
         err: NvStatus,
-        required_baseline: OperatingPoint,
-        recovery_rated: OperatingPoint,
+        recovery: Option<InvalidatedRecovery>,
     },
 }
 
@@ -1184,9 +1197,8 @@ pub enum RatedRefreshOutcome {
 ///
 /// Distinguishes [`RatedRefreshOutcome::Unavailable`] (`candidate == None`) from
 /// [`RatedRefreshOutcome::Invalidated`] (an evaluated candidate that exceeds the ceiling or
-/// breaks baseline/VID invariants), carrying `required_baseline` and `recovery_rated` so
-/// fail-closed recovery preserves any higher voltage requirement established at baseline clocks
-/// and refuses to confirm an undervolted baseline.
+/// breaks baseline/VID invariants), providing `recovery: Some(InvalidatedRecovery)` only when
+/// both recovery bounds are valid, VID-representable, and within `MAX_BOOST3_VOLTAGE_UV`.
 pub fn select_refreshed_rated_point(
     current_rated: OperatingPoint,
     candidate: Option<OperatingPoint>,
@@ -1197,10 +1209,7 @@ pub fn select_refreshed_rated_point(
     let Some(live) = candidate else {
         return RatedRefreshOutcome::Unavailable(current_rated);
     };
-    let invalidated = |live_rail: Option<LogicRail>| {
-        // When a well-formed candidate touches or under-clocks `baseline` on any domain, fold its
-        // rail requirement into `required_baseline` and `recovery_rated` so `restore_baseline`
-        // returning the stale lower-voltage baseline is rejected rather than marked confirmed.
+    let invalidated = |live_rail: Option<LogicRail>, vid_valid: &mut dyn FnMut(u32) -> bool| {
         let touches_or_below_baseline = validate_operating_point(live)
             && (live.clocks.gpc_khz <= baseline.clocks.gpc_khz
                 || live.clocks.xbar_khz <= baseline.clocks.xbar_khz
@@ -1221,10 +1230,20 @@ pub fn select_refreshed_rated_point(
             } else {
                 (baseline, current_rated)
             };
+        let valid_recovery = validate_operating_point(recovery_rated)
+            && !slaves_exceed_gpc(recovery_rated.clocks)
+            && recovery_rated.rail.target_uv <= MAX_BOOST3_VOLTAGE_UV
+            && is_safe_baseline(required_baseline, required_baseline, recovery_rated)
+            && vid_valid(required_baseline.rail.target_uv)
+            && vid_valid(required_baseline.rail.minimum_uv)
+            && vid_valid(recovery_rated.rail.target_uv)
+            && vid_valid(recovery_rated.rail.minimum_uv);
         RatedRefreshOutcome::Invalidated {
             err: NvStatus::INVALID_ARGUMENT,
-            required_baseline,
-            recovery_rated,
+            recovery: valid_recovery.then_some(InvalidatedRecovery {
+                required_baseline,
+                recovery_rated,
+            }),
         }
     };
     if !validate_operating_point(live)
@@ -1233,7 +1252,10 @@ pub fn select_refreshed_rated_point(
         || !vid_valid(live.rail.target_uv)
         || !vid_valid(live.rail.minimum_uv)
     {
-        return invalidated(validate_operating_point(live).then_some(live.rail));
+        return invalidated(
+            validate_operating_point(live).then_some(live.rail),
+            &mut vid_valid,
+        );
     }
     // Conservatively join the rail requirements (`max(target_uv)`, `max(minimum_uv)`) across both
     // incomparable directions (higher target / lower floor OR lower target / higher floor), then
@@ -1249,7 +1271,7 @@ pub fn select_refreshed_rated_point(
         || !vid_valid(merged.rail.target_uv)
         || !vid_valid(merged.rail.minimum_uv)
     {
-        return invalidated(Some(merged.rail));
+        return invalidated(Some(merged.rail), &mut vid_valid);
     }
     RatedRefreshOutcome::Accepted(merged)
 }
@@ -2695,6 +2717,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ladder.get(ladder.len() - 1), Some(rated_3164));
+        // Unclipped higher-voltage row collapsing onto `rated_peak`'s FLL step (Grok regression):
+        // row 39 covers `rated_3164` (3164 MHz @ 840 mV -> 843.75 mV); row 40 reports 3170 MHz
+        // (rounds down to 3164 MHz) at 890 mV -> 893.75 mV > 843.75 mV. MUST fail closed with
+        // `INVALID_ARGUMENT` both when 893.75 mV <= vrel (950 mV) and when > vrel (880 mV).
+        let mut rated_col_status = status.clone();
+        rated_col_status[off40 + 12..off40 + 14].copy_from_slice(&3170u16.to_le_bytes());
+        rated_col_status[off40 + 16..off40 + 20].copy_from_slice(&890_000u32.to_le_bytes());
+        for vrel in [950_000u32, 880_000u32] {
+            assert_eq!(
+                ladder.populate_from_curve(
+                    &rom,
+                    &fll_group,
+                    &rated_col_status,
+                    &test_regulator(),
+                    rated_3164,
+                    0,
+                    vrel,
+                ),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+            assert_eq!(ladder, Boost3Ladder::empty());
+        }
 
         // Interior equal-frequency rows (< program.max_mhz) MUST NOT collapse to their minimum
         // voltage (Grok regression):
@@ -2958,8 +3002,11 @@ mod tests {
         let over_volt = test_point(3_164_000, MAX_BOOST3_VOLTAGE_UV + 6_250);
         let RatedRefreshOutcome::Invalidated {
             err: NvStatus::INVALID_ARGUMENT,
-            required_baseline: ov_req_base,
-            recovery_rated: ov_rec_rated,
+            recovery:
+                Some(InvalidatedRecovery {
+                    required_baseline: ov_req_base,
+                    recovery_rated: ov_rec_rated,
+                }),
         } = select_refreshed_rated_point(
             current,
             Some(over_volt),
@@ -3163,8 +3210,11 @@ mod tests {
         let eq_clk_warmer = test_point(baseline.clocks.gpc_khz, 862_500);
         let RatedRefreshOutcome::Invalidated {
             err: NvStatus::INVALID_ARGUMENT,
-            required_baseline: eq_req_base,
-            recovery_rated: eq_rec_rated,
+            recovery:
+                Some(InvalidatedRecovery {
+                    required_baseline: eq_req_base,
+                    recovery_rated: eq_rec_rated,
+                }),
         } = select_refreshed_rated_point(
             current,
             Some(eq_clk_warmer),
@@ -3212,6 +3262,23 @@ mod tests {
             FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
         );
         assert_eq!(cur_eq, TrackedOperatingPoint::baseline(eq_req_base));
+        // Off-grid voltage at P8 baseline clocks (1215 MHz @ 860,000 uV, not on 6.25 mV grid):
+        // MUST return `recovery: None` so the rejected off-grid voltage can never be propagated
+        // into recovery and confirmed (Astra regression).
+        let off_grid_at_base = test_point(baseline.clocks.gpc_khz, 860_000);
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(off_grid_at_base),
+                peak.clocks,
+                baseline,
+                test_vid_grid_ok,
+            ),
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                recovery: None,
+            }
+        );
 
         // Incomparable rails (both directions) preserve max target & max minimum.
         let mut raised_floor_cur = current;
@@ -3638,8 +3705,11 @@ mod tests {
         let bad_downward = test_point(1_139_000, 862_500);
         let RatedRefreshOutcome::Invalidated {
             err: NvStatus::INVALID_ARGUMENT,
-            required_baseline: bd_req_base,
-            recovery_rated: bd_rec_rated,
+            recovery:
+                Some(InvalidatedRecovery {
+                    required_baseline: bd_req_base,
+                    recovery_rated: bd_rec_rated,
+                }),
         } = select_refreshed_rated_point(
             stored_rated,
             Some(bad_downward),

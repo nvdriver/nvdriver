@@ -159,6 +159,22 @@ impl<'a> ClockPrograms<'a> {
     /// including programs whose VFE index is `0xff` (which emit no VF points but still define a
     /// frequency interval and slave ratios). Separate from [`Self::visit_vf_programs`] because
     /// that path walks all domains to allocate class 0x05 VF point ranges and skips `VFE=0xff`.
+    fn master_interval_bounds(
+        record: &[u8],
+        previous_max: &mut u16,
+    ) -> Result<(u16, u16), NvStatus> {
+        if record[0] & 0x0f == SLAVE {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let max_mhz = le::idx::u16(record, 1);
+        let lower_bound = *previous_max;
+        if max_mhz <= lower_bound {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        *previous_max = max_mhz;
+        Ok((lower_bound, max_mhz))
+    }
+
     pub(crate) fn visit_master_program_intervals(
         &self,
         domains: &ClockDomains<'_>,
@@ -182,15 +198,7 @@ impl<'a> ClockPrograms<'a> {
                 .records
                 .get(usize::from(program_index))
                 .ok_or(NvStatus::INVALID_ARGUMENT)?;
-            if record[0] & 0x0f == SLAVE {
-                return Err(NvStatus::NOT_SUPPORTED);
-            }
-            let max_mhz = le::idx::u16(record, 1);
-            let lower_bound = previous_max;
-            if max_mhz <= lower_bound {
-                return Err(NvStatus::NOT_SUPPORTED);
-            }
-            previous_max = max_mhz;
+            let (lower_bound, max_mhz) = Self::master_interval_bounds(record, &mut previous_max)?;
             visitor(program_index, lower_bound, max_mhz)?;
         }
         Ok(())
@@ -221,17 +229,12 @@ impl<'a> ClockPrograms<'a> {
                 let index = usize::from(program_index);
                 let record = self.records.get(index).ok_or(NvStatus::INVALID_ARGUMENT)?;
                 let bit = 1 << (index % 8);
-                if record[0] & 0x0f == SLAVE || visited[index / 8] & bit != 0 {
+                if visited[index / 8] & bit != 0 {
                     return Err(NvStatus::NOT_SUPPORTED);
                 }
+                let (lower_bound, max_mhz) =
+                    Self::master_interval_bounds(record, &mut previous_max)?;
                 visited[index / 8] |= bit;
-
-                let max_mhz = le::idx::u16(record, 1);
-                let lower_bound = previous_max;
-                if max_mhz <= lower_bound {
-                    return Err(NvStatus::NOT_SUPPORTED);
-                }
-                previous_max = max_mhz;
                 if record[ROM_VFE_INDEX_OFFSET] == u8::MAX {
                     continue;
                 }
