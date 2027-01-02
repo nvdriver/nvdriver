@@ -4643,6 +4643,9 @@ typedef int32_t s32;
 
 #define __KERNEL__
 #define __iomem
+#ifndef U64_MAX
+#define U64_MAX (~0ULL)
+#endif
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_RS_KMS_CONN_DP   1U
 #define NV_RS_KMS_CONN_HDMI 2U
@@ -7589,6 +7592,9 @@ typedef int32_t s32;
 #define __KERNEL__
 #define __iomem
 #define __user
+#ifndef U64_MAX
+#define U64_MAX (~0ULL)
+#endif
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
 #define NV_RS_KMS_CONN_HDMI 2U
@@ -8404,6 +8410,423 @@ int main(void) {{
                 check=True,
             )
             self._run_probe(probe, "dp_log_caps_deduplicates_per_device_and_display", cwd=tmp)
+
+    def test_c97e_zero_sysmem_address_rejected_pre_mutation(self):
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        commit_fn = extract_function(source, "static int kms_hw_commit_head(")
+        mark_fn = extract_function(
+            source,
+            "static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 sink_bits,\n\t\t\t\t    u32 fec_bits, u32 fec_ready_bits)\n{",
+        )
+        pending_fn = extract_function(
+            source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"
+        )
+        needs_quiesce_fn = extract_function(
+            source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
+        )
+        drain_fn = (
+            extract_function(source, "static void kms_dp_update_head_cleanup(")
+            + "\n"
+            + extract_function(source, "static bool kms_dp_drain_head_pending_mask(")
+        )
+        rollback_fn = extract_function(source, "static void kms_dp_record_rollback_cleanup(")
+        quiesce_enable_fn = extract_function(
+            source,
+            "static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t   u32 head, u32 new_dpy_id, bool audio_returns)\n{",
+        )
+        harness = f"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t s32;
+
+#define __KERNEL__
+#define __iomem
+#define READ_ONCE(x) (x)
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+#define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define jiffies 0UL
+#define msecs_to_jiffies(ms) (ms)
+#define BIT(n) (1U << (n))
+#define msleep(ms) ((void)(ms))
+#ifndef U64_MAX
+#define U64_MAX (~0ULL)
+#endif
+#define NV_RS_KMS_MAX_HEADS 4U
+#define NV_RS_KMS_ELD_MAX_BYTES 96U
+#define NV_RS_KMS_CONN_UNKNOWN 0U
+#define NV_RS_KMS_CONN_DP   1U
+#define NV_RS_KMS_CONN_HDMI 2U
+#define NV_RS_KMS_CONN_EDP  3U
+#define NVDISP_SOR_NONE 0xffffffffU
+#define NVDISP_SOR_PROTO_HDMI_FRL 5U
+#define NVDISP_SOR_PROTO_DP_A 8U
+#define NVDISP_SOR_PROTO_DP_B 9U
+#define NV_UDISP_CHANNEL_STRIDE 0x1000U
+#define NVDISP_CORE_HEAD_BASE 0x2000U
+#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U
+#define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
+#define NVDISP_CORE_WIN_FMT_BOUNDS_OFF 0x04U
+#define NVDISP_CORE_WIN_MAX_SCALE_OFF 0x0cU
+#define NVDISP_CORE_WIN_USAGE_BOUNDS_OFF 0x10U
+#define NVDISP_CORE_UPDATE 0x0200U
+#define NVDISP_SCALE_FACTOR_1X_XY 0x00100010U
+#define NVDISP_HEAD_SET_CONTROL_OR 0x0000U
+#define NVDISP_HEAD_SET_CONTROL 0x0004U
+#define NVDISP_HEAD_SET_OUTPUT_SCALER 0x0008U
+#define NVDISP_HEAD_SET_PCLK_CFG 0x000cU
+#define NVDISP_HEAD_SET_DISPLAY_ID0 0x0020U
+#define NVDISP_HEAD_SET_PCLK_FREQ 0x0024U
+#define NVDISP_HEAD_SET_PCLK_FREQ_HI 0x0028U
+#define NVDISP_HEAD_SET_PCLK_MAX 0x002cU
+#define NVDISP_HEAD_SET_PCLK_MAX_HI 0x0030U
+#define NVDISP_HEAD_SET_MAX_OUT_SCALE 0x0034U
+#define NVDISP_HEAD_SET_USAGE_BOUNDS 0x0038U
+#define NVDISP_HEAD_SET_RASTER_SIZE 0x003cU
+#define NVDISP_HEAD_SET_RASTER_SYNC 0x0040U
+#define NVDISP_HEAD_SET_RASTER_BLK_END 0x0044U
+#define NVDISP_HEAD_SET_RASTER_BLK_ST 0x0048U
+#define NVDISP_HEAD_SET_MIN_FRAME_IDLE 0x004cU
+#define NVDISP_HEAD_SET_HBLANK_DELAY 0x0050U
+#define NVDISP_HEAD_SET_VP_POINT_IN 0x0054U
+#define NVDISP_HEAD_SET_VP_SIZE_IN 0x0058U
+#define NVDISP_HEAD_SET_VP_OUT_ADJUST 0x005cU
+#define NVDISP_HEAD_SET_VP_SIZE_OUT 0x0060U
+#define NVDISP_HEAD_SET_CONTEXT_DMA_CRC 0x0180U
+#define NVDISP_HEAD_SET_CRC_CONTROL 0x0184U
+#define NVDISP_HEAD_SET_CTRL_CURSOR 0x009cU
+#define NVDISP_WIN_SET_SIZE 0x0100U
+#define NVDISP_WIN_SET_STORAGE 0x0104U
+#define NVDISP_WIN_SET_PARAMS 0x0108U
+#define NVDISP_WIN_SET_PLANAR_STRG0 0x010cU
+#define NVDISP_WIN_SET_SURF_HI_ISO0 0x0110U
+#define NVDISP_WIN_SET_SURF_LO_ISO0 0x0114U
+#define NVDISP_WIN_SET_CTX_DMA_ISO0 0x0118U
+#define NVDISP_WIN_SET_OFFSET_ISO0 0x011cU
+#define NVDISP_WIN_ARMED 0x0800U
+#define NVDISP_WIN_SET_POINT_IN0 0x0290U
+#define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0120U
+#define NVDISP_WIN_SET_SIZE_OUT 0x0124U
+#define NVDISP_WIN_SET_CONTROL 0x0128U
+#define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
+#define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
+#define NVDISP_WIN_UPDATE 0x0200U
+#define NVDISP_WIN_COMMIT_BYTES 128U
+#define KMS_CORE_SYNC_BYTES 72U
+#define pr_info(...) ((void)0)
+#define pr_warn(...) ((void)0)
+#define pr_warn_ratelimited(...) ((void)0)
+static int nv_rs_kms_lock;
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
+
+static u32 bar0_regs[0x20000 / 4];
+static inline u32 readl(const void *p) {{
+    uintptr_t off = (const u8 *)p - (const u8 *)bar0_regs;
+    assert(off < sizeof(bar0_regs));
+    return bar0_regs[off / 4];
+}}
+
+struct nv_rs_kms_mode_timings {{
+    u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
+    u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
+}};
+struct page;
+struct nv_rs_kms_memory {{
+    u64 handle_id;
+    u64 size;
+    u8 block_linear, is_vidmem, no_scanout, has_surface_params;
+    u32 surface_layout, log2_gobs_per_block_y, pitch_in_blocks;
+    u64 vram_offset;
+    u32 rm_mem_handle, rm_ctxdma_handle;
+    struct page **pages;
+}};
+#include "nv_rs_surface_valid.h"
+struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
+struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
+struct nv_rs_kms_head_state {{
+    bool hw_active, hw_win_off, hw_win_off_unconfirmed, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, hw_10bpc, crc_notifier_ready, hw_audio_active;
+    u32 dpy_id, hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, crc_notifier_ctxdma;
+    u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
+    u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
+    int vblank_irq_slot;
+    bool vblank_irq_armed;
+    u64 hw_cursor_handle_id;
+    struct nv_rs_kms_mode_timings mode, hw_mode;
+    struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
+}};
+struct nv_rs_kms_device {{
+    bool rm_open; u32 gpu_id;
+    bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready, dp_manual_enabled, notify_ready;
+    u32 h_client;
+    u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
+    struct {{
+        u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors;
+        u8 generic_page_kind, page_kind_generation, sector_layout;
+        bool is_gsp_rm;
+    }} caps;
+    void __iomem *disp_bar0;
+    struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
+    u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
+    bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
+    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_teardown_sleep_mask, dsc_disconnected_mask, hdmi_pending_disable_mask;
+    u64 dsc_teardown_gen;
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+}};
+struct nv_rs_kms_head_commit {{
+    u32 src_x, src_y, src_w, src_h;
+    u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
+    u64 fb_modifier, primary_dma_addr;
+    u8 tearing;
+    struct nv_rs_kms_mode_timings mode;
+    struct nv_rs_kms_memory *primary_mem, *cursor_mem;
+    s32 cursor_x, cursor_y;
+    u32 cursor_w, cursor_h;
+    u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
+}};
+
+static u32 g_core_pb_mem = 0;
+static u32 g_win_pb_mem = 0;
+static u32 g_make_room_calls = 0;
+static u32 g_core_pb_writes = 0;
+static u32 g_win_pb_writes = 0;
+static u32 g_core_kickoffs = 0;
+static u32 g_win_kickoffs = 0;
+static u32 g_win_methods[0x1000 / 4];
+
+static bool nvdisp_fourcc_is_10bpc(u32 f) {{ return f == 10U; }}
+static u32 nvdisp_fourcc_to_hw_fmt(u32 wc, u32 f) {{ (void)wc; (void)f; return 0xcfU; }}
+static bool nvdisp_pb_make_room(void __iomem *b, struct nv_rs_modeset_dma_buf *pb, u32 *p, u32 bytes) {{
+    (void)b; (void)pb; (void)p; (void)bytes;
+    g_make_room_calls++;
+    return true;
+}}
+static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *p, u32 m, u32 d) {{
+    (void)p;
+    if (pb->cpu_va == &g_core_pb_mem) {{
+        g_core_pb_writes++;
+    }} else if (pb->cpu_va == &g_win_pb_mem) {{
+        g_win_pb_writes++;
+        assert(m < 0x1000U);
+        g_win_methods[m / 4] = d;
+    }}
+}}
+static void nvdisp_pb_kickoff(void __iomem *b, u32 p) {{ (void)b; (void)p; g_core_kickoffs++; }}
+static bool nvdisp_pb_wait_idle(void __iomem *b, u32 p) {{ (void)b; (void)p; return true; }}
+static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *d) {{ (void)d; return 0x11110000U; }}
+static bool kms_scanout_vram_unresolved(const struct nv_rs_kms_memory *m) {{ (void)m; return false; }}
+static bool kms_hw_window_usable(const struct nv_rs_kms_device *d, u32 h) {{
+    return d->win_ready[h] && d->win_pb[h].cpu_va != NULL;
+}}
+static void kms_hw_detach_window(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; }}
+static void kms_hw_push_window_off(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; }}
+static void kms_hw_kick_window_update(struct nv_rs_kms_device *d, u32 h, void __iomem *wc, bool wo) {{
+    (void)d; (void)h; (void)wc; (void)wo;
+    g_win_kickoffs++;
+}}
+static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d; (void)h; (void)x; (void)y; }}
+static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_dp_dsc_plan *p) {{ (void)d; (void)hb; (void)p; }}
+static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)hb; (void)c; }}
+static void ca_independent_core_update(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; }}
+static bool ca_firmware_head(const struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return false; }}
+static bool ca_dp_route_matches(u32 ctrl, u32 h) {{ (void)ctrl; (void)h; return false; }}
+static int ca_check_route(const struct nv_rs_kms_device *d, u32 dpy, u32 h) {{ (void)d; (void)dpy; (void)h; return 0; }}
+static int ca_secondary_tile(void __iomem *b, u32 h, u32 w) {{ (void)b; (void)h; (void)w; return 0; }}
+static bool ca_multi, ca_rgb8;
+static bool ca_use_rgb8(const struct nv_rs_kms_device *d, u32 dpy, u32 ct) {{ (void)d; (void)dpy; (void)ct; return false; }}
+static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 sor,
+                                          const struct nv_rs_kms_mode_timings *m, u32 fmt, bool *out10) {{
+    (void)d; (void)dpy; (void)ct; (void)sor; (void)m; (void)fmt; *out10 = false; return 0;
+}}
+static int nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *c, u32 *x, u32 *w) {{ (void)c; *x = 0U; *w = 0U; return 0; }}
+static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; }}
+static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c);
+static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d);
+static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; return true; }}
+{KMS_FAIL_NOOP_STUB}
+static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (void)d; (void)dpy; return fb; }}
+static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{ (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A; }}
+{KMS_HDMI_COMMIT_NOOP_STUBS}
+{KMS_DP_SLEEP_RESTORE_STUBS}
+static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 sor, u32 h, u32 p,
+                                  const struct nv_rs_kms_mode_timings *m, u64 hz, bool b10,
+                                  bool pdsc, struct nv_rs_dp_dsc_plan *out) {{
+    (void)d; (void)dpy; (void)sor; (void)h; (void)p; (void)m; (void)hz; (void)b10; (void)pdsc;
+    memset(out, 0, sizeof(*out));
+    return true;
+}}
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{ (void)d; return true; }}
+static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 h) {{ (void)d; (void)dpy; (void)h; }}
+static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {{ (void)d; (void)hs; (void)pre; }}
+static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)h; (void)hs; (void)c; }}
+
+static bool kms_core_update_sync(struct nv_rs_kms_device *d, unsigned long dl) {{ (void)d; (void)dl; return true; }}
+static int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head) {{ (void)gpu_id; (void)head; return 0; }}
+{extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
+{extract_function(source, "static inline u32 nvdisp_head_base(")}
+{extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked(")}
+{mark_fn}
+{pending_fn}
+{needs_quiesce_fn}
+{extract_function(source, "static int kms_hw_detach_head_core(")}
+{drain_fn}
+{rollback_fn}
+{extract_function(source, "static bool kms_audio_returns(")}
+{quiesce_enable_fn}
+{extract_block(source, "struct ca_boot_state {", "};")}
+{extract_function(source, "static void ca_restore_boot(")}
+{extract_function(source, "static bool kms_rearm_head_vblank_irq(")}
+{commit_fn}
+
+static void run_class_cases(u32 core_cls, u32 win_cls) {{
+    struct nv_rs_kms_device dev;
+    struct nv_rs_kms_head_commit c;
+    struct nv_rs_kms_memory sys_mem = {{ .handle_id = 0x11ULL, .size = 16ULL << 20, .is_vidmem = 0 }};
+    struct nv_rs_kms_memory vram0_mem = {{ .handle_id = 0x22ULL, .size = 16ULL << 20, .is_vidmem = 1, .vram_offset = 0ULL }};
+
+    memset(&dev, 0, sizeof(dev));
+    memset(&c, 0, sizeof(c));
+    dev.rm_disp_ready = true;
+    dev.connector_probe_ok = true;
+    dev.has_physical_connectors = true;
+    dev.hw_channels_ready = true;
+    dev.h_client = 0x1111U;
+    dev.num_heads = 1U;
+    dev.caps.core_channel_class = core_cls;
+    dev.caps.window_channel_class = win_cls;
+    dev.caps.max_sors = 4U;
+    dev.disp_bar0 = bar0_regs;
+    dev.core_pb.cpu_va = &g_core_pb_mem;
+    dev.win_ready[0] = true;
+    dev.win_pb[0].cpu_va = &g_win_pb_mem;
+
+    c.head = 0U;
+    c.enable = 1U;
+    c.dpy_id = 0x2000U;
+    c.connector_type = NV_RS_KMS_CONN_DP;
+    c.sor_index = 2U;
+    c.mode.hdisplay = 1920U;
+    c.mode.vdisplay = 1080U;
+    c.mode.htotal = 2200U;
+    c.mode.vtotal = 1125U;
+    c.mode.hsync_start = 2008U;
+    c.mode.hsync_end = 2052U;
+    c.mode.vsync_start = 1084U;
+    c.mode.vsync_end = 1089U;
+    c.mode.pixel_clock_khz = 148500U;
+    c.fb_width = 1920U;
+    c.fb_height = 1080U;
+    c.fb_pitch = 1920U * 4U;
+    c.fb_format = 0x34325258U;
+    c.fb_modifier = NV_RS_DRM_MOD_INVALID;
+
+    /* 1. Sysmem with primary_dma_addr + fb_offset == 0 returns -EIO pre-mutation
+     * with zero Core/Window pushbuffer writes and no head-state mutation. */
+    dev.heads[0].hw_active = false;
+    dev.heads[0].hw_dpy_id = 0x1000U;
+    dev.heads[0].hw_sor = 1U;
+    c.primary_mem = &sys_mem;
+    c.primary_dma_addr = 0ULL;
+    c.fb_offset = 0U;
+    g_make_room_calls = 0U;
+    g_core_pb_writes = 0U;
+    g_win_pb_writes = 0U;
+    g_core_kickoffs = 0U;
+    g_win_kickoffs = 0U;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    assert(g_make_room_calls == 0U && g_core_pb_writes == 0U && g_win_pb_writes == 0U);
+    assert(g_core_kickoffs == 0U && g_win_kickoffs == 0U);
+    assert(!dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x1000U && dev.heads[0].hw_sor == 1U);
+
+    /* 2. VRAM offset 0 (is_vidmem = 1, vram_offset = 0) succeeds and programs Window. */
+    memset(g_win_methods, 0, sizeof(g_win_methods));
+    c.primary_mem = &vram0_mem;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+    assert(g_core_pb_writes > 0U && g_win_pb_writes > 0U);
+    assert(g_core_kickoffs == 1U && g_win_kickoffs == 1U);
+    assert(dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x2000U && dev.heads[0].hw_sor == 2U);
+    assert(g_win_methods[NVDISP_WIN_SET_SURF_HI_ISO0 / 4] == 0U);
+    assert(g_win_methods[NVDISP_WIN_SET_SURF_LO_ISO0 / 4] == (0x4U | 0x1U));
+
+    /* 3. Sysmem with primary_dma_addr == 0 and non-zero fb_offset (0x1000) must
+     * still be rejected pre-mutation with -EIO. */
+    dev.heads[0].hw_active = false;
+    dev.heads[0].hw_dpy_id = 0x1000U;
+    dev.heads[0].hw_sor = 1U;
+    c.primary_mem = &sys_mem;
+    c.primary_dma_addr = 0ULL;
+    c.fb_offset = 0x1000U;
+    g_make_room_calls = 0U;
+    g_core_pb_writes = 0U;
+    g_win_pb_writes = 0U;
+    g_core_kickoffs = 0U;
+    g_win_kickoffs = 0U;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    assert(g_make_room_calls == 0U && g_core_pb_writes == 0U && g_win_pb_writes == 0U);
+    assert(g_core_kickoffs == 0U && g_win_kickoffs == 0U);
+    assert(!dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x1000U && dev.heads[0].hw_sor == 1U);
+
+    /* 4. Sysmem with primary_dma_addr + fb_offset wrapping modulo 2^64 must be
+     * rejected pre-mutation with -EIO. */
+    c.primary_dma_addr = U64_MAX - 0x100ULL;
+    c.fb_offset = 0x1000U;
+    g_make_room_calls = 0U;
+    g_core_pb_writes = 0U;
+    g_win_pb_writes = 0U;
+    g_core_kickoffs = 0U;
+    g_win_kickoffs = 0U;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    assert(g_make_room_calls == 0U && g_core_pb_writes == 0U && g_win_pb_writes == 0U);
+    assert(g_core_kickoffs == 0U && g_win_kickoffs == 0U);
+
+    /* 5. Valid non-zero sysmem (0x100000 + 0x1000) succeeds and emits SYSMEM_COH | VALID. */
+    memset(g_win_methods, 0, sizeof(g_win_methods));
+    c.primary_dma_addr = 0x100000ULL;
+    c.fb_offset = 0x1000U;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+    assert(g_win_methods[NVDISP_WIN_SET_SURF_HI_ISO0 / 4] == 0U);
+    assert(g_win_methods[NVDISP_WIN_SET_SURF_LO_ISO0 / 4] == (0x101000U | 0xcU | 0x1U));
+
+    /* 6. Fast-flip (head already active) with zero-address sysmem also returns -EIO
+     * before Window pushbuffer emission and preserves active head state. */
+    c.primary_mem = &sys_mem;
+    c.primary_dma_addr = 0ULL;
+    c.fb_offset = 0U;
+    g_make_room_calls = 0U;
+    g_core_pb_writes = 0U;
+    g_win_pb_writes = 0U;
+    g_core_kickoffs = 0U;
+    g_win_kickoffs = 0U;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    assert(g_make_room_calls == 0U && g_core_pb_writes == 0U && g_win_pb_writes == 0U);
+    assert(g_core_kickoffs == 0U && g_win_kickoffs == 0U);
+    assert(dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x2000U && dev.heads[0].hw_sor == 2U);
+}}
+
+int main(void) {{
+    run_class_cases(0xc97dU, 0xc97eU);
+    run_class_cases(0xca7dU, 0xca7eU);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "probe"
+            subprocess.run(
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", f"-I{MODESET_SOURCE.parent}", "-x", "c", "-", "-o", str(exe)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            self._run_probe(exe, "c97e_zero_sysmem_address_rejected_pre_mutation", cwd=tmp)
 
 
 if __name__ == "__main__":

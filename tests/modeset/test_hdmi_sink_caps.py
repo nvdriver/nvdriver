@@ -60,6 +60,9 @@ typedef uint64_t u64;
 
 #define GFP_KERNEL 0
 #define U32_MAX 0xffffffffU
+#ifndef U64_MAX
+#define U64_MAX (~0ULL)
+#endif
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define is_power_of_2(x) ((x) != 0U && (((x) & ((x) - 1U)) == 0U))
 #define __ffs(x) ((u32)__builtin_ctz(x))
@@ -700,6 +703,9 @@ typedef int32_t s32;
 
 #define GFP_KERNEL 0
 #define U32_MAX 0xffffffffU
+#ifndef U64_MAX
+#define U64_MAX (~0ULL)
+#endif
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define BIT(n) (1U << (n))
 #define is_power_of_2(x) ((x) != 0U && (((x) & ((x) - 1U)) == 0U))
