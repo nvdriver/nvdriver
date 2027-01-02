@@ -11502,4 +11502,21 @@ mod version_negotiation_tests {
         assert_ne!(root, 0);
         assert!(node.server.client_exists(root));
     }
+
+    #[test]
+    fn r470_channel_alloc_0x28_copies_304_bytes() {
+        // R470 0x28-byte NVOS64 block for a channel class: ask for the 304-byte R470 layout,
+        // not the 368-byte R580 one, so the copy matches what the caller sent.
+        let node: ControlNode<0, 0> = ControlNode::new();
+        let mut top = [0u8; 0x28];
+        set_word(&mut top, 0x0c, 0xc36f);
+        top[16] = 1;
+        let call = Call {
+            caller: caller_for(1),
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let step = node.prepare(&call, &mut top);
+        assert!(matches!(step, Step::Copy { address: 1, len: 304 }));
+    }
 }
