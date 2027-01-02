@@ -52,8 +52,15 @@ class VramOvercommit(unittest.TestCase):
         replies = [listing, "Example, 580, 8000, 0, 0, 8000, 4, 16", "BAR1 Memory Usage\nTotal : 256 MiB"]
         with patch.object(runner, "output", side_effect=replies) as smi, patch.object(Path, "read_text", return_value="580"):
             self.assertEqual(runner.environment()["uuid"], self.gpu)
-            for call in smi.call_args_list[1:]:
-                self.assertEqual(call.args[1:3], ("-i", self.gpu))
+            self.assertCountEqual(
+                [call.args for call in smi.call_args_list],
+                [
+                    ("nvidia-smi", "-L"),
+                    ("nvidia-smi", "-i", self.gpu, f"--query-gpu={','.join(runner.SMI)}",
+                     "--format=csv,noheader,nounits"),
+                    ("nvidia-smi", "-i", self.gpu, "-q", "-d", "MEMORY"),
+                ],
+            )
 
     def test_invalid_check_preserves_all_known_helper_exits(self):
         for invalid, statuses in ((0, (0, 7)), (1, (7, 0)), (1, (None, 7))):

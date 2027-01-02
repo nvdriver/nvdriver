@@ -92,10 +92,37 @@ class ValidateSummaryTests(unittest.TestCase):
                 self.assertIn("WARN silent_errors: cannot write ", result.stdout)
                 self.assertNotIn("PASS silent_errors", result.stdout)
 
+    def test_all_ignored_suite_reports_zero_executed_tests(self):
+        log = "test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out\n"
+        # Exercise only the report's AWK program, without starting validation.
+        program = SCRIPT.read_text().split("awk -v status=\"$test_status\" '", 1)[1]
+        program = program.split("' \"$LOGS/test.log\"", 1)[0]
+        result = subprocess.run(["awk", "-v", "status=0", program], input=log,
+                                capture_output=True, text=True, check=True, timeout=5)
+        self.assertIn("observed tests passed 0 failed 0 (completed suites only)\n", result.stdout)
+        self.assertNotIn("test counts unavailable", result.stdout)
+
     def test_assertion_failure(self):
         result = self.run_validation(PASS.replace("ok. 2 passed; 0 failed", "FAILED. 1 passed; 1 failed"), 101)
         self.assertEqual(result.returncode, 1)
         self.assertIn("observed tests passed 1 failed 1", result.stdout)
+
+
+    def test_completed_suites_keep_earlier_failures(self):
+        log = (
+            "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+            "test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n"
+            "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n"
+        )
+        # Run the report's AWK program with a synthetic Cargo exit status.
+        program = SCRIPT.read_text().split("awk -v status=\"$test_status\" '", 1)[1]
+        program = program.split("' \"$LOGS/test.log\"", 1)[0]
+        result = subprocess.run(["awk", "-v", "status=101", program], input=log,
+                                capture_output=True, text=True, check=True, timeout=5)
+        self.assertEqual(result.stdout.splitlines(), [
+            "observed tests passed 10 failed 3 (completed suites only)",
+            "test results partial; cargo test failed",
+        ])
 
 
 if __name__ == "__main__":

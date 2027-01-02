@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import vbios_clock_offset_range as v  # noqa: E402
@@ -115,10 +116,35 @@ class ClockOffsetRange(unittest.TestCase):
             with self.assertRaises(v.RomError):
                 v.widen(bad, {"mem": (-1000, 3000)})
 
+    def test_signed_range_boundaries_use_little_endian_twos_complement(self):
+        bounds = {"gpc": (-32768, 0), "mem": (-1, 32767)}
+        updated = v.widen(rom(), bounds)
+        for name, encoded in {"gpc": b"\x00\x80\x00\x00", "mem": b"\xff\xff\xff\x7f"}.items():
+            with self.subTest(name=name):
+                offset = TABLE + 9 + v.ROWS[name] * 11 + 3
+                self.assertEqual(updated[offset:offset + 4], encoded)
+        self.assertEqual(v.ranges(updated), bounds)
+
+    def test_values_one_step_outside_signed_range_are_refused(self):
+        for bounds in ((-32769, 0), (0, 32768)):
+            with self.subTest(bounds=bounds), self.assertRaisesRegex(v.RomError, "fit 16 bits"):
+                v.widen(rom(), {"mem": bounds})
+
     def test_a_range_without_zero_is_refused(self):
         for bad in ((100, 3000), (-1000, -1), (0, 40000)):
             with self.assertRaises(v.RomError):
                 v.widen(rom(), {"mem": bad})
+
+    def test_the_command_displays_signed_ranges_in_mhz(self):
+        image_bytes = bytearray(rom())
+        struct.pack_into("<hh", image_bytes, TABLE + 9 + 3, -120, 450)
+        struct.pack_into("<hh", image_bytes, TABLE + 9 + 2 * 11 + 3, -1000, 3000)
+        image_bytes[LEGACY - 1] = -sum(image_bytes[:LEGACY - 1]) & 0xFF
+        with mock.patch.object(Path, "read_bytes", return_value=bytes(image_bytes)) as read:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(v.main(["synthetic.rom"]), 0)
+        read.assert_called_once_with()
+        self.assertEqual(output.getvalue(), "gpc: -120..450 MHz\nmem: -1000..3000 MHz\n")
 
     def test_the_command_does_not_overwrite_a_file(self):
         with tempfile.TemporaryDirectory() as d:
