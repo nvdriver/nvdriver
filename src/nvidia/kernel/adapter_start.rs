@@ -4149,6 +4149,21 @@ const fn fecs_started_by_pmu_session(
     matches!(id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104) && runtime_fw_loaded
 }
 
+/// The "CUDA does not run on this GPU yet" note for a FECS `CPUCTL` word: `None` while FECS runs,
+/// else the ACR state and mailbox it reports (1, 0 with no ACR run; 0 and the mailbox after a
+/// good one; the error and 0 after a failed one). Shared by the check before activation and the
+/// GP104 check deferred until after the PMU session.
+fn fecs_stopped_note(cpuctl: u32, acr: Option<Result<u32, i32>>) -> Option<(i32, u32)> {
+    if !nv_rs_core::gpu::legacy_hal::pre_gsp_boot::fecs_is_stopped(cpuctl) {
+        return None;
+    }
+    Some(match acr {
+        None => (1, 0),
+        Some(Ok(mailbox)) => (0, mailbox),
+        Some(Err(err)) => (err, 0),
+    })
+}
+
 /// Chips routed through the Pascal PMU Devinit cold-POST path (`devinit_bringup::gp104_runtime_vram`).
 #[cfg(not(nv_rs_edu_guest))]
 const fn pascal_cold_post_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
@@ -4803,12 +4818,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let cpuctl = guard
             .read(pre_gsp_boot::NV_PGRAPH_PRI_FECS_CPUCTL)
             .unwrap_or(u32::MAX);
-        if pre_gsp_boot::fecs_is_stopped(cpuctl) {
-            let (acr_state, acr_mailbox) = match acr {
-                None => (1, 0),
-                Some(Ok(mailbox)) => (0, mailbox),
-                Some(Err(err)) => (err, 0),
-            };
+        if let Some((acr_state, acr_mailbox)) = fecs_stopped_note(cpuctl, acr) {
             // SAFETY: `pci` is the live token of `lease`; the callee only prints one line.
             unsafe { nv_rs_legacy_no_compute_log(pci, cpuctl, acr_state, acr_mailbox) };
         }
@@ -4982,12 +4992,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     .ok()
                     .and_then(|mut g| g.read(pre_gsp_boot::NV_PGRAPH_PRI_FECS_CPUCTL).ok())
                     .unwrap_or(u32::MAX);
-                if pre_gsp_boot::fecs_is_stopped(cpuctl) {
-                    let (acr_state, acr_mailbox) = match acr {
-                        None => (1, 0),
-                        Some(Ok(mailbox)) => (0, mailbox),
-                        Some(Err(err)) => (err, 0),
-                    };
+                if let Some((acr_state, acr_mailbox)) = fecs_stopped_note(cpuctl, acr) {
                     nv_rs_legacy_no_compute_log(pci, cpuctl, acr_state, acr_mailbox);
                 }
             }
@@ -8887,11 +8892,28 @@ mod pm_verify_tests {
         }
         // The deferred check reads FECS again after the session and logs with the same helper.
         let src = include_str!("adapter_start.rs");
+        // Only the function's body (up to its closing brace at column 0), so this test's own
+        // string literals cannot match.
         let start = &src[src.find("fn boot_maxwell_pascal_pre_gsp_inner(").unwrap()..];
+        let start = &start[..start.find("\n}\n").expect("end of the function")];
+        assert!(!start.contains("fn gp104_fecs_check_waits_for_the_pmu_session_only"));
         let session = start.find("gp104_pmu_i2c::Session::start(").unwrap();
         let deferred = start.find("if fecs_deferred {").expect("no check after the session");
         assert!(session < deferred);
-        assert!(start[deferred..].find("nv_rs_legacy_no_compute_log(").is_some());
+        assert!(start[deferred..].contains("fecs_stopped_note(cpuctl, acr)"));
+        assert!(start[deferred..].contains("nv_rs_legacy_no_compute_log("));
+    }
+
+    #[test]
+    fn fecs_stopped_note_reports_the_acr_state_only_for_a_stopped_fecs() {
+        use super::fecs_stopped_note;
+        // Running FECS, or a register that does not read at all: no note.
+        assert_eq!(fecs_stopped_note(0x0, None), None);
+        assert_eq!(fecs_stopped_note(u32::MAX, Some(Err(-5))), None);
+        // Halted (bit 4) or PRI-faulting FECS.
+        assert_eq!(fecs_stopped_note(0x10, None), Some((1, 0)));
+        assert_eq!(fecs_stopped_note(0xbadf_1201, Some(Ok(0x7))), Some((0, 0x7)));
+        assert_eq!(fecs_stopped_note(0x12, Some(Err(-110))), Some((-110, 0)));
     }
 
     #[test]

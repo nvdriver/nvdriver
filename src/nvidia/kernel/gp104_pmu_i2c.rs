@@ -1157,7 +1157,11 @@ fn pmu_reset_through_pmc(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     io.write32(NV_PMC_ENABLE, pmc)?;
     let on = io.read32(NV_PMC_ENABLE)?;
     match off {
-        Ok(w) if w & NV_PMC_ENABLE_PMU_BIT == 0 && on == pmc => Ok(()),
+        // A fault word (`0xbadf_0000`) has the PMU bit clear too: only a readable word proves
+        // the unit went off.
+        Ok(w) if legacy_hal::readable_u32(w) && w & NV_PMC_ENABLE_PMU_BIT == 0 && on == pmc => {
+            Ok(())
+        }
         Ok(_) => Err(NvStatus(0xffff)),
         Err(st) => Err(st),
     }
@@ -3367,8 +3371,8 @@ mod tests {
     }
 
     /// The Tesla P4's PMU after it stopped during CUDA: `0x10a3c4 = 0x67` (bit 4 clear, engine
-    /// reset locked). The reset goes through the PMU bit of `NV_PMC_ENABLE` instead of returning
-    /// `NOT_SUPPORTED`, which kept the PMU unresolved and made `rmmod` return EAGAIN.
+    /// reset locked). The reset goes through the PMU bit of `NV_PMC_ENABLE` instead of being
+    /// refused, which kept the PMU unresolved and made `rmmod` return EAGAIN.
     #[test]
     fn a_locked_pmu_engine_reset_cycles_its_pmc_enable_bit() {
         extern crate std;
@@ -3377,13 +3381,23 @@ mod tests {
             pmc: u32,
             /// The PMU bit does not go off (a write that did not take).
             sticky: bool,
+            /// What the read right after the off write returns instead of the register (a PRI
+            /// fault word).
+            off_read: Option<u32>,
+            pmc_reads: u32,
             writes: std::vec::Vec<(u32, u32)>,
         }
         impl RegisterIo for Io {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 Ok(match offset {
                     pmu_unload::ENGINE_RESET_STATUS => 0x67,
-                    NV_PMC_ENABLE => self.pmc,
+                    NV_PMC_ENABLE => {
+                        self.pmc_reads += 1;
+                        match self.off_read {
+                            Some(w) if self.pmc_reads == 2 => w,
+                            _ => self.pmc,
+                        }
+                    }
                     pmu_ls_start::ITFEN => 0x7,
                     _ => 0,
                 })
@@ -3399,7 +3413,7 @@ mod tests {
         // integration/all on the P4 after OBJMC StateLoad (note 4c470026).
         let pmc = 0x1c6c_f1e1;
         assert_ne!(pmc & NV_PMC_ENABLE_PMU_BIT, 0);
-        let mut io = Io { pmc, sticky: false, writes: std::vec![] };
+        let mut io = Io { pmc, sticky: false, off_read: None, pmc_reads: 0, writes: std::vec![] };
         assert_eq!(pmu_reset_hold_release(&mut io), Ok(()));
         assert_eq!(
             io.writes,
@@ -3414,17 +3428,38 @@ mod tests {
         assert!(!io.writes.iter().any(|&(r, _)| r == pmu_unload::ENGINE_RESET));
 
         // A bit that does not go off is an error, and the register is still written back.
-        let mut io = Io { pmc, sticky: true, writes: std::vec![] };
+        let mut io = Io { pmc, sticky: true, off_read: None, pmc_reads: 0, writes: std::vec![] };
         assert_eq!(pmu_reset_hold_release(&mut io), Err(NvStatus(0xffff)));
         assert_eq!(io.writes.last(), Some(&(NV_PMC_ENABLE, pmc)));
         assert_eq!(io.pmc, pmc);
 
         // A PMU already held off by NV_PMC_ENABLE is not turned on: RESET_NOT_ALLOWED, no writes.
         let off = pmc & !NV_PMC_ENABLE_PMU_BIT;
-        let mut io = Io { pmc: off, sticky: false, writes: std::vec![] };
+        let mut io = Io {
+            pmc: off,
+            sticky: false,
+            off_read: None,
+            pmc_reads: 0,
+            writes: std::vec![],
+        };
         assert_eq!(pmu_reset_hold_release(&mut io), Err(pmu_unload::RESET_NOT_ALLOWED));
         assert!(io.writes.is_empty());
         assert_eq!(io.pmc, off);
+
+        // A fault word after the off write has the PMU bit clear too, but proves nothing: an
+        // error, and the register is still written back.
+        for fault in [0xbadf_0000u32, 0xbadf_1201, u32::MAX] {
+            let mut io = Io {
+                pmc,
+                sticky: false,
+                off_read: Some(fault),
+                pmc_reads: 0,
+                writes: std::vec![],
+            };
+            assert_eq!(pmu_reset_hold_release(&mut io), Err(NvStatus(0xffff)), "{fault:#x}");
+            assert_eq!(io.writes.last(), Some(&(NV_PMC_ENABLE, pmc)));
+            assert_eq!(io.pmc, pmc);
+        }
     }
 
     #[test]
@@ -3448,7 +3483,18 @@ mod tests {
                 Ok(())
             }
         }
-        for status in [0u32, 0xef, u32::MAX] {
+        use legacy_hal::pre_gsp_boot::NV_PMC_ENABLE;
+        // Status 0 and 0xef have bit 4 clear, so the PMC path reads NV_PMC_ENABLE (0 here: the
+        // PMU bit is off, refused). An unreadable status never reaches NV_PMC_ENABLE.
+        let head = [pmu_unload::REG_1221FC, pmu_unload::ENGINE_RESET_STATUS];
+        let pmc = [pmu_unload::REG_1221FC, pmu_unload::ENGINE_RESET_STATUS, NV_PMC_ENABLE];
+        for (status, reads) in [
+            (0u32, &pmc[..]),
+            (0xef, &pmc[..]),
+            (u32::MAX, &head[..]),
+            (0xbadf_1201, &head[..]),
+            (0xbad0_0100, &head[..]),
+        ] {
             let mut io = Io {
                 status,
                 reads: std::vec![],
@@ -3459,11 +3505,7 @@ mod tests {
                 Err(pmu_unload::RESET_NOT_ALLOWED)
             );
             assert_eq!(pmu_unload::RESET_NOT_ALLOWED, NvStatus(0x1b));
-            // Status 0 and 0xef have bit 4 clear, so the PMC path reads NV_PMC_ENABLE too.
-            assert_eq!(
-                &io.reads[..2],
-                [pmu_unload::REG_1221FC, pmu_unload::ENGINE_RESET_STATUS]
-            );
+            assert_eq!(io.reads, reads, "{status:#x}");
             assert!(io.writes.is_empty());
         }
     }

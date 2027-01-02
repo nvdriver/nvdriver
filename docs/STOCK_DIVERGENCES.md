@@ -4889,8 +4889,10 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **nvdriver:** `gp104_pmu_i2c::pmu_reset_hold_release` keeps that reset when bit 4 is set. When it is clear, it resets
   the PMU as a GM200-style Falcon instead (`pmu_reset_through_pmc`): `ITFEN` bits 1:0 off, all interrupts cleared,
   the PMU bit (13) of `NV_PMC_ENABLE` off, checked off, the register written back as it was and checked, then the
-  memory-scrub wait as before. An unreadable status word, a PMU bit that is already off, or an `NV_PMC_ENABLE` that
-  does not read still returns `RESET_NOT_ALLOWED`.
+  memory-scrub wait as before. An unreadable status word (all ones or `0xbad*`), a PMU bit that is already off, or an
+  unreadable `NV_PMC_ENABLE` word still returns `RESET_NOT_ALLOWED` (0x1b); a register access that fails returns its
+  own error. An unreadable word after the off write is not taken as "off": the register is written back and the reset
+  fails.
 - **Why:** on a Tesla P4 the LS PMU stopped during CUDA (`CPUCTL 0x60`, `MAILBOX0 0`, `0x10a3c4 = 0x67`, run
   `p4-fecs-start-9cd1ec702` r2). The detach got no reply, the reset was refused, `Session::stop` kept the PMU
   unresolved, skipped the ACR unload and kept the GP104 recovery record with its module pin, and `reconcile_recovery`

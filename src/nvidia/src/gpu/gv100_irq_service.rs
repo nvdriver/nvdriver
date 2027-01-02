@@ -3420,16 +3420,19 @@ mod tests {
     /// still turns PGRAPH off, as before.
     #[test]
     fn unreadable_fecs_host_status_clears_nothing() {
-        let mut gpu = FakeGpu::new();
-        gpu.set(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
-        gpu.set(FECS_HOST_INT_STATUS, 0xbadf_1201);
+        for status in [0xbadf_1201u32, u32::MAX] {
+            let mut gpu = FakeGpu::new();
+            gpu.set(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+            gpu.set(FECS_HOST_INT_STATUS, status);
 
-        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
-        assert!(svc.top_half(&mut gpu).unwrap());
-        let out = svc.thread_service(&mut gpu).unwrap();
-        assert_eq!(out.fecs_host_status, 0);
-        assert!(!gpu.regs.contains_key(&FECS_HOST_INT_CLEAR));
-        assert_eq!(out.stuck_mask, PMC_BIT_PGRAPH);
+            let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+            assert!(svc.top_half(&mut gpu).unwrap());
+            let out = svc.thread_service(&mut gpu).unwrap();
+            assert_eq!(out.fecs_host_status, 0, "{status:#x}");
+            assert_eq!(out.fecs_mailbox6, 0, "{status:#x}");
+            assert!(!gpu.regs.contains_key(&FECS_HOST_INT_CLEAR), "{status:#x}");
+            assert_eq!(out.stuck_mask, PMC_BIT_PGRAPH, "{status:#x}");
+        }
     }
 
     #[test]
