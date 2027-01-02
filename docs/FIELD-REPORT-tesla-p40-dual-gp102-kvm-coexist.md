@@ -62,6 +62,10 @@ dmesg: `Rust PCI/DMA preparation complete; runtime engines armed for first open`
 
 ## master `3f19491c`
 
+- `tools/run_hardware_first_open.py` PASS on this commit — Level-1 result of our #1616 validation
+report (https://github.com/nvdriver/nvdriver/issues/1616#issuecomment-8288051454): `passed: true`,
+`first_open: ENOTSUP` (read-only register inventory), `inventory_words: 107`,
+`static_mismatches: 0`, label `p40-1b38-master`.
 - Loads clean; nodes `/dev/nvidia-rs-0000:05:00.0`, `-rmapi-ctl`, `-uvm`, `/dev/nvidia-rsctl`.
 - `nvidia-smi` via launcher: `No devices were found` — NVML enumerates via
 `/proc/driver/nvidia/gpus`, which `nvidia_rs` skips while stock owns the procfs tree (dmesg: `/proc/driver/nvidia already exists; skipping procfs tree`).
