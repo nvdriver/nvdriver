@@ -96,6 +96,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define min(a, b) ((a) < (b) ? (a) : (b))
         #define max(a, b) ((a) > (b) ? (a) : (b))
         #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+        #define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
         #define container_of(ptr, type, member) \
             ((type *)((char *)(ptr) - offsetof(type, member)))
         #define check_mul_overflow(a, b, d) __builtin_mul_overflow((a), (b), (d))
@@ -170,6 +171,7 @@ MOCK_HEADERS: dict[str, str] = {
         }
         static inline void *ERR_CAST(const void *ptr) { return (void *)ptr; }
         static inline int WARN_ON(int cond) { return cond ? 1 : 0; }
+        static inline int WARN_ON_ONCE(int cond) { return cond ? 1 : 0; }
 
         #define pr_info(fmt, ...) do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
         #define pr_warn(fmt, ...) pr_info(fmt, ##__VA_ARGS__)
@@ -713,6 +715,7 @@ MOCK_HEADERS: dict[str, str] = {
             const struct drm_framebuffer_funcs *funcs;
             const struct drm_format_info *format;
             struct drm_gem_object *obj[4];
+            struct kref refcount;
             u32 width, height;
             u32 pitches[4];
             u32 offsets[4];
@@ -722,7 +725,11 @@ MOCK_HEADERS: dict[str, str] = {
 
         struct drm_modeset_lock { int locked; };
         struct drm_modeset_acquire_ctx { int dummy; };
-        struct drm_crtc_commit { struct completion hw_done; };
+        struct drm_crtc_commit {
+            struct completion hw_done;
+            struct completion flip_done;
+            struct kref refcount;
+        };
         struct drm_pending_vblank_event { int id; };
         struct drm_crtc_state {
             struct drm_crtc *crtc;
@@ -1381,6 +1388,10 @@ MOCK_HEADERS: dict[str, str] = {
         int drm_framebuffer_init(struct drm_device *dev, struct drm_framebuffer *fb,
                                  const struct drm_framebuffer_funcs *funcs);
         void drm_framebuffer_cleanup(struct drm_framebuffer *fb);
+        void drm_framebuffer_get(struct drm_framebuffer *fb);
+        void drm_framebuffer_put(struct drm_framebuffer *fb);
+        struct drm_crtc_commit *drm_crtc_commit_get(struct drm_crtc_commit *commit);
+        void drm_crtc_commit_put(struct drm_crtc_commit *commit);
 
         int drm_atomic_helper_check(struct drm_device *dev, struct drm_atomic_state *state);
         int drm_atomic_helper_commit(struct drm_device *dev, struct drm_atomic_state *state, bool nonblock);
@@ -2444,9 +2455,34 @@ MOCK_SUPPORT_C = textwrap.dedent(
         fb->base.id = g_next_obj_id++;
         fb->dev = dev;
         fb->funcs = funcs;
+        kref_init(&fb->refcount);
         return 0;
     }
     void drm_framebuffer_cleanup(struct drm_framebuffer *fb) { (void)fb; }
+    static void mock_drm_fb_release(struct kref *k) {
+        struct drm_framebuffer *fb = container_of(k, struct drm_framebuffer, refcount);
+        if (fb->funcs && fb->funcs->destroy)
+            fb->funcs->destroy(fb);
+    }
+    void drm_framebuffer_get(struct drm_framebuffer *fb) {
+        if (fb)
+            kref_get(&fb->refcount);
+    }
+    void drm_framebuffer_put(struct drm_framebuffer *fb) {
+        if (fb) {
+            assert(atomic_read(&fb->refcount.refcount.refs) > 0);
+            kref_put(&fb->refcount, mock_drm_fb_release);
+        }
+    }
+    struct drm_crtc_commit *drm_crtc_commit_get(struct drm_crtc_commit *commit) {
+        if (commit)
+            kref_get(&commit->refcount);
+        return commit;
+    }
+    void drm_crtc_commit_put(struct drm_crtc_commit *commit) {
+        if (commit)
+            refcount_dec(&commit->refcount.refcount);
+    }
 
     int drm_atomic_helper_check(struct drm_device *dev, struct drm_atomic_state *state) {
         (void)dev; (void)state; return 0;
@@ -2827,6 +2863,11 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.last_master_pid = pid;
     }
 
+    static bool kms_head_surface_latched(struct nv_rs_kms_device *dev, u32 head) {
+        (void)dev; (void)head;
+        return true;
+    }
+
     int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out, u32 abi_version,
                              size_t ops_size, size_t head_commit_size) {
         assert(abi_version == NV_RS_KMS_ABI_VERSION);
@@ -2849,6 +2890,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         out->export_dmabuf_sgt_fd = kms_export_dmabuf_sgt_fd;
         out->free_memory = kms_free_memory;
         out->map_bar1 = kms_map_bar1;
+        out->head_surface_latched = kms_head_surface_latched;
         out->disown_memory = kms_disown_memory;
         out->commit_head = kms_commit_head;
         out->move_cursor = kms_move_cursor;
@@ -3588,6 +3630,8 @@ TEST_HARNESS_C = textwrap.dedent(
         M.commit_head_calls = 0;
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 1);
+        assert(atomic_read(&fb->refcount.refcount.refs) == 2);
+        assert(atomic_read(&cur_fb->refcount.refcount.refs) == 2);
         assert(M.last_commit_head == 0);
         assert(M.last_commit_dpy_id == 0x100u);
         assert(M.last_commit_enable == 1);
@@ -3601,9 +3645,20 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.last_commit_primary_mem != M.last_commit_cursor_mem);
         assert(M.last_commit_cursor_x == 120 && M.last_commit_cursor_y == 240);
 
+        struct drm_crtc_commit crtc_commit;
+        memset(&crtc_commit, 0, sizeof(crtc_commit));
+        kref_init(&crtc_commit.refcount);
+        complete_all(&crtc_commit.flip_done);
+        cs->commit = &crtc_commit;
+        dev->mode_config.helper_private->atomic_commit_tail(&st);
+        assert(atomic_read(&crtc_commit.refcount.refcount.refs) == 1);
+        cs->commit = NULL;
+
         crtc->helper_private->atomic_disable(crtc, &st);
         assert(M.commit_head_calls == 2);
         assert(M.last_commit_head == 0 && M.last_commit_enable == 0);
+        assert(atomic_read(&fb->refcount.refcount.refs) == 1);
+        assert(atomic_read(&cur_fb->refcount.refcount.refs) == 1);
         conn->state = saved_conn_st;
         crtc->state = saved_crtc_st;
         if (!saved_crtc_st && reset_crtc_st)
@@ -3617,8 +3672,8 @@ TEST_HARNESS_C = textwrap.dedent(
         crtc->funcs->disable_vblank(crtc);
         assert(M.disable_vblank_calls == 1);
 
-        cur_fb->funcs->destroy(cur_fb);
-        fb->funcs->destroy(fb);
+        drm_framebuffer_put(cur_fb);
+        drm_framebuffer_put(fb);
         close_handle(&fp, ap_cur.handle);
         close_handle(&fp, ap.handle);
         drv->postclose(dev, &fp);
@@ -4108,8 +4163,8 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
 
         crtc->primary = saved_primary;
-        fb_new->funcs->destroy(fb_new);
-        fb_old->funcs->destroy(fb_old);
+        drm_framebuffer_put(fb_new);
+        drm_framebuffer_put(fb_old);
         close_handle(&fp, ap_new.handle);
         close_handle(&fp, ap_old.handle);
 

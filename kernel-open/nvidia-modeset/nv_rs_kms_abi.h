@@ -334,6 +334,13 @@ struct nv_rs_kms_ops {
 	 * leaves the device; free_memory(NULL, mem) frees it later. Video memory is freed at once. */
 	void (*disown_memory)(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem);
+	/* Non-timeout pre-submission refusals (e.g. -EBUSY, -EINVAL, -EIO)
+	 * never leave newly proposed scanout/cursor FBs programmed in hardware.
+	 * -ETIMEDOUT is returned either when a post-submission wait
+	 * (nvdisp_pb_wait_idle() / nvdisp_win_wait_off()) times out so hardware
+	 * may or may not have latched the new FBs, or when a synchronous head
+	 * detach/quiesce Core update times out (SD-57); DRM conservatively
+	 * retains FBs on -ETIMEDOUT until a confirmed flip or disable. */
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
 	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
@@ -378,12 +385,19 @@ struct nv_rs_kms_ops {
 	/* Gives vidmem a BAR1 address (`bar1_phys`, maybe an arena `bar1_cookie`) before a
 	 * CPU mapping; 0 when it has one. Appended last so earlier member offsets stay put. */
 	int (*map_bar1)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
+	/* True when hardware has confirmed the latest submitted scanout/cursor
+	 * replacement for `head` is latched (Window GET==PUT, ARMED surface
+	 * state, RM channel STATE_IDLE, and any pending Core update idle;
+	 * physical heads fail closed when GSP-RM channel-idle verification is
+	 * unavailable, while virtual heads always return true). Appended last
+	 * so earlier member offsets stay put. */
+	bool (*head_surface_latched)(struct nv_rs_kms_device *dev, u32 head);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      10U
+#define NV_RS_KMS_ABI_VERSION      11U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

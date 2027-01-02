@@ -130,6 +130,8 @@ struct nv_rs_kms_head_state {
     u8 active;
     u32 dpy_id, flip_seq;
     bool hw_win_off, hw_win_off_unconfirmed;
+    bool hw_win_latch_valid, hw_core_latch_pending;
+    u32 hw_win_latch_hi, hw_win_latch_lo;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending;
     bool hw_dsc_enabled, hw_10bpc, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto;
