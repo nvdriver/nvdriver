@@ -63,8 +63,14 @@ class VgpuBridgeMockHeadersTests(unittest.TestCase):
         res = self._compile("#include <linux/iommufd.h>\n")
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("linux/iommufd.h is included only where the compat probe found it", res.stderr)
-        res2 = self._compile("#include <linux/types.h>\nvoid f(struct iommufd_device *d) { iommufd_device_unbind(d); }\n")
+        res2 = self._compile("""
+#include <linux/types.h>
+struct iommufd_device;
+void f(struct iommufd_device *d) { iommufd_device_unbind(d); }
+""")
         self.assertNotEqual(res2.returncode, 0)
+        self.assertRegex(res2.stderr, r"(?:implicit declaration of function|call to undeclared function)"
+                                      r" .?iommufd_device_unbind\b")
 
 if __name__ == "__main__":
     unittest.main()
