@@ -860,6 +860,7 @@ sudo rm -f \
   /etc/systemd/system/nvdriver-devnodes.service \
   /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf \
   /usr/local/sbin/nvdriver-bind-dev-nodes \
+  /usr/local/sbin/nvdriver_gpu_minor.py \
   /usr/local/sbin/nvdriver-cdi-patch
 sudo rm -rf "/lib/modules/$(uname -r)/updates/nvdriver"
 sudo depmod -a

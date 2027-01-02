@@ -16,6 +16,33 @@ change() {
 }
 # Whoever starts this by hand has no token of a run that holds the lock. Refused before the first step.
 change true || { echo "refusing: this run does not have $LOCK_FILE, or sudo failed; start tools/dev_reload.sh" >&2; exit 2; }
+check_binding_scope() {
+    for bound in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+        [ -e "$bound" ] || continue
+        [ "${bound##*/}" = "$1" ] && continue
+        if [ -n "$1" ]; then
+            echo "refusing: nvidia_rs is also bound to ${bound##*/}; only $1 is allowed" >&2
+        else
+            echo "refusing: nvidia_rs is also bound to ${bound##*/}; module removal requires no PCI bindings" >&2
+        fi
+        return 1
+    done
+    return 0
+}
+selected_device="/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF"
+read_selected_binding() {
+    if [ -e "$selected_device" ]; then
+        # The driver symlink is recreated on bind. The PCI device it points to
+        # can survive an unbind and rebind, so stat the link itself.
+        stat -c '%d:%i' -- "$selected_device"
+    else
+        printf 'unbound\n'
+    fi
+}
+initial_binding=$(read_selected_binding) || exit 2
+selected_binding_matches() {
+    current_binding=$(read_selected_binding) && [ "$current_binding" = "$initial_binding" ]
+}
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
@@ -34,6 +61,7 @@ STAGE_DIR=
 REPORT_REMOVED_BRIDGES_ON_EXIT=0
 RESTORE_PERSIST_ON_EXIT=0
 CORE_DOWN=0
+PERSISTENCE_MARKER="/run/nv-rs-persistenced-restart"
 on_exit() {
     exit_rc=$?
     trap - 0
@@ -231,10 +259,13 @@ if [ -e /sys/module/nvidia_rs_modeset ]; then
         v=$(read_bool_param "/sys/module/nvidia_rs_modeset/parameters/$p")
         [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS $p=$v"
     done
-    if [ -r /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb ]; then
-        v=$(cat /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb 2>/dev/null)
-        case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS max_alloc_mb=$v" ;; esac
-    fi
+    for p in virtual_heads max_alloc_mb; do
+        param="/sys/module/nvidia_rs_modeset/parameters/$p"
+        if [ -r "$param" ]; then
+            v=$(cat "$param" 2>/dev/null)
+            case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS $p=$v" ;; esac
+        fi
+    done
 fi
 
 if [ -e /sys/module/nvidia_rs_drm ]; then
@@ -426,9 +457,27 @@ apply_saved_aliases() (
     mode=$1
     set -f
     # The helper only emits validated basenames; keep splitting local to this subshell.
+    if [ "$mode" = --unbind ]; then
+        # shellcheck disable=SC2086
+        set -- "$mode" --only $SAVED_ALIASES
+        while IFS= read -r mount_spec; do
+            [ -n "$mount_spec" ] || continue
+            set -- "$@" --expect-mount "$mount_spec"
+        done <<EOF
+$SAVED_ALIAS_MOUNTS
+EOF
+    else
+        # shellcheck disable=SC2086
+        set -- "$mode" --only $SAVED_ALIASES
+    fi
+    sudo bash tools/bind_dev_nodes.sh "$@"
+)
+
+current_alias_snapshot() (
+    set -f
     # shellcheck disable=SC2086
-    set -- $SAVED_ALIASES
-    sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
+    set -- --list-bound --mount-identity --only $SAVED_ALIASES
+    sudo bash tools/bind_dev_nodes.sh "$@"
 )
 
 # Another GPU can have been bound by hand since the check under the lock, and rmmod would take it too.
@@ -436,11 +485,159 @@ stop_if_shared() {
     OTHERS=$(other_gpus)
     [ -n "$OTHERS" ] || return 0
     echo "refusing: nvidia_rs is now also bound to$OTHERS; not attempting $1." >&2
-    [ "$RELOAD_DRM$RELOAD_MODESET" = 00 ] || echo "the display modules were unloaded; load them again by hand" >&2
     restore_removed_bridges
-    [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-    restore_persistence || :
+    if [ "$GP107_PREPARED" -eq 0 ] && [ -n "$SAVED_ALIASES" ]; then
+        apply_saved_aliases --bind
+    fi
+    report_reload_recovery still-bound
+    if [ "$GP107_PREPARED" -eq 0 ]; then
+        restore_persistence || :
+    fi
     exit 1
+}
+
+restore_scope_aliases() {
+    [ -n "$SAVED_ALIASES" ] || return 0
+    if [ "$1" = still-bound ] && [ "$GP107_PREPARED" -eq 0 ] &&
+        [ "$initial_binding" != unbound ] && selected_binding_matches &&
+        apply_saved_aliases --bind; then
+        return 0
+    fi
+    echo "After verifying the original device nodes are available again, restore the saved aliases:" >&2
+    (
+        set -f
+        joined=
+        # shellcheck disable=SC2086
+        for alias in $SAVED_ALIASES; do joined="$joined $alias"; done
+        # The snapshot contains only validated alias names.
+        printf '  sudo bash tools/bind_dev_nodes.sh --bind --only%s\n' "$joined"
+    ) >&2
+}
+
+# Record that an active nvidia-persistenced was stopped and must be restored by
+# a later successful reload even if this run exits while the GPU is draining.
+# The marker carries the BDF and the ActiveEnterTimestamp of the instance this
+# run stopped. A later start changes that timestamp, so a subsequent deliberate
+# stop can no longer match the marker and is left stopped by later reloads.
+record_persistence_restart() {
+    active_enter=$1
+    [ -n "$active_enter" ] || active_enter=-
+    sudo sh -c 'umask 077; tmp="$1.tmp.$$"; if printf "%s\n%s\n" "$2" "$3" > "$tmp" && mv -f -- "$tmp" "$1"; then :; else rm -f -- "$tmp"; exit 1; fi' _ \
+        "$PERSISTENCE_MARKER" "$NV_RS_DEV_RELOAD_BDF" "$active_enter" 2>/dev/null || {
+        echo "cannot record nvidia-persistenced restart obligation at $PERSISTENCE_MARKER" >&2
+        return 1
+    }
+}
+
+# Always read systemd's activation timestamp in one zone so markers compare
+# independent of the caller's local timezone.
+persistence_enter_timestamp() {
+    TZ=UTC systemctl show -p ActiveEnterTimestamp --value nvidia-persistenced
+}
+
+# Compare two activation timestamps. Markers written by older versions used
+# the caller's local zone; normalize those once through date before deciding
+# that a new service instance started.
+same_persistence_activation() {
+    [ "$1" = "$2" ] && return 0
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    [ "$1" != "-" ] && [ "$2" != "-" ] || return 1
+    enter_epoch_a=$(date -u -d "$1" +%s 2>/dev/null) || return 1
+    enter_epoch_b=$(date -u -d "$2" +%s 2>/dev/null) || return 1
+    [ "$enter_epoch_a" = "$enter_epoch_b" ]
+}
+
+read_persistence_restart_enter() {
+    sudo sh -c 'n=0; while IFS= read -r line; do n=$((n + 1)); if [ "$n" -eq 2 ]; then printf "%s\n" "$line"; exit 0; fi; done < "$1"; exit 1' _ \
+        "$PERSISTENCE_MARKER" 2>/dev/null
+}
+
+clear_persistence_restart() {
+    sudo sh -c 'rm -f -- "$1"' _ "$PERSISTENCE_MARKER" 2>/dev/null || :
+}
+
+# Reconsider a marker left by an earlier aborted reload. A pending obligation is
+# adopted only once the service is inactive and ActiveEnterTimestamp still matches
+# the recorded activation; a later start/stop changes the timestamp, so a
+# deliberate stop is still respected. Runs again once a stop job finishes so a
+# retry that saw deactivating does not lose the obligation.
+reconcile_pending_persistence_restart() {
+    PERSIST_STOP_PENDING=0
+    PERSIST_ACTIVATION_PENDING=0
+    if [ "$PERSISTED" -ne 0 ] || [ "$PERSIST_INHERITED" -ne 0 ]; then
+        return 0
+    fi
+    [ -e "$PERSISTENCE_MARKER" ] || [ -L "$PERSISTENCE_MARKER" ] || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    if ! marker_load=$(systemctl show -p LoadState --value nvidia-persistenced 2>/dev/null); then
+        echo "cannot determine nvidia-persistenced load state for the retained restart obligation at $PERSISTENCE_MARKER; leaving it for a later retry" >&2
+        return 1
+    fi
+    case "$marker_load" in
+    loaded)
+        if ! marker_active=$(systemctl show -p ActiveState --value nvidia-persistenced 2>/dev/null); then
+            echo "cannot determine nvidia-persistenced state for the retained restart obligation at $PERSISTENCE_MARKER; leaving it for a later retry" >&2
+            return 1
+        fi
+        case "$marker_active" in
+        active|reloading)
+            # The service is running again: the earlier obligation is satisfied.
+            clear_persistence_restart
+            ;;
+        activating)
+            # Activation has not succeeded yet: retain the marker, while
+            # stop_persistence continues to refuse teardown during the
+            # transition. A no-core retry must not report recovery as complete.
+            PERSIST_ACTIVATION_PENDING=1
+            ;;
+        inactive)
+            if ! marker_enter=$(persistence_enter_timestamp 2>/dev/null); then
+                echo "cannot determine nvidia-persistenced activation for the retained restart obligation at $PERSISTENCE_MARKER; leaving it for a later retry" >&2
+                return 1
+            fi
+            if ! marker_stored_enter=$(read_persistence_restart_enter); then
+                echo "cannot read the retained nvidia-persistenced restart obligation from $PERSISTENCE_MARKER; leaving it for a later retry" >&2
+                return 1
+            fi
+            [ -n "$marker_enter" ] || marker_enter=-
+            [ -n "$marker_stored_enter" ] || marker_stored_enter=-
+            if same_persistence_activation "$marker_stored_enter" "$marker_enter"; then
+                PERSIST_INHERITED=1
+                PERSIST_ENTER=$marker_enter
+            else
+                # A later start/stop changed the service instance:
+                # respect the operator's deliberate stop.
+                clear_persistence_restart
+            fi
+            ;;
+        failed)
+            # A failed unit with a retained marker is an unresolved restart
+            # obligation: keep the marker and fail closed so a later reload or
+            # the operator still sees that recovery was not completed.
+            echo "nvidia-persistenced is failed while the retained restart obligation at $PERSISTENCE_MARKER is unresolved; leaving the marker in place. Restore the unit and start nvidia-persistenced manually, or stop it deliberately, before retrying." >&2
+            return 1
+            ;;
+        deactivating)
+            # A stop job is still running: retain the marker and refuse to
+            # continue until it finishes so a later retry can restore the service.
+            PERSIST_STOP_PENDING=1
+            ;;
+        *)
+            echo "nvidia-persistenced ActiveState '$marker_active' is unsupported for the retained restart obligation at $PERSISTENCE_MARKER; leaving the marker in place. Wait for the unit to settle, then retry." >&2
+            return 1
+            ;;
+        esac
+        ;;
+    masked|not-found)
+        clear_persistence_restart
+        ;;
+    *)
+        # Unknown load state: leave the marker for a later retry and fail the
+        # reload so the operator does not mistake it for a clean run.
+        echo "nvidia-persistenced load state '$marker_load' is unsupported for the retained restart obligation at $PERSISTENCE_MARKER; leaving the marker in place. Restore the unit and start nvidia-persistenced manually if persistence should be running." >&2
+        return 1
+        ;;
+    esac
 }
 
 stop_persistence() {
@@ -453,10 +650,18 @@ stop_persistence() {
     # Removing or masking a unit file does not stop an already active daemon.
     activity=$(systemctl show -p ActiveState --value nvidia-persistenced) || return 1
     case "$activity" in
-        inactive|failed) return 0 ;;
+        inactive)
+            reconcile_pending_persistence_restart || return 1
+            return 0 ;;
+        failed) return 0 ;;
         active) [ "$load_state" = loaded ] || return 1 ;;
         *) return 1 ;;
     esac
+    active_enter=$(persistence_enter_timestamp) || return 1
+    [ -n "$active_enter" ] || active_enter=-
+    # The obligation must be durable before any teardown can strand the daemon.
+    record_persistence_restart "$active_enter" || return 1
+    PERSIST_ENTER=$active_enter
     # A timed-out stop job may still be running. Never race it with teardown or restart.
     if ! sudo timeout --kill-after=5s 30s systemctl stop nvidia-persistenced; then
         echo "nvidia-persistenced was active before reload. A retry cannot recover that state." >&2
@@ -480,6 +685,20 @@ restore_persistence() {
         echo "nvidia_rs is not live; not restarting nvidia-persistenced" >&2
         return 1
     fi
+    # An operator can recover and then deliberately stop the daemon while this
+    # run is in progress. Recheck the activation instance that authorized the
+    # restart obligation before requesting the final start.
+    if current_enter=$(persistence_enter_timestamp 2>/dev/null); then
+        [ -n "$current_enter" ] || current_enter=-
+        if ! same_persistence_activation "$current_enter" "$PERSIST_ENTER"; then
+            echo "nvidia-persistenced activation changed; respecting the current service state" >&2
+            clear_persistence_restart
+            return 0
+        fi
+    else
+        echo "cannot verify nvidia-persistenced activation state; not restarting it" >&2
+        return 1
+    fi
     # Bound the client wait. A timed-out systemd job may still be active;
     # fail closed without probing GPU nodes or retrying the start.
     sudo timeout --kill-after=5s 30s systemctl start nvidia-persistenced 2>/dev/null
@@ -493,16 +712,107 @@ restore_persistence() {
         echo "failed to restore nvidia-persistenced" >&2
         return 1
     fi
+    clear_persistence_restart
+}
+
+# The failed prepare_remove write and the kernel's quarantine line are not ordered:
+# poll the journal for a bounded time before choosing the recovery text.
+prepare_remove_quarantined() {
+    attempt=0
+    while [ "$attempt" -lt 5 ]; do
+        if sudo -n journalctl -k --no-pager --since "$STAMP" 2>/dev/null |
+            grep -q 'nvidia_rs: GP107 runtime quarantined'; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt 5 ] && sleep 1
+    done
+    return 1
+}
+
+report_draining_gpu() {
+    case "${1:-}" in
+        quarantined)
+            echo "GP107 $NV_RS_DEV_RELOAD_BDF runtime is quarantined; reboot required before reuse or unload." >&2
+            ;;
+        unknown)
+            echo "GP107 $NV_RS_DEV_RELOAD_BDF runtime state is unknown: prepare_remove failed without a quarantine line in the journal; reboot if the runtime is quarantined, otherwise clear the blocker and retry reload." >&2
+            ;;
+        *)
+            echo "GP107 $NV_RS_DEV_RELOAD_BDF may still be draining. Clear the reported blocker and retry reload to detach and rebind the GPU." >&2
+            ;;
+    esac
+    if [ "$PERSISTED" -ne 0 ] || [ "$PERSIST_INHERITED" -ne 0 ]; then
+        echo "Restore nvidia-persistenced after the driver and device nodes are usable again." >&2
+    fi
+}
+
+report_reload_recovery() {
+    alias_state=$1
+    pending=${2:-}
+    if [ -n "$pending" ]; then
+        echo "Confirm removal of $pending has finished before using the saved recovery settings." >&2
+    fi
+    if [ "$RELOAD_MODESET" -ne 0 ] && { [ -n "$pending" ] || [ ! -e /sys/module/nvidia_rs_modeset ]; }; then
+        echo "Use modeset and DRM companion images that match the still-loaded core." >&2
+        printf 'Saved modeset arguments%s\n' "$MODESET_ARGS" >&2
+        alias_state=display-removed
+    fi
+    if [ "$RELOAD_DRM" -ne 0 ] && { [ -n "$pending" ] || [ ! -e /sys/module/nvidia_rs_drm ]; }; then
+        if [ "$alias_state" != display-removed ]; then
+            echo "Use DRM companion images that match the still-loaded core." >&2
+        fi
+        echo "Restore any missing modeset companion before DRM." >&2
+        printf 'Saved DRM arguments%s\n' "$DRM_ARGS" >&2
+    fi
+    restore_scope_aliases "$alias_state"
+    if [ "$GP107_PREPARED" -ne 0 ]; then
+        report_draining_gpu
+    elif [ "$PERSISTED" -ne 0 ] || [ "$PERSIST_INHERITED" -ne 0 ]; then
+        echo "Restore nvidia-persistenced after verifying the GPU binding, display modules and device nodes." >&2
+    fi
+}
+
+restart_old_persistence() {
+    if [ "$GP107_PREPARED" -ne 0 ]; then
+        report_draining_gpu
+    else
+        # Not draining: restart through the guarded restore_persistence path.
+        restore_persistence || :
+    fi
 }
 
 PERSISTED=0
+PERSIST_INHERITED=0
+PERSIST_STOP_PENDING=0
+PERSIST_ACTIVATION_PENDING=0
+PERSIST_ENTER=
+GP107_PREPARED=0
 SAVED_ALIASES=
+SAVED_ALIAS_MOUNTS=
+TAB=$(printf '\t')
 REMOVED_BRIDGES=
+if ! reconcile_pending_persistence_restart; then
+    echo "cannot reconcile the retained nvidia-persistenced restart obligation; no reload attempted" >&2
+    exit 1
+fi
 if [ -e /sys/module/nvidia_rs ]; then
-    SAVED_ALIASES=$(sudo bash tools/bind_dev_nodes.sh --list-bound) || {
+    BOUND_SNAPSHOT=$(sudo bash tools/bind_dev_nodes.sh --list-bound --mount-identity) || {
         echo "cannot snapshot device aliases; no reload attempted" >&2
         exit 1
     }
+    while IFS=$TAB read -r alias mount_id mount_source; do
+        [ -n "$alias" ] || continue
+        if [ -z "$mount_id" ] || [ -z "$mount_source" ]; then
+            echo "cannot snapshot device aliases; no reload attempted" >&2
+            exit 1
+        fi
+        SAVED_ALIASES="${SAVED_ALIASES:+$SAVED_ALIASES }$alias"
+        SAVED_ALIAS_MOUNTS="$SAVED_ALIAS_MOUNTS
+$alias=$mount_id$TAB$mount_source"
+    done <<EOF
+$BOUND_SNAPSHOT
+EOF
     stop_persistence || {
         echo "cannot safely stop nvidia-persistenced; aborting before device teardown" >&2
         exit 1
@@ -515,14 +825,50 @@ if [ -e /sys/module/nvidia_rs ]; then
         restore_persistence || :
         exit 1
     fi
+    if ! selected_binding_matches; then
+        echo "refusing: PCI binding changed for $NV_RS_DEV_RELOAD_BDF" >&2
+        restart_old_persistence
+        exit 1
+    fi
+    # Validate that the saved alias mounts still match the snapshot before
+    # asking the GPU runtime to retire; an ownership refusal here must not
+    # strand a draining GPU after prepare_remove.
+    if [ -n "$SAVED_ALIASES" ]; then
+        if ! CURRENT_ALIAS_SNAPSHOT=$(current_alias_snapshot); then
+            echo "cannot verify saved device aliases before prepare_remove; aborting reload" >&2
+            restart_old_persistence
+            exit 1
+        fi
+        if [ "$CURRENT_ALIAS_SNAPSHOT" != "$BOUND_SNAPSHOT" ]; then
+            echo "refusing: saved device aliases changed since the snapshot; aborting before prepare_remove" >&2
+            restart_old_persistence
+            exit 1
+        fi
+    fi
+    prepare="$selected_device/prepare_remove"
+    if [ "$initial_binding" != unbound ] && [ -e "$prepare" ]; then
+        if ! printf '1\n' | change timeout --kill-after=5s 30s tee "$prepare" >/dev/null; then
+            echo "prepare_remove could not confirm GP107 retirement; aborting before alias or PCI unbind." >&2
+            if prepare_remove_quarantined; then
+                report_draining_gpu quarantined
+            else
+                report_draining_gpu unknown
+            fi
+            exit 1
+        fi
+        GP107_PREPARED=1
+    fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
     if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
+        if [ "$GP107_PREPARED" -ne 0 ]; then
+            report_reload_recovery manual
+            exit 1
+        fi
         if [ -n "$SAVED_ALIASES" ]; then
             apply_saved_aliases --bind || echo "failed to restore saved aliases after unbind failure" >&2
         fi
-        # No module teardown has started; restore the original service intent.
-        restore_persistence || :
+        restart_old_persistence
         exit 1
     fi
     REPORT_REMOVED_BRIDGES_ON_EXIT=1
@@ -531,10 +877,17 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_wait "$b" || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
             # A user of the bridge (e.g. a stock nvidia-uvm/nvidia-modeset) keeps it loaded.
-            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$rmmod_rc" -eq 124 ]; then
+                report_reload_recovery manual "$b"
+                exit 1
+            fi
             restore_removed_bridges
+            if [ "$GP107_PREPARED" -ne 0 ]; then
+                report_reload_recovery manual
+                exit 1
+            fi
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-            restore_persistence || :
+            restart_old_persistence
             exit 1
         fi
         REMOVED_BRIDGES="$REMOVED_BRIDGES $b"
@@ -544,10 +897,17 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_wait nvidia_rs_drm || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
             # A timed-out worker may still unregister devices; do not race it.
-            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$rmmod_rc" -eq 124 ]; then
+                report_reload_recovery manual nvidia_rs_drm
+                exit 1
+            fi
             restore_removed_bridges
+            if [ "$GP107_PREPARED" -ne 0 ]; then
+                report_reload_recovery manual
+                exit 1
+            fi
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-            restore_persistence || :
+            restart_old_persistence
             exit 1
         fi
     fi
@@ -555,7 +915,10 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_modeset || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
-            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$rmmod_rc" -eq 124 ]; then
+                report_reload_recovery manual nvidia_rs_modeset
+                exit 1
+            fi
             if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
                 if [ -z "$DRM_OLD_SNAP" ]; then
                     echo "nvidia_rs_drm was unloaded and no module file matches the loaded build; load it again by hand" >&2
@@ -565,30 +928,47 @@ if [ -e /sys/module/nvidia_rs ]; then
                 fi
             fi
             restore_removed_bridges
+            if [ "$GP107_PREPARED" -ne 0 ]; then
+                report_reload_recovery manual
+                exit 1
+            fi
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-            restore_persistence || :
+            restart_old_persistence
             exit 1
         fi
     fi
     stop_if_shared "unbind, rmmod or insmod"
-    d=/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF
-    if [ -e "$d" ]; then
-        echo "${d##*/}" | change tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null &
+    # The selected device's own binding must not be replaced while the display
+    # modules are being removed.
+    if ! selected_binding_matches; then
+        echo "refusing: PCI binding changed for $NV_RS_DEV_RELOAD_BDF" >&2
+        report_reload_recovery still-bound
+        exit 1
+    fi
+    if [ "$initial_binding" != unbound ]; then
+        echo "$NV_RS_DEV_RELOAD_BDF" | change tee "/sys/bus/pci/drivers/nvidia_rs/unbind" >/dev/null &
         UNBIND=$!
         i=0
         while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
         if kill -0 "$UNBIND" 2>/dev/null; then
-            echo "unbind of ${d##*/} has not returned after 60 s; not attempting rmmod or insmod."
+            echo "unbind of $NV_RS_DEV_RELOAD_BDF has not returned after 60 s; not attempting rmmod or insmod."
+            echo "Before retrying, confirm the outstanding PCI unbind has finished." >&2
+            report_reload_recovery manual
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
-        if ! wait "$UNBIND" || [ -e "$d" ]; then
-            echo "unbind of ${d##*/} failed; not attempting rmmod or insmod." >&2
+        if ! wait "$UNBIND" || [ -e "$selected_device" ]; then
+            echo "unbind of $NV_RS_DEV_RELOAD_BDF failed; not attempting rmmod or insmod." >&2
+            report_reload_recovery manual
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
     fi
     stop_if_shared "rmmod or insmod"
+    if ! check_binding_scope ""; then
+        report_reload_recovery detached
+        exit 1
+    fi
     rmmod_rc=0
     rmmod_wait nvidia_rs || rmmod_rc=$?
     if [ "$rmmod_rc" -ne 0 ]; then
@@ -601,6 +981,20 @@ if [ -e /sys/module/nvidia_rs ]; then
     CORE_DOWN=1
 fi
 
+# A retry that saw a stop job finish after the module-loaded preflight (or with
+# no loaded core) still has to adopt its pending obligation before replacement.
+if ! reconcile_pending_persistence_restart; then
+    echo "cannot reconcile the retained nvidia-persistenced restart obligation; aborting before loading the replacement core" >&2
+    exit 1
+fi
+if [ "$PERSIST_ACTIVATION_PENDING" -ne 0 ]; then
+    echo "refusing: nvidia-persistenced is still activating; no core loaded and the restart marker is retained for a later retry" >&2
+    exit 1
+fi
+if [ "$PERSIST_STOP_PENDING" -ne 0 ]; then
+    echo "refusing: nvidia-persistenced is still deactivating; no core loaded and the restart marker is retained for a later retry" >&2
+    exit 1
+fi
 state=free
 [ ! -e /sys/module/nvidia_rs_dma_retention ] || state=$(helper_state)
 if [ "$state" = unknown ]; then
@@ -631,6 +1025,12 @@ change insmod "$KO_SNAP" "$@" || {
     exit 1
 }
 CORE_DOWN=0
+# A stop recorded by an earlier aborted reload is restored only after this run
+# actually reloads the core; a new GP107 draining failure still leaves it for later.
+if [ "$PERSIST_INHERITED" -ne 0 ]; then
+    PERSISTED=1
+    PERSIST_INHERITED=0
+fi
 # Once the replacement core is loaded, every later exit restores the original
 # persistence-service intent, even if display, alias or health checks fail.
 RESTORE_PERSIST_ON_EXIT=1

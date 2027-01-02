@@ -4,8 +4,9 @@
 #   NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh [path/to/nvidia_rs.ko] [extra module parameters...]
 #
 # NV_RS_DEV_RELOAD_BDF is required and names the only GPU this script may unbind; it also becomes
-# pci_target. Nothing else is bound or reset. Extra parameters are passed to insmod as given
-# (for example dyndbg=+p, which needs CONFIG_DYNAMIC_DEBUG).
+# pci_target. Serialize this script with PCI bind/unbind and hotplug because driver unregister
+# can detach devices bound after the final inventory check. Extra parameters are passed to insmod
+# as given (for example dyndbg=+p, which needs CONFIG_DYNAMIC_DEBUG).
 #
 # Needs development mode (tools/dev_mode.sh on): any process holding a node pins the module.
 # The runtime thread keeps a module reference while a GPU is bound, so the script first

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract the packed GV100 firmware payloads from the user's 580.178.04 driver.
+"""Extract packed pre-GSP firmware from the user's NVIDIA 580.178.04 driver.
 
 The original driver carries its signed GPU firmware as packed descriptors in the
 kernel object's read-only data. This tool copies the selected descriptors'
@@ -189,6 +189,57 @@ FAMILY_REQUIRED_TAGS = {
     ),
 }
 
+# GP107 chip selector 0x21 binds _nv052098rm to the PMU image getter.
+# _nv028614rm assigns the tagged layout and image and the direct LSF signature
+# to the Falcon's +0x498, +0x488 and +0x4b0 slots, respectively.
+GP107_PMU_BUNDLE = 0x1143768
+GP107_PMU_RECORDS = (
+    (0x12, 0x114f680, 0x3ac, 0x2a7, 0xb),
+    (0x23, 0x114f698, 0x49500, 0x1ec50, 0xb),
+    (0, 0x114b120, 0xc0, 0xc0, 2),
+)
+# GP107 SEC2 Falcon prepare selects bundle 0x11404c8. Its version-2
+# signature names PMU firmware version 2; the older Linux firmware sig-1
+# names PMU version 4. Keep the signed pair from the same NVIDIA driver build.
+GP107_SEC2_BUNDLE = 0x11404c8
+GP107_SEC2_RECORDS = (
+    (0x23, 0x1153af0, 0x36100, 0x159d1, 0xb),
+    (0x12, 0x1153b08, 0x290, 0x142, 0xb),
+    (0x27, 0x1153b20, 0xc0, 0xc0, 2),
+)
+# The GP107 WPR manager also registers NVDEC (Falcon 4) and DPU (Falcon 1).
+# The DPU image and loader share a bundle, whereas both signatures are
+# separate records. The signature selection comes from NVIDIA's WPR nodes.
+GP107_DPU_BUNDLE = 0x1146300
+GP107_DPU_RECORDS = (
+    (0x23, 0x114c278, 0x11d00, 0x8e7a, 0xb),
+    (0x12, 0x114c290, 0x294, 0x159, 0xb),
+    (0, 0x1147a60, 0xc0, 0xc0, 2),
+)
+GP107_NVDEC_RECORDS = (
+    (0, 0x11471c0, 0x38300, 0x19a7a, 0xb),
+    (0, 0x1147190, 0x16c, 0xac, 0xb),
+    (0, 0x11475f8, 0xc0, 0xc0, 2),
+)
+# GP107 OBJACR+0x1f0 selects _nv016888rm. Its production and debug
+# signatures and patch words are part of the exact same tagged bundle.
+GP107_HS_ACR_BUNDLE = 0x1143150
+GP107_HS_ACR_RECORDS = (
+    (0x23, 0x114fcb0, 0x4300, 0x1d94, 0xb),
+    (0x18, 0x114fcc8, 0x24, 0x1b, 0xb),
+    (0x3d, 0x114fce0, 0x10, 0x10, 0xa),
+    (0x39, 0x114fcf8, 0x10, 0x10, 0xa),
+    (0x3b, 0x114fd10, 0x4, 0x4, 0xa),
+    (0x3a, 0x114fd28, 0x4, 0x4, 0xa),
+)
+# OBJMSENC image and layout getters _nv046336rm and _nv046326rm.
+GP107_NVENC_DESCRIPTORS = (0x114aca0, 0x114add8)
+GP107_NVENC_RECORDS = (
+    (0, 0x114aca0, 110336, 59606, 11),
+    (0, 0x114add8, 236, 79, 11),
+)
+PACK_DIRECTORY = Path("nvidia-rs/580.178.04")
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     existing_stat = None
@@ -218,6 +269,241 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def _reserve_backup_path(path: Path) -> Path:
+    # A bounded prefix keeps the temporary name within NAME_MAX even when the
+    # destination basename is already close to the filesystem limit.
+    fd, name = tempfile.mkstemp(prefix=".rollback-", dir=path.parent)
+    os.close(fd)
+    os.unlink(name)
+    return Path(name)
+
+
+def _copy_extended_attributes(source: Path, dest: Path) -> None:
+    """Copy extended attributes, including POSIX ACLs, when supported."""
+    try:
+        names = os.listxattr(source, follow_symlinks=False)
+    except OSError:
+        return
+    if "system.posix_acl_access" not in names:
+        # A newly created backup can inherit an access ACL from the directory's
+        # default ACL. Drop it so the backup matches a source without one.
+        try:
+            os.removexattr(dest, "system.posix_acl_access", follow_symlinks=False)
+        except OSError:
+            # The attribute is already absent or ACLs are unsupported.
+            pass
+    for name in names:
+        try:
+            value = os.getxattr(source, name, follow_symlinks=False)
+        except OSError:
+            continue
+        try:
+            os.setxattr(dest, name, value, follow_symlinks=False)
+        except OSError:
+            # Some attributes (for example security labels) may be read-only
+            # or unsupported on the destination filesystem.
+            continue
+
+
+def _copy_backup(path: Path, backup: Path) -> None:
+    """Copy a regular file into a fully prepared rollback backup."""
+    source_stat = os.lstat(path)
+    if not stat.S_ISREG(source_stat.st_mode):
+        raise OSError(f"{path}: cannot create a copy backup of a non-regular file")
+    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as dest, open(path, "rb") as source:
+            while chunk := source.read(1024 * 1024):
+                dest.write(chunk)
+            dest.flush()
+            os.fsync(dest.fileno())
+        try:
+            os.chown(backup, source_stat.st_uid, source_stat.st_gid)
+        except PermissionError:
+            backup_stat = os.lstat(backup)
+            if (backup_stat.st_uid, backup_stat.st_gid) != (
+                source_stat.st_uid, source_stat.st_gid
+            ):
+                raise OSError(
+                    f"{backup}: cannot preserve ownership "
+                    f"{source_stat.st_uid}:{source_stat.st_gid} on rollback backup"
+                ) from None
+        _copy_extended_attributes(path, backup)
+        os.chmod(backup, stat.S_IMODE(source_stat.st_mode))
+        os.utime(backup, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns),
+                 follow_symlinks=False)
+    except BaseException:
+        try:
+            os.unlink(backup)
+        except OSError:
+            pass
+        raise
+
+
+def _backup_entry(path: Path) -> Path:
+    """Create a rollback backup without removing or renaming the live entry."""
+    backup = _reserve_backup_path(path)
+    try:
+        if os.path.islink(path):
+            os.symlink(os.readlink(path), backup)
+        else:
+            try:
+                os.link(path, backup, follow_symlinks=False)
+            except OSError:
+                # Hard links are unavailable on some filesystems and are refused
+                # by protected_hardlinks; copy the file while the live entry stays.
+                _copy_backup(path, backup)
+    except BaseException:
+        try:
+            os.unlink(backup)
+        except OSError:
+            pass
+        raise
+    return backup
+
+
+def _atomic_write_many(outputs: list[tuple[Path, bytes]]) -> None:
+    """Publish every output, or leave all destinations unchanged if staging or replacement fails."""
+    staged = []
+    try:
+        for path, data in outputs:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            existing_stat = None
+            try:
+                existing_stat = os.stat(path)
+            except FileNotFoundError:
+                pass
+            fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                if existing_stat is not None:
+                    mode = stat.S_IMODE(existing_stat.st_mode)
+                    try:
+                        os.chown(tmp, existing_stat.st_uid, existing_stat.st_gid)
+                    except PermissionError:
+                        pass
+                else:
+                    mode = 0o644
+                os.chmod(tmp, mode)
+                staged.append((path, tmp))
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+    except BaseException:
+        for _, tmp in staged:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+    # Create same-directory rollback backups (hard links for regular files,
+    # recreated symlinks for links) without touching the live destination
+    # entries, so an interruption before publication never leaves an existing
+    # output path missing. The backup keeps the entry type and target for exact
+    # rollback.
+    entries = []  # [path, tmp, backup or None, published]
+    pending_backup = None
+    try:
+        for path, tmp in staged:
+            pending_backup = None
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                pass
+            else:
+                pending_backup = _backup_entry(path)
+            entries.append([path, tmp, pending_backup, False])
+            pending_backup = None
+    except BaseException as error:
+        errors = []
+        if pending_backup is not None and all(
+            backup != pending_backup for _, _, backup, _ in entries
+        ):
+            try:
+                os.unlink(pending_backup)
+            except OSError as rollback_error:
+                errors.append(f"{pending_backup}: {rollback_error}")
+        for _, tmp, backup, _ in reversed(entries):
+            if backup is not None:
+                try:
+                    os.unlink(backup)
+                except OSError as rollback_error:
+                    errors.append(f"{backup}: {rollback_error}")
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        for _, tmp in staged[len(entries):]:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        if errors:
+            raise RuntimeError(
+                "publication preparation failed and cleanup left backups in place: "
+                + "; ".join(errors)
+                + f" (original error: {error})"
+            ) from error
+        raise
+
+    try:
+        for index, entry in enumerate(entries):
+            path, tmp, _, _ = entry
+            os.replace(tmp, path)
+            entry[3] = True
+    except BaseException as error:
+        errors = []
+        for index in range(len(entries) - 1, -1, -1):
+            path, tmp, backup, published = entries[index]
+            if backup is not None and published:
+                try:
+                    os.replace(backup, path)
+                except OSError as rollback_error:
+                    errors.append(f"{backup} -> {path}: {rollback_error}")
+            elif backup is not None:
+                # The live entry was never replaced, so the backup is just an
+                # extra link to it. Remove it instead of renaming a hard link
+                # onto itself, which would leave the backup name behind.
+                try:
+                    os.unlink(backup)
+                except OSError as rollback_error:
+                    errors.append(f"remove backup {backup}: {rollback_error}")
+            elif published:
+                try:
+                    path.unlink()
+                except OSError as rollback_error:
+                    errors.append(f"remove {path}: {rollback_error}")
+            if not published:
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
+                except OSError as rollback_error:
+                    errors.append(f"remove staged {tmp}: {rollback_error}")
+        if errors:
+            raise RuntimeError(
+                "publication failed and rollback could not restore every destination; "
+                "retained backups: "
+                + "; ".join(errors)
+                + f" (original error: {error})"
+            ) from error
+        raise
+
+    for _, _, backup, _ in entries:
+        if backup is not None:
+            try:
+                os.unlink(backup)
+            except OSError:
+                pass
 
 
 def _parse_elf_regions(source: bytes):
@@ -273,17 +559,31 @@ def pack_container(recs):
             + bytes(tbl) + bytes(pay))
 
 
+def record_manifest(records):
+    return [
+        {key: (f"{value:#x}" if key in ("descriptor", "bundle", "tag", "flags") else value)
+         for key, value in record.items() if key != "stored"}
+        | {"stored_sha256": hashlib.sha256(record["stored"]).hexdigest()}
+        for record in records
+    ]
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--rm-object", type=Path)
-    parser.add_argument("--family", choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
-                        default="gv100",
-                        help="target firmware family to extract (default: gv100; 'all' extracts all firmware packs)")
-    parser.add_argument("--out", type=Path,
-                        default=ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw")
-    parser.add_argument("--manifest", type=Path,
-                        default=ROOT / "reports/gv100-firmware-pack.json")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--family", choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
+                           default="gv100",
+                           help="target firmware family to extract (default: gv100; 'all' extracts all firmware packs, GP107 included)")
+    selection.add_argument("--gp107-pmu", dest="family", action="store_const", const="gp107-pmu",
+                           help="extract the GP107 light-secure controller firmware")
+    selection.add_argument("--gp107-acr", dest="family", action="store_const", const="gp107-acr",
+                           help="extract the GP107 high-secure ACR load firmware")
+    selection.add_argument("--gp107-nvenc", dest="family", action="store_const", const="gp107-nvenc",
+                           help="extract the GP107 encoder image and layout")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--manifest", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true",
                       help="fail if the existing container or manifest would change")
@@ -303,6 +603,11 @@ def _expected_family_spec(family: str):
             set(DIRECT) | set(LATER_DIRECT) | set(UNLOAD_DIRECT) | set(MSENC_DIRECT)
             | set(GV100_BUNDLE_DIRECT),
             set(FAMILY_REQUIRED_TAGS["gv100"]),
+        )
+    if family in ("gp107-pmu", "gp107-acr", "gp107-nvenc"):
+        raise SystemExit(
+            f"--verify-pack does not support the GP107 selector {family!r}; "
+            "it verifies gv100 and legacy packs only"
         )
     if family in LEGACY_FAMILY_BUNDLES:
         bundles = set(LEGACY_FAMILY_BUNDLES[family])
@@ -458,6 +763,15 @@ def main(argv=None) -> int:
         verify_pack(arguments.verify_pack, arguments.family)
         print("warning: embedded hashes check consistency; this does not authenticate the firmware", file=sys.stderr)
         return 0
+    gp107_only = arguments.family in ("gp107-pmu", "gp107-acr", "gp107-nvenc")
+    default_name = arguments.family if gp107_only else "gv100"
+    if arguments.out is None:
+        arguments.out = ROOT / "target/firmware" / PACK_DIRECTORY / f"{default_name}.fw"
+    if arguments.manifest is None:
+        arguments.manifest = (
+            ROOT / "target/firmware" / PACK_DIRECTORY / f"{default_name}.json"
+            if gp107_only else ROOT / "reports/gv100-firmware-pack.json"
+        )
     if arguments.rm_object is None:
         arguments.rm_object = next(
             (p for p in DEFAULT_OBJECT_CANDIDATES if p.exists()), DEFAULT_OBJECT_CANDIDATES[0]
@@ -470,6 +784,13 @@ def main(argv=None) -> int:
     outputs = dict(legacy_outputs)
     if arguments.family in ("gv100", "all"):
         outputs.update(gv100=arguments.out, manifest=arguments.manifest)
+    if gp107_only:
+        outputs[arguments.family] = arguments.out
+        outputs[f"{arguments.family} manifest"] = arguments.manifest
+    elif arguments.family == "all":
+        for name in ("gp107-acr", "gp107-pmu", "gp107-nvenc"):
+            outputs[name] = arguments.out.parent / f"{name}.fw"
+            outputs[f"{name} manifest"] = arguments.out.parent / f"{name}.json"
     destinations = {}
     for name, path in outputs.items():
         # os.replace replaces the final symlink itself. A directory link
@@ -483,23 +804,32 @@ def main(argv=None) -> int:
                 raise SystemExit(f"output path conflict: {name} ({path}) and {previous} ({other})")
         destinations[name] = destination
 
-    if not arguments.rm_object.is_file():
-        raise SystemExit(
-            f"kernel object not found: {arguments.rm_object}\n"
-            f"Pass --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary\n{FETCH_HINT}"
-        )
-    if not arguments.check:
+    # Status 3 identifies a source-object failure rather than a pack output failure.
+    try:
         source_path = arguments.rm_object.resolve()
-        for name, destination in destinations.items():
-            if (source_path in destination.parents or destination in source_path.parents
-                    or (destination.exists() and destination.samefile(source_path))):
-                raise SystemExit(f"output path conflict: {name} ({destination}) and RM source ({source_path})")
-    source = arguments.rm_object.read_bytes()
+        if not source_path.is_file():
+            print(
+                f"kernel object not found: {arguments.rm_object}\n"
+                f"Pass --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary\n{FETCH_HINT}",
+                file=sys.stderr,
+            )
+            return 3
+        if not arguments.check:
+            for name, destination in destinations.items():
+                if (source_path in destination.parents or destination in source_path.parents
+                        or (destination.exists() and destination.samefile(source_path))):
+                    raise SystemExit(f"output path conflict: {name} ({destination}) and RM source ({source_path})")
+        source = source_path.read_bytes()
+    except (OSError, RuntimeError) as error:
+        print(f"cannot read kernel object: {error}", file=sys.stderr)
+        return 3
     if hashlib.sha256(source).hexdigest() != DIGEST:
-        raise SystemExit(
+        print(
             "the kernel object is not the 580.178.04 build this list was recovered from: "
-            f"{arguments.rm_object}\n{FETCH_HINT}"
+            f"{arguments.rm_object}\n{FETCH_HINT}",
+            file=sys.stderr,
         )
+        return 3
     regions, pointers = _parse_elf_regions(source)
 
     def read(address, length):
@@ -528,6 +858,82 @@ def main(argv=None) -> int:
                 "stored_bytes": stored_bytes, "flags": flags, "stored": stored,
                 "consumed": consumed, "produced": len(decoded),
                 "decoded_sha256": hashlib.sha256(decoded).hexdigest()}
+
+    def gp107_bundle_records(bundle, tag_count):
+        if word(bundle) != tag_count:
+            raise SystemExit(f"GP107 bundle {bundle:#x} has an unexpected number of tags")
+        records = []
+        for index in range(tag_count):
+            entry = bundle + 8 + 16 * index
+            records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
+        return records
+
+
+    def checked_gp107_records(records, expected):
+        fields = ("tag", "descriptor", "decoded_size", "stored_bytes", "flags")
+        actual = tuple(tuple(record[field] for field in fields) for record in records)
+        if actual != expected:
+            raise SystemExit("GP107 firmware records differ from the selected descriptors")
+        if any(record["produced"] != record["decoded_size"] for record in records):
+            raise SystemExit("GP107 firmware has an unexpected decoded size")
+        return records
+
+
+    def gp107_pmu_records():
+        records = gp107_bundle_records(GP107_PMU_BUNDLE, 2)
+        records.append(descriptor(GP107_PMU_RECORDS[-1][1]))
+        records += gp107_bundle_records(GP107_SEC2_BUNDLE, 3)
+        records += gp107_bundle_records(GP107_DPU_BUNDLE, 2)
+        records.append(descriptor(GP107_DPU_RECORDS[-1][1]))
+        records.extend(descriptor(offset) for _, offset, *_ in GP107_NVDEC_RECORDS)
+        return checked_gp107_records(
+            records, GP107_PMU_RECORDS + GP107_SEC2_RECORDS + GP107_DPU_RECORDS + GP107_NVDEC_RECORDS,
+        )
+
+
+    pending_outputs = []
+    pending_messages = []
+
+    def build_gp107_pack(name, records, out_path, manifest_path):
+        blob = pack_container(records)
+        gp107_manifest = {
+            "source_sha256": DIGEST,
+            "container": (PACK_DIRECTORY / f"{name}.fw").as_posix(),
+            "container_bytes": len(blob),
+            "container_sha256": hashlib.sha256(blob).hexdigest(),
+            "records": record_manifest(records),
+        }
+        manifest_text = json.dumps(gp107_manifest, indent=1) + "\n"
+        if arguments.check:
+            if (not out_path.is_file() or out_path.read_bytes() != blob
+                    or not manifest_path.is_file() or manifest_path.read_text() != manifest_text):
+                raise SystemExit(f"the {name} firmware container or manifest is stale")
+        else:
+            pending_outputs.append((out_path, blob))
+            pending_outputs.append((manifest_path, manifest_text.encode("utf-8")))
+        pending_messages.append(
+            f"{name}.fw: {len(records)} records, {len(blob)} bytes, "
+            f"sha256 {gp107_manifest['container_sha256']}"
+        )
+
+    gp107_records = {
+        "gp107-acr": lambda: checked_gp107_records(
+            gp107_bundle_records(GP107_HS_ACR_BUNDLE, 6), GP107_HS_ACR_RECORDS,
+        ),
+        "gp107-pmu": gp107_pmu_records,
+        "gp107-nvenc": lambda: checked_gp107_records(
+            [descriptor(offset) for offset in GP107_NVENC_DESCRIPTORS],
+            GP107_NVENC_RECORDS,
+        ),
+    }
+    if gp107_only:
+        build_gp107_pack(arguments.family, gp107_records[arguments.family](),
+                         arguments.out, arguments.manifest)
+        if not arguments.check:
+            _atomic_write_many(pending_outputs)
+        for message in pending_messages:
+            print(message)
+        return 0
 
     records = []
     seen = {}
@@ -607,10 +1013,7 @@ def main(argv=None) -> int:
         "scope": "Stored bytes of the selected packed firmware descriptors, copied unchanged from "
                  "the original kernel object's read-only data. Payloads remain packed and their "
                  "authenticity is established only by the GPU.",
-        "records": [{key: (f"{value:#x}" if key in ("descriptor", "bundle", "tag", "flags") else value)
-                     for key, value in record.items() if key != "stored"}
-                    | {"stored_sha256": hashlib.sha256(record["stored"]).hexdigest()}
-                    for record in records],
+        "records": record_manifest(records),
     }
     manifest_text = json.dumps(manifest, indent=1) + "\n"
 
@@ -633,9 +1036,11 @@ def main(argv=None) -> int:
             if not out_path.exists() or out_path.read_bytes() != blob:
                 raise SystemExit(f"the {family_name}.fw firmware container is missing or stale: {out_path}")
         else:
-            _atomic_write_bytes(out_path, blob)
-        print(f"{family_name}.fw: {len(fam_records)} records, {len(blob)} bytes, "
-              f"sha256 {hashlib.sha256(blob).hexdigest()}")
+            pending_outputs.append((out_path, blob))
+        pending_messages.append(
+            f"{family_name}.fw: {len(fam_records)} records, {len(blob)} bytes, "
+            f"sha256 {hashlib.sha256(blob).hexdigest()}"
+        )
 
     if arguments.family in ("gv100", "all"):
         if arguments.check:
@@ -644,12 +1049,22 @@ def main(argv=None) -> int:
                     or arguments.manifest.read_text() != manifest_text):
                 raise SystemExit("the firmware container or manifest is stale")
         else:
-            _atomic_write_bytes(arguments.out, container)
-            _atomic_write_bytes(arguments.manifest, manifest_text.encode("utf-8"))
-        print(f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}")
+            pending_outputs.append((arguments.out, container))
+            pending_outputs.append((arguments.manifest, manifest_text.encode("utf-8")))
+        pending_messages.append(
+            f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}"
+        )
 
     for family, path in legacy_outputs.items():
         build_legacy_pack(family, path)
+    if arguments.family == "all":
+        for name, load_records in gp107_records.items():
+            build_gp107_pack(name, load_records(), arguments.out.parent / f"{name}.fw",
+                             arguments.out.parent / f"{name}.json")
+    if not arguments.check:
+        _atomic_write_many(pending_outputs)
+    for message in pending_messages:
+        print(message)
     return 0
 
 

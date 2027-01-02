@@ -670,6 +670,7 @@ fi
 if [ "$BIND_DEV_NODES" = "1" ] && command -v systemctl >/dev/null 2>&1; then
   echo "== install boot-time /dev/nvidia* bind-mount service (Docker/CDI compatible) =="
   sudo install -m 0755 tools/bind_dev_nodes.sh /usr/local/sbin/nvdriver-bind-dev-nodes
+  sudo install -m 0755 tools/nvdriver_gpu_minor.py /usr/local/sbin/nvdriver_gpu_minor.py
   sudo tee /etc/systemd/system/nvdriver-devnodes.service >/dev/null <<'EOF'
 [Unit]
 Description=Bind-mount nvidia_rs character devices onto /dev/nvidia*
