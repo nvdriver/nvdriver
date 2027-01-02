@@ -12046,6 +12046,22 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     );
     assert_eq!(word(&p3d0f_sentinel, 0), 0);
 
+    // 1a. 0x0000_3d0e (R620 NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_LIMITS, 1032 bytes):
+    //     zeroes `count` (+4) and returns NOT_SUPPORTED, matching stock when no cgroup limits apply.
+    let mut p3d0e = std::vec![0xffu8; 1032];
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_3d0e, &mut p3d0e),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(word(&p3d0e, 4), 0);
+    let mut p3d0e_short = std::vec![0xa5u8; 16];
+    let p3d0e_short_sent = p3d0e_short.clone();
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_3d0e, &mut p3d0e_short),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(p3d0e_short, p3d0e_short_sent);
+
     // 1b. 0x0000_0b06 (NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2, 64 bytes, not in the 580 table): the
     //     attached GPU's process has no accounting entry -> OBJECT_NOT_FOUND, nothing written; an unknown GPU id ->
     //     INVALID_ARGUMENT.
@@ -23479,6 +23495,86 @@ fn gp100_thermal_event_temp_uses_captured_registers_and_falls_back() {
 /// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
 /// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX
 /// only. GV100 keeps its tables and its memory channel.
+/// Stock 580.196.11 on a Tesla M10 (GM107, `10de:13bd`) answers `0x2080853a` with these words.
+#[test]
+fn gm107_thermal_channels_cover_the_range_of_stocks_maxwell_sensor() {
+    use crate::rmapi::nvml_ctrl::{
+        VbiosTableRef, VbiosThermalChannel, VbiosThermalChannelEntry, VbiosThermalDevice,
+        VbiosThermalDeviceEntry,
+    };
+    static DEVICE: VbiosThermalDevice = {
+        let mut dev = VbiosThermalDevice::EMPTY;
+        dev.device_mask = 1;
+        dev.entries[0] = VbiosThermalDeviceEntry {
+            dev_type: 1,
+            param0: 1,
+        };
+        dev
+    };
+    const fn entry(rel_loc: u8, flags: u8, offset_hw: i32) -> VbiosThermalChannelEntry {
+        VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc,
+            tgt_gpu: 0,
+            flags,
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 0,
+            scaling_supported: 1,
+            scaling: 0x100,
+            min_temp_fxp: (-40 << 8) + offset_hw,
+            max_temp_fxp: (135 << 8) + offset_hw,
+            offset_hw_fxp: offset_hw,
+            offset_sw_fxp: 0,
+        }
+    }
+    static CHANNEL: VbiosThermalChannel = {
+        let mut ch = VbiosThermalChannel::EMPTY;
+        ch.channel_mask = 0x3;
+        ch.pri_ch_idx = [0x00, 0x01, 0xff, 0xff, 0xff];
+        ch.entries[0] = entry(0, 0xc1, 0);
+        ch.entries[1] = entry(1, 0x01, 9 << 8);
+        ch
+    };
+    let info = |boot0, pci_id| {
+        let mut chip = Gp100Subdevice::with_chip(boot0, pci_id);
+        let f = chip.node.gpus.facts_mut(chip.gpu_id).unwrap();
+        f.vbios_thermal_device = Some(&DEVICE);
+        f.vbios_thermal_channel = Some(VbiosTableRef::Static(&CHANNEL));
+        let mut params = std::vec![0u8; 1456];
+        assert_eq!(chip.control(0x2080_853a, &mut params), status::OK.0);
+        params
+    };
+    let m10 = info(0x1170_00a2, 0x13bd_10de);
+    let stock = [
+        (0x000, 0x1),
+        (0x004, 0x3),
+        (0x024, 0xffff_0100),
+        (0x028, 0xff),
+        (0x030, 0x1),
+        (0x034, 0x1),
+        (0x038, 0xffff_0000),
+        (0x03c, 0xfff8),
+        (0x040, 0x1),
+        (0x044, 0x100),
+        (0x050, 0x00c1_0000),
+        (0x05c, 0x101),
+        (0x060, 0x1),
+        (0x064, 0xffff_0900),
+        (0x068, 0x1_08f8),
+        (0x06c, 0x1),
+        (0x070, 0x100),
+        (0x074, 0x900),
+        (0x07c, 0x1_0000),
+    ];
+    for at in (0..1456).step_by(4) {
+        let want = stock.iter().find(|row| row.0 == at).map_or(0, |row| row.1);
+        assert_eq!(word(&m10, at), want, "offset {at:#x}");
+    }
+    // Pascal keeps its own range.
+    let p4 = info(0x1340_00a1, 0x1bb3_10de);
+    assert_eq!([word(&p4, 0x038), word(&p4, 0x03c)], [0xffff_d800, 0x8700]);
+}
+
 #[test]
 fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     let mut p100 = Gp100Subdevice::new();
@@ -42377,6 +42473,103 @@ fn maxwell_pascal_graphics_caps_follow_the_chip_properties() {
     }
 }
 
+/// Byte 1 of the GR caps follows `OBJGPU+0x541b` (`brand_caps::QUADRO`) in `_nv033663rm` [D]. The M10 row is the
+/// table stock 580.196.11 gives on that board [O]; the other rows are derived.
+#[test]
+fn pre_gsp_graphics_caps_follow_the_quadro_brand() {
+    use super::{channel::NoEngine, ctrl_ext5};
+    use crate::rmapi::node::{ATTACH_REGISTERS, ATTACH_VGX_FUSE};
+    // (name, boot0, device, subsystem, [VGX fuse, NVS fuse, Quadro register, Titan fuse], table)
+    for (name, boot0, pci_id, subsystem, brand_words, expected) in [
+        (
+            "Tesla M10",
+            0x1170_00a2,
+            0x13bd_10de,
+            0x1160_10de,
+            [1, 0, 1 << 16, 0],
+            "b02e0000000000010000001000080010100080001c8000",
+        ),
+        (
+            "Quadro P4000",
+            0x1340_00a1,
+            0x1bb1_10de,
+            0x11a3_10de,
+            [0, 0, 1 << 16, 0],
+            "b02e000000000001000000100108001010000000048300",
+        ),
+        (
+            "Tesla P40",
+            0x1320_00a1,
+            0x1b38_10de,
+            0x11d9_10de,
+            [1, 0, 1 << 16, 0],
+            "b062000000000001000000100108001010008000048300",
+        ),
+        (
+            "Tesla V100",
+            0x1400_00a1,
+            0x1db5_10de,
+            0x1249_10de,
+            [1, 0, 1 << 16, 0],
+            "b02e000000000001000000100108001010008000048000",
+        ),
+    ] {
+        let (mut node, call, owner, device, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        facts.pci_subsystem_id = subsystem;
+        facts.gv100_gr_static_info_loaded = true;
+        let mut regs = [0xbadf_5040u32; ATTACH_REGISTERS.len()];
+        regs[ATTACH_VGX_FUSE..ATTACH_VGX_FUSE + 4].copy_from_slice(&brand_words);
+        node.gpu_attach_registers(0, &regs).unwrap();
+        for (object, cmd) in [
+            (device, ctrl_ext5::CMD_DEV_GR_CAPS_V2),
+            (subdevice, CMD_GR_CAPS_V2),
+        ] {
+            let mut inline = [0u8; 48];
+            let rc = capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                [owner, object],
+                cmd,
+                &mut inline,
+                &mut [],
+            );
+            assert_eq!(rc, status::OK.0, "{name} {cmd:#x}");
+            assert_eq!(&inline[..23], &hex(expected)[..], "{name} {cmd:#x}");
+        }
+    }
+}
+
+/// A Kepler GPU (GK107) has no derived table and takes the fallback arm, so it keeps the GV100 table with byte 1
+/// `0x2e` whatever the brand. Stock Kepler caps are not ported, so this pins our own fallback [A].
+#[test]
+fn kepler_graphics_caps_keep_the_fallback_table() {
+    use super::channel::NoEngine;
+    use crate::rmapi::node::{ATTACH_REGISTERS, ATTACH_VGX_FUSE};
+    let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(0x0e70_00a1, 0x0ffd_10de);
+    // Brand words of a board without the Quadro bit (as the Tesla P40 row above).
+    let mut regs = [0xbadf_5040u32; ATTACH_REGISTERS.len()];
+    regs[ATTACH_VGX_FUSE..ATTACH_VGX_FUSE + 4].copy_from_slice(&[1, 0, 1 << 16, 0]);
+    node.gpu_attach_registers(0, &regs).unwrap();
+    let mut inline = [0u8; 48];
+    let rc = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        CMD_GR_CAPS_V2,
+        &mut inline,
+        &mut [],
+    );
+    assert_eq!(rc, status::OK.0);
+    assert_eq!(
+        &inline[..23],
+        &hex("b02e000000000001000000100108001010008000048000")[..]
+    );
+}
+
 /// Pre-GSP `0x2080_1802` / `0x2080_1823` delegate PCIe link capability and control/status indices
 /// to `cpu_rm_info::bus_info` whenever `GpuFacts::pcie_link_caps` is populated, so cards in
 /// Gen 1/2 or x8 slots report their real physical link instead of hardcoded Gen 3 x16.
@@ -44762,6 +44955,136 @@ fn tesla_p4_shows_the_clocks_stock_shows() {
     assert_eq!(tesla_tables(&edge).rail_mask, 1);
 }
 
+/// A Tesla P4 whose memory clock reading was `khz` (`None`: none yet).
+fn set_p4_live_mclk(sub: &mut Gp100Subdevice, khz: Option<u32>) {
+    use crate::gpu::telemetry_validity::State;
+    let f = sub.facts();
+    f.live_mclk_observed = khz.is_some();
+    f.mclk_state = if khz.is_some() {
+        State::Valid
+    } else {
+        State::Unread
+    };
+    f.live_mclk_khz = khz.unwrap_or(1_251_000);
+}
+
+fn current_pstate(sub: &mut Gp100Subdevice) -> u32 {
+    let mut p = std::vec![0u8; 4];
+    assert_eq!(sub.control(CMD_PERF_GET_CURRENT_PSTATE, &mut p), 0);
+    word(&p, 0)
+}
+
+/// `0x20802068` on a Tesla P4 follows the live clocks against the VBIOS P8 level (SD-5487): P0
+/// starts at the P8 graphics clock, so the memory clock decides, and a P0 at the 885 MHz base
+/// clock is P0, not P8 as the NDIV-74 cutoff had it.
+#[test]
+fn tesla_p4_pstate_follows_the_live_clocks() {
+    use crate::gpu::nafll_clock::decode_nafll_khz;
+    const P8: u32 = 0x100;
+    const P0: u32 = 0x1;
+    let mut sub = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    let gpc = |ndiv: u32| decode_nafll_khz(P4_IDS.0, 0x1020_0005 | (ndiv << 4)).unwrap();
+    // [O] stock P8 idle: 455 MHz graphics (NDIV 36), 405 MHz memory (reference route). NDIV 37 is
+    // the request word one step above; NDIV 38 is past the margin.
+    for (ndiv, mclk, expected) in [
+        (36, Some(405_000), P8),
+        (37, Some(405_000), P8),
+        (36, None, P8),
+        // [O] stock P0 under load: 1113 MHz boost (NDIV 88), 2999.7 MHz memory (cascaded route).
+        (88, Some(2_999_700), P0),
+        // P0 at the 885 MHz base (NDIV 70): the NDIV-74 cutoff said P8.
+        (70, Some(2_999_700), P0),
+        (70, None, P0),
+        // P0's lowest graphics clock is the P8 one; the P0 memory clock makes it P0.
+        (36, Some(2_999_700), P0),
+        // A graphics clock above P8 with the memory clock still at P8's: not P8's clocks.
+        (85, Some(405_000), P0),
+        (38, Some(405_000), P0),
+    ] {
+        sub.facts().live_gpc_khz = gpc(ndiv);
+        set_p4_live_mclk(&mut sub, mclk);
+        assert_eq!(
+            current_pstate(&mut sub),
+            expected,
+            "ndiv {ndiv} mclk {mclk:?}"
+        );
+        let khz = sub.facts().live_gpc_khz;
+        assert_eq!(1 << sub.facts().pstate_index_at(false, khz), expected);
+    }
+    // A failed memory clock reading counts as none, and the idle governor's flag still means P8.
+    sub.facts().live_gpc_khz = gpc(88);
+    set_p4_live_mclk(&mut sub, Some(405_000));
+    sub.facts().mclk_state = crate::gpu::telemetry_validity::State::Failed;
+    assert_eq!(current_pstate(&mut sub), P0);
+    sub.facts().live_pstate_low_power = true;
+    assert_eq!(current_pstate(&mut sub), P8);
+
+    // Without the P-state table the NDIV-74 cutoff stays, as on other GP10x boards.
+    let mut bare = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    bare.facts().vbios_tesla_clocks = None;
+    set_p4_live_mclk(&mut bare, Some(2_999_700));
+    bare.facts().live_gpc_khz = gpc(70);
+    assert_eq!(current_pstate(&mut bare), P8);
+    // A P40 keeps it too.
+    let mut p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &P40_ROM.prom());
+    set_p4_live_mclk(&mut p40, Some(3_615_000));
+    p40.facts().live_gpc_khz = gpc(70);
+    assert_eq!(current_pstate(&mut p40), P8);
+}
+
+/// `0x20809004` and the bus-info entries NVML reads for `clocks.gr`, `clocks.mem`,
+/// `clocks.video` and `pcie.link.gen/width.current` on a Tesla P4, from register words: the NAFLL
+/// requests (`0x132a58`, `0x136e58`), the memory clock and the BAR0 `NV_PCFG` link mirror.
+#[test]
+fn tesla_p4_reports_the_clocks_and_link_of_its_registers() {
+    use crate::gpu::cpu_rm_info::{LinkCaps, NV_PCFG_LINK_CAPS, NV_PCFG_LINK_CONTROL_STATUS};
+    use crate::gpu::nafll_clock::decode_nafll_khz;
+    let mut sub = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    // NDIV 85 GPC (1075.8 MHz, #897's measured stock load clock), NDIV 76 SYS.
+    sub.facts().live_gpc_khz = decode_nafll_khz(P4_IDS.0, 0x1020_0555).unwrap();
+    sub.facts().live_sys_khz = decode_nafll_khz(P4_IDS.0, 0x1020_04c5).unwrap();
+    set_p4_live_mclk(&mut sub, Some(2_999_700));
+    let replies = tesla_clock_replies(&mut sub);
+    let info = &replies[2].1;
+    // GPC2CLK, MCLK and SYS2CLK targetFreq: NVML prints half of the 2x ones (50 %).
+    assert_eq!(
+        [word(info, 20), word(info, 68), word(info, 116)],
+        [2 * 1_075_781, 2_999_700, 2 * 961_875]
+    );
+
+    // Config space that says Gen3 x16 while the card's link runs at Gen1 x16 (#897).
+    let config = LinkCaps {
+        gpu: 0x0445_4103,
+        gpu_ctrl_status: 0x1103_0040,
+        ..LinkCaps::default()
+    };
+    let mirror = [
+        (NV_PCFG_LINK_CAPS, 0x0445_4103u32),
+        (NV_PCFG_LINK_CONTROL_STATUS, 0x1101_0040),
+    ];
+    let caps =
+        config.with_pcfg_mirror(|off| mirror.iter().find(|(o, _)| *o == off).map(|(_, v)| *v));
+    sub.facts().pcie_link_caps = Some(caps);
+    let mut p = std::vec![0u8; 420];
+    p[0..4].copy_from_slice(&2u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0x07u32.to_le_bytes());
+    p[12..16].copy_from_slice(&0x2du32.to_le_bytes());
+    assert_eq!(sub.control(CMD_BUS_INFO_V2, &mut p), 0);
+    let status_word = word(&p, 8);
+    assert_eq!(
+        ((status_word >> 16) & 0xf, (status_word >> 20) & 0x3f),
+        (1, 16)
+    );
+    // PCIE_GEN_INFO: current speed code 0 (Gen1).
+    assert_eq!((word(&p, 16) >> 16) & 0xf, 0);
+    // PCIEGENCLK in 0x20809004.
+    let mut pcie = std::vec![0u8; 1544];
+    pcie[4] = 1;
+    pcie[12..16].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut pcie), 0);
+    assert_eq!(word(&pcie, 20), 1);
+}
+
 #[test]
 fn tesla_clock_controls_switch_together_or_not_at_all() {
     let rom = P40_ROM.prom();
@@ -46832,7 +47155,8 @@ fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
     assert!(p4.control(CMD_PERF_A0B1, &mut buf) == 0);
     assert_eq!(&buf[0..4], &[0xff, 0, 0, 0]);
     assert_eq!((w(&buf, 4), buf[35]), (0x1ff, 0));
-    assert!(buf[8..0x28].iter().all(|&b| b == 0));
+    assert!(buf[8..0x26].iter().all(|&b| b == 0));
+    assert_eq!((buf[0x26], buf[0x27]), (1, 0));
     // Entry 0: FUSE (rm_type 7), p0=0x0001_0807, p1=0x662, def=0x1000, VFIELD 7/8 -> 0x214a8/0x214a0.
     let e0 = 0x28;
     assert_eq!((buf[e0], buf[e0 + 1], buf[e0 + 0x18]), (7, 7, 0));
@@ -46840,7 +47164,27 @@ fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
         (w(&buf, e0 + 0x1c), w(&buf, e0 + 0x3c), w(&buf, e0 + 0x40)),
         (0x662, 0x1000, 0)
     );
-    assert_eq!((buf[e0 + 0x34], buf[e0 + 0x35], buf[e0 + 0x38]), (1, 0, 0));
+    assert_eq!(
+        (
+            buf[e0 + 0x34],
+            buf[e0 + 0x35],
+            buf[e0 + 0x36],
+            buf[e0 + 0x37],
+            buf[e0 + 0x38]
+        ),
+        (1, 0, 1, 0, 0)
+    );
+    // Offline/no-PMU contract: `_nv060266rm` / `_nv016470rm` fields remain 0.
+    assert_eq!((buf[e0 + 0x05], buf[e0 + 0x28]), (0, 0));
+    assert_eq!(
+        (
+            w(&buf, e0 + 0x0c),
+            w(&buf, e0 + 0x14),
+            w(&buf, e0 + 0x2c),
+            w(&buf, e0 + 0x30)
+        ),
+        (0, 0, 0, 0)
+    );
     assert_eq!((buf[e0 + 0x44], buf[e0 + 0x45]), (7, 8));
     assert_eq!(
         (
@@ -46888,6 +47232,17 @@ fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
         assert_eq!(
             (buf[a], w(&buf, a + 0x3c), buf[a + 0x44], buf[a + 0x45]),
             (7, 0x32000, fid, 10)
+        );
+        assert_eq!((buf[a + 0x36], buf[a + 0x37]), (1, 0));
+        assert_eq!((buf[a + 0x05], buf[a + 0x28]), (0, 0));
+        assert_eq!(
+            (
+                w(&buf, a + 0x0c),
+                w(&buf, a + 0x14),
+                w(&buf, a + 0x2c),
+                w(&buf, a + 0x30)
+            ),
+            (0, 0, 0, 0)
         );
         assert_eq!((buf[a + 0x48], buf[a + 0x4c], buf[a + 0x51]), (1, 1, high));
         assert_eq!(w(&buf, a + 0x54), reg);
@@ -46947,8 +47302,14 @@ fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
         (0x0d, 1, 0xcafe)
     );
     assert_eq!(
-        (buf[ed + 0x34], buf[ed + 0x35], buf[ed + 0x38]),
-        (!3u8, 1, 1)
+        (
+            buf[ed + 0x34],
+            buf[ed + 0x35],
+            buf[ed + 0x36],
+            buf[ed + 0x37],
+            buf[ed + 0x38]
+        ),
+        (!3u8, 1, 1, 0, 1)
     );
     assert_eq!((w(&buf, ed + 0x3c), w(&buf, ed + 0x40)), (0, 0));
     assert_eq!((buf[ed + 0x44], buf[ed + 0x45]), (5, 4));
