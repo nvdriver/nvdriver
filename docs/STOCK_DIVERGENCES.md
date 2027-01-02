@@ -7292,6 +7292,16 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/gp10x_boost3_vbios.rs` (`Boost3VbiosConfig::from_rom`, `Boost3Refusal`).
 - **Status:** open (standalone core parser paired with `SD-3973`; runtime wiring follows).
 
+### SD-5588: Host-side GP10x Boost 3.0 VF ladder and escalating fail-closed step-down
+
+- **Stock:** In the GP102 (`10de:1b06`, 580.178.04) mmiotrace (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt`, L754551-L761790, L800878, L808915-L809692; summarized in `SD-3973`), host RM uploads the VBIOS clock/VF/PMGR tables and loads the FLL LUT (`CLK_LOAD`), while runtime Boost 3.0 frequency stepping and power/thermal capping are executed inside the LS PMU falcon without a host-side 80-point operating-point ladder or host-side three-stage step-down state machine.
+- **nvdriver:** `gp10x_boost3_ladder` constructs a strictly frequency-increasing, monotonically voltage-ordered `Boost3Ladder` on the host from the VBIOS clock/program tables and PMU-evaluated VF curve (`gp107_clock_*`), paired with `TrackedOperatingPoint` (`[lower_bound, upper_bound]` interval + `confirmed`) and `execute_fail_closed_step_down` (direct step to rated -> two-phase clocks-then-rail fallback -> baseline P8 restore) under `SD-3973`. Clocks-first recovery stages run only from a confirmed state with `lower_bound.clocks >= rated.clocks` and `lower_bound.rail >= rated.rail`; otherwise recovery escalates straight to baseline P8 (ensuring a rail supporting active clocks — raising first if undervolted — until reduced P8 clocks are confirmed, then lowering the rail).
+- **Why:** Host-side power/thermal cap regulation (`SD-3973`) needs an explicit, FLL-quantized operating-point ladder and fail-closed transition tracking so partial RPC failures or warm VF refreshes can never undervolt clocks, clocks-first recovery stages never raise clocks, and unconfirmed or non-descending states escalate straight to rail-first P8 baseline restoration.
+- **Stock's likely reason:** Guess: stock RM delegates closed-loop Boost 3.0 stepping and fault recovery to signed PMU firmware so the falcon can react without host round-trips.
+- **Suspect it when:** A GP10x board steps down to baseline P8 on an unconfirmed/mixed-direction recovery instead of holding rated P0, or stops the boost ladder early on a non-monotonic evaluated VF voltage spike.
+- **Code:** `src/nvidia/src/gpu/gp10x_boost3_ladder.rs` (`Boost3Ladder`, `TrackedOperatingPoint`, `track_transition`, `execute_fail_closed_step_down`).
+- **Status:** open (standalone core module paired with `SD-3973`; runtime wiring follows — intermediate hardware write ordering of the `restore_baseline` callback must be verified against the actual runtime restoration path before wiring).
+
 
 ### SD-2373: GV100 compute preemption mode is opt-in and GFXP is refused
 
