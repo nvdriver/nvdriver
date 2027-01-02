@@ -318,7 +318,7 @@ def _read_hwmon_snapshot(
 
     if matching_by_path:
         selected = matching_by_path
-    elif len(matching_by_name) == 1:
+    elif not pci_norm and len(matching_by_name) == 1:
         selected = matching_by_name
     else:
         selected = []

@@ -56,6 +56,7 @@ pub enum Refusal {
     /// The strap entries of the Memory Clock Table are too short or too few.
     StrapIndex,
     NoClockRow,
+    /// The clock row names no timing entry for this strap, or an empty one.
     NoTiming,
     TimingIndex,
     GpioTable(VbiosError),
@@ -587,6 +588,12 @@ pub fn memory_clock_words<R: FnMut(u32) -> Option<u32>>(
     if !entries.read(image, tables, row, config.index)? {
         return Err(Refusal::TimingIndex);
     }
+    // stock divergence SD-5463: some boards have an empty timing entry. Stock `_nv045776rm` stops the switch when the row
+    // has no CL but another row of the strap has one. Timings of zero are of no use on a strap without any CL, so that
+    // is refused too, which is stricter than stock.
+    if entries.timing[4] & 0x7f == 0 {
+        return Err(Refusal::NoTiming);
+    }
     let mut used = Used::EMPTY;
     used.read(image, tables, config.index, &entries)?;
     let pll = pll_words(
@@ -611,12 +618,22 @@ pub fn memory_clock_words<R: FnMut(u32) -> Option<u32>>(
     // Stock `_nv044294rm`. Bit 7 of row byte 17 is the GDDR5X mode with four data bits per clock, in which three
     // fields have fixed values.
     let quad = entries.row[17] & 0x80 != 0;
+    // Stock `_nv044290rm` (GM107, GM108) and `_nv044291rm`, called by `_nv044293rm` above 500 MHz: up to the clock limit
+    // of the memory, bits 31:24 of this word are fixed.
+    let limited =
+        matches!(config.info, Some((_, Some(limit))) if mhz > 500 && mhz <= u32::from(limit));
+    let top = if matches!(chip.chip_id, 0x117 | 0x118) {
+        0x22
+    } else {
+        0
+    };
     for (i, offset) in TIMING.into_iter().enumerate() {
         let (fixed, value) = match (kind, offset, quad) {
             (Kind::PascalGddr5x, 0x2a0, true) => (0xf800_0000, 13 << 27),
             (Kind::PascalGddr5x, 0x2a0, false) => (0xf800_0000, 26 << 27),
             (Kind::PascalGddr5x, 0x2a8, true) => (0xc000_8000, 1 << 30),
             (Kind::PascalGddr5x, 0x2a8, false) => (0xc000_8000, 1 << 15),
+            (_, 0x29c, _) if limited => (0xff00_0000, top << 24),
             _ => (0, 0),
         };
         out.push(base + offset, u32::MAX, dword(i) & !fixed | value);
