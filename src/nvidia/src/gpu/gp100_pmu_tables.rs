@@ -39,15 +39,17 @@
 
 use super::gp100_clock_tables::DOMAIN_COUNT;
 use super::gp100_perf_tables::{
-    ClockBounds, EQU_COMPARE, EQU_DISABLED, EQU_MINMAX, EQU_QUADRATIC, EQU_QUADRATIC_FXP,
-    THERM_CHANNEL_DEVICE, THERM_DEVICE_GPU, THERM_DEVICE_INVALID, VAR_PRODUCT, VAR_SENSED_FUSE,
-    VAR_SENSED_TEMP, VAR_VOLTAGE,
+    ClockBounds, THERM_CHANNEL_DEVICE, THERM_DEVICE_GPU, THERM_DEVICE_INVALID,
 };
 use super::gv100_pmu_tables::{
     contiguous_count, i2c_transaction_config, pmu_rom_offset, pwr_poll_mask,
 };
 use super::rom_bit::{BitDirHeader, BitTokenId};
 use super::rom_dcb::{self, DcbI2cEntry};
+use super::vfe_table::{
+    EQU_COMPARE, EQU_DISABLED, EQU_MINMAX, EQU_QUADRATIC, EQU_QUADRATIC_FXP, VAR_PRODUCT,
+    VAR_SENSED_FUSE, VAR_SENSED_TEMP, VAR_VOLTAGE,
+};
 use crate::le;
 
 /// One group as stock sends it: board-object class, super-surface offset of the group,
