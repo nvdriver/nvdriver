@@ -103,6 +103,7 @@ mod hypervisor;
 mod instance;
 #[allow(dead_code)]
 mod irq;
+mod kepler_display_ffi;
 mod kernel_vec;
 #[allow(dead_code)]
 mod lsf_image;
