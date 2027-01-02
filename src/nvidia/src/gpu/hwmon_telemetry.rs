@@ -194,6 +194,7 @@ impl HwmonSample {
         self.valid_mask &= !VALID_PIN_TELEMETRY;
         self.pin_valid_mask = 0;
         self.pin_time_valid = 0;
+        self.pin_time_ns = 0;
     }
 
     /// Builds a field-masked snapshot containing ONLY measurements that actually
