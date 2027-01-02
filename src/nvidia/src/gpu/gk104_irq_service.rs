@@ -23,6 +23,7 @@ use nv_rs_abi::NvStatus;
 pub const NV_PMC_INTR_PDISP_BIT: u32 = 1 << 26;
 /// `NV_PDISP_DSI_RM_INTR_ERR` (`0x61009c`): EVO core/channel error interrupt latch (W1C).
 const PDISP_RM_INTR_ERR: u32 = 0x0061_009c;
+#[cfg(test)]
 const PDISP_CHANNEL_ERROR_CORE: u32 = 0x1;
 const PDISP_CHANNEL_ERROR_METHOD: u32 = 0x0061_01f0;
 const PDISP_CHANNEL_ERROR_CLEAR: u32 = 0x9000_0000;
@@ -114,8 +115,10 @@ pub struct Gk104IrqOutcome {
     pub display_stops: u32,
     /// Display channel awaken mask acknowledged from `NV_PDISP_DSI_RM_INTR_AWAKEN`.
     pub display_awaken: u32,
-    /// Captured core display channel error words (`0x6101f0..0x6101f8`) when raised.
+    /// Captured display channel error words (`0x6101f0 + chid * 12`) when raised.
     pub display_channel_error: Option<[u32; 3]>,
+    /// Channel index for [`Self::display_channel_error`].
+    pub display_channel_error_chid: u32,
     pub fecs_err_info: u32,
     pub fecs_err_mthd: u32,
     pub fecs_err_data: u32,
@@ -147,10 +150,12 @@ pub struct Gk104IrqServicer {
     /// Set when `take_pending_outcome()` delivers an in-flight display channel error so a
     /// retry finishes acknowledging `PDISP_RM_INTR_ERR` without delivering it again.
     disp_err_delivered: bool,
-    /// Set once `PDISP_RM_INTR_ERR` is cleared and cleared only after
-    /// `PDISP_CHANNEL_ERROR_CLEAR` (`0x9000_0000`) succeeds, so a failed reset write
-    /// retries even when `PDISP_RM_INTR_ERR` is already `0`.
-    pending_disp_err_clear: bool,
+    /// Set once a channel's `PDISP_RM_INTR_ERR` bit is cleared and cleared only after
+    /// `PDISP_CHANNEL_ERROR_CLEAR` (`0x9000_0000`) succeeds for that channel register.
+    pending_disp_err_clear_reg: Option<u32>,
+    /// Consecutive calls where a deferred PDISP/PGRAPH latch remained asserted.
+    pdisp_defer_streak: u32,
+    pgraph_defer_streak: u32,
     /// Acknowledged work retained across an error return so callers can still observe
     /// supervisor stops and FECS error details cleared in hardware before a later failure.
     pending_outcome: Gk104IrqOutcome,
@@ -167,13 +172,16 @@ impl Gk104IrqServicer {
             fecs_record_delivered: false,
             disp_err_in_flight: false,
             disp_err_delivered: false,
-            pending_disp_err_clear: false,
+            pending_disp_err_clear_reg: None,
+            pdisp_defer_streak: 0,
+            pgraph_defer_streak: 0,
             pending_outcome: Gk104IrqOutcome {
                 pfifo_serviced: 0,
                 pgraph_serviced: 0,
                 display_stops: 0,
                 display_awaken: 0,
                 display_channel_error: None,
+                display_channel_error_chid: 0,
                 fecs_err_info: 0,
                 fecs_err_mthd: 0,
                 fecs_err_data: 0,
@@ -350,48 +358,53 @@ impl Gk104IrqServicer {
         let mut pdisp_deferred = pdisp_already_acked;
         if (self.active_mask & NV_PMC_INTR_PDISP_BIT) != 0 {
             let dispatch = read_checked(io, disp_irq_regs::NV_PDISP_DSI_RM_INTR_DISPATCH)?;
-            if (dispatch & disp_irq_regs::DISPATCH_AWAKEN_BIT) != 0 {
-                let awaken = evo_pushbuf::ack_awaken_irq(io)?;
-                if awaken != 0 {
-                    outcome.display_awaken |= awaken;
-                    self.pending_outcome.display_awaken |= awaken;
-                }
+            // Do not gate GK104 awaken on DISPATCH_AWAKEN_BIT (1<<8, GP104-evidenced);
+            // nouveau's gf119_disp_intr checks bit 0. `ack_awaken_irq` only writes when nonzero.
+            let awaken = evo_pushbuf::ack_awaken_irq(io)?;
+            if awaken != 0 {
+                outcome.display_awaken |= awaken;
+                self.pending_outcome.display_awaken |= awaken;
             }
             let disp_err = read_checked(io, PDISP_RM_INTR_ERR)?;
             if disp_err != 0 {
-                if (disp_err & PDISP_CHANNEL_ERROR_CORE) != 0 {
-                    if (outcome.display_channel_error.is_some() || self.disp_err_delivered)
-                        && !self.disp_err_in_flight
-                    {
-                        pdisp_deferred = true;
-                    } else {
-                        if !self.disp_err_delivered {
-                            let mut words = [0u32; 3];
-                            for (i, word) in words.iter_mut().enumerate() {
-                                *word = io.read32(PDISP_CHANNEL_ERROR_METHOD + (i as u32) * 4)?;
-                            }
-                            if outcome.display_channel_error.is_none() {
-                                self.disp_err_in_flight = true;
-                                outcome.display_channel_error = Some(words);
-                                self.pending_outcome.display_channel_error = Some(words);
-                            }
+                let chid = disp_err.trailing_zeros();
+                let ch_bit = 1u32 << chid;
+                let err_reg = PDISP_CHANNEL_ERROR_METHOD + chid * 12;
+                if (outcome.display_channel_error.is_some() || self.disp_err_delivered)
+                    && !self.disp_err_in_flight
+                {
+                    pdisp_deferred = true;
+                } else {
+                    if !self.disp_err_delivered {
+                        let mut words = [0u32; 3];
+                        for (i, word) in words.iter_mut().enumerate() {
+                            *word = io.read32(err_reg + (i as u32) * 4)?;
                         }
-                        io.write32(PDISP_RM_INTR_ERR, PDISP_CHANNEL_ERROR_CORE)?;
-                        self.disp_err_in_flight = false;
-                        self.disp_err_delivered = false;
-                        self.pending_disp_err_clear = true;
-                        io.write32(PDISP_CHANNEL_ERROR_METHOD, PDISP_CHANNEL_ERROR_CLEAR)?;
-                        self.pending_disp_err_clear = false;
+                        if outcome.display_channel_error.is_none() {
+                            self.disp_err_in_flight = true;
+                            outcome.display_channel_error = Some(words);
+                            outcome.display_channel_error_chid = chid;
+                            self.pending_outcome.display_channel_error = Some(words);
+                            self.pending_outcome.display_channel_error_chid = chid;
+                        }
+                    }
+                    io.write32(PDISP_RM_INTR_ERR, ch_bit)?;
+                    self.disp_err_in_flight = false;
+                    self.disp_err_delivered = false;
+                    self.pending_disp_err_clear_reg = Some(err_reg);
+                    io.write32(err_reg, PDISP_CHANNEL_ERROR_CLEAR)?;
+                    self.pending_disp_err_clear_reg = None;
+                    if (disp_err & !ch_bit) != 0 {
+                        pdisp_deferred = true;
                     }
                 }
-                let other = disp_err & !PDISP_CHANNEL_ERROR_CORE;
-                if other != 0 {
-                    io.write32(PDISP_RM_INTR_ERR, other)?;
-                }
             }
-            if self.pending_disp_err_clear && (disp_err & PDISP_CHANNEL_ERROR_CORE) == 0 {
-                io.write32(PDISP_CHANNEL_ERROR_METHOD, PDISP_CHANNEL_ERROR_CLEAR)?;
-                self.pending_disp_err_clear = false;
+            if let Some(err_reg) = self.pending_disp_err_clear_reg {
+                let ch_bit = 1u32 << ((err_reg - PDISP_CHANNEL_ERROR_METHOD) / 12);
+                if (disp_err & ch_bit) == 0 {
+                    io.write32(err_reg, PDISP_CHANNEL_ERROR_CLEAR)?;
+                    self.pending_disp_err_clear_reg = None;
+                }
             }
             if !pdisp_already_acked && (dispatch & disp_irq_regs::DISPATCH_SV_BIT) != 0 {
                 let stop = gk104_disp_super::ack_supervisor_irq(io)?;
@@ -506,22 +519,25 @@ impl Gk104IrqServicer {
     ) -> Result<Gk104IrqOutcome, NvStatus> {
         let mut outcome = self.pending_outcome;
         let mut pdisp_deferred = outcome.display_stops != 0;
+        let mut pgraph_deferred = false;
+        let mut last_tail = 0u32;
         let mut remaining = 0u32;
 
         for _ in 0..MAX_SERVICE_PASSES {
-            let (pdisp_now_deferred, pgraph_deferred) =
+            let (pdisp_now_deferred, pgraph_now_deferred) =
                 self.service_once(io, &mut outcome, pdisp_deferred)?;
             pdisp_deferred = pdisp_now_deferred;
+            pgraph_deferred = pgraph_now_deferred;
             let tail = read_checked(io, PMC_INTR_0)?;
+            last_tail = tail;
             let mut non_deferred = tail & self.active_mask;
-            // `ack_supervisor_irq` intentionally leaves higher SV stop bits latched for the
-            // next pass; keep PDISP armed and do not consume another stop in this call.
-            if pdisp_deferred {
+            // `ack_supervisor_irq` and occupied error records intentionally defer one pass;
+            // bound consecutive deferrals across calls so a persistent latch still trips the
+            // storm guard.
+            if pdisp_deferred && self.pdisp_defer_streak + 1 < MAX_SERVICE_PASSES {
                 non_deferred &= !NV_PMC_INTR_PDISP_BIT;
             }
-            // Likewise keep PGRAPH armed when a second FECS error is intentionally deferred
-            // until the caller consumes the first record.
-            if pgraph_deferred {
+            if pgraph_deferred && self.pgraph_defer_streak + 1 < MAX_SERVICE_PASSES {
                 non_deferred &= !PMC_BIT_PGRAPH;
             }
             if non_deferred == 0 {
@@ -529,6 +545,22 @@ impl Gk104IrqServicer {
                 break;
             }
             remaining = non_deferred;
+        }
+        if pdisp_deferred && (last_tail & self.active_mask & NV_PMC_INTR_PDISP_BIT) != 0 {
+            self.pdisp_defer_streak = self.pdisp_defer_streak.saturating_add(1);
+            if self.pdisp_defer_streak >= MAX_SERVICE_PASSES {
+                self.pdisp_defer_streak = 0;
+            }
+        } else {
+            self.pdisp_defer_streak = 0;
+        }
+        if pgraph_deferred && (last_tail & self.active_mask & PMC_BIT_PGRAPH) != 0 {
+            self.pgraph_defer_streak = self.pgraph_defer_streak.saturating_add(1);
+            if self.pgraph_defer_streak >= MAX_SERVICE_PASSES {
+                self.pgraph_defer_streak = 0;
+            }
+        } else {
+            self.pgraph_defer_streak = 0;
         }
 
         if remaining != 0 {
@@ -728,7 +760,8 @@ mod tests {
                         d |= disp_irq::DISPATCH_SV_BIT;
                     }
                     if awaken != 0 {
-                        d |= disp_irq::DISPATCH_AWAKEN_BIT;
+                        // nouveau's gf119_disp_intr uses bit 0 for GK104 awaken (not GP104 bit 8).
+                        d |= 1u32;
                     }
                     Ok(d)
                 }
@@ -1440,5 +1473,54 @@ mod tests {
         assert_eq!(dsvc.pending_outcome().display_awaken, 0x5);
         let out = dsvc.thread_service(&mut dgpu).unwrap();
         assert_eq!(out.display_awaken, 0x5);
+    }
+
+    #[test]
+    fn non_core_disp_error_captured_and_persistent_defer_quarantines() {
+        // Channel 1 error reads 0x6101f0 + 12..+20, clears bit 1, and resets 0x6101fc.
+        let mut gpu = MockGk104::new();
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs.insert(PDISP_RM_INTR_ERR, 0x2);
+        let ch1 = PDISP_CHANNEL_ERROR_METHOD + 12;
+        gpu.regs.insert(ch1, 0x101);
+        gpu.regs.insert(ch1 + 4, 0x202);
+        gpu.regs.insert(ch1 + 8, 0x303);
+
+        let mut svc = Gk104IrqServicer::new(NV_PMC_INTR_PDISP_BIT);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.display_channel_error, Some([0x101, 0x202, 0x303]));
+        assert_eq!(out.display_channel_error_chid, 1);
+        assert_eq!(gpu.regs.get(&PDISP_RM_INTR_ERR).copied(), Some(0));
+        assert_eq!(gpu.regs.get(&ch1).copied(), Some(PDISP_CHANNEL_ERROR_CLEAR));
+
+        // Persistent FECS latch (acks succeed but hardware stays asserted) quarantines PGRAPH.
+        struct StickyFecs(MockGk104);
+        impl RegisterIo for StickyFecs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if matches!(offset, PGRAPH_FECS_INTR_CLEAR | PGRAPH_INTR) {
+                    return Ok(());
+                }
+                self.0.write32(offset, value)
+            }
+        }
+        let mut sgpu = StickyFecs(MockGk104::new());
+        sgpu.0.regs.insert(PMC_INTR_EN_0, 1);
+        sgpu.0.regs.insert(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        sgpu.0.regs.insert(PGRAPH_FECS_INTR, 1);
+        sgpu.0.regs.insert(PGRAPH_FECS_CTXCTL_CODE, 0x0002);
+        sgpu.0.regs.insert(PGRAPH_FIFO, PGRAPH_FIFO_ENABLE_ALL);
+
+        let mut ssvc = Gk104IrqServicer::new(PMC_BIT_PGRAPH);
+        for _ in 0..MAX_SERVICE_PASSES {
+            let _ = ssvc.thread_service(&mut sgpu).unwrap();
+            if ssvc.stuck_mask != 0 {
+                break;
+            }
+        }
+        assert_eq!(ssvc.stuck_mask, PMC_BIT_PGRAPH);
+        assert_eq!(ssvc.active_mask, 0);
     }
 }
