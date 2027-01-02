@@ -129,13 +129,22 @@ impl FllClocks {
     }
 }
 
-fn point_at_or_above(
+/// Selection policy over validated V/F curve points for a clock domain.
+#[derive(Clone, Copy)]
+enum VfPick {
+    /// Lowest point with frequency `>= requested_mhz`.
+    AtOrAbove(u16),
+    /// Lowest nonzero point with frequency `<= max_mhz`.
+    LowestAtOrBelow(u16),
+}
+
+fn select_vf_point(
     domains: &ClockDomains<'_>,
     programs: &ClockPrograms<'_>,
     status: &[u8],
     regulator: Option<&ThermalVid>,
     domain_index: u8,
-    requested_mhz: u16,
+    pick: VfPick,
 ) -> Result<(u8, VfPair), NvStatus> {
     let (first, last) = domains
         .domains()
@@ -165,7 +174,13 @@ fn point_at_or_above(
             {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
-            let is_candidate = point.frequency_mhz >= requested_mhz
+            let freq_ok = match pick {
+                VfPick::AtOrAbove(requested_mhz) => point.frequency_mhz >= requested_mhz,
+                VfPick::LowestAtOrBelow(max_mhz) => {
+                    point.frequency_mhz > 0 && point.frequency_mhz <= max_mhz
+                }
+            };
+            let is_candidate = freq_ok
                 && point.frequency_mhz > program.min_mhz
                 && point.frequency_mhz <= program.max_mhz;
             if let Some(expected_uv) = program.expected_voltage_uv(index)? {
@@ -195,6 +210,24 @@ fn point_at_or_above(
         Ok(())
     })?;
     chosen.ok_or(NvStatus::NOT_SUPPORTED)
+}
+
+fn point_at_or_above(
+    domains: &ClockDomains<'_>,
+    programs: &ClockPrograms<'_>,
+    status: &[u8],
+    regulator: Option<&ThermalVid>,
+    domain_index: u8,
+    requested_mhz: u16,
+) -> Result<(u8, VfPair), NvStatus> {
+    select_vf_point(
+        domains,
+        programs,
+        status,
+        regulator,
+        domain_index,
+        VfPick::AtOrAbove(requested_mhz),
+    )
 }
 
 pub(crate) fn slave_frequency(
@@ -326,6 +359,156 @@ pub fn boost_operating_point(
     let minimum_uv = memory_point.1.voltage_uv.max(video_point.1.voltage_uv);
     let rail = LogicRail {
         target_uv: gpc_point.1.voltage_uv.max(minimum_uv),
+        minimum_uv,
+    };
+    rail.validate_for(regulator)?;
+    Ok(OperatingPoint { clocks, rail })
+}
+
+/// Minimum safe logic-rail voltage floor (`600 mV`) enforced when deriving a P8 idle target.
+pub const MIN_SAFE_IDLE_UV: u32 = 600_000;
+
+/// Derive a VBIOS-certified P8 low-power idle operating point strictly at or below `baseline`,
+/// quantized onto exact FLL frequency steps and PWM VID steps with a `>= 600 mV` safety floor.
+/// This does not program hardware.
+///
+/// Fails closed (`Err(NvStatus::NOT_SUPPORTED)` or `Err(NvStatus::INVALID_ARGUMENT)`) when P8 is
+/// absent, V/F or VFE validation fails, any snapped target would exceed `baseline`, or no clock
+/// or voltage reduction below `baseline` is achieved.
+pub fn p8_idle_operating_point(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    vfe: &ClockVfe<'_>,
+    regulator: &ThermalVid,
+    baseline: OperatingPoint,
+) -> Result<OperatingPoint, NvStatus> {
+    let pstates = ClockPstates::from_rom(rom)?;
+    let p8 = pstates.state_by_id(8).ok_or(NvStatus::NOT_SUPPORTED)?;
+    let domains = ClockDomains::from_rom(rom)?;
+    let programs = ClockPrograms::from_rom(rom)?;
+    programs.validate_vfe(vfe)?;
+    let gpc_scale = gp107_clock_fll::frequency_scale(fll, GPC2CLK, None)?;
+
+    let gpc = p8.clocks[usize::from(GPC_DOMAIN)];
+    let base_gpc_mhz = u16::try_from(baseline.clocks.gpc_khz / 1000).unwrap_or(u16::MAX);
+    let req_mhz = gpc.min_mhz.min(base_gpc_mhz);
+    let gpc_point = match select_vf_point(
+        &domains,
+        &programs,
+        status,
+        Some(regulator),
+        GPC_DOMAIN,
+        VfPick::LowestAtOrBelow(req_mhz),
+    ) {
+        Ok(pt) => pt,
+        Err(NvStatus::NOT_SUPPORTED) => {
+            let pt = point_at_or_above(
+                &domains,
+                &programs,
+                status,
+                Some(regulator),
+                GPC_DOMAIN,
+                req_mhz,
+            )?;
+            if pt.1.frequency_mhz > gpc.max_mhz
+                || u32::from(pt.1.frequency_mhz) * 1000 > baseline.clocks.gpc_khz
+            {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+            pt
+        }
+        Err(err) => return Err(err),
+    };
+    let snapped_gpc_mhz = gpc_scale.round_down(gpc_point.1.frequency_mhz);
+    let gpc_khz = snapped_gpc_mhz.saturating_mul(1000);
+    if snapped_gpc_mhz == 0 || gpc_khz > baseline.clocks.gpc_khz {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+
+    let memory = p8.clocks[usize::from(MEMORY_DOMAIN)];
+    let video = p8.clocks[usize::from(VIDEO_DOMAIN)];
+    let memory_point = point_at_or_above(
+        &domains,
+        &programs,
+        status,
+        Some(regulator),
+        MEMORY_DOMAIN,
+        memory.nominal_mhz,
+    )?;
+    if memory_point.1.frequency_mhz > memory.max_mhz {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    let video_point = point_at_or_above(
+        &domains,
+        &programs,
+        status,
+        Some(regulator),
+        VIDEO_DOMAIN,
+        video.min_mhz,
+    )?;
+    if video_point.1.frequency_mhz > video.max_mhz {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+
+    let slave = |domain, mask, baseline_khz| {
+        let master_index = domains
+            .domains()
+            .find(|entry| entry.index == domain)
+            .and_then(|entry| entry.master_index)
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        let (master, point) = match master_index {
+            GPC_DOMAIN => gpc_point,
+            MEMORY_DOMAIN => memory_point,
+            VIDEO_DOMAIN => video_point,
+            _ => return Err(NvStatus::NOT_SUPPORTED),
+        };
+        let ratio = programs
+            .slave_ratio(master, domain)
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        let khz = slave_frequency(
+            fll,
+            mask,
+            point.frequency_mhz,
+            ratio,
+            p8.clocks[usize::from(domain)],
+        )?;
+        if khz > baseline_khz {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        Ok(khz)
+    };
+
+    let clocks = FllClocks {
+        gpc_khz,
+        xbar_khz: slave(XBAR_DOMAIN, XBAR2CLK, baseline.clocks.xbar_khz)?,
+        sys_khz: slave(SYS_DOMAIN, SYS2CLK, baseline.clocks.sys_khz)?,
+    };
+
+    for uv in [
+        gpc_point.1.voltage_uv,
+        memory_point.1.voltage_uv,
+        video_point.1.voltage_uv,
+    ] {
+        let _ = regulator.expected_duty(uv)?;
+    }
+
+    let raw_min_uv = memory_point
+        .1
+        .voltage_uv
+        .max(video_point.1.voltage_uv)
+        .max(MIN_SAFE_IDLE_UV);
+    let minimum_uv = regulator.round_up_uv(raw_min_uv)?;
+    let target_uv = regulator.round_up_uv(gpc_point.1.voltage_uv.max(minimum_uv))?;
+    if target_uv > baseline.rail.target_uv {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    if clocks == baseline.clocks && target_uv == baseline.rail.target_uv {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+
+    let rail = LogicRail {
+        target_uv,
         minimum_uv,
     };
     rail.validate_for(regulator)?;
@@ -1031,5 +1214,205 @@ mod tests {
             point_at_or_above(&domains, &programs, &status, None, GPC_DOMAIN, 1500)
                 .expect("1600 MHz");
         assert_eq!((prog_idx, pair.frequency_mhz), (0, 1600));
+    }
+
+    #[test]
+    fn p8_idle_operating_point_quantizes_and_fails_closed() {
+        let mut rom =
+            super::super::gp107_voltage::test_rom::synthetic_pascal_clock_and_perf_rom(0x40);
+
+        for (dom, idx) in [(0usize, 0u8), (2, 1), (7, 2)] {
+            let off = 0x307 + dom * 9;
+            rom[off + 1] = idx;
+            rom[off + 2] = idx;
+        }
+        rom[0x307 + 9 + 3] = 0; // XBAR slave of GPC
+        rom[0x307 + 3 * 9 + 3] = 0; // SYS slave of GPC
+
+        rom.resize(0x900, 0);
+        rom[0x20c..0x210].copy_from_slice(&0x0400u32.to_le_bytes());
+        rom[0x400..0x408].copy_from_slice(&[0x10, 8, 13, 3, 3, 4, 2, 1]);
+        let p0 = &mut rom[0x408..0x408 + 27];
+        p0[0] = 2 << 4; // MASTER_RATIO (0) | FLL (2)
+        p0[1..3].copy_from_slice(&2000u16.to_le_bytes());
+        p0[13..16].copy_from_slice(&[1, 50, 0]);
+        p0[16..19].copy_from_slice(&[3, 50, 0]);
+        let p1 = &mut rom[0x408 + 27..0x408 + 54];
+        p1[0] = 0;
+        p1[1..3].copy_from_slice(&405u16.to_le_bytes());
+        let p2 = &mut rom[0x408 + 54..0x408 + 81];
+        p2[0] = 0;
+        p2[1..3].copy_from_slice(&405u16.to_le_bytes());
+
+        // P-state 5.0 table @ 0x4a0 with two rows: P0 (id=15) and P8 (id=7).
+        rom[0x240..0x244].copy_from_slice(&0x04a0u32.to_le_bytes());
+        rom[0x4a0..0x4aa].copy_from_slice(&[0x50, 10, 3, 2, 6, 9, 0, 15, 0, 5]);
+        let write_pstate =
+            |rom: &mut [u8], row: usize, raw_id: u8, gpc_min: u16, mem_nom: u16, vid_min: u16| {
+                let base = 0x4aa + row * (3 + 9 * 6);
+                rom[base] = raw_id;
+                for d in 0..9usize {
+                    let co = base + 3 + d * 6;
+                    let (nom, min, max): (u16, u16, u16) = match d {
+                        0 => (gpc_min, gpc_min, 2000),
+                        1 | 3 => (gpc_min / 2, 100, 1200),
+                        2 => (mem_nom, 405, 3615),
+                        7 => (vid_min, vid_min, 1600),
+                        _ => (500, 100, 1500),
+                    };
+                    rom[co..co + 2].copy_from_slice(&nom.to_le_bytes());
+                    let lim = u32::from(min) | (u32::from(max) << 14);
+                    rom[co + 2..co + 6].copy_from_slice(&lim.to_le_bytes());
+                }
+            };
+        write_pstate(&mut rom, 0, 15, 1500, 3615, 1400); // P0
+        write_pstate(&mut rom, 1, 7, 278, 405, 405); // P8 (15 - 8 = 7)
+
+        // VPState 2.0 table @ 0x580 (1 row at P0 level 15).
+        rom[0x240 + 0x38..0x240 + 0x3c].copy_from_slice(&0x0580u32.to_le_bytes());
+        rom[0x580..0x588].copy_from_slice(&[0x20, 0x12, 1, 1, 4, 10, 0, 0xff]);
+        rom[0x580 + 0x12] = 15;
+
+        // VIN table @ 0x680: 1 active logic-rail sensor (slot 0).
+        rom[0x214..0x218].copy_from_slice(&0x0680u32.to_le_bytes());
+        rom[0x680..0x689].copy_from_slice(&[0x10, 9, 3, 1, 0, 0, 0, 0, 0]);
+        rom[0x689..0x68c].copy_from_slice(&[1, 0, 0]);
+
+        // FLL table @ 0x600: GPC (dom 0), XBAR (dom 1), SYS (dom 3), 25 MHz step (100 MHz / 4).
+        rom[0x210..0x214].copy_from_slice(&0x0600u32.to_le_bytes());
+        rom[0x600..0x606].copy_from_slice(&[0x10, 6, 15, 3, 0, 0]);
+        for (idx, (dom, id)) in [(0u8, 0u8), (1, 1), (3, 2)].into_iter().enumerate() {
+            let rec = &mut rom[0x606 + idx * 15..0x606 + (idx + 1) * 15];
+            rec[0] = 1;
+            rec[1] = dom;
+            rec[2] = id;
+            rec[5] = 0;
+            rec[6] = 0;
+            rec[7] = 4;
+            rec[9] = 0;
+            rec[11..13].copy_from_slice(&100u16.to_le_bytes());
+        }
+
+        let vfe_rom = super::super::gp107_voltage::test_rom::synthetic_vfe_rom(4, &[0, 2]);
+        let vfe = ClockVfe::from_rom(&vfe_rom).unwrap();
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let programs = ClockPrograms::from_rom(&rom).unwrap();
+        let mut fll = std::vec![0u8; gp107_clock_fll::GROUP_BYTES];
+        gp107_clock_fll::serialize_group(&rom, &domains, &vfe, &mut fll).unwrap();
+
+        let mut pts = std::vec![0u8; super::super::gp107_clock_points::GROUP_BYTES];
+        super::super::gp107_clock_points::serialize_group(&programs, &domains, &mut pts).unwrap();
+        let mut status = std::vec![0u8; super::super::gp107_clock_points::STATUS_BYTES];
+        super::super::gp107_clock_points::serialize_status(&pts, &mut status).unwrap();
+
+        // ThermalVid: 5 mV grid over [450 mV, 1250 mV] (covers full FLL LUT range).
+        let regulator = super::super::gp107_voltage::test_rom::synthetic_thermal_vid(
+            160, 450_000, 1_250_000, 450_000, 800_000,
+        );
+        for i in 0..usize::from(LUT_POINTS) {
+            let off = 0x110 + i * 0xa0;
+            status[off] = 3;
+            let mhz = 260u16 + (i as u16) * 20;
+            let raw_uv = gp107_clock_fll::LUT_MIN_UV + (i as u32) * gp107_clock_fll::LUT_STEP_UV;
+            let uv = regulator.round_up_uv(raw_uv).unwrap();
+            status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
+        }
+        // Memory & video P8 points sit at 550 mV (below MIN_SAFE_IDLE_UV = 600 mV).
+        for (idx, mhz, uv) in [(80usize, 405u16, 550_000u32), (81, 405, 550_000)] {
+            let off = 0x110 + idx * 0xa0;
+            status[off] = 2;
+            status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
+        }
+
+        let baseline = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 1_000_000,
+                xbar_khz: 500_000,
+                sys_khz: 500_000,
+            },
+            rail: LogicRail {
+                target_uv: 800_000,
+                minimum_uv: 700_000,
+            },
+        };
+
+        // Lowest VF point <= 278 MHz is 260 MHz -> snapped down onto 25 MHz FLL step -> 250 MHz;
+        // slaves at 50% of 260 -> 130 -> snapped to 125 MHz; rail floor clamped to MIN_SAFE_IDLE_UV.
+        let idle =
+            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, baseline).unwrap();
+        assert_eq!(idle.clocks.gpc_khz, 250_000);
+        assert_eq!(idle.clocks.xbar_khz, 125_000);
+        assert_eq!(idle.clocks.sys_khz, 125_000);
+        assert!(idle.rail.minimum_uv >= MIN_SAFE_IDLE_UV);
+        assert!(idle.rail.target_uv >= idle.rail.minimum_uv);
+        assert!(idle.rail.target_uv <= baseline.rail.target_uv);
+
+        // No-op when baseline already equals the derived idle point fails closed.
+        assert_eq!(
+            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, idle),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        // Reject when P8 target voltage would exceed baseline voltage.
+        let low_v_baseline = OperatingPoint {
+            clocks: baseline.clocks,
+            rail: LogicRail {
+                target_uv: MIN_SAFE_IDLE_UV - 50_000,
+                minimum_uv: MIN_SAFE_IDLE_UV - 50_000,
+            },
+        };
+        assert_eq!(
+            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, low_v_baseline),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        // Reject when a slave clock would exceed baseline.
+        let low_slave_baseline = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: baseline.clocks.gpc_khz,
+                xbar_khz: 100_000,
+                sys_khz: baseline.clocks.sys_khz,
+            },
+            rail: baseline.rail,
+        };
+        assert_eq!(
+            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, low_slave_baseline),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        // Reject when ROM has no P8 row (change row count from 2 to 1).
+        let mut no_p8_rom = rom.clone();
+        no_p8_rom[0x4a3] = 1;
+        assert_eq!(
+            p8_idle_operating_point(&no_p8_rom, &fll, &status, &vfe, &regulator, baseline),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        // Fallback to point_at_or_above when P8 GPC min (250 MHz) sits below lowest VF point (260 MHz).
+        let mut low_min_rom = rom.clone();
+        write_pstate(&mut low_min_rom, 1, 7, 250, 405, 405);
+        let fallback_idle =
+            p8_idle_operating_point(&low_min_rom, &fll, &status, &vfe, &regulator, baseline)
+                .unwrap();
+        assert_eq!(fallback_idle, idle);
+
+        // Reject off-grid / invalid evaluated memory-point voltage rather than masking it with MIN_SAFE_IDLE_UV.
+        let mut bad_mem_v_status = status.clone();
+        let mem_off = 0x110 + 80 * 0xa0;
+        bad_mem_v_status[mem_off + 16..mem_off + 20].copy_from_slice(&551_000u32.to_le_bytes());
+        assert_eq!(
+            p8_idle_operating_point(&rom, &fll, &bad_mem_v_status, &vfe, &regulator, baseline),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        // Reject when VFE validation fails.
+        let bad_vfe_rom = super::super::gp107_voltage::test_rom::synthetic_vfe_rom(4, &[2]);
+        let bad_vfe = ClockVfe::from_rom(&bad_vfe_rom).unwrap();
+        assert_eq!(
+            p8_idle_operating_point(&rom, &fll, &status, &bad_vfe, &regulator, baseline),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
     }
 }
