@@ -48,6 +48,73 @@
 #include <linux/workqueue.h>
 #include <uapi/drm/drm_mode.h>
 
+#if defined(__KERNEL__) && defined(KBUILD_MODNAME)
+#include <linux/timer.h>
+#include "../nvidia/nv_rs_wq.h"
+#include "../nvidia/nv_rs_dma.h"
+
+/* timer_delete() replaced del_timer() in 6.2; both cancel without waiting. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+#define nv_rs_timer_delete(t) timer_delete(t)
+#else
+#define nv_rs_timer_delete(t) del_timer(t)
+#endif
+
+static inline struct device *nv_rs_kms_get_device(struct device *dev)
+{
+	if (dev)
+		kobject_get(&dev->kobj);
+	return dev;
+}
+
+static inline void nv_rs_kms_put_device(struct device *dev)
+{
+	if (dev)
+		kobject_put(&dev->kobj);
+}
+
+static inline bool nv_rs_kms_mod_delayed_work(struct workqueue_struct *wq,
+					      struct delayed_work *dwork,
+					      unsigned long delay)
+{
+	cancel_delayed_work(dwork);
+	if (queue_delayed_work(wq, dwork, delay))
+		return true;
+	/* The worker re-armed itself between the cancel and the queue, so this
+	 * zero-delay request was not queued. Cancel that rearm and queue again. */
+	cancel_delayed_work(dwork);
+	return queue_delayed_work(wq, dwork, delay);
+}
+
+static inline u64 nv_rs_kms_ktime_get_ns(void)
+{
+	struct timespec64 ts;
+
+	ktime_get_raw_ts64(&ts);
+	return (u64)timespec64_to_ns(&ts);
+}
+
+static inline ktime_t nv_rs_kms_ktime_get(void)
+{
+	return ns_to_ktime(nv_rs_kms_ktime_get_ns());
+}
+
+#define get_device(d) nv_rs_kms_get_device(d)
+#define put_device(d) nv_rs_kms_put_device(d)
+#define mod_delayed_work(wq, dwork, delay) nv_rs_kms_mod_delayed_work(wq, dwork, delay)
+#define dma_map_sgtable(dev, sgt, dir, attrs) nv_rs_dma_map_sgt(dev, sgt, dir, attrs)
+#define ktime_get() nv_rs_kms_ktime_get()
+#define ktime_get_ns() nv_rs_kms_ktime_get_ns()
+#define ktime_get_boottime_ns() nv_rs_kms_ktime_get_ns()
+#ifdef CONFIG_X86
+/* stock divergence SD-5246: keep WC in module builds (pgprot_writecombine is GPL-only); cachemode2protval must be usable from a module. */
+#undef pgprot_writecombine
+#define pgprot_writecombine(prot) \
+	__pgprot((pgprot_val(prot) & ~_PAGE_CACHE_MASK) | cachemode2protval(_PAGE_CACHE_MODE_WC))
+#endif
+#endif
+
+#include "../nvidia/idle_power.h"
 #include "nv_rs_kms_abi.h"
 #include "nv_rs_surface_valid.h"
 #include "dp_sink_caps.h"
@@ -65,6 +132,7 @@ extern void nv_rs_modeset_free_stack(void *sp);
 extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
 extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
+extern void nv_rs_rmapi_kernel_open_lendable(u32 gpu_id, bool lendable);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
@@ -471,7 +539,10 @@ static bool dp_notify_lt;
 module_param(dp_notify_lt, bool, 0644);
 MODULE_PARM_DESC(dp_notify_lt,
 		 "Bracket DP_CTRL with NV0073_CTRL_CMD_DP_NOTIFY_LT 0x73138f (stock 620 train; default 0)");
+/* stock divergence SD-5246: non-GPL modeset fallbacks (sysfs/dma-buf/hrtimer/split_page). */
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_SYSFS)
 static bool nv_rs_sysfs_nvidia_modeset_linked;
+#endif
 
 
 /* Exact rm_kernel_rmapi_op opcodes (580.178.04). */
@@ -967,7 +1038,11 @@ struct nv_rs_kms_head_state {
 	bool vblank_irq_armed;	/* the GPU raises this head's vblank IRQ; a slot alone does not say so */
 	struct delayed_work vblank_work;
 	/* Platform heads only. Both fields are protected by vblank_work_lock. */
+#if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_HRTIMER)
+	struct timer_list virtual_timer;
+#else
 	struct hrtimer virtual_timer;
+#endif
 	u64 virtual_deadline_ns;
 	u64 virtual_period_ns;
 	/* Nonzero when an older NVKMS one-shot precedes the next DRM frame. */
@@ -1045,6 +1120,7 @@ struct nv_rs_kms_device {
 	bool perm_rm_inst_latched;
 	u32 perm_rm_inst;
 	bool rm_open;
+	bool rm_open_lendable;	/* an idle sleep may lend its runtime PM reference */
 	/* The removal of the GPU instance this device was opened on has begun: set by kms_set_gpu_removing for a listed
 	 * device, or when the device is listed after a removal that began during its creation (kms_open_device,
 	 * nv_rs_kms_creating). Never cleared: a probe that brings the GPU back gets a new device. Under nv_rs_kms_lock. */
@@ -1106,7 +1182,11 @@ struct nv_rs_kms_device {
 	unsigned int bar1_deferred_puts;
 	bool bar1_put_queued;
 	int hotplug_irq_slot;
+#ifdef KBUILD_MODNAME
+	struct delayed_work hotplug_work;
+#else
 	struct work_struct hotplug_work;
+#endif
 	atomic_t hotplug_dpy_mask;       /* plug mask not yet taken by hotplug_work */
 	atomic_t dp_unplug_seq[32];      /* per-displayId unplug sequence bumped on unplug IRQs */
 	struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
@@ -1537,7 +1617,18 @@ static unsigned long kms_vblank_delay_jiffies(const struct nv_rs_kms_head_state 
 static void kms_virtual_arm_locked(struct nv_rs_kms_head_state *hs, u64 deadline)
 {
 	hs->virtual_deadline_ns = deadline;
+#if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_HRTIMER)
+	{
+		u64 now = ktime_get_ns();
+		u64 delta_ns = deadline > now ? (deadline - now) : 0ULL;
+		unsigned long delta_jiffies =
+			msecs_to_jiffies((unsigned int)min_t(u64, div_u64(delta_ns + NSEC_PER_MSEC - 1, NSEC_PER_MSEC), (u64)UINT_MAX));
+
+		mod_timer(&hs->virtual_timer, jiffies + max_t(unsigned long, delta_jiffies, 1UL));
+	}
+#else
 	hrtimer_start(&hs->virtual_timer, ns_to_ktime(deadline), HRTIMER_MODE_ABS);
+#endif
 }
 
 static void kms_start_vblank_locked(struct nv_rs_kms_head_state *hs)
@@ -1632,6 +1723,24 @@ static enum kms_virtual_delivery kms_virtual_tick(struct nv_rs_kms_head_state *h
 	return due;
 }
 
+#if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_HRTIMER)
+static void kms_virtual_timer_fn(struct timer_list *timer)
+{
+	struct nv_rs_kms_head_state *hs =
+		container_of(timer, struct nv_rs_kms_head_state, virtual_timer);
+
+	/* Delivery of DRM events and NVKMS waiters requires process context. */
+	queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
+}
+
+static void kms_virtual_timer_init(struct nv_rs_kms_head_state *hs)
+{
+	if (hs->dev->gpu_id)
+		return;
+	hs->virtual_period_ns = 16 * NSEC_PER_MSEC;
+	timer_setup(&hs->virtual_timer, kms_virtual_timer_fn, 0);
+}
+#else
 static enum hrtimer_restart kms_virtual_timer_fn(struct hrtimer *timer)
 {
 	struct nv_rs_kms_head_state *hs =
@@ -1655,6 +1764,7 @@ static void kms_virtual_timer_init(struct nv_rs_kms_head_state *hs)
 	hs->virtual_timer.function = kms_virtual_timer_fn;
 #endif
 }
+#endif
 
 /* Called with nv_rs_kms_lock held after the last pending one-shot was
  * removed. A queued worker rechecks the deadline under the same lock. */
@@ -1665,7 +1775,11 @@ static void kms_virtual_last_waiter_cancelled(struct nv_rs_kms_head_state *hs)
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	if (!kms_virtual_periodic(hs)) {
 		hs->virtual_deadline_ns = 0;
+#if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_HRTIMER)
+		nv_rs_timer_delete(&hs->virtual_timer);
+#else
 		hrtimer_try_to_cancel(&hs->virtual_timer);
+#endif
 	} else if (hs->virtual_next_frame_ns) {
 		kms_virtual_arm_locked(hs, hs->virtual_next_frame_ns);
 	}
@@ -1685,7 +1799,15 @@ static void kms_virtual_timer_fini(struct nv_rs_kms_head_state *hs)
 	hs->virtual_deadline_ns = 0;
 	hs->virtual_next_frame_ns = 0;
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+#if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_HRTIMER)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+	timer_delete_sync(&hs->virtual_timer);
+#else
+	del_timer_sync(&hs->virtual_timer);
+#endif
+#else
 	hrtimer_cancel(&hs->virtual_timer);
+#endif
 }
 
 /* Stock struct NvKmsVblankSemControlDataOneHead, shared with the client and the GPU;
@@ -1950,7 +2072,12 @@ static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev);
 
 static void kms_hotplug_work_fn(struct work_struct *work)
 {
-	struct nv_rs_kms_device *dev = container_of(work, struct nv_rs_kms_device, hotplug_work);
+	struct nv_rs_kms_device *dev =
+#ifdef KBUILD_MODNAME
+		container_of(to_delayed_work(work), struct nv_rs_kms_device, hotplug_work);
+#else
+		container_of(work, struct nv_rs_kms_device, hotplug_work);
+#endif
 	u32 dpy_mask = (u32)atomic_xchg(&dev->hotplug_dpy_mask, 0);
 	u32 dp_mask, hdmi_mask, bit;
 
@@ -2058,7 +2185,11 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask,
 	}
 	if (dpy_mask != 0U)
 		atomic_or((int)dpy_mask, &dev->hotplug_dpy_mask);
+#ifdef KBUILD_MODNAME
+	queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &dev->hotplug_work, 0);
+#else
 	queue_work(system_freezable_wq, &dev->hotplug_work);
+#endif
 }
 
 /* ---- Callbacks from nvidia_rs.ko ---- */
@@ -3387,7 +3518,11 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	mutex_init(&dev->commit_lock);
 	for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
 		mutex_init(&dev->dp_aux_lock[i]);
+#ifdef KBUILD_MODNAME
+	INIT_DELAYED_WORK(&dev->hotplug_work, kms_hotplug_work_fn);
+#else
 	INIT_WORK(&dev->hotplug_work, kms_hotplug_work_fn);
+#endif
 	INIT_LIST_HEAD(&dev->link); /* Also valid for rollback before publication. */
 	dev->refcount = 1;
 	dev->gpu_id = gpu_id;
@@ -3539,6 +3674,11 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		dev->removing = true;
 	list_add_tail(&dev->link, &nv_rs_kms_devices);
 	mutex_unlock(&nv_rs_kms_lock);
+	/* Only now does kms_idle_blockers() see the device: the setup above needs the GPU awake. */
+	if (dev->rm_open) {
+		nv_rs_rmapi_kernel_open_lendable(gpu_id, true);
+		dev->rm_open_lendable = true;
+	}
 	mutex_unlock(&nv_rs_kms_open_lock);
 
 	*out_dev = dev;
@@ -4170,7 +4310,11 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	}
 	/* Safe under nv_rs_kms_open_lock: the work and the DRM callback it runs
 	 * neither open nor close a KMS device. */
+#ifdef KBUILD_MODNAME
+	cancel_delayed_work_sync(&dev->hotplug_work);
+#else
 	cancel_work_sync(&dev->hotplug_work);
+#endif
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
@@ -4528,6 +4672,8 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 		dev->session_retention = NULL;
 	}
 	if (dev->rm_open) {
+		if (dev->rm_open_lendable)
+			nv_rs_rmapi_kernel_open_lendable(dev->gpu_id, false);
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
 		dev->rm_open = false;
 	}
@@ -4549,8 +4695,13 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
+	u32 awake;
+
 	if (!dev)
 		return;
+	/* Before the lock, which a wake-up may need. Without an RM open there is nothing to wake for, and a runtime suspend
+	 * may be what closes the device. */
+	awake = dev->rm_open ? nv_rs_idle_get(dev->gpu_id) : 0;
 
 	/* Final close programs the same display registers a concurrent open
 	 * would initialize for a new session on this GPU.  The device is off the
@@ -4561,6 +4712,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	mutex_lock(&nv_rs_kms_open_lock);
 	kms_put_device_locked(dev);
 	mutex_unlock(&nv_rs_kms_open_lock);
+	nv_rs_idle_put_all(awake);
 }
 
 static int kms_get_gpu_caps(struct nv_rs_kms_device *dev,
@@ -5409,6 +5561,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		return NULL;
 	}
 
+#ifndef KBUILD_MODNAME
 #ifdef MAX_PAGE_ORDER
 	if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) &&
 	    get_order(aligned_size) <= MAX_PAGE_ORDER) {
@@ -5429,6 +5582,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				__free_page(base_page + i);
 		}
 	}
+#endif
+	/* Non-GPL: split_page() is EXPORT_SYMBOL_GPL; allocate order-0 pages directly in module builds. */
 	if (!entry->mem.pages[0]) {
 		for (i = 0; i < page_count; i++) {
 			entry->mem.pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
@@ -6549,12 +6704,14 @@ static u32 kms_set_eld_audio_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 	hda_pdev = kms_hda_sibling_get(dev);
 	if (hda_pdev) {
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME)
 		int pm_rc = pm_runtime_resume_and_get(&hda_pdev->dev);
 
 		if (pm_rc < 0) {
 			pci_dev_put(hda_pdev);
 			return 0x00000059U; /* NV_ERR_OPERATING_SYSTEM */
 		}
+#endif
 #ifdef __KERNEL__
 		n_codecs = nv_rs_modeset_audio_dynamic_power_get(
 			hda_pdev, hda_codecs,
@@ -6571,7 +6728,9 @@ static u32 kms_set_eld_audio_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 		if (n_codecs > 0U)
 			nv_rs_modeset_audio_dynamic_power_put(hda_codecs, n_codecs);
 #endif
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME)
 		pm_runtime_put_autosuspend(&hda_pdev->dev);
+#endif
 		pci_dev_put(hda_pdev);
 	}
 	return st;
@@ -10940,7 +11099,11 @@ static void kms_disable_vblank(struct nv_rs_kms_device *dev, u32 head)
 		if (!dev->gpu_id) {
 			hs->virtual_deadline_ns = 0;
 			hs->virtual_next_frame_ns = 0;
+#if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_HRTIMER)
+			nv_rs_timer_delete(&hs->virtual_timer);
+#else
 			hrtimer_try_to_cancel(&hs->virtual_timer);
+#endif
 		}
 		cancel_delayed_work(&hs->vblank_work);
 	}
@@ -11954,6 +12117,239 @@ static void kms_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)
 	nv_rs_gpu_nice_set_drm_master(gpu_id, pid, start_time);
 }
 
+/* The operations of the DRM module that reach the GPU keep it awake meanwhile, or bring it back first
+ * (../nvidia/idle_power.h). The others use host state only, or need a lit head, which keeps the GPU awake
+ * (kms_idle_blockers). semsurf_read may not sleep: a fence that waits is read again after the wake-up. All but those that
+ * free something fail when the GPU is not back. */
+
+static int kms_wake(struct nv_rs_kms_device *dev, u32 *awake)
+{
+	*awake = 0;
+	return dev ? nv_rs_idle_enter_gpu(dev->gpu_id, awake) : 0;
+}
+
+static int kms_awake_query_connectors(struct nv_rs_kms_device *dev,
+		struct nv_rs_kms_connector_info *out_conns, u32 max_conns, u32 *out_count)
+{
+	u32 awake;
+	int result = kms_wake(dev, &awake) ? -EIO :
+		kms_query_connectors(dev, out_conns, max_conns, out_count);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static int kms_awake_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id, u8 *buf, u32 buf_len,
+		u32 *out_len)
+{
+	u32 awake;
+	int result = kms_wake(dev, &awake) ? -EIO :
+		kms_get_edid(dev, dpy_id, buf, buf_len, out_len);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static struct nv_rs_kms_memory *kms_awake_alloc_memory(struct nv_rs_kms_device *dev, u64 size,
+		u8 block_linear, u8 compressible, u32 flags)
+{
+	u32 awake;
+	struct nv_rs_kms_memory *result = kms_wake(dev, &awake) ? NULL :
+		kms_alloc_memory(dev, size, block_linear, compressible, flags);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static struct nv_rs_kms_memory *kms_awake_import_memory(struct nv_rs_kms_device *dev,
+		u64 handle_id, u64 size)
+{
+	u32 awake;
+	struct nv_rs_kms_memory *result = kms_wake(dev, &awake) ? NULL :
+		kms_import_memory(dev, handle_id, size);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static struct nv_rs_kms_memory *kms_awake_import_memory_fd(struct nv_rs_kms_device *dev,
+		u32 fd, u64 size, u8 is_vidmem)
+{
+	u32 awake;
+	struct nv_rs_kms_memory *result = kms_wake(dev, &awake) ? NULL :
+		kms_import_memory_fd(dev, fd, size, is_vidmem);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static int kms_awake_export_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem,
+		u64 *out_handle_id)
+{
+	u32 awake;
+	int result = kms_wake(dev, &awake) ? -EIO :
+		kms_export_memory(dev, mem, out_handle_id);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static int kms_awake_export_memory_fd(struct nv_rs_kms_device *dev,
+		struct nv_rs_kms_memory *mem, u32 fd)
+{
+	u32 awake;
+	int result = kms_wake(dev, &awake) ? -EIO :
+		kms_export_memory_fd(dev, mem, fd);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static int kms_awake_export_dmabuf_sgt_fd(struct nv_rs_kms_device *dev,
+		const struct sg_table *sgt, u64 size, u32 fd, void (*release_fn)(void *), void *release_priv,
+		struct module *release_owner)
+{
+	u32 awake;
+	int result = kms_wake(dev, &awake) ? -EIO :
+		kms_export_dmabuf_sgt_fd(dev, sgt, size, fd, release_fn, release_priv, release_owner);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static void kms_awake_free_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
+{
+	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
+
+	kms_free_memory(dev, mem);
+	nv_rs_idle_put_all(awake);
+}
+
+static void kms_awake_disown_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
+{
+	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
+
+	kms_disown_memory(dev, mem);
+	nv_rs_idle_put_all(awake);
+}
+
+static int kms_awake_map_bar1(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
+{
+	u32 awake;
+	int result = kms_wake(dev, &awake) ? -EIO :
+		kms_map_bar1(dev, mem);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static int kms_awake_commit_head(struct nv_rs_kms_device *dev,
+		const struct nv_rs_kms_head_commit *commit)
+{
+	u32 awake;
+	int result = kms_wake(dev, &awake) ? -EIO :
+		kms_commit_head(dev, commit);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static int kms_awake_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
+{
+	u32 awake;
+	int result = kms_wake(dev, &awake) ? -EIO :
+		kms_move_cursor(dev, head, x, y);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static int kms_awake_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
+		u32 connector_type, u32 sor_index, const struct nv_rs_kms_mode_timings *mode, u32 fb_format)
+{
+	u32 awake;
+	int result = kms_wake(dev, &awake) ? -EIO :
+		kms_validate_mode(dev, dpy_id, connector_type, sor_index, mode, fb_format);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static int kms_awake_get_crc32(struct nv_rs_kms_device *dev, u32 head, u32 *comp_crc,
+		u32 *rg_crc, u32 *out_crc)
+{
+	u32 awake;
+	int result = kms_wake(dev, &awake) ? -EIO :
+		kms_get_crc32(dev, head, comp_crc, rg_crc, out_crc);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static struct nv_rs_kms_semsurf *kms_awake_semsurf_create(struct nv_rs_kms_device *dev,
+		u64 size)
+{
+	u32 awake;
+	struct nv_rs_kms_semsurf *result = kms_wake(dev, &awake) ? NULL :
+		kms_semsurf_create(dev, size);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static struct nv_rs_kms_semsurf *kms_awake_semsurf_import(struct nv_rs_kms_device *dev,
+		u32 rm_client, u32 rm_object, u64 size)
+{
+	u32 awake;
+	struct nv_rs_kms_semsurf *result = kms_wake(dev, &awake) ? NULL :
+		kms_semsurf_import(dev, rm_client, rm_object, size);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static void kms_awake_semsurf_destroy(struct nv_rs_kms_device *dev,
+		struct nv_rs_kms_semsurf *ss)
+{
+	u32 awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
+
+	kms_semsurf_destroy(dev, ss);
+	nv_rs_idle_put_all(awake);
+}
+
+static int kms_awake_prepare_scanout(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
+{
+	u32 awake;
+	int result = kms_wake(dev, &awake) ? -EIO :
+		kms_prepare_scanout(dev, mem);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+/* The reasons of this module against an idle sleep of the GPU. A CPU mapping of a buffer in BAR1 would read ones from a
+ * GPU that is off, and lose what is written. */
+static u32 kms_idle_blockers(u32 gpu_id)
+{
+	struct nv_rs_kms_device *dev;
+	struct nv_rs_kms_mem_entry *entry;
+	u32 blockers = 0, h;
+
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+		if (dev->gpu_id != gpu_id)
+			continue;
+		for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++)
+			if (READ_ONCE(dev->heads[h].active) || READ_ONCE(dev->heads[h].hw_active))
+				blockers |= NV_RS_IDLE_BLOCK_DISPLAY;
+		list_for_each_entry(entry, &dev->mem_list, link)
+			if (entry->mem.is_vidmem && entry->mem.bar1_phys)
+				blockers |= NV_RS_IDLE_BLOCK_KMS_BAR1;
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	return blockers;
+}
+
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size)
 {
@@ -11972,26 +12368,26 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->open_device             = kms_open_device;
 	out_ops->close_device            = kms_close_device;
 	out_ops->get_gpu_caps            = kms_get_gpu_caps;
-	out_ops->query_connectors        = kms_query_connectors;
-	out_ops->get_edid                = kms_get_edid;
-	out_ops->alloc_memory            = kms_alloc_memory;
-	out_ops->import_memory           = kms_import_memory;
-	out_ops->import_memory_fd        = kms_import_memory_fd;
-	out_ops->export_memory           = kms_export_memory;
-	out_ops->export_memory_fd        = kms_export_memory_fd;
-	out_ops->export_dmabuf_sgt_fd    = kms_export_dmabuf_sgt_fd;
-	out_ops->free_memory             = kms_free_memory;
-	out_ops->disown_memory           = kms_disown_memory;
-	out_ops->map_bar1                = kms_map_bar1;
-	out_ops->commit_head             = kms_commit_head;
-	out_ops->move_cursor             = kms_move_cursor;
-	out_ops->validate_mode           = kms_validate_mode;
+	out_ops->query_connectors        = kms_awake_query_connectors;
+	out_ops->get_edid                = kms_awake_get_edid;
+	out_ops->alloc_memory            = kms_awake_alloc_memory;
+	out_ops->import_memory           = kms_awake_import_memory;
+	out_ops->import_memory_fd        = kms_awake_import_memory_fd;
+	out_ops->export_memory           = kms_awake_export_memory;
+	out_ops->export_memory_fd        = kms_awake_export_memory_fd;
+	out_ops->export_dmabuf_sgt_fd    = kms_awake_export_dmabuf_sgt_fd;
+	out_ops->free_memory             = kms_awake_free_memory;
+	out_ops->disown_memory           = kms_awake_disown_memory;
+	out_ops->map_bar1                = kms_awake_map_bar1;
+	out_ops->commit_head             = kms_awake_commit_head;
+	out_ops->move_cursor             = kms_awake_move_cursor;
+	out_ops->validate_mode           = kms_awake_validate_mode;
 	out_ops->enable_vblank           = kms_enable_vblank;
 	out_ops->disable_vblank          = kms_disable_vblank;
-	out_ops->get_crc32               = kms_get_crc32;
-	out_ops->semsurf_create          = kms_semsurf_create;
-	out_ops->semsurf_import          = kms_semsurf_import;
-	out_ops->semsurf_destroy         = kms_semsurf_destroy;
+	out_ops->get_crc32               = kms_awake_get_crc32;
+	out_ops->semsurf_create          = kms_awake_semsurf_create;
+	out_ops->semsurf_import          = kms_awake_semsurf_import;
+	out_ops->semsurf_destroy         = kms_awake_semsurf_destroy;
 	out_ops->semsurf_read            = kms_semsurf_read;
 	out_ops->semsurf_signal          = kms_semsurf_signal;
 	out_ops->semsurf_register_waiter = kms_semsurf_register_waiter;
@@ -11999,7 +12395,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->grant_permissions       = kms_grant_permissions;
 	out_ops->revoke_permissions      = kms_revoke_permissions;
 	out_ops->release_issuer_permissions = kms_release_issuer_permissions;
-	out_ops->prepare_scanout         = kms_prepare_scanout;
+	out_ops->prepare_scanout         = kms_awake_prepare_scanout;
 	out_ops->set_drm_master          = kms_set_drm_master;
 	out_ops->query_bound_gpu         = kms_query_bound_gpu;
 	return 0;
@@ -12312,8 +12708,10 @@ static void nv_rs_modeset_drain_reaped_backings_locked(void)
 		struct nv_rs_kms_surface_backing *b =
 			(struct nv_rs_kms_surface_backing *)(uintptr_t)tok;
 
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_DMABUF)
 		if (b->dmabuf)
 			dma_buf_put(b->dmabuf);
+#endif
 		if (b->rm_filp)
 			fput(b->rm_filp);
 		kfree(b);
@@ -12945,27 +13343,38 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
 	if (!use_fd || plane0_fd < 0)
 		return -EINVAL;
 
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_DMABUF)
 	dmabuf = dma_buf_get(plane0_fd);
+#else
+	dmabuf = ERR_PTR(-EOPNOTSUPP);
+#endif
 	if (IS_ERR(dmabuf)) {
 		struct file *cand = fget(plane0_fd);
+		long dmabuf_err = PTR_ERR(dmabuf);
 
 		dmabuf = NULL;
 		if (!cand)
 			return -EBADF;
 		if (!S_ISCHR(file_inode(cand)->i_mode) || imajor(file_inode(cand)) != 195) {
 			fput(cand);
-			return -EINVAL;
+			/* Module builds compile DMA-BUF import out; report that, not a bad FD. */
+			return dmabuf_err == -EOPNOTSUPP ? -EOPNOTSUPP : -EINVAL;
 		}
 		rm_filp = cand;
-	} else if (plane0_size > dmabuf->size) {
+	}
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_DMABUF)
+	else if (plane0_size > dmabuf->size) {
 		dma_buf_put(dmabuf);
 		return -EINVAL;
 	}
+#endif
 
 	backing = kzalloc(sizeof(*backing), GFP_KERNEL);
 	if (!backing) {
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_DMABUF)
 		if (dmabuf)
 			dma_buf_put(dmabuf);
+#endif
 		if (rm_filp)
 			fput(rm_filp);
 		return -ENOMEM;
@@ -12980,8 +13389,10 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
 	if (!dev) {
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_DMABUF)
 		if (dmabuf)
 			dma_buf_put(dmabuf);
+#endif
 		if (rm_filp)
 			fput(rm_filp);
 		kfree(backing);
@@ -12995,8 +13406,10 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	if (rc) {
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_DMABUF)
 		if (dmabuf)
 			dma_buf_put(dmabuf);
+#endif
 		if (rm_filp)
 			fput(rm_filp);
 		kfree(backing);
@@ -17502,12 +17915,33 @@ static __poll_t nv_rs_modeset_poll(struct file *file, poll_table *wait)
 	return mask;
 }
 
+static long nv_rs_modeset_ioctl_entry(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	u32 awake;
+	long result = nv_rs_idle_enter(&awake);
+
+	if (result)
+		return result;
+	result = nv_rs_modeset_ioctl(file, cmd, arg);
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static int nv_rs_modeset_release_entry(struct inode *inode, struct file *file)
+{
+	u32 awake = nv_rs_idle_get_all();
+	int result = nv_rs_modeset_release(inode, file);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
 static const struct file_operations nv_rs_modeset_fops = {
 	.owner          = THIS_MODULE,
 	.open           = nv_rs_modeset_open,
-	.release        = nv_rs_modeset_release,
+	.release        = nv_rs_modeset_release_entry,
 	.poll           = nv_rs_modeset_poll,
-	.unlocked_ioctl = nv_rs_modeset_ioctl,
+	.unlocked_ioctl = nv_rs_modeset_ioctl_entry,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl   = compat_ptr_ioctl,
 #endif
@@ -17699,6 +18133,7 @@ static void kms_deferred_put_work_fn(struct work_struct *work)
 		struct nv_rs_kms_device *dev;
 		unsigned int puts, i;
 		unsigned long flags;
+		u32 awake;
 
 		spin_lock_irqsave(&kms_deferred_put_lock, flags);
 		entry = list_first_entry_or_null(&kms_deferred_put_mem_list,
@@ -17712,11 +18147,13 @@ static void kms_deferred_put_work_fn(struct work_struct *work)
 			entry->bar1_deferred_puts = 0;
 			entry->bar1_put_queued = false;
 			spin_unlock_irqrestore(&kms_deferred_put_lock, flags);
+			awake = dev ? nv_rs_idle_get(dev->gpu_id) : 0;
 			for (i = 0; i < puts; i++) {
 				kms_free_memory(dev, &entry->mem);
 				if (dev)
 					kms_close_device(dev);
 			}
+			nv_rs_idle_put_all(awake);
 			continue;
 		}
 		dev = list_first_entry_or_null(&kms_deferred_put_dev_list,
@@ -18319,9 +18756,13 @@ static int __init nv_rs_modeset_init(void)
 	ops_st = nv_rs_modeset_get_rm_ops(&nv_rs_rm_ops);
 	if (ops_st != 0)
 		pr_warn("nvidia_rs_modeset: nv_rs_modeset_get_rm_ops returned 0x%x\n", ops_st);
+#ifdef KBUILD_MODNAME
+	nv_rs_kms_wq = NV_RS_SYSTEM_PERCPU_WQ;
+#else
 	nv_rs_kms_wq = alloc_workqueue("nv_rs_kms_wq", WQ_HIGHPRI | WQ_UNBOUND, 0);
 	if (!nv_rs_kms_wq)
 		return -ENOMEM;
+#endif
 	{
 		unsigned int i;
 
@@ -18331,27 +18772,34 @@ static int __init nv_rs_modeset_init(void)
 	}
 	nv_rs_modeset_set_callbacks(&nv_rs_ms_rm_callbacks);
 	nv_rs_modeset_register_bar1_revoke(kms_bar1_op);
+	nv_rs_idle_register_kms_blockers(kms_idle_blockers);
 
 	devnode_mode = nv_rs_device_file_initial_mode();
 	nv_rs_modeset_misc.mode = devnode_mode;
 	nv_rs_modeset_compat_misc.mode = devnode_mode;
 	ret = misc_register(&nv_rs_modeset_misc);
 	if (ret) {
+		nv_rs_idle_register_kms_blockers(NULL);
 		nv_rs_modeset_register_bar1_revoke(NULL);
 		nv_rs_modeset_set_callbacks(NULL);
+#ifndef KBUILD_MODNAME
 		destroy_workqueue(nv_rs_kms_wq);
+#endif
 		nv_rs_kms_wq = NULL;
 		kms_bar1_quiesce_free_all();
 		return ret;
 	}
 	if (misc_register(&nv_rs_modeset_compat_misc) == 0)
 		nv_rs_modeset_compat_registered = true;
+/* stock divergence SD-5246: non-GPL modeset fallbacks (sysfs/dma-buf/hrtimer/split_page). */
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_SYSFS)
 	if (modeset_sysfs_compat && nv_rs_modeset_compat_registered &&
 	    THIS_MODULE->mkobj.kobj.parent)
 		nv_rs_sysfs_nvidia_modeset_linked =
 			sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
 						 &THIS_MODULE->mkobj.kobj,
 						 "nvidia_modeset") == 0;
+#endif
 
 	pr_info("nvidia_rs_modeset: registered /dev/nvidia-rs-modeset%s (standalone KAPI, virtual_display=%u)\n",
 		nv_rs_modeset_compat_registered ? " and /dev/nvidia-modeset" : "",
@@ -18361,6 +18809,7 @@ static int __init nv_rs_modeset_init(void)
 
 static void __exit nv_rs_modeset_exit(void)
 {
+	nv_rs_idle_register_kms_blockers(NULL);
 	nv_rs_modeset_register_bar1_revoke(NULL);
 	nv_rs_modeset_set_callbacks(NULL);
 	/* Drains kms_deferred_put_work and BAR1 rollback work before sessions are parked. */
@@ -18368,10 +18817,13 @@ static void __exit nv_rs_modeset_exit(void)
 		flush_workqueue(nv_rs_kms_wq);
 	/* Buffers and scanout backings whose client free never confirmed stay parked in the core
 	 * module: it owns them after this unload and releases them once the GPU itself is gone. */
+/* stock divergence SD-5246: non-GPL modeset fallbacks (sysfs/dma-buf/hrtimer/split_page). */
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_SYSFS)
 	if (nv_rs_sysfs_nvidia_modeset_linked) {
 		sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_modeset");
 		nv_rs_sysfs_nvidia_modeset_linked = false;
 	}
+#endif
 	kms_retire_retained_sessions(0U, false);
 	/* A session whose root free never confirmed still owns buffers the firmware may be writing
 	 * through.  Upstream leaves them on this module's list, which the unload then destroys while
@@ -18423,7 +18875,11 @@ static void __exit nv_rs_modeset_exit(void)
 	}
 	cancel_delayed_work_sync(&kms_quarantine_work);
 	if (nv_rs_kms_wq) {
+#ifdef KBUILD_MODNAME
+		flush_workqueue(nv_rs_kms_wq);
+#else
 		destroy_workqueue(nv_rs_kms_wq);
+#endif
 		nv_rs_kms_wq = NULL;
 	}
 	kms_bar1_quiesce_free_all();

@@ -14,7 +14,7 @@ use crate::ga10x::{is_ga10x_ambiguous_staged, Ga10xGpu};
 use crate::ga10x_gsp::{self, DmaBuf, EBUSY, EINVAL, ENOMEM, ENOSPC};
 use crate::gsp_bringup::vf_session::RmObjectLifetime as TsgLifetime;
 use crate::kernel_vec::KernelVec;
-use nv_rs_core::gpu::channel_idle::Activity;
+use nv_rs_core::gpu::channel_idle::{Activity, Status};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
@@ -3508,7 +3508,6 @@ pub(crate) fn sample_channels(g: &mut Ga10xGpu, asleep: bool) -> bool {
     if asleep {
         return g.objs.active_channels().iter().any(|c| c.handle != 0 && !c.free_deferred);
     }
-    let readable = |v: &u32| *v != u32::MAX && *v >> 20 != 0xbad;
     let now = ga10x_gsp::now_ns();
     let mut any = false;
     for i in 0..g.objs.chan_end {
@@ -3517,8 +3516,7 @@ pub(crate) fn sample_channels(g: &mut Ga10xGpu, asleep: bool) -> bool {
             continue;
         }
         any = true;
-        let busy = channel_status(g, i)
-            .and_then(|(at, busy)| g.mem.regs.try_rd(at).ok().filter(readable).map(busy));
+        let busy = channel_status(g, i).and_then(|status| read_status(g, status)).map(|status| status.busy);
         // Without a GP_PUT that can be read, the program is neither idle nor in use.
         let readable_put = busy.is_some() && c.userd_vram;
         let put = readable_put.then(|| g.mem.try_rd32(c.userd_pa + crate::ga10x_scrub::USERD_GPPUT_OFF).ok()).flatten();
@@ -3527,20 +3525,29 @@ pub(crate) fn sample_channels(g: &mut Ga10xGpu, asleep: bool) -> bool {
     any
 }
 
-/// BAR0 offset of the status of channel slot `c`, and what tells its busy bit.
+fn readable(v: &u32) -> bool {
+    *v != u32::MAX && *v >> 20 != 0xbad
+}
+
+/// Reads a [`channel_status`]; `None` when it does not answer.
+fn read_status(g: &Ga10xGpu, (at, decode): (u32, fn(u32) -> Status)) -> Option<Status> {
+    g.mem.regs.try_rd(at).ok().filter(readable).map(decode)
+}
+
+/// BAR0 offset of the status of channel slot `c`, and what decodes it.
 /// shortcut, stock divergence SD-243: Turing and GA10x only. Nobody has measured the bit on another family yet: there
 /// it is `None`, so every program counts as in use and its memory stays.
-fn channel_status(g: &Ga10xGpu, c: usize) -> Option<(u32, fn(u32) -> bool)> {
-    use nv_rs_core::gpu::channel_idle::{ccsr_busy, chram_busy};
+fn channel_status(g: &Ga10xGpu, c: usize) -> Option<(u32, fn(u32) -> Status)> {
+    use nv_rs_core::gpu::channel_idle::{ccsr_status, chram_status};
     let chid = g.objs.chan[c].chid;
     if g.turing() {
-        return Some(((crate::rmapi_engine::CCSR_BASE + 4) as u32 + 8 * chid, ccsr_busy));
+        return Some(((crate::rmapi_engine::CCSR_BASE + 4) as u32 + 8 * chid, ccsr_status));
     }
     if !g.ga10x_family() {
         return None;
     }
     let chram = g.engine_chram(chan_engine_nv2080(g, c)?)?;
-    Some((nv_rs_core::uvm::r620_nonreplay::chram_channel(chram, chid), chram_busy))
+    Some((nv_rs_core::uvm::r620_nonreplay::chram_channel(chram, chid), chram_status))
 }
 
 /// Whether every channel of the process `pid` and of its RM client `client` was idle in the last [`sample_channels`].
@@ -3625,6 +3632,95 @@ pub(crate) fn set_space_running(
         result = result.and(sent);
     }
     result
+}
+
+/// `NV0080_CTRL_CMD_INTERNAL_FIFO_RC_AND_PERMANENTLY_DISABLE_CHANNELS` (`ctrl0080internal.h`, the same in 580.178.04 and
+/// 620.85.02): the number of clients, then their handles.
+const END_CLIENTS: u32 = nv_rs_core::rmapi::ctrl_ext5::CMD_DEV_INTERNAL_2008;
+const END_CLIENTS_MAX: usize = 200;
+const END_CLIENTS_BYTES: usize = 4 + 4 * END_CLIENTS_MAX;
+/// As [`DISABLE_CHANNELS_PARAMS`].
+static mut END_CLIENTS_PARAMS: [u8; END_CLIENTS_BYTES] = [0; END_CLIENTS_BYTES];
+/// How long the channels may take to leave the hardware after GSP-RM's answer.
+const END_CLIENTS_US: u64 = 1_000_000;
+
+/// Ends the GPU work of every client that `is_program` names, without a reset of the GPU: GSP-RM runs its error recovery
+/// on each of their channels (`ROBUST_CHANNEL_PREEMPTIVE_REMOVAL`, which the programs find in their error notifiers) and
+/// disables it for good (stock divergence SD-5344). Objects and memory stay, and a new channel works.
+/// Answers how many clients there were.
+///
+/// GSP-RM answers success also when a channel did not stop, so the channel status decides ([`Status::ended`]):
+/// `ETIMEDOUT` when one has not ended or cannot be read. Where no status is known ([`channel_status`]) that cannot be
+/// checked, and the log says how many. An error means that some work may go on; only a reset of the GPU ends that.
+/// The caller holds the RM API node's lock.
+#[inline(never)]
+pub(crate) fn end_clients(g: &mut Ga10xGpu, is_program: impl Fn(u32) -> bool) -> Result<u32, i32> {
+    let ends = |c: &Chan| c.handle != 0 && !c.free_deferred && is_program(c.client);
+    // SAFETY: the RM API node's lock serializes every caller, and `rm_control` does not come back here.
+    let params = unsafe { &mut *core::ptr::addr_of_mut!(END_CLIENTS_PARAMS) };
+    let (client, device) = (g.mem.info.client, g.mem.info.device);
+    let (mut slot, mut total) = (0, 0);
+    loop {
+        nv_rs_core::le::idx::zero(params);
+        let mut count = 0;
+        while slot < g.objs.chan_end && count < END_CLIENTS_MAX {
+            let ch = &g.objs.chan[slot];
+            slot += 1;
+            // Once per client, at its first channel.
+            if ends(ch) && !g.objs.chan[..slot - 1].iter().any(|c| c.client == ch.client && ends(c)) {
+                fw::wr32(params, 4 + 4 * count, ch.client).map_err(|_| EINVAL)?;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        fw::wr32(params, 0, count as u32).map_err(|_| EINVAL)?;
+        let st = g.rm_control(client, device, END_CLIENTS, params)?;
+        if st != 0 {
+            ga10x_gsp::error(g.pci, b"GSP-RM refused to end the programs' channels (status)\0", u64::from(st), 0, 0, 0);
+            return Err(ga10x_gsp::EIO);
+        }
+        total += count as u32;
+    }
+    let (mut left, mut unknown) = (0u64, 0u64);
+    let stopped = ga10x_gsp::poll_sleep(END_CLIENTS_US, || {
+        (left, unknown) = (0, 0);
+        for i in (0..g.objs.chan_end).filter(|&i| ends(&g.objs.chan[i])) {
+            match channel_status(g, i) {
+                Some(status) => left += u64::from(!read_status(g, status).is_some_and(Status::ended)),
+                None => unknown += 1,
+            }
+        }
+        left == 0
+    });
+    ga10x_gsp::note(
+        g.pci,
+        b"ended the programs' GPU work (programs, channels not ended, not checked)\0",
+        u64::from(total),
+        left,
+        unknown,
+        0,
+    );
+    if stopped {
+        return Ok(total);
+    }
+    for i in (0..g.objs.chan_end).filter(|&i| ends(&g.objs.chan[i])) {
+        let Some(status) = channel_status(g, i) else { continue };
+        if !read_status(g, status).is_some_and(Status::ended) {
+            let word = g.mem.regs.try_rd(status.0).unwrap_or(u32::MAX);
+            let ch = &g.objs.chan[i];
+            ga10x_gsp::error(
+                g.pci,
+                b"a channel has not ended (client, ChID, status word)\0",
+                u64::from(ch.client),
+                u64::from(ch.chid),
+                u64::from(word),
+                0,
+            );
+        }
+    }
+    Err(ga10x_gsp::ETIMEDOUT)
 }
 
 /// Whether the control `cmd` of `client` on `object` starts a channel for which `stopped` holds: with its client, VA
@@ -5812,6 +5908,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_work_of_every_program_ends_but_not_the_display_modules() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+            fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+        }
+        const DISPLAY: u32 = 0xc1d0_0001;
+        let set = |chid: u64, value: u32| {
+            // SAFETY: the fixture never dereferences the PCI handle; a null one means its own register list.
+            assert_eq!(unsafe { nv_rs_pci_write32_irq(core::ptr::null_mut(), 0x80_0004 + 8 * chid, value) }, 0);
+        };
+        let answer = |st: u32| {
+            let mut reply = [0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES + END_CLIENTS_BYTES];
+            fw::wr32(&mut reply, 8, END_CLIENTS).unwrap();
+            fw::wr32(&mut reply, 12, st).unwrap();
+            fw::wr32(&mut reply, 16, END_CLIENTS_BYTES as u32).unwrap();
+            reply
+        };
+        let (ok, refused) = (answer(0), answer(0x56));
+        let control = |reply| (fw::function::GSP_RM_CONTROL, reply);
+        let replies = [&ok, &ok, &ok, &ok, &ok, &refused].map(|reply| control(&reply[..]));
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            gsp.fw_family = nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Tu10x;
+            let gsp: *mut crate::ga10x_gsp::Ga10xGsp = gsp;
+            // SAFETY: `gsp` outlives the closure, and the test takes one short reference at a time.
+            crate::ga10x::with_test_control_gpu(0x0007_0012, unsafe { &mut *gsp }, || {
+                let g = crate::ga10x::get(0x0007_0012).unwrap();
+                (g.mem.info.client, g.mem.info.device) = (0xc1e0_ffff, 0xabcd_0080);
+                // SAFETY: takes no pointer, and `with_test_control_gpu` lets one test at a time use the fixture.
+                unsafe { fixture_gsp_regs(true) };
+                // SAFETY: as above
+                let writes = || unsafe { (*gsp).test_cmdq_writes() };
+                let sent = |page: u32| {
+                    // SAFETY: as above
+                    let b = unsafe { (*gsp).test_cmdq_payload(page, nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES + END_CLIENTS_BYTES) };
+                    let word = |at| fw::rd32(&b, at).unwrap();
+                    assert_eq!((word(0), word(4), word(8)), (0xc1e0_ffff, 0xabcd_0080, END_CLIENTS));
+                    let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+                    (0..word(h) as usize).map(|i| word(h + 4 + 4 * i)).collect::<std::vec::Vec<_>>()
+                };
+                let program = |client: u32| client != DISPLAY;
+                assert_eq!(end_clients(g, program), Ok(0));
+                assert_eq!(writes(), 0, "no program, nothing sent");
+
+                // Two channels of each of 201 programs, the display module's, and one that is only kept for UVM.
+                let first = 0xc1e0_0000u32;
+                g.objs.test_seed_chan(0, DISPLAY, DISPLAY, 0xc56f_0000, 0);
+                g.objs.test_seed_chan(1, 0xc1e1_0000, 0xc1e1_0000, 0xc56f_0001, 1);
+                g.objs.chan[1].free_deferred = true;
+                for i in 0..402u32 {
+                    g.objs.test_seed_chan(2 + i as usize, first + i % 201, first, 0xc56f_0002 + i, 2 + i % 201);
+                }
+                set(0, 0x1700_0003); // the display module's goes on
+                set(2, 0x1200_0000); // a hung kernel's: still busy, but disabled and off the hardware
+                assert_eq!(end_clients(g, program), Ok(201));
+                assert_eq!(writes(), 2);
+                assert_eq!(sent(0), (first..first + 200).collect::<std::vec::Vec<_>>());
+                assert_eq!(sent(1), [first + 200]);
+
+                // One channel runs on, stays enabled, or its status cannot be read, though GSP-RM answers success.
+                for i in 3..404 {
+                    g.objs.chan[i].handle = 0;
+                }
+                for word in [0x1700_0003, 0x0000_0003, u32::MAX] {
+                    set(2, word);
+                    let page = writes();
+                    assert_eq!(end_clients(g, program), Err(ga10x_gsp::ETIMEDOUT), "{word:#x}");
+                    assert_eq!(sent(page), [first]);
+                }
+                assert_eq!(end_clients(g, program), Err(ga10x_gsp::EIO), "refused");
+                // SAFETY: as above
+                unsafe { fixture_gsp_regs(false) };
+            })
+        });
+    }
+
+    #[test]
     fn on_ga10x_a_channel_status_is_in_the_channel_ram_of_its_own_runlist() {
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily as Family;
         use nv_rs_core::uvm::r620_nonreplay::RunlistBases;
@@ -7439,7 +7611,7 @@ pub(crate) mod tests {
             let tracked_at_cap = g.mem.test_vas_page_count(root).unwrap();
             let used_at_cap = g.mem.int_used;
 
-            // 2a. `map4k_flags` (`pde_child_v3`) tracking-growth OOM returns `ENOMEM`, unwinds temp table, and
+            // 2a. `map4k_flags` (`v3_set_4k`) tracking-growth OOM returns `ENOMEM`, unwinds temp table, and
             //     keeps existing mappings and tracking intact.
             let va_fail_4k = va_keep + next_slot * 0x20_0000;
             crate::ga10x_mem::test_reset_pt_counters();
@@ -7516,6 +7688,115 @@ pub(crate) mod tests {
             client_free(g, 0xc1d0_3015);
             assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
             assert_eq!(crate::ga10x_mem::test_free_calls(), total_committed as u64);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.int_used, 0);
+            assert_eq!(g.mem.test_tracked_vas_count(), 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+        });
+    }
+
+    /// Kernel-level MMU v3 `V3RootTables::release_table` + `settle_unmaps` coverage:
+    /// 1. Replacing an existing 4 KiB PT with a 2 MiB leaf PTE detaches the PT without freeing it
+    ///    until `settle_unmaps(root, true)` (failed invalidation leaves it detached and intact).
+    /// 2. Splitting the 2 MiB leaf PTE via a partial 4 KiB unmap allocates a 4 KiB PT with sibling
+    ///    translations intact, and clearing the whole 2 MiB slot detaches and reclaims that PT.
+    /// 3. Physical-address overflow past 40-bit `ADDRESS_VID` fails with `EINVAL` before writing.
+    #[test]
+    fn mmu_v3_2m_map_split_and_clear_detach_and_settle_page_tables() {
+        with_ram_backed_test_gpu(0x0007_006au32, 0x560_0000, 256, true, |g| {
+            let mut params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes v3");
+            let va = 0x1_0000_0000u64;
+            let pa_4k = 0x4000_0000u64;
+            let pa_2m = 0x4200_0000u64;
+
+            // Out-of-range VRAM PA (> 40-bit ADDRESS_VID) must fail cleanly before writing.
+            assert_eq!(
+                g.mem.map4k_range_vram_flags_tracked(
+                    root,
+                    va,
+                    (1u64 << 40) - 0x1000,
+                    2,
+                    6,
+                    false,
+                    false
+                ),
+                Err((EINVAL, 0))
+            );
+            assert_eq!(
+                g.mem.map4k_range_ctx(
+                    root,
+                    va,
+                    (1u64 << 40) - 0x1000,
+                    0x2000,
+                    false,
+                    false,
+                    false
+                ),
+                Err(EINVAL)
+            );
+
+            // Seed a 4 KiB page table in the 2 MiB slot.
+            g.mem
+                .map4k_flags(root, va + 0x3000, pa_4k, false, 6, false, false)
+                .expect("seed 4k pt");
+            let tracked_with_pt = g.mem.test_vas_page_count(root).unwrap();
+            let used_with_pt = g.mem.int_used;
+            assert_eq!(g.mem.probe4k(root, va + 0x3000).0, 5);
+
+            // Overwrite the whole 2 MiB slot with a 2 MiB leaf PTE: PT is detached, not yet freed.
+            crate::ga10x_mem::test_reset_pt_counters();
+            g.mem
+                .map4k_range_vram(root, va, pa_2m, 512, 6)
+                .expect("promote to 2m leaf");
+            let (lvl, hi, lo) = g.mem.probe4k(root, va);
+            assert_eq!(lvl, 4);
+            assert_eq!(hi, 0);
+            assert_eq!(lo, fw::v3_range_pte(pa_2m, false, 6, false, false));
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked_with_pt - 1));
+            assert_eq!(g.mem.int_used, used_with_pt);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 0);
+
+            // Unsuccessful TLB invalidation keeps the detached PT allocated; successful settle frees it.
+            g.settle_unmaps(root, false);
+            assert_eq!(g.mem.int_used, used_with_pt);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 0);
+            g.settle_unmaps(root, true);
+            assert_eq!(g.mem.int_used, used_with_pt - 0x1000);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 1);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+
+            // Partial unmap splits the 2 MiB leaf PTE into a 4 KiB PT, keeping sibling pages mapped.
+            g.mem
+                .unmap4k_range_opt(root, va + 0x1000, 1, false)
+                .expect("split 2m leaf on partial unmap");
+            assert_eq!(g.mem.probe4k(root, va + 0x1000), (5, 0, 0));
+            assert_eq!(
+                g.mem.probe4k(root, va + 0x2000),
+                (5, fw::v3_range_pte(pa_2m + 0x2000, false, 6, false, false), 0)
+            );
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked_with_pt));
+            assert_eq!(g.mem.int_used, used_with_pt);
+
+            // Clearing the whole 2 MiB slot detaches the split PT; settle reclaims it.
+            crate::ga10x_mem::test_reset_pt_counters();
+            g.mem
+                .unmap4k_range_opt(root, va, 512, false)
+                .expect("clear full 2m slot");
+            assert_eq!(g.mem.probe4k(root, va), (4, 0, 0));
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked_with_pt - 1));
+            assert_eq!(g.mem.int_used, used_with_pt);
+            g.settle_unmaps(root, true);
+            assert_eq!(g.mem.int_used, used_with_pt - 0x1000);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 1);
+
+            // Full VAS teardown reclaims all remaining PD pages with zero leaks.
+            let remaining = (g.mem.int_used / 0x1000) as usize;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            crate::ga10x_mem::test_reset_pt_counters();
+            seed_test_vas_auto(g, 0xc1d0_3016, 0xfade_0016, 0xfade_3016, root, 9216);
+            client_free(g, 0xc1d0_3016);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), remaining as u64);
             assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
             assert_eq!(g.mem.int_used, 0);
             assert_eq!(g.mem.test_tracked_vas_count(), 0);

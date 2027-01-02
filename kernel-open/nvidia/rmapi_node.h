@@ -58,6 +58,12 @@ struct nv_rs_rmapi_gpu_desc {
     /* PDB_PROP_GPU_PRIMARY_DEVICE: the boot VGA device or the GPU of a firmware framebuffer console
      * (bit 0 of nv_rs_rmapi_gpu.reserved, the BOOT_MASTER bit of the GPU id info). */
     u8 primary;
+    /* True iff nv_rs_pci_open() enabled 32/64-bit PCIe AtomicOps to root, confirmed endpoint
+     * AtomicOp completer support, and found no bridge/root-port egress block (bit 2 of reserved). */
+    bool atomic_ops_enabled;
+    /* True iff atomic_ops_enabled and the root port advertises PCI_EXP_DEVCAP2_ATOMIC_ROUTE
+     * for cross-root-port peer-to-peer AtomicOp routing (bit 3 of reserved). */
+    bool atomic_ops_root_route;
     /* The port above the GPU and the port above that one. */
     struct nv_rs_pcie_port ports[2];
     struct nv_rs_pcie_port root_port;
@@ -228,6 +234,7 @@ void nv_rs_rmapi_os_release_cap(u64 token);
 /* external_client: the open counts as an external kernel client (nvidia_dev_get without reset_aware). */
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client);
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client);
+void nv_rs_rmapi_kernel_open_lendable(u32 gpu_id, bool lendable);
 void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause);
 void nv_rs_rmapi_fail_user_mappings(u32 gpu_id);
 int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head);
