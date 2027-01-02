@@ -884,7 +884,7 @@ fn compute_placement(
     let (display, vga_workspace) = match verified.vga_display_present {
         Some(true) => {
             let vga = guard.read(placement::VGA_WORKSPACE_BASE)?;
-            if vga == u32::MAX || vga >> 20 == 0xbad {
+            if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(vga) {
                 return refuse(REFUSAL_REGISTER_WORD, placement::VGA_WORKSPACE_BASE);
             }
             (Some(placement::DisplayReservation::GV100), Some(vga))
@@ -920,7 +920,7 @@ fn compute_placement(
     let mut index = 0;
     while index < 8 {
         note(NOTE_PLACEMENT_INPUT + index as u32, last[index]);
-        if first[index].is_some() && last[index] >> 20 == 0xbad && rejected.is_none() {
+        if first[index].is_some() && nv_rs_core::gpu::bar0_poll::is_pri_error_word(last[index]) && rejected.is_none() {
             rejected = Some(placement_register(index));
         }
         index += 1;
@@ -3409,7 +3409,7 @@ impl PascalFlushPage {
             Ok(idle) => idle,
             Err(error) => return Err(PascalFlushRetireFailure { error, owner: Some(self) }),
         };
-        if idle == u32::MAX || (idle & 0xfff0_0000) == 0xbad0_0000 || idle & 4 != 0 {
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(idle) || idle & 4 != 0 {
             return Err(PascalFlushRetireFailure { error: -5, owner: Some(self) });
         }
         if let Err(error) = guard.write(FLUSH_ADDRESS_REGISTER, 0) {
