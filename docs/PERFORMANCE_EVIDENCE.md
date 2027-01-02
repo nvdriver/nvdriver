@@ -17,6 +17,16 @@ Repeat the same set of exercised features in every capture for a given driver. T
 
 The tool reports each pair and median/min/max ratios (higher always better), adverse-pair counts, and blockers for mismatches, failures, lost features, unverified quality, nonphysical data or material regressions. It is an initial consistency gate, not a significance test. Examine variance, every adverse pair, stress and lifecycle tests, and architecture-specific limitations before accepting a change. Do not use a successful comparison as evidence for unrelated workloads or other chips.
 
+For prompt-driven GGUF comparisons, record the digest of the actual prompt
+file bytes handed to the runtime in the shared `environment.settings` string.
+Hash the file as bytes without normalizing line endings or re-encoding text.
+`llama_cpp_load.py` passes the file via `--file`; with prompt caching it
+passes a byte-for-byte snapshot. This digest identifies the runtime input
+file, not the tokens after backend decoding or preprocessing, and is not
+the prompt cache key. Keep the runtime and prompt-processing settings matched.
+The comparator rejects different settings but does not open the prompt or
+independently verify its digest.
+
 ## Latency samples, unlock state and run conditions
 
 - `latency_samples_ms` on each capture is optional in every schema. It holds the raw positive latencies, at least 100 per capture. Require `latency_ms`, `latency_p95_ms` and `latency_p99_ms` together. The tool derives the median and the nearest-rank p95 and p99, and refuses precomputed values next to raw samples. Each pair also reports sample count, minimum, maximum and sample variance in `latency_spread`. A precomputed `latency_ms` alone is still accepted, but then no tail latency can be claimed. With few samples p99 is close to the maximum, so collect more for a robust tail.
@@ -30,6 +40,10 @@ Compare each size, client count and cold or warm path in its own manifest. With 
 
 `failure_counts` reports incomplete captures, captures with unverified output and captures with errors (or no error count) for each driver. A capture can count in several of these.
 
+If every pair is incomplete, the report has an empty `metrics` object and
+a `no completed pairs` blocker for each requested metric. This is a failed
+comparison, even if the manifest contains the required number of pairs.
+
 ## Structured capture content (schema 2)
 
 Schema 1 checks opaque capture file digests, not whether the reported
@@ -40,14 +54,42 @@ record from the capture producer, with exactly these fields:
     {"schema": 1, "pair_id": "...", "order": "stock-first",
      "role": "stock", "capture": { ... }}
 
+With schema 3, each artifact's `capture` also includes its `conditions`
+and `unlock_state`. Changing a load parameter in even one artifact fails
+verification against that capture's manifest entry, even if its digest is
+updated. Declaring the changed condition in the manifest instead fails the
+matched-conditions check if the other captures use the original condition.
+
 The capture object contains the manifest capture's fields except
 artifact_path and artifact_sha256 (including frame_ms or metrics, driver,
 environment, features and attestations). Keep original benchmark output
 separately for independent review. JSON ordering/whitespace is immaterial;
 field types and values must match. The verifier hashes and parses the same
 bytes and rejects duplicate keys, nonfinite values, wrong run identity or
-changed measurements. CLI schema 2 requires --artifact-dir. The result
-reports capture_contents_checked; an in-memory comparison alone is not
+changed measurements. The CLI requires `--artifact-dir` for schemas 2 and 3:
+
+```sh
+python3 tools/compare_performance_evidence.py manifest.json \
+  --artifact-dir "/path/to/captures"
+```
+
+The result reports `capture_contents_checked`; an in-memory comparison alone is not
 content verification. Schema 1 remains supported and reports false.
 This checks normalized capture consistency, not independent measurement
 authenticity, and does not prove that the producer ran the stated workload.
+
+## Energy normalization
+
+For `energy_j`, report total joules over the same workload and measurement
+window in each capture. If the source reports Wh, multiply by 3,600. If
+it reports energy per request or per output token, recover the total using
+the corresponding measured count before converting units. Integrate power
+in watts over time in seconds to obtain joules. Record the scope and window
+in `environment.settings` and the unit in `environment.metric_units`.
+The comparator matches those strings but does not convert values.
+
+If `energy_j` is not in `required_metrics`, it is ignored even when one
+capture supplies it. If requested, both captures in every completed pair
+must supply a positive finite number. A missing value, `null`, or `0`
+is an input error; use a manifest without `energy_j` to compare the
+other metrics when energy is unavailable.

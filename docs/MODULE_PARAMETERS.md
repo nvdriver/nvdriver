@@ -3,7 +3,7 @@
 The `nvidia_rs` module options and live tuning knobs. Moved from the README; the installer writes them to `/etc/modprobe.d/nvdriver.conf` ([INSTALL.md](INSTALL.md)).
 
 ## Install & module options
-Run `./install.sh` to install with `runtime_engines=1`, `pci_target=*`, and `BIND_DEV_NODES=1`. It extracts pre-GSP firmware packs, copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, handles Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility (pass `SKIP_VOLTA_FOREVER=1` to skip). Any `MODPROBE_ARGS` you pass are saved to `/etc/modprobe.d/nvdriver.conf` so they persist across reboots. `./uninstall.sh` unloads the modules and removes the files the installer wrote (`REMOVE_FIRMWARE=1` also deletes `/lib/firmware/nvidia-rs`). If the stock `nvidia` module is loaded, the uninstaller leaves `nvidia-persistenced` running.
+Run `./install.sh` to install with `runtime_engines=1`, `pci_target=*`, and `BIND_DEV_NODES=1`. It extracts pre-GSP firmware packs, copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, handles Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility (pass `SKIP_VOLTA_FOREVER=1` to skip). With `CONFIGURE_MODPROBE=1` (the default), the installer saves `MODPROBE_ARGS` to `/etc/modprobe.d/nvdriver.conf` so they persist across reboots. With `CONFIGURE_MODPROBE=0`, it leaves that configuration untouched. `./uninstall.sh` unloads the modules and removes the files the installer wrote (`REMOVE_FIRMWARE=1` also deletes `/lib/firmware/nvidia-rs`). If the stock `nvidia` module is loaded, the uninstaller leaves `nvidia-persistenced` running.
 
 For a targeted Ada GPU using the native GSP path, the installer stages missing R580 boot firmware before unloading drivers. If the 580.178.04 open-kernel object is outside the distro source tree, set `GSP_RM_OBJECT=/path/to/kernel-open/nvidia/nv-kernel.o_binary`. Set `EXTRACT_FIRMWARE=0` to manage extracted firmware yourself.
 
@@ -106,6 +106,11 @@ relative to the first successful NVML query ([P40 example](https://github.com/nv
 # Report board power in microwatts from each nvdriver hwmon node.
 for h in /sys/class/hwmon/hwmon*; do
   [ "$(cat "$h/name" 2>/dev/null)" = nvdriver ] || continue
+  if temp=$(cat "$h/temp1_input" 2>/dev/null); then
+    temp="$temp m°C"
+  else
+    temp=unavailable
+  fi
   if [ -e "$h/power1_input" ]; then
     field=power1_input
     source=instantaneous
@@ -117,7 +122,7 @@ for h in /sys/class/hwmon/hwmon*; do
   case "$value" in
     ''|*[!0-9]*) value=unavailable ;;
   esac
-  printf '%s power_uw=%s power_source=%s\n' "$h" "$value" "$source"
+  echo "$h: temp=$temp power_uw=$value power_source=$source gpc=$(cat $h/gpc_clock_mhz)MHz mem=$(cat $h/mem_clock_mhz)MHz util=$(cat $h/gpu_util_pct)%"
 done
 ```
 

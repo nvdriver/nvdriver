@@ -32,6 +32,12 @@ Notes:
   with `mbox0 = 0xb` on TU117M and TU106M laptops and on a
   [desktop TU116 GTX 1650 (`10de:2188`)](https://github.com/nvdriver/nvdriver/issues/1252#issuecomment-7639335133).
   The separate desktop GTX 1650 in the TU117 report booted cold.
+- **GTX 1650 Mobile / Max-Q HDMI audio** (TU117M, `10de:1f99`):
+  [#2294](https://github.com/nvdriver/nvdriver/issues/2294) reports `stream_rc=0x1f`
+  on `90170f3` with #1421 applied and `580.178.04` firmware and userspace.
+  Later modesets logged successful ELD programming after the stream error;
+  audio playback through the HDMI-to-VGA adapter was not checked. The issue
+  has no retest result after [#2481](https://github.com/nvdriver/nvdriver/pull/2481).
 - **Quadro RTX 5000 Mobile** (TU104, `10de:1eb5`, 16 GiB), user report [#2142](https://github.com/nvdriver/nvdriver/issues/2142): on `master`
   `87e819b4` with `580.178.04` firmware and `620.85.02` userspace, on a bare-metal laptop whose Intel iGPU
   drives the display. First open, `nvidia-smi -L`, a 64-byte CUDA copy check and `qwen2.5:14b` inference
@@ -48,6 +54,26 @@ Notes:
   verified graphics/display state of each Turing row.
 
 ---
+
+### TU102: four RTX 2080 Ti cards on bare metal
+
+In [#4073](https://github.com/nvdriver/nvdriver/issues/4073), @AP1028 reported four 22 GiB RTX 2080 Ti cards
+(two `10de:1e07` at `0000:86:00.0` and `0000:89:00.0`, and two `10de:1e04` at
+`0000:8c:00.0` and `0000:8d:00.0`) behind a Broadcom PEX880xx switch on NixOS 26.05 (Linux `6.18.67`).
+The replacement driver was `4b7278a5` with `580.178.04` userspace and GSP firmware. The P2P boot used
+`force_p2p=17`, `dyn_bar1_p2p=Y`, `enable_resizable_bar=Y`, `ga10x_gsp=Y`, `gsp_abi=580`,
+`iommu=pt`, ACS redirection disabled on the listed ports, `module_blacklist=xhci_pci`, and `pcie_port_pm=off`.
+The report includes boots with an external 32 GiB-per-card BAR1 resize and runs with and without `gpu_unlock`.
+
+- **Replacement:** with 256 MiB BAR1, raw peer copies worked but PyTorch D2D and NCCL IPC failed.
+  At 32 GiB, the reporter verified PyTorch D2D and measured two- and four-rank NCCL over PCIe. NVLink
+  stayed inactive. The report also records four-GPU inference and a separate manual unload/reload.
+- **Stock comparisons:** closed 595 used the two NVLink pairs, with cross-pair P2P unavailable.
+  Open 595 with an external P2P patch and the same 32 GiB BAR1 resize enabled all-pair PCIe P2P
+  while retaining NVLink on the two pairs.
+- **Scope:** one contributor's host. The standard `driver_bench.py` capture targeted only
+  `0000:86:00.0` (`10de:1e07`); it omitted automated module cycling,
+  BAR1 DMA-BUF mmap and Vulkan. Stock recovery after the manual reload was not reported.
 
 ## 2. How Turing boots on nvdriver
 
@@ -68,9 +94,11 @@ Notes:
   [#1818](https://github.com/nvdriver/nvdriver/pull/1818) stack adds Turing GMCAPI profiles. On that stack,
   `ga10x_gsp=1 ga10x_gsp_rm=620.73.04` with the 620.73.04 Turing firmware and its bundled 580.196.07 booters
   completed first open on a Quadro RTX 6000 (TU102) in a VFIO guest (GSP-RM 620.73.04 up, 24 GiB and
-  256 MiB BAR1 visible, BAR1 identity check pass, clean unbind/rmmod). 620.73.04 userspace (`nvidia-smi -L`,
-  CUDA, telemetry), unload/reload and soak were not yet tested, so treat Turing 620 as unvalidated until the
-  stack lands and those runs are recorded.
+  256 MiB BAR1 visible, BAR1 identity check pass, clean unbind/rmmod). That first-open run did not
+  validate 620.73.04 userspace, reload cycles or soak behavior. Separately, [#2272](https://github.com/nvdriver/nvdriver/issues/2272)
+  reports a December 25 RTX 2080 run with #1818 rebased onto that day's `master` and 620.73.04
+  userspace. CUDA, unified memory and clean unload passed with both 580.178.04 and 620.73.04
+  firmware. Display was not tested in that run, and the result does not apply to unpatched `master`.
 - **Pass-through guests:** `gsp_passthru` / `gsp_primary` are auto-detected by default; VFIO guests need no
   special value.
 
@@ -393,7 +421,8 @@ and NVML fan control (`nvmlDeviceSetFanSpeed_v2`) works.
 
 Native `hwmon` telemetry works without NVML. The sensor directory also provides `temp1_input` in
 millidegrees Celsius, `gpc_clock_mhz` and `mem_clock_mhz` in MHz, and `gpu_util_pct` and `mem_util_pct`
-in percent. The board-power example handles both the newer and legacy filenames.
+in percent. The board-power example handles both the newer and legacy filenames, and reports a missing
+temperature or power reading as `unavailable`.
 [Read board power through hwmon](MODULE_PARAMETERS.md#live-sysclasshwmon-telemetry--runtime-clock-tuning)
 
 ### 6.3 CUDA smoke checks
@@ -501,12 +530,22 @@ reaches P8, look at the GSP-RM boot parameters and the forwarded perf/power cont
 
 ## 8. Known limitations on the current tree
 
+- **PCIe peer access on GTX 1660 Ti + GTX 1660 SUPER:** In the
+  [#1486 retest](https://github.com/nvdriver/nvdriver/issues/1486#issuecomment-7907063317)
+  on `bbc2e7cb`, stock `580.178.04` reported no peer access for this pair.
+  `nvidia_rs` reported access and enabled it in a three-GPU run, but subsequent
+  256 MiB UVM mappings returned RM status `0x40` and copies failed even on
+  paths involving the RTX A2000, which had no peer pair. Copies in that run
+  passed with peer access left disabled. Capability and enable results alone
+  do not establish that a transfer works; the report did not establish the
+  failing BAR1 limit.
 - **Turing `620` GSP-RM is not selectable on current `master`.** Use the default R580 path (`580.178.04`, or
   `580.196.07` with `driver_version=580.196.07`). The old `ga10x_gsp=0 gsp_abi=620` arm fails first open
   with `ETIMEDOUT` on TU102, and `ga10x_gsp_rm` profiles are AD10x-only on `master`. The unmerged upstream
   #1818 GMCAPI stack boots GSP-RM 620.73.04 on TU102 through `ga10x_gsp=1 ga10x_gsp_rm=620.73.04` with
-  580.196.07 booters (Section 2); full 620.73.04 userspace, CUDA, telemetry, reload and soak validation is
-  still pending, so do not treat 620 on Turing as supported.
+  580.196.07 booters. See [Section 2](#2-how-turing-boots-on-nvdriver) for the separate
+  RTX 2080 CUDA and Unified Memory results with 620.73.04 userspace on that stack.
+  Those results do not establish support on unpatched `master` or complete validation of the stack.
 - **Managed allocations above 256 MiB:** on the tree used for the CUDA matrix run, a single
   `cuMemAllocManaged` request of 256 MiB + 4 KiB, 512 MiB, 1 GiB or 4 GiB returned CUDA error 999 with
   `rt UVM mmap ... rc=-12`, while 64/256 MiB succeeded. Current `master` removes that per-request cap and

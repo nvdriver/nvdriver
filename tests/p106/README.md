@@ -123,18 +123,56 @@ report. Short form, one card at a time, all in one root shell:
 
 ## Quick commands
 
+### Offline self-tests (no builds or GPU access)
+
+Run from the checkout root with Python 3.10 or later (`p106_inventory.py` uses
+`zip(..., strict=True)`). The commands below name `python3.10`; substitute a
+newer interpreter if that name is not installed. Keep `p106_inventory.py` beside
+`p106_hw_suite.py`; the suite self-test also uses `bash` and `sleep` for
+subprocess fixtures.
+
 ```sh
-python3 tests/p106/p106_hw_suite.py self-test
-python3 tests/p106/p106_inventory.py --self-test
-python3 tests/p106/p106_cuda_bench.py --self-test
-python3 tests/p106/p106_hw_suite.py plan
-python3 tests/p106/p106_hw_suite.py offline --no-gate     # build workloads only
-python3 tests/p106/p106_hw_suite.py offline               # full offline gate
-python3 tests/p106/p106_hw_suite.py health
-sudo python3 tests/p106/p106_hw_suite.py baseline --runs 3
-sudo python3 tests/p106/p106_hw_suite.py three-card --runs 3 --expect-bdf 0000:01:00.0 --expect-bdf 0000:02:00.0 --expect-bdf 0000:04:00.0
-python3 tests/p106/p106_hw_suite.py verdict --dir target/p106-hw/<RUN> --count 3
+python3.10 tests/p106/p106_hw_suite.py self-test
+python3.10 tests/p106/p106_inventory.py --self-test
+python3.10 tests/p106/p106_cuda_bench.py --self-test
+python3.10 tests/p106/p106_hw_suite.py plan
 ```
+
+### Offline builds (no GPU access)
+
+`offline` runs the validation gate, builds `tools/cuda_parity_suite.c` with
+`cc` and `libdl`, checks the bundled workload, and builds the RMAPI probe with
+Cargo when its manifest is present. `--no-gate` skips only the validation gate.
+`--no-build` requires an existing `target/hardware-hello/cuda-parity-suite`
+and still builds the probe if its manifest is present.
+
+```sh
+python3 tests/p106/p106_hw_suite.py offline --no-gate
+python3 tests/p106/p106_hw_suite.py offline
+```
+
+### Hardware checks and report review
+
+`health` inspects the host without opening GPU nodes. `baseline` and
+`three-card` need live hardware; `verdict` reads existing reports. Use the
+fresh run directory. `baseline` and `three-card` require Python 3.10 or later
+because they reach the `nvidia-smi` inventory parser (`p106_inventory.py --with-smi`).
+Run them with `python3.10`; with `sudo`, use the full path of that interpreter
+if `sudo` cannot find it. `health` and `verdict` do not reach that parser. `--count 3` alone accepts any three distinct verified
+BDFs that meet the other verdict checks. To require the same BDF set as the
+`three-card` run, repeat `--expect-bdf` once per expected address.
+
+```sh
+python3 tests/p106/p106_hw_suite.py health
+sudo python3.10 tests/p106/p106_hw_suite.py baseline --runs 3
+sudo python3.10 tests/p106/p106_hw_suite.py three-card --runs 3 --expect-bdf 0000:01:00.0 --expect-bdf 0000:02:00.0 --expect-bdf 0000:04:00.0
+python3 tests/p106/p106_hw_suite.py verdict --dir target/p106-hw/<UTC stamp>/three-card --count 3 \
+  --expect-bdf 0000:01:00.0 --expect-bdf 0000:02:00.0 --expect-bdf 0000:04:00.0
+```
+
+`verdict` reads only the directory it is given, without recursion. Point it at
+the `three-card` directory of the fresh run (`target/p106-hw/<UTC stamp>/three-card/`),
+where `three-card` writes its `card-*.log` files when `--out-dir` is not given.
 
 Results land under `target/p106-hw/<UTC stamp>/` (`health.json`,
 `inventory.json`, `offline.json`, `baseline-stock/baseline.json`, XML/logs).

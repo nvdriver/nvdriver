@@ -8,6 +8,11 @@ consumer submissions. These counts are logical consumers, not demonstrated
 driver-internal semaphore waiters or independent hardware queues.
 
 ## Build and test
+
+Run the examples on this page from `tools/adds-bench/`, not the repository
+root. The Makefile, test modules, and Python entry points are local to that
+directory.
+
     mkdir -p tmp
     TMPDIR="$PWD/tmp" make -j1
     python -B -m unittest discover -v
@@ -63,11 +68,16 @@ or manually switching drivers. Never use a failed capture for paired analysis.
   excluded from timed batches. Correctness requires every output match the
   producer value; missing or duplicate samples invalidate the summary.
 - Each run saves raw CSV, stderr, hashes, GPU, driver, clocks, kernel and
-  command. Within-run percentiles are descriptive, not independent trials.
+  command. Completion p50/p95/p99 use nearest rank over all waiter
+  samples in a run, in nanoseconds. Each round contributes the same number
+  of waiters. Host batch time and process CPU time are medians of one
+  nanosecond value per round; voluntary context switches are summed once
+  per round. Within-run percentiles are descriptive, not independent trials.
 - Vulkan one-queue timing uses explicit timeline waits and host visibility
   barriers; validation-layer qualification is outstanding.
 
 ## Paired study plan (not yet executed)
+    mkdir -p evidence
     python -B paired_plan.py --seed 1302 --pairs 8 --rounds 100 --output evidence/paired-plan-001.json
 
 The schedule balances stock-first and candidate-first order per case,

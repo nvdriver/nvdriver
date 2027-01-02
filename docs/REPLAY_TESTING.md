@@ -55,8 +55,8 @@ The status match rate counts only aligned steps. If none align, `diff` prints
 there are no comparable payload bytes. Missing and extra steps still count
 as divergences.
 
-Without a baseline, exit status 0 means the normalized comparison found no
-differences; differences return 1. Add
+For a completed comparison without a baseline, exit status 0 means the
+normalized comparison found no differences; differences return 1. Add
 `--baseline captures/baseline/cuda-basic.json` to compare against an existing
 set of accepted differences. In that mode, 0 means no new differences under
 the comparator's matching rules, and resolved differences are counted without
@@ -71,8 +71,10 @@ entry without that field matches only another call without it.
 
 Baseline matching counts occurrences. If a baseline accepts one occurrence
 and the candidate contains two, the additional occurrence is new.
-Input errors can also return nonzero; read the diagnostic before treating a
-failure as a driver regression.
+Exit status 1 alone does not distinguish a difference from an input error:
+an unknown golden workload also returns 1 and prints an error on stderr.
+A missing or rejected `--require-verdict` companion file returns 2.
+Read the diagnostic before treating a nonzero exit as a driver regression.
 
 The golden records the stock driver's transcript. A baseline records accepted
 candidate divergences from that transcript. Before updating a baseline, compare
@@ -841,9 +843,11 @@ Each GSP-RM ABI has its own `NvP64` list: `NVP64_CONTROLS_620` for `gsp_abi=620`
 
 ```sh
 cargo test -p nv-rs-core --lib gsp_pointer_controls
-python3 tools/check_pointer_controls.py <open-gpu-kernel-modules 620 tree> <580 tree>
+python3 tools/check_pointer_controls.py \
+  "/path/to/open-gpu-kernel-modules-620" "/path/to/open-gpu-kernel-modules-580"
 ```
 
+Replace both example paths with the roots of the corresponding source trees.
 The script reads the release from each tree's `version.mk` and checks the matching list. Without
 an argument it checks only a 620 tree, found through `NV_RS_OGKM_620`, `OPEN_GPU_ROOT` or
 `target/ref/ogkm`.

@@ -12,6 +12,10 @@ authenticate the signing public key separately before relying on tag signatures.
 
 After publication, download the assets and verify them:
 
+In the commands below, `<version>` is the full tag without the leading `v`,
+including any `-rcN` suffix. For example, `v0.3.2-rc1` publishes
+`nvdriver-dkms-0.3.2-rc1.tar.gz`, which extracts under `nvdriver-0.3.2-rc1/`.
+
 ```sh
 gh release download v<version> -R nvdriver/nvdriver
 sha256sum -c SHA256SUMS
@@ -23,5 +27,7 @@ python3 tools/post_release_check.py v<version>
 
 Configure Git with the independently authenticated maintainer signing key
 before `git tag -v`. The read-only script downloads assets to a temporary
-directory, checks all SBOMs and checksums, and verifies each artifact's
-attestation; it does not verify the tag signature or install or load a driver.
+directory, checks the published `.cdx.json` files and checksums, and verifies
+each artifact's attestation. It requires at least one SBOM and does not
+compare SBOM filenames or count against Cargo workspace membership. It does
+not verify the tag signature or install or load a driver.

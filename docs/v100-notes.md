@@ -28,6 +28,14 @@ All paired single-GPU and 2-GPU comparisons below ran on the **exact same physic
 
 ---
 
+## Single-card V100-SXM2-32GB fabric-clock retest
+
+The [#1995 follow-up](https://github.com/nvdriver/nvdriver/issues/1995#issuecomment-8088561578)
+reported 46 successful fresh CUDA launches and no Xids in a 41-minute soak on one
+V100-SXM2-32GB (`10de:1db5`). It ran on `master` `1ba64b00` with #2928 included,
+without the #2124 patch or a manual voltage override. The run did not isolate
+the effect of #2928 or retest the multi-GPU DGX configuration.
+
 ## What Has Been Verified on Physical Multi-GPU Servers
 
 ### 1. Bare-Metal 8× Tesla V100-SXM2-32GB (256 GiB VRAM, `master`)
@@ -41,6 +49,12 @@ All paired single-GPU and 2-GPU comparisons below ran on the **exact same physic
   - Bit-identical **H.264 & HEVC NVENC + NVDEC** (`0` diffs via unmodified `libnvidia-encode.so` and `libnvcuvid.so`).
   - Full **S3/S4 suspend/resume**, **RTD3**, mid-kernel **`SIGKILL`** recovery, automatic **Xid 31 MMU fault + GR reset RC recovery**, and clean `insmod`/`rmmod` cycles.
   - **`2,096 / 2,096` (100.0%)** 580.178.04 RM controls wired (`119/119` Unicorn binary oracles, `0` open gaps against stock `620.73.04` capture), **184 / 192 (95.8%)** first-open engine callbacks, plus full `nvidia-smi -q`, live `nvidia-smi -pl` power limits, and `/sys/class/hwmon` sensors.
+
+**Sustained inference caveat ([#1926](https://github.com/nvdriver/nvdriver/issues/1926)):**
+A separate eight-card V100-SXM2-32GB report on nvdriver `v0.4.0` at stock HBM clocks
+recorded Xid 8/31 on one GPU and Xid 8/48 on another. A stock `580.196.11` retest
+on the same host reported no Xids. The report did not establish whether the two
+GPUs' errors were causally related.
 
 ### 2. Bare-Metal 4× Tesla V100-SXM2-16GB Production Workloads (Merged in [#1196](https://github.com/nvdriver/nvdriver/pull/1196) & [#1216](https://github.com/nvdriver/nvdriver/pull/1216))
 - **Dynamic PMU V/F Scaling (`1530 MHz` Boost + Automatic P8 Idle):**
@@ -57,6 +71,15 @@ All paired single-GPU and 2-GPU comparisons below ran on the **exact same physic
   - Active **PGRAPH HWW / SM ECC** interrupt servicing, fail-closed DMA abandonment quarantine on hot-unplug, and headless KMS guard.
 
 ---
+
+### 3. DGX Station: 4× V100-DGXS-32GB field retest (`5f5be83`)
+
+On the [reported DGX Station](https://github.com/nvdriver/nvdriver/issues/1995#issuecomment-7936430558),
+with GPC and HBM boost off, 12 fresh GEMM/copy sessions matched the stock reference
+digests and the simultaneous load passed on all four cards (100 runs per card,
+no Xid or PBDMA errors reported). At full clocks and 850 mV, the retest stopped
+on the first failing GPU: 18 of 20 GEMM digests were wrong without an Xid,
+while its copy checks passed. These results apply to the tested host and build.
 
 ## Built-in Unlocks & Useful V100 Module Parameters
 
@@ -78,6 +101,12 @@ options nvidia_rs pci_target=* runtime_engines=1 v100_hbm_ndiv=82
 
 ## Sibling `GV100` Cards & Remaining Items
 
+**Mixed RTX 3060 Ti / RTX 4060 / V100 PCIe host ([#1838](https://github.com/nvdriver/nvdriver/issues/1838)):**
+`llama-bench` hung with all three GPUs, and the reporter reproduced the hang with the
+V100-PCIE-16GB alone. The V100-only workload later completed with lower fabric clocks
+on that card. The report does not establish that the mixed three-GPU run was fixed
+or that peer transfers caused the hang.
+
 **Diagnosing newer CUDA on Volta ([#129](https://github.com/nvdriver/nvdriver/issues/129)):**
 Record the exact `libcuda.so.1` path and version loaded by the application, the
 CUDA toolkit version, and whether the workload contains code for `sm_70`.
@@ -91,13 +120,54 @@ in #129 was observed on Maxwell, not on Volta.
 
 - **Quadro GV100 32GB (`10de:1dba`):** Verified live across **6× physical Quadro GV100 32GB** alongside 2× Tesla V100-PCIe-16GB (8/8 GPUs simultaneously): VGA class `0x030000`, display-aware VRAM placement, `PDISP` preserve, NVDEC VPR scrub via fuse `0x2167c`, 256 MiB BAR1 partial PDE0, NVLink 2.0, `nvidia-smi`, `hwmon`, CUDA SAXPY + 27.46 GiB full-VRAM sweeps, and clean `rmmod`/reload.
 - **CMP 100-210 (`10de:1df4`):** Unlocked in `CMP_UNLOCK_PRODUCTS`, verified live with HBM2 unlock and `96.8 TFLOPS` FP16 GEMM ([#399](https://github.com/nvdriver/nvdriver/issues/399)); `0x1d84` WPR1 unload remains open ([#558](https://github.com/nvdriver/nvdriver/issues/558)).
+- **Dual V100-SXM2-16GB carrier, direct NV6 ([#486](https://github.com/nvdriver/nvdriver/issues/486)):**
+  On this separate host, all six links trained and `nvidia-smi topo -m` showed `NV6`,
+  but `llama-server -sm layer` hung during model loading. The same workload loaded
+  with NVLink disabled and PCIe P2P forced, and also worked with NV6 on stock
+  `580.178.04` on that host. Link training alone did not establish workload
+  support on this carrier; the cause of the hang remains unverified.
 - **Remaining non-compute items on `GV100`:**
   - Full **Vulkan / OpenGL 3D** and **desktop Wayland/KMS display scanout** on display-equipped `GV100` cards (Quadro GV100 / TITAN V, [#994](https://github.com/nvdriver/nvdriver/issues/994)) remain pending; headless compute, CUDA, NVLink, and NVENC/NVDEC are unaffected.
+  - **Headless EGL/VirGL on Tesla V100-SXM2-16GB (`10de:1db1`):** [#4002](https://github.com/nvdriver/nvdriver/issues/4002) reports `EGL_BAD_ALLOC` when creating an EGL context through the DRM render node on `69b6a65a` with NVIDIA `580.196.07` userspace. The log shows `RM_CONTROL 0x801806` returning `0x56` (`NOT_SUPPORTED`); QEMU VirGL did not start in that setup.
   - **Pre-GSP display RM fail-closed boundary (`display_fuse`):** Admitting Volta display RM objects (`0x0073`, `0xc370`, `0xc371`, `0xc372`, `0xc373`, and NvDisplay channels) requires a confirmed non-fused `NV_FUSE_STATUS_OPT_DISPLAY` snapshot (`display_fuse == Some(fuse)` with `fuse.display_present()`). When no attach snapshot has completed yet (`None`) or a PRI-fault word was read, RM admission fails closed with `NV_ERR_NOT_SUPPORTED` so headless Tesla V100 never admits display objects.
   - **TITAN V (`10de:1d81`)** physical silicon validation remains pending.
 
+**vLLM encoder profiling on a four-card V100-SXM2-32GB host
+([#1624 retest](https://github.com/nvdriver/nvdriver/issues/1624#issuecomment-7831689431)):**
+On bare metal at `71c83fd2`, vLLM completed encoder profiling and served chat
+completions with automatic P0 at both 877 and 1107 MHz HBM. Explicit SM boost
+overrides still produced profiling failures without an Xid. A separate VFIO
+guest on the same build still returned CUDA Runtime error 803 even though the
+CUDA Driver API parity suite passed 38/38.
+
 ---
 
+### Cross-clique PCIe P2P retest ([#2039](https://github.com/nvdriver/nvdriver/issues/2039))
+
+The [routing retest in #2074](https://github.com/nvdriver/nvdriver/pull/2074) reports a passing
+bidirectional `cuda_multigpu_parity` ring. On the topology reported in #2039, the ring covers
+only `3↔4` and `7↔0` of the `SYS` pairs. A complete `SYS` retest also needs these off-ring pairs:
+
+| GPU | Other endpoint (`SYS`, off-ring) |
+|---|---|
+| 0 | 5, 6 |
+| 1 | 4, 6, 7 |
+| 2 | 4, 5, 7 |
+| 3 | 5, 6 |
+
+The table uses the topology indices from #2039, not CUDA ordinals. With the same device
+visibility and ordering as the copy test, match each topology index's PCI BDF from #2039 to
+`gpus[].bdf` in the `cuda_multigpu_parity` JSON; the matching `gpus[].index` is the CUDA ordinal.
+Record the topology index, BDF and CUDA ordinal for both endpoints. For each listed pair,
+check the copied payload against the source in **both directions** and record results per
+direction; a successful access query or peer-enable call alone does not verify the data path.
+
 ## Accepted Fail-Closed Boundaries
+
+The [GV100 runtime fault tracker (#2010)](https://github.com/nvdriver/nvdriver/issues/2010)
+distinguishes decoding a latched non-replayable MMU fault from servicing it
+at runtime. #1654 added the decoder and deferred runtime recovery. The
+[follow-up (#2209)](https://github.com/nvdriver/nvdriver/pull/2209) is still
+open; decoder coverage alone does not establish channel recovery.
 
 - **Dynamic BAR1 NVKMS/GEM lease retention across runtime teardown (PR [#1272](https://github.com/nvdriver/nvdriver/pull/1272)):** On 256 MiB BAR1 `GV100` SKUs (`10de:1dba` Quadro GV100, `10de:1d81` TITAN V), GPU-wide dynamic BAR1 revocation during runtime park/teardown (`kms_revoke_dyn_bar1` / `deactivate_runtime`) immediately disables CPU PTE faults and zaps all userspace VMAs and PRIME fence mappings, while any still-referenced GEM/NVKMS buffer retains its `bar1_cookie` lease until final buffer destruction. Rather than clearing BAR1 page tables or recycling VA space underneath an outstanding owner, `LiveEngine::restore_dynamic_bar1` fails closed (`NV_ERR_IN_USE`), keeping the engine slot, BAR1 VA spans, and underlying VRAM extents pinned in retained recovery (blocking GPU re-activation with `-EBUSY`) until every surviving GEM/NVKMS buffer frees its cookie and the subsequent `retry_retained_recovery` pass completes hardware PTE re-sparsification and BAR1 TLB invalidation. Globally unique monotonic 32-bit allocator generations encoded in cookie bits `[63:32]` prevent stale cookies from hot-removed devices from colliding with successor activations. Derivation evidence: [`reports/gv100-dynamic-bar1-rea/`](../reports/gv100-dynamic-bar1-rea/README.md).

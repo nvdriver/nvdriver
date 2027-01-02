@@ -39,13 +39,29 @@ Readback is outside the timing interval. A mismatch fails the benchmark.
 Compare the one-op times first, then `(50-op − 1-op) / 49` for incremental cost.
 These PyTorch graphs do not measure how many replays llama.cpp uses per token.
 
+### V100 PCIe 32 GB: scope of the reported power comparison
+
+The [single-card A/B/A report (#2261)](https://github.com/nvdriver/nvdriver/issues/2261)
+measured median generation at 77.22, 77.38 and 77.27 tokens/s on stock
+`580.196.07`, nvdriver `b2e8705d`, and stock again. Mean reported GPU power
+during requests was 106.71, 92.33 and 110.48 W, respectively. Each leg
+measured five requests on the same GPU, generating 128 tokens per request.
+The request windows were 8.842, 8.835 and 8.833 s, excluding model load.
+The separate energy estimates integrate `nvidia-smi power.draw` samples
+over those windows and are expressed in Wh per 1,000 output tokens.
+Fan behavior differed, and no wall meter was used.
+The result is a driver-reported GPU power comparison, not a measurement of
+whole-system energy savings.
+
 ### Interpreting GV100 utilization and throughput reports
 
-The [PG503-216 report (#2259)](https://github.com/nvdriver/nvdriver/issues/2259) measured about 80% GPU
+The [PG503-216 report (#2259)](https://github.com/nvdriver/nvdriver/issues/2259) (`10de:1df2`) measured about 80% GPU
 utilization on nvdriver v0.4.0 versus 99.5% on stock. [#2367](https://github.com/nvdriver/nvdriver/pull/2367)
 merged a correction: the GPU activity counter now includes copy-engine work as well as graphics/compute
 work. The corrected counter was not retested on that board in the issue, so it is unknown how much of the
 reported difference it explains. The decode runs also accepted different fractions of draft tokens.
+The same report records Xid 48 and failed prefill requests at 1,530 MHz on nvdriver v0.4.0;
+those attempts did not produce a completed throughput comparison.
 
 An [equal-clock follow-up](https://github.com/nvdriver/nvdriver/issues/2259#issuecomment-8091595880)
 compared stock `580.178.04` with a Dec 26 development build (`master` plus open GV100 changes) on a
@@ -53,6 +69,20 @@ V100 PCIe 16 GB and a Quadro GV100. With llama.cpp, Llama 2 7B Q4_0 and no draft
 prefill and generation rates were within 1.4% on both cards at 1,290 MHz. This does not resolve the
 original decode gap with a roughly 1M-token prompt on the PG503-216. A comparable retest would use the same card, prompt,
 core and memory clocks, and repeated runs with draft decoding disabled on both drivers.
+
+### Managed allocation before first touch
+
+In the [Quadro RTX 6000 VFIO comparison (#2297)](https://github.com/nvdriver/nvdriver/issues/2297),
+allocating 64 MiB with `cudaMallocManaged` without touching it took 22.9 ms
+on `b2e8705d` plus #2295 versus 0.018 ms on stock, with `580.178.04`
+firmware and userspace. This measures allocation before first touch, not
+GPU memory bandwidth or the behavior of later builds.
+
+A [separate GA102 retest](https://github.com/nvdriver/nvdriver/issues/2297#issuecomment-7999132957)
+reported 15.0 ms for the 64 MiB allocation on RTX 3090 hardware with
+`master` `0dbf61fa` after #2257. The allocation was still mapped up front.
+That report gives no matching stock managed-allocation time for this run;
+it does not update the Quadro RTX 6000 comparison above.
 
 ## Bare-Metal Multi-GPU Tesla V100 Scaling & Production Runs (8× SXM2-32GB & 4× SXM2-16GB)
 
@@ -65,6 +95,14 @@ core and memory clocks, and repeated runs with draft decoding disabled on both d
 | **8-GPU Layer-Split `llama.cpp` (`-sm layer`, 256 GiB)** | **`30,169.8 tok/s` `pp512`**, **`492.28 tok/s` `tg128`** across all 8 GPUs |
 | **4× V100-SXM2-16GB Multi-Replica LLM (`12× llama-server`)** | **3 concurrent replicas/GPU** (`15,246 MiB`/GPU, `92–94%` util, `190–243 W`), hidden-BAR2 fault method buffers, 0 faults, clean P8 idle return |
 | **4× V100-SXM2-16GB Audio/AI (`faster_whisper` + Applio RVC)** | **`97–98%` sustained util** at `300 W` live TDP governor (`1200–1425 MHz` stepping), 0 faults |
+
+### Long-prompt stalls on a separate four-GPU V100 host
+
+In [#1794](https://github.com/nvdriver/nvdriver/issues/1794), long prompts
+stalled at layer handoff on a PLX-switched V100 using `v0.3.2` (`2294243b`),
+even with both PLX cards at stock HBM clocks. Stock `580.196.07` completed
+all ten runs on the same host. The later no-Xid-32 result on `1ba64b00`
+used one V100 and a different workload; it did not retest the four-GPU stall.
 
 ## GeForce RTX 4060 (`AD107`, Ada Lovelace) — Head-to-Head vs. Proprietary `580.196.07` & Stage 2 Desktop
 
@@ -100,6 +138,12 @@ Measured on the same physical RTX 4060 (`10de:2882`, `8 GiB` GDDR6, 115 W limit)
 
 See [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md) for the full 43-chip architecture matrix, verified workload digests, and unlocked-restriction disassembly notes.
 
+The [RTX 3090 Ti report (#627)](https://github.com/nvdriver/nvdriver/issues/627)
+records stock `llama-bench` rates of 2,990.98 tok/s (`pp512`) and
+62.27 tok/s (`tg128`) with Qwen2.5-14B Q4_K_M. The nvdriver run hung before
+producing a result. These are stock-only measurements; no throughput
+delta can be calculated for that run.
+
 ## GGUF model loading
 
 `tools/llama_cpp_load.py` checks local GGUF metadata and shard numbering before launching
@@ -130,6 +174,10 @@ phases. Tune `--threads` and `--threads-batch` independently when using CPU expe
 runtime settings, and prompt. Use a directory you own with no other writers.
 Compare processed token counts when measuring a cache hit.
 
+`--tokens` and `--prompt-cache-dir` both require `--prompt-file`. The
+generation limit must be less than `--context`; without `--tokens`, a
+prompt run defaults to at most 64 generated tokens.
+
 ```sh
 python3 tools/llama_cpp_load.py target/models/model.gguf --gpu-mib 30000,30000 \
   --run --prompt-file prompt.txt --tokens 128 --prompt-cache-dir target/prompt-cache
@@ -147,7 +195,9 @@ use the same effective batch. A four-microbatch update needs one synchronizing
 backward pass in the deferred mode. The benchmark reports tokens per second,
 wall time per update, and CUDA peak allocated memory when applicable. DDP uses
 gradient views into reduction buckets. Peak CUDA memory is measured after
-warmup and before report generation.
+warmup and before report generation. In a multi-rank run, the reported peak
+is the maximum across ranks, not their sum. Throughput divides the total
+tokens across ranks by the slowest rank's elapsed time.
 
 ```sh
 torchrun --standalone --nproc-per-node=2 tools/pytorch_training_perf.py --device cpu --accumulate 4
@@ -160,15 +210,46 @@ device-resident batches. `train_update` accepts a sum-reduced loss. When
 training with masked labels across DDP ranks, pass the global valid-label count
 divided by world size as `loss_normalizer` on each rank. [PyTorch DDP guidance](https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html) · [PyTorch AMP examples](https://docs.pytorch.org/docs/stable/notes/amp_examples.html)
 
+## Host-side FIFO and DMA microbenchmarks
+
+[`tools/bench_fifo_bitmap.py`](../tools/bench_fifo_bitmap.py) times a FIFO
+reserve-and-release iteration on the host. For each occupancy and revision,
+`median_ns` is the median of the pooled batch means, in nanoseconds per
+iteration.
+
+[`tools/bench_dma_sync_visit.py`](../tools/bench_dma_sync_visit.py) times a
+DMA ledger visitor iteration on the host, in nanoseconds per iteration.
+For each hit or miss case and revision, `median_ns` is the median of the
+process medians. `paired_speedup` is unitless: it is the exponential of the
+median of the paired log ratios of baseline to candidate process medians.
+Values above 1 favor the candidate. `ci95` is a percentile bootstrap interval
+over those paired log ratios, converted back to the speedup scale. It is
+conditional on the recorded runs.
+
+For both tools, `p99_batch_mean_ns` is the nearest-rank p99 of pooled batch
+means, in nanoseconds per iteration. It does not describe the tail latency of
+individual operations. Neither tool measures GPU execution.
+
 ## CUDA transfer and training diagnostics
 
 `python3 tools/perf_bench.py --queued-transfers` also measures pinned H2D and D2H
 copies queued on a private CUDA stream. Each timed batch waits for completion
-once. The benchmark checks the first and last words of each transfer outside
-the timed region. It releases the 512 MiB device-to-device destination buffer
+once. Outside the timed region, the benchmark checks the entire destination
+buffer after each phase. This checks the final contents, not every copy in a
+batch. It releases the 512 MiB device-to-device destination buffer
 before allocating the 256 MiB pinned host buffer. [CUDA copy synchronization](https://docs.nvidia.com/cuda/cuda-driver-api/api-sync-behavior.html)
 
 The native CUDA DDP harness stores loss samples on-device and reads the full
 history once per GPU. The worker barriers still order forward and backward work
 before the peer reductions. Use the repository's existing hardware gates for
 live diagnostics.
+
+## Host-side hardware index benchmark
+
+[`tools/bench_hardware_index.py`](../tools/bench_hardware_index.py) compares
+product and PCI admission lookups on the host CPU. It does not measure GPU
+performance. For each case and revision, the script divides each timed batch
+by its lookup count and discards the first batch of each run as warm-up.
+`median_ns` and `p99_batch_mean_ns` summarize those per-batch means in
+nanoseconds per lookup. The latter is not a percentile of individual lookup
+latencies.

@@ -258,7 +258,7 @@ blacklist lines there; let `system76-power` manage it. In integrated mode its
 What `./install.sh` does automatically:
 1. Builds `nvidia_rs.ko` (plus `nvidia_rs_drm.ko`, `nvidia_rs_modeset.ko`, `nvidia_rs_peermem.ko`, and the optional UVM/modeset compatibility bridges) and runs the static kernel-hygiene audit (`tools/check_kernel_module.py`).
 2. Signs the modules if Secure Boot is enabled.
-3. Extracts pre-GSP firmware packs (`gv100.fw`, `gp100.fw`, `gp10x.fw`, `gm20x.fw`) from your installed 580.178.04 `nv-kernel.o_binary` (checking both `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`) and copies GSP firmware blobs (`gsp_*.bin`) to `/lib/firmware/nvidia/`.
+3. By default (`EXTRACT_FIRMWARE=1`), looks for a local NVIDIA `nv-kernel.o_binary` to extract missing pre-GSP firmware packs, and stages missing Ada boot firmware when needed. It also installs available packs from `target/firmware/nvidia-rs/` and copies available GSP blobs into `/lib/firmware/nvidia/<version>/`. `EXTRACT_FIRMWARE=0` skips extraction and Ada staging, but still installs firmware already available from those sources.
 4. Installs the kernel modules into `/lib/modules/$(uname -r)/updates/nvdriver`, writes `/etc/modprobe.d/nvdriver.conf` with the module options (blacklisting `nouveau` and stock `nvidia*` with `install nvidia /bin/false` only under `AUTOLOAD=1`), configures udev rules + `nvdriver-devnodes.service` (Docker/Podman CDI-compatible bind mounts), and loads `nvidia_rs`.
    The boot binder is armed when `nvidia_rs` is expected to load at boot: with `AUTOLOAD=1`, or with `CONFIGURE_MODPROBE=0` (module loading managed outside the installer). Trial mode leaves it installed but disabled, and a rerun with `BIND_DEV_NODES=0` disables a unit an earlier run enabled, because nothing would create the control node at boot and the unit would wait 60 s before failing.
    Autoloading at boot is opt-in (`AUTOLOAD=1`). By default the installer loads the modules for the current boot only and writes no blacklist. Before rebooting into stock `nvidia`, check for manual overrides and a stale initramfs (Step 5).
@@ -292,6 +292,14 @@ if you manage loading yourself, check your boot configuration separately.
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
 Concurrent installs serialize their configuration writes through `/run/lock/nvdriver-policy.lock`; if an install was killed mid-way, remove that directory before the next run.
+
+The final `nvdriver installed and verified.` message confirms that the loaded
+`nvidia_rs` has a nonempty `srcversion` matching the freshly built module.
+With `UNLOAD_STOCK=1`, it does not confirm that a GPU is bound to `nvidia_rs`:
+a failed stock unload can produce a warning, and device-node binding can be
+skipped if stock NVIDIA is still loaded. With `UNLOAD_STOCK=0` and an explicit
+single-device `pci_target` given as a full PCI BDF, the installer also checks
+that the selected device is bound to `nvidia_rs` before printing the message.
 
 #### Side-by-side installation (experimental)
 
@@ -478,12 +486,18 @@ sudo python3 tools/rmapi_namespace_launcher.py \
   --bdf 0=0000:01:00.0 -- nvidia-smi
 ```
 
-Check native Linux `hwmon` telemetry (works even without `nvidia-smi`):
+Check native Linux `hwmon` telemetry (works even without `nvidia-smi`).
+If the driver has no temperature reading yet, `temp1_input` can return `ENODATA`.
 
 ```sh
 for h in /sys/class/hwmon/hwmon*; do
-  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] && \
-    echo "$h: temp=$(($(cat "$h/temp1_input")/1000))C gpc=$(cat "$h/gpc_clock_mhz")MHz mem=$(cat "$h/mem_clock_mhz")MHz"
+  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] || continue
+  if temp=$(cat "$h/temp1_input" 2>/dev/null); then
+    temp="$temp m°C"
+  else
+    temp=unavailable
+  fi
+  echo "$h: temp=$temp gpc=$(cat "$h/gpc_clock_mhz")MHz mem=$(cat "$h/mem_clock_mhz")MHz"
 done
 ```
 
@@ -615,6 +629,15 @@ opt-in or stock `nvidia_uvm`. With the opt-in, `uvm_sysfs_compat` is on by defau
 stock `240:0` node left from a previous stock module load makes `cuInit` fail with 999 again even
 with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`. When
 the UVM node has stock's kind of number (next section), `nvidia-modprobe` repairs a stale node itself.
+
+### CUDA MPS server fails to create its context on a V100
+
+On a Tesla V100-SXM2-16GB running nvdriver `v0.4.0` with `580.196.07`
+userspace, [#2570](https://github.com/nvdriver/nvdriver/issues/2570) reports
+that the MPS control daemon started, but the server failed to create its
+context when a CUDA client connected. The client reported error `805`;
+the kernel logged `RM_CONTROL cmd=0x801108 status=0x56`. Starting the control
+daemon alone therefore did not establish that MPS was usable on that setup.
 
 **Stale `/dev/nvidia-modeset` node after a live swap.** After unloading stock `nvidia_modeset`
 without rebooting, devtmpfs can keep stock's old `195:254` `/dev/nvidia-modeset` node even though
@@ -836,7 +859,7 @@ If `./install.sh` stops during the unload step with `Module nvidia_rs is in use`
      ```
    - Stop any CUDA/LLM workloads, Docker/Podman GPU containers, or `nvtop`/`nvidia-smi` monitors.
    - If `nvidia_rs_drm` is driving your active desktop session, switch to a virtual console (`Ctrl+Alt+F3`) and stop your display manager (for example `sudo systemctl stop gdm`, `sddm`, or `lightdm`).
-3. **Rebuild and reload in place** using the same options you originally installed with (for example, keep `AUTOLOAD=1` and any custom `MODPROBE_ARGS` if you use boot-time autoloading):
+3. **Rebuild and reload in place** using the same options you originally installed with. Pass any custom `MODPROBE_ARGS` again for the immediate module load, even in trial mode. The installer also saves those arguments for future loads unless you use `CONFIGURE_MODPROBE=0`, which leaves the existing configuration untouched. Keep `AUTOLOAD=1` if you want to keep boot-time autoloading:
    ```sh
    ./install.sh
    # Or, if you use boot-time autoloading:
@@ -844,7 +867,7 @@ If `./install.sh` stops during the unload step with `Module nvidia_rs is in use`
    ```
    Then restart your display manager or GPU services (`sudo systemctl start gdm` / `sddm` / `lightdm`). If you use `AUTOLOAD=1` and your initramfs embeds GPU modules, rebuild the initramfs for the running kernel before you reboot (for example `sudo update-initramfs -u -k "$(uname -r)"` on Ubuntu/Debian, or the matching command in Step 5 above) so the next boot does not load the older module from the initramfs.
 4. **If you upgraded the Linux kernel at the same time** (or cannot stop the active desktop session):
-   - **Kernel upgrade:** boot into the target kernel first (since `./install.sh` requires `KREL` to match `uname -r`), or stage modules into a staging directory with `make modules_install KERNEL_UNAME=<target-krel> INSTALL_MOD_PATH=<staging-dir>`. When `AUTOLOAD=1` is enabled and your initramfs embeds GPU modules, rebuild the initramfs after installing (see Step 5 above).
+   - **Kernel upgrade:** boot into the target kernel first (since `./install.sh` requires `KREL` to match `uname -r`), or stage modules into a staging directory with `make modules_install KERNEL_UNAME=<target-krel> INSTALL_MOD_PATH=<staging-dir>`. Staging does not update the module index. After deploying the staged modules to the target system, run `sudo depmod -a <target-krel>` on that system before using the modules. When `AUTOLOAD=1` is enabled and your initramfs embeds GPU modules, rebuild the target kernel's initramfs after updating the index (see Step 5 above).
    - **Desktop session cannot be stopped live:** boot into multi-user (non-graphical) target once (for example `sudo systemctl set-default multi-user.target` or add `systemd.unit=multi-user.target` on the kernel command line), run `./install.sh` from the console while no display manager holds `nvidia_rs_drm`, then restore `graphical.target` and reboot.
 
 ---
@@ -861,10 +884,28 @@ sudo rm -f \
   /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf \
   /usr/local/sbin/nvdriver-bind-dev-nodes \
   /usr/local/sbin/nvdriver-cdi-patch
-sudo rm -rf "/lib/modules/$(uname -r)/updates/nvdriver"
-sudo depmod -a
 sudo systemctl daemon-reload
 ```
+
+Remove the modules according to how they were installed:
+
+- **Distribution package:** Remove it with your package manager so its removal hooks run.
+- **Manually registered with DKMS:** Use `dkms status -m nvdriver` to find the registered
+  version. Remove that version for all kernels with `sudo dkms remove -m nvdriver -v VERSION --all`,
+  or add `-k KERNEL_RELEASE` instead of `--all` to remove it for just that kernel.
+  Let DKMS manage its module files.
+- **Installed with `install.sh`, without DKMS:** Remove the dedicated module directory for
+  each kernel release you intend to clean up. Set `KREL` to that exact installed release,
+  even if it is not the running kernel:
+
+  ```sh
+  KREL='KERNEL_RELEASE'
+  sudo rm -rf -- "/lib/modules/$KREL/updates/nvdriver"
+  sudo depmod -a "$KREL"
+  ```
+
+`make modules_install` only stages files under `INSTALL_MOD_PATH`; it does not install
+them into the live module tree. There is no `make uninstall` target.
 
 Use the initramfs command for your distribution in Step 5, then reboot.
 
