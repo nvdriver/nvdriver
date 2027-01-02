@@ -248,7 +248,11 @@ fn ga102_bar1_rejects_bad_block_and_both_pdb_word_mismatches() {
         assert_eq!(ga102().update_bar1_root(&mut io, ROOT, NEW, len), Err(-5));
         // checked before the root is written: only the block and its PDB words are read
         assert_eq!(io.trace.borrow().len(), 1 + fb_reads);
-        assert!(!io.trace.borrow().iter().any(|op| matches!(op, WriteRoot(..))));
+        assert!(!io
+            .trace
+            .borrow()
+            .iter()
+            .any(|op| matches!(op, WriteRoot(..))));
         assert_eq!(io.root.get(), OLD);
         assert!(rebind_and_invalidate_writes(&io).is_empty());
     }
@@ -275,7 +279,11 @@ fn ga102_bar1_replace_refused_by_preflight_needs_no_rollback() {
     );
     assert!(failed);
     assert_eq!(io.root.get(), OLD);
-    assert!(!io.trace.borrow().iter().any(|op| matches!(op, WriteRoot(..))));
+    assert!(!io
+        .trace
+        .borrow()
+        .iter()
+        .any(|op| matches!(op, WriteRoot(..))));
 }
 
 #[test]
@@ -350,7 +358,11 @@ fn ga102_bar1_restore_root_fails_on_rebind_pdb_mismatch() {
         Err(-5)
     );
     assert_eq!(io.root.get(), NEW);
-    assert!(!io.trace.borrow().iter().any(|op| matches!(op, WriteRoot(..))));
+    assert!(!io
+        .trace
+        .borrow()
+        .iter()
+        .any(|op| matches!(op, WriteRoot(..))));
 }
 
 #[test]

@@ -1628,7 +1628,11 @@ const ETIMEDOUT: i32 = -110;
 
 /// Re-fetch the enabled video-memory instance block, which must name this PDB, and wait for a pending bind.
 /// Returns the block's register value for [`bind_bar1`].
-fn check_bar1_block(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> core::result::Result<u32, i32> {
+fn check_bar1_block(
+    io: &impl Bar1RootIo,
+    root: u64,
+    fb_len: u64,
+) -> core::result::Result<u32, i32> {
     let value = io.read_reg(VF_BAR1_BLOCK);
     let block = u64::from(value & 0x0fff_ffff) << 12;
     if value >> 31 != 1 || (value >> 28) & 3 != 0 || block + 0x208 > fb_len {
@@ -5594,7 +5598,11 @@ mod tests {
             },
             || {
                 clock += 1;
-                if clock == 1 { 0 } else { u64::MAX / 2 }
+                if clock == 1 {
+                    0
+                } else {
+                    u64::MAX / 2
+                }
             },
             || {},
         );
