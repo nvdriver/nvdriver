@@ -138,9 +138,9 @@ impl DispChannelClass {
                 Ok(Self::CursorImm)
             }
             0x917b => Ok(Self::OverlayImm),
-            0x927c => Ok(Self::Base),
-            0x947d | 0x957d | 0x977d | 0x987d | 0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d
-            | 0xca7d | 0xcb7d | 0xcc7d => Ok(Self::Core),
+            0x917c | 0x927c => Ok(Self::Base),
+            0x917d | 0x947d | 0x957d | 0x977d | 0x987d | 0xc37d | 0xc57d | 0xc67d | 0xc77d
+            | 0xc97d | 0xca7d | 0xcb7d | 0xcc7d => Ok(Self::Core),
             0x917e => Ok(Self::Overlay),
             0xc37b | 0xc57b | 0xc67b | 0xc97b | 0xca7b | 0xcb7b | 0xcc7b => Ok(Self::WindowImm),
             0xc37e | 0xc57e | 0xc67e | 0xc97e | 0xca7e | 0xcb7e | 0xcc7e => Ok(Self::Window),
@@ -2410,7 +2410,10 @@ impl DisplayEngineState {
             // allocates 0x927c base channels per head even on NvDisplay
             // (`_nv003145kms+0x6e` loops `dev+0x25c` heads), while the NvDisplay
             // numbering rule (`_nv025217rm`) rejects that class.
-            let is_evo_class = matches!(rm_class, 0x917a | 0x917b | 0x917e | 0x927c);
+            let is_evo_class = matches!(
+                rm_class,
+                0x917a | 0x917b | 0x917c | 0x917d | 0x917e | 0x927c
+            );
             if is_nvdisp && !is_evo_class {
                 let hmask = if self.active_head_mask != 0 {
                     self.active_head_mask
@@ -2426,7 +2429,9 @@ impl DisplayEngineState {
                 (n, nvdisp_user_area(cls, n))
             } else {
                 let n = match self.family {
-                    ArchFamily::Maxwell1 => evo_v0201_channel_num(cls, instance)?,
+                    ArchFamily::Kepler | ArchFamily::Maxwell1 => {
+                        evo_v0201_channel_num(cls, instance)?
+                    }
                     _ => evo_v0205_channel_num(cls, instance)?,
                 };
                 (n, evo_user_area(n))
@@ -3890,6 +3895,10 @@ mod tests {
             Ok(DispChannelClass::OverlayImm)
         );
         assert_eq!(
+            DispChannelClass::from_rm_class(0x917c),
+            Ok(DispChannelClass::Base)
+        );
+        assert_eq!(
             DispChannelClass::from_rm_class(0x927c),
             Ok(DispChannelClass::Base)
         );
@@ -3898,8 +3907,8 @@ mod tests {
             Ok(DispChannelClass::Overlay)
         );
         for c in [
-            0x947d, 0x957d, 0x977d, 0x987d, 0xc37d, 0xc57d, 0xc67d, 0xc77d, 0xc97d, 0xca7d, 0xcb7d,
-            0xcc7d,
+            0x917d, 0x947d, 0x957d, 0x977d, 0x987d, 0xc37d, 0xc57d, 0xc67d, 0xc77d, 0xc97d, 0xca7d,
+            0xcb7d, 0xcc7d,
         ] {
             assert_eq!(
                 DispChannelClass::from_rm_class(c),
@@ -3933,6 +3942,24 @@ mod tests {
             DispChannelClass::from_rm_class(0xdead),
             Err(NV_ERR_INVALID_ARGUMENT)
         );
+    }
+
+    #[test]
+    fn kepler_gk104_evo_channels_use_v0201_numbering_and_evo_user_area() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Kepler, 4, 0xff, 0x01, &[]);
+
+        // Core sits at the EVO user area (0x640000), not NvDisplay (0x680000).
+        let core = disp.alloc_object(0x2001, 0x917d, 0, 0).unwrap();
+        assert_eq!(core.channel_num, 0);
+        assert_eq!(core.user_area_offset, 0x64_0000);
+        let base = disp.alloc_object(0x2002, 0x917c, 3, 0).unwrap();
+        assert_eq!(base.channel_num, 4);
+        // v02_01 numbering: OverlayImm instance 1 is 10 (v02_05 would give 14).
+        let ovl_imm = disp.alloc_object(0x2003, 0x917b, 1, 0).unwrap();
+        assert_eq!(ovl_imm.channel_num, 10);
+        let cur_imm = disp.alloc_object(0x2004, 0x917a, 3, 0).unwrap();
+        assert_eq!(cur_imm.channel_num, 16);
     }
 
     #[test]
