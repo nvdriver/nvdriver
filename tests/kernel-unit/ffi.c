@@ -2924,3 +2924,41 @@ void nv_rs_irq_msix_boot_timeout(void *pci, uint8_t progress)
     (void)pci;
     (void)progress;
 }
+
+/* Configurable GM107 boost and suspend-revoked register-access fixture. */
+static bool fixture_gm107_boost_enabled;
+static u32 fixture_gm107_subsystem_id;
+static u32 fixture_gm107_logs;
+static u32 fixture_gm107_access_attempts;
+static u32 fixture_gm107_revoke_countdown;
+void fixture_gm107_boost_config(bool enabled, u32 subsystem_id)
+{
+    fixture_gm107_boost_enabled = enabled;
+    fixture_gm107_subsystem_id = subsystem_id;
+    fixture_gm107_logs = 0;
+    fixture_gm107_access_attempts = 0;
+    fixture_gm107_revoke_countdown = 0;
+}
+void fixture_gm107_reads_until_revoke(u32 reads)
+{ fixture_gm107_revoke_countdown = reads; }
+u32 fixture_gm107_access_count(void) { return fixture_gm107_access_attempts; }
+u32 fixture_gm107_log_count(void) { return fixture_gm107_logs; }
+bool nv_rs_gm107_p0_boost(void) { return fixture_gm107_boost_enabled; }
+u32 nv_rs_pci_subsystem_id(void *pci) { (void)pci; return fixture_gm107_subsystem_id; }
+void nv_rs_gm107_p0_boost_log(void *pci, u32 state, u32 kind, u32 offset, u32 value)
+{ (void)pci; (void)state; (void)kind; (void)offset; (void)value; fixture_gm107_logs++; }
+extern bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+extern bool nv_rs_pci_is_suspend_dma_revoked(void *pci);
+extern int nv_rs_pci_read32(void *pci, u64 offset, u32 *value);
+extern int nv_rs_pci_write32(void *pci, u64 offset, u32 value);
+extern void fixture_suspend_dma_revoke(bool revoked);
+int nv_rs_pci_read32_unless_suspend_revoked(void *pci, u64 offset, u32 *value)
+{
+    fixture_gm107_access_attempts++;
+    if (nv_rs_pci_is_removed(pci)) return -ENODEV;
+    if (nv_rs_pci_is_suspend_dma_revoked(pci)) return -EIO;
+    int rc = nv_rs_pci_read32(pci, offset, value);
+    if (!rc && fixture_gm107_revoke_countdown && --fixture_gm107_revoke_countdown == 0)
+        fixture_suspend_dma_revoke(true);
+    return rc;
+}

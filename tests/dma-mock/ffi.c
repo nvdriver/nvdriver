@@ -128,7 +128,9 @@ bool nv_rs_gpu_module_get(void)
 }
 void nv_rs_gpu_module_put(void){atomic_fetch_sub(&fixture_module_references,1);}
 bool nv_rs_gpu_module_init_committed(void){return true;}
-bool nv_rs_is_runtime_kthread(void){return false;}
+static atomic_bool fixture_runtime_kthread;
+void fixture_runtime_kthread_set(bool runtime){atomic_store(&fixture_runtime_kthread,runtime);}
+bool nv_rs_is_runtime_kthread(void){return atomic_load(&fixture_runtime_kthread);}
 unsigned fixture_module_pins(void){return atomic_load(&fixture_module_references);}
 void fixture_fail_module_gets(unsigned n){atomic_store(&fixture_failed_module_gets,n);}
 void *fixture_pci_create(void){struct nv_rs_pci*p=calloc(1,sizeof(*p));if(!p)return NULL;p->refs=1;p->mask=DMA_BIT_MASK(40);p->dev.dma_mask=&p->mask;p->dev.coherent_dma_mask=p->mask;mock_pci=p;return p;}
@@ -522,8 +524,14 @@ int nv_rs_pci_write32(struct nv_rs_pci *p,u64 offset,u32 value)
   if(fixture_mmio_write_count>=512)return -ENOSPC;
   fixture_mmio_write_count++;
   if(fixture_mmio_halt_on_write_enabled&&offset==fixture_mmio_halt_on_write_offset)value|=fixture_mmio_halt_on_write_mask;
+  if(offset==0x020344)value&=~(1u<<31); /* PWM pending clears when the fixture accepts the write. */
+  if((offset==0x137000||offset==0x137040||offset==0x1370e0)&&(value&1u))value|=1u<<17;
   if(fixture_mmio_fail_after_write_enabled&&offset==fixture_mmio_fail_after_write_offset)fixture_mmio_fail_after_write_armed=true;
-  fixture_mmio_set(offset,value);return 0;
+  fixture_mmio_set(offset,value);
+  if(offset==0x13701c&&(value&(1u<<31))){
+   fixture_mmio_set(0x1328a0,0x01080000u|((fixture_mmio_get(0x137004)>>8)&0xffu));
+  }
+  return 0;
  }
  if(fixture_gp104_enabled)return fixture_gp104_write(offset,value);
  if(fixture_vram_enabled)return fixture_vram_write(offset,value);

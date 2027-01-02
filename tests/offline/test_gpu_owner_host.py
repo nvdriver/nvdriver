@@ -511,6 +511,8 @@ struct pci_dev {
     struct pci_bus *subordinate;
     struct pci_dev *upstream_bridge;
     unsigned int devfn;
+        u16 subsystem_vendor;
+        u16 subsystem_device;
     u8 hdr_type;
     bool is_virtfn;
     bool is_pcie;

@@ -34,6 +34,9 @@ const BASELINE: &[(u32, u32)] = &[
     (0x13715c, 0x81200202),
     (0x13717c, 0x20000003),
     (0x13726c, 0x81200202),
+    // On-die sensor `0x200f8`, 45 °C: bits 30:29 valid, 45 * 32 in bits 16:3 (not part of the
+    // snapshot; below the boost admission limit).
+    (0x0200f8, 0x2000_2d00),
 ];
 
 // Stock 580.178.04 native-state Unicorn replay for PWM/GPC and stock
@@ -1279,3 +1282,7 @@ fn gpc_target_programs_nonzero_sdm_byte() {
     );
     assert_eq!(io.regs[&GPC_SDM], 0x0200_0808);
 }
+
+// The attachment tests use this module's register mock and helpers.
+#[path = "gm107_p0_attach_tests.rs"]
+mod attach;

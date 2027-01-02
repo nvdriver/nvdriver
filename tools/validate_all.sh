@@ -339,6 +339,7 @@ step test_generation_contributor_map python3 -B tests/offline/test_generation_co
 lock=generation secs=17 step generation_integration env CARGO_TARGET_DIR="$PWD/target/validate-generation" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 lock=generation secs=5 step generation_readiness env CARGO_TARGET_DIR="$PWD/target/validate-generation" python3 tools/verify_generation_readiness.py
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
+step test_gm107_boost_precheck_order python3 tests/offline/test_gm107_boost_precheck_order.py
 step board_reference python3 tests/offline/test_board_reference.py
 step hda_audio_probe python3 tests/offline/test_hda_audio_probe.py
 secs=6 step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py

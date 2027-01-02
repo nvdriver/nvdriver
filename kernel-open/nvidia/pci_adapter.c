@@ -2691,13 +2691,16 @@ unlock:
     mutex_unlock(&p->access);
     return error;
 }
+/* `unless_revoked`: refuse with -EIO once suspend/AER has revoked the device. The check is
+ * made under `p->access`, the lock revocation takes, so no access follows a revocation. */
 static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write,
-                            u32 width)
+                            u32 width, bool unless_revoked)
 {
     int error = 0;
     if (!p || !value || (offset & (width - 1))) return -EINVAL;
     if (!nv_rs_pci_lock_mmio(p)) return -ENODEV;
-    if (p->length < width || offset > p->length - width) error = -ERANGE;
+    if (unless_revoked && READ_ONCE(p->suspend_dma_revoked)) error = -EIO;
+    else if (p->length < width || offset > p->length - width) error = -ERANGE;
     else if (width == 1 && write) writeb((u8)*value, p->bar0 + offset);
     else if (width == 1) *value = readb(p->bar0 + offset);
     else if (write) writel(*value, p->bar0 + offset);
@@ -3201,20 +3204,24 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *p, u64 rel_off, const 
 }
 int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 {
-    return nv_rs_pci_access(p, offset, value, false, 4);
+    return nv_rs_pci_access(p, offset, value, false, 4, false);
 }
 int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
-    return nv_rs_pci_access(p, offset, &value, true, 4);
+    return nv_rs_pci_access(p, offset, &value, true, 4, false);
+}
+int nv_rs_pci_read32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 *value)
+{
+    return nv_rs_pci_access(p, offset, value, false, 4, true);
 }
 /* Byte access, for the legacy VGA registers behind BAR0. */
 int nv_rs_pci_read8(struct nv_rs_pci *p, u64 offset, u32 *value)
 {
-    return nv_rs_pci_access(p, offset, value, false, 1);
+    return nv_rs_pci_access(p, offset, value, false, 1, false);
 }
 int nv_rs_pci_write8(struct nv_rs_pci *p, u64 offset, u32 value)
 {
-    return nv_rs_pci_access(p, offset, &value, true, 1);
+    return nv_rs_pci_access(p, offset, &value, true, 1, false);
 }
 int nv_rs_pci_check_bar0_write32(struct nv_rs_pci *p, u64 offset)
 {

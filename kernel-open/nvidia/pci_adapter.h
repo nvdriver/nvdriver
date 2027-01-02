@@ -157,6 +157,8 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, cons
                                         u64 flags, u32 count);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+/* BAR0 32-bit read serialized under p->access against suspend DMA revocation. */
+int nv_rs_pci_read32_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 *value);
 /* Byte access, for the legacy VGA registers behind BAR0. */
 int nv_rs_pci_read8(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write8(struct nv_rs_pci *pci, u64 offset, u32 value);

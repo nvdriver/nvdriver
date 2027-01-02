@@ -545,7 +545,7 @@ struct mutex { bool locked; };
 struct device { int dummy; };
 struct pci_dev { struct device dev; };
 struct nv_rs_pci {
-    struct pci_dev *pdev; struct mutex access; bool removed, aer_mmio_blocked;
+    struct pci_dev *pdev; struct mutex access; bool removed, aer_mmio_blocked, suspend_dma_revoked;
     u32 *bar0; u64 length;
 };
 struct completion { bool done; };
