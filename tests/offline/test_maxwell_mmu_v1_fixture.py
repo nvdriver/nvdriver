@@ -44,7 +44,10 @@ def _u64(s):
 
 
 def test_pte_cases_match_documented_bit_layout():
-    fx = load()
+    cases = load()["pte_cases"]
+    assert {c["aperture"] for c in cases} == {"Video", "SystemCoherent", "Peer"}
+    assert {c["prot"] for c in cases} == {"ReadOnly", "ReadWrite", "ReadWriteAtomic"}
+    assert {c["cached"] for c in cases} == {True, False}
     # Constants from src/nvidia/src/uvm/mmu_v1.rs (Maxwell MMU v1).
     VALID = 1 << 0
     READ_ONLY = 1 << 2
@@ -55,7 +58,7 @@ def test_pte_cases_match_documented_bit_layout():
     WRITE_DISABLE = 1 << 63
     KIND_PITCH = 0x00
 
-    for c in fx["pte_cases"]:
+    for c in cases:
         got = _u64(c["expected"])
         assert got & VALID
         # kind field bits 36..43
