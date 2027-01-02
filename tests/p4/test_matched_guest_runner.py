@@ -9,6 +9,11 @@ CLEAN_CUDA_LOG = MODE_RUST + "P4_CUDA_PASS\r\nP4_TEARDOWN_EXIT=0\r\nP4_GUEST_EXI
 
 
 class MatchedGuestRunnerTest(unittest.TestCase):
+    def _tmp_dir(self) -> Path:
+        # not enterContext: it needs Python 3.11, and the offline tests support 3.10
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        return Path(tmp.name)
+
     def _run_bash(self, script: str, hold_dir: Path | None, *args: str, pass_fds: tuple[int, ...] = (), extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ) | (extra_env or {})
         set_hold = f'hold_dir="{hold_dir}"\n' if hold_dir is not None else ""
@@ -16,7 +21,7 @@ class MatchedGuestRunnerTest(unittest.TestCase):
                               capture_output=True, text=True, env=env, pass_fds=pass_fds, check=False)
 
     def _run_verify_case(self, log_text: str, *, mode: str = "cuda-rust", qemu_rc: int | str = 0, tee_rc: int | str = 0, bdf: str = TEST_BDF, prelude: str = "") -> tuple[subprocess.CompletedProcess[str], Path, Path]:
-        tmp = Path(self.enterContext(tempfile.TemporaryDirectory())); hold_dir, log_path = tmp / "hold", tmp / "guest.log"
+        tmp = self._tmp_dir(); hold_dir, log_path = tmp / "hold", tmp / "guest.log"
         log_path.write_text(log_text, encoding="utf-8")
         body = f'read_host_tainted() {{ printf "0\\n"; }}\n{prelude}\nif [ -n "$5" ]; then acquire_gpu_hold "$5" "$1" "$2"; fi\nverify_matched_guest_run "$1" "$2" "$3" "$4" "$5"\n'
         return self._run_bash(body, hold_dir, mode, str(log_path), str(qemu_rc), str(tee_rc), bdf), hold_dir / f"{bdf}.hold", log_path
@@ -65,14 +70,14 @@ class MatchedGuestRunnerTest(unittest.TestCase):
             self.assertNotEqual(p_m.returncode, 0); self.assertIn(f"reason={exp}\n", h_m.read_text(encoding="utf-8"))
         p_oops, h_oops, _ = self._run_verify_case(CLEAN_CUDA_LOG, prelude='read_host_tainted() { printf "128\\n"; }')
         self.assertNotEqual(p_oops.returncode, 0); self.assertIn("reason=host_unhealthy\n", h_oops.read_text(encoding="utf-8"))
-        tmp_t = Path(self.enterContext(tempfile.TemporaryDirectory())); fake_t = tmp_t / "fake_taint"; fake_t.write_text("128\n", encoding="utf-8")
+        tmp_t = self._tmp_dir(); fake_t = tmp_t / "fake_taint"; fake_t.write_text("128\n", encoding="utf-8")
         p_ign = self._run_bash('cat() { printf "%s" "$1"; }; read_host_tainted', None, extra_env={"P4_HOST_TAINT_PATH": str(fake_t)})
         self.assertEqual((p_ign.returncode, p_ign.stdout), (0, "/proc/sys/kernel/tainted"))
         for label, stub in (("trunc", 'timeout() { printf "0\\n" > "$9"; return 0; }'), ("multi", 'timeout() { printf "0 0\\n17 2\\n" > "$9"; return 0; }'), ("big", 'timeout() { printf "0 %s\\n" "' + "9" * 40 + '" > "$9"; return 0; }'), ("wrap9", 'timeout() { printf "0 0\\n" > "$9"; return 9; }')):
-            tmp_w = Path(self.enterContext(tempfile.TemporaryDirectory())); lg = tmp_w / "guest.log"; lg.write_text(CLEAN_CUDA_LOG, encoding="utf-8")
+            tmp_w = self._tmp_dir(); lg = tmp_w / "guest.log"; lg.write_text(CLEAN_CUDA_LOG, encoding="utf-8")
             pw = self._run_bash(f'read_host_tainted() {{ printf "0\\n"; }}\nps() {{ printf "S init\\n"; }}\n{stub}\nacquire_gpu_hold "$1" cuda-rust "$2"\nrun_bounded_pipeline 1 "$2" true\nverify_matched_guest_run cuda-rust "$2" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$1"\n', tmp_w / "hold", TEST_BDF, str(lg))
             self.assertNotEqual(pw.returncode, 0, label); self.assertIn("reason=qemu_nonzero_exit\n", (tmp_w / "hold" / f"{TEST_BDF}.hold").read_text(encoding="utf-8"), label)
-        tmp_m = Path(self.enterContext(tempfile.TemporaryDirectory())); f_a, f_b, f_e, f_cr, m_a = tmp_m / "a.img", tmp_m / "b.img", tmp_m / r"x\n.img", tmp_m / "cr\r.img", tmp_m / "inputs.sha256"
+        tmp_m = self._tmp_dir(); f_a, f_b, f_e, f_cr, m_a = tmp_m / "a.img", tmp_m / "b.img", tmp_m / r"x\n.img", tmp_m / "cr\r.img", tmp_m / "inputs.sha256"
         f_a.write_text("a"); f_b.write_text("b"); f_e.write_text("e"); f_cr.write_text("c"); m_a.write_bytes(f"{'0'*64}  {f_a}\n\\{'a'*64}  {str(tmp_m)}/x\\\\n.img\n{'b'*64}  {tmp_m}/cr\r.img\n{'c'*64}  target/p4-validation/guest-share/firmware/gp10x.fw\n".encode("utf-8"))
         self.assertEqual(self._run_bash('verify_launch_inputs "$1" "$2" "$3" "$4" "$5"', None, str(tmp_m), str(m_a), str(f_a), str(f_e), str(f_cr)).returncode, 0)
         self.assertEqual((self._run_bash('repo="$1"; manifest_digest "$2" "$3"', None, str(tmp_m), str(m_a), str(tmp_m / "target/p4-validation/guest-share/firmware/gp10x.fw")).stdout, self._run_bash('repo="$1"; manifest_digest "$2" "$3"', None, str(tmp_m), str(m_a), str(f_cr)).stdout), ("c" * 64, "b" * 64))
@@ -88,11 +93,11 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         for label, body, ok in (("clean", 'ps() { printf "S init\\n"; }; check_host_nvidia_threads', True), ("irq_nvidia", 'ps() { printf "D irq/89-nvidia\\n"; }; check_host_nvidia_threads', False), ("grep_err", 'ps() { printf "D nvidia_worker\\n"; }; grep() { return 2; }; check_host_nvidia_threads', False)): self.assertEqual(self._run_bash(body, None).returncode == 0, ok, label)
         for bad_t in ("0", "0.0", "-5", "inf", "nan", "abc", "", "86401", "9" * 400): self.assertNotEqual(self._run_bash('validate_timeout_s "$1"', None, bad_t).returncode, 0, bad_t)
         self.assertEqual(self._run_bash('validate_timeout_s "$1"', None, "0.1").returncode, 0)
-        tmp_ka = Path(self.enterContext(tempfile.TemporaryDirectory())); p_ka = self._run_bash('P4_QEMU_KILL_AFTER_S=abc run_matched_guest_main cuda-rust "$1"', tmp_ka / "hold", TEST_BDF)
+        tmp_ka = self._tmp_dir(); p_ka = self._run_bash('P4_QEMU_KILL_AFTER_S=abc run_matched_guest_main cuda-rust "$1"', tmp_ka / "hold", TEST_BDF)
         self.assertNotEqual(p_ka.returncode, 0); self.assertIn("Invalid P4_QEMU_KILL_AFTER_S", p_ka.stderr); self.assertFalse((tmp_ka / "hold" / f"{TEST_BDF}.hold").exists())
         for label, body, expect_rc in (("term", "#!/bin/bash\nsleep 5\n", 124), ("ignore_term", "#!/bin/bash\ntrap '' TERM\nprintf x >&$FD\nexec sleep 5\n", 137)):
             with self.subTest(label):
-                tmp = Path(self.enterContext(tempfile.TemporaryDirectory())); slow_tee, log_path = tmp / "slow_tee.sh", tmp / "guest.log"
+                tmp = self._tmp_dir(); slow_tee, log_path = tmp / "slow_tee.sh", tmp / "guest.log"
                 r_fd, w_fd = os.pipe(); self.addCleanup(os.close, r_fd)
                 slow_tee.write_text(body.replace("$FD", str(w_fd)), encoding="utf-8"); slow_tee.chmod(0o755); t0 = time.monotonic()
                 try:
@@ -104,7 +109,7 @@ class MatchedGuestRunnerTest(unittest.TestCase):
                     self.assertEqual((select.select([r_fd], [], [], 0.5)[0], os.read(r_fd, 1)), ([r_fd], b"x"))
                     self.assertEqual((select.select([r_fd], [], [], 0.5)[0], os.read(r_fd, 1)), ([r_fd], b""))
     def _make_guest_fixture(self, qbin_body: str, extra_env: dict[str, str] | None = None) -> tuple[Path, Path, dict[str, str]]:
-        tmp = Path(self.enterContext(tempfile.TemporaryDirectory())); leg, acc = tmp / "leg", tmp / "acc"; gst = acc / "guest"
+        tmp = self._tmp_dir(); leg, acc = tmp / "leg", tmp / "acc"; gst = acc / "guest"
         files = [leg / "guest-share/firmware/gp10x.fw", leg / "qemu-root/usr/share/seabios/bios-256k.bin", leg / "guest-sys/boot/vmlinuz-5.15.0-204-generic", gst / "initramfs.cpio.gz", acc / "guest/modules/nvidia_rs_dma_retention.ko", acc / "guest/modules/nvidia_rs.ko"]
         for p in files: p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(p.name.encode())
         qbin = leg / "qemu-root/usr/bin/qemu-system-x86_64"; qbin.parent.mkdir(parents=True, exist_ok=True); qbin.write_text(qbin_body, encoding="utf-8"); qbin.chmod(0o755)
@@ -133,7 +138,7 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         functions = "".join(source[source.index(f"{name}() {{\n"):].split("\n}\n", 1)[0] + "\n}\n" for name in ("verify_rust_input", "load_rust"))
         for wrong in (None, "nvidia_rs_dma_retention.ko"):
             with self.subTest(wrong=wrong):
-                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                root = self._tmp_dir()
                 files = {name: root / place / name for place, names in (("accept/guest/modules", ("nvidia_rs.ko", "nvidia_rs_dma_retention.ko")), ("lab/firmware", ("gp10x.fw",))) for name in names}
                 for path in files.values(): path.parent.mkdir(parents=True, exist_ok=True); path.write_text(path.name)
                 (root / "tmp").mkdir(); params = root / "sys/module/nvidia_rs/parameters"; params.mkdir(parents=True)
