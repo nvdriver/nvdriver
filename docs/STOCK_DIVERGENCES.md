@@ -3253,7 +3253,8 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `nice` value is.
 - **nvdriver**: maps the process's `nice` value to TSG timeslice and interleave (`docs/GPU_NICE.md`). `execute` samples
   the caller on `RM_ALLOC` (`0x2b`) and on the `RM_CONTROL` commands `0xa06c0101`, `0xa06c0103`, `0xa06f0103`,
-  `0xa06c0107` and `0xa06f0109` only. A 250 ms worker finds other changes: it compares the tracked PIDs with a
+  `0xa06c0107` and `0xa06f0109`. Without `NV_RS_GPL_PID_NS`, every `RM_CONTROL` samples the caller because the worker
+  can only look up its own PID (SD-5243). With PID lookup enabled, the 250 ms worker compares tracked PIDs with a
   generation-checked snapshot outside `nv_rs_rmapi_lock`, and takes the lock only when a sample, the generation or the
   policy changed, or work is pending.
 - **Why**: `renice` takes effect without application changes, and an idle tick does not contend for the RM lock.

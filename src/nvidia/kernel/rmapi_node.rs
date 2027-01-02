@@ -219,6 +219,10 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_current_nice() -> i32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gpu_nice_current_only() -> bool;
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn nv_rs_test_gpu_nice_current_only(enabled: bool);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_current_uid() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_current_comm(out: *mut u8, len: usize);
@@ -23417,15 +23421,17 @@ pub(crate) unsafe fn finish_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove) {
 #[cfg(not(nv_rs_edu_guest))]
 fn refresh_gpu_nice_control(escape: u32, top: &[u8]) -> bool {
     let refresh = escape == nv_rs_core::rmapi::escape::RM_CONTROL
-        && top.len() >= 12
-        && matches!(
-            nv_rs_core::le::idx::u32(top, 8),
-            0xa06c_0101
-                | nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE
-                | 0xa06f_0103
-                | 0xa06c_0107
-                | 0xa06f_0109
-        );
+        // SAFETY: This build capability query takes no arguments and reads no task state.
+        && (unsafe { nv_rs_gpu_nice_current_only() }
+            || (top.len() >= 12
+                && matches!(
+                    nv_rs_core::le::idx::u32(top, 8),
+                    0xa06c_0101
+                        | nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE
+                        | 0xa06f_0103
+                        | 0xa06c_0107
+                        | 0xa06f_0109
+                )));
     if refresh {
         // The caller's nice can revert to the cached value before the next tick.
         invalidate_gpu_nice_snapshot();
@@ -23433,8 +23439,8 @@ fn refresh_gpu_nice_control(escape: u32, top: &[u8]) -> bool {
     refresh
 }
 
-/// Samples the caller's Linux nice on `RM_ALLOC` and on the scheduling controls of
-/// [`refresh_gpu_nice_control`]; the 250 ms poller finds other changes (stock divergence SD-3392).
+/// Samples the caller on `RM_ALLOC` and scheduling controls, or every `RM_CONTROL`
+/// when the poller can only sample its own task (stock divergence SD-3392).
 #[cfg(not(nv_rs_edu_guest))]
 fn refresh_caller_gpu_nice(
     table: &mut nv_rs_core::gpu_nice::GpuNiceTable,
@@ -29427,6 +29433,19 @@ fn on_gsp_gpu_teardown_invalidates_gpu_nice_snapshot() {
         invalidate_interleave_snapshot(tbl, 0xc1d0_0001, 0x100, None);
         assert!(tbl.has_pending_work());
         assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 5);
+        // With current-only lookup, an ordinary control must pick up renice inline.
+        let ordinary = [0u8; 32];
+        nv_rs_test_set_current_task(true, 4242, 9001, 1000, 5, false);
+        assert!(!refresh_caller_gpu_nice(tbl, control, &ordinary));
+        nv_rs_test_gpu_nice_current_only(true);
+        let changed = refresh_caller_gpu_nice(tbl, control, &ordinary);
+        nv_rs_test_gpu_nice_current_only(false);
+        nv_rs_test_set_current_task(false, 0, 0, 0, 0, false);
+        assert!(changed);
+        assert_eq!(tbl.query_pid_access(4242, 9001).unwrap().2, 5);
+        assert_ne!(tbl.pop_next_sync().unwrap().policy.timeslice_us, pol.timeslice_us);
+        assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 6);
+
         // Simulate a renice immediately before a successful direct timeslice write.
         tbl.confirm_tsg_applied(0xc1d0_0001, 0x100, pol);
         nv_rs_core::le::idx::put_u32(
@@ -29445,7 +29464,7 @@ fn on_gsp_gpu_teardown_invalidates_gpu_nice_snapshot() {
         on_gsp_direct_timeslice_write(0xc1d0_0001, 0x100, pol.timeslice_us);
         let restored = (*node.node).gpu_nice.pop_next_sync().unwrap();
         assert_eq!(restored.policy.timeslice_us, target.timeslice_us);
-        assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 6);
+        assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 7);
         nv_rs_test_gpu_nice_snapshot_invalidations_reset();
 
         on_gsp_gpu_teardown(gpu_id, true);

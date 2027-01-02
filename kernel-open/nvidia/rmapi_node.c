@@ -12543,6 +12543,17 @@ bool nv_rs_current_has_desktop_cap(void)
 #endif
 }
 
+bool nv_rs_gpu_nice_current_only(void);
+bool nv_rs_gpu_nice_current_only(void)
+{
+    /* Without remote PID lookup the worker cannot sample the caller (SD-5243). */
+#ifdef NV_RS_GPL_PID_NS
+    return false;
+#else
+    return true;
+#endif
+}
+
 int nv_rs_current_nice(void);
 int nv_rs_current_nice(void)
 {
