@@ -4617,8 +4617,12 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 
 /// Whether `gpu`'s engine keeps its "video memory" in system memory (the `GV11B` zero-FB
 /// carveout), so context and global buffers are mapped with a system aperture.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gpu_local_memory_is_sysmem(gpu: u32) -> bool {
+    // SAFETY: the caller holds the node lock, excluding mutable access to LIVE_ENGINES.
     unsafe {
         nv_rs_core::rmapi::channel::Engine::local_memory_is_sysmem(
             &*ptr::addr_of!(LIVE_ENGINES),
@@ -4628,8 +4632,12 @@ pub(crate) unsafe fn gpu_local_memory_is_sysmem(gpu: u32) -> bool {
 }
 
 /// `Engine::sysmem_cache_coherent` of `gpu`'s engine.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gpu_sysmem_cache_coherent(gpu: u32) -> bool {
+    // SAFETY: the caller holds the node lock, excluding mutable access to LIVE_ENGINES.
     unsafe {
         nv_rs_core::rmapi::channel::Engine::sysmem_cache_coherent(
             &*ptr::addr_of!(LIVE_ENGINES),
@@ -4639,8 +4647,12 @@ pub(crate) unsafe fn gpu_sysmem_cache_coherent(gpu: u32) -> bool {
 }
 
 /// [`gpu_local_memory_is_sysmem`] for the GPU of a channel.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn channel_local_memory_is_sysmem(client: u32, handle: u32) -> bool {
+    // SAFETY: the caller holds the node lock, as required for both lookups.
     unsafe { channel_gpu_id(client, handle).is_ok_and(|gpu| gpu_local_memory_is_sysmem(gpu)) }
 }
 

@@ -1273,6 +1273,7 @@ static void test_platform_hwmon_live_poll(void)
 }
 
 int main(void) {
+    assert(tegra_gv11b_runtime_mb == 32U);
     static u32 bar0[0x2000 / 4];
     struct platform_device pdev;
     struct clk c_gpu = { .rate_hz = 675000000UL }, c_pwr = {0}, c_fuse = {0};

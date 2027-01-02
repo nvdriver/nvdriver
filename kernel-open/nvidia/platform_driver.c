@@ -1235,11 +1235,11 @@ MODULE_PARM_DESC(tegra_gv11b_gpcclk_khz,
                  "1000000; above 1377000 the rate is reached in 51 MHz steps; the clock framework "
                  "rounds to a supported rate; default: 0)");
 
-static unsigned int tegra_gv11b_runtime_mb = 0;
+static unsigned int tegra_gv11b_runtime_mb = 32;
 module_param(tegra_gv11b_runtime_mb, uint, 0400);
 MODULE_PARM_DESC(tegra_gv11b_runtime_mb,
                  "Tegra194 GV11B: after bring-up level 5, start the channel/GR runtime on a coherent "
-                 "carveout of this many MiB (0 = off; default: 0)");
+                 "carveout of this many MiB (0 = off; default: 32)");
 
 /* Bookkeeping for DMA buffers kept pinned until a GPU stop/reset is confirmed. */
 struct nv_rs_retained_inst {
