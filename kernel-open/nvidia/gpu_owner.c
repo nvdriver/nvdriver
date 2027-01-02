@@ -102,6 +102,7 @@ struct nv_rs_gpu_owner {
     u64 runtime_hshub_pending_seq;
     u64 runtime_hshub_claimed_seq;
     u64 runtime_hshub_done_seq;
+    u64 runtime_hshub_pending_snap; /* runtime_hshub_done_seq the pending words were built from */
     u32 runtime_hshub_pending_cfg[4];
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
@@ -2049,6 +2050,14 @@ static void nv_rs_runtime_publish_ready_cb(void *ctx)
     complete(&owner->runtime_ready);
 }
 
+/* The HSHUB words carry the routes of every peer. Words built before the last completed update
+ * would put back another peer's older route, so the requester rebuilds them (-EAGAIN). Called
+ * under runtime_gr_reset_spin. */
+static bool nv_rs_runtime_hshub_pending_stale(const struct nv_rs_gpu_owner *owner)
+{
+    return owner->runtime_hshub_pending_snap != owner->runtime_hshub_done_seq;
+}
+
 static bool nv_rs_runtime_hshub_claim(struct nv_rs_gpu_owner *owner)
 {
     bool claimed = false;
@@ -2056,12 +2065,19 @@ static bool nv_rs_runtime_hshub_claim(struct nv_rs_gpu_owner *owner)
     spin_lock(&owner->runtime_gr_reset_spin);
     if (!READ_ONCE(owner->runtime_stop_req) && !owner->runtime_hshub_claimed_seq &&
         owner->runtime_hshub_pending_seq > owner->runtime_hshub_done_seq) {
-        owner->runtime_hshub_claimed_seq = owner->runtime_hshub_pending_seq;
-        owner->runtime_hshub_cfg[0] = owner->runtime_hshub_pending_cfg[0];
-        owner->runtime_hshub_cfg[1] = owner->runtime_hshub_pending_cfg[1];
-        owner->runtime_hshub_cfg[2] = owner->runtime_hshub_pending_cfg[2];
-        owner->runtime_hshub_cfg[3] = owner->runtime_hshub_pending_cfg[3];
-        claimed = true;
+        if (nv_rs_runtime_hshub_pending_stale(owner)) {
+            /* Queued behind an update that has completed since: refuse it, do not apply it. */
+            WRITE_ONCE(owner->runtime_hshub_done_seq, owner->runtime_hshub_pending_seq);
+            owner->runtime_hshub_rc = -EAGAIN;
+            complete(&owner->runtime_hshub_done);
+        } else {
+            owner->runtime_hshub_claimed_seq = owner->runtime_hshub_pending_seq;
+            owner->runtime_hshub_cfg[0] = owner->runtime_hshub_pending_cfg[0];
+            owner->runtime_hshub_cfg[1] = owner->runtime_hshub_pending_cfg[1];
+            owner->runtime_hshub_cfg[2] = owner->runtime_hshub_pending_cfg[2];
+            owner->runtime_hshub_cfg[3] = owner->runtime_hshub_pending_cfg[3];
+            claimed = true;
+        }
     }
     spin_unlock(&owner->runtime_gr_reset_spin);
     return claimed;
@@ -2074,18 +2090,23 @@ static bool nv_rs_runtime_hshub_claim(struct nv_rs_gpu_owner *owner)
 static void nv_rs_runtime_refuse_requests(struct nv_rs_gpu_owner *owner)
 {
     bool gr_reset, hshub;
+    int hshub_rc = -ENODEV;
 
     spin_lock(&owner->runtime_gr_reset_spin);
     gr_reset = atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1;
     hshub = !owner->runtime_hshub_claimed_seq &&
             owner->runtime_hshub_pending_seq > owner->runtime_hshub_done_seq;
-    if (hshub)
+    if (hshub) {
         owner->runtime_hshub_claimed_seq = owner->runtime_hshub_pending_seq;
+        /* -ENODEV permits a direct write, which must not use stale words. */
+        if (nv_rs_runtime_hshub_pending_stale(owner))
+            hshub_rc = -EAGAIN;
+    }
     spin_unlock(&owner->runtime_gr_reset_spin);
     if (gr_reset)
         nv_rs_runtime_gr_reset_complete(owner->pci, -ENODEV);
     if (hshub)
-        nv_rs_runtime_hshub_complete(owner->pci, -ENODEV);
+        nv_rs_runtime_hshub_complete(owner->pci, hshub_rc);
 }
 
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
@@ -2235,6 +2256,21 @@ void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4)
     spin_unlock(&owner->runtime_gr_reset_spin);
 }
 
+/* The snapshot generation of the HSHUB routing words: it advances whenever an update completes
+ * (or is refused), so words built from registers read before that are rejected with -EAGAIN. */
+u64 nv_rs_runtime_hshub_seq(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    u64 seq;
+
+    if (!owner)
+        return 0;
+    spin_lock(&owner->runtime_gr_reset_spin);
+    seq = owner->runtime_hshub_done_seq;
+    spin_unlock(&owner->runtime_gr_reset_spin);
+    return seq;
+}
+
 void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -2253,20 +2289,30 @@ void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc)
     spin_unlock(&owner->runtime_gr_reset_spin);
 }
 
-int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6)
+/* snap_seq is nv_rs_runtime_hshub_seq() read before the registers the words were built from.
+ * -ENODEV lets the caller write the registers directly, so it is only returned for fresh words
+ * and while the worker is not applying an update (-EAGAIN and -EINPROGRESS come first). */
+int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6,
+                                       u64 snap_seq)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     u64 prev_done, seq;
     unsigned long left;
     int rc;
-    if (!owner || !READ_ONCE(owner->runtime_parked) || READ_ONCE(owner->runtime_stop_req))
+    if (!owner)
         return -ENODEV;
     mutex_lock(&owner->runtime_hshub_lock);
     spin_lock(&owner->runtime_gr_reset_spin);
-    if (!READ_ONCE(owner->runtime_parked) || READ_ONCE(owner->runtime_stop_req)) {
+    if (snap_seq != owner->runtime_hshub_done_seq)
+        rc = -EAGAIN;
+    else if (!READ_ONCE(owner->runtime_parked) || READ_ONCE(owner->runtime_stop_req))
+        rc = owner->runtime_hshub_claimed_seq ? -EINPROGRESS : -ENODEV;
+    else
+        rc = 0;
+    if (rc) {
         spin_unlock(&owner->runtime_gr_reset_spin);
         mutex_unlock(&owner->runtime_hshub_lock);
-        return -ENODEV;
+        return rc;
     }
     prev_done = owner->runtime_hshub_done_seq;
     seq = owner->runtime_hshub_pending_seq + 1;
@@ -2275,6 +2321,7 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     owner->runtime_hshub_pending_cfg[1] = cfg1;
     owner->runtime_hshub_pending_cfg[2] = cfg2;
     owner->runtime_hshub_pending_cfg[3] = cfg6;
+    owner->runtime_hshub_pending_snap = snap_seq;
     owner->runtime_hshub_rc = -EIO;
     WRITE_ONCE(owner->runtime_hshub_pending_seq, seq);
     spin_unlock(&owner->runtime_gr_reset_spin);

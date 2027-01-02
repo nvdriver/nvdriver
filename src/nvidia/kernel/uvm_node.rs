@@ -17958,15 +17958,26 @@ mod tests {
         tree.token = TOKEN + 2;
         page_trees.push(tree);
         // SAFETY: `_rm_lock` keeps other tests off the engine pool, and this reference ends before the maps read the pool.
-        let engine = unsafe { (*rmapi_node::test_engine_pool()).test_engine() };
+        let (engine, peer) = unsafe { (*rmapi_node::test_engine_pool()).test_engine_pair() };
         engine.active = true;
         engine.gpu_id = GPU;
-        engine.p2p_peers[usize::from(PEER_ID)] = crate::rmapi_engine::P2pPeerSlot {
-            remote_gpu_id: PEER_GPU,
-            remote_peer_id: 0,
-            refcount: 1,
-            is_nvlink: false,
-        };
+        // A peer ID is only named for a reciprocal pair whose route reads back; a Pascal
+        // PCIe mailbox pair has no GV100 HSHUB route to read.
+        let pascal = crate::rmapi_engine::EngineArchMode::Pascal(nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100);
+        let ends = [(&mut *engine, GPU, PEER_GPU, PEER_ID, 0), (peer, PEER_GPU, GPU, 0, PEER_ID)];
+        for (eng, gpu, remote, id, remote_id) in ends {
+            eng.active = true;
+            eng.gpu_id = gpu;
+            eng.arch_mode = pascal;
+            eng.p2p_peers[usize::from(id)] = crate::rmapi_engine::P2pPeerSlot {
+                remote_gpu_id: remote,
+                remote_peer_id: remote_id,
+                refcount: 1,
+                is_nvlink: false,
+                mailbox_valid: true,
+                generation: 1,
+            };
+        }
         let peer_mem = RmUserObject {
             control_fd: -1,
             client,

@@ -3055,6 +3055,24 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/nvlink_gv100.rs` (`sync_gpc_mmu_num_active_ltcs`).
 - **Status:** open.
 
+### SD-2074: GV100 PCIe peers get an explicit HSHUB route, with four PCIe slots per endpoint
+
+- **Stock:** on an 8x V100-SXM2 node, 580 leaves `HSHUB_CONFIG0` at `0xfff00000`: peer IDs 0 to 3 go over NVLink
+  and 4 to 7 over PCIe. Its NVLink peers were in slots 0 to 3 and its one PCIe peer in slot 4 (register readings in
+  PR #2074). How stock places a fifth PCIe peer was not read.
+- **nvdriver:** `setup_p2p_mailbox` gives NVLink peers slots 0 to 3. PCIe peers get slots 4 to 7 only.
+  A fifth PCIe peer is refused because routing PCIe through NVLink slots lacks hardware validation. Before it sets up the mailbox of a PCIe peer, it routes the slot over PCIe in `HSHUB_CONFIG0/1/2`
+  and the LTCS words, and reads the route back. If the route, its GPC MMU mirror or the mailbox fails, there is no
+  peer, and a slot whose rollback does not read back is cleared again at teardown.
+- **Why:** a PCIe peer in a slot that is still routed over NVLink reads the memory of another GPU (#2039).
+- **Stock's likely reason:** guess: with its fixed slot layout the boot value already routes PCIe peers correctly.
+- **Suspect it when:** a fifth PCIe peer is requested, `HSHUB_CONFIG0` differs from stock, or a P2P object between two
+  GV100s fails with `NOT_SUPPORTED`.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`setup_p2p_mailbox`, `setup_p2p_mailbox_inner`), comment
+  `stock divergence SD-2074`.
+- **Status:** open. Host tests cover the slot choice, the readback and the rollback. PR #2074 reports runs of an
+  earlier build on 8x V100-SXM2. The rollback readback has not been tested on hardware.
+
 ### SD-154: reading or clearing the error counters of a GV100 link that is not active, or that cannot be read, is an error
 
 - **Stock:** `_nv047333rm` (580.178.04, `0x20803050`) reads the counters of each link that the discovery table of the

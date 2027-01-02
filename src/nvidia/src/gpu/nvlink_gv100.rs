@@ -950,22 +950,48 @@ fn set_use_nvlink_peer<R: RegisterIo>(regs: &mut R, peer_id: u8, cfg0: u32) {
     if readable_u32(ltcs2) && rd(regs, HSHUB_NUM_ACTIVE_LTCS2) != ltcs2 {
         wr(regs, HSHUB_NUM_ACTIVE_LTCS2, ltcs2);
     }
-    sync_gpc_mmu_num_active_ltcs(regs);
+    let _ = sync_gpc_mmu_num_active_ltcs(regs);
 }
 
 /// `_nv033291rm`: broadcast the live FBHUB LTCS words once GR is out of reset.
 /// The surrounding stock peer routine leaves NISOHUB setup to `_nv058089rm`.
-pub fn sync_gpc_mmu_num_active_ltcs<R: RegisterIo>(regs: &mut R) {
-    // This path checks the GR reset bit before BAR0 access (stock divergence SD-5180).
+fn gpc_mmu_mirrors_enabled<R: RegisterIo>(regs: &mut R) -> Option<bool> {
+    // Check the GR reset bit before accessing GPC registers (stock divergence SD-5180).
     let pmc = rd(regs, PMC_ENABLE);
-    if readable_u32(pmc) && pmc & NV_PMC_ENABLE_PGRAPH != 0 {
-        for (source, target) in GPC_MMU_LTCS_MIRRORS {
-            let value = rd(regs, source);
-            if readable_u32(value) {
-                wr(regs, target, value);
-            }
+    readable_u32(pmc).then_some(pmc & NV_PMC_ENABLE_PGRAPH != 0)
+}
+
+/// Check both mirrors against the FBHUB words observed during route confirmation.
+pub fn gpc_mmu_ltcs_confirmed<R: RegisterIo>(regs: &mut R, ltcs: u32, ltcs2: u32) -> bool {
+    match gpc_mmu_mirrors_enabled(regs) {
+        None => false,
+        Some(false) => true,
+        Some(true) => {
+            GPC_MMU_LTCS_MIRRORS
+                .into_iter()
+                .zip([ltcs, ltcs2])
+                .all(|((_, target), expected)| {
+                    let value = rd(regs, target);
+                    readable_u32(value) && value == expected
+                })
         }
     }
+}
+
+/// Returns false when a mirror may be stale because a register read or write failed. While GR is
+/// in reset there is nothing to mirror, which is a success.
+pub fn sync_gpc_mmu_num_active_ltcs<R: RegisterIo>(regs: &mut R) -> bool {
+    let Some(enabled) = gpc_mmu_mirrors_enabled(regs) else {
+        return false;
+    };
+    let mut synced = true;
+    if enabled {
+        for (source, target) in GPC_MMU_LTCS_MIRRORS {
+            let value = rd(regs, source);
+            synced &= readable_u32(value) && regs.write32(target, value).is_ok();
+        }
+    }
+    synced
 }
 
 /// Programs GV100 HSHUB routing when the PMU update is unavailable.
@@ -2134,7 +2160,7 @@ mod tests {
             (FBHUB_NUM_ACTIVE_LTCS, 0x10),
             (FBHUB_NUM_ACTIVE_LTCS2, 0x41),
         ]);
-        sync_gpc_mmu_num_active_ltcs(&mut regs);
+        assert!(!sync_gpc_mmu_num_active_ltcs(&mut regs));
         assert!(regs.writes.is_empty());
     }
 
@@ -2148,7 +2174,7 @@ mod tests {
         // A completed PMU update has already programmed FBHUB and HSHUB.
         for ltcs in [0x0003_0010, 0x0002_0010, 0x10] {
             regs.mmio.insert(FBHUB_NUM_ACTIVE_LTCS, ltcs);
-            sync_gpc_mmu_num_active_ltcs(&mut regs);
+            assert!(sync_gpc_mmu_num_active_ltcs(&mut regs));
             assert_eq!(regs.writes, [(0x0041_88ac, ltcs), (0x0041_833c, 0x23)]);
             regs.writes.clear();
         }

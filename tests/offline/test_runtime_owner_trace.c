@@ -29,6 +29,7 @@ struct nv_rs_gpu_owner {
     bool runtime_gr_reset_spin, runtime_gr_reset_lock, runtime_hshub_lock;
     int runtime_gr_reset_rc, runtime_hshub_rc;
     u64 runtime_hshub_pending_seq, runtime_hshub_claimed_seq, runtime_hshub_done_seq;
+    u64 runtime_hshub_pending_snap;
     u32 runtime_hshub_pending_cfg[4], runtime_hshub_cfg[4];
     unsigned runtime_gr_reset_done, runtime_hshub_done;
     int runtime_starting;
@@ -367,6 +368,7 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
         nv_rs_runtime_set_short_wait(owner->pci, false, false);
         owner->runtime_gr_reset_state = 1;
         owner->runtime_hshub_pending_seq = owner->runtime_hshub_done_seq + 1;
+        owner->runtime_hshub_pending_snap = owner->runtime_hshub_done_seq;
         break;
     case 3:
         assert(pending && owner->runtime_hshub_pending_seq > owner->runtime_hshub_done_seq);
@@ -376,6 +378,7 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
     case 4: // model the stop caller while the worker is asleep
         owner->runtime_gr_reset_state = 1;
         owner->runtime_hshub_pending_seq = owner->runtime_hshub_done_seq + 1;
+        owner->runtime_hshub_pending_snap = owner->runtime_hshub_done_seq;
         assert(owner->runtime_hshub_done == 1);
         stop_worker(owner);
         break;
@@ -429,7 +432,7 @@ static void check_late_requests(struct nv_rs_pci *pci)
     assert(owner.runtime_stop_req && !owner.runtime_gr_reset_state);
     assert(!owner.runtime_gr_reset_spin && !owner.runtime_gr_reset_lock);
     owner.runtime_stop_req = false;
-    assert(nv_rs_runtime_request_hshub_update(pci, 1, 2, 3, 4) == -ENODEV);
+    assert(nv_rs_runtime_request_hshub_update(pci, 1, 2, 3, 4, owner.runtime_hshub_done_seq) == -ENODEV);
     assert(owner.runtime_stop_req && !owner.runtime_hshub_pending_seq &&
            !owner.runtime_gr_reset_spin && !owner.runtime_hshub_lock);
     late_stop = false;
