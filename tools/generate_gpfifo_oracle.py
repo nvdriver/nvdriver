@@ -51,7 +51,8 @@ def main(argv=None) -> int:
 
     source = _discover_kernel_source(args.source)
     if not (source / "common/inc/nvtypes.h").is_file():
-        if args.check:
+        # Only a discovered tree may be absent; a wrong --source is an error.
+        if args.check and args.source is None:
             print(
                 f"SKIP: GPFIFO C-oracle headers not found at {source} "
                 "(set NV_RS_KERNEL_SRC, NV_RS_ANALYSIS_ROOT, or --source)"

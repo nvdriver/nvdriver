@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import os
 import signal
 import subprocess
@@ -107,6 +109,22 @@ class TestGpfifoHostTimeRunlistAndTimeoutOracles(unittest.TestCase):
             self.assertNotIn("SKIP:", proc.stdout)
         for p, data in before.items():
             self.assertEqual(p.read_bytes(), data, f"--check modified {p}")
+
+    def test_gpfifo_check_skips_only_when_no_source_was_named(self):
+        tool = ROOT / "tools/generate_gpfifo_oracle.py"
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "does-not-exist"
+            proc = _run_bounded([sys.executable, str(tool), "--check", "--source", str(missing)])
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(f"missing headers under {missing.resolve()}", proc.stderr)
+            self.assertNotIn("SKIP:", proc.stdout)
+
+            # `make check-maintainer` names no tree, so an absent one stays a skip.
+            mod = _load_module("tools/generate_gpfifo_oracle.py", "gpfifo_gen")
+            with mock.patch.object(mod, "_discover_kernel_source", return_value=missing):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(mod.main(["--check"]), 0)
+            self.assertIn("SKIP:", out.getvalue())
 
     def test_timeout_sources_do_not_require_a_home_directory(self):
         for script, method in (
