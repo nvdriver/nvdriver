@@ -8,6 +8,7 @@
 //! (`gp104-runtime.fw`, shared bundles on both chips) runs `RM_PMU_UNIT_I2C`
 //! (`RX_QUEUE`) at Level 2 on the PMU Falcon and cleanly tears down the WPR
 //! region on runtime park exit.
+use crate::pmu_bringup::GrIo;
 use core::{
     ffi::c_void,
     hint::black_box,
@@ -2748,39 +2749,6 @@ fn reset_and_enable_pgraph<R: RegisterIo>(
     Ok(())
 }
 
-struct GrIo<'a, R: RegisterIo> {
-    io: &'a mut R,
-    io_err: bool,
-}
-
-impl<R: RegisterIo> gr_golden::Io for GrIo<'_, R> {
-    fn read32(&mut self, offset: u32) -> u32 {
-        if self.io_err {
-            return u32::MAX;
-        }
-        self.io.read32(offset).unwrap_or_else(|_| {
-            self.io_err = true;
-            u32::MAX
-        })
-    }
-    fn read32_diag(&mut self, offset: u32) -> u32 {
-        if self.io_err {
-            return u32::MAX;
-        }
-        self.io.read32(offset).unwrap_or(u32::MAX)
-    }
-    fn write32(&mut self, offset: u32, value: u32) {
-        if !self.io_err && self.io.write32(offset, value).is_err() {
-            self.io_err = true;
-        }
-    }
-    fn delay_us(&mut self, us: u32) {
-        if !self.io_err {
-            // SAFETY: thread-safe busy-wait delay helper.
-            unsafe { nv_rs_os_busy_us(us) };
-        }
-    }
-}
 
 #[inline(never)]
 fn unpack_gp104_netlist(pack: &Pack<'_>, ws: &mut Workspace) -> Result<HeapBuf, i32> {
@@ -2813,9 +2781,9 @@ fn run_gp104_gr_init<R: RegisterIo>(
     topo_out: &mut gp106_gr_init::Topology,
 ) -> Result<u32, (i32, u32)> {
     reset_and_enable_pgraph(io, pgraph_restore).map_err(|e| (e, 0))?;
-    let mut gr_io = GrIo { io, io_err: false };
+    let mut gr_io = GrIo::new(io);
     let err = match gp104_gr_boot::init_gr(&mut gr_io, lists) {
-        Ok(t) if !gr_io.io_err => {
+        Ok(t) if !gr_io.failed() => {
             (topo_out.gpc_count, topo_out.tpc_count, topo_out.rop_count) =
                 (t.gpc_count, t.tpc_count, t.rop_count);
             (
@@ -2846,7 +2814,7 @@ fn run_gp104_gr_init<R: RegisterIo>(
                 | u32::from(t.rop_count));
         }
         Ok(_) => (-5, NvStatus(0xffff).0),
-        Err(_) if gr_io.io_err => (-5, NvStatus(0xffff).0),
+        Err(_) if gr_io.failed() => (-5, NvStatus(0xffff).0),
         Err(st) => (if st == NvStatus::INVALID_ARGUMENT { -22 } else { -5 }, st.0),
     };
     if *pgraph_restore == PgraphRestore::None {
@@ -2983,8 +2951,8 @@ fn quiesce_pgraph_for_recovery(guard: &mut LockedGpuRegisters) -> Result<(), i32
 
 #[inline(never)]
 fn run_gp104_create_golden<R: RegisterIo>(io: &mut R, base: u64, topo: &gp106_gr_init::Topology, lists: &gp104_gr_boot::NetlistInitLists<'_>, cbs: &gr_golden::GlobalCtxBuffers) -> (gr_golden::GoldenOutcome, bool) {
-    let mut gr_io = GrIo { io, io_err: false };
-    (gp104_gr_boot::create_golden(&mut gr_io, base, topo, lists, cbs), gr_io.io_err)
+    let mut gr_io = GrIo::new(io);
+    (gp104_gr_boot::create_golden(&mut gr_io, base, topo, lists, cbs), gr_io.failed())
 }
 
 #[inline(never)]

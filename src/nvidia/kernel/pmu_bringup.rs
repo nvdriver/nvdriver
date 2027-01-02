@@ -2998,6 +2998,54 @@ impl nv_rs_core::gpu::gr_golden::Io for RegsGoldenIo<'_> {
     }
 }
 
+/// [`gr_golden::Io`](nv_rs_core::gpu::gr_golden::Io) over a [`RegisterIo`] that remembers the first failed access: later reads give
+/// `u32::MAX`, later writes and delays are skipped. Used by the GP104 golden save
+/// (`gp104_pmu_i2c`) and the GM107 PGRAPH setup (`adapter_start`).
+pub(crate) struct GrIo<'a, R: RegisterIo> {
+    io: &'a mut R,
+    io_err: bool,
+}
+
+impl<'a, R: RegisterIo> GrIo<'a, R> {
+    pub(crate) fn new(io: &'a mut R) -> Self {
+        Self { io, io_err: false }
+    }
+
+    /// Whether a register access failed.
+    pub(crate) fn failed(&self) -> bool {
+        self.io_err
+    }
+}
+
+impl<R: RegisterIo> nv_rs_core::gpu::gr_golden::Io for GrIo<'_, R> {
+    fn read32(&mut self, offset: u32) -> u32 {
+        if self.io_err {
+            return u32::MAX;
+        }
+        self.io.read32(offset).unwrap_or_else(|_| {
+            self.io_err = true;
+            u32::MAX
+        })
+    }
+    fn read32_diag(&mut self, offset: u32) -> u32 {
+        if self.io_err {
+            return u32::MAX;
+        }
+        self.io.read32(offset).unwrap_or(u32::MAX)
+    }
+    fn write32(&mut self, offset: u32, value: u32) {
+        if !self.io_err && self.io.write32(offset, value).is_err() {
+            self.io_err = true;
+        }
+    }
+    fn delay_us(&mut self, us: u32) {
+        if !self.io_err {
+            // SAFETY: thread-safe busy-wait delay helper.
+            unsafe { nv_rs_os_busy_us(us) };
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_gr_reset_and_reload(
