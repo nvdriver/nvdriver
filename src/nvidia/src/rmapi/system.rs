@@ -884,6 +884,68 @@ impl GpuTable {
             .filter(|&addr| addr != 0)
     }
 
+    /// PCI `(domain, bus, slot, function)` for `gpu_id`, if listed.
+    pub fn gpu_pci_address(&self, gpu_id: u32) -> Option<(u32, u8, u8, u8)> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .map(|gpu| {
+                let p = gpu.card.pci_info;
+                (p.domain, p.bus, p.slot, p.function)
+            })
+    }
+
+    /// Returns `true` iff `[phys, phys + bytes)` overlaps any attached GPU's BAR0, BAR1, or BAR2
+    /// (`osCheckGpuBarsOverlapAddrRange`, including zero-FB GPUs where only BAR0/BAR2 exist).
+    pub fn overlaps_any_gpu_bar(&self, phys: u64, bytes: u64) -> bool {
+        if bytes == 0 {
+            return false;
+        }
+        let Some(end) = phys.checked_add(bytes - 1) else {
+            return true;
+        };
+        let overlaps = |base: u64, size: u64| -> bool {
+            if base == 0 || size == 0 {
+                return false;
+            }
+            let Some(bar_end) = base.checked_add(size - 1) else {
+                return true;
+            };
+            phys <= bar_end && base <= end
+        };
+        for gpu in self.gpus.iter().flatten() {
+            if overlaps(gpu.card.reg_address, gpu.card.reg_size)
+                || overlaps(gpu.card.fb_address, gpu.card.fb_size)
+            {
+                return true;
+            }
+            if let Some(bars) = gpu.facts.as_ref().and_then(|f| f.bars) {
+                if overlaps(bars.bar0, bars.bar0_size)
+                    || overlaps(bars.bar1, bars.bar1_size)
+                    || overlaps(bars.bar2, bars.bar2_size)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Highest DMA address supported by `gpu_id` (`gpuGetDmaEndAddress_HAL`), derived from
+    /// the GPU's `PMC_BOOT_0` architecture DMA width.
+    pub fn dma_end_addr(&self, gpu_id: u32) -> u64 {
+        let bits = self
+            .facts(gpu_id)
+            .map(|f| crate::uvm::va_space::GpuProperties::dma_bits_for_arch(f.arch()[0]))
+            .unwrap_or(47);
+        if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        }
+    }
+
     pub fn set_gpu_short_name(&mut self, gpu_id: u32, short_name: &[u8; 64]) {
         if let Some(slot) = self
             .gpus

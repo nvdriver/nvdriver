@@ -1208,11 +1208,22 @@ impl DmaMapLedger {
         dev_ptr: usize,
         cursor: &mut usize,
     ) -> Option<DmaMapRecord> {
+        Self::pop_for_retirement_if(slots, dev_ptr, cursor, |_| true)
+    }
+
+    /// Leave excluded records in their probe chains, including when a deletion moves
+    /// an excluded record into the slot just visited.
+    pub fn pop_for_retirement_if(
+        slots: &mut [Option<DmaMapRecord>],
+        dev_ptr: usize,
+        cursor: &mut usize,
+        mut eligible: impl FnMut(DmaMapRecord) -> bool,
+    ) -> Option<DmaMapRecord> {
         if dev_ptr == 0 {
             return None;
         }
         while *cursor < slots.len() {
-            if slots[*cursor].is_some_and(|rec| rec.dev_ptr == dev_ptr) {
+            if slots[*cursor].is_some_and(|rec| rec.dev_ptr == dev_ptr && eligible(rec)) {
                 return Self::remove_at_record(slots, *cursor);
             }
             *cursor += 1;
@@ -2540,6 +2551,29 @@ mod tests {
         // Allocation destroy drains remaining map for 0x1000 (0xd2).
         assert_eq!(DmaMapLedger::pop_for_alloc(&mut slots, 0x1000), 0xa2);
         assert_eq!(DmaMapLedger::pop_for_alloc(&mut slots, 0x1000), 0);
+    }
+
+    #[test]
+    fn dma_map_retirement_skips_held_records_without_hiding_other_maps() {
+        let mut slots = [None; 8];
+        for (gpu, dev) in [(1, 10), (2, 10), (3, 11), (4, 10)] {
+            DmaMapLedger::insert_with_sync(&mut slots, 1, gpu, dev, gpu as usize, false).unwrap();
+        }
+        let mut cursor = 0;
+        let mut count = 0;
+        while let Some(map) =
+            DmaMapLedger::pop_for_retirement_if(&mut slots, 10, &mut cursor, |m| m.gpu_id != 2)
+        {
+            assert!(matches!(map.gpu_id, 1 | 4));
+            count += 1;
+        }
+        assert_eq!(count, 2);
+        assert_eq!(DmaMapLedger::find(&slots, 1, 2, 10), 2);
+        assert_eq!(DmaMapLedger::find(&slots, 1, 3, 11), 3);
+        assert_eq!(
+            DmaMapLedger::pop_for_alloc(&mut slots, 1) + DmaMapLedger::pop_for_alloc(&mut slots, 1),
+            5
+        );
     }
 
     #[test]

@@ -290,12 +290,20 @@ void nv_rs_uvm_unlock(void)
 
 /* Both locks, waiting for a managed mmap, for a change it must see whole: stock nvidia-uvm.ko taking or giving back a
  * GPU's replayable fault interrupt (`nv_rs_uvm_iface_own_page_fault_intr`), whose eager managed mappings follow it. */
-void nv_rs_uvm_lock_both(void);
-void nv_rs_uvm_unlock_both(void);
-
 void nv_rs_uvm_lock_both(void)
 {
     nv_rs_uvm_lock_with_node(false);
+}
+
+bool nv_rs_uvm_trylock_both(void)
+{
+    if (!nv_rs_rmapi_node_trylock())
+        return false;
+    if (!mutex_trylock(&nv_rs_uvm_lock)) {
+        nv_rs_rmapi_node_unlock();
+        return false;
+    }
+    return true;
 }
 
 void nv_rs_uvm_unlock_both(void)
@@ -2134,6 +2142,22 @@ void nv_rs_uvm_hmm_tree_lost(u32 gpu_id, u64 va_space)
     nv_rs_hmm_unlock();
 }
 
+/* After GPU shutdown or a deferred PCI DMA drain, retry retained mappings.
+ * The caller holds both nv_rs_rmapi_lock and nv_rs_uvm_lock. */
+void nv_rs_uvm_gpu_io_quiesced_locked(u32 gpu_id)
+{
+    nv_rs_uvm_lost_trees_stopped(gpu_id);
+    nv_rs_rmapi_retry_io_retire_for_gpu_checked(gpu_id, true);
+}
+
+/* Same when the caller holds nv_rs_rmapi_lock only; acquires nv_rs_uvm_lock. */
+void nv_rs_uvm_gpu_io_quiesced_under_rm(u32 gpu_id)
+{
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_gpu_io_quiesced_locked(gpu_id);
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+
 /* GA10x end confirmed the GPU's DMA stopped (ga10x.rs, next to rmapi_node::on_ga10x_dma_quiesced): no translation
  * of this GPU can be used any more, so every block of it drops its pages now (also a kept tree's, and pages a CPU
  * invalidation callback was waiting to retire: its retry then finds nothing left), orphans left without pages go with
@@ -2168,6 +2192,7 @@ void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)
     }
     nv_rs_hmm_unlock();
     nv_rs_uvm_lost_trees_stopped(gpu_id);
+    nv_rs_rmapi_retry_io_retire_for_gpu_checked(gpu_id, true);
     mutex_unlock(&nv_rs_uvm_lock);
     /* and the system pages its unconfirmed HMM copies kept (H4) */
     nv_rs_hmm_kept_release(gpu_id);

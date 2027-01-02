@@ -526,6 +526,10 @@ static void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt,
     g_dma_unmap_calls++;
 }
 
+#ifndef unlikely
+#define unlikely(x) (x)
+#endif
+
 struct nv_rs_rmapi_alloc {
     u64 token;
     u64 count;
@@ -535,6 +539,8 @@ struct nv_rs_rmapi_alloc {
     u64 *external_dma_addrs;
     bool user_pinned;
     bool contiguous;
+    bool writable;
+    void *io_owner;
 };
 
 struct list_head {
@@ -556,6 +562,31 @@ struct nv_rs_dma_check_ctx {
 };
 
 @DMA_MAP_STRUCT@
+
+static inline void dma_unmap_resource(struct device *dev, dma_addr_t addr, size_t size,
+                                      enum dma_data_direction dir, unsigned long attrs)
+{
+    (void)dev; (void)addr; (void)size; (void)dir; (void)attrs;
+    abort();
+}
+
+static u32 nv_rs_rmapi_io_dma_ensure_locked(struct nv_rs_rmapi_alloc **alloc_inout, u32 gpu_id,
+                                            struct device *dev, bool writable,
+                                            struct nv_rs_rmapi_dma_map **dm_out,
+                                            bool *dev_consumed_out)
+{
+    (void)alloc_inout; (void)gpu_id; (void)dev; (void)writable; (void)dm_out;
+    (void)dev_consumed_out;
+    abort();
+}
+
+/* This fixture exercises RAM only. Entering a peer I/O helper is a routing error. */
+static u32 nv_rs_rmapi_io_dma_read_4k(const struct nv_rs_rmapi_dma_map *dm, const void *owner,
+                                      u64 start, u64 count, u64 *out, bool single_seg_only)
+{
+    (void)dm; (void)owner; (void)start; (void)count; (void)out; (void)single_seg_only;
+    abort();
+}
 
 struct sync_rec {
     dma_addr_t addr;

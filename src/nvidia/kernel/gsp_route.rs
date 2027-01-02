@@ -15,7 +15,7 @@ use crate::ga10x_objects::{self as objs, rm_free_confirmed};
 use crate::gsp_retire::{
     PENDING_ROOTS_CAP, PendingRootTable, RetiredTree, pending_root_free_confirmed,
 };
-use crate::rmapi_node::Node;
+use crate::rmapi_node::{memory_os, Node};
 use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::fb_heap_gmc;
 use nv_rs_core::gpu::ga10x_gsp as fw;
@@ -53,13 +53,6 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rmapi_reclaimable_pool_pages() -> u64;
     fn nv_rs_rusd_schedule(ms: u32);
-    fn nv_rs_rmapi_os_page_dma_batch(
-        gpu_id: u32,
-        token: u64,
-        start_page: u64,
-        count: u64,
-        dmas_out: *mut u64,
-    ) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
     fn nv_rs_rmapi_file_post_data(
         owner: u64,
@@ -8397,6 +8390,13 @@ fn map_dma_ga10x(
         access_ro,
         ..
     } = *map;
+    let dma_error = |rc| {
+        if rc == ST_BUSY_RETRY {
+            ST_BUSY_RETRY
+        } else {
+            ST_INVALID_STATE
+        }
+    };
     let pages_n = map_len >> 12;
     let mut mapped_pages = 0u64;
     let mut written_pages = 0u64;
@@ -8477,10 +8477,15 @@ fn map_dma_ga10x(
             };
             visit_res.map_err(|st| st.0)
         }
-        nv_rs_core::rmapi::memory::Backing::System {
+        Backing::System {
             pages,
             gpu_cacheable,
-            shared,
+            pte_kind,
+            ..
+        }
+        | Backing::UserPages {
+            pages,
+            gpu_cacheable,
             pte_kind,
             ..
         } => {
@@ -8498,26 +8503,28 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
-            // shared pages and a GPU's RUSD buffer (written by GSP-RM, read by every 0xde object) map read-only
+            // Shared pages and the GPU's RUSD buffer (written by GSP-RM) map read-only.
             let eff_ro =
-                read_only || shared || access_ro || node.classes.rusd.is_buffer(mem.gpu, pages);
+                nv_rs_core::rmapi::memory::dma_map_effective_read_only(&mem, read_only, access_ro)
+                    || matches!(mem.backing, Backing::System { shared, .. }
+                        if shared || node.classes.rusd.is_buffer(mem.gpu, pages));
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
             while mapped_pages < pages_n {
                 let n = (pages_n - mapped_pages).min(64);
                 let ptr = batch.as_mut_ptr().cast::<u64>();
+                // SAFETY: the batch holds at least n writable u64 entries.
                 let dma_rc = unsafe {
-                    nv_rs_rmapi_os_page_dma_batch(g.gpu_id, pages, start_pg + mapped_pages, n, ptr)
+                    memory_os::nv_rs_rmapi_os_page_dma_batch(
+                        g.gpu_id, pages, start_pg + mapped_pages, n, ptr,
+                    )
                 };
                 if dma_rc != 0 {
-                    r = Err(if dma_rc == ST_BUSY_RETRY {
-                        ST_BUSY_RETRY
-                    } else {
-                        ST_INVALID_STATE
-                    });
+                    r = Err(dma_error(dma_rc));
                     break;
                 }
+                // SAFETY: the successful call initialized all n entries.
                 let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
                 if let Err((_, partial)) = g.mem.map4k_range_sysmem_flags_tracked(
                     root,
@@ -8536,19 +8543,16 @@ fn map_dma_ga10x(
             }
             r
         }
-        nv_rs_core::rmapi::memory::Backing::UserPages {
-            pages,
-            gpu_cacheable,
-            pte_kind,
-            ..
+        Backing::IoMemory {
+            token, pte_kind, ..
         } => {
-            let Ok((kind, read_only, volatile)) =
+            let Ok((kind, read_only, _volatile)) =
                 nv_rs_core::rmapi::memory::resolve_mapping_pte_attrs(
                     true,
                     flags,
                     kind_override,
                     true,
-                    gpu_cacheable,
+                    false,
                     pte_kind,
                     dma_pte_kind,
                 )
@@ -8556,40 +8560,28 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
+            let eff_ro =
+                nv_rs_core::rmapi::memory::dma_map_effective_read_only(&mem, read_only, access_ro);
             let start_pg = aligned_off >> 12;
-            let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
-            let mut r = Ok(());
-            while mapped_pages < pages_n {
-                let n = (pages_n - mapped_pages).min(64);
-                let ptr = batch.as_mut_ptr().cast::<u64>();
-                let dma_rc = unsafe {
-                    nv_rs_rmapi_os_page_dma_batch(g.gpu_id, pages, start_pg + mapped_pages, n, ptr)
-                };
-                if dma_rc != 0 {
-                    r = Err(if dma_rc == ST_BUSY_RETRY {
-                        ST_BUSY_RETRY
-                    } else {
-                        ST_INVALID_STATE
-                    });
-                    break;
-                }
-                let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
-                if let Err((_, partial)) = g.mem.map4k_range_sysmem_flags_tracked(
-                    root,
-                    va + (mapped_pages << 12),
-                    dmas,
-                    kind,
-                    read_only || access_ro,
-                    volatile,
-                ) {
-                    written_pages = mapped_pages.saturating_add(partial);
-                    r = Err(ST_NO_MEMORY);
-                    break;
-                }
-                mapped_pages += n;
-                written_pages = mapped_pages;
+            // Peer I/O imports always have one contiguous DMA extent.
+            let dma_base = memory_os::dma_single_seg(g.gpu_id, token, start_pg, pages_n)
+                .map_err(|st| (dma_error(st.0), 0, true))?;
+            if !memory_os::sysmem_dma_span_valid(dma_base, pages_n << 12) {
+                return Err((ST_INVALID_STATE, 0, true));
             }
-            r
+            // Map peer PCIe BARs uncached (VOL = 1) directly as 2 MiB / 64 KiB / 4 KiB PTEs.
+            match g.mem.map4k_range_sysmem_contig_flags_tracked(
+                root, va, dma_base, pages_n, kind, eff_ro, true,
+            ) {
+                Ok(()) => {
+                    written_pages = pages_n;
+                    Ok(())
+                }
+                Err((_, partial)) => {
+                    written_pages = partial;
+                    Err(ST_NO_MEMORY)
+                }
+            }
         }
         _ => return Ok(false),
     };
@@ -9255,6 +9247,10 @@ fn exec_mm_map(
         .memory
         .find(mm.client, resolved_phys)
         .ok_or(ST_INVALID_ARGUMENT)?;
+    // Peer BAR revocation relies on RM DMA records, which memory-mapper (0xfe) binds bypass.
+    if matches!(phys.backing, Backing::IoMemory { .. }) {
+        return Err(ST_NOT_SUPPORTED);
+    }
     if eff_phys_off > phys.size || op.size > phys.size - eff_phys_off {
         return Err(ST_INVALID_ARGUMENT);
     }
@@ -36900,6 +36896,157 @@ mod tests {
             // the kernel modeset client's context DMA is in its own table, not among the node's objects
             assert_eq!(attach(orphaned, true, true, &|_| ()), (0, 1, VIDEO));
         }
+    }
+
+    #[test]
+    fn peer_io_gsp_user_pages_device_read_only_emits_ro_pte_on_map_and_replay() {
+        use nv_rs_core::mmu::v2_map::encode_v2_pte;
+        use nv_rs_core::rmapi::gpu::{DmaMapMade, DmaMapRecord};
+        use nv_rs_core::rmapi::memory::{Extent, Object};
+
+        const GPU: u32 = 0x0007_0326;
+        const CLIENT: u32 = 0xc1e0_0326;
+        const DEV: u32 = 0x2000_0326;
+        const VAS: u32 = 0x3000_0326;
+        const DMA: u32 = 0x4000_0326;
+        const VA: u64 = 0x4000_0000;
+        const SID: u64 = 0x326;
+        const TOKEN: u64 = 0x3000_0000;
+
+        let _dma = crate::uvm_node::tests::TestPageDmaBatchGuard::enable();
+        objs::tests::with_ram_backed_test_pool(GPU, 0x940_0000, 64, false, || {
+            // Replay obtains its own mutable GPU reference.
+            let g = || ga10x::get(GPU).unwrap();
+            g().test_set_ga102();
+            let _regs = objs::tests::TestGspRegsGuard::enable();
+            let root = g().mem.vas_server_pdes(&mut [0u8; 0xb8]).unwrap();
+            objs::seed_test_vas(g(), 0, CLIENT, DEV, VAS, root, SID);
+            let mut node = Node::new();
+            node.classes
+                .memory
+                .insert(Object {
+                    client: CLIENT,
+                    handle: DMA,
+                    gpu: GPU,
+                    size: 0x6000,
+                    backing: Backing::Virtual {
+                        space: VAS,
+                        range: Some(Extent {
+                            base: VA,
+                            last: VA + 0x5fff,
+                        }),
+                        pte_kind: 0,
+                        page_size: 0x1000,
+                        sparse: false,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                })
+                .unwrap();
+
+            // NVOS46 requests read-write access. Check descriptor protection and the
+            // independent shared-page rule, including replay. Request cached I/O
+            // explicitly so the test also detects a lost uncached override.
+            let system = |shared| Backing::System {
+                pages: TOKEN,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared,
+                pte_kind: 0,
+                spilled: false,
+            };
+            let ram = Backing::UserPages {
+                lock: 1,
+                pages: TOKEN,
+                writable: true,
+                gpu_cacheable: false,
+                pte_kind: 0,
+            };
+            let io = Backing::IoMemory {
+                token: TOKEN,
+                phys: 0x8100_0000,
+                writable: true,
+                pte_kind: 0,
+            };
+            for (i, (backing, flags, device_read_only, ro)) in [
+                (ram, 0, false, false),
+                (ram, 0, true, true),
+                (io, 1 << 17, false, false),
+                (io, 1 << 17, true, true),
+                (system(false), 0, false, false),
+                (system(true), 0, false, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let handle = 0x5000_0326 + i as u32;
+                let va = VA + i as u64 * 0x1000;
+                let mem = Object {
+                    client: CLIENT,
+                    handle,
+                    gpu: GPU,
+                    size: 0x2000,
+                    backing,
+                    p2p: 0,
+                    device_read_only,
+                    duped: false,
+                };
+                node.classes.memory.insert(mem).unwrap();
+                let map = prepare_ga10x_dma_map(
+                    &node,
+                    g(),
+                    GPU,
+                    CLIENT,
+                    DEV,
+                    DMA,
+                    handle,
+                    0x1000,
+                    0x1000,
+                    flags,
+                    va,
+                    None,
+                )
+                .unwrap()
+                .expect("explicit VA space");
+                assert_eq!(map_dma_ga10x(&node, g(), &map, handle, flags, 0), Ok(true));
+                let expected = (4, encode_v2_pte(TOKEN + 0x1000, 2, 6, ro, true), 0);
+                assert_eq!(g().mem.probe4k(root, va), expected, "initial map {i}");
+
+                node.classes
+                    .record_dma_map(DmaMapRecord {
+                        client: CLIENT,
+                        dma: DMA,
+                        memory: handle,
+                        resolved_mem: handle,
+                        gpu: GPU,
+                        space_pdb: root,
+                        space_id: SID,
+                        va,
+                        size: 0x1000,
+                        phys_gpu: GPU,
+                        phys_size: mem.size,
+                        phys_backing: Some(backing),
+                        pending_cleanup: false,
+                        hw_mapped: true,
+                        mem_mapper: false,
+                        dma_sparse: false,
+                        made: Some(DmaMapMade {
+                            flags,
+                            page: 1,
+                            kind: 0,
+                        }),
+                    })
+                    .unwrap();
+                // Remove the leaf first. An empty iterator in rewrite_dma_maps returns true.
+                g().mem.unmap4k_range(root, va, 1).unwrap();
+                assert_eq!(g().mem.probe4k(root, va).1, 0);
+                assert!(rewrite_dma_maps(&node, GPU, CLIENT, handle));
+                assert_eq!(g().mem.probe4k(root, va), expected, "replay {i}");
+            }
+        });
     }
 
     #[test]

@@ -31,7 +31,10 @@ use nv_rs_core::rmapi::client::UserWrites;
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::rmapi::gpu;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
-use nv_rs_core::rmapi::memory::{os_desc_prepin_ioctl, OsDescPin};
+use nv_rs_core::rmapi::memory::{
+    os_desc_prepin_ioctl, IoDestroyEntry, IoInvalidateAction, IoOwnerState, IoRevokeDecision,
+    IoRevokeEntry, OsDescPin, OS_DESC_PIN_NONE,
+};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::rmapi::prom_copy::PromCopy;
@@ -233,6 +236,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_retire_pci_dma(pci: *mut core::ffi::c_void);
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_gpu_io_quiesced_locked(gpu_id: u32);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_put(pci: *mut core::ffi::c_void);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
@@ -264,6 +269,14 @@ unsafe extern "C" {
     fn nv_rs_firmware_installed(name: *const u8) -> bool;
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn fixture_pci_create() -> *mut core::ffi::c_void;
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn fixture_pci_remove(pci: *mut core::ffi::c_void);
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn fixture_set_dma_pending(pending: bool);
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn fixture_io_quiesced_set_hook(hook: Option<extern "C" fn(u32, bool)>);
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn free(ptr: *mut core::ffi::c_void);
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -3404,8 +3417,10 @@ pub(crate) unsafe fn uvm_bridge_same_object(
 }
 
 /// Resolved backing metadata for an external RM memory object (`0x3e`, `0x40`, `0x71`).
+#[derive(Clone, Copy)]
 pub(crate) struct ExternalMemory {
     pub is_video: bool,
+    pub is_io_memory: bool,
     pub gpu: u32,
     pub address: u64,
     pub size: u64,
@@ -3447,33 +3462,42 @@ impl ExternalMemory {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalMemory> {
     use nv_rs_core::rmapi::memory::Backing;
+    // SAFETY: caller holds `nv_rs_rmapi_lock`, serializing `RMAPI_NODE_PTR`.
     unsafe {
         let obj = RMAPI_NODE_PTR
             .as_ref()?
             .classes
             .memory
             .find(client, handle)?;
-        let (is_video, address, pte_kind, read_only, gpu_cacheable) = match obj.backing {
-            Backing::System {
-                pages,
-                gpu_cacheable,
-                pte_kind,
-                ..
-            } => (false, pages, pte_kind, false, gpu_cacheable),
-            Backing::UserPages {
-                pages,
-                writable,
-                gpu_cacheable,
-                pte_kind,
-                ..
-            } => (false, pages, pte_kind, !writable, gpu_cacheable),
-            Backing::Video {
-                offset, pte_kind, ..
-            } => (true, offset, pte_kind, false, true),
-            _ => return None,
-        };
+        let (is_video, is_io_memory, address, pte_kind, read_only, gpu_cacheable) =
+            match obj.backing {
+                Backing::System {
+                    pages,
+                    gpu_cacheable,
+                    pte_kind,
+                    ..
+                } => (false, false, pages, pte_kind, false, gpu_cacheable),
+                Backing::UserPages {
+                    pages,
+                    writable,
+                    gpu_cacheable,
+                    pte_kind,
+                    ..
+                } => (false, false, pages, pte_kind, !writable, gpu_cacheable),
+                Backing::IoMemory {
+                    token,
+                    writable,
+                    pte_kind,
+                    ..
+                } => (false, true, token, pte_kind, !writable, false),
+                Backing::Video {
+                    offset, pte_kind, ..
+                } => (true, false, offset, pte_kind, false, true),
+                _ => return None,
+            };
         Some(ExternalMemory {
             is_video,
+            is_io_memory,
             gpu: obj.gpu,
             address,
             size: obj.size,
@@ -5069,6 +5093,36 @@ pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_
     false
 }
 
+/// Returns `true` only when `gpu_id` has no live engine, retained recovery slot,
+/// pending removed-PCI DMA drain, active GSP/GA10x session, or DMA quarantine.
+/// Caller holds `nv_rs_rmapi_lock` with `LIVE_ENGINES` unborrowed.
+#[cfg(not(nv_rs_edu_guest))]
+fn gpu_io_quiescence_ready_locked(gpu_id: u32) -> bool {
+    if gpu_id == u32::MAX || crate::gsp_bringup::dma_quarantined(gpu_id) {
+        return false;
+    }
+    // SAFETY: caller holds `nv_rs_rmapi_lock`, serializing `LIVE_ENGINES`.
+    let engines = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    engines.by_gpu(gpu_id).is_none()
+        && !engines.has_retained_recovery(gpu_id)
+        && !engines.has_removed_pci(gpu_id)
+        && !crate::gsp_bringup::has_session_for(gpu_id)
+        && crate::ga10x::get(gpu_id).is_none()
+}
+
+/// Reports a completed shutdown after the last engine pool borrow. Native GSP
+/// is already gone here. A live GA10x session reports its own stop in ga10x::end.
+///
+/// # Safety
+/// Caller holds the RM node lock with LIVE_ENGINES and the node unborrowed.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn notify_io_stop_locked(gpu_id: u32) {
+    if gpu_io_quiescence_ready_locked(gpu_id) {
+        // SAFETY: the caller holds the node lock and readiness excludes live DMA.
+        unsafe { nv_rs_rmapi_gpu_io_quiesced_locked(gpu_id) };
+    }
+}
+
 /// Retires any removed PCI handles whose DMA unmap was deferred solely due to a
 /// pending deferred cold IRQ close (after `retry_all_deferred_cold_irq_closes`
 /// has closed that PCI's IRQ owners). Returns `true` if any remain pending.
@@ -5080,10 +5134,20 @@ pub(crate) fn retire_deferred_irq_removed_pcis() -> bool {
         if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
             return false;
         }
+        // SAFETY: `pci` is valid until `nv_rs_pci_put` below.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
         // SAFETY: `pci` is removed and drained; unmap remaining DMA and drop our ref.
         unsafe {
             nv_rs_rmapi_retire_pci_dma(pci);
             nv_rs_pci_put(pci);
+        }
+        if gpu_id != u32::MAX {
+            // Re-check quarantine and reprobe state under `nv_rs_rmapi_lock` to avoid
+            // retiring peer I/O leases on a reprobed or quarantined GPU.
+            // SAFETY: caller holds neither `nv_rs_rmapi_lock` nor `nv_rs_uvm_lock`.
+            let _guard = unsafe { RmapiNodeLockGuard::acquire() };
+            // SAFETY: _guard holds the node lock and LIVE_ENGINES is unborrowed.
+            unsafe { notify_io_stop_locked(gpu_id) };
         }
         true
     })
@@ -5095,6 +5159,7 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
     let mut drained = true;
     let mut stopped_fault_ring = false;
     let mut retired_mask = 0u32;
+    let mut quiesced = false;
     let mut start = 0;
     loop {
         // End the `LIVE_ENGINES` borrow before running teardown callbacks (`nv_rs_rmapi_retire_pci_dma`
@@ -5135,6 +5200,7 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
         crate::uvm_interface_ffi::queue_backing_reclaim();
         // SAFETY: releases the PCI reference retained by `defer_pci_removal_engine`.
         unsafe { nv_rs_pci_put(pci) };
+        quiesced = true;
         // SAFETY: all teardown callbacks finished; exclusive borrow of `LIVE_ENGINES` does not alias.
         let (slot_stopped, slot_mask) = unsafe {
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
@@ -5148,6 +5214,10 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         engines.finish_stopped_fault_rings(stopped_fault_ring, retired_mask);
         publish_retirement_pending_locked(engines);
+    }
+    if quiesced && drained {
+        // SAFETY: caller holds the node lock and the engine pool borrow ended above.
+        unsafe { notify_io_stop_locked(gpu_id) };
     }
     drained
 }
@@ -14109,6 +14179,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     node.classes.release_stopped_evictions(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
                 }
             }
+            if retired {
+                notify_io_stop_locked(gpu_id);
+            }
             let translations_valid = !had_gsp_session
                 && !(&*ptr::addr_of!(LIVE_ENGINES)).bar1_translations_torndown(gpu_id);
             let clear_deferred = retired
@@ -20671,6 +20744,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_os_desc_request(
     if top.is_null() || out.is_null() {
         return false;
     }
+    // SAFETY: `top` and `out` are non-null; C caller provides `len` readable bytes and a writable `OsDescPin`.
     unsafe {
         let top = slice::from_raw_parts(top, len);
         let Some(request) = os_desc_prepin_ioctl(escape, top, control_node) else {
@@ -20683,10 +20757,256 @@ pub unsafe extern "C" fn nv_rs_rmapi_os_desc_request(
             status: 0,
             writable: request.writable,
             taken: false,
+            kind: OS_DESC_PIN_NONE,
+            _pad: 0,
             created_id: 0,
         });
     }
     true
+}
+
+/// # Safety
+/// If non-null, `state` must point to a valid writable `u8` serialized by `nv_rs_rmapi_alloc_lock`.
+#[inline]
+unsafe fn with_io_owner_state<R>(
+    state: *mut u8,
+    default: R,
+    f: impl FnOnce(&mut IoOwnerState) -> R,
+) -> R {
+    if state.is_null() {
+        return default;
+    }
+    // SAFETY: caller guarantees `state` is valid, writable, and serialized by `nv_rs_rmapi_alloc_lock`.
+    let mut cur = IoOwnerState::from_raw(unsafe { *state });
+    let out = f(&mut cur);
+    // SAFETY: same live, serialized `state` pointer as above.
+    unsafe { *state = cur as u8 };
+    out
+}
+
+/// # Safety
+/// If non-null, `state` and `flag` must be valid and serialized by `nv_rs_rmapi_alloc_lock`.
+#[inline]
+unsafe fn with_io_owner_flag<R>(
+    state: *const u8,
+    flag: *mut bool,
+    default: R,
+    f: impl FnOnce(IoOwnerState, &mut bool) -> R,
+) -> R {
+    if state.is_null() || flag.is_null() {
+        return default;
+    }
+    // SAFETY: caller guarantees `state` is valid under `nv_rs_rmapi_alloc_lock`.
+    let cur = IoOwnerState::from_raw(unsafe { *state });
+    // SAFETY: caller guarantees `flag` is writable and serialized by `nv_rs_rmapi_alloc_lock`.
+    f(cur, unsafe { &mut *flag })
+}
+
+/// Classify a blockable MMU interval invalidation and mark `*revoked = true`.
+///
+/// # Safety
+/// `state` and `revoked` must be valid under `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_io_owner_invalidate_action(
+    state: *const u8,
+    revoked: *mut bool,
+) -> u8 {
+    // SAFETY: caller upholds `with_io_owner_flag`'s `# Safety` contract.
+    unsafe {
+        with_io_owner_flag(state, revoked, IoInvalidateAction::NoWait as u8, |cur, r| {
+            cur.invalidate_action(r) as u8
+        })
+    }
+}
+
+/// Publish an activating import (`Activating -> Active` iff `!revoked`).
+///
+/// # Safety
+/// `state` must point to a valid writable `u8` under `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_io_owner_publish(state: *mut u8, revoked: bool) -> bool {
+    // SAFETY: caller upholds `with_io_owner_state`'s `# Safety` contract.
+    unsafe { with_io_owner_state(state, false, |cur| cur.publish(revoked)) }
+}
+
+/// Abort an unpublished import (`Activating -> Drained`).
+///
+/// # Safety
+/// `state` must point to a valid writable `u8` under `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_io_owner_abort_activation(state: *mut u8) {
+    // SAFETY: caller upholds `with_io_owner_state`'s `# Safety` contract.
+    unsafe { with_io_owner_state(state, (), IoOwnerState::abort_activation) };
+}
+
+/// Claim the one-shot deferred release work item once the owner reaches `Drained`.
+///
+/// # Safety
+/// `state` and `release_queued` must be valid under `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_io_owner_take_release_work(
+    state: *const u8,
+    release_queued: *mut bool,
+) -> bool {
+    // SAFETY: caller upholds `with_io_owner_flag`'s `# Safety` contract.
+    unsafe {
+        with_io_owner_flag(state, release_queued, false, |cur, queued| {
+            cur.take_release_work(queued)
+        })
+    }
+}
+
+/// Claim or join revocation on `nv_rs_io_mem_owner.state`.
+///
+/// # Safety
+/// `state` must point to a valid writable `u8` under `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_io_owner_begin_revoke(state: *mut u8) -> u8 {
+    // SAFETY: caller upholds `with_io_owner_state`'s `# Safety` contract.
+    unsafe {
+        with_io_owner_state(state, IoRevokeEntry::StillRetained as u8, |cur| {
+            cur.begin_revoke() as u8
+        })
+    }
+}
+
+/// Determine DMA teardown ownership on final allocation destruction.
+///
+/// # Safety
+/// `state` must point to a valid writable `u8` under `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_io_owner_begin_destroy(state: *mut u8) -> u8 {
+    // SAFETY: caller upholds `with_io_owner_state`'s `# Safety` contract.
+    unsafe {
+        with_io_owner_state(state, IoDestroyEntry::KeepPending as u8, |cur| {
+            cur.begin_destroy() as u8
+        })
+    }
+}
+
+/// Record the revocation outcome (`Drained` or `RetainedPending`).
+///
+/// # Safety
+/// `state` must point to a valid writable `u8` under `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_io_owner_finish_revoke(state: *mut u8, decision: u32) {
+    let decision = IoRevokeDecision::from_raw(decision);
+    // SAFETY: caller upholds `with_io_owner_state`'s `# Safety` contract.
+    unsafe { with_io_owner_state(state, (), |cur| cur.finish_revoke(decision)) };
+}
+
+/// Mark final teardown complete (`Destroying -> Drained`).
+///
+/// # Safety
+/// `state` must point to a valid writable `u8` under `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_io_owner_finish_destroy(state: *mut u8) {
+    // SAFETY: caller upholds `with_io_owner_state`'s `# Safety` contract.
+    unsafe { with_io_owner_state(state, (), IoOwnerState::finish_destroy) };
+}
+
+/// Retire a pending owner (`RetainedPending -> Drained`) on `Cleanup`.
+///
+/// # Safety
+/// `state` must point to a valid writable `u8` under `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_io_owner_finish_retry(state: *mut u8, decision: u32) -> bool {
+    let decision = IoRevokeDecision::from_raw(decision);
+    // SAFETY: caller upholds `with_io_owner_state`'s `# Safety` contract.
+    unsafe { with_io_owner_state(state, false, |cur| cur.finish_retry(decision)) }
+}
+
+/// Synchronously revokes all GPU PTEs (UVM + RM DMA) for peer I/O memory `token` and
+/// returns [`IoRevokeDecision`] (`1 = Cleanup`, `2 = Retain`).
+///
+/// # Safety
+/// `node` must be the initialized RMAPI node; caller holds `nv_rs_rmapi_lock` (and
+/// `nv_rs_uvm_lock` on non-EDU builds).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_revoke_io_decide(node: *mut Node, token: u64) -> u32 {
+    if token == 0 {
+        return IoRevokeDecision::Cleanup as u32;
+    }
+    if !valid(node) {
+        return IoRevokeDecision::Retain as u32;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
+    let uvm_confirmed = unsafe { crate::uvm_node::revoke_io_token(token) };
+    #[cfg(nv_rs_edu_guest)]
+    let uvm_confirmed = true;
+    // SAFETY: `valid(node)` checked above; caller holds `nv_rs_rmapi_lock`, serializing `LIVE_ENGINES`.
+    let rm_confirmed = unsafe {
+        (*node).revoke_io_memory_mappings(
+            &mut KernelOs,
+            #[cfg(not(nv_rs_edu_guest))]
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            #[cfg(nv_rs_edu_guest)]
+            &mut nv_rs_core::rmapi::channel::NoEngine,
+            token,
+        )
+    };
+    Node::decide_io_revoke(rm_confirmed, uvm_confirmed) as u32
+}
+
+// C passes live (0), runtime stop (1) or an exact PCI binding drain (2).
+pub(crate) const IO_RETRY_STOPPED: u8 = 1;
+pub(crate) const IO_RETRY_DRAINED: u8 = 2;
+pub(crate) const IO_RETRY_DRAIN_AGAIN: u32 = 3;
+
+/// Retire translations on the selected GPU. A drained PCI binding stays pinned on
+/// IO_RETRY_DRAIN_AGAIN until its own page tables are clear. Retain can then mean
+/// that a different GPU still owns translations for this token.
+///
+/// # Safety
+/// Caller holds the RM and UVM locks and supplies a live node. IO_RETRY_DRAINED
+/// requires a verified drain or disconnect of the original binding for this token.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_retry_io_retire_gpu(
+    node: *mut Node,
+    gpu_id: u32,
+    token: u64,
+    mode: u8,
+) -> u32 {
+    let pci_drained = mode == IO_RETRY_DRAINED;
+    if token == 0 {
+        return IoRevokeDecision::Cleanup as u32;
+    }
+    if !valid(node) {
+        return if pci_drained { IO_RETRY_DRAIN_AGAIN } else { IoRevokeDecision::Retain as u32 };
+    }
+    let runtime_stopped = mode == IO_RETRY_STOPPED && gpu_id != 0;
+    #[cfg(not(nv_rs_edu_guest))]
+    let runtime_stopped = runtime_stopped
+        && !pci_dma_retained_on_exit(gpu_id)
+        && !crate::gsp_bringup::dma_quarantined(gpu_id);
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: caller holds both locks and PCI proof applies only to this GPU and token.
+    let uvm_clear = match unsafe {
+        crate::uvm_node::retry_io_retire_gpu(gpu_id, token, runtime_stopped, pci_drained)
+    } {
+        Ok(clear) => clear,
+        Err(()) if pci_drained => return IO_RETRY_DRAIN_AGAIN,
+        Err(()) => false,
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let uvm_clear = true;
+    // SAFETY: `valid(node)` checked above; caller holds `nv_rs_rmapi_lock`, serializing `LIVE_ENGINES`.
+    let rm_clear = unsafe {
+        (*node).retry_io_memory_retire_for_gpu_checked(
+            &mut KernelOs,
+            #[cfg(not(nv_rs_edu_guest))]
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            #[cfg(nv_rs_edu_guest)]
+            &mut nv_rs_core::rmapi::channel::NoEngine,
+            gpu_id,
+            token,
+            runtime_stopped || pci_drained,
+        )
+    };
+    Node::decide_io_revoke(rm_clear, uvm_clear) as u32
 }
 
 /// Returns 1 when the request is complete (`*result` is the ioctl result, the escape block
@@ -29392,5 +29712,181 @@ mod vf_client_and_region_tests {
         assert!(std::panic::catch_unwind(|| with_locked_node(|_| panic!("unwind test"))).is_err());
         assert_eq!(test_locks::DEPTH.get(), 0);
         assert_eq!(test_locks::UNLOCKS.get(), unlocks_before + 1);
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+mod peer_io_tests {
+    use super::*;
+
+    #[test]
+    fn native_stop_notifies_after_session_exit_and_waits_for_ga10x() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+
+        const GPU: u32 = 0x0738;
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn count(gpu: u32, locked: bool) {
+            assert!(locked && gpu == GPU);
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                // SAFETY: the engine pool guard serializes user fixture hooks.
+                unsafe { fixture_io_quiesced_set_hook(None) };
+            }
+        }
+        let _pool = lock_test_engine_pool();
+        let _reset = Reset;
+        CALLS.store(0, Ordering::Relaxed);
+        // SAFETY: the fixture hook stays installed under the engine pool guard.
+        unsafe { fixture_io_quiesced_set_hook(Some(count)) };
+        // SAFETY: the single-threaded kernel fixture holds the engine pool guard
+        // and no mutable engine or node reference spans the notification.
+        let notify = || unsafe { notify_io_stop_locked(GPU) };
+        crate::gsp_bringup::with_test_session(GPU, notify);
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, notify);
+        });
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+        notify();
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn peer_io_non_gsp_late_pci_dma_drain_retires_retained_io_lease() {
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use nv_rs_core::rmapi::gpu::DmaMapRecord;
+        use nv_rs_core::rmapi::memory::{Backing, IoRevokeDecision};
+
+        const GPU: u32 = 0x0007_0327;
+        const UNMATCHED_GPU: u32 = 0x0007_0328;
+        const IO_TOK: u64 = 0xdead_3270;
+        const GEN: u64 = 0x327;
+
+        static HOOK_CALLED_GPU: AtomicU32 = AtomicU32::new(0);
+        static HOOK_RETIRED_CLEANUP: AtomicBool = AtomicBool::new(false);
+        static HOOK_SAW_DMA_UNRETAINED: AtomicBool = AtomicBool::new(false);
+        static HOOK_NODE_PTR: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+
+        extern "C" fn on_quiesced(gpu_id: u32, locked: bool) {
+            assert!(locked, "retire_removed_pci_engine holds nv_rs_rmapi_lock");
+            HOOK_CALLED_GPU.store(gpu_id, Ordering::SeqCst);
+            HOOK_SAW_DMA_UNRETAINED.store(!pci_dma_retained_on_exit(gpu_id), Ordering::SeqCst);
+            let node = HOOK_NODE_PTR.load(Ordering::SeqCst) as *mut Node;
+            // SAFETY: `HOOK_NODE_PTR` holds `rm_node.node` while this test runs under `_pool`.
+            let outcome = unsafe { nv_rs_rmapi_retry_io_retire_gpu(node, gpu_id, IO_TOK, IO_RETRY_STOPPED) };
+            HOOK_RETIRED_CLEANUP.store(outcome == IoRevokeDecision::Cleanup as u32, Ordering::SeqCst);
+        }
+
+        struct HookReset(*mut core::ffi::c_void);
+        impl Drop for HookReset {
+            fn drop(&mut self) {
+                // Clear any seeded `removing_pci` slot before freeing `self.0` so a panic
+                // cannot leave a dangling pointer inside global `LIVE_ENGINES`.
+                // SAFETY: `_reset` drops before `_pool`, so `LIVE_ENGINES` is still serialized.
+                unsafe {
+                    if !self.0.is_null() {
+                        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_removed_pci_slot(self.0);
+                    }
+                    fixture_set_dma_pending(false);
+                    fixture_io_quiesced_set_hook(None);
+                    if !self.0.is_null() {
+                        free(self.0);
+                    }
+                }
+            }
+        }
+
+        let _pool = lock_test_engine_pool();
+        let rm_node = test_rmapi_node();
+        // SAFETY: `fixture_pci_create` allocates a mock PCI object owned by `_reset`.
+        let mock_pci = unsafe { fixture_pci_create() };
+        assert!(!mock_pci.is_null());
+        let _reset = HookReset(mock_pci);
+        HOOK_CALLED_GPU.store(0, Ordering::SeqCst);
+        HOOK_RETIRED_CLEANUP.store(false, Ordering::SeqCst);
+        HOOK_SAW_DMA_UNRETAINED.store(false, Ordering::SeqCst);
+        HOOK_NODE_PTR.store(rm_node.node as usize, Ordering::SeqCst);
+        // SAFETY: serialized under `_pool` and `test_rmapi_node()`; `mock_pci` is live until `_reset` drops.
+        unsafe {
+            fixture_io_quiesced_set_hook(Some(on_quiesced));
+            fixture_pci_remove(mock_pci);
+            fixture_set_dma_pending(true);
+            (&mut *rm_node.node)
+                .classes
+                .record_dma_map(DmaMapRecord {
+                    client: 0xc1e0_0327,
+                    dma: 0x4000_0327,
+                    memory: 0x5000_0327,
+                    resolved_mem: 0x5000_0327,
+                    gpu: GPU,
+                    space_pdb: 0x8_0000,
+                    space_id: 0x327,
+                    va: 0x5000_0000,
+                    size: 0x1000,
+                    phys_gpu: GPU,
+                    phys_size: 0x1000,
+                    phys_backing: Some(Backing::IoMemory {
+                        token: IO_TOK,
+                        phys: 0x8200_0000,
+                        writable: true,
+                        pte_kind: 0,
+                    }),
+                    pending_cleanup: true,
+                    hw_mapped: true,
+                    mem_mapper: false,
+                    dma_sparse: false,
+                    made: None,
+                })
+                .unwrap();
+
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            assert!(engines.seed_removed_pci_slot(GPU, GEN, mock_pci));
+            assert!(pci_dma_retained_on_exit(GPU));
+
+            // Fail-closed: null/unaligned node must return Retain for non-zero token,
+            // and hardware_quiesced=true must stay Retain while DMA is still retained.
+            assert_eq!(
+                nv_rs_rmapi_retry_io_retire_gpu(ptr::null_mut(), GPU, IO_TOK, IO_RETRY_STOPPED),
+                IoRevokeDecision::Retain as u32
+            );
+            assert_eq!(
+                nv_rs_rmapi_revoke_io_decide(ptr::null_mut(), IO_TOK),
+                IoRevokeDecision::Retain as u32
+            );
+            assert_eq!(
+                nv_rs_rmapi_retry_io_retire_gpu(rm_node.node, GPU, IO_TOK, IO_RETRY_STOPPED),
+                IoRevokeDecision::Retain as u32
+            );
+
+            // Draining an unrelated GPU with no matching removed slot must not notify quiescence.
+            assert!(retire_removed_pci_engine(UNMATCHED_GPU));
+            assert_eq!(HOOK_CALLED_GPU.load(Ordering::SeqCst), 0);
+
+            // While PCI DMA is still pending, drain returns false and must not notify quiescence.
+            assert!(!retire_removed_pci_engine(GPU));
+            assert_eq!(HOOK_CALLED_GPU.load(Ordering::SeqCst), 0);
+            assert!(pci_dma_retained_on_exit(GPU));
+
+            // Live retry without confirmed quiescence keeps the unconfirmed mapping retained.
+            assert_eq!(
+                nv_rs_rmapi_retry_io_retire_gpu(rm_node.node, GPU, IO_TOK, 0),
+                IoRevokeDecision::Retain as u32
+            );
+
+            fixture_set_dma_pending(false);
+            assert!(retire_removed_pci_engine(GPU));
+        }
+
+        assert_eq!(HOOK_CALLED_GPU.load(Ordering::SeqCst), GPU);
+        assert!(HOOK_SAW_DMA_UNRETAINED.load(Ordering::SeqCst));
+        assert!(HOOK_RETIRED_CLEANUP.load(Ordering::SeqCst));
+        // SAFETY: `rm_node.node` is initialized and serialized under `_pool`.
+        assert_eq!(
+            unsafe { nv_rs_rmapi_retry_io_retire_gpu(rm_node.node, GPU, IO_TOK, 0) },
+            IoRevokeDecision::Cleanup as u32
+        );
     }
 }

@@ -25,6 +25,28 @@ use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
 use nv_rs_core::uvm::managed::InvalidateMembar;
 use nv_rs_core::uvm::mmu_v3;
 
+const PTE_VALID: u64 = 1;
+const PTE_APERTURE_SYS_COH: u64 = 2 << 1;
+const PTE_VOLATILE: u64 = 1 << 3;
+const PTE_READ_ONLY: u64 = 1 << 6;
+/// Valid (bit 0), system aperture (bit 2: SYS_COH=2 or SYS_NCOH=3), not volatile (bit 3 == 0).
+const PTE_CACHED_SYSMEM_MASK: u64 = 0b1101;
+const PTE_CACHED_SYSMEM_VAL: u64 = 0b0101;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContigAperture {
+    Vram,
+    SysCoh,
+}
+
+#[derive(Clone, Copy)]
+struct ContigPteAttrs {
+    aperture: ContigAperture,
+    kind: u8,
+    read_only: bool,
+    volatile: bool,
+}
+
 unsafe extern "C" {
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     fn nv_rs_pci_mmu_invalidate_lock(pci: *mut c_void);
@@ -3373,6 +3395,12 @@ impl Ga10xMem {
         self.map4k_flags(root, va, pa, sys, kind, false, false)
     }
 
+    // NV_MMU_VER3_PTE_ADDRESS_SYS spans bits 51:12, ADDRESS_VID spans 39:12.
+    fn v3_span_fits(pa: u64, last_off: u64, sys: bool) -> bool {
+        let limit = if sys { 1u64 << 52 } else { 1u64 << 40 };
+        pa.checked_add(last_off).is_some_and(|end| end < limit)
+    }
+
     /// Batched context-buffer mapper: maps `bytes` (4 KiB pages) from `pa` at `va` with explicit
     /// `sys` / `priv_only` / `read_only` flags, caching PD0/PT lookups across 512-entry chunks and
     /// writing MMU v2 PTEs via BAR1 WC burst writes.
@@ -3398,8 +3426,7 @@ impl Ga10xMem {
         pa.checked_add(bytes - 1).ok_or(EINVAL)?;
         pa.checked_add(last_off).ok_or(EINVAL)?;
         if self.v3 {
-            let max_pa = if sys { (1u64 << 52) - 1 } else { (1u64 << 40) - 1 };
-            if pa.checked_add(last_off).is_none_or(|end| end > max_pa) {
+            if !Self::v3_span_fits(pa, last_off, sys) {
                 return Err(EINVAL);
             }
             let pte = self.pte(pa, sys, 0, priv_only, read_only);
@@ -3478,7 +3505,6 @@ impl Ga10xMem {
     /// Like [`Self::map4k_range_vram_flags`], returning `Err((errno, written_pages))` on failure
     /// where `written_pages` is the exact count of 4 KiB-equivalent pages whose PTEs were written
     /// before the error (0 if the first writer call rejected before modifying any PTE).
-    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn map4k_range_vram_flags_tracked(
         &mut self,
@@ -3490,35 +3516,99 @@ impl Ga10xMem {
         read_only: bool,
         volatile: bool,
     ) -> Result<(), (i32, u64)> {
+        self.map4k_range_contig_flags_tracked(
+            root,
+            va,
+            phys_start,
+            pages_n,
+            ContigPteAttrs {
+                aperture: ContigAperture::Vram,
+                kind,
+                read_only,
+                volatile,
+            },
+        )
+    }
+
+    /// Maps `pages_n` contiguous 4 KiB coherent system-memory or peer-BAR pages starting at
+    /// `(va, dma_start)` using MMU v2 2 MiB huge pages and 64 KiB big pages wherever aligned,
+    /// falling back to 4 KiB Small-PT entries at unaligned edges. Returns `Err((errno, written_pages))`
+    /// on failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map4k_range_sysmem_contig_flags_tracked(
+        &mut self,
+        root: u64,
+        va: u64,
+        dma_start: u64,
+        pages_n: u64,
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), (i32, u64)> {
+        self.map4k_range_contig_flags_tracked(
+            root,
+            va,
+            dma_start,
+            pages_n,
+            ContigPteAttrs {
+                aperture: ContigAperture::SysCoh,
+                kind,
+                read_only,
+                volatile,
+            },
+        )
+    }
+
+    #[inline(never)]
+    fn map4k_range_contig_flags_tracked(
+        &mut self,
+        root: u64,
+        va: u64,
+        phys_start: u64,
+        pages_n: u64,
+        attrs: ContigPteAttrs,
+    ) -> Result<(), (i32, u64)> {
+        let sys = attrs.aperture == ContigAperture::SysCoh;
         if self.v3 {
             if pages_n == 0 {
                 return Ok(());
             }
             let last_off = (pages_n - 1).checked_mul(0x1000).ok_or((EINVAL, 0))?;
             va.checked_add(last_off).ok_or((EINVAL, 0))?;
-            if phys_start.checked_add(last_off).is_none_or(|end| end >= (1u64 << 40)) {
+            if !Self::v3_span_fits(phys_start, last_off, sys) {
                 return Err((EINVAL, 0));
             }
             let mut v3t = V3RootTables { mem: self, root };
-            let pte = fw::v3_range_pte(phys_start, false, kind, read_only, volatile);
+            let pte = fw::v3_range_pte(phys_start, sys, attrs.kind, attrs.read_only, attrs.volatile);
             return fw::v3_map_contiguous(&mut v3t, root, va, pages_n, pte)
                 .map_err(|done| (ENOMEM, done));
         }
-        let mut flags = 1u64 | (u64::from(kind) << 56);
-        if volatile {
-            flags |= 1 << 3;
+        let mut flags = PTE_VALID
+            | if sys { PTE_APERTURE_SYS_COH } else { 0 }
+            | (u64::from(attrs.kind) << 56);
+        if attrs.volatile {
+            flags |= PTE_VOLATILE;
+        } else if sys {
+            self.cached_sysmem = true;
         }
-        if read_only {
-            flags |= 1 << 6;
+        if attrs.read_only {
+            flags |= PTE_READ_ONLY;
         }
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
         let mut cached_pd0 = 0u64;
+        let mut slots = Pd0Slots::new();
+        let mut last_slot = u64::MAX;
         while done < pages_n {
             let cur_va = va + (done << 12);
             let cur_pa = phys_start + (done << 12);
+            if cur_va >> 21 == last_slot {
+                slots.forget();
+            }
+            last_slot = cur_va >> 21;
             let pt_idx = (cur_va >> 12) & 0x1ff;
-            let slot_rem = (pages_n - done).min(512 - pt_idx);
+            let rem_pages = pages_n - done;
+            let slot_rem = rem_pages.min(512 - pt_idx);
             let pd0_key = cur_va >> 29;
             let pd0 = if pd0_key == cached_pd0_key {
                 cached_pd0
@@ -3528,9 +3618,10 @@ impl Ga10xMem {
                 cached_pd0 = p;
                 p
             };
-            let slot_off = ((cur_va >> 21) & 0xff) * 16;
-            let low = self.rd64(pd0 + slot_off);
-            let high = self.rd64(pd0 + slot_off + 8);
+            let slot = (cur_va >> 21) & 0xff;
+            let slot_off = slot * 16;
+            let ahead = (rem_pages.min(512 * Pd0Slots::SLOTS) + pt_idx + 511) >> 9;
+            let (low, high) = slots.get(self, pd0, slot, ahead);
 
             // Fast path 1: 2 MiB huge page in PD0 low 8 bytes (0 PT allocs, 1 GPU TLB entry).
             if pt_idx == 0
@@ -3889,9 +3980,16 @@ impl Ga10xMem {
                     (pd0 + idx * 16, low, high)
                 });
                 // Unlike an unmap, this may clear several mappings, or pages a memory mapper bound anywhere in the range
-                // and left no record of. Reading a whole small page table takes about 384 us (stock divergence SD-108),
-                // so one that is there owes the L2 invalidate unread.
-                if self.cached_sysmem && !l2_stale && slot.is_some_and(|(_, _, high)| self.pde_target(high).is_some()) {
+                // and left no record of. Reading a whole page table takes about 384 us (stock divergence SD-108),
+                // so any 2 MiB cached sysmem leaf, Big-PT, or Small-PT that is present owes the L2 invalidate unread.
+                if self.cached_sysmem
+                    && !l2_stale
+                    && slot.is_some_and(|(_, low, high)| {
+                        Self::is_cached_sysmem_pte(low)
+                            || self.pde_target(low).is_some()
+                            || self.pde_target(high).is_some()
+                    })
+                {
                     l2_stale = true;
                     self.set_l2_stale(root);
                 }
@@ -4032,6 +4130,19 @@ impl Ga10xMem {
         self.unmap4k_range_seen(root, va, pages_n, restore_sparse, None)
     }
 
+    #[inline(always)]
+    const fn is_cached_sysmem_pte(pte: u64) -> bool {
+        (pte & PTE_CACHED_SYSMEM_MASK) == PTE_CACHED_SYSMEM_VAL
+    }
+
+    #[inline(always)]
+    fn note_l2_stale_if_cached(&mut self, root: u64, l2_stale: &mut bool, pte: u64) {
+        if self.cached_sysmem && !*l2_stale && Self::is_cached_sysmem_pte(pte) {
+            *l2_stale = true;
+            self.set_l2_stale(root);
+        }
+    }
+
     /// [`Self::unmap4k_range_opt`], given in `seen` the PD0 entry address and the two words of a slot (the range's
     /// first) the caller has read and not written since. Each slot is visited once, the end's last, and a visit writes
     /// only its own slot, so what was read of the first slot, and of the end's slot by [`Self::split_unmap_end`] when
@@ -4104,6 +4215,7 @@ impl Ga10xMem {
                     None => self.rd64(at + 8),
                 };
                 if (low & 1) != 0 {
+                    self.note_l2_stale_if_cached(root, &mut l2_stale, low);
                     if pt_idx == 0 && chunk == 512 {
                         self.wr64(pd0 + slot_off, fill_val);
                     } else {
@@ -4116,12 +4228,20 @@ impl Ga10xMem {
                         let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
                         let b0 = pt_idx >> 4;
                         let b1 = (pt_idx + chunk - 1) >> 4;
+                        let mut probed_big_slot = false;
                         for bi in b0..=b1 {
                             let b_start = bi * 16;
                             let b_end = b_start + 16;
                             let u_start = pt_idx.max(b_start);
                             let u_end = (pt_idx + chunk).min(b_end);
                             if u_start == b_start && u_end == b_end {
+                                // One mapping has one set of attributes, so the first 64 KiB entry
+                                // in each 2 MiB slot is enough (stock divergence SD-25).
+                                if self.cached_sysmem && !l2_stale && !probed_big_slot {
+                                    probed_big_slot = true;
+                                    let pte = self.rd64(big_pt + bi * 8);
+                                    self.note_l2_stale_if_cached(root, &mut l2_stale, pte);
+                                }
                                 self.wr64(big_pt + bi * 8, if high == 0 { fill_val } else { 0 });
                             } else {
                                 let entry = match end_words.and_then(|w| w.big) {
@@ -4129,6 +4249,7 @@ impl Ga10xMem {
                                     _ => self.rd64(big_pt + bi * 8),
                                 };
                                 if (entry & 1) != 0 {
+                                    self.note_l2_stale_if_cached(root, &mut l2_stale, entry);
                                     let small_pt = self
                                         .pde_child(root, pd0, slot_off + 8, false)
                                         .ok_or(ENOMEM)?;
@@ -4160,10 +4281,8 @@ impl Ga10xMem {
                             // One mapping has one set of attributes, so the first page in each 2 MiB is enough (stock
                             // divergence SD-25). Valid, a system aperture (2 or 3), not volatile:
                             // `kmemsysNeedInvalidateGpuCacheOnUnmap_T194`.
-                            l2_stale = self.rd64(small_pt + pt_idx * 8) & 0b1101 == 0b0101;
-                            if l2_stale {
-                                self.set_l2_stale(root);
-                            }
+                            let pte = self.rd64(small_pt + pt_idx * 8);
+                            self.note_l2_stale_if_cached(root, &mut l2_stale, pte);
                         }
                         self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
                     }
@@ -5795,6 +5914,28 @@ mod tests {
             let (_, after_pte, _) = mem.probe4k(root_b, va_2m + (pages_2m << 12));
             assert_eq!(before_pte, 0, "v3={v3} entry before 2M burst must stay unmapped");
             assert_eq!(after_pte, 0, "v3={v3} entry after 2M+tail burst must stay unmapped");
+            if v3 {
+                let edge = va_2m + (pages_2m + 1) * 0x1000;
+                for pa in [1u64 << 40, (1u64 << 52) - 0x1000] {
+                    assert_eq!(
+                        mem.map4k_range_sysmem_contig_flags_tracked(root_b, edge, pa, 1, 0, true, true),
+                        Ok(())
+                    );
+                    assert_eq!(mem.probe4k(root_b, edge).1, fw::v3_range_pte(pa, true, 0, true, true));
+                    mem.unmap4k_range(root_b, edge, 1).unwrap();
+                }
+                for (sys, limit) in [(true, 1u64 << 52), (false, 1u64 << 40)] {
+                    for (pa, pages) in [(limit, 1), (limit - 0x1000, 2)] {
+                        let result = if sys {
+                            mem.map4k_range_sysmem_contig_flags_tracked(root_b, edge, pa, pages, 0, false, true)
+                        } else {
+                            mem.map4k_range_vram_flags_tracked(root_b, edge, pa, pages, 0, false, true)
+                        };
+                        assert_eq!(result, Err((EINVAL, 0)));
+                        assert_eq!(mem.probe4k(root_b, edge).1, 0);
+                    }
+                }
+            }
             // No-op on zero bytes or zero pa; EINVAL on aligned or unaligned va/pa overflow
             // with zero partial table allocations.
             let used = mem.int_used;
@@ -6155,5 +6296,113 @@ mod tests {
         mem.flush_pt_writes().unwrap();
         // SAFETY: a fixture switch without arguments.
         unsafe { fixture_gsp_regs(false) };
+    }
+
+    #[test]
+    fn sysmem_contig_maps_2m_64k_4k_and_demotes_cleanly() {
+        with_v2_space(|mem, root| {
+            // 2 MiB aligned peer BAR mapping emits a single PD0 leaf PTE (0 Small-PT allocs)
+            // with SYS_COH (aperture=2), VOL=1, RO=true, kind=6.
+            let va_2m = 0x1_0000_0000u64;
+            let dma_2m = 0x8000_0000u64;
+            mem.map4k_range_sysmem_contig_flags_tracked(root, va_2m, dma_2m, 512, 6, true, true)
+                .unwrap();
+            let pd0 = mem.find_pd0(root, va_2m).unwrap();
+            let slot_off = ((va_2m >> 21) & 0xff) * 16;
+            let low = mem.rd64(pd0 + slot_off);
+            let high = mem.rd64(pd0 + slot_off + 8);
+            let expected_2m = (dma_2m >> 4) | 1 | (2 << 1) | (1 << 3) | (1 << 6) | (6u64 << 56);
+            assert_eq!(low, expected_2m, "2 MiB SYS_COH|VOL|RO leaf PTE");
+            assert_eq!(high, 0, "2 MiB mapping must not allocate a Small-PT");
+
+            // Partial unmap of the first 4 KiB page demotes 2 MiB -> 4 KiB preserving SYS_COH|VOL|RO.
+            mem.unmap4k_range_opt(root, va_2m, 1, false).unwrap();
+            assert_eq!(mem.probe4k(root, va_2m).1, 0);
+            let expected_p1 =
+                ((dma_2m + 0x1000) >> 4) | 1 | (2 << 1) | (1 << 3) | (1 << 6) | (6u64 << 56);
+            assert_eq!(mem.probe4k(root, va_2m + 0x1000).1, expected_p1);
+
+            // 64 KiB aligned mapping uses Big-PT without Small-PT.
+            let va_64k = 0x1_0020_0000u64;
+            let dma_64k = 0x9001_0000u64;
+            mem.map4k_range_sysmem_contig_flags_tracked(root, va_64k, dma_64k, 16, 6, false, true)
+                .unwrap();
+            let slot_64k = ((va_64k >> 21) & 0xff) * 16;
+            let low_64k = mem.rd64(pd0 + slot_64k);
+            let high_64k = mem.rd64(pd0 + slot_64k + 8);
+            assert_ne!((low_64k >> 1) & 3, 0, "64 KiB mapping must use Big-PT");
+            assert_eq!(high_64k, 0, "64 KiB mapping must not allocate a Small-PT");
+            let big_pt = ((low_64k >> 8) & ((1 << 46) - 1)) << 12;
+            let expected_64k = (dma_64k >> 4) | 1 | (2 << 1) | (1 << 3) | (6u64 << 56);
+            assert_eq!(mem.rd64(big_pt), expected_64k, "64 KiB SYS_COH|VOL|RW PTE");
+
+            // Unaligned 4 KiB mapping uses Small-PT directly.
+            let va_4k = 0x1_0040_1000u64;
+            let dma_4k = 0x9100_3000u64;
+            mem.map4k_range_sysmem_contig_flags_tracked(root, va_4k, dma_4k, 3, 6, true, true)
+                .unwrap();
+            for i in 0..3u64 {
+                let expected = ((dma_4k + (i << 12)) >> 4)
+                    | PTE_VALID
+                    | PTE_APERTURE_SYS_COH
+                    | PTE_VOLATILE
+                    | PTE_READ_ONLY
+                    | (6u64 << 56);
+                assert_eq!(mem.probe4k(root, va_4k + (i << 12)).1, expected);
+            }
+
+            // Cached (volatile = false) 2 MiB and 64 KiB contiguous sysmem mappings must
+            // flag L2 invalidation on both unmap and unsparsify_range.
+            let va_cached_2m = 0x1_0060_0000u64;
+            let va_cached_64k = 0x1_0080_0000u64;
+            mem.map4k_range_sysmem_contig_flags_tracked(
+                root,
+                va_cached_2m,
+                0xa000_0000,
+                512,
+                0,
+                false,
+                false,
+            )
+            .unwrap();
+            let _ = mem.retire_detached_tables(root, true);
+            mem.unmap4k_range_opt(root, va_cached_2m, 512, false).unwrap();
+            assert!(
+                mem.retire_detached_tables(root, true),
+                "unmap of 2 MiB cached sysmem must mark L2 stale"
+            );
+
+            mem.map4k_range_sysmem_contig_flags_tracked(
+                root,
+                va_cached_2m,
+                0xa000_0000,
+                512,
+                0,
+                false,
+                false,
+            )
+            .unwrap();
+            mem.unsparsify_range(root, va_cached_2m, 0x20_0000).unwrap();
+            assert!(
+                mem.retire_detached_tables(root, true),
+                "unsparsify_range of 2 MiB cached sysmem must mark L2 stale"
+            );
+
+            mem.map4k_range_sysmem_contig_flags_tracked(
+                root,
+                va_cached_64k,
+                0xa101_0000,
+                16,
+                0,
+                false,
+                false,
+            )
+            .unwrap();
+            mem.unsparsify_range(root, va_cached_64k, 0x1_0000).unwrap();
+            assert!(
+                mem.retire_detached_tables(root, true),
+                "unsparsify_range of 64 KiB cached sysmem must mark L2 stale"
+            );
+        });
     }
 }

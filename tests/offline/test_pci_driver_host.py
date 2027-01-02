@@ -53,6 +53,7 @@ SUBPROCESS_TIMEOUT = 60
 MOCK_TYPES_H = r"""
 #ifndef _MOCK_LINUX_TYPES_H
 #define _MOCK_LINUX_TYPES_H
+#define __maybe_unused __attribute__((unused))
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
@@ -857,7 +858,9 @@ void nv_rs_rmapi_node_release_power_slot(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_stop_backing_reclaim(void) { mock_rmapi_stop_reclaim_calls++; }
 void nv_rs_rmapi_engine_events_later(void) { mock_rmapi_engine_events_calls++; }
 bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *l) { (void)l; return mock_defer_dma_unmap; }
+void nv_rs_rmapi_keep_unquiesced_io_dma(struct nv_rs_pci *l) { (void)l; }
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *l) { (void)l; mock_unmap_pci_dma_calls++; }
+void nv_rs_rmapi_gpu_io_quiesced_unlocked(u32 gpu_id) { (void)gpu_id; }
 
 static bool mock_ga10x_is_asleep = false;
 static int mock_ga10x_restore_calls = 0;
@@ -1095,7 +1098,9 @@ static void test_probe_sriov_remove_and_shutdown(void)
     mock_owner_reg_open_ret = 0;
 
     /* Healthy probe */
+    mock_acpi_reg_calls = mock_hwmon_reg_calls = 0;
     assert(mock_registered_driver->probe(&pdev, NULL) == 0);
+    assert(mock_acpi_reg_calls == 1 && mock_hwmon_reg_calls == 1);
     assert(pci_get_drvdata(&pdev) == &mock_owner && mock_lease.refcount == 2); /* owner + rmapi reader */
     assert_binding_attr(&pdev, mock_registered_driver, "chip_id", "0x172\n");
     assert_binding_attr(&pdev, mock_registered_driver, "diagnostic_only", "0\n");
@@ -1171,6 +1176,7 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_ga10x_restore_calls == 1 && !mock_ga10x_last_powered);
     assert(mock_modeset_quiesce_calls == 1 && !mock_modeset_last_quiescent);
     assert(mock_unmap_pci_dma_calls == 1 && mock_queued_dwork != NULL);
+    assert(!mock_free_retained_calls);
 
     /* Rebind probe while deferred SR-IOV teardown is pending must return -EBUSY! */
     assert(mock_registered_driver->probe(&pdev, NULL) == -EBUSY);

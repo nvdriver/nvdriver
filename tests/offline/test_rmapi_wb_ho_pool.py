@@ -97,6 +97,9 @@ typedef u64 dma_addr_t;
 
 #define READ_ONCE(x) (*(volatile typeof(x) *)&(x))
 #define WRITE_ONCE(x, val) (*(volatile typeof(x) *)&(x) = (val))
+#ifndef unlikely
+#define unlikely(x) (x)
+#endif
 #define smp_load_acquire(p) (*(volatile typeof(*(p)) *)(p))
 #define smp_store_release(p, v) (*(volatile typeof(*(p)) *)(p) = (v))
 #define min_t(type, x, y) ({ type _a = (x); type _b = (y); _a < _b ? _a : _b; })
@@ -720,8 +723,14 @@ struct nv_rs_rmapi_alloc {
     void *sources;
     u64 source_count;
     void *extent;
+    void *io_owner;
     struct page *pages[];
 };
+
+static void nv_rs_rmapi_alloc_destroy_io(struct nv_rs_rmapi_alloc *alloc, u64 charge)
+{
+    (void)alloc; (void)charge;
+}
 
 #define REG_SLOTS 64
 static struct nv_rs_rmapi_alloc *g_reg_allocs[REG_SLOTS];

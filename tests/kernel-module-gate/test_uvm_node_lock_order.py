@@ -15,7 +15,8 @@ SOURCE = ROOT / "src/nvidia/kernel/uvm_interface_ffi.rs"
 DISPATCH = ROOT / "src/nvidia/src/uvm/interface_dispatch.rs"
 RMAPI_C = ROOT / "kernel-open/nvidia/rmapi_node.c"
 PIN = "nv_rs_rmapi_os_lock_user_pages"
-PIN_CALL = re.compile(rf"\b{PIN}\s*\(")
+IO_LOOKUP = "nv_rs_rmapi_os_lookup_user_io"
+PIN_CALL = re.compile(rf"\b({PIN}|{IO_LOOKUP})\s*\(")
 NODE_MUTEX = re.compile(
     r"\b(?:mutex_lock_interruptible\s*\(\s*&nv_rs_rmapi_lock\s*\)"
     r"|nv_rs_rmapi_lock_acquire_interruptible\s*\(\s*\))"
@@ -25,7 +26,7 @@ NATIVE_CALL = re.compile(
     r"\b(?:uvm_hw_(?!set_page_directory\b)\w+|(?:setup|teardown)_p2p_mailbox_pair)\s*\("
 )
 NODE_UNLOCK = re.compile(r"\bnv_rs_rmapi_node_unlock\s*\(\s*\)\s*;")
-UNPIN_TOKEN = r"\bnv_rs_rmapi_os_unlock_user_pages\s*\(\s*pp\s*\.\s*token\s*\)\s*;"
+UNPIN_TOKEN = r"\bnv_rs_os_desc_pin_release\s*\(\s*&\s*pp\s*\)\s*;"
 SIGNATURE = re.compile(
     r'\bpub\s+unsafe\s+extern\s+"C"\s+fn\s+nv_rs_uvm_iface_(\w+)\s*'
     r'\([^{}]*\)\s*(?:->\s*[^{}]+)?\{'
@@ -696,7 +697,7 @@ def rust_functions(source):
 
 def pin_calls(source):
     # Omit the helper's prototype and definition when counting actual calls.
-    return PIN_CALL.findall(re.sub(rf"\bu32\s+{PIN}\s*\(", "", source))
+    return PIN_CALL.findall(re.sub(rf"\bu32\s+(?:{PIN}|{IO_LOOKUP})\s*\(", "", source))
 
 
 def c_pin_calls(source):
@@ -716,16 +717,25 @@ def pin_window(body):
 
 def pin_call_error(source):
     body = c_body(source, "nv_rs_rmapi_ioctl")
-    if len(pin_calls(source)) != 1 or len(PIN_CALL.findall(body)) != 1:
-        return f"Expected exactly one call to {PIN}, in nv_rs_rmapi_ioctl"
+    calls = list(PIN_CALL.finditer(body))
+    for helper in (PIN, IO_LOOKUP):
+        if pin_calls(source).count(helper) != 1 or sum(m[1] == helper for m in calls) != 1:
+            return f"Expected exactly one call to {helper}, in nv_rs_rmapi_ioctl"
     start, lock = pin_window(body)
-    if not start <= PIN_CALL.search(body).start() < lock.start():
-        return "The page pin must follow the prepare unlock and precede the execute lock"
+    if not all(start <= call.start() < lock.start() for call in calls):
+        return "Both backing lookups must follow the prepare unlock and precede the execute lock"
+    if calls[0][1] != PIN:
+        return "The RAM pin must precede the fallback I/O lookup"
 
 
 def pin_sources(files):
-    name = re.compile(rb"\b" + PIN.encode() + rb"\b")
-    return [str(path.relative_to(ROOT)) for path, data in files if name.search(data)]
+    # Rust documentation may refer to either C helper. Calling one from the
+    # adapter would move a Linux mmap lock acquisition under the node mutex.
+    name = re.compile(rb"\b(?:" + PIN.encode() + b"|" + IO_LOOKUP.encode() + rb")\b")
+    return [
+        str(path.relative_to(ROOT)) for path, data in files
+        if name.search(data) and name.search(without_comments(data.decode("utf-8", "replace")).encode())
+    ]
 
 
 def cleanup_error(body):
@@ -733,9 +743,28 @@ def cleanup_error(body):
     if not label:
         return "Missing out label"
     cleanup = re.split(r"\breturn\b|^\s*\w+\s*:(?!:)", body[label.end():], maxsplit=1, flags=re.M)[0]
-    guard = r"\bif\s*\(\s*pp\s*\.\s*token\s*&&\s*!\s*pp\s*\.\s*taken\s*\)\s*"
-    if len(re.findall(UNPIN_TOKEN, body)) != 1 or not re.search(guard + r"(?:\{\s*)?" + UNPIN_TOKEN, cleanup):
+    exit_calls = list(re.finditer(UNPIN_TOKEN, cleanup))
+    if len(exit_calls) != 1:
         return "Missing guarded unpin of pp.token under out"
+    # Require the exit release to follow the last node unlock so release runs outside `nv_rs_rmapi_lock`.
+    unlocks = list(NODE_UNLOCK.finditer(body))
+    if not unlocks or label.end() + exit_calls[0].start() < unlocks[-1].end():
+        return "Exit release must follow last node unlock"
+    if unconditional_c_statement_pos(cleanup, UNPIN_TOKEN) is None:
+        return "Exit nv_rs_os_desc_pin_release(&pp) under out must be unconditional"
+    if re.search(r"\bnv_rs_rmapi_os_(?:unlock_user_pages|release_io_memory)\s*\(", body):
+        return "Direct release bypasses the descriptor ownership check"
+    # The only earlier release belongs to the failed NVOS32 reply pin. Do not
+    # depend on indentation, a fixed lookbehind length or the helper body text.
+    before_exit = body[:label.start()]
+    early = list(re.finditer(UNPIN_TOKEN, before_exit))
+    reject = c_if_block(
+        before_exit,
+        r"request\s*\.\s*command\s*==\s*0x4a\s*&&\s*!pp\s*\.\s*status\s*&&\s*"
+        r"nv_rs_desc_reply_pin\s*\([^;]*?\)",
+    )
+    if len(early) != 1 or reject is None or unconditional_c_statement_pos(reject[2], UNPIN_TOKEN) is None:
+        return "Expected one early release on NVOS32 reply-pin failure"
 
 
 def has_skip_condition(body):
@@ -1390,7 +1419,7 @@ class TestNodeLockOrder(unittest.TestCase):
             for path in directory.rglob("*"):
                 if path.suffix in (".c", ".h") and path not in (RMAPI_C, exempt):
                     source = path.read_text(encoding="utf-8", errors="replace")
-                    if PIN in source:
+                    if PIN in source or IO_LOOKUP in source:
                         self.assertFalse(c_pin_calls(source), str(path.relative_to(ROOT)))
         # Wide and Unicode C char literals containing `"` (e.g. `L'"'`, `u'"'`, `U'"'`, `u8'"'`)
         # must not desync string scanning in `without_comments` / `strip_string_literals` and
@@ -1425,8 +1454,10 @@ class TestNodeLockOrder(unittest.TestCase):
         )
 
     def test_pin_helper_checks_node_lock(self):
-        body = c_body(self.rmapi, PIN)
-        self.assertRegex(body, r"\blockdep_assert_not_held\s*\(\s*&nv_rs_rmapi_lock\s*\)")
+        for helper in (PIN, IO_LOOKUP):
+            with self.subTest(helper=helper):
+                body = c_body(self.rmapi, helper)
+                self.assertRegex(body, r"\blockdep_assert_not_held\s*\(\s*&nv_rs_rmapi_lock\s*\)")
 
     def test_no_pin_entry_in_src(self):
         offenders = pin_sources((p, p.read_bytes()) for p in (ROOT / "src").rglob("*") if p.is_file())
@@ -1438,28 +1469,99 @@ class TestNodeLockOrder(unittest.TestCase):
     def test_moving_pin_after_mutex_is_detected(self):
         self.assertIsNone(pin_call_error(self.rmapi))
         body = c_body(self.rmapi, "nv_rs_rmapi_ioctl")
-        call = re.search(rf"\b{PIN}\s*\([^;]*?\);", body)
-        self.assertIsNotNone(call, "Missing ioctl pre-pin")
-        moved = body[:call.start()] + "0;" + body[call.end():]
-        _, lock = pin_window(moved)
-        start = moved.index("{", lock.end()) + 1
-        end = start + len(block_body(moved, start)) + 1
-        mutated = moved[:end] + "\n" + call[0] + moved[end:]
-        self.assertIn("precede the execute lock", pin_call_error(self.rmapi.replace(body, mutated, 1)) or "")
+        for helper in (PIN, IO_LOOKUP):
+            with self.subTest(helper=helper):
+                call = re.search(rf"\b{helper}\s*\([^;]*?\);", body)
+                self.assertIsNotNone(call, "Missing ioctl pre-pin")
+                moved = body[:call.start()] + "0;" + body[call.end():]
+                _, lock = pin_window(moved)
+                start = moved.index("{", lock.end()) + 1
+                end = start + len(block_body(moved, start)) + 1
+                mutated = moved[:end] + "\n" + call[0] + moved[end:]
+                self.assertIn("precede the execute lock", pin_call_error(self.rmapi.replace(body, mutated, 1)) or "")
 
     def test_reintroducing_pin_extern_is_detected(self):
         path = ROOT / "src/nvidia/kernel/rmapi_memory.rs"
         memory = path.read_bytes()
         self.assertEqual(pin_sources([(path, memory)]), [])
-        mutated = memory + f'\nunsafe extern "C" {{ fn {PIN}(); }}\n'.encode()
-        self.assertEqual(pin_sources([(path, mutated)]), [str(path.relative_to(ROOT))])
+        for helper in (PIN, IO_LOOKUP):
+            with self.subTest(helper=helper):
+                mutated = memory + f'\nunsafe extern "C" {{ fn {helper}(); }}\n'.encode()
+                self.assertEqual(pin_sources([(path, mutated)]), [str(path.relative_to(ROOT))])
 
     def test_removing_exit_unpin_is_detected(self):
         body = c_body(self.rmapi, "nv_rs_rmapi_ioctl")
         self.assertIsNone(cleanup_error(body))
-        mutated, count = re.subn(UNPIN_TOKEN, ";", body)
+        # Removing the `out:` release must fail.
+        label = re.search(r"^\s*out\s*:", body, re.M)
+        self.assertIsNotNone(label)
+        mutated_out, count = re.subn(UNPIN_TOKEN, ";", body[label.start():])
         self.assertEqual(count, 1)
-        self.assertEqual(cleanup_error(mutated), "Missing guarded unpin of pp.token under out")
+        self.assertEqual(
+            cleanup_error(body[:label.start()] + mutated_out),
+            "Missing guarded unpin of pp.token under out",
+        )
+        # Adding an extra unguarded release before `out:` must fail.
+        extra = body[:label.start()] + "\n    nv_rs_os_desc_pin_release(&pp);\n" + body[label.start():]
+        self.assertIsNotNone(cleanup_error(extra))
+        self.assertIsNotNone(cleanup_error(re.sub(UNPIN_TOKEN, ";", body, count=1)))
+        for replacement in (
+            "if (pp.token) nv_rs_os_desc_pin_release(&pp);",
+            "if (foo()) { nv_rs_os_desc_pin_release(&pp); }",
+            "nv_rs_rmapi_os_unlock_user_pages(pp.token); nv_rs_os_desc_pin_release(&pp);",
+            "nv_rs_os_desc_pin_release(&pp); nv_rs_rmapi_node_unlock();",
+        ):
+            with self.subTest(replacement=replacement):
+                changed = re.sub(UNPIN_TOKEN, replacement, body[label.start():])
+                self.assertIsNotNone(cleanup_error(body[:label.start()] + changed))
+
+    def test_production_os_desc_pin_release_behavior(self):
+        raw = RMAPI_C.read_text(encoding="utf-8")
+        rel_start = raw.index("static void nv_rs_os_desc_pin_release(")
+        rel_end = raw.index("\n}\n", rel_start) + 3
+        helper = raw[rel_start:rel_end]
+        pin = raw.index("#define NV_RS_OS_DESC_PIN_NONE")
+        pin_type = raw[pin:raw.index("\n};", pin) + 3]
+        program = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+{pin_type}
+static int g_ram_unlocks, g_io_releases;
+static u64 g_last_ram, g_last_io;
+static void nv_rs_rmapi_os_unlock_user_pages(u64 tok) {{ g_ram_unlocks++; g_last_ram = tok; }}
+static void nv_rs_rmapi_os_release_io_memory(u64 tok) {{ g_io_releases++; g_last_io = tok; }}
+{helper}
+int main(void) {{
+    nv_rs_os_desc_pin_release(NULL);
+    struct nv_rs_os_desc_pin empty = {{ 0 }};
+    nv_rs_os_desc_pin_release(&empty);
+    struct nv_rs_os_desc_pin taken_ram = {{ .token = 11, .taken = true, .kind = NV_RS_OS_DESC_PIN_USER_PAGES }};
+    struct nv_rs_os_desc_pin taken_io = {{ .token = 22, .taken = true, .kind = NV_RS_OS_DESC_PIN_IO_MEMORY }};
+    nv_rs_os_desc_pin_release(&taken_ram);
+    nv_rs_os_desc_pin_release(&taken_io);
+    assert(g_ram_unlocks == 0 && g_io_releases == 0);
+    assert(taken_ram.token == 11 && taken_io.token == 22);
+    struct nv_rs_os_desc_pin ram = {{ .token = 33, .taken = false, .kind = NV_RS_OS_DESC_PIN_USER_PAGES }};
+    nv_rs_os_desc_pin_release(&ram);
+    assert(g_ram_unlocks == 1 && g_last_ram == 33 && g_io_releases == 0);
+    assert(ram.token == 0 && ram.kind == NV_RS_OS_DESC_PIN_NONE);
+    nv_rs_os_desc_pin_release(&ram);
+    assert(g_ram_unlocks == 1 && g_io_releases == 0);
+    struct nv_rs_os_desc_pin io = {{ .token = 44, .taken = false, .kind = NV_RS_OS_DESC_PIN_IO_MEMORY }};
+    nv_rs_os_desc_pin_release(&io);
+    assert(g_ram_unlocks == 1 && g_io_releases == 1 && g_last_io == 44);
+    assert(io.token == 0 && io.kind == NV_RS_OS_DESC_PIN_NONE);
+    nv_rs_os_desc_pin_release(&io);
+    assert(g_ram_unlocks == 1 && g_io_releases == 1);
+    return 0;
+}}
+"""
+        run_c_harness("os_desc_pin_release", program)
 
     def test_s2_teardown_uses_rm_and_bridge_closures(self):
         for name in RM_STEP:
@@ -2715,7 +2817,13 @@ static bool nv_rs_hmm_devmem_has_roots(struct nv_rs_hmm_devmem *devmem) { (void)
 static struct nv_rs_hmm_root *nv_rs_hmm_root_alloc(void) { return NULL; }
 static void nv_rs_hmm_root_free(struct nv_rs_hmm_root *root) { (void)root; }
 static void nv_rs_hmm_kept_release(u32 gpu_id) { (void)gpu_id; }
-static u32 g_stopped_gpu;
+static u32 g_stopped_gpu, g_io_stops;
+void nv_rs_rmapi_retry_io_retire_for_gpu_checked(u32 gpu_id, bool hardware_quiesced)
+{
+    assert(nv_rs_uvm_lock.locked && g_rmapi_lock);
+    assert(hardware_quiesced && gpu_id == g_stopped_gpu);
+    ++g_io_stops;
+}
 static void nv_rs_uvm_lost_trees_stopped(u32 gpu_id) { assert(nv_rs_uvm_lock.locked); g_stopped_gpu = gpu_id; }
 static int nv_rs_hmm_devmem_get(u32 gpu_id, u64 size, struct nv_rs_hmm_devmem **out) {
     (void)gpu_id; (void)size; (void)out; return -EFAULT;
@@ -3489,8 +3597,12 @@ int main(void) {
     g_file_init_rc = 0;
 
     /* 14. The confirmed stop of a GPU tells its lost page trees, under nv_rs_uvm_lock. */
+    nv_rs_rmapi_node_lock();
     nv_rs_uvm_hmm_gpu_quiesced(7);
-    assert(g_stopped_gpu == 7 && !nv_rs_uvm_lock.locked);
+    assert(g_stopped_gpu == 7 && g_io_stops == 1 && !nv_rs_uvm_lock.locked);
+    nv_rs_uvm_gpu_io_quiesced_under_rm(8);
+    assert(g_stopped_gpu == 8 && g_io_stops == 2 && !nv_rs_uvm_lock.locked);
+    nv_rs_rmapi_node_unlock();
 
     reset_trace();
     assert(nv_rs_uvm_release_entry(&inode, &f1) == 0);

@@ -155,7 +155,7 @@ static const struct kernel_param_ops nv_rs_sleep_save_vram_ops = {
 module_param_cb(sleep_save_vram, &nv_rs_sleep_save_vram_ops, &sleep_save_vram, 0644);
 MODULE_PARM_DESC(sleep_save_vram, "Save the video memory and the GSP-RM state of a GPU to system memory during suspend and hibernation, so the programs on it survive: 1 = if a CUDA program uses it, 2 = whatever uses it (GB20x with 580, AD10x with 615; experimental; default: 0)");
 
-static inline bool nv_rs_rtd3_active(void)
+__maybe_unused static inline bool nv_rs_rtd3_active(void)
 {
 /* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
@@ -520,8 +520,10 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * GSP-RM session are torn down under nv_rs_rmapi_node_lock BEFORE
      * nv_rs_gpu_owner_remove() retires PCI access. */
     {
+        struct nv_rs_pci *lease;
         u64 session_id = nv_rs_gpu_owner_session_id(owner);
         bool runtime_stopped = false;
+        bool teardown_ok;
         int stop_err = nv_rs_gpu_owner_runtime_stop_detail(owner, &runtime_stopped);
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
         int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
@@ -541,28 +543,28 @@ static void nv_rs_remove(struct pci_dev *pdev)
         /* A teardown that failed may have left the firmware able to keep writing through the
          * ctxdmas it still owns.  Parked display buffers of this PCI session must then not be
          * returned to the allocator, including by the drain that runs when this module unloads. */
-        if (!nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, session_id,
-                                                   stop_err == 0 && clean_err == 0))
+        teardown_ok = stop_err == 0 && clean_err == 0;
+        if (!nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, session_id, teardown_ok))
             dev_warn(&pdev->dev,
                      "modeset DMA quiescence verdict table full during remove for GPU 0x%x\n",
                      gpu_id);
         nv_rs_modeset_clear_disp_instmem(gpu_id);
-    }
+
+        lease = nv_rs_gpu_owner_pci_get(owner);
+        if (lease) {
 #ifndef NV_RS_PCI_TEST_EDU
-    {
-        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+            if (!nv_rs_rmapi_defer_pci_dma_unmap(lease)) {
+                bool quiesced = teardown_ok &&
+                    nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_NONE;
 
-        if (lease) {
-            if (!nv_rs_rmapi_defer_pci_dma_unmap(lease))
+                /* Retained BARs need a confirmed DMA stop before retirement (SD-323). */
+                if (!quiesced)
+                    nv_rs_rmapi_keep_unquiesced_io_dma(lease);
                 nv_rs_rmapi_unmap_pci_dma(lease);
-            nv_rs_pci_put(lease);
-        }
-    }
+                if (quiesced)
+                    nv_rs_rmapi_gpu_io_quiesced_unlocked(gpu_id);
+            }
 #endif
-    {
-        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-
-        if (lease) {
             nv_rs_pci_pm_holds_retire_all(lease);
             nv_rs_pci_put(lease);
         }

@@ -9,7 +9,7 @@ them into GB20x PTEs unchanged. On an RTX 5070 Ti (GB203) the first depth-tested
 eglgears/KWin rendered nothing.
 
 The kernel crate (`src/nvidia/kernel`) is not built by `cargo test`, so this checks the routing
-in source: each of the three backings in `map_dma_ga10x()` (Video, System, UserPages) must pass
+in source. Each backing in `map_dma_ga10x()` (Video, System, UserPages, IoMemory) must pass
 its resolved kind through `gpu_pte_kind()`, which applies `gmk_only_kind()` on GB20x.
 """
 import re
@@ -33,18 +33,22 @@ class Gb20xPteKinds(unittest.TestCase):
     def setUpClass(cls):
         cls.route = ROUTE.read_text()
         cls.map_dma = fn_body(cls.route, "map_dma_ga10x")
+        # System and UserPages share an arm. Only collect variants in its
+        # pattern, so a nested matches! on System cannot split the body.
+        cls.arms = {}
+        for pattern, body in re.findall(
+            r"^        ((?:\w+::)*Backing::[^=]+?)\s*=>\s*\{(.*?)^        \}",
+            cls.map_dma, re.M | re.S,
+        ):
+            for name in re.findall(r"\bBacking::(\w+)", pattern):
+                cls.arms[name] = body
 
     def test_map_dma_found(self):
         self.assertTrue(self.map_dma)
 
     def test_every_backing_filters_its_kind(self):
-        arms = re.split(r"nv_rs_core::rmapi::memory::Backing::", self.map_dma)[1:]
-        names = [a.split(" ", 1)[0].split("{", 1)[0] for a in arms]
-        for want in ("Video", "System", "UserPages"):
-            self.assertIn(want, names)
-        for name, arm in zip(names, arms):
-            if name not in ("Video", "System", "UserPages"):
-                continue
+        self.assertEqual(set(self.arms), {"Video", "System", "UserPages", "IoMemory"})
+        for name, arm in self.arms.items():
             resolved = arm.find("resolve_mapping_pte_attrs(")
             filtered = arm.find("let kind = gpu_pte_kind(g, kind);")
             self.assertNotEqual(resolved, -1, name)
@@ -52,11 +56,12 @@ class Gb20xPteKinds(unittest.TestCase):
             self.assertLess(resolved, filtered, name)
 
     def test_system_backing_resolves_from_its_own_kind(self):
-        arm = self.map_dma.split("nv_rs_core::rmapi::memory::Backing::System", 1)[1]
-        m = re.search(r"resolve_mapping_pte_attrs\((.*?)\)", arm, re.S)
-        assert m is not None, "System arm does not resolve its kind"
-        args = [a.strip() for a in m.group(1).split(",") if a.strip()]
-        self.assertEqual(args[5], "pte_kind", "backing kind of a system memory map")
+        for name in ("System", "UserPages", "IoMemory"):
+            with self.subTest(backing=name):
+                m = re.search(r"resolve_mapping_pte_attrs\((.*?)\)", self.arms[name], re.S)
+                self.assertIsNotNone(m)
+                args = [a.strip() for a in m.group(1).split(",") if a.strip()]
+                self.assertEqual(args[5], "pte_kind", "backing kind of a system memory map")
 
     def test_filter_is_gmk_only_on_gb20x(self):
         helper = fn_body(self.route, "gpu_pte_kind")

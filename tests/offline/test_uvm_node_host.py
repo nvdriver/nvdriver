@@ -703,6 +703,7 @@ MOCK_HEADERS: dict[str, str] = {
             int hmm_kept_release_calls;
             int vid_area_lost_calls;
             int lost_trees_stopped_calls;
+            int io_stop_calls;
 
             /* Procfs mocks */
             bool proc_tree_exists_ret;
@@ -1732,6 +1733,12 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.default_dma_calls++;
     }
     bool nv_rs_dev_has_translating_iommu(struct device *dev) { return dev && dev->translating_iommu; }
+    void nv_rs_rmapi_retry_io_retire_for_gpu_checked(u32 gpu_id, bool hardware_quiesced)
+    {
+        assert(gpu_id == 1 && hardware_quiesced);
+        assert(M.lost_trees_stopped_calls == M.io_stop_calls + 1);
+        M.io_stop_calls++;
+    }
     size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
     {
         assert(M.rmapi_node_locked == 0);
@@ -3443,7 +3450,7 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.hmm_pfn_put_calls == 2);
         assert(M.hmm_pfn_get_calls == M.hmm_pfn_put_calls);
         assert(M.hmm_dma_unmap_calls == M.hmm_dma_map_calls);
-        assert(M.lost_trees_stopped_calls == 1);
+        assert(M.lost_trees_stopped_calls == 1 && M.io_stop_calls == 1);
         assert(M.hmm_kept_release_calls == 1);
 
         /* Procfs: stock nvidia_uvm LIVE in module_kset suppresses root creation */

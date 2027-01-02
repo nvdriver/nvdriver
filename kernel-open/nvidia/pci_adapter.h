@@ -120,6 +120,11 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
 /* Takes a PCI reference for the deferred LiveEngine DMA handoff. */
 void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *pci);
+/* Before mark_removed, keep this binding until its transactions drain or it disconnects.
+ * The callback runs outside the PCI access lock. False keeps this binding and
+ * its stop proof pinned for the backing reclaim worker. */
+void nv_rs_pci_retain_peer_io(struct nv_rs_pci *pci, bool (*drained)(struct nv_rs_pci *));
+bool nv_rs_pci_retry_peer_io(void);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present);
 /* Read-only target config access. Missing target is ENOENT, disconnected owner

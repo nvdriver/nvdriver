@@ -44,6 +44,15 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_alloc_rusd(gpu_id: u32, count: u64, token_out: *mut u64, dma_out: *mut u64)
     -> u32;
     fn nv_rs_rmapi_os_unlock_user_pages(token: u64);
+    fn nv_rs_rmapi_os_io_memory_phys(token: u64, phys_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_register_io_memory(
+        gpu_id: u32,
+        token: u64,
+        writable: bool,
+        dma_base_out: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_unregister_io_memory(gpu_id: u32, token: u64);
+    fn nv_rs_rmapi_os_release_io_memory(token: u64);
     fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rmapi_os_kernel_unmap(token: u64);
@@ -192,7 +201,20 @@ unsafe extern "C" {
         prev_out: *mut u32,
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
-    fn nv_rs_rmapi_os_page_dma_batch(gpu_id: u32, token: u64, start_page: u64, count: u64, dmas_out: *mut u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_page_dma_batch(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dmas_out: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_dma_single_seg(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dma_base_out: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_os_page_structs(token: u64, out: *mut *mut c_void, count: *mut u32) -> u32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
@@ -203,6 +225,57 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_pages_wc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
+}
+
+/// Resolve one DMA extent. A failed optional probe can still permit smaller
+/// batched lookups (see `nv_rs_rmapi_os_dma_single_seg` in rmapi_node.c).
+pub(crate) fn dma_single_seg(
+    gpu: u32,
+    token: OsToken,
+    page: u64,
+    count: u64,
+) -> Result<u64, NvStatus> {
+    let mut base = 0u64;
+    // SAFETY: the C side serializes the lookup and writes only the live local on success.
+    match unsafe { nv_rs_rmapi_os_dma_single_seg(gpu, token, page, count, &mut base) } {
+        0 => Ok(base),
+        error => Err(NvStatus(error)),
+    }
+}
+
+/// Check the entire extent before the native or GSP MMU path encodes its addresses.
+pub(crate) fn sysmem_dma_span_valid(base: u64, bytes: u64) -> bool {
+    use nv_rs_core::mmu::v2_map::{PAGE_4K, SYSMEM_PHYS_LIMIT};
+    base.is_multiple_of(PAGE_4K) && base <= SYSMEM_PHYS_LIMIT && bytes <= SYSMEM_PHYS_LIMIT - base
+}
+
+pub(crate) fn page_dma_batch(gpu: u32, token: OsToken, page: u64, out: &mut [u64]) -> u32 {
+    // SAFETY: `out` provides the requested number of writable DMA addresses.
+    unsafe { nv_rs_rmapi_os_page_dma_batch(gpu, token, page, out.len() as u64, out.as_mut_ptr()) }
+}
+
+/// Fetches DMA addresses for `out.len()` pages starting at `start_page`, adaptively halving
+/// the batch size on `NO_MEMORY` (which `nv_rs_rmapi_os_page_dma_batch` returns if the
+/// per-call scan budget is exhausted on a 512-page batch) and propagating exact `NvStatus`.
+pub(crate) fn fetch_window_dmas(
+    start_page: u64,
+    out: &mut [u64],
+    fetch: &mut impl FnMut(u64, &mut [u64]) -> u32,
+) -> Result<(), NvStatus> {
+    let mut done = 0usize;
+    let mut chunk = out.len();
+    while done < out.len() {
+        let step = chunk.min(out.len() - done);
+        let rc = fetch(start_page + done as u64, &mut out[done..done + step]);
+        if rc == 0 {
+            done += step;
+        } else if rc == status::NO_MEMORY.0 && step > 1 {
+            chunk = (step / 2).max(1);
+        } else {
+            return Err(NvStatus(rc));
+        }
+    }
+    Ok(())
 }
 
 /// Alloc-lock-synchronized (`nv_rs_rmapi_alloc_lock`) sysmem write. A DMA unmap in flight neither refuses nor undoes it
@@ -672,12 +745,63 @@ impl OsMemory for KernelOs {
         // SAFETY: the token is looked up, not dereferenced; the C helper takes nv_rs_rmapi_alloc_lock itself.
         unsafe { nv_rs_rmapi_os_unlock_user_pages(pages) }
     }
-    /// The ioctl asks `os_lookup_user_io_memory`'s question before the node mutex is taken
-    /// (`nv_rs_rmapi_os_lookup_user_io`, which needs the mmap lock): a range it found in an I/O
-    /// mapping arrives as NOT_SUPPORTED (stock divergence SD-323), so one asked here is not in one,
-    /// and the answer is stock's NV_ERR_INVALID_ADDRESS.
+    /// Only the ioctl can validate an I/O mapping (stock divergence SD-323: cooperative BAR
+    /// provider lookup). Its VMA walk takes `mmap_read_lock` before the node mutex, which is
+    /// already held here.
     fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
         status::INVALID_ADDRESS
+    }
+    fn io_memory_phys(&self, token: OsToken) -> Result<u64, NvStatus> {
+        let mut phys = 0u64;
+        // SAFETY: `phys` is writable and the helper looks up `token` under `nv_rs_rmapi_alloc_lock`.
+        match unsafe { nv_rs_rmapi_os_io_memory_phys(token, &mut phys) } {
+            0 => Ok(phys),
+            err => Err(NvStatus(err)),
+        }
+    }
+    fn register_io_memory(
+        &mut self,
+        gpu: u32,
+        token: OsToken,
+        writable: bool,
+    ) -> Result<u64, NvStatus> {
+        let mut dma_base = 0u64;
+        // SAFETY: `dma_base` is writable and the helper validates the GPU and token.
+        match unsafe { nv_rs_rmapi_os_register_io_memory(gpu, token, writable, &mut dma_base) } {
+            0 => Ok(dma_base),
+            err => Err(NvStatus(err)),
+        }
+    }
+    fn unregister_io_memory(&mut self, gpu: u32, token: OsToken) {
+        // SAFETY: The helper looks up the token by value under `nv_rs_rmapi_alloc_lock`.
+        unsafe { nv_rs_rmapi_os_unregister_io_memory(gpu, token) }
+    }
+    fn release_io_memory(&mut self, token: OsToken) {
+        // SAFETY: The helper drops the token's reference under `nv_rs_rmapi_alloc_lock`.
+        unsafe { nv_rs_rmapi_os_release_io_memory(token) }
+    }
+    fn peer_mapping_override(
+        &self,
+        _gpu: u32,
+        domain: u32,
+        bus: u8,
+        slot: u8,
+        function: u8,
+    ) -> u32 {
+        let (_, global, per_device) = crate::irq::module_registry_options();
+        let addr = nv_rs_core::gpu::gv100::load::access::PciAddress {
+            domain,
+            bus,
+            slot,
+            function,
+        };
+        nv_rs_core::gpu::registry_options::device_dword(
+            global,
+            per_device,
+            addr,
+            b"PeerMappingOverride",
+        )
+        .unwrap_or(0)
     }
     fn register_user_pages(
         &mut self,
@@ -1850,10 +1974,28 @@ pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> 
     retire_dma_record(DmaMapLedger::pop_for_alloc_record(slots.as_mut_slice(), alloc_ptr as usize))
 }
 
+/// # Safety
+/// Caller holds the allocation lock. The predicate may inspect the record's live
+/// allocation and DMA map but must not re-enter the registry or change either object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
+pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(
+    dev_ptr: *mut c_void,
+    eligible: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool>,
+) -> *mut c_void {
+    // SAFETY: the allocation lock gives exclusive access to the ledger.
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    retire_dma_record(DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize))
+    let mut cursor = 0;
+    retire_dma_record(DmaMapLedger::pop_for_retirement_if(
+        slots.as_mut_slice(),
+        dev_ptr as usize,
+        &mut cursor,
+        |rec| {
+            eligible.is_none_or(|check| {
+                // SAFETY: both pointers are live under the allocation lock; see caller contract.
+                unsafe { check(rec.alloc_ptr as *mut c_void, rec.dm_ptr as *mut c_void) }
+            })
+        },
+    ))
 }
 
 #[unsafe(no_mangle)]

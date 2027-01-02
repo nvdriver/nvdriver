@@ -48,6 +48,7 @@ from pci_driver_param_mocks import (
 MOCK_TYPES_H = """\
 #ifndef _MOCK_LINUX_TYPES_H
 #define _MOCK_LINUX_TYPES_H
+#define __maybe_unused __attribute__((unused))
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -583,6 +584,7 @@ struct mock_state {
     bool diag_wait_ok;
     int runtime_stop_calls;
     int runtime_stop_ret;
+    int rmapi_stop_ret;
     int runtime_stop_bounded_calls;
     bool runtime_stop_bounded_ok;
     int runtime_start_calls;
@@ -620,6 +622,11 @@ struct mock_state {
     int verify_alive_fail_on_call;
     int verify_alive_calls;
     int suspend_cleanup_calls;
+    int suspend_cleanup_ret;
+    bool defer_dma_unmap;
+    int dma_unmap_calls;
+    int io_quiesced_calls;
+    int io_keep_calls;
     int teardown_skipped_calls;
     int forget_heap_zero_calls;
     u32 quarantine_state;
@@ -1060,7 +1067,7 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
     (void)pdev; (void)owner;
     return 0;
 }
-int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev, bool *out_stopped) { (void)pdev; if (out_stopped) *out_stopped = false; return 0; }
+int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev, bool *out_stopped) { (void)pdev; if (out_stopped) *out_stopped = false; return M.rmapi_stop_ret; }
 void nv_rs_rmapi_node_release_power_slot(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled) {
     (void)gpu_id;
@@ -1080,8 +1087,20 @@ void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume) {
 }
 void nv_rs_rmapi_fail_user_mappings(u32 gpu_id) { (void)gpu_id; M.fail_user_mappings_calls++; }
 void nv_rs_rmapi_engine_events_later(void) { M.engine_events_later_calls++; }
-bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci) { (void)pci; return false; }
-void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci) { (void)pci; }
+bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci) { (void)pci; return M.defer_dma_unmap; }
+void nv_rs_rmapi_keep_unquiesced_io_dma(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    /* Retained peer I/O maps leave the registry before the device's maps are unmapped. */
+    assert(M.dma_unmap_calls == 0);
+    M.io_keep_calls++;
+}
+void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci) { (void)pci; M.dma_unmap_calls++; }
+void nv_rs_rmapi_gpu_io_quiesced_unlocked(u32 gpu_id)
+{
+    assert(gpu_id == 0x100 && M.dma_unmap_calls == 1);
+    M.io_quiesced_calls++;
+}
 void nv_rs_rmapi_stop_backing_reclaim(void) {}
 const char *nv_rs_rmapi_selected_profile(void) { return "r580"; }
 bool nv_rs_rmapi_driver_version_supported(void) { return true; }
@@ -1224,7 +1243,7 @@ int nv_rs_gpu_pm_verify_alive(void *storage) {
 int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing) {
     (void)gpu_id; (void)removing;
     M.suspend_cleanup_calls++;
-    return 0;
+    return M.suspend_cleanup_ret;
 }
 void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id) { (void)gpu_id; M.teardown_skipped_calls++; }
 bool nv_rs_gpu_owner_aer_quarantine_diagnostic(struct nv_rs_gpu_owner *o, unsigned long deadline)
@@ -1569,6 +1588,45 @@ static void test_system_sleep_with_omitted_gpu(void)
     memset(&I, 0, sizeof(I));
     M.iter_dev = M.iter_dev2 = NULL;
     M.asleep_id = 0;
+}
+
+static void test_remove_peer_io_quiescence(void)
+{
+    /* Only a confirmed stop and immediate PCI DMA unmap permit peer retirement. Without a
+     * confirmed stop, retained peer I/O maps are kept mapped before the device's unmap. */
+    static const struct {
+        int rmapi_error, stop_error, cleanup_error;
+        u32 quarantine;
+        bool defer;
+        int expected_notifications;
+        int expected_keeps;
+    } cases[] = {
+        { 0, 0, 0, 0, false, 1, 0 },
+        { -EIO, 0, 0, 0, false, 0, 1 },
+        { 0, -EIO, 0, 0, false, 0, 1 },
+        { 0, 0, -EIO, 0, false, 0, 1 },
+        { 0, 0, 0, 2, false, 0, 1 }, /* NV_RS_PM_QUARANTINE_PERMANENT */
+        { 0, 0, 0, 0, true, 0, 0 },
+        { 0, -EIO, 0, 0, true, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct pci_dev pdev;
+        struct pci_bus bus;
+
+        reset_mock();
+        init_test_pdev(&pdev, &bus);
+        assert(M.registered_drv->probe(&pdev, NULL) == 0);
+        M.rmapi_stop_ret = cases[i].rmapi_error;
+        M.runtime_stop_ret = cases[i].stop_error;
+        M.suspend_cleanup_ret = cases[i].cleanup_error;
+        M.quarantine_state = cases[i].quarantine;
+        M.defer_dma_unmap = cases[i].defer;
+        M.registered_drv->remove(&pdev);
+        assert(M.runtime_stop_calls == 1 && M.suspend_cleanup_calls == 1);
+        assert(M.dma_unmap_calls == !cases[i].defer);
+        assert(M.io_quiesced_calls == cases[i].expected_notifications);
+        assert(M.io_keep_calls == cases[i].expected_keeps);
+    }
 }
 
 static void test_pmops_prepare(void)
@@ -2055,6 +2113,7 @@ int main(void)
     test_rtd3_probe_and_remove();
     test_idle_sleep();
     test_system_sleep_with_omitted_gpu();
+    test_remove_peer_io_quiescence();
     test_pmops_prepare();
     test_system_suspend_resume_and_errors();
     test_s2idle_keep_gpu();

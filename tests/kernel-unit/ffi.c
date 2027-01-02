@@ -2583,22 +2583,47 @@ UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_drop_revoked_dmabuf_pins, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u32 *, u64 *)
 static _Thread_local bool test_page_dma_batch;
-void nv_rs_test_page_dma_batch(bool on) { test_page_dma_batch = on; }
+static _Thread_local u32 test_dma_probe_status, test_dma_batch_calls;
+static _Thread_local u64 test_dma_batch_limit;
+
+void nv_rs_test_dma_fragmented(u32 probe_status, u64 max_pages)
+{
+    test_dma_probe_status = probe_status;
+    test_dma_batch_limit = max_pages;
+    test_dma_batch_calls = 0;
+}
+
+void nv_rs_test_page_dma_batch(bool on)
+{
+    test_page_dma_batch = on;
+    nv_rs_test_dma_fragmented(0, UINT64_MAX);
+}
+
+u32 nv_rs_test_dma_batch_calls(void) { return test_dma_batch_calls; }
+
 u32 nv_rs_rmapi_os_page_dma_batch(u32, u64 token, u64 start, u64 count, u64 *out)
 {
     if (!test_page_dma_batch) {
         fputs("unexpected kernel call: nv_rs_rmapi_os_page_dma_batch\n", stderr);
         abort();
     }
+    test_dma_batch_calls++;
+    if (count > test_dma_batch_limit)
+        return 0x51; /* NV_ERR_NO_MEMORY from a bounded lookup */
+    /* Leave a gap after every page for fragmented mappings. */
     for (u64 i = 0; i < count; i++)
-        out[i] = token + (start + i) * 0x1000;
+        out[i] = token + (start + i) * (test_dma_probe_status ? 0x2000 : 0x1000);
     return 0;
 }
-/* The same contiguous addresses as the batch above, in one answer. */
-u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu, u64 token, u64 start, u64 count, u64 *base)
+
+u32 nv_rs_rmapi_os_dma_single_seg(u32, u64 token, u64 start, u64, u64 *base)
 {
-    (void)count;
-    return nv_rs_rmapi_os_page_dma_batch(gpu, token, start, 1, base);
+    if (!test_page_dma_batch)
+        return 0x56;
+    if (test_dma_probe_status)
+        return test_dma_probe_status;
+    *base = token + start * 0x1000;
+    return 0;
 }
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_peek_batch, u32, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_structs, u64, void **, u32 *)
@@ -2610,9 +2635,10 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_release_cap, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_release_retained, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_retain_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unlock_user_pages, u64)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_io_memory_phys, u64, u64 *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_register_io_memory, u32, u64, bool, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
 /* managed mmap: identity DMA; chunk allocation with an injectable failure after half of one chunk */
@@ -2923,4 +2949,45 @@ void nv_rs_irq_msix_boot_timeout(void *pci, uint8_t progress)
 {
     (void)pci;
     (void)progress;
+}
+
+static void (*fixture_io_quiesced_hook)(u32 gpu_id, bool locked);
+void fixture_io_quiesced_set_hook(void (*hook)(u32 gpu_id, bool locked))
+{
+    fixture_io_quiesced_hook = hook;
+}
+void nv_rs_rmapi_gpu_io_quiesced_locked(u32 gpu_id)
+{
+    if (fixture_io_quiesced_hook)
+        fixture_io_quiesced_hook(gpu_id, true);
+}
+void nv_rs_rmapi_gpu_io_quiesced_unlocked(u32 gpu_id)
+{
+    if (fixture_io_quiesced_hook)
+        fixture_io_quiesced_hook(gpu_id, false);
+}
+void nv_rs_rmapi_retire_pci_dma(void *pci)
+{
+    if (!fixture_io_quiesced_hook) {
+        fprintf(stderr, "unexpected kernel call: nv_rs_rmapi_retire_pci_dma\n");
+        abort();
+    }
+    (void)pci;
+}
+void nv_rs_rmapi_os_unregister_io_memory(u32 gpu_id, u64 token)
+{
+    if (!fixture_io_quiesced_hook) {
+        fprintf(stderr, "unexpected kernel call: nv_rs_rmapi_os_unregister_io_memory\n");
+        abort();
+    }
+    (void)gpu_id;
+    (void)token;
+}
+void nv_rs_rmapi_os_release_io_memory(u64 token)
+{
+    if (!fixture_io_quiesced_hook) {
+        fprintf(stderr, "unexpected kernel call: nv_rs_rmapi_os_release_io_memory\n");
+        abort();
+    }
+    (void)token;
 }

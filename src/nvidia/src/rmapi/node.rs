@@ -18,7 +18,10 @@ use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::escape::{self, Route};
 use crate::rmapi::event;
 use crate::rmapi::gpu::{Bound, CeState, DmaMapRecord, GpuClasses, Kind};
-use crate::rmapi::memory::{self, Backing, MappingContext, NoOs, OsDescPin, OsMemory};
+use crate::rmapi::memory::{
+    self, Backing, IoRevokeDecision, MappingContext, NoOs, OsDescPin, OsDescTaken, OsMemory,
+    OsToken,
+};
 use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::r620_translate;
@@ -2189,6 +2192,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Backing::Virtual { .. }
                 | Backing::QuarantinedVirtual { .. }
                 | Backing::UserPages { .. }
+                | Backing::IoMemory { .. }
         ) {
             return status::NOT_SUPPORTED;
         }
@@ -2828,7 +2832,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if map_len_aligned != 0
             && !matches!(
                 backing,
-                Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
+                Backing::System { .. }
+                    | Backing::UserPages { .. }
+                    | Backing::IoMemory { .. }
+                    | Backing::Video { .. }
             )
         {
             return status::INVALID_ARGUMENT;
@@ -3495,6 +3502,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         phys_size: u64,
         phys_backing: Backing,
     ) -> Result<MemMapperMapPin, NvStatus> {
+        // stock divergence SD-323: Memory Mapper (0x00fe) MAP refuses peer I/O memory.
+        if matches!(phys_backing, Backing::IoMemory { .. }) {
+            return Err(status::NOT_SUPPORTED);
+        }
         let end = va.checked_add(size).ok_or(status::INVALID_ARGUMENT)?;
         if self
             .classes
@@ -3671,50 +3682,38 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine.clear_last_map_unconfirmed(plan.gpu);
         let st = match backing {
             Backing::System {
-                pages,
-                gpu_cacheable,
-                shared,
-                pte_kind,
-                ..
-            } => {
-                if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                    plan.turing_plus,
-                    plan.flags,
-                    plan.kind_override,
-                    true,
-                    gpu_cacheable,
-                    pte_kind,
-                    plan.virt_kind,
-                ) {
-                    engine.map_space_sysmem_with_flags(
-                        plan.gpu,
-                        plan.space_pdb,
-                        plan.va_aligned,
-                        pages,
-                        plan.mem_off_aligned / 0x1000,
-                        plan.map_len.div_ceil(0x1000),
-                        pte_kind,
-                        // shared pages and a GPU's RUSD buffer (written by GSP-RM) map read-only
-                        read_only || shared || self.classes.rusd.is_buffer(plan.mem.gpu, pages),
-                        volatile,
-                        plan.dma_sparse,
-                    )
-                } else {
-                    status::INVALID_ARGUMENT
-                }
+                pages, pte_kind, ..
             }
-            Backing::UserPages {
-                pages,
-                gpu_cacheable,
+            | Backing::UserPages {
+                pages, pte_kind, ..
+            }
+            | Backing::IoMemory {
+                token: pages,
                 pte_kind,
                 ..
             } => {
+                let (cacheable, force_volatile, extra_ro) = match backing {
+                    Backing::System {
+                        gpu_cacheable,
+                        shared,
+                        ..
+                    } => (
+                        gpu_cacheable,
+                        false,
+                        // shared pages and a GPU's RUSD buffer (written by GSP-RM) map read-only
+                        shared || self.classes.rusd.is_buffer(plan.mem.gpu, pages),
+                    ),
+                    Backing::UserPages { gpu_cacheable, .. } => (gpu_cacheable, false, false),
+                    // BAR accesses bypass the GPU cache even when NVOS46 requests snooping.
+                    Backing::IoMemory { .. } => (false, true, false),
+                    _ => unreachable!(),
+                };
                 if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
                     plan.turing_plus,
                     plan.flags,
                     plan.kind_override,
                     true,
-                    gpu_cacheable,
+                    cacheable,
                     pte_kind,
                     plan.virt_kind,
                 ) {
@@ -3726,8 +3725,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         plan.mem_off_aligned / 0x1000,
                         plan.map_len.div_ceil(0x1000),
                         pte_kind,
-                        read_only,
-                        volatile,
+                        memory::dma_map_effective_read_only(&plan.mem, read_only, false)
+                            || extra_ro,
+                        force_volatile || volatile,
                         plan.dma_sparse,
                     )
                 } else {
@@ -4719,20 +4719,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             // NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR (27): translates to NV01_MEMORY_SYSTEM_OS_DESCRIPTOR (0x71).
             27 => {
-                let Some(range) = memory::os_desc_prepin(escape::RM_VID_HEAP_CONTROL, top) else {
-                    return status::NOT_SUPPORTED;
+                let range = match memory::os_descriptor_nvos32(top) {
+                    Ok(range) => range,
+                    Err(st) => return st,
                 };
                 let Some(pin) = os_desc else {
                     return status::NOT_SUPPORTED;
                 };
-                let token = match pin.take(range.address, range.pages, range.writable) {
-                    Ok(token) => token,
+                let taken = match pin.take_desc(range.address, range.pages, range.writable) {
+                    Ok(taken) => taken,
                     Err(st) => return st,
                 };
-                let pinned = Caller {
-                    pinned: true,
-                    ..*caller
-                };
+                let (token, desc_type) = taken.token_and_type();
                 let flags = word(top, 0x30);
                 let h_mem = if (flags & FLAG_HANDLE_PROVIDED) != 0 {
                     word(top, 0x28)
@@ -4744,33 +4742,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 set_word(&mut block, 4, flags);
                 set_word(&mut block, 8, word(top, 0x34)); // attr
                 set_word(&mut block, 12, word(top, 0x38)); // attr2
-                set_quad(&mut block, 16, token); // pinned pages, never the user VA
+                set_quad(&mut block, 16, token); // pinned pages or IO token, never the user VA
                 set_quad(&mut block, 24, quad(top, 0x48)); // limit
-                set_word(&mut block, 32, 1); // OS_PAGE_ARRAY
-                let mut req = Alloc {
-                    root: h_root,
-                    parent: h_parent,
-                    new: h_mem,
-                    class: memory::CLASS_OS_DESCRIPTOR,
-                    flags: 0,
-                };
-                let mut bound = Bound {
-                    classes: &mut self.classes,
-                    gpus: &mut self.gpus,
-                    nice: &mut self.gpu_nice,
+                set_word(&mut block, 32, desc_type);
+                let (st, created) = self.alloc_taken_os_descriptor(
+                    caller,
                     os,
                     engine,
-                    nested: &mut [],
-                };
-                let st = self
-                    .server
-                    .alloc(&pinned, &mut req, true, &mut block, &mut bound);
-                if st != status::OK {
-                    os.unlock_user_pages(token, range.pages, range.writable);
-                } else {
-                    pin.created_id = self.classes.memory.object_id(h_root, req.new).unwrap_or(0);
-                }
-                set_word(top, 0x28, req.new);
+                    pin,
+                    taken,
+                    range.pages,
+                    range.writable,
+                    (h_root, h_parent, h_mem),
+                    &mut block,
+                );
+                set_word(top, 0x28, created);
                 st
             }
             _ => status::NOT_SUPPORTED,
@@ -5278,8 +5264,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         st
     }
 
-    /// `NV_ESC_RM_ALLOC_MEMORY` with class 0x71 (`RmAllocOsDescriptor`): user pages are
-    /// pinned and become a memory object. Only the status goes back.
+    fn release_taken_os_desc(
+        os: &mut dyn OsMemory,
+        taken: OsDescTaken,
+        pages: u64,
+        writable: bool,
+    ) {
+        match taken {
+            OsDescTaken::UserPages { token } => {
+                os.unlock_user_pages(token, pages, writable);
+            }
+            OsDescTaken::IoMemory { token } => {
+                os.release_io_memory(token);
+            }
+        }
+    }
+
+    /// `NV_ESC_RM_ALLOC_MEMORY` with class 0x71 (`RmAllocOsDescriptor`): user pages or
+    /// peer PCIe I/O memory are prepared before the node lock and become a memory object.
+    /// Only the status goes back.
     fn alloc_os_descriptor(
         &mut self,
         os: &mut dyn OsMemory,
@@ -5300,29 +5303,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         // The ioctl is the only user entry and must supply the slot. Only the modeset
         // kernel entry omits it, and that entry returns above.
-        let pinned = match os_desc {
-            Some(pin) => pin.take(address, request.pages, request.writable),
-            None => Err(status::INVALID_STATE),
+        let Some(pin) = os_desc else {
+            return status::INVALID_STATE;
         };
         // A successful take transfers the token to core. The object keeps it on success
-        // and core unpins it on failure. In both cases the ioctl sees taken and skips its unpin.
-        let lock = match pinned {
-            Ok(lock) => lock,
-            Err(status::INVALID_ADDRESS) => {
-                // Not pageable memory: an I/O mapping of the process, which this driver
-                // does not turn into an object (stock divergence SD-323); anything else is
-                // stock's INVALID_ADDRESS.
-                let result = os.lookup_user_io(address, request.pages);
-                return if result == status::OK {
-                    status::NOT_SUPPORTED
-                } else {
-                    result
-                };
-            }
+        // and core releases it on failure. In both cases the ioctl sees taken and skips cleanup.
+        let taken = match pin.take_desc(address, request.pages, request.writable) {
+            Ok(taken) => taken,
             Err(status) => return status,
         };
+        let (token, desc_type) = taken.token_and_type();
         // NV_OS_DESC_MEMORY_ALLOCATION_PARAMS as the original builds it, with the pinned
-        // page array as the descriptor (type 1).
+        // page array (type 1) or peer I/O memory token (type 2).
         let mut block = [0u8; memory::OS_DESCRIPTOR_PARAMS];
         let coherency = if flags >> 12 & 0xf == 0 { 0 } else { 5 };
         let physicality = if flags >> 4 & 0xf == 0 { 2 } else { 1 };
@@ -5332,7 +5324,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             8,
             0x200_0000 | coherency << 29 | physicality << 27,
         );
-        let read_only = if request.writable { 0 } else { 0xc0_0000 };
+        let read_only = if !request.writable {
+            memory::ATTR2_PROTECTION_USER_READ_ONLY | memory::ATTR2_PROTECTION_DEVICE_READ_ONLY
+        } else if request.device_read_only {
+            memory::ATTR2_PROTECTION_DEVICE_READ_ONLY
+        } else {
+            0
+        };
         set_word(
             &mut block,
             12,
@@ -5340,21 +5338,48 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 | read_only
                 | if request.unprotected { 2 << 25 } else { 0 },
         );
-        set_quad(&mut block, 16, lock);
+        set_quad(&mut block, 16, token);
         set_quad(&mut block, 24, limit);
-        set_word(&mut block, 32, 1);
+        set_word(&mut block, 32, desc_type);
+        self.alloc_taken_os_descriptor(
+            caller,
+            os,
+            engine,
+            pin,
+            taken,
+            request.pages,
+            request.writable,
+            (root, parent, new),
+            &mut block,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_taken_os_descriptor(
+        &mut self,
+        caller: &Caller,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        pin: &mut OsDescPin,
+        taken: OsDescTaken,
+        pages: u64,
+        writable: bool,
+        handles: (u32, u32, u32),
+        block: &mut [u8; memory::OS_DESCRIPTOR_PARAMS],
+    ) -> (NvStatus, u32) {
         let pinned = Caller {
             pinned: true,
             ..*caller
         };
-        let mut alloc = Alloc {
-            root,
-            parent,
-            new,
+        let mut req = Alloc {
+            root: handles.0,
+            parent: handles.1,
+            new: handles.2,
             class: memory::CLASS_OS_DESCRIPTOR,
             flags: 0,
         };
-        let result = {
+        let st = {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
@@ -5364,12 +5389,65 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 nested: &mut [],
             };
             self.server
-                .alloc(&pinned, &mut alloc, true, &mut block, &mut bound)
+                .alloc(&pinned, &mut req, true, block, &mut bound)
         };
-        if result != status::OK {
-            os.unlock_user_pages(lock, request.pages, request.writable);
+        if st != status::OK {
+            Self::release_taken_os_desc(os, taken, pages, writable);
+        } else {
+            pin.created_id = self
+                .classes
+                .memory
+                .object_id(handles.0, req.new)
+                .unwrap_or(0);
         }
-        result
+        (st, req.new)
+    }
+
+    /// Revoke the token's RM mappings. Return false if any may still be live.
+    #[inline(never)]
+    pub fn revoke_io_memory_mappings(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        token: OsToken,
+    ) -> bool {
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        bound.revoke_io_memory_mappings(token)
+    }
+
+    /// Retry the selected GPU, or all GPUs for a live retry with `gpu_id == 0`. Success requires every GPU
+    /// to have retired its mappings for this token. A confirmed DMA stop (`hardware_quiesced`)
+    /// allows retirement without issuing a TLB invalidate to the stopped GPU.
+    #[inline(never)]
+    pub fn retry_io_memory_retire_for_gpu_checked(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu_id: u32,
+        token: OsToken,
+        hardware_quiesced: bool,
+    ) -> bool {
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        bound.retry_io_memory_retire_for_gpu_checked(gpu_id, token, hardware_quiesced)
+    }
+
+    /// Release the lease only when both RM and UVM have retired the token.
+    pub fn decide_io_revoke(rm_confirmed: bool, uvm_confirmed: bool) -> IoRevokeDecision {
+        IoRevokeDecision::from_confirmed(rm_confirmed, uvm_confirmed)
     }
 
     /// Runs the escape. `params` is the block [`Self::prepare`] asked for; `os` is the
@@ -6213,7 +6291,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let class_for = |b: Backing| match b {
             Backing::System { .. } => memory::CLASS_SYSTEM,
             Backing::Video { .. } => memory::CLASS_VIDEO,
-            Backing::UserPages { .. } => memory::CLASS_OS_DESCRIPTOR,
+            Backing::UserPages { .. } | Backing::IoMemory { .. } => memory::CLASS_OS_DESCRIPTOR,
             Backing::Virtual { .. } | Backing::QuarantinedVirtual { .. } => memory::CLASS_VIRTUAL,
             Backing::Register { .. } => 0x3f,
         };
@@ -6694,8 +6772,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         created_id: u64,
     ) {
-        if created_id != 0 && self.classes.memory.object_id(client, handle) == Some(created_id) {
-            self.free_native_subtree(os, engine, client, handle);
+        if created_id == 0 {
+            return;
+        }
+        let target = if handle != 0 {
+            (self.classes.memory.object_id(client, handle) == Some(created_id)).then_some(handle)
+        } else {
+            self.classes.memory.find_handle_by_id(client, created_id)
+        };
+        if let Some(target_handle) = target {
+            self.free_native_subtree(os, engine, client, target_handle);
         }
     }
 
@@ -7017,6 +7103,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             None
         };
+        // stock divergence SD-323: EXPORT_OBJECT_TO_FD (0x3d05) refuses peer I/O memory.
+        if mem.is_some_and(|m| matches!(m.backing, Backing::IoMemory { .. })) {
+            return status::NOT_SUPPORTED;
+        }
         let slot_idx = if let Some(existing) = self.exports.find_slot(fd_owner, index) {
             existing
         } else if let Some(free) = self.exports.slots.alloc_slot() {
@@ -7398,8 +7488,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         if super::server::is_non_copyable_class(class) {
                             return status::INVALID_ARGUMENT;
                         }
-                        if self.classes.find(request.client, h_obj).is_none() {
+                        let Some(entry) = self.classes.find(request.client, h_obj) else {
                             return status::OBJECT_NOT_FOUND;
+                        };
+                        if entry.kind == Kind::Memory
+                            && self
+                                .classes
+                                .memory
+                                .find(request.client, h_obj)
+                                .is_some_and(|m| matches!(m.backing, Backing::IoMemory { .. }))
+                        {
+                            return status::NOT_SUPPORTED;
                         }
                     }
                     i += 1;
@@ -9890,6 +9989,15 @@ mod version_negotiation_tests {
         export_owner: u64,
         unlocked: [u64; 4],
         unlocked_len: usize,
+        io_phys: u64,
+        io_dma_base: u64,
+        io_register_status: u32,
+        peer_override: u32,
+        io_registered: usize,
+        io_unregistered: usize,
+        io_released: usize,
+        io_last_released: Option<OsToken>,
+        io_last_writable: Option<bool>,
     }
     impl OsMemory for TrackOs {
         fn alloc_pages(
@@ -9953,6 +10061,40 @@ mod version_negotiation_tests {
             assert_eq!((address, count), (DESCRIPTOR_ADDRESS, DESCRIPTOR_PAGES));
             status::INVALID_ADDRESS
         }
+        fn io_memory_phys(&self, _token: OsToken) -> Result<u64, NvStatus> {
+            if self.io_phys == 0 {
+                Err(status::INVALID_ADDRESS)
+            } else {
+                Ok(self.io_phys)
+            }
+        }
+        fn register_io_memory(
+            &mut self,
+            _gpu: u32,
+            _token: OsToken,
+            writable: bool,
+        ) -> Result<u64, NvStatus> {
+            self.io_last_writable = Some(writable);
+            if self.io_register_status != 0 {
+                return Err(NvStatus(self.io_register_status));
+            }
+            self.io_registered += 1;
+            Ok(if self.io_dma_base != 0 {
+                self.io_dma_base
+            } else {
+                self.io_phys
+            })
+        }
+        fn unregister_io_memory(&mut self, _gpu: u32, _token: OsToken) {
+            self.io_unregistered += 1;
+        }
+        fn release_io_memory(&mut self, token: OsToken) {
+            self.io_last_released = Some(token);
+            self.io_released += 1;
+        }
+        fn peer_mapping_override(&self, _gpu: u32, _d: u32, _b: u8, _s: u8, _f: u8) -> u32 {
+            self.peer_override
+        }
         fn register_user_pages(
             &mut self,
             _: u32,
@@ -10006,15 +10148,7 @@ mod version_negotiation_tests {
     }
 
     fn pre_pin() -> OsDescPin {
-        OsDescPin {
-            address: DESCRIPTOR_ADDRESS,
-            pages: DESCRIPTOR_PAGES,
-            writable: true,
-            status: 0,
-            token: DESCRIPTOR_TOKEN,
-            taken: false,
-            created_id: 0,
-        }
+        OsDescPin::user_pages(DESCRIPTOR_ADDRESS, DESCRIPTOR_PAGES, DESCRIPTOR_TOKEN, true)
     }
 
     fn descriptor_allocation(node: &mut ControlNode<0, 0>, owner: u64) -> (Call, [u8; 0x38]) {
@@ -10175,24 +10309,30 @@ mod version_negotiation_tests {
     }
 
     #[test]
-    fn pre_pin_lookup_runs_only_for_invalid_address() {
-        for (error, lookups) in [
-            (status::INVALID_ADDRESS, 1),
-            (status::INSUFFICIENT_RESOURCES, 0),
+    fn pre_pin_propagates_failure_without_fallback_or_consume() {
+        for error in [
+            status::INVALID_ADDRESS,
+            status::NOT_SUPPORTED,
+            status::INSUFFICIENT_RESOURCES,
         ] {
             let mut os = TrackOs::default();
-            let mut slot = OsDescPin {
-                status: error.0,
-                token: 0,
-                ..pre_pin()
-            };
+            let mut slot = OsDescPin::failed(DESCRIPTOR_ADDRESS, DESCRIPTOR_PAGES, true, error);
             let result = execute_descriptor(&mut os, &mut slot, None);
-            assert_eq!(os.io_lookups, lookups);
+            assert_eq!(os.io_lookups, 0);
             assert_eq!(result, (error, None));
             assert!(!slot.taken);
             assert_eq!(os.pin_calls, 0);
             assert_eq!(os.unlocked_len, 0);
+            assert_eq!(os.io_released, 0);
         }
+        // OsDescPin::take_desc rejects mismatched writable flag without consuming the slot.
+        let mut io_slot =
+            OsDescPin::io_memory(DESCRIPTOR_ADDRESS, DESCRIPTOR_PAGES, DESCRIPTOR_TOKEN, true);
+        assert_eq!(
+            io_slot.take_desc(DESCRIPTOR_ADDRESS, DESCRIPTOR_PAGES, false),
+            Err(status::INVALID_STATE)
+        );
+        assert!(!io_slot.taken);
     }
 
     #[test]
@@ -10202,7 +10342,7 @@ mod version_negotiation_tests {
         assert_eq!(execute_descriptor(&mut os, &mut slot, None).0, status::OK);
         assert!(slot.taken);
         assert_eq!(
-            slot.take(DESCRIPTOR_ADDRESS, DESCRIPTOR_PAGES, true),
+            slot.take_desc(DESCRIPTOR_ADDRESS, DESCRIPTOR_PAGES, true),
             Err(status::INVALID_STATE)
         );
         assert_eq!(os.pin_calls, 0);
@@ -11466,5 +11606,570 @@ mod version_negotiation_tests {
         assert_eq!(node.classes.events.generation, gen_before_os_only + 1);
         assert!(find_os_record(&node, client_os_only, 99).is_none());
         assert!(find_os_record(&node, client_live, 88).is_some());
+    }
+
+    #[test]
+    fn peer_io_owner_state_machine_and_fail_closed_decoding() {
+        use crate::rmapi::memory::{
+            IoDestroyEntry, IoInvalidateAction, IoOwnerState, IoRevokeDecision, IoRevokeEntry,
+        };
+
+        for raw in 6u8..=u8::MAX {
+            assert_eq!(IoOwnerState::from_raw(raw), IoOwnerState::RetainedPending);
+        }
+        assert_eq!(IoOwnerState::from_raw(0), IoOwnerState::Activating);
+        assert_eq!(IoOwnerState::from_raw(1), IoOwnerState::Active);
+        assert_eq!(IoOwnerState::from_raw(2), IoOwnerState::Revoking);
+        assert_eq!(IoOwnerState::from_raw(3), IoOwnerState::RetainedPending);
+        assert_eq!(IoOwnerState::from_raw(4), IoOwnerState::Destroying);
+        assert_eq!(IoOwnerState::from_raw(5), IoOwnerState::Drained);
+        assert_eq!(IoRevokeDecision::from_raw(1), IoRevokeDecision::Cleanup);
+        for raw in [0u32, 2, 3, u32::MAX] {
+            assert_eq!(IoRevokeDecision::from_raw(raw), IoRevokeDecision::Retain);
+        }
+
+        // An invalidation during the VMA walk leaves cleanup to the importer.
+        let mut s = IoOwnerState::Activating;
+        let mut revoked = false;
+        let mut release_queued = false;
+        assert_eq!(
+            s.invalidate_action(&mut revoked),
+            IoInvalidateAction::NoWait
+        );
+        assert!(revoked);
+        assert!(!s.publish(revoked));
+        assert_eq!(s, IoOwnerState::Activating);
+        assert!(!s.take_release_work(&mut release_queued));
+        s.abort_activation();
+        assert_eq!(s, IoOwnerState::Drained);
+        assert_eq!(
+            s.invalidate_action(&mut revoked),
+            IoInvalidateAction::NoWait
+        );
+
+        // finish_revoke must only transition out of Revoking (not Active).
+        let mut active = IoOwnerState::Active;
+        active.finish_revoke(IoRevokeDecision::Cleanup);
+        assert_eq!(active, IoOwnerState::Active);
+
+        // A revoker and the final put can race to queue the same release work.
+        let mut s = IoOwnerState::Activating;
+        let mut revoked = false;
+        let mut release_queued = false;
+        assert!(s.publish(false));
+        assert_eq!(s, IoOwnerState::Active);
+        assert_eq!(
+            s.invalidate_action(&mut revoked),
+            IoInvalidateAction::RevokeAndWait
+        );
+        assert!(revoked);
+        assert_eq!(s.begin_revoke(), IoRevokeEntry::Lead);
+        assert_eq!(s, IoOwnerState::Revoking);
+        assert_eq!(
+            s.invalidate_action(&mut revoked),
+            IoInvalidateAction::WaitActive
+        );
+        assert_eq!(s.begin_revoke(), IoRevokeEntry::Join);
+        assert_eq!(s.begin_destroy(), IoDestroyEntry::WaitRevoker);
+        assert!(!s.take_release_work(&mut release_queued));
+        s.finish_revoke(IoRevokeDecision::from_confirmed(true, true));
+        assert_eq!(s, IoOwnerState::Drained);
+        assert!(s.take_release_work(&mut release_queued));
+        assert!(release_queued);
+        assert!(!s.take_release_work(&mut release_queued));
+        assert_eq!(s.begin_revoke(), IoRevokeEntry::AlreadyDrained);
+        assert_eq!(s.begin_destroy(), IoDestroyEntry::AlreadyDrained);
+
+        // UVM still holds a translation after RM confirms teardown.
+        let mut s = IoOwnerState::Active;
+        let mut revoked = false;
+        let mut release_queued = false;
+        assert_eq!(s.begin_revoke(), IoRevokeEntry::Lead);
+        s.finish_revoke(IoRevokeDecision::from_confirmed(true, false));
+        assert_eq!(s, IoOwnerState::RetainedPending);
+        assert_eq!(
+            s.invalidate_action(&mut revoked),
+            IoInvalidateAction::RetryIfPossible
+        );
+        assert!(!s.take_release_work(&mut release_queued));
+        assert_eq!(s.begin_revoke(), IoRevokeEntry::StillRetained);
+        assert_eq!(s.begin_destroy(), IoDestroyEntry::KeepPending);
+        assert!(!s.finish_retry(IoRevokeDecision::Retain));
+        assert_eq!(s, IoOwnerState::RetainedPending);
+        assert!(s.finish_retry(IoRevokeDecision::Cleanup));
+        assert_eq!(s, IoOwnerState::Drained);
+        assert!(s.take_release_work(&mut release_queued));
+        assert!(!s.take_release_work(&mut release_queued));
+        assert!(!s.finish_retry(IoRevokeDecision::Cleanup));
+
+        // Here the final put claims teardown before the revoker arrives.
+        let mut s = IoOwnerState::Active;
+        let mut revoked = false;
+        assert_eq!(s.begin_destroy(), IoDestroyEntry::UnmapNow);
+        assert_eq!(s, IoOwnerState::Destroying);
+        assert_eq!(
+            s.invalidate_action(&mut revoked),
+            IoInvalidateAction::WaitActive
+        );
+        assert_eq!(s.begin_revoke(), IoRevokeEntry::Join);
+        s.finish_destroy();
+        assert_eq!(s, IoOwnerState::Drained);
+    }
+
+    fn submit_prepared_descriptor(
+        node: &mut ControlNode<0, 0>,
+        os: &mut TrackOs,
+        call: &Call,
+        top: &mut [u8],
+        slot: &mut OsDescPin,
+    ) -> NvStatus {
+        let offset = if call.escape == escape::RM_ALLOC_MEMORY {
+            40
+        } else {
+            0x14
+        };
+        set_word(top, offset, u32::MAX);
+        assert_eq!(
+            node.execute_full_with_file_owner(
+                os,
+                &mut NoEngine,
+                call,
+                call.caller.owner,
+                top,
+                &mut [],
+                &mut [],
+                &mut UserWrites::default(),
+                Some(slot),
+            ),
+            0
+        );
+        NvStatus(word(top, offset))
+    }
+
+    fn nvos32_packet(orig: &[u8], attr: u32, attr2: u32) -> [u8; 0xb8] {
+        let mut top = [0u8; 0xb8];
+        top[..8].copy_from_slice(&orig[..8]);
+        set_word(&mut top, 8, 27);
+        set_word(&mut top, 0x28, word(orig, 8));
+        set_word(&mut top, 0x30, 0xc000);
+        set_word(&mut top, 0x34, attr);
+        set_word(&mut top, 0x38, attr2);
+        set_quad(&mut top, 0x40, DESCRIPTOR_ADDRESS);
+        set_quad(&mut top, 0x48, 0xfff);
+        top
+    }
+
+    #[test]
+    fn peer_io_nvos32_attributes_and_backing_ownership() {
+        let mut node = ControlNode::<0, 0>::new();
+        let (mut call, orig) = descriptor_allocation(&mut node, 0x1001);
+        let client = word(&orig, 0);
+        let handle = word(&orig, 8);
+        call.escape = escape::RM_VID_HEAP_CONTROL;
+        call.control_node = true;
+        call.caller.admin = true;
+        // Cross each NVOS32 attribute tuple with a failed lookup, RAM and I/O.
+        for backing in 0u8..3 {
+            for location in 0u32..4 {
+                for physicality in 0u32..4 {
+                    for coherency in 0u32..8 {
+                        let attr = (coherency << 29) | (physicality << 27) | (location << 25);
+                        let mut top = nvos32_packet(&orig, attr, 8);
+                        let prep = memory::os_desc_prepin_ioctl(call.escape, &top, true).unwrap();
+                        assert_eq!(
+                            (prep.address, prep.pages, prep.writable),
+                            (DESCRIPTOR_ADDRESS, 1, true)
+                        );
+                        let mut slot = match backing {
+                            0 => OsDescPin::failed(prep.address, 1, true, status::INVALID_ADDRESS),
+                            1 => OsDescPin::user_pages(prep.address, 1, DESCRIPTOR_TOKEN, true),
+                            _ => OsDescPin::io_memory(prep.address, 1, DESCRIPTOR_TOKEN, true),
+                        };
+                        let mut os = TrackOs {
+                            io_phys: 0x8100_0000,
+                            ..TrackOs::default()
+                        };
+                        let got = submit_prepared_descriptor(
+                            &mut node, &mut os, &call, &mut top, &mut slot,
+                        );
+                        let expected = match (backing, location, physicality, coherency) {
+                            (0, _, _, _) => status::INVALID_ADDRESS,
+                            (1, 0 | 1 | 3, 1, 1 | 5) | (2, 0 | 1 | 3, 0 | 2, 0) => status::OK,
+                            _ => status::INVALID_FLAGS,
+                        };
+                        assert_eq!(got, expected, "NVOS32 backing={backing} attr={attr:#x}");
+                        assert_eq!(slot.is_taken(), backing != 0);
+                        assert_eq!(slot.created_id != 0, got == status::OK);
+                        if got == status::OK {
+                            assert_eq!(
+                                (os.unlocked_len, os.io_released, os.io_unregistered),
+                                (0, 0, 0)
+                            );
+                            let obj = node.classes.memory.find(client, handle).unwrap();
+                            assert_eq!(obj.size, memory::PAGE_4K);
+                            assert!(matches!(
+                                (backing, obj.backing),
+                                (
+                                    1,
+                                    Backing::UserPages {
+                                        lock: DESCRIPTOR_TOKEN,
+                                        ..
+                                    }
+                                ) | (
+                                    2,
+                                    Backing::IoMemory {
+                                        token: DESCRIPTOR_TOKEN,
+                                        ..
+                                    }
+                                )
+                            ));
+                            node.free_native_subtree(&mut os, &mut NoEngine, client, handle);
+                        }
+                        assert!(node.classes.memory.find(client, handle).is_none());
+                        assert!(node.server.object(client, handle).is_none());
+                        assert_eq!(os.unlocked_len, usize::from(backing == 1));
+                        if backing == 1 {
+                            assert_eq!(os.unlocked[0], DESCRIPTOR_TOKEN);
+                        }
+                        assert_eq!(os.io_released, usize::from(backing == 2));
+                        assert_eq!(
+                            os.io_registered,
+                            usize::from(backing == 2 && got == status::OK)
+                        );
+                        assert_eq!(os.io_unregistered, os.io_registered);
+                    }
+                }
+            }
+        }
+
+        call.caller.admin = false;
+        for (attr, attr2, expected) in [
+            (0x0200_0000, 8, status::INSUFFICIENT_PERMISSIONS),
+            (0x1200_0000, 12, status::INVALID_FLAGS),
+            (0x1400_0000, 8, status::INVALID_FLAGS),
+            (0x2a00_0000, 8, status::INVALID_FLAGS),
+        ] {
+            let mut top = nvos32_packet(&orig, attr, attr2);
+            let mut slot = OsDescPin::io_memory(DESCRIPTOR_ADDRESS, 1, DESCRIPTOR_TOKEN, true);
+            let mut os = TrackOs::default();
+            assert_eq!(
+                submit_prepared_descriptor(&mut node, &mut os, &call, &mut top, &mut slot),
+                expected
+            );
+            assert!(slot.is_taken() && slot.created_id == 0);
+            assert_eq!(
+                (os.io_released, os.io_registered, os.unlocked_len),
+                (1, 0, 0)
+            );
+        }
+
+        // NVOS32 fn 27: address == 0 returns INVALID_ADDRESS, and ALLOC_FLAGS_*_READ_ONLY
+        // propagate writable / device_read_only into pre-pin and the created object.
+        call.caller.admin = true;
+        {
+            let mut zero_top = nvos32_packet(&orig, 0x1200_0000, 8);
+            set_quad(&mut zero_top, 0x40, 0);
+            assert!(memory::os_desc_prepin_ioctl(call.escape, &zero_top, true).is_none());
+            let mut slot = OsDescPin::failed(0, 0, false, status::OK);
+            let mut os = TrackOs::default();
+            assert_eq!(
+                submit_prepared_descriptor(&mut node, &mut os, &call, &mut zero_top, &mut slot),
+                status::INVALID_ADDRESS
+            );
+            assert!(!slot.is_taken());
+        }
+        for (flags, expect_writable, expect_dev_ro) in [
+            (0xc000 | 0x0400_0000, false, true),
+            (0xc000 | 0x0800_0000, true, true),
+        ] {
+            let mut top = nvos32_packet(&orig, 0x1200_0000, 8);
+            set_word(&mut top, 0x30, flags);
+            let prep = memory::os_desc_prepin_ioctl(call.escape, &top, true).unwrap();
+            assert_eq!(
+                (prep.writable, prep.device_read_only),
+                (expect_writable, expect_dev_ro)
+            );
+            let mut slot =
+                OsDescPin::io_memory(prep.address, prep.pages, DESCRIPTOR_TOKEN, prep.writable);
+            let mut os = TrackOs {
+                io_phys: 0x8100_0000,
+                ..TrackOs::default()
+            };
+            assert_eq!(
+                submit_prepared_descriptor(&mut node, &mut os, &call, &mut top, &mut slot),
+                status::OK
+            );
+            let obj = node.classes.memory.find(client, handle).unwrap();
+            assert_eq!(obj.backing.is_user_read_only(), !expect_writable);
+            assert_eq!(obj.is_device_read_only(), expect_dev_ro);
+            node.free_native_subtree(&mut os, &mut NoEngine, client, handle);
+            assert_eq!(
+                (os.io_registered, os.io_unregistered, os.io_released),
+                (1, 1, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn peer_io_duplicate_and_copyout_rollback_follow_the_created_instance() {
+        let mut node = ControlNode::<0, 0>::new();
+        let (call, orig) = descriptor_allocation(&mut node, 0x1001);
+        let client = word(&orig, 0);
+        let handle = word(&orig, 8);
+        assert!(!call.caller.admin);
+        let mut os = TrackOs {
+            io_phys: 0x8100_0000,
+            ..TrackOs::default()
+        };
+        let submit =
+            |node: &mut ControlNode<0, 0>, os: &mut TrackOs, requested, token, expected| {
+                let mut top = orig;
+                set_word(&mut top, 8, requested);
+                set_word(&mut top, 16, 0x4000_0000);
+                let mut slot =
+                    OsDescPin::io_memory(DESCRIPTOR_ADDRESS, DESCRIPTOR_PAGES, token, true);
+                assert_eq!(
+                    submit_prepared_descriptor(node, os, &call, &mut top, &mut slot),
+                    expected
+                );
+                assert!(slot.is_taken());
+                assert_eq!(slot.created_id != 0, expected == status::OK);
+                slot.created_id
+            };
+        submit(
+            &mut node,
+            &mut os,
+            handle,
+            1,
+            status::INSUFFICIENT_PERMISSIONS,
+        );
+        assert_eq!((os.io_registered, os.io_released), (0, 1));
+        os.peer_override = 1;
+        let old = submit(&mut node, &mut os, handle, 2, status::OK);
+        submit(&mut node, &mut os, handle, 3, status::INSERT_DUPLICATE_NAME);
+        assert_eq!(
+            (os.io_registered, os.io_unregistered, os.io_released),
+            (1, 0, 2)
+        );
+        assert_eq!(os.io_last_released, Some(3));
+        assert_eq!(node.classes.memory.object_id(client, handle), Some(old));
+        node.free_native_subtree(&mut os, &mut NoEngine, client, handle);
+        assert_eq!(os.io_last_released, Some(2));
+
+        let replacement = submit(&mut node, &mut os, handle, 4, status::OK);
+        assert_ne!(replacement, old);
+        node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, old);
+        assert_eq!(
+            node.classes.memory.object_id(client, handle),
+            Some(replacement)
+        );
+        let auto = submit(&mut node, &mut os, 0, 5, status::OK);
+        let assigned = node.classes.memory.find_handle_by_id(client, auto).unwrap();
+        assert_ne!(assigned, 0);
+        assert_ne!(assigned, handle);
+        assert!(node.server.object(client, assigned).is_some());
+        for _ in 0..2 {
+            node.rollback_os_desc(&mut os, &mut NoEngine, client, 0, auto);
+            assert!(node.classes.memory.find(client, assigned).is_none());
+            assert!(node.server.object(client, assigned).is_none());
+            assert_eq!(
+                node.classes.memory.object_id(client, handle),
+                Some(replacement)
+            );
+            assert_eq!(os.io_last_released, Some(5));
+        }
+        node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, replacement);
+        assert!(node.classes.memory.find(client, handle).is_none());
+        assert!(node.server.object(client, handle).is_none());
+        assert_eq!(os.io_last_released, Some(4));
+        assert_eq!(
+            (os.io_registered, os.io_unregistered, os.io_released),
+            (3, 3, 5)
+        );
+        assert_eq!((os.unlocked_len, os.pin_calls, os.io_lookups), (0, 0, 0));
+    }
+
+    #[test]
+    fn peer_io_bar_and_dma_limits_and_cpu_map_refusal() {
+        let mut node = ControlNode::<0, 0>::new();
+        let gpu = ga102_gpu();
+        let bar0 = gpu.card.reg_address;
+        let bar1 = gpu.card.fb_address;
+        let gpu_id = gpu.card.gpu_id;
+        let (mut call, orig) = descriptor_allocation_on(&mut node, 0x1001, gpu);
+        call.caller.admin = true;
+        let client = word(&orig, 0);
+        let device = word(&orig, 4);
+        let handle = word(&orig, 8);
+        let end = node.gpus.dma_end_addr(gpu_id);
+        let peer = 0x8100_0000;
+        // An inclusive limit of PAGE_4K reaches the first byte of page two.
+        // Distinguish failures before, in and after the OS DMA mapping call.
+        for (phys, dma_base, register, expected, mapped) in [
+            (
+                bar0 - 0x1000,
+                peer,
+                status::OK,
+                status::INVALID_ADDRESS,
+                false,
+            ),
+            (bar1, peer, status::OK, status::INVALID_ADDRESS, false),
+            (
+                u64::MAX - 0xfff,
+                peer,
+                status::OK,
+                status::INVALID_ADDRESS,
+                false,
+            ),
+            (peer, peer, status::NO_MEMORY, status::NO_MEMORY, false),
+            (
+                peer,
+                u64::MAX - 0xfff,
+                status::OK,
+                status::INVALID_ADDRESS,
+                true,
+            ),
+            (peer, end - 0xfff, status::OK, status::INVALID_ADDRESS, true),
+            (bar0 - 0x2000, end - 0x1fff, status::OK, status::OK, true),
+        ] {
+            let mut os = TrackOs {
+                io_phys: phys,
+                io_dma_base: dma_base,
+                io_register_status: register.0,
+                ..TrackOs::default()
+            };
+            let mut top = orig;
+            set_word(&mut top, 16, 0x4000_0000);
+            set_quad(&mut top, 32, memory::PAGE_4K);
+            let prep = memory::os_desc_prepin_ioctl(call.escape, &top, false).unwrap();
+            assert_eq!(prep.pages, 2);
+            let mut slot =
+                OsDescPin::io_memory(prep.address, prep.pages, DESCRIPTOR_TOKEN, prep.writable);
+            assert_eq!(
+                submit_prepared_descriptor(&mut node, &mut os, &call, &mut top, &mut slot),
+                expected,
+                "peer={phys:#x} dma={dma_base:#x}"
+            );
+            assert!(slot.is_taken());
+            assert_eq!(
+                os.io_last_writable,
+                (mapped || register != status::OK).then_some(true)
+            );
+            if expected == status::OK {
+                assert_eq!(
+                    node.classes.memory.find(client, handle).unwrap().size,
+                    0x2000
+                );
+                assert_eq!((os.io_unregistered, os.io_released), (0, 0));
+                node.free_native_subtree(&mut os, &mut NoEngine, client, handle);
+            }
+            assert!(node.classes.memory.find(client, handle).is_none());
+            assert!(node.server.object(client, handle).is_none());
+            assert_eq!(os.io_registered, usize::from(mapped));
+            assert_eq!(os.io_registered, os.io_unregistered);
+            assert_eq!(
+                (os.io_released, os.io_last_released),
+                (1, Some(DESCRIPTOR_TOKEN))
+            );
+            assert_eq!(os.unlocked_len, 0);
+        }
+
+        let mut os = TrackOs {
+            io_phys: peer,
+            ..TrackOs::default()
+        };
+        let mut eng = NoEngine;
+        let mut top = orig;
+        set_word(&mut top, 16, 0x4040_0000); // NVOS02_FLAGS_ALLOC_DEVICE_READ_ONLY
+        set_quad(&mut top, 32, 0xfff);
+        let mut slot = OsDescPin::io_memory(DESCRIPTOR_ADDRESS, 1, DESCRIPTOR_TOKEN, true);
+        assert_eq!(
+            submit_prepared_descriptor(&mut node, &mut os, &call, &mut top, &mut slot),
+            status::OK
+        );
+        assert_eq!(os.io_last_writable, Some(false));
+
+        // CPU MAP_MEMORY (0x4e) is refused with NOT_SUPPORTED for Backing::IoMemory.
+        let mut map_cpu = [0u8; 0x38];
+        set_word(&mut map_cpu, 0, client);
+        set_word(&mut map_cpu, 4, device);
+        set_word(&mut map_cpu, 8, handle);
+        set_quad(&mut map_cpu, 24, 0x1000);
+        let map_cpu_call = Call {
+            escape: escape::RM_MAP_MEMORY,
+            control_node: true,
+            ..call
+        };
+        assert_eq!(
+            node.execute_full_with_file_owner(
+                &mut os,
+                &mut eng,
+                &map_cpu_call,
+                call.caller.owner,
+                &mut map_cpu,
+                &mut [],
+                &mut [],
+                &mut UserWrites::default(),
+                None,
+            ),
+            0
+        );
+        assert_eq!(NvStatus(word(&map_cpu, 40)), status::NOT_SUPPORTED);
+
+        // Batch EXPORT_OBJECTS_TO_FD preflight rejects [ordinary_mem, io_mem] before
+        // initializing the FD or exporting any slot.
+        let ord_handle = 0x5c00_00a9u32;
+        let mut ord_top = orig;
+        set_word(&mut ord_top, 8, ord_handle);
+        set_word(&mut ord_top, 16, 0x4000_1010);
+        set_quad(&mut ord_top, 32, 0xfff);
+        let mut ord_slot = OsDescPin::user_pages(DESCRIPTOR_ADDRESS, 1, DESCRIPTOR_TOKEN + 1, true);
+        assert_eq!(
+            submit_prepared_descriptor(&mut node, &mut os, &call, &mut ord_top, &mut ord_slot),
+            status::OK
+        );
+        os.export_fd = 7;
+        os.export_owner = 0xfeed_0001;
+        let mut batch = [0u8; 2128];
+        set_word(&mut batch, 0, 7);
+        set_word(&mut batch, 4, device);
+        batch[8..10].copy_from_slice(&4u16.to_le_bytes());
+        set_word(&mut batch, 0x4c, ord_handle);
+        set_word(&mut batch, 0x50, handle);
+        batch[0x84c..0x84e].copy_from_slice(&2u16.to_le_bytes());
+        batch[0x84e..0x850].copy_from_slice(&0u16.to_le_bytes());
+        let mut ctrl_top = [0u8; 32];
+        set_word(&mut ctrl_top, 0, client);
+        set_word(&mut ctrl_top, 4, client);
+        set_word(&mut ctrl_top, 8, CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD);
+        set_word(&mut ctrl_top, 24, batch.len() as u32);
+        let ctrl_call = Call {
+            escape: escape::RM_CONTROL,
+            control_node: true,
+            ..call
+        };
+        assert_eq!(
+            node.execute_full_with_file_owner(
+                &mut os,
+                &mut eng,
+                &ctrl_call,
+                call.caller.owner,
+                &mut ctrl_top,
+                &mut batch,
+                &mut [],
+                &mut UserWrites::default(),
+                None,
+            ),
+            0
+        );
+        assert_eq!(NvStatus(word(&ctrl_top, 28)), status::NOT_SUPPORTED);
+        assert!(
+            node.exports.find_fd(0xfeed_0001).is_none(),
+            "failed batch preflight must not initialize export FD or write partial slots"
+        );
+
+        node.free_native_subtree(&mut os, &mut eng, client, ord_handle);
+        node.free_native_subtree(&mut os, &mut eng, client, handle);
+        assert_eq!((os.io_unregistered, os.io_released), (1, 1));
     }
 }

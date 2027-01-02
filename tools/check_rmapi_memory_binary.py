@@ -41,7 +41,8 @@ every call is written to the record as an `os` line under the request that made 
   nv_add_mapping_context_to_file          recorded (arguments and the access parameters)
   os_lock_user_pages / os_unlock_...      recorded; pages get fabricated addresses
   nv_register_user_pages / nv_unregister  recorded
-  os_lookup_user_io_memory                INVALID_ADDRESS (the range is not an I/O mapping)
+  os_lookup_user_io_memory                INVALID_ADDRESS except in the standalone
+                                          --io-memory cases (synthetic contiguous PFNs)
   os_page_mask, os_page_shift             data symbols of the open layer: ~0xfff and 12, set
                                           after the attach (the attach runs as in the earlier
                                           slices' fixture, where they are zero)
@@ -252,11 +253,21 @@ def match_offset(a):
     return 0
 
 
-def named(name, value):
-    def run(a):
-        event(name)
-        return value
-    return run
+def lookup_user_io(a):
+    """OS boundary only. The driver receives a temporary array of byte addresses."""
+    event("lookup-user-io")
+    base = os_state.get("io_base")
+    if base is None:
+        return 0x1e
+    address, count, out = a[:3]
+    _require(address == os_state["io_address"] and 0 < count <= 3)
+    table = E.allocate(count * 8)
+    for index in range(count):
+        E.wq(table + index * 8, base + index * PAGE)
+    E.wq(out, table)
+    os_state["io_tables"][table] = 0
+    event(f"io-pages {count:x} {base:x}")
+    return 0
 
 
 MEMORY_FIXTURES = {
@@ -267,7 +278,7 @@ MEMORY_FIXTURES = {
     "os_lock_user_pages": lock_user_pages, "os_unlock_user_pages": unlock_user_pages,
     "nv_register_user_pages": register_user_pages,
     "nv_unregister_user_pages": unregister_user_pages,
-    "os_lookup_user_io_memory": named("lookup-user-io", 0x1e),
+    "os_lookup_user_io_memory": lookup_user_io,
     "nv_get_device_memory_config": lambda a: 0x56,
     "nv_get_ctl_state": lambda a: os_state["control"],
     "os_match_mmap_offset": match_offset,
@@ -443,6 +454,17 @@ class MemorySequence(R.GpuSequence):
                               limit, 0xdddddddd, 0, descriptor, 0)
         status, reply = self.raw("G", 0x27, request, node, file)
         return status or struct.unpack_from("<I", reply, 40)[0]
+
+    def descriptor32(self, new, address, limit, attr=0x12000000, attr2=8):
+        """NVOS32 function 27, a supplied handle, no CPU mapping, virtual address input."""
+        request = bytearray(0xb8)
+        struct.pack_into("<III", request, 0, CLIENT, DEVICE, 27)
+        struct.pack_into("<I", request, 0x14, 0xdddddddd)
+        struct.pack_into("<IIIII4xQQI", request, 0x28, new, 0, 0xc000, attr, attr2,
+                         address, limit, 0)
+        status, reply = self.raw("V", 0x4a, bytes(request))
+        _require(struct.unpack_from("<I", reply, 0x28)[0] == new)
+        return status or struct.unpack_from("<I", reply, 0x14)[0]
 
     def address_space(self, handle, flags=0):
         """0xd01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE."""
@@ -911,6 +933,122 @@ def descriptor_rules():
     return case
 
 
+def user_io_rules():
+    """Run separately from the checked-in page-array transcript. No live Linux or GPU."""
+    from unicorn.x86_const import UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX
+
+    address, base, handle = 0x7f0000200000, 0x81000000, 0x5c000071
+    tables, set_data, active_io_mds, memdesc_destroyed, io_destructors, results = (
+        {}, [], set(), [], [], {}
+    )
+    destroy = E.by_name["_nv049605rm"]
+    set_fn = E.by_name["_nv043762rm"]
+    md_destroy_fn = E.by_name["_nv043699rm"]
+    saved_lock_status = os_state.get("lock_status", 0)
+
+    def free_mem(a):
+        if a[0] in tables:
+            tables[a[0]] += 1
+            event("free-io-table")
+        return R.FIXTURES["os_free_mem"](a)
+
+    def observe_set_mem_data(emu, pc, size, data):
+        cb = emu.reg_read(UC_X86_REG_RDX)
+        if cb == destroy:
+            md = emu.reg_read(UC_X86_REG_RDI)
+            set_data.append((md, emu.reg_read(UC_X86_REG_RSI)))
+            active_io_mds.add(md)
+
+    def observe_memdesc_destroy(emu, pc, size, data):
+        md = emu.reg_read(UC_X86_REG_RDI)
+        if md in active_io_mds:
+            active_io_mds.remove(md)
+            memdesc_destroyed.append(md)
+
+    def observe_io_destroy(emu, pc, size, data):
+        io_destructors.append(emu.reg_read(UC_X86_REG_RDI))
+
+    # Install hooks before MemorySequence so Unicorn does not reuse cached TBs.
+    obs_set = E.cpu.hook_add(R.UC_HOOK_CODE, observe_set_mem_data, begin=set_fn, end=set_fn)
+    obs_md = E.cpu.hook_add(R.UC_HOOK_CODE, observe_memdesc_destroy, begin=md_destroy_fn,
+                            end=md_destroy_fn)
+    obs_io = E.cpu.hook_add(R.UC_HOOK_CODE, observe_io_destroy, begin=destroy, end=destroy)
+    E.cpu.hook_del(R.HOOKS["os_free_mem"])
+    R.HOOKS["os_free_mem"] = E.install("os_free_mem", free_mem)
+    try:
+        case = MemorySequence("mem-user-io")
+        os_state.update(io_address=address, io_tables=tables)
+        initial_pages = set(os_state["pages"])
+
+        def check(label, expected, *, flags=0x40000000, attr=None, attr2=8, addr=address,
+                  limit=0xfff, peer=base, pin=0x1e, duplicate=False):
+            before = len(case.lines)
+            os_state.update(io_base=peer, lock_status=pin)
+            if attr is None:
+                status = case.descriptor(handle, flags, addr, limit)
+            else:
+                status = case.descriptor32(handle, addr, limit, attr, attr2)
+            _require(status == expected, (label, hex(status), hex(expected)))
+            # Distinguish a successful escape carrying an RM error from a refused escape.
+            _require(" -> 0 " in case.lines[before], case.lines[before])
+            events = case.lines[before + 1:]
+            lookup = "os lookup-user-io" in events
+            _require(lookup == (pin == 0x1e and any(
+                line.startswith("os lock-user-pages ") for line in events)), (label, events))
+            _require(all(count == 1 for count in tables.values()), (label, tables))
+            results[label] = dict(status=hex(status), events=events)
+            if status == 0:
+                if duplicate:
+                    _require(case.address_space(handle) == (0, 1))
+                    _require(case.map(handle, 0, PAGE, 0, 10)[0] == 0x56)
+                    check(label + "-duplicate", 0x19, attr=attr, limit=limit)
+                _require(case.free(CLIENT, 0, handle) == 0)
+                _require(state["freed"] == [handle])
+            _require(not os_state["locked"] and set(os_state["pages"]) == initial_pages)
+
+        for prefix, attr in (("nv02", None), ("nv32", 0x12000000)):
+            case.admin(0)
+            check(prefix + "-permission", 0x1b, attr=attr)
+            check(prefix + "-cached", 0x29, flags=0x40001010,
+                  attr=0x2a000000 if attr else None)
+            case.admin(1)
+            check(prefix + "-invalid-address", 0x1e, attr=attr, peer=None)
+            check(prefix + "-pin-failed", 0x51, attr=attr, pin=0x51)
+            check(prefix + "-unaligned", 0x56, attr=attr, addr=address + 1, limit=2**64 - 1)
+            check(prefix + "-overflow", 0x2e, attr=attr, limit=2**64 - 1)
+            check(prefix + "-empty", 0x3a, attr=attr, limit=0)
+            check(prefix + "-io", 0, attr=attr, limit=PAGE, duplicate=True)
+            check(prefix + "-read-only", 0, flags=0x40200000, attr=attr, attr2=0x400008)
+            check(prefix + "-device-read-only", 0, flags=0x40400000, attr=attr, attr2=0x800008)
+            check(prefix + "-ram", 0, flags=0x40001010, attr=0x2a000000 if attr else None, pin=0)
+        check("nv02-noncontiguous", 0x29, flags=0x40000010)
+        check("nv02-bar0", 0x1e, peer=R.V100_PCI["bars"][0][0])
+        check("nv02-bar1", 0x1e, peer=R.V100_PCI["bars"][1][0])
+        check("nv32-default-physicality", 0, attr=0x02000000)
+        check("nv32-reserved-cache", 0x29, attr=0x12000000, attr2=12)
+        _require(case.free(CLIENT, 0, CLIENT) == 0)
+        # User I/O descriptors use bAllowMmap=FALSE, leaving pMemData NULL so memdescDestroy
+        # skips _nv049605rm. Every created descriptor and lookup table must be freed once.
+        _require(len(set_data) == 7 and all(priv == 0 for _, priv in set_data), set_data)
+        _require(sorted(md for md, _ in set_data) == sorted(memdesc_destroyed),
+                 (set_data, memdesc_destroyed))
+        _require(len(io_destructors) == 0, io_destructors)
+        _require(len(tables) == 19 and all(count == 1 for count in tables.values()), tables)
+        return dict(original_sha256=DIGEST, cases=results, tables_freed=len(tables),
+                    io_memdescs_created=len(set_data),
+                    io_memdescs_destroyed=len(memdesc_destroyed),
+                    io_destructors=len(io_destructors))
+    finally:
+        E.cpu.hook_del(obs_io)
+        E.cpu.hook_del(obs_md)
+        E.cpu.hook_del(obs_set)
+        E.cpu.hook_del(R.HOOKS["os_free_mem"])
+        R.HOOKS["os_free_mem"] = E.install("os_free_mem", R.FIXTURES["os_free_mem"])
+        for key in ("io_base", "io_address", "io_tables"):
+            os_state.pop(key, None)
+        os_state["lock_status"] = saved_lock_status
+
+
 def sequences():
     cases = []
     case, compared, differences = workload_case()
@@ -924,6 +1062,11 @@ def sequences():
 
 
 def main():
+    if "--io-memory" in sys.argv:
+        if sys.argv[1:] != ["--io-memory"]:
+            raise SystemExit("--io-memory runs by itself")
+        print(json.dumps(user_io_rules(), indent=2))
+        return
     cases, workload = sequences()
     lines = ["# Original memory-object paths under instruction emulation; see "
              "tools/check_rmapi_memory_binary.py", f"# original sha256 {DIGEST}"]

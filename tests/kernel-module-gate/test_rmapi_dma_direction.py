@@ -16,7 +16,8 @@ RMAPI_C = ROOT / "kernel-open/nvidia/rmapi_node.c"
 HELPER = "nv_rs_rmapi_alloc_dma_dir"
 DMA_CALL = re.compile(
     r"\b(dma_map_sgtable|dma_unmap_sgtable|dma_map_page|dma_map_page_attrs|dma_unmap_page|dma_unmap_page_attrs"
-    r"|dma_map_single|dma_unmap_single|dma_sync_single_for_device|dma_sync_single_for_cpu"
+    r"|dma_map_single|dma_unmap_single|dma_map_resource|dma_unmap_resource"
+    r"|dma_sync_single_for_device|dma_sync_single_for_cpu"
     r"|dma_sync_sgtable_for_device|dma_sync_sgtable_for_cpu)\s*\("
 )
 
@@ -80,24 +81,43 @@ class RmapiDmaDirectionTests(unittest.TestCase):
                         "the read-only case must give DMA_TO_DEVICE")
 
     def test_every_new_record_sets_its_direction(self) -> None:
-        sites = [m.start() for m in re.finditer(r"\bdm->dev\s*=\s*dev\s*;", self.src)]
-        self.assertGreaterEqual(len(sites), 3, "expected the three DMA map record creation sites")
-        for pos in sites:
-            window = self.src[pos:pos + 1500]
-            line = self.src.count("\n", 0, pos) + 1
-            self.assertTrue(re.search(rf"\bdm->dir\s*=\s*{HELPER}\s*\(\s*alloc\s*\)\s*;", window),
-                            f"record created at rmapi_node.c:{line} does not set dm->dir")
+        # Peer BAR mapping drops the allocation lock. Save the direction while
+        # alloc is valid and use that same value for mapping, rollback and publication.
+        peer = body_of(self.src, re.compile(r"\bnv_rs_rmapi_io_dma_ensure_locked\s*\([^)]*\)\s*\{"))
+        self.assertTrue(peer)
+        direction = rf"{HELPER}\s*\(\s*alloc\s*\)"
+        saved = re.search(rf"(?<!->)\bdir\s*=\s*{direction}\s*;", peer)
+        self.assertIsNotNone(saved)
+        self.assertLess(saved.start(), peer.index("mutex_unlock(&nv_rs_rmapi_alloc_lock)"))
+        self.assertEqual(len(re.findall(r"(?<!->)\bdir\s*=(?!=)", peer)), 1)
+        calls = list(re.finditer(r"\bdma_(?:un)?map_resource\s*\(", peer))
+        self.assertGreaterEqual(len(calls), 3)
+        for call in calls:
+            self.assertLess(saved.end(), call.start())
+            self.assertEqual(call_args(peer, call.end() - 1)[3], "dir")
+
+        start = self.src.index(peer)
+        sites = list(re.finditer(r"\bdm->dev\s*=\s*(?:mapping\.)?dev\s*;", self.src))
+        self.assertGreaterEqual(len(sites), 5)
+        for site in sites:
+            expected = "dir" if start <= site.start() < start + len(peer) else direction
+            line = self.src.count("\n", 0, site.start()) + 1
+            self.assertRegex(self.src[site.end():site.end() + 1500], rf"^\s*dm->dir\s*=\s*{expected}\s*;",
+                             f"record created at rmapi_node.c:{line} does not set dm->dir")
 
     def test_cpu_writes_refuse_read_only_pins(self) -> None:
         # The kernel's own CPU writes (notifier and semaphore surfaces) must not store into a read-only user pin,
         # as the cmpxchg paths already refuse it.
+        no_pages = body_of(self.src, re.compile(r"\bnv_rs_rmapi_alloc_no_pages\s*\([^)]*\)\s*\{"))
+        self.assertIn("return alloc->external_dma || unlikely(alloc->io_owner != NULL);",
+                      " ".join(no_pages.split()))
         for name in ("nv_rs_rmapi_os_kernel_write", "nv_rs_rmapi_os_kernel_cmpxchg_u64",
                      "nv_rs_rmapi_os_kernel_cmpxchg_u32"):
             body = body_of(self.src, re.compile(rf"^u32\s+{name}\s*\([^)]*\)\s*\{{", re.M))
             self.assertTrue(body, f"{name} not found")
             flat = re.sub(r"\s+", " ", body)
-            guard = re.search(r"if \(!alloc \|\|[^)]*\balloc->external_dma\b[^)]*\|\| !alloc->writable\)", flat)
-            self.assertTrue(guard, f"{name} must refuse !alloc->writable with the external_dma check")
+            self.assertIn("if (!alloc || nv_rs_rmapi_alloc_no_pages(alloc) || !alloc->writable)", flat,
+                          f"{name} must refuse external DMA, peer BARs and read-only pins")
 
     def test_every_map_unmap_and_sync_uses_the_record_direction(self) -> None:
         calls = 0

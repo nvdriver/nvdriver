@@ -46,19 +46,22 @@ impl<const C: usize, const R: usize> ControlNode<C, R> {
         writes: &mut UserWrites,
     ) -> i32 {
         let mut slot = os_desc_prepin_ioctl(call.escape, top, call.control_node).map(|request| {
-            let (token, status) =
-                match os.lock_user_pages(request.address, request.pages, request.writable) {
-                    Ok(token) => (token, 0),
-                    Err(status) => (0, status.0),
-                };
-            OsDescPin {
-                address: request.address,
-                pages: request.pages,
-                token,
-                status,
-                writable: request.writable,
-                taken: false,
-                created_id: 0,
+            match os.lock_user_pages(request.address, request.pages, request.writable) {
+                Ok(token) => {
+                    OsDescPin::user_pages(request.address, request.pages, token, request.writable)
+                }
+                Err(status::INVALID_ADDRESS) => {
+                    let io_st = os.lookup_user_io(request.address, request.pages);
+                    // This transcript fixture only records failed I/O lookups. A successful
+                    // import requires a real nonzero slot supplied by the descriptor tests.
+                    assert_ne!(
+                        io_st,
+                        status::OK,
+                        "status-only lookup cannot supply an I/O token"
+                    );
+                    OsDescPin::failed(request.address, request.pages, request.writable, io_st)
+                }
+                Err(st) => OsDescPin::failed(request.address, request.pages, request.writable, st),
             }
         });
         let result = self.execute_full_with_file_owner(
@@ -73,6 +76,7 @@ impl<const C: usize, const R: usize> ControlNode<C, R> {
             slot.as_mut(),
         );
         if let Some(pin) = slot.filter(|pin| pin.token != 0 && !pin.taken) {
+            assert_eq!(pin.kind, super::memory::OS_DESC_PIN_USER_PAGES);
             os.unlock_user_pages(pin.token, pin.pages, pin.writable);
         }
         result

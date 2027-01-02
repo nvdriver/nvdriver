@@ -684,6 +684,16 @@ u64 ktime_get_ns(void) { return M.now_ns; }
 int bus_register_notifier(struct bus_type *b, struct notifier_block *n) { (void)b; (void)n; M.bus_notifiers_registered++; return 0; }
 int bus_unregister_notifier(struct bus_type *b, struct notifier_block *n) { (void)b; (void)n; M.bus_notifiers_registered--; return 0; }
 u32 nv_rs_pci_gpu_id(struct nv_rs_pci *p) { (void)p; return 0x100u; }
+static unsigned int peer_drains;
+static unsigned int peer_requeues;
+static bool refuse_peer_clear;
+void nv_rs_uvm_queue_backing_reclaim(bool retry) { assert(retry); peer_requeues++; }
+static bool peer_drained(struct nv_rs_pci *p) {
+    assert(nv_rs_pci_is_removed(p));
+    assert(nv_rs_pci_drain_removed_dma(p) == 0);
+    peer_drains++;
+    return !refuse_peer_clear;
+}
 bool nv_rs_gpu_pm_retry_dma_leases(u32 id) {
     (void)id;
     if (M.retire_race_pci) {
@@ -1351,11 +1361,22 @@ static void test_dma_bus_master_suspend_gen_and_flr(void)
     M.save_state_leaks_master = false;
     assert(nv_rs_pci_save_state_master_disabled(&pdev) == 0 && pdev.state_saved);
 
-    /* Retained removed DMA blocks re-open with -EAGAIN after draining */
+    /* A failed drain keeps the old binding alive. Only its successful drain
+     * during re-probe can return the peer lease, once, before a new open. */
     nv_rs_pci_retain_removed_dma(p);
+    nv_rs_pci_retain_peer_io(p, peer_drained);
+    nv_rs_pci_retain_peer_io(p, peer_drained);
+    M.wait_pending_tx_ok = false;
     nv_rs_pci_mark_removed(p);
+    nv_rs_pci_finish_remove(p);
     struct nv_rs_pci *p2 = NULL;
+    assert(nv_rs_pci_open(&pdev, &p2) == -ETIMEDOUT);
+    assert(peer_drains == 0);
+    M.wait_pending_tx_ok = true;
     assert(nv_rs_pci_open(&pdev, &p2) == -EAGAIN);
+    assert(peer_drains == 1);
+    nv_rs_pci_finish_remove(p);
+    assert(peer_drains == 1);
     nv_rs_pci_put(p); /* drops retain ref */
     nv_rs_pci_put(p); /* drops open ref -> releases module pin */
     assert(mock_this_module.refcount == 1);
@@ -1603,6 +1624,8 @@ static void test_retention_and_aer_recovery_hooks(void)
     assert(nv_rs_pci_dma_acquire(p, 32) == 0);
     nv_rs_pci_abandon_dma_context(p, fake_ctx, &next_ctx);
     assert(next_ctx == NULL);
+    nv_rs_pci_retain_peer_io(p, peer_drained);
+    M.wait_pending_tx_ok = false;
     nv_rs_pci_close_access(p);
     nv_rs_pci_set_aer_mmio_blocked(p, false);
     assert(nv_rs_pci_is_removed(p) && nv_rs_pci_read32(p, 0x10, &value) == -ENODEV);
@@ -1610,10 +1633,17 @@ static void test_retention_and_aer_recovery_hooks(void)
     assert(M.reap_claim_calls == 0);
     nv_rs_pci_mark_removed(p);
     nv_rs_pci_finish_remove(p);
-    assert(M.reap_claim_calls == 0);
+    assert(M.reap_claim_calls == 0 && peer_drains == 1);
     pdev.disconnected = true;
+    refuse_peer_clear = true;
     nv_rs_pci_finish_remove(p);
-    assert(M.reap_claim_calls == 1);
+    assert(M.reap_claim_calls == 1 && peer_drains == 2 && peer_requeues == 1);
+    nv_rs_pci_finish_remove(p);
+    assert(peer_drains == 2 && peer_requeues == 1);
+    assert(nv_rs_pci_retry_peer_io() && peer_drains == 3);
+    refuse_peer_clear = false;
+    assert(!nv_rs_pci_retry_peer_io() && peer_drains == 4);
+    assert(!nv_rs_pci_retry_peer_io() && peer_drains == 4);
     pdev.disconnected = false;
     M.retry_dma_leases_ok = false;
     nv_rs_pci_retire_gsp_dma(p);

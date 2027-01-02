@@ -52,6 +52,7 @@ MOCK_HEADERS: dict[str, str] = {
         typedef s64 __s64;
         typedef u64 dma_addr_t;
         typedef u64 phys_addr_t;
+        typedef u64 pci_bus_addr_t;
         typedef u64 resource_size_t;
         typedef unsigned int gfp_t;
         typedef unsigned short umode_t;
@@ -64,6 +65,13 @@ MOCK_HEADERS: dict[str, str] = {
         #define __KERNEL__ 1
         #define CONFIG_PROC_FS 1
         #define CONFIG_IOMMU_API 1
+        #define CONFIG_MMU_NOTIFIER 1
+        #define NV_RS_HAVE_FOLLOW_PFN 1
+        #define __ARG_PLACEHOLDER_1 0,
+        #define __take_second_arg(__ignored, val, ...) val
+        #define ___is_defined(val) __take_second_arg(val 1, 0)
+        #define __is_defined(x) ___is_defined(__ARG_PLACEHOLDER_##x)
+        #define IS_ENABLED(option) __is_defined(option)
         #define __init
         #define __exit
         #define __user
@@ -342,6 +350,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define DEFINE_RATELIMIT_STATE(name, iv, br) struct ratelimit_state name = { (iv), (br) }
         static inline int __ratelimit(struct ratelimit_state *rs) { (void)rs; return 1; }
         #define dev_warn(dev, fmt, ...)       do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+        #define dev_warn_ratelimited          dev_warn
         #define WARN_ON(cond) ({ int __c = !!(cond); __c; })
         #define WARN_ON_ONCE(cond) WARN_ON(cond)
 
@@ -383,7 +392,7 @@ MOCK_HEADERS: dict[str, str] = {
         }
 
         /* ---- Bitmaps ---- */
-        #define BITS_PER_LONG (sizeof(unsigned long) * 8)
+        #define BITS_PER_LONG (__SIZEOF_LONG__ * 8)
         #define BITS_TO_LONGS(nr) DIV_ROUND_UP(nr, BITS_PER_LONG)
         #define DECLARE_BITMAP(name, bits) unsigned long name[BITS_TO_LONGS(bits)]
         static inline void set_bit(unsigned long nr, unsigned long *addr) {
@@ -527,6 +536,9 @@ MOCK_HEADERS: dict[str, str] = {
         }
         static inline void kref_init(struct kref *k) { refcount_set(&k->refcount, 1); }
         static inline void kref_get(struct kref *k) { refcount_inc(&k->refcount); }
+        static inline int kref_get_unless_zero(struct kref *k) {
+            return refcount_inc_not_zero(&k->refcount);
+        }
         static inline int kref_put(struct kref *k, void (*release)(struct kref *)) {
             if (refcount_dec_and_test(&k->refcount)) {
                 release(k);
@@ -580,6 +592,71 @@ MOCK_HEADERS: dict[str, str] = {
         }
         #define wait_event(wq, cond) do { assert(cond); (void)(wq); } while (0)
         #define wait_event_interruptible(wq, cond) ({ assert(cond); (void)(wq); 0; })
+        #define wait_event_timeout(wq, cond, t) ({ (void)(wq); (cond) ? ((t) ? (t) : 1UL) : 0UL; })
+
+        struct hlist_node { struct hlist_node *next, **pprev; };
+        struct hlist_head { struct hlist_node *first; };
+        #define INIT_HLIST_NODE(h) do { (h)->next = NULL; (h)->pprev = NULL; } while (0)
+        static inline bool hlist_unhashed(const struct hlist_node *h) { return !h->pprev; }
+        static inline void hlist_add_head(struct hlist_node *n, struct hlist_head *h) {
+            struct hlist_node *first = h->first;
+            n->next = first;
+            if (first) first->pprev = &n->next;
+            h->first = n;
+            n->pprev = &h->first;
+        }
+        static inline void hlist_del_init(struct hlist_node *n) {
+            if (!hlist_unhashed(n)) {
+                struct hlist_node *next = n->next, **pprev = n->pprev;
+                *pprev = next;
+                if (next) next->pprev = pprev;
+                INIT_HLIST_NODE(n);
+            }
+        }
+        #define DEFINE_HASHTABLE(name, bits) struct hlist_head name[1u << (bits)]
+        #define hash_add(ht, node, key) hlist_add_head((node), &(ht)[(unsigned long)(key) % ARRAY_SIZE(ht)])
+        #define hash_del(node) hlist_del_init(node)
+        #define hash_for_each_possible(ht, obj, member, key) \
+            for (struct hlist_node *__hn = (ht)[(unsigned long)(key) % ARRAY_SIZE(ht)].first; \
+                 __hn && ((obj) = container_of(__hn, __typeof__(*(obj)), member), 1); \
+                 __hn = __hn->next)
+
+        struct mmu_notifier_range { int event; bool blockable; };
+        #define MMU_NOTIFY_SOFT_DIRTY 2
+        static inline bool mmu_notifier_range_blockable(const struct mmu_notifier_range *r) {
+            return r ? r->blockable : true;
+        }
+        struct mmu_interval_notifier;
+        struct mmu_interval_notifier_ops {
+            bool (*invalidate)(struct mmu_interval_notifier *mni,
+                               const struct mmu_notifier_range *range,
+                               unsigned long cur_seq);
+        };
+        struct mmu_interval_notifier {
+            struct mm_struct *mm;
+            const struct mmu_interval_notifier_ops *ops;
+            unsigned long seq;
+        };
+        static inline int mmu_interval_notifier_insert(struct mmu_interval_notifier *mni,
+                                                       struct mm_struct *mm,
+                                                       unsigned long start, unsigned long len,
+                                                       const struct mmu_interval_notifier_ops *ops) {
+            (void)start; (void)len; mni->mm = mm; mni->ops = ops; mni->seq = 1; return 0;
+        }
+        static inline void mmu_interval_notifier_remove(struct mmu_interval_notifier *mni) { (void)mni; }
+        static inline unsigned long mmu_interval_read_begin(struct mmu_interval_notifier *mni) {
+            return mni->seq;
+        }
+        static inline void mmu_interval_set_seq(struct mmu_interval_notifier *mni, unsigned long seq) {
+            mni->seq = seq;
+        }
+        static inline bool mmu_interval_read_retry(struct mmu_interval_notifier *mni, unsigned long seq) {
+            return mni->seq != seq;
+        }
+        struct vm_area_struct;
+        static inline int follow_pfn(struct vm_area_struct *vma, unsigned long addr, unsigned long *pfn) {
+            (void)vma; (void)addr; (void)pfn; return -EINVAL;
+        }
 
         struct poll_table_struct;
         typedef struct poll_table_struct poll_table;
@@ -631,6 +708,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define X86_FEATURE_AVX  4
         #define X86_FEATURE_AVX2 5
         #define X86_FEATURE_CLFLUSH 6
+        #define X86_FEATURE_HYPERVISOR 31
         static inline bool boot_cpu_has(int bit) { (void)bit; return true; }
         static inline bool pat_enabled(void) { return true; }
         extern unsigned int tsc_khz;
@@ -832,15 +910,60 @@ MOCK_HEADERS: dict[str, str] = {
             u16 device;
             u16 subsystem_vendor;
             u16 subsystem_device;
+            u16 acs_cap;
             u8 revision;
             u32 class;
             u32 irq;
             u64 dma_mask;
             bool untrusted;
+            bool is_virtfn;
             struct resource resource[11];
             int refs;
         };
         #define CONFIG_PCI 1
+        #define PCI_STD_NUM_BARS 6
+        #define PCI_COMMAND 0x04
+        #define PCI_COMMAND_MEMORY 0x02
+        #define PCI_ACS_CTRL 0x06
+        #define PCI_ACS_RR 0x0004
+        #define PCI_ACS_CR 0x0008
+        #define PCI_ACS_EC 0x0020
+        #define PCI_EXP_TYPE_ROOT_PORT 0x4
+        #define IORESOURCE_MEM 0x00000200UL
+        #define IORESOURCE_UNSET 0x20000000UL
+        #define IORESOURCE_DISABLED 0x10000000UL
+        #define IORESOURCE_SYSTEM_RAM 0x81000200UL
+        #define IORES_DESC_NONE 0u
+        #define REGION_DISJOINT 0
+        static inline int region_intersects(resource_size_t start, size_t size,
+                                            unsigned long flags, unsigned int desc) {
+            (void)start; (void)size; (void)flags; (void)desc;
+            return REGION_DISJOINT;
+        }
+        static inline bool pci_dev_is_disconnected(const struct pci_dev *pdev) {
+            (void)pdev; return false;
+        }
+        static inline int pci_find_ext_capability(struct pci_dev *dev, int cap) {
+            (void)dev; (void)cap; return 0;
+        }
+        static inline struct pci_dev *pci_physfn(struct pci_dev *dev) { return dev; }
+        static inline int pci_pcie_type(const struct pci_dev *dev) { (void)dev; return 0; }
+        static inline pci_bus_addr_t pci_bus_address(struct pci_dev *pdev, int bar) {
+            return (pci_bus_addr_t)pdev->resource[bar].start;
+        }
+        static inline int pci_p2pdma_distance(struct pci_dev *provider, struct device *client, bool verbose) {
+            (void)provider; (void)client; (void)verbose; return -1;
+        }
+        static inline dma_addr_t dma_map_resource(struct device *dev, phys_addr_t phys_addr,
+                                                  size_t size, enum dma_data_direction dir,
+                                                  unsigned long attrs) {
+            (void)dev; (void)size; (void)dir; (void)attrs;
+            return (dma_addr_t)phys_addr;
+        }
+        static inline void dma_unmap_resource(struct device *dev, dma_addr_t addr, size_t size,
+                                              enum dma_data_direction dir, unsigned long attrs) {
+            (void)dev; (void)addr; (void)size; (void)dir; (void)attrs;
+        }
         #define dev_is_pci(d) ((d) && (d)->bus == &pci_bus_type)
         #define to_pci_dev(d) container_of(d, struct pci_dev, dev)
         #define PCI_DEVFN(slot, func) ((((slot) & 0x1f) << 3) | ((func) & 0x07))
@@ -1439,19 +1562,24 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/file.h": '#include "mock_rmapi_state.h"\n',
     "linux/fs.h": '#include "mock_rmapi_state.h"\n',
     "linux/highmem.h": '#include "mock_rmapi_state.h"\n',
+    "linux/hashtable.h": '#include "mock_rmapi_state.h"\n',
     "linux/io.h": '#include "mock_rmapi_state.h"\n',
     "linux/ioctl.h": '#include "mock_rmapi_state.h"\n',
     "linux/iommu.h": '#include "mock_rmapi_state.h"\n',
+    "linux/ioport.h": '#include "mock_rmapi_state.h"\n',
+    "linux/kref.h": '#include "mock_rmapi_state.h"\n',
     "linux/list.h": '#include "mock_rmapi_state.h"\n',
     "linux/lockdep.h": '#include "mock_rmapi_state.h"\n',
     "linux/miscdevice.h": '#include "mock_rmapi_state.h"\n',
     "linux/mm.h": '#include "mock_rmapi_state.h"\n',
     "linux/mm_types.h": '#include "mock_rmapi_state.h"\n',
+    "linux/mmu_notifier.h": '#include "mock_rmapi_state.h"\n',
     "linux/module.h": '#include "mock_rmapi_state.h"\n',
     "linux/mutex.h": '#include "mock_rmapi_state.h"\n',
     "linux/namei.h": '#include "mock_rmapi_state.h"\n',
     "linux/pagemap.h": '#include "mock_rmapi_state.h"\n',
     "linux/pci.h": '#include "mock_rmapi_state.h"\n',
+    "linux/pci-p2pdma.h": '#include "mock_rmapi_state.h"\n',
     "linux/pid.h": '#include "mock_rmapi_state.h"\n',
     "linux/pid_namespace.h": '#include "mock_rmapi_state.h"\n',
     "linux/poll.h": '#include "mock_rmapi_state.h"\n',
@@ -1462,6 +1590,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/refcount.h": '#include "mock_rmapi_state.h"\n',
     "linux/scatterlist.h": '#include "mock_rmapi_state.h"\n',
     "linux/sched.h": '#include "mock_rmapi_state.h"\n',
+    "linux/sched/mm.h": '#include "mock_rmapi_state.h"\n',
     "linux/sched/signal.h": '#include "mock_rmapi_state.h"\n',
     "linux/sched/task.h": '#include "mock_rmapi_state.h"\n',
     "linux/screen_info.h": '#include "mock_rmapi_state.h"\n',
@@ -2365,6 +2494,12 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.pci_handle_refs--;
     }
     struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return pci ? pci->dev : NULL; }
+    u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci) { return pci->id; }
+    bool nv_rs_pci_retry_peer_io(void) { return false; }
+    void nv_rs_pci_retain_peer_io(struct nv_rs_pci *pci, bool (*drained)(struct nv_rs_pci *)) {
+        (void)pci; (void)drained;
+        assert(!"RAM teardown must not retain a peer I/O lease");
+    }
     int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar) { (void)pdev; return (int)bar; }
     bool nv_rs_pci_resizable_bar_enabled(void) { return false; }
     u32 nv_rs_pci_relaxed_ordering_mode(void) { return 0; }
@@ -2514,6 +2649,35 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     void nv_rs_uvm_reclaim_backings(void) { M.uvm_reclaim_calls++; }
     bool nv_rs_uvm_drain_deferred_work(void) { M.uvm_drain_calls++; return false; }
+    void nv_rs_uvm_lock_both(void) {}
+    bool nv_rs_uvm_trylock_both(void) { return true; }
+    void nv_rs_uvm_unlock_both(void) {}
+    void nv_rs_uvm_gpu_io_quiesced_locked(u32 gpu_id) { (void)gpu_id; }
+    void nv_rs_uvm_gpu_io_quiesced_under_rm(u32 gpu_id) { (void)gpu_id; }
+    bool nv_rs_uvm_vma_is_managed(struct vm_area_struct *vma) { (void)vma; return false; }
+    bool nv_rs_io_owner_take_release_work(u8 *state, bool *queued) {
+        (void)state; (void)queued; return false;
+    }
+    u8 nv_rs_io_owner_invalidate_action(u8 *state, bool *revoked) {
+        (void)state; (void)revoked; return 0;
+    }
+    bool nv_rs_io_owner_publish(u8 *state, bool revoked) {
+        (void)state; (void)revoked; return true;
+    }
+    void nv_rs_io_owner_abort_activation(u8 *state) { (void)state; }
+    u8 nv_rs_io_owner_begin_revoke(u8 *state) { (void)state; return 0; }
+    u8 nv_rs_io_owner_begin_destroy(u8 *state) { (void)state; return 0; }
+    void nv_rs_io_owner_finish_revoke(u8 *state, u32 decision) { (void)state; (void)decision; }
+    void nv_rs_io_owner_finish_destroy(u8 *state) { (void)state; }
+    bool nv_rs_io_owner_finish_retry(u8 *state, u32 decision) {
+        (void)state; (void)decision; return true;
+    }
+    u32 nv_rs_rmapi_revoke_io_decide(void *node, u64 token) {
+        (void)node; (void)token; return 1;
+    }
+    u32 nv_rs_rmapi_retry_io_retire_gpu(void *node, u32 gpu_id, u64 token, u8 hw_quiesced) {
+        (void)node; (void)gpu_id; (void)token; (void)hw_quiesced; return 1;
+    }
     int nv_rs_acpi_power_state(struct pci_dev *p) { (void)p; return 0; }
 
     /* ---- Rust alloc/DMA registry & sysmem/event FFI mocks ---- */
@@ -2762,9 +2926,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         return NULL;
     }
-    void *nv_rs_dma_reg_pop_for_dev(void *d) {
+    void *nv_rs_dma_reg_pop_for_dev(void *d, bool (*eligible)(void *, void *)) {
         for (int i = 0; i < 16; i++) {
-            if (g_dma_slots[i].used && g_dma_slots[i].dev_ptr == d) {
+            if (g_dma_slots[i].used && g_dma_slots[i].dev_ptr == d &&
+                (!eligible || eligible(g_dma_slots[i].alloc_ptr, g_dma_slots[i].dm_ptr))) {
                 void *dm = g_dma_slots[i].dm_ptr;
                 g_dma_slots[i].used = false;
                 return dm;

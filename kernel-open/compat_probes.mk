@@ -257,3 +257,29 @@ endif
 ifeq ($(shell grep -qsw 'NR_KERNEL_MISC_RECLAIMABLE' $(srctree)/include/linux/mmzone.h && grep -qsw 'mod_node_page_state' $(srctree)/include/linux/vmstat.h && grep -qsw 'mod_node_page_state' $(objtree)/Module.symvers && echo y),y)
 ccflags-y += -DNV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
 endif
+
+# Probe the PFN walk interfaces and exports to accommodate kernel backports.
+# Linux 6.10 changed follow_pte() to take a VMA and removed follow_pfn().
+# Linux 6.12 introduced follow_pfnmap_start() and follow_pfnmap_end().
+ifeq ($(shell grep -qsw 'follow_pfnmap_start' $(srctree)/include/linux/mm.h && grep -qsw 'follow_pfnmap_end' $(srctree)/include/linux/mm.h && grep -qsw 'follow_pfnmap_start' $(objtree)/Module.symvers && grep -qsw 'follow_pfnmap_end' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_FOLLOW_PFNMAP_START
+ifeq ($(shell awk '/struct follow_pfnmap_args[[:space:]]*\{/,/\};/' $(srctree)/include/linux/mm.h 2>/dev/null | grep -qsw 'addr_mask' && echo y),y)
+ccflags-y += -DNV_RS_HAVE_FOLLOW_PFNMAP_ADDR_MASK
+endif
+endif
+ifeq ($(shell grep -qsw 'follow_pfn' $(srctree)/include/linux/mm.h && grep -qsw 'follow_pfn' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_FOLLOW_PFN
+endif
+ifeq ($(shell grep -qsw 'follow_pte' $(srctree)/include/linux/mm.h && grep -qsw 'follow_pte' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_FOLLOW_PTE
+# Bound the search to this declaration. The next one may be follow_pfn(vma, ...).
+ifeq ($(shell awk -v RS=';' '/int[[:space:]]+follow_pte[^[:alnum:]_]+struct[[:space:]]+vm_area_struct/ { print "y"; exit }' $(srctree)/include/linux/mm.h 2>/dev/null),y)
+ccflags-y += -DNV_RS_FOLLOW_PTE_ARG1_VMA
+endif
+endif
+ifeq ($(shell grep -qsw 'ptep_get' $(srctree)/include/linux/pgtable.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_PTEP_GET
+endif
+ifeq ($(shell if grep -qsw 'pfn_is_map_memory' $(srctree)/include/linux/mm.h $(srctree)/arch/$(SRCARCH)/include/asm/page.h $(srctree)/arch/$(SRCARCH)/include/asm/memory.h 2>/dev/null; then if grep -qsw 'static inline.*pfn_is_map_memory\|#define[[:space:]]\+pfn_is_map_memory' $(srctree)/include/linux/mm.h $(srctree)/arch/$(SRCARCH)/include/asm/page.h $(srctree)/arch/$(SRCARCH)/include/asm/memory.h 2>/dev/null || grep -qsw 'pfn_is_map_memory' $(objtree)/Module.symvers 2>/dev/null; then echo y; fi; fi),y)
+ccflags-y += -DNV_RS_HAVE_PFN_IS_MAP_MEMORY
+endif

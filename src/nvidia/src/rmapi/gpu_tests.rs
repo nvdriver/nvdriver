@@ -24217,6 +24217,9 @@ mod pr10_tests {
 
     #[derive(Default)]
     struct TestOs {
+        io_registered: Vec<(u32, OsToken, bool)>,
+        io_unregistered: Vec<(u32, OsToken)>,
+        io_released: Vec<OsToken>,
         gtt: bool,
         gtt_limit: Option<u64>,
         gtt_charges: Vec<(OsToken, u64)>,
@@ -24384,6 +24387,29 @@ mod pr10_tests {
         fn lookup_user_io(&mut self, _: u64, _: u64) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
+        fn io_memory_phys(&self, token: OsToken) -> Result<u64, nv_rs_abi::NvStatus> {
+            match token {
+                IO_A => Ok(0x8100_0000),
+                IO_B => Ok(0x8200_0000),
+                _ => Err(status::INVALID_ADDRESS),
+            }
+        }
+        fn register_io_memory(
+            &mut self,
+            gpu: u32,
+            token: OsToken,
+            writable: bool,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            self.io_registered.push((gpu, token, writable));
+            self.io_memory_phys(token)
+        }
+        fn unregister_io_memory(&mut self, gpu: u32, token: OsToken) {
+            self.io_unregistered.push((gpu, token));
+        }
+        fn release_io_memory(&mut self, token: OsToken) {
+            assert_eq!(self.io_unregistered.last().map(|&(_, t)| t), Some(token));
+            self.io_released.push(token);
+        }
         fn register_user_pages(
             &mut self,
             _: u32,
@@ -24485,6 +24511,7 @@ mod pr10_tests {
         scrub_done: Option<u32>,
         dma_cleanup_log: Option<DmaCleanupLog>,
         vram_maps: Vec<(u32, u64, u64, u64, u8, bool, bool)>,
+        sysmem_spans: Vec<(u64, u64)>,
         sysmem_maps: Vec<(u32, u64, u64, u64, u8, bool, bool)>,
         unmaps: Vec<(u32, u64, u64, u64)>,
         scrub_kinds: Vec<(u32, u64, u64, u8)>,
@@ -24869,8 +24896,8 @@ mod pr10_tests {
             pdb_phys: u64,
             va: u64,
             os_token: u64,
-            _: u64,
-            _: u64,
+            start: u64,
+            count: u64,
             pte_kind: u8,
             read_only: bool,
             volatile: bool,
@@ -24892,6 +24919,7 @@ mod pr10_tests {
                 self.last_touched_ptes = true;
                 return status::TIMEOUT;
             }
+            self.sysmem_spans.push((start, count));
             self.sysmem_maps
                 .push((gpu, pdb_phys, va, os_token, pte_kind, read_only, volatile));
             status::OK
@@ -25747,12 +25775,13 @@ mod pr10_tests {
         );
     }
 
-    /// P0-3: the cached per-space native root is released only when the last alias of its VA
-    /// space is freed, and only through the engine handle that owns the space.
-    #[test]
-    fn freeing_native_explicit_space_releases_its_cached_root() {
-        let mut node = Box::new(Node::new());
-        let gpu_id = 0x1073u32;
+    fn native_dma_space(
+        node: &mut Node,
+        os: &mut TestOs,
+        eng: &mut TestEngine,
+        who: Caller,
+        gpu_id: u32,
+    ) -> (u32, u32, u64) {
         let mut gpu = v100(0);
         gpu.card.gpu_id = gpu_id;
         gpu.card.pci_info.device_id = 0x15f8;
@@ -25774,25 +25803,501 @@ mod pr10_tests {
         node.gpus.add(gpu).unwrap();
         node.gpu_open(0).unwrap();
 
-        let who = caller(15, false, 1);
-        let mut os = TestOs::default();
-        let mut eng = TestEngine::active();
-        let cl = root(&mut node, &who);
+        let cl = root(node, &who);
         let mut dev_p = device_block(cl);
         dev_p[16..20].copy_from_slice(&0x4u32.to_le_bytes());
         dev_p[48] = 0;
-        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        let (st, dev) = alloc(node, &who, cl, CLASS_DEVICE, &dev_p);
         assert_eq!(st, 0);
         let mut vas_p = [0u8; 56];
         vas_p[4..8].copy_from_slice(&0x2u32.to_le_bytes());
         vas_p[8..16].copy_from_slice(&0x0001_ffff_fff0_0000u64.to_le_bytes());
         vas_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes());
         assert_eq!(
-            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x9111, 0x90f1, &mut vas_p),
+            alloc_with(node, os, eng, who, cl, dev, 0x9111, 0x90f1, &mut vas_p),
             0
         );
         let sid = node.classes.space_id_of(cl, 0x9111);
         assert_ne!(sid, 0);
+        (cl, dev, sid)
+    }
+
+    // Exercise both the VA bookkeeping and the engine's distinct per-space root.
+    const IO_A: OsToken = 0x1_0000_0011;
+    const IO_B: OsToken = 0x2_0000_0011;
+    const IO_HANDLE: u32 = 0x5c00_0071;
+    const IO_VIRT: u32 = 0x7111;
+    const IO_SPACE: u32 = 0x9111;
+
+    struct IoFixture {
+        node: Box<Node>,
+        os: TestOs,
+        eng: TestEngine,
+        who: Caller,
+        client: u32,
+        dev: u32,
+        gpu: u32,
+        sid: u64,
+    }
+
+    impl IoFixture {
+        fn new() -> Self {
+            use crate::le::idx::{put_u32, put_u64};
+            let mut node = Box::new(Node::new());
+            let mut os = TestOs::default();
+            let mut eng = TestEngine::active();
+            let who = caller(15, true, 1);
+            let gpu = 0x1073;
+            let (client, dev, sid) = native_dma_space(&mut node, &mut os, &mut eng, who, gpu);
+            let mut virt = [0u8; 24];
+            put_u64(&mut virt, 8, 0x1000_0000);
+            put_u32(&mut virt, 16, IO_SPACE);
+            assert_eq!(
+                alloc_with(
+                    &mut node, &mut os, &mut eng, who, client, dev, IO_VIRT, 0x70, &mut virt
+                ),
+                0
+            );
+            Self {
+                node,
+                os,
+                eng,
+                who,
+                client,
+                dev,
+                gpu,
+                sid,
+            }
+        }
+
+        fn import(&mut self, token: OsToken, protection: u32) {
+            use crate::le::idx::{put_u32, put_u64};
+            let mut top = [0u8; 0x38];
+            put_u32(&mut top, 0, self.client);
+            put_u32(&mut top, 4, self.dev);
+            put_u32(&mut top, 8, IO_HANDLE);
+            put_u32(&mut top, 12, memory::CLASS_OS_DESCRIPTOR);
+            put_u32(&mut top, 16, 0x4000_0000 | protection);
+            put_u64(&mut top, 24, 0x7f00_0020_0000);
+            put_u64(&mut top, 32, 0x2fff);
+            put_u32(&mut top, 48, u32::MAX);
+            let call = Call {
+                caller: self.who,
+                escape: escape::RM_ALLOC_MEMORY,
+                control_node: false,
+            };
+            let prep = memory::os_desc_prepin_ioctl(call.escape, &top, false).unwrap();
+            assert_eq!(
+                (prep.pages, prep.writable),
+                (3, protection & 0x20_0000 == 0)
+            );
+            let mut slot =
+                memory::OsDescPin::io_memory(prep.address, prep.pages, token, prep.writable);
+            assert_eq!(
+                self.node.execute_full_with_file_owner(
+                    &mut self.os,
+                    &mut self.eng,
+                    &call,
+                    self.who.owner,
+                    &mut top,
+                    &mut [],
+                    &mut [],
+                    &mut UserWrites::default(),
+                    Some(&mut slot),
+                ),
+                0
+            );
+            assert_eq!(word(&top, 40), 0);
+            assert!(slot.is_taken() && slot.created_id != 0);
+            assert_eq!(
+                self.os.io_registered.last(),
+                Some(&(self.gpu, token, protection == 0))
+            );
+        }
+
+        fn map(&mut self, access: u32) -> u32 {
+            use crate::le::idx::{put_u32, put_u64};
+            let mut top = [0u8; 0x40];
+            put_u32(&mut top, 0, self.client);
+            put_u32(&mut top, 4, self.dev);
+            put_u32(&mut top, 8, IO_VIRT);
+            put_u32(&mut top, 12, IO_HANDLE);
+            put_u64(&mut top, 16, 0x1000);
+            put_u64(&mut top, 24, 0x2000);
+            // Force cached. The default alone already selects VOL for uncached memory.
+            put_u32(&mut top, 32, (1 << 17) | access);
+            run_escape(
+                &mut self.node,
+                &mut self.os,
+                &mut self.eng,
+                self.who,
+                0x57,
+                &mut top,
+                &mut [],
+            )
+        }
+
+        fn free(&mut self, handle: u32) {
+            let mut top = [0u8; 16];
+            for (i, h) in [self.client, self.dev, handle].into_iter().enumerate() {
+                crate::le::idx::put_u32(&mut top, i * 4, h);
+            }
+            assert_eq!(
+                run_escape(
+                    &mut self.node,
+                    &mut self.os,
+                    &mut self.eng,
+                    self.who,
+                    escape::RM_FREE,
+                    &mut top,
+                    &mut []
+                ),
+                0
+            );
+            assert!(self.node.server.object(self.client, handle).is_none());
+        }
+
+        fn revoke(&mut self, token: OsToken) -> bool {
+            self.node
+                .revoke_io_memory_mappings(&mut self.os, &mut self.eng, token)
+        }
+
+        fn retry(&mut self, gpu: u32) -> bool {
+            self.node.retry_io_memory_retire_for_gpu_checked(
+                &mut self.os,
+                &mut self.eng,
+                gpu,
+                IO_A,
+                false,
+            )
+        }
+    }
+
+    #[test]
+    fn peer_io_map_permissions_and_confirmed_live_revoke() {
+        for (protection, access, ro) in [
+            (0, 0, false),
+            (0, 1, true),
+            (0x20_0000, 1, true),
+            (0x40_0000, 0, true),
+        ] {
+            let mut f = IoFixture::new();
+            f.import(IO_A, protection);
+            if protection == 0x20_0000 {
+                for denied in [0, 2] {
+                    assert_eq!(f.map(denied), status::INVALID_ARGUMENT.0);
+                    assert!(f.eng.sysmem_maps.is_empty());
+                }
+            }
+            assert_eq!(f.map(access), 0);
+            let pdb = f.eng.native_space_pdb_cached(f.gpu, f.sid).unwrap();
+            let [(gpu, root, va, token, _, read_only, vol)] = f.eng.sysmem_maps[..] else {
+                panic!("expected exactly one engine mapping")
+            };
+            assert_eq!(
+                (gpu, root, token, read_only, vol),
+                (f.gpu, pdb, IO_A, ro, true)
+            );
+            assert_eq!(f.eng.sysmem_spans, [(1, 2)]);
+            assert!(f
+                .node
+                .classes
+                .find_dma_map(f.client, IO_VIRT, IO_HANDLE, va)
+                .is_some());
+            assert!(f.revoke(IO_A));
+            assert!(f.revoke(IO_A));
+            assert_eq!(f.eng.unmap_space_ids, [(f.gpu, pdb, f.sid, va, 0x2000)]);
+            assert!(f
+                .node
+                .classes
+                .find_dma_map(f.client, IO_VIRT, IO_HANDLE, va)
+                .is_none());
+            assert!(f.os.io_released.is_empty());
+            f.free(IO_HANDLE);
+            f.free(IO_SPACE);
+            assert_eq!(f.os.io_released, [IO_A]);
+            assert_eq!(f.eng.released_native_pdbs, [(f.gpu, f.sid)]);
+        }
+    }
+
+    #[test]
+    fn peer_io_pending_map_keeps_orphan_and_native_root_until_retry() {
+        let mut f = IoFixture::new();
+        f.import(IO_A, 0x40_0000);
+        assert_eq!(f.map(0), 0);
+        let pdb = f.eng.native_space_pdb_cached(f.gpu, f.sid).unwrap();
+        let va = f.eng.sysmem_maps[0].2;
+        f.eng.fail_unmap = true;
+        f.free(IO_HANDLE);
+        f.free(IO_SPACE);
+        assert!(!f.revoke(IO_A));
+        assert!(!f.retry(f.gpu));
+        f.eng.fail_unmap = false;
+        assert!(!f.retry(f.gpu + 1));
+        assert!(f.node.classes.has_pdb_references(pdb));
+        assert_eq!(f.eng.native_pdbs, [(f.sid, pdb)]);
+        assert!(f.eng.released_native_pdbs.is_empty() && f.eng.unmaps.is_empty());
+        assert!(f.os.io_unregistered.is_empty() && f.os.io_released.is_empty());
+
+        for _ in 0..2 {
+            assert!(f.retry(f.gpu));
+            assert!(!f.node.classes.has_pdb_references(pdb));
+            assert!(f.eng.native_pdbs.is_empty());
+            assert_eq!(f.eng.released_native_pdbs, [(f.gpu, f.sid)]);
+            assert_eq!(f.eng.unmap_space_ids, [(f.gpu, pdb, f.sid, va, 0x2000)]);
+            assert_eq!(f.os.io_unregistered, [(f.gpu, IO_A)]);
+            assert_eq!(f.os.io_released, [IO_A]);
+        }
+    }
+
+    #[test]
+    fn peer_io_quiescence_only_retires_the_matching_gpu() {
+        let mut f = IoFixture::new();
+        f.import(IO_A, 0);
+        assert_eq!(f.map(0), 0);
+        f.eng.fail_unmap = true;
+        assert!(!f.revoke(IO_A));
+        f.free(IO_HANDLE);
+        f.free(IO_SPACE);
+        for (gpu, stopped, done) in [
+            (f.gpu + 1, true, false),
+            (0, false, false),
+            (f.gpu, true, true),
+            (f.gpu, true, true),
+        ] {
+            assert_eq!(
+                f.node.retry_io_memory_retire_for_gpu_checked(
+                    &mut f.os, &mut f.eng, gpu, IO_A, stopped
+                ),
+                done
+            );
+            assert_eq!(f.os.io_released.len(), usize::from(done));
+            assert_eq!(f.eng.released_native_pdbs.len(), usize::from(done));
+        }
+        assert_eq!(f.os.io_unregistered, [(f.gpu, IO_A)]);
+        assert_eq!(f.os.io_released, [IO_A]);
+        assert_eq!(f.eng.released_native_pdbs, [(f.gpu, f.sid)]);
+    }
+
+    #[test]
+    fn peer_io_pending_revoke_is_independent_of_reused_handle() {
+        let mut f = IoFixture::new();
+        f.import(IO_A, 0);
+        assert_eq!(f.map(0), 0);
+        f.eng.fail_unmap = true;
+        assert!(!f.revoke(IO_A));
+        f.free(IO_HANDLE);
+        f.import(IO_B, 0);
+        // Only A has a mapping. B reuses A's handle and the low half of its token.
+        assert!(f.revoke(IO_B), "B must not inherit A's unconfirmed unmap");
+        f.free(IO_HANDLE);
+        assert_eq!(f.os.io_released, [IO_B]);
+
+        // Recycling IO_VIRT as a duped sparse virtual handle while A is `pending_cleanup`
+        // must not alias A's record or corrupt its `dma_sparse` flag.
+        f.free(IO_VIRT);
+        let mut virt = [0u8; 24];
+        crate::le::idx::put_u64(&mut virt, 8, 0x1000_0000);
+        crate::le::idx::put_u32(&mut virt, 16, IO_SPACE);
+        assert_eq!(
+            alloc_with(
+                &mut f.node,
+                &mut f.os,
+                &mut f.eng,
+                f.who,
+                f.client,
+                f.dev,
+                IO_VIRT,
+                0x70,
+                &mut virt
+            ),
+            0
+        );
+        let _ = f.node.classes.memory.remove(f.client, IO_VIRT);
+        f.node
+            .classes
+            .memory
+            .insert(crate::rmapi::memory::Object {
+                client: f.client,
+                handle: IO_VIRT,
+                gpu: f.gpu,
+                size: 0x4000,
+                backing: Backing::Virtual {
+                    space: IO_SPACE,
+                    range: Some(crate::rmapi::memory::Extent {
+                        base: 0x9000_0000,
+                        last: 0x9000_3fff,
+                    }),
+                    pte_kind: 0,
+                    page_size: 0x1000,
+                    sparse: true,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: true,
+            })
+            .unwrap();
+        assert!(
+            !f.node
+                .classes
+                .has_overlapping_dma_map(f.client, IO_VIRT, 0x9000_0000, 0x4000),
+            "pending IO record must stay detached from recycled IO_VIRT handle"
+        );
+        f.free(IO_VIRT);
+        assert_eq!(f.node.classes.dma_maps_io_live_count(), 1);
+
+        f.eng.fail_unmap = false;
+        assert!(f.retry(f.gpu));
+        assert_eq!(f.node.classes.dma_maps_io_live_count(), 0);
+        assert_eq!(f.os.io_released, [IO_B, IO_A]);
+        assert_eq!(f.os.io_unregistered, [(f.gpu, IO_B), (f.gpu, IO_A)]);
+        f.free(IO_SPACE);
+    }
+
+    fn peer_io_mappings(count: u64, interleave: bool) -> IoFixture {
+        let mut f = IoFixture::new();
+        let pdb = f
+            .node
+            .classes
+            .resolve_space_pdb(f.client, IO_SPACE, f.dev, IO_VIRT);
+        // Seed 512 unrelated VRAM DMA maps so `dma_maps` is large and non-IO index stays cold.
+        for i in 0..512u64 {
+            f.node
+                .classes
+                .record_dma_map(DmaMapRecord {
+                    client: f.client,
+                    dma: 0x7000,
+                    memory: 0x7100,
+                    resolved_mem: 0x7100,
+                    gpu: f.gpu,
+                    space_pdb: pdb,
+                    space_id: f.sid,
+                    va: 0x2_0000_0000 + i * 0x1000,
+                    size: 0x1000,
+                    phys_gpu: f.gpu,
+                    phys_size: 0x1000,
+                    phys_backing: Some(Backing::Video {
+                        offset: 0x40_0000 + i * 0x1000,
+                        bytes: 0x1000,
+                        page: 0x1000,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    }),
+                    pending_cleanup: false,
+                    hw_mapped: true,
+                    mem_mapper: false,
+                    dma_sparse: false,
+                    made: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(f.node.classes.dma_maps_io_live_count(), 0);
+        assert!(f.revoke(IO_A), "empty IO index short-circuits cleanly");
+
+        for i in 0..count {
+            let io_backing = Backing::IoMemory {
+                token: if interleave && i % 2 == 1 { IO_B } else { IO_A },
+                phys: 0x8100_0000 + i * 0x1000,
+                writable: true,
+                pte_kind: 0,
+            };
+            f.node
+                .classes
+                .record_dma_map(DmaMapRecord {
+                    client: f.client,
+                    dma: 0x7001,
+                    memory: 0x7200 + i as u32,
+                    resolved_mem: 0x7200 + i as u32,
+                    gpu: f.gpu,
+                    space_pdb: pdb,
+                    space_id: f.sid,
+                    va: 0x3_0000_0000 + i * 0x1000,
+                    size: 0x1000,
+                    phys_gpu: f.gpu,
+                    phys_size: 0x1000,
+                    phys_backing: Some(io_backing),
+                    pending_cleanup: false,
+                    hw_mapped: true,
+                    mem_mapper: false,
+                    dma_sparse: false,
+                    made: None,
+                })
+                .unwrap();
+        }
+        f
+    }
+
+    #[test]
+    fn peer_io_revoke_keeps_slot_order_across_relink_and_skips_unrelated_maps() {
+        for (count, interleave) in [(12, false), (8, true), (65, true)] {
+            let mut f = peer_io_mappings(count, interleave);
+            assert_eq!(f.node.classes.dma_maps_io_live_count(), count as usize);
+            f.eng.fail_unmap = true;
+            assert!(!f.revoke(IO_A));
+            // The sparse case with more than eight matches must remain exact
+            // when no scratch storage can be allocated during teardown.
+            assert!(!crate::rmapi::slab::without_growth(|| f.retry(f.gpu)));
+            f.eng.fail_unmap = false;
+            assert!(f.retry(f.gpu));
+            assert!(f.retry(f.gpu));
+            let (own, other): (std::vec::Vec<_>, std::vec::Vec<_>) =
+                (0..count).partition(|i| !interleave || i % 2 == 0);
+            let addresses = |idx: &u64| 0x3_0000_0000 + idx * 0x1000;
+            assert!(f
+                .eng
+                .unmaps
+                .iter()
+                .map(|m| m.2)
+                .eq(own.iter().map(addresses)));
+            assert_eq!(f.node.classes.dma_maps_io_live_count(), other.len());
+            assert!(crate::rmapi::slab::without_growth(|| f.revoke(IO_B)));
+            assert!(f
+                .eng
+                .unmaps
+                .iter()
+                .skip(own.len())
+                .map(|m| m.2)
+                .eq(other.iter().map(addresses)));
+            assert_eq!(f.node.classes.dma_maps_live_count(), 512);
+            assert_eq!(f.node.classes.dma_maps_io_live_count(), 0);
+        }
+    }
+
+    /// Time a retained token against a mock engine. Exclude fixture setup and
+    /// the initial transition to pending cleanup from the timed retries.
+    #[test]
+    #[ignore = "timing: cargo test --release -p nv-rs-core peer_io_retry_cost -- --ignored --nocapture"]
+    fn peer_io_retry_cost() {
+        for n in [1u64, 8, 32, 128, 512, 2048] {
+            let mut f = peer_io_mappings(n, false);
+            f.eng.fail_unmap = true;
+            assert!(!f.revoke(IO_A));
+            let mut runs = [0; 11];
+            let iters = 32768 / n;
+            for sample in &mut runs {
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    assert!(!f.retry(f.gpu));
+                }
+                *sample = start.elapsed().as_nanos() / u128::from(iters);
+            }
+            runs.sort_unstable();
+            std::println!("{n} maps: {} ns/retry", runs[runs.len() / 2]);
+            f.eng.fail_unmap = false;
+            assert!(f.retry(f.gpu));
+        }
+    }
+
+    /// P0-3: the cached per-space native root is released only when the last alias of its VA
+    /// space is freed, and only through the engine handle that owns the space.
+    #[test]
+    fn freeing_native_explicit_space_releases_its_cached_root() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1073u32;
+        let who = caller(15, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let (cl, dev, sid) = native_dma_space(&mut node, &mut os, &mut eng, who, gpu_id);
         // Duplicate the space: both handles share the same space_id and cached root.
         let mut dup_top = [0u8; 28];
         dup_top[0..4].copy_from_slice(&cl.to_le_bytes());
@@ -35976,15 +36481,8 @@ mod pr10_tests {
             top[16..20].copy_from_slice(&flags.to_le_bytes());
             top[0x18..0x20].copy_from_slice(&0x7f00_0000u64.to_le_bytes());
             top[0x20..0x28].copy_from_slice(&0x1fffu64.to_le_bytes());
-            let mut pin = memory::OsDescPin {
-                address: 0x7f00_0000,
-                pages: 2,
-                token: 0x2000_0101 + idx as u64,
-                status: 0,
-                writable: true,
-                taken: false,
-                created_id: 0,
-            };
+            let mut pin =
+                memory::OsDescPin::user_pages(0x7f00_0000, 2, 0x2000_0101 + idx as u64, true);
             let call = Call {
                 caller: who,
                 escape: escape::RM_ALLOC_MEMORY,
@@ -36078,15 +36576,8 @@ mod pr10_tests {
             top[16..20].copy_from_slice(&flags.to_le_bytes());
             top[0x18..0x20].copy_from_slice(&0x7f00_0000u64.to_le_bytes());
             top[0x20..0x28].copy_from_slice(&0x1fffu64.to_le_bytes());
-            let mut pin = memory::OsDescPin {
-                address: 0x7f00_0000,
-                pages: 2,
-                token: 0x2000_0001 + idx as u64,
-                status: 0,
-                writable: true,
-                taken: false,
-                created_id: 0,
-            };
+            let mut pin =
+                memory::OsDescPin::user_pages(0x7f00_0000, 2, 0x2000_0001 + idx as u64, true);
             let call = Call {
                 caller: who,
                 escape: escape::RM_ALLOC_MEMORY,

@@ -370,6 +370,9 @@ struct nv_rs_pci {
     bool aer_mmio_blocked;
     u64 suspend_dma_gen;
     struct nv_rs_pci *next_retained;
+    bool (*peer_io_drained)(struct nv_rs_pci *);
+    struct nv_rs_pci *next_peer_retry; /* retained_lock */
+    bool peer_io_finishing; /* access */
     bool retained_dma;
     bool gsp_dma_retained;
     u64 gsp_dma_retire_seq;
@@ -752,6 +755,10 @@ void nv_rs_pci_ro_exit(void) {}
 /* Track the old lease until its BAR0 claim is released. */
 static DEFINE_MUTEX(retained_lock);
 static struct nv_rs_pci *retained_pci;
+static struct nv_rs_pci *peer_io_retry;
+#if !defined(NV_RS_PCI_TEST_EDU) && !defined(NV_RS_PCI_HOST_FIXTURE)
+extern void nv_rs_uvm_queue_backing_reclaim(bool retry);
+#endif
 #ifndef NV_RS_PCI_HOST_FIXTURE
 /* Protects nv_rs_pci_live_list, p->pm_holds, p->pm_holds_retired, and hold->{pci,active}. */
 static DEFINE_SPINLOCK(nv_rs_pci_pm_hold_lock);
@@ -1423,6 +1430,67 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     nv_rs_pci_pm_runtime_err_stop(p);
 #endif
 }
+
+/* A failed PTE store must keep the original PCI binding and its stop proof
+ * across retries. The claimant owns the extra ref until the callback succeeds. */
+static bool nv_rs_pci_complete_peer_io(struct nv_rs_pci *p)
+{
+    if (p->peer_io_drained(p)) {
+        nv_rs_pci_put(p);
+        return true;
+    }
+    mutex_lock(&retained_lock);
+    p->next_peer_retry = peer_io_retry;
+    WRITE_ONCE(peer_io_retry, p);
+    mutex_unlock(&retained_lock);
+    return false;
+}
+
+/* Called by the backing reclaim worker. Detach one pass so a persistently
+ * failing binding cannot spin here or prevent other bindings from retiring. */
+bool nv_rs_pci_retry_peer_io(void)
+{
+    struct nv_rs_pci *p;
+    bool retry = false;
+
+    if (!READ_ONCE(peer_io_retry))
+        return false;
+    mutex_lock(&retained_lock);
+    p = peer_io_retry;
+    WRITE_ONCE(peer_io_retry, NULL);
+    mutex_unlock(&retained_lock);
+    while (p) {
+        struct nv_rs_pci *next = p->next_peer_retry;
+
+        p->next_peer_retry = NULL;
+        if (!nv_rs_pci_complete_peer_io(p))
+            retry = true;
+        p = next;
+    }
+    return retry;
+}
+
+/* A new probe at the same BDF cannot supply this proof (SD-323). */
+static void nv_rs_pci_finish_peer_io(struct nv_rs_pci *p)
+{
+    bool claimed = false;
+
+    if (!READ_ONCE(p->peer_io_drained))
+        return;
+    mutex_lock(&p->access);
+    if (!p->peer_io_finishing && p->removed &&
+        (p->removed_dma_drained || pci_dev_is_disconnected(p->pdev))) {
+        p->peer_io_finishing = true;
+        claimed = true;
+    }
+    mutex_unlock(&p->access);
+    if (claimed && !nv_rs_pci_complete_peer_io(p)) {
+#if !defined(NV_RS_PCI_TEST_EDU) && !defined(NV_RS_PCI_HOST_FIXTURE)
+        nv_rs_uvm_queue_backing_reclaim(true);
+#endif
+    }
+}
+
 void nv_rs_pci_finish_remove(struct nv_rs_pci *p)
 {
     if (!p) return;
@@ -1432,6 +1500,7 @@ void nv_rs_pci_finish_remove(struct nv_rs_pci *p)
         !nv_rs_pci_confirm_removed_dma_locked(p))
         nvdriver_pci_reap_claim_dma(p->claim);
     mutex_unlock(&p->access);
+    nv_rs_pci_finish_peer_io(p);
 }
 /* The PCI core serializes probe and unbind with the device lock. On
  * deletion, only a PCI function already marked disconnected can be reaped. */
@@ -1461,6 +1530,8 @@ static int nv_rs_pci_recover_retained(struct pci_dev *pdev, bool disconnected_on
     mutex_unlock(&old->access);
     if (!error && READ_ONCE(old->gsp_dma_retained))
         nv_rs_pci_retire_gsp_dma(old);
+    if (!error)
+        nv_rs_pci_finish_peer_io(old);
     nv_rs_pci_put(old);
     return error ? error : -EAGAIN;
 }
@@ -2597,11 +2668,26 @@ int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *p)
     return nv_rs_pci_quiesce_dma_context(p, true);
 }
 
-void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *p)
+static void nv_rs_pci_retain_removed_dma_locked(struct nv_rs_pci *p)
 {
     kref_get(&p->refs);
-    mutex_lock(&p->access);
     nv_rs_pci_track_retained_dma_locked(p);
+}
+
+void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *p)
+{
+    mutex_lock(&p->access);
+    nv_rs_pci_retain_removed_dma_locked(p);
+    mutex_unlock(&p->access);
+}
+
+void nv_rs_pci_retain_peer_io(struct nv_rs_pci *p, bool (*drained)(struct nv_rs_pci *))
+{
+    mutex_lock(&p->access);
+    if (drained && !p->peer_io_drained) {
+        nv_rs_pci_retain_removed_dma_locked(p);
+        WRITE_ONCE(p->peer_io_drained, drained);
+    }
     mutex_unlock(&p->access);
 }
 

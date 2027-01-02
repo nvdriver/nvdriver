@@ -46,6 +46,13 @@ $(OUT)/libnv_rs_kernel.a: kernel/lib.rs $(KERNEL_SRC) $(RLIB_DIR)/libnv_rs_core.
 # compiled with this kernel's return-thunk/IBT flags. Linux exports strlen.
 $(OUT)/libnv_rs_kernel.kernel.a: $(OUT)/libnv_rs_kernel.a $(ROOT)/tools/prepare_kernel_archive.py Makefile
 	python3 $(ROOT)/tools/prepare_kernel_archive.py $< $@ --ar "$(AR)" --nm "$(NM)"
+# Retain the C entry points for the cooperative BAR lease state machine only
+# in the driver link. The audit links and archive prerequisites do not use them.
+IO_MEMORY_EXPORTS := io_owner_invalidate_action io_owner_publish io_owner_abort_activation \
+    io_owner_take_release_work io_owner_begin_revoke io_owner_begin_destroy \
+    io_owner_finish_revoke io_owner_finish_destroy io_owner_finish_retry \
+    rmapi_revoke_io_decide rmapi_retry_io_retire_gpu
+$(OUT)/nv-rust.o_binary: private override LD := $(LD) $(foreach name,$(IO_MEMORY_EXPORTS),-u nv_rs_$(name))
 # Keep local STT_FUNC symbols on x86_64 for CONFIG_CALL_PADDING/IBT checks;
 # on ARM64, --strip-unneeded drops unreachable local symbols before modpost.
 OBJCOPY_STRIP_FLAGS := $(if $(filter arm64 aarch64,$(NV_RS_ARCH)),--strip-unneeded,)

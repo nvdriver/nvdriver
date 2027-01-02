@@ -33,4 +33,9 @@ void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id);
 void nv_rs_uvm_hmm_tree_held(u32 gpu_id, u64 va_space);
 bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end);
 void nv_rs_uvm_gpu_unpublished(u32 gpu_id);
+void nv_rs_uvm_lock_both(void);
+bool nv_rs_uvm_trylock_both(void);
+void nv_rs_uvm_unlock_both(void);
+void nv_rs_uvm_gpu_io_quiesced_locked(u32 gpu_id);
+void nv_rs_uvm_gpu_io_quiesced_under_rm(u32 gpu_id);
 #endif

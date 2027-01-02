@@ -9976,6 +9976,11 @@ pub trait EvictionEngine: Engine {
     }
 }
 
+#[inline(always)]
+const fn io_token_key(token: memory::OsToken) -> (u32, u32) {
+    (token as u32, (token >> 32) as u32)
+}
+
 /// State of the GPU-bound objects, beside the resource server's handle database.
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     // Owns the unpublished GTT allocation and an export pin on the source.
@@ -10031,6 +10036,12 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// `dma_maps_by_dma` they answer [`Self::dma_maps_active_may_ref`] exactly.
     dma_maps_by_memory: HandleIndex<A>,
     dma_maps_by_resolved: HandleIndex<A>,
+    /// Chained hash index over `dma_maps` backed by `Backing::IoMemory { token, .. }` (`token != 0`).
+    /// Stays unallocated until a peer I/O DMA mapping is recorded.
+    dma_maps_by_io_token: HandleIndex<A>,
+    dma_maps_io_live: usize,
+    /// Count of live `dma_maps` without a captured `phys_backing` (legacy/fallback lookup path).
+    dma_maps_no_backing_live: usize,
     /// Count of live `dma_maps` with `space_pdb != 0 && space_id == 0`.
     dma_maps_nosid_pdb_live: usize,
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
@@ -10208,6 +10219,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_maps_by_dma: HandleIndex::new(),
             dma_maps_by_memory: HandleIndex::new(),
             dma_maps_by_resolved: HandleIndex::new(),
+            dma_maps_by_io_token: HandleIndex::new(),
+            dma_maps_io_live: 0,
+            dma_maps_no_backing_live: 0,
             dma_maps_dma_live: 0,
             dma_maps_nosid_pdb_live: 0,
             user_shared_data_polls: Slab::new(),
@@ -10697,8 +10711,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         if result.is_ok() {
             for idx in 0..self.dma_maps.len() {
-                if let Some(rec) = self.dma_maps[idx].as_mut().filter(|rec| rec.maps(&source)) {
+                if let Some(mut rec) = self.dma_maps[idx].filter(|rec| rec.maps(&source)) {
                     rec.phys_backing = Some(target);
+                    self.dma_map_set(idx, rec);
                 }
             }
         }
@@ -14257,6 +14272,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             self.dma_maps_by_resolved
                 .insert(rec.client, rec.resolved_mem, idx);
         }
+        match rec.phys_backing {
+            Some(Backing::IoMemory { token, .. }) => {
+                self.dma_maps_io_live += 1;
+                if token != 0 {
+                    let (ik0, ik1) = io_token_key(token);
+                    self.dma_maps_by_io_token.insert(ik0, ik1, idx);
+                }
+            }
+            None => {
+                self.dma_maps_no_backing_live += 1;
+            }
+            Some(_) => {}
+        }
         if rec.pending_cleanup {
             self.dma_maps_pending += 1;
             return;
@@ -14323,6 +14351,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if rec.resolved_mem != 0 {
             self.dma_maps_by_resolved
                 .remove(rec.client, rec.resolved_mem, idx);
+        }
+        match rec.phys_backing {
+            Some(Backing::IoMemory { token, .. }) => {
+                self.dma_maps_io_live = self.dma_maps_io_live.saturating_sub(1);
+                if token != 0 {
+                    let (ik0, ik1) = io_token_key(token);
+                    self.dma_maps_by_io_token.remove(ik0, ik1, idx);
+                }
+            }
+            None => {
+                self.dma_maps_no_backing_live = self.dma_maps_no_backing_live.saturating_sub(1);
+            }
+            Some(_) => {}
         }
         if rec.pending_cleanup {
             self.dma_maps_pending = self.dma_maps_pending.saturating_sub(1);
@@ -14426,6 +14467,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return false;
         }
         self.dma_maps.iter().flatten().any(|r| r.space_pdb == pdb)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dma_maps_live_count(&self) -> usize {
+        self.dma_maps_live
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dma_maps_io_live_count(&self) -> usize {
+        self.dma_maps_io_live
     }
 
     /// Records the page directory for any `0x90f1` space (including GSP-RM SplitVAS)
@@ -17162,8 +17213,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         )
     }
 
-    /// 0x71 as `NV_ESC_RM_ALLOC_MEMORY` builds it: a pinned page array (descriptor type 1)
-    /// whose token is the descriptor. Any other request for the class is not established.
+    /// Class 0x71 uses the token prepared by the ioctl for both NVOS02 and NVOS32
+    /// function 27: descriptor type 1 names pinned RAM and type 2 a cooperative peer
+    /// BAR extent. Any other descriptor type or unpinned request is not established.
+    #[inline(never)]
     fn os_descriptor_memory(
         &mut self,
         object: &ObjectRef,
@@ -17173,16 +17226,164 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        if !scope.caller.pinned || get(params, 32) != 1 {
+        let desc_type = get(params, 32);
+        if !scope.caller.pinned
+            || !matches!(
+                desc_type,
+                memory::OS_DESC_TYPE_PAGE_ARRAY | memory::OS_DESC_TYPE_IO_MEMORY
+            )
+        {
             return status::NOT_SUPPORTED;
         }
+        let alloc_flags = get(params, 4);
         let (attr, attr2) = (get(params, 8), get(params, 12));
-        let (lock, limit) = (quad(params, 16), quad(params, 24));
-        // osCreateMemFromOsDescriptor, then osCreateOsDescriptorFromPageArray.
+        let (token, limit) = (quad(params, 16), quad(params, 24));
+        // osCreateMemFromOsDescriptor, then osCreateOsDescriptorFrom{PageArray,IoMemory}.
         if limit == 0 {
             return status::INVALID_PARAM_STRUCT;
         }
-        if !matches!(attr >> 29, 1 | 5) || attr >> 27 & 3 == 2 {
+        // R580 rejects reserved GPU_CACHEABLE (3) and AGP location (2) for both descriptor types.
+        let location = (attr >> 25) & 3;
+        if (attr2 >> 2) & 3 == 3 || !matches!(location, 0 | 1 | 3) {
+            return status::INVALID_FLAGS;
+        }
+        let count = 1 + limit / 0x1000;
+        let Some(bytes) = count.checked_mul(0x1000) else {
+            return status::INVALID_LIMIT;
+        };
+        // Stock R580 `osdescConstruct_IMPL` (`os_desc_mem.c:78`) accepts read-only protection
+        // via either `attr2` bits 22/23 or `NVOS32_ALLOC_FLAGS_{USER,DEVICE}_READ_ONLY` (bits 26/27).
+        let user_ro = (attr2 & memory::ATTR2_PROTECTION_USER_READ_ONLY) != 0
+            || (alloc_flags & memory::ALLOC_FLAGS_USER_READ_ONLY) != 0;
+        let dev_ro = (attr2 & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY) != 0
+            || (alloc_flags & memory::ALLOC_FLAGS_DEVICE_READ_ONLY) != 0;
+        if desc_type == memory::OS_DESC_TYPE_IO_MEMORY {
+            return self.os_descriptor_io_memory(
+                object,
+                device.gpu_id,
+                attr,
+                token,
+                bytes,
+                user_ro,
+                dev_ro,
+                scope,
+            );
+        }
+        self.os_descriptor_user_pages(
+            object,
+            device.gpu_id,
+            get(params, 0),
+            attr,
+            attr2,
+            token,
+            count,
+            bytes,
+            user_ro,
+            dev_ro,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn os_descriptor_io_memory(
+        &mut self,
+        object: &ObjectRef,
+        gpu_id: u32,
+        attr: u32,
+        token: memory::OsToken,
+        bytes: u64,
+        user_ro: bool,
+        dev_ro: bool,
+        scope: &Scope,
+    ) -> NvStatus {
+        let coherency = attr >> 29;
+        let physicality = (attr >> 27) & 3;
+        // R580 checks UNCACHED and DEFAULT or CONTIGUOUS physicality before
+        // checking privileges, which determines the error for an invalid request.
+        if coherency != 0 || !matches!(physicality, 0 | 2) {
+            return status::INVALID_FLAGS;
+        }
+        if !scope.caller.admin {
+            let peer_override =
+                self.gpus
+                    .gpu_pci_address(gpu_id)
+                    .is_some_and(|(domain, bus, slot, function)| {
+                        self.os
+                            .peer_mapping_override(gpu_id, domain, bus, slot, function)
+                            != 0
+                    });
+            if !peer_override {
+                return status::INSUFFICIENT_PERMISSIONS;
+            }
+        }
+        if !self.classes.memory.has_room() {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        let phys = match self.os.io_memory_phys(token) {
+            Ok(phys) => phys,
+            Err(st) => return st,
+        };
+        if (phys & 0xfff) != 0 || phys.checked_add(bytes - 1).is_none() {
+            return status::INVALID_ADDRESS;
+        }
+        if self.gpus.overlaps_any_gpu_bar(phys, bytes) {
+            return status::INVALID_ADDRESS;
+        }
+        let dma_writable = !(user_ro || dev_ro);
+        let dma_base = match self.os.register_io_memory(gpu_id, token, dma_writable) {
+            Ok(dma_base) => dma_base,
+            Err(st) => return st,
+        };
+        let dma_end_limit = self.gpus.dma_end_addr(gpu_id);
+        if (dma_base & 0xfff) != 0
+            || dma_base
+                .checked_add(bytes - 1)
+                .is_none_or(|end| end > dma_end_limit)
+        {
+            self.os.unregister_io_memory(gpu_id, token);
+            return status::INVALID_ADDRESS;
+        }
+        let result = self.memory_entry(
+            object,
+            memory::Object {
+                client: object.client,
+                handle: object.handle,
+                gpu: gpu_id,
+                size: bytes,
+                backing: Backing::IoMemory {
+                    token,
+                    phys,
+                    writable: !user_ro,
+                    pte_kind: 0,
+                },
+                p2p: 0,
+                device_read_only: user_ro || dev_ro,
+                duped: false,
+            },
+        );
+        if result != status::OK {
+            self.os.unregister_io_memory(gpu_id, token);
+        }
+        result
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn os_descriptor_user_pages(
+        &mut self,
+        object: &ObjectRef,
+        gpu_id: u32,
+        alloc_type: u32,
+        attr: u32,
+        attr2: u32,
+        token: memory::OsToken,
+        count: u64,
+        bytes: u64,
+        user_ro: bool,
+        dev_ro: bool,
+    ) -> NvStatus {
+        // RAM requires NONCONTIGUOUS physicality and coherency 1 or 5.
+        if !matches!(attr >> 29, 1 | 5) || ((attr >> 27) & 3) != 1 {
             return status::INVALID_FLAGS;
         }
         if !self.classes.memory.has_room() {
@@ -17191,48 +17392,45 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         // R580 os_desc_mem.c selects the layout from the OS descriptor before
         // publishing it. NVOS32 function 27 supplies the type and attributes.
         // Ordinary NVOS02 imports and external DMA-BUFs keep the default kind.
-        let alloc_type = get(params, 0);
         let pte_kind = if matches!(alloc_type, 1 | 16)
             && attr >> 12 & 3 == 0
             && self
                 .gpus
-                .facts(device.gpu_id)
+                .facts(gpu_id)
                 .is_some_and(|gpu| matches!(gpu.arch()[0], 0x160 | 0x170 | 0x190))
         {
             choose_turing_vram_kind(alloc_type, attr)
         } else {
             0
         };
-        let count = 1 + limit / 0x1000;
-        let pages =
-            match self
-                .os
-                .register_user_pages(device.gpu_id, lock, count, attr2 >> 25 & 3 == 2)
-            {
-                Ok(pages) => pages,
-                Err(status) => return status,
-            };
+        let pages = match self
+            .os
+            .register_user_pages(gpu_id, token, count, attr2 >> 25 & 3 == 2)
+        {
+            Ok(pages) => pages,
+            Err(status) => return status,
+        };
         let result = self.memory_entry(
             object,
             memory::Object {
                 client: object.client,
                 handle: object.handle,
-                gpu: device.gpu_id,
-                size: count * 0x1000,
+                gpu: gpu_id,
+                size: bytes,
                 backing: Backing::UserPages {
-                    lock,
+                    lock: token,
                     pages,
-                    writable: attr2 & 0x40_0000 == 0,
+                    writable: !user_ro,
                     gpu_cacheable: memory::attr2_gpu_cacheable(attr2),
                     pte_kind,
                 },
                 p2p: 0,
-                device_read_only: attr2 & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
+                device_read_only: user_ro || dev_ro,
                 duped: false,
             },
         );
         if result != status::OK {
-            self.os.unregister_user_pages(device.gpu_id, pages, count);
+            self.os.unregister_user_pages(gpu_id, pages, count);
         }
         result
     }
@@ -17257,9 +17455,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             {
                 Some(Backing::Video { .. }) => memory::ADDR_SPACE_FBMEM,
                 Some(Backing::Register { .. }) => memory::ADDR_SPACE_REGMEM,
-                Some(Backing::System { .. } | Backing::UserPages { .. }) => {
-                    memory::ADDR_SPACE_SYSMEM
-                }
+                Some(
+                    Backing::System { .. } | Backing::UserPages { .. } | Backing::IoMemory { .. },
+                ) => memory::ADDR_SPACE_SYSMEM,
                 Some(Backing::Virtual { .. } | Backing::QuarantinedVirtual { .. }) => {
                     return status::INVALID_ARGUMENT;
                 }
@@ -17381,6 +17579,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     if gpu_cacheable { 1 } else { 2 },
                     false,
                 ),
+                Err(error) => return error,
+            },
+            Backing::IoMemory {
+                token, pte_kind, ..
+            } => match self.system_page_dma_at(mem.gpu, token, offset) {
+                Ok((base, address)) => (base, address, 1, u32::from(pte_kind), 2, true),
                 Err(error) => return error,
             },
             Backing::Virtual { .. } | Backing::QuarantinedVirtual { .. } => {
@@ -17983,6 +18187,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             self.retire_pending_unmap_cleanup_at(idx, rec);
             return;
         }
+        if self.try_unmap_dma_record(rec, !rec.mem_mapper) {
+            self.retire_pending_unmap_cleanup_at(idx, rec);
+        }
+    }
+
+    /// Attempts to unmap `rec`'s hardware PTEs, returning `true` when teardown is confirmed
+    /// (or when `allow_inactive_space` is set and the address space is no longer active).
+    fn try_unmap_dma_record(&mut self, rec: DmaMapRecord, allow_inactive_space: bool) -> bool {
         let restore_sparse = rec.dma_sparse
             && rec.client != 0
             && rec.dma != 0
@@ -17993,27 +18205,23 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     .map(|m| m.backing),
                 Some(Backing::Virtual { sparse: true, .. })
             );
-        let can_release = if !self.engine.has_engine() && !rec.hw_mapped {
-            true
-        } else {
-            let st = self.unmap_range_for_space(
-                rec.gpu,
-                rec.space_pdb,
-                rec.space_id,
-                rec.va,
-                rec.size,
-                restore_sparse,
-            );
-            st == status::OK
-                || (!rec.mem_mapper
-                    && self.engine.has_engine()
-                    && !self
-                        .engine
-                        .space_active(rec.gpu, rec.space_pdb, rec.space_id))
-        };
-        if can_release {
-            self.retire_pending_unmap_cleanup_at(idx, rec);
+        if !self.engine.has_engine() && !rec.hw_mapped {
+            return true;
         }
+        let st = self.unmap_range_for_space(
+            rec.gpu,
+            rec.space_pdb,
+            rec.space_id,
+            rec.va,
+            rec.size,
+            restore_sparse,
+        );
+        st == status::OK
+            || (allow_inactive_space
+                && self.engine.has_engine()
+                && !self
+                    .engine
+                    .space_active(rec.gpu, rec.space_pdb, rec.space_id))
     }
 
     fn retire_pending_unmap_cleanup_at(&mut self, idx: usize, rec: DmaMapRecord) {
@@ -18064,6 +18272,182 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         self.classes
             .retry_pending_native_root_releases(&mut *self.engine);
+    }
+
+    /// Keep the mapping record and its pins until the unmap succeeds or the
+    /// address space becomes inactive.
+    fn try_retire_io_dma_map_at(&mut self, idx: usize, rec: DmaMapRecord) -> bool {
+        if self.try_unmap_dma_record(rec, true) {
+            self.retire_pending_unmap_cleanup_at(idx, rec);
+            true
+        } else {
+            if !rec.pending_cleanup {
+                // Capture and pin the backing if missing so freeing the user handle cannot
+                // orphan this pending record and falsely confirm retirement.
+                let mut next = rec;
+                if next.phys_backing.is_none()
+                    && next.client != 0
+                    && next.resolved_mem != 0
+                    && let Some(obj) = self.classes.memory.find(next.client, next.resolved_mem)
+                    && self.classes.memory.pin_export(obj.gpu, obj.backing)
+                {
+                    next.phys_gpu = obj.gpu;
+                    next.phys_size = obj.size;
+                    next.phys_backing = Some(obj.backing);
+                }
+                // Detach handles once `phys_backing` is owned so handle recycling (e.g. a
+                // duped sparse `Backing::Virtual` reusing `rec.dma`) cannot alias this record.
+                if next.phys_backing.is_some() {
+                    next.memory = 0;
+                    next.resolved_mem = 0;
+                    if !next.dma_sparse {
+                        next.client = 0;
+                        next.dma = 0;
+                    }
+                }
+                next.pending_cleanup = true;
+                self.classes.dma_map_set(idx, next);
+            }
+            false
+        }
+    }
+
+    fn dma_map_matches_io_token(&self, rec: DmaMapRecord, token: memory::OsToken) -> bool {
+        if let Some(backing) = rec.phys_backing {
+            return matches!(backing, Backing::IoMemory { token: t, .. } if t == token);
+        }
+        rec.client != 0
+            && rec.resolved_mem != 0
+            && matches!(
+                self.classes
+                    .memory
+                    .find(rec.client, rec.resolved_mem)
+                    .map(|m| m.backing),
+                Some(Backing::IoMemory { token: t, .. }) if t == token
+            )
+    }
+
+    fn for_each_io_dma_map(
+        &mut self,
+        token: memory::OsToken,
+        mut visit: impl FnMut(&mut Self, usize, DmaMapRecord),
+    ) {
+        if self.classes.dma_maps_io_live == 0 && self.classes.dma_maps_no_backing_live == 0 {
+            return;
+        }
+        let mut range = 0..self.classes.dma_maps.len();
+        if token != 0
+            && self.classes.dma_maps_no_backing_live == 0
+            && self.classes.dma_maps_by_io_token.is_active()
+        {
+            // A failed unmap can relink the current slot at the head. Snapshot the
+            // matches before visiting them, in the same slot order as the slab scan.
+            // Repeatedly selecting the next eight made a retained token quadratic.
+            let (k0, k1) = io_token_key(token);
+            let matches = |idx: usize| {
+                self.classes.dma_maps[idx]
+                    .is_some_and(|rec| self.dma_map_matches_io_token(rec, token))
+            };
+            let index = &self.classes.dma_maps_by_io_token;
+            if self.classes.dma_maps_io_live == 1 {
+                if let Some(idx) = index.find(k0, k1, matches)
+                    && let Some(rec) = self.classes.dma_maps[idx]
+                {
+                    visit(self, idx, rec);
+                }
+                return;
+            }
+            let mut inline = [0usize; 8];
+            let mut count = 0;
+            let mut first = usize::MAX;
+            let mut last = 0;
+            index.find(k0, k1, |idx| {
+                if matches(idx) {
+                    if count < inline.len() {
+                        inline[count] = idx;
+                    }
+                    count += 1;
+                    first = first.min(idx);
+                    last = last.max(idx);
+                }
+                false
+            });
+            if count == 0 {
+                return;
+            }
+            range = first..last + 1;
+            // A dense run is already sorted. Sparse matches usually fit on the
+            // stack. If scratch space runs out, the bounded scan is still exact.
+            if range.len() > count {
+                let mut spill = DynVec::<usize, A>::new();
+                let slots = if count <= inline.len() {
+                    &mut inline[..count]
+                } else {
+                    if spill.reserve_total(count) {
+                        index.find(k0, k1, |idx| matches(idx) && !spill.try_push(idx));
+                    }
+                    spill.as_mut_slice()
+                };
+                if slots.len() == count {
+                    memory::heapsort_by_key(slots, |&idx| idx);
+                    for &idx in slots.iter() {
+                        if let Some(rec) = self.classes.dma_maps[idx] {
+                            visit(self, idx, rec);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        for idx in range {
+            if let Some(rec) = self.classes.dma_maps[idx]
+                && self.dma_map_matches_io_token(rec, token)
+            {
+                visit(self, idx, rec);
+            }
+        }
+    }
+
+    /// Revoke every RM mapping of this token. On failure the unconfirmed
+    /// records stay pinned for [`Self::retry_io_memory_retire_for_gpu_checked`].
+    #[inline(never)]
+    pub fn revoke_io_memory_mappings(&mut self, token: memory::OsToken) -> bool {
+        let mut all_confirmed = true;
+        self.for_each_io_dma_map(token, |this, idx, rec| {
+            if !this.try_retire_io_dma_map_at(idx, rec) {
+                all_confirmed = false;
+            }
+        });
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
+        all_confirmed
+    }
+
+    /// Retry one GPU, or all GPUs for a live retry with `gpu_id == 0`. A mapping on any other GPU still
+    /// prevents release of the token. A confirmed DMA stop (`hardware_quiesced`) lets the
+    /// named GPU retire its records without issuing a TLB invalidate to a stopped engine.
+    #[inline(never)]
+    pub fn retry_io_memory_retire_for_gpu_checked(
+        &mut self,
+        gpu_id: u32,
+        token: memory::OsToken,
+        hardware_quiesced: bool,
+    ) -> bool {
+        let mut any_remaining = false;
+        self.for_each_io_dma_map(token, |this, idx, rec| {
+            if (gpu_id != 0 || hardware_quiesced) && rec.gpu != gpu_id {
+                any_remaining = true;
+                return;
+            }
+            if hardware_quiesced {
+                this.retire_pending_unmap_cleanup_at(idx, rec);
+            } else if !this.try_retire_io_dma_map_at(idx, rec) {
+                any_remaining = true;
+            }
+        });
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
+        !any_remaining
     }
 
     /// The DMA mappings of `object`, which [`Objects::destruct`] frees. `other_sparse_ref` is another
@@ -19989,7 +20373,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     8 => 0, // ATTRS2
                     9 => match mem.backing {
                         Backing::Video { .. } => 2, // ADDR_SPACE_FBMEM
-                        Backing::System { .. } | Backing::UserPages { .. } => 1, // ADDR_SPACE_SYSMEM
+                        Backing::System { .. }
+                        | Backing::UserPages { .. }
+                        | Backing::IoMemory { .. } => 1, // ADDR_SPACE_SYSMEM
                         _ => 0,
                     },
                     _ => return status::INVALID_ARGUMENT,

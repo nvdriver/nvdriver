@@ -61,13 +61,17 @@ struct nv_rs_dma_sync_ctx {
     bool filter_gpu;
     enum dma_data_direction dir;
 };
-struct nv_rs_rmapi_alloc { bool external_dma, writable; u64 count; void *kernel; };
+struct nv_rs_rmapi_alloc { bool external_dma, writable; u64 count; void *kernel; void *io_owner; };
+static inline bool nv_rs_rmapi_alloc_no_pages(const struct nv_rs_rmapi_alloc *a)
+{
+    return a->external_dma || a->io_owner != NULL;
+}
 struct sg_table { int unused; };
 struct nv_rs_rmapi_dma_map {
     struct device *dev;
     enum dma_data_direction dir;
     u32 gpu_id;
-    bool coherent, needs_sync, sg_mapped, contiguous;
+    bool coherent, needs_sync, sg_mapped, contiguous, io_resource, io_bus_direct;
     u64 map_bytes, count, mapped_pages_count;
     struct sg_table sgt;
     struct list_head pending_unmap_node;
@@ -120,6 +124,11 @@ static void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, enum dma
 {
     (void)sgt;
     dma_unmap_page_attrs(dev, 0x1000, sizeof(pages), dir, attrs);
+}
+static void dma_unmap_resource(struct device *dev, dma_addr_t addr, size_t size,
+                               enum dma_data_direction dir, unsigned long attrs)
+{
+    (void)dev; (void)addr; (void)size; (void)dir; (void)attrs;
 }
 /* One piece per page; tests/offline/test_rmapi_amdv1_nl7_guard.py runs the real walk, which refuses a range that does
  * not fit the address arithmetic. */

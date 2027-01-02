@@ -3419,6 +3419,9 @@ pub struct OsDescriptor {
     pub pages: u64,
     /// `os_lock_user_pages` flag: the pages are pinned for writing.
     pub writable: bool,
+    /// `NVOS02_FLAGS_ALLOC_DEVICE_READ_ONLY` (bit 22) or `USER_READ_ONLY` (bit 21),
+    /// or `NVOS32_ATTR2_PROTECTION_DEVICE_READ_ONLY` / `USER_READ_ONLY`.
+    pub device_read_only: bool,
     pub gpu_cacheable: bool,
     /// MEMORY_PROTECTION UNPROTECTED (flags 26:25 = 2).
     pub unprotected: bool,
@@ -3449,7 +3452,10 @@ pub fn os_descriptor(flags: u32, address: u64, limit: u64) -> Result<OsDescripto
     Ok(OsDescriptor {
         address,
         pages: 1 + limit / PAGE_4K,
-        writable: flags & 0x20_0000 == 0,
+        writable: flags & NVOS02_FLAGS_ALLOC_USER_READ_ONLY == 0,
+        device_read_only: flags
+            & (NVOS02_FLAGS_ALLOC_USER_READ_ONLY | NVOS02_FLAGS_ALLOC_DEVICE_READ_ONLY)
+            != 0,
         gpu_cacheable: flags & 0x4_0000 != 0,
         unprotected: flags >> 25 & 3 == 2,
         pages_accepted: coherency != 0 && physicality != 0,
@@ -3460,7 +3466,242 @@ pub fn os_descriptor(flags: u32, address: u64, limit: u64) -> Result<OsDescripto
 /// A page allocation, a pinned user range or a kernel mapping the operating system made.
 pub type OsToken = u64;
 
-/// The ioctl's pin result for one OS descriptor allocation.
+/// `NV_OS_DESC_MEMORY_ALLOCATION_PARAMS.descriptorType` values (`os_desc_mem.c`).
+pub const OS_DESC_TYPE_PAGE_ARRAY: u32 = 1;
+pub const OS_DESC_TYPE_IO_MEMORY: u32 = 2;
+
+/// `NVOS02_FLAGS_ALLOC_*_READ_ONLY` bits in `NV_ESC_RM_ALLOC_MEMORY` (`0x27`).
+pub const NVOS02_FLAGS_ALLOC_USER_READ_ONLY: u32 = 1 << 21;
+pub const NVOS02_FLAGS_ALLOC_DEVICE_READ_ONLY: u32 = 1 << 22;
+
+/// `NVOS32_ALLOC_FLAGS_*_READ_ONLY` bits in `NV_ESC_RM_VID_HEAP_CONTROL` fn 27 (`os_desc_mem.c:78`).
+pub const ALLOC_FLAGS_USER_READ_ONLY: u32 = 1 << 26;
+pub const ALLOC_FLAGS_DEVICE_READ_ONLY: u32 = 1 << 27;
+
+/// Discriminant for [`OsDescPin::kind`], matching `NV_RS_OS_DESC_PIN_*` in `rmapi_node.c`.
+pub const OS_DESC_PIN_NONE: u8 = 0;
+pub const OS_DESC_PIN_USER_PAGES: u8 = 1;
+pub const OS_DESC_PIN_IO_MEMORY: u8 = 2;
+
+/// State of a peer BAR import, stored in `nv_rs_io_mem_owner.state`.
+/// The C shim serializes transitions with `nv_rs_rmapi_alloc_lock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IoOwnerState {
+    /// Invalidation before publication leaves cleanup to the importing thread.
+    Activating = 0,
+    /// The published token can be used to create GPU mappings.
+    Active = 1,
+    /// The revoker holds the RM and UVM locks during GPU teardown.
+    Revoking = 2,
+    /// GPU access may still be possible. Keep the allocation, DMA mappings and
+    /// provider lease until a retry confirms teardown or the GPU stops.
+    RetainedPending = 3,
+    /// The final allocation reference owns DMA teardown. Revokers must wait.
+    Destroying = 4,
+    /// DMA teardown is complete or the import never went live.
+    /// The release callback may still be pending.
+    Drained = 5,
+}
+
+/// Entry action returned by [`IoOwnerState::begin_revoke`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IoRevokeEntry {
+    /// The caller is responsible for revoking the GPU mappings.
+    Lead = 0,
+    /// Drop the RM and UVM locks before waiting for the current operation.
+    Join = 1,
+    AlreadyDrained = 2,
+    /// The pending list still owns the allocation.
+    StillRetained = 3,
+}
+
+/// Entry action returned by [`IoOwnerState::begin_destroy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IoDestroyEntry {
+    /// Unmap DMA before calling [`IoOwnerState::finish_destroy`].
+    UnmapNow = 0,
+    /// Wait for activation or revocation to finish.
+    WaitRevoker = 1,
+    /// The pending list needs the allocation and its DMA mappings for a retry.
+    KeepPending = 2,
+    /// Another caller has claimed or completed DMA teardown.
+    AlreadyDrained = 3,
+}
+
+/// Action for a blockable MMU interval invalidation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IoInvalidateAction {
+    /// The import is unpublished or already drained.
+    NoWait = 0,
+    /// Revoke the live mappings and wait for the attempt to finish.
+    RevokeAndWait = 1,
+    /// Wait for the revoker or final put to finish its teardown attempt.
+    WaitActive = 2,
+    /// The previous attempt could not confirm a PTE clear or TLB invalidate.
+    /// Keep the lease if the retry also fails.
+    RetryIfPossible = 3,
+}
+
+impl IoOwnerState {
+    /// An unknown state must never authorize release of the BAR.
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::Activating,
+            1 => Self::Active,
+            2 => Self::Revoking,
+            3 => Self::RetainedPending,
+            4 => Self::Destroying,
+            5 => Self::Drained,
+            _ => Self::RetainedPending,
+        }
+    }
+
+    /// Block publication and select the callback action under `nv_rs_rmapi_alloc_lock`.
+    /// A completed revoke attempt can still leave the owner [`Self::RetainedPending`].
+    pub fn invalidate_action(self, revoked: &mut bool) -> IoInvalidateAction {
+        *revoked = true;
+        match self {
+            Self::Activating | Self::Drained => IoInvalidateAction::NoWait,
+            Self::Active => IoInvalidateAction::RevokeAndWait,
+            Self::Revoking | Self::Destroying => IoInvalidateAction::WaitActive,
+            Self::RetainedPending => IoInvalidateAction::RetryIfPossible,
+        }
+    }
+
+    /// Publish only if the VMA survived the entire walk.
+    pub fn publish(&mut self, revoked: bool) -> bool {
+        if *self == Self::Activating && !revoked {
+            *self = Self::Active;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// An unpublished import can release its lease without GPU teardown.
+    pub fn abort_activation(&mut self) {
+        if *self == Self::Activating {
+            *self = Self::Drained;
+        }
+    }
+
+    /// Claim revocation under the RM and UVM locks.
+    pub fn begin_revoke(&mut self) -> IoRevokeEntry {
+        match *self {
+            Self::Active => {
+                *self = Self::Revoking;
+                IoRevokeEntry::Lead
+            }
+            Self::Activating | Self::Revoking | Self::Destroying => IoRevokeEntry::Join,
+            Self::RetainedPending => IoRevokeEntry::StillRetained,
+            Self::Drained => IoRevokeEntry::AlreadyDrained,
+        }
+    }
+
+    /// Determine who owns DMA teardown when the last allocation reference drops.
+    pub fn begin_destroy(&mut self) -> IoDestroyEntry {
+        match *self {
+            Self::Active => {
+                *self = Self::Destroying;
+                IoDestroyEntry::UnmapNow
+            }
+            Self::Activating | Self::Revoking => IoDestroyEntry::WaitRevoker,
+            Self::RetainedPending => IoDestroyEntry::KeepPending,
+            Self::Destroying | Self::Drained => IoDestroyEntry::AlreadyDrained,
+        }
+    }
+
+    /// Record the outcome before waking concurrent revokers.
+    pub fn finish_revoke(&mut self, decision: IoRevokeDecision) {
+        if *self == Self::Revoking {
+            *self = match decision {
+                IoRevokeDecision::Cleanup => Self::Drained,
+                IoRevokeDecision::Retain => Self::RetainedPending,
+            };
+        }
+    }
+
+    /// Mark final teardown complete after DMA unmap.
+    pub fn finish_destroy(&mut self) {
+        if *self == Self::Destroying {
+            *self = Self::Drained;
+        }
+    }
+
+    /// Return true only to the caller that retires the pending owner.
+    pub fn finish_retry(&mut self, decision: IoRevokeDecision) -> bool {
+        if *self == Self::RetainedPending && decision == IoRevokeDecision::Cleanup {
+            *self = Self::Drained;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Revocation and final put can both observe [`Self::Drained`]. Only the first
+    /// may queue the work that removes the notifier and returns the lease.
+    pub fn take_release_work(self, release_queued: &mut bool) -> bool {
+        if self == Self::Drained && !*release_queued {
+            *release_queued = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Disposition of the BAR lease after revocation (`NV_RS_IO_REVOKE_*` in C).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum IoRevokeDecision {
+    /// The caller can unmap DMA and return the lease.
+    Cleanup = 1,
+    /// Keep the lease and DMA mappings while GPU access remains possible.
+    Retain = 2,
+}
+
+impl IoRevokeDecision {
+    /// Fail-closed decode of `NV_RS_IO_REVOKE_*` across FFI: any unknown value stays [`Self::Retain`].
+    pub const fn from_raw(raw: u32) -> Self {
+        if raw == Self::Cleanup as u32 {
+            Self::Cleanup
+        } else {
+            Self::Retain
+        }
+    }
+
+    /// RM and UVM track independent translations. Both must confirm teardown.
+    pub const fn from_confirmed(rm_confirmed: bool, uvm_confirmed: bool) -> Self {
+        if rm_confirmed && uvm_confirmed {
+            Self::Cleanup
+        } else {
+            Self::Retain
+        }
+    }
+}
+
+/// Transferred pre-pin payload from [`OsDescPin::take_desc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsDescTaken {
+    UserPages { token: OsToken },
+    IoMemory { token: OsToken },
+}
+
+impl OsDescTaken {
+    /// Returns `(token, descriptorType)` for `NV_OS_DESC_MEMORY_ALLOCATION_PARAMS`.
+    pub const fn token_and_type(self) -> (OsToken, u32) {
+        match self {
+            Self::UserPages { token } => (token, OS_DESC_TYPE_PAGE_ARRAY),
+            Self::IoMemory { token } => (token, OS_DESC_TYPE_IO_MEMORY),
+        }
+    }
+}
+
+/// The ioctl's pin result for one OS descriptor allocation (40-byte C/Rust ABI).
 #[repr(C)]
 pub struct OsDescPin {
     pub address: u64,
@@ -3469,7 +3710,9 @@ pub struct OsDescPin {
     pub status: u32,
     pub writable: bool,
     pub taken: bool,
-    /// Unique instance of the completed NVOS32 allocation, for failed copyout.
+    pub kind: u8,
+    pub _pad: u8,
+    /// Unique instance of the completed OS descriptor allocation, for failed copyout.
     pub created_id: u64,
 }
 
@@ -3482,6 +3725,7 @@ const _: () = {
     assert!(offset_of!(OsDescPin, status) == 24);
     assert!(offset_of!(OsDescPin, writable) == 28);
     assert!(offset_of!(OsDescPin, taken) == 29);
+    assert!(offset_of!(OsDescPin, kind) == 30);
     assert!(offset_of!(OsDescPin, created_id) == 32);
 };
 
@@ -3494,43 +3738,55 @@ pub fn os_desc_prepin_ioctl(escape: u32, top: &[u8], control_node: bool) -> Opti
     }
 }
 
+/// Validates and decodes an `NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR` (`27`) packet before
+/// pre-pinning or allocating, returning the exact R580 status on failure.
+pub fn os_descriptor_nvos32(top: &[u8]) -> Result<OsDescriptor, NvStatus> {
+    if top.len() != 0xb8 || word(top, 8) != 27 || word(top, 0x50) != 0 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    let flags = word(top, 0x30);
+    let attr = word(top, 0x34);
+    let attr2 = word(top, 0x38);
+    let address = quad(top, 0x40);
+    let limit = quad(top, 0x48);
+    if address & (PAGE_4K - 1) != 0 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    if limit == u64::MAX {
+        return Err(status::INVALID_LIMIT);
+    }
+    let pages = 1 + limit / PAGE_4K;
+    let Some(bytes) = pages.checked_mul(PAGE_4K) else {
+        return Err(status::INVALID_LIMIT);
+    };
+    if address == 0 || address.checked_add(bytes).is_none() {
+        return Err(status::INVALID_ADDRESS);
+    }
+    let user_ro =
+        (attr2 & ATTR2_PROTECTION_USER_READ_ONLY) != 0 || (flags & ALLOC_FLAGS_USER_READ_ONLY) != 0;
+    let dev_ro = (attr2 & ATTR2_PROTECTION_DEVICE_READ_ONLY) != 0
+        || (flags & ALLOC_FLAGS_DEVICE_READ_ONLY) != 0;
+    Ok(OsDescriptor {
+        address,
+        pages,
+        writable: !user_ro,
+        device_read_only: user_ro || dev_ro,
+        gpu_cacheable: attr2_gpu_cacheable(attr2),
+        unprotected: (attr2 >> 25) & 3 == 2,
+        pages_accepted: matches!((attr >> 25) & 3, 0 | 1 | 3)
+            && matches!(attr >> 29, 1 | 5)
+            && ((attr >> 27) & 3) == 1,
+        empty: limit == 0,
+    })
+}
+
 /// Decodes the user range from the copied ioctl packet before the node mutex is acquired.
 pub fn os_desc_prepin(escape: u32, top: &[u8]) -> Option<OsDescriptor> {
     // NVOS32 AllocOsDesc carries an application VA, not an OS page token.
-    // Only accept a complete virtual-address request for cached PCI memory.
+    // All four NVOS32 location values reach backing lookup on R580 so an unmapped address
+    // returns INVALID_ADDRESS before location/physicality/coherency flags are checked.
     if escape == super::escape::RM_VID_HEAP_CONTROL {
-        if top.len() != 0xb8 || word(top, 8) != 27 || word(top, 0x50) != 0 {
-            return None;
-        }
-        let attr = word(top, 0x34);
-        let attr2 = word(top, 0x38);
-        let address = quad(top, 0x40);
-        let limit = quad(top, 0x48);
-        if address == 0
-            || address & (PAGE_4K - 1) != 0
-            || limit == 0
-            || (attr >> 25) & 3 != 1
-            || !matches!(attr >> 29, 1 | 5)
-            || (attr >> 27) & 3 == 2
-        {
-            return None;
-        }
-        let pages = 1 + limit / PAGE_4K;
-        address.checked_add(pages.checked_mul(PAGE_4K)?)?;
-        // Pin for writing unless both CPU and GPU access are read-only.
-        let protection = (attr2 >> 22) & 3;
-        if protection == 1 {
-            return None;
-        }
-        return Some(OsDescriptor {
-            address,
-            pages,
-            writable: protection & 1 == 0,
-            gpu_cacheable: (attr2 >> 2) & 3 == 1,
-            unprotected: (attr2 >> 25) & 3 == 2,
-            pages_accepted: true,
-            empty: false,
-        });
+        return os_descriptor_nvos32(top).ok();
     }
     if escape != super::escape::RM_ALLOC_MEMORY
         || top.len() < 40
@@ -3542,8 +3798,64 @@ pub fn os_desc_prepin(escape: u32, top: &[u8]) -> Option<OsDescriptor> {
 }
 
 impl OsDescPin {
-    /// Transfers a successful pre-pin to the allocation once, for the range the ioctl pinned.
-    pub fn take(&mut self, address: u64, pages: u64, writable: bool) -> Result<OsToken, NvStatus> {
+    /// A successful RAM pin prepared by the ioctl.
+    pub const fn user_pages(address: u64, pages: u64, token: OsToken, writable: bool) -> Self {
+        Self {
+            address,
+            pages,
+            token,
+            status: 0,
+            writable,
+            taken: false,
+            kind: OS_DESC_PIN_USER_PAGES,
+            _pad: 0,
+            created_id: 0,
+        }
+    }
+
+    /// A validated peer BAR import prepared by the ioctl.
+    pub const fn io_memory(address: u64, pages: u64, token: OsToken, writable: bool) -> Self {
+        Self {
+            address,
+            pages,
+            token,
+            status: 0,
+            writable,
+            taken: false,
+            kind: OS_DESC_PIN_IO_MEMORY,
+            _pad: 0,
+            created_id: 0,
+        }
+    }
+
+    /// Constructs a failed pre-pin slot carrying `status`.
+    pub const fn failed(address: u64, pages: u64, writable: bool, status: NvStatus) -> Self {
+        Self {
+            address,
+            pages,
+            token: 0,
+            status: status.0,
+            writable,
+            taken: false,
+            kind: OS_DESC_PIN_NONE,
+            _pad: 0,
+            created_id: 0,
+        }
+    }
+
+    /// Returns whether this slot has been transferred to RM core.
+    pub const fn is_taken(&self) -> bool {
+        self.taken
+    }
+
+    /// Transfers a successful pre-pin (user pages or peer I/O memory) to the allocation once,
+    /// for the exact range the ioctl prepared.
+    pub fn take_desc(
+        &mut self,
+        address: u64,
+        pages: u64,
+        writable: bool,
+    ) -> Result<OsDescTaken, NvStatus> {
         if self.taken || self.address != address || self.pages != pages || self.writable != writable
         {
             return Err(status::INVALID_STATE);
@@ -3551,8 +3863,13 @@ impl OsDescPin {
         if self.status != 0 {
             return Err(NvStatus(self.status));
         }
+        let taken = match self.kind {
+            OS_DESC_PIN_USER_PAGES => OsDescTaken::UserPages { token: self.token },
+            OS_DESC_PIN_IO_MEMORY => OsDescTaken::IoMemory { token: self.token },
+            _ => return Err(status::INVALID_STATE),
+        };
         self.taken = true;
-        Ok(self.token)
+        Ok(taken)
     }
 }
 
@@ -3672,6 +3989,37 @@ pub trait OsMemory {
     fn unlock_user_pages(&mut self, lock: OsToken, count: u64, writable: bool);
     /// `os_lookup_user_io_memory`, asked when the pinning answers INVALID_ADDRESS.
     fn lookup_user_io(&mut self, address: u64, count: u64) -> NvStatus;
+    /// Resolves the validated contiguous physical base address of an imported peer I/O
+    /// memory token (`NVOS32_DESCRIPTOR_TYPE_OS_IO_MEMORY`).
+    fn io_memory_phys(&self, _token: OsToken) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Return the contiguous GPU-visible base for a validated peer route.
+    /// A direct PCIe route uses the bus address. A host bridge may require DMA translation.
+    fn register_io_memory(
+        &mut self,
+        _gpu: u32,
+        _token: OsToken,
+        _writable: bool,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Unmaps the peer I/O memory DMA resource mapping for `(gpu, token)`.
+    fn unregister_io_memory(&mut self, _gpu: u32, _token: OsToken) {}
+    /// Releases the OS peer I/O memory record `token` once no GPU mappings remain.
+    fn release_io_memory(&mut self, _token: OsToken) {}
+    /// Reads the `PeerMappingOverride` registry DWORD for `(domain, bus, slot, function)`
+    /// (`NVreg_RegistryDwords` / `NVreg_RegistryDwordsPerDevice`, default 0).
+    fn peer_mapping_override(
+        &self,
+        _gpu: u32,
+        _domain: u32,
+        _bus: u8,
+        _slot: u8,
+        _function: u8,
+    ) -> u32 {
+        0
+    }
     /// `nv_register_user_pages` for a pinned range; `unprotected` asks for memory that
     /// is not encrypted (NVOS02 MEMORY_PROTECTION UNPROTECTED).
     fn register_user_pages(
@@ -4171,6 +4519,14 @@ pub enum Backing {
         /// Uncompressed layout of the imported pages. Zero uses the mapping GPU's default.
         pte_kind: u8,
     },
+    /// Imported peer PCIe I/O BAR extent (`NVOS32_DESCRIPTOR_TYPE_OS_IO_MEMORY`).
+    /// Always uncached on the GPU (`VOL = 1`) and never CPU-mappable through RM.
+    IoMemory {
+        token: OsToken,
+        phys: u64,
+        writable: bool,
+        pte_kind: u8,
+    },
 }
 
 /// Returns `true` if a quarantined range keyed by `(obj_gpu, obj_pdb, obj_sid)` applies to a
@@ -4320,6 +4676,7 @@ fn sparse_ext_key(gpu: u32, ext: Extent) -> (u32, u32) {
     (k0, k1)
 }
 
+pub const ATTR2_PROTECTION_USER_READ_ONLY: u32 = 1 << 22;
 pub const ATTR2_PROTECTION_DEVICE_READ_ONLY: u32 = 1 << 23;
 
 /// `NVOS32_ATTR2_GPU_CACHEABLE` (bits 3:2): `1` is `_YES`, `0` (`_DEFAULT`) and `2` (`_NO`) are
@@ -4346,6 +4703,30 @@ pub struct Object {
     pub duped: bool,
 }
 
+impl Backing {
+    /// Whether the CPU pin / import backing itself is read-only (`USER_READ_ONLY`).
+    pub const fn is_user_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::UserPages {
+                writable: false,
+                ..
+            } | Self::IoMemory {
+                writable: false,
+                ..
+            }
+        )
+    }
+}
+
+impl Object {
+    /// Whether GPU mappings of this object must be read-only (either `DEVICE_READ_ONLY`
+    /// or a read-only user pin / peer I/O backing).
+    pub const fn is_device_read_only(&self) -> bool {
+        self.device_read_only || self.backing.is_user_read_only()
+    }
+}
+
 /// Whether a GPU map of `backing` with `flags` gets read-only PTEs. `flags` are NVOS46 flags
 /// (`NV_ESC_RM_MAP_MEMORY_DMA`, and the `0x00fe` MAP op `dmaFlags`, ctrl00fe.h:47); ACCESS is
 /// bits 1:0 (0 READ_WRITE, 1 READ_ONLY, 2 WRITE_ONLY). Pinned user pages without write access
@@ -4353,18 +4734,20 @@ pub struct Object {
 /// READ_ONLY is INVALID_ARGUMENT (`mapping.c:177`).
 pub fn dma_map_read_only(backing: &Backing, flags: u32) -> Result<bool, NvStatus> {
     let read_only = flags & 3 == 1;
-    if !read_only
-        && matches!(
-            backing,
-            Backing::UserPages {
-                writable: false,
-                ..
-            }
-        )
-    {
+    if !read_only && backing.is_user_read_only() {
         return Err(status::INVALID_ARGUMENT);
     }
     Ok(read_only)
+}
+
+/// Device-only protection still applies when the CPU pin is writable and NVOS46
+/// requests default read-write access. Native mappings and GSP replay use the same rule.
+pub const fn dma_map_effective_read_only(
+    mem: &Object,
+    pte_read_only: bool,
+    access_ro: bool,
+) -> bool {
+    pte_read_only || access_ro || mem.is_device_read_only()
 }
 
 /// How a video memory object counts in `NV2080_CTRL_GPU_PID_INFO_VIDEO_MEMORY_USAGE_DATA`.
@@ -4809,6 +5192,9 @@ pub fn backing_shares_resource(gpu_a: u32, a: Backing, gpu_b: u32, b: Backing) -
         (Backing::UserPages { lock: la, .. }, Backing::UserPages { lock: lb, .. }) => {
             la != 0 && la == lb
         }
+        (Backing::IoMemory { token: ta, .. }, Backing::IoMemory { token: tb, .. }) => {
+            ta != 0 && ta == tb
+        }
         (
             Backing::Video {
                 offset: oa,
@@ -4837,6 +5223,9 @@ fn backing_index_key(gpu: u32, backing: Backing) -> Option<(u32, u32)> {
         }
         Backing::UserPages { lock, .. } if lock != 0 => {
             Some((2u32 ^ ((lock >> 32) as u32), lock as u32))
+        }
+        Backing::IoMemory { token, .. } if token != 0 => {
+            Some((3u32 ^ ((token >> 32) as u32), token as u32))
         }
         Backing::Video {
             offset,
@@ -5196,13 +5585,16 @@ impl<A: RmAlloc> Table<A> {
     /// nvidia_rs: a kernel reference to the memory object `(client, handle)` (a UVM external
     /// mapping, `nvUvmInterfaceDupMemory`), as the original's duped handle holds the memory: a
     /// copy of the object under client 0 and a handle in `PIN_HANDLES`, so freeing the user
-    /// handle by any route leaves the pages, frames or user-page locks until
-    /// [`Table::unpin_object`]. Only system, user-page and video memory.
+    /// handle by any route leaves the pages, frames, peer I/O tokens or user-page locks until
+    /// [`Table::unpin_object`]. Supports system, user-page, peer I/O and video memory.
     pub fn pin_object(&mut self, client: u32, handle: u32) -> Result<u32, NvStatus> {
         let mut object = self.find(client, handle).ok_or(status::OBJECT_NOT_FOUND)?;
         if !matches!(
             object.backing,
-            Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
+            Backing::System { .. }
+                | Backing::UserPages { .. }
+                | Backing::IoMemory { .. }
+                | Backing::Video { .. }
         ) {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -9262,6 +9654,23 @@ impl<A: RmAlloc> Table<A> {
             .map(|slot| self.object_ids.get(slot))
     }
 
+    /// Resolves the live handle of `client` whose unique instance identity equals `id`, used
+    /// when rolling back a failed `0x27` copyout whose request passed handle 0.
+    pub(super) fn find_handle_by_id(&self, client: u32, id: u64) -> Option<u32> {
+        if id == 0 {
+            return None;
+        }
+        for (slot, entry) in self.objects.iter().enumerate() {
+            if let Some(obj) = entry
+                && obj.client == client
+                && self.object_ids.get(slot) == id
+            {
+                return Some(obj.handle);
+            }
+        }
+        None
+    }
+
     pub fn insert(&mut self, object: Object) -> Result<(), NvStatus> {
         self.insert_inner(object, None)
     }
@@ -10232,6 +10641,10 @@ pub fn release(object: &Object, os: &mut dyn OsMemory, engine: &mut dyn Engine) 
         } => {
             os.unregister_user_pages(object.gpu, pages, object.size / PAGE_4K);
             os.unlock_user_pages(lock, object.size / PAGE_4K, writable);
+        }
+        Backing::IoMemory { token, .. } => {
+            os.unregister_io_memory(object.gpu, token);
+            os.release_io_memory(token);
         }
     }
 }
