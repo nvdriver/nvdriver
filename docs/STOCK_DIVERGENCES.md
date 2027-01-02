@@ -7753,3 +7753,13 @@ Existing entries keep their original numbers.
   with a VBIOS that is not among these.
 - **Code:** `src/nvidia/src/gpu/vfe_eval.rs` (`evaluate`, `boot_uv`; comment `Stock divergence SD-5563`).
 - **Status:** open.
+
+### SD-5588: Host-side GP10x Boost 3.0 VF ladder and escalating fail-closed step-down
+
+- **Stock:** 580.178.04 builds and traverses the Boost 3.0 V/F operating-point ladder inside the LS PMU falcon without a host-side transition tracker or three-stage recovery ladder.
+- **nvdriver:** `gp10x_boost3_ladder` constructs a strictly frequency-increasing, monotonically voltage-ordered `Boost3Ladder` on the host from the VBIOS clock/program tables and PMU-evaluated VF curve (`gp107_clock_*`), paired with `TrackedOperatingPoint` (`upper_bound`, `confirmed_min_rail`, `confirmed`) and `execute_fail_closed_step_down` (direct step to rated -> two-phase clocks-then-rail fallback -> baseline P8 restore) under `SD-3973`. Clocks-first recovery stages run only when hardware clocks are at or above rated and `confirmed_min_rail` guarantees sufficient voltage; otherwise recovery escalates straight to baseline P8.
+- **Why:** Host-side power/thermal cap regulation (`SD-3973`) needs an explicit, FLL-quantized operating-point ladder and fail-closed transition tracking so partial RPC failures or warm VF refreshes can never undervolt clocks or raise clocks during a fault.
+- **Stock's likely reason:** Stock RM delegates Boost 3.0 frequency stepping and fault recovery to signed PMU firmware.
+- **Suspect it when:** A GP10x board steps down to baseline P8 on an unconfirmed/mixed-direction recovery instead of holding rated P0, or stops the boost ladder early on a non-monotonic evaluated VF voltage spike.
+- **Code:** `src/nvidia/src/gpu/gp10x_boost3_ladder.rs` (`Boost3Ladder`, `TrackedOperatingPoint`, `track_transition`, `execute_fail_closed_step_down`).
+- **Status:** open (standalone core module paired with `SD-3973`; runtime wiring follows).
