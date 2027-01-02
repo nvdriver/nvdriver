@@ -388,11 +388,23 @@ pub fn p8_idle_operating_point(
     let domains = ClockDomains::from_rom(rom)?;
     let programs = ClockPrograms::from_rom(rom)?;
     programs.validate_vfe(vfe)?;
-    if let Some(vmin_eq) = super::gp107_voltage::logic_rail_vmin_vfe_index(rom)?
-        && (!vfe.has_equation(vmin_eq) || rail_min_uv.is_none())
-    {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
+    let floor_uv = match (
+        super::gp107_voltage::logic_rail_vmin_vfe_index(rom)?,
+        rail_min_uv,
+    ) {
+        (Some(vmin_eq), supplied) => {
+            if !vfe.has_equation(vmin_eq) {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+            let vmin_uv = supplied.ok_or(NvStatus::INVALID_ARGUMENT)?;
+            if vmin_uv == 0 {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            Some(regulator.round_up_uv(vmin_uv)?)
+        }
+        (None, Some(_)) => return Err(NvStatus::INVALID_ARGUMENT),
+        (None, None) => None,
+    };
     let gpc = p8.clocks[usize::from(GPC_DOMAIN)];
     let video = p8.clocks[usize::from(VIDEO_DOMAIN)];
     let mut target = derive_pstate_operating_point(
@@ -406,11 +418,7 @@ pub fn p8_idle_operating_point(
         video.min_mhz,
         true,
     )?;
-    if let Some(vmin_uv) = rail_min_uv {
-        if vmin_uv == 0 {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let floor_uv = regulator.round_up_uv(vmin_uv)?;
+    if let Some(floor_uv) = floor_uv {
         target.rail.minimum_uv = target.rail.minimum_uv.max(floor_uv);
         target.rail.target_uv = target.rail.target_uv.max(target.rail.minimum_uv);
         target.rail.validate_for(regulator)?;
@@ -1407,11 +1415,25 @@ mod tests {
         // omitting `rail_min_uv` fails closed; supplying it raises both `minimum_uv` and
         // `target_uv` (quantized upward onto the PWM grid) when the P8 V/F point sits below it
         // (e.g. GTX 1080 G413-0000 P8 ~556 mV vs 625 mV rail minimum).
+        // Reject an unsolicited `rail_min_uv` when byte 9 is 0xff (no VBIOS vmin equation).
+        assert_eq!(
+            p8_idle_operating_point(
+                &rom,
+                &fll,
+                &status,
+                &vfe,
+                &regulator,
+                baseline,
+                Some(624_000)
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
         let mut vmin_rom = rom.clone();
         vmin_rom[0x6c5 + 9] = 2; // active VFE equation 2
         assert_eq!(
             p8_idle_operating_point(&vmin_rom, &fll, &status, &vfe, &regulator, baseline, None),
-            Err(NvStatus::NOT_SUPPORTED)
+            Err(NvStatus::INVALID_ARGUMENT)
         );
         let clamped_idle = p8_idle_operating_point(
             &vmin_rom,
@@ -1425,6 +1447,34 @@ mod tests {
         .unwrap();
         assert_eq!(clamped_idle.rail.minimum_uv, 625_000);
         assert_eq!(clamped_idle.rail.target_uv, 625_000);
+        // Reject when a regulator-valid floor rounds above baseline target/minimum voltage.
+        let mut tight_baseline = baseline;
+        tight_baseline.rail.minimum_uv = 620_000;
+        tight_baseline.rail.target_uv = 700_000;
+        assert_eq!(
+            p8_idle_operating_point(
+                &vmin_rom,
+                &fll,
+                &status,
+                &vfe,
+                &regulator,
+                tight_baseline,
+                Some(624_000)
+            ),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            p8_idle_operating_point(
+                &vmin_rom,
+                &fll,
+                &status,
+                &vfe,
+                &regulator,
+                baseline,
+                Some(baseline.rail.target_uv + 5_000)
+            ),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
         // Reject when rail_min_uv is zero or above regulator max, or when byte 9 names a disabled VFE.
         assert_eq!(
             p8_idle_operating_point(
