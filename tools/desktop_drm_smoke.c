@@ -1623,6 +1623,38 @@ static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t d
 	return found;
 }
 
+/* One-shot NOTIFY_VBLANK (cmd 59) on a hardware head: it must deliver asynchronously on the next vblank.
+ * Returns 0, or the check_modeset_ioctl() stage that failed. A waiter that never fires holds its own
+ * reference to the event file and goes away with FREE_DEVICE, so the fd is never reused. */
+static int nvkms_notify_vblank(int ms_fd, const char *ms_path, uint32_t dev_h, uint32_t disp_h, uint32_t head)
+{
+	uint8_t nvb[20], cue[8];
+	struct pollfd pfd;
+	int stage = 0;
+	int ev_fd = open(ms_path, O_RDWR | O_CLOEXEC);
+
+	if (ev_fd < 0)
+		return 83;
+	memset(nvb, 0, sizeof(nvb));
+	memcpy(nvb + 0, &dev_h, 4);
+	memcpy(nvb + 4, &disp_h, 4);
+	memcpy(nvb + 8, &head, 4);
+	memcpy(nvb + 12, &ev_fd, 4);
+	pfd.fd = ev_fd;
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	memset(cue, 0, sizeof(cue));
+	memcpy(cue + 0, &ev_fd, 4);
+	if (nvkms_call(ms_fd, 59, nvb, sizeof(nvb)) != 0)
+		stage = 84;
+	else if (poll(&pfd, 1, 500) <= 0 || !(pfd.revents & POLLIN))
+		stage = 85;
+	else if (nvkms_call(ms_fd, 34, cue, sizeof(cue)) != 0)
+		stage = 86;
+	close(ev_fd);
+	return stage;
+}
+
 /* PCI devices root; a variable only so a test can point it at a temporary tree */
 static const char *pci_devices_root = "/sys/bus/pci/devices";
 
@@ -1722,12 +1754,12 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 	size_t n = 0;
 	size_t i;
 	int ms_fd = -1, ms_fd2 = -1;
-	int surf_grant_fd = -1, perm_grant_fd = -1, sg_grant_fd = -1, ev_fd = -1;
+	int surf_grant_fd = -1, perm_grant_fd = -1, sg_grant_fd = -1;
 	int dmabuf_fd = -1;
 	uint32_t drm_gem_handle = 0;
 	uint32_t dev_h = 0, dev_h2 = 0, disp_h = 0, dpy_id = 0, conn_h = 0;
 	uint32_t surf_h = 0, acq_surf_h = 0, fifo_h = 0, sg_h = 0, acq_sg_h = 0;
-	uint32_t vbsync_h = 0, vbsem_h = 0;
+	uint32_t vbsync_h = 0, vbsem_h = 0, num_heads = 0;
 	int ok = 0;
 	int fail_stage = 0;
 	(void)fail_stage;
@@ -1771,6 +1803,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(&disp_h, buf + 644, 4);
 		if (st != 0 || dev_h == 0 || nh < 1 || nd < 1 || disp_h == 0)
 			MS_FAIL(2);
+		num_heads = nh < 32 ? nh : 32; /* one bit per head in the NOTIFY_VBLANK step */
 	}
 
 	/* Second client fd for cross-fd surface/permissions/swap-group sharing. */
@@ -2422,10 +2455,9 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 	/* 11. Mux (54,55), VRR export (56), Vblank Sync/Notify/ClearUnicast (57..59,34),
 	 * FlipLock (60), Vblank Sem (61..63), VRR signal (64), FBCON_DISABLED (65). */
 	{
-		uint8_t swm[24], gm[16], vrr_exp[12], evbs[20], dvbs[20], nvb[20], cue[8];
+		uint8_t swm[24], gm[16], vrr_exp[12], evbs[20], dvbs[20];
 		uint8_t flg[328], evsem[32], dvsem[16], avsem[16], vrr_sig[12], fbcon[8];
 		uint32_t head = 0, target = 2u, mstate = 0, grp = 1u, idx = 7u, hmask = 1u;
-		struct pollfd pfd;
 
 		memset(swm, 0, sizeof(swm));
 		memcpy(swm + 0, &dev_h, 4);
@@ -2467,44 +2499,36 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 
 		{
 			struct smoke_active_crtc scanout;
+			int physical = !virtual_device(r) && drm_fd >= 0;
+			uint32_t vb_head, vb_heads = physical ? num_heads : 1u, busy = 0;
+			int stage, rc;
+
+			/* The CRTC index is not the hardware head: nvidia-drm registers the firmware head first, and no
+			 * ioctl reports the mapping. The head of the selected CRTC is the one that starts to deliver
+			 * vblanks with its scanout, so heads that deliver before it belong to other CRTCs. */
+			for (vb_head = 0; physical && vb_head < vb_heads; vb_head++)
+				if (nvkms_notify_vblank(ms_fd, r->modeset_path, dev_h, disp_h, vb_head) == 0)
+					busy |= 1u << vb_head;
 
 			memset(&scanout, 0, sizeof(scanout));
-			if (!virtual_device(r) && drm_fd >= 0 &&
-			    !smoke_crtc_scanout_begin(drm_fd, r, &scanout))
+			if (physical && !smoke_crtc_scanout_begin(drm_fd, r, &scanout))
 				MS_FAIL(99);
 
-			ev_fd = open(r->modeset_path, O_RDWR | O_CLOEXEC);
-			if (ev_fd < 0) {
-				(void)smoke_crtc_scanout_end(&scanout);
-				MS_FAIL(83);
+			/* Report the furthest stage any head reached; 0 is the delivered vblank. */
+			stage = busy ? 85 : 83;
+			for (vb_head = 0; vb_head < vb_heads; vb_head++) {
+				if (busy & (1u << vb_head))
+					continue;
+				rc = nvkms_notify_vblank(ms_fd, r->modeset_path, dev_h, disp_h, vb_head);
+				if (rc == 0 || rc > stage)
+					stage = rc;
+				if (rc == 0)
+					break;
 			}
-			memset(nvb, 0, sizeof(nvb));
-			memcpy(nvb + 0, &dev_h, 4);
-			memcpy(nvb + 4, &disp_h, 4);
-			memcpy(nvb + 8, &head, 4);
-			memcpy(nvb + 12, &ev_fd, 4);
-			if (nvkms_call(ms_fd, 59, nvb, sizeof(nvb)) != 0) {
-				(void)smoke_crtc_scanout_end(&scanout);
-				MS_FAIL(84);
-			}
-
-			/* One-shot NOTIFY_VBLANK must deliver asynchronously on the next vblank. */
-			pfd.fd = ev_fd;
-			pfd.events = POLLIN;
-			pfd.revents = 0;
-			if (poll(&pfd, 1, 500) <= 0 || !(pfd.revents & POLLIN)) {
-				(void)smoke_crtc_scanout_end(&scanout);
-				MS_FAIL(85);
-			}
-
-			memset(cue, 0, sizeof(cue));
-			memcpy(cue + 0, &ev_fd, 4);
-			if (nvkms_call(ms_fd, 34, cue, sizeof(cue)) != 0) {
-				(void)smoke_crtc_scanout_end(&scanout);
-				MS_FAIL(86);
-			}
-			if (!smoke_crtc_scanout_end(&scanout))
-				MS_FAIL(100);
+			if (!smoke_crtc_scanout_end(&scanout) && stage == 0)
+				stage = 100;
+			if (stage != 0)
+				MS_FAIL(stage);
 		}
 
 		/* This checks rejection only: FlipLock returns EINVAL for every size (SD-15). */
@@ -2581,8 +2605,6 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 	ok = 1;
 
 out:
-	if (ev_fd >= 0)
-		close(ev_fd);
 	if (sg_grant_fd >= 0)
 		close(sg_grant_fd);
 	if (perm_grant_fd >= 0)

@@ -377,7 +377,8 @@ static ssize_t evo_read(int fd, void *buf, size_t count);
 #undef read
 #undef main
 
-static int ms_open_seq, next_ev_fd = -1;
+static int ms_open_seq, next_ev_fd = -1, last_nvkms_cmd = -1;
+static uint32_t crtc_hw_head, other_active_heads; /* head behind CRTC 42; heads other CRTCs keep scanning out */
 static int mock_drm_fd = 900;
 static uint32_t g_gpu_id = 7, g_page_kind = 0xfe, g_page_gen = 0;
 static int scanout_active, atomic_enable_cnt, atomic_disable_cnt;
@@ -388,9 +389,7 @@ static uint32_t evo_unsupported_cmd = 10;
 static int evo_open(const char *path, int flags, ...) {
     (void)flags;
     if (!strcmp(path, "./mock-ms")) {
-        int id = 1000 + ms_open_seq++;
-        if (ms_open_seq >= 6) next_ev_fd = id; /* ev_fd opened at cmd 59 */
-        return id;
+        return 1000 + ms_open_seq++;
     }
     errno = ENOENT;
     return -1;
@@ -445,7 +444,7 @@ static int evo_ioctl(int fd, unsigned long op, ...) {
     }
     if (op == DRM_IOCTL_MODE_GETPLANE) {
         struct drm_mode_get_plane *q = arg;
-        q->possible_crtcs = 2;
+        q->possible_crtcs = 0xf;
         return 0;
     }
     if (op == DRM_IOCTL_MODE_OBJ_GETPROPERTIES) {
@@ -511,6 +510,7 @@ static int evo_ioctl(int fd, unsigned long op, ...) {
         uint8_t *b = (uint8_t *)(uintptr_t)q->address;
         uint32_t dev_in = 0, cmd_head = 0;
         memcpy(&dev_in, b, 4);
+        last_nvkms_cmd = (int)q->cmd;
         /* Non-owner fd (1001) gets EPERM on owner-only ops */
         if (fd == 1001 && (q->cmd == 9 || q->cmd == 11 || q->cmd == 15 || q->cmd == 40)) {
             errno = EPERM;
@@ -518,7 +518,7 @@ static int evo_ioctl(int fd, unsigned long op, ...) {
         }
         switch (q->cmd) {
         case 0: {
-            uint32_t v[5] = {0, (fd == 1000) ? 1u : 2u, 2u, 1u, 10u};
+            uint32_t v[5] = {0, (fd == 1000) ? 1u : 2u, 4u, 1u, 10u};
             memcpy(b + 624, &v[0], 4); memcpy(b + 628, &v[1], 4); memcpy(b + 636, &v[2], 4);
             memcpy(b + 640, &v[3], 4); memcpy(b + 644, &v[4], 4);
             return 0;
@@ -576,11 +576,17 @@ static int evo_ioctl(int fd, unsigned long op, ...) {
         case 48: case 49: case 56: case 57: case 58: case 60: case 61: case 62:
             errno = EINVAL; return -1;
         case 65: errno = EPERM; return -1;
-        case 59:
+        case 59: {
+            /* Accepted on every head; only a head that scans out delivers the event. */
+            uint32_t active = other_active_heads | (scanout_active ? 1u << crtc_hw_head : 0);
+            int ev_fd;
             memcpy(&cmd_head, b + 8, 4);
+            memcpy(&ev_fd, b + 12, 4);
+            assert(cmd_head < 4);
             nvkms_cmd59_head = (int)cmd_head;
-            if (g_gpu_id != 0 && !scanout_active) { errno = EAGAIN; return -1; }
+            next_ev_fd = (active & (1u << cmd_head)) ? ev_fd : -1;
             return 0;
+        }
         default: return 0;
         }
     }
@@ -591,37 +597,53 @@ int main(void) {
     struct smoke_result r;
 
     /* 1. EVO physical GPU: each of cmds 10/12/14/37 may be the lone -EOPNOTSUPP and must still pass.
-     * Scanout is enabled around cmd 59 on the selected CRTC; cmd 59 uses the hardware head 0. */
+     * Scanout is enabled around cmd 59 on the selected CRTC. Its DRM index never equals its hardware head here,
+     * and another head already scans out: cmd 59 must end on the head behind the CRTC. */
+    static const uint32_t evo_cmds[] = {10, 12, 14, 37};
+    size_t k;
     {
-        static const uint32_t evo_cmds[] = {10, 12, 14, 37};
-        size_t k;
-
         for (k = 0; k < sizeof(evo_cmds) / sizeof(evo_cmds[0]); k++) {
             evo_unsupported_cmd = evo_cmds[k];
+            crtc_hw_head = (uint32_t)k;
+            other_active_heads = 1u << ((k + 2) % 4);
             ms_open_seq = 0; next_ev_fd = -1; nvkms_cmd59_head = -1;
             atomic_enable_cnt = atomic_disable_cnt = 0;
             memset(&r, 0, sizeof(r));
-            r.first_crtc_id = 42; r.crtc_mask = 0x2; r.first_connector_id = 55;
+            r.first_crtc_id = 42; r.crtc_mask = 1u << ((k + 1) % 4); r.first_connector_id = 55;
             r.first_mode.hdisplay = 1920; r.first_mode.vdisplay = 1080;
             assert(check_dev_info(mock_drm_fd, &r) == 1);
             assert(evo_page_kind(&r) == 1);
             assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 1);
-            assert(nvkms_cmd59_head == 0);
+            assert(nvkms_cmd59_head == (int)crtc_hw_head);
             assert(atomic_enable_cnt == 1 && atomic_disable_cnt == 1 && !scanout_active);
             assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);
         }
+
+        /* A selected CRTC whose head never delivers fails at cmd 59, whatever another active head does. */
+        crtc_hw_head = 31; other_active_heads = 0x1;
+        ms_open_seq = 0; next_ev_fd = -1;
+        atomic_enable_cnt = atomic_disable_cnt = 0;
+        assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 0);
+        assert(last_nvkms_cmd == 59);
+        assert(atomic_enable_cnt == 1 && atomic_disable_cnt == 1 && !scanout_active);
+        assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);
+        crtc_hw_head = 0; other_active_heads = 0;
     }
 
-    /* 2. Non-EVO physical GPU: -EOPNOTSUPP on cmd 10 must still fail */
+    /* 2. Non-EVO physical GPU: -EOPNOTSUPP on each of these commands must still fail, and at that command: each is
+     * sent at one stage only, and nothing is sent to NVKMS after a failed stage. */
     g_page_kind = 0x00; g_page_gen = 2;
-    evo_unsupported_cmd = 10;
-    ms_open_seq = 0; next_ev_fd = -1;
-    memset(&r, 0, sizeof(r));
-    r.first_crtc_id = 42; r.crtc_mask = 0x2; r.first_connector_id = 55;
-    r.first_mode.hdisplay = 1920; r.first_mode.vdisplay = 1080;
-    assert(check_dev_info(mock_drm_fd, &r) == 1);
-    assert(evo_page_kind(&r) == 0);
-    assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 0);
+    for (k = 0; k < sizeof(evo_cmds) / sizeof(evo_cmds[0]); k++) {
+        evo_unsupported_cmd = evo_cmds[k];
+        ms_open_seq = 0; next_ev_fd = -1; last_nvkms_cmd = -1;
+        memset(&r, 0, sizeof(r));
+        r.first_crtc_id = 42; r.crtc_mask = 0x2; r.first_connector_id = 55;
+        r.first_mode.hdisplay = 1920; r.first_mode.vdisplay = 1080;
+        assert(check_dev_info(mock_drm_fd, &r) == 1);
+        assert(evo_page_kind(&r) == 0);
+        assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 0);
+        assert(last_nvkms_cmd == (int)evo_cmds[k]);
+    }
 
     /* 3. Virtual GPU reporting 0xfe/0 is never treated as EVO */
     g_gpu_id = 0; g_page_kind = 0xfe; g_page_gen = 0;
