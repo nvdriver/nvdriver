@@ -341,8 +341,8 @@ if [ -n "${STUCK_NV}" ]; then
 fi
 
 # The chip's cold-boot ucodes (nv_rs_boot_ucode_ok), before GDM stops and stock nvidia is unbound.
-nv_rs_boot_ucode_ok "${KVER}" "${PCI_BDF}" "${DRIVER_VER}" "${REPO_ROOT}" "cutting over the live desktop" || exit 1
-MISSING_RELEASE_FW="$(nv_rs_release_fw_missing "${KVER}" "${NV_RS_FORM}" "${DRIVER_VER}")"
+nv_rs_boot_ucode_ok "${KVER}" "${PCI_BDF}" "${DRIVER_VER}" "${REPO_ROOT}" "cutting over the live desktop" "${RS_KO}" || exit 1
+MISSING_RELEASE_FW="$(nv_rs_release_fw_missing "${KVER}" "${NV_RS_FORM}" "${DRIVER_VER}" "${PCI_BDF}")"
 if [ -n "${MISSING_RELEASE_FW}" ]; then
     echo "error: GSP-RM ${DRIVER_VER} firmware not usable under /lib/firmware:${MISSING_RELEASE_FW} (installed by the ${DRIVER_VER} driver itself)" >&2
     if [ "${NV_RS_ALLOW_MISSING_FW:-0}" != "1" ]; then
@@ -451,10 +451,12 @@ core_goes_with_modules() { # core_goes_with_modules BRIDGE CORE: the exit status
     fi
 }
 # Whether a failed publication before this run left the installed core apart from the installed bridge, and the kept core
-# (nv_rs_publish_pair) is the one that goes with it. A kept core that cannot be checked counts as that one.
+# (nv_rs_publish_pair) is the one that goes with it. A kept core that cannot be checked counts as that one, and so does a
+# symbolic link that leads nowhere (-e is false for it): the name is taken, so the publication could not keep the
+# installed core there and would fail after the helper went in.
 kept_core_is_needed() {
     local bridge="${MOD_DIR}/nvidia_rs_modeset_bridge.ko" goes=0
-    [ -e "${KEPT_RS_KO}" ] || return 1
+    [ -e "${KEPT_RS_KO}" ] || [ -L "${KEPT_RS_KO}" ] || return 1
     ! core_goes_with_modules "${bridge}" "${MOD_DIR}/nvidia_rs.ko" || return 1
     core_goes_with_modules "${bridge}" "${KEPT_RS_KO}" || goes=$?
     [ "${goes}" -ne 1 ]
