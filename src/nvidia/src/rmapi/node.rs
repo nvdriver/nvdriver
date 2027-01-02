@@ -2326,12 +2326,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 });
                 status::OK
             }
-            Backing::Video { .. } => {
+            Backing::Video { pte_kind, .. } => {
+                let phys_only = is_kernel && (sent & 0x4000) != 0;
+                // A BAR1 window, physical or mapped, of a compressible surface exposes its raw compressed bytes: these
+                // windows have 4 KiB entries of an uncompressed kind (stock divergence SD-1237b).
+                if memory::is_turing_compressible_kind(pte_kind)
+                    && self.gpus.facts(object.gpu).is_some_and(|facts| facts.uses_gsp_rm())
+                {
+                    return status::NOT_SUPPORTED;
+                }
                 let Some((phys, seg_avail)) = self.classes.memory.video_phys_at(&object, offset)
                 else {
                     return status::INVALID_BASE;
                 };
-                let phys_only = is_kernel && (sent & 0x4000) != 0;
                 let read_only = (flags & 3) == 1;
                 // A user BAR1 map leaves a record on the device file that outlives the unmap
                 // and the free; its pin slot is taken before the OS makes it.

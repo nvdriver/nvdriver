@@ -21,6 +21,7 @@ use nv_rs_core::gpu::fb_heap_gmc;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gsp_pointer_controls as pointers;
 use nv_rs_core::gpu::rm_ctrl_cache::{tail_route_is_default, Lookup, RmCtrlCache};
+use nv_rs_core::mmu::compr_pte;
 use nv_rs_core::rmapi::channel::Engine;
 use nv_rs_core::rmapi::gpu::{BoundMemory, DmaMapMade};
 use nv_rs_core::rmapi::mem_mapper::{
@@ -8347,6 +8348,18 @@ pub(crate) fn uvm_peer_kind_supported(target: u32, kind: u8) -> bool {
     ga10x::get(target).is_none_or(|g| gpu_pte_kind(g, kind) == kind)
 }
 
+/// A GPU that GSP-RM runs, Turing or later: its PTE kinds are the Turing ones.
+fn gsp_rm_gpu(gpu: u32) -> bool {
+    // Not `ga10x_gpu`: with an active GSP-RM session it is true for GPU id 0 whatever GPU that is.
+    ga10x::is_ga10x(gpu) || crate::gsp_bringup::has_session_for(gpu)
+}
+
+/// Whether video memory of `owner` whose allocation recorded `kind` is compressible. Before Turing the kinds 0x08 to
+/// 0x0e are other formats, and this driver grants no compression there.
+pub(crate) fn compressible_video_kind(owner: u32, kind: u8) -> bool {
+    gsp_rm_gpu(owner) && nv_rs_core::rmapi::memory::is_turing_compressible_kind(kind)
+}
+
 /// The PTE kind for mapping on `target` a memory object of `owner` whose allocation recorded `kind`: what
 /// `memdescSetPteKind` for the owner and then `memdescGetPteKindForGpu` for the mapping GPU make of it. Only the default
 /// kind is translated between GPUs (`RM_DEFAULT_PTE_KIND`): PITCH before Turing (580.178.04 `_nv043961rm`,
@@ -8356,8 +8369,7 @@ pub(crate) fn uvm_peer_kind_supported(target: u32, kind: u8) -> bool {
 /// kind still get an empty entry and fault as unmapped (stock divergence SD-52).
 /// `target` 0: the mapping GPU is not known, the owner's kind.
 pub(crate) fn uvm_memory_kind(owner: u32, target: u32, kind: u8) -> u8 {
-    // Not `ga10x_gpu`: with an active GSP-RM session it is true for GPU id 0 whatever GPU that is.
-    let gsp = |gpu| ga10x::is_ga10x(gpu) || crate::gsp_bringup::has_session_for(gpu);
+    let gsp = gsp_rm_gpu;
     let default_kind = |gpu| if gsp(gpu) { 0x06 } else { 0x00 };
     // What stock's allocation would have recorded on the owner.
     let own = if gsp(owner) {
@@ -8431,6 +8443,23 @@ fn map_dma_ga10x(
             {
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             }
+            // `dmaUpdateVASpace_GM107`: a compressible surface is never mapped with 4 KiB pages, so the
+            // VA, offset and length must all be 64 KiB aligned.
+            let compr =
+                !empty_backing && nv_rs_core::rmapi::memory::is_turing_compressible_kind(kind);
+            if compr
+                && compr_pte::check_span(va, aligned_off, map_len) != nv_rs_core::rmapi::status::OK
+            {
+                crate::ga10x_gsp::error(
+                    g.pci,
+                    b"map_dma: compressible surface needs 64 KiB aligned va, offset, length\0",
+                    va,
+                    aligned_off,
+                    map_len,
+                    0,
+                );
+                return Err((ST_INVALID_ARGUMENT, 0, true));
+            }
             // A compute object's MMIO page owns no frames: one SMSKED_MESSAGE PTE whose address
             // the GPU ignores (`kgrobjSetComputeMmio` describes it at `chid * 4 KiB`).
             let visit_res = if empty_backing {
@@ -8454,6 +8483,12 @@ fn map_dma_ga10x(
                     map_len,
                     |delta, phys, chunk| {
                         if (delta & 0xfff) != 0 || (phys & 0xfff) != 0 {
+                            return Err(nv_rs_abi::NvStatus(ST_INVALID_ARGUMENT));
+                        }
+                        if compr
+                            && compr_pte::check_span(delta, phys, chunk)
+                                != nv_rs_core::rmapi::status::OK
+                        {
                             return Err(nv_rs_abi::NvStatus(ST_INVALID_ARGUMENT));
                         }
                         let chunk_pages = chunk.div_ceil(0x1000);
@@ -9020,12 +9055,22 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         va_aligned,
         effective_sz,
     )?;
-    if unmap_dma_ga10x_no_flush(g, &unmap).is_err() {
+    // Pages mapped with a compressible kind are only unmapped in whole 64 KiB pages: a split would
+    // leave 4 KiB entries. The kind is the one in the PTEs, which a kind override sets.
+    if g.mem
+        .leaf_kind(unmap.root, va_aligned)
+        .is_some_and(nv_rs_core::rmapi::memory::is_turing_compressible_kind)
+        && compr_pte::check_span(va_aligned, 0, effective_sz) != nv_rs_core::rmapi::status::OK
+    {
+        return Some(ST_INVALID_ARGUMENT);
+    }
+    if let Err(e) = unmap_dma_ga10x_no_flush(g, &unmap) {
         let flush_ok = g.flush_pt_writes().is_ok();
         let tlb_ok = g.mem.tlb_invalidate(unmap.root).is_ok();
         // tables the unmap detached are reused only once the GPU's TLB has dropped them
         g.settle_unmaps(unmap.root, flush_ok && tlb_ok);
-        return Some(ST_NO_MEMORY);
+        // `EINVAL`: a range the page tables refuse, such as one that ends inside a 64 KiB page of a compressible kind
+        return Some(if e == crate::ga10x_gsp::EINVAL { ST_INVALID_ARGUMENT } else { ST_NO_MEMORY });
     }
     if let Err(st) = sync_dma_vas(g, unmap.root) {
         return Some(st);
@@ -16255,6 +16300,16 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
 /// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
 pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
     ga10x::get(gpu).map(|g| crate::ga10x_scrub::zero_vram(g, phys, bytes).is_ok())
+}
+
+/// Zeroes video memory of a GA10x GPU that is granted with a compressible kind, resetting its compression
+/// state. `None`: not a GA10x.
+pub(crate) fn zero_video_compressible(
+    gpu: u32,
+    phys: u64,
+    bytes: u64,
+) -> Option<crate::ga10x_scrub::ComprScrub> {
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::zero_compressible(g, phys, bytes))
 }
 
 /// [`crate::ga10x_scrub::copy`]. `None`: not a GSP-RM gpu.

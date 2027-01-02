@@ -2940,6 +2940,16 @@ impl SysmemPageTree {
         backing: &rmapi_node::ExternalMemory,
         format_type: u32,
     ) -> Result<u64, NvStatus> {
+        // An MMU version 2 entry of a compressible kind carries a comptagline and is a page of 64 KiB or more
+        // (`kgmmuFieldSetKindCompTags_IMPL`, `dmaUpdateVASpace_GM107`). The leaf writers here make 4 KiB and 2 MiB
+        // entries without one, and another kind would show the surface's compressed bytes: stock divergence SD-1237.
+        // Another GPU reaches the memory through its owner, past the owner's compression state, whatever entries it
+        // writes itself: refused where the owner compresses. Elsewhere a peer's kind stays a number (SD-52).
+        if (backing.is_compressible() && !self.v3)
+            || (backing.owner_compresses() && is_peer_vram(self.gpu_id, backing.gpu))
+        {
+            return Err(status::NOT_SUPPORTED);
+        }
         let kind = backing.external_pte_kind(self.gpu_id, format_type);
         if self.v3 && backing.is_video && is_peer_vram(self.gpu_id, backing.gpu) {
             if self.sysmem_pte_template(Protection::ReadWrite, false, kind) == 0 {
@@ -6308,7 +6318,7 @@ impl Backend for KernelUvmBackend {
         )?;
         if backing.is_video
             && let Some(tree) = find_tree(gpu_va_space)
-            && tree.v3
+            && (tree.v3 || backing.is_compressible())
         {
             return match tree.external_leaf_kind(&backing, attributes.format_type) {
                 Ok(_) => Ok(true),
@@ -17631,10 +17641,11 @@ mod tests {
             assert_eq!(tree.alloc_page(0), Some(0));
             page_trees.push(tree);
             let memory = RmUserObject { control_fd: -1, client, object, kernel_pin: false };
-            assert_eq!(
-                KernelUvmBackend::default().map_external(token, &memory, base, PAGE_4K, 0, &attrs),
-                Ok(status::OK)
-            );
+            match KernelUvmBackend::default().map_external(token, &memory, base, PAGE_4K, 0, &attrs) {
+                Ok(status::OK) => {}
+                Ok(status::NOT_SUPPORTED) => return None,
+                other => panic!("{other:?}"),
+            }
             let tree = find_tree_mut(token).unwrap();
             let (p0, i0) = tree.pde0_of(base).unwrap();
             let pte = tree.read64(tree.find_child(p0, i0).unwrap(), 0).unwrap();
@@ -17741,6 +17752,157 @@ mod tests {
                 });
             });
         });
+    }
+
+    /// A GPU with MMU version 3 tables maps the compressible kinds of a peer as numbers (SD-52). Memory of a peer that
+    /// compresses, a GA102, is refused whatever layout is asked for, and what is mapped there stays: the mapping GPU
+    /// would read its stored bytes (SD-1237).
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_compressed_surface_of_a_peer_is_not_mapped() {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        const GPU: u32 = 0x100;
+        const PEER: u32 = 0x200;
+        const BASE: u64 = 0x2_0000_0000;
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let page_trees = PageTreesTestGuard::lock();
+        let mut backend = KernelUvmBackend::default();
+        let mut tree = tree_with_root(GPU);
+        tree.ga10x_leaf = true;
+        tree.v3 = true;
+        let token = tree.token;
+        assert!(tree.map_page_4k(BASE, PAGE_4K, true, Protection::ReadWrite, false));
+        let old = read_pte(&tree, BASE);
+        page_trees.push(tree);
+        let attrs = MappingAttributes {
+            gpu_uuid: [0; 16],
+            mapping_type: 1,
+            caching_type: 1,
+            format_type: 0,
+            element_bits: 0,
+            compression_type: 0,
+        };
+        let block = MappingAttributes { format_type: 1, element_bits: 1, ..attrs };
+        let pin = |handle, pte_kind| {
+            let object = Object {
+                client: 0,
+                handle,
+                gpu: PEER,
+                size: PAGE_4K,
+                backing: Backing::Video {
+                    offset: PAGE_2M,
+                    bytes: PAGE_4K,
+                    page: PAGE_4K,
+                    pte_kind,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            // SAFETY: rm_node owns the node under _rm_lock. The borrow ends before the lookup.
+            unsafe { (*rm_node.node).classes.memory.insert(object) }.unwrap();
+            RmUserObject { control_fd: -1, client: 0, object: handle, kernel_pin: true }
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(PEER, gsp, || {
+                // the peer is a GPU of this route that grants no compression
+                let mem = pin(1, 0x08);
+                assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
+                crate::ga10x::get(PEER).unwrap().test_set_ga102();
+                let denied = Ok(status::NOT_SUPPORTED);
+                for (handle, kind) in [(2, 0x08), (3, 0x09), (4, 0x0b)] {
+                    let mem = pin(handle, kind);
+                    for layout in [&attrs, &block] {
+                        assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, layout), denied, "{kind:#x}");
+                        assert_eq!(backend.map_external(token, &mem, BASE, PAGE_4K, 0, layout), denied, "{kind:#x}");
+                    }
+                    assert_eq!(read_pte(find_tree(token).unwrap(), BASE), old);
+                }
+                // its uncompressed memory is mapped as before
+                let mem = pin(5, 0x06);
+                assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
+            });
+        });
+    }
+
+    /// Video memory with a compressible kind is not mapped into an MMU version 2 space, whatever layout is asked for,
+    /// and what is mapped there stays. Version 3 entries have no comptagline, and such memory is mapped there as before.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_compressible_surface_is_not_mapped_into_a_v2_space() {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        const GPU: u32 = 0x100;
+        const BASE: u64 = 0x2_0000_0000;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let page_trees = PageTreesTestGuard::lock();
+        let mut backend = KernelUvmBackend::default();
+        let mut tree = tree_with_root(GPU);
+        tree.ga10x_leaf = true;
+        let token = tree.token;
+        assert!(tree.map_page_4k(BASE, PAGE_4K, true, Protection::ReadWrite, false));
+        let old = read_pte(&tree, BASE);
+        assert_ne!(old & 1, 0);
+        page_trees.push(tree);
+        let mut v3 = tree_with_root(GPU);
+        v3.token = token + 1;
+        v3.ga10x_leaf = true;
+        v3.v3 = true;
+        page_trees.push(v3);
+        let attrs = MappingAttributes {
+            gpu_uuid: [0; 16],
+            mapping_type: 1,
+            caching_type: 1,
+            format_type: 0,
+            element_bits: 0,
+            compression_type: 0,
+        };
+        let block = MappingAttributes { format_type: 1, element_bits: 1, ..attrs };
+        let pin = |handle, pte_kind| {
+            let object = Object {
+                client: 0,
+                handle,
+                gpu: GPU,
+                size: PAGE_4K,
+                backing: Backing::Video {
+                    offset: PAGE_2M,
+                    bytes: PAGE_4K,
+                    page: PAGE_4K,
+                    pte_kind,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            // SAFETY: rm_node owns the node under _rm_lock. The borrow ends before the lookup.
+            unsafe { (*rm_node.node).classes.memory.insert(object) }.unwrap();
+            RmUserObject { control_fd: -1, client: 0, object: handle, kernel_pin: true }
+        };
+        // the GPU has a GSP-RM session, so it is Turing or later
+        crate::gsp_bringup::with_test_session(GPU, || {
+            for (handle, pte_kind) in (1..).zip(0x08..=0x0eu8) {
+                let mem = pin(handle, pte_kind);
+                let denied = Ok(status::NOT_SUPPORTED);
+                for layout in [&attrs, &block] {
+                    assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, layout), denied, "{pte_kind:#x}");
+                    assert_eq!(backend.map_external(token, &mem, BASE, PAGE_4K, 0, layout), denied, "{pte_kind:#x}");
+                    assert_eq!(read_pte(find_tree(token).unwrap(), BASE), old);
+                }
+                // 0x08 and 0x09 fit the four kind bits of a version 3 entry
+                if pte_kind <= 0x09 {
+                    assert_eq!(backend.external_alloc_access(token + 1, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
+                }
+            }
+            let plain = pin(0x20, 0x06);
+            assert_eq!(backend.external_alloc_access(token, &plain, PAGE_4K, 0, &attrs), Ok(status::OK));
+        });
+        // before Turing 0x08 is another format
+        let old_format = pin(0x21, 0x08);
+        assert_eq!(backend.external_alloc_access(token, &old_format, PAGE_4K, 0, &attrs), Ok(status::OK));
     }
 
     #[cfg(not(nv_rs_edu_guest))]

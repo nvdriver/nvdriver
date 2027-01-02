@@ -3429,6 +3429,24 @@ impl ExternalMemory {
         block
     }
 
+    /// Video memory that was granted a compressible kind: its bytes are only what was written through a mapping with
+    /// that kind and a comptagline per page.
+    pub fn is_compressible(&self) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        return self.is_video && crate::gsp_route::compressible_video_kind(self.gpu, self.pte_kind);
+        #[cfg(nv_rs_edu_guest)]
+        false
+    }
+
+    /// [`Self::is_compressible`] memory of a GPU that compresses it (`ga10x_scrub::grants_compression`): another GPU
+    /// reaches it through its owner, past the owner's compression state, and would read the stored bytes.
+    pub fn owner_compresses(&self) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        return self.is_compressible() && crate::ga10x_scrub::grants_compression(self.gpu);
+        #[cfg(nv_rs_edu_guest)]
+        false
+    }
+
     /// The PTE kind of the memory when `gpu` maps it (`memdescGetPteKindForGpu`). The bridge returns it as it is;
     /// integrated UVM's leaf writers then turn Volta's 0xfe into 6 from Turing on ([`crate::gsp_route::ga10x_kind`]).
     pub fn pte_kind_on(&self, gpu: u32) -> u8 {
@@ -17497,8 +17515,180 @@ impl Drop for TestRmapiNode {
     }
 }
 
+/// The token of the pages under the objects of [`insert_test_memory`].
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+const TEST_MEMORY_PAGES: u64 = 0x9000_0000;
+
+/// A client of owner 1 in `node` with `device` under it, for [`insert_test_memory`].
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+fn test_client_with_device(node: &mut Node, device: u32) -> u32 {
+    use nv_rs_core::rmapi::{
+        server::{Alloc, NoObjects},
+        status,
+    };
+    let caller = Caller {
+        owner: 1,
+        pid: std::process::id(),
+        admin: true,
+        gpu_access: u32::MAX,
+        pinned: false,
+    };
+    let mut root = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects),
+        status::OK
+    );
+    node.server
+        .import_resource(&caller, root.new, root.new, &mut { device }, 0x80, 0xe0ac20, false)
+        .unwrap();
+    root.new
+}
+
+/// A memory object of one page with `backing` on `gpu`, as `handle` of `client` under `device`.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+fn insert_test_memory(
+    node: &mut Node,
+    (client, device, handle): (u32, u32, u32),
+    gpu: u32,
+    backing: nv_rs_core::rmapi::memory::Backing,
+) {
+    use nv_rs_core::rmapi::{memory::Object, status};
+    assert_eq!(
+        node.register_external_user_pages(client, device, handle, gpu, TEST_MEMORY_PAGES, 0x1000),
+        status::OK
+    );
+    let object = node.classes.memory.remove(client, handle).unwrap();
+    node.classes.memory.insert(Object { backing, ..object }).unwrap();
+}
+
+/// A dma-buf export is addresses in BAR1 for an importing device and for a CPU mapping. Video memory with a
+/// compressible kind has none (stock divergence SD-1237b); the same memory with another kind gets as far as the lookup
+/// of its GPU, which this node does not have.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_compressible_surface_is_not_exported_as_a_dma_buf() {
+    use nv_rs_core::rmapi::{memory::Backing, status};
+    const GPU: u32 = 0x300;
+    const DEVICE: u32 = 0x2000;
+    let test_node = test_rmapi_node();
+    // SAFETY: `test_node` owns the node, and no other reference to it is live in this test.
+    let node = unsafe { &mut *test_node.node };
+    let client = test_client_with_device(node, DEVICE);
+    let mut export = |handle, pte_kind| {
+        let backing = Backing::Video {
+            offset: 0x1_0000,
+            bytes: 0x1000,
+            page: 0x1000,
+            pte_kind,
+            scatter_id: 0,
+        };
+        insert_test_memory(node, (client, DEVICE, handle), GPU, backing);
+        let mut resolved = DmabufResolved {
+            gpu_minor: 0,
+            gpu_id: 0,
+            client_owner: 0,
+            num_ranges: 0,
+            reserved: 0,
+        };
+        let mut range = DmabufRange { bar1_offset: 0, size: 0 };
+        let mut pin = DmabufPin {
+            gpu: 0,
+            scatter_id: 0,
+            offset: 0,
+            bytes: 0,
+            dyn_bar1_cookie: 0,
+            bar1_deferred: 0,
+            runtime_bar1: 0,
+        };
+        // SAFETY: the node is live, and every pointer is to a local of the type the function writes.
+        unsafe {
+            nv_rs_rmapi_resolve_dmabuf_object(
+                node, 1, 0, true, client, handle, 0, 0x1000, &mut resolved, &mut range, 1, &mut pin,
+            )
+        }
+    };
+    crate::gsp_bringup::with_test_session(GPU, || {
+        assert_eq!(export(0x3001, 0x06), status::INVALID_STATE.0);
+        for (handle, pte_kind) in [(0x3002, 0x08), (0x3003, 0x0b), (0x3004, 0x0e)] {
+            assert_eq!(export(handle, pte_kind), status::NOT_SUPPORTED.0, "{pte_kind:#x}");
+        }
+    });
+    // before Turing these numbers are other formats, and nothing is compressed
+    assert_eq!(export(0x3005, 0x08), status::INVALID_STATE.0);
+}
+
+/// The modeset module maps the memory that a program handed to it through BAR1 for the CPU. A compressible surface
+/// gets no address there, neither from the query of the object nor from the two calls that take its range (stock
+/// divergence SD-1237b).
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn the_modeset_module_gets_no_bar1_address_for_a_compressible_surface() {
+    use nv_rs_core::rmapi::memory::Backing;
+    const GPU: u32 = 0x300;
+    const DEVICE: u32 = 0x2000;
+    const BAR1: u64 = 0x38_0000_0000;
+    let test_node = test_rmapi_node();
+    // SAFETY: `test_node` owns the node, and each reference to it ends before the next call that takes the node.
+    let client = test_client_with_device(unsafe { &mut *test_node.node }, DEVICE);
+    let video = |offset, pte_kind| Backing::Video {
+        offset,
+        bytes: 0x1_0000,
+        page: 0x1000,
+        pte_kind,
+        scatter_id: 0,
+    };
+    // SAFETY: as above.
+    unsafe {
+        let node = &mut *test_node.node;
+        insert_test_memory(node, (client, DEVICE, 0x3001), GPU, video(0x10_0000, 0x06));
+        insert_test_memory(node, (client, DEVICE, 0x3002), GPU, video(0x20_0000, 0x08));
+    }
+    let query = |handle| {
+        let mut out = crate::modeset_ffi::NvRsModesetVramAlloc::default();
+        // SAFETY: the test owns the node, as the lock holder would.
+        assert_eq!(unsafe { query_modeset_rm_mem(client, handle, &mut out) }, 0);
+        (out.vram_offset, out.bar1_phys, out.bar1_mappable, out.pte_kind)
+    };
+    let info = |offset, size| {
+        let mut phys = 0;
+        // SAFETY: as above.
+        (unsafe { modeset_vram_bar1_info(GPU, offset, size, &mut phys) }, phys)
+    };
+    let map = |offset, size| {
+        let (mut phys, mut cookie) = (0, 0);
+        // SAFETY: as above.
+        (unsafe { modeset_bar1_map(GPU, offset, size, &mut phys, &mut cookie) }, phys, cookie)
+    };
+    crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+        crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+            let gpu = crate::ga10x::get(GPU).unwrap();
+            (gpu.mem.bar1_phys, gpu.mem.bar1_mapped) = (BAR1, 1 << 28);
+            assert_eq!(query(0x3001), (0x10_0000, BAR1 + 0x10_0000, 1, 0x06));
+            assert_eq!(query(0x3002), (0x20_0000, 0, 0, 0x08));
+            assert_eq!(info(0x10_0000, 0x1_0000), (0, BAR1 + 0x10_0000));
+            // the whole surface, its last page, and a range that only begins before it
+            for (offset, size) in [(0x20_0000, 0x1_0000), (0x20_f000, 0x1000), (0x1f_f000, 0x2000)] {
+                assert_eq!(info(offset, size), (EINVAL, 0), "{offset:#x}");
+                assert_eq!(map(offset, size), (EINVAL, 0, 0), "{offset:#x}");
+            }
+            // next to it: this GPU has no dynamic window
+            assert_eq!(map(0x21_0000, 0x1000), (-95, 0, 0));
+        });
+    });
+    // On a GPU that is not served by GSP-RM 0x08 is another format: the call gets as far as the window, which the
+    // node does not know.
+    assert_eq!(info(0x20_0000, 0x1_0000), (-19, 0));
+}
+
 /// Checks a UVM path that maps memory on GPU `target`: `kind_on(client, handle, format_type)` maps the object there and returns the
-/// PTE kind it wrote, `None` for an empty entry. `target` is in turn a GB20x, a TU104 and a GPU before Turing; the
+/// PTE kind it wrote, `None` for an empty entry and for a mapping refused with `NV_ERR_NOT_SUPPORTED`. `target` is in
+/// turn a GB20x, a TU104 and a GPU before Turing; the
 /// memory is its own, a TU104's or that of a Volta with GPU id 0. What the path makes of the Volta's kinds:
 /// `block_linear` of 0xfe on the TU104, `depth` of 0x11 (S8Z24) on the GB20x.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -17508,18 +17698,11 @@ pub(crate) fn check_uvm_kinds(
     depth: Option<u8>,
     mut kind_on: impl FnMut(u32, u32, u32) -> Option<u8>,
 ) {
-    use nv_rs_core::{
-        gpu::chip_arch::BootId,
-        rmapi::{
-            memory::{Backing, Object},
-            server::{Alloc, NoObjects},
-            status,
-        },
-    };
+    use nv_rs_core::{gpu::chip_arch::BootId, rmapi::memory::Backing};
     const VOLTA: u32 = 0;
     const TURING: u32 = 0x200;
     const DEVICE: u32 = 0x2000;
-    const PAGES: u64 = 0x9000_0000;
+    const PAGES: u64 = TEST_MEMORY_PAGES;
     let pinned = Backing::UserPages {
         lock: PAGES,
         pages: PAGES,
@@ -17546,57 +17729,14 @@ pub(crate) fn check_uvm_kinds(
     };
 
     let test_node = test_rmapi_node();
-    let caller = Caller {
-        owner: 1,
-        pid: std::process::id(),
-        admin: true,
-        gpu_access: u32::MAX,
-        pinned: false,
-    };
-    let mut root = Alloc {
-        root: 0,
-        parent: 0,
-        new: 0,
-        class: 0x41,
-        flags: 0,
-    };
-    {
-        // SAFETY: `test_node` owns the node, and nothing else refers to it before `kind_on` runs.
-        let server = unsafe { &mut (*test_node.node).server };
-        assert_eq!(
-            server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects),
-            status::OK
-        );
-        server
-            .import_resource(
-                &caller,
-                root.new,
-                root.new,
-                &mut { DEVICE },
-                0x80,
-                0xe0ac20,
-                false,
-            )
-            .unwrap();
-    }
-    let client = root.new;
+    // SAFETY: `test_node` owns the node, and nothing else refers to it before `kind_on` runs.
+    let client = test_client_with_device(unsafe { &mut *test_node.node }, DEVICE);
     let mut handle = 0x3000;
     let mut check = |cases: &[(u32, Backing, Option<u8>)], format_type| {
         for &(gpu, backing, expected) in cases {
             handle += 1;
-            {
-                // SAFETY: as above; the reference ends before `kind_on` looks the object up.
-                let node = unsafe { &mut *test_node.node };
-                assert_eq!(
-                    node.register_external_user_pages(client, DEVICE, handle, gpu, PAGES, 0x1000),
-                    status::OK
-                );
-                let object = node.classes.memory.remove(client, handle).unwrap();
-                node.classes
-                    .memory
-                    .insert(Object { backing, ..object })
-                    .unwrap();
-            }
+            // SAFETY: as above; the reference ends before `kind_on` looks the object up.
+            insert_test_memory(unsafe { &mut *test_node.node }, (client, DEVICE, handle), gpu, backing);
             assert_eq!(
                 kind_on(client, handle, format_type),
                 expected,
@@ -17620,6 +17760,9 @@ pub(crate) fn check_uvm_kinds(
         (VOLTA, system(0x11), Some(0x11)),
         (VOLTA, system(0xfe), Some(block_linear)),
         (target, video(1), Some(1)),
+        // compressible video memory is not mapped with MMU version 2 entries (stock divergence SD-1237)
+        (target, video(0x08), None),
+        (target, video(0x0b), None),
     ];
     let before_turing = [
         (TURING, system(6), Some(0)),
@@ -21729,7 +21872,10 @@ pub(crate) unsafe fn query_modeset_rm_mem(
                 }
                 // Never hand out an unrefcounted dynamic BAR1 physical address to modeset/DRM;
                 // only expose ranges inside a permanent 1:1 static BAR1 window/prefix.
-                let (is_bar1, out_bar1_phys) = if bar1_allows_static_modeset_prefix(gpu_id) {
+                // stock divergence SD-1237b: and none for a compressible surface, which the CPU would read as its
+                // stored bytes.
+                let compressible = crate::gsp_route::compressible_video_kind(gpu_id, pte_kind);
+                let (is_bar1, out_bar1_phys) = if !compressible && bar1_allows_static_modeset_prefix(gpu_id) {
                     let (bar1_phys_base, bar1_mapped) =
                         modeset_bar1_window(node, gpu_id).unwrap_or((0, 0));
                     static_bar1_mappable(bar1_phys_base, bar1_mapped, offset, bytes)
@@ -21876,9 +22022,23 @@ pub(crate) unsafe fn read_modeset_semsurf_value(
     }
 }
 
+/// Whether `[vram_offset, end)` of `gpu_id` holds video memory with a compressible kind, which has no CPU mapping
+/// through BAR1 (stock divergence SD-1237b).
+#[cfg(not(nv_rs_edu_guest))]
+fn modeset_range_compressible(node: &Node, gpu_id: u32, vram_offset: u64, end: u64) -> bool {
+    let range = nv_rs_core::rmapi::memory::Extent {
+        base: vram_offset,
+        last: end - 1,
+    };
+    node.classes
+        .memory
+        .video_of_kind_in(gpu_id, range, |kind| crate::gsp_route::compressible_video_kind(gpu_id, kind))
+}
+
 /// Resolves the CPU-accessible BAR1 physical address for `[vram_offset, vram_offset + size)`
 /// on `gpu_id`, returning `0` on success, `-19` (`-ENODEV`) if `gpu_id` is unknown,
-/// `-22` (`-EINVAL`) on invalid range, or `-34` (`-ERANGE`) if outside the BAR1 window.
+/// `-22` (`-EINVAL`) on invalid range or one that holds compressible memory, or `-34` (`-ERANGE`) if outside the
+/// BAR1 window.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
@@ -21901,6 +22061,9 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
         let Some(node) = live_rmapi_node_mut() else {
             return -19; // -ENODEV
         };
+        if modeset_range_compressible(node, gpu_id, vram_offset, end) {
+            return EINVAL;
+        }
         if !bar1_allows_static_modeset_prefix(gpu_id) {
             return -34; // -ERANGE (unrefcounted dynamic BAR1 addresses are never exposed)
         }
@@ -21919,7 +22082,7 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
 /// on a dynamic-BAR1 GPU (e.g. 256 MiB BAR1 Quadro GV100) for `nvidia_rs_modeset.ko` / `nvidia_rs_drm.ko`.
 /// Returns `0` with `(*out_bar1_phys, *out_cookie)` on success, `-95` (`-EOPNOTSUPP`) when dynamic
 /// BAR1 is not active on `gpu_id`, `-19` (`-ENODEV`) if the runtime/PM window is not live, or
-/// `-12`/`-22` on allocation/range failure.
+/// `-12`/`-22` on allocation/range failure. A range that holds compressible memory is such a failure (`-22`).
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
@@ -21934,13 +22097,16 @@ pub(crate) unsafe fn modeset_bar1_map(
 ) -> i32 {
     *out_bar1_phys = 0;
     *out_cookie = 0;
-    if size == 0 || vram_offset.checked_add(size).is_none() {
+    let Some(end) = vram_offset.checked_add(size).filter(|_| size != 0) else {
         return EINVAL;
-    }
+    };
     unsafe {
         let Some(node) = live_rmapi_node_ref() else {
             return -19; // -ENODEV
         };
+        if modeset_range_compressible(node, gpu_id, vram_offset, end) {
+            return EINVAL;
+        }
         if !bar1_dynamic_active(gpu_id) {
             return -95; // -EOPNOTSUPP
         }
@@ -26046,11 +26212,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
             offset: vram_offset,
             bytes,
             scatter_id,
+            pte_kind,
             ..
         } = obj.backing
         else {
             return status::NOT_SUPPORTED.0;
         };
+        // stock divergence SD-1237b: an importer and a CPU mapping reach the export through BAR1, where a compressible
+        // surface is its stored bytes
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gsp_route::compressible_video_kind(obj.gpu, pte_kind) {
+            return status::NOT_SUPPORTED.0;
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = pte_kind;
         let Some(end_in_obj) = offset.checked_add(size) else {
             return status::INVALID_ARGUMENT.0;
         };

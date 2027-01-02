@@ -24337,6 +24337,14 @@ mod pr10_tests {
             Ok(())
         }
         fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn kernel_video_phys(
+            &mut self,
+            _: u32,
+            offset: u64,
+            _: u64,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            Ok(0x60_0000_0000 + offset)
+        }
         fn user_map(
             &mut self,
             pages: OsToken,
@@ -32133,6 +32141,146 @@ mod pr10_tests {
             .classes
             .find_dma_map(cl, 0x7050, 0x4010, mapped_va)
             .is_none());
+    }
+
+    #[test]
+    fn compressible_vram_is_granted_when_the_engine_scrubs_the_kind() {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(ga106(0, 0x1083)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(83, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        // 64 KiB and 2 MiB pages, COMPR_ANY: granted compressible, scrubbed with that kind.
+        for (handle, page, size) in [(0x4020u32, 2u32, 0x1_0000u64), (0x4021, 3, 0x20_0000)] {
+            let mut p = [0u8; memory::PARAMS];
+            p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+            p[24..28].copy_from_slice(&((page << 23) | (2 << 12)).to_le_bytes());
+            p[64..72].copy_from_slice(&size.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    handle,
+                    memory::CLASS_VIDEO,
+                    &mut p,
+                ),
+                0
+            );
+            assert_eq!(u32::from_le_bytes(p[32..36].try_into().unwrap()), 0x08);
+            assert_eq!(
+                (u32::from_le_bytes(p[24..28].try_into().unwrap()) >> 12) & 3,
+                1
+            );
+            assert_eq!(u32::from_le_bytes(p[28..32].try_into().unwrap()) & 3, 2);
+            assert_eq!(eng.scrub_kinds.last().map(|&(_, _, _, k)| k), Some(0x08));
+            assert!(matches!(
+                node.classes.memory.find(cl, handle).map(|m| m.backing),
+                Some(memory::Backing::Video { pte_kind: 0x08, .. })
+            ));
+        }
+        // An uncompressed surface maps through BAR1; a compressible one is refused.
+        let mut plain = [0u8; memory::PARAMS];
+        plain[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+        plain[24..28].copy_from_slice(&(2u32 << 23).to_le_bytes());
+        plain[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x4022,
+                memory::CLASS_VIDEO,
+                &mut plain,
+            ),
+            0
+        );
+        for (handle, expected) in [(0x4020u32, status::NOT_SUPPORTED.0), (0x4022, 0)] {
+            let mut top = [0u8; 0x38];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&dev.to_le_bytes());
+            top[8..12].copy_from_slice(&handle.to_le_bytes());
+            top[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            assert_eq!(
+                run_escape(&mut node, &mut os, &mut eng, who, 0x4e, &mut top, &mut []),
+                expected,
+                "handle {handle:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_physical_bar1_map_refuses_a_compressible_surface() {
+        check_physical_bar1_kind(ga106(0, 0x1083), status::NOT_SUPPORTED.0);
+        check_physical_bar1_kind(v100(0), 0);
+    }
+
+    fn check_physical_bar1_kind(gpu: Gpu, expected_kind_status: u32) {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let kern = Caller {
+            owner: crate::rmapi::server::KERNEL_MODESET_OWNER,
+            admin: true,
+            pid: 0,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &kern);
+        let (st, dev) = alloc(&mut node, &kern, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        // 64 KiB pages: 0x4030 COMPR_ANY (granted compressible), 0x4031 uncompressed.
+        for (handle, attr) in [(0x4030u32, (2u32 << 23) | (2 << 12)), (0x4031, 2 << 23)] {
+            let mut p = [0u8; memory::PARAMS];
+            p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+            p[24..28].copy_from_slice(&attr.to_le_bytes());
+            p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    kern,
+                    cl,
+                    dev,
+                    handle,
+                    memory::CLASS_VIDEO,
+                    &mut p,
+                ),
+                0
+            );
+        }
+        let object = node.classes.memory.find_mut(cl, 0x4030).unwrap();
+        let memory::Backing::Video { pte_kind, .. } = &mut object.backing else {
+            panic!("expected video memory");
+        };
+        // The same recorded kind is a different format on Volta.
+        *pte_kind = 0x08;
+        for (handle, expected) in [(0x4030u32, expected_kind_status), (0x4031, 0)] {
+            let mut top = [0u8; 0x38];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&dev.to_le_bytes());
+            top[8..12].copy_from_slice(&handle.to_le_bytes());
+            top[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            top[44..48].copy_from_slice(&0x4000u32.to_le_bytes());
+            assert_eq!(
+                run_escape(&mut node, &mut os, &mut eng, kern, 0x4e, &mut top, &mut []),
+                expected,
+                "handle {handle:#x}"
+            );
+        }
     }
 
     #[test]
