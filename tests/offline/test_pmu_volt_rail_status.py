@@ -171,6 +171,13 @@ def extract_tick(source: str) -> str:
     )
 
 
+def use_host_stubs(body: str) -> str:
+    """The host nv_rs_* stubs are safe functions."""
+    body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?);\s*\};", r"\1;", body, flags=re.S)
+    body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?)\s*\}", r"\1", body, flags=re.S)
+    return body
+
+
 def extract_production(bringup_path: Path) -> str:
     source = bringup_path.read_text(encoding="utf-8")
     chunks = [worker_channels(source)]
@@ -191,8 +198,7 @@ def extract_production(bringup_path: Path) -> str:
         )
         for pacing in ("volt_pacing", "power_pacing"):
             body = body.replace(f"field!(io, {pacing}).due(", f"io.state.{pacing}.borrow().due(")
-        body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?);\s*\};", r"\1;", body, flags=re.S)
-        body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?)\s*\}", r"\1", body, flags=re.S)
+        body = use_host_stubs(body)
         body = body.replace("parts_ptr: *mut Parts<'_>", "parts_ptr: &State")
         if name == "retry_pending_idle_volt_drop":
             body = body.replace("regs: &mut LockedGpuRegisters", "io: &mut PmuIo<'_, '_>")
@@ -287,7 +293,7 @@ def extract_production(bringup_path: Path) -> str:
     chunks.append(extract_tick(source))
     start = source.index("    fn sample(", source.index("impl HbmTherm {"))
     chunks.append("struct HbmTherm { running: bool }\nimpl HbmTherm {\n"
-                  + source[start:source.index("\n}", start) + 2])
+                  + use_host_stubs(source[start:source.index("\n}", start) + 2]))
     start = source.index("fn runtime_init_tick_aux(")
     startup = source[start:source.index("    let init_power_mw", start)]
     assert startup.index("runtime_hbm_startup(") < startup.index("runtime_clock_notice(io,")
