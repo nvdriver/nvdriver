@@ -104,10 +104,10 @@ pub enum SwitchRefusal {
     DramPllPowerUp,
     PllBit4, // bit 4 of 0x132020
     SpreadOff,
-    VoltagePulse, // header byte 6 bit 2 without an FBVDDQ line that changes, or the line alone
+    VoltagePulse,  // header byte 6 bit 2 without an FBVDDQ line that changes
     SettleDefault, // a settle time of 0 in the clock table header
     HubFlush,
-    ModeRegisterBits, // MR1 bits 5:4 or 3:2 not in use, or bits 1:0 in use
+    ModeRegisterBits, // MR1 bits 5:4 or 3:2 not in use, or bits 1:0 in use on Pascal
     StrapByte1,
     StrapByte3,
     Edc, // EDC or four data bits per clock on a board type that no script shows with it
@@ -115,7 +115,7 @@ pub enum SwitchRefusal {
     ExtraTraining,
     ShortTrainingPatterns,
     NoOneShot,          // bit 4 of strap byte 8 without the DRAM PLL
-    MemoryState,        // bit 23 of 0x..978 or bit 22 of 0x..200
+    MemoryState,        // bit 23 of 0x..978
     UnflaggedBits(u32), // no row uses the field, and the register does not hold what stock writes
     UnseenWrite(u32),   // a write that no script of stock shows
 }
@@ -349,11 +349,11 @@ impl Builder<'_> {
             || training != 0 && training != TRAINING_VENDOR
             || !gddr5x && self.mhz > 2499 && has(COMMANDS_AFTER_START) && has(COMMANDS_LONG);
         let divider = !dram && (strap[2] & 0x40 != 0 || strap[7] & 0x10 != 0);
-        let pulse = self.pulse != self.source.lines[0].is_some();
-        // MR1 bits 5:4 and 3:2 are in use on each board, bits 1:0 on none. Stock `_nv000298rm` keeps bits 2:0 of byte
+        let pulse = self.pulse && self.source.lines[0].is_none();
+        // MR1 bits 5:4 and 3:2 are in use on each board, bits 1:0 only on some GM107. Stock `_nv000298rm` keeps bits 2:0 of byte
         // 46, and `_nv045883rm` tests all three for the use flag. Only the lower two go to MR1.
         let mr1 = any.timing[46];
-        let mode = mr1 >> mr1_high & 3 == 0 || mr1 & 7 == 0 || any.timing[47] & 3 != 0;
+        let mode = mr1 >> mr1_high & 3 == 0 || mr1 & 7 == 0 || !maxwell && any.timing[47] & 3 != 0;
         let edc = has(EDC) && (gddr5x || maxwell || !has(EDC_REPLAY))
             || gddr5x && maxwell
             || self.fast() && !gddr5x;
@@ -640,7 +640,7 @@ impl Builder<'_> {
         if !self.gddr5x() {
             first &= self.apply(first, 0x330, 0x80) | !0x80;
         }
-        let last = self.apply(current & !0x3c | high | mid, 0x330, 0x80);
+        let last = self.apply(current & !0x3c | high | mid, 0x330, 0x83);
         (current, first, last)
     }
 
@@ -1164,7 +1164,7 @@ impl Builder<'_> {
         let old = self.old(0x338);
         let mut value = old & !0xc00;
         if self.dram() {
-            if self.own.strap[8] & 0x10 != 0 && self.state.trained {
+            if !self.maxwell() && self.own.strap[8] & 0x10 != 0 && self.state.trained {
                 self.load_patterns();
             }
             // The words have bits 11:10 set above the clock limit of the memory.
@@ -1175,10 +1175,9 @@ impl Builder<'_> {
         if !self.maxwell() {
             value = self.apply(value & !0x300, 0x338, 0x100);
         } else if self.dram() {
-            // Stock `_nv045941rm`.
-            value = value & !0x300 | 0x100;
-            let drop = self.now(0x200) & 0x40_0000 != 0;
-            self.refuse_if(drop, No::MemoryState);
+            // Stock `_nv045941rm`. With bit 23 of 0x10f978 it is always 1, but no script of stock shows that.
+            let bit22 = self.now(0x200) & 0x40_0000 != 0;
+            value = value & !0x300 | if bit22 { 0x200 } else { 0x100 };
         }
         self.update_from(0x338, value, old);
         if self.flags & EDC != 0 {
@@ -1186,7 +1185,8 @@ impl Builder<'_> {
         }
     }
 
-    /// The first switch after a load of training patterns (stock `_nv044393rm`, `_nv044264rm`).
+    /// The first switch after a load of training patterns (stock `_nv044393rm`, `_nv044264rm`). Stock does not call them on
+    /// GM107.
     fn load_patterns(&mut self) {
         let above = u64::from(self.state.last_train_khz) * 101 / 100;
         if u64::from(self.mhz) * 1000 <= above {

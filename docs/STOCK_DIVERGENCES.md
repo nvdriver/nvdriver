@@ -7295,7 +7295,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 ### SD-5505: the steps of a memory clock switch are refused where no compared script of stock shows them
 
-- **Stock:** 580.178.04 builds a PMU script for each memory clock switch. It has more parts than the 1,149 scripts that
+- **Stock:** 580.178.04 builds a PMU script for each memory clock switch. It has more parts than the 1,268 scripts that
   were compared: for example other values of some strap bytes, a vendor sequence, a registry override of the training,
   and EDC on more types of board.
 - **nvdriver:** `memory_switch_steps` gives a reason (`SwitchRefusal`) and no step when a board, a register or the state

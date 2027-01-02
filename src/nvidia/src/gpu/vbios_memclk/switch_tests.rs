@@ -341,7 +341,7 @@ fn the_steps_are_those_of_stock() {
             cases += 1;
         }
     }
-    assert_eq!(cases, 2 * 12);
+    assert_eq!(cases, 2 * 14);
 }
 
 /// `run_in` checks that no register is asked twice. A register that the reader does not have, early or late in the
@@ -634,7 +634,7 @@ fn refused_hub_flush() {
 
 #[test]
 fn refused_mode_register_bits() {
-    // A row that uses MR1 bits 1:0.
+    // A Pascal row that uses MR1 bits 1:0.
     let mut setup = down();
     setup.target().timing[47] |= 1;
     assert_eq!(setup.refusal(), SwitchRefusal::ModeRegisterBits);
