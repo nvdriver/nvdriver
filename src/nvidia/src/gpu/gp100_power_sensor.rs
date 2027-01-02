@@ -226,7 +226,7 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
     // CCB v4.1, 4-byte entries.
     let ccb = u32::from(u16_at(rom, dcb + 4)?);
     let (ccb_ver, ccb_hdr, ccb_size, ccb_count) = table_head(rom, ccb, false)?;
-    if ccb == 0 || ccb_ver != 0x41 || ccb_hdr < 5|| ccb_size != 4 {
+    if ccb == 0 || ccb_ver != 0x41 || ccb_hdr < 5 || ccb_size != 4 {
         return Err(Refusal::Ccb);
     }
     let defaults = b(rom, ccb + 4)?;
