@@ -2851,13 +2851,63 @@ fn pwr_policy_tgp_limits_at_rejects_out_of_range_table_and_rows() {
 }
 
 #[test]
-fn pwr_policy_tgp_row_index_is_shared_by_reader_and_serializer() {
-    // Single-row tables map the unused selector to row 0; the serializer uses the same index.
+fn pwr_policy_tgp_row_index_maps_the_unused_selector_of_a_single_row() {
     assert_eq!(pwr_policy_tgp_row_index(0xff, 1), Some(0));
     assert_eq!(pwr_policy_tgp_row_index(0xff, 2), None);
     assert_eq!(pwr_policy_tgp_row_index(0, 1), Some(0));
     assert_eq!(pwr_policy_tgp_row_index(1, 1), None);
     assert_eq!(pwr_policy_tgp_row_index(1, 2), Some(1));
+}
+
+/// The single-row fallback belongs to the limits reader: the PMU payload keeps the unused
+/// selector `0xff` at +0x12, whatever the sole row is and whether or not it has a relationship.
+#[test]
+fn pwr_policy_serializer_keeps_the_unused_tgp_selector_of_a_single_row() {
+    use crate::le::idx;
+    let encode = |ty: u8, channel: u8, relationships: u8, selector: u8| {
+        let (table, row, rel) = (0x300, 0x327, 0x327 + 54);
+        let mut rom = rom_with_pwr_devices(&[1], &[]);
+        rom.resize(0x800, 0);
+        rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&(table as u32).to_le_bytes());
+        // Empty first subgroup input, read for a table without a selected TGP row.
+        rom[0x40 + 0x4c..0x40 + 0x50].copy_from_slice(&0x500u32.to_le_bytes());
+        rom[0x500..0x504].copy_from_slice(&[0x20, 6, 3, 0]);
+        rom[table..table + 4].copy_from_slice(&[0x30, 39, 54, 1]);
+        rom[table + 8..table + 11].copy_from_slice(&[10, relationships, selector]);
+        rom[table + 0x1f..table + 0x21].copy_from_slice(&[0xff, 0xff]);
+        rom[row..row + 2].copy_from_slice(&[ty, channel]);
+        for (offset, value) in [(2, 100_000u32), (6, 250_000), (10, 250_000)] {
+            rom[row + offset..row + offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        rom[rel..rel + 4].copy_from_slice(&[1, 0, 0, 0x10]);
+        let limits = pwr_policy_tgp_limits_at(&rom, table);
+        let (status, payload) = pmgr_group(&rom, 0x29, None);
+        (limits, status.map(|()| payload))
+    };
+    let tgp_limits = Some((100_000, 250_000, 250_000));
+
+    // (type, channel, limits of the reader, policy mask). Only class 4 builds a policy here.
+    for (ty, channel, expected, mask) in [
+        (0x01, 0, tgp_limits, 0),
+        (0x01, 1, None, 0),
+        (0x04, 0, None, 1),
+    ] {
+        for relationships in [0, 1] {
+            let (limits, payload) = encode(ty, channel, relationships, 0xff);
+            let payload = payload.expect("unused selector builds");
+            assert_eq!(limits, expected, "{ty:#x} {channel}");
+            assert_eq!(payload[0x12], 0xff, "{ty:#x} {channel} {relationships}");
+            assert_eq!(idx::u32(&payload, 8), mask, "{ty:#x} {channel}");
+        }
+    }
+
+    // Selector 0 names the same row: it builds with its relationship and is refused without it.
+    let (limits, payload) = encode(0x01, 0, 1, 0);
+    let payload = payload.expect("TGP row with a relationship builds");
+    assert_eq!(limits, tgp_limits);
+    assert_eq!(payload[0x12], 0);
+    assert_eq!(idx::u32(&payload, 8), 1);
+    assert!(encode(0x01, 0, 0, 0).1.is_none());
 }
 
 #[test]

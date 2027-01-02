@@ -2738,9 +2738,9 @@ fn pwr_policy_rows(vb: &Vbios<'_>) -> Option<(usize, usize, usize, usize)> {
 }
 
 /// Resolves a Power Policy Table `tgpPolicyIdx` selector to a row index for the TGP
-/// limits reader (`pwr_policy_tgp_limits_at`) and the PMU policy serializer (`pwr_policy`),
-/// so both name the same TGP row. A single-row table accepts the unused selector `0xff` as
-/// row 0; any other out-of-range selector is rejected.
+/// limits reader (`pwr_policy_tgp_limits_at`). A single-row table accepts the unused selector
+/// `0xff` as row 0; any other out-of-range selector is rejected. The PMU policy serializer
+/// (`pwr_policy`) does not use this fallback: it uploads the selector byte as the VBIOS has it.
 fn pwr_policy_tgp_row_index(selector: u8, rows: usize) -> Option<u8> {
     let index = usize::from(selector);
     if index < rows {
@@ -3205,9 +3205,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     let first = t + hs;
     let tail = first + es * n;
     let rows = vb.rom.get(first..tail)?.chunks_exact(es);
-    // The same TGP row as `pwr_policy_tgp_limits_at`. An out-of-range selector stays raw.
-    let raw_tgp_selector = vb.b(t + 0x0a)?;
-    let tgp_selector = pwr_policy_tgp_row_index(raw_tgp_selector, n).unwrap_or(raw_tgp_selector);
+    let tgp_selector = vb.b(t + 0x0a)?;
     let extended = vb.b(t)? == 0x30
         && hs >= 0x27
         && es >= 54
