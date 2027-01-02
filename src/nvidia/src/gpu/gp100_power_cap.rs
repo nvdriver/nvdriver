@@ -230,8 +230,13 @@ impl Governor {
                 self.held = held;
             }
         }
+        let effective = self.apply(input.free);
+        let bound = self.ceiling != NONE && input.held == effective;
         let Some(reading) = input.reading_mw else {
-            // Short gaps at one settled rung preserve the window, hold and completed wait.
+            // Short gaps preserve the window and completed wait. Only a bound card keeps the hold.
+            if !bound {
+                self.below_s = 0;
+            }
             self.lost_s = self.lost_s.saturating_add(1);
             if u32::from(self.lost_s) >= LOST_S && !self.lost_warned {
                 self.restart();
@@ -248,7 +253,6 @@ impl Governor {
         if !settled {
             return Decision::None;
         }
-        let effective = self.apply(input.free);
         self.window[usize::from(self.next)] = reading;
         self.next = ((usize::from(self.next) + 1) % WINDOW) as u8;
         self.count = (self.count + 1).min(WINDOW as u8);
@@ -297,7 +301,6 @@ impl Governor {
                 mean_mw: mean,
             };
         }
-        let bound = self.ceiling != NONE && input.held == effective;
         if !bound || mean.saturating_add(UP_MARGIN_MW) > cap {
             self.below_s = 0;
             return Decision::None;

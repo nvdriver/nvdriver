@@ -240,6 +240,33 @@ fn movement_or_loss_during_a_gap_restarts_the_window_and_hold() {
 }
 
 #[test]
+fn a_short_gap_keeps_the_hold_only_while_bound() {
+    let quiet = input(100_000, TOP - 1);
+    let missing = Input {
+        reading_mw: None,
+        ..quiet
+    };
+    let mut governor = Governor::NEW;
+    run(&mut governor, WINDOW as u32, input(160_000, TOP));
+    let before_release = WINDOW as u32 - 2 + UP_HOLD_BACK_S;
+    assert!(run(&mut governor, before_release, quiet).is_empty());
+    assert_eq!(
+        governor.tick(Input {
+            free: TOP - 2,
+            ..missing
+        }),
+        Decision::None
+    );
+    // The full window survives, but the hold starts over when the limit rises.
+    assert!(run(&mut governor, UP_HOLD_BACK_S - 1, quiet).is_empty());
+    assert_eq!(governor.tick(missing), Decision::None);
+    assert_eq!(
+        governor.tick(quiet),
+        Decision::Released { mean_mw: 100_000 }
+    );
+}
+
+#[test]
 fn a_short_gap_keeps_the_window_of_four_good_readings() {
     let mut governor = Governor::NEW;
     // Four over-cap readings at TOP, then one gap: the window is not discarded.
