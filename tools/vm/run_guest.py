@@ -159,9 +159,11 @@ def run_guest(R, O, options, build_busy=False, standalone=False):
             validation_errors.append("EDU guest result is not a JSON object")
             continue
         results.append(result)
-    if code not in (None, 0) and not results:
+    if code not in (None, 0):
         detail = stderr.strip()[:1024]
-        message = f"EDU guest command exited with status {code} without a valid guest result"
+        message = f"EDU guest command exited with status {code}"
+        if not results:
+            message += " without a valid guest result"
         validation_errors.append(f"{message}: {detail}" if detail else message)
     validation_errors.extend(validate_guest_results(results, out, options.iommu))
     if results:  # Without any result the guest never came to its last load.

@@ -1458,7 +1458,7 @@ class QemuStillRunning(Exception):
 
 
 def group_members(pgid: int, proc_root: str = "/proc") -> List[int]:
-    """PIDs of live (not zombie) processes whose process group is `pgid`, read from /proc."""
+    """Live members of `pgid`, plus PIDs whose membership could not be checked."""
     found: List[int] = []
     try:
         names = os.listdir(proc_root)
@@ -1503,12 +1503,12 @@ def holds_fds(pid: int, fds: Sequence[int], proc_root: str = "/proc") -> bool:
 
 class HostStepStuck(QemuStillRunning):
     """A host step (unbind/bind write) survived its KILL: it is stuck in the kernel and, holding the
-    lock fds, keeps the PCI lock for as long as it lives. `children` names the surviving members of the
-    step's process group (the shell forks its commands), each with whether it holds the lock fds."""
+    lock fds, keeps the PCI lock for as long as it lives. `children` may also include PIDs whose
+    process-group membership could not be checked."""
     def __init__(self, pid: int, cmd: str, survivors: Optional[Sequence[int]] = None) -> None:
         pids = list(survivors) if survivors else [pid]
         children = [live_child("host_step", p, holds_fds(p, HOST_STEP_FDS)) for p in pids]
-        super().__init__(pid, f"host step stuck in the kernel, PIDs {pids} ({cmd[:80]})", children)
+        super().__init__(pid, f"host step stuck in the kernel, possible child PIDs {pids} ({cmd[:80]})", children)
 
 class Workspace:
     """The private per-run directory; kept (never removed) while QEMU may still be using it."""
@@ -3447,10 +3447,13 @@ def run_qemu_streaming(
 
         stop_tried = [False]
 
+        late_output_truncated = False
+
         def _read_late(fd: int, late: bytearray, wait_s: float, stop_at: Optional[float]) -> bool:
             """Stop path: read what QEMU printed into the bounded buffer `late`, NO log write and no fsync (a stalled
             log disk must not delay KILL). Bytes past the bound are read and dropped so QEMU never blocks on the
             pipe. Returns False on EOF."""
+            nonlocal late_output_truncated
             while True:
                 if stop_at is not None:
                     rem = stop_at - time.monotonic()
@@ -3463,7 +3466,9 @@ def run_qemu_streaming(
                 data = os.read(fd, 4096)
                 if not data:
                     return False
-                late += data[:max(0, STOP_LOG_BUFFER_MAX - len(late))]
+                room = max(0, STOP_LOG_BUFFER_MAX - len(late))
+                late_output_truncated |= len(data) > room
+                late += data[:room]
                 wait_s = 0.0
 
         pending_late = bytearray()
@@ -3611,6 +3616,11 @@ def run_qemu_streaming(
                     proc.stdout.close()
                 if not exited:  # KILL did not take: report it, never claim QEMU is gone
                     raise QemuStillRunning(proc.pid)
+                if late_output_truncated:
+                    try:
+                        print("warning: VFIO serial log truncated: shutdown output exceeded the buffer limit", file=sys.stderr)
+                    except (OSError, ValueError):
+                        pass  # diagnostic output must not replace the runner's outcome
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 
 
@@ -4209,7 +4219,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                         f"mkdir -p {qmp}",
                         f"mount -t ext4 -o ro,noload /dev/vd{chr(ord('a') + block_index)} {qmp}"]
         block_index += 1
-    mount_block = "\n".join(mount_lines)
+    mount_block = "\n".join(
+        line + ' || { mark "NV_RS_VFIO_ERROR requested_mount_failed"; poweroff -f; exit 1; }'
+        if line.startswith("mount ") else line
+        for line in mount_lines
+    )
 
     hole64_gb = hole64_gb_for(bdfs)
     if cpu_override is None:
@@ -4430,12 +4444,22 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             flag=flag, on_start=_guest_started, profile=profile)
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         run_rc = None
+        guest_setup_error = None
+        workload_started = False
         for line in serial_lines(out):
             s_ = line.strip()
+            # Strip the printk timestamp and the optional CONFIG_PRINTK_CALLER task or CPU ID.
+            marker = re.sub(r"^\[\s*\d+\.\d+\](?:\[\s*[TC]\d+\])?\s*", "", s_)
+            if marker == "NV_RS_VFIO_RUN_START":
+                workload_started = True
+            if not workload_started and marker == "NV_RS_VFIO_ERROR requested_mount_failed":
+                guest_setup_error = "requested_mount_failed"
             if "NV_RS_VFIO_RUN_END rc=" in s_:
                 tail = s_.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()  # empty when the stream was cut at "rc="
                 try:
-                    run_rc = int(tail[0]) if tail else None
+                    # A second marker must not erase a recorded workload failure.
+                    if tail and run_rc in (None, 0):
+                        run_rc = int(tail[0])
                 except ValueError:
                     pass
         rejected_suites: List[int] = []
@@ -4461,7 +4485,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         except RuntimeError as exc:
             host_oops = True
             host_oops_error = str(exc)
-        passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and not insmod_failed and rmmod_ok and clean_unload and (
+        passed = booted and guest_setup_error is None and (not timed_out) and (rc == 0) and (run_rc == 0) and not insmod_failed and rmmod_ok and clean_unload and (
             suites_passed(summaries)
         ) and inputs_ok and not host_oops
         result: Dict[str, Any] = {
@@ -4471,6 +4495,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "timed_out": timed_out,
             "qemu_rc": rc,
             "guest_run_rc": run_rc,
+            "guest_setup_error": guest_setup_error,
             "insmod_failed": insmod_failed,
             "rmmod_ok": rmmod_ok,
             "clean_unload": clean_unload,

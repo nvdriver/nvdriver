@@ -93,16 +93,17 @@ def main(argv=None):
                     "a CUDA call failed")
     stdout_msgs = [message for message in messages if message.get("kind") == "stdout"]
     require_capture(
-        all(isinstance(message.get("text", ""), str) for message in stdout_msgs),
-        "stdout message has non-string text field",
+        all(isinstance(message.get("text"), str) for message in stdout_msgs),
+        "stdout message has missing or non-string text field",
     )
-    stdout = "".join(message.get("text", "") for message in stdout_msgs)
+    stdout = "".join(message["text"] for message in stdout_msgs)
     try:
         workload = json.loads(stdout)
     except json.JSONDecodeError as error:
         raise SystemExit(f"Rejected capture: invalid workload stdout JSON: {error}") from error
     require_capture(isinstance(workload, dict)
-                    and workload.get("passed") is True and workload.get("verified_words") == 64,
+                    and workload.get("passed") is True
+                    and type(workload.get("verified_words")) is int and workload["verified_words"] == 64,
                     "CUDA workload did not verify all 64 words")
     require_capture(workload.get("context_destroyed") is True, "CUDA context was not destroyed")
     calls = [message for message in messages if "request" in message]

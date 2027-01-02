@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only original580 timeout-provider provenance; no GPU execution."""
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import os
@@ -15,7 +16,12 @@ SOURCE = ANALYSIS_ROOT / 'reference/open-gpu-kernel-modules-580.178.04'
 def evidence(name):
     path = REA / (name + '.rea.json')
     raw = json.loads(path.read_text(encoding='utf-8'))
-    data = raw.get('structuredContent') or json.loads(next(block['text'] for block in raw['content'] if block['type'] == 'text'))
+    data = raw.get('structuredContent')
+    if not data:
+        text = next((block['text'] for block in raw.get('content', []) if block['type'] == 'text'), None)
+        if text is None:
+            raise SystemExit(f"missing evidence payload in {path}")
+        data = json.loads(text)
     if data['subject']['digest']['sha256'] != '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b':
         raise SystemExit(f"unexpected digest in {path}")
     procedure = data['normalized_result']['procedure']['name']
@@ -49,10 +55,16 @@ def main():
     if not header_path.is_file():
         raise SystemExit(f"missing reference header: {header_path} (set NV_RS_ANALYSIS_ROOT)")
     header = header_path.read_text(encoding='utf-8')
-    properties = header[header.index('// 124 PDB properties'):].split('NvBool ')
+    _, marker, property_text = header.partition('// 124 PDB properties')
+    if not marker:
+        raise SystemExit(f"missing PDB property section in {header_path}")
+    # Do not let declarations in a following section or struct fill missing slots.
+    property_text = property_text.split('// 124 PDB properties', 1)[0].split('};', 1)[0]
+    properties = property_text.split('NvBool ')
     expected = {0x915: 'IS_CONNECTED', 0x917: 'IN_FULLCHIP_RESET', 0x918: 'IN_SECONDARY_BUS_RESET', 0x919: 'IN_GC6_RESET', 0x926: 'SECONDARY_BUS_RESET_PENDING'}
     for offset, name in expected.items():
-        if not properties[offset - 0x908 + 1].startswith('PDB_PROP_GPU_' + name + ';'):
+        index = offset - 0x908 + 1
+        if index >= len(properties) or not properties[index].startswith('PDB_PROP_GPU_' + name + ';'):
             raise SystemExit(f"unexpected property at {hex(offset)}: expected PDB_PROP_GPU_{name}")
         checks.append({'property_offset': hex(offset), 'name': name})
     records = []
@@ -76,4 +88,5 @@ def main():
 
 
 if __name__ == '__main__':
+    argparse.ArgumentParser(description=__doc__).parse_args()
     main()

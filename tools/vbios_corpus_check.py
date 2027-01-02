@@ -206,14 +206,18 @@ def inventory(args):
 
     Each record keeps the bytes that were hashed under "_bytes"; everything later uses them."""
     paths = []                                  # (path, named): named files may be links, found ones not
+    skipped = Counter()
     for a in args:
         if os.path.isdir(a):
             for top, dirs, files in os.walk(a):
                 dirs.sort()
+                for d in dirs:
+                    if os.path.islink(os.path.join(top, d)):
+                        skipped["symbolic link in a directory (not followed)"] += 1
                 paths += [(os.path.join(top, f), False) for f in sorted(files)]
         else:
             paths.append((a, True))
-    images, skipped = {}, Counter()
+    images = {}
     for p, named in paths:
         if not named and os.path.islink(p):
             skipped["symbolic link in a directory (not followed)"] += 1
@@ -409,16 +413,26 @@ def cmp_dcb(p, envy):
     ev, outs = envy["entries"], d["outputs"]
     if len(ev) != d["count"]:
         iss.append(f"entry count envytools {len(ev)}, parser {d['count']}")
+    if len(outs) != d["count"]:
+        iss.append(f"entry count parser declared {d['count']}, reported {len(outs)}")
     for i, (e, o) in enumerate(zip(ev, outs, strict=False)):
-        for k in ("type", "i2c", "heads", "conn", "ctype", "bus", "loc", "links"):
+        fields = ["type", "i2c", "heads", "conn", "ctype", "bus", "loc"]
+        if e["type"] not in NO_LINKS:
+            fields.append("links")
+        if e["type"] != 8:  # envytools prints OR 0 for WFD
+            fields.append("or")
+        h = envy["hpd"].get(e["conn"])
+        required = fields if h is None else [*fields, "chp"]
+        missing = [k for k in required if k not in o]
+        if missing:
+            iss.append(f"out{i} missing parser fields: {', '.join(missing)}")
+            continue
+        for k in fields:
             # A 0xff CONN record is the documented skip sentinel; the parser correctly
             # represents that connector as absent (-1) rather than as a physical connector.
             skip_connector = k == "ctype" and e[k] == 0xff and o[k] == -1
-            if e[k] != o[k] and not skip_connector and not (k == "links" and e["type"] in NO_LINKS):
+            if e[k] != o[k] and not skip_connector:
                 iss.append(f"out{i} {k}: envytools {e[k]}, parser {o[k]}")
-        if e["type"] != 8 and e["or"] != o["or"]:      # envytools prints OR 0 for WFD
-            iss.append(f"out{i} or: envytools {e['or']}, parser {o['or']}")
-        h = envy["hpd"].get(e["conn"])
         if h is not None and h != o["chp"]:
             iss.append(f"out{i} hotplug: envytools {h:#x}, parser {o['chp']:#x}")
     return ("semantic-discrepancy" if iss else "agree"), iss
@@ -790,11 +804,13 @@ def main(argv=None):
     ap.add_argument("--json", help="write the full report here")
     ap.add_argument("--no-paths", action="store_true", help="leave file paths out of the report")
     a = ap.parse_args(argv)
-    checks = [c for c in a.checks.split(",") if c]
+    checks = list(dict.fromkeys(c for c in a.checks.split(",") if c))
     if set(checks) - set(CHECKS):
         ap.error(f"unknown check: {','.join(sorted(set(checks) - set(CHECKS)))}")
     if a.no_parser:
         checks = [c for c in checks if c not in PARSER_CHECKS]
+    if not checks:
+        ap.error("select at least one enabled check")
     if any(c in PARSER_CHECKS for c in checks) and not a.parser_jsonl and sys.version_info < (3, 11):
         ap.error("running the parsers needs Python 3.11 or later (cargo runs in a process group of its "
                  "own); use --no-parser or --parser-jsonl with an older python3")

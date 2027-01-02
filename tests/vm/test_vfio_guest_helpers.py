@@ -3414,6 +3414,27 @@ class MainEndToEndTests(unittest.TestCase):
             self.assertEqual((report["state"], report["passed"]), ("failed", False), tail)
             self.assertNotEqual(rc, 0)
 
+    def test_a_failed_requested_mount_is_a_setup_error_only_before_the_workload(self) -> None:
+        end = "print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')"
+        # printk may put a timestamp and a CONFIG_PRINTK_CALLER task ID before each marker.
+        for prefix in ("", "[    1.000000] ", "[    1.000000][    T1] "):
+            mount = f"print('{prefix}NV_RS_VFIO_ERROR requested_mount_failed'); "
+            start = f"print('{prefix}NV_RS_VFIO_RUN_START'); "
+            for body, error in ((mount + start, "requested_mount_failed"), (start + mount, None)):
+                _, report, _, _, _ = self._run(stub=self.STUB_HEAD + body + end)
+                self.assertEqual((report["guest_setup_error"], report["insmod_failed"]), (error, False), body)
+                if error:
+                    self.assertEqual((report["state"], report["passed"]), ("failed", False), body)
+
+    def test_first_nonzero_workload_marker_is_kept_over_a_later_marker(self) -> None:
+        for first, second, expected in (("3", "0", 3), ("0", "3", 3), ("3", "5", 3), ("0", "0", 0)):
+            stub = self.STUB_HEAD + (f"print('NV_RS_VFIO_RUN_END rc={first}'); "
+                                     f"print('NV_RS_VFIO_RUN_END rc={second}'); print('NV_RS_VFIO_RMMOD_OK')")
+            rc, report, _, _, _ = self._run(stub=stub)
+            self.assertEqual(report["guest_run_rc"], expected, (first, second))
+            if expected != 0:
+                self.assertEqual((report["state"], report["passed"]), ("failed", False), (first, second))
+
     def test_clean_unload_and_the_log_digest_are_part_of_the_verdict_and_the_report(self) -> None:
         rc, report, _, _, _ = self._run(stub=self.STUB_HEAD + "print('NV_RS_VFIO_RUN_END rc=0'); print('unload: falcon reset failed'); "
                                         "print('NV_RS_VFIO_RMMOD_OK')")
@@ -3772,9 +3793,10 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual((rc, report["passed"]), (0, True))
         # each disk at its own mountpoint, in attach order: whole lines, and each source on its own drive
         load = "insmod /kmods/virtio_blk.ko 2>/dev/null || true"
+        stop = ' || { mark "NV_RS_VFIO_ERROR requested_mount_failed"; poweroff -f; exit 1; }'  # no workload without the mount
         self.assertEqual(self.calls["initramfs"]["args"][3].split("\n"),
-                         [load, "mkdir -p /mnt/a", "mount -t ext4 -o ro,noload /dev/vda /mnt/a",
-                          load, "mkdir -p /mnt/extra1", "mount -t ext4 -o ro,noload /dev/vdb /mnt/extra1"])
+                         [load, "mkdir -p /mnt/a", "mount -t ext4 -o ro,noload /dev/vda /mnt/a" + stop,
+                          load, "mkdir -p /mnt/extra1", "mount -t ext4 -o ro,noload /dev/vdb /mnt/extra1" + stop])
         self.assertEqual(self.calls["qemu_build"][1]["extra_args"],
                          ["-drive", f"file={disk},format=raw,if=virtio,readonly=on,cache=writeback",
                           "-drive", f"file={other},format=raw,if=virtio,readonly=on,cache=writeback"])

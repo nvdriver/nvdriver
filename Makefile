@@ -180,6 +180,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_image_size.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_static_routing.py
 	cd $(ROOT) && python3 tests/vm/test_run_guest_report.py
+	cd $(ROOT) && python3 tests/vm/test_run_guest_status.py
 	cd $(ROOT) && python3 tests/vm/test_validate_guest_steps.py
 	cd $(ROOT) && python3 tests/vm/test_vfio_guest_helpers.py
 	cd $(ROOT) && python3 tests/vm/test_vfio_parity_diff.py

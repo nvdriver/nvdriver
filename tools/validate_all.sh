@@ -1,6 +1,8 @@
 #!/bin/bash
-# The handoff's full validation list. Prints one PASS/FAIL/SKIP line per step, in the order listed below; logs go
-# to target/validate-logs/. A strict ledger failure stops before compilation.
+# The handoff's full validation list. When the scheduler completes, it prints one PASS/FAIL/SKIP line per step
+# in the order listed below. On interruption the overview can be partial: a missing line is not a SKIP or PASS
+# and does not establish whether the step started. Logs go to target/validate-logs/.
+# A strict ledger failure stops before compilation.
 # Exit status is nonzero if any step failed.
 # Steps run side by side, limited by CPU count and free memory; --jobs 1 (or NV_RS_VALIDATE_JOBS=1) runs them one by one.
 # NV_RS_VALIDATE_GIB=N replaces the measured free memory, for a container whose limit is below the host's.
@@ -44,7 +46,10 @@ LOGS=target/validate-logs; mkdir -p "$LOGS"; rc=0
 run_step() {
     local name=$1
     shift
-    if "$@" >"$LOGS/$name.log" 2>&1; then
+    if {
+        # Record freshness only after the current log has been opened.
+        { [ "$name" != test ] || : >"$RUN_DIR/test-log-opened"; } && "$@"
+    } >"$LOGS/$name.log" 2>&1; then
         echo "PASS $name"
     else
         local status=$?
@@ -120,7 +125,8 @@ skip_step() {
 #   cpus=N       CPUs it keeps busy on average (default 1); 0 for one that mostly waits
 #   gib=N        its peak memory in GiB (default 0)
 #   secs=N       roughly how long it takes; only decides which step starts first
-# Each run leaves the start and end of its steps, in seconds, in $LOGS/times.txt: `sort -n` shows what to improve next.
+# `$LOGS/times.txt` records start and end offsets in seconds for each step the scheduler observed ending.
+# Subtract the first column from the second to get duration; `sort -n` alone orders by start time.
 # A step may only refer to steps listed before it, so there are no cycles.
 unset needs gate lock cpus gib secs # not from the caller's environment
 NAME=() KIND=() CMD=() DEPS=() GATE=() LOCK=() CPUS=() GIB=() SECS=()
@@ -287,6 +293,8 @@ supervise() {
     exec 6>&-
     [ -z "$stop" ] || { rm -rf "$RUN_DIR"; exit "$stop"; }
     read -r rc test_status <"$RUN_DIR/result" || { echo "error: the steps did not finish" >&2; rc=2; }
+    test_log=/dev/null
+    [ ! -f "$RUN_DIR/test-log-opened" ] || test_log="$LOGS/test.log"
     rm -rf "$RUN_DIR"
     [ "$rc" != 2 ] || exit 2
 }
@@ -426,15 +434,20 @@ elif [ ! -x target/compat32-rust-driver ] && ! run_step compat32_build python3 t
 else
     run_step live sudo -n python3 tools/run_live_control.py
 fi
-echo "cargo test exit status: $test_status (see $LOGS/test.log)"
+echo "cargo test exit status: $test_status"
+if [ "$test_log" != /dev/null ]; then
+    echo "cargo test log: $test_log"
+fi
 awk -v status="$test_status" '
-    /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed;/ {p+=$4; f+=$6; n++}
+    /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out(; finished in [0-9]+\.[0-9]+s)?$/ {
+        p+=$4; f+=$6; n++
+    }
     END {
         if (n) print "observed tests passed",p+0,"failed",f+0,"(completed suites only)"
         else print "test counts unavailable (no completed suite summaries)"
         if (status != 0) print "test results partial; cargo test failed"
     }
-' "$LOGS/test.log"
+' "$test_log"
 MODINFO=$(command -v modinfo 2>/dev/null || ([ -x /sbin/modinfo ] && echo /sbin/modinfo) || ([ -x /usr/sbin/modinfo ] && echo /usr/sbin/modinfo) || true)
 if [ -n "$MODINFO" ]; then
     "$MODINFO" -F vermagic kernel-open/nvidia_rs.ko

@@ -540,9 +540,11 @@ if inventory:
             "reason", "unknown")
 # Registers that do not depend on driver state must read the same through
 # nvidia_rs as they did under the original driver.
+# The historical filename uses only the bus; the capture records the full BDF.
 baseline_path = ROOT / "reports" / f"hardware-inventory-original-{bdf.split(':')[1]}.json"
-if baseline_path.exists() and inventory:
-    baseline = json.loads(baseline_path.read_text())["inventory"]
+baseline_capture = json.loads(baseline_path.read_text()) if inventory and baseline_path.exists() else {}
+if baseline_capture.get("pci") == bdf:
+    baseline = baseline_capture["inventory"]
     # 0x88004 mirrors the PCI command word and depends on the bound driver, so it is not compared.
     static = ["000000", "000a00", "002004", "100ce0", "088000", "088008"]
     static += [f"{0x22700 + 4 * index:06x}" for index in range(64)]
@@ -1431,7 +1433,8 @@ except OSError as error:  # an earlier report stays
 print(json.dumps({key: report[key] for key in (
     "passed", "error", "first_open", "driver_after_load", "driver_final",
     "module_loaded_final") if key in report}, indent=2))
-print(f"{len(inventory)} inventory words; static mismatches "
-      f"{len(report.get('static_register_mismatches', {}))}; notes {report['bringup_notes']}; "
+static_summary = (f"static mismatches {len(report['static_register_mismatches'])}"
+                  if "static_register_mismatches" in report else "static comparison skipped")
+print(f"{len(inventory)} inventory words; {static_summary}; notes {report['bringup_notes']}; "
       f"report {out}")
 raise SystemExit(0 if report["passed"] else 1)
