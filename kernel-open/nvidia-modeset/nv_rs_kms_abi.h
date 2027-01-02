@@ -378,12 +378,22 @@ struct nv_rs_kms_ops {
 	/* Gives vidmem a BAR1 address (`bar1_phys`, maybe an arena `bar1_cookie`) before a
 	 * CPU mapping; 0 when it has one. Appended last so earlier member offsets stay put. */
 	int (*map_bar1)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
+	/* Bounded wait for in-flight DP sink observations before a DRM atomic commit
+	 * swaps state or disables active heads when a first-time dp14_dsc_on_uhbr
+	 * manual-DP latch may be needed. Returns 0 when ready, -EBUSY on timeout or
+	 * nonblock with pending observations. Caller must not hold commit_lock,
+	 * conn_probe_lock, or AUX locks. */
+	int (*wait_dp_obs_ready)(struct nv_rs_kms_device *dev, u32 dpy_id,
+				 u32 connector_type, u32 sor_index,
+				 const struct nv_rs_kms_mode_timings *mode,
+				 u32 fb_format, bool nonblock, u64 *latch_epoch);
+	int (*latch_dp_manual)(struct nv_rs_kms_device *dev, u64 epoch);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      10U
+#define NV_RS_KMS_ABI_VERSION      12U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

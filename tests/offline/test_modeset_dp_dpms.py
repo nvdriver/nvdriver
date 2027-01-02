@@ -232,6 +232,8 @@ struct nv_rs_kms_mode_timings {
     u32 flags;
 };
 
+static bool dp14_dsc_on_uhbr;
+
 struct nv_rs_kms_gpu_caps {
     u32 core_channel_class;
     u32 rm_abi_flags;
@@ -274,10 +276,16 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_dp_sink dp_sink[32];
     struct nv_rs_kms_dp_caps_log dp_caps_log[32];
     u32 dp_sink_gen[32];
+    u32 dp_sink_pub_gen[32];
+    u64 dp_sink_pub_epoch;
+    u32 conn_probe_active;
+    u32 dp_unclassified_mask;
+    bool dp_topology_known;
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
     atomic_t dp_unplug_seq[32];
     struct mutex conn_probe_lock;
+    struct mutex dp_manual_latch_lock;
     struct mutex commit_lock;
     struct mutex dp_aux_lock[32];
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
@@ -2493,6 +2501,10 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_dpy_owned_by_other_head("),
             extract_function(source, "static void kms_dp_record_rollback_cleanup("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
+            extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc_locked("),
+            extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc("),
+            extract_function(source, "static bool kms_dp_sink_obs_pending_locked("),
+            extract_function(source, "static bool kms_latch_dp_manual_mode_uhbr_gated("),
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
             extract_function(source, "static bool kms_dp_notify_lt_send("),
             extract_function(source, "static u32 kms_dp_ornament_cmd("),

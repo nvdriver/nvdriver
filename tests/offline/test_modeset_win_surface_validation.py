@@ -306,6 +306,11 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) { (vo
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {
     (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
 }
+static bool kms_dp_commit_pending_obs_busy(struct nv_rs_kms_device *d,
+                                           const struct nv_rs_kms_head_commit *c,
+                                           u64 hz, bool b10) {
+    (void)d; (void)c; (void)hz; (void)b10; return false;
+}
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 sor, u32 h, u32 p,
                                   const struct nv_rs_kms_mode_timings *m, u64 hz, bool bpc10,
                                   bool prev_dsc, struct nv_rs_dp_dsc_plan *out_plan) {

@@ -3775,6 +3775,42 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `kms_hotplug_work_fn`).
 - **Status:** open.
 
+### SD-4995: opt-in `dp14_dsc_on_uhbr` allows DP 1.4a manual DSC on UHBR-capable GPUs when no UHBR sink is present
+- **Stock:** 620.85.02 NVKMS (`dp_evoadapter.cpp` / `nvkms-dplib.c`) drives both DP 1.4a DSC and DP 2.1 128b/132b
+  UHBR streams natively through DPLib without a module-parameter opt-in or device-wide automatic-vs-manual DP tradeoff.
+- **nvdriver:** without manual 128b/132b MTP programming, `SET_MANUAL_DISPLAYPORT` (`0x00731365`) irreversibly
+  disables RM-managed automatic DP watermarks and UHBR programming device-wide until GPU reset. By default
+  (`dp14_dsc_on_uhbr=0`), UHBR-capable GPUs refuse the manual-DP DSC latch to preserve RM-managed UHBR. Setting
+  read-only `dp14_dsc_on_uhbr=1` allows the latch on a UHBR-capable GPU when no live DP/eDP sink advertises UHBR (or
+  has unknown/unread capabilities) and no connector probe, queued DP hotplug IRQ, or unpublished DP observation is
+  pending. In the DRM atomic commit path, `nv_rs_drm_atomic_commit()` performs a fallible pre-swap wait
+  (`kms_wait_dp_obs_ready()`, outside `commit_lock`, `conn_probe_lock`, and AUX locks, and never holding
+  `nv_rs_kms_lock` across the wait) before `drm_atomic_helper_commit()` swaps state or disables active heads when an
+  enabling DP modeset may need the first manual-DP latch. It resolves the commit's output depth (including 10-to-8 bpc
+  fallback) and checks an observation publication epoch so validation and readiness never disagree when an observation
+  publishes concurrently. After all heads pass, DRM checks the epoch under the latch lock and completes a required
+  first latch before swap. A racing observation can thus reject the commit before detach. The latch persists even
+  if DRM subsequently fails to prepare the commit. For direct `kms_hw_commit_head()` callers,
+  `kms_dp_commit_pending_obs_busy()` (using the lowest reported link rate among eligible SORs) returns `-EBUSY` before
+  `kms_hw_quiesce_heads_for_enable()`, the latch rechecks under `dp_manual_latch_lock`, and a mode that fits nominal
+  uncompressed SST falls back to RM-managed SST when the latch refuses. Once latched, manual DP mode persists per GPU
+  across KMS device close/reopen for as long as the GSP-RM session that accepted it runs
+  (`nv_rs_modeset_gsp_session_gen()`): a GSP restart (reset, suspend, removal) ends it, a resume without one does not.
+  A DP 2.1 UHBR monitor hot-plugged in that time cannot use RM-managed UHBR.
+- **Why:** enables high-refresh DP 1.4a DSC displays (such as 3440x1440@240Hz) on Blackwell/Ada UHBR-capable GPUs
+  when only DP 1.4a monitors are attached, without breaking UHBR on mixed setups by default.
+- **Stock's likely reason:** stock implements full manual DP 2.1 128b/132b stream programming in DPLib.
+- **Suspect it when:** a UHBR monitor connected after a DP 1.4a DSC modeset with `dp14_dsc_on_uhbr=1` cannot train
+  at UHBR rates until GPU reset, or a modeset waits briefly / returns `-EBUSY` while a DP hotplug/probe refresh is
+  in flight.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`dp14_dsc_on_uhbr`, `dp_manual_latch_lock`,
+  `kms_dp_uhbr_blocks_manual_dsc_locked`, `kms_dp_sink_obs_pending_locked`, `kms_latch_dp_manual_mode_uhbr_gated`,
+  `kms_dp_mode_needs_manual_latch_precheck`, `kms_dp_commit_pending_obs_busy`, `kms_wait_dp_obs_ready`,
+  `kms_train_dp_link_locked`, `kms_hw_commit_head`, comment `stock divergence SD-4995`),
+  `kernel-open/nvidia-modeset/nv_rs_kms_abi.h`, `kernel-open/nvidia-modeset/dp_sink_caps.h`,
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_atomic_wait_dp_obs_ready`, `nv_rs_drm_atomic_commit`).
+- **Status:** open.
+
 ## Display
 
 ### SD-51: no SW_SET_MCLK_SWITCH around the UPDATE when a window gains or loses its surface

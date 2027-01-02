@@ -359,6 +359,9 @@ static void drm_atomic_helper_shutdown(struct drm_device *d) {
 static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
     (void)d; (void)s; (void)nb; return 0;
 }
+static int nv_rs_atomic_wait_dp_obs_ready(struct nv_rs_drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
+    (void)d; (void)s; (void)nb; return 0;
+}
 static struct drm_atomic_state commit_state;
 static bool unsynced; /* DRM would count the last commit's flip as done at once */
 static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {

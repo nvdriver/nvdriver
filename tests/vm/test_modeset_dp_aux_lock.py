@@ -53,6 +53,7 @@ static struct workqueue_struct queues[] = { { true }, { false } };
 #define system_freezable_wq (&queues[0])
 #define nv_rs_kms_wq (&queues[1])
 static struct workqueue_struct *queued_on;
+static struct mutex nv_rs_dp_sink_lock;
 static bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
     bool queued = !w->pending;
     assert(wq);
@@ -65,12 +66,12 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
 struct nv_rs_kms_mode_timings;
 struct nv_rs_dp_dsc_plan;
 struct nv_rs_kms_device {
-    u32 gpu_id, h_client, dp_dpy_mask, hdmi_dpy_mask;
-    bool rm_disp_ready, has_physical_connectors;
+    u32 gpu_id, h_client, dp_dpy_mask, dp_unclassified_mask, hdmi_dpy_mask, conn_probe_active;
+    bool rm_disp_ready, has_physical_connectors, dp_topology_known;
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
     atomic_t dp_unplug_seq[32];
-    struct mutex conn_probe_lock, dp_aux_lock[32];
+    struct mutex conn_probe_lock, dp_manual_latch_lock, dp_aux_lock[32];
 };
 struct nv0073_specific_get_edid_v2_params { u32 display_id, buffer_size; u8 edid_buffer[2048]; };
 static const u8 nv_rs_virtual_edid[128];

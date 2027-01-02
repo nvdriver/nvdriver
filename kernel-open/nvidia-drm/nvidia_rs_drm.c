@@ -5819,6 +5819,10 @@ static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *nv_dev,
 	return ret < 0 ? (int)ret : 0;
 }
 
+static int nv_rs_atomic_wait_dp_obs_ready(struct nv_rs_drm_device *nv_dev,
+					  nv_rs_drm_atomic_state_t *state,
+					  bool nonblock);
+
 static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 				   nv_rs_drm_atomic_state_t *state,
 				   bool nonblock)
@@ -5826,6 +5830,9 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	int ret = nv_rs_wait_boot_commit(nv_dev, state, nonblock);
 
+	if (ret)
+		return ret;
+	ret = nv_rs_atomic_wait_dp_obs_ready(nv_dev, state, nonblock);
 	if (ret)
 		return ret;
 
@@ -6848,6 +6855,22 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 					break;
 				usleep_range(1000, 2000);
 			}
+			/* If a fresh DP hotplug/probe started after the pre-swap wait,
+			 * wait for it to publish and retry once so the modeset does not
+			 * drop after the 3-try fast path. */
+			if (commit_rc == -EBUSY && crtc_state &&
+			    drm_atomic_crtc_needs_modeset(crtc_state) &&
+			    nv_kms.wait_dp_obs_ready &&
+			    (commit.connector_type == NV_RS_KMS_CONN_DP ||
+			     commit.connector_type == NV_RS_KMS_CONN_EDP) &&
+			    nv_kms.wait_dp_obs_ready(kms, commit.dpy_id,
+						     commit.connector_type,
+						     commit.sor_index,
+						     &commit.mode,
+						     commit.fb_format,
+						     false, NULL) == 0) {
+				commit_rc = nv_kms.commit_head(kms, &commit);
+			}
 			/* Flip-done delivery is traced by drm:drm_vblank_event_delivered. */
 			nv_rs_trace_kms_flip(commit_rc ? NV_RS_FLIP_FAIL : NV_RS_FLIP_COMMIT, commit.head,
 					     commit.primary_mem ? commit.primary_mem->handle_id : 0,
@@ -7280,6 +7303,93 @@ static int nv_rs_drm_connector_type(u32 kms_type)
 	default:
 		return DRM_MODE_CONNECTOR_DisplayPort;
 	}
+}
+
+/* Fallible pre-swap wait: before drm_atomic_helper_commit() swaps state or
+ * disables active heads, give any in-flight DP sink observation a bounded
+ * chance to publish for a first-time dp14_dsc_on_uhbr manual-DP latch.
+ * Returns -EBUSY on timeout (or nonblock with a pending observation) so active
+ * displays remain untouched. Runs outside commit_lock, conn_probe_lock, and AUX locks. */
+static int nv_rs_atomic_wait_dp_obs_ready(struct nv_rs_drm_device *nv_dev,
+					  nv_rs_drm_atomic_state_t *state,
+					  bool nonblock)
+{
+	struct nv_rs_kms_device *kms;
+	int idx, ret = 0;
+	u64 latch_epoch = U64_MAX;
+	u32 i;
+
+	if (!nv_dev || !nv_kms.wait_dp_obs_ready)
+		return 0;
+	kms = nv_rs_kms_enter(nv_dev, &idx);
+	if (!kms) {
+		nv_rs_kms_exit(idx);
+		return 0;
+	}
+	for (i = 0U; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+		struct drm_crtc *crtc = &nv_dev->crtcs[i].base;
+		struct drm_crtc_state *crtc_state =
+			drm_atomic_get_new_crtc_state(state, crtc);
+		struct nv_rs_drm_crtc_state *nv_cs;
+		struct nv_rs_kms_connector_info conn_info;
+		struct nv_rs_kms_mode_timings tm;
+		bool have_route = false;
+		u32 fb_format = 0U;
+
+		if (!crtc_state || !crtc_state->active ||
+		    !drm_atomic_crtc_needs_modeset(crtc_state))
+			continue;
+
+		memset(&conn_info, 0, sizeof(conn_info));
+		nv_cs = to_nv_crtc_state(crtc_state);
+		if (nv_cs && nv_cs->has_route_snapshot &&
+		    nv_cs->route_conn_idx < nv_dev->num_connectors) {
+			conn_info = nv_cs->route_info;
+			have_route = true;
+		} else {
+			u32 ci;
+
+			for (ci = 0U; ci < nv_dev->num_connectors; ci++) {
+				struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
+				struct drm_connector_state *conn_state =
+					drm_atomic_get_new_connector_state(state, &nv_conn->base);
+
+				if (!conn_state)
+					conn_state = nv_conn->base.state;
+				if (conn_state && conn_state->crtc == crtc) {
+					nv_rs_conn_get_route_info(nv_conn, true, &conn_info);
+					have_route = true;
+					break;
+				}
+			}
+		}
+		if (!have_route ||
+		    (conn_info.type != NV_RS_KMS_CONN_DP &&
+		     conn_info.type != NV_RS_KMS_CONN_EDP))
+			continue;
+
+		if (crtc->primary) {
+			struct drm_plane_state *ps =
+				drm_atomic_get_new_plane_state(state, crtc->primary);
+
+			if (!ps)
+				ps = crtc->primary->state;
+			if (ps && ps->fb && ps->fb->format)
+				fb_format = ps->fb->format->format;
+		}
+		nv_rs_drm_mode_to_kms_timings(&crtc_state->adjusted_mode, &tm);
+		ret = nv_kms.wait_dp_obs_ready(kms, conn_info.dpy_id, conn_info.type,
+					       conn_info.sor_index, &tm, fb_format,
+					       nonblock, &latch_epoch);
+		if (ret)
+			break;
+	}
+	/* Finish the irreversible transition only after all heads pass.
+	 * A new observation invalidates the epoch before DRM can detach. */
+	if (!ret && latch_epoch != U64_MAX)
+		ret = nv_kms.latch_dp_manual(kms, latch_epoch);
+	nv_rs_kms_exit(idx);
+	return ret;
 }
 
 /* Wait on flip_done rather than vblanks so async tearing flips retire old

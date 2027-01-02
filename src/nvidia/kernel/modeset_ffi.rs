@@ -1362,6 +1362,28 @@ pub unsafe extern "C" fn nv_rs_modeset_query_bound_gpu_caps(
     }
 }
 
+/// The generation of `gpu_id`'s live GSP-RM session, or `0` without one. Every GSP-RM boot has a new one, so RM
+/// software state set through a control (the manual DisplayPort mode) is valid only while this value stays the same.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_modeset_gsp_session_gen(gpu_id: u32) -> u64 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        // SAFETY: the modeset module calls this from process context with no RM lock held, and the guard is released
+        // on return.
+        let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+        match crate::ga10x::get(gpu_id) {
+            Some(g) => u64::from(g.mem.generation),
+            None => crate::gsp_bringup::session_gen_for(gpu_id),
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_op(
     sp: *mut core::ffi::c_void,
@@ -4663,6 +4685,17 @@ mod tests {
             crate::ga10x::with_test_control_gpu(0x7e01, gsp, || register(0x7e01, &mut armed));
         });
         assert!(!armed);
+    }
+
+    #[test]
+    fn gsp_session_gen_ffi_reports_the_boot_generation_or_zero() {
+        assert_eq!(nv_rs_modeset_gsp_session_gen(0x7e04), 0);
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x7e05, gsp, || {
+                crate::ga10x::get(0x7e05).unwrap().mem.generation = 9;
+                assert_eq!(nv_rs_modeset_gsp_session_gen(0x7e05), 9);
+            });
+        });
     }
 
     #[test]

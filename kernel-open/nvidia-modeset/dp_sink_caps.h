@@ -72,6 +72,8 @@ struct nv_rs_kms_dp_sink {
 	uint8_t cap_block[16];
 	uint16_t wake_timeout_ms;
 	uint32_t unplug_seq;
+	/* Set on a fake slot whose sink is connected but whose capability read failed. */
+	uint8_t unread;
 };
 
 /* Last logged DPCD capability snapshot per display (protected by nv_rs_dp_sink_lock). */
