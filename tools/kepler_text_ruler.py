@@ -11,6 +11,7 @@ last column of every line is '#'.
 """
 import fcntl
 import os
+import stat
 import struct
 import sys
 import termios
@@ -53,8 +54,12 @@ def main() -> int:
     fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY)
     rows, cols = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))[:2]
     os.write(fd, b"\033[2J\033[H" + ruler(cols, rows).encode())
-    # Stderr, not stdout: a line printed after a full-screen ruler would scroll it.
-    print(f"drew a {cols}x{rows} ruler on {sys.argv[1]}", file=sys.stderr)
+    # Print the status line only when stderr is not the target console itself,
+    # otherwise writing after a full-screen ruler scrolls away the top row.
+    target = os.fstat(fd)
+    err = os.fstat(2)
+    if not (stat.S_ISCHR(err.st_mode) and stat.S_ISCHR(target.st_mode) and err.st_rdev == target.st_rdev):
+        print(f"drew a {cols}x{rows} ruler on {sys.argv[1]}", file=sys.stderr)
     return 0
 
 

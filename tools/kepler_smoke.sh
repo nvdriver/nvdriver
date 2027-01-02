@@ -57,12 +57,7 @@ card_ok() { [ "$(sudo -n head -c2 "/sys/bus/pci/devices/$BDF/config" | od -An -t
 die() {
     echo "FAIL $1"
     # Stop what this run started in the background (samplers, compute loops) and wait for exit.
-    local bg
-    bg=$(jobs -p)
-    if [ -n "$bg" ]; then
-        kill $bg 2>/dev/null
-        wait $bg 2>/dev/null
-    fi
+    cleanup_bg
     # A suspend test that died may have left pm_test on "devices".
     [ -z "${SUSPEND_TEST:-}" ] || timeout 5 sudo -n sh -c 'echo none >/sys/power/pm_test' 2>/dev/null
     sudo -n dmesg > "$LOG/dmesg.txt"
@@ -110,15 +105,36 @@ if [ -n "${DEMO_SUITE:-}" ]; then
     # env -C changes directory before the suite runs, so the suite path must be absolute.
     DEMO_SUITE=$(cd "$DEMO_SUITE" && pwd) || die "preflight: DEMO_SUITE is not a directory"
 fi
+if [ -n "${TEAR_CHECK:-}" ] && [ -z "${FLIP_TEST:-}" ]; then
+    die "preflight: TEAR_CHECK requires FLIP_TEST"
+fi
+if [ -n "${FLIP_TEST:-}" ] && [ -z "${DISPLAY_CYCLES:-}" ]; then
+    die "preflight: FLIP_TEST requires DISPLAY_CYCLES"
+fi
 if [ -n "${DISPLAY_CYCLES:-}${CONSOLE:-}${KEEP_DISPLAY:-}" ]; then
     command -v modetest >/dev/null || die "preflight: modetest not installed (libdrm-tests)"
     [ -f "$ROOT/kernel-open/nvidia_rs_kepler_drm.ko" ] || die "preflight: display module not built"
 fi
 
 # Numbered lines on tty1 while the flag file is there, so that the console keeps
-# copying to the screen while compute runs. Any exit removes the flag.
+# copying to the screen while compute runs. Any exit or signal stops background
+# jobs and removes the flag.
 SCROLLING=$LOG/scrolling
-trap 'rm -f "$SCROLLING"' EXIT
+cleanup_bg() {
+    local bg
+    bg=$(jobs -p)
+    if [ -n "$bg" ]; then
+        kill $bg 2>/dev/null
+        wait $bg 2>/dev/null
+    fi
+}
+cleanup() {
+    cleanup_bg
+    rm -f "$SCROLLING"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 scroll_console() {
     local n=0
     while [ -e "$SCROLLING" ] && sleep 0.1; do
