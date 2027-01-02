@@ -134,8 +134,8 @@ impl FllClocks {
 enum VfPick {
     /// Lowest point with frequency `>= requested_mhz`.
     AtOrAbove(u16),
-    /// Lowest nonzero point with frequency `<= max_mhz`.
-    LowestAtOrBelow(u16),
+    /// Highest nonzero point with frequency `<= max_mhz`.
+    HighestAtOrBelow(u16),
 }
 
 fn select_vf_point(
@@ -176,7 +176,7 @@ fn select_vf_point(
             }
             let freq_ok = match pick {
                 VfPick::AtOrAbove(requested_mhz) => point.frequency_mhz >= requested_mhz,
-                VfPick::LowestAtOrBelow(max_mhz) => {
+                VfPick::HighestAtOrBelow(max_mhz) => {
                     point.frequency_mhz > 0 && point.frequency_mhz <= max_mhz
                 }
             };
@@ -200,8 +200,16 @@ fn select_vf_point(
                 }
             }
             if is_candidate
-                && chosen.is_none_or(|(_, old): (u8, VfPair)| {
-                    (point.frequency_mhz, point.voltage_uv) < (old.frequency_mhz, old.voltage_uv)
+                && chosen.is_none_or(|(_, old): (u8, VfPair)| match pick {
+                    VfPick::AtOrAbove(_) => {
+                        (point.frequency_mhz, point.voltage_uv)
+                            < (old.frequency_mhz, old.voltage_uv)
+                    }
+                    VfPick::HighestAtOrBelow(_) => {
+                        point.frequency_mhz > old.frequency_mhz
+                            || (point.frequency_mhz == old.frequency_mhz
+                                && point.voltage_uv < old.voltage_uv)
+                    }
                 })
             {
                 chosen = Some((program.program_index, point));
@@ -399,7 +407,7 @@ pub fn p8_idle_operating_point(
         status,
         Some(regulator),
         GPC_DOMAIN,
-        VfPick::LowestAtOrBelow(req_mhz),
+        VfPick::HighestAtOrBelow(req_mhz),
     ) {
         Ok(pt) => pt,
         Err(NvStatus::NOT_SUPPORTED) => {
@@ -1304,10 +1312,18 @@ mod tests {
         let regulator = super::super::gp107_voltage::test_rom::synthetic_thermal_vid(
             160, 450_000, 1_250_000, 450_000, 800_000,
         );
+        // Include slower points below P8 min (20 MHz sub-step, 180 MHz, 250 MHz, duplicate 260 MHz)
+        // so HighestAtOrBelow must pick the highest point <= 278 MHz (260 MHz) at lowest voltage.
         for i in 0..usize::from(LUT_POINTS) {
             let off = 0x110 + i * 0xa0;
             status[off] = 3;
-            let mhz = 260u16 + (i as u16) * 20;
+            let mhz = match i {
+                0 => 20u16,
+                1 => 180u16,
+                2 => 250u16,
+                3 | 4 => 260u16,
+                _ => 260u16 + ((i - 4) as u16) * 20,
+            };
             let raw_uv = gp107_clock_fll::LUT_MIN_UV + (i as u32) * gp107_clock_fll::LUT_STEP_UV;
             let uv = regulator.round_up_uv(raw_uv).unwrap();
             status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
@@ -1333,16 +1349,33 @@ mod tests {
             },
         };
 
-        // Lowest VF point <= 278 MHz is 260 MHz -> snapped down onto 25 MHz FLL step -> 250 MHz;
+        // Highest VF point <= 278 MHz is 260 MHz (ignoring 20/180 MHz and picking the lower-voltage 260 MHz row) -> snapped down onto 25 MHz FLL step -> 250 MHz;
         // slaves at 50% of 260 -> 130 -> snapped to 125 MHz; rail floor clamped to MIN_SAFE_IDLE_UV.
         let idle =
             p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, baseline).unwrap();
         assert_eq!(idle.clocks.gpc_khz, 250_000);
         assert_eq!(idle.clocks.xbar_khz, 125_000);
         assert_eq!(idle.clocks.sys_khz, 125_000);
-        assert!(idle.rail.minimum_uv >= MIN_SAFE_IDLE_UV);
-        assert!(idle.rail.target_uv >= idle.rail.minimum_uv);
+        assert_eq!(idle.rail.minimum_uv, MIN_SAFE_IDLE_UV);
+        assert_eq!(idle.rail.target_uv, MIN_SAFE_IDLE_UV);
         assert!(idle.rail.target_uv <= baseline.rail.target_uv);
+
+        // Tie-break on duplicate 260 MHz rows above MIN_SAFE_IDLE_UV picks the lower voltage (650 mV vs 660 mV).
+        let mut tie_status = status.clone();
+        for i in 0..usize::from(LUT_POINTS) {
+            let off = 0x110 + i * 0xa0;
+            let mhz = match i {
+                0..=19 => 20u16 + (i as u16) * 10,
+                20 | 21 => 260u16,
+                _ => 260u16 + ((i - 21) as u16) * 20,
+            };
+            tie_status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+        }
+        let tie_idle =
+            p8_idle_operating_point(&rom, &fll, &tie_status, &vfe, &regulator, baseline).unwrap();
+        assert_eq!(tie_idle.clocks.gpc_khz, 250_000);
+        assert_eq!(tie_idle.rail.target_uv, 650_000);
+        assert_eq!(tie_idle.rail.minimum_uv, MIN_SAFE_IDLE_UV);
 
         // No-op when baseline already equals the derived idle point fails closed.
         assert_eq!(
@@ -1385,12 +1418,24 @@ mod tests {
             Err(NvStatus::NOT_SUPPORTED)
         );
 
-        // Fallback to point_at_or_above when P8 GPC min (250 MHz) sits below lowest VF point (260 MHz).
+        // Fallback to point_at_or_above when P8 GPC min (250 MHz) sits below every VF point (>= 260 MHz).
+        let mut floor_260_status = status.clone();
+        for i in 0..usize::from(LUT_POINTS) {
+            let off = 0x110 + i * 0xa0;
+            let mhz = 260u16 + (i as u16) * 20;
+            floor_260_status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+        }
         let mut low_min_rom = rom.clone();
         write_pstate(&mut low_min_rom, 1, 7, 250, 405, 405);
-        let fallback_idle =
-            p8_idle_operating_point(&low_min_rom, &fll, &status, &vfe, &regulator, baseline)
-                .unwrap();
+        let fallback_idle = p8_idle_operating_point(
+            &low_min_rom,
+            &fll,
+            &floor_260_status,
+            &vfe,
+            &regulator,
+            baseline,
+        )
+        .unwrap();
         assert_eq!(fallback_idle, idle);
 
         // Reject off-grid / invalid evaluated memory-point voltage rather than masking it with MIN_SAFE_IDLE_UV.
