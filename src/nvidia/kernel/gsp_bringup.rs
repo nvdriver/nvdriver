@@ -4254,6 +4254,15 @@ pub fn forward_escape(
                     )
                     .unwrap_or_else(|e| e)
             } else {
+                // Refuse R470 304-byte channel alloc blocks on GSP-RM forwarding until
+                // layout translation exists; GSP-RM expects the 368-byte R580 layout.
+                if nv_rs_core::rmapi::r620_translate::is_channel_alloc_class(class)
+                    && params.len() == nv_rs_core::rmapi::r470_compat::CHANNEL_ALLOC_SIZE
+                {
+                    let st = nv_rs_core::rmapi::status::NOT_SUPPORTED;
+                    idx::put_u32(top, status_off, st.0);
+                    return Some(st);
+                }
                 #[cfg(not(nv_rs_edu_guest))]
                 if !ws.legacy_objects.has_slot_for(client, object) {
                     let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
