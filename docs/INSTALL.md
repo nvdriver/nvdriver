@@ -205,8 +205,22 @@ the private nvdriver store. Explicit RUSTC overrides are checked as a single
 executable pathname, matching the build, without running the compiler. Malformed or duplicate reported boolean flags are unverified, with no raw assignment values disclosed. Disagreements between readable `.config` and `include/config/auto.conf` are also reported as unverified. The report distinguishes parsed, missing, inaccessible and undecodable configuration files. Source-only values are identified separately; an undecodable prepared configuration cannot confirm them. It performs no build, signing, GPU access or system modification.
 For a different prepared kernel tree, use `--kernel-release` and
 `--kernel-output`; otherwise the tool follows the build's environment
-overrides. Missing information is explicitly reported; this is advisory
-diagnostics, not an installation gate or proof of driver compatibility.
+overrides. Add `--summary` for human-readable output instead of JSON; it can
+be combined with either kernel option. Both formats exit successfully when
+a report is printed, even if it lists observed build blockers or warnings.
+Read those findings before building: the report is advisory, not proof of
+driver compatibility.
+
+An explicitly empty `KERNEL_OUTPUT` prevents fallback to another kernel tree.
+Unset it to use the normal fallback, or pass `--kernel-output` to select a
+specific prepared tree.
+
+If you set the build's target and tree on the Make command line, pass the
+same values explicitly to preflight: `--kernel-release` corresponds to
+`KERNEL_UNAME`, and `--kernel-output` to `KERNEL_OUTPUT`. A selected tree
+whose configured release differs from the requested release is reported
+as a build blocker; preflight does not select another tree.
+
 The report does not explicitly collect hostnames, GPU UUIDs or absolute user
 paths. Kernel release strings (`running_kernel`, `target_kernel` and
 `kernel_build.configured_release`) are reported verbatim and may contain a
