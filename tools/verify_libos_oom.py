@@ -16,6 +16,11 @@ from _process_group import run_process_group  # noqa: E402
 CARGO_TIMEOUT = 300
 COMPILE_TIMEOUT = 120
 FIXTURE_TIMEOUT = 60
+SUCCESS_MARKER = re.compile(
+    r'^actual LibOS/OOM builder: [1-9][0-9]* success/failure cases passed '
+    r'\([0-9]+ OOM setup failures left the region out\); CPU backing only$',
+    re.M,
+)
 
 
 def main():
@@ -85,7 +90,9 @@ def main():
             timeout=FIXTURE_TIMEOUT,
         )
     inputs = [source, fixture, Path(__file__).resolve(), rlib]
-    result = {'passed': run.returncode == 0, 'exit_code': run.returncode,
+    marker_found = SUCCESS_MARKER.search(run.stdout) is not None
+    result = {'passed': run.returncode == 0 and marker_found, 'exit_code': run.returncode,
+              'success_marker_found': marker_found,
               'stdout': run.stdout, 'stderr': run.stderr,
               'inputs': [{'source_file': str(p), 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
                          for p in inputs],
@@ -93,6 +100,9 @@ def main():
     args.output.write_text(json.dumps(result, indent=2) + '\n')
     print(run.stdout, end='')
     print(run.stderr, end='')
+    if run.returncode == 0 and not marker_found:
+        print('Missing LibOS/OOM fixture success marker', file=sys.stderr)
+        return 1
     return run.returncode
 
 
