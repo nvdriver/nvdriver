@@ -245,3 +245,7 @@ pub fn debug_mode<H: Host>(host: &mut H) -> Result<bool, Error> {
     host.note(note::PMU_DEBUG, debug);
     Ok(debug != 0)
 }
+
+#[cfg(test)]
+#[path = "pmu_tests.rs"]
+mod tests;
