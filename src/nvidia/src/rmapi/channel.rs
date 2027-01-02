@@ -8396,7 +8396,7 @@ mod unit_tests {
         let mut os = NoOs;
         let resolver = DummyResolver;
         assert_eq!(
-            table.schedule(&mut engine, &resolver, 1, 2, &[0u8; 2]),
+            table.schedule(&mut engine, &resolver, 1, 2, &[0u8; 1]),
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(
