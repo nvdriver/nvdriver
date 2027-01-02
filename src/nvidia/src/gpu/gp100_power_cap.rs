@@ -10,6 +10,8 @@
 //! writes a register or asks for a voltage: the governor only ever lowers the rung the limit
 //! moves aim at, never below the floor rung (`gp100_app_clock::floor_rung`, 797 MHz) and never
 //! above the rung they would hold without it.
+//! The rungs come from the card's VBIOS clock plan. A fast transient can exceed the
+//! limit between samples. A retry or stopped poll supplies no reading for that tick.
 //!
 //! The rules (`Governor::tick`, once a second with the reading):
 //! - active only with a cap below the default (`active_cap`) and a live reading;

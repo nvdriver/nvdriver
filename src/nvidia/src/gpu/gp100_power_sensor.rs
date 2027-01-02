@@ -353,7 +353,7 @@ pub fn parse_layout_from_prom(
             return None;
         }
         let word = read32(off & !3)?;
-        if word == u32::MAX || word >> 20 == 0xbad {
+        if super::bar0_poll::is_pri_fault_word(word) {
             return None;
         }
         Some((word >> ((off & 3) * 8)) as u8)
@@ -533,10 +533,6 @@ impl BusError {
     }
 }
 
-const fn bad(v: u32) -> bool {
-    v == u32::MAX || v >> 20 == 0xbad
-}
-
 /// The bit-bang lines of one port while a transfer owns them.
 struct Lines<'a, R: RegisterIo, D: FnMut(u32)> {
     regs: &'a mut R,
@@ -549,7 +545,7 @@ struct Lines<'a, R: RegisterIo, D: FnMut(u32)> {
 impl<R: RegisterIo, D: FnMut(u32)> Lines<'_, R, D> {
     fn read(&mut self) -> Result<u32, BusError> {
         let v = self.regs.read32(self.reg).map_err(|_| BusError::Io)?;
-        if bad(v) {
+        if super::bar0_poll::is_pri_fault_word(v) {
             return Err(BusError::Io);
         }
         Ok(v)
@@ -703,7 +699,7 @@ pub fn read_reg<R: RegisterIo, D: FnMut(u32)>(
         return Err(BusError::Refused);
     }
     let cntl = regs.read32(cntl_reg(port)).map_err(|_| BusError::Io)?;
-    if bad(cntl) {
+    if super::bar0_poll::is_pri_fault_word(cntl) {
         return Err(BusError::Io);
     }
     if cntl & CNTL_BUSY != 0 {
@@ -711,7 +707,7 @@ pub fn read_reg<R: RegisterIo, D: FnMut(u32)>(
     }
     let reg_ovr = override_reg(port);
     let found = regs.read32(reg_ovr).map_err(|_| BusError::Io)?;
-    if bad(found) {
+    if super::bar0_poll::is_pri_fault_word(found) {
         return Err(BusError::Io);
     }
     if found & !KNOWN_BITS != 0 {
@@ -814,7 +810,7 @@ pub fn watch<R: RegisterIo, G: FnMut()>(
 ) -> Result<Watch, BusError> {
     let mut rd = |r: u32| -> Result<u32, BusError> {
         let v = regs.read32(r).map_err(|_| BusError::Io)?;
-        if bad(v) {
+        if super::bar0_poll::is_pri_fault_word(v) {
             Err(BusError::Io)
         } else {
             Ok(v)

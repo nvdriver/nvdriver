@@ -7870,6 +7870,13 @@ pub fn ce_all_caps_for_arch(
 
 /// [`ce_all_caps_for_arch`] for the copy-engine state of this GPU.
 fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    // Kepler capability words are not established yet; refuse here instead of falling
+    // through to GV100's default reply (which reports CE3 present). The shared
+    // `ce_all_caps_for_arch` helper is left intact for callers such as UVM
+    // (stock divergence SD-5555).
+    if gpu.arch()[0] == 0x0e0 {
+        return status::NOT_SUPPORTED;
+    }
     let mapping = match gpu.ce {
         CeState::Loaded(mapping) => Some(mapping),
         CeState::Unknown => CeMapping::default_for_arch(gpu.arch()),
@@ -7879,6 +7886,23 @@ fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     match mapping {
         Some(mapping) => ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params),
         None => status::NOT_SUPPORTED,
+    }
+}
+
+#[cfg(test)]
+mod kepler_ce_caps_tests {
+    use super::*;
+
+    #[test]
+    fn kepler_ce_all_caps_loaded_returns_not_supported() {
+        let mut gpu = GpuFacts::new(0x0e40_00a1, 0x11b4_10de, 0x1096_10de, 0xa1);
+        let mut params = [0xa5u8; 136];
+        assert_eq!(ce_all_caps_loaded(&gpu, &mut params), status::NOT_SUPPORTED);
+        assert!(params.iter().all(|&b| b == 0xa5));
+
+        gpu.ce = CeState::Loaded(CeMapping::default_for_arch(gpu.arch()).unwrap());
+        assert_eq!(ce_all_caps_loaded(&gpu, &mut params), status::NOT_SUPPORTED);
+        assert!(params.iter().all(|&b| b == 0xa5));
     }
 }
 

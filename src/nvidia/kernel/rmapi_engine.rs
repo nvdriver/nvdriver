@@ -2937,7 +2937,7 @@ fn uflush_checked_pci(pci: *mut c_void, reg: u64, mask: u32) -> Result<(), NvSta
 fn uflush_wait_pci(pci: *mut c_void, reg: u64, mask: u32) -> Result<(), NvStatus> {
     for _ in 0..10_000 {
         let v = pci_read32_checked(pci, reg)?;
-        if v == u32::MAX || v >> 20 == 0xbad {
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) {
             return Err(status::INVALID_STATE);
         }
         if v & mask == 0 {
@@ -2950,7 +2950,7 @@ fn uflush_wait_pci(pci: *mut c_void, reg: u64, mask: u32) -> Result<(), NvStatus
 fn wait_gv100_mmu_pci(pci: *mut c_void, mask: u32) -> Result<(), NvStatus> {
     for _ in 0..10_000 {
         let state = pci_read32_checked(pci, 0x10_0c80)?;
-        if state == u32::MAX || state >> 20 == 0xbad {
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(state) {
             return Err(status::INVALID_STATE);
         }
         if state & mask != 0 {
@@ -8141,7 +8141,7 @@ impl LiveEngine {
 
     fn read_uvm_ccsr_status(&self, reg: u64) -> Result<u32, NvStatus> {
         let value = self.pci_read32_checked(reg)?;
-        if value == u32::MAX || value >> 20 == 0xbad {
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value) {
             return Err(status::RESOURCE_LOST);
         }
         Ok(value)
@@ -13437,7 +13437,7 @@ impl LiveEngine {
             }
             MmioOp::Read32 { reg } => {
                 let v = self.pci_read32_checked(u64::from(reg))?;
-                if v == u32::MAX || v >> 20 == 0xbad {
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) {
                     return Err(status::INVALID_STATE);
                 }
                 Ok(v)
@@ -13445,7 +13445,7 @@ impl LiveEngine {
             MmioOp::Poll32 { reg, mask, expect } => {
                 for _ in 0..10_000 {
                     let v = self.pci_read32_checked(u64::from(reg))?;
-                    if v == u32::MAX || v >> 20 == 0xbad {
+                    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) {
                         return Err(status::INVALID_STATE);
                     }
                     if (v & mask) == expect {
@@ -13462,7 +13462,7 @@ impl LiveEngine {
     fn poll_mmu_ctrl_checked(&self, ready: fn(u32) -> bool) -> Result<(), NvStatus> {
         for _ in 0..10_000 {
             let v = self.pci_read32_checked(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL))?;
-            if v == u32::MAX || v >> 20 == 0xbad {
+            if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) {
                 return Err(status::INVALID_STATE);
             }
             if ready(v) {
@@ -14417,7 +14417,7 @@ impl LiveEngine {
         Some((temp, level, pct))
     }
 
-    /// `_nv058605rm` (`0x20802609`): serialize 0x38-byte power policy status.
+    /// `_nv058605rm` (`0x20802620`): serialize 0x38-byte power policy status.
     #[inline(never)]
     pub fn pmu_get_power_status(&self, out: &mut [u8; 0x38]) -> NvStatus {
         match self.power_policy.serialize_status_0x38(out) {
@@ -14426,7 +14426,9 @@ impl LiveEngine {
         }
     }
 
-    /// `_nv058606rm` (`0x20802620`): apply 0x38-byte power policy control and latch 16B PMU RPC.
+    /// `_nv058606rm` (`0x20802621`): apply 0x38-byte power policy control and latch 16B PMU RPC.
+    /// Not reached from the live dispatch yet (see `handle_pmu_mig_control`).
+    #[allow(dead_code)]
     #[inline(never)]
     pub fn pmu_apply_power_control(&mut self, inp: &[u8; 0x38]) -> NvStatus {
         match self.power_policy.apply_control_0x38(inp) {
@@ -14438,12 +14440,13 @@ impl LiveEngine {
         }
     }
 
-    /// `_nv058570rm` (`0x20802608`): return fan cooler control mode (`0=Auto, 1=Manual, 2=Unsupported`).
+    /// `_nv058570rm` (`0x20802609`): return fan cooler control mode (`0=Auto, 1=Manual, 2=Unsupported`).
     pub const fn pmu_get_fan_mode(&self) -> u8 {
         self.fan_policy.mode as u8
     }
 
-    /// `_nv058684rm` (`0x20802607`): validate single clock domain bit.
+    /// `_nv058684rm` (`0x20802608`): validate single clock domain bit.
+    #[allow(dead_code)]
     pub const fn pmu_validate_clock_domain(&self, domain_bit: u32) -> NvStatus {
         match self.clock_perf.validate_single_domain(domain_bit) {
             Ok(()) => NvStatus::OK,
@@ -18371,8 +18374,10 @@ impl LiveEnginePool {
         }
     }
 
-    /// Handles live PMU & MIG subdevice controls (`0x20802609`, `0x20802620`, `0x20802608`,
-    /// `0x20802607`, `0x20803801`) on an active `LiveEngine`.
+    /// Handles live PMU & MIG subdevice controls (`0x20802620`, `0x20802609`,
+    /// `0x20803801`) on an active `LiveEngine`. `0x20802621` falls through (`NOT_SUPPORTED`).
+    /// `0x20802607` (`_nv058696rm`) and `0x20802608` (`_nv058684rm`) take embedded pointers at
+    /// `u64@8` and fall through to `ctrl_ext7.rs` / `ctrl_ext6.rs`.
     /// Returns `Some(NvStatus)` if handled by the live engine, or `None` to fall through.
     #[inline(never)]
     pub fn handle_pmu_mig_control(
@@ -18389,7 +18394,7 @@ impl LiveEnginePool {
         let _ = legacy_hal::chip::profile_for_chip; // keep legacy_hal import cleanly used
         match cmd {
             // NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_STATUS (`_nv058605rm`, 0x38 bytes)
-            0x2080_2609 if params.len() >= 0x38 => {
+            0x2080_2620 if params.len() >= 0x38 => {
                 let _ = eng.pmu_control_tick();
                 let mut buf = [0u8; 0x38];
                 let st = eng.pmu_get_power_status(&mut buf);
@@ -18400,24 +18405,19 @@ impl LiveEnginePool {
                 }
                 Some(st)
             }
-            // NV2080_CTRL_CMD_PMGR_PWR_POLICY_SET_CONTROL (`_nv058606rm`, 0x38 bytes)
-            0x2080_2620 if params.len() >= 0x38 => {
-                let mut buf = [0u8; 0x38];
-                for (i, slot) in buf.iter_mut().enumerate() {
-                    *slot = core::hint::black_box(params[i]);
-                }
-                Some(eng.pmu_apply_power_control(&buf))
-            }
-            // NV2080_CTRL_CMD_THERMAL_COOLER_GET_MODE (`_nv058570rm`)
-            0x2080_2608 if !params.is_empty() => {
+            // NV2080_CTRL_CMD_PMGR_PWR_POLICY_SET_CONTROL (`_nv058606rm`, 0x38 bytes) is not
+            // intercepted (stock divergence SD-5613b): the live engine has no path that sends the
+            // PMU RPC or enforces the cap, so it falls through and keeps returning NOT_SUPPORTED
+            // (0x56).
+            // NV2080_CTRL_CMD_THERMAL_COOLER_GET_MODE (`_nv058570rm`, 8 bytes:
+            // `u32@0` fan_1d8_val, `u8@4` mode; leaves `params[5..8]` untouched).
+            // `FanPolicyState` does not track `fan_1d8_val`, so zero `u32@0`
+            // (stock divergence SD-5613).
+            0x2080_2609 if params.len() >= 8 => {
                 let _ = eng.pmu_control_tick();
-                params[0] = eng.pmu_get_fan_mode();
+                nv_rs_core::le::idx::put_u32(params, 0, 0);
+                params[4] = eng.pmu_get_fan_mode();
                 Some(NvStatus::OK)
-            }
-            // NV2080_CTRL_CMD_CLK_VALIDATE_DOMAIN (`_nv058684rm`)
-            0x2080_2607 if params.len() >= 4 => {
-                let dom = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
-                Some(eng.pmu_validate_clock_domain(dom))
             }
             // NV2080_CTRL_CMD_GPU_GET_MIG_MODE / KMIGMGR active query (`_nv041838rm`, 4 bytes)
             // Must NOT hijack 1928-byte `NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO` (`_nv057954rm`).
@@ -48457,5 +48457,149 @@ mod tests {
             let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
             pool.clear_test_engine();
         }
+    }
+
+    #[test]
+    fn pmu_2620_get_status_is_read_only_and_2621_falls_through() {
+        let gpu_id = 0x2620;
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = gpu_id;
+        pool.engines[0].pci = core::ptr::null_mut();
+
+        let sentinel_rpc = [0x5au8; 16];
+        pool.engines[0].last_pmu_rpc = sentinel_rpc;
+        pool.engines[0].power_policy.policy_mask = 0xcafe_babe;
+        for i in 0..10 {
+            pool.engines[0].power_policy.limit_words[i] = 0x1000 + i as u32;
+        }
+        pool.engines[0].power_policy.policy_type = 2;
+        pool.engines[0].power_policy.target_flag = 0x7e;
+        pool.engines[0].power_policy.limit_mw = 250_000;
+        let initial_policy = pool.engines[0].power_policy;
+
+        // `0x2080_2620` (`_nv058605rm`) must be read-only and serialize the 0x38-byte status.
+        let mut get_buf = [0xaau8; 0x38];
+        get_buf[0x2c] = 1;
+        nv_rs_core::le::idx::put_u32(&mut get_buf, 0x34, 150_000);
+        assert_eq!(
+            pool.handle_pmu_mig_control(gpu_id, 0x2080_2620, &mut get_buf),
+            Some(NvStatus::OK)
+        );
+        assert_eq!(pool.engines[0].power_policy, initial_policy);
+        assert_eq!(pool.engines[0].last_pmu_rpc, sentinel_rpc);
+        assert_eq!(nv_rs_core::le::idx::u32(&get_buf, 0), 0xcafe_babe);
+        for i in 0..10 {
+            let off = 4 + i * 4;
+            assert_eq!(nv_rs_core::le::idx::u32(&get_buf, off), 0x1000 + i as u32);
+        }
+        assert_eq!(get_buf[0x2c], 2);
+        assert_eq!(&get_buf[0x2d..0x31], &[0; 4]);
+        assert_eq!(get_buf[0x31], 0x7e);
+        assert_eq!(&get_buf[0x32..0x34], &[0; 2]);
+        assert_eq!(nv_rs_core::le::idx::u32(&get_buf, 0x34), 250_000);
+
+        // `0x2080_2621` (`_nv058606rm`) is not intercepted on the live path: it falls through
+        // and leaves the policy state and the latched PMU RPC untouched.
+        let mut set_buf = [0u8; 0x38];
+        nv_rs_core::le::idx::put_u32(&mut set_buf, 0, 0x0000_0003);
+        for i in 0..10 {
+            let off = 4 + i * 4;
+            nv_rs_core::le::idx::put_u32(&mut set_buf, off, 220_000u32 + i as u32);
+        }
+        set_buf[0x2c] = 1;
+        set_buf[0x31] = 0x55;
+        nv_rs_core::le::idx::put_u32(&mut set_buf, 0x34, 225_000);
+        assert_eq!(
+            pool.handle_pmu_mig_control(gpu_id, 0x2080_2621, &mut set_buf),
+            None
+        );
+        assert_eq!(pool.engines[0].power_policy, initial_policy);
+        assert_eq!(pool.engines[0].last_pmu_rpc, sentinel_rpc);
+
+        let mut readback = [0xaau8; 0x38];
+        assert_eq!(
+            pool.handle_pmu_mig_control(gpu_id, 0x2080_2620, &mut readback),
+            Some(NvStatus::OK)
+        );
+        assert_eq!(nv_rs_core::le::idx::u32(&readback, 0), 0xcafe_babe);
+        assert_eq!(readback[0x2c], 2);
+        assert_eq!(readback[0x31], 0x7e);
+        assert_eq!(nv_rs_core::le::idx::u32(&readback, 0x34), 250_000);
+
+        // Disabled power policy returns `NV_ERR_NOT_SUPPORTED` (`0x56`) without mutating buffers or state.
+        let saved_policy = pool.engines[0].power_policy;
+        pool.engines[0].power_policy.disabled = true;
+        let mut disabled_get = [0xaau8; 0x38];
+        assert_eq!(
+            pool.handle_pmu_mig_control(gpu_id, 0x2080_2620, &mut disabled_get),
+            Some(NvStatus(0x56))
+        );
+        assert_eq!(disabled_get, [0xaau8; 0x38]);
+        assert_eq!(
+            pool.handle_pmu_mig_control(gpu_id, 0x2080_2621, &mut [0x33u8; 0x38]),
+            None
+        );
+        assert_eq!(pool.engines[0].last_pmu_rpc, sentinel_rpc);
+        assert_eq!(pool.engines[0].power_policy.limit_mw, saved_policy.limit_mw);
+
+        // Short buffers fall through instead of panicking or mutating state.
+        pool.engines[0].power_policy.disabled = false;
+        assert_eq!(
+            pool.handle_pmu_mig_control(gpu_id, 0x2080_2620, &mut [0xaau8; 0x37]),
+            None
+        );
+        assert_eq!(
+            pool.handle_pmu_mig_control(gpu_id, 0x2080_2621, &mut [0xaau8; 0x37]),
+            None
+        );
+    }
+
+    #[test]
+    fn pmu_2609_fan_mode_uses_offset_4_and_2607_2608_fall_through() {
+        let gpu_id = 0x2609;
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = gpu_id;
+        pool.engines[0].pci = core::ptr::null_mut();
+
+        // Short buffers (`< 8`) must fall through untouched.
+        let mut short = [0xaau8; 7];
+        assert_eq!(
+            pool.handle_pmu_mig_control(gpu_id, 0x2080_2609, &mut short),
+            None
+        );
+        assert_eq!(short, [0xaau8; 7]);
+
+        // Passive board (`mode = 2`): zeroes `u32@0`, writes mode to `params[4]`, preserves `params[5..8]`.
+        let mut buf = [0xaau8; 8];
+        assert_eq!(
+            pool.handle_pmu_mig_control(gpu_id, 0x2080_2609, &mut buf),
+            Some(NvStatus::OK)
+        );
+        assert_eq!(buf, [0, 0, 0, 0, 2, 0xaa, 0xaa, 0xaa]);
+
+        // Active board (`mode = 0`): writes `0` at `params[4]`, not `params[0]`.
+        pool.engines[0].fan_policy = FanPolicyState::active_default();
+        let mut active_buf = [0xaau8; 8];
+        assert_eq!(
+            pool.handle_pmu_mig_control(gpu_id, 0x2080_2609, &mut active_buf),
+            Some(NvStatus::OK)
+        );
+        assert_eq!(active_buf, [0, 0, 0, 0, 0, 0xaa, 0xaa, 0xaa]);
+
+        // `0x2080_2608` (`_nv058684rm`) and `0x2080_2607` (`_nv058696rm`) take embedded pointers
+        // at `u64@8` and must fall through to `ctrl_ext6.rs` / `ctrl_ext7.rs`.
+        let mut p16 = [0xaau8; 16];
+        assert_eq!(
+            pool.handle_pmu_mig_control(gpu_id, 0x2080_2608, &mut p16),
+            None
+        );
+        assert_eq!(p16, [0xaau8; 16]);
+        assert_eq!(
+            pool.handle_pmu_mig_control(gpu_id, 0x2080_2607, &mut p16),
+            None
+        );
+        assert_eq!(p16, [0xaau8; 16]);
     }
 }
