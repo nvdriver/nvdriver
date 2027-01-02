@@ -5,16 +5,43 @@ import ctypes
 import io
 from pathlib import Path
 import queue
+import runpy
 import sys
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.vm import ga10x_cuda_smoke as smoke
+
+
+class CommandVerdictTests(unittest.TestCase):
+    def test_module_load_failure_after_successful_cuda_init(self):
+        cuda = Mock()
+        cuda.configure_mock(**{name + ".return_value": 0 for name in (
+            "cuInit", "cuDeviceGet", "cuDeviceGetName", "cuDeviceTotalMem_v2",
+            "cuDeviceGetAttribute", "cuCtxCreate_v2",
+        )})
+        cuda.cuModuleLoadData.return_value = 218
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.object(ctypes, "CDLL", return_value=cuda),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+            self.assertRaises(SystemExit) as exit_status,
+        ):
+            runpy.run_path(str(Path(smoke.__file__)), run_name="__main__")
+        cuda.cuInit.assert_called_once_with(0)
+        cuda.cuCtxCreate_v2.assert_called_once()
+        cuda.cuModuleLoadData.assert_called_once()
+        cuda.cuModuleGetFunction.assert_not_called()
+        self.assertEqual(exit_status.exception.code, 1)
+        self.assertIn("DEVICE:", out.getvalue())
+        self.assertNotIn("GA10X_CUDA_SMOKE_PASS", out.getvalue())
+        self.assertIn("GA10X_CUDA_SMOKE_FAIL: cuModuleLoadData failed with CUresult=218", err.getvalue())
 
 
 class StopAfterWorkload(Exception):

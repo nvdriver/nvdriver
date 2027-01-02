@@ -35,6 +35,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/vm"))
+# Discovery imports test_ga10x_cmdq_push next. Earlier test modules put tools/ first on the path, and
+# tools/test_ga10x_cmdq_push.py has the same module name: unittest aborts discovery when it gets that one.
+sys.path.insert(0, str(ROOT / "tests/offline"))
 from cc_helper import cc_cmd, run_probe  # noqa: E402
 
 NVIDIA_DIR = ROOT / "kernel-open/nvidia"
