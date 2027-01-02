@@ -124,6 +124,7 @@ int nv_rs_firmware_request(void *pci, const uint8_t *name, const uint8_t **data,
 void nv_rs_firmware_release(void *handle) { (void)handle; --fixture_firmware_open; }
 int nv_rs_registry_close(void *context) { (void)context; return 0; }
 bool nv_rs_hardware_inventory(void) { return false; }
+bool nv_rs_experimental_kepler(void) { return false; }
 void fixture_gpu_owner_destroy(void *owner) { (void)owner; }
 void fixture_gpu_owner_retry(void *owner) { (void)owner; }
 int fixture_gpu_owner_lock(void *owner) { (void)owner; return 0; }
@@ -2817,6 +2818,7 @@ u32 nv_rs_gddr5x_timing_profile(void) { return 0; }
 u32 nv_rs_gm107_elcg(void) { return 0; }
 u32 nv_rs_gm107_cg(void) { return 0; }
 u32 nv_rs_gm107_gddr5_profile(void) { return 0; }
+u32 nv_rs_gp104_mclk_p0(void) { return 0; }
 size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
 void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
 void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}

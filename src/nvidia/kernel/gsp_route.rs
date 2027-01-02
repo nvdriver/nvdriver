@@ -2739,6 +2739,19 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
         },
     }
 }
+fn is_modeset_client(gpu: u32, client: u32) -> bool {
+    find_root(gpu, client).is_some_and(|r| r.owner == KERNEL_MODESET_OWNER)
+}
+
+/// [`objs::end_clients`] for every program on `gpu`; the display module's channels go on.
+pub(crate) fn end_programs(gpu: u32) -> Result<u32, i32> {
+    let g = ga10x::get(gpu).ok_or(crate::ga10x_gsp::ENODEV)?;
+    if g.pci_suspended() {
+        return Err(crate::ga10x_gsp::EBUSY);
+    }
+    objs::end_clients(g, |client| !is_modeset_client(gpu, client))
+}
+
 /// Why [`fail_channels`] ends the channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChannelsEnd {
@@ -2785,7 +2798,7 @@ pub(crate) fn fail_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>
         g,
         xid,
         |client| {
-            !lost && find_root(gpu, client).is_some_and(|r| r.owner == KERNEL_MODESET_OWNER)
+            !lost && is_modeset_client(gpu, client)
         },
         |g, client, ctxdma, id| {
             classes.map_or(0, |c| notify_error_notifier_listeners(g, gpu, c, client, ctxdma, id))
@@ -16650,13 +16663,20 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
     Some(st)
 }
 
-/// P2P between GPUs one of which is a GA10x: the bus address of `owner`'s video memory at `vram_off` (`len` bytes)
-/// through its BAR1 identity window (the GA10x one maps all of VRAM; a V100's nvdriver window as far as
-/// `bar1_identity_bytes` says). The mapping GPU's PTEs then point there with the system-memory aperture: a PCIe write
-/// to the peer's BAR (no mailbox, nothing asked of GSP-RM). `None`: not such a pair, or outside the window.
+/// P2P through the owner's BAR1 identity window: between GPUs one of which is a GA10x, or between two GV100s
+/// with the opt-in `v100_bar1_p2p` (stock divergence SD-5488; stock GV100 PCIe P2P uses the mailbox). Returns
+/// the bus address of `owner`'s video memory at `vram_off` (`len` bytes) in that window (the GA10x one maps all of
+/// VRAM; a V100's nvdriver window as far as `bar1_identity_bytes` says). The mapping GPU's PTEs then point there with
+/// the system-memory aperture: a PCIe write to the peer's BAR (no mailbox, nothing asked of GSP-RM). `None`: not
+/// such a pair, or outside the window (the caller then uses the peer aperture).
 #[inline(never)]
-pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
-    if !ga10x_gpu(local) && !ga10x_gpu(owner) {
+pub(crate) fn pcie_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
+    if !ga10x_gpu(local)
+        && !ga10x_gpu(owner)
+        // SAFETY: `v100_bar1_p2p_pair` checks `RMAPI_NODE_PTR` for null before it dereferences it; a non-null
+        // value is the registered node, the same invariant the `pcie_p2p_allowed` call below relies on.
+        && !unsafe { crate::rmapi_node::v100_bar1_p2p_pair(local, owner) }
+    {
         return None;
     }
     if !unsafe { crate::rmapi_node::pcie_p2p_allowed(local, owner) } {
@@ -27893,6 +27913,32 @@ mod tests {
         let mut engine = nv_rs_core::rmapi::channel::NoEngine;
         let handled = pre(node, &mut engine, owner, true, 0x2a, &mut top, params, nested);
         (handled, rd(&top, 28))
+    }
+
+    #[test]
+    fn end_programs_leaves_the_display_modules_client_out() {
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let (gpu, display, user) = (0xf11, 0xc1d0_0021, 0xc1d0_0022);
+        let cmd = nv_rs_core::rmapi::ctrl_ext5::CMD_DEV_INTERNAL_2008;
+        let reply = control_reply(cmd, 0, &[]);
+        crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &reply)], |gsp| {
+            let gsp: *mut crate::ga10x_gsp::Ga10xGsp = gsp;
+            // SAFETY: `gsp` outlives the closure, and the test takes one short reference at a time.
+            ga10x::with_test_control_gpu(gpu, unsafe { &mut *gsp }, || {
+                for (owner, client) in [(KERNEL_MODESET_OWNER, display), (7, user)] {
+                    assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+                }
+                let _mirrors = (Mirrors(gpu, display), Mirrors(gpu, user));
+                let g = ga10x::get(gpu).unwrap();
+                g.objs.test_seed_chan(0, display, display, 0xc56f_0000, 4);
+                g.objs.test_seed_chan(1, user, user, 0xc56f_0001, 9);
+                assert_eq!(end_programs(gpu), Ok(1));
+                let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+                // SAFETY: as above
+                let sent = unsafe { (*gsp).test_cmdq_payload(0, h + 804) };
+                assert_eq!((rd(&sent, 8), rd(&sent, h), rd(&sent, h + 4), rd(&sent, h + 8)), (cmd, 1, user, 0));
+            });
+        });
     }
 
     #[test]

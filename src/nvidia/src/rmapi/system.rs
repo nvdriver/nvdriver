@@ -73,6 +73,12 @@ pub struct GpuTable {
     translating_iommu: [bool; MAX_GPUS],
     /// Probe-time root port for each GPU, indexed by slot.
     root_ports: [PciePort; MAX_GPUS],
+    /// Per-GPU flag set when PCIe AtomicOp requester/completer and intervening switch routing
+    /// (without egress block) are enabled for this device.
+    atomic_requester: [bool; MAX_GPUS],
+    /// Per-GPU flag set when the GPU's root port also advertises `PCI_EXP_DEVCAP2_ATOMIC_ROUTE`
+    /// for cross-root-port peer-to-peer AtomicOp routing.
+    atomic_root_route: [bool; MAX_GPUS],
     /// Board id per slot (`pGpu->boardId`): the GPU id until [`Self::set_board_id`].
     board_ids: [u32; MAX_GPUS],
     /// Monotonic non-zero GPU instance generation assigned on each [`add`], so deferred
@@ -124,6 +130,8 @@ impl GpuTable {
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
             root_ports: [PciePort::ABSENT; MAX_GPUS],
+            atomic_requester: [false; MAX_GPUS],
+            atomic_root_route: [false; MAX_GPUS],
             board_ids: [0; MAX_GPUS],
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
@@ -162,6 +170,8 @@ impl GpuTable {
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
         self.root_ports[slot] = PciePort::ABSENT;
+        self.atomic_requester[slot] = false;
+        self.atomic_root_route[slot] = false;
         let instance_gen = if self.next_instance_gen == 0 {
             1
         } else {
@@ -199,6 +209,8 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        self.atomic_requester[slot] = false;
+        self.atomic_root_route[slot] = false;
         self.instance_gens[slot] = 0;
         self.kernel_clients[slot] = 0;
         // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
@@ -278,6 +290,18 @@ impl GpuTable {
             self.root_ports[slot] = port;
         }
     }
+    /// Records whether the PCIe AtomicOp requester/completer & path are enabled on `gpu_id`.
+    pub fn set_atomic_requester(&mut self, gpu_id: u32, flag: bool) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id) {
+            self.atomic_requester[slot] = flag;
+        }
+    }
+    /// Records whether `gpu_id`'s root port advertises `PCI_EXP_DEVCAP2_ATOMIC_ROUTE`.
+    pub fn set_atomic_root_route(&mut self, gpu_id: u32, flag: bool) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id) {
+            self.atomic_root_route[slot] = flag;
+        }
+    }
     /// Returns the non-zero instance generation of the live GPU `gpu_id`, if present.
     pub fn instance_gen(&self, gpu_id: u32) -> Option<u32> {
         let slot = self
@@ -319,6 +343,47 @@ impl GpuTable {
     /// Whether raw physical BAR0/BAR1 PCIe P2P is permitted for this pair.
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
         self.pcie_p2p_status(gpu_a, gpu_b) == PcieP2pStatus::Allowed
+    }
+
+    /// Whether the opt-in `v100_bar1_p2p` routes peer video memory between `gpu_a` and `gpu_b` through
+    /// the owner's BAR1 window instead of the P2P mailbox (stock divergence SD-5488): the option is
+    /// on, both GPUs are GV100, PCIe P2P is allowed for the pair and neither has an active NVLink to the
+    /// other (NVLink peers keep the peer aperture).
+    pub fn v100_bar1_p2p_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        let is_gv100 = |gpu_id: u32| {
+            self.slot_of_gpu(gpu_id)
+                .and_then(|slot| self.gpus[slot].as_ref()?.facts.as_ref())
+                .is_some_and(|facts| facts.is_gv100())
+        };
+        self.props.v100_bar1_p2p
+            && gpu_a != gpu_b
+            && is_gv100(gpu_a)
+            && is_gv100(gpu_b)
+            && self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+            && SystemView::nvlink_link_mask(self, gpu_a, gpu_b) == 0
+            && SystemView::nvlink_link_mask(self, gpu_b, gpu_a) == 0
+    }
+
+    /// Whether PCIe P2P hardware atomics (`force_p2p=0x211`) are opted in and permitted
+    /// between `gpu_a` and `gpu_b`: both peers must have AtomicOp requester/completer &
+    /// switch-path support enabled, and peers under different (or unknown) root ports also
+    /// require `PCI_EXP_DEVCAP2_ATOMIC_ROUTE` on both root ports.
+    pub fn pcie_p2p_atomics_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        if !self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+            || (self.force_p2p & crate::rmapi::client::FORCE_P2P_ATOMICS_BIT) == 0
+        {
+            return false;
+        }
+        let Some((a, b)) = self.slot_of_gpu(gpu_a).zip(self.slot_of_gpu(gpu_b)) else {
+            return false;
+        };
+        if !self.atomic_requester[a] || !self.atomic_requester[b] {
+            return false;
+        }
+        let same_root_port = self.root_ports[a].vendor != 0
+            && self.root_ports[b].vendor != 0
+            && self.root_ports[a].bdf == self.root_ports[b].bdf;
+        same_root_port || (self.atomic_root_route[a] && self.atomic_root_route[b])
     }
 }
 
@@ -985,6 +1050,9 @@ impl SystemView for GpuTable {
         } else {
             PcieP2pStatus::Allowed
         }
+    }
+    fn pcie_p2p_atomics_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        self.pcie_p2p_atomics_allowed_pair(gpu_a, gpu_b)
     }
     fn has_egm_peer_ids(&self, gpu_id: u32) -> bool {
         self.gpus
@@ -1733,6 +1801,75 @@ mod tests {
             CeState::Loaded(_)
         ));
         assert_eq!(table.facts(0x0600).unwrap().ce, CeState::Unknown);
+    }
+
+    /// `v100_bar1_p2p` (stock divergence SD-5488): off by default; on, only a PCIe-allowed pair of
+    /// two GV100s without NVLink between them takes the BAR1 route. A GP100, a pair with an active
+    /// NVLink, `force_p2p=0`, a translating IOMMU and one GPU with itself keep the stock peer aperture.
+    #[test]
+    fn v100_bar1_p2p_takes_only_pcie_gv100_pairs_and_is_off_by_default() {
+        use crate::gpu::nvlink::NvlinkLiveLinkInfo;
+        const A: u32 = 0x0400;
+        const B: u32 = 0x0500;
+        const C: u32 = 0x0600;
+        const D: u32 = 0x0700;
+        let down = NvlinkLiveLinkInfo::default();
+        let to = |remote_gpu_id: u32| NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id,
+            remote_link: 0,
+        };
+        let mut table = GpuTable::new();
+        // A and B: GV100 over PCIe only (the V100-PCIE pair). C: GV100 with an NVLink to A. D: GP100.
+        for (minor, (boot0, links, mask)) in [
+            (0x1400_00a1u32, [down; 6], 0u32),
+            (0x1400_00a1, [down; 6], 0),
+            (0x1400_00a1, [to(A), down, down, down, down, down], 0x01),
+            (0x1300_00a1, [down; 6], 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut facts = GpuFacts::new(boot0, 0x1db4_10de, 0x1214_10de, 0xa1);
+            facts.nvlink_links = links;
+            facts.active_nvlink_mask = mask;
+            let gpu = Gpu {
+                card: card(0x04 + minor as u8, minor as u32),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor));
+        }
+        assert!(table.pcie_p2p_allowed_pair(A, B));
+        // Default: the option is off, every pair keeps the P2P mailbox.
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        assert!(!table.v100_bar1_p2p_pair(B, A));
+
+        table.props.v100_bar1_p2p = true;
+        assert!(table.v100_bar1_p2p_pair(A, B));
+        assert!(table.v100_bar1_p2p_pair(B, A));
+        assert!(!table.v100_bar1_p2p_pair(A, A));
+        // One end with an NVLink to the other keeps the peer aperture, in both directions.
+        assert!(!table.v100_bar1_p2p_pair(C, A));
+        assert!(!table.v100_bar1_p2p_pair(A, C));
+        // A GV100 without a link to C is a PCIe pair.
+        assert!(table.v100_bar1_p2p_pair(B, C));
+        // A GP100 is not a GV100; an unknown GPU is not one either.
+        assert!(!table.v100_bar1_p2p_pair(A, D));
+        assert!(!table.v100_bar1_p2p_pair(A, 0x9900));
+
+        // Whatever refuses PCIe P2P refuses the BAR1 route too.
+        table.force_p2p = 0;
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        table.force_p2p = FORCE_P2P_DEFAULT;
+        assert!(table.v100_bar1_p2p_pair(A, B));
+        table.set_translating_iommu(B, true);
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        table.set_translating_iommu(B, false);
+        assert!(table.v100_bar1_p2p_pair(A, B));
     }
 
     /// Four GPUs, A to D: A is linked to B and C, B also to C, and D is a GP100 on its own.
