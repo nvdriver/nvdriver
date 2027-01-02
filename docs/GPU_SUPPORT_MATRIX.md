@@ -92,6 +92,12 @@ The separate P106-090 (`10de:1c09`) report [#1593](https://github.com/nvdriver/n
 
 - **RTX 5090 (`GB202`, `10de:2b85`), [#3009](https://github.com/nvdriver/nvdriver/issues/3009):** Bare-metal KDE Plasma Wayland with both DisplayPort and HDMI driven by the RTX 5090 on `v0.4.0` plus 81 local patches, with 580.178.04 firmware and userspace. The report saw no Xid across two logged boots. KWin used a software cursor with overlays disabled and 10-bit formats hidden. This build did not establish current `master` behavior; no CUDA smoke test or live unload result was reported.
 
+On two GTX 1080 Ti cards, the development stack through #1655 passed all ten rounds of the
+[three-process PyTorch SIGKILL retest](https://github.com/nvdriver/nvdriver/issues/996#issuecomment-7898568329),
+including fresh CUDA contexts after each round and clean unbind and unload afterward.
+That retest did not rerun the two-GPU NCCL tensor-parallel kill case from
+[#996](https://github.com/nvdriver/nvdriver/issues/996), which remains open.
+
 ## `580.178.04` Subsystem Parity & Kernel Modules
 
 `nvdriver` ships 4 standalone Linux kernel modules (`nvidia_rs.ko` with integrated UVM, `nvidia_rs_modeset.ko`, `nvidia_rs_drm.ko`, and `nvidia_rs_peermem.ko`), covering 100% of Linux UVM ioctls (`73/73`), `2,107/2,107` RM controls dispatched (plus R620 userspace RM/channel translation `#514`/`#519`), native VRAM `dma-buf` export by RM handle and CUDA address (`#148`), and 1,717+ passing Rust unit/oracle tests:
