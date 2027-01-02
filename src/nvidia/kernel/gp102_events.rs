@@ -93,6 +93,10 @@ impl Bar0 for Io {
 }
 
 impl nv_rs_core::gpu::gp100_nonstall::Bar0 for Io {
+    fn failed(&self) -> bool {
+        self.failed
+    }
+
     fn rd(&mut self, offset: u32) -> u32 {
         <Self as Bar0>::rd(self, offset)
     }
@@ -1047,10 +1051,18 @@ pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn Fn
     // arm; pending status stays.
     if owned_stall & ns::PFIFO_STALL_BIT != 0 {
         let mut saved = ns::PfifoInterrupts::zeroed();
-        let _ = ns::enable_pfifo_interrupts(&mut io, &mut saved);
-        let lock = EventsLock::acquire();
-        // SAFETY: `lock` is held and `slot_idx < MAX_GP102`.
-        unsafe { entry_mut(&lock, slot_idx) }.store_pfifo_saved(&saved);
+        if nv_rs_core::gpu::gp100_nonstall::checked_pfifo_interrupts(&mut io, &mut saved).is_some() {
+            let lock = EventsLock::acquire();
+            // SAFETY: `lock` is held and `slot_idx < MAX_GP102`.
+            unsafe { entry_mut(&lock, slot_idx) }.store_pfifo_saved(&saved);
+        }
+        if io.failed {
+            let _ = close_slot(pci, false, false, with_node_lock);
+            // SAFETY: `pci` is a live PCI adapter handle.
+            unsafe { nv_rs_bringup_note(pci, note::START, errno_note(EIO)) };
+            return false;
+        }
+
     }
 
     // SAFETY: `irq` was returned by `nv_rs_irq_prepare` and `EventsLock` is not held.
@@ -1709,6 +1721,27 @@ mod tests {
         assert_eq!(io.rd(0x4_013c), 0xaaaa_bbbb);
         assert_eq!(io.rd(0x4_010c), 0xcccc_dddd);
         assert_eq!(io.rd(0x4_014c), 0xeeee_ffff);
+    }
+
+    #[test]
+    fn pfifo_read_failure_closes_prepared_vector_without_arming() {
+        let f = TestFixture::new(19, mode::GR_STALL, 0, 0, 0);
+        program_valid_ptop(f.pci);
+        let mut io = Io::new(f.pci);
+        io.wr(PFIFO_CFG0, 1);
+        io.wr(PFIFO_SCHEDULER_REG, 42);
+        io.wr(0x4_014c, 17);
+        // SAFETY: single-threaded host fixture with a live PCI handle.
+        unsafe { fixture_gsp_read_fails_once(0x4_014c, EIO) };
+        assert!(!start(f.pci, &mut |op| op()));
+        let (mut prepares, mut arms, mut closes) = (0, 0, 0);
+        // SAFETY: host fixture counters point to live locals.
+        unsafe { fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes) };
+        assert_eq!((prepares, arms, closes), (1, 0, 1));
+        assert!(awaits_release(f.pci));
+        release_stopped(f.pci);
+        assert_eq!(io.rd(PFIFO_SCHEDULER_REG), 42);
+        assert_eq!(io.rd(0x4_014c), 17);
     }
 
     #[test]

@@ -199,6 +199,10 @@ pub use crate::gpu::intr_routing::{flags, pack_seen, rate_tick, PtopError, Routi
 
 /// BAR0 access usable in hard-IRQ context.
 pub trait Bar0 {
+    fn failed(&self) -> bool {
+        false
+    }
+
     fn rd(&mut self, offset: u32) -> u32;
     fn wr(&mut self, offset: u32, value: u32);
 }
@@ -253,24 +257,36 @@ impl PfifoInterrupts {
 /// Fills `saved` with the previous configuration and returns `(0x2140 after, 0x4010c(0) before)`
 /// for the start notes.
 pub fn enable_pfifo_interrupts(io: &mut impl Bar0, saved: &mut PfifoInterrupts) -> (u32, u32) {
+    checked_pfifo_interrupts(io, saved).unwrap_or((u32::MAX, u32::MAX))
+}
+
+pub fn checked_pfifo_interrupts(
+    io: &mut impl Bar0,
+    saved: &mut PfifoInterrupts,
+) -> Option<(u32, u32)> {
     saved.scheduler = io.rd(PFIFO_SCHEDULER_REG);
     saved.intr_en = io.rd(PFIFO_INTR_EN_0);
     saved.pbdmas = (io.rd(PFIFO_CFG0) & 0xff).min(u32::from(PFIFO_MAX_PBDMAS)) as u8;
     let before_pbdma = io.rd(PBDMA_INTR_EN_0);
+    for i in 0..usize::from(saved.pbdmas) {
+        let base = PBDMA_BASE + (i as u32) * PBDMA_STRIDE;
+        saved.pbdma_rmw[i] = io.rd(base + PBDMA_INTR_RMW_OFF);
+        saved.pbdma_en0[i] = io.rd(base + PBDMA_INTR_EN_0_OFF);
+        saved.pbdma_en1[i] = io.rd(base + PBDMA_INTR_EN_1_OFF);
+    }
+    if io.failed() {
+        return None;
+    }
     io.wr(PFIFO_SCHEDULER_REG, PFIFO_SCHEDULER_MASK);
     io.wr(PFIFO_INTR_EN_0, PFIFO_INTR_ENABLE_MASK);
     for i in 0..usize::from(saved.pbdmas) {
         let base = PBDMA_BASE + (i as u32) * PBDMA_STRIDE;
-        let rmw = io.rd(base + PBDMA_INTR_RMW_OFF);
-        saved.pbdma_rmw[i] = rmw;
-        io.wr(base + PBDMA_INTR_RMW_OFF, rmw & PBDMA_INTR_ENABLE_MASK);
-        saved.pbdma_en0[i] = io.rd(base + PBDMA_INTR_EN_0_OFF);
+        io.wr(base + PBDMA_INTR_RMW_OFF, saved.pbdma_rmw[i] & PBDMA_INTR_ENABLE_MASK);
         io.wr(base + PBDMA_INTR_EN_0_OFF, PBDMA_INTR_ENABLE_MASK);
-        saved.pbdma_en1[i] = io.rd(base + PBDMA_INTR_EN_1_OFF);
         io.wr(base + PBDMA_INTR_EN_1_OFF, u32::MAX);
     }
     let after_en = io.rd(PFIFO_INTR_EN_0);
-    (after_en, before_pbdma)
+    Some((after_en, before_pbdma))
 }
 
 /// Restores the PFIFO/PBDMA source configuration saved by [`enable_pfifo_interrupts`]. The
