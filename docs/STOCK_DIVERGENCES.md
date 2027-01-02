@@ -3246,6 +3246,25 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Status**: Open. Handler and helpers are unwired in production; `gp100_cilp` defaults off and its parameter and
   production opt-in wiring are deferred.
 
+### SD-3392: Linux `nice` is synced to TSG scheduling on selected RM ioctls and by a snapshot-based 250 ms poller
+
+- **Stock**: 580.178.04 `kchangrpInit_IMPL` (`kernel_channel_group.c:176-181`) gives every TSG the default timeslice
+  from `kfifoChannelGroupGetDefaultTimeslice_GV100` (`kernel_fifo_gv100.c:46-52`, 1024 us), whatever the process's
+  `nice` value is.
+- **nvdriver**: maps the process's `nice` value to TSG timeslice and interleave (`docs/GPU_NICE.md`). `execute` samples
+  the caller on `RM_ALLOC` (`0x2b`) and on the `RM_CONTROL` commands `0xa06c0101`, `0xa06c0103`, `0xa06f0103`,
+  `0xa06c0107` and `0xa06f0109` only. A 250 ms worker finds other changes: it compares the tracked PIDs with a
+  generation-checked snapshot outside `nv_rs_rmapi_lock`, and takes the lock only when a sample, the generation or the
+  policy changed, or work is pending.
+- **Why**: `renice` takes effect without application changes, and an idle tick does not contend for the RM lock.
+- **Stock's likely reason**: Guess: stock leaves scheduling policy to explicit RM controls.
+- **Suspect it when**: a TSG's timeslice or interleave differs from stock's default or changes without a request from
+  the program; or a `renice` takes effect late or not at all, which points to a table change that did not bump the
+  snapshot generation.
+- **Code**: `kernel-open/nvidia/rmapi_node.c` (`nv_rs_gpu_nice_work_fn`, `nv_rs_gpu_nice_sync_all_locked`),
+  `src/nvidia/kernel/rmapi_node.rs` (`refresh_caller_gpu_nice`), comments `stock divergence SD-3392`.
+- **Status**: Open. Not run on hardware.
+
 ## Timer
 
 ### SD-5220: Non-GPL adapter fallbacks for pre-6.9 primary-GPU detection, jiffy-backed nano timers, and coarse monotonic clock

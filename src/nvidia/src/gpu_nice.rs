@@ -7232,8 +7232,10 @@ mod tests {
         assert!(rmapi_h.contains("void nv_rs_gpu_nice_invalidate_snapshot(void);"));
         assert!(rmapi_c.contains("void nv_rs_gpu_nice_invalidate_snapshot(void)"));
         assert!(rmapi_rs.contains("nv_rs_gpu_nice_invalidate_snapshot();"));
-        assert!(makefile.contains("gpu_nice_has_pending_work"));
-        assert!(guest_sh.contains("-u nv_rs_gpu_nice_has_pending_work"));
+        assert!(makefile.contains(" gpu_nice_has_pending_work rusd_refresh gpu_nice_list_pids "));
+        assert!(guest_sh.contains(
+            " -u nv_rs_gpu_nice_has_pending_work -u nv_rs_gpu_nice_list_pids -u nv_rs_gpu_nice_query_pid "
+        ));
 
         // Verify steady-state fast-path samples PIDs outside `nv_rs_rmapi_lock`, rechecks
         // generation + policy after sampling, and returns without locking when unchanged.

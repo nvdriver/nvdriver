@@ -23433,6 +23433,8 @@ fn refresh_gpu_nice_control(escape: u32, top: &[u8]) -> bool {
     refresh
 }
 
+/// Samples the caller's Linux nice on `RM_ALLOC` and on the scheduling controls of
+/// [`refresh_gpu_nice_control`]; the 250 ms poller finds other changes (stock divergence SD-3392).
 #[cfg(not(nv_rs_edu_guest))]
 fn refresh_caller_gpu_nice(
     table: &mut nv_rs_core::gpu_nice::GpuNiceTable,

@@ -742,7 +742,8 @@ static int nv_rs_gpu_nice_applied_boost = -1;
 
 /* Leaf snapshot of tracked PID metadata + generation counter so `nv_rs_gpu_nice_work_fn`
  * can poll `nv_rs_pid_info` every 250 ms OUTSIDE `nv_rs_rmapi_lock` and skip acquiring
- * the global RM mutex completely when no tracked PID, TSG, or policy changed.
+ * the global RM mutex completely when no tracked PID, TSG, or policy changed
+ * (stock divergence SD-3392).
  * Strict lock order: `nv_rs_rmapi_lock` -> `nv_rs_gpu_nice_snap_lock` (leaf; zero inner locks). */
 struct nv_rs_gpu_nice_pid_sample {
     u32 pid;
