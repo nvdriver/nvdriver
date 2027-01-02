@@ -1150,6 +1150,10 @@ static unsigned int gm107_gddr5_profile = 0;
 module_param(gm107_gddr5_profile, uint, 0444);
 MODULE_PARM_DESC(gm107_gddr5_profile, "Opt-in Quadro K2200 (10de:13ba/10de:1097) GDDR5 live sub-timing profile (0=stock default, 1=mild (reduces t0 toward 20 by up to 5 ticks and caps t1<=5), 2=tight, 3=aggressive; tRFC untouched, restored on teardown)");
 u32 nv_rs_gm107_gddr5_profile(void) { return gm107_gddr5_profile; }
+static bool gm107_pmu = false;
+module_param(gm107_pmu, bool, 0444);
+MODULE_PARM_DESC(gm107_pmu, "Opt-in: run NVIDIA's PMU program of 580.178.04 (gm20x.fw) on a GM107 while the runtime is up (default: 0). It replaces the fan control of the VBIOS: the fan then keeps its speed");
+bool nv_rs_gm107_pmu(void) { return gm107_pmu; }
 static unsigned int gp104_mclk_p0 = 0;
 module_param(gp104_mclk_p0, uint, 0444);
 MODULE_PARM_DESC(gp104_mclk_p0, "Opt-in Tesla P4 (10de:1bb3) GDDR5 memory-clock check (0=off default, 1=read-only snapshot and P0-switch preflight verdict at start and teardown, logged as bringup notes; writes no register)");

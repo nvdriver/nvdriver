@@ -568,6 +568,47 @@ Existing entries keep their original numbers.
   `stock divergence SD-5333`).
 - **Status:** open.
 
+### SD-5667: the start of an unsigned PMU program checks its layout record, and stops at a fault word and at an expired loader transfer
+- **Stock:** in 580.178.04, `_nv052193rm`, `_nv052222rm`, `_nv028519rm`, `_nv052282rm` and `_nv028446rm` use each register
+  value as it is, also a PRI error word (`0xbad0_0000..=0xbadf_ffff`) or `0xffff_ffff`. When the wait before a loader
+  transfer expires, `_nv051841rm` logs the error, writes the boot vector and starts the Falcon. The same function takes the
+  offsets and sizes of the layout record (`+0x54..=+0x84`) for the boot descriptor and the transfers and compares them with
+  nothing.
+- **nvdriver:** `pmu_ls_start::load_unsigned` returns `INVALID_STATE` when one of these functions gets such a word from a
+  register that it waits for or writes back. A read whose value neither side uses (`0x1221fc`, `0x100c10` and the read of
+  `0x200` after its write) is not checked. The functions that it shares with the GV100 start use the word as stock does.
+  When the wait before a loader transfer expires, it returns the status (`0x65`) and does not start the Falcon.
+  `Program::new` returns `None` for a layout record that it cannot read, or whose loader does not start the image or has an
+  address that is not aligned. When the parts do not fit the image, the IMEM or the DMEM, the Load returns `INVALID_STATE`.
+- **Why:** the enable register holds the bits of all engines, so a fault word must not be written back to it. A Falcon
+  without its boot loader runs whatever is in the IMEM. The record comes from a file, and offsets that do not fit would
+  make the transfers read other memory or write over other parts of the IMEM.
+- **Stock's likely reason:** Guess: the start fails later, when the ready message does not arrive. The record is part of
+  the driver's own image.
+- **Suspect it when:** the PMU of a GM107 does not start and the status of the Load is `0x40` or `0x65`.
+- **Code:** `src/nvidia/src/gpu/pmu_ls_start/unsigned.rs` (comment `Stock divergence SD-5667`).
+- **Status:** intentional hardening. Not called by the driver yet, and not run on a card.
+
+### SD-5685: with `gm107_pmu=1` the PMU program of a GM107 starts alone, and its memory is in the top of the video memory
+- **Stock:** 580.178.04 starts the program on each GM107. The image and the surface are in video memory, the instance block
+  and one more buffer (0x19d0 bytes) in system memory. Stock also sets the fan from the CPU (registers `0x20340` and
+  `0x20344`). At the unload `_nv052000rm` sends the detach command, clears the page table entries, and `_nv052303rm` takes the
+  address space away from the Falcon.
+- **nvdriver:** the program starts only with the module parameter `gm107_pmu=1`. All of its memory is in the 4 MiB at the top
+  of the video memory, above what the driver gives out, and the second buffer is not there. The driver sends the detach
+  command and nothing else. The table entries stay, because nothing uses the tables again. A start or a detach that fails
+  ends with a reset of the PMU (the enable bit in `0x200`), and the runtime goes on without the program. If the reset
+  fails too, the log says so and the Falcon may still run; it can only reach these 4 MiB, which nothing else uses, and
+  the next start resets it first. The driver does not
+  set the fan: the start ends the program of the VBIOS that controls it, and the fan keeps its last speed.
+- **Why:** this is the base for the memory clock change of a GM107, whose script runs on the PMU. Work for the program comes
+  in later changes.
+- **Stock's likely reason:** Stock uses the program for clocks, voltage and power.
+- **Suspect it when:** a GM107 with `gm107_pmu=1` gets hot or loud, or the kernel log has `bringup note 4c4700c0` with a value
+  above 2.
+- **Code:** `src/nvidia/src/gpu/pmu_gm107.rs` (comment `Stock divergence SD-5685`), `src/nvidia/kernel/gm107_pmu.rs`.
+- **Status:** opt-in. Not run on a card yet.
+
 ## GSP-RM events and RC
 
 ### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING
@@ -6247,8 +6288,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   holds that much, and for one from 1,426 to 1,536 when the last block reaches past byte 1,536. Above 32,768 both
   answer 0x56. A list with pages in a flat `ROM` directory is used first; stock reads none.
   Every other GPU without GSP-RM answers `0x20801322` as GV100 does, except that a virtual GPU without a list answers
-  OK with 0 pages. For a Maxwell board an activation does not read the list from this file system (SD-128 names the
-  boards where it does), so it answers 0x56, also where stock finds a list.
+  OK with 0 pages. SD-128 names the boards whose activation reads the list from this file system.
 - **Why:** the scan needs no VBIOS walk and no register write, and the existing P100 answers stay as they are. The
   retired pages are read when the page allocator needs them, into a buffer larger than any known list (1,292 bytes).
   The rules for two copies and for overlapping blocks were written with the scan, not taken from stock. No flash image
@@ -6357,9 +6397,10 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 ### SD-128: a GeForce with a list of retired pages would keep them out of use
 - **Stock:** `_nv043894rm` asks for the list when it builds the heap only on a Tesla and on some Quadro boards
   (`_nv030208rm`, GPU slot `0x3b8`). The query `0x20801322` has no such test, and no test of the chip (`_nv037253rm`).
-- **nvdriver:** the page allocator gets the list of every Pascal board and of GV100. It keeps back what the query reports.
-- **Why:** a page that the board marks as bad is not good on a GeForce. No GeForce image seen has a list, so today
-  nothing changes there.
+- **nvdriver:** the page allocator gets the list of every Pascal board, of GV100 and of a Maxwell board with an InfoROM. It
+  keeps back what the query reports.
+- **Why:** a page that the board marks as bad is not good on a GeForce. No GeForce image seen has a list, and no
+  Maxwell image (472 images, 89 with an InfoROM), so today nothing changes there.
 - **Stock's likely reason:** guess: page retirement is a feature of the products with ECC memory.
 - **Suspect it when:** a GeForce, or a Quadro that stock leaves out, has a little less free memory than with stock and
   `0x20801322` lists pages.

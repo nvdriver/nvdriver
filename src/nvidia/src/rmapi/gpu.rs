@@ -4366,11 +4366,14 @@ impl GpuFacts {
         self.gpc_mask.unwrap_or(0)
     }
 
-    /// Whether an activation reads the list of retired pages from the flash file system: Pascal and
-    /// GV100 (whose own activation path always does). Stock's reader `_nv037253rm` has no chip test
-    /// (stock divergence SD-128).
+    /// Whether an activation reads the list of retired pages from the flash file system: Pascal,
+    /// GV100 (whose own activation path always does), and a Maxwell board that has an InfoROM.
+    /// Stock's reader `_nv037253rm` has no chip test (stock divergence SD-128).
     pub fn has_flash_page_list(&self) -> bool {
-        self.arch()[0] == 0x130 || self.is_gv100()
+        match self.arch()[0] {
+            0x110 | 0x120 => self.gp100_inforom.is_some(),
+            arch => arch == 0x130 || self.is_gv100(),
+        }
     }
     /// Pascal family (`GP100`..`GP108`, `0x130`).
     pub fn is_pascal(&self) -> bool {

@@ -6,6 +6,7 @@ use std::{vec, vec::Vec};
 const TAIL: u32 = 0x3000;
 
 struct Bus {
+    tail: u32,
     frame: Vec<u8>,
     trace: Vec<(u8, u32, usize)>,
     tail_failure: bool,
@@ -13,13 +14,13 @@ struct Bus {
 
 impl DmemInitIo for Bus {
     fn read_tail(&mut self) -> Result<u32, NvStatus> {
-        self.trace.push((0, TAIL, 0));
-        Ok(TAIL)
+        self.trace.push((0, self.tail, 0));
+        Ok(self.tail)
     }
 
     fn read_dmem(&mut self, offset: u32, output: &mut [u8]) -> Result<(), NvStatus> {
         self.trace.push((1, offset, output.len()));
-        let start = (offset - TAIL) as usize;
+        let start = (offset - self.tail) as usize;
         output.copy_from_slice(&self.frame[start..start + output.len()]);
         Ok(())
     }
@@ -47,6 +48,7 @@ fn valid_bus() -> Bus {
         frame[HEADER + offset..HEADER + offset + 2].copy_from_slice(&value.to_le_bytes());
     }
     Bus {
+        tail: TAIL,
         frame,
         trace: Vec::new(),
         tail_failure: false,
@@ -103,6 +105,7 @@ fn compare_original_pmu_init_descriptors() {
     for row in data.lines() {
         let (frame, expected) = row.split_once(';').unwrap();
         let mut io = Bus {
+            tail: TAIL,
             frame: (0..frame.len())
                 .step_by(2)
                 .map(|i| u8::from_str_radix(&frame[i..i + 2], 16).unwrap())
@@ -149,4 +152,49 @@ fn compare_original_pmu_init_descriptors() {
         count += 1;
     }
     assert_eq!(count, 36);
+}
+
+/// The first message of the GM107 program in a recording of a stock start (580.178.04, GTX 750 Ti).
+#[test]
+fn accepts_the_recorded_gm107_message() {
+    let words = [
+        0x3c0f_u32,
+        0xf00,
+        0x38_0000,
+        0,
+        0x17d4_0ee0,
+        0x80_0080,
+        0x80,
+        0x5680,
+        0x800_5800,
+        0xeb4,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let mut io = Bus {
+        tail: 0x5780,
+        frame: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        trace: Vec::new(),
+        tail_failure: false,
+    };
+    let init = Receiver::default()
+        .receive(&mut io, 0x6000, &mut [0; MAX_FRAME])
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    // Stock reads the tail, the header and the rest, and then moves the tail to the end.
+    assert_eq!(
+        io.trace,
+        [
+            (0, 0x5780, 0),
+            (1, 0x5780, 4),
+            (1, 0x5784, 56),
+            (2, 0x57bc, 0)
+        ]
+    );
+    // The first command of stock is in queue 1 at 0x5700, its payload in the command memory at 0x5800.
+    let queues = init.queues.map(|queue| (queue.offset, queue.bytes));
+    assert_eq!(queues, [(0x5680, 0x80), (0x5700, 0x80), (0x5780, 0x80)]);
+    assert_eq!(init.falcon_value, 0xeb4);
 }

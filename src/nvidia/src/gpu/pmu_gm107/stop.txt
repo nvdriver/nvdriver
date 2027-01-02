@@ -1,0 +1,14 @@
+# A GTX 750 Ti under 580.178.04: the PMU registers that the driver reads and writes when it stops
+# the PMU program, as r/w:offset:value in hexadecimal. Left out: one more look at the interrupt
+# (0x10a008, 0x10a018, 0x10a01c) before the mask, and the page tables, which are not here.
+w:10a1c0:1005800 w:10a1c4:10f00 w:10a1c4:1b w:10a1c4:0 w:10a1c4:0 w:10a1c4:0 r:10a4a0:568c
+r:10a4b0:568c r:10a4a0:568c w:10a1c0:100568c w:10a1c4:31010c0f w:10a1c4:0 w:10a1c4:5800
+w:10a4a0:5698 r:10a008:40 r:10a018:3871 r:10a01c:10072 r:10a094:10038 r:10a4c8:57c8
+r:10a4cc:57b0 r:10a4cc:57b0 r:10a4c8:57dc r:10a4c8:57dc w:10a1c0:20057b0 r:10a1c4:180f
+r:10a4c8:57dc r:10a4c8:57dc w:10a1c0:20057b4 r:10a1c4:40f00 r:10a1c4:140000 r:10a1c4:0
+r:10a1c4:afdef440 r:10a1c4:31 w:10a4cc:57c8 w:10a1c0:2005800 r:10a1c4:10f00 r:10a1c4:1
+r:10a1c4:0 r:10a1c4:1220 r:10a1c4:1 r:10a4c8:57dc r:10a4cc:57c8 r:10a4cc:57c8 r:10a4c8:57dc
+r:10a4c8:57dc w:10a1c0:20057c8 r:10a1c4:140f r:10a4c8:57dc r:10a4c8:57dc w:10a1c0:20057cc
+r:10a1c4:a5010f00 r:10a1c4:1009ac r:10a1c4:324c r:10a1c4:afdf9b40 w:10a4cc:57dc r:10a4c8:57dc
+r:10a4cc:57dc w:10a004:40 r:10a4c8:57dc r:10a4cc:57dc w:10a014:40 r:10a0a4:0 w:10a0a4:1
+w:10a200:30e r:10a20c:ea00d w:10a058:1 w:10a200:30e r:10a20c:e00ff w:10a004:8 w:10a050:0

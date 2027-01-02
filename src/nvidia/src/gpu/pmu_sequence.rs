@@ -47,8 +47,9 @@ struct Entry {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Phase {
-    Free,
+    Free = 0,
     Reserved,
     TransferFailed,
     Staged,
@@ -66,6 +67,9 @@ const SEQUENCE_COUNT: u8 = 64;
 
 /// Owned by one serialized boot epoch. Admission and firmware dispatch share
 /// this table. Reset can discard it after quiescing the old Falcon.
+///
+/// Memory with only zeros is a valid new table, the same as [`Default`]: the table is too big
+/// for the stack of the kernel.
 pub struct Sequences {
     entries: [Entry; SEQUENCE_COUNT as usize],
     last: u8,

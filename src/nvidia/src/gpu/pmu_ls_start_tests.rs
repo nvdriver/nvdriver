@@ -8,6 +8,9 @@ const SECOND_ADDRESS: u64 = 0x1_2340_0000;
 const SECOND_BYTES: u32 = 0x1_f5b0;
 const SURFACE_VA: u64 = 0x400_0000;
 const BUFFER_VA: u64 = 0x500_0000;
+#[path = "pmu_ls_start/unsigned_tests.rs"]
+mod unsigned_program;
+
 /// Registers that belong to memory services in the transcript.
 const SERVICE_REGISTERS: [u32; 6] = [
     0x10_0c80, 0x10_0cb8, 0x10_0cec, 0x10_0cbc, 0x7_0000, 0x13_73a0,
@@ -136,7 +139,12 @@ impl Io for Model {
         }
         if memory == Memory::Surface {
             self.trace.push("pin".to_string());
-            return Ok(Ok(SURFACE_VA));
+            let chosen = self.settings.contains_key("surface");
+            return Ok(Ok(if chosen {
+                u64::from(self.setting("surface"))
+            } else {
+                SURFACE_VA
+            }));
         }
         Ok(Ok(BUFFER_VA))
     }
