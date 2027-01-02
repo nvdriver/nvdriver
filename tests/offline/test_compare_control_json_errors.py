@@ -53,7 +53,8 @@ class ControlJSONErrors(unittest.TestCase):
             root = Path(tmp)
             original, rust, report = (root / name for name in ("original.json", "rust.json", "report.json"))
             original.write_text('{"records": []}\n', encoding="utf-8")
-            rust.write_text("[" * 1100 + "0" + "]" * 1100, encoding="utf-8")
+            # Python 3.12's C JSON parser has a separate limit, far above the usual 1000.
+            rust.write_text("[" * 200_000 + "0" + "]" * 200_000, encoding="utf-8")
             report.write_text("previous report\n", encoding="utf-8")
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), "--original", str(original),

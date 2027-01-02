@@ -44,7 +44,8 @@ class CompareBuildReceiptsTest(unittest.TestCase):
             left = Path(tmp) / "left.json"
             right = Path(tmp) / "right.json"
             left.write_text(json.dumps({"schema": 1, "artifacts": artifacts}), encoding="utf-8")
-            right.write_text("[" * 1100 + "0" + "]" * 1100, encoding="utf-8")
+            # Python 3.12's C JSON parser has a separate limit, far above the usual 1000.
+            right.write_text("[" * 200_000 + "0" + "]" * 200_000, encoding="utf-8")
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), str(left), str(right)],
                 capture_output=True, text=True, timeout=10,

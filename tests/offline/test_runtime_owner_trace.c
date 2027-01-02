@@ -17,7 +17,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 struct task_struct { int result; unsigned puts; };
 struct pm_state { bool suspended, resume_failed; };
-struct nv_rs_pci { int id; };
+struct nv_rs_pci { int id; bool aer_recovering; };
+static bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p) { return p ? p->aer_recovering : false; }
 struct device;
 static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return NULL; }
 struct nv_rs_gpu_owner {
@@ -34,7 +35,7 @@ struct nv_rs_gpu_owner {
     enum nv_rs_worker_state worker_state;
     int key, runtime_error, runtime_gr_reset_state;
     bool runtime_parked, runtime_started, runtime_stopping, runtime_stop_req;
-    bool runtime_lock, runtime_pm_parked, runtime_short_wait;
+    bool runtime_lock, runtime_pm_parked, runtime_short_wait, runtime_idle_poll;
     int runtime_wq;
     unsigned runtime_ready, runtime_stopped, runtime_stop;
 };
@@ -126,6 +127,13 @@ static inline void _ignore_warn(const char *fmt, ...) { (void)fmt; }
 #define try_wait_for_completion(p) try_wait_completion(p)
 #define wait_for_completion_timeout(p, ms) wait_completion_timeout((p), (ms))
 #define wait_event_idle_timeout(q, cond, ms) schedule_wait(owner, &(q), (cond), (ms))
+#define NSEC_PER_MSEC 1000000U
+#define ns_to_ktime(ns) (ns)
+#define TASK_IDLE 0
+#define __wait_event_hrtimeout(q, cond, ns, state) do { \
+    assert((state) == TASK_IDLE && (ns) == NSEC_PER_MSEC); \
+    schedule_wait(owner, &(q), (cond), 1U); \
+} while (0)
 
 static void check_stop_counts(unsigned expected)
 {
@@ -241,8 +249,8 @@ static void complete_all(unsigned *p)
     record(active->pci, 'X');
 }
 
-static int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci,
-                                                 void (*publish)(void *), void *ctx)
+static int nv_rs_pci_call_while_operational(struct nv_rs_pci *pci,
+                                            void (*publish)(void *), void *ctx)
 {
     assert(!runtime_owner_lock);
     assert(pci == (publish ? active : nv_rs_runtime_owners[0])->pci);
@@ -270,10 +278,19 @@ static int kthread_stop(struct task_struct *task)
     return test->injected_join ? test->injected_join : task->result;
 }
 
-static void put_task_struct(struct task_struct *task)
+/* The worker reaches its park loop only after kthread_stop() was requested, so the
+ * loop exits at once here. The blocking park is covered by gpu_owner_host with threads. */
+static bool kthread_should_stop(void)
 {
-    check_task_ref(task);
-    ++task->puts;
+    return true;
+}
+#define TASK_RUNNING 0
+#define TASK_INTERRUPTIBLE 1
+#define set_current_state(state) do { (void)(state); } while (0)
+#define __set_current_state(state) do { (void)(state); } while (0)
+static void schedule(void)
+{
+    assert(!"the park loop must not block in the single-thread schedule");
 }
 static void schedule_wait(struct nv_rs_gpu_owner *, const int *, bool, unsigned);
 extern int mock_hold(struct nv_rs_pci *, int, int, u32, int, bool, bool, bool);
@@ -288,7 +305,7 @@ static int nv_rs_gpu_first_open(int *key)
     }
     assert(hwmon_staged == !test->revoke && !hwmon_ready);
     if (test->aer) {
-        active->aer_recovering = true;
+        active->pci->aer_recovering = true;
         nv_rs_hwmon_worker_stop(nv_rs_pci_device(active->pci));
     }
     if (test->unparked)
@@ -330,31 +347,31 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
         return;
     }
     assert(owner == active && wq == &owner->runtime_wq && !api && !runtime_owner_lock && !access);
-    assert(ms == ((waits == 1 || waits == 3) ? 50U : 200U));
+    assert(ms == (waits == 1 ? 50U : (waits == 3 ? 1U : 200U)));
     assert(owner->runtime_ready && owner->runtime_parked);
     assert(owner->runtime_pm_parked && !pm_refs);
     switch (++waits) {
     case 1: // timeout
         assert(!pending);
-        if (owner->aer_recovering) {
+        if (owner->pci->aer_recovering) {
             assert(open_gpu_locked(owner) == -EBUSY && !hwmon_ready);
-            owner->aer_recovering = false;
+            owner->pci->aer_recovering = false;
         }
         check_reuse(owner);
-        nv_rs_runtime_set_short_wait(owner->pci, true);
-        { struct task_struct other = {0}; current = &other; nv_rs_runtime_set_short_wait(owner->pci, false); }
+        nv_rs_runtime_set_short_wait(owner->pci, true, false);
+        { struct task_struct other = {0}; current = &other; nv_rs_runtime_set_short_wait(owner->pci, false, true); }
         current = owner->runtime_task;
-        assert(owner->runtime_short_wait);
+        assert(owner->runtime_short_wait && !owner->runtime_idle_poll);
         break;
     case 2: // competing requests, after a fast tick
-        nv_rs_runtime_set_short_wait(owner->pci, false);
+        nv_rs_runtime_set_short_wait(owner->pci, false, false);
         owner->runtime_gr_reset_state = 1;
         owner->runtime_hshub_pending_seq = owner->runtime_hshub_done_seq + 1;
         break;
     case 3:
         assert(pending && owner->runtime_hshub_pending_seq > owner->runtime_hshub_done_seq);
         assert(owner->runtime_gr_reset_done == 1 && !owner->runtime_gr_reset_spin);
-        nv_rs_runtime_set_short_wait(owner->pci, true);
+        nv_rs_runtime_set_short_wait(owner->pci, false, true);
         break;
     case 4: // model the stop caller while the worker is asleep
         owner->runtime_gr_reset_state = 1;
@@ -370,14 +387,15 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
 static void check_admission(struct pm_state *pm)
 {
     // No worker task here, so the task fallback cannot hide a missing gate.
-    struct nv_rs_gpu_owner owner = {.gpu = pm};
+    struct nv_rs_pci pci = {.id = 1};
+    struct nv_rs_gpu_owner owner = {.pci = &pci, .gpu = pm};
     active = &owner;
     owner.open_removing = true;
     assert(open_gpu_locked(&owner) == -ENODEV);
     owner.open_removing = false;
-    owner.aer_recovering = true;
+    pci.aer_recovering = true;
     assert(open_gpu_locked(&owner) == -EBUSY);
-    owner.aer_recovering = false;
+    pci.aer_recovering = false;
     owner.runtime_starting = 1;
     assert(open_gpu_locked(&owner) == -EBUSY);
     owner.runtime_starting = 0;
@@ -444,7 +462,7 @@ static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
         check_stop_counts(1);
     }
     assert(!owner->runtime_lock && !owner->runtime_task && !owner->runtime_stopping);
-    assert(!owner->runtime_parked && current->puts == 1);
+    assert(!owner->runtime_parked && !current->puts);
     assert(owner->runtime_error == test->expected_error);
 }
 
@@ -506,7 +524,7 @@ void run_cases(void)
         {"revoked and teardown fails", "ADFEX", .revoke = -19, .teardown = -22, .result = -22},
     };
     struct pm_state pm = {0};
-    struct nv_rs_pci target = {1}, peer = {2};
+    struct nv_rs_pci target = {.id = 1}, peer = {.id = 2};
     struct task_struct other = {0};
     struct nv_rs_gpu_owner sibling = {.pci = &peer, .runtime_task = &other};
     nv_rs_runtime_owners[0] = &sibling;
