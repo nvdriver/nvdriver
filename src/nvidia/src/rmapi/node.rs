@@ -2223,6 +2223,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if !self.classes.memory.mapping_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        let phys_only = is_kernel && (sent & 0x4000) != 0;
         match object.backing {
             Backing::System { pages, spilled, .. } => {
                 // The client sees a spilled object as video memory, where REFLECTED is accepted: it maps DIRECT.
@@ -2331,7 +2332,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 else {
                     return status::INVALID_BASE;
                 };
-                let phys_only = is_kernel && (sent & 0x4000) != 0;
                 let read_only = (flags & 3) == 1;
                 // A user BAR1 map leaves a record on the device file that outlives the unmap
                 // and the free; its pin slot is taken before the OS makes it.
@@ -2416,7 +2416,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 } else {
                     // A BAR1 mapping is reflected and write-combined (observed on the original:
                     // the workload's request 0xc0000 comes back as 0x010d0000).
-                    set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
+                    set_word(top, 44, memory::map_reflected(flags, 2));
                 }
                 let mapping = memory::Mapping {
                     client,
@@ -2450,41 +2450,61 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if compat_window && !caller.admin {
                     return status::PROTECTION_FAULT;
                 }
-                let address = if is_kernel {
-                    match os.kernel_map_register(object.gpu, base + offset, length) {
-                        Ok(address) => address,
-                        Err(status) => return status,
-                    }
-                } else {
-                    let in_bar1 = if bar1 {
-                        os.map_doorbell(object.gpu, offset, length, descriptor)
+                // 580 serverMap (_nv056350rm) calls refAddMapping (_nv053879rm)
+                // before resMap. A BAR1 doorbell's subsequent address update needs
+                // this record even when the OS mapping itself needs no allocation.
+                let slot = match self.classes.memory.reserve_mapping(status::NO_MEMORY) {
+                    Ok(slot) => slot,
+                    Err(error) => return error,
+                };
+                let (mapped, returned_flags) = if bar1 {
+                    // _nv043676rm selects the aperture from the descriptor first.
+                    // Both OS paths use the same uncached, reflected BAR1 window.
+                    let target = if phys_only {
+                        memory::DoorbellTarget::Physical
+                    } else if is_kernel {
+                        memory::DoorbellTarget::Kernel
                     } else {
-                        Err(status::NOT_SUPPORTED)
+                        memory::DoorbellTarget::User(descriptor)
                     };
-                    match in_bar1.or_else(|_| {
-                        os.map_register(object.gpu, base + offset, length, write_only, descriptor)
-                    }) {
-                        Ok(address) => address,
-                        Err(status) => return status,
+                    (
+                        os.map_doorbell(object.gpu, offset, length, target),
+                        memory::map_reflected(flags, 1),
+                    )
+                } else if is_kernel {
+                    (
+                        os.kernel_map_register(object.gpu, base + offset, length),
+                        flags,
+                    )
+                } else {
+                    (
+                        os.map_register(object.gpu, base + offset, length, write_only, descriptor),
+                        flags,
+                    )
+                };
+                let address = match mapped {
+                    Ok(address) => address,
+                    Err(status) => {
+                        self.classes.memory.mappings.release_empty(slot);
+                        return status;
                     }
                 };
-                set_quad(top, 32, address);
-                // Register mappings return caching type 6 (default/uncached; observed on
-                // 0xc361 and 0x90e6 in rmapi-userspace.md).
-                set_word(top, 44, flags & !(7 << 23) | (6 << 23));
-                let _ = self.classes.memory.add_mapping(memory::Mapping {
+                let mapping = memory::Mapping {
                     client,
                     memory: handle,
                     gpu: object.gpu,
                     address,
                     video: false,
                     kernel: is_kernel,
-                    phys_only: false,
+                    phys_only: bar1 && phys_only,
                     kernel_io: false,
                     userd_cookie: 0,
                     bar1_cookie: 0,
-                    runtime_bar1: false,
-                });
+                    runtime_bar1: bar1 && is_kernel,
+                };
+                self.classes.memory.commit_mapping(slot, mapping);
+                set_quad(top, 32, address);
+                set_word(top, 44, returned_flags);
                 status::OK
             }
             _ => status::NOT_SUPPORTED,
@@ -2520,13 +2540,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Some((gpu, Backing::Video { .. })) => {
                 memory::release_video_mapping(os, gpu, &mapping);
             }
-            Some((gpu, Backing::Register { .. })) => {
-                if is_kernel {
-                    os.kernel_unmap_io(mapping.address);
-                } else {
-                    os.unmap_register(gpu, mapping.address);
-                }
-            }
+            Some((_, Backing::Register { .. })) => mapping.release_register(os),
             _ => {
                 // A channel USERD mapping has no memory-table object: the mapping
                 // record carries `kernel_io` / `bar1_cookie` / `gpu` for teardown.

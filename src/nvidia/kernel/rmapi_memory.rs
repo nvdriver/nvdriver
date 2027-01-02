@@ -116,6 +116,7 @@ unsafe extern "C" {
         gpu_id: u32,
         offset: u64,
         length: u64,
+        bar1: bool,
         address: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_kernel_map_video(
@@ -925,19 +926,38 @@ impl OsMemory for KernelOs {
         }
     }
     #[cfg(not(nv_rs_edu_guest))]
+    fn has_bar1_doorbell(&self, gpu: u32) -> bool {
+        crate::gsp_route::bar1_doorbell(gpu).is_some()
+    }
+    #[cfg(not(nv_rs_edu_guest))]
     fn map_doorbell(
         &mut self,
         gpu: u32,
         offset: u64,
         length: u64,
-        descriptor: i32,
+        target: nv_rs_core::rmapi::memory::DoorbellTarget,
     ) -> Result<u64, NvStatus> {
+        use nv_rs_core::rmapi::memory::DoorbellTarget;
+        // This is the reserved aperture slot, outside the video identity window.
         let base = crate::gsp_route::bar1_doorbell(gpu).ok_or(status::NOT_SUPPORTED)?;
+        let offset = base.checked_add(offset).ok_or(status::INVALID_ADDRESS)?;
         let mut address = 0u64;
-        // SAFETY: as in `map_register`.
-        match unsafe {
-            nv_rs_rmapi_os_map_doorbell(gpu, base + offset, length, descriptor, &mut address)
-        } {
+        // SAFETY: the node mutex protects the reserved slot. The C adapters check the
+        // PCI resource bounds and write the result into this live local on success.
+        let rc = unsafe {
+            match target {
+                DoorbellTarget::User(fd) => {
+                    nv_rs_rmapi_os_map_doorbell(gpu, offset, length, fd, &mut address)
+                }
+                DoorbellTarget::Kernel => {
+                    nv_rs_rmapi_os_kernel_map_register(gpu, offset, length, true, &mut address)
+                }
+                DoorbellTarget::Physical => {
+                    nv_rs_rmapi_os_kernel_video_phys(gpu, offset, length, &mut address)
+                }
+            }
+        };
+        match rc {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }
@@ -1124,7 +1144,11 @@ impl OsMemory for KernelOs {
     }
     fn kernel_map_register(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
         let mut address = 0u64;
-        match unsafe { nv_rs_rmapi_os_kernel_map_register(gpu, offset, length, &mut address) } {
+        // SAFETY: the node mutex is held and the adapter checks BAR0 bounds before
+        // publishing the virtual address into this live local.
+        match unsafe {
+            nv_rs_rmapi_os_kernel_map_register(gpu, offset, length, false, &mut address)
+        } {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }

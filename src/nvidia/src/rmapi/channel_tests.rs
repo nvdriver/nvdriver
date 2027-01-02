@@ -800,6 +800,11 @@ pub(super) struct TestOs {
     pub write_error: Option<NvStatus>,
     /// Where the doorbell page is in BAR1; `None`: only in BAR0.
     pub bar1_doorbell: Option<u64>,
+    bar1_map_error: Option<NvStatus>,
+    bar1_map_calls: usize,
+    bar0_map_calls: usize,
+    bar0_map_error: Option<NvStatus>,
+    io_unmaps: Vec<u64>,
     pub freed: Vec<OsToken>,
     userd_calls: Vec<String>,
     /// `lock_user_pages` and `register_user_pages` succeed (class 0x71 objects).
@@ -944,18 +949,34 @@ impl OsMemory for TestOs {
         _write_only: bool,
         _descriptor: i32,
     ) -> Result<u64, NvStatus> {
-        Ok(0xec00_0000 + offset)
+        self.bar0_map_calls += 1;
+        self.bar0_map_error.map_or(Ok(0xec00_0000 + offset), Err)
+    }
+    fn kernel_map_register(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
+        self.map_register(gpu, offset, length, true, 0)
+    }
+    fn kernel_unmap_io(&mut self, address: u64) {
+        self.io_unmaps.push(address);
+    }
+    fn has_bar1_doorbell(&self, _: u32) -> bool {
+        self.bar1_doorbell.is_some()
     }
     fn map_doorbell(
         &mut self,
         _: u32,
         offset: u64,
         _length: u64,
-        _descriptor: i32,
+        target: memory::DoorbellTarget,
     ) -> Result<u64, NvStatus> {
-        self.bar1_doorbell
-            .map(|base| base + offset)
-            .ok_or(status::NOT_SUPPORTED)
+        self.bar1_map_calls += 1;
+        if let Some(error) = self.bar1_map_error {
+            return Err(error);
+        }
+        let base = self.bar1_doorbell.ok_or(status::NOT_SUPPORTED)?;
+        match target {
+            memory::DoorbellTarget::User(_) | memory::DoorbellTarget::Physical => Ok(base + offset),
+            memory::DoorbellTarget::Kernel => Ok(0xffff_d000_0000_0000 + offset),
+        }
     }
     fn kernel_write(&mut self, _: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         if self.busy_write {
@@ -1104,6 +1125,10 @@ fn v100() -> Gpu {
 
 impl World {
     fn bare() -> Self {
+        Self::bare_for_owner(0x1000)
+    }
+
+    fn bare_for_owner(owner: u64) -> Self {
         let mut node = Box::new(Node::new());
         node.gpus.add(v100()).unwrap();
         node.gpu_open(0).unwrap();
@@ -1112,7 +1137,7 @@ impl World {
             engine: RecordingEngine::default(),
             os: TestOs::default(),
             who: Caller {
-                owner: 0x1000,
+                owner,
                 pid: 0,
                 admin: false,
                 gpu_access: 1,
@@ -1120,7 +1145,7 @@ impl World {
             },
             client: 0,
         };
-        world.client = world.root(0x1000);
+        world.client = world.root(owner);
         world
     }
 
@@ -7361,6 +7386,106 @@ fn gp102_allocates_pascal_dma_copy_a_under_grouped_and_direct_channels() {
     );
 }
 
+fn assert_address_space(world: &mut World, handle: u32, flags: u32, expected: u32) {
+    let mut params = [0u8; 12];
+    put(&mut params, 0, handle);
+    put(&mut params, 4, flags);
+    let (result, reply) = world.control(world.client, memory::CMD_ADDR_SPACE_TYPE, &params);
+    put(&mut params, 8, expected);
+    assert_eq!(result, 0);
+    assert_eq!(reply[..12], params);
+}
+
+fn register_map_request(client: u32, handle: u32, len: u64, flags: u32) -> [u8; 0x38] {
+    let mut map = [0u8; 0x38];
+    put(&mut map, 0, client);
+    put(&mut map, 4, SUBDEVICE);
+    put(&mut map, 8, handle);
+    map[24..32].copy_from_slice(&len.to_le_bytes());
+    put(&mut map, 48, 5);
+    put(&mut map, 44, flags);
+    map
+}
+
+fn unmap_register_window(world: &mut World, handle: u32, expected_addr: u64) {
+    let client = world.client;
+    let mut unmap = [0u8; 0x20];
+    put(&mut unmap, 0, client);
+    put(&mut unmap, 4, SUBDEVICE);
+    put(&mut unmap, 8, handle);
+    unmap[16..24].copy_from_slice(&expected_addr.to_le_bytes());
+    let (rc, out, _) = world.call(
+        &world.who.clone(),
+        escape::RM_UNMAP_MEMORY,
+        true,
+        &unmap,
+        &[],
+        &mut [],
+    );
+    assert_eq!((rc, word(&out, 24)), (0, 0));
+}
+
+#[test]
+fn usermode_doorbell_kernel() {
+    let mut world = World::bare_for_owner(super::server::KERNEL_MODESET_OWNER);
+    world.populate(world.client);
+    let handle = 0x5c00_0080;
+    world.os.bar1_doorbell = Some(0xd000_0000);
+    assert_eq!(world.alloc(SUBDEVICE, handle, 0xc661, &[1, 0]).0, 0);
+    assert_address_space(&mut world, handle, 0, memory::ADDR_SPACE_FBMEM);
+    let mut map = register_map_request(world.client, handle, 0x1000, 0);
+    put(&mut map, 16, 0x1000);
+    let issue = |world: &mut World, flags| {
+        let mut request = map;
+        put(&mut request, 44, flags);
+        let (rc, out, _) = world.call(
+            &world.who.clone(),
+            escape::RM_MAP_MEMORY,
+            true,
+            &request,
+            &[],
+            &mut [],
+        );
+        assert_eq!(rc, 0);
+        (
+            word(&out, 40),
+            u64::from_le_bytes(out[32..40].try_into().unwrap()),
+            word(&out, 44),
+        )
+    };
+    world.os.bar1_map_error = Some(NvStatus(0xffff));
+    assert_eq!(issue(&mut world, 0).0, 0xffff);
+    assert_eq!(world.node.classes.memory.mappings.count(), 0);
+    world.os.bar1_map_error = None;
+    // MEM_SPACE_USER returns the physical address. Only kernel VAs own an ioremap.
+    let va = 0xffff_d000_0000_1000u64;
+    let targets = [(0x4000, 0xd000_1000u64), (0, va)];
+    for (flags, address) in targets {
+        assert_eq!(issue(&mut world, flags), (0, address, 0x0081_0000 | flags));
+        unmap_register_window(&mut world, handle, address);
+    }
+    assert_eq!(world.os.io_unmaps, [va]);
+    let map_pair = |world: &mut World| {
+        for (flags, _) in targets {
+            assert_eq!(issue(world, flags).0, 0);
+        }
+    };
+    // Runtime stop must retire both records before the BAR1 page goes away.
+    map_pair(&mut world);
+    world
+        .node
+        .classes
+        .memory
+        .release_bar1_mappings_for_gpu(&mut world.os, GPU);
+    assert_eq!(world.node.classes.memory.mappings.count(), 0);
+    assert_eq!(world.os.io_unmaps, [va, va]);
+    // Object destruction owns the last outstanding mapping pair.
+    map_pair(&mut world);
+    assert_eq!(world.free(handle), 0);
+    assert_eq!(world.os.bar0_map_calls, 0);
+    assert_eq!(world.os.io_unmaps, [va, va, va]);
+}
+
 #[test]
 fn register_windows_usermode_and_subdevice_master() {
     let mut world = World::new();
@@ -7382,10 +7507,7 @@ fn register_windows_usermode_and_subdevice_master() {
     );
     // 0xd01 reports ADDR_SPACE_REGMEM (3) for both.
     for handle in [usermode, master] {
-        let mut params = [0u8; 12];
-        put(&mut params, 0, handle);
-        let (result, reply) = world.control(client, memory::CMD_ADDR_SPACE_TYPE, &params);
-        assert_eq!((result, word(&reply, 8)), (0, memory::ADDR_SPACE_REGMEM));
+        assert_address_space(&mut world, handle, 0, memory::ADDR_SPACE_REGMEM);
     }
     // 0x90e60101 returns NV_PMC_INTR_0 (0x100), ECC mask (0x0200_3000), NVLINK mask (0x0040_0000).
     let (result, reply) = world.control(master, memory::CMD_MASTER_ERROR_INTR, &[0u8; 16]);
@@ -7404,12 +7526,7 @@ fn register_windows_usermode_and_subdevice_master() {
         (usermode, 0x1_0000u64, 0xec81_0000u64),
         (master, 0x1000u64, 0xec00_0000u64),
     ] {
-        let mut map = [0u8; 0x38];
-        put(&mut map, 0, client);
-        put(&mut map, 4, SUBDEVICE);
-        put(&mut map, 8, handle);
-        map[24..32].copy_from_slice(&len.to_le_bytes());
-        put(&mut map, 48, 5);
+        let map = register_map_request(client, handle, len, 0);
         let (rc, out, _) = world.call(
             &world.who.clone(),
             escape::RM_MAP_MEMORY,
@@ -7425,61 +7542,99 @@ fn register_windows_usermode_and_subdevice_master() {
             expected_addr
         );
         assert_eq!((word(&out, 44) >> 23) & 7, 6);
-        let mut unmap = [0u8; 0x20];
-        put(&mut unmap, 0, client);
-        put(&mut unmap, 4, SUBDEVICE);
-        put(&mut unmap, 8, handle);
-        unmap[16..24].copy_from_slice(&expected_addr.to_le_bytes());
-        let (rc, out, _) = world.call(
-            &world.who.clone(),
-            escape::RM_UNMAP_MEMORY,
-            true,
-            &unmap,
-            &[],
-            &mut [],
-        );
-        assert_eq!((rc, word(&out, 24)), (0, 0));
+        unmap_register_window(&mut world, handle, expected_addr);
     }
 }
 
 /// `NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`: the doorbell is mapped from BAR1 where there is one, else from BAR0.
 #[test]
 fn usermode_doorbell_in_bar1() {
-    for (bar1_mapping, bar1_doorbell, expected) in [
-        (1u8, Some(0xd000_0000u64), 0xd000_0000u64),
-        (0, Some(0xd000_0000), 0xec81_0000),
-        (1, None, 0xec81_0000),
+    check_user_doorbell_layout(None);
+    check_user_doorbell_layout(Some(b"620.73.04"));
+    check_user_doorbell_layout(Some(b"620.85.02"));
+}
+
+fn check_user_doorbell_layout(version: Option<&[u8]>) {
+    use memory::{ADDR_SPACE_FBMEM as FB, ADDR_SPACE_REGMEM as REG};
+    let doorbell = Some(0xd000_0000u64);
+    // Stock GB203 620.73.04 traces: maps 84 and 162 are reflected, BAR0 81 and 159 are not.
+    let (class, sent, reflected, register) = if version.is_some() {
+        (0xc661, 0x80002, 0x90002, 0x80002)
+    } else {
+        (0xc761, 0, 0x0081_0000, 0x0300_0000)
+    };
+    for (bar1_mapping, bar1_doorbell, space, expected, returned) in [
+        (1, doorbell, FB, 0xd000_0000, reflected),
+        (0, doorbell, REG, 0xec81_0000, register),
+        (1, None, REG, 0xec81_0000, register),
     ] {
         let mut world = World::new();
+        if let Some(build) = version {
+            world
+                .node
+                .configure_version_for_test(false, true, b"580.178.04");
+            assert_eq!(
+                world
+                    .node
+                    .hint_caller_build_version(world.who.owner, 0, build),
+                0
+            );
+        }
         world.os.bar1_doorbell = bar1_doorbell;
         let usermode = 0x5c00_0080;
         assert_eq!(
             world
-                .alloc(SUBDEVICE, usermode, 0xc761, &[bar1_mapping, 0])
+                .alloc(SUBDEVICE, usermode, class, &[bar1_mapping, 0])
                 .0,
             0
         );
-        let mut map = [0u8; 0x38];
-        put(&mut map, 0, world.client);
-        put(&mut map, 4, SUBDEVICE);
-        put(&mut map, 8, usermode);
-        map[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
-        put(&mut map, 48, 5);
-        let (rc, out, _) = world.call(
-            &world.who.clone(),
-            escape::RM_MAP_MEMORY,
-            true,
-            &map,
-            &[],
-            &mut [],
-        );
+        // Availability changing after allocation must not change the descriptor.
+        if bar1_doorbell.is_none() {
+            world.os.bar1_doorbell = doorbell;
+        }
+        // libcuda selects UPDATE_DEVICE_MAPPING_INFO from this reply before MAP_MEMORY.
+        assert_address_space(&mut world, usermode, sent, space);
+        let map = register_map_request(world.client, usermode, 0x1_0000, sent);
+        let map_window = |world: &mut World| {
+            world.call(
+                &world.who.clone(),
+                escape::RM_MAP_MEMORY,
+                true,
+                &map,
+                &[],
+                &mut [],
+            )
+        };
+        let fail_map = |world: &mut World, error: NvStatus| {
+            let (rc, failed, _) = map_window(world);
+            assert_eq!((rc, word(&failed, 40)), (0, error.0));
+            assert_eq!(&failed[32..40], &map[32..40]);
+            assert_eq!(world.node.classes.memory.mappings.count(), 0);
+            assert_eq!(world.node.classes.memory.mappings.free_after_hint(1), 1);
+            assert_address_space(world, usermode, sent, space);
+        };
+        if space == FB {
+            // Neither a disappearing page nor an OS error may cause a BAR0 fallback.
+            world.os.bar1_doorbell = None;
+            fail_map(&mut world, status::NOT_SUPPORTED);
+            world.os.bar1_doorbell = doorbell;
+            world.os.bar1_map_error = Some(status::INSUFFICIENT_RESOURCES);
+            fail_map(&mut world, status::INSUFFICIENT_RESOURCES);
+            world.os.bar1_map_error = None;
+            assert_eq!(world.os.bar0_map_calls, 0);
+        } else {
+            world.os.bar0_map_error = Some(status::NO_MEMORY);
+            fail_map(&mut world, status::NO_MEMORY);
+            world.os.bar0_map_error = None;
+            assert_eq!(world.os.bar1_map_calls, 0);
+        }
+        let (rc, out, _) = map_window(&mut world);
         assert_eq!((rc, word(&out, 40)), (0, 0));
         assert_eq!(
             u64::from_le_bytes(out[32..40].try_into().unwrap()),
             expected
         );
-        // a register mapping either way: uncached
-        assert_eq!((word(&out, 44) >> 23) & 7, 6);
+        assert_eq!(word(&out, 44), returned);
     }
 }
 
@@ -9375,11 +9530,11 @@ fn channel_map_refuses_userd_memory_on_another_gpu() {
     assert!(world.os.video_maps.is_empty());
 }
 
-#[test]
-fn video_map_refuses_an_exhausted_cpu_pin_slab() {
-    let world = World::new();
+type LimitedMapNode = ControlNode<8, 256, super::slab::LimitedAlloc<2>>;
+
+fn limited_map_node(world: &World, object: memory::Object) -> Box<LimitedMapNode> {
     let client = world.client;
-    let mut node = Box::new(ControlNode::<8, 256, super::slab::LimitedAlloc<2>>::new());
+    let mut node = Box::new(LimitedMapNode::new());
     let call = Call {
         caller: world.who,
         escape: escape::RM_ALLOC,
@@ -9394,13 +9549,81 @@ fn video_map_refuses_an_exhausted_cpu_pin_slab() {
         0
     );
     assert_eq!(word(&root, 40), 0);
-    for handle in [DEVICE, USERD] {
+    for handle in [DEVICE, object.handle] {
         node.classes
             .insert_entry(world.node.classes.find(client, handle).unwrap())
             .unwrap();
     }
-    let object = world.node.classes.memory.find(client, USERD).unwrap();
     node.classes.memory.insert(object).unwrap();
+    node
+}
+
+#[test]
+fn usermode_doorbell_reserves_mapping_before_os_map() {
+    check_register_map_capacity(1, memory::ADDR_SPACE_FBMEM, 0xd000_0000);
+    check_register_map_capacity(0, memory::ADDR_SPACE_REGMEM, 0xec81_0000);
+}
+
+fn check_register_map_capacity(bar1: u8, space: u32, expected: u64) {
+    let mut world = World::new();
+    let client = world.client;
+    let handle = 0x5c00_0080;
+    world.os.bar1_doorbell = Some(0xd000_0000);
+    assert_eq!(world.alloc(SUBDEVICE, handle, 0xc661, &[bar1, 0]).0, 0);
+    assert_address_space(&mut world, handle, 0x80002, space);
+    let mut node = limited_map_node(
+        &world,
+        world.node.classes.memory.find(client, handle).unwrap(),
+    );
+    let map = |node: &mut LimitedMapNode, os: &mut TestOs| {
+        user_video_map_status(node, os, world.who, client, handle, 0x1_0000)
+    };
+    let moved = 0x7f00_0000_1000u64;
+    let mut request = [0u8; 0x28];
+    put(&mut request, 0, client);
+    put(&mut request, 4, DEVICE);
+    put(&mut request, 8, handle);
+    let mut call = Call {
+        caller: world.who,
+        escape: escape::RM_UPDATE_DEVICE_MAPPING_INFO,
+        control_node: true,
+    };
+    for address in [moved, moved + 0x1_0000] {
+        assert_eq!(map(&mut node, &mut world.os), status::OK);
+        request[16..24].copy_from_slice(&expected.to_le_bytes());
+        request[24..32].copy_from_slice(&address.to_le_bytes());
+        assert_eq!(
+            node.execute(&call, &mut request, &mut [], &mut UserWrites::default()),
+            0
+        );
+        assert_eq!(word(&request, 32), 0);
+    }
+    // Both records are in use. No mmap context may be attached to the file.
+    assert_eq!(map(&mut node, &mut world.os), status::NO_MEMORY);
+    assert_eq!(world.os.bar1_map_calls + world.os.bar0_map_calls, 2);
+
+    call.escape = escape::RM_UNMAP_MEMORY;
+    request[16..24].copy_from_slice(&moved.to_le_bytes());
+    assert_eq!(
+        node.execute(
+            &call,
+            &mut request[..0x20],
+            &mut [],
+            &mut UserWrites::default()
+        ),
+        0
+    );
+    assert_eq!(word(&request, 24), 0);
+    assert_eq!(map(&mut node, &mut world.os), status::OK);
+    assert_eq!(node.classes.memory.mappings.count(), 2);
+}
+
+#[test]
+fn video_map_refuses_an_exhausted_cpu_pin_slab() {
+    let world = World::new();
+    let client = world.client;
+    let object = world.node.classes.memory.find(client, USERD).unwrap();
+    let mut node = limited_map_node(&world, object);
     for owner in [1, 2] {
         let slot = node.classes.memory.reserve_cpu_map_pin().unwrap();
         node.classes

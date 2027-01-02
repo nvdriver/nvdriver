@@ -16603,13 +16603,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// 0xc361 (`VOLTA_USERMODE_A`, `_nv059710rm`) and 0x90e6 (`GF100_SUBDEVICE_MASTER`,
     /// `_nv029257rm`): BAR0 register-window objects under a subdevice.
+    /// Hopper and later usermode objects can select the BAR1 doorbell instead.
     fn register_window(
         &mut self,
         object: &ObjectRef,
         offset: u64,
         bytes: u64,
         write_only: bool,
-        bar1: bool,
+        request_bar1: bool,
         compat_window: bool,
     ) -> NvStatus {
         let Some(device) = self
@@ -16640,7 +16641,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     offset,
                     bytes,
                     write_only,
-                    bar1,
+                    // usrmodeConstruct_IMPL selects the descriptor once, before
+                    // GET_ADDR_SPACE_TYPE and MAP_MEMORY can observe it.
+                    bar1: request_bar1 && self.os.has_bar1_doorbell(device.gpu_id),
                     compat_window,
                 },
                 p2p: 0,
@@ -17302,8 +17305,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0xd01 `NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE` (`_nv019591rm`): the address
-    /// space behind an object of the client. Register windows (0xc361, 0x90e6) have no
-    /// class here yet.
+    /// space used to map an object of the client (`memGetMapAddrSpace_IMPL`).
     fn address_space_type(&self, client: u32, params: &mut [u8]) -> NvStatus {
         let handle = get(params, 0);
         if handle == client {
@@ -17319,7 +17321,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .find(client, handle)
                 .map(|object| object.backing)
             {
-                Some(Backing::Video { .. }) => memory::ADDR_SPACE_FBMEM,
+                // kbusGetEffectiveAddressSpace_GM107 (_nv039410rm) treats
+                // MAP_SYSCOH_OVER_BAR1 as FBMEM, including usermode doorbells.
+                Some(Backing::Video { .. } | Backing::Register { bar1: true, .. }) => {
+                    memory::ADDR_SPACE_FBMEM
+                }
                 Some(Backing::Register { .. }) => memory::ADDR_SPACE_REGMEM,
                 Some(Backing::System { .. } | Backing::UserPages { .. }) => {
                     memory::ADDR_SPACE_SYSMEM
@@ -18257,13 +18263,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         Backing::Video { .. } => {
                             memory::release_video_mapping(os, memory.gpu, mapping);
                         }
-                        Backing::Register { .. } => {
-                            if mapping.kernel {
-                                os.kernel_unmap_io(mapping.address);
-                            } else {
-                                os.unmap_register(memory.gpu, mapping.address);
-                            }
-                        }
+                        Backing::Register { .. } => mapping.release_register(os),
                         _ => {}
                     }
                 });

@@ -4478,7 +4478,7 @@ static bool nv_rs_dyn_bar1_file_busy(struct nv_rs_rmapi_file *context);
 static bool nv_rs_gpu_file_map_busy(struct nv_rs_rmapi_file *context);
 static void nv_rs_rmapi_dyn_bar1_exit_drain(void);
 u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address);
-u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *address);
+u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, bool bar1, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *phys_out);
 u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out);
@@ -11633,13 +11633,22 @@ u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address
     return rc;
 }
 
-/* Kernel-mode NvRmMapMemory (NVOS33) for BAR0 register windows (e.g. DispSfUser
- * and NvDisplay Core/Window/Cursor channels mapped by stock nvidia-modeset.ko). */
-u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *address)
+/* Kernel NVOS33. Both register apertures are uncached, including the dedicated
+ * BAR1 doorbell. Only video memory uses write combining. */
+enum nv_rs_kernel_window {
+    NV_RS_MAP_BAR0,
+    NV_RS_MAP_BAR1_DOORBELL,
+    NV_RS_MAP_BAR1_VIDEO,
+    NV_RS_MAP_BAR1_PHYS,
+};
+
+static u32 nv_rs_rmapi_kernel_map_window(u32 gpu_id, u64 offset, u64 length,
+                                         enum nv_rs_kernel_window window, u64 *address)
 {
     struct pci_dev *pdev;
-    resource_size_t bar0_start, bar0_len;
+    resource_size_t start, size;
     void __iomem *va;
+    int bar;
     u32 rc = 0;
 
     if (!address || !length)
@@ -11647,15 +11656,23 @@ u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *
     pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
     if (!pdev)
         return NV_RS_STATUS_OBJECT_NOT_FOUND;
-    bar0_start = pci_resource_start(pdev, 0);
-    bar0_len = pci_resource_len(pdev, 0);
-    if (!bar0_start || offset > (u64)bar0_len || length > (u64)bar0_len - offset) {
+    bar = window == NV_RS_MAP_BAR0 ? 0 : nv_rs_pci_bar_index(pdev, 1);
+    start = pci_resource_start(pdev, bar);
+    size = pci_resource_len(pdev, bar);
+    if (!start || offset > (u64)size || length > (u64)size - offset) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
         goto out_put;
     }
-    va = ioremap(bar0_start + offset, length);
+    if (window == NV_RS_MAP_BAR1_PHYS) {
+        *address = (u64)start + offset;
+        goto out_put;
+    }
+    va = window == NV_RS_MAP_BAR1_VIDEO ? ioremap_wc(start + offset, length)
+                                        : ioremap(start + offset, length);
     if (!va) {
-        rc = NV_RS_STATUS_NO_MEMORY;
+        /* 580 osMapPciMemoryKernel64 (_nv049744rm) reports NV_ERR_GENERIC
+         * for a failed BAR1 doorbell ioremap. Preserve the existing BAR0/video status. */
+        rc = window == NV_RS_MAP_BAR1_DOORBELL ? 0xffff : NV_RS_STATUS_NO_MEMORY;
         goto out_put;
     }
     *address = (u64)(uintptr_t)va;
@@ -11664,57 +11681,20 @@ out_put:
     return rc;
 }
 
-/* Kernel-mode NvRmMapMemory (NVOS33) for BAR1 video memory (ioremap_wc). */
+u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, bool bar1, u64 *address)
+{
+    return nv_rs_rmapi_kernel_map_window(gpu_id, offset, length,
+                                        bar1 ? NV_RS_MAP_BAR1_DOORBELL : NV_RS_MAP_BAR0, address);
+}
+
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address)
 {
-    struct pci_dev *pdev;
-    resource_size_t bar1_start, bar1_len;
-    void __iomem *va;
-    u32 rc = 0;
-
-    if (!address || !length)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
-    pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
-    if (!pdev)
-        return NV_RS_STATUS_OBJECT_NOT_FOUND;
-    bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
-    bar1_len = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1));
-    if (!bar1_start || offset > (u64)bar1_len || length > (u64)bar1_len - offset) {
-        rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        goto out_put;
-    }
-    va = ioremap_wc(bar1_start + offset, length);
-    if (!va) {
-        rc = NV_RS_STATUS_NO_MEMORY;
-        goto out_put;
-    }
-    *address = (u64)(uintptr_t)va;
-out_put:
-    pci_dev_put(pdev);
-    return rc;
+    return nv_rs_rmapi_kernel_map_window(gpu_id, offset, length, NV_RS_MAP_BAR1_VIDEO, address);
 }
 
 u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *phys_out)
 {
-    struct pci_dev *pdev;
-    resource_size_t bar1_start, bar1_len;
-    u32 rc = 0;
-
-    if (!phys_out || !length)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
-    pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
-    if (!pdev)
-        return NV_RS_STATUS_OBJECT_NOT_FOUND;
-    bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
-    bar1_len = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1));
-    if (!bar1_start || offset > (u64)bar1_len || length > (u64)bar1_len - offset) {
-        rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        goto out_put;
-    }
-    *phys_out = (u64)bar1_start + offset;
-out_put:
-    pci_dev_put(pdev);
-    return rc;
+    return nv_rs_rmapi_kernel_map_window(gpu_id, offset, length, NV_RS_MAP_BAR1_PHYS, phys_out);
 }
 
 /* Syncs any active `needs_sync` streaming DMA mapping covering the physical page at `offset`

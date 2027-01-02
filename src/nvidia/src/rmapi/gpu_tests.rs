@@ -81,6 +81,16 @@ fn escape_call(
     request: &[u8],
     params: &mut Vec<u8>,
 ) -> (i32, Vec<u8>) {
+    escape_call_with_os(node, &mut super::memory::NoOs, call, request, params)
+}
+
+fn escape_call_with_os(
+    node: &mut Node,
+    os: &mut dyn super::memory::OsMemory,
+    call: &Call,
+    request: &[u8],
+    params: &mut Vec<u8>,
+) -> (i32, Vec<u8>) {
     let mut top = request.to_vec();
     let mut writes = UserWrites::default();
     let result = match node.prepare(call, &mut top) {
@@ -88,7 +98,7 @@ fn escape_call(
         Step::Copy { len, .. } => {
             // The oracle's user buffer is followed by zeroed slack.
             params.resize(params.len().max(len), 0);
-            node.execute(call, &mut top, &mut params[..len], &mut writes)
+            node.execute_with(os, call, &mut top, &mut params[..len], &mut writes)
         }
     };
     (result, top)
@@ -9451,7 +9461,14 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
             control_node: true,
         };
         let mut p = params.to_vec();
-        let (rc, top) = escape_call(node, &call, &req, &mut p);
+        let (rc, top) = if class == 0xc761 {
+            // The GB205 below has a doorbell page. The default NoOs exposes only BAR0.
+            let mut os = super::channel_tests::TestOs::default();
+            os.bar1_doorbell = Some(0xd000_0000);
+            escape_call_with_os(node, &mut os, &call, &req, &mut p)
+        } else {
+            escape_call(node, &call, &req, &mut p)
+        };
         assert_eq!(rc, 0);
         word(&top, 40)
     };
