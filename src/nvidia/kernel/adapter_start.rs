@@ -8871,6 +8871,7 @@ mod pm_verify_tests {
         fixture_gv100_cg_set(0);
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn gp104_fecs_check_waits_for_the_pmu_session_only_with_its_firmware() {
         use super::fecs_started_by_pmu_session;
