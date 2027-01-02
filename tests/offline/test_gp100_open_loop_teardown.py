@@ -107,8 +107,17 @@ class OpenLoopTeardownTest(unittest.TestCase):
             with self.subTest(blocked=blocked):
                 self.assertLess(aer.index(blocked), stop.start())
         # A restore that did not work refuses the card until the module is reloaded.
-        retire = rust_function(SIGNED_GR.read_text(), "retire_with")
+        signed_gr = SIGNED_GR.read_text()
+        retire = rust_function(signed_gr, "retire_with")
         self.assertRegex(retire, r"if clocks\.is_err\(\) \{[^}]*refuse\(pci, Stop::Restore\);")
+        # Without register access the retirement cannot run at all: `not_released` refuses the card.
+        slot = rust_function(ADAPTER_START.read_text(), "retire_signed_gr_with")
+        self.assertRegex(
+            slot,
+            r"match unsafe \{ lease\.lock_register_io\(\) \}[\s\S]*Err\(error\) => \{\s*"
+            r"crate::gp100_signed_gr::not_released\(lease\.pci_token\(\), error\);",
+        )
+        self.assertIn("refuse(pci, Stop::Restore);", rust_function(signed_gr, "not_released"))
         # The documents say so instead of promising the clocks back after every AER.
         for doc in ("docs/MODULE_PARAMETERS.md", "docs/STOCK_DIVERGENCES.md"):
             text = " ".join((ROOT / doc).read_text().split())
