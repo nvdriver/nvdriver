@@ -2686,6 +2686,15 @@ impl Ga10xGpu {
         }
     }
 
+    /// The group known as `from` is known as `to` now: the queued RCs of its freed channels follow it
+    /// ([`crate::ga10x_gsp::Ga10xGsp::regroup_rc_notify`]).
+    pub(crate) fn regroup_rc_notify(&mut self, from: (u32, u32), to: (u32, u32)) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).regroup_rc_notify(from, to) };
+        }
+    }
+
     /// A member of `client`'s TSG `tsg` with `alloc_seq` `seq` and no notifier backing is freed or retired on the
     /// host: the waiting RCs that reach that TSG ([`crate::ga10x_objects::rc_reaches_tsg`]) stop there
     /// (`Ga10xGsp::gate_rc_notify`).

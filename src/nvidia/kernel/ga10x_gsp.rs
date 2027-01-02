@@ -1352,6 +1352,12 @@ pub(crate) struct GoneChannel {
     /// Its TSG handle, 0 without one: a TSG-scope record still reaches the surviving members (where the walk stops
     /// is [`RcNotify::tsg_gate`]).
     pub tsg: u32,
+    /// The group `tsg` named, by the handle it is known by everywhere (`Objects::group_key`: its record's own
+    /// `(client, handle)`): what the walk and the gate match, so a record still reaches the surviving members after the
+    /// handle the channel was made under goes ([`Ga10xGsp::regroup_rc_notify`] follows a hand-over). `client` stays
+    /// the channel's own, for its own wakes.
+    pub group_client: u32,
+    pub group_tsg: u32,
     /// Slot 0 of its error notifier had backing: `krcErrorSetNotifier` would have written it rather than stopping
     /// with `NV_ERR_OBJECT_NOT_FOUND`.
     pub backed: bool,
@@ -4206,6 +4212,20 @@ impl Ga10xGsp {
             for rc in waiting.iter_mut().filter(|rc| rc.names(chid, inst)) {
                 rc.channel_gone = true;
                 rc.gone = gone;
+            }
+        }
+    }
+
+    /// The group known as `from` is known as `to` now (its record moved to a duplicate's handle when `from` went): the
+    /// queued records of its freed channels follow it ([`GoneChannel::group_client`]). `to` is `(0, 0)` when the
+    /// group is gone: they then reach no group, whatever takes the handle later.
+    pub(crate) fn regroup_rc_notify(&mut self, from: (u32, u32), to: (u32, u32)) {
+        let head = self.rc_notify_head;
+        if let Some(waiting) = self.rc_notify.0.as_mut_slice().get_mut(head..) {
+            for rc in waiting.iter_mut() {
+                if rc.channel_gone && rc.gone.group_tsg != 0 && (rc.gone.group_client, rc.gone.group_tsg) == from {
+                    (rc.gone.group_client, rc.gone.group_tsg) = to;
+                }
             }
         }
     }

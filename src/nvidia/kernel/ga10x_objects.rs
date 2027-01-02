@@ -47,6 +47,9 @@ const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
 // for want of an entry while its channels are live
 const _: () = assert!(MAX_CHAN <= nv_rs_core::uvm::r620_service::INSTANCE_TABLE_ENTRIES);
 const MAX_SHARE: usize = 1024;
+/// Duplicates of channel groups (`NV_ESC_RM_DUP_OBJECT` of a `0xa06c`) the GPU tracks at once: an MPS client dups the
+/// server's group for each context it makes.
+const MAX_TSG_DUP: usize = 256;
 /// VA spaces of a GPU, the duplicates included. A Vulkan client holds three or so (its own and those its device
 /// duplicates); with 256, 96 concurrent clients on one GPU ran out and DUP_OBJECT answered `NO_MEMORY`, where stock
 /// has no such table. As many as channel-group shares.
@@ -136,6 +139,11 @@ struct Tsg {
     privileged: bool,
     engine: u32,
     vas: u32,
+    /// Where `vas` resolves ([`Tsg::vas_owner`]): the client it is a handle of and that client's `Device` the group
+    /// was made under, whose default VA space a `0` stands for. Set when the group is made; a hand-over to a
+    /// duplicate's handle does not move it (`Objects::tsg_hand_over`). `0`: the record's own client and handle.
+    vas_client: u32,
+    vas_anchor: u32,
     mthd_size: u32,
     mthd: [u64; 2],
     mthd_promoted: bool,
@@ -154,11 +162,36 @@ struct Tsg {
     h_error: u32,
 }
 
+/// A duplicate of a channel group under another handle (`NV_ESC_RM_DUP_OBJECT`, `0xa06c`). Stock's copy construct
+/// (`kchangrpapiCopyConstruct_IMPL`, 580.178.04 `kernel_channel_group_api.c:668-694`) gives the new `KernelChannelGroupApi`
+/// the source's `KernelChannelGroup` and takes a reference on it: context shares and channels made under either handle
+/// share one group, its subcontext ids and its context buffers, and the group lives until its last handle goes.
+#[derive(Clone, Copy)]
+struct TsgDup {
+    client: u32,
+    handle: u32,
+    /// The handle of the group's record (`Tsg::client`, `Tsg::handle`).
+    src_client: u32,
+    src_handle: u32,
+}
+
+impl TsgDup {
+    fn is_empty(&self) -> bool {
+        self.handle == 0
+    }
+}
+
 fn promotion_may_own_backing(reply: Result<u32, (i32, bool)>) -> bool {
     reply == Ok(0) || is_ga10x_ambiguous_staged(reply)
 }
 
 impl Tsg {
+    /// `(client, anchor)` to resolve `vas` with (`resolve_space_id`'s client and the object whose ancestor `Device`
+    /// stands for a `0`).
+    fn vas_owner(&self) -> (u32, u32) {
+        if self.vas_client != 0 { (self.vas_client, self.vas_anchor) } else { (self.client, self.handle) }
+    }
+
     fn is_live(&self) -> bool {
         self.lifetime == TsgLifetime::Live
     }
@@ -211,12 +244,25 @@ struct Chan {
     /// Parent TSG handle (`0xa06c`), or `0` for standalone Device-parented channels
     /// (used by NVENC/NVDEC/NVJPG/OFA and non-TSG Vulkan/CUDA clients).
     tsg: u32,
+    /// The group `tsg` named when the channel was made, by the handle it is known by everywhere
+    /// (`Objects::group_key`), and kept current when the group moves to a duplicate's handle: a duplicate's subtree is
+    /// freed from the top, so its handle is gone before its channels are, and they still belong to the group
+    /// (`Objects::chan_group`). `(0, 0)` without a group.
+    group_client: u32,
+    group_tsg: u32,
+    /// The channel's group was released (its last handle went) while the channel lived: it belongs to no group any
+    /// more, and a later group or duplicate under that handle is not its group ([`Objects::chan_group`]).
+    group_released: bool,
     /// Non-zero (`slot + 1`) when a standalone Device-parented GR channel created a local TSG tracking slot.
     internal_tsg_slot: u16,
     /// `NV2080_ENGINE_TYPE_*` for this channel (standalone or TSG).
     engine: u32,
     /// Bound `FERMI_VASPACE_A` handle (from `hContextShare`, `hVASpace`, parent TSG, or `DEV_DEFAULT_VAS`).
     vas: u32,
+    /// The group's original client and Device for an inherited zero handle or a foreign client's VA space.
+    /// `0` selects the channel's own client and handle ([`Chan::vas_owner`]).
+    vas_client: u32,
+    vas_anchor: u32,
     chid: u32,
     inst: u64,
     /// Kernel-owned method buffer for standalone Device-parented channels (`0` when TSG-owned).
@@ -282,6 +328,13 @@ struct Chan {
     /// `NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE` (bit 4) of the allocation flags (`KernelChannel::runqueue`,
     /// `kernel_channel.c:227`): which of its engine's PBDMAs the channel runs on.
     runqueue: u32,
+}
+
+impl Chan {
+    /// `(client, anchor)` to resolve `vas` with, using the group's Device for its default VA space.
+    fn vas_owner(&self) -> (u32, u32) {
+        if self.vas_client != 0 { (self.vas_client, self.vas_anchor) } else { (self.client, self.handle) }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -360,6 +413,8 @@ pub(crate) struct Objects {
     share: [Share; MAX_SHARE],
     /// One past the last occupied `share` slot.
     share_end: usize,
+    /// Other handles of the groups in `tsg` ([`TsgDup`]).
+    tsg_dup: [TsgDup; MAX_TSG_DUP],
     vas: [Vas; MAX_VAS],
     /// One past the last occupied `vas` slot.
     vas_end: usize,
@@ -527,10 +582,134 @@ impl Objects {
         self.vas.iter().position(Vas::is_empty)
     }
 
+    /// The group `client`'s `handle` names: its own record, or the record of the group it is a duplicate of.
     fn tsg(&self, client: u32, handle: u32) -> Option<usize> {
+        self.tsg_record(client, handle).or_else(|| {
+            let d = self.tsg_dup_of(client, handle)?;
+            let d = self.tsg_dup[d];
+            self.tsg_record(d.src_client, d.src_handle)
+        })
+    }
+
+    /// The handle a group is known by everywhere: its record's own `(client, handle)` for a duplicate of it, else
+    /// `(client, handle)` itself (an implicit group, or none).
+    fn group_key(&self, client: u32, handle: u32) -> (u32, u32) {
+        match self.tsg_dup_of(client, handle) {
+            Some(d) => (self.tsg_dup[d].src_client, self.tsg_dup[d].src_handle),
+            None => (client, handle),
+        }
+    }
+
+    /// The group channel `m` belongs to, by the handle it is known by everywhere: the one kept when it was made
+    /// ([`Chan::group_client`]), else (a channel set up without it) its own `tsg` resolved now.
+    fn chan_group(&self, m: &Chan) -> (u32, u32) {
+        if m.group_released {
+            (0, 0)
+        } else if m.group_tsg != 0 {
+            (m.group_client, m.group_tsg)
+        } else {
+            self.group_key(m.client, m.tsg)
+        }
+    }
+
+    /// Whether `client`'s `tsg` and `other_client`'s `other_tsg` name one group (through duplicates too).
+    fn same_group(&self, client: u32, tsg: u32, other_client: u32, other_tsg: u32) -> bool {
+        tsg != 0
+            && other_tsg != 0
+            && ((client, tsg) == (other_client, other_tsg)
+                || self.group_key(client, tsg) == self.group_key(other_client, other_tsg))
+    }
+
+    /// The group whose record is `client`'s `handle` (not a duplicate).
+    fn tsg_record(&self, client: u32, handle: u32) -> Option<usize> {
         self.active_tsgs()
             .iter()
             .position(|t| !t.implicit && t.handle != 0 && t.client == client && t.handle == handle)
+    }
+
+    fn tsg_dup_of(&self, client: u32, handle: u32) -> Option<usize> {
+        if handle == 0 {
+            return None;
+        }
+        self.tsg_dup
+            .iter()
+            .position(|d| d.handle == handle && d.client == client)
+    }
+
+    /// Ends `client`'s duplicate `handle` of a group; the group stays with its other handles.
+    fn tsg_dup_drop(&mut self, client: u32, handle: u32) -> bool {
+        match self.tsg_dup_of(client, handle) {
+            Some(d) => {
+                if let Some(t) = self.tsg_record(self.tsg_dup[d].src_client, self.tsg_dup[d].src_handle) {
+                    self.shares_leave(t, client, handle);
+                }
+                self.tsg_dup[d] = TsgDup {
+                    client: 0,
+                    handle: 0,
+                    src_client: 0,
+                    src_handle: 0,
+                };
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The context shares made under `client`'s `handle` of group `t`, which is going away: their subcontext ids go
+    /// back to the group now, while the handle still names it. Stock frees a handle's children before the handle
+    /// (`clientFreeResource` walks the subtree), so the shares go first there and their ids with them; the route frees
+    /// the group handle first, and a share would no longer find its group by the handle it was made under.
+    fn shares_leave(&mut self, t: usize, client: u32, handle: u32) {
+        for i in 0..self.share_end {
+            let s = self.share[i];
+            if s.handle != 0 && (s.client, s.tsg) == (client, handle) {
+                self.tsg[t].subctx &= !(1u64 << (s.id & 63));
+                self.share[i].tsg = 0;
+            }
+        }
+    }
+
+    /// The group record `t` loses its own handle: when another handle still names the group, the record moves to
+    /// that handle and stays (`true`), as stock's group outlives the `KernelChannelGroupApi` it was made with.
+    fn tsg_hand_over(&mut self, t: usize) -> bool {
+        let (client, handle) = (self.tsg[t].client, self.tsg[t].handle);
+        let Some(heir) = self
+            .tsg_dup
+            .iter()
+            .position(|d| !d.is_empty() && (d.src_client, d.src_handle) == (client, handle))
+        else {
+            return false;
+        };
+        let to = self.tsg_dup[heir];
+        self.shares_leave(t, client, handle);
+        self.tsg_dup[heir] = TsgDup {
+            client: 0,
+            handle: 0,
+            src_client: 0,
+            src_handle: 0,
+        };
+        for d in self.tsg_dup.iter_mut() {
+            if !d.is_empty() && (d.src_client, d.src_handle) == (client, handle) {
+                (d.src_client, d.src_handle) = (to.client, to.handle);
+            }
+        }
+        for i in 0..self.chan_end {
+            let m = &mut self.chan[i];
+            if m.handle != 0 && m.group_tsg != 0 && (m.group_client, m.group_tsg) == (client, handle) {
+                (m.group_client, m.group_tsg) = (to.client, to.handle);
+            }
+        }
+        // `vas` stays a handle of the client the group was made in
+        (self.tsg[t].vas_client, self.tsg[t].vas_anchor) = self.tsg[t].vas_owner();
+        self.tsg[t].client = to.client;
+        self.tsg[t].handle = to.handle;
+        // the duplicate's own group object has no error context (`tsg_error_context`)
+        self.tsg[t].h_error = 0;
+        // `parent` and `lifetime` were those of the handle that went. GSP-RM confirmed the duplicate when it was made,
+        // and its own free, or its device's, reaches it through the route's record of it.
+        self.tsg[t].parent = 0;
+        self.tsg[t].lifetime = TsgLifetime::Live;
+        true
     }
 
     fn live_tsg(&self, client: u32, handle: u32) -> Option<usize> {
@@ -549,8 +728,14 @@ impl Objects {
     /// `hObjectError` when `parent` is one of the client's TSGs, else 0. Stock `kchannelConstruct_IMPL`
     /// (kernel_channel.c:511-517 of 580.178.04) takes `pKernelChannelGroupApi->hErrorContext` for a NULL
     /// `hObjectError`.
+    /// A duplicate's group object starts without one (`kchangrpapiCopyConstruct_IMPL` copies only the shared group,
+    /// 620.85.02 `kernel_channel_group_api.c:722-727`), so a channel made under a duplicate inherits none, and a group
+    /// that moves to a duplicate's handle ([`Self::tsg_hand_over`]) leaves its error context behind with the freed
+    /// handle.
     pub(crate) fn tsg_error_context(&mut self, client: u32, parent: u32) -> u32 {
-        self.live_tsg(client, parent).map_or(0, |t| self.tsg[t].h_error)
+        self.tsg_record(client, parent)
+            .filter(|&t| self.tsg[t].is_live())
+            .map_or(0, |t| self.tsg[t].h_error)
     }
 
     fn chan_tsg(&self, c: usize) -> Option<usize> {
@@ -601,8 +786,9 @@ impl Objects {
             let m = &self.chan[i];
             if m.handle != 0
                 && !m.host_retired
-                && m.client == client
-                && m.tsg == tsg
+                && m.tsg != 0
+                && tsg != 0
+                && self.chan_group(m) == self.group_key(client, tsg)
                 && m.alloc_seq > prev_seq
                 && m.alloc_seq <= limit
                 && next.is_none_or(|(best, _)| m.alloc_seq < best)
@@ -680,7 +866,7 @@ impl Objects {
     /// unconfirmed in GSP-RM and must be reconciled before reuse.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn vf_tsg_free_pending(&self, client: u32, handle: u32) -> bool {
-        self.tsg(client, handle).is_some_and(|i| !self.tsg[i].is_live())
+        self.tsg_record(client, handle).is_some_and(|i| !self.tsg[i].is_live())
     }
 
     /// True when `(client, handle)` names a live non-implicit TSG whose host-owned fault method
@@ -1529,6 +1715,48 @@ pub(crate) fn free_space(g: &mut Ga10xGpu, root: u64) {
     }
 }
 
+/// Whether [`tsg_dup`] can record a duplicate of `src_client`'s `src_object` as `dst_client`'s `dst_object`: asked
+/// before GSP-RM makes it, so a duplicate GSP-RM made is never left without its record.
+pub(crate) fn tsg_dup_possible(
+    g: &mut Ga10xGpu,
+    src_client: u32,
+    src_object: u32,
+    dst_client: u32,
+    dst_object: u32,
+) -> Result<(), i32> {
+    g.objs.tsg(src_client, src_object).ok_or(EINVAL)?;
+    if dst_object == 0 || g.objs.tsg(dst_client, dst_object).is_some() {
+        return Err(EINVAL);
+    }
+    if !g.objs.tsg_dup.iter().any(TsgDup::is_empty) {
+        return Err(ENOSPC);
+    }
+    Ok(())
+}
+
+/// `NV_ESC_RM_DUP_OBJECT` of a channel group made `dst_client`'s `dst_object` a handle of `src_client`'s
+/// `src_object` in GSP-RM: record it, so context shares and channels made under the new handle join the group
+/// ([`TsgDup`]). `Err` when `src_object` names no group here or the table is full.
+#[inline(never)]
+pub(crate) fn tsg_dup(
+    g: &mut Ga10xGpu,
+    src_client: u32,
+    src_object: u32,
+    dst_client: u32,
+    dst_object: u32,
+) -> Result<(), i32> {
+    tsg_dup_possible(g, src_client, src_object, dst_client, dst_object)?;
+    let t = g.objs.tsg(src_client, src_object).ok_or(EINVAL)?;
+    let slot = g.objs.tsg_dup.iter().position(TsgDup::is_empty).ok_or(ENOSPC)?;
+    g.objs.tsg_dup[slot] = TsgDup {
+        client: dst_client,
+        handle: dst_object,
+        src_client: g.objs.tsg[t].client,
+        src_handle: g.objs.tsg[t].handle,
+    };
+    Ok(())
+}
+
 #[inline(never)]
 pub(crate) fn vas_dup(
     g: &mut Ga10xGpu,
@@ -1788,7 +2016,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
         g.objs.chan[i].host_retired = true;
         // No lookup finds the channel from here on: the queued RCs lose it now, as at a release that is not deferred
         let c = g.objs.chan[i];
-        queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&c));
+        queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, &c));
         // The Falcon context goes now: the VA space it is mapped in can be freed before UVM's last release.
         let falcon = chan_take_falcon(g, i);
         g.mem.retire_channel_pages(&[falcon]);
@@ -1807,7 +2035,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     );
     g.xid_channel_freed(c.chid, c.process);
     // an RC still queued for this channel keeps what its handler needs of it and names no channel any more
-    queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&c));
+    queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, &c));
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
@@ -1821,9 +2049,12 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.client = 0;
     c.parent = 0;
     c.tsg = 0;
+    (c.group_client, c.group_tsg) = (0, 0);
+    c.group_released = false;
     c.internal_tsg_slot = 0;
     c.engine = 0;
     c.vas = 0;
+    (c.vas_client, c.vas_anchor) = (0, 0);
     c.own_mthd = 0;
     c.own_mthd_size = 0;
     c.err = 0;
@@ -1919,6 +2150,27 @@ fn release_gr_backing(
 }
 
 fn tsg_release(g: &mut Ga10xGpu, i: usize) {
+    // no duplicate outlives the group's record: a later group under the same handle is not the one they named
+    let (client, handle) = (g.objs.tsg[i].client, g.objs.tsg[i].handle);
+    // nor do the queued records of its freed channels, or its channels still being torn down (`drop_subtree`
+    // releases the group before them): a later group or duplicate under the handle is not theirs
+    g.regroup_rc_notify((client, handle), (0, 0));
+    for c in 0..g.objs.chan_end {
+        let m = g.objs.chan[c];
+        if m.handle != 0 && m.tsg != 0 && g.objs.chan_group(&m) == (client, handle) {
+            g.objs.chan[c].group_released = true;
+        }
+    }
+    for d in g.objs.tsg_dup.iter_mut() {
+        if !d.is_empty() && (d.src_client, d.src_handle) == (client, handle) {
+            *d = TsgDup {
+                client: 0,
+                handle: 0,
+                src_client: 0,
+                src_handle: 0,
+            };
+        }
+    }
     let mthd_size = u64::from(g.objs.tsg[i].mthd_size);
     let m0 = g.objs.tsg[i].mthd[0];
     let m1 = g.objs.tsg[i].mthd[1];
@@ -1974,7 +2226,7 @@ fn share_release(g: &mut Ga10xGpu, i: usize) {
 #[cfg_attr(not(test), allow(dead_code))]
 #[inline(never)]
 pub(crate) fn free_tsg(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<Result<u32, i32>> {
-    let i = g.objs.tsg(client, object)?;
+    let i = g.objs.tsg_record(client, object)?;
     Some(retire_tsg_slot(g, i))
 }
 
@@ -1991,7 +2243,7 @@ fn retire_tsg_slot(g: &mut Ga10xGpu, i: usize) -> Result<u32, i32> {
     if reply == Ok(0)
         || (retry && matches!(reply, Ok(ST_OBJECT_NOT_FOUND | ST_INVALID_OBJECT_HANDLE)))
     {
-        tsg_release(g, i);
+        tsg_drop(g, i);
         return Ok(0);
     }
     reply
@@ -2001,7 +2253,7 @@ fn retire_tsg_slot(g: &mut Ga10xGpu, i: usize) -> Result<u32, i32> {
 /// Returns `None` when `(client, object)` is absent or already `Live`.
 #[inline(never)]
 pub(crate) fn retry_tsg_free(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<Result<u32, i32>> {
-    let i = g.objs.tsg(client, object)?;
+    let i = g.objs.tsg_record(client, object)?;
     (!g.objs.tsg[i].is_live()).then(|| retire_tsg_slot(g, i))
 }
 
@@ -2036,7 +2288,9 @@ pub(crate) fn tsg_alloc(
         return Ok(ST_INVALID_ARGUMENT);
     }
     if let Some(i) = g.objs.tsg(client, object) {
-        if g.objs.tsg[i].is_live() || g.objs.tsg[i].parent != parent {
+        // a duplicate's handle is in use whatever the state of the handle its group was made with
+        let own = g.objs.tsg_record(client, object) == Some(i);
+        if !own || g.objs.tsg[i].is_live() || g.objs.tsg[i].parent != parent {
             return Ok(ST_INSERT_DUPLICATE_NAME);
         }
         let st = retire_tsg_slot(g, i)?;
@@ -2119,6 +2373,8 @@ pub(crate) fn tsg_alloc(
         t.privileged = admin;
         t.engine = engine;
         t.vas = vas;
+        // the group's `Device`: it outlasts the group's handle, which a hand-over may give up
+        (t.vas_client, t.vas_anchor) = (client, parent);
         t.mthd_size = size;
         t.mthd = [0; 2];
         t.mthd_promoted = false;
@@ -2400,25 +2656,32 @@ pub(crate) fn channel_alloc(
         let share_vas = share.map_or(0, |s| s.vas);
         // a share of the channel's own (client) TSG
         let subctx = share.filter(|s| tsg_idx.is_some() && s.tsg == parent).map(|s| s.id);
-        let chan_vas = if share_vas != 0 {
-            share_vas
+        let (chan_vas, vas_owner) = if share_vas != 0 {
+            (share_vas, None)
         } else if chan_vas_key != 0 {
-            chan_vas_key
+            (chan_vas_key, None)
         } else if let Some(t) = tsg_idx {
-            g.objs.tsg[t].vas
+            // A zero handle names the original Device's default even across Devices of one client.
+            let group = &g.objs.tsg[t];
+            let owner = group.vas_owner();
+            (group.vas, (group.vas == 0 || owner.0 != client).then_some(owner))
         } else {
-            0
+            (0, None)
         };
         g.objs.next_chan_seq += 1;
         let alloc_seq = g.objs.next_chan_seq;
+        let group = if tsg_idx.is_some() { g.objs.group_key(client, parent) } else { (0, 0) };
         let c = &mut g.objs.chan[slot];
         c.client = client;
         c.handle = object;
         c.parent = parent;
         c.tsg = if tsg_idx.is_some() { parent } else { 0 };
+        (c.group_client, c.group_tsg) = group;
+        c.group_released = false;
         c.internal_tsg_slot = 0;
         c.engine = chan_engine;
         c.vas = chan_vas;
+        (c.vas_client, c.vas_anchor) = vas_owner.unwrap_or((0, 0));
         c.chid = chid;
         c.inst = inst;
         c.own_mthd = own_mthd;
@@ -3074,6 +3337,7 @@ pub(crate) fn gr_object_alloc(
     let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
     let tsg_handle = g.objs.chan[c].tsg;
     let ch_vas = g.objs.chan[c].vas;
+    let ch_vas_owner = g.objs.chan[c].vas_owner();
     let t = if tsg_handle == 0 {
         let implicit_tsg = 0x5a00_0000u32 | (g.objs.chan[c].chid & 0xfff);
         let Some(ts) = g.objs.free_tsg_slot() else {
@@ -3088,6 +3352,7 @@ pub(crate) fn gr_object_alloc(
         lt.privileged = g.objs.chan[c].privileged;
         lt.engine = g.objs.chan[c].engine;
         lt.vas = ch_vas;
+        (lt.vas_client, lt.vas_anchor) = ch_vas_owner;
         lt.mthd = [0, 0];
         lt.mthd_size = 0;
         lt.mthd_promoted = false;
@@ -3101,6 +3366,9 @@ pub(crate) fn gr_object_alloc(
         lt.h_error = 0;
         g.objs.note_tsg_used(ts);
         g.objs.chan[c].tsg = implicit_tsg;
+        let own = g.objs.chan[c].client;
+        (g.objs.chan[c].group_client, g.objs.chan[c].group_tsg) = (own, implicit_tsg);
+        g.objs.chan[c].group_released = false;
         g.objs.chan[c].internal_tsg_slot = (ts + 1) as u16;
         ts
     } else if g.objs.chan[c].internal_tsg_slot != 0 {
@@ -3374,12 +3642,13 @@ pub(crate) fn media_object_alloc(
     params: &mut [u8],
 ) -> Result<u32, i32> {
     let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
-    let (chid, eng_type, chan_vas, has_ctx_backing, ctx_promoted) = {
+    let (chid, eng_type, chan_vas, vas_client, has_ctx_backing, ctx_promoted) = {
         let ch = &g.objs.chan[c];
         (
             ch.chid,
             ch.engine,
             ch.vas,
+            ch.vas_owner().0,
             ch.flcn_ctx_pa != 0,
             ch.flcn_ctx_promoted,
         )
@@ -3394,7 +3663,7 @@ pub(crate) fn media_object_alloc(
         if sz > FLCN_CTX_VA_STRIDE {
             return Ok(ST_OUT_OF_RANGE);
         }
-        let vas_root = vas_root(g, client, chan_vas).unwrap_or(0);
+        let vas_root = vas_root(g, vas_client, chan_vas).unwrap_or(0);
         let retrying_retained = has_ctx_backing;
         let (pa, vas_root, va, sz) = if retrying_retained {
             let ch = &g.objs.chan[c];
@@ -3610,7 +3879,8 @@ pub(crate) fn set_space_running(
             }
             let (client, handle) = (ch.client, ch.handle);
             let unsure = ch.alloc_pending || ch.host_retired;
-            match space_of(client, ch.vas, handle) {
+            let (vas_client, vas_anchor) = ch.vas_owner();
+            match space_of(vas_client, ch.vas, vas_anchor) {
                 other if other != space && other != 0 => continue,
                 other if other == space && !unsure => {}
                 _ if run => continue,
@@ -3813,7 +4083,7 @@ pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option
         // the fields read in place: no copy of the slot
         let c = &g.objs.chan[i];
         if c.handle != 0 && !c.host_retired && c.client == client && object.is_none_or(|h| c.handle == h) {
-            let (chid, inst, seq, gone) = (c.chid, c.inst, c.alloc_seq, gone_channel(c));
+            let (chid, inst, seq, gone) = (c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, c));
             queued_rcs_lose_channel(g, chid, inst, seq, gone);
             g.objs.chan[i].host_retired = true;
         }
@@ -3821,10 +4091,13 @@ pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option
 }
 
 /// What a queued RC's handler needs of channel `c` once it is freed or retired ([`crate::ga10x_gsp::GoneChannel`]).
-fn gone_channel(c: &Chan) -> crate::ga10x_gsp::GoneChannel {
+fn gone_channel(objs: &Objects, c: &Chan) -> crate::ga10x_gsp::GoneChannel {
+    let (group_client, group_tsg) = if c.tsg != 0 { objs.chan_group(c) } else { (0, 0) };
     crate::ga10x_gsp::GoneChannel {
         client: c.client,
         tsg: c.tsg,
+        group_client,
+        group_tsg,
         backed: slot0_notifier_backed(c),
         err_ctxdma: c.err_ctxdma,
         err_ctxdma_id: c.err_ctxdma_id,
@@ -3847,8 +4120,8 @@ fn queued_rcs_lose_channel(g: &mut Ga10xGpu, chid: u32, inst: u64, seq: u64, gon
     // released first: a record naming the channel that no lookup finds any more (queued after it was retired on the
     // host) then reaches its TSG through what the release kept, and is gated as well
     g.release_rc_notify(chid, inst, gone);
-    if gone.tsg != 0 && !gone.backed {
-        g.gate_rc_notify(gone.client, gone.tsg, seq);
+    if gone.group_tsg != 0 && !gone.backed {
+        g.gate_rc_notify(gone.group_client, gone.group_tsg, seq);
     }
 }
 
@@ -3858,10 +4131,12 @@ pub(crate) fn rc_reaches_tsg(objs: &Objects, rc: &crate::ga10x_gsp::RcNotify, cl
     if !rc.handler_615 || rc.gfid != 0 || rc.scope != RC_NOTIFIER_SCOPE_TSG {
         false
     } else if rc.channel_gone {
-        (rc.gone.client, rc.gone.tsg) == (client, tsg)
+        objs.same_group(rc.gone.group_client, rc.gone.group_tsg, client, tsg)
     } else {
-        objs.rc_channel(rc)
-            .is_some_and(|i| (objs.chan[i].client, objs.chan[i].tsg) == (client, tsg))
+        objs.rc_channel(rc).is_some_and(|i| {
+            let m = &objs.chan[i];
+            m.tsg != 0 && tsg != 0 && objs.chan_group(m) == objs.group_key(client, tsg)
+        })
     }
 }
 
@@ -4031,7 +4306,7 @@ fn set_error_notifier_with(
     each_in_tsg: bool,
     sample_time: impl FnMut(&Ga10xGpu) -> u64,
     write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
-    on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+    on_write: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
 ) -> u32 {
     let Some(c) = g.objs.live_chan(client, object) else {
         return ST_OBJECT_NOT_FOUND;
@@ -4086,19 +4361,18 @@ fn write_error_notifiers(
     gate: u64,
     mut sample_time: impl FnMut(&Ga10xGpu) -> u64,
     mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
-    mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+    mut on_write: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
 ) -> u32 {
-    let (ch_client, ch_tsg, ch_err_ctxdma, ch_err_ctxdma_id) = (
-        g.objs.chan[c].client,
-        g.objs.chan[c].tsg,
-        g.objs.chan[c].err_ctxdma,
-        g.objs.chan[c].err_ctxdma_id,
-    );
-    if each_in_tsg && ch_tsg != 0 {
+    // the group by the handle it is known by (`chan_group`), not by re-resolving the channel's own TSG handle, which
+    // a released group's handle may name another group by now
+    let (group_client, group_tsg) =
+        if g.objs.chan[c].tsg != 0 { g.objs.chan_group(&g.objs.chan[c]) } else { (0, 0) };
+    let (ch_err_ctxdma, ch_err_ctxdma_id) = (g.objs.chan[c].err_ctxdma, g.objs.chan[c].err_ctxdma_id);
+    if each_in_tsg && group_tsg != 0 {
         write_tsg_notifiers(
             g,
-            ch_client,
-            ch_tsg,
+            group_client,
+            group_tsg,
             gate,
             except_type,
             engine,
@@ -4111,7 +4385,7 @@ fn write_error_notifiers(
         let rec = fw::error_notifier_record(sample_time(g), except_type, engine);
         let st = write_slot(g, &g.objs.chan[c], &rec);
         if st == 0 && ch_err_ctxdma != 0 {
-            return on_write(g, ch_err_ctxdma, ch_err_ctxdma_id);
+            return on_write(g, g.objs.chan[c].client, ch_err_ctxdma, ch_err_ctxdma_id);
         }
         st
     }
@@ -4132,7 +4406,7 @@ fn write_tsg_notifiers(
     members: &mut TsgMembers,
     mut sample_time: impl FnMut(&Ga10xGpu) -> u64,
     mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
-    mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+    mut on_write: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
 ) -> u32 {
     // the freed member's place, unless the walk starts past it
     let gate = if gate > members.done && gate <= members.limit { gate } else { 0 };
@@ -4155,7 +4429,7 @@ fn write_tsg_notifiers(
             return if members.notify_err != 0 { members.notify_err } else { st };
         }
         if member.err_ctxdma != 0 {
-            let notify_st = on_write(g, member.err_ctxdma, member.err_ctxdma_id);
+            let notify_st = on_write(g, member.client, member.err_ctxdma, member.err_ctxdma_id);
             if notify_st != 0 && members.notify_err == 0 {
                 members.notify_err = notify_st;
             }
@@ -4177,7 +4451,7 @@ pub(crate) fn set_error_notifier(
     client: u32,
     object: u32,
     each_in_tsg: bool,
-    on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+    on_write: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
 ) -> u32 {
     set_error_notifier_with(
         g,
@@ -4350,10 +4624,12 @@ pub(crate) fn rc_triggered(
     let found = g.objs.rc_channel(rc);
     // every channel of the scope is of this one's client (a TSG's members are)
     let (client, tsg) = match found {
-        Some(c) => (g.objs.chan[c].client, g.objs.chan[c].tsg),
+        // the group by the key the channel keeps (none once that group is released: its handle may name another)
+        Some(c) => g.objs.chan_group(&g.objs.chan[c]),
         // freed while the record waited (`Ga10xGsp::release_rc_notify`): stock handled the record with the channel
         // still there, so everything but that channel's own write and wakes is made
-        None if rc.channel_gone => (rc.gone.client, rc.gone.tsg),
+        // the group by the handle it is known by now; the freed channel's own wake below keeps its own client
+        None if rc.channel_gone => (rc.gone.group_client, rc.gone.group_tsg),
         None => return RcOutcome::Stopped(ST_INVALID_CHANNEL),
     };
     let each_in_tsg = rc.scope == RC_NOTIFIER_SCOPE_TSG;
@@ -4363,8 +4639,8 @@ pub(crate) fn rc_triggered(
             limit: rc.tsg_limit,
             notify_err: 0,
         };
-        let wake = |g: &Ga10xGpu, err_ctxdma: u32, err_ctxdma_id: u64| {
-            let _ = wake_ctxdma(g, client, err_ctxdma, err_ctxdma_id);
+        let wake = |g: &Ga10xGpu, member_client: u32, err_ctxdma: u32, err_ctxdma_id: u64| {
+            let _ = wake_ctxdma(g, member_client, err_ctxdma, err_ctxdma_id);
             0
         };
         let st = match found {
@@ -4404,15 +4680,16 @@ pub(crate) fn rc_triggered(
     // still there and woke its error context DMA too. A DMA that outlives the channel is still woken (`wake_ctxdma`
     // checks the object id); the channel's own RC event went with it.
     if found.is_none() && rc.gone.err_ctxdma != 0 {
-        let _ = wake_ctxdma(g, client, rc.gone.err_ctxdma, rc.gone.err_ctxdma_id);
+        let _ = wake_ctxdma(g, rc.gone.client, rc.gone.err_ctxdma, rc.gone.err_ctxdma_id);
     }
     // krcErrorSendEventNotificationsCtxDma_FWCLIENT: the scope's channels in list order
     let mut notify = |g: &Ga10xGpu, i: usize| {
         let ch = &g.objs.chan[i];
+        // each member's own client: a member made under a duplicate of the group belongs to the duplicate's client
         if ch.err_ctxdma != 0 {
-            let _ = wake_ctxdma(g, client, ch.err_ctxdma, ch.err_ctxdma_id);
+            let _ = wake_ctxdma(g, ch.client, ch.err_ctxdma, ch.err_ctxdma_id);
         } else if rc.handler_615 {
-            let _ = wake_channel(g, client, ch.handle);
+            let _ = wake_channel(g, ch.client, ch.handle);
         }
     };
     if each_in_tsg && tsg != 0 {
@@ -4657,9 +4934,13 @@ pub(crate) fn channel_info(
 }
 
 /// The VA space handle `client`'s channel `handle` is bound to (`Chan::vas`: a `FERMI_VASPACE_A`, a `Device` standing
-/// for its default VA space, or `0` for its device's default), `None` when the channel is not on `g`.
-pub(crate) fn chan_vas(g: &Ga10xGpu, client: u32, handle: u32) -> Option<u32> {
-    g.objs.chan(client, handle).map(|c| g.objs.chan[c].vas)
+/// for its default VA space, or `0` for its device's default) with what it resolves in ([`Chan::vas_owner`]: the
+/// client and the object whose device a `0` names), `None` when the channel is not on `g`.
+pub(crate) fn chan_vas(g: &Ga10xGpu, client: u32, handle: u32) -> Option<(u32, u32, u32)> {
+    g.objs.chan(client, handle).map(|c| {
+        let (vas_client, anchor) = g.objs.chan[c].vas_owner();
+        (vas_client, g.objs.chan[c].vas, anchor)
+    })
 }
 
 /// UVM_REGISTER_CHANNEL: the channel as UVM's fault handler keys it (`nvGpuOpsRetainChannel` and its helpers,
@@ -4875,8 +5156,10 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     {
         share_release(g, i);
     }
-    if let Some(t) = g.objs.tsg(client, object) {
-        tsg_release(g, t);
+    if !g.objs.tsg_dup_drop(client, object) {
+        if let Some(t) = g.objs.tsg_record(client, object) {
+            tsg_drop(g, t);
+        }
     }
     release_kernel_vas(g, client, object);
     // Confirmed parent (device) removal destroys all child TSGs in GSP-RM, including non-`Live`
@@ -4895,9 +5178,27 @@ pub(crate) fn device_tsgs_free(g: &mut Ga10xGpu, client: u32, device: u32) {
     for i in 0..end {
         let t = &g.objs.tsg[i];
         if t.handle != 0 && !t.implicit && t.client == client && t.parent == device {
-            tsg_release(g, i);
+            tsg_drop(g, i);
         }
     }
+}
+
+/// GSP-RM freed the handle group `t` was made with: the group moves to a duplicate's handle, or goes without one.
+fn tsg_drop(g: &mut Ga10xGpu, t: usize) {
+    if !tsg_hand_over(g, t) {
+        tsg_release(g, t);
+    }
+}
+
+/// [`Objects::tsg_hand_over`] of group `t`, with the queued RCs of its freed channels following it to its new handle.
+fn tsg_hand_over(g: &mut Ga10xGpu, t: usize) -> bool {
+    let from = (g.objs.tsg[t].client, g.objs.tsg[t].handle);
+    if !g.objs.tsg_hand_over(t) {
+        return false;
+    }
+    let to = (g.objs.tsg[t].client, g.objs.tsg[t].handle);
+    g.regroup_rc_notify(from, to);
+    true
 }
 
 /// A client went away in GSP-RM (with everything below it).
@@ -4913,7 +5214,15 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
             share_release(g, i);
         }
     }
+    for d in 0..MAX_TSG_DUP {
+        if !g.objs.tsg_dup[d].is_empty() && g.objs.tsg_dup[d].client == client {
+            let h = g.objs.tsg_dup[d].handle;
+            g.objs.tsg_dup_drop(client, h);
+        }
+    }
     for i in 0..g.objs.tsg_end {
+        // a group another client still holds a duplicate of moves to that client's handle
+        while g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client && tsg_hand_over(g, i) {}
         if g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client {
             tsg_release(g, i);
         }
@@ -5361,6 +5670,206 @@ pub(crate) mod tests {
             assert_eq!(g.objs.free_chid(CHID_MIN), first);
             assert!(!has_retained_channel_memory(g, 1));
             assert_eq!(g.objs.chan_mem_count, 0);
+        });
+    }
+
+    #[test]
+    fn a_duplicated_channel_group_is_one_group_under_both_handles() {
+        let ok = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
+        let alloc = fw::function::GSP_RM_ALLOC;
+        with_zero_fb_replies(&[(alloc, &ok), (alloc, &ok)], |g| {
+            use nv_rs_core::rmapi::channel::SHARE_SPECIFIED;
+            // the MPS server's group (client 1, handle 3), dup'd by a client (2) as 0x30
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            g.gr_max_subctx = 8;
+            assert_eq!(tsg_dup(g, 1, 9, 2, 0x31), Err(EINVAL), "no such group");
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Err(EINVAL), "handle in use");
+            // a dup of the dup names the same group
+            assert_eq!(tsg_dup(g, 2, 0x30, 4, 0x40), Ok(()));
+            assert_eq!(g.objs.tsg(2, 0x30), Some(0));
+            assert_eq!(g.objs.tsg(4, 0x40), Some(0));
+            assert_eq!(g.objs.tsg_record(2, 0x30), None);
+            // context shares under either handle take subcontext ids of the one group
+            let mut share = |client, tsg, handle, id| {
+                let mut p = [0; 12];
+                fw::wr32(&mut p, 4, SHARE_SPECIFIED).unwrap();
+                fw::wr32(&mut p, 8, id).unwrap();
+                ctxshare_alloc(g, client, tsg, handle, &mut p).unwrap()
+            };
+            assert_eq!(share(1, 3, 0x10, 1), 0);
+            assert_eq!(share(2, 0x30, 0x11, 1), ST_NO_MEMORY, "id 1 is the group's already");
+            assert_eq!(share(2, 0x30, 0x11, 2), 0);
+            assert_eq!(g.objs.tsg[0].subctx, 0b110);
+            // the dup's share goes with the dup's handle
+            obj_free(g, 2, 0x11);
+            assert_eq!(g.objs.tsg[0].subctx, 0b010);
+            // freeing a dup leaves the group
+            obj_free(g, 4, 0x40);
+            assert_eq!(g.objs.tsg(4, 0x40), None);
+            assert_eq!(g.objs.tsg(1, 3), Some(0));
+            // the source handle goes first: the group stays, under the remaining dup's handle
+            obj_free(g, 1, 0x10);
+            obj_free(g, 1, 3);
+            assert_eq!(g.objs.tsg(1, 3), None);
+            assert_eq!(g.objs.tsg_record(2, 0x30), Some(0));
+            assert_eq!(g.objs.tsg[0].engine, 1, "the same record, not a new one");
+            // the last handle takes it
+            obj_free(g, 2, 0x30);
+            assert_eq!(g.objs.tsg(2, 0x30), None);
+            assert_eq!(g.objs.tsg[0].handle, 0);
+            assert!(g.objs.tsg_dup.iter().all(TsgDup::is_empty));
+        });
+    }
+
+    /// A group handle that goes before the context shares made under it (the route frees a handle's subtree from the
+    /// top) gives their subcontext ids back to the group, as stock's freeing of the shares first would: whether the
+    /// group moves on to a duplicate or a duplicate goes.
+    #[test]
+    fn shares_give_their_ids_back_when_their_group_handle_goes_first() {
+        let ok = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
+        let alloc = fw::function::GSP_RM_ALLOC;
+        with_zero_fb_replies(&[(alloc, &ok), (alloc, &ok), (alloc, &ok)], |g| {
+            use nv_rs_core::rmapi::channel::SHARE_SPECIFIED;
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            g.gr_max_subctx = 8;
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+            assert_eq!(tsg_dup(g, 1, 3, 4, 0x40), Ok(()));
+            let mut share = |client, tsg, handle, id| {
+                let mut p = [0; 12];
+                fw::wr32(&mut p, 4, SHARE_SPECIFIED).unwrap();
+                fw::wr32(&mut p, 8, id).unwrap();
+                ctxshare_alloc(g, client, tsg, handle, &mut p).unwrap()
+            };
+            assert_eq!(share(1, 3, 0x10, 1), 0);
+            assert_eq!(share(2, 0x30, 0x11, 2), 0);
+            assert_eq!(share(4, 0x40, 0x12, 3), 0);
+            assert_eq!(g.objs.tsg[0].subctx, 0b1110);
+            // the source handle first: the group moves to 0x30, and the share made under 3 gives id 1 back
+            obj_free(g, 1, 3);
+            assert_eq!(g.objs.tsg_record(2, 0x30), Some(0));
+            assert_eq!(g.objs.tsg[0].subctx, 0b1100);
+            obj_free(g, 1, 0x10);
+            assert_eq!(g.objs.tsg[0].subctx, 0b1100);
+            // a duplicate first: its share gives id 3 back
+            obj_free(g, 4, 0x40);
+            assert_eq!(g.objs.tsg[0].subctx, 0b0100);
+            obj_free(g, 4, 0x12);
+            assert_eq!(g.objs.tsg[0].subctx, 0b0100);
+            // the shares under the remaining handle still release normally
+            obj_free(g, 2, 0x11);
+            assert_eq!(g.objs.tsg[0].subctx, 0);
+        });
+    }
+
+    /// The members of a group are the channels made under any of its handles, in allocation order, each with its own
+    /// client; an implicit group's key and an unrelated group's are not mixed in.
+    #[test]
+    fn a_groups_members_include_the_channels_made_under_its_duplicates() {
+        with_zero_fb_replies(&[], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            g.objs.test_seed_tsg(1, 1, 7, 1);
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+            for (slot, client, tsg, seq) in [(0, 1, 3, 1), (1, 2, 0x30, 2), (2, 1, 7, 3), (3, 2, 0x30, 4)] {
+                g.objs.test_seed_chan(slot, client, tsg, 0xc36f_0000 + slot as u32, 10 + slot as u32);
+                g.objs.chan[slot].tsg = tsg;
+                g.objs.chan[slot].alloc_seq = seq;
+            }
+            let walk = |g: &Ga10xGpu, client, tsg| {
+                let (mut prev, mut out) = (0, std::vec::Vec::new());
+                while let Some((seq, i)) = g.objs.next_tsg_member(client, tsg, prev, u64::MAX) {
+                    out.push((g.objs.chan[i].client, g.objs.chan[i].handle));
+                    prev = seq;
+                }
+                out
+            };
+            let group = std::vec![(1, 0xc36f_0000), (2, 0xc36f_0001), (2, 0xc36f_0003)];
+            assert_eq!(walk(g, 1, 3), group);
+            assert_eq!(walk(g, 2, 0x30), group);
+            assert_eq!(walk(g, 1, 7), std::vec![(1, 0xc36f_0002)]);
+            assert!(g.objs.same_group(2, 0x30, 1, 3));
+            assert!(!g.objs.same_group(2, 0x30, 1, 7));
+            assert!(!g.objs.same_group(1, 0, 1, 0));
+        });
+    }
+
+    /// A duplicate is recordable before GSP-RM is asked to make it, or GSP-RM is not asked: a full table, a source
+    /// that is no group here or a handle in use.
+    #[test]
+    fn a_group_duplicate_is_checked_before_gsp_rm_makes_it() {
+        with_zero_fb_replies(&[], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            assert_eq!(tsg_dup_possible(g, 1, 3, 2, 0x30), Ok(()));
+            assert_eq!(tsg_dup_possible(g, 1, 9, 2, 0x30), Err(EINVAL));
+            assert_eq!(tsg_dup_possible(g, 1, 3, 1, 3), Err(EINVAL));
+            assert_eq!(tsg_dup_possible(g, 1, 3, 2, 0), Err(EINVAL));
+            for (i, d) in g.objs.tsg_dup.iter_mut().enumerate() {
+                *d = TsgDup {
+                    client: 9,
+                    handle: 0x100 + i as u32,
+                    src_client: 1,
+                    src_handle: 3,
+                };
+            }
+            assert_eq!(tsg_dup_possible(g, 1, 3, 2, 0x30), Err(ENOSPC));
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Err(ENOSPC));
+        });
+    }
+
+    /// A free of the group's own handle that GSP-RM did not confirm is retried under that handle only, never through a
+    /// duplicate; once confirmed, or once the handle's device goes, the group lives on as the duplicate.
+    #[test]
+    fn an_unconfirmed_group_free_leaves_the_group_to_its_duplicate() {
+        let timeout = make_free_reply(ST_TIMEOUT);
+        let gone = make_free_reply(ST_OBJECT_NOT_FOUND);
+        let free = fw::function::FREE;
+        let replies: [(u32, &[u8]); 2] = [(free, &timeout), (free, &gone)];
+        for device_goes in [false, true] {
+            // the device's own free takes the group with it: no second FREE for the group
+            let replies = if device_goes { &replies[..1] } else { &replies[..] };
+            with_zero_fb_replies(replies, |g| {
+                g.objs.test_seed_tsg(0, 1, 3, 1);
+                g.objs.tsg[0].parent = 2;
+                assert_eq!(tsg_dup(g, 1, 3, 4, 0x40), Ok(()));
+                // the duplicate's handle is not the one to free the group with
+                assert_eq!(free_tsg(g, 4, 0x40), None);
+                assert_eq!(free_tsg(g, 1, 3), Some(Ok(ST_TIMEOUT)));
+                assert!(g.objs.vf_tsg_free_pending(1, 3));
+                assert!(!g.objs.vf_tsg_free_pending(4, 0x40));
+                assert_eq!(retry_tsg_free(g, 4, 0x40), None);
+                assert_eq!(tsg_alloc(g, 4, 2, 0x40, &mut [0; 16]), Ok(ST_INSERT_DUPLICATE_NAME));
+                if device_goes {
+                    device_tsgs_free(g, 1, 2);
+                } else {
+                    assert_eq!(retry_tsg_free(g, 1, 3), Some(Ok(0)));
+                }
+                assert_eq!(g.objs.tsg(1, 3), None);
+                assert_eq!(g.objs.live_tsg(4, 0x40), Some(0));
+                assert_eq!((g.objs.tsg[0].parent, g.objs.tsg[0].engine), (0, 1));
+                // another client's device with the old parent's handle does not take it
+                device_tsgs_free(g, 4, 2);
+                assert_eq!(g.objs.tsg_record(4, 0x40), Some(0));
+                obj_free(g, 4, 0x40);
+                assert_eq!(g.objs.tsg[0].handle, 0);
+            });
+        }
+    }
+
+    #[test]
+    fn a_freed_client_hands_its_groups_to_their_dups_and_drops_its_own_dups() {
+        with_zero_fb_replies(&[], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            g.objs.test_seed_tsg(1, 2, 5, 2);
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+            assert_eq!(tsg_dup(g, 2, 5, 1, 0x50), Ok(()));
+            client_free(g, 1);
+            // client 1's group lives on as client 2's 0x30; client 1's dup of client 2's group is gone
+            assert_eq!(g.objs.tsg_record(2, 0x30), Some(0));
+            assert_eq!(g.objs.tsg(1, 0x50), None);
+            assert_eq!(g.objs.tsg(2, 5), Some(1));
+            client_free(g, 2);
+            assert!(g.objs.active_tsgs().iter().all(|t| t.handle == 0));
+            assert!(g.objs.tsg_dup.iter().all(TsgDup::is_empty));
         });
     }
 
@@ -6300,7 +6809,7 @@ pub(crate) mod tests {
                         written.push(ch.handle);
                         0
                     },
-                    |_, ctxdma, _| {
+                    |_, _, ctxdma, _| {
                         notified.push(ctxdma);
                         if ctxdma == 0x2001 { a_listener } else { 0 }
                     },
@@ -6360,7 +6869,7 @@ pub(crate) mod tests {
                             written.push(ch.handle);
                             0
                         },
-                        |_, ctxdma, _| {
+                        |_, _, ctxdma, _| {
                             notified.push(ctxdma);
                             0
                         },
@@ -6383,12 +6892,283 @@ pub(crate) mod tests {
                 assert!(slot0_notifier_backed(&ch));
                 ch.err_size = fw::NV_NOTIFICATION_BYTES as u64 - 1;
                 assert!(!slot0_notifier_backed(&ch));
-                let gone = gone_channel(&g.objs.chan[2]);
+                let gone = gone_channel(&g.objs, &g.objs.chan[2]);
                 assert_eq!((gone.client, gone.tsg, gone.backed), (client, tsg, false));
                 g.objs.chan[2].err_ctxdma_id = 0x77;
-                let gone = gone_channel(&g.objs.chan[2]);
+                let gone = gone_channel(&g.objs, &g.objs.chan[2]);
                 assert_eq!((gone.err_ctxdma, gone.err_ctxdma_id), (0x2003, 0x77));
             });
+        });
+    }
+
+    /// A queued TSG-scope record of a channel made under a duplicate of a group still reaches the group after the
+    /// channel and the duplicate are freed, and after the group moves to another duplicate's handle; the freed
+    /// channel's own client is kept for its own wakes.
+    #[test]
+    fn a_queued_record_follows_its_group_when_the_handle_it_was_made_under_goes() {
+        use crate::ga10x_gsp::RcNotify;
+        use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
+        let tsg_rc = |chid: u32| RcNotify {
+            chid,
+            info_type: RC_CHANNEL_INFO_TYPE_CHANNEL_INFO,
+            scope: RC_NOTIFIER_SCOPE_TSG,
+            handler_615: true,
+            tsg_limit: u64::MAX,
+            ..RcNotify::default()
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            gsp.test_push_rc_notify(tsg_rc(11)); // names the channel under the duplicate (2, 0x30)
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                // group (1, 3), duplicated as (2, 0x30) and (4, 0x40); members under (1, 3) and (2, 0x30)
+                g.objs.test_seed_tsg(0, 1, 3, 1);
+                assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+                assert_eq!(tsg_dup(g, 1, 3, 4, 0x40), Ok(()));
+                for (slot, client, tsg, chid, seq) in [(0usize, 1u32, 3u32, 10u32, 1u64), (1, 2, 0x30, 11, 2)] {
+                    g.objs.test_seed_chan(slot, client, tsg, 0xc36f_0000 + chid, chid);
+                    g.objs.chan[slot].tsg = tsg;
+                    g.objs.chan[slot].alloc_seq = seq;
+                    // as the allocation keeps it
+                    (g.objs.chan[slot].group_client, g.objs.chan[slot].group_tsg) = g.objs.group_key(client, tsg);
+                }
+                assert_eq!((g.objs.chan[1].group_client, g.objs.chan[1].group_tsg), (1, 3));
+                // the duplicate's subtree goes from the top: the handle, then its channel
+                obj_free(g, 2, 0x30);
+                let c = g.objs.chan[1];
+                queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, &c));
+                g.objs.chan[1].handle = 0;
+                let rc = g.peek_rc_notify().unwrap();
+                assert!(rc.channel_gone);
+                assert_eq!((rc.gone.client, rc.gone.tsg), (2, 0x30), "its own client and handle");
+                assert_eq!((rc.gone.group_client, rc.gone.group_tsg), (1, 3));
+                assert!(rc_reaches_tsg(&g.objs, &rc, 1, 3));
+                assert!(rc_reaches_tsg(&g.objs, &rc, 4, 0x40));
+                // the source handle goes too: the group is (4, 0x40)'s now, and the record follows it
+                g.objs.chan[0].handle = 0;
+                obj_free(g, 1, 3);
+                assert_eq!(g.objs.tsg_record(4, 0x40), Some(0));
+                let rc = g.peek_rc_notify().unwrap();
+                assert_eq!((rc.gone.group_client, rc.gone.group_tsg), (4, 0x40));
+                assert!(rc_reaches_tsg(&g.objs, &rc, 4, 0x40));
+                assert!(!rc_reaches_tsg(&g.objs, &rc, 1, 3));
+                g.pop_rc_notify();
+            });
+        });
+    }
+
+    /// A queued record of a group whose last handle went reaches no group, also when the handle is reused for a
+    /// duplicate of another group: the record does not resolve the freed handle again.
+    #[test]
+    fn a_queued_record_of_a_freed_group_reaches_no_group_that_reuses_its_handle() {
+        use crate::ga10x_gsp::RcNotify;
+        use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
+        let tsg_rc = |chid: u32| RcNotify {
+            chid,
+            info_type: RC_CHANNEL_INFO_TYPE_CHANNEL_INFO,
+            scope: RC_NOTIFIER_SCOPE_TSG,
+            handler_615: true,
+            tsg_limit: u64::MAX,
+            ..RcNotify::default()
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            gsp.test_push_rc_notify(tsg_rc(11)); // names A's channel under its duplicate (2, 0x30)
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                // group A (1, 3) duplicated as (2, 0x30); group B (4, 0x40) with a channel made before the record
+                g.objs.test_seed_tsg(0, 1, 3, 1);
+                g.objs.test_seed_tsg(1, 4, 0x40, 2);
+                assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+                for (slot, client, tsg, chid, seq) in [(0usize, 2u32, 0x30u32, 11u32, 1u64), (1, 4, 0x40, 20, 2)] {
+                    g.objs.test_seed_chan(slot, client, tsg, 0xc36f_0000 + chid, chid);
+                    g.objs.chan[slot].tsg = tsg;
+                    g.objs.chan[slot].alloc_seq = seq;
+                    (g.objs.chan[slot].group_client, g.objs.chan[slot].group_tsg) = g.objs.group_key(client, tsg);
+                }
+                // A's duplicate and its channel go, then A's last handle
+                obj_free(g, 2, 0x30);
+                let c = g.objs.chan[0];
+                queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, &c));
+                g.objs.chan[0].handle = 0;
+                assert_eq!(g.peek_rc_notify().unwrap().gone.group_tsg, 3);
+                obj_free(g, 1, 3);
+                assert_eq!(g.objs.tsg_record(1, 3), None);
+                let rc = g.peek_rc_notify().unwrap();
+                assert_eq!((rc.gone.client, rc.gone.tsg), (2, 0x30), "its own client and handle are kept");
+                assert_eq!((rc.gone.group_client, rc.gone.group_tsg), (0, 0));
+                // B is duplicated into the freed handle: the record still reaches neither
+                assert_eq!(tsg_dup(g, 4, 0x40, 1, 3), Ok(()));
+                assert!(!rc_reaches_tsg(&g.objs, &rc, 1, 3));
+                assert!(!rc_reaches_tsg(&g.objs, &rc, 4, 0x40));
+                assert_eq!(g.objs.next_tsg_member(rc.gone.group_client, rc.gone.group_tsg, 0, u64::MAX), None);
+                g.pop_rc_notify();
+            });
+        });
+    }
+
+    /// A group released before its channels (`drop_subtree` frees the group first): a queued record of a member,
+    /// snapshot when the member goes after the group, reaches no group, also when another group is duplicated into
+    /// the freed handle; while the member lives, neither the record nor the member walk reaches that group.
+    #[test]
+    fn a_member_outliving_its_released_group_takes_no_group_into_its_queued_record() {
+        use crate::ga10x_gsp::RcNotify;
+        use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
+        let tsg_rc = |chid: u32| RcNotify {
+            chid,
+            info_type: RC_CHANNEL_INFO_TYPE_CHANNEL_INFO,
+            scope: RC_NOTIFIER_SCOPE_TSG,
+            handler_615: true,
+            tsg_limit: u64::MAX,
+            ..RcNotify::default()
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            gsp.test_push_rc_notify(tsg_rc(10)); // names A's member, still live
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                // group A (1, 3) with a member; group B (4, 0x40) with a member made before the record
+                g.objs.test_seed_tsg(0, 1, 3, 1);
+                g.objs.test_seed_tsg(1, 4, 0x40, 2);
+                for (slot, client, tsg, chid, seq) in [(0usize, 1u32, 3u32, 10u32, 1u64), (1, 4, 0x40, 20, 2)] {
+                    g.objs.test_seed_chan(slot, client, tsg, 0xc36f_0000 + chid, chid);
+                    g.objs.chan[slot].tsg = tsg;
+                    g.objs.chan[slot].alloc_seq = seq;
+                    (g.objs.chan[slot].group_client, g.objs.chan[slot].group_tsg) = g.objs.group_key(client, tsg);
+                }
+                // A's handle goes first, its member after
+                obj_free(g, 1, 3);
+                assert_eq!(g.objs.tsg_record(1, 3), None);
+                assert!(g.objs.chan[0].group_released);
+                assert_eq!(g.objs.chan_group(&g.objs.chan[0]), (0, 0));
+                // B is duplicated into the freed handle while the member lives
+                assert_eq!(tsg_dup(g, 4, 0x40, 1, 3), Ok(()));
+                let rc = g.peek_rc_notify().unwrap();
+                assert!(!rc_reaches_tsg(&g.objs, &rc, 4, 0x40));
+                assert_eq!(g.objs.next_tsg_member(4, 0x40, 0, u64::MAX), Some((2, 1)), "B's own member only");
+                // the member goes: its record keeps its own identity and no group
+                let c = g.objs.chan[0];
+                queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, &c));
+                g.objs.chan[0].handle = 0;
+                let rc = g.peek_rc_notify().unwrap();
+                assert!(rc.channel_gone);
+                assert_eq!((rc.gone.client, rc.gone.tsg), (1, 3));
+                assert_eq!((rc.gone.group_client, rc.gone.group_tsg), (0, 0));
+                assert!(!rc_reaches_tsg(&g.objs, &rc, 4, 0x40));
+                assert!(!rc_reaches_tsg(&g.objs, &rc, 1, 3));
+                g.pop_rc_notify();
+            });
+        });
+    }
+
+    /// A TSG-scope record of a live member whose group was released goes to that member alone: a new group made under
+    /// the released handle is not its group, so none of the new group's members is woken.
+    #[test]
+    fn a_tsg_record_of_a_member_of_a_released_group_wakes_no_new_group_of_its_handle() {
+        use crate::ga10x_gsp::RcNotify;
+        use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                g.runlist_valid[1] = true;
+                let seed = |g: &mut Ga10xGpu, slot: usize, chid: u32, seq: u64, err_ctxdma: u32| {
+                    g.objs.test_seed_chan(slot, 1, 3, 0xc36f_0000 + chid, chid);
+                    let ch = &mut g.objs.chan[slot];
+                    (ch.tsg, ch.alloc_seq, ch.err_ctxdma) = (3, seq, err_ctxdma);
+                    (ch.group_client, ch.group_tsg) = (1, 3);
+                };
+                // group (1, 3) with member X; the group goes, X stays
+                g.objs.test_seed_tsg(0, 1, 3, 1);
+                seed(g, 0, 10, 1, 0xa001);
+                obj_free(g, 1, 3);
+                assert!(g.objs.chan[0].group_released);
+                // a new group under the same handle, with member Y
+                g.objs.test_seed_tsg(1, 1, 3, 2);
+                seed(g, 1, 20, 2, 0xb001);
+                let mut rc = RcNotify {
+                    chid: 10,
+                    info_type: RC_CHANNEL_INFO_TYPE_CHANNEL_INFO,
+                    scope: RC_NOTIFIER_SCOPE_TSG,
+                    engine: 1,
+                    tsg_limit: u64::MAX,
+                    ..RcNotify::default()
+                };
+                let woken = core::cell::RefCell::new([(0u32, 0u32); 4]);
+                let n = core::cell::Cell::new(0usize);
+                let push = |client: u32, what: u32| {
+                    woken.borrow_mut()[n.get()] = (client, what);
+                    n.set(n.get() + 1);
+                };
+                let outcome = rc_triggered(
+                    g,
+                    &mut rc,
+                    |_, client, ctxdma, _| {
+                        push(client, ctxdma);
+                        0
+                    },
+                    |_, client, channel| {
+                        push(client, channel);
+                        0
+                    },
+                );
+                assert!(matches!(outcome, RcOutcome::NotifySubdevices));
+                assert_eq!(&woken.borrow()[..n.get()], &[(1, 0xa001)], "X alone, not the new group's Y");
+            });
+        });
+    }
+
+    /// A group's error context belongs to the handle it was made with: a channel made under a duplicate of the group
+    /// inherits none, and the group keeps none when it moves to a duplicate's handle (stock's duplicate group object
+    /// starts without one, `kchangrpapiCopyConstruct_IMPL`).
+    #[test]
+    fn a_duplicate_group_handle_has_no_error_context_to_inherit() {
+        with_zero_fb_replies(&[], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            g.objs.tsg[0].h_error = 0xe000_0003;
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+            assert_eq!(g.objs.tsg_error_context(1, 3), 0xe000_0003);
+            assert_eq!(g.objs.tsg_error_context(2, 0x30), 0);
+            obj_free(g, 1, 3);
+            assert_eq!(g.objs.tsg_record(2, 0x30), Some(0));
+            assert_eq!(g.objs.tsg_error_context(2, 0x30), 0);
+        });
+    }
+
+    /// A channel that takes its group's VA space resolves it in the client the group was made in: under a duplicate's
+    /// handle the handle is not the channel's client's (stock binds the group's `OBJVASPACE` itself), also once the group
+    /// has moved to the duplicate's handle. A channel of the group's own client resolves in its own client, as before.
+    #[test]
+    fn a_channel_under_a_duplicated_group_resolves_the_groups_va_space_in_the_groups_client() {
+        let ok = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
+        let alloc = fw::function::GSP_RM_ALLOC;
+        let channel = |g: &mut Ga10xGpu, client: u32, parent: u32, object: u32, userd_mem: u32| {
+            let mut user = [0; 0x170];
+            fw::wr32(&mut user, channel_layout(g).h_userd_memory, userd_mem).unwrap();
+            channel_alloc(g, client, parent, object, 0xc56f, &mut user, 0x10_0000, false,
+                          0x20_0000, 0, 0, 64, false, 5, 0, 0, 0)
+        };
+        with_zero_fb_replies(&[(alloc, &ok), (alloc, &ok)], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            // The duplicate is under another Device of client 1. Zero names Device 0xde1's default.
+            (g.objs.tsg[0].vas, g.objs.tsg[0].vas_client, g.objs.tsg[0].vas_anchor) = (0, 1, 0xde1);
+            assert_eq!(tsg_dup(g, 1, 3, 1, 0x30), Ok(()));
+            assert_eq!(channel(g, 1, 0x30, 0x20, 4), Ok(0));
+            assert_eq!(chan_vas(g, 1, 0x20), Some((1, 0, 0xde1)));
+            obj_free(g, 1, 3);
+            assert_eq!(g.objs.tsg_record(1, 0x30), Some(0));
+            assert_eq!(channel(g, 1, 0x30, 0x21, 6), Ok(0));
+            assert_eq!(chan_vas(g, 1, 0x21), Some((1, 0, 0xde1)));
+        });
+        with_zero_fb_replies(&[(alloc, &ok), (alloc, &ok), (alloc, &ok)], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            // client 1's group with VA space 0x77, made under its device 0xde1
+            (g.objs.tsg[0].vas, g.objs.tsg[0].vas_client, g.objs.tsg[0].vas_anchor) = (0x77, 1, 0xde1);
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+            assert_eq!(channel(g, 1, 3, 2, 4), Ok(0));
+            assert_eq!(chan_vas(g, 1, 2), Some((1, 0x77, 2)), "the group's own client");
+            assert_eq!(channel(g, 2, 0x30, 0x20, 4), Ok(0));
+            assert_eq!(chan_vas(g, 2, 0x20), Some((1, 0x77, 0xde1)), "a duplicate's channel");
+            obj_free(g, 1, 3);
+            assert_eq!(g.objs.tsg_record(2, 0x30), Some(0), "moved to the duplicate's handle");
+            assert_eq!(channel(g, 2, 0x30, 0x21, 6), Ok(0));
+            assert_eq!(chan_vas(g, 2, 0x21), Some((1, 0x77, 0xde1)), "after the hand-over");
         });
     }
 
@@ -6448,7 +7228,7 @@ pub(crate) mod tests {
                     if slot == 2 {
                         c.err_mem = 0;
                     }
-                    queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&c));
+                    queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, &c));
                     g.objs.chan[slot].handle = 0;
                 }
                 let mut got = std::vec::Vec::new();
@@ -6480,7 +7260,7 @@ pub(crate) mod tests {
                         written.push(ch.handle);
                         0
                     },
-                    |_, _, _| 0,
+                    |_, _, _, _| 0,
                 );
                 assert_eq!((st, written.len()), (ST_OBJECT_NOT_FOUND, 0));
             });
@@ -6629,7 +7409,7 @@ pub(crate) mod tests {
                         seen_ts.push((hi << 32) | lo);
                         0
                     },
-                    |_, ctxdma, _| {
+                    |_, _, ctxdma, _| {
                         notified.push(ctxdma);
                         0
                     },
@@ -6659,7 +7439,7 @@ pub(crate) mod tests {
                         single_samples
                     },
                     |_, _, _| ST_OBJECT_NOT_FOUND,
-                    |_, ctxdma, _| {
+                    |_, _, ctxdma, _| {
                         single_fail.push(ctxdma);
                         0
                     },
@@ -6684,7 +7464,7 @@ pub(crate) mod tests {
                             0
                         }
                     },
-                    |_, ctxdma, _| {
+                    |_, _, ctxdma, _| {
                         partial.push(ctxdma);
                         0
                     },
@@ -6709,7 +7489,7 @@ pub(crate) mod tests {
                             0
                         }
                     },
-                    |_, ctxdma, _| if ctxdma == 0x2001 { 0x51 } else { 0 },
+                    |_, _, ctxdma, _| if ctxdma == 0x2001 { 0x51 } else { 0 },
                 );
                 assert_eq!(
                     st, 0x51,
@@ -6732,7 +7512,7 @@ pub(crate) mod tests {
                         written.push(ch.handle);
                         0
                     },
-                    |_, ctxdma, _| {
+                    |_, _, ctxdma, _| {
                         delivered.push(ctxdma);
                         if ctxdma == 0x2001 { 0x51 } else { 0 }
                     },

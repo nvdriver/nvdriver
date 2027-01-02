@@ -5383,12 +5383,12 @@ pub(crate) fn pre_for_file(
                 client,
                 object,
                 each_in_tsg,
-                |g, err_ctxdma, err_ctxdma_id| {
+                |g, member_client, err_ctxdma, err_ctxdma_id| {
                     notify_error_notifier_listeners(
                         g,
                         gpu,
                         classes,
-                        client,
+                        member_client,
                         err_ctxdma,
                         err_ctxdma_id,
                     )
@@ -8061,6 +8061,12 @@ fn post_dup_object(
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_INVALID_STATE);
     }
+    // a channel group's duplicate needs its record (`objs::tsg_dup`): asked before GSP-RM makes the duplicate, so a
+    // full table never leaves one in GSP-RM without it
+    if src_m.class == 0xa06c && objs::tsg_dup_possible(g, src_client, src_handle, dst_client, dst_handle).is_err() {
+        node.drop_failed_alloc(os, owner, dst_client, dst_handle);
+        return Some(ST_NO_MEMORY);
+    }
     let r = g.rm_dup_object(
         dst_client, dst_parent, dst_handle, src_client, src_handle, flags,
     );
@@ -8106,8 +8112,10 @@ fn post_dup_object(
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(st);
     }
-    if src_m.class == 0x90f1
-        && objs::vas_dup(g, src_client, src_handle, dst_client, dst_parent, dst_handle).is_err()
+    if (src_m.class == 0x90f1
+        && objs::vas_dup(g, src_client, src_handle, dst_client, dst_parent, dst_handle).is_err())
+        || (src_m.class == 0xa06c
+            && objs::tsg_dup(g, src_client, src_handle, dst_client, dst_handle).is_err())
     {
         let freed = rm_free_confirmed(g.rm_free(dst_client, dst_parent, dst_handle));
         drop_subtree(
@@ -16584,10 +16592,11 @@ pub(crate) fn ga10x_retain_into(
         return None;
     }
     let g = ga10x::get(m.gpu)?;
-    let vas = objs::chan_vas(g, client, object)?;
-    // the RM VA space the channel runs in: its bound VA space, or its device's default one (kchannelConstruct)
+    let (vas_client, vas, anchor) = objs::chan_vas(g, client, object)?;
+    // the RM VA space the channel runs in: its bound VA space, or its device's default one (kchannelConstruct), in the
+    // client its handle is of (a duplicated group's, `objs::Chan::vas_owner`)
     // SAFETY: plain values; the caller (UVM_REGISTER_CHANNEL) holds `nv_rs_rmapi_node_lock`, which guards the node.
-    let space = unsafe { crate::rmapi_node::uvm_rm_channel_space_id(client, vas, object) };
+    let space = unsafe { crate::rmapi_node::uvm_rm_channel_space_id(vas_client, vas, anchor) };
     let st = nv_rs_core::uvm::va_space::verify_channel_va_space(registered, (m.gpu, space));
     if st != nv_rs_core::uvm::status::OK {
         trace(
