@@ -1825,6 +1825,28 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_open`), comment `stock divergence SD-3860`.
 - **Status:** open.
 
+### SD-4006: client maps and clears are kept off the GR global buffers of a native root
+
+- **Stock:** maps the global GR buffers into the channel's VA space with `kgrctxMapGlobalCtxBuffers_IMPL`
+  (`analysis/closed-driver-580/graphics.md` 3.7). Client ranges come from that space's VA heap (`gvaspaceAlloc`), where a
+  fixed request over a used block fails. `gvaspaceFree` unmaps the mappings of the freed block only
+  (`analysis/closed-driver-580/rmapi-memory-constructor-spec.md` 3.2, 3.3).
+- **nvdriver:** without GSP-RM, each native MMU v2 root maps the bundle, pagepool and attribute buffers at fixed
+  addresses (`0x1_0000_6000`, `0x1_0020_0000`, `0x1_0100_0000`) outside the VA heap. While the root exists, a fixed
+  client map over a mapped buffer, and a map or unmap that reaches the page table writers, fails with
+  INVALID_ARGUMENT. A fixed `0x50a0` reservation over one fails with INSUFFICIENT_RESOURCES. Freeing a sparse
+  reservation that contains one clears only the gaps around it. Releasing the last GR context of the root leaves
+  the buffers mapped; they go away with the root.
+- **Why:** the golden GR context needs these translations, and the page table writers replace or clear an entry
+  without checking who owns it.
+- **Stock's likely reason:** guess: with the buffers in the VA heap, stock needs no separate check.
+- **Suspect it when:** a fixed map or an unmap near `0x1_0000_0000` fails with INVALID_ARGUMENT on a GPU without
+  GSP-RM, or GR buffer entries are still valid after a sparse reservation over them was freed.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`native_gr_reserved_extent`, `gr_reserved_overlap`),
+  `src/nvidia/src/rmapi/node.rs` (`map_memory_dma`), `src/nvidia/src/rmapi/gpu.rs` (`virtual_alloc_with_gr`,
+  `clear_sparse_reservation`), comment `stock divergence SD-4006`.
+- **Status:** open.
+
 ### SD-5410 — GK104 BAR1 bind uses posted `BAR1_BLOCK` readback and TLB invalidate instead of requiring `NV_PBUS_BIND_STATUS`
 
 - **Stock:** 580.178.04 `_nv039290rm` (`KernelBus+4e8`, documented in `src/nvidia/src/mmu/bar1_setup.rs:34`) writes

@@ -2953,6 +2953,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let map_len_for_va = map_len_aligned.max(0x1000);
         let (va_aligned, dma_va_slot) = if let Some(va_raw) = fixed_va {
             let aligned = va_raw & !0xfff;
+            // Native GR reservation: the pre-GSP per-space root of this space maps the three
+            // GR global buffers at fixed VAs for the golden GR context; a client map meeting
+            // them would have its leaf PTEs replaced (the MMU writer does not check ownership)
+            // and a later unmap would clear the golden translation. Checked before the VA
+            // record is taken, so a refusal leaves no `dma_mappings` entry to roll back
+            // (stock divergence SD-4006).
+            if map_len_aligned != 0
+                && engine
+                    .native_gr_reserved(gpu, space_id)
+                    .overlaps(aligned, aligned.saturating_add(map_len_aligned - 1))
+            {
+                return status::INVALID_ARGUMENT;
+            }
             let Some(tracked) = self.classes.memory.record_dma_va_transactional(
                 client,
                 va_space_handle,
