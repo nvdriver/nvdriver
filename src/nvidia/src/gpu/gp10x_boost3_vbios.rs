@@ -231,16 +231,21 @@ fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boo
     )?;
     let (_, entries, esz) =
         checked_vbios_table(tbl, 0x30, 38, 46, false, Boost3Refusal::PowerPolicyTable)?;
+    let mut found: Option<(u32, u32, u32)> = None;
     for entry in entries.chunks_exact(esz) {
         if entry[0] == POWER_POLICY_TYPE_TOTAL_GPU && entry[1] == 0 {
             let min_mw = le::get::u32(entry, 2).ok_or(Boost3Refusal::PowerPolicyTable)?;
             let rated_mw = le::get::u32(entry, 6).ok_or(Boost3Refusal::PowerPolicyTable)?;
             let max_mw = le::get::u32(entry, 10).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            return power_envelope_mw(min_mw, rated_mw, max_mw)
-                .ok_or(Boost3Refusal::PowerPolicyTable);
+            let env = power_envelope_mw(min_mw, rated_mw, max_mw)
+                .ok_or(Boost3Refusal::PowerPolicyTable)?;
+            if found.is_some() {
+                return Err(Boost3Refusal::PowerPolicyTable);
+            }
+            found = Some(env);
         }
     }
-    Err(Boost3Refusal::PowerPolicyTable)
+    found.ok_or(Boost3Refusal::PowerPolicyTable)
 }
 
 /// Parse the Thermal Policy v1.0 target temperature.
@@ -374,9 +379,10 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
             addr_7bit,
             shunt_mohm,
         };
-        if found.is_none() {
-            found = Some(cfg);
+        if found.is_some() {
+            return Err(Boost3Refusal::Ina3221Vbios);
         }
+        found = Some(cfg);
     }
     found.ok_or(Boost3Refusal::Ina3221Vbios)
 }
@@ -776,6 +782,22 @@ mod tests {
             Boost3VbiosConfig::from_rom(&trailing_bad_icc, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::Ina3221Vbios)
         );
+
+        // Conflicting/duplicate INA3221 entries (e.g. [5,5,5] vs [10,10,10]) fail closed in both orders.
+        for (shunt0, shunt1) in [(5u8, 10u8), (10u8, 5u8)] {
+            let mut dup_ina = make_synthetic_gp102_rom(0, 250_000, 84, shunt0);
+            dup_ina[0x0403] = 2;
+            let e1 = 0x0408 + 21;
+            dup_ina[e1] = 1;
+            dup_ina[e1 + 1] = 0; // same INA3221 EXTDEV 0
+            dup_ina[e1 + 6] = shunt1;
+            dup_ina[e1 + 8] = shunt1;
+            dup_ina[e1 + 10] = shunt1;
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&dup_ina, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+                Err(Boost3Refusal::Ina3221Vbios)
+            );
+        }
     }
 
     #[test]
@@ -859,5 +881,26 @@ mod tests {
             Boost3VbiosConfig::from_rom(&bad, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::PowerPolicyTable)
         );
+
+        // Duplicate TOTAL_GPU ch-0 entries (whether valid+invalid, invalid+valid, or conflicting)
+        // must fail closed regardless of record order.
+        for (first_rated, second_rated) in [
+            (250_000u32, 350_000u32),
+            (350_000, 250_000),
+            (250_000, 220_000),
+        ] {
+            let mut dup = make_synthetic_gp102_rom(0, first_rated, 84, 5);
+            dup[0x0503] = 2; // 2 power policy entries
+            let pp2 = 0x0500 + 38 + 46;
+            dup[pp2] = POWER_POLICY_TYPE_TOTAL_GPU;
+            dup[pp2 + 1] = 0;
+            dup[pp2 + 2..pp2 + 6].copy_from_slice(&125_000u32.to_le_bytes());
+            dup[pp2 + 6..pp2 + 10].copy_from_slice(&second_rated.to_le_bytes());
+            dup[pp2 + 10..pp2 + 14].copy_from_slice(&300_000u32.to_le_bytes());
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&dup, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+                Err(Boost3Refusal::PowerPolicyTable)
+            );
+        }
     }
 }

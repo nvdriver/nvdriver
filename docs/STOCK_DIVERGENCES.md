@@ -7754,10 +7754,28 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/vfe_eval.rs` (`evaluate`, `boot_uv`; comment `Stock divergence SD-5563`).
 - **Status:** open.
 
+### SD-5581: one number of the added notebook equation is 0, and a listed board without the equations is refused
+
+- **Stock:** `_nv051029rm` of 580.178.04 adds equation `0x94` on six notebook boards (GTX 1070 and 1080 class). It makes the
+  equation in memory on the stack and writes its limits, `c0` and `c1`, but never `c2`. The PMU gets what that memory held
+  before. `_nv051029rm` and `_nv051030rm` stop at an equation that is missing and leave the changes that they made before it.
+- **nvdriver:** `c2` is 0. This is our choice, not a number of stock. The voltage is then 377.5 mV less 0.18125 mV for each
+  unit of the speed fuse. A board of the lists that lacks one of the equations has no V/F tables (`NOT_SUPPORTED`).
+  A listed notebook board whose VBIOS table ends before row `0x94` is refused too; stock can add the equation after the
+  end of the table.
+- **Why:** there is no number of stock to copy, and with 0 the other two numbers give a line that stays useful between its
+  limits (12.5 and 68.75 mV). Half of the changes would give wrong voltages. All 29 known VBIOS images of these boards have
+  all the equations.
+- **Stock's likely reason:** Guess: the memory is usually 0, so nobody saw it.
+- **Suspect it when:** the voltage of a notebook GTX 1070 or 1080 is different from the one with stock at the same clock.
+- **Code:** `src/nvidia/src/gpu/gp107_vfe_boards.rs` (`BoardEquations::of`, `BoardEquations::apply`; comments
+  `Stock divergence SD-5581`).
+- **Status:** open.
+
 ### SD-5596: Host-side fail-closed GP102 Boost 3.0 VBIOS admission gate
 
-- **Stock:** 580.178.04 forwards VBIOS Power Policy, Thermal Policy, ICCSENSE, and Voltage Rail tables to the LS PMU falcon, which executes Boost 3.0 power and thermal regulation internally.
-- **nvdriver:** `gp10x_boost3_vbios` parses and structurally validates the GP102 BIT `P` v2 (`+0x28`, `+0x2c`, `+0x50`, `+0x68`, `+0x98`) and DCB 4.1 (`I2C`/`EXTDEV`) tables on the host before enabling the host-side `SD-3973` governor (`gp10x_boost3_governor`), failing closed with `Boost3Refusal` on any truncated extent, bad DCB signature/stride, out-of-range sensor reference, or out-of-bounds limit, and applying a `84 C` default target only when a passive Tesla P40 VBIOS explicitly omits a thermal policy target.
+- **Stock:** In the GP102 (`10de:1b06`, 580.178.04) mmiotrace (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt`, L753760-L761790 `PMGR_2A`/`PMGR_27`/`PMGR_28`, L808915-L809692 `VFE_EQU_MONITOR_SET`/`GET`, and `CLK_01` `dom[0]+0x24 = 0x000251c0`; summarized in `SD-3973`), stock RM serializes board-level sensor/power/clock descriptors into PMU BOARDOBJGRP RPCs and delegates power/thermal capping to the PMU falcon rather than enforcing a host-side admission gate with `Boost3Refusal` codes.
+- **nvdriver:** `gp10x_boost3_vbios` parses and structurally validates the GP102 BIT `P` v2 (`+0x28`, `+0x2c`, `+0x50`, `+0x68`, `+0x98`) and DCB 4.1 (`I2C`/`EXTDEV`) tables on the host before enabling the host-side `SD-3973` governor (`gp10x_boost3_governor`), failing closed with `Boost3Refusal` on any truncated extent, bad DCB signature/stride, duplicate/conflicting power-policy or INA3221 records, out-of-range sensor reference, or out-of-bounds limit, and applying an `84 C` default target only when a passive Tesla P40 VBIOS explicitly omits a thermal policy target.
 - **Why:** Host-side power/thermal cap regulation (`SD-3973`) needs verified board power limits, thermal targets, factory OC offset, `rel_vfe` index, and INA3221 I2C coordinates up front so malformed or unrecognized boards stay safely at rated P0 clocks without programming unverified PMGR or clock parameters.
 - **Stock's likely reason:** Stock RM offloads policy enforcement to signed PMU firmware and does not run a host-side admission gate.
 - **Suspect it when:** A GP102 board declines Boost 3.0 with a `Boost3Refusal` diagnostic code, or a passive Tesla P40 uses the `84 C` default thermal target when its VBIOS reports `GPU Target Temperature: N/A`.
