@@ -65,7 +65,8 @@ class DesktopUninstallTests(unittest.TestCase):
             (work / "etc/grub.d").mkdir(parents=True)
             (work / "etc/grub.d/42_nvidia_rs").write_text("#!/bin/sh\n")
             (work / "sbin").mkdir()
-            (work / "sbin/nvidia-rs-boot.sh").write_text("#!/bin/sh\n")
+            for name in ("nvidia-rs-boot.sh", "nvidia-rs-bind-dev-nodes"):
+                (work / "sbin" / name).write_text("#!/bin/sh\n")
             (work / "grub.cfg").write_text("menuentry Ubuntu {}\nmenuentry 'nvidia_rs' { linux /v nv_rs_desktop=stage1 }\n")
             (work / "hooks.sh").write_text(
                 "uname() { echo test-kernel; }\nsystemctl() { :; }\ndepmod() { :; }\n"
@@ -88,7 +89,8 @@ class DesktopUninstallTests(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("regenerating the GRUB menu failed", proc.stderr)
-            self.assertTrue((work / "sbin/nvidia-rs-boot.sh").is_file())
+            for name in ("nvidia-rs-boot.sh", "nvidia-rs-bind-dev-nodes"):
+                self.assertTrue((work / "sbin" / name).is_file())
             self.assertTrue((work / "modules/test-kernel/updates/nvidia-rs/nvidia_rs.ko").is_file())
 
 

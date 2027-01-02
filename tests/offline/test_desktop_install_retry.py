@@ -140,7 +140,7 @@ class DesktopInstallRetryTests(unittest.TestCase):
                 for name in ("bootloader-580.bin", "booter_load-580.bin", "booter_unload-580.bin",
                              "scrubber-580.bin"):
                     (work / "firmware" / "nvidia" / "ad102" / "gsp" / name).touch()
-            for script in ("install_desktop_boot.sh", "desktop_release.sh"):
+            for script in ("install_desktop_boot.sh", "desktop_release.sh", "bind_dev_nodes.sh"):
                 shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
             (work / "tools/sign_modules.sh").write_text("exit 0\n")
             (work / "etc/os-release").write_text("ID=ubuntu\nID_LIKE=debian\n")

@@ -36,6 +36,11 @@ Before relying on the stock entry, follow the
 your signing options, manual cleanup if it cannot run, Volta overrides and rebuilding the initramfs.
 `tools/reload_stage1.sh` reloads Stage 1 on a running system from an SSH session.
 
+Both the boot hook and the reload make the `/dev/nvidia-caps` nodes, for which the kernel sends no event: CUDA opens
+`nvidia-cap2` (`mig/monitor`) for its MIG monitor session and does without that session when the node is missing. The
+hook runs its own copy of `tools/bind_dev_nodes.sh` for it, `/usr/local/sbin/nvidia-rs-bind-dev-nodes`; rerun
+`tools/install_desktop_boot.sh` after an update of the checkout to renew it.
+
 ## Bridges for the stock modules
 
 `nvidia_rs.ko` has UVM built in and ships its own display modules. The bridges let NVIDIA's **stock** modules run on

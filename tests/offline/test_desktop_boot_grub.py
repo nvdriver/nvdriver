@@ -56,7 +56,7 @@ class DesktopBootGrubTests(unittest.TestCase):
                 module = work / "kernel-open" / relative
                 module.parent.mkdir(parents=True, exist_ok=True)
                 module.touch()
-            for script in ("install_desktop_boot.sh", "desktop_release.sh"):
+            for script in ("install_desktop_boot.sh", "desktop_release.sh", "bind_dev_nodes.sh"):
                 shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
             # an Ubuntu machine under systemd (tools/desktop_release.sh, nv_rs_init_system; GRUB_STYLE=debian)
             (work / "etc/os-release").write_text("ID=ubuntu\nID_LIKE=debian\n")
@@ -87,6 +87,10 @@ class DesktopBootGrubTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.boot_loader = (work / "sbin/nvidia-rs-boot.sh").read_text()
+            # the hook's own copy of the helper that makes the /dev/nvidia-caps nodes
+            helper = work / "sbin/nvidia-rs-bind-dev-nodes"
+            self.assertEqual(helper.read_bytes(), (ROOT / "tools/bind_dev_nodes.sh").read_bytes())
+            self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
             entries = (work / "etc/grub.d/42_nvidia_rs").read_text()
             linux_lines = [line for line in entries.splitlines() if line.startswith("\tlinux\t")]
             self.assertEqual(len(linux_lines), 2, entries)

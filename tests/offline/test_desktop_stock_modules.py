@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_uninstall_unbind_order import sandbox_works
+from test_uninstall_unbind_order import sandbox_bind_usr_local_sbin_args, sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -24,9 +24,9 @@ def _render_boot_loader_580() -> str:
     return _render_boot_loader("NV_RS_FORM=580")
 
 
-def _run_boot_loader(work: Path) -> subprocess.CompletedProcess:
+def _run_boot_loader(work: Path, mounts=()) -> subprocess.CompletedProcess:
     """Runs WORK/loader with WORK's cmdline, sys, modules and firmware in place of the machine's, and WORK/hooks as the
-    stand-ins for the commands it calls."""
+    stand-ins for the commands it calls. MOUNTS are further bwrap arguments."""
     return subprocess.run(
         ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
          "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
@@ -35,7 +35,7 @@ def _run_boot_loader(work: Path) -> subprocess.CompletedProcess:
          "--ro-bind", str(work / "sys"), "/sys",
          "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
          "--ro-bind", str(work / "modules"), "/usr/lib/modules",
-         "--ro-bind", str(work / "firmware"), "/usr/lib/firmware",
+         "--ro-bind", str(work / "firmware"), "/usr/lib/firmware", *mounts,
          "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
          "--setenv", "BASH_ENV", "/work/hooks",
          "/bin/bash", "/work/loader"],
@@ -117,6 +117,77 @@ class DesktopStockModulesTests(unittest.TestCase):
             insmods = (work / "insmods").read_text()
             self.assertIn("driver_version=580.178.04", insmods)
             self.assertNotIn("driver_version=580.196.07", insmods)
+
+    def test_bind_preserves_existing_capability_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for name in ("sys", "modules", "firmware", "caps"):
+                (work / name).mkdir()
+            (work / "cmdline").touch()
+            (work / "devices").write_text("Character devices:\n240 nvidia-caps\n")
+            # Use private character devices and supply the NVIDIA numbers without privileged mknod.
+            (work / "hooks").write_text(
+                "stat() { case $3 in *cap*) printf 'f0:%x\\n' \"${3##*cap}\" ;;"
+                " *) command stat \"$@\" ;; esac; }\n"
+                "chmod() { echo \"$*\" >> /work/changes; }\n"
+                "mknod() { echo \"$*\" >> /work/changes; }\n"
+            )
+            (work / "loader").write_text(
+                "NV_RS_BIND_ALLOW_NONHOST_NS=1 bash /work/helper --bind --only nvidiactl\n"
+            )
+            (work / "helper").write_bytes((ROOT / "tools/bind_dev_nodes.sh").read_bytes())
+            mounts = ["--ro-bind", str(work / "devices"), "/proc/devices",
+                      "--symlink", "/dev/null", "/dev/nvidia-rs-rmapi-ctl",
+                      "--dev-bind", "/dev/null", "/dev/nvidiactl",
+                      "--dir", "/dev/nvidia-caps"]
+            for minor in (1, 2):
+                mounts.extend(["--dev-bind", "/dev/null", f"/dev/nvidia-caps/nvidia-cap{minor}"])
+            proc = _run_boot_loader(work, mounts)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual((work / "changes").read_text(),
+                             "-m 400 /dev/nvidia-caps/nvidia-cap4323 c 240 4323\n")
+
+    def test_caps_nodes_are_made_between_the_core_and_the_display_modules(self) -> None:
+        # bind_dev_nodes.sh needs nvidia_rs's character devices and refuses once stock nvidia-drm is loaded. Its failure
+        # or nodes that are missing afterwards are reported and do not stop the boot.
+        for stage in ("stage1", "stage2"):
+            for status in (0, 1):
+                with self.subTest(stage=stage, status=status), tempfile.TemporaryDirectory() as tmp:
+                    work = Path(tmp)
+                    (work / "loader").write_text(_render_boot_loader_580())
+                    (work / "cmdline").write_text(f"nv_rs_desktop={stage}\n")
+                    stock = work / "modules/test-kernel/kernel/nvidia-580-open"
+                    stock.mkdir(parents=True)
+                    for name in ("nvidia-modeset", "nvidia-drm"):
+                        (stock / f"{name}.ko").touch()
+                    (work / "firmware").mkdir()
+                    (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
+                    (work / "hooks").write_text(
+                        "uname() { echo test-kernel; }\nmodprobe() { :; }\nmodinfo() { echo 580.178.04; }\n"
+                        "mknod() { :; }\nudevadm() { :; }\n"
+                        "insmod() { echo \"${1##*/}\" >> /work/steps; }\n"
+                    )
+                    (work / "sbin").mkdir()
+                    helper = work / "sbin/nvidia-rs-bind-dev-nodes"
+                    helper.write_text(f"#!/bin/sh\necho \"caps $*\" >> /work/steps\nexit {status}\n")
+                    helper.chmod(0o755)
+                    mounts = sandbox_bind_usr_local_sbin_args(work / "sbin")
+                    if status == 0:
+                        # The helper can succeed without a registered major. Leave only cap4323 missing.
+                        mounts = [*mounts, "--dir", "/dev/nvidia-caps",
+                                  "--symlink", "/dev/null", "/dev/nvidia-caps/nvidia-cap1",
+                                  "--symlink", "/dev/null", "/dev/nvidia-caps/nvidia-cap2"]
+                    proc = _run_boot_loader(work, mounts)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    steps = (work / "steps").read_text().splitlines()
+                    at = steps.index("caps --bind --only nvidiactl")
+                    self.assertIn("nvidia_rs.ko", steps[:at])
+                    later = {
+                        "stage1": ["nvidia_rs_modeset_bridge.ko", "nvidia-modeset.ko", "nvidia-drm.ko"],
+                        "stage2": ["nvidia_rs_modeset.ko", "nvidia_rs_drm.ko"],
+                    }
+                    self.assertEqual(steps[at + 1:], later[stage])
+                    self.assertIn("nvidia-caps nodes are missing or incomplete", proc.stderr)
 
     def test_hook_missing_580_dir_detects_old_hook_layout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

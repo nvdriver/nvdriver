@@ -368,7 +368,6 @@ case "$MODE" in
                 if [ ! -c "$cap_node" ]; then
                     mknod -m "$cap_mode" "$cap_node" c "$caps_major" "$minor"
                 fi
-                chmod "$cap_mode" "$cap_node"
             done
         fi
         ;;
