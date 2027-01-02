@@ -46,7 +46,11 @@ class TimerProvenanceSnapshotTests(unittest.TestCase):
             self.assertEqual(Path(missing.exception.filename), path)
             stale.unlink()
             path.write_bytes(original)
-            (rea / "_nv049808rm-extra.rea.json").write_bytes(original)
+            extra = "_nv049808rm-extra"
+            data = json.loads(original)["structuredContent"]
+            data["evidence_id"] = extra
+            data["normalized_result"]["procedure"]["name"] = extra
+            (rea / (extra + ".rea.json")).write_text(json.dumps({"structuredContent": data}))
             read_bytes = Path.read_bytes
 
             def replace_after_read(current):
