@@ -2523,6 +2523,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_notify_lt_send("),
             extract_function(source, "static u32 kms_dp_ornament_cmd("),
             extract_function(source, "static u32 kms_dp14_lower_rate("),
+            extract_function(source, "static bool kms_dp14_cfg_carries("),
             extract_function(source, "static bool kms_dp14_lower_config("),
             extract_function(source, "static u32 kms_dp_ctrl_train("),
             extract_function(source, "static void kms_dp_fake_train_locked("),
@@ -8188,7 +8189,10 @@ int main(void) {{
             "#define NV0073_DP_ERR_ENABLE_FEC              (1U << 7)",
         )
         ornament_fn = extract_function(source, "static u32 kms_dp_ornament_cmd(")
+        cap_mbps_fn = extract_function(source, "static u64 kms_dp14_uncomp_cap_mbps(")
+        cap_margin_fn = extract_function(source, "static u64 kms_dp14_uncomp_cap_bps_margin(")
         lower_rate_fn = extract_function(source, "static u32 kms_dp14_lower_rate(")
+        cfg_carries_fn = extract_function(source, "static bool kms_dp14_cfg_carries(")
         lower_cfg_fn = extract_function(source, "static bool kms_dp14_lower_config(")
         train_fn = extract_function(source, "static u32 kms_dp_ctrl_train(")
         assert train_fn.count("outer_iters++ < 256U") == 1
@@ -8204,6 +8208,7 @@ int main(void) {{
 
 typedef uint8_t u8;
 typedef uint32_t u32;
+typedef uint64_t u64;
 
 #define NV_RS_KMS_ABI_FLAG_GMC (1U << 0)
 {dp_defines}
@@ -8272,7 +8277,10 @@ static u32 kms_dp_ctrl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 }}
 
 {ornament_fn}
+{cap_mbps_fn}
+{cap_margin_fn}
 {lower_rate_fn}
+{cfg_carries_fn}
 {lower_cfg_fn}
 {train_fn}
 {capped_train_fn}
@@ -8290,24 +8298,24 @@ int main(void) {{
     /* 1. lowerConfig unit checks: rate-first and lane-first (4-lane and 2-lane clamp). */
     {{
         u32 bw = 0x1eU, lanes = 4U;
-        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false) && bw == 0x14U && lanes == 4U);
-        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false) && bw == 0x0aU && lanes == 4U);
-        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false) && bw == 0x06U && lanes == 4U);
-        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false) && bw == 0x06U && lanes == 2U);
-        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false) && bw == 0x06U && lanes == 1U);
-        assert(!kms_dp14_lower_config(&bw, &lanes, 4U, false) && lanes == 0U);
+        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false, 0ULL) && bw == 0x14U && lanes == 4U);
+        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false, 0ULL) && bw == 0x0aU && lanes == 4U);
+        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false, 0ULL) && bw == 0x06U && lanes == 4U);
+        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false, 0ULL) && bw == 0x06U && lanes == 2U);
+        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false, 0ULL) && bw == 0x06U && lanes == 1U);
+        assert(!kms_dp14_lower_config(&bw, &lanes, 4U, false, 0ULL) && lanes == 1U);
 
         bw = 0x14U; lanes = 2U;
-        assert(kms_dp14_lower_config(&bw, &lanes, 2U, true) && bw == 0x14U && lanes == 1U);
+        assert(kms_dp14_lower_config(&bw, &lanes, 2U, true, 0ULL) && bw == 0x14U && lanes == 1U);
         /* 2-lane sink resets to 2 lanes (never 4) when dropping rate after 1 lane. */
-        assert(kms_dp14_lower_config(&bw, &lanes, 2U, true) && bw == 0x0aU && lanes == 2U);
+        assert(kms_dp14_lower_config(&bw, &lanes, 2U, true, 0ULL) && bw == 0x0aU && lanes == 2U);
     }}
 
     /* 2. LINK_STATUS_DISCONNECTED aborts immediately without fallback retry. */
     reset_mock();
     default_reply.st = 0xffffU;
     default_reply.err = NV0073_DP_ERR_LINK_STATUS_DISCONNECTED | NV0073_DP_ERR_CLOCK_RECOVERY;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x1eU, 4U, &sink, NULL, 0U, &out_data, &err);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x1eU, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
     assert(st == 0xffffU && call_n == 1U);
 
     /* 3. LTTPR INVALID_PARAMETER | TRAIN_PHY_REPEATER drops to transparent mode (target=0). */
@@ -8321,7 +8329,7 @@ int main(void) {{
     replies[0].err = NV0073_DP_ERR_INVALID_PARAMETER | NV0073_DP_ERR_TRAIN_PHY_REPEATER;
     replies[1].st = 0U;
     reply_n = 2U;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err, 0ULL);
     assert(st == 0U && call_n == 2U);
     assert((calls[0].cmd & NV0073_DP_CMD_TRAIN_PHY_REPEATER) != 0U);
     assert(((calls[0].data >> 19) & 0xfU) == 1U);
@@ -8338,7 +8346,7 @@ int main(void) {{
     replies[3].st = 0xffffU; replies[3].err = NV0073_DP_ERR_CLOCK_RECOVERY | (2U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT);
     replies[4].st = 0U;
     reply_n = 5U;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x1eU, 4U, &sink, NULL, 0U, &out_data, &err);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x1eU, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
     assert(st == 0U && call_n == 5U);
     assert(calls[0].data == 0x1e04U);
     assert(calls[1].data == 0x1404U);
@@ -8351,7 +8359,7 @@ int main(void) {{
     reset_mock();
     default_reply.st = 0xffffU;
     default_reply.err = NV0073_DP_ERR_CLOCK_RECOVERY | (4U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT);
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x0aU, 4U, &sink, NULL, 0U, &out_data, &err);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x0aU, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
     /* 3 passes of (HBR 0x0a -> RBR 0x06) = 6 calls total before rbr_fallback_count == 3 breaks. */
     assert(st == 0xffffU && call_n == 6U);
 
@@ -8362,7 +8370,7 @@ int main(void) {{
     replies[2].st = 0xffffU; replies[2].err = NV0073_DP_ERR_CHANNEL_EQUALIZATION | (1U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT);
     replies[3].st = 0U;
     reply_n = 4U;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
     assert(st == 0U && call_n == 4U);
     assert(calls[0].data == 0x1404U);
     assert(calls[1].data == 0x1402U);
@@ -8373,7 +8381,7 @@ int main(void) {{
     reset_mock();
     default_reply.st = 0xffffU;
     default_reply.err = NV0073_DP_ERR_CHANNEL_EQUALIZATION;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
     assert(st == 0xffffU && call_n == 3U);
     assert(calls[0].data == 0x1404U);
     assert(calls[1].data == 0x0a04U);
@@ -8385,14 +8393,14 @@ int main(void) {{
     default_reply.err = NV0073_DP_ERR_CLOCK_RECOVERY;
     st = kms_dp_ctrl_train(&dev, 0x100U,
                            0x83U | NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION,
-                           0x14U, 4U, &sink, NULL, 0U, &out_data, &err);
+                           0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
     assert(st == 0xffffU && call_n == 2U && calls[0].data == 0x1404U && calls[1].data == 0x1404U);
 
     reset_mock();
     default_reply.st = 0U;
     default_reply.err = NV0073_DP_ERR_ENABLE_FEC | NV0073_DP_ERR_CHANNEL_EQUALIZATION;
     st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U | NV0073_DP_CMD_ENABLE_FEC_TRUE,
-                           0x06U, 4U, &sink, NULL, 0U, &out_data, &err);
+                           0x06U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL);
     assert(st != 0U);
 
     /* 9. Repeater (N=1) success, then CR failure resets the walk to the sink at the lower rate. */
@@ -8409,7 +8417,7 @@ int main(void) {{
     replies[2].st = 0U; replies[2].err = 0U;
     replies[3].st = 0U; replies[3].err = 0U;
     reply_n = 4U;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err, 0ULL);
     assert(st == 0U && call_n == 4U);
     assert(calls[0].data == 0x81404U);
     assert(calls[1].data == 0x1404U);
@@ -8420,7 +8428,7 @@ int main(void) {{
     reset_mock();
     default_reply.st = 0xffffU;
     default_reply.err = NV0073_DP_ERR_CLOCK_RECOVERY;
-    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err, 0ULL);
     assert(st == 0xffffU && call_n == 9U);
     {{
         u32 i;
@@ -8439,8 +8447,26 @@ int main(void) {{
     replies[1].st = 0U; replies[1].err = 0U;
     replies[2].st = 0U; replies[2].err = 0U;
     reply_n = 3U;
-    st = kms_dp_ctrl_train_capped(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err);
+    st = kms_dp_ctrl_train_capped(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err, 0ULL);
     assert(st != 0U && call_n == 3U);
+
+    /* 12. Uncompressed SST starts at the lowest fitting rate (HBR2 x4, ~17.18 Gbps
+     * capacity vs 17.0 Gbps req). Every lower step (HBR x4, HBR2 x2) carries only
+     * ~8.59 Gbps, so CR failure must stop without training a lower link. */
+    reset_mock();
+    default_reply.st = 0xffffU;
+    default_reply.err = NV0073_DP_ERR_CLOCK_RECOVERY;
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 17000000000ULL);
+    assert(st == 0xffffU && call_n == 1U);
+
+    /* 13. Same start, lower req (8.0 Gbps): HBR x4 (~8.59 Gbps) still carries it, so the walk steps down. */
+    reset_mock();
+    replies[0].st = 0xffffU; replies[0].err = NV0073_DP_ERR_CLOCK_RECOVERY;
+    replies[1].st = 0U; replies[1].err = 0U;
+    reply_n = 2U;
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 8000000000ULL);
+    assert(st == 0U && call_n == 2U);
+    assert(calls[1].data == 0x0a04U);
     return 0;
 }}
 """

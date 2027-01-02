@@ -8375,34 +8375,46 @@ static u32 kms_dp14_lower_rate(u32 bw)
 	}
 }
 
+/* True when an uncompressed SST config at bw/lanes carries req_bps (0: no requirement). */
+static bool kms_dp14_cfg_carries(u32 bw, u32 lanes, u64 req_bps)
+{
+	return req_bps == 0ULL || kms_dp14_uncomp_cap_bps_margin(bw, lanes) >= req_bps;
+}
+
 /* Stock LinkConfiguration::lowerConfig (dp_linkconfig.cpp:36-82): step down link
  * rate or lane count (clamping the 1-lane wraparound to max_lanes so a 2-lane
- * sink is never trained at 4 lanes). Returns false when no valid config remains. */
+ * sink is never trained at 4 lanes). Only a step that still carries req_bps is
+ * taken. Returns false when no valid config remains. */
 static bool kms_dp14_lower_config(u32 *bw, u32 *lanes, u32 max_lanes,
-				  bool reduce_lane_cnt)
+				  bool reduce_lane_cnt, u64 req_bps)
 {
 	u32 lower_rate = kms_dp14_lower_rate(*bw);
 	u32 reset_lanes = (max_lanes == 1U || max_lanes == 2U || max_lanes == 4U)
 			  ? max_lanes : 4U;
+	u32 new_bw = *bw, new_lanes = *lanes;
 
 	if (reduce_lane_cnt) {
 		if (*lanes == 1U) {
 			if (lower_rate != 0U) {
-				*lanes = reset_lanes;
-				*bw = lower_rate;
+				new_lanes = reset_lanes;
+				new_bw = lower_rate;
 			} else {
-				*lanes = 0U;
+				new_lanes = 0U;
 			}
 		} else {
-			*lanes /= 2U;
+			new_lanes /= 2U;
 		}
 	} else {
 		if (lower_rate != 0U)
-			*bw = lower_rate;
+			new_bw = lower_rate;
 		else
-			*lanes /= 2U;
+			new_lanes /= 2U;
 	}
-	return *lanes != 0U;
+	if (new_lanes == 0U || !kms_dp14_cfg_carries(new_bw, new_lanes, req_bps))
+		return false;
+	*bw = new_bw;
+	*lanes = new_lanes;
+	return true;
 }
 
 /* Stock EvoMainLink::train (dp_evoadapter.cpp:1512-1676):
@@ -8411,12 +8423,14 @@ static bool kms_dp14_lower_config(u32 *bw, u32 *lanes, u32 max_lanes,
  *   drop LTTPR to transparent mode on INVALID_PARAMETER | TRAIN_PHY_REPEATER;
  *   walk lowerConfig / CR_DONE_LANE on CLOCK_RECOVERY / CHANNEL_EQUALIZATION
  *   (bounded by NV_DP_RBR_FALLBACK_MAX_TRIES = 3); preserve one same-rate
- *   FALLBACK_CONFIG retry for non-CR/EQ refusals (stock divergence SD-21). */
+ *   FALLBACK_CONFIG retry for non-CR/EQ refusals (stock divergence SD-21).
+ * req_bps is the uncompressed SST load the trained link must carry (0: none); the
+ * ladder takes no step that cannot carry it. */
 static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 cmd, u32 bw, u32 lanes,
 			     const struct nv_rs_kms_dp_sink *sink,
 			     const u8 *caps, u32 caps_len,
-			     u32 *out_data, u32 *err)
+			     u32 *out_data, u32 *err, u64 req_bps)
 {
 	u32 target = 0U;
 	u32 st = 0xffffffffU;
@@ -8496,7 +8510,8 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 			if ((last_err & NV0073_DP_ERR_CLOCK_RECOVERY) != 0U) {
 				if (cur_bw != 0x06U) {
-					if (!kms_dp14_lower_config(&cur_bw, &cur_lanes, init_lanes, false))
+					if (!kms_dp14_lower_config(&cur_bw, &cur_lanes, init_lanes, false,
+								   req_bps))
 						break;
 					fell_back = true;
 				} else {
@@ -8512,6 +8527,8 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 						if (cr_lanes == 0U)
 							break;
 					}
+					if (!kms_dp14_cfg_carries(init_bw, cr_lanes, req_bps))
+						break;
 					cur_lanes = cr_lanes;
 					cur_bw = init_bw;
 					rbr_fallback_count++;
@@ -8523,10 +8540,12 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 					       NV0073_DP_ERR_CR_DONE_LANE_MASK;
 				if (cr_lanes == 0U) {
 					if (cur_bw == 0x06U ||
-					    !kms_dp14_lower_config(&cur_bw, &cur_lanes, init_lanes, false))
+					    !kms_dp14_lower_config(&cur_bw, &cur_lanes, init_lanes, false,
+								   req_bps))
 						break;
 				} else {
-					if (!kms_dp14_lower_config(&cur_bw, &cur_lanes, init_lanes, true))
+					if (!kms_dp14_lower_config(&cur_bw, &cur_lanes, init_lanes, true,
+								   req_bps))
 						break;
 				}
 				fell_back = true;
@@ -8587,7 +8606,7 @@ static void kms_dp_fake_train_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		       NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION;
 
 	(void)kms_dp_ctrl_train(dev, dpy_id, fake_cmd, bw, lanes, sink,
-				caps, caps_len, &fake_data, &fake_err);
+				caps, caps_len, &fake_data, &fake_err, 0ULL);
 }
 
 static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -8801,7 +8820,7 @@ static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		kms_dp_mark_dsc_cleanup(dev, 0U, 0U, dpy_id);
 		st = kms_dp_ctrl_train(dev, dpy_id, cmd, out_plan->link_bw,
 				       out_plan->lane_count, &sink, caps_ok ? caps : NULL,
-				       caps_len, &trained_data, &err);
+				       caps_len, &trained_data, &err, 0ULL);
 		lt_ok = (st == 0) && ((err & NV0073_DP_ERR_ENABLE_FEC) == 0U);
 
 		/* Verify actual trained link rate & lane count returned in DP_CTRL params.data
@@ -8972,7 +8991,7 @@ rm_sst:
 
 		st = kms_dp_ctrl_train(dev, dpy_id, cmd, link_bw, eff_max_lanes, &sink,
 				       caps_ok ? caps : NULL, caps_len,
-				       &trained_data, &dp_err);
+				       &trained_data, &dp_err, req_bps);
 
 		if (st != 0U && flush_entered && head_live)
 			kms_dp_fake_train_locked(dev, dpy_id, eff_max_bw, eff_max_lanes,
