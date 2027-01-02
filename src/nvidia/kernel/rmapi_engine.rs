@@ -3147,6 +3147,8 @@ pub struct LiveEngine {
     pub arch_mode: EngineArchMode,
     /// Set on a zero-FB GPU: "VRAM" is this sysmem carveout ([`ZeroFbCarveout`]).
     pub zero_fb: Option<ZeroFbCarveout>,
+    /// FECS may still reference the scratch instance and its page tables.
+    gv11b_scratch_pending: bool,
     /// Bytes of the mapped global `ATTRIBUTE_CB` (chip dependent; see `setup_golden_instance_block`).
     attrib_cb_bytes: u64,
     /// Last `(register, value)` golden creation read back as a PRI error (diagnostic note).
@@ -3579,6 +3581,7 @@ impl LiveEngine {
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
             zero_fb: None,
+            gv11b_scratch_pending: false,
             attrib_cb_bytes: 0,
             golden_last_pri_error: (0, 0),
             gv11b_cfg: None,
@@ -9677,17 +9680,17 @@ impl LiveEngine {
         )
     }
 
-    /// A failed activation leaves the engine inactive. A zero-FB activation also drops its
-    /// lease, carveout and GV11B configuration: the platform frees the carveout without a
-    /// deactivate when activation fails, and a later legacy activation of this slot must not
-    /// find them.
+    /// A failed activation leaves the engine inactive. The platform revokes the lease on error
+    /// but keeps the carveout until confirmed stop if FECS may still reference it.
     fn abort_activation(&mut self, code: i32) -> Result<(), i32> {
         self.active = false;
         self.retirement_pending = false;
         if self.zero_fb.is_some() {
-            self.zero_fb = None;
-            self.gv11b_cfg = None;
             self.pci = core::ptr::null_mut();
+            if !self.gv11b_scratch_pending {
+                self.zero_fb = None;
+                self.gv11b_cfg = None;
+            }
         }
         Err(code)
     }
@@ -9946,6 +9949,7 @@ impl LiveEngine {
                             nv_rs_bringup_note(pci, NOTE_GOLDEN_PRI_VAL, self.golden_last_pri_error.1);
                         }
                     }
+                    self.gv11b_scratch_pending = gv11b_cfg.is_some() && out.unload_failed;
                     golden_ok = out.status == NvStatus::OK && golden_l2_ok;
                 }
             }
@@ -12972,6 +12976,7 @@ impl LiveEngine {
         self.pt_quiescence_unconfirmed = false;
         self.used_runlists = 0;
         self.gv11b_bar2 = None;
+        self.gv11b_scratch_pending = false;
         self.zero_fb = None;
         self.gv11b_cfg = None;
         // A failed quiesce leaves the engine active with retirement pending; the confirmed
@@ -13023,6 +13028,7 @@ impl LiveEngine {
             || self.has_pascal_userd_bar1()
             || self.dyn_bar1_restore_pending()
             || self.has_bar1_pinned_vram()
+            || self.gv11b_scratch_pending
             || self.gv11b_bar2.is_some()
             || self.fault_ring.off_unconfirmed()
             || self.maxwell_flush.is_some()
@@ -13093,6 +13099,10 @@ impl LiveEngine {
         stop_fault_poll: bool,
         enable_aer_flush: Option<&mut dyn FnMut() -> Result<(), i32>>,
     ) -> (bool, bool) {
+        // A retirement retry cannot establish that GR stopped using the scratch context.
+        if self.gv11b_scratch_pending {
+            return (false, false);
+        }
         if enable_aer_flush.is_none()
             && !self.active
             && !self.irq_retirement_pending()
@@ -13177,6 +13187,9 @@ impl LiveEngine {
         enable_aer_flush: Option<&mut dyn FnMut() -> Result<(), i32>>,
     ) -> (bool, bool) {
         #[cfg(not(nv_rs_edu_guest))]
+        if self.gv11b_scratch_pending {
+            return (false, false);
+        }
         if self.defer_frozen_retirement() {
             return (false, false);
         }
@@ -25748,6 +25761,27 @@ mod tests {
             assert!(index(MMU_INVALIDATE_REG) < index(0x40_9504));
         });
         pool.engines[0].forget_stopped_zero_fb();
+
+        // Reject a context load after FECS accepted the scratch bind.
+        let lists = nv_rs_core::gpu::gv11b_golden::Gv11bNetlistLists {
+            sw_ctx_load: &[0, 0, 0x41, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+            ..lists
+        };
+        mock.with(|m| {
+            m.reg_writes.clear();
+            m.fail_reg_writes.push(0x41_0000);
+        });
+        assert_eq!(pool.activate_zero_fb(7, mock.pci(), 0x1000, carveout, &lists, &runlists), Err(-5));
+        assert!(mock.with(|m| m.reg_writes.contains(&(0x40_9504, 3))));
+        let eng = &mut pool.engines[0];
+        assert!(!eng.active && eng.pci.is_null() && !eng.available());
+        assert_eq!(eng.zero_fb.unwrap().kva, carveout.kva);
+        assert!(!eng.deactivate());
+        assert_eq!(pool.activate_zero_fb(7, mock.pci(), 0x1000, carveout, &lists, &runlists), Err(-16));
+        pool.forget_stopped_zero_fb(8);
+        assert!(pool.has_retained_recovery(7));
+        pool.forget_stopped_zero_fb(7);
+        assert!(pool.engines[0].available() && pool.engines[0].zero_fb.is_none());
         pool.clear_and_free();
     }
 

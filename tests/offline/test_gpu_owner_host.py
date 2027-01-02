@@ -90,6 +90,7 @@ typedef unsigned short umode_t;
 #define CONFIG_CRYPTO_HASH 1
 #define PAGE_SIZE 4096UL
 
+#define __iomem
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
 #define WRITE_ONCE(x, val) __atomic_store_n(&(x), (val), __ATOMIC_RELAXED)
 #define barrier() __asm__ __volatile__("" ::: "memory")
@@ -499,6 +500,7 @@ MOCK_PCI_H = """\
 #define PCI_EXT_CAP_ID_DSN 0x03
 
 struct device {
+    bool platform;
     const char *init_name;
 };
 struct pci_bus {
@@ -531,6 +533,7 @@ struct pci_dev {
 };
 
 #define PCI_HEADER_TYPE_BRIDGE 1
+static inline bool dev_is_pci(const struct device *dev) { return !dev->platform; }
 #define to_pci_dev(d) container_of((d), struct pci_dev, dev)
 static inline const char *dev_name(const struct device *dev) { return dev->init_name; }
 static inline const char *pci_name(const struct pci_dev *pdev) { return dev_name(&pdev->dev); }
@@ -1289,6 +1292,9 @@ void nv_rs_rmapi_node_unlock(void) { assert(M.rmapi_lock_depth > 0); M.rmapi_loc
 bool nv_rs_ga10x_sync_clock_overrides(void) { return M.gsp_clk_sync_ok; }
 u32 nv_rs_ga10x_sync_laptop_tgp_overrides(void) { return M.laptop_tgp_sync_res; }
 
+u32 nv_rs_pci_platform_gpu_id(struct nv_rs_pci *pci) {
+    return pci && pci->dev && !dev_is_pci(pci->dev) ? 42 : U32_MAX;
+}
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return pci ? pci->dev : NULL; }
 static enum mock_hwmon_state mock_hwmon_state(void) {
     return __atomic_load_n(&M.hwmon_state, __ATOMIC_ACQUIRE);
@@ -2192,6 +2198,9 @@ static void test_v100_dbi_admission(void)
 
 int main(void)
 {
+    struct device platform = { .platform = true };
+    struct nv_rs_pci lease = { .dev = &platform };
+    assert(nv_rs_pci_gpu_id(&lease) == 42);
     test_v100_dbi_admission();
     test_gsp_clk_overrides();
     test_laptop_tgp_overrides();
