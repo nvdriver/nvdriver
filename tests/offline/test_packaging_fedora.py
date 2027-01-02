@@ -220,7 +220,24 @@ class FedoraPackagingTests(unittest.TestCase):
                 )
 
     def test_udev_rules_match_shared_installer_policy(self) -> None:
-        self.assertIn("bash tools/generate_package_udev_rules.sh > 70-nvdriver.rules.tmp", _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install"))
+        install_sec = _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install")
+        self.assertIn("bash tools/generate_package_udev_rules.sh > 70-nvdriver.rules.tmp", install_sec)
+        # The staging command must be an unwrapped top-level line: an exact line match, with no
+        # shell or RPM conditional, early exit, or line continuation that could skip it.
+        install_lines = _non_comment_lines(install_sec)
+        self.assertIn(
+            'install -D -m 0644 70-nvdriver.rules.tmp "%{buildroot}%{_udevrulesdir}/70-nvdriver.rules"',
+            install_lines,
+        )
+        control_flow = re.compile(
+            r"^(?:if|then|elif|else|fi|case|esac|while|until|for|do|done|function|exit|return|false|true)\b"
+            r"|^%(?:if|elif|else|endif)\b|^[({]|&&|\|\||\\$"
+        )
+        self.assertEqual(
+            [line for line in install_lines if control_flow.search(line)],
+            [],
+            "%install must not wrap staging commands in conditionals, early exits or continuations",
+        )
         generator = REPO_ROOT / "tools/generate_package_udev_rules.sh"
         gen = _run(["bash", str(generator)], check=True, capture_output=True, text=True)
         self.assertIn("nvdriver-dkms", gen.stdout.splitlines()[0])
