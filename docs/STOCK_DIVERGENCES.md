@@ -2506,6 +2506,38 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `src/nvidia/src/uvm/ioctl.rs` (`TOOLS_NODE_COMMANDS`).
 - **Status:** open.
 
+### SD-4964: a fault to confirm is waited for only a bounded time, and one without a range is the only kind confirmed
+
+- **Stock:** `service_fault_batch_for_cancel` (`uvm_gpu_replayable_faults.c`, open-gpu-kernel-modules 580.178.04)
+  confirms every fatal fault: it flushes the buffer, waits on the replay tracker, fetches again and cancels what came
+  back. `fault_buffer_flush_locked` spins until a packet that the GPU has not finished writing is valid.
+- **nvdriver:** on GV100 and GP100 only a fault that no live range covers is confirmed. A packet that the GPU marked
+  fatal, and a page that has a range but cannot be mapped, are cancelled without confirmation. If the same batch holds a
+  fault to confirm, their cancel waits for that fetch, because the cancel is global. After the replay the pass polls
+  GET and PUT at most `REFAULT_PUT_READS` times, then the fetch reads PUT once more. If nothing came, if the flush met
+  an unfinished packet, or if a register access of the flush failed, the pass cancels no unconfirmed fault itself; but a
+  fatal fault in the same batch, or a global cancel kept from an earlier pass whose replay or cancel timed out, still
+  owes its global cancel, which goes out and ends the unconfirmed access too, and that access is left without a queued
+  identity. An access that faults again within the wait is confirmed and queued before that cancel.
+  A confirmed range-less identity read while the ring still holds unread packets is held in a carry that takes no
+  recovery-queue slot. Before each replay and before any global cancel the carry is checked against the mappings: an
+  identity whose page now maps (through a path outside the ring) is released and the replay goes to all PDBs, and the
+  rest are moved into the recovery queue before the global cancel ends their access. A give-back of the ring drops the
+  carry. The recovery queue holds 16 identities, and identities of earlier cancels that RC recovery has not taken yet
+  use some of them. When more range-less accesses wait than the queue has free slots, the global cancel, which names no
+  fault, ends them all at once, but at most 16 (only the free slots) reach recovery and the rest are ended without a
+  recovery identity. Stock's handling of a waiting set larger than the queue is unverified.
+- **Why:** the replay is a register write and has no tracker to wait on, and the pass must not spin without a limit under
+  the UVM lock. An access that still waits faults again after each replay, so a later pass finds it.
+- **Stock's likely reason:** Guess: its pushes end with a semaphore, so it can wait for the replay itself.
+- **Suspect it when:** a bad managed-memory access hangs its channel and never gets Xid 31, or a healthy channel gets
+  Xid 31 for a page whose range is still live, or a fault burst leaves more range-less accesses waiting than the 16-slot
+  recovery queue has free and the accesses past the free slots do not reach RC recovery through the fault queue, or a
+  batch with a fatal fault and a few range-less ones (fewer than 17) ends a range-less access without Xid 31 because
+  its refault was still unread in the ring when the fatal fault's global cancel went out.
+- **Code:** `src/nvidia/src/uvm/replayable_faults.rs` (`flush_and_refetch`, comment `stock divergence SD-4964`).
+- **Status:** open.
+
 ### SD-4359: `UvmPmmPool` and `BlockResidency` carry persistent per-page clean-zero tracking across partial chunk use (planner awaiting integration)
 
 - **Stock:** 580.178.04 `kernel-open/nvidia-uvm/uvm_pmm_gpu.h:257-263` tracks chunk cleanliness as an

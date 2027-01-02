@@ -8474,7 +8474,7 @@ impl FaultPageMapper for ManagedFaultMapper {
         let Some(range) =
             nv_rs_core::uvm::replayable_faults::pick_fault_range(candidates, faulting_owner)
         else {
-            return FaultMapResult::Cancel;
+            return FaultMapResult::NoRange;
         };
         // Map only into the page trees of that owner.
         let tree_owner = faulting_owner.unwrap_or(range.owner);
@@ -19920,6 +19920,14 @@ mod tests {
         );
         assert_eq!(read_pte_4k_in_tree(0, FAULT_PAGE0), 0);
         assert_eq!(read_pte_4k_in_tree(1, FAULT_PAGE0), 0);
+        // A page of no range may be a stale fault of a freed one: the ring confirms it before a cancel.
+        assert_eq!(
+            ManagedFaultMapper {
+                faulting_gpu_id: GPU_HEALTHY,
+            }
+            .map_fault_page(&make_fault(BASE_2M - PAGE_4K)),
+            FaultMapResult::NoRange
+        );
 
         // 2) GPU_PARTIAL owns a pending unmap at PENDING_PAGE1:
         //    - Faulting directly at PENDING_PAGE1 is cancelled.
