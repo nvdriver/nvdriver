@@ -129,7 +129,7 @@ MODULE_PARM_DESC(hardware_inventory, "Log a read-only register inventory at firs
 bool nv_rs_hardware_inventory(void) { return hardware_inventory; }
 static bool experimental_kepler;
 module_param(experimental_kepler, bool, 0400);
-MODULE_PARM_DESC(experimental_kepler, "Opt in to experimental Kepler (GK10x) runtime and display paths (default: 0; fail-closed -EOPNOTSUPP)");
+MODULE_PARM_DESC(experimental_kepler, "Reserved opt-in for planned Kepler (GK10x) runtime and display paths (default: 0; not yet active, first open still returns -EOPNOTSUPP)");
 bool nv_rs_experimental_kepler(void) { return experimental_kepler; }
 static bool preserve_tu106_bar1;
 module_param(preserve_tu106_bar1, bool, 0444);
