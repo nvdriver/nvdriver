@@ -36,8 +36,8 @@ class StrideCaptureTests(unittest.TestCase):
 
     def test_mixed_line_endings_are_parsed(self):
         data = (
-            "# tool=cuda_stride_sweep version=1\n# label=GPU\r\n"
-            "# sm_mhz_before=400\rsection,span_bytes,stride_bytes,mreads_per_s\r"
+            "# tool=cuda_stride_sweep version=1\n# sm_mhz_before=400\r\n"
+            "# label=GPU\rsection,span_bytes,stride_bytes,mreads_per_s\r"
             "sweep,1024,64,10\rsweep,2048,64,20\n# sm_mhz_after=400\r\n"
         )
         with patch("builtins.open", side_effect=lambda *args, newline: io.StringIO(data, newline=newline)):

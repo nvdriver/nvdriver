@@ -7,6 +7,17 @@ from unittest.mock import patch
 
 
 class FlexibleProbeTests(unittest.TestCase):
+    def test_missing_type_in_successful_probe(self):
+        script = Path(__file__).resolve().parents[2] / "tools/diff_rm_layouts.py"
+        compare = runpy.run_path(str(script))["compiled_layouts"]
+        plain = dict.fromkeys(("First", "Second"), "type = struct {\nchar data[];\n}")
+        output = "@@First\n/* 0 | - */ char data[];\n/* total size (bytes): 0 */\n"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(compare.__globals__, build=lambda *_: None):
+            root = Path(tmp)
+            with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)),
+                  self.assertRaisesRegex(SystemExit, "580: missing compiler layout for Second")):
+                compare(root, root, root, "580", "", plain)
+
     def test_requires_success_and_all_member_lines(self):
         script = Path(__file__).resolve().parents[2] / "tools/diff_rm_layouts.py"
         compare = runpy.run_path(str(script))["compiled_layouts"]

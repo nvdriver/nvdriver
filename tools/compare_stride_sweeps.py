@@ -47,10 +47,16 @@ def load(path):
     seen = {}
     with open(path, newline="") as stream:
         text = stream.read()
-    # LF and CR both separate lines, but a label may contain CR: in a capture with any LF, only LF ends a label line.
     lines = []
     for line in text.split("\n" if "\n" in text else "\r"):
-        lines.extend([line.rstrip("\r")] if line.startswith("# label=") else line.split("\r"))
+        if line.startswith("# label="):
+            # Preserve embedded CR in labels, but stop at the CSV header.
+            label, sep, rest = line.partition("\rsection,")
+            lines.append(label.rstrip("\r"))
+            if sep:
+                lines.extend(("section," + rest).split("\r"))
+        else:
+            lines.extend(line.split("\r"))
     for line in lines:
         if line.startswith("# label="):
             header.setdefault("label", line[8:])

@@ -197,6 +197,9 @@ def compiled_layouts(root: Path, rm: Path, tmp: Path, tag: str, header: str, pla
             if not member or member[1] != declaration:
                 raise SystemExit(f"{tag}: unexpected compiler layout member for {name}: expected {declaration}")
         layouts[name] = declarations[0] + "\n" + body.strip()
+    for name in plain:
+        if name not in layouts:
+            raise SystemExit(f"{tag}: missing compiler layout for {name}")
     return layouts
 
 
