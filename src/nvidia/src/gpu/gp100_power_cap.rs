@@ -218,13 +218,22 @@ impl Governor {
             self.floor_warned = false;
         }
         self.on_floor = on_floor;
+        // Track movement even during gaps. Idle and moves under way break the settled window.
+        let settled = input.settled && input.held >= input.floor;
+        let held = compact(input.held);
+        if !settled || held != self.held {
+            self.restart();
+            self.clear_move();
+            if settled {
+                self.held = held;
+            }
+        }
         let Some(reading) = input.reading_mw else {
-            // A gap is not a reading: the window and the hold timer keep what they have, so a
-            // short gap does not discard the progress of the readings before it. A wait granted
-            // before the gap is not carried past it, so the next full window waits again.
-            self.waited_for = NONE;
+            // Short gaps at one settled rung preserve the window, hold and completed wait.
             self.lost_s = self.lost_s.saturating_add(1);
             if u32::from(self.lost_s) >= LOST_S && !self.lost_warned {
+                self.restart();
+                self.clear_move();
                 self.lost_warned = true;
                 return Decision::Lost {
                     ceiling: self.ceiling(),
@@ -234,18 +243,8 @@ impl Governor {
         };
         self.lost_s = 0;
         self.lost_warned = false;
-        // Idle (below the floor: the idle drop) or a move under way: the reading says nothing
-        // about the ceiling.
-        if !input.settled || input.held < input.floor {
-            self.restart();
-            self.clear_move();
+        if !settled {
             return Decision::None;
-        }
-        let held = compact(input.held);
-        if held != self.held {
-            self.restart();
-            self.held = held;
-            self.waited_for = NONE;
         }
         let effective = self.apply(input.free);
         self.window[usize::from(self.next)] = reading;

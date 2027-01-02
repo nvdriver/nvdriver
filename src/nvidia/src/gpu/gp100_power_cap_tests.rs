@@ -177,38 +177,51 @@ fn over_cap_waits_for_the_requested_move_before_stepping_again() {
 }
 
 #[test]
-fn a_missing_reading_does_not_consume_the_wait() {
+fn recurring_short_gaps_preserve_the_wait_for_a_refused_move() {
     let mut governor = Governor::NEW;
-    // Over cap at TOP: one full window steps the ceiling to TOP - 1.
-    assert_eq!(
-        run(&mut governor, WINDOW as u32, input(160_000, TOP)),
-        [Decision::Down {
-            from: TOP,
-            to: TOP - 1,
-            mean_mw: 160_000
-        }]
-    );
-    // The card still holds TOP: one full window waits for the move to land.
-    assert!(run(&mut governor, WINDOW as u32, input(160_000, TOP)).is_empty());
-    // A reading gap: the wait belongs to the window before it, not to what follows.
+    let high = input(160_000, TOP);
     let missing = Input {
         reading_mw: None,
-        ..input(0, TOP)
+        ..high
     };
-    assert!(run(&mut governor, 1, missing).is_empty());
-    // Readings return at TOP: the governor waits a full window again instead of
-    // treating the pre-gap wait as completed (a stale wait stepped down one
-    // window after the readings returned).
-    assert!(run(&mut governor, WINDOW as u32, input(160_000, TOP)).is_empty());
-    // The second full window at TOP is the refused move: one step below it.
+    run(&mut governor, WINDOW as u32, high);
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    assert!(run(&mut governor, WINDOW as u32 - 1, high).is_empty());
+    assert_eq!(governor.tick(missing), Decision::None);
+    assert_eq!(governor.tick(high), Decision::None);
+    assert!(run(&mut governor, WINDOW as u32 - 1, high).is_empty());
+    assert_eq!(governor.tick(missing), Decision::None);
     assert_eq!(
-        run(&mut governor, WINDOW as u32, input(160_000, TOP)),
+        run(&mut governor, 1, high),
         [Decision::Down {
             from: TOP - 1,
             to: TOP - 2,
             mean_mw: 160_000
         }]
     );
+}
+
+#[test]
+fn movement_or_loss_during_a_gap_restarts_the_window_and_hold() {
+    let quiet = input(100_000, TOP - 1);
+    let missing = Input {
+        reading_mw: None,
+        ..quiet
+    };
+    for (gap, seconds) in [
+        (Input { held: TOP, ..missing }, 1),
+        (Input { settled: false, ..missing }, 1),
+        (Input { held: 0, ..missing }, 1),
+        (missing, LOST_S),
+    ] {
+        let mut governor = Governor::NEW;
+        run(&mut governor, WINDOW as u32, input(160_000, TOP));
+        let before_release = WINDOW as u32 - 2 + UP_HOLD_BACK_S;
+        assert!(run(&mut governor, before_release, quiet).is_empty());
+        run(&mut governor, seconds, gap);
+        assert!(run(&mut governor, before_release, quiet).is_empty());
+        assert_eq!(governor.tick(quiet), Decision::Released { mean_mw: 100_000 });
+    }
 }
 
 #[test]
