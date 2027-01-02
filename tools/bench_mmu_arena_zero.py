@@ -15,6 +15,10 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
 from _process_group import run_process_group, termination_as_exit  # noqa: E402
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+ sys.path.insert(0, _TOOLS_DIR)
+from _bench_source import verify_source  # noqa: E402
 
 ROOT=Path(__file__).resolve().parents[1]
 HARNESS=ROOT/'tools/bench_mmu_arena_zero.rs'
@@ -26,12 +30,6 @@ TOOL_TIMEOUT = 30
 PAGE_BYTES = 4096  # Page size of the Rust harness's mock backend.
 
 def sha(x):return hashlib.sha256(x).hexdigest()
-
-def verify_source(root, revision):
- raw=(root/SRC).read_bytes()
- if raw!=subprocess.check_output(['git','show',f'{revision}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT):
-  raise ValueError(f'benchmark source differs from {revision}:{SRC}')
- return sha(raw)
 
 def validate_sample(writes, byte_count, tables):
     if any(type(count) is not int or count <= 0 for count in (writes, byte_count, tables)):
@@ -100,14 +98,14 @@ def main():
     bins={}
     for name,src in [('baseline',old),('candidate',ROOT)]:
      revision=base if name=='baseline' else head
-     verify_source(src,revision)
+     verify_source(src,revision,SRC)
      target=d/f'target-{name}'
      example=src/'src/nvidia/examples/bench_mmu_arena_zero.rs';example.parent.mkdir(exist_ok=True)
      if example.exists():raise RuntimeError('benchmark example path already exists')
      example.write_bytes(HARNESS.read_bytes())
      try:
       _run_cargo_build(['cargo','build','-p','nv-rs-core','--release','--example','bench_mmu_arena_zero','--target-dir',str(target)],cwd=src)
-      source_hashes[name]=verify_source(src,revision)
+      source_hashes[name]=verify_source(src,revision,SRC)
       b=d/name if name!='baseline' else d/'baseline-bin'
       shutil.copy2(target/'release/examples/bench_mmu_arena_zero',b);bins[name]=b
      finally:example.unlink()

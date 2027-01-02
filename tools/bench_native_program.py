@@ -10,7 +10,13 @@ import shutil
 import signal
 import statistics
 import subprocess
+import sys
 import tempfile
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+ sys.path.insert(0, _TOOLS_DIR)
+from _bench_source import verify_source  # noqa: E402
 
 ROOT=Path(__file__).resolve().parents[1]
 HARNESS=ROOT/'tools/bench_native_program.rs'
@@ -21,12 +27,6 @@ BENCH_TIMEOUT = 120
 TOOL_TIMEOUT = 30
 
 def sha(x):return hashlib.sha256(x).hexdigest()
-
-def verify_source(root, revision):
- raw=(root/SRC).read_bytes()
- if raw!=subprocess.check_output(['git','show',f'{revision}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT):
-  raise ValueError(f'benchmark source differs from {revision}:{SRC}')
- return sha(raw)
 
 def validate_oracle(proof):
  if proof['baseline']!=proof['candidate'] or len(proof['baseline'].splitlines())!=40:
@@ -71,14 +71,14 @@ def main():
    subprocess.run(['git','worktree','add','--detach',str(old),base],cwd=ROOT,check=True,stdout=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
    for name,src in [('baseline',old),('candidate',ROOT)]:
     revision=base if name=='baseline' else head
-    verify_source(src,revision)
+    verify_source(src,revision,SRC)
     target=d/f'target-{name}'
     example=src/'src/nvidia/examples/bench_native_program.rs';example.parent.mkdir(exist_ok=True)
     if example.exists():raise RuntimeError('benchmark example path already exists')
     example.write_bytes(HARNESS.read_bytes())
     try:
      _run_cargo_build(['cargo','build','-p','nv-rs-core','--release','--example','bench_native_program','--target-dir',str(target)],cwd=src)
-     source_hashes[name]=verify_source(src,revision)
+     source_hashes[name]=verify_source(src,revision,SRC)
      b=d/name if name!='baseline' else d/'baseline-bin'
      shutil.copy2(target/'release/examples/bench_native_program',b);bins[name]=b
     finally:example.unlink()

@@ -24,4 +24,4 @@ class ReviewRegressionTests(unittest.TestCase):
    (root/mod.SRC).write_bytes(b'modified\n')
    with patch.object(mod.subprocess,'check_output',return_value=b'pinned\n'):
     with self.assertRaisesRegex(ValueError,'differs from HEAD'):
-     mod.verify_source(root,'HEAD')
+     mod.verify_source(root,'HEAD',mod.SRC)
