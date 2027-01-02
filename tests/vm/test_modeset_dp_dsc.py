@@ -137,6 +137,7 @@ struct nv_rs_kms_device {
     u64 dp_sink_pub_epoch;
     u32 conn_probe_active;
     u32 dp_unclassified_mask;
+    bool dp_topology_known;
     int hotplug_dpy_mask;
     struct mutex conn_probe_lock, dp_manual_latch_lock, commit_lock, dp_aux_lock[32];
     struct nv_rs_modeset_dma_buf core_pb;
@@ -1918,6 +1919,7 @@ int c_test_main(void) {
     reset_dev_masks(&dev);
     dp14_dsc_on_uhbr = true;
     dev.dp_uhbr_capable = true;
+    dev.dp_topology_known = true;
     dev.dp_dpy_mask = (1U << 1);
     dev.conn_probe_active = 1U;
     assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
@@ -1945,7 +1947,17 @@ int c_test_main(void) {
     dev.dp_sink_pub_gen[3] = 0U;
     assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
     assert(!dev.dp_manual_enabled && !mock_dp_manual_enabled);
+    dev.dp_sink_pub_gen[3] = 1U;
+    dev.hotplug_dpy_mask = 1U << 3;
+    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    dev.hotplug_dpy_mask = 1U << 2;
     dev.dp_unclassified_mask = 0U;
+    dev.dp_dpy_mask = 0U;
+    assert(kms_dp_sink_obs_pending_locked(&dev));
+    dev.dp_topology_known = true;
+    assert(!kms_dp_sink_obs_pending_locked(&dev));
+    dev.dp_topology_known = false;
+    dev.dp_dpy_mask = 1U << 1;
     /* Holding conn_probe_lock proves the latch never takes conn_probe_lock under dp_aux_lock. */
     mutex_lock(&dev.conn_probe_lock);
     assert(kms_latch_dp_manual_mode_uhbr_gated(&dev));
@@ -2847,7 +2859,7 @@ fn main() {{
         query = extract_function(source, "static int kms_query_connectors(")
         self.assertIn("dev->conn_probe_active++;", query)
         self.assertIn("dev->conn_probe_active--;", query)
-        self.assertIn("dev->dp_unclassified_mask = supported_mask & connected_mask & ~classified_mask;", query)
+        self.assertIn("dev->dp_unclassified_mask = supported_mask & ~classified_mask;", query)
         train = extract_function(source, "static bool kms_train_dp_link_locked(")
         self.assertIn("manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev);", train)
         self.assertNotIn("manual_ok = kms_enable_dp_manual_mode_gsp(dev);", train)
@@ -3713,6 +3725,7 @@ struct nv_rs_kms_device {{
     u64 dp_sink_pub_epoch;
     u32 conn_probe_active;
     u32 dp_unclassified_mask;
+    bool dp_topology_known;
     pthread_mutex_t conn_probe_lock;
     pthread_mutex_t dp_manual_latch_lock;
     pthread_mutex_t commit_lock;
@@ -3758,7 +3771,7 @@ static void kms_query_connector_or_info(struct nv_rs_kms_device *dev,
     if (check_classification) {{
         /* A concurrent latch sees the old masks after the new generation bump. */
         mutex_lock(&nv_rs_dp_sink_lock);
-        assert(dev->dp_dpy_mask == 0x2000U && dev->dp_unclassified_mask == 0U);
+        assert(dev->dp_dpy_mask == 0x2000U && dev->dp_unclassified_mask == 0x4000U);
         assert(dev->dp_sink_gen[14] != dev->dp_sink_pub_gen[14]);
         assert(dev->conn_probe_active == 1U);
         mutex_unlock(&nv_rs_dp_sink_lock);
@@ -3784,10 +3797,8 @@ static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev)
 static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 					 bool connected, u32 gen)
 {{
-    (void)dev;
-    (void)dpy_id;
-    (void)connected;
-    (void)gen;
+    if (!connected)
+        dev->dp_sink_pub_gen[__builtin_ctz(dpy_id)] = gen;
 }}
 static void kms_hdmi_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 					   bool connected, u32 gen)
@@ -3918,11 +3929,12 @@ int main(void) {{
     assert(!dev.has_physical_connectors);
     dev.hw_channels_ready = true;
 
-    /* 3c. A display past max_conns is unclassified only while it is connected. */
+    /* 3c. Keep disconnected ports past max_conns eligible for plug IRQs. */
     mock_supported_mask = 0x6000U;
     mock_connected_mask = 0x2000U;
     assert(kms_query_connectors(&dev, conns, 1U, &count) == 0 && count == 1U);
-    assert(dev.dp_dpy_mask == 0x2000U && dev.dp_unclassified_mask == 0U);
+    assert(dev.dp_dpy_mask == 0x2000U && dev.dp_unclassified_mask == 0x4000U);
+    assert(dev.dp_sink_pub_gen[14] == dev.dp_sink_gen[14]);
     check_classification = true;
     mock_connected_mask = 0x6000U;
     assert(kms_query_connectors(&dev, conns, 1U, &count) == 0 && count == 1U);
@@ -6107,6 +6119,7 @@ struct nv_rs_kms_device {{
     u32 dp_link_down_mask;
     u32 dp_dpy_mask;
     u32 dp_unclassified_mask;
+    bool dp_topology_known;
     u32 conn_probe_active;
     int hotplug_dpy_mask;
     int dp_unplug_seq[32];

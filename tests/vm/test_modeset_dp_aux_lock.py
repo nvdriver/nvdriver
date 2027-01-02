@@ -66,8 +66,8 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
 struct nv_rs_kms_mode_timings;
 struct nv_rs_dp_dsc_plan;
 struct nv_rs_kms_device {
-    u32 gpu_id, h_client, dp_dpy_mask, hdmi_dpy_mask, conn_probe_active;
-    bool rm_disp_ready, has_physical_connectors;
+    u32 gpu_id, h_client, dp_dpy_mask, dp_unclassified_mask, hdmi_dpy_mask, conn_probe_active;
+    bool rm_disp_ready, has_physical_connectors, dp_topology_known;
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
     atomic_t dp_unplug_seq[32];

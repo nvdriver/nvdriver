@@ -1168,7 +1168,8 @@ struct nv_rs_kms_device {
 	u32 dp_sink_pub_gen[32];
 	u64 dp_sink_pub_epoch;           /* bumped on every DP sink publication (nv_rs_dp_sink_lock) */
 	u32 conn_probe_active;           /* GET_CONNECT_STATE / HPD obs setups in flight (nv_rs_dp_sink_lock) */
-	u32 dp_unclassified_mask;        /* connected displayIds of unknown type or past max_conns (nv_rs_dp_sink_lock) */
+	u32 dp_unclassified_mask;        /* supported displayIds of unknown type or past max_conns */
+	bool dp_topology_known;          /* masks published by a successful probe (nv_rs_dp_sink_lock) */
 	struct nv_rs_kms_gpu_caps caps;
 	bool notify_ready;
 	void __iomem *disp_bar0;
@@ -2184,6 +2185,7 @@ static void kms_hotplug_work_fn(struct work_struct *work)
 #endif
 	u32 dpy_mask, dp_mask, hdmi_mask, bit;
 	u32 hpd_gen[32];
+	bool topology_known;
 
 	/* Raise conn_probe_active before draining hotplug_dpy_mask and hold it until all
 	 * plugged display observation generations are bumped, closing any gap between the
@@ -2205,7 +2207,8 @@ static void kms_hotplug_work_fn(struct work_struct *work)
 	 * faked from probe. */
 	if (dev->h_client && dev->rm_disp_ready && dpy_mask != 0U) {
 		mutex_lock(&dev->conn_probe_lock);
-		dp_mask = dev->dp_dpy_mask;
+		dp_mask = dev->dp_dpy_mask | dev->dp_unclassified_mask;
+		topology_known = dev->dp_topology_known;
 		hdmi_mask = dev->hdmi_dpy_mask;
 		mutex_unlock(&dev->conn_probe_lock);
 		for (bit = 0; bit < 32U; bit++) {
@@ -2214,7 +2217,7 @@ static void kms_hotplug_work_fn(struct work_struct *work)
 			if ((dpy_mask & id) == 0U)
 				continue;
 			if ((hdmi_mask != 0U && (hdmi_mask & id) != 0U) ||
-			    (dp_mask == 0U && hdmi_mask == 0U) ||
+			    (!topology_known && dp_mask == 0U && hdmi_mask == 0U) ||
 			    (dp_mask & id) != 0U)
 				hpd_gen[bit] = kms_dp_sink_begin_obs(dev, id);
 		}
@@ -5144,7 +5147,8 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		dev->has_physical_connectors = (count > 0);
 		mutex_lock(&nv_rs_dp_sink_lock);
 		WRITE_ONCE(dev->dp_dpy_mask, dp_mask);
-		dev->dp_unclassified_mask = supported_mask & connected_mask & ~classified_mask;
+		dev->dp_unclassified_mask = supported_mask & ~classified_mask;
+		dev->dp_topology_known = true;
 		if (supported_mask != 0U)
 			dev->conn_probe_active--;
 		mutex_unlock(&nv_rs_dp_sink_lock);
@@ -5166,10 +5170,10 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	/* Physical DP/eDP only. Virtual fallback connectors are not sinks.
 	 * stock divergence SD-19: SET_MANUAL_DISPLAYPORT stays off unless
 	 * dp_manual_at_init=1. Stock sends it from the EvoMainLink ctor. */
-	if (probe_ok && dev->rm_disp_ready && dp_mask != 0U) {
+	if (probe_ok && dev->rm_disp_ready && (dp_mask | (supported_mask & ~classified_mask)) != 0U) {
 		u32 id;
 
-		if (dp_manual_at_init) {
+		if (dp_manual_at_init && dp_mask != 0U) {
 			u32 h;
 			bool heads_busy = false;
 
@@ -5193,7 +5197,9 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		}
 		for (bit = 0; bit < 32U; bit++) {
 			id = 1U << bit;
-			if (dp_mask & id)
+			/* Publish disconnects even beyond max_conns. Connected unknowns
+			 * stay pending until classified or refreshed by hotplug. */
+			if ((dp_mask & id) || (supported_mask & ~classified_mask & ~connected_mask & id))
 				kms_dp_refresh_sink_caps_gsp(dev, id,
 							     (connected_mask & id) != 0U,
 							     sink_obs_gen[bit]);
@@ -7219,7 +7225,7 @@ static bool kms_dp_uhbr_blocks_manual_dsc_locked(const struct nv_rs_kms_device *
 		return true;
 	obs_mask = dev->dp_dpy_mask | dev->dp_unclassified_mask;
 	for (i = 0; i < 32U; i++) {
-		if (obs_mask != 0U && (obs_mask & (1U << i)) == 0U)
+		if (dev->dp_topology_known && (obs_mask & (1U << i)) == 0U)
 			continue;
 		if (dev->dp_sink[i].unread ||
 		    (dev->dp_sink[i].state == KMS_DP_SINK_LIVE &&
@@ -7255,10 +7261,10 @@ static bool kms_dp_sink_obs_pending_locked(const struct nv_rs_kms_device *dev)
 
 	if (dev->conn_probe_active != 0U)
 		return true;
-	if (pending_hpd != 0U && (obs_mask == 0U || (pending_hpd & obs_mask) != 0U))
+	if (pending_hpd != 0U && (!dev->dp_topology_known || (pending_hpd & obs_mask) != 0U))
 		return true;
 	for (i = 0; i < 32U; i++) {
-		if (obs_mask != 0U && (obs_mask & (1U << i)) == 0U)
+		if (dev->dp_topology_known && (obs_mask & (1U << i)) == 0U)
 			continue;
 		if (dev->dp_sink_gen[i] != dev->dp_sink_pub_gen[i])
 			return true;

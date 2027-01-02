@@ -280,6 +280,7 @@ struct nv_rs_kms_device {
     u64 dp_sink_pub_epoch;
     u32 conn_probe_active;
     u32 dp_unclassified_mask;
+    bool dp_topology_known;
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
     atomic_t dp_unplug_seq[32];
