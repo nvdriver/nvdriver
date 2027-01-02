@@ -701,16 +701,6 @@ static bool nv_rs_hwmon_pin_age_fresh(unsigned long stamp)
     return (unsigned long)(jiffies - stamp) < msecs_to_jiffies(NV_RS_HWMON_PIN_MAX_AGE_MS);
 }
 
-static bool nv_rs_hwmon_pin_stamp_for_sample(const struct nv_rs_hwmon_sample *sample,
-                                             unsigned long now,
-                                             unsigned long *out_stamp)
-{
-    if (sample->pin_acq_age_ms >= NV_RS_HWMON_PIN_MAX_AGE_MS)
-        return false;
-    *out_stamp = now - msecs_to_jiffies(sample->pin_acq_age_ms);
-    return true;
-}
-
 /* Keep opt-in curr1..6 / in1..6 channel semantics immutable per GPU registration:
  * once bound to either dedicated 12VHPWR connector pins or PMGR rails, reject
  * samples from the other source so labels and readings can never disagree. */
@@ -723,6 +713,22 @@ static bool nv_rs_hwmon_pin_source_compatible(const struct nv_rs_hwmon_slot *slo
            slot->pin_source == pin_source;
 }
 
+/* Age is relative to the handoff. Check the resulting stamp under sample_lock
+ * so a preempted publisher cannot bind a source or replace a fresh mirror
+ * with pins that expired while waiting for the lock. */
+static bool nv_rs_hwmon_pin_stamp_for_sample(const struct nv_rs_hwmon_slot *slot,
+                                             const struct nv_rs_hwmon_sample *sample,
+                                             unsigned long received,
+                                             unsigned long *out_stamp)
+{
+    if (!(sample->pin_valid_mask & 0x3fu) ||
+        sample->pin_acq_age_ms >= NV_RS_HWMON_PIN_MAX_AGE_MS ||
+        !nv_rs_hwmon_pin_source_compatible(slot, sample->pin_source))
+        return false;
+    *out_stamp = received - msecs_to_jiffies(sample->pin_acq_age_ms);
+    return nv_rs_hwmon_pin_age_fresh(*out_stamp);
+}
+
 /* Polls the provider unless the last attempt is younger than ttl. Caller
  * holds poll_lock. */
 static void nv_rs_hwmon_poll_locked(struct nv_rs_hwmon_slot *slot, unsigned long ttl)
@@ -730,6 +736,7 @@ static void nv_rs_hwmon_poll_locked(struct nv_rs_hwmon_slot *slot, unsigned long
     unsigned long flags;
     struct nv_rs_hwmon_sample sample;
     unsigned long stamp;
+    unsigned long received;
     u64 src_deadline_ns;
     u64 seq_before[NV_RS_HWMON_LIVE_COUNT];
     u32 session;
@@ -768,6 +775,7 @@ static void nv_rs_hwmon_poll_locked(struct nv_rs_hwmon_slot *slot, unsigned long
     spin_unlock_irqrestore(&slot->sample_lock, flags);
     rc = poll_fn ? poll_fn(poll_cookie, &sample)
                  : nv_rs_ga10x_hwmon_poll(gpu_id, &sample);
+    received = jiffies;
     /* the built-in provider's session cannot change while the RM API lock is
      * held, so it is the one the sample was read in */
     session = poll_fn ? 0 : nv_rs_ga10x_hwmon_session(gpu_id);
@@ -830,9 +838,7 @@ static void nv_rs_hwmon_poll_locked(struct nv_rs_hwmon_slot *slot, unsigned long
         if (slot->pub_seq[i] != seq_before[i])
             continue;
         if (ok && pin &&
-            (!(sample.pin_valid_mask & 0x3fu) ||
-             !nv_rs_hwmon_pin_stamp_for_sample(&sample, jiffies, &ch_stamp) ||
-             !nv_rs_hwmon_pin_source_compatible(slot, sample.pin_source)))
+            !nv_rs_hwmon_pin_stamp_for_sample(slot, &sample, received, &ch_stamp))
             ok = false;
         if (ok) {
             if (pin) {
@@ -2001,18 +2007,11 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
         return;
     eff = *sample;
     now = jiffies;
-    if ((eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) &&
-        !nv_rs_hwmon_pin_stamp_for_sample(&eff, now, &pin_stamp)) {
-        eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
-        if (!eff.valid_mask)
-            return;
-    }
     slot = nv_rs_hwmon_lock_slot_at(gpu_id, max_reg_seq, &flags);
     if (!slot)
         return;
     if ((eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) &&
-        (!(eff.pin_valid_mask & 0x3fu) ||
-         !nv_rs_hwmon_pin_source_compatible(slot, eff.pin_source)))
+        !nv_rs_hwmon_pin_stamp_for_sample(slot, &eff, now, &pin_stamp))
         eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
     /* Stage voltage during startup, but discard diagnostic and retiring ticks' voltage. */
     if (slot->worker_gv100 && !nv_rs_hwmon_worker_admitted(slot))

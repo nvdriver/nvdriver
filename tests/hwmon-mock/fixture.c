@@ -2479,6 +2479,83 @@ static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
     mock_set_hwmon_12vhpwr_pins(0);
 }
 
+/* Preempt the poller after the provider returns, before it publishes. */
+static void delay_after_poll(void)
+{
+    mock_before_spin_lock = delay_poll_handoff;
+}
+
+static void test_pin_publication_delay(void)
+{
+    long v;
+
+    reset_slot();
+    mock_set_hwmon_12vhpwr_pins(1);
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 32) == 0, "register delayed shunt slot");
+    sample_power_only();
+    mock_sample.valid_mask |= NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    mock_sample.pin_source = NV_RS_HWMON_PIN_SRC_PMGR_RAIL;
+    mock_sample.pin_valid_mask = 0x20;
+    mock_sample.curr_pin_ma[5] = 19044;
+    mock_sample.in_pin_mv[5] = 890;
+    mock_sample.pin_acq_age_ms = 1000;
+    /* Cross jiffies wrap before acquiring sample_lock. */
+    mock_jiffies = ~0ul - 499;
+    mock_before_spin_lock = delay_poll_handoff;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_NONE,
+          "shunt expired at the lock cannot bind a mirror source");
+    CHECK(read_power() == 28000000, "expired shunt leaves the board total available");
+
+    mock_set_hwmon_poll_ms(2000);
+    mock_on_poll = delay_after_poll;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == -ENODATA,
+          "active shunt reaches 2000 ms while waiting for sample_lock");
+    mock_on_poll = NULL;
+    CHECK(mock_poll_calls == 1, "polled the unbound shunt slot");
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_NONE,
+          "shunt expired at the lock cannot bind a polled source");
+    mock_set_hwmon_poll_ms(0);
+
+    /* A pins-only mirror must not replace a fresher pair or renew power. */
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    mock_sample.pin_acq_age_ms = 0;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    mock_sample.pin_acq_age_ms = 1000;
+    mock_sample.curr_pin_ma[5] = 200;
+    mock_sample.in_pin_mv[5] = 0;
+    mock_before_spin_lock = delay_poll_handoff;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 19044,
+          "expired pins-only mirror preserves fresh current");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 6, &v) == 0 && v == 890,
+          "expired pins-only mirror preserves fresh voltage");
+    CHECK(read_power() == -ENODATA, "pins-only mirrors did not refresh board power");
+
+    /* Let the 2000 ms refresh interval elapse since the poll above. */
+    mock_jiffies += 1000;
+    /* The poll's board reading predates its independent shunt measurement. */
+    mock_set_hwmon_poll_ms(2000);
+    mock_sample.valid_mask |= NV_RS_HWMON_VALID_POWER;
+    sample_source_dated(mock_jiffies - 1200, 2000);
+    mock_sample.pin_acq_age_ms = 501;
+    mock_on_poll = delay_after_poll;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 6, &v) == 0 && v == 0,
+          "active shunt survives a short handoff with valid zero voltage");
+    mock_on_poll = NULL;
+    CHECK(read_power() == -ENODATA, "older board sample expired during the handoff");
+    mock_jiffies += 498;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 200,
+          "active shunt still available at 1999 ms");
+    mock_jiffies++;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == -ENODATA,
+          "active shunt expires at 2000 ms including the handoff");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_12vhpwr_pins(0);
+    mock_set_hwmon_poll_ms(500);
+}
+
 static struct device mock_dev_other;
 static u32 preempt_target_gpu;
 static u32 preempt_reassigned_gpu;
@@ -3180,6 +3257,7 @@ int main(void)
     test_gv100_worker_power();
     test_gv100_worker_pcie_inputs();
     test_12vhpwr_pin_and_pmgr_rail_channels();
+    test_pin_publication_delay();
     test_reregister_does_not_reinit_sample_lock();
     test_preempted_direct_publishers_recheck_slot_under_lock();
     test_fan_pwm_and_rpm_channels();
