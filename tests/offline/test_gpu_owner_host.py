@@ -1322,6 +1322,7 @@ void nv_rs_pci_put(struct nv_rs_pci *pci) {
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { pci->removed = true; }
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return pci ? pci->removed : true; }
 int nv_rs_gpu_retry_legacy_pcie_restore(void *storage) { (void)storage; return 0; }
+int nv_rs_gpu_retry_vpr_recovery(void *storage) { (void)storage; return 0; }
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci) { return pci->suspended; }
 bool nv_rs_pci_is_pm_resume_caller(struct nv_rs_pci *pci) { return pci->pm_resume_caller; }
 bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *pci) { return pci->pm_resuming_current; }

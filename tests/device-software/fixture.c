@@ -2,8 +2,10 @@
 #define nv_rs_clock_store_free foundation_cpu_free
 #define nv_rs_clock_store_process_context foundation_process_context
 #define nv_rs_pci_read32 foundation_read32
+#define nv_rs_pci_write32 foundation_write32
 #include "../dma-mock/ffi.c"
 #undef nv_rs_pci_read32
+#undef nv_rs_pci_write32
 #undef nv_rs_clock_store_alloc
 #undef nv_rs_clock_store_free
 #undef nv_rs_clock_store_process_context
@@ -53,4 +55,10 @@ int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value)
     default: *value = 0x1000; break;
     }
     return 0;
+}
+int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value)
+{
+    if (pci->removed)
+        return -ENODEV;
+    return foundation_write32(pci, offset, value);
 }

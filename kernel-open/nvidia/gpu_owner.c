@@ -3390,6 +3390,26 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
             pr_err("nvidia_rs: legacy PCIe baseline restore failed (%d) during removal; retaining pending baseline for same physical GPU\n",
                    pcie_rc);
     }
+    {
+        unsigned int attempt;
+        int vpr_rc = 0;
+
+        /* Retry while BAR0 is still mapped. An unconfirmed stop is not dropped:
+         * close_resources hands the pending engine to the identity-keyed retained
+         * table, where it stays active until the same physical GPU rebinds and
+         * confirms the NVDEC reset, never applied to a replacement card at the
+         * same BDF. */
+        for (attempt = 0; attempt < 3; attempt++) {
+            vpr_rc = nv_rs_gpu_retry_vpr_recovery(owner->gpu);
+            if (!vpr_rc || vpr_rc == -ENODEV)
+                break;
+            if (attempt + 1 < 3)
+                msleep(10);
+        }
+        if (vpr_rc)
+            pr_err("nvidia_rs: GP10x VPR NVDEC stop unconfirmed (%d) during removal; retaining identity-keyed recovery across removal\n",
+                   vpr_rc);
+    }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
     nv_rs_pci_retire_gsp_dma(owner->pci);

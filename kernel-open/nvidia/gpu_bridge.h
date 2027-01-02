@@ -62,5 +62,6 @@ void nv_rs_gpu_release_driver(void *storage);
 void nv_rs_gpu_retry_cleanup(void *storage);
 int nv_rs_gpu_retry_gp100_hbm_restore(void *storage);
 int nv_rs_gpu_retry_gv100_p0_restore(void *storage);
+int nv_rs_gpu_retry_vpr_recovery(void *storage);
 int nv_rs_gpu_retry_legacy_pcie_restore(void *storage);
 #endif
