@@ -7823,7 +7823,8 @@ pub fn ce_all_caps_for_arch(
 fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     // Kepler capability words are not established yet; refuse here instead of falling
     // through to GV100's default reply (which reports CE3 present). The shared
-    // `ce_all_caps_for_arch` helper is left intact for callers such as UVM.
+    // `ce_all_caps_for_arch` helper is left intact for callers such as UVM
+    // (stock divergence SD-5555).
     if gpu.arch()[0] == 0x0e0 {
         return status::NOT_SUPPORTED;
     }

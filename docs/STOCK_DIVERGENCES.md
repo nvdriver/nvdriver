@@ -4576,6 +4576,36 @@ Existing entries keep their original numbers.
   `src/nvidia/src/rmapi/gpu.rs` (`lists_displayless_class`).
 - **Status:** open, until the allocator has the stock classes.
 
+### SD-5555: `CE_GET_ALL_CAPS` is refused on Kepler
+
+- **Stock:** 580.178.04 answers `0x20802a0a` (`_nv057478rm`) with a capability word per copy engine and a present mask.
+  The 470.256.02 control catalogue (`src/nvidia/src/rmapi/kepler470_tables.rs`) does not export `0x20802a0a`, and 470
+  answers an unexported control with `NV_ERR_NOT_SUPPORTED` (`_nv036045rm`).
+- **nvdriver:** answers `NV_ERR_NOT_SUPPORTED` on Kepler (`0x0e0`) and leaves the parameters untouched, whether or not
+  the copy-engine map is loaded. The shared `ce_all_caps_for_arch` helper still has the GV100 default for Kepler.
+- **Why:** the Kepler capability words are not established. The GV100 default would report GV100 words and a CE3 that
+  the Kepler map (CE0 to CE2) does not have.
+- **Stock's likely reason:** guess: the control came after the last branch that supports Kepler (R470).
+- **Suspect it when:** a client of the 580 ABI, for example `cuInit`, fails on a Kepler GPU after `0x20802a0a` returned
+  `0x56`.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`ce_all_caps_loaded`, comment `stock divergence SD-5555`).
+- **Status:** open, until the Kepler capability words are established.
+
+### SD-5555b: the Kepler class list is the translated GV100 table without `0xc365` and `0xc369`
+
+- **Stock:** the class list of a Kepler chip has not been recovered from 470.256.02. Its control catalogue
+  (`src/nvidia/src/rmapi/kepler470_tables.rs`) defines `0xc365` and `0xc369` for the driver as a whole, which does not
+  say which chips list them.
+- **nvdriver:** translates the GV100 class table for Kepler and leaves out the access counter buffer `0xc365` and the
+  fault buffer `0xc369`, with no other class in their place.
+- **Why:** both are Volta classes, and a client that finds them in the list would take the GPU to have access counters
+  and a Volta fault buffer.
+- **Stock's likely reason:** not applicable: stock's list for these chips is not known here.
+- **Suspect it when:** a client on a Kepler GPU finds no access counter or fault buffer class, or its class list differs
+  from one recorded with 470.
+- **Code:** `src/nvidia/src/rmapi/providers/class_db.rs` (`map_class_for_arch`, comments `stock divergence SD-5555b`).
+- **Status:** open, until the Kepler class list is recovered from 470.256.02.
+
 ### SD-253: `GPU_GET_PIDS` suppresses duplicate PIDs in the caller's namespace
 
 - **Stock:** `gpuGetProcWithObject_IMPL` (580.178.04 `gpu_rmapi.c:699`, the same in 620.73.04) checks the
