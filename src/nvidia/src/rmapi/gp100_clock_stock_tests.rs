@@ -90,12 +90,12 @@ fn gp100_sxm2_vbios_clocks_update_pstate_and_vpstate_tables() {
 
     let mut info = std::vec![0u8; 14988];
     assert_eq!(
-        nvml_ctrl::perf_pstates_info_gp100_with_clocks(Some(sxm2), &mut info),
+        nvml_ctrl::perf_pstates_info_gp100_with_clocks(Some(&sxm2), &mut info),
         status::OK
     );
     let mut status_buf = std::vec![0u8; 19724];
     assert_eq!(
-        nvml_ctrl::perf_pstates_status_gp100_with_clocks(Some(sxm2), &mut status_buf),
+        nvml_ctrl::perf_pstates_status_gp100_with_clocks(Some(&sxm2), &mut status_buf),
         status::OK
     );
     // All four doubled domains (GPC2CLK=0, XBAR2CLK=1, LTC2CLK=2, SYS2CLK=4) carry 2961 MHz max.
@@ -125,7 +125,7 @@ fn gp100_sxm2_vbios_clocks_update_pstate_and_vpstate_tables() {
     // Vpstates 0 & 1 carry SXM2 base (2657 MHz), vpstates 2 & 3 carry SXM2 boost (2961 MHz).
     let mut vp_info = std::vec![0u8; 67396];
     assert_eq!(
-        nvml_ctrl::perf_vpstates_info_gp100_with_clocks(Some(sxm2), &mut vp_info),
+        nvml_ctrl::perf_vpstates_info_gp100_with_clocks(Some(&sxm2), &mut vp_info),
         status::OK
     );
     let u16_at = |buf: &[u8], off: usize| u16::from_le_bytes([buf[off], buf[off + 1]]);
@@ -146,7 +146,7 @@ fn gp100_sxm2_vbios_clocks_update_pstate_and_vpstate_tables() {
 
     let mut vp_ctrl = std::vec![0u8; 34720];
     assert_eq!(
-        nvml_ctrl::perf_vpstates_control_gp100_with_clocks(Some(sxm2), &mut vp_ctrl),
+        nvml_ctrl::perf_vpstates_control_gp100_with_clocks(Some(&sxm2), &mut vp_ctrl),
         status::OK
     );
     for vp in [0usize, 1] {
@@ -170,7 +170,7 @@ fn gp100_sxm2_vbios_clocks_update_pstate_and_vpstate_tables() {
         ..sxm2
     };
     assert_eq!(
-        nvml_ctrl::perf_vpstates_info_gp100_with_clocks(Some(split_cuda), &mut vp_info),
+        nvml_ctrl::perf_vpstates_info_gp100_with_clocks(Some(&split_cuda), &mut vp_info),
         status::OK
     );
     assert_eq!(
@@ -184,7 +184,7 @@ fn gp100_sxm2_vbios_clocks_update_pstate_and_vpstate_tables() {
         "vpstate 3 cuda_max"
     );
     assert_eq!(
-        nvml_ctrl::perf_vpstates_control_gp100_with_clocks(Some(split_cuda), &mut vp_ctrl),
+        nvml_ctrl::perf_vpstates_control_gp100_with_clocks(Some(&split_cuda), &mut vp_ctrl),
         status::OK
     );
     assert_eq!(
@@ -204,7 +204,7 @@ fn gp100_sxm2_vbios_clocks_update_pstate_and_vpstate_tables() {
         ..sxm2
     };
     assert_eq!(
-        nvml_ctrl::perf_vpstates_info_gp100_with_clocks(Some(zero_cuda), &mut vp_info),
+        nvml_ctrl::perf_vpstates_info_gp100_with_clocks(Some(&zero_cuda), &mut vp_info),
         status::OK
     );
     assert_eq!(

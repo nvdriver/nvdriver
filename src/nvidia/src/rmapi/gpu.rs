@@ -5333,6 +5333,33 @@ pub(crate) fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8
 }
 
+/// Dispatches GP100 P-state and virtual P-state table controls (`0x2080a0a4/a6/a7/a8`), passing
+/// VBIOS clocks by reference for non-recorded GP100 boards (#5430) outside `Bound::control`'s
+/// stack frame.
+#[inline(never)]
+fn dispatch_gp100_perf_table(method_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    let clocks = if is_gp100_recorded_board(gpu) {
+        None
+    } else {
+        gpu.vbios_clocks.as_ref()
+    };
+    match method_id {
+        CMD_PERF_VPSTATES_GET_INFO => {
+            crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100_with_clocks(clocks, params)
+        }
+        CMD_PERF_VPSTATES_GET_CONTROL => {
+            crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100_with_clocks(clocks, params)
+        }
+        CMD_PERF_PSTATES_GET_INFO => {
+            crate::rmapi::nvml_ctrl::perf_pstates_info_gp100_with_clocks(clocks, params)
+        }
+        CMD_PERF_PSTATES_GET_STATUS => {
+            crate::rmapi::nvml_ctrl::perf_pstates_status_gp100_with_clocks(clocks, params)
+        }
+        _ => status::NOT_SUPPORTED,
+    }
+}
+
 /// `0x2080a097` on GP100 and GP102: the two words stock puts after a domain's percentage on a
 /// Tesla P100 (580.178.04, recorded under a compute load, the same on two boards) and on a GeForce
 /// GTX 1080 Ti (580.196.07, idle). No public header names them.
@@ -20681,29 +20708,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
-            CMD_PERF_VPSTATES_GET_INFO if gpu.is_gp100() => {
-                let clocks = (!is_gp100_recorded_board(gpu))
-                    .then_some(gpu.vbios_clocks)
-                    .flatten();
-                crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100_with_clocks(clocks, params)
-            }
-            CMD_PERF_VPSTATES_GET_CONTROL if gpu.is_gp100() => {
-                let clocks = (!is_gp100_recorded_board(gpu))
-                    .then_some(gpu.vbios_clocks)
-                    .flatten();
-                crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100_with_clocks(clocks, params)
-            }
-            CMD_PERF_PSTATES_GET_INFO if gpu.is_gp100() => {
-                let clocks = (!is_gp100_recorded_board(gpu))
-                    .then_some(gpu.vbios_clocks)
-                    .flatten();
-                crate::rmapi::nvml_ctrl::perf_pstates_info_gp100_with_clocks(clocks, params)
-            }
-            CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
-                let clocks = (!is_gp100_recorded_board(gpu))
-                    .then_some(gpu.vbios_clocks)
-                    .flatten();
-                crate::rmapi::nvml_ctrl::perf_pstates_status_gp100_with_clocks(clocks, params)
+            CMD_PERF_VPSTATES_GET_INFO
+            | CMD_PERF_VPSTATES_GET_CONTROL
+            | CMD_PERF_PSTATES_GET_INFO
+            | CMD_PERF_PSTATES_GET_STATUS
+                if gpu.is_gp100() =>
+            {
+                dispatch_gp100_perf_table(method.id, gpu, params)
             }
             CMD_PERF_VPSTATES_GET_INFO | CMD_PERF_VPSTATES_GET_CONTROL => {
                 let info = method.id == CMD_PERF_VPSTATES_GET_INFO;

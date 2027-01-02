@@ -9136,7 +9136,7 @@ const GP100_P0_CLOCKS: [(u32, [u32; 3], u32); 10] = [
 /// SXM2 `10de:15f9`, #5430). When `clocks` is `None`, returns the recorded `10de:15f8` row verbatim.
 /// Rows are resolved one at a time: copying the whole table lowers to a `memcpy`, which the kernel
 /// module gate refuses.
-fn gp100_p0_row(clocks: Option<VbiosP0Clocks>, idx: usize) -> (u32, [u32; 3], u32) {
+fn gp100_p0_row(clocks: Option<&VbiosP0Clocks>, idx: usize) -> (u32, [u32; 3], u32) {
     let (flags, mut khz, mut nominal) = GP100_P0_CLOCKS[idx];
     let Some(c) = clocks else {
         return (flags, khz, nominal);
@@ -9183,7 +9183,7 @@ pub fn perf_pstates_info_gp100(params: &mut [u8]) -> NvStatus {
 /// [`perf_pstates_info_gp100`] with optional VBIOS clock overlay for non-recorded GP100 boards (#5430).
 #[inline(never)]
 pub fn perf_pstates_info_gp100_with_clocks(
-    clocks: Option<VbiosP0Clocks>,
+    clocks: Option<&VbiosP0Clocks>,
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 14988 {
@@ -9219,7 +9219,7 @@ pub fn perf_pstates_status_gp100(params: &mut [u8]) -> NvStatus {
 /// [`perf_pstates_status_gp100`] with optional VBIOS clock overlay for non-recorded GP100 boards (#5430).
 #[inline(never)]
 pub fn perf_pstates_status_gp100_with_clocks(
-    clocks: Option<VbiosP0Clocks>,
+    clocks: Option<&VbiosP0Clocks>,
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 19724 {
@@ -9269,7 +9269,7 @@ const GP100_VPSTATES: [[[u16; 4]; 6]; 7] = {
 /// of vpstates 0, 4, 5, 6) when `clocks` is supplied (#5430). Resolved one 8-byte slot at a time,
 /// as `gp100_p0_row` does, so no whole vpstate is copied (a 48-byte copy lowers to a `memcpy` the
 /// kernel module gate refuses).
-fn gp100_vpstate_slot(clocks: Option<VbiosP0Clocks>, index: usize, slot: usize) -> [u16; 4] {
+fn gp100_vpstate_slot(clocks: Option<&VbiosP0Clocks>, index: usize, slot: usize) -> [u16; 4] {
     let mut value = GP100_VPSTATES[index][slot];
     let Some(c) = clocks else {
         return value;
@@ -9316,7 +9316,7 @@ pub fn perf_vpstates_info_gp100(params: &mut [u8]) -> NvStatus {
 /// [`perf_vpstates_info_gp100`] with optional VBIOS clock overlay for non-recorded GP100 boards (#5430).
 #[inline(never)]
 pub fn perf_vpstates_info_gp100_with_clocks(
-    clocks: Option<VbiosP0Clocks>,
+    clocks: Option<&VbiosP0Clocks>,
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 67396 {
@@ -9353,7 +9353,7 @@ pub fn perf_vpstates_control_gp100(params: &mut [u8]) -> NvStatus {
 /// [`perf_vpstates_control_gp100`] with optional VBIOS clock overlay for non-recorded GP100 boards (#5430).
 #[inline(never)]
 pub fn perf_vpstates_control_gp100_with_clocks(
-    clocks: Option<VbiosP0Clocks>,
+    clocks: Option<&VbiosP0Clocks>,
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 34720 {
