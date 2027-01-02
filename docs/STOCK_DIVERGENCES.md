@@ -822,7 +822,9 @@ Existing entries keep their original numbers.
   an attempt, not a guarantee: if it fails again, that runtime starts no controller and does not retry on its ticks
   (the next try is the runtime start after it, with the updated record), and the record lives only as long as the GPU
   object, so device removal or module unload drops it. `dmesg` says `the earlier restore is still not finished` with
-  the register and word until it is done. A word of
+  the register and word at each runtime start where the resume or the stop returns an error; a start that cannot take
+  the register lock returns without that line, so a missing line does not show that the restore has finished (the
+  line `finished the earlier restore` does). A word of
   somebody else is never written. It starts only on a GP104 Tesla P4 whose three requests are in fixed mode, with the core at NDIV 35 or 36
   (that multiplier is then the floor of the clock) and XBAR and SYS not above 36.
 - **Why:** on master the P4 runs CUDA at about 457 MHz, 42 % of stock's clock (#897: 8.1 against 53.6 tok/s with
