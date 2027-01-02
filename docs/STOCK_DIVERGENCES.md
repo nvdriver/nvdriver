@@ -4838,6 +4838,22 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   comment `stock divergence SD-4347`).
 - **Status:** open.
 
+### SD-5671: I2C transactions of `NV40_I2C` are refused on GSP-RM GPUs
+
+- **Stock:** all controls of `NV40_I2C` (`0x402c`) are ROUTE_TO_PHYSICAL. The two that name a caller's buffer,
+  `NV402C_CTRL_CMD_I2C_INDEXED` and `NV402C_CTRL_CMD_I2C_TRANSACTION`, go to GSP-RM serialized (FINN), with the buffer
+  copied into the message and back (580.178.04 and 615.71.09 `g_i2c_api_nvoc.c`, `rpcRmApiControl_GSP`).
+- **nvdriver:** makes the object in GSP-RM and forwards the port, speed and device-table queries. The two transactions
+  answer INVALID_ARGUMENT; only the 12V-2x6 monitoring of `hwmon` sends one, of its own.
+- **Why:** no program in the recorded CUDA, NVML and desktop runs sends one, and each of the 11 transaction types has
+  its own layout. A wrong write reaches the chips of the board.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a tool that reads or writes the GPU's I2C buses through the driver fails with an invalid
+  argument.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`CLASS_NV40_I2C`), comment `stock divergence SD-5671`;
+  `src/nvidia/src/gpu/gsp_pointer_controls.rs`.
+- **Status:** open.
+
 ## Failed teardown
 
 ### SD-49: memory kept after an unconfirmed GSP-RM stop, freed only by a requested reset

@@ -4499,15 +4499,15 @@ fn gsp_vf_voltage_control(cmd: u32) -> bool {
 /// copies 624 bytes from its own OBJVBIOS or returns `NOT_SUPPORTED` when it has none (580
 /// `gsp_ga10x.bin` task image VA `0x1445054`, 620 `0x134ca34`). The pre-GSP zero record must not
 /// stand in for that refusal.
-/// Also every control of `GF100_SUBDEVICE_INFOROM` (`0x90e7`): the object lives in GSP-RM ([`gsp_only`]), and the
-/// controls carry `ROUTE_TO_PHYSICAL` (flags `0x58`).
+/// Also every control of `GF100_SUBDEVICE_INFOROM` (`0x90e7`) and `NV40_I2C` (`0x402c`): the objects live in GSP-RM
+/// ([`gsp_only`]), and the controls carry `ROUTE_TO_PHYSICAL` (flags `0x58` and `0x48`).
 /// The pre-GSP answers are GV100-only defaults (300 W; `INVALID_STATE`; NOT_READY for `0x90e7_0113`; a local
 /// NOT_SUPPORTED for `0x2080_e0af`; a local OK for the 12-byte `0x2080_206f`) and must not replace GSP-RM's
 /// status or copyback.
 #[inline]
 fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
     ((0x2080_a610..=0x2080_a61f).contains(&cmd) && cmd != 0x2080_a613)
-        || class == CLASS_SUBDEVICE_INFOROM
+        || matches!(class, CLASS_SUBDEVICE_INFOROM | CLASS_NV40_I2C)
         || (class == 0x2080
             && (matches!(
                 cmd,
@@ -7875,7 +7875,7 @@ pub(crate) fn post(
         // NV_ESC_RM_ALLOC_OBJECT (NVOS05: hRoot, hParent, hNew, hClass, status at +0x10) allocates through the same
         // server path as 0x2b, without parameters. NV2081_BINAPI and NV2082_BINAPI_PRIVILEGED take optional ones
         // (`RS_OPTIONAL` in resource_list.h), so their GSP-RM object is made here as for 0x2b, with the same rollback.
-        // NV20_SUBDEVICE_DIAG and GF100_SUBDEVICE_INFOROM take none at all.
+        // NV20_SUBDEVICE_DIAG, GF100_SUBDEVICE_INFOROM and NV40_I2C take none at all.
         0x28 if top.len() >= 0x14 => {
             let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
             if rd(top, 0x10) != 0 || !gsp_subdevice_api(class) {
@@ -9972,10 +9972,16 @@ fn pre_free_virtual_sparse(
 /// board's InfoROM has a black box, `NOT_SUPPORTED` on an RTX 4090.
 const CLASS_SUBDEVICE_INFOROM: u32 = 0x90e7;
 
+/// `NV40_I2C` (`I2cApi`, `RS_FLAGS_ALLOC_RPC_TO_PHYS_RM` in the 580.178.04 and 615.71.09 resource_list.h; no
+/// parameters, `i2capiConstruct_IMPL` is empty). Its controls (`0x402c_xxxx`) are ROUTE_TO_PHYSICAL (flags `0x48`). The
+/// two transactions that name a caller's buffer (`0x402c_0102`, `0x402c_0105`) are not forwarded: stock divergence
+/// SD-5671.
+const CLASS_NV40_I2C: u32 = nv_rs_core::rmapi::gpu::CLASS_NV40_I2C;
+
 /// The subdevice API objects GSP-RM makes itself, which 0x2b and 0x28 both allocate: NV2081_BINAPI,
-/// NV2082_BINAPI_PRIVILEGED, NV20_SUBDEVICE_DIAG and GF100_SUBDEVICE_INFOROM.
+/// NV2082_BINAPI_PRIVILEGED, NV20_SUBDEVICE_DIAG, GF100_SUBDEVICE_INFOROM and NV40_I2C.
 fn gsp_subdevice_api(class: u32) -> bool {
-    matches!(class, 0x2081 | 0x2082 | 0x208f | CLASS_SUBDEVICE_INFOROM)
+    matches!(class, 0x2081 | 0x2082 | 0x208f | CLASS_SUBDEVICE_INFOROM | CLASS_NV40_I2C)
 }
 
 /// The classes that live in GSP-RM on Turing–Blackwell GPUs (nvdriver keeps a placeholder for the handle).
@@ -10452,8 +10458,8 @@ fn post_alloc(
         // NV2081_BINAPI and NV2082_BINAPI_PRIVILEGED (both `RS_FLAGS_ALLOC_RPC_TO_PHYS_RM` in the 580.178.04 and
         // 615.71.09 resource_list.h; the privileged one's administrator check, `RS_FLAGS_ALLOC_PRIVILEGED`, is done by
         // the server's class flags before this), NV20_SUBDEVICE_DIAG (0x208f, `RS_FLAGS_ALLOC_RPC_TO_ALL`; its controls
-        // are ROUTE_TO_PHYSICAL, e.g. `0x208f_1105` GPU_VERIFY_INFOROM), GF100_SUBDEVICE_INFOROM, KEPLER_DEVICE_VGPU
-        // (0xa080, Open-IOV / VGX vGPU config),
+        // are ROUTE_TO_PHYSICAL, e.g. `0x208f_1105` GPU_VERIFY_INFOROM), GF100_SUBDEVICE_INFOROM, NV40_I2C,
+        // KEPLER_DEVICE_VGPU (0xa080, Open-IOV / VGX vGPU config),
         // Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
         // DispCapabilities *73, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel),
         // and ZBC (0x9096).
@@ -18199,21 +18205,34 @@ mod tests {
         }
     }
 
-    /// NV20_SUBDEVICE_DIAG and GF100_SUBDEVICE_INFOROM live in GSP-RM like the binary-API objects, and the InfoROM
-    /// check and the black-box queries on them are routed there.
+    /// NV20_SUBDEVICE_DIAG, GF100_SUBDEVICE_INFOROM and NV40_I2C live in GSP-RM like the binary-API objects, and the
+    /// InfoROM check, the black-box queries and the I2C port queries on them are routed there; the I2C transactions,
+    /// which name a caller's buffer, are not.
     #[test]
     fn subdevice_diag_objects_live_in_gsp_rm() {
         use nv_rs_core::rmapi::server::{control_info, gsp_host_side_control};
-        for class in [0x2081, 0x2082, 0x208f, CLASS_SUBDEVICE_INFOROM] {
+        for class in [0x2081, 0x2082, 0x208f, CLASS_SUBDEVICE_INFOROM, CLASS_NV40_I2C] {
             assert!(gsp_only(class), "{class:#x}");
         }
         assert!(!gsp_only(0x2080));
-        for cmd in [0x208f_1105, 0x90e7_0113, 0x90e7_0119] {
+        use nv_rs_core::gpu::gsp_pointer_controls::{ga10x_route_forwards_flat, holds_user_pointer};
+        use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
+        for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
+            for cmd in 0x402c_0101..=0x402c_0105u32 {
+                let flat = ga10x_route_forwards_flat(cmd, true) && !holds_user_pointer(abi, cmd);
+                assert_eq!(flat, !matches!(cmd, 0x402c_0102 | 0x402c_0105), "{cmd:#x}");
+            }
+        }
+        for cmd in [0x208f_1105, 0x90e7_0113, 0x90e7_0119, 0x402c_0101, 0x402c_0103, 0x402c_0104] {
             let info = control_info(cmd).unwrap();
             assert_eq!(info.flags & 0x40, 0x40, "{cmd:#x}");
             assert!(!gsp_host_side_control(cmd), "{cmd:#x}");
             // GSP-RM's NOT_SUPPORTED reaches the client instead of the GV100's NOT_READY for 0x90e70113
-            assert_eq!(gsp_not_supported_is_final(cmd >> 16, cmd), cmd >> 16 == CLASS_SUBDEVICE_INFOROM);
+            let class = cmd >> 16;
+            assert_eq!(
+                gsp_not_supported_is_final(class, cmd),
+                matches!(class, CLASS_SUBDEVICE_INFOROM | CLASS_NV40_I2C)
+            );
             assert!(validate(cmd, info.param_size as usize, false, false, None).is_ok(), "{cmd:#x}");
         }
     }
@@ -18252,12 +18271,17 @@ mod tests {
         }
     }
 
-    /// NVML's InfoROM object is allocated in GSP-RM, without parameters.
+    /// NVML's InfoROM object and an I2C object are allocated in GSP-RM, without parameters.
     #[test]
-    fn post_alloc_creates_the_inforom_object_in_gsp_rm() {
+    fn post_alloc_creates_the_inforom_and_i2c_objects_in_gsp_rm() {
+        post_alloc_creates_in_gsp_rm(CLASS_SUBDEVICE_INFOROM);
+        post_alloc_creates_in_gsp_rm(CLASS_NV40_I2C);
+    }
+
+    fn post_alloc_creates_in_gsp_rm(class: u32) {
         use nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES as H;
         let (gpu, client) = (0x0007_0017u32, 0xc1e0_0017u32);
-        let (subdevice, inforom) = (0x2080_0017u32, 0x90e7_0017u32);
+        let (subdevice, object) = (0x2080_0017u32, 0x90e7_0017u32);
         assert!(add(Mirror {
             gpu,
             owner: 1,
@@ -18272,21 +18296,21 @@ mod tests {
         // the RM server records the object before `post_alloc`
         assert!(node
             .classes
-            .insert_entry(binary_api_entry(gpu, client, subdevice, inforom, CLASS_SUBDEVICE_INFOROM))
+            .insert_entry(binary_api_entry(gpu, client, subdevice, object, class))
             .is_ok());
         let (st, sent) = crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_ALLOC, &reply)], |gsp| {
             let st = ga10x::with_test_control_gpu(gpu, gsp, || {
-                post_alloc(&mut node, client, subdevice, inforom, CLASS_SUBDEVICE_INFOROM, &mut [], 1)
+                post_alloc(&mut node, client, subdevice, object, class, &mut [], 1)
             });
             (st, gsp.test_cmdq_payload(0, H))
         });
-        let mirrored = find_slot(client, inforom).is_some();
+        let mirrored = find_slot(client, object).is_some();
         drop_client(gpu, client);
         assert_eq!(st, Some(0));
         assert!(mirrored); // its controls find GSP-RM's object
         assert_eq!(
             [rd(&sent, 0), rd(&sent, 4), rd(&sent, 8), rd(&sent, 12)],
-            [client, subdevice, inforom, CLASS_SUBDEVICE_INFOROM]
+            [client, subdevice, object, class]
         );
     }
 
@@ -18296,7 +18320,7 @@ mod tests {
     fn post_alloc_refuses_a_subdevice_api_object_without_a_mirrored_parent() {
         let (gpu, client) = (0x0007_0018u32, 0xc1e0_0018u32);
         let (subdevice, object) = (0x2080_0018u32, 0x90e7_0018u32);
-        for class in [0x2081, 0x2082, 0x208f, CLASS_SUBDEVICE_INFOROM] {
+        for class in [0x2081, 0x2082, 0x208f, CLASS_SUBDEVICE_INFOROM, CLASS_NV40_I2C] {
             let mut node = Node::new();
             assert!(node
                 .classes
