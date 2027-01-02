@@ -1,3 +1,5 @@
+import contextlib
+import csv
 import io
 from pathlib import Path
 import runpy
@@ -6,7 +8,8 @@ from unittest.mock import patch
 
 
 TOOL = Path(__file__).resolve().parents[2] / "tools/compare_stride_sweeps.py"
-load = runpy.run_path(str(TOOL))["load"]
+tool = runpy.run_path(str(TOOL))
+load, main = tool["load"], tool["main"]
 
 
 class StrideCaptureTests(unittest.TestCase):
@@ -30,6 +33,24 @@ class StrideCaptureTests(unittest.TestCase):
         )
         with patch("builtins.open", side_effect=lambda *args, newline: io.StringIO(data, newline=newline)):
             self.assertEqual(load("capture.csv")[1], {(1024, 64): 10.0})
+
+    def test_mixed_line_endings_are_parsed(self):
+        data = (
+            "# tool=cuda_stride_sweep version=1\n# label=GPU\r\n"
+            "# sm_mhz_before=400\rsection,span_bytes,stride_bytes,mreads_per_s\r"
+            "sweep,1024,64,10\rsweep,2048,64,20\n# sm_mhz_after=400\r\n"
+        )
+        with patch("builtins.open", side_effect=lambda *args, newline: io.StringIO(data, newline=newline)):
+            header, medians, _ = load("capture.csv")
+        self.assertEqual(medians, {(1024, 64): 10.0, (2048, 64): 20.0})
+        self.assertEqual((header["label"], header["sm_mhz_before"], header["sm_mhz_after"]), ("GPU", "400", "400"))
+
+    def test_csv_parser_error_is_an_input_error(self):
+        data = "section,span_bytes,stride_bytes,mreads_per_s\nsweep,1024,64," + "1" * (csv.field_size_limit() + 1)
+        with (patch("builtins.open", side_effect=lambda *args, newline: io.StringIO(data, newline=newline)),
+              contextlib.redirect_stderr(io.StringIO()) as stderr):
+            self.assertEqual(main(["a.csv", "b.csv"]), 2)
+        self.assertIn("error: field larger than field limit", stderr.getvalue())
 
     def test_concatenated_runs_are_not_pooled(self):
         def capture(clock, rate):

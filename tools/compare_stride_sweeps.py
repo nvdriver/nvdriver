@@ -47,8 +47,10 @@ def load(path):
     seen = {}
     with open(path, newline="") as stream:
         text = stream.read()
-    # A capture with no LF at all is CR-delimited; otherwise only LF separates lines and CR stays in the line.
-    lines = [line.rstrip("\r\n") for line in text.split("\n" if "\n" in text else "\r")]
+    # LF and CR both separate lines, but a label may contain CR: in a capture with any LF, only LF ends a label line.
+    lines = []
+    for line in text.split("\n" if "\n" in text else "\r"):
+        lines.extend([line.rstrip("\r")] if line.startswith("# label=") else line.split("\r"))
     for line in lines:
         if line.startswith("# label="):
             header.setdefault("label", line[8:])
@@ -205,7 +207,7 @@ def main(argv=None):
             return 2
     try:
         (ha, ma, sa), (hb, mb, sb) = load(args.a), load(args.b)
-    except (OSError, ValueError, KeyError, TypeError) as error:   # unreadable, or not a sweep CSV
+    except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:   # unreadable, or not a sweep CSV
         print(f"error: {error}", file=sys.stderr)
         return 2
     if set(ma) != set(mb):
