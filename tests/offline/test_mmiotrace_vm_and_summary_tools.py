@@ -134,6 +134,27 @@ class TestSummarizeNativeHello(unittest.TestCase):
                 for kind in ("cuda_enter", "cuda_leave")
             ]
 
+            invalid_result = td_path / "invalid_result.json"
+            previous = td_path / "out.json"
+            previous.write_text("previous report")
+            for status in (False, 0.0):
+                with self.subTest(status=status):
+                    messages = [{"type": event["type"], "payload": dict(event["payload"])}
+                                for event in base_leaves]
+                    leave = next(event["payload"] for event in messages
+                                 if event["payload"]["kind"] == "cuda_leave")
+                    leave["result"] = status
+                    invalid_result.write_text(json.dumps({
+                        "normalized_result": {
+                            "state": "detached",
+                            "messages_truncated": False,
+                            "messages": messages,
+                        }
+                    }))
+                    with self.assertRaisesRegex(SystemExit, "a CUDA call failed"):
+                        mod.main([str(invalid_result), str(previous)])
+                    self.assertEqual(previous.read_text(), "previous report")
+
             null_stdout = td_path / "null_stdout.json"
             null_stdout.write_text(json.dumps({
                 "normalized_result": {

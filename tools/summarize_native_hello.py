@@ -89,7 +89,8 @@ def main(argv=None):
                     and type(tid) is int and tid > 0
                     and all(type(event.get("tid")) is int and event["tid"] == tid for event in cuda_events),
                     "CUDA entry/exit events do not match one complete run on one thread")
-    require_capture(all(message.get("result") == 0 for message in completed),
+    require_capture(all(type(message.get("result")) is int and message["result"] == 0
+                        for message in completed),
                     "a CUDA call failed")
     stdout_msgs = [message for message in messages if message.get("kind") == "stdout"]
     require_capture(
