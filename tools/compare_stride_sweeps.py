@@ -22,6 +22,7 @@ import csv
 from fractions import Fraction
 import math
 import os
+import re
 import sys
 import tempfile
 
@@ -46,7 +47,17 @@ def load(path):
     repetitions = None
     seen = {}
     with open(path, newline="") as stream:
-        lines = [line.rstrip("\r\n") for line in stream]
+        text = stream.read()
+    lines = []
+    for line in text.split("\n" if "\n" in text else "\r"):
+        if line.startswith("# label="):
+            # Keep embedded CR in labels, including run-header text, until metadata or CSV.
+            parts = re.split(r"\r(?=section,|# (?!tool=)\w+=)", line, maxsplit=1)
+            lines.append(parts[0].rstrip("\r"))
+            if len(parts) == 2:
+                lines.extend(parts[1].split("\r"))
+        else:
+            lines.extend(line.split("\r"))
     for line in lines:
         if line.startswith("# label="):
             header.setdefault("label", line[8:])
@@ -108,6 +119,8 @@ def load(path):
         raise ValueError(f"{path} has no sweep rows")
     medians = {key: positive_median(values) for key, values in samples.items()}
     spreads = {key: (max(v) - min(v)) / medians[key] for key, v in samples.items()}
+    if lines.count("# tool=cuda_stride_sweep version=1") > 1:
+        raise ValueError(f"{path}: expected one stride sweep capture, found multiple run headers")
     return header, medians, spreads
 
 
@@ -175,10 +188,14 @@ def main(argv=None):
     parser.add_argument("--expect-within", metavar="PCT:COUNT",
                         help="fail unless at least COUNT pairs are within PCT percent")
     args = parser.parse_args(argv)
+    if args.top < 0:
+        parser.error("--top must be nonnegative")
     if args.expect_min_ratio is not None and not math.isfinite(args.expect_min_ratio):
         parser.error("--expect-min-ratio must be finite")
     try:
         tolerances = [float(t) for t in args.within.split(",")]
+        if any(not math.isfinite(pct) or pct < 0 for pct in tolerances):
+            parser.error("--within requires finite, nonnegative percentages")
         expect_within = None
         if args.expect_within is not None:
             pct, count = args.expect_within.split(":")
@@ -197,7 +214,7 @@ def main(argv=None):
             return 2
     try:
         (ha, ma, sa), (hb, mb, sb) = load(args.a), load(args.b)
-    except (OSError, ValueError, KeyError, TypeError) as error:   # unreadable, or not a sweep CSV
+    except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:   # unreadable, or not a sweep CSV
         print(f"error: {error}", file=sys.stderr)
         return 2
     if set(ma) != set(mb):

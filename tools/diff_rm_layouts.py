@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Compare the memory layout of the RM structures the GA10x kernel side uses between 580.178.04 and 615.71.09.
+"""Compare RM layouts between NVIDIA's 580.178.04 and 615-series open kernel modules.
 
 For each type below, a probe is compiled against NVIDIA's open kernel modules at both tags (each with its own
 `src/nvidia/Makefile` include paths and defines, `-g`), and `gdb -batch -ex 'ptype /o TYPE'` prints every field's
 offset and size. The two outputs are compared after normalising whitespace. Command and class numbers are compared
 as well. A difference means the 615 path cannot reuse the 580 encoding of that structure.
 
-    OPEN_GPU_ROOT_580=... OPEN_GPU_ROOT_615=... python3 tools/diff_rm_layouts.py [--show]
+From the nvdriver checkout, pass the NVIDIA checkout roots (the directories containing version.mk):
 
-Exit status 0 = every listed layout and number is identical; 1 = differences (listed).
+    python3 tools/diff_rm_layouts.py --root580 "/path/to/open-gpu-580.178.04" --root615 "/path/to/open-gpu-615.71.09"
+
+The roots may also come from OPEN_GPU_ROOT_580 and OPEN_GPU_ROOT_615. The default compares kernel layouts;
+use --set userspace for RM API escape parameter layouts and --show to also print unchanged layouts.
+
+Exit status 0 means every listed layout and number was measured and matched. A completed comparison
+returns 1 for differences or missing measurements and ends with a difference count. Setup and probe
+errors can also return nonzero without that summary; exit status 1 alone does not establish a difference.
 """
 import argparse
 import os
@@ -179,7 +186,20 @@ def compiled_layouts(root: Path, rm: Path, tmp: Path, tag: str, header: str, pla
     layouts = {}
     for chunk in out.split("@@")[1:]:
         name, _, body = chunk.partition("\n")
-        layouts[name.strip()] = plain[name.strip()].splitlines()[0] + "\n" + body.strip()
+        name = name.strip()
+        declarations = plain[name].splitlines()
+        measured = body.strip().splitlines()
+        # The probe prints one line per member and a final size line.
+        if len(measured) != len(declarations) - 1:
+            raise SystemExit(f"{tag}: incomplete compiler layout for {name}")
+        for line, declaration in zip(measured[:-1], declarations[1:-1], strict=True):
+            member = re.fullmatch(r"/\* [0-9]+ \| (?:[0-9]+|-) \*/ (.*)", line)
+            if not member or member[1] != declaration:
+                raise SystemExit(f"{tag}: unexpected compiler layout member for {name}: expected {declaration}")
+        layouts[name] = declarations[0] + "\n" + body.strip()
+    for name in plain:
+        if name not in layouts:
+            raise SystemExit(f"{tag}: missing compiler layout for {name}")
     return layouts
 
 
@@ -190,16 +210,17 @@ def collect(root: Path, tmp: Path, tag: str):
     text = probe(rm)
     src.write_text(text)
     build(root, rm, src, exe, tag)
-    numbers = dict(
-        line.split(" ", 1)
-        for line in subprocess.run(
-            [str(exe)],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=PROBE_TIMEOUT,
-        ).stdout.splitlines()
-    )
+    numbers = {}
+    for line in subprocess.run(
+        [str(exe)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=PROBE_TIMEOUT,
+    ).stdout.splitlines():
+        name, value = line.split(" ", 1)
+        if numbers.setdefault(name, value) != value:
+            raise SystemExit(f"{tag}: conflicting numeric probe values for {name}")
     cmd = ["gdb", "-batch", "-nx"]
     for _, t in TYPES:
         cmd += ["-ex", f"echo @@{t}\\n", "-ex", f"ptype /o {t}"]
@@ -217,7 +238,10 @@ def collect(root: Path, tmp: Path, tag: str):
     layouts = {}
     for chunk in out.split("@@")[1:]:
         name, _, body = chunk.partition("\n")
-        layouts[name.strip()] = "\n".join(" ".join(line.split()) for line in body.splitlines() if line.strip())
+        name = name.strip()
+        layout = "\n".join(" ".join(line.split()) for line in body.splitlines() if line.strip())
+        if layouts.setdefault(name, layout) != layout:
+            raise SystemExit(f"{tag}: conflicting gdb layouts for {name}")
     # a struct ending in a flexible array member comes back from gdb without offsets: measured by the compiler
     flexible = {t: b for t, b in layouts.items()
                 if "total size (bytes)" not in b and re.search(r"\[\];\n\}$", b)}
@@ -248,7 +272,7 @@ def main() -> int:
     # a value or layout that was not measured on both sides is not "same": it counts as a difference
     for n in NUMBERS:
         a, b = n580.get(n), n615.get(n)
-        measured = a not in (None, "undefined") and b not in (None, "undefined")
+        measured = all(re.fullmatch(r"-?[0-9]+", value or "") for value in (a, b))
         same = measured and a == b
         diffs += not same
         label = "same" if same else ("DIFF" if measured else "MISSING")

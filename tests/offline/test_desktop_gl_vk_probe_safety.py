@@ -91,15 +91,23 @@ void *eglGetProcAddress(const char *name) {
 }
 void *eglGetPlatformDisplay(unsigned int plat, void *nat, const intptr_t *attr) { (void)plat; (void)nat; (void)attr; return (void *)0x201; }
 unsigned int eglInitialize(void *dpy, int *maj, int *min) { (void)dpy; *maj = 1; *min = 5; return 1; }
-unsigned int eglTerminate(void *dpy) { (void)dpy; return strcmp(scenario(), "terminate_failed") != 0; }
+static int g_egl_error = 0x3000;
+/* Fails the call in its own scenario; successful cleanup calls reset the error, as real EGL does. */
+static int egl_fails(const char *name, int error) {
+    int fails = strcmp(scenario(), name) == 0;
+    g_egl_error = fails ? error : 0x3000;
+    return fails;
+}
+unsigned int eglTerminate(void *dpy) { (void)dpy; g_egl_error = 0x3000; return strcmp(scenario(), "terminate_failed") != 0; }
 const char *eglQueryString(void *dpy, int name) { (void)dpy; (void)name; return "MockVendor"; }
 unsigned int eglBindAPI(unsigned int api) { (void)api; return 1; }
 unsigned int eglChooseConfig(void *dpy, const int *attr, void **cfgs, int sz, int *n) { (void)dpy; (void)attr; (void)sz; cfgs[0] = (void *)0x301; *n = 1; return 1; }
-void *eglCreatePbufferSurface(void *dpy, void *cfg, const int *attr) { (void)dpy; (void)cfg; (void)attr; return (void *)0x401; }
-void *eglCreateContext(void *dpy, void *cfg, void *sh, const int *attr) { (void)dpy; (void)cfg; (void)sh; (void)attr; return (void *)0x501; }
-unsigned int eglMakeCurrent(void *dpy, void *d, void *r, void *c) { (void)dpy; (void)d; (void)r; (void)c; return 1; }
-unsigned int eglDestroyContext(void *dpy, void *c) { (void)dpy; (void)c; return 1; }
-unsigned int eglDestroySurface(void *dpy, void *s) { (void)dpy; (void)s; return 1; }
+void *eglCreatePbufferSurface(void *dpy, void *cfg, const int *attr) { (void)dpy; (void)cfg; (void)attr; return egl_fails("egl_surface_failed", 0x3003) ? NULL : (void *)0x401; }
+void *eglCreateContext(void *dpy, void *cfg, void *sh, const int *attr) { (void)dpy; (void)cfg; (void)sh; (void)attr; return egl_fails("egl_context_failed", 0x3009) ? NULL : (void *)0x501; }
+unsigned int eglMakeCurrent(void *dpy, void *d, void *r, void *c) { (void)dpy; (void)d; (void)r; (void)c; return !egl_fails("egl_make_current_failed", 0x3002); }
+unsigned int eglDestroyContext(void *dpy, void *c) { (void)dpy; (void)c; g_egl_error = 0x3000; return 1; }
+unsigned int eglDestroySurface(void *dpy, void *s) { (void)dpy; (void)s; g_egl_error = 0x3000; return 1; }
+int eglGetError(void) { return g_egl_error; }
 void *eglCreateSync(void *dpy, unsigned int type, const intptr_t *attr) {
     (void)dpy; (void)type; (void)attr;
     g_sync_create_calls++;
@@ -142,9 +150,11 @@ int32_t vkCreateInstance(const void *ci, const void *alloc, void **inst) {
 void vkDestroyInstance(void *inst, const void *alloc) { (void)inst; (void)alloc; g_vk_releases++; }
 int32_t vkEnumeratePhysicalDevices(void *inst, uint32_t *count, void **devs) {
     (void)inst;
-    if (!devs) { *count = 1; return 0; }
+    int two_devices = strcmp(scenario(), "vk_second_device") == 0;
+    *count = two_devices ? 2 : 1;
+    if (!devs) return 0;
     devs[0] = (void *)0x702;
-    *count = 1;
+    if (two_devices) devs[1] = (void *)0x705;
     return 0;
 }
 void vkGetPhysicalDeviceProperties(void *pd, VkPropsBuf *p) {
@@ -154,9 +164,8 @@ void vkGetPhysicalDeviceProperties(void *pd, VkPropsBuf *p) {
     snprintf(p->name, sizeof(p->name), "Mock NVIDIA Vulkan");
 }
 void vkGetPhysicalDeviceQueueFamilyProperties(void *pd, uint32_t *count, VkQFam *q) {
-    (void)pd;
     if (!q) { *count = 1; return; }
-    q[0].flags = 1;
+    q[0].flags = strcmp(scenario(), "vk_second_device") == 0 && pd == (void *)0x702 ? 2 : 1;
     q[0].count = 1;
     *count = 1;
 }
@@ -174,7 +183,11 @@ void vkGetPhysicalDeviceMemoryProperties(void *pd, VkMemProps *m) {
     }
 }
 int32_t vkCreateDevice(void *pd, const void *dci, const void *alloc, void **dev) {
-    (void)pd; (void)dci; (void)alloc;
+    (void)dci; (void)alloc;
+    if (strcmp(scenario(), "vk_second_device") == 0) {
+        fprintf(stderr, "mock vkCreateDevice selected %s\n", pd == (void *)0x705 ? "second" : "other");
+        return -3;
+    }
     *dev = (void *)0x703;
     return 0;
 }
@@ -366,6 +379,19 @@ class DesktopGlVkProbeSafetyTests(unittest.TestCase):
                 self.assertEqual(counts["dlopen_calls"], 2)
                 self.assertEqual(counts["dlclose_calls"], 2)
 
+    def test_egl_setup_failures_report_the_call_and_error_before_cleanup(self) -> None:
+        for scenario, call, error in (
+            ("egl_surface_failed", "eglCreatePbufferSurface", "0x3003"),
+            ("egl_context_failed", "eglCreateContext", "0x3009"),
+            ("egl_make_current_failed", "eglMakeCurrent", "0x3002"),
+        ):
+            with self.subTest(scenario=scenario):
+                proc, counts = self._run(["--egl-device"], scenario)
+                self.assertEqual(proc.returncode, 6, msg=proc.stderr)
+                self.assertIn(f"{call} failed: EGL error {error}\n", proc.stderr)
+                self.assertIn("gles_result=FAIL", proc.stdout)
+                self.assertEqual(counts["dlclose_calls"], counts["dlopen_calls"])
+
     def test_gbm_partial_dlopen_closes_already_opened_libraries(self) -> None:
         proc, counts = self._run([], "gbm_partial_dlopen")
         self.assertEqual(proc.returncode, 1)
@@ -388,6 +414,14 @@ class DesktopGlVkProbeSafetyTests(unittest.TestCase):
         self.assertEqual(counts["dlopen_calls"], 1)
         self.assertEqual(counts["dlclose_calls"], 1)
 
+
+    def test_vulkan_reports_index_of_selected_physical_device(self) -> None:
+        proc, _ = self._run(["--only-vk"], "vk_second_device")
+        self.assertIn("mock vkCreateDevice selected second", proc.stderr)
+        self.assertEqual(
+            [line for line in proc.stdout.splitlines() if line.startswith("vk_selected_device_index=")],
+            ["vk_selected_device_index=1"],
+        )
 
     def test_vulkan_fence_timeout_keeps_pending_objects_and_library(self) -> None:
         proc, counts = self._run(["--only-vk"], "vk_fence_timeout")

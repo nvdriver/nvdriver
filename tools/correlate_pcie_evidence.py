@@ -12,6 +12,9 @@ from pathlib import Path
 import re
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from evidence_json import loads  # noqa: E402
+
 CLOCK = "time.monotonic (same host only)"
 BDF = re.compile(r"([0-9a-f]{4,8}):([0-9a-f]{2}):([0-9a-f]{2})\.([0-7])", re.I)
 
@@ -39,7 +42,11 @@ def interval(row):
 
 def correlate(transfers, profile):
     e = transfers["transfer_evidence"]
-    if e.get("schema") != 1 or profile.get("schema") != 2 or e.get("clock") != CLOCK or profile.get("clock") != CLOCK:
+    transfer_schema = e.get("schema")
+    profile_schema = profile.get("schema")
+    if (type(transfer_schema) is not int or transfer_schema != 1
+            or type(profile_schema) is not int or profile_schema != 2
+            or e.get("clock") != CLOCK or profile.get("clock") != CLOCK):
         raise ValueError("incompatible capture schemas or clocks")
     boot = e.get("boot_id_sha256")
     if not isinstance(boot, str) or not re.fullmatch(r"[0-9a-f]{64}", boot) or boot != profile.get("boot_id_sha256"):
@@ -64,6 +71,14 @@ def correlate(transfers, profile):
         complete = len(rates) == len(links)
         if sample.get("known_path_ceiling_GBps") != expected or sample.get("all_path_links_known") is not complete:
             raise ValueError("inconsistent path ceiling")
+        if "known_ceiling_bdfs" in sample:
+            expected_bdfs = [
+                canonical_bdf(link["bdf"]) for link in links
+                if expected is not None and link["current_encoded_ceiling_GBps"] == expected
+            ]
+            bdfs = sample["known_ceiling_bdfs"]
+            if not isinstance(bdfs, list) or [canonical_bdf(value) for value in bdfs] != expected_bdfs:
+                raise ValueError("inconsistent path ceiling device identities")
         link_samples.append((a, b, expected, complete))
     results = []
     names = set()
@@ -72,14 +87,20 @@ def correlate(transfers, profile):
         if name not in ("d2d", "h2d", "d2h") or name in names:
             raise ValueError("unknown or duplicate phase")
         names.add(name)
-        intervals = [interval(row) for row in phase["samples"]]
+        intervals = []
+        for row in phase["samples"]:
+            start, end = interval(row)
+            if "elapsed_s" in row and finite(row["elapsed_s"]) != end - start:
+                raise ValueError("inconsistent transfer sample duration")
+            intervals.append((start, end))
         if not intervals or any(a >= b for a,b in intervals) or any(x[1] > y[0] for x,y in zip(intervals, intervals[1:], strict=False)):
             raise ValueError("invalid transfer intervals")
         if name == "d2d":
             # D2D may use on-device memory rather than the PCIe link.
             continue
         size = finite(phase["bytes_per_copy"])
-        if size <= 0 or phase.get("traffic_factor") != 1:
+        traffic_factor = phase.get("traffic_factor")
+        if size <= 0 or type(traffic_factor) is not int or traffic_factor != 1:
             raise ValueError("invalid host transfer traffic")
         rate = size * len(intervals) / sum(b-a for a,b in intervals) / 1e9
         if not math.isclose(rate, finite(phase["GBps"]), rel_tol=1e-9):
@@ -106,7 +127,7 @@ def main():
     parser.add_argument("profile", type=Path)
     args = parser.parse_args()
     try:
-        result = correlate(json.loads(args.transfers.read_text()), json.loads(args.profile.read_text()))
+        result = correlate(loads(args.transfers.read_text()), loads(args.profile.read_text()))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2, allow_nan=False))

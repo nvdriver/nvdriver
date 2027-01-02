@@ -2,6 +2,7 @@
 import ctypes as C
 from contextlib import ExitStack, contextmanager
 from functools import partial
+import math
 import sys
 import time
 
@@ -67,7 +68,10 @@ def measure(copy, synchronize, warmup, iterations, traffic_bytes, *, after_warmu
     for _ in range(iterations):
         copy()
     synchronize()
-    return round(traffic_bytes * iterations / (time.perf_counter() - started) / 1e9, 2)
+    elapsed = time.perf_counter() - started
+    if not math.isfinite(elapsed) or elapsed <= 0:
+        raise RuntimeError("invalid transfer interval")
+    return round(traffic_bytes * iterations / elapsed / 1e9, 2)
 
 
 def measure_phase(name, byte_count, iterations, copy, sync, *, traffic_factor=1, clock=time.monotonic):
@@ -81,10 +85,13 @@ def measure_phase(name, byte_count, iterations, copy, sync, *, traffic_factor=1,
         copy()
         sync()
         end = clock()
-        if end <= start:
+        elapsed = end - start
+        if elapsed <= 0:
             raise RuntimeError("nonpositive transfer interval")
+        if not math.isfinite(elapsed):
+            raise RuntimeError("invalid transfer interval")
         samples.append({"monotonic_start_s": start, "monotonic_end_s": end,
-                        "elapsed_s": end - start})
+                        "elapsed_s": elapsed})
     total = sum(x["elapsed_s"] for x in samples)
     return {"name": name, "bytes_per_copy": byte_count,
             "traffic_factor": traffic_factor, "samples": samples,

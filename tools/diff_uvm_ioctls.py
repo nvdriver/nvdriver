@@ -30,6 +30,11 @@ from gmc_facts import checkout_release  # noqa: E402
 
 HEADERS = ["uvm_linux_ioctl.h", "uvm_ioctl.h"]
 TYPEDEF = re.compile(r"\}\s*(UVM_\w+_PARAMS)\s*;")
+# The recorded release layouts use the shared parameter type for these V2 opcodes.
+PARAM_LAYOUT_ALIASES = {
+    "UVM_TOOLS_INIT_EVENT_TRACKER_V2_PARAMS": "UVM_TOOLS_INIT_EVENT_TRACKER_PARAMS",
+    "UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2_PARAMS": "UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_PARAMS",
+}
 TOOL_TIMEOUT = 120
 PROBE_TIMEOUT = 30
 
@@ -122,10 +127,17 @@ def collect(root: Path, tmp: Path, tag: str):
     layouts = {}
     for chunk in r.stdout.split("@@")[1:]:
         name, _, body = chunk.partition("\n")
-        layouts[name.strip()] = "\n".join(" ".join(line.split()) for line in body.splitlines() if line.strip())
-    # every struct must have come back with its size: a partial gdb run would make missing layouts look like
-    # parameterless commands
-    partial = [t for t in types if "total size (bytes)" not in layouts.get(t, "")]
+        name = name.strip()
+        if name in layouts:
+            raise SystemExit(f"{tag}: duplicate layout for {name}")
+        layouts[name] = "\n".join(" ".join(line.split()) for line in body.splitlines() if line.strip())
+    # A nested aggregate's size and closing brace can look like the outer footer after truncation.
+    footer = re.compile(r"/\*\s*total size \(bytes\):\s*\d+\s*\*/\n}\Z")
+    partial = []
+    for t in types:
+        layout = layouts.get(t, "")
+        if not footer.search(layout) or layout.count("{") != layout.count("}"):
+            partial.append(t)
     if r.returncode != 0 or partial:
         sys.stderr.write(r.stderr[-2000:])
         raise SystemExit(f"gdb layouts incomplete for {tag} (rc {r.returncode}): {partial[:5]}")
@@ -142,7 +154,17 @@ def table(text, name):
     return text[m.start():text.index("];", m.start())]
 
 
+def layout_size(layout: str) -> int | None:
+    # GDB prints nested aggregate sizes before the enclosing type's size.
+    sizes = re.findall(r"total size \(bytes\):\s*(\d+)", layout)
+    return int(sizes[-1]) if sizes else None
+
+
 def check_rust(n5, n6, l6, profile: str) -> int:
+    l6 = l6.copy()
+    for alias, shared in PARAM_LAYOUT_ALIASES.items():
+        if shared in l6:
+            l6.setdefault(alias, l6[shared])
     src = Path(__file__).resolve().parents[1] / "src/nvidia/src"
     rs = (src / "uvm/ioctl.rs").read_text()
     prof_path = src / "profile" / f"v{profile.replace('.', '_')}.rs"
@@ -183,21 +205,25 @@ def check_rust(n5, n6, l6, profile: str) -> int:
             errors.append(f"{nm} {cmd:#x}: not a 615 command")
             continue
         if params_of(name) not in l6:
-            continue  # no params struct (collect has every struct the headers declare)
+            if size or st:
+                errors.append(f"{nm} {cmd:#x}: missing 615 layout for {params_of(name)}")
+            continue
         body = l6[params_of(name)]
-        size6 = re.search(r"total size \(bytes\):\s*(\d+)", body)
+        size6 = layout_size(body)
         st6 = re.search(r"/\* *(\d+) *\| *4 \*/ NV_STATUS rmStatus", body)
-        if not size6 or not st6:
+        if size6 is None or not st6:
             errors.append(f"{nm} {cmd:#x}: {params_of(name)} has no size or rmStatus in its 615 layout")
             continue
         checked += 1
-        if (size, st) != (int(size6.group(1)), int(st6.group(1))):
-            errors.append(f"{nm} {cmd:#x}: route ({size:#x}, {st:#x}) != 615 ({int(size6.group(1)):#x}, "
+        if (size, st) != (size6, int(st6.group(1))):
+            errors.append(f"{nm} {cmd:#x}: route ({size:#x}, {st:#x}) != 615 ({size6:#x}, "
                           f"{int(st6.group(1)):#x})")
     for cmd in sorted(set(int(v) for v in n6.values()) - set(active)):
         name = by_number[cmd]
         if params_of(name) in l6:
             errors.append(f"{name} {cmd:#x}: a 615 command without a route")
+    if not checked and not errors:
+        errors.append("no UVM route layouts checked")
     for e in errors:
         print("FAIL", e)
     print(f"{checked} routes checked against 615, {len(removed)} removed; {'OK' if not errors else 'FAILED'}")
@@ -241,11 +267,11 @@ def main() -> int:
                 print("        " + layout.replace("\n", "\n        "))
             continue
         a, b = l5.get(t), l6.get(t)
-        size = re.search(r"total size \(bytes\):\s*(\d+)", b or "")
+        size = layout_size(b or "")
         same = n5[name] == n6[name] and a == b
         diffs += not same
         print(f"{'same' if same else 'DIFF':7s} {int(n6[name]):#010x} {name} "
-              f"({size.group(1) if size else 'no params struct'} bytes)")
+              f"({size if size is not None else 'no params struct'} bytes)")
         if not same:
             if n5[name] != n6[name]:
                 print(f"        number {int(n5[name]):#x} -> {int(n6[name]):#x}")

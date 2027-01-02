@@ -9,6 +9,38 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[2] / "tools
 
 
 class PhaseTest(unittest.TestCase):
+    def test_direction_metrics_use_decimal_gigabytes_and_count_d2d_twice(self):
+        size = 2 ** 30
+        for direction, factor, expected in (
+            ("h2d", 1, 1.073741824),
+            ("d2h", 1, 1.073741824),
+            ("d2d", 2, 2.147483648),
+        ):
+            with self.subTest(direction=direction):
+                ticks = iter([1.0, 2.0])
+                phase = perf.measure_phase(
+                    direction, size, 1, lambda: None, lambda: None,
+                    traffic_factor=factor, clock=lambda: next(ticks),
+                )
+                self.assertEqual(phase["name"], direction)
+                self.assertEqual(phase["GBps"], expected)
+                with patch.object(perf.time, "perf_counter", side_effect=[1.0, 2.0]):
+                    self.assertEqual(
+                        perf.measure(lambda: None, lambda: None, 2, 1, size * factor),
+                        round(expected, 2),
+                    )
+
+    def test_unusable_elapsed_time_cannot_produce_a_throughput(self):
+        for end in (1.0, 0.0, float("nan"), float("inf")):
+            with self.subTest(end=end):
+                with patch.object(perf.time, "perf_counter", side_effect=[1.0, end]):
+                    with self.assertRaisesRegex(RuntimeError, "transfer interval"):
+                        perf.measure(lambda: None, lambda: None, 0, 1, 1024)
+                ticks = iter([1.0, end])
+                with self.assertRaisesRegex(RuntimeError, "transfer interval"):
+                    perf.measure_phase("h2d", 1024, 1, lambda: None, lambda: None,
+                                       clock=lambda: next(ticks))
+
     def test_synchronized_samples_and_units(self):
         calls = []
         ticks = iter([10., 10.25, 11., 11.5])

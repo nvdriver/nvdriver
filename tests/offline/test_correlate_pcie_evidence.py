@@ -24,6 +24,16 @@ def fixture():
 
 
 class CorrelationTest(unittest.TestCase):
+    def test_requires_integer_schema_versions_for_both_inputs(self):
+        for side, version in (("transfer", True), ("transfer", 1.0), ("transfer", 2),
+                              ("profile", 2.0), ("profile", 1)):
+            with self.subTest(side=side, version=version):
+                transfer, profile = fixture()
+                target = transfer["transfer_evidence"] if side == "transfer" else profile
+                target["schema"] = version
+                with self.assertRaisesRegex(ValueError, "incompatible capture schemas or clocks"):
+                    p.correlate(transfer, profile)
+
     def test_overlap_partial_and_complete(self):
         t,l = fixture()
         out = p.correlate(t,l)
@@ -35,6 +45,14 @@ class CorrelationTest(unittest.TestCase):
         self.assertEqual(h["observed_complete_ceiling_min_GBps"], 4.)
         self.assertIsNone(d["observed_complete_ceiling_min_GBps"])
 
+    def test_host_transfer_factor_must_be_an_integer(self):
+        for value in (True, 1.0):
+            with self.subTest(value=value):
+                transfers, profile = fixture()
+                transfers["transfer_evidence"]["phases"][0]["traffic_factor"] = value
+                with self.assertRaisesRegex(ValueError, "invalid host transfer traffic"):
+                    p.correlate(transfers, profile)
+
     def test_half_open_copy_window(self):
         transfers, profile = fixture()
         sample = profile["samples"][0]
@@ -44,6 +62,16 @@ class CorrelationTest(unittest.TestCase):
                 sample.update(monotonic_start_s=start, monotonic_end_s=end)
                 phase = p.correlate(transfers, profile)["phases"][0]
                 self.assertEqual(phase["overlapping_link_samples"], count)
+
+    def test_ceiling_device_must_match_the_sample_path(self):
+        transfers, profile = fixture()
+        sample = profile["samples"][0]
+        sample["known_ceiling_bdfs"] = ["0000:01:00.0"]
+        p.correlate(transfers, profile)
+
+        sample["known_ceiling_bdfs"] = ["0000:02:00.0"]
+        with self.assertRaisesRegex(ValueError, "inconsistent path ceiling device identities"):
+            p.correlate(transfers, profile)
 
     def test_different_boot_or_endpoint_is_not_comparable(self):
         for field,value in [("boot_id_sha256", "b"*64), ("endpoint", "0000:02:00.0"), ("boot_id_sha256", None)]:
@@ -68,3 +96,13 @@ class CorrelationTest(unittest.TestCase):
         l["samples"][1]["monotonic_end_s"] = 0.
         with self.assertRaisesRegex(ValueError, "reversed"):
             p.correlate(t,l)
+
+    def test_transfer_duration_matches_monotonic_timestamps(self):
+        transfers, profile = fixture()
+        sample = transfers["transfer_evidence"]["phases"][0]["samples"][0]
+        sample["elapsed_s"] = sample["monotonic_end_s"] - sample["monotonic_start_s"]
+        p.correlate(transfers, profile)
+
+        sample["elapsed_s"] *= 1000  # milliseconds mislabeled as seconds
+        with self.assertRaisesRegex(ValueError, "inconsistent transfer sample duration"):
+            p.correlate(transfers, profile)

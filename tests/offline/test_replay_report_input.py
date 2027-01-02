@@ -35,6 +35,26 @@ class ReplayReportInputTests(unittest.TestCase):
                     self.assertEqual(golden.read_bytes(), golden_bytes)
                     self.assertEqual(candidate.read_bytes(), candidate_bytes)
 
+    def test_display_limit_must_be_nonnegative(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        metrics = {"payload_checked_steps": 0, "status_match_rate_pct": 100}
+        with TemporaryDirectory() as tmp:
+            golden = Path(tmp) / "golden"
+            golden.write_text(json.dumps({"workloads": {"sample": []}}))
+            args = ["diff", str(golden), "sample", "candidate", "--limit"]
+            with (patch.dict(main.__globals__, load_raw=lambda *a, **k: [],
+                             load_field_masks=lambda _: {},
+                             analyze_workload=lambda *a, **k: (["synthetic divergence"], metrics)),
+                  redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
+                with self.assertRaises(SystemExit) as failure:
+                    main([*args, "-1"])
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn("--limit must be nonnegative", errors.getvalue())
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(main([*args, "0"]), 1)
+            self.assertIn("divergences 1 (new 1", output.getvalue())
+            self.assertNotIn("synthetic divergence", output.getvalue())
+
     def test_report_symlink_loop_aborts_before_writing(self):
         main = runpy.run_path(str(SCRIPT))["main"]
         with TemporaryDirectory() as tmp:
