@@ -41,6 +41,8 @@
 #   DEMO_SUITE=D also run NVIDIA's deviceQuery and bandwidthTest from D
 #                (extras/demo_suite of the CUDA 11.4 toolkit)
 set -uo pipefail
+# The terminal, kept for the exit handler: show_ruler redirects stdout to a log file.
+exec 3>&1
 
 BDF=${1:-0000:05:00.0}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -152,7 +154,7 @@ cleanup_bg() {
     fi
 }
 cleanup() {
-    [ -z "${RULER_STEP_LOG:-}" ] || [ ! -s "$RULER_STEP_LOG" ] || cat "$RULER_STEP_LOG"
+    [ -z "${RULER_STEP_LOG:-}" ] || [ ! -s "$RULER_STEP_LOG" ] || cat "$RULER_STEP_LOG" >&3
     cleanup_bg
     rm -f "$SCROLLING"
 }
@@ -181,7 +183,8 @@ show_ruler() {
     [ -n "${RULER:-}" ] || return 0
     local slog=$LOG/$1.step.log
     RULER_STEP_LOG=$slog
-    step "$1" 30 sudo -n python3 "$ROOT/tools/kepler_text_ruler.py" /dev/tty1 >"$slog" 2>&1
+    step "$1" 30 sudo -n python3 "$ROOT/tools/kepler_text_ruler.py" /dev/tty1 >"$slog" 2>&1 ||
+        die "$1: could not run the ruler step (log $slog)"
     RULER_STEP_LOG=""
     cat "$LOG/$1.log" >>"$LOG/steps.log"
     echo "holding the ruler for ${RULER_HOLD:-45} s" >>"$LOG/steps.log"
