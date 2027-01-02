@@ -3035,6 +3035,7 @@ static int nv_rs_open_admission(struct nv_rs_gpu_owner *owner)
 {
     if (smp_load_acquire(&owner->open_removing))
         return -ENODEV;
+    /* Probe has not finished the framebuffer handoff (stock divergence SD-3828). */
     if (!smp_load_acquire(&owner->open_ready))
         return -EBUSY;
 

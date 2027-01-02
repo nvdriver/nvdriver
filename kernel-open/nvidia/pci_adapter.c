@@ -149,6 +149,7 @@ static bool nv_rs_pci_is_active_display_or_fb(struct pci_dev *pdev)
     return nv_rs_pci_is_primary_display(pdev) || nv_rs_pci_has_fb_child(pdev);
 }
 
+/* Opt-in firmware framebuffer handoff without nvidia-drm (stock divergence SD-3828). */
 void nv_rs_pci_remove_conflicting_fb(struct pci_dev *pdev)
 {
     if (!pdev)

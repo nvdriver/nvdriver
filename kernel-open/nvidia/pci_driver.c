@@ -321,7 +321,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         nv_rs_dmabuf_unregister_block_pdev(pdev);
         return error;
     }
-    /* Registration can fail. Keep first open gated through handoff (#1838). */
+    /* Registration can fail, so it precedes the handoff. Keep first open gated
+     * through handoff (#1838, stock divergence SD-3828). */
     nv_rs_pci_remove_conflicting_fb(pdev);
     nv_rs_gpu_owner_enable_open(owner);
     pci_set_drvdata(pdev, owner);

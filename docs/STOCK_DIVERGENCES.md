@@ -1383,6 +1383,26 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_open`), comment `stock divergence SD-3860`.
 - **Status:** open.
 
+### SD-3828: `remove_conflicting_fb=1` removes the firmware framebuffer in the PCI probe, and diagnostic opens wait for it
+
+- **Stock:** the handoff belongs to nvidia-drm, which removes conflicting firmware framebuffers when it registers a
+  modeset device with `fbdev` on (`kernel-open/nvidia-drm/nvidia-drm-drv.c`, `nv_drm_register_drm_device`; from the
+  open source, not checked against the 580.178.04 binary). `nvidia.ko` has no such parameter, and no
+  `/dev/nvidia-rs-<bdf>` node to gate.
+- **nvdriver:** with the opt-in `remove_conflicting_fb=1`, `nv_rs_probe` calls
+  `aperture_remove_conflicting_pci_devices` for the primary display GPU, without nvidia-drm. The probe first registers
+  `/dev/nvidia-rs-<bdf>`, then runs the handoff, then sets `open_ready`. Until then an open of that node returns
+  `-EBUSY`. The gate applies at every setting. With the default `0` the framebuffer stays and a claimed BAR1 or BAR3
+  is only logged.
+- **Why:** on a host without `nvidia_rs_drm`, a firmware framebuffer that stays bound to BAR1 can make the first open
+  fail (#1838). Registration can fail, so it comes before the handoff: a GPU whose probe fails there keeps its console.
+- **Stock's likely reason:** guess: only a driver that brings its own console should take the firmware's away.
+- **Suspect it when:** the firmware console goes blank at module load with `remove_conflicting_fb=1` and nothing
+  replaces it, or an open of `/dev/nvidia-rs-<bdf>` during the probe returns `-EBUSY`.
+- **Code:** `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_remove_conflicting_fb`), `kernel-open/nvidia/pci_driver.c`
+  (`nv_rs_probe`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_open_admission`), comments `stock divergence SD-3828`.
+- **Status:** open.
+
 ## UVM
 
 ### SD-4354: `PageMask::next_coalesced_run` bridges unset pages across contiguous runs for CPU unmaps (helper-only)
