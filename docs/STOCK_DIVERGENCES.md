@@ -274,8 +274,10 @@ Existing entries keep their original numbers.
   step with. Where stock pauses runlists to serve an MMU fault (`_nv028221rm`), it leaves out the runlist of the
   faulting engine, takes back the bit of each engine that does not hold the faulted channel, and does not read `0x2630`
   back. Afterwards it writes the whole saved word (`_nv028122rm`).
-- **nvdriver:** sets the bit of every runlist in the card's device table and goes on only if all of them read back as
-  set. Afterwards it clears only the bits that it set itself.
+- **nvdriver:** for HBM, refuses a device table with gaps in the runlist IDs and requires the entire register to
+  read back as the saved word with every discovered bit set. Afterwards it clears only the bits that it set itself.
+  A PGRAPH read error, all-ones result or PRI fault defers that restore. A fault stop (SD-322) still pauses the known runlists
+  even on a sparse map: it does not authorize a memory clock change.
 - **Why:** the memory PLL is written next, and no runlist may start work on a clock that is changing. Other parts of
   the driver hold bits in the same register.
 - **Stock's likely reason:** guess: after a fault it only has to keep the faulted channel from running again.

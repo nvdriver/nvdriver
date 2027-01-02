@@ -6,7 +6,7 @@
 use super::{
     bar0_poll::is_pri_fault_word,
     ctxsw_dump::NV_PGRAPH_STATUS,
-    hbm_clock::{pause_gv100_runlists, RunlistPause},
+    hbm_clock::{pause_for_fault, RunlistPause},
     registers::RegisterIo,
 };
 use crate::fifo::{load::SCHEDULING_DISABLE, preempt::PREEMPT};
@@ -27,7 +27,7 @@ pub struct Stopped {
 /// Keep it across ticks to retry refused writes, including across an unreadable device table.
 /// stock divergence SD-322.
 pub fn stop_runlists(io: &mut impl RegisterIo, pending: &mut Option<u32>) -> Stopped {
-    let pause = pause_gv100_runlists(io);
+    let pause = pause_for_fault(io);
     // Without the card's device table nothing is known to be a runlist: no write.
     let runlists = pause.runlists.unwrap_or(0);
     let due = (pending.unwrap_or(runlists) & runlists) | pause.added.unwrap_or(runlists);

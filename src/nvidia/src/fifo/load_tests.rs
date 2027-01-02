@@ -650,6 +650,19 @@ fn compare_original_fifo_load() {
                 records = table(rest);
                 assert_eq!(records.len(), 16);
                 assert_eq!(runlist_count(&records), Ok(13));
+                // Compare the distinct scheduler owners of the original engine
+                // records with the live pause helper's PTOP decoder.
+                let mask = owners(&records, &[0; 26], None)
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |m, (i, owner)| m | (u32::from(owner.is_some()) << i));
+                assert_eq!(mask, 0x1fff);
+                assert_eq!(
+                    crate::gpu::legacy_hal::fifo::ptop_runlist_mask(
+                        crate::gpu::hbm_clock::tests::PTOP_GV100
+                    ),
+                    Some(mask)
+                );
             }
             "L" | "V" => {
                 let mut case = case(&records, &fields);

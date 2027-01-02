@@ -13,6 +13,7 @@ struct Card {
     leaves_after: Option<u32>,
     leaving: Option<u32>,
     table_lost: bool,
+    missing_row: Option<usize>,
     fail_preempt: Option<u32>,
     status_override: Option<Result<u32, NvStatus>>,
     writes: Vec<(u32, u32)>,
@@ -28,6 +29,7 @@ impl Card {
             leaves_after,
             leaving: None,
             table_lost: false,
+            missing_row: None,
             fail_preempt: None,
             status_override: None,
             writes: Vec::new(),
@@ -59,6 +61,7 @@ impl RegisterIo for Card {
             }
             SCHEDULING_DISABLE => self.disabled,
             _ if self.table_lost => u32::MAX,
+            _ if self.missing_row == Some((offset - PTOP) as usize / 4) => 0,
             _ => PTOP_GV100
                 .get((offset - PTOP) as usize / 4)
                 .copied()
@@ -103,6 +106,18 @@ fn look(card: &mut Card, looks: u64) -> (Quiet, u32) {
         |_| pauses += 1,
     );
     (q, pauses)
+}
+
+#[test]
+fn a_gap_blocks_reclocking_but_not_fault_preemption() {
+    let mut card = Card::new(None);
+    card.missing_row = Some(12); // The only PTOP enum for runlist 1.
+    let pause = crate::gpu::hbm_clock::pause_gv100_runlists(&mut card);
+    assert!(!pause.paused && pause.added.is_none() && card.writes.is_empty());
+    let stopped = stop_runlists(&mut card, &mut None);
+    assert!(stopped.pause.paused);
+    assert_eq!((card.disabled, stopped.preempted), (0x1ffd, 0x1ffd));
+    assert_eq!(card.writes.last(), Some(&(PREEMPT, 1)));
 }
 
 #[test]

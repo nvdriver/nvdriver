@@ -704,6 +704,16 @@ pub struct RunlistPause {
 /// that is still scheduled could start work on a memory clock that is changing.
 /// stock divergence SD-192.
 pub fn pause_gv100_runlists(io: &mut impl RegisterIo) -> RunlistPause {
+    pause_discovered_runlists(io, true)
+}
+
+/// A fault stop must still stop every *known* owner even if the table has
+/// gaps. This best-effort result must never authorize a PLL transition.
+pub(super) fn pause_for_fault(io: &mut impl RegisterIo) -> RunlistPause {
+    pause_discovered_runlists(io, false)
+}
+
+fn pause_discovered_runlists(io: &mut impl RegisterIo, for_hbm: bool) -> RunlistPause {
     let mut pause = RunlistPause {
         runlists: None,
         added: None,
@@ -715,20 +725,33 @@ pub fn pause_gv100_runlists(io: &mut impl RegisterIo) -> RunlistPause {
     else {
         return pause;
     };
+    // Stock divergence SD-192. A gap may mean a missing owner. PTOP gives
+    // nonempty masks of at most 16 bits, with shared runlists counted once.
+    if for_hbm && runlists & (runlists + 1) != 0 {
+        return pause;
+    }
     pause.runlists = Some(runlists);
     pause.readback = safe_read(io, SCHEDULING_DISABLE);
     let Some(prev) = pause.readback else {
         return pause;
     };
     let added = runlists & !prev;
+    let expected = prev | added;
+    if for_hbm && is_bus_error(expected) {
+        return pause;
+    }
     if added != 0 {
-        if io.write32(SCHEDULING_DISABLE, prev | added).is_err() {
+        if io.write32(SCHEDULING_DISABLE, expected).is_err() {
             return pause;
         }
         pause.readback = safe_read(io, SCHEDULING_DISABLE);
     }
     pause.added = Some(added);
-    pause.paused = pause.readback.is_some_and(|v| v & runlists == runlists);
+    pause.paused = if for_hbm {
+        pause.readback == Some(expected)
+    } else {
+        pause.readback.is_some_and(|v| v & runlists == runlists)
+    };
     pause
 }
 
@@ -3480,6 +3503,18 @@ pub(crate) mod tests {
         assert_eq!(gpu.writes, 1);
         assert_eq!(ptop_runlist_mask([0x8006183e, u32::MAX]), None);
         assert_eq!(ptop_runlist_mask([0; 64]), None);
+    }
+
+    #[test]
+    fn hbm_pause_rejects_lost_foreign_bits_but_retains_the_added_bits() {
+        let mut gpu = Runlists {
+            disabled: (1 << 14) | (1 << 5),
+            ..Default::default()
+        };
+        let pause = pause_gv100_runlists(&mut gpu);
+        assert_eq!(pause.readback, Some(0x1fff));
+        assert_eq!(pause.added, Some(0x1fdf));
+        assert!(!pause.paused);
     }
 
     #[test]
