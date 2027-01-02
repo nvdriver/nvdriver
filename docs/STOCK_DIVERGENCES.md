@@ -1028,28 +1028,38 @@ Existing entries keep their original numbers.
 - **Stock:** The 580.178.04 driver on a GP104 card (GTX 1070, `10de:1b81`) keeps the BAR1 window
   usable for the whole aperture: with `modeset` on, a display framebuffer at VRAM offset 4 MiB and
   other buffers up to 256 MiB are CPU-writable through BAR1 and `cuCtxCreate_v2` succeeds (observed
-  with the stock driver on the board; no stock binary offset is cited for this entry).
-- **nvdriver:** On legacy Pascal (MMU v2, no GSP) `bind_pascal_userd_bar1()` writes a BAR1 page table
-  that maps the USERD pool at VA 2 MiB. The driver also identity-maps PDE0 index 0 and 2..=127
-  (VA 0..2 MiB and 4..256 MiB, one 4 KiB PTE page each), sets the instance limit to 256 MiB - 1,
-  and starts the legacy VRAM heap at the end of the USERD window
-  (`pascal_userd_bar1_window_end()`). `kms_alloc_memory()` refuses a buffer that ends above 256 MiB
-  on legacy Pascal (`!is_gsp_rm`, arch 0x130..0x13f) and falls through to
-  `nv_rs_modeset_vram_alloc()` or page-backed sysmem.
+  with the stock driver on the board; no stock binary offset is cited for this entry). Stock GP100 and
+  GV100 leave BAR1 offsets below 512 KiB unmapped for the PCIe P2P mailbox (`bar1_setup::MAILBOX_BYTES`).
+- **nvdriver:** On legacy Pascal without an HSHUB (GP102-GP108, MMU v2, no GSP) with a BAR1 of at least
+  256 MiB, `bind_pascal_userd_bar1()` writes a BAR1 page table that maps the USERD pool at VA 2 MiB and
+  also identity-maps PDE0 index 0 and 2..=127 (VA 0..2 MiB and 4..256 MiB, one 4 KiB PTE page each),
+  sets the instance limit to 256 MiB - 1 (`PASCAL_BAR1_IDENTITY_BYTES`), and starts the legacy VRAM heap
+  at 4 MiB, the end of the pool's PDE0 slot (`pascal_userd_bar1_window_end()`). `runtime_bar1_window()`
+  publishes the 256 MiB as the modeset BAR1 window, so `BAR1_MAPPABLE` allocations stay below it and a
+  buffer above it gets no static BAR1 address. `kms_alloc_memory()` refuses a buffer that ends above
+  256 MiB on those chips (`!is_gsp_rm`, arch 0x131..0x13f) and falls through to
+  `nv_rs_modeset_vram_alloc()` or page-backed sysmem. A pre-C9 scanout buffer that lands in sysmem this
+  way and has no bound ctxdma is refused: `kms_alloc_memory()` returns `NULL` and the scanout
+  allocation fails. GP100 and Maxwell keep the pool-only BAR1 table, its limit and a heap from 0.
 - **Why:** Without those PDE0 slots a CPU write through BAR1 to the framebuffer (VRAM offset 4 MiB
   with `modeset=1`) hits an unmapped 2 MiB slot and raises the BAR1 MMU fault `0x259c` bit 4; the
   scrub channel doorbell then never reaches the PBDMA and `cuCtxCreate_v2` fails with 999 on a cold
-  boot (`53430001 dead0002`/`dead0004`) or hangs.
+  boot (`53430001 dead0002`/`dead0004`) or hangs. GP100 is left out because a P100 has no display, its
+  stock P2P mailbox range would be mapped to video memory 0..512 KiB, and the opt-in `gp100_bar1_p2p`
+  window of open PR #5516 refuses to map over a limit other than the pool's.
 - **Stock's likely reason:** Guess: stock's BAR1 page table covers the aperture it hands to KMS, not
   only the USERD window.
-- **Suspect it when:** A first open faults with `0x259c` bit 4 on Pascal, or a `modeset` KMS
-  allocation on Pascal lands above 256 MiB and falls back to sysmem.
-- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`bind_pascal_userd_bar1`,
-  `pascal_userd_bar1_window_end`, comment `stock divergence SD-5257`), `src/nvidia/kernel/rmapi_node.rs`
-  (`activate_legacy_runtime`), `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_alloc_memory`,
-  `kms_bar1_outside_pascal_window`).
-- **Status:** open. Cold boot verified on a GTX 1070 (`cuCtxCreate_v2` = 0, D2D 214.7 GB/s); no
-  hardware result for a buffer ending above 256 MiB yet.
+- **Suspect it when:** A first open faults with `0x259c` bit 4 on Pascal, a `modeset` KMS allocation
+  on GP102-GP108 lands above 256 MiB and falls back to sysmem or fails without a ctxdma, or a BAR1 of
+  less than 256 MiB on those chips faults the same way as before this change (no identity map then).
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`bind_pascal_userd_bar1`, `has_pascal_bar1_identity_map`,
+  `pascal_bar1_identity_bytes`, `pascal_userd_bar1_window_end`, comment `stock divergence SD-5257`),
+  `src/nvidia/kernel/rmapi_node.rs` (`activate_legacy_runtime`, `runtime_bar1_window`),
+  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_alloc_memory`, `kms_bar1_outside_pascal_window`).
+- **Status:** open. Cold boot verified on a GTX 1070 on the #1483 branch stack, not on master
+  (`cuCtxCreate_v2` = 0, D2D 214.7 GB/s). On master the GTX 1070 reaches no CUDA context with or
+  without this change (`cuInit` 999, `bringup note 49520002 fffffffb`), so on master the change is
+  build-tested only. No hardware result for a buffer ending above 256 MiB yet.
 
 ### SD-5204 — Device physicality on EGM requests and duplicated Devices
 
