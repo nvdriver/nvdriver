@@ -30329,8 +30329,8 @@ mod pr10_tests {
             }
         ));
         assert_eq!(obj.size, 0x2_0000);
-        // The request names no depth format: Z24S8, page kind 5.
-        check_gtt_access(node, os, eng, dev, obj, if kind == 1 { 5 } else { 6 });
+        // Both the Ampere image and the GB203 depth buffer use GENERIC_MEMORY.
+        check_gtt_access(node, os, eng, dev, obj, 0x06);
     }
 
     fn check_gtt_access(
