@@ -1868,7 +1868,8 @@ pub mod pre_gsp_boot {
     /// the graphics engine is off and answers with a PRI error. Every compute context needs FECS.
     /// All ones is a lost GPU, which says nothing about FECS.
     pub const fn fecs_is_stopped(cpuctl: u32) -> bool {
-        cpuctl != u32::MAX && (cpuctl >> 20 == 0xbad || cpuctl & 0x10 != 0)
+        !crate::gpu::bar0_poll::is_bus_loss_word(cpuctl)
+            && (crate::gpu::bar0_poll::is_pri_error_word(cpuctl) || cpuctl & 0x10 != 0)
     }
 
     /// Poll iterations for `exec_mmio_ops`. Matches the kernel bring-up loops
@@ -1911,7 +1912,7 @@ pub mod pre_gsp_boot {
                     let mut matched = false;
                     for _ in 0..MMIO_POLL_ITERATIONS {
                         let value = apply(MmioOp::Read32 { reg }).map_err(ExecError::Register)?;
-                        if value == u32::MAX || value >> 20 == 0xbad {
+                        if crate::gpu::bar0_poll::is_pri_fault_word(value) {
                             return Err(ExecError::BusLost);
                         }
                         last_read = value;
@@ -2825,7 +2826,7 @@ pub mod fifo {
         let mut engine_type = None;
 
         for word in words {
-            if word == u32::MAX || word >> 20 == 0xbad {
+            if crate::gpu::bar0_poll::is_pri_fault_word(word) {
                 return None;
             }
             let tag = word & 3;
