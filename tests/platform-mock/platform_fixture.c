@@ -1272,7 +1272,24 @@ static void test_platform_hwmon_live_poll(void)
     assert(nv_rs_mock_plat_registered == 0);
 }
 
+static void test_runtime_fault_poll(void)
+{
+    struct nv_rs_platform_gpu g = {0};
+    unsigned int calls = nv_rs_mock_runtime_services;
+
+    nv_rs_platform_start_fault_poll(&g);
+    assert(g.rt_fault_poll.work.pending && g.rt_fault_poll.work.delay == 5UL);
+    g.rt_fault_poll.work.delay = 0;
+    nv_rs_mock_run_pending_works();
+    assert(nv_rs_mock_runtime_services == calls + 1);
+    assert(g.rt_fault_poll.work.pending && g.rt_fault_poll.work.delay == 5UL);
+    WRITE_ONCE(g.rt_active, false);
+    assert(cancel_delayed_work_sync(&g.rt_fault_poll));
+    assert(!g.rt_fault_poll.work.pending);
+}
+
 int main(void) {
+    test_runtime_fault_poll();
     assert(tegra_gv11b_runtime_mb == 32U);
     static u32 bar0[0x2000 / 4];
     struct platform_device pdev;

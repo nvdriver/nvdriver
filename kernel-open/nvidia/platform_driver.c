@@ -1358,6 +1358,7 @@ struct nv_rs_platform_gpu {
     size_t rt_carveout_bytes;
     struct nv_rs_pci *rt_lease;
     bool rt_active;
+    struct delayed_work rt_fault_poll;
     /* RM events from the GR/CE non-stall interrupts on the "nonstall" line (ga10x_events.rs). */
     bool rt_events;
 };
@@ -2232,6 +2233,41 @@ extern u32 nv_rs_gv11b_events_top(void *pci);
 extern void nv_rs_gv11b_events_thread(void *pci);
 #endif
 
+#ifdef NV_RS_PLATFORM_HOST_FIXTURE
+static unsigned int nv_rs_mock_runtime_services;
+#endif
+
+static void nv_rs_platform_service_runtime(struct nv_rs_platform_gpu *g)
+{
+    if (!READ_ONCE(g->rt_active))
+        return;
+#ifdef NV_RS_PLATFORM_HOST_FIXTURE
+    nv_rs_mock_runtime_services++;
+#else
+    nv_rs_rmapi_node_service_gpu_interrupts(
+        nv_rs_rmapi_gpu_id_for_bdf(NV_RS_PLAT_DOMAIN, NV_RS_PLAT_BUS, NV_RS_PLAT_SLOT));
+#endif
+}
+
+/* GR and HUB faults can arrive with PFIFO idle. Poll through the same locked RM
+ * service as the IRQ thread, including when a level source stays masked. */
+static void nv_rs_platform_fault_poll(struct work_struct *work)
+{
+    struct nv_rs_platform_gpu *g = container_of(to_delayed_work(work),
+                                                struct nv_rs_platform_gpu, rt_fault_poll);
+
+    nv_rs_platform_service_runtime(g);
+    if (READ_ONCE(g->rt_active))
+        schedule_delayed_work(&g->rt_fault_poll, msecs_to_jiffies(5));
+}
+
+static void nv_rs_platform_start_fault_poll(struct nv_rs_platform_gpu *g)
+{
+    INIT_DELAYED_WORK(&g->rt_fault_poll, nv_rs_platform_fault_poll);
+    WRITE_ONCE(g->rt_active, true);
+    schedule_delayed_work(&g->rt_fault_poll, msecs_to_jiffies(5));
+}
+
 /* Platform IRQ top-half: reads NV_PMC_INTR_{0,1} and masks EN_CLEAR without touching PCIe XVE. */
 static irqreturn_t nv_rs_platform_irq_top(int irq, void *cookie)
 {
@@ -2321,12 +2357,7 @@ static irqreturn_t nv_rs_platform_irq_thread(int irq, void *cookie)
     spin_unlock_irqrestore(&g->irq_lock, flags);
     if (!masked)
         return IRQ_HANDLED;
-#ifndef NV_RS_PLATFORM_HOST_FIXTURE
-    /* With the runtime up, its engine services the units before the sources are re-armed. */
-    if (READ_ONCE(g->rt_active))
-        nv_rs_rmapi_node_service_gpu_interrupts(
-            nv_rs_rmapi_gpu_id_for_bdf(NV_RS_PLAT_DOMAIN, NV_RS_PLAT_BUS, NV_RS_PLAT_SLOT));
-#endif
+    nv_rs_platform_service_runtime(g);
 
     still_pending = readl((const volatile char __iomem *)g->bar0 + intr_off) & masked;
     rearm = masked & ~still_pending;
@@ -2885,11 +2916,14 @@ static void nv_rs_platform_runtime_stop(struct nv_rs_platform_gpu *g)
         nv_rs_gv11b_events_release(g->rt_lease);
     }
     if (g->rt_active) {
-        int err = nv_rs_gv11b_runtime_deactivate(g->rt_lease);
+        int err;
+
+        WRITE_ONCE(g->rt_active, false);
+        cancel_delayed_work_sync(&g->rt_fault_poll);
+        err = nv_rs_gv11b_runtime_deactivate(g->rt_lease);
 
         if (err < 0)
             dev_warn(&g->pdev->dev, "nvidia_rs: GV11B runtime deactivate failed (%d)\n", err);
-        g->rt_active = false;
     }
     if (g->rt_lease) {
         nv_rs_pci_platform_revoke(g->rt_lease);
@@ -2944,7 +2978,7 @@ static void nv_rs_platform_runtime_start(struct nv_rs_platform_gpu *g)
         dev_warn(dev, "nvidia_rs: GV11B runtime activation failed (%d)\n", err);
         return;
     }
-    g->rt_active = true;
+    nv_rs_platform_start_fault_poll(g);
     /* nvgpu `enable_fifo_interrupts`: CIC stall unit FIFO (`mc_intr_pfifo_pending`). The
      * runtime engine services it; the other units stay as the bring-up levels left them. */
     writel(NV_RS_PMC_INTR_PFIFO, (volatile char __iomem *)g->bar0 + NV_RS_PMC_INTR_EN_SET_0);

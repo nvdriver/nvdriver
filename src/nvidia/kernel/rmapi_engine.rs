@@ -13186,10 +13186,10 @@ impl LiveEngine {
         stop_fault_poll: bool,
         enable_aer_flush: Option<&mut dyn FnMut() -> Result<(), i32>>,
     ) -> (bool, bool) {
-        #[cfg(not(nv_rs_edu_guest))]
         if self.gv11b_scratch_pending {
             return (false, false);
         }
+        #[cfg(not(nv_rs_edu_guest))]
         if self.defer_frozen_retirement() {
             return (false, false);
         }
@@ -28221,6 +28221,39 @@ mod tests {
             m.reg_writes.clear();
         });
         NOTES.take();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv11b_poll_queues_each_fault_without_fifo_activity() {
+        for hub in [false, true] {
+            let mock = MockPraminGuard::install();
+            graphics_error_and_hub_fault(&mock, &[]);
+            mock.with(|m| {
+                m.plain_regs.insert(0x2100, 0);
+                m.read_seq.remove(&(if hub { 0x40_0100 } else { 0x10_0e60 }));
+            });
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 0x100;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            let mut memory = [0u64; 1];
+            eng.zero_fb = Some(ZeroFbCarveout {
+                kva: memory.as_mut_ptr().cast(),
+                iova: 0x1000,
+                bytes: 8,
+            });
+            SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+            eng.service_interrupts();
+            eng.service_interrupts();
+            let requests = SCHEDULED_RC.with(|v| {
+                v.borrow().iter().map(|f| (f.0 >> 12, f.1)).collect::<Vec<_>>()
+            });
+            assert_eq!(requests, [if hub { (0x300, 31) } else { (0x200, 13) }]);
+            assert_eq!(mock_writes_to(if hub { 0x10_0e60 } else { 0x40_0100 }).len(), 1);
+            eng.clear_and_free();
+        }
     }
 
     /// The HUB fault of #2209 comes after PGRAPH in an attempt. While the context of a graphics error
