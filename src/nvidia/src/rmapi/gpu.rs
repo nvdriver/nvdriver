@@ -6615,6 +6615,29 @@ fn fb_info_v2_with_arch_heap_opt(
     first_err.unwrap_or(status::OK)
 }
 
+#[cfg(test)]
+mod r470_fb_info_tests {
+    use super::*;
+
+    #[test]
+    fn fb_info_v2_rejects_count_exceeding_buffer() {
+        // R470 412-byte FB_GET_INFO_V2 holds at most 51 entries; count=52 must return INVALID_ARGUMENT.
+        let mut params = [0u8; 412];
+        crate::le::idx::put_u32(&mut params, 0, 52);
+        let bars = PciBars {
+            bar0: 0,
+            bar0_size: 0,
+            bar1: 0,
+            bar1_size: 0,
+            bar2: 0,
+            bar2_size: 0,
+        };
+        let st =
+            fb_info_v2_with_arch_heap_opt(&bars, 0, None, 0, None, None, None, None, &mut params);
+        assert_eq!(st, status::INVALID_ARGUMENT);
+    }
+}
+
 /// Deprecated v1 `NV2080_CTRL_CMD_FB_GET_INFO` (`0x2080_1301`, 16-byte params with
 /// nested `NV2080_CTRL_FB_INFO` `{ index, data }` array).
 pub fn fb_info_v1_with_usable(
@@ -24400,23 +24423,5 @@ mod lowest_indexed_slot_tests {
             );
             assert_eq!(word(&params, 24), 1 << 27, "parent {parent:#x}");
         }
-    }
-
-    #[test]
-    fn fb_info_v2_rejects_count_exceeding_buffer() {
-        // R470 412-byte FB_GET_INFO_V2 holds at most 51 entries; count=52 must return INVALID_ARGUMENT.
-        let mut params = [0u8; 412];
-        crate::le::idx::put_u32(&mut params, 0, 52);
-        let bars = PciBars {
-            bar0: 0,
-            bar0_size: 0,
-            bar1: 0,
-            bar1_size: 0,
-            bar2: 0,
-            bar2_size: 0,
-        };
-        let st =
-            fb_info_v2_with_arch_heap_opt(&bars, 0, None, 0, None, None, None, None, &mut params);
-        assert_eq!(st, status::INVALID_ARGUMENT);
     }
 }
