@@ -15728,6 +15728,8 @@ impl LiveEngine {
             // instance address before returning the block to the free pool so a late
             // worker can never attribute an old fault to a recycled channel.
             #[cfg(not(nv_rs_edu_guest))]
+            // SAFETY: The cancellation routine takes the GPU ID and instance address by value
+            // and holds the RC queue lock while cancelling faults for this block before reuse.
             unsafe {
                 nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu, instance.address);
             }
