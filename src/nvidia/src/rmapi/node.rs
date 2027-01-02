@@ -632,8 +632,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     let (dst, parent) = (word(top, 0), word(top, 4));
                     let (src, object) = (word(top, 12), word(top, 16));
                     let same_device = self.dup_same_device(dst, parent, src, object);
-                    self.server
-                        .may_dup_from_device(caller, dst, src, object, same_device)
+                    self.server.may_dup_from_device_with_parent(
+                        caller,
+                        dst,
+                        src,
+                        object,
+                        same_device,
+                        |c, h| self.classes.find(c, h).map(|e| e.parent),
+                    )
                 }
             }
             _ => true,
@@ -688,7 +694,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> NvStatus {
-        if let Err(st) = self.server.may_share(caller, client, handle) {
+        if let Err(st) = self
+            .server
+            .may_share_with_parent(caller, client, handle, |c, h| {
+                self.classes.find(c, h).map(|e| e.parent)
+            })
+        {
             return st;
         }
         self.uvm_bridge_on_gpu(client, handle, gpu_id)
@@ -2031,7 +2042,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let type_action = word(top, 16);
         let share_type = (type_action & 0xffff) as u16;
         let action = ((type_action >> 16) & 0xff) as u16;
-        self.server.share_resource(
+        self.server.share_resource_with(
             caller,
             client,
             handle,
@@ -2039,6 +2050,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             share_type,
             action,
             access_mask,
+            |c, h| self.classes.find(c, h).map(|e| e.parent),
         )
     }
 
@@ -6731,6 +6743,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.gpu_nice.remove_object(client, object);
                 return;
             }
+        } else {
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
+                os,
+                engine,
+                nested: &mut [],
+            };
+            self.server.free_direct_children(client, object, &mut bound);
         }
         self.gpu_nice.remove_object(client, object);
         let _ = self.classes.remove_entry(client, object);

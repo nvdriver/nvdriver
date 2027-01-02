@@ -10132,6 +10132,25 @@ impl<'a> From<&'a VideoRegion> for (&'a VideoRegion, bool) {
     }
 }
 
+pub fn release_subdevice_state(gpu: &mut GpuFacts, entry: &Entry) {
+    if gpu.props.compute_reservation == entry.client {
+        gpu.props.compute_reservation = 0;
+    }
+    // subdeviceDestruct: reclaim any resource locks (`0x20808163`) held by this
+    // subdevice so crashed/killed encoders cannot permanently leak NVENC slots.
+    for kind in 0..entry.resource_locks.len() {
+        gpu.props.resource_locks[kind] =
+            gpu.props.resource_locks[kind].saturating_sub(entry.resource_locks[kind]);
+    }
+    // subdeviceDestruct: its watchdog requests are released.
+    let mut requests = entry.watchdog;
+    kernel_rc::change_state(
+        &mut gpu.props.watchdog,
+        &mut requests,
+        kernel_rc::OP_CLIENT_DESTRUCTION,
+    );
+}
+
 impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Allocates video memory and zeroes every extent before anyone can map it: class 0x40
     /// and the modeset scanout fallback (which user space maps through a DRM GEM object).
@@ -13565,6 +13584,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let slot = self.entry_slot(client, handle)?;
         self.entries[slot]
     }
+    /// Updates the recorded parent of an existing `(client, handle)` entry when firmware
+    /// confirms a replacement allocation at the same handle under a different parent.
+    pub fn set_entry_parent(&mut self, client: u32, handle: u32, parent: u32) {
+        if let Some(slot) = self.entry_slot(client, handle) {
+            if let Some(entry) = self.entries[slot].as_mut() {
+                entry.parent = parent;
+            }
+        }
+    }
     fn device_slot(&self, client: u32, handle: u32) -> Option<usize> {
         if handle == 0 {
             return None;
@@ -13911,6 +13939,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
         None
+    }
+    /// Removes `(client, handle)` from `cap_sessions` and releases its nonzero descriptor token.
+    pub fn release_cap_session(&mut self, client: u32, handle: u32, os: &mut dyn OsMemory) {
+        if let Some(token) = self.remove_cap_session(client, handle) {
+            if token != 0 {
+                os.release_cap(token);
+            }
+        }
     }
     /// Looks up the registered `(gpu_id, polled_data_mask)` for a `CLASS_USER_SHARED_DATA` handle.
     pub fn find_user_shared_data_poll(&self, client: u32, handle: u32) -> Option<(u32, u64)> {
@@ -14800,7 +14836,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Releases a removed semaphore surface handle: drops its alias and export pins, removes
     /// handle-scoped waiters, cancels its kernel event, and decrements the shared surface refcount.
     #[inline(never)]
-    fn release_semsurf_object(
+    pub fn release_semsurf_object(
         &mut self,
         entry: &Entry,
         owner: u32,
@@ -18488,12 +18524,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         });
         let st = self.child(object, Kind::SmcSession);
         if st != status::OK {
-            let _ = self
-                .classes
-                .remove_cap_session(object.client, object.handle);
-            if token != 0 {
-                self.os.release_cap(token);
-            }
+            self.classes
+                .release_cap_session(object.client, object.handle, self.os);
             return st;
         }
         status::OK
@@ -19430,14 +19462,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             Some(Kind::ChannelGroup) => self.end_group(object),
             Some(Kind::Subdevice) => self.nice.clear_subdevice(object.client, object.handle),
             Some(Kind::SmcSession) => {
-                if let Some(token) = self
-                    .classes
-                    .remove_cap_session(object.client, object.handle)
-                {
-                    if token != 0 {
-                        self.os.release_cap(token);
-                    }
-                }
+                self.classes
+                    .release_cap_session(object.client, object.handle, self.os);
             }
             Some(Kind::P2p) => {
                 if let Some(link) = self
@@ -19722,22 +19748,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // subdevices on that GPU.
         if entry.kind == Kind::Subdevice {
             if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
-                if gpu.props.compute_reservation == object.client {
-                    gpu.props.compute_reservation = 0;
-                }
-                // subdeviceDestruct: reclaim any resource locks (`0x20808163`) held by this
-                // subdevice so crashed/killed encoders cannot permanently leak NVENC slots.
-                for kind in 0..entry.resource_locks.len() {
-                    gpu.props.resource_locks[kind] =
-                        gpu.props.resource_locks[kind].saturating_sub(entry.resource_locks[kind]);
-                }
-                // subdeviceDestruct: its watchdog requests are released.
-                let mut requests = entry.watchdog;
-                kernel_rc::change_state(
-                    &mut gpu.props.watchdog,
-                    &mut requests,
-                    kernel_rc::OP_CLIENT_DESTRUCTION,
-                );
+                release_subdevice_state(gpu, &entry);
             }
         }
     }
@@ -19801,6 +19812,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .any(|entry| entry.client == client && entry.state.depends_on(handle))
     }
 
+    fn class_parent(&self, client: u32, handle: u32) -> Option<u32> {
+        self.classes.find(client, handle).map(|e| e.parent)
+    }
     fn depends_on(&self, candidate: &ObjectRef, object: &ObjectRef) -> bool {
         let client = object.client;
         if candidate.client != client || candidate.handle == object.handle {
