@@ -966,13 +966,15 @@ pub fn gpc_mmu_ltcs_confirmed<R: RegisterIo>(regs: &mut R, ltcs: u32, ltcs2: u32
     match gpc_mmu_mirrors_enabled(regs) {
         None => false,
         Some(false) => true,
-        Some(true) => GPC_MMU_LTCS_MIRRORS
-            .into_iter()
-            .zip([ltcs, ltcs2])
-            .all(|((_, target), expected)| {
-                let value = rd(regs, target);
-                readable_u32(value) && value == expected
-            }),
+        Some(true) => {
+            GPC_MMU_LTCS_MIRRORS
+                .into_iter()
+                .zip([ltcs, ltcs2])
+                .all(|((_, target), expected)| {
+                    let value = rd(regs, target);
+                    readable_u32(value) && value == expected
+                })
+        }
     }
 }
 

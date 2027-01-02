@@ -20519,9 +20519,9 @@ impl LiveEnginePool {
     /// `0xfff00000` layout puts NVLink peers in slots 0..3 and PCIe peers in slots 4..7;
     /// each GV100 endpoint searches 0..4 for NVLink (a GV100 has at most four NVLink peers:
     /// the three in its clique plus the one cross-clique link). For PCIe it searches 4..8
-    /// first and takes a free slot of 0..4 only for a fifth PCIe peer (stock divergence
-    /// SD-2074). With at most eight GPUs such a GPU has at most two NVLink peers, so enough
-    /// slots of 0..4 stay free for them. A PCIe pair never keeps a boot link mask that
+    /// only (stock divergence SD-2074). Supported topologies allow at most four distinct
+    /// PCIe peers per GV100 endpoint. A fifth returns None even when NVLink slots are free.
+    /// A PCIe pair never keeps a boot link mask that
     /// routes it over NVLink. Legacy Pascal/Maxwell endpoints have no GV100 HSHUB masks and never
     /// use NVLink, so each legacy endpoint searches the full 0..8 slot range even in a
     /// mixed GV100/legacy PCIe pair; the two endpoints can therefore receive different
@@ -20704,13 +20704,13 @@ impl LiveEnginePool {
             None => {
                 self.retry_pending_p2p_mailbox_clears(idx_a);
                 self.retry_pending_p2p_mailbox_clears(idx_b);
-                // First slot and number of slots to search, wrapping after slot 7
+                // First slot and number of slots to search
                 // (stock divergence SD-2074).
                 let free_slot = |idx: usize, is_gv100: bool| {
                     let (first, count) = if use_nvlink {
                         (0usize, 4usize)
                     } else if is_gv100 {
-                        (4, 8)
+                        (4, 4)
                     } else {
                         (0, 8)
                     };
@@ -49796,7 +49796,7 @@ mod tests {
     }
 
     #[test]
-    fn gv100_p2p_fifth_pcie_peer_takes_a_free_low_slot() {
+    fn gv100_p2p_fifth_pcie_peer_is_refused_with_free_low_slots() {
         let mock = MockPraminGuard::install();
         install_hshub_stock_regs(&mock);
         set_mock_runtime_hshub_update(Some(-19));
@@ -49815,15 +49815,10 @@ mod tests {
         }
         assert_eq!(
             pool.setup_p2p_mailbox(125, 0x1000, 0x2000, 126, 0x3000, 0x4000),
-            Some((0, 0, 1))
+            None
         );
-        assert_eq!(pool.peer_id_for(125, 126), Some(0));
-        // The boot state routes slot 0 over NVLink; the pair must not keep that route.
-        mock.with(|m| {
-            assert_eq!(m.plain_regs[&0x001f_bc00] & (1 << 16), 1 << 16);
-            assert_eq!(m.plain_regs[&0x001f_bc04] & 0xff, 0);
-            assert_eq!(m.plain_regs[&0x0010_0800] & (1 << 16), 0);
-        });
+        assert_eq!(pool.peer_id_for(125, 126), None);
+        mock.with(|m| assert!(m.reg_writes.is_empty()));
         set_mock_runtime_hshub_update(None);
     }
 

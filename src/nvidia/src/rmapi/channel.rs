@@ -1104,6 +1104,8 @@ pub trait Engine {
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` -> `_nv018646rm` /
     /// `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
+    /// Each GV100 endpoint supports at most four distinct simultaneous PCIe peers.
+    /// A fifth returns `None` even when NVLink slots are free.
     /// Returns `Some((peer_id_a, peer_id_b, generation))` when hardware mailbox setup
     /// succeeded; `generation` identifies this pair instance for teardown ownership.
     fn p2p_mailbox_setup(
