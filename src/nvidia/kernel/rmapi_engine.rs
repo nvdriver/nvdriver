@@ -1221,6 +1221,13 @@ impl LiveIrqContext {
                 }
             }
         }
+        if outcome.fecs_host_status != 0 {
+            // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_FECS_HOST_INTR, outcome.fecs_host_status);
+                nv_rs_bringup_note(pci, NOTE_FECS_HOST_INTR, outcome.fecs_mailbox6);
+            }
+        }
         note_pgraph_unread(pci, outcome.pgraph_unread);
         if succeeded {
             let need_remask = {
@@ -2044,6 +2051,10 @@ const NOTE_MMU_FAULT_UNQUEUED: u32 = 0x4952_0007;
 /// A register could not be read during a graphics exception, so an error in it was not reported. The
 /// value is the first such register.
 const NOTE_PGRAPH_UNREAD: u32 = 0x4952_0008;
+/// FECS raised a host interrupt (`PGRAPH_INTR_FECS_ERROR`) and the service cleared it. Two notes: the
+/// `FECS_HOST_INT_STATUS` bits (`0x409c18`) and the ucode's error code in `FECS_CTXSW_MAILBOX(6)`
+/// (`0x409818`).
+const NOTE_FECS_HOST_INTR: u32 = 0x4952_0009;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 /// Internal VRAM window: size in KiB (`..._0001`) and bytes consumed so far in KiB (`..._0002`).
