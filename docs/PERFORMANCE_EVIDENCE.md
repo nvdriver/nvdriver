@@ -28,7 +28,24 @@ The tool reports each pair and median/min/max ratios (higher always better), adv
 
 Compare each size, client count and cold or warm path in its own manifest. With schema 1 or 2 the result reports `comparison` as `null`: the unlock state is then unverified. The hardware qualification matrix refuses an `unlocked` comparison.
 
+For legacy captures without raw latency samples, `latency_ms` is the only
+supported latency metric. Other metrics, such as `throughput`, may be requested
+alongside it. If `required_metrics` includes `latency_p95_ms` or
+`latency_p99_ms`, the comparator rejects the capture even when it supplies
+precomputed percentiles.
+For completed pairs, `latency_spread` has a `stock` and/or `candidate` key
+with a sample count only for a capture that supplies `latency_samples_ms`.
+If neither capture supplies raw samples, `latency_spread` is absent. Counts
+may differ, but each count applies to one capture and must meet the 100-sample
+minimum and contain only valid samples. An incomplete pair is retained with
+`completed: false` and contributes neither percentiles nor a sample count.
+
 `failure_counts` reports incomplete captures, captures with unverified output and captures with errors (or no error count) for each driver. A capture can count in several of these.
+`pair_count` counts all submitted pairs. For each reported metric, the
+length of `pair_ratios` counts pairs with two completed captures and
+usable metrics. A completed capture with failed correctness, quality or
+error checks can still contribute a ratio while blocking qualification.
+Use `passes_declared_checks` to determine whether the summary passes.
 
 ## Structured capture content (schema 2)
 
