@@ -3088,6 +3088,13 @@ pub(crate) fn native_teardown(local: u32) -> bool {
     { let _ = local; false }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn vmm_read_pair(local: u32, remote: u32) -> bool {
+    use nv_rs_core::rmapi::client::SystemView;
+    // SAFETY: The caller holds the RM lock through the registered node lookup.
+    unsafe { RMAPI_NODE_PTR.as_ref().is_some_and(|n| n.gpus.vmm_read_pair(local, remote)) }
+}
+
 pub(crate) fn native_pair(local:u32, remote:u32) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
     // SAFETY: The caller holds the RM lock through the registered node lookup.

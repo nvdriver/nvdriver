@@ -129,15 +129,13 @@ impl Gpu {
 
 impl GpuTable {
     fn peer_allowed(&self, a: u32, b: u32) -> bool {
-        self.peer_admission.is_some_and(|check| check(a, b))
+        self.slot_of_gpu(a).zip(self.slot_of_gpu(b)).is_some_and(|(left, right)| {
+            !self.root_ports[left].blocks_cross_root_p2p(self.root_ports[right])
+        }) && self.peer_admission.is_some_and(|check| check(a, b))
     }
 
     pub fn native_access(&self, a: u32, b: u32) -> bool {
-        self.native_pair(a, b)
-            && self.slot_of_gpu(a).zip(self.slot_of_gpu(b)).is_some_and(|(left, right)| {
-                !self.root_ports[left].blocks_cross_root_p2p(self.root_ports[right])
-            })
-            && self.peer_allowed(a, b)
+        self.native_pair(a, b) && self.peer_allowed(a, b)
     }
 
     /// Only for firmware teardown. A removed peer cannot authorize new mappings.
@@ -2266,7 +2264,15 @@ mod tu116_admission {
             assert!(table.pcie_peer_denied(a, b));
             assert!(matches!(table.pcie_p2p_status(a, b), PcieP2pStatus::RootPortErratum));
         }
+        table.lab_vmm = true;
+        for (a, b) in [(0x2800, 0x2900), (0x2900, 0x2800)] {
+            assert!(!table.vmm_read_pair(a, b));
+        }
         table.set_pcie_root_port(0x2900, port);
+        for (a, b) in [(0x2800, 0x2900), (0x2900, 0x2800)] {
+            assert!(table.vmm_read_pair(a, b));
+        }
+        table.lab_vmm = false;
         assert!(table.native_access(0x2800, 0x2900));
         table.set_pcie_root_port(0x2800, PciePort::ABSENT);
         table.set_pcie_root_port(0x2900, PciePort::ABSENT);

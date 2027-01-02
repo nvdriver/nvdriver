@@ -4886,7 +4886,7 @@ fn lab_pair(local:u32, owner:u32) -> bool {
     #[cfg(nv_rs_edu_guest)]
     { let _ = (local,owner); false }
     #[cfg(not(nv_rs_edu_guest))]
-    { matches!((local,owner), (0x2100 | 0x2500 | 0x2600 | 0x2700 | 0x2800, 0x2900) | (0x2900, 0x2100 | 0x2500 | 0x2600 | 0x2700 | 0x2800))
+    { rmapi_node::vmm_read_pair(local, owner)
         // SAFETY: This C helper takes only scalar arguments.
         && !rmapi_node::pcie_peers_forced_off() && unsafe { nv_rs_lab_read_enabled() }
         && crate::gsp_route::peer_evidence_ready(local)
