@@ -768,10 +768,14 @@ class DesktopDevnodePolicy(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertNotEqual(self.run_bash(nonroot, env=base_env).returncode, 0)
-            # Rules from before the UVM node, and then the per-GPU nodes, moved to the nvidia-rs-compat subsystem.
-            current = 'nvidiactl|nvidia[0-9]*|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm"'
+            # Rules from before the UVM node, per-GPU nodes, and UVM tools node moved to nvidia-rs-compat.
+            current = 'nvidiactl|nvidia[0-9]*|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm|nvidia-rs-uvm-tools"'
             self.assertEqual(rules_body.count(current), 1)
-            for before in ('nvidiactl|nvidia[0-9]*"', 'nvidiactl|nvidia[0-9]*|nvidia-rs-uvm"'):
+            for before in (
+                'nvidiactl|nvidia[0-9]*"',
+                'nvidiactl|nvidia[0-9]*|nvidia-rs-uvm"',
+                'nvidiactl|nvidia[0-9]*|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm"',
+            ):
                 rules.write_text(rules_body.replace(current, before), encoding="utf-8")
                 p = self.run_bash(nonroot, env=base_env)
                 self.assertNotEqual(p.returncode, 0)
@@ -935,10 +939,12 @@ class DesktopDevnodePolicy(unittest.TestCase):
         self.assertNotIn("chmod 0666", reload_src)
         self.assertNotIn("mknod -m 0666", reload_src)
         self.assertIn('KERNEL=="nvidia-rs-uvm", SYMLINK+="nvidia-uvm"', install_src)
+        self.assertIn('KERNEL=="nvidia-rs-uvm-tools", SYMLINK+="nvidia-uvm-tools"', install_src)
         self.assertIn('KERNEL=="nvidia-rs-modeset", SYMLINK+="nvidia-modeset"', install_src)
         self.assertIn("udevadm control --reload-rules\nif [ -d /sys/module/nvidia_rs ]; then", install_src)
         self.assertIn("--subsystem-match=nvidia-rs-compat", install_src)
         self.assertIn("--sysname-match='nvidia-rs-uvm'", install_src)
+        self.assertIn("--sysname-match='nvidia-rs-uvm-tools'", install_src)
         self.assertIn("rm -f /usr/local/sbin/nvidia-rs-devnode-policy", uninstall_src)
         self.assertIn('nv_rs_filter_saved_devfile_args "${RS_KO}"', reload_src)
         self.assertIn("nv_rs_check_udev_devnode_integration", reload_src)
