@@ -1610,6 +1610,29 @@ def _without_source_lines(value):
     return _SOURCE_LINE.sub(r"\1L*", value) if isinstance(value, str) else value
 
 
+def _json_equal(left, right) -> bool:
+    """Compare JSON values without treating booleans as numbers.
+
+    Uses an explicit work stack so deeply nested values do not exhaust the recursion limit.
+    """
+    pending = [(left, right)]
+    while pending:
+        a, b = pending.pop()
+        if isinstance(a, bool) != isinstance(b, bool):
+            return False
+        if isinstance(a, dict) and isinstance(b, dict):
+            if a.keys() != b.keys():
+                return False
+            pending.extend((a[key], b[key]) for key in a)
+        elif isinstance(a, list) and isinstance(b, list):
+            if len(a) != len(b):
+                return False
+            pending.extend(zip(a, b))
+        elif a != b:
+            return False
+    return True
+
+
 def semantic_diff(old: dict, new: dict) -> dict:
     """Compare two ledger reports and separate source-location drift from semantic changes.
 
@@ -1637,15 +1660,16 @@ def semantic_diff(old: dict, new: dict) -> dict:
         before, after = old_rows.get(key, []), new_rows.get(key, [])
         unique = len(before) == 1 and len(after) == 1
         for a, b in zip(before, after):
-            if a == b:
+            if _json_equal(a, b):
                 continue
             fields = sorted(
                 field for field in set(a) | set(b)
-                if field not in _LOCATION_FIELDS and a.get(field) != b.get(field)
+                if field not in _LOCATION_FIELDS
+                and (field not in a or field not in b or not _json_equal(a[field], b[field]))
             )
             masked = [
                 field for field in _LOCATION_FIELDS
-                if _without_source_lines(a.get(field)) != _without_source_lines(b.get(field))
+                if not _json_equal(_without_source_lines(a.get(field)), _without_source_lines(b.get(field)))
             ]
             pair = {"domain": key[0], "old_id": a.get("id"), "new_id": b.get("id")}
             if fields or masked:
@@ -1667,7 +1691,7 @@ def semantic_diff(old: dict, new: dict) -> dict:
     summary_changed = {
         field: {"old": old.get(field), "new": new.get(field)}
         for field in ("reference_driver", "subsystem_owners", "summary", "totals")
-        if old.get(field) != new.get(field)
+        if not _json_equal(old.get(field), new.get(field))
     }
     semantic = bool(added or removed or changed or summary_changed)
     if semantic:
