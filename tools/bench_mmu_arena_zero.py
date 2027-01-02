@@ -15,6 +15,10 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
 from _process_group import run_process_group, termination_as_exit  # noqa: E402
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+ sys.path.insert(0, _TOOLS_DIR)
+from _bench_subprocess import require_positive_count  # noqa: E402
 
 ROOT=Path(__file__).resolve().parents[1]
 HARNESS=ROOT/'tools/bench_mmu_arena_zero.rs'
@@ -91,7 +95,9 @@ def baseline_worktree(base):
     print(message,file=sys.stderr)
 def main():
  with termination_as_exit():
-  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();cpu=min(os.sched_getaffinity(0));cases=[]
+  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args()
+  require_positive_count(p,'--pairs',a.pairs)
+  base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();cpu=min(os.sched_getaffinity(0));cases=[]
   with baseline_worktree(base) as (d,old):
     bins={}
     for name,src in [('baseline',old),('candidate',ROOT)]:

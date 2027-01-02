@@ -3,6 +3,25 @@
 """Paired microbenchmark of the RMAPI global control-method fallback.
 
 Run: python3 tools/bench_control_lookup.py BASE_REF
+
+Run from the candidate checkout with Git and a rustc that supports edition
+2024. BASE_REF must contain a recognized linear fallback and a control table
+byte-for-byte identical to the candidate working tree. For the original R580
+table, the parent of the indexed lookup change is a usable example:
+
+    python3 tools/bench_control_lookup.py 'd827dfe4a1^'
+
+The harness times the linear scan and the working-tree lookup against the
+same table. candidate_latency_change_pct is
+100 * (candidate_median_ns / baseline_median_ns - 1); negative means lower
+latency. It is the ratio of the two medians, not a median of pairwise ratios.
+
+On Linux with affinity support, the default is the lowest allowed CPU;
+use --cpu CPU to select another allowed CPU or --no-affinity to disable
+pinning. Save the JSON report and keep the exact candidate sources, including
+local edits: the report hashes the table and lookup but only records a Git
+revision for the baseline.
+
 No GPU access or special host configuration is needed. Linux CPU affinity is
 optional. Results measure only the fallback lookup, not complete RM dispatch.
 """
@@ -11,6 +30,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -115,17 +135,24 @@ fn main() {
 }
 '''
 
-def cpu_model():
-    """Best-effort CPU identity without hostnames or hardware serial numbers."""
+def cpu_model(cpu=None):
+    """Best-effort model of the CPU selected for pinning."""
+    if cpu is None:
+        return "unavailable"
     try:
-        for line in Path("/proc/cpuinfo").read_text().splitlines():
+        info = Path("/proc/cpuinfo").read_text()
+        info = next((
+            block for block in re.split(r"\n[ \t]*\n", info)
+            if re.search(rf"^processor[ \t]*:[ \t]*{cpu}[ \t]*$", block, re.M)
+        ), "")
+        for line in info.splitlines():
             key, sep, value = line.partition(":")
-            if sep and key.strip().lower() in {"model name", "hardware", "cpu model"}:
+            if sep and key.strip().lower() in {"model name", "cpu model"}:
                 if value.strip():
                     return value.strip()
     except OSError:
         pass
-    return platform.processor() or "unavailable"
+    return "unavailable"
 
 
 def linear_baseline(source):
@@ -158,9 +185,13 @@ def main():
             args.cpu = min(allowed) if allowed else None
         elif allowed is None or args.cpu not in allowed:
             parser.error("--cpu must be within the current process affinity mask")
-    base = subprocess.check_output(
-        ["git", "rev-parse", args.base_ref], cwd=ROOT, text=True, timeout=GIT_TIMEOUT
-    ).strip()
+    try:
+        base = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{args.base_ref}^{{commit}}"],
+            cwd=ROOT, text=True, stderr=subprocess.PIPE, timeout=GIT_TIMEOUT,
+        ).strip()
+    except subprocess.CalledProcessError:
+        parser.error("baseline must resolve to a commit")
     base_server = subprocess.check_output(
         ["git", "show", f"{base}:{SERVER}"], cwd=ROOT, timeout=GIT_TIMEOUT
     )
@@ -192,12 +223,24 @@ def main():
         )
     groups = {}
     for name, rep, old, new, digest in csv.reader(io.StringIO(raw)):
+        baseline_ns, candidate_ns = float(old), float(new)
+        if not all(math.isfinite(value) and value > 0 for value in (baseline_ns, candidate_ns)):
+            raise ValueError(f"invalid timing: {name} pair {rep}: measured latencies must be finite and positive")
         groups.setdefault(name, []).append({
-            "pair": int(rep), "baseline_ns": float(old),
-            "candidate_ns": float(new), "checksum": int(digest),
+            "pair": int(rep), "baseline_ns": baseline_ns,
+            "candidate_ns": candidate_ns, "checksum": int(digest),
         })
+    # Match the harness's cases and repetition IDs before aggregating any rows.
+    expected_cases = ("first", "early_7", "early_15", "early_31", "middle", "last", "miss", "mixed")
+    for name in expected_cases:
+        if sorted(p["pair"] for p in groups.get(name, ())) != list(range(9)):
+            raise ValueError(f"{name}: expected pairs 0 through 8 exactly once")
+    if extra_cases := groups.keys() - set(expected_cases):
+        raise ValueError(f"unexpected benchmark cases: {', '.join(sorted(extra_cases))}")
     results = {}
     for name, pairs in groups.items():
+        if len({p["checksum"] for p in pairs}) != 1:
+            raise ValueError(f"{name}: checksum changed across benchmark pairs")
         old = statistics.median(p["baseline_ns"] for p in pairs)
         new = statistics.median(p["candidate_ns"] for p in pairs)
         results[name] = {
@@ -208,13 +251,15 @@ def main():
     print(json.dumps({
         "baseline": base, "table_sha256": hashlib.sha256(table).hexdigest(),
         "candidate_sha256": hashlib.sha256(lookup).hexdigest(),
-        "architecture": platform.machine(), "cpu_model": cpu_model(), "cpu_affinity": args.cpu,
+        "architecture": platform.machine(),
+        "cpu_model": cpu_model() if args.cpu is None else cpu_model(args.cpu),
+        "cpu_affinity": args.cpu,
         "kernel_release": platform.release(),
         "rustc": subprocess.check_output(
             ["rustc", "--version"], cwd=ROOT, text=True, timeout=TOOL_TIMEOUT
         ).strip(),
         "operations_per_sample": 250000, "results": results,
-    }, indent=2))
+    }, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

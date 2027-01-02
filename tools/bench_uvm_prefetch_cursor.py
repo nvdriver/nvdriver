@@ -15,7 +15,7 @@ import tempfile
 _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
  sys.path.insert(0, _TOOLS_DIR)
-from _bench_subprocess import BENCH_TIMEOUT, COMPILE_TIMEOUT, GIT_TIMEOUT, TOOL_TIMEOUT, run_in_process_group  # noqa: E402
+from _bench_subprocess import BENCH_TIMEOUT, COMPILE_TIMEOUT, GIT_TIMEOUT, TOOL_TIMEOUT, require_positive_count, run_in_process_group  # noqa: E402
 
 ROOT=Path(__file__).resolve().parents[1]
 BASE_SRC='src/nvidia/kernel/uvm_node.rs'
@@ -62,6 +62,7 @@ def validate_sources(matches,candidate_source):
 
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args()
+ require_positive_count(p,'--pairs',a.pairs)
  base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=subprocess.check_output(['git','show',f'{base}:{BASE_SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT);new=(ROOT/CURSOR).read_bytes()
  section=old.decode().split('fn managed_prefetch_gpu(',1)[1].split('fn managed_unmap_gpu(',1)[0]
  matches=re.findall(r'table\.iter\(\)\.find\(\|r\| \{.*?\}\)',section,re.S)

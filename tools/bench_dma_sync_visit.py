@@ -21,6 +21,7 @@ from _bench_subprocess import (  # noqa: E402
     COMPILE_TIMEOUT,
     GIT_TIMEOUT,
     TOOL_TIMEOUT,
+    parse_timing_samples,
     run_in_process_group,
 )
 
@@ -87,7 +88,8 @@ def main():
                 for i in range(args.pairs):
                     row={}
                     for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):
-                        row[name]=list(map(float,subprocess.check_output([str(bins[name]),str(n),mode],text=True,timeout=BENCH_TIMEOUT).split()))
+                        output=subprocess.check_output([str(bins[name]),str(n),mode],text=True,timeout=BENCH_TIMEOUT)
+                        row[name]=parse_timing_samples(output,f'{name} {mode} records={n} pair {i+1}')
                     pairs.append(row)
                 summary={}
                 for name in bins:

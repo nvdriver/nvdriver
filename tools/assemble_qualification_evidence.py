@@ -53,13 +53,24 @@ def combine(directory, commit, fragments):
     schema = None
     for name in fragments:
         fragment = checked_report(root, reference(root, name))
-        require(type(fragment.get("schema")) is int and fragment["schema"] in (1, 2) and
-                fragment.get("candidate_commit") == commit, "fragment schema or candidate commit mismatch")
-        require(schema is None or schema == fragment["schema"], "mixed fragment schemas")
+        require(type(fragment.get("schema")) is int and fragment["schema"] in (1, 2),
+                f"{name!r}: expected fragment schema 1 or 2")
+        require(fragment.get("candidate_commit") == commit,
+                f"{name!r}: fragment candidate commit mismatch; expected {commit}")
+        require(schema is None or schema == fragment["schema"],
+                f"mixed fragment schemas: {name!r} has schema {fragment['schema']}, expected {schema}")
         schema = fragment["schema"]
         entries = fragment.get("architectures")
-        require(isinstance(entries, list) and len(entries) == 1, "each fragment must contain exactly one row")
-        rows.append(entries[0])
+        require(isinstance(entries, list) and len(entries) == 1,
+                f"{name!r}: each fragment must contain exactly one row")
+        row = entries[0]
+        if not isinstance(row, dict):
+            # Keep the matrix validator's diagnosis, with the fragment still in scope.
+            try:
+                qualify(fragment, root)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name!r}: {exc}") from exc
+        rows.append(row)
     matrix = {"schema": schema, "candidate_commit": commit, "architectures": rows}
     return matrix, qualify(matrix, root)
 

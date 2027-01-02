@@ -1,5 +1,6 @@
 """Synthetic report fragments; no hardware operation or qualification claim."""
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -79,7 +80,9 @@ class AssemblyTests(unittest.TestCase):
         names = [self.save("a.json", a), self.save("b.json", b)]
         for fragments in (names, names[::-1]):
             with self.subTest(fragments=fragments):
-                with self.assertRaisesRegex(ValueError, "mixed fragment schemas"):
+                with self.assertRaisesRegex(
+                    ValueError, rf"mixed fragment schemas: {re.escape(repr(fragments[-1]))} has schema"
+                ):
                     combine(self.root, COMMIT, fragments)
 
     def test_combine_refuses_fragments_without_exactly_one_row(self):
@@ -88,8 +91,16 @@ class AssemblyTests(unittest.TestCase):
         for rows in ([], a["architectures"] + b["architectures"]):
             with self.subTest(count=len(rows)):
                 a["architectures"] = rows
-                with self.assertRaisesRegex(ValueError, "exactly one row"):
-                    combine(self.root, COMMIT, [self.save("bad.json", a)])
+                names = [self.save("valid.json", b), self.save("bad.json", a)]
+                with self.assertRaisesRegex(ValueError, r"'bad\.json': each fragment must contain exactly one row"):
+                    combine(self.root, COMMIT, names)
+
+    def test_combine_names_fragment_with_non_object_row(self):
+        valid, _ = self.row(0x17)
+        bad = dict(valid, architectures=[None])
+        names = [self.save("valid.json", valid), self.save("bad.json", bad)]
+        with self.assertRaisesRegex(ValueError, r"^'bad\.json': argument of type 'NoneType'"):
+            combine(self.root, COMMIT, names)
 
     def test_operator_attestation_mismatch(self):
         _, v = self.row(0x17, host_id="other")
@@ -100,8 +111,12 @@ class AssemblyTests(unittest.TestCase):
     def test_mixed_commits_and_paths_refused(self):
         a, _ = self.row(0x17)
         a["candidate_commit"] = "c"*40
-        with self.assertRaisesRegex(ValueError, "candidate commit mismatch"):
-            combine(self.root, COMMIT, [self.save("wrong.json", a)])
+        b, _ = self.row(0x19)
+        names = [self.save("valid.json", b), self.save("wrong.json", a)]
+        for fragments in (names, names[::-1]):
+            with self.subTest(fragments=fragments):
+                with self.assertRaisesRegex(ValueError, r"'wrong\.json': fragment candidate commit mismatch"):
+                    combine(self.root, COMMIT, fragments)
         with self.assertRaisesRegex(ValueError, "relative report path"):
             self.row(0x19, first_open="/etc/passwd")
         # A symlink within the root may not escape it.
