@@ -529,13 +529,18 @@ def build_guest_probe_command(workload_cmd: str) -> str:
     return f"(\n(\n{workload_cmd}\n)\nWL_RC=$?\nPK=$(cut -f1 /proc/sys/kernel/printk 2>/dev/null)\ndmesg -n 1 2>/dev/null\necho\n{smi_probe}\n{hwmon_probe}\n[ -n \"$PK\" ] && dmesg -n \"$PK\" 2>/dev/null\nexit $WL_RC\n)"
 
 
+# Canonical guest command for the GA10x CUDA smoke. Fixed text, independent of whether the script exists locally,
+# so offline comparison can recognise a recorded run of it.
+GA10X_SMOKE_CMD = (
+    "LD_LIBRARY_PATH=/repo/target/stock-580.178.04/userspace:/usr/lib/x86_64-linux-gnu "
+    "python3 /repo/tools/vm/ga10x_cuda_smoke.py"
+)
+
+
 def resolve_default_workload_cmd() -> str:
     cuda_smoke = ROOT / "tools/vm/ga10x_cuda_smoke.py"
     if cuda_smoke.is_file():
-        return (
-            "LD_LIBRARY_PATH=/repo/target/stock-580.178.04/userspace:/usr/lib/x86_64-linux-gnu "
-            "python3 /repo/tools/vm/ga10x_cuda_smoke.py"
-        )
+        return GA10X_SMOKE_CMD
     return '/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
 
 
@@ -838,6 +843,18 @@ def compare_artifacts(
         for index in wl["rejected_suites"]:
             evidence_strict.append({"field": f"workload_evidence.{arm}.suite_jsons[{index}]",
                                     "problem": "invalid suite JSON"})
+
+    default_probe_cmd = build_guest_probe_command(GA10X_SMOKE_CMD)
+    required_checks = (
+        "VEC_ADD_D2D_EVENT", "ATOMIC_SUM", "PINNED_HOST_ASYNC", "UVM_MANAGED",
+        "CUDA_GRAPH", "CUDA_VMM", "MULTIPROC_2X",
+    )
+    for arm, report, wl in (("stock", stock_report, stock_wl), ("rust", rust_report, rust_wl)):
+        if _as_dict(report.get("config")).get("cmd") in (GA10X_SMOKE_CMD, default_probe_cmd):
+            for name in required_checks:
+                if wl["checks"].get(name, {}).get("status") != "PASS":
+                    evidence_strict.append({"field": f"workload_evidence.{arm}.{name}",
+                                            "problem": "required CUDA smoke check did not pass"})
 
     stock_gpu_hw, rust_gpu_hw = _gpu_hwmon(stock_hwmon), _gpu_hwmon(rust_hwmon)
     if stock_gpu_hw and rust_gpu_hw:
