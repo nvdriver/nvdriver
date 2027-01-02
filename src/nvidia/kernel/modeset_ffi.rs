@@ -1570,7 +1570,13 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
                 }
             }
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        if op_raw == RmKernelOp::Free as u32 {
+            crate::gsp_route::begin_modeset_awaken_joins();
+        }
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
+        #[cfg(not(nv_rs_edu_guest))]
+        let fast_joins = crate::gsp_route::take_modeset_awaken_joins();
         #[cfg(not(nv_rs_edu_guest))]
         let flushed_awaken = crate::gsp_route::take_flushed_disp_awaken();
         #[cfg(not(nv_rs_edu_guest))]
@@ -1615,6 +1621,8 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
         if kcb_joins.mask != 0 {
             crate::ga10x::finish_pending_kcb_joins(&kcb_joins);
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gsp_route::wait_fast_disp_awaken_inflight(fast_joins);
         // Invoke any flushed display AWAKEN (`0x78`/`0x7e`) callback strictly outside both
         // `nv_rs_rmapi_lock` and `nv_rs_rm_api_lock`, before `nv_rs_modeset_op` returns to
         // `nvidia-modeset.ko` (zero UAF, zero lock inversion). The join above comes first, so an

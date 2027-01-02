@@ -7838,6 +7838,30 @@ unsafe fn gpu_events<'a>(p: *mut Ga10xGpu) -> Option<&'a Events> {
     }
 }
 
+/// Keeps the ring alive while a free owns entries across the RM unlock.
+pub(crate) struct AwakenRingPin(usize);
+
+impl AwakenRingPin {
+    pub(crate) fn new(gpu: u32) -> Option<Self> {
+        let idx = SLOTS.iter().position(|s| {
+            s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu
+        })?;
+        SLOTS[idx].dispatch_refs.fetch_add(1, Ordering::SeqCst);
+        Some(Self(idx))
+    }
+
+    pub(crate) fn events(&self) -> &Events {
+        // SAFETY: the dispatch reference pins the published GPU and its events.
+        unsafe { gpu_events(SLOTS[self.0].gpu.load(Ordering::Acquire)) }.unwrap()
+    }
+}
+
+impl Drop for AwakenRingPin {
+    fn drop(&mut self) {
+        SLOTS[self.0].dispatch_refs.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn record_pending_kcb_join(slot_idx: usize, seq: u32) {
     let bit = 1u32 << slot_idx;
     PENDING_KCB_JOIN_SEQ[slot_idx].store(seq, Ordering::Release);

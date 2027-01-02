@@ -203,7 +203,7 @@ pub(crate) struct PendingKernelCb {
     pub ev_data_words: u8,
 }
 
-const KERNEL_CB_RING: usize = 512;
+pub(crate) const KERNEL_CB_RING: usize = 512;
 const SEMSURF_CB_RING: usize = 1024;
 
 /// RAII guard for a single reserved slot in a [`KcbQueue`].
@@ -1053,6 +1053,9 @@ impl Events {
 /// all GPU generations, including GV100, and immune to per-GPU teardown drops).
 pub(crate) struct KcbQueue<const N: usize> {
     ring: [core::cell::UnsafeCell<PendingKernelCb>; N],
+    // (batch id, saved callback) for entries detached from dispatch under lock_kcb.
+    detached: [core::cell::UnsafeCell<(u64, u64)>; N],
+    detached_count: AtomicU32,
     head: AtomicU32,
     tail: AtomicU32,
     reserved: AtomicU32,
@@ -1100,6 +1103,8 @@ impl Drop for KcbLockGuard<'_> {
 impl<const N: usize> KcbQueue<N> {
     pub(crate) const fn new() -> Self {
         Self {
+            detached: [const { core::cell::UnsafeCell::new((0, 0)) }; N],
+            detached_count: AtomicU32::new(0),
             ring: [const {
                 core::cell::UnsafeCell::new(PendingKernelCb {
                     gpu: 0,
@@ -1157,17 +1162,30 @@ impl<const N: usize> KcbQueue<N> {
     }
 
     /// Remaining unreserved free slots in the deferred `0x78`/`0x7e` kernel callback ring.
+    fn available(&self, _guard: &KcbLockGuard<'_>) -> usize {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Relaxed);
+        let limit = N - tail.wrapping_sub(head) as usize;
+        if self.detached_count.load(Ordering::Relaxed) == 0 {
+            return limit;
+        }
+        for offset in 0..limit {
+            let idx = tail.wrapping_add(offset as u32) as usize % N;
+            // SAFETY: the ring lock protects detached entries from reuse.
+            if unsafe { (*self.detached[idx].get()).0 } != 0 {
+                return offset;
+            }
+        }
+        limit
+    }
+
     pub(crate) fn free_slots(&self) -> usize {
         if self.stopped.load(Ordering::Acquire) {
             return 0;
         }
         let guard = self.lock_kcb();
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Relaxed);
-        let used = tail.wrapping_sub(head) as usize;
         let reserved = self.reserved.load(Ordering::Relaxed) as usize;
-        drop(guard);
-        N.saturating_sub(used.saturating_add(reserved))
+        self.available(&guard).saturating_sub(reserved)
     }
 
     /// True once kernel-callback delivery has been stopped for GPU teardown.
@@ -1183,9 +1201,7 @@ impl<const N: usize> KcbQueue<N> {
         if self.stopped.load(Ordering::Acquire) {
             return false;
         }
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Relaxed);
-        let used = tail.wrapping_sub(head) as usize;
+        let used = N - self.available(&_guard);
         let reserved = self.reserved.load(Ordering::Relaxed) as usize;
         if used
             .saturating_add(reserved)
@@ -1273,8 +1289,7 @@ impl<const N: usize> KcbQueue<N> {
             return false;
         }
         let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Relaxed);
-        let used = tail.wrapping_sub(head) as usize;
+        let used = N - self.available(_guard);
         let reserved = self.reserved.load(Ordering::Relaxed) as usize;
         if used.saturating_add(reserved).saturating_add(reserve) >= N {
             return false;
@@ -1384,8 +1399,7 @@ impl<const N: usize> KcbQueue<N> {
         self.remove_and_sync_scoped(client, h_event, Some(&[gpu]), true)
     }
 
-    /// Counts queued non-zero callbacks matching `(gpu, client, h_event)` so callers can
-    /// pre-reserve batch storage strictly outside `lock_kcb()`.
+    #[allow(dead_code)]
     #[inline(never)]
     pub(crate) fn count_matching(&self, gpu: u32, client: u32, h_event: u32) -> usize {
         if h_event == 0 {
@@ -1419,6 +1433,7 @@ impl<const N: usize> KcbQueue<N> {
     ///
     /// `collect` runs under `lock_kcb()` and MUST NOT sleep, allocate, or acquire outer locks.
     #[inline(never)]
+    #[allow(dead_code)]
     pub(crate) fn take_all_queued(
         &self,
         gpu: u32,
@@ -1728,13 +1743,57 @@ impl Events {
         self.kcb.take_and_sync(gpu, client, h_event)
     }
 
-    /// Counts queued `0x78`/`0x7e` callbacks matching `(gpu, client, h_event)`.
+    /// Detach in FIFO order. The saved head identifies the first slot even across wrap.
+    pub(crate) fn detach_awaken(&self, gpu: u32, client: u32, handle: u32, id: u64) -> u32 {
+        let q = &self.kcb;
+        let _guard = q.lock_kcb();
+        let head = q.head.load(Ordering::Relaxed);
+        let tail = q.tail.load(Ordering::Relaxed);
+        let mut pos = head;
+        while pos != tail {
+            let idx = pos as usize % KERNEL_CB_RING;
+            // SAFETY: the ring lock protects both arrays throughout the transfer.
+            unsafe {
+                let cb = &mut *q.ring[idx].get();
+                if cb.gpu == gpu && cb.client == client && cb.h_event == handle && cb.callback_fn != 0 {
+                    q.detached_count.fetch_add(1, Ordering::Relaxed);
+                    *q.detached[idx].get() = (id, cb.callback_fn);
+                    cb.callback_fn = 0;
+                }
+            }
+            pos = pos.wrapping_add(1);
+        }
+        head
+    }
+
+    pub(crate) fn pop_awaken(&self, id: u64, head: u32) -> Option<PendingKernelCb> {
+        let q = &self.kcb;
+        let _guard = q.lock_kcb();
+        for offset in 0..KERNEL_CB_RING {
+            let idx = head.wrapping_add(offset as u32) as usize % KERNEL_CB_RING;
+            // SAFETY: the ring lock protects both arrays until the payload is copied.
+            unsafe {
+                let tag = &mut *q.detached[idx].get();
+                if tag.0 == id {
+                    let mut cb = *q.ring[idx].get();
+                    cb.callback_fn = tag.1;
+                    *tag = (0, 0);
+                    q.detached_count.fetch_sub(1, Ordering::Relaxed);
+                    return Some(cb);
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn count_kernel_cb(&self, gpu: u32, client: u32, h_event: u32) -> usize {
         self.kcb.count_matching(gpu, client, h_event)
     }
 
     /// Atomically extracts and zeroes all queued `0x78`/`0x7e` callbacks for
     /// `(gpu, client, h_event)` in FIFO ring order under a single `lock_kcb()` hold.
+    #[allow(dead_code)]
     pub(crate) fn take_all_kernel_cbs_queued(
         &self,
         gpu: u32,
