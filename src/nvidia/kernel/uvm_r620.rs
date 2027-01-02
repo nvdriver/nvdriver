@@ -2109,8 +2109,9 @@ pub(crate) mod tests {
                 // SAFETY: as above.
                 let svc = unsafe { &*svc };
                 assert_eq!(svc.nr_kill.len(), 1);
-                assert_eq!(svc.nr_kill.items[0].packet, [7; 8]);
-                assert!(svc.nr_kill.items[0].retried);
+                let queued = svc.nr_kill.next_report().unwrap();
+                assert_eq!(queued.packet, [7; 8]);
+                assert!(queued.retried);
                 assert!(svc.table.killed(0));
             }
             with_table(g, |table| (assert!(table.remove((1 << 32) | 2).is_some()), false));
@@ -2138,16 +2139,25 @@ pub(crate) mod tests {
                 st.nr_capacity = 4;
                 let mut qm = ShadowQueueMem::of(st);
                 nr::queue_init(&mut qm, 4);
-                nr::QueueMem::wr64(&mut qm, nr::QUEUE_PUT, 2);
             }
             crate::ga10x_objects::seed_test_group_channel(g, 1, 2, 0x10_0000);
             assert!(channel_retained(g, 1, 2, 0xa000));
-            // a CE fault on the instance block at 0x10_0000 in video memory
-            let w = [0x10_0000, 0, 0x1000, 0, 1, 0, 0x0f, 0xc010_2002];
+            // The RAM-backed GPU places its instance block in coherent system memory.
+            let w = [0x10_0200, 0, 0x1000, 0, 1, 0, 0x0f, 0xc010_2002];
+            {
+                let lock = FaultService::lock();
+                let mut qm = ShadowQueueMem::of(state(&lock, slot));
+                nr::QueueMem::wr64(&mut qm, nr::QUEUE_PUT, 2);
+            }
+            with_table(g, |table| (assert!(table.remove((1 << 32) | 2).is_some()), false));
+            crate::ga10x_objects::seed_test_group_channel(g, 1, 3, 0x10_0000);
+            assert!(channel_retained(g, 1, 3, 0xb000));
             let ctx = rs::decode_ctx(0, 0, 48);
             {
                 // SAFETY: `svc` stays allocated until `withdraw`, and nothing else uses it during this block.
                 let svc = unsafe { &*svc };
+                assert_eq!(svc.table.token_at(0), Some((1 << 32) | 3));
+                assert_eq!(svc.table.first_packet_at(0), Some(2));
                 assert!(nr::is_stale(&svc.table, &ctx, &w, 1));
                 assert!(!nr::is_stale(&svc.table, &ctx, &w, 2));
             }

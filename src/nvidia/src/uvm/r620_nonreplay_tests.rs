@@ -716,6 +716,28 @@ fn a_kill_for_a_channel_rm_no_longer_has_is_never_sent() {
     );
 }
 
+#[test]
+fn two_failing_reports_do_not_starve_the_middle_channel() {
+    let mut t = table();
+    let mut d = driver(false);
+    for i in 0..3 {
+        let inst = INST + i * 0x1000;
+        if i != 0 {
+            assert!(t.insert(TOKEN + i, entry(inst, 2, 9 + i as u32), false));
+        }
+        let w = ce_packet(inst, 0x1000, 2, 0, 0x20);
+        let _ = service_one(&mut d, &mut t, &CTX, &w);
+    }
+    for token in [TOKEN + 2, TOKEN + 1, TOKEN, TOKEN + 2, TOKEN] {
+        let report = d.kq.pop_valid(&t, |_| true).unwrap();
+        assert_eq!(report.token, token);
+        if token != TOKEN + 1 {
+            assert!(d.kq.requeue(&t, &report));
+        }
+    }
+    assert_eq!(d.kq.len(), 2);
+}
+
 /// A kill whose report failed is queued again behind the others, with its packet, while its channel stays marked; once
 /// the channel left the table it is dropped.
 #[test]

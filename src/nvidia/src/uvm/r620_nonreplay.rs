@@ -554,6 +554,8 @@ pub struct Kill {
 pub struct KillQueue {
     pub items: [Kill; KILL_QUEUE],
     pub len: u32,
+    /// First logical item in the ring. Retries enter here and reports leave from the opposite end.
+    head: usize,
     /// Kills not queued because the queue was full (since the kill work last took one).
     pub dropped: u32,
     /// Cumulative kills not queued because the queue was full (since [`KillQueue::reset`]).
@@ -580,6 +582,7 @@ impl KillQueue {
             retried: false,
         }; KILL_QUEUE],
         len: 0,
+        head: 0,
         dropped: 0,
         dropped_total: 0,
         stale: 0,
@@ -595,19 +598,29 @@ impl KillQueue {
 
     pub fn clear(&mut self) {
         self.len = 0;
+        self.head = 0;
     }
 
     /// Resets the queue and its per-registration counters.
     pub fn reset(&mut self) {
-        self.len = 0;
+        self.clear();
         self.dropped = 0;
         self.dropped_total = 0;
         self.stale = 0;
     }
 
+    fn index(&self, offset: usize) -> usize {
+        (self.head + offset) % KILL_QUEUE
+    }
+
+    /// The next queued report before checking its channel's liveness.
+    pub fn next_report(&self) -> Option<&Kill> {
+        self.len().checked_sub(1).map(|i| &self.items[self.index(i)])
+    }
+
     fn has_exact(&self, ch: &NrChannel) -> bool {
-        let n = self.len();
-        self.items[..n].iter().any(|k| {
+        (0..self.len()).any(|i| {
+            let k = &self.items[self.index(i)];
             k.generation == ch.generation
                 && k.token == ch.token
                 && k.aperture == ch.aperture
@@ -625,36 +638,21 @@ impl KillQueue {
         if self.has_exact(ch) {
             return true;
         }
-        let mut n = self.len();
-        if n >= KILL_QUEUE {
-            let mut write = 0usize;
-            let mut gone = 0u32;
-            for i in 0..n {
-                let k = self.items[i];
-                let superseded = k.generation != ch.generation
-                    && (k.token == ch.token
-                        || (k.aperture == ch.aperture && k.inst_ptr == ch.inst_ptr));
-                if superseded {
-                    gone += 1;
-                } else {
-                    if write != i {
-                        self.items[write] = k;
-                    }
-                    write += 1;
-                }
-            }
-            if gone > 0 {
-                self.len = write as u32;
-                self.stale = self.stale.saturating_add(u64::from(gone));
-                n = write;
-            }
+        if self.len() >= KILL_QUEUE {
+            self.retain(|k| {
+                k.generation == ch.generation
+                    || (k.token != ch.token
+                        && (k.aperture != ch.aperture || k.inst_ptr != ch.inst_ptr))
+            });
         }
+        let n = self.len();
         if n >= KILL_QUEUE {
             self.dropped = self.dropped.saturating_add(1);
             self.dropped_total = self.dropped_total.saturating_add(1);
             return false;
         }
-        let slot = &mut self.items[n];
+        let index = self.index(n);
+        let slot = &mut self.items[index];
         slot.token = ch.token;
         slot.aperture = ch.aperture;
         slot.inst_ptr = ch.inst_ptr;
@@ -678,11 +676,9 @@ impl KillQueue {
         if n >= KILL_QUEUE {
             return false;
         }
-        // the first item moves to the end instead of every item up by one (no memmove in the kernel object)
-        let first = self.items[0];
-        self.items[n] = first;
-        self.items[0] = *k;
-        self.items[0].retried = true;
+        self.head = self.index(KILL_QUEUE - 1);
+        self.items[self.head] = *k;
+        self.items[self.head].retried = true;
         self.len = (n + 1) as u32;
         true
     }
@@ -708,14 +704,19 @@ impl KillQueue {
     /// their original relative order so [`Self::pop_valid`] preserves LIFO ordering among valid kills. Returns how
     /// many stale entries were purged.
     pub fn purge(&mut self, table: &InstanceTable) -> u32 {
+        self.retain(|k| table.holds(k.token, k.aperture, k.inst_ptr, k.chid, k.generation))
+    }
+
+    fn retain(&mut self, keep: impl Fn(&Kill) -> bool) -> u32 {
         let n = self.len();
         let mut write = 0usize;
         let mut gone = 0u32;
         for i in 0..n {
-            let k = self.items[i];
-            if table.holds(k.token, k.aperture, k.inst_ptr, k.chid, k.generation) {
+            let k = self.items[self.index(i)];
+            if keep(&k) {
                 if write != i {
-                    self.items[write] = k;
+                    let dst = self.index(write);
+                    self.items[dst] = k;
                 }
                 write += 1;
             } else {
@@ -735,10 +736,8 @@ impl KillQueue {
         table: &InstanceTable,
         mut alive: impl FnMut(&Kill) -> bool,
     ) -> Option<Kill> {
-        while !self.is_empty() {
-            let n = self.len() - 1;
-            let k = self.items[n];
-            self.len = n as u32;
+        while let Some(k) = self.next_report().copied() {
+            self.len -= 1;
             if table.holds(k.token, k.aperture, k.inst_ptr, k.chid, k.generation) && alive(&k) {
                 return Some(k);
             }
