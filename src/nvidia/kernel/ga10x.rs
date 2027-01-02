@@ -73,6 +73,7 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_is_suspended(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_audio_dynamic_power(pci: *mut c_void, enter: bool) -> i32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_notify_boot_ended();
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -6244,6 +6245,16 @@ impl Ga10xGpu {
             // SAFETY: `self.pci` is a live `struct nv_rs_pci *` for the lifetime of `Ga10xGpu`.
             unsafe { nv_rs_pci_dsn(self.pci) }
         }
+    }
+
+    /// Wakes (`enter == false`) or releases (`enter == true`) the GPU's sibling function-1
+    /// HDA audio PCI controller via Linux runtime PM (`NV2080_CTRL_CMD_OS_UNIX_AUDIO_DYNAMIC_POWER`).
+    pub fn audio_dynamic_power(&self, enter: bool) -> Result<(), i32> {
+        // SAFETY: `self.pci` is a live `struct nv_rs_pci *` for `Ga10xGpu`'s lifetime;
+        // `nv_rs_pci_audio_dynamic_power` answers a null lease, and a wake on a removed one,
+        // with `-ENODEV`, and takes its own lock.
+        let rc = unsafe { nv_rs_pci_audio_dynamic_power(self.pci, enter) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
     }
 
     /// Returns a permanent hardware key for this GPU (128-bit silicon UUID from GSP-RM static

@@ -435,6 +435,9 @@ MOCK_PCI_H = """\
 #define PCI_D0 0
 #define PCI_D3hot 3
 #define PCI_DEVFN(slot, func) ((((slot) & 0x1fu) << 3) | ((func) & 0x07u))
+#define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1fu)
+#define PCI_FUNC(devfn) ((devfn) & 0x07u)
+#define PCI_CLASS_MULTIMEDIA_HD_AUDIO 0x0403
 
 #define IORESOURCE_MEM      0x00000200UL
 #define IORESOURCE_PREFETCH 0x00002000UL
@@ -466,16 +469,43 @@ struct device {
     struct { atomic_t usage_count; } power;
 };
 struct pci_driver { const char *name; };
-struct pci_host_bridge { bool preserve_config; };
+#ifdef KBUILD_MODNAME
+#include <stddef.h>
+#define PCI_CFG_SPACE_SIZE 256
+#define PCI_CFG_SPACE_EXP_SIZE 4096
+#define PCI_EXT_CAP_ID(header) ((header) & 0xffff)
+#define PCI_EXT_CAP_NEXT(header) (((header) >> 20) & 0xffc)
+#define PCI_EXT_CAP_ID_SRIOV 0x10
+#define PCI_SRIOV_CTRL 0x08
+#define PCI_SRIOV_CTRL_VFE 0x01
+#define PCI_SRIOV_TOTAL_VF 0x0e
+#define PCI_SRIOV_NUM_VF 0x10
+#define PCI_VENDOR_ID 0
+#define PCI_ROM_RESOURCE 6
+#define IORESOURCE_ROM_SHADOW 0x2
+#define NSEC_PER_SEC 1000000000L
+struct timespec64 { long tv_sec, tv_nsec; };
+static inline void ktime_get_raw_ts64(struct timespec64 *ts)
+{
+    ts->tv_sec = 0;
+    ts->tv_nsec = 0;
+}
+#endif
+
+struct pci_host_bridge { bool preserve_config; struct device dev; };
 struct pci_dev;
 struct pci_bus {
     struct pci_dev *self;
     struct pci_host_bridge *host_bridge;
+    struct pci_bus *parent;
+    struct device *bridge;
 };
 struct pci_dev {
+    int cfg_size;
     struct device dev;
     struct pci_bus *bus;
     struct pci_driver *driver;
+    unsigned int devfn;
     u16 vendor, device;
     u32 class;
     u32 dev_flags;
@@ -542,6 +572,7 @@ int pci_set_power_state(struct pci_dev *p, int state);
 int pci_wait_for_pending_transaction(struct pci_dev *p);
 int pcie_reset_flr(struct pci_dev *p, bool probe);
 struct pci_dev *pci_get_domain_bus_and_slot(int domain, unsigned int bus, unsigned int devfn);
+struct pci_dev *pci_get_slot(struct pci_bus *bus, unsigned int devfn);
 
 /* ReBAR helpers */
 u32 pci_rebar_get_possible_sizes(struct pci_dev *p, int bar);
@@ -875,6 +906,9 @@ void pci_set_master(struct pci_dev *p)
 }
 void pci_clear_master(struct pci_dev *p) { p->pci_command &= (u16)~PCI_COMMAND_MASTER; }
 int pci_read_config_word(const struct pci_dev *p, int where, u16 *val) {
+#ifdef KBUILD_MODNAME
+    if (where == PCI_VENDOR_ID) { *val = p->vendor; return PCIBIOS_SUCCESSFUL; }
+#endif
     if (where == PCI_COMMAND) { *val = p->pci_command; return PCIBIOS_SUCCESSFUL; }
     if (p->pm_cap && where == p->pm_cap + PCI_PM_CTRL) { *val = p->pmcsr; return PCIBIOS_SUCCESSFUL; }
     *val = 0;
@@ -990,6 +1024,18 @@ struct pci_dev *pci_get_domain_bus_and_slot(int domain, unsigned int bus, unsign
     if (!M.lookup_dev) return NULL;
     return pci_dev_get(M.lookup_dev);
 }
+static struct pci_dev *audio_sibling;
+struct pci_dev *pci_get_slot(struct pci_bus *bus, unsigned int devfn) {
+    (void)bus;
+    if (audio_sibling && devfn == PCI_DEVFN(0, 1))
+        return pci_dev_get(audio_sibling);
+    return NULL;
+}
+int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda, struct device **devs, unsigned int max_devs) {
+    (void)hda; (void)devs; (void)max_devs;
+    return 0;
+}
+void nv_rs_modeset_audio_dynamic_power_put(struct device **devs, unsigned int count) { (void)devs; (void)count; }
 
 int dma_set_mask_and_coherent(struct device *dev, u64 mask) {
     if (M.dma_mask_ret) return M.dma_mask_ret;
@@ -1703,8 +1749,32 @@ static void test_retention_and_aer_recovery_hooks(void)
     assert(M.bus_notifiers_registered == 0);
 }
 
+#ifdef KBUILD_MODNAME
+static void test_default_module_audio_wake(void)
+{
+    struct pci_dev pdev, hda = {0};
+    struct pci_bus bus;
+    struct nv_rs_pci *p = NULL;
+
+    reset_mock();
+    init_pdev(&pdev, &bus, false);
+    assert(nv_rs_pci_open(&pdev, &p) == 0);
+    hda.class = PCI_CLASS_MULTIMEDIA_HD_AUDIO << 8;
+    audio_sibling = &hda;
+    assert(nv_rs_pci_audio_dynamic_power(p, false) == -EOPNOTSUPP);
+    assert(hda.refcount == 0);
+    audio_sibling = NULL;
+    assert(nv_rs_pci_audio_dynamic_power(p, true) == 0);
+    nv_rs_pci_put(p);
+}
+
+#endif
+
 int main(void)
 {
+#ifdef KBUILD_MODNAME
+    test_default_module_audio_wake();
+#else
     test_bar_index_open_and_ro();
     assert(mock_active_mutex_locks == 0);
     test_pm_holds_and_runtime_err_recovery();
@@ -1719,6 +1789,7 @@ int main(void)
     assert(mock_active_mutex_locks == 0);
     test_retention_and_aer_recovery_hooks();
     assert(mock_active_mutex_locks == 0);
+#endif
     printf("pci_adapter_kernel: PASS\n");
     return 0;
 }
@@ -1769,46 +1840,56 @@ class PciAdapterKernelHostTests(unittest.TestCase):
 
             harness = root / "harness.c"
             harness.write_text(HARNESS_C, encoding="utf-8")
-            binary = root / "pci_adapter_kernel_test"
+            self.compile_and_run(root, harness, [])
+            # Module mode runs only the audio case, leaving the other static tests unused.
+            self.compile_and_run(root, harness, [
+                "-DKBUILD_MODNAME=nvidia_rs",
+                "-Wno-unused-function",
+                "-Wno-unused-variable",
+            ])
 
-            compile_res = subprocess.run(
-                cc_cmd()
-                + [
-                    "-std=gnu11",
-                    "-UNDEBUG",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-Wno-sign-compare",
-                    "-Wno-unused-parameter",
-                    "-DCONFIG_PM=1",
-                    f"-I{root / 'inc'}",
-                    f"-I{NVIDIA_INC}",
-                    f"-I{COMMON_INC}",
-                    str(PCI_ADAPTER_C),
-                    str(harness),
-                    "-o",
-                    str(binary),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            self.assertEqual(
-                compile_res.returncode,
-                0,
-                f"compile failed:\n{compile_res.stderr}",
-            )
+    def compile_and_run(self, root: pathlib.Path, harness: pathlib.Path, flags: list[str]) -> None:
+        binary = root / "pci_adapter_kernel_test"
 
-            run_res = run_probe(
-                binary,
-                "pci_adapter_kernel",
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertIn("pci_adapter_kernel: PASS", run_res.stdout)
+        compile_res = subprocess.run(
+            cc_cmd()
+            + [
+                "-std=gnu11",
+                "-UNDEBUG",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-sign-compare",
+                "-Wno-unused-parameter",
+                "-DCONFIG_PM=1",
+                *flags,
+                f"-I{root / 'inc'}",
+                f"-I{NVIDIA_INC}",
+                f"-I{COMMON_INC}",
+                str(PCI_ADAPTER_C),
+                str(harness),
+                "-o",
+                str(binary),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(
+            compile_res.returncode,
+            0,
+            f"compile failed:\n{compile_res.stderr}",
+        )
+
+        run_res = run_probe(
+            binary,
+            "pci_adapter_kernel",
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertIn("pci_adapter_kernel: PASS", run_res.stdout)
 
 
 if __name__ == "__main__":

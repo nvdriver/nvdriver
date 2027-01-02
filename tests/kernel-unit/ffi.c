@@ -2980,3 +2980,63 @@ void nv_rs_irq_msix_boot_timeout(void *pci, uint8_t progress)
     (void)pci;
     (void)progress;
 }
+
+static unsigned int test_audio_pm_refs_val;
+static unsigned int test_audio_pm_wake_calls;
+static unsigned int test_audio_pm_sleep_calls;
+static int test_audio_pm_err;
+static void *test_audio_pm_last_pci;
+
+void nv_rs_test_audio_pm_reset(void)
+{
+    test_audio_pm_refs_val = 0;
+    test_audio_pm_wake_calls = 0;
+    test_audio_pm_sleep_calls = 0;
+    test_audio_pm_err = 0;
+    test_audio_pm_last_pci = NULL;
+}
+
+void nv_rs_test_audio_pm_set_error(int err)
+{
+    test_audio_pm_err = err;
+}
+
+unsigned int nv_rs_test_audio_pm_refs(void)
+{
+    return test_audio_pm_refs_val;
+}
+
+unsigned int nv_rs_test_audio_pm_wake_calls(void)
+{
+    return test_audio_pm_wake_calls;
+}
+
+unsigned int nv_rs_test_audio_pm_sleep_calls(void)
+{
+    return test_audio_pm_sleep_calls;
+}
+
+void *nv_rs_test_audio_pm_last_pci(void)
+{
+    return test_audio_pm_last_pci;
+}
+
+int nv_rs_pci_audio_dynamic_power(void *pci, bool enter)
+{
+    test_audio_pm_last_pci = pci;
+    if (test_audio_pm_err)
+        return test_audio_pm_err;
+    if (!pci)
+        return 0; /* host tests via with_test_control_gpu leave pci == NULL */
+    if (!enter) {
+        test_audio_pm_wake_calls++;
+        if (test_audio_pm_refs_val >= 64u)
+            return -16; /* -EBUSY */
+        test_audio_pm_refs_val++;
+    } else {
+        test_audio_pm_sleep_calls++;
+        if (test_audio_pm_refs_val > 0u)
+            test_audio_pm_refs_val--;
+    }
+    return 0;
+}

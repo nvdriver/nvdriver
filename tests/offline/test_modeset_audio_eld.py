@@ -468,7 +468,7 @@ static int pm_get_seq;
 static int pm_put_seq;
 static int hda_put_seq;
 static int dyn_get_calls;
-static unsigned int dyn_get_ret;
+static int dyn_get_ret;
 static struct pci_dev *dyn_get_pdev;
 static struct device **dyn_get_devs;
 static unsigned int dyn_get_max_devs;
@@ -513,11 +513,11 @@ static void pci_dev_put(struct pci_dev *pdev)
     hda_put_seq = ++seq_no;
 }
 
-unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
-                                                   struct device **devs,
-                                                   unsigned int max_devs)
+int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+                                          struct device **devs,
+                                          unsigned int max_devs)
 {
-    unsigned int i;
+    int i;
 
     dyn_get_calls++;
     dyn_get_pdev = hda_pdev;
@@ -525,7 +525,7 @@ unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
     dyn_get_max_devs = max_devs;
     dyn_get_pm_ref_at_call = pm_refcount;
     dyn_get_seq = ++seq_no;
-    for (i = 0U; i < dyn_get_ret && i < max_devs && i < 2U; i++)
+    for (i = 0; i < dyn_get_ret && (unsigned int)i < max_devs && i < 2; i++)
         devs[i] = &fake_codecs[i];
     return dyn_get_ret;
 }
@@ -556,7 +556,7 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
             + eld_fn
             + r"""
 
-static void reset_counters(struct pci_dev *sibling, int get_rc, unsigned int codec_cnt)
+static void reset_counters(struct pci_dev *sibling, int get_rc, int codec_cnt)
 {
     ret_hda_pdev = sibling;
     pm_refcount = 0;
@@ -594,7 +594,7 @@ int main(void)
      *    pm_runtime_resume_and_get(hda_pdev) -> _get(hda_pdev, ...) ->
      *    SET_ELD_AUDIO_CAPS -> _put(hda_codecs, n_codecs) ->
      *    pm_runtime_put_autosuspend(hda_pdev) -> pci_dev_put(hda_pdev). */
-    reset_counters(&fake_hda, 0, 2U);
+    reset_counters(&fake_hda, 0, 2);
     st = kms_set_eld_audio_caps_gsp(&dev, 0x100U, eld, sizeof(eld), 7U, 3U, 0U);
     assert(st == 0U);
     assert(dyn_get_calls == 1 && dyn_get_pdev == &fake_hda);
@@ -608,7 +608,7 @@ int main(void)
     assert(pm_refcount == 0 && hda_puts == 1);
 
     /* 2. _get returns 0 codecs -> _put is skipped, ELD and parent PM still balanced. */
-    reset_counters(&fake_hda, 0, 0U);
+    reset_counters(&fake_hda, 0, 0);
     st = kms_set_eld_audio_caps_gsp(&dev, 0x100U, eld, sizeof(eld), 7U, 3U, 0U);
     assert(st == 0U);
     assert(dyn_get_calls == 1 && rm_calls == 1 && dyn_put_calls == 0);
@@ -616,7 +616,7 @@ int main(void)
 
     /* 3. No-sibling path (kms_hda_sibling_get returns NULL): neither _get nor _put
      *    is called, while SET_ELD_AUDIO_CAPS still runs. */
-    reset_counters(NULL, 0, 0U);
+    reset_counters(NULL, 0, 0);
     st = kms_set_eld_audio_caps_gsp(&dev, 0x100U, eld, sizeof(eld), 7U, 3U, 0U);
     assert(st == 0U);
     assert(dyn_get_calls == 0 && dyn_put_calls == 0);
@@ -624,10 +624,17 @@ int main(void)
     assert(rm_calls == 1);
 
     /* 4. Failed pm_runtime_resume_and_get skips _get, _put, and ELD RM control. */
-    reset_counters(&fake_hda, -19, 2U);
+    reset_counters(&fake_hda, -19, 2);
     st = kms_set_eld_audio_caps_gsp(&dev, 0x100U, eld, sizeof(eld), 7U, 3U, 0U);
     assert(st == 0x00000059U);
     assert(dyn_get_calls == 0 && dyn_put_calls == 0 && rm_calls == 0);
+    assert(pm_refcount == 0 && hda_puts == 1);
+
+    /* 5. Failed codec wake (_get < 0) aborts ELD RM control, skips _put, and balances parent PM. */
+    reset_counters(&fake_hda, 0, -13);
+    st = kms_set_eld_audio_caps_gsp(&dev, 0x100U, eld, sizeof(eld), 7U, 3U, 0U);
+    assert(st == 0x00000059U);
+    assert(dyn_get_calls == 1 && dyn_put_calls == 0 && rm_calls == 0);
     assert(pm_refcount == 0 && hda_puts == 1);
 
     return 0;
@@ -651,7 +658,7 @@ int main(void)
             extract_function(iface_src, sig)
             for sig in (
                 "static int nv_rs_wake_hda_child(",
-                "unsigned int nv_rs_modeset_audio_dynamic_power_get(",
+                "int nv_rs_modeset_audio_dynamic_power_get(",
                 "void nv_rs_modeset_audio_dynamic_power_put(",
             )
         )
@@ -779,6 +786,9 @@ static int device_for_each_child(struct device *parent, void *data,
     return 0;
 }
 
+void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
+                                           unsigned int count);
+
 """
             + iface_fns
             + r"""
@@ -806,7 +816,7 @@ int main(void)
     const struct bus_type other_bus = { .name = "pci" };
     struct device codec0, codec1, codec2, non_hda_child, no_bus_child, sentinel;
     struct device *devs[4];
-    unsigned int n;
+    int n;
 
     /* 1. "hdaudio" child woken with get_device + pm_runtime_resume_and_get while
      *    device_lock(&hda_pdev->dev) is unlocked; non-"hdaudio" & NULL-bus skipped;
@@ -826,27 +836,27 @@ int main(void)
     mock_num_children = 3U;
 
     n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
-    assert(n == 1U && devs[0] == &codec0);
+    assert(n == 1 && devs[0] == &codec0);
     assert(for_each_calls == 1 && for_each_visited == 3);
     assert(hda_lock_count == 1 && hda_unlock_count == 1 && hda_lock_depth == 0);
     assert(codec0.kobj_refs == 1 && codec0.pm_refs == 1);
     assert(non_hda_child.kobj_refs == 0 && non_hda_child.pm_refs == 0);
     assert(no_bus_child.kobj_refs == 0 && no_bus_child.pm_refs == 0);
 
-    nv_rs_modeset_audio_dynamic_power_put(devs, n);
+    nv_rs_modeset_audio_dynamic_power_put(devs, (unsigned int)n);
     assert(devs[0] == NULL);
     assert(codec0.kobj_refs == 0 && codec0.pm_refs == 0);
 
     /* 2. Failed pm_runtime_resume_and_get (-EACCES mid-probe / -ENODEV removing)
-     *    drops get_device ref cleanly without entering devs[], while healthy
-     *    sibling codec still gets collected. */
+     *    stops traversal, returns the negative error, and rolls back previously
+     *    woken codecs so no PM or device refs leak. */
     memset(&codec0, 0, sizeof(codec0));
     memset(&codec1, 0, sizeof(codec1));
     memset(&codec2, 0, sizeof(codec2));
     codec0.bus = &hdaudio_bus;
-    codec0.pm_get_rc = -EACCES;
+    codec0.pm_get_rc = 0;
     codec1.bus = &hdaudio_bus;
-    codec1.pm_get_rc = -ENODEV;
+    codec1.pm_get_rc = -EACCES;
     codec2.bus = &hdaudio_bus;
     codec2.pm_get_rc = 0;
     memset(devs, 0, sizeof(devs));
@@ -858,11 +868,24 @@ int main(void)
     mock_num_children = 3U;
 
     n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
-    assert(n == 1U && devs[0] == &codec2);
+    assert(n == -EACCES);
+    assert(for_each_visited == 2);
+    assert(devs[0] == NULL && devs[1] == NULL);
     assert(codec0.kobj_refs == 0 && codec0.pm_refs == 0);
     assert(codec1.kobj_refs == 0 && codec1.pm_refs == 0);
-    assert(codec2.kobj_refs == 1 && codec2.pm_refs == 1);
-    nv_rs_modeset_audio_dynamic_power_put(devs, n);
+    assert(codec2.kobj_refs == 0 && codec2.pm_refs == 0);
+
+    /* 2b. First codec failing (-ENODEV) returns error directly with zero refs held. */
+    codec0.pm_get_rc = -ENODEV;
+    reset_hda(&hda_drv);
+    mock_children[0] = &codec0;
+    mock_children[1] = &codec2;
+    mock_num_children = 2U;
+
+    n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
+    assert(n == -ENODEV && for_each_visited == 1);
+    assert(devs[0] == NULL);
+    assert(codec0.kobj_refs == 0 && codec0.pm_refs == 0);
     assert(codec2.kobj_refs == 0 && codec2.pm_refs == 0);
 
     /* 3. max_devs capacity limit triggers early exit (return 1) without OOB write. */
@@ -885,13 +908,13 @@ int main(void)
     mock_num_children = 3U;
 
     n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 2U);
-    assert(n == 2U && devs[0] == &codec0 && devs[1] == &codec1);
+    assert(n == 2 && devs[0] == &codec0 && devs[1] == &codec1);
     assert(devs[2] == &sentinel && devs[3] == &sentinel);
     assert(for_each_visited == 3); /* stopped on 3rd child before touching codec2 */
     assert(codec0.kobj_refs == 1 && codec0.pm_refs == 1);
     assert(codec1.kobj_refs == 1 && codec1.pm_refs == 1);
     assert(codec2.kobj_refs == 0 && codec2.pm_refs == 0);
-    nv_rs_modeset_audio_dynamic_power_put(devs, n);
+    nv_rs_modeset_audio_dynamic_power_put(devs, (unsigned int)n);
     assert(devs[0] == NULL && devs[1] == NULL && devs[2] == &sentinel);
     assert(codec0.kobj_refs == 0 && codec0.pm_refs == 0);
     assert(codec1.kobj_refs == 0 && codec1.pm_refs == 0);
@@ -902,7 +925,7 @@ int main(void)
     mock_children[0] = &codec0;
     mock_num_children = 1U;
     n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
-    assert(n == 0U && for_each_calls == 0);
+    assert(n == 0 && for_each_calls == 0);
     assert(hda_lock_count == 1 && hda_unlock_count == 1 && hda_lock_depth == 0);
 
     /* 5. Non-snd_hda_intel driver (and NULL driver) -> skipped with balanced lock. */
@@ -910,26 +933,26 @@ int main(void)
     mock_children[0] = &codec0;
     mock_num_children = 1U;
     n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
-    assert(n == 0U && for_each_calls == 0);
+    assert(n == 0 && for_each_calls == 0);
     assert(hda_lock_count == 1 && hda_unlock_count == 1 && hda_lock_depth == 0);
 
     reset_hda(NULL);
     n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
-    assert(n == 0U && for_each_calls == 0);
+    assert(n == 0 && for_each_calls == 0);
     assert(hda_lock_count == 1 && hda_unlock_count == 1 && hda_lock_depth == 0);
 
     /* 6. Non-HDA-class function-1 -> skipped without locking. */
     reset_hda(&hda_drv);
     fake_hda_pdev.class = 0x0c0330U; /* USB xHCI instead of HD Audio */
     n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
-    assert(n == 0U && for_each_calls == 0);
+    assert(n == 0 && for_each_calls == 0);
     assert(hda_lock_count == 0 && hda_unlock_count == 0 && hda_lock_depth == 0);
 
     /* 7. NULL hda_pdev / NULL devs / max_devs == 0 -> safe no-op. */
     reset_hda(&hda_drv);
-    assert(nv_rs_modeset_audio_dynamic_power_get(NULL, devs, 4U) == 0U);
-    assert(nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, NULL, 4U) == 0U);
-    assert(nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 0U) == 0U);
+    assert(nv_rs_modeset_audio_dynamic_power_get(NULL, devs, 4U) == 0);
+    assert(nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, NULL, 4U) == 0);
+    assert(nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 0U) == 0);
     assert(hda_lock_count == 0 && hda_unlock_count == 0 && for_each_calls == 0);
     nv_rs_modeset_audio_dynamic_power_put(NULL, 1U);
 

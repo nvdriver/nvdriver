@@ -817,6 +817,17 @@ const SYNTH_CMD_2080_0101: ControlMethod = ControlMethod {
     param_size: 16,
     handler: 0,
 };
+const SYNTH_CMD_0073_136A: ControlMethod = ControlMethod {
+    class: 0x41f4f2,
+    id: 0x0073_136a,
+    // Match `NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_V2` (`0x0073_1381`, flags `0x44`, privileged):
+    // OpenRM's `V2_CONVERTER(_NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES)` dispatches V2 under the
+    // caller's `API_SECURITY_INFO`, so unprivileged users cannot bypass V2's admin check via V1.
+    flags: 0x44,
+    access_right: 0,
+    param_size: 64,
+    handler: 0,
+};
 
 /// 580.178.04 open-RM `DispObject` (`0x36aa0b`) and `DispCommon` (`0x41f4f2`) controls
 /// extracted from `__nvoc_exported_method_def_DispObject` / `DispCommon` in stock
@@ -830,14 +841,7 @@ pub(crate) const OPEN_RM_DISP_METHODS: &[ControlMethod] = &[
         param_size: 48,
         handler: 0,
     },
-    ControlMethod {
-        class: 0x41f4f2,
-        id: 0x0073_136a,
-        flags: 0x48,
-        access_right: 0,
-        param_size: 64,
-        handler: 0,
-    },
+    SYNTH_CMD_0073_136A,
     ControlMethod {
         class: 0x36aa0b,
         id: 0x5070_0115,
@@ -1056,6 +1060,7 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
         0x2080_183c => Some(&SYNTH_CMD_2080_183C),
         0x2080_1301 => Some(&SYNTH_CMD_2080_1301),
         0x2080_0101 => Some(&SYNTH_CMD_2080_0101),
+        0x0073_136a => Some(&SYNTH_CMD_0073_136A),
         _ => None,
     }
 }

@@ -5,6 +5,13 @@
 #include <linux/types.h>
 
 struct pci_dev;
+struct device;
+
+int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+					  struct device **devs,
+					  unsigned int max_devs);
+void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
+					   unsigned int count);
 
 void nv_rs_modeset_dma_note_gpu_probe(struct pci_dev *pdev, u32 gpu_id, u64 session_id);
 void nv_rs_modeset_dma_note_gpu_remove(u32 gpu_id, u64 session_id);

@@ -397,5 +397,275 @@ int main(void){
  CHECK(!strcmp(nv_rs_pci_witness_result(0,0),"could not be set")&&!strcmp(nv_rs_pci_witness_result(0xbadf1101,0),"could not be set"));
  CHECK(!strcmp(nv_rs_pci_witness_result(1,0xbadf1100),"unreadable after the reset"));
  clean(&p);
+
+ /* Sibling fn1 HDA runtime PM (`NV2080_CTRL_CMD_OS_UNIX_AUDIO_DYNAMIC_POWER`). */
+ {
+     struct pci_dev hda = {0};
+     p = initial();
+     p.domain = 0; p.bus = 9; p.slot = 0; p.function = 0;
+     hda.domain = 0; hda.bus = 9; hda.slot = 0; hda.function = 1;
+     hda.class = (PCI_CLASS_MULTIMEDIA_HD_AUDIO << 8);
+     hda.references = 1;
+     lookup_device = &hda; lookup_gets = 0; lookup_puts = 0;
+
+     CHECK(nv_rs_pci_audio_dynamic_power(NULL, false) == -ENODEV);
+     CHECK(!nv_rs_pci_open(&p, &lease));
+
+     mock_hda_codec.power.runtime_resume_error = -EIO;
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == -EIO);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     CHECK(lease->audio_pm_refs == 0 && lease->audio_pm_dev == NULL);
+     CHECK(mock_hda_codec_refs == 0 && mock_hda_codec.power.runtime_usage == 0);
+     mock_hda_codec.power.runtime_resume_error = 0;
+     hda.dev.power.runtime_resume_calls = 0;
+     hda.dev.power.runtime_put_autosuspend_calls = 0;
+     hda.dev.power.runtime_mark_last_busy_calls = 0;
+
+     /* Normal wake -> release balanced on 0<->1. */
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 1 && hda.dev.power.runtime_resume_calls == 1);
+     CHECK(hda.references == 2 && lease->audio_pm_refs == 1);
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.dev.power.runtime_put_autosuspend_calls == 1);
+     CHECK(hda.dev.power.runtime_mark_last_busy_calls == 1);
+     CHECK(hda.references == 1 && lease->audio_pm_refs == 0 && lease->audio_pm_dev == NULL);
+
+     /* Double enter=true does not underflow runtime_usage or pci_dev refcount. */
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.dev.power.runtime_put_autosuspend_calls == 1);
+     CHECK(hda.references == 1);
+
+     /* Nested wakes up to cap (64); 65th returns -EBUSY; mark_removed drains cleanly. */
+     for (unsigned int i = 0; i < 64; i++)
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 1 && lease->audio_pm_refs == 64);
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == -EBUSY);
+     CHECK(lease->audio_pm_refs == 64 && hda.dev.power.runtime_usage == 1);
+     nv_rs_pci_mark_removed(lease);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     CHECK(lease->audio_pm_refs == 0 && lease->audio_pm_dev == NULL);
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == -ENODEV);
+     nv_rs_pci_put(lease); clean(&p);
+
+     /* Final lease release without mark_removed still drains an outstanding wake ref. */
+     p = initial(); p.bus = 9; p.slot = 0; p.function = 0;
+     CHECK(!nv_rs_pci_open(&p, &lease));
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 1 && hda.references == 2);
+     nv_rs_pci_put(lease); clean(&p);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+
+     /* close_access refuses new wakes without draining; the paired release still drops the hold. */
+     p = initial(); p.bus = 9; p.slot = 0; p.function = 0;
+     CHECK(!nv_rs_pci_open(&p, &lease));
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     nv_rs_pci_close_access(lease);
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == -ENODEV);
+     CHECK(hda.dev.power.runtime_usage == 1 && hda.references == 2 && lease->audio_pm_refs == 1);
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     CHECK(lease->audio_pm_refs == 0 && lease->audio_pm_dev == NULL);
+     CHECK(mock_hda_codec.power.runtime_usage == 0 && mock_hda_codec_refs == 0);
+     nv_rs_pci_put(lease); clean(&p);
+
+     /* Skip gracefully on system sleep, disabled runtime PM, wrong PCI class, or missing sibling. */
+     p = initial(); p.bus = 9; p.slot = 0; p.function = 0;
+     CHECK(!nv_rs_pci_open(&p, &lease));
+     hda.dev.power.is_suspended = true;
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     hda.dev.power.is_suspended = false;
+
+     hda.dev.power.runtime_disabled = true;
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     hda.dev.power.runtime_disabled = false;
+
+     hda.dev.power.runtime_resume_error = -EIO;
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == -EIO);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     hda.dev.power.runtime_resume_error = 0;
+
+     hda.class = 0x0c0330; /* USB xHCI, not HDA */
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     hda.class = (PCI_CLASS_MULTIMEDIA_HD_AUDIO << 8);
+
+     lookup_device = NULL;
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     CHECK(lookup_gets == lookup_puts);
+     /* Each successful skip counts as a wake, even without a hardware hold. */
+     CHECK(lease->audio_pm_refs == 4 && lease->audio_pm_dev == NULL);
+     for (unsigned int i = 0; i < 4; i++)
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+     CHECK(lease->audio_pm_refs == 0);
+
+     /* Re-enumerated fn1 sibling while a hold is active drops the stale binding, preserves
+      * outstanding logical wake counts, and wakes the replacement. */
+     {
+         struct pci_dev hda2 = {0};
+         hda2.domain = 0; hda2.bus = 9; hda2.slot = 0; hda2.function = 1;
+         hda2.class = (PCI_CLASS_MULTIMEDIA_HD_AUDIO << 8);
+         hda2.references = 1;
+
+         lookup_device = &hda;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda.dev.power.runtime_usage == 1 && hda.references == 2 && lease->audio_pm_dev == &hda);
+         CHECK(lease->audio_pm_refs == 1);
+
+         /* Function 1 replaced by hda2: next wake drops old hda hold and resumes hda2 with 2 logical wakes. */
+         lookup_device = &hda2;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+         CHECK(hda2.dev.power.runtime_usage == 1 && hda2.references == 2);
+         CHECK(lease->audio_pm_dev == &hda2 && lease->audio_pm_refs == 2);
+
+         /* First paired release keeps hda2 held; second release drops hda2 cleanly. */
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 1 && hda2.references == 2);
+         CHECK(lease->audio_pm_dev == &hda2 && lease->audio_pm_refs == 1);
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
+
+         /* Two original wakes followed by replacement require three releases, keeping hda2 held until the last one. */
+         lookup_device = &hda;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda.dev.power.runtime_usage == 1 && hda.references == 2);
+         CHECK(lease->audio_pm_dev == &hda && lease->audio_pm_refs == 2);
+
+         lookup_device = &hda2;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+         CHECK(hda2.dev.power.runtime_usage == 1 && hda2.references == 2);
+         CHECK(lease->audio_pm_dev == &hda2 && lease->audio_pm_refs == 3);
+
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 1 && hda2.references == 2);
+         CHECK(lease->audio_pm_dev == &hda2 && lease->audio_pm_refs == 2);
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 1 && hda2.references == 2);
+         CHECK(lease->audio_pm_dev == &hda2 && lease->audio_pm_refs == 1);
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
+
+         /* Unsuccessful replacement (resume error) drops stale hda while preserving prior logical wakes. */
+         lookup_device = &hda;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(lease->audio_pm_dev == &hda && lease->audio_pm_refs == 1);
+         lookup_device = &hda2;
+         hda2.dev.power.runtime_resume_error = -EIO;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == -EIO);
+         CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+         CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 1);
+         hda2.dev.power.runtime_resume_error = 0;
+         /* Next successful wake acquires hda2 and includes the preserved logical wake (2 total). */
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 1 && hda2.references == 2);
+         CHECK(lease->audio_pm_dev == &hda2 && lease->audio_pm_refs == 2);
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 1 && lease->audio_pm_refs == 1);
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
+
+         /* Unsuccessful replacement (is_suspended / runtime_disabled / -EACCES) preserves logical wakes. */
+         lookup_device = &hda;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         lookup_device = &hda2;
+         hda2.dev.power.is_suspended = true;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+         CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 2);
+         hda2.dev.power.is_suspended = false;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_refs == 1);
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
+
+         lookup_device = &hda;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         lookup_device = &hda2;
+         hda2.dev.power.runtime_disabled = true;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+         CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 2);
+         hda2.dev.power.runtime_disabled = false;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_refs == 1);
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
+
+         lookup_device = &hda;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         lookup_device = &hda2;
+         hda2.dev.power.runtime_resume_error = -EACCES;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+         CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 2);
+         hda2.dev.power.runtime_resume_error = 0;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_refs == 1);
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
+
+         /* Cap enforcement across replacement: 64 original wakes + replacement returns -EBUSY,
+          * releases stale hda without waking hda2, and preserves the 64-ref count. */
+         lookup_device = &hda;
+         for (unsigned int i = 0; i < 64; i++)
+             CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(lease->audio_pm_dev == &hda && lease->audio_pm_refs == 64);
+         lookup_device = &hda2;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == -EBUSY);
+         CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+         CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 64);
+         /* One release frees a slot; next wake acquires hda2 at cap 64 and holds until 64th release. */
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 63);
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 1 && hda2.references == 2);
+         CHECK(lease->audio_pm_dev == &hda2 && lease->audio_pm_refs == 64);
+         for (unsigned int i = 0; i < 63; i++) {
+             CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+             CHECK(hda2.dev.power.runtime_usage == 1 && lease->audio_pm_dev == &hda2);
+         }
+         CHECK(lease->audio_pm_refs == 1);
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
+
+         /* Old controller, absent fn1, replacement. Only the third sleep releases it. */
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(mock_hda_codec.power.runtime_usage == 1 && mock_hda_codec_refs == 1);
+         lookup_device = NULL;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(mock_hda_codec.power.runtime_usage == 0 && mock_hda_codec_refs == 0);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 2);
+
+         lookup_device = &hda;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(lease->audio_pm_refs == 3);
+         for (unsigned int i = 0; i < 2; i++) {
+             CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+             CHECK(hda.dev.power.runtime_usage == 1 && hda.references == 2);
+             CHECK(mock_hda_codec.power.runtime_usage == 1 && mock_hda_codec_refs == 1);
+         }
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
+         CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+         CHECK(mock_hda_codec.power.runtime_usage == 0 && mock_hda_codec_refs == 0);
+     }
+     nv_rs_pci_mark_removed(lease); nv_rs_pci_put(lease); clean(&p);
+ }
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

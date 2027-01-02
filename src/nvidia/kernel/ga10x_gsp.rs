@@ -8802,12 +8802,14 @@ impl Ga10xGsp {
     }
 
     /// Builds the `gsp_gmc::SystemInfo` payload matching Stock `_kgspEncodeSystemInfo`
-    /// (`ogkm-620.73.04/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c:6085-6207`).
+    /// (`ogkm-620.85.02/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c:6247-6263`,
+    /// `g_gpu_nvoc.c:448`, `g_kern_disp_nvoc.c:221,234`).
     fn build_system_info_gmc(
         info: &PciInfo,
         boot_id: &BootId,
         fw_family: GspFirmwareChipFamily,
         primary: bool,
+        has_display: bool,
     ) -> gsp_gmc::SystemInfo<'static> {
         let (mirror_base, mirror_size) = fw::pci_config_mirror_for_family(fw_family);
         let bdf = (u64::from(info.domain) << 32)
@@ -8868,6 +8870,8 @@ impl Ga10xGsp {
                 fw_family,
                 gsp_gmc::legacy_vga_console(info.console_fb_size, info.primary_vga != 0),
             ),
+            unix_hdmi_frl_compliance: true,
+            display: has_display.then_some((false, true)),
             driver_version: gsp_gmc::driver_version(),
             driver_changelist: gsp_gmc::driver_changelist(),
             registry: &gsp_gmc::BOOT_REGISTRY,
@@ -8895,7 +8899,13 @@ impl Ga10xGsp {
             };
             b.get()[0x380] != 0
         };
-        let s = Self::build_system_info_gmc(&info, &self.boot_id, self.fw_family, primary);
+        let s = Self::build_system_info_gmc(
+            &info,
+            &self.boot_id,
+            self.fw_family,
+            primary,
+            !self.display_fused_off,
+        );
         // SAFETY: `self.pci` is a live `struct nv_rs_pci` owned for the duration of GSP boot;
         // only send firmware relaxed-ordering keys when this specific device was authorized.
         let ro_active = unsafe { nv_rs_pci_relaxed_ordering_active(self.pci) };
@@ -11860,7 +11870,8 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
         ..PciInfo::default()
     };
     let ad107 = BootId::decode(0x1970_00a1, 0x1970_00a1);
-    let s = Ga10xGsp::build_system_info_gmc(&info, &ad107, GspFirmwareChipFamily::Ad10x, true);
+    let s =
+        Ga10xGsp::build_system_info_gmc(&info, &ad107, GspFirmwareChipFamily::Ad10x, true, true);
     assert!(s.gpu_behind_bridge);
     assert!(s.upstream_l0s_unsupported);
     assert!(s.upstream_l1_unsupported);
@@ -11868,6 +11879,8 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
     assert_eq!(s.hypervisor_type, 3);
     assert!(s.is_passthru);
     assert!(s.is_primary);
+    assert!(s.unix_hdmi_frl_compliance);
+    assert_eq!(s.display, Some((false, true)));
     assert_eq!(
         s.console_mem_size,
         gsp_gmc::reserved_console_size(info.console_fb_size, true)
@@ -11892,20 +11905,25 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
     assert!(s.reserve_zero_fb_addr_as_region);
     let mut vga = info;
     vga.console_fb_size = 0;
-    let s_vga = Ga10xGsp::build_system_info_gmc(&vga, &ad107, GspFirmwareChipFamily::Ad10x, true);
+    let s_vga =
+        Ga10xGsp::build_system_info_gmc(&vga, &ad107, GspFirmwareChipFamily::Ad10x, true, true);
     assert_eq!(s_vga.console_mem_size, 0x4_0000);
     assert!(!s_vga.reserve_zero_fb_addr_as_region);
 
-    // Clamping of out-of-range hypervisor_type to OS_HYPERVISOR_UNKNOWN.
+    // Clamping of out-of-range hypervisor_type to OS_HYPERVISOR_UNKNOWN, and headless display=None.
     let mut bare = info;
     bare.hypervisor_type = 99;
-    let s_bare = Ga10xGsp::build_system_info_gmc(&bare, &ad107, GspFirmwareChipFamily::Ad10x, false);
+    let s_bare =
+        Ga10xGsp::build_system_info_gmc(&bare, &ad107, GspFirmwareChipFamily::Ad10x, false, false);
     assert_eq!(s_bare.hypervisor_type, OS_HYPERVISOR_UNKNOWN);
+    assert!(s_bare.unix_hdmi_frl_compliance);
+    assert_eq!(s_bare.display, None);
 
     // GB20B (DGX Spark GB10) suppresses FLR even when PCIe DevCap advertises FLR.
     let gb20b = BootId::decode(0x1bb0_00a1, 0x1bba_1000);
     assert!(!Ga10xGsp::effective_flr_supported(&gb20b, 1));
-    let s_gb20b = Ga10xGsp::build_system_info_gmc(&info, &gb20b, GspFirmwareChipFamily::Gb20y, false);
+    let s_gb20b =
+        Ga10xGsp::build_system_info_gmc(&info, &gb20b, GspFirmwareChipFamily::Gb20y, false, true);
     assert!(!s_gb20b.bif.expect("bif populated").flr_supported);
     let gb202 = BootId::decode(0x1b20_00a1, 0x1b20_00a1);
     assert!(Ga10xGsp::effective_flr_supported(&gb202, 1));

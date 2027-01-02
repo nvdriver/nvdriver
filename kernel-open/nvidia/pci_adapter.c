@@ -4,6 +4,7 @@
 #include "pci_mock.h"
 #else
 #include <linux/pci.h>
+#include "modeset_iface_exports.h"
 #include <linux/device/bus.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -351,6 +352,11 @@ struct nv_rs_pci {
     resource_size_t bar2_wc_length;
     u64 bar2_wc_start;
     struct mutex access;
+    struct mutex audio_pm_lock;
+    struct pci_dev *audio_pm_dev;
+    struct device *audio_pm_codecs[8];
+    unsigned int audio_pm_codec_count;
+    unsigned int audio_pm_refs;
     /* Serializes BAR0 PRAMIN window selector changes and window accesses.
      * Lock order: p->pramin -> p->access. */
     struct mutex pramin;
@@ -790,11 +796,14 @@ static void nv_rs_pci_track_retained_dma_locked(struct nv_rs_pci *p)
     mutex_unlock(&retained_lock);
 }
 
+static void nv_rs_pci_audio_pm_drain(struct nv_rs_pci *p);
+
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
     struct nv_rs_pci_claim *claim = p->claim;
     bool pinned = p->dma_module_pin;
+    nv_rs_pci_audio_pm_drain(p);
 #ifndef NV_RS_PCI_HOST_FIXTURE
     {
         unsigned long flags;
@@ -1376,6 +1385,166 @@ void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *p)
 }
 #endif
 
+#define NV_RS_PCI_AUDIO_PM_MAX_REFS 64u
+
+/* Keep this lookup local because the standalone PCI host fixture cannot include
+ * kms_hda_sibling_get from the modeset module. Its mock uses domain/bus numbers
+ * instead of a pci_bus. The lease also requires fn0 and a connected sibling. */
+static struct pci_dev *nv_rs_pci_hda_sibling_get(struct pci_dev *pdev)
+{
+    struct pci_dev *hda;
+
+    if (!pdev)
+        return NULL;
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    if (pdev->function != 0)
+        return NULL;
+#if defined(NV_RS_PCI_TEST_RELAXED_ORDERING) || defined(NV_RS_PCI_TEST_SRIOV)
+    hda = pci_get_domain_bus_and_slot((int)pdev->domain, pdev->bus_nr,
+                                      PCI_DEVFN(pdev->slot, 1));
+#else
+    hda = pci_get_domain_bus_and_slot((int)pdev->domain, pdev->bus,
+                                      PCI_DEVFN(pdev->slot, 1));
+#endif
+#else
+    if (!pdev->bus || PCI_FUNC(pdev->devfn) != 0)
+        return NULL;
+    hda = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
+#endif
+    if (!hda)
+        return NULL;
+    if ((hda->class >> 8) != PCI_CLASS_MULTIMEDIA_HD_AUDIO ||
+        pci_dev_is_disconnected(hda)) {
+        pci_dev_put(hda);
+        return NULL;
+    }
+    return hda;
+}
+
+static void nv_rs_pci_hda_pm_put(struct nv_rs_pci *p, struct pci_dev *hda)
+{
+    nv_rs_modeset_audio_dynamic_power_put(p->audio_pm_codecs, p->audio_pm_codec_count);
+    p->audio_pm_codec_count = 0;
+/* stock divergence SD-5247: HDA runtime PM needs -DNV_RS_GPL_PM_RUNTIME=1. */
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME)
+    pm_runtime_mark_last_busy(&hda->dev);
+    pm_runtime_put_autosuspend(&hda->dev);
+#endif
+    pci_dev_put(hda);
+}
+
+static void nv_rs_pci_audio_pm_drain(struct nv_rs_pci *p)
+{
+    struct pci_dev *hda;
+
+    if (!p)
+        return;
+    mutex_lock(&p->audio_pm_lock);
+    hda = p->audio_pm_dev;
+    p->audio_pm_dev = NULL;
+    if (hda && p->audio_pm_refs > 0) {
+        p->audio_pm_refs = 0;
+        nv_rs_pci_hda_pm_put(p, hda);
+    } else {
+        p->audio_pm_refs = 0;
+        if (hda)
+            pci_dev_put(hda);
+    }
+    mutex_unlock(&p->audio_pm_lock);
+}
+
+/* Leaf lock (`audio_pm_lock`, never nested with `p->access`): wake sibling fn1 HDA
+ * on the 0->1 transition (enter == false) and allow autosuspend on 1->0 (enter == true).
+ * Removal refuses only wakes: nv_rs_pci_close_access() does not drain the holds, so a
+ * paired release must still drop its own. */
+int nv_rs_pci_audio_dynamic_power(struct nv_rs_pci *p, bool enter)
+{
+    int rc = 0;
+
+    if (!p)
+        return -ENODEV;
+
+    mutex_lock(&p->audio_pm_lock);
+    if (!enter && nv_rs_pci_is_removed(p)) {
+        rc = -ENODEV;
+        goto out;
+    }
+    if (!enter) {
+        struct pci_dev *hda = nv_rs_pci_hda_sibling_get(p->pdev);
+
+        /* Revalidate sibling identity: if fn1 was removed or re-enumerated as a new pci_dev,
+         * release the stale hardware hold while preserving outstanding logical wake counts. */
+        if (p->audio_pm_dev && hda != p->audio_pm_dev) {
+            struct pci_dev *old = p->audio_pm_dev;
+
+            p->audio_pm_dev = NULL;
+            if (p->audio_pm_refs > 0)
+                nv_rs_pci_hda_pm_put(p, old);
+            else
+                pci_dev_put(old);
+        }
+        if (p->audio_pm_refs >= NV_RS_PCI_AUDIO_PM_MAX_REFS) {
+            if (hda)
+                pci_dev_put(hda);
+            rc = -EBUSY;
+            goto out;
+        }
+        if (!hda)
+            goto count_wake;
+        if (hda == p->audio_pm_dev) {
+            pci_dev_put(hda);
+            goto count_wake;
+        }
+/* stock divergence SD-5247: default modules lack GPL-only HDA runtime PM. */
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME)
+#if defined(CONFIG_PM_SLEEP) || defined(NV_RS_PCI_HOST_FIXTURE)
+        if (hda->dev.power.is_suspended) {
+            pci_dev_put(hda);
+            goto count_wake;
+        }
+#endif
+        if (!pm_runtime_enabled(&hda->dev)) {
+            pci_dev_put(hda);
+            goto count_wake;
+        }
+        rc = pm_runtime_resume_and_get(&hda->dev);
+        if (rc < 0) {
+            pci_dev_put(hda);
+            if (rc == -EACCES)
+                rc = 0;
+            goto count_wake;
+        }
+        rc = nv_rs_modeset_audio_dynamic_power_get(
+            hda, p->audio_pm_codecs, sizeof(p->audio_pm_codecs) / sizeof(p->audio_pm_codecs[0]));
+        if (rc < 0) {
+            nv_rs_pci_hda_pm_put(p, hda);
+            goto out;
+        }
+        p->audio_pm_codec_count = rc;
+        p->audio_pm_dev = hda;
+        rc = 0;
+#else
+        pci_dev_put(hda);
+        rc = -EOPNOTSUPP;
+        goto out;
+#endif
+count_wake:
+        if (rc == 0)
+            p->audio_pm_refs++;
+    } else if (p->audio_pm_refs > 0) {
+        p->audio_pm_refs--;
+        if (p->audio_pm_refs == 0 && p->audio_pm_dev) {
+            struct pci_dev *hda = p->audio_pm_dev;
+
+            p->audio_pm_dev = NULL;
+            nv_rs_pci_hda_pm_put(p, hda);
+        }
+    }
+out:
+    mutex_unlock(&p->audio_pm_lock);
+    return rc;
+}
+
 /* Publish closure even if an in-flight access owns the mutex. The mapping and
  * DMA claims stay alive under their existing references and drain rules. */
 void nv_rs_pci_close_access(struct nv_rs_pci *p)
@@ -1422,6 +1591,7 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
             dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d); this PCI function remains pinned, and unbind alone did not drain DMA\n", error);
     }
     mutex_unlock(&p->access);
+    nv_rs_pci_audio_pm_drain(p);
 #ifndef NV_RS_PCI_HOST_FIXTURE
     nv_rs_pci_pm_runtime_err_stop(p);
 #endif
@@ -2037,6 +2207,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     }
 #endif
     mutex_init(&p->access);
+    mutex_init(&p->audio_pm_lock);
     mutex_init(&p->pramin);
     spin_lock_init(&p->aer_publish_lock);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))

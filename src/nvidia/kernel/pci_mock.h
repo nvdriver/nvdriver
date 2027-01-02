@@ -34,6 +34,7 @@ typedef uint64_t resource_size_t;
 #define U16_MAX UINT16_MAX
 #define U64_MAX UINT64_MAX
 #define PCI_BASE_CLASS_DISPLAY 3
+#define PCI_CLASS_MULTIMEDIA_HD_AUDIO 0x0403
 #define PCIBIOS_SUCCESSFUL 0
 #define PCI_DEVFN(slot,function) (((slot)<<3)|(function))
 #define DMA_BIT_MASK(bits) ((bits)==64?UINT64_MAX:((1ULL<<(bits))-1))
@@ -93,13 +94,42 @@ static inline u32 nv_rs_pci_gpu_id(struct nv_rs_pci *p) { (void)p; return 0; }
 static inline bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id) { (void)gpu_id; return true; }
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
-struct device {u64 mask,stream;bool locked;const void *dma_ops,*dma_range_map;bool iommu;};
+struct dev_pm_info {
+    bool is_suspended;
+    bool runtime_disabled;
+    int runtime_resume_error;
+    int runtime_usage;
+    unsigned int runtime_resume_calls;
+    unsigned int runtime_put_autosuspend_calls;
+    unsigned int runtime_mark_last_busy_calls;
+};
+struct device {u64 mask,stream;bool locked;const void *dma_ops,*dma_range_map;bool iommu;struct dev_pm_info power;};
 static inline const void *get_dma_ops(struct device *d) { return d->dma_ops; }
 static inline bool device_iommu_mapped(struct device *d) { return d->iommu; }
 static inline const void *iommu_get_domain_for_dev(struct device *d) { return d->iommu ? d : NULL; }
 /* This PCI-only fixture does not create an hwmon device. */
 static inline void nv_rs_hwmon_worker_stop(struct device *dev)
 { (void)dev; }
+static inline bool pm_runtime_enabled(struct device *d)
+{ return !d->power.runtime_disabled; }
+static inline int pm_runtime_resume_and_get(struct device *d)
+{
+    d->power.runtime_resume_calls++;
+    if (d->power.runtime_disabled)
+        return -EACCES;
+    if (d->power.runtime_resume_error)
+        return d->power.runtime_resume_error;
+    d->power.runtime_usage++;
+    return 0;
+}
+static inline void pm_runtime_mark_last_busy(struct device *d)
+{ d->power.runtime_mark_last_busy_calls++; }
+static inline void pm_runtime_put_autosuspend(struct device *d)
+{
+    assert(d->power.runtime_usage > 0);
+    d->power.runtime_put_autosuspend_calls++;
+    d->power.runtime_usage--;
+}
 static inline void device_lock(struct device *d)
 { assert(!d->locked); d->locked = true; }
 static inline bool device_trylock(struct device *d)
@@ -197,6 +227,34 @@ static inline void dma_free_coherent(struct device *dev, size_t len, void *cpu, 
 { (void)dev; (void)len; (void)address; kfree(cpu); }
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
 static void pci_dev_put(struct pci_dev*p){assert(p->references>1);p->references--;if(p==lookup_device)lookup_puts++;}
+#ifdef NV_RS_PCI_HOST_FIXTURE
+/* The modeset module is outside the PCI fixture. Model one codec and its device pin. */
+static struct device mock_hda_codec;
+static unsigned int mock_hda_codec_refs;
+
+static int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda,
+                                                          struct device **devs,
+                                                          unsigned int max_devs)
+{
+    assert(hda->dev.power.runtime_usage > 0 && max_devs > 0);
+    int rc = pm_runtime_resume_and_get(&mock_hda_codec);
+    if (rc < 0)
+        return rc;
+    mock_hda_codec_refs++;
+    devs[0] = &mock_hda_codec;
+    return 1;
+}
+
+static void nv_rs_modeset_audio_dynamic_power_put(struct device **devs, unsigned int count)
+{
+    if (!count)
+        return;
+    assert(count == 1 && devs[0] == &mock_hda_codec && mock_hda_codec_refs);
+    pm_runtime_put_autosuspend(devs[0]);
+    mock_hda_codec_refs--;
+    devs[0] = NULL;
+}
+#endif
 static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,unsigned int devfn){
  assert(domain>=0&&bus<=255&&devfn<=255);lookup_calls++;
 #if defined(NV_RS_PCI_TEST_RELAXED_ORDERING) || defined(NV_RS_PCI_TEST_SRIOV)

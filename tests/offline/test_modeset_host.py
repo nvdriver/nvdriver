@@ -1622,7 +1622,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h;
         *tu = 32; *wm = 8; *hb = 64; *vb = 64; return 0;
     }
-    unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *h, struct device **d, unsigned int m) {
+    int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *h, struct device **d, unsigned int m) {
         (void)h; (void)d; (void)m; return 0;
     }
     void nv_rs_modeset_audio_dynamic_power_put(struct device **d, unsigned int c) { (void)d; (void)c; }

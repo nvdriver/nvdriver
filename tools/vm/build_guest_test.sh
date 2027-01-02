@@ -66,6 +66,7 @@ for source in entry_gate acpi_power_adapter pci_adapter pci_dma_retention dma_ad
 done
 copy_if_changed "$ROOT/kernel-open/nvidia/dma_context_storage.h" "$OUT/dma_context_storage.h"
 copy_if_changed "$ROOT/kernel-open/nvidia/firmware_store.h" "$OUT/firmware_store.h"
+copy_if_changed "$ROOT/kernel-open/nvidia/modeset_iface_exports.h" "$OUT/modeset_iface_exports.h"
 copy_if_changed "$ROOT/kernel-open/nvidia/hwmon_adapter.h" "$OUT/hwmon_adapter.h"
 copy_if_changed "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$OUT/gpu_bridge.h"
 copy_if_changed "$ROOT/kernel-open/nvidia/system_memory_bridge.h" "$OUT/system_memory_bridge.h"
