@@ -261,8 +261,8 @@ fn vfe(vb: &Vbios<'_>) -> Option<Vfe> {
     }
     // [O] stock's count is every non-zero entry, and the serializers index entries
     // 0..count, which is only right for a table with no type-0 gaps (as on the reference
-    // VBIOS). How stock lays out a sparse table is unknown, so refuse one. The dependency
-    // masks are 64-bit.
+    // VBIOS). How stock lays out a sparse table is unknown, so refuse one (stock divergence
+    // SD-5250b). The dependency masks are 64-bit.
     v.ne = contiguous_count(v.equ_n, |k| vb.b(v.equ(k)))?;
     if v.ne > 128 || contiguous_count(v.var_n, |k| vb.b(v.var(k))).is_none() {
         return None;
@@ -575,7 +575,8 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         while i < n {
             if vb.b(r)? != 0xff {
                 // Present entries must come first: the named indices below and the records
-                // number entries by VBIOS position, so a present entry after a gap is refused.
+                // number entries by VBIOS position, so a present entry after a gap is refused
+                // (stock divergence SD-5250b).
                 if i != valid {
                     return None;
                 }
@@ -711,7 +712,7 @@ fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     if es < 2 {
         return None;
     }
-    let (mut count, mut mask) = (0usize, 0u32);
+    let (mut slots, mut mask) = (0u16, 0u32);
     let mut i = 0;
     while i < n {
         let d = t + hs + i * es;
@@ -721,9 +722,10 @@ fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
             if i >= 32 {
                 return None;
             }
-            count += 1;
-            // [O] GP100: stock counts every present entry but fills only the device types it
-            // drives (INA3221 0x4e, and 0x45 as on GV100); 0x44 and 0x98 entries stay empty.
+            // The header spans to the highest present entry, so a slot above a gap is inside it.
+            slots = (i + 1) as u16;
+            // [O] GP100: stock's count includes the present entries it leaves empty: it fills only
+            // the device types it drives (INA3221 0x4e, and 0x45 as on GV100), not 0x44 and 0x98.
             if i2c_emits(ty) {
                 let e = 0x10 + i * 0x10;
                 o.u32(e, u32::from(ty))?; // device type (0x4e INA3221, 0x45 ...)
@@ -736,7 +738,7 @@ fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         }
         i += 1;
     }
-    o.e32_header(0x2a, count as u16, mask, 2) // [O] byte 6 = 2
+    o.e32_header(0x2a, slots, mask, 2) // [O] byte 6 = 2
 }
 
 fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {

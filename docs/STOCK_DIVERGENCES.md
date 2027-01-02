@@ -7121,6 +7121,35 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/gp10x_boost3_governor.rs`.
 - **Status:** open (standalone core module; runtime wiring follows `#3845`).
 
+### SD-5250: the board power cap of a GP100 is kept by a host-side governor, not by the PMU's power policies
+
+- **Stock:** the PMU firmware keeps the cap with the PMGR power policies (class `0x29`) that RM builds from the VBIOS;
+  the group is in the stock 580.196.07 super-surface read back from two Tesla P100-PCIE-16GB.
+- **nvdriver:** `Governor::tick` takes one board power reading a second and moves a ceiling over the clock plan's rungs
+  one rung at a time: down when the mean of 5 readings is over the cap, up after 20 s (120 s into the rung last left for
+  being over) at least 10 W below it. It never goes below the floor rung and holds the ceiling when readings are lost.
+  Nothing calls it at runtime yet.
+- **Why:** stock's power policies halt the PMU firmware under nvdriver's clock plan (`gp100_power_cap.rs`, module
+  comment).
+- **Stock's likely reason:** Guess: the PMU samples power and changes clocks without a round trip through the host.
+- **Suspect it when:** once it is wired up, a P100 with `nvidia-smi -pl` below the default stays over the cap for several
+  seconds after a load step, is slow to raise its clocks again, or stays over the cap at the floor rung.
+- **Code:** `src/nvidia/src/gpu/gp100_power_cap.rs` (`Governor::tick`), comment `stock divergence SD-5250`.
+- **Status:** open (standalone core module, not run on hardware).
+
+### SD-5250b: sparse VFE and VPSTATE tables of a GP100 are refused
+
+- **Stock:** 580.196.07 builds both groups from the VBIOS. The two recorded Tesla P100-PCIE-16GB (VBIOS 86.00.41.00.06)
+  have no present entry after an absent one, so how stock lays out such a table is not known.
+- **nvdriver:** `emit` returns `None` for the VFE variable and equation groups when a non-zero type follows a type 0
+  entry, and for the VPSTATE group when a present entry follows an absent (`0xff`) one.
+- **Why:** the records, masks and named indices number entries by VBIOS position; a guessed layout could make the PMU
+  read the wrong object.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** `emit` refuses class `0x19`, `0x1a` or `0x1b` on a GP100 board with another VBIOS.
+- **Code:** `src/nvidia/src/gpu/gp100_pmu_tables.rs` (`vfe`, `vpstate`), comments `stock divergence SD-5250b`.
+- **Status:** open (no runtime caller yet).
+
 
 ### SD-2373: GV100 compute preemption mode is opt-in and GFXP is refused
 

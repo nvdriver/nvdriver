@@ -2,7 +2,8 @@
 //! of the application clock limit (module parameter `gp100_pwr_cap`, report 41).
 //!
 //! NVIDIA's own power policies (PMGR class 0x29) halt the PMU firmware under our plan (report 37
-//! addendum B), so the cap is kept by the host: from the board power NVIDIA's firmware measures
+//! addendum B), so the cap is kept by the host (stock divergence SD-5250): from the board power
+//! NVIDIA's firmware measures
 //! (the 1 s PMGR status reading, `gp100_pmgr`, or the INA3221 readings over `gp100_pmu_i2c`),
 //! the governor lowers a ceiling over the plan's rungs one rung at a time, and the application
 //! clock limit's own checked moves

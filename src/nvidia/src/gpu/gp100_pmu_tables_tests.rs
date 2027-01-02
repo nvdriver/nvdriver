@@ -133,6 +133,8 @@ fn pwr_sensors_name_their_i2c_device_by_vbios_index() {
     assert_eq!(sensors[0x20 + 0x3f0 + 0x0c], 2);
     // The I2C slots are the VBIOS indices too: slot 0 absent, slots 1 and 2 hold the devices.
     let i2c = run(&rom, 0x2a).expect("the I2C devices");
+    // The header spans 3 slots (highest present index + 1), not the 2 present entries.
+    assert_eq!(u16::from_le_bytes([i2c[4], i2c[5]]), 3);
     assert_eq!(i2c[8], 0b110);
     assert_eq!(u32_at(&i2c, 0x10), 0);
     assert_eq!(u32_at(&i2c, 0x20), 0x4e);
