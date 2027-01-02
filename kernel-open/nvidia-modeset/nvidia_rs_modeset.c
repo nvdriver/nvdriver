@@ -9800,8 +9800,8 @@ static bool kms_dp_edid_identity_matches_locked(struct nv_rs_kms_device *dev,
 /* Probe and hotplug. Reads 0x000e, then the 16-byte block at 0x2200 when bit 7
  * is set and at 0x0000 otherwise (parseAndReadCaps). Diagnostic rate/lane bytes
  * come from that same block; the unused side is not read on this path.
- * A failure of either read installs populateFakeDpcd's HBR3 x4 and drops a
- * previous sink, except while dp_link_down_mask is set (DPMS D3 sleep) with an
+ * A failure of either read, or a block kms_dp_caps_block_valid() refuses,
+ * installs populateFakeDpcd's HBR3 x4 and drops a previous sink, except while dp_link_down_mask is set (DPMS D3 sleep) with an
  * unchanged unplug sequence, where a previously live sink slot and its optional
  * 0x02211/DSC/FEC/UHBR/EDID-WAR fields are preserved across failed probes only
  * when the sink identity (16-byte primary DPCD block + readable EDID bytes 8..15)
@@ -9813,7 +9813,8 @@ static bool kms_dp_edid_identity_matches_locked(struct nv_rs_kms_device *dev,
  * is older than the latest connection observation is dropped.
  * stock divergence SD-22: notifyHPD(true) now retries primary DPCD reads up to
  * 3 times (4 total attempts, matching stock dp_configcaps.cpp faultyRetries=3),
- * while notifyHPD(false) still stores fake DPCD without probing REV. */
+ * while notifyHPD(false) still stores fake DPCD without probing REV. A revision-0
+ * block counts as a failed read. */
 static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 					    bool connected, u32 gen)
 {
@@ -9824,6 +9825,7 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 	u8 aux_rd = 0U, block[16];
 	u8 lttpr[3];
 	bool aux_rd_ok = false, base_ok = false, ext_ok = false, block_ok = false, ext_block = false;
+	bool block_valid = false;
 	u32 bw, lanes;
 
 	kms_dp_sink_make_fake(&slot);
@@ -9851,7 +9853,8 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 			block_ok = kms_dp_aux_transfer_gsp(dev, dpy_id,
 							   ext_block ? NV_DPCD14_EXTENDED_REV : NV_DPCD_REV,
 							   block, sizeof(block), false);
-			if (block_ok)
+			block_valid = block_ok && kms_dp_caps_block_valid(block);
+			if (block_valid)
 				break;
 		}
 		if (kms_dp_keep_live_caps_while_asleep(dev, dpy_id, gen))
@@ -9864,8 +9867,19 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 		return;
 	}
 	slot.aux_rd = aux_rd;
+	if (block_ok && ext_block) {
+		slot.ext_bw = block[1];
+		slot.ext_lanes = block[2];
+		slot.ext_ok = 1U;
+		ext_ok = true;
+	} else if (block_ok) {
+		slot.base_bw = block[1];
+		slot.base_lanes = block[2];
+		slot.base_ok = 1U;
+		base_ok = true;
+	}
 	slot.ext_block = ext_block ? 1U : 0U;
-	if (!block_ok) {
+	if (!block_valid) {
 		kms_dp_log_caps(dev, dpy_id, aux_rd, ext_block, slot.base_bw, slot.base_lanes,
 				base_ok, slot.ext_bw, slot.ext_lanes, ext_ok,
 				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
@@ -9875,17 +9889,6 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 		slot.ext_block = ext_block ? 1U : 0U;
 		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
-	}
-	if (ext_block) {
-		slot.ext_bw = block[1];
-		slot.ext_lanes = block[2];
-		slot.ext_ok = 1U;
-		ext_ok = true;
-	} else {
-		slot.base_bw = block[1];
-		slot.base_lanes = block[2];
-		slot.base_ok = 1U;
-		base_ok = true;
 	}
 
 	memcpy(slot.cap_block, block, sizeof(slot.cap_block));

@@ -184,6 +184,7 @@ static bool mock_aux_0e_fail = false;
 static u32  mock_aux_0e_fail_n = 0;
 static bool mock_aux_ext_caps_fail = false;
 static u32  mock_aux_base_caps_fail_n = 0;
+static u32  mock_caps_zero_reads = 0U;     /* receiver-cap blocks acknowledged as all zeros */
 static bool mock_flush_enter_fail = false;
 static bool mock_flush_exit_fail = false;
 static u32  mock_dp_ctrl_err = 0;
@@ -245,6 +246,7 @@ static void reset_mock(void) {
     mock_aux_0e_fail_n = 0;
     mock_aux_ext_caps_fail = false;
     mock_aux_base_caps_fail_n = 0;
+    mock_caps_zero_reads = 0U;
     mock_flush_enter_fail = false;
     mock_flush_exit_fail = false;
     mock_dp_ctrl_err = 0;
@@ -284,6 +286,18 @@ static void reset_dev_masks(struct nv_rs_kms_device *dev) {
     dev->dsc_teardown_fec_ready_mask = 0;
     memset(dev->dp_sink, 0, sizeof(dev->dp_sink));
     dp_notify_lt = false;
+}
+
+/* 16-byte receiver-cap block (DPCD 0x00000 or 0x02200), revision 1.4 unless a zero read is due. */
+static void mock_fill_caps_block(u8 *data, const u8 *rate_lanes) {
+    memset(data, 0, 16);
+    if (mock_caps_zero_reads > 0U) {
+        mock_caps_zero_reads--;
+        return;
+    }
+    data[0] = 0x14U;
+    data[1] = rate_lanes[0];
+    data[2] = rate_lanes[1];
 }
 
 static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 size) {
@@ -363,9 +377,7 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
                     mock_aux_base_caps_fail_n--;
                     return 0x1fU;
                 }
-                memset(p + 0x14, 0, 16);
-                p[0x15] = mock_dpcd_01[0];
-                p[0x16] = mock_dpcd_01[1];
+                mock_fill_caps_block(p + 0x14, mock_dpcd_01);
             } else if (addr == 0x00001U) {
                 assert(nbytes == 2U);
                 memcpy(p + 0x14, mock_dpcd_01, 2);
@@ -373,9 +385,7 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
                 assert(nbytes == 16U);
                 if (mock_aux_ext_caps_fail)
                     return 0x1fU;
-                memset(p + 0x14, 0, 16);
-                p[0x15] = mock_dpcd_2201[0];
-                p[0x16] = mock_dpcd_2201[1];
+                mock_fill_caps_block(p + 0x14, mock_dpcd_2201);
             } else if (addr == 0x02201U) {
                 assert(nbytes == 2U);
                 if (mock_aux_ext_caps_fail)
@@ -647,6 +657,19 @@ static void seed_dp_sink(struct nv_rs_kms_device *dev, u32 dpy) {
 
     kms_dp_refresh_sink_caps_gsp(dev, dpy, true, gen);
     clear_rm_log();
+}
+
+/* Refreshes dpy and returns how often the extended receiver-cap block was read. */
+static u32 refresh_count_ext_reads(struct nv_rs_kms_device *dev, u32 dpy) {
+    u32 gen = kms_dp_sink_begin_obs(dev, dpy);
+    u32 reads = 0U;
+
+    clear_rm_log();
+    kms_dp_refresh_sink_caps_gsp(dev, dpy, true, gen);
+    for (u32 i = 0U; i < log_n; i++)
+        if (log_ev[i].cmd == NV0073_CMD_DP_AUXCH_CTRL && log_ev[i].arg1 == 0x2200U)
+            reads++;
+    return reads;
 }
 
 int c_test_main(void) {
@@ -1148,6 +1171,37 @@ int c_test_main(void) {
     assert(log_n == 4U);
     assert(log_ev[1].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && log_ev[1].arg0 == 1U);
     assert(log_ev[2].cmd == NV0073_CMD_DP_CTRL && log_ev[2].arg1 == 0x1e04U);
+
+    /* 8e2. SD-22: a receiver-cap block acknowledged as all zeros (revision 0) is a
+     * failed read. One such answer is read again and the real caps go live; a sink asleep
+     * in D3 keeps its live slot; four in a row install fake HBR3 x4 instead of live
+     * HBR x 0 lanes. */
+    reset_mock();
+    reset_dev_masks(&dev);
+    mock_dpcd_0e = 0x80U;
+    mock_dpcd_2201[0] = 0x14U;
+    mock_dpcd_2201[1] = 0xc4U;
+    mock_caps_zero_reads = 1U;
+    dpcd_caps_logs = 0;
+    assert(refresh_count_ext_reads(&dev, 0x2000U) == 2U && mock_caps_zero_reads == 0U);
+    assert(dev.dp_sink[13].state == KMS_DP_SINK_LIVE);
+    assert(dev.dp_sink[13].bw == 0x14U && dev.dp_sink[13].lanes == 4U);
+    assert(dpcd_caps_logs == 1U);
+    dev.dp_link_down_mask = 0x2000U;
+    mock_caps_zero_reads = 1U;
+    assert(refresh_count_ext_reads(&dev, 0x2000U) == 1U && mock_caps_zero_reads == 0U);
+    assert(dev.dp_sink[13].state == KMS_DP_SINK_LIVE);
+    assert(dev.dp_sink[13].bw == 0x14U && dev.dp_sink[13].lanes == 4U);
+    dev.dp_link_down_mask = 0U;
+    reset_mock();
+    reset_dev_masks(&dev);
+    mock_dpcd_0e = 0x80U;
+    mock_caps_zero_reads = 4U;
+    dpcd_caps_logs = 0;
+    assert(refresh_count_ext_reads(&dev, 0x2000U) == 4U && mock_caps_zero_reads == 0U);
+    assert(dev.dp_sink[13].state == KMS_DP_SINK_FAKE);
+    assert(dev.dp_sink[13].bw == KMS_DP_FAKE_LINK_BW && dev.dp_sink[13].lanes == KMS_DP_FAKE_LANES);
+    assert(dpcd_caps_logs == 1U);
 
     /* 8f. A failed caps read installs fake HBR3 and still trains 4K60 uncompressed.
      * A successful read of rate/lanes 0x00/0x00 is live HBR x 0 lanes (stock's unknown
@@ -5928,9 +5982,11 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *params, u32 size) {{
         if (addr == NV_DPCD14_TRAINING_AUX_RD_INTERVAL) {{
             p[0x14] = mock_dpcd_0e;
         }} else if (addr == NV_DPCD_REV) {{
+            p[0x14] = 0x14U;
             p[0x15] = mock_dpcd_01[0];
             p[0x16] = mock_dpcd_01[1];
         }} else if (addr == NV_DPCD14_EXTENDED_REV) {{
+            p[0x14] = 0x14U;
             p[0x15] = mock_dpcd_2201[0];
             p[0x16] = mock_dpcd_2201[1];
         }} else if (addr == NV_DPCD_MAX_LINK_RATE || addr == NV_DPCD14_EXTENDED_MAX_LINK_RATE) {{

@@ -46,6 +46,23 @@ int main(void) {
     assert(kms_dp_exact_lanes(0x08U) == 4U);
     assert(kms_dp_exact_lanes(0x03U) == 1U);
 
+    /* SD-22: an acknowledged block of zeros (seen on a BenQ EX2780Q at probe) or any
+     * revision-0 block is a failed read. A block with a revision keeps stock's parse,
+     * 0 lanes included. */
+    {
+        static const uint8_t zeros[16];
+        static const uint8_t dp14[16] = { 0x14U, 0x14U, 0xc4U };
+        static const uint8_t rev0[16] = { 0x00U, 0x14U, 0xc4U };
+        static const uint8_t lanes0[16] = { 0x14U, 0x14U, 0xc0U };
+        static const uint8_t dp11_x1[16] = { 0x11U, 0x06U, 0x01U };
+
+        assert(!kms_dp_caps_block_valid(zeros));
+        assert(!kms_dp_caps_block_valid(rev0));
+        assert(kms_dp_caps_block_valid(lanes0));
+        assert(kms_dp_caps_block_valid(dp14));
+        assert(kms_dp_caps_block_valid(dp11_x1));
+    }
+
     assert(kms_dp_map_phy_repeater(0x00U) == 0U);
     assert(kms_dp_map_phy_repeater(0x80U) == 1U);
     assert(kms_dp_map_phy_repeater(0x40U) == 2U);

@@ -112,6 +112,15 @@ static inline uint32_t kms_dp_exact_lanes(uint8_t raw)
 	return 1U;
 }
 
+/* No DisplayPort receiver has DPCD revision 0 (Linux drm_dp_read_dpcd_caps
+ * refuses it too), so an acknowledged capability block with it counts as a failed
+ * read. stock divergence SD-22: parseAndReadCaps in the open-source 580.196.07
+ * keeps the block; not checked against the closed 580.178.04 binary. */
+static inline bool kms_dp_caps_block_valid(const uint8_t *block)
+{
+	return block[0] != 0U;
+}
+
 /* DPCD F0002h. Stock mapPhyRepeaterVal covers 0x80..0x04 (1..6); else 0. */
 static inline uint32_t kms_dp_map_phy_repeater(uint8_t raw)
 {

@@ -3628,11 +3628,15 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_ctrl_train`, `kms_dp_ornament_cmd`).
 - **Status:** open.
 
-### SD-22: disconnected DP probes store fake DPCD without reading `NV_DPCD_REV`
+### SD-22: disconnected DP probes store fake DPCD without reading `NV_DPCD_REV`, and a revision-0 block counts as failed
 - **Stock:** `DPCDHALImpl::notifyHPD(true)` (`dp_configcaps.cpp:1014-1054` in 580.105.08, `:1150-1169` in 620.73.04)
   calls `parseAndReadCaps` and, while `dpcdOffline`, tries again up to 3 times (4 attempts total).
   `notifyHPD(false)` reads `NV_DPCD_REV` (16 AUX retries) and calls `populateFakeDpcd` only when that read fails.
-- **nvdriver:** probe and hotplug now run 1 initial attempt plus up to 3 retries (4 total attempts, matching stock
+  `parseAndReadCaps` keeps an acknowledged capability block whose revision byte is 0 (open-source 580.196.07; not
+  checked against the closed 580.178.04 binary).
+- **nvdriver:** an acknowledged capability block whose revision byte is 0 counts as a failed primary read; a block
+  with a revision keeps stock's parse, lane count 0 included.
+  Probe and hotplug now run 1 initial attempt plus up to 3 retries (4 total attempts, matching stock
   `faultyRetries = 3`) on the primary DPCD reads (`0x000e` and the 16-byte capability block at `0x2200` or `0x0000`)
   before installing fake DPCD (revision 1.1, HBR3 x4, the `populateFakeDpcd` ceiling) and dropping the previous slot.
   While `dp_link_down_mask` is set (DPMS D3 sleep) with an unchanged per-display unplug sequence (`dp_unplug_seq[bit]`,
@@ -3648,16 +3652,22 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   OFF, DPCD `0x202`..`0x204` (lane status) on DPMS ON lost-link checks, and the DSC and FEC enables.
 - **Why:** the connected-sink retry gap is now closed to match stock's `faultyRetries = 3` for slow-settling eDP/LG
   panels (not yet re-verified on physical hardware); disconnected displays intentionally skip the 16-retry `REV` probe
-  to avoid unnecessary AUX timeouts on empty ports.
+  to avoid unnecessary AUX timeouts on empty ports. Stock reads the caps only on a long HPD pulse; nvdriver also reads
+  them on every connector probe, so a transient answer reaches it far more often. On an RTX 3070 with a BenQ EX2780Q,
+  a probe in 2 of 56 Sway starts got an acknowledged block of zeros (`ext 0x00/0x00 -> bw 0x0a lanes 0 live`) and
+  every mode then failed validation; once, the next probe read `0x14/0xc4` again. No DisplayPort receiver has DPCD
+  revision 0, and the Linux DP helpers (`drm_dp_read_dpcd_caps`) refuse it.
 - **Stock's likely reason:** `dp_configcaps.cpp:1018-1028` states that `notifyHPD(false)` checks whether DPCD is still
   alive and otherwise populates fake DPCD for EDID-locked fake devices (no real DPCD); for `notifyHPD(true)`,
   `:1038-1044` cites slow-settling eDP and LG panels needing up to 3 retries.
 - **Suspect it when:** a disconnected port with a live AUX responder is marked fake without checking `NV_DPCD_REV`, or
-  a mode that needs DSC is rejected with `live` caps because an optional DSC/FEC read failed.
+  a mode that needs DSC is rejected with `live` caps because an optional DSC/FEC read failed, or a sink that really
+  reports revision 0 is driven at the fake ceiling (the caps line ends in `fake` but still shows the bytes read).
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_locked`,
   `kms_dp_load_asleep_live_sink`, `kms_dp_edid_identity_matches_locked`, `kms_dp_refresh_sink_caps_gsp`,
   comment `stock divergence SD-22`), `kernel-open/nvidia-modeset/dp_sink_caps.h`.
-- **Status:** partially closed (connected `notifyHPD(true)` 3-retry loop implemented; disconnected `REV` probe still open).
+- **Status:** partially closed (connected `notifyHPD(true)` 3-retry loop implemented; disconnected `REV` probe and the
+  revision-0 rule still open).
 
 ### SD-4854: DisplayPort/eDP DPMS propagates errors, guards shared SORs, honors full u16 wake timeout in one retry layer, skips DP 1.0 ON reads, and omits post-wake Adaptive-Sync
 
