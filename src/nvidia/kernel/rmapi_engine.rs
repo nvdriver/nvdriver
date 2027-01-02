@@ -23710,6 +23710,10 @@ mod tests {
         for (arch, nonstall) in PASCALS_WITH_EVENTS.into_iter().zip([0x1020, 0x1420]) {
             let gpu = ColdOwner::new(arch, 3, false);
             assert_eq!(gpu.enabled(), [0, nonstall]);
+            gpu.irq.0.with(|m| m.reg_writes.clear());
+            assert_eq!(gpu.interrupt(|_| {}), crate::irq::NONE);
+            assert_eq!(gpu.posted(), [0; 3]);
+            assert_eq!(gpu.irq.0.with(|m| m.reg_writes.clone()), [(0x8_8704, 0)]);
             assert_eq!((gpu.interrupt(|p| p.gr = 2), gpu.posted()), (crate::irq::HANDLED, [0, 1, 0]));
             assert!(!gpu.eng.pfifo_saved);
         }

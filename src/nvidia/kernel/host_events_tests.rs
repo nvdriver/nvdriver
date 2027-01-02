@@ -1092,7 +1092,7 @@ fn top_shared_gr_and_ce_bit_is_not_masked_when_one_source_clears() {
         let e = top_slot(owner, owner + 0x100, 1 << 12, 12, 12);
         // SAFETY: the slot belongs to this test until the guard drops.
         let e = unsafe { &*e };
-        assert!(e.top(), "{gr} {ce}");
+        assert_eq!(e.top(), Some(true), "{gr} {ce}");
         assert_eq!(e.pending.load(Ordering::Acquire), slot, "{gr} {ce}");
         assert_eq!(fault_written(PMC_INTR_EN_CLEAR_NONSTALL), None, "{gr} {ce}: nothing masked");
         assert_eq!(e.stuck.load(Ordering::Acquire) & 1 << 12, 0, "{gr} {ce}");
@@ -1107,7 +1107,7 @@ fn top_shared_gr_and_ce_bit_is_not_masked_when_one_source_clears() {
     let _guard = TopGuard(0x7a80);
     let e = top_slot(0x7a80, 0x7b80, 1 << 12, 12, 12);
     // SAFETY: as above.
-    assert!(unsafe { (*e).top() });
+    assert_eq!(unsafe { (*e).top() }, Some(true));
     assert_eq!(fault_written(PMC_INTR_EN_CLEAR_NONSTALL), Some(1 << 12));
 }
 
@@ -1123,9 +1123,12 @@ fn top_rejects_pri_fault_word_on_nonstall_status() {
     let e = top_slot(0x7100, 0x7200, 1 << 1, 1, u32::MAX);
     // SAFETY: the slot belongs to this test until the guard drops.
     assert!(
-        !unsafe { (*e).top() },
+        unsafe { (*e).top() }.is_none(),
         "a faulted non-stall word claims nothing"
     );
+    // SAFETY: the same standalone slot is live until the guard drops.
+    assert_eq!(unsafe { top(e.cast(), 0) }, NONE);
+
     assert_eq!(fault_writes(), [], "a faulted non-stall word writes nothing");
     // SAFETY: as above.
     assert_eq!(unsafe { (*e).pending.load(Ordering::Acquire) }, 0);
@@ -1143,7 +1146,7 @@ fn top_rejects_pri_fault_word_on_gr_nonstall_status() {
     let _guard = TopGuard(0x7300);
     let e = top_slot(0x7300, 0x7400, 1 << 12, 12, u32::MAX);
     // SAFETY: the slot belongs to this test until the guard drops.
-    assert!(unsafe { (*e).top() }, "the non-stall interrupt is still claimed");
+    assert_eq!(unsafe { (*e).top() }, Some(true));
     // SAFETY: as above.
     assert_eq!(
         unsafe { (*e).pending.load(Ordering::Acquire) },
@@ -1173,7 +1176,7 @@ fn top_rejects_pri_fault_word_on_ce_intr_status() {
     let _guard = TopGuard(0x7500);
     let e = top_slot(0x7500, 0x7600, 1 << 13, u32::MAX, 13);
     // SAFETY: the slot belongs to this test until the guard drops.
-    assert!(unsafe { (*e).top() }, "the non-stall interrupt is still claimed");
+    assert_eq!(unsafe { (*e).top() }, Some(true));
     // SAFETY: as above.
     assert_eq!(
         unsafe { (*e).pending.load(Ordering::Acquire) },
