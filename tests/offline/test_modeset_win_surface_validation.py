@@ -295,6 +295,8 @@ static void ca_restore_boot(struct nv_rs_kms_device *d, u32 h, const struct ca_b
     (void)d; (void)h; (void)b;
 }
 static void ca_independent_core_update(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }
+static void ca_release_firmware_sors(struct nv_rs_kms_device *d, u32 h, u32 s) { (void)d; (void)h; (void)s; }
+static void ca_assign_own_tile(struct nv_rs_kms_device *d, u32 h, u32 s) { (void)d; (void)h; (void)s; }
 __KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB__
 static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; }
 __KMS_DP_SLEEP_RESTORE_STUBS__

@@ -9399,12 +9399,14 @@ static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)
 }
 
 /* The GOP can leave a core-to-window interlock set. Our independent
- * updates have no matching interlocked window update (NVCA7D 0x218/21c).
- * Clear both fields before the first detach and the following modeset. */
+ * updates have no matching interlocked window update (NVCA7D 0x218/21c),
+ * so the core channel would stall on the first UPDATE.
+ * Clear both fields before every detach and modeset. */
 static void ca_independent_core_update(struct nv_rs_kms_device *dev, u32 head)
 {
 #ifdef __KERNEL__
-	if (dev->ca_boot_dpy && (head == dev->ca_boot_head || ca_multi)) {
+	(void)head;
+	if (dev->caps.core_channel_class == 0xca7dU) {
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x218U, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x21cU, 0U);
 	}
@@ -9412,6 +9414,47 @@ static void ca_independent_core_update(struct nv_rs_kms_device *dev, u32 head)
 	(void)dev;
 	(void)head;
 #endif
+}
+
+/* The GOP can also leave its own SOR on the head. A mode set that attaches
+ * another SOR then gives the head two outputs: the engine refuses the UPDATE
+ * (Xid 56) and keeps scanning out the GOP's mode. Detach every other SOR that
+ * `head` owns alone, in the same UPDATE as the attach of `sor`. */
+static void ca_release_firmware_sors(struct nv_rs_kms_device *dev, u32 head, u32 sor)
+{
+	u32 i, count = dev->caps.max_sors ? dev->caps.max_sors : 4U;
+
+	if (dev->caps.core_channel_class != 0xca7dU)
+		return;
+	for (i = 0; i < count && i < 4U; i++) {
+		u32 reg = NVDISP_CORE_SOR_SET_CTRL_BASE + i * 0x20U;
+
+		if (i != sor && (readl(dev->disp_bar0 + reg) & 0xffU) == (1U << head))
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, reg, 0U);
+	}
+}
+
+/* CA7D: the GOP can give its head more than one tile, for example tile 1 of head 1. Two heads on one tile are refused
+ * (Xid 56) or hang the engine (stock EvoInitWindowMappingCA). Each head gets the tile and the physical window of its
+ * own number here, the hardware default, and so does every head that is off and holds the tile of `head`. The opt-in
+ * takeover (ca_sst, ca_multi) keeps the tiles of the GOP and picks others. Stock divergence SD-5694. */
+static void ca_assign_own_tile(struct nv_rs_kms_device *dev, u32 head, u32 hdisplay)
+{
+	u32 i;
+
+	if (dev->caps.core_channel_class != 0xca7dU || dev->ca_boot_dpy)
+		return;
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		u32 tiles = NVDISP_CORE_HEAD_BASE + i * 0x800U + 0x60U;
+		u32 window = NVDISP_CORE_WIN_SET_CTRL_BASE + i * 0x80U + 0x14U;
+
+		if (i != head && (dev->heads[i].hw_active ||
+				  !((readl(dev->disp_bar0 + tiles) | readl(dev->disp_bar0 + window)) & (1U << head))))
+			continue;
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, tiles, 1U << i);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, window, 1U << i);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x6000U + i * 0x200U, i == head ? hdisplay << 16 : 0U);
+	}
 }
 
 /* The boot head of the opt-in takeover (ca_sst) before the takeover: its window shows the firmware's surface. Not a head
@@ -10732,9 +10775,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 						   hs->hw_dsc_enabled, &hs->pending_dsc_plan))
 				link_rc = -EIO;
 		}
+		/* 120 bytes of it for ca_release_firmware_sors (3 methods) and ca_assign_own_tile (12). */
 		if (link_rc == 0 && !adopted &&
 		    !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
-					 hs->pending_dsc_plan.dsc_enabled ? 720U : 400U)) {
+					 hs->pending_dsc_plan.dsc_enabled ? 840U : 520U)) {
 			if (dp_was_link_down &&
 			    !kms_dp_link_down_test(dev, commit->dpy_id) &&
 			    !kms_dp_dpy_owned_by_other_head(dev, hs, commit->dpy_id))
@@ -10779,6 +10823,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x6000U + tile * 0x200U,
 							(u32)m->hdisplay << 16);
 		}
+		ca_assign_own_tile(dev, head, m->hdisplay);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, head & 0xfU);
 		/* The primary plane advertises packed RGB at 2, 4 and 8 bytes per pixel. */
@@ -10796,6 +10841,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF +
 				win * 0x80U, is_c57d_plus ? 0x10110000U | ((m->hdisplay + 22U) & 0x7fffU)
 							  : 0x00120000U);
+		ca_release_firmware_sors(dev, head, sor);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U,
 				((sor_proto & 0xfU) << 8) | (1U << head));

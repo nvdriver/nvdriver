@@ -930,6 +930,8 @@ struct ca_boot_state { u32 sor, window, display, cursor; };
 static int ca_secondary_tile(void *c, u32 h, u32 w) { (void)c; (void)h; (void)w; return 0; }
 static void ca_restore_boot(struct nv_rs_kms_device *d, u32 h, const struct ca_boot_state *b) { (void)d; (void)h; (void)b; }
 static void ca_independent_core_update(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }
+static void ca_release_firmware_sors(struct nv_rs_kms_device *d, u32 h, u32 s) { (void)d; (void)h; (void)s; }
+static void ca_assign_own_tile(struct nv_rs_kms_device *d, u32 h, u32 s) { (void)d; (void)h; (void)s; }
 static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy, bool audio_returns) {
     (void)dpy; (void)audio_returns;
     d->heads[h].hw_active = false;
