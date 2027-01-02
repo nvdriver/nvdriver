@@ -220,11 +220,19 @@ impl Image {
         table[var(1) + 9] = 0;
         table[var(1) + 10] = 2;
         table[var(1) + 11] = 3;
-        for (i, a, b, flags, raw, scale) in [
-            (2usize, 0x07u8, 0x08u8, 2u8, 0x1234u16, 0x1000u32),
-            (3, 0x09, 0x0a, 0, 0x2345, 0x2000),
-            (4, 0x0e, 0x0f, 0, 0x3456, 0x3000),
-            (5, 0x0b, 0x07, 2, 0x4567, 0x4000),
+        for (i, a, b, flags, raw, scale, offset) in [
+            (
+                2usize,
+                0x07u8,
+                0x08u8,
+                2u8,
+                0xfffe_1234u32,
+                0x1000u32,
+                -100i32,
+            ),
+            (3, 0x09, 0x0a, 1, 0x2345, 0x2000, 100),
+            (4, 0x0e, 0x0f, 0, 0x3456, 0x3000, 0),
+            (5, 0x0b, 0x07, 2, 0x4567, 0x4000, 0),
         ] {
             let at = var(i);
             table[at] = VAR_SENSED_FUSE;
@@ -233,8 +241,9 @@ impl Image {
             table[at + 10] = b;
             table[at + 11] = 4 + i as u8;
             table[at + 12] = flags;
-            w16(&mut table, at + 13, raw);
+            w32(&mut table, at + 13, raw);
             w32(&mut table, at + 17, scale);
+            w32(&mut table, at + 21, offset as u32);
         }
         table[var(6)] = VAR_PRODUCT;
         fill(&mut table, var(6) + 1, 8, 0x50);
@@ -368,6 +377,7 @@ impl Image {
             }
             w16(&mut table, e + 11, 0x7407);
             w16(&mut table, e + 13, 0x1234 + i as u16);
+            table[e + 15] = 0xff; // no GPIO event
         }
         self.put(SENSOR, &table);
     }
@@ -735,10 +745,12 @@ fn vfe_var_group_encodes_types_dependencies_and_fuses() {
     assert_eq!(u32_at(&buf, e1 + 0x144), 3 << 5);
     assert_eq!(u32_at(&buf, e1 + 0x14c), 0x9600);
 
-    // Variable 2, fuse ids 0x07/0x08 with the default-use flag.
+    // Variable 2, fuse ids 0x07/0x08 with the signed flag and a negative offset.
     let e2 = 0x30 + 2 * 0x1e0;
     assert_eq!(u32_at(&buf, e2), 7);
-    assert_eq!(u16_at(&buf, e2 + 0x148), 0x1234);
+    assert_eq!(u32_at(&buf, e2 + 0x148), 0xfffe_1234);
+    assert_eq!(buf[e2 + 0x151], 0);
+    assert_eq!(u32_at(&buf, e2 + 0x158), -100i32 as u32);
     assert_eq!(buf[e2 + 0x14d], 6);
     assert_eq!(
         (buf[e2 + 0x144], buf[e2 + 0x14c], buf[e2 + 0x14f]),
@@ -759,9 +771,11 @@ fn vfe_var_group_encodes_types_dependencies_and_fuses() {
     assert_eq!(u64_at(&buf, e2 + 0x2c), 0x19);
     assert_eq!(u64_at(&buf, e2 + 0x34), 0x78);
 
-    // Variable 3 has no default-use flag; its fuse ids are 0x09/0x0a.
+    // Variable 3 is unsigned with the use-default flag; its fuse ids are 0x09/0x0a.
     let e3 = 0x30 + 3 * 0x1e0;
     assert_eq!((buf[e3 + 0x144], buf[e3 + 0x14c]), (0, 0));
+    assert_eq!(buf[e3 + 0x151], 1);
+    assert_eq!(u32_at(&buf, e3 + 0x158), 100);
     assert_eq!(u32_at(&buf, e3 + 0x168), 0x0c00);
     assert_eq!(u32_at(&buf, e3 + 0x16c), 0x212d4);
     assert_eq!(u32_at(&buf, e3 + 0x1a8), 0x0300);
@@ -791,6 +805,32 @@ fn vfe_var_group_encodes_types_dependencies_and_fuses() {
 
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+#[test]
+fn vfe_var_dependencies_follow_minmax_and_compare_chains() {
+    let equ = |i: usize| {
+        VFE + VFE_HEADER_BYTES + VFE_VARS * VFE_VARIABLE_BYTES + i * VFE_EQUATION_BYTES
+    };
+    let e3 = 0x30 + 3 * 0x1e0;
+    let buf = Image::new().emit_ok(2);
+    assert_eq!(u64_at(&buf, e3 + 0x2c), 0x1c);
+    assert_eq!(u64_at(&buf, e3 + 0x34), 0x40);
+
+    // eq74 branches on eq73, which reads variable 3 only through its `next`, eq2.
+    for (ty, first, second) in [(EQU_MINMAX, 11, 12), (EQU_COMPARE, 15, 16)] {
+        let mut image = Image::new();
+        image.rom[equ(73)] = ty;
+        image.rom[equ(73) + 2] = 2;
+        image.rom[equ(73) + first] = 6;
+        image.rom[equ(73) + second] = 6;
+        image.rom[equ(74)] = EQU_MINMAX;
+        image.rom[equ(74) + 11] = 73;
+        image.rom[equ(74) + 12] = 6;
+        let buf = image.emit_ok(2);
+        assert_eq!(u64_at(&buf, e3 + 0x2c), 0x1c, "type {ty}");
+        assert_eq!(u64_at(&buf, e3 + 0x34), 0x440, "type {ty}");
+    }
 }
 
 #[test]
@@ -1684,6 +1724,21 @@ fn pwr_device_refuses_invalid_channels_and_summation_ranges() {
     bad.rom[TOPOLOGY + 6 + 22] = 0; // row 1 is no longer a channel
     assert_none(&bad, 7);
     assert!(pwr_device_status_shape(&bad.vbios()).is_none());
+
+    // Slots past the 32-bit mask are refused with and without a relationship table.
+    for rel_table in [true, false] {
+        for (first, last) in [(32u8, 32u8), (255, 255), (0, 32), (0, 255)] {
+            let mut bad = Image::new();
+            if !rel_table {
+                bad.rom[TOPOLOGY + 4] = 0;
+                bad.rom[TOPOLOGY + 5] = 0;
+            }
+            bad.rom[TOPOLOGY + 6 + 14] = first;
+            bad.rom[TOPOLOGY + 6 + 15] = last;
+            assert_none(&bad, 7);
+            assert!(pwr_device_status_shape(&bad.vbios()).is_none());
+        }
+    }
 }
 
 #[test]
@@ -1758,6 +1813,28 @@ fn pwr_sensor_refuses_unsupported_external_device_types() {
     let buf = supported.emit_ok(6);
     assert_eq!(u32_at(&buf, 0x20), 0x45);
     assert_eq!(buf[0x20 + 0x0c], 0);
+}
+
+#[test]
+fn pwr_sensor_refuses_ina3221_gpio_event_selectors() {
+    // Raw selector 0 is logical GPIO function 1, not an unset selector.
+    for selector in [0u8, 1] {
+        let mut bad = Image::new();
+        bad.rom[SENSOR + 8 + 15] = selector;
+        assert_none(&bad, 6);
+
+        // Only the INA3221 (0x4e) has the event selector.
+        bad.rom[EXT + 5] = 0x45;
+        assert!(bad.emit(6).is_some());
+    }
+
+    // A selector without a logical function leaves the event mask zero.
+    for selector in [0x13u8, 0xff] {
+        let mut none = Image::new();
+        none.rom[SENSOR + 8 + 15] = selector;
+        let buf = none.emit_ok(6);
+        assert_eq!(u32_at(&buf, 0x20 + 0x20), 0);
+    }
 }
 
 #[test]
@@ -2081,7 +2158,8 @@ fn p100_oracle_normalizes_only_the_established_post_set_vpstate_mutation() {
 /// `NV_RS_P100_SURF=<surface.bin>` (stock super-surface after the ninth SET). The
 /// legacy image is 0xf400 bytes and the extended image starts at 0x2d500 (#2277).
 /// The emitted bytes are NVIDIA's first SET; only the established post-SET
-/// mutation above is normalized.
+/// mutation above is normalized. `REAL_ROM_REFUSES` groups must refuse and have no
+/// bytes to compare.
 #[test]
 fn real_p100_oracle_matches_when_fixture_present() {
     let (Ok(rom_path), Ok(surf_path)) = (
@@ -2098,6 +2176,10 @@ fn real_p100_oracle_matches_when_fixture_present() {
     for (index, group) in GROUPS.iter().enumerate() {
         let mut buf = vec![0u8; group.region as usize];
         let ok = emit(&vb, index, &mut |at, byte| buf[at as usize] = byte).is_some();
+        if REAL_ROM_REFUSES.contains(&group.class) {
+            assert!(!ok, "class {:02x} must stay refused", group.class);
+            continue;
+        }
         let stock = &surf[group.surface as usize..group.surface as usize + buf.len()];
         let diff = buf
             .iter()

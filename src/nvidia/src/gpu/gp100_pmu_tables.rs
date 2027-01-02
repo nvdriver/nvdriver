@@ -911,18 +911,16 @@ fn var_dependents(vb: &Vbios<'_>, f: &Vfe, x: usize) -> Option<u32> {
     Some(s)
 }
 
-/// A quadratic's `next` byte links a summed chain: the chain from `i` as a mask.
+/// Every equation type's `next` byte links a summed chain: the chain from `i` as a mask.
 fn eq_chain(vb: &Vbios<'_>, f: &Vfe, mut i: usize) -> Option<u128> {
     let mut m = 0u128;
     while i < f.ne && m & (1u128 << i) == 0 {
         m |= 1u128 << i;
-        let e = f.equ(i);
-        let next = vb.b(e + 2)?;
-        if vb.b(e)? == EQU_QUADRATIC && next != 0xff {
-            i = usize::from(next);
-        } else {
+        let next = vb.b(f.equ(i) + 2)?;
+        if next == 0xff {
             break;
         }
+        i = usize::from(next);
     }
     Some(m)
 }
@@ -1012,14 +1010,20 @@ fn vfe_var<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
             o.u8(e + 0x131, vb.b(v + 10)?)?;
         }
         if t == VAR_SENSED_FUSE {
-            o.u16(e + 0x148, vb.u16(v + 13)?)?;
+            // Same record layout as `gp107_clock_vfe::ClockVfe::serialize_fuse`, whose
+            // fixture test compares it with a GP107 stock capture. For GP100 only the
+            // optional oracle test compares these offsets with stock.
+            let flags = vb.b(v + 12)?;
+            o.u32(e + 0x148, vb.u32(v + 13)?)?;
             o.u8(e + 0x14d, vb.b(v + 11)?)?;
-            if vb.b(v + 12)? & 0x02 != 0 {
+            if flags & 0x02 != 0 {
                 o.u8(e + 0x144, 1)?;
                 o.u8(e + 0x14c, 1)?;
             }
             o.u8(e + 0x14f, 1)?;
+            o.u8(e + 0x151, flags & 1)?; // use the default when the version check fails
             o.u32(e + 0x154, vb.u32(v + 17)?)?;
+            o.u32(e + 0x158, vb.u32(v + 21)?)?; // signed offset
             let (a, b) = (vb.b(v + 9)?, vb.b(v + 10)?);
             o.u8(e + 0x15c, a)?;
             o.u8(e + 0x15d, b)?;
@@ -1515,6 +1519,15 @@ fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
                     if !is_pmu_i2c_device(row[0]) {
                         return None;
                     }
+                    // Fail closed: descriptors of at least 17 bytes name the INA3221's
+                    // GPIO event at +15 (raw 0 is a real function). The event mask it
+                    // selects at +0x20 is not established for GP100.
+                    if row[0] == 0x4e
+                        && es >= 17
+                        && rom_dcb::primary_gpio_function(vb.b(v + 15)?) != 0
+                    {
+                        return None;
+                    }
                     let fxp8_8 = u16::from(vb.b(v + 2)? & 1);
                     let (scale, offset) = if es >= 21 {
                         (vb.u16(v + 17)?, vb.u16(v + 19)?)
@@ -1681,6 +1694,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         while i < n {
             let v = t + hs + i * es;
             if vb.b(v)? == 0x02 {
+                // Both are below 32: the row scan above refuses any other type-2 row.
                 let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
                 // The fallback emits one relationship channel (`1`) on the first
                 // slot of each pair; two distinct slots have no established
