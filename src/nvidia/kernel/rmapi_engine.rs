@@ -13498,8 +13498,12 @@ impl LiveEngine {
     /// Effective mapped size of this engine's static 1:1 BAR1 identity window.
     pub fn effective_bar1_identity_bytes(&self) -> u64 {
         if self.bar1_identity_base == 0 {
-            0
-        } else if self.bar1_ext_bytes != 0 {
+            return match self.arch_mode {
+                EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_) => self.bar1_identity_bytes,
+                _ => 0,
+            };
+        }
+        if self.bar1_ext_bytes != 0 {
             self.bar1_ext_bytes
         } else {
             self.bar1_identity_bytes
@@ -14541,6 +14545,22 @@ impl LiveEngine {
         }
         #[cfg(nv_rs_edu_guest)]
         let _ = arm_irq;
+        // Only a stable physical BAR1 exposes VRAM starting at offset zero.
+        // The USERD page tables and dynamic apertures map selected pages.
+        self.bar1_identity_base = 0;
+        self.bar1_identity_bytes = 0;
+        if vram_probed
+            && !self.has_pascal_userd_bar1()
+            && !self.dyn_bar1_restore_pending()
+            && self.wait_pascal_bar1_bind()
+            && self.read_pri_register(nv_rs_core::mmu::bar1_setup::BAR1_BLOCK) == Some(0)
+        {
+            let mut aperture = 0;
+            // SAFETY: Activation holds the live PCI lease and aperture is writable.
+            if unsafe { nv_rs_pci_bar1_bytes(pci, &mut aperture) } == 0 {
+                self.bar1_identity_bytes = aperture.min(floor);
+            }
+        }
         self.start_pex_util_counters();
         Ok(())
     }
@@ -20541,9 +20561,7 @@ impl LiveEnginePool {
                 let base_b = self.engines[idx_b].bar1_identity_base;
                 len_a = self.engines[idx_a].effective_bar1_identity_bytes();
                 len_b = self.engines[idx_b].effective_bar1_identity_bytes();
-                if base_a != 0
-                    && base_b != 0
-                    && len_a != 0
+                if len_a != 0
                     && len_b != 0
                     && let (Some(phys_a), Some(phys_b)) =
                         (bar1_a.checked_add(base_a), bar1_b.checked_add(base_b))
@@ -24330,6 +24348,27 @@ mod tests {
         pool.teardown_p2p_mailbox(A, B);
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn legacy_activation_only_publishes_physical_bar1() {
+        const APERTURE: u64 = 256 << 20;
+        let mock = MockPraminGuard::install();
+        let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp108);
+        let window = nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 4 << 30);
+        for (block, expected) in [(0, APERTURE), (0x8000_0100, 0)] {
+            mock.with(|m| {
+                m.bar1_bytes = Some(APERTURE);
+                m.bar1_block = block;
+            });
+            let mut pool = Box::new(LiveEnginePool::new());
+            pool.activate_legacy(0x1700, mock.pci(), profile, 0x1000, window, true)
+                .unwrap();
+            let engine = pool.by_gpu(0x1700).unwrap();
+            assert_eq!(engine.bar1_identity_base, 0);
+            assert_eq!(engine.effective_bar1_identity_bytes(), expected);
+        }
+    }
+
     #[test]
     fn maxwell_direct_bar1_p2p_skips_mailbox_and_enforces_40bit_limit() {
         const A: u32 = 0x1700;
@@ -24414,8 +24453,8 @@ mod tests {
         assert!(!pool.engines[1].p2p_peers[pb as usize].is_direct_bar1);
         assert_eq!(pool.engines[0].p2p_peers[pa as usize].peer_bar1_dma, 0);
         assert_eq!(pool.engines[1].p2p_peers[pb as usize].peer_bar1_dma, 0);
-        let gen = pool.active_p2p_slot_gen(A, B).expect("mailbox generation");
-        pool.teardown_p2p_mailbox_gen(A, B, gen);
+        let slot_gen = pool.active_p2p_slot_gen(A, B).expect("mailbox generation");
+        pool.teardown_p2p_mailbox_gen(A, B, slot_gen);
         assert_eq!(pool.peer_id_for(A, B), None);
         assert_eq!(pool.peer_id_for(B, A), None);
     }
@@ -24655,6 +24694,7 @@ mod tests {
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
             fn fixture_live_dma() -> u32;
         }
         const A: u32 = 0x1701;

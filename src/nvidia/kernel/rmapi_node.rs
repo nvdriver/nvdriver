@@ -2424,13 +2424,7 @@ fn live_state_slot_stays_owned_until_post_join_release() {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
     if let Some(e) = unsafe { (*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) } {
-        return if e.bar1_identity_base == 0 {
-            0
-        } else if e.bar1_ext_bytes != 0 {
-            e.bar1_ext_bytes
-        } else {
-            e.bar1_identity_bytes
-        };
+        return e.effective_bar1_identity_bytes();
     }
     let gsp_bytes = crate::gsp_bringup::bar1_identity_window_locked(gpu_id).1;
     if gsp_bytes != 0 {
