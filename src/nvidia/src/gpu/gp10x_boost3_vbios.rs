@@ -75,23 +75,32 @@ pub struct Boost3VbiosConfig {
     pub ina3221: Ina3221Config,
 }
 
-/// Validate a standard NVIDIA VBIOS table header (`[version, header_size, entry_size, count]`)
-/// and return `(header, entries, entry_size)` covering the full declared header and entry array.
+#[derive(Clone, Copy)]
+enum TableHeaderLayout {
+    /// BIT `P` VBIOS table header `[version, header_size, entry_size, count]`.
+    SizeThenCount,
+    /// DCB sub-table header `[version, header_size, count, entry_size]`.
+    CountThenSize,
+}
+
 fn slice_checked_table(
     tbl: &[u8],
+    layout: TableHeaderLayout,
     version: u8,
     min_hsz: usize,
     min_esz: usize,
     allow_empty: bool,
-    hsz: usize,
-    esz: usize,
-    cnt: usize,
     err: Boost3Refusal,
 ) -> Result<(&[u8], &[u8], usize, usize), Boost3Refusal> {
-    if tbl.len() < min_hsz || tbl[0] != version || hsz < min_hsz || esz < min_esz {
+    if tbl.len() < 4 || tbl.len() < min_hsz || tbl[0] != version {
         return Err(err);
     }
-    if !allow_empty && cnt == 0 {
+    let hsz = usize::from(tbl[1]);
+    let (esz, cnt) = match layout {
+        TableHeaderLayout::SizeThenCount => (usize::from(tbl[2]), usize::from(tbl[3])),
+        TableHeaderLayout::CountThenSize => (usize::from(tbl[3]), usize::from(tbl[2])),
+    };
+    if hsz < min_hsz || esz < min_esz || (!allow_empty && cnt == 0) {
         return Err(err);
     }
     let header = tbl.get(..hsz).ok_or(err)?;
@@ -113,18 +122,13 @@ fn checked_vbios_table(
     allow_empty: bool,
     err: Boost3Refusal,
 ) -> Result<(&[u8], &[u8], usize), Boost3Refusal> {
-    if tbl.len() < 4 {
-        return Err(err);
-    }
     let (header, entries, esz, _) = slice_checked_table(
         tbl,
+        TableHeaderLayout::SizeThenCount,
         version,
         min_hsz,
         min_esz,
         allow_empty,
-        usize::from(tbl[1]),
-        usize::from(tbl[2]),
-        usize::from(tbl[3]),
         err,
     )?;
     Ok((header, entries, esz))
@@ -140,20 +144,29 @@ fn checked_dcb_table(
     allow_empty: bool,
     err: Boost3Refusal,
 ) -> Result<(&[u8], &[u8], usize, usize), Boost3Refusal> {
-    if tbl.len() < 4 {
-        return Err(err);
-    }
     slice_checked_table(
         tbl,
+        TableHeaderLayout::CountThenSize,
         version,
         min_hsz,
         min_esz,
         allow_empty,
-        usize::from(tbl[1]),
-        usize::from(tbl[3]),
-        usize::from(tbl[2]),
         err,
     )
+}
+
+fn required_dcb_subtable<'a>(
+    rom: &'a [u8],
+    src: &[u8],
+    ptr_offset: usize,
+    err: Boost3Refusal,
+) -> Result<&'a [u8], Boost3Refusal> {
+    let ptr = usize::from(
+        le::get::u16(src, ptr_offset)
+            .filter(|&p| p != 0)
+            .ok_or(err)?,
+    );
+    rom.get(ptr..).ok_or(err)
 }
 
 fn required_perf_table<'a>(
@@ -345,12 +358,7 @@ fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<Option<u32>, Boost3
 
 fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3Refusal> {
     // DCB 4.1 header -> I2C table (+0x04) and EXTDEV table (+0x12) (Nouveau bios/{i2c,extdev}.c).
-    let dcb_ptr = usize::from(
-        le::get::u16(rom, 0x36)
-            .filter(|&p| p != 0)
-            .ok_or(Boost3Refusal::Ina3221Vbios)?,
-    );
-    let dcb_tail = rom.get(dcb_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
+    let dcb_tail = required_dcb_subtable(rom, rom, 0x36, Boost3Refusal::Ina3221Vbios)?;
     // Root DCB 4.1 may legitimately have zero display output entries on display-less boards
     // (such as Tesla P40); only the header pointers (+0x04 CCB, +0x12 EXTDEV) are consumed.
     let (dcb, _, _, _) =
@@ -358,18 +366,8 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
     if le::get::u32(dcb, 6) != Some(DCB_SIGNATURE) {
         return Err(Boost3Refusal::Ina3221Vbios);
     }
-    let i2c_ptr = usize::from(
-        le::get::u16(dcb, 4)
-            .filter(|&p| p != 0)
-            .ok_or(Boost3Refusal::Ina3221Vbios)?,
-    );
-    let ext_ptr = usize::from(
-        le::get::u16(dcb, 0x12)
-            .filter(|&p| p != 0)
-            .ok_or(Boost3Refusal::Ina3221Vbios)?,
-    );
-    let i2c_tail = rom.get(i2c_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
-    let ext_tail = rom.get(ext_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
+    let i2c_tail = required_dcb_subtable(rom, dcb, 4, Boost3Refusal::Ina3221Vbios)?;
+    let ext_tail = required_dcb_subtable(rom, dcb, 0x12, Boost3Refusal::Ina3221Vbios)?;
     // CCB v4.1 uses a 6-byte header (`_nv059935rm` 0x25fdc0..0x25fe10; `nvml_ctrl.rs:14499`):
     // byte 4 holds the primary index (low nibble) and byte 5 holds the secondary index (low nibble).
     let (i2c_hdr, i2c_entries, ccb_esz, i2c_cnt) =
@@ -1318,11 +1316,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local captured GP102 ROM via NVDRIVER_TEST_GP102_ROM"]
     fn real_gp102_rom_fixture_parses_when_present() {
-        let Some(path) = std::env::var_os("NVDRIVER_TEST_GP102_ROM") else {
-            std::println!("skipped: real_gp102_rom_fixture_parses_when_present: NVDRIVER_TEST_GP102_ROM unset");
-            return;
-        };
+        let path = std::env::var_os("NVDRIVER_TEST_GP102_ROM")
+            .expect("NVDRIVER_TEST_GP102_ROM must be set when running this ignored test");
         let raw = std::fs::read(&path).expect("read NVDRIVER_TEST_GP102_ROM");
         // Accept either a raw multi-image PROM dump (assembled via `assemble_prom_image`) or
         // an already-assembled runtime VBIOS image.
@@ -1360,7 +1357,12 @@ mod tests {
                     },
                 }
             ),
-            Some("p40") => assert_eq!(cfg.thermal_target_c, DEFAULT_THERMAL_TARGET_C),
+            Some("p40") => {
+                let perf = gp107_voltage::locate_token_v2(assembled, rom_bit::BitTokenId::Perf)
+                    .expect("BIT 'P' token");
+                assert_eq!(parse_thermal_target_c(assembled, perf), Ok(None));
+                assert_eq!(cfg.thermal_target_c, DEFAULT_THERMAL_TARGET_C);
+            }
             _ => {}
         }
     }
