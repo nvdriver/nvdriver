@@ -3150,34 +3150,62 @@ fn retire_pascal_flush_page(
     }
 }
 
+fn flush_owner_gpu_id(pci: *mut core::ffi::c_void) -> Option<u32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: Caller passes a live driver-owned `nv_rs_pci` token outside the registry spinlock.
+    unsafe {
+        Some(nv_rs_pci_gpu_id(pci))
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = pci;
+        None
+    }
+}
+
+fn same_flush_gpu(a: Option<u32>, b: Option<u32>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if x == y)
+}
+
 #[allow(dead_code)] // backing/mapping tokens document and retain the force-close ownership set
 struct PascalFlushPage {
     owner_slot: usize,
     pci: *mut core::ffi::c_void,
+    gpu_id: Option<u32>,
     dma: crate::dma::LinuxDma,
     backing: nv_rs_core::dma::Backing,
     mapping: nv_rs_core::dma::DeviceMapping,
 }
 
-enum PascalFlushOwnerState {
-    Reserved(*mut core::ffi::c_void),
-    Retiring(*mut core::ffi::c_void),
-    Retained(PascalFlushPage),
-    RetainedConflict(PascalFlushPage, PascalFlushPage),
-    MarkerConflict(*mut core::ffi::c_void, PascalFlushPage),
+const MAX_RETAINED_PASCAL_FLUSH_PAGES: usize = crate::gpu_registry::MAX_GPUS * 4;
+
+enum PascalFlushMarker {
+    Reserved(*mut core::ffi::c_void, Option<u32>),
+    Retiring(*mut core::ffi::c_void, Option<u32>),
 }
 
-struct PascalFlushOwnerStore(
-    core::cell::UnsafeCell<[Option<PascalFlushOwnerState>; crate::gpu_registry::MAX_GPUS]>,
-);
+struct PascalFlushOwnerStoreInner {
+    markers: [Option<PascalFlushMarker>; crate::gpu_registry::MAX_GPUS],
+    retained: [Option<PascalFlushPage>; MAX_RETAINED_PASCAL_FLUSH_PAGES],
+    overflow: [Option<PascalFlushPage>; crate::gpu_registry::MAX_GPUS],
+    in_retry: [Option<(usize, Option<u32>)>; MAX_RETAINED_PASCAL_FLUSH_PAGES],
+    overflow_in_retry: [Option<(usize, Option<u32>)>; crate::gpu_registry::MAX_GPUS],
+}
+
+struct PascalFlushOwnerStore(core::cell::UnsafeCell<PascalFlushOwnerStoreInner>);
 
 // Every access is serialized by the same IRQ-saving registry lock that owns
 // the stable GPU slot index. DMA cleanup and MMIO happen only after releasing it.
 unsafe impl Sync for PascalFlushOwnerStore {}
 
-static PASCAL_FLUSH_OWNERS: PascalFlushOwnerStore = PascalFlushOwnerStore(
-    core::cell::UnsafeCell::new([const { None }; crate::gpu_registry::MAX_GPUS]),
-);
+static PASCAL_FLUSH_OWNERS: PascalFlushOwnerStore =
+    PascalFlushOwnerStore(core::cell::UnsafeCell::new(PascalFlushOwnerStoreInner {
+        markers: [const { None }; crate::gpu_registry::MAX_GPUS],
+        retained: [const { None }; MAX_RETAINED_PASCAL_FLUSH_PAGES],
+        overflow: [const { None }; crate::gpu_registry::MAX_GPUS],
+        in_retry: [const { None }; MAX_RETAINED_PASCAL_FLUSH_PAGES],
+        overflow_in_retry: [const { None }; crate::gpu_registry::MAX_GPUS],
+    }));
 
 impl PascalFlushOwnerStore {
     fn lock() -> usize {
@@ -3190,33 +3218,131 @@ impl PascalFlushOwnerStore {
         unsafe { nv_rs_gpu_registry_unlock(flags) }
     }
 
+    fn has_active_marker_for_gpu(inner: &PascalFlushOwnerStoreInner, gpu_id: Option<u32>) -> bool {
+        gpu_id.is_some()
+            && inner.markers.iter().any(|m| {
+                matches!(
+                    m,
+                    Some(PascalFlushMarker::Reserved(_, g) | PascalFlushMarker::Retiring(_, g))
+                        if same_flush_gpu(*g, gpu_id)
+                )
+            })
+    }
+
+    fn has_capacity_locked(inner: &PascalFlushOwnerStoreInner) -> bool {
+        let in_flight = inner.markers.iter().filter(|m| m.is_some()).count();
+        let retrying = inner.in_retry.iter().filter(|r| r.is_some()).count();
+        let stored = inner.retained.iter().filter(|p| p.is_some()).count();
+        in_flight + retrying + stored < MAX_RETAINED_PASCAL_FLUSH_PAGES
+    }
+
+    fn store_overflow(page: PascalFlushPage) -> bool {
+        let flags = Self::lock();
+        // SAFETY: `Self::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+        let inner = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
+        let stored = if let Some(idx) = (0..crate::gpu_registry::MAX_GPUS)
+            .find(|&idx| inner.overflow[idx].is_none() && inner.overflow_in_retry[idx].is_none())
+        {
+            put_flush_page(&mut inner.overflow[idx], page);
+            true
+        } else {
+            let _ = core::mem::ManuallyDrop::new(page);
+            debug_assert!(false, "PascalFlushOwnerStore overflow table full");
+            false
+        };
+        Self::unlock(flags);
+        stored
+    }
+
+    fn clear_reserved_marker_locked(
+        inner: &mut PascalFlushOwnerStoreInner,
+        slot: usize,
+        pci: *mut core::ffi::c_void,
+    ) -> bool {
+        if matches!(inner.markers[slot], Some(PascalFlushMarker::Reserved(owner, _)) if owner == pci)
+        {
+            inner.markers[slot] = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn store_retained_locked(
+        inner: &mut PascalFlushOwnerStoreInner,
+        page: PascalFlushPage,
+    ) {
+        let Some(idx) = (0..MAX_RETAINED_PASCAL_FLUSH_PAGES)
+            .find(|&idx| inner.retained[idx].is_none() && inner.in_retry[idx].is_none())
+        else {
+            // `prepare()` reserves capacity for every active marker plus every retained/in-retry page;
+            // hitting this branch would mean an internal accounting bug.
+            let _ = core::mem::ManuallyDrop::new(page);
+            debug_assert!(false, "PascalFlushOwnerStore retained table overflow");
+            return;
+        };
+        put_flush_page(&mut inner.retained[idx], page);
+    }
+
     fn prepare(slot: usize, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         let pci = guard.pci_token();
+        let gpu_id = flush_owner_gpu_id(pci);
         let flags = Self::lock();
-        let slots = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
-        let target = &mut slots[slot];
-        let retained = match target.take() {
-            None => {
-                *target = Some(PascalFlushOwnerState::Reserved(pci));
-                None
+        // SAFETY: `Self::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+        let inner = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
+        if inner.markers[slot].is_some()
+            || Self::has_active_marker_for_gpu(inner, gpu_id)
+            || inner.in_retry.iter().any(|entry| {
+                matches!(entry, Some((owner_slot, g)) if *owner_slot == slot || same_flush_gpu(*g, gpu_id))
+            })
+            || inner.overflow_in_retry.iter().any(|entry| {
+                matches!(entry, Some((owner_slot, g)) if *owner_slot == slot || same_flush_gpu(*g, gpu_id))
+            })
+            || inner.overflow.iter().any(|entry| {
+                matches!(entry, Some(page) if page.owner_slot == slot || same_flush_gpu(page.gpu_id, gpu_id))
+            })
+        {
+            Self::unlock(flags);
+            return Err(-16);
+        }
+        let mut same_pci_idx = None;
+        let mut slot_retained_count = 0usize;
+        let mut foreign_retained = false;
+        for (idx, entry) in inner.retained.iter().enumerate() {
+            if let Some(page) = entry {
+                if page.owner_slot == slot || same_flush_gpu(page.gpu_id, gpu_id) {
+                    slot_retained_count += 1;
+                    if page.owner_slot == slot && page.pci == pci {
+                        same_pci_idx = Some(idx);
+                    } else {
+                        foreign_retained = true;
+                    }
+                }
             }
-            Some(PascalFlushOwnerState::Retained(page)) if page.pci == pci => {
-                *target = Some(PascalFlushOwnerState::Retiring(pci));
-                Some(page)
-            }
-            Some(state) => {
-                *target = Some(state);
+        }
+        if foreign_retained || slot_retained_count > 1 {
+            Self::unlock(flags);
+            return Err(-16);
+        }
+        let retained = if let Some(idx) = same_pci_idx {
+            let page = take_flush_page(&mut inner.retained[idx]);
+            inner.markers[slot] = Some(PascalFlushMarker::Retiring(pci, gpu_id));
+            page
+        } else {
+            if !Self::has_capacity_locked(inner) {
                 Self::unlock(flags);
                 return Err(-16);
             }
+            inner.markers[slot] = Some(PascalFlushMarker::Reserved(pci, gpu_id));
+            None
         };
         Self::unlock(flags);
         if let Some(page) = retained {
             match page.retire_unreserved(guard) {
-                Ok(()) => Self::transition_marker(slot, pci, true, None)?,
+                Ok(()) => Self::transition_marker(slot, pci, gpu_id, true, None)?,
                 Err(failure) => {
                     let error = failure.error;
-                    Self::transition_marker(slot, pci, false, failure.owner)?;
+                    Self::transition_marker(slot, pci, gpu_id, false, failure.owner)?;
                     return Err(error);
                 }
             }
@@ -3226,20 +3352,20 @@ impl PascalFlushOwnerStore {
 
     fn cancel(slot: usize, pci: *mut core::ffi::c_void) {
         let flags = Self::lock();
-        let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
-        if matches!(target, Some(PascalFlushOwnerState::Reserved(owner)) if *owner == pci) {
-            *target = None;
-        }
+        // SAFETY: `Self::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+        let inner = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
+        let _ = Self::clear_reserved_marker_locked(inner, slot, pci);
         Self::unlock(flags);
     }
 
     fn begin_retire(page: &PascalFlushPage) -> Result<(), i32> {
         let slot = page.owner_slot;
         let flags = Self::lock();
-        let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
-        let result = match target {
-            Some(PascalFlushOwnerState::Reserved(pci)) if *pci == page.pci => {
-                *target = Some(PascalFlushOwnerState::Retiring(page.pci));
+        // SAFETY: `Self::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+        let inner = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
+        let result = match inner.markers[slot] {
+            Some(PascalFlushMarker::Reserved(pci, _)) if pci == page.pci => {
+                inner.markers[slot] = Some(PascalFlushMarker::Retiring(page.pci, page.gpu_id));
                 Ok(())
             }
             _ => Err(-16),
@@ -3252,9 +3378,10 @@ impl PascalFlushOwnerStore {
         let slot = page.owner_slot;
         let pci = page.pci;
         let flags = Self::lock();
-        let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
-        if matches!(target, Some(PascalFlushOwnerState::Reserved(owner)) if *owner == pci) {
-            *target = Some(PascalFlushOwnerState::Retained(page));
+        // SAFETY: `Self::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+        let inner = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
+        if Self::clear_reserved_marker_locked(inner, slot, pci) {
+            Self::store_retained_locked(inner, page);
             Self::unlock(flags);
             return Ok(());
         }
@@ -3265,56 +3392,201 @@ impl PascalFlushOwnerStore {
     fn transition_marker(
         slot: usize,
         pci: *mut core::ffi::c_void,
+        gpu_id: Option<u32>,
         reserve: bool,
         retained: Option<PascalFlushPage>,
     ) -> Result<(), i32> {
         let flags = Self::lock();
-        let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
-        let result = if matches!(target, Some(PascalFlushOwnerState::Retiring(owner)) if *owner == pci)
+        // SAFETY: `Self::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+        let inner = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
+        let mut unstored = None;
+        let result = if matches!(inner.markers[slot], Some(PascalFlushMarker::Retiring(owner, _)) if owner == pci)
         {
-            *target = retained.map(PascalFlushOwnerState::Retained).or_else(|| {
-                reserve.then_some(PascalFlushOwnerState::Reserved(pci))
-            });
+            inner.markers[slot] = reserve.then_some(PascalFlushMarker::Reserved(pci, gpu_id));
+            if let Some(page) = retained {
+                if !reserve || Self::has_capacity_locked(inner) {
+                    Self::store_retained_locked(inner, page);
+                } else {
+                    unstored = Some(page);
+                }
+            }
             Ok(())
         } else {
+            unstored = retained;
             Err(-16)
         };
         Self::unlock(flags);
+        drop(unstored);
         result
     }
 
-    fn retain_retiring(page: PascalFlushPage) {
+    fn retain_retiring(page: PascalFlushPage) -> Result<(), PascalFlushPage> {
         let slot = page.owner_slot;
         let pci = page.pci;
         let flags = Self::lock();
-        let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
-        *target = match target.take() {
-            Some(PascalFlushOwnerState::Retiring(owner)) if owner == pci => {
-                Some(PascalFlushOwnerState::Retained(page))
-            }
-            Some(PascalFlushOwnerState::Retained(prior)) => {
-                Some(PascalFlushOwnerState::RetainedConflict(prior, page))
-            }
-            Some(PascalFlushOwnerState::Reserved(owner))
-            | Some(PascalFlushOwnerState::Retiring(owner)) => {
-                Some(PascalFlushOwnerState::MarkerConflict(owner, page))
-            }
-            Some(PascalFlushOwnerState::RetainedConflict(first, second)) => {
-                // A conflict state rejects every new prepare, so a third owner
-                // cannot be produced through the serialized runtime path.
-                *target = Some(PascalFlushOwnerState::RetainedConflict(first, second));
-                Self::unlock(flags);
-                return;
-            }
-            Some(PascalFlushOwnerState::MarkerConflict(owner, prior)) => {
-                *target = Some(PascalFlushOwnerState::MarkerConflict(owner, prior));
-                Self::unlock(flags);
-                return;
-            }
-            None => Some(PascalFlushOwnerState::Retained(page)),
-        };
-        Self::unlock(flags);
+        // SAFETY: `Self::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+        let inner = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
+        let owned_marker = matches!(
+            inner.markers[slot],
+            Some(PascalFlushMarker::Retiring(owner, _) | PascalFlushMarker::Reserved(owner, _))
+                if owner == pci
+        );
+        if owned_marker {
+            inner.markers[slot] = None;
+        }
+        if owned_marker || Self::has_capacity_locked(inner) {
+            Self::store_retained_locked(inner, page);
+            Self::unlock(flags);
+            Ok(())
+        } else {
+            Self::unlock(flags);
+            Err(page)
+        }
     }
+}
+
+/// Copies a single `T` in volatile `u64` words so LLVM does not lower large moves
+/// to `memcpy`/`memmove` in the kernel object. Kept local because `kernel_vec::copy_elements`
+/// is private to `kernel_vec`, and this helper is specialized for a single 8-byte-aligned slot.
+///
+/// # Safety
+/// `dst` and `src` must be valid, 8-byte aligned, non-overlapping pointers to `T`,
+/// and `size_of::<T>()` must be a multiple of 8.
+#[inline(always)]
+unsafe fn copy_words_u64_volatile<T>(dst: *mut T, src: *const T) {
+    const {
+        assert!(core::mem::align_of::<T>() >= 8);
+        assert!(core::mem::size_of::<T>() % 8 == 0);
+    }
+    let words = core::mem::size_of::<T>() / 8;
+    let dst = dst.cast::<core::mem::MaybeUninit<u64>>();
+    let src = src.cast::<core::mem::MaybeUninit<u64>>();
+    for i in 0..words {
+        // SAFETY: caller guarantees aligned, non-overlapping `T` covering `words` `u64` slots.
+        unsafe { core::ptr::write_volatile(dst.add(i), core::ptr::read(src.add(i))) };
+    }
+}
+
+#[inline(always)]
+fn take_flush_page(target: &mut Option<PascalFlushPage>) -> Option<PascalFlushPage> {
+    if target.is_none() {
+        return None;
+    }
+    let mut out = core::mem::MaybeUninit::<Option<PascalFlushPage>>::uninit();
+    let none = core::mem::ManuallyDrop::new(None::<PascalFlushPage>);
+    // SAFETY: `target`, `out`, and `none` are distinct, aligned, valid slots; volatile word copies
+    // transfer ownership into `out` and write `None` into `*target` without lowering to `memcpy`.
+    unsafe {
+        copy_words_u64_volatile(out.as_mut_ptr(), target);
+        copy_words_u64_volatile(target, &*none);
+        out.assume_init()
+    }
+}
+
+#[inline(always)]
+fn put_flush_page(target: &mut Option<PascalFlushPage>, value: PascalFlushPage) {
+    let src = core::mem::ManuallyDrop::new(Some(value));
+    // SAFETY: caller has already emptied `*target`; volatile word copy transfers ownership
+    // from `ManuallyDrop` into `*target`.
+    unsafe {
+        copy_words_u64_volatile(target, &*src);
+    }
+}
+
+/// Retries releasing PCI leases for retained Pascal flush pages belonging to `gpu_id`.
+///
+/// Calls `LinuxDma::abandon_pci()` outside the registry spinlock; it fails closed until the
+/// old device's DMA is confirmed quiesced or disconnected, and keeps the flush page mapped
+/// on the module retention list once the old PCI lease is dropped.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn retry_retained_pascal_flush_dma(gpu_id: u32) -> bool {
+    let target = Some(gpu_id);
+    let mut drained = true;
+    for idx in 0..MAX_RETAINED_PASCAL_FLUSH_PAGES {
+        let flags = PascalFlushOwnerStore::lock();
+        // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+        let inner = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
+        if PascalFlushOwnerStore::has_active_marker_for_gpu(inner, target) {
+            PascalFlushOwnerStore::unlock(flags);
+            return false;
+        }
+        let candidate = match inner.retained[idx].as_ref() {
+            Some(page) if same_flush_gpu(page.gpu_id, target) && inner.in_retry[idx].is_none() => {
+                let owner_slot = page.owner_slot;
+                inner.in_retry[idx] = Some((owner_slot, target));
+                take_flush_page(&mut inner.retained[idx])
+            }
+            _ => None,
+        };
+        PascalFlushOwnerStore::unlock(flags);
+        if let Some(mut page) = candidate {
+            let abandoned = page.dma.abandon_pci().is_ok();
+            let flags = PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
+            inner.in_retry[idx] = None;
+            if !abandoned {
+                put_flush_page(&mut inner.retained[idx], page);
+                drained = false;
+            }
+            PascalFlushOwnerStore::unlock(flags);
+        }
+    }
+    for idx in 0..crate::gpu_registry::MAX_GPUS {
+        let flags = PascalFlushOwnerStore::lock();
+        // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+        let inner = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
+        if PascalFlushOwnerStore::has_active_marker_for_gpu(inner, target) {
+            PascalFlushOwnerStore::unlock(flags);
+            return false;
+        }
+        let candidate = match inner.overflow[idx].as_ref() {
+            Some(page)
+                if same_flush_gpu(page.gpu_id, target) && inner.overflow_in_retry[idx].is_none() =>
+            {
+                let owner_slot = page.owner_slot;
+                inner.overflow_in_retry[idx] = Some((owner_slot, target));
+                take_flush_page(&mut inner.overflow[idx])
+            }
+            _ => None,
+        };
+        PascalFlushOwnerStore::unlock(flags);
+        if let Some(mut page) = candidate {
+            let abandoned = page.dma.abandon_pci().is_ok();
+            let flags = PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
+            inner.overflow_in_retry[idx] = None;
+            if !abandoned {
+                put_flush_page(&mut inner.overflow[idx], page);
+                drained = false;
+            }
+            PascalFlushOwnerStore::unlock(flags);
+        }
+    }
+    let flags = PascalFlushOwnerStore::lock();
+    // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+    let inner = unsafe { &*PASCAL_FLUSH_OWNERS.0.get() };
+    let busy = PascalFlushOwnerStore::has_active_marker_for_gpu(inner, target)
+        || inner
+            .in_retry
+            .iter()
+            .any(|r| matches!(r, Some((_, g)) if same_flush_gpu(*g, target)))
+        || inner
+            .overflow_in_retry
+            .iter()
+            .any(|r| matches!(r, Some((_, g)) if same_flush_gpu(*g, target)))
+        || inner
+            .retained
+            .iter()
+            .any(|p| matches!(p, Some(page) if same_flush_gpu(page.gpu_id, target)))
+        || inner
+            .overflow
+            .iter()
+            .any(|p| matches!(p, Some(page) if same_flush_gpu(page.gpu_id, target)));
+    PascalFlushOwnerStore::unlock(flags);
+    drained && !busy
 }
 
 struct PascalFlushRetireFailure {
@@ -3325,8 +3597,12 @@ struct PascalFlushRetireFailure {
 impl PascalFlushRetireFailure {
     fn preserve(self) -> i32 {
         let error = self.error;
-        if let Some(owner) = self.owner {
-            PascalFlushOwnerStore::retain_retiring(owner);
+        if let Some(owner) = self.owner
+            && let Err(mut unstored) = PascalFlushOwnerStore::retain_retiring(owner)
+        {
+            if unstored.dma.abandon_pci().is_err() {
+                let _ = PascalFlushOwnerStore::store_overflow(unstored);
+            }
         }
         error
     }
@@ -3361,6 +3637,7 @@ impl PascalFlushPage {
         Ok(Self {
             owner_slot,
             pci: guard.pci_token(),
+            gpu_id: flush_owner_gpu_id(guard.pci_token()),
             dma,
             backing,
             mapping,
@@ -3386,8 +3663,9 @@ impl PascalFlushPage {
         }
         let slot = self.owner_slot;
         let pci = self.pci;
+        let gpu_id = self.gpu_id;
         match self.retire_unreserved(guard) {
-            Ok(()) => PascalFlushOwnerStore::transition_marker(slot, pci, false, None)
+            Ok(()) => PascalFlushOwnerStore::transition_marker(slot, pci, gpu_id, false, None)
                 .map_err(|error| PascalFlushRetireFailure { error, owner: None }),
             Err(failure) => Err(failure),
         }
@@ -9016,9 +9294,15 @@ mod pm_verify_tests {
             assert_eq!(fixture_live_dma(), allocations);
 
             let flags = super::PascalFlushOwnerStore::lock();
-            let retained = (&mut *super::PASCAL_FLUSH_OWNERS.0.get())[0].take();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+            let retained = inner
+                .retained
+                .iter_mut()
+                .find(|entry| entry.as_ref().is_some_and(|p| p.owner_slot == 0))
+                .and_then(super::take_flush_page);
             super::PascalFlushOwnerStore::unlock(flags);
-            let Some(super::PascalFlushOwnerState::Retained(mut page)) = retained else {
+            let Some(mut page) = retained else {
                 panic!("same-owner flush page must remain retained");
             };
             assert_eq!(page.pci, pci);
@@ -9056,6 +9340,367 @@ mod pm_verify_tests {
             drop(lease);
             gpu::nv_rs_gpu_release_driver(raw);
             assert_eq!(fixture_pci_close(pci), 0);
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn retained_pascal_flush_page_drains_on_quiesced_retry_and_unblocks_rebind() {
+        use crate::gpu::{GpuLease, KernelGpu};
+        use crate::gsp_quarantine::test_quarantine_lock;
+        use nv_rs_core::gpu::acr_inputs::{FLUSH_ADDRESS_REGISTER, FLUSH_ADDRESS_SHIFT};
+
+        unsafe extern "C" {
+            safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+            fn fixture_mmio_fail_read(offset: u64);
+            fn fixture_set_quiesce_error(error: i32);
+            fn fixture_free_retained(pci: *mut c_void) -> u32;
+            fn fixture_pci_dma_users(pci: *mut c_void) -> u32;
+        }
+        unsafe extern "C" fn lock(_: *mut c_void) -> i32 { 0 }
+        unsafe extern "C" fn done(_: *mut c_void) {}
+
+        let _guard = test_quarantine_lock();
+        let info = ProbeInfo {
+            vendor: 0x10de, device: 0x1bb1, subvendor: 0x10de, subdevice: 0,
+            boot0: 0x1340_00a1, boot1: 0, boot42: 0x1340_0000,
+        };
+        let gpu_id = 0x6500;
+        // SAFETY: single-threaded test owns both PCI handles, GPU storage, and MMIO/quiesce mocks.
+        unsafe {
+            nv_rs_test_pci_gpu_id_set(gpu_id);
+            fixture_set_quiesce_error(0);
+            let pci1 = fixture_pci_create();
+            let pci2 = fixture_pci_create();
+            let mut storage1 = std::boxed::Box::<KernelGpu>::new_uninit();
+            let mut storage2 = std::boxed::Box::<KernelGpu>::new_uninit();
+            let raw1 = MaybeUninit::as_mut_ptr(&mut storage1);
+            let raw2 = MaybeUninit::as_mut_ptr(&mut storage2);
+            assert_eq!(
+                gpu::nv_rs_gpu_prepare_owned(pci1, &info, raw1, pci1, Some(done), Some(done), Some(lock), Some(done)),
+                0
+            );
+            assert_eq!(gpu::nv_rs_gpu_set_probe_identity(raw1, 5, 26, 4, 0, 0), 0);
+            assert_eq!(
+                gpu::nv_rs_gpu_prepare_owned(pci2, &info, raw2, pci2, Some(done), Some(done), Some(lock), Some(done)),
+                0
+            );
+            assert_eq!(gpu::nv_rs_gpu_set_probe_identity(raw2, 5, 26, 4, 0, 0), 0);
+
+            let lease1 = GpuLease::acquire_pinned(raw1).unwrap();
+            let mut guard1 = lease1.lock_register_io().unwrap();
+            let live_before = fixture_live_dma();
+            fixture_mmio_enable();
+            fixture_mmio_set(FLUSH_ADDRESS_REGISTER.into(), 0x00f1_2a00);
+            let (page1, baseline1) =
+                super::prepare_gp100_runtime_flush(0, &mut guard1).unwrap();
+            assert_eq!(baseline1, None);
+            // Force retire_unreserved to fail closed on FLUSH_ADDRESS_REGISTER readback and retain `page1`.
+            fixture_mmio_fail_read(FLUSH_ADDRESS_REGISTER.into());
+            assert_eq!(super::retire_pascal_flush_page(page1, &mut guard1), Err(-5));
+            assert_eq!(fixture_live_dma(), live_before + 1);
+            drop(guard1);
+            drop(lease1);
+            gpu::nv_rs_gpu_release_driver(raw1);
+
+            let lease2 = GpuLease::acquire_pinned(raw2).unwrap();
+            let mut guard2 = lease2.lock_register_io().unwrap();
+            assert_eq!(
+                super::prepare_gp100_runtime_flush(0, &mut guard2).err(),
+                Some(-16)
+            );
+
+            // Quiesce failure must keep the retained page and PCI lease alive and still block rebind.
+            fixture_set_quiesce_error(-110);
+            assert!(!crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id));
+            assert_eq!(fixture_live_dma(), live_before + 1);
+            assert_eq!(fixture_pci_close(pci1), -16);
+            assert_eq!(
+                super::prepare_gp100_runtime_flush(0, &mut guard2).err(),
+                Some(-16)
+            );
+
+            // Cross-GPU isolation: retrying a different GPU ID leaves pci1's retained page intact.
+            assert!(crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id + 1));
+            assert_eq!(fixture_pci_close(pci1), -16);
+            assert_eq!(
+                super::prepare_gp100_runtime_flush(0, &mut guard2).err(),
+                Some(-16)
+            );
+
+            // Once quiesced, retry releases pci1's lease while keeping pci1's mapping retained alive
+            // and unblocks pci2's rebind.
+            fixture_set_quiesce_error(0);
+            assert!(crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id));
+            assert_eq!(fixture_live_dma(), live_before + 1);
+
+            fixture_mmio_enable();
+            let (page2, baseline2) =
+                super::prepare_gp100_runtime_flush(0, &mut guard2).unwrap();
+            assert_eq!(baseline2, None);
+            let expected2 = (page2.mapping.address >> FLUSH_ADDRESS_SHIFT) as u32;
+            assert_eq!(fixture_mmio_get(FLUSH_ADDRESS_REGISTER.into()), expected2);
+            super::retire_pascal_flush_page(page2, &mut guard2).unwrap();
+            assert_eq!(fixture_mmio_get(FLUSH_ADDRESS_REGISTER.into()), 0);
+
+            // Busy marker (Reserved) blocks retry without dropping ownership.
+            let (page_busy, _) =
+                super::prepare_gp100_runtime_flush(0, &mut guard2).unwrap();
+            assert!(!crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id));
+            assert_eq!(fixture_live_dma(), live_before + 2);
+            super::retire_pascal_flush_page(page_busy, &mut guard2).unwrap();
+
+            // Conflicting retained owners fail closed on quiesce error (DMA stays live), then drain cleanly.
+            let (c1, _) =
+                super::prepare_gp100_runtime_flush(0, &mut guard2).unwrap();
+            fixture_mmio_fail_read(FLUSH_ADDRESS_REGISTER.into());
+            assert_eq!(super::retire_pascal_flush_page(c1, &mut guard2), Err(-5));
+            fixture_mmio_enable();
+            fixture_mmio_set(FLUSH_ADDRESS_REGISTER.into(), 0x00f1_2a00);
+            // Seed a second retained owner (different GPU ID) OUTSIDE the spinlock, exercising
+            // multi-owner storage and mixed-GPU coexistence with an active Reserved marker.
+            let slot = 0usize;
+            let mut conflict_page = super::PascalFlushPage::allocate(slot, &mut guard2).unwrap();
+            let other_gpu_id = gpu_id + 1;
+            conflict_page.gpu_id = Some(other_gpu_id);
+            let flags = super::PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+            super::PascalFlushOwnerStore::store_retained_locked(inner, conflict_page);
+            super::PascalFlushOwnerStore::unlock(flags);
+            fixture_set_quiesce_error(-110);
+            assert!(!crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id));
+            assert!(!crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(other_gpu_id));
+            assert_eq!(fixture_live_dma(), live_before + 3);
+            fixture_set_quiesce_error(0);
+            assert!(crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id));
+            assert!(crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(other_gpu_id));
+            assert_eq!(fixture_live_dma(), live_before + 3);
+
+            // Mixed-GPU coexistence: an active Reserved marker for `gpu_id` does not wedge
+            // draining a retained page belonging to `other_gpu_id`, and `gpu_id` still clears normally.
+            let (active_a, _) =
+                super::prepare_gp100_runtime_flush(slot, &mut guard2).unwrap();
+            let mut retained_b = super::PascalFlushPage::allocate(slot, &mut guard2).unwrap();
+            retained_b.gpu_id = Some(other_gpu_id);
+            let flags = super::PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+            super::PascalFlushOwnerStore::store_retained_locked(inner, retained_b);
+            super::PascalFlushOwnerStore::unlock(flags);
+            assert!(!crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id));
+            assert!(crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(other_gpu_id));
+            super::retire_pascal_flush_page(active_a, &mut guard2).unwrap();
+            assert!(crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id));
+            assert_eq!(fixture_live_dma(), live_before + 4);
+
+            // Regression: `store_retained_locked` must skip slots reserved by an active
+            // `in_retry` entry so retry rollback can never overwrite another GPU's page.
+            let mut in_retry_page = super::PascalFlushPage::allocate(slot, &mut guard2).unwrap();
+            in_retry_page.gpu_id = Some(gpu_id);
+            let mut concurrent_page = super::PascalFlushPage::allocate(slot, &mut guard2).unwrap();
+            concurrent_page.gpu_id = Some(other_gpu_id);
+            let concurrent_addr = concurrent_page.mapping.address;
+            let flags = super::PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+            inner.in_retry[0] = Some((slot, Some(gpu_id)));
+            assert!(inner.retained[0].is_none());
+            super::PascalFlushOwnerStore::store_retained_locked(inner, concurrent_page);
+            assert!(inner.retained[0].is_none());
+            assert_eq!(
+                inner.retained[1].as_ref().map(|p| p.mapping.address),
+                Some(concurrent_addr)
+            );
+            // Regression: `prepare()` on a different slot for the same `gpu_id` must fail closed
+            // while an `in_retry` entry for that `gpu_id` is in flight on another slot.
+            let other_slot = slot + 1;
+            super::PascalFlushOwnerStore::unlock(flags);
+            assert_eq!(
+                super::prepare_gp100_runtime_flush(other_slot, &mut guard2).err(),
+                Some(-16)
+            );
+            let flags = super::PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+            assert!(inner.markers[other_slot].is_none());
+            // Rollback into slot 0 leaves slot 1 untouched; clean up both pages.
+            super::put_flush_page(&mut inner.retained[0], in_retry_page);
+            // Regression (Astra/Grok): `prepare()` on a different slot for the same `gpu_id` must
+            // also fail closed while a retained page for that `gpu_id` sits on another slot.
+            inner.in_retry[0] = None;
+            super::PascalFlushOwnerStore::unlock(flags);
+            assert_eq!(
+                super::prepare_gp100_runtime_flush(other_slot, &mut guard2).err(),
+                Some(-16)
+            );
+            let flags = super::PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+            assert!(inner.markers[other_slot].is_none());
+            super::PascalFlushOwnerStore::unlock(flags);
+            assert!(crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id));
+            assert!(crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(other_gpu_id));
+            assert_eq!(fixture_live_dma(), live_before + 6);
+
+            // Regression: an active Reserved or Retiring marker for `gpu_id` must prevent
+            // `retry_retained_pascal_flush_dma` from taking a retained page or calling
+            // `abandon_pci()` for that same `gpu_id` even when quiesce would succeed.
+            let (same_gpu_active, _) =
+                super::prepare_gp100_runtime_flush(slot, &mut guard2).unwrap();
+            let mut same_gpu_retained =
+                super::PascalFlushPage::allocate(slot, &mut guard2).unwrap();
+            same_gpu_retained.gpu_id = Some(gpu_id);
+            let same_gpu_addr = same_gpu_retained.mapping.address;
+            let flags = super::PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+            super::PascalFlushOwnerStore::store_retained_locked(inner, same_gpu_retained);
+            super::PascalFlushOwnerStore::unlock(flags);
+            fixture_set_quiesce_error(0);
+            assert!(!crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id));
+            let flags = super::PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = &*super::PASCAL_FLUSH_OWNERS.0.get();
+            assert!(
+                inner
+                    .retained
+                    .iter()
+                    .any(|p| p.as_ref().map(|pg| pg.mapping.address) == Some(same_gpu_addr))
+            );
+            super::PascalFlushOwnerStore::unlock(flags);
+            // Exercise the Retiring marker case as well (same-GPU retry must still block).
+            let flags = super::PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+            inner.markers[slot] = Some(super::PascalFlushMarker::Retiring(pci2, Some(gpu_id)));
+            super::PascalFlushOwnerStore::unlock(flags);
+            assert!(!crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id));
+            let flags = super::PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+            assert!(
+                inner
+                    .retained
+                    .iter()
+                    .any(|p| p.as_ref().map(|pg| pg.mapping.address) == Some(same_gpu_addr))
+            );
+            inner.markers[slot] = Some(super::PascalFlushMarker::Reserved(pci2, Some(gpu_id)));
+            super::PascalFlushOwnerStore::unlock(flags);
+
+            super::retire_pascal_flush_page(same_gpu_active, &mut guard2).unwrap();
+            assert!(crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id));
+            assert_eq!(fixture_live_dma(), live_before + 7);
+
+            // Regression: an active Reserved or Retiring marker for `gpu_id` on one slot must
+            // block `prepare()` on a different slot for the same `gpu_id`.
+            for marker in [
+                super::PascalFlushMarker::Reserved(pci2, Some(gpu_id)),
+                super::PascalFlushMarker::Retiring(pci2, Some(gpu_id)),
+            ] {
+                let flags = super::PascalFlushOwnerStore::lock();
+                // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+                let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+                inner.markers[slot] = Some(marker);
+                super::PascalFlushOwnerStore::unlock(flags);
+
+                assert_eq!(
+                    super::PascalFlushOwnerStore::prepare(other_slot, &mut guard2),
+                    Err(-16)
+                );
+
+                let flags = super::PascalFlushOwnerStore::lock();
+                // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+                let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+                assert!(inner.markers[other_slot].is_none());
+                inner.markers[slot] = None;
+                super::PascalFlushOwnerStore::unlock(flags);
+            }
+
+            // Regression (Astra): `gpu_id == None` (nv_rs_edu_guest) keeps slots isolated.
+            {
+                let flags = super::PascalFlushOwnerStore::lock();
+                // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+                let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+                inner.markers[slot] = Some(super::PascalFlushMarker::Reserved(pci1, None));
+                super::PascalFlushOwnerStore::unlock(flags);
+                assert!(super::PascalFlushOwnerStore::has_active_marker_for_gpu(
+                    &{
+                        let flags = super::PascalFlushOwnerStore::lock();
+                        let busy = {
+                            let inner = &*super::PASCAL_FLUSH_OWNERS.0.get();
+                            assert!(!super::same_flush_gpu(None, None));
+                            assert!(!super::PascalFlushOwnerStore::has_active_marker_for_gpu(inner, None));
+                            super::PascalFlushOwnerStoreInner {
+                                markers: [const { None }; crate::gpu_registry::MAX_GPUS],
+                                retained: [const { None }; super::MAX_RETAINED_PASCAL_FLUSH_PAGES],
+                                overflow: [const { None }; crate::gpu_registry::MAX_GPUS],
+                                in_retry: [const { None }; super::MAX_RETAINED_PASCAL_FLUSH_PAGES],
+                                overflow_in_retry: [const { None }; crate::gpu_registry::MAX_GPUS],
+                            }
+                        };
+                        super::PascalFlushOwnerStore::unlock(flags);
+                        busy
+                    },
+                    None
+                ) == false);
+                let flags = super::PascalFlushOwnerStore::lock();
+                // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+                let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+                inner.markers[slot] = None;
+                super::PascalFlushOwnerStore::unlock(flags);
+            }
+
+            // Regression (Astra): when `retain_retiring` cannot place an owner in `retained[]`
+            // (synthetically full) and `abandon_pci()` fails, `preserve()` tracks it in `overflow[]`
+            // so ownership is never dropped and retry drains it once quiesced.
+            let ov_dma_before = fixture_pci_dma_users(pci2);
+            let mut ov_page = super::PascalFlushPage::allocate(slot, &mut guard2).unwrap();
+            let ov_gpu = gpu_id + 2;
+            ov_page.gpu_id = Some(ov_gpu);
+            let flags = super::PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+            for entry in inner.in_retry.iter_mut() {
+                if entry.is_none() {
+                    *entry = Some((crate::gpu_registry::MAX_GPUS, Some(ov_gpu + 99)));
+                }
+            }
+            super::PascalFlushOwnerStore::unlock(flags);
+            fixture_set_quiesce_error(-110);
+            let err = super::PascalFlushRetireFailure {
+                error: -5,
+                owner: Some(ov_page),
+            }
+            .preserve();
+            assert_eq!(err, -5);
+            assert_eq!(fixture_pci_dma_users(pci2), ov_dma_before + 1);
+            assert!(!crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(ov_gpu));
+            let flags = super::PascalFlushOwnerStore::lock();
+            // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+            let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+            assert!(inner.overflow.iter().any(|p| p.as_ref().is_some_and(|pg| pg.gpu_id == Some(ov_gpu))));
+            for entry in inner.in_retry.iter_mut() {
+                if matches!(entry, Some((s, _)) if *s == crate::gpu_registry::MAX_GPUS) {
+                    *entry = None;
+                }
+            }
+            super::PascalFlushOwnerStore::unlock(flags);
+            fixture_set_quiesce_error(0);
+            assert!(crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(ov_gpu));
+            assert_eq!(fixture_pci_dma_users(pci2), ov_dma_before);
+            assert_eq!(fixture_live_dma(), live_before + 8);
+
+            fixture_mmio_disable();
+            drop(guard2);
+            drop(lease2);
+            gpu::nv_rs_gpu_release_driver(raw2);
+            assert_eq!(fixture_free_retained(pci1), 1);
+            assert_eq!(fixture_free_retained(pci2), 7);
+            assert_eq!(fixture_live_dma(), live_before);
+            assert_eq!(fixture_pci_close(pci1), 0);
+            assert_eq!(fixture_pci_close(pci2), 0);
+            nv_rs_test_pci_gpu_id_set(u32::MAX);
         }
     }
 

@@ -112,6 +112,7 @@ void fixture_pci_remove(void *value){((struct nv_rs_pci*)value)->removed=true;}
 void fixture_pci_disconnect(void *value){struct nv_rs_pci*p=value;p->removed=p->disconnected=true;}
 static bool fixture_dma_pending;
 void fixture_set_dma_pending(bool pending){fixture_dma_pending=pending;}
+void fixture_set_quiesce_error(int error){mock_quiesce_error=error;}
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci){assert(!pci->removed);}
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci)
 {
@@ -133,9 +134,24 @@ unsigned fixture_module_pins(void){return atomic_load(&fixture_module_references
 void fixture_fail_module_gets(unsigned n){atomic_store(&fixture_failed_module_gets,n);}
 void *fixture_pci_create(void){struct nv_rs_pci*p=calloc(1,sizeof(*p));if(!p)return NULL;p->refs=1;p->mask=DMA_BIT_MASK(40);p->dev.dma_mask=&p->mask;p->dev.coherent_dma_mask=p->mask;mock_pci=p;return p;}
 int fixture_pci_close(void *value){struct nv_rs_pci*p=value;if(p->refs!=1||p->dma_users||mock_live_allocations)return -EBUSY;free(p);return 0;}
+unsigned fixture_pci_dma_users(void *value){struct nv_rs_pci*p=value;return p?p->dma_users:0;}
+unsigned fixture_pci_refs(void *value){struct nv_rs_pci*p=value;return p?p->refs:0;}
 unsigned fixture_live_dma(void){return mock_live_allocations;}
 /* What the PCI claim frees once the GPU is unplugged. */
-unsigned fixture_free_retained(void *value){struct nv_rs_pci*p=value;unsigned n=nv_rs_dma_context_reap_abandoned(p->abandoned_dma);p->abandoned_dma=NULL;return n;}
+unsigned fixture_free_retained(void *value)
+{
+    struct nv_rs_pci *p = value;
+    unsigned count;
+    if (!p)
+        return 0;
+    count = nv_rs_free_retained(&p->dev);
+    if (p->abandoned_dma) {
+        struct nv_rs_dma_context *abandoned = p->abandoned_dma;
+        p->abandoned_dma = NULL;
+        count += nv_rs_dma_context_reap_abandoned(abandoned);
+    }
+    return count;
+}
 
 unsigned fixture_full_barriers(void){return mock_full_barriers;}
 /* MMIO dispatch mocks for GPU lifetime integration. Actual PCI adapter access

@@ -2506,6 +2506,7 @@ fn retry_dma_leases(gpu_id: u32) -> bool {
     let rmapi_drained = {
         drained &= ga102_boot::retry_retained_dma(gpu_id);
         drained &= crate::ga10x::retry_retained_dma(gpu_id);
+        drained &= crate::adapter_start::retry_retained_pascal_flush_dma(gpu_id);
         crate::rmapi_node::retire_removed_pci_engine(gpu_id)
     };
     #[cfg(nv_rs_edu_guest)]
