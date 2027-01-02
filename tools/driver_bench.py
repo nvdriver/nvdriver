@@ -25,6 +25,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from urllib.parse import quote
 
 from compare_performance_evidence import number
 import cuda_driver_bench as cuda
@@ -1783,6 +1784,8 @@ def write_sharing_report(args):
     if args.field_report:
         tables, llm_note = field_report_tables(original, runs, args.min_effect, context, comparison)
         result_link = args.result_link if args.result_link is not None else f"../{destination.as_posix()}"
+        # Spaces and unmatched parentheses end a Markdown link target. "%" stays: the link may be encoded already.
+        result_link = quote(result_link, safe="%/:?#[]@!$&'*+,;=")
         field_report = (f"## Benchmark\n\n{header}{tables}\n{llm_note}"
                         f"[Benchmark result.json]({result_link})\n")
         save_text(outputs[2], field_report)

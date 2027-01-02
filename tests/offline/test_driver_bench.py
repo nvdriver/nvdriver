@@ -1476,12 +1476,18 @@ class DriverBenchTest(unittest.TestCase):
             source = root / "capture.json"
             source.write_text(json.dumps(capture("nvidia_rs", {"init_us": samples([100] * 5)})))
             out = root / "share"
-            link = "./test-gpu.json"
-            with redirect_stdout(io.StringIO()):
-                self.assertEqual(bench.main(["report", str(source), "--out-dir", str(out),
-                                             "--field-report", "--result-link", link]), 0)
-            field = (out / "field-report-benchmark.md").read_text()
-            self.assertTrue(field.endswith(f"[Benchmark result.json]({link})\n"))
+            url = "https://example.com/results/a.json?raw=1&b=2#L3"
+            for link, target in (("./test-gpu.json", "./test-gpu.json"),
+                                 ("./RTX 4090 result.json", "./RTX%204090%20result.json"),
+                                 ("./result(1.json", "./result%281.json"),
+                                 ("./already%20encoded.json", "./already%20encoded.json"),
+                                 (url, url)):
+                with self.subTest(link=link):
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(bench.main(["report", str(source), "--out-dir", str(out),
+                                                     "--field-report", "--result-link", link]), 0)
+                    field = (out / "field-report-benchmark.md").read_text()
+                    self.assertTrue(field.endswith(f"[Benchmark result.json]({target})\n"))
 
     def test_summary_labels_incomplete_headlines_per_run(self):
         name = "pinned_h2d_gbps"
