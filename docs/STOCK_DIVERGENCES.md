@@ -3557,34 +3557,36 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_ctrl_train`, `kms_dp_ornament_cmd`).
 - **Status:** open.
 
-### SD-22: a failed sink-cap read installs fake DPCD immediately
-- **Stock:** `DPCDHALImpl::notifyHPD(true)` (`dp_configcaps.cpp:1150-1169`, 620.73.04) calls
-  `parseAndReadCaps` and, while `dpcdOffline`, tries again up to 3 times. `notifyHPD(false)` reads `NV_DPCD_REV`
-  (16 AUX retries) and calls `populateFakeDpcd` only when that read fails.
-- **nvdriver:** probe and hotplug try the cap read once. A failed read of DPCD `0x000e` or of the 16-byte receiver
-  capability block stores fake DPCD (revision 1.1, HBR3 x4, the `populateFakeDpcd` ceiling) and drops the previous
-  slot, except while `dp_link_down_mask` is set (DPMS D3 sleep) with an unchanged per-display unplug sequence
-  (`dp_unplug_seq[bit]`, bumped from the hotplug callback's `unplug_mask`): in D3, a
-  failed primary read preserves the previously live slot intact, and failed optional reads (`0x02211` wake timeout,
+### SD-22: disconnected DP probes store fake DPCD without reading `NV_DPCD_REV`
+- **Stock:** `DPCDHALImpl::notifyHPD(true)` (`dp_configcaps.cpp:1014-1054` in 580.105.08, `:1150-1169` in 620.73.04)
+  calls `parseAndReadCaps` and, while `dpcdOffline`, tries again up to 3 times (4 attempts total).
+  `notifyHPD(false)` reads `NV_DPCD_REV` (16 AUX retries) and calls `populateFakeDpcd` only when that read fails.
+- **nvdriver:** probe and hotplug now run 1 initial attempt plus up to 3 retries (4 total attempts, matching stock
+  `faultyRetries = 3`) on the primary DPCD reads (`0x000e` and the 16-byte capability block at `0x2200` or `0x0000`)
+  before installing fake DPCD (revision 1.1, HBR3 x4, the `populateFakeDpcd` ceiling) and dropping the previous slot.
+  While `dp_link_down_mask` is set (DPMS D3 sleep) with an unchanged per-display unplug sequence (`dp_unplug_seq[bit]`,
+  bumped from the hotplug callback's `unplug_mask`), a failed primary read still returns immediately and preserves the
+  previously live slot intact without burning extra AUX retries, and failed optional reads (`0x02211` wake timeout,
   DSC/FEC, UHBR, EDID-WAR) keep their previously live values only when the sink identity (16-byte primary DPCD block
   plus readable EDID bytes `8..15`) matches, so sleeping-sink probes preserve caps without merging stale capabilities
   into a replacement monitor or disturbing unrelated sleeping displays. Outside D3, a failed DSC, FEC, UHBR or
   LTTPR read keeps the real rate and lanes; without the DSC and FEC bytes the sink counts as having no DSC. A
-  disconnected DP display is stored as fake without an AUX read. Validation and training
-  use these stored capabilities and do not read them again. Other AUX traffic remains: DPCD `0x600` (sink power)
-  on DPMS and the switch away from the firmware's SST mode, DPCD `0x119` (extended wake-timeout grant) on DPMS OFF,
-  DPCD `0x202`..`0x204` (lane status) on DPMS ON lost-link checks, and the DSC and FEC enables.
-- **Why:** the live failure is an AUX read that already succeeded at probe and then returns 0x25 during
-  atomic_check. Re-reading there is what admitted the GPU maximum. A second or third read on the hotplug path
-  can be added if the single attempt proves too eager.
-- **Stock's likely reason:** some eDP and LG panels answer AUX only after HPD has settled.
-- **Suspect it when:** a sink that stock trains at its real rate is trained at the fake HBR3 ceiling (or
-  rejected) after one AUX failure at probe or hotplug. The caps line ends in `fake`. If a mode that
-  needs DSC is rejected and the caps line says `live`, the DSC or FEC read may have failed.
+  disconnected DP display (`connected == false`) is still stored as fake without probing `NV_DPCD_REV`. Validation
+  and training use these stored capabilities and do not read them again. Other AUX traffic remains: DPCD `0x600` (sink
+  power) on DPMS and the switch away from the firmware's SST mode, DPCD `0x119` (extended wake-timeout grant) on DPMS
+  OFF, DPCD `0x202`..`0x204` (lane status) on DPMS ON lost-link checks, and the DSC and FEC enables.
+- **Why:** the connected-sink retry gap is now closed to match stock's `faultyRetries = 3` for slow-settling eDP/LG
+  panels (not yet re-verified on physical hardware); disconnected displays intentionally skip the 16-retry `REV` probe
+  to avoid unnecessary AUX timeouts on empty ports.
+- **Stock's likely reason:** `dp_configcaps.cpp:1018-1028` states that `notifyHPD(false)` checks whether DPCD is still
+  alive and otherwise populates fake DPCD for EDID-locked fake devices (no real DPCD); for `notifyHPD(true)`,
+  `:1038-1044` cites slow-settling eDP and LG panels needing up to 3 retries.
+- **Suspect it when:** a disconnected port with a live AUX responder is marked fake without checking `NV_DPCD_REV`, or
+  a mode that needs DSC is rejected with `live` caps because an optional DSC/FEC read failed.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_locked`,
   `kms_dp_load_asleep_live_sink`, `kms_dp_edid_identity_matches_locked`, `kms_dp_refresh_sink_caps_gsp`,
   comment `stock divergence SD-22`), `kernel-open/nvidia-modeset/dp_sink_caps.h`.
-- **Status:** open.
+- **Status:** partially closed (connected `notifyHPD(true)` 3-retry loop implemented; disconnected `REV` probe still open).
 
 ### SD-4854: DisplayPort/eDP DPMS propagates errors, guards shared SORs, honors full u16 wake timeout in one retry layer, skips DP 1.0 ON reads, and omits post-wake Adaptive-Sync
 

@@ -111,6 +111,14 @@ difference. For that comparison, repeat both runs with the same model hash and w
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+## GeForce GTX 1080 Ti (GP102) in a Debian 13 VFIO guest — [#789 retest](https://github.com/nvdriver/nvdriver/issues/789#issuecomment-7532870437)
+
+On a separate bench, the `gp102-1080ti` branch (`c05126d7`) reported 11264 MiB,
+passed CUDA copy and kernel round trips, and did not freeze the host during
+the reported tests. On that bench, `v0.2.0` exposed neither usable CUDA nor
+`nvidia-smi` telemetry, so the original 16 GB reading and host freeze were
+not reproduced. This does not establish a fix on the original Proxmox host.
+
 ## Quadro K4200 (GK104GL, `10de:11b4`, 4 GiB), bare-metal Ubuntu 26.04.1 LTS kernel `7.0.0-48-generic` (`feat/kepler-gk104`, R470 / CUDA 11.4) — [full report](FIELD-REPORT-quadro-k4200-gk104.md)
 
 Single-card (`N=1`) bare-metal validation notes on development branch `feat/kepler-gk104` (`418b3167`, not yet active on `master`): unmodified R470 `nvidia-smi`, CUDA 11.4 `deviceQuery`/`bandwidthTest`, UVM, and standalone `nvidia_rs_kepler_drm.ko` DP/DVI KMS with hotplug and vblank page flips (all results labeled `[R]`, no VFIO run).

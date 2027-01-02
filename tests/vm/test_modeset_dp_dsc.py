@@ -180,7 +180,9 @@ static bool mock_aux_sink_enable_lost_reply = false;
 static bool mock_aux_sink_disable_fail = false;
 static bool mock_aux_fec_ready_clear_fail = false;
 static bool mock_aux_0e_fail = false;
+static u32  mock_aux_0e_fail_n = 0;
 static bool mock_aux_ext_caps_fail = false;
+static u32  mock_aux_base_caps_fail_n = 0;
 static bool mock_flush_enter_fail = false;
 static bool mock_flush_exit_fail = false;
 static u32  mock_dp_ctrl_err = 0;
@@ -239,7 +241,9 @@ static void reset_mock(void) {
     mock_aux_sink_disable_fail = false;
     mock_aux_fec_ready_clear_fail = false;
     mock_aux_0e_fail = false;
+    mock_aux_0e_fail_n = 0;
     mock_aux_ext_caps_fail = false;
+    mock_aux_base_caps_fail_n = 0;
     mock_flush_enter_fail = false;
     mock_flush_exit_fail = false;
     mock_dp_ctrl_err = 0;
@@ -347,9 +351,17 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
                 assert(nbytes == 1U);
                 if (mock_aux_0e_fail)
                     return 0x1fU;
+                if (mock_aux_0e_fail_n > 0U) {
+                    mock_aux_0e_fail_n--;
+                    return 0x1fU;
+                }
                 p[0x14] = mock_dpcd_0e;
             } else if (addr == 0x00000U) {
                 assert(nbytes == 16U);
+                if (mock_aux_base_caps_fail_n > 0U) {
+                    mock_aux_base_caps_fail_n--;
+                    return 0x1fU;
+                }
                 memset(p + 0x14, 0, 16);
                 p[0x15] = mock_dpcd_01[0];
                 p[0x16] = mock_dpcd_01[1];
@@ -1070,8 +1082,55 @@ int c_test_main(void) {
     }
     assert(dev.dp_sink[13].state == KMS_DP_SINK_FAKE);
     assert(dpcd_caps_logs == 1U);
-    assert(log_n == 2U && log_ev[0].arg1 == 0x0eU);
+    /* Stock notifyHPD(true) runs 1 initial read + 3 faultyRetries = 4 attempts (8 log events). */
+    assert(log_n == 8U && log_ev[0].arg1 == 0x0eU);
     assert(log_ev[1].cmd == NV0073_CMD_SYSTEM_GET_CONNECT_STATE);
+    assert(log_ev[6].arg1 == 0x0eU && log_ev[7].cmd == NV0073_CMD_SYSTEM_GET_CONNECT_STATE);
+
+    /* Transient 0x0e failure for 3 attempts recovers on attempt 4 to live HBR2 x4 (not fake HBR3). */
+    reset_mock();
+    reset_dev_masks(&dev);
+    mock_dsc_supported = false;
+    mock_dpcd_01[0] = 0x14U;
+    mock_dpcd_01[1] = 0x84U;
+    mock_aux_0e_fail_n = 3U;
+    {
+        u32 gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
+
+        kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen);
+    }
+    assert(mock_aux_0e_fail_n == 0U);
+    assert(dev.dp_sink[13].state == KMS_DP_SINK_LIVE);
+    assert(dev.dp_sink[13].bw == 0x14U && dev.dp_sink[13].lanes == 4U);
+
+    /* Transient 0x0000 primary block failure for 3 attempts recovers on attempt 4 to live HBR2 x4. */
+    reset_mock();
+    reset_dev_masks(&dev);
+    mock_dsc_supported = false;
+    mock_dpcd_01[0] = 0x14U;
+    mock_dpcd_01[1] = 0x84U;
+    mock_aux_base_caps_fail_n = 3U;
+    {
+        u32 gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
+
+        kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen);
+    }
+    assert(mock_aux_base_caps_fail_n == 0U);
+    assert(dev.dp_sink[13].state == KMS_DP_SINK_LIVE);
+    assert(dev.dp_sink[13].bw == 0x14U && dev.dp_sink[13].lanes == 4U);
+
+    /* Asleep D3 sink preserves its live slot immediately after 1 failed read (no extra retries). */
+    clear_rm_log();
+    dev.dp_link_down_mask = 0x2000U;
+    mock_aux_0e_fail = true;
+    {
+        u32 gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
+
+        kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen);
+    }
+    assert(dev.dp_sink[13].state == KMS_DP_SINK_LIVE && dev.dp_sink[13].bw == 0x14U);
+    assert(log_n == 2U && log_ev[0].arg1 == 0x0eU && log_ev[1].cmd == NV0073_CMD_SYSTEM_GET_CONNECT_STATE);
+    dev.dp_link_down_mask = 0U;
     reset_mock();
     reset_dev_masks(&dev);
     mock_dsc_supported = false;
