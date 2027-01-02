@@ -7,6 +7,7 @@
  * and no page flip: events complete as soon as a commit has been applied. */
 #include <linux/auxiliary_bus.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
 #include <linux/uaccess.h>
@@ -328,11 +329,18 @@ static void nv_rs_kdrm_plane_update(struct drm_plane *plane, nv_rs_kdrm_state_t 
         /* Draw into the hidden buffer (what it lacks, one flip behind) and flip it in at vblank:
          * the screen never shows a half-drawn picture and no wait is needed. */
         u32 r[4];
+        int tries;
 
-        rc = nv_rs_kepler_display_frame_begin(kdrm->gpu_id, x0, y, width, bottom - y, r);
+        for (tries = 0; tries < 20; tries++) {
+            rc = nv_rs_kepler_display_frame_begin(kdrm->gpu_id, x0, y, width, bottom - y, r);
+            if (rc != -EAGAIN)
+                break;
+            /* Previous flip is still waiting for vblank latch (~16.7 ms at 60 Hz);
+             * DisplayGuard is not held here, so retry without discarding damage. */
+            usleep_range(2000, 3000);
+        }
         if (rc) {
-            /* -EAGAIN: the last flip is still latching; this picture waits for the next. */
-            if (rc != -ENODEV && rc != -EAGAIN)
+            if (rc != -ENODEV)
                 drm_err_ratelimited(&kdrm->drm, "picture start failed (%d)\n", rc);
             return;
         }

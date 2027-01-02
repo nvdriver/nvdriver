@@ -910,7 +910,8 @@ pub unsafe extern "C" fn nv_rs_kepler_display_disable(
 /// live DP AUX HPD & EDID read) and populates `DISP_ENGINE`.
 ///
 /// # Safety
-/// `lease` must remain valid until `nv_rs_kepler_fini_display(gpu_id)` returns.
+/// `lease` must remain valid until `nv_rs_kepler_fini_display(gpu_id)` returns
+/// a value other than `-16` (i.e. has actually released the lease).
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_kepler_init_display(
@@ -1020,8 +1021,10 @@ pub unsafe extern "C" fn nv_rs_kepler_init_display(
 }
 /// Quiesces the display engine and drops the BAR0 lease during PCI remove.
 ///
-/// Returns the `EVO_QUIESCED_*` bits, `-19` if `gpu_id` owns no display, or
-/// `-5` if the engine did not answer or stop.
+/// Returns the `EVO_QUIESCED_*` bits, `-19` if `gpu_id` owns no display, `-16`
+/// (`-EBUSY`) if teardown is still pending (the lease, ROM, and BAR1 WC mapping
+/// remain retained and must stay valid until a retry returns a value other than
+/// `-16`), or `-5` if `quiesce_evo` failed after releasing the lease.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_kepler_fini_display(gpu_id: u32) -> i32 {
@@ -1038,7 +1041,7 @@ pub unsafe extern "C" fn nv_rs_kepler_fini_display(gpu_id: u32) -> i32 {
             let _ = kepler_disable(display, lease, rom);
         }
         if display.teardown_pending() {
-            return -5;
+            return -16;
         }
         KEPLER_ROM_LEN = 0;
         if KEPLER_WC_MAPPED {
