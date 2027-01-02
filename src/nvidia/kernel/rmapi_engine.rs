@@ -4107,9 +4107,6 @@ impl LiveEngine {
         (servicer, drained)
     }
 
-    /// The end of a recovery on a GP102 whose MSI handler owns the PMC enables. Masking would turn its
-    /// non-stall bits off for good, so this only serves what waits into `faults`. The handler, or for an
-    /// error without room the worker, comes back for the rest.
     /// Plans the RC worker follow-up poll for `outcome`, bounding consecutive
     /// [`PfifoPollOutcome::RetryableIoError`] polls to `5 ms` for the first
     /// `MAX_IO_ERROR_POLL_FAST_RETRIES` attempts and `1000 ms` thereafter so a persistent
@@ -4145,6 +4142,9 @@ impl LiveEngine {
         }
     }
 
+    /// The end of a recovery on a GP102 whose MSI handler owns the PMC enables. Masking would turn its
+    /// non-stall bits off for good, so this only serves what waits into `faults`. The handler, or for an
+    /// error without room the worker, comes back for the rest.
     #[cfg(not(nv_rs_edu_guest))]
     fn serve_for_msi_owner(&mut self, faults: Option<&mut FatalFaultBatch>) {
         if let Some(faults) = faults {
@@ -19897,7 +19897,6 @@ impl LiveEnginePool {
         }
     }
 
-    #[inline(never)]
     /// Plans the RC worker follow-up poll for `gpu_id` while `LIVE_ENGINES` is borrowed.
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn plan_poll_for_gpu(
@@ -19911,6 +19910,7 @@ impl LiveEnginePool {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn service_interrupts_for_gpu_outcome(
         &mut self,
         gpu_id: u32,
