@@ -790,6 +790,39 @@ pub mod mmu_v1 {
         }
     }
 
+    /// A directory entry that has only a page table of 4 KiB pages, in video memory. `size` is the part of the full
+    /// table that exists.
+    pub const fn small_table_entry(table: u64, size: PdeSize) -> u64 {
+        encode_pde_multi(PdeMultiParams {
+            aperture_big: PdeAperture::Invalid,
+            size,
+            addr_big: 0,
+            vol_big: false,
+            aperture_small: PdeAperture::VideoMemory,
+            vol_small: false,
+            addr_small: table,
+        })
+    }
+
+    /// A page entry for reads and writes, with no compression and the pitch kind.
+    pub const fn plain_page_entry(address: u64, aperture: PteAperture, volatile: bool) -> u64 {
+        encode_pte(PteParams {
+            valid: true,
+            privilege: false,
+            read_only: false,
+            encrypted: false,
+            phys_addr: address,
+            peer_id: 0,
+            volatile,
+            aperture,
+            lock: false,
+            kind: NV_MMU_PTE_KIND_PITCH,
+            comptagline: 0,
+            read_disable: false,
+            write_disable: false,
+        })
+    }
+
     /// GM20X sparse PTE encoding (`VALID=0`, `VOL=1`, `_nv040752rm`).
     /// On GM107/GM108 (`_nv040750rm`), sparse is not supported and returns `NV_ERR_NOT_SUPPORTED`.
     pub const fn encode_sparse_pte(chip: ChipId) -> Result<u64, NvStatus> {
@@ -939,16 +972,10 @@ pub mod mmu_v1 {
         }
 
         pub fn directory(&self) -> (u64, u64) {
-            let pde = encode_pde_multi(PdeMultiParams {
-                aperture_big: PdeAperture::Invalid,
-                size: PdeSize::Eighth,
-                addr_big: 0,
-                vol_big: false,
-                aperture_small: PdeAperture::VideoMemory,
-                vol_small: false,
-                addr_small: self.table + Self::PAGE,
-            });
-            (0, pde)
+            (
+                0,
+                small_table_entry(self.table + Self::PAGE, PdeSize::Eighth),
+            )
         }
 
         pub fn pte(&self, index: u16) -> Option<(u64, u64)> {
@@ -956,21 +983,11 @@ pub mod mmu_v1 {
                 return None;
             }
             let page = u64::from(index);
-            let word = encode_pte(PteParams {
-                valid: true,
-                privilege: false,
-                read_only: false,
-                encrypted: false,
-                phys_addr: self.data + page * Self::PAGE,
-                peer_id: 0,
-                volatile: false,
-                aperture: PteAperture::VideoMemory,
-                lock: false,
-                kind: NV_MMU_PTE_KIND_PITCH,
-                comptagline: 0,
-                read_disable: false,
-                write_disable: false,
-            });
+            let word = plain_page_entry(
+                self.data + page * Self::PAGE,
+                PteAperture::VideoMemory,
+                false,
+            );
             Some((Self::PAGE + 8 * (Self::VA / Self::PAGE + page), word))
         }
     }
