@@ -12678,7 +12678,7 @@ fn read_prom_vbios_pwr_policy_impl(
         entry,
         entry_size,
         replaced,
-    } = prom_pwr_policy_index(&mut rd32, reject_current_unit_tgp).ok()??;
+    } = prom_pwr_policy_index(&mut rd32).ok()??;
     let entry = entry?;
     if reject_current_unit_tgp && tgp && entry.checked_add(entry_size)? > PROM_BYTES {
         return None;
@@ -12732,7 +12732,7 @@ pub fn try_read_prom_vbios_no_pwr_limit(rd32: impl FnMut(u64) -> Option<u32>) ->
     let mut rd32 = status.reader(rd32);
     // This comes first: the index lookup ends with the check that the device is still there.
     let usable = last_perf_token_is_usable(&mut rd32);
-    let no_limit = match prom_pwr_policy_index(&mut rd32, false) {
+    let no_limit = match prom_pwr_policy_index(&mut rd32) {
         Ok(None) => usable.then_some(true),
         index => index.ok().map(|_| false),
     };
@@ -12769,37 +12769,10 @@ fn prom_pwr_policy_table(
     (ptr.checked_add(4)? <= PROM_BYTES).then_some(Some(ptr))
 }
 
-/// Whether the single entry of a one-row 3.x table is the GV100 TGP policy (the shared
-/// `tgp_row_ok` rule).
-fn single_row_tgp_fallback_ok(
-    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
-    entry: u32,
-    entry_size: u32,
-) -> bool {
-    let Some(end) = entry.checked_add(entry_size) else {
-        return false;
-    };
-    if end > PROM_BYTES {
-        return false;
-    }
-    let (Ok(ty), Ok(channel), Ok(min_mw), Ok(default_mw), Ok(max_mw)) = (
-        image.u8(entry),
-        image.u8(entry + 1),
-        image.u32(entry + 2),
-        image.u32(entry + 6),
-        image.u32(entry + 10),
-    ) else {
-        return false;
-    };
-    tgp_row_ok(ty, channel, (min_mw, default_mw, max_mw))
-}
-
 /// Finds the policy index that NVML takes. `Ok(None)`: the VBIOS names no policy. `Err`: the image or
-/// the table is not usable. `single_row_tgp_fallback` (GV100 activation) accepts the unused index
-/// `0xff` of a one-row 3.x table when its entry is the TGP policy.
+/// the table is not usable.
 fn prom_pwr_policy_index(
     rd32: &mut impl FnMut(u64) -> u32,
-    single_row_tgp_fallback: bool,
 ) -> Result<Option<PromPwrPolicyIndex>, VbiosError> {
     let mut image = open_prom_vbios_image(|addr| Some(rd32(addr)), false)?;
     let token = match image.token(BitTokenId::Perf, 2..=2, 0x30) {
@@ -12858,13 +12831,6 @@ fn prom_pwr_policy_index(
         if idx != 0xff {
             found = Some((nth, idx));
             break;
-        }
-        if nth == 0 && single_row_tgp_fallback && family == 0x30 && ent_cnt == 1 {
-            let entry0 = vbios_image_add(ptr, hdr_sz)?;
-            if single_row_tgp_fallback_ok(&mut image, entry0, ent_sz) {
-                found = Some((0, 0));
-                break;
-            }
         }
         nth += 1;
     }
@@ -15285,7 +15251,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn read_prom_vbios_pwr_policy_gv100_keeps_single_row_tgp_identity() {
+    fn read_prom_vbios_pwr_policy_gv100_preserves_alternate_selector() {
         fn put_u32(buf: &mut [u8], off: usize, value: u32) {
             buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
         }
@@ -15320,9 +15286,12 @@ pub(crate) mod tests {
             read_prom_vbios_pwr_policy_gv100(prom_reader(&prom)),
             Some(VbiosPwrPolicy {
                 limits: expected,
-                tgp: true
+                tgp: false
             })
         );
+
+        prom[0x300 + 0x0d] = 0xff;
+        assert_eq!(read_prom_vbios_pwr_policy_gv100(prom_reader(&prom)), None);
     }
 
     /// Laptop boards without a TGP policy (index 0xff). The headers and entries are the bytes
