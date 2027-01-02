@@ -1567,7 +1567,8 @@ pub struct ServiceOutcome {
     pub rearmed_mask: u32,
     /// The FECS host interrupt bits ([`FECS_HOST_INT_STATUS`]) this pass cleared.
     pub fecs_host_status: u32,
-    /// [`FECS_CTXSW_MAILBOX6`] read with the first FECS host interrupt of this pass.
+    /// [`FECS_CTXSW_MAILBOX6`] read with the first FECS host interrupt of this pass; 0 if that
+    /// read failed.
     pub fecs_mailbox6: u32,
 }
 
@@ -2426,7 +2427,8 @@ impl StormGuardedServicer {
     /// the ucode's error code (mailbox 6) for the log, write the bits to [`FECS_HOST_INT_CLEAR`].
     /// Without this the summary bit comes back after its acknowledge and the storm breaker turns
     /// PGRAPH off. Any bit but `CTXSW_INTR1` is an error of the context switch: the pass is
-    /// marked incomplete. An unreadable status clears nothing.
+    /// marked incomplete. An unreadable status clears nothing. Mailbox 6 is read best-effort: a
+    /// failed read does not hold back the clear and leaves the mailbox field as it was.
     fn service_fecs_host_intr(
         io: &mut impl RegisterIo,
         outcome: &mut ServiceOutcome,
@@ -2438,12 +2440,17 @@ impl StormGuardedServicer {
         if is_pri_fault_word(status) {
             return Ok(false);
         }
-        if outcome.fecs_host_status == 0 {
-            let mailbox6 = io.read32(FECS_CTXSW_MAILBOX6)?;
+        // Mailbox 6 is only the note's payload: a failed read must not keep the bit latched.
+        let mailbox6 = if outcome.fecs_host_status == 0 {
+            io.read32(FECS_CTXSW_MAILBOX6).ok()
+        } else {
+            None
+        };
+        io.write32(FECS_HOST_INT_CLEAR, status)?;
+        outcome.fecs_host_status |= status;
+        if let Some(mailbox6) = mailbox6 {
             outcome.fecs_mailbox6 = mailbox6;
         }
-        outcome.fecs_host_status |= status;
-        io.write32(FECS_HOST_INT_CLEAR, status)?;
         Ok(status & !FECS_HOST_INT_CTXSW_INTR1 == 0)
     }
 
@@ -3433,6 +3440,37 @@ mod tests {
             assert!(!gpu.regs.contains_key(&FECS_HOST_INT_CLEAR), "{status:#x}");
             assert_eq!(out.stuck_mask, PMC_BIT_PGRAPH, "{status:#x}");
         }
+    }
+
+    /// Mailbox 6 is only the note's payload. A failed read of it still clears a readable FECS
+    /// host status, so `PGRAPH_INTR` bit 19 does not stay latched and PGRAPH stays on.
+    #[test]
+    fn failed_fecs_mailbox6_read_still_clears_the_fecs_host_status() {
+        struct Mailbox6Fails(FakeGpu);
+        impl RegisterIo for Mailbox6Fails {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == FECS_CTXSW_MAILBOX6 {
+                    return Err(NvStatus(0x0000_0065)); // NV_ERR_TIMEOUT
+                }
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.0.write32(offset, value)
+            }
+        }
+        let mut gpu = Mailbox6Fails(FakeGpu::new());
+        gpu.0.set(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.0.set(FECS_HOST_INT_STATUS, 0x0002_0000);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!((out.fecs_host_status, out.fecs_mailbox6), (0x0002_0000, 0));
+        assert_eq!(gpu.0.get(FECS_HOST_INT_CLEAR), 0x0002_0000);
+        assert_eq!(gpu.0.get(FECS_HOST_INT_STATUS), 0);
+        assert_eq!(gpu.0.get(PGRAPH_INTR), 0);
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(gpu.0.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
     }
 
     #[test]
