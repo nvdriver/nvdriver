@@ -134,12 +134,14 @@ pub struct HwmonSample {
     pub pin_valid_mask: u8,
     pub pin_source: u8,
     pub pin_guard_flags: u8,
-    pub _pin_pad: u8,
+    /// Zero for relative ages. Otherwise one plus the request's fractional
+    /// millisecond in 4 µs units, rounded down, including at a wrapped zero.
+    pub pin_time_valid: u8,
     pub curr_pin_ma: [u32; super::hwmon_12vhpwr::PIN_COUNT],
     pub in_pin_mv: [u32; super::hwmon_12vhpwr::PIN_COUNT],
-    /// Elapsed milliseconds between pin/rail acquisition and sample publication (`0` = now).
-    /// Allows `hwmon_adapter.c` to enforce the 2-second TTL from acquisition rather than publication.
-    pub pin_acq_age_ms: u32,
+    /// With `pin_time_valid`, the low 32 bits of the PMGR request time in
+    /// monotonic milliseconds. Otherwise an age relative to adapter receipt.
+    pub pin_time_ms: u32,
     /// With [`VALID_SOURCE_AGE`]: earliest possible live measurement (`CLOCK_MONOTONIC`, ms, the low
     /// 32 bits: [`monotonic_ms`]).
     pub source_time_ms: u32,
@@ -171,6 +173,28 @@ impl HwmonSample {
         self.valid_mask |= VALID_SOURCE_AGE;
         self.source_time_ms = monotonic_ms(measured_ns);
         self.source_deadline_ms = monotonic_ms(measured_ns.saturating_add(max_age_ns));
+    }
+
+    /// R580 polls and mirrored replies share the adapter's two-second bound.
+    /// Static limits persist and pins carry their own acquisition time.
+    pub fn date_r580_live(&mut self, started_ns: u64) {
+        let independent = VALID_TEMP_MAX | VALID_TEMP_CRIT | VALID_POWER_CAP | VALID_PIN_TELEMETRY;
+        if self.valid_mask & !independent != 0 {
+            self.set_source_age(started_ns, 2_000_000_000);
+        }
+    }
+
+    /// Exclude expired shunts before decoding or applying them. Keep the
+    /// request time so the adapter can include any subsequent handoff delay.
+    /// Only meaningful alongside [`VALID_PIN_TELEMETRY`].
+    pub fn date_pmgr_shunts(&mut self, request_ns: u64, now_ns: u64) -> bool {
+        // Match NV_RS_HWMON_PIN_MAX_AGE_MS, rounding elapsed time up.
+        if now_ns.saturating_sub(request_ns).div_ceil(1_000_000) >= 2_000 {
+            return false;
+        }
+        self.pin_time_ms = monotonic_ms(request_ns);
+        self.pin_time_valid = 1 + ((request_ns % 1_000_000) / 4_000) as u8;
+        true
     }
 
     /// Builds a field-masked snapshot containing ONLY measurements that actually

@@ -1485,6 +1485,265 @@ static void test_hotspot_and_vram_temp_channels(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void register_delayed_shunt(void)
+{
+    reset_slot();
+    mock_set_hwmon_12vhpwr_pins(1);
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 32) == 0, "register delayed shunt slot");
+    sample_power_only();
+    mock_sample.valid_mask |= NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    mock_sample.pin_source = NV_RS_HWMON_PIN_SRC_PMGR_RAIL;
+    mock_sample.pin_valid_mask = 0x20;
+    mock_sample.curr_pin_ma[5] = 19044;
+    mock_sample.in_pin_mv[5] = 890;
+}
+
+static void unregister_delayed_shunt(void)
+{
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_12vhpwr_pins(0);
+    mock_set_hwmon_poll_ms(500);
+}
+
+static void test_mirrored_board_power_age(void)
+{
+    const struct nv_rs_hwmon_slot *slot;
+    u64 seq;
+    long v;
+
+    register_delayed_shunt();
+    slot = slot_of(&mock_dev);
+    mock_session = 7;
+    mock_jiffies = (1UL << 32) + 500;
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_POWER;
+    sample_source_dated(mock_jiffies - 1500, 2000);
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    mock_jiffies += 499;
+    CHECK(read_power() == 28000000, "board-only mirror stays valid across the clock wrap");
+    /* CLOCK_MONOTONIC reaches the deadline before the next tick. */
+    mock_clock_offset_ns = NSEC_PER_MSEC;
+    CHECK(read_power() == -ENODATA, "board power expires two seconds after the request");
+    mock_clock_offset_ns = 0;
+    mock_jiffies++;
+    seq = slot->mirror_seq;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(slot->mirror_seq == seq, "expired power alone is not a publication");
+
+    /* A delayed total expires waiting for the lock. Keep a newer reading
+     * and allow a rail measured independently to publish in the same call. */
+    sample_source_dated(mock_jiffies, 2000);
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    seq = slot->pub_seq[NV_RS_HWMON_LIVE_POWER];
+    mock_sample.power_uw = 39500000;
+    mock_sample.valid_mask |= NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    sample_source_dated(mock_jiffies - 1000, 2000);
+    mock_before_spin_lock = delay_poll_handoff;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(read_power() == 28000000 && slot->pub_seq[NV_RS_HWMON_LIVE_POWER] == seq,
+          "expired mirror preserves newer board power and its publication sequence");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 19044,
+          "expired board power leaves a fresh rail available");
+    CHECK(!(atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_SOURCE_AGE),
+          "source timing metadata is not a channel");
+    mock_set_hwmon_poll_ms(500);
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_POWER;
+    mock_sample.power_uw = 31000000;
+    sample_source_dated(mock_jiffies, 2000);
+    CHECK(read_power() == 31000000, "poll publishes during an older board request");
+    mock_set_hwmon_poll_ms(0);
+    seq = slot->pub_seq[NV_RS_HWMON_LIVE_POWER];
+    mock_sample.power_uw = 39500000;
+    sample_source_dated(mock_jiffies - 500, 2000);
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(read_power() == 31000000 && slot->pub_seq[NV_RS_HWMON_LIVE_POWER] == seq,
+          "still-fresh older reply preserves the poll and its sequence");
+    mock_jiffies += 1500;
+    CHECK(read_power() == 31000000, "poll survives the older reply's deadline");
+    mock_jiffies += 500;
+    CHECK(read_power() == -ENODATA, "poll expires at its own deadline");
+    mock_session = 0;
+    unregister_delayed_shunt();
+}
+
+static void test_pin_provider_delay(void)
+{
+    long v;
+
+    register_delayed_shunt();
+    /* At 2000 ms both the request time and its age are 1000 ms.
+     * Lose another second before the adapter even sees the sample. */
+    mock_jiffies = 2000;
+    mock_sample.pin_time_valid = 1;
+    mock_sample.pin_time_ms = 1000;
+    mock_on_jiffies = delay_poll_handoff;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_NONE,
+          "pre-receipt delay expires mirrored shunts before binding");
+    CHECK(read_power() == 28000000, "mirror keeps independent board power");
+
+    /* Cross the low-word wrap waiting for sample_lock. Count that
+     * interval exactly once, then reject a delayed older pair. */
+    mock_jiffies = (1UL << 32) - 500;
+    mock_sample.pin_time_ms = (u32)mock_jiffies;
+    mock_before_spin_lock = delay_poll_handoff;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 19044,
+          "lock wait across the timestamp wrap is counted once");
+    mock_sample.pin_time_ms -= 100;
+    mock_sample.curr_pin_ma[5] = 200;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 19044,
+          "older dated mirror cannot displace a newer shunt");
+    mock_jiffies += 1000;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == -ENODATA,
+          "wrapped shunt expires at its original deadline");
+
+    /* A request at the low-word wrap has a valid zero timestamp.
+     * Pause inside the provider before returning the prepared sample. */
+    mock_jiffies = (2UL << 32);
+    mock_sample.curr_pin_ma[5] = 19044;
+    mock_sample.pin_time_ms = 0;
+    mock_set_hwmon_poll_ms(2000);
+    mock_on_poll = delay_poll_handoff;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 19044,
+          "zero acquisition time survives a short provider delay");
+    mock_on_poll = NULL;
+    mock_jiffies += 999;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 6, &v) == 0 && v == 890,
+          "dated voltage remains fresh at 1999 ms");
+    mock_jiffies++;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == -ENODATA,
+          "active expiry includes delay before poll return");
+    unregister_delayed_shunt();
+}
+
+static void test_pin_request_order(void)
+{
+    const struct nv_rs_hwmon_slot *slot;
+    u64 seq;
+    long v;
+
+    register_delayed_shunt();
+    slot = slot_of(&mock_dev);
+    mock_tick_ms = 4;
+    /* Request at 1000.5 ms, publication at 2996.5 ms. */
+    mock_jiffies = 749;
+    mock_clock_offset_ns = 500000;
+    mock_sample.pin_time_valid = 126;
+    mock_sample.pin_time_ms = 1000;
+    mock_set_hwmon_poll_ms(500);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 19044,
+          "fractional request survives publication at 499 ticks");
+    mock_set_hwmon_poll_ms(0);
+    mock_jiffies++;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == -ENODATA,
+          "fractional request expires at 500 ticks");
+    mock_clock_offset_ns = 0;
+    mock_jiffies = 2500;
+    mock_sample.pin_time_valid = 1;
+    mock_sample.pin_time_ms = 9998;
+    mock_set_hwmon_poll_ms(500);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 19044,
+          "poll seeds rail 6 two milliseconds before receipt");
+    mock_set_hwmon_poll_ms(0);
+
+    /* All three requests round back to tick 2499. The middle one
+     * supersedes rail 5 only, even though it arrives last. */
+    mock_sample.pin_valid_mask = 0x10;
+    mock_sample.pin_time_ms = 9996;
+    mock_sample.curr_pin_ma[4] = 100;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    mock_sample.pin_valid_mask = 0x30;
+    mock_sample.pin_time_ms = 9997;
+    mock_sample.curr_pin_ma[4] = 200;
+    mock_sample.curr_pin_ma[5] = 300;
+    mock_sample.in_pin_mv[5] = 0;
+    mock_sample.power_uw = 17000000;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 4, &v) == 0 && v == 200,
+          "middle request updates the older rail");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 19044,
+          "same-tick mirror preserves newer current");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 6, &v) == 0 && v == 890,
+          "same-tick mirror preserves newer voltage");
+    CHECK(read_power() == 17000000, "rail order does not filter board power");
+
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    mock_sample.pin_valid_mask = 0x20;
+    mock_sample.pin_time_ms = 9998;
+    mock_sample.pin_time_valid = 126;
+    mock_sample.curr_pin_ma[5] = 400;
+    mock_sample.in_pin_mv[5] = 900;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    seq = slot->pub_seq[NV_RS_HWMON_LIVE_PIN_TELEMETRY];
+    mock_sample.pin_time_valid = 125;
+    mock_sample.curr_pin_ma[5] = 300;
+    mock_sample.in_pin_mv[5] = 800;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(slot->pub_seq[NV_RS_HWMON_LIVE_PIN_TELEMETRY] == seq,
+          "older fraction cannot advance the rail sequence");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 400,
+          "newer fraction retains current");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 6, &v) == 0 && v == 900,
+          "newer fraction retains voltage");
+    mock_sample.pin_time_valid = 1;
+
+    /* Two sequential requests straddle the low-word wrap. The tick spans
+     * +0.5 to +4.5 ms. At +0.75 ms the first request dates back one tick.
+     * At +4.3 ms the second (started at +0.85 ms) dates back two. */
+    mock_jiffies = (1UL << 30);
+    mock_clock_offset_ns = 750000;
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    mock_sample.pin_valid_mask = 0x20;
+    mock_sample.pin_time_ms = UINT32_MAX;
+    mock_sample.curr_pin_ma[5] = 400;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    mock_clock_offset_ns = 4300000;
+    mock_sample.pin_time_ms = 0;
+    mock_sample.curr_pin_ma[5] = 500;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 500,
+          "newer zero timestamp wins despite earlier rounded stamp");
+    seq = slot->pub_seq[NV_RS_HWMON_LIVE_PIN_TELEMETRY];
+    mock_sample.pin_time_ms = UINT32_MAX;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(slot->pub_seq[NV_RS_HWMON_LIVE_PIN_TELEMETRY] == seq,
+          "rejected pre-wrap mirror cannot suppress a poll");
+
+    /* A relative-age replacement must also retire the request time.
+     * The following tagged request rounds back one tick. */
+    mock_sample.pin_time_valid = 0;
+    mock_sample.pin_acq_age_ms = 0;
+    mock_sample.curr_pin_ma[5] = 600;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    mock_sample.pin_time_valid = 1;
+    mock_sample.pin_time_ms = 1;
+    mock_sample.curr_pin_ma[5] = 700;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 600,
+          "relative replacement restores tick ordering for this rail");
+    mock_tick_ms = 1;
+    mock_clock_offset_ns = 0;
+    unregister_delayed_shunt();
+}
+
+static void test_pin_future_request(void)
+{
+    register_delayed_shunt();
+    /* The request is 1 ms ahead of the clock with a 0.5 ms fraction. The
+     * age must not wrap to zero and count as fresh. */
+    mock_jiffies = 1000;
+    mock_clock_offset_ns = 500000;
+    mock_sample.pin_time_valid = 2;
+    mock_sample.pin_time_ms = 1001;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_NONE,
+          "future request time does not bind mirrored shunts");
+    mock_clock_offset_ns = 0;
+    unregister_delayed_shunt();
+}
+
 static struct pci_dev init_pci_dev(struct pci_bus *bus, unsigned int devfn, u16 device)
 {
     return (struct pci_dev){ .bus = bus, .devfn = devfn, .dev.is_pci = 1,
@@ -2474,6 +2733,31 @@ static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
     CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
           "pin sample already >= 2000ms old is rejected on publication");
 
+    /* 8. A passive request starts before a poll but completes afterwards.
+     * Retain both values and the deadline of the newer polled pair. */
+    mock_sample.pin_acq_age_ms = 0;
+    mock_jiffies += 2500;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 4321,
+          "active poll publishes rail1 during the passive request");
+    mock_set_hwmon_poll_ms(0);
+    mock_jiffies += 100;
+    m.pin_acq_age_ms = 600;
+    nv_rs_hwmon_update_sample(32, &m);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 4321,
+          "older passive rail1 does not replace the newer polled current");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 1, &v) == 0 && v == 12100,
+          "older passive rail1 does not replace the newer polled voltage");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 2, &v) == 0 && v == 750,
+          "the same passive response still supplies rail2");
+    mock_jiffies += 1400;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 4321,
+          "rail1 retains the polled deadline");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 2, &v) == -ENODATA,
+          "rail2 expires at the earlier passive deadline");
+    mock_jiffies += 500;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+          "rail1 expires at the original polled deadline");
+
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);
     mock_set_hwmon_12vhpwr_pins(0);
@@ -3172,6 +3456,10 @@ int main(void)
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
     test_hotspot_and_vram_temp_channels();
+    test_mirrored_board_power_age();
+    test_pin_provider_delay();
+    test_pin_request_order();
+    test_pin_future_request();
     test_gv100_worker_startup();
     test_gv100_worker_hbm();
     test_gv100_worker_voltage_lifecycle();

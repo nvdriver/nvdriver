@@ -4508,15 +4508,7 @@ impl Ga10xGpu {
         // conservatively from the first live request, after static discovery.
         let started_ns = ga10x_gsp::now_ns();
         self.poll_hwmon_live(&mut s);
-        // Static limits persist and pins carry their own acquisition age.
-        let independent = ht::VALID_TEMP_MAX
-            | ht::VALID_TEMP_CRIT
-            | ht::VALID_POWER_CAP
-            | ht::VALID_PIN_TELEMETRY;
-        if s.valid_mask & !independent != 0 {
-            // Match NV_RS_HWMON_ACTIVE_MAX_AGE_MS in hwmon_adapter.c.
-            s.set_source_age(started_ns, 2_000_000_000);
-        }
+        s.date_r580_live(started_ns);
         s
     }
 
@@ -4702,19 +4694,13 @@ impl Ga10xGpu {
             }
         }
         // Preserve a fresh PMGR rail snapshot across normal polling or fast post-PMGR transport
-        // errors only when `curr1..6` are not reserved for a dedicated 12V-2x6 monitor, carrying
-        // elapsed acquisition age in ms so `hwmon_adapter.c` enforces the 2 s TTL from acquisition.
-        const HWMON_PIN_ACQ_MAX_AGE_MS: u64 = 2_000;
+        // errors only when `curr1..6` are not reserved for a dedicated 12V-2x6 monitor.
         if !dedicated_applied
             && !self.hwmon_pin_channels_reserved_for_i2c(pin_mode)
             && pmgr_pin_snap.valid_mask != 0
+            && s.date_pmgr_shunts(pmgr_pin_acq_ns, pin_now_ns())
         {
-            let age_ms = pin_now_ns()
-                .saturating_sub(pmgr_pin_acq_ns)
-                .div_ceil(1_000_000);
-            if age_ms < HWMON_PIN_ACQ_MAX_AGE_MS && s.apply_pin_telemetry(&pmgr_pin_snap) {
-                s.pin_acq_age_ms = age_ms as u32;
-            }
+            let _ = s.apply_pin_telemetry(&pmgr_pin_snap);
         }
     }
 
@@ -9652,12 +9638,12 @@ mod tests {
         let rpc = function::GSP_RM_CONTROL;
         let mut replies = [(rpc, refused.as_slice()); 5];
         replies[1] = (rpc, &status);
-        for (status_ns, later_ns, age_ms) in [
-            (1_500_000_001, 0, Some(1501)),
-            (1_999_000_000, 0, Some(1999)),
-            (1_999_000_001, 0, None),
-            (2_000_000_000, 0, None),
-            (1_500_000_000, 500_000_000, None),
+        for (status_ns, later_ns, fresh) in [
+            (1_500_000_001, 0, true),
+            (1_999_000_000, 0, true),
+            (1_999_000_001, 0, false),
+            (2_000_000_000, 0, false),
+            (1_500_000_000, 500_000_000, false),
         ] {
             let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
             ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
@@ -9691,7 +9677,9 @@ mod tests {
                     assert_ne!(sample.valid_mask & ht::VALID_POWER, 0);
                     assert_eq!(sample.power_uw, 39_500_000);
                     let pins = sample.valid_mask & ht::VALID_PIN_TELEMETRY != 0;
-                    assert_eq!(pins.then_some(sample.pin_acq_age_ms), age_ms);
+                    assert_eq!(pins, fresh);
+                    assert_eq!(sample.pin_time_valid != 0, fresh);
+                    assert_eq!(sample.pin_time_ms, if fresh { 1000 } else { 0 });
                     assert_eq!(sample.pin_valid_mask, if pins { 3 } else { 0 });
                 });
             });
