@@ -2137,19 +2137,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(validated) => validated,
             Err(st) => return st,
         };
-        // A policy-only mirror exists only to authorize GSP-forwarded SHARE/DUP on a
-        // class-table-only firmware object; never let native dup_object alias it onto a
-        // non-GSP destination GPU without firmware creating the duplicate.
-        // Reject a retired source object directly while keeping ancestry validation
-        // non-active so surviving native descendants remain duplicable.
-        if self.server.is_mirror_or_placeholder(src_client, src_handle)
-            || self
-                .server
-                .is_mirror_session_retired(src_client, src_handle)
-        {
-            return status::OBJECT_NOT_FOUND;
-        }
         // Reject native sources whose firmware-only ancestor mirror no longer matches `self.classes`.
+        // Direct mirror/placeholder and retired-source rejection is enforced by `Server::validate_dup`.
         if let Err(st) = self.validate_firmware_only_mirror_chain(src_client, src_handle) {
             return st;
         }
@@ -8617,10 +8606,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if gpu_id == 0 {
             return;
         }
-        while self
-            .server
-            .remove_firmware_only_mirror_leaves_on_gpu(gpu_id, &mut should_skip_client)
-        {}
+        while self.server.remove_firmware_only_mirror_leaves_on_gpu(
+            gpu_id,
+            &mut should_skip_client,
+            |client, handle, entry_id, was_retired| {
+                // Previously retired subdevice mirrors already released their GPU accounting on
+                // the first retirement transition; drop the matching class row here so
+                // `remove_gpu_except_entries_and` does not release a newer compute reservation.
+                if was_retired
+                    && entry_id != 0
+                    && self
+                        .classes
+                        .find_with_id(client, handle)
+                        .is_some_and(|(entry, id)| {
+                            entry.gpu_id == gpu_id
+                                && entry.kind == Kind::Subdevice
+                                && id == entry_id
+                        })
+                {
+                    let _ = self.classes.remove_entry(client, handle);
+                }
+            },
+        ) {}
         let mut gpu = self.gpus.facts_mut(gpu_id);
         let server = &mut self.server;
         self.classes.remove_gpu_except_entries_and(
@@ -8636,14 +8643,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     entry_id,
                 ) {
                     // Preserve the structural parent link for live descendants while revoking
-                    // host share authority and session-owned subdevice accounting.
-                    server.retire_firmware_only_mirror_authority(
+                    // host share authority and session-owned subdevice accounting once on the
+                    // first retirement transition.
+                    let first_retire = server.retire_firmware_only_mirror_authority(
                         entry.client,
                         entry.handle,
                         gpu_id,
                         entry_id,
                     );
-                    if entry.kind == Kind::Subdevice {
+                    if first_retire && entry.kind == Kind::Subdevice {
                         if let Some(gpu) = gpu.as_deref_mut() {
                             crate::rmapi::gpu::release_subdevice_state(gpu, entry);
                         }
@@ -14871,6 +14879,259 @@ mod version_negotiation_tests {
         assert!(node.server.resource_meta(dst_client, orphan_dev).is_some());
         node.retire_gsp_gpu_except(gpu_id, |_, _| false);
         assert!(node.server.resource_meta(dst_client, orphan_dev).is_none());
+    }
+
+    #[test]
+    fn repeated_retire_skips_subdevice_release_for_retired_nonleaf_and_leaf() {
+        let mut node = ControlNode::<0, 0>::new();
+        let mut gpu = ga102_gpu();
+        gpu.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2232_10de,
+            0,
+            0xa1,
+        ));
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let owner = 0x4560u64;
+        let client = 0xc1d0_0560u32;
+        let caller = Caller {
+            pid: 56,
+            ..caller_for(owner)
+        };
+        alloc_root(&mut node, owner, client);
+
+        let (dev, sub_ret, sub_child) = (0x0080_0561u32, 0x2080_0562u32, 0x0002_0563u32);
+        let (sub_rep, sub_rep_child) = (0x2080_0564u32, 0x0002_0565u32);
+        let mut req1 = crate::rmapi::providers::kernel_rc::Requests::default();
+        let mut req2 = crate::rmapi::providers::kernel_rc::Requests::default();
+        {
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            assert_eq!(
+                crate::rmapi::providers::kernel_rc::change_state(
+                    &mut facts.props.watchdog,
+                    &mut req1,
+                    crate::rmapi::providers::kernel_rc::OP_ENABLE,
+                ),
+                status::OK
+            );
+            assert_eq!(
+                crate::rmapi::providers::kernel_rc::change_state(
+                    &mut facts.props.watchdog,
+                    &mut req2,
+                    crate::rmapi::providers::kernel_rc::OP_ENABLE,
+                ),
+                status::OK
+            );
+            facts.props.resource_locks = [2, 1, 0];
+            facts.props.compute_reservation = client;
+        }
+        insert_test_class_entry(&mut node, client, dev, client, Kind::Device, gpu_id, 0);
+        for (h, locks, req) in [(sub_ret, [1, 1, 0], req1), (sub_rep, [1, 0, 0], req2)] {
+            node.classes
+                .insert_entry(crate::rmapi::gpu::Entry {
+                    client,
+                    handle: h,
+                    parent: dev,
+                    kind: Kind::Subdevice,
+                    gpu_id,
+                    instance: 0,
+                    cache_instance: None,
+                    watchdog: req,
+                    resource_locks: locks,
+                    va_mode: 0,
+                    va_plain: false,
+                    default_va_geometry: false,
+                    dma_offset: 0,
+                    dma_limit: 0,
+                    default_pdb: None,
+                    default_space_id: 0,
+                    vidmem_physicality: 0,
+                    ctxdma_flags: 0,
+                    ctxdma_offset: 0,
+                    ctxdma_limit: 0,
+                    ctxdma_memory_id: 0,
+                    is_notifier: false,
+                })
+                .unwrap();
+        }
+        let (_, dev_eid) = node.classes.find_with_id(client, dev).unwrap();
+        let (_, sub_ret_eid) = node.classes.find_with_id(client, sub_ret).unwrap();
+        let (_, sub_rep_eid) = node.classes.find_with_id(client, sub_rep).unwrap();
+        let mut dev_h = dev;
+        let mut sub_ret_h = sub_ret;
+        let mut sub_child_h = sub_child;
+        let mut sub_rep_h = sub_rep;
+        let mut sub_rep_child_h = sub_rep_child;
+        node.server
+            .import_policy_mirror(
+                &caller,
+                client,
+                client,
+                &mut dev_h,
+                MIRRORED_DEVICE.0,
+                MIRRORED_DEVICE.1,
+                dev_eid,
+                gpu_id,
+            )
+            .unwrap();
+        node.server
+            .import_policy_mirror(
+                &caller,
+                client,
+                dev,
+                &mut sub_ret_h,
+                MIRRORED_SUBDEVICE.0,
+                MIRRORED_SUBDEVICE.1,
+                sub_ret_eid,
+                gpu_id,
+            )
+            .unwrap();
+        node.server
+            .import_resource(&caller, client, sub_ret, &mut sub_child_h, 0x2, 0x2, false)
+            .unwrap();
+        node.server
+            .import_policy_mirror(
+                &caller,
+                client,
+                dev,
+                &mut sub_rep_h,
+                MIRRORED_SUBDEVICE.0,
+                MIRRORED_SUBDEVICE.1,
+                sub_rep_eid,
+                gpu_id,
+            )
+            .unwrap();
+        node.server
+            .import_resource(
+                &caller,
+                client,
+                sub_rep,
+                &mut sub_rep_child_h,
+                0x2,
+                0x2,
+                false,
+            )
+            .unwrap();
+
+        // First retirement releases both non-leaf subdevice mirrors once.
+        node.retire_gsp_gpu_except(gpu_id, |_, _| false);
+        assert!(node.server.is_mirror_session_retired(client, sub_ret));
+        assert!(node.server.is_mirror_session_retired(client, sub_rep));
+        let facts = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.props.resource_locks, [0, 0, 0]);
+        assert_eq!(facts.props.compute_reservation, 0);
+        assert_eq!(facts.props.watchdog.enable_requests, 0);
+
+        // Simulate the same client acquiring a new compute reservation in a later session.
+        {
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            facts.props.resource_locks = [1, 0, 0];
+            facts.props.compute_reservation = client;
+            facts.props.watchdog.enable_requests = 1;
+        }
+        // Revisiting the already-retired non-leaf mirrors must not release the new state.
+        node.retire_gsp_gpu_except(gpu_id, |_, _| false);
+        let facts = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.props.resource_locks, [1, 0, 0]);
+        assert_eq!(facts.props.compute_reservation, client);
+        assert_eq!(facts.props.watchdog.enable_requests, 1);
+
+        // Free `sub_child` so `sub_ret` becomes a removable retired leaf; teardown must drop
+        // both its server mirror and class row without releasing the newer reservation.
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        let mut bound = Bound {
+            classes: &mut node.classes,
+            gpus: &mut node.gpus,
+            nice: &mut node.gpu_nice,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        assert_eq!(
+            node.server
+                .free(&caller, client, sub_child, &mut bound)
+                .status,
+            status::OK
+        );
+        assert!(node.server.is_mirror_session_retired(client, sub_ret));
+        assert!(node.classes.find(client, sub_ret).is_some());
+        node.retire_gsp_gpu_except(gpu_id, |_, _| false);
+        assert!(node.server.resource_meta(client, sub_ret).is_none());
+        assert!(node.classes.find(client, sub_ret).is_none());
+        let facts = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.props.resource_locks, [1, 0, 0]);
+        assert_eq!(facts.props.compute_reservation, client);
+        assert_eq!(facts.props.watchdog.enable_requests, 1);
+
+        // Replace `sub_rep`'s class row with a new entry id holding its own lock/reservation,
+        // free `sub_rep_child` so the retired mirror becomes a leaf, and verify teardown drops
+        // the old mirror without skipping release of the replacement class row.
+        let _ = node.classes.remove_entry(client, sub_rep);
+        let mut new_rep_req = crate::rmapi::providers::kernel_rc::Requests::default();
+        {
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            assert_eq!(
+                crate::rmapi::providers::kernel_rc::change_state(
+                    &mut facts.props.watchdog,
+                    &mut new_rep_req,
+                    crate::rmapi::providers::kernel_rc::OP_ENABLE,
+                ),
+                status::OK
+            );
+            facts.props.resource_locks = [3, 0, 0];
+            facts.props.compute_reservation = client;
+        }
+        node.classes
+            .insert_entry(crate::rmapi::gpu::Entry {
+                client,
+                handle: sub_rep,
+                parent: dev,
+                kind: Kind::Subdevice,
+                gpu_id,
+                instance: 0,
+                cache_instance: None,
+                watchdog: new_rep_req,
+                resource_locks: [2, 0, 0],
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                vidmem_physicality: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
+                is_notifier: false,
+            })
+            .unwrap();
+        let mut bound = Bound {
+            classes: &mut node.classes,
+            gpus: &mut node.gpus,
+            nice: &mut node.gpu_nice,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        assert_eq!(
+            node.server
+                .free(&caller, client, sub_rep_child, &mut bound)
+                .status,
+            status::OK
+        );
+        node.retire_gsp_gpu_except(gpu_id, |_, _| false);
+        assert!(node.server.resource_meta(client, sub_rep).is_none());
+        assert!(node.classes.find(client, sub_rep).is_none());
+        let facts = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.props.resource_locks, [1, 0, 0]);
+        assert_eq!(facts.props.compute_reservation, 0);
+        assert_eq!(facts.props.watchdog.enable_requests, 1);
     }
 
     #[test]

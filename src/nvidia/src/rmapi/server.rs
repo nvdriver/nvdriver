@@ -2567,6 +2567,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// Revokes host share authority from a retained non-leaf firmware-only mirror belonging to
     /// `(gpu_id, entry_id)` while leaving its structural parent link intact for live descendants.
+    /// Returns `true` only on the first transition from active to retired.
     #[inline(never)]
     pub(crate) fn retire_firmware_only_mirror_authority(
         &mut self,
@@ -2574,18 +2575,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle: u32,
         gpu_id: u32,
         entry_id: u64,
-    ) {
+    ) -> bool {
         let Some(slot) = self.live_resource_slot(client, handle) else {
-            return;
+            return false;
         };
         let Some(was_modified) = self.resources[slot]
             .as_ref()
-            .filter(|res| res.is_firmware_only_mirror_for(gpu_id, entry_id))
+            .filter(|res| {
+                res.is_firmware_only_mirror_for(gpu_id, entry_id) && !res.mirror_session_retired
+            })
             .map(|res| res.share_modified)
         else {
-            return;
+            return false;
         };
         self.retire_mirror_slot(slot, was_modified);
+        true
     }
 
     /// Revokes host share authority from all surviving firmware-only and GSP placeholder
@@ -2658,21 +2662,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// Removes all leaf firmware-only and GSP placeholder mirrors tagged with `gpu_id` for
     /// non-skipped clients, including orphaned mirrors whose `GpuClasses` entry was removed.
+    /// Invokes `on_remove(client, handle, class_entry_id, was_retired)` for each removed leaf.
     pub(crate) fn remove_firmware_only_mirror_leaves_on_gpu(
         &mut self,
         gpu_id: u32,
         mut should_skip_client: impl FnMut(u32, Option<u64>) -> bool,
+        mut on_remove: impl FnMut(u32, u32, u64, bool),
     ) -> bool {
         let mut removed = false;
         for slot in 0..self.resources.len() {
-            let Some((client, _)) = self.resources[slot]
+            let Some((client, handle, entry_id, was_retired)) = self.resources[slot]
                 .as_ref()
                 .filter(|res| {
                     res.is_mirror_or_placeholder()
                         && res.mirror_gpu_id == gpu_id
                         && res.child_count == 0
                 })
-                .map(|res| (res.client, res.handle))
+                .map(|res| {
+                    (
+                        res.client,
+                        res.handle,
+                        res.class_entry_id,
+                        res.mirror_session_retired,
+                    )
+                })
             else {
                 continue;
             };
@@ -2680,6 +2693,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 continue;
             }
             let _ = self.remove_resource_at(slot);
+            on_remove(client, handle, entry_id, was_retired);
             removed = true;
         }
         removed
