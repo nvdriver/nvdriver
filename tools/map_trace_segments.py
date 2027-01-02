@@ -755,16 +755,20 @@ def i2c_ports(rows, first, last):
 
 
 def other_bars():
-    """BAR1/BAR2 accesses of this GPU from the full trace as (time, bar, kind, offset, width, value)."""
+    """BAR1/BAR2 accesses of this GPU from the full trace as (time, bar, kind, offset, width, value).
+
+    None means that there is no full trace. A trace that is there but cannot be searched is an error.
+    """
     if not FULL_TRACE.exists():
         return None
-    try:
-        text = subprocess.run(["grep", "-E", r"^[RW] [0-9] [0-9.]+ [0-9]+ 0x39a[0-8]", str(FULL_TRACE)],
-                              check=True, capture_output=True, text=True, env={"LC_ALL": "C"}, timeout=60).stdout
-    except (OSError, subprocess.CalledProcessError):
-        return None
+    result = subprocess.run(["grep", "-E", r"^[RW] [0-9] [0-9.]+ [0-9]+ 0x39a[0-8]", str(FULL_TRACE)],
+                            check=False, stdout=subprocess.PIPE, text=True,
+                            env={**os.environ, "LC_ALL": "C"}, timeout=60)
+    # grep exits 1 when no line matches; with any other failure the trace was not read to its end.
+    if result.returncode != 1:
+        result.check_returncode()
     out = []
-    for line in text.splitlines():
+    for line in result.stdout.splitlines():
         kind, width, time, _map, address, value = line.split()[:6]
         address = int(address, 16)
         if BAR1[0] <= address <= BAR1[1]:
@@ -1020,7 +1024,7 @@ def main():
     arguments = parser.parse_args()
     try:
         report = build()
-    except subprocess.TimeoutExpired as error:
+    except (OSError, subprocess.SubprocessError) as error:
         print(f"failed to build report: {error}", file=sys.stderr)
         return 1
     if report["problems"]:

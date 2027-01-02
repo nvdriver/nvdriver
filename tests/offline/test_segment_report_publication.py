@@ -73,6 +73,54 @@ class SegmentReportPublicationTests(unittest.TestCase):
         self.assertNotIn("wrote", stdout)
         self.assertEqual(self.report.read_bytes(), old)
 
+    def run_with_grep(self, script, *args):
+        """Run the tool on a full trace with `script` as the grep on PATH."""
+        trace = self.root / "full.trace"
+        trace.write_text("W 4 2.5 1 0x39a800000000 0x1 0x0 0\n")
+        tools = self.root / "bin"
+        tools.mkdir(exist_ok=True)
+        if script is not None:
+            grep = tools / "grep"
+            grep.write_text(f"#!/bin/sh\n{script}\n")
+            grep.chmod(0o755)
+
+        def build():
+            bars = TOOL.other_bars()
+            return {"segments": [], "problems": [], "used": bars is not None, "bars": bars}
+
+        with (
+            patch.object(TOOL, "FULL_TRACE", trace),
+            patch.dict(TOOL.os.environ, {"PATH": str(tools)}),
+        ):
+            return self.run_tool(build, *args)
+
+    def test_failed_full_trace_search_keeps_existing_report(self):
+        old = self.report.read_bytes()
+        # An error, an error after part of the output, a signal, and no grep at all.
+        for script in ("exit 2", "echo 'W 4 2.5 1 0x39a800000000 0x1 0x0 0'; exit 2", "kill -9 $$", None):
+            for args in ((), ("--check",)):
+                with self.subTest(script=script, args=args):
+                    (self.root / "bin/grep").unlink(missing_ok=True)
+                    status, stdout, stderr = self.run_with_grep(script, *args)
+                    self.assertEqual(status, 1)
+                    self.assertIn("failed to build report", stderr)
+                    self.assertIn("grep", stderr)
+                    self.assertEqual(stdout, "")
+                    self.assertEqual(self.report.read_bytes(), old)
+
+    def test_full_trace_search_results_reach_the_report(self):
+        line = "W 4 2.5 1 0x39a800000000 0x1 0x0 0"
+        for script, bars in ((f"echo '{line}'", [[2.5, "BAR2", "W", 0, 4, 1]]), ("exit 1", [])):
+            with self.subTest(script=script):
+                status, _, stderr = self.run_with_grep(script)
+                self.assertEqual((status, stderr), (0, ""))
+                report = json.loads(self.report.read_text())
+                self.assertEqual((report["used"], report["bars"]), (True, bars))
+
+    def test_absent_full_trace_is_not_an_error(self):
+        with patch.object(TOOL, "FULL_TRACE", self.root / "absent.trace"):
+            self.assertIsNone(TOOL.other_bars())
+
     def test_valid_input_publishes_and_verifies_report(self):
         fresh = {"segments": [{"id": 1}], "problems": []}
         status, _, _ = self.run_tool(fresh)
