@@ -2817,8 +2817,13 @@ fn runtime_bar1_window(gpu_id: u32, boot0: u32) -> nv_rs_core::mmu::bar1_setup::
                     RuntimeBar1Window::Unmapped
                 }
             }
-            crate::rmapi_engine::EngineArchMode::Maxwell(_)
-            | crate::rmapi_engine::EngineArchMode::Pascal(_) => RuntimeBar1Window::LegacyAperture,
+            // The Pascal identity map around the USERD pool (SD-5257) is the verified extent: a modeset
+            // buffer above it gets no static BAR1 address, and `BAR1_MAPPABLE` allocations stay below it.
+            crate::rmapi_engine::EngineArchMode::Pascal(_) => match e.pascal_bar1_identity_bytes() {
+                Some(bytes) => RuntimeBar1Window::Mapped { base: 0, bytes },
+                None => RuntimeBar1Window::LegacyAperture,
+            },
+            crate::rmapi_engine::EngineArchMode::Maxwell(_) => RuntimeBar1Window::LegacyAperture,
         };
     }
     let (gsp_base, gsp_bytes) = crate::gsp_bringup::bar1_identity_window_locked(gpu_id);
@@ -2845,6 +2850,17 @@ pub(crate) fn pascal_userd_bar1_active(gpu_id: u32) -> bool {
         (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
             .is_some_and(|engine| engine.has_pascal_userd_bar1())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pascal_userd_bar1_window_end(gpu_id: u32) -> Option<u64> {
+    // SAFETY: `LIVE_ENGINES` is read only through a shared reference here, the same access as
+    // `pascal_userd_bar1_active` above; the returned value holds no reference into it.
+    unsafe {
+        (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .and_then(|e| e.pascal_userd_bar1_window_end())
     }
 }
 
@@ -13714,8 +13730,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
             }
+            // Pascal with the BAR1 identity map (SD-5257): keep VRAM allocations out of the
+            // USERD pool's PDE0 slot [2 MiB, 4 MiB), which BAR1 does not map 1:1.
+            let video_base = pascal_userd_bar1_window_end(gpu_id).unwrap_or(0);
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-                base: 0,
+                base: video_base,
                 last: legacy_video_last,
             });
             facts.pending_runtime_node_finalize = false;

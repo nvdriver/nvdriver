@@ -1065,6 +1065,49 @@ Existing entries keep their original numbers.
 
 ## Memory and BAR1
 
+### SD-5257 — Legacy Pascal BAR1 identity map covers the 256 MiB aperture around the USERD pool
+
+- **Stock:** The 580.178.04 driver on a GP104 card (GTX 1070, `10de:1b81`) keeps the BAR1 window
+  usable for the whole aperture: with `modeset` on, a display framebuffer at VRAM offset 4 MiB and
+  other buffers up to 256 MiB are CPU-writable through BAR1 and `cuCtxCreate_v2` succeeds (observed
+  with the stock driver on the board; no stock binary offset is cited for this entry). Stock GP100 and
+  GV100 leave BAR1 offsets below 512 KiB unmapped for the PCIe P2P mailbox (`bar1_setup::MAILBOX_BYTES`).
+- **nvdriver:** On legacy Pascal without an HSHUB (GP102-GP108, MMU v2, no GSP) with a BAR1 of at least
+  256 MiB, `bind_pascal_userd_bar1()` writes a BAR1 page table that maps the USERD pool at VA 2 MiB and
+  also identity-maps PDE0 index 0 and 2..=127 (VA 0..2 MiB and 4..256 MiB, one 4 KiB PTE page each),
+  sets the instance limit to 256 MiB - 1 (`PASCAL_BAR1_IDENTITY_BYTES`), and starts the legacy VRAM heap
+  at 4 MiB, the end of the pool's PDE0 slot (`pascal_userd_bar1_window_end()`). `runtime_bar1_window()`
+  publishes the 256 MiB as the modeset BAR1 window, so `BAR1_MAPPABLE` allocations stay below it and a
+  buffer above it gets no static BAR1 address. On those chips (`!is_gsp_rm`, arch 0x131..0x13f, BAR1 of at
+  least 256 MiB) `kms_alloc_memory()` keeps an RM-path (`0x0040`) buffer that ends above 256 MiB in VRAM
+  without a static BAR1 address: the RM path leaves `bar1_phys` at 0 and `kms_map_bar1()` establishes the
+  mapping on the first CPU use, so a later CPU `mmap` of such a buffer fails when no mapping is available,
+  while scanout through the bound ctxdma still works. The `nv_rs_modeset_vram_alloc()` fallback is asked for
+  `BAR1_MAPPABLE` memory, so it allocates below the window or fails, and the allocation then falls back to
+  page-backed sysmem; `kms_bar1_outside_pascal_window()` drops a `bar1_phys` above the window on that path
+  (in practice only a test mock returns one). GP100 and Maxwell keep the pool-only BAR1 table, its limit and
+  a heap from 0.
+- **Why:** Without those PDE0 slots a CPU write through BAR1 to the framebuffer (VRAM offset 4 MiB
+  with `modeset=1`) hits an unmapped 2 MiB slot and raises the BAR1 MMU fault `0x259c` bit 4; the
+  scrub channel doorbell then never reaches the PBDMA and `cuCtxCreate_v2` fails with 999 on a cold
+  boot (`53430001 dead0002`/`dead0004`) or hangs. GP100 is left out because a P100 has no display, its
+  stock P2P mailbox range would be mapped to video memory 0..512 KiB, and the opt-in `gp100_bar1_p2p`
+  window of open PR #5516 refuses to map over a limit other than the pool's.
+- **Stock's likely reason:** Guess: stock's BAR1 page table covers the aperture it hands to KMS, not
+  only the USERD window.
+- **Suspect it when:** A first open faults with `0x259c` bit 4 on Pascal, a `modeset` KMS buffer on
+  GP102-GP108 ends above 256 MiB and has no static BAR1 address (its first CPU `mmap` through
+  `kms_map_bar1()` fails while scanout through the ctxdma still works), or a BAR1 of less than 256 MiB on
+  those chips faults the same way as before this change (no identity map then).
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`bind_pascal_userd_bar1`, `has_pascal_bar1_identity_map`,
+  `pascal_bar1_identity_bytes`, `pascal_userd_bar1_window_end`, comment `stock divergence SD-5257`),
+  `src/nvidia/kernel/rmapi_node.rs` (`activate_legacy_runtime`, `runtime_bar1_window`),
+  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_alloc_memory`, `kms_bar1_outside_pascal_window`).
+- **Status:** open. Cold boot verified on a GTX 1070 on the #1483 branch stack, not on master
+  (`cuCtxCreate_v2` = 0, D2D 214.7 GB/s). On master the GTX 1070 reaches no CUDA context with or
+  without this change (`cuInit` 999, `bringup note 49520002 fffffffb`), so on master the change is
+  build-tested only. No hardware result for a buffer ending above 256 MiB yet.
+
 ### SD-5204 — Device physicality on EGM requests and duplicated Devices
 
 - **Stock:** [S] 580.178.04 `rmapi_deprecated_vidheapctrl.c:137–148` selects class 0x42 for nonvirtual
