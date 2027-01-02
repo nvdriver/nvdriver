@@ -352,7 +352,7 @@ pub fn dmem_bytes(hwcfg: u32) -> u32 {
 }
 
 /// The IMEM size in the same register, bits 8:0 in blocks of 256 bytes.
-fn imem_bytes(hwcfg: u32) -> u32 {
+pub(super) fn imem_bytes(hwcfg: u32) -> u32 {
     (hwcfg & 0x1ff) << 8
 }
 
@@ -1137,30 +1137,15 @@ pub fn check_gp100_stored_records(pack: &Pack<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// The PMU layout, refused unless the boot loader and the application lie in the image, code and
-/// data lie in the application, the boot loader ends within the IMEM when it is placed at its
-/// offset in the 256-byte blocks its header states, and the data fits below the argument block at
-/// the end of the DMEM. `hwcfg` is the PMU's `0x108`.
+/// The PMU layout, refused unless [`Loader::fits`] accepts it. `hwcfg` is the PMU's `0x108`.
 fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, hwcfg: u32) -> Result<Loader, Error> {
     let loader = Loader::parse(layout)?;
-    let within = |offset: u32, size: u32, limit: u32| {
-        offset.checked_add(size).is_some_and(|end| end <= limit)
-    };
-    let fits = loader.bootloader_size != 0
-        && loader.bootloader_size <= image_bytes
-        && loader
-            .bootloader_size
-            .checked_next_multiple_of(256)
-            .is_some_and(|bytes| within(loader.bootloader_imem_offset, bytes, imem_bytes(hwcfg)))
-        && loader.app_size != 0
-        && within(loader.app_start, loader.app_size, image_bytes)
-        && within(loader.code_offset, loader.code_size, loader.app_size)
-        && within(loader.data_offset, loader.data_size, loader.app_size)
-        && within(
-            loader.data_size,
-            gv100::PMU_ARGUMENT_BYTES,
-            dmem_bytes(hwcfg),
-        );
+    let fits = loader.fits(
+        image_bytes,
+        imem_bytes(hwcfg),
+        dmem_bytes(hwcfg),
+        gv100::PMU_ARGUMENT_BYTES,
+    );
     if !fits {
         return Err(Error::Layout(GP100_RECORDS.pmu.layout));
     }

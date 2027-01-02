@@ -568,6 +568,27 @@ Existing entries keep their original numbers.
   `stock divergence SD-5333`).
 - **Status:** open.
 
+### SD-5667: the start of an unsigned PMU program checks its layout record, and stops at a fault word and at an expired loader transfer
+- **Stock:** in 580.178.04, `_nv052193rm`, `_nv052222rm`, `_nv028519rm`, `_nv052282rm` and `_nv028446rm` use each register
+  value as it is, also a PRI error word (`0xbad0_0000..=0xbadf_ffff`) or `0xffff_ffff`. When the wait before a loader
+  transfer expires, `_nv051841rm` logs the error, writes the boot vector and starts the Falcon. The same function takes the
+  offsets and sizes of the layout record (`+0x54..=+0x84`) for the boot descriptor and the transfers and compares them with
+  nothing.
+- **nvdriver:** `pmu_ls_start::load_unsigned` returns `INVALID_STATE` when one of these functions gets such a word from a
+  register that it waits for or writes back. A read whose value neither side uses (`0x1221fc`, `0x100c10` and the read of
+  `0x200` after its write) is not checked. The functions that it shares with the GV100 start use the word as stock does.
+  When the wait before a loader transfer expires, it returns the status (`0x65`) and does not start the Falcon.
+  `Program::new` returns `None` for a layout record that it cannot read, or whose loader does not start the image or has an
+  address that is not aligned. When the parts do not fit the image, the IMEM or the DMEM, the Load returns `INVALID_STATE`.
+- **Why:** the enable register holds the bits of all engines, so a fault word must not be written back to it. A Falcon
+  without its boot loader runs whatever is in the IMEM. The record comes from a file, and offsets that do not fit would
+  make the transfers read other memory or write over other parts of the IMEM.
+- **Stock's likely reason:** Guess: the start fails later, when the ready message does not arrive. The record is part of
+  the driver's own image.
+- **Suspect it when:** the PMU of a GM107 does not start and the status of the Load is `0x40` or `0x65`.
+- **Code:** `src/nvidia/src/gpu/pmu_ls_start/unsigned.rs` (comment `Stock divergence SD-5667`).
+- **Status:** intentional hardening. Not called by the driver yet, and not run on a card.
+
 ## GSP-RM events and RC
 
 ### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING

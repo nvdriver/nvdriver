@@ -5,6 +5,9 @@
 //! surface live in framebuffer memory, first open (not a resume).  Other
 //! configurations are refused before any register access.
 //!
+//! [`load_unsigned`] is the same Load for a GM107, whose PMU program has no
+//! signature; [`unsigned`] lists what differs.
+//!
 //! Original chain reproduced here, in order:
 //!
 //! * the GCX-conditional prefix: PMU+2f8 (_nv052412rm);
@@ -26,6 +29,8 @@
 //! original returns.
 use super::{falcon_dmem, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
+
+pub mod unsigned;
 
 pub const PMU_BASE: u32 = 0x10_a000;
 /// Engine word the gating services receive for the PMU (PMU+a50 class word).
@@ -93,6 +98,14 @@ pub const SURFACE_TAG: u32 = 0xe;
 pub const ARGUMENT_BYTES: usize = 0x30;
 /// Transfer index selecting the PMU address space in a memory descriptor.
 pub const DMA_INDEX_VIRTUAL: u32 = 1;
+
+/// What the Load starts.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    /// The program that the light-secure manager placed (GV100).
+    LightSecure,
+    Unsigned(&'a unsigned::Program),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Memory {
@@ -232,25 +245,51 @@ impl Arguments {
     }
 }
 
-/// _nv052192rm(gpu, object, false) for a light-secure Falcon.
-fn reset_release<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
+/// _nv052192rm(gpu, object, false).
+fn reset_release<S: Io>(io: &mut S, target: Target<'_>) -> Result<NvStatus, NvStatus> {
+    if let Target::Unsigned(program) = target {
+        return unsigned::reset_release(io, program);
+    }
     if !io.read32(ENGINE_RESET)? & 1 != 0 {
         io.write32(IRQMCLR, IRQMCLR_ALL)?;
     }
     Ok(NvStatus::OK)
 }
 
-fn gating<S: Io>(io: &mut S) -> Result<(), NvStatus> {
+fn gating<S: Io>(io: &mut S, target: Target<'_>) -> Result<(), NvStatus> {
+    let (first_table, second_entry): (&[_], _) = match target {
+        Target::LightSecure => (&GATING_FIRST, GATING_SECOND),
+        Target::Unsigned(_) => (&unsigned::GATING_FIRST, unsigned::GATING_SECOND),
+    };
     let first = io.feature_state(FEATURE_FIRST, PMU_ENGINE)? != 1;
     if first {
         io.record_feature(FEATURE_FIRST, PMU_ENGINE, true)?;
     }
-    for (register, on, off) in GATING_FIRST {
+    for &(register, on, off) in first_table {
         io.write32(register, if first { on } else { off })?;
     }
     let second = io.feature_state(FEATURE_SECOND, PMU_ENGINE)? != 1;
     io.record_feature(FEATURE_SECOND, PMU_ENGINE, second)?;
-    io.write32(GATING_SECOND.0, if second { GATING_SECOND.1 } else { 0 })
+    io.write32(second_entry.0, if second { second_entry.1 } else { 0 })
+}
+
+/// _nv059506rm: an expired time check still looks at the condition once more.
+fn wait_until<S: Io>(
+    io: &mut S,
+    line: u32,
+    mut done: impl FnMut(&mut S) -> Result<bool, NvStatus>,
+) -> Result<NvStatus, NvStatus> {
+    let mut timeout = io.timeout_start()?;
+    while !done(io)? {
+        let status = io.timeout_check(&mut timeout, line)?;
+        if status == TIMEOUT && done(io)? {
+            break;
+        }
+        if status != NvStatus::OK {
+            return Ok(status);
+        }
+    }
+    Ok(NvStatus::OK)
 }
 
 /// Falcon+1a0 (_nv028785rm): mailbox rewrite and the memory scrub wait.
@@ -258,23 +297,7 @@ fn scrub_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
     io.gpu_section(true)?;
     let mailbox = io.read32(MAILBOX0)?;
     io.write32(MAILBOX0, mailbox)?;
-    let mut timeout = io.timeout_start()?;
-    let status = loop {
-        if io.read32(DMACTL)? & 6 == 0 {
-            break NvStatus::OK;
-        }
-        let status = io.timeout_check(&mut timeout, SCRUB_CHECK_LINE)?;
-        if status == TIMEOUT {
-            break if io.read32(DMACTL)? & 6 == 0 {
-                NvStatus::OK
-            } else {
-                TIMEOUT
-            };
-        }
-        if status != NvStatus::OK {
-            break status;
-        }
-    };
+    let status = wait_until(io, SCRUB_CHECK_LINE, |io| Ok(io.read32(DMACTL)? & 6 == 0))?;
     io.gpu_section(false)?;
     Ok(status)
 }
@@ -297,20 +320,25 @@ fn idle_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
 }
 
 /// _nv052192rm(gpu, object, true).
-fn reset_engine<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
-    io.read32(REG_1221FC)?;
-    if io.read32(ENGINE_RESET_STATUS)? >> 4 & 1 == 0 {
-        return Ok(RESET_NOT_READY);
-    }
-    io.write32(ENGINE_RESET, 0)?;
-    for _ in 0..10 {
-        io.read32(ENGINE_RESET)?;
+fn reset_engine<S: Io>(io: &mut S, target: Target<'_>) -> Result<NvStatus, NvStatus> {
+    match target {
+        Target::LightSecure => {
+            io.read32(REG_1221FC)?;
+            if io.read32(ENGINE_RESET_STATUS)? >> 4 & 1 == 0 {
+                return Ok(RESET_NOT_READY);
+            }
+            io.write32(ENGINE_RESET, 0)?;
+            for _ in 0..10 {
+                io.read32(ENGINE_RESET)?;
+            }
+        }
+        Target::Unsigned(_) => unsigned::set_engine(io, true)?,
     }
     let status = scrub_wait(io)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
-    gating(io)?;
+    gating(io, target)?;
     let status = idle_wait(io)?;
     if status != NvStatus::OK {
         return Ok(status);
@@ -359,13 +387,20 @@ fn bind_wait<S: Io>(io: &mut S, falcon_3af: bool, mode: u32) -> Result<NvStatus,
 }
 
 /// _nv052272rm with _nv052277rm, _nv052288rm and _nv052284rm.
-fn bind<S: Io>(io: &mut S, inputs: &Inputs) -> Result<NvStatus, NvStatus> {
+fn bind<S: Io>(io: &mut S, inputs: &Inputs, target: Target<'_>) -> Result<NvStatus, NvStatus> {
     let value = io.read32(ITFEN)?;
     io.write32(ITFEN, value | 1)?;
     let value = io.read32(DEBUG1)?;
     io.write32(DEBUG1, value | 0x1_0000)?;
-    io.write32(INSTANCE, instance_word(inputs.instance_address))?;
-    bind_wait(io, false, 1)
+    let instance = match target {
+        Target::LightSecure => instance_word(inputs.instance_address),
+        Target::Unsigned(program) => program.instance_memory.word(inputs.instance_address),
+    };
+    io.write32(INSTANCE, instance)?;
+    match target {
+        Target::LightSecure => bind_wait(io, false, 1),
+        Target::Unsigned(_) => unsigned::bind_wait(io),
+    }
 }
 
 /// What the unbind reads besides registers.
@@ -428,15 +463,15 @@ impl<S: Io> RegisterIo for PortIo<'_, S> {
 /// The DMEM port write Falcon+1e0 as the argument writer uses it.
 fn write_arguments<S: Io>(
     io: &mut S,
+    target: Target<'_>,
     offset: u32,
     bytes: &[u8; ARGUMENT_BYTES],
 ) -> Result<NvStatus, NvStatus> {
-    falcon_dmem::write(
-        &mut PortIo(io),
-        falcon_dmem::Port::extended(PMU_BASE),
-        offset,
-        bytes,
-    )
+    let port = match target {
+        Target::LightSecure => falcon_dmem::Port::extended(PMU_BASE),
+        Target::Unsigned(_) => falcon_dmem::Port::plain(PMU_BASE),
+    };
+    falcon_dmem::write(&mut PortIo(io), port, offset, bytes)
 }
 
 struct Run {
@@ -445,10 +480,18 @@ struct Run {
     surface_va: u64,
 }
 
-fn boot<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, NvStatus> {
-    io.read32(HWCFG)?;
+fn boot<S: Io>(
+    io: &mut S,
+    inputs: &Inputs,
+    target: Target<'_>,
+    run: &mut Run,
+) -> Result<NvStatus, NvStatus> {
+    let hwcfg = io.read32(HWCFG)?;
+    if matches!(target, Target::Unsigned(program) if !program.fits(hwcfg)) {
+        return Ok(INVALID_STATE);
+    }
     run.state = 1;
-    let status = bind(io, inputs)?;
+    let status = bind(io, inputs, target)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
@@ -487,25 +530,38 @@ fn boot<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
     arguments.surface_address = run.surface_va;
     arguments.surface_params = DMA_INDEX_VIRTUAL << 29 | inputs.surface_bytes;
     run.arguments = arguments.to_bytes();
-    let status = write_arguments(
-        io,
-        bytes.wrapping_sub(ARGUMENT_BYTES as u32),
-        &run.arguments,
-    )?;
+    let offset = bytes.wrapping_sub(ARGUMENT_BYTES as u32);
+    let status = write_arguments(io, target, offset, &run.arguments)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
+    if let Target::Unsigned(program) = target {
+        let status = unsigned::load_boot_loader(io, program, offset)?;
+        if status != NvStatus::OK {
+            return Ok(status);
+        }
+    }
     io.write32(BOOTVEC, inputs.boot_vector)?;
-    let value = io.read32(CPUCTL)?;
-    io.write32(CPUCTL, value | 2)?;
-    let value = io.read32(CPUCTL_ALIAS)?;
-    io.write32(CPUCTL_ALIAS, value | 2)?;
+    match target {
+        Target::LightSecure => {
+            let value = io.read32(CPUCTL)?;
+            io.write32(CPUCTL, value | 2)?;
+            let value = io.read32(CPUCTL_ALIAS)?;
+            io.write32(CPUCTL_ALIAS, value | 2)?;
+        }
+        Target::Unsigned(_) => unsigned::start_cpu(io)?,
+    }
     io.write32(OS, inputs.os_version)?;
     run.state = 2;
     Ok(NvStatus::OK)
 }
 
-fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, NvStatus> {
+fn body<S: Io>(
+    io: &mut S,
+    inputs: &Inputs,
+    target: Target<'_>,
+    run: &mut Run,
+) -> Result<NvStatus, NvStatus> {
     if inputs.gcx {
         // PMU+2f8 (_nv052412rm): scratch register 6, then CPUCTL. A halted
         // PMU returns at once whatever the scratch word holds. The branch
@@ -518,15 +574,15 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
             return Err(NOT_SUPPORTED);
         }
     }
-    reset_release(io)?;
-    reset_engine(io)?;
+    reset_release(io, target)?;
+    reset_engine(io, target)?;
     // _nv052253rm.
     idle_wait(io)?;
-    let status = reset_release(io)?;
+    let status = reset_release(io, target)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
-    let status = reset_engine(io)?;
+    let status = reset_engine(io, target)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
@@ -551,7 +607,7 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
         return Ok(status);
     }
     io.bus_flush()?;
-    let status = bind(io, inputs)?;
+    let status = bind(io, inputs, target)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
@@ -564,8 +620,12 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
     }
     // Transfer indices: framebuffer physical, virtual, and the three
     // system-memory forms.
-    for (index, value) in [4, 0, 4, 5, 6].into_iter().enumerate() {
-        io.write32(TRANSFER_INDEX + 4 * index as u32, value)?;
+    let (register, indices) = match target {
+        Target::LightSecure => (TRANSFER_INDEX, [4, 0, 4, 5, 6]),
+        Target::Unsigned(_) => (unsigned::TRANSFER_INDEX, unsigned::TRANSFER_INDICES),
+    };
+    for (index, value) in indices.into_iter().enumerate() {
+        io.write32(register + 4 * index as u32, value)?;
     }
     if inputs.second_surface {
         // _nv052625rm(gpu, PMU+e88, …, true) -> _nv052610rm.
@@ -577,18 +637,38 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
             return Ok(status);
         }
     }
-    let status = boot(io, inputs, run)?;
+    let status = boot(io, inputs, target, run)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
     if inputs.lpwr_gating {
-        gating(io)?;
+        gating(io, target)?;
     }
     Ok(NvStatus::OK)
 }
 
 /// The Load body for the supported configuration.
 pub fn load<S: Io>(io: &mut S, inputs: &Inputs) -> Result<Outcome, NvStatus> {
+    load_target(io, inputs, Target::LightSecure)
+}
+
+/// The Load body for a PMU program without a signature (GM107).
+pub fn load_unsigned<S: Io>(
+    io: &mut S,
+    inputs: &Inputs,
+    program: &unsigned::Program,
+) -> Result<Outcome, NvStatus> {
+    if !unsigned::valid_inputs(inputs, program) {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    load_target(io, inputs, Target::Unsigned(program))
+}
+
+fn load_target<S: Io>(
+    io: &mut S,
+    inputs: &Inputs,
+    target: Target<'_>,
+) -> Result<Outcome, NvStatus> {
     if inputs.surface_bytes >= 0x2000_0000 || inputs.instance_address & 0xfff != 0 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -597,7 +677,7 @@ pub fn load<S: Io>(io: &mut S, inputs: &Inputs) -> Result<Outcome, NvStatus> {
         state: 0,
         surface_va: 0,
     };
-    let status = body(io, inputs, &mut run)?;
+    let status = body(io, inputs, target, &mut run)?;
     Ok(Outcome {
         status,
         arguments: run.arguments,
