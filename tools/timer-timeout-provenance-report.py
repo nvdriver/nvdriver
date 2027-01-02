@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only original580 timeout-provider provenance; no GPU execution."""
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import hashlib
 import json
 import os
@@ -22,6 +23,25 @@ def evidence(name):
     if procedure != name:
         raise SystemExit(f"unexpected procedure {procedure!r} in {path}: expected procedure {name}")
     return data
+
+
+def write_atomic(destination, text):
+    pending = None
+    try:
+        with NamedTemporaryFile(mode='w', dir=destination.parent, encoding='utf-8', delete=False) as stream:
+            pending = Path(stream.name)
+            stream.write(text)
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(pending, 0o666 & ~umask)
+        pending.replace(destination)
+    except BaseException as error:
+        if pending is not None:
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                raise error from cleanup_error
+        raise
 
 
 def main():
@@ -71,7 +91,7 @@ def main():
         'evidence': records,
         'guidance': ['matching580 source gpu_timeout.c,unix/os.c:2005,unix/osinit.c:275,thread_state.c:228/519/1149,generated/g_gpu_nvoc.h properties and g_gpu_nvoc.c init_dataField', 'existing reports/gpu-pf-constructor.txt and gpu-pf-constructor-validation.json prove zeroed6e70 GPU canonical image and ordered381 constructor writes', 'matching580 kern_gmmu_gm107.c:165 corroborates TLB0x105; existing BAR2bind/TLB and FECS REA indices contain complete selectedcaller evidence']
     }
-    (ROOT / 'reports/timer-timeout-provenance.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    write_atomic(ROOT / 'reports/timer-timeout-provenance.json', json.dumps(report, indent=2) + '\n')
     print(json.dumps({'evidence_assertions': len(checks), 'rea_functions': len(records), 'report': 'reports/timer-timeout-provenance.json'}))
 
 
