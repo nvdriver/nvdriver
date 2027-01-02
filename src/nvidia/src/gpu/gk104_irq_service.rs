@@ -297,7 +297,8 @@ impl Gk104IrqServicer {
 
     /// Clears non-FECS `PGRAPH_EXCEPTION` hub HWW leaf registers and the GPC/BE summary
     /// latches (`0x40_0118` / `0x40_011c` / `0x40_0108`). Full per-GPC/TPC/ROP sub-unit
-    /// trap decoding belongs in a topology-aware Phase B handler.
+    /// trap decoding is deferred (stock divergence SD-5549): before wiring a runtime
+    /// caller, clear the sub-unit status registers or disable unhandled sources.
     fn clear_pgraph_exception_leaves(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         let exc = read_checked(io, PGRAPH_EXCEPTION)?;
         if exc == 0 {
