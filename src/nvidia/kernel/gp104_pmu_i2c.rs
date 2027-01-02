@@ -1140,7 +1140,7 @@ fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
 /// does on the P100, whose signed code is stopped the same way: interface and interrupts off,
 /// its `NV_PMC_ENABLE` bit off, checked, and the register written back as it was. A PMU whose bit
 /// is already off is not ours to turn on: `RESET_NOT_ALLOWED`, as for a locked engine reset (stock
-/// divergence SD-5560).
+/// divergence SD-5619).
 fn pmu_reset_through_pmc(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     use legacy_hal::pre_gsp_boot::{NV_PMC_ENABLE, NV_PMC_ENABLE_PMU_BIT};
     let pmc = io.read32(NV_PMC_ENABLE)?;
