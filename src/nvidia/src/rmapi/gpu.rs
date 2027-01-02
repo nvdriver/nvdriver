@@ -15838,13 +15838,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gpu_id: u32,
         mut should_skip_client: impl FnMut(u32) -> bool,
     ) {
+        self.remove_gpu_entries_except(gpu_id, |entry| should_skip_client(entry.client));
+    }
+    /// [`Self::remove_gpu_except`] with the choice made per object.
+    pub fn remove_gpu_entries_except(&mut self, gpu_id: u32, mut keep: impl FnMut(&Entry) -> bool) {
         if gpu_id == 0 {
             return;
         }
         self.events.clear_host_trigger_marks(gpu_id);
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
-                if entry.gpu_id == gpu_id && !should_skip_client(entry.client) {
+                if entry.gpu_id == gpu_id && !keep(&entry) {
                     let _ = self.entries.clear_slot(idx);
                     self.unindex_entry(idx, &entry);
                     let (c, h) = (entry.client, entry.handle);

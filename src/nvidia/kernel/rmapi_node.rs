@@ -4266,8 +4266,15 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32, dma_quiesced: bool) {
             crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             crate::gsp_route::end_rm_semsurf_callbacks(node, gpu_id, &mut KernelOs);
             let server = &node.server;
-            node.classes.remove_gpu_except(gpu_id, |client| {
-                client_device_pinned(gpu_id, client, server.client_owner(client))
+            // The display module allocates its device and subdevice once, when it opens the GPU, and keeps its client over
+            // a system sleep. Without these entries REF_MEMORY on a semaphore surface it duplicates after the resume
+            // finds no parent, and no program gets an OpenGL channel any more (stock divergence SD-48).
+            node.classes.remove_gpu_entries_except(gpu_id, |entry| {
+                use nv_rs_core::rmapi::gpu::Kind;
+                let owner = server.client_owner(entry.client);
+                client_device_pinned(gpu_id, entry.client, owner)
+                    || (owner == Some(nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER)
+                        && matches!(entry.kind, Kind::Device | Kind::Subdevice))
             });
             if dma_quiesced {
                 reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);

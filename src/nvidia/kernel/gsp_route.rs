@@ -25861,6 +25861,64 @@ mod tests {
         assert!(w.cancel_requested);
     }
 
+    /// A system sleep tears the GPU down under the display module, which keeps its client: a semaphore surface that it
+    /// duplicates after the resume still finds its subdevice and device (SD-48). Other programs' objects go.
+    #[test]
+    fn a_teardown_keeps_the_display_modules_device_and_subdevice() {
+        use nv_rs_core::rmapi::client::UserWrites;
+        use nv_rs_core::rmapi::escape;
+        use nv_rs_core::rmapi::gpu::Entry;
+        use nv_rs_core::rmapi::node::Call;
+        use nv_rs_core::rmapi::server::Caller;
+
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        let _serial = FastSemSurfTestGuard::acquire();
+        let test_node = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: the test owns this node.
+        let node = unsafe { &mut *test_node.node };
+        let mut rm_os = RmTestOs::local(0x2000);
+        let mut engine = nv_rs_core::rmapi::channel::NoEngine;
+        let (client, rec, _) =
+            setup_rm_semsurf_on_node(node, &mut rm_os, &mut engine, 0x208, 0x04, 0x2208, 0x1720_00a1);
+        const PROGRAM: u32 = 0xc1d0_0777;
+        for handle in [0x101, 0x102] {
+            let entry = node.classes.find(client, handle).unwrap();
+            node.classes.insert_entry(Entry { client: PROGRAM, ..entry }).unwrap();
+        }
+
+        // SAFETY: the test owns the node, which is the global one; no reference into it is held during the call.
+        unsafe { crate::rmapi_node::on_gsp_gpu_teardown(rec.gpu, true) };
+
+        let node = unsafe { &mut *test_node.node };
+        let left = |client: u32| [0x101, 0x102, 0x104].map(|h| node.classes.find(client, h).is_some());
+        assert_eq!(left(client), [true, true, false]);
+        assert_eq!(left(PROGRAM), [false; 3]);
+
+        let caller = Caller { owner: KERNEL_MODESET_OWNER, admin: true, pid: 0, gpu_access: 1, pinned: false };
+        let mut call = |escape: u32, top: &mut [u8], params: &mut [u8]| {
+            let call = Call { caller, escape, control_node: true };
+            let mut writes = UserWrites::default();
+            assert_eq!(node.execute_full(&mut rm_os, &mut engine, &call, top, params, &mut [], &mut writes), 0);
+        };
+        let mut surface = [0u8; 16];
+        wr(&mut surface, 0, 0x103);
+        wr(&mut surface, 4, 0x103);
+        let mut alloc = [0u8; 48];
+        for (at, value) in [(0, client), (4, 0x102), (8, 0x105), (12, 0xda), (16, 1), (32, 16)] {
+            wr(&mut alloc, at, value);
+        }
+        call(escape::RM_ALLOC, &mut alloc, &mut surface);
+        assert_eq!(rd(&alloc, 40), 0);
+        let mut control = [0u8; 32];
+        for (at, value) in [(0, client), (4, 0x105), (8, 0x00da_0001), (16, 1), (24, 8)] {
+            wr(&mut control, at, value);
+        }
+        let mut memory = [0u8; 8];
+        call(escape::RM_CONTROL, &mut control, &mut memory);
+        assert_eq!(rd(&control, 28), 0);
+        assert_ne!(rd(&memory, 0), 0);
+    }
+
     #[test]
     fn fast_semsurf_overflow_cross_table_fifo_and_atomic_firing_cancel() {
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
