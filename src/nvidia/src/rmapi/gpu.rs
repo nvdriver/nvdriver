@@ -17037,7 +17037,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 return err;
             }
         }
-        if request.kernel_mapping && !self.classes.memory.sysmem_l2_reserve() {
+        if request.kernel_mapping
+            && self.gpus.facts(device.gpu_id).is_some_and(GpuFacts::is_zero_fb)
+            && !self.classes.memory.sysmem_l2_reserve()
+        {
             self.os.free_pages(
                 device.gpu_id,
                 pages,
