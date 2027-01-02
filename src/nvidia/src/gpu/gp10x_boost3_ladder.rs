@@ -305,8 +305,15 @@ impl TrackedOperatingPoint {
     /// guaranteed `>= rated.rail` (never undervolting rated clocks), authorizing the
     /// clocks-first recovery stages. Any unconfirmed state escalates straight to P8 baseline
     /// restoration.
-    pub const fn can_step_down_clocks_first(&self, rated: OperatingPoint) -> bool {
+    pub fn can_step_down_clocks_first(
+        &self,
+        rated: OperatingPoint,
+        mut vid_valid: impl FnMut(u32) -> bool,
+    ) -> bool {
         self.is_confirmed()
+            && validate_operating_point(self.upper_bound)
+            && self.upper_bound.rail.target_uv <= MAX_BOOST3_VOLTAGE_UV
+            && rail_vid_valid(self.upper_bound.rail, &mut vid_valid)
             && self.confirmed_clocks_at_or_above(rated.clocks)
             && self.confirmed_rail_supports(rated.rail)
     }
@@ -333,6 +340,13 @@ where
         return Err(NvStatus::INVALID_LOCK_STATE);
     }
     let from = current.upper_bound;
+    if !validate_operating_point(from)
+        || !validate_operating_point(target)
+        || from.rail.target_uv > MAX_BOOST3_VOLTAGE_UV
+        || target.rail.target_uv > MAX_BOOST3_VOLTAGE_UV
+    {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
     match apply(ctx, from, target) {
         Ok(()) => {
             *current = TrackedOperatingPoint::confirmed(target);
@@ -414,7 +428,7 @@ where
     }
 
     let mut clocks_lowered = false;
-    let first_err = if current.can_step_down_clocks_first(rated) {
+    let first_err = if current.can_step_down_clocks_first(rated, &mut vid_valid) {
         let err = match transition(ctx, rated) {
             Ok(()) => {
                 *current = TrackedOperatingPoint::confirmed(rated);
@@ -432,7 +446,7 @@ where
                 clocks_lowered: false,
             };
         }
-        if current.can_step_down_clocks_first(rated) {
+        if current.can_step_down_clocks_first(rated, &mut vid_valid) {
             let clocks_at_cur_rail = OperatingPoint {
                 clocks: rated.clocks,
                 rail: current.upper_bound.rail,
@@ -4882,7 +4896,7 @@ mod tests {
             }
         );
         assert!(!post_fll_cur.is_confirmed());
-        assert!(!post_fll_cur.can_step_down_clocks_first(rated));
+        assert!(!post_fll_cur.can_step_down_clocks_first(rated, test_vid_grid_ok));
         let retry_fll = execute_fail_closed_step_down(
             &mut (),
             &mut post_fll_cur,
@@ -5062,7 +5076,82 @@ mod tests {
         let mut forged = TrackedOperatingPoint::confirmed(boosted);
         forged.lower_bound = baseline;
         assert!(!forged.is_confirmed());
-        assert!(!forged.can_step_down_clocks_first(rated));
+        assert!(!forged.can_step_down_clocks_first(rated, test_vid_grid_ok));
+
+        // Malformed confirmed boosted points (off-grid rail, inverted rail ordering, slave > GPC,
+        // or over-ceiling rail) MUST NOT authorize either clocks-first stage (`transition` or
+        // `set_fll_at_current_rail`); recovery escalates directly to `restore_baseline`.
+        let malformed_boosted_cases = [
+            // Off-grid target_uv (1,050,001 uV)
+            OperatingPoint {
+                clocks: boosted.clocks,
+                rail: LogicRail {
+                    target_uv: 1_050_001,
+                    minimum_uv: boosted.rail.minimum_uv,
+                },
+            },
+            // Off-grid minimum_uv (843,751 uV)
+            OperatingPoint {
+                clocks: boosted.clocks,
+                rail: LogicRail {
+                    target_uv: boosted.rail.target_uv,
+                    minimum_uv: 843_751,
+                },
+            },
+            // Inverted rail ordering (minimum_uv > target_uv)
+            OperatingPoint {
+                clocks: boosted.clocks,
+                rail: LogicRail {
+                    target_uv: 1_000_000,
+                    minimum_uv: 1_050_000,
+                },
+            },
+            // Malformed boosted slave clock (xbar > gpc)
+            OperatingPoint {
+                clocks: FllClocks {
+                    gpc_khz: boosted.clocks.gpc_khz,
+                    xbar_khz: boosted.clocks.gpc_khz + 100_000,
+                    sys_khz: boosted.clocks.sys_khz,
+                },
+                rail: boosted.rail,
+            },
+            // Over-ceiling boosted rail (> MAX_BOOST3_VOLTAGE_UV)
+            OperatingPoint {
+                clocks: boosted.clocks,
+                rail: LogicRail {
+                    target_uv: MAX_BOOST3_VOLTAGE_UV + 6_250,
+                    minimum_uv: boosted.rail.minimum_uv,
+                },
+            },
+        ];
+        for bad_boosted in malformed_boosted_cases {
+            let mut bad_cur = TrackedOperatingPoint::confirmed(bad_boosted);
+            assert!(!bad_cur.can_step_down_clocks_first(rated, test_vid_grid_ok));
+            let mut restored = false;
+            let out = execute_fail_closed_step_down(
+                &mut restored,
+                &mut bad_cur,
+                rated,
+                baseline,
+                test_vid_grid_ok,
+                |_| false,
+                |_, _| {
+                    unreachable!("must not run transition from malformed confirmed boosted point")
+                },
+                |_, _| unreachable!("must not pass malformed rail to set_fll_at_current_rail"),
+                |_, _| unreachable!("must not run set_rated_voltage without clocks-first step"),
+                |flag| {
+                    *flag = true;
+                    Ok(baseline)
+                },
+            );
+            assert!(restored);
+            assert_eq!(
+                out,
+                FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+            );
+            assert_eq!(bad_cur, TrackedOperatingPoint::baseline(baseline));
+        }
         assert!(matches!(
             select_refreshed_rated_point(
                 rated,
