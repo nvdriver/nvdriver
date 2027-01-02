@@ -115,6 +115,13 @@ pub const NV_PCFG_LINK_CAPS: u32 = 0x8_8084;
 pub const NV_PCFG_LINK_CONTROL_STATUS: u32 = 0x8_8088;
 
 impl LinkCaps {
+    /// Whether the pre-GSP chip `(architecture, implementation)` (`GpuFacts::arch`) takes its own link words from the
+    /// BAR0 `NV_PCFG` mirror ([`Self::with_pcfg_mirror`]), as stock does on GM107 and later: GP100 (Tesla P100) and
+    /// GP104 (Tesla P4, checked on hardware). The others keep PCI config space (stock divergence SD-5487b).
+    pub const fn reads_pcfg_mirror(architecture: u32, implementation: u32) -> bool {
+        architecture == 0x130 && matches!(implementation, 0 | 4)
+    }
+
     /// The GPU's own Link Capabilities and Link Control/Status taken from the BAR0 `NV_PCFG` mirror, the registers
     /// stock's pre-GSP RM reads for them: `kbifGetGpuLinkCapabilities` and `kbifGetGpuLinkControlStatus`
     /// (`kernel_bif.c`) read through `GPU_BUS_CFG_RD32`, which is `gpuReadBusConfigReg_GM107`

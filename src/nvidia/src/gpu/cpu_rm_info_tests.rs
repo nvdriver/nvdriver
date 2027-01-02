@@ -268,3 +268,25 @@ fn unusable_pcfg_mirror_words_keep_the_config_space_words() {
         assert_eq!(config.with_pcfg_mirror(pcfg(&regs)), config, "{regs:x?}");
     }
 }
+
+#[test]
+fn gp100_and_gp104_read_the_pcfg_mirror() {
+    // `(architecture, implementation)` as `GpuFacts::arch` gives them: GP100 0x130/0, GP102 0x130/2, GP104 0x130/4,
+    // GP106 0x130/6, GP107 0x130/7, GP108 0x130/8, GM204 0x120/4, GV100 0x140/0.
+    for (arch, expected) in [
+        ((0x130, 0), true),
+        ((0x130, 4), true),
+        ((0x130, 2), false),
+        ((0x130, 6), false),
+        ((0x130, 7), false),
+        ((0x130, 8), false),
+        ((0x120, 4), false),
+        ((0x140, 0), false),
+    ] {
+        assert_eq!(
+            LinkCaps::reads_pcfg_mirror(arch.0, arch.1),
+            expected,
+            "{arch:x?}"
+        );
+    }
+}
