@@ -4263,13 +4263,14 @@ impl Ga10xGsp {
                 0,
                 0,
             );
-            return;
+        } else {
+            self.rpc_timeouts = self.rpc_timeouts.saturating_add(1);
         }
-        self.rpc_timeouts = self.rpc_timeouts.saturating_add(1);
         // 580.178.04 posts `GPU_UNAVAILABLE` at each of them (`_kgspLogXid119`), 615.71.09 and later only at the
         // one that gives GSP-RM up (`_kgspHandleFatalTimeout`).
+        let fatal_timeout = !self.optional_rpcs && self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD;
         let owes = if gmc_active() {
-            self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD
+            fatal_timeout
         } else {
             self.rpc_timeouts <= RPC_TIMEOUT_RESET_THRESHOLD
         };
@@ -4277,7 +4278,7 @@ impl Ga10xGsp {
             *free = next_event_order();
             self.ask_timeout_events();
         }
-        if self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD {
+        if fatal_timeout {
             self.error(
                 b"GSP-RM left too many requests unanswered (count); no further RPC is sent, GPU marked for reset\0",
                 u64::from(self.rpc_timeouts),
@@ -9400,6 +9401,8 @@ fn an_optional_request_left_unanswered_is_not_counted() {
         gsp.set_optional_rpcs(true);
         for _ in 0..RPC_TIMEOUT_RESET_THRESHOLD {
             gsp.rpc_timed_out();
+            assert_eq!(gsp.take_timeout_event().is_some(), !gmc_active());
+            assert_eq!(gsp.take_timeout_event(), None);
         }
         assert_eq!((gsp.rpc_timeouts(), gsp.fatal), (0, false), "optional: none counted, GSP-RM not given up");
         gsp.set_optional_rpcs(false);
