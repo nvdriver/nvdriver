@@ -23,7 +23,11 @@ include $(ROOT_ESC)/utils.mk
 # sees artifacts (Module.symvers, .ko files) that earlier steps produced; the
 # sync and unsync calls in the recipes below move the mirror-root artifacts
 # between mirror and real tree, where the checkers expect them.
-NV_RS_KBUILD_M = $(shell sh "$(ROOT)/tools/kbuild_m.sh" mirror "$(ROOT)/kernel-open" uvm_bridge modeset_bridge)
+# The DKMS source packages install a fixed list of tools without the helper.
+# They build from space-free paths, where the helper passes the path through
+# and sync/unsync do nothing, so a tree without it uses the real path directly.
+nv_rs_without_kbuild_m = test ! -f "$(ROOT)/tools/kbuild_m.sh"
+NV_RS_KBUILD_M = $(shell if $(nv_rs_without_kbuild_m); then printf '%s\n' "$(ROOT)/kernel-open"; else sh "$(ROOT)/tools/kbuild_m.sh" mirror "$(ROOT)/kernel-open" uvm_bridge modeset_bridge; fi)
 # $(shell) discards the helper's exit status: a failed mirror creation (an
 # unwritable base, a foreign directory at the mirror path) would otherwise
 # reach kernel Make as M="" and the sync calls with an empty mirror. Every
@@ -82,7 +86,7 @@ modules:
 	$(MAKE) -C "$(ROOT)/src/nvidia" KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(NV_RS_KERNEL_DIR)) all
 	$(MAKE) $(NV_RS_KBUILD_ARGS) M="$(NV_RS_KBUILD_M)" modules
 	# The bridge targets sync their own directories after building them.
-	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open" --exclude uvm_bridge modeset_bridge
+	$(nv_rs_without_kbuild_m) || sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open" --exclude uvm_bridge modeset_bridge
 	# Kbuild leaves an old DRM module behind when the new target omits it.
 	# Installers detect it by existence. modules.order lists .o or .ko by kernel.
 	# This follows the sync, which would copy a mirror's old module back.
@@ -108,7 +112,7 @@ modules:
 uvm-bridge: modules
 	$(nv_rs_require_kbuild_m)
 	$(MAKE) $(NV_RS_KBUILD_ARGS) M="$(NV_RS_KBUILD_M)/uvm_bridge" NV_RS_UVM_ABI_620=$(NV_RS_UVM_ABI_620) KBUILD_EXTRA_SYMBOLS="$(NV_RS_KBUILD_M)/Module.symvers" modules
-	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open" uvm_bridge
+	$(nv_rs_without_kbuild_m) || sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open" uvm_bridge
 	cd "$(ROOT)" && python3 tools/check_uvm_symbol_conformance.py $(TARGET_STOCK_ABI_ARG) $(UVM_CONFORMANCE_ARGS)
 # NV_RS_MODESET_RELEASE: release of the stock nvidia-modeset.ko the bridge serves (580.x or a driver profile's).
 # Unset, the target stock ABI decides: a full release is used as given; the 580 major gives REFERENCE_DRIVER_VERSION,
@@ -125,7 +129,7 @@ modeset-bridge: modules
 	@test -n "$(NV_RS_MODESET_RELEASE)" || { echo "modeset-bridge: no single driver profile for target stock ABI $(NV_RS_MODESET_TARGET); set NV_RS_MODESET_RELEASE=<release>"; exit 2; }
 	$(nv_rs_require_kbuild_m)
 	$(MAKE) $(NV_RS_KBUILD_ARGS) M="$(NV_RS_KBUILD_M)/modeset_bridge" KBUILD_EXTRA_SYMBOLS="$(NV_RS_KBUILD_M)/Module.symvers" NV_RS_MODESET_RELEASE=$(NV_RS_MODESET_RELEASE) modules
-	sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open" modeset_bridge
+	$(nv_rs_without_kbuild_m) || sh "$(ROOT)/tools/kbuild_m.sh" sync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open" modeset_bridge
 	cd "$(ROOT)" && python3 tools/check_modeset_symbol_conformance.py --release $(NV_RS_MODESET_RELEASE) $(TARGET_STOCK_ABI_ARG) $(MODESET_CONFORMANCE_ARGS)
 # Staging is mandatory: this project must never replace the working driver.
 modules_install: modules
@@ -140,7 +144,7 @@ clean:
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)/uvm_bridge" clean
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)" clean
 	$(MAKE) -C "$(ROOT)/src/nvidia" clean
-	sh "$(ROOT)/tools/kbuild_m.sh" unsync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open"
+	$(nv_rs_without_kbuild_m) || sh "$(ROOT)/tools/kbuild_m.sh" unsync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open"
 help:
 	@echo "make modules: build the nvidia_rs kernel module"
 	@echo "make uvm-bridge: build nvidia_rs and the nvidia_rs_uvm_bridge module"

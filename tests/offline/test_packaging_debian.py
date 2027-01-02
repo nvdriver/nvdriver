@@ -303,10 +303,6 @@ class DebianPackagingTests(unittest.TestCase):
                 "tools/check_modeset_symbol_conformance.py",
                 "tools/timer-timeout-build-product.py",
                 "tools/prepare_kernel_archive.py",
-                # The module build resolves M= through this helper on every
-                # checkout, spaced or not; a package without it stops at the
-                # empty-M= check before compiling.
-                "tools/kbuild_m.sh",
                 "tools/bridge_modversions.py",
                 "tools/stock_abi.py",
             },

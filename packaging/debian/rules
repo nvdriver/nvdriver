@@ -24,7 +24,7 @@ override_dh_auto_install:
 	cp -a src kernel-open $(SRC_DEST)/
 	find $(SRC_DEST) \( -name target -o -name .git \) -prune -exec rm -rf {} +
 	find $(SRC_DEST) -type f \( -name '*.o' -o -name '*.ko' -o -name '*.a' -o -name '*.rlib' -o -name '*.mod' -o -name '*.mod.c' -o -name '*.cmd' -o -name '*.o.d' -o -name '*.o_binary' -o -name 'Module.symvers' -o -name 'modules.order' \) -delete
-	install -m 0755 tools/check_kernel_module.py tools/check_uvm_symbol_conformance.py tools/check_modeset_symbol_conformance.py tools/timer-timeout-build-product.py tools/prepare_kernel_archive.py tools/kbuild_m.sh $(SRC_DEST)/tools/
+	install -m 0755 tools/check_kernel_module.py tools/check_uvm_symbol_conformance.py tools/check_modeset_symbol_conformance.py tools/timer-timeout-build-product.py tools/prepare_kernel_archive.py $(SRC_DEST)/tools/
 	install -m 0644 tools/bridge_modversions.py tools/stock_abi.py $(SRC_DEST)/tools/
 	bash tools/generate_package_udev_rules.sh > debian/70-nvdriver.rules.tmp && mv debian/70-nvdriver.rules.tmp debian/70-nvdriver.rules
 	install -D -m 0644 debian/70-nvdriver.rules debian/$(PKG)/usr/lib/udev/rules.d/70-nvdriver.rules

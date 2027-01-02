@@ -627,14 +627,15 @@ class KbuildMTests(unittest.TestCase):
         real = repo / "kernel-open"
         artifact = real / "uvm_bridge" / "nvidia_rs_uvm_bridge.ko"
         artifact.write_text("user-authored replacement\n")
-        (real / ".kbuild-sync-manifest").write_text(
-            "0\tuvm_bridge/nvidia_rs_uvm_bridge.ko\n"
-        )
 
         result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
         self.assertEqual(result.returncode, 0, result.stderr)
         mirror = Path(result.stdout.strip())
         self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        # Recorded only now: mirror does not link a recorded path.
+        (real / ".kbuild-sync-manifest").write_text(
+            "0\tuvm_bridge/nvidia_rs_uvm_bridge.ko\n"
+        )
         self.assertTrue((mirror / "uvm_bridge" / "nvidia_rs_uvm_bridge.ko").is_symlink())
 
         unsynced = self.run_script("unsync", str(mirror), str(real))
@@ -661,14 +662,15 @@ class KbuildMTests(unittest.TestCase):
         real = repo / "kernel-open"
         artifact = real / "uvm_bridge" / "nvidia_rs_uvm_bridge.ko"
         artifact.write_text("user-authored replacement\n")
-        (real / ".kbuild-sync-manifest").write_text(
-            "0\tuvm_bridge/nvidia_rs_uvm_bridge.ko\n"
-        )
 
         result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
         self.assertEqual(result.returncode, 0, result.stderr)
         mirror = Path(result.stdout.strip())
         self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        # Recorded only now: mirror does not link a recorded path.
+        (real / ".kbuild-sync-manifest").write_text(
+            "0\tuvm_bridge/nvidia_rs_uvm_bridge.ko\n"
+        )
 
         shim_dir = self.tmp / "mktemp-shim"
         shim_dir.mkdir()
@@ -898,14 +900,15 @@ class KbuildMTests(unittest.TestCase):
         real = repo / "kernel-open"
         artifact = real / "uvm_bridge" / "nvidia_rs_uvm_bridge.ko"
         artifact.write_text("user-authored replacement\n")
-        (real / ".kbuild-sync-manifest").write_text(
-            "0\tuvm_bridge/nvidia_rs_uvm_bridge.ko\n"
-        )
 
         result = self.run_script("mirror", str(repo / "kernel-open"), "uvm_bridge")
         self.assertEqual(result.returncode, 0, result.stderr)
         mirror = Path(result.stdout.strip())
         self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+        # Recorded only now: mirror does not link a recorded path.
+        (real / ".kbuild-sync-manifest").write_text(
+            "0\tuvm_bridge/nvidia_rs_uvm_bridge.ko\n"
+        )
 
         (real / ".kbuild-unsync-keep").mkdir()
         failed = self.run_script("unsync", str(mirror), str(real))
@@ -1756,6 +1759,77 @@ class KbuildMTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue((real / "Module.symvers").is_symlink())
         self.assertTrue(target.is_file())
+
+    def test_a_recreated_mirror_does_not_link_recorded_artifacts(self) -> None:
+        # The mirror lives under a temporary directory and can vanish between
+        # two builds while the synced artifacts stay in the checkout. Links to
+        # them would let the second build write through into the real files:
+        # their recorded digests go stale, sync skips the links and unsync
+        # keeps the files as user replacements.
+        repo = self.make_repo(self.tmp, "space repo")
+        real = repo / "kernel-open"
+        artifacts = ("Module.symvers", "uvm_bridge/Module.symvers")
+
+        def build(content: str) -> Path:
+            result = self.run_script("mirror", str(real), "uvm_bridge", "modeset_bridge")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            mirror = Path(result.stdout.strip())
+            self.addCleanup(shutil.rmtree, mirror.parent, ignore_errors=True)
+            for name in artifacts:
+                self.assertFalse((mirror / name).is_symlink(), name)
+                (mirror / name).write_text(content)
+            return mirror
+
+        mirror = build("build-v1\n")
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        shutil.rmtree(mirror.parent)
+
+        mirror = build("build-v2\n")
+        # The sources are linked as before; the second build has not touched
+        # the published copies.
+        self.assertTrue((mirror / "Kbuild").is_symlink())
+        self.assertTrue((mirror / "uvm_bridge" / "Kbuild").is_symlink())
+        for name in artifacts:
+            self.assertEqual((real / name).read_text(), "build-v1\n")
+
+        synced = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        for name in artifacts:
+            self.assertEqual((real / name).read_text(), "build-v2\n")
+
+        unsynced = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(unsynced.returncode, 0, unsynced.stderr)
+        for name in artifacts:
+            self.assertFalse((real / name).exists(), f"{name} survived unsync")
+
+    def test_makefile_builds_in_place_without_the_helper(self) -> None:
+        # The DKMS source packages do not install tools/kbuild_m.sh: M= must
+        # then be the real kernel-open path and the sync/unsync recipe lines
+        # must succeed without doing anything.
+        lines = (ROOT / "Makefile").read_text().splitlines()
+        definitions = [
+            line for line in lines
+            if line.startswith(("nv_rs_without_kbuild_m = ", "NV_RS_KBUILD_M = "))
+        ]
+        self.assertEqual(len(definitions), 2)
+        recipes = [
+            line for line in lines
+            if line.startswith("\t") and 'tools/kbuild_m.sh" ' in line
+        ]
+        self.assertEqual(len(recipes), 4)
+        repo = self.make_repo(self.tmp, "packaged")
+        makefile = self.tmp / "packaged.mk"
+        makefile.write_text("\n".join([
+            f"ROOT := {repo}", *definitions,
+            "check:", "\t@printf '%s\\n' \"$(NV_RS_KBUILD_M)\"", *recipes, "",
+        ]))
+        done = subprocess.run(
+            ["make", "-s", "-f", str(makefile), "check"],
+            capture_output=True, text=True, check=False, timeout=60,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), str(repo / "kernel-open"))
 
 
 if __name__ == "__main__":

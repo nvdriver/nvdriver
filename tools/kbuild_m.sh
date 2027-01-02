@@ -115,6 +115,12 @@ abs_path() {
 	esac
 }
 
+# Succeed when the manifest of the real tree $1 records the relative path $2
+# as the output of an earlier sync.
+is_recorded() {
+	awk -F '\t' -v p="$2" '$2 == p { found = 1 } END { exit !found }' "$1/$manifest" 2>/dev/null
+}
+
 case $mode in
 mirror)
 	src=$2
@@ -211,6 +217,12 @@ mirror)
 		fi
 	fi
 
+	# Both loops leave out paths the manifest records: those are copies an
+	# earlier sync published, not sources. A recreated mirror that linked
+	# them would let kbuild write through the link into the real file, whose
+	# recorded digest then goes stale: the next sync skips the link and
+	# unsync keeps the file as a user replacement. Left out, kbuild rebuilds
+	# them as regular files in the mirror and sync publishes them again.
 	for entry in "$src"/* "$src"/.[!.]*; do
 		[ -e "$entry" ] || [ -L "$entry" ] || continue
 		name=${entry##*/}
@@ -236,7 +248,7 @@ mirror)
 				# Keep whatever is already there: healthy source
 				# symlinks and artifacts of earlier builds alike.
 				# Replace broken leftover links.
-				if [ -e "$dst/$name/$sname" ]; then
+				if [ -e "$dst/$name/$sname" ] || is_recorded "$src" "$name/$sname"; then
 					continue
 				fi
 				link_entry "$sub" "$dst/$name/$sname"
@@ -246,7 +258,7 @@ mirror)
 
 		# -e follows the symlink: an existing valid entry (including a
 		# healthy link) is kept; a broken leftover link is replaced.
-		if [ -e "$dst/$name" ]; then
+		if [ -e "$dst/$name" ] || is_recorded "$src" "$name"; then
 			continue
 		fi
 		link_entry "$entry" "$dst/$name"
@@ -334,7 +346,7 @@ sync)
 	collisions=$(cd "$dst" && find "$scan_root" -type f ! -name "$manifest" "$@" | sed 's|^\./||' | while IFS= read -r rel; do
 		if [ -L "$real/$rel" ] \
 			|| { [ -e "$real/$rel" ] \
-				&& ! awk -F '\t' -v p="$rel" '$2 == p { found = 1 } END { exit !found }' "$real/$manifest" 2>/dev/null; }; then
+				&& ! is_recorded "$real" "$rel"; }; then
 			printf '%s\n' "$rel"
 		fi
 	done)
