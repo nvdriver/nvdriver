@@ -111,6 +111,14 @@ difference. For that comparison, repeat both runs with the same model hash and w
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+## GeForce GTX 1080 Ti (GP102) in a Debian 13 VFIO guest — [#789 retest](https://github.com/nvdriver/nvdriver/issues/789#issuecomment-7532870437)
+
+On a separate bench, the `gp102-1080ti` branch (`c05126d7`) reported 11264 MiB,
+passed CUDA copy and kernel round trips, and did not freeze the host during
+the reported tests. On that bench, `v0.2.0` exposed neither usable CUDA nor
+`nvidia-smi` telemetry, so the original 16 GB reading and host freeze were
+not reproduced. This does not establish a fix on the original Proxmox host.
+
 ## Quadro K4200 (GK104GL, `10de:11b4`, 4 GiB), bare-metal Ubuntu 26.04.1 LTS kernel `7.0.0-48-generic` (`feat/kepler-gk104`, R470 / CUDA 11.4) — [full report](FIELD-REPORT-quadro-k4200-gk104.md)
 
 Single-card (`N=1`) bare-metal validation notes on development branch `feat/kepler-gk104` (`418b3167`, not yet active on `master`): unmodified R470 `nvidia-smi`, CUDA 11.4 `deviceQuery`/`bandwidthTest`, UVM, and standalone `nvidia_rs_kepler_drm.ko` DP/DVI KMS with hotplug and vblank page flips (all results labeled `[R]`, no VFIO run).
@@ -290,6 +298,17 @@ and records the different memory clocks. It covers neither display nor current `
 On both cards, hwmon and `nvidia-smi` reported 1251 MHz on the base of #1820
 and 405 MHz on its head. Both builds reported P8. CUDA failed on both builds,
 so the test covers idle readback only.
+
+## Tesla P40 (GP102GL, `10de:1b38`), bare-metal openSUSE, kernel 7.3.6-2-default ([full report](FIELD-REPORT-tesla-p40-gp102-v368.md))
+
+One headless 24 GiB Tesla P40 ran Qwen4-35B-A3B (6/6 decode identical `token_ids_sha`, 3/3 prefill passphrase matches,
+69.90–81.53 tok/s decode and 880.27–917.48 tok/s prefill, within 0–1.6% of
+stock `580.178.04`) and NemoChonk-95B (37.71 vs. 37.40 tok/s) on the `v3.6.8`
+development test build. Empty-card idle settled at 15.77 W (vs. 10.7 W average
+on stock while a companion GPU kept the driver open; ~44 W when polled alone,
+with polling waking the unused card as the likely cause, not tested separately).
+Historical development-branch measurements;
+does not cover display or current `master`.
 
 ## GeForce GTX 1050 Mobile (GP107M, `10de:1c8d`) — [#1960](https://github.com/nvdriver/nvdriver/issues/1960)
 
