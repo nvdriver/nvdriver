@@ -137,5 +137,41 @@ class HbmPrewriteTests(unittest.TestCase):
         self.assertIn("write failed", stderr)
 
 
+class NdivMapTests(unittest.TestCase):
+    """The driver's reading of the map: `parse_bdf_override_with` in src/nvidia/src/gpu/hbm_clock.rs."""
+
+    def test_sweep_leaves_the_entries_of_other_gpus_as_written(self):
+        # `82:00.0` also covers 0001:82:00.0, and the driver reads `41:0.0` as 41:00.0.
+        others = "82:00.0=82,41:0.0=67,0001:81:00.0=74"
+        baseline = f"0000:81:00.0=65,{others}"
+        cool = hbm_gate.EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_clock_mhz=877)
+        writes = []
+        with tempfile.TemporaryDirectory() as td:
+            ndiv_map = Path(td) / "ndiv_map"
+            ndiv_map.write_text(f"{baseline}\n")
+            with (mock.patch.dict(hbm_gate.SYSFS_MAP_PARAM_BY_ARCH, {"gv100": ndiv_map}),
+                  mock.patch.object(hbm_gate, "resolve_live_nvidia_smi_id", return_value="0"),
+                  mock.patch.object(hbm_gate, "query_gpu_pci_bdf_nvidia_smi", return_value="0000:81:00.0"),
+                  mock.patch.object(hbm_gate, "sysfs_param_lock", side_effect=lambda *a, **kw: contextlib.nullcontext()),
+                  mock.patch.object(hbm_gate, "query_ecc_and_temp_nvidia_smi", return_value=cool),
+                  mock.patch.object(hbm_gate, "write_sysfs_ndiv_map", side_effect=lambda _path, raw: writes.append(raw)),
+                  mock.patch.object(hbm_gate, "run_cuda_sweep_subprocess", side_effect=AssertionError("unexpected sweep")),
+                  mock.patch.object(hbm_gate.time, "sleep"),
+                  contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stderr(io.StringIO())):
+                hbm_gate.main(["--arch", "gv100", "--ndiv", "70"])
+        self.assertEqual(writes, [f"{others},0000:81:00.0=70", baseline])
+
+    def test_target_entry_goes_after_an_entry_that_covers_every_domain(self):
+        for raw, target, expected in (
+            ("", "00000000:81:00.0", "0000:81:00.0=70"),
+            ("81:00.0=82", "0000:81:00.0", "81:00.0=82,0000:81:00.0=70"),
+            ("0000:81:00.0=82, 81:00.0=78", "0000:81:00.0", "81:00.0=78,0000:81:00.0=70"),
+            ("0000:B3:00.0=82,0001:b3:00.0=78", "0000:b3:00.0", "0001:b3:00.0=78,0000:b3:00.0=70"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(hbm_gate.update_ndiv_map_entry(raw, target, 70), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -753,46 +753,26 @@ def query_gpu_pci_bdf_nvidia_smi(gpu_id: Union[int, str]) -> Optional[str]:
     return normalize_pci_bdf(proc.stdout.strip().splitlines()[0])
 
 
-def parse_ndiv_map(raw: str) -> List[Tuple[str, int]]:
-    """Parses a comma-separated `bdf=ndiv` sysfs map preserving entry order."""
-    entries: List[Tuple[str, int]] = []
-    for token in raw.strip().split(","):
-        tok = token.strip()
-        if not tok:
-            continue
-        if "=" not in tok:
-            continue
-        bdf_raw, val_raw = tok.split("=", 1)
-        bdf_norm = normalize_pci_bdf(bdf_raw)
-        val = _parse_optional_int(val_raw)
-        if bdf_norm is None or val is None:
-            continue
-        entries.append((bdf_norm, val))
-    return entries
-
-
-def format_ndiv_map(entries: Sequence[Tuple[str, int]]) -> str:
-    return ",".join(f"{bdf}={ndiv}" for bdf, ndiv in entries)
-
-
 def update_ndiv_map_entry(raw: str, target_bdf: str, ndiv: Optional[int]) -> str:
-    """Returns updated `bdf=ndiv` map with `target_bdf` set (or removed when `ndiv is None`),
-    preserving all other GPUs' entries untouched."""
+    """Returns the `bdf=ndiv` map with the entry of `target_bdf` set, or removed when `ndiv is None`.
+
+    Every other entry keeps its text. The driver applies an entry without a domain (`82:00.0=82`)
+    to that address in every domain and also reads `81:0.0`, so rewriting such an entry, or
+    dropping it, would change the clock of another GPU. The new entry goes last because the driver
+    uses the last entry that matches a GPU."""
     norm_target = normalize_pci_bdf(target_bdf)
     if norm_target is None:
         raise ValueError(f"invalid PCI BDF: {target_bdf!r}")
-    kept: List[Tuple[str, int]] = []
-    replaced = False
-    for bdf, val in parse_ndiv_map(raw):
-        if bdf == norm_target:
-            if ndiv is not None and not replaced:
-                kept.append((norm_target, ndiv))
-                replaced = True
-            continue
-        kept.append((bdf, val))
-    if ndiv is not None and not replaced:
-        kept.append((norm_target, ndiv))
-    return format_ndiv_map(kept)
+    kept: List[str] = []
+    for token in raw.split(","):
+        entry = token.strip()
+        bdf = entry.split("=", 1)[0].strip()
+        names_target = bdf.count(":") == 2 and normalize_pci_bdf(bdf) == norm_target
+        if entry and not names_target:
+            kept.append(entry)
+    if ndiv is not None:
+        kept.append(f"{norm_target}={ndiv}")
+    return ",".join(kept)
 
 
 def read_sysfs_ndiv_map(map_path: Path) -> Optional[str]:
@@ -2378,11 +2358,11 @@ def run_self_check() -> int:
     # 27. Per-device NDIV map updates only target BDF and preserves other GPUs' overrides.
     orig_map = "0000:81:00.0=67,82:00.0=82"
     updated_map = update_ndiv_map_entry(orig_map, "00000000:82:00.0", 78)
-    _check(updated_map == "0000:81:00.0=67,0000:82:00.0=78", f"unexpected map update: {updated_map}")
+    _check(updated_map == "0000:81:00.0=67,82:00.0=82,0000:82:00.0=78", f"unexpected map update: {updated_map}")
     added_map = update_ndiv_map_entry(orig_map, "0000:b3:00.0", 74)
-    _check(added_map == "0000:81:00.0=67,0000:82:00.0=82,0000:b3:00.0=74", f"unexpected map add: {added_map}")
+    _check(added_map == "0000:81:00.0=67,82:00.0=82,0000:b3:00.0=74", f"unexpected map add: {added_map}")
     removed_map = update_ndiv_map_entry(added_map, "0000:b3:00.0", None)
-    _check(removed_map == "0000:81:00.0=67,0000:82:00.0=82", f"unexpected map remove: {removed_map}")
+    _check(removed_map == orig_map, f"unexpected map remove: {removed_map}")
 
     # 28. Restore verification fails closed when hardware clock readback does not return to baseline.
     with tempfile.TemporaryDirectory() as td:
