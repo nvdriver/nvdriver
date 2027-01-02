@@ -195,11 +195,14 @@ def render_combined(bundles):
             for _, model, _, stock, candidate, rows in pairs:
                 ratio, verdict = rows.get(name, (None, "unavailable"))
                 reasons = []
+                # Timings stay visible when neither run records its readback footprint; only the delta is unranked.
+                unknown_pair = all(bench.unknown_readback_footprint(name, run["metrics"].get(name))
+                                   for run in (stock, candidate))
                 for run in (stock, candidate):
                     entry = run["metrics"].get(name)
                     reason = (None if verdict == "not comparable" and entry and entry["stats"]
                               else unavailable_reason(entry, run, cases.get(name)))
-                    if not reason and verdict == "different workloads":
+                    if not reason and verdict == "different workloads" and not unknown_pair:
                         reason = verdict
                     if reason:
                         reasons.append(reason)

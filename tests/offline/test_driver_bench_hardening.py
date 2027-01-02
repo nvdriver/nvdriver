@@ -1432,6 +1432,15 @@ class CombinedTableTest(unittest.TestCase):
         same = results_table.render_combined(self.pair("enabled", "enabled"))
         self.assertNotIn("Persistence or initialization may differ", same)
 
+    def test_unknown_readback_footprint_keeps_medians_and_unranks_delta(self):
+        bundles = self.pair("enabled", "enabled")
+        for run in bundles[0][1]:
+            trials = [{"value": 100, "bytes": None, "page_bytes": None}] * 3
+            run["metrics"]["managed_cpu_readback_us"] = bench.metric("managed_cpu_readback_us", trials, 3)
+        text = results_table.render_combined(bundles)
+        row = next(line for line in text.splitlines() if "<th>managed_cpu_readback_us</th>" in line)
+        self.assertRegex(row, r"<td>[^n<][^<]*</td><td>[^n<][^<]*</td><td>n/a <sup>\[\d+\]</sup></td></tr>$")
+
     def test_different_driver_versions_qualify_the_comparison(self):
         mixed = self.pair("enabled", "enabled", "580.2")
         summary = results_table.render(Path("."), mixed)

@@ -377,6 +377,16 @@ class DriverBenchTest(unittest.TestCase):
                        for module, page in (("nvidia", 4096), ("nvidia_rs", 65536)))
         self.assertIn("| — | different workloads |", bench.compare(left, right))
 
+    def test_managed_readback_requires_known_workload(self):
+        name = "managed_cpu_readback_us"
+        for size, page, expected in ((65536, 4096, (0.5, "better")),
+                                     (65536, None, (None, "different workloads")),
+                                     (None, 4096, (None, "different workloads"))):
+            with self.subTest(size=size, page=page):
+                left, right = (capture(module, {name: [dict(value=value, bytes=size, page_bytes=page)] * 5})
+                               for module, value in (("nvidia", 100), ("nvidia_rs", 50)))
+                self.assertEqual(bench.metric_comparison(left, right, 5)[name], expected)
+
     def test_second_context_failure_is_reported(self):
         class FakeCuda:
             def __init__(self, *args):

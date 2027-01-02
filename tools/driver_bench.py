@@ -1505,6 +1505,13 @@ def comparison_context(a, b):
             "llm_mismatches": sorted(llm_workload_differences(a, b) & {"cuda", "vulkan"})}
 
 
+def unknown_readback_footprint(name, entry):
+    # A managed readback run without its byte count or page size cannot be ranked.
+    if name != "managed_cpu_readback_us" or not entry:
+        return False
+    return any(None in (row.get("bytes"), row.get("page_bytes")) for row in entry["trials"] if "value" in row)
+
+
 def comparison_stats(entry):
     # Compare decimal samples exactly at inclusive cutoffs. The saved float
     # midpoint of an even sample can already be on the wrong side of a tie.
@@ -1532,7 +1539,10 @@ def metric_comparison(a, b, min_effect, context=None):
         footprints = [{(row.get("bytes"), row.get("page_bytes"))
                        for row in entry["trials"] if "value" in row}
                       for entry in (left, right)]
-        if (context["hardware_mismatch"] or name.startswith(differing_llm)
+        # Only the stock side is checked: an unknown candidate footprint already
+        # makes footprints[0] != footprints[1] below.
+        unknown_readback_workload = unknown_readback_footprint(name, left)
+        if (unknown_readback_workload or context["hardware_mismatch"] or name.startswith(differing_llm)
                 or (name.startswith("hmm_") and
                     a["driver"].get("hmm_migration") != b["driver"].get("hmm_migration"))
                 or footprints[0] != footprints[1] or len(footprints[0]) != 1):
